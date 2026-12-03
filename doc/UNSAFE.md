@@ -15,6 +15,11 @@
      `Handle` are ABI-identical to `*mut c_void`). Use `ObRef<T>` with
      `TypedBody` for type identity on all OB objects, and `SafeBody`
      (`Deref<Target = T>`) only after auditing `T` for `Sync`.
+   - **RAII guards & lint ratchet.** Prefer scoped guards (`KSpinLockGuard`,
+     `ResourceGuard`, `CriticalRegionGuard`, `FastMutex*Guard`,
+     `RundownGuard`, `SdRef`, `with_attached_process_ptr`) over paired manual
+     acquire/release calls, and lock zero-unsafe leaf modules with
+     `#![deny(unsafe_code)]`.
 2. **Say why.** Every `unsafe` block carries a `// SAFETY:` comment, every
    `unsafe fn` a `# Safety` section. Both are enforced by clippy.
 3. **No `static mut`.** Use atomics, a lock, or per-CPU state.
@@ -23,13 +28,15 @@
    through raw pointers and read or written field by field. Never form
    `&` or `&mut` to them: the driver may write at any time, which a Rust
    reference forbids.
-   - **Embedded Windows prefixes (`Opaque`).** Kernel objects that start
-     with a driver-visible Windows prefix followed by an NK-private tail
-     (`Process` / `EPROCESS`, `Thread` / `ETHREAD`) may wrap their prefix
-     bytes in `ob::object::Opaque<[u8; N]>` (`UnsafeCell`) so `&Process` /
-     `&Thread` is sound for the `Sync`-audited NK tail while the prefix
-     remains strictly raw-pointer-only. Pure driver-visible bodies never
-     implement `SafeBody`.
+   - **Embedded Windows prefixes and fields (`Opaque`).** Kernel objects
+     that embed a driver-visible Windows prefix (`Process` / `EPROCESS`,
+     `Thread` / `ETHREAD`) or driver-visible dispatcher/resource fields
+     (`Opaque<KEVENT>`, `Opaque<ERESOURCE>`, `Opaque<WORK_QUEUE_ITEM>`,
+     `Opaque<KTIMER2>`, ...) inside a `SafeBody` NK-private struct wrap
+     those bytes in `ob::object::Opaque<T>` (`UnsafeCell`) so `&Body` is
+     sound for the `Sync`-audited NK fields while the embedded Windows
+     storage remains strictly raw-pointer-only via `Opaque::as_ptr`. Pure
+     driver-visible bodies never implement `SafeBody`.
 5. **Device and firmware memory** is read and written with volatile
    accesses through raw pointers, never through references.
 6. **Pure crates stay safe.** `lib/` crates avoid `unsafe`; where one

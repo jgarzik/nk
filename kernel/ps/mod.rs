@@ -361,19 +361,15 @@ pub unsafe fn check_process_or_thread_access(
 
 /// [`NtOpenProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwopenprocess):
 /// open a handle to an existing process identified by `client_id`.
-///
-/// # Safety
-/// Pointer arguments must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtOpenProcess(
-    process_handle: *mut nk_ntabi::ob::Handle,
+pub fn open_process(
+    process_handle: capture::CallerOut<nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
-    client_id: *const CLIENT_ID,
+    object_attributes: capture::CallerIn<OBJECT_ATTRIBUTES>,
+    client_id: capture::CallerIn<CLIENT_ID>,
 ) -> NTSTATUS {
     use nk_ntabi::ob::OBJ_INHERIT;
-    let mode = capture::mode();
-    // SAFETY: per the contract; `capture_object_attributes` probes user pointers.
-    let Some(oa) = (match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+    let mode = process_handle.mode();
+    let Some(oa) = (match object_attributes.capture_oa() {
         Ok(oa) => oa,
         Err(st) => return st,
     }) else {
@@ -386,8 +382,7 @@ pub unsafe extern "C" fn NtOpenProcess(
     if has_name || client_id.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; `capture::read` probes user pointers.
-    let cid = match unsafe { capture::read(client_id, mode) } {
+    let cid = match client_id.read() {
         Ok(c) => c,
         Err(st) => return st,
     };
@@ -438,9 +433,7 @@ pub unsafe extern "C" fn NtOpenProcess(
         Ok(h) => h,
         Err(st) => return st,
     };
-    // SAFETY: per the contract; `capture::write` probes user pointers.
-    let wr = unsafe { capture::write(process_handle, nk_ntabi::ob::Handle::from_u64(h), mode) };
-    if let Err(st) = wr {
+    if let Err(st) = process_handle.write(nk_ntabi::ob::Handle::from_u64(h)) {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
@@ -449,19 +442,15 @@ pub unsafe extern "C" fn NtOpenProcess(
 
 /// [`NtOpenThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwopenthread):
 /// open a handle to an existing thread identified by `client_id`.
-///
-/// # Safety
-/// Pointer arguments must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtOpenThread(
-    thread_handle: *mut nk_ntabi::ob::Handle,
+pub fn open_thread(
+    thread_handle: capture::CallerOut<nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
-    client_id: *const CLIENT_ID,
+    object_attributes: capture::CallerIn<OBJECT_ATTRIBUTES>,
+    client_id: capture::CallerIn<CLIENT_ID>,
 ) -> NTSTATUS {
     use nk_ntabi::ob::OBJ_INHERIT;
-    let mode = capture::mode();
-    // SAFETY: per the contract; `capture_object_attributes` probes user pointers.
-    let Some(oa) = (match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+    let mode = thread_handle.mode();
+    let Some(oa) = (match object_attributes.capture_oa() {
         Ok(oa) => oa,
         Err(st) => return st,
     }) else {
@@ -474,8 +463,7 @@ pub unsafe extern "C" fn NtOpenThread(
     if has_name || client_id.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; `capture::read` probes user pointers.
-    let cid = match unsafe { capture::read(client_id, mode) } {
+    let cid = match client_id.read() {
         Ok(c) => c,
         Err(st) => return st,
     };
@@ -515,9 +503,7 @@ pub unsafe extern "C" fn NtOpenThread(
         Ok(h) => h,
         Err(st) => return st,
     };
-    // SAFETY: per the contract; `capture::write` probes user pointers.
-    let wr = unsafe { capture::write(thread_handle, nk_ntabi::ob::Handle::from_u64(h), mode) };
-    if let Err(st) = wr {
+    if let Err(st) = thread_handle.write(nk_ntabi::ob::Handle::from_u64(h)) {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
@@ -594,24 +580,20 @@ fn with_thread(
 /// not are `STATUS_NOT_IMPLEMENTED`: the ledger's "partial". Both
 /// kernel-mode callers and user-mode syscalls enter here; `PreviousMode`
 /// drives parameter capture and handle access checks.
-///
-/// # Safety
-/// `information` points to `length` readable bytes.
-pub unsafe extern "C" fn NtSetInformationThread(
+pub fn set_information_thread(
     thread_handle: nk_ntabi::ob::Handle,
     class: u32,
-    information: *const c_void,
+    information: capture::CallerInBuf,
     length: u32,
 ) -> NTSTATUS {
     use nk_ps::info;
-    let mode = crate::svc::capture::mode();
+    let mode = information.mode();
     // A class whose information is one 32-bit number.
     let number = || -> Result<Option<i32>, NTSTATUS> {
         if length != 4 {
             return Ok(None);
         }
-        // SAFETY: per the contract; fault-protected for `UserMode`.
-        unsafe { crate::svc::capture::read(information.cast::<i32>(), mode) }.map(Some)
+        information.read::<i32>().map(Some)
     };
     match class {
         info::THREAD_PRIORITY => {
@@ -663,10 +645,7 @@ pub unsafe extern "C" fn NtSetInformationThread(
             if length as usize != size_of::<*mut c_void>() {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract; fault-protected for `UserMode`.
-            let token = match unsafe {
-                crate::svc::capture::read(information.cast::<nk_ntabi::ob::Handle>(), mode)
-            } {
+            let token = match information.read::<nk_ntabi::ob::Handle>() {
                 Ok(t) => t,
                 Err(status) => return status,
             };
@@ -695,8 +674,7 @@ pub unsafe extern "C" fn NtSetInformationThread(
             if length != 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract; fault-protected for `UserMode`.
-            let slot = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+            let slot = match information.read::<u32>() {
                 Ok(v) => v,
                 Err(status) => return status,
             };
@@ -719,74 +697,65 @@ pub unsafe extern "C" fn NtSetInformationThread(
                         .read()
                 };
                 let threads = cid::snapshot_process_threads(pid);
-                let me_proc = process::PsGetCurrentProcess().cast::<u8>();
-                let need_attach = me_proc != proc_body;
-                let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::uninit();
-                if need_attach {
-                    // SAFETY: `proc_body` is kept live by `target` (which pins its process).
-                    unsafe {
-                        process::KeStackAttachProcess(proc_body.cast(), apc_state.as_mut_ptr());
-                    }
-                }
-                let tls_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsSlots);
-                let exp_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsExpansionSlots);
-                for th_ref in &threads {
-                    let th = th_ref.as_ptr();
-                    // SAFETY: `th_ref` keeps `th` alive.
-                    let (state, teb) = unsafe {
-                        (
-                            thread::object_field::<u8>(th, nk_ntabi::thread::STATE).read(),
-                            thread::object_field::<*mut nk_ntabi::user::TEB>(
-                                th,
-                                nk_ntabi::thread::TEB,
+                let run_zero = || {
+                    let tls_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsSlots);
+                    let exp_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsExpansionSlots);
+                    for th_ref in &threads {
+                        let th = th_ref.as_ptr();
+                        // SAFETY: `th_ref` keeps `th` alive.
+                        let (state, teb) = unsafe {
+                            (
+                                thread::object_field::<u8>(th, nk_ntabi::thread::STATE).read(),
+                                thread::object_field::<*mut nk_ntabi::user::TEB>(
+                                    th,
+                                    nk_ntabi::thread::TEB,
+                                )
+                                .read(),
                             )
-                            .read(),
-                        )
-                    };
-                    if state == nk_ntabi::thread::state::TERMINATED || teb.is_null() {
-                        continue;
-                    }
-                    let teb_va = teb.addr();
-                    if slot < TLS_MINIMUM_AVAILABLE {
-                        if let Some(cell_va) = teb_va
-                            .checked_add(tls_off)
-                            .and_then(|base| base.checked_add((slot as usize) * 8))
-                        {
-                            // SAFETY: attached to target process; `capture::write` probes user VA.
-                            let _ = unsafe {
-                                capture::write(
-                                    core::ptr::with_exposed_provenance_mut::<u64>(cell_va),
-                                    0u64,
+                        };
+                        if state == nk_ntabi::thread::state::TERMINATED || teb.is_null() {
+                            continue;
+                        }
+                        let teb_va = teb.addr();
+                        if slot < TLS_MINIMUM_AVAILABLE {
+                            if let Some(cell_va) = teb_va
+                                .checked_add(tls_off)
+                                .and_then(|base| base.checked_add((slot as usize) * 8))
+                            {
+                                // SAFETY: attached to target process; `capture::write` probes user VA.
+                                let _ = unsafe {
+                                    capture::write(
+                                        core::ptr::with_exposed_provenance_mut::<u64>(cell_va),
+                                        0u64,
+                                        nk_ntabi::io::USER_MODE,
+                                    )
+                                };
+                            }
+                        } else if let Some(exp_ptr_va) = teb_va.checked_add(exp_off) {
+                            // SAFETY: attached to target process; `capture::read` probes user VA.
+                            if let Ok(exp_base) = unsafe {
+                                capture::read::<usize>(
+                                    core::ptr::with_exposed_provenance(exp_ptr_va),
                                     nk_ntabi::io::USER_MODE,
                                 )
-                            };
-                        }
-                    } else if let Some(exp_ptr_va) = teb_va.checked_add(exp_off) {
-                        // SAFETY: attached to target process; `capture::read` probes user VA.
-                        if let Ok(exp_base) = unsafe {
-                            capture::read::<usize>(
-                                core::ptr::with_exposed_provenance(exp_ptr_va),
-                                nk_ntabi::io::USER_MODE,
-                            )
-                        } && exp_base != 0
-                            && let Some(cell_va) =
-                                exp_base.checked_add(((slot - TLS_MINIMUM_AVAILABLE) as usize) * 8)
-                        {
-                            // SAFETY: attached to target process; `capture::write` probes user VA.
-                            let _ = unsafe {
-                                capture::write(
-                                    core::ptr::with_exposed_provenance_mut::<u64>(cell_va),
-                                    0u64,
-                                    nk_ntabi::io::USER_MODE,
-                                )
-                            };
+                            } && exp_base != 0
+                                && let Some(cell_va) = exp_base
+                                    .checked_add(((slot - TLS_MINIMUM_AVAILABLE) as usize) * 8)
+                            {
+                                // SAFETY: attached to target process; `capture::write` probes user VA.
+                                let _ = unsafe {
+                                    capture::write(
+                                        core::ptr::with_exposed_provenance_mut::<u64>(cell_va),
+                                        0u64,
+                                        nk_ntabi::io::USER_MODE,
+                                    )
+                                };
+                            }
                         }
                     }
-                }
-                if need_attach {
-                    // SAFETY: balances `KeStackAttachProcess` above.
-                    unsafe { process::KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
-                }
+                };
+                // SAFETY: `proc_body` is kept live by `target` (which pins its process).
+                unsafe { process::with_attached_process_ptr(proc_body.cast(), run_zero) };
                 STATUS_SUCCESS
             })
         }
@@ -795,8 +764,7 @@ pub unsafe extern "C" fn NtSetInformationThread(
             if length != 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract; fault-protected for `UserMode`.
-            let cpu = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+            let cpu = match information.read::<u32>() {
                 Ok(v) => v,
                 Err(status) => return status,
             };
@@ -820,8 +788,7 @@ pub unsafe extern "C" fn NtSetInformationThread(
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             // `PROCESSOR_NUMBER`: `{ Group: u16, Number: u8, Reserved: u8 }`.
-            // SAFETY: per the contract; fault-protected for `UserMode`.
-            let raw = match unsafe { capture::read(information.cast::<[u8; 4]>(), mode) } {
+            let raw = match information.read::<[u8; 4]>() {
                 Ok(v) => v,
                 Err(status) => return status,
             };
@@ -843,13 +810,7 @@ pub unsafe extern "C" fn NtSetInformationThread(
             if length as usize != size_of::<nk_ntabi::io::UNICODE_STRING>() {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract; `capture_unicode_string` probes user pointers.
-            let name = match unsafe {
-                capture::capture_unicode_string(
-                    information.cast::<nk_ntabi::io::UNICODE_STRING>(),
-                    mode,
-                )
-            } {
+            let name = match information.capture_unicode_string() {
                 Ok(n) => n,
                 Err(status) => return status,
             };

@@ -117,7 +117,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ob::object::ObDereferenceObjectDeferDelete),
     export!(Implemented, ob::handle::ObFindHandleForObject),
     export!(Implemented, ob::ObOpenObjectByName),
-    export!(Partial, ob::directory::NtDuplicateObject),
+    export!(Partial, crate::svc::nt::NtDuplicateObject),
     export!(Partial, crate::svc::zw::ZwDuplicateObject),
     export!(Implemented, crate::svc::zw::ZwOpenSymbolicLinkObject),
     export!(Implemented, crate::svc::zw::ZwQuerySymbolicLinkObject),

@@ -21,7 +21,6 @@ pub mod umpo;
 use crate::ke::spinlock::{Rank, SpinLock};
 use crate::mm::pool;
 use alloc::vec::Vec;
-use core::ffi::c_void;
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION, STATUS_BUFFER_TOO_SMALL,
@@ -238,27 +237,21 @@ const INTERNAL_SLEEP_STUDY_ROUTINES: u32 = 0x3F;
 /// a path for a request that fails, on which they report nothing.
 ///
 /// Any other level, or internal request, stops the system naming it.
-///
-/// # Safety
-/// `input` points to `input_length` readable bytes and `output` to
-/// `output_length` writable bytes; a device object an internal request
-/// names is null or live.
-pub unsafe extern "C" fn NtPowerInformation(
+pub fn power_information(
     level: i32,
-    input: *mut c_void,
+    input: crate::svc::capture::CallerInBuf,
     input_length: u32,
-    output: *mut c_void,
+    output: crate::svc::capture::CallerOutBuf,
     output_length: u32,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+    let mode = input.mode();
     let is_user = crate::svc::capture::is_user(mode);
     // As the pinned kernel: a null buffer has no length.
     let input_length = if input.is_null() { 0 } else { input_length };
     let output_length = if output.is_null() { 0 } else { output_length };
     if is_user {
         if input_length > 0
-            && let Err(st) =
-                crate::svc::capture::probe_read(input.addr(), input_length as usize, 1, mode)
+            && let Err(st) = input.probe_read(input_length as usize, 1)
         {
             return st;
         }
@@ -271,7 +264,7 @@ pub unsafe extern "C" fn NtPowerInformation(
     }
     // Helper to zero `output[..output_length]` safely under `mode` without
     // allocating unbounded pool memory or looping over multi-GiB user requests.
-    let zero_output = |dst: *mut c_void, len: u32| -> NTSTATUS {
+    let zero_output = |dst: crate::svc::capture::CallerOutBuf, len: u32| -> NTSTATUS {
         const MAX_ZERO_LEN: u32 = 64 * 1024;
         if dst.is_null() || len == 0 {
             return STATUS_SUCCESS;
@@ -279,28 +272,16 @@ pub unsafe extern "C" fn NtPowerInformation(
         if is_user && len > MAX_ZERO_LEN {
             return STATUS_INVALID_PARAMETER;
         }
-        if !is_user {
-            // SAFETY: kernel-mode caller's writable buffer of `len` bytes.
-            unsafe { dst.cast::<u8>().write_bytes(0, len as usize) };
-            return STATUS_SUCCESS;
-        }
         const CHUNK: usize = 4096;
         let zeros = [0u8; CHUNK];
         let mut off = 0usize;
         let total = len as usize;
         while off < total {
             let n = (total - off).min(CHUNK);
-            let Some(va) = dst.addr().checked_add(off) else {
+            if dst.addr().checked_add(off).is_none() {
                 return STATUS_ACCESS_VIOLATION;
-            };
-            // SAFETY: fault-protected copy to user memory.
-            if let Err(st) = unsafe {
-                crate::svc::capture::copy_to_caller(
-                    core::ptr::with_exposed_provenance_mut(va),
-                    &zeros[..n],
-                    mode,
-                )
-            } {
+            }
+            if let Err(st) = dst.offset(off).and_then(|d| d.copy_from_slice(&zeros[..n])) {
                 return st;
             }
             off += n;
@@ -316,8 +297,7 @@ pub unsafe extern "C" fn NtPowerInformation(
             let mut caps = [0u8; CAPS_SIZE as usize];
             caps[7] = 1; // SystemS5 = TRUE
             caps[68..72].copy_from_slice(&1u32.to_le_bytes()); // MinDeviceWakeState = PowerSystemWorking
-            // SAFETY: fault-protected copy of `CAPS_SIZE` bytes to caller's `output`.
-            match unsafe { crate::svc::capture::copy_to_caller(output.cast(), &caps, mode) } {
+            match output.copy_from_slice(&caps) {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
@@ -329,8 +309,7 @@ pub unsafe extern "C" fn NtPowerInformation(
             }
             let mut batt = [0u8; BATT_SIZE as usize];
             batt[0] = 1; // AcOnLine = TRUE, BatteryPresent = FALSE
-            // SAFETY: fault-protected copy of `BATT_SIZE` bytes to caller's `output`.
-            match unsafe { crate::svc::capture::copy_to_caller(output.cast(), &batt, mode) } {
+            match output.copy_from_slice(&batt) {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
@@ -343,10 +322,7 @@ pub unsafe extern "C" fn NtPowerInformation(
                 return STATUS_BUFFER_TOO_SMALL;
             }
             let mut raw = [0u8; 8];
-            let copied =
-                // SAFETY: fault-protected read of 8 bytes from caller's `input`.
-                unsafe { crate::svc::capture::copy_from_caller(&mut raw, input.cast(), mode) };
-            if let Err(st) = copied {
+            if let Err(st) = input.copy_to_slice(&mut raw) {
                 return st;
             }
             let reason = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
@@ -361,8 +337,7 @@ pub unsafe extern "C" fn NtPowerInformation(
             if output_length < 1 {
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            // SAFETY: fault-protected write of 1 byte to caller's `output`.
-            match unsafe { crate::svc::capture::write(output.cast::<u8>(), 0u8, mode) } {
+            match output.write(0u8) {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
@@ -375,18 +350,14 @@ pub unsafe extern "C" fn NtPowerInformation(
                 return STATUS_BUFFER_TOO_SMALL;
             }
             let mut guid = [0u8; 16];
-            // SAFETY: fault-protected read of the 16-byte power setting GUID.
-            let read_res =
-                unsafe { crate::svc::capture::copy_from_caller(&mut guid, input.cast(), mode) };
-            if let Err(st) = read_res {
+            if let Err(st) = input.copy_to_slice(&mut guid) {
                 return st;
             }
             let name = match crate::ex::wnf::get_or_create_power_setting_state(guid, is_user) {
                 Ok(n) => n,
                 Err(st) => return st,
             };
-            // SAFETY: fault-protected write of the 8-byte `WNF_STATE_NAME`.
-            match unsafe { crate::svc::capture::write(output.cast::<u64>(), name, mode) } {
+            match output.write(name) {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
@@ -419,11 +390,9 @@ pub unsafe extern "C" fn NtPowerInformation(
                     return STATUS_INVALID_PARAMETER;
                 }
                 let p = pdc_noop as *const () as usize;
-                // SAFETY: kernel-mode `output` is 160 bytes (`20 * size_of::<usize>()`).
-                unsafe {
-                    let dst = output.cast::<usize>();
-                    for i in 0..20 {
-                        dst.add(i).write_unaligned(p);
+                for i in 0..20 {
+                    if let Err(st) = output.write_at(i * core::mem::size_of::<usize>(), p) {
+                        return st;
                     }
                 }
                 STATUS_SUCCESS
@@ -446,12 +415,16 @@ pub unsafe extern "C" fn NtPowerInformation(
             if output.is_null() || output_length < 0x10 {
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            // SAFETY: kernel-mode caller's writable `output` (>= 16 bytes).
-            unsafe {
-                output.cast::<u8>().write_bytes(0, output_length as usize);
-                let flag_ptr = (&raw const POWER_STATE_FALSE).cast::<u8>() as usize;
-                output.cast::<usize>().write_unaligned(flag_ptr);
-                output.cast::<usize>().add(1).write_unaligned(flag_ptr);
+            let st = zero_output(output, output_length);
+            if st != STATUS_SUCCESS {
+                return st;
+            }
+            let flag_ptr = (&raw const POWER_STATE_FALSE).cast::<u8>() as usize;
+            if let Err(st) = output.write_at(0, flag_ptr) {
+                return st;
+            }
+            if let Err(st) = output.write_at(core::mem::size_of::<usize>(), flag_ptr) {
+                return st;
             }
             STATUS_SUCCESS
         }
@@ -472,8 +445,7 @@ pub unsafe extern "C" fn NtPowerInformation(
             if input_length < 8 {
                 return STATUS_INVALID_PARAMETER;
             }
-            // SAFETY: the caller's buffer, of at least eight bytes; fault-protected for `UserMode`.
-            let request = match unsafe { crate::svc::capture::read(input.cast::<u32>(), mode) } {
+            let request = match input.read::<u32>() {
                 Ok(r) => r,
                 Err(st) => return st,
             };
@@ -485,15 +457,16 @@ pub unsafe extern "C" fn NtPowerInformation(
                     if input_length < INTERNAL_DRIPS_INPUT {
                         return STATUS_INVALID_PARAMETER;
                     }
-                    // SAFETY: kernel-mode buffer holds the three fields; the
-                    // device is the caller's, null or live.
+                    let device = match input.read_at::<*mut DEVICE_OBJECT>(8) {
+                        Ok(d) => d,
+                        Err(st) => return st,
+                    };
+                    let flags = match input.read_at::<u32>(16) {
+                        Ok(f) => f,
+                        Err(st) => return st,
+                    };
+                    // SAFETY: kernel-mode caller's device pointer is null or live.
                     unsafe {
-                        let device = input
-                            .cast::<u8>()
-                            .add(8)
-                            .cast::<*mut DEVICE_OBJECT>()
-                            .read_unaligned();
-                        let flags = input.cast::<u8>().add(16).cast::<u32>().read_unaligned();
                         if request == INTERNAL_DRIPS_SET_DEVICE_FLAGS {
                             request::PoDirectedDripsSetDeviceFlags(device, flags)
                         } else {
@@ -619,8 +592,8 @@ pub fn test() -> Result<(), &'static str> {
     // A reason no driver logs, ruling out S1 and S4.
     const REASON: u32 = 0x4E4B_0001;
     let mut entry = [REASON, 0x9];
-    let null = core::ptr::null_mut::<c_void>();
-    let mut log = |length: u32, output: *mut c_void, output_length: u32| {
+    let null = core::ptr::null_mut::<core::ffi::c_void>();
+    let mut log = |length: u32, output: *mut core::ffi::c_void, output_length: u32| {
         // SAFETY: a local of at least the length given.
         unsafe {
             ZwPowerInformation(
@@ -701,20 +674,13 @@ pub use crate::svc::zw::ZwPowerInformation;
 
 /// `NtSetThreadExecutionState`: record per-thread display/system stay-awake state
 /// (`ARCH-C4`).
-///
-/// # Safety
-/// `previous_flags` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtSetThreadExecutionState(
+pub fn set_thread_execution_state(
     new_flags: u32,
-    previous_flags: *mut u32,
+    previous_flags: crate::svc::capture::CallerOut<u32>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
     let prev = crate::ke::thread::swap_execution_state(new_flags);
-    if !previous_flags.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write(previous_flags, prev, mode) } {
-            return st;
-        }
+    if let Err(st) = previous_flags.write_opt(prev) {
+        return st;
     }
     STATUS_SUCCESS
 }

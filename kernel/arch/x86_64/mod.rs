@@ -52,8 +52,8 @@ pub use cpu::{
 };
 pub use smp::{finish as smp_finish, prepare as smp_prepare};
 pub use user::{
-    KeUserModeCallback, NtCallbackReturn, NtContinue, NtContinueEx, NtRaiseException,
-    enter_user_mode,
+    KeUserModeCallback, NtCallbackReturn, continue_ex, continue_thread, enter_user_mode,
+    raise_exception,
 };
 #[cfg(feature = "selftest")]
 /// The hardware's own name for the processor running this code: its

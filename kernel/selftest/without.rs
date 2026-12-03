@@ -220,7 +220,7 @@ fn no_debugger() -> Result<(), &'static str> {
 }
 
 fn sysinfo_with_input() -> Result<(), &'static str> {
-    use crate::ex::sysinfo_ex::NtQuerySystemInformationEx as query;
+    use crate::svc::nt::NtQuerySystemInformationEx as query;
     use nk_ntabi::interrupt::GROUP_AFFINITY;
     use nk_ntabi::status::STATUS_INFO_LENGTH_MISMATCH;
     use nk_ntabi::sysinfo::{

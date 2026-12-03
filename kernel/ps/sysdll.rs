@@ -20,7 +20,6 @@ use nk_ntabi::disk::{
     IOCTL_DISK_GET_PARTITION_INFO_EX, PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT,
     PARTITION_STYLE_MBR,
 };
-use nk_ntabi::ke::KAPC_STATE;
 use nk_ntabi::status::*;
 use nk_ntabi::user::PS_SYSTEM_DLL_INIT_BLOCK;
 use nk_pe::exports::{Export, Exports};
@@ -477,18 +476,16 @@ pub unsafe fn map_into_process(
         MitigationAuditOptionsMap: [0; 3],
     };
     let init_block_va = ntdll_base + u64::from(exports.ldr_system_dll_init_block);
-    let mut apc_state = core::mem::MaybeUninit::<KAPC_STATE>::zeroed();
     // SAFETY: `process` is a live `EPROCESS`; `init_block_va` lies inside `ntdll.dll`'s `.mrdata`
     // (mapped WRITECOPY), and `mm::user::copy` fault-protects the write.
     let patch_res = unsafe {
-        super::process::KeStackAttachProcess(process, apc_state.as_mut_ptr());
-        let r = mm::user::copy(
-            core::ptr::with_exposed_provenance_mut(init_block_va as usize),
-            (&raw const init_block).cast::<u8>(),
-            size_of::<PS_SYSTEM_DLL_INIT_BLOCK>(),
-        );
-        super::process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
-        r
+        super::process::with_attached_process_ptr(process, || {
+            mm::user::copy(
+                core::ptr::with_exposed_provenance_mut(init_block_va as usize),
+                (&raw const init_block).cast::<u8>(),
+                size_of::<PS_SYSTEM_DLL_INIT_BLOCK>(),
+            )
+        })
     };
     if patch_res.is_err() {
         return Err(STATUS_ACCESS_VIOLATION);

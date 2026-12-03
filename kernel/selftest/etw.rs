@@ -13,14 +13,14 @@ use crate::etw::{
     WmiQueryTraceInformation, WmiTraceMessage,
 };
 use crate::ex::sysinfo::{
-    DbgkWerCaptureLiveKernelDump, MmIsDriverVerifying, NtQuerySystemInformation, PsGetVersion,
-    RtlQueryModuleInformation,
+    DbgkWerCaptureLiveKernelDump, MmIsDriverVerifying, PsGetVersion, RtlQueryModuleInformation,
 };
 use crate::io::wmi::{IoWMIDeviceObjectToProviderId, IoWMIRegistrationControl, IoWMIWriteEvent};
 use crate::ke::bugcheck::{
     KeBugCheckEx, KeDeregisterBugCheckReasonCallback, KeRegisterBugCheckReasonCallback,
     KiBugCheckData,
 };
+use crate::svc::nt::NtQuerySystemInformation;
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};

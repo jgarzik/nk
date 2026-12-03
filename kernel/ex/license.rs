@@ -8,27 +8,23 @@
 //! shows which policies a binary would have read.
 
 #![allow(non_snake_case)]
+#![deny(unsafe_code)]
 
-use core::ffi::c_void;
+use crate::svc::capture::{CallerIn, CallerOut, CallerOutBuf};
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_NOT_FOUND};
 
 /// `ZwQueryLicenseValue` (undocumented; `NtQueryLicenseValue` of
 /// `ntdll`): the type and data of the licence value `name`. There is
 /// none of any name.
-///
-/// # Safety
-/// `name` is null or points to a valid counted string.
-pub unsafe extern "C" fn NtQueryLicenseValue(
-    name: *const UNICODE_STRING,
-    _kind: *mut u32,
-    _data: *mut c_void,
+pub fn query_license_value(
+    name: CallerIn<UNICODE_STRING>,
+    _kind: CallerOut<u32>,
+    _data: CallerOutBuf,
     _data_size: u32,
-    _result_size: *mut u32,
+    _result_size: CallerOut<u32>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    // SAFETY: the caller's string; fault-protected for `UserMode`.
-    let name = match unsafe { crate::svc::capture::capture_unicode_string(name, mode) } {
+    let name = match name.capture_unicode_string() {
         Ok(n) => n,
         Err(status) => return status,
     };

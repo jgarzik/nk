@@ -3,7 +3,7 @@
 //! `create_port_with_params`, `finish_accept_server_port`).
 
 use super::msg::{
-    NtAlpcSendWaitReceivePort, capture_port_message, send_wait_receive_core,
+    alpc_send_wait_receive_port, capture_port_message, send_wait_receive_core,
     wait_for_inbox_message, write_port_message,
 };
 use super::port::{
@@ -19,7 +19,7 @@ use crate::mm::view;
 use crate::ob::object::ObRef;
 use crate::ob::{handle, object};
 use crate::ps;
-use crate::svc::capture;
+use crate::svc::capture::{self, CallerIn, CallerInOut, CallerInOutBuf, CallerOut};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -32,48 +32,37 @@ use nk_ntabi::status::*;
 
 /// `NtConnectPort` (8 args, 4 stack): legacy LPC connection (used by `smss.exe`
 /// and `ntdll!RtlConnectToSm`), delegated onto [`connect_core`].
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtConnectPort(
-    port_handle: *mut Handle,
-    port_name: *const UNICODE_STRING,
-    security_qos: *const SECURITY_QUALITY_OF_SERVICE,
-    client_view: *mut PORT_VIEW,
-    _server_view: *mut REMOTE_PORT_VIEW,
-    max_message_length: *mut u32,
-    connection_information: *mut u8,
-    connection_information_length: *mut u32,
+pub(crate) fn connect_port(
+    port_handle: CallerOut<Handle>,
+    port_name: CallerIn<UNICODE_STRING>,
+    security_qos: CallerIn<SECURITY_QUALITY_OF_SERVICE>,
+    client_view: CallerInOut<PORT_VIEW>,
+    _server_view: CallerOut<REMOTE_PORT_VIEW>,
+    max_message_length: CallerOut<u32>,
+    connection_information: CallerInOutBuf,
+    connection_information_length: CallerInOut<u32>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    let qos_imp = if security_qos.is_null() {
-        nk_alpc::SECURITY_IMPERSONATION
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { capture::read(security_qos, mode) } {
-            Ok(q) if q.Length >= 8 => q.ImpersonationLevel,
-            Ok(_) => nk_alpc::SECURITY_IMPERSONATION,
-            Err(st) => return st,
-        }
+    let mode = port_handle.mode();
+    let qos_imp = match security_qos.read_opt() {
+        Ok(Some(q)) if q.Length >= 8 => q.ImpersonationLevel,
+        Ok(_) => nk_alpc::SECURITY_IMPERSONATION,
+        Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let name = match unsafe { capture::capture_unicode_string(port_name, mode) } {
+    let name = match port_name.capture_unicode_string() {
         Ok(n) => n,
         Err(st) => return st,
     };
     let conn_len = if connection_information.is_null() || connection_information_length.is_null() {
         0usize
     } else {
-        // SAFETY: per the contract.
-        match unsafe { capture::read(connection_information_length, mode) } {
+        match connection_information_length.read() {
             Ok(n) => (n as usize).min(MAX_INLINE_MSG),
             Err(st) => return st,
         }
     };
     let conn_payload = if conn_len > 0 {
-        // SAFETY: per the contract.
-        match unsafe { capture::capture_bytes(connection_information, conn_len, mode) } {
+        match connection_information.capture_bytes(conn_len) {
             Ok(b) => b,
             Err(st) => return st,
         }
@@ -87,8 +76,7 @@ pub unsafe extern "C" fn NtConnectPort(
     let mut mapped_view: Option<(PORT_VIEW, u64)> = None;
     let mut client_section: Option<(ObRef, u64, usize)> = None;
     if !client_view.is_null() {
-        // SAFETY: per the contract.
-        let mut pv = match unsafe { capture::read(client_view, mode) } {
+        let mut pv = match client_view.read() {
             Ok(v) => v,
             Err(st) => return st,
         };
@@ -173,21 +161,14 @@ pub unsafe extern "C" fn NtConnectPort(
                     .and_then(|meta| meta.sections.iter().find(|s| s.id == sec_id))
                     .map_or(0u64, |s| s.remote_view_base);
                 pv.ViewRemoteBase = core::ptr::with_exposed_provenance_mut(remote_base as usize);
-                // SAFETY: per the contract.
-                let _ = unsafe { capture::write(client_view, pv, mode) };
+                let _ = client_view.write(pv);
             }
             if !connection_information.is_null() && !connection_information_length.is_null() {
                 let copy = payload.len().min(conn_len);
                 if copy > 0 {
-                    // SAFETY: per the contract.
-                    let _ = unsafe {
-                        capture::copy_to_caller(connection_information, &payload[..copy], mode)
-                    };
+                    let _ = connection_information.copy_from_slice(&payload[..copy]);
                 }
-                // SAFETY: per the contract.
-                let _ = unsafe {
-                    capture::write(connection_information_length, payload.len() as u32, mode)
-                };
+                let _ = connection_information_length.write(payload.len() as u32);
             }
             if !max_message_length.is_null() {
                 let max_l = STATE
@@ -196,21 +177,17 @@ pub unsafe extern "C" fn NtConnectPort(
                     .basic_info(connected.client_id)
                     .map(|i| i.3.min(u32::MAX as usize) as u32)
                     .unwrap_or(4096);
-                // SAFETY: per the contract.
-                let _ = unsafe { capture::write(max_message_length, max_l, mode) };
+                let _ = max_message_length.write(max_l);
             }
-            let h = match open_port_handle(connected.client_obj.as_ptr(), PORT_ALL_ACCESS, 0, mode)
-            {
+            let h = match open_port_handle(&connected.client_obj, PORT_ALL_ACCESS, 0, mode) {
                 Ok(h) => h,
                 Err(st) => {
                     unmap_client_view(mapped_view);
                     return st;
                 }
             };
-            // SAFETY: per the contract.
-            let wr = unsafe { capture::write(port_handle, Handle::from_u64(h), mode) };
-            if let Err(st) = wr {
-                let _ = handle::close_for(h, capture::handle_mode(mode));
+            if let Err(st) = port_handle.write(h) {
+                let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
                 unmap_client_view(mapped_view);
                 return st;
             }
@@ -233,88 +210,69 @@ pub unsafe extern "C" fn NtConnectPort(
 
 /// `NtCreatePort` (5 args, 1 stack): legacy LPC connection port creation,
 /// backed directly by [`create_port_with_params`].
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtCreatePort(
-    port_handle: *mut Handle,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+pub(crate) fn create_port(
+    port_handle: CallerOut<Handle>,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
     max_connection_info_length: u32,
     max_message_length: u32,
     _max_pool_usage: u32,
 ) -> NTSTATUS {
-    let mode = capture::mode();
     let max_len = (usize::try_from(max_message_length).unwrap_or(256))
         .max(usize::try_from(max_connection_info_length).unwrap_or(0) + size_of::<PORT_MESSAGE>())
         .clamp(size_of::<PORT_MESSAGE>(), MAX_INLINE_MSG);
-    // SAFETY: per the contract.
-    let oa = match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+    let oa = match object_attributes.capture_oa() {
         Ok(o) => o,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    unsafe { create_port_with_params(port_handle, oa, 0, max_len, mode) }
+    create_port_with_params(port_handle, oa, 0, max_len)
 }
 
 /// `NtRequestWaitReplyPort` (3 args): legacy synchronous LPC request/reply.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtRequestWaitReplyPort(
+pub(crate) fn request_wait_reply_port(
     port_handle: Handle,
-    request_message: *const PORT_MESSAGE,
-    reply_message: *mut PORT_MESSAGE,
+    request_message: CallerIn<PORT_MESSAGE>,
+    reply_message: CallerOut<PORT_MESSAGE>,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        NtAlpcSendWaitReceivePort(
-            port_handle,
-            ALPC_MSGFLG_SYNC_REQUEST | ALPC_MSGFLG_LPC_MODE,
-            request_message,
-            core::ptr::null_mut(),
-            reply_message,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null(),
-        )
-    }
+    let mode = request_message.mode();
+    alpc_send_wait_receive_port(
+        port_handle,
+        ALPC_MSGFLG_SYNC_REQUEST | ALPC_MSGFLG_LPC_MODE,
+        request_message,
+        CallerInOut::null(mode),
+        reply_message,
+        CallerInOut::null(mode),
+        CallerInOut::null(mode),
+        CallerIn::null(mode),
+    )
 }
 
 /// `NtReplyWaitReceivePort` (4 args): legacy LPC server loop.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtReplyWaitReceivePort(
+pub(crate) fn reply_wait_receive_port(
     port_handle: Handle,
-    port_context: *mut *mut c_void,
-    reply_message: *const PORT_MESSAGE,
-    receive_message: *mut PORT_MESSAGE,
+    port_context: CallerOut<*mut c_void>,
+    reply_message: CallerIn<PORT_MESSAGE>,
+    receive_message: CallerOut<PORT_MESSAGE>,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        NtReplyWaitReceivePortEx(
-            port_handle,
-            port_context,
-            reply_message,
-            receive_message,
-            core::ptr::null(),
-        )
-    }
+    let mode = port_context.mode();
+    reply_wait_receive_port_ex(
+        port_handle,
+        port_context,
+        reply_message,
+        receive_message,
+        CallerIn::null(mode),
+    )
 }
 
 /// `NtReplyWaitReceivePortEx` (5 args, 1 stack): legacy LPC server loop with
 /// optional timeout, delegated onto [`send_wait_receive_core`].
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtReplyWaitReceivePortEx(
+pub(crate) fn reply_wait_receive_port_ex(
     port_handle: Handle,
-    port_context: *mut *mut c_void,
-    reply_message: *const PORT_MESSAGE,
-    receive_message: *mut PORT_MESSAGE,
-    timeout: *const i64,
+    port_context: CallerOut<*mut c_void>,
+    reply_message: CallerIn<PORT_MESSAGE>,
+    receive_message: CallerOut<PORT_MESSAGE>,
+    timeout: CallerIn<i64>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = port_context.mode();
     let (port_obj, port_id) = match ref_port(port_handle, mode) {
         Ok(r) => r,
         Err(st) => return st,
@@ -324,35 +282,28 @@ pub unsafe extern "C" fn NtReplyWaitReceivePortEx(
     } else {
         ALPC_MSGFLG_LPC_MODE | ALPC_MSGFLG_REPLY_MESSAGE
     };
-    // SAFETY: per the contract.
-    unsafe {
-        send_wait_receive_core(
-            &port_obj,
-            port_id,
-            flags,
-            reply_message,
-            core::ptr::null_mut(),
-            receive_message,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            timeout,
-            port_context,
-            mode,
-        )
-    }
+    send_wait_receive_core(
+        &port_obj,
+        port_id,
+        flags,
+        reply_message,
+        CallerInOut::null(mode),
+        receive_message,
+        CallerInOut::null(mode),
+        CallerInOut::null(mode),
+        timeout,
+        port_context,
+    )
 }
 
 /// `NtListenPort` (2 args): legacy LPC listen — blocks on connection port
 /// `port_handle` until an `LPC_CONNECTION_REQUEST` arrives and copies it into
 /// `connection_request` (used by `lsass.exe` on `\SeLsaCommandPort`).
-///
-/// # Safety
-/// `connection_request` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtListenPort(
+pub(crate) fn listen_port(
     port_handle: Handle,
-    connection_request: *mut PORT_MESSAGE,
+    connection_request: CallerOut<PORT_MESSAGE>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = connection_request.mode();
     if connection_request.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -370,10 +321,7 @@ pub unsafe extern "C" fn NtListenPort(
         }
         release_handle_transfers(core::mem::take(&mut msg.extra_handles));
         if msg.msg_type == nk_ntabi::alpc::LPC_CONNECTION_REQUEST {
-            // SAFETY: per the contract.
-            return match unsafe {
-                write_port_message(connection_request, core::ptr::null_mut(), &msg, mode)
-            } {
+            return match write_port_message(connection_request, CallerInOut::null(mode), &msg) {
                 Ok(()) => {
                     record_delivered_sender(
                         port_id,
@@ -395,23 +343,18 @@ pub unsafe extern "C" fn NtListenPort(
 /// `NtAcceptConnectPort` (6 args, 2 stack): legacy LPC connection accept,
 /// bound to the `Connection` port that delivered `connection_request.MessageId`
 /// to the calling process (`ALPC-1`).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtAcceptConnectPort(
-    port_handle: *mut Handle,
+pub(crate) fn accept_connect_port(
+    port_handle: CallerOut<Handle>,
     port_context: *mut c_void,
-    connection_request: *const PORT_MESSAGE,
+    connection_request: CallerIn<PORT_MESSAGE>,
     accept_connection: u8,
-    _server_view: *mut PORT_VIEW,
-    _client_view: *mut REMOTE_PORT_VIEW,
+    _server_view: CallerInOut<PORT_VIEW>,
+    _client_view: CallerOut<REMOTE_PORT_VIEW>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
     if connection_request.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let (hdr, reply_payload) = match unsafe { capture_port_message(connection_request, mode) } {
+    let (hdr, reply_payload) = match capture_port_message(connection_request) {
         Ok(r) => r,
         Err(st) => return st,
     };
@@ -442,8 +385,7 @@ pub unsafe extern "C" fn NtAcceptConnectPort(
         }
         Err(e) => return alpc_err(e),
     };
-    // SAFETY: per the contract.
-    unsafe { finish_accept_server_port(srv_opt, port_handle, 0, ready_wake, mode) }
+    finish_accept_server_port(srv_opt, port_handle, 0, ready_wake)
 }
 
 /// `NtCompleteConnectPort` (1 arg): legacy LPC completion (no-op once
@@ -457,35 +399,29 @@ pub extern "C" fn NtCompleteConnectPort(port_handle: Handle) -> NTSTATUS {
 }
 
 /// `NtSecureConnectPort` (9 args): legacy LPC connect with optional server SID
-/// check. Delegates to [`NtConnectPort`].
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
+/// check. Delegates to [`connect_port`].
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtSecureConnectPort(
-    port_handle: *mut Handle,
-    port_name: *const UNICODE_STRING,
-    security_qos: *const SECURITY_QUALITY_OF_SERVICE,
-    client_view: *mut PORT_VIEW,
-    _required_server_sid: *mut c_void,
-    server_view: *mut REMOTE_PORT_VIEW,
-    max_message_length: *mut u32,
-    connection_information: *mut c_void,
-    connection_information_length: *mut u32,
+pub(crate) fn secure_connect_port(
+    port_handle: CallerOut<Handle>,
+    port_name: CallerIn<UNICODE_STRING>,
+    security_qos: CallerIn<SECURITY_QUALITY_OF_SERVICE>,
+    client_view: CallerInOut<PORT_VIEW>,
+    _required_server_sid: crate::svc::capture::CallerSelfDelimited,
+    server_view: CallerOut<REMOTE_PORT_VIEW>,
+    max_message_length: CallerOut<u32>,
+    connection_information: CallerInOutBuf,
+    connection_information_length: CallerInOut<u32>,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        NtConnectPort(
-            port_handle,
-            port_name,
-            security_qos,
-            client_view,
-            server_view,
-            max_message_length,
-            connection_information.cast(),
-            connection_information_length,
-        )
-    }
+    connect_port(
+        port_handle,
+        port_name,
+        security_qos,
+        client_view,
+        server_view,
+        max_message_length,
+        connection_information,
+        connection_information_length,
+    )
 }
 
 /// `LpcRequestPort`: send an asynchronous LPC datagram directly on a live port
@@ -508,24 +444,22 @@ pub unsafe extern "C" fn LpcRequestPort(
     }
     // SAFETY: verified live `ALPC_PORT_TYPE` object; take a reference across the call.
     let port_obj = unsafe { ObRef::<AlpcPort>::new_typed(port_object) };
-    // SAFETY: `port_obj` keeps `AlpcPort` alive.
-    let port_id = unsafe { (*port_obj.as_ptr()).id };
-    // SAFETY: kernel-mode pointers per contract.
-    unsafe {
-        send_wait_receive_core(
-            &port_obj,
-            port_id,
-            ALPC_MSGFLG_LPC_MODE,
-            request_message,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null(),
-            core::ptr::null_mut(),
-            nk_ntabi::io::KERNEL_MODE,
-        )
-    }
+    let port_id = port_obj.id;
+    let mode = nk_ntabi::io::KERNEL_MODE;
+    // SAFETY: kernel-mode pointer per contract.
+    let req = unsafe { CallerIn::new(request_message, mode) };
+    send_wait_receive_core(
+        &port_obj,
+        port_id,
+        ALPC_MSGFLG_LPC_MODE,
+        req,
+        CallerInOut::null(mode),
+        CallerOut::null(mode),
+        CallerInOut::null(mode),
+        CallerInOut::null(mode),
+        CallerIn::null(mode),
+        CallerOut::null(mode),
+    )
 }
 
 /// `LpcSendWaitReceivePort`: kernel-mode LPC/ALPC send/receive directly on a
@@ -552,70 +486,61 @@ pub unsafe extern "C" fn LpcSendWaitReceivePort(
     }
     // SAFETY: verified live `ALPC_PORT_TYPE` object; take a reference across the call.
     let port_obj = unsafe { ObRef::<AlpcPort>::new_typed(port_object) };
-    // SAFETY: `port_obj` keeps `AlpcPort` alive.
-    let port_id = unsafe { (*port_obj.as_ptr()).id };
+    let port_id = port_obj.id;
+    let mode = nk_ntabi::io::KERNEL_MODE;
     // SAFETY: kernel-mode pointers per contract.
-    unsafe {
-        send_wait_receive_core(
-            &port_obj,
-            port_id,
-            flags | ALPC_MSGFLG_LPC_MODE,
-            send_message,
-            core::ptr::null_mut(),
-            receive_message,
-            buffer_length,
-            core::ptr::null_mut(),
-            timeout,
-            core::ptr::null_mut(),
-            nk_ntabi::io::KERNEL_MODE,
+    let (send, recv, blen, to) = unsafe {
+        (
+            CallerIn::new(send_message, mode),
+            CallerOut::new(receive_message, mode),
+            CallerInOut::new(buffer_length, mode),
+            CallerIn::new(timeout, mode),
         )
-    }
+    };
+    send_wait_receive_core(
+        &port_obj,
+        port_id,
+        flags | ALPC_MSGFLG_LPC_MODE,
+        send,
+        CallerInOut::null(mode),
+        recv,
+        blen,
+        CallerInOut::null(mode),
+        to,
+        CallerOut::null(mode),
+    )
 }
 
 /// `NtCreateWaitablePort`: create a waitable LPC/ALPC connection port
-/// (imported by `dwmredir.dll`; delegates to [`NtCreatePort`]).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtCreateWaitablePort(
-    port_handle: *mut Handle,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+/// (imported by `dwmredir.dll`; delegates to [`create_port`]).
+pub(crate) fn create_waitable_port(
+    port_handle: CallerOut<Handle>,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
     max_connection_info_length: u32,
     max_message_length: u32,
     max_pool_usage: u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        NtCreatePort(
-            port_handle,
-            object_attributes,
-            max_connection_info_length,
-            max_message_length,
-            max_pool_usage,
-        )
-    }
+    create_port(
+        port_handle,
+        object_attributes,
+        max_connection_info_length,
+        max_message_length,
+        max_pool_usage,
+    )
 }
 
 /// `NtReplyPort`: send an LPC reply on `port_handle` (imported by
 /// `dwmredir.dll`).
-///
-/// # Safety
-/// `reply_message` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtReplyPort(
-    port_handle: Handle,
-    reply_message: *const PORT_MESSAGE,
-) -> NTSTATUS {
-    // SAFETY: per the contract; `NtAlpcSendWaitReceivePort` with send-only.
-    unsafe {
-        NtAlpcSendWaitReceivePort(
-            port_handle,
-            ALPC_MSGFLG_LPC_MODE,
-            reply_message,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null(),
-        )
-    }
+pub(crate) fn reply_port(port_handle: Handle, reply_message: CallerIn<PORT_MESSAGE>) -> NTSTATUS {
+    let mode = reply_message.mode();
+    alpc_send_wait_receive_port(
+        port_handle,
+        ALPC_MSGFLG_LPC_MODE,
+        reply_message,
+        CallerInOut::null(mode),
+        CallerOut::null(mode),
+        CallerInOut::null(mode),
+        CallerInOut::null(mode),
+        CallerIn::null(mode),
+    )
 }

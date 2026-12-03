@@ -1533,21 +1533,18 @@ impl Copies {
 }
 
 /// [`NtQuerySecurityObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwquerysecurityobject).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQuerySecurityObject(
+pub fn query_security_object(
     handle: nk_ntabi::ob::Handle,
     security_information: u32,
-    security_descriptor: *mut u8,
+    security_descriptor: crate::svc::capture::CallerOutBuf,
     length: u32,
-    length_needed: *mut u32,
+    length_needed: crate::svc::capture::CallerOut<u32>,
 ) -> NTSTATUS {
     use crate::ob::{handle as ob_handle, object as ob_object, security as ob_sec};
     const READ_CONTROL: u32 = 0x0002_0000;
     const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
     const SACL_SECURITY_INFORMATION: u32 = 0x0000_0008;
-    let mode = crate::svc::capture::mode();
+    let mode = security_descriptor.mode();
     let mut req_access = 0u32;
     if (security_information & !SACL_SECURITY_INFORMATION) != 0 {
         req_access |= READ_CONTROL;
@@ -1613,23 +1610,16 @@ pub unsafe extern "C" fn NtQuerySecurityObject(
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     let needed = filtered.len() as u32;
-    if !length_needed.is_null() {
-        // SAFETY: per the contract.
-        let wr = unsafe { crate::svc::capture::write(length_needed, needed, mode) };
-        if let Err(st) = wr {
-            return st;
-        }
+    if let Err(st) = length_needed.write_opt(needed) {
+        return st;
     }
     if length < needed {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    if !filtered.is_empty() {
-        // SAFETY: per the contract; `copy_to_caller` probes user pointers.
-        let cp =
-            unsafe { crate::svc::capture::copy_to_caller(security_descriptor, &filtered, mode) };
-        if let Err(st) = cp {
-            return st;
-        }
+    if !filtered.is_empty()
+        && let Err(st) = security_descriptor.copy_from_slice(&filtered)
+    {
+        return st;
     }
     STATUS_SUCCESS
 }
@@ -1812,13 +1802,10 @@ pub(crate) unsafe fn capture_sd(descriptor: *const c_void, mode: i8) -> Result<C
 /// replace the parts of the object's security descriptor that `information`
 /// names with those of `descriptor`, checking the handle's granted access and
 /// capturing `descriptor` according to `PreviousMode`.
-///
-/// # Safety
-/// `descriptor` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtSetSecurityObject(
+pub fn set_security_object(
     handle: nk_ntabi::ob::Handle,
     information: u32,
-    descriptor: *const c_void,
+    descriptor: crate::svc::capture::CallerSelfDelimited,
 ) -> NTSTATUS {
     use crate::ob::handle;
     use crate::svc::capture;
@@ -1831,7 +1818,7 @@ pub unsafe extern "C" fn NtSetSecurityObject(
     const WRITE_OWNER: u32 = 0x0008_0000;
     const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
 
-    let mode = capture::mode();
+    let mode = descriptor.mode();
     let mut req_access = 0u32;
     if (information
         & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION))
@@ -1845,8 +1832,7 @@ pub unsafe extern "C" fn NtSetSecurityObject(
     if (information & SACL_SECURITY_INFORMATION) != 0 {
         req_access |= ACCESS_SYSTEM_SECURITY;
     }
-    // SAFETY: per the contract; `capture_sd` probes user pointers when `UserMode`.
-    let captured = match unsafe { capture_sd(descriptor, mode) } {
+    let captured = match descriptor.capture_sd() {
         Ok(c) => c,
         Err(status) => return status,
     };
@@ -1950,33 +1936,26 @@ pub(crate) unsafe fn set_default_object_security(
     let new = unsafe { prepare_security_update(descriptor, information, generic_mapping)? };
     // SAFETY: per the contract.
     unsafe {
-        let old_ref = crate::ob::security::reference(body);
+        let old_ref = crate::ob::security::SdRef::get(body);
         let merged = {
-            let old = if old_ref.is_null() {
-                Copies::empty()
-            } else {
-                match Copies::of(old_ref) {
+            let old = match old_ref.as_ref() {
+                None => Copies::empty(),
+                Some(sd) => match Copies::of(sd.as_ptr()) {
                     Some(c) => c,
-                    None => {
-                        crate::ob::security::release(old_ref);
-                        return Err(STATUS_INSUFFICIENT_RESOURCES);
-                    }
-                }
+                    None => return Err(STATUS_INSUFFICIENT_RESOURCES),
+                },
             };
             let parts = old.parts().replaced(&new.parts(), information);
             let needed = parts.relative_length();
-            let result = match crate::rt::try_vec_with_capacity::<u8>(needed) {
+            match crate::rt::try_vec_with_capacity::<u8>(needed) {
                 Ok(mut buf) => {
                     buf.resize(needed, 0);
                     parts.write_relative(&mut buf).ok().map(|_| buf)
                 }
                 Err(_) => None,
-            };
-            if !old_ref.is_null() {
-                crate::ob::security::release(old_ref);
             }
-            result
         };
+        drop(old_ref);
         let Some(bytes) = merged else {
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         };
@@ -2005,16 +1984,12 @@ pub(crate) unsafe fn query_default_object_security(
     }
     // SAFETY: per the contract.
     unsafe {
-        let sd = crate::ob::security::reference(body);
-        if sd.is_null() {
+        let Some(sd) = crate::ob::security::SdRef::get(body) else {
             length.write_unaligned(0);
             return STATUS_SUCCESS;
-        }
-        let mut sd_ptr = sd.cast::<c_void>();
-        let st =
-            descriptor::SeQuerySecurityDescriptorInfo(information, out, length, &raw mut sd_ptr);
-        crate::ob::security::release(sd);
-        st
+        };
+        let mut sd_ptr = sd.as_mut_ptr().cast::<c_void>();
+        descriptor::SeQuerySecurityDescriptorInfo(information, out, length, &raw mut sd_ptr)
     }
 }
 
@@ -2039,14 +2014,14 @@ pub(crate) unsafe fn capture_self_relative_bytes(
     Ok(buf)
 }
 
-/// Safe wrapper around [`assign_created_sd`] for a [`crate::svc::capture::CallerInBuf`]
+/// Safe wrapper around [`assign_created_sd`] for a [`crate::svc::capture::CallerSelfDelimited`]
 /// explicit security descriptor and static [`nk_ntabi::ob::GENERIC_MAPPING`].
 pub fn assign_created_sd_from_caller(
-    explicit: crate::svc::capture::CallerInBuf,
+    explicit: crate::svc::capture::CallerSelfDelimited,
     is_directory: bool,
     mapping: &nk_ntabi::ob::GENERIC_MAPPING,
 ) -> Result<Option<Vec<u8>>, NTSTATUS> {
-    // SAFETY: `CallerInBuf` satisfies `explicit.mode()`; `mapping` is a live reference.
+    // SAFETY: `CallerSelfDelimited` satisfies `explicit.mode()`; `mapping` is a live reference.
     unsafe {
         assign_created_sd(
             explicit.as_raw().cast(),
@@ -2098,15 +2073,9 @@ pub unsafe fn assign_created_sd_with_parent(
     };
     let parent_copies = parent_body.and_then(|p| {
         // SAFETY: per the contract, `p` is a live object body.
-        let psd = unsafe { crate::ob::security::reference(p) };
-        if psd.is_null() {
-            return None;
-        }
-        // SAFETY: `psd` is a referenced self-relative SD.
-        let copies = unsafe { Copies::of(psd.cast()) };
-        // SAFETY: release reference acquired above.
-        unsafe { crate::ob::security::release(psd) };
-        copies
+        let psd = unsafe { crate::ob::security::SdRef::get(p) }?;
+        // SAFETY: `psd` holds a referenced self-relative SD.
+        unsafe { Copies::of(psd.as_ptr()) }
     });
     let captured = if explicit.is_null() {
         None

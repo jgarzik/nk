@@ -11,6 +11,7 @@
 
 use crate::ke::{irql, smp, time};
 use crate::mm::user::{LOWEST_USER_ADDRESS, USER_PROBE_ADDRESS};
+use crate::svc::capture::{self, CallerInOutBuf, CallerOut};
 use crate::{kd, ldr, mm, rtl};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -385,25 +386,19 @@ const MAX_SYSTEM_INFO_CLASS: u32 = 228;
 /// touching `return_length`, as Windows does. Known Windows classes NK
 /// does not yet implement stop the system naming the class. Without
 /// memory to list modules, class 11 returns `STATUS_INSUFFICIENT_RESOURCES`.
-///
-/// # Safety
-/// `buffer` is writable for `length` bytes, and `return_length` is null
-/// or writable.
-pub unsafe extern "C" fn NtQuerySystemInformation(
+pub fn query_system_information(
     class: u32,
-    buffer: *mut c_void,
+    caller_buffer: CallerInOutBuf,
     length: u32,
-    return_length: *mut u32,
+    return_length: CallerOut<u32>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if crate::svc::capture::is_user(mode) {
-        if let Err(status) =
-            crate::svc::capture::probe_read(buffer.addr(), length as usize, 1, mode)
-        {
+    let mode = caller_buffer.mode();
+    if capture::is_user(mode) {
+        if let Err(status) = caller_buffer.probe_read(length as usize, 1) {
             return status;
         }
         if !return_length.is_null()
-            && let Err(status) = crate::svc::capture::probe_read(return_length.addr(), 4, 1, mode)
+            && let Err(status) = capture::probe_read(return_length.as_raw().addr(), 4, 1, mode)
         {
             return status;
         }
@@ -414,7 +409,7 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
     // allocation.
     const MAX_USER_SYSINFO_LEN: u32 = 16 * 1024 * 1024;
     let mut staged = Vec::new();
-    let target = if crate::svc::capture::is_user(mode) && length > 0 {
+    let target = if capture::is_user(mode) && length > 0 {
         if length > MAX_USER_SYSINFO_LEN {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -423,17 +418,14 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
         }
         staged.resize(length as usize, 0);
         // Preserve caller bytes in padding/input fields (e.g. FirmwareTable).
-        // SAFETY: probed above.
-        let copied =
-            unsafe { crate::svc::capture::copy_from_caller(&mut staged, buffer.cast(), mode) };
-        if let Err(status) = copied {
+        if let Err(status) = caller_buffer.copy_to_slice(&mut staged) {
             return status;
         }
         staged.as_mut_ptr()
     } else {
-        buffer.cast::<u8>()
+        caller_buffer.as_raw_mut()
     };
-    let buffer_orig = buffer.cast::<u8>();
+    let buffer_orig = caller_buffer.as_raw_mut();
     let buffer = target;
     let fixed = |rule: Fixed, write: &dyn Fn()| {
         let answer = rule.answer(length);
@@ -562,22 +554,15 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
             unsafe { buffer.write(1) };
         }),
         SYSTEM_FIRMWARE_TABLE_INFORMATION_CLASS => {
-            // SAFETY: per the contract.
+            // SAFETY: `buffer` is staged kernel storage or a kernel caller buffer.
             let (status, reported) = unsafe { super::firmware::query_table(buffer, length) };
             if !staged.is_empty()
-                && let Err(err) =
-                    // SAFETY: probed above.
-                    unsafe {
-                        crate::svc::capture::copy_to_caller(buffer_orig, &staged, mode)
-                    }
+                && let Err(err) = caller_buffer.copy_from_slice(&staged)
             {
                 return err;
             }
             if let Some(reported) = reported
-                && !return_length.is_null()
-                && let Err(err) =
-                    // SAFETY: per the contract; fault-protected for `UserMode`.
-                    unsafe { crate::svc::capture::write(return_length, reported, mode) }
+                && let Err(err) = return_length.write_opt(reported)
             {
                 return err;
             }
@@ -982,17 +967,11 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
         )),
     };
     if !staged.is_empty()
-        && let Err(err) =
-            // SAFETY: probed above.
-            unsafe { crate::svc::capture::copy_to_caller(buffer_orig, &staged, mode) }
+        && let Err(err) = caller_buffer.copy_from_slice(&staged)
     {
         return err;
     }
-    if !return_length.is_null()
-        && let Err(err) =
-            // SAFETY: per the contract; fault-protected for `UserMode`.
-            unsafe { crate::svc::capture::write(return_length, reported, mode) }
-    {
+    if let Err(err) = return_length.write_opt(reported) {
         return err;
     }
     status
@@ -1251,23 +1230,15 @@ fn require_set_privilege(luid: u64, mode: i8) -> Result<(), NTSTATUS> {
 /// handler registration `0x4B`) are restricted to `KernelMode`. Privileged
 /// user-mode classes (`38`, `39`, `47`, `48`, `82`) check the corresponding
 /// Windows privilege and capture user buffers via `svc::capture`.
-///
-/// # Safety
-/// `information` is null or readable/writable for `length` bytes matching
-/// `PreviousMode`; for kernel-pointer classes it holds valid kernel pointers.
-pub unsafe extern "C" fn NtSetSystemInformation(
-    class: u32,
-    information: *mut c_void,
-    length: u32,
-) -> NTSTATUS {
+pub fn set_system_information(class: u32, information: CallerInOutBuf, length: u32) -> NTSTATUS {
     use nk_ntabi::sysinfo::{
         SYSTEM_ENTROPY_INTERRUPT_TIMING_INFORMATION_CLASS, SYSTEM_ENTROPY_TIMING_INFORMATION,
         SYSTEM_GDI_DRIVER_INFORMATION, SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS,
         SYSTEM_THREAD_CID_PRIORITY_INFORMATION,
     };
 
-    let mode = crate::svc::capture::mode();
-    let is_user = crate::svc::capture::is_user(mode);
+    let mode = information.mode();
+    let is_user = capture::is_user(mode);
 
     if class == SYSTEM_ENTROPY_INTERRUPT_TIMING_INFORMATION_CLASS {
         if is_user {
@@ -1281,10 +1252,11 @@ pub unsafe extern "C" fn NtSetSystemInformation(
         // SAFETY: kernel-mode buffer of the exact structure length.
         let request = unsafe {
             information
+                .as_raw_mut()
                 .cast::<SYSTEM_ENTROPY_TIMING_INFORMATION>()
                 .read_unaligned()
         };
-        // SAFETY: per the contract, the driver's routines.
+        // SAFETY: kernel-mode caller contract, the driver's routines.
         return unsafe {
             crate::ke::entropy::register(
                 request.EntropyRoutine.addr(),
@@ -1302,10 +1274,7 @@ pub unsafe extern "C" fn NtSetSystemInformation(
         if information.is_null() || length as usize != size_of::<nk_ntabi::io::UNICODE_STRING>() {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
-        // SAFETY: per the contract; `capture_unicode_string` probes user pointers.
-        let wide = match unsafe {
-            crate::svc::capture::capture_unicode_string(information.cast(), mode)
-        } {
+        let wide = match information.capture_unicode_string() {
             Ok(v) if !v.is_empty() => v,
             Ok(_) => return STATUS_INVALID_PARAMETER,
             Err(st) => return st,
@@ -1329,7 +1298,9 @@ pub unsafe extern "C" fn NtSetSystemInformation(
         if information.is_null() || length as usize != size_of::<SYSTEM_GDI_DRIVER_INFORMATION>() {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
-        let info_ptr = information.cast::<SYSTEM_GDI_DRIVER_INFORMATION>();
+        let info_ptr = information
+            .as_raw_mut()
+            .cast::<SYSTEM_GDI_DRIVER_INFORMATION>();
         let mut section: *mut c_void = core::ptr::null_mut();
         let mut base: *mut c_void = core::ptr::null_mut();
         // Class 26 (`SystemLoadGdiDriverInformation`) loads into session space;
@@ -1403,7 +1374,12 @@ pub unsafe extern "C" fn NtSetSystemInformation(
             return STATUS_INFO_LENGTH_MISMATCH;
         }
         // SAFETY: kernel-mode buffer holds a `SectionPointer`.
-        let section = unsafe { information.cast::<*mut c_void>().read_unaligned() };
+        let section = unsafe {
+            information
+                .as_raw_mut()
+                .cast::<*mut c_void>()
+                .read_unaligned()
+        };
         // SAFETY: `section` came from class 26 / 54 (or is null).
         return unsafe { crate::mm::MmUnloadSystemImage(section) };
     }
@@ -1419,13 +1395,7 @@ pub unsafe extern "C" fn NtSetSystemInformation(
         {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
-        // SAFETY: fault-protected read of `SYSTEM_THREAD_CID_PRIORITY_INFORMATION`.
-        let req = match unsafe {
-            crate::svc::capture::read(
-                information.cast::<SYSTEM_THREAD_CID_PRIORITY_INFORMATION>(),
-                mode,
-            )
-        } {
+        let req = match information.read::<SYSTEM_THREAD_CID_PRIORITY_INFORMATION>() {
             Ok(r) => r,
             Err(st) => return st,
         };
@@ -1473,8 +1443,7 @@ pub unsafe extern "C" fn NtSetSystemInformation(
         if information.is_null() || length != 4 {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
-        // SAFETY: probe caller's 4-byte input buffer.
-        if let Err(st) = unsafe { crate::svc::capture::read(information.cast::<u32>(), mode) } {
+        if let Err(st) = information.read::<u32>() {
             return st;
         }
         return STATUS_SUCCESS;
@@ -1495,9 +1464,7 @@ pub unsafe extern "C" fn NtSetSystemInformation(
         if !nk_ntabi::status::nt_success(assign_st) {
             return assign_st;
         }
-        // SAFETY: per the contract; fault-protected for `UserMode`.
-        let st = unsafe { crate::svc::capture::write(information.cast::<u32>(), sid, mode) };
-        if let Err(st) = st {
+        if let Err(st) = information.write::<u32>(sid) {
             return st;
         }
         return STATUS_SUCCESS;
@@ -1525,7 +1492,9 @@ pub unsafe extern "C" fn NtSetSystemInformation(
             return STATUS_ACCESS_DENIED;
         }
         // SAFETY: kernel-mode caller per check above.
-        return unsafe { super::firmware::register_provider(information, length) };
+        return unsafe {
+            super::firmware::register_provider(information.as_raw_mut().cast(), length)
+        };
     }
     if is_user {
         if crate::kd::trace_miss() {

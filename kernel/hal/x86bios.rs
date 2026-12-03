@@ -7,6 +7,7 @@
 //! `dxgkrnl.sys` to take the UEFI GOP path.
 
 #![allow(non_snake_case)]
+#![deny(unsafe_code)]
 
 use core::ffi::c_void;
 use nk_ntabi::status::{NTSTATUS, STATUS_NOT_SUPPORTED};

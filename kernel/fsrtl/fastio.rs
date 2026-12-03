@@ -21,9 +21,7 @@
 //! FALSE.
 
 use crate::cc;
-use crate::ex::resource::*;
 use crate::io::fs::{IoGetTopLevelIrp, IoSetTopLevelIrp};
-use crate::ke::mutex::{KeEnterCriticalRegion, KeLeaveCriticalRegion};
 use core::ffi::c_void;
 use nk_ntabi::cc::*;
 use nk_ntabi::ex::ERESOURCE;
@@ -80,35 +78,32 @@ unsafe fn report(iosb: *mut IO_STATUS_BLOCK, status: NTSTATUS, information: usiz
     };
 }
 
-/// Take `resource` shared or exclusive in a critical region; false (the
-/// region left) if it cannot be had without waiting.
+/// Take `resource` shared or exclusive in a critical region; `None` (with the
+/// critical region left) if it cannot be had without waiting.
+///
+/// The returned tuple drops [`ResourceGuard`] before [`CriticalRegionGuard`],
+/// matching Windows' release-then-leave-critical-region ordering.
 ///
 /// # Safety
 /// `resource` is an initialised resource.
-unsafe fn take(resource: *mut ERESOURCE, exclusive: bool, wait: bool) -> bool {
-    KeEnterCriticalRegion();
+unsafe fn take(
+    resource: *mut ERESOURCE,
+    exclusive: bool,
+    wait: bool,
+) -> Option<(
+    crate::ex::resource::ResourceGuard,
+    crate::ke::mutex::CriticalRegionGuard,
+)> {
+    let crit = crate::ke::mutex::CriticalRegionGuard::enter();
     // SAFETY: per the contract.
-    let got = unsafe {
+    let res = unsafe {
         if exclusive {
-            ExAcquireResourceExclusiveLite(resource, u8::from(wait))
+            crate::ex::resource::ResourceGuard::acquire_exclusive(resource, wait)
         } else {
-            ExAcquireResourceSharedLite(resource, u8::from(wait))
+            crate::ex::resource::ResourceGuard::acquire_shared(resource, wait)
         }
-    } != 0;
-    if !got {
-        KeLeaveCriticalRegion();
-    }
-    got
-}
-
-/// Give back what [`take`] took.
-///
-/// # Safety
-/// The thread holds `resource` from [`take`].
-unsafe fn give(resource: *mut ERESOURCE) {
-    // SAFETY: per the contract.
-    unsafe { ExReleaseResourceLite(resource) };
-    KeLeaveCriticalRegion();
+    }?;
+    Some((res, crit))
 }
 
 /// Run `f` with the top-level IRP set to the fast-I/O value.
@@ -152,9 +147,9 @@ unsafe fn read_path(
         }
         let h = header(file);
         let resource = (*h).Resource;
-        if !take(resource, false, wait) {
+        let Some(_held) = take(resource, false, wait) else {
             return 0;
-        }
+        };
         let done = 'body: {
             if !possible(file) {
                 break 'body false;
@@ -175,7 +170,6 @@ unsafe fn read_path(
                 Ok(false) | Err(_) => false,
             }
         };
-        give(resource);
         u8::from(done)
     }
 }
@@ -315,9 +309,9 @@ unsafe fn write_path(
         let append = requested == -1;
         let valid = (&raw const (*h).ValidDataLength).read();
         let exclusive = append || requested + i64::from(length) > valid;
-        if !take(resource, exclusive, wait) {
+        let Some(_held) = take(resource, exclusive, wait) else {
             return 0;
-        }
+        };
         let done = 'body: {
             if !possible(file) {
                 break 'body false;
@@ -337,13 +331,9 @@ unsafe fn write_path(
             }
             let grows = end > size;
             let set = |field: *mut i64, value: i64| {
-                if !paging.is_null() {
-                    ExAcquireResourceExclusiveLite(paging, 1);
-                }
+                let _pg = (!paging.is_null())
+                    .then(|| crate::ex::resource::ResourceGuard::acquire_exclusive(paging, true));
                 field.write(value);
-                if !paging.is_null() {
-                    ExReleaseResourceLite(paging);
-                }
             };
             if grows {
                 set(&raw mut (*h).FileSize, end);
@@ -379,7 +369,6 @@ unsafe fn write_path(
             report(iosb, STATUS_SUCCESS, length as usize);
             true
         };
-        give(resource);
         u8::from(done)
     }
 }

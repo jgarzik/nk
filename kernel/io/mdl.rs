@@ -1039,13 +1039,12 @@ pub unsafe extern "C" fn MmProbeAndLockProcessPages(
     access_mode: i8,
     operation: u32,
 ) {
-    let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
-    // SAFETY: `process` is live per the contract; we detach before raising.
+    // SAFETY: `process` is live per the contract; `with_attached_process_ptr`
+    // guarantees detach before we raise.
     let result = unsafe {
-        crate::ps::process::KeStackAttachProcess(process, apc_state.as_mut_ptr());
-        let res = probe_and_lock(mdl, access_mode, operation);
-        crate::ps::process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
-        res
+        crate::ps::process::with_attached_process_ptr(process, || {
+            probe_and_lock(mdl, access_mode, operation)
+        })
     };
     if let Err(status) = result {
         // SAFETY: raises an SEH exception into the caller's handler.

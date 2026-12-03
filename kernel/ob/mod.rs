@@ -696,6 +696,17 @@ pub unsafe fn check_access(
     unsafe { check_access_with_prev(body, desired, 0, mode, force_access_check) }
 }
 
+/// Safe typed wrapper around [`check_access`] for an owned [`object::ObRef<T>`].
+pub fn check_access_typed<T: object::TypedBody>(
+    obj: &object::ObRef<T>,
+    desired: u32,
+    mode: i8,
+    force_access_check: bool,
+) -> Result<u32, NTSTATUS> {
+    // SAFETY: `obj` owns a live OB reference to a `T::TYPE` object.
+    unsafe { check_access(obj.as_ptr().cast(), desired, mode, force_access_check) }
+}
+
 /// Like [`check_access`], carrying `previously_granted` rights forward from a
 /// `ParseProcedure` (`ACCESS_STATE.PreviouslyGrantedAccess`).
 ///
@@ -766,6 +777,33 @@ pub unsafe fn open_by_name(
         )
     }?;
     Ok((obj, granted))
+}
+
+/// Safe typed wrapper around [`open_by_name`] for objects without a custom
+/// parse context.
+pub fn open_by_name_typed<T: object::TypedBody>(
+    root: *mut core::ffi::c_void,
+    path: &[u16],
+    attributes: u32,
+    desired_access: u32,
+    mode: i8,
+) -> Result<(ObRef<T>, u32), NTSTATUS> {
+    // SAFETY: `parse_context` is null; `open_by_name` validates `root`, `path`,
+    // and that the opened object has type `T::TYPE`.
+    let (obj, granted) = unsafe {
+        open_by_name(
+            root,
+            path,
+            attributes,
+            Some(T::TYPE),
+            desired_access,
+            mode,
+            core::ptr::null_mut(),
+        )
+    }?;
+    // SAFETY: `open_by_name` verified `T::TYPE`; transfer the owned reference.
+    let typed = unsafe { ObRef::<T>::adopt_typed(obj.into_raw().cast::<T>()) };
+    Ok((typed, granted))
 }
 
 /// Like [`open_by_name`], forwarding a caller-provided `ACCESS_STATE` (or
@@ -1169,36 +1207,39 @@ pub fn create_directory_with_sd_as(
 
 /// Make an event object (`event_type` 0 for notification, 1 for
 /// synchronization, initial signal state `initial_state`): called
-/// `path` (absolute, or relative to the directory object `start`), or
-/// without a name if `path` is empty. `permanent` is `OBJ_PERMANENT`.
-/// Insert an already-allocated object `body` of type `ty` into the namespace
-/// at `path` (relative to `start`), optionally opening an existing object of
-/// the same type when `open_if` (`OBJ_OPENIF`) is set. On `Ok((existing, true))`,
-/// returns a new reference to `existing`; on `Ok((body, false))`, the namespace
-/// now holds its own reference to `body`.
+/// Safe typed wrapper around [`insert_named_as`].
 ///
-/// # Safety
-/// `body` is a live object of type `ty` allocated via `object::create` or
-/// `object::create_named`.
-pub unsafe fn insert_named(
-    start: Option<*mut u8>,
+/// Inserts `obj` into the object namespace (checking `T::TYPE` on `OBJ_OPENIF`
+/// collisions) and returns `(target, existed)`. When `existed` is `true`,
+/// `obj` is dropped and the returned `ObRef<T>` references the pre-existing
+/// object.
+pub fn insert_named_typed<T: object::TypedBody>(
+    start: Option<&ObRef>,
     path: &[u16],
-    body: *mut u8,
-    ty: &object::ObjectType,
+    obj: ObRef<T>,
     permanent: bool,
     open_if: bool,
-) -> Result<(*mut u8, bool), NTSTATUS> {
-    // SAFETY: per the contract.
-    unsafe {
+    mode: i8,
+) -> Result<(ObRef<T>, bool), NTSTATUS> {
+    // SAFETY: `obj` is a live `T::TYPE` object and `start` (if `Some`) is a live
+    // OB object; `insert_named_as` enforces `T::TYPE` on existing entries.
+    match unsafe {
         insert_named_as(
-            start,
+            start.map(ObRef::body),
             path,
-            body,
-            ty,
+            obj.as_ptr().cast(),
+            T::TYPE,
             permanent,
             open_if,
-            nk_ntabi::io::KERNEL_MODE,
+            mode,
         )
+    } {
+        Ok((found, true)) => {
+            // SAFETY: `insert_named_as` returned a new reference to a verified `T::TYPE` object.
+            Ok((unsafe { ObRef::<T>::adopt_typed(found.cast::<T>()) }, true))
+        }
+        Ok((_, false)) => Ok((obj, false)),
+        Err(st) => Err(st),
     }
 }
 

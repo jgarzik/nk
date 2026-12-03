@@ -1157,13 +1157,11 @@ pub unsafe extern "C" fn CcRepinBcb(bcb: *mut c_void) {
 fn flush_repinned_one(b: &Bcb) -> Option<IO_STATUS_BLOCK> {
     // SAFETY: a BCB names its live map.
     let scm = unsafe { &*b.scm };
-    let resource = uses_resource(scm);
-    if resource {
-        // SAFETY: the BCB's resource.
-        unsafe { resource::ExAcquireResourceExclusiveLite(b.resource(), 1) };
-    }
+    // SAFETY: a BCB names its live map and resource.
+    let _res = uses_resource(scm)
+        .then(|| unsafe { resource::ResourceGuard::acquire_exclusive(b.resource(), true) });
     let (was_dirty, oldest, lsn) = set_clean(b);
-    let outcome = was_dirty.then(|| {
+    was_dirty.then(|| {
         if lsn != 0 {
             scm.flush_log_to_lsn(lsn);
         }
@@ -1179,12 +1177,7 @@ fn flush_repinned_one(b: &Bcb) -> Option<IO_STATUS_BLOCK> {
             restore_dirty_lsns(b, oldest, lsn);
         }
         result
-    });
-    if resource {
-        // SAFETY: release resource acquired above.
-        unsafe { resource::ExReleaseResourceLite(b.resource()) };
-    }
-    outcome
+    })
 }
 
 /// [`CcUnpinRepinnedBcb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccunpinrepinnedbcb):

@@ -30,8 +30,8 @@ pub use device::{
 };
 pub use pci::{AML_FORBIDDEN_PORTS, PCI_PORTS, PciPorts, port_read, port_write};
 pub use user::{
-    KeUserModeCallback, NtCallbackReturn, NtContinue, NtContinueEx, NtRaiseException,
-    enter_user_mode,
+    KeUserModeCallback, NtCallbackReturn, continue_ex, continue_thread, enter_user_mode,
+    raise_exception,
 };
 
 #[cfg(feature = "selftest")]

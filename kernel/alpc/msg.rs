@@ -8,67 +8,40 @@ use super::{
     record_delivered_sender, ref_port, release_delivered_reply, release_handle_transfer,
     release_handle_transfers, remove_delivered_sender, remove_delivered_sender_if_owned,
 };
-use crate::ke::wait;
 use crate::ob::handle;
 use crate::ob::object::ObRef;
 use crate::ps;
-use crate::svc::capture;
+use crate::svc::capture::{self, CallerIn, CallerInOut, CallerInOutBuf, CallerOut};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
 use nk_alpc::{MessageId, PortId};
 use nk_ntabi::alpc::*;
-use nk_ntabi::ke::DISPATCHER_HEADER;
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
 use nk_ntabi::user::CLIENT_ID;
 use nk_ob::handles::Attributes;
 
 /// Capture an incoming `PORT_MESSAGE` + payload bytes from caller memory.
-///
-/// # Safety
-/// `msg_ptr` satisfies `mode` (`PreviousMode`).
-pub(super) unsafe fn capture_port_message(
-    msg_ptr: *const PORT_MESSAGE,
-    mode: i8,
+pub(super) fn capture_port_message(
+    msg: CallerIn<PORT_MESSAGE>,
 ) -> Result<(PORT_MESSAGE, Vec<u8>), NTSTATUS> {
-    // SAFETY: per the contract.
-    let hdr = unsafe { capture::read(msg_ptr, mode) }?;
-    let data_len = usize::from(hdr.DataLength);
-    let total_len = usize::from(hdr.TotalLength);
-    if total_len < size_of::<PORT_MESSAGE>() || data_len > MAX_INLINE_MSG {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let payload = if data_len > 0 {
-        // SAFETY: payload immediately follows `PORT_MESSAGE`.
-        let payload_ptr = unsafe { msg_ptr.cast::<u8>().add(size_of::<PORT_MESSAGE>()) };
-        // SAFETY: per the contract.
-        unsafe { capture::capture_bytes(payload_ptr, data_len, mode) }?
-    } else {
-        Vec::new()
-    };
-    Ok((hdr, payload))
+    msg.read_with_payload(MAX_INLINE_MSG)
 }
 
 /// Write a `PORT_MESSAGE` + payload into caller memory (checking optional
 /// `buffer_length` in/out parameter).
-///
-/// # Safety
-/// `dst` and `buf_len_ptr` satisfy `mode`.
-pub(super) unsafe fn write_port_message(
-    dst: *mut PORT_MESSAGE,
-    buf_len_ptr: *mut usize,
+pub(super) fn write_port_message(
+    dst: CallerOut<PORT_MESSAGE>,
+    buf_len: CallerInOut<usize>,
     msg: &KernelMessage,
-    mode: i8,
 ) -> Result<(), NTSTATUS> {
     let needed = size_of::<PORT_MESSAGE>() + msg.payload.len();
-    if !buf_len_ptr.is_null() {
-        // SAFETY: per the contract.
-        let avail = unsafe { capture::read(buf_len_ptr, mode) }?;
+    if !buf_len.is_null() {
+        let avail = buf_len.read()?;
         if avail < needed {
-            // SAFETY: report required size to caller.
-            let _ = unsafe { capture::write(buf_len_ptr, needed, mode) };
+            let _ = buf_len.write(needed);
             return Err(STATUS_BUFFER_TOO_SMALL);
         }
     }
@@ -85,17 +58,9 @@ pub(super) unsafe fn write_port_message(
         _pad: 0,
         ClientViewSizeOrCallbackId: msg.callback_id,
     };
-    // SAFETY: per the contract.
-    unsafe { capture::write(dst, hdr, mode) }?;
-    if !msg.payload.is_empty() {
-        // SAFETY: payload follows `PORT_MESSAGE`.
-        let payload_dst = unsafe { dst.cast::<u8>().add(size_of::<PORT_MESSAGE>()) };
-        // SAFETY: per the contract.
-        unsafe { capture::copy_to_caller(payload_dst, &msg.payload, mode) }?;
-    }
-    if !buf_len_ptr.is_null() {
-        // SAFETY: per the contract.
-        unsafe { capture::write(buf_len_ptr, needed, mode) }?;
+    dst.write_with_payload(hdr, &msg.payload)?;
+    if !buf_len.is_null() {
+        buf_len.write(needed)?;
     }
     Ok(())
 }
@@ -108,7 +73,6 @@ pub(super) fn wait_for_inbox_message(
     alertable: bool,
     mode: i8,
 ) -> Result<KernelMessage, NTSTATUS> {
-    let p = port_obj.as_ptr();
     let deadline = timeout.map(|due| {
         if due == 0 {
             0
@@ -125,14 +89,12 @@ pub(super) fn wait_for_inbox_message(
                         st.engine.has_messages(port_id) || st.engine.is_disconnected(port_id);
                     drop(st);
                     if !keep_signaled {
-                        // SAFETY: `port_obj` keeps `AlpcPort` alive.
-                        unsafe { wait::KeClearEvent(&raw mut (*p).ready) };
+                        port_obj.clear_ready();
                         // Recheck to prevent lost wakeup between drop and clear.
                         let rd = STATE.read();
                         if rd.engine.has_messages(port_id) || rd.engine.is_disconnected(port_id) {
                             drop(rd);
-                            // SAFETY: `port_obj` keeps `AlpcPort` alive.
-                            unsafe { wait::KeSetEvent(&raw mut (*p).ready, 0, 0) };
+                            port_obj.signal_ready();
                         }
                     }
                     return Ok(msg);
@@ -146,28 +108,18 @@ pub(super) fn wait_for_inbox_message(
                     // concurrent receiver draining the inbox or a peer disconnect
                     // transition) cannot cause `wait_as` to return immediately in
                     // a 100% CPU busy-spin loop.
-                    // SAFETY: `port_obj` keeps `AlpcPort` alive.
-                    unsafe { wait::KeClearEvent(&raw mut (*p).ready) };
+                    port_obj.clear_ready();
                     let rd = STATE.read();
                     if rd.engine.has_messages(port_id) || rd.engine.is_disconnected(port_id) {
                         drop(rd);
-                        // SAFETY: `port_obj` keeps `AlpcPort` alive.
-                        unsafe { wait::KeSetEvent(&raw mut (*p).ready, 0, 0) };
+                        port_obj.signal_ready();
                         continue;
                     }
                 }
                 Err(e) => return Err(alpc_err(e)),
             }
         }
-        // SAFETY: `port_obj` keeps `AlpcPort.ready` alive across wait.
-        let wst = unsafe {
-            wait::wait_as(
-                Some((&raw mut (*p).ready).cast::<DISPATCHER_HEADER>()),
-                deadline,
-                mode,
-                alertable,
-            ) as NTSTATUS
-        };
+        let wst = port_obj.wait_ready(deadline, alertable, mode);
         if wst != STATUS_SUCCESS {
             return Err(wst);
         }
@@ -178,31 +130,23 @@ pub(super) fn wait_for_inbox_message(
 /// (`port_obj`, `port_id`). Used by `NtAlpcSendWaitReceivePort`, legacy
 /// `NtReplyWaitReceivePortEx`, `LpcRequestPort`, and `LpcSendWaitReceivePort`
 /// (without temporary kernel handle round-trips).
-///
-/// # Safety
-/// Pointer parameters must satisfy `mode`.
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn send_wait_receive_core(
+pub(super) fn send_wait_receive_core(
     port_obj: &ObRef<AlpcPort>,
     port_id: PortId,
     flags: u32,
-    send_message: *const PORT_MESSAGE,
-    send_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
-    receive_message: *mut PORT_MESSAGE,
-    buffer_length: *mut usize,
-    receive_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
-    timeout: *const i64,
-    port_context_out: *mut *mut c_void,
-    mode: i8,
+    send_message: CallerIn<PORT_MESSAGE>,
+    send_message_attributes: CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
+    receive_message: CallerOut<PORT_MESSAGE>,
+    buffer_length: CallerInOut<usize>,
+    receive_message_attributes: CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
+    timeout: CallerIn<i64>,
+    port_context_out: CallerOut<*mut c_void>,
 ) -> NTSTATUS {
-    let timeout_val = if timeout.is_null() {
-        None
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { capture::read(timeout, mode) } {
-            Ok(v) => Some(v),
-            Err(st) => return st,
-        }
+    let mode = send_message.mode();
+    let timeout_val = match timeout.read_opt() {
+        Ok(v) => v,
+        Err(st) => return st,
     };
     let alertable = (flags & ALPC_MSGFLG_WAIT_ALERTABLE) != 0;
     let (pid, tid) = current_ids();
@@ -211,19 +155,17 @@ pub(super) unsafe fn send_wait_receive_core(
     let mut sync_wait: Option<(MessageId, Arc<WaiterEvent>)> = None;
 
     if !send_message.is_null() {
-        // SAFETY: per the contract.
-        let (hdr, payload) = match unsafe { capture_port_message(send_message, mode) } {
+        let (hdr, payload) = match capture_port_message(send_message) {
             Ok(r) => r,
             Err(st) => return st,
         };
-        // SAFETY: per the contract.
         let CapturedSendAttrs {
             view: view_tx,
             handle: handle_tx,
             extra_handles: extra_handles_tx,
             msg_ctx,
             sec_override,
-        } = match unsafe { capture_send_attrs(port_id, send_message_attributes, mode) } {
+        } = match capture_send_attrs(port_id, send_message_attributes.as_in()) {
             Ok(a) => a,
             Err(st) => return st,
         };
@@ -396,6 +338,7 @@ pub(super) unsafe fn send_wait_receive_core(
             // (matching Windows `AlpcpSendMessage`, needed for async RPC tracking).
             if expects_reply {
                 let msg_id_ptr = send_message
+                    .as_raw()
                     .cast::<u8>()
                     .wrapping_add(core::mem::offset_of!(PORT_MESSAGE, MessageId))
                     .cast::<u32>()
@@ -462,18 +405,14 @@ pub(super) unsafe fn send_wait_receive_core(
         }
     };
 
-    // SAFETY: per the contract.
-    if let Err(st) = unsafe { write_port_message(receive_message, buffer_length, &delivered, mode) }
-    {
+    if let Err(st) = write_port_message(receive_message, buffer_length, &delivered) {
         if st == STATUS_BUFFER_TOO_SMALL && from_inbox {
             // Preserve the inbox message intact so the caller can retry with
             // the required `*buffer_length` (`ALPC-3`).
             let requeued = STATE.lock().engine.requeue_front(port_id, delivered);
             match requeued {
                 None => {
-                    let p = port_obj.as_ptr();
-                    // SAFETY: `port_obj` keeps `AlpcPort.ready` alive.
-                    unsafe { wait::KeSetEvent(&raw mut (*p).ready, 0, 0) };
+                    port_obj.signal_ready();
                     return st;
                 }
                 Some(returned) => {
@@ -502,83 +441,62 @@ pub(super) unsafe fn send_wait_receive_core(
         },
         cap,
     );
-    // SAFETY: per the contract.
-    let attrs_res =
-        unsafe { write_recv_attrs(port_id, receive_message_attributes, &delivered, mode) };
-    if let Err(st) = attrs_res {
+    if let Err(st) = write_recv_attrs(port_id, receive_message_attributes, &delivered) {
         return st;
     }
-    if !port_context_out.is_null() {
-        // SAFETY: per the contract.
-        let _ = unsafe {
-            capture::write(
-                port_context_out,
-                core::ptr::with_exposed_provenance_mut(delivered.port_context),
-                mode,
-            )
-        };
-    }
+    let _ = port_context_out.write_opt(core::ptr::with_exposed_provenance_mut(
+        delivered.port_context,
+    ));
     STATUS_SUCCESS
 }
 
 /// `NtAlpcSendWaitReceivePort` (8 args, 4 stack): send an optional message
 /// (new request, datagram, or reply to a pending request) and/or receive the
 /// reply or next incoming message on `port_handle`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtAlpcSendWaitReceivePort(
+pub(crate) fn alpc_send_wait_receive_port(
     port_handle: Handle,
     flags: u32,
-    send_message: *const PORT_MESSAGE,
-    send_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
-    receive_message: *mut PORT_MESSAGE,
-    buffer_length: *mut usize,
-    receive_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
-    timeout: *const i64,
+    send_message: CallerIn<PORT_MESSAGE>,
+    send_message_attributes: CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
+    receive_message: CallerOut<PORT_MESSAGE>,
+    buffer_length: CallerInOut<usize>,
+    receive_message_attributes: CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
+    timeout: CallerIn<i64>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = send_message.mode();
     let (port_obj, port_id) = match ref_port(port_handle, mode) {
         Ok(r) => r,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    unsafe {
-        send_wait_receive_core(
-            &port_obj,
-            port_id,
-            flags,
-            send_message,
-            send_message_attributes,
-            receive_message,
-            buffer_length,
-            receive_message_attributes,
-            timeout,
-            core::ptr::null_mut(),
-            mode,
-        )
-    }
+    send_wait_receive_core(
+        &port_obj,
+        port_id,
+        flags,
+        send_message,
+        send_message_attributes,
+        receive_message,
+        buffer_length,
+        receive_message_attributes,
+        timeout,
+        CallerOut::null(mode),
+    )
 }
 
 /// `NtAlpcCancelMessage`: cancel a pending message named in `message_context`.
-///
-/// # Safety
-/// `message_context` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtAlpcCancelMessage(
+pub(crate) fn alpc_cancel_message(
     port_handle: Handle,
     _flags: u32,
-    message_context: *mut ALPC_CONTEXT_ATTR,
+    message_context: CallerInOut<ALPC_CONTEXT_ATTR>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = message_context.mode();
     let Ok((_port_obj, port_id)) = ref_port(port_handle, mode) else {
         return STATUS_INVALID_PORT_HANDLE;
     };
     if message_context.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let ctx = match unsafe { capture::read(message_context, mode) } {
+    let ctx = match message_context.read() {
         Ok(c) => c,
         Err(st) => return st,
     };
@@ -597,26 +515,22 @@ pub unsafe extern "C" fn NtAlpcCancelMessage(
 }
 
 /// `NtAlpcQueryInformationMessage` (6 args, 2 stack).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtAlpcQueryInformationMessage(
+pub(crate) fn alpc_query_information_message(
     port_handle: Handle,
-    port_message: *const PORT_MESSAGE,
+    port_message: CallerIn<PORT_MESSAGE>,
     message_information_class: u32,
-    message_information: *mut c_void,
+    message_information: CallerInOutBuf,
     length: u32,
-    return_length: *mut u32,
+    return_length: CallerOut<u32>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = port_message.mode();
     let Ok((_obj, port_id)) = ref_port(port_handle, mode) else {
         return STATUS_INVALID_PORT_HANDLE;
     };
     if port_message.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let hdr = match unsafe { capture::read(port_message, mode) } {
+    let hdr = match port_message.read() {
         Ok(h) => h,
         Err(st) => return st,
     };
@@ -626,15 +540,11 @@ pub unsafe extern "C" fn NtAlpcQueryInformationMessage(
     match message_information_class {
         ALPC_MESSAGE_TOKEN_MODIFIED_ID_INFORMATION => {
             let needed = 8u32;
-            if !return_length.is_null() {
-                // SAFETY: per the contract.
-                let _ = unsafe { capture::write(return_length, needed, mode) };
-            }
+            let _ = return_length.write_opt(needed);
             if length < needed || message_information.is_null() {
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            // SAFETY: per the contract.
-            match unsafe { capture::write(message_information.cast::<u64>(), 1u64, mode) } {
+            match message_information.write(1u64) {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
@@ -650,32 +560,22 @@ pub unsafe extern "C" fn NtAlpcQueryInformationMessage(
                 .user
                 .sid
                 .clone();
-            if !return_length.is_null() {
-                // SAFETY: per the contract.
-                let _ = unsafe { capture::write(return_length, sid.len() as u32, mode) };
-            }
+            let _ = return_length.write_opt(sid.len() as u32);
             if (length as usize) < sid.len() || message_information.is_null() {
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            // SAFETY: per the contract.
-            match unsafe { capture::copy_to_caller(message_information.cast(), &sid, mode) } {
+            match message_information.copy_from_slice(&sid) {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
         }
         ALPC_MESSAGE_HANDLE_INFORMATION => {
             let needed = size_of::<ALPC_MESSAGE_HANDLE_INFO>() as u32;
-            if !return_length.is_null() {
-                // SAFETY: per the contract.
-                let _ = unsafe { capture::write(return_length, needed, mode) };
-            }
+            let _ = return_length.write_opt(needed);
             if length < needed || message_information.is_null() {
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            // SAFETY: per the contract.
-            let mut req = match unsafe {
-                capture::read(message_information.cast::<ALPC_MESSAGE_HANDLE_INFO>(), mode)
-            } {
+            let mut req = match message_information.read::<ALPC_MESSAGE_HANDLE_INFO>() {
                 Ok(r) => r,
                 Err(st) => return st,
             };
@@ -686,14 +586,7 @@ pub unsafe extern "C" fn NtAlpcQueryInformationMessage(
             req.Handle = dh.handle as u32;
             req.ObjectType = dh.object_type;
             req.GrantedAccess = dh.granted_access;
-            // SAFETY: per the contract.
-            match unsafe {
-                capture::write(
-                    message_information.cast::<ALPC_MESSAGE_HANDLE_INFO>(),
-                    req,
-                    mode,
-                )
-            } {
+            match message_information.write(req) {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
@@ -705,23 +598,19 @@ pub unsafe extern "C" fn NtAlpcQueryInformationMessage(
 /// `NtAlpcImpersonateClientOfPort`: impersonate the sender of `message`,
 /// respecting both the sender's clamped impersonation level and the server's
 /// `SeImpersonatePrivilege` / `SeTokenCanImpersonate` cap (`SEC-1`).
-///
-/// # Safety
-/// `message` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtAlpcImpersonateClientOfPort(
+pub(crate) fn alpc_impersonate_client_of_port(
     port_handle: Handle,
-    message: *const PORT_MESSAGE,
+    message: CallerIn<PORT_MESSAGE>,
     _flags: u32,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = message.mode();
     let Ok((_obj, port_id)) = ref_port(port_handle, mode) else {
         return STATUS_INVALID_PORT_HANDLE;
     };
     if message.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let hdr = match unsafe { capture::read(message, mode) } {
+    let hdr = match message.read() {
         Ok(h) => h,
         Err(st) => return st,
     };
@@ -770,40 +659,32 @@ pub unsafe extern "C" fn NtAlpcImpersonateClientOfPort(
 
 /// `NtAlpcImpersonateClientContainerOfPort`: impersonate the client container
 /// (delegates to client impersonation in NK's single host silo).
-///
-/// # Safety
-/// `message` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtAlpcImpersonateClientContainerOfPort(
+pub(crate) fn alpc_impersonate_client_container_of_port(
     port_handle: Handle,
-    message: *const PORT_MESSAGE,
+    message: CallerIn<PORT_MESSAGE>,
     flags: u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { NtAlpcImpersonateClientOfPort(port_handle, message, flags) }
+    alpc_impersonate_client_of_port(port_handle, message, flags)
 }
 
 /// `NtAlpcOpenSenderProcess` (6 args, 2 stack): open a handle to the process
 /// that sent `port_message`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtAlpcOpenSenderProcess(
-    process_handle: *mut Handle,
+pub(crate) fn alpc_open_sender_process(
+    process_handle: CallerOut<Handle>,
     port_handle: Handle,
-    port_message: *const PORT_MESSAGE,
+    port_message: CallerIn<PORT_MESSAGE>,
     _flags: u32,
     desired_access: u32,
-    _object_attributes: *const OBJECT_ATTRIBUTES,
+    _object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = process_handle.mode();
     let Ok((_obj, port_id)) = ref_port(port_handle, mode) else {
         return STATUS_INVALID_PORT_HANDLE;
     };
     if port_message.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let hdr = match unsafe { capture::read(port_message, mode) } {
+    let hdr = match port_message.read() {
         Ok(h) => h,
         Err(st) => return st,
     };
@@ -835,9 +716,7 @@ pub unsafe extern "C" fn NtAlpcOpenSenderProcess(
         Ok(h) => h,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let wr = unsafe { capture::write(process_handle, Handle::from_u64(h), mode) };
-    if let Err(st) = wr {
+    if let Err(st) = process_handle.write(Handle::from_u64(h)) {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
@@ -846,26 +725,22 @@ pub unsafe extern "C" fn NtAlpcOpenSenderProcess(
 
 /// `NtAlpcOpenSenderThread` (6 args, 2 stack): open a handle to the thread
 /// that sent `port_message`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtAlpcOpenSenderThread(
-    thread_handle: *mut Handle,
+pub(crate) fn alpc_open_sender_thread(
+    thread_handle: CallerOut<Handle>,
     port_handle: Handle,
-    port_message: *const PORT_MESSAGE,
+    port_message: CallerIn<PORT_MESSAGE>,
     _flags: u32,
     desired_access: u32,
-    _object_attributes: *const OBJECT_ATTRIBUTES,
+    _object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = thread_handle.mode();
     let Ok((_obj, port_id)) = ref_port(port_handle, mode) else {
         return STATUS_INVALID_PORT_HANDLE;
     };
     if port_message.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let hdr = match unsafe { capture::read(port_message, mode) } {
+    let hdr = match port_message.read() {
         Ok(h) => h,
         Err(st) => return st,
     };
@@ -898,9 +773,7 @@ pub unsafe extern "C" fn NtAlpcOpenSenderThread(
         Ok(h) => h,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let wr = unsafe { capture::write(thread_handle, Handle::from_u64(h), mode) };
-    if let Err(st) = wr {
+    if let Err(st) = thread_handle.write(Handle::from_u64(h)) {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }

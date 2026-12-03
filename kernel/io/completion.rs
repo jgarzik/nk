@@ -7,7 +7,7 @@
 use crate::ke::spinlock::{Rank, SpinLock};
 use crate::ke::wait;
 use crate::ob::{self, handle, object};
-use crate::svc::capture;
+use crate::svc::capture::{self, CallerIn, CallerOut, CallerOutBuf};
 use alloc::collections::VecDeque;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -53,6 +53,19 @@ impl FileIoCompletionInformation {
         _pad: 0,
         information: 0,
     };
+
+    /// View a slice of entries as initialized bytes.
+    ///
+    /// Safe because every byte of `FileIoCompletionInformation` (including
+    /// `_pad`) is an initialized field with no implicit padding.
+    #[inline]
+    pub fn as_bytes_slice(entries: &[Self]) -> &[u8] {
+        let len = core::mem::size_of_val(entries);
+        // SAFETY: `FileIoCompletionInformation` has explicit `_pad` covering all
+        // 32 bytes (checked by the const assertions above), so there are no
+        // uninitialized padding bytes.
+        unsafe { core::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), len) }
+    }
 }
 
 const TAG_MINI_PACKET: u32 = u32::from_le_bytes(*b"IoMp");
@@ -107,7 +120,7 @@ struct QueueState {
 #[repr(C)]
 pub struct IoCompletion {
     /// Signaled whenever `queue` is non-empty (`NotificationEvent`).
-    ready: KEVENT,
+    ready: object::Opaque<KEVENT>,
     queue: SpinLock<QueueState>,
     concurrency: u32,
 }
@@ -116,6 +129,11 @@ pub struct IoCompletion {
 unsafe impl object::TypedBody for IoCompletion {
     const TYPE: &'static object::ObjectType = &object::IO_COMPLETION_TYPE;
 }
+
+// SAFETY: `IoCompletion` is NK-private; `ready` is wrapped in `Opaque<KEVENT>`
+// (mutated exclusively via dispatcher raw pointers), `queue` is synchronized by
+// `SpinLock`, and `concurrency` is immutable after initialization.
+unsafe impl object::SafeBody for IoCompletion {}
 
 /// `IO_COMPLETION_TYPE`'s delete procedure.
 ///
@@ -133,90 +151,80 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
     }
 }
 
-/// Initialize a freshly allocated `IoCompletion` body.
-///
-/// # Safety
-/// `iocp` points to zeroed storage of at least `size_of::<IoCompletion>()` bytes.
-unsafe fn init_body(iocp: *mut IoCompletion, concurrency: u32) {
-    // SAFETY: per the contract.
-    unsafe {
-        wait::KeInitializeEvent(&raw mut (*iocp).ready, 0 /* NotificationEvent */, 0);
-        (&raw mut (*iocp).queue).write(SpinLock::new(
-            Rank::IoCompletion,
-            QueueState {
-                packets: VecDeque::new(),
-                worker_factory: 0,
-            },
-        ));
-        (&raw mut (*iocp).concurrency).write(concurrency);
+impl IoCompletion {
+    /// Allocate and initialize a new `IoCompletion` body (named or unnamed).
+    fn create(name: &[u16], concurrency: u32) -> Option<object::ObRef<Self>> {
+        let init = Self {
+            // SAFETY: `KEVENT` is POD and initialized immediately below.
+            ready: object::Opaque::new(unsafe { core::mem::zeroed() }),
+            queue: SpinLock::new(
+                Rank::IoCompletion,
+                QueueState {
+                    packets: VecDeque::new(),
+                    worker_factory: 0,
+                },
+            ),
+            concurrency,
+        };
+        let held = if name.is_empty() {
+            object::create_typed(init)?
+        } else {
+            object::create_named_typed(ob::leaf(name), init)?
+        };
+        // SAFETY: `held.ready` is freshly allocated and unshared.
+        unsafe {
+            wait::KeInitializeEvent(held.ready.as_ptr(), 0 /* NotificationEvent */, 0)
+        };
+        Some(held)
     }
-}
 
-/// Bind `wf` (`WORKER_FACTORY_TYPE`) to receive packet arrival
-/// notifications whenever a completion packet is posted to `iocp`.
-///
-/// # Safety
-/// `iocp` is a live `IO_COMPLETION_TYPE` object and `wf` is a live
-/// `WORKER_FACTORY_TYPE` object that calls [`unbind_worker_factory`] in its
-/// delete procedure before dropping its reference to `iocp`.
-pub unsafe fn bind_worker_factory(iocp: *mut IoCompletion, wf: *mut crate::ex::tp::WorkerFactory) {
-    // SAFETY: per the contract.
-    unsafe {
-        (*iocp).queue.lock().worker_factory = wf.expose_provenance();
+    /// Bind `wf` (`WORKER_FACTORY_TYPE`) to receive packet arrival
+    /// notifications whenever a completion packet is posted to `self`.
+    ///
+    /// # Safety
+    /// `wf` is a live `WORKER_FACTORY_TYPE` object that calls
+    /// [`Self::unbind_worker_factory`] in its delete procedure before dropping
+    /// its reference to `self`.
+    pub unsafe fn bind_worker_factory(&self, wf: *mut crate::ex::tp::WorkerFactory) {
+        self.queue.lock().worker_factory = wf.expose_provenance();
     }
-}
 
-/// Unbind `wf` from `iocp` during `WorkerFactory` teardown.
-///
-/// # Safety
-/// `iocp` is a live `IO_COMPLETION_TYPE` object.
-pub unsafe fn unbind_worker_factory(
-    iocp: *mut IoCompletion,
-    wf: *mut crate::ex::tp::WorkerFactory,
-) {
-    let addr = wf.addr();
-    // SAFETY: per the contract.
-    unsafe {
-        let mut q = (*iocp).queue.lock();
+    /// Unbind `wf` from `self` during `WorkerFactory` teardown.
+    pub fn unbind_worker_factory(&self, wf: *mut crate::ex::tp::WorkerFactory) {
+        let addr = wf.addr();
+        let mut q = self.queue.lock();
         if q.worker_factory == addr {
             q.worker_factory = 0;
         }
     }
-}
 
-/// Post a completion packet onto `iocp` (safe at `<= DISPATCH_LEVEL`, e.g.
-/// from `NtSetIoCompletion` or `WaitCompletionPacket` firing).
-///
-/// # Safety
-/// `iocp` is a live `IO_COMPLETION_TYPE` object.
-pub unsafe fn post(
-    iocp: *mut IoCompletion,
-    key: usize,
-    apc_context: usize,
-    status: NTSTATUS,
-    information: usize,
-) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { post_with_mini(iocp, key, apc_context, status, information, 0) }
-}
+    /// Post a completion packet onto `self` (safe at `<= DISPATCH_LEVEL`, e.g.
+    /// from `NtSetIoCompletion` or `WaitCompletionPacket` firing).
+    pub fn post(
+        &self,
+        key: usize,
+        apc_context: usize,
+        status: NTSTATUS,
+        information: usize,
+    ) -> NTSTATUS {
+        // SAFETY: `mini_packet == 0` requires no external packet pointer.
+        unsafe { self.post_with_mini(key, apc_context, status, information, 0) }
+    }
 
-/// Post a completion packet onto `iocp`, optionally carrying an
-/// `IO_MINI_COMPLETION_PACKET_USER` pointer whose callback runs on dequeue.
-///
-/// # Safety
-/// `iocp` is a live `IO_COMPLETION_TYPE` object; `mini_packet` is 0 or a live
-/// `IO_MINI_COMPLETION_PACKET_USER` pointer.
-unsafe fn post_with_mini(
-    iocp: *mut IoCompletion,
-    key: usize,
-    apc_context: usize,
-    status: NTSTATUS,
-    information: usize,
-    mini_packet: usize,
-) -> NTSTATUS {
-    // SAFETY: per the contract.
-    let wf_ref = unsafe {
-        let mut q = (*iocp).queue.lock();
+    /// Post a completion packet onto `self`, optionally carrying an
+    /// `IO_MINI_COMPLETION_PACKET_USER` pointer whose callback runs on dequeue.
+    ///
+    /// # Safety
+    /// `mini_packet` is 0 or a live `IO_MINI_COMPLETION_PACKET_USER` pointer.
+    unsafe fn post_with_mini(
+        &self,
+        key: usize,
+        apc_context: usize,
+        status: NTSTATUS,
+        information: usize,
+        mini_packet: usize,
+    ) -> NTSTATUS {
+        let mut q = self.queue.lock();
         if q.packets.try_reserve(1).is_err() {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -227,235 +235,155 @@ unsafe fn post_with_mini(
             information,
             mini_packet,
         });
-        let wf = if q.worker_factory != 0 {
-            crate::ob::object::ObRef::<crate::ex::tp::WorkerFactory>::try_new_typed(
-                core::ptr::with_exposed_provenance_mut(q.worker_factory),
-            )
+        let wf_ref = if q.worker_factory != 0 {
+            // SAFETY: `worker_factory` is cleared in `wf_deleted` before the
+            // `WorkerFactory` drops its reference to `self`.
+            unsafe {
+                object::ObRef::<crate::ex::tp::WorkerFactory>::try_new_typed(
+                    core::ptr::with_exposed_provenance_mut(q.worker_factory),
+                )
+            }
         } else {
             None
         };
         drop(q);
         // Signal waiters outside `queue` lock (ObjectLock is taken outside ranked locks).
-        wait::KeSetEvent(&raw mut (*iocp).ready, 0, 0);
-        wf
-    };
-    if let Some(wf) = wf_ref {
-        crate::ex::tp::on_iocp_packet(wf);
-    }
-    STATUS_SUCCESS
-}
-
-/// Current queue depth of `iocp`.
-///
-/// # Safety
-/// `iocp` is a live `IO_COMPLETION_TYPE` object.
-pub unsafe fn depth(iocp: *mut IoCompletion) -> u32 {
-    // SAFETY: per the contract.
-    unsafe { (*iocp).queue.lock().packets.len() as u32 }
-}
-
-/// Dispatcher header of `iocp`'s notification event (signaled while non-empty).
-///
-/// # Safety
-/// `iocp` is a live `IO_COMPLETION_TYPE` object.
-pub unsafe fn ready_event(iocp: *mut IoCompletion) -> *mut nk_ntabi::ke::DISPATCHER_HEADER {
-    // SAFETY: per the contract; `ready` is a `KEVENT` whose header is at offset 0.
-    unsafe { (&raw mut (*iocp).ready).cast() }
-}
-
-/// Non-blocking pop of up to `out.len()` completion packets from `iocp`.
-///
-/// # Safety
-/// `iocp` is a live `IO_COMPLETION_TYPE` object.
-pub unsafe fn try_pop(iocp: *mut IoCompletion, out: &mut [FileIoCompletionInformation]) -> usize {
-    if out.is_empty() {
-        return 0;
-    }
-    // SAFETY: per the contract.
-    let mut q = unsafe { (*iocp).queue.lock() };
-    let mut n = 0usize;
-    let mut minis = alloc::vec::Vec::new();
-    while n < out.len() {
-        let Some(pkt) = q.packets.pop_front() else {
-            break;
-        };
-        out[n] = FileIoCompletionInformation {
-            key_context: core::ptr::with_exposed_provenance_mut(pkt.key),
-            apc_context: core::ptr::with_exposed_provenance_mut(pkt.apc_context),
-            status: pkt.status,
-            _pad: 0,
-            information: pkt.information,
-        };
-        if pkt.mini_packet != 0 {
-            minis.push(pkt.mini_packet);
+        // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
+        unsafe { wait::KeSetEvent(self.ready.as_ptr(), 0, 0) };
+        if let Some(wf) = wf_ref {
+            crate::ex::tp::on_iocp_packet(wf);
         }
-        n += 1;
+        STATUS_SUCCESS
     }
-    let became_empty = q.packets.is_empty();
-    drop(q);
-    if became_empty {
-        // SAFETY: per the contract; clear `ready` only if still empty to avoid lost wakeups.
-        unsafe {
-            wait::KeClearEvent(&raw mut (*iocp).ready);
-            if !(*iocp).queue.lock().packets.is_empty() {
-                wait::KeSetEvent(&raw mut (*iocp).ready, 0, 0);
+
+    /// Current queue depth of `self`.
+    pub fn depth(&self) -> u32 {
+        self.queue.lock().packets.len() as u32
+    }
+
+    /// Dispatcher header of `self`'s notification event (signaled while non-empty).
+    pub fn ready_event(&self) -> *mut nk_ntabi::ke::DISPATCHER_HEADER {
+        self.ready.as_ptr().cast()
+    }
+
+    /// Non-blocking pop of up to `out.len()` completion packets from `self`.
+    pub fn try_pop(&self, out: &mut [FileIoCompletionInformation]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        let mut q = self.queue.lock();
+        let mut n = 0usize;
+        let mut minis = alloc::vec::Vec::new();
+        while n < out.len() {
+            let Some(pkt) = q.packets.pop_front() else {
+                break;
+            };
+            out[n] = FileIoCompletionInformation {
+                key_context: core::ptr::with_exposed_provenance_mut(pkt.key),
+                apc_context: core::ptr::with_exposed_provenance_mut(pkt.apc_context),
+                status: pkt.status,
+                _pad: 0,
+                information: pkt.information,
+            };
+            if pkt.mini_packet != 0 {
+                minis.push(pkt.mini_packet);
+            }
+            n += 1;
+        }
+        let became_empty = q.packets.is_empty();
+        drop(q);
+        if became_empty {
+            // Clear `ready` only if still empty to avoid lost wakeups.
+            // SAFETY: `self.ready` is a live `KEVENT`.
+            unsafe { wait::KeClearEvent(self.ready.as_ptr()) };
+            if !self.queue.lock().packets.is_empty() {
+                // SAFETY: `self.ready` is a live `KEVENT`.
+                unsafe { wait::KeSetEvent(self.ready.as_ptr(), 0, 0) };
             }
         }
+        for mp in minis {
+            // SAFETY: `mp` came from `post_with_mini` and is finished outside the queue lock.
+            unsafe { finish_mini_packet(mp) };
+        }
+        n
     }
-    for mp in minis {
-        // SAFETY: `mp` came from `post_with_mini` and is finished outside the queue lock.
-        unsafe { finish_mini_packet(mp) };
-    }
-    n
-}
 
-/// Dequeue up to `out.len()` completion packets from `iocp`, blocking until
-/// at least one packet arrives, `timeout` expires, or an alert/user APC wakes
-/// an alertable wait.
-///
-/// # Safety
-/// `iocp` is a live `IO_COMPLETION_TYPE` object at `PASSIVE_LEVEL`.
-pub unsafe fn remove_ex(
-    iocp: *mut IoCompletion,
-    out: &mut [FileIoCompletionInformation],
-    timeout: Option<i64>,
-    alertable: bool,
-    mode: i8,
-) -> Result<usize, NTSTATUS> {
-    if out.is_empty() {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let deadline = timeout.map(|due| {
-        if due == 0 {
-            0i64
-        } else {
-            nk_ke::wait::deadline(due, crate::ke::time::system_time())
+    /// Dequeue up to `out.len()` completion packets from `self`, blocking until
+    /// at least one packet arrives, `timeout` expires, or an alert/user APC
+    /// wakes an alertable wait.
+    pub fn remove_ex(
+        &self,
+        out: &mut [FileIoCompletionInformation],
+        timeout: Option<i64>,
+        alertable: bool,
+        mode: i8,
+    ) -> Result<usize, NTSTATUS> {
+        if out.is_empty() {
+            return Err(STATUS_INVALID_PARAMETER);
         }
-    });
-    loop {
-        // Fast path: try popping under queue lock.
-        let popped = {
-            // SAFETY: per the contract.
-            let mut q = unsafe { (*iocp).queue.lock() };
-            let mut n = 0usize;
-            let mut minis = alloc::vec::Vec::new();
-            while n < out.len() {
-                let Some(pkt) = q.packets.pop_front() else {
-                    break;
-                };
-                out[n] = FileIoCompletionInformation {
-                    key_context: core::ptr::with_exposed_provenance_mut(pkt.key),
-                    apc_context: core::ptr::with_exposed_provenance_mut(pkt.apc_context),
-                    status: pkt.status,
-                    _pad: 0,
-                    information: pkt.information,
-                };
-                if pkt.mini_packet != 0 {
-                    minis.push(pkt.mini_packet);
-                }
-                n += 1;
+        let deadline = timeout.map(|due| {
+            if due == 0 {
+                0i64
+            } else {
+                nk_ke::wait::deadline(due, crate::ke::time::system_time())
             }
-            let became_empty = q.packets.is_empty();
-            drop(q);
-            if became_empty {
-                // SAFETY: per the contract; clear `ready` only if still empty to avoid lost wakeups.
-                unsafe {
-                    wait::KeClearEvent(&raw mut (*iocp).ready);
-                    if !(*iocp).queue.lock().packets.is_empty() {
-                        wait::KeSetEvent(&raw mut (*iocp).ready, 0, 0);
-                    }
-                }
+        });
+        loop {
+            let popped = self.try_pop(out);
+            if popped > 0 {
+                return Ok(popped);
             }
-            for mp in minis {
-                // SAFETY: `mp` came from `post_with_mini` and is finished outside the queue lock.
-                unsafe { finish_mini_packet(mp) };
+            if deadline == Some(0) {
+                return Err(STATUS_TIMEOUT);
             }
-            n
-        };
-        if popped > 0 {
-            return Ok(popped);
-        }
-        if deadline == Some(0) {
-            return Err(STATUS_TIMEOUT);
-        }
-        // Compute remaining timeout as absolute time (or None).
-        let wait_due = deadline;
-        // SAFETY: `iocp` is live and `ready` is a `KEVENT`.
-        let st = unsafe {
-            wait::wait_as(
-                Some((&raw mut (*iocp).ready).cast()),
-                wait_due,
-                mode,
-                alertable,
-            ) as NTSTATUS
-        };
-        if st != STATUS_SUCCESS {
-            return Err(st);
+            // SAFETY: `self.ready` is a live `KEVENT`.
+            let st = unsafe {
+                wait::wait_as(Some(self.ready_event()), deadline, mode, alertable) as NTSTATUS
+            };
+            if st != STATUS_SUCCESS {
+                return Err(st);
+            }
         }
     }
 }
 
 /// [`NtCreateIoCompletion`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntcreateiocompletion).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtCreateIoCompletion(
-    io_completion_handle: *mut Handle,
+pub(crate) fn create_io_completion(
+    io_completion_handle: CallerOut<Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
     number_of_concurrent_threads: u32,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    // SAFETY: per the contract.
-    let oa = match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+    let mode = io_completion_handle.mode();
+    let oa = match object_attributes.capture_oa() {
         Ok(oa) => oa,
         Err(st) => return st,
     };
-    let (root, name, attrs, sd_ptr) = match oa {
-        Some(a) => (
-            a.root,
-            a.name.unwrap_or_default(),
-            a.attributes,
-            a.security_descriptor,
-        ),
+    let (root, name, attrs, sd_buf) = match oa {
+        Some(a) => {
+            let sd = a.security_descriptor_buf(mode);
+            (a.root, a.name.unwrap_or_default(), a.attributes, sd)
+        }
         None => (
             core::ptr::null_mut(),
             alloc::vec::Vec::new(),
             0,
-            core::ptr::null_mut(),
+            capture::CallerSelfDelimited::null(mode),
         ),
     };
-    // SAFETY: `sd_ptr` satisfies `mode`; `IO_COMPLETION_TYPE.generic_mapping()` is static.
-    let sd = match unsafe {
-        crate::se::assign_created_sd(
-            sd_ptr,
-            false,
-            object::IO_COMPLETION_TYPE.generic_mapping(),
-            mode,
-        )
-    } {
+    let sd = match crate::se::assign_created_sd_from_caller(
+        sd_buf,
+        false,
+        object::IO_COMPLETION_TYPE.generic_mapping_ref(),
+    ) {
         Ok(sd) => sd,
         Err(st) => return st,
     };
-    let body = if name.is_empty() {
-        object::create(&object::IO_COMPLETION_TYPE, size_of::<IoCompletion>())
-    } else {
-        object::create_named(
-            &object::IO_COMPLETION_TYPE,
-            size_of::<IoCompletion>(),
-            ob::leaf(&name),
-        )
-    };
-    let Some(body) = body else {
+    let Some(held) = IoCompletion::create(&name, number_of_concurrent_threads) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    // SAFETY: `body` is a fresh `IoCompletion` allocation.
-    unsafe { init_body(body.cast(), number_of_concurrent_threads) };
-    // SAFETY: `body` starts with 1 reference.
-    let held = unsafe { object::ObRef::adopt(body) };
     if let Some(ref sd_bytes) = sd
-        // SAFETY: `held` keeps `body` alive.
-        && !unsafe { ob::security::set(held.body(), sd_bytes) }
+        && !ob::security::set_typed(&held, sd_bytes)
     {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -467,23 +395,8 @@ pub unsafe extern "C" fn NtCreateIoCompletion(
         };
         let permanent = (attrs & OBJ_PERMANENT) != 0;
         let open_if = (attrs & OBJ_OPENIF) != 0;
-        // SAFETY: `held` is a live `IO_COMPLETION_TYPE` object created with `create_named`.
-        match unsafe {
-            ob::insert_named_as(
-                start.as_ref().map(object::ObRef::body),
-                &name,
-                held.body(),
-                &object::IO_COMPLETION_TYPE,
-                permanent,
-                open_if,
-                mode,
-            )
-        } {
-            Ok((found, true)) => {
-                // SAFETY: `insert_named` returned a new reference to the existing object.
-                (unsafe { object::ObRef::adopt(found) }, true)
-            }
-            Ok((_, false)) => (held, false),
+        match ob::insert_named_typed(start.as_ref(), &name, held, permanent, open_if, mode) {
+            Ok(res) => res,
             Err(st) => return st,
         }
     } else {
@@ -491,25 +404,20 @@ pub unsafe extern "C" fn NtCreateIoCompletion(
     };
 
     let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
-    // SAFETY: `target_ref` keeps the object alive while opening the handle.
-    let h = match unsafe {
-        handle::open_with(
-            target_ref.body(),
-            desired_access,
-            Attributes {
-                inherit: (attrs & OBJ_INHERIT) != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    } {
+    let h = match handle::open_typed(
+        &target_ref,
+        desired_access,
+        Attributes {
+            inherit: (attrs & OBJ_INHERIT) != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    ) {
         Ok(h) => h,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let wr = unsafe { capture::write(io_completion_handle, Handle::from_u64(h), mode) };
-    if let Err(st) = wr {
-        let _ = handle::close_for(h, capture::handle_mode(mode));
+    if let Err(st) = io_completion_handle.write(h) {
+        let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
         return st;
     }
     if existed {
@@ -520,17 +428,13 @@ pub unsafe extern "C" fn NtCreateIoCompletion(
 }
 
 /// `NtOpenIoCompletion`: open an existing named I/O completion port.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtOpenIoCompletion(
-    io_completion_handle: *mut Handle,
+pub(crate) fn open_io_completion(
+    io_completion_handle: CallerOut<Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    // SAFETY: per the contract.
-    let Some(oa) = (match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+    let mode = io_completion_handle.mode();
+    let Some(oa) = (match object_attributes.capture_oa() {
         Ok(oa) => oa,
         Err(st) => return st,
     }) else {
@@ -540,41 +444,31 @@ pub unsafe extern "C" fn NtOpenIoCompletion(
     if name.is_empty() {
         return STATUS_OBJECT_NAME_INVALID;
     }
-    // SAFETY: `parse_context` is null.
-    let (found, granted) = match unsafe {
-        ob::open_by_name(
-            oa.root,
-            &name,
-            oa.attributes,
-            Some(&object::IO_COMPLETION_TYPE),
-            desired_access,
-            mode,
-            core::ptr::null_mut(),
-        )
-    } {
+    let (found, granted) = match ob::open_by_name_typed::<IoCompletion>(
+        oa.root,
+        &name,
+        oa.attributes,
+        desired_access,
+        mode,
+    ) {
         Ok(res) => res,
         Err(st) => return st,
     };
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
-    // SAFETY: `found` keeps the object alive while opening the handle.
-    let h = match unsafe {
-        handle::open_with(
-            found.body(),
-            granted,
-            Attributes {
-                inherit: (oa.attributes & OBJ_INHERIT) != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    } {
+    let h = match handle::open_typed(
+        &found,
+        granted,
+        Attributes {
+            inherit: (oa.attributes & OBJ_INHERIT) != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    ) {
         Ok(h) => h,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let wr = unsafe { capture::write(io_completion_handle, Handle::from_u64(h), mode) };
-    if let Err(st) = wr {
-        let _ = handle::close_for(h, capture::handle_mode(mode));
+    if let Err(st) = io_completion_handle.write(h) {
+        let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
         return st;
     }
     STATUS_SUCCESS
@@ -597,16 +491,12 @@ pub extern "C" fn NtSetIoCompletion(
         Ok(found) => found,
         Err(st) => return st,
     };
-    // SAFETY: `held` is a live `IoCompletion`.
-    unsafe {
-        post(
-            held.as_ptr(),
-            key_context.addr(),
-            apc_context.addr(),
-            io_status,
-            io_status_information,
-        )
-    }
+    held.post(
+        key_context.addr(),
+        apc_context.addr(),
+        io_status,
+        io_status_information,
+    )
 }
 
 /// `NtSetIoCompletionEx`: post a completion packet (accepting an optional
@@ -629,25 +519,19 @@ pub extern "C" fn NtSetIoCompletionEx(
 }
 
 /// `NtQueryIoCompletion`: query queue depth (`IoCompletionBasicInformation` = class 0, 4 bytes).
-///
-/// # Safety
-/// Output buffer and `return_length` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryIoCompletion(
+pub(crate) fn query_io_completion(
     io_completion_handle: Handle,
     class: u32,
-    information: *mut u8,
+    information: CallerOutBuf,
     length: u32,
-    return_length: *mut u32,
+    return_length: CallerOut<u32>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = information.mode();
     if class != 0 {
         return STATUS_INVALID_INFO_CLASS;
     }
-    if !return_length.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { capture::write(return_length, 4u32, mode) } {
-            return st;
-        }
+    if let Err(st) = return_length.write_opt(4u32) {
+        return st;
     }
     if length < 4 {
         return STATUS_INFO_LENGTH_MISMATCH;
@@ -660,35 +544,25 @@ pub unsafe extern "C" fn NtQueryIoCompletion(
         Ok(found) => found,
         Err(st) => return st,
     };
-    // SAFETY: `held` is a live `IoCompletion`.
-    let d = unsafe { depth(held.as_ptr()) };
-    // SAFETY: per the contract.
-    match unsafe { capture::write(information.cast::<u32>(), d, mode) } {
+    let d = held.depth();
+    match information.write(d) {
         Ok(()) => STATUS_SUCCESS,
         Err(st) => st,
     }
 }
 
 /// `NtRemoveIoCompletion`: dequeue one packet from `io_completion_handle`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtRemoveIoCompletion(
+pub(crate) fn remove_io_completion(
     io_completion_handle: Handle,
-    key_context: *mut *mut c_void,
-    apc_context: *mut *mut c_void,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    timeout: *const i64,
+    key_context: CallerOut<*mut c_void>,
+    apc_context: CallerOut<*mut c_void>,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    timeout: CallerIn<i64>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    let timeout_val = if timeout.is_null() {
-        None
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { capture::read(timeout, mode) } {
-            Ok(v) => Some(v),
-            Err(st) => return st,
-        }
+    let mode = key_context.mode();
+    let timeout_val = match timeout.read_opt() {
+        Ok(v) => v,
+        Err(st) => return st,
     };
     let (held, _) = match handle::reference_typed::<IoCompletion>(
         io_completion_handle,
@@ -699,27 +573,19 @@ pub unsafe extern "C" fn NtRemoveIoCompletion(
         Err(st) => return st,
     };
     let mut entry = [FileIoCompletionInformation::ZERO];
-    // SAFETY: `held` is a live `IoCompletion`.
-    match unsafe { remove_ex(held.as_ptr(), &mut entry, timeout_val, false, mode) } {
+    match held.remove_ex(&mut entry, timeout_val, false, mode) {
         Ok(_) => {
-            // SAFETY: per the contract.
-            unsafe {
-                if let Err(st) = capture::write(key_context, entry[0].key_context, mode) {
-                    return st;
-                }
-                if let Err(st) = capture::write(apc_context, entry[0].apc_context, mode) {
-                    return st;
-                }
-                if let Err(st) = capture::write_iosb(
-                    io_status_block,
-                    IO_STATUS_BLOCK {
-                        Status: entry[0].status,
-                        Information: entry[0].information,
-                    },
-                    mode,
-                ) {
-                    return st;
-                }
+            if let Err(st) = key_context.write(entry[0].key_context) {
+                return st;
+            }
+            if let Err(st) = apc_context.write(entry[0].apc_context) {
+                return st;
+            }
+            if let Err(st) = io_status_block.write_iosb(IO_STATUS_BLOCK {
+                Status: entry[0].status,
+                Information: entry[0].information,
+            }) {
+                return st;
             }
             STATUS_SUCCESS
         }
@@ -728,30 +594,22 @@ pub unsafe extern "C" fn NtRemoveIoCompletion(
 }
 
 /// `NtRemoveIoCompletionEx`: batch-dequeue up to `count` packets from `io_completion_handle`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtRemoveIoCompletionEx(
+pub(crate) fn remove_io_completion_ex(
     io_completion_handle: Handle,
-    io_completion_information: *mut FileIoCompletionInformation,
+    io_completion_information: CallerOutBuf,
     count: u32,
-    num_entries_removed: *mut u32,
-    timeout: *const i64,
+    num_entries_removed: CallerOut<u32>,
+    timeout: CallerIn<i64>,
     alertable: u8,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = io_completion_information.mode();
     if count == 0 {
         return STATUS_INVALID_PARAMETER;
     }
     let capped = (count as usize).min(64);
-    let timeout_val = if timeout.is_null() {
-        None
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { capture::read(timeout, mode) } {
-            Ok(v) => Some(v),
-            Err(st) => return st,
-        }
+    let timeout_val = match timeout.read_opt() {
+        Ok(v) => v,
+        Err(st) => return st,
     };
     let (held, _) = match handle::reference_typed::<IoCompletion>(
         io_completion_handle,
@@ -762,32 +620,14 @@ pub unsafe extern "C" fn NtRemoveIoCompletionEx(
         Err(st) => return st,
     };
     let mut entries = [FileIoCompletionInformation::ZERO; 64];
-    // SAFETY: `held` is a live `IoCompletion`.
-    match unsafe {
-        remove_ex(
-            held.as_ptr(),
-            &mut entries[..capped],
-            timeout_val,
-            alertable != 0,
-            mode,
-        )
-    } {
+    match held.remove_ex(&mut entries[..capped], timeout_val, alertable != 0, mode) {
         Ok(n) => {
-            let bytes_len = n * size_of::<FileIoCompletionInformation>();
-            // SAFETY: `FileIoCompletionInformation` has explicit `_pad: 0` with no
-            // uninitialized padding bytes anywhere in its 32-byte layout.
-            let src =
-                unsafe { core::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), bytes_len) };
-            // SAFETY: per the contract; `copy_to_caller` and `write` probe user pointers.
-            unsafe {
-                if let Err(st) =
-                    capture::copy_to_caller(io_completion_information.cast::<u8>(), src, mode)
-                {
-                    return st;
-                }
-                if let Err(st) = capture::write(num_entries_removed, n as u32, mode) {
-                    return st;
-                }
+            let src = FileIoCompletionInformation::as_bytes_slice(&entries[..n]);
+            if let Err(st) = io_completion_information.copy_from_slice(src) {
+                return st;
+            }
+            if let Err(st) = num_entries_removed.write(n as u32) {
+                return st;
             }
             STATUS_SUCCESS
         }
@@ -811,16 +651,14 @@ pub unsafe extern "C" fn IoSetIoCompletion(
     if io_completion.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        post(
-            io_completion,
-            key_context.expose_provenance(),
-            apc_context.expose_provenance(),
-            io_status,
-            io_status_information,
-        )
-    }
+    // SAFETY: per the contract; `IoCompletion: SafeBody`.
+    let iocp = unsafe { &*io_completion };
+    iocp.post(
+        key_context.expose_provenance(),
+        apc_context.expose_provenance(),
+        io_status,
+        io_status_information,
+    )
 }
 
 /// `IoSetIoCompletionEx`: post a completion packet onto an `IO_COMPLETION_TYPE`
@@ -853,10 +691,9 @@ pub unsafe extern "C" fn IoSetIoCompletionEx(
         }
         mini_packet.expose_provenance()
     };
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; `IoCompletion: SafeBody` and `mp_addr` is live or 0.
     unsafe {
-        post_with_mini(
-            io_completion,
+        (*io_completion).post_with_mini(
             key_context.expose_provenance(),
             apc_context.expose_provenance(),
             io_status,

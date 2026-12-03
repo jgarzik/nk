@@ -25,7 +25,6 @@ use crate::svc::shadow::ShadowTable;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ffi::c_void;
 use core::mem::offset_of;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -482,6 +481,10 @@ unsafe impl crate::ob::object::TypedBody for SessionObject {
     const TYPE: &'static crate::ob::object::ObjectType = &crate::ob::object::SESSION_TYPE;
 }
 
+// SAFETY: `SessionObject` is NK-private with immutable `session_id` and atomic
+// `state`/`sequence`.
+unsafe impl crate::ob::object::SafeBody for SessionObject {}
+
 /// Parse trailing session number from `...\Session<N>` (case-insensitive).
 fn parse_session_id_from_name(wide: &[u16]) -> Option<u32> {
     let s = alloc::string::String::from_utf16_lossy(wide);
@@ -500,43 +503,31 @@ fn parse_session_id_from_name(wide: &[u16]) -> Option<u32> {
 /// `NtOpenSession`: open a named `SESSION_TYPE` kernel object (e.g.
 /// `\KernelObjects\Session0`), lazily publishing the permanent session object
 /// if it matches a valid session name.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-#[allow(non_snake_case)]
-pub unsafe extern "C" fn NtOpenSession(
-    session_handle: *mut nk_ntabi::ob::Handle,
+pub(crate) fn open_session(
+    session_handle: crate::svc::capture::CallerOut<nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
+    object_attributes: crate::svc::capture::CallerIn<nk_ntabi::ob::OBJECT_ATTRIBUTES>,
 ) -> NTSTATUS {
     use nk_ntabi::ob::OBJ_INHERIT;
 
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract.
-    let Some(oa) =
-        (match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(oa) => oa,
-            Err(st) => return st,
-        })
-    else {
+    let mode = session_handle.mode();
+    let Some(oa) = (match object_attributes.capture_oa() {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    }) else {
         return STATUS_INVALID_PARAMETER;
     };
     let Some(wide) = oa.name else {
         return STATUS_OBJECT_NAME_INVALID;
     };
 
-    // SAFETY: `parse_context` is null for session opens.
-    let found = unsafe {
-        crate::ob::open_by_name(
-            oa.root,
-            &wide,
-            oa.attributes,
-            Some(&crate::ob::object::SESSION_TYPE),
-            desired_access,
-            mode,
-            core::ptr::null_mut(),
-        )
-    };
+    let found = crate::ob::open_by_name_typed::<SessionObject>(
+        oa.root,
+        &wide,
+        oa.attributes,
+        desired_access,
+        mode,
+    );
     let (held, granted) = match found {
         Ok(ok) => ok,
         Err(STATUS_OBJECT_NAME_NOT_FOUND) => {
@@ -571,48 +562,28 @@ pub unsafe extern "C" fn NtOpenSession(
                 Err(st) => return st,
             };
             let leaf = crate::ob::leaf(&wide);
-            let Some(body) = crate::ob::object::create_named(
-                &crate::ob::object::SESSION_TYPE,
-                core::mem::size_of::<SessionObject>(),
+            let Some(obj) = crate::ob::object::create_named_typed(
                 leaf,
-            ) else {
-                return STATUS_INSUFFICIENT_RESOURCES;
-            };
-            // SAFETY: fresh `SessionObject` storage.
-            unsafe {
-                body.cast::<SessionObject>().write(SessionObject {
+                SessionObject {
                     session_id: sid,
                     state: AtomicU32::new(1),
                     sequence: AtomicU32::new(0),
-                })
+                },
+            ) else {
+                return STATUS_INSUFFICIENT_RESOURCES;
             };
-            // SAFETY: `body` is a fresh named `SESSION_TYPE` object; permanent + OPENIF.
-            let final_body = match unsafe {
-                crate::ob::insert_named(
-                    start.as_ref().map(crate::ob::object::ObRef::body),
-                    &wide,
-                    body,
-                    &crate::ob::object::SESSION_TYPE,
-                    true,
-                    true,
-                )
-            } {
-                Ok((b, existed)) => {
-                    if existed {
-                        // SAFETY: `body` was not inserted.
-                        unsafe { crate::ob::object::dereference(body) };
-                    }
-                    b
-                }
-                Err(st) => {
-                    // SAFETY: `body` was not inserted.
-                    unsafe { crate::ob::object::dereference(body) };
-                    return st;
-                }
+            let (held, _) = match crate::ob::insert_named_typed(
+                start.as_ref(),
+                &wide,
+                obj,
+                true,
+                true,
+                nk_ntabi::io::KERNEL_MODE,
+            ) {
+                Ok(res) => res,
+                Err(st) => return st,
             };
             drop(start);
-            // SAFETY: `final_body` carries one reference returned by `insert_named`.
-            let held = unsafe { crate::ob::object::ObRef::adopt(final_body) };
             let granted = crate::ob::object::SESSION_TYPE.resolve_access(desired_access);
             (held, granted)
         }
@@ -620,27 +591,20 @@ pub unsafe extern "C" fn NtOpenSession(
     };
 
     let kernel_handle = crate::ob::handle::is_kernel_handle_open(mode, oa.attributes);
-    // SAFETY: `held` keeps the session object alive.
-    let h = match unsafe {
-        crate::ob::handle::open_with(
-            held.body(),
-            granted,
-            nk_ob::handles::Attributes {
-                inherit: (oa.attributes & OBJ_INHERIT) != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    } {
+    let h = match crate::ob::handle::open_typed(
+        &held,
+        granted,
+        nk_ob::handles::Attributes {
+            inherit: (oa.attributes & OBJ_INHERIT) != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    ) {
         Ok(h) => h,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let wr = unsafe {
-        crate::svc::capture::write(session_handle, nk_ntabi::ob::Handle::from_u64(h), mode)
-    };
-    if let Err(st) = wr {
-        let _ = crate::ob::handle::close_for(h, crate::svc::capture::handle_mode(mode));
+    if let Err(st) = session_handle.write(h) {
+        let _ = crate::ob::handle::close_for(h.as_u64(), crate::svc::capture::handle_mode(mode));
         return st;
     }
     STATUS_SUCCESS
@@ -648,24 +612,21 @@ pub unsafe extern "C" fn NtOpenSession(
 
 /// `NtNotifyChangeSession`: update a session object's state and sequence
 /// number in response to `LSM` (`lsm.dll`) session lifecycle notifications.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-#[allow(non_snake_case, clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtNotifyChangeSession(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn notify_change_session(
     session_handle: nk_ntabi::ob::Handle,
     change_sequence_number: u32,
-    change_time_stamp: *const i64,
+    change_time_stamp: crate::svc::capture::CallerIn<i64>,
     event: u32,
     new_state: u32,
     _previous_state: u32,
-    payload: *const c_void,
+    payload: crate::svc::capture::CallerInBuf,
     payload_size: u32,
 ) -> NTSTATUS {
     const IO_SESSION_EVENT_CONNECTED: u32 = 3;
     const SESSION_MODIFY_ACCESS: u32 = 0x0002;
 
-    let mode = crate::svc::capture::mode();
+    let mode = change_time_stamp.mode();
     if crate::svc::capture::is_user(mode)
         && crate::se::access::SeSinglePrivilegeCheck(
             nk_ntabi::se::LUID {
@@ -677,19 +638,15 @@ pub unsafe extern "C" fn NtNotifyChangeSession(
     {
         return STATUS_PRIVILEGE_NOT_HELD;
     }
-    if !change_time_stamp.is_null() {
-        // SAFETY: fault-protected read of caller's timestamp.
-        if let Err(st) = unsafe { crate::svc::capture::read(change_time_stamp, mode) } {
-            return st;
-        }
+    if let Err(st) = change_time_stamp.read_opt() {
+        return st;
     }
     if payload_size > 0 {
         if payload.is_null() || payload_size > 65536 {
             return STATUS_INVALID_PARAMETER;
         }
         if crate::svc::capture::is_user(mode)
-            && let Err(st) =
-                crate::svc::capture::probe_read(payload.addr(), payload_size as usize, 1, mode)
+            && let Err(st) = payload.probe_read(payload_size as usize, 1)
         {
             return st;
         }
@@ -707,13 +664,11 @@ pub unsafe extern "C" fn NtNotifyChangeSession(
         Ok(ok) => ok,
         Err(st) => return st,
     };
-    // SAFETY: `held` keeps the `SessionObject` alive.
-    let obj = unsafe { &*held.as_ptr() };
-    obj.state.store(new_state, Ordering::Release);
-    obj.sequence
+    held.state.store(new_state, Ordering::Release);
+    held.sequence
         .store(change_sequence_number, Ordering::Release);
-    if event == IO_SESSION_EVENT_CONNECTED && obj.session_id != 0 {
-        set_active_console_id(obj.session_id);
+    if event == IO_SESSION_EVENT_CONNECTED && held.session_id != 0 {
+        set_active_console_id(held.session_id);
     }
     STATUS_SUCCESS
 }

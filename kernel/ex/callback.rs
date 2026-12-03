@@ -53,8 +53,8 @@ use nk_ntabi::ob::OBJ_PERMANENT;
 /// The body of a callback object.
 #[repr(C)]
 pub struct Callback {
-    /// The registrations, oldest first.
-    registrations: LIST_ENTRY,
+    /// The registrations, oldest first (`Opaque` because mutated under [`LOCK`]).
+    registrations: object::Opaque<LIST_ENTRY>,
     /// Whether more than one routine may be registered.
     allow_multiple: bool,
 }
@@ -63,6 +63,10 @@ pub struct Callback {
 unsafe impl object::TypedBody for Callback {
     const TYPE: &'static object::ObjectType = &object::CALLBACK_TYPE;
 }
+
+// SAFETY: `Callback` has `registrations` wrapped in `Opaque<LIST_ENTRY>` (guarded
+// by `LOCK`) and immutable `allow_multiple`, so `&Callback` is sound for all live refs.
+unsafe impl object::SafeBody for Callback {}
 
 /// One registered routine.
 #[repr(C)]
@@ -103,37 +107,41 @@ fn wide(text: &str) -> alloc::vec::Vec<u16> {
 
 /// A new callback object, with one reference: unnamed, or to be given
 /// the name `leaf` in a directory.
-fn create(leaf: Option<&[u16]>, allow_multiple: bool) -> Option<*mut Callback> {
-    let size = size_of::<Callback>();
-    let body = match leaf {
-        Some(leaf) => object::create_named(&object::CALLBACK_TYPE, size, leaf),
-        None => object::create(&object::CALLBACK_TYPE, size),
+fn create(leaf: Option<&[u16]>, allow_multiple: bool) -> Option<object::ObRef<Callback>> {
+    let val = Callback {
+        registrations: object::Opaque::new(LIST_ENTRY {
+            Flink: core::ptr::null_mut(),
+            Blink: core::ptr::null_mut(),
+        }),
+        allow_multiple,
+    };
+    let obj = match leaf {
+        Some(leaf) => object::create_named_typed(leaf, val),
+        None => object::create_typed(val),
     }?;
-    let callback = body.cast::<Callback>();
-    // SAFETY: fresh storage of a callback's size, which nothing else
-    // has yet.
+    // SAFETY: fresh `Callback` not yet published; self-link empty list head.
     unsafe {
-        let head = &raw mut (*callback).registrations;
+        let head = obj.registrations.as_ptr();
         head.write(LIST_ENTRY {
             Flink: head,
             Blink: head,
         });
-        (&raw mut (*callback).allow_multiple).write(allow_multiple);
     }
-    Some(callback)
+    Some(obj)
 }
 
 /// Make a callback object that has the name `path` for good. The
 /// namespace keeps the reference the object was made with.
 fn create_permanent(path: &[u16], allow_multiple: bool) -> Result<*mut Callback, NTSTATUS> {
-    let body = create(Some(ob::leaf(path)), allow_multiple).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let obj = create(Some(ob::leaf(path)), allow_multiple).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let raw = obj.as_ptr();
     // SAFETY: made above with the path's last component as its name;
     // its reference is never given up.
-    match unsafe { ob::insert(path, body.cast()) } {
-        STATUS_SUCCESS => Ok(body),
+    match unsafe { ob::insert(path, obj.into_typed_raw().cast()) } {
+        STATUS_SUCCESS => Ok(raw),
         status => {
             // SAFETY: the creating reference; the object has no name.
-            unsafe { object::dereference(body.cast()) };
+            unsafe { object::dereference(raw.cast()) };
             Err(status)
         }
     }
@@ -162,7 +170,7 @@ pub fn check_range_unused(base: u64, end: u64) -> usize {
         // SAFETY: `cb` is a permanent system `Callback` object; `LOCK` guards
         // its `registrations` list.
         unsafe {
-            let head = &raw mut (*cb).registrations;
+            let head = (*cb).registrations.as_ptr();
             let mut at = (&raw const (*head).Flink).read();
             while at != head {
                 let reg = at.cast::<Registration>();
@@ -240,7 +248,9 @@ pub unsafe extern "C" fn ExCreateCallback(
                 unsafe { object::reference(body.cast()) };
             })
         }
-        _ => self::create(None, allow_multiple).ok_or(STATUS_INSUFFICIENT_RESOURCES),
+        _ => self::create(None, allow_multiple)
+            .map(object::ObRef::into_typed_raw)
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES),
     };
     match made {
         Ok(body) => {
@@ -275,7 +285,7 @@ pub unsafe extern "C" fn ExRegisterCallback(
     // changed under its lock.
     let registered = unsafe {
         object::reference(callback.cast());
-        let head = &raw mut (*callback).registrations;
+        let head = (*callback).registrations.as_ptr();
         let _lock = LOCK.lock();
         let last = (&raw const (*head).Blink).read();
         if last != head && !(&raw const (*callback).allow_multiple).read() {
@@ -404,7 +414,7 @@ pub unsafe extern "C" fn ExNotifyCallback(
     // SAFETY: per the contract. A registration counted busy stays in
     // the list, so the walk goes on from it once its routine returns.
     unsafe {
-        let head = &raw mut (*callback).registrations;
+        let head = (*callback).registrations.as_ptr();
         let mut lock = LOCK.lock();
         let mut at = (&raw const (*head).Flink).read();
         while at != head {

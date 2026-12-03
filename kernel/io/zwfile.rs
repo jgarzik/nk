@@ -12,6 +12,7 @@
 
 use super::file::{self, Extra, Kind, OpenRequest};
 use crate::ob::handle::OBJ_KERNEL_HANDLE;
+use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerOut, CallerOutBuf};
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::ob::{
@@ -19,83 +20,44 @@ use nk_ntabi::ob::{
 };
 use nk_ntabi::status::*;
 
-/// [`ZwCreateFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntcreatefile):
-/// open or create what the object attributes name, for kernel mode,
-/// and give a handle to it. The name is looked up in the object
-/// namespace, from its root or from the attributes' root directory (a
-/// directory object, or an open file whose device parses the name);
-/// what the namespace says about a name that leads nowhere is the
-/// status. The handle is the kernel handle with `OBJ_KERNEL_HANDLE`
-/// and the System process's own without. The handle and the status
-/// block are written when the create succeeds, and only then, as on
-/// Windows.
-///
-/// The remaining gaps the ledger's "partial" stands for: security quality of
-/// service in `OBJECT_ATTRIBUTES` is currently ignored rather than applied as
-/// impersonation QoS on named pipes/remote opens, and namespace lookup compares
-/// case-insensitively by default while passing `SL_CASE_SENSITIVE` through to
-/// the target device/filesystem when `OBJ_CASE_INSENSITIVE` is clear. Security
-/// descriptors on `OBJECT_ATTRIBUTES` are captured and passed through
-/// `ACCESS_STATE`, and EA buffers are forwarded to filesystems via
-/// `IRP.AssociatedIrp.SystemBuffer` / `IrpSp.Parameters.Create.EaLength`.
-///
-/// # Safety
-/// `file_handle` and `io_status_block` are writable;
-/// `object_attributes` is null or points to an `OBJECT_ATTRIBUTES`
-/// whose name is null or a counted string; `allocation_size` is null
-/// or points to a size.
-/// Shared create path used by `NtCreateFile`, `IoCreateFileEx`, and
+/// Shared create path used by `create_file`, `IoCreateFileEx`, and
 /// `IoCreateFileSpecifyDeviceObjectHint`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `mode` (`KernelMode` or `UserMode`).
 #[allow(clippy::too_many_arguments)]
-unsafe fn create_file_inner(
-    file_handle: *mut Handle,
+fn create_file_inner(
+    file_handle: CallerOut<Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    allocation_size: *const i64,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    allocation_size: CallerIn<i64>,
     file_attributes: u32,
     share_access: u32,
     create_disposition: u32,
     create_options: u32,
-    ea_buffer: *const c_void,
+    ea_buffer: CallerInBuf,
     ea_length: u32,
     kind: Kind,
     extra_location_flags: u8,
     ecp_list: usize,
     device_object_hint: usize,
     txn_parameters: usize,
-    mode: i8,
 ) -> NTSTATUS {
-    // SAFETY: per the contract; captured fault-safely when `UserMode`.
-    let Some(oa) =
-        (match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(oa) => oa,
-            Err(status) => return status,
-        })
-    else {
+    let mode = file_handle.mode();
+    let Some(oa) = (match object_attributes.capture_oa() {
+        Ok(oa) => oa,
+        Err(status) => return status,
+    }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let allocation_size = if allocation_size.is_null() {
-        0
-    } else {
-        // SAFETY: per the contract; captured fault-safely when `UserMode`.
-        match unsafe { crate::svc::capture::read(allocation_size, mode) } {
-            Ok(v) => v,
-            Err(status) => return status,
-        }
+    let allocation_size = match allocation_size.read_opt() {
+        Ok(v) => v.unwrap_or(0),
+        Err(status) => return status,
     };
     const MAX_EA_LENGTH: u32 = 64 * 1024;
     let ea_data = if !ea_buffer.is_null() && ea_length != 0 {
         if ea_length > MAX_EA_LENGTH {
             return STATUS_EA_TOO_LARGE;
         }
-        // SAFETY: per the contract; captured fault-safely when `UserMode`.
-        let raw = match unsafe {
-            crate::svc::capture::capture_bytes(ea_buffer.cast(), ea_length as usize, mode)
-        } {
+        let raw = match ea_buffer.capture_bytes(ea_length as usize) {
             Ok(b) => b,
             Err(status) => return status,
         };
@@ -144,11 +106,9 @@ unsafe fn create_file_inner(
                 Status: result.status,
                 Information: result.information,
             };
-            // SAFETY: per the contract; written fault-safely when `UserMode`.
-            let write = unsafe {
-                crate::svc::capture::write(file_handle, Handle::from_u64(handle), mode)
-                    .and_then(|()| crate::svc::capture::write_iosb(io_status_block, iosb, mode))
-            };
+            let write = file_handle
+                .write(Handle::from_u64(handle))
+                .and_then(|()| io_status_block.write_iosb(iosb));
             if let Err(status) = write {
                 let _ = crate::ob::handle::close(handle);
                 return status;
@@ -165,79 +125,85 @@ unsafe fn create_file_inner(
     }
 }
 
-/// [`NtCreateFile`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile).
+/// [`NtCreateFile`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile)
+/// / [`ZwCreateFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntcreatefile):
+/// open or create what the object attributes name and give a handle to it.
+/// The name is looked up in the object namespace, from its root or from the
+/// attributes' root directory (a directory object, or an open file whose
+/// device parses the name); what the namespace says about a name that leads
+/// nowhere is the status. The handle is the kernel handle with
+/// `OBJ_KERNEL_HANDLE` and the System process's own without. The handle and
+/// the status block are written when the create succeeds, and only then, as
+/// on Windows.
 ///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtCreateFile(
-    file_handle: *mut Handle,
+/// The remaining gaps the ledger's "partial" stands for: security quality of
+/// service in `OBJECT_ATTRIBUTES` is currently ignored rather than applied as
+/// impersonation QoS on named pipes/remote opens, and namespace lookup compares
+/// case-insensitively by default while passing `SL_CASE_SENSITIVE` through to
+/// the target device/filesystem when `OBJ_CASE_INSENSITIVE` is clear. Security
+/// descriptors on `OBJECT_ATTRIBUTES` are captured and passed through
+/// `ACCESS_STATE`, and EA buffers are forwarded to filesystems via
+/// `IRP.AssociatedIrp.SystemBuffer` / `IrpSp.Parameters.Create.EaLength`.
+#[allow(clippy::too_many_arguments)]
+pub fn create_file(
+    file_handle: CallerOut<Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    allocation_size: *const i64,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    allocation_size: CallerIn<i64>,
     file_attributes: u32,
     share_access: u32,
     create_disposition: u32,
     create_options: u32,
-    ea_buffer: *const c_void,
+    ea_buffer: CallerInBuf,
     ea_length: u32,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per caller contract.
-    unsafe {
-        create_file_inner(
-            file_handle,
-            desired_access,
-            object_attributes,
-            io_status_block,
-            allocation_size,
-            file_attributes,
-            share_access,
-            create_disposition,
-            create_options,
-            ea_buffer,
-            ea_length,
-            Kind::File,
-            0,
-            0,
-            0,
-            0,
-            mode,
-        )
-    }
+    create_file_inner(
+        file_handle,
+        desired_access,
+        object_attributes,
+        io_status_block,
+        allocation_size,
+        file_attributes,
+        share_access,
+        create_disposition,
+        create_options,
+        ea_buffer,
+        ea_length,
+        Kind::File,
+        0,
+        0,
+        0,
+        0,
+    )
 }
 
 /// [`ZwOpenFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwopenfile):
 /// [`ZwCreateFile`] for what exists already (`FILE_OPEN`), with no
 /// attributes, allocation size or extended attributes, as Windows'
 /// own routine calls the common one.
-///
-/// # Safety
-/// As [`ZwCreateFile`].
-pub unsafe extern "C" fn NtOpenFile(
-    file_handle: *mut Handle,
+pub fn open_file(
+    file_handle: CallerOut<Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
-    io_status_block: *mut IO_STATUS_BLOCK,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
     share_access: u32,
     open_options: u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        NtCreateFile(
-            file_handle,
-            desired_access,
-            object_attributes,
-            io_status_block,
-            core::ptr::null(),
-            0,
-            share_access,
-            FILE_OPEN,
-            open_options,
-            core::ptr::null(),
-            0,
-        )
-    }
+    let mode = file_handle.mode();
+    create_file(
+        file_handle,
+        desired_access,
+        object_attributes,
+        io_status_block,
+        CallerIn::null(mode),
+        0,
+        share_access,
+        FILE_OPEN,
+        open_options,
+        CallerInBuf::null(mode),
+        0,
+    )
 }
 
 /// Validate and reset an optional caller event handle (`EVENT_MODIFY_STATE`)
@@ -305,48 +271,35 @@ impl Drop for SyncFileLock {
     }
 }
 
-/// Shared implementation of [`NtReadFile`] and [`NtWriteFile`] (ARCH-5, IO-6):
+/// Shared implementation of [`read_file`] and [`write_file`] (ARCH-5, IO-6):
 /// resolves `file_handle` exactly once, validates `byte_offset`, and dispatches
 /// through either the async or synchronous unified transfer pipeline.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn nt_transfer_file(
+fn nt_transfer_file(
     major: u8,
     file_handle: Handle,
     event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
-    io_status_block: *mut IO_STATUS_BLOCK,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
     buffer_addr: usize,
     length: u32,
-    byte_offset: *const i64,
+    byte_offset: CallerIn<i64>,
 ) -> NTSTATUS {
     const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
     const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
+    let mode = io_status_block.mode();
+    if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
-    let off = if byte_offset.is_null() {
-        None
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { crate::svc::capture::read(byte_offset, mode) } {
-            Ok(FILE_USE_FILE_POINTER_POSITION) => None,
-            Ok(FILE_WRITE_TO_END_OF_FILE) if major == IRP_MJ_WRITE => {
-                Some(FILE_WRITE_TO_END_OF_FILE)
-            }
-            Ok(v) if v < 0 => return STATUS_INVALID_PARAMETER,
-            Ok(v) => Some(v),
-            Err(st) => return st,
+    let off = match byte_offset.read_opt() {
+        Ok(None) | Ok(Some(FILE_USE_FILE_POINTER_POSITION)) => None,
+        Ok(Some(FILE_WRITE_TO_END_OF_FILE)) if major == IRP_MJ_WRITE => {
+            Some(FILE_WRITE_TO_END_OF_FILE)
         }
+        Ok(Some(v)) if v < 0 => return STATUS_INVALID_PARAMETER,
+        Ok(Some(v)) => Some(v),
+        Err(st) => return st,
     };
     let (file_ref, granted) = match file::reference_file_for_io(
         file_handle.as_u64(),
@@ -365,7 +318,7 @@ unsafe fn nt_transfer_file(
     };
     if !is_sync {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
-        // SAFETY: per the contract; consumes `file_ref`.
+        // SAFETY: `io_status_block` and `buf` satisfy `mode`; consumes `file_ref`.
         return match unsafe {
             file::transfer_referenced_async(
                 file_ref,
@@ -378,7 +331,7 @@ unsafe fn nt_transfer_file(
                     event_handle: ev_opt,
                     apc_routine: apc_routine.expose_provenance(),
                     apc_context: apc_context.expose_provenance(),
-                    iosb: io_status_block,
+                    iosb: io_status_block.as_raw(),
                 },
             )
         } {
@@ -394,7 +347,7 @@ unsafe fn nt_transfer_file(
         Ok(e) => e,
         Err(st) => return st,
     };
-    // SAFETY: per the contract; consumes `file_ref`.
+    // SAFETY: `buf` satisfies `mode`; consumes `file_ref`.
     let res = unsafe {
         file::transfer_referenced_sync(
             file_ref,
@@ -403,7 +356,7 @@ unsafe fn nt_transfer_file(
             buf,
             off,
             mode,
-            io_status_block.addr(),
+            io_status_block.as_raw().addr(),
         )
     };
     match res {
@@ -412,9 +365,7 @@ unsafe fn nt_transfer_file(
                 Status: r.status,
                 Information: r.information,
             };
-            // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
-            {
+            if let Err(st) = io_status_block.write_iosb(iosb) {
                 return st;
             }
             if let Some(ev) = ev_ref {
@@ -430,56 +381,44 @@ unsafe fn nt_transfer_file(
 /// [`NtReadFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwreadfile):
 /// read up to `length` bytes from `file_handle` at `byte_offset` (or the
 /// file's current byte offset if null or `FILE_USE_FILE_POINTER_POSITION`).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtReadFile(
+pub fn read_file(
     file_handle: Handle,
     event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    buffer: *mut u8,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    buffer: CallerOutBuf,
     length: u32,
-    byte_offset: *const i64,
-    _key: *const u32,
+    byte_offset: CallerIn<i64>,
+    _key: CallerIn<u32>,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        nt_transfer_file(
-            IRP_MJ_READ,
-            file_handle,
-            event,
-            apc_routine,
-            apc_context,
-            io_status_block,
-            buffer.addr(),
-            length,
-            byte_offset,
-        )
-    }
+    nt_transfer_file(
+        IRP_MJ_READ,
+        file_handle,
+        event,
+        apc_routine,
+        apc_context,
+        io_status_block,
+        buffer.addr(),
+        length,
+        byte_offset,
+    )
 }
 
 /// `NtQueryAttributesFile`: query `FILE_BASIC_INFORMATION` (40 bytes) for the
 /// file named by `object_attributes`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryAttributesFile(
-    object_attributes: *const OBJECT_ATTRIBUTES,
-    file_information: *mut u8,
+pub fn query_attributes_file(
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
+    file_information: CallerOutBuf,
 ) -> NTSTATUS {
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract.
-    let Some(oa) =
-        (match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(oa) => oa,
-            Err(st) => return st,
-        })
-    else {
+    let mode = object_attributes.mode();
+    let Some(oa) = (match object_attributes.capture_oa() {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    }) else {
         return STATUS_INVALID_PARAMETER;
     };
     let name = oa.name.unwrap_or_default();
@@ -518,13 +457,10 @@ pub unsafe extern "C" fn NtQueryAttributesFile(
     let q = unsafe { file::query_information_object(ob.cast(), 4, &mut basic) };
     drop(ob);
     match q {
-        Ok(r) if nt_success(r.status) => {
-            // SAFETY: per the contract.
-            match unsafe { crate::svc::capture::copy_to_caller(file_information, &basic, mode) } {
-                Ok(()) => STATUS_SUCCESS,
-                Err(st) => st,
-            }
-        }
+        Ok(r) if nt_success(r.status) => match file_information.copy_from_slice(&basic) {
+            Ok(()) => STATUS_SUCCESS,
+            Err(st) => st,
+        },
         Ok(r) => r.status,
         Err(e) => e.status(),
     }
@@ -533,55 +469,41 @@ pub unsafe extern "C" fn NtQueryAttributesFile(
 /// [`NtWriteFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwwritefile):
 /// write `length` bytes from `buffer` to `file_handle` at `byte_offset` (or
 /// the file's current byte offset if null).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtWriteFile(
+pub fn write_file(
     file_handle: Handle,
     event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    buffer: *const u8,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    buffer: CallerInBuf,
     length: u32,
-    byte_offset: *const i64,
-    _key: *const u32,
+    byte_offset: CallerIn<i64>,
+    _key: CallerIn<u32>,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        nt_transfer_file(
-            IRP_MJ_WRITE,
-            file_handle,
-            event,
-            apc_routine,
-            apc_context,
-            io_status_block,
-            buffer.addr(),
-            length,
-            byte_offset,
-        )
-    }
+    nt_transfer_file(
+        IRP_MJ_WRITE,
+        file_handle,
+        event,
+        apc_routine,
+        apc_context,
+        io_status_block,
+        buffer.addr(),
+        length,
+        byte_offset,
+    )
 }
 
 /// [`NtQueryVolumeInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryvolumeinformationfile).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryVolumeInformationFile(
+pub fn query_volume_information_file(
     file_handle: Handle,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    fs_information: *mut u8,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    fs_information: CallerOutBuf,
     length: u32,
     fs_information_class: u32,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
+    let mode = io_status_block.mode();
+    if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
     let out = file::Buffer {
@@ -594,9 +516,7 @@ pub unsafe extern "C" fn NtQueryVolumeInformationFile(
                 Status: r.status,
                 Information: r.information,
             };
-            // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
-            {
+            if let Err(st) = io_status_block.write_iosb(iosb) {
                 return st;
             }
             r.status
@@ -607,23 +527,15 @@ pub unsafe extern "C" fn NtQueryVolumeInformationFile(
 
 /// [`NtSetVolumeInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetvolumeinformationfile):
 /// send `IRP_MJ_SET_VOLUME_INFORMATION` to set volume metadata.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtSetVolumeInformationFile(
+pub fn set_volume_information_file(
     file_handle: Handle,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    fs_information: *const u8,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    fs_information: CallerInBuf,
     length: u32,
     fs_information_class: u32,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
+    let mode = io_status_block.mode();
+    if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
     let input = file::Buffer {
@@ -636,9 +548,7 @@ pub unsafe extern "C" fn NtSetVolumeInformationFile(
                 Status: r.status,
                 Information: r.information,
             };
-            // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
-            {
+            if let Err(st) = io_status_block.write_iosb(iosb) {
                 return st;
             }
             r.status
@@ -791,28 +701,34 @@ pub unsafe extern "C" fn IoCreateFileEx(
             txn.expose_provenance(),
         )
     };
-    // SAFETY: per the contract.
-    unsafe {
-        create_file_inner(
-            file_handle,
-            desired_access,
-            object_attributes,
-            io_status_block,
-            allocation_size,
-            file_attributes,
-            share_access,
-            disposition,
-            create_options,
-            ea_buffer.cast(),
-            ea_length,
-            kind,
-            extra_sl,
-            ecp_list,
-            device_object_hint,
-            txn_parameters,
-            KERNEL_MODE,
+    // SAFETY: per the contract; all pointers satisfy `KERNEL_MODE`.
+    let (fh, oa, iosb, alloc_sz, ea) = unsafe {
+        (
+            CallerOut::new(file_handle, KERNEL_MODE),
+            CallerIn::new(object_attributes, KERNEL_MODE),
+            CallerOut::new(io_status_block, KERNEL_MODE),
+            CallerIn::new(allocation_size, KERNEL_MODE),
+            CallerInBuf::new(ea_buffer, ea_length as usize, KERNEL_MODE),
         )
-    }
+    };
+    create_file_inner(
+        fh,
+        desired_access,
+        oa,
+        iosb,
+        alloc_sz,
+        file_attributes,
+        share_access,
+        disposition,
+        create_options,
+        ea,
+        ea_length,
+        kind,
+        extra_sl,
+        ecp_list,
+        device_object_hint,
+        txn_parameters,
+    )
 }
 
 /// [`IoCreateFileSpecifyDeviceObjectHint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iocreatefilespecifydeviceobjecthint):
@@ -926,31 +842,23 @@ fn io_error_to_status(e: file::IoError) -> NTSTATUS {
     e.status()
 }
 
-/// Common implementation of `NtDeviceIoControlFile` and `NtFsControlFile`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
+/// Common implementation of `device_io_control_file` and `fs_control_file`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn nt_control_file(
+fn nt_control_file(
     is_fsctl: bool,
     file_handle: Handle,
     event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
-    io_status_block: *mut IO_STATUS_BLOCK,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
     control_code: u32,
-    input_buffer: *const u8,
+    input_buffer: CallerInBuf,
     input_buffer_length: u32,
-    output_buffer: *mut u8,
+    output_buffer: CallerOutBuf,
     output_buffer_length: u32,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
+    let mode = io_status_block.mode();
+    if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
     let h = file_handle.as_u64();
@@ -976,7 +884,7 @@ unsafe fn nt_control_file(
         };
     if !is_fsctl {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
-        // SAFETY: per the contract; `file_ref` holds a live `FILE_OBJECT`.
+        // SAFETY: `file_ref` holds a live `FILE_OBJECT`; buffers satisfy `mode`.
         match unsafe {
             file::try_fast_device_control(
                 &file_ref,
@@ -995,9 +903,7 @@ unsafe fn nt_control_file(
                     Status: r.status,
                     Information: r.information,
                 };
-                // SAFETY: per the contract.
-                let wr = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) };
-                if let Err(st) = wr {
+                if let Err(st) = io_status_block.write_iosb(iosb) {
                     return st;
                 }
                 if crate::kd::trace_miss()
@@ -1052,7 +958,7 @@ unsafe fn nt_control_file(
     };
     if !is_sync {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
-        // SAFETY: per the contract; consumes `file_ref`.
+        // SAFETY: `io_status_block` and buffers satisfy `mode`; consumes `file_ref`.
         return log_ioctl_miss(
             match unsafe {
                 file::control_referenced_async(
@@ -1067,7 +973,7 @@ unsafe fn nt_control_file(
                         event_handle: ev_opt,
                         apc_routine: apc_routine.expose_provenance(),
                         apc_context: apc_context.expose_provenance(),
-                        iosb: io_status_block,
+                        iosb: io_status_block.as_raw(),
                     },
                 )
             } {
@@ -1087,7 +993,7 @@ unsafe fn nt_control_file(
         Ok(e) => e,
         Err(st) => return st,
     };
-    // SAFETY: per the contract; consumes `file_ref`.
+    // SAFETY: buffers satisfy `mode`; consumes `file_ref`.
     let res = unsafe {
         file::control_referenced_sync(
             file_ref,
@@ -1097,7 +1003,7 @@ unsafe fn nt_control_file(
             input,
             output,
             mode,
-            io_status_block.addr(),
+            io_status_block.as_raw().addr(),
         )
     };
     match res {
@@ -1106,9 +1012,7 @@ unsafe fn nt_control_file(
                 Status: r.status,
                 Information: r.information,
             };
-            // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
-            {
+            if let Err(st) = io_status_block.write_iosb(iosb) {
                 return st;
             }
             if let Some(ev) = ev_ref {
@@ -1122,83 +1026,68 @@ unsafe fn nt_control_file(
 }
 
 /// [`NtDeviceIoControlFile`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntdeviceiocontrolfile).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtDeviceIoControlFile(
+pub fn device_io_control_file(
     file_handle: Handle,
     event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
-    io_status_block: *mut IO_STATUS_BLOCK,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
     io_control_code: u32,
-    input_buffer: *const u8,
+    input_buffer: CallerInBuf,
     input_buffer_length: u32,
-    output_buffer: *mut u8,
+    output_buffer: CallerOutBuf,
     output_buffer_length: u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        nt_control_file(
-            false,
-            file_handle,
-            event,
-            apc_routine,
-            apc_context,
-            io_status_block,
-            io_control_code,
-            input_buffer,
-            input_buffer_length,
-            output_buffer,
-            output_buffer_length,
-        )
-    }
+    nt_control_file(
+        false,
+        file_handle,
+        event,
+        apc_routine,
+        apc_context,
+        io_status_block,
+        io_control_code,
+        input_buffer,
+        input_buffer_length,
+        output_buffer,
+        output_buffer_length,
+    )
 }
 
 /// [`NtFsControlFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntfscontrolfile).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtFsControlFile(
+pub fn fs_control_file(
     file_handle: Handle,
     event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
-    io_status_block: *mut IO_STATUS_BLOCK,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
     fs_control_code: u32,
-    input_buffer: *const u8,
+    input_buffer: CallerInBuf,
     input_buffer_length: u32,
-    output_buffer: *mut u8,
+    output_buffer: CallerOutBuf,
     output_buffer_length: u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        nt_control_file(
-            true,
-            file_handle,
-            event,
-            apc_routine,
-            apc_context,
-            io_status_block,
-            fs_control_code,
-            input_buffer,
-            input_buffer_length,
-            output_buffer,
-            output_buffer_length,
-        )
-    }
+    nt_control_file(
+        true,
+        file_handle,
+        event,
+        apc_routine,
+        apc_context,
+        io_status_block,
+        fs_control_code,
+        input_buffer,
+        input_buffer_length,
+        output_buffer,
+        output_buffer_length,
+    )
 }
 
 /// [`NtQueryInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwqueryinformationfile).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryInformationFile(
+pub fn query_information_file(
     file_handle: Handle,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    file_information: *mut u8,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    file_information: CallerOutBuf,
     length: u32,
     file_information_class: u32,
 ) -> NTSTATUS {
@@ -1207,7 +1096,7 @@ pub unsafe extern "C" fn NtQueryInformationFile(
     const FILE_MODE_INFORMATION: u32 = 16;
     const FILE_ALIGNMENT_INFORMATION: u32 = 17;
 
-    let mode = crate::svc::capture::mode();
+    let mode = io_status_block.mode();
     let len = length as usize;
 
     // Classes answered directly by the I/O manager from `FILE_OBJECT` / handle
@@ -1222,7 +1111,7 @@ pub unsafe extern "C" fn NtQueryInformationFile(
         let (held, info) = match crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
             file_handle,
             0,
-            crate::svc::capture::handle_mode(mode),
+            capture::handle_mode(mode),
         ) {
             Ok(found) => found,
             Err(st) => return st,
@@ -1284,37 +1173,27 @@ pub unsafe extern "C" fn NtQueryInformationFile(
         if len < needed {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
-        // SAFETY: per the contract; `copy_to_caller` probes user pointers.
-        let cp = unsafe {
-            crate::svc::capture::copy_to_caller(file_information, &small[..needed], mode)
-        };
-        if let Err(st) = cp {
+        if let Err(st) = file_information.copy_from_slice(&small[..needed]) {
             return st;
         }
         let iosb = IO_STATUS_BLOCK {
             Status: STATUS_SUCCESS,
             Information: needed,
         };
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) } {
+        if let Err(st) = io_status_block.write_iosb(iosb) {
             return st;
         }
         return STATUS_SUCCESS;
     }
 
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
+    if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
     let out = file::Buffer {
         address: file_information.addr(),
         len,
     };
-    // SAFETY: per the contract; `query_information_as` validates handle first,
+    // SAFETY: `out` satisfies `mode`; `query_information_as` validates handle first,
     // probes user buffer, and enforces bounded system-buffer allocation.
     match unsafe {
         file::query_information_as(file_handle.as_u64(), file_information_class, out, mode)
@@ -1324,9 +1203,7 @@ pub unsafe extern "C" fn NtQueryInformationFile(
                 Status: r.status,
                 Information: r.information,
             };
-            // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
-            {
+            if let Err(st) = io_status_block.write_iosb(iosb) {
                 return st;
             }
             r.status
@@ -1336,13 +1213,10 @@ pub unsafe extern "C" fn NtQueryInformationFile(
 }
 
 /// [`NtSetInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetinformationfile).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtSetInformationFile(
+pub fn set_information_file(
     file_handle: Handle,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    file_information: *const u8,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    file_information: CallerInBuf,
     length: u32,
     file_information_class: u32,
 ) -> NTSTATUS {
@@ -1355,13 +1229,8 @@ pub unsafe extern "C" fn NtSetInformationFile(
     const FO_SEQUENTIAL_ONLY: u32 = 0x0000_0020;
     const SYNCHRONIZE: u32 = 0x0010_0000;
 
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
+    let mode = io_status_block.mode();
+    if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
     let len = length as usize;
@@ -1375,7 +1244,7 @@ pub unsafe extern "C" fn NtSetInformationFile(
         let (held, info) = match crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
             file_handle,
             0,
-            crate::svc::capture::handle_mode(mode),
+            capture::handle_mode(mode),
         ) {
             Ok(found) => found,
             Err(st) => return st,
@@ -1385,13 +1254,7 @@ pub unsafe extern "C" fn NtSetInformationFile(
             if len < size_of::<FILE_COMPLETION_INFORMATION>() {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract; captured fault-safely when `UserMode`.
-            let comp = match unsafe {
-                crate::svc::capture::read(
-                    file_information.cast::<FILE_COMPLETION_INFORMATION>(),
-                    mode,
-                )
-            } {
+            let comp = match file_information.read::<FILE_COMPLETION_INFORMATION>() {
                 Ok(v) => v,
                 Err(st) => return st,
             };
@@ -1404,13 +1267,8 @@ pub unsafe extern "C" fn NtSetInformationFile(
             if len < size_of::<FILE_IO_COMPLETION_NOTIFICATION_INFORMATION>() {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            let notif = match unsafe {
-                crate::svc::capture::read(
-                    file_information.cast::<FILE_IO_COMPLETION_NOTIFICATION_INFORMATION>(),
-                    mode,
-                )
-            } {
+            let notif = match file_information.read::<FILE_IO_COMPLETION_NOTIFICATION_INFORMATION>()
+            {
                 Ok(v) => v,
                 Err(st) => return st,
             };
@@ -1439,10 +1297,7 @@ pub unsafe extern "C" fn NtSetInformationFile(
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             let mut raw = [0u8; 8];
-            // SAFETY: per the contract; `copy_from_caller` probes user pointers.
-            let cp =
-                unsafe { crate::svc::capture::copy_from_caller(&mut raw, file_information, mode) };
-            if let Err(st) = cp {
+            if let Err(st) = file_information.copy_to_slice(&mut raw) {
                 return st;
             }
             let pos = i64::from_le_bytes(raw);
@@ -1456,10 +1311,7 @@ pub unsafe extern "C" fn NtSetInformationFile(
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             let mut raw = [0u8; 4];
-            // SAFETY: per the contract; `copy_from_caller` probes user pointers.
-            let cp =
-                unsafe { crate::svc::capture::copy_from_caller(&mut raw, file_information, mode) };
-            if let Err(st) = cp {
+            if let Err(st) = file_information.copy_to_slice(&mut raw) {
                 return st;
             }
             let fmode = u32::from_le_bytes(raw);
@@ -1468,10 +1320,7 @@ pub unsafe extern "C" fn NtSetInformationFile(
             if (fmode & !0x3E) != 0 || (fmode & 0x30) == 0x30 {
                 return STATUS_INVALID_PARAMETER;
             }
-            if (fmode & 0x30) != 0
-                && crate::svc::capture::is_user(mode)
-                && (info.granted & SYNCHRONIZE) == 0
-            {
+            if (fmode & 0x30) != 0 && capture::is_user(mode) && (info.granted & SYNCHRONIZE) == 0 {
                 return STATUS_INVALID_PARAMETER;
             }
             let mode_mask = FO_WRITE_THROUGH
@@ -1504,8 +1353,7 @@ pub unsafe extern "C" fn NtSetInformationFile(
             Status: STATUS_SUCCESS,
             Information: 0,
         };
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) } {
+        if let Err(st) = io_status_block.write_iosb(iosb) {
             return st;
         }
         return STATUS_SUCCESS;
@@ -1514,7 +1362,7 @@ pub unsafe extern "C" fn NtSetInformationFile(
         address: file_information.addr(),
         len,
     };
-    // SAFETY: per the contract; `set_information_as` validates handle + access first,
+    // SAFETY: `input` satisfies `mode`; `set_information_as` validates handle + access first,
     // probes user buffer, and enforces bounded system-buffer allocation.
     match unsafe {
         file::set_information_as(file_handle.as_u64(), file_information_class, input, mode)
@@ -1524,9 +1372,7 @@ pub unsafe extern "C" fn NtSetInformationFile(
                 Status: r.status,
                 Information: r.information,
             };
-            // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
-            {
+            if let Err(st) = io_status_block.write_iosb(iosb) {
                 return st;
             }
             r.status
@@ -1536,21 +1382,18 @@ pub unsafe extern "C" fn NtSetInformationFile(
 }
 
 /// [`NtQueryDirectoryFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtQueryDirectoryFile(
+pub fn query_directory_file(
     file_handle: Handle,
     event: Handle,
     _apc_routine: *const c_void,
     _apc_context: *mut c_void,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    file_information: *mut u8,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    file_information: CallerOutBuf,
     length: u32,
     file_information_class: u32,
     return_single_entry: u8,
-    file_name: *const UNICODE_STRING,
+    file_name: CallerIn<UNICODE_STRING>,
     restart_scan: u8,
 ) -> NTSTATUS {
     let mut flags = 0u8;
@@ -1560,37 +1403,31 @@ pub unsafe extern "C" fn NtQueryDirectoryFile(
     if return_single_entry != 0 {
         flags |= nk_ntabi::io::SL_RETURN_SINGLE_ENTRY;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        nt_query_directory_common(
-            file_handle,
-            event,
-            io_status_block,
-            file_information,
-            length,
-            file_information_class,
-            flags,
-            file_name,
-        )
-    }
+    nt_query_directory_common(
+        file_handle,
+        event,
+        io_status_block,
+        file_information,
+        length,
+        file_information_class,
+        flags,
+        file_name,
+    )
 }
 
 /// [`NtQueryDirectoryFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfileex).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtQueryDirectoryFileEx(
+pub fn query_directory_file_ex(
     file_handle: Handle,
     event: Handle,
     _apc_routine: *const c_void,
     _apc_context: *mut c_void,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    file_information: *mut u8,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    file_information: CallerOutBuf,
     length: u32,
     file_information_class: u32,
     query_flags: u32,
-    file_name: *const UNICODE_STRING,
+    file_name: CallerIn<UNICODE_STRING>,
 ) -> NTSTATUS {
     // `NtQueryDirectoryFileEx` `QueryFlags` match the `SL_*` IRP stack flags
     // directly: `SL_RESTART_SCAN (0x01)`, `SL_RETURN_SINGLE_ENTRY (0x02)`,
@@ -1605,43 +1442,32 @@ pub unsafe extern "C" fn NtQueryDirectoryFileEx(
     if (query_flags & 0x4) != 0 {
         flags |= nk_ntabi::io::SL_INDEX_SPECIFIED;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        nt_query_directory_common(
-            file_handle,
-            event,
-            io_status_block,
-            file_information,
-            length,
-            file_information_class,
-            flags,
-            file_name,
-        )
-    }
+    nt_query_directory_common(
+        file_handle,
+        event,
+        io_status_block,
+        file_information,
+        length,
+        file_information_class,
+        flags,
+        file_name,
+    )
 }
 
-/// Shared implementation of `NtQueryDirectoryFile` / `NtQueryDirectoryFileEx`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
+/// Shared implementation of `query_directory_file` / `query_directory_file_ex`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn nt_query_directory_common(
+fn nt_query_directory_common(
     file_handle: Handle,
     event: Handle,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    file_information: *mut u8,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    file_information: CallerOutBuf,
     length: u32,
     file_information_class: u32,
     flags: u8,
-    file_name: *const UNICODE_STRING,
+    file_name: CallerIn<UNICODE_STRING>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
+    let mode = io_status_block.mode();
+    if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
     let ev_ref = match prepare_io_event(event, mode) {
@@ -1651,8 +1477,7 @@ unsafe fn nt_query_directory_common(
     let pattern = if file_name.is_null() {
         None
     } else {
-        // SAFETY: per the contract.
-        match unsafe { crate::svc::capture::capture_unicode_string(file_name, mode) } {
+        match file_name.capture_unicode_string() {
             Ok(w) => Some(w),
             Err(st) => return st,
         }
@@ -1661,7 +1486,7 @@ unsafe fn nt_query_directory_common(
         address: file_information.addr(),
         len: length as usize,
     };
-    // SAFETY: per the contract; `query_directory_as` validates handle + access first,
+    // SAFETY: `out` satisfies `mode`; `query_directory_as` validates handle + access first,
     // probes user buffer, and runs with `RequestorMode = mode`.
     match unsafe {
         file::query_directory_as(
@@ -1679,9 +1504,7 @@ unsafe fn nt_query_directory_common(
                 Status: r.status,
                 Information: r.information,
             };
-            // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
-            {
+            if let Err(st) = io_status_block.write_iosb(iosb) {
                 return st;
             }
             if let Some(ev) = ev_ref {
@@ -1695,96 +1518,76 @@ unsafe fn nt_query_directory_common(
 }
 
 /// [`NtNotifyChangeDirectoryFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntnotifychangedirectoryfile).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtNotifyChangeDirectoryFile(
+pub fn notify_change_directory_file(
     file_handle: Handle,
     event: Handle,
     apc_routine: *mut c_void,
     apc_context: *mut c_void,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    buffer: *mut u8,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    buffer: CallerOutBuf,
     length: u32,
     completion_filter: u32,
     watch_tree: u8,
 ) -> NTSTATUS {
-    // SAFETY: per caller contract.
-    unsafe {
-        nt_notify_directory_common(
-            file_handle,
-            event,
-            apc_routine,
-            apc_context,
-            io_status_block,
-            buffer,
-            length,
-            completion_filter,
-            watch_tree,
-            1, // DirectoryNotifyInformation
-        )
-    }
+    nt_notify_directory_common(
+        file_handle,
+        event,
+        apc_routine,
+        apc_context,
+        io_status_block,
+        buffer,
+        length,
+        completion_filter,
+        watch_tree,
+        1, // DirectoryNotifyInformation
+    )
 }
 
 /// [`NtNotifyChangeDirectoryFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntnotifychangedirectoryfileex).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtNotifyChangeDirectoryFileEx(
+pub fn notify_change_directory_file_ex(
     file_handle: Handle,
     event: Handle,
     apc_routine: *mut c_void,
     apc_context: *mut c_void,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    buffer: *mut u8,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    buffer: CallerOutBuf,
     length: u32,
     completion_filter: u32,
     watch_tree: u8,
     directory_notify_information_class: u32,
 ) -> NTSTATUS {
-    // SAFETY: per caller contract.
-    unsafe {
-        nt_notify_directory_common(
-            file_handle,
-            event,
-            apc_routine,
-            apc_context,
-            io_status_block,
-            buffer,
-            length,
-            completion_filter,
-            watch_tree,
-            directory_notify_information_class,
-        )
-    }
+    nt_notify_directory_common(
+        file_handle,
+        event,
+        apc_routine,
+        apc_context,
+        io_status_block,
+        buffer,
+        length,
+        completion_filter,
+        watch_tree,
+        directory_notify_information_class,
+    )
 }
 
-/// Shared implementation of `NtNotifyChangeDirectoryFile` / `NtNotifyChangeDirectoryFileEx`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
+/// Shared implementation of `notify_change_directory_file` / `notify_change_directory_file_ex`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn nt_notify_directory_common(
+fn nt_notify_directory_common(
     file_handle: Handle,
     event: Handle,
     apc_routine: *mut c_void,
     apc_context: *mut c_void,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    buffer: *mut u8,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    buffer: CallerOutBuf,
     length: u32,
     completion_filter: u32,
     watch_tree: u8,
     info_class: u32,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
+    let mode = io_status_block.mode();
+    if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
     let out = file::Buffer {
@@ -1799,14 +1602,14 @@ unsafe fn nt_notify_directory_common(
         });
     if is_async {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
-        // SAFETY: per caller contract; async path probes user pointers.
+        // SAFETY: `io_status_block` and `out` satisfy `mode`; async path probes user pointers.
         return match unsafe {
             file::notify_directory_async(
                 h,
                 ev_opt,
                 apc_routine.addr(),
                 apc_context.addr(),
-                io_status_block,
+                io_status_block.as_raw(),
                 out,
                 completion_filter,
                 watch_tree != 0,
@@ -1821,7 +1624,7 @@ unsafe fn nt_notify_directory_common(
         Ok(e) => e,
         Err(st) => return st,
     };
-    // SAFETY: per caller contract.
+    // SAFETY: `out` satisfies `mode`.
     match unsafe {
         file::notify_directory_as(h, completion_filter, watch_tree != 0, info_class, out, mode)
     } {
@@ -1830,9 +1633,7 @@ unsafe fn nt_notify_directory_common(
                 Status: r.status,
                 Information: r.information,
             };
-            // SAFETY: per caller contract.
-            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
-            {
+            if let Err(st) = io_status_block.write_iosb(iosb) {
                 return st;
             }
             if let Some(ev) = ev_ref {
@@ -1846,20 +1647,12 @@ unsafe fn nt_notify_directory_common(
 }
 
 /// [`NtFlushBuffersFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwflushbuffersfile).
-///
-/// # Safety
-/// `io_status_block` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtFlushBuffersFile(
+pub fn flush_buffers_file(
     file_handle: Handle,
-    io_status_block: *mut IO_STATUS_BLOCK,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
+    let mode = io_status_block.mode();
+    if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
     match file::flush_as(file_handle.as_u64(), mode) {
@@ -1868,9 +1661,7 @@ pub unsafe extern "C" fn NtFlushBuffersFile(
                 Status: r.status,
                 Information: r.information,
             };
-            // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
-            {
+            if let Err(st) = io_status_block.write_iosb(iosb) {
                 return st;
             }
             r.status
@@ -1880,40 +1671,30 @@ pub unsafe extern "C" fn NtFlushBuffersFile(
 }
 
 /// [`NtFlushBuffersFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntflushbuffersfileex).
-///
-/// # Safety
-/// `io_status_block` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtFlushBuffersFileEx(
+pub fn flush_buffers_file_ex(
     file_handle: Handle,
     _flags: u32,
-    _parameters: *const c_void,
+    _parameters: CallerInBuf,
     _parameters_size: u32,
-    io_status_block: *mut IO_STATUS_BLOCK,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { NtFlushBuffersFile(file_handle, io_status_block) }
+    flush_buffers_file(file_handle, io_status_block)
 }
 
 /// [`NtQueryFullAttributesFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwqueryfullattributesfile):
 /// query `FILE_NETWORK_OPEN_INFORMATION` (56 bytes) for `object_attributes`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryFullAttributesFile(
-    object_attributes: *const OBJECT_ATTRIBUTES,
-    file_information: *mut u8,
+pub fn query_full_attributes_file(
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
+    file_information: CallerOutBuf,
 ) -> NTSTATUS {
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
     const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract.
-    let Some(oa) =
-        (match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(oa) => oa,
-            Err(st) => return st,
-        })
-    else {
+    let mode = object_attributes.mode();
+    let Some(oa) = (match object_attributes.capture_oa() {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    }) else {
         return STATUS_INVALID_PARAMETER;
     };
     let name = oa.name.unwrap_or_default();
@@ -1954,36 +1735,25 @@ pub unsafe extern "C" fn NtQueryFullAttributesFile(
     };
     drop(ob);
     match q {
-        Ok(r) if nt_success(r.status) => {
-            // SAFETY: per the contract.
-            let cp =
-                unsafe { crate::svc::capture::copy_to_caller(file_information, &net_info, mode) };
-            match cp {
-                Ok(()) => STATUS_SUCCESS,
-                Err(st) => st,
-            }
-        }
+        Ok(r) if nt_success(r.status) => match file_information.copy_from_slice(&net_info) {
+            Ok(()) => STATUS_SUCCESS,
+            Err(st) => st,
+        },
         Ok(r) => r.status,
         Err(e) => io_error_to_status(e),
     }
 }
 
 /// [`NtDeleteFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntdeletefile).
-///
-/// # Safety
-/// `object_attributes` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtDeleteFile(object_attributes: *const OBJECT_ATTRIBUTES) -> NTSTATUS {
+pub fn delete_file(object_attributes: CallerIn<OBJECT_ATTRIBUTES>) -> NTSTATUS {
     const DELETE_ACCESS: u32 = 0x0001_0000;
     const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract.
-    let Some(oa) =
-        (match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(oa) => oa,
-            Err(st) => return st,
-        })
-    else {
+    let mode = object_attributes.mode();
+    let Some(oa) = (match object_attributes.capture_oa() {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    }) else {
         return STATUS_INVALID_PARAMETER;
     };
     let name = oa.name.unwrap_or_default();
@@ -2025,18 +1795,15 @@ pub unsafe extern "C" fn NtDeleteFile(object_attributes: *const OBJECT_ATTRIBUTE
 /// [`NtCancelIoFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcanceliofile):
 /// cancel all in-flight asynchronous I/O requests issued by the calling thread
 /// on `file_handle`.
-///
-/// # Safety
-/// `io_status_block` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtCancelIoFile(
+pub fn cancel_io_file(
     file_handle: Handle,
-    io_status_block: *mut IO_STATUS_BLOCK,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+    let mode = io_status_block.mode();
     let (held, _) = match crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
         file_handle,
         0,
-        crate::svc::capture::handle_mode(mode),
+        capture::handle_mode(mode),
     ) {
         Ok(found) => found,
         Err(st) => return st,
@@ -2048,8 +1815,7 @@ pub unsafe extern "C" fn NtCancelIoFile(
         Status: STATUS_SUCCESS,
         Information: 0,
     };
-    // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) } {
+    if let Err(st) = io_status_block.write_iosb(iosb) {
         return st;
     }
     STATUS_SUCCESS
@@ -2058,19 +1824,16 @@ pub unsafe extern "C" fn NtCancelIoFile(
 /// [`NtCancelIoFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcanceliofileex):
 /// cancel in-flight asynchronous I/O requests on `file_handle` across all
 /// threads (or matching `io_request_to_cancel` when non-null).
-///
-/// # Safety
-/// `io_status_block` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtCancelIoFileEx(
+pub fn cancel_io_file_ex(
     file_handle: Handle,
     io_request_to_cancel: *mut IO_STATUS_BLOCK,
-    io_status_block: *mut IO_STATUS_BLOCK,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+    let mode = io_status_block.mode();
     let (held, _) = match crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
         file_handle,
         0,
-        crate::svc::capture::handle_mode(mode),
+        capture::handle_mode(mode),
     ) {
         Ok(found) => found,
         Err(st) => return st,
@@ -2087,8 +1850,7 @@ pub unsafe extern "C" fn NtCancelIoFileEx(
         Status: status,
         Information: 0,
     };
-    // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) } {
+    if let Err(st) = io_status_block.write_iosb(iosb) {
         return st;
     }
     status
@@ -2097,21 +1859,18 @@ pub unsafe extern "C" fn NtCancelIoFileEx(
 /// `NtCancelSynchronousIoFile`: cancel synchronous I/O requests pending on
 /// `thread_handle` (optionally filtered by `io_request_to_cancel`), returning
 /// `STATUS_SUCCESS` if any request was cancelled or `STATUS_NOT_FOUND` (IO-3).
-///
-/// # Safety
-/// `io_status_block` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtCancelSynchronousIoFile(
+pub fn cancel_synchronous_io_file(
     thread_handle: Handle,
     io_request_to_cancel: *mut IO_STATUS_BLOCK,
-    io_status_block: *mut IO_STATUS_BLOCK,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
 ) -> NTSTATUS {
     const THREAD_TERMINATE: u32 = 0x0001;
-    let mode = crate::svc::capture::mode();
+    let mode = io_status_block.mode();
     let (thread_ref, _) = match crate::ob::handle::reference_for(
         thread_handle.as_u64(),
         Some(&raw const crate::ob::object::THREAD_TYPE),
         THREAD_TERMINATE,
-        crate::svc::capture::handle_mode(mode),
+        capture::handle_mode(mode),
     ) {
         Ok(found) => found,
         Err(st) => return st,
@@ -2133,8 +1892,7 @@ pub unsafe extern "C" fn NtCancelSynchronousIoFile(
         Status: status,
         Information: 0,
     };
-    // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) } {
+    if let Err(st) = io_status_block.write_iosb(iosb) {
         return st;
     }
     status
@@ -2142,15 +1900,12 @@ pub unsafe extern "C" fn NtCancelSynchronousIoFile(
 
 /// [`NtCreateNamedPipeFile`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntcreatenamedpipefile):
 /// create a named pipe instance via `IRP_MJ_CREATE_NAMED_PIPE`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtCreateNamedPipeFile(
-    file_handle: *mut Handle,
+pub fn create_named_pipe_file(
+    file_handle: CallerOut<Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
-    io_status_block: *mut IO_STATUS_BLOCK,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
     share_access: u32,
     create_disposition: u32,
     create_options: u32,
@@ -2160,26 +1915,19 @@ pub unsafe extern "C" fn NtCreateNamedPipeFile(
     maximum_instances: u32,
     inbound_quota: u32,
     outbound_quota: u32,
-    default_timeout: *const i64,
+    default_timeout: CallerIn<i64>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract.
-    let Some(oa) =
-        (match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(oa) => oa,
-            Err(st) => return st,
-        })
-    else {
+    let mode = file_handle.mode();
+    let Some(oa) = (match object_attributes.capture_oa() {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let (timeout_specified, timeout_val) = if default_timeout.is_null() {
-        (0u8, 0i64)
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { crate::svc::capture::read(default_timeout, mode) } {
-            Ok(v) => (1u8, v),
-            Err(st) => return st,
-        }
+    let (timeout_specified, timeout_val) = match default_timeout.read_opt() {
+        Ok(Some(v)) => (1u8, v),
+        Ok(None) => (0u8, 0i64),
+        Err(st) => return st,
     };
     let pipe_params = NAMED_PIPE_CREATE_PARAMETERS {
         NamedPipeType: named_pipe_type,
@@ -2227,11 +1975,9 @@ pub unsafe extern "C" fn NtCreateNamedPipeFile(
                 Status: result.status,
                 Information: result.information,
             };
-            // SAFETY: per the contract.
-            let write = unsafe {
-                crate::svc::capture::write(file_handle, Handle::from_u64(handle), mode)
-                    .and_then(|()| crate::svc::capture::write_iosb(io_status_block, iosb, mode))
-            };
+            let write = file_handle
+                .write(Handle::from_u64(handle))
+                .and_then(|()| io_status_block.write_iosb(iosb));
             if let Err(st) = write {
                 let _ = crate::ob::handle::close(handle);
                 return st;
@@ -2244,38 +1990,28 @@ pub unsafe extern "C" fn NtCreateNamedPipeFile(
 
 /// [`NtLockFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntlockfile):
 /// byte-range lock via `IRP_MJ_LOCK_CONTROL` / `IRP_MN_LOCK`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtLockFile(
+pub fn lock_file(
     file_handle: Handle,
     event: Handle,
     _apc_routine: *const c_void,
     _apc_context: *mut c_void,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    byte_offset: *const i64,
-    length: *const i64,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    byte_offset: CallerIn<i64>,
+    length: CallerIn<i64>,
     key: u32,
     fail_immediately: u8,
     exclusive_lock: u8,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
+    let mode = io_status_block.mode();
+    if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
-    // SAFETY: per the contract.
-    let off = match unsafe { crate::svc::capture::read(byte_offset, mode) } {
+    let off = match byte_offset.read() {
         Ok(v) => v,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let len = match unsafe { crate::svc::capture::read(length, mode) } {
+    let len = match length.read() {
         Ok(v) => v,
         Err(st) => return st,
     };
@@ -2304,9 +2040,7 @@ pub unsafe extern "C" fn NtLockFile(
                 Status: r.status,
                 Information: r.information,
             };
-            // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
-            {
+            if let Err(st) = io_status_block.write_iosb(iosb) {
                 return st;
             }
             if let Some(ev) = ev_ref {
@@ -2321,32 +2055,22 @@ pub unsafe extern "C" fn NtLockFile(
 
 /// [`NtUnlockFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntunlockfile):
 /// release a byte-range lock via `IRP_MJ_LOCK_CONTROL` / `IRP_MN_UNLOCK_SINGLE`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtUnlockFile(
+pub fn unlock_file(
     file_handle: Handle,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    byte_offset: *const i64,
-    length: *const i64,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    byte_offset: CallerIn<i64>,
+    length: CallerIn<i64>,
     key: u32,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
+    let mode = io_status_block.mode();
+    if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
-    // SAFETY: per the contract.
-    let off = match unsafe { crate::svc::capture::read(byte_offset, mode) } {
+    let off = match byte_offset.read() {
         Ok(v) => v,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let len = match unsafe { crate::svc::capture::read(length, mode) } {
+    let len = match length.read() {
         Ok(v) => v,
         Err(st) => return st,
     };
@@ -2364,9 +2088,7 @@ pub unsafe extern "C" fn NtUnlockFile(
                 Status: r.status,
                 Information: r.information,
             };
-            // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
-            {
+            if let Err(st) = io_status_block.write_iosb(iosb) {
                 return st;
             }
             r.status
@@ -2377,51 +2099,36 @@ pub unsafe extern "C" fn NtUnlockFile(
 
 /// [`NtQueryEaFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryeafile):
 /// query extended attributes on `file_handle` (`IRP_MJ_QUERY_EA`).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtQueryEaFile(
+pub fn query_ea_file(
     file_handle: Handle,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    buffer: *mut u8,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    buffer: CallerOutBuf,
     length: u32,
     return_single_entry: u8,
-    ea_list: *const u8,
+    ea_list: CallerInBuf,
     ea_list_length: u32,
-    ea_index: *const u32,
+    ea_index: CallerIn<u32>,
     restart_scan: u8,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
+    let mode = io_status_block.mode();
+    if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
     let captured_list = if !ea_list.is_null() && ea_list_length != 0 {
         if ea_list_length > 64 * 1024 {
             return STATUS_EA_TOO_LARGE;
         }
-        // SAFETY: per caller contract.
-        match unsafe { crate::svc::capture::capture_bytes(ea_list, ea_list_length as usize, mode) }
-        {
+        match ea_list.capture_bytes(ea_list_length as usize) {
             Ok(b) => Some(b),
             Err(st) => return st,
         }
     } else {
         None
     };
-    let index = if ea_index.is_null() {
-        None
-    } else {
-        // SAFETY: per caller contract.
-        match unsafe { crate::svc::capture::read(ea_index, mode) } {
-            Ok(v) => Some(v),
-            Err(st) => return st,
-        }
+    let index = match ea_index.read_opt() {
+        Ok(v) => v,
+        Err(st) => return st,
     };
     let out = file::Buffer {
         address: buffer.addr(),
@@ -2441,9 +2148,7 @@ pub unsafe extern "C" fn NtQueryEaFile(
                 Status: r.status,
                 Information: r.information,
             };
-            // SAFETY: per caller contract.
-            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
-            {
+            if let Err(st) = io_status_block.write_iosb(iosb) {
                 return st;
             }
             r.status
@@ -2454,22 +2159,14 @@ pub unsafe extern "C" fn NtQueryEaFile(
 
 /// [`NtSetEaFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntseteafile):
 /// validate and set extended attributes on `file_handle` (`IRP_MJ_SET_EA`).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtSetEaFile(
+pub fn set_ea_file(
     file_handle: Handle,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    buffer: *const u8,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    buffer: CallerInBuf,
     length: u32,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
+    let mode = io_status_block.mode();
+    if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
     if buffer.is_null() || length == 0 {
@@ -2478,19 +2175,16 @@ pub unsafe extern "C" fn NtSetEaFile(
     if length > 64 * 1024 {
         return STATUS_EA_TOO_LARGE;
     }
-    // SAFETY: per caller contract.
-    let captured =
-        match unsafe { crate::svc::capture::capture_bytes(buffer, length as usize, mode) } {
-            Ok(b) => b,
-            Err(st) => return st,
-        };
+    let captured = match buffer.capture_bytes(length as usize) {
+        Ok(b) => b,
+        Err(st) => return st,
+    };
     if let Err((status, err_off)) = file::validate_ea_buffer(&captured) {
         let iosb = IO_STATUS_BLOCK {
             Status: status,
             Information: err_off,
         };
-        // SAFETY: per caller contract.
-        let _ = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) };
+        let _ = io_status_block.write_iosb(iosb);
         return status;
     }
     match file::set_ea_captured(file_handle.as_u64(), &captured, mode) {
@@ -2499,9 +2193,7 @@ pub unsafe extern "C" fn NtSetEaFile(
                 Status: r.status,
                 Information: r.information,
             };
-            // SAFETY: per caller contract.
-            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
-            {
+            if let Err(st) = io_status_block.write_iosb(iosb) {
                 return st;
             }
             r.status
@@ -2512,38 +2204,27 @@ pub unsafe extern "C" fn NtSetEaFile(
 
 /// [`NtQueryQuotaInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryquotainformationfile):
 /// query quota entries on `file_handle` (`IRP_MJ_QUERY_QUOTA`).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtQueryQuotaInformationFile(
+pub fn query_quota_information_file(
     file_handle: Handle,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    buffer: *mut u8,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    buffer: CallerOutBuf,
     length: u32,
     return_single_entry: u8,
-    sid_list: *const u8,
+    sid_list: CallerInBuf,
     sid_list_length: u32,
-    start_sid: *const u8,
+    start_sid: crate::svc::capture::CallerSelfDelimited,
     restart_scan: u8,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
+    let mode = io_status_block.mode();
+    if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
     let captured_sids = if !sid_list.is_null() && sid_list_length != 0 {
         if sid_list_length > 64 * 1024 {
             return STATUS_INVALID_PARAMETER;
         }
-        // SAFETY: per caller contract.
-        match unsafe {
-            crate::svc::capture::capture_bytes(sid_list, sid_list_length as usize, mode)
-        } {
+        match sid_list.capture_bytes(sid_list_length as usize) {
             Ok(b) => Some(b),
             Err(st) => return st,
         }
@@ -2551,8 +2232,7 @@ pub unsafe extern "C" fn NtQueryQuotaInformationFile(
         None
     };
     let captured_start = if !start_sid.is_null() {
-        // SAFETY: `se::capture_sid` probes, copies, and post-validates against TOCTOU (SEC-3).
-        match unsafe { crate::se::capture_sid(start_sid, mode) } {
+        match start_sid.capture_sid() {
             Ok(b) => Some(b),
             Err(st) => return st,
         }
@@ -2577,9 +2257,7 @@ pub unsafe extern "C" fn NtQueryQuotaInformationFile(
                 Status: r.status,
                 Information: r.information,
             };
-            // SAFETY: per caller contract.
-            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
-            {
+            if let Err(st) = io_status_block.write_iosb(iosb) {
                 return st;
             }
             r.status
@@ -2590,22 +2268,14 @@ pub unsafe extern "C" fn NtQueryQuotaInformationFile(
 
 /// [`NtSetQuotaInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetquotainformationfile):
 /// validate and apply quota entries on `file_handle` (`IRP_MJ_SET_QUOTA`).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtSetQuotaInformationFile(
+pub fn set_quota_information_file(
     file_handle: Handle,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    buffer: *const u8,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    buffer: CallerInBuf,
     length: u32,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
+    let mode = io_status_block.mode();
+    if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
     if buffer.is_null() || length == 0 {
@@ -2614,19 +2284,16 @@ pub unsafe extern "C" fn NtSetQuotaInformationFile(
     if length > 64 * 1024 {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per caller contract.
-    let captured =
-        match unsafe { crate::svc::capture::capture_bytes(buffer, length as usize, mode) } {
-            Ok(b) => b,
-            Err(st) => return st,
-        };
+    let captured = match buffer.capture_bytes(length as usize) {
+        Ok(b) => b,
+        Err(st) => return st,
+    };
     if let Err((status, off)) = file::validate_quota_buffer(&captured, (buffer.addr() & 7) == 0) {
         let iosb = IO_STATUS_BLOCK {
             Status: status,
             Information: off,
         };
-        // SAFETY: per caller contract.
-        let _ = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) };
+        let _ = io_status_block.write_iosb(iosb);
         return status;
     }
     match file::set_quota_captured(file_handle.as_u64(), &captured, mode) {
@@ -2635,9 +2302,7 @@ pub unsafe extern "C" fn NtSetQuotaInformationFile(
                 Status: r.status,
                 Information: r.information,
             };
-            // SAFETY: per caller contract.
-            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
-            {
+            if let Err(st) = io_status_block.write_iosb(iosb) {
                 return st;
             }
             r.status
@@ -2646,53 +2311,41 @@ pub unsafe extern "C" fn NtSetQuotaInformationFile(
     }
 }
 
-/// Shared scatter-read / gather-write implementation for `NtReadFileScatter`
-/// and `NtWriteFileGather`. Validates offsets across the full transfer range
+/// Shared scatter-read / gather-write implementation for `read_file_scatter`
+/// and `write_file_gather`. Validates offsets across the full transfer range
 /// before dispatch and routes the request through a single scatter/gather MDL
 /// IRP with full event, APC, and IOCP completion semantics.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn scatter_gather_io(
+fn scatter_gather_io(
     major: u8,
     file_handle: Handle,
     event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    segment_array: *const u64,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    segment_array: CallerInBuf,
     length: u32,
-    byte_offset: *const i64,
+    byte_offset: CallerIn<i64>,
 ) -> NTSTATUS {
     const PAGE: usize = crate::mm::PAGE_SIZE;
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
+    let mode = io_status_block.mode();
+    if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
     if segment_array.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
     let total_len = length as usize;
-    let base_off = if byte_offset.is_null() {
-        None
-    } else {
-        // SAFETY: per caller contract.
-        match unsafe { crate::svc::capture::read(byte_offset, mode) } {
-            Ok(v) if v < 0 => return STATUS_INVALID_PARAMETER,
-            Ok(v) => {
-                if v.checked_add(i64::from(length)).is_none() {
-                    return STATUS_INVALID_PARAMETER;
-                }
-                Some(v)
+    let base_off = match byte_offset.read_opt() {
+        Ok(None) => None,
+        Ok(Some(v)) if v < 0 => return STATUS_INVALID_PARAMETER,
+        Ok(Some(v)) => {
+            if v.checked_add(i64::from(length)).is_none() {
+                return STATUS_INVALID_PARAMETER;
             }
-            Err(st) => return st,
+            Some(v)
         }
+        Err(st) => return st,
     };
     let n_segs = total_len.div_ceil(PAGE);
     if n_segs > 4096 {
@@ -2704,18 +2357,14 @@ unsafe fn scatter_gather_io(
     if segment_array.addr().checked_add(array_bytes).is_none() {
         return STATUS_ACCESS_VIOLATION;
     }
-    if let Err(st) =
-        crate::svc::capture::probe_read(segment_array.addr(), array_bytes, align_of::<u64>(), mode)
-    {
+    if let Err(st) = segment_array.probe_read(array_bytes, align_of::<u64>()) {
         return st;
     }
     let Ok(mut segs) = crate::rt::try_vec_with_capacity::<usize>(n_segs) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     for i in 0..n_segs {
-        // SAFETY: full `[segment_array .. segment_array + n_segs]` range was
-        // checked for wraparound and probed for `mode` above.
-        let seg = match unsafe { crate::svc::capture::read(segment_array.add(i), mode) } {
+        let seg = match segment_array.read_at::<u64>(i * size_of::<u64>()) {
             Ok(v) => v as usize,
             Err(st) => return st,
         };
@@ -2735,7 +2384,7 @@ unsafe fn scatter_gather_io(
             ev_opt,
             apc_routine.expose_provenance(),
             apc_context.expose_provenance(),
-            io_status_block,
+            io_status_block.as_raw(),
             &segs,
             total_len,
             base_off,
@@ -2747,67 +2396,55 @@ unsafe fn scatter_gather_io(
 }
 
 /// `NtReadFileScatter`: scatter-read pages from `file_handle` into `segment_array`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtReadFileScatter(
+pub fn read_file_scatter(
     file_handle: Handle,
     event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    segment_array: *const u64,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    segment_array: CallerInBuf,
     length: u32,
-    byte_offset: *const i64,
-    _key: *const u32,
+    byte_offset: CallerIn<i64>,
+    _key: CallerIn<u32>,
 ) -> NTSTATUS {
-    // SAFETY: per caller contract.
-    unsafe {
-        scatter_gather_io(
-            IRP_MJ_READ,
-            file_handle,
-            event,
-            apc_routine,
-            apc_context,
-            io_status_block,
-            segment_array,
-            length,
-            byte_offset,
-        )
-    }
+    scatter_gather_io(
+        IRP_MJ_READ,
+        file_handle,
+        event,
+        apc_routine,
+        apc_context,
+        io_status_block,
+        segment_array,
+        length,
+        byte_offset,
+    )
 }
 
 /// `NtWriteFileGather`: gather-write pages from `segment_array` into `file_handle`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtWriteFileGather(
+pub fn write_file_gather(
     file_handle: Handle,
     event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
-    io_status_block: *mut IO_STATUS_BLOCK,
-    segment_array: *const u64,
+    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    segment_array: CallerInBuf,
     length: u32,
-    byte_offset: *const i64,
-    _key: *const u32,
+    byte_offset: CallerIn<i64>,
+    _key: CallerIn<u32>,
 ) -> NTSTATUS {
-    // SAFETY: per caller contract.
-    unsafe {
-        scatter_gather_io(
-            IRP_MJ_WRITE,
-            file_handle,
-            event,
-            apc_routine,
-            apc_context,
-            io_status_block,
-            segment_array,
-            length,
-            byte_offset,
-        )
-    }
+    scatter_gather_io(
+        IRP_MJ_WRITE,
+        file_handle,
+        event,
+        apc_routine,
+        apc_context,
+        io_status_block,
+        segment_array,
+        length,
+        byte_offset,
+    )
 }
 
 pub use crate::svc::zw::{ZwCreateFile, ZwOpenFile};

@@ -21,25 +21,32 @@ mod msg;
 mod port;
 
 pub use attr::{
-    AlpcGetMessageAttribute, AlpcInitializeMessageAttribute, NtAlpcCreatePortSection,
-    NtAlpcCreateResourceReserve, NtAlpcCreateSectionView, NtAlpcCreateSecurityContext,
-    NtAlpcDeletePortSection, NtAlpcDeleteResourceReserve, NtAlpcDeleteSectionView,
-    NtAlpcDeleteSecurityContext, NtAlpcRevokeSecurityContext,
+    AlpcGetMessageAttribute, AlpcInitializeMessageAttribute, NtAlpcDeletePortSection,
+    NtAlpcDeleteResourceReserve, NtAlpcDeleteSectionView, NtAlpcDeleteSecurityContext,
+    NtAlpcRevokeSecurityContext,
 };
-pub use lpc::{
-    LpcRequestPort, LpcSendWaitReceivePort, NtAcceptConnectPort, NtCompleteConnectPort,
-    NtConnectPort, NtCreatePort, NtCreateWaitablePort, NtListenPort, NtReplyPort,
-    NtReplyWaitReceivePort, NtReplyWaitReceivePortEx, NtRequestWaitReplyPort, NtSecureConnectPort,
+pub(crate) use attr::{
+    alpc_create_port_section, alpc_create_resource_reserve, alpc_create_section_view,
+    alpc_create_security_context,
 };
-pub use msg::{
-    NtAlpcCancelMessage, NtAlpcImpersonateClientContainerOfPort, NtAlpcImpersonateClientOfPort,
-    NtAlpcOpenSenderProcess, NtAlpcOpenSenderThread, NtAlpcQueryInformationMessage,
-    NtAlpcSendWaitReceivePort,
+pub use lpc::{LpcRequestPort, LpcSendWaitReceivePort, NtCompleteConnectPort};
+pub(crate) use lpc::{
+    accept_connect_port, connect_port, create_port, create_waitable_port, listen_port, reply_port,
+    reply_wait_receive_port, reply_wait_receive_port_ex, request_wait_reply_port,
+    secure_connect_port,
+};
+pub(crate) use msg::{
+    alpc_cancel_message, alpc_impersonate_client_container_of_port,
+    alpc_impersonate_client_of_port, alpc_open_sender_process, alpc_open_sender_thread,
+    alpc_query_information_message, alpc_send_wait_receive_port,
 };
 pub use port::{
-    NtAlpcAcceptConnectPort, NtAlpcConnectPort, NtAlpcConnectPortEx, NtAlpcCreatePort,
-    NtAlpcDisconnectPort, NtAlpcQueryInformation, NtAlpcSetInformation,
-    NtRegisterThreadTerminatePort, NtSetDefaultHardErrorPort, notify_thread_terminated,
+    NtAlpcDisconnectPort, NtRegisterThreadTerminatePort, NtSetDefaultHardErrorPort,
+    notify_thread_terminated,
+};
+pub(crate) use port::{
+    alpc_accept_connect_port, alpc_connect_port, alpc_connect_port_ex, alpc_create_port,
+    alpc_query_information, alpc_set_information,
 };
 
 use crate::ex::pushlock::PushLock;
@@ -54,7 +61,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::mem::size_of;
 use nk_alpc::{AlpcError, Engine, HandleTransfer, PortId, RemovedPort, Wake};
 use nk_ntabi::ke::{DISPATCHER_HEADER, KEVENT};
 use nk_ntabi::ob::{Handle, OBJ_INHERIT};
@@ -144,7 +150,7 @@ impl WaiterEvent {
 pub struct AlpcPort {
     /// Signaled whenever the port's inbox is non-empty (`NotificationEvent`).
     /// Must remain the first field so `NtWaitForSingleObject` can wait on it.
-    pub(super) ready: KEVENT,
+    pub(super) ready: object::Opaque<KEVENT>,
     pub(super) id: PortId,
     pub(super) owner_pid: usize,
 }
@@ -152,6 +158,38 @@ pub struct AlpcPort {
 // SAFETY: `ALPC_PORT_TYPE` bodies are `AlpcPort` initialized before publication.
 unsafe impl object::TypedBody for AlpcPort {
     const TYPE: &'static object::ObjectType = &object::ALPC_PORT_TYPE;
+}
+
+// SAFETY: `AlpcPort` is NK-private; `ready` is wrapped in `Opaque<KEVENT>`
+// (mutated exclusively via dispatcher raw pointers), and `id`/`owner_pid` are
+// immutable after initialization.
+unsafe impl object::SafeBody for AlpcPort {}
+
+impl AlpcPort {
+    /// Signal this port's readiness event.
+    pub(super) fn signal_ready(&self) {
+        // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
+        unsafe { wait::KeSetEvent(self.ready.as_ptr(), 0, 0) };
+    }
+
+    /// Clear this port's readiness event.
+    pub(super) fn clear_ready(&self) {
+        // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
+        unsafe { wait::KeClearEvent(self.ready.as_ptr()) };
+    }
+
+    /// Wait on this port's readiness event with optional deadline and alertability.
+    pub(super) fn wait_ready(&self, deadline: Option<i64>, alertable: bool, mode: i8) -> NTSTATUS {
+        // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
+        unsafe {
+            wait::wait_as(
+                Some(self.ready.as_ptr().cast::<DISPATCHER_HEADER>()),
+                deadline,
+                mode,
+                alertable,
+            ) as NTSTATUS
+        }
+    }
 }
 
 /// Thread-safe owned reference to a kernel object stored inside `AlpcState`.
@@ -787,13 +825,10 @@ impl ReadyWake {
 
     pub(super) fn fire(self) {
         if let Some(port) = self.port {
-            let p = port.as_ptr();
-            // SAFETY: `port` keeps the `AlpcPort` alive.
-            unsafe { wait::KeSetEvent(&raw mut (*p).ready, 0, 0) };
+            port.signal_ready();
         }
         if let Some((iocp, key)) = self.iocp {
-            // SAFETY: `iocp` keeps the `IO_COMPLETION_TYPE` object alive.
-            let _ = unsafe { completion::post(iocp.as_ptr(), key, 0, STATUS_SUCCESS, 0) };
+            let _ = iocp.post(key, 0, STATUS_SUCCESS, 0);
         }
         if let Some((cb, ctx)) = self.callback {
             // SAFETY: `cb` keeps the `CALLBACK_TYPE` object alive; `STATE` is dropped.
@@ -863,26 +898,25 @@ pub(super) fn alloc_port_object(
     port_id: PortId,
     leaf_name: Option<&[u16]>,
 ) -> Result<ObRef<AlpcPort>, NTSTATUS> {
-    let body = match leaf_name {
-        Some(n) if !n.is_empty() => {
-            object::create_named(&object::ALPC_PORT_TYPE, size_of::<AlpcPort>(), n)
-        }
-        _ => object::create(&object::ALPC_PORT_TYPE, size_of::<AlpcPort>()),
+    let pid = ps::process::PsGetCurrentProcessId() as usize;
+    let init = AlpcPort {
+        // SAFETY: `KEVENT` is POD and initialized immediately below.
+        ready: object::Opaque::new(unsafe { core::mem::zeroed() }),
+        id: port_id,
+        owner_pid: pid,
+    };
+    let held = match leaf_name {
+        Some(n) if !n.is_empty() => object::create_named_typed(n, init),
+        _ => object::create_typed(init),
     }
     .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-
-    let p = body.cast::<AlpcPort>();
-    let pid = ps::process::PsGetCurrentProcessId() as usize;
-    // SAFETY: `body` is freshly allocated storage of `size_of::<AlpcPort>()`.
+    // SAFETY: `held.ready` is freshly allocated and unshared; `held` is a live `AlpcPort`.
     unsafe {
-        wait::KeInitializeEvent(&raw mut (*p).ready, 0 /* NotificationEvent */, 0);
-        (&raw mut (*p).id).write(port_id);
-        (&raw mut (*p).owner_pid).write(pid);
+        wait::KeInitializeEvent(held.ready.as_ptr(), 0 /* NotificationEvent */, 0);
         // Assign default SD from the creator's effective token (`ARCH-4` / `SEC-2`).
-        let _ = crate::se::assign_default_sd(body, false);
+        let _ = crate::se::assign_default_sd(held.as_ptr().cast(), false);
     }
-    // SAFETY: `body` has 1 creator reference which `ObRef::adopt_typed` takes over.
-    Ok(unsafe { ObRef::adopt_typed(p) })
+    Ok(held)
 }
 
 /// Register `ALPC_PORT_TYPE`'s delete procedure with the object manager.
@@ -949,28 +983,24 @@ pub(super) fn ref_port(
 ) -> Result<(ObRef<AlpcPort>, PortId), NTSTATUS> {
     let (held, _) =
         handle::reference_typed::<AlpcPort>(port_handle, PORT_CONNECT, capture::handle_mode(mode))?;
-    // SAFETY: `held` is a live `AlpcPort`.
-    let id = unsafe { (*held.as_ptr()).id };
+    let id = held.id;
     Ok((held, id))
 }
 
 pub(super) fn open_port_handle(
-    body: *mut AlpcPort,
+    port: &ObRef<AlpcPort>,
     granted: u32,
     attrs: u32,
     mode: i8,
-) -> Result<u64, NTSTATUS> {
+) -> Result<Handle, NTSTATUS> {
     let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
-    // SAFETY: caller keeps `body` alive across handle creation.
-    unsafe {
-        handle::open_with(
-            body.cast(),
-            granted,
-            Attributes {
-                inherit: (attrs & OBJ_INHERIT) != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    }
+    handle::open_typed(
+        port,
+        granted,
+        Attributes {
+            inherit: (attrs & OBJ_INHERIT) != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    )
 }

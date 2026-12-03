@@ -292,49 +292,20 @@ pub unsafe fn on_process_exit(process: *mut super::process::Process) {
     if unsafe { super::process::PsGetProcessWin32Process(process) }.is_null() {
         return;
     }
-    let need_attach = process != super::process::PsGetCurrentProcess();
-    let mut apc_state = nk_ntabi::ke::KAPC_STATE {
-        ApcListHead: [nk_ntabi::ke::LIST_ENTRY {
-            Flink: core::ptr::null_mut(),
-            Blink: core::ptr::null_mut(),
-        }; 2],
-        Process: core::ptr::null_mut(),
-        InProgressFlags: 0,
-        KernelApcPending: 0,
-        UserApcPendingAll: 0,
-    };
-    if need_attach {
-        /// # Safety
-        /// `ctx` points to `apc_state` on `on_process_exit`'s live stack frame.
-        unsafe fn detach_on_unwind(ctx: *mut c_void) {
-            // SAFETY: `ctx` points to `apc_state` on `on_process_exit`'s stack frame.
-            unsafe { super::process::KeUnstackDetachProcess(ctx.cast()) };
-        }
-        // SAFETY: `process` is a live `EPROCESS`; attaching switches to its
-        // session space before invoking Win32k's per-session process exit callout,
-        // and `with_undo` guarantees detach if `win32k` raises SEH (`PS-3`).
-        unsafe {
-            super::process::KeStackAttachProcess(process.cast(), &raw mut apc_state);
-            crate::ke::seh::with_undo(detach_on_unwind, (&raw mut apc_state).cast(), || {
-                if !current_callout_ptr().is_null() {
-                    let mut pparams = Win32ProcessCalloutParams {
-                        process: process.cast(),
-                        initialize: 0,
-                        _pad: 0,
-                    };
-                    let _ = invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast());
-                }
-            });
-            super::process::KeUnstackDetachProcess(&raw mut apc_state);
-        }
-    } else if !current_callout_ptr().is_null() {
-        let mut pparams = Win32ProcessCalloutParams {
-            process: process.cast(),
-            initialize: 0,
-            _pad: 0,
-        };
-        // SAFETY: `pparams` matches `CALLOUT_PROCESS`.
-        let _ = unsafe { invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast()) };
+    // SAFETY: `process` is a live `EPROCESS`; `with_attached_process_ptr` switches
+    // to its session space when needed and guarantees detach even if `win32k`
+    // raises SEH (`PS-3`).
+    unsafe {
+        super::process::with_attached_process_ptr(process, || {
+            if !current_callout_ptr().is_null() {
+                let mut pparams = Win32ProcessCalloutParams {
+                    process: process.cast(),
+                    initialize: 0,
+                    _pad: 0,
+                };
+                let _ = invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast());
+            }
+        });
     }
 }
 

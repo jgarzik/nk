@@ -1481,23 +1481,13 @@ pub unsafe fn name(thread: *mut Thread) -> alloc::vec::Vec<u16> {
 
 /// `NtWaitForAlertByThreadId`: wait on the calling thread's per-thread alert
 /// latch (used by `ntdll` SRW locks, condition variables, and `RtlWaitOnAddress`).
-///
-/// # Safety
-/// `timeout` is null or satisfies `PreviousMode`.
-#[allow(non_snake_case)]
-pub unsafe extern "C" fn NtWaitForAlertByThreadId(
+pub fn wait_for_alert_by_thread_id(
     _address: *const core::ffi::c_void,
-    timeout: *const i64,
+    timeout: crate::svc::capture::CallerIn<i64>,
 ) -> nk_ntabi::status::NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    let due = if timeout.is_null() {
-        None
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { crate::svc::capture::read(timeout, mode) } {
-            Ok(v) => Some(v),
-            Err(st) => return st,
-        }
+    let due = match timeout.read_opt() {
+        Ok(v) => v,
+        Err(st) => return st,
     };
     let me = current();
     // SAFETY: `me` is the running thread; `tid_alert_event` is an initialized `KEVENT`.

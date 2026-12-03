@@ -110,9 +110,43 @@ pub struct Section {
     ext: Option<alloc::boxed::Box<super::view::UserSection>>,
 }
 
+// SAFETY: `ca`, `ica`, and `ext` are written once before publication and never
+// mutated until deletion; `size` is atomic.
+unsafe impl Send for Section {}
+// SAFETY: all shared access to `Section` fields is immutable or atomic.
+unsafe impl Sync for Section {}
+
 // SAFETY: `SECTION_TYPE` bodies are `Section`.
 unsafe impl object::TypedBody for Section {
     const TYPE: &'static object::ObjectType = &SECTION_TYPE;
+}
+
+// SAFETY: `Section` is `Sync` and all fields are immutable after publication
+// except atomic `size`, so `&Section` is sound across all live references.
+unsafe impl object::SafeBody for Section {}
+
+impl Section {
+    /// Access the [`super::view::UserSection`] inside this section, if any.
+    pub(super) fn user_section(&self) -> Option<&super::view::UserSection> {
+        self.ext.as_deref()
+    }
+
+    /// Raw `ControlArea` of this section (null for pagefile/image sections).
+    pub(super) fn ca(&self) -> *mut ControlArea {
+        self.ca
+    }
+
+    /// Current byte size of this section.
+    pub(super) fn size(&self) -> u64 {
+        self.size.load(Ordering::Acquire)
+    }
+
+    /// Grow this section's recorded byte size.
+    pub(super) fn grow_size(&self, new_size: u64) -> u64 {
+        self.size
+            .fetch_max(new_size, Ordering::AcqRel)
+            .max(new_size)
+    }
 }
 
 /// A counted reference to a section object.
@@ -121,14 +155,11 @@ pub struct SectionRef(ObRef<Section>);
 impl SectionRef {
     /// The section's size in bytes.
     pub fn size(&self) -> u64 {
-        // SAFETY: the reference keeps the body alive.
-        unsafe { (*self.0.as_ptr()).size.load(Ordering::Relaxed) }
+        self.0.size.load(Ordering::Relaxed)
     }
 
     pub(super) fn ca(&self) -> *mut ControlArea {
-        // SAFETY: as in `size`; `ca` is written once, before the
-        // reference is handed out.
-        unsafe { (*self.0.as_ptr()).ca }
+        self.0.ca
     }
 }
 
@@ -480,7 +511,12 @@ pub fn create_cache_manager_section(
 ) -> Result<SectionRef, NTSTATUS> {
     let ca = attach_data_section(file, max_size)?;
     let size = max_size.next_multiple_of(PAGE_SIZE as u64);
-    let Some(body) = object::create(&SECTION_TYPE, size_of::<Section>()) else {
+    let Some(section) = object::create_typed(Section {
+        ca,
+        ica: core::ptr::null_mut(),
+        size: AtomicU64::new(size),
+        ext: None,
+    }) else {
         {
             let g = pfn::lock();
             // SAFETY: `ca.section_refs` was incremented by `attach_data_section`.
@@ -493,16 +529,6 @@ pub fn create_cache_manager_section(
         reap();
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
-    // SAFETY: a fresh object body of that size; the reference is ours.
-    let section = unsafe { ObRef::<Section>::adopt_typed(body.cast()) };
-    // SAFETY: the body is ours alone until the reference is handed out.
-    unsafe {
-        let s = section.as_ptr();
-        (&raw mut (*s).ca).write(ca);
-        (&raw mut (*s).ica).write(core::ptr::null_mut());
-        (*s).size.store(size, Ordering::Relaxed);
-        (&raw mut (*s).ext).write(None);
-    }
     trace(format_args!(
         "create section {file:p} size {size:#x} control area {ca:p}"
     ));
@@ -557,22 +583,17 @@ pub(super) unsafe fn create_user_section(
     ext: super::view::UserSection,
     leaf_name: Option<&[u16]>,
 ) -> Result<ObRef<Section>, NTSTATUS> {
-    let body = match leaf_name {
-        Some(name) if !name.is_empty() => {
-            object::create_named(&SECTION_TYPE, size_of::<Section>(), name)
-        }
-        _ => object::create(&SECTION_TYPE, size_of::<Section>()),
+    let val = Section {
+        ca,
+        ica,
+        size: AtomicU64::new(size),
+        ext: Some(alloc::boxed::Box::new(ext)),
+    };
+    match leaf_name {
+        Some(name) if !name.is_empty() => object::create_named_typed(name, val),
+        _ => object::create_typed(val),
     }
-    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    // SAFETY: `body` is a fresh `Section`-sized object exclusively owned here.
-    unsafe {
-        let s = body.cast::<Section>();
-        (&raw mut (*s).ca).write(ca);
-        (&raw mut (*s).ica).write(ica);
-        (*s).size.store(size, Ordering::Relaxed);
-        (&raw mut (*s).ext).write(Some(alloc::boxed::Box::new(ext)));
-        Ok(ObRef::adopt_typed(s))
-    }
+    .ok_or(STATUS_INSUFFICIENT_RESOURCES)
 }
 
 /// Access the [`super::view::UserSection`] inside a live `Section` object.
@@ -806,20 +827,6 @@ pub fn check_image(_: &Guard, ica: &ImageControlArea) -> bool {
 pub(super) unsafe fn section_size(body: *const Section) -> u64 {
     // SAFETY: per the contract.
     unsafe { (*body).size.load(Ordering::Acquire) }
-}
-
-/// Grow a live `Section` object's recorded byte size.
-///
-/// # Safety
-/// `body` points to a live `SECTION_TYPE` object.
-pub(super) unsafe fn grow_section_size(body: *const Section, new_size: u64) -> u64 {
-    // SAFETY: per the contract.
-    unsafe {
-        (*body)
-            .size
-            .fetch_max(new_size, Ordering::AcqRel)
-            .max(new_size)
-    }
 }
 
 /// `MmExtendSection` as the cache manager calls it

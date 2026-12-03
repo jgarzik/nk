@@ -932,7 +932,7 @@ mod embedded_tests {
         let mut job_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: kernel-mode job creation and cleanup.
         let jst = unsafe {
-            crate::ps::job::NtCreateJobObject(&raw mut job_h, 0x001F_001F, core::ptr::null())
+            crate::svc::nt::NtCreateJobObject(&raw mut job_h, 0x001F_001F, core::ptr::null())
         };
         if jst != STATUS_SUCCESS {
             return Err("NtCreateJobObject failed in PsGetJobSilo test");

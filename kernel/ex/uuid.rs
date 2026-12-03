@@ -65,16 +65,12 @@ pub unsafe extern "C" fn ExUuidCreate(uuid: *mut GUID) -> NTSTATUS {
 
 /// `NtAllocateUuids`: allocate a monotonic batch of UUID timestamps, range,
 /// clock sequence, and 6-byte node seed (imported by `rpcrt4.dll`).
-///
-/// # Safety
-/// Output pointers must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtAllocateUuids(
-    time_out: *mut i64,
-    range_out: *mut u32,
-    sequence_out: *mut u32,
-    seed_out: *mut u8,
+pub fn allocate_uuids(
+    time_out: crate::svc::capture::CallerOut<i64>,
+    range_out: crate::svc::capture::CallerOut<u32>,
+    sequence_out: crate::svc::capture::CallerOut<u32>,
+    seed_out: crate::svc::capture::CallerOutBuf,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
     let now = uuid::timestamp(time::system_time());
     let (timestamp, sequence, node) = {
         let mut identity = IDENTITY.lock();
@@ -89,32 +85,19 @@ pub unsafe extern "C" fn NtAllocateUuids(
         let (timestamp, sequence) = identity.sequencer.next(now);
         (timestamp, sequence, identity.node)
     };
-    if !time_out.is_null() {
-        // SAFETY: per the contract; fault-protected for `UserMode`.
-        if let Err(st) = unsafe { crate::svc::capture::write(time_out, timestamp as i64, mode) } {
-            return st;
-        }
+    if let Err(st) = time_out.write_opt(timestamp as i64) {
+        return st;
     }
-    if !range_out.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write(range_out, 1u32, mode) } {
-            return st;
-        }
+    if let Err(st) = range_out.write_opt(1u32) {
+        return st;
     }
-    if !sequence_out.is_null() {
-        let res = {
-            // SAFETY: per the contract.
-            unsafe { crate::svc::capture::write(sequence_out, u32::from(sequence), mode) }
-        };
-        if let Err(st) = res {
-            return st;
-        }
+    if let Err(st) = sequence_out.write_opt(u32::from(sequence)) {
+        return st;
     }
-    if !seed_out.is_null() {
-        // SAFETY: per the contract; `seed_out` is 6 bytes.
-        if let Err(st) = unsafe { crate::svc::capture::copy_to_caller(seed_out, &node, mode) } {
-            return st;
-        }
+    if !seed_out.is_null()
+        && let Err(st) = seed_out.copy_from_slice(&node)
+    {
+        return st;
     }
     nk_ntabi::status::STATUS_SUCCESS
 }
@@ -123,12 +106,8 @@ pub unsafe extern "C" fn NtAllocateUuids(
 /// version-1 UUID allocations (`ExUuidCreate` / `NtAllocateUuids`).
 /// Restricted to kernel mode, `LocalSystem`, and `NetworkService`
 /// (`RpcEptMapper`).
-///
-/// # Safety
-/// `seed` must satisfy `PreviousMode` and point to 6 readable bytes.
-pub unsafe extern "C" fn NtSetUuidSeed(seed: *const u8) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if crate::svc::capture::is_user(mode) {
+pub fn set_uuid_seed(seed: crate::svc::capture::CallerInBuf) -> NTSTATUS {
+    if crate::svc::capture::is_user(seed.mode()) {
         let auth_id = crate::ke::thread::CurrentThread::get()
             .and_then(|t| t.effective_token())
             .map_or(0, |(tok, _)| tok.authentication_id());
@@ -141,8 +120,7 @@ pub unsafe extern "C" fn NtSetUuidSeed(seed: *const u8) -> NTSTATUS {
         return nk_ntabi::status::STATUS_ACCESS_VIOLATION;
     }
     let mut node = [0u8; 6];
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    if let Err(st) = unsafe { crate::svc::capture::copy_from_caller(&mut node, seed, mode) } {
+    if let Err(st) = seed.copy_to_slice(&mut node) {
         return st;
     }
     let mut identity = IDENTITY.lock();

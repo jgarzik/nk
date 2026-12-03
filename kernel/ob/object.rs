@@ -564,6 +564,10 @@ unsafe impl TypedBody for DirectoryBody {
     const TYPE: &'static ObjectType = &DIRECTORY_TYPE;
 }
 
+// SAFETY: `DirectoryBody` is NK-private; namespace entries live in `NAMESPACE`,
+// so the body bytes are immutable after allocation.
+unsafe impl SafeBody for DirectoryBody {}
+
 // SAFETY: `SYMBOLIC_LINK_TYPE` bodies are `nk_ntabi::ob::OBJECT_SYMBOLIC_LINK` (F-kind: never `SafeBody`).
 unsafe impl TypedBody for nk_ntabi::ob::OBJECT_SYMBOLIC_LINK {
     const TYPE: &'static ObjectType = &SYMBOLIC_LINK_TYPE;
@@ -577,6 +581,9 @@ pub struct PartitionBody(pub [u8; 16]);
 unsafe impl TypedBody for PartitionBody {
     const TYPE: &'static ObjectType = &PARTITION_TYPE;
 }
+
+// SAFETY: `PartitionBody` is NK-private and its bytes are immutable after allocation.
+unsafe impl SafeBody for PartitionBody {}
 
 // SAFETY: `DEVICE_TYPE` bodies are `nk_ntabi::io::DEVICE_OBJECT` (F-kind: driver-visible, never `SafeBody`).
 unsafe impl TypedBody for nk_ntabi::io::DEVICE_OBJECT {
@@ -1248,33 +1255,33 @@ pub unsafe extern "C" fn ObCheckCreateObjectAccess(
     // SAFETY: `body` is a live OB object and `as_ptr` is valid per contract.
     let (ty, subject_ctx) = unsafe { (type_of(body), &raw mut (*as_ptr).SubjectSecurityContext) };
     // SAFETY: `body` is a live OB object.
-    let sd = unsafe { super::security::reference(body) };
+    let sd = unsafe { super::security::SdRef::get(body) };
     let mut granted = 0u32;
     let mut status = nk_ntabi::status::STATUS_ACCESS_DENIED;
-    let allowed = if sd.is_null() {
-        status = STATUS_SUCCESS;
-        1
-    } else {
-        // SAFETY: `sd` is a referenced stored self-relative SD.
-        unsafe {
-            crate::se::access::SeAccessCheck(
-                sd.cast(),
-                subject_ctx,
-                0,
-                create_access,
-                0,
-                core::ptr::null_mut(),
-                ty.generic_mapping(),
-                access_mode,
-                &raw mut granted,
-                &raw mut status,
-            )
+    let allowed = match sd.as_ref() {
+        None => {
+            status = STATUS_SUCCESS;
+            1
+        }
+        Some(sd) => {
+            // SAFETY: `sd` is a referenced stored self-relative SD.
+            unsafe {
+                crate::se::access::SeAccessCheck(
+                    sd.as_mut_ptr().cast(),
+                    subject_ctx,
+                    0,
+                    create_access,
+                    0,
+                    core::ptr::null_mut(),
+                    ty.generic_mapping(),
+                    access_mode,
+                    &raw mut granted,
+                    &raw mut status,
+                )
+            }
         }
     };
-    if !sd.is_null() {
-        // SAFETY: matches `super::security::reference(body)` above.
-        unsafe { super::security::ObDereferenceSecurityDescriptor(sd.cast(), 1) };
-    }
+    drop(sd);
     // SAFETY: per the contract.
     unsafe { access_status.write(if allowed != 0 { STATUS_SUCCESS } else { status }) };
     u8::from(allowed != 0)
@@ -2721,14 +2728,12 @@ pub enum Untyped {}
 /// concurrently (`doc/UNSAFE.md` Rule 4). The prefix itself is still accessed
 /// exclusively through raw pointers via [`Opaque::as_ptr`].
 #[repr(transparent)]
-#[allow(dead_code)] // Consumed incrementally as W-kind bodies adopt L2.
 pub struct Opaque<T>(UnsafeCell<T>);
 
 // SAFETY: `Opaque<T>` never hands out `&T` or `&mut T`; all access goes
 // through raw pointers with explicit synchronization or driver-ABI rules.
 unsafe impl<T> Sync for Opaque<T> {}
 
-#[allow(dead_code)] // Consumed incrementally as W-kind bodies adopt L2.
 impl<T> Opaque<T> {
     /// Wrap an initial value.
     pub const fn new(value: T) -> Self {
@@ -2950,6 +2955,24 @@ pub fn create_typed<T: SafeBody>(value: T) -> Option<ObRef<T>> {
     }
     let body = create(T::TYPE, size_of::<T>())?;
     // SAFETY: `create` allocated a fresh, unshared, 16-byte-aligned block of
+    // `size_of::<T>()` bytes with `PointerCount == 1` and type `T::TYPE`.
+    unsafe {
+        body.cast::<T>().write(value);
+        Some(ObRef::adopt_typed(body.cast::<T>()))
+    }
+}
+
+/// Allocate a named `T::TYPE` object, write `value` into its body, and return
+/// a typed [`ObRef<T>`] owning the initial reference.
+pub fn create_named_typed<T: SafeBody>(name: &[u16], value: T) -> Option<ObRef<T>> {
+    const {
+        assert!(
+            core::mem::align_of::<T>() <= 16,
+            "OB pool allocations are 16-byte aligned"
+        );
+    }
+    let body = create_named(T::TYPE, size_of::<T>(), name)?;
+    // SAFETY: `create_named` allocated a fresh, unshared, 16-byte-aligned block of
     // `size_of::<T>()` bytes with `PointerCount == 1` and type `T::TYPE`.
     unsafe {
         body.cast::<T>().write(value);

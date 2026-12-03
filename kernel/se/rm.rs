@@ -94,14 +94,9 @@ impl RmCallbackSlot {
         slot
     }
 
-    fn acquire(&self) -> bool {
+    fn acquire(&self) -> Option<rundown::RundownGuard> {
         // SAFETY: `self.rundown` was initialized by `new`.
-        unsafe { rundown::ExAcquireRundownProtection(self.rundown.get()) != 0 }
-    }
-
-    fn release(&self) {
-        // SAFETY: matches a prior successful `acquire`.
-        unsafe { rundown::ExReleaseRundownProtection(self.rundown.get()) };
+        unsafe { rundown::RundownGuard::acquire(self.rundown.get()) }
     }
 
     fn wait_for_release(&self) {
@@ -113,8 +108,11 @@ impl RmCallbackSlot {
 /// Cursor passed to SEH `Guard::Undo` so an unhandled exception inside a
 /// termination callback releases rundown on BOTH the active slot and all
 /// remaining snapshotted slots.
+///
+/// Tuple order `(RundownGuard, Arc<RmCallbackSlot>)` ensures `RundownGuard`
+/// drops before `Arc<RmCallbackSlot>`.
 struct RmDispatchCursor {
-    slots: *mut Vec<Option<Arc<RmCallbackSlot>>>,
+    slots: *mut Vec<Option<(rundown::RundownGuard, Arc<RmCallbackSlot>)>>,
     index: usize,
 }
 
@@ -128,10 +126,7 @@ unsafe fn release_rm_slots_unwind(ctx: *mut c_void) {
     // SAFETY: `cursor.slots` points to the caller's live `Vec`.
     let slots = unsafe { &mut *cursor.slots };
     for slot_opt in slots.iter_mut().skip(cursor.index) {
-        if let Some(slot) = slot_opt.take() {
-            slot.release();
-            drop(slot);
-        }
+        drop(slot_opt.take());
     }
 }
 
@@ -185,7 +180,7 @@ pub fn create_logon_session(luid: LUID) -> NTSTATUS {
 /// drops and the session was marked for notification.
 pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
     let key = LuidKey(luid_key(luid));
-    let mut callbacks: Vec<Option<Arc<RmCallbackSlot>>> = {
+    let mut callbacks: Vec<Option<(rundown::RundownGuard, Arc<RmCallbackSlot>)>> = {
         let mut table = LOGON_SESSIONS.lock();
         let notify = {
             let Some(sess) = table.sessions.get_mut(&key) else {
@@ -201,8 +196,8 @@ pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
         if notify {
             let mut snap = Vec::new();
             for slot in &table.callbacks {
-                if slot.acquire() {
-                    snap.push(Some(Arc::clone(slot)));
+                if let Some(guard) = slot.acquire() {
+                    snap.push(Some((guard, Arc::clone(slot))));
                 }
             }
             snap
@@ -212,7 +207,7 @@ pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
     };
     let count = callbacks.len();
     for i in 0..count {
-        let Some((cb_addr, ctx_addr)) = callbacks[i].as_ref().map(|s| (s.callback, s.context))
+        let Some((cb_addr, ctx_addr)) = callbacks[i].as_ref().map(|(_, s)| (s.callback, s.context))
         else {
             continue;
         };
@@ -230,10 +225,7 @@ pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
         unsafe {
             seh::call(cb_addr, [ctx_addr, (&raw mut luid).addr(), 0, 0], &guard);
         }
-        if let Some(slot) = callbacks[i].take() {
-            slot.release();
-            drop(slot);
-        }
+        drop(callbacks[i].take());
     }
     STATUS_SUCCESS
 }
@@ -367,7 +359,7 @@ pub fn init() -> Result<(), &'static str> {
     };
     let mut port_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: kernel-mode call with valid stack-owned `OBJECT_ATTRIBUTES`.
-    let st = unsafe { alpc::NtCreatePort(&raw mut port_h, &raw const oa, 256, 512, 0) };
+    let st = unsafe { crate::svc::nt::NtCreatePort(&raw mut port_h, &raw const oa, 256, 512, 0) };
     if st != STATUS_SUCCESS {
         return Err("cannot create \\SeRmCommandPort");
     }
@@ -416,7 +408,7 @@ fn try_connect_lsa_port() {
     let mut max_len: u32 = 0;
     // SAFETY: kernel-mode call with valid stack-owned parameters.
     let st = unsafe {
-        alpc::NtConnectPort(
+        crate::svc::nt::NtConnectPort(
             &raw mut client_h,
             &raw const lsa_us,
             &raw mut qos,
@@ -459,7 +451,12 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
 
         // SAFETY: kernel-mode call with valid stack buffers.
         let st = unsafe {
-            alpc::NtReplyWaitReceivePort(port_h, &raw mut port_ctx, reply_ptr, &raw mut recv.header)
+            crate::svc::nt::NtReplyWaitReceivePort(
+                port_h,
+                &raw mut port_ctx,
+                reply_ptr,
+                &raw mut recv.header,
+            )
         };
         if st != STATUS_SUCCESS {
             if crate::kd::trace_miss() {
@@ -495,7 +492,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                 let mut comm_h = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: kernel-mode accept/reject on valid `LPC_CONNECTION_REQUEST`.
                 let acc = unsafe {
-                    alpc::NtAcceptConnectPort(
+                    crate::svc::nt::NtAcceptConnectPort(
                         &raw mut comm_h,
                         core::ptr::null_mut(),
                         &raw const recv.header,

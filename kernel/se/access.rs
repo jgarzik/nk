@@ -620,21 +620,21 @@ pub unsafe extern "C" fn SeAppendPrivileges(
     STATUS_SUCCESS
 }
 
-/// Shared access-check helper used by [`NtAccessCheck`], [`NtAccessCheckByType`],
-/// [`NtAccessCheckAndAuditAlarm`], and [`NtAccessCheckByTypeAndAuditAlarm`].
-///
-/// # Safety
-/// Pointer parameters must satisfy `mode`.
+/// Shared access-check helper used by [`nt_access_check`],
+/// [`nt_access_check_by_type`], [`nt_access_check_and_audit_alarm`], and
+/// [`nt_access_check_by_type_and_audit_alarm`].
 #[allow(clippy::too_many_arguments)]
-unsafe fn nt_access_check_core(
+fn nt_access_check_core(
     tok: &nk_se::token::Token,
-    security_descriptor: *const c_void,
+    security_descriptor: crate::svc::capture::CallerSelfDelimited,
     desired_access: u32,
-    generic_mapping: *const GENERIC_MAPPING,
-    mode: i8,
-    privilege_set_out: Option<(*mut PRIVILEGE_SET, *mut u32)>,
-    granted_access: *mut u32,
-    access_status: *mut NTSTATUS,
+    generic_mapping: crate::svc::capture::CallerIn<GENERIC_MAPPING>,
+    privilege_set_out: Option<(
+        crate::svc::capture::CallerOutBuf,
+        crate::svc::capture::CallerInOut<u32>,
+    )>,
+    granted_access: crate::svc::capture::CallerOut<u32>,
+    access_status: crate::svc::capture::CallerOut<NTSTATUS>,
 ) -> NTSTATUS {
     if security_descriptor.is_null()
         || generic_mapping.is_null()
@@ -643,8 +643,7 @@ unsafe fn nt_access_check_core(
     {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let mapping = match unsafe { crate::svc::capture::read(generic_mapping, mode) } {
+    let mapping = match generic_mapping.read() {
         Ok(m) => m,
         Err(st) => return st,
     };
@@ -652,15 +651,12 @@ unsafe fn nt_access_check_core(
         if psl.is_null() {
             return STATUS_INVALID_PARAMETER;
         }
-        // SAFETY: per the contract.
-        let l = match unsafe { crate::svc::capture::read(psl, mode) } {
+        let l = match psl.read() {
             Ok(l) => l,
             Err(st) => return st,
         };
         if l < size_of::<PRIVILEGE_SET>() as u32 {
-            // SAFETY: per the contract.
-            let _ =
-                unsafe { crate::svc::capture::write(psl, size_of::<PRIVILEGE_SET>() as u32, mode) };
+            let _ = psl.write(size_of::<PRIVILEGE_SET>() as u32);
             return STATUS_BUFFER_TOO_SMALL;
         }
         l
@@ -669,10 +665,9 @@ unsafe fn nt_access_check_core(
     };
 
     // Capture and post-validate the caller's security descriptor via the
-    // canonical `se::capture_sd` helper (eliminating inline double-fetch TOCTOU,
-    // SEC-3 / ARCH-2).
-    // SAFETY: per the contract.
-    let captured_sd = match unsafe { super::capture_sd(security_descriptor, mode) } {
+    // canonical `CallerSelfDelimited::capture_sd` helper (eliminating inline
+    // double-fetch TOCTOU, SEC-3 / ARCH-2).
+    let captured_sd = match security_descriptor.capture_sd() {
         Ok(c) => c,
         Err(st) => return st,
     };
@@ -684,8 +679,7 @@ unsafe fn nt_access_check_core(
     let imp_level = (tok.token_type == nk_se::token::TokenType::Impersonation
         && tok.impersonation_level < nk_se::token::SECURITY_IDENTIFICATION)
         .then_some(tok.impersonation_level);
-    // SAFETY: `mapping` is a local `GENERIC_MAPPING` on the stack.
-    let gen_map = unsafe { mapping_of(&raw const mapping) };
+    let gen_map = mapping_of_ref(&mapping);
     let outcome = access_check(&Request {
         token: tok,
         impersonation_level: imp_level,
@@ -706,10 +700,7 @@ unsafe fn nt_access_check_core(
         let req_ps_len = size_of::<PRIVILEGE_SET>()
             + priv_count.saturating_sub(1) * size_of::<LUID_AND_ATTRIBUTES>();
         if (priv_buf_len as usize) < req_ps_len {
-            // SAFETY: per the contract.
-            let _ = unsafe {
-                crate::svc::capture::write(privilege_set_length, req_ps_len as u32, mode)
-            };
+            let _ = privilege_set_length.write(req_ps_len as u32);
             return STATUS_BUFFER_TOO_SMALL;
         }
         let mut ps_out = alloc::vec![0u8; req_ps_len];
@@ -722,29 +713,20 @@ unsafe fn nt_access_check_core(
             ps_out[off + 8..off + 12]
                 .copy_from_slice(&nk_se::token::SE_PRIVILEGE_USED_FOR_ACCESS.to_le_bytes());
         }
-        // SAFETY: per the contract.
-        unsafe {
-            if !privilege_set.is_null()
-                && let Err(st) =
-                    crate::svc::capture::copy_to_caller(privilege_set.cast::<u8>(), &ps_out, mode)
-            {
-                return st;
-            }
-            if let Err(st) =
-                crate::svc::capture::write(privilege_set_length, req_ps_len as u32, mode)
-            {
-                return st;
-            }
+        if !privilege_set.is_null()
+            && let Err(st) = privilege_set.copy_from_slice(&ps_out)
+        {
+            return st;
+        }
+        if let Err(st) = privilege_set_length.write(req_ps_len as u32) {
+            return st;
         }
     }
-    // SAFETY: per the contract.
-    unsafe {
-        if let Err(st) = crate::svc::capture::write(granted_access, outcome.granted, mode) {
-            return st;
-        }
-        if let Err(st) = crate::svc::capture::write(access_status, nt_status, mode) {
-            return st;
-        }
+    if let Err(st) = granted_access.write(outcome.granted) {
+        return st;
+    }
+    if let Err(st) = access_status.write(nt_status) {
+        return st;
     }
     if crate::kd::trace_miss() && nt_status != STATUS_SUCCESS {
         let pid = crate::ps::process::PsGetCurrentProcessId().addr();
@@ -765,22 +747,19 @@ unsafe fn nt_access_check_core(
 /// [`NtAccessCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/):
 /// check whether `client_token` is granted `desired_access` by
 /// `security_descriptor` under `generic_mapping`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtAccessCheck(
-    security_descriptor: *const c_void,
+pub fn nt_access_check(
+    security_descriptor: crate::svc::capture::CallerSelfDelimited,
     client_token: nk_ntabi::ob::Handle,
     desired_access: u32,
-    generic_mapping: *const GENERIC_MAPPING,
-    privilege_set: *mut PRIVILEGE_SET,
-    privilege_set_length: *mut u32,
-    granted_access: *mut u32,
-    access_status: *mut NTSTATUS,
+    generic_mapping: crate::svc::capture::CallerIn<GENERIC_MAPPING>,
+    privilege_set: crate::svc::capture::CallerOutBuf,
+    privilege_set_length: crate::svc::capture::CallerInOut<u32>,
+    granted_access: crate::svc::capture::CallerOut<u32>,
+    access_status: crate::svc::capture::CallerOut<NTSTATUS>,
 ) -> NTSTATUS {
     const TOKEN_QUERY: u32 = 0x0008;
-    let mode = crate::svc::capture::mode();
+    let mode = security_descriptor.mode();
     let is_pseudo_token = matches!(client_token.as_usize() as isize, -6..=-4);
     let (tok_ref, granted_tok) = match super::zwtoken::referenced_token(client_token, TOKEN_QUERY) {
         Ok(found) => found,
@@ -793,74 +772,60 @@ pub unsafe extern "C" fn NtAccessCheck(
     if tok.token_type != nk_se::token::TokenType::Impersonation && !is_pseudo_token {
         return STATUS_NO_IMPERSONATION_TOKEN;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        nt_access_check_core(
-            &tok,
-            security_descriptor,
-            desired_access,
-            generic_mapping,
-            mode,
-            Some((privilege_set, privilege_set_length)),
-            granted_access,
-            access_status,
-        )
-    }
+    nt_access_check_core(
+        &tok,
+        security_descriptor,
+        desired_access,
+        generic_mapping,
+        Some((privilege_set, privilege_set_length)),
+        granted_access,
+        access_status,
+    )
 }
 
 /// `NtAccessCheckByType`: object-type-aware access check (`services.exe`, `svchost.exe`).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtAccessCheckByType(
-    security_descriptor: *const c_void,
-    _principal_self_sid: *const c_void,
+pub fn nt_access_check_by_type(
+    security_descriptor: crate::svc::capture::CallerSelfDelimited,
+    _principal_self_sid: crate::svc::capture::CallerSelfDelimited,
     client_token: nk_ntabi::ob::Handle,
     desired_access: u32,
-    _object_type_list: *const c_void,
+    _object_type_list: crate::svc::capture::CallerInBuf,
     _object_type_list_length: u32,
-    generic_mapping: *const GENERIC_MAPPING,
-    privilege_set: *mut PRIVILEGE_SET,
-    privilege_set_length: *mut u32,
-    granted_access: *mut u32,
-    access_status: *mut NTSTATUS,
+    generic_mapping: crate::svc::capture::CallerIn<GENERIC_MAPPING>,
+    privilege_set: crate::svc::capture::CallerOutBuf,
+    privilege_set_length: crate::svc::capture::CallerInOut<u32>,
+    granted_access: crate::svc::capture::CallerOut<u32>,
+    access_status: crate::svc::capture::CallerOut<NTSTATUS>,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        NtAccessCheck(
-            security_descriptor,
-            client_token,
-            desired_access,
-            generic_mapping,
-            privilege_set,
-            privilege_set_length,
-            granted_access,
-            access_status,
-        )
-    }
+    nt_access_check(
+        security_descriptor,
+        client_token,
+        desired_access,
+        generic_mapping,
+        privilege_set,
+        privilege_set_length,
+        granted_access,
+        access_status,
+    )
 }
 
 /// `NtAccessCheckAndAuditAlarm`: evaluate access against the calling thread's
 /// effective subject context and report `GenerateOnClose = FALSE` while auditing is off.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtAccessCheckAndAuditAlarm(
-    _subsystem_name: *const nk_ntabi::io::UNICODE_STRING,
+pub fn nt_access_check_and_audit_alarm(
+    _subsystem_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
     _handle_id: *mut c_void,
-    _object_type_name: *const nk_ntabi::io::UNICODE_STRING,
-    _object_name: *const nk_ntabi::io::UNICODE_STRING,
-    security_descriptor: *const c_void,
+    _object_type_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
+    _object_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
+    security_descriptor: crate::svc::capture::CallerSelfDelimited,
     desired_access: u32,
-    generic_mapping: *const GENERIC_MAPPING,
+    generic_mapping: crate::svc::capture::CallerIn<GENERIC_MAPPING>,
     _object_creation: u8,
-    granted_access: *mut u32,
-    access_status: *mut NTSTATUS,
-    generate_on_close: *mut u8,
+    granted_access: crate::svc::capture::CallerOut<u32>,
+    access_status: crate::svc::capture::CallerOut<NTSTATUS>,
+    generate_on_close: crate::svc::capture::CallerOut<u8>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
     let priv_st = super::audit::check_audit_privilege();
     if priv_st != STATUS_SUCCESS {
         return priv_st;
@@ -875,68 +840,57 @@ pub unsafe extern "C" fn NtAccessCheckAndAuditAlarm(
     };
     let mut tok = imp_tok.snapshot();
     tok.impersonation_level = imp_level;
-    // SAFETY: per the contract.
-    let st = unsafe {
-        nt_access_check_core(
-            &tok,
-            security_descriptor,
-            desired_access,
-            generic_mapping,
-            mode,
-            None,
-            granted_access,
-            access_status,
-        )
-    };
-    if st == STATUS_SUCCESS && !generate_on_close.is_null() {
-        // SAFETY: per the contract.
-        if let Err(w) = unsafe { crate::svc::capture::write(generate_on_close, 0u8, mode) } {
-            return w;
-        }
+    let st = nt_access_check_core(
+        &tok,
+        security_descriptor,
+        desired_access,
+        generic_mapping,
+        None,
+        granted_access,
+        access_status,
+    );
+    if st == STATUS_SUCCESS
+        && let Err(w) = generate_on_close.write_opt(0u8)
+    {
+        return w;
     }
     st
 }
 
 /// `NtAccessCheckByTypeAndAuditAlarm`: object-type-aware access check with
 /// audit alarm (`lsasrv.dll`, `svchost.exe`).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtAccessCheckByTypeAndAuditAlarm(
-    subsystem_name: *const nk_ntabi::io::UNICODE_STRING,
+pub fn nt_access_check_by_type_and_audit_alarm(
+    subsystem_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
     handle_id: *mut c_void,
-    object_type_name: *const nk_ntabi::io::UNICODE_STRING,
-    object_name: *const nk_ntabi::io::UNICODE_STRING,
-    security_descriptor: *const c_void,
-    _principal_self_sid: *const c_void,
+    object_type_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
+    object_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
+    security_descriptor: crate::svc::capture::CallerSelfDelimited,
+    _principal_self_sid: crate::svc::capture::CallerSelfDelimited,
     desired_access: u32,
     _audit_type: u32,
     _flags: u32,
-    _object_type_list: *const c_void,
+    _object_type_list: crate::svc::capture::CallerInBuf,
     _object_type_list_length: u32,
-    generic_mapping: *const GENERIC_MAPPING,
+    generic_mapping: crate::svc::capture::CallerIn<GENERIC_MAPPING>,
     object_creation: u8,
-    granted_access: *mut u32,
-    access_status: *mut NTSTATUS,
-    generate_on_close: *mut u8,
+    granted_access: crate::svc::capture::CallerOut<u32>,
+    access_status: crate::svc::capture::CallerOut<NTSTATUS>,
+    generate_on_close: crate::svc::capture::CallerOut<u8>,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        NtAccessCheckAndAuditAlarm(
-            subsystem_name,
-            handle_id,
-            object_type_name,
-            object_name,
-            security_descriptor,
-            desired_access,
-            generic_mapping,
-            object_creation,
-            granted_access,
-            access_status,
-            generate_on_close,
-        )
-    }
+    nt_access_check_and_audit_alarm(
+        subsystem_name,
+        handle_id,
+        object_type_name,
+        object_name,
+        security_descriptor,
+        desired_access,
+        generic_mapping,
+        object_creation,
+        granted_access,
+        access_status,
+        generate_on_close,
+    )
 }
 
 /// [`SeFreePrivileges`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sefreeprivileges):

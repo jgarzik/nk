@@ -576,6 +576,9 @@ unsafe impl object::TypedBody for KeyBody {
     const TYPE: &'static object::ObjectType = &object::KEY_TYPE;
 }
 
+// SAFETY: `KeyBody` is NK-private and holds an immutable `usize` written once at creation.
+unsafe impl object::SafeBody for KeyBody {}
+
 /// A key found through its key object, and the reference to that
 /// object, held for as long as this lives.
 ///
@@ -616,9 +619,7 @@ const DELETE: u32 = 0x0001_0000;
 fn key_of(handle: Handle, desired_access: u32) -> Result<Held, NTSTATUS> {
     let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
     let (body, _) = handle::reference_typed::<KeyBody>(handle, desired_access, mode)?;
-    // SAFETY: a key object, referenced by the look-up: its body is the
-    // key's number, written once when it was made.
-    let key = KeyId::from_index(unsafe { (*body.as_ptr()).0 });
+    let key = KeyId::from_index(body.0);
     Ok(Held { body, key })
 }
 
@@ -629,8 +630,7 @@ fn key_of_kernel(handle: *mut c_void) -> Result<Held, NTSTATUS> {
         0,
         nk_ob::handles::Mode::Kernel,
     )?;
-    // SAFETY: a key object, referenced by the look-up.
-    let key = KeyId::from_index(unsafe { (*body.as_ptr()).0 });
+    let key = KeyId::from_index(body.0);
     Ok(Held { body, key })
 }
 
@@ -640,9 +640,7 @@ fn key_object(body: ObRef) -> Result<Held, NTSTATUS> {
     let body = body
         .downcast::<KeyBody>()
         .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
-    // SAFETY: a key object, alive while `body` holds its reference; its
-    // body is the key's number, written once when it was made.
-    let key = KeyId::from_index(unsafe { (*body.as_ptr()).0 });
+    let key = KeyId::from_index(body.0);
     Ok(Held { body, key })
 }
 
@@ -1205,105 +1203,84 @@ pub extern "C" fn NtDeleteKey(key_handle: Handle) -> NTSTATUS {
 }
 
 /// `NtOpenKeyEx`: extended `NtOpenKey` accepting `open_options`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtOpenKeyEx(
-    key_handle: *mut Handle,
+pub(crate) fn open_key_ex(
+    key_handle: crate::svc::capture::CallerOut<Handle>,
     desired_access: u32,
-    attributes: *const OBJECT_ATTRIBUTES,
+    attributes: crate::svc::capture::CallerIn<OBJECT_ATTRIBUTES>,
     open_options: u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { open_key_inner(key_handle, desired_access, attributes, open_options) }
+    open_key_inner(key_handle, desired_access, attributes, open_options)
 }
 
 /// `NtOpenKeyTransacted`: transacted variant of [`NtOpenKey`] (`lsasrv.dll`).
-/// Validates `transaction_handle` against `TX_TYPE` and delegates to [`NtOpenKey`].
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtOpenKeyTransacted(
-    key_handle: *mut Handle,
+/// Validates `transaction_handle` against `TX_TYPE` and delegates to [`open_key`].
+pub(crate) fn open_key_transacted(
+    key_handle: crate::svc::capture::CallerOut<Handle>,
     desired_access: u32,
-    attributes: *const OBJECT_ATTRIBUTES,
+    attributes: crate::svc::capture::CallerIn<OBJECT_ATTRIBUTES>,
     transaction_handle: Handle,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = handle::reference_for(
-        transaction_handle.as_u64(),
-        Some(&raw const object::TX_TYPE),
+    let mode = key_handle.mode();
+    if let Err(st) = handle::reference_typed::<crate::tm::Transaction>(
+        transaction_handle,
         0,
         crate::svc::capture::handle_mode(mode),
     ) {
         return st;
     }
-    // SAFETY: per the contract.
-    unsafe { NtOpenKey(key_handle, desired_access, attributes) }
+    open_key(key_handle, desired_access, attributes)
 }
 
 /// `NtOpenKeyTransactedEx`: transacted variant of [`NtOpenKeyEx`] (`bfe.dll`).
-/// Validates `transaction_handle` against `TX_TYPE` and delegates to [`NtOpenKeyEx`].
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtOpenKeyTransactedEx(
-    key_handle: *mut Handle,
+/// Validates `transaction_handle` against `TX_TYPE` and delegates to [`open_key_ex`].
+pub(crate) fn open_key_transacted_ex(
+    key_handle: crate::svc::capture::CallerOut<Handle>,
     desired_access: u32,
-    attributes: *const OBJECT_ATTRIBUTES,
+    attributes: crate::svc::capture::CallerIn<OBJECT_ATTRIBUTES>,
     open_options: u32,
     transaction_handle: Handle,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = handle::reference_for(
-        transaction_handle.as_u64(),
-        Some(&raw const object::TX_TYPE),
+    let mode = key_handle.mode();
+    if let Err(st) = handle::reference_typed::<crate::tm::Transaction>(
+        transaction_handle,
         0,
         crate::svc::capture::handle_mode(mode),
     ) {
         return st;
     }
-    // SAFETY: per the contract.
-    unsafe { NtOpenKeyEx(key_handle, desired_access, attributes, open_options) }
+    open_key_ex(key_handle, desired_access, attributes, open_options)
 }
 
 /// `NtCreateKeyTransacted`: transacted variant of [`NtCreateKey`] (`lsasrv.dll`).
-/// Validates `transaction_handle` against `TX_TYPE` and delegates to [`NtCreateKey`].
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
+/// Validates `transaction_handle` against `TX_TYPE` and delegates to [`create_key`].
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtCreateKeyTransacted(
-    key_handle: *mut Handle,
+pub(crate) fn create_key_transacted(
+    key_handle: crate::svc::capture::CallerOut<Handle>,
     desired_access: u32,
-    attributes: *const OBJECT_ATTRIBUTES,
+    attributes: crate::svc::capture::CallerIn<OBJECT_ATTRIBUTES>,
     title_index: u32,
-    class: *const UNICODE_STRING,
+    class: crate::svc::capture::CallerIn<UNICODE_STRING>,
     create_options: u32,
     transaction_handle: Handle,
-    disposition: *mut u32,
+    disposition: crate::svc::capture::CallerOut<u32>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = handle::reference_for(
-        transaction_handle.as_u64(),
-        Some(&raw const object::TX_TYPE),
+    let mode = key_handle.mode();
+    if let Err(st) = handle::reference_typed::<crate::tm::Transaction>(
+        transaction_handle,
         0,
         crate::svc::capture::handle_mode(mode),
     ) {
         return st;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        NtCreateKey(
-            key_handle,
-            desired_access,
-            attributes,
-            title_index,
-            class,
-            create_options,
-            disposition,
-        )
-    }
+    create_key(
+        key_handle,
+        desired_access,
+        attributes,
+        title_index,
+        class,
+        create_options,
+        disposition,
+    )
 }
 
 /// Registry view selector flags (`KEY_WOW64_64KEY | KEY_WOW64_32KEY`), stripped
@@ -1311,34 +1288,25 @@ pub unsafe extern "C" fn NtCreateKeyTransacted(
 const KEY_WOW64_RES: u32 = 0x0300;
 
 /// [`ZwOpenKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwopenkey).
-///
-/// # Safety
-/// `key_handle` is writable; `attributes` points to an
-/// `OBJECT_ATTRIBUTES`.
-pub unsafe extern "C" fn NtOpenKey(
-    key_handle: *mut Handle,
+pub(crate) fn open_key(
+    key_handle: crate::svc::capture::CallerOut<Handle>,
     desired_access: u32,
-    attributes: *const OBJECT_ATTRIBUTES,
+    attributes: crate::svc::capture::CallerIn<OBJECT_ATTRIBUTES>,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { open_key_inner(key_handle, desired_access, attributes, 0) }
+    open_key_inner(key_handle, desired_access, attributes, 0)
 }
 
-/// Shared implementation of [`NtOpenKey`] and [`NtOpenKeyEx`].
-///
-/// # Safety
-/// `key_handle` is writable; `attributes` points to an `OBJECT_ATTRIBUTES`.
-unsafe fn open_key_inner(
-    key_handle: *mut Handle,
+/// Shared implementation of [`open_key`] and [`open_key_ex`].
+fn open_key_inner(
+    key_handle: crate::svc::capture::CallerOut<Handle>,
     desired_access: u32,
-    attributes: *const OBJECT_ATTRIBUTES,
+    attributes: crate::svc::capture::CallerIn<OBJECT_ATTRIBUTES>,
     open_options: u32,
 ) -> NTSTATUS {
     let desired_access = desired_access & !KEY_WOW64_RES;
-    let mode = crate::svc::capture::mode();
+    let mode = key_handle.mode();
     let mut asked = Vec::new();
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let oa = match unsafe { crate::svc::capture::capture_object_attributes(attributes, mode) } {
+    let oa = match attributes.capture_oa() {
         Ok(Some(oa)) => oa,
         Ok(None) => return STATUS_INVALID_PARAMETER,
         Err(status) => return status,
@@ -1375,17 +1343,13 @@ unsafe fn open_key_inner(
         // SAFETY: `body` is a live referenced `KEY_TYPE` object.
         unsafe { handle::open_with(body.body(), granted, attrs, kernel_handle) }
     }) {
-        Ok(handle) => {
-            // SAFETY: per the contract; fault-protected for `UserMode`.
-            match unsafe { crate::svc::capture::write(key_handle, Handle::from_u64(handle), mode) }
-            {
-                Ok(()) => STATUS_SUCCESS,
-                Err(status) => {
-                    let _ = handle::close_for(handle, crate::svc::capture::handle_mode(mode));
-                    status
-                }
+        Ok(handle) => match key_handle.write(Handle::from_u64(handle)) {
+            Ok(()) => STATUS_SUCCESS,
+            Err(status) => {
+                let _ = handle::close_for(handle, crate::svc::capture::handle_mode(mode));
+                status
             }
-        }
+        },
         Err(status) => status,
     };
     if crate::kd::trace_registry() {
@@ -1440,16 +1404,11 @@ unsafe fn open_key_inner(
 }
 
 /// The bytes of the counted string `class`; none if it is null.
-/// `None` without memory for them.
-///
-/// # Safety
-/// `class` is null or points to a counted string.
-unsafe fn class_of(class: *const UNICODE_STRING, mode: i8) -> Result<Vec<u8>, NTSTATUS> {
+fn class_of(class: crate::svc::capture::CallerIn<UNICODE_STRING>) -> Result<Vec<u8>, NTSTATUS> {
     if class.is_null() {
         return Ok(Vec::new());
     }
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let units = unsafe { crate::svc::capture::capture_unicode_string(class, mode) }?;
+    let units = class.capture_unicode_string()?;
     let mut bytes = Vec::new();
     if bytes.try_reserve_exact(units.len() * 2).is_err() {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
@@ -1658,43 +1617,36 @@ fn delete_value_of(key: KeyId, name: &[u16]) -> NTSTATUS {
 /// open a key, making it if it is not there. A new key is given the
 /// class; one that exists keeps its own. Every key lives in memory, so
 /// the options (volatile or not) change nothing.
-///
-/// # Safety
-/// `key_handle` is writable; `attributes` points to an
-/// `OBJECT_ATTRIBUTES`; `class` is null or a counted string;
-/// `disposition` is null or writable.
-pub unsafe extern "C" fn NtCreateKey(
-    key_handle: *mut Handle,
+pub(crate) fn create_key(
+    key_handle: crate::svc::capture::CallerOut<Handle>,
     desired_access: u32,
-    attributes: *const OBJECT_ATTRIBUTES,
+    attributes: crate::svc::capture::CallerIn<OBJECT_ATTRIBUTES>,
     _title_index: u32,
-    class: *const UNICODE_STRING,
+    class: crate::svc::capture::CallerIn<UNICODE_STRING>,
     create_options: u32,
-    disposition: *mut u32,
+    disposition: crate::svc::capture::CallerOut<u32>,
 ) -> NTSTATUS {
     let desired_access = desired_access & !KEY_WOW64_RES;
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract; captured before taking the registry lock.
-    let class = match unsafe { class_of(class, mode) } {
+    let mode = key_handle.mode();
+    let class = match class_of(class) {
         Ok(c) => c,
         Err(status) => return status,
     };
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let oa = match unsafe { crate::svc::capture::capture_object_attributes(attributes, mode) } {
+    let oa = match attributes.capture_oa() {
         Ok(Some(oa)) => oa,
         Ok(None) => return STATUS_INVALID_PARAMETER,
         Err(status) => return status,
     };
+    let sd_buf = oa.security_descriptor_buf(mode);
     let path = oa.name.unwrap_or_default();
     let caller_token = crate::se::token::snapshot_current_effective();
     // Capture any explicit SecurityDescriptor before taking `HIVE`. Errors are
     // held and only reported if a brand-new key is actually created, matching
     // Windows' rule that `NtCreateKey` ignores creation SDs on existing keys.
-    let captured_explicit = if oa.security_descriptor.is_null() {
+    let captured_explicit = if sd_buf.is_null() {
         Ok(None)
     } else {
-        // SAFETY: per the contract; fault-protected for `UserMode`.
-        unsafe { crate::se::capture_sd(oa.security_descriptor, mode) }.map(Some)
+        sd_buf.capture_sd().map(Some)
     };
     let mut ctx = KeyParseContext {
         create: true,
@@ -1740,22 +1692,9 @@ pub unsafe extern "C" fn NtCreateKey(
         unsafe { handle::open_with(body.body(), granted, attrs, kernel_handle) }
     }) {
         Ok(handle) => {
-            // SAFETY: per the contract; fault-protected for `UserMode`.
-            let write = unsafe {
-                crate::svc::capture::write(key_handle, Handle::from_u64(handle), mode).and_then(
-                    |()| {
-                        if !disposition.is_null() {
-                            crate::svc::capture::write(
-                                disposition,
-                                if new { CREATED } else { OPENED },
-                                mode,
-                            )
-                        } else {
-                            Ok(())
-                        }
-                    },
-                )
-            };
+            let write = key_handle
+                .write(Handle::from_u64(handle))
+                .and_then(|()| disposition.write_opt(if new { CREATED } else { OPENED }));
             if let Err(status) = write {
                 let _ = handle::close_for(handle, crate::svc::capture::handle_mode(mode));
                 return status;
@@ -1767,32 +1706,25 @@ pub unsafe extern "C" fn NtCreateKey(
 }
 
 /// [`ZwSetValueKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetvaluekey).
-///
-/// # Safety
-/// `value_name` is null or a counted string; `data` is readable for
-/// `data_size` bytes.
-pub unsafe extern "C" fn NtSetValueKey(
+pub(crate) fn set_value_key(
     key_handle: Handle,
-    value_name: *const UNICODE_STRING,
+    value_name: crate::svc::capture::CallerIn<UNICODE_STRING>,
     _title_index: u32,
     kind: u32,
-    data: *const u8,
+    data: crate::svc::capture::CallerInBuf,
     data_size: u32,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
     // Held to the end of the call: longer than the registry's lock.
     let held = match key_of(key_handle, KEY_SET_VALUE) {
         Ok(held) => held,
         Err(status) => return status,
     };
     let key = held.key();
-    // SAFETY: per the contract; captured before taking the registry lock.
-    let name = match unsafe { crate::svc::capture::capture_unicode_string(value_name, mode) } {
+    let name = match value_name.capture_unicode_string() {
         Ok(n) => n,
         Err(status) => return status,
     };
-    // SAFETY: per the contract; captured before taking the registry lock.
-    let data = match unsafe { crate::svc::capture::capture_bytes(data, data_size as usize, mode) } {
+    let data = match data.capture_bytes(data_size as usize) {
         Ok(d) => d,
         Err(status) => return status,
     };
@@ -1803,22 +1735,17 @@ pub unsafe extern "C" fn NtSetValueKey(
 /// take a value away from a key. The values after it move up one place
 /// in the order they are enumerated in; set again, the value is the
 /// key's last.
-///
-/// # Safety
-/// `value_name` is null or a counted string.
-pub unsafe extern "C" fn NtDeleteValueKey(
+pub(crate) fn delete_value_key(
     key_handle: Handle,
-    value_name: *const UNICODE_STRING,
+    value_name: crate::svc::capture::CallerIn<UNICODE_STRING>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
     // Held to the end of the call: longer than the registry's lock.
     let held = match key_of(key_handle, KEY_SET_VALUE) {
         Ok(held) => held,
         Err(status) => return status,
     };
     let key = held.key();
-    // SAFETY: per the contract; captured before taking the registry lock.
-    let name = match unsafe { crate::svc::capture::capture_unicode_string(value_name, mode) } {
+    let name = match value_name.capture_unicode_string() {
         Ok(n) => n,
         Err(status) => return status,
     };
@@ -1836,17 +1763,12 @@ pub unsafe extern "C" fn NtDeleteValueKey(
 /// values, as on Windows. The caller's memory is read and written with
 /// the lock released, so the structure is formatted again if the
 /// registry changed its length meanwhile.
-///
-/// # Safety
-/// `information` is readable and writable for `length` bytes and
-/// `result_length` writable for four.
-unsafe fn inform(
-    information: *mut u8,
+fn inform(
+    information: crate::svc::capture::CallerInOutBuf,
     length: u32,
-    result_length: *mut u32,
+    result_length: crate::svc::capture::CallerOut<u32>,
     mut format: impl FnMut(&mut [u8]) -> Result<(Fit, usize), NTSTATUS>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
     let mut out = Vec::new();
     let (fit, needed) = loop {
         let (fit, needed) = match format(&mut out) {
@@ -1862,23 +1784,18 @@ unsafe fn inform(
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         out.resize(room, 0);
-        // SAFETY: per the contract; fault-protected for `UserMode`.
-        let copied = unsafe { crate::svc::capture::copy_from_caller(&mut out, information, mode) };
+        let copied = information.copy_to_slice(&mut out);
         if let Err(status) = copied {
             return status;
         }
     };
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let wrote_len = unsafe { crate::svc::capture::write(result_length, needed as u32, mode) };
-    if let Err(status) = wrote_len {
+    if let Err(status) = result_length.write(needed as u32) {
         return status;
     }
-    if fit != Fit::Nothing {
-        // SAFETY: per the contract; `out` is no longer than `length`.
-        let wrote_buf = unsafe { crate::svc::capture::copy_to_caller(information, &out, mode) };
-        if let Err(status) = wrote_buf {
-            return status;
-        }
+    if fit != Fit::Nothing
+        && let Err(status) = information.copy_from_slice(&out)
+    {
+        return status;
     }
     match fit {
         Fit::All => STATUS_SUCCESS,
@@ -1920,17 +1837,13 @@ fn value_information(
 /// subkeys' names, letter case disregarded. A subkey is described in
 /// the basic, node and full forms only, as on Windows; past the last,
 /// `STATUS_NO_MORE_ENTRIES`, whatever the buffer.
-///
-/// # Safety
-/// `information` is readable and writable for `length` bytes and
-/// `result_length` writable for four.
-pub unsafe extern "C" fn NtEnumerateKey(
+pub(crate) fn enumerate_key(
     key_handle: Handle,
     index: u32,
     class: u32,
-    information: *mut u8,
+    information: crate::svc::capture::CallerInOutBuf,
     length: u32,
-    result_length: *mut u32,
+    result_length: crate::svc::capture::CallerOut<u32>,
 ) -> NTSTATUS {
     if class > KEY_FULL {
         return STATUS_INVALID_PARAMETER;
@@ -1950,8 +1863,7 @@ pub unsafe extern "C" fn NtEnumerateKey(
         let info = hive.info(subkey).map_err(status)?;
         Ok(key_information(class, &info, out))
     };
-    // SAFETY: per the contract.
-    unsafe { inform(information, length, result_length, format) }
+    inform(information, length, result_length, format)
 }
 
 /// [`ZwQueryKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwquerykey):
@@ -1973,16 +1885,12 @@ pub unsafe extern "C" fn NtEnumerateKey(
 /// bits as the caller had them. There is no layer form
 /// (`KeyLayerInformation`): Windows 10 refuses it,
 /// `STATUS_INVALID_PARAMETER`.
-///
-/// # Safety
-/// `information` is readable and writable for `length` bytes and
-/// `result_length` writable for four.
-pub unsafe extern "C" fn NtQueryKey(
+pub(crate) fn query_key(
     key_handle: Handle,
     class: u32,
-    information: *mut u8,
+    information: crate::svc::capture::CallerInOutBuf,
     length: u32,
-    result_length: *mut u32,
+    result_length: crate::svc::capture::CallerOut<u32>,
 ) -> NTSTATUS {
     if class > KEY_TRUST {
         return STATUS_INVALID_PARAMETER;
@@ -2017,8 +1925,7 @@ pub unsafe extern "C" fn NtQueryKey(
             _ => nk_cm::flag_information(TRUSTED_KEY, TRUSTED_KEY, out),
         })
     };
-    // SAFETY: per the contract.
-    unsafe { inform(information, length, result_length, format) }
+    inform(information, length, result_length, format)
 }
 
 /// [`ZwEnumerateValueKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwenumeratevaluekey):
@@ -2027,17 +1934,13 @@ pub unsafe extern "C" fn NtQueryKey(
 /// enumerates in no other, the two aligned for 64 bits included
 /// (`STATUS_INVALID_PARAMETER`). Past the last,
 /// `STATUS_NO_MORE_ENTRIES`, whatever the buffer.
-///
-/// # Safety
-/// `information` is readable and writable for `length` bytes and
-/// `result_length` writable for four.
-pub unsafe extern "C" fn NtEnumerateValueKey(
+pub(crate) fn enumerate_value_key(
     key_handle: Handle,
     index: u32,
     class: u32,
-    information: *mut u8,
+    information: crate::svc::capture::CallerInOutBuf,
     length: u32,
-    result_length: *mut u32,
+    result_length: crate::svc::capture::CallerOut<u32>,
 ) -> NTSTATUS {
     if class > PARTIAL {
         return STATUS_INVALID_PARAMETER;
@@ -2056,8 +1959,7 @@ pub unsafe extern "C" fn NtEnumerateValueKey(
             .ok_or(STATUS_NO_MORE_ENTRIES)?;
         Ok(value_information(class, name, kind, data, out))
     };
-    // SAFETY: per the contract.
-    unsafe { inform(information, length, result_length, format) }
+    inform(information, length, result_length, format)
 }
 
 /// [`ZwQueryValueKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwqueryvaluekey):
@@ -2066,18 +1968,13 @@ pub unsafe extern "C" fn NtEnumerateValueKey(
 /// a value is not described as part of one (`KeyValueLayerInformation`).
 /// The name is matched whatever its letter case and reported as it was
 /// set.
-///
-/// # Safety
-/// `value_name` is null or a counted string; `information` is readable
-/// and writable for `length` bytes and `result_length` writable for
-/// four.
-pub unsafe extern "C" fn NtQueryValueKey(
+pub(crate) fn query_value_key(
     key_handle: Handle,
-    value_name: *const UNICODE_STRING,
+    value_name: crate::svc::capture::CallerIn<UNICODE_STRING>,
     class: u32,
-    information: *mut u8,
+    information: crate::svc::capture::CallerInOutBuf,
     length: u32,
-    result_length: *mut u32,
+    result_length: crate::svc::capture::CallerOut<u32>,
 ) -> NTSTATUS {
     if class > VALUE_PARTIAL_ALIGN64 {
         return STATUS_INVALID_PARAMETER;
@@ -2088,9 +1985,7 @@ pub unsafe extern "C" fn NtQueryValueKey(
         Err(status) => return status,
     };
     let key = held.key();
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let name = match unsafe { crate::svc::capture::capture_unicode_string(value_name, mode) } {
+    let name = match value_name.capture_unicode_string() {
         Ok(n) => n,
         Err(status) => return status,
     };
@@ -2099,8 +1994,7 @@ pub unsafe extern "C" fn NtQueryValueKey(
         let (stored_name, kind, data) = hive.value(key, &name).map_err(status)?;
         Ok(value_information(class, stored_name, kind, data, out))
     };
-    // SAFETY: per the contract.
-    let status = unsafe { inform(information, length, result_length, format) };
+    let status = inform(information, length, result_length, format);
     if crate::kd::trace_registry() {
         kprintln!(
             "cm: query value {}: {:#x}",
@@ -2115,17 +2009,13 @@ pub unsafe extern "C" fn NtQueryValueKey(
 /// update key metadata/handle-tag classes (`KeyWriteTimeInformation`,
 /// `KeyWow64FlagsInformation`, `KeyControlFlagsInformation`,
 /// `KeySetHandleTagsInformation`, `KeySetLayerInformation`).
-///
-/// # Safety
-/// `key_set_information` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtSetInformationKey(
+pub(crate) fn set_information_key(
     key_handle: Handle,
     key_set_information_class: u32,
-    key_set_information: *const c_void,
+    key_set_information: crate::svc::capture::CallerInBuf,
     key_set_information_length: u32,
 ) -> NTSTATUS {
     const KEY_SET_VALUE: u32 = 0x0002;
-    let mode = crate::svc::capture::mode();
     // `KeySetHandleTagsInformation` (class 5) tags a caller's key handle and
     // works on read-only (`KEY_READ`) handles on Windows (used by `sxs.dll` and
     // `combase.dll`/`ole32.dll`).
@@ -2146,20 +2036,13 @@ pub unsafe extern "C" fn NtSetInformationKey(
     if key_set_information_length < min_len || key_set_information.is_null() {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
-    // SAFETY: per the contract; verify readability for UserMode callers.
-    if let Err(st) = unsafe {
-        crate::svc::capture::capture_bytes(
-            key_set_information.cast(),
-            key_set_information_length as usize,
-            mode,
-        )
-    } {
+    if let Err(st) = key_set_information.capture_bytes(key_set_information_length as usize) {
         return st;
     }
     STATUS_SUCCESS
 }
 
-/// `_KEY_VALUE_ENTRY` (24 bytes on 64-bit) used by [`NtQueryMultipleValueKey`].
+/// `_KEY_VALUE_ENTRY` (24 bytes on 64-bit) used by [`query_multiple_value_key`].
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct KeyValueEntry {
@@ -2173,18 +2056,14 @@ struct KeyValueEntry {
 /// [`NtQueryMultipleValueKey`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntquerymultiplevaluekey):
 /// query multiple named values of `key_handle` in a single call, packing data
 /// 4-byte-aligned into `value_buffer`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryMultipleValueKey(
+pub(crate) fn query_multiple_value_key(
     key_handle: Handle,
-    value_entries: *mut c_void,
+    value_entries: crate::svc::capture::CallerInOutBuf,
     entry_count: u32,
-    value_buffer: *mut u8,
-    buffer_length: *mut u32,
-    required_buffer_length: *mut u32,
+    value_buffer: crate::svc::capture::CallerOutBuf,
+    buffer_length: crate::svc::capture::CallerInOut<u32>,
+    required_buffer_length: crate::svc::capture::CallerOut<u32>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
     let held = match key_of(key_handle, KEY_QUERY_VALUE) {
         Ok(h) => h,
         Err(st) => return st,
@@ -2192,8 +2071,7 @@ pub unsafe extern "C" fn NtQueryMultipleValueKey(
     if buffer_length.is_null() || (entry_count != 0 && value_entries.is_null()) {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let buf_cap = match unsafe { crate::svc::capture::read(buffer_length, mode) } {
+    let buf_cap = match buffer_length.read() {
         Ok(v) => v as usize,
         Err(st) => return st,
     };
@@ -2204,15 +2082,19 @@ pub unsafe extern "C" fn NtQueryMultipleValueKey(
     let Ok(mut names) = crate::rt::try_vec_with_capacity(count) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    let entries_ptr = value_entries.cast::<KeyValueEntry>();
+    let stride = size_of::<KeyValueEntry>();
     for i in 0..count {
-        // SAFETY: per the contract.
-        let e = match unsafe { crate::svc::capture::read(entries_ptr.add(i), mode) } {
+        let e = match value_entries.read_at::<KeyValueEntry>(i * stride) {
             Ok(v) => v,
             Err(st) => return st,
         };
-        // SAFETY: per the contract.
-        let n = match unsafe { crate::svc::capture::capture_unicode_string(e.value_name, mode) } {
+        let n = match value_entries
+            .as_in_buf()
+            .read_nested_in::<UNICODE_STRING>(
+                i * stride + core::mem::offset_of!(KeyValueEntry, value_name),
+            )
+            .and_then(|c| c.capture_unicode_string())
+        {
             Ok(v) => v,
             Err(st) => return st,
         };
@@ -2240,32 +2122,25 @@ pub unsafe extern "C" fn NtQueryMultipleValueKey(
     }
 
     let needed = packed.len();
-    if !required_buffer_length.is_null() {
-        // SAFETY: per the contract.
-        let r = unsafe { crate::svc::capture::write(required_buffer_length, needed as u32, mode) };
-        if let Err(st) = r {
-            return st;
-        }
+    if let Err(st) = required_buffer_length.write_opt(needed as u32) {
+        return st;
     }
     if needed > buf_cap {
         return STATUS_BUFFER_OVERFLOW;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        if needed != 0
-            && !value_buffer.is_null()
-            && let Err(st) = crate::svc::capture::copy_to_caller(value_buffer, &packed, mode)
-        {
+    if needed != 0
+        && !value_buffer.is_null()
+        && let Err(st) = value_buffer.copy_from_slice(&packed)
+    {
+        return st;
+    }
+    for (i, e) in entries.iter().enumerate() {
+        if let Err(st) = value_entries.write_at(i * stride, *e) {
             return st;
         }
-        for (i, e) in entries.iter().enumerate() {
-            if let Err(st) = crate::svc::capture::write(entries_ptr.add(i), *e, mode) {
-                return st;
-            }
-        }
-        if let Err(st) = crate::svc::capture::write(buffer_length, needed as u32, mode) {
-            return st;
-        }
+    }
+    if let Err(st) = buffer_length.write(needed as u32) {
+        return st;
     }
     STATUS_SUCCESS
 }

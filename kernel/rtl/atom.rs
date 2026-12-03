@@ -353,7 +353,10 @@ fn global_atom_table() -> *mut c_void {
     (&raw const GLOBAL_ATOMS).cast_mut().cast()
 }
 
-fn capture_atom_name(atom_name: *const u16, length: u32, mode: i8) -> Result<Vec<u16>, NTSTATUS> {
+fn capture_atom_name(
+    atom_name: crate::svc::capture::CallerInBuf,
+    length: u32,
+) -> Result<Vec<u16>, NTSTATUS> {
     if atom_name.is_null() || length == 0 {
         return Ok(Vec::new());
     }
@@ -362,8 +365,7 @@ fn capture_atom_name(atom_name: *const u16, length: u32, mode: i8) -> Result<Vec
     }
     let bytes = length as usize;
     let mut raw = crate::rt::try_zeroed_bytes(bytes)?;
-    // SAFETY: `capture::copy_from_caller` probes user pointers when `UserMode`.
-    unsafe { crate::svc::capture::copy_from_caller(&mut raw, atom_name.cast(), mode)? };
+    atom_name.copy_to_slice(&mut raw)?;
     let mut out = crate::rt::try_vec_with_capacity::<u16>(bytes / 2 + 1)?;
     for chunk in raw.as_chunks::<2>().0 {
         let u = u16::from_le_bytes([chunk[0], chunk[1]]);
@@ -377,17 +379,13 @@ fn capture_atom_name(atom_name: *const u16, length: u32, mode: i8) -> Result<Vec
 }
 
 /// `NtAddAtomEx`: add a string or integer atom to the global atom table.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtAddAtomEx(
-    atom_name: *const u16,
+pub fn add_atom_ex(
+    atom_name: crate::svc::capture::CallerInBuf,
     length: u32,
-    atom: *mut u16,
+    atom: crate::svc::capture::CallerOut<u16>,
     flags: u32,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    let wide = match capture_atom_name(atom_name, length, mode) {
+    let wide = match capture_atom_name(atom_name, length) {
         Ok(v) => v,
         Err(st) => return st,
     };
@@ -400,26 +398,21 @@ pub unsafe extern "C" fn NtAddAtomEx(
     // SAFETY: `GLOBAL_ATOMS` has the same layout as `AtomTable` (single `PushLock<AtomTableInner>`).
     let st =
         unsafe { RtlAddAtomToAtomTableEx(global_atom_table(), name_ptr, &raw mut out_atom, flags) };
-    if st == STATUS_SUCCESS && !atom.is_null() {
-        // SAFETY: per the contract; fault-protected for `UserMode`.
-        if let Err(err) = unsafe { crate::svc::capture::write(atom, out_atom, mode) } {
-            return err;
-        }
+    if st == STATUS_SUCCESS
+        && let Err(err) = atom.write_opt(out_atom)
+    {
+        return err;
     }
     st
 }
 
 /// `NtFindAtom`: look up a string or integer atom in the global atom table.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtFindAtom(
-    atom_name: *const u16,
+pub fn find_atom(
+    atom_name: crate::svc::capture::CallerInBuf,
     length: u32,
-    atom: *mut u16,
+    atom: crate::svc::capture::CallerOut<u16>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    let wide = match capture_atom_name(atom_name, length, mode) {
+    let wide = match capture_atom_name(atom_name, length) {
         Ok(v) => v,
         Err(st) => return st,
     };
@@ -431,11 +424,10 @@ pub unsafe extern "C" fn NtFindAtom(
     };
     // SAFETY: `global_atom_table()` is a valid `AtomTable`.
     let st = unsafe { RtlLookupAtomInAtomTable(global_atom_table(), name_ptr, &raw mut out_atom) };
-    if st == STATUS_SUCCESS && !atom.is_null() {
-        // SAFETY: per the contract.
-        if let Err(err) = unsafe { crate::svc::capture::write(atom, out_atom, mode) } {
-            return err;
-        }
+    if st == STATUS_SUCCESS
+        && let Err(err) = atom.write_opt(out_atom)
+    {
+        return err;
     }
     st
 }
@@ -447,20 +439,16 @@ pub extern "C" fn NtDeleteAtom(atom: u16) -> NTSTATUS {
 }
 
 /// `NtQueryInformationAtom`: query `AtomBasicInformation` (class 0).
-///
-/// # Safety
-/// Output pointers must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryInformationAtom(
+pub fn query_information_atom(
     atom: u16,
     info_class: u32,
-    info: *mut c_void,
+    info: crate::svc::capture::CallerOutBuf,
     info_len: u32,
-    return_len: *mut u32,
+    return_len: crate::svc::capture::CallerOut<u32>,
 ) -> NTSTATUS {
     if info_class != 0 {
         return STATUS_INVALID_INFO_CLASS;
     }
-    let mode = crate::svc::capture::mode();
     let mut usage = 0u32;
     let mut flags = 0u32;
     let mut name_buf = [0u16; 256];
@@ -481,11 +469,8 @@ pub unsafe extern "C" fn NtQueryInformationAtom(
     }
     // `ATOM_BASIC_INFORMATION`: UsageCount(u16), Flags(u16), NameLength(u16), Name[1](u16)
     let needed = 6 + name_bytes + 2;
-    if !return_len.is_null() {
-        // SAFETY: per the contract.
-        if let Err(err) = unsafe { crate::svc::capture::write(return_len, needed, mode) } {
-            return err;
-        }
+    if let Err(err) = return_len.write_opt(needed) {
+        return err;
     }
     if info.is_null() || info_len < needed {
         return STATUS_INFO_LENGTH_MISMATCH;
@@ -501,8 +486,7 @@ pub unsafe extern "C" fn NtQueryInformationAtom(
         out.extend_from_slice(&ch.to_le_bytes());
     }
     out.extend_from_slice(&[0u8, 0u8]);
-    // SAFETY: per the contract.
-    match unsafe { crate::svc::capture::copy_to_caller(info.cast(), &out, mode) } {
+    match info.copy_from_slice(&out) {
         Ok(()) => STATUS_SUCCESS,
         Err(err) => err,
     }

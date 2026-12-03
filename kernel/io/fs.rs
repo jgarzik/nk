@@ -394,17 +394,15 @@ pub unsafe fn mount_volume(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATU
     if DATABASE.lock().shut_down {
         return STATUS_TOO_LATE;
     }
-    super::super::ke::mutex::KeEnterCriticalRegion();
+    let _crit = super::super::ke::mutex::CriticalRegionGuard::enter();
     // SAFETY: per the contract; the device lock is a synchronization
     // event in the device, which outlives the wait.
-    let status = unsafe {
+    unsafe {
         ke::wait::wait(Some((&raw mut (*real).DeviceLock).cast()), None);
         let status = mount_locked(real, allow_raw);
         ke::wait::KeSetEvent(&raw mut (*real).DeviceLock, 0, 0);
         status
-    };
-    super::super::ke::mutex::KeLeaveCriticalRegion();
-    status
+    }
 }
 
 /// `IopMountVolume` with the device's lock held.

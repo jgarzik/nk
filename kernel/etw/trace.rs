@@ -7,12 +7,11 @@ use crate::ex::pushlock::PushLock;
 use crate::ke::wait;
 use crate::ob::handle;
 use crate::ob::object::{self, ObRef, TypeProcedures};
-use crate::svc::capture;
+use crate::svc::capture::{self, CallerInBuf, CallerOut, CallerOutBuf};
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::{
@@ -80,6 +79,9 @@ unsafe impl object::TypedBody for EtwRegObject {
     const TYPE: &'static object::ObjectType = &object::ETW_REG_TYPE;
 }
 
+// SAFETY: `EtwRegObject` contains a single immutable `u64` written once at creation.
+unsafe impl object::SafeBody for EtwRegObject {}
+
 /// Body of an `ETW_CONSUMER_TYPE` kernel object backing `RealTimeConnectHandle`.
 #[repr(C)]
 struct EtwConsumerObject {
@@ -90,6 +92,9 @@ struct EtwConsumerObject {
 unsafe impl object::TypedBody for EtwConsumerObject {
     const TYPE: &'static object::ObjectType = &object::ETW_CONSUMER_TYPE;
 }
+
+// SAFETY: `EtwConsumerObject` contains a single immutable `u64` written once at creation.
+unsafe impl object::SafeBody for EtwConsumerObject {}
 
 /// Owned object reference (`EVENT_TYPE` or `PROCESS_TYPE`) stored under `TRACE_STATE`.
 struct OwnedObRef<T: object::TypedBody>(usize, core::marker::PhantomData<fn() -> T>);
@@ -347,19 +352,11 @@ fn write_u64_le(buf: &mut [u8], off: usize, v: u64) {
 }
 
 /// Extract a `UNICODE_STRING` at `us_off` inside `WMI_LOGGER_INFORMATION`.
-///
-/// # Safety
-/// Any external buffer pointer in `in_bytes` must satisfy `mode` (user pointers
-/// are probed via `capture::capture_bytes`).
-unsafe fn read_logger_string(
-    in_bytes: &[u8],
-    in_base_addr: usize,
-    us_off: usize,
-    mode: i8,
-) -> Vec<u16> {
+fn read_logger_string(in_bytes: &[u8], in_buf: CallerInBuf, us_off: usize) -> Vec<u16> {
     if in_bytes.len() < us_off + 16 {
         return Vec::new();
     }
+    let in_base_addr = in_buf.addr();
     let byte_len = (read_u16_le(in_bytes, us_off) as usize) & !1;
     let buf_ptr = read_u64_le(in_bytes, us_off + 8) as usize;
     if byte_len == 0 || buf_ptr == 0 || byte_len > 2048 {
@@ -374,10 +371,11 @@ unsafe fn read_logger_string(
         let rel = buf_ptr - in_base_addr;
         in_bytes[rel..rel + byte_len].to_vec()
     } else {
-        // SAFETY: fault-protected capture from caller address space.
-        match unsafe {
-            capture::capture_bytes(core::ptr::with_exposed_provenance(buf_ptr), byte_len, mode)
-        } {
+        // SAFETY: `byte_len` and `buf_ptr` (`us_off + 8`) come from the same
+        // caller `UNICODE_STRING` at `us_off`; `UserMode` reads are probed.
+        match unsafe { in_buf.read_nested_in_buf(us_off + 8, byte_len) }
+            .and_then(|b| b.capture_bytes(byte_len))
+        {
             Ok(v) => v,
             Err(_) => return Vec::new(),
         }
@@ -492,24 +490,20 @@ fn caller_can_control_etw(mode: i8) -> bool {
 }
 
 /// Handle `NtTraceControl` operations `1..=5` (`WMI_LOGGER_INFORMATION`).
-///
-/// # Safety
-/// Pointer parameters must satisfy `mode`.
-unsafe fn handle_logger_control(
+fn handle_logger_control(
     operation: u32,
-    in_buf: *const c_void,
+    in_buf: CallerInBuf,
     in_len: u32,
-    out_buf: *mut c_void,
+    out_buf: CallerOutBuf,
     out_len: u32,
-    return_length: *mut u32,
-    mode: i8,
+    return_length: CallerOut<u32>,
 ) -> NTSTATUS {
+    let mode = in_buf.mode();
     if in_buf.is_null() || (in_len as usize) < WMI_LOGGER_INFO_SIZE {
         return STATUS_INVALID_PARAMETER;
     }
     let cap_in = (in_len as usize).min(16 * 1024);
-    // SAFETY: fault-protected capture from caller buffer.
-    let in_bytes = match unsafe { capture::capture_bytes(in_buf.cast(), cap_in, mode) } {
+    let in_bytes = match in_buf.capture_bytes(cap_in) {
         Ok(b) => b,
         Err(st) => return st,
     };
@@ -517,12 +511,10 @@ unsafe fn handle_logger_control(
     let req_logger_id = (hist & 0xFFFF) as u16;
     let mut guid = [0u8; 16];
     guid.copy_from_slice(&in_bytes[0x18..0x28]);
-    // SAFETY: `in_bytes` was captured from `in_buf`.
-    let name_u16 = unsafe { read_logger_string(&in_bytes, in_buf.addr(), 0x90, mode) };
+    let name_u16 = read_logger_string(&in_bytes, in_buf, 0x90);
     let name_str = String::from_utf16_lossy(&name_u16);
     let name_lower = name_str.to_ascii_lowercase();
-    // SAFETY: `in_bytes` was captured from `in_buf`.
-    let log_file_u16 = unsafe { read_logger_string(&in_bytes, in_buf.addr(), 0x80, mode) };
+    let log_file_u16 = read_logger_string(&in_bytes, in_buf, 0x80);
 
     let mut out_bytes = if !out_buf.is_null() && (out_len as usize) >= WMI_LOGGER_INFO_SIZE {
         let cap_out = (out_len as usize).min(16 * 1024);
@@ -688,47 +680,37 @@ unsafe fn handle_logger_control(
         && let Some(ob) = out_bytes
         && !out_buf.is_null()
         && ret_len > 0
+        && let Err(st) = out_buf.copy_from_slice(&ob[..ret_len])
     {
-        // SAFETY: fault-protected copy to caller output buffer.
-        if let Err(st) = unsafe { capture::copy_to_caller(out_buf.cast(), &ob[..ret_len], mode) } {
-            if let Some(id) = started_id {
-                let mut g = TRACE_STATE.lock();
-                g.sessions.retain(|s| s.logger_id != id);
-            }
-            return st;
+        if let Some(id) = started_id {
+            let mut g = TRACE_STATE.lock();
+            g.sessions.retain(|s| s.logger_id != id);
         }
+        return st;
     }
-    if !return_length.is_null() {
-        // SAFETY: per the contract.
-        let _ = unsafe { capture::write(return_length, ret_len as u32, mode) };
-    }
+    let _ = return_length.write_opt(ret_len as u32);
     status
 }
 
 /// Handle `NtTraceControl(EtwRealtimeConnectCode = 11)`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `mode`.
-unsafe fn handle_realtime_connect(
-    in_buf: *const c_void,
+fn handle_realtime_connect(
+    in_buf: CallerInBuf,
     in_len: u32,
-    out_buf: *mut c_void,
+    out_buf: CallerOutBuf,
     out_len: u32,
-    return_length: *mut u32,
-    mode: i8,
+    return_length: CallerOut<u32>,
 ) -> NTSTATUS {
+    let mode = in_buf.mode();
     if in_buf.is_null() || (in_len as usize) < REALTIME_CONNECT_SIZE {
         return STATUS_INVALID_PARAMETER;
     }
     if out_buf.is_null() || (out_len as usize) < REALTIME_CONNECT_SIZE {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    // SAFETY: fault-protected capture of `ETW_REALTIME_CONNECT_CONTEXT`.
-    let mut ctx =
-        match unsafe { capture::capture_bytes(in_buf.cast(), REALTIME_CONNECT_SIZE, mode) } {
-            Ok(b) => b,
-            Err(st) => return st,
-        };
+    let mut ctx = match in_buf.capture_bytes(REALTIME_CONNECT_SIZE) {
+        Ok(b) => b,
+        Err(st) => return st,
+    };
     let logger_id = (read_u32_le(&ctx, 0x00) & 0xFFFF) as u16;
     let reserve_size = read_u32_le(&ctx, 0x04);
     let reserve_ptr = read_u64_le(&ctx, 0x08);
@@ -805,33 +787,22 @@ unsafe fn handle_realtime_connect(
     }
 
     let consumer_id = NEXT_CONSUMER_ID.fetch_add(1, Ordering::Relaxed);
-    let Some(body) = object::create(&object::ETW_CONSUMER_TYPE, size_of::<EtwConsumerObject>())
-    else {
+    let Some(obj_ref) = object::create_typed(EtwConsumerObject { consumer_id }) else {
         drop((disconnect_event, data_available_event));
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    // SAFETY: fresh `ETW_CONSUMER_TYPE` body allocated with `size_of::<EtwConsumerObject>()`.
-    unsafe {
-        body.cast::<EtwConsumerObject>()
-            .write(EtwConsumerObject { consumer_id })
-    };
-    // SAFETY: `object::create` returned an initial owned reference to `body`.
-    let obj_ref = unsafe { ObRef::adopt(body) };
 
     let kernel_handle = handle::is_kernel_handle_open(mode, 0);
-    // SAFETY: `obj_ref` keeps `body` alive.
-    let connect_handle = match unsafe {
-        handle::open_with(
-            obj_ref.body(),
-            object::ETW_CONSUMER_TYPE.generic_all(),
-            nk_ob::handles::Attributes {
-                inherit: false,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    } {
-        Ok(h) => h,
+    let connect_handle = match handle::open_typed(
+        &obj_ref,
+        object::ETW_CONSUMER_TYPE.generic_all(),
+        nk_ob::handles::Attributes {
+            inherit: false,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    ) {
+        Ok(h) => h.as_u64(),
         Err(st) => {
             drop((obj_ref, disconnect_event, data_available_event));
             return st;
@@ -849,8 +820,7 @@ unsafe fn handle_realtime_connect(
     // `NtTraceControl` populates `RealTimeConnectHandle`. Keep `obj_ref` alive
     // until after insertion so a concurrent `NtClose(connect_handle)` cannot
     // run `delete_etw_consumer` before `consumer_id` is in `g.consumers`.
-    // SAFETY: fault-protected copy of `0x60` bytes to caller output buffer.
-    if let Err(st) = unsafe { capture::copy_to_caller(out_buf.cast(), &ctx, mode) } {
+    if let Err(st) = out_buf.copy_from_slice(&ctx) {
         let _ = handle::close_for(connect_handle, hmode);
         drop((obj_ref, disconnect_event, data_available_event));
         return st;
@@ -910,28 +880,21 @@ unsafe fn handle_realtime_connect(
         return st;
     }
     drop(obj_ref);
-    if !return_length.is_null() {
-        // SAFETY: per the contract.
-        let _ = unsafe { capture::write(return_length, REALTIME_CONNECT_SIZE as u32, mode) };
-    }
+    let _ = return_length.write_opt(REALTIME_CONNECT_SIZE as u32);
     STATUS_SUCCESS
 }
 
 /// Handle `NtTraceControl(EtwRealtimeDisconnectConsumerByHandle = 14)`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `mode`.
-unsafe fn handle_realtime_disconnect(
-    in_buf: *const c_void,
+fn handle_realtime_disconnect(
+    in_buf: CallerInBuf,
     in_len: u32,
-    return_length: *mut u32,
-    mode: i8,
+    return_length: CallerOut<u32>,
 ) -> NTSTATUS {
+    let mode = in_buf.mode();
     if in_buf.is_null() || in_len < 8 {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: fault-protected read of 8-byte connect handle.
-    let ch = match unsafe { capture::read(in_buf.cast::<u64>(), mode) } {
+    let ch = match in_buf.read::<u64>() {
         Ok(v) => v,
         Err(st) => return st,
     };
@@ -943,8 +906,7 @@ unsafe fn handle_realtime_disconnect(
         Ok(v) => v,
         Err(st) => return st,
     };
-    // SAFETY: `obj` is a live `ETW_CONSUMER_TYPE` body.
-    let consumer_id = unsafe { (*obj.as_ptr()).consumer_id };
+    let consumer_id = obj.consumer_id;
     drop(obj);
 
     let caller_pid = crate::ps::process::PsGetCurrentProcessId() as u64;
@@ -980,36 +942,28 @@ unsafe fn handle_realtime_disconnect(
     if !to_signal.is_empty() {
         signal_events(to_signal);
     }
-    if !return_length.is_null() {
-        // SAFETY: per the contract.
-        let _ = unsafe { capture::write(return_length, 0u32, mode) };
-    }
+    let _ = return_length.write_opt(0u32);
     STATUS_SUCCESS
 }
 
 /// Handle `NtTraceControl(op = 27)`: bind the calling process's ETW
 /// notification `KEVENT` handle.
-///
-/// # Safety
-/// Pointer parameters must satisfy `mode`.
-unsafe fn handle_register_proc_event(
-    in_buf: *const c_void,
+fn handle_register_proc_event(
+    in_buf: CallerInBuf,
     in_len: u32,
-    return_length: *mut u32,
-    mode: i8,
+    return_length: CallerOut<u32>,
 ) -> NTSTATUS {
+    let mode = in_buf.mode();
     if in_buf.is_null() || in_len < 4 {
         return STATUS_INVALID_PARAMETER;
     }
     let ev_h = if in_len >= 8 {
-        // SAFETY: fault-protected read of 8-byte event handle.
-        match unsafe { capture::read(in_buf.cast::<u64>(), mode) } {
+        match in_buf.read::<u64>() {
             Ok(h) => h,
             Err(st) => return st,
         }
     } else {
-        // SAFETY: fault-protected read of 4-byte event handle.
-        match unsafe { capture::read(in_buf.cast::<u32>(), mode) } {
+        match in_buf.read::<u32>() {
             Ok(h) => u64::from(h),
             Err(st) => return st,
         }
@@ -1048,25 +1002,19 @@ unsafe fn handle_register_proc_event(
     if let Some(ev) = wake {
         signal_events(alloc::vec![ev]);
     }
-    if !return_length.is_null() {
-        // SAFETY: per the contract.
-        let _ = unsafe { capture::write(return_length, 0u32, mode) };
-    }
+    let _ = return_length.write_opt(0u32);
     STATUS_SUCCESS
 }
 
 /// Handle `NtTraceControl(op = 15)`: register a user-mode ETW provider GUID.
-///
-/// # Safety
-/// Pointer parameters must satisfy `mode`.
-unsafe fn handle_register_um_guid(
-    in_buf: *const c_void,
+fn handle_register_um_guid(
+    in_buf: CallerInBuf,
     in_len: u32,
-    out_buf: *mut c_void,
+    out_buf: CallerOutBuf,
     out_len: u32,
-    return_length: *mut u32,
-    mode: i8,
+    return_length: CallerOut<u32>,
 ) -> NTSTATUS {
+    let mode = in_buf.mode();
     if in_buf.is_null()
         || out_buf.is_null()
         || (in_len as usize) < 24
@@ -1075,8 +1023,7 @@ unsafe fn handle_register_um_guid(
         return STATUS_INVALID_PARAMETER;
     }
     let copy_in = (in_len as usize).min(REGISTER_GUID_SIZE);
-    // SAFETY: fault-protected capture of `ETW_REGISTER_GUID`.
-    let in_bytes = match unsafe { capture::capture_bytes(in_buf.cast(), copy_in, mode) } {
+    let in_bytes = match in_buf.capture_bytes(copy_in) {
         Ok(b) => b,
         Err(st) => return st,
     };
@@ -1086,28 +1033,21 @@ unsafe fn handle_register_um_guid(
     let reg_id = NEXT_REG_ID.fetch_add(1, Ordering::Relaxed);
     let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
 
-    let Some(body) = object::create(&object::ETW_REG_TYPE, size_of::<EtwRegObject>()) else {
+    let Some(obj_ref) = object::create_typed(EtwRegObject { reg_id }) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    // SAFETY: fresh `ETW_REG_TYPE` body allocated with `size_of::<EtwRegObject>()`.
-    unsafe { body.cast::<EtwRegObject>().write(EtwRegObject { reg_id }) };
-    // SAFETY: `object::create` returned an initial owned reference to `body`.
-    let obj_ref = unsafe { ObRef::adopt(body) };
 
     let kernel_handle = handle::is_kernel_handle_open(mode, 0);
-    // SAFETY: `obj_ref` keeps `body` alive.
-    let h = match unsafe {
-        handle::open_with(
-            obj_ref.body(),
-            object::ETW_REG_TYPE.generic_all(),
-            nk_ob::handles::Attributes {
-                inherit: false,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    } {
-        Ok(h) => h,
+    let h = match handle::open_typed(
+        &obj_ref,
+        object::ETW_REG_TYPE.generic_all(),
+        nk_ob::handles::Attributes {
+            inherit: false,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    ) {
+        Ok(h) => h.as_u64(),
         Err(st) => return st,
     };
 
@@ -1143,8 +1083,7 @@ unsafe fn handle_register_um_guid(
     // Copy registration output BEFORE publishing to `g.regs` or signaling the
     // process notification thread, so a fault never leaves queued packets or a
     // half-initialized registration.
-    // SAFETY: fault-protected copy to caller output buffer.
-    if let Err(st) = unsafe { capture::copy_to_caller(out_buf.cast(), &out, mode) } {
+    if let Err(st) = out_buf.copy_from_slice(&out) {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
@@ -1210,23 +1149,16 @@ unsafe fn handle_register_um_guid(
     if let Some(ev) = wake_ev {
         signal_events(alloc::vec![ev]);
     }
-    if !return_length.is_null() {
-        // SAFETY: per the contract.
-        let _ = unsafe { capture::write(return_length, REGISTER_GUID_SIZE as u32, mode) };
-    }
+    let _ = return_length.write_opt(REGISTER_GUID_SIZE as u32);
     STATUS_SUCCESS
 }
 
 /// Handle `NtTraceControl(op = 16)`: dequeue the next pending ETW notification
 /// for the calling process.
-///
-/// # Safety
-/// Pointer parameters must satisfy `mode`.
-unsafe fn handle_receive_notification(
-    out_buf: *mut c_void,
+fn handle_receive_notification(
+    out_buf: CallerOutBuf,
     out_len: u32,
-    return_length: *mut u32,
-    mode: i8,
+    return_length: CallerOut<u32>,
 ) -> NTSTATUS {
     let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
     enum Dequeue {
@@ -1261,23 +1193,16 @@ unsafe fn handle_receive_notification(
     };
     let (pkt, more) = match res {
         Dequeue::Empty => {
-            if !return_length.is_null() {
-                // SAFETY: per the contract; `TRACE_STATE` is not held.
-                let _ = unsafe { capture::write(return_length, 0u32, mode) };
-            }
+            let _ = return_length.write_opt(0u32);
             return STATUS_NO_MORE_ENTRIES;
         }
         Dequeue::TooSmall(need) => {
-            if !return_length.is_null() {
-                // SAFETY: per the contract; `TRACE_STATE` is not held.
-                let _ = unsafe { capture::write(return_length, need, mode) };
-            }
+            let _ = return_length.write_opt(need);
             return STATUS_BUFFER_TOO_SMALL;
         }
         Dequeue::Packet(p, m) => (p, m),
     };
-    // SAFETY: fault-protected copy to caller output buffer.
-    if let Err(st) = unsafe { capture::copy_to_caller(out_buf.cast(), &pkt, mode) } {
+    if let Err(st) = out_buf.copy_from_slice(&pkt) {
         let wake = {
             let mut g = TRACE_STATE.lock();
             if let Some(pe) = g.try_proc_entry_mut(pid) {
@@ -1292,10 +1217,7 @@ unsafe fn handle_receive_notification(
         }
         return st;
     }
-    if !return_length.is_null() {
-        // SAFETY: per the contract.
-        let _ = unsafe { capture::write(return_length, pkt.len() as u32, mode) };
-    }
+    let _ = return_length.write_opt(pkt.len() as u32);
     if more {
         STATUS_MORE_ENTRIES
     } else {
@@ -1305,23 +1227,19 @@ unsafe fn handle_receive_notification(
 
 /// Handle `NtTraceControl(op = 17)`: send an ETW notification (primarily
 /// `EtwNotificationTypeEnable = 3` from `EnableTraceEx2`).
-///
-/// # Safety
-/// Pointer parameters must satisfy `mode`.
-unsafe fn handle_send_notification(
-    in_buf: *const c_void,
+fn handle_send_notification(
+    in_buf: CallerInBuf,
     in_len: u32,
-    out_buf: *mut c_void,
+    out_buf: CallerOutBuf,
     out_len: u32,
-    return_length: *mut u32,
-    mode: i8,
+    return_length: CallerOut<u32>,
 ) -> NTSTATUS {
+    let mode = in_buf.mode();
     if in_buf.is_null() || (in_len as usize) < NOTIFICATION_HEADER_SIZE {
         return STATUS_INVALID_PARAMETER;
     }
     let cap_in = (in_len as usize).min(16 * 1024);
-    // SAFETY: fault-protected capture of notification block.
-    let in_bytes = match unsafe { capture::capture_bytes(in_buf.cast(), cap_in, mode) } {
+    let in_bytes = match in_buf.capture_bytes(cap_in) {
         Ok(b) => b,
         Err(st) => return st,
     };
@@ -1451,18 +1369,14 @@ unsafe fn handle_send_notification(
         let mut hdr = [0u8; NOTIFICATION_HEADER_SIZE];
         hdr.copy_from_slice(&in_bytes[..NOTIFICATION_HEADER_SIZE]);
         write_u32_le(&mut hdr, 0x14, notify_count);
-        // SAFETY: fault-protected copy to caller output buffer.
-        if let Err(st) = unsafe { capture::copy_to_caller(out_buf.cast(), &hdr, mode) } {
+        if let Err(st) = out_buf.copy_from_slice(&hdr) {
             return st;
         }
         NOTIFICATION_HEADER_SIZE as u32
     } else {
         0u32
     };
-    if !return_length.is_null() {
-        // SAFETY: per the contract.
-        let _ = unsafe { capture::write(return_length, copy_out, mode) };
-    }
+    let _ = return_length.write_opt(copy_out);
     STATUS_SUCCESS
 }
 
@@ -1679,110 +1593,78 @@ pub fn on_process_exit(pid: u64) {
 
 /// `NtTraceControl`: user-mode ETW session management, real-time consumer
 /// connection, and provider registration/notification control.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtTraceControl(
+pub fn trace_control(
     operation: u32,
-    in_buf: *const c_void,
+    in_buf: CallerInBuf,
     in_len: u32,
-    out_buf: *mut c_void,
+    out_buf: CallerOutBuf,
     out_len: u32,
-    return_length: *mut u32,
+    return_length: CallerOut<u32>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = in_buf.mode();
     match operation {
         ETW_START_LOGGER | ETW_STOP_LOGGER | ETW_QUERY_LOGGER | ETW_UPDATE_LOGGER
         | ETW_FLUSH_LOGGER => {
-            // SAFETY: per the contract.
-            return unsafe {
-                handle_logger_control(
-                    operation,
-                    in_buf,
-                    in_len,
-                    out_buf,
-                    out_len,
-                    return_length,
-                    mode,
-                )
-            };
+            return handle_logger_control(
+                operation,
+                in_buf,
+                in_len,
+                out_buf,
+                out_len,
+                return_length,
+            );
         }
         ETW_REALTIME_CONNECT => {
-            // SAFETY: per the contract.
-            return unsafe {
-                handle_realtime_connect(in_buf, in_len, out_buf, out_len, return_length, mode)
-            };
+            return handle_realtime_connect(in_buf, in_len, out_buf, out_len, return_length);
         }
         ETW_REALTIME_DISCONNECT_BY_HANDLE => {
-            // SAFETY: per the contract.
-            return unsafe { handle_realtime_disconnect(in_buf, in_len, return_length, mode) };
+            return handle_realtime_disconnect(in_buf, in_len, return_length);
         }
         ETW_REGISTER_UM_GUID => {
-            // SAFETY: per the contract.
-            return unsafe {
-                handle_register_um_guid(in_buf, in_len, out_buf, out_len, return_length, mode)
-            };
+            return handle_register_um_guid(in_buf, in_len, out_buf, out_len, return_length);
         }
         ETW_RECEIVE_NOTIFICATION => {
-            // SAFETY: per the contract.
-            return unsafe { handle_receive_notification(out_buf, out_len, return_length, mode) };
+            return handle_receive_notification(out_buf, out_len, return_length);
         }
         ETW_SEND_NOTIFICATION => {
             if !caller_can_control_etw(mode) {
                 return STATUS_ACCESS_DENIED;
             }
-            // SAFETY: per the contract.
-            return unsafe {
-                handle_send_notification(in_buf, in_len, out_buf, out_len, return_length, mode)
-            };
+            return handle_send_notification(in_buf, in_len, out_buf, out_len, return_length);
         }
         ETW_REGISTER_PROC_EVENT => {
-            // SAFETY: per the contract.
-            return unsafe { handle_register_proc_event(in_buf, in_len, return_length, mode) };
+            return handle_register_proc_event(in_buf, in_len, return_length);
         }
         ETW_GET_MAX_LOGGERS => {
             if out_buf.is_null() || out_len < 4 {
-                if !return_length.is_null() {
-                    // SAFETY: per the contract.
-                    let _ = unsafe { capture::write(return_length, 4u32, mode) };
-                }
+                let _ = return_length.write_opt(4u32);
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            // SAFETY: per the contract.
-            let write_res =
-                unsafe { capture::write(out_buf.cast::<u32>(), MAX_SESSIONS as u32, mode) };
-            if let Err(st) = write_res {
+            if let Err(st) = out_buf.write::<u32>(MAX_SESSIONS as u32) {
                 return st;
             }
-            if !return_length.is_null() {
-                // SAFETY: per the contract.
-                let _ = unsafe { capture::write(return_length, 4u32, mode) };
-            }
+            let _ = return_length.write_opt(4u32);
             return STATUS_SUCCESS;
         }
         _ => {}
     }
-    if !return_length.is_null() {
-        // SAFETY: per the contract.
-        let _ = unsafe { capture::write(return_length, 0u32, mode) };
-    }
+    let _ = return_length.write_opt(0u32);
     STATUS_SUCCESS
 }
 
 /// `NtTraceEvent`: emit a user-mode ETW event and deliver it to any real-time
 /// consumer attached to a session that has enabled the provider.
-pub extern "C" fn NtTraceEvent(
+pub fn trace_event(
     trace_handle: *mut c_void,
     flags: u32,
     field_size: u32,
-    fields: *const c_void,
+    fields: CallerInBuf,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = fields.mode();
     if fields.is_null() || field_size == 0 || field_size > 65536 {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: fault-protected capture of event fields.
-    let raw = match unsafe { capture::capture_bytes(fields.cast(), field_size as usize, mode) } {
+    let raw = match fields.capture_bytes(field_size as usize) {
         Ok(b) => b,
         Err(st) => return st,
     };
@@ -1796,8 +1678,7 @@ pub extern "C" fn NtTraceEvent(
             capture::handle_mode(mode),
         )
     {
-        // SAFETY: `obj` is a live `ETW_REG_TYPE`.
-        let reg_id = unsafe { (*obj.as_ptr()).reg_id };
+        let reg_id = obj.reg_id;
         let g = TRACE_STATE.read();
         if let Some(r) = g.regs.iter().find(|r| r.reg_id == reg_id) {
             guid_from_reg = Some(r.guid);
@@ -1816,36 +1697,29 @@ pub extern "C" fn NtTraceEvent(
         let ud_count = read_u32_le(&raw, 0x54) as usize;
         let ud_ptr = read_u64_le(&raw, 0x58) as usize;
         let mut payload = Vec::new();
-        if ud_count > 0 && ud_count <= 128 && ud_ptr != 0 {
-            // SAFETY: fault-protected capture of `EVENT_DATA_DESCRIPTOR` array (16 bytes each).
-            if let Ok(descs) = unsafe {
-                capture::capture_bytes(
-                    core::ptr::with_exposed_provenance(ud_ptr),
-                    ud_count * 16,
-                    mode,
-                )
-            } {
-                for i in 0..ud_count {
-                    let off = i * 16;
-                    let d_ptr = read_u64_le(&descs, off) as usize;
-                    let d_sz = read_u32_le(&descs, off + 8) as usize;
-                    let d_type = descs[off + 12];
-                    if d_type == 0
-                        && d_ptr != 0
-                        && d_sz > 0
-                        && payload.len().saturating_add(d_sz) <= 32768
-                    {
-                        // SAFETY: fault-protected capture of user data chunk.
-                        if let Ok(chunk) = unsafe {
-                            capture::capture_bytes(
-                                core::ptr::with_exposed_provenance(d_ptr),
-                                d_sz,
-                                mode,
-                            )
-                        } {
-                            payload.extend_from_slice(&chunk);
-                        }
-                    }
+        if ud_count > 0
+            && ud_count <= 128
+            && ud_ptr != 0
+            // SAFETY: `UserDataCount` (+0x54) and `UserData` (+0x58) come from
+            // the same caller ETW descriptor block; `UserMode` reads are probed.
+            && let Ok(ud_buf) = unsafe { fields.read_nested_in_buf(0x58, ud_count * 16) }
+            && let Ok(descs) = ud_buf.capture_bytes(ud_count * 16)
+        {
+            for i in 0..ud_count {
+                let off = i * 16;
+                let d_ptr = read_u64_le(&descs, off) as usize;
+                let d_sz = read_u32_le(&descs, off + 8) as usize;
+                let d_type = descs[off + 12];
+                if d_type == 0
+                    && d_ptr != 0
+                    && d_sz > 0
+                    && payload.len().saturating_add(d_sz) <= 32768
+                    // SAFETY: `d_ptr` (`off`) and `d_sz` (`off + 8`) come from
+                    // the same caller `EVENT_DATA_DESCRIPTOR`; `UserMode` reads are probed.
+                    && let Ok(chunk) = unsafe { ud_buf.read_nested_in_buf(off, d_sz) }
+                        .and_then(|b| b.capture_bytes(d_sz))
+                {
+                    payload.extend_from_slice(&chunk);
                 }
             }
         }

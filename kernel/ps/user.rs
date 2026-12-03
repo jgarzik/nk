@@ -17,7 +17,6 @@ use nk_bootinfo::BootInfo;
 use nk_mm::protect::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READWRITE};
 use nk_mm::vad::{ALLOC_GRANULARITY, USER_PROBE_VA};
 use nk_ntabi::io::UNICODE_STRING;
-use nk_ntabi::ke::KAPC_STATE;
 use nk_ntabi::mm::SECTION_IMAGE_INFORMATION;
 use nk_ntabi::process as proc_layout;
 use nk_ntabi::seh::x64::{CONTEXT, CONTEXT_CONTROL, CONTEXT_FULL, CONTEXT_SEGMENTS};
@@ -531,23 +530,21 @@ pub unsafe fn create_process_with_params_as(
     };
 
     // Allocate & populate PEB + RTL_USER_PROCESS_PARAMETERS inside `proc_body`.
-    let mut apc_state = core::mem::MaybeUninit::<KAPC_STATE>::zeroed();
-    // SAFETY: `proc_body` is live; attach, create PEB, detach.
-    let (peb_va, params_va) = unsafe {
-        super::process::KeStackAttachProcess(proc_body, apc_state.as_mut_ptr());
-        let res = create_peb_in_attached(
-            image_base,
-            &image_info,
-            &mapped_sysdll,
-            image_path,
-            image_path,
-            caller_params,
-            session_id,
-            peb_bit_field,
-        );
-        super::process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
-        res
-    }?;
+    let (peb_va, params_va) = super::process::with_attached_process(&proc_ref, || {
+        // SAFETY: attached to `proc_ref`'s live address space.
+        unsafe {
+            create_peb_in_attached(
+                image_base,
+                &image_info,
+                &mapped_sysdll,
+                image_path,
+                image_path,
+                caller_params,
+                session_id,
+                peb_bit_field,
+            )
+        }
+    })?;
 
     // Record `EPROCESS` user fields and `UserProcessState`.
     let cookie = crate::ex::entropy::random_u32() | 1;
@@ -769,169 +766,172 @@ pub unsafe fn create_thread(
     };
 
     // Attach to `process` to allocate user stack + guard + TEB + initial CONTEXT.
-    let mut apc_state = core::mem::MaybeUninit::<KAPC_STATE>::zeroed();
     // SAFETY: `process` is live.
     let setup: Result<(u64, u64, u64), NTSTATUS> = unsafe {
-        super::process::KeStackAttachProcess(process, apc_state.as_mut_ptr());
-        let mut stack_alloc_va: Option<u64> = None;
-        let mut teb_alloc_va: Option<u64> = None;
-        let r = (|| -> Result<(u64, u64, u64), NTSTATUS> {
-            // 1. Reserve full stack region.
-            let mut stack_base_ptr: *mut c_void = core::ptr::null_mut();
-            let mut res_sz = reserve as usize;
-            let st = crate::svc::zw::ZwAllocateVirtualMemory(
-                nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                &raw mut stack_base_ptr,
-                0,
-                &raw mut res_sz,
-                MEM_RESERVE,
-                PAGE_READWRITE,
-            );
-            if st != STATUS_SUCCESS {
-                return Err(st);
-            }
-            let stack_reserve_lo = stack_base_ptr.addr() as u64;
-            stack_alloc_va = Some(stack_reserve_lo);
-            let stack_top = stack_reserve_lo + res_sz as u64;
-            let commit_lo = stack_top - commit;
-            let guard_va = commit_lo - PAGE_SIZE as u64;
-
-            // 2. Commit top `commit` bytes RW.
-            let mut commit_ptr =
-                core::ptr::with_exposed_provenance_mut::<c_void>(commit_lo as usize);
-            let mut commit_sz = commit as usize;
-            let st = crate::svc::zw::ZwAllocateVirtualMemory(
-                nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                &raw mut commit_ptr,
-                0,
-                &raw mut commit_sz,
-                MEM_COMMIT,
-                PAGE_READWRITE,
-            );
-            if st != STATUS_SUCCESS {
-                return Err(st);
-            }
-
-            // 3. Commit 1 guard page directly below `commit_lo`.
-            let mut guard_ptr = core::ptr::with_exposed_provenance_mut::<c_void>(guard_va as usize);
-            let mut guard_sz = PAGE_SIZE;
-            let st = crate::svc::zw::ZwAllocateVirtualMemory(
-                nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                &raw mut guard_ptr,
-                0,
-                &raw mut guard_sz,
-                MEM_COMMIT,
-                PAGE_READWRITE | PAGE_GUARD,
-            );
-            if st != STATUS_SUCCESS {
-                return Err(st);
-            }
-
-            // 4. Allocate 2-page TEB (6200 bytes -> 8 KiB).
-            let teb_va = alloc_in_attached(2 * PAGE_SIZE, PAGE_READWRITE)?;
-            teb_alloc_va = Some(teb_va);
-            let mut teb: TEB = core::mem::zeroed();
-            teb.NtTib.ExceptionList = core::ptr::null_mut();
-            teb.NtTib.StackBase = core::ptr::with_exposed_provenance_mut(stack_top as usize);
-            teb.NtTib.StackLimit = core::ptr::with_exposed_provenance_mut(commit_lo as usize);
-            teb.NtTib.SelfPtr = core::ptr::with_exposed_provenance_mut(teb_va as usize);
-            let cid = CLIENT_ID {
-                UniqueProcess: core::ptr::with_exposed_provenance_mut(pid as usize),
-                UniqueThread: core::ptr::with_exposed_provenance_mut(tid as usize),
-            };
-            teb.ClientId = cid;
-            teb.RealClientId = cid;
-            teb.ProcessEnvironmentBlock = core::ptr::with_exposed_provenance_mut(peb_va as usize);
-            teb.CurrentLocale = 0x0409; // en-US
-            let act_va = teb_va + core::mem::offset_of!(TEB, ActivationStack) as u64;
-            let flc_va = act_va
-                + core::mem::offset_of!(nk_ntabi::user::ACTIVATION_CONTEXT_STACK, FrameListCache)
-                    as u64;
-            teb.ActivationStack.FrameListCache = nk_ntabi::ke::LIST_ENTRY {
-                Flink: core::ptr::with_exposed_provenance_mut(flc_va as usize),
-                Blink: core::ptr::with_exposed_provenance_mut(flc_va as usize),
-            };
-            // `ACTIVATION_CONTEXT_STACK_FLAG_STATIC` (2): embedded inside TEB,
-            // so `RtlFreeActivationContextStack` must not pass it to `RtlFreeHeap`.
-            teb.ActivationStack.Flags = 2;
-            teb.ActivationStack.NextCookieSequenceNumber = 1;
-            teb.ActivationContextStackPointer =
-                core::ptr::with_exposed_provenance_mut(act_va as usize);
-            let static_buf_va = teb_va + core::mem::offset_of!(TEB, StaticUnicodeBuffer) as u64;
-            teb.StaticUnicodeString = UNICODE_STRING {
-                Length: 0,
-                MaximumLength: 522,
-                Buffer: core::ptr::with_exposed_provenance_mut(static_buf_va as usize),
-            };
-            teb.DeallocationStack =
-                core::ptr::with_exposed_provenance_mut(stack_reserve_lo as usize);
-            if initial_thread {
-                teb.SameTebFlags = TEB_SAME_INITIAL_THREAD;
-            }
-            mm::user::copy(
-                core::ptr::with_exposed_provenance_mut(teb_va as usize),
-                (&raw const teb).cast::<u8>(),
-                size_of::<TEB>(),
-            )
-            .map_err(|_| STATUS_ACCESS_VIOLATION)?;
-
-            // 5. Place initial `CONTEXT` on the user stack for `LdrInitializeThunk`
-            //    to resume via `NtContinue(ctx_va, TRUE)` -> `RtlUserThreadStart(start, param)`.
-            let ctx_va = (stack_top - 0x40 - size_of::<CONTEXT>() as u64) & !0xFu64;
-            let target_rsp = stack_top - 0x28; // 16n + 8 at function entry
-            let mut ctx: CONTEXT = core::mem::zeroed();
-            ctx.ContextFlags = CONTEXT_FULL | CONTEXT_CONTROL | CONTEXT_SEGMENTS;
-            ctx.MxCsr = 0x1F80;
-            ctx.SegCs = 0x33;
-            ctx.SegDs = 0x2B;
-            ctx.SegEs = 0x2B;
-            ctx.SegFs = 0;
-            ctx.SegGs = 0x2B;
-            ctx.SegSs = 0x2B;
-            ctx.EFlags = 0x202;
-            ctx.Rip = sysdll.rtl_user_thread_start;
-            ctx.Rsp = target_rsp;
-            ctx.Rcx = start_address;
-            ctx.Rdx = start_param;
-            ctx.FltSave.ControlWord = 0x027F;
-            ctx.FltSave.MxCsr = 0x1F80;
-            ctx.FltSave.MxCsr_Mask = 0xFFFF;
-            mm::user::copy(
-                core::ptr::with_exposed_provenance_mut(ctx_va as usize),
-                (&raw const ctx).cast::<u8>(),
-                size_of::<CONTEXT>(),
-            )
-            .map_err(|_| STATUS_ACCESS_VIOLATION)?;
-
-            // Stack pointer when entering `LdrInitializeThunk(ctx_va, ntdll_base)`:
-            // 32 bytes shadow space + 8-byte fake return address slot below `ctx_va`.
-            let init_rsp = ((ctx_va - 0x30) & !0xFu64) + 8;
-            Ok((teb_va, ctx_va, init_rsp))
-        })();
-        if r.is_err() {
-            if let Some(va) = teb_alloc_va {
-                let mut base = core::ptr::with_exposed_provenance_mut::<c_void>(va as usize);
-                let mut sz = 0usize;
-                let _ = crate::svc::zw::ZwFreeVirtualMemory(
+        super::process::with_attached_process_ptr(process, || {
+            let mut stack_alloc_va: Option<u64> = None;
+            let mut teb_alloc_va: Option<u64> = None;
+            let r = (|| -> Result<(u64, u64, u64), NTSTATUS> {
+                // 1. Reserve full stack region.
+                let mut stack_base_ptr: *mut c_void = core::ptr::null_mut();
+                let mut res_sz = reserve as usize;
+                let st = crate::svc::zw::ZwAllocateVirtualMemory(
                     nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                    &raw mut base,
-                    &raw mut sz,
-                    nk_mm::protect::MEM_RELEASE,
+                    &raw mut stack_base_ptr,
+                    0,
+                    &raw mut res_sz,
+                    MEM_RESERVE,
+                    PAGE_READWRITE,
                 );
-            }
-            if let Some(va) = stack_alloc_va {
-                let mut base = core::ptr::with_exposed_provenance_mut::<c_void>(va as usize);
-                let mut sz = 0usize;
-                let _ = crate::svc::zw::ZwFreeVirtualMemory(
+                if st != STATUS_SUCCESS {
+                    return Err(st);
+                }
+                let stack_reserve_lo = stack_base_ptr.addr() as u64;
+                stack_alloc_va = Some(stack_reserve_lo);
+                let stack_top = stack_reserve_lo + res_sz as u64;
+                let commit_lo = stack_top - commit;
+                let guard_va = commit_lo - PAGE_SIZE as u64;
+
+                // 2. Commit top `commit` bytes RW.
+                let mut commit_ptr =
+                    core::ptr::with_exposed_provenance_mut::<c_void>(commit_lo as usize);
+                let mut commit_sz = commit as usize;
+                let st = crate::svc::zw::ZwAllocateVirtualMemory(
                     nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                    &raw mut base,
-                    &raw mut sz,
-                    nk_mm::protect::MEM_RELEASE,
+                    &raw mut commit_ptr,
+                    0,
+                    &raw mut commit_sz,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
                 );
+                if st != STATUS_SUCCESS {
+                    return Err(st);
+                }
+
+                // 3. Commit 1 guard page directly below `commit_lo`.
+                let mut guard_ptr =
+                    core::ptr::with_exposed_provenance_mut::<c_void>(guard_va as usize);
+                let mut guard_sz = PAGE_SIZE;
+                let st = crate::svc::zw::ZwAllocateVirtualMemory(
+                    nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                    &raw mut guard_ptr,
+                    0,
+                    &raw mut guard_sz,
+                    MEM_COMMIT,
+                    PAGE_READWRITE | PAGE_GUARD,
+                );
+                if st != STATUS_SUCCESS {
+                    return Err(st);
+                }
+
+                // 4. Allocate 2-page TEB (6200 bytes -> 8 KiB).
+                let teb_va = alloc_in_attached(2 * PAGE_SIZE, PAGE_READWRITE)?;
+                teb_alloc_va = Some(teb_va);
+                let mut teb: TEB = core::mem::zeroed();
+                teb.NtTib.ExceptionList = core::ptr::null_mut();
+                teb.NtTib.StackBase = core::ptr::with_exposed_provenance_mut(stack_top as usize);
+                teb.NtTib.StackLimit = core::ptr::with_exposed_provenance_mut(commit_lo as usize);
+                teb.NtTib.SelfPtr = core::ptr::with_exposed_provenance_mut(teb_va as usize);
+                let cid = CLIENT_ID {
+                    UniqueProcess: core::ptr::with_exposed_provenance_mut(pid as usize),
+                    UniqueThread: core::ptr::with_exposed_provenance_mut(tid as usize),
+                };
+                teb.ClientId = cid;
+                teb.RealClientId = cid;
+                teb.ProcessEnvironmentBlock =
+                    core::ptr::with_exposed_provenance_mut(peb_va as usize);
+                teb.CurrentLocale = 0x0409; // en-US
+                let act_va = teb_va + core::mem::offset_of!(TEB, ActivationStack) as u64;
+                let flc_va = act_va
+                    + core::mem::offset_of!(
+                        nk_ntabi::user::ACTIVATION_CONTEXT_STACK,
+                        FrameListCache
+                    ) as u64;
+                teb.ActivationStack.FrameListCache = nk_ntabi::ke::LIST_ENTRY {
+                    Flink: core::ptr::with_exposed_provenance_mut(flc_va as usize),
+                    Blink: core::ptr::with_exposed_provenance_mut(flc_va as usize),
+                };
+                // `ACTIVATION_CONTEXT_STACK_FLAG_STATIC` (2): embedded inside TEB,
+                // so `RtlFreeActivationContextStack` must not pass it to `RtlFreeHeap`.
+                teb.ActivationStack.Flags = 2;
+                teb.ActivationStack.NextCookieSequenceNumber = 1;
+                teb.ActivationContextStackPointer =
+                    core::ptr::with_exposed_provenance_mut(act_va as usize);
+                let static_buf_va = teb_va + core::mem::offset_of!(TEB, StaticUnicodeBuffer) as u64;
+                teb.StaticUnicodeString = UNICODE_STRING {
+                    Length: 0,
+                    MaximumLength: 522,
+                    Buffer: core::ptr::with_exposed_provenance_mut(static_buf_va as usize),
+                };
+                teb.DeallocationStack =
+                    core::ptr::with_exposed_provenance_mut(stack_reserve_lo as usize);
+                if initial_thread {
+                    teb.SameTebFlags = TEB_SAME_INITIAL_THREAD;
+                }
+                mm::user::copy(
+                    core::ptr::with_exposed_provenance_mut(teb_va as usize),
+                    (&raw const teb).cast::<u8>(),
+                    size_of::<TEB>(),
+                )
+                .map_err(|_| STATUS_ACCESS_VIOLATION)?;
+
+                // 5. Place initial `CONTEXT` on the user stack for `LdrInitializeThunk`
+                //    to resume via `NtContinue(ctx_va, TRUE)` -> `RtlUserThreadStart(start, param)`.
+                let ctx_va = (stack_top - 0x40 - size_of::<CONTEXT>() as u64) & !0xFu64;
+                let target_rsp = stack_top - 0x28; // 16n + 8 at function entry
+                let mut ctx: CONTEXT = core::mem::zeroed();
+                ctx.ContextFlags = CONTEXT_FULL | CONTEXT_CONTROL | CONTEXT_SEGMENTS;
+                ctx.MxCsr = 0x1F80;
+                ctx.SegCs = 0x33;
+                ctx.SegDs = 0x2B;
+                ctx.SegEs = 0x2B;
+                ctx.SegFs = 0;
+                ctx.SegGs = 0x2B;
+                ctx.SegSs = 0x2B;
+                ctx.EFlags = 0x202;
+                ctx.Rip = sysdll.rtl_user_thread_start;
+                ctx.Rsp = target_rsp;
+                ctx.Rcx = start_address;
+                ctx.Rdx = start_param;
+                ctx.FltSave.ControlWord = 0x027F;
+                ctx.FltSave.MxCsr = 0x1F80;
+                ctx.FltSave.MxCsr_Mask = 0xFFFF;
+                mm::user::copy(
+                    core::ptr::with_exposed_provenance_mut(ctx_va as usize),
+                    (&raw const ctx).cast::<u8>(),
+                    size_of::<CONTEXT>(),
+                )
+                .map_err(|_| STATUS_ACCESS_VIOLATION)?;
+
+                // Stack pointer when entering `LdrInitializeThunk(ctx_va, ntdll_base)`:
+                // 32 bytes shadow space + 8-byte fake return address slot below `ctx_va`.
+                let init_rsp = ((ctx_va - 0x30) & !0xFu64) + 8;
+                Ok((teb_va, ctx_va, init_rsp))
+            })();
+            if r.is_err() {
+                if let Some(va) = teb_alloc_va {
+                    let mut base = core::ptr::with_exposed_provenance_mut::<c_void>(va as usize);
+                    let mut sz = 0usize;
+                    let _ = crate::svc::zw::ZwFreeVirtualMemory(
+                        nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                        &raw mut base,
+                        &raw mut sz,
+                        nk_mm::protect::MEM_RELEASE,
+                    );
+                }
+                if let Some(va) = stack_alloc_va {
+                    let mut base = core::ptr::with_exposed_provenance_mut::<c_void>(va as usize);
+                    let mut sz = 0usize;
+                    let _ = crate::svc::zw::ZwFreeVirtualMemory(
+                        nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                        &raw mut base,
+                        &raw mut sz,
+                        nk_mm::protect::MEM_RELEASE,
+                    );
+                }
             }
-        }
-        super::process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
-        r
+            r
+        })
     };
 
     let (teb_va, ctx_va, init_rsp) = match setup {
@@ -1292,13 +1292,12 @@ pub unsafe fn update_peb_session_id(proc_ptr: *mut super::process::Process, sess
     if peb_va == 0 {
         return;
     }
-    let mut apc = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::uninit();
     // SAFETY: `proc_ptr` is a live `EPROCESS`.
     unsafe {
-        super::process::KeStackAttachProcess(proc_ptr, apc.as_mut_ptr());
-        let field_va = peb_va + core::mem::offset_of!(PEB, SessionId) as u64;
-        let bytes = session_id.to_le_bytes();
-        let _ = crate::mm::user::copy(field_va as *mut u8, bytes.as_ptr(), bytes.len());
-        super::process::KeUnstackDetachProcess(apc.as_mut_ptr());
+        super::process::with_attached_process_ptr(proc_ptr, || {
+            let field_va = peb_va + core::mem::offset_of!(PEB, SessionId) as u64;
+            let bytes = session_id.to_le_bytes();
+            let _ = crate::mm::user::copy(field_va as *mut u8, bytes.as_ptr(), bytes.len());
+        });
     }
 }

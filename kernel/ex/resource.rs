@@ -67,8 +67,7 @@ struct Waiter {
 
 /// The resource's spin lock, held until dropped.
 struct Locked {
-    resource: *mut ERESOURCE,
-    old_irql: u8,
+    _guard: kspin::KSpinLockGuard,
 }
 
 impl Locked {
@@ -77,15 +76,56 @@ impl Locked {
     /// while the lock is held.
     unsafe fn take(resource: *mut ERESOURCE) -> Self {
         // SAFETY: per the contract.
-        let old_irql = unsafe { kspin::KeAcquireSpinLockRaiseToDpc(&raw mut (*resource).SpinLock) };
-        Self { resource, old_irql }
+        let _guard = unsafe { kspin::KSpinLockGuard::acquire(&raw mut (*resource).SpinLock) };
+        Self { _guard }
     }
 }
 
-impl Drop for Locked {
+/// RAII guard for a scoped [`ERESOURCE`] acquisition (`ExAcquireResource*Lite`
+/// / `ExReleaseResourceLite`).
+#[must_use = "dropping the guard immediately releases the resource"]
+pub struct ResourceGuard {
+    resource: *mut ERESOURCE,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl ResourceGuard {
+    /// Acquire `resource` exclusively (`wait` = block until available).
+    ///
+    /// # Safety
+    /// `resource` points to an initialized `ERESOURCE` that outlives the guard;
+    /// caller is in a critical region or at `APC_LEVEL`.
+    #[inline]
+    pub unsafe fn acquire_exclusive(resource: *mut ERESOURCE, wait: bool) -> Option<Self> {
+        // SAFETY: per the contract.
+        let got = unsafe { ExAcquireResourceExclusiveLite(resource, u8::from(wait)) };
+        (got != 0).then(|| Self {
+            resource,
+            _not_send: core::marker::PhantomData,
+        })
+    }
+
+    /// Acquire `resource` shared (`wait` = block until available).
+    ///
+    /// # Safety
+    /// `resource` points to an initialized `ERESOURCE` that outlives the guard;
+    /// caller is in a critical region or at `APC_LEVEL`.
+    #[inline]
+    pub unsafe fn acquire_shared(resource: *mut ERESOURCE, wait: bool) -> Option<Self> {
+        // SAFETY: per the contract.
+        let got = unsafe { ExAcquireResourceSharedLite(resource, u8::from(wait)) };
+        (got != 0).then(|| Self {
+            resource,
+            _not_send: core::marker::PhantomData,
+        })
+    }
+}
+
+impl Drop for ResourceGuard {
+    #[inline]
     fn drop(&mut self) {
-        // SAFETY: taken in `take`; the resource is still valid.
-        unsafe { kspin::KeReleaseSpinLock(&raw mut (*self.resource).SpinLock, self.old_irql) };
+        // SAFETY: acquired in `acquire_exclusive` / `acquire_shared`.
+        unsafe { ExReleaseResourceLite(self.resource) };
     }
 }
 
@@ -841,7 +881,7 @@ mod embedded_tests {
         if unsafe { ExDeleteResourceLite(res()) } != STATUS_SUCCESS {
             return Err("deleting a resource failed");
         }
-        if pool::usage() != before {
+        if pool::usage_excluding_workers() != before {
             return Err("a deleted resource left memory behind");
         }
         Ok(())
@@ -930,7 +970,7 @@ mod embedded_tests {
     /// more of the same; shared access is recursive and does not become
     /// exclusive. Returns the acquisitions made.
     pub fn recursion_test() -> Result<u32, &'static str> {
-        let before = pool::usage();
+        let before = pool::usage_excluding_workers();
         if fresh() != STATUS_SUCCESS || held() != (false, 0, 0) || waiters() != (0, 0) {
             return Err("a new resource is not free");
         }
@@ -1012,7 +1052,7 @@ mod embedded_tests {
     /// A thread waits for shared access behind an exclusive owner, is
     /// counted, and owns the resource when the owner lets go.
     pub fn hand_over_test() -> Result<(), &'static str> {
-        let pool_before = pool::usage();
+        let pool_before = pool::usage_excluding_workers();
         fresh();
         let before = thread::count();
         KeEnterCriticalRegion();
@@ -1060,7 +1100,7 @@ mod embedded_tests {
     /// to starve the waiter; and the waiter owns the resource when the
     /// owner has let go as often as it acquired.
     pub fn starve_test() -> Result<(), &'static str> {
-        let pool_before = pool::usage();
+        let pool_before = pool::usage_excluding_workers();
         fresh();
         let before = thread::count();
         KeEnterCriticalRegion();
@@ -1137,7 +1177,7 @@ mod embedded_tests {
     /// for: the table grows, every owner is still an owner afterwards, and
     /// deleting the resource frees the table. Returns the table's entries.
     pub fn table_test() -> Result<u32, &'static str> {
-        let pool_before = pool::usage();
+        let pool_before = pool::usage_excluding_workers();
         fresh();
         let before = thread::count();
         for _ in 0..SHARERS {
@@ -1248,7 +1288,7 @@ mod embedded_tests {
     /// inside, readers see no write, nobody is left asleep, and nobody is
     /// left an owner. Returns the writes.
     pub fn contention_test() -> Result<u64, &'static str> {
-        let pool_before = pool::usage();
+        let pool_before = pool::usage_excluding_workers();
         fresh();
         for counter in [&WRITERS, &READERS, &CLASHES] {
             counter.store(0, Ordering::Release);

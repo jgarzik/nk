@@ -1457,8 +1457,7 @@ unsafe fn complete_request(irp: *mut IRP) {
             let port = (*comp_ctx).Port;
             let key = (*comp_ctx).Key;
             if !port.is_null() {
-                let _ = super::completion::post(
-                    port.cast(),
+                let _ = (*port.cast::<super::completion::IoCompletion>()).post(
                     key.addr(),
                     apc_context,
                     result.Status,

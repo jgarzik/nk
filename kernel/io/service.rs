@@ -366,19 +366,15 @@ pub fn stop(name: &str) -> Result<(), &'static str> {
 }
 
 /// Extract `<name>` from `\Registry\Machine\System\CurrentControlSet\Services\<name>`.
-///
-/// # Safety
-/// `driver_service_name` satisfies `mode`.
-unsafe fn parse_service_key(
+fn parse_service_key(
     routine: &str,
-    driver_service_name: *const nk_ntabi::io::UNICODE_STRING,
-    mode: i8,
+    driver_service_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
 ) -> Result<String, NTSTATUS> {
     if driver_service_name.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let path = unsafe { crate::svc::capture::capture_unicode_string(driver_service_name, mode) }?;
+    let mode = driver_service_name.mode();
+    let path = driver_service_name.capture_unicode_string()?;
     let (root, rest) = crate::ob::lookup(None, &path)?;
     // SAFETY: the look-up's reference; the type is read before it is
     // given up.
@@ -445,19 +441,14 @@ fn require_load_driver_privilege(mode: i8) -> Result<(), NTSTATUS> {
 /// what the namespace or the registry says of it, as Windows' routine
 /// fails with the status of opening the key. A kernel-mode caller
 /// needs no privilege; a user-mode caller must hold `SeLoadDriverPrivilege`.
-///
-/// # Safety
-/// `driver_service_name` is null or points to a counted string matching `PreviousMode`.
-#[allow(non_snake_case)]
-pub unsafe extern "C" fn NtLoadDriver(
-    driver_service_name: *const nk_ntabi::io::UNICODE_STRING,
+pub fn load_driver(
+    driver_service_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+    let mode = driver_service_name.mode();
     if let Err(status) = require_load_driver_privilege(mode) {
         return status;
     }
-    // SAFETY: per the contract.
-    let name = match unsafe { parse_service_key("ZwLoadDriver", driver_service_name, mode) } {
+    let name = match parse_service_key("ZwLoadDriver", driver_service_name) {
         Ok(name) => name,
         Err(status) => return status,
     };
@@ -473,19 +464,14 @@ pub unsafe extern "C" fn NtLoadDriver(
 /// [`ZwUnloadDriver`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwunloaddriver):
 /// unload the driver whose service key `driver_service_name` names.
 /// A user-mode caller must hold `SeLoadDriverPrivilege`.
-///
-/// # Safety
-/// `driver_service_name` is null or points to a counted string matching `PreviousMode`.
-#[allow(non_snake_case)]
-pub unsafe extern "C" fn NtUnloadDriver(
-    driver_service_name: *const nk_ntabi::io::UNICODE_STRING,
+pub fn unload_driver(
+    driver_service_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+    let mode = driver_service_name.mode();
     if let Err(status) = require_load_driver_privilege(mode) {
         return status;
     }
-    // SAFETY: per the contract.
-    let name = match unsafe { parse_service_key("ZwUnloadDriver", driver_service_name, mode) } {
+    let name = match parse_service_key("ZwUnloadDriver", driver_service_name) {
         Ok(name) => name,
         Err(status) => return status,
     };

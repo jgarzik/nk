@@ -1703,16 +1703,9 @@ pub unsafe fn try_fast_device_control(
             // SAFETY: `comp_ctx` is a live `IO_COMPLETION_CONTEXT`.
             let (port, key) = unsafe { ((*comp_ctx).Port, (*comp_ctx).Key) };
             if !port.is_null() {
-                // SAFETY: `port` is a live `IO_COMPLETION_TYPE` object.
-                unsafe {
-                    completion::post(
-                        port.cast(),
-                        key.addr(),
-                        apc_context,
-                        iosb.Status,
-                        iosb.Information,
-                    );
-                }
+                // SAFETY: `port` is a live `IO_COMPLETION_TYPE` object (`IoCompletion: SafeBody`).
+                let iocp = unsafe { &*port.cast::<completion::IoCompletion>() };
+                let _ = iocp.post(key.addr(), apc_context, iosb.Status, iosb.Information);
             }
         }
     }

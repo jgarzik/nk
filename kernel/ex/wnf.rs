@@ -15,6 +15,7 @@ use crate::ex::pushlock::PushLock;
 use crate::ke::wait;
 use crate::mm::pool;
 use crate::ob::object::ObRef;
+use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerInOut, CallerOut, CallerOutBuf};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -389,57 +390,45 @@ fn is_listed(state_name: u64) -> bool {
 /// the data and change stamp of a state. Listed well-known/permanent states
 /// answer with change stamp 0 and 0 bytes until updated; unlisted states answer
 /// `STATUS_OBJECT_NAME_NOT_FOUND` without touching output buffers.
-///
-/// # Safety
-/// `state_name` points to a state name; optional out pointers are writable.
-pub unsafe extern "C" fn NtQueryWnfStateData(
-    state_name: *const u64,
-    _type_id: *const c_void,
-    _explicit_scope: *const c_void,
-    change_stamp: *mut u32,
-    buffer: *mut c_void,
-    buffer_size: *mut u32,
+pub fn query_wnf_state_data(
+    state_name: CallerIn<u64>,
+    _type_id: CallerInBuf,
+    _explicit_scope: CallerInBuf,
+    change_stamp: CallerOut<u32>,
+    buffer: CallerOutBuf,
+    buffer_size: CallerInOut<u32>,
 ) -> NTSTATUS {
     if state_name.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let name = match unsafe { crate::svc::capture::read(state_name, mode) } {
+    let mode = state_name.mode();
+    let name = match state_name.read() {
         Ok(v) => v,
         Err(status) => return status,
     };
-    let is_kernel = !crate::svc::capture::is_user(mode);
+    let is_kernel = !capture::is_user(mode);
     match find_dyn(name, caller_pid(), is_kernel) {
         Err(st) => return st,
         Ok(Some((stamp, data))) => {
-            // SAFETY: optional output pointers are writable per the contract.
-            unsafe {
-                if !change_stamp.is_null()
-                    && let Err(status) = crate::svc::capture::write(change_stamp, stamp, mode)
-                {
+            if let Err(status) = change_stamp.write_opt(stamp) {
+                return status;
+            }
+            if !buffer_size.is_null() {
+                let cap = match buffer_size.read() {
+                    Ok(v) => v as usize,
+                    Err(status) => return status,
+                };
+                if let Err(status) = buffer_size.write(data.len() as u32) {
                     return status;
                 }
-                if !buffer_size.is_null() {
-                    let cap = match crate::svc::capture::read(buffer_size, mode) {
-                        Ok(v) => v as usize,
-                        Err(status) => return status,
-                    };
-                    if let Err(status) =
-                        crate::svc::capture::write(buffer_size, data.len() as u32, mode)
-                    {
-                        return status;
-                    }
-                    if cap < data.len() {
-                        return STATUS_BUFFER_TOO_SMALL;
-                    }
-                    if !data.is_empty()
-                        && !buffer.is_null()
-                        && let Err(status) =
-                            crate::svc::capture::copy_to_caller(buffer.cast(), &data, mode)
-                    {
-                        return status;
-                    }
+                if cap < data.len() {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+                if !data.is_empty()
+                    && !buffer.is_null()
+                    && let Err(status) = buffer.copy_from_slice(&data)
+                {
+                    return status;
                 }
             }
             return STATUS_SUCCESS;
@@ -454,18 +443,13 @@ pub unsafe extern "C" fn NtQueryWnfStateData(
         }
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
-    // SAFETY: optional output pointers are writable per the contract.
-    unsafe {
-        if !change_stamp.is_null()
-            && let Err(status) = crate::svc::capture::write(change_stamp, 0, mode)
-        {
-            return status;
-        }
-        if !buffer_size.is_null()
-            && let Err(status) = crate::svc::capture::write(buffer_size, 0, mode)
-        {
-            return status;
-        }
+    if let Err(status) = change_stamp.write_opt(0) {
+        return status;
+    }
+    if !buffer_size.is_null()
+        && let Err(status) = buffer_size.write(0)
+    {
+        return status;
     }
     STATUS_SUCCESS
 }
@@ -571,15 +555,11 @@ pub unsafe extern "C" fn ExQueryWnfStateData(
 
 /// `ZwQueryWnfStateNameInformation` (undocumented): query metadata about a
 /// WNF state name (existence, subscribers present, quiescence).
-///
-/// # Safety
-/// `state_name` points to a state name; `info_buffer` is writable for
-/// `info_buffer_size` bytes.
-pub unsafe extern "C" fn NtQueryWnfStateNameInformation(
-    state_name: *const u64,
+pub fn query_wnf_state_name_information(
+    state_name: CallerIn<u64>,
     name_info_class: u32,
-    _explicit_scope: *const c_void,
-    info_buffer: *mut c_void,
+    _explicit_scope: CallerInBuf,
+    info_buffer: CallerOutBuf,
     info_buffer_size: u32,
 ) -> NTSTATUS {
     if state_name.is_null() || info_buffer.is_null() {
@@ -588,13 +568,12 @@ pub unsafe extern "C" fn NtQueryWnfStateNameInformation(
     if info_buffer_size < 4 {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    let mode = crate::svc::capture::mode();
-    // SAFETY: checked non-null; fault-protected for `UserMode`.
-    let name = match unsafe { crate::svc::capture::read(state_name, mode) } {
+    let mode = state_name.mode();
+    let name = match state_name.read() {
         Ok(v) => v,
         Err(status) => return status,
     };
-    let is_kernel = !crate::svc::capture::is_user(mode);
+    let is_kernel = !capture::is_user(mode);
     let dyn_exists = matches!(find_dyn(name, caller_pid(), is_kernel), Ok(Some(_)));
     let exists = is_listed(name) || dyn_exists;
     let has_subs = WNF_TABLE.read().subs.iter().any(|s| s.state_name == name);
@@ -604,8 +583,7 @@ pub unsafe extern "C" fn NtQueryWnfStateNameInformation(
         2 => 1u32,                // WnfInfoIsQuiescent
         _ => return STATUS_INVALID_PARAMETER,
     };
-    // SAFETY: checked non-null and >= 4 bytes; fault-protected for `UserMode`.
-    match unsafe { crate::svc::capture::write(info_buffer.cast::<u32>(), answer, mode) } {
+    match info_buffer.write::<u32>(answer) {
         Ok(()) => STATUS_SUCCESS,
         Err(status) => status,
     }
@@ -614,20 +592,16 @@ pub unsafe extern "C" fn NtQueryWnfStateNameInformation(
 /// `NtCreateWnfStateName` (7 args / 3 stack): allocate a temporary/volatile
 /// WNF state name in NK's in-memory WNF table, bounded by creator scope,
 /// maximum payload size, and aggregate state quota.
-///
-/// # Safety
-/// `state_name` must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtCreateWnfStateName(
-    state_name: *mut u64,
+pub fn create_wnf_state_name(
+    state_name: CallerOut<u64>,
     name_lifetime: u32,
     data_scope: u32,
     _persist_data: u8,
-    type_id: *const c_void,
+    type_id: CallerInBuf,
     maximum_state_size: u32,
-    _security_descriptor: *const c_void,
+    _security_descriptor: crate::svc::capture::CallerSelfDelimited,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
     if state_name.is_null() || name_lifetime > WNF_LIFETIME_TEMPORARY || data_scope > 6 {
         return STATUS_INVALID_PARAMETER;
     }
@@ -641,8 +615,7 @@ pub unsafe extern "C" fn NtCreateWnfStateName(
     let tid = if type_id.is_null() {
         [0u8; 16]
     } else {
-        // SAFETY: per the contract.
-        match unsafe { crate::svc::capture::read(type_id.cast::<[u8; 16]>(), mode) } {
+        match type_id.read::<[u8; 16]>() {
             Ok(v) => v,
             Err(st) => return st,
         }
@@ -671,8 +644,7 @@ pub unsafe extern "C" fn NtCreateWnfStateName(
             key: None,
         });
     }
-    // SAFETY: per the contract.
-    match unsafe { crate::svc::capture::write(state_name, encoded, mode) } {
+    match state_name.write(encoded) {
         Ok(()) => STATUS_SUCCESS,
         Err(st) => {
             let mut g = WNF_TABLE.lock();
@@ -685,21 +657,17 @@ pub unsafe extern "C" fn NtCreateWnfStateName(
 
 /// `NtDeleteWnfStateName`: remove a dynamically created WNF state name owned by
 /// the calling process (or kernel mode) and notify subscribers of destruction.
-///
-/// # Safety
-/// `state_name` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtDeleteWnfStateName(state_name: *const u64) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+pub fn delete_wnf_state_name(state_name: CallerIn<u64>) -> NTSTATUS {
+    let mode = state_name.mode();
     if state_name.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let name = match unsafe { crate::svc::capture::read(state_name, mode) } {
+    let name = match state_name.read() {
         Ok(v) => v,
         Err(st) => return st,
     };
     let pid = caller_pid();
-    let privileged = caller_is_privileged(!crate::svc::capture::is_user(mode));
+    let privileged = caller_is_privileged(!capture::is_user(mode));
     let wakes = {
         let mut g = WNF_TABLE.lock();
         let Some(pos) = g.states.iter().position(|s| s.name == name) else {
@@ -734,36 +702,31 @@ pub unsafe extern "C" fn NtDeleteWnfStateName(state_name: *const u64) -> NTSTATU
 /// `NtUpdateWnfStateData`: update an existing dynamically created WNF state
 /// (or materialize a registry-listed state), and wake any subscribed user-mode
 /// processes via their WNF notification events.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtUpdateWnfStateData(
-    state_name: *const u64,
-    buffer: *const c_void,
+pub fn update_wnf_state_data(
+    state_name: CallerIn<u64>,
+    buffer: CallerInBuf,
     length: u32,
-    type_id: *const c_void,
-    _explicit_scope: *const c_void,
+    type_id: CallerInBuf,
+    _explicit_scope: CallerInBuf,
     matching_change_stamp: u32,
     check_stamp: u32,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+    let mode = state_name.mode();
     if state_name.is_null()
         || (length as usize) > MAX_WNF_DATA_SIZE
         || (length > 0 && buffer.is_null())
     {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let name = match unsafe { crate::svc::capture::read(state_name, mode) } {
+    let name = match state_name.read() {
         Ok(v) => v,
         Err(st) => return st,
     };
     let payload = if length == 0 {
         Vec::new()
     } else {
-        // SAFETY: per the contract.
-        match unsafe { crate::svc::capture::capture_bytes(buffer.cast(), length as usize, mode) } {
+        match buffer.capture_bytes(length as usize) {
             Ok(b) => b,
             Err(st) => return st,
         }
@@ -771,8 +734,7 @@ pub unsafe extern "C" fn NtUpdateWnfStateData(
     let tid = if type_id.is_null() {
         None
     } else {
-        // SAFETY: per the contract.
-        match unsafe { crate::svc::capture::read(type_id.cast::<[u8; 16]>(), mode) } {
+        match type_id.read::<[u8; 16]>() {
             Ok(v) => Some(v),
             Err(st) => return st,
         }
@@ -849,24 +811,17 @@ pub unsafe extern "C" fn NtUpdateWnfStateData(
 /// `NtDeleteWnfStateData`: clear the data stored for a dynamic WNF state (or
 /// succeed quietly for a registry-listed quiescent state). Uncreated names
 /// return `STATUS_OBJECT_NAME_NOT_FOUND`.
-///
-/// # Safety
-/// `state_name` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtDeleteWnfStateData(
-    state_name: *const u64,
-    _explicit_scope: *const c_void,
-) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+pub fn delete_wnf_state_data(state_name: CallerIn<u64>, _explicit_scope: CallerInBuf) -> NTSTATUS {
+    let mode = state_name.mode();
     if state_name.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let name = match unsafe { crate::svc::capture::read(state_name, mode) } {
+    let name = match state_name.read() {
         Ok(v) => v,
         Err(st) => return st,
     };
     let pid = caller_pid();
-    let privileged = caller_is_privileged(!crate::svc::capture::is_user(mode));
+    let privileged = caller_is_privileged(!capture::is_user(mode));
     // Probe the registry outside `WNF_TABLE` so `HIVE` is never acquired while
     // holding `WNF_TABLE`.
     let listed_sd = read_listed_sd(name);
@@ -912,26 +867,22 @@ pub unsafe extern "C" fn NtDeleteWnfStateData(
 /// name. If the state already has a newer change stamp than `change_stamp`,
 /// immediately queues a delivery and signals the process's WNF notification
 /// event.
-///
-/// # Safety
-/// `state_name` and `subscription_id` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtSubscribeWnfStateChange(
-    state_name: *const u64,
+pub fn subscribe_wnf_state_change(
+    state_name: CallerIn<u64>,
     change_stamp: u32,
     event_mask: u32,
-    subscription_id: *mut u64,
+    subscription_id: CallerOut<u64>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+    let mode = state_name.mode();
     if state_name.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let name = match unsafe { crate::svc::capture::read(state_name, mode) } {
+    let name = match state_name.read() {
         Ok(v) => v,
         Err(st) => return st,
     };
     let pid = caller_pid();
-    let is_kernel = !crate::svc::capture::is_user(mode);
+    let is_kernel = !capture::is_user(mode);
     let sub_id = NEXT_WNF_SEQ.fetch_add(1, Ordering::Relaxed);
     let wake = {
         let mut g = WNF_TABLE.lock();
@@ -969,12 +920,8 @@ pub unsafe extern "C" fn NtSubscribeWnfStateChange(
                 None
             };
             drop(g);
-            if !subscription_id.is_null() {
-                // SAFETY: per the contract.
-                let res = unsafe { crate::svc::capture::write(subscription_id, existing_id, mode) };
-                if let Err(st) = res {
-                    return st;
-                }
+            if let Err(st) = subscription_id.write_opt(existing_id) {
+                return st;
             }
             if let Some(ev) = wake {
                 signal_events(alloc::vec![ev]);
@@ -998,15 +945,12 @@ pub unsafe extern "C" fn NtSubscribeWnfStateChange(
             None
         }
     };
-    if !subscription_id.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write(subscription_id, sub_id, mode) } {
-            let mut g = WNF_TABLE.lock();
-            g.subs
-                .retain(|s| !(s.pid == pid && s.subscription_id == sub_id));
-            g.shrink_if_empty();
-            return st;
-        }
+    if let Err(st) = subscription_id.write_opt(sub_id) {
+        let mut g = WNF_TABLE.lock();
+        g.subs
+            .retain(|s| !(s.pid == pid && s.subscription_id == sub_id));
+        g.shrink_if_empty();
+        return st;
     }
     if let Some(ev) = wake {
         signal_events(alloc::vec![ev]);
@@ -1016,16 +960,11 @@ pub unsafe extern "C" fn NtSubscribeWnfStateChange(
 
 /// `NtUnsubscribeWnfStateChange`: cancel a user-mode WNF subscription for the
 /// calling process.
-///
-/// # Safety
-/// `state_name` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtUnsubscribeWnfStateChange(state_name: *const u64) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+pub fn unsubscribe_wnf_state_change(state_name: CallerIn<u64>) -> NTSTATUS {
     if state_name.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let name = match unsafe { crate::svc::capture::read(state_name, mode) } {
+    let name = match state_name.read() {
         Ok(v) => v,
         Err(st) => return st,
     };
@@ -1039,19 +978,15 @@ pub unsafe extern "C" fn NtUnsubscribeWnfStateChange(state_name: *const u64) -> 
 /// `NtGetCompleteWnfStateSubscription`: acknowledge a prior delivery (if any)
 /// and dequeue the next pending user-mode WNF notification into
 /// `new_delivery_descriptor`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtGetCompleteWnfStateSubscription(
-    _old_descriptor_state_name: *const u64,
-    _old_subscription_id: *const u64,
+pub fn get_complete_wnf_state_subscription(
+    _old_descriptor_state_name: CallerIn<u64>,
+    _old_subscription_id: CallerIn<u64>,
     _old_descriptor_event_mask: u32,
     _old_descriptor_status: u32,
-    new_delivery_descriptor: *mut c_void,
+    new_delivery_descriptor: CallerOutBuf,
     descriptor_size: u32,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
     if new_delivery_descriptor.is_null() {
         return STATUS_NO_MORE_ENTRIES;
     }
@@ -1122,32 +1057,20 @@ pub unsafe extern "C" fn NtGetCompleteWnfStateSubscription(
             0
         },
     };
-    // SAFETY: per the contract; `descriptor_size >= size_of::<WnfDeliveryDescriptor>()`.
-    if let Err(st) = unsafe {
-        crate::svc::capture::write(
-            new_delivery_descriptor.cast::<WnfDeliveryDescriptor>(),
-            desc,
-            mode,
-        )
-    } {
+    if let Err(st) = new_delivery_descriptor.write(desc) {
         restore_pending();
         return st;
     }
     if !fits {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    if !data.is_empty() {
-        // SAFETY: `descriptor_size >= 48 + data.len()`.
-        let data_dst = unsafe {
-            new_delivery_descriptor
-                .cast::<u8>()
-                .add(size_of::<WnfDeliveryDescriptor>())
-        };
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::copy_to_caller(data_dst, &data, mode) } {
-            restore_pending();
-            return st;
-        }
+    if !data.is_empty()
+        && let Err(st) = new_delivery_descriptor
+            .offset(size_of::<WnfDeliveryDescriptor>())
+            .and_then(|dst| dst.copy_from_slice(&data))
+    {
+        restore_pending();
+        return st;
     }
     STATUS_SUCCESS
 }

@@ -115,22 +115,14 @@ fn call<R>(service: impl FnOnce() -> R) -> R {
     let sys = crate::ps::process::system();
     let need_attach =
         pinned && !sys.is_null() && crate::ps::process::PsGetCurrentProcess() != sys.cast();
-    let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
-    if need_attach {
+    let result = if need_attach {
         // SAFETY: `sys` (`PsInitialSystemProcess`) is live forever; attaching
         // ensures `KTHREAD.ApcState.Process` has `SYSTEM_CR3`/`LOW_ROOT` across
         // any timer/IRQ preemption while executing UEFI runtime firmware.
-        unsafe {
-            crate::ps::process::KeStackAttachProcess(sys.cast(), apc_state.as_mut_ptr());
-        }
-    }
-    let result = firmware_call(service);
-    if need_attach {
-        // SAFETY: balances `KeStackAttachProcess` above.
-        unsafe {
-            crate::ps::process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
-        }
-    }
+        unsafe { crate::ps::process::with_attached_process_ptr(sys, || firmware_call(service)) }
+    } else {
+        firmware_call(service)
+    };
     if pinned {
         // SAFETY: balances `KeSetSystemGroupAffinityThread` above.
         unsafe {
@@ -288,17 +280,14 @@ pub unsafe extern "C" fn NtGetEnvironmentVariableEx(
 /// `NtQuerySystemEnvironmentValueEx`: query a UEFI runtime firmware variable
 /// (`wininit.exe`, `lsass.exe`, `svchost.exe`). Requires
 /// `SeSystemEnvironmentPrivilege` for user-mode callers.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQuerySystemEnvironmentValueEx(
-    variable_name: *const nk_ntabi::io::UNICODE_STRING,
-    vendor_guid: *const Guid,
-    value: *mut c_void,
-    value_length: *mut u32,
-    attributes: *mut u32,
+pub fn query_system_environment_value_ex(
+    variable_name: capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
+    vendor_guid: capture::CallerIn<Guid>,
+    value: capture::CallerOutBuf,
+    value_length: capture::CallerInOut<u32>,
+    attributes: capture::CallerOut<u32>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = variable_name.mode();
     if capture::is_user(mode)
         && crate::se::access::SeSinglePrivilegeCheck(
             nk_ntabi::se::LUID {
@@ -316,21 +305,18 @@ pub unsafe extern "C" fn NtQuerySystemEnvironmentValueEx(
     if !has_firmware() {
         return STATUS_NOT_IMPLEMENTED;
     }
-    // SAFETY: per the contract.
-    let name_units = match unsafe { capture::capture_unicode_string(variable_name, mode) } {
+    let name_units = match variable_name.capture_unicode_string() {
         Ok(u) if !u.is_empty() && u.len() < NAME_UNITS => u,
         Ok(_) => return STATUS_INVALID_PARAMETER,
         Err(st) => return st,
     };
     let mut name = [0u16; NAME_UNITS];
     name[..name_units.len()].copy_from_slice(&name_units);
-    // SAFETY: per the contract.
-    let guid = match unsafe { capture::read(vendor_guid, mode) } {
+    let guid = match vendor_guid.read() {
         Ok(g) => g,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let req_len = match unsafe { capture::read(value_length, mode) } {
+    let req_len = match value_length.read() {
         Ok(l) => l as usize,
         Err(st) => return st,
     };
@@ -352,22 +338,17 @@ pub unsafe extern "C" fn NtQuerySystemEnvironmentValueEx(
         return STATUS_NOT_IMPLEMENTED;
     }
     let nt = rules::nt_status(efi_status);
-    // SAFETY: per the contract.
-    if let Err(st) = unsafe { capture::write(value_length, size as u32, mode) } {
+    if let Err(st) = value_length.write(size as u32) {
         return st;
     }
-    if !attributes.is_null()
-        && let Some(a) = found_attrs
+    if let Some(a) = found_attrs
+        && let Err(st) = attributes.write_opt(a)
     {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { capture::write(attributes, a, mode) } {
-            return st;
-        }
+        return st;
     }
     if efi_status == 0 && size != 0 && !value.is_null() {
         let to_copy = size.min(req_len);
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { capture::copy_to_caller(value.cast(), &kbuf[..to_copy], mode) } {
+        if let Err(st) = value.copy_from_slice(&kbuf[..to_copy]) {
             return st;
         }
     }
