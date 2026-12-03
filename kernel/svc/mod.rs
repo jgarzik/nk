@@ -624,246 +624,246 @@ register_services! {
     );
 
     // I/O (`kernel/io`)
-    unsafe Partial, NtCreateFile => crate::io::zwfile::NtCreateFile, ZwCreateFile(
-        file_handle: *mut Handle,
+    typed Partial, NtCreateFile => crate::io::zwfile::create_file, ZwCreateFile(
+        file_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        allocation_size: *const i64,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        allocation_size: *const i64 => CallerIn<i64>,
         file_attributes: u32,
         share_access: u32,
         create_disposition: u32,
         create_options: u32,
-        ea_buffer: *const c_void,
+        ea_buffer: *const c_void => CallerInBuf,
         ea_length: u32,
     );
-    unsafe Partial, NtOpenFile => crate::io::zwfile::NtOpenFile, ZwOpenFile(
-        file_handle: *mut Handle,
+    typed Partial, NtOpenFile => crate::io::zwfile::open_file, ZwOpenFile(
+        file_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        io_status_block: *mut IO_STATUS_BLOCK,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
         share_access: u32,
         open_options: u32,
     );
-    unsafe Partial, NtQueryAttributesFile => crate::io::zwfile::NtQueryAttributesFile, ZwQueryAttributesFile(
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        file_information: *mut u8,
+    typed Partial, NtQueryAttributesFile => crate::io::zwfile::query_attributes_file, ZwQueryAttributesFile(
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        file_information: *mut u8 => CallerOutBuf,
     );
-    unsafe Partial, NtReadFile => crate::io::zwfile::NtReadFile, ZwReadFile(
+    typed Partial, NtReadFile => crate::io::zwfile::read_file, ZwReadFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void,
         apc_context: *mut c_void,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        buffer: *mut u8,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        buffer: *mut u8 => CallerOutBuf,
         length: u32,
-        byte_offset: *const i64,
-        key: *const u32,
+        byte_offset: *const i64 => CallerIn<i64>,
+        key: *const u32 => CallerIn<u32>,
     );
-    unsafe Partial, NtWriteFile => crate::io::zwfile::NtWriteFile, ZwWriteFile(
+    typed Partial, NtWriteFile => crate::io::zwfile::write_file, ZwWriteFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void,
         apc_context: *mut c_void,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        buffer: *const u8,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        buffer: *const u8 => CallerInBuf,
         length: u32,
-        byte_offset: *const i64,
-        key: *const u32,
+        byte_offset: *const i64 => CallerIn<i64>,
+        key: *const u32 => CallerIn<u32>,
     );
-    unsafe Implemented, NtQueryVolumeInformationFile => crate::io::zwfile::NtQueryVolumeInformationFile, ZwQueryVolumeInformationFile(
+    typed Implemented, NtQueryVolumeInformationFile => crate::io::zwfile::query_volume_information_file, ZwQueryVolumeInformationFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        fs_information: *mut u8,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        fs_information: *mut u8 => CallerOutBuf,
         length: u32,
         fs_information_class: u32,
     );
-    unsafe Implemented, NtDeviceIoControlFile => crate::io::zwfile::NtDeviceIoControlFile, ZwDeviceIoControlFile(
+    typed Implemented, NtDeviceIoControlFile => crate::io::zwfile::device_io_control_file, ZwDeviceIoControlFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void,
         apc_context: *mut c_void,
-        io_status_block: *mut IO_STATUS_BLOCK,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
         io_control_code: u32,
-        input_buffer: *const u8,
+        input_buffer: *const u8 => CallerInBuf,
         input_buffer_length: u32,
-        output_buffer: *mut u8,
+        output_buffer: *mut u8 => CallerOutBuf,
         output_buffer_length: u32,
     );
-    unsafe Implemented, NtFsControlFile => crate::io::zwfile::NtFsControlFile, ZwFsControlFile(
+    typed Implemented, NtFsControlFile => crate::io::zwfile::fs_control_file, ZwFsControlFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void,
         apc_context: *mut c_void,
-        io_status_block: *mut IO_STATUS_BLOCK,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
         fs_control_code: u32,
-        input_buffer: *const u8,
+        input_buffer: *const u8 => CallerInBuf,
         input_buffer_length: u32,
-        output_buffer: *mut u8,
+        output_buffer: *mut u8 => CallerOutBuf,
         output_buffer_length: u32,
     );
-    unsafe Implemented, NtQueryInformationFile => crate::io::zwfile::NtQueryInformationFile, ZwQueryInformationFile(
+    typed Implemented, NtQueryInformationFile => crate::io::zwfile::query_information_file, ZwQueryInformationFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        file_information: *mut u8,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        file_information: *mut u8 => CallerOutBuf,
         length: u32,
         file_information_class: u32,
     );
-    unsafe Implemented, NtSetInformationFile => crate::io::zwfile::NtSetInformationFile, ZwSetInformationFile(
+    typed Implemented, NtSetInformationFile => crate::io::zwfile::set_information_file, ZwSetInformationFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        file_information: *const u8,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        file_information: *const u8 => CallerInBuf,
         length: u32,
         file_information_class: u32,
     );
-    unsafe Implemented, NtQueryDirectoryFile => crate::io::zwfile::NtQueryDirectoryFile, ZwQueryDirectoryFile(
+    typed Implemented, NtQueryDirectoryFile => crate::io::zwfile::query_directory_file, ZwQueryDirectoryFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void,
         apc_context: *mut c_void,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        file_information: *mut u8,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        file_information: *mut u8 => CallerOutBuf,
         length: u32,
         file_information_class: u32,
         return_single_entry: u8,
-        file_name: *const UNICODE_STRING,
+        file_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
         restart_scan: u8,
     );
-    unsafe Implemented, NtQueryDirectoryFileEx => crate::io::zwfile::NtQueryDirectoryFileEx, ZwQueryDirectoryFileEx(
+    typed Implemented, NtQueryDirectoryFileEx => crate::io::zwfile::query_directory_file_ex, ZwQueryDirectoryFileEx(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void,
         apc_context: *mut c_void,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        file_information: *mut u8,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        file_information: *mut u8 => CallerOutBuf,
         length: u32,
         file_information_class: u32,
         query_flags: u32,
-        file_name: *const UNICODE_STRING,
+        file_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
     );
-    unsafe Implemented, NtNotifyChangeDirectoryFile => crate::io::zwfile::NtNotifyChangeDirectoryFile, ZwNotifyChangeDirectoryFile(
+    typed Implemented, NtNotifyChangeDirectoryFile => crate::io::zwfile::notify_change_directory_file, ZwNotifyChangeDirectoryFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: *mut c_void,
         apc_context: *mut c_void,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        buffer: *mut u8,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        buffer: *mut u8 => CallerOutBuf,
         length: u32,
         completion_filter: u32,
         watch_tree: u8,
     );
-    unsafe Implemented, NtNotifyChangeDirectoryFileEx => crate::io::zwfile::NtNotifyChangeDirectoryFileEx, ZwNotifyChangeDirectoryFileEx(
+    typed Implemented, NtNotifyChangeDirectoryFileEx => crate::io::zwfile::notify_change_directory_file_ex, ZwNotifyChangeDirectoryFileEx(
         file_handle: Handle,
         event: Handle,
         apc_routine: *mut c_void,
         apc_context: *mut c_void,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        buffer: *mut u8,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        buffer: *mut u8 => CallerOutBuf,
         length: u32,
         completion_filter: u32,
         watch_tree: u8,
         directory_notify_information_class: u32,
     );
-    unsafe Implemented, NtSetVolumeInformationFile => crate::io::zwfile::NtSetVolumeInformationFile, ZwSetVolumeInformationFile(
+    typed Implemented, NtSetVolumeInformationFile => crate::io::zwfile::set_volume_information_file, ZwSetVolumeInformationFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        fs_information: *const u8,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        fs_information: *const u8 => CallerInBuf,
         length: u32,
         fs_information_class: u32,
     );
-    unsafe Implemented, NtQueryEaFile => crate::io::zwfile::NtQueryEaFile, ZwQueryEaFile(
+    typed Implemented, NtQueryEaFile => crate::io::zwfile::query_ea_file, ZwQueryEaFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        buffer: *mut u8,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        buffer: *mut u8 => CallerOutBuf,
         length: u32,
         return_single_entry: u8,
-        ea_list: *const u8,
+        ea_list: *const u8 => CallerInBuf,
         ea_list_length: u32,
-        ea_index: *const u32,
+        ea_index: *const u32 => CallerIn<u32>,
         restart_scan: u8,
     );
-    unsafe Implemented, NtSetEaFile => crate::io::zwfile::NtSetEaFile, ZwSetEaFile(
+    typed Implemented, NtSetEaFile => crate::io::zwfile::set_ea_file, ZwSetEaFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        buffer: *const u8,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        buffer: *const u8 => CallerInBuf,
         length: u32,
     );
-    unsafe Implemented, NtQueryQuotaInformationFile => crate::io::zwfile::NtQueryQuotaInformationFile, ZwQueryQuotaInformationFile(
+    typed Implemented, NtQueryQuotaInformationFile => crate::io::zwfile::query_quota_information_file, ZwQueryQuotaInformationFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        buffer: *mut u8,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        buffer: *mut u8 => CallerOutBuf,
         length: u32,
         return_single_entry: u8,
-        sid_list: *const u8,
+        sid_list: *const u8 => CallerInBuf,
         sid_list_length: u32,
-        start_sid: *const u8,
+        start_sid: *const u8 => CallerInBuf,
         restart_scan: u8,
     );
-    unsafe Implemented, NtSetQuotaInformationFile => crate::io::zwfile::NtSetQuotaInformationFile, ZwSetQuotaInformationFile(
+    typed Implemented, NtSetQuotaInformationFile => crate::io::zwfile::set_quota_information_file, ZwSetQuotaInformationFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        buffer: *const u8,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        buffer: *const u8 => CallerInBuf,
         length: u32,
     );
-    unsafe Implemented, NtReadFileScatter => crate::io::zwfile::NtReadFileScatter, ZwReadFileScatter(
+    typed Implemented, NtReadFileScatter => crate::io::zwfile::read_file_scatter, ZwReadFileScatter(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void,
         apc_context: *mut c_void,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        segment_array: *const u64,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        segment_array: *const u64 => CallerIn<u64>,
         length: u32,
-        byte_offset: *const i64,
-        key: *const u32,
+        byte_offset: *const i64 => CallerIn<i64>,
+        key: *const u32 => CallerIn<u32>,
     );
-    unsafe Implemented, NtWriteFileGather => crate::io::zwfile::NtWriteFileGather, ZwWriteFileGather(
+    typed Implemented, NtWriteFileGather => crate::io::zwfile::write_file_gather, ZwWriteFileGather(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void,
         apc_context: *mut c_void,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        segment_array: *const u64,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        segment_array: *const u64 => CallerIn<u64>,
         length: u32,
-        byte_offset: *const i64,
-        key: *const u32,
+        byte_offset: *const i64 => CallerIn<i64>,
+        key: *const u32 => CallerIn<u32>,
     );
-    unsafe Implemented, NtFlushBuffersFile => crate::io::zwfile::NtFlushBuffersFile, ZwFlushBuffersFile(
+    typed Implemented, NtFlushBuffersFile => crate::io::zwfile::flush_buffers_file, ZwFlushBuffersFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
     );
-    unsafe Partial, NtFlushBuffersFileEx => crate::io::zwfile::NtFlushBuffersFileEx, ZwFlushBuffersFileEx(
+    typed Partial, NtFlushBuffersFileEx => crate::io::zwfile::flush_buffers_file_ex, ZwFlushBuffersFileEx(
         file_handle: Handle,
         flags: u32,
-        parameters: *const c_void,
+        parameters: *const c_void => CallerInBuf,
         parameters_size: u32,
-        io_status_block: *mut IO_STATUS_BLOCK,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
     );
-    unsafe Implemented, NtQueryFullAttributesFile => crate::io::zwfile::NtQueryFullAttributesFile, ZwQueryFullAttributesFile(
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        file_information: *mut u8,
+    typed Implemented, NtQueryFullAttributesFile => crate::io::zwfile::query_full_attributes_file, ZwQueryFullAttributesFile(
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        file_information: *mut u8 => CallerOutBuf,
     );
-    unsafe Implemented, NtDeleteFile => crate::io::zwfile::NtDeleteFile, ZwDeleteFile(
-        object_attributes: *const OBJECT_ATTRIBUTES,
+    typed Implemented, NtDeleteFile => crate::io::zwfile::delete_file, ZwDeleteFile(
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtCancelIoFile => crate::io::zwfile::NtCancelIoFile, ZwCancelIoFile(
+    typed Implemented, NtCancelIoFile => crate::io::zwfile::cancel_io_file, ZwCancelIoFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
     );
-    unsafe Implemented, NtCancelIoFileEx => crate::io::zwfile::NtCancelIoFileEx, ZwCancelIoFileEx(
+    typed Implemented, NtCancelIoFileEx => crate::io::zwfile::cancel_io_file_ex, ZwCancelIoFileEx(
         file_handle: Handle,
         io_request_to_cancel: *mut IO_STATUS_BLOCK,
-        io_status_block: *mut IO_STATUS_BLOCK,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
     );
-    unsafe Implemented, NtCancelSynchronousIoFile => crate::io::zwfile::NtCancelSynchronousIoFile, ZwCancelSynchronousIoFile(
+    typed Implemented, NtCancelSynchronousIoFile => crate::io::zwfile::cancel_synchronous_io_file, ZwCancelSynchronousIoFile(
         thread_handle: Handle,
         io_request_to_cancel: *mut IO_STATUS_BLOCK,
-        io_status_block: *mut IO_STATUS_BLOCK,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
     );
-    unsafe Implemented, NtCreateNamedPipeFile => crate::io::zwfile::NtCreateNamedPipeFile, ZwCreateNamedPipeFile(
-        file_handle: *mut Handle,
+    typed Implemented, NtCreateNamedPipeFile => crate::io::zwfile::create_named_pipe_file, ZwCreateNamedPipeFile(
+        file_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        io_status_block: *mut IO_STATUS_BLOCK,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
         share_access: u32,
         create_disposition: u32,
         create_options: u32,
@@ -873,25 +873,25 @@ register_services! {
         maximum_instances: u32,
         inbound_quota: u32,
         outbound_quota: u32,
-        default_timeout: *const i64,
+        default_timeout: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtLockFile => crate::io::zwfile::NtLockFile, ZwLockFile(
+    typed Implemented, NtLockFile => crate::io::zwfile::lock_file, ZwLockFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void,
         apc_context: *mut c_void,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        byte_offset: *const i64,
-        length: *const i64,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        byte_offset: *const i64 => CallerIn<i64>,
+        length: *const i64 => CallerIn<i64>,
         key: u32,
         fail_immediately: u8,
         exclusive_lock: u8,
     );
-    unsafe Implemented, NtUnlockFile => crate::io::zwfile::NtUnlockFile, ZwUnlockFile(
+    typed Implemented, NtUnlockFile => crate::io::zwfile::unlock_file, ZwUnlockFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        byte_offset: *const i64,
-        length: *const i64,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        byte_offset: *const i64 => CallerIn<i64>,
+        length: *const i64 => CallerIn<i64>,
         key: u32,
     );
     typed Implemented, NtCreateIoCompletion => crate::io::completion::create_io_completion, ZwCreateIoCompletion(
@@ -1020,11 +1020,11 @@ register_services! {
         wf_handle: Handle,
         pending_worker_count: *mut u32 => CallerOut<u32>,
     );
-    unsafe Partial, NtLoadDriver => crate::io::service::NtLoadDriver, ZwLoadDriver(
-        driver_service_name: *const UNICODE_STRING,
+    typed Partial, NtLoadDriver => crate::io::service::load_driver, ZwLoadDriver(
+        driver_service_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
     );
-    unsafe Partial, NtUnloadDriver => crate::io::service::NtUnloadDriver, ZwUnloadDriver(
-        driver_service_name: *const UNICODE_STRING,
+    typed Partial, NtUnloadDriver => crate::io::service::unload_driver, ZwUnloadDriver(
+        driver_service_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
     );
 
     // Memory (`kernel/mm`)

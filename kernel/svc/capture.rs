@@ -575,6 +575,12 @@ impl<T> CallerOut<T> {
             mode: self.mode,
         }
     }
+
+    /// Probe `[self, self + size_of::<T>())` for writing with alignment `align`.
+    #[inline]
+    pub fn probe_write(self, align: usize) -> Result<(), NTSTATUS> {
+        probe_write(self.ptr.addr(), size_of::<T>(), align, self.mode)
+    }
 }
 
 impl<T: Copy> CallerOut<T> {
