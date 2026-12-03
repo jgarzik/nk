@@ -317,7 +317,7 @@ pub unsafe fn init_thread(thread: *mut thread::Thread) {
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn KeInitializeApc(
     apc: *mut KAPC,
-    target: *mut c_void,
+    target: *mut thread::Thread,
     environment: u32,
     kernel: Option<PKKERNEL_ROUTINE>,
     rundown: Option<PKRUNDOWN_ROUTINE>,
@@ -328,14 +328,14 @@ pub unsafe extern "C" fn KeInitializeApc(
     // SAFETY: per the contract.
     unsafe {
         let index = if environment == u32::from(apc_environment::CURRENT) {
-            thread::object_field::<u8>(target.cast(), APC_STATE_INDEX).read()
+            thread::object_field::<u8>(target, APC_STATE_INDEX).read()
         } else {
             environment as u8
         };
         (&raw mut (*apc).Type).write(APC_OBJECT);
         (&raw mut (*apc).Size).write(size_of::<KAPC>() as u8);
         (&raw mut (*apc).ApcStateIndex).write(index);
-        (&raw mut (*apc).Thread).write(target);
+        (&raw mut (*apc).Thread).write(target.cast());
         (&raw mut (*apc).KernelRoutine).write(kernel);
         (&raw mut (*apc).RundownRoutine).write(rundown);
         (&raw mut (*apc).NormalRoutine).write(normal);
@@ -878,7 +878,7 @@ pub extern "C" fn NtQueueApcThread(
 /// `target` must be a live `ETHREAD` pointer; `apc_routine` must be a non-null
 /// Ring 3 entry address invoked only via `KiUserApcDispatcher`.
 pub unsafe fn queue_user_apc_to_thread(
-    target: *mut c_void,
+    target: *mut thread::Thread,
     apc_routine: *mut c_void,
     apc_arg1: *mut c_void,
     apc_arg2: *mut c_void,
@@ -924,7 +924,7 @@ pub unsafe fn queue_user_apc_to_thread(
 /// `target` must be a live `ETHREAD` pointer; `apc_routine` must be a valid
 /// kernel-mode `PKNORMAL_ROUTINE`.
 pub unsafe fn queue_kernel_apc_to_thread(
-    target: *mut c_void,
+    target: *mut thread::Thread,
     apc_routine: *mut c_void,
     apc_arg1: *mut c_void,
     apc_arg2: *mut c_void,
@@ -1068,7 +1068,7 @@ mod embedded_tests {
         unsafe {
             KeInitializeApc(
                 apc,
-                target.cast(),
+                target,
                 u32::from(apc_environment::ORIGINAL),
                 Some(kernel_note),
                 None,

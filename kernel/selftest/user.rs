@@ -2471,7 +2471,7 @@ nk_user_stub_cb_end:
                         // SAFETY: `t.thread` is live.
                         unsafe {
                             process::PsSetThreadWin32Thread(
-                                t.thread,
+                                t.thread.cast(),
                                 0x2002usize as *mut c_void,
                                 core::ptr::null_mut(),
                             );
@@ -2480,8 +2480,12 @@ nk_user_stub_cb_end:
                         THREAD_EXIT.fetch_add(1, Ordering::SeqCst);
                         // SAFETY: `t.thread` is live.
                         unsafe {
-                            let cur = process::PsGetThreadWin32Thread(t.thread);
-                            process::PsSetThreadWin32Thread(t.thread, core::ptr::null_mut(), cur);
+                            let cur = process::PsGetThreadWin32Thread(t.thread.cast());
+                            process::PsSetThreadWin32Thread(
+                                t.thread.cast(),
+                                core::ptr::null_mut(),
+                                cur,
+                            );
                         }
                     }
                     STATUS_SUCCESS

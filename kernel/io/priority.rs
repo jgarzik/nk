@@ -93,7 +93,10 @@ pub unsafe extern "C" fn IoUnregisterPriorityCallback(driver: *mut DRIVER_OBJECT
 /// `IoBoostThreadIo`: temporarily boost I/O priority for `thread` (`fvevol.sys`).
 /// Parameters are unused while NK schedules all I/O uniformly.
 #[allow(non_snake_case)]
-pub extern "C" fn IoBoostThreadIo(_thread: *mut core::ffi::c_void, _flags: u32) -> NTSTATUS {
+pub extern "C" fn IoBoostThreadIo(
+    _thread: *mut crate::ke::thread::Thread,
+    _flags: u32,
+) -> NTSTATUS {
     STATUS_SUCCESS
 }
 

@@ -62,7 +62,7 @@ pub unsafe extern "C" fn IoGetPagingIoPriority(irp: *mut IRP) -> u32 {
 pub unsafe extern "C" fn IoRetrievePriorityInfo(
     irp: *mut IRP,
     file: *mut FILE_OBJECT,
-    thread: *mut c_void,
+    thread: *mut crate::ke::thread::Thread,
     info: *mut u32,
 ) -> NTSTATUS {
     use nk_ntabi::process::{BACKGROUND, FLAGS};
@@ -297,7 +297,10 @@ pub extern "C" fn IoSetIoPriorityHintIntoFileObject(
 ///
 /// # Safety
 /// `thread` is a live `ETHREAD`.
-pub unsafe extern "C" fn IoSetIoPriorityHintIntoThread(thread: *mut c_void, hint: u32) -> NTSTATUS {
+pub unsafe extern "C" fn IoSetIoPriorityHintIntoThread(
+    thread: *mut crate::ke::thread::Thread,
+    hint: u32,
+) -> NTSTATUS {
     use core::sync::atomic::{AtomicU32, Ordering};
     use nk_ntabi::thread::{CROSS_THREAD_FLAGS, THREAD_IO_PRIORITY_SHIFT};
     if thread.is_null() || hint >= 5 {
@@ -325,7 +328,7 @@ pub unsafe extern "C" fn IoSetIoPriorityHintIntoThread(thread: *mut c_void, hint
 pub unsafe extern "C" fn IoApplyPriorityInfoThread(
     input: *const u32,
     output: *mut u32,
-    thread: *mut c_void,
+    thread: *mut crate::ke::thread::Thread,
 ) -> NTSTATUS {
     let target = if thread.is_null() {
         crate::ps::KeGetCurrentThread()
@@ -547,7 +550,7 @@ pub unsafe extern "C" fn IoRaiseHardError(
 pub unsafe extern "C" fn IoRaiseInformationalHardError(
     error_status: NTSTATUS,
     _string: *const UNICODE_STRING,
-    _thread: *mut c_void,
+    _thread: *mut crate::ke::thread::Thread,
 ) -> u8 {
     kprintln!(
         "io: IoRaiseInformationalHardError status={:#x}",

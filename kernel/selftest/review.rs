@@ -4190,7 +4190,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: `unstarted` is a live unstarted thread we own a reference to.
     let tid =
         unsafe { thread::object_field::<[u64; 2]>(unstarted, nk_ntabi::thread::CID).read()[1] };
-    let mut looked_up: *mut c_void = core::ptr::null_mut();
+    let mut looked_up: *mut thread::Thread = core::ptr::null_mut();
     // SAFETY: local output pointer.
     let lookup_st = unsafe {
         cid::PsLookupThreadByThreadId(

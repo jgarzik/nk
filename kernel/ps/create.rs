@@ -785,7 +785,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
     // Run all post-creation setup with the initial thread suspended so any
     // failure (job assignment, bad output pointers, handle allocation) can roll
     // back cleanly without leaving a runnable or job-attached orphan process.
-    let setup_res = (|| -> Result<ObRef, NTSTATUS> {
+    let setup_res = (|| -> Result<ObRef<crate::ke::thread::Thread>, NTSTATUS> {
         // Duplicate `ConsoleHandle` (only when spawning from the current process,
         // matching Windows `PspSetupUserProcessAddressSpace` which shares the
         // console handle even without `OBJ_INHERIT`), inheritable standard I/O
@@ -882,7 +882,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         }?;
         if let Some(sd) = thr_assigned_sd {
             // SAFETY: `th_ref` is a live `THREAD_TYPE` object.
-            if !unsafe { crate::ob::security::set(th_ref.body(), &sd) } {
+            if !unsafe { crate::ob::security::set(th_ref.as_ptr().cast(), &sd) } {
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
         }
@@ -891,12 +891,10 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         // SAFETY: `proc_ref` and `th_ref` are live.
         let (child_pid, child_tid, teb_va) = unsafe {
             let pid = process::PsGetProcessId(proc_ref.as_ptr());
-            let real_tid = crate::ke::thread::object_field::<[u64; 2]>(
-                th_ref.body().cast(),
-                nk_ntabi::thread::CID,
-            )
-            .read()[1];
-            let teb = process::PsGetThreadTeb(th_ref.body().cast());
+            let real_tid =
+                crate::ke::thread::object_field::<[u64; 2]>(th_ref.as_ptr(), nk_ntabi::thread::CID)
+                    .read()[1];
+            let teb = process::PsGetThreadTeb(th_ref.as_ptr());
             (
                 pid,
                 core::ptr::with_exposed_provenance_mut::<c_void>(real_tid as usize),
@@ -1021,7 +1019,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         // SAFETY: `th_ref` keeps the thread alive.
         let th = match unsafe {
             handle::open_with(
-                th_ref.body(),
+                th_ref.as_ptr().cast(),
                 t_acc,
                 Attributes {
                     inherit: (thr_oa_attrs & OBJ_INHERIT) != 0,
@@ -1063,7 +1061,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
 
     if !caller_suspended {
         // SAFETY: `th_ref` is a live suspended `ETHREAD`.
-        unsafe { crate::ke::thread::resume_thread(th_ref.body().cast()) };
+        unsafe { crate::ke::thread::resume_thread(th_ref.as_ptr()) };
     }
     STATUS_SUCCESS
 }

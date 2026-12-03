@@ -929,7 +929,7 @@ pub unsafe extern "C" fn PsGetProcessId(process: *mut Process) -> *mut c_void {
 ///
 /// # Safety
 /// `thread` is a thread object.
-pub unsafe extern "C" fn PsGetThreadProcessId(thread: *mut c_void) -> *mut c_void {
+pub unsafe extern "C" fn PsGetThreadProcessId(thread: *mut thread::Thread) -> *mut c_void {
     // SAFETY: per the contract; the field is pointer-aligned and
     // written once.
     unsafe {
@@ -1137,7 +1137,7 @@ pub unsafe fn replace_primary_token(process: *mut Process, new_token: object::Ob
 ///
 /// # Safety
 /// `thread` is a thread object.
-pub unsafe extern "C" fn PsGetThreadSessionId(thread: *mut c_void) -> u32 {
+pub unsafe extern "C" fn PsGetThreadSessionId(thread: *mut thread::Thread) -> u32 {
     // SAFETY: per the contract.
     unsafe { PsGetProcessSessionId(PsGetThreadProcess(thread)) }
 }
@@ -1294,7 +1294,7 @@ pub unsafe extern "C" fn PsSetProcessDxgProcess(process: *mut Process, dxg_proce
 ///
 /// # Safety
 /// `thread` is null or a live `ETHREAD`.
-pub unsafe extern "C" fn PsGetThreadWin32Thread(thread: *mut c_void) -> *mut c_void {
+pub unsafe extern "C" fn PsGetThreadWin32Thread(thread: *mut thread::Thread) -> *mut c_void {
     if thread.is_null() {
         return core::ptr::null_mut();
     }
@@ -1315,7 +1315,7 @@ pub unsafe extern "C" fn PsGetThreadWin32Thread(thread: *mut c_void) -> *mut c_v
 /// # Safety
 /// `thread` is a live `ETHREAD`.
 pub unsafe extern "C" fn PsSetThreadWin32Thread(
-    thread: *mut c_void,
+    thread: *mut thread::Thread,
     new_value: *mut c_void,
     old_value: *mut c_void,
 ) -> NTSTATUS {
@@ -1433,7 +1433,7 @@ pub extern "C" fn PsGetCurrentThreadPreviousMode() -> i8 {
 ///
 /// # Safety
 /// `thread` is null or a live `ETHREAD`.
-pub unsafe extern "C" fn PsGetThreadId(thread: *mut c_void) -> *mut c_void {
+pub unsafe extern "C" fn PsGetThreadId(thread: *mut thread::Thread) -> *mut c_void {
     if thread.is_null() {
         return core::ptr::null_mut();
     }
@@ -1570,7 +1570,7 @@ pub unsafe extern "C" fn PsResumeProcess(process: *mut Process) -> NTSTATUS {
     let threads = super::cid::snapshot_process_threads(pid);
     for th_ref in &threads {
         // SAFETY: `th_ref` keeps the `ETHREAD` alive.
-        unsafe { crate::ke::thread::resume_thread(th_ref.body().cast()) };
+        unsafe { crate::ke::thread::resume_thread(th_ref.as_ptr()) };
     }
     STATUS_SUCCESS
 }
@@ -1636,7 +1636,7 @@ pub unsafe extern "C" fn PsSetProcessPriorityClass(process: *mut Process, priori
 pub extern "C" fn PsSetProcessPriorityByClass(_process: *mut Process, _mode: u32) {}
 
 /// `PsGetThreadFreezeCount`: return thread freeze count (`0`).
-pub extern "C" fn PsGetThreadFreezeCount(_thread: *mut c_void) -> u32 {
+pub extern "C" fn PsGetThreadFreezeCount(_thread: *mut thread::Thread) -> u32 {
     0
 }
 
@@ -1645,7 +1645,7 @@ pub extern "C" fn PsGetThreadFreezeCount(_thread: *mut c_void) -> u32 {
 ///
 /// # Safety
 /// `thread` is null or a live `ETHREAD`.
-pub unsafe extern "C" fn PsIsThreadImpersonating(thread: *mut c_void) -> u8 {
+pub unsafe extern "C" fn PsIsThreadImpersonating(thread: *mut thread::Thread) -> u8 {
     if thread.is_null() {
         return 0;
     }
@@ -1671,10 +1671,10 @@ pub unsafe extern "C" fn PsIsThreadImpersonating(thread: *mut c_void) -> u8 {
 }
 
 /// `PsReferenceKernelStack`: pin `thread`'s kernel stack (no-op; NK never swaps stacks).
-pub extern "C" fn PsReferenceKernelStack(_thread: *mut c_void) {}
+pub extern "C" fn PsReferenceKernelStack(_thread: *mut thread::Thread) {}
 
 /// `PsDereferenceKernelStack`: unpin `thread`'s kernel stack (no-op).
-pub extern "C" fn PsDereferenceKernelStack(_thread: *mut c_void) {}
+pub extern "C" fn PsDereferenceKernelStack(_thread: *mut thread::Thread) {}
 
 /// `PsChargeProcessWakeCounter`: charge power wake attribution (no-op).
 pub extern "C" fn PsChargeProcessWakeCounter(
@@ -1760,7 +1760,7 @@ pub extern "C" fn PsIsSystemProcess(process: *mut Process) -> u8 {
 ///
 /// # Safety
 /// `thread` is null or a live `ETHREAD`.
-pub unsafe extern "C" fn PsIsSystemThread(thread: *mut c_void) -> u8 {
+pub unsafe extern "C" fn PsIsSystemThread(thread: *mut thread::Thread) -> u8 {
     if thread.is_null() {
         return 0;
     }
@@ -1809,12 +1809,12 @@ pub extern "C" fn PsGetProcessServerSilo(_process: *mut Process) -> *mut c_void 
 ///
 /// # Safety
 /// `thread` is a live `ETHREAD`.
-pub unsafe extern "C" fn PsGetThreadTeb(thread: *mut c_void) -> *mut c_void {
+pub unsafe extern "C" fn PsGetThreadTeb(thread: *mut thread::Thread) -> *mut c_void {
     if thread.is_null() {
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract.
-    unsafe { thread::object_field::<*mut c_void>(thread.cast(), thread_layout::TEB).read() }
+    unsafe { thread::object_field::<*mut c_void>(thread, thread_layout::TEB).read() }
 }
 
 /// `PsGetProcessStartKey`: unique non-zero key identifying a process instance
@@ -1859,7 +1859,7 @@ pub unsafe extern "C" fn PsGetProcessJob(process: *mut Process) -> *mut c_void {
 ///
 /// # Safety
 /// `thread` is a thread object.
-pub unsafe extern "C" fn PsGetThreadProcess(thread: *mut c_void) -> *mut Process {
+pub unsafe extern "C" fn PsGetThreadProcess(thread: *mut thread::Thread) -> *mut Process {
     // SAFETY: per the contract: a thread names its process, which
     // lives at least as long, at a pointer-aligned offset.
     unsafe {
@@ -1876,7 +1876,7 @@ pub unsafe extern "C" fn PsGetThreadProcess(thread: *mut c_void) -> *mut Process
 ///
 /// # Safety
 /// `thread` is a live thread object.
-pub unsafe extern "C" fn IoThreadToProcess(thread: *mut c_void) -> *mut Process {
+pub unsafe extern "C" fn IoThreadToProcess(thread: *mut thread::Thread) -> *mut Process {
     // SAFETY: per the contract.
     unsafe { PsGetThreadProcess(thread) }
 }
@@ -2016,7 +2016,7 @@ pub unsafe extern "C" fn PsQueryProcessCommandLine(
 ///
 /// # Safety
 /// `thread` is a live `ETHREAD`.
-pub unsafe extern "C" fn PsIsThreadTerminating(thread: *mut c_void) -> u8 {
+pub unsafe extern "C" fn PsIsThreadTerminating(thread: *mut thread::Thread) -> u8 {
     // SAFETY: per the contract.
     unsafe {
         let state = thread.cast::<u8>().add(thread_layout::STATE).read();
@@ -2360,7 +2360,7 @@ mod embedded_tests {
             PEER[2].store(PsGetCurrentProcess().addr() as u64, Ordering::Release);
         }
         let process = system();
-        let me = thread::current().cast::<c_void>();
+        let me = thread::current();
         let (pid, tid) = (
             PsGetCurrentProcessId().addr(),
             PsGetCurrentThreadId().addr(),

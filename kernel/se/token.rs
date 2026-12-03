@@ -697,7 +697,7 @@ pub fn snapshot_current_effective() -> Option<Token> {
     let mut subject = core::mem::MaybeUninit::<SECURITY_SUBJECT_CONTEXT>::zeroed();
     // SAFETY: local subject context and live `cur_proc`.
     unsafe {
-        SeCaptureSubjectContextEx(cur_thread.cast(), cur_proc, subject.as_mut_ptr());
+        SeCaptureSubjectContextEx(cur_thread, cur_proc, subject.as_mut_ptr());
         let subj = subject.assume_init_ref();
         let body = effective_body(subject.as_ptr());
         let snap = if body.is_null() {
@@ -1179,7 +1179,7 @@ pub unsafe fn effective<'a>(context: *const SECURITY_SUBJECT_CONTEXT) -> &'a Tok
 /// `context` is writable for a `SECURITY_SUBJECT_CONTEXT`.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn SeCaptureSubjectContextEx(
-    thread: *mut c_void,
+    thread: *mut crate::ke::thread::Thread,
     process: *mut process::Process,
     context: *mut SECURITY_SUBJECT_CONTEXT,
 ) {
@@ -1199,7 +1199,7 @@ pub unsafe extern "C" fn SeCaptureSubjectContextEx(
         let client = if thread.is_null() {
             core::ptr::null_mut()
         } else {
-            match impersonate::reference(thread.cast()) {
+            match impersonate::reference(thread) {
                 Some(worn) => {
                     (&raw mut (*context).ImpersonationLevel).write(worn.level);
                     worn.token
@@ -1225,7 +1225,7 @@ pub unsafe extern "C" fn SeCaptureSubjectContext(context: *mut SECURITY_SUBJECT_
     // SAFETY: current thread and process are live.
     unsafe {
         SeCaptureSubjectContextEx(
-            crate::ke::thread::current().cast(),
+            crate::ke::thread::current(),
             process::PsGetCurrentProcess(),
             context,
         );

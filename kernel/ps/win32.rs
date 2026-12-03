@@ -263,12 +263,12 @@ pub fn query_global_atom_table() -> *mut c_void {
 ///
 /// # Safety
 /// `thread` must be a live `ETHREAD` belonging to the exiting thread.
-pub unsafe fn on_thread_exit(thread: *mut u8) {
+pub unsafe fn on_thread_exit(thread: *mut crate::ke::thread::Thread) {
     if thread.is_null() || current_callout_ptr().is_null() {
         return;
     }
     // SAFETY: per the contract.
-    if unsafe { super::process::PsGetThreadWin32Thread(thread.cast()) }.is_null() {
+    if unsafe { super::process::PsGetThreadWin32Thread(thread) }.is_null() {
         return;
     }
     let mut tparams = Win32ThreadCalloutParams {

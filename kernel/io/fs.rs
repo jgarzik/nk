@@ -21,7 +21,6 @@ use crate::ke::{self, Rank, SpinLock};
 use crate::ob::object::{self, ObRef};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nk_io::mount::{self as rules, Next, Offer, Queue};
 use nk_ntabi::io::*;
@@ -653,8 +652,10 @@ pub unsafe extern "C" fn IoSetTopLevelIrp(value: *mut IRP) {
 ///
 /// # Safety
 /// `thread` is a live thread.
-pub unsafe extern "C" fn IoGetDeviceToVerify(thread: *mut c_void) -> *mut DEVICE_OBJECT {
-    let slot = ke::thread::object_field::<*mut DEVICE_OBJECT>(thread.cast(), DEVICE_TO_VERIFY);
+pub unsafe extern "C" fn IoGetDeviceToVerify(
+    thread: *mut ke::thread::Thread,
+) -> *mut DEVICE_OBJECT {
+    let slot = ke::thread::object_field::<*mut DEVICE_OBJECT>(thread, DEVICE_TO_VERIFY);
     // SAFETY: per the contract.
     unsafe { slot.read() }
 }
@@ -663,8 +664,11 @@ pub unsafe extern "C" fn IoGetDeviceToVerify(thread: *mut c_void) -> *mut DEVICE
 ///
 /// # Safety
 /// `thread` is a live thread.
-pub unsafe extern "C" fn IoSetDeviceToVerify(thread: *mut c_void, device: *mut DEVICE_OBJECT) {
-    let slot = ke::thread::object_field::<*mut DEVICE_OBJECT>(thread.cast(), DEVICE_TO_VERIFY);
+pub unsafe extern "C" fn IoSetDeviceToVerify(
+    thread: *mut ke::thread::Thread,
+    device: *mut DEVICE_OBJECT,
+) {
+    let slot = ke::thread::object_field::<*mut DEVICE_OBJECT>(thread, DEVICE_TO_VERIFY);
     // SAFETY: per the contract.
     unsafe { slot.write(device) };
 }
@@ -674,8 +678,8 @@ pub unsafe extern "C" fn IoSetDeviceToVerify(thread: *mut c_void, device: *mut D
 ///
 /// # Safety
 /// `thread` is a live thread.
-pub unsafe extern "C" fn IoIsSystemThread(thread: *mut c_void) -> u8 {
-    let flags = ke::thread::object_field::<u32>(thread.cast(), MISC_FLAGS);
+pub unsafe extern "C" fn IoIsSystemThread(thread: *mut ke::thread::Thread) -> u8 {
+    let flags = ke::thread::object_field::<u32>(thread, MISC_FLAGS);
     // SAFETY: per the contract.
     u8::from(unsafe { flags.read() } & MISC_FLAG_SYSTEM_THREAD != 0)
 }

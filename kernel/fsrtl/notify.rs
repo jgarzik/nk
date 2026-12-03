@@ -17,7 +17,7 @@ use crate::io::irp;
 use crate::ke::mutex::{
     ExAcquireFastMutexUnsafe, ExReleaseFastMutexUnsafe, KeInitializeGuardedMutex,
 };
-use crate::ke::{Rank, SpinLock};
+use crate::ke::{Rank, SpinLock, thread::Thread};
 use crate::mm::pool;
 use crate::ps::KeGetCurrentThread;
 use alloc::boxed::Box;
@@ -40,7 +40,7 @@ const DEFAULT_BUFFER_LIMIT: usize = 64 * 1024;
 #[repr(C)]
 struct Sync {
     mutex: FAST_MUTEX,
-    owner: *mut c_void,
+    owner: *mut Thread,
     count: u32,
 }
 

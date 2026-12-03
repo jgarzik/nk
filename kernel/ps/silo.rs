@@ -152,7 +152,7 @@ pub extern "C" fn PsGetEffectiveServerSilo(silo: *mut c_void) -> *mut c_void {
 
 /// `PsGetThreadServerSilo`: return the server silo of `_thread` (`hvsocket.sys`).
 /// `_thread` is unused because NK has only the host silo (`null`).
-pub extern "C" fn PsGetThreadServerSilo(_thread: *mut c_void) -> *mut c_void {
+pub extern "C" fn PsGetThreadServerSilo(_thread: *mut crate::ke::thread::Thread) -> *mut c_void {
     core::ptr::null_mut()
 }
 
@@ -305,24 +305,24 @@ pub extern "C" fn PsSetJobProperty(
 /// `PsGetThreadProperty`: retrieve a property previously attached to `thread`
 /// under `key`, or null if absent.
 pub extern "C" fn PsGetThreadProperty(
-    thread: *mut c_void,
+    thread: *mut crate::ke::thread::Thread,
     key: *const c_void,
     flags: u32,
 ) -> *mut c_void {
     if flags & !1 != 0 {
         return core::ptr::null_mut();
     }
-    get_property(thread, key)
+    get_property(thread.cast(), key)
 }
 
 /// `PsSetThreadProperty`: attach or remove (`value == null`) a property on
 /// `thread`.
 pub extern "C" fn PsSetThreadProperty(
-    thread: *mut c_void,
+    thread: *mut crate::ke::thread::Thread,
     key: *const c_void,
     value: *mut c_void,
 ) -> NTSTATUS {
-    set_property(thread, key, value)
+    set_property(thread.cast(), key, value)
 }
 
 // ---- contexts and slots -------------------------------------------------

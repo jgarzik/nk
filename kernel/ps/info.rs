@@ -243,7 +243,8 @@ pub unsafe extern "C" fn NtGetNextThread(
     for (idx, t) in threads.iter().enumerate() {
         // SAFETY: `t` holds a live `ETHREAD`.
         let cid = unsafe {
-            t.body()
+            t.as_ptr()
+                .cast::<u8>()
                 .add(nk_ntabi::thread::CID)
                 .cast::<[u64; 2]>()
                 .read_unaligned()
@@ -261,7 +262,7 @@ pub unsafe extern "C" fn NtGetNextThread(
     // SAFETY: `next` holds a live `ETHREAD`; enforces `SeAccessCheck` for `UserMode`.
     let st = unsafe {
         crate::ob::handle::ObOpenObjectByPointer(
-            next.body().cast(),
+            next.as_ptr().cast(),
             handle_attributes,
             core::ptr::null_mut(),
             desired_access,
@@ -1114,7 +1115,7 @@ unsafe fn set_process_tls_information(
     // Collect live threads that have a user TEB.
     let mut live_tebs: Vec<(usize, u64)> = Vec::new();
     for th_ref in &threads {
-        let th = th_ref.body().cast::<thread::Thread>();
+        let th = th_ref.as_ptr();
         // SAFETY: `th_ref` keeps `th` alive.
         let (state, teb, tid) = unsafe {
             (
@@ -1578,8 +1579,7 @@ pub unsafe extern "C" fn NtCreateThreadEx(
     {
         // SAFETY: `target_proc` and `th_ref` are live.
         let cid = unsafe {
-            let raw =
-                thread::object_field::<[u64; 2]>(th_ref.body().cast(), thread_layout::CID).read();
+            let raw = thread::object_field::<[u64; 2]>(th_ref.as_ptr(), thread_layout::CID).read();
             CLIENT_ID {
                 UniqueProcess: core::ptr::with_exposed_provenance_mut(raw[0] as usize),
                 UniqueThread: core::ptr::with_exposed_provenance_mut(raw[1] as usize),
@@ -1595,7 +1595,7 @@ pub unsafe extern "C" fn NtCreateThreadEx(
         };
         if let Err(st) = wr {
             // SAFETY: `th_ref` is a live suspended thread.
-            unsafe { thread::request_terminate(th_ref.body().cast(), STATUS_CANCELLED) };
+            unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
             return st;
         }
         if !ret_len.is_null() {
@@ -1608,7 +1608,7 @@ pub unsafe extern "C" fn NtCreateThreadEx(
         && size >= size_of::<*mut c_void>()
     {
         // SAFETY: `th_ref` is live.
-        let teb_va = unsafe { process::PsGetThreadTeb(th_ref.body().cast()) };
+        let teb_va = unsafe { process::PsGetThreadTeb(th_ref.as_ptr()) };
         // SAFETY: per the contract.
         let wr = unsafe {
             capture::write(
@@ -1619,7 +1619,7 @@ pub unsafe extern "C" fn NtCreateThreadEx(
         };
         if let Err(st) = wr {
             // SAFETY: `th_ref` is a live suspended thread.
-            unsafe { thread::request_terminate(th_ref.body().cast(), STATUS_CANCELLED) };
+            unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
             return st;
         }
         if !ret_len.is_null() {
@@ -1640,20 +1640,20 @@ pub unsafe extern "C" fn NtCreateThreadEx(
             Ok(sd) => sd,
             Err(st) => {
                 // SAFETY: `th_ref` is a live suspended thread.
-                unsafe { thread::request_terminate(th_ref.body().cast(), STATUS_CANCELLED) };
+                unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
                 return st;
             }
         };
         if let Some(ref sd_bytes) = sd {
             // SAFETY: `th_ref` keeps the thread alive.
-            let _ = unsafe { crate::ob::security::set(th_ref.body(), sd_bytes) };
+            let _ = unsafe { crate::ob::security::set(th_ref.as_ptr().cast(), sd_bytes) };
         }
     }
     let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     // SAFETY: `th_ref` keeps the thread alive while opening the handle.
     let h = match unsafe {
         handle::open_with(
-            th_ref.body(),
+            th_ref.as_ptr().cast(),
             desired_access,
             Attributes {
                 inherit: (attrs & OBJ_INHERIT) != 0,
@@ -1665,7 +1665,7 @@ pub unsafe extern "C" fn NtCreateThreadEx(
         Ok(h) => h,
         Err(st) => {
             // SAFETY: `th_ref` is a live suspended thread.
-            unsafe { thread::request_terminate(th_ref.body().cast(), STATUS_CANCELLED) };
+            unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
             return st;
         }
     };
@@ -1673,12 +1673,12 @@ pub unsafe extern "C" fn NtCreateThreadEx(
     if let Err(st) = unsafe { capture::write(thread_handle, h as *mut c_void, mode) } {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         // SAFETY: `th_ref` is a live suspended thread.
-        unsafe { thread::request_terminate(th_ref.body().cast(), STATUS_CANCELLED) };
+        unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
         return st;
     }
     if !caller_suspended {
         // SAFETY: `th_ref` is a live suspended thread.
-        unsafe { thread::resume_thread(th_ref.body().cast()) };
+        unsafe { thread::resume_thread(th_ref.as_ptr()) };
     }
     STATUS_SUCCESS
 }

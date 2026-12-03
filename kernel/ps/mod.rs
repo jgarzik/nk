@@ -401,14 +401,14 @@ pub unsafe extern "C" fn NtOpenProcess(
             Err(st) => return st,
         };
         // SAFETY: `th` holds a reference to a live `ETHREAD`.
-        let th_pid = unsafe { process::PsGetThreadProcessId(th.body().cast()).addr() as u64 };
+        let th_pid = unsafe { process::PsGetThreadProcessId(th.as_ptr()).addr() as u64 };
         if pid != 0 && th_pid != pid {
             return STATUS_INVALID_CID;
         }
         // SAFETY: `th` holds a reference to a live `ETHREAD`, whose process stays
         // live at least as long as the thread.
         unsafe {
-            let p = process::PsGetThreadProcess(th.body().cast());
+            let p = process::PsGetThreadProcess(th.as_ptr());
             object::ObRef::new_typed(p)
         }
     } else {
@@ -488,22 +488,23 @@ pub unsafe extern "C" fn NtOpenThread(
     };
     if pid != 0 {
         // SAFETY: `target` holds a reference to a live `ETHREAD`.
-        let th_pid = unsafe { process::PsGetThreadProcessId(target.body().cast()).addr() as u64 };
+        let th_pid = unsafe { process::PsGetThreadProcessId(target.as_ptr()).addr() as u64 };
         if th_pid != pid {
             return STATUS_INVALID_CID;
         }
     }
-    // SAFETY: `target` holds a live reference to the target `EPROCESS`.
-    let granted =
-        match unsafe { check_process_or_thread_access(target.body(), desired_access, mode) } {
-            Ok(g) => g,
-            Err(st) => return st,
-        };
+    // SAFETY: `target` holds a live reference to the target `ETHREAD`.
+    let granted = match unsafe {
+        check_process_or_thread_access(target.as_ptr().cast(), desired_access, mode)
+    } {
+        Ok(g) => g,
+        Err(st) => return st,
+    };
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `target` holds a reference for the duration of `open_with`.
     let h = match unsafe {
         handle::open_with(
-            target.body(),
+            target.as_ptr().cast(),
             granted,
             Attributes {
                 inherit: (oa.attributes & OBJ_INHERIT) != 0,
@@ -736,7 +737,7 @@ pub unsafe extern "C" fn NtSetInformationThread(
                 let tls_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsSlots);
                 let exp_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsExpansionSlots);
                 for th_ref in &threads {
-                    let th = th_ref.body().cast::<thread::Thread>();
+                    let th = th_ref.as_ptr();
                     // SAFETY: `th_ref` keeps `th` alive.
                     let (state, teb) = unsafe {
                         (
@@ -1011,8 +1012,8 @@ pub fn thread_information_test() -> Result<u32, &'static str> {
 
 /// [`KeGetCurrentThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegetcurrentthread).
 /// In-line code on x86-64; a call on arm64.
-pub extern "C" fn KeGetCurrentThread() -> *mut c_void {
-    thread::current().cast()
+pub extern "C" fn KeGetCurrentThread() -> *mut thread::Thread {
+    thread::current()
 }
 
 /// `ETHREAD.CrossThreadFlags` of `thread`, changed by atomic operations
@@ -1112,7 +1113,7 @@ pub unsafe extern "C" fn PsQueryProcessAttributesByToken(
 /// `container_id` must be non-null and writable for 16 bytes.
 pub unsafe extern "C" fn PsGetEffectiveContainerId(
     _flags: u32,
-    _thread: *mut c_void,
+    _thread: *mut thread::Thread,
     container_id: *mut [u8; 16],
 ) -> nk_ntabi::status::NTSTATUS {
     if container_id.is_null() {

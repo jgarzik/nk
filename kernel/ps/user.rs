@@ -715,7 +715,7 @@ pub unsafe fn create_thread(
     stack_commit: u64,
     initial_thread: bool,
     suspended: bool,
-) -> Result<ObRef, NTSTATUS> {
+) -> Result<ObRef<thread::Thread>, NTSTATUS> {
     // SAFETY: per the contract.
     let state = unsafe { super::process::user_state(process) }.ok_or(STATUS_INVALID_PARAMETER)?;
     if state
@@ -973,8 +973,8 @@ pub unsafe fn create_thread(
 
     super::notify::dispatch_thread(pid, tid, true);
 
-    // SAFETY: `th` has one caller reference from `create_unstarted`; wrap in `ObRef`.
-    let th_ref = unsafe { ObRef::adopt(th.cast()) };
+    // SAFETY: `th` has one caller reference from `create_unstarted`; wrap in `ObRef<Thread>`.
+    let th_ref = unsafe { ObRef::adopt_typed(th) };
     if suspended {
         // SAFETY: `th` is unstarted.
         unsafe { thread::mark_suspended(th) };
@@ -1010,7 +1010,7 @@ pub unsafe fn terminate_other_threads(
     let me = thread::current();
     let threads = super::cid::snapshot_process_threads(pid);
     for th_ref in &threads {
-        let th = th_ref.body().cast::<thread::Thread>();
+        let th = th_ref.as_ptr();
         if th != me {
             // SAFETY: `th_ref` keeps `th` alive and `th != me`.
             unsafe { thread::request_terminate(th, exit_status) };
@@ -1020,7 +1020,7 @@ pub unsafe fn terminate_other_threads(
     let timeout: i64 = -50_000_000; // 5 seconds relative
     let mut all_exited = true;
     for th_ref in &threads {
-        let th = th_ref.body().cast::<thread::Thread>();
+        let th = th_ref.as_ptr();
         if th != me {
             // SAFETY: `th_ref` keeps `th` alive and `th` is a dispatcher object.
             let st = unsafe {
@@ -1150,7 +1150,7 @@ pub fn terminate_current_process(exit_status: NTSTATUS) -> ! {
     // SAFETY: `me` is the running thread.
     let proc_ptr = unsafe {
         thread::set_exit_status(me, exit_status);
-        super::process::PsGetThreadProcess(me.cast())
+        super::process::PsGetThreadProcess(me)
     };
     if crate::kd::trace_miss() && !proc_ptr.is_null() {
         let proc_raw = proc_ptr.cast::<u8>();
@@ -1190,7 +1190,7 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
     let me = thread::current();
     // SAFETY: `me` is the running thread.
     let (proc_ptr, pid, tid) = unsafe {
-        let p = super::process::PsGetThreadProcess(me.cast());
+        let p = super::process::PsGetThreadProcess(me);
         let cid = thread::object_field::<[u64; 2]>(me, thread_layout::CID).read();
         (p, cid[0], cid[1])
     };
@@ -1198,7 +1198,7 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
         return;
     }
     // SAFETY: `me` is the exiting running thread.
-    unsafe { super::win32::on_thread_exit(me.cast()) };
+    unsafe { super::win32::on_thread_exit(me) };
     crate::alpc::notify_thread_terminated(me.addr());
     super::notify::dispatch_thread(pid, tid, false);
     // SAFETY: `proc_ptr` is kept alive by `me`'s process reference.
@@ -1251,7 +1251,7 @@ pub fn start_first(
     info: &BootInfo,
     image_path: &str,
     cmd_line: &str,
-) -> Result<(ObRef<super::process::Process>, ObRef), NTSTATUS> {
+) -> Result<(ObRef<super::process::Process>, ObRef<thread::Thread>), NTSTATUS> {
     sysdll::ensure_system_root(info)?;
     // SAFETY: `system()` is always live.
     let proc_ref =

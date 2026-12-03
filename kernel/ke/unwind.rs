@@ -253,7 +253,7 @@ pub unsafe extern "C" fn RtlCaptureStackBackTrace(
 #[allow(non_snake_case, clippy::too_many_arguments)]
 pub extern "C" fn KeCapturePersistentThreadState(
     _context: *mut core::ffi::c_void,
-    _thread: *mut core::ffi::c_void,
+    _thread: *mut crate::ke::thread::Thread,
     _bugcheck_code: u32,
     _param1: usize,
     _param2: usize,

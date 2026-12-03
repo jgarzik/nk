@@ -1156,7 +1156,7 @@ unsafe fn finish(irp: *mut IRP, priority_boost: i8) {
                 core::ptr::addr_of_mut!((*priv_block).deferred.apc).cast::<nk_ntabi::ke::KAPC>();
             ke::apc::KeInitializeApc(
                 apc,
-                thread.cast(),
+                thread,
                 u32::from((*irp).ApcEnvironment as u8),
                 Some(iop_complete_request),
                 Some(iop_complete_rundown),
@@ -1233,11 +1233,10 @@ pub unsafe extern "C" fn IoQueueThreadIrp(irp: *mut IRP) {
 ///
 /// # Safety
 /// `thread` is the exiting `ETHREAD`, called at `PASSIVE_LEVEL`.
-pub unsafe fn cancel_thread_irps(thread: *mut u8) {
+pub unsafe fn cancel_thread_irps(thread: *mut ke::thread::Thread) {
     if thread.is_null() {
         return;
     }
-    let thread = thread.cast::<ke::thread::Thread>();
     let mut batch = CancelBatch::new();
     // SAFETY: `thread` is live; `with_irp_list` guards its intrusive `irp_list`.
     unsafe {

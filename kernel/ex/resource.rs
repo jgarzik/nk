@@ -293,7 +293,7 @@ unsafe fn acquire(resource: *mut ERESOURCE, may_wait: bool, how: Option<Shared>)
                             crate::ps::cid::try_reference_thread_by_body(owner_id)
                     {
                         // SAFETY: `owner_ref` keeps the owner `Thread` live.
-                        thread::boost_to_floor(owner_ref.body().cast(), my_prio);
+                        thread::boost_to_floor(owner_ref.as_ptr(), my_prio);
                     }
                     // The releaser that sets the event has made this
                     // thread an owner first.

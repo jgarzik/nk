@@ -168,6 +168,12 @@ pub struct Thread {
     start_claimed: AtomicU8,
 }
 
+// SAFETY: every `THREAD_TYPE` object is allocated with `size_of::<Thread>()`
+// at 16-byte alignment with `ETHREAD` bytes at offset 0.
+unsafe impl ob::object::TypedBody for Thread {
+    const TYPE: &'static ob::object::ObjectType = &ob::object::THREAD_TYPE;
+}
+
 /// Stack-allocated node linking an in-flight Win32k shadow syscall's pinned
 /// `Arc<ShadowTable>` onto the running thread's `shadow_pin_head` chain.
 #[repr(C)]
@@ -858,7 +864,7 @@ pub unsafe fn publish_cid(thread: *mut Thread) {
             return;
         }
         let tid = field::<[u64; 2]>(thread, layout::CID).read()[1];
-        crate::ps::cid::insert_thread(tid, thread.cast());
+        crate::ps::cid::insert_thread(tid, thread);
     }
 }
 
@@ -1495,7 +1501,7 @@ pub extern "C" fn NtAlertThreadByThreadId(
         Ok(t) => t,
         Err(st) => return st,
     };
-    let th = target.body().cast::<Thread>();
+    let th = target.as_ptr();
     // SAFETY: `target` holds a live `ETHREAD` reference.
     unsafe {
         super::wait::KeSetEvent(&raw mut (*th).tid_alert_event, 0, 0);
@@ -2655,10 +2661,7 @@ pub unsafe fn set_priority(thread: *mut Thread, new: u8) -> u8 {
 /// # Safety
 /// `thread` is a live thread; `user_time` is null or writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeQueryRuntimeThread(
-    _thread: *mut core::ffi::c_void,
-    user_time: *mut u32,
-) -> u32 {
+pub unsafe extern "C" fn KeQueryRuntimeThread(_thread: *mut Thread, user_time: *mut u32) -> u32 {
     if !user_time.is_null() {
         // SAFETY: per the contract.
         unsafe { user_time.write(0) };
@@ -2764,12 +2767,12 @@ pub unsafe fn set_base_priority(thread: *mut Thread, increment: i32) -> i32 {
 /// # Safety
 /// `thread` is a thread object.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeSetPriorityThread(thread: *mut core::ffi::c_void, new: i32) -> i32 {
+pub unsafe extern "C" fn KeSetPriorityThread(thread: *mut Thread, new: i32) -> i32 {
     if !(0..32).contains(&new) {
         crate::kd::bugcheck(format_args!("KeSetPriorityThread: {new} is not a priority"));
     }
     // SAFETY: per the contract.
-    i32::from(unsafe { set_priority(thread.cast(), new as u8) })
+    i32::from(unsafe { set_priority(thread, new as u8) })
 }
 
 /// `KeQueryPriorityThread`: return the current scheduling priority of `thread`
@@ -2778,7 +2781,7 @@ pub unsafe extern "C" fn KeSetPriorityThread(thread: *mut core::ffi::c_void, new
 /// # Safety
 /// `thread` is a live `KTHREAD`/`ETHREAD`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeQueryPriorityThread(thread: *mut core::ffi::c_void) -> i32 {
+pub unsafe extern "C" fn KeQueryPriorityThread(thread: *mut Thread) -> i32 {
     if thread.is_null() {
         return 8;
     }
@@ -2798,7 +2801,7 @@ pub unsafe extern "C" fn KeQueryPriorityThread(thread: *mut core::ffi::c_void) -
 /// # Safety
 /// `thread` is a live `KTHREAD`/`ETHREAD`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeQueryEffectivePriorityThread(thread: *mut core::ffi::c_void) -> i32 {
+pub unsafe extern "C" fn KeQueryEffectivePriorityThread(thread: *mut Thread) -> i32 {
     // SAFETY: per caller contract.
     unsafe { KeQueryPriorityThread(thread) }
 }
@@ -2809,12 +2812,9 @@ pub unsafe extern "C" fn KeQueryEffectivePriorityThread(thread: *mut core::ffi::
 /// # Safety
 /// `thread` is a live thread object.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeSetActualBasePriorityThread(
-    thread: *mut core::ffi::c_void,
-    new: i32,
-) -> i32 {
+pub unsafe extern "C" fn KeSetActualBasePriorityThread(thread: *mut Thread, new: i32) -> i32 {
     let clamped = new.clamp(1, 31) as u8;
-    let th = thread.cast::<Thread>();
+    let th = thread;
     // SAFETY: per the contract; serialize base/current priority updates under
     // the thread's `ObjectLock` at `DISPATCH_LEVEL`.
     unsafe {
@@ -2837,12 +2837,9 @@ pub unsafe extern "C" fn KeSetActualBasePriorityThread(
 /// # Safety
 /// `thread` is a live thread object.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeSetBasePriorityThread(
-    thread: *mut core::ffi::c_void,
-    increment: i32,
-) -> i32 {
+pub unsafe extern "C" fn KeSetBasePriorityThread(thread: *mut Thread, increment: i32) -> i32 {
     // SAFETY: per the contract.
-    unsafe { set_base_priority(thread.cast(), increment) }
+    unsafe { set_base_priority(thread, increment) }
 }
 
 /// [`KeSetIdealProcessorThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-kesetidealprocessorthread):
@@ -2851,10 +2848,7 @@ pub unsafe extern "C" fn KeSetBasePriorityThread(
 /// # Safety
 /// `thread` is a live thread object.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeSetIdealProcessorThread(
-    thread: *mut core::ffi::c_void,
-    processor: i8,
-) -> i8 {
+pub unsafe extern "C" fn KeSetIdealProcessorThread(thread: *mut Thread, processor: i8) -> i8 {
     let active = super::smp::online_count() as u32;
     let target = if processor < 0 || (processor as u32) >= active {
         0u32
@@ -2863,8 +2857,8 @@ pub unsafe extern "C" fn KeSetIdealProcessorThread(
     };
     // SAFETY: per the contract; `IDEAL_PROCESSOR` is a 4-byte aligned `AtomicU32`.
     unsafe {
-        AtomicU32::from_ptr(field(thread.cast(), layout::IDEAL_PROCESSOR))
-            .swap(target, Ordering::AcqRel) as i8
+        AtomicU32::from_ptr(field(thread, layout::IDEAL_PROCESSOR)).swap(target, Ordering::AcqRel)
+            as i8
     }
 }
 
@@ -2876,7 +2870,7 @@ pub unsafe extern "C" fn KeSetIdealProcessorThread(
 /// `thread` is a live thread object; `cycle_time_stamp` is null or writable.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn KeQueryTotalCycleTimeThread(
-    _thread: *mut core::ffi::c_void,
+    _thread: *mut Thread,
     cycle_time_stamp: *mut u64,
 ) -> u64 {
     let now = arch::counter();

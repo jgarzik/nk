@@ -158,7 +158,7 @@ unsafe fn process_list(buffer: *mut u8, buffer_orig: *mut u8, length: u32) -> (N
     entries.sort_unstable_by_key(|e| e.pid);
 
     for t in &threads {
-        let ptr = t.body();
+        let ptr = t.as_ptr().cast::<u8>();
         // SAFETY: `t` holds a live reference to an `ETHREAD`.
         let cid = unsafe {
             ptr.add(nk_ntabi::thread::CID)
@@ -1429,7 +1429,7 @@ pub unsafe extern "C" fn NtSetSystemInformation(
             Ok(r) => r,
             Err(st) => return st,
         };
-        let mut thread_ptr: *mut c_void = core::ptr::null_mut();
+        let mut thread_ptr: *mut crate::ke::thread::Thread = core::ptr::null_mut();
         // SAFETY: local output pointer.
         let st = unsafe {
             crate::ps::cid::PsLookupThreadByThreadId(req.ClientId.UniqueThread, &raw mut thread_ptr)
@@ -1437,7 +1437,7 @@ pub unsafe extern "C" fn NtSetSystemInformation(
         if nt_success(st) && !thread_ptr.is_null() {
             // SAFETY: `thread_ptr` is a referenced `ETHREAD`.
             unsafe {
-                crate::ke::thread::KeSetPriorityThread(thread_ptr.cast(), req.Priority);
+                crate::ke::thread::KeSetPriorityThread(thread_ptr, req.Priority);
                 crate::ob::object::dereference(thread_ptr.cast());
             }
         }

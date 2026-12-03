@@ -178,14 +178,14 @@ pub unsafe extern "C" fn thread_deleted(body: *mut c_void) {
 /// `thread` is a thread the caller holds a reference to, or the
 /// running thread; the three results are writable.
 pub unsafe extern "C" fn PsReferenceImpersonationToken(
-    thread: *mut c_void,
+    thread: *mut thread::Thread,
     copy_on_open: *mut u8,
     effective_only: *mut u8,
     level: *mut u32,
 ) -> *mut c_void {
     // SAFETY: per the contract.
     unsafe {
-        let Some(found) = reference(thread.cast()) else {
+        let Some(found) = reference(thread) else {
             return core::ptr::null_mut();
         };
         copy_on_open.write(u8::from(found.copy_on_open));
@@ -223,7 +223,7 @@ pub extern "C" fn PsRevertToSelf() {
 /// `target_thread` is a live `ETHREAD`; `token` is null or a live `TOKEN_TYPE`
 /// object.
 pub unsafe extern "C" fn PsImpersonateClient(
-    target_thread: *mut c_void,
+    target_thread: *mut thread::Thread,
     token: *mut c_void,
     copy_on_open: u8,
     effective_only: u8,
@@ -244,7 +244,7 @@ pub unsafe extern "C" fn PsImpersonateClient(
         })
     };
     // SAFETY: per the contract.
-    unsafe { set(target_thread.cast(), imp) };
+    unsafe { set(target_thread, imp) };
     STATUS_SUCCESS
 }
 
@@ -277,7 +277,7 @@ pub unsafe extern "C" fn PsImpersonateClient(
 /// running thread; `qos` points to a quality of service; `context` is
 /// writable for a `SECURITY_CLIENT_CONTEXT`.
 pub unsafe extern "C" fn SeCreateClientSecurity(
-    thread: *mut c_void,
+    thread: *mut thread::Thread,
     qos: *const SECURITY_QUALITY_OF_SERVICE,
     remote_session: u8,
     context: *mut SECURITY_CLIENT_CONTEXT,
@@ -289,7 +289,7 @@ pub unsafe extern "C" fn SeCreateClientSecurity(
         if asked.ContextTrackingMode > 1 || asked.ImpersonationLevel > SECURITY_DELEGATION {
             return STATUS_INVALID_PARAMETER;
         }
-        let (client, mut effective_only) = match reference(thread.cast()) {
+        let (client, mut effective_only) = match reference(thread) {
             Some(worn) => {
                 if worn.level < SECURITY_IMPERSONATION || asked.ImpersonationLevel > worn.level {
                     object::dereference(worn.token);
@@ -414,7 +414,7 @@ pub unsafe extern "C" fn SeCreateClientSecurityFromSubjectContext(
 /// a reference to.
 pub unsafe extern "C" fn SeImpersonateClientEx(
     context: *const SECURITY_CLIENT_CONTEXT,
-    server_thread: *mut c_void,
+    server_thread: *mut thread::Thread,
 ) -> NTSTATUS {
     // SAFETY: per the contract: the context holds a reference to its
     // token.
@@ -428,7 +428,7 @@ pub unsafe extern "C" fn SeImpersonateClientEx(
         let thread = if server_thread.is_null() {
             thread::current()
         } else {
-            server_thread.cast()
+            server_thread
         };
         set(
             thread,
