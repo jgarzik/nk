@@ -160,6 +160,7 @@ pub extern "C" fn PoUnregisterPowerSettingCallback(handle: *mut c_void) -> NTSTA
         Unregistered::Gone | Unregistered::WhenItReturns => STATUS_SUCCESS,
         Unregistered::Invalid => STATUS_INVALID_PARAMETER,
         Unregistered::Wait => {
+            ke::irql::expect_passive("PoUnregisterPowerSettingCallback");
             // SAFETY: the event above, which the worker sets when the
             // callback has returned and the registration is gone.
             unsafe { ke::wait::wait(Some((&raw mut returned).cast()), None) };
@@ -194,18 +195,23 @@ pub unsafe extern "C" fn PoRegisterCoalescingCallback(
     handle: *mut *mut c_void,
     context: *mut c_void,
 ) -> NTSTATUS {
-    let mut power = POWER.lock();
-    if power.coalescing.try_reserve(1).is_err() {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    power.coalescing_made += 1;
-    let registered = power.coalescing_made << 4;
-    power.coalescing.push(Coalescing {
-        handle: registered,
-        callback: callback.addr(),
-        client_owns_disk: client_owns_disk != 0,
-        context: context.addr(),
-    });
+    let registered = {
+        let mut power = POWER.lock();
+        if power.coalescing.try_reserve(1).is_err() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        power.coalescing_made += 1;
+        let registered = power.coalescing_made << 4;
+        power.coalescing.push(Coalescing {
+            handle: registered,
+            callback: callback.addr(),
+            client_owns_disk: client_owns_disk != 0,
+            context: context.addr(),
+        });
+        registered
+    };
+    // Write caller output outside `POWER` spinlock so a paged-pool output
+    // address cannot fault at `DISPATCH_LEVEL`.
     // SAFETY: per the contract.
     unsafe { handle.write(core::ptr::without_provenance_mut(registered)) };
     STATUS_SUCCESS

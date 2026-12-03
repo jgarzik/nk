@@ -177,9 +177,9 @@ unsafe extern "C" fn file_system_control(
                 let mut state = (*vcb).state.lock();
                 if state.locked_by.is_null() && state.open_count == 1 {
                     state.locked_by = file;
-                    let vpb = (*vcb).vpb;
-                    drop(state);
-                    super::mount::set_vpb_locked(vpb, true);
+                    // Update `VPB_LOCKED` under `Vcb::state` (`Band 0 -> Band 1 Vpb`)
+                    // so concurrent lock/unlock cannot invert `VPB_LOCKED` vs `locked_by`.
+                    super::mount::set_vpb_locked((*vcb).vpb, true);
                     STATUS_SUCCESS
                 } else {
                     STATUS_ACCESS_DENIED
@@ -189,9 +189,7 @@ unsafe extern "C" fn file_system_control(
                 let mut state = (*vcb).state.lock();
                 if state.locked_by == file {
                     state.locked_by = core::ptr::null_mut();
-                    let vpb = (*vcb).vpb;
-                    drop(state);
-                    super::mount::set_vpb_locked(vpb, false);
+                    super::mount::set_vpb_locked((*vcb).vpb, false);
                     STATUS_SUCCESS
                 } else {
                     STATUS_ACCESS_DENIED
@@ -390,16 +388,13 @@ unsafe extern "C" fn cleanup(volume: *mut DEVICE_OBJECT, request: *mut IRP) -> N
             share::IoRemoveShareAccess(file, &raw mut state.share);
             state.open_count -= 1;
         }
-        let unlock_vpb = if state.locked_by == file {
+        if state.locked_by == file {
             state.locked_by = core::ptr::null_mut();
-            (*vcb).vpb
-        } else {
-            core::ptr::null_mut()
-        };
-        drop(state);
-        if !unlock_vpb.is_null() {
-            super::mount::set_vpb_locked(unlock_vpb, false);
+            if !(*vcb).vpb.is_null() {
+                super::mount::set_vpb_locked((*vcb).vpb, false);
+            }
         }
+        drop(state);
         complete(request, STATUS_SUCCESS, 0)
     }
 }

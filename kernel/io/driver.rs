@@ -222,6 +222,32 @@ unsafe impl Send for ExtendedService {}
 static EXTENDED_SERVICES: SpinLock<Vec<ExtendedService>> =
     SpinLock::new(Rank::TableLeaf, Vec::new());
 
+/// Atomically set `bits` in `(*driver).Flags`.
+///
+/// # Safety
+/// `driver` is a live `DRIVER_OBJECT`.
+#[inline]
+pub unsafe fn set_driver_flags(driver: *mut DRIVER_OBJECT, bits: u32) {
+    // SAFETY: per the contract; `Flags` is 4-byte aligned in `DRIVER_OBJECT`.
+    unsafe {
+        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*driver).Flags)
+            .fetch_or(bits, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Atomically clear `bits` in `(*driver).Flags`.
+///
+/// # Safety
+/// `driver` is a live `DRIVER_OBJECT`.
+#[inline]
+pub unsafe fn clear_driver_flags(driver: *mut DRIVER_OBJECT, bits: u32) {
+    // SAFETY: per the contract; `Flags` is 4-byte aligned in `DRIVER_OBJECT`.
+    unsafe {
+        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*driver).Flags)
+            .fetch_and(!bits, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Load a kernel subsystem driver for `NtSetSystemInformation(38 /* SystemExtendServiceTableInformation */)`,
 /// or re-invoke its `DriverEntry` in the caller's session context if it is
 /// already loaded (as Windows does when `smss.exe` initializes Session 1+ with
@@ -338,12 +364,15 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
         ) as u32 as NTSTATUS
     };
     if nt_success(status) {
-        EXTENDED_SERVICES.lock().push(ExtendedService {
-            leaf: alloc::string::String::from(leaf),
-            entry: entry_addr,
-            object,
-            _reg_path: reg_path,
-        });
+        let mut list = EXTENDED_SERVICES.lock();
+        if !list.iter().any(|e| e.leaf.eq_ignore_ascii_case(leaf)) {
+            list.push(ExtendedService {
+                leaf: alloc::string::String::from(leaf),
+                entry: entry_addr,
+                object,
+                _reg_path: reg_path,
+            });
+        }
     } else {
         // SAFETY: `object` is live; drain any queued reinit entries before
         // releasing the creator reference (LDR-1/LDR-2).
@@ -544,14 +573,11 @@ pub(super) fn load(
         return Err(DriverError::EntryFailed(status));
     }
     // SAFETY: the driver object and its device list are live; devices made
-    // during entry become usable now. Discard `INIT` pages (LDR-4) right after
-    // `DriverEntry` succeeds so no writable+executable `INIT` pages survive.
+    // during entry become usable now (walked under `device::DATABASE`).
+    // Discard `INIT` pages (LDR-4) right after `DriverEntry` succeeds so no
+    // writable+executable `INIT` pages survive.
     unsafe {
-        let mut device = (*object).DeviceObject;
-        while !device.is_null() {
-            (*device).Flags &= !DO_DEVICE_INITIALIZING;
-            device = (*device).NextDevice;
-        }
+        super::device::mark_driver_devices_initialized(object);
         if let Some(img) = image_ref(body) {
             ldr::discard_init(img);
         }
@@ -1362,11 +1388,14 @@ unsafe fn register_reinitialize(
     // object until its routine has been called.
     unsafe {
         ob::object::reference(driver.cast());
-        (*driver).Flags |= if boot {
-            DRVO_BOOTREINIT_REGISTERED
-        } else {
-            DRVO_REINIT_REGISTERED
-        };
+        set_driver_flags(
+            driver,
+            if boot {
+                DRVO_BOOTREINIT_REGISTERED
+            } else {
+                DRVO_REINIT_REGISTERED
+            },
+        );
     }
     queue.push(Reinitialize {
         driver,
@@ -1427,7 +1456,7 @@ unsafe fn call_reinitialize(entry: Reinitialize, flag: u32) {
         let extension = (*entry.driver).DriverExtension;
         (*extension).Count += 1;
         let count = (*extension).Count;
-        (*entry.driver).Flags &= !flag;
+        clear_driver_flags(entry.driver, flag);
         seh::call(
             entry.routine,
             [entry.driver.addr(), entry.context, count as usize, 0],
@@ -1475,7 +1504,7 @@ pub(crate) unsafe fn drain_reinitialize(driver: *mut DRIVER_OBJECT) -> usize {
         // SAFETY: per the contract; `removed` balances the OB references taken
         // in `register_reinitialize`.
         unsafe {
-            (*driver).Flags &= !(DRVO_BOOTREINIT_REGISTERED | DRVO_REINIT_REGISTERED);
+            clear_driver_flags(driver, DRVO_BOOTREINIT_REGISTERED | DRVO_REINIT_REGISTERED);
             for _ in 0..removed {
                 ob::object::dereference(driver.cast());
             }

@@ -550,11 +550,8 @@ unsafe fn create_stream_file_object(
             unreachable!("ExRaiseStatus returned");
         };
         let stream = body.cast::<FILE_OBJECT>();
-        let vpb = (*device).Vpb.cast::<VPB>();
         device::reference(device);
-        if !vpb.is_null() {
-            super::mount::reference(vpb);
-        }
+        let vpb = super::mount::reference_of_device(device);
         (*stream).Type = IO_TYPE_FILE;
         (*stream).Size = size_of::<FILE_OBJECT>() as i16;
         (*stream).DeviceObject = device;

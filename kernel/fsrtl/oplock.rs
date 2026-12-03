@@ -207,10 +207,16 @@ unsafe fn mark_pending_and_arm_cancel(irp: *mut IRP) -> bool {
             cancel_oplock_irp as *const () as *mut c_void,
             Ordering::SeqCst,
         );
-        if core::ptr::read_volatile(&raw const (*irp).Cancel) != 0 {
+        if crate::io::irp::cancel_flag(irp).load(Ordering::SeqCst) != 0 {
             let prev = AtomicPtr::from_ptr(&raw mut (*irp).CancelRoutine)
                 .swap(core::ptr::null_mut(), Ordering::SeqCst);
-            return prev.is_null();
+            if !prev.is_null() {
+                if !loc.is_null() {
+                    (*loc).Control &= !SL_PENDING_RETURNED;
+                }
+                return false;
+            }
+            return true;
         }
         true
     }

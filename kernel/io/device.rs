@@ -613,6 +613,49 @@ pub unsafe fn top(device: *mut DEVICE_OBJECT) -> *mut DEVICE_OBJECT {
     unsafe { top_locked(device) }
 }
 
+/// Atomically set `bits` in `(*device).Flags`.
+///
+/// # Safety
+/// `device` is a live `DEVICE_OBJECT`.
+#[inline]
+pub unsafe fn set_device_flags(device: *mut DEVICE_OBJECT, bits: u32) {
+    // SAFETY: per the contract; `Flags` is 4-byte aligned in `DEVICE_OBJECT`.
+    unsafe {
+        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*device).Flags)
+            .fetch_or(bits, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Atomically clear `bits` in `(*device).Flags`.
+///
+/// # Safety
+/// `device` is a live `DEVICE_OBJECT`.
+#[inline]
+pub unsafe fn clear_device_flags(device: *mut DEVICE_OBJECT, bits: u32) {
+    // SAFETY: per the contract; `Flags` is 4-byte aligned in `DEVICE_OBJECT`.
+    unsafe {
+        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*device).Flags)
+            .fetch_and(!bits, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Clear `DO_DEVICE_INITIALIZING` on every device currently linked off
+/// `(*driver).DeviceObject` while holding `DATABASE`.
+///
+/// # Safety
+/// `driver` is a live `DRIVER_OBJECT`.
+pub unsafe fn mark_driver_devices_initialized(driver: *mut DRIVER_OBJECT) {
+    let _database = DATABASE.lock();
+    // SAFETY: `DATABASE` protects `DRIVER_OBJECT.DeviceObject` and `NextDevice`.
+    unsafe {
+        let mut device = (*driver).DeviceObject;
+        while !device.is_null() {
+            clear_device_flags(device, DO_DEVICE_INITIALIZING);
+            device = (*device).NextDevice;
+        }
+    }
+}
+
 /// [`IoAttachDeviceToDeviceStack`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioattachdevicetodevicestack):
 /// put `source` on top of the stack `target` is in. Returns the device
 /// it was attached to, which was the top, or null if that device is
@@ -649,7 +692,7 @@ pub unsafe extern "C" fn IoAttachDeviceToDeviceStack(
         (*source).AlignmentRequirement = (*top).AlignmentRequirement;
         (*source).SectorSize = (*top).SectorSize;
         (*extra(source)).ExtensionFlags |= flags & DOE_START_PENDING;
-        (*source).Flags |= (*top).Flags & DO_DEVICE_IRP_REQUIRES_EXTENSION;
+        set_device_flags(source, (*top).Flags & DO_DEVICE_IRP_REQUIRES_EXTENSION);
         (*top).AttachedDevice = source;
         (*top).Spare1 = (*top).Spare1.wrapping_add(1);
         (*extra(source)).AttachedTo = top;
@@ -823,7 +866,8 @@ pub unsafe extern "C" fn IoGetBaseFileSystemDeviceObject(
     if file_object.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; read `(*dev).Vpb` under `VPB_LOCK` so a
+    // concurrent `dismount_raw` cannot swap and free `dev_vpb` mid-read.
     unsafe {
         let vpb = (*file_object).Vpb.cast::<VPB>();
         if !vpb.is_null() && !(*vpb).DeviceObject.is_null() {
@@ -831,9 +875,17 @@ pub unsafe extern "C" fn IoGetBaseFileSystemDeviceObject(
         }
         let dev = (*file_object).DeviceObject;
         if !dev.is_null() {
+            let mut irql = 0u8;
+            super::mount::IoAcquireVpbSpinLock(&raw mut irql);
             let dev_vpb = (*dev).Vpb.cast::<VPB>();
-            if !dev_vpb.is_null() && !(*dev_vpb).DeviceObject.is_null() {
-                return (*dev_vpb).DeviceObject;
+            let fs_dev = if !dev_vpb.is_null() && !(*dev_vpb).DeviceObject.is_null() {
+                (*dev_vpb).DeviceObject
+            } else {
+                core::ptr::null_mut()
+            };
+            super::mount::IoReleaseVpbSpinLock(irql);
+            if !fs_dev.is_null() {
+                return fs_dev;
             }
         }
         dev
@@ -1036,14 +1088,24 @@ const TAG_IO_TIMER: u32 = u32::from_le_bytes(*b"IoTm");
 pub type IoTimerRoutine = unsafe extern "C" fn(*mut DEVICE_OBJECT, *mut core::ffi::c_void);
 
 /// Per-device 1-second periodic timer state stored at `DEVICE_OBJECT.Timer`.
+/// `routine`, `context`, and `active` are synchronized by `lock` (`TableLeaf`)
+/// so concurrent `IoInitializeTimer`/`IoStartTimer`/`IoStopTimer`/`io_timer_dpc`
+/// calls never race.
+struct IoTimerState {
+    routine: IoTimerRoutine,
+    context: *mut core::ffi::c_void,
+    active: bool,
+}
+
+// SAFETY: accessed exclusively under `IoTimerBlock::state` (`SpinLock`).
+unsafe impl Send for IoTimerState {}
+
 #[repr(C)]
 struct IoTimerBlock {
     ktimer: nk_ntabi::ke::KTIMER,
     dpc: nk_ntabi::ke::KDPC,
     device: *mut DEVICE_OBJECT,
-    routine: IoTimerRoutine,
-    context: *mut core::ffi::c_void,
-    active: core::sync::atomic::AtomicBool,
+    state: SpinLock<IoTimerState>,
 }
 
 /// DPC firing once per second for an active [`IoTimerBlock`].
@@ -1060,14 +1122,11 @@ unsafe extern "C" fn io_timer_dpc(
     if block.is_null() {
         return;
     }
-    // SAFETY: `block` stays alive until `destroy_timer` cancels its timer.
+    // SAFETY: `block` stays alive until `destroy_timer` cancels its timer and
+    // flushes DPCs.
     let (active, device, routine, context) = unsafe {
-        (
-            (*block).active.load(core::sync::atomic::Ordering::Acquire),
-            (*block).device,
-            (*block).routine,
-            (*block).context,
-        )
+        let st = (*block).state.lock();
+        (st.active, (*block).device, st.routine, st.context)
     };
     if active {
         // SAFETY: invoking driver's registered `IO_TIMER_ROUTINE` at DISPATCH_LEVEL.
@@ -1084,9 +1143,7 @@ unsafe fn destroy_timer(device: *mut DEVICE_OBJECT) {
     unsafe {
         let block = (*device).Timer.cast::<IoTimerBlock>();
         if !block.is_null() {
-            (*block)
-                .active
-                .store(false, core::sync::atomic::Ordering::Release);
+            (*block).state.lock().active = false;
             crate::ke::timer::cancel_and_settle(&raw mut (*block).ktimer);
             crate::ke::dpc::KeFlushQueuedDpcs();
             (*device).Timer = core::ptr::null_mut();
@@ -1117,8 +1174,9 @@ pub unsafe extern "C" fn IoInitializeTimer(
         check(device, "IoInitializeTimer");
         let existing = (*device).Timer.cast::<IoTimerBlock>();
         if !existing.is_null() {
-            (*existing).routine = routine;
-            (*existing).context = context;
+            let mut st = (*existing).state.lock();
+            st.routine = routine;
+            st.context = context;
             return STATUS_SUCCESS;
         }
     }
@@ -1131,9 +1189,14 @@ pub unsafe extern "C" fn IoInitializeTimer(
         crate::ke::timer::KeInitializeTimer(&raw mut (*raw).ktimer);
         crate::ke::dpc::KeInitializeDpc(&raw mut (*raw).dpc, Some(io_timer_dpc), raw.cast());
         (*raw).device = device;
-        (*raw).routine = routine;
-        (*raw).context = context;
-        (*raw).active = core::sync::atomic::AtomicBool::new(false);
+        (&raw mut (*raw).state).write(SpinLock::new(
+            Rank::TableLeaf,
+            IoTimerState {
+                routine,
+                context,
+                active: false,
+            },
+        ));
         (*device).Timer = raw.cast();
     }
     STATUS_SUCCESS
@@ -1155,16 +1218,25 @@ pub unsafe extern "C" fn IoStartTimer(device: *mut DEVICE_OBJECT) {
         if block.is_null() {
             return;
         }
-        if !(*block)
-            .active
-            .swap(true, core::sync::atomic::Ordering::AcqRel)
-        {
+        let should_arm = {
+            let mut st = (*block).state.lock();
+            let was = st.active;
+            st.active = true;
+            !was
+        };
+        if should_arm {
             let _ = crate::ke::timer::KeSetTimerEx(
                 &raw mut (*block).ktimer,
                 -10_000_000, // 1 second relative
                 1000,        // 1000 ms period
                 &raw mut (*block).dpc,
             );
+            // Re-check `active` under lock: if `IoStopTimer` raced after we
+            // dropped `state.lock()` and before `KeSetTimerEx` armed the timer,
+            // cancel the newly armed timer now so it does not tick forever.
+            if !(*block).state.lock().active {
+                let _ = crate::ke::timer::KeCancelTimer(&raw mut (*block).ktimer);
+            }
         }
     }
 }
@@ -1185,9 +1257,7 @@ pub unsafe extern "C" fn IoStopTimer(device: *mut DEVICE_OBJECT) {
         if block.is_null() {
             return;
         }
-        (*block)
-            .active
-            .store(false, core::sync::atomic::Ordering::Release);
+        (*block).state.lock().active = false;
         let _ = crate::ke::timer::KeCancelTimer(&raw mut (*block).ktimer);
     }
 }

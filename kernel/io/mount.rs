@@ -157,17 +157,6 @@ pub unsafe extern "C" fn IoReleaseVpbSpinLock(irql: u8) {
     unsafe { VPB_LOCK.release_split(irql) };
 }
 
-/// Count one more reference to `vpb`: a stream file object's
-/// (`IoCreateStreamFileObject`).
-///
-/// # Safety
-/// `vpb` is a live block.
-pub unsafe fn reference(vpb: *mut VPB) {
-    let _lock = VPB_LOCK.lock();
-    // SAFETY: per the contract.
-    unsafe { (*vpb).ReferenceCount += 1 };
-}
-
 /// Give up an open's reference to `vpb`; the last one of a device being
 /// deleted or a dismounted RAW block deletes its RAW volume device (and frees
 /// the block when detached by [`dismount_raw`]).
@@ -192,15 +181,38 @@ pub unsafe fn release(vpb: *mut VPB) {
 /// `device`, which has a block, is being deleted (`IoDeleteDevice`,
 /// before it marks the device): its volume is dismounted now if nothing
 /// is open on it, else when the last open goes.
+/// Atomically read `(*device).Vpb` and increment its `ReferenceCount` under
+/// `VPB_LOCK`, returning null if `device` has no VPB.
+///
+/// # Safety
+/// `device` is a live `DEVICE_OBJECT`.
+pub unsafe fn reference_of_device(device: *mut DEVICE_OBJECT) -> *mut VPB {
+    let _lock = VPB_LOCK.lock();
+    // SAFETY: per the contract; `VPB_LOCK` prevents concurrent `dismount_raw`
+    // from swapping and freeing `(*device).Vpb` before `ReferenceCount` is bumped.
+    unsafe {
+        let vpb = (*device).Vpb.cast::<VPB>();
+        if !vpb.is_null() {
+            (*vpb).ReferenceCount += 1;
+        }
+        vpb
+    }
+}
+
+/// Mark `device`'s VPB pending removal and dismount RAW if idle.
 ///
 /// # Safety
 /// `device` is a live device with a volume parameter block. Called at
 /// `PASSIVE_LEVEL`, with no lock held.
 pub unsafe fn device_deleted(device: *mut DEVICE_OBJECT) {
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; read `(*device).Vpb` INSIDE `VPB_LOCK` so a
+    // concurrent `dismount_raw` cannot free it before `VPB_LOCK` is acquired.
     let (volume, free_vpb) = unsafe {
-        let vpb = (*device).Vpb.cast::<VPB>();
         let _lock = VPB_LOCK.lock();
+        let vpb = (*device).Vpb.cast::<VPB>();
+        if vpb.is_null() {
+            return;
+        }
         (*vpb).Flags |= VPB_REMOVE_PENDING;
         take_if_free(vpb)
     };
@@ -348,15 +360,16 @@ pub unsafe extern "C" fn IoVerifyVolume(
                     (vpb, core::ptr::null_mut())
                 } else {
                     let dev = (*vpb).DeviceObject;
-                    // Hold an OB reference across `VPB_LOCK` release so a
-                    // concurrent dismount/delete cannot free `fs_dev` before
-                    // `IoGetAttachedDeviceReference` touches it (IO-3, IO-5).
+                    // Pin BOTH `fs_dev` (OB ref) AND `vpb` (`ReferenceCount`)
+                    // across `VPB_LOCK` release so a concurrent `dismount_raw`
+                    // cannot free `vpb` while the FS handles `IRP_MN_VERIFY_VOLUME`.
+                    (*vpb).ReferenceCount += 1;
                     object::reference(dev.cast());
                     (vpb, dev)
                 }
             };
             if vpb.is_null() {
-                (*device).Flags &= !DO_VERIFY_VOLUME;
+                iodev::clear_device_flags(device, DO_VERIFY_VOLUME);
                 return (STATUS_SUCCESS, false);
             }
             if fs_dev.is_null() {
@@ -365,6 +378,7 @@ pub unsafe extern "C" fn IoVerifyVolume(
             let target = iodev::IoGetAttachedDeviceReference(fs_dev);
             object::dereference(fs_dev.cast());
             if target.is_null() {
+                release(vpb);
                 return (STATUS_SUCCESS, true);
             }
             let mut event = core::mem::zeroed::<KEVENT>();
@@ -376,6 +390,7 @@ pub unsafe extern "C" fn IoVerifyVolume(
             let request = irp::alloc((*target).StackSize);
             if request.is_null() {
                 object::dereference(target.cast());
+                release(vpb);
                 return (STATUS_INSUFFICIENT_RESOURCES, false);
             }
             (*request).Flags = IRP_MOUNT_COMPLETION | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO;
@@ -401,7 +416,8 @@ pub unsafe extern "C" fn IoVerifyVolume(
             }
             object::dereference(target.cast());
             if nt_success(st) {
-                (*device).Flags &= !DO_VERIFY_VOLUME;
+                release(vpb);
+                iodev::clear_device_flags(device, DO_VERIFY_VOLUME);
                 (st, false)
             } else if st == STATUS_WRONG_VOLUME {
                 // Swap in a fresh unmounted VPB under `VPB_LOCK` so existing
@@ -414,6 +430,7 @@ pub unsafe extern "C" fn IoVerifyVolume(
                 let mut free_old: *mut VPB = core::ptr::null_mut();
                 {
                     let _lock = VPB_LOCK.lock();
+                    (*vpb).ReferenceCount = (*vpb).ReferenceCount.saturating_sub(1);
                     let current_vpb = (*device).Vpb.cast::<VPB>();
                     if !current_vpb.is_null() {
                         (*current_vpb).Flags &= !VPB_MOUNTED;
@@ -429,6 +446,18 @@ pub unsafe extern "C" fn IoVerifyVolume(
                             if free_vpb {
                                 free_old = current_vpb;
                             }
+                        } else if current_vpb != vpb {
+                            let (vol, free_vpb) = take_if_free(vpb);
+                            dismount_vol = vol;
+                            if free_vpb {
+                                free_old = vpb;
+                            }
+                        }
+                    } else {
+                        let (vol, free_vpb) = take_if_free(vpb);
+                        dismount_vol = vol;
+                        if free_vpb {
+                            free_old = vpb;
                         }
                     }
                 }
@@ -441,6 +470,7 @@ pub unsafe extern "C" fn IoVerifyVolume(
                 }
                 (st, true)
             } else {
+                release(vpb);
                 (st, false)
             }
         })();

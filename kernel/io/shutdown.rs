@@ -51,7 +51,7 @@ unsafe fn register(device: *mut DEVICE_OBJECT, last_chance: bool) -> NTSTATUS {
     // SAFETY: per the contract; the queue's reference keeps the object.
     unsafe {
         object::reference(device.cast());
-        (*device).Flags |= DO_SHUTDOWN_REGISTERED;
+        super::device::set_device_flags(device, DO_SHUTDOWN_REGISTERED);
     }
     queue.push(Device(device));
     STATUS_SUCCESS
@@ -92,11 +92,14 @@ pub unsafe extern "C" fn IoUnregisterShutdownNotification(device: *mut DEVICE_OB
         let before = queues.0.len() + queues.1.len();
         queues.0.retain(|&d| d != Device(device));
         queues.1.retain(|&d| d != Device(device));
+        // Clear `DO_SHUTDOWN_REGISTERED` INSIDE `QUEUES` so a concurrent
+        // `IoRegisterShutdownNotification` cannot have its flag wiped.
+        // SAFETY: per the contract.
+        unsafe { super::device::clear_device_flags(device, DO_SHUTDOWN_REGISTERED) };
         before - queues.0.len() - queues.1.len()
     };
     // SAFETY: per the contract; each entry held a reference.
     unsafe {
-        (*device).Flags &= !DO_SHUTDOWN_REGISTERED;
         for _ in 0..removed {
             object::dereference(device.cast());
         }
@@ -139,12 +142,19 @@ pub fn shutdown_system() {
             // a driver's dispatch routine.
             let next = {
                 let mut queues = QUEUES.lock();
-                let queue = if last_chance {
-                    &mut queues.1
+                let popped = if last_chance {
+                    queues.1.pop()
                 } else {
-                    &mut queues.0
+                    queues.0.pop()
                 };
-                queue.pop()
+                if let Some(Device(dev)) = popped
+                    && !queues.0.contains(&Device(dev))
+                    && !queues.1.contains(&Device(dev))
+                {
+                    // SAFETY: `dev` is pinned by the queue's reference.
+                    unsafe { super::device::clear_device_flags(dev, DO_SHUTDOWN_REGISTERED) };
+                }
+                popped
             };
             let Some(Device(device)) = next else { break };
             // SAFETY: the queue's reference, now ours, keeps the device.
@@ -158,7 +168,6 @@ pub fn shutdown_system() {
             }
             // SAFETY: as above.
             unsafe {
-                (*device).Flags &= !DO_SHUTDOWN_REGISTERED;
                 object::dereference(device.cast());
             }
         }

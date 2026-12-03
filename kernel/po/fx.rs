@@ -851,6 +851,27 @@ unsafe fn settle(handle: *mut c_void, index: u32, blocking: bool, other_thread: 
     }
 }
 
+/// RAII pin holding an increment on `Fx::serving` so concurrent
+/// `PoFxUnregisterDevice` / `abandon_device` waits until post-lock
+/// `signal_rest` / `settle` operations finish touching `Fx` and `Part::rest`.
+struct ServingPin(*mut c_void);
+
+impl Drop for ServingPin {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was pinned by incrementing `fx.serving` under `POWER`.
+        let leaving = unsafe {
+            locked(self.0, |_, fx| {
+                fx.serving -= 1;
+                if fx.serving == 0 { fx.leaving } else { 0 }
+            })
+        };
+        if leaving != 0 {
+            // SAFETY: stack `KEVENT` of thread waiting in `finish_unregister`.
+            unsafe { ke::wait::KeSetEvent(leaving as *mut KEVENT, 0, 0) };
+        }
+    }
+}
+
 /// [`PoFxActivateComponent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxactivatecomponent):
 /// the driver is about to use component `index`. If the component was
 /// idle the driver's `ComponentActiveConditionCallback` is called: in
@@ -873,11 +894,14 @@ pub unsafe extern "C" fn PoFxActivateComponent(handle: *mut c_void, index: u32, 
     let rest_ev = with("PoFxActivateComponent", handle, |_, fx| {
         let part = part(fx, handle, index);
         part.state.activate();
-        rest_event_if_ready(part)
+        let rest_ev = rest_event_if_ready(part);
+        fx.serving += 1;
+        rest_ev
     });
-    // SAFETY: the device was found registered, with this component.
+    let _pin = ServingPin(handle);
+    // SAFETY: `fx.serving` keeps `Fx` and `Part::rest` alive until `_pin` drops.
     unsafe { signal_rest(rest_ev) };
-    // SAFETY: the device was found registered, with this component.
+    // SAFETY: as above.
     unsafe { settle(handle, index, blocking, other_thread) };
 }
 
@@ -904,11 +928,14 @@ pub unsafe extern "C" fn PoFxIdleComponent(handle: *mut c_void, index: u32, flag
         if part.state.idle().is_err() {
             misuse(FX_NOT_ACTIVATED, handle.addr(), 0, 0);
         }
-        rest_event_if_ready(part)
+        let rest_ev = rest_event_if_ready(part);
+        fx.serving += 1;
+        rest_ev
     });
-    // SAFETY: the device was found registered, with this component.
+    let _pin = ServingPin(handle);
+    // SAFETY: `fx.serving` keeps `Fx` and `Part::rest` alive until `_pin` drops.
     unsafe { signal_rest(rest_ev) };
-    // SAFETY: the device was found registered, with this component.
+    // SAFETY: as above.
     unsafe { settle(handle, index, blocking, other_thread) };
 }
 
@@ -930,10 +957,13 @@ pub unsafe extern "C" fn PoFxCompleteIdleCondition(handle: *mut c_void, index: u
         // The transition is over (the callback had returned) and
         // something is owed: not from inside the driver's own call.
         let owed = part.state.settled().is_some() && !part.state.at_rest();
+        fx.serving += 1;
         (owed && enqueue(power, fx, handle), rest_ev)
     });
-    // SAFETY: the device was found registered, with this component.
+    let _pin = ServingPin(handle);
+    // SAFETY: `fx.serving` keeps `Fx` and `Part::rest` alive until `_pin` drops.
     unsafe { signal_rest(rest_ev) };
+    drop(_pin);
     if start {
         start_worker();
     }

@@ -98,13 +98,12 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
         if op.acquire {
             KeEnterCriticalRegion();
         }
-        let guard = if op.acquire {
-            Guard::Undo {
-                undo: leave_critical_region_unwind,
-                context: core::ptr::null_mut(),
-            }
-        } else {
-            Guard::Nothing
+        // Both acquire (if callback unwinds) and release (so the critical
+        // region entered by the matching acquire is always left on unwind)
+        // need `leave_critical_region_unwind`.
+        let guard = Guard::Undo {
+            undo: leave_critical_region_unwind,
+            context: core::ptr::null_mut(),
         };
         let base = target_device(file);
         let driver = (*base).DriverObject;
@@ -486,11 +485,15 @@ pub fn release_for_mod_write(file: *mut FILE_OBJECT, resource: *mut nk_ntabi::ex
         let post = routine(callbacks, PRE_RELEASE_FOR_MODIFIED_PAGE_WRITER + 8);
         let mut status = STATUS_SUCCESS;
         let mut done = false;
+        let guard = Guard::Undo {
+            undo: leave_critical_region_unwind,
+            context: core::ptr::null_mut(),
+        };
         if let Some(pre_fn) = pre {
             status = seh::call(
                 pre_fn,
                 [(&raw mut data).addr(), (&raw mut context).addr(), 0, 0],
-                &Guard::Nothing,
+                &guard,
             ) as i32;
             if status == STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY {
                 status = STATUS_SUCCESS;
@@ -507,11 +510,8 @@ pub fn release_for_mod_write(file: *mut FILE_OBJECT, resource: *mut nk_ntabi::ex
         if !done {
             status = STATUS_INVALID_DEVICE_REQUEST;
             if let Some(fast) = routine(fast_io, FAST_IO_RELEASE_FOR_MOD_WRITE) {
-                status = seh::call(
-                    fast,
-                    [file.addr(), resource.addr(), base.addr(), 0],
-                    &Guard::Nothing,
-                ) as i32;
+                status =
+                    seh::call(fast, [file.addr(), resource.addr(), base.addr(), 0], &guard) as i32;
             }
             if status == STATUS_INVALID_DEVICE_REQUEST {
                 if !resource.is_null() {
@@ -529,7 +529,7 @@ pub fn release_for_mod_write(file: *mut FILE_OBJECT, resource: *mut nk_ntabi::ex
                     context.addr(),
                     0,
                 ],
-                &Guard::Nothing,
+                &guard,
             );
         }
         KeLeaveCriticalRegion();
