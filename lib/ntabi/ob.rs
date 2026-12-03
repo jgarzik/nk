@@ -66,8 +66,85 @@ pub struct OBJECT_SYMBOLIC_LINK {
     pub AccessMask: u32,
 }
 
+/// An NT object handle (`HANDLE`, `PVOID` in Windows headers): an opaque
+/// table index or pseudo-handle sentinel (`-1` current process, `-2` current
+/// thread, `-4`/`-5`/`-6` token pseudo-handles), never a dereferenceable
+/// pointer.
+///
+/// Represented as a `#[repr(transparent)]` `usize` so it is ABI-identical to
+/// `*mut c_void` on both x86-64 and aarch64, carries no pointer provenance,
+/// and is `Send + Sync` without `unsafe`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+pub struct Handle(pub usize);
+
+impl Handle {
+    /// The null handle (`NULL` / `0`).
+    pub const NULL: Self = Self(0);
+    /// `NtCurrentProcess()` (`(HANDLE)-1`).
+    pub const CURRENT_PROCESS: Self = Self(usize::MAX);
+    /// `NtCurrentThread()` (`(HANDLE)-2`).
+    pub const CURRENT_THREAD: Self = Self(usize::MAX - 1);
+    /// `NtCurrentProcessToken()` (`(HANDLE)-4`).
+    pub const CURRENT_PROCESS_TOKEN: Self = Self(usize::MAX - 3);
+    /// `NtCurrentThreadToken()` (`(HANDLE)-5`).
+    pub const CURRENT_THREAD_TOKEN: Self = Self(usize::MAX - 4);
+    /// `NtCurrentEffectiveToken()` (`(HANDLE)-6`).
+    pub const CURRENT_EFFECTIVE_TOKEN: Self = Self(usize::MAX - 5);
+
+    /// Construct from a raw `HANDLE` pointer value (stripping provenance).
+    #[inline(always)]
+    pub fn from_raw(raw: *mut c_void) -> Self {
+        Self(raw.addr())
+    }
+
+    /// Construct from an unsigned 64-bit handle encoding.
+    #[inline(always)]
+    pub const fn from_u64(raw: u64) -> Self {
+        Self(raw as usize)
+    }
+
+    /// Construct from a raw syscall argument slot.
+    #[inline(always)]
+    pub const fn from_usize(raw: usize) -> Self {
+        Self(raw)
+    }
+
+    /// Convert to a raw `HANDLE` pointer value (without provenance).
+    #[inline(always)]
+    pub const fn as_raw(self) -> *mut c_void {
+        core::ptr::without_provenance_mut(self.0)
+    }
+
+    /// Raw handle value as `u64`.
+    #[inline(always)]
+    pub const fn as_u64(self) -> u64 {
+        self.0 as u64
+    }
+
+    /// Raw handle value as `usize`.
+    #[inline(always)]
+    pub const fn as_usize(self) -> usize {
+        self.0
+    }
+
+    /// Raw handle value as signed `isize` (for pseudo-handle matching).
+    #[inline(always)]
+    pub const fn as_isize(self) -> isize {
+        self.0 as isize
+    }
+
+    /// Whether this is the null handle (`0`).
+    #[inline(always)]
+    pub const fn is_null(self) -> bool {
+        self.0 == 0
+    }
+}
+
 const _: () = {
-    use core::mem::{offset_of, size_of};
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<Handle>() == size_of::<*mut c_void>());
+    assert!(align_of::<Handle>() == align_of::<*mut c_void>());
     assert!(size_of::<OBJECT_HEADER_NAME_INFO>() == 0x20);
     assert!(offset_of!(OBJECT_HEADER_NAME_INFO, Name) == 0x08);
     assert!(offset_of!(OBJECT_HEADER_NAME_INFO, ReferenceCount) == 0x18);
@@ -305,5 +382,21 @@ mod tests {
             "not sign-extended"
         );
         assert_eq!(kernel_handle_index(u64::MAX), Some(0x1FFF_FFFE));
+    }
+
+    #[test]
+    fn handle_newtype_round_trips_and_sentinels() {
+        assert!(Handle::NULL.is_null());
+        assert_eq!(Handle::NULL.as_u64(), 0);
+        assert!(Handle::NULL.as_raw().is_null());
+        assert_eq!(Handle::CURRENT_PROCESS.as_isize(), -1);
+        assert_eq!(Handle::CURRENT_THREAD.as_isize(), -2);
+        assert_eq!(Handle::CURRENT_PROCESS_TOKEN.as_isize(), -4);
+        assert_eq!(Handle::CURRENT_THREAD_TOKEN.as_isize(), -5);
+        assert_eq!(Handle::CURRENT_EFFECTIVE_TOKEN.as_isize(), -6);
+        let h = Handle::from_u64(kernel_handle(7));
+        assert!(!h.is_null());
+        assert_eq!(Handle::from_raw(h.as_raw()), h);
+        assert_eq!(h.as_u64(), kernel_handle(7));
     }
 }

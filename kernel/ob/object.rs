@@ -2650,10 +2650,74 @@ pub unsafe fn dereference(body: *mut u8) -> i64 {
     left
 }
 
+/// Marker for an [`ObRef`] whose body type has not yet been recovered.
+pub enum Untyped {}
+
+/// Wrapper around a driver-visible struct or byte prefix embedded inside a
+/// kernel object body (W-kind bodies such as `Process` and `Thread`).
+///
+/// Wrapping the driver-visible prefix in `UnsafeCell` ensures that holding a
+/// shared Rust reference (`&Process`, `&Thread`) to the outer object does not
+/// claim immutability over the prefix bytes that Windows drivers may write
+/// concurrently (`doc/UNSAFE.md` Rule 4). The prefix itself is still accessed
+/// exclusively through raw pointers via [`Opaque::as_ptr`].
+#[repr(transparent)]
+#[allow(dead_code)] // Consumed incrementally as W-kind bodies adopt L2.
+pub struct Opaque<T>(UnsafeCell<T>);
+
+// SAFETY: `Opaque<T>` never hands out `&T` or `&mut T`; all access goes
+// through raw pointers with explicit synchronization or driver-ABI rules.
+unsafe impl<T> Sync for Opaque<T> {}
+
+#[allow(dead_code)] // Consumed incrementally as W-kind bodies adopt L2.
+impl<T> Opaque<T> {
+    /// Wrap an initial value.
+    pub const fn new(value: T) -> Self {
+        Self(UnsafeCell::new(value))
+    }
+
+    /// Raw mutable pointer to the wrapped driver-visible bytes.
+    #[inline(always)]
+    pub const fn as_ptr(&self) -> *mut T {
+        self.0.get()
+    }
+}
+
 /// One pointer reference to an object, owned: given up when this is
-/// dropped, however the holder leaves, unless [`ObRef::into_raw`] hands
-/// it on first (to a handle, a driver, a table that keeps it).
-pub struct ObRef(*mut u8);
+/// dropped, however the holder leaves, unless [`ObRef::into_raw`] or
+/// [`ObRef::into_typed_raw`] hands it on first (to a handle, a driver, a
+/// table that keeps it).
+pub struct ObRef<T = Untyped>(*mut u8, core::marker::PhantomData<*const T>);
+
+/// Associates a Rust body type `Self` with its single OB [`ObjectType`].
+///
+/// This trait establishes type identity only (L1): it does **not** grant
+/// `&Self` via `Deref`. Both NK-private bodies (`TokenBody`, `Section`, ...)
+/// and driver-visible bodies (`FILE_OBJECT`, `DEVICE_OBJECT`, `KEVENT`,
+/// `Process`, `Thread`) implement `TypedBody` so `ObRef<T>` and typed handle
+/// lookup can preserve their types without violating `doc/UNSAFE.md` Rule 4.
+///
+/// # Safety
+/// Every live OB object whose header names `Self::TYPE` has a body whose
+/// initial layout matches `Self` (at offset 0, suitably aligned for `Self`,
+/// and at least `size_of::<Self>()` bytes).
+pub unsafe trait TypedBody {
+    const TYPE: &'static ObjectType;
+}
+
+/// Marks a [`TypedBody`] as sound to borrow through a shared reference `&Self`
+/// (`Deref<Target = Self>` on `ObRef<Self>`).
+///
+/// Driver-visible bodies (`FILE_OBJECT`, `DEVICE_OBJECT`, `KEVENT`, ...) must
+/// **never** implement `SafeBody`. W-kind bodies (`Process`, `Thread`) may
+/// implement `SafeBody` only after their driver-visible prefix is wrapped in
+/// [`Opaque`] and every NK-private tail field has been audited for `Sync`.
+///
+/// # Safety
+/// Every live object whose header names `Self::TYPE` holds a valid,
+/// initialized `Self` for the lifetime of any pointer reference, and all
+/// post-creation mutation occurs through interior mutability (`Sync`).
+pub unsafe trait SafeBody: TypedBody + Sync {}
 
 impl ObRef {
     /// Take ownership of a reference the caller holds.
@@ -2662,7 +2726,7 @@ impl ObRef {
     /// `body` is a live object from [`create`] and the caller owns one
     /// of its references, which this now owns.
     pub unsafe fn adopt(body: *mut u8) -> Self {
-        Self(body)
+        Self(body, core::marker::PhantomData)
     }
 
     /// Take a new reference to `body`.
@@ -2672,7 +2736,7 @@ impl ObRef {
     pub unsafe fn new(body: *mut u8) -> Self {
         // SAFETY: per the contract.
         unsafe { reference(body) };
-        Self(body)
+        Self(body, core::marker::PhantomData)
     }
 
     /// Take a new reference to `body` only if its pointer count is still
@@ -2689,7 +2753,7 @@ impl ObRef {
                 return None;
             }
             match count.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Some(Self(body)),
+                Ok(_) => return Some(Self(body, core::marker::PhantomData)),
                 Err(next) => cur = next,
             }
         }
@@ -2712,17 +2776,141 @@ impl ObRef {
         core::ptr::eq(unsafe { type_of(self.0) }, ty)
     }
 
+    /// Recover the body type by checking the object header's [`ObjectType`]
+    /// once. Returns `Err(self)` unchanged if the header does not match.
+    #[allow(dead_code)] // Consumed incrementally across L1/L2 migration.
+    pub fn downcast<T: TypedBody>(self) -> Result<ObRef<T>, ObRef> {
+        if self.is(T::TYPE) {
+            Ok(ObRef(self.into_raw(), core::marker::PhantomData))
+        } else {
+            Err(self)
+        }
+    }
+
     /// Hand the reference on: it is the caller's to give up.
     pub fn into_raw(self) -> *mut u8 {
         core::mem::ManuallyDrop::new(self).0
     }
 }
 
-impl Drop for ObRef {
+#[allow(dead_code)] // Consumed incrementally across L1/L2 migration.
+impl<T: TypedBody> ObRef<T> {
+    /// Take ownership of an existing pointer reference to a typed object.
+    ///
+    /// # Safety
+    /// `body` is a live object of `T::TYPE` from [`create`] and the caller
+    /// owns one of its references, which this now owns.
+    pub unsafe fn adopt_typed(body: *mut T) -> Self {
+        Self(body.cast(), core::marker::PhantomData)
+    }
+
+    /// Take a new pointer reference to a typed object.
+    ///
+    /// # Safety
+    /// `body` is a live object of `T::TYPE` whose pointer count is non-zero.
+    pub unsafe fn new_typed(body: *mut T) -> Self {
+        // SAFETY: per the contract.
+        unsafe { reference(body.cast()) };
+        Self(body.cast(), core::marker::PhantomData)
+    }
+
+    /// Try to take a new pointer reference to a typed object without
+    /// resurrecting a zero-count object during teardown.
+    ///
+    /// # Safety
+    /// `body` points to an object of `T::TYPE` whose memory has not yet been freed.
+    pub unsafe fn try_new_typed(body: *mut T) -> Option<Self> {
+        // SAFETY: per the contract.
+        let untyped = unsafe { ObRef::try_new(body.cast()) }?;
+        Some(ObRef(untyped.into_raw(), core::marker::PhantomData))
+    }
+
+    /// Raw typed pointer to the object's body.
+    #[inline(always)]
+    pub fn as_ptr(&self) -> *mut T {
+        self.0.cast()
+    }
+
+    /// Increment the object's reference count and return another owned handle.
+    pub fn clone_ref(&self) -> Self {
+        // SAFETY: `self` owns a live reference, so `pointer_count >= 1`.
+        unsafe { reference(self.0) };
+        Self(self.0, core::marker::PhantomData)
+    }
+
+    /// Hand the owned reference on as a typed raw pointer.
+    #[inline(always)]
+    pub fn into_typed_raw(self) -> *mut T {
+        core::mem::ManuallyDrop::new(self).0.cast()
+    }
+
+    /// Erase the body type while preserving the owned reference.
+    #[inline(always)]
+    pub fn into_untyped(self) -> ObRef {
+        ObRef(
+            core::mem::ManuallyDrop::new(self).0,
+            core::marker::PhantomData,
+        )
+    }
+}
+
+impl<T: TypedBody> Clone for ObRef<T> {
+    fn clone(&self) -> Self {
+        self.clone_ref()
+    }
+}
+
+impl<T: SafeBody> core::ops::Deref for ObRef<T> {
+    type Target = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        // SAFETY: `ObRef<T>` is only constructed for live `T::TYPE` objects;
+        // `SafeBody` guarantees a live, initialized, `Sync` `T` at the body
+        // for the lifetime of this reference.
+        unsafe { &*self.0.cast::<T>() }
+    }
+}
+
+impl<T> Drop for ObRef<T> {
     fn drop(&mut self) {
         // SAFETY: the reference this owns.
         unsafe { dereference(self.0) };
     }
+}
+
+/// Allocate and initialize an OB object for a [`SafeBody`] type `T`, returning
+/// an owned [`ObRef<T>`].
+///
+/// The caller must ensure `T::TYPE` has a delete procedure (e.g.
+/// [`drop_body::<T>`]) if `T` owns heap resources that need dropping.
+#[allow(dead_code)] // Consumed incrementally across L2 migration.
+pub fn create_typed<T: SafeBody>(value: T) -> Option<ObRef<T>> {
+    const {
+        assert!(
+            core::mem::align_of::<T>() <= 16,
+            "OB pool allocations are 16-byte aligned"
+        );
+    }
+    let body = create(T::TYPE, size_of::<T>())?;
+    // SAFETY: `create` allocated a fresh, unshared, 16-byte-aligned block of
+    // `size_of::<T>()` bytes with `PointerCount == 1` and type `T::TYPE`.
+    unsafe {
+        body.cast::<T>().write(value);
+        Some(ObRef::adopt_typed(body.cast::<T>()))
+    }
+}
+
+/// Generic `OBJECT_TYPE_INITIALIZER.DeleteProcedure` that runs `drop_in_place`
+/// on a [`SafeBody`] body `T` when its last OB reference drops.
+///
+/// # Safety
+/// `body` is a `T::TYPE` object initialized with a valid `T` and has no
+/// remaining references.
+#[allow(dead_code)] // Consumed incrementally across L2 migration.
+pub unsafe extern "C" fn drop_body<T>(body: *mut c_void) {
+    // SAFETY: per the contract; exclusive access at final OB teardown.
+    unsafe { core::ptr::drop_in_place(body.cast::<T>()) };
 }
 
 /// Drop a reference unless it is the last one; says whether it was

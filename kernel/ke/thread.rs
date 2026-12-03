@@ -411,6 +411,37 @@ unsafe fn set_state(thread: *mut Thread, state: u8) {
     }
 }
 
+/// Zero-sized capability witnessing that the calling code is executing on a
+/// live kernel thread.
+///
+/// `!Send` and `!Sync` so the capability cannot escape the running thread; its
+/// mere existence proves [`Self::ptr`] is non-null and live for the duration
+/// of the current call without requiring callers to repeat raw-pointer safety
+/// contracts.
+#[allow(dead_code)] // Consumed incrementally across L1/L2 migration.
+#[derive(Clone, Copy)]
+pub struct CurrentThread(core::marker::PhantomData<*mut ()>);
+
+#[allow(dead_code)] // Consumed incrementally across L1/L2 migration.
+impl CurrentThread {
+    /// Obtain the capability for the currently running thread, or `None`
+    /// during early boot before the idle thread is installed.
+    #[inline]
+    pub fn get() -> Option<Self> {
+        if current().is_null() {
+            None
+        } else {
+            Some(Self(core::marker::PhantomData))
+        }
+    }
+
+    /// Non-null raw pointer to the running thread's [`Thread`] block.
+    #[inline]
+    pub fn ptr(self) -> *mut Thread {
+        current()
+    }
+}
+
 /// The thread running on this processor.
 pub fn current() -> *mut Thread {
     pcr::current_thread().cast()

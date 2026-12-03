@@ -9,13 +9,27 @@
    that turns a raw pointer into a reference (`&'a T`) always is. A
    type whose only constructor is `unsafe` may have safe methods over
    the pointer it holds: the constructor's contract covers them.
+   - **Keep types intact.** Do not erase kernel object types to `*mut u8`
+     or `*mut c_void` when the concrete type is known, including across
+     `extern "C"` export signatures (typed pointers and `#[repr(transparent)]`
+     `Handle` are ABI-identical to `*mut c_void`). Use `ObRef<T>` with
+     `TypedBody` for type identity on all OB objects, and `SafeBody`
+     (`Deref<Target = T>`) only after auditing `T` for `Sync`.
 2. **Say why.** Every `unsafe` block carries a `// SAFETY:` comment, every
    `unsafe fn` a `# Safety` section. Both are enforced by clippy.
 3. **No `static mut`.** Use atomics, a lock, or per-CPU state.
 4. **Driver memory is foreign memory.** Objects a driver can see
-   (`DEVICE_OBJECT`, `IRP`, ...) are reached through raw pointers and
-   read or written field by field. Never form `&` or `&mut` to them: the
-   driver may write at any time, which a Rust reference forbids.
+   (`DEVICE_OBJECT`, `IRP`, `FILE_OBJECT`, `KEVENT`, ...) are reached
+   through raw pointers and read or written field by field. Never form
+   `&` or `&mut` to them: the driver may write at any time, which a Rust
+   reference forbids.
+   - **Embedded Windows prefixes (`Opaque`).** Kernel objects that start
+     with a driver-visible Windows prefix followed by an NK-private tail
+     (`Process` / `EPROCESS`, `Thread` / `ETHREAD`) may wrap their prefix
+     bytes in `ob::object::Opaque<[u8; N]>` (`UnsafeCell`) so `&Process` /
+     `&Thread` is sound for the `Sync`-audited NK tail while the prefix
+     remains strictly raw-pointer-only. Pure driver-visible bodies never
+     implement `SafeBody`.
 5. **Device and firmware memory** is read and written with volatile
    accesses through raw pointers, never through references.
 6. **Pure crates stay safe.** `lib/` crates avoid `unsafe`; where one

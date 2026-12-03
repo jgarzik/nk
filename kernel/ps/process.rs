@@ -506,18 +506,56 @@ pub fn reference_primary_token() -> *mut u8 {
     unsafe { PsReferencePrimaryToken(system().cast()).cast() }
 }
 
+/// Zero-sized capability witnessing that the calling thread is attached to a
+/// live [`Process`] (`ApcState.Process`).
+///
+/// `!Send` and `!Sync` so the capability stays on the calling thread; its
+/// methods provide safe access to the current process without repeating
+/// raw-pointer contracts at internal call sites.
+#[allow(dead_code)] // Consumed incrementally across L1/L2 migration.
+#[derive(Clone, Copy)]
+pub struct CurrentProcess(core::marker::PhantomData<*mut ()>);
+
+#[allow(dead_code)] // Consumed incrementally across L1/L2 migration.
+impl CurrentProcess {
+    /// Obtain the capability for the calling thread's current process, or
+    /// `None` during early boot before a thread is attached to a process.
+    #[inline]
+    pub fn get() -> Option<Self> {
+        let p = current_ptr();
+        if p.is_null() {
+            None
+        } else {
+            Some(Self(core::marker::PhantomData))
+        }
+    }
+
+    /// Non-null raw pointer to the current [`Process`].
+    #[inline]
+    pub fn ptr(self) -> *mut Process {
+        current_ptr()
+    }
+}
+
+/// Typed internal equivalent of [`PsGetCurrentProcess`].
+#[inline]
+pub fn current_ptr() -> *mut Process {
+    let me = thread::current();
+    if me.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: the running thread's block; the field is pointer-aligned
+    // and only the thread itself changes it.
+    unsafe { thread::object_field::<*mut Process>(me, thread_layout::APC_STATE_PROCESS).read() }
+}
+
 /// [`PsGetCurrentProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentprocess):
 /// the process whose address space the calling thread is in, which is
 /// what the thread says it is attached to (`ApcState.Process`). The
 /// kit's headers turn the name into `IoGetCurrentProcess`; Microsoft's
 /// own drivers import this one.
 pub extern "C" fn PsGetCurrentProcess() -> *mut c_void {
-    // SAFETY: the running thread's block; the field is pointer-aligned
-    // and only the thread itself changes it.
-    unsafe {
-        thread::object_field::<*mut c_void>(thread::current(), thread_layout::APC_STATE_PROCESS)
-            .read()
-    }
+    current_ptr().cast()
 }
 
 /// [`IoGetCurrentProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetcurrentprocess):

@@ -636,6 +636,47 @@ pub fn reference_for(
     unsafe { reference_in(current_process(), handle, ty, desired, mode) }
 }
 
+/// As [`reference_for`], returning a typed [`ObRef<T>`] after checking `T::TYPE`.
+#[allow(dead_code)] // Consumed incrementally across L1/L2 migration.
+pub fn reference_typed<T: object::TypedBody>(
+    handle: nk_ntabi::ob::Handle,
+    desired: u32,
+    mode: Mode,
+) -> Result<(ObRef<T>, Information), NTSTATUS> {
+    let (obj, info) = reference_for(handle.as_u64(), Some(T::TYPE), desired, mode)?;
+    match obj.downcast::<T>() {
+        Ok(typed) => Ok((typed, info)),
+        Err(_) => Err(STATUS_OBJECT_TYPE_MISMATCH),
+    }
+}
+
+/// As [`reference_in`], returning a typed [`ObRef<T>`] after checking `T::TYPE`.
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`.
+#[allow(dead_code)] // Consumed incrementally across L1/L2 migration.
+pub unsafe fn reference_typed_in<T: object::TypedBody>(
+    process: *mut crate::ps::process::Process,
+    handle: nk_ntabi::ob::Handle,
+    desired: u32,
+    mode: Mode,
+) -> Result<(ObRef<T>, Information), NTSTATUS> {
+    // SAFETY: per the contract.
+    let (obj, info) = unsafe {
+        reference_in(
+            process.cast(),
+            handle.as_u64(),
+            Some(T::TYPE),
+            desired,
+            mode,
+        )
+    }?;
+    match obj.downcast::<T>() {
+        Ok(typed) => Ok((typed, info)),
+        Err(_) => Err(STATUS_OBJECT_TYPE_MISMATCH),
+    }
+}
+
 /// As [`reference_for`], resolving non-kernel handles against `process`'s
 /// handle table.
 ///

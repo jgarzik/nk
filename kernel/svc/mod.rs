@@ -130,6 +130,13 @@ impl<T> FromSyscallArg for *mut T {
     }
 }
 
+impl FromSyscallArg for nk_ntabi::ob::Handle {
+    #[inline(always)]
+    fn from_arg(raw: usize) -> Self {
+        nk_ntabi::ob::Handle::from_usize(raw)
+    }
+}
+
 /// A registered system-service dispatch entry.
 #[derive(Clone, Copy)]
 pub struct ServiceSlot {
