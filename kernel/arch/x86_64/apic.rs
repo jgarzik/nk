@@ -83,8 +83,29 @@ fn wrmsr(msr: u32, value: u64) {
             in("ecx") msr,
             in("eax") value as u32,
             in("edx") (value >> 32) as u32,
-            // Not `nomem`: x2APIC ICR writes trigger remote IPIs that observe
-            // prior memory stores (e.g. IPI packet payloads).
+            // Not `nomem`: x2APIC writes act as a compiler barrier.
+            options(nostack),
+        );
+    }
+}
+
+/// Write an x2APIC IPI-triggering MSR (`ICR` / `SELF_IPI`).
+///
+/// Per Intel SDM Vol. 3A §10.12.3, `WRMSR` to x2APIC MSRs (`0x802..=0x83F`)
+/// is non-serializing and is NOT hardware-ordered after prior normal stores.
+/// Emit `mfence; lfence` so remote CPUs receiving the IPI observe all stores
+/// published before this call (e.g. `ke::ipi` payloads, TLB/PTE updates).
+fn wrmsr_ordered(msr: u32, value: u64) {
+    // SAFETY: `mfence; lfence` orders prior normal stores before the x2APIC
+    // `wrmsr`; `msr` and `value` are valid x2APIC ICR/SELF_IPI operands.
+    unsafe {
+        core::arch::asm!(
+            "mfence",
+            "lfence",
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") value as u32,
+            in("edx") (value >> 32) as u32,
             options(nostack),
         );
     }
@@ -174,7 +195,7 @@ pub fn init_cpu() {
 /// `REG_ICR_HIGH`.
 fn command(target: u32, command: u32) {
     if X2APIC.load(Ordering::Relaxed) {
-        wrmsr(
+        wrmsr_ordered(
             x2apic_msr(REG_ICR_LOW),
             u64::from(target) << 32 | u64::from(command),
         );
@@ -225,7 +246,7 @@ pub fn interrupt_enable(vector: u32, level: u8) {
 /// Ask this processor's APIC to interrupt it on `vector`.
 pub fn self_interrupt(vector: u32) {
     if X2APIC.load(Ordering::Relaxed) {
-        wrmsr(MSR_X2APIC_SELF_IPI, u64::from(vector));
+        wrmsr_ordered(MSR_X2APIC_SELF_IPI, u64::from(vector));
     } else {
         let saved = interrupts_off();
         while read(REG_ICR_LOW) & 1 << 12 != 0 {

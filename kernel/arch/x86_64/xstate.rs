@@ -167,12 +167,14 @@ pub fn detect_and_enable(is_bsp: bool) {
         }
     }
 
+    // Publish feature parameters before `USE_XSAVE` (`Release`) so APs loading
+    // `USE_XSAVE` (`Acquire`) always observe initialized mask/size/offset.
+    ENABLED_MASK.store(enabled_mask, Ordering::Relaxed);
+    AREA_SIZE.store(area_size, Ordering::Relaxed);
+    AVX_OFFSET.store(avx_offset, Ordering::Relaxed);
+    AVX_SIZE.store(avx_size, Ordering::Relaxed);
+    USE_XSAVEOPT.store(use_xsaveopt, Ordering::Relaxed);
     USE_XSAVE.store(use_xsave, Ordering::Release);
-    USE_XSAVEOPT.store(use_xsaveopt, Ordering::Release);
-    ENABLED_MASK.store(enabled_mask, Ordering::Release);
-    AREA_SIZE.store(area_size, Ordering::Release);
-    AVX_OFFSET.store(avx_offset, Ordering::Release);
-    AVX_SIZE.store(avx_size, Ordering::Release);
 
     let mut pf_mask = 0u64;
     let mut set_pf = |idx: usize, cond: bool| {

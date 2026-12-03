@@ -298,7 +298,7 @@ pub fn adopt_low_half() {
             "tlbi vmalle1",
             "dsb nsh",
             "isb",
-            root = in(reg) LOW_ROOT.load(Ordering::Relaxed),
+            root = in(reg) LOW_ROOT.load(Ordering::Acquire),
             tcr = out(reg) _,
             mask = in(reg) TCR_T0_MASK,
             low = in(reg) TCR_T0,

@@ -1785,6 +1785,16 @@ pub fn try_locate_fatal(address: u64) -> Option<Located> {
         .map(|module| Located(Some((module, address - module.base))))
 }
 
+/// Deferred [`locate_fatal`] formatter so fatal trap paths do not call
+/// `MODULES.force_lock()` before `kd::stop()` has halted the other CPUs.
+pub struct FatalLocation(pub u64);
+
+impl core::fmt::Display for FatalLocation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&locate_fatal(self.0), f)
+    }
+}
+
 /// An address as an image and an offset into it.
 pub struct Located(Option<(Module, u64)>);
 

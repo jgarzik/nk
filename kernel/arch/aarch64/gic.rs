@@ -41,6 +41,20 @@ const GICD_TYPER: usize = 0x4;
 const GICD_ICENABLER: usize = 0x180;
 const GICD_CTLR_ARE_NS: u32 = 1 << 4;
 const GICD_CTLR_GROUP1NS: u32 = 1 << 1;
+const GICD_CTLR_RWP: u32 = 1 << 31;
+
+/// Wait for GIC distributor register writes (`GICD_ICENABLER`, `GICD_CTLR`) to
+/// propagate globally per GICv3 Architecture Specification §12.9.4.
+pub(super) fn wait_distributor_rwp(distributor: u64) {
+    let mut tries = 0u32;
+    while read32(distributor, GICD_CTLR) & GICD_CTLR_RWP != 0 {
+        tries += 1;
+        if tries > 1_000_000 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
 // Redistributor: a control frame, then the frame for private interrupts.
 const GICR_TYPER: usize = 0x8;
 const GICR_WAKER: usize = 0x14;
@@ -167,8 +181,8 @@ pub fn init() -> Result<(), &'static str> {
     );
 
     // Urgent enough to interrupt anything that has not masked interrupts.
-    LEVELS[STOP as usize].store(HIGH_LEVEL, Ordering::Relaxed);
-    ENABLED.fetch_or(1 << STOP, Ordering::Relaxed);
+    LEVELS[STOP as usize].store(HIGH_LEVEL, Ordering::Release);
+    ENABLED.fetch_or(1 << STOP, Ordering::AcqRel);
     init_cpu(0)?;
     kprintln!("hal: GICv3, redistributor for affinity {:#x}", affinity());
     Ok(())
@@ -220,7 +234,7 @@ pub fn init_cpu(number: usize) -> Result<(), &'static str> {
     }
     set_mask(super::cpu::irql());
     // What NK enabled before this processor ran.
-    let enabled = ENABLED.load(Ordering::Relaxed);
+    let enabled = ENABLED.load(Ordering::Acquire);
     for vector in (0..PRIVATE).filter(|v| enabled & 1 << v != 0) {
         enable_on(redistributor, vector);
     }
@@ -231,13 +245,16 @@ pub fn init_cpu(number: usize) -> Result<(), &'static str> {
 /// Enable private interrupt `vector` in one processor's redistributor,
 /// at the level recorded for it.
 fn enable_on(redistributor: u64, vector: u32) {
-    let level = LEVELS[vector as usize].load(Ordering::Relaxed);
+    let level = LEVELS[vector as usize].load(Ordering::Acquire);
     // One priority byte per interrupt.
     // SAFETY: a byte register of a redistributor.
     unsafe {
         ((redistributor as usize + SGI_IPRIORITYR + vector as usize) as *mut u8)
             .write_volatile(priority(level));
     }
+    // Ensure `LEVELS` and handler stores are visible before enabling delivery.
+    // SAFETY: memory barrier only.
+    unsafe { asm!("dsb ishst", options(nostack)) };
     write32(redistributor, SGI_ISENABLER0, 1 << vector);
 }
 
@@ -245,11 +262,11 @@ fn enable_on(redistributor: u64, vector: u32) {
 /// enabled, on every processor running and every one started later; a
 /// device's line is enabled by `line_enable`, once routed.
 pub fn interrupt_enable(vector: u32, level: u8) {
-    LEVELS[vector as usize].store(level, Ordering::Relaxed);
+    LEVELS[vector as usize].store(level, Ordering::Release);
     if vector >= PRIVATE {
         return;
     }
-    ENABLED.fetch_or(1 << vector, Ordering::Relaxed);
+    ENABLED.fetch_or(1 << vector, Ordering::AcqRel);
     for redistributor in &REDISTRIBUTORS {
         match redistributor.load(Ordering::Acquire) {
             0 => {}
@@ -298,20 +315,25 @@ pub fn stop_others() {
 pub fn interrupt() {
     let id: u64;
     // SAFETY: acknowledging takes the most urgent pending interrupt.
-    unsafe { asm!("mrs {}, icc_iar1_el1", out(reg) id, options(nomem, nostack)) };
+    // Omit `nomem` and follow with `dsb sy; isb` so subsequent loads of
+    // `LEVELS` and interrupt handler tables are ordered after acknowledge.
+    unsafe { asm!("mrs {}, icc_iar1_el1", "dsb sy", "isb", out(reg) id, options(nostack)) };
     let Some(vector) = acknowledged(id) else {
         return;
     };
     if vector == STOP && crate::kd::stopping() {
         // Another processor is stopping the system and said so.
+        crate::kd::note_stopped();
         super::halt();
     }
     let level = LEVELS
         .get(vector as usize)
-        .map_or(0, |l| l.load(Ordering::Relaxed));
+        .map_or(0, |l| l.load(Ordering::Acquire));
     interrupt::dispatch(vector, level, || {
-        // SAFETY: ends the interrupt acknowledged above.
-        unsafe { asm!("msr icc_eoir1_el1, {}", "isb", in(reg) id, options(nomem, nostack)) };
+        // SAFETY: ends the interrupt acknowledged above. `dsb sy` (and
+        // omitting `nomem`) orders any prior Device MMIO writes that
+        // deasserted a level-triggered IRQ line before signaling EOI.
+        unsafe { asm!("dsb sy", "msr icc_eoir1_el1, {}", "isb", in(reg) id, options(nostack)) };
     });
 }
 

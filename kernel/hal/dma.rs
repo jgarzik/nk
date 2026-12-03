@@ -1706,9 +1706,20 @@ unsafe extern "C" fn AllocateAdapterChannelEx(
         }
         let base = registers(adapter, number_of_map_registers);
         if base.is_null() {
-            let mut st = own.channel.lock();
-            st.busy = false;
-            st.lease_id = 0;
+            let next = {
+                let mut st = own.channel.lock();
+                if let Some(w) = st.waiters.pop_front() {
+                    let next_lease = st.claim_lease();
+                    Some((w, next_lease))
+                } else {
+                    st.busy = false;
+                    st.lease_id = 0;
+                    None
+                }
+            };
+            if let Some((w, next_lease)) = next {
+                run_channel_waiter(adapter, w, next_lease);
+            }
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         {
