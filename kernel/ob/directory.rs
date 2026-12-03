@@ -1135,12 +1135,6 @@ pub(crate) fn allocate_reserve_object(
     STATUS_SUCCESS
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtAllocateReserveObject, NtCreateDirectoryObject, NtCreateDirectoryObjectEx,
-    NtCreateSymbolicLinkObject, NtDuplicateObject, NtOpenDirectoryObject, NtOpenSymbolicLinkObject,
-    NtQueryDirectoryObject, NtQueryObject, NtQuerySymbolicLinkObject, NtSetInformationObject,
-};
 pub use crate::svc::zw::{ZwCreateDirectoryObject, ZwMakeTemporaryObject};
 
 // ---- tests --------------------------------------------------------------

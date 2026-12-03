@@ -1079,8 +1079,6 @@ pub unsafe extern "C" fn PsGetEffectiveContainerId(
     nk_ntabi::status::STATUS_SUCCESS
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{NtOpenProcess, NtOpenThread, NtSetInformationThread};
 pub use crate::svc::zw::{
     ZwAlertThread, ZwClose, ZwOpenProcess, ZwOpenThread, ZwSetInformationThread,
 };

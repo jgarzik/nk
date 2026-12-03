@@ -635,12 +635,6 @@ pub(crate) fn remove_io_completion_ex(
     }
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtCreateIoCompletion, NtOpenIoCompletion, NtQueryIoCompletion, NtRemoveIoCompletion,
-    NtRemoveIoCompletionEx,
-};
-
 /// [`IoSetIoCompletion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/):
 /// post a completion packet onto an `IO_COMPLETION_TYPE` object from kernel mode.
 ///

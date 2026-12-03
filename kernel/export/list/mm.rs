@@ -49,7 +49,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     ),
     export!(Implemented, mm::pool::ExAllocatePool),
     export!(Implemented, mm::cache::MmPrefetchPages),
-    export!(Implemented, mm::vm::NtFreeVirtualMemory),
+    export!(Implemented, crate::svc::nt::NtFreeVirtualMemory),
     export!(Implemented, crate::svc::zw::ZwAllocateVirtualMemory),
     export!(Implemented, crate::svc::zw::ZwFreeVirtualMemory),
     export!(Partial, crate::svc::zw::ZwQueryVirtualMemory),

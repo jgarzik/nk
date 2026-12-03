@@ -1558,11 +1558,4 @@ pub extern "C" fn NtCompareSigningLevels(first: u8, second: u8) -> NTSTATUS {
     }
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtAdjustGroupsToken, NtAdjustPrivilegesToken, NtCompareTokens, NtCreateLowBoxToken,
-    NtCreateToken, NtCreateTokenEx, NtDuplicateToken, NtFilterToken, NtGetCachedSigningLevel,
-    NtOpenProcessToken, NtOpenProcessTokenEx, NtOpenThreadToken, NtPrivilegeCheck,
-    NtQueryInformationToken, NtQuerySecurityAttributesToken, NtSetInformationToken,
-};
 pub use crate::svc::zw::{ZwDuplicateToken, ZwOpenProcessTokenEx, ZwQueryInformationToken};

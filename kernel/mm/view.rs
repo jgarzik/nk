@@ -3669,7 +3669,7 @@ pub unsafe extern "C" fn MmCreateSection(
     let st = crate::ke::thread::with_kernel_previous_mode(|| {
         // SAFETY: kernel-mode call with valid pointers per contract.
         unsafe {
-            NtCreateSection(
+            crate::svc::nt::NtCreateSection(
                 &raw mut handle_out,
                 desired_access,
                 object_attributes,
@@ -3855,9 +3855,3 @@ pub fn map_view_of_section_ex(
         page_protection,
     )
 }
-
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtCreateSection, NtCreateSectionEx, NtExtendSection, NtFlushVirtualMemory, NtMapViewOfSection,
-    NtMapViewOfSectionEx, NtOpenSection, NtQuerySection,
-};

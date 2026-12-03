@@ -9,7 +9,7 @@
 
 use crate::ex::work;
 use crate::io::file::{self, IoResult, OpenRequest};
-use crate::io::{device, irp, zwfile};
+use crate::io::{device, irp};
 use crate::ke::{dpc, thread, time, timer, wait};
 use crate::mm::pool;
 use crate::ob;
@@ -497,7 +497,7 @@ fn cancel_sync_io(opened: u64) -> Result<u32, &'static str> {
             (*ctx)
                 .thread_ptr
                 .store(thread::current().addr(), Ordering::Release);
-            let st = zwfile::NtDeviceIoControlFile(
+            let st = crate::svc::nt::NtDeviceIoControlFile(
                 nk_ntabi::ob::Handle::from_u64((*ctx).handle),
                 nk_ntabi::ob::Handle::NULL,
                 core::ptr::null(),
@@ -555,7 +555,7 @@ fn cancel_sync_io(opened: u64) -> Result<u32, &'static str> {
     };
     // SAFETY: kernel-mode call with valid thread handle and local IOSBs.
     let cancel_st = unsafe {
-        zwfile::NtCancelSynchronousIoFile(
+        crate::svc::nt::NtCancelSynchronousIoFile(
             nk_ntabi::ob::Handle::from_raw(th_handle as *mut c_void),
             &raw mut ctx.iosb,
             &raw mut cancel_iosb,

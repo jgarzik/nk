@@ -355,9 +355,6 @@ pub fn query_system_environment_value_ex(
     nt
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::NtQuerySystemEnvironmentValueEx;
-
 /// `NtSetSystemEnvironmentValue`: legacy ARC firmware environment write
 /// (`services.exe`). Requires `SeSystemEnvironmentPrivilege`; returns
 /// `STATUS_NOT_SUPPORTED` on UEFI platforms.

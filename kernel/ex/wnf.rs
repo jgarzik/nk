@@ -1119,10 +1119,4 @@ pub extern "C" fn NtSetWnfProcessNotificationEvent(notification_event: Handle) -
     STATUS_SUCCESS
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtCreateWnfStateName, NtDeleteWnfStateData, NtDeleteWnfStateName,
-    NtGetCompleteWnfStateSubscription, NtQueryWnfStateData, NtQueryWnfStateNameInformation,
-    NtSubscribeWnfStateChange, NtUnsubscribeWnfStateChange, NtUpdateWnfStateData,
-};
 pub use crate::svc::zw::{ZwQueryWnfStateData, ZwQueryWnfStateNameInformation};

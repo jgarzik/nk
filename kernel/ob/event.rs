@@ -1217,12 +1217,6 @@ pub(crate) fn query_event(
     }
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtCreateEvent, NtCreateMutant, NtCreateSemaphore, NtOpenEvent, NtOpenMutant, NtOpenSemaphore,
-    NtPulseEvent, NtQueryEvent, NtQueryMutant, NtReleaseMutant, NtReleaseSemaphore, NtResetEvent,
-    NtSetEvent, NtSignalAndWaitForSingleObject, NtWaitForMultipleObjects, NtWaitForSingleObject,
-};
 pub use crate::svc::zw::{ZwCreateEvent, ZwOpenEvent, ZwWaitForSingleObject};
 
 /// [`IoCreateNotificationEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocreatenotificationevent):

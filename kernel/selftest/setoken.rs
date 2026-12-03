@@ -2249,10 +2249,10 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
     use crate::cm::{ZwCreateKey, ZwDeleteKey, ZwOpenKey};
     use crate::io::{device, irp, zwfile};
     use crate::ke::thread;
-    use crate::mm::view::{NtCreateSection, NtOpenSection};
     use crate::ob::event::{ZwCreateEvent, ZwOpenEvent};
     use crate::ps::ZwClose;
     use crate::se::{ObSetSecurityObjectByPointer, ZwSetSecurityObject};
+    use crate::svc::nt::{NtCreateSection, NtOpenSection};
     use nk_ntabi::io::{
         DO_DEVICE_INITIALIZING, DRIVER_OBJECT, IO_STATUS_BLOCK, IRP_MJ_CLEANUP, IRP_MJ_CLOSE,
         IRP_MJ_CREATE, IRP_MJ_MAXIMUM_FUNCTION, UNICODE_STRING,
@@ -2983,7 +2983,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             let mut srv_port = nk_ntabi::ob::Handle::NULL;
             // SAFETY: valid kernel pointers.
             let st_srv = unsafe {
-                crate::alpc::NtAlpcCreatePort(
+                crate::svc::nt::NtAlpcCreatePort(
                     &raw mut srv_port,
                     &raw const port_oa,
                     core::ptr::null(),
@@ -3005,7 +3005,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             impersonate_user();
             // SAFETY: valid kernel pointers; `OBJ_FORCE_ACCESS_CHECK` forces `PORT_CONNECT` check.
             let st_conn = unsafe {
-                crate::alpc::NtAlpcConnectPort(
+                crate::svc::nt::NtAlpcConnectPort(
                     &raw mut cli_port,
                     &raw const port_us,
                     &raw const conn_oa,
@@ -3052,7 +3052,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             let mut dir_h = nk_ntabi::ob::Handle::NULL;
             // SAFETY: valid kernel pointers.
             let st_dir = unsafe {
-                crate::ob::directory::NtCreateDirectoryObject(
+                crate::svc::nt::NtCreateDirectoryObject(
                     &raw mut dir_h,
                     0x000F_000F,
                     &raw const dir_oa,

@@ -550,9 +550,6 @@ pub fn delay_execution(
     }
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::NtDelayExecution;
-
 /// `NtYieldExecution`: yield the current processor timeslice.
 pub extern "C" fn NtYieldExecution() -> nk_ntabi::status::NTSTATUS {
     thread::yield_now();

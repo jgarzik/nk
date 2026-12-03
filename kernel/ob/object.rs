@@ -2728,14 +2728,12 @@ pub enum Untyped {}
 /// concurrently (`doc/UNSAFE.md` Rule 4). The prefix itself is still accessed
 /// exclusively through raw pointers via [`Opaque::as_ptr`].
 #[repr(transparent)]
-#[allow(dead_code)] // Consumed incrementally as W-kind bodies adopt L2.
 pub struct Opaque<T>(UnsafeCell<T>);
 
 // SAFETY: `Opaque<T>` never hands out `&T` or `&mut T`; all access goes
 // through raw pointers with explicit synchronization or driver-ABI rules.
 unsafe impl<T> Sync for Opaque<T> {}
 
-#[allow(dead_code)] // Consumed incrementally as W-kind bodies adopt L2.
 impl<T> Opaque<T> {
     /// Wrap an initial value.
     pub const fn new(value: T) -> Self {

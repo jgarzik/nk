@@ -672,6 +672,3 @@ pub(crate) fn notify_change_session(
     }
     STATUS_SUCCESS
 }
-
-#[allow(unused_imports)]
-pub use crate::svc::nt::{NtNotifyChangeSession, NtOpenSession};

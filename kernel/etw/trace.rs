@@ -1793,6 +1793,3 @@ pub fn trace_event(
     }
     STATUS_SUCCESS
 }
-
-#[allow(unused_imports)]
-pub use crate::svc::nt::{NtTraceControl, NtTraceEvent};

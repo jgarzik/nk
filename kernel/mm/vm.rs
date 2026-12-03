@@ -3552,11 +3552,3 @@ pub fn manage_partition(
     }
     STATUS_SUCCESS
 }
-
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtAllocateVirtualMemory, NtAllocateVirtualMemoryEx, NtCreatePagingFile, NtFreeVirtualMemory,
-    NtGetWriteWatch, NtLockVirtualMemory, NtManagePartition, NtOpenPartition,
-    NtProtectVirtualMemory, NtQueryVirtualMemory, NtReadVirtualMemory,
-    NtSetInformationVirtualMemory, NtUnlockVirtualMemory, NtWriteVirtualMemory,
-};

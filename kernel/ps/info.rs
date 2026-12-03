@@ -1578,9 +1578,3 @@ pub extern "C" fn NtSuspendThread(
 ) -> NTSTATUS {
     STATUS_NOT_IMPLEMENTED
 }
-
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtCreateThreadEx, NtGetNextProcess, NtGetNextThread, NtQueryInformationProcess,
-    NtQueryInformationThread, NtResumeThread, NtSetInformationProcess,
-};

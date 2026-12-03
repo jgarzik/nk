@@ -1072,8 +1072,3 @@ pub(crate) fn unload_key_ex(
     }
     st
 }
-
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtLoadKey, NtLoadKey2, NtLoadKey3, NtLoadKeyEx, NtUnloadKey, NtUnloadKey2, NtUnloadKeyEx,
-};

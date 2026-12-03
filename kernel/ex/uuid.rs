@@ -136,9 +136,6 @@ pub fn set_uuid_seed(seed: crate::svc::capture::CallerInBuf) -> NTSTATUS {
     nk_ntabi::status::STATUS_SUCCESS
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{NtAllocateUuids, NtSetUuidSeed};
-
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]

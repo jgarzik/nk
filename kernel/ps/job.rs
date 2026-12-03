@@ -906,11 +906,6 @@ pub extern "C" fn NtTerminateJobObject(
     STATUS_SUCCESS
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtCreateJobObject, NtOpenJobObject, NtQueryInformationJobObject, NtSetInformationJobObject,
-};
-
 /// `NtIsProcessInJob`: test whether `process_handle` belongs to `job_handle`
 /// (or any job when `job_handle` is null).
 pub extern "C" fn NtIsProcessInJob(

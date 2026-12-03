@@ -396,6 +396,4 @@ pub fn watches() -> usize {
     WATCHES.lock().count()
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::NtNotifyChangeKey;
 pub use crate::svc::zw::ZwNotifyChangeKey;

@@ -246,9 +246,3 @@ pub fn raise_hard_error(
     }
     STATUS_SUCCESS
 }
-
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtAllocateLocallyUniqueId, NtGetMUIRegistryInfo, NtGetNlsSectionPtr, NtInitializeNlsFiles,
-    NtQueryDefaultLocale, NtQueryDefaultUILanguage, NtQueryInstallUILanguage, NtRaiseHardError,
-};

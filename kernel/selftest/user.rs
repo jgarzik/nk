@@ -1009,7 +1009,7 @@ nk_user_stub_cb_end:
             let mut ret_len = 0u32;
             // SAFETY: local 12-byte buffer in kernel mode.
             let st_info = unsafe {
-                crate::ex::sysinfo::NtQuerySystemInformation(
+                crate::svc::nt::NtQuerySystemInformation(
                     1,
                     proc_info.as_mut_ptr().cast(),
                     12,

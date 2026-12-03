@@ -6,7 +6,6 @@
 //! `\PowerPort` to exchange power-setting and policy notifications with the
 //! kernel power manager.
 
-use crate::alpc;
 use crate::ob::handle;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -85,7 +84,8 @@ pub fn init() -> Result<(), &'static str> {
     };
     let mut port_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: kernel-mode call with valid stack-owned descriptors.
-    let st = unsafe { alpc::NtAlpcCreatePort(&raw mut port_h, &raw const oa, &raw const pa) };
+    let st =
+        unsafe { crate::svc::nt::NtAlpcCreatePort(&raw mut port_h, &raw const oa, &raw const pa) };
     if st != STATUS_SUCCESS {
         return Err("cannot create \\PowerPort");
     }
@@ -135,7 +135,7 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
         have_reply = false;
         // SAFETY: kernel-mode ALPC receive with valid stack buffers.
         let st = unsafe {
-            alpc::NtAlpcSendWaitReceivePort(
+            crate::svc::nt::NtAlpcSendWaitReceivePort(
                 port_h,
                 0,
                 send_ptr,
@@ -172,7 +172,7 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
                 accept_msg.payload[..data_len].copy_from_slice(&recv.payload[..data_len]);
                 // SAFETY: kernel-mode accept on valid `LPC_CONNECTION_REQUEST`.
                 let acc = unsafe {
-                    alpc::NtAlpcAcceptConnectPort(
+                    crate::svc::nt::NtAlpcAcceptConnectPort(
                         &raw mut comm_h,
                         port_h,
                         0,

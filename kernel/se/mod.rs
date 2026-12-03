@@ -2340,8 +2340,6 @@ pub unsafe extern "C" fn SeQuerySecurityAttributesTokenAccessInformation(
     STATUS_NOT_FOUND
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{NtQuerySecurityObject, NtSetSecurityObject};
 pub use crate::svc::zw::ZwSetSecurityObject;
 
 /// `SeAssignSecurityEx`: extended security assignment; delegates to `SeAssignSecurity`.

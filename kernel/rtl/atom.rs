@@ -491,6 +491,3 @@ pub fn query_information_atom(
         Err(err) => err,
     }
 }
-
-#[allow(unused_imports)]
-pub use crate::svc::nt::{NtAddAtomEx, NtFindAtom, NtQueryInformationAtom};

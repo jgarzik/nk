@@ -817,11 +817,6 @@ mod embedded_tests {
         Ok(2)
     }
 }
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtQueryPerformanceCounter, NtQuerySystemTime, NtQueryTimerResolution, NtSetSystemTime,
-    NtSetTimerResolution,
-};
 
 #[cfg(feature = "selftest")]
 pub use embedded_tests::*;

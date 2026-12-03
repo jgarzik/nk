@@ -1375,17 +1375,3 @@ pub fn commit_enlistment(en_handle: Handle, tm_virtual_clock: CallerIn<i64>) -> 
     };
     STATUS_NOT_IMPLEMENTED
 }
-
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtCommitComplete, NtCommitEnlistment, NtCreateEnlistment, NtCreateRegistryTransaction,
-    NtCreateResourceManager, NtCreateTransaction, NtCreateTransactionManager,
-    NtEnumerateTransactionObject, NtFreezeTransactions, NtGetNotificationResourceManager,
-    NtOpenEnlistment, NtOpenRegistryTransaction, NtOpenResourceManager, NtOpenTransaction,
-    NtOpenTransactionManager, NtPrePrepareComplete, NtPrePrepareEnlistment, NtPrepareComplete,
-    NtPrepareEnlistment, NtQueryInformationEnlistment, NtQueryInformationResourceManager,
-    NtQueryInformationTransaction, NtQueryInformationTransactionManager, NtReadOnlyEnlistment,
-    NtRecoverEnlistment, NtRenameTransactionManager, NtRollbackComplete, NtRollbackEnlistment,
-    NtRollforwardTransactionManager, NtSetInformationEnlistment, NtSetInformationResourceManager,
-    NtSetInformationTransaction, NtSetInformationTransactionManager, NtSinglePhaseReject,
-};

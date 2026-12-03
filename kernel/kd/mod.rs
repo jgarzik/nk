@@ -404,9 +404,6 @@ pub fn draw_text(
     display_string(text)
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{NtDisplayString, NtDrawText};
-
 /// `NtQueryDebugFilterState`: report whether debug output is enabled for
 /// `(component_id, level)` via the kernel's `DbgPrintEx` filter masks.
 #[allow(non_snake_case)]

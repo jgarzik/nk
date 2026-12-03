@@ -2145,13 +2145,6 @@ pub(crate) fn query_multiple_value_key(
     STATUS_SUCCESS
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtCreateKey, NtCreateKeyTransacted, NtDeleteValueKey, NtEnumerateKey, NtEnumerateValueKey,
-    NtOpenKey, NtOpenKeyEx, NtOpenKeyTransacted, NtOpenKeyTransactedEx, NtQueryKey,
-    NtQueryMultipleValueKey, NtQueryValueKey, NtSetInformationKey, NtSetValueKey,
-};
-
 pub use crate::svc::zw::{
     ZwCreateKey, ZwDeleteKey, ZwDeleteValueKey, ZwEnumerateKey, ZwEnumerateValueKey, ZwOpenKey,
     ZwQueryKey, ZwQueryValueKey, ZwSetValueKey,

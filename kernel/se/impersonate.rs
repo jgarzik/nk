@@ -782,6 +782,4 @@ pub fn impersonate_thread(
     STATUS_SUCCESS
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{NtImpersonateThread, NtOpenThreadTokenEx};
 pub use crate::svc::zw::{ZwImpersonateAnonymousToken, ZwOpenThreadTokenEx};

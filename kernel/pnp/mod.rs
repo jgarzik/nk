@@ -71,6 +71,3 @@ pub fn plug_play_control(
     }
     nk_ntabi::status::STATUS_SUCCESS
 }
-
-#[allow(unused_imports)]
-pub use crate::svc::nt::NtPlugPlayControl;

@@ -2447,15 +2447,4 @@ pub fn write_file_gather(
     )
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtCancelIoFile, NtCancelIoFileEx, NtCancelSynchronousIoFile, NtCreateFile,
-    NtCreateNamedPipeFile, NtDeleteFile, NtDeviceIoControlFile, NtFlushBuffersFile,
-    NtFlushBuffersFileEx, NtFsControlFile, NtLockFile, NtNotifyChangeDirectoryFile,
-    NtNotifyChangeDirectoryFileEx, NtOpenFile, NtQueryAttributesFile, NtQueryDirectoryFile,
-    NtQueryDirectoryFileEx, NtQueryEaFile, NtQueryFullAttributesFile, NtQueryInformationFile,
-    NtQueryQuotaInformationFile, NtQueryVolumeInformationFile, NtReadFile, NtReadFileScatter,
-    NtSetEaFile, NtSetInformationFile, NtSetQuotaInformationFile, NtSetVolumeInformationFile,
-    NtUnlockFile, NtWriteFile, NtWriteFileGather,
-};
 pub use crate::svc::zw::{ZwCreateFile, ZwOpenFile};

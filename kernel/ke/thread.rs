@@ -1508,9 +1508,6 @@ pub fn wait_for_alert_by_thread_id(
     }
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::NtWaitForAlertByThreadId;
-
 /// `NtAlertThreadByThreadId`: signal the target thread's per-thread alert latch.
 #[allow(non_snake_case)]
 pub extern "C" fn NtAlertThreadByThreadId(

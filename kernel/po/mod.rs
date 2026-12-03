@@ -670,8 +670,6 @@ pub unsafe fn test_drips(
     }
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{NtPowerInformation, NtSetThreadExecutionState};
 pub use crate::svc::zw::ZwPowerInformation;
 
 /// `NtSetThreadExecutionState`: record per-thread display/system stay-awake state

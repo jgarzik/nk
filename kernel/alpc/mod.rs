@@ -49,18 +49,6 @@ pub(crate) use port::{
     alpc_query_information, alpc_set_information,
 };
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtAcceptConnectPort, NtAlpcAcceptConnectPort, NtAlpcCancelMessage, NtAlpcConnectPort,
-    NtAlpcConnectPortEx, NtAlpcCreatePort, NtAlpcCreatePortSection, NtAlpcCreateResourceReserve,
-    NtAlpcCreateSectionView, NtAlpcCreateSecurityContext, NtAlpcImpersonateClientContainerOfPort,
-    NtAlpcImpersonateClientOfPort, NtAlpcOpenSenderProcess, NtAlpcOpenSenderThread,
-    NtAlpcQueryInformation, NtAlpcQueryInformationMessage, NtAlpcSendWaitReceivePort,
-    NtAlpcSetInformation, NtConnectPort, NtCreatePort, NtCreateWaitablePort, NtListenPort,
-    NtReplyPort, NtReplyWaitReceivePort, NtReplyWaitReceivePortEx, NtRequestWaitReplyPort,
-    NtSecureConnectPort,
-};
-
 use crate::ex::pushlock::PushLock;
 use crate::io::completion;
 use crate::ke::wait;

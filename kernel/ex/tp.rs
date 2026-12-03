@@ -1611,11 +1611,3 @@ pub fn shutdown_worker_factory(
     }
     STATUS_SUCCESS
 }
-
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtAssociateWaitCompletionPacket, NtCancelTimer, NtCancelTimer2, NtCreateIRTimer, NtCreateTimer,
-    NtCreateTimer2, NtCreateWaitCompletionPacket, NtCreateWorkerFactory, NtOpenTimer,
-    NtQueryInformationWorkerFactory, NtSetIRTimer, NtSetInformationWorkerFactory, NtSetTimer,
-    NtSetTimer2, NtSetTimerEx, NtShutdownWorkerFactory, NtWaitForWorkViaWorkerFactory,
-};

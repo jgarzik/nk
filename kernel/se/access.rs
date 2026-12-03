@@ -893,12 +893,6 @@ pub fn nt_access_check_by_type_and_audit_alarm(
     )
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{
-    NtAccessCheck, NtAccessCheckAndAuditAlarm, NtAccessCheckByType,
-    NtAccessCheckByTypeAndAuditAlarm,
-};
-
 /// [`SeFreePrivileges`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sefreeprivileges):
 /// free the privilege set [`SeAccessCheck`] handed out.
 ///

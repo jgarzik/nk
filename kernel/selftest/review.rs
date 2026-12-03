@@ -1625,7 +1625,7 @@ fn access_from_state_empty_sid() -> Result<(), &'static str> {
 /// `STATUS_SEMAPHORE_LIMIT_EXCEEDED` instead of bugchecking via
 /// `KeReleaseSemaphore`.
 fn signal_wait_full_sem() -> Result<(), &'static str> {
-    use crate::ob::event::{NtCreateEvent, NtCreateSemaphore, NtSignalAndWaitForSingleObject};
+    use crate::svc::nt::{NtCreateEvent, NtCreateSemaphore, NtSignalAndWaitForSingleObject};
     use crate::svc::zw::ZwClose;
     use nk_ntabi::status::{STATUS_SEMAPHORE_LIMIT_EXCEEDED, STATUS_SUCCESS};
 
@@ -1881,7 +1881,8 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
 /// `WRITE_RESTRICTED` with restricting SIDs while rejecting it without them,
 /// and `NtSetCachedSigningLevel` must not fake success.
 fn se_filter_token() -> Result<(), &'static str> {
-    use crate::se::zwtoken::{NtFilterToken, NtSetCachedSigningLevel};
+    use crate::se::zwtoken::NtSetCachedSigningLevel;
+    use crate::svc::nt::NtFilterToken;
     use crate::svc::zw::ZwClose;
     use nk_ntabi::status::{STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_SUCCESS};
 
@@ -2046,9 +2047,9 @@ unsafe extern "C" fn test_atom_callout(
 /// fallback global table.
 fn rtl_atom_win32_callout() -> Result<(), &'static str> {
     use crate::rtl::atom::{
-        NtAddAtomEx, NtDeleteAtom, NtFindAtom, RtlCreateAtomTable, RtlDestroyAtomTable,
-        RtlLookupAtomInAtomTable,
+        NtDeleteAtom, RtlCreateAtomTable, RtlDestroyAtomTable, RtlLookupAtomInAtomTable,
     };
+    use crate::svc::nt::{NtAddAtomEx, NtFindAtom};
     use nk_ntabi::status::{STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS};
 
     let mut table: *mut c_void = core::ptr::null_mut();
@@ -2579,10 +2580,8 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
 /// `NtCommitRegistryTransaction` / `NtRollbackRegistryTransaction` lifecycle
 /// and leak check.
 fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
-    use crate::tm::syscalls::{
-        NtCommitRegistryTransaction, NtCreateRegistryTransaction, NtOpenRegistryTransaction,
-        NtRollbackRegistryTransaction,
-    };
+    use crate::svc::nt::{NtCreateRegistryTransaction, NtOpenRegistryTransaction};
+    use crate::tm::syscalls::{NtCommitRegistryTransaction, NtRollbackRegistryTransaction};
     use nk_ntabi::ob::{OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
     use nk_ntabi::status::STATUS_SUCCESS;
 
@@ -2645,7 +2644,7 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
 /// `NtPowerInformation` returns valid `SYSTEM_POWER_CAPABILITIES` (4) and
 /// `SYSTEM_BATTERY_STATE` (5) structs and rejects undersized buffers.
 fn po_info_capabilities() -> Result<(), &'static str> {
-    use crate::po::NtPowerInformation;
+    use crate::svc::nt::NtPowerInformation;
     use nk_ntabi::status::{STATUS_BUFFER_TOO_SMALL, STATUS_SUCCESS};
 
     let mut small = [0u8; 4];
@@ -2683,7 +2682,7 @@ fn po_info_capabilities() -> Result<(), &'static str> {
 
 /// `NtTraceControl` session start, query, max-loggers, and stop lifecycle.
 fn etw_trace_control() -> Result<(), &'static str> {
-    use crate::etw::trace::NtTraceControl;
+    use crate::svc::nt::NtTraceControl;
     use nk_ntabi::status::{
         STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS, STATUS_WMI_INSTANCE_NOT_FOUND,
     };
@@ -2896,7 +2895,7 @@ fn etw_trace_control() -> Result<(), &'static str> {
         let mut disc_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: local output handle in kernel mode.
         if unsafe {
-            crate::ob::event::NtCreateEvent(&raw mut disc_h, 0x001F_0003, core::ptr::null(), 0, 0)
+            crate::svc::nt::NtCreateEvent(&raw mut disc_h, 0x001F_0003, core::ptr::null(), 0, 0)
         } != STATUS_SUCCESS
         {
             return Err("NtCreateEvent failed in etw.trace.control");
@@ -3005,12 +3004,13 @@ fn etw_trace_control() -> Result<(), &'static str> {
 /// - `KeRemoveQueue` with `i64::MIN` timeout must not overflow (`SYNC-6`);
 /// - Rapid `KeSetTimerEx` + `KeCancelTimer` re-arming settles cleanly (`SYNC-1`).
 fn ke_sync_audit() -> Result<(), &'static str> {
-    use crate::ex::tp::{NtAssociateWaitCompletionPacket, NtCreateWaitCompletionPacket};
-    use crate::io::completion::NtCreateIoCompletion;
     use crate::ke::dpc::{KeGenericCallDpc, KeSignalCallDpcDone};
     use crate::ke::queue::{KeInitializeQueue, KeInsertQueue, KeRemoveQueue};
     use crate::ke::timer::{KeCancelTimer, KeInitializeTimer, KeSetTimerEx};
-    use crate::ob::event::NtCreateMutant;
+    use crate::svc::nt::{
+        NtAssociateWaitCompletionPacket, NtCreateIoCompletion, NtCreateMutant,
+        NtCreateWaitCompletionPacket,
+    };
     use nk_ntabi::ke::{KDPC, KQUEUE, KTIMER, LIST_ENTRY};
     use nk_ntabi::status::{STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS};
 
@@ -3168,9 +3168,9 @@ fn ke_sync_audit() -> Result<(), &'static str> {
 ///   for a Primary token (`ABI-1`).
 fn se_hardening_audit() -> Result<(), &'static str> {
     use crate::ke::thread::{PreviousModeGuard, previous_mode, with_kernel_previous_mode};
-    use crate::se::access::NtAccessCheck;
-    use crate::se::zwtoken::{
-        NtCreateLowBoxToken, NtOpenProcessTokenEx, NtQueryInformationToken, NtSetInformationToken,
+    use crate::svc::nt::{
+        NtAccessCheck, NtCreateLowBoxToken, NtOpenProcessTokenEx, NtQueryInformationToken,
+        NtSetInformationToken,
     };
     use nk_ntabi::io::USER_MODE;
     use nk_ntabi::ob::GENERIC_MAPPING;
@@ -3436,7 +3436,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
 /// - `NtDuplicateObject` denies `UserMode` access expansion on null-SD objects.
 fn ob_audit() -> Result<(), &'static str> {
     use crate::ke::thread::PreviousModeGuard;
-    use crate::ob::{directory, object, security};
+    use crate::ob::{object, security};
     use crate::se::impersonate::{PsImpersonateClient, PsRevertToSelf};
     use nk_ntabi::io::{FILE_OBJECT, USER_MODE};
     use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_PRIVILEGE_NOT_HELD, STATUS_SUCCESS};
@@ -3701,7 +3701,7 @@ fn ob_audit() -> Result<(), &'static str> {
         let _um = PreviousModeGuard::enter(USER_MODE);
         // SAFETY: NtDuplicateObject checks access expansion before copying handle.
         unsafe {
-            directory::NtDuplicateObject(
+            crate::svc::nt::NtDuplicateObject(
                 nk_ntabi::ob::Handle::CURRENT_PROCESS,
                 nk_ntabi::ob::Handle::from_u64(h_ro),
                 nk_ntabi::ob::Handle::CURRENT_PROCESS,
@@ -4045,7 +4045,7 @@ fn mm_audit() -> Result<(), &'static str> {
         FsRtlCheckOplock, FsRtlInitializeOplock, FsRtlOplockFsctrl, FsRtlUninitializeOplock,
     };
     use crate::io::irp;
-    use crate::mm::view::NtCreateSection;
+    use crate::svc::nt::NtCreateSection;
     use nk_ntabi::io::{FILE_OBJECT, IRP_MJ_FILE_SYSTEM_CONTROL};
     use nk_ntabi::status::{STATUS_CANCELLED, STATUS_INVALID_PAGE_PROTECTION, STATUS_PENDING};
 
@@ -4170,7 +4170,7 @@ fn mm_audit() -> Result<(), &'static str> {
 fn ps_audit() -> Result<(), &'static str> {
     use crate::ke::thread;
     use crate::ob::{handle, object};
-    use crate::ps::{cid, info, process};
+    use crate::ps::{cid, process};
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicBool, Ordering};
     use nk_ntabi::io::{KERNEL_MODE, USER_MODE};
@@ -4283,7 +4283,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // 3. SEC-10: `NtManagePartition` & `NtPlugPlayControl` input validation.
     // SAFETY: null pointers with 0 length.
     let bad_part_cls = unsafe {
-        crate::mm::vm::NtManagePartition(
+        crate::svc::nt::NtManagePartition(
             nk_ntabi::ob::Handle::NULL,
             nk_ntabi::ob::Handle::NULL,
             99,
@@ -4296,7 +4296,7 @@ fn ps_audit() -> Result<(), &'static str> {
     }
     // SAFETY: bogus handle value.
     let bad_part_h = unsafe {
-        crate::mm::vm::NtManagePartition(
+        crate::svc::nt::NtManagePartition(
             nk_ntabi::ob::Handle::from_usize(0x7FFC),
             nk_ntabi::ob::Handle::NULL,
             0,
@@ -4308,7 +4308,7 @@ fn ps_audit() -> Result<(), &'static str> {
         return Err("NtManagePartition accepted invalid target handle (SEC-10)");
     }
     // SAFETY: null buffer with 0 length.
-    let bad_pnp = unsafe { crate::pnp::NtPlugPlayControl(0xFF, core::ptr::null_mut(), 0) };
+    let bad_pnp = unsafe { crate::svc::nt::NtPlugPlayControl(0xFF, core::ptr::null_mut(), 0) };
     if bad_pnp != STATUS_INVALID_PARAMETER {
         return Err("NtPlugPlayControl accepted out-of-range class (SEC-10)");
     }
@@ -4335,7 +4335,7 @@ fn ps_audit() -> Result<(), &'static str> {
         }
         // SAFETY: testing UserMode privilege check (null/0 skips staging copy).
         let st_bg = unsafe {
-            crate::ex::sysinfo::NtQuerySystemInformation(
+            crate::svc::nt::NtQuerySystemInformation(
                 nk_ntabi::sysinfo::SYSTEM_BOOT_GRAPHICS_INFORMATION_CLASS,
                 core::ptr::null_mut(),
                 0,
@@ -4347,7 +4347,7 @@ fn ps_audit() -> Result<(), &'static str> {
         }
         // SAFETY: testing UserMode privilege check on class 132.
         let st_con =
-            unsafe { crate::ex::sysinfo::NtSetSystemInformation(132, core::ptr::null_mut(), 0) };
+            unsafe { crate::svc::nt::NtSetSystemInformation(132, core::ptr::null_mut(), 0) };
         if st_con != STATUS_PRIVILEGE_NOT_HELD {
             return Err("SystemConsoleInformation allowed unprivileged UserMode (SEC-10)");
         }
@@ -4364,7 +4364,7 @@ fn ps_audit() -> Result<(), &'static str> {
     tls_hdr[12..16].copy_from_slice(&5000u32.to_le_bytes());
     // SAFETY: kernel-mode buffer on stack.
     let st_oob_tls = unsafe {
-        info::NtSetInformationProcess(
+        crate::svc::nt::NtSetInformationProcess(
             nk_ntabi::ob::Handle::CURRENT_PROCESS,
             PROCESS_TLS_INFORMATION_CLASS,
             tls_hdr.as_ptr().cast(),
@@ -4388,7 +4388,7 @@ fn ps_audit() -> Result<(), &'static str> {
     tls_hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
     // SAFETY: kernel-mode buffer on stack.
     let st_foreign_tls = unsafe {
-        info::NtSetInformationProcess(
+        crate::svc::nt::NtSetInformationProcess(
             nk_ntabi::ob::Handle::from_raw(other_h as *mut c_void),
             PROCESS_TLS_INFORMATION_CLASS,
             tls_hdr.as_ptr().cast(),
@@ -4404,7 +4404,7 @@ fn ps_audit() -> Result<(), &'static str> {
     let bad_slot = 1088u32;
     // SAFETY: kernel-mode stack variable.
     let st_bad_slot = unsafe {
-        crate::ps::NtSetInformationThread(
+        crate::svc::nt::NtSetInformationThread(
             nk_ntabi::ob::Handle::from_raw((usize::MAX - 1) as *mut c_void),
             10,
             (&raw const bad_slot).cast(),
@@ -4417,7 +4417,7 @@ fn ps_audit() -> Result<(), &'static str> {
     let ok_slot = 0u32;
     // SAFETY: kernel-mode stack variable.
     let st_ok_slot = unsafe {
-        crate::ps::NtSetInformationThread(
+        crate::svc::nt::NtSetInformationThread(
             nk_ntabi::ob::Handle::from_raw((usize::MAX - 1) as *mut c_void),
             10,
             (&raw const ok_slot).cast(),
@@ -4433,7 +4433,7 @@ fn ps_audit() -> Result<(), &'static str> {
     let mut prot_len = 0u32;
     // SAFETY: kernel-mode stack outputs.
     let st_prot_short = unsafe {
-        info::NtQueryInformationProcess(
+        crate::svc::nt::NtQueryInformationProcess(
             nk_ntabi::ob::Handle::CURRENT_PROCESS,
             61,
             (&raw mut prot).cast(),
@@ -4448,7 +4448,7 @@ fn ps_audit() -> Result<(), &'static str> {
     }
     // SAFETY: kernel-mode stack outputs.
     let st_prot = unsafe {
-        info::NtQueryInformationProcess(
+        crate::svc::nt::NtQueryInformationProcess(
             nk_ntabi::ob::Handle::CURRENT_PROCESS,
             61,
             (&raw mut prot).cast(),
@@ -4465,7 +4465,6 @@ fn ps_audit() -> Result<(), &'static str> {
 
 /// Regression test for Commit 7 (`ALPC-1..2`, `TM-1`, `TM-3`).
 fn tm_audit() -> Result<(), &'static str> {
-    use crate::alpc;
     use crate::ob::handle;
     use nk_ntabi::alpc::{
         ALPC_MESSAGE_SID_INFORMATION, ALPC_PORT_ATTRIBUTES, LPC_DATAGRAM, PORT_MESSAGE,
@@ -4481,7 +4480,7 @@ fn tm_audit() -> Result<(), &'static str> {
     let mut srv_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: kernel-mode stack buffers.
     let st_forge = unsafe {
-        alpc::NtAcceptConnectPort(
+        crate::svc::nt::NtAcceptConnectPort(
             &raw mut srv_h,
             core::ptr::null_mut(),
             &raw const forged_req,
@@ -4523,7 +4522,9 @@ fn tm_audit() -> Result<(), &'static str> {
     };
     let mut port_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: stack buffers.
-    let st_cp = unsafe { alpc::NtAlpcCreatePort(&raw mut port_h, &raw const oa, &raw const pattr) };
+    let st_cp = unsafe {
+        crate::svc::nt::NtAlpcCreatePort(&raw mut port_h, &raw const oa, &raw const pattr)
+    };
     if st_cp != STATUS_SUCCESS {
         return Err("NtAlpcCreatePort failed in tm.audit");
     }
@@ -4552,7 +4553,7 @@ fn tm_audit() -> Result<(), &'static str> {
         send_msg.Type = LPC_DATAGRAM;
         // SAFETY: stack buffer.
         let st_send = unsafe {
-            alpc::NtAlpcSendWaitReceivePort(
+            crate::svc::nt::NtAlpcSendWaitReceivePort(
                 port_h,
                 0,
                 &raw const send_msg,
@@ -4573,7 +4574,7 @@ fn tm_audit() -> Result<(), &'static str> {
         let zero_timeout: i64 = 0;
         // SAFETY: stack buffers.
         let st_recv = unsafe {
-            alpc::NtAlpcSendWaitReceivePort(
+            crate::svc::nt::NtAlpcSendWaitReceivePort(
                 port_h,
                 0,
                 core::ptr::null(),
@@ -4591,7 +4592,7 @@ fn tm_audit() -> Result<(), &'static str> {
         let mut ret_len = 0u32;
         // SAFETY: stack buffers.
         let st_sid = unsafe {
-            alpc::NtAlpcQueryInformationMessage(
+            crate::svc::nt::NtAlpcQueryInformationMessage(
                 port_h,
                 &raw const recv_msg,
                 ALPC_MESSAGE_SID_INFORMATION,
@@ -4628,7 +4629,7 @@ fn tm_audit() -> Result<(), &'static str> {
     let mut rm_guid = crate::tm::new_guid();
     // SAFETY: stack buffers; create volatile TM + RM + TX.
     let st_tm = unsafe {
-        crate::tm::syscalls::NtCreateTransactionManager(
+        crate::svc::nt::NtCreateTransactionManager(
             &raw mut tm_h,
             0x001F_003F,
             &raw const k_oa,
@@ -4642,7 +4643,7 @@ fn tm_audit() -> Result<(), &'static str> {
     }
     // SAFETY: stack buffers.
     let st_rm = unsafe {
-        crate::tm::syscalls::NtCreateResourceManager(
+        crate::svc::nt::NtCreateResourceManager(
             &raw mut rm_h,
             0x001F_007F,
             tm_h,
@@ -4658,7 +4659,7 @@ fn tm_audit() -> Result<(), &'static str> {
     }
     // SAFETY: stack buffers.
     let st_tx = unsafe {
-        crate::tm::syscalls::NtCreateTransaction(
+        crate::svc::nt::NtCreateTransaction(
             &raw mut tx_h,
             0x001F_003F,
             &raw const k_oa,
@@ -4690,7 +4691,7 @@ fn tm_audit() -> Result<(), &'static str> {
     let mut en_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: stack buffers.
     let st_bad_en = unsafe {
-        crate::tm::syscalls::NtCreateEnlistment(
+        crate::svc::nt::NtCreateEnlistment(
             &raw mut en_h,
             0x001F_001F,
             rm_h,

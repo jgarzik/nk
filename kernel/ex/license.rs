@@ -38,8 +38,6 @@ pub fn query_license_value(
     STATUS_OBJECT_NAME_NOT_FOUND
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::NtQueryLicenseValue;
 pub use crate::svc::zw::ZwQueryLicenseValue;
 
 /// `ExQueryFastCacheDevLicense`: whether a developer-mode sideload license is

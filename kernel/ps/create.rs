@@ -1030,6 +1030,3 @@ pub fn create_user_process(
     }
     STATUS_SUCCESS
 }
-
-#[allow(unused_imports)]
-pub use crate::svc::nt::NtCreateUserProcess;

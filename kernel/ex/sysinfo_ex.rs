@@ -174,6 +174,3 @@ pub fn query_system_information_ex(
         )),
     }
 }
-
-#[allow(unused_imports)]
-pub use crate::svc::nt::NtQuerySystemInformationEx;

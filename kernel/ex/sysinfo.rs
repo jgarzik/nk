@@ -1509,6 +1509,4 @@ pub fn set_system_information(class: u32, information: CallerInOutBuf, length: u
     ));
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{NtQuerySystemInformation, NtSetSystemInformation};
 pub use crate::svc::zw::ZwSetSystemInformation;

@@ -482,6 +482,4 @@ pub fn unload_driver(
     }
 }
 
-#[allow(unused_imports)]
-pub use crate::svc::nt::{NtLoadDriver, NtUnloadDriver};
 pub use crate::svc::zw::{ZwLoadDriver, ZwUnloadDriver};
