@@ -48,9 +48,8 @@ pub(super) fn capture_send_attrs(
         });
     }
     let mode = attr.mode();
-    let hdr = attr.read()?;
+    let (hdr, base) = attr.open_attr_buf()?;
     let valid = hdr.ValidAttributes & hdr.AllocatedAttributes;
-    let base = attr.as_in_buf();
 
     let mut sec_override = None;
     if (valid & ALPC_MESSAGE_SECURITY_ATTRIBUTE) != 0
@@ -81,7 +80,11 @@ pub(super) fn capture_send_attrs(
         if let Some(found) = found_ctx {
             sec_override = Some(found);
         } else if !s.QoS.is_null()
-            && let Ok(qos) = base.nested_in(s.QoS).read()
+            && let Ok(qos) = base
+                .read_nested_in::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>(
+                    off + core::mem::offset_of!(ALPC_SECURITY_ATTR, QoS),
+                )
+                .and_then(|c| c.read())
         {
             sec_override = Some((None, qos.ImpersonationLevel.min(3), false));
         }
@@ -147,8 +150,11 @@ pub(super) fn capture_send_attrs(
         if (h.Flags & ALPC_HANDLEFLG_DUPLICATE_INDIRECT) != 0 {
             let count = (h.ObjectType as usize).min(16);
             if count > 0 && !h.Handle.is_null() {
-                let arr_buf = base.nested_in(h.Handle.cast::<u8>()).as_in_buf();
                 let stride = core::mem::size_of::<ALPC_HANDLE_ATTR32>();
+                let arr_buf = base.read_nested_in_buf(
+                    off + core::mem::offset_of!(ALPC_HANDLE_ATTR, Handle),
+                    count * stride,
+                )?;
                 for i in 0..count {
                     let entry = match arr_buf.read_at::<ALPC_HANDLE_ATTR32>(i * stride) {
                         Ok(e) => e,
@@ -249,7 +255,7 @@ pub(super) fn write_recv_attrs(
         if attr.is_null() {
             return Ok(());
         }
-        let mut hdr = attr.read()?;
+        let (mut hdr, attr_buf) = attr.open_attr_buf()?;
         let alloc = hdr.AllocatedAttributes;
         let mut valid = 0u32;
 
@@ -262,7 +268,7 @@ pub(super) fn write_recv_attrs(
                 CallbackId: msg.callback_id as u32,
                 _pad: 0,
             };
-            attr.write_at(off, ctx)?;
+            attr_buf.write_at(off, ctx)?;
             valid |= ALPC_MESSAGE_CONTEXT_ATTRIBUTE;
         }
 
@@ -279,7 +285,7 @@ pub(super) fn write_recv_attrs(
                 ViewBase: vbase,
                 ViewSize: vsize,
             };
-            attr.write_at(off, dv)?;
+            attr_buf.write_at(off, dv)?;
             valid |= ALPC_MESSAGE_VIEW_ATTRIBUTE;
         }
 
@@ -319,7 +325,7 @@ pub(super) fn write_recv_attrs(
                         ObjectType: opened_handles.len() as u32,
                         DesiredAccess: 0,
                     };
-                    attr.write_at(off, ha)?;
+                    attr_buf.write_at(off, ha)?;
                     valid |= ALPC_MESSAGE_HANDLE_ATTRIBUTE;
                 }
             } else {
@@ -682,7 +688,13 @@ pub(crate) fn alpc_create_security_context(
     let req_imp = if attr.QoS.is_null() {
         nk_alpc::SECURITY_IMPERSONATION
     } else {
-        match security_attribute.as_in_buf().nested_in(attr.QoS).read() {
+        match security_attribute
+            .read_nested_in::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>(core::mem::offset_of!(
+                ALPC_SECURITY_ATTR,
+                QoS
+            ))
+            .and_then(|c| c.read())
+        {
             Ok(qos) => qos.ImpersonationLevel.min(3),
             Err(st) => return st,
         }

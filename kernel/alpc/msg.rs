@@ -27,20 +27,7 @@ use nk_ob::handles::Attributes;
 pub(super) fn capture_port_message(
     msg: CallerIn<PORT_MESSAGE>,
 ) -> Result<(PORT_MESSAGE, Vec<u8>), NTSTATUS> {
-    let hdr = msg.read()?;
-    let data_len = usize::from(hdr.DataLength);
-    let total_len = usize::from(hdr.TotalLength);
-    if total_len < size_of::<PORT_MESSAGE>() || data_len > MAX_INLINE_MSG {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let payload = if data_len > 0 {
-        msg.as_in_buf()
-            .offset(size_of::<PORT_MESSAGE>())
-            .capture_bytes(data_len)?
-    } else {
-        Vec::new()
-    };
-    Ok((hdr, payload))
+    msg.read_with_payload(MAX_INLINE_MSG)
 }
 
 /// Write a `PORT_MESSAGE` + payload into caller memory (checking optional
@@ -71,12 +58,7 @@ pub(super) fn write_port_message(
         _pad: 0,
         ClientViewSizeOrCallbackId: msg.callback_id,
     };
-    dst.write(hdr)?;
-    if !msg.payload.is_empty() {
-        dst.as_out_buf()
-            .offset(size_of::<PORT_MESSAGE>())
-            .copy_from_slice(&msg.payload)?;
-    }
+    dst.write_with_payload(hdr, &msg.payload)?;
     if !buf_len.is_null() {
         buf_len.write(needed)?;
     }

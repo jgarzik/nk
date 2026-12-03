@@ -482,7 +482,7 @@ pub fn continue_thread(context_record: capture::CallerIn<CONTEXT>, test_alert: u
     let mode = context_record.mode();
     let arg = core::ptr::with_exposed_provenance::<u8>(usize::from(test_alert != 0));
     // SAFETY: `arg` is a 0/1 boolean sentinel handled before any dereference in `continue_ex`.
-    let arg_buf = unsafe { capture::CallerInBuf::new(arg, mode) };
+    let arg_buf = unsafe { capture::CallerInBuf::new(arg, 0, mode) };
     continue_ex(context_record, arg_buf)
 }
 

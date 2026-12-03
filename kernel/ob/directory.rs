@@ -436,8 +436,8 @@ pub(crate) fn query_symbolic_link_object(
         Ok(found) => found,
         Err(st) => return st,
     };
-    let mut out_us = match link_target.read() {
-        Ok(u) => u,
+    let (mut out_us, buf_out) = match link_target.open_target_buf() {
+        Ok(pair) => pair,
         Err(st) => return st,
     };
     // SAFETY: `held` is a live `OBJECT_SYMBOLIC_LINK`.
@@ -453,7 +453,6 @@ pub(crate) fn query_symbolic_link_object(
     if usize::from(out_us.MaximumLength) < bytes_len {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    let buf_out = link_target.nested_out_buf(out_us.Buffer.cast::<u8>());
     if bytes_len > 0 {
         // SAFETY: `target` is valid UTF-16 code units.
         let src = unsafe { core::slice::from_raw_parts(target.as_ptr().cast::<u8>(), bytes_len) };
@@ -461,8 +460,10 @@ pub(crate) fn query_symbolic_link_object(
             return st;
         }
     }
-    if usize::from(out_us.MaximumLength) >= bytes_len + 2 {
-        let _ = buf_out.offset(bytes_len).copy_from_slice(&[0u8; 2]);
+    if usize::from(out_us.MaximumLength) >= bytes_len + 2
+        && let Ok(tail) = buf_out.offset(bytes_len)
+    {
+        let _ = tail.copy_from_slice(&[0u8; 2]);
     }
     out_us.Length = bytes_len as u16;
     match link_target.write_unicode_string(out_us) {

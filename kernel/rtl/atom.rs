@@ -354,7 +354,7 @@ fn global_atom_table() -> *mut c_void {
 }
 
 fn capture_atom_name(
-    atom_name: crate::svc::capture::CallerIn<u16>,
+    atom_name: crate::svc::capture::CallerInBuf,
     length: u32,
 ) -> Result<Vec<u16>, NTSTATUS> {
     if atom_name.is_null() || length == 0 {
@@ -365,7 +365,7 @@ fn capture_atom_name(
     }
     let bytes = length as usize;
     let mut raw = crate::rt::try_zeroed_bytes(bytes)?;
-    atom_name.as_in_buf().copy_to_slice(&mut raw)?;
+    atom_name.copy_to_slice(&mut raw)?;
     let mut out = crate::rt::try_vec_with_capacity::<u16>(bytes / 2 + 1)?;
     for chunk in raw.as_chunks::<2>().0 {
         let u = u16::from_le_bytes([chunk[0], chunk[1]]);
@@ -380,7 +380,7 @@ fn capture_atom_name(
 
 /// `NtAddAtomEx`: add a string or integer atom to the global atom table.
 pub fn add_atom_ex(
-    atom_name: crate::svc::capture::CallerIn<u16>,
+    atom_name: crate::svc::capture::CallerInBuf,
     length: u32,
     atom: crate::svc::capture::CallerOut<u16>,
     flags: u32,
@@ -408,7 +408,7 @@ pub fn add_atom_ex(
 
 /// `NtFindAtom`: look up a string or integer atom in the global atom table.
 pub fn find_atom(
-    atom_name: crate::svc::capture::CallerIn<u16>,
+    atom_name: crate::svc::capture::CallerInBuf,
     length: u32,
     atom: crate::svc::capture::CallerOut<u16>,
 ) -> NTSTATUS {

@@ -4,7 +4,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::svc::capture::{self, CallerIn, CallerOut, CallerOutBuf};
+use crate::svc::capture::{self, CallerInBuf, CallerOut, CallerOutBuf};
 use alloc::string::String;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -179,12 +179,11 @@ pub fn raise_hard_error(
     error_status: NTSTATUS,
     number_of_parameters: u32,
     unicode_string_parameter_mask: u32,
-    parameters: CallerIn<usize>,
+    parameters: CallerInBuf,
     _valid_response_options: u32,
     response: CallerOut<u32>,
 ) -> NTSTATUS {
     const RESPONSE_NOT_HANDLED: u32 = 6;
-    let params_buf = parameters.as_in_buf();
     let mut ps = [0usize; 4];
     for (i, slot) in ps
         .iter_mut()
@@ -192,16 +191,15 @@ pub fn raise_hard_error(
         .take((number_of_parameters as usize).min(4))
     {
         if !parameters.is_null() {
-            *slot = params_buf
+            *slot = parameters
                 .read_at::<usize>(i * size_of::<usize>())
                 .unwrap_or(0);
         }
     }
     let msg_str = if (unicode_string_parameter_mask & 1) != 0 && ps[0] != 0 {
-        let us_ptr = core::ptr::with_exposed_provenance::<UNICODE_STRING>(ps[0]);
-        params_buf
-            .nested_in(us_ptr)
-            .capture_unicode_string()
+        parameters
+            .read_nested_in::<UNICODE_STRING>(0)
+            .and_then(|c| c.capture_unicode_string())
             .ok()
             .map(|u| {
                 let capped = &u[..u.len().min(256)];
@@ -217,15 +215,19 @@ pub fn raise_hard_error(
             _pad: u32,
             buffer: *const u8,
         }
-        let as_ptr = core::ptr::with_exposed_provenance::<AnsiStr>(ps[0]);
-        params_buf.nested_in(as_ptr).read().ok().and_then(|s| {
-            let n = usize::from(s.length).min(256);
-            params_buf
-                .nested_in_buf(s.buffer)
-                .capture_bytes(n)
-                .ok()
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-        })
+        parameters
+            .read_nested_in::<AnsiStr>(0)
+            .ok()
+            .and_then(|as_in| {
+                let s = as_in.read().ok()?;
+                let n = usize::from(s.length).min(256);
+                as_in
+                    .as_in_buf()
+                    .read_nested_in_buf(core::mem::offset_of!(AnsiStr, buffer), n)
+                    .and_then(|b| b.capture_bytes(n))
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+            })
     } else {
         None
     };

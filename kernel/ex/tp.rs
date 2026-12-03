@@ -876,8 +876,11 @@ pub fn set_timer_ex(
         )
     };
     if let Err(st) = timer_set_information
-        .nested_out(info.previous_state)
-        .write_opt(u8::from(prev != 0))
+        .read_nested_out::<u8>(core::mem::offset_of!(
+            TimerSetCoalescableInfo,
+            previous_state
+        ))
+        .and_then(|out| out.write_opt(u8::from(prev != 0)))
     {
         return st;
     }
@@ -1480,11 +1483,14 @@ pub fn wait_for_work_via_worker_factory(
         if (dw.flags & 1) != 0
             && !dw.alpc_send_message.is_null()
             && !dw.alpc_send_message_port.is_null()
+            && let Ok(msg) = deferred_work.read_nested_in::<nk_ntabi::alpc::PORT_MESSAGE>(
+                core::mem::offset_of!(WorkerFactoryDeferredWork, alpc_send_message),
+            )
         {
             let _ = crate::alpc::alpc_send_wait_receive_port(
                 Handle::from_raw(dw.alpc_send_message_port),
                 dw.alpc_send_message_flags,
-                deferred_work.nested_in(dw.alpc_send_message),
+                msg,
                 capture::CallerInOut::null(mode),
                 CallerOut::null(mode),
                 capture::CallerInOut::null(mode),

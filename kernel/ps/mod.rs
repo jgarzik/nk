@@ -810,10 +810,7 @@ pub fn set_information_thread(
             if length as usize != size_of::<nk_ntabi::io::UNICODE_STRING>() {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            let name = match information
-                .nested_in::<nk_ntabi::io::UNICODE_STRING>(information.as_raw().cast())
-                .capture_unicode_string()
-            {
+            let name = match information.capture_unicode_string() {
                 Ok(n) => n,
                 Err(status) => return status,
             };

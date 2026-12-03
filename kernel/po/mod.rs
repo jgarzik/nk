@@ -281,7 +281,7 @@ pub fn power_information(
             if dst.addr().checked_add(off).is_none() {
                 return STATUS_ACCESS_VIOLATION;
             }
-            if let Err(st) = dst.offset(off).copy_from_slice(&zeros[..n]) {
+            if let Err(st) = dst.offset(off).and_then(|d| d.copy_from_slice(&zeros[..n])) {
                 return st;
             }
             off += n;

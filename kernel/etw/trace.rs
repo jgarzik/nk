@@ -372,8 +372,8 @@ fn read_logger_string(in_bytes: &[u8], in_buf: CallerInBuf, us_off: usize) -> Ve
         in_bytes[rel..rel + byte_len].to_vec()
     } else {
         match in_buf
-            .nested_in_buf(core::ptr::with_exposed_provenance(buf_ptr))
-            .capture_bytes(byte_len)
+            .read_nested_in_buf(us_off + 8, byte_len)
+            .and_then(|b| b.capture_bytes(byte_len))
         {
             Ok(v) => v,
             Err(_) => return Vec::new(),
@@ -1699,9 +1699,8 @@ pub fn trace_event(
         if ud_count > 0
             && ud_count <= 128
             && ud_ptr != 0
-            && let Ok(descs) = fields
-                .nested_in_buf(core::ptr::with_exposed_provenance(ud_ptr))
-                .capture_bytes(ud_count * 16)
+            && let Ok(ud_buf) = fields.read_nested_in_buf(0x58, ud_count * 16)
+            && let Ok(descs) = ud_buf.capture_bytes(ud_count * 16)
         {
             for i in 0..ud_count {
                 let off = i * 16;
@@ -1712,9 +1711,9 @@ pub fn trace_event(
                     && d_ptr != 0
                     && d_sz > 0
                     && payload.len().saturating_add(d_sz) <= 32768
-                    && let Ok(chunk) = fields
-                        .nested_in_buf(core::ptr::with_exposed_provenance(d_ptr))
-                        .capture_bytes(d_sz)
+                    && let Ok(chunk) = ud_buf
+                        .read_nested_in_buf(off, d_sz)
+                        .and_then(|b| b.capture_bytes(d_sz))
                 {
                     payload.extend_from_slice(&chunk);
                 }

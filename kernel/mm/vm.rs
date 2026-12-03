@@ -883,7 +883,7 @@ pub fn allocate_virtual_memory_ex(
     region_size: CallerInOut<usize>,
     allocation_type: u32,
     page_protection: u32,
-    extended_parameters: CallerInOut<MEM_EXTENDED_PARAMETER>,
+    extended_parameters: CallerInBuf,
     extended_parameter_count: u32,
 ) -> NTSTATUS {
     let mode = base_address.mode();
@@ -904,20 +904,20 @@ pub fn allocate_virtual_memory_ex(
         if extended_parameters.is_null() || extended_parameter_count > 16 {
             return STATUS_INVALID_PARAMETER_6;
         }
-        let ext_buf = extended_parameters.as_in_buf();
         for i in 0..extended_parameter_count as usize {
-            let param = match ext_buf
-                .read_at::<MEM_EXTENDED_PARAMETER>(i * size_of::<MEM_EXTENDED_PARAMETER>())
-            {
+            let entry_off = i * size_of::<MEM_EXTENDED_PARAMETER>();
+            let param = match extended_parameters.read_at::<MEM_EXTENDED_PARAMETER>(entry_off) {
                 Ok(p) => p,
                 Err(st) => return st,
             };
             let kind = param.Type & 0xFF;
             if kind == MEM_EXTENDED_PARAMETER_ADDRESS_REQUIREMENTS {
-                let req_ptr = core::ptr::with_exposed_provenance::<MEM_ADDRESS_REQUIREMENTS>(
-                    param.Value as usize,
-                );
-                let req = match ext_buf.nested_in(req_ptr).read() {
+                let req = match extended_parameters
+                    .read_nested_in::<MEM_ADDRESS_REQUIREMENTS>(
+                        entry_off + core::mem::offset_of!(MEM_EXTENDED_PARAMETER, Value),
+                    )
+                    .and_then(|c| c.read())
+                {
                     Ok(r) => r,
                     Err(st) => return st,
                 };
@@ -1683,7 +1683,7 @@ pub fn query_virtual_memory(
             if memory_information
                 .as_out_buf()
                 .offset(size_of::<nk_ntabi::io::UNICODE_STRING>())
-                .copy_from_slice(wide_bytes)
+                .and_then(|dst| dst.copy_from_slice(wide_bytes))
                 .is_err()
             {
                 return STATUS_ACCESS_VIOLATION;
@@ -1987,7 +1987,7 @@ pub fn get_write_watch(
     flags: u32,
     base_address: *mut c_void,
     region_size: usize,
-    user_address_array: CallerOut<*mut c_void>,
+    user_address_array: CallerOutBuf,
     entries_in_user_address_array: CallerInOut<usize>,
     granularity: CallerOut<u32>,
 ) -> NTSTATUS {
@@ -2075,9 +2075,8 @@ pub fn get_write_watch(
         }
     };
 
-    let arr_buf = user_address_array.as_out_buf();
     for (i, &addr) in collected.iter().enumerate() {
-        if let Err(st) = arr_buf.write_at::<*mut c_void>(
+        if let Err(st) = user_address_array.write_at::<*mut c_void>(
             i * size_of::<*mut c_void>(),
             core::ptr::with_exposed_provenance_mut(addr as usize),
         ) {
@@ -2250,7 +2249,9 @@ pub fn read_virtual_memory(
         // SAFETY: `pa` is pinned in the PFN database until `unpin_frame` below.
         let src_slice =
             unsafe { core::slice::from_raw_parts(phys_to_virt(pa).cast_const(), chunk) };
-        let copy_res = buffer.offset(copied).copy_from_slice(src_slice);
+        let copy_res = buffer
+            .offset(copied)
+            .and_then(|dst| dst.copy_from_slice(src_slice));
         super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
         if copy_res.is_err() {
             status = STATUS_ACCESS_VIOLATION;
@@ -2309,7 +2310,9 @@ pub fn write_virtual_memory(
         };
         // SAFETY: `pa` is pinned in the PFN database until `unpin_frame` below.
         let dst_slice = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(pa), chunk) };
-        let copy_res = buffer.offset(copied).copy_to_slice(dst_slice);
+        let copy_res = buffer
+            .offset(copied)
+            .and_then(|src| src.copy_to_slice(dst_slice));
         super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
         if copy_res.is_err() {
             status = STATUS_ACCESS_VIOLATION;

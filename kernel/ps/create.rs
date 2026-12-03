@@ -103,27 +103,28 @@ pub struct CapturedParams {
     pub show_window_flags: u32,
 }
 
-/// Read a UTF-16 `UNICODE_STRING` embedded inside `params` (handling both
-/// normalized absolute pointers and denormalized offsets relative to `params`).
+/// Read a UTF-16 `UNICODE_STRING` embedded inside `params` at `field_off`
+/// (handling both normalized absolute pointers and denormalized offsets relative
+/// to `params`).
 fn read_param_string(
     params: capture::CallerInBuf,
     normalized: bool,
+    field_off: usize,
     us: UNICODE_STRING,
 ) -> Result<Vec<u16>, NTSTATUS> {
     if us.Length == 0 || us.Buffer.is_null() {
         return Ok(Vec::new());
     }
-    let ptr_addr = if normalized {
-        us.Buffer.addr()
-    } else {
-        params.addr().wrapping_add(us.Buffer.addr())
-    };
     let units = usize::from(us.Length) / 2;
     if units > 32768 {
         return Err(STATUS_INVALID_PARAMETER);
     }
     let raw = params
-        .nested_in_buf(core::ptr::with_exposed_provenance::<u8>(ptr_addr))
+        .read_rel_or_abs_in_buf(
+            field_off + core::mem::offset_of!(UNICODE_STRING, Buffer),
+            normalized,
+            units * 2,
+        )?
         .capture_bytes(units * 2)?;
     let mut out = crate::rt::try_vec_with_capacity::<u16>(units + 1)?;
     for c in raw.as_chunks::<2>().0 {
@@ -141,29 +142,66 @@ fn capture_process_params(
         return Ok(None);
     }
     let pp = params.read::<RTL_USER_PROCESS_PARAMETERS>()?;
-    let base = params.addr();
     let normalized = (pp.Flags & RTL_USER_PROC_PARAMS_NORMALIZED) != 0;
 
-    let image_path = read_param_string(params, normalized, pp.ImagePathName)?;
-    let command_line = read_param_string(params, normalized, pp.CommandLine)?;
-    let current_dir = read_param_string(params, normalized, pp.CurrentDirectory.DosPath)?;
-    let dll_path = read_param_string(params, normalized, pp.DllPath)?;
-    let window_title = read_param_string(params, normalized, pp.WindowTitle)?;
-    let desktop_info = read_param_string(params, normalized, pp.DesktopInfo)?;
-    let shell_info = read_param_string(params, normalized, pp.ShellInfo)?;
-    let runtime_data = read_param_string(params, normalized, pp.RuntimeData)?;
+    let image_path = read_param_string(
+        params,
+        normalized,
+        core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, ImagePathName),
+        pp.ImagePathName,
+    )?;
+    let command_line = read_param_string(
+        params,
+        normalized,
+        core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, CommandLine),
+        pp.CommandLine,
+    )?;
+    let current_dir = read_param_string(
+        params,
+        normalized,
+        core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, CurrentDirectory)
+            + core::mem::offset_of!(nk_ntabi::user::CURDIR, DosPath),
+        pp.CurrentDirectory.DosPath,
+    )?;
+    let dll_path = read_param_string(
+        params,
+        normalized,
+        core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, DllPath),
+        pp.DllPath,
+    )?;
+    let window_title = read_param_string(
+        params,
+        normalized,
+        core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, WindowTitle),
+        pp.WindowTitle,
+    )?;
+    let desktop_info = read_param_string(
+        params,
+        normalized,
+        core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, DesktopInfo),
+        pp.DesktopInfo,
+    )?;
+    let shell_info = read_param_string(
+        params,
+        normalized,
+        core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, ShellInfo),
+        pp.ShellInfo,
+    )?;
+    let runtime_data = read_param_string(
+        params,
+        normalized,
+        core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, RuntimeData),
+        pp.RuntimeData,
+    )?;
 
     // Capture environment block (double-NUL-terminated UTF-16).
     let mut environment = Vec::new();
     if !pp.Environment.is_null() {
-        let env_addr = if normalized || pp.Environment.addr() > 0x10000 {
-            pp.Environment.addr()
-        } else {
-            base.wrapping_add(pp.Environment.addr())
-        };
-        let env_buf = params.nested_in_buf(core::ptr::with_exposed_provenance::<u8>(env_addr));
+        let env_abs = normalized || pp.Environment.addr() > 0x10000;
+        let env_off = core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, Environment);
         if pp.EnvironmentSize > 0 && pp.EnvironmentSize <= 256 * 1024 {
             let bytes_len = pp.EnvironmentSize & !1;
+            let env_buf = params.read_rel_or_abs_in_buf(env_off, env_abs, bytes_len)?;
             let raw = env_buf.capture_bytes(bytes_len)?;
             environment.reserve(bytes_len / 2 + 2);
             for c in raw.as_chunks::<2>().0 {
@@ -171,14 +209,18 @@ fn capture_process_params(
             }
         } else {
             // Scan until double-NUL (up to 64 KiB).
+            let max_bytes = if env_abs {
+                64 * 1024
+            } else {
+                params
+                    .len()
+                    .saturating_sub(pp.Environment.addr())
+                    .min(64 * 1024)
+            };
+            let env_buf = params.read_rel_or_abs_in_buf(env_off, env_abs, max_bytes)?;
             let mut prev_nul = false;
-            for i in 0..32768usize {
-                let Some(ch_addr) = env_addr.checked_add(i * size_of::<u16>()) else {
-                    return Err(STATUS_ACCESS_VIOLATION);
-                };
-                let ch = params
-                    .nested_in(core::ptr::with_exposed_provenance::<u16>(ch_addr))
-                    .read()?;
+            for i in 0..(env_buf.len() / size_of::<u16>()) {
+                let ch = env_buf.read_at::<u16>(i * size_of::<u16>())?;
                 environment.push(ch);
                 if ch == 0 {
                     if prev_nul || i == 0 {
@@ -244,8 +286,10 @@ pub unsafe extern "C" fn PsCaptureUserProcessParameters(
     } else {
         nk_ntabi::io::KERNEL_MODE
     };
-    // SAFETY: `in_params` is validated against `mode`.
-    let in_buf = unsafe { capture::CallerInBuf::new(in_params.cast(), mode) };
+    // SAFETY: `in_params` is validated against `mode`; length read from header.
+    let in_len = unsafe { capture::read_process_params_len(in_params, mode) };
+    // SAFETY: `in_params` is validated against `mode` for `in_len` bytes.
+    let in_buf = unsafe { capture::CallerInBuf::new(in_params.cast(), in_len, mode) };
     let orig = match in_buf.read::<RTL_USER_PROCESS_PARAMETERS>() {
         Ok(pp) => pp,
         Err(st) => return st,
@@ -425,9 +469,21 @@ pub fn create_user_process(
     let mut job_handles: Vec<u64> = Vec::new();
     let mut explicit_handles: Vec<u64> = Vec::new();
     let mut has_handle_list = false;
-    let mut out_client_id: Option<(usize, usize, *mut usize)> = None;
-    let mut out_teb_addr: Option<(usize, usize, *mut usize)> = None;
-    let mut out_image_info: Option<(usize, usize, *mut usize)> = None;
+    let mut out_client_id: Option<(
+        capture::CallerOut<CLIENT_ID>,
+        usize,
+        capture::CallerOut<usize>,
+    )> = None;
+    let mut out_teb_addr: Option<(
+        capture::CallerOut<*mut c_void>,
+        usize,
+        capture::CallerOut<usize>,
+    )> = None;
+    let mut out_image_info: Option<(
+        capture::CallerOut<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>,
+        usize,
+        capture::CallerOut<usize>,
+    )> = None;
 
     if !attribute_list.is_null() {
         let total_len = match attribute_list.read::<usize>() {
@@ -438,32 +494,21 @@ pub fn create_user_process(
             return STATUS_INVALID_PARAMETER;
         }
         let count = (total_len - size_of::<usize>()) / size_of::<PsAttribute>();
-        let Some(arr_base) = attribute_list.addr().checked_add(size_of::<usize>()) else {
-            return STATUS_ACCESS_VIOLATION;
-        };
         for i in 0..count {
-            let Some(entry_addr) = i
-                .checked_mul(size_of::<PsAttribute>())
-                .and_then(|off| arr_base.checked_add(off))
-            else {
-                return STATUS_ACCESS_VIOLATION;
-            };
-            let attr = match attribute_list
-                .nested_in(core::ptr::with_exposed_provenance::<PsAttribute>(
-                    entry_addr,
-                ))
-                .read()
-            {
+            let entry_off = size_of::<usize>() + i * size_of::<PsAttribute>();
+            let attr = match attribute_list.read_at::<PsAttribute>(entry_off) {
                 Ok(a) => a,
                 Err(st) => return st,
             };
+            let value_off = entry_off + core::mem::offset_of!(PsAttribute, value);
+            let ret_off = entry_off + core::mem::offset_of!(PsAttribute, return_length);
             let num = attr.attribute & 0xFFFF;
             match num {
                 PS_ATTR_IMAGE_NAME => {
                     if attr.size > 0 && attr.size <= 65536 {
                         let bytes = match attribute_list
-                            .nested_in_buf(core::ptr::with_exposed_provenance::<u8>(attr.value))
-                            .capture_bytes(attr.size)
+                            .read_nested_in_buf(value_off, attr.size)
+                            .and_then(|b| b.capture_bytes(attr.size))
                         {
                             Ok(b) => b,
                             Err(st) => return st,
@@ -492,17 +537,14 @@ pub fn create_user_process(
                     has_handle_list = true;
                     let n_handles = attr.size / size_of::<usize>();
                     if n_handles > 0 && n_handles <= 256 && attr.value != 0 {
+                        let hbuf = match attribute_list
+                            .read_nested_in_buf(value_off, n_handles * size_of::<usize>())
+                        {
+                            Ok(b) => b,
+                            Err(st) => return st,
+                        };
                         for j in 0..n_handles {
-                            let Some(haddr) = j
-                                .checked_mul(size_of::<usize>())
-                                .and_then(|off| attr.value.checked_add(off))
-                            else {
-                                return STATUS_ACCESS_VIOLATION;
-                            };
-                            let h = match attribute_list
-                                .nested_in(core::ptr::with_exposed_provenance::<usize>(haddr))
-                                .read()
-                            {
+                            let h = match hbuf.read_at::<usize>(j * size_of::<usize>()) {
                                 Ok(v) => v,
                                 Err(st) => return st,
                             };
@@ -515,17 +557,14 @@ pub fn create_user_process(
                 PS_ATTR_JOB_LIST => {
                     let n_jobs = attr.size / size_of::<usize>();
                     if n_jobs > 0 && n_jobs <= 64 && attr.value != 0 {
+                        let jbuf = match attribute_list
+                            .read_nested_in_buf(value_off, n_jobs * size_of::<usize>())
+                        {
+                            Ok(b) => b,
+                            Err(st) => return st,
+                        };
                         for j in 0..n_jobs {
-                            let Some(haddr) = j
-                                .checked_mul(size_of::<usize>())
-                                .and_then(|off| attr.value.checked_add(off))
-                            else {
-                                return STATUS_ACCESS_VIOLATION;
-                            };
-                            let h = match attribute_list
-                                .nested_in(core::ptr::with_exposed_provenance::<usize>(haddr))
-                                .read()
-                            {
+                            let h = match jbuf.read_at::<usize>(j * size_of::<usize>()) {
                                 Ok(v) => v,
                                 Err(st) => return st,
                             };
@@ -536,13 +575,39 @@ pub fn create_user_process(
                     }
                 }
                 PS_ATTR_CLIENT_ID => {
-                    out_client_id = Some((attr.value, attr.size, attr.return_length));
+                    let dst = match attribute_list.read_nested_out::<CLIENT_ID>(value_off) {
+                        Ok(d) => d,
+                        Err(st) => return st,
+                    };
+                    let ret = match attribute_list.read_nested_out::<usize>(ret_off) {
+                        Ok(r) => r,
+                        Err(st) => return st,
+                    };
+                    out_client_id = Some((dst, attr.size, ret));
                 }
                 PS_ATTR_TEB_ADDRESS => {
-                    out_teb_addr = Some((attr.value, attr.size, attr.return_length));
+                    let dst = match attribute_list.read_nested_out::<*mut c_void>(value_off) {
+                        Ok(d) => d,
+                        Err(st) => return st,
+                    };
+                    let ret = match attribute_list.read_nested_out::<usize>(ret_off) {
+                        Ok(r) => r,
+                        Err(st) => return st,
+                    };
+                    out_teb_addr = Some((dst, attr.size, ret));
                 }
                 PS_ATTR_IMAGE_INFO => {
-                    out_image_info = Some((attr.value, attr.size, attr.return_length));
+                    let dst = match attribute_list
+                        .read_nested_out::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>(value_off)
+                    {
+                        Ok(d) => d,
+                        Err(st) => return st,
+                    };
+                    let ret = match attribute_list.read_nested_out::<usize>(ret_off) {
+                        Ok(r) => r,
+                        Err(st) => return st,
+                    };
+                    out_image_info = Some((dst, attr.size, ret));
                 }
                 _ => {}
             }
@@ -844,44 +909,30 @@ pub fn create_user_process(
         };
 
         // Populate output attributes, propagating copy-out faults.
-        if let Some((addr, size, ret_len)) = out_client_id
-            && addr != 0
+        if let Some((dst, size, ret_len)) = out_client_id
+            && !dst.is_null()
             && size >= size_of::<CLIENT_ID>()
         {
             let cid = CLIENT_ID {
                 UniqueProcess: child_pid,
                 UniqueThread: child_tid,
             };
-            attribute_list
-                .nested_out(core::ptr::with_exposed_provenance_mut::<CLIENT_ID>(addr))
-                .write(cid)?;
-            attribute_list
-                .nested_out(ret_len)
-                .write_opt(size_of::<CLIENT_ID>())?;
+            dst.write(cid)?;
+            ret_len.write_opt(size_of::<CLIENT_ID>())?;
         }
-        if let Some((addr, size, ret_len)) = out_teb_addr
-            && addr != 0
+        if let Some((dst, size, ret_len)) = out_teb_addr
+            && !dst.is_null()
             && size >= size_of::<*mut c_void>()
         {
-            attribute_list
-                .nested_out(core::ptr::with_exposed_provenance_mut::<*mut c_void>(addr))
-                .write(teb_va)?;
-            attribute_list
-                .nested_out(ret_len)
-                .write_opt(size_of::<*mut c_void>())?;
+            dst.write(teb_va)?;
+            ret_len.write_opt(size_of::<*mut c_void>())?;
         }
-        if let Some((addr, size, ret_len)) = out_image_info
-            && addr != 0
+        if let Some((dst, size, ret_len)) = out_image_info
+            && !dst.is_null()
             && size >= size_of::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>()
         {
-            attribute_list
-                .nested_out(core::ptr::with_exposed_provenance_mut::<
-                    nk_ntabi::mm::SECTION_IMAGE_INFORMATION,
-                >(addr))
-                .write(image_info)?;
-            attribute_list
-                .nested_out(ret_len)
-                .write_opt(size_of::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>())?;
+            dst.write(image_info)?;
+            ret_len.write_opt(size_of::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>())?;
         }
 
         // Populate `PS_CREATE_INFO` output fields.

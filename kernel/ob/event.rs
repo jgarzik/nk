@@ -369,7 +369,7 @@ pub extern "C" fn NtClearEvent(event_handle: Handle) -> NTSTATUS {
 /// [`NtWaitForMultipleObjects`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntwaitformultipleobjects).
 pub(crate) fn wait_for_multiple_objects(
     count: u32,
-    handles: CallerIn<Handle>,
+    handles: CallerInBuf,
     wait_type: u32,
     alertable: u8,
     timeout: CallerIn<i64>,
@@ -392,7 +392,7 @@ pub(crate) fn wait_for_multiple_objects(
             n * size_of::<Handle>(),
         )
     };
-    if let Err(st) = handles.as_in_buf().copy_to_slice(dst_bytes) {
+    if let Err(st) = handles.copy_to_slice(dst_bytes) {
         return st;
     }
     let hmode = capture::handle_mode(mode);

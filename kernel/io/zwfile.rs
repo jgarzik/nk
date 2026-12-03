@@ -690,7 +690,7 @@ pub unsafe extern "C" fn IoCreateFileEx(
             CallerIn::new(object_attributes, KERNEL_MODE),
             CallerOut::new(io_status_block, KERNEL_MODE),
             CallerIn::new(allocation_size, KERNEL_MODE),
-            CallerInBuf::new(ea_buffer, KERNEL_MODE),
+            CallerInBuf::new(ea_buffer, ea_length as usize, KERNEL_MODE),
         )
     };
     create_file_inner(
@@ -2305,7 +2305,7 @@ fn scatter_gather_io(
     apc_routine: *const c_void,
     apc_context: *mut c_void,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    segment_array: CallerIn<u64>,
+    segment_array: CallerInBuf,
     length: u32,
     byte_offset: CallerIn<i64>,
 ) -> NTSTATUS {
@@ -2336,18 +2336,17 @@ fn scatter_gather_io(
     let Some(array_bytes) = n_segs.checked_mul(size_of::<u64>()) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let seg_buf = segment_array.as_in_buf();
-    if seg_buf.addr().checked_add(array_bytes).is_none() {
+    if segment_array.addr().checked_add(array_bytes).is_none() {
         return STATUS_ACCESS_VIOLATION;
     }
-    if let Err(st) = seg_buf.probe_read(array_bytes, align_of::<u64>()) {
+    if let Err(st) = segment_array.probe_read(array_bytes, align_of::<u64>()) {
         return st;
     }
     let Ok(mut segs) = crate::rt::try_vec_with_capacity::<usize>(n_segs) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     for i in 0..n_segs {
-        let seg = match seg_buf.read_at::<u64>(i * size_of::<u64>()) {
+        let seg = match segment_array.read_at::<u64>(i * size_of::<u64>()) {
             Ok(v) => v as usize,
             Err(st) => return st,
         };
@@ -2386,7 +2385,7 @@ pub fn read_file_scatter(
     apc_routine: *const c_void,
     apc_context: *mut c_void,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    segment_array: CallerIn<u64>,
+    segment_array: CallerInBuf,
     length: u32,
     byte_offset: CallerIn<i64>,
     _key: CallerIn<u32>,
@@ -2412,7 +2411,7 @@ pub fn write_file_gather(
     apc_routine: *const c_void,
     apc_context: *mut c_void,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    segment_array: CallerIn<u64>,
+    segment_array: CallerInBuf,
     length: u32,
     byte_offset: CallerIn<i64>,
     _key: CallerIn<u32>,

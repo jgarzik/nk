@@ -630,7 +630,7 @@ fn nt_access_check_core(
     desired_access: u32,
     generic_mapping: crate::svc::capture::CallerIn<GENERIC_MAPPING>,
     privilege_set_out: Option<(
-        crate::svc::capture::CallerOut<PRIVILEGE_SET>,
+        crate::svc::capture::CallerOutBuf,
         crate::svc::capture::CallerInOut<u32>,
     )>,
     granted_access: crate::svc::capture::CallerOut<u32>,
@@ -714,7 +714,7 @@ fn nt_access_check_core(
                 .copy_from_slice(&nk_se::token::SE_PRIVILEGE_USED_FOR_ACCESS.to_le_bytes());
         }
         if !privilege_set.is_null()
-            && let Err(st) = privilege_set.as_out_buf().copy_from_slice(&ps_out)
+            && let Err(st) = privilege_set.copy_from_slice(&ps_out)
         {
             return st;
         }
@@ -753,7 +753,7 @@ pub fn nt_access_check(
     client_token: nk_ntabi::ob::Handle,
     desired_access: u32,
     generic_mapping: crate::svc::capture::CallerIn<GENERIC_MAPPING>,
-    privilege_set: crate::svc::capture::CallerOut<PRIVILEGE_SET>,
+    privilege_set: crate::svc::capture::CallerOutBuf,
     privilege_set_length: crate::svc::capture::CallerInOut<u32>,
     granted_access: crate::svc::capture::CallerOut<u32>,
     access_status: crate::svc::capture::CallerOut<NTSTATUS>,
@@ -793,7 +793,7 @@ pub fn nt_access_check_by_type(
     _object_type_list: crate::svc::capture::CallerInBuf,
     _object_type_list_length: u32,
     generic_mapping: crate::svc::capture::CallerIn<GENERIC_MAPPING>,
-    privilege_set: crate::svc::capture::CallerOut<PRIVILEGE_SET>,
+    privilege_set: crate::svc::capture::CallerOutBuf,
     privilege_set_length: crate::svc::capture::CallerInOut<u32>,
     granted_access: crate::svc::capture::CallerOut<u32>,
     access_status: crate::svc::capture::CallerOut<NTSTATUS>,

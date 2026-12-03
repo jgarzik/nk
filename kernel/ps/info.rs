@@ -870,8 +870,13 @@ pub fn set_information_process(
             // `TEB.ThreadLocalStoragePointer` across all live threads in the process.
             // SAFETY: `target` keeps `proc_body` alive; `ProcessTlsInformation` is
             // in/out per NT ABI even though `NtSetInformationProcess` takes `*const`.
-            let inout =
-                unsafe { capture::CallerInOutBuf::new(information.as_raw().cast_mut(), mode) };
+            let inout = unsafe {
+                capture::CallerInOutBuf::new(
+                    information.as_raw().cast_mut(),
+                    information.len(),
+                    mode,
+                )
+            };
             // SAFETY: `target` keeps `proc_body` alive.
             unsafe { set_process_tls_information(proc_body, inout, length) }
         }
@@ -1375,8 +1380,16 @@ pub fn create_thread_ex(
         Ok(oa) => oa,
         Err(st) => return st,
     };
-    let mut out_client_id: Option<(usize, usize, *mut usize)> = None;
-    let mut out_teb_addr: Option<(usize, usize, *mut usize)> = None;
+    let mut out_client_id: Option<(
+        capture::CallerOut<CLIENT_ID>,
+        usize,
+        capture::CallerOut<usize>,
+    )> = None;
+    let mut out_teb_addr: Option<(
+        capture::CallerOut<*mut c_void>,
+        usize,
+        capture::CallerOut<usize>,
+    )> = None;
     if !attribute_list.is_null() {
         let total_len = match attribute_list.read::<usize>() {
             Ok(l) => l,
@@ -1386,21 +1399,36 @@ pub fn create_thread_ex(
             return STATUS_INVALID_PARAMETER;
         }
         let count = (total_len - size_of::<usize>()) / size_of::<PsAttribute>();
-        let arr_base = attribute_list.addr() + size_of::<usize>();
         for i in 0..count {
-            let entry_ptr = core::ptr::with_exposed_provenance::<PsAttribute>(
-                arr_base + i * size_of::<PsAttribute>(),
-            );
-            let attr = match attribute_list.nested_in(entry_ptr).read() {
+            let entry_off = size_of::<usize>() + i * size_of::<PsAttribute>();
+            let attr = match attribute_list.read_at::<PsAttribute>(entry_off) {
                 Ok(a) => a,
                 Err(st) => return st,
             };
+            let value_off = entry_off + core::mem::offset_of!(PsAttribute, value);
+            let ret_off = entry_off + core::mem::offset_of!(PsAttribute, return_length);
             match attr.attribute & 0xFFFF {
                 PS_ATTR_CLIENT_ID => {
-                    out_client_id = Some((attr.value, attr.size, attr.return_length));
+                    let dst = match attribute_list.read_nested_out::<CLIENT_ID>(value_off) {
+                        Ok(d) => d,
+                        Err(st) => return st,
+                    };
+                    let ret = match attribute_list.read_nested_out::<usize>(ret_off) {
+                        Ok(r) => r,
+                        Err(st) => return st,
+                    };
+                    out_client_id = Some((dst, attr.size, ret));
                 }
                 PS_ATTR_TEB_ADDRESS => {
-                    out_teb_addr = Some((attr.value, attr.size, attr.return_length));
+                    let dst = match attribute_list.read_nested_out::<*mut c_void>(value_off) {
+                        Ok(d) => d,
+                        Err(st) => return st,
+                    };
+                    let ret = match attribute_list.read_nested_out::<usize>(ret_off) {
+                        Ok(r) => r,
+                        Err(st) => return st,
+                    };
+                    out_teb_addr = Some((dst, attr.size, ret));
                 }
                 _ => {}
             }
@@ -1434,8 +1462,8 @@ pub fn create_thread_ex(
     };
 
     // Populate optional output attributes (`PS_ATTRIBUTE_CLIENT_ID`, `PS_ATTRIBUTE_TEB_ADDRESS`).
-    if let Some((addr, size, ret_len)) = out_client_id
-        && addr != 0
+    if let Some((dst, size, ret_len)) = out_client_id
+        && !dst.is_null()
         && size >= size_of::<CLIENT_ID>()
     {
         // SAFETY: `target_proc` and `th_ref` are live.
@@ -1446,35 +1474,25 @@ pub fn create_thread_ex(
                 UniqueThread: core::ptr::with_exposed_provenance_mut(raw[1] as usize),
             }
         };
-        let wr = attribute_list
-            .nested_out(core::ptr::with_exposed_provenance_mut::<CLIENT_ID>(addr))
-            .write(cid);
-        if let Err(st) = wr {
+        if let Err(st) = dst.write(cid) {
             // SAFETY: `th_ref` is a live suspended thread.
             unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
             return st;
         }
-        let _ = attribute_list
-            .nested_out(ret_len)
-            .write_opt(size_of::<CLIENT_ID>());
+        let _ = ret_len.write_opt(size_of::<CLIENT_ID>());
     }
-    if let Some((addr, size, ret_len)) = out_teb_addr
-        && addr != 0
+    if let Some((dst, size, ret_len)) = out_teb_addr
+        && !dst.is_null()
         && size >= size_of::<*mut c_void>()
     {
         // SAFETY: `th_ref` is live.
         let teb_va = unsafe { process::PsGetThreadTeb(th_ref.as_ptr()) };
-        let wr = attribute_list
-            .nested_out(core::ptr::with_exposed_provenance_mut::<*mut c_void>(addr))
-            .write(teb_va);
-        if let Err(st) = wr {
+        if let Err(st) = dst.write(teb_va) {
             // SAFETY: `th_ref` is a live suspended thread.
             unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
             return st;
         }
-        let _ = attribute_list
-            .nested_out(ret_len)
-            .write_opt(size_of::<*mut c_void>());
+        let _ = ret_len.write_opt(size_of::<*mut c_void>());
     }
 
     let attrs = oa.as_ref().map_or(0, |a| a.attributes);

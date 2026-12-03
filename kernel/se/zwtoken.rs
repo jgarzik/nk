@@ -10,7 +10,7 @@
 use super::token;
 use crate::ob::handle;
 use crate::ob::object::{self, ObRef};
-use crate::svc::capture::{CallerIn, CallerInBuf, CallerInOut, CallerOut, CallerOutBuf};
+use crate::svc::capture::{CallerIn, CallerInBuf, CallerInOutBuf, CallerOut, CallerOutBuf};
 use core::mem::{offset_of, size_of};
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::{LUID, LUID_AND_ATTRIBUTES, PRIVILEGE_SET};
@@ -860,7 +860,7 @@ pub fn compare_tokens(
 /// requested in `required_privileges` and write `1`/`0` to `result`.
 pub fn privilege_check(
     client_token: Handle,
-    required_privileges: CallerInOut<PRIVILEGE_SET>,
+    required_privileges: CallerInOutBuf,
     result: CallerOut<u8>,
 ) -> NTSTATUS {
     const TOKEN_QUERY: u32 = 0x0008;

@@ -1067,7 +1067,7 @@ pub fn get_complete_wnf_state_subscription(
     if !data.is_empty()
         && let Err(st) = new_delivery_descriptor
             .offset(size_of::<WnfDeliveryDescriptor>())
-            .copy_from_slice(&data)
+            .and_then(|dst| dst.copy_from_slice(&data))
     {
         restore_pending();
         return st;

@@ -969,8 +969,7 @@ pub(crate) fn load_key3(
         Handle::NULL,
         desired_access,
         root_handle,
-        // SAFETY: null pointer is valid for any mode.
-        unsafe { capture::CallerOutBuf::new(core::ptr::null_mut(), mode) },
+        capture::CallerOutBuf::null(mode),
     )
 }
 

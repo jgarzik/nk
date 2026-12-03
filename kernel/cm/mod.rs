@@ -2073,8 +2073,10 @@ pub(crate) fn query_multiple_value_key(
         };
         let n = match value_entries
             .as_in_buf()
-            .nested_in(e.value_name.cast_const())
-            .capture_unicode_string()
+            .read_nested_in::<UNICODE_STRING>(
+                i * stride + core::mem::offset_of!(KeyValueEntry, value_name),
+            )
+            .and_then(|c| c.capture_unicode_string())
         {
             Ok(v) => v,
             Err(st) => return st,
