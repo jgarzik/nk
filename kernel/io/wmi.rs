@@ -387,6 +387,9 @@ unsafe impl ob::object::TypedBody for WmiGuidBlock {
     const TYPE: &'static ob::object::ObjectType = &ob::object::WMI_GUID_TYPE;
 }
 
+// SAFETY: `WmiGuidBlock` holds only an immutable `[u8; 16]` written once at creation.
+unsafe impl ob::object::SafeBody for WmiGuidBlock {}
+
 /// [`IoWMIOpenBlock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmiopenblock):
 /// open a WMI data block, by its GUID, to query it, set it or run its
 /// methods. A block no registered device's registration names is not
@@ -422,16 +425,11 @@ pub unsafe extern "C" fn IoWMIOpenBlock(
     if desired_access & WMIGUID_NOTIFICATION == 0 && !WMI.lock().registers(&name) {
         return STATUS_WMI_GUID_NOT_FOUND;
     }
-    let Some(body) = ob::object::create(&ob::object::WMI_GUID_TYPE, size_of::<WmiGuidBlock>())
-    else {
+    let Some(obj) = ob::object::create_typed(WmiGuidBlock { guid: name }) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    // SAFETY: `body` is a freshly allocated `WmiGuidBlock`.
-    unsafe {
-        body.cast::<WmiGuidBlock>()
-            .write(WmiGuidBlock { guid: name });
-        data_block_object.write(body.cast());
-    }
+    // SAFETY: per the contract; transfers the initial creation reference to the caller.
+    unsafe { data_block_object.write(obj.into_typed_raw()) };
     STATUS_SUCCESS
 }
 

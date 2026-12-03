@@ -1486,23 +1486,23 @@ register_services! {
         base_address: *const c_void,
         length: usize,
     );
-    unsafe Partial, NtTraceControl => crate::etw::trace::NtTraceControl, ZwTraceControl(
+    typed Partial, NtTraceControl => crate::etw::trace::trace_control, ZwTraceControl(
         operation: u32,
-        in_buf: *const c_void,
+        in_buf: *const c_void => CallerInBuf,
         in_len: u32,
-        out_buf: *mut c_void,
+        out_buf: *mut c_void => CallerOutBuf,
         out_len: u32,
-        return_length: *mut u32,
+        return_length: *mut u32 => CallerOut<u32>,
     );
     safe Partial, NtApphelpCacheControl => crate::ex::misc::NtApphelpCacheControl, ZwApphelpCacheControl(
         command: u32,
         data: *mut c_void,
     );
-    safe Partial, NtTraceEvent => crate::etw::trace::NtTraceEvent, ZwTraceEvent(
+    typed Partial, NtTraceEvent => crate::etw::trace::trace_event, ZwTraceEvent(
         trace_handle: *mut c_void,
         flags: u32,
         field_size: u32,
-        fields: *const c_void,
+        fields: *const c_void => CallerInBuf,
     );
     safe Implemented, NtSerializeBoot => crate::ex::misc::NtSerializeBoot, ZwSerializeBoot();
 
