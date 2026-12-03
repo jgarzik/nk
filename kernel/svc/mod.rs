@@ -324,7 +324,7 @@ macro_rules! wrap_param {
     };
 }
 
-/// Invoke a `safe` or `typed` `Nt*` handler with sequentially indexed raw args.
+/// Invoke a `safe`, `typed`, or `usermode_only` `Nt*` handler with sequentially indexed raw args.
 macro_rules! call_from_args {
     (@step safe, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
         $func($($acc),*)
@@ -332,6 +332,11 @@ macro_rules! call_from_args {
     (@step typed, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
         // SAFETY: caller guarantees `args` matches the NT service contract.
         unsafe { super::nt::$nt($($acc),*) }
+    };
+    (@step usermode_only, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
+        // SAFETY: reached only via the Ring 3 / EL0 SSDT dispatch path with no
+        // intervening Rust drop or `seh::with_undo` guards on the syscall stack.
+        unsafe { $func($($acc),*) }
     };
     (@step $safety:ident, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*), $name:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)? $(, $rest_n:ident : $rest_t:ty $(=> $rest_s:ty $([$rest_l:expr])?)?)*) => {
         call_from_args!(
@@ -349,6 +354,7 @@ macro_rules! call_from_args {
 /// Generate a C ABI `Nt*` boundary thunk inside `svc::nt` for `typed` services.
 macro_rules! define_nt_fn {
     (safe, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {};
+    (usermode_only, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {};
     (typed, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {
         #[doc = concat!("C ABI `", stringify!($nt), "` boundary thunk: captures `PreviousMode`, wraps raw caller pointers into `Caller*` handles, and delegates to the safe Rust implementation.\n\n# Safety\nPointer parameters must satisfy `PreviousMode`.")]
         #[allow(clippy::too_many_arguments)]
@@ -369,6 +375,7 @@ macro_rules! define_nt_fn {
 /// Uses `with_kernel_previous_mode` (`ke::seh::with_undo`) so an SEH unwind
 /// across a `Zw*` call always restores `KTHREAD.PreviousMode` (SEC-2).
 macro_rules! define_zw_fn {
+    (usermode_only, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {};
     (safe, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {
         #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` implementation behind an SEH undo guard, and restores `PreviousMode`.")]
         #[allow(clippy::too_many_arguments)]
@@ -1404,7 +1411,7 @@ register_services! {
         context_record: *const crate::arch::seh::Context => CallerIn<crate::arch::seh::Context>,
         first_chance: u8,
     );
-    safe Implemented, NtCallbackReturn => crate::arch::NtCallbackReturn, ZwCallbackReturn(
+    usermode_only Implemented, NtCallbackReturn => crate::arch::NtCallbackReturn, ZwCallbackReturn(
         output_buffer: *mut c_void,
         output_length: u32,
         status: NTSTATUS,

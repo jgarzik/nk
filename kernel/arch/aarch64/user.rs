@@ -820,7 +820,13 @@ pub unsafe extern "C" fn KeUserModeCallback(
 /// [`NtCallbackReturn`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/):
 /// complete the innermost active [`KeUserModeCallback`] on the current thread
 /// and resume the suspended kernel call stack with `(output_buffer, output_length, status)`.
-pub extern "C" fn NtCallbackReturn(
+///
+/// # Safety
+/// Must only be invoked via NT system service slot 5 from EL0. Calling this
+/// directly from kernel code jumps via `nk_callback_return` to the suspended
+/// `KeUserModeCallback` stack, skipping Rust frames and leaving any active
+/// destructors or `seh::with_undo` guards linked to dead stack memory.
+pub unsafe extern "C" fn NtCallbackReturn(
     output_buffer: *mut c_void,
     output_length: u32,
     status: NTSTATUS,
