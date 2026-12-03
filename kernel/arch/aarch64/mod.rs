@@ -212,7 +212,8 @@ pub fn low_half_init() -> Result<(), &'static str> {
     for (region, used_as) in crate::mm::firmware_regions() {
         let prot = match used_as {
             FirmwareUse::RuntimeCode => Prot::RWX,
-            _ if region.is_ram() => Prot::RW,
+            FirmwareUse::RuntimeMmio => Prot::DEVICE,
+            FirmwareUse::RuntimeData if region.is_ram() => Prot::RW,
             _ => Prot::DEVICE,
         };
         pt::map_range(

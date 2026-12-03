@@ -27,19 +27,21 @@ pub const fn redistributor_affinity(id: u64) -> u32 {
 }
 
 /// The value of `ICC_SGI1R_EL1` that sends software-generated interrupt
-/// `vector` to processor `id`. Affinity levels 3 to 1 name a group of
-/// sixteen and the low bits list the targets within it by their level-0
-/// number; `None` for a level-0 number above 15, which needs a range
-/// selector.
+/// `vector` (`0..=15`) to processor `id`. Affinity levels 3 to 1 plus the
+/// GICv3 Range Selector (`RS`, bits `47:44`, derived from `Aff0 >> 4`) name
+/// a group of sixteen and the low bits list the target within it (`PORT-6`).
+/// Returns `None` if `vector >= 16`.
 pub const fn sgi(id: u64, vector: u32) -> Option<u64> {
-    if id & 0xFF >= 16 {
+    if vector >= 16 {
         return None;
     }
+    let rs = (id >> 4) & 0xF;
     Some(
         (id >> 32 & 0xFF) << 48
+            | rs << 44
             | (id >> 16 & 0xFF) << 32
-            | (id >> 8 & 0xFF) << 16
             | (vector as u64) << 24
+            | (id >> 8 & 0xFF) << 16
             | 1 << (id & 0xF),
     )
 }
@@ -449,12 +451,21 @@ mod tests {
     }
 
     #[test]
-    fn an_sgi_target_above_15_in_its_group_is_refused() {
-        assert_eq!(sgi(16, 0), None);
-        assert_eq!(sgi(0xFF, 0), None);
-        assert_eq!(sgi(0x04_0003_0210, 5), None);
-        // The group's number does not count: only level 0 is a bit.
+    fn an_sgi_uses_range_selector_for_aff0_above_15_and_rejects_bad_vectors() {
+        assert_eq!(sgi(16, 0), Some(1 << 44 | 1));
+        assert_eq!(sgi(0xFF, 0), Some(0xF << 44 | 1 << 15));
+        assert_eq!(
+            sgi(0x04_0003_0210, 5),
+            Some(4 << 48 | 1 << 44 | 3 << 32 | 2 << 16 | 5 << 24 | 1)
+        );
+        assert_eq!(
+            sgi(0x04_0003_0223, 7),
+            Some(4 << 48 | 2 << 44 | 3 << 32 | 2 << 16 | 7 << 24 | 1 << 3)
+        );
         assert!(sgi(0x04_0003_FF0F, 5).is_some());
+        // SGI INTID is 4 bits (0..=15).
+        assert_eq!(sgi(0, 16), None);
+        assert_eq!(sgi(0, 32), None);
     }
 
     #[test]

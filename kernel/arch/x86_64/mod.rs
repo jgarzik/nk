@@ -90,25 +90,58 @@ fn inb(port: u16) -> u8 {
     value
 }
 
-/// The diagnostic UART: a 16550 on I/O ports, as firmware left it set up.
+/// The diagnostic UART: a 16550 on I/O ports, probed via its scratch register
+/// and initialized to 115200 8N1 so bare-metal machines without a COM port
+/// return `None` instead of hanging on `TX_EMPTY` (`PORT-2`).
 pub struct Uart {
     port: u16,
 }
 
 impl Uart {
     pub fn new(info: &BootInfo) -> Option<Self> {
-        (info.serial.kind == Serial::PORT_16550).then_some(Self {
-            port: info.serial.base as u16,
-        })
+        if info.serial.kind != Serial::PORT_16550
+            || info.serial.base == 0
+            || info.serial.base > u64::from(u16::MAX)
+        {
+            return None;
+        }
+        let port = info.serial.base as u16;
+        // Probe 16550A presence using the scratch register (`port + 7`); an
+        // absent I/O port floats high (`0xFF`) and fails the write/readback.
+        const SCRATCH: u16 = 7;
+        let saved = inb(port + SCRATCH);
+        outb(port + SCRATCH, 0xA5);
+        if inb(port + SCRATCH) != 0xA5 {
+            return None;
+        }
+        outb(port + SCRATCH, 0x5A);
+        if inb(port + SCRATCH) != 0x5A {
+            outb(port + SCRATCH, saved);
+            return None;
+        }
+        outb(port + SCRATCH, saved);
+        // Standard 16550A 115200 8N1 initialization (polling, FIFOs enabled).
+        outb(port + 1, 0x00); // Disable UART interrupts
+        outb(port + 3, 0x80); // Enable DLAB
+        outb(port, 0x01); // Divisor low = 1 (115200 baud)
+        outb(port + 1, 0x00); // Divisor high = 0
+        outb(port + 3, 0x03); // 8 data bits, no parity, 1 stop bit, clear DLAB
+        outb(port + 2, 0xC7); // Enable & clear FIFOs, 14-byte trigger
+        outb(port + 4, 0x03); // Assert DTR + RTS
+        Some(Self { port })
     }
 
     pub fn put(&self, byte: u8) {
         const LINE_STATUS: u16 = 5;
         const TX_EMPTY: u8 = 0x20;
-        while inb(self.port + LINE_STATUS) & TX_EMPTY == 0 {
+        const MAX_TX_SPINS: u32 = 100_000;
+        for _ in 0..MAX_TX_SPINS {
+            if inb(self.port + LINE_STATUS) & TX_EMPTY != 0 {
+                outb(self.port, byte);
+                return;
+            }
             core::hint::spin_loop();
         }
-        outb(self.port, byte);
     }
 }
 
@@ -200,17 +233,50 @@ pub fn mm_init(_info: &BootInfo) {}
 /// slot (`256..512`).
 static SYSTEM_CR3: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Record the System PML4 and pre-allocate an empty PDPT for every unused
-/// high-half slot (`256..512`), so every user process PML4 that copies the
-/// high half shares all future kernel mappings without PML4 synchronization.
+/// Record the System PML4, rebuild its low half (`0..256`) from the final
+/// post-`ExitBootServices` firmware runtime regions (removing the loader's
+/// `LoaderCode` mapping and mapping runtime MMIO uncached, `PORT-1`), and
+/// pre-allocate an empty PDPT for every unused high-half slot (`256..512`),
+/// so every user process PML4 that copies the high half shares all future
+/// kernel mappings without PML4 synchronization.
 pub fn low_half_init() -> Result<(), &'static str> {
     use crate::mm::map::Tables;
-    use nk_mm::pt::{Arch, TableMem};
+    use nk_bootinfo::FirmwareUse;
+    use nk_mm::pt::{self, Arch, Prot, TableMem};
 
     let root = pt_root();
     SYSTEM_CR3.store(root, core::sync::atomic::Ordering::Release);
     let arch_pt = pt_arch();
     let mut tables = Tables;
+    for slot in 0..256 {
+        tables.write(root, slot, 0);
+    }
+    for (region, used_as) in crate::mm::firmware_regions() {
+        let prot = match used_as {
+            FirmwareUse::RuntimeCode => Prot::RWX,
+            FirmwareUse::RuntimeMmio => Prot::DEVICE,
+            FirmwareUse::RuntimeData if region.is_ram() => Prot::RW,
+            _ => Prot::DEVICE,
+        };
+        let len = region.pages.saturating_mul(4096);
+        if len == 0 || region.phys >= 0x0000_8000_0000_0000 {
+            continue;
+        }
+        pt::map_range(
+            &mut tables,
+            &arch_pt,
+            root,
+            region.phys,
+            region.phys,
+            len,
+            0,
+            prot,
+        )
+        .map_err(|_| "cannot map firmware's runtime regions")?;
+    }
+    // Reload CR3 to flush any stale loader low-half TLB entries.
+    // SAFETY: `root` is the active System PML4; high half is unchanged.
+    unsafe { core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack)) };
     for slot in 256..512 {
         let entry = tables.read(root, slot);
         if !arch_pt.present(entry) {

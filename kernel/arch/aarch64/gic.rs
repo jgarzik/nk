@@ -157,7 +157,7 @@ pub fn init() -> Result<(), &'static str> {
     let lines = distributor_lines(read32(distributor, GICD_TYPER)).min(INTERRUPTS as u32);
     DISTRIBUTOR.store(distributor, Ordering::Relaxed);
     LINES.store(lines, Ordering::Relaxed);
-    for word in 1..lines / 32 {
+    for word in 1..lines.div_ceil(32) {
         write32(distributor, GICD_ICENABLER + 4 * word as usize, u32::MAX);
     }
     write32(
@@ -265,7 +265,7 @@ pub fn interrupt_enable(vector: u32, level: u8) {
 /// memory access, and nothing else orders the two. Not `nomem`, so the
 /// compiler keeps those writes before it too.
 fn send(id: u64, vector: u32) {
-    let value = sgi(id, vector).expect("affinity level 0 above 15 needs a range selector");
+    let value = sgi(id, vector).expect("SGI vector must be 0..=15");
     // SAFETY: a barrier, then generating an interrupt for a processor.
     unsafe { asm!("dsb ish", "msr icc_sgi1r_el1, {}", "isb", in(reg) value, options(nostack)) };
 }

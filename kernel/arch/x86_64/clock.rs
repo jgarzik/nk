@@ -8,7 +8,7 @@
 use super::apic;
 use crate::hal::platform;
 use crate::mm;
-use nk_acpi::{PM_TIMER_HZ, PmTimer, pm_timer_delta};
+use nk_acpi::{PM_TIMER_HZ, PmTimer, PmTimerAddress, pm_timer_delta};
 
 /// `(vector, IRQL)` of the clock interrupt: Windows' CLOCK_LEVEL.
 pub const CLOCK: (u32, u8) = (0xD1, 13);
@@ -61,27 +61,89 @@ fn median3(mut v: [u64; SAMPLES]) -> u64 {
     v[1]
 }
 
+/// Spin bounds so a stuck or unimplemented PM timer / HPET cannot hang boot
+/// indefinitely (`PORT-4`).
+const MAX_EDGE_SPINS: u32 = 10_000_000;
+const MAX_WINDOW_SPINS: u64 = 200_000_000;
+
 /// Wait for `ticks` of the PM timer to pass, from its next change.
-/// Returns `(tsc_delta, apic_ticks)` over the window.
-fn pm_window(timer: PmTimer, ticks: u32) -> (u64, u64) {
+/// Returns `Some((tsc_delta, apic_ticks))` over the window, or `None` if the
+/// counter fails to advance within the spin bound.
+fn pm_window(timer: PmTimer, read_pm: impl Fn() -> u32, ticks: u32) -> Option<(u64, u64)> {
     // Start on an edge, so the window is not short by a partial tick.
-    let first = inl(timer.port);
-    let mut start = inl(timer.port);
+    let first = read_pm();
+    let mut start = read_pm();
+    let mut spins = 0u32;
     while start == first {
-        start = inl(timer.port);
+        spins += 1;
+        if spins >= MAX_EDGE_SPINS {
+            return None;
+        }
+        core::hint::spin_loop();
+        start = read_pm();
     }
     apic::timer_count_down();
     let begin = super::counter();
-    while pm_timer_delta(timer, start, inl(timer.port)) < ticks {
+    let mut window_spins = 0u64;
+    while pm_timer_delta(timer, start, read_pm()) < ticks {
+        window_spins += 1;
+        if window_spins >= MAX_WINDOW_SPINS {
+            return None;
+        }
         core::hint::spin_loop();
     }
     let end = super::counter();
     let apic_ticks = u64::from(apic::timer_elapsed());
-    (end.saturating_sub(begin), apic_ticks)
+    Some((end.saturating_sub(begin), apic_ticks))
+}
+
+/// Calibrate TSC and APIC timer against the ACPI PM timer (I/O port or MMIO).
+fn calibrate_via_pm_timer(timer: PmTimer) -> Result<u64, &'static str> {
+    let mut tsc_samples = [0u64; SAMPLES];
+    let mut apic_samples = [0u64; SAMPLES];
+    match timer.address {
+        PmTimerAddress::IoPort(port) => {
+            for i in 0..SAMPLES {
+                let (tsc, apic_ticks) = pm_window(timer, || inl(port), PM_WINDOW)
+                    .ok_or("ACPI PM timer did not advance")?;
+                tsc_samples[i] = tsc;
+                apic_samples[i] = apic_ticks;
+            }
+        }
+        PmTimerAddress::Mmio(pa) => {
+            let prot = nk_mm::protect::protection(
+                nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_NOCACHE,
+            )
+            .ok_or("cannot compute PM timer protection")?;
+            let reg = mm::io::map_physical(pa, 4, prot).ok_or("cannot map MMIO ACPI PM timer")?;
+            let read_mmio = || -> u32 {
+                // SAFETY: `reg` maps the 32-bit MMIO PM timer counter.
+                unsafe { reg.cast::<u32>().read_volatile() }
+            };
+            let mut ok = true;
+            for i in 0..SAMPLES {
+                if let Some((tsc, apic_ticks)) = pm_window(timer, read_mmio, PM_WINDOW) {
+                    tsc_samples[i] = tsc;
+                    apic_samples[i] = apic_ticks;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            // SAFETY: `reg` came from `map_physical` above and is not used after.
+            unsafe { mm::io::unmap_physical(reg, 4) };
+            if !ok {
+                return Err("MMIO ACPI PM timer did not advance");
+            }
+        }
+    }
+    let scale = 1000 / WINDOW_MS;
+    apic::set_timer_rate(median3(apic_samples) * scale);
+    Ok(median3(tsc_samples) * scale)
 }
 
 /// Calibrate TSC and APIC timer against the HPET main counter when no ACPI
-/// PM timer is available (BOOT-4).
+/// PM timer is available or the PM timer fails to advance (BOOT-4, PORT-4).
 fn calibrate_via_hpet(hpet_pa: u64) -> Result<u64, &'static str> {
     let prot =
         nk_mm::protect::protection(nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_NOCACHE)
@@ -118,16 +180,36 @@ fn calibrate_via_hpet(hpet_pa: u64) -> Result<u64, &'static str> {
     };
     let mut tsc_samples = [0u64; SAMPLES];
     let mut apic_samples = [0u64; SAMPLES];
+    let mut stalled = false;
     for i in 0..SAMPLES {
         let first = read_counter();
         let mut start = read_counter();
+        let mut spins = 0u32;
         while start == first {
+            spins += 1;
+            if spins >= MAX_EDGE_SPINS {
+                stalled = true;
+                break;
+            }
+            core::hint::spin_loop();
             start = read_counter();
+        }
+        if stalled {
+            break;
         }
         apic::timer_count_down();
         let begin = super::counter();
+        let mut window_spins = 0u64;
         while hpet_delta(read_counter(), start, is_64bit) < target_ticks {
+            window_spins += 1;
+            if window_spins >= MAX_WINDOW_SPINS {
+                stalled = true;
+                break;
+            }
             core::hint::spin_loop();
+        }
+        if stalled {
+            break;
         }
         let end = super::counter();
         tsc_samples[i] = end.saturating_sub(begin);
@@ -138,6 +220,9 @@ fn calibrate_via_hpet(hpet_pa: u64) -> Result<u64, &'static str> {
     }
     // SAFETY: `base` came from `map_physical` above and is not used after.
     unsafe { mm::io::unmap_physical(base, HPET_PAGE) };
+    if stalled {
+        return Err("HPET main counter did not advance");
+    }
 
     let scale = 1000 / WINDOW_MS;
     apic::set_timer_rate(median3(apic_samples) * scale);
@@ -160,16 +245,16 @@ pub fn calibrate() -> Result<u64, &'static str> {
     check_invariant_tsc();
     let fw = &platform::get().firmware;
     if let Some(timer) = fw.pm_timer {
-        let mut tsc_samples = [0u64; SAMPLES];
-        let mut apic_samples = [0u64; SAMPLES];
-        for i in 0..SAMPLES {
-            let (tsc, apic_ticks) = pm_window(timer, PM_WINDOW);
-            tsc_samples[i] = tsc;
-            apic_samples[i] = apic_ticks;
+        match calibrate_via_pm_timer(timer) {
+            Ok(freq) => return Ok(freq),
+            Err(why) => {
+                if fw.hpet.is_some() {
+                    kprintln!("clock: {why}; falling back to HPET");
+                } else {
+                    return Err(why);
+                }
+            }
         }
-        let scale = 1000 / WINDOW_MS;
-        apic::set_timer_rate(median3(apic_samples) * scale);
-        return Ok(median3(tsc_samples) * scale);
     }
     if let Some(hpet_pa) = fw.hpet {
         return calibrate_via_hpet(hpet_pa);

@@ -125,12 +125,19 @@ pub fn init() -> Result<(), &'static str> {
         mm::phys_to_virt(platform.controllers.local_apic) as u64,
         Ordering::Relaxed,
     );
-    let has_x2apic = core::arch::x86_64::__cpuid_count(1, 0).ecx & 1 << 21 != 0;
-    X2APIC.store(has_x2apic, Ordering::Relaxed);
+    let leaf1 = core::arch::x86_64::__cpuid_count(1, 0);
+    let has_x2apic = leaf1.ecx & (1 << 21) != 0;
+    let hypervisor = leaf1.ecx & (1 << 31) != 0;
+    let bios_x2apic = rdmsr(MSR_APIC_BASE) & APIC_BASE_X2APIC != 0;
+    let needs_x2apic = platform.cpus().iter().any(|c| c.hw_id >= 255);
+    // On bare metal without DMAR/interrupt-remapping, stay in xAPIC unless
+    // firmware already enabled x2APIC or an APIC ID >= 255 requires it (`PORT-3`).
+    let use_x2apic = has_x2apic && (bios_x2apic || hypervisor || needs_x2apic);
+    X2APIC.store(use_x2apic, Ordering::Relaxed);
     init_cpu();
     kprintln!(
         "hal: local APIC in {} mode",
-        if has_x2apic { "x2APIC" } else { "xAPIC" }
+        if use_x2apic { "x2APIC" } else { "xAPIC" }
     );
     // Drain a byte from the keyboard controller's output, if any, so a
     // pending legacy interrupt does not sit asserted.

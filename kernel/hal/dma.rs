@@ -68,8 +68,21 @@ struct ChannelWaiter {
 /// `CHANNEL_BUSY` sentinel ABA race and queues concurrent callers per WDM).
 struct ChannelState {
     busy: bool,
+    lease_id: u64,
+    next_lease_id: u64,
     kept: *mut Registers,
     waiters: VecDeque<ChannelWaiter>,
+}
+
+impl ChannelState {
+    /// Claim a fresh channel ownership lease and return its monotonic token.
+    fn claim_lease(&mut self) -> u64 {
+        self.busy = true;
+        let id = self.next_lease_id;
+        self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
+        self.lease_id = id;
+        id
+    }
 }
 
 // SAFETY: `kept` is owned by the adapter under `Own::channel`.
@@ -159,6 +172,8 @@ pub fn get_adapter(description: &Description) -> Option<(*mut DMA_ADAPTER, u32)>
                     Rank::TableLeaf,
                     ChannelState {
                         busy: false,
+                        lease_id: 0,
+                        next_lease_id: 1,
                         kept: core::ptr::null_mut(),
                         waiters: VecDeque::new(),
                     },
@@ -225,7 +240,18 @@ pub unsafe extern "C" fn IoGetDmaAdapter(
 unsafe extern "C" fn PutDmaAdapter(adapter: *mut DMA_ADAPTER) {
     // SAFETY: the adapter is the driver's to give back.
     unsafe {
-        FreeAdapterChannel(adapter);
+        // Release any kept map registers and drop any queued waiters without
+        // invoking driver callbacks on an adapter that is being freed (`HAL-2`).
+        let kept = {
+            let mut st = own(adapter).channel.lock();
+            st.busy = false;
+            st.lease_id = 0;
+            st.waiters.clear();
+            core::mem::replace(&mut st.kept, core::ptr::null_mut())
+        };
+        if !kept.is_null() {
+            free_registers(kept);
+        }
         let block = adapter.byte_sub(core::mem::offset_of!(Block, adapter));
         (*block.cast::<Own>()).magic = 0;
         core::ptr::drop_in_place(block.cast::<Block>());
@@ -494,6 +520,26 @@ unsafe fn frame(mdl: *mut MDL, page: usize) -> u64 {
     unsafe { mdl.add(1).cast::<u64>().add(page).read() }
 }
 
+/// Translate a virtual address `current_va` inside the first MDL of `mdl`
+/// into a byte offset from the start of the chain, or `None` if `mdl` is null
+/// or `current_va` lies outside the first MDL's byte span.
+///
+/// # Safety
+/// `mdl`, when non-null, points to a live `MDL`.
+unsafe fn va_to_mdl_offset(mdl: *mut MDL, current_va: *mut c_void) -> Option<u64> {
+    if mdl.is_null() {
+        return None;
+    }
+    // SAFETY: per the contract.
+    let (start, offset, count) =
+        unsafe { ((*mdl).StartVa as usize, (*mdl).ByteOffset, (*mdl).ByteCount) };
+    let skip = (current_va as usize).wrapping_sub(start.wrapping_add(offset as usize));
+    u32::try_from(skip)
+        .ok()
+        .filter(|&s| s <= count)
+        .map(u64::from)
+}
+
 /// Call `piece(physical address, length)` for each part of the buffer
 /// that lies in one page: `length` bytes from `current_va`, which is in
 /// the buffer of `mdl`, running on through the MDLs chained to it.
@@ -502,48 +548,20 @@ unsafe fn frame(mdl: *mut MDL, page: usize) -> u64 {
 /// # Safety
 /// `mdl` is a chain of live MDLs whose pages are filled in.
 unsafe fn walk(
-    mut mdl: *mut MDL,
+    mdl: *mut MDL,
     current_va: *mut c_void,
     length: u32,
-    mut piece: impl FnMut(u64, u32) -> bool,
+    piece: impl FnMut(u64, u32) -> bool,
 ) -> bool {
-    let mut left = length;
-    let mut first = true;
-    while left != 0 {
-        if mdl.is_null() {
-            return false;
-        }
-        // SAFETY: per the contract.
-        let (start, offset, count, next) = unsafe {
-            (
-                (*mdl).StartVa as usize,
-                (*mdl).ByteOffset,
-                (*mdl).ByteCount,
-                (*mdl).Next,
-            )
-        };
-        // Only the first MDL is entered part of the way in.
-        let skip = if first {
-            (current_va as usize).wrapping_sub(start + offset as usize)
-        } else {
-            0
-        };
-        first = false;
-        let Some(here) = u32::try_from(skip).ok().and_then(|s| count.checked_sub(s)) else {
-            return false;
-        };
-        let take = here.min(left);
-        for p in dma::pieces(offset + skip as u32, take) {
-            // SAFETY: the page is one of the MDL's.
-            let pa = unsafe { frame(mdl, p.page) } * PAGE + u64::from(p.offset);
-            if !piece(pa, p.length) {
-                return false;
-            }
-        }
-        left -= take;
-        mdl = next;
+    if length == 0 {
+        return true;
     }
-    true
+    // SAFETY: per the contract.
+    let Some(offset) = (unsafe { va_to_mdl_offset(mdl, current_va) }) else {
+        return false;
+    };
+    // SAFETY: per the contract.
+    unsafe { walk_offset(mdl, offset, length, piece) }
 }
 
 /// Walk `length` bytes starting at byte `offset` from the beginning of the
@@ -651,9 +669,13 @@ const fn list_bytes(pages: u32) -> usize {
 /// # Safety
 /// As [`walk`].
 unsafe fn pages_of(mdl: *mut MDL, current_va: *mut c_void, length: u32) -> Option<u32> {
-    let mut pages = 0;
+    if length == 0 {
+        return Some(0);
+    }
     // SAFETY: per the contract.
-    unsafe { walk(mdl, current_va, length, |_, _| (pages += 1, true).1) }.then_some(pages)
+    let offset = unsafe { va_to_mdl_offset(mdl, current_va) }?;
+    // SAFETY: per the contract.
+    unsafe { pages_of_offset(mdl, offset, length) }
 }
 
 /// Give back the bounce frames of a record, copying each back to memory
@@ -693,72 +715,29 @@ unsafe fn build(
     buffer_bytes: usize,
     allocated: bool,
 ) -> Result<*mut SCATTER_GATHER_LIST, NTSTATUS> {
+    let offset = if length == 0 {
+        0
+    } else {
+        // SAFETY: per the contract.
+        unsafe { va_to_mdl_offset(mdl, current_va) }.ok_or(STATUS_BUFFER_TOO_SMALL)?
+    };
     // SAFETY: per the contract.
     unsafe {
-        let limits = own(adapter).limits;
-        let pages = pages_of(mdl, current_va, length).ok_or(STATUS_BUFFER_TOO_SMALL)?;
-        if buffer_bytes < list_bytes(pages) {
-            return Err(STATUS_BUFFER_TOO_SMALL);
-        }
-        let list = buffer.cast::<SCATTER_GATHER_LIST>();
-        let elements = (&raw mut (*list).Elements).cast::<SCATTER_GATHER_ELEMENT>();
-        let record = elements.add(pages as usize).cast::<Record>();
-        let bounces = record.add(1).cast::<Bounce>();
-        let (mut count, mut bounced) = (0u32, 0u32);
-        let mut emit = |run: dma::Run| {
-            elements.add(count as usize).write(SCATTER_GATHER_ELEMENT {
-                Address: run.address as i64,
-                Length: run.length,
-                Reserved: 0,
-            });
-            count += 1;
-        };
-        let mut runs = Runs::new();
-        let within = reach(&limits);
-        let whole = walk(mdl, current_va, length, |pa, len| {
-            if dma::reachable(pa, len, limits.highest()) {
-                runs.add(pa, len, false).map(&mut emit);
-                return true;
-            }
-            let Some(page) = mm::alloc_frames_within(1, &within) else {
-                return false;
-            };
-            let bounce = page + pa % PAGE;
-            if write_to_device {
-                copy(pa, bounce, len, true);
-            }
-            bounces.add(bounced as usize).write(Bounce {
-                memory: pa,
-                bounce,
-                length: len,
-            });
-            bounced += 1;
-            runs.add(bounce, len, true).map(&mut emit);
-            true
-        });
-        if !whole {
-            // No frame the device reaches is free.
-            unbounce(record, bounced, false);
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
-        }
-        runs.finish().map(&mut emit);
-        record.write(Record {
-            magic: RECORD_MAGIC,
-            bounces: bounced,
-            allocated: if allocated {
-                buffer
-            } else {
-                core::ptr::null_mut()
-            },
-        });
-        (*list).NumberOfElements = count;
-        (*list).Reserved = record as usize;
-        Ok(list)
+        build_offset(
+            adapter,
+            mdl,
+            offset,
+            length,
+            write_to_device,
+            buffer,
+            buffer_bytes,
+            allocated,
+        )
     }
 }
 
 /// Build the scatter/gather list of a transfer starting at byte `offset` into
-/// `mdl` (used by DMA v3 `*Ex` operations).
+/// `mdl` (used by both legacy and DMA v3 `*Ex` scatter/gather operations).
 ///
 /// # Safety
 /// As [`own`] and [`walk_offset`]; `buffer` is valid for `buffer_bytes` bytes
@@ -798,6 +777,9 @@ unsafe fn build_offset(
         let within = reach(&limits);
         let whole = walk_offset(mdl, offset, length, |pa, len| {
             if dma::reachable(pa, len, limits.highest()) {
+                // Clean before device reads, or clean+invalidate before device
+                // writes so dirty lines cannot evict over incoming DMA (`HAL-1`).
+                dma_cache_sync(pa, len, write_to_device);
                 runs.add(pa, len, false).map(&mut emit);
                 return true;
             }
@@ -808,6 +790,7 @@ unsafe fn build_offset(
             if write_to_device {
                 copy(pa, bounce, len, true);
             }
+            dma_cache_sync(bounce, len, write_to_device);
             bounces.add(bounced as usize).write(Bounce {
                 memory: pa,
                 bounce,
@@ -1060,6 +1043,16 @@ unsafe extern "C" fn PutScatterGatherList(
     // SAFETY: as the driver's call.
     unsafe {
         let record = record_of(list);
+        if write_to_device == 0 {
+            // Invalidate caches for every run (both direct and bounced) before
+            // copying bounce pages back to caller memory (`HAL-1`).
+            let count = (*list).NumberOfElements as usize;
+            let elements = (&raw const (*list).Elements).cast::<SCATTER_GATHER_ELEMENT>();
+            for i in 0..count {
+                let elem = elements.add(i).read();
+                dma_cache_sync(elem.Address as u64, elem.Length, false);
+            }
+        }
         let (bounces, allocated) = ((*record).bounces, (*record).allocated);
         unbounce(record, bounces, write_to_device == 0);
         (*record).magic = 0;
@@ -1111,7 +1104,15 @@ unsafe extern "C" fn BuildMdlFromScatterGatherList(
                 total_pages += dma::span(off, elem.Length) as usize;
             }
         }
-        let mdl_bytes = size_of::<MDL>() + total_pages * size_of::<u64>();
+        let Some(mdl_bytes) = total_pages
+            .checked_mul(size_of::<u64>())
+            .and_then(|pfns| size_of::<MDL>().checked_add(pfns))
+        else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        let Ok(mdl_size) = i16::try_from(mdl_bytes) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
         let raw = pool::alloc_zeroed(mdl_bytes, TAG_LIST);
         if raw.is_null() {
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -1126,7 +1127,7 @@ unsafe extern "C" fn BuildMdlFromScatterGatherList(
         } else {
             (0, core::ptr::null_mut())
         };
-        (*new_mdl).Size = mdl_bytes as i16;
+        (*new_mdl).Size = mdl_size;
         // Leave `MappedSystemVa` unset and mark `MDL_PARTIAL` (not
         // `MDL_SOURCE_IS_NONPAGED_POOL` or `MDL_MAPPED_TO_SYSTEM_VA`, since
         // non-adjacent bounce frames are not contiguous in the direct map, and
@@ -1333,8 +1334,13 @@ unsafe fn take_register_for_pa(base: *mut c_void, pa_page: u64) -> Option<u64> {
 /// (including draining any waiters queued while the channel was busy).
 ///
 /// # Safety
-/// `adapter` is live and `own(adapter).channel` has `busy == true` owned by us.
-unsafe fn run_channel_waiter(adapter: *mut DMA_ADAPTER, mut current: ChannelWaiter) {
+/// `adapter` is live and `own(adapter).channel` has `busy == true` owned by
+/// `lease`.
+unsafe fn run_channel_waiter(
+    adapter: *mut DMA_ADAPTER,
+    mut current: ChannelWaiter,
+    mut lease: u64,
+) {
     // SAFETY: per the contract.
     unsafe {
         let own = own(adapter);
@@ -1350,11 +1356,13 @@ unsafe fn run_channel_waiter(adapter: *mut DMA_ADAPTER, mut current: ChannelWait
                 match action {
                     KEEP_OBJECT => {
                         let mut st = own.channel.lock();
-                        if st.busy && st.kept.is_null() {
+                        if st.busy && st.lease_id == lease && st.kept.is_null() {
                             st.kept = base;
                             false
                         } else {
-                            // Callback already released the channel via `FreeAdapterChannel`.
+                            // Callback already released the channel via
+                            // `FreeAdapterChannel` (and another waiter may now
+                            // hold a newer lease).
                             drop(st);
                             free_registers(base);
                             false
@@ -1372,16 +1380,24 @@ unsafe fn run_channel_waiter(adapter: *mut DMA_ADAPTER, mut current: ChannelWait
             }
             let next = {
                 let mut st = own.channel.lock();
-                if let Some(w) = st.waiters.pop_front() {
-                    Some(w)
+                if st.lease_id != lease {
+                    // Callback already handed off or freed this lease.
+                    None
+                } else if let Some(w) = st.waiters.pop_front() {
+                    let next_lease = st.claim_lease();
+                    Some((w, next_lease))
                 } else {
                     st.busy = false;
+                    st.lease_id = 0;
                     st.kept = core::ptr::null_mut();
                     None
                 }
             };
             match next {
-                Some(w) => current = w,
+                Some((w, next_lease)) => {
+                    current = w;
+                    lease = next_lease;
+                }
                 None => return,
             }
         }
@@ -1418,11 +1434,10 @@ unsafe extern "C" fn AllocateAdapterChannel(
             routine,
             context: context.addr(),
         };
-        let run_now = {
+        let lease = {
             let mut st = own.channel.lock();
             if !st.busy {
-                st.busy = true;
-                true
+                st.claim_lease()
             } else {
                 if st.waiters.try_reserve(1).is_err() {
                     return STATUS_INSUFFICIENT_RESOURCES;
@@ -1431,9 +1446,7 @@ unsafe extern "C" fn AllocateAdapterChannel(
                 return STATUS_SUCCESS;
             }
         };
-        if run_now {
-            run_channel_waiter(adapter, waiter);
-        }
+        run_channel_waiter(adapter, waiter, lease);
     }
     STATUS_SUCCESS
 }
@@ -1450,17 +1463,21 @@ unsafe extern "C" fn FreeAdapterChannel(adapter: *mut DMA_ADAPTER) {
         let (kept, next) = {
             let mut st = own(adapter).channel.lock();
             let kept = core::mem::replace(&mut st.kept, core::ptr::null_mut());
-            let next = st.waiters.pop_front();
-            if next.is_none() {
+            let next = if let Some(w) = st.waiters.pop_front() {
+                let lease = st.claim_lease();
+                Some((w, lease))
+            } else {
                 st.busy = false;
-            }
+                st.lease_id = 0;
+                None
+            };
             (kept, next)
         };
         if !kept.is_null() {
             free_registers(kept);
         }
-        if let Some(waiter) = next {
-            run_channel_waiter(adapter, waiter);
+        if let Some((waiter, lease)) = next {
+            run_channel_waiter(adapter, waiter, lease);
         }
     }
 }
@@ -1519,17 +1536,15 @@ unsafe extern "C" fn MapTransfer(
             return 0;
         };
         if reachable {
-            if write_to_device != 0 {
-                dma_cache_sync(pa, run, true);
-            }
+            dma_cache_sync(pa, run, write_to_device != 0);
             length.write(run);
             return pa as i64;
         }
         let bounce = register_for_pa(base, pa & !(PAGE - 1)) + pa % PAGE;
         if write_to_device != 0 {
             copy(pa, bounce, len, true);
-            dma_cache_sync(bounce, len, true);
         }
+        dma_cache_sync(bounce, len, write_to_device != 0);
         length.write(len);
         bounce as i64
     }
@@ -1684,12 +1699,13 @@ unsafe extern "C" fn AllocateAdapterChannelEx(
             if st.busy {
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
-            st.busy = true;
+            let _ = st.claim_lease();
         }
         let base = registers(adapter, number_of_map_registers);
         if base.is_null() {
             let mut st = own.channel.lock();
             st.busy = false;
+            st.lease_id = 0;
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         {
@@ -1785,9 +1801,7 @@ unsafe extern "C" fn MapTransferEx(
             let idx = page_idx;
             page_idx += 1;
             if dma::reachable(pa, len, highest) {
-                if write_to_device != 0 {
-                    dma_cache_sync(pa, len, true);
-                }
+                dma_cache_sync(pa, len, write_to_device != 0);
                 runs.add(pa, len, false).map(&mut emit);
                 return true;
             }
@@ -1798,8 +1812,8 @@ unsafe extern "C" fn MapTransferEx(
             let bounce = register(map_register_base, idx) + pa % PAGE;
             if write_to_device != 0 {
                 copy(pa, bounce, len, true);
-                dma_cache_sync(bounce, len, true);
             }
+            dma_cache_sync(bounce, len, write_to_device != 0);
             runs.add(bounce, len, true).map(&mut emit);
             true
         });
@@ -1997,14 +2011,17 @@ unsafe extern "C" fn FreeAdapterObject(adapter: *mut DMA_ADAPTER, allocation_act
                 let next = {
                     let mut st = own(adapter).channel.lock();
                     st.kept = core::ptr::null_mut();
-                    let next = st.waiters.pop_front();
-                    if next.is_none() {
+                    if let Some(w) = st.waiters.pop_front() {
+                        let lease = st.claim_lease();
+                        Some((w, lease))
+                    } else {
                         st.busy = false;
+                        st.lease_id = 0;
+                        None
                     }
-                    next
                 };
-                if let Some(waiter) = next {
-                    run_channel_waiter(adapter, waiter);
+                if let Some((waiter, lease)) = next {
+                    run_channel_waiter(adapter, waiter, lease);
                 }
             }
             _ => {}

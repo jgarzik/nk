@@ -421,30 +421,60 @@ pub fn alloc_pages_below(pages: usize, max_addr: u64) -> Option<u64> {
 /// Pool memory from firmware, for the library code nkload shares with
 /// the kernel (the registry reader) that is built against `alloc`.
 /// Usable only while boot services are, as everything in nkload is.
-/// Firmware's pool is 8-byte aligned; a stricter alignment is refused.
+/// Firmware's pool is 8-byte aligned; stricter alignments are satisfied by
+/// over-allocating and stashing the raw `AllocatePool` pointer immediately
+/// before the aligned block (`PORT-7`).
 pub struct Pool;
 
 /// The alignment `AllocatePool` gives.
 const POOL_ALIGN: usize = 8;
 
-// SAFETY: AllocatePool returns fresh memory of the size asked for, at the
-// alignment `alloc` checks for, and FreePool takes it back.
+// SAFETY: AllocatePool returns fresh memory of the size asked for, aligned to
+// `layout.align()` (directly for <=8-byte alignment, or via an over-allocated
+// block whose original pointer is stored immediately before the returned
+// address), and FreePool takes the original pointer back.
 unsafe impl core::alloc::GlobalAlloc for Pool {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-        if layout.align() > POOL_ALIGN {
+        if layout.align() <= POOL_ALIGN {
+            let mut block = core::ptr::null_mut();
+            // SAFETY: AllocatePool writes one pointer through the out pointer.
+            return match unsafe { (bs().allocate_pool)(LOADER_DATA, layout.size(), &raw mut block) }
+            {
+                SUCCESS => block,
+                _ => core::ptr::null_mut(),
+            };
+        }
+        let align = layout.align();
+        let Some(total) = layout.size().checked_add(align) else {
+            return core::ptr::null_mut();
+        };
+        let mut raw = core::ptr::null_mut();
+        // SAFETY: AllocatePool writes one pointer through the out pointer.
+        if unsafe { (bs().allocate_pool)(LOADER_DATA, total, &raw mut raw) } != SUCCESS
+            || raw.is_null()
+        {
             return core::ptr::null_mut();
         }
-        let mut block = core::ptr::null_mut();
-        // SAFETY: AllocatePool writes one pointer through the out pointer.
-        match unsafe { (bs().allocate_pool)(LOADER_DATA, layout.size(), &raw mut block) } {
-            SUCCESS => block,
-            _ => core::ptr::null_mut(),
-        }
+        let min_addr = raw.addr() + core::mem::size_of::<*mut u8>();
+        let aligned_addr = (min_addr + align - 1) & !(align - 1);
+        let aligned = raw.with_addr(aligned_addr);
+        // SAFETY: `align >= 16 >= size_of::<*mut u8>()`, so
+        // `raw.addr() <= aligned_addr - size_of::<*mut u8>()` and
+        // `aligned_addr + layout.size() <= raw.addr() + total`.
+        unsafe { aligned.cast::<*mut u8>().sub(1).write(raw) };
+        aligned
     }
 
-    unsafe fn dealloc(&self, block: *mut u8, _layout: core::alloc::Layout) {
-        // SAFETY: `block` came from `alloc`, per GlobalAlloc's contract.
-        unsafe { (bs().free_pool)(block) };
+    unsafe fn dealloc(&self, block: *mut u8, layout: core::alloc::Layout) {
+        if layout.align() <= POOL_ALIGN {
+            // SAFETY: `block` came directly from `AllocatePool`, per contract.
+            unsafe { (bs().free_pool)(block) };
+        } else {
+            // SAFETY: `alloc` stashed the raw `AllocatePool` pointer at `sub(1)`.
+            let raw = unsafe { block.cast::<*mut u8>().sub(1).read() };
+            // SAFETY: `raw` came from `AllocatePool`.
+            unsafe { (bs().free_pool)(raw) };
+        }
     }
 }
 

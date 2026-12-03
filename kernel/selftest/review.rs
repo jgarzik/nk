@@ -58,6 +58,7 @@ pub static GROUP: Group = Group {
         "mm.audit",
         "ps.audit",
         "tm.audit",
+        "hal.audit",
     ],
     run,
     manual: false,
@@ -851,6 +852,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("mm.audit", mm_audit);
     r.check("ps.audit", ps_audit);
     r.check("tm.audit", tm_audit);
+    r.check("hal.audit", hal_audit);
 }
 
 /// `RtlEnumerateGenericTableLikeADirectory` must invoke `MatchFunction`
@@ -4423,6 +4425,219 @@ fn tm_audit() -> Result<(), &'static str> {
         handle::close(en_h as u64);
         return Err("NtCreateEnlistment silently discarded invalid SecurityDescriptor (TM-3)");
     }
+    Ok(())
+}
+
+/// Audit verification for Commit 8 (`ABI-5`, `HAL-2`):
+/// 1. `mm::io` tracks >256 simultaneous MMIO mappings via its overflow list
+///    and drops the emptied overflow buffer on unmap with zero pool leak.
+/// 2. `PutDmaAdapter` discards queued channel waiters without invoking their
+///    callbacks on a dying adapter, and monotonic channel `lease_id` prevents
+///    a callback that already called `FreeAdapterChannel` from clobbering a
+///    subsequent waiter's `KEEP_OBJECT` registers.
+fn hal_audit() -> Result<(), &'static str> {
+    use crate::hal::dma;
+    use crate::mm::{self, io as mm_io, pool};
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use nk_hal::dma::Description;
+    use nk_ntabi::dma::DMA_ADAPTER;
+    use nk_ntabi::io::{DEVICE_OBJECT, IRP};
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    const KEEP_OBJECT: u32 = 1;
+
+    // 1. ABI-5: >256 simultaneous `mm::io::map_physical` mappings.
+    let base_blocks = pool::usage().blocks;
+    let Some(frame_pa) = mm::alloc_frames(1) else {
+        return Err("hal.audit: failed to allocate test frame");
+    };
+    let Some(prot) = nk_mm::protect::protection(nk_mm::protect::PAGE_READWRITE) else {
+        mm::free_frames(frame_pa, 1);
+        return Err("hal.audit: protection lookup failed");
+    };
+    let mut maps: alloc::vec::Vec<*mut u8> = alloc::vec::Vec::new();
+    let target_maps = 260usize;
+    for _ in 0..target_maps {
+        let Some(va) = mm_io::map_physical(frame_pa, 4096, prot) else {
+            for va in maps {
+                // SAFETY: `va` came from `map_physical` above.
+                unsafe { mm_io::unmap_physical(va, 4096) };
+            }
+            mm::free_frames(frame_pa, 1);
+            return Err("hal.audit: map_physical failed during >256 test");
+        };
+        maps.push(va);
+    }
+    // Unmap the first 256; entries 257..260 must still keep the PA active.
+    for va in maps.drain(..256) {
+        // SAFETY: `va` came from `map_physical` above.
+        unsafe { mm_io::unmap_physical(va, 4096) };
+    }
+    let active_after_256 = mm_io::is_io_space_active(frame_pa, frame_pa + 4096);
+    for va in maps {
+        // SAFETY: `va` came from `map_physical` above.
+        unsafe { mm_io::unmap_physical(va, 4096) };
+    }
+    let active_after_all = mm_io::is_io_space_active(frame_pa, frame_pa + 4096);
+    mm::free_frames(frame_pa, 1);
+    if !active_after_256 {
+        return Err("hal.audit: >256th IO mapping was silently dropped (ABI-5)");
+    }
+    if active_after_all {
+        return Err("hal.audit: IO range remained active after all unmaps (ABI-5)");
+    }
+    if pool::usage().blocks != base_blocks {
+        return Err("hal.audit: IO_RANGES overflow leaked pool blocks (ABI-5)");
+    }
+
+    // 2. HAL-2: PutDmaAdapter must not run queued waiters on a dying adapter.
+    let desc = Description {
+        version: 3,
+        master: true,
+        scatter_gather: true,
+        dma32: true,
+        dma64: true,
+        maximum_length: 0x1_0000,
+        address_width: 64,
+    };
+    let Some((adapter, _regs)) = dma::get_adapter(&desc) else {
+        return Err("hal.audit: get_adapter failed");
+    };
+    extern "C" fn keep_cb(
+        _dev: *mut DEVICE_OBJECT,
+        _irp: *mut IRP,
+        _base: *mut c_void,
+        _ctx: *mut c_void,
+    ) -> u32 {
+        KEEP_OBJECT
+    }
+    extern "C" fn mark_cb(
+        _dev: *mut DEVICE_OBJECT,
+        _irp: *mut IRP,
+        _base: *mut c_void,
+        ctx: *mut c_void,
+    ) -> u32 {
+        // SAFETY: `ctx` points to a stack `AtomicBool` live across the call.
+        unsafe { (*ctx.cast::<AtomicBool>()).store(true, Ordering::Release) };
+        KEEP_OBJECT
+    }
+    let w2_ran = AtomicBool::new(false);
+    // SAFETY: `adapter` came from `get_adapter` and its `DmaOperations` table
+    // holds valid NK function pointers.
+    unsafe {
+        let ops = (*adapter).DmaOperations;
+        let alloc_ch: unsafe extern "C" fn(
+            *mut DMA_ADAPTER,
+            *mut DEVICE_OBJECT,
+            u32,
+            Option<extern "C" fn(*mut DEVICE_OBJECT, *mut IRP, *mut c_void, *mut c_void) -> u32>,
+            *mut c_void,
+        ) -> i32 = core::mem::transmute((*ops).AllocateAdapterChannel);
+        let put_adapter: unsafe extern "C" fn(*mut DMA_ADAPTER) =
+            core::mem::transmute((*ops).PutDmaAdapter);
+        let st1 = alloc_ch(
+            adapter,
+            core::ptr::null_mut(),
+            1,
+            Some(keep_cb),
+            core::ptr::null_mut(),
+        );
+        let st2 = alloc_ch(
+            adapter,
+            core::ptr::null_mut(),
+            1,
+            Some(mark_cb),
+            (&raw const w2_ran).cast_mut().cast(),
+        );
+        put_adapter(adapter);
+        if st1 != STATUS_SUCCESS || st2 != STATUS_SUCCESS {
+            return Err("hal.audit: AllocateAdapterChannel failed");
+        }
+    }
+    if w2_ran.load(Ordering::Acquire) {
+        return Err("hal.audit: PutDmaAdapter invoked queued waiter on dying adapter (HAL-2)");
+    }
+
+    // 3. HAL-2: Channel lease_id prevents stale KEEP_OBJECT from clobbering
+    //    a newer waiter's kept registers.
+    struct LeaseCtx {
+        adapter: *mut DMA_ADAPTER,
+        alloc_ch: unsafe extern "C" fn(
+            *mut DMA_ADAPTER,
+            *mut DEVICE_OBJECT,
+            u32,
+            Option<extern "C" fn(*mut DEVICE_OBJECT, *mut IRP, *mut c_void, *mut c_void) -> u32>,
+            *mut c_void,
+        ) -> i32,
+        free_ch: unsafe extern "C" fn(*mut DMA_ADAPTER),
+        w2_ran: AtomicBool,
+    }
+    extern "C" fn reentrant_cb(
+        _dev: *mut DEVICE_OBJECT,
+        _irp: *mut IRP,
+        _base: *mut c_void,
+        ctx: *mut c_void,
+    ) -> u32 {
+        // SAFETY: `ctx` points to `LeaseCtx` on our stack.
+        let c = unsafe { &*ctx.cast::<LeaseCtx>() };
+        // Queue waiter 2, then release our own channel so waiter 2 runs and
+        // keeps the channel with a newer lease, then return KEEP_OBJECT.
+        // SAFETY: valid adapter and function pointers.
+        unsafe {
+            let _ = (c.alloc_ch)(
+                c.adapter,
+                core::ptr::null_mut(),
+                1,
+                Some(mark_cb),
+                (&raw const c.w2_ran).cast_mut().cast(),
+            );
+            (c.free_ch)(c.adapter);
+        }
+        KEEP_OBJECT
+    }
+    let dma_blocks = pool::usage().blocks;
+    let Some((adapter2, _)) = dma::get_adapter(&desc) else {
+        return Err("hal.audit: second get_adapter failed");
+    };
+    // SAFETY: `adapter2` came from `get_adapter`.
+    let w2_lease_ran = unsafe {
+        let ops = (*adapter2).DmaOperations;
+        let alloc_ch: unsafe extern "C" fn(
+            *mut DMA_ADAPTER,
+            *mut DEVICE_OBJECT,
+            u32,
+            Option<extern "C" fn(*mut DEVICE_OBJECT, *mut IRP, *mut c_void, *mut c_void) -> u32>,
+            *mut c_void,
+        ) -> i32 = core::mem::transmute((*ops).AllocateAdapterChannel);
+        let free_ch: unsafe extern "C" fn(*mut DMA_ADAPTER) =
+            core::mem::transmute((*ops).FreeAdapterChannel);
+        let put_adapter: unsafe extern "C" fn(*mut DMA_ADAPTER) =
+            core::mem::transmute((*ops).PutDmaAdapter);
+        let ctx = LeaseCtx {
+            adapter: adapter2,
+            alloc_ch,
+            free_ch,
+            w2_ran: AtomicBool::new(false),
+        };
+        let st = alloc_ch(
+            adapter2,
+            core::ptr::null_mut(),
+            1,
+            Some(reentrant_cb),
+            (&raw const ctx).cast_mut().cast(),
+        );
+        free_ch(adapter2);
+        put_adapter(adapter2);
+        st == STATUS_SUCCESS && ctx.w2_ran.load(Ordering::Acquire)
+    };
+    if !w2_lease_ran {
+        return Err("hal.audit: re-entrant FreeAdapterChannel did not advance waiter (HAL-2)");
+    }
+    if pool::usage().blocks != dma_blocks {
+        return Err("hal.audit: stale KEEP_OBJECT leaked map registers (HAL-2)");
+    }
+
     Ok(())
 }
 
