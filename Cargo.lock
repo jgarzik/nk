@@ -173,6 +173,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nk-wim"
+version = "0.10.0"
+dependencies = [
+ "nk-rtl",
+]
+
+[[package]]
 name = "nkcon"
 version = "0.10.0"
 
