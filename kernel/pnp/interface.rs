@@ -459,13 +459,13 @@ pub unsafe extern "C" fn IoGetDeviceInterfaces(
 pub unsafe extern "C" fn IoOpenDeviceInterfaceRegistryKey(
     symbolic_link_name: *const UNICODE_STRING,
     desired_access: u32,
-    device_interface_key: *mut *mut core::ffi::c_void,
+    device_interface_key: *mut nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
     if symbolic_link_name.is_null() || device_interface_key.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per caller contract.
-    unsafe { device_interface_key.write_unaligned(core::ptr::null_mut()) };
+    unsafe { device_interface_key.write_unaligned(nk_ntabi::ob::Handle::NULL) };
     // SAFETY: per caller contract.
     let link_units = unsafe { crate::rtl::copy_unicode(symbolic_link_name) };
     let link = String::from_utf16_lossy(&link_units);

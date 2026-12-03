@@ -205,7 +205,7 @@ pub unsafe extern "C" fn SeConvertStringSidToSid(
 /// # Safety
 /// `capability_sid` points to a valid SID; `has_capability` is writable.
 pub unsafe extern "C" fn RtlCheckTokenCapability(
-    token_handle: *mut c_void,
+    token_handle: nk_ntabi::ob::Handle,
     capability_sid: PSID,
     has_capability: *mut u8,
 ) -> NTSTATUS {
@@ -217,16 +217,15 @@ pub unsafe extern "C" fn RtlCheckTokenCapability(
         return STATUS_INVALID_SID;
     };
     let eff = if token_handle.is_null() {
-        (-6isize) as *mut c_void
+        nk_ntabi::ob::Handle::CURRENT_EFFECTIVE_TOKEN
     } else {
         token_handle
     };
-    let (tok_ref, _) = match super::zwtoken::referenced(eff, &crate::ob::object::TOKEN_TYPE, 0) {
+    let (tok_ref, _) = match super::zwtoken::referenced_token(eff, 0) {
         Ok(pair) => pair,
         Err(st) => return st,
     };
-    // SAFETY: `tok_ref` keeps the `Token` object alive; snapshot reflects live group adjustments.
-    let snap = unsafe { super::token::snapshot(tok_ref.body()) };
+    let snap = tok_ref.snapshot();
     let has = snap.has_sid(&sid_bytes[..sid_len], false)
         && (!snap.is_restricted()
             || snap.write_restricted
@@ -243,8 +242,8 @@ pub unsafe extern "C" fn RtlCheckTokenCapability(
 /// # Safety
 /// `linked_token` is writable.
 pub unsafe extern "C" fn SeGetLinkedToken(
-    _token: *mut c_void,
-    linked_token: *mut *mut c_void,
+    _token: *mut super::token::DriverToken,
+    linked_token: *mut *mut super::token::TokenBody,
 ) -> NTSTATUS {
     if !linked_token.is_null() {
         // SAFETY: per caller contract.

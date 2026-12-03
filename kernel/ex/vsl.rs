@@ -31,7 +31,7 @@ pub extern "C" fn VslGetSecurePciDeviceAlternateFunctionNumberForVtl0Dma(
 /// # Safety
 /// `answer` points to 16 writable bytes.
 pub unsafe extern "C" fn VslQuerySecureDevice(
-    _device: *const core::ffi::c_void,
+    _device: *const nk_ntabi::io::DEVICE_OBJECT,
     answer: *mut [u8; 16],
 ) -> nk_ntabi::status::NTSTATUS {
     // SAFETY: per the contract.

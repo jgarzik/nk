@@ -376,7 +376,10 @@ pub fn alloc_session_id() -> u32 {
 ///
 /// # Safety
 /// `proc_body` must be a live `EPROCESS`.
-pub unsafe fn set_process_session(proc_body: *mut u8, session_id: u32) -> NTSTATUS {
+pub unsafe fn set_process_session(
+    proc_body: *mut super::process::Process,
+    session_id: u32,
+) -> NTSTATUS {
     let sess = match acquire_session_for_process(session_id) {
         Ok(s) => s,
         Err(st) => return st,
@@ -400,9 +403,9 @@ pub unsafe fn set_process_session(proc_body: *mut u8, session_id: u32) -> NTSTAT
         };
 
         // Update primary token's session ID as well (Windows keeps them aligned).
-        let tok = super::process::PsReferencePrimaryToken(proc_body.cast());
+        let tok = super::process::PsReferencePrimaryToken(proc_body);
         if !tok.is_null() {
-            crate::se::token::set_session_id(tok.cast(), session_id);
+            (&*tok).set_session_id(session_id);
             crate::ob::object::dereference(tok.cast());
         }
 
@@ -423,7 +426,7 @@ pub unsafe fn set_process_session(proc_body: *mut u8, session_id: u32) -> NTSTAT
 ///
 /// # Safety
 /// `proc_body` must be a live `EPROCESS`.
-pub unsafe fn detach_process_session(proc_body: *mut u8) {
+pub unsafe fn detach_process_session(proc_body: *mut super::process::Process) {
     // SAFETY: per the contract; swap atomically under `space.lock()`.
     let old_sess = unsafe {
         if proc_body != super::process::system()
@@ -452,7 +455,7 @@ pub unsafe fn detach_process_session(proc_body: *mut u8) {
 ///
 /// # Safety
 /// `proc_body` is an `EPROCESS` being deleted with exclusive ownership.
-pub unsafe fn leave_process_session(proc_body: *mut u8) {
+pub unsafe fn leave_process_session(proc_body: *mut super::process::Process) {
     // SAFETY: per the contract.
     let old_sess = unsafe {
         let prev = super::process::swap_session_ptr(proc_body, core::ptr::null_mut());
@@ -472,6 +475,11 @@ struct SessionObject {
     session_id: u32,
     state: AtomicU32,
     sequence: AtomicU32,
+}
+
+// SAFETY: `SESSION_TYPE` bodies are `SessionObject` initialized before publication.
+unsafe impl crate::ob::object::TypedBody for SessionObject {
+    const TYPE: &'static crate::ob::object::ObjectType = &crate::ob::object::SESSION_TYPE;
 }
 
 /// Parse trailing session number from `...\Session<N>` (case-insensitive).
@@ -497,7 +505,7 @@ fn parse_session_id_from_name(wide: &[u16]) -> Option<u32> {
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn NtOpenSession(
-    session_handle: *mut *mut c_void,
+    session_handle: *mut nk_ntabi::ob::Handle,
     desired_access: u32,
     object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -628,7 +636,10 @@ pub unsafe extern "C" fn NtOpenSession(
         Err(st) => return st,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write(session_handle, h as *mut c_void, mode) } {
+    let wr = unsafe {
+        crate::svc::capture::write(session_handle, nk_ntabi::ob::Handle::from_u64(h), mode)
+    };
+    if let Err(st) = wr {
         let _ = crate::ob::handle::close_for(h, crate::svc::capture::handle_mode(mode));
         return st;
     }
@@ -642,7 +653,7 @@ pub unsafe extern "C" fn NtOpenSession(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(non_snake_case, clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtNotifyChangeSession(
-    session_handle: *mut c_void,
+    session_handle: nk_ntabi::ob::Handle,
     change_sequence_number: u32,
     change_time_stamp: *const i64,
     event: u32,
@@ -688,9 +699,8 @@ pub unsafe extern "C" fn NtNotifyChangeSession(
     } else {
         0
     };
-    let (held, _) = match crate::ob::handle::reference_for(
-        session_handle as u64,
-        Some(&raw const crate::ob::object::SESSION_TYPE),
+    let (held, _) = match crate::ob::handle::reference_typed::<SessionObject>(
+        session_handle,
         req_access,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -698,7 +708,7 @@ pub unsafe extern "C" fn NtNotifyChangeSession(
         Err(st) => return st,
     };
     // SAFETY: `held` keeps the `SessionObject` alive.
-    let obj = unsafe { &*held.body().cast::<SessionObject>() };
+    let obj = unsafe { &*held.as_ptr() };
     obj.state.store(new_state, Ordering::Release);
     obj.sequence
         .store(change_sequence_number, Ordering::Release);

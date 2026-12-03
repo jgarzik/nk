@@ -606,10 +606,10 @@ fn pagefile_proof() -> Result<(), &'static str> {
     // SAFETY: `process::system()` is live forever.
     let proc_ref = unsafe { process::create_minimal(b"nkntfspf.exe", process::system(), false) }
         .map_err(|_| "create_minimal failed")?;
-    let proc = proc_ref.body();
+    let proc = proc_ref.as_ptr();
     let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
     // SAFETY: `proc` is kept alive by `proc_ref`.
-    unsafe { process::KeStackAttachProcess(proc.cast(), apc_state.as_mut_ptr()) };
+    unsafe { process::KeStackAttachProcess(proc, apc_state.as_mut_ptr()) };
 
     let res = (|| -> Result<(), &'static str> {
         let cur = (-1isize) as usize as *mut c_void;
@@ -618,7 +618,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
         // SAFETY: attached to user process.
         let st = unsafe {
             zw::ZwAllocateVirtualMemory(
-                cur,
+                nk_ntabi::ob::Handle::from_raw(cur),
                 &raw mut base,
                 0,
                 &raw mut size,
@@ -639,7 +639,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
             // SAFETY: valid kernel buffer and user VA.
             let st_w = unsafe {
                 zw::ZwWriteVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     dst,
                     page_buf.as_ptr().cast(),
                     mm::PAGE_SIZE,
@@ -667,7 +667,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
             // SAFETY: valid kernel buffer and user VA.
             let st_r = unsafe {
                 zw::ZwReadVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     src,
                     read_buf.as_mut_ptr().cast(),
                     mm::PAGE_SIZE,
@@ -686,8 +686,14 @@ fn pagefile_proof() -> Result<(), &'static str> {
         }
         let mut free_sz = 0usize;
         // SAFETY: release user allocation cleanly.
-        let _ =
-            unsafe { zw::ZwFreeVirtualMemory(cur, &raw mut base, &raw mut free_sz, MEM_RELEASE) };
+        let _ = unsafe {
+            zw::ZwFreeVirtualMemory(
+                nk_ntabi::ob::Handle::from_raw(cur),
+                &raw mut base,
+                &raw mut free_sz,
+                MEM_RELEASE,
+            )
+        };
         Ok(())
     })();
 

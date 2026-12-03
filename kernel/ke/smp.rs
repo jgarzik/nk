@@ -433,7 +433,7 @@ const PROCESSOR_ADD: [u16; 22] = {
 use nk_ntabi::ob::OBJ_CASE_INSENSITIVE;
 
 /// Open `\Callback\ProcessorAdd`: the object, referenced, or null.
-fn processor_add_object() -> *mut c_void {
+fn processor_add_object() -> *mut callback::Callback {
     let mut text = PROCESSOR_ADD;
     let name = UNICODE_STRING {
         Length: size_of_val(&text) as u16,
@@ -521,7 +521,7 @@ pub unsafe extern "C" fn KeRegisterProcessorChangeCallback(
     function: PROCESSOR_CALLBACK_FUNCTION,
     context: *mut c_void,
     flags: u32,
-) -> *mut c_void {
+) -> *mut callback::Registration {
     let object = processor_add_object();
     if object.is_null() {
         return core::ptr::null_mut();

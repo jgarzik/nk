@@ -177,7 +177,7 @@ struct PowerRequestObj {
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn PoCreatePowerRequest(
     power_request: *mut *mut c_void,
-    _device_object: *mut c_void,
+    _device_object: *mut nk_ntabi::io::DEVICE_OBJECT,
     _context: *const c_void,
 ) -> nk_ntabi::status::NTSTATUS {
     if power_request.is_null() {
@@ -258,7 +258,7 @@ static IDLE_COUNTER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU
 /// keeps all devices in D0 without idle power-down.
 #[allow(non_snake_case)]
 pub extern "C" fn PoRegisterDeviceForIdleDetection(
-    device_object: *mut c_void,
+    device_object: *mut nk_ntabi::io::DEVICE_OBJECT,
     _conservation_idle_time: u32,
     _performance_idle_time: u32,
     _state: u32,

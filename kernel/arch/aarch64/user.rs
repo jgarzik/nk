@@ -332,7 +332,7 @@ fn apply_context_to_frame(c: &CONTEXT, frame: &mut Frame) {
 
 /// Look up the current user process's `MappedSysDll`, if it is a user process.
 fn current_sysdll() -> Option<crate::ps::sysdll::MappedSysDll> {
-    let proc_ptr = crate::ps::process::PsGetCurrentProcess().cast::<u8>();
+    let proc_ptr = crate::ps::process::PsGetCurrentProcess();
     if proc_ptr.is_null() || proc_ptr == crate::ps::process::system() {
         return None;
     }

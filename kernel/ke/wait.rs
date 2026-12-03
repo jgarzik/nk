@@ -1299,7 +1299,7 @@ mod embedded_tests {
                 status
             }
         };
-        let alert_me = || ZwAlertThread(-2i64 as *mut c_void);
+        let alert_me = || ZwAlertThread(nk_ntabi::ob::Handle::CURRENT_THREAD);
         let before = thread::count();
         init_event(&NEVER, false, false);
         init_event(&GO, false, false);
@@ -1308,7 +1308,7 @@ mod embedded_tests {
         let waiting = start(alerted_waiting)?;
         delay_ms(20);
         let asked = time::interrupt_time();
-        let alerted_it = ZwAlertThread(waiting.1 as *mut c_void);
+        let alerted_it = ZwAlertThread(nk_ntabi::ob::Handle::from_u64(waiting.1));
         let ended = end(waiting);
         let took = time::interrupt_time() - asked;
         let in_wait = [
@@ -1320,7 +1320,7 @@ mod embedded_tests {
         // ends the thread's next alertable wait though that has no time.
         let later = start(alerted_before)?;
         delay_ms(20);
-        let alerted_later = ZwAlertThread(later.1 as *mut c_void);
+        let alerted_later = ZwAlertThread(nk_ntabi::ob::Handle::from_u64(later.1));
         delay_ms(20);
         // SAFETY: a thread this test holds a reference to.
         let still_waiting = unsafe { wait(Some(later.0.cast()), Some(0)) };
@@ -1391,11 +1391,11 @@ mod embedded_tests {
             let opened = handle::open(body, 0);
             object::dereference(body);
             let opened = opened.map_err(|_| "no memory for a handle")?;
-            let status = ZwAlertThread(opened as *mut c_void);
+            let status = ZwAlertThread(nk_ntabi::ob::Handle::from_u64(opened));
             handle::close(opened);
             status
         };
-        let no_handle = ZwAlertThread(core::ptr::null_mut());
+        let no_handle = ZwAlertThread(nk_ntabi::ob::Handle::NULL);
 
         // Bounded: a thread an alert should have woken may never end, and
         // the checks below then say why.

@@ -105,18 +105,19 @@ unsafe fn process_list(buffer: *mut u8, buffer_orig: *mut u8, length: u32) -> (N
         return (STATUS_INSUFFICIENT_RESOURCES, 0);
     }
     for p in &procs {
-        let ptr = p.body();
+        let ptr = p.as_ptr();
+        let raw = ptr.cast::<u8>();
         // SAFETY: `p` holds a live reference to an `EPROCESS`.
         let (pid, parent_pid, session_id, is_sys) = unsafe {
-            let pid = ptr
+            let pid = raw
                 .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
                 .cast::<u64>()
                 .read();
-            let ppid = ptr
+            let ppid = raw
                 .add(nk_ntabi::process::INHERITED_FROM_UNIQUE_PROCESS_ID)
                 .cast::<u64>()
                 .read();
-            let sid = crate::ps::process::PsGetProcessSessionId(ptr.cast());
+            let sid = crate::ps::process::PsGetProcessSessionId(ptr);
             let is_sys = ptr == crate::ps::process::system();
             (pid, ppid, sid, is_sys)
         };
@@ -133,17 +134,17 @@ unsafe fn process_list(buffer: *mut u8, buffer_orig: *mut u8, length: u32) -> (N
                 .map_or(0, |i| i + 1);
             slice[start..].to_vec()
         } else {
-            let mut raw = [0u8; 16];
+            let mut name_raw = [0u8; 16];
             // SAFETY: `ptr` is a live `EPROCESS`.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    ptr.add(nk_ntabi::process::IMAGE_FILE_NAME),
-                    raw.as_mut_ptr(),
+                    raw.add(nk_ntabi::process::IMAGE_FILE_NAME),
+                    name_raw.as_mut_ptr(),
                     15,
                 );
             }
-            let end = raw.iter().position(|&b| b == 0).unwrap_or(15);
-            raw[..end].iter().map(|&b| u16::from(b)).collect()
+            let end = name_raw.iter().position(|&b| b == 0).unwrap_or(15);
+            name_raw[..end].iter().map(|&b| u16::from(b)).collect()
         };
         entries.push(ProcSnap {
             pid,
@@ -157,7 +158,7 @@ unsafe fn process_list(buffer: *mut u8, buffer_orig: *mut u8, length: u32) -> (N
     entries.sort_unstable_by_key(|e| e.pid);
 
     for t in &threads {
-        let ptr = t.body();
+        let ptr = t.as_ptr().cast::<u8>();
         // SAFETY: `t` holds a live reference to an `ETHREAD`.
         let cid = unsafe {
             ptr.add(nk_ntabi::thread::CID)
@@ -833,7 +834,7 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
                         .read_unaligned();
                     (pid, us.MaximumLength, us.Buffer)
                 };
-                let mut proc_ptr: *mut c_void = core::ptr::null_mut();
+                let mut proc_ptr: *mut crate::ps::process::Process = core::ptr::null_mut();
                 // SAFETY: `proc_ptr` is a writable stack slot.
                 let st = unsafe {
                     crate::ps::cid::PsLookupProcessByProcessId(
@@ -844,11 +845,11 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
                 if st < 0 {
                     (st, 0)
                 } else {
-                    let units: Vec<u16> = if proc_ptr.cast::<u8>() == crate::ps::process::system() {
+                    let units: Vec<u16> = if proc_ptr == crate::ps::process::system() {
                         Vec::new()
                     } else if let Some(state) =
                         // SAFETY: `proc_ptr` is referenced by `PsLookupProcessByProcessId`.
-                        unsafe { crate::ps::process::user_state(proc_ptr.cast()) }
+                        unsafe { crate::ps::process::user_state(proc_ptr) }
                     {
                         state.image_path.clone()
                     } else {
@@ -1428,7 +1429,7 @@ pub unsafe extern "C" fn NtSetSystemInformation(
             Ok(r) => r,
             Err(st) => return st,
         };
-        let mut thread_ptr: *mut c_void = core::ptr::null_mut();
+        let mut thread_ptr: *mut crate::ke::thread::Thread = core::ptr::null_mut();
         // SAFETY: local output pointer.
         let st = unsafe {
             crate::ps::cid::PsLookupThreadByThreadId(req.ClientId.UniqueThread, &raw mut thread_ptr)
@@ -1436,7 +1437,7 @@ pub unsafe extern "C" fn NtSetSystemInformation(
         if nt_success(st) && !thread_ptr.is_null() {
             // SAFETY: `thread_ptr` is a referenced `ETHREAD`.
             unsafe {
-                crate::ke::thread::KeSetPriorityThread(thread_ptr.cast(), req.Priority);
+                crate::ke::thread::KeSetPriorityThread(thread_ptr, req.Priority);
                 crate::ob::object::dereference(thread_ptr.cast());
             }
         }

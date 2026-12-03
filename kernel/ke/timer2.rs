@@ -231,7 +231,7 @@ pub fn self_test() -> Result<u32, &'static str> {
     // ticks: `timer2_deleted` must settle any in-flight expiry before `ob`
     // frees the body.
     for i in 0u32..32 {
-        let mut h: *mut c_void = core::ptr::null_mut();
+        let mut h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: stack handle pointer in kernel mode.
         let st = unsafe {
             crate::svc::zw::ZwCreateTimer2(&raw mut h, none, core::ptr::null(), 8, 0x001F_0003)

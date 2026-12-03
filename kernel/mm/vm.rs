@@ -76,12 +76,12 @@ pub enum UserFault {
 /// Target process referenced by a VM system call (`NtCurrentProcess` or an
 /// opened `Process` handle).
 pub(crate) struct TargetProcess {
-    proc: *mut u8,
-    _owned: Option<object::ObRef>,
+    proc: *mut process::Process,
+    _owned: Option<object::ObRef<process::Process>>,
 }
 
 pub(super) fn resolve_target_process(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     desired_access: u32,
     mode: i8,
 ) -> Result<TargetProcess, NTSTATUS> {
@@ -90,21 +90,20 @@ pub(super) fn resolve_target_process(
 
 impl TargetProcess {
     pub(crate) fn resolve(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         desired_access: u32,
         mode: i8,
     ) -> Result<Self, NTSTATUS> {
-        if process_handle.addr() == (-1isize) as usize {
-            let proc = process::PsGetCurrentProcess().cast::<u8>();
+        if process_handle == nk_ntabi::ob::Handle::CURRENT_PROCESS {
+            let proc = process::PsGetCurrentProcess();
             return Ok(Self { proc, _owned: None });
         }
-        let (ob, _) = handle::reference_for(
-            process_handle.addr() as u64,
-            Some(&raw const object::PROCESS_TYPE),
+        let (ob, _) = handle::reference_typed::<process::Process>(
+            process_handle,
             desired_access,
             capture::handle_mode(mode),
         )?;
-        let proc = ob.body();
+        let proc = ob.as_ptr();
         Ok(Self {
             proc,
             _owned: Some(ob),
@@ -117,7 +116,7 @@ impl TargetProcess {
     }
 
     fn is_current(&self) -> bool {
-        self.proc == process::PsGetCurrentProcess().cast::<u8>()
+        self.proc == process::PsGetCurrentProcess()
     }
 }
 
@@ -181,7 +180,7 @@ fn is_page_committed_at(vad: Vad, va: u64, raw: u64) -> bool {
             section, offset, ..
         } = vad.kind
         {
-            let sec_ptr = core::ptr::with_exposed_provenance::<u8>(section);
+            let sec_ptr = core::ptr::with_exposed_provenance::<super::section::Section>(section);
             let sec_page = (offset + (va - vad.start)) / PAGE_SIZE as u64;
             // SAFETY: `vad` holds a counted reference on `sec_ptr` under `space.lock()`.
             return unsafe { super::view::section_is_page_committed(sec_ptr, sec_page) };
@@ -220,7 +219,8 @@ fn pte_state_and_protect(vad: Vad, page: u64, raw: u64) -> (u32, u32) {
                 section, offset, ..
             } = vad.kind
             {
-                let sec_ptr = core::ptr::with_exposed_provenance::<u8>(section);
+                let sec_ptr =
+                    core::ptr::with_exposed_provenance::<super::section::Section>(section);
                 let sec_page = (offset + (page - vad.start)) / PAGE_SIZE as u64;
                 // SAFETY: `vad` holds a counted reference on `sec_ptr` under `space.lock()`.
                 if unsafe { super::view::section_is_page_committed(sec_ptr, sec_page) } {
@@ -599,7 +599,7 @@ fn allocate_vm(
             ..
         } = vad.kind
         {
-            let sec_ptr = core::ptr::with_exposed_provenance::<u8>(section);
+            let sec_ptr = core::ptr::with_exposed_provenance::<super::section::Section>(section);
             // SAFETY: `vad` holds a counted section reference while `space.lock()` is held.
             if is_image || !unsafe { super::view::is_reserve_section(sec_ptr) } {
                 return Err(STATUS_CONFLICTING_ADDRESSES);
@@ -607,13 +607,13 @@ fn allocate_vm(
             let vad_start = vad.start;
             let vad_end = vad.end;
             // SAFETY: `vad` holds a live section reference while `space.lock()` is held.
-            let sec_ref = unsafe { crate::ob::object::ObRef::new(sec_ptr.cast_mut()) };
+            let sec_ref = unsafe { crate::ob::object::ObRef::new_typed(sec_ptr.cast_mut()) };
             drop(inner);
             let mut commit_va = start;
             while commit_va < end {
                 let sec_page = (offset + (commit_va - vad_start)) / PAGE_SIZE as u64;
                 // SAFETY: `sec_ref` keeps the section alive outside `space.lock()`.
-                match unsafe { super::view::section_commit_page(sec_ref.body(), sec_page) } {
+                match unsafe { super::view::section_commit_page(sec_ref.as_ptr(), sec_page) } {
                     Ok(()) | Err(STATUS_NOT_SUPPORTED) => {}
                     Err(st) => {
                         drop(sec_ref);
@@ -824,7 +824,7 @@ fn allocate_vm(
 /// # Safety
 /// `base_address` and `region_size` must be valid pointers per `PreviousMode`.
 pub unsafe extern "C" fn NtAllocateVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut *mut c_void,
     zero_bits: usize,
     region_size: *mut usize,
@@ -892,7 +892,7 @@ pub unsafe extern "C" fn NtAllocateVirtualMemory(
 /// # Safety
 /// Pointer parameters must satisfy the NT service contract for `PreviousMode`.
 pub unsafe extern "C" fn NtAllocateVirtualMemoryEx(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut *mut c_void,
     region_size: *mut usize,
     allocation_type: u32,
@@ -1114,7 +1114,7 @@ fn decommit_private_range(
 /// # Safety
 /// `base_address` and `region_size` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtFreeVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut *mut c_void,
     region_size: *mut usize,
     free_type: u32,
@@ -1311,7 +1311,7 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtProtectVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut *mut c_void,
     region_size: *mut usize,
     new_protect: u32,
@@ -1441,7 +1441,7 @@ pub unsafe extern "C" fn NtProtectVirtualMemory(
 /// # Safety
 /// Output buffer and `return_length` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQueryVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *const c_void,
     memory_information_class: u32,
     memory_information: *mut c_void,
@@ -1803,7 +1803,7 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetInformationVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     vm_information_class: u32,
     number_of_entries: usize,
     virtual_addresses: *const MEMORY_RANGE_ENTRY,
@@ -1834,7 +1834,7 @@ pub unsafe extern "C" fn NtSetInformationVirtualMemory(
 /// # Safety
 /// `base_address` and `region_size` must satisfy `PreviousMode`.
 unsafe fn lock_or_unlock_range(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut *mut c_void,
     region_size: *mut usize,
     map_type: u32,
@@ -2060,7 +2060,7 @@ unsafe fn lock_or_unlock_range(
 /// # Safety
 /// `base_address` and `region_size` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtLockVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut *mut c_void,
     region_size: *mut usize,
     map_type: u32,
@@ -2075,7 +2075,7 @@ pub unsafe extern "C" fn NtLockVirtualMemory(
 /// # Safety
 /// `base_address` and `region_size` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtUnlockVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut *mut c_void,
     region_size: *mut usize,
     map_type: u32,
@@ -2114,7 +2114,7 @@ fn arm_write_watch_pte(space: &AddressSpace, va: u64, pte: u64) -> (bool, bool) 
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtGetWriteWatch(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     flags: u32,
     base_address: *mut c_void,
     region_size: usize,
@@ -2235,7 +2235,7 @@ pub unsafe extern "C" fn NtGetWriteWatch(
 /// [`NtResetWriteWatch`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-resetwritewatch):
 /// reset the write-tracking state for pages in `[base_address, base_address + region_size)`.
 pub extern "C" fn NtResetWriteWatch(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut c_void,
     region_size: usize,
 ) -> NTSTATUS {
@@ -2302,7 +2302,7 @@ pub extern "C" fn NtResetWriteWatch(
 /// # Safety
 /// `partition_handle` and `object_attributes` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenPartition(
-    partition_handle: *mut *mut c_void,
+    partition_handle: *mut nk_ntabi::ob::Handle,
     desired_access: u32,
     object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -2347,7 +2347,9 @@ pub unsafe extern "C" fn NtOpenPartition(
     match opened {
         Ok(h) => {
             // SAFETY: per the contract.
-            match unsafe { capture::write(partition_handle, h as *mut c_void, mode) } {
+            match unsafe {
+                capture::write(partition_handle, nk_ntabi::ob::Handle::from_u64(h), mode)
+            } {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => {
                     let _ = crate::ob::handle::close_for(h, capture::handle_mode(mode));
@@ -2364,7 +2366,7 @@ pub unsafe extern "C" fn NtOpenPartition(
 /// # Safety
 /// `buffer` and `bytes_read` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtReadVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *const c_void,
     buffer: *mut c_void,
     number_of_bytes_to_read: usize,
@@ -2432,7 +2434,7 @@ pub unsafe extern "C" fn NtReadVirtualMemory(
 /// # Safety
 /// `buffer` and `bytes_written` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtWriteVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut c_void,
     buffer: *const c_void,
     number_of_bytes_to_write: usize,
@@ -2504,9 +2506,9 @@ pub unsafe extern "C" fn NtWriteVirtualMemory(
 /// is a valid writable kernel pointer (or null).
 #[allow(non_snake_case, clippy::too_many_arguments)]
 pub unsafe extern "C" fn MmCopyVirtualMemory(
-    from_process: *mut c_void,
+    from_process: *mut process::Process,
     from_address: *const c_void,
-    to_process: *mut c_void,
+    to_process: *mut process::Process,
     to_address: *mut c_void,
     buffer_size: usize,
     previous_mode: i8,
@@ -2522,9 +2524,9 @@ pub unsafe extern "C" fn MmCopyVirtualMemory(
     if buffer_size == 0 {
         return STATUS_SUCCESS;
     }
-    let cur_proc = process::PsGetCurrentProcess().cast::<u8>();
-    let src_proc = from_process.cast::<u8>();
-    let dst_proc = to_process.cast::<u8>();
+    let cur_proc = process::PsGetCurrentProcess();
+    let src_proc = from_process;
+    let dst_proc = to_process;
     let src_va = from_address.addr() as u64;
     let dst_va = to_address.addr() as u64;
 
@@ -2683,7 +2685,7 @@ fn fault_and_pin(
 /// demand-zero / CoW / mapped pages if needed) and return its physical page
 /// address. Balanced by `pfn::unpin_frame` in `MmUnlockPages`.
 pub fn probe_and_lock_user_page(va: u64, write: bool) -> Result<u64, NTSTATUS> {
-    let proc = process::PsGetCurrentProcess().cast::<u8>();
+    let proc = process::PsGetCurrentProcess();
     // SAFETY: current process is always live.
     let Some(space) = (unsafe { process::address_space(proc) }) else {
         return Err(STATUS_ACCESS_VIOLATION);
@@ -3165,12 +3167,13 @@ fn resolve_in_space(
             else {
                 return UserFault::AccessViolation;
             };
-            let section_body = core::ptr::with_exposed_provenance_mut::<u8>(sec_addr);
+            let section_body =
+                core::ptr::with_exposed_provenance_mut::<super::section::Section>(sec_addr);
             // Take a section reference WHILE still holding `space.lock()` so a
             // concurrent `NtUnmapViewOfSection` cannot free `section_body` in
             // the gap before `fault_mapped_page` runs.
             // SAFETY: `vad` in `inner.vads` owns a live reference to `section_body`.
-            let section_ref = unsafe { crate::ob::object::ObRef::new(section_body) };
+            let section_ref = unsafe { crate::ob::object::ObRef::new_typed(section_body) };
             // Drop `space.lock()` before resolving a mapped section page so
             // data-file paging I/O can block freely without holding the VAD lock.
             drop(inner);
@@ -3181,7 +3184,7 @@ fn resolve_in_space(
 
 /// True if `va` falls inside a VAD of the current process's [`AddressSpace`].
 pub fn has_vad_at(va: u64) -> bool {
-    let proc = process::PsGetCurrentProcess().cast::<u8>();
+    let proc = process::PsGetCurrentProcess();
     if proc.is_null() {
         return false;
     }
@@ -3194,7 +3197,7 @@ pub fn has_vad_at(va: u64) -> bool {
 
 /// Entry point from `mm::fault::page_fault` for any low-half virtual address.
 pub fn handle_fault(va: u64, access: Access, _user_mode: bool) -> UserFault {
-    let proc = process::PsGetCurrentProcess().cast::<u8>();
+    let proc = process::PsGetCurrentProcess();
     if proc.is_null() {
         return UserFault::NotUser;
     }
@@ -3254,7 +3257,7 @@ pub unsafe extern "C" fn NtCreatePagingFile(
 /// [`MmUnsecureVirtualMemory`].
 struct SecureHandle {
     /// Referenced `EPROCESS` owning the secured address space (null for System sentinel).
-    process: *mut u8,
+    process: *mut process::Process,
     id: u64,
 }
 
@@ -3278,7 +3281,7 @@ pub extern "C" fn MmSecureVirtualMemory(
     else {
         return core::ptr::null_mut();
     };
-    let proc = process::PsGetCurrentProcess().cast::<u8>();
+    let proc = process::PsGetCurrentProcess();
     if proc.is_null() {
         return core::ptr::null_mut();
     }
@@ -3324,7 +3327,7 @@ pub extern "C" fn MmSecureVirtualMemory(
         return core::ptr::null_mut();
     };
     // SAFETY: keep `proc` alive until `MmUnsecureVirtualMemory`.
-    unsafe { crate::ob::object::reference(proc) };
+    unsafe { crate::ob::object::reference(proc.cast()) };
     alloc::boxed::Box::into_raw(h).cast()
 }
 
@@ -3347,7 +3350,7 @@ pub unsafe extern "C" fn MmUnsecureVirtualMemory(secure_handle: *mut c_void) {
             space.lock().remove_secure(h.id);
         }
         // SAFETY: balanced against `object::reference` in `MmSecureVirtualMemory`.
-        unsafe { crate::ob::object::dereference(h.process) };
+        unsafe { crate::ob::object::dereference(h.process.cast()) };
     }
 }
 
@@ -3372,7 +3375,7 @@ pub extern "C" fn MmRotatePhysicalView(
 /// # Safety
 /// `proc_body` must point to a live referenced `PROCESS_TYPE` body.
 pub(crate) unsafe fn commit_process_range(
-    proc_body: *mut u8,
+    proc_body: *mut process::Process,
     base_va: u64,
     size: u64,
 ) -> Result<(), NTSTATUS> {
@@ -3404,7 +3407,7 @@ pub(crate) unsafe fn commit_process_range(
 /// # Safety
 /// `proc_body` must point to a live referenced `PROCESS_TYPE` body.
 pub(crate) unsafe fn read_process_bytes(
-    proc_body: *mut u8,
+    proc_body: *mut process::Process,
     src_va: u64,
     dst: &mut [u8],
 ) -> Result<(), NTSTATUS> {
@@ -3418,7 +3421,7 @@ pub(crate) unsafe fn read_process_bytes(
     {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    let is_cur = proc_body == process::PsGetCurrentProcess().cast::<u8>();
+    let is_cur = proc_body == process::PsGetCurrentProcess();
     // SAFETY: `proc_body` is a live `EPROCESS`.
     let space = unsafe { process::address_space(proc_body) }.ok_or(STATUS_INVALID_HANDLE)?;
     let mut cur = src_va;
@@ -3444,7 +3447,7 @@ pub(crate) unsafe fn read_process_bytes(
 /// # Safety
 /// `proc_body` must point to a live referenced `PROCESS_TYPE` body.
 pub(crate) unsafe fn write_process_bytes(
-    proc_body: *mut u8,
+    proc_body: *mut process::Process,
     dst_va: u64,
     src: &[u8],
 ) -> Result<(), NTSTATUS> {
@@ -3458,7 +3461,7 @@ pub(crate) unsafe fn write_process_bytes(
     {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    let is_cur = proc_body == process::PsGetCurrentProcess().cast::<u8>();
+    let is_cur = proc_body == process::PsGetCurrentProcess();
     // SAFETY: `proc_body` is a live `EPROCESS`.
     let space = unsafe { process::address_space(proc_body) }.ok_or(STATUS_INVALID_HANDLE)?;
     let mut cur = dst_va;
@@ -3486,7 +3489,7 @@ pub(crate) unsafe fn write_process_bytes(
 /// # Safety
 /// `proc_body` must point to a live referenced `PROCESS_TYPE` body.
 pub(crate) unsafe fn atomic_push_slist_u64(
-    proc_body: *mut u8,
+    proc_body: *mut process::Process,
     head_va: u64,
     entry_va: u64,
 ) -> Result<u64, NTSTATUS> {
@@ -3501,7 +3504,7 @@ pub(crate) unsafe fn atomic_push_slist_u64(
     {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    let is_cur = proc_body == process::PsGetCurrentProcess().cast::<u8>();
+    let is_cur = proc_body == process::PsGetCurrentProcess();
     // SAFETY: `proc_body` is a live `EPROCESS`.
     let space = unsafe { process::address_space(proc_body) }.ok_or(STATUS_INVALID_HANDLE)?;
     let head_pa =
@@ -3537,12 +3540,15 @@ pub(crate) unsafe fn atomic_push_slist_u64(
 ///
 /// # Safety
 /// `proc_body` must point to a live referenced `PROCESS_TYPE` body.
-pub(crate) unsafe fn atomic_inc_u32(proc_body: *mut u8, va: u64) -> Result<u32, NTSTATUS> {
+pub(crate) unsafe fn atomic_inc_u32(
+    proc_body: *mut process::Process,
+    va: u64,
+) -> Result<u32, NTSTATUS> {
     use core::sync::atomic::{AtomicU32, Ordering};
     if (va & 3) != 0 || va < MIN_USER_VA || va.checked_add(4).is_none_or(|e| e > USER_PROBE_VA) {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    let is_cur = proc_body == process::PsGetCurrentProcess().cast::<u8>();
+    let is_cur = proc_body == process::PsGetCurrentProcess();
     // SAFETY: `proc_body` is a live `EPROCESS`.
     let space = unsafe { process::address_space(proc_body) }.ok_or(STATUS_INVALID_HANDLE)?;
     let pa = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
@@ -3558,7 +3564,7 @@ pub(crate) unsafe fn atomic_inc_u32(proc_body: *mut u8, va: u64) -> Result<u32, 
 /// # Safety
 /// `proc_body` must point to a live referenced `PROCESS_TYPE` body.
 pub(crate) unsafe fn atomic_or_u32(
-    proc_body: *mut u8,
+    proc_body: *mut process::Process,
     va: u64,
     mask: u32,
 ) -> Result<u32, NTSTATUS> {
@@ -3566,7 +3572,7 @@ pub(crate) unsafe fn atomic_or_u32(
     if (va & 3) != 0 || va < MIN_USER_VA || va.checked_add(4).is_none_or(|e| e > USER_PROBE_VA) {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    let is_cur = proc_body == process::PsGetCurrentProcess().cast::<u8>();
+    let is_cur = proc_body == process::PsGetCurrentProcess();
     // SAFETY: `proc_body` is a live `EPROCESS`.
     let space = unsafe { process::address_space(proc_body) }.ok_or(STATUS_INVALID_HANDLE)?;
     let pa = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
@@ -3582,7 +3588,7 @@ pub(crate) unsafe fn atomic_or_u32(
 /// # Safety
 /// `proc_body` must point to a live referenced `PROCESS_TYPE` body.
 pub(crate) unsafe fn atomic_and_u32(
-    proc_body: *mut u8,
+    proc_body: *mut process::Process,
     va: u64,
     mask: u32,
 ) -> Result<u32, NTSTATUS> {
@@ -3590,7 +3596,7 @@ pub(crate) unsafe fn atomic_and_u32(
     if (va & 3) != 0 || va < MIN_USER_VA || va.checked_add(4).is_none_or(|e| e > USER_PROBE_VA) {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    let is_cur = proc_body == process::PsGetCurrentProcess().cast::<u8>();
+    let is_cur = proc_body == process::PsGetCurrentProcess();
     // SAFETY: `proc_body` is a live `EPROCESS`.
     let space = unsafe { process::address_space(proc_body) }.ok_or(STATUS_INVALID_HANDLE)?;
     let pa = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
@@ -3604,7 +3610,7 @@ pub(crate) unsafe fn atomic_and_u32(
 /// `NtFlushInstructionCache`: synchronize instruction and data caches for
 /// `[base_address, base_address + length)` in `process_handle` (`ARCH-C4`).
 pub extern "C" fn NtFlushInstructionCache(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *const c_void,
     length: usize,
 ) -> NTSTATUS {
@@ -3656,8 +3662,8 @@ pub extern "C" fn NtFlushInstructionCache(
 /// # Safety
 /// `partition_information` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtManagePartition(
-    target_handle: *mut c_void,
-    source_handle: *mut c_void,
+    target_handle: nk_ntabi::ob::Handle,
+    source_handle: nk_ntabi::ob::Handle,
     partition_information_class: u32,
     partition_information: *mut c_void,
     partition_information_length: u32,
@@ -3667,8 +3673,8 @@ pub unsafe extern "C" fn NtManagePartition(
     const MEMORY_PARTITION_MODIFY_ACCESS: u32 = 0x0002;
     // Windows memory-partition pseudo-handles: `-1` (current partition) and
     // `-2` (system partition).
-    let is_partition_pseudo = |h: *mut c_void| {
-        let raw = h.addr();
+    let is_partition_pseudo = |h: nk_ntabi::ob::Handle| {
+        let raw = h.as_usize();
         raw == usize::MAX || raw == usize::MAX - 1
     };
     let mode = capture::mode();
@@ -3688,9 +3694,8 @@ pub unsafe extern "C" fn NtManagePartition(
         } else {
             0
         };
-        if let Err(st) = crate::ob::handle::reference_for(
-            target_handle as u64,
-            Some(&raw const crate::ob::object::PARTITION_TYPE),
+        if let Err(st) = crate::ob::handle::reference_typed::<crate::ob::object::PartitionBody>(
+            target_handle,
             access,
             hmode,
         ) {
@@ -3703,9 +3708,8 @@ pub unsafe extern "C" fn NtManagePartition(
         } else {
             0
         };
-        if let Err(st) = crate::ob::handle::reference_for(
-            source_handle as u64,
-            Some(&raw const crate::ob::object::PARTITION_TYPE),
+        if let Err(st) = crate::ob::handle::reference_typed::<crate::ob::object::PartitionBody>(
+            source_handle,
             access,
             hmode,
         ) {

@@ -17,7 +17,7 @@ use crate::ke::wait;
 use core::ffi::c_void;
 #[cfg(feature = "selftest")]
 use nk_ntabi::io::KERNEL_MODE;
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
 use nk_ob::handles::Attributes;
 
@@ -48,7 +48,7 @@ use nk_ntabi::ob::{
 /// `event_handle` points to room for a handle; `object_attributes` is
 /// null or points to an `OBJECT_ATTRIBUTES`.
 pub unsafe extern "C" fn NtCreateEvent(
-    event_handle: *mut *mut c_void,
+    event_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     event_type: u32,
@@ -173,7 +173,7 @@ pub unsafe extern "C" fn NtCreateEvent(
         match opened {
             Ok(opened) => {
                 if let Err(status) =
-                    crate::svc::capture::write(event_handle, opened as *mut c_void, mode)
+                    crate::svc::capture::write(event_handle, Handle::from_u64(opened), mode)
                 {
                     let _ = handle::close_for(opened, crate::svc::capture::handle_mode(mode));
                     return status;
@@ -202,7 +202,7 @@ pub unsafe extern "C" fn NtCreateEvent(
 /// `event_handle` points to room for a handle; `object_attributes`
 /// points to an `OBJECT_ATTRIBUTES` whose name is a counted string.
 pub unsafe extern "C" fn NtOpenEvent(
-    event_handle: *mut *mut c_void,
+    event_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -266,7 +266,7 @@ pub unsafe extern "C" fn NtOpenEvent(
         match opened {
             Ok(opened) => {
                 if let Err(status) =
-                    crate::svc::capture::write(event_handle, opened as *mut c_void, mode)
+                    crate::svc::capture::write(event_handle, Handle::from_u64(opened), mode)
                 {
                     let _ = handle::close_for(opened, crate::svc::capture::handle_mode(mode));
                     return status;
@@ -320,7 +320,7 @@ pub(super) unsafe fn waitable_dispatcher(body: *mut u8, ty: &ObjectType) -> Opti
 /// # Safety
 /// `timeout` is null or points to a due time.
 pub unsafe extern "C" fn NtWaitForSingleObject(
-    handle: *mut c_void,
+    handle: Handle,
     alertable: u8,
     timeout: *const i64,
 ) -> NTSTATUS {
@@ -335,7 +335,7 @@ pub unsafe extern "C" fn NtWaitForSingleObject(
         }
     };
     let held = match handle::reference_for(
-        handle as u64,
+        handle.as_u64(),
         None,
         SYNCHRONIZE,
         crate::svc::capture::handle_mode(mode),
@@ -361,14 +361,10 @@ const EVENT_MODIFY_STATE: u32 = 0x2;
 ///
 /// # Safety
 /// `previous_state` is null or satisfies `PreviousMode`.
-pub unsafe extern "C" fn NtSetEvent(
-    event_handle: *mut c_void,
-    previous_state: *mut i32,
-) -> NTSTATUS {
+pub unsafe extern "C" fn NtSetEvent(event_handle: Handle, previous_state: *mut i32) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
-    let (held, _) = match handle::reference_for(
-        event_handle as u64,
-        Some(&raw const object::EVENT_TYPE),
+    let (held, _) = match handle::reference_typed::<nk_ntabi::ke::KEVENT>(
+        event_handle,
         EVENT_MODIFY_STATE,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -376,7 +372,7 @@ pub unsafe extern "C" fn NtSetEvent(
         Err(st) => return st,
     };
     // SAFETY: `held` keeps the `KEVENT` alive.
-    let prev = unsafe { wait::KeSetEvent(held.body().cast(), 0, 0) };
+    let prev = unsafe { wait::KeSetEvent(held.as_ptr(), 0, 0) };
     if !previous_state.is_null() {
         // SAFETY: per the contract.
         if let Err(st) = unsafe { crate::svc::capture::write(previous_state, prev, mode) } {
@@ -390,14 +386,10 @@ pub unsafe extern "C" fn NtSetEvent(
 ///
 /// # Safety
 /// `previous_state` is null or satisfies `PreviousMode`.
-pub unsafe extern "C" fn NtResetEvent(
-    event_handle: *mut c_void,
-    previous_state: *mut i32,
-) -> NTSTATUS {
+pub unsafe extern "C" fn NtResetEvent(event_handle: Handle, previous_state: *mut i32) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
-    let (held, _) = match handle::reference_for(
-        event_handle as u64,
-        Some(&raw const object::EVENT_TYPE),
+    let (held, _) = match handle::reference_typed::<nk_ntabi::ke::KEVENT>(
+        event_handle,
         EVENT_MODIFY_STATE,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -405,7 +397,7 @@ pub unsafe extern "C" fn NtResetEvent(
         Err(st) => return st,
     };
     // SAFETY: `held` keeps the `KEVENT` alive.
-    let prev = unsafe { wait::KeResetEvent(held.body().cast()) };
+    let prev = unsafe { wait::KeResetEvent(held.as_ptr()) };
     if !previous_state.is_null() {
         // SAFETY: per the contract.
         if let Err(st) = unsafe { crate::svc::capture::write(previous_state, prev, mode) } {
@@ -416,17 +408,16 @@ pub unsafe extern "C" fn NtResetEvent(
 }
 
 /// `NtSetEventBoostPriority`: set event with priority boost (NK does not apply boosts).
-pub extern "C" fn NtSetEventBoostPriority(event_handle: *mut c_void) -> NTSTATUS {
+pub extern "C" fn NtSetEventBoostPriority(event_handle: Handle) -> NTSTATUS {
     // SAFETY: `previous_state` is null.
     unsafe { NtSetEvent(event_handle, core::ptr::null_mut()) }
 }
 
 /// `NtClearEvent`: reset an event without returning its previous state.
-pub extern "C" fn NtClearEvent(event_handle: *mut c_void) -> NTSTATUS {
+pub extern "C" fn NtClearEvent(event_handle: Handle) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
-    let (held, _) = match handle::reference_for(
-        event_handle as u64,
-        Some(&raw const object::EVENT_TYPE),
+    let (held, _) = match handle::reference_typed::<nk_ntabi::ke::KEVENT>(
+        event_handle,
         EVENT_MODIFY_STATE,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -434,7 +425,7 @@ pub extern "C" fn NtClearEvent(event_handle: *mut c_void) -> NTSTATUS {
         Err(st) => return st,
     };
     // SAFETY: `held` keeps the `KEVENT` alive.
-    unsafe { wait::KeClearEvent(held.body().cast()) };
+    unsafe { wait::KeClearEvent(held.as_ptr()) };
     STATUS_SUCCESS
 }
 
@@ -444,7 +435,7 @@ pub extern "C" fn NtClearEvent(event_handle: *mut c_void) -> NTSTATUS {
 /// `handles` and `timeout` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtWaitForMultipleObjects(
     count: u32,
-    handles: *const *mut c_void,
+    handles: *const Handle,
     wait_type: u32,
     alertable: u8,
     timeout: *const i64,
@@ -464,13 +455,13 @@ pub unsafe extern "C" fn NtWaitForMultipleObjects(
             Err(st) => return st,
         }
     };
-    let mut raw_handles = [core::ptr::null_mut::<c_void>(); MAX_WAIT];
+    let mut raw_handles = [Handle::NULL; MAX_WAIT];
     // SAFETY: per the contract; `copy_from_caller` probes user pointers.
     let cp = unsafe {
         crate::svc::capture::copy_from_caller(
             core::slice::from_raw_parts_mut(
                 raw_handles.as_mut_ptr().cast::<u8>(),
-                n * size_of::<*mut c_void>(),
+                n * size_of::<Handle>(),
             ),
             handles.cast::<u8>(),
             mode,
@@ -487,7 +478,7 @@ pub unsafe extern "C" fn NtWaitForMultipleObjects(
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     for &h in &raw_handles[..n] {
-        let (held, _) = match handle::reference_for(h as u64, None, SYNCHRONIZE, hmode) {
+        let (held, _) = match handle::reference_for(h.as_u64(), None, SYNCHRONIZE, hmode) {
             Ok(found) => found,
             Err(st) => return st,
         };
@@ -531,7 +522,7 @@ pub unsafe extern "C" fn NtWaitForMultipleObjects(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreateMutant(
-    mutant_handle: *mut *mut c_void,
+    mutant_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     initial_owner: u8,
@@ -598,7 +589,7 @@ pub unsafe extern "C" fn NtCreateMutant(
                         Ok(h) => {
                             // SAFETY: per the contract.
                             if let Err(st) = unsafe {
-                                crate::svc::capture::write(mutant_handle, h as *mut c_void, mode)
+                                crate::svc::capture::write(mutant_handle, Handle::from_u64(h), mode)
                             } {
                                 let _ =
                                     handle::close_for(h, crate::svc::capture::handle_mode(mode));
@@ -727,7 +718,9 @@ pub unsafe extern "C" fn NtCreateMutant(
         object::dereference(final_body);
         match opened {
             Ok(h) => {
-                if let Err(st) = crate::svc::capture::write(mutant_handle, h as *mut c_void, mode) {
+                if let Err(st) =
+                    crate::svc::capture::write(mutant_handle, Handle::from_u64(h), mode)
+                {
                     let _ = handle::close_for(h, crate::svc::capture::handle_mode(mode));
                     return st;
                 }
@@ -747,7 +740,7 @@ pub unsafe extern "C" fn NtCreateMutant(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenMutant(
-    mutant_handle: *mut *mut c_void,
+    mutant_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -805,7 +798,8 @@ pub unsafe extern "C" fn NtOpenMutant(
         Err(st) => return st,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write(mutant_handle, h as *mut c_void, mode) } {
+    if let Err(st) = unsafe { crate::svc::capture::write(mutant_handle, Handle::from_u64(h), mode) }
+    {
         let _ = handle::close_for(h, crate::svc::capture::handle_mode(mode));
         return st;
     }
@@ -817,13 +811,12 @@ pub unsafe extern "C" fn NtOpenMutant(
 /// # Safety
 /// `previous_count` is null or satisfies `PreviousMode`.
 pub unsafe extern "C" fn NtReleaseMutant(
-    mutant_handle: *mut c_void,
+    mutant_handle: Handle,
     previous_count: *mut i32,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
-    let (held, _) = match handle::reference_for(
-        mutant_handle as u64,
-        Some(&raw const object::MUTANT_TYPE),
+    let (held, _) = match handle::reference_typed::<nk_ntabi::ke::KMUTANT>(
+        mutant_handle,
         0,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -831,7 +824,7 @@ pub unsafe extern "C" fn NtReleaseMutant(
         Err(st) => return st,
     };
     // SAFETY: `held` is a live `KMUTANT`.
-    let prev = match unsafe { crate::ke::mutex::try_release_mutant(held.body().cast()) } {
+    let prev = match unsafe { crate::ke::mutex::try_release_mutant(held.as_ptr()) } {
         Ok(p) => p,
         Err(st) => return st,
     };
@@ -849,7 +842,7 @@ pub unsafe extern "C" fn NtReleaseMutant(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreateSemaphore(
-    semaphore_handle: *mut *mut c_void,
+    semaphore_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     initial_count: i32,
@@ -925,7 +918,11 @@ pub unsafe extern "C" fn NtCreateSemaphore(
                         Ok(h) => {
                             // SAFETY: per the contract.
                             if let Err(st) = unsafe {
-                                crate::svc::capture::write(semaphore_handle, h as *mut c_void, mode)
+                                crate::svc::capture::write(
+                                    semaphore_handle,
+                                    Handle::from_u64(h),
+                                    mode,
+                                )
                             } {
                                 let _ =
                                     handle::close_for(h, crate::svc::capture::handle_mode(mode));
@@ -1045,7 +1042,7 @@ pub unsafe extern "C" fn NtCreateSemaphore(
         match opened {
             Ok(h) => {
                 if let Err(st) =
-                    crate::svc::capture::write(semaphore_handle, h as *mut c_void, mode)
+                    crate::svc::capture::write(semaphore_handle, Handle::from_u64(h), mode)
                 {
                     let _ = handle::close_for(h, crate::svc::capture::handle_mode(mode));
                     return st;
@@ -1066,7 +1063,7 @@ pub unsafe extern "C" fn NtCreateSemaphore(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenSemaphore(
-    semaphore_handle: *mut *mut c_void,
+    semaphore_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -1124,8 +1121,8 @@ pub unsafe extern "C" fn NtOpenSemaphore(
         Err(st) => return st,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write(semaphore_handle, h as *mut c_void, mode) }
-    {
+    let wr = unsafe { crate::svc::capture::write(semaphore_handle, Handle::from_u64(h), mode) };
+    if let Err(st) = wr {
         let _ = handle::close_for(h, crate::svc::capture::handle_mode(mode));
         return st;
     }
@@ -1137,15 +1134,14 @@ pub unsafe extern "C" fn NtOpenSemaphore(
 /// # Safety
 /// `previous_count` is null or satisfies `PreviousMode`.
 pub unsafe extern "C" fn NtReleaseSemaphore(
-    semaphore_handle: *mut c_void,
+    semaphore_handle: Handle,
     release_count: i32,
     previous_count: *mut i32,
 ) -> NTSTATUS {
     const SEMAPHORE_MODIFY_STATE: u32 = 0x0002;
     let mode = crate::svc::capture::mode();
-    let (held, _) = match handle::reference_for(
-        semaphore_handle as u64,
-        Some(&raw const object::SEMAPHORE_TYPE),
+    let (held, _) = match handle::reference_typed::<nk_ntabi::ke::KSEMAPHORE>(
+        semaphore_handle,
         SEMAPHORE_MODIFY_STATE,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -1153,7 +1149,7 @@ pub unsafe extern "C" fn NtReleaseSemaphore(
         Err(st) => return st,
     };
     // SAFETY: `held` is a live `KSEMAPHORE`.
-    let prev = match unsafe { wait::try_release_semaphore(held.body().cast(), release_count) } {
+    let prev = match unsafe { wait::try_release_semaphore(held.as_ptr(), release_count) } {
         Ok(p) => p,
         Err(st) => return st,
     };
@@ -1171,14 +1167,10 @@ pub unsafe extern "C" fn NtReleaseSemaphore(
 ///
 /// # Safety
 /// `previous_state` is null or satisfies `PreviousMode`.
-pub unsafe extern "C" fn NtPulseEvent(
-    event_handle: *mut c_void,
-    previous_state: *mut i32,
-) -> NTSTATUS {
+pub unsafe extern "C" fn NtPulseEvent(event_handle: Handle, previous_state: *mut i32) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
-    let (held, _) = match handle::reference_for(
-        event_handle as u64,
-        Some(&raw const object::EVENT_TYPE),
+    let (held, _) = match handle::reference_typed::<nk_ntabi::ke::KEVENT>(
+        event_handle,
         EVENT_MODIFY_STATE,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -1187,8 +1179,8 @@ pub unsafe extern "C" fn NtPulseEvent(
     };
     // SAFETY: `held` is a live `KEVENT`.
     let prev = unsafe {
-        let p = crate::ke::wait::KeSetEvent(held.body().cast(), 0, 0);
-        crate::ke::wait::KeResetEvent(held.body().cast());
+        let p = crate::ke::wait::KeSetEvent(held.as_ptr(), 0, 0);
+        crate::ke::wait::KeResetEvent(held.as_ptr());
         p
     };
     if !previous_state.is_null() {
@@ -1206,15 +1198,15 @@ pub unsafe extern "C" fn NtPulseEvent(
 /// # Safety
 /// `timeout` is null or satisfies `PreviousMode`.
 pub unsafe extern "C" fn NtSignalAndWaitForSingleObject(
-    signal_handle: *mut c_void,
-    wait_handle: *mut c_void,
+    signal_handle: Handle,
+    wait_handle: Handle,
     alertable: u8,
     timeout: *const i64,
 ) -> NTSTATUS {
     const SEMAPHORE_MODIFY_STATE: u32 = 0x0002;
     let mode = crate::svc::capture::mode();
     let (sig, info) = match handle::reference_for(
-        signal_handle as u64,
+        signal_handle.as_u64(),
         None,
         0,
         crate::svc::capture::handle_mode(mode),
@@ -1258,7 +1250,7 @@ pub unsafe extern "C" fn NtSignalAndWaitForSingleObject(
 /// # Safety
 /// Output pointers must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQueryMutant(
-    mutant_handle: *mut c_void,
+    mutant_handle: Handle,
     info_class: u32,
     info: *mut c_void,
     info_len: u32,
@@ -1285,9 +1277,8 @@ pub unsafe extern "C" fn NtQueryMutant(
         }
         return STATUS_INFO_LENGTH_MISMATCH;
     }
-    let (held, _) = match handle::reference_for(
-        mutant_handle as u64,
-        Some(&raw const object::MUTANT_TYPE),
+    let (held, _) = match handle::reference_typed::<nk_ntabi::ke::KMUTANT>(
+        mutant_handle,
         MUTANT_QUERY_STATE,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -1296,7 +1287,7 @@ pub unsafe extern "C" fn NtQueryMutant(
     };
     // SAFETY: `held` is a live `KMUTANT`.
     let (count, owned, abandoned) = unsafe {
-        let m = held.body().cast::<nk_ntabi::ke::KMUTANT>();
+        let m = held.as_ptr();
         let count = (*m).Header.SignalState;
         let owner = (*m).OwnerThread;
         let cur = crate::ke::thread::current().cast::<c_void>();
@@ -1333,7 +1324,7 @@ pub unsafe extern "C" fn NtQueryMutant(
 /// # Safety
 /// Output buffer and `return_length` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQueryEvent(
-    event_handle: *mut c_void,
+    event_handle: Handle,
     event_information_class: u32,
     event_information: *mut u8,
     event_information_length: u32,
@@ -1344,9 +1335,8 @@ pub unsafe extern "C" fn NtQueryEvent(
     if event_information_class != 0 {
         return STATUS_INVALID_INFO_CLASS;
     }
-    let (held, _) = match handle::reference_for(
-        event_handle as u64,
-        Some(&raw const object::EVENT_TYPE),
+    let (held, _) = match handle::reference_typed::<nk_ntabi::ke::KEVENT>(
+        event_handle,
         EVENT_QUERY_STATE,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -1362,7 +1352,7 @@ pub unsafe extern "C" fn NtQueryEvent(
     }
     // SAFETY: `held` is a live `KEVENT` whose first field is `DISPATCHER_HEADER`.
     let (ev_type, ev_state) = unsafe {
-        let hdr = held.body().cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
+        let hdr = held.as_ptr().cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
         let ty = u32::from((*hdr).Type != 0);
         let st = crate::ke::object::signal(hdr).load(core::sync::atomic::Ordering::Acquire);
         (ty, st)
@@ -1389,8 +1379,8 @@ pub use crate::svc::zw::{ZwCreateEvent, ZwOpenEvent, ZwWaitForSingleObject};
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn IoCreateNotificationEvent(
     event_name: *const nk_ntabi::io::UNICODE_STRING,
-    event_handle: *mut *mut c_void,
-) -> *mut c_void {
+    event_handle: *mut Handle,
+) -> *mut nk_ntabi::ke::KEVENT {
     if event_handle.is_null() {
         return core::ptr::null_mut();
     }
@@ -1402,7 +1392,7 @@ pub unsafe extern "C" fn IoCreateNotificationEvent(
         SecurityDescriptor: core::ptr::null_mut(),
         SecurityQualityOfService: core::ptr::null_mut(),
     };
-    let mut h: *mut c_void = core::ptr::null_mut();
+    let mut h = Handle::NULL;
     // SAFETY: valid kernel pointers.
     let st = unsafe {
         ZwCreateEvent(
@@ -1416,21 +1406,18 @@ pub unsafe extern "C" fn IoCreateNotificationEvent(
     if !nt_success(st) {
         return core::ptr::null_mut();
     }
-    let Ok((obj_ref, _)) = handle::reference_for(
-        h.addr() as u64,
-        Some(&raw const object::EVENT_TYPE),
-        0,
-        nk_ob::handles::Mode::Kernel,
-    ) else {
-        let _ = handle::close_for(h.addr() as u64, nk_ob::handles::Mode::Kernel);
+    let Ok((obj_ref, _)) =
+        handle::reference_typed::<nk_ntabi::ke::KEVENT>(h, 0, nk_ob::handles::Mode::Kernel)
+    else {
+        let _ = handle::close_for(h.as_u64(), nk_ob::handles::Mode::Kernel);
         return core::ptr::null_mut();
     };
-    let ptr = obj_ref.body();
+    let ptr = obj_ref.as_ptr();
     // The returned pointer is kept alive by `*event_handle` until `ZwClose`.
     drop(obj_ref);
     // SAFETY: per the contract.
     unsafe { event_handle.write(h) };
-    ptr.cast()
+    ptr
 }
 
 /// [`IoCreateSynchronizationEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocreatesynchronizationevent):
@@ -1442,8 +1429,8 @@ pub unsafe extern "C" fn IoCreateNotificationEvent(
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn IoCreateSynchronizationEvent(
     event_name: *const nk_ntabi::io::UNICODE_STRING,
-    event_handle: *mut *mut c_void,
-) -> *mut c_void {
+    event_handle: *mut Handle,
+) -> *mut nk_ntabi::ke::KEVENT {
     if event_handle.is_null() {
         return core::ptr::null_mut();
     }
@@ -1455,7 +1442,7 @@ pub unsafe extern "C" fn IoCreateSynchronizationEvent(
         SecurityDescriptor: core::ptr::null_mut(),
         SecurityQualityOfService: core::ptr::null_mut(),
     };
-    let mut h: *mut c_void = core::ptr::null_mut();
+    let mut h = Handle::NULL;
     // SAFETY: valid kernel pointers.
     let st = unsafe {
         ZwCreateEvent(
@@ -1469,20 +1456,17 @@ pub unsafe extern "C" fn IoCreateSynchronizationEvent(
     if !nt_success(st) {
         return core::ptr::null_mut();
     }
-    let Ok((obj_ref, _)) = handle::reference_for(
-        h.addr() as u64,
-        Some(&raw const object::EVENT_TYPE),
-        0,
-        nk_ob::handles::Mode::Kernel,
-    ) else {
-        let _ = handle::close_for(h.addr() as u64, nk_ob::handles::Mode::Kernel);
+    let Ok((obj_ref, _)) =
+        handle::reference_typed::<nk_ntabi::ke::KEVENT>(h, 0, nk_ob::handles::Mode::Kernel)
+    else {
+        let _ = handle::close_for(h.as_u64(), nk_ob::handles::Mode::Kernel);
         return core::ptr::null_mut();
     };
-    let ptr = obj_ref.body();
+    let ptr = obj_ref.as_ptr();
     drop(obj_ref);
     // SAFETY: per the contract.
     unsafe { event_handle.write(h) };
-    ptr.cast()
+    ptr
 }
 
 // ---- tests --------------------------------------------------------------
@@ -1506,25 +1490,25 @@ mod embedded_tests {
             SecurityQualityOfService: core::ptr::null_mut(),
         };
         let create = |given: Option<&OBJECT_ATTRIBUTES>, kind: u32, state: u8| {
-            let mut opened = core::ptr::dangling_mut::<c_void>();
+            let mut opened = Handle::from_raw(core::ptr::dangling_mut::<c_void>());
             let given = given.map_or(core::ptr::null(), core::ptr::from_ref);
             // SAFETY: locals that outlive the call.
             let status =
                 unsafe { ZwCreateEvent(&raw mut opened, EVENT_ALL_ACCESS, given, kind, state) };
             (status, opened)
         };
-        let wait_on = |opened: *mut c_void, alertable: u8, ms: Option<i64>| {
+        let wait_on = |opened: Handle, alertable: u8, ms: Option<i64>| {
             let due = ms.map(|ms| -ms * 10_000);
             let timeout = due.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
             // SAFETY: the due time is a local.
             unsafe { ZwWaitForSingleObject(opened, alertable, timeout) }
         };
-        let close = |opened: *mut c_void| handle::close(opened as u64);
+        let close = |opened: Handle| handle::close(opened.as_u64());
         let kernel = attributes(OBJ_KERNEL_HANDLE);
 
         // A notification event, signalled, through a kernel handle.
         let (status, event) = create(Some(&kernel), 0, 1);
-        if status != STATUS_SUCCESS || (event as i64) >= 0 {
+        if status != STATUS_SUCCESS || (event.as_u64() as i64) >= 0 {
             return Err("an event could not be created with a kernel handle");
         }
         let mut body = core::ptr::null_mut();
@@ -1563,7 +1547,7 @@ mod embedded_tests {
         // A synchronization event satisfies one wait. No attributes: the
         // handle is a kernel handle all the same.
         let (status, event) = create(None, 1, 1);
-        let kernel_handle = (event as i64) < 0;
+        let kernel_handle = (event.as_u64() as i64) < 0;
         let once = [wait_on(event, 0, Some(0)), wait_on(event, 0, Some(0))];
         let closed = close(event);
         if status != STATUS_SUCCESS || !kernel_handle || closed != STATUS_SUCCESS {
@@ -1586,7 +1570,7 @@ mod embedded_tests {
             ..attributes(flags)
         };
         let open = |given: &OBJECT_ATTRIBUTES| {
-            let mut opened = core::ptr::dangling_mut::<c_void>();
+            let mut opened = Handle::from_raw(core::ptr::dangling_mut::<c_void>());
             // SAFETY: locals that outlive the call.
             let status = unsafe { ZwOpenEvent(&raw mut opened, EVENT_ALL_ACCESS, given) };
             (status, opened)
@@ -1634,7 +1618,7 @@ mod embedded_tests {
             Length: 24,
             ..attributes(0)
         };
-        let untouched = core::ptr::dangling_mut::<c_void>();
+        let untouched = Handle::from_raw(core::ptr::dangling_mut::<c_void>());
         let (excl_status, excl_handle) =
             create(Some(&with_name(OBJ_KERNEL_HANDLE | OBJ_EXCLUSIVE)), 0, 0);
         if excl_status != STATUS_SUCCESS {
@@ -1674,7 +1658,7 @@ mod embedded_tests {
         let opened = unsafe {
             let opened = handle::open(started.cast(), SYNCHRONIZE);
             object::dereference(started.cast());
-            opened.map_err(|_| "no memory for a handle")? as *mut c_void
+            Handle::from_u64(opened.map_err(|_| "no memory for a handle")?)
         };
         let of_thread = [wait_on(opened, 0, Some(0)), wait_on(opened, 0, None)];
         let again = wait_on(opened, 0, Some(0));
@@ -1685,14 +1669,14 @@ mod embedded_tests {
 
         // The process never ends; null is no handle; and a wait by handle
         // is alertable when asked to be.
-        let process = wait_on(-1i64 as *mut c_void, 0, Some(0));
-        let nothing = wait_on(core::ptr::null_mut(), 0, Some(0));
+        let process = wait_on(Handle::CURRENT_PROCESS, 0, Some(0));
+        let nothing = wait_on(Handle::NULL, 0, Some(0));
         let (status, event) = create(Some(&kernel), 0, 0);
         if status != STATUS_SUCCESS {
             return Err("no memory for an event");
         }
         let alerts = [
-            crate::ps::ZwAlertThread(-2i64 as *mut c_void),
+            crate::ps::ZwAlertThread(Handle::CURRENT_THREAD),
             wait_on(event, 0, Some(0)),
             wait_on(event, 1, Some(0)),
             wait_on(event, 1, Some(0)),

@@ -57,7 +57,7 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use nk_alpc::{AlpcError, Engine, HandleTransfer, PortId, RemovedPort, Wake};
 use nk_ntabi::ke::{DISPATCHER_HEADER, KEVENT};
-use nk_ntabi::ob::OBJ_INHERIT;
+use nk_ntabi::ob::{Handle, OBJ_INHERIT};
 use nk_ntabi::status::*;
 use nk_ob::handles::Attributes;
 
@@ -147,6 +147,11 @@ pub struct AlpcPort {
     pub(super) ready: KEVENT,
     pub(super) id: PortId,
     pub(super) owner_pid: usize,
+}
+
+// SAFETY: `ALPC_PORT_TYPE` bodies are `AlpcPort` initialized before publication.
+unsafe impl object::TypedBody for AlpcPort {
+    const TYPE: &'static object::ObjectType = &object::ALPC_PORT_TYPE;
 }
 
 /// Thread-safe owned reference to a kernel object stored inside `AlpcState`.
@@ -714,7 +719,7 @@ impl AlpcState {
         (addr != 0).then(|| core::ptr::with_exposed_provenance_mut(addr))
     }
 
-    pub(super) fn set_port_body(&mut self, id: PortId, body: *mut u8) {
+    pub(super) fn set_port_body(&mut self, id: PortId, body: *mut AlpcPort) {
         if let Some(meta) = self.engine.port_meta_mut(id) {
             meta.body = body.expose_provenance();
         }
@@ -743,9 +748,9 @@ pub(super) fn alpc_err(e: AlpcError) -> NTSTATUS {
 /// Prepared wake notifications with live object references safe to fire after
 /// dropping `STATE`.
 pub(super) struct ReadyWake {
-    port: Option<ObRef>,
-    iocp: Option<(ObRef, usize)>,
-    callback: Option<(ObRef, usize)>,
+    port: Option<ObRef<AlpcPort>>,
+    iocp: Option<(ObRef<completion::IoCompletion>, usize)>,
+    callback: Option<(ObRef<crate::ex::callback::Callback>, usize)>,
     waiter: Option<Arc<WaiterEvent>>,
 }
 
@@ -754,23 +759,23 @@ impl ReadyWake {
         let port = wake.port.and_then(|pid| {
             let ptr = st.port_body(pid)?;
             // SAFETY: `ptr` is live while `STATE` is held (removed in `deleted`).
-            unsafe { ObRef::try_new(ptr.cast()) }
+            unsafe { ObRef::<AlpcPort>::try_new_typed(ptr) }
         });
         let iocp = wake.iocp.and_then(|(body, key)| {
             if body == 0 {
                 return None;
             }
-            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(body);
+            let ptr = core::ptr::with_exposed_provenance_mut::<completion::IoCompletion>(body);
             // SAFETY: `PortMeta::iocp_ref` keeps `ptr` referenced while under `STATE`.
-            unsafe { Some((ObRef::new(ptr), key)) }
+            unsafe { Some((ObRef::new_typed(ptr), key)) }
         });
         let callback = wake.callback.and_then(|(body, ctx)| {
             if body == 0 {
                 return None;
             }
-            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(body);
+            let ptr = core::ptr::with_exposed_provenance_mut::<crate::ex::callback::Callback>(body);
             // SAFETY: `PortMeta::callback_ref` keeps `ptr` referenced while under `STATE`.
-            unsafe { Some((ObRef::new(ptr), ctx)) }
+            unsafe { Some((ObRef::new_typed(ptr), ctx)) }
         });
         Self {
             port,
@@ -782,19 +787,19 @@ impl ReadyWake {
 
     pub(super) fn fire(self) {
         if let Some(port) = self.port {
-            let p = port.body().cast::<AlpcPort>();
+            let p = port.as_ptr();
             // SAFETY: `port` keeps the `AlpcPort` alive.
             unsafe { wait::KeSetEvent(&raw mut (*p).ready, 0, 0) };
         }
         if let Some((iocp, key)) = self.iocp {
             // SAFETY: `iocp` keeps the `IO_COMPLETION_TYPE` object alive.
-            let _ = unsafe { completion::post(iocp.body(), key, 0, STATUS_SUCCESS, 0) };
+            let _ = unsafe { completion::post(iocp.as_ptr(), key, 0, STATUS_SUCCESS, 0) };
         }
         if let Some((cb, ctx)) = self.callback {
             // SAFETY: `cb` keeps the `CALLBACK_TYPE` object alive; `STATE` is dropped.
             unsafe {
                 crate::ex::callback::ExNotifyCallback(
-                    cb.body().cast(),
+                    cb.as_ptr(),
                     core::ptr::with_exposed_provenance_mut(ctx),
                     core::ptr::null_mut(),
                 );
@@ -857,7 +862,7 @@ pub(super) fn rollback_port(port_id: PortId, pending_msg_id: Option<nk_alpc::Mes
 pub(super) fn alloc_port_object(
     port_id: PortId,
     leaf_name: Option<&[u16]>,
-) -> Result<ObRef, NTSTATUS> {
+) -> Result<ObRef<AlpcPort>, NTSTATUS> {
     let body = match leaf_name {
         Some(n) if !n.is_empty() => {
             object::create_named(&object::ALPC_PORT_TYPE, size_of::<AlpcPort>(), n)
@@ -876,8 +881,8 @@ pub(super) fn alloc_port_object(
         // Assign default SD from the creator's effective token (`ARCH-4` / `SEC-2`).
         let _ = crate::se::assign_default_sd(body, false);
     }
-    // SAFETY: `body` has 1 creator reference which `ObRef::adopt` takes over.
-    Ok(unsafe { ObRef::adopt(body) })
+    // SAFETY: `body` has 1 creator reference which `ObRef::adopt_typed` takes over.
+    Ok(unsafe { ObRef::adopt_typed(p) })
 }
 
 /// Register `ALPC_PORT_TYPE`'s delete procedure with the object manager.
@@ -938,20 +943,19 @@ pub(super) fn current_ids() -> (usize, usize) {
 }
 
 /// Reference an `ALPC_PORT_TYPE` handle requiring `PORT_CONNECT` (`SEC-5`).
-pub(super) fn ref_port(port_handle: *mut c_void, mode: i8) -> Result<(ObRef, PortId), NTSTATUS> {
-    let (held, _) = handle::reference_for(
-        port_handle as u64,
-        Some(&raw const object::ALPC_PORT_TYPE),
-        PORT_CONNECT,
-        capture::handle_mode(mode),
-    )?;
+pub(super) fn ref_port(
+    port_handle: Handle,
+    mode: i8,
+) -> Result<(ObRef<AlpcPort>, PortId), NTSTATUS> {
+    let (held, _) =
+        handle::reference_typed::<AlpcPort>(port_handle, PORT_CONNECT, capture::handle_mode(mode))?;
     // SAFETY: `held` is a live `AlpcPort`.
-    let id = unsafe { (*held.body().cast::<AlpcPort>()).id };
+    let id = unsafe { (*held.as_ptr()).id };
     Ok((held, id))
 }
 
 pub(super) fn open_port_handle(
-    body: *mut u8,
+    body: *mut AlpcPort,
     granted: u32,
     attrs: u32,
     mode: i8,
@@ -960,7 +964,7 @@ pub(super) fn open_port_handle(
     // SAFETY: caller keeps `body` alive across handle creation.
     unsafe {
         handle::open_with(
-            body,
+            body.cast(),
             granted,
             Attributes {
                 inherit: (attrs & OBJ_INHERIT) != 0,

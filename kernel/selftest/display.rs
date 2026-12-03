@@ -185,7 +185,7 @@ fn run(r: &mut Report, info: &BootInfo) {
     let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
     // SAFETY: `host_proc` is a live user `EPROCESS` with mapped `PEB.ApiSetMap`.
     let st_w32 = unsafe {
-        crate::ps::process::KeStackAttachProcess(host_proc.body().cast(), apc_state.as_mut_ptr());
+        crate::ps::process::KeStackAttachProcess(host_proc.as_ptr(), apc_state.as_mut_ptr());
         let st =
             ZwSetSystemInformation(38, (&raw mut us).cast(), size_of::<UNICODE_STRING>() as u32);
         crate::ps::process::KeUnstackDetachProcess(apc_state.as_mut_ptr());

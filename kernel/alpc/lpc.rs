@@ -26,7 +26,7 @@ use core::mem::size_of;
 use nk_alpc::MessageId;
 use nk_ntabi::alpc::*;
 use nk_ntabi::io::UNICODE_STRING;
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
 use nk_ntabi::status::*;
 
@@ -37,7 +37,7 @@ use nk_ntabi::status::*;
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtConnectPort(
-    port_handle: *mut *mut c_void,
+    port_handle: *mut Handle,
     port_name: *const UNICODE_STRING,
     security_qos: *const SECURITY_QUALITY_OF_SERVICE,
     client_view: *mut PORT_VIEW,
@@ -93,16 +93,15 @@ pub unsafe extern "C" fn NtConnectPort(
             Err(st) => return st,
         };
         if !pv.SectionHandle.is_null() && pv.ViewSize > 0 {
-            let (sec_ref, _) = match handle::reference_for(
-                pv.SectionHandle as u64,
-                Some(&raw const object::SECTION_TYPE),
+            let (sec_ref, _) = match handle::reference_typed::<crate::mm::section::Section>(
+                nk_ntabi::ob::Handle::from_raw(pv.SectionHandle),
                 SECTION_MAP_READ | SECTION_MAP_WRITE,
                 capture::handle_mode(mode),
             ) {
                 Ok(found) => found,
                 Err(st) => return st,
             };
-            let cur_proc = ps::process::PsGetCurrentProcess().cast::<u8>();
+            let cur_proc = ps::process::PsGetCurrentProcess();
             // SAFETY: current process is live.
             let Some(space) = (unsafe { ps::process::address_space(cur_proc) }) else {
                 return STATUS_INVALID_HANDLE;
@@ -111,7 +110,7 @@ pub unsafe extern "C" fn NtConnectPort(
             // SAFETY: `sec_ref` is a live `SECTION_TYPE` object.
             let (cbase, csize, _) = match unsafe {
                 view::map_view_in_space(
-                    sec_ref.body(),
+                    sec_ref.as_ptr(),
                     space,
                     0,
                     sec_offset,
@@ -127,14 +126,14 @@ pub unsafe extern "C" fn NtConnectPort(
             pv.ViewBase = core::ptr::with_exposed_provenance_mut(cbase as usize);
             pv.ViewSize = csize as usize;
             mapped_view = Some((pv, cbase));
-            client_section = Some((sec_ref, sec_offset, csize as usize));
+            client_section = Some((sec_ref.into_untyped(), sec_offset, csize as usize));
         }
     }
 
     let unmap_client_view = |mapped: Option<(PORT_VIEW, u64)>| {
         if let Some((_, cbase)) = mapped {
             let _ = crate::mm::view::NtUnmapViewOfSection(
-                (-1isize) as *mut c_void,
+                nk_ntabi::ob::Handle::CURRENT_PROCESS,
                 core::ptr::with_exposed_provenance_mut(cbase as usize),
             );
         }
@@ -200,7 +199,8 @@ pub unsafe extern "C" fn NtConnectPort(
                 // SAFETY: per the contract.
                 let _ = unsafe { capture::write(max_message_length, max_l, mode) };
             }
-            let h = match open_port_handle(connected.client_obj.body(), PORT_ALL_ACCESS, 0, mode) {
+            let h = match open_port_handle(connected.client_obj.as_ptr(), PORT_ALL_ACCESS, 0, mode)
+            {
                 Ok(h) => h,
                 Err(st) => {
                     unmap_client_view(mapped_view);
@@ -208,7 +208,8 @@ pub unsafe extern "C" fn NtConnectPort(
                 }
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { capture::write(port_handle, h as *mut c_void, mode) } {
+            let wr = unsafe { capture::write(port_handle, Handle::from_u64(h), mode) };
+            if let Err(st) = wr {
                 let _ = handle::close_for(h, capture::handle_mode(mode));
                 unmap_client_view(mapped_view);
                 return st;
@@ -236,7 +237,7 @@ pub unsafe extern "C" fn NtConnectPort(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreatePort(
-    port_handle: *mut *mut c_void,
+    port_handle: *mut Handle,
     object_attributes: *const OBJECT_ATTRIBUTES,
     max_connection_info_length: u32,
     max_message_length: u32,
@@ -260,7 +261,7 @@ pub unsafe extern "C" fn NtCreatePort(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtRequestWaitReplyPort(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     request_message: *const PORT_MESSAGE,
     reply_message: *mut PORT_MESSAGE,
 ) -> NTSTATUS {
@@ -284,7 +285,7 @@ pub unsafe extern "C" fn NtRequestWaitReplyPort(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtReplyWaitReceivePort(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     port_context: *mut *mut c_void,
     reply_message: *const PORT_MESSAGE,
     receive_message: *mut PORT_MESSAGE,
@@ -307,7 +308,7 @@ pub unsafe extern "C" fn NtReplyWaitReceivePort(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtReplyWaitReceivePortEx(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     port_context: *mut *mut c_void,
     reply_message: *const PORT_MESSAGE,
     receive_message: *mut PORT_MESSAGE,
@@ -348,7 +349,7 @@ pub unsafe extern "C" fn NtReplyWaitReceivePortEx(
 /// # Safety
 /// `connection_request` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtListenPort(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     connection_request: *mut PORT_MESSAGE,
 ) -> NTSTATUS {
     let mode = capture::mode();
@@ -398,7 +399,7 @@ pub unsafe extern "C" fn NtListenPort(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAcceptConnectPort(
-    port_handle: *mut *mut c_void,
+    port_handle: *mut Handle,
     port_context: *mut c_void,
     connection_request: *const PORT_MESSAGE,
     accept_connection: u8,
@@ -447,7 +448,7 @@ pub unsafe extern "C" fn NtAcceptConnectPort(
 
 /// `NtCompleteConnectPort` (1 arg): legacy LPC completion (no-op once
 /// `NtAcceptConnectPort` has woken the client).
-pub extern "C" fn NtCompleteConnectPort(port_handle: *mut c_void) -> NTSTATUS {
+pub extern "C" fn NtCompleteConnectPort(port_handle: Handle) -> NTSTATUS {
     let mode = capture::mode();
     match ref_port(port_handle, mode) {
         Ok(_) => STATUS_SUCCESS,
@@ -462,7 +463,7 @@ pub extern "C" fn NtCompleteConnectPort(port_handle: *mut c_void) -> NTSTATUS {
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtSecureConnectPort(
-    port_handle: *mut *mut c_void,
+    port_handle: *mut Handle,
     port_name: *const UNICODE_STRING,
     security_qos: *const SECURITY_QUALITY_OF_SERVICE,
     client_view: *mut PORT_VIEW,
@@ -494,7 +495,7 @@ pub unsafe extern "C" fn NtSecureConnectPort(
 /// `port_object` is a live `AlpcPort` object body; `request_message` is a valid
 /// kernel-mode `PORT_MESSAGE`.
 pub unsafe extern "C" fn LpcRequestPort(
-    port_object: *mut c_void,
+    port_object: *mut AlpcPort,
     request_message: *const PORT_MESSAGE,
 ) -> NTSTATUS {
     if port_object.is_null() || request_message.is_null() {
@@ -506,9 +507,9 @@ pub unsafe extern "C" fn LpcRequestPort(
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
     // SAFETY: verified live `ALPC_PORT_TYPE` object; take a reference across the call.
-    let port_obj = unsafe { ObRef::new(port_object.cast()) };
+    let port_obj = unsafe { ObRef::<AlpcPort>::new_typed(port_object) };
     // SAFETY: `port_obj` keeps `AlpcPort` alive.
-    let port_id = unsafe { (*port_obj.body().cast::<AlpcPort>()).id };
+    let port_id = unsafe { (*port_obj.as_ptr()).id };
     // SAFETY: kernel-mode pointers per contract.
     unsafe {
         send_wait_receive_core(
@@ -534,7 +535,7 @@ pub unsafe extern "C" fn LpcRequestPort(
 /// `port_object` is a live `AlpcPort` object body; message/length/timeout
 /// pointers are valid kernel-mode pointers when non-null.
 pub unsafe extern "C" fn LpcSendWaitReceivePort(
-    port_object: *mut c_void,
+    port_object: *mut AlpcPort,
     flags: u32,
     send_message: *const PORT_MESSAGE,
     receive_message: *mut PORT_MESSAGE,
@@ -550,9 +551,9 @@ pub unsafe extern "C" fn LpcSendWaitReceivePort(
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
     // SAFETY: verified live `ALPC_PORT_TYPE` object; take a reference across the call.
-    let port_obj = unsafe { ObRef::new(port_object.cast()) };
+    let port_obj = unsafe { ObRef::<AlpcPort>::new_typed(port_object) };
     // SAFETY: `port_obj` keeps `AlpcPort` alive.
-    let port_id = unsafe { (*port_obj.body().cast::<AlpcPort>()).id };
+    let port_id = unsafe { (*port_obj.as_ptr()).id };
     // SAFETY: kernel-mode pointers per contract.
     unsafe {
         send_wait_receive_core(
@@ -577,7 +578,7 @@ pub unsafe extern "C" fn LpcSendWaitReceivePort(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreateWaitablePort(
-    port_handle: *mut *mut c_void,
+    port_handle: *mut Handle,
     object_attributes: *const OBJECT_ATTRIBUTES,
     max_connection_info_length: u32,
     max_message_length: u32,
@@ -601,7 +602,7 @@ pub unsafe extern "C" fn NtCreateWaitablePort(
 /// # Safety
 /// `reply_message` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtReplyPort(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     reply_message: *const PORT_MESSAGE,
 ) -> NTSTATUS {
     // SAFETY: per the contract; `NtAlpcSendWaitReceivePort` with send-only.

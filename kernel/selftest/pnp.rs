@@ -980,7 +980,7 @@ fn properties(bench: &Bench) -> Result<(), &'static str> {
     let parameters = format!("{key}\\Device Parameters");
     let before = cm::open_count(&parameters).ok_or("there is no Device Parameters key")?;
     for (kind, path) in [(1, parameters.clone()), (2, driver_key_of(&key)?)] {
-        let mut handle = core::ptr::null_mut();
+        let mut handle = nk_ntabi::ob::Handle::NULL;
         // SAFETY: a live device object and a handle to write.
         let status =
             unsafe { pnp::export::IoOpenDeviceRegistryKey(pdo, kind, 0x2_0019, &raw mut handle) };
@@ -988,7 +988,7 @@ fn properties(bench: &Bench) -> Result<(), &'static str> {
             return Err("a key of the device did not open");
         }
         let opened = cm::open_count(&path);
-        crate::ob::handle::close(handle as u64);
+        crate::ob::handle::close(handle.as_u64());
         if opened.is_none_or(|count| count == 0) || cm::open_count(&path) >= opened {
             return Err("the handle is not one to the device's key");
         }
@@ -996,7 +996,7 @@ fn properties(bench: &Bench) -> Result<(), &'static str> {
     if cm::open_count(&parameters) != Some(before) {
         return Err("a handle to the device key was left open");
     }
-    let mut handle = core::ptr::null_mut();
+    let mut handle = nk_ntabi::ob::Handle::NULL;
     // SAFETY: as above.
     let status = unsafe {
         pnp::export::IoOpenDeviceRegistryKey(bench.function, 1, 0x2_0019, &raw mut handle)
@@ -1917,7 +1917,7 @@ fn run(r: &mut Report, _: &BootInfo) {
                         // SAFETY: open file handle.
                         let ref_st = unsafe {
                             crate::ob::handle::ObReferenceObjectByHandle(
-                                fh as *mut core::ffi::c_void,
+                                nk_ntabi::ob::Handle::from_u64(fh),
                                 0,
                                 crate::ob::object::IoFileObjectType.value(),
                                 KERNEL_MODE,

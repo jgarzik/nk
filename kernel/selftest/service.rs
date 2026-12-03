@@ -158,13 +158,13 @@ fn zw_load_starts() -> Result<(), &'static str> {
         let before_init = resources();
         let opened = driver::with_initializing_driver(PLAIN, |drv| {
             let not_ready = !service::running(PLAIN);
-            let mut key_handle: *mut c_void = core::ptr::null_mut();
+            let mut key_handle = nk_ntabi::ob::Handle::NULL;
             // SAFETY: `drv` is a live initializing driver object; `key_handle` is writable.
             let st = unsafe {
                 driver::IoOpenDriverRegistryKey(drv, 0, 0x000F_003F, 0, &raw mut key_handle)
             };
             if st == STATUS_SUCCESS && !key_handle.is_null() {
-                let _ = crate::ob::handle::close(key_handle as u64);
+                let _ = crate::ob::handle::close(key_handle.as_u64());
             }
             not_ready && st == STATUS_SUCCESS && !key_handle.is_null()
         })

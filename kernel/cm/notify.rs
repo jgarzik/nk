@@ -26,6 +26,7 @@ use nk_cm::notify::{self, Watch, Watches};
 use nk_cm::{Hive, KeyId};
 use nk_ntabi::io::IO_STATUS_BLOCK;
 use nk_ntabi::ke::KEVENT;
+use nk_ntabi::ob::Handle;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NOTIFY_CLEANUP,
     STATUS_NOTIFY_ENUM_DIR, STATUS_PENDING,
@@ -256,8 +257,8 @@ pub unsafe extern "C" fn CmUnregisterMachineHiveLoadedNotification(handle: *mut 
 /// synchronous or user-mode calls `status_block` is null or writable.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtNotifyChangeKey(
-    key_handle: *mut c_void,
-    event: *mut c_void,
+    key_handle: Handle,
+    event: Handle,
     work_item: *mut c_void,
     queue: *mut c_void,
     status_block: *mut IO_STATUS_BLOCK,
@@ -281,7 +282,7 @@ pub unsafe extern "C" fn NtNotifyChangeKey(
         core::ptr::null_mut()
     } else {
         match handle::reference_for(
-            event as u64,
+            event.as_u64(),
             Some(&raw const object::EVENT_TYPE),
             0x2,
             handle_mode,

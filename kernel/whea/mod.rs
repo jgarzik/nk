@@ -673,7 +673,7 @@ unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn WheaReportHwErrorDeviceDriverEx(
     id: u32,
-    _device: *const c_void,
+    _device: *const nk_ntabi::io::DEVICE_OBJECT,
     data: *const u8,
     data_length: u32,
     _log_data: *const u8,
@@ -710,7 +710,7 @@ pub unsafe extern "C" fn WheaReportHwErrorDeviceDriverEx(
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn WheaReportFatalHwErrorDeviceDriverEx(
     id: u32,
-    _device: *const c_void,
+    _device: *const nk_ntabi::io::DEVICE_OBJECT,
     data: *const u8,
     data_length: u32,
     _log_data: *const u8,

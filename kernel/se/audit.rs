@@ -422,14 +422,9 @@ pub extern "C" fn SeAuditingFileEventsWithContext(
 pub(super) fn check_audit_privilege() -> NTSTATUS {
     let mode = crate::svc::capture::mode();
     if crate::svc::capture::is_user(mode) {
-        let proc_ptr = crate::ps::process::PsGetCurrentProcess();
-        // SAFETY: current process is live; `PsDereferencePrimaryToken` balances.
-        let held = unsafe {
-            let tok = crate::ps::process::PsReferencePrimaryToken(proc_ptr);
-            let ok = super::token::privilege_enabled(tok.cast(), nk_se::token::SE_AUDIT_PRIVILEGE);
-            crate::ps::process::PsDereferencePrimaryToken(tok);
-            ok
-        };
+        let held = crate::ps::process::CurrentProcess::get()
+            .and_then(|p| p.primary_token())
+            .is_some_and(|tok| tok.privilege_enabled(nk_se::token::SE_AUDIT_PRIVILEGE));
         if !held {
             return nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD;
         }
@@ -473,7 +468,7 @@ pub unsafe extern "C" fn NtDeleteObjectAuditAlarm(
 pub unsafe extern "C" fn NtPrivilegeObjectAuditAlarm(
     _subsystem_name: *const UNICODE_STRING,
     _handle_id: *mut c_void,
-    _client_token: *mut c_void,
+    _client_token: nk_ntabi::ob::Handle,
     _desired_access: u32,
     _privileges: *const nk_ntabi::se::PRIVILEGE_SET,
     _access_granted: u8,
@@ -489,7 +484,7 @@ pub unsafe extern "C" fn NtPrivilegeObjectAuditAlarm(
 pub unsafe extern "C" fn NtPrivilegedServiceAuditAlarm(
     _subsystem_name: *const UNICODE_STRING,
     _service_name: *const UNICODE_STRING,
-    _client_token: *mut c_void,
+    _client_token: nk_ntabi::ob::Handle,
     _privileges: *const nk_ntabi::se::PRIVILEGE_SET,
     _access_granted: u8,
 ) -> NTSTATUS {

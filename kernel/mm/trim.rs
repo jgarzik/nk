@@ -140,7 +140,7 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
         else {
             continue;
         };
-        let sec_body = core::ptr::with_exposed_provenance_mut::<u8>(sec_addr);
+        let sec_body = core::ptr::with_exposed_provenance_mut::<section::Section>(sec_addr);
         // SAFETY: `vad` holds a live reference to `sec_body` under `space.lock()`.
         let user_sec = unsafe { section::user_section(sec_body) };
         let track_dirty = matches!(user_sec, Some(UserSection::DataFile(_))) && share_write;
@@ -602,7 +602,7 @@ pub fn trim_pass(target_pages: usize, force_hot: bool) -> usize {
             return false;
         }
         // SAFETY: `proc_ref` keeps `EPROCESS` alive.
-        if let Some(space) = unsafe { process::address_space(proc_ref.body()) } {
+        if let Some(space) = unsafe { process::address_space(proc_ref.as_ptr()) } {
             let (t, d) = trim_space(space, target_pages - total_trimmed, force_hot);
             total_trimmed += t;
             any_dirty |= d;
@@ -624,7 +624,7 @@ pub fn trim_pass(target_pages: usize, force_hot: bool) -> usize {
                     return false;
                 }
                 // SAFETY: `proc_ref` keeps `EPROCESS` alive.
-                if let Some(space) = unsafe { process::address_space(proc_ref.body()) } {
+                if let Some(space) = unsafe { process::address_space(proc_ref.as_ptr()) } {
                     total_trimmed += swap_out_space(space, target_pages - total_trimmed, force_hot);
                 }
                 total_trimmed < target_pages

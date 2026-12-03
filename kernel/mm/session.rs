@@ -14,7 +14,7 @@
 use super::{PAGE_SIZE, map, phys_to_virt, view};
 use crate::arch;
 use crate::ex::pushlock::PushLock;
-use crate::ob::object::{self, ObRef};
+use crate::ob::object::ObRef;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -98,7 +98,7 @@ fn unmap_and_unshare_session_view(pdpt: u64, entry: &SessionView) {
         }
         for &(sec_page, pa) in &batch[..*len] {
             // SAFETY: `entry.section` pins the section object; TLBs were shot down above.
-            unsafe { view::section_unshare_frame(entry.section.body(), sec_page, pa) };
+            unsafe { view::section_unshare_frame(entry.section.as_ptr(), sec_page, pa) };
         }
         *len = 0;
     };
@@ -198,7 +198,7 @@ pub unsafe fn free_session_pdpt(pdpt: u64) {
 struct SessionView {
     base: u64,
     pages: usize,
-    section: ObRef,
+    section: ObRef<super::section::Section>,
     first_page: u64,
 }
 
@@ -348,18 +348,17 @@ pub fn fault(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
             return Some(Ok(()));
         }
         let page_idx = (page_va - entry.base) / PAGE_SIZE as u64;
-        // SAFETY: `entry.section` is live while `views` is held.
-        let sec = unsafe { ObRef::new(entry.section.body()) };
+        let sec = entry.section.clone_ref();
         (entry.base, sec, entry.first_page + page_idx)
     };
     // SAFETY: `sec_ref` pins the section object outside `SessionViews`.
-    let pa = unsafe { view::section_share_if_committed(sec_ref.body(), sec_page) }?;
+    let pa = unsafe { view::section_share_if_committed(sec_ref.as_ptr(), sec_page) }?;
     let map_res = {
         let views = sess.views.lock();
         let still_live = views
             .mappings
             .iter()
-            .any(|v| v.base == base && core::ptr::eq(v.section.body(), sec_ref.body()));
+            .any(|v| v.base == base && core::ptr::eq(v.section.as_ptr(), sec_ref.as_ptr()));
         if !still_live || is_session_page_mapped(pdpt, page_va) {
             None
         } else {
@@ -370,13 +369,13 @@ pub fn fault(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
         None => {
             // Another CPU mapped this page or unmapped the view while we faulted.
             // SAFETY: `pa` was shared by us and never installed in the page table.
-            unsafe { view::section_unshare_frame(sec_ref.body(), sec_page, pa) };
+            unsafe { view::section_unshare_frame(sec_ref.as_ptr(), sec_page, pa) };
             arch::flush_tlb_page(page_va);
             Some(Ok(()))
         }
         Some(Err(_)) => {
             // SAFETY: `pa` was shared by us and never installed in the page table.
-            unsafe { view::section_unshare_frame(sec_ref.body(), sec_page, pa) };
+            unsafe { view::section_unshare_frame(sec_ref.as_ptr(), sec_page, pa) };
             Some(Err(STATUS_INSUFFICIENT_RESOURCES))
         }
         Some(Ok(())) => {
@@ -393,7 +392,7 @@ pub fn fault(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
 /// `section` must be a live `SECTION_TYPE` object; `mapped_base` and `view_size`
 /// are valid writable kernel pointers; `section_offset` is null or readable.
 pub unsafe extern "C" fn MmMapViewInSessionSpaceEx(
-    section: *mut c_void,
+    section: *mut super::section::Section,
     mapped_base: *mut *mut c_void,
     view_size: *mut usize,
     section_offset: *mut i64,
@@ -409,7 +408,7 @@ pub unsafe extern "C" fn MmMapViewInSessionSpaceEx(
         return STATUS_NOT_MAPPED_VIEW;
     };
     // SAFETY: `section` is a live `SECTION_TYPE` object per contract.
-    let Some((max_size, initial_commit)) = (unsafe { view::section_info(section.cast()) }) else {
+    let Some((max_size, initial_commit)) = (unsafe { view::section_info(section) }) else {
         return STATUS_INVALID_PARAMETER;
     };
     let offset = if section_offset.is_null() {
@@ -446,10 +445,7 @@ pub unsafe extern "C" fn MmMapViewInSessionSpaceEx(
     let first_page = offset / PAGE_SIZE as u64;
 
     // SAFETY: `section` is a live kernel object; take a reference for the view.
-    let held_section = unsafe {
-        object::reference(section.cast());
-        ObRef::adopt(section.cast())
-    };
+    let held_section = unsafe { ObRef::new_typed(section) };
     let pdpt = sess.pdpt;
     let base = {
         let mut views = sess.views.lock();
@@ -467,7 +463,7 @@ pub unsafe extern "C" fn MmMapViewInSessionSpaceEx(
                 // SAFETY: freshly mapped unpublished view.
                 unsafe {
                     view::section_unshare_frame(
-                        held_section.body(),
+                        held_section.as_ptr(),
                         first_page + j as u64,
                         prev_pa,
                     );
@@ -481,7 +477,7 @@ pub unsafe extern "C" fn MmMapViewInSessionSpaceEx(
         for i in 0..pages {
             // SAFETY: `held_section` pins the section object.
             let pa = match unsafe {
-                view::section_share_frame(held_section.body(), first_page + i as u64)
+                view::section_share_frame(held_section.as_ptr(), first_page + i as u64)
             } {
                 Ok(pa) => pa,
                 Err(st) => {
@@ -492,7 +488,7 @@ pub unsafe extern "C" fn MmMapViewInSessionSpaceEx(
             if map_session_page(pdpt, base + (i * PAGE_SIZE) as u64, pa, Prot::RW).is_err() {
                 // SAFETY: `pa` was just shared above and never mapped.
                 unsafe {
-                    view::section_unshare_frame(held_section.body(), first_page + i as u64, pa);
+                    view::section_unshare_frame(held_section.as_ptr(), first_page + i as u64, pa);
                 }
                 rollback_mapped(i);
                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -532,7 +528,7 @@ pub unsafe extern "C" fn MmMapViewInSessionSpaceEx(
 /// # Safety
 /// Same as [`MmMapViewInSessionSpaceEx`].
 pub unsafe extern "C" fn MmMapViewInSessionSpace(
-    section: *mut c_void,
+    section: *mut super::section::Section,
     mapped_base: *mut *mut c_void,
     view_size: *mut usize,
 ) -> NTSTATUS {
@@ -597,8 +593,7 @@ pub extern "C" fn MmCommitSessionMappedView(address: *mut c_void, view_size: usi
         };
         let first_idx = ((start - entry.base) / PAGE_SIZE as u64) as usize;
         let last_idx = ((end - entry.base) / PAGE_SIZE as u64) as usize;
-        // SAFETY: `entry.section` is live while `views` is held.
-        let sec = unsafe { ObRef::new(entry.section.body()) };
+        let sec = entry.section.clone_ref();
         (entry.base, entry.first_page, sec, first_idx, last_idx)
     };
     let mut any_mapped = false;
@@ -609,7 +604,7 @@ pub extern "C" fn MmCommitSessionMappedView(address: *mut c_void, view_size: usi
         }
         let sec_page = first_page + idx as u64;
         // SAFETY: `sec_ref` pins the section object outside `SessionViews`.
-        let pa = match unsafe { view::section_share_frame(sec_ref.body(), sec_page) } {
+        let pa = match unsafe { view::section_share_frame(sec_ref.as_ptr(), sec_page) } {
             Ok(pa) => pa,
             Err(st) => {
                 if any_mapped {
@@ -623,7 +618,7 @@ pub extern "C" fn MmCommitSessionMappedView(address: *mut c_void, view_size: usi
             let still_live = views
                 .mappings
                 .iter()
-                .any(|v| v.base == base && core::ptr::eq(v.section.body(), sec_ref.body()));
+                .any(|v| v.base == base && core::ptr::eq(v.section.as_ptr(), sec_ref.as_ptr()));
             if !still_live {
                 Err(STATUS_NOT_MAPPED_VIEW)
             } else if is_session_page_mapped(pdpt, va) {
@@ -639,11 +634,11 @@ pub extern "C" fn MmCommitSessionMappedView(address: *mut c_void, view_size: usi
             Ok(false) => {
                 // Another thread mapped `va` concurrently; drop our duplicate share.
                 // SAFETY: `pa` was shared by us and never mapped.
-                unsafe { view::section_unshare_frame(sec_ref.body(), sec_page, pa) };
+                unsafe { view::section_unshare_frame(sec_ref.as_ptr(), sec_page, pa) };
             }
             Err(st) => {
                 // SAFETY: `pa` was shared by us and never mapped.
-                unsafe { view::section_unshare_frame(sec_ref.body(), sec_page, pa) };
+                unsafe { view::section_unshare_frame(sec_ref.as_ptr(), sec_page, pa) };
                 if any_mapped {
                     arch::mapping_sync();
                 }
@@ -661,7 +656,7 @@ pub extern "C" fn MmCommitSessionMappedView(address: *mut c_void, view_size: usi
 struct SystemView {
     base: u64,
     pages: usize,
-    section: ObRef,
+    section: ObRef<super::section::Section>,
 }
 
 // SAFETY: `ObRef` holds a counted reference to a thread-safe kernel section
@@ -697,17 +692,16 @@ pub fn fault_system_view(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS
             return Some(Ok(()));
         }
         let page_idx = (page_va - entry.base) / PAGE_SIZE as u64;
-        // SAFETY: `entry.section` is live while `SYSTEM_VIEWS` is held.
-        let sec = unsafe { ObRef::new(entry.section.body()) };
+        let sec = entry.section.clone_ref();
         (entry.base, sec, page_idx)
     };
     // SAFETY: `sec_ref` pins the section object outside `SYSTEM_VIEWS`.
-    let pa = unsafe { view::section_share_if_committed(sec_ref.body(), page_idx) }?;
+    let pa = unsafe { view::section_share_if_committed(sec_ref.as_ptr(), page_idx) }?;
     let map_res = {
         let views = SYSTEM_VIEWS.lock();
         let still_live = views
             .iter()
-            .any(|v| v.base == base && core::ptr::eq(v.section.body(), sec_ref.body()));
+            .any(|v| v.base == base && core::ptr::eq(v.section.as_ptr(), sec_ref.as_ptr()));
         if !still_live || map::translate(page_va).is_some() {
             None
         } else {
@@ -717,13 +711,13 @@ pub fn fault_system_view(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS
     match map_res {
         None => {
             // SAFETY: `pa` was shared by us and never installed in the page table.
-            unsafe { view::section_unshare_frame(sec_ref.body(), page_idx, pa) };
+            unsafe { view::section_unshare_frame(sec_ref.as_ptr(), page_idx, pa) };
             arch::flush_tlb_page(page_va);
             Some(Ok(()))
         }
         Some(Err(_)) => {
             // SAFETY: `pa` was shared by us and never installed in the page table.
-            unsafe { view::section_unshare_frame(sec_ref.body(), page_idx, pa) };
+            unsafe { view::section_unshare_frame(sec_ref.as_ptr(), page_idx, pa) };
             Some(Err(STATUS_INSUFFICIENT_RESOURCES))
         }
         Some(Ok(())) => {
@@ -753,7 +747,7 @@ pub fn system_views_storage() -> (usize, usize) {
 /// `section` is a live `SECTION_TYPE` object; `mapped_base` and `view_size`
 /// are valid writable kernel pointers.
 pub unsafe extern "C" fn MmMapViewInSystemSpace(
-    section: *mut c_void,
+    section: *mut super::section::Section,
     mapped_base: *mut *mut c_void,
     view_size: *mut usize,
 ) -> NTSTATUS {
@@ -761,7 +755,7 @@ pub unsafe extern "C" fn MmMapViewInSystemSpace(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
-    let Some((max_size, initial_commit)) = (unsafe { view::section_info(section.cast()) }) else {
+    let Some((max_size, initial_commit)) = (unsafe { view::section_info(section) }) else {
         return STATUS_INVALID_PARAMETER;
     };
     // SAFETY: per the contract.
@@ -782,22 +776,19 @@ pub unsafe extern "C" fn MmMapViewInSystemSpace(
         return STATUS_INVALID_VIEW_SIZE;
     }
     // SAFETY: `section` is a live kernel object.
-    let held_section = unsafe {
-        object::reference(section.cast());
-        ObRef::adopt(section.cast())
-    };
+    let held_section = unsafe { ObRef::new_typed(section) };
     let Some(base) = map::alloc_va(pages) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     for i in 0..pages {
         let pa_opt = if initial_commit {
             // SAFETY: `held_section` pins the section object.
-            match unsafe { view::section_share_frame(held_section.body(), i as u64) } {
+            match unsafe { view::section_share_frame(held_section.as_ptr(), i as u64) } {
                 Ok(pa) => Some(pa),
                 Err(st) => {
                     // SAFETY: unpublished VA range with first `i` pages potentially mapped.
                     unsafe {
-                        unmap_and_unshare_system_range(base, i, pages, held_section.body());
+                        unmap_and_unshare_system_range(base, i, pages, held_section.as_ptr());
                     }
                     return st;
                 }
@@ -806,15 +797,15 @@ pub unsafe extern "C" fn MmMapViewInSystemSpace(
             // `SEC_RESERVE`: map only pages already committed; leave the rest
             // unmapped for demand resolution (`fault_system_view`).
             // SAFETY: `held_section` pins the section object.
-            unsafe { view::section_share_if_committed(held_section.body(), i as u64) }
+            unsafe { view::section_share_if_committed(held_section.as_ptr(), i as u64) }
         };
         if let Some(pa) = pa_opt
             && map::map(base + (i * PAGE_SIZE) as u64, pa, 1, Prot::RW).is_err()
         {
             // SAFETY: `pa` was just shared above and never mapped.
             unsafe {
-                view::section_unshare_frame(held_section.body(), i as u64, pa);
-                unmap_and_unshare_system_range(base, i, pages, held_section.body());
+                view::section_unshare_frame(held_section.as_ptr(), i as u64, pa);
+                unmap_and_unshare_system_range(base, i, pages, held_section.as_ptr());
             }
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -825,7 +816,7 @@ pub unsafe extern "C" fn MmMapViewInSystemSpace(
             drop(views);
             // SAFETY: unpublished VA range with `pages` pages potentially mapped.
             unsafe {
-                unmap_and_unshare_system_range(base, pages, pages, held_section.body());
+                unmap_and_unshare_system_range(base, pages, pages, held_section.as_ptr());
             }
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -850,7 +841,7 @@ pub unsafe extern "C" fn MmMapViewInSystemSpace(
 /// # Safety
 /// Same as [`MmMapViewInSystemSpace`]; `section_offset` is null or readable.
 pub unsafe extern "C" fn MmMapViewInSystemSpaceEx(
-    section: *mut c_void,
+    section: *mut super::section::Section,
     mapped_base: *mut *mut c_void,
     view_size: *mut usize,
     section_offset: *mut i64,
@@ -885,7 +876,7 @@ pub(crate) unsafe fn unmap_and_unshare_system_range(
     base: u64,
     mapped_pages: usize,
     total_pages: usize,
-    section: *const u8,
+    section: *const super::section::Section,
 ) {
     let mut i = 0usize;
     while i < mapped_pages {
@@ -934,7 +925,7 @@ pub extern "C" fn MmUnmapViewInSystemSpace(mapped_base: *mut c_void) -> NTSTATUS
             removed.base,
             removed.pages,
             removed.pages,
-            removed.section.body(),
+            removed.section.as_ptr(),
         );
     }
     drop(removed);

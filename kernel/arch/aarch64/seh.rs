@@ -315,14 +315,14 @@ unsafe extern "C" {
     pub fn nk_entry_FsRtlRemoveLargeMcbEntry(mcb: *mut c_void, vbn: i64, count: i64);
     pub fn nk_entry_FsRtlTruncateLargeMcb(mcb: *mut c_void, vbn: i64);
     pub fn nk_entry_CcInitializeCacheMap(
-        file: *mut c_void,
+        file: *mut nk_ntabi::io::FILE_OBJECT,
         sizes: *const c_void,
         pin_access: u8,
         callbacks: *const c_void,
         context: *mut c_void,
     );
     pub fn nk_entry_CcMapData(
-        file: *mut c_void,
+        file: *mut nk_ntabi::io::FILE_OBJECT,
         offset: *const i64,
         length: u32,
         flags: u32,
@@ -330,7 +330,7 @@ unsafe extern "C" {
         buffer: *mut *mut c_void,
     ) -> u8;
     pub fn nk_entry_CcPinRead(
-        file: *mut c_void,
+        file: *mut nk_ntabi::io::FILE_OBJECT,
         offset: *const i64,
         length: u32,
         flags: u32,
@@ -338,14 +338,14 @@ unsafe extern "C" {
         buffer: *mut *mut c_void,
     ) -> u8;
     pub fn nk_entry_CcPinMappedData(
-        file: *mut c_void,
+        file: *mut nk_ntabi::io::FILE_OBJECT,
         offset: *const i64,
         length: u32,
         flags: u32,
         bcb: *mut *mut c_void,
     ) -> u8;
     pub fn nk_entry_CcPreparePinWrite(
-        file: *mut c_void,
+        file: *mut nk_ntabi::io::FILE_OBJECT,
         offset: *const i64,
         length: u32,
         zero: u8,
@@ -354,7 +354,7 @@ unsafe extern "C" {
         buffer: *mut *mut c_void,
     ) -> u8;
     pub fn nk_entry_CcCopyRead(
-        file: *mut c_void,
+        file: *mut nk_ntabi::io::FILE_OBJECT,
         offset: *const i64,
         length: u32,
         wait: u8,
@@ -362,7 +362,7 @@ unsafe extern "C" {
         iosb: *mut c_void,
     ) -> u8;
     pub fn nk_entry_CcCopyReadEx(
-        file: *mut c_void,
+        file: *mut nk_ntabi::io::FILE_OBJECT,
         offset: *const i64,
         length: u32,
         wait: u8,
@@ -371,14 +371,14 @@ unsafe extern "C" {
         thread: *mut c_void,
     ) -> u8;
     pub fn nk_entry_CcCopyWrite(
-        file: *mut c_void,
+        file: *mut nk_ntabi::io::FILE_OBJECT,
         offset: *const i64,
         length: u32,
         wait: u8,
         buffer: *const c_void,
     ) -> u8;
     pub fn nk_entry_CcCopyWriteEx(
-        file: *mut c_void,
+        file: *mut nk_ntabi::io::FILE_OBJECT,
         offset: *const i64,
         length: u32,
         wait: u8,
@@ -386,7 +386,7 @@ unsafe extern "C" {
         thread: *mut c_void,
     ) -> u8;
     pub fn nk_entry_CcFastCopyRead(
-        file: *mut c_void,
+        file: *mut nk_ntabi::io::FILE_OBJECT,
         offset: u32,
         length: u32,
         page_count: u32,
@@ -394,39 +394,43 @@ unsafe extern "C" {
         iosb: *mut c_void,
     );
     pub fn nk_entry_CcFastCopyWrite(
-        file: *mut c_void,
+        file: *mut nk_ntabi::io::FILE_OBJECT,
         offset: u32,
         length: u32,
         buffer: *const c_void,
     );
-    pub fn nk_entry_CcSetFileSizes(file: *mut c_void, sizes: *const c_void);
+    pub fn nk_entry_CcSetFileSizes(file: *mut nk_ntabi::io::FILE_OBJECT, sizes: *const c_void);
     pub fn nk_entry_CcZeroData(
-        file: *mut c_void,
+        file: *mut nk_ntabi::io::FILE_OBJECT,
         start: *const i64,
         end: *const i64,
         wait: u8,
     ) -> u8;
     pub fn nk_entry_CcMdlRead(
-        file: *mut c_void,
+        file: *mut nk_ntabi::io::FILE_OBJECT,
         offset: *const i64,
         length: u32,
         chain: *mut *mut c_void,
         iosb: *mut c_void,
     );
     pub fn nk_entry_CcPrepareMdlWrite(
-        file: *mut c_void,
+        file: *mut nk_ntabi::io::FILE_OBJECT,
         offset: *const i64,
         length: u32,
         chain: *mut *mut c_void,
         iosb: *mut c_void,
     );
     pub fn nk_entry_FsRtlMdlWriteCompleteDev(
-        file: *mut c_void,
+        file: *mut nk_ntabi::io::FILE_OBJECT,
         offset: *const i64,
         chain: *mut c_void,
-        device: *mut c_void,
+        device: *mut nk_ntabi::io::DEVICE_OBJECT,
     ) -> u8;
-    pub fn nk_entry_CcMdlWriteComplete(file: *mut c_void, offset: *const i64, chain: *mut c_void);
+    pub fn nk_entry_CcMdlWriteComplete(
+        file: *mut nk_ntabi::io::FILE_OBJECT,
+        offset: *const i64,
+        chain: *mut c_void,
+    );
 }
 
 /// The fourth argument of a routine entered through

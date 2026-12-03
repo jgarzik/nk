@@ -67,7 +67,7 @@ fn pushlock_apc_rank_test() -> Result<(), &'static str> {
     unsafe {
         apc::KeInitializeApc(
             apc_obj.as_mut_ptr(),
-            me.cast(),
+            me,
             0,
             Some(rank_apc_kernel),
             None,

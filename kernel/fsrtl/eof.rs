@@ -12,9 +12,9 @@
 #![allow(non_snake_case)]
 
 use crate::ke::mutex::{ExAcquireFastMutex, ExReleaseFastMutex, ExTryToAcquireFastMutex};
+use crate::ke::thread::Thread;
 use crate::ke::wait;
 use crate::ps::KeGetCurrentThread;
-use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicI32, Ordering};
 use nk_ntabi::fsrtl::FSRTL_ADVANCED_FCB_HEADER;
@@ -24,7 +24,7 @@ use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
 /// Windows 10 `FSRTL_EOF_LOCK` (`0x28` bytes).
 #[repr(C)]
 pub struct FsRtlEofLock {
-    pub owner_thread: *mut c_void,
+    pub owner_thread: *mut Thread,
     pub wait_list: LIST_ENTRY,
     pub header: *mut FSRTL_ADVANCED_FCB_HEADER,
     pub flags: u32,

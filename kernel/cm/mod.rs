@@ -41,7 +41,7 @@ use nk_cm::regf::{Regf, RegfError};
 use nk_cm::services::OrderError;
 use nk_cm::{Error, Fit, Hive, ImportError, KeyId};
 use nk_ntabi::io::UNICODE_STRING;
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
 
 /// Register `KEY_TYPE`'s delete, parse, and security procedures with the object
@@ -567,6 +567,15 @@ fn status(error: Error) -> NTSTATUS {
     }
 }
 
+/// Body of a `KEY_TYPE` kernel object: the registry key's index written once at creation.
+#[repr(transparent)]
+pub struct KeyBody(pub usize);
+
+// SAFETY: `KEY_TYPE` bodies are a single `usize` (`KeyBody`) initialized before publication.
+unsafe impl object::TypedBody for KeyBody {
+    const TYPE: &'static object::ObjectType = &object::KEY_TYPE;
+}
+
 /// A key found through its key object, and the reference to that
 /// object, held for as long as this lives.
 ///
@@ -580,7 +589,7 @@ fn status(error: Error) -> NTSTATUS {
 /// Dropped with the registry's lock released: the object's last
 /// reference going takes that lock ([`closed`]).
 struct Held {
-    body: ObRef,
+    body: ObRef<KeyBody>,
     key: KeyId,
 }
 
@@ -590,7 +599,7 @@ impl Held {
     }
 
     fn body(&self) -> *mut u8 {
-        self.body.body()
+        self.body.as_ptr().cast()
     }
 }
 
@@ -604,37 +613,36 @@ const DELETE: u32 = 0x0001_0000;
 
 /// The key a key handle names, checked against `desired_access` for the
 /// caller's `PreviousMode`, held open until the call that asked has done with it.
-fn key_of(handle: *mut c_void, desired_access: u32) -> Result<Held, NTSTATUS> {
+fn key_of(handle: Handle, desired_access: u32) -> Result<Held, NTSTATUS> {
     let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
-    let (body, _) = handle::reference_for(
-        handle as u64,
-        Some(&raw const object::KEY_TYPE),
-        desired_access,
-        mode,
-    )?;
+    let (body, _) = handle::reference_typed::<KeyBody>(handle, desired_access, mode)?;
     // SAFETY: a key object, referenced by the look-up: its body is the
     // key's number, written once when it was made.
-    let key = KeyId::from_index(unsafe { body.cast::<usize>().read() });
+    let key = KeyId::from_index(unsafe { (*body.as_ptr()).0 });
     Ok(Held { body, key })
 }
 
 /// Kernel-mode key handle lookup for `RtlQueryRegistryValues` (called by drivers).
 fn key_of_kernel(handle: *mut c_void) -> Result<Held, NTSTATUS> {
-    let body = handle::reference(handle as u64, Some(&raw const object::KEY_TYPE))?;
+    let (body, _) = handle::reference_typed::<KeyBody>(
+        nk_ntabi::ob::Handle::from_raw(handle),
+        0,
+        nk_ob::handles::Mode::Kernel,
+    )?;
     // SAFETY: a key object, referenced by the look-up.
-    let key = KeyId::from_index(unsafe { body.cast::<usize>().read() });
+    let key = KeyId::from_index(unsafe { (*body.as_ptr()).0 });
     Ok(Held { body, key })
 }
 
 /// The key the object `body` is, held by the caller's reference. What
 /// leads elsewhere in the namespace names no key.
 fn key_object(body: ObRef) -> Result<Held, NTSTATUS> {
-    if !body.is(&object::KEY_TYPE) {
-        return Err(STATUS_OBJECT_TYPE_MISMATCH);
-    }
+    let body = body
+        .downcast::<KeyBody>()
+        .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
     // SAFETY: a key object, alive while `body` holds its reference; its
     // body is the key's number, written once when it was made.
-    let key = KeyId::from_index(unsafe { body.cast::<usize>().read() });
+    let key = KeyId::from_index(unsafe { (*body.as_ptr()).0 });
     Ok(Held { body, key })
 }
 
@@ -1162,7 +1170,7 @@ pub fn delete_value(path: &str, name: &str) {
 /// delete an open key that has no subkeys. It is gone by name at once;
 /// handles still open to it, this one included, are good only for
 /// closing.
-pub extern "C" fn NtDeleteKey(key_handle: *mut c_void) -> NTSTATUS {
+pub extern "C" fn NtDeleteKey(key_handle: Handle) -> NTSTATUS {
     // Held to the end of the call: longer than the registry's lock.
     let held = match key_of(key_handle, DELETE) {
         Ok(held) => held,
@@ -1201,7 +1209,7 @@ pub extern "C" fn NtDeleteKey(key_handle: *mut c_void) -> NTSTATUS {
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenKeyEx(
-    key_handle: *mut *mut c_void,
+    key_handle: *mut Handle,
     desired_access: u32,
     attributes: *const OBJECT_ATTRIBUTES,
     open_options: u32,
@@ -1216,14 +1224,14 @@ pub unsafe extern "C" fn NtOpenKeyEx(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenKeyTransacted(
-    key_handle: *mut *mut c_void,
+    key_handle: *mut Handle,
     desired_access: u32,
     attributes: *const OBJECT_ATTRIBUTES,
-    transaction_handle: *mut c_void,
+    transaction_handle: Handle,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
     if let Err(st) = handle::reference_for(
-        transaction_handle.addr() as u64,
+        transaction_handle.as_u64(),
         Some(&raw const object::TX_TYPE),
         0,
         crate::svc::capture::handle_mode(mode),
@@ -1240,15 +1248,15 @@ pub unsafe extern "C" fn NtOpenKeyTransacted(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenKeyTransactedEx(
-    key_handle: *mut *mut c_void,
+    key_handle: *mut Handle,
     desired_access: u32,
     attributes: *const OBJECT_ATTRIBUTES,
     open_options: u32,
-    transaction_handle: *mut c_void,
+    transaction_handle: Handle,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
     if let Err(st) = handle::reference_for(
-        transaction_handle.addr() as u64,
+        transaction_handle.as_u64(),
         Some(&raw const object::TX_TYPE),
         0,
         crate::svc::capture::handle_mode(mode),
@@ -1266,18 +1274,18 @@ pub unsafe extern "C" fn NtOpenKeyTransactedEx(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtCreateKeyTransacted(
-    key_handle: *mut *mut c_void,
+    key_handle: *mut Handle,
     desired_access: u32,
     attributes: *const OBJECT_ATTRIBUTES,
     title_index: u32,
     class: *const UNICODE_STRING,
     create_options: u32,
-    transaction_handle: *mut c_void,
+    transaction_handle: Handle,
     disposition: *mut u32,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
     if let Err(st) = handle::reference_for(
-        transaction_handle.addr() as u64,
+        transaction_handle.as_u64(),
         Some(&raw const object::TX_TYPE),
         0,
         crate::svc::capture::handle_mode(mode),
@@ -1308,7 +1316,7 @@ const KEY_WOW64_RES: u32 = 0x0300;
 /// `key_handle` is writable; `attributes` points to an
 /// `OBJECT_ATTRIBUTES`.
 pub unsafe extern "C" fn NtOpenKey(
-    key_handle: *mut *mut c_void,
+    key_handle: *mut Handle,
     desired_access: u32,
     attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -1321,7 +1329,7 @@ pub unsafe extern "C" fn NtOpenKey(
 /// # Safety
 /// `key_handle` is writable; `attributes` points to an `OBJECT_ATTRIBUTES`.
 unsafe fn open_key_inner(
-    key_handle: *mut *mut c_void,
+    key_handle: *mut Handle,
     desired_access: u32,
     attributes: *const OBJECT_ATTRIBUTES,
     open_options: u32,
@@ -1369,7 +1377,8 @@ unsafe fn open_key_inner(
     }) {
         Ok(handle) => {
             // SAFETY: per the contract; fault-protected for `UserMode`.
-            match unsafe { crate::svc::capture::write(key_handle, handle as *mut c_void, mode) } {
+            match unsafe { crate::svc::capture::write(key_handle, Handle::from_u64(handle), mode) }
+            {
                 Ok(()) => STATUS_SUCCESS,
                 Err(status) => {
                     let _ = handle::close_for(handle, crate::svc::capture::handle_mode(mode));
@@ -1655,7 +1664,7 @@ fn delete_value_of(key: KeyId, name: &[u16]) -> NTSTATUS {
 /// `OBJECT_ATTRIBUTES`; `class` is null or a counted string;
 /// `disposition` is null or writable.
 pub unsafe extern "C" fn NtCreateKey(
-    key_handle: *mut *mut c_void,
+    key_handle: *mut Handle,
     desired_access: u32,
     attributes: *const OBJECT_ATTRIBUTES,
     _title_index: u32,
@@ -1733,17 +1742,19 @@ pub unsafe extern "C" fn NtCreateKey(
         Ok(handle) => {
             // SAFETY: per the contract; fault-protected for `UserMode`.
             let write = unsafe {
-                crate::svc::capture::write(key_handle, handle as *mut c_void, mode).and_then(|()| {
-                    if !disposition.is_null() {
-                        crate::svc::capture::write(
-                            disposition,
-                            if new { CREATED } else { OPENED },
-                            mode,
-                        )
-                    } else {
-                        Ok(())
-                    }
-                })
+                crate::svc::capture::write(key_handle, Handle::from_u64(handle), mode).and_then(
+                    |()| {
+                        if !disposition.is_null() {
+                            crate::svc::capture::write(
+                                disposition,
+                                if new { CREATED } else { OPENED },
+                                mode,
+                            )
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
             };
             if let Err(status) = write {
                 let _ = handle::close_for(handle, crate::svc::capture::handle_mode(mode));
@@ -1761,7 +1772,7 @@ pub unsafe extern "C" fn NtCreateKey(
 /// `value_name` is null or a counted string; `data` is readable for
 /// `data_size` bytes.
 pub unsafe extern "C" fn NtSetValueKey(
-    key_handle: *mut c_void,
+    key_handle: Handle,
     value_name: *const UNICODE_STRING,
     _title_index: u32,
     kind: u32,
@@ -1796,7 +1807,7 @@ pub unsafe extern "C" fn NtSetValueKey(
 /// # Safety
 /// `value_name` is null or a counted string.
 pub unsafe extern "C" fn NtDeleteValueKey(
-    key_handle: *mut c_void,
+    key_handle: Handle,
     value_name: *const UNICODE_STRING,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
@@ -1914,7 +1925,7 @@ fn value_information(
 /// `information` is readable and writable for `length` bytes and
 /// `result_length` writable for four.
 pub unsafe extern "C" fn NtEnumerateKey(
-    key_handle: *mut c_void,
+    key_handle: Handle,
     index: u32,
     class: u32,
     information: *mut u8,
@@ -1967,7 +1978,7 @@ pub unsafe extern "C" fn NtEnumerateKey(
 /// `information` is readable and writable for `length` bytes and
 /// `result_length` writable for four.
 pub unsafe extern "C" fn NtQueryKey(
-    key_handle: *mut c_void,
+    key_handle: Handle,
     class: u32,
     information: *mut u8,
     length: u32,
@@ -2021,7 +2032,7 @@ pub unsafe extern "C" fn NtQueryKey(
 /// `information` is readable and writable for `length` bytes and
 /// `result_length` writable for four.
 pub unsafe extern "C" fn NtEnumerateValueKey(
-    key_handle: *mut c_void,
+    key_handle: Handle,
     index: u32,
     class: u32,
     information: *mut u8,
@@ -2061,7 +2072,7 @@ pub unsafe extern "C" fn NtEnumerateValueKey(
 /// and writable for `length` bytes and `result_length` writable for
 /// four.
 pub unsafe extern "C" fn NtQueryValueKey(
-    key_handle: *mut c_void,
+    key_handle: Handle,
     value_name: *const UNICODE_STRING,
     class: u32,
     information: *mut u8,
@@ -2108,7 +2119,7 @@ pub unsafe extern "C" fn NtQueryValueKey(
 /// # Safety
 /// `key_set_information` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetInformationKey(
-    key_handle: *mut c_void,
+    key_handle: Handle,
     key_set_information_class: u32,
     key_set_information: *const c_void,
     key_set_information_length: u32,
@@ -2166,7 +2177,7 @@ struct KeyValueEntry {
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQueryMultipleValueKey(
-    key_handle: *mut c_void,
+    key_handle: Handle,
     value_entries: *mut c_void,
     entry_count: u32,
     value_buffer: *mut u8,

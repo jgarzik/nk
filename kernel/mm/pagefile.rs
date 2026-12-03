@@ -224,15 +224,18 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
         }
     }
 
-    let (file_ob, _) =
-        match handle::reference_for(h, Some(&raw const object::FILE_TYPE), 0, Mode::Kernel) {
-            Ok(v) => v,
-            Err(st) => {
-                let _ = handle::close_for(h, Mode::Kernel);
-                return st;
-            }
-        };
-    let file_ptr = file_ob.into_raw().cast::<FILE_OBJECT>();
+    let (file_ob, _) = match handle::reference_typed::<FILE_OBJECT>(
+        nk_ntabi::ob::Handle::from_u64(h),
+        0,
+        Mode::Kernel,
+    ) {
+        Ok(v) => v,
+        Err(st) => {
+            let _ = handle::close_for(h, Mode::Kernel);
+            return st;
+        }
+    };
+    let file_ptr = file_ob.into_typed_raw();
 
     let mut state = PAGEFILES.lock();
     let pf_index = match state.pool.add_pagefile(min_pages, max_pages, priority) {

@@ -295,7 +295,7 @@ fn snapshot_acquired<T: Copy + PartialEq>(
 /// `process` is a live `EPROCESS`; `create_info` (if `Some`) is valid for the call.
 #[allow(dead_code)]
 pub unsafe fn dispatch_process(
-    process: *mut c_void,
+    process: *mut super::process::Process,
     parent_pid: u64,
     pid: u64,
     create_info: Option<&mut PS_CREATE_NOTIFY_INFO>,

@@ -110,20 +110,25 @@ pub struct Section {
     ext: Option<alloc::boxed::Box<super::view::UserSection>>,
 }
 
+// SAFETY: `SECTION_TYPE` bodies are `Section`.
+unsafe impl object::TypedBody for Section {
+    const TYPE: &'static object::ObjectType = &SECTION_TYPE;
+}
+
 /// A counted reference to a section object.
-pub struct SectionRef(ObRef);
+pub struct SectionRef(ObRef<Section>);
 
 impl SectionRef {
     /// The section's size in bytes.
     pub fn size(&self) -> u64 {
         // SAFETY: the reference keeps the body alive.
-        unsafe { (*self.0.cast::<Section>()).size.load(Ordering::Relaxed) }
+        unsafe { (*self.0.as_ptr()).size.load(Ordering::Relaxed) }
     }
 
     pub(super) fn ca(&self) -> *mut ControlArea {
         // SAFETY: as in `size`; `ca` is written once, before the
         // reference is handed out.
-        unsafe { (*self.0.cast::<Section>()).ca }
+        unsafe { (*self.0.as_ptr()).ca }
     }
 }
 
@@ -131,9 +136,7 @@ impl Clone for SectionRef {
     /// Another reference to the same section, as the cache manager
     /// takes one for each view it maps.
     fn clone(&self) -> Self {
-        // SAFETY: the reference held keeps the object alive while a new
-        // one is taken.
-        Self(unsafe { ObRef::new(self.0.body()) })
+        Self(self.0.clone_ref())
     }
 }
 
@@ -491,10 +494,10 @@ pub fn create_cache_manager_section(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     // SAFETY: a fresh object body of that size; the reference is ours.
-    let section = unsafe { ObRef::adopt(body) };
+    let section = unsafe { ObRef::<Section>::adopt_typed(body.cast()) };
     // SAFETY: the body is ours alone until the reference is handed out.
     unsafe {
-        let s = section.cast::<Section>();
+        let s = section.as_ptr();
         (&raw mut (*s).ca).write(ca);
         (&raw mut (*s).ica).write(core::ptr::null_mut());
         (*s).size.store(size, Ordering::Relaxed);
@@ -519,7 +522,7 @@ pub fn existing_section(file: *mut FILE_OBJECT) -> Option<Result<SectionRef, NTS
         return Some(Err(STATUS_INSUFFICIENT_RESOURCES));
     };
     // SAFETY: a fresh object body of that size; the reference is ours.
-    let section = unsafe { ObRef::adopt(body) };
+    let section = unsafe { ObRef::<Section>::adopt_typed(body.cast()) };
     let (ca, size) = {
         let _g = pfn::lock();
         // SAFETY: the lock guards the pointer; a control area it names
@@ -532,7 +535,7 @@ pub fn existing_section(file: *mut FILE_OBJECT) -> Option<Result<SectionRef, NTS
     };
     // SAFETY: the body is ours alone until the reference is handed out.
     unsafe {
-        let s = section.cast::<Section>();
+        let s = section.as_ptr();
         (&raw mut (*s).ca).write(ca);
         (&raw mut (*s).ica).write(core::ptr::null_mut());
         (*s).size.store(size, Ordering::Relaxed);
@@ -553,7 +556,7 @@ pub(super) unsafe fn create_user_section(
     ica: *mut ImageControlArea,
     ext: super::view::UserSection,
     leaf_name: Option<&[u16]>,
-) -> Result<ObRef, NTSTATUS> {
+) -> Result<ObRef<Section>, NTSTATUS> {
     let body = match leaf_name {
         Some(name) if !name.is_empty() => {
             object::create_named(&SECTION_TYPE, size_of::<Section>(), name)
@@ -568,7 +571,7 @@ pub(super) unsafe fn create_user_section(
         (&raw mut (*s).ica).write(ica);
         (*s).size.store(size, Ordering::Relaxed);
         (&raw mut (*s).ext).write(Some(alloc::boxed::Box::new(ext)));
-        Ok(ObRef::adopt(body))
+        Ok(ObRef::adopt_typed(s))
     }
 }
 
@@ -576,27 +579,29 @@ pub(super) unsafe fn create_user_section(
 ///
 /// # Safety
 /// `body` points to a live `SECTION_TYPE` object that outlives `'a`.
-pub(super) unsafe fn user_section<'a>(body: *const u8) -> Option<&'a super::view::UserSection> {
+pub(super) unsafe fn user_section<'a>(
+    body: *const Section,
+) -> Option<&'a super::view::UserSection> {
     // SAFETY: per the contract; `ext` is immutable for the life of the section.
-    unsafe { (*body.cast::<Section>()).ext.as_deref() }
+    unsafe { (*body).ext.as_deref() }
 }
 
 /// Raw `ControlArea` of a live `Section` object (null for pagefile/image sections).
 ///
 /// # Safety
 /// `body` points to a live `SECTION_TYPE` object.
-pub(super) unsafe fn section_ca(body: *const u8) -> *mut ControlArea {
+pub(super) unsafe fn section_ca(body: *const Section) -> *mut ControlArea {
     // SAFETY: per the contract.
-    unsafe { (*body.cast::<Section>()).ca }
+    unsafe { (*body).ca }
 }
 
 /// Raw `ImageControlArea` of a live `Section` object (null unless file-backed `SEC_IMAGE`).
 ///
 /// # Safety
 /// `body` points to a live `SECTION_TYPE` object.
-pub(super) unsafe fn section_ica(body: *const u8) -> *mut ImageControlArea {
+pub(super) unsafe fn section_ica(body: *const Section) -> *mut ImageControlArea {
     // SAFETY: per the contract.
-    unsafe { (*body.cast::<Section>()).ica }
+    unsafe { (*body).ica }
 }
 
 /// Return the existing live `ImageControlArea` for `file` (incrementing its
@@ -798,19 +803,19 @@ pub fn check_image(_: &Guard, ica: &ImageControlArea) -> bool {
 ///
 /// # Safety
 /// `body` points to a live `SECTION_TYPE` object.
-pub(super) unsafe fn section_size(body: *const u8) -> u64 {
+pub(super) unsafe fn section_size(body: *const Section) -> u64 {
     // SAFETY: per the contract.
-    unsafe { (*body.cast::<Section>()).size.load(Ordering::Acquire) }
+    unsafe { (*body).size.load(Ordering::Acquire) }
 }
 
 /// Grow a live `Section` object's recorded byte size.
 ///
 /// # Safety
 /// `body` points to a live `SECTION_TYPE` object.
-pub(super) unsafe fn grow_section_size(body: *const u8, new_size: u64) -> u64 {
+pub(super) unsafe fn grow_section_size(body: *const Section, new_size: u64) -> u64 {
     // SAFETY: per the contract.
     unsafe {
-        (*body.cast::<Section>())
+        (*body)
             .size
             .fetch_max(new_size, Ordering::AcqRel)
             .max(new_size)
@@ -853,11 +858,7 @@ pub fn extend_section(s: &SectionRef, new_size: u64) -> Result<u64, NTSTATUS> {
     // SAFETY: `s` pins `s.ca()`.
     let _ = unsafe { extend_control_area(s.ca(), size)? };
     // SAFETY: the reference keeps the body; the size only grows.
-    unsafe {
-        (*s.0.cast::<Section>())
-            .size
-            .fetch_max(size, Ordering::Relaxed)
-    };
+    unsafe { (*s.0.as_ptr()).size.fetch_max(size, Ordering::Relaxed) };
     Ok(s.size())
 }
 

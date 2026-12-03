@@ -68,7 +68,7 @@ fn key(path: &str, root: *mut c_void, create: bool) -> (u32, *mut c_void, u32) {
         SecurityDescriptor: core::ptr::null_mut(),
         SecurityQualityOfService: core::ptr::null_mut(),
     };
-    let mut handle = core::ptr::null_mut();
+    let mut handle = nk_ntabi::ob::Handle::NULL;
     let mut disposition = 0;
     // SAFETY: locals that outlive the call.
     let status = unsafe {
@@ -86,7 +86,7 @@ fn key(path: &str, root: *mut c_void, create: bool) -> (u32, *mut c_void, u32) {
             ZwOpenKey(&raw mut handle, 0xF003F, &raw const attributes)
         }
     };
-    (status as u32, handle, disposition)
+    (status as u32, handle.as_raw(), disposition)
 }
 
 fn keys() -> Result<(), &'static str> {
@@ -138,7 +138,7 @@ fn keys() -> Result<(), &'static str> {
         return Err("a name that should be refused was not, or with the wrong status");
     }
     for handle in [made, again, other_case, services, by_root, child, by_path] {
-        if ZwClose(handle) != 0 {
+        if ZwClose(nk_ntabi::ob::Handle::from_raw(handle)) != 0 {
             return Err("a key handle could not be closed");
         }
     }
@@ -157,7 +157,7 @@ fn query(handle: *mut c_void, name: &str, class: u32, room: usize) -> (u32, u32,
     // SAFETY: locals that outlive the call; `room` is at most 32.
     let status = unsafe {
         ZwQueryValueKey(
-            handle,
+            nk_ntabi::ob::Handle::from_raw(handle),
             &raw const name,
             class,
             out.as_mut_ptr(),
@@ -174,7 +174,7 @@ fn set(handle: *mut c_void, name: &str, kind: u32, data: &[u8]) -> u32 {
     // SAFETY: locals that outlive the call.
     (unsafe {
         ZwSetValueKey(
-            handle,
+            nk_ntabi::ob::Handle::from_raw(handle),
             &raw const name,
             0,
             kind,
@@ -266,7 +266,7 @@ fn values() -> Result<(), &'static str> {
         if query(handle, "Number", 6, 28).0 != 0xC000_000D {
             return Err("a form of query there is none of did not say so");
         }
-        let mut thread = core::ptr::null_mut();
+        let mut thread = nk_ntabi::ob::Handle::NULL;
         // SAFETY: the running thread is an object; the handle is closed
         // below.
         unsafe {
@@ -281,8 +281,8 @@ fn values() -> Result<(), &'static str> {
             );
         }
         let mismatched = (
-            query(thread, "Number", 2, 28).0,
-            set(thread, "Number", 4, &[0; 4]),
+            query(thread.as_raw(), "Number", 2, 28).0,
+            set(thread.as_raw(), "Number", 4, &[0; 4]),
         );
         ZwClose(thread);
         if mismatched != (0xC000_0024, 0xC000_0024) {
@@ -290,7 +290,7 @@ fn values() -> Result<(), &'static str> {
         }
         Ok(())
     })();
-    ZwClose(handle);
+    ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
     result
 }
 
@@ -306,10 +306,12 @@ fn delete() -> Result<(), &'static str> {
         if set(parent, "V", 4, &[1, 2, 3, 4]) != 0 {
             return Err("a value could not be set");
         }
-        if ZwDeleteKey(parent) as u32 != 0xC000_0121 {
+        if ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(parent)) as u32 != 0xC000_0121 {
             return Err("a key with a subkey was deleted");
         }
-        if ZwDeleteKey(child) != 0 || ZwDeleteKey(parent) != 0 {
+        if ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(child)) != 0
+            || ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(parent)) != 0
+        {
             return Err("an empty key could not be deleted");
         }
         if key(&path, null, false).0 != NOT_FOUND {
@@ -317,7 +319,7 @@ fn delete() -> Result<(), &'static str> {
         }
         // Through either handle still open to it: refused.
         let refused = [
-            ZwDeleteKey(second) as u32,
+            ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(second)) as u32,
             set(second, "V", 4, &[0; 4]),
             query(parent, "V", 2, 28).0,
             key("Child", second, true).0,
@@ -325,20 +327,21 @@ fn delete() -> Result<(), &'static str> {
         if refused != [0xC000_017C; 4] {
             return Err("a deleted key still answers through an open handle");
         }
-        if ZwDeleteKey(0x1234 as *mut c_void) as u32 != 0xC000_0008 {
+        if ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(0x1234 as *mut c_void)) as u32 != 0xC000_0008
+        {
             return Err("deleting through no handle did not say so");
         }
         Ok(())
     })();
     for handle in [parent, child, second] {
-        ZwClose(handle);
+        ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
     }
     result?;
     // The name is free again, and the new key is empty.
     let (status, again, disposition) = key(&path, null, true);
     let empty = query(again, "V", 2, 28).0 == NOT_FOUND;
-    let deleted = ZwDeleteKey(again);
-    ZwClose(again);
+    let deleted = ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(again));
+    ZwClose(nk_ntabi::ob::Handle::from_raw(again));
     if (status, disposition, deleted) != (0, 1, 0) || !empty {
         return Err("a deleted key's name could not be used again for a new, empty key");
     }
@@ -420,8 +423,8 @@ fn closed_in_call() -> Result<(), &'static str> {
         // the data take to copy: the deletion meets the call at every
         // point of it.
         crate::ke::time::stall(u64::from(round % 64) * 2);
-        let deleted = ZwDeleteKey(handle);
-        ZwClose(handle);
+        let deleted = ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(handle));
+        ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
         // The second key is made without a handle: the next handle
         // opened would have the closed one's number, and the other
         // thread, if it has not looked its handle up yet, would be
@@ -430,8 +433,8 @@ fn closed_in_call() -> Result<(), &'static str> {
         let answered = wait(&|| RACE_DONE.load(Ordering::Acquire) == round);
         let (opened, other, _) = key(&second, null, false);
         let stray = query(other, "stray", 2, 28).0 != NOT_FOUND;
-        let removed = ZwDeleteKey(other);
-        ZwClose(other);
+        let removed = ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(other));
+        ZwClose(nk_ntabi::ob::Handle::from_raw(other));
         let status = RACE_STATUS.load(Ordering::Acquire);
         if deleted != 0 || made.is_err() || opened != 0 || removed != 0 || !answered {
             verdict = Err("a key could not be deleted and another made while a value was set");
@@ -466,7 +469,7 @@ fn delete_named(key: *mut c_void, name: &str) -> u32 {
     let text: Vec<u16> = name.encode_utf16().collect();
     let name = counted(&text);
     // SAFETY: a local that outlives the call.
-    (unsafe { ZwDeleteValueKey(key, &raw const name) }) as u32
+    (unsafe { ZwDeleteValueKey(nk_ntabi::ob::Handle::from_raw(key), &raw const name) }) as u32
 }
 
 /// A deleted value is gone under any spelling of its name, the values
@@ -519,9 +522,9 @@ fn delete_value(key: *mut c_void) -> Result<(), &'static str> {
     let (_, gone) = child(key, "Gone", None);
     let refused = [
         delete_named(0x1234 as *mut c_void, "ab"),
-        ZwDeleteKey(gone) as u32,
+        ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(gone)) as u32,
         delete_named(gone, "ab"),
-        ZwClose(gone) as u32,
+        ZwClose(nk_ntabi::ob::Handle::from_raw(gone)) as u32,
         delete_named(key, "ab"),
     ];
     if refused != [0xC000_0008, 0, 0xC000_017C, 0, 0] {
@@ -545,7 +548,7 @@ fn child(parent: *mut c_void, name: &str, class: Option<&str>) -> (u32, *mut c_v
         SecurityDescriptor: core::ptr::null_mut(),
         SecurityQualityOfService: core::ptr::null_mut(),
     };
-    let mut handle = core::ptr::null_mut();
+    let mut handle = nk_ntabi::ob::Handle::NULL;
     // SAFETY: locals that outlive the call.
     let status = unsafe {
         ZwCreateKey(
@@ -560,7 +563,7 @@ fn child(parent: *mut c_void, name: &str, class: Option<&str>) -> (u32, *mut c_v
             core::ptr::null_mut(),
         )
     };
-    (status as u32, handle)
+    (status as u32, handle.as_raw())
 }
 
 /// The key the enumeration and query tests work on, made as the
@@ -588,7 +591,7 @@ fn build() -> Result<*mut c_void, &'static str> {
     let (beta, sub) = {
         let (made, beta) = child(key, "Beta", Some("BC"));
         let (deeper, sub) = child(beta, "Sub", None);
-        ZwClose(sub);
+        ZwClose(nk_ntabi::ob::Handle::from_raw(sub));
         (beta, made | deeper)
     };
     let made = [
@@ -599,11 +602,11 @@ fn build() -> Result<*mut c_void, &'static str> {
         set(key, "Multi", 7, &utf16("a\0bc\0\0")),
         sub,
         set(beta, "Val", 3, &[1, 2, 3, 4, 5]),
-        ZwClose(beta) as u32,
+        ZwClose(nk_ntabi::ob::Handle::from_raw(beta)) as u32,
     ];
     for name in ["alpha", "Gamma9"] {
         let (status, handle) = child(key, name, None);
-        ZwClose(handle);
+        ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
         if status != 0 {
             return Err("a subkey to describe could not be made");
         }
@@ -617,8 +620,8 @@ fn build() -> Result<*mut c_void, &'static str> {
 /// Delete the subkey `name` of `parent`, which has no subkeys.
 fn remove(parent: *mut c_void, name: &str) -> bool {
     let (status, handle) = child(parent, name, None);
-    let deleted = ZwDeleteKey(handle);
-    ZwClose(handle);
+    let deleted = ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(handle));
+    ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
     (status, deleted) == (0, 0)
 }
 
@@ -630,12 +633,12 @@ fn with_key(
     let result = test(key);
     let (_, beta) = child(key, "Beta", None);
     let mut gone = remove(beta, "Sub");
-    ZwClose(beta);
+    ZwClose(nk_ntabi::ob::Handle::from_raw(beta));
     for name in ["Beta", "alpha", "Gamma9"] {
         gone &= remove(key, name);
     }
-    gone &= ZwDeleteKey(key) == 0;
-    ZwClose(key);
+    gone &= ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(key)) == 0;
+    ZwClose(nk_ntabi::ob::Handle::from_raw(key));
     result?;
     if !gone {
         return Err("the key that was described could not be deleted again");
@@ -737,7 +740,14 @@ const TIME: [u8; 8] = [0; 8];
 fn enumerate_key(key: *mut c_void, index: u32, class: u32, room: usize) -> Answer {
     // SAFETY: the buffer is `ROOM` bytes and the room no more.
     answer(room, |out, room, length| unsafe {
-        ZwEnumerateKey(key, index, class, out, room, length)
+        ZwEnumerateKey(
+            nk_ntabi::ob::Handle::from_raw(key),
+            index,
+            class,
+            out,
+            room,
+            length,
+        )
     })
 }
 
@@ -790,9 +800,9 @@ fn enumerate_keys(key: *mut c_void) -> Result<(), &'static str> {
     let (_, gone) = child(key, "Gone", None);
     let refused = [
         enumerate_key(0x1234 as *mut c_void, 0, 0, ROOM).refused(0xC000_0008),
-        ZwDeleteKey(gone) == 0,
+        ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(gone)) == 0,
         enumerate_key(gone, 0, 0, ROOM).refused(0xC000_017C),
-        ZwClose(gone) == 0,
+        ZwClose(nk_ntabi::ob::Handle::from_raw(gone)) == 0,
     ];
     if refused != [true; 4] {
         return Err("subkeys were enumerated through no handle, or of a deleted key");
@@ -803,7 +813,14 @@ fn enumerate_keys(key: *mut c_void) -> Result<(), &'static str> {
 fn enumerate_value(key: *mut c_void, index: u32, class: u32, room: usize) -> Answer {
     // SAFETY: the buffer is `ROOM` bytes and the room no more.
     answer(room, |out, room, length| unsafe {
-        ZwEnumerateValueKey(key, index, class, out, room, length)
+        ZwEnumerateValueKey(
+            nk_ntabi::ob::Handle::from_raw(key),
+            index,
+            class,
+            out,
+            room,
+            length,
+        )
     })
 }
 
@@ -928,9 +945,9 @@ fn enumerate_values(key: *mut c_void) -> Result<(), &'static str> {
     let (_, gone) = child(key, "Gone", None);
     let refused = [
         enumerate_value(0x1234 as *mut c_void, 0, 0, ROOM).refused(0xC000_0008),
-        ZwDeleteKey(gone) == 0,
+        ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(gone)) == 0,
         enumerate_value(gone, 0, 0, ROOM).refused(0xC000_017C),
-        ZwClose(gone) == 0,
+        ZwClose(nk_ntabi::ob::Handle::from_raw(gone)) == 0,
     ];
     if refused != [true; 4] {
         return Err("values were enumerated through no handle, or of a deleted key");
@@ -941,7 +958,13 @@ fn enumerate_values(key: *mut c_void) -> Result<(), &'static str> {
 fn query_key_info(key: *mut c_void, class: u32, room: usize) -> Answer {
     // SAFETY: the buffer is `ROOM` bytes and the room no more.
     answer(room, |out, room, length| unsafe {
-        ZwQueryKey(key, class, out, room, length)
+        ZwQueryKey(
+            nk_ntabi::ob::Handle::from_raw(key),
+            class,
+            out,
+            room,
+            length,
+        )
     })
 }
 
@@ -1022,8 +1045,8 @@ fn query_key(key: *mut c_void) -> Result<(), &'static str> {
     let named = [
         query_key_info(root, 3, ROOM).is(ROOM, &name_form("\\REGISTRY"), 4, 0),
         query_key_info(system, 3, ROOM).is(ROOM, &name_form("\\REGISTRY\\MACHINE\\SYSTEM"), 4, 0),
-        ZwClose(root) == 0,
-        ZwClose(system) == 0,
+        ZwClose(nk_ntabi::ob::Handle::from_raw(root)) == 0,
+        ZwClose(nk_ntabi::ob::Handle::from_raw(system)) == 0,
     ];
     if named != [true; 4] {
         return Err("a key Windows has from the start is not named as Windows names it");
@@ -1031,10 +1054,10 @@ fn query_key(key: *mut c_void) -> Result<(), &'static str> {
     let (_, gone) = child(key, "Gone", None);
     let refused = [
         query_key_info(0x1234 as *mut c_void, 0, ROOM).refused(0xC000_0008),
-        ZwDeleteKey(gone) == 0,
+        ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(gone)) == 0,
         query_key_info(gone, 3, ROOM).refused(0xC000_017C),
         query_key_info(gone, 8, ROOM).refused(0xC000_017C),
-        ZwClose(gone) == 0,
+        ZwClose(nk_ntabi::ob::Handle::from_raw(gone)) == 0,
     ];
     if refused != [true; 5] {
         return Err("a key was described through no handle, or after it was deleted");
@@ -1048,7 +1071,14 @@ fn query_value_info(key: *mut c_void, name: &str, class: u32, room: usize) -> An
     // SAFETY: the buffer is `ROOM` bytes and the room no more; the name
     // outlives the call.
     answer(room, |out, room, length| unsafe {
-        ZwQueryValueKey(key, &raw const name, class, out, room, length)
+        ZwQueryValueKey(
+            nk_ntabi::ob::Handle::from_raw(key),
+            &raw const name,
+            class,
+            out,
+            room,
+            length,
+        )
     })
 }
 
@@ -1123,7 +1153,7 @@ fn times() -> Result<(), &'static str> {
         let read = [
             query(made, "V", 2, 28).0,
             enumerate_value(made, 0, 0, ROOM).status,
-            ZwClose(again) as u32,
+            ZwClose(nk_ntabi::ob::Handle::from_raw(again)) as u32,
         ];
         if read != [0; 3] || last_write(made) != written || last_write(services) != made_at.1 {
             return Err("reading or opening a key changed when it was last written");
@@ -1133,7 +1163,7 @@ fn times() -> Result<(), &'static str> {
         }
         if !stamps(made, &|| {
             let (status, sub) = child(made, "Sub", None);
-            ZwClose(sub);
+            ZwClose(nk_ntabi::ob::Handle::from_raw(sub));
             status == 0
         }) || !stamps(made, &|| remove(made, "Sub"))
         {
@@ -1141,9 +1171,11 @@ fn times() -> Result<(), &'static str> {
         }
         Ok(())
     })();
-    let gone = stamps(services, &|| ZwDeleteKey(made) == 0);
-    ZwClose(made);
-    ZwClose(services);
+    let gone = stamps(services, &|| {
+        ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(made)) == 0
+    });
+    ZwClose(nk_ntabi::ob::Handle::from_raw(made));
+    ZwClose(nk_ntabi::ob::Handle::from_raw(services));
     result?;
     if !gone {
         return Err("deleting a key did not stamp the key above it");
@@ -1762,7 +1794,7 @@ fn chain(from: &str, parts: &[&str]) -> Option<Vec<*mut c_void>> {
         if disposition == 1 {
             made.push(handle);
         } else {
-            ZwClose(handle);
+            ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
         }
     }
     Some(made)
@@ -1771,8 +1803,8 @@ fn chain(from: &str, parts: &[&str]) -> Option<Vec<*mut c_void>> {
 /// Delete the keys [`chain`] made, innermost first.
 fn unchain(made: Vec<*mut c_void>) -> bool {
     made.into_iter().rev().fold(true, |gone, handle| {
-        let deleted = ZwDeleteKey(handle);
-        ZwClose(handle);
+        let deleted = ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(handle));
+        ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
         gone && deleted == 0
     })
 }
@@ -2024,9 +2056,9 @@ fn namespace() -> Result<(), &'static str> {
         // A key made by one path is found by the others.
         let (created, new, disposition) = key("\\??\\NkRegistry\\System\\NkNamespace", null, true);
         let (found, same, _) = key("NkNamespace", system, false);
-        let deleted = ZwDeleteKey(new);
+        let deleted = ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(new));
         for handle in [system, by_link, by_directory, new, same] {
-            ZwClose(handle);
+            ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
         }
         if (direct, linked, below) != (0, 0, 0) {
             return Err("a key was not opened through the namespace by every path to it");
@@ -2053,7 +2085,7 @@ fn namespace() -> Result<(), &'static str> {
             root: Some(opened as u64),
             ..OpenRequest::new("System")
         });
-        ZwClose(opened);
+        ZwClose(nk_ntabi::ob::Handle::from_raw(opened));
         let mismatch = Err(0xC000_0024u32 as i32);
         if machine != 0 || by_name != mismatch || relative != mismatch {
             return Err("a key was opened as a file");
@@ -2061,7 +2093,7 @@ fn namespace() -> Result<(), &'static str> {
         Ok(())
     })();
     ob::remove_link(&wide("\\??\\NkRegistry"));
-    ZwClose(directory);
+    ZwClose(nk_ntabi::ob::Handle::from_raw(directory));
     result
 }
 
@@ -2082,7 +2114,7 @@ fn value_of(path: &str, name: &str) -> Result<(u32, Vec<u8>), u32> {
     // the call is told.
     let read = unsafe {
         ZwQueryValueKey(
-            handle,
+            nk_ntabi::ob::Handle::from_raw(handle),
             &raw const name,
             2,
             core::ptr::null_mut(),
@@ -2091,7 +2123,7 @@ fn value_of(path: &str, name: &str) -> Result<(u32, Vec<u8>), u32> {
         );
         let mut out = alloc::vec![0u8; needed as usize];
         let status = ZwQueryValueKey(
-            handle,
+            nk_ntabi::ob::Handle::from_raw(handle),
             &raw const name,
             2,
             out.as_mut_ptr(),
@@ -2100,7 +2132,7 @@ fn value_of(path: &str, name: &str) -> Result<(u32, Vec<u8>), u32> {
         );
         (status as u32, out)
     };
-    ZwClose(handle);
+    ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
     match read {
         (0, out) if out.len() >= 12 => Ok((
             u32::from_le_bytes([out[4], out[5], out[6], out[7]]),
@@ -2132,7 +2164,7 @@ fn control_set() -> Result<(), &'static str> {
         &alloc::format!("{control}\\Services"),
     ] {
         let (status, handle, _) = key(path, null, false);
-        ZwClose(handle);
+        ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
         if status != 0 {
             return Err("a key every system has is not there");
         }
@@ -2142,10 +2174,10 @@ fn control_set() -> Result<(), &'static str> {
     let (found, by_set, _) = key(&alloc::format!("{control}\\Services\\NkLink"), null, false);
     let written = set(by_set, "Through", 4, &7u32.to_le_bytes());
     let read = query(by_link, "Through", 2, 28);
-    let deleted = ZwDeleteKey(by_set);
+    let deleted = ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(by_set));
     let gone = key(&alloc::format!("{SERVICES}\\NkLink"), null, false).0;
     for handle in [by_link, by_set] {
-        ZwClose(handle);
+        ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
     }
     if (made, disposition, found) != (0, 1, 0) {
         return Err("a key made through CurrentControlSet is not in the control set");
@@ -2202,7 +2234,7 @@ fn hive_values() -> Result<(), &'static str> {
         core::ptr::null_mut(),
         false,
     );
-    ZwClose(last.1);
+    ZwClose(nk_ntabi::ob::Handle::from_raw(last.1));
     if (last.0, past.0) != (0, NOT_FOUND) {
         return Err("the hive's many subkeys of one key are not all there, or too many");
     }
@@ -2228,7 +2260,7 @@ fn hive_names() -> Result<(), &'static str> {
             core::ptr::null_mut(),
             false,
         );
-        ZwClose(handle);
+        ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
         if status != 0 {
             return Err("a key with a name outside ASCII was not found");
         }

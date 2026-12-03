@@ -152,7 +152,7 @@ pub extern "C" fn PsGetEffectiveServerSilo(silo: *mut c_void) -> *mut c_void {
 
 /// `PsGetThreadServerSilo`: return the server silo of `_thread` (`hvsocket.sys`).
 /// `_thread` is unused because NK has only the host silo (`null`).
-pub extern "C" fn PsGetThreadServerSilo(_thread: *mut c_void) -> *mut c_void {
+pub extern "C" fn PsGetThreadServerSilo(_thread: *mut crate::ke::thread::Thread) -> *mut c_void {
     core::ptr::null_mut()
 }
 
@@ -197,7 +197,7 @@ pub unsafe extern "C" fn PsGetJobSilo(job: *mut c_void, silo: *mut *mut c_void) 
 ///
 /// # Safety
 /// `job` is null or a live `Job` (`EJOB`).
-pub unsafe extern "C" fn PsGetJobSessionId(job: *mut c_void) -> u32 {
+pub unsafe extern "C" fn PsGetJobSessionId(job: *mut super::job::Job) -> u32 {
     // SAFETY: per the contract.
     unsafe { super::job::PsGetJobSessionId(job) }
 }
@@ -305,24 +305,24 @@ pub extern "C" fn PsSetJobProperty(
 /// `PsGetThreadProperty`: retrieve a property previously attached to `thread`
 /// under `key`, or null if absent.
 pub extern "C" fn PsGetThreadProperty(
-    thread: *mut c_void,
+    thread: *mut crate::ke::thread::Thread,
     key: *const c_void,
     flags: u32,
 ) -> *mut c_void {
     if flags & !1 != 0 {
         return core::ptr::null_mut();
     }
-    get_property(thread, key)
+    get_property(thread.cast(), key)
 }
 
 /// `PsSetThreadProperty`: attach or remove (`value == null`) a property on
 /// `thread`.
 pub extern "C" fn PsSetThreadProperty(
-    thread: *mut c_void,
+    thread: *mut crate::ke::thread::Thread,
     key: *const c_void,
     value: *mut c_void,
 ) -> NTSTATUS {
-    set_property(thread, key, value)
+    set_property(thread.cast(), key, value)
 }
 
 // ---- contexts and slots -------------------------------------------------
@@ -809,7 +809,7 @@ pub unsafe extern "C" fn PsUnregisterSiloMonitor(monitor: *mut c_void) {
 /// `file_object` (`mup.sys`). In NK's host silo, no server-silo override is
 /// attached, so this returns null.
 pub extern "C" fn IoGetSiloParameters(
-    _file_object: *mut core::ffi::c_void,
+    _file_object: *mut nk_ntabi::io::FILE_OBJECT,
 ) -> *mut core::ffi::c_void {
     core::ptr::null_mut()
 }
@@ -929,7 +929,7 @@ mod embedded_tests {
             return Err("PsGetJobSilo did not reject a non-job object cleanly");
         }
         // Live job object must succeed and report the host silo (null).
-        let mut job_h: *mut c_void = core::ptr::null_mut();
+        let mut job_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: kernel-mode job creation and cleanup.
         let jst = unsafe {
             crate::ps::job::NtCreateJobObject(&raw mut job_h, 0x001F_001F, core::ptr::null())
@@ -938,12 +938,12 @@ mod embedded_tests {
             return Err("NtCreateJobObject failed in PsGetJobSilo test");
         }
         let jref = crate::ob::handle::reference_for(
-            job_h as u64,
+            job_h.as_u64(),
             Some(&raw const object::JOB_TYPE),
             0,
             nk_ob::handles::Mode::Kernel,
         );
-        let _ = crate::ob::handle::close_for(job_h as u64, nk_ob::handles::Mode::Kernel);
+        let _ = crate::ob::handle::close_for(job_h.as_u64(), nk_ob::handles::Mode::Kernel);
         let (job_ob, _) = jref.map_err(|_| "PsGetJobSilo test failed to ref job")?;
         // SAFETY: `job_ob` keeps the live `JOB_TYPE` object alive.
         if unsafe { PsGetJobSilo(job_ob.body().cast(), &raw mut silo) } != STATUS_SUCCESS

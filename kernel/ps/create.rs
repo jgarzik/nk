@@ -5,8 +5,8 @@
 #![allow(non_snake_case)]
 
 use super::{job, process, session, user};
+use crate::ob::handle;
 use crate::ob::object::ObRef;
-use crate::ob::{handle, object};
 use crate::svc::capture;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -385,8 +385,8 @@ pub unsafe extern "C" fn PsCaptureUserProcessParameters(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtCreateUserProcess(
-    process_handle: *mut *mut c_void,
-    thread_handle: *mut *mut c_void,
+    process_handle: *mut nk_ntabi::ob::Handle,
+    thread_handle: *mut nk_ntabi::ob::Handle,
     process_desired_access: u32,
     thread_desired_access: u32,
     process_object_attributes: *const OBJECT_ATTRIBUTES,
@@ -626,10 +626,9 @@ pub unsafe extern "C" fn NtCreateUserProcess(
     }
 
     // Resolve parent process (default: current process).
-    let parent_ref: Option<ObRef> = if let Some(ph) = parent_handle {
-        match handle::reference_for(
-            ph,
-            Some(&raw const object::PROCESS_TYPE),
+    let parent_ref: Option<ObRef<process::Process>> = if let Some(ph) = parent_handle {
+        match handle::reference_typed::<process::Process>(
+            nk_ntabi::ob::Handle::from_u64(ph),
             PROCESS_CREATE_PROCESS,
             hmode,
         ) {
@@ -641,23 +640,20 @@ pub unsafe extern "C" fn NtCreateUserProcess(
     };
     let parent_ptr = parent_ref
         .as_ref()
-        .map_or_else(|| process::PsGetCurrentProcess().cast::<u8>(), ObRef::body);
+        .map_or_else(|| process::PsGetCurrentProcess(), ObRef::as_ptr);
 
     // Resolve optional explicit primary token (requires `TOKEN_ASSIGN_PRIMARY`,
     // `TokenType::Primary`, and `SeAssignPrimaryTokenPrivilege` in `UserMode`).
-    let token_ref: Option<ObRef> = if let Some(th) = token_handle {
-        let (r, _) = match handle::reference_for(
-            th,
-            Some(&raw const object::TOKEN_TYPE),
+    let token_ref: Option<ObRef<crate::se::token::TokenBody>> = if let Some(th) = token_handle {
+        let (r, _) = match handle::reference_typed::<crate::se::token::TokenBody>(
+            nk_ntabi::ob::Handle::from_u64(th),
             TOKEN_ASSIGN_PRIMARY,
             hmode,
         ) {
             Ok(found) => found,
             Err(st) => return st,
         };
-        // SAFETY: `r` is a live `TOKEN_TYPE` object.
-        if unsafe { crate::se::token::of(r.body()).token_type } != nk_se::token::TokenType::Primary
-        {
+        if r.token().token_type != nk_se::token::TokenType::Primary {
             return STATUS_BAD_TOKEN_TYPE;
         }
         let priv_ok = crate::se::access::SeSinglePrivilegeCheck(
@@ -671,24 +667,20 @@ pub unsafe extern "C" fn NtCreateUserProcess(
             // Windows `PspAssignPrimaryToken` / `SeIsChildTokenByPointer`:
             // allow assigning a child or sibling token without requiring
             // `SeAssignPrimaryTokenPrivilege`.
-            let mut subj =
-                core::mem::MaybeUninit::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>::zeroed();
-            // SAFETY: local `SECURITY_SUBJECT_CONTEXT`, released before return.
-            let assignable = unsafe {
-                crate::se::token::SeCaptureSubjectContext(subj.as_mut_ptr());
-                let eff = crate::se::token::effective_body(subj.as_ptr());
-                let ok = crate::se::token::is_child_or_sibling(eff, r.body());
-                if !ok && crate::kd::trace_miss() {
-                    let c_auth = crate::se::token::of(eff).authentication_id;
-                    let t_auth = crate::se::token::of(r.body()).authentication_id;
-                    let t_orig = crate::se::token::get_origin(r.body());
-                    kprintln!(
-                        "ps-token-deny: caller_auth={c_auth:#x} target_auth={t_auth:#x} target_origin={t_orig:#x}"
-                    );
-                }
-                crate::se::token::SeReleaseSubjectContext(subj.as_mut_ptr());
-                ok
-            };
+            let assignable = crate::ke::thread::CurrentThread::get()
+                .and_then(|t| t.effective_token())
+                .is_some_and(|(eff, _)| {
+                    let ok = eff.is_child_or_sibling(&r);
+                    if !ok && crate::kd::trace_miss() {
+                        let c_auth = eff.authentication_id();
+                        let t_auth = r.authentication_id();
+                        let t_orig = r.origin();
+                        kprintln!(
+                            "ps-token-deny: caller_auth={c_auth:#x} target_auth={t_auth:#x} target_origin={t_orig:#x}"
+                        );
+                    }
+                    ok
+                });
             if !assignable {
                 return STATUS_PRIVILEGE_NOT_HELD;
             }
@@ -699,11 +691,10 @@ pub unsafe extern "C" fn NtCreateUserProcess(
     };
 
     // Resolve optional job list before creating the process.
-    let mut job_refs: Vec<ObRef> = Vec::new();
+    let mut job_refs: Vec<ObRef<job::Job>> = Vec::new();
     for jh in job_handles {
-        match handle::reference_for(
-            jh,
-            Some(&raw const object::JOB_TYPE),
+        match handle::reference_typed::<job::Job>(
+            nk_ntabi::ob::Handle::from_u64(jh),
             JOB_OBJECT_ASSIGN_PROCESS,
             hmode,
         ) {
@@ -731,11 +722,10 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         }
         session::alloc_session_id()
     } else if let Some(ref tr) = token_ref {
-        // SAFETY: `tr` is a live `TOKEN_TYPE` object.
-        unsafe { crate::se::token::get_session_id(tr.body()) }
+        tr.session_id()
     } else {
         // SAFETY: `parent_ptr` is a live `EPROCESS`.
-        unsafe { process::PsGetProcessSessionId(parent_ptr.cast()) }
+        unsafe { process::PsGetProcessSessionId(parent_ptr) }
     };
     let inherit_handles = (process_flags & PROCESS_CREATE_FLAGS_INHERIT_HANDLES) != 0;
     // When `PS_ATTR_HANDLE_LIST` is supplied, suppress bulk handle inheritance
@@ -747,14 +737,10 @@ pub unsafe extern "C" fn NtCreateUserProcess(
     // `publish_cid` and `notify::dispatch_process` (eliminating UAF vs
     // concurrent `PsReferencePrimaryToken`).
     let explicit_token = if let Some(tr) = token_ref {
-        // SAFETY: `tr` is a live `TOKEN_TYPE` object.
-        let Some(dup_ptr) = (unsafe {
-            crate::se::token::duplicate(tr.body(), nk_se::token::TokenType::Primary, 0, false)
-        }) else {
+        let Some(dup) = tr.duplicate(nk_se::token::TokenType::Primary, 0, false) else {
             return STATUS_INSUFFICIENT_RESOURCES;
         };
-        // SAFETY: `duplicate` returned one owned reference.
-        Some(unsafe { ObRef::adopt(dup_ptr) })
+        Some(dup.into_untyped())
     } else {
         None
     };
@@ -776,7 +762,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
     };
     if let Some(sd) = proc_assigned_sd {
         // SAFETY: `proc_ref` is a live `PROCESS_TYPE` object.
-        if !unsafe { crate::ob::security::set(proc_ref.body(), &sd) } {
+        if !unsafe { crate::ob::security::set(proc_ref.as_ptr().cast(), &sd) } {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
@@ -786,20 +772,20 @@ pub unsafe extern "C" fn NtCreateUserProcess(
     // Run all post-creation setup with the initial thread suspended so any
     // failure (job assignment, bad output pointers, handle allocation) can roll
     // back cleanly without leaving a runnable or job-attached orphan process.
-    let setup_res = (|| -> Result<ObRef, NTSTATUS> {
+    let setup_res = (|| -> Result<ObRef<crate::ke::thread::Thread>, NTSTATUS> {
         // Duplicate `ConsoleHandle` (only when spawning from the current process,
         // matching Windows `PspSetupUserProcessAddressSpace` which shares the
         // console handle even without `OBJ_INHERIT`), inheritable standard I/O
         // handles (when not constrained by `PS_ATTR_HANDLE_LIST`), and any
         // inheritable `PS_ATTR_HANDLE_LIST` handles when `INHERIT_HANDLES` is set.
-        let same_parent = core::ptr::eq(parent_ptr, process::PsGetCurrentProcess().cast::<u8>());
+        let same_parent = core::ptr::eq(parent_ptr, process::PsGetCurrentProcess());
         if let Some(ref cp) = captured_params {
             if same_parent {
                 // SAFETY: `parent_ptr` and `proc_ref` are live `EPROCESS` objects.
                 unsafe {
                     handle::duplicate_into_child_same_slot(
                         parent_ptr,
-                        proc_ref.body(),
+                        proc_ref.as_ptr(),
                         cp.console_handle as u64,
                         false,
                     )
@@ -811,7 +797,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
                     unsafe {
                         handle::duplicate_into_child_same_slot(
                             parent_ptr,
-                            proc_ref.body(),
+                            proc_ref.as_ptr(),
                             h as u64,
                             true,
                         )
@@ -823,7 +809,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
             for &h in &explicit_handles {
                 // SAFETY: `parent_ptr` and `proc_ref` are live `EPROCESS` objects.
                 unsafe {
-                    handle::duplicate_into_child_same_slot(parent_ptr, proc_ref.body(), h, true)
+                    handle::duplicate_into_child_same_slot(parent_ptr, proc_ref.as_ptr(), h, true)
                 }?;
             }
         }
@@ -831,7 +817,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         // Bind process to its session record.
         if initial_session_id != 0 {
             // SAFETY: `proc_ref` is live.
-            let st = unsafe { session::set_process_session(proc_ref.body(), initial_session_id) };
+            let st = unsafe { session::set_process_session(proc_ref.as_ptr(), initial_session_id) };
             if !nt_success(st) {
                 return Err(st);
             }
@@ -840,7 +826,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         // Assign process to any requested jobs (or inherit parent's job if none listed).
         if let Some(first_job) = job_refs.first() {
             // SAFETY: both `first_job` and `proc_ref` are live.
-            let st = unsafe { job::assign_process(first_job.body(), proc_ref.body()) };
+            let st = unsafe { job::assign_process(first_job.as_ptr(), proc_ref.as_ptr()) };
             if !nt_success(st) {
                 return Err(st);
             }
@@ -848,7 +834,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
             // SAFETY: `parent_ptr` is live.
             if let Some(jr) = unsafe { process::reference_job(parent_ptr) } {
                 // SAFETY: both `jr` and `proc_ref` are live.
-                let st = unsafe { job::assign_process(jr.body(), proc_ref.body()) };
+                let st = unsafe { job::assign_process(jr.as_ptr(), proc_ref.as_ptr()) };
                 if !nt_success(st) {
                     return Err(st);
                 }
@@ -859,7 +845,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         // every output buffer and handle has succeeded.
         // SAFETY: `proc_ref` is a live user process.
         let (entry, peb_va, stack_reserve, stack_commit, image_info) =
-            match unsafe { process::user_state(proc_ref.body()) } {
+            match unsafe { process::user_state(proc_ref.as_ptr()) } {
                 Some(s) => (
                     s.entry_va,
                     s.peb_va,
@@ -872,7 +858,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         // SAFETY: `proc_ref` is live.
         let th_ref = unsafe {
             user::create_thread(
-                proc_ref.body(),
+                proc_ref.as_ptr(),
                 entry,
                 peb_va,
                 stack_reserve,
@@ -883,7 +869,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         }?;
         if let Some(sd) = thr_assigned_sd {
             // SAFETY: `th_ref` is a live `THREAD_TYPE` object.
-            if !unsafe { crate::ob::security::set(th_ref.body(), &sd) } {
+            if !unsafe { crate::ob::security::set(th_ref.as_ptr().cast(), &sd) } {
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
         }
@@ -891,13 +877,11 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         // Read child PID, TID, and TEB VA for output attributes.
         // SAFETY: `proc_ref` and `th_ref` are live.
         let (child_pid, child_tid, teb_va) = unsafe {
-            let pid = process::PsGetProcessId(proc_ref.body().cast());
-            let real_tid = crate::ke::thread::object_field::<[u64; 2]>(
-                th_ref.body().cast(),
-                nk_ntabi::thread::CID,
-            )
-            .read()[1];
-            let teb = process::PsGetThreadTeb(th_ref.body().cast());
+            let pid = process::PsGetProcessId(proc_ref.as_ptr());
+            let real_tid =
+                crate::ke::thread::object_field::<[u64; 2]>(th_ref.as_ptr(), nk_ntabi::thread::CID)
+                    .read()[1];
+            let teb = process::PsGetThreadTeb(th_ref.as_ptr());
             (
                 pid,
                 core::ptr::with_exposed_provenance_mut::<c_void>(real_tid as usize),
@@ -1010,7 +994,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         // SAFETY: `proc_ref` keeps the process alive.
         let ph = unsafe {
             handle::open_with(
-                proc_ref.body(),
+                proc_ref.as_ptr().cast(),
                 p_acc,
                 Attributes {
                     inherit: (proc_oa_attrs & OBJ_INHERIT) != 0,
@@ -1022,7 +1006,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         // SAFETY: `th_ref` keeps the thread alive.
         let th = match unsafe {
             handle::open_with(
-                th_ref.body(),
+                th_ref.as_ptr().cast(),
                 t_acc,
                 Attributes {
                     inherit: (thr_oa_attrs & OBJ_INHERIT) != 0,
@@ -1039,9 +1023,11 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         };
 
         // SAFETY: per the contract.
-        let wr_p = unsafe { capture::write(process_handle, ph as *mut c_void, mode) };
+        let wr_p =
+            unsafe { capture::write(process_handle, nk_ntabi::ob::Handle::from_u64(ph), mode) };
         // SAFETY: per the contract.
-        let wr_t = unsafe { capture::write(thread_handle, th as *mut c_void, mode) };
+        let wr_t =
+            unsafe { capture::write(thread_handle, nk_ntabi::ob::Handle::from_u64(th), mode) };
         if let Err(st) = wr_p.and(wr_t) {
             let _ = handle::close_for(ph, hmode);
             let _ = handle::close_for(th, hmode);
@@ -1057,14 +1043,14 @@ pub unsafe extern "C" fn NtCreateUserProcess(
             // Roll back the partially created process: terminate/reap the
             // suspended initial thread, close child handles, and detach jobs.
             // SAFETY: `proc_ref` is a live non-System `EPROCESS`.
-            unsafe { user::mark_process_terminated(proc_ref.body(), STATUS_CANCELLED) };
+            unsafe { user::mark_process_terminated(proc_ref.as_ptr(), STATUS_CANCELLED) };
             return st;
         }
     };
 
     if !caller_suspended {
         // SAFETY: `th_ref` is a live suspended `ETHREAD`.
-        unsafe { crate::ke::thread::resume_thread(th_ref.body().cast()) };
+        unsafe { crate::ke::thread::resume_thread(th_ref.as_ptr()) };
     }
     STATUS_SUCCESS
 }

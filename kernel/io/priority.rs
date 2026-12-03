@@ -93,7 +93,10 @@ pub unsafe extern "C" fn IoUnregisterPriorityCallback(driver: *mut DRIVER_OBJECT
 /// `IoBoostThreadIo`: temporarily boost I/O priority for `thread` (`fvevol.sys`).
 /// Parameters are unused while NK schedules all I/O uniformly.
 #[allow(non_snake_case)]
-pub extern "C" fn IoBoostThreadIo(_thread: *mut core::ffi::c_void, _flags: u32) -> NTSTATUS {
+pub extern "C" fn IoBoostThreadIo(
+    _thread: *mut crate::ke::thread::Thread,
+    _flags: u32,
+) -> NTSTATUS {
     STATUS_SUCCESS
 }
 
@@ -125,7 +128,7 @@ pub extern "C" fn IoSetAdapterCryptoEngineExtension(
 /// engine extension (`fvevol.sys`). `_device` is unused while inline crypto
 /// hardware is absent.
 #[allow(non_snake_case)]
-pub extern "C" fn IoClearAdapterCryptoEngineExtension(_device: *mut core::ffi::c_void) {}
+pub extern "C" fn IoClearAdapterCryptoEngineExtension(_device: *mut nk_ntabi::io::DEVICE_OBJECT) {}
 
 /// Pool tag for SFIO stream identifiers (`IoAllocateSfioStreamIdentifier`).
 const TAG_SFIO: u32 = u32::from_le_bytes(*b"SfIo");
@@ -138,7 +141,7 @@ const TAG_SFIO: u32 = u32::from_le_bytes(*b"SfIo");
 /// `file_object` is a live `FILE_OBJECT`; `status` is null or writable.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn IoAllocateSfioStreamIdentifier(
-    file_object: *mut core::ffi::c_void,
+    file_object: *mut nk_ntabi::io::FILE_OBJECT,
     length: u32,
     signature: *mut core::ffi::c_void,
     status: *mut NTSTATUS,
@@ -153,7 +156,7 @@ pub unsafe extern "C" fn IoAllocateSfioStreamIdentifier(
         set_status(STATUS_INVALID_PARAMETER);
         return core::ptr::null_mut();
     }
-    let Some(ext) = super::file::ext(file_object.cast()) else {
+    let Some(ext) = super::file::ext(file_object) else {
         set_status(STATUS_INVALID_PARAMETER);
         return core::ptr::null_mut();
     };
@@ -201,13 +204,13 @@ pub unsafe extern "C" fn IoAllocateSfioStreamIdentifier(
 /// look up the SFIO stream identifier block for `(file_object, signature)`, or null.
 #[allow(non_snake_case)]
 pub extern "C" fn IoGetSfioStreamIdentifier(
-    file_object: *mut core::ffi::c_void,
+    file_object: *mut nk_ntabi::io::FILE_OBJECT,
     signature: *mut core::ffi::c_void,
 ) -> *mut core::ffi::c_void {
     if file_object.is_null() || signature.is_null() {
         return core::ptr::null_mut();
     }
-    let Some(ext) = super::file::ext(file_object.cast()) else {
+    let Some(ext) = super::file::ext(file_object) else {
         return core::ptr::null_mut();
     };
     let sig = signature.addr();
@@ -224,13 +227,13 @@ pub extern "C" fn IoGetSfioStreamIdentifier(
 /// remove and free the SFIO stream identifier block for `(file_object, signature)`.
 #[allow(non_snake_case)]
 pub extern "C" fn IoFreeSfioStreamIdentifier(
-    file_object: *mut core::ffi::c_void,
+    file_object: *mut nk_ntabi::io::FILE_OBJECT,
     signature: *mut core::ffi::c_void,
 ) -> NTSTATUS {
     if file_object.is_null() || signature.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(ext) = super::file::ext(file_object.cast()) else {
+    let Some(ext) = super::file::ext(file_object) else {
         return STATUS_INVALID_PARAMETER;
     };
     let sig = signature.addr();

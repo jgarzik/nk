@@ -429,7 +429,7 @@ fn device() -> Result<(), &'static str> {
             if IoCreateDevice(driver, 0, core::ptr::null(), 0x22, 0, 0, &raw mut dev) != 0 {
                 return Err("no device");
             }
-            let mut wrong = core::ptr::dangling_mut::<c_void>();
+            let mut wrong = nk_ntabi::ob::Handle::from_raw(core::ptr::dangling_mut::<c_void>());
             let status = ObOpenObjectByPointer(
                 dev.cast(),
                 0x200,
@@ -442,7 +442,7 @@ fn device() -> Result<(), &'static str> {
             if status as u32 != 0xC000_0024 || !wrong.is_null() {
                 return Err("a device was opened as an event");
             }
-            let mut handle = core::ptr::null_mut();
+            let mut handle = nk_ntabi::ob::Handle::NULL;
             if ObOpenObjectByPointer(
                 dev.cast(),
                 0x200,
@@ -541,7 +541,11 @@ fn device() -> Result<(), &'static str> {
             RtlSetDaclSecurityDescriptor(sd_ptr, 1, damaged.as_mut_ptr().cast(), 0);
             let bad_list = ZwSetSecurityObject(handle, DACL, sd_ptr.cast()) as u32;
             RtlSetDaclSecurityDescriptor(sd_ptr, 1, acl.as_mut_ptr().cast(), 0);
-            let no_handle = ZwSetSecurityObject(0x1234 as *mut c_void, DACL, sd_ptr.cast()) as u32;
+            let no_handle = ZwSetSecurityObject(
+                nk_ntabi::ob::Handle::from_usize(0x1234),
+                DACL,
+                sd_ptr.cast(),
+            ) as u32;
             let nothing = ZwSetSecurityObject(handle, DACL, core::ptr::null()) as u32;
             sd_ptr.cast::<u8>().write(7);
             let revision = ZwSetSecurityObject(handle, DACL, sd_ptr.cast()) as u32;
@@ -557,7 +561,7 @@ fn device() -> Result<(), &'static str> {
             // Non-device objects store their descriptor in `ob::security`
             // (e.g. `ndis.sys` sets a DACL on its directory/section handles)
             // and free it when the object goes.
-            let mut ev = core::ptr::null_mut();
+            let mut ev = nk_ntabi::ob::Handle::NULL;
             if crate::ob::event::ZwCreateEvent(&raw mut ev, 0x001F_0003, core::ptr::null(), 0, 0)
                 != 0
             {

@@ -403,7 +403,7 @@ pub fn set_priority_test() -> Result<(), &'static str> {
     let before = count();
     TRACE.store(0, Ordering::Relaxed);
     let me = pcr::current_processor() as usize;
-    let this = current().cast::<core::ffi::c_void>();
+    let this = current();
     // SAFETY: the calling thread, here and below.
     let was = unsafe { KeSetPriorityThread(this, 16) };
     // Created below this thread, neither runs yet.

@@ -1350,7 +1350,7 @@ pub unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
         Status: 0,
         Information: 0,
     };
-    let mut handle: *mut core::ffi::c_void = core::ptr::null_mut();
+    let mut handle = nk_ntabi::ob::Handle::NULL;
     // SAFETY: all pointers refer to local stack structures valid for the call.
     let status = unsafe {
         crate::io::zwfile::ZwCreateFile(
@@ -1368,7 +1368,7 @@ pub unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
         )
     };
     if status == STATUS_SUCCESS && !handle.is_null() {
-        crate::ob::handle::close(handle.addr() as u64);
+        crate::ob::handle::close(handle.as_u64());
     }
     status
 }

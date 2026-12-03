@@ -191,8 +191,8 @@ pub unsafe extern "C" fn FsRtlTeardownPerStreamContexts(header: *mut FSRTL_ADVAN
 
 /// [`FsRtlIsSystemPagingFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlissystempagingfile):
 /// whether `file` is one of the system's active paging files (`1` or `0`).
-pub extern "C" fn FsRtlIsSystemPagingFile(file: *const core::ffi::c_void) -> u32 {
-    u32::from(crate::mm::pagefile::is_paging_file(file.cast_mut().cast()))
+pub extern "C" fn FsRtlIsSystemPagingFile(file: *const nk_ntabi::io::FILE_OBJECT) -> u32 {
+    u32::from(crate::mm::pagefile::is_paging_file(file.cast_mut()))
 }
 
 /// The control code `FsRtlGetVirtualDiskNestingLevel` asks a disk with
@@ -387,7 +387,7 @@ pub extern "C" fn FsRtlSetDriverBacking(
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn FsRtlCreateSectionForDataScan(
     section_handle: *mut *mut core::ffi::c_void,
-    section_object: *mut *mut core::ffi::c_void,
+    section_object: *mut *mut crate::mm::section::Section,
     section_file_size: *mut i64,
     file_object: *mut nk_ntabi::io::FILE_OBJECT,
     desired_access: u32,
@@ -401,7 +401,7 @@ pub unsafe extern "C" fn FsRtlCreateSectionForDataScan(
     if section_handle.is_null() || section_object.is_null() || file_object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut sec_obj: *mut core::ffi::c_void = core::ptr::null_mut();
+    let mut sec_obj: *mut crate::mm::section::Section = core::ptr::null_mut();
     // SAFETY: per caller contract.
     let st = unsafe {
         crate::mm::view::MmCreateSection(
@@ -411,18 +411,18 @@ pub unsafe extern "C" fn FsRtlCreateSectionForDataScan(
             maximum_size,
             section_page_protection,
             allocation_attributes,
-            core::ptr::null_mut(),
+            nk_ntabi::ob::Handle::NULL,
             file_object,
         )
     };
     if nt_error(st) {
         return st;
     }
-    let mut handle_out: *mut core::ffi::c_void = core::ptr::null_mut();
+    let mut handle_out = nk_ntabi::ob::Handle::NULL;
     // SAFETY: `sec_obj` is a referenced kernel section object.
     let st_h = unsafe {
         crate::ob::handle::ObOpenObjectByPointer(
-            sec_obj,
+            sec_obj.cast(),
             0x200, // OBJ_KERNEL_HANDLE
             core::ptr::null_mut(),
             desired_access,
@@ -455,7 +455,7 @@ pub unsafe extern "C" fn FsRtlCreateSectionForDataScan(
     }
     // SAFETY: caller-supplied writable pointers.
     unsafe {
-        section_handle.write_unaligned(handle_out);
+        section_handle.write_unaligned(handle_out.as_raw());
         section_object.write_unaligned(sec_obj);
     }
     STATUS_SUCCESS
@@ -687,7 +687,7 @@ pub extern "C" fn FsRtlGetCurrentProcessLoaderList() -> *mut nk_ntabi::ke::LIST_
 }
 
 /// `FsRtlIs32BitProcess`: true (`1`) if `process` is a WoW64 32-bit process, `0` on native 64-bit.
-pub extern "C" fn FsRtlIs32BitProcess(_process: *mut core::ffi::c_void) -> u8 {
+pub extern "C" fn FsRtlIs32BitProcess(_process: *mut crate::ps::process::Process) -> u8 {
     0
 }
 

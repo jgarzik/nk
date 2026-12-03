@@ -317,7 +317,7 @@ pub unsafe fn init_thread(thread: *mut thread::Thread) {
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn KeInitializeApc(
     apc: *mut KAPC,
-    target: *mut c_void,
+    target: *mut thread::Thread,
     environment: u32,
     kernel: Option<PKKERNEL_ROUTINE>,
     rundown: Option<PKRUNDOWN_ROUTINE>,
@@ -328,14 +328,14 @@ pub unsafe extern "C" fn KeInitializeApc(
     // SAFETY: per the contract.
     unsafe {
         let index = if environment == u32::from(apc_environment::CURRENT) {
-            thread::object_field::<u8>(target.cast(), APC_STATE_INDEX).read()
+            thread::object_field::<u8>(target, APC_STATE_INDEX).read()
         } else {
             environment as u8
         };
         (&raw mut (*apc).Type).write(APC_OBJECT);
         (&raw mut (*apc).Size).write(size_of::<KAPC>() as u8);
         (&raw mut (*apc).ApcStateIndex).write(index);
-        (&raw mut (*apc).Thread).write(target);
+        (&raw mut (*apc).Thread).write(target.cast());
         (&raw mut (*apc).KernelRoutine).write(kernel);
         (&raw mut (*apc).RundownRoutine).write(rundown);
         (&raw mut (*apc).NormalRoutine).write(normal);
@@ -855,7 +855,7 @@ pub extern "C" fn NtTestAlert() -> NTSTATUS {
 
 /// `NtQueueApcThread`: queue a user-mode APC to the thread named by `thread_handle`.
 pub extern "C" fn NtQueueApcThread(
-    thread_handle: *mut c_void,
+    thread_handle: nk_ntabi::ob::Handle,
     apc_routine: *mut c_void,
     apc_arg1: *mut c_void,
     apc_arg2: *mut c_void,
@@ -863,7 +863,7 @@ pub extern "C" fn NtQueueApcThread(
 ) -> NTSTATUS {
     NtQueueApcThreadEx(
         thread_handle,
-        core::ptr::null_mut(),
+        nk_ntabi::ob::Handle::NULL,
         apc_routine,
         apc_arg1,
         apc_arg2,
@@ -878,7 +878,7 @@ pub extern "C" fn NtQueueApcThread(
 /// `target` must be a live `ETHREAD` pointer; `apc_routine` must be a non-null
 /// Ring 3 entry address invoked only via `KiUserApcDispatcher`.
 pub unsafe fn queue_user_apc_to_thread(
-    target: *mut c_void,
+    target: *mut thread::Thread,
     apc_routine: *mut c_void,
     apc_arg1: *mut c_void,
     apc_arg2: *mut c_void,
@@ -924,7 +924,7 @@ pub unsafe fn queue_user_apc_to_thread(
 /// `target` must be a live `ETHREAD` pointer; `apc_routine` must be a valid
 /// kernel-mode `PKNORMAL_ROUTINE`.
 pub unsafe fn queue_kernel_apc_to_thread(
-    target: *mut c_void,
+    target: *mut thread::Thread,
     apc_routine: *mut c_void,
     apc_arg1: *mut c_void,
     apc_arg2: *mut c_void,
@@ -966,38 +966,26 @@ pub unsafe fn queue_kernel_apc_to_thread(
 /// `NtQueueApcThreadEx`: queue a user-mode APC (special user APCs with
 /// `reserve_handle == 1` are also supported as normal user APCs).
 pub extern "C" fn NtQueueApcThreadEx(
-    thread_handle: *mut c_void,
-    _reserve_handle: *mut c_void,
+    thread_handle: nk_ntabi::ob::Handle,
+    _reserve_handle: nk_ntabi::ob::Handle,
     apc_routine: *mut c_void,
     apc_arg1: *mut c_void,
     apc_arg2: *mut c_void,
     apc_arg3: *mut c_void,
 ) -> NTSTATUS {
-    use crate::ob::{handle, object};
+    use crate::ob::handle;
     const THREAD_SET_CONTEXT: u32 = 0x0010;
     if apc_routine.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
     let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
-    let (target, _) = match handle::reference_for(
-        thread_handle as u64,
-        Some(&raw const object::THREAD_TYPE),
-        THREAD_SET_CONTEXT,
-        mode,
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
+    let (target, _) =
+        match handle::reference_typed::<thread::Thread>(thread_handle, THREAD_SET_CONTEXT, mode) {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
     // SAFETY: `target` holds a live `ETHREAD` reference; `apc_routine` checked non-null.
-    unsafe {
-        queue_user_apc_to_thread(
-            target.body().cast(),
-            apc_routine,
-            apc_arg1,
-            apc_arg2,
-            apc_arg3,
-        )
-    }
+    unsafe { queue_user_apc_to_thread(target.as_ptr(), apc_routine, apc_arg1, apc_arg2, apc_arg3) }
 }
 
 // ---- tests --------------------------------------------------------------
@@ -1068,7 +1056,7 @@ mod embedded_tests {
         unsafe {
             KeInitializeApc(
                 apc,
-                target.cast(),
+                target,
                 u32::from(apc_environment::ORIGINAL),
                 Some(kernel_note),
                 None,

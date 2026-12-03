@@ -52,16 +52,21 @@ use nk_ntabi::ob::OBJ_PERMANENT;
 
 /// The body of a callback object.
 #[repr(C)]
-struct Callback {
+pub struct Callback {
     /// The registrations, oldest first.
     registrations: LIST_ENTRY,
     /// Whether more than one routine may be registered.
     allow_multiple: bool,
 }
 
+// SAFETY: `CALLBACK_TYPE` bodies are `Callback` initialized before publication.
+unsafe impl object::TypedBody for Callback {
+    const TYPE: &'static object::ObjectType = &object::CALLBACK_TYPE;
+}
+
 /// One registered routine.
 #[repr(C)]
-struct Registration {
+pub struct Registration {
     /// First: a registration is found from its place in the list.
     links: LIST_ENTRY,
     /// The object, which the registration holds a reference to.
@@ -98,7 +103,7 @@ fn wide(text: &str) -> alloc::vec::Vec<u16> {
 
 /// A new callback object, with one reference: unnamed, or to be given
 /// the name `leaf` in a directory.
-fn create(leaf: Option<&[u16]>, allow_multiple: bool) -> Option<*mut u8> {
+fn create(leaf: Option<&[u16]>, allow_multiple: bool) -> Option<*mut Callback> {
     let size = size_of::<Callback>();
     let body = match leaf {
         Some(leaf) => object::create_named(&object::CALLBACK_TYPE, size, leaf),
@@ -115,20 +120,20 @@ fn create(leaf: Option<&[u16]>, allow_multiple: bool) -> Option<*mut u8> {
         });
         (&raw mut (*callback).allow_multiple).write(allow_multiple);
     }
-    Some(body)
+    Some(callback)
 }
 
 /// Make a callback object that has the name `path` for good. The
 /// namespace keeps the reference the object was made with.
-fn create_permanent(path: &[u16], allow_multiple: bool) -> Result<*mut u8, NTSTATUS> {
+fn create_permanent(path: &[u16], allow_multiple: bool) -> Result<*mut Callback, NTSTATUS> {
     let body = create(Some(ob::leaf(path)), allow_multiple).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     // SAFETY: made above with the path's last component as its name;
     // its reference is never given up.
-    match unsafe { ob::insert(path, body) } {
+    match unsafe { ob::insert(path, body.cast()) } {
         STATUS_SUCCESS => Ok(body),
         status => {
             // SAFETY: the creating reference; the object has no name.
-            unsafe { object::dereference(body) };
+            unsafe { object::dereference(body.cast()) };
             Err(status)
         }
     }
@@ -139,7 +144,7 @@ pub fn init() -> Result<(), &'static str> {
     for (slot, name) in SYSTEM_OBJECTS.iter().zip(SYSTEM) {
         let body = create_permanent(&wide(name), true)
             .map_err(|_| "cannot make the system's callback objects")?;
-        slot.store(body.cast(), core::sync::atomic::Ordering::Release);
+        slot.store(body, core::sync::atomic::Ordering::Release);
     }
     Ok(())
 }
@@ -183,7 +188,7 @@ pub fn check_range_unused(base: u64, end: u64) -> usize {
 /// `callback_object` is writable and `object_attributes` points to
 /// initialised `OBJECT_ATTRIBUTES`.
 pub unsafe extern "C" fn ExCreateCallback(
-    callback_object: *mut *mut c_void,
+    callback_object: *mut *mut Callback,
     object_attributes: *const OBJECT_ATTRIBUTES,
     create: u8,
     allow_multiple_callbacks: u8,
@@ -232,7 +237,7 @@ pub unsafe extern "C" fn ExCreateCallback(
             create_permanent(path, allow_multiple).inspect(|&body| {
                 // SAFETY: the namespace holds the object; this is the
                 // caller's reference.
-                unsafe { object::reference(body) };
+                unsafe { object::reference(body.cast()) };
             })
         }
         _ => self::create(None, allow_multiple).ok_or(STATUS_INSUFFICIENT_RESOURCES),
@@ -240,7 +245,7 @@ pub unsafe extern "C" fn ExCreateCallback(
     match made {
         Ok(body) => {
             // SAFETY: per the contract.
-            unsafe { callback_object.write_unaligned(body.cast()) };
+            unsafe { callback_object.write_unaligned(body) };
             STATUS_SUCCESS
         }
         Err(status) => status,
@@ -257,11 +262,11 @@ pub unsafe extern "C" fn ExCreateCallback(
 /// `callback_object` is a callback object the caller holds a reference
 /// to; the routine may be called so until it is unregistered.
 pub unsafe extern "C" fn ExRegisterCallback(
-    callback_object: *mut c_void,
+    callback_object: *mut Callback,
     callback_function: *const c_void,
     callback_context: *mut c_void,
-) -> *mut c_void {
-    let callback = callback_object.cast::<Callback>();
+) -> *mut Registration {
+    let callback = callback_object;
     let registration = pool::alloc(size_of::<Registration>(), TAG).cast::<Registration>();
     if registration.is_null() {
         return core::ptr::null_mut();
@@ -293,7 +298,7 @@ pub unsafe extern "C" fn ExRegisterCallback(
         }
     };
     if registered {
-        return registration.cast();
+        return registration;
     }
     // SAFETY: the reference and the block taken above.
     unsafe {
@@ -311,8 +316,8 @@ pub unsafe extern "C" fn ExRegisterCallback(
 /// # Safety
 /// `callback_registration` came from `ExRegisterCallback` and is
 /// unregistered once.
-pub unsafe extern "C" fn ExUnregisterCallback(callback_registration: *mut c_void) {
-    let registration = callback_registration.cast::<Registration>();
+pub unsafe extern "C" fn ExUnregisterCallback(callback_registration: *mut Registration) {
+    let registration = callback_registration;
     let mut storage = MaybeUninit::<KEVENT>::uninit();
     let event = storage.as_mut_ptr();
     // SAFETY: per the contract; the registration is live until this
@@ -385,14 +390,14 @@ unsafe fn abandoned(registration: *mut c_void) {
 /// `callback_object` is null or a callback object the caller holds a
 /// reference to.
 pub unsafe extern "C" fn ExNotifyCallback(
-    callback_object: *mut c_void,
+    callback_object: *mut Callback,
     argument1: *mut c_void,
     argument2: *mut c_void,
 ) {
     if callback_object.is_null() {
         return;
     }
-    let callback = callback_object.cast::<Callback>();
+    let callback = callback_object;
     // An event owed to a thread unregistering, set at the next moment
     // the lock is not held.
     let mut owed = core::ptr::null_mut::<KEVENT>();
@@ -473,7 +478,7 @@ pub fn self_test() -> Result<u32, &'static str> {
     };
     TALLY.store(0, Ordering::Release);
     // `ExCreateCallback` with attributes that name `name`, or nothing.
-    let open = |out: *mut *mut c_void, name: *const UNICODE_STRING, create: u8, many: u8| {
+    let open = |out: *mut *mut Callback, name: *const UNICODE_STRING, create: u8, many: u8| {
         let attributes = attributes(name);
         // SAFETY: `out` is a local of the test's, and the attributes are
         // initialised.
@@ -485,11 +490,11 @@ pub fn self_test() -> Result<u32, &'static str> {
         // The system's object, by name, without creating.
         let mut name = wide("\\Callback\\PowerState");
         let name = counted(&mut name);
-        let mut system = none;
+        let mut system = core::ptr::null_mut::<Callback>();
         if open(&raw mut system, &raw const name, 0, 1) != STATUS_SUCCESS || system.is_null() {
             return Err("\\Callback\\PowerState was not found by name");
         }
-        let mut again = none;
+        let mut again = core::ptr::null_mut::<Callback>();
         let found = open(&raw mut again, &raw const name, 1, 1);
         if found == STATUS_SUCCESS {
             object::dereference(again.cast());
@@ -500,7 +505,7 @@ pub fn self_test() -> Result<u32, &'static str> {
         }
         let mut absent = wide("\\Callback\\NkNoSuchCallback");
         let absent = counted(&mut absent);
-        let mut nothing = none;
+        let mut nothing = core::ptr::null_mut::<Callback>();
         if open(&raw mut nothing, &raw const absent, 0, 1) != STATUS_OBJECT_NAME_NOT_FOUND
             || open(&raw mut nothing, core::ptr::null(), 0, 1) != STATUS_UNSUCCESSFUL
         {
@@ -508,7 +513,7 @@ pub fn self_test() -> Result<u32, &'static str> {
         }
 
         // An object of the test's own, for many routines.
-        let mut many = none;
+        let mut many = core::ptr::null_mut::<Callback>();
         if open(&raw mut many, core::ptr::null(), 1, 1) != STATUS_SUCCESS {
             return Err("ExCreateCallback did not make an unnamed object");
         }
@@ -535,7 +540,7 @@ pub fn self_test() -> Result<u32, &'static str> {
             ExUnregisterCallback(second);
         }
         ExNotifyCallback(many, number(1), none);
-        ExNotifyCallback(none, none, none);
+        ExNotifyCallback(core::ptr::null_mut(), none, none);
         let nobody = TALLY.swap(0, Ordering::AcqRel);
         object::dereference(many.cast());
         result?;
@@ -544,7 +549,7 @@ pub fn self_test() -> Result<u32, &'static str> {
         }
 
         // An object for one routine takes one.
-        let mut single = none;
+        let mut single = core::ptr::null_mut::<Callback>();
         if open(&raw mut single, core::ptr::null(), 1, 0) != STATUS_SUCCESS {
             return Err("ExCreateCallback did not make an object for one routine");
         }

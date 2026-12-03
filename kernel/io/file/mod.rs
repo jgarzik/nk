@@ -353,16 +353,16 @@ pub fn reference_file_for_io(
     handle: u64,
     mode: i8,
     needs: Needs,
-) -> Result<(ObRef, u32), NTSTATUS> {
+) -> Result<(ObRef<FILE_OBJECT>, u32), NTSTATUS> {
     let (hmode, all) = match (mode, needs) {
         (KERNEL_MODE, _) => (Mode::Kernel, 0),
         (_, Needs::All(mask)) => (Mode::User, mask),
         (_, Needs::Any(_) | Needs::Write) => (Mode::User, 0),
     };
     let (body, information) =
-        handle::reference_for(handle, Some(&raw const object::FILE_TYPE), all, hmode)?;
+        handle::reference_typed::<FILE_OBJECT>(nk_ntabi::ob::Handle::from_u64(handle), all, hmode)?;
     // SAFETY: an open file, referenced just above.
-    let flags = unsafe { (*body.cast::<FILE_OBJECT>()).Flags };
+    let flags = unsafe { (*body.as_ptr()).Flags };
     if hmode == Mode::User {
         match needs {
             Needs::Write if !may_write(information.granted, flags) => {
@@ -386,7 +386,7 @@ pub(super) fn file_for(
     needs: Needs,
 ) -> Result<(*mut FILE_OBJECT, u32), IoError> {
     let (body, granted) = reference_file_for_io(handle, mode, needs).map_err(IoError::Handle)?;
-    Ok((body.into_raw().cast(), granted))
+    Ok((body.into_typed_raw(), granted))
 }
 
 /// A requestor's buffer, as a system service is given it: an address

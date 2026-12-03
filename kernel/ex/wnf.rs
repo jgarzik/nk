@@ -21,6 +21,7 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ex::wnf;
 use nk_ntabi::ke::KEVENT;
+use nk_ntabi::ob::Handle;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL,
     STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NO_MORE_ENTRIES,
@@ -84,13 +85,13 @@ struct UserWnfSub {
 struct EventRef(usize);
 
 impl EventRef {
-    fn from_obref(r: ObRef) -> Self {
-        Self(r.into_raw().expose_provenance())
+    fn from_obref(r: ObRef<nk_ntabi::ke::KEVENT>) -> Self {
+        Self(r.into_typed_raw().expose_provenance())
     }
 
-    fn clone_obref(&self) -> ObRef {
+    fn clone_obref(&self) -> ObRef<nk_ntabi::ke::KEVENT> {
         // SAFETY: `self.0` holds a live referenced `EVENT_TYPE` object under `WNF_TABLE`.
-        unsafe { ObRef::new(core::ptr::with_exposed_provenance_mut(self.0)) }
+        unsafe { ObRef::new_typed(core::ptr::with_exposed_provenance_mut(self.0)) }
     }
 }
 
@@ -125,7 +126,7 @@ impl WnfTable {
         }
     }
 
-    fn event_for(&self, pid: u64) -> Option<ObRef> {
+    fn event_for(&self, pid: u64) -> Option<ObRef<KEVENT>> {
         self.proc_events
             .iter()
             .find(|p| p.pid == pid)
@@ -149,10 +150,10 @@ static WNF_TABLE: PushLock<WnfTable> =
     PushLock::ranked(crate::ex::pushlock::PassiveRank::WnfTable, WnfTable::new());
 static NEXT_WNF_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn signal_events(events: Vec<ObRef>) {
+fn signal_events(events: Vec<ObRef<KEVENT>>) {
     for ev in events {
-        // SAFETY: `ev` is a live referenced `EVENT_TYPE` whose body starts with `KEVENT`.
-        unsafe { wait::KeSetEvent(ev.body().cast::<KEVENT>(), 0, 0) };
+        // SAFETY: `ev` is a live referenced `EVENT_TYPE` whose body is `KEVENT`.
+        unsafe { wait::KeSetEvent(ev.as_ptr(), 0, 0) };
     }
 }
 
@@ -341,8 +342,8 @@ pub fn on_process_exit(pid: u64) {
             let Some(ev) = next_ev else {
                 break;
             };
-            // SAFETY: `ev` is a live referenced `EVENT_TYPE` whose body starts with `KEVENT`.
-            unsafe { wait::KeSetEvent(ev.body().cast::<KEVENT>(), 0, 0) };
+            // SAFETY: `ev` is a live referenced `EVENT_TYPE` whose body is `KEVENT`.
+            unsafe { wait::KeSetEvent(ev.as_ptr(), 0, 0) };
         }
     }
 }
@@ -1153,7 +1154,7 @@ pub unsafe extern "C" fn NtGetCompleteWnfStateSubscription(
 
 /// `NtSetWnfProcessNotificationEvent`: bind (or clear) the calling process's
 /// WNF notification `KEVENT` handle.
-pub extern "C" fn NtSetWnfProcessNotificationEvent(notification_event: *mut c_void) -> NTSTATUS {
+pub extern "C" fn NtSetWnfProcessNotificationEvent(notification_event: Handle) -> NTSTATUS {
     let hmode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
     let pid = caller_pid();
     if notification_event.is_null() {
@@ -1167,9 +1168,8 @@ pub extern "C" fn NtSetWnfProcessNotificationEvent(notification_event: *mut c_vo
         drop(old);
         return STATUS_SUCCESS;
     }
-    let ev_ref = match crate::ob::handle::reference_for(
-        notification_event as u64,
-        Some(&raw const crate::ob::object::EVENT_TYPE),
+    let ev_ref = match crate::ob::handle::reference_typed::<nk_ntabi::ke::KEVENT>(
+        notification_event,
         0x2,
         hmode,
     ) {
@@ -1179,10 +1179,7 @@ pub extern "C" fn NtSetWnfProcessNotificationEvent(notification_event: *mut c_vo
     let (old, wake) = {
         let mut g = WNF_TABLE.lock();
         let has_pending = g.subs.iter().any(|s| s.pid == pid && s.pending_mask != 0);
-        let wake = has_pending.then(|| {
-            // SAFETY: `ev_ref` is live.
-            unsafe { ObRef::new(ev_ref.body()) }
-        });
+        let wake = has_pending.then(|| ev_ref.clone_ref());
         let new_er = EventRef::from_obref(ev_ref);
         let old = if let Some(slot) = g.proc_events.iter_mut().find(|p| p.pid == pid) {
             Some(core::mem::replace(&mut slot.event, new_er))

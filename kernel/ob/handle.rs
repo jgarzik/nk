@@ -113,7 +113,7 @@ pub fn create_table() -> Option<*mut HandleTable> {
 /// # Safety
 /// `process` is the owning `EPROCESS`; `table` was returned by [`create_table`]
 /// and is no longer reachable from any live thread.
-pub unsafe fn destroy_table(process: *mut u8, table: *mut HandleTable) {
+pub unsafe fn destroy_table(process: *mut crate::ps::process::Process, table: *mut HandleTable) {
     if table.is_null() || core::ptr::eq(table, &raw const TABLE) {
         return;
     }
@@ -146,7 +146,7 @@ pub unsafe fn destroy_table(process: *mut u8, table: *mut HandleTable) {
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
-pub unsafe fn close_all_handles(process: *mut u8) {
+pub unsafe fn close_all_handles(process: *mut crate::ps::process::Process) {
     if process.is_null() || process == crate::ps::process::system() {
         return;
     }
@@ -178,7 +178,10 @@ pub unsafe fn close_all_handles(process: *mut u8) {
 /// # Safety
 /// Both `parent` and `child` are live `EPROCESS` objects with valid
 /// `ObjectTable` pointers.
-pub unsafe fn inherit_handles(parent: *mut u8, child: *mut u8) -> Result<(), NTSTATUS> {
+pub unsafe fn inherit_handles(
+    parent: *mut crate::ps::process::Process,
+    child: *mut crate::ps::process::Process,
+) -> Result<(), NTSTATUS> {
     // SAFETY: per the contract.
     let Some(src) = (unsafe { process_table(parent) }) else {
         return Ok(());
@@ -227,8 +230,8 @@ pub unsafe fn inherit_handles(parent: *mut u8, child: *mut u8) -> Result<(), NTS
 /// Both `parent` and `child` are live `EPROCESS` objects with valid
 /// `ObjectTable` pointers.
 pub unsafe fn duplicate_into_child_same_slot(
-    parent: *mut u8,
-    child: *mut u8,
+    parent: *mut crate::ps::process::Process,
+    child: *mut crate::ps::process::Process,
     raw_handle: u64,
     require_inherit: bool,
 ) -> Result<(), NTSTATUS> {
@@ -273,8 +276,8 @@ pub unsafe fn duplicate_into_child_same_slot(
 }
 
 /// The current thread's attached process (`EPROCESS`).
-fn current_process() -> *mut u8 {
-    let p = crate::ps::process::PsGetCurrentProcess().cast::<u8>();
+fn current_process() -> *mut crate::ps::process::Process {
+    let p = crate::ps::process::PsGetCurrentProcess();
     if p.is_null() {
         crate::ps::process::system()
     } else {
@@ -287,13 +290,14 @@ fn current_process() -> *mut u8 {
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-unsafe fn process_table<'a>(process: *mut u8) -> Option<&'a HandleTable> {
+unsafe fn process_table<'a>(process: *mut crate::ps::process::Process) -> Option<&'a HandleTable> {
     if process.is_null() || process == crate::ps::process::system() {
         return Some(&TABLE);
     }
     // SAFETY: per the contract; `ObjectTable` is a pointer-aligned field.
     let ptr = unsafe {
         process
+            .cast::<u8>()
             .add(nk_ntabi::process::OBJECT_TABLE)
             .cast::<*mut HandleTable>()
             .read()
@@ -312,7 +316,10 @@ unsafe fn process_table<'a>(process: *mut u8) -> Option<&'a HandleTable> {
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-unsafe fn table_for<'a>(process: *mut u8, handle: u64) -> Option<&'a HandleTable> {
+unsafe fn table_for<'a>(
+    process: *mut crate::ps::process::Process,
+    handle: u64,
+) -> Option<&'a HandleTable> {
     if handle & nk_ntabi::ob::KERNEL_HANDLE == nk_ntabi::ob::KERNEL_HANDLE {
         Some(&TABLE)
     } else {
@@ -340,7 +347,7 @@ pub fn count() -> usize {
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe fn process_handle_count(process: *mut u8) -> u32 {
+pub unsafe fn process_handle_count(process: *mut crate::ps::process::Process) -> u32 {
     // SAFETY: per the contract.
     unsafe { process_table(process) }.map_or(0, |t| t.count() as u32)
 }
@@ -404,6 +411,46 @@ pub unsafe fn open_with(
     unsafe { open_in_reason(current_process(), body, access, attributes, kernel, 0) }
 }
 
+/// Safe typed wrapper around [`open_with`] for an owned [`object::ObRef<T>`].
+pub fn open_typed<T: object::TypedBody>(
+    obj: &object::ObRef<T>,
+    access: u32,
+    attributes: Attributes,
+    kernel: bool,
+) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+    // SAFETY: `obj` owns a live OB reference to a `T::TYPE` object.
+    unsafe { open_with(obj.as_ptr().cast(), access, attributes, kernel) }
+        .map(nk_ntabi::ob::Handle::from_u64)
+}
+
+/// Safe typed wrapper around [`ObOpenObjectByPointer`] for an owned
+/// [`object::ObRef<T>`], enforcing `SeAccessCheck` for `UserMode`.
+pub fn open_object_by_ref<T: object::TypedBody>(
+    obj: &object::ObRef<T>,
+    handle_attributes: u32,
+    desired_access: u32,
+    access_mode: i8,
+) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+    let mut handle = nk_ntabi::ob::Handle::NULL;
+    // SAFETY: `obj` owns a live OB reference of `T::TYPE`; `&raw mut handle` is a kernel local.
+    let status = unsafe {
+        ObOpenObjectByPointer(
+            obj.as_ptr().cast(),
+            handle_attributes,
+            core::ptr::null_mut(),
+            desired_access,
+            T::TYPE,
+            access_mode,
+            &raw mut handle,
+        )
+    };
+    if status == STATUS_SUCCESS {
+        Ok(handle)
+    } else {
+        Err(status)
+    }
+}
+
 /// As [`open_with`], supplying an explicit `OB_OPEN_REASON` (`0 = ObCreateHandle`,
 /// `1 = ObOpenHandle`, `2 = ObDuplicateHandle`, `3 = ObInheritHandle`) to the
 /// object type's `OpenProcedure`.
@@ -437,7 +484,7 @@ pub unsafe fn open_with_reason(
 /// `process` is null or a live `EPROCESS`; `body` is a live object the caller
 /// holds a reference to.
 pub unsafe fn open_in_reason(
-    process: *mut u8,
+    process: *mut crate::ps::process::Process,
     body: *mut u8,
     access: u32,
     attributes: Attributes,
@@ -540,7 +587,7 @@ pub unsafe fn open_in_reason(
 /// `process` is a live non-System `EPROCESS`; `body` is a live object the
 /// caller holds a reference to.
 unsafe fn open_in_at(
-    process: *mut u8,
+    process: *mut crate::ps::process::Process,
     index: usize,
     body: *mut u8,
     access: u32,
@@ -636,13 +683,46 @@ pub fn reference_for(
     unsafe { reference_in(current_process(), handle, ty, desired, mode) }
 }
 
+/// As [`reference_for`], returning a typed [`ObRef<T>`] after checking `T::TYPE`.
+pub fn reference_typed<T: object::TypedBody>(
+    handle: nk_ntabi::ob::Handle,
+    desired: u32,
+    mode: Mode,
+) -> Result<(ObRef<T>, Information), NTSTATUS> {
+    let (obj, info) = reference_for(handle.as_u64(), Some(T::TYPE), desired, mode)?;
+    match obj.downcast::<T>() {
+        Ok(typed) => Ok((typed, info)),
+        Err(_) => Err(STATUS_OBJECT_TYPE_MISMATCH),
+    }
+}
+
+/// As [`reference_in`], returning a typed [`ObRef<T>`] after checking `T::TYPE`.
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`.
+#[allow(dead_code)] // Consumed incrementally across L1/L2 migration.
+pub unsafe fn reference_typed_in<T: object::TypedBody>(
+    process: *mut crate::ps::process::Process,
+    handle: nk_ntabi::ob::Handle,
+    desired: u32,
+    mode: Mode,
+) -> Result<(ObRef<T>, Information), NTSTATUS> {
+    // SAFETY: per the contract.
+    let (obj, info) =
+        unsafe { reference_in(process, handle.as_u64(), Some(T::TYPE), desired, mode) }?;
+    match obj.downcast::<T>() {
+        Ok(typed) => Ok((typed, info)),
+        Err(_) => Err(STATUS_OBJECT_TYPE_MISMATCH),
+    }
+}
+
 /// As [`reference_for`], resolving non-kernel handles against `process`'s
 /// handle table.
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
 pub unsafe fn reference_in(
-    process: *mut u8,
+    process: *mut crate::ps::process::Process,
     handle: u64,
     ty: Option<*const ObjectType>,
     desired: u32,
@@ -655,9 +735,9 @@ pub unsafe fn reference_in(
         )),
         CURRENT_PROCESS => Some((
             if process.is_null() {
-                crate::ps::process::system()
+                crate::ps::process::system().cast::<u8>()
             } else {
-                process
+                process.cast::<u8>()
             },
             &raw const object::PROCESS_TYPE,
         )),
@@ -732,13 +812,13 @@ pub fn close(handle: u64) -> NTSTATUS {
 /// [`ObCloseHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obclosehandle):
 /// close `handle` honoring `previous_mode` (`KernelMode` or `UserMode`).
 #[allow(non_snake_case)]
-pub extern "C" fn ObCloseHandle(handle: *mut c_void, previous_mode: i8) -> NTSTATUS {
+pub extern "C" fn ObCloseHandle(handle: nk_ntabi::ob::Handle, previous_mode: i8) -> NTSTATUS {
     let mode = if previous_mode == nk_ntabi::io::KERNEL_MODE {
         Mode::Kernel
     } else {
         Mode::User
     };
-    close_for(handle as u64, mode)
+    close_for(handle.as_u64(), mode)
 }
 
 /// Close a handle on behalf of `mode`: it stops naming its object, the
@@ -761,7 +841,11 @@ pub fn close_for(handle: u64, mode: Mode) -> NTSTATUS {
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe fn close_in(process: *mut u8, handle: u64, mode: Mode) -> NTSTATUS {
+pub unsafe fn close_in(
+    process: *mut crate::ps::process::Process,
+    handle: u64,
+    mode: Mode,
+) -> NTSTATUS {
     let Some(index) = handle_index(handle, mode == Mode::Kernel) else {
         return STATUS_INVALID_HANDLE;
     };
@@ -850,7 +934,7 @@ pub unsafe fn close_in(process: *mut u8, handle: u64, mode: Mode) -> NTSTATUS {
 /// # Safety
 /// `process` is null or a live `EPROCESS`; `handle` was just created in
 /// `process` (or the kernel table) and not yet published to the caller.
-pub unsafe fn force_close_in(process: *mut u8, handle: u64) {
+pub unsafe fn force_close_in(process: *mut crate::ps::process::Process, handle: u64) {
     let Some(index) = handle_index(handle, true) else {
         return;
     };
@@ -891,8 +975,8 @@ pub unsafe fn force_close_in(process: *mut u8, handle: u64) {
 /// [`ObIsKernelHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obiskernelhandle):
 /// whether `handle` is a kernel handle (has `KERNEL_HANDLE` bits set and is
 /// not one of the negative pseudo-handles such as `NtCurrentProcess`).
-pub extern "C" fn ObIsKernelHandle(handle: *mut c_void) -> u8 {
-    let h = handle as u64;
+pub extern "C" fn ObIsKernelHandle(handle: nk_ntabi::ob::Handle) -> u8 {
+    let h = handle.as_u64();
     let is_pseudo = (h as i64) >= -6 && (h as i64) < 0;
     u8::from(
         !is_pseudo
@@ -910,7 +994,7 @@ pub extern "C" fn ObIsKernelHandle(handle: *mut c_void) -> u8 {
 /// `object` points to room for a pointer; `handle_information` is null
 /// or points to room for an `OBJECT_HANDLE_INFORMATION`.
 pub unsafe extern "C" fn ObReferenceObjectByHandle(
-    handle: *mut c_void,
+    handle: nk_ntabi::ob::Handle,
     desired_access: u32,
     object_type: *const ObjectType,
     access_mode: i8,
@@ -924,7 +1008,7 @@ pub unsafe extern "C" fn ObReferenceObjectByHandle(
     };
     // SAFETY: per the contract.
     unsafe {
-        match reference_for(handle as u64, wanted, desired_access, mode) {
+        match reference_for(handle.as_u64(), wanted, desired_access, mode) {
             Ok((body, information)) => {
                 // The driver's reference now.
                 object.write_unaligned(body.into_raw().cast());
@@ -956,7 +1040,7 @@ pub unsafe extern "C" fn ObReferenceObjectByHandle(
 /// # Safety
 /// As [`ObReferenceObjectByHandle`].
 pub unsafe extern "C" fn ObReferenceObjectByHandleWithTag(
-    handle: *mut c_void,
+    handle: nk_ntabi::ob::Handle,
     desired_access: u32,
     object_type: *const ObjectType,
     access_mode: i8,
@@ -992,7 +1076,7 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
     desired_access: u32,
     object_type: *const ObjectType,
     access_mode: i8,
-    handle: *mut *mut c_void,
+    handle: *mut nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
     let attributes = Attributes {
         inherit: handle_attributes & OBJ_INHERIT != 0,
@@ -1001,7 +1085,7 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
     // SAFETY: per the contract.
     unsafe {
         if !object_type.is_null() && !core::ptr::eq(object_type, object::type_of(object.cast())) {
-            handle.write_unaligned(core::ptr::null_mut());
+            handle.write_unaligned(nk_ntabi::ob::Handle::NULL);
             return STATUS_OBJECT_TYPE_MISMATCH;
         }
         let force_access_check = handle_attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK != 0;
@@ -1034,7 +1118,7 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
                 g
             }
             Err(status) => {
-                handle.write_unaligned(core::ptr::null_mut());
+                handle.write_unaligned(nk_ntabi::ob::Handle::NULL);
                 return status;
             }
         };
@@ -1047,11 +1131,11 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
             1, /* ObOpenHandle */
         ) {
             Ok(opened) => {
-                handle.write_unaligned(opened as *mut c_void);
+                handle.write_unaligned(nk_ntabi::ob::Handle::from_u64(opened));
                 STATUS_SUCCESS
             }
             Err(status) => {
-                handle.write_unaligned(core::ptr::null_mut());
+                handle.write_unaligned(nk_ntabi::ob::Handle::NULL);
                 status
             }
         }
@@ -1066,11 +1150,11 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
 /// `process` is null or a live `EPROCESS`; `handle_out` is null or writable.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn ObFindHandleForObject(
-    process: *mut c_void,
+    process: *mut crate::ps::process::Process,
     object: *mut c_void,
     object_type: *const object::ObjectType,
     _handle_info: *const c_void,
-    handle_out: *mut *mut c_void,
+    handle_out: *mut nk_ntabi::ob::Handle,
 ) -> u8 {
     if object.is_null() {
         return 0;
@@ -1082,12 +1166,12 @@ pub unsafe extern "C" fn ObFindHandleForObject(
             return 0;
         }
     }
-    let is_system = process.is_null() || process.cast::<u8>() == crate::ps::process::system();
+    let is_system = process.is_null() || process == crate::ps::process::system();
     let table: &HandleTable = if is_system {
         &TABLE
     } else {
         // SAFETY: `process` is a live `EPROCESS`.
-        match unsafe { process_table(process.cast()) } {
+        match unsafe { process_table(process) } {
             Some(t) => t,
             None => return 0,
         }
@@ -1102,7 +1186,7 @@ pub unsafe extern "C" fn ObFindHandleForObject(
                     process_handle(idx)
                 };
                 // SAFETY: per the contract.
-                unsafe { handle_out.write_unaligned(val as *mut c_void) };
+                unsafe { handle_out.write_unaligned(nk_ntabi::ob::Handle::from_u64(val)) };
             }
             return 1;
         }
@@ -1118,13 +1202,13 @@ pub unsafe extern "C" fn ObFindHandleForObject(
 /// `generate_on_close` is writable.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn ObQueryObjectAuditingByHandle(
-    handle: *mut c_void,
+    handle: nk_ntabi::ob::Handle,
     generate_on_close: *mut u8,
 ) -> NTSTATUS {
     if generate_on_close.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    match reference(handle as u64, None) {
+    match reference(handle.as_u64(), None) {
         Ok(_obj) => {
             // SAFETY: per the contract.
             unsafe { generate_on_close.write_unaligned(0) };
@@ -1260,7 +1344,7 @@ mod embedded_tests {
             // SAFETY: both outputs are locals.
             let status = unsafe {
                 ObReferenceObjectByHandle(
-                    handle as *mut c_void,
+                    nk_ntabi::ob::Handle::from_u64(handle),
                     0,
                     ty,
                     0,
@@ -1410,7 +1494,7 @@ mod embedded_tests {
             // SAFETY: both outputs are locals.
             let status = unsafe {
                 ObReferenceObjectByHandle(
-                    handle as *mut c_void,
+                    nk_ntabi::ob::Handle::from_u64(handle),
                     desired,
                     core::ptr::null(),
                     mode,
@@ -1476,7 +1560,7 @@ mod embedded_tests {
                     }
                 }
                 // A second handle, with its own access and attributes.
-                let mut second = core::ptr::null_mut();
+                let mut second = nk_ntabi::ob::Handle::NULL;
                 let status = ObOpenObjectByPointer(
                     body.cast(),
                     OBJ_INHERIT,
@@ -1486,10 +1570,10 @@ mod embedded_tests {
                     KERNEL_MODE,
                     &raw mut second,
                 );
-                let second = second as u64;
+                let second = second.as_u64();
                 // Asked for with `OBJ_KERNEL_HANDLE` or without, the kernel
                 // handle comes back.
-                let mut third = core::ptr::null_mut();
+                let mut third = nk_ntabi::ob::Handle::NULL;
                 let opened = ObOpenObjectByPointer(
                     body.cast(),
                     OBJ_KERNEL_HANDLE,
@@ -1499,7 +1583,7 @@ mod embedded_tests {
                     KERNEL_MODE,
                     &raw mut third,
                 );
-                let third = third as u64;
+                let third = third.as_u64();
                 looked += 1;
                 let kinds = ((second as i64) < 0, (third as i64) < 0);
                 let refused = (
@@ -1569,16 +1653,16 @@ mod embedded_tests {
             SecurityDescriptor: core::ptr::null_mut(),
             SecurityQualityOfService: core::ptr::null_mut(),
         };
-        let mut key = core::ptr::null_mut();
+        let mut key = nk_ntabi::ob::Handle::NULL;
         // SAFETY: locals that outlive the call.
         let opened =
             unsafe { crate::cm::ZwOpenKey(&raw mut key, 0x8000_0000, &raw const attributes) };
         // Asked of the entry by the name user mode can use.
-        let own = key as u64 & !nk_ntabi::ob::KERNEL_HANDLE;
+        let own = key.as_u64() & !nk_ntabi::ob::KERNEL_HANDLE;
         let information = by_handle(own, 0x0002_0019, USER_MODE);
         let refused = by_handle(own, 0x2, USER_MODE).0;
         looked += 2;
-        close(key as u64);
+        close(key.as_u64());
         drop(path);
         if opened != STATUS_SUCCESS
             || (information.0, information.2) != (STATUS_SUCCESS, [0, 0x0002_0019])
@@ -1600,7 +1684,7 @@ mod embedded_tests {
         let Ok(body) = new_event() else {
             return "no memory";
         };
-        let mut handle = core::ptr::null_mut();
+        let mut handle = nk_ntabi::ob::Handle::NULL;
         // SAFETY: a live object this test holds a reference to; the handle
         // is a local.
         let status = unsafe {
@@ -1614,7 +1698,7 @@ mod embedded_tests {
                 &raw mut handle,
             )
         };
-        let handle = handle as u64;
+        let handle = handle.as_u64();
         if status != STATUS_SUCCESS {
             return "a protected handle could not be opened";
         }

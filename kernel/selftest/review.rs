@@ -75,7 +75,7 @@ fn other_processor() -> usize {
 /// `NtCurrentThread()` is a handle like any other to
 /// `ObReferenceObjectByHandle`: it names the calling thread.
 fn current_thread() -> Result<(), &'static str> {
-    let pseudo = -2isize as *mut c_void;
+    let pseudo = nk_ntabi::ob::Handle::CURRENT_THREAD;
     let me = thread::current().cast::<c_void>();
     let mut object = core::ptr::null_mut();
     // SAFETY: the outputs are locals; the reference taken is given up.
@@ -611,7 +611,7 @@ fn thread_without_handle() -> Result<(), &'static str> {
     while STARTED.load(Ordering::Acquire) != 1 || thread::count() != threads {
         thread::yield_now();
     }
-    if crate::ps::ZwClose(handle) != 0 {
+    if crate::ps::ZwClose(nk_ntabi::ob::Handle::from_raw(handle)) != 0 {
         return Err("the new thread's handle did not close");
     }
     if handle.is_null() || HANDLE_SEEN.load(Ordering::Acquire) != handle {
@@ -1191,11 +1191,11 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
                 pfns.add(0).write(p0);
                 pfns.add(1).write(p1);
                 let proc_ptr = crate::ps::process::PsGetCurrentProcess();
-                (*umdl).Process = proc_ptr;
+                (*umdl).Process = proc_ptr.cast();
                 (*umdl).MdlFlags |= MDL_PAGES_LOCKED;
 
                 let st = MmAdvanceMdl(umdl, PAGE as u32);
-                let proc_kept = (*umdl).Process == proc_ptr;
+                let proc_kept = (*umdl).Process == proc_ptr.cast();
                 if (*umdl).MdlFlags & MDL_PAGES_LOCKED != 0 {
                     MmUnlockPages(umdl);
                 }
@@ -1629,8 +1629,8 @@ fn signal_wait_full_sem() -> Result<(), &'static str> {
     use crate::svc::zw::ZwClose;
     use nk_ntabi::status::{STATUS_SEMAPHORE_LIMIT_EXCEEDED, STATUS_SUCCESS};
 
-    let mut sem: *mut c_void = core::ptr::null_mut();
-    let mut ev: *mut c_void = core::ptr::null_mut();
+    let mut sem = nk_ntabi::ob::Handle::NULL;
+    let mut ev = nk_ntabi::ob::Handle::NULL;
     let timeout: i64 = 0;
     // SAFETY: stack-owned output handles and timeout.
     unsafe {
@@ -1832,7 +1832,7 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
 
             // 3. Swap subject's primary token to ANONYMOUS_LOGON: both checks must deny!
             let orig_tok = state.SubjectSecurityContext.PrimaryToken;
-            state.SubjectSecurityContext.PrimaryToken = anon_body.cast();
+            state.SubjectSecurityContext.PrimaryToken = anon_body.as_ptr().cast();
             state.RemainingDesiredAccess = READ_RIGHT;
             state.PreviouslyGrantedAccess = 0;
             status = 0;
@@ -1868,9 +1868,9 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
         }
     })();
 
+    drop(anon_body);
     // SAFETY: release all creator references.
     unsafe {
-        ObfDereferenceObject(anon_body.cast());
         ObfDereferenceObject(child.cast());
         ObfDereferenceObject(obj.cast());
     }
@@ -1887,8 +1887,8 @@ fn se_filter_token() -> Result<(), &'static str> {
 
     const DISABLE_MAX_PRIVILEGE: u32 = 0x1;
     const WRITE_RESTRICTED: u32 = 0x8;
-    let cur_token = (-4isize) as *mut c_void;
-    let mut filtered: *mut c_void = core::ptr::null_mut();
+    let cur_token = nk_ntabi::ob::Handle::CURRENT_PROCESS_TOKEN;
+    let mut filtered = nk_ntabi::ob::Handle::NULL;
     // SAFETY: kernel-mode call with valid local handle output.
     unsafe {
         // `WRITE_RESTRICTED` without restricting SIDs must fail with `STATUS_INVALID_PARAMETER`.
@@ -1946,12 +1946,12 @@ fn se_filter_token() -> Result<(), &'static str> {
             core::ptr::null_mut(),
         );
         let _ = ZwClose(filtered);
-        filtered = core::ptr::null_mut();
+        filtered = nk_ntabi::ob::Handle::NULL;
         if wr_ref != STATUS_SUCCESS || wr_obj.is_null() {
             return Err("failed to reference write-restricted token");
         }
         let wr_ok = {
-            let t = crate::se::token::of(wr_obj.cast());
+            let t = (&*wr_obj.cast::<crate::se::token::TokenBody>()).token();
             t.write_restricted && t.restricted_sids.len() == 1
         };
         ObfDereferenceObject(wr_obj);
@@ -1982,13 +1982,13 @@ fn se_filter_token() -> Result<(), &'static str> {
         if ref_st != STATUS_SUCCESS || obj.is_null() {
             return Err("failed to reference filtered token");
         }
-        let tok = crate::se::token::of(obj.cast());
+        let tok = (&*obj.cast::<crate::se::token::TokenBody>()).token();
         let priv_ok = tok.privileges.len() <= 1 && tok.privileges.iter().all(|p| p.luid == 23);
         ObfDereferenceObject(obj);
         if !priv_ok {
             return Err("NtFilterToken(DISABLE_MAX_PRIVILEGE) did not strip privileges");
         }
-        if NtSetCachedSigningLevel(0, 8, core::ptr::null_mut(), 0, core::ptr::null_mut())
+        if NtSetCachedSigningLevel(0, 8, core::ptr::null_mut(), 0, nk_ntabi::ob::Handle::NULL)
             != STATUS_NOT_SUPPORTED
         {
             return Err("NtSetCachedSigningLevel faked success");
@@ -2151,7 +2151,7 @@ fn ob_wait_multiple_abi() -> Result<(), &'static str> {
     // SAFETY: handle now owns the reference.
     unsafe { crate::ob::object::dereference(ev) };
 
-    let handles = [h as *mut c_void];
+    let handles = [nk_ntabi::ob::Handle::from_u64(h)];
     let zero_timeout: i64 = 0;
     // SAFETY: `handles` has 1 valid handle; `zero_timeout` is readable.
     let st = unsafe {
@@ -2505,7 +2505,7 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
                 return Err("IoWMIRegistrationControl(REGISTER) failed");
             }
             // Wait up to 200ms for the WMI worker to send `IRP_MN_REGINFO_EX`.
-            let mut block: *mut c_void = core::ptr::null_mut();
+            let mut block: *mut crate::io::wmi::WmiGuidBlock = core::ptr::null_mut();
             let mut opened = false;
             for _ in 0..40 {
                 if IoWMIOpenBlock(REVIEW_WMI_GUID_BYTES.as_ptr().cast(), 0, &raw mut block)
@@ -2541,7 +2541,7 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
                 single_buf.as_mut_ptr().cast(),
             );
 
-            ObfDereferenceObject(block);
+            ObfDereferenceObject(block.cast());
             let _ = IoWMIRegistrationControl(device.cast(), WMIREG_ACTION_DEREGISTER);
 
             if all_st != STATUS_SUCCESS
@@ -2595,7 +2595,7 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
         SecurityDescriptor: core::ptr::null_mut(),
         SecurityQualityOfService: core::ptr::null_mut(),
     };
-    let mut h1: *mut c_void = core::ptr::null_mut();
+    let mut h1 = nk_ntabi::ob::Handle::NULL;
     // SAFETY: local kernel pointers, kernel handle closed below.
     let st1 = unsafe { NtCreateRegistryTransaction(&raw mut h1, 0x001F_003F, &raw const oa, 0) };
     if st1 != STATUS_SUCCESS || h1.is_null() {
@@ -2606,7 +2606,7 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
     // Double commit on an already-committed transaction must fail.
     // SAFETY: `h1` is still an open handle.
     let commit2_st = unsafe { NtCommitRegistryTransaction(h1, 0) };
-    let _ = handle::close(h1 as u64);
+    let _ = handle::close(h1.as_u64());
     if commit_st != STATUS_SUCCESS {
         return Err("NtCommitRegistryTransaction failed");
     }
@@ -2614,7 +2614,7 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
         return Err("NtCommitRegistryTransaction succeeded twice");
     }
 
-    let mut h2: *mut c_void = core::ptr::null_mut();
+    let mut h2 = nk_ntabi::ob::Handle::NULL;
     // SAFETY: local kernel pointers, kernel handle closed below.
     let st2 = unsafe { NtCreateRegistryTransaction(&raw mut h2, 0x001F_003F, &raw const oa, 0) };
     if st2 != STATUS_SUCCESS || h2.is_null() {
@@ -2622,22 +2622,22 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
     }
     // SAFETY: `h2` is a live registry transaction handle.
     let rb_st = unsafe { NtRollbackRegistryTransaction(h2, 0) };
-    let _ = handle::close(h2 as u64);
+    let _ = handle::close(h2.as_u64());
     if rb_st != STATUS_SUCCESS {
         return Err("NtRollbackRegistryTransaction failed");
     }
     // Opening an unnamed/non-existent registry transaction must fail cleanly.
-    let mut h_open: *mut c_void = core::ptr::null_mut();
+    let mut h_open = nk_ntabi::ob::Handle::NULL;
     // SAFETY: local kernel pointers.
     if unsafe { NtOpenRegistryTransaction(&raw mut h_open, 0x001F_003F, &raw const oa) }
         == STATUS_SUCCESS
     {
-        let _ = handle::close(h_open as u64);
+        let _ = handle::close(h_open.as_u64());
         return Err("NtOpenRegistryTransaction succeeded on unnamed OA");
     }
     // Invalid handle must be rejected cleanly.
     // SAFETY: invalid handle value is handled safely.
-    if unsafe { NtCommitRegistryTransaction(core::ptr::null_mut(), 0) } == STATUS_SUCCESS {
+    if unsafe { NtCommitRegistryTransaction(nk_ntabi::ob::Handle::NULL, 0) } == STATUS_SUCCESS {
         return Err("NtCommitRegistryTransaction accepted null handle");
     }
     if pool::usage().blocks != before {
@@ -2897,7 +2897,7 @@ fn etw_trace_control() -> Result<(), &'static str> {
 
         // Connect a real-time consumer backed by `ETW_CONSUMER_TYPE`, then close its
         // handle and verify `DisconnectEvent` is signaled by `delete_etw_consumer`.
-        let mut disc_h: *mut c_void = core::ptr::null_mut();
+        let mut disc_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: local output handle in kernel mode.
         if unsafe {
             crate::ob::event::NtCreateEvent(&raw mut disc_h, 0x001F_0003, core::ptr::null(), 0, 0)
@@ -2910,7 +2910,7 @@ fn etw_trace_control() -> Result<(), &'static str> {
         conn_in[0x04..0x08].copy_from_slice(&4096u32.to_le_bytes()); // reserve_size
         conn_in[0x08..0x10].copy_from_slice(&0x0001_0000u64.to_le_bytes()); // reserve_ptr
         conn_in[0x10..0x18].copy_from_slice(&0x0002_0000u64.to_le_bytes()); // bitmap_ptr
-        conn_in[0x18..0x20].copy_from_slice(&(disc_h as u64).to_le_bytes());
+        conn_in[0x18..0x20].copy_from_slice(&disc_h.as_u64().to_le_bytes());
         let mut conn_out = [0u8; 0x60];
         // SAFETY: local kernel buffers.
         let st_conn = unsafe {
@@ -2928,7 +2928,7 @@ fn etw_trace_control() -> Result<(), &'static str> {
         let mut disc_signaled_after = 0i32;
         if st_conn == STATUS_SUCCESS && connect_h != 0 {
             if let Ok((ev_obj, _)) = handle::reference_for(
-                disc_h as u64,
+                disc_h.as_u64(),
                 Some(&raw const crate::ob::object::EVENT_TYPE),
                 0,
                 nk_ob::handles::Mode::Kernel,
@@ -2944,7 +2944,7 @@ fn etw_trace_control() -> Result<(), &'static str> {
                 let _ = handle::close(connect_h);
             }
         }
-        let _ = handle::close(disc_h as u64);
+        let _ = handle::close(disc_h.as_u64());
         if st_conn != STATUS_SUCCESS || connect_h == 0 {
             return Err("NtTraceControl(RealtimeConnect) failed");
         }
@@ -3019,9 +3019,9 @@ fn ke_sync_audit() -> Result<(), &'static str> {
     use nk_ntabi::status::{STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS};
 
     // 1. SYNC-2: signaled Mutant must be rejected by NtAssociateWaitCompletionPacket.
-    let mut h_mutant: *mut c_void = core::ptr::null_mut();
-    let mut h_iocp: *mut c_void = core::ptr::null_mut();
-    let mut h_wcp: *mut c_void = core::ptr::null_mut();
+    let mut h_mutant = nk_ntabi::ob::Handle::NULL;
+    let mut h_iocp = nk_ntabi::ob::Handle::NULL;
+    let mut h_wcp = nk_ntabi::ob::Handle::NULL;
     // SAFETY: local output handles in kernel mode.
     let st_m = unsafe { NtCreateMutant(&raw mut h_mutant, 0x001F_0001, core::ptr::null(), 0) };
     // SAFETY: local output handle in kernel mode.
@@ -3031,13 +3031,13 @@ fn ke_sync_audit() -> Result<(), &'static str> {
         unsafe { NtCreateWaitCompletionPacket(&raw mut h_wcp, 0x001F_0001, core::ptr::null()) };
     if st_m != STATUS_SUCCESS || st_i != STATUS_SUCCESS || st_w != STATUS_SUCCESS {
         if !h_wcp.is_null() {
-            let _ = handle::close(h_wcp as u64);
+            let _ = handle::close(h_wcp.as_u64());
         }
         if !h_iocp.is_null() {
-            let _ = handle::close(h_iocp as u64);
+            let _ = handle::close(h_iocp.as_u64());
         }
         if !h_mutant.is_null() {
-            let _ = handle::close(h_mutant as u64);
+            let _ = handle::close(h_mutant.as_u64());
         }
         return Err("failed to create handles for WCP mutant regression test");
     }
@@ -3055,9 +3055,9 @@ fn ke_sync_audit() -> Result<(), &'static str> {
             &raw mut already,
         )
     };
-    let _ = handle::close(h_wcp as u64);
-    let _ = handle::close(h_iocp as u64);
-    let _ = handle::close(h_mutant as u64);
+    let _ = handle::close(h_wcp.as_u64());
+    let _ = handle::close(h_iocp.as_u64());
+    let _ = handle::close(h_mutant.as_u64());
     if st_assoc != STATUS_OBJECT_TYPE_MISMATCH {
         return Err("NtAssociateWaitCompletionPacket did not reject MUTANT_TYPE");
     }
@@ -3187,11 +3187,11 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     use nk_se::token::{ADMINISTRATORS, LOCAL_SYSTEM};
 
     // Open current process's primary token (for KernelMode tests).
-    let mut h_tok: *mut c_void = core::ptr::null_mut();
+    let mut h_tok = nk_ntabi::ob::Handle::NULL;
     // SAFETY: kernel-mode handle output.
     let st = unsafe {
         NtOpenProcessTokenEx(
-            -1isize as *mut c_void,
+            nk_ntabi::ob::Handle::CURRENT_PROCESS,
             0x000F_01FF,
             0x0200, // OBJ_KERNEL_HANDLE
             &raw mut h_tok,
@@ -3250,13 +3250,13 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         )
     };
     if st_ac != STATUS_NO_IMPERSONATION_TOKEN {
-        let _ = handle::close(h_tok as u64);
+        let _ = handle::close(h_tok.as_u64());
         return Err("NtAccessCheck did not return STATUS_NO_IMPERSONATION_TOKEN (0xC000005B)");
     }
 
     // 2. SEC-1: NtCreateLowBoxToken must reject S-1-5-18 and S-1-5-32-544, and
     // accept a valid S-1-15-2-* package SID without adding it to enabled groups.
-    let mut h_bad: *mut c_void = core::ptr::null_mut();
+    let mut h_bad = nk_ntabi::ob::Handle::NULL;
     for bad_sid in [&LOCAL_SYSTEM[..], &ADMINISTRATORS[..]] {
         // SAFETY: valid kernel SID bytes.
         let st_bad = unsafe {
@@ -3273,12 +3273,12 @@ fn se_hardening_audit() -> Result<(), &'static str> {
             )
         };
         if st_bad != STATUS_INVALID_PARAMETER {
-            let _ = handle::close(h_tok as u64);
+            let _ = handle::close(h_tok.as_u64());
             return Err("NtCreateLowBoxToken accepted non-AppContainer SID");
         }
     }
     let (pkg_bytes, pkg_len) = nk_se::sid(15, &[2, 1, 2, 3, 4, 5, 6, 7]);
-    let mut h_low: *mut c_void = core::ptr::null_mut();
+    let mut h_low = nk_ntabi::ob::Handle::NULL;
     // SAFETY: valid AppContainer package SID.
     let st_low = unsafe {
         NtCreateLowBoxToken(
@@ -3294,7 +3294,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         )
     };
     if st_low != STATUS_SUCCESS {
-        let _ = handle::close(h_tok as u64);
+        let _ = handle::close(h_tok.as_u64());
         return Err("NtCreateLowBoxToken failed for valid S-1-15-2-* package SID");
     }
     let mut is_ac = 0u32;
@@ -3310,8 +3310,8 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         )
     };
     if st_qac != STATUS_SUCCESS || is_ac != 1 {
-        let _ = handle::close(h_low as u64);
-        let _ = handle::close(h_tok as u64);
+        let _ = handle::close(h_low.as_u64());
+        let _ = handle::close(h_tok.as_u64());
         return Err("LowBox token did not report TokenIsAppContainer == 1");
     }
 
@@ -3339,8 +3339,8 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         )
     };
     if st_set_il != STATUS_SUCCESS {
-        let _ = handle::close(h_low as u64);
-        let _ = handle::close(h_tok as u64);
+        let _ = handle::close(h_low.as_u64());
+        let _ = handle::close(h_tok.as_u64());
         return Err("NtSetInformationToken(TokenIntegrityLevel) failed");
     }
     let mut il_buf = [0u8; 64];
@@ -3355,8 +3355,8 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         )
     };
     if st_qil != STATUS_SUCCESS {
-        let _ = handle::close(h_low as u64);
-        let _ = handle::close(h_tok as u64);
+        let _ = handle::close(h_low.as_u64());
+        let _ = handle::close(h_tok.as_u64());
         return Err("NtQueryInformationToken(TokenIntegrityLevel) failed");
     }
     let sid_out_ptr = usize::from_le_bytes(il_buf[0..8].try_into().unwrap());
@@ -3364,14 +3364,14 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     if sid_off + 12 > il_buf.len()
         || u32::from_le_bytes(il_buf[sid_off + 8..sid_off + 12].try_into().unwrap()) != 0x1000
     {
-        let _ = handle::close(h_low as u64);
-        let _ = handle::close(h_tok as u64);
+        let _ = handle::close(h_low.as_u64());
+        let _ = handle::close(h_tok.as_u64());
         return Err("NtSetInformationToken(TokenIntegrityLevel) did not persist lowered RID");
     }
 
     // Read-only non-kernel handle must fail TOKEN_INTEGRITY_LEVEL under UserMode.
     let low_ref = handle::reference_for(
-        h_low as u64,
+        h_low.as_u64(),
         Some(&raw const crate::ob::object::TOKEN_TYPE),
         0,
         nk_ob::handles::Mode::Kernel,
@@ -3395,7 +3395,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
             // SAFETY: access check runs before probing pointer.
             unsafe {
                 NtSetInformationToken(
-                    h_ro as *mut c_void,
+                    nk_ntabi::ob::Handle::from_u64(h_ro),
                     TOKEN_INTEGRITY_LEVEL,
                     core::ptr::null(),
                     size_of::<MandatoryLabel>() as u32,
@@ -3404,8 +3404,8 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         };
         let _ = handle::close_for(h_ro, nk_ob::handles::Mode::User);
         if st_denied != STATUS_ACCESS_DENIED {
-            let _ = handle::close(h_low as u64);
-            let _ = handle::close(h_tok as u64);
+            let _ = handle::close(h_low.as_u64());
+            let _ = handle::close(h_tok.as_u64());
             return Err(
                 "NtSetInformationToken(TokenIntegrityLevel) lacked TOKEN_ADJUST_DEFAULT check",
             );
@@ -3419,8 +3419,8 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         let after = previous_mode();
         (inside, after)
     };
-    let _ = handle::close(h_low as u64);
-    let _ = handle::close(h_tok as u64);
+    let _ = handle::close(h_low.as_u64());
+    let _ = handle::close(h_tok.as_u64());
     if seen_inside != KERNEL_MODE || restored != USER_MODE {
         return Err("with_kernel_previous_mode failed to switch/restore PreviousMode");
     }
@@ -3484,10 +3484,8 @@ fn ob_audit() -> Result<(), &'static str> {
         sid: nk_se::token::WORLD.to_vec(),
         attributes: nk_se::token::SE_GROUP_ENABLED | nk_se::token::SE_GROUP_MANDATORY,
     });
-    let low_body =
+    let low_ref =
         crate::se::token::create(unpriv_tok).ok_or("failed to create unprivileged test token")?;
-    // SAFETY: `low_body` is a newly created referenced `TOKEN_TYPE` object.
-    let low_ref = unsafe { object::ObRef::adopt(low_body) };
 
     // Prepare a SYSTEM-only event in `\BaseNamedObjects` for the OBJ_OPENIF check.
     let openif_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_ob_audit_openif"
@@ -3513,7 +3511,7 @@ fn ob_audit() -> Result<(), &'static str> {
         let st_imp = unsafe {
             PsImpersonateClient(
                 thread::current().cast(),
-                low_ref.body().cast(),
+                low_ref.as_ptr(),
                 0,
                 0,
                 2, // SecurityImpersonation
@@ -3615,7 +3613,7 @@ fn ob_audit() -> Result<(), &'static str> {
         if st_cr != STATUS_SUCCESS {
             return Err("ObCreateObject failed for OBJ_OPENIF check");
         }
-        let mut h_out: *mut c_void = core::ptr::null_mut();
+        let mut h_out = nk_ntabi::ob::Handle::NULL;
         let st_ins = {
             let _um = PreviousModeGuard::enter(USER_MODE);
             // SAFETY: `obj` is a freshly created event from `ObCreateObject`; `ObInsertObject` consumes its reference.
@@ -3632,7 +3630,7 @@ fn ob_audit() -> Result<(), &'static str> {
         };
         if st_ins != STATUS_ACCESS_DENIED {
             if !h_out.is_null() {
-                let _ = handle::close_for(h_out as u64, nk_ob::handles::Mode::User);
+                let _ = handle::close_for(h_out.as_u64(), nk_ob::handles::Mode::User);
             }
             return Err("ObInsertObject(OBJ_OPENIF) bypassed target SD access check");
         }
@@ -3702,15 +3700,15 @@ fn ob_audit() -> Result<(), &'static str> {
     .map_err(|_| "open_with failed for null-SD event")?;
     // SAFETY: handle now owns a reference; drop creation reference.
     unsafe { object::dereference(null_sd_evt) };
-    let mut h_dup: *mut c_void = core::ptr::null_mut();
+    let mut h_dup = nk_ntabi::ob::Handle::NULL;
     let st_dup = {
         let _um = PreviousModeGuard::enter(USER_MODE);
         // SAFETY: NtDuplicateObject checks access expansion before copying handle.
         unsafe {
             directory::NtDuplicateObject(
-                -1isize as *mut c_void,
-                h_ro as *mut c_void,
-                -1isize as *mut c_void,
+                nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                nk_ntabi::ob::Handle::from_u64(h_ro),
+                nk_ntabi::ob::Handle::CURRENT_PROCESS,
                 &raw mut h_dup,
                 0x001F_0003, // EVENT_ALL_ACCESS (expansion from READ_CONTROL)
                 0,
@@ -3720,7 +3718,7 @@ fn ob_audit() -> Result<(), &'static str> {
     };
     let _ = handle::close_for(h_ro, nk_ob::handles::Mode::User);
     if !h_dup.is_null() {
-        let _ = handle::close_for(h_dup as u64, nk_ob::handles::Mode::User);
+        let _ = handle::close_for(h_dup.as_u64(), nk_ob::handles::Mode::User);
     }
     if st_dup != STATUS_ACCESS_DENIED {
         return Err("NtDuplicateObject allowed UserMode access expansion on null-SD object");
@@ -4056,7 +4054,7 @@ fn mm_audit() -> Result<(), &'static str> {
     use nk_ntabi::status::{STATUS_CANCELLED, STATUS_INVALID_PAGE_PROTECTION, STATUS_PENDING};
 
     // 1. MEM-5: NtCreateSection must reject PAGE_READWRITE | PAGE_GUARD.
-    let mut h_sec: *mut c_void = core::ptr::null_mut();
+    let mut h_sec = nk_ntabi::ob::Handle::NULL;
     let mut max_sz: i64 = 0x1000;
     // SAFETY: valid kernel pointers.
     let st_guard = unsafe {
@@ -4067,12 +4065,12 @@ fn mm_audit() -> Result<(), &'static str> {
             &raw mut max_sz,
             0x04 | 0x100, // PAGE_READWRITE | PAGE_GUARD
             0x0800_0000,  // SEC_COMMIT
-            core::ptr::null_mut(),
+            nk_ntabi::ob::Handle::NULL,
         )
     };
     if st_guard != STATUS_INVALID_PAGE_PROTECTION {
         if !h_sec.is_null() {
-            let _ = handle::close(h_sec as u64);
+            let _ = handle::close(h_sec.as_u64());
         }
         return Err("NtCreateSection accepted PAGE_GUARD");
     }
@@ -4190,7 +4188,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: `unstarted` is a live unstarted thread we own a reference to.
     let tid =
         unsafe { thread::object_field::<[u64; 2]>(unstarted, nk_ntabi::thread::CID).read()[1] };
-    let mut looked_up: *mut c_void = core::ptr::null_mut();
+    let mut looked_up: *mut thread::Thread = core::ptr::null_mut();
     // SAFETY: local output pointer.
     let lookup_st = unsafe {
         cid::PsLookupThreadByThreadId(
@@ -4217,11 +4215,11 @@ fn ps_audit() -> Result<(), &'static str> {
         .map_err(|_| "create_minimal failed in ps.audit")?;
     // SAFETY: `test_proc` is a live `PROCESS_TYPE` object.
     unsafe {
-        if process::PsGetProcessPriorityClass(test_proc.body().cast()) != 2 {
+        if process::PsGetProcessPriorityClass(test_proc.as_ptr()) != 2 {
             return Err("default PsGetProcessPriorityClass != 2 (PS-2)");
         }
-        process::PsSetProcessPriorityClass(test_proc.body().cast(), 3);
-        if process::PsGetProcessPriorityClass(test_proc.body().cast()) != 3 {
+        process::PsSetProcessPriorityClass(test_proc.as_ptr(), 3);
+        if process::PsGetProcessPriorityClass(test_proc.as_ptr()) != 3 {
             return Err("PsSetProcessPriorityClass did not persist value (PS-2)");
         }
     }
@@ -4230,7 +4228,7 @@ fn ps_audit() -> Result<(), &'static str> {
     static RUNDOWN_DONE: AtomicBool = AtomicBool::new(false);
     RUNDOWN_DONE.store(false, Ordering::SeqCst);
     fn rundown_waiter(proc_addr: usize) {
-        let p = core::ptr::with_exposed_provenance_mut::<u8>(proc_addr);
+        let p = core::ptr::with_exposed_provenance_mut::<process::Process>(proc_addr);
         // SAFETY: `p` is pinned by an OB reference until `rundown_waiter` completes.
         unsafe {
             process::wait_exit_rundown(p);
@@ -4238,14 +4236,13 @@ fn ps_audit() -> Result<(), &'static str> {
         RUNDOWN_DONE.store(true, Ordering::Release);
     }
     // SAFETY: `test_proc` is live.
-    if unsafe { process::PsAcquireProcessExitSynchronization(test_proc.body().cast()) }
-        != STATUS_SUCCESS
+    if unsafe { process::PsAcquireProcessExitSynchronization(test_proc.as_ptr()) } != STATUS_SUCCESS
     {
         return Err("PsAcquireProcessExitSynchronization failed on live process (PS-2)");
     }
     let waiter = thread::create_referenced(
         rundown_waiter,
-        test_proc.body().addr(),
+        test_proc.as_ptr().addr(),
         thread::NORMAL_PRIORITY,
         thread::ANYWHERE,
     )
@@ -4256,14 +4253,14 @@ fn ps_audit() -> Result<(), &'static str> {
     if RUNDOWN_DONE.load(Ordering::Acquire) {
         // SAFETY: balance acquire and waiter ref before returning error.
         unsafe {
-            process::PsReleaseProcessExitSynchronization(test_proc.body().cast());
+            process::PsReleaseProcessExitSynchronization(test_proc.as_ptr());
             object::dereference(waiter.cast());
         }
         return Err("wait_exit_rundown completed while exit sync was held (PS-2)");
     }
     // SAFETY: release our hold so `rundown_waiter` unblocks, then wait for `waiter`.
     unsafe {
-        process::PsReleaseProcessExitSynchronization(test_proc.body().cast());
+        process::PsReleaseProcessExitSynchronization(test_proc.as_ptr());
         let _ = crate::ke::wait::KeWaitForSingleObject(
             waiter.cast(),
             0,
@@ -4278,11 +4275,11 @@ fn ps_audit() -> Result<(), &'static str> {
     }
     // Subsequent acquire on a drained process must return STATUS_PROCESS_IS_TERMINATING.
     // SAFETY: `test_proc` is still live via `ObRef`.
-    let late_st = unsafe { process::PsAcquireProcessExitSynchronization(test_proc.body().cast()) };
+    let late_st = unsafe { process::PsAcquireProcessExitSynchronization(test_proc.as_ptr()) };
     if late_st != STATUS_PROCESS_IS_TERMINATING {
         if late_st == STATUS_SUCCESS {
             // SAFETY: balance unexpected acquire.
-            unsafe { process::PsReleaseProcessExitSynchronization(test_proc.body().cast()) };
+            unsafe { process::PsReleaseProcessExitSynchronization(test_proc.as_ptr()) };
         }
         return Err("PsAcquireProcessExitSynchronization succeeded after rundown (PS-2)");
     }
@@ -4291,8 +4288,8 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: null pointers with 0 length.
     let bad_part_cls = unsafe {
         crate::mm::vm::NtManagePartition(
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
+            nk_ntabi::ob::Handle::NULL,
+            nk_ntabi::ob::Handle::NULL,
             99,
             core::ptr::null_mut(),
             0,
@@ -4304,8 +4301,8 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: bogus handle value.
     let bad_part_h = unsafe {
         crate::mm::vm::NtManagePartition(
-            core::ptr::with_exposed_provenance_mut(0x7FFC),
-            core::ptr::null_mut(),
+            nk_ntabi::ob::Handle::from_usize(0x7FFC),
+            nk_ntabi::ob::Handle::NULL,
             0,
             core::ptr::null_mut(),
             0,
@@ -4322,10 +4319,8 @@ fn ps_audit() -> Result<(), &'static str> {
 
     // 4. SEC-10: `SystemBootGraphicsInformation` and `SystemConsoleInformation`
     //    require privilege in `UserMode`.
-    let unpriv_raw = crate::se::token::create(nk_se::token::Token::anonymous())
+    let unpriv_tok = crate::se::token::create(nk_se::token::Token::anonymous())
         .ok_or("failed to create anonymous token in ps.audit")?;
-    // SAFETY: `unpriv_raw` carries creator's reference.
-    let unpriv_tok = unsafe { object::ObRef::adopt(unpriv_raw) };
     let cur_thread = thread::current();
     let prev_mode = thread::set_previous_mode(USER_MODE);
     let sec10_res: Result<(), &'static str> = (|| {
@@ -4333,7 +4328,7 @@ fn ps_audit() -> Result<(), &'static str> {
         let imp_st = unsafe {
             crate::se::impersonate::PsImpersonateClient(
                 cur_thread.cast(),
-                unpriv_tok.body().cast(),
+                unpriv_tok.as_ptr(),
                 0,
                 0,
                 2, /* SecurityImpersonation */
@@ -4374,7 +4369,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: kernel-mode buffer on stack.
     let st_oob_tls = unsafe {
         info::NtSetInformationProcess(
-            usize::MAX as *mut c_void,
+            nk_ntabi::ob::Handle::CURRENT_PROCESS,
             PROCESS_TLS_INFORMATION_CLASS,
             tls_hdr.as_ptr().cast(),
             tls_hdr.len() as u32,
@@ -4387,7 +4382,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: `test_proc` is a live `PROCESS_TYPE` object.
     let other_h = unsafe {
         handle::open_with(
-            test_proc.body(),
+            test_proc.as_ptr().cast(),
             0x001F_FFFF,
             nk_ob::handles::Attributes::default(),
             true,
@@ -4398,7 +4393,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: kernel-mode buffer on stack.
     let st_foreign_tls = unsafe {
         info::NtSetInformationProcess(
-            other_h as *mut c_void,
+            nk_ntabi::ob::Handle::from_raw(other_h as *mut c_void),
             PROCESS_TLS_INFORMATION_CLASS,
             tls_hdr.as_ptr().cast(),
             tls_hdr.len() as u32,
@@ -4414,7 +4409,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: kernel-mode stack variable.
     let st_bad_slot = unsafe {
         crate::ps::NtSetInformationThread(
-            (usize::MAX - 1) as *mut c_void,
+            nk_ntabi::ob::Handle::from_raw((usize::MAX - 1) as *mut c_void),
             10,
             (&raw const bad_slot).cast(),
             4,
@@ -4427,7 +4422,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: kernel-mode stack variable.
     let st_ok_slot = unsafe {
         crate::ps::NtSetInformationThread(
-            (usize::MAX - 1) as *mut c_void,
+            nk_ntabi::ob::Handle::from_raw((usize::MAX - 1) as *mut c_void),
             10,
             (&raw const ok_slot).cast(),
             4,
@@ -4443,7 +4438,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: kernel-mode stack outputs.
     let st_prot_short = unsafe {
         info::NtQueryInformationProcess(
-            usize::MAX as *mut c_void,
+            nk_ntabi::ob::Handle::CURRENT_PROCESS,
             61,
             (&raw mut prot).cast(),
             0,
@@ -4458,7 +4453,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: kernel-mode stack outputs.
     let st_prot = unsafe {
         info::NtQueryInformationProcess(
-            usize::MAX as *mut c_void,
+            nk_ntabi::ob::Handle::CURRENT_PROCESS,
             61,
             (&raw mut prot).cast(),
             1,
@@ -4475,8 +4470,7 @@ fn ps_audit() -> Result<(), &'static str> {
 /// Regression test for Commit 7 (`ALPC-1..2`, `TM-1`, `TM-3`).
 fn tm_audit() -> Result<(), &'static str> {
     use crate::alpc;
-    use crate::ob::{handle, object};
-    use core::ffi::c_void;
+    use crate::ob::handle;
     use nk_ntabi::alpc::{
         ALPC_MESSAGE_SID_INFORMATION, ALPC_PORT_ATTRIBUTES, LPC_DATAGRAM, PORT_MESSAGE,
     };
@@ -4488,7 +4482,7 @@ fn tm_audit() -> Result<(), &'static str> {
     let mut forged_req: PORT_MESSAGE = unsafe { core::mem::zeroed() };
     forged_req.TotalLength = size_of::<PORT_MESSAGE>() as u16;
     forged_req.MessageId = 0x7FFF_1234;
-    let mut srv_h: *mut c_void = core::ptr::null_mut();
+    let mut srv_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: kernel-mode stack buffers.
     let st_forge = unsafe {
         alpc::NtAcceptConnectPort(
@@ -4531,16 +4525,14 @@ fn tm_audit() -> Result<(), &'static str> {
         DupObjectTypes: 0,
         Reserved: 0,
     };
-    let mut port_h: *mut c_void = core::ptr::null_mut();
+    let mut port_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: stack buffers.
     let st_cp = unsafe { alpc::NtAlpcCreatePort(&raw mut port_h, &raw const oa, &raw const pattr) };
     if st_cp != STATUS_SUCCESS {
         return Err("NtAlpcCreatePort failed in tm.audit");
     }
-    let anon_raw = crate::se::token::create(nk_se::token::Token::anonymous())
+    let anon_tok = crate::se::token::create(nk_se::token::Token::anonymous())
         .ok_or("anonymous token create failed in tm.audit")?;
-    // SAFETY: creator's ref.
-    let anon_tok = unsafe { object::ObRef::adopt(anon_raw) };
     let cur_thread = crate::ke::thread::current();
     let alpc_sid_res: Result<(), &'static str> = (|| {
         // Impersonate anonymous token so send-time sender snapshot captures S-1-5-7.
@@ -4548,7 +4540,7 @@ fn tm_audit() -> Result<(), &'static str> {
         let st_imp = unsafe {
             crate::se::impersonate::PsImpersonateClient(
                 cur_thread.cast(),
-                anon_tok.body().cast(),
+                anon_tok.as_ptr(),
                 0,
                 0,
                 2,
@@ -4622,13 +4614,13 @@ fn tm_audit() -> Result<(), &'static str> {
         Ok(())
     })();
     crate::se::impersonate::PsRevertToSelf();
-    handle::close(port_h as u64);
+    handle::close(port_h.as_u64());
     alpc_sid_res?;
 
     // 3. TM-3: `NtCreateEnlistment` attaches explicit SD (and rejects bogus SD pointer).
-    let mut tm_h: *mut c_void = core::ptr::null_mut();
-    let mut rm_h: *mut c_void = core::ptr::null_mut();
-    let mut tx_h: *mut c_void = core::ptr::null_mut();
+    let mut tm_h = nk_ntabi::ob::Handle::NULL;
+    let mut rm_h = nk_ntabi::ob::Handle::NULL;
+    let mut tx_h = nk_ntabi::ob::Handle::NULL;
     let k_oa = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: core::ptr::null_mut(),
@@ -4665,7 +4657,7 @@ fn tm_audit() -> Result<(), &'static str> {
         )
     };
     if st_rm != STATUS_SUCCESS {
-        handle::close(tm_h as u64);
+        handle::close(tm_h.as_u64());
         return Err("NtCreateResourceManager failed in tm.audit");
     }
     // SAFETY: stack buffers.
@@ -4684,8 +4676,8 @@ fn tm_audit() -> Result<(), &'static str> {
         )
     };
     if st_tx != STATUS_SUCCESS {
-        handle::close(rm_h as u64);
-        handle::close(tm_h as u64);
+        handle::close(rm_h.as_u64());
+        handle::close(tm_h.as_u64());
         return Err("NtCreateTransaction failed in tm.audit");
     }
     // Pass an invalid self-relative SD header (revision = 99) -> must fail instead of being discarded!
@@ -4699,7 +4691,7 @@ fn tm_audit() -> Result<(), &'static str> {
         SecurityDescriptor: bad_sd.as_mut_ptr().cast(),
         SecurityQualityOfService: core::ptr::null_mut(),
     };
-    let mut en_h: *mut c_void = core::ptr::null_mut();
+    let mut en_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: stack buffers.
     let st_bad_en = unsafe {
         crate::tm::syscalls::NtCreateEnlistment(
@@ -4713,11 +4705,11 @@ fn tm_audit() -> Result<(), &'static str> {
             core::ptr::null_mut(),
         )
     };
-    handle::close(tx_h as u64);
-    handle::close(rm_h as u64);
-    handle::close(tm_h as u64);
+    handle::close(tx_h.as_u64());
+    handle::close(rm_h.as_u64());
+    handle::close(tm_h.as_u64());
     if st_bad_en == STATUS_SUCCESS {
-        handle::close(en_h as u64);
+        handle::close(en_h.as_u64());
         return Err("NtCreateEnlistment silently discarded invalid SecurityDescriptor (TM-3)");
     }
     Ok(())

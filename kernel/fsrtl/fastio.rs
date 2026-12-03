@@ -193,7 +193,7 @@ pub unsafe extern "C" fn FsRtlCopyRead(
     _lock_key: u32,
     buffer: *mut c_void,
     iosb: *mut IO_STATUS_BLOCK,
-    _device: *mut c_void,
+    _device: *mut nk_ntabi::io::DEVICE_OBJECT,
 ) -> u8 {
     // SAFETY: per the contract.
     unsafe {
@@ -252,7 +252,7 @@ pub unsafe extern "C" fn FsRtlMdlReadDev(
     _lock_key: u32,
     chain: *mut *mut MDL,
     iosb: *mut IO_STATUS_BLOCK,
-    _device: *mut c_void,
+    _device: *mut nk_ntabi::io::DEVICE_OBJECT,
 ) -> u8 {
     // SAFETY: per the contract.
     unsafe {
@@ -270,7 +270,7 @@ pub unsafe extern "C" fn FsRtlMdlReadDev(
 pub unsafe extern "C" fn FsRtlMdlReadCompleteDev(
     _file: *mut FILE_OBJECT,
     chain: *mut MDL,
-    _device: *mut c_void,
+    _device: *mut nk_ntabi::io::DEVICE_OBJECT,
 ) -> u8 {
     // SAFETY: per the contract.
     unsafe { cc::mdl::mdl_read_complete2(chain) };
@@ -397,7 +397,7 @@ pub unsafe extern "C" fn FsRtlCopyWrite(
     _lock_key: u32,
     buffer: *mut c_void,
     iosb: *mut IO_STATUS_BLOCK,
-    _device: *mut c_void,
+    _device: *mut nk_ntabi::io::DEVICE_OBJECT,
 ) -> u8 {
     // SAFETY: per the contract.
     unsafe {
@@ -419,7 +419,7 @@ pub unsafe extern "C" fn FsRtlPrepareMdlWriteDev(
     _lock_key: u32,
     chain: *mut *mut MDL,
     iosb: *mut IO_STATUS_BLOCK,
-    _device: *mut c_void,
+    _device: *mut nk_ntabi::io::DEVICE_OBJECT,
 ) -> u8 {
     // SAFETY: per the contract.
     unsafe {

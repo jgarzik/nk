@@ -331,12 +331,14 @@ fn deregister(device: *mut DEVICE_OBJECT) -> NTSTATUS {
 /// # Safety
 /// `device` is a live device object, unless the action is by callback.
 /// Called at `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn IoWMIRegistrationControl(device: *mut c_void, action: u32) -> NTSTATUS {
+pub unsafe extern "C" fn IoWMIRegistrationControl(
+    device: *mut DEVICE_OBJECT,
+    action: u32,
+) -> NTSTATUS {
     if action & FLAG_CALLBACK != 0 {
         return STATUS_UNSUCCESSFUL;
     }
     let action = action & !TRACE_BITS;
-    let device = device.cast::<DEVICE_OBJECT>();
     // SAFETY: per the contract.
     unsafe { device::check(device, "IoWMIRegistrationControl") };
     match action {
@@ -376,8 +378,13 @@ const TRACELOG_REGISTER_GUIDS: u32 = 0x0004_0000;
 
 /// Body of a `WMI_GUID_TYPE` object handed out by [`IoWMIOpenBlock`].
 #[repr(C)]
-struct WmiGuidBlock {
+pub struct WmiGuidBlock {
     guid: [u8; 16],
+}
+
+// SAFETY: `WMI_GUID_TYPE` bodies are `WmiGuidBlock` initialized before publication.
+unsafe impl ob::object::TypedBody for WmiGuidBlock {
+    const TYPE: &'static ob::object::ObjectType = &ob::object::WMI_GUID_TYPE;
 }
 
 /// [`IoWMIOpenBlock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmiopenblock):
@@ -396,7 +403,7 @@ struct WmiGuidBlock {
 pub unsafe extern "C" fn IoWMIOpenBlock(
     guid: *const GUID,
     desired_access: u32,
-    data_block_object: *mut *mut c_void,
+    data_block_object: *mut *mut WmiGuidBlock,
 ) -> NTSTATUS {
     if guid.is_null() || data_block_object.is_null() {
         return STATUS_INVALID_PARAMETER;
@@ -501,13 +508,13 @@ unsafe fn send_query(
 }
 
 /// Snapshot and reference all active provider devices registered for `guid`.
-fn referenced_providers(guid: &[u8; 16]) -> Vec<(ObRef, u32)> {
+fn referenced_providers(guid: &[u8; 16]) -> Vec<(ObRef<DEVICE_OBJECT>, u32)> {
     let mut out = Vec::new();
     let guard = WMI.lock();
     for (dev_addr, prov_id) in guard.providers_for(guid) {
-        let dev = core::ptr::with_exposed_provenance_mut::<u8>(dev_addr);
+        let dev = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(dev_addr);
         // SAFETY: `WMI` holds a reference on every registered non-leaving device.
-        let held = unsafe { ObRef::new(dev) };
+        let held = unsafe { ObRef::new_typed(dev) };
         out.push((held, prov_id));
     }
     out
@@ -518,18 +525,17 @@ fn referenced_providers(guid: &[u8; 16]) -> Vec<(ObRef, u32)> {
 ///
 /// # Safety
 /// `data_block_object` must be null or point to a live OB object body.
-unsafe fn block_guid(data_block_object: *mut c_void) -> Option<[u8; 16]> {
+unsafe fn block_guid(data_block_object: *mut WmiGuidBlock) -> Option<[u8; 16]> {
     if data_block_object.is_null() {
         return None;
     }
-    let body = data_block_object.cast::<u8>();
     // SAFETY: per the contract.
-    let ty = unsafe { ob::object::type_of(body) };
+    let ty = unsafe { ob::object::type_of(data_block_object.cast()) };
     if !core::ptr::eq(ty, &raw const ob::object::WMI_GUID_TYPE) {
         return None;
     }
-    // SAFETY: `body` is a live `WmiGuidBlock`.
-    Some(unsafe { (*body.cast::<WmiGuidBlock>()).guid })
+    // SAFETY: `data_block_object` is a live `WmiGuidBlock`.
+    Some(unsafe { (*data_block_object).guid })
 }
 
 /// [`IoWMIHandleToInstanceName`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmihandletoinstancename):
@@ -540,7 +546,7 @@ unsafe fn block_guid(data_block_object: *mut c_void) -> Option<[u8; 16]> {
 /// # Safety
 /// `data_block_object` is a `WMI_GUID_TYPE` object; `instance_name` is writable.
 pub unsafe extern "C" fn IoWMIHandleToInstanceName(
-    data_block_object: *mut c_void,
+    data_block_object: *mut WmiGuidBlock,
     device_handle: *mut c_void,
     instance_name: *mut nk_ntabi::io::UNICODE_STRING,
 ) -> NTSTATUS {
@@ -551,9 +557,8 @@ pub unsafe extern "C" fn IoWMIHandleToInstanceName(
     let Some(guid) = (unsafe { block_guid(data_block_object) }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let (file_ref, _) = match ob::handle::reference_for(
-        device_handle as u64,
-        Some(&raw const ob::object::FILE_TYPE),
+    let (file_ref, _) = match ob::handle::reference_typed::<FILE_OBJECT>(
+        nk_ntabi::ob::Handle::from_u64(device_handle as u64),
         0,
         nk_ob::handles::Mode::Kernel,
     ) {
@@ -561,7 +566,7 @@ pub unsafe extern "C" fn IoWMIHandleToInstanceName(
         Err(st) => return st,
     };
     // SAFETY: `file_ref` holds a live `FILE_OBJECT`.
-    let dev = unsafe { (*file_ref.body().cast::<FILE_OBJECT>()).DeviceObject };
+    let dev = unsafe { (*file_ref.as_ptr()).DeviceObject };
     if dev.is_null() {
         return STATUS_WMI_INSTANCE_NOT_FOUND;
     }
@@ -575,7 +580,7 @@ pub unsafe extern "C" fn IoWMIHandleToInstanceName(
     let providers = referenced_providers(&guid);
     let mut stack_matches = false;
     for (prov_ref, _) in &providers {
-        let prov_dev = prov_ref.body().cast::<DEVICE_OBJECT>();
+        let prov_dev = prov_ref.as_ptr();
         // SAFETY: `prov_dev` is held by `prov_ref`.
         let prov_pdo = unsafe { device::IoGetDeviceAttachmentBaseRef(prov_dev) };
         let same = prov_pdo == pdo;
@@ -628,7 +633,7 @@ pub unsafe extern "C" fn IoWMIHandleToInstanceName(
 /// # Safety
 /// Pointer arguments must satisfy the WDM `IoWMIQuerySingleInstance` contract.
 pub unsafe extern "C" fn IoWMIQuerySingleInstance(
-    data_block_object: *mut c_void,
+    data_block_object: *mut WmiGuidBlock,
     instance_name: *const nk_ntabi::io::UNICODE_STRING,
     in_out_buffer_size: *mut u32,
     out_buffer: *mut c_void,
@@ -689,7 +694,7 @@ pub unsafe extern "C" fn IoWMIQuerySingleInstance(
                 name_bytes,
             );
         }
-        let dev = prov_ref.body().cast::<DEVICE_OBJECT>();
+        let dev = prov_ref.as_ptr();
         // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool.
         let answered =
             unsafe { send_query(dev, IRP_MN_QUERY_SINGLE_INSTANCE, &guid, buf, buf_size) };
@@ -746,7 +751,7 @@ pub unsafe extern "C" fn IoWMIQuerySingleInstance(
 /// # Safety
 /// Pointer arguments must satisfy the WDM `IoWMIQueryAllData` contract.
 pub unsafe extern "C" fn IoWMIQueryAllData(
-    data_block_object: *mut c_void,
+    data_block_object: *mut WmiGuidBlock,
     in_out_buffer_size: *mut u32,
     out_buffer: *mut c_void,
 ) -> NTSTATUS {
@@ -779,7 +784,7 @@ pub unsafe extern "C" fn IoWMIQueryAllData(
             (*hdr).Flags = WNODE_FLAG_ALL_DATA | WNODE_FLAG_PDO_INSTANCE_NAMES;
             buf.add(0x30).cast::<u32>().write_unaligned(0x48); // DataBlockOffset
         }
-        let dev = prov_ref.body().cast::<DEVICE_OBJECT>();
+        let dev = prov_ref.as_ptr();
         // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool.
         let answered = unsafe { send_query(dev, IRP_MN_QUERY_ALL_DATA, &guid, buf, buf_size) };
         let Some((status, written)) = answered else {
@@ -895,7 +900,7 @@ pub extern "C" fn WmiGetClock(clock_type: u32, _context: *mut c_void) -> u64 {
 /// # Safety
 /// Pointer arguments must satisfy the WDM `IoWMIExecuteMethod` contract.
 pub unsafe extern "C" fn IoWMIExecuteMethod(
-    data_block_object: *mut c_void,
+    data_block_object: *mut WmiGuidBlock,
     instance_name: *const nk_ntabi::io::UNICODE_STRING,
     method_id: u32,
     in_buffer_size: u32,
@@ -975,7 +980,7 @@ pub unsafe extern "C" fn IoWMIExecuteMethod(
                 );
             }
         }
-        let dev = prov_ref.body().cast::<DEVICE_OBJECT>();
+        let dev = prov_ref.as_ptr();
         // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool.
         let answered = unsafe { send_query(dev, IRP_MN_EXECUTE_METHOD, &guid, buf, buf_size) };
         let Some((status, written)) = answered else {
@@ -1046,7 +1051,7 @@ pub unsafe extern "C" fn IoWMIExecuteMethod(
 /// # Safety
 /// `object` must be null or a valid WMI block object returned by `IoWMIOpenBlock`.
 pub unsafe extern "C" fn IoWMISetNotificationCallback(
-    object: *mut c_void,
+    object: *mut WmiGuidBlock,
     _callback: *mut c_void,
     _context: *mut c_void,
 ) -> NTSTATUS {

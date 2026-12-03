@@ -83,13 +83,13 @@ pub fn init() -> Result<(), &'static str> {
         DupObjectTypes: 0,
         Reserved: 0,
     };
-    let mut port_h: *mut c_void = core::ptr::null_mut();
+    let mut port_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: kernel-mode call with valid stack-owned descriptors.
     let st = unsafe { alpc::NtAlpcCreatePort(&raw mut port_h, &raw const oa, &raw const pa) };
     if st != STATUS_SUCCESS {
         return Err("cannot create \\PowerPort");
     }
-    POWER_PORT_HANDLE.store(port_h.addr(), Ordering::Release);
+    POWER_PORT_HANDLE.store(port_h.as_usize(), Ordering::Release);
 
     let mut th_handle: *mut c_void = core::ptr::null_mut();
     // SAFETY: kernel-mode thread creation with valid start routine.
@@ -117,8 +117,7 @@ pub fn init() -> Result<(), &'static str> {
 /// # Safety
 /// Must be spawned by [`init`] after `POWER_PORT_HANDLE` is initialized.
 unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
-    let port_h =
-        core::ptr::with_exposed_provenance_mut::<c_void>(POWER_PORT_HANDLE.load(Ordering::Acquire));
+    let port_h = nk_ntabi::ob::Handle::from_usize(POWER_PORT_HANDLE.load(Ordering::Acquire));
     let mut recv = UmpoMessage::zeroed();
     let mut reply = UmpoMessage::zeroed();
     let mut have_reply = false;
@@ -167,7 +166,7 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
                     kprintln!("po-umpo: connect pid={client_pid} len={data_len}");
                 }
                 let accept_flag = u8::from(clients.len() < MAX_UMPO_CLIENTS);
-                let mut comm_h: *mut c_void = core::ptr::null_mut();
+                let mut comm_h = nk_ntabi::ob::Handle::NULL;
                 let mut accept_msg = UmpoMessage::zeroed();
                 accept_msg.header = recv.header;
                 accept_msg.payload[..data_len].copy_from_slice(&recv.payload[..data_len]);
@@ -186,7 +185,7 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
                     )
                 };
                 if acc == STATUS_SUCCESS && accept_flag != 0 && !comm_h.is_null() {
-                    clients.push((client_pid, comm_h.addr()));
+                    clients.push((client_pid, comm_h.as_usize()));
                 }
             }
             LPC_REQUEST => {

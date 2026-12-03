@@ -240,7 +240,7 @@ fn zw_file(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
             SecurityDescriptor: none,
             SecurityQualityOfService: none,
         };
-        let mut handle = UNTOUCHED as *mut c_void;
+        let mut handle = nk_ntabi::ob::Handle::from_usize(UNTOUCHED);
         let mut iosb = IO_STATUS_BLOCK {
             Status: STATUS_PENDING,
             Information: UNTOUCHED,
@@ -256,7 +256,7 @@ fn zw_file(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
                 FILE_SYNCHRONOUS_IO_ALERT,
             )
         };
-        (status, handle, iosb.Status, iosb.Information)
+        (status, handle.as_raw(), iosb.Status, iosb.Information)
     };
     let failed = |status: NTSTATUS| (status, UNTOUCHED as *mut c_void, STATUS_PENDING, UNTOUCHED);
 
@@ -360,7 +360,7 @@ fn zw_file(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
         };
         let allocation = 0x1_0000_2000i64;
         let ea = 0u64;
-        let mut handle = UNTOUCHED as *mut c_void;
+        let mut handle = nk_ntabi::ob::Handle::from_usize(UNTOUCHED);
         let mut iosb = IO_STATUS_BLOCK {
             Status: STATUS_PENDING,
             Information: UNTOUCHED,
@@ -397,7 +397,7 @@ fn zw_file(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
         attributes.Attributes = 0x8000;
         refused[3] = create(&raw const attributes, core::ptr::null());
         attributes.Attributes = KERNEL;
-        file::close(handle as u64);
+        file::close(handle.as_u64());
         // Valid QoS and valid EA buffer are now accepted and forwarded in the create IRP.
         let mut qos = nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE {
             Length: size_of::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>() as u32,
@@ -428,7 +428,7 @@ fn zw_file(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
             return Err("ZwCreateFile with valid EA + QoS failed");
         }
         let created_ea = last();
-        file::close(handle as u64);
+        file::close(handle.as_u64());
         if created.parameters[1..] != [0x0300_0060, 0x80 | 1 << 16, 0]
             || created.allocation != allocation as u64
             || created.full_options != 0x60
@@ -819,7 +819,7 @@ fn create_request(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     }
     let token = crate::ps::process::reference_primary_token();
     // SAFETY: the reference just taken.
-    unsafe { object::dereference(token) };
+    unsafe { object::dereference(token.cast()) };
     if seen.token != token.cast() || seen.state_flags != nk_ntabi::se::TOKEN_HAS_TRAVERSE_PRIVILEGE
     {
         return Err("the access state's subject is not the System process");
@@ -1075,7 +1075,7 @@ fn cleanup_then_close(device: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     // Two handles and a reference that outlives both.
     let first = open("\\Device\\NkOpen\\two").map_err(|_| "the open failed")?;
     let file = last().file;
-    let mut second = core::ptr::null_mut();
+    let mut second = nk_ntabi::ob::Handle::NULL;
     // SAFETY: the file is open, so its object is live; the outputs are
     // locals.
     let status = unsafe {
@@ -1093,7 +1093,7 @@ fn cleanup_then_close(device: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
         file::close(first);
         return Err("a second handle to an open file could not be made");
     }
-    let second = second as u64;
+    let second = second.as_u64();
     if file::close(first) != STATUS_SUCCESS || counts() != (cleanups + 1, closes + 1) {
         file::close(second);
         return Err("the driver heard of a handle closing while another was open");

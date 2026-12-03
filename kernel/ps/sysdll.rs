@@ -56,12 +56,12 @@ pub struct MappedSysDll {
 }
 
 struct CachedSysDll {
-    ntdll_section: ObRef,
+    ntdll_section: ObRef<mm::section::Section>,
     exports: NtdllExports,
-    nls_section: ObRef,
+    nls_section: ObRef<mm::section::Section>,
     oem_cp_off: u64,
     unicode_case_off: u64,
-    apiset_section: ObRef,
+    apiset_section: ObRef<mm::section::Section>,
 }
 
 // SAFETY: `ObRef` points to kernel section objects safe to share across threads.
@@ -73,7 +73,7 @@ static SYSDLL: PushLock<Option<CachedSysDll>> =
     PushLock::ranked(crate::ex::pushlock::PassiveRank::SysDll, None);
 
 struct CachedNlsBlob {
-    section: ObRef,
+    section: ObRef<mm::section::Section>,
     size: usize,
 }
 
@@ -398,7 +398,9 @@ pub fn ensure_loaded() -> Result<(), NTSTATUS> {
 ///
 /// # Safety
 /// `process` is a live non-System `EPROCESS` with an initialized `AddressSpace`.
-pub unsafe fn map_into_process(process: *mut u8) -> Result<MappedSysDll, NTSTATUS> {
+pub unsafe fn map_into_process(
+    process: *mut super::process::Process,
+) -> Result<MappedSysDll, NTSTATUS> {
     ensure_loaded()?;
     // SAFETY: per the contract.
     let space =
@@ -410,7 +412,7 @@ pub unsafe fn map_into_process(process: *mut u8) -> Result<MappedSysDll, NTSTATU
         // SAFETY: `cached.*_section` are live `SECTION_TYPE` objects held by `guard`.
         let (ntdll_base, ntdll_size, _) = unsafe {
             mm::view::map_view_in_space(
-                cached.ntdll_section.body(),
+                cached.ntdll_section.as_ptr(),
                 space,
                 0,
                 0,
@@ -423,7 +425,7 @@ pub unsafe fn map_into_process(process: *mut u8) -> Result<MappedSysDll, NTSTATU
         // SAFETY: as above.
         let (nls_base, _, _) = unsafe {
             mm::view::map_view_in_space(
-                cached.nls_section.body(),
+                cached.nls_section.as_ptr(),
                 space,
                 0,
                 0,
@@ -436,7 +438,7 @@ pub unsafe fn map_into_process(process: *mut u8) -> Result<MappedSysDll, NTSTATU
         // SAFETY: as above.
         let (apiset_base, _, _) = unsafe {
             mm::view::map_view_in_space(
-                cached.apiset_section.body(),
+                cached.apiset_section.as_ptr(),
                 space,
                 0,
                 0,
@@ -479,7 +481,7 @@ pub unsafe fn map_into_process(process: *mut u8) -> Result<MappedSysDll, NTSTATU
     // SAFETY: `process` is a live `EPROCESS`; `init_block_va` lies inside `ntdll.dll`'s `.mrdata`
     // (mapped WRITECOPY), and `mm::user::copy` fault-protects the write.
     let patch_res = unsafe {
-        super::process::KeStackAttachProcess(process.cast(), apc_state.as_mut_ptr());
+        super::process::KeStackAttachProcess(process, apc_state.as_mut_ptr());
         let r = mm::user::copy(
             core::ptr::with_exposed_provenance_mut(init_block_va as usize),
             (&raw const init_block).cast::<u8>(),
@@ -513,7 +515,7 @@ pub unsafe fn map_into_process(process: *mut u8) -> Result<MappedSysDll, NTSTATU
 /// # Safety
 /// `process` must be a live user `EPROCESS` with an initialized `AddressSpace`.
 unsafe fn map_cached_nls_file(
-    process: *mut u8,
+    process: *mut super::process::Process,
     cache: &PushLock<Option<CachedNlsBlob>>,
     paths: &[&str],
 ) -> Result<(u64, usize), NTSTATUS> {
@@ -545,7 +547,7 @@ unsafe fn map_cached_nls_file(
     // SAFETY: `cached.section` is a live `SECTION_TYPE` object held by `guard`.
     let (base, _, _) = unsafe {
         mm::view::map_view_in_space(
-            cached.section.body(),
+            cached.section.as_ptr(),
             space,
             0,
             0,
@@ -562,7 +564,9 @@ unsafe fn map_cached_nls_file(
 ///
 /// # Safety
 /// `process` must be a live user `EPROCESS`.
-pub unsafe fn map_locale_nls_into(process: *mut u8) -> Result<(u64, usize), NTSTATUS> {
+pub unsafe fn map_locale_nls_into(
+    process: *mut super::process::Process,
+) -> Result<(u64, usize), NTSTATUS> {
     // SAFETY: per the contract.
     unsafe {
         map_cached_nls_file(
@@ -578,7 +582,7 @@ pub unsafe fn map_locale_nls_into(process: *mut u8) -> Result<(u64, usize), NTST
 /// # Safety
 /// `process` must be a live user `EPROCESS`.
 pub unsafe fn map_nls_section_into(
-    process: *mut u8,
+    process: *mut super::process::Process,
     nls_type: u32,
     code_page: u32,
 ) -> Result<(u64, u32), NTSTATUS> {
@@ -608,7 +612,7 @@ pub unsafe fn map_nls_section_into(
             // SAFETY: `section` is live.
             let (base, _, _) = unsafe {
                 mm::view::map_view_in_space(
-                    section.body(),
+                    section.as_ptr(),
                     space,
                     0,
                     0,

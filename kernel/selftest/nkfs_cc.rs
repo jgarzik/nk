@@ -207,7 +207,7 @@ extern "C" fn initialize_huge(file: usize) {
     // SAFETY: a cached nkfs file object.
     unsafe {
         entry::nk_entry_CcInitializeCacheMap(
-            file as *mut c_void,
+            file as *mut FILE_OBJECT,
             (&raw const HUGE).cast(),
             1,
             (&raw const CALLBACKS).cast(),

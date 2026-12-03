@@ -39,7 +39,7 @@ extern "C" fn other_callback() -> u32 {
 
 fn providers() -> Result<(), &'static str> {
     // Any object stands for the driver: it is only referenced.
-    let driver: *mut c_void = crate::ke::pcr::current_thread().cast();
+    let driver = crate::ke::pcr::current_thread().cast::<nk_ntabi::io::DRIVER_OBJECT>();
     let no_entries = core::ptr::null();
     let no_callbacks = core::ptr::null();
     let entries = [EM_ENTRY_REGISTRATION {
@@ -89,7 +89,7 @@ fn providers() -> Result<(), &'static str> {
 
         // A provider registers, as pci.sys and acpi.sys do, and holds
         // its driver object.
-        let before = object::ObfReferenceObject(driver);
+        let before = object::ObfReferenceObject(driver.cast());
         if em::EmProviderRegister(driver, entries.as_ptr(), 1, callbacks.as_ptr(), 1, out)
             != STATUS_SUCCESS
             || handle.is_null()
@@ -106,11 +106,11 @@ fn providers() -> Result<(), &'static str> {
         {
             return Err("a second routine for a callback was not refused");
         }
-        let held = object::ObfReferenceObject(driver);
+        let held = object::ObfReferenceObject(driver.cast());
         em::EmProviderDeregister(handle);
         em::EmProviderDeregister(core::ptr::null_mut());
-        object::ObfDereferenceObject(driver);
-        let after = object::ObfDereferenceObject(driver);
+        object::ObfDereferenceObject(driver.cast());
+        let after = object::ObfDereferenceObject(driver.cast());
         if held != before + 2 || after != before - 1 {
             return Err("the provider's driver object was not referenced and released");
         }

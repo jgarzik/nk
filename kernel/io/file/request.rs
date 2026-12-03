@@ -610,7 +610,7 @@ unsafe fn transfer(
 /// # Safety
 /// For `KERNEL_MODE`, `buffer` must stay valid until return.
 pub unsafe fn transfer_referenced_sync(
-    file_ref: ObRef,
+    file_ref: ObRef<FILE_OBJECT>,
     granted: u32,
     major: u8,
     buffer: Buffer,
@@ -618,7 +618,7 @@ pub unsafe fn transfer_referenced_sync(
     mode: i8,
     caller_iosb: usize,
 ) -> Result<IoResult, IoError> {
-    let file = file_ref.into_raw().cast::<FILE_OBJECT>();
+    let file = file_ref.into_typed_raw();
     let len = buffer.len;
     // SAFETY: `file` is an open file, referenced.
     let parameters = |f: *mut FILE_OBJECT| unsafe {
@@ -642,7 +642,7 @@ pub unsafe fn transfer_referenced_sync(
 /// `buffer` and `async_comp.iosb` must stay valid until completion.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn transfer_referenced_async(
-    file_ref: ObRef,
+    file_ref: ObRef<FILE_OBJECT>,
     granted: u32,
     major: u8,
     buffer: Buffer,
@@ -650,7 +650,7 @@ pub unsafe fn transfer_referenced_async(
     mode: i8,
     async_comp: AsyncCompletion,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let file = file_ref.into_raw().cast::<FILE_OBJECT>();
+    let file = file_ref.into_typed_raw();
     let len = buffer.len;
     // SAFETY: `file` is an open file, referenced.
     let parameters = |f: *mut FILE_OBJECT| unsafe {
@@ -870,7 +870,7 @@ pub unsafe fn transfer_scatter_gather_async(
         Needs::Write
     };
     let (file_ref, granted) = reference_file_for_io(handle, mode, needs)?;
-    let file = file_ref.cast::<FILE_OBJECT>();
+    let file = file_ref.as_ptr();
     // Validate the entire transfer byte range up front with checked arithmetic.
     // SAFETY: `file_ref` keeps `file` live.
     let (off, sync) = unsafe {
@@ -891,10 +891,10 @@ pub unsafe fn transfer_scatter_gather_async(
         apc_context,
         iosb,
     };
-    // SAFETY: `file_ref.into_raw()` transfers one reference to `send_async_referenced_ex`.
+    // SAFETY: `file_ref.into_typed_raw()` transfers one reference to `send_async_referenced_ex`.
     unsafe {
         send_async_referenced_ex(
-            file_ref.into_raw().cast(),
+            file_ref.into_typed_raw(),
             granted,
             major,
             |_| rw_parameters(total_len as u32, off),
@@ -1060,7 +1060,7 @@ unsafe fn setup_control_buffers(
 /// For `KERNEL_MODE`, `input` and `output` must stay valid until return.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn control_referenced_sync(
-    file_ref: ObRef,
+    file_ref: ObRef<FILE_OBJECT>,
     granted: u32,
     major: u8,
     code: u32,
@@ -1069,7 +1069,7 @@ pub unsafe fn control_referenced_sync(
     mode: i8,
     caller_iosb: usize,
 ) -> Result<IoResult, IoError> {
-    let file = file_ref.into_raw().cast::<FILE_OBJECT>();
+    let file = file_ref.into_typed_raw();
     let (input, output, params) = prepare_control_params(code, input, output, mode);
     let build = |_, irp: *mut IRP, g: u32| {
         // SAFETY: per the contract.
@@ -1089,7 +1089,7 @@ pub unsafe fn control_referenced_sync(
 /// `input`, `output`, and `async_comp.iosb` must stay valid until completion.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn control_referenced_async(
-    file_ref: ObRef,
+    file_ref: ObRef<FILE_OBJECT>,
     granted: u32,
     major: u8,
     code: u32,
@@ -1098,7 +1098,7 @@ pub unsafe fn control_referenced_async(
     mode: i8,
     async_comp: AsyncCompletion,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let file = file_ref.into_raw().cast::<FILE_OBJECT>();
+    let file = file_ref.into_typed_raw();
     let (input, output, params) = prepare_control_params(code, input, output, mode);
     let build = |_, irp: *mut IRP, g: u32| {
         // SAFETY: per the contract.
@@ -1248,10 +1248,10 @@ pub unsafe fn notify_directory_async(
         apc_context,
         iosb,
     };
-    // SAFETY: `file_ref.into_raw()` transfers one reference to `send_async_referenced`.
+    // SAFETY: `file_ref.into_typed_raw()` transfers one reference to `send_async_referenced`.
     unsafe {
         send_async_referenced(
-            file_ref.into_raw().cast(),
+            file_ref.into_typed_raw(),
             granted,
             IRP_MJ_DIRECTORY_CONTROL,
             |_| params,
@@ -1559,7 +1559,7 @@ unsafe extern "C" fn fast_ioctl_trampoline(ctx: *mut FastIoctlCall) -> usize {
 /// expected by the driver.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn try_fast_device_control(
-    file_ref: &ObRef,
+    file_ref: &ObRef<FILE_OBJECT>,
     code: u32,
     input: Buffer,
     output: Buffer,
@@ -1569,7 +1569,7 @@ pub unsafe fn try_fast_device_control(
     apc_context: usize,
     mode: i8,
 ) -> Result<Option<IoResult>, NTSTATUS> {
-    let file = file_ref.cast::<FILE_OBJECT>();
+    let file = file_ref.as_ptr();
     // SAFETY: `file_ref` keeps `file` live for the duration of this call.
     let device = unsafe { related_device(file) };
     if device.is_null() {

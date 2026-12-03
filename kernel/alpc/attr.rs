@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_alpc::{HandleTransfer, PortId, ViewTransfer};
 use nk_ntabi::alpc::*;
+use nk_ntabi::ob::Handle;
 use nk_ntabi::status::*;
 use nk_ob::handles::Attributes;
 
@@ -354,7 +355,8 @@ pub(super) unsafe fn write_recv_attrs(
             let _ = handle::close_for(dh.handle, capture::handle_mode(mode));
         }
         if let Some(vbase) = mapped_view {
-            let _ = crate::mm::view::NtUnmapViewOfSection((-1isize) as *mut c_void, vbase);
+            let _ =
+                crate::mm::view::NtUnmapViewOfSection(nk_ntabi::ob::Handle::CURRENT_PROCESS, vbase);
         }
     } else if !opened_handles.is_empty() {
         attach_delivered_handles(msg.id.0, opened_handles);
@@ -410,7 +412,7 @@ pub(super) fn map_alpc_section_into_current(
     } else {
         req_size.min(sec_size)
     };
-    let proc = ps::process::PsGetCurrentProcess().cast::<u8>();
+    let proc = ps::process::PsGetCurrentProcess();
     // SAFETY: current process is live.
     let Some(space) = (unsafe { ps::process::address_space(proc) }) else {
         return Err(STATUS_INVALID_HANDLE);
@@ -423,7 +425,7 @@ pub(super) fn map_alpc_section_into_current(
     // SAFETY: `sec_ref` is a live `SECTION_TYPE` object and `space` is current process's space.
     let (base, size, _) = unsafe {
         view::map_view_in_space(
-            sec_ref.body(),
+            sec_ref.body().cast(),
             space,
             0,
             sec_offset,
@@ -470,9 +472,9 @@ pub(super) fn remove_port_section(port_id: PortId, sec_id: u64) -> bool {
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAlpcCreatePortSection(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     _flags: u32,
-    section_handle: *mut c_void,
+    section_handle: Handle,
     section_size: usize,
     alpc_section_handle: *mut *mut c_void,
     actual_section_size: *mut usize,
@@ -489,9 +491,8 @@ pub unsafe extern "C" fn NtAlpcCreatePortSection(
         return STATUS_INVALID_PARAMETER;
     };
     let (sec_ref, writable) = if !section_handle.is_null() {
-        match handle::reference_for(
-            section_handle as u64,
-            Some(&raw const object::SECTION_TYPE),
+        match handle::reference_typed::<crate::mm::section::Section>(
+            section_handle,
             SECTION_MAP_READ,
             capture::handle_mode(mode),
         ) {
@@ -505,7 +506,7 @@ pub unsafe extern "C" fn NtAlpcCreatePortSection(
         }
     };
 
-    let sec_send = SendRef::from_obref(sec_ref);
+    let sec_send = SendRef::from_obref(sec_ref.into_untyped());
     let insert_res: Result<u64, (NTSTATUS, SendRef)> = {
         let mut st = STATE.lock();
         let next_id = st.next_section_id;
@@ -556,7 +557,7 @@ pub unsafe extern "C" fn NtAlpcCreatePortSection(
 /// `NtAlpcDeletePortSection`: destroy an ALPC port section created by
 /// `NtAlpcCreatePortSection`.
 pub extern "C" fn NtAlpcDeletePortSection(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     _flags: u32,
     section_handle: *mut c_void,
 ) -> NTSTATUS {
@@ -578,7 +579,7 @@ pub extern "C" fn NtAlpcDeletePortSection(
 /// # Safety
 /// `view_attributes` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAlpcCreateSectionView(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     _flags: u32,
     view_attributes: *mut ALPC_DATA_VIEW_ATTR,
 ) -> NTSTATUS {
@@ -609,7 +610,8 @@ pub unsafe extern "C" fn NtAlpcCreateSectionView(
     match unsafe { capture::write(view_attributes, attr, mode) } {
         Ok(()) => STATUS_SUCCESS,
         Err(st) => {
-            let _ = crate::mm::view::NtUnmapViewOfSection((-1isize) as *mut c_void, base);
+            let _ =
+                crate::mm::view::NtUnmapViewOfSection(nk_ntabi::ob::Handle::CURRENT_PROCESS, base);
             st
         }
     }
@@ -618,7 +620,7 @@ pub unsafe extern "C" fn NtAlpcCreateSectionView(
 /// `NtAlpcDeleteSectionView`: unmap a view previously created by
 /// `NtAlpcCreateSectionView`.
 pub extern "C" fn NtAlpcDeleteSectionView(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     _flags: u32,
     view_base: *mut c_void,
 ) -> NTSTATUS {
@@ -629,7 +631,7 @@ pub extern "C" fn NtAlpcDeleteSectionView(
     if view_base.is_null() {
         return STATUS_SUCCESS;
     }
-    crate::mm::view::NtUnmapViewOfSection((-1isize) as *mut c_void, view_base)
+    crate::mm::view::NtUnmapViewOfSection(nk_ntabi::ob::Handle::CURRENT_PROCESS, view_base)
 }
 
 /// `NtAlpcCreateResourceReserve`: reserve a message resource slot on `port_handle`.
@@ -637,7 +639,7 @@ pub extern "C" fn NtAlpcDeleteSectionView(
 /// # Safety
 /// `resource_id` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAlpcCreateResourceReserve(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     _flags: u32,
     message_size: usize,
     resource_id: *mut *mut c_void,
@@ -676,7 +678,7 @@ pub unsafe extern "C" fn NtAlpcCreateResourceReserve(
 /// `NtAlpcDeleteResourceReserve`: release a resource reserve created by
 /// `NtAlpcCreateResourceReserve`.
 pub extern "C" fn NtAlpcDeleteResourceReserve(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     _flags: u32,
     resource_id: *mut c_void,
 ) -> NTSTATUS {
@@ -700,7 +702,7 @@ pub extern "C" fn NtAlpcDeleteResourceReserve(
 /// # Safety
 /// `security_attribute` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAlpcCreateSecurityContext(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     _flags: u32,
     security_attribute: *mut ALPC_SECURITY_ATTR,
 ) -> NTSTATUS {
@@ -783,7 +785,7 @@ pub unsafe extern "C" fn NtAlpcCreateSecurityContext(
 /// `NtAlpcDeleteSecurityContext`: delete an ALPC security context, dropping its
 /// referenced token strictly outside `STATE.lock()`.
 pub extern "C" fn NtAlpcDeleteSecurityContext(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     _flags: u32,
     context_handle: *mut c_void,
 ) -> NTSTATUS {
@@ -808,7 +810,7 @@ pub extern "C" fn NtAlpcDeleteSecurityContext(
 
 /// `NtAlpcRevokeSecurityContext`: revoke an ALPC security context.
 pub extern "C" fn NtAlpcRevokeSecurityContext(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     flags: u32,
     context_handle: *mut c_void,
 ) -> NTSTATUS {
