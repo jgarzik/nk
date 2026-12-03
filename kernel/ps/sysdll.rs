@@ -182,9 +182,10 @@ fn discover_volumes() -> Vec<String> {
             let is_vol = name
                 .get(..14)
                 .is_some_and(|p| p.eq_ignore_ascii_case("HarddiskVolume"))
-                || name
-                    .get(..7)
-                    .is_some_and(|p| p.eq_ignore_ascii_case("Ramdisk"));
+                || (name.len() > 7
+                    && name
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("Ramdisk")));
             if is_vol {
                 push_unique(format!("\\Device\\{name}"));
             }
@@ -212,13 +213,25 @@ pub fn ensure_system_root(info: &BootInfo) -> Result<(), NTSTATUS> {
     let mut fallback: Option<String> = None;
     let mut ticks_since_fallback = 0u32;
     for _ in 0..100 {
-        let volumes = discover_volumes();
+        let mut volumes = discover_volumes();
+        if info.is_ramdisk() {
+            volumes.sort_by_key(|v| {
+                !v.get(..15)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("\\Device\\Ramdisk"))
+            });
+        }
         for name in &volumes {
-            if info.system_partition.is_present() && volume_matches(name, &info.system_partition) {
+            let is_ramdisk_vol = name
+                .get(..15)
+                .is_some_and(|p| p.eq_ignore_ascii_case("\\Device\\Ramdisk"));
+            if !info.is_ramdisk()
+                && info.system_partition.is_present()
+                && volume_matches(name, &info.system_partition)
+            {
                 chosen = Some(name.clone());
                 break;
             }
-            if fallback.is_none() {
+            if fallback.is_none() || (info.is_ramdisk() && is_ramdisk_vol) {
                 let probe = format!("{name}\\Windows\\System32\\ntdll.dll");
                 let req = OpenRequest {
                     desired_access: 0x8010_0000,
@@ -227,7 +240,13 @@ pub fn ensure_system_root(info: &BootInfo) -> Result<(), NTSTATUS> {
                 };
                 if let Ok((h, _)) = file::open(&req) {
                     file::close(h);
-                    fallback = Some(name.clone());
+                    if info.is_ramdisk() && is_ramdisk_vol {
+                        chosen = Some(name.clone());
+                        break;
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(name.clone());
+                    }
                 }
             }
         }
@@ -235,7 +254,9 @@ pub fn ensure_system_root(info: &BootInfo) -> Result<(), NTSTATUS> {
             break;
         }
         if fallback.is_some() {
-            if !info.system_partition.is_present() || ticks_since_fallback >= 5 {
+            if (!info.system_partition.is_present() && !info.is_ramdisk())
+                || ticks_since_fallback >= 5
+            {
                 chosen = fallback.take();
                 break;
             }

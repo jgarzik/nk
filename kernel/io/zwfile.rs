@@ -108,7 +108,7 @@ unsafe fn create_file_inner(
     let name = oa.name.unwrap_or_default();
     let attributes = oa.attributes;
     let mut location_flags = extra_location_flags;
-    if attributes & OBJ_CASE_INSENSITIVE == 0 {
+    if attributes & OBJ_CASE_INSENSITIVE == 0 && !crate::cm::ob_case_insensitive() {
         location_flags |= SL_CASE_SENSITIVE;
     }
     if attributes & OBJ_FORCE_ACCESS_CHECK != 0 {
@@ -494,7 +494,9 @@ pub unsafe extern "C" fn NtQueryAttributesFile(
     let extra = Extra {
         file_attributes: 0,
         allocation_size: 0,
-        location_flags: if oa.attributes & OBJ_CASE_INSENSITIVE == 0 {
+        location_flags: if oa.attributes & OBJ_CASE_INSENSITIVE == 0
+            && !crate::cm::ob_case_insensitive()
+        {
             SL_CASE_SENSITIVE
         } else {
             0
@@ -1930,7 +1932,9 @@ pub unsafe extern "C" fn NtQueryFullAttributesFile(
     let extra = Extra {
         file_attributes: 0,
         allocation_size: 0,
-        location_flags: if oa.attributes & OBJ_CASE_INSENSITIVE == 0 {
+        location_flags: if oa.attributes & OBJ_CASE_INSENSITIVE == 0
+            && !crate::cm::ob_case_insensitive()
+        {
             SL_CASE_SENSITIVE
         } else {
             0
@@ -1998,7 +2002,9 @@ pub unsafe extern "C" fn NtDeleteFile(object_attributes: *const OBJECT_ATTRIBUTE
     let extra = Extra {
         file_attributes: 0,
         allocation_size: 0,
-        location_flags: if oa.attributes & OBJ_CASE_INSENSITIVE == 0 {
+        location_flags: if oa.attributes & OBJ_CASE_INSENSITIVE == 0
+            && !crate::cm::ob_case_insensitive()
+        {
             SL_CASE_SENSITIVE
         } else {
             0
@@ -2191,7 +2197,7 @@ pub unsafe extern "C" fn NtCreateNamedPipeFile(
     };
     let name = oa.name.unwrap_or_default();
     let mut location_flags = 0;
-    if oa.attributes & OBJ_CASE_INSENSITIVE == 0 {
+    if oa.attributes & OBJ_CASE_INSENSITIVE == 0 && !crate::cm::ob_case_insensitive() {
         location_flags |= SL_CASE_SENSITIVE;
     }
     if oa.attributes & OBJ_FORCE_ACCESS_CHECK != 0 {

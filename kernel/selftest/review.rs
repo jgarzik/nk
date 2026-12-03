@@ -2777,6 +2777,183 @@ fn etw_trace_control() -> Result<(), &'static str> {
     };
     let queried_id = u16::from_le_bytes([out[8], out[9]]);
 
+    // Verify ETW post-enable registration notification queueing, `STATUS_MORE_ENTRIES`
+    // on multi-packet dequeue, and real `ETW_CONSUMER_TYPE` handle teardown signaling
+    // `DisconnectEvent` when closed via `NtClose`.
+    let etw_proto_res: Result<(), &'static str> = (|| {
+        use nk_ntabi::status::{STATUS_MORE_ENTRIES, STATUS_NO_MORE_ENTRIES};
+        if logger_id == 0 {
+            return Ok(());
+        }
+        let test_guid = [0xA5u8; 16];
+        // Enable `test_guid` on `logger_id` BEFORE provider registration.
+        let mut en_pkt = [0u8; 0x78];
+        en_pkt[0x00..0x04].copy_from_slice(&3u32.to_le_bytes()); // ETW_NOTIFICATION_TYPE_ENABLE
+        let en_len = en_pkt.len() as u32;
+        en_pkt[0x04..0x08].copy_from_slice(&en_len.to_le_bytes());
+        en_pkt[0x28..0x38].copy_from_slice(&test_guid);
+        en_pkt[0x48..0x4C].copy_from_slice(&1u32.to_le_bytes()); // is_enabled = 1
+        en_pkt[0x4C] = 4; // level
+        en_pkt[0x4E..0x50].copy_from_slice(&logger_id.to_le_bytes());
+        let mut en_out = [0u8; 0x48];
+        // SAFETY: local kernel buffers.
+        let st_en = unsafe {
+            NtTraceControl(
+                17,
+                en_pkt.as_ptr().cast(),
+                en_pkt.len() as u32,
+                en_out.as_mut_ptr().cast(),
+                en_out.len() as u32,
+                &raw mut ret_len,
+            )
+        };
+        if st_en != STATUS_SUCCESS {
+            return Err("NtTraceControl(SendNotification/Enable) failed");
+        }
+
+        // Register `test_guid` twice so two enable notifications are queued for this PID.
+        let mut reg_in = [0u8; 0xA0];
+        reg_in[0..16].copy_from_slice(&test_guid);
+        reg_in[20..24].copy_from_slice(&1u32.to_le_bytes());
+        let mut reg_out1 = [0u8; 0xA0];
+        let mut reg_out2 = [0u8; 0xA0];
+        // SAFETY: local kernel buffers.
+        let st_r1 = unsafe {
+            NtTraceControl(
+                15,
+                reg_in.as_ptr().cast(),
+                reg_in.len() as u32,
+                reg_out1.as_mut_ptr().cast(),
+                reg_out1.len() as u32,
+                &raw mut ret_len,
+            )
+        };
+        reg_in[20..24].copy_from_slice(&2u32.to_le_bytes());
+        // SAFETY: local kernel buffers.
+        let st_r2 = unsafe {
+            NtTraceControl(
+                15,
+                reg_in.as_ptr().cast(),
+                reg_in.len() as u32,
+                reg_out2.as_mut_ptr().cast(),
+                reg_out2.len() as u32,
+                &raw mut ret_len,
+            )
+        };
+        let reg_h1 = u64::from_le_bytes(reg_out1[0x18..0x20].try_into().unwrap());
+        let reg_h2 = u64::from_le_bytes(reg_out2[0x18..0x20].try_into().unwrap());
+        let reg_prop = u32::from_le_bytes(reg_out1[0x78..0x7C].try_into().unwrap());
+
+        // Drain the two queued notifications: 1st -> STATUS_MORE_ENTRIES, 2nd -> STATUS_SUCCESS.
+        let mut nbuf = [0u8; 0x80];
+        // SAFETY: local kernel buffer.
+        let st_n1 = unsafe {
+            NtTraceControl(
+                16,
+                core::ptr::null(),
+                0,
+                nbuf.as_mut_ptr().cast(),
+                nbuf.len() as u32,
+                &raw mut ret_len,
+            )
+        };
+        // SAFETY: local kernel buffer.
+        let st_n2 = unsafe {
+            NtTraceControl(
+                16,
+                core::ptr::null(),
+                0,
+                nbuf.as_mut_ptr().cast(),
+                nbuf.len() as u32,
+                &raw mut ret_len,
+            )
+        };
+        // SAFETY: local kernel buffer.
+        let st_n3 = unsafe {
+            NtTraceControl(
+                16,
+                core::ptr::null(),
+                0,
+                nbuf.as_mut_ptr().cast(),
+                nbuf.len() as u32,
+                &raw mut ret_len,
+            )
+        };
+        if reg_h1 != 0 {
+            let _ = handle::close(reg_h1);
+        }
+        if reg_h2 != 0 {
+            let _ = handle::close(reg_h2);
+        }
+        if st_r1 != STATUS_SUCCESS || st_r2 != STATUS_SUCCESS || (reg_prop & 0x40) == 0 {
+            return Err("NtTraceControl(RegisterUmGuid) failed or missed enable flag 0x40");
+        }
+        if st_n1 != STATUS_MORE_ENTRIES
+            || st_n2 != STATUS_SUCCESS
+            || st_n3 != STATUS_NO_MORE_ENTRIES
+        {
+            return Err("NtTraceControl(ReceiveNotification) STATUS_MORE_ENTRIES contract failed");
+        }
+
+        // Connect a real-time consumer backed by `ETW_CONSUMER_TYPE`, then close its
+        // handle and verify `DisconnectEvent` is signaled by `delete_etw_consumer`.
+        let mut disc_h: *mut c_void = core::ptr::null_mut();
+        // SAFETY: local output handle in kernel mode.
+        if unsafe {
+            crate::ob::event::NtCreateEvent(&raw mut disc_h, 0x001F_0003, core::ptr::null(), 0, 0)
+        } != STATUS_SUCCESS
+        {
+            return Err("NtCreateEvent failed in etw.trace.control");
+        }
+        let mut conn_in = [0u8; 0x60];
+        conn_in[0x00..0x04].copy_from_slice(&u32::from(logger_id).to_le_bytes());
+        conn_in[0x04..0x08].copy_from_slice(&4096u32.to_le_bytes()); // reserve_size
+        conn_in[0x08..0x10].copy_from_slice(&0x0001_0000u64.to_le_bytes()); // reserve_ptr
+        conn_in[0x10..0x18].copy_from_slice(&0x0002_0000u64.to_le_bytes()); // bitmap_ptr
+        conn_in[0x18..0x20].copy_from_slice(&(disc_h as u64).to_le_bytes());
+        let mut conn_out = [0u8; 0x60];
+        // SAFETY: local kernel buffers.
+        let st_conn = unsafe {
+            NtTraceControl(
+                11,
+                conn_in.as_ptr().cast(),
+                conn_in.len() as u32,
+                conn_out.as_mut_ptr().cast(),
+                conn_out.len() as u32,
+                &raw mut ret_len,
+            )
+        };
+        let connect_h = u64::from_le_bytes(conn_out[0x48..0x50].try_into().unwrap());
+        let mut disc_signaled_before = 0i32;
+        let mut disc_signaled_after = 0i32;
+        if st_conn == STATUS_SUCCESS && connect_h != 0 {
+            if let Ok((ev_obj, _)) = handle::reference_for(
+                disc_h as u64,
+                Some(&raw const crate::ob::object::EVENT_TYPE),
+                0,
+                nk_ob::handles::Mode::Kernel,
+            ) {
+                // SAFETY: `ev_obj` is a live `EVENT_TYPE` body (`KEVENT`).
+                disc_signaled_before =
+                    unsafe { crate::ke::wait::KeReadStateEvent(ev_obj.body().cast()) };
+                let _ = handle::close(connect_h);
+                // SAFETY: `ev_obj` is still held live.
+                disc_signaled_after =
+                    unsafe { crate::ke::wait::KeReadStateEvent(ev_obj.body().cast()) };
+            } else {
+                let _ = handle::close(connect_h);
+            }
+        }
+        let _ = handle::close(disc_h as u64);
+        if st_conn != STATUS_SUCCESS || connect_h == 0 {
+            return Err("NtTraceControl(RealtimeConnect) failed");
+        }
+        if disc_signaled_before != 0 || disc_signaled_after == 0 {
+            return Err("closing RealTimeConnectHandle did not signal DisconnectEvent");
+        }
+        Ok(())
+    })();
+
     // Always stop the session so no trace session leaks on any assertion failure.
     reset_out(&mut out);
     // SAFETY: local kernel buffers.
@@ -2804,6 +2981,8 @@ fn etw_trace_control() -> Result<(), &'static str> {
             &raw mut ret_len,
         )
     };
+
+    etw_proto_res?;
 
     if logger_id == 0 {
         return Err("NtTraceControl(StartLogger) returned zero logger ID");
@@ -3569,6 +3748,14 @@ fn io_audit() -> Result<(), &'static str> {
     if !irp::IoAllocateIrp(i8::MAX, 0).is_null() {
         return Err("IoAllocateIrp(127) did not return null");
     }
+    // 1b. IoAllocateIrpEx accepts the Windows 10 `(PDEVICE_OBJECT)-1` extension sentinel.
+    // SAFETY: `(PDEVICE_OBJECT)-1` is the documented sentinel requesting an IRP extension.
+    let ext_irp = unsafe { irp::IoAllocateIrpEx(usize::MAX as *mut DEVICE_OBJECT, 2, 0) };
+    if ext_irp.is_null() {
+        return Err("IoAllocateIrpEx(-1 sentinel) returned null");
+    }
+    // SAFETY: `ext_irp` was just allocated by `IoAllocateIrpEx`.
+    unsafe { irp::IoFreeIrp(ext_irp) };
 
     // 2. IO-2 & IO-6: MmMapMdl private mapping + MmAdvanceMdl full-range tail unlock/unmap.
     let buf = pool::alloc_zeroed(6000, u32::from_le_bytes(*b"IoAu"));
@@ -3780,8 +3967,69 @@ fn io_audit() -> Result<(), &'static str> {
 
     let _ = handle::close_for(h_sync_only, nk_ob::handles::Mode::User);
     let _ = handle::close_for(h_write, nk_ob::handles::Mode::User);
+
+    // 4. Synchronous kernel-mode IRP completed at `DISPATCH_LEVEL` inside a guarded
+    //    region must complete inline (setting `UserEvent` and `UserIosb` before
+    //    `IoCallDriver` returns), never deferring an APC past the caller's stack frame.
+    /// # Safety
+    /// Dispatch routine that completes `req` synchronously at `DISPATCH_LEVEL`.
+    unsafe extern "C" fn dispatch_level_complete(
+        _dev: *mut DEVICE_OBJECT,
+        req: *mut nk_ntabi::io::IRP,
+    ) -> nk_ntabi::status::NTSTATUS {
+        let old_irql = crate::ke::irql::raise(crate::ke::irql::DISPATCH_LEVEL);
+        // SAFETY: `req` is live and owned by this dispatch routine.
+        unsafe {
+            (*req).IoStatus.Status = STATUS_SUCCESS;
+            (*req).IoStatus.Information = 0x42;
+            irp::IofCompleteRequest(req, 0);
+        }
+        crate::ke::irql::lower(old_irql);
+        STATUS_SUCCESS
+    }
+    // SAFETY: `drv` and `dev` are still live here.
+    unsafe {
+        (*drv.as_mut_ptr()).MajorFunction[nk_ntabi::io::IRP_MJ_DEVICE_CONTROL as usize] =
+            Some(dispatch_level_complete);
+    }
+    let mut sync_ev = core::mem::MaybeUninit::<KEVENT>::zeroed();
+    let mut sync_iosb = nk_ntabi::io::IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    // SAFETY: local stack event and IOSB remain live across synchronous `IoCallDriver`.
+    let (sync_st, ev_state_in_guard) = unsafe {
+        crate::ke::wait::KeInitializeEvent(sync_ev.as_mut_ptr(), 0, 0);
+        crate::ke::apc::KeEnterGuardedRegion();
+        let req = crate::io::build::IoBuildDeviceIoControlRequest(
+            0x0022_0000,
+            dev,
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+            0,
+            0,
+            sync_ev.as_mut_ptr(),
+            &raw mut sync_iosb,
+        );
+        let res = if req.is_null() {
+            (nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES, 0)
+        } else {
+            let st = irp::IofCallDriver(dev, req);
+            let ev_st = crate::ke::wait::KeReadStateEvent(sync_ev.as_mut_ptr());
+            (st, ev_st)
+        };
+        crate::ke::apc::KeLeaveGuardedRegion();
+        res
+    };
+
     // SAFETY: both handles closed and `fo` deleted; delete temporary device.
     unsafe { IoDeleteDevice(dev) };
+    if sync_st != STATUS_SUCCESS || ev_state_in_guard == 0 || sync_iosb.Information != 0x42 {
+        return Err(
+            "synchronous kernel IRP at DISPATCH_LEVEL inside guarded region did not complete inline",
+        );
+    }
     if !ok_sec5 {
         return Err("SEC-5 access mask check failed on SYNCHRONIZE-only handle");
     }
@@ -4187,6 +4435,38 @@ fn ps_audit() -> Result<(), &'static str> {
     };
     if st_ok_slot != STATUS_SUCCESS {
         return Err("ThreadZeroTlsCell failed on valid slot 0 (ABI-2)");
+    }
+
+    // 7. `ProcessProtectionInformation` (class 61) returns 1-byte `PS_PROTECTION`.
+    let mut prot = 0xFFu8;
+    let mut prot_len = 0u32;
+    // SAFETY: kernel-mode stack outputs.
+    let st_prot_short = unsafe {
+        info::NtQueryInformationProcess(
+            usize::MAX as *mut c_void,
+            61,
+            (&raw mut prot).cast(),
+            0,
+            &raw mut prot_len,
+        )
+    };
+    if st_prot_short != STATUS_INFO_LENGTH_MISMATCH {
+        return Err(
+            "ProcessProtectionInformation(len=0) did not return STATUS_INFO_LENGTH_MISMATCH",
+        );
+    }
+    // SAFETY: kernel-mode stack outputs.
+    let st_prot = unsafe {
+        info::NtQueryInformationProcess(
+            usize::MAX as *mut c_void,
+            61,
+            (&raw mut prot).cast(),
+            1,
+            &raw mut prot_len,
+        )
+    };
+    if st_prot != STATUS_SUCCESS || prot != 0 || prot_len != 1 {
+        return Err("ProcessProtectionInformation(class 61) returned unexpected result");
     }
     let _ = (KERNEL_MODE, test_proc);
     Ok(())

@@ -268,6 +268,7 @@ fn build(
     file: Option<&[u8]>,
     overlay: &[Op],
     winpe: bool,
+    ramdisk: Option<nk_bootinfo::Ramdisk>,
 ) -> Result<KeyId, &'static str> {
     const NO_MEMORY: &str = "no memory for the registry";
     let now = now();
@@ -357,10 +358,27 @@ fn build(
     for below in CONTROL_SET {
         make(hive, system, &alloc::format!("{set}{below}")).map_err(|_| NO_MEMORY)?;
     }
-    if winpe {
+    if winpe || ramdisk.is_some() {
         let ctrl = make(hive, system, &alloc::format!("{set}\\Control")).map_err(|_| NO_MEMORY)?;
-        make(hive, ctrl, "MiniNT").map_err(|_| NO_MEMORY)?;
-        if hive.value(ctrl, &wide("SystemStartOptions")).is_err() {
+        if winpe {
+            make(hive, ctrl, "MiniNT").map_err(|_| NO_MEMORY)?;
+        }
+        if let Some(rd) = ramdisk {
+            let opts = alloc::format!(
+                " MININT  NOVGA RDIMAGEOFFSET={} RDIMAGELENGTH={} RDPATH=MULTI(0)DISK(0)RDISK(0)PARTITION(1)\\SOURCES\\BOOT.WIM",
+                rd.part_offset,
+                rd.part_size
+            );
+            hive.set_value(ctrl, &wide("SystemStartOptions"), REG_SZ, &wide_sz(&opts))
+                .map_err(|_| NO_MEMORY)?;
+            hive.set_value(
+                ctrl,
+                &wide("SystemBootDevice"),
+                REG_SZ,
+                &wide_sz("ramdisk(0)"),
+            )
+            .map_err(|_| NO_MEMORY)?;
+        } else if hive.value(ctrl, &wide("SystemStartOptions")).is_err() {
             hive.set_value(
                 ctrl,
                 &wide("SystemStartOptions"),
@@ -442,8 +460,18 @@ fn overlay(text: &[u8]) -> Result<Vec<Op>, &'static str> {
 /// `SYSTEM` stays in memory rather than flushing back to disk.
 static WINPE_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Windows' `ObCaseInsensitive` policy (`Control\Session Manager\kernel\ObCaseInsensitive`):
+/// forces case-insensitive file opens (clearing `SL_CASE_SENSITIVE`) when enabled,
+/// matching Windows 10's default (`1`) on real Windows/WinPE hives.
+static OB_CASE_INSENSITIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 pub fn is_winpe() -> bool {
     WINPE_MODE.load(core::sync::atomic::Ordering::Acquire)
+}
+
+pub fn ob_case_insensitive() -> bool {
+    OB_CASE_INSENSITIVE.load(core::sync::atomic::Ordering::Acquire)
 }
 
 /// Make the registry, from the SYSTEM hive and the registry overlay
@@ -459,9 +487,24 @@ pub fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
         Some(text) => overlay(text)?,
         None => Vec::new(),
     };
+    let ramdisk = info.is_ramdisk().then_some(info.ramdisk);
     let root = {
         let mut hive = HIVE.lock();
-        let root = build(&mut hive, file, &laid, winpe)?;
+        let root = build(&mut hive, file, &laid, winpe, ramdisk)?;
+        // Read `ObCaseInsensitive` if explicitly configured; otherwise default
+        // to `true` on flat/ramdisk Windows/WinPE boots (matching Windows 10)
+        // and `false` on minimal kernel self-test boots.
+        let ob_ci = match hive
+            .open(
+                root,
+                &wide("Machine\\System\\CurrentControlSet\\Control\\Session Manager\\kernel"),
+            )
+            .and_then(|k| hive.value(k, &wide("ObCaseInsensitive")))
+        {
+            Ok((_, REG_DWORD, &[a, b, c, d])) => u32::from_le_bytes([a, b, c, d]) != 0,
+            _ => info.is_flat(),
+        };
+        OB_CASE_INSENSITIVE.store(ob_ci, core::sync::atomic::Ordering::Release);
         // The key object made below counts as an open of the root.
         hive.opened(root);
         root
@@ -2235,7 +2278,8 @@ mod embedded_tests {
         copy.try_reserve_exact(file.len())
             .map_err(|_| "no memory")?;
         copy.extend_from_slice(file);
-        let verdict = |file: &[u8]| build(&mut Hive::new(), Some(file), &[], false).map(|_| ());
+        let verdict =
+            |file: &[u8]| build(&mut Hive::new(), Some(file), &[], false, None).map(|_| ());
         if verdict(&copy).is_err() {
             return Err("the hive the kernel booted with was refused the second time");
         }
@@ -2275,7 +2319,7 @@ mod embedded_tests {
         }
         let laid = overlay(b"key Select\nvalue Current dword 2\nkey ControlSet002\\NkOverlay\n")?;
         let mut hive = Hive::new();
-        let root = build(&mut hive, None, &laid, false)?;
+        let root = build(&mut hive, None, &laid, false, None)?;
         let path = wide("Machine\\System\\CurrentControlSet\\NkOverlay");
         match hive.open(root, &path) {
             Ok(_) => Ok(()),

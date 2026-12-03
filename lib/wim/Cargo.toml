@@ -1,0 +1,17 @@
+[package]
+name = "nk-wim"
+description = "Clean-room WIM (Windows Imaging Format) and SDI parser + LZX/XPRESS decompressor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+nk-rtl = { path = "../rtl" }
+
+[lints]
+workspace = true

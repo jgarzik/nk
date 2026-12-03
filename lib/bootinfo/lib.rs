@@ -15,7 +15,7 @@ pub mod entropy;
 pub mod sha512;
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"NKBOOT\0\0");
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 /// Where the loader maps things. Fixed, so the kernel can be linked and
 /// debugged against known addresses.
@@ -31,6 +31,8 @@ pub const MAX_MODULES: usize = 256;
 pub const BOOT_FLAG_FLAT: u32 = 1 << 0;
 /// `BootInfo::flags`: Windows PE (`MININT`) mode requested (`winpe=1` or `MININT`).
 pub const BOOT_FLAG_WINPE: u32 = 1 << 1;
+/// `BootInfo::flags`: booted from an untouched `\sources\boot.wim` + `$SDI0001` RAM disk.
+pub const BOOT_FLAG_RAMDISK: u32 = 1 << 2;
 /// Room for a boot file's name. A longer name is cut short, and the
 /// kernel then finds no file of the full name.
 pub const MODULE_NAME_LEN: usize = 32;
@@ -365,6 +367,62 @@ impl Framebuffer {
     }
 }
 
+/// In-memory `$SDI0001` + untouched `boot.wim` RAM-disk image loaded by `nkload`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ramdisk {
+    /// Physical address of the contiguous `$SDI0001` + `boot.wim` buffer, or 0 if absent.
+    pub phys: u64,
+    /// Total byte length of the `$SDI0001` + `boot.wim` buffer.
+    pub size: u64,
+    /// Byte offset of the `PART` NTFS boot volume inside the SDI buffer (`0x2000`).
+    pub part_offset: u64,
+    /// Byte length of the `PART` NTFS boot volume.
+    pub part_size: u64,
+    /// Byte offset of the `WIM` image inside the SDI buffer (`0x306000`).
+    pub wim_offset: u64,
+    /// Byte length of the untouched `boot.wim` image.
+    pub wim_size: u64,
+}
+
+impl Ramdisk {
+    pub const NONE: Self = Self {
+        phys: 0,
+        size: 0,
+        part_offset: 0,
+        part_size: 0,
+        wim_offset: 0,
+        wim_size: 0,
+    };
+
+    pub const fn is_present(&self) -> bool {
+        self.phys != 0 && self.size != 0
+    }
+
+    pub const fn is_valid(&self) -> bool {
+        if !self.is_present() {
+            return self.phys == 0
+                && self.size == 0
+                && self.part_offset == 0
+                && self.part_size == 0
+                && self.wim_offset == 0
+                && self.wim_size == 0;
+        }
+        let Some(part_end) = self.part_offset.checked_add(self.part_size) else {
+            return false;
+        };
+        let Some(wim_end) = self.wim_offset.checked_add(self.wim_size) else {
+            return false;
+        };
+        (self.phys & 0xFFF) == 0
+            && self.phys.checked_add(self.size).is_some()
+            && self.part_size != 0
+            && part_end <= self.size
+            && self.wim_size != 0
+            && wim_end <= self.size
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct BootInfo {
@@ -404,6 +462,8 @@ pub struct BootInfo {
     pub system_partition: SystemPartition,
     /// Active UEFI GOP linear framebuffer, or [`Framebuffer::NONE`] if headless.
     pub framebuffer: Framebuffer,
+    /// In-memory `$SDI0001` + `boot.wim` RAM-disk image, or [`Ramdisk::NONE`] if absent.
+    pub ramdisk: Ramdisk,
     /// The kernel command line: `key=value` words separated by spaces,
     /// NUL padded. Empty when the boot volume has no command-line file.
     pub cmdline: [u8; CMDLINE_LEN],
@@ -436,6 +496,7 @@ impl BootInfo {
             entropy: 0,
             system_partition: SystemPartition::NONE,
             framebuffer: Framebuffer::NONE,
+            ramdisk: Ramdisk::NONE,
             cmdline: [0; CMDLINE_LEN],
             modules: [Module::EMPTY; MAX_MODULES],
         }
@@ -497,6 +558,9 @@ impl BootInfo {
         {
             return false;
         }
+        if !self.ramdisk.is_valid() {
+            return false;
+        }
         true
     }
 
@@ -507,6 +571,11 @@ impl BootInfo {
     /// True when `nkload` booted directly from a flat Windows/WinPE volume.
     pub fn is_flat(&self) -> bool {
         self.flags & BOOT_FLAG_FLAT != 0
+    }
+
+    /// True when `nkload` loaded an in-memory `$SDI0001` + `boot.wim` RAM disk.
+    pub fn is_ramdisk(&self) -> bool {
+        self.flags & BOOT_FLAG_RAMDISK != 0 && self.ramdisk.is_present()
     }
 
     /// True when WinPE (`MININT`) semantics are active (`BOOT_FLAG_WINPE`,
@@ -1084,10 +1153,12 @@ mod tests {
         assert_eq!(size_of::<Module>(), 48);
         assert_eq!(size_of::<SystemPartition>(), 32);
         assert_eq!(size_of::<Framebuffer>(), 32);
+        assert_eq!(size_of::<Ramdisk>(), 48);
         assert_eq!(
             size_of::<BootInfo>(),
             120 + size_of::<SystemPartition>()
                 + size_of::<Framebuffer>()
+                + size_of::<Ramdisk>()
                 + CMDLINE_LEN
                 + 48 * MAX_MODULES
         );
@@ -1095,6 +1166,7 @@ mod tests {
         let mut bi = BootInfo::new();
         assert!(!bi.is_flat());
         assert!(!bi.is_winpe());
+        assert!(!bi.is_ramdisk());
         bi.flags |= BOOT_FLAG_FLAT;
         assert!(bi.is_flat());
         bi.set_cmdline(b"winpe=1").unwrap();
@@ -1105,6 +1177,19 @@ mod tests {
         assert!(!bi.is_winpe());
         bi.flags |= BOOT_FLAG_WINPE;
         assert!(bi.is_winpe());
+        bi.flags |= BOOT_FLAG_RAMDISK;
+        bi.ramdisk = Ramdisk {
+            phys: 0x1000_0000,
+            size: 0x0040_0000,
+            part_offset: 0x2000,
+            part_size: 0x0030_3C00,
+            wim_offset: 0x0030_6000,
+            wim_size: 0x000F_A000,
+        };
+        assert!(bi.is_ramdisk());
+        assert!(bi.is_valid());
+        bi.ramdisk.wim_size = 0x0020_0000;
+        assert!(!bi.is_valid());
     }
 
     #[test]
@@ -1286,5 +1371,24 @@ mod tests {
         assert!(Framebuffer::validate(0x1000, 4096, 1, 1, 1, 3).is_none());
         assert!(Framebuffer::validate(0x1000, 1280 * 800 * 4 - 4, 1280, 800, 1280, 4).is_none());
         assert!(Framebuffer::validate(u64::MAX - 0x100, 0x1000, 1, 1, 1, 2).is_none());
+    }
+
+    #[test]
+    fn ramdisk_validation_requires_page_alignment() {
+        let valid = Ramdisk {
+            phys: 0x1000_0000,
+            size: 0x40_0000,
+            part_offset: 0x2000,
+            part_size: 0x10_0000,
+            wim_offset: 0x30_6000,
+            wim_size: 0xF_A000,
+        };
+        assert!(valid.is_valid());
+        let unaligned = Ramdisk {
+            phys: 0x1000_0004,
+            ..valid
+        };
+        assert!(!unaligned.is_valid());
+        assert!(Ramdisk::NONE.is_valid());
     }
 }

@@ -975,12 +975,13 @@ pub unsafe extern "C" fn NtAlpcSetInformation(
                     });
                     // Take an independent `ObRef` while `STATE` holds the association so
                     // a concurrent rebind cannot free the IOCP before `completion::post`.
+                    let pending_msgs = st.engine.inbox_len(port_id);
                     let post = if let Some((iocp_ptr, key)) = new_iocp_pair
-                        && st.engine.has_messages(port_id)
+                        && pending_msgs > 0
                     {
                         let ptr = core::ptr::with_exposed_provenance_mut::<u8>(iocp_ptr);
                         // SAFETY: `PortMeta::iocp_ref` holds a live reference while under `STATE`.
-                        Some((unsafe { ObRef::new(ptr) }, key))
+                        Some((unsafe { ObRef::new(ptr) }, key, pending_msgs))
                     } else {
                         None
                     };
@@ -992,9 +993,12 @@ pub unsafe extern "C" fn NtAlpcSetInformation(
             if let Err(st) = assoc_res {
                 return st;
             }
-            if let Some((iocp_held, key)) = post_iocp {
-                // SAFETY: `iocp_held` keeps the `IO_COMPLETION_TYPE` object alive.
-                let _ = unsafe { completion::post(iocp_held.body(), key, 0, STATUS_SUCCESS, 0) };
+            if let Some((iocp_held, key, count)) = post_iocp {
+                for _ in 0..count {
+                    // SAFETY: `iocp_held` keeps the `IO_COMPLETION_TYPE` object alive.
+                    let _ =
+                        unsafe { completion::post(iocp_held.body(), key, 0, STATUS_SUCCESS, 0) };
+                }
             }
             STATUS_SUCCESS
         }

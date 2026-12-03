@@ -252,19 +252,25 @@ pub fn start_boot_services(info: &nk_bootinfo::BootInfo) -> Result<(), &'static 
     if info.is_flat() {
         let phase0 = cm::boot_start_phase(0)?;
         start_service_list(&phase0, true)?;
-        // In Windows/WinPE hives `Fastfat` is `Start=3` (demand-start); winload
-        // preloads the boot volume's FS driver and the kernel starts it before
-        // mounting `\SystemRoot`.
-        if driver::running("Fastfat").is_none() && cm::exists(&key("Fastfat")) {
-            match start_as("Fastfat", true) {
-                Ok(_) => {
-                    kprintln!("io: boot-fs service Fastfat started");
-                    crate::pnp::settle();
+        // In Windows/WinPE hives `Ntfs` and `Fastfat` are `Start=3`
+        // (demand-start); winload preloads the boot volume's FS driver(s) and
+        // the kernel starts them before mounting `\SystemRoot`.
+        for fs_svc in ["Ntfs", "Fastfat"] {
+            if driver::running(fs_svc).is_none() && cm::exists(&key(fs_svc)) {
+                match start_as(fs_svc, true) {
+                    Ok(_) => {
+                        kprintln!("io: boot-fs service {fs_svc} started");
+                        crate::pnp::settle();
+                    }
+                    Err(ServiceError::NoImage(_)) => {}
+                    Err(e) => kprintln!("io: boot-fs service {fs_svc} failed: {e:?}"),
                 }
-                Err(e) => kprintln!("io: boot-fs service Fastfat failed: {e:?}"),
             }
         }
         driver::reinitialize_boot_drivers();
+        if info.is_ramdisk() {
+            start_boot_ramdisk(info);
+        }
         if let Err(st) = crate::ps::sysdll::ensure_system_root(info) {
             kprintln!("io: ensure_system_root after Start=0 failed: {st:#010x}");
         } else {
@@ -287,6 +293,71 @@ pub fn start_boot_services(info: &nk_bootinfo::BootInfo) -> Result<(), &'static 
     // wipes it at this point if no driver asked for it.
     crate::ex::entropy::wipe();
     Ok(())
+}
+
+/// Instantiate the boot RAM-disk PDO inside unmodified `ramdisk.sys` by
+/// issuing `FSCTL_CREATE_RAM_DISK` (`DiskType = 3`, `RAMDISK_TYPE_BOOT_DISK`)
+/// backed by the physical `$SDI0001` + `boot.wim` buffer in `BootInfo::ramdisk`,
+/// matching Windows `IopStartRamdiskBootstrap`.
+fn start_boot_ramdisk(info: &nk_bootinfo::BootInfo) {
+    use crate::io::file::{self, OpenRequest};
+    use crate::ob::handle;
+
+    const FSCTL_CREATE_RAM_DISK: u32 = 0x0024_0000;
+    const RAMDISK_TYPE_BOOT_DISK: u32 = 3;
+    /// `RAMDISK_BOOTDISK_GUID`: `{d9b257fc-684e-4dcb-ab79-03cfa2f6b750}`.
+    const BOOTDISK_GUID: [u8; 16] = [
+        0xFC, 0x57, 0xB2, 0xD9, 0x4E, 0x68, 0xCB, 0x4D, 0xAB, 0x79, 0x03, 0xCF, 0xA2, 0xF6, 0xB7,
+        0x50,
+    ];
+
+    let rd = info.ramdisk;
+    let Ok((ram_h, _)) = file::open(&OpenRequest::new("\\Device\\Ramdisk")) else {
+        kprintln!("io: start_boot_ramdisk: cannot open \\Device\\Ramdisk");
+        return;
+    };
+
+    // `RAMDISK_CREATE_INPUT` (0x40 bytes):
+    // +0x00 Version = 0x40
+    // +0x04 DiskGuid = RAMDISK_BOOTDISK_GUID
+    // +0x14 DiskType = RAMDISK_TYPE_BOOT_DISK (3)
+    // +0x18 Options = Fixed (0x02)
+    // +0x20 DiskLength = PART volume byte length
+    // +0x28 DiskOffset = PART offset inside SDI (0x2000)
+    // +0x30 BasePage = physical PFN of SDI+WIM buffer
+    // +0x38 DriveLetter = 'X'
+    let mut input = [0u8; 0x40];
+    input[0x00..0x04].copy_from_slice(&0x40u32.to_le_bytes());
+    input[0x04..0x14].copy_from_slice(&BOOTDISK_GUID);
+    input[0x14..0x18].copy_from_slice(&RAMDISK_TYPE_BOOT_DISK.to_le_bytes());
+    input[0x18..0x1C].copy_from_slice(&0x02u32.to_le_bytes());
+    input[0x20..0x28].copy_from_slice(&rd.part_size.to_le_bytes());
+    input[0x28..0x2C].copy_from_slice(&(rd.part_offset as u32).to_le_bytes());
+    input[0x30..0x38].copy_from_slice(&(rd.phys >> 12).to_le_bytes());
+    input[0x38..0x3A].copy_from_slice(&(u16::from(b'X')).to_le_bytes());
+
+    let mut out = [0u8; 64];
+    let res = file::device_control(ram_h, FSCTL_CREATE_RAM_DISK, &input, &mut out);
+    handle::close(ram_h);
+    match res {
+        Ok(r) if r.status == STATUS_SUCCESS => {
+            kprintln!(
+                "io: boot ramdisk created (base_page={:#x}, part_off={:#x}, part_len={:#x})",
+                rd.phys >> 12,
+                rd.part_offset,
+                rd.part_size
+            );
+            crate::pnp::settle();
+            let arc_link: Vec<u16> = "\\ArcName\\ramdisk(0)".encode_utf16().collect();
+            let target: Vec<u16> = "\\Device\\Ramdisk{d9b257fc-684e-4dcb-ab79-03cfa2f6b750}"
+                .encode_utf16()
+                .collect();
+            let _ = crate::ob::insert_link(&arc_link, &target);
+        }
+        other => {
+            kprintln!("io: FSCTL_CREATE_RAM_DISK(BOOT_DISK) failed: {other:?}");
+        }
+    }
 }
 
 /// Stop the service `name`: have its driver unload, and free it.

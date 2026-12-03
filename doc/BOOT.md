@@ -37,12 +37,12 @@ Built by `tools/mkesp.py`:
 
 `nkload` also scans UEFI `SimpleFileSystem` volumes for `\Windows\System32\ntdll.dll` and records the matching GPT partition GUID (or MBR signature + LBA) in `BootInfo::system_partition` so the kernel can bind `\Device\BootDevice` and `\SystemRoot` once storage mounts.
 
-### Flat-Boot Auto-Detection (Windows / WinPE Volumes)
+### Flat-Boot & Untouched `boot.wim` Auto-Detection (Windows / WinPE Volumes)
 
-When `\NK\drivers` and `\NK\SYSTEM` are absent on the boot volume and `\Windows\System32\config\SYSTEM` exists, `nkload` enters flat-boot mode (`BOOT_FLAG_FLAT`, `BootInfo` v10 with `MAX_MODULES = 256`):
-1. Reads `\Windows\System32\config\SYSTEM` as `HIVE_MODULE` (no overlay).
-2. Enumerates `Start=0` boot-start drivers from the active control set (`Select\Current`) in place via `nk_cm::regf::Regf`, adds `System32\drivers\fastfat.sys` (the boot volume's FS driver, which is `Start=3` in WinPE hives), and loads their transitive PE import closure (`nk_pe::Pe::for_each_import_dll`) from `\Windows\...`.
-3. Sets `BOOT_FLAG_WINPE` when `\NK\cmdline.txt` carries `winpe=1` or `MININT`.
+When `\NK\drivers` and `\NK\SYSTEM` are absent on the boot volume:
+- **Flat boot (`BOOT_FLAG_FLAT`):** if `\Windows\System32\config\SYSTEM` exists, `nkload` reads it as `HIVE_MODULE`, enumerates `Start=0` boot-start drivers from `Select\Current` via `nk_cm::regf::Regf`, adds `fastfat.sys` / `ntfs.sys`, and loads their transitive PE import closure from `\Windows\...`.
+- **Untouched `boot.wim` RAM-disk boot (`BOOT_FLAG_RAMDISK | BOOT_FLAG_FLAT | BOOT_FLAG_WINPE`, `BootInfo` v11):** if `\sources\boot.wim` and `\boot\boot.sdi` exist, `nkload` allocates one contiguous `EfiLoaderData` buffer holding `boot.sdi` + `boot.wim`, patches the `$SDI0001` `WIM` TOC size, records the physical layout in `BootInfo::ramdisk`, and uses `nk-wim` to extract `\Windows\System32\config\SYSTEM` and the `Start=0` boot-start driver closure (plus `ramdisk.sys`, `ntfs.sys`, `fltmgr.sys`, `wimfsf.sys`, `fbwf.sys`, `wimmount.sys`) directly from the untouched WIM.
+- Sets `BOOT_FLAG_WINPE` when `\NK\cmdline.txt` carries `winpe=1` or `MININT`, or automatically in WIM RAM-disk mode.
 
 Legacy `\NK\drivers` + `\NK\SYSTEM` + `\NK\OVERLAY` staging remains unchanged for targeted test images.
 
@@ -83,4 +83,3 @@ Every UEFI runtime call (including `ResetSystem` for power-off and `GetVariable`
 - UEFI runtime code regions are mapped RWX because firmware runtime images mix code and data (arm64 relies on firmware leaving `SCTLR_EL1.WXN` clear).
 - The direct physical map aliases all RAM (including kernel text) as writable; kernel-image page protections catch accidental writes, not malicious Ring 0 code.
 - The boot stack has ordinary RAM beneath it until `kernel/main.rs` switches to a guarded kernel stack.
-- Driver stack cookies and UUID node IDs use CPU cycle/clock counters rather than `BootInfo::entropy` ([SECURITY.md](../SECURITY.md)).

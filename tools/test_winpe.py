@@ -41,6 +41,33 @@ class TestWinpeHelpers(unittest.TestCase):
                 self.assertEqual(winpe.find_wim(a, allow_extract=False), a)
                 self.assertEqual(winpe.find_wim(None, allow_extract=False), b)
 
+    def test_find_boot_wim_and_sdi_skips_when_absent_and_finds_explicit(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"NK_WINPE_BOOT_WIM": str(d / "no.wim"), "NK_WINPE_BOOT_SDI": str(d / "no.sdi")},
+                ),
+                mock.patch.object(winpe, "WINPE_CACHE", d),
+            ):
+                self.assertIsNone(winpe.find_boot_wim_and_sdi(allow_extract=False))
+                w = d / "boot.wim"
+                s = d / "boot.sdi"
+                w.write_bytes(b"MSWIM\0\0\0")
+                s.write_bytes(b"$SDI0001")
+                self.assertEqual(winpe.find_boot_wim_and_sdi(allow_extract=False), (w, s))
+                self.assertEqual(winpe.find_boot_wim_and_sdi(w, s, allow_extract=False), (w, s))
+
+    def test_udf_extract_rejects_corrupt_or_truncated_iso(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            bad_iso = d / "bad.iso"
+            bad_iso.write_bytes(b"\x00" * 4096)
+            out = d / "out.wim"
+            self.assertFalse(winpe._udf_extract_files(bad_iso, {"sources/boot.wim": out}))
+            self.assertFalse(out.exists())
+
     def test_format_gpt_fat32_and_patch_startnet(self):
         with tempfile.TemporaryDirectory() as td:
             img = Path(td) / "small.img"

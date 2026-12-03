@@ -1842,6 +1842,216 @@ def run_winpe_flat_scenario(name, sc, directory, interactive=False):
             shutil.rmtree(directory, ignore_errors=True)
 
 
+def run_winpe_wim_scenario(name, sc, directory, interactive=False):
+    """Run Phase 11b untouched `boot.wim` + `boot.sdi` RAM-disk WinPE scenario
+    (`ramdisk.sys` + `ntfs.sys` + `fltmgr.sys` + `wimfsf.sys` + `fbwf.sys`) with
+    live QMP keyboard input, DHCP/ICMP verification, live `fbwf.sys` write
+    witness (`X:\\nk-witness.txt` -> `C:\\nk-witness.txt`), and GOP screendump."""
+    require = bool(os.environ.get("NK_REQUIRE_WINPE"))
+    found = winpe.find_boot_wim_and_sdi()
+    if found is None:
+        if not KEEP:
+            shutil.rmtree(directory, ignore_errors=True)
+        if require:
+            print(f"boot test {name}: FAILED")
+            print(
+                "  NK_REQUIRE_WINPE=1 requires untouched boot.wim + boot.sdi "
+                "(set NK_WINPE_BOOT_WIM/NK_WINPE_BOOT_SDI or cache Windows 10 ISO)"
+            )
+            return 1
+        print(f"boot test {name}: SKIPPED (no untouched boot.wim + boot.sdi available)")
+        return 0
+    wim_path, sdi_path = found
+
+    winpe_img = directory / "winpe.img"
+    passed = False
+    proc = None
+    try:
+        winpe.build_wim_image(
+            winpe_img,
+            wim=wim_path,
+            sdi=sdi_path,
+            kernel_variant=sc.get("kernel", "os"),
+            cmdline=kernel_cmdline(sc),
+        )
+        shutil.copyfile(FIRMWARE["x86_64"][1], directory / "vars.fd")
+        cmd = _winpe_flat_qemu_command(sc, interactive)
+        if interactive:
+            subprocess.run(cmd, cwd=directory)
+            passed = True
+            return 0
+
+        serial_path = directory / "serial.log"
+        e1g_ready = threading.Event()
+        fatal_seen = threading.Event()
+        stop_event = threading.Event()
+        host_errors = []
+
+        with open(directory / "qemu.err", "wb") as err_file:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=directory,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=err_file,
+                start_new_session=True,
+                preexec_fn=die_with_parent,
+            )
+
+        def reader_fn():
+            pending = b""
+            with open(serial_path, "wb") as sink:
+                while True:
+                    chunk = proc.stdout.read1(4096)
+                    if not chunk:
+                        break
+                    sink.write(chunk)
+                    sink.flush()
+                    pending += chunk
+                    while b"\n" in pending:
+                        raw_line, pending = pending.split(b"\n", 1)
+                        line = raw_line.decode("utf-8", errors="replace")
+                        if "started (E1G60)" in line:
+                            e1g_ready.set()
+                        if "BUGCHECK" in line or "NK-VERIFY" in line or "KERNEL PANIC" in line:
+                            fatal_seen.set()
+                if pending:
+                    line = pending.decode("utf-8", errors="replace")
+                    if "started (E1G60)" in line:
+                        e1g_ready.set()
+                    if "BUGCHECK" in line or "NK-VERIFY" in line or "KERNEL PANIC" in line:
+                        fatal_seen.set()
+
+        reader = threading.Thread(target=reader_fn, daemon=True)
+        reader.start()
+
+        tcg_scale = 1.0 if kvm_usable("x86_64") else 3.0
+        boot_timeout = int(max(TIMEOUT, 150) * tcg_scale)
+        deadline = time.monotonic() + boot_timeout
+        timed_out = 0
+        while not e1g_ready.is_set() and not fatal_seen.is_set():
+            if proc.poll() is not None:
+                break
+            if time.monotonic() >= deadline:
+                timed_out = boot_timeout
+                break
+            time.sleep(0.25)
+
+        def sleep_while_alive(seconds):
+            end = time.monotonic() + seconds * tcg_scale
+            while time.monotonic() < end and proc.poll() is None and not fatal_seen.is_set():
+                time.sleep(min(0.25, max(0.0, end - time.monotonic())))
+            return proc.poll() is None and not fatal_seen.is_set()
+
+        nonce = secrets.token_hex(4).upper()
+        frame_ppm = directory / "frame_winpe_wim.ppm"
+        frame_rgb = None
+        if e1g_ready.is_set() and sleep_while_alive(10.0):
+            try:
+                session = QmpSession(directory, stop_event=stop_event)
+                try:
+                    # Write witness onto X: (live fbwf.sys RAM overlay) then copy to C: (AHCI FAT32).
+                    _qmp_type_ascii(
+                        session,
+                        f"echo NK-WIM-OK-{nonce} > X:\\nk-witness.txt\n",
+                    )
+                    if sleep_while_alive(1.5):
+                        _qmp_type_ascii(
+                            session, "type X:\\nk-witness.txt > C:\\nk-witness.txt\n"
+                        )
+                    if sleep_while_alive(1.5):
+                        _qmp_type_ascii(session, "ipconfig > C:\\nk-net.txt\n")
+                    if sleep_while_alive(2.5):
+                        _qmp_type_ascii(session, "ping -n 2 10.0.2.2 >> C:\\nk-net.txt\n")
+                    if sleep_while_alive(5.0):
+                        session.execute("screendump", {"filename": str(frame_ppm.resolve())})
+                        _qmp_type_ascii(session, "wpeutil shutdown\n")
+                        shut_deadline = time.monotonic() + 20.0 * tcg_scale
+                        while proc.poll() is None and time.monotonic() < shut_deadline:
+                            time.sleep(0.25)
+                    if proc.poll() is None:
+                        try:
+                            session.execute("quit")
+                        except (OSError, RuntimeError, ValueError):
+                            pass
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                finally:
+                    session.close()
+            except Exception as exc:
+                host_errors.append(f"QMP WinPE WIM interaction failed: {exc}")
+
+        if timed_out and proc.poll() is None:
+            try:
+                hang_evidence("x86_64", directory)
+            except Exception:
+                pass
+
+        stop_event.set()
+        if proc.poll() is None:
+            kill(proc)
+        else:
+            proc.wait()
+        reader.join(timeout=5)
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+        text = serial_path.read_text(errors="replace") if serial_path.exists() else ""
+        net_text = _read_winpe_fat_file(winpe_img, "nk-net.txt")
+        witness_text = _read_winpe_fat_file(winpe_img, "nk-witness.txt")
+
+        if frame_ppm.exists():
+            try:
+                w, h, frame_rgb = screendump.read_ppm(frame_ppm)
+                shot_dir = ROOT / "target" / "screenshots" / name
+                shot_dir.mkdir(parents=True, exist_ok=True)
+                screendump.write_png(shot_dir / "winpe-wim.png", w, h, frame_rgb)
+            except Exception as exc:
+                host_errors.append(f"screendump decode failed: {exc}")
+        elif not timed_out and not fatal_seen.is_set():
+            host_errors.append("missing WinPE WIM screendump frame_winpe_wim.ppm")
+
+        problems = judge.judge_winpe_wim(
+            text,
+            net_text=net_text,
+            witness_text=witness_text,
+            nonce=nonce,
+            frame_rgb=frame_rgb,
+            timed_out=timed_out,
+        ) + host_errors
+
+        if problems:
+            print(f"boot test {name}: FAILED")
+            for p in problems:
+                print(f"  {p}")
+            if net_text:
+                print("  C:\\nk-net.txt:")
+                for line in net_text.splitlines()[:20]:
+                    print(f"    {line}")
+            print(f"  last serial lines ({serial_path}):")
+            for line in judge.Log(text).tail():
+                print(f"    {line}")
+            return 1
+
+        print(
+            f"boot test {name}: PASSED "
+            "(untouched boot.wim RAM-disk + wimfsf/fbwf + E1G60 + DHCP 10.0.2.15 + ICMP)"
+        )
+        passed = True
+        return 0
+    finally:
+        if proc is not None and proc.poll() is None:
+            kill(proc)
+        if proc is not None and proc.stdout is not None:
+            proc.stdout.close()
+        for scratch in ("winpe.img", "vars.fd", "qmp.sock", "qemu.pid"):
+            (directory / scratch).unlink(missing_ok=True)
+        if passed and not KEEP:
+            shutil.rmtree(directory, ignore_errors=True)
+
+
 def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=None):
     arch = sc["arch"]
     for f in FIRMWARE[arch]:
@@ -1861,6 +2071,10 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
         if image is not None:
             sys.exit("boot_test: --image is not supported for winpe-flat scenarios")
         return run_winpe_flat_scenario(name, sc, directory, interactive=interactive)
+    if sc.get("expect") == "winpe-wim":
+        if image is not None:
+            sys.exit("boot_test: --image is not supported for winpe-wim scenarios")
+        return run_winpe_wim_scenario(name, sc, directory, interactive=interactive)
     esp = directory / "esp.img"
     disk, data = sc.get("disk"), directory / "data.img"
     passed, disk_wrong = False, False
@@ -2112,7 +2326,7 @@ def select(scenarios, gate, changed):
             run = sc["arch"] == "x86_64" and (name == "x86_64" or selected)
         elif gate == "batch":
             run = sc["arch"] == "x86_64" and (
-                sc.get("expect", "ok") in ("ok", "os-boot", "winpe-flat") or changed is None or selected)
+                sc.get("expect", "ok") in ("ok", "os-boot", "winpe-flat", "winpe-wim") or changed is None or selected)
         elif gate == "arm":
             run = sc["arch"] == "aarch64"
         else:

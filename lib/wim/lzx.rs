@@ -1,0 +1,537 @@
+//! Clean-room WIM LZX (32 KiB window) chunk decompressor.
+//!
+//! Implements the LZX chunk format specified by Microsoft's public Windows
+//! Imaging File Format (WIM) and LZX compression specifications:
+//! - 16-bit little-endian bitstream read MSB-first.
+//! - Three block types: Verbatim (1), Aligned-offset (2), Uncompressed (3).
+//! - WIM block-size encoding: 1 bit (`1` => 32768 bytes, `0` => 16-bit length).
+//! - Pre-tree (20 symbols, 4-bit lengths) + canonical Huffman decoding for
+//!   main (496 symbols for 15-bit/32 KiB window), length (249 symbols), and
+//!   aligned-offset (8 symbols) trees.
+//! - Post-decompression E8 x86 CALL address inverse translation (`filesize = 12_000_000`).
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+const NUM_PRIMARY_LENGTHS: usize = 7;
+const NUM_SECONDARY_LENGTHS: usize = 249;
+const NUM_PRETREE_SYMS: usize = 20;
+const NUM_ALIGNED_SYMS: usize = 8;
+/// Position slots for a 32 KiB (`1 << 15`) LZX window.
+const NUM_POS_SLOTS: usize = 30;
+const NUM_MAIN_SYMS: usize = 256 + NUM_POS_SLOTS * 8;
+const MIN_MATCH: usize = 2;
+const E8_FILESIZE: i32 = 12_000_000;
+const MAX_CODE_LEN: usize = 16;
+
+/// Extra footer bits for each LZX position slot `0..30`.
+const EXTRA_BITS: [u8; NUM_POS_SLOTS] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+/// Base position offset for each LZX position slot `0..30`.
+const POSITION_BASE: [u32; NUM_POS_SLOTS] = [
+    0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536,
+    2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576,
+];
+
+/// Errors from LZX chunk decompression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LzxError {
+    /// Compressed chunk ended prematurely or exceeded output size.
+    Truncated,
+    /// Invalid block type, Huffman table, or match offset.
+    Corrupt,
+}
+
+/// 16-bit little-endian word bitstream reader (MSB-first within each 16-bit word).
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u32,
+    bits: u32,
+    /// Synthetic zero bytes appended to `buf` past `data.len()`.
+    eof_pad: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            buf: 0,
+            bits: 0,
+            eof_pad: 0,
+        }
+    }
+
+    #[inline]
+    fn ensure(&mut self, n: u32) {
+        while self.bits < n && self.bits <= 16 {
+            let word = if self.pos + 2 <= self.data.len() {
+                let w = u16::from_le_bytes([self.data[self.pos], self.data[self.pos + 1]]);
+                self.pos += 2;
+                u32::from(w)
+            } else if self.pos < self.data.len() {
+                let w = u32::from(self.data[self.pos]);
+                self.pos += 1;
+                self.eof_pad += 1;
+                w
+            } else {
+                self.eof_pad += 2;
+                0
+            };
+            self.buf |= word << (16 - self.bits);
+            self.bits += 16;
+        }
+    }
+
+    #[inline]
+    fn peek(&mut self, n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        self.ensure(n);
+        self.buf >> (32 - n)
+    }
+
+    #[inline]
+    fn consume(&mut self, n: u32) {
+        self.buf = self.buf.wrapping_shl(n);
+        self.bits = self.bits.saturating_sub(n);
+    }
+
+    #[inline]
+    fn read_bits(&mut self, n: u32) -> Result<u32, LzxError> {
+        if n == 0 {
+            return Ok(0);
+        }
+        if n <= 16 {
+            let v = self.peek(n);
+            self.consume(n);
+            Ok(v)
+        } else {
+            let hi = self.read_bits(n - 16)?;
+            let lo = self.read_bits(16)?;
+            Ok((hi << 16) | lo)
+        }
+    }
+
+    /// Align to the next 16-bit boundary for an uncompressed block, rewinding
+    /// any prefetched whole 16-bit words back into the byte cursor.
+    fn align_for_uncompressed(&mut self) -> Result<(), LzxError> {
+        // Per MS-PATCH/LZX, discard the remainder of the current 16-bit word
+        // (or a full 16-bit padding word if already on a 16-bit boundary).
+        if self.bits == 0 {
+            self.ensure(16);
+        }
+        let drop_bits = self.bits % 16;
+        if drop_bits != 0 {
+            self.consume(drop_bits);
+        } else {
+            self.consume(16);
+        }
+        // Rewind only real (non-EOF-padded) bytes remaining in `buf` back to `self.pos`.
+        let rem_bytes = ((self.bits / 16) * 2) as usize;
+        let pad_bytes = self.eof_pad as usize;
+        if pad_bytes > rem_bytes {
+            return Err(LzxError::Truncated);
+        }
+        let rewind_bytes = rem_bytes - pad_bytes;
+        if rewind_bytes > self.pos {
+            return Err(LzxError::Corrupt);
+        }
+        self.pos -= rewind_bytes;
+        self.buf = 0;
+        self.bits = 0;
+        self.eof_pad = 0;
+        Ok(())
+    }
+
+    fn read_u32_le_aligned(&mut self) -> Result<u32, LzxError> {
+        if self.pos + 4 > self.data.len() {
+            return Err(LzxError::Truncated);
+        }
+        let v = u32::from_le_bytes([
+            self.data[self.pos],
+            self.data[self.pos + 1],
+            self.data[self.pos + 2],
+            self.data[self.pos + 3],
+        ]);
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn read_raw_bytes(&mut self, dst: &mut [u8]) -> Result<(), LzxError> {
+        if self.pos + dst.len() > self.data.len() {
+            return Err(LzxError::Truncated);
+        }
+        dst.copy_from_slice(&self.data[self.pos..self.pos + dst.len()]);
+        self.pos += dst.len();
+        Ok(())
+    }
+}
+
+/// Canonical Huffman decoder for LZX (code lengths 1..=16).
+struct HuffTable {
+    /// First canonical code of each bit length `1..=16`.
+    first_code: [u32; MAX_CODE_LEN + 1],
+    /// Index into `symbols` for the first symbol of each bit length `1..=16`.
+    first_sym: [u16; MAX_CODE_LEN + 1],
+    /// Count of codes of each bit length `1..=16`.
+    count: [u16; MAX_CODE_LEN + 1],
+    /// Symbols sorted by `(code_len, symbol)`.
+    symbols: Vec<u16>,
+    /// Fast lookup table for codes up to `FAST_BITS` bits: `(symbol << 5) | len`.
+    fast: Vec<u16>,
+    /// Maximum non-zero code length in this table (0 if empty).
+    max_len: u8,
+}
+
+const FAST_BITS: u32 = 10;
+const FAST_SIZE: usize = 1 << FAST_BITS;
+
+impl HuffTable {
+    fn build(lengths: &[u8]) -> Result<Self, LzxError> {
+        let mut count = [0u16; MAX_CODE_LEN + 1];
+        let mut max_len = 0u8;
+        let mut total = 0usize;
+        for &len in lengths {
+            if usize::from(len) > MAX_CODE_LEN {
+                return Err(LzxError::Corrupt);
+            }
+            if len > 0 {
+                count[usize::from(len)] += 1;
+                if len > max_len {
+                    max_len = len;
+                }
+                total += 1;
+            }
+        }
+        let mut first_code = [0u32; MAX_CODE_LEN + 1];
+        let mut first_sym = [0u16; MAX_CODE_LEN + 1];
+        let mut symbols = vec![0u16; total];
+        let mut fast = vec![0u16; FAST_SIZE];
+
+        if total == 0 {
+            return Ok(Self {
+                first_code,
+                first_sym,
+                count,
+                symbols,
+                fast,
+                max_len: 0,
+            });
+        }
+
+        // Verify Kraft inequality and assign canonical first codes.
+        let mut code = 0u32;
+        let mut sym_idx = 0u16;
+        for bits in 1..=MAX_CODE_LEN {
+            code <<= 1;
+            first_code[bits] = code;
+            first_sym[bits] = sym_idx;
+            let c = u32::from(count[bits]);
+            code = code.checked_add(c).ok_or(LzxError::Corrupt)?;
+            if code > (1u32 << bits) {
+                return Err(LzxError::Corrupt);
+            }
+            sym_idx = sym_idx.checked_add(count[bits]).ok_or(LzxError::Corrupt)?;
+        }
+
+        let mut next_sym = first_sym;
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                let b = usize::from(len);
+                let idx = usize::from(next_sym[b]);
+                symbols[idx] = sym as u16;
+                next_sym[b] += 1;
+            }
+        }
+
+        // Populate fast lookup table for code lengths <= FAST_BITS.
+        for bits in 1..=(FAST_BITS as usize).min(usize::from(max_len)) {
+            let cnt = usize::from(count[bits]);
+            let base_code = first_code[bits] as usize;
+            let base_sym = usize::from(first_sym[bits]);
+            let shift = (FAST_BITS as usize) - bits;
+            let fill = 1usize << shift;
+            for i in 0..cnt {
+                let sym = symbols[base_sym + i];
+                let entry = (sym << 5) | (bits as u16);
+                let start = (base_code + i) << shift;
+                for slot in &mut fast[start..start + fill] {
+                    *slot = entry;
+                }
+            }
+        }
+
+        Ok(Self {
+            first_code,
+            first_sym,
+            count,
+            symbols,
+            fast,
+            max_len,
+        })
+    }
+
+    #[inline]
+    fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, LzxError> {
+        if self.max_len == 0 {
+            return Err(LzxError::Corrupt);
+        }
+        let peek_fast = br.peek(FAST_BITS) as usize;
+        let entry = self.fast[peek_fast];
+        if entry != 0 {
+            let len = u32::from(entry & 0x1F);
+            br.consume(len);
+            return Ok(entry >> 5);
+        }
+        // Slow path for codes longer than FAST_BITS (11..=16 bits).
+        let peek16 = br.peek(16);
+        for bits in (FAST_BITS as usize + 1)..=usize::from(self.max_len) {
+            let c = peek16 >> (16 - bits);
+            let fc = self.first_code[bits];
+            let cnt = u32::from(self.count[bits]);
+            if c >= fc && c - fc < cnt {
+                br.consume(bits as u32);
+                let idx = usize::from(self.first_sym[bits]) + (c - fc) as usize;
+                return Ok(self.symbols[idx]);
+            }
+        }
+        Err(LzxError::Corrupt)
+    }
+}
+
+fn read_lengths(br: &mut BitReader<'_>, lens: &mut [u8]) -> Result<(), LzxError> {
+    let mut pre_lens = [0u8; NUM_PRETREE_SYMS];
+    for p in &mut pre_lens {
+        *p = br.read_bits(4)? as u8;
+    }
+    let pre = HuffTable::build(&pre_lens)?;
+    let mut i = 0usize;
+    while i < lens.len() {
+        let sym = pre.decode(br)?;
+        match sym {
+            0..=16 => {
+                // Delta from previous length mod 17.
+                let prev = i16::from(lens[i]);
+                let mut val = prev - (sym as i16);
+                if val < 0 {
+                    val += 17;
+                }
+                lens[i] = val as u8;
+                i += 1;
+            }
+            17 => {
+                // Run of 4..19 zeros.
+                let run = (br.read_bits(4)? as usize) + 4;
+                if i + run > lens.len() {
+                    return Err(LzxError::Corrupt);
+                }
+                for slot in &mut lens[i..i + run] {
+                    *slot = 0;
+                }
+                i += run;
+            }
+            18 => {
+                // Run of 20..51 zeros.
+                let run = (br.read_bits(5)? as usize) + 20;
+                if i + run > lens.len() {
+                    return Err(LzxError::Corrupt);
+                }
+                for slot in &mut lens[i..i + run] {
+                    *slot = 0;
+                }
+                i += run;
+            }
+            19 => {
+                // Run of 4..5 identical delta-coded lengths.
+                let run = (br.read_bits(1)? as usize) + 4;
+                if i + run > lens.len() {
+                    return Err(LzxError::Corrupt);
+                }
+                let next_sym = pre.decode(br)?;
+                if next_sym > 16 {
+                    return Err(LzxError::Corrupt);
+                }
+                let prev = i16::from(lens[i]);
+                let mut val = prev - (next_sym as i16);
+                if val < 0 {
+                    val += 17;
+                }
+                for slot in &mut lens[i..i + run] {
+                    *slot = val as u8;
+                }
+                i += run;
+            }
+            _ => return Err(LzxError::Corrupt),
+        }
+    }
+    Ok(())
+}
+
+/// Undo LZX's E8 x86 CALL relative->absolute translation over a decompressed
+/// WIM chunk (`filesize = 12_000_000`).
+fn undo_e8(out: &mut [u8]) {
+    if out.len() <= 10 {
+        return;
+    }
+    let limit = out.len() - 10;
+    let mut i = 0usize;
+    while i < limit {
+        if out[i] == 0xE8 {
+            let abs_val = i32::from_le_bytes([out[i + 1], out[i + 2], out[i + 3], out[i + 4]]);
+            let cur_pos = i as i32;
+            if abs_val >= -cur_pos && abs_val < E8_FILESIZE {
+                let rel_val = if abs_val >= 0 {
+                    abs_val - cur_pos
+                } else {
+                    abs_val + E8_FILESIZE
+                };
+                out[i + 1..i + 5].copy_from_slice(&rel_val.to_le_bytes());
+            }
+            i += 5;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Decompress a single WIM LZX chunk (up to 32 KiB) into `out`.
+///
+/// `out.len()` must be the exact expected uncompressed chunk size (`<= 32768`).
+pub fn decompress_chunk(src: &[u8], out: &mut [u8]) -> Result<(), LzxError> {
+    if out.len() > 32768 {
+        return Err(LzxError::Corrupt);
+    }
+    if out.is_empty() {
+        return Ok(());
+    }
+    let mut br = BitReader::new(src);
+    let mut r0 = 1u32;
+    let mut r1 = 1u32;
+    let mut r2 = 1u32;
+    let mut main_lens = [0u8; NUM_MAIN_SYMS];
+    let mut length_lens = [0u8; NUM_SECONDARY_LENGTHS];
+
+    let mut out_pos = 0usize;
+    while out_pos < out.len() {
+        let block_type = br.read_bits(3)?;
+        let default_size = br.read_bits(1)?;
+        let block_len = if default_size == 1 {
+            32768usize
+        } else {
+            br.read_bits(16)? as usize
+        };
+        if block_len == 0 {
+            return Err(LzxError::Corrupt);
+        }
+        let block_end = out_pos
+            .checked_add(block_len)
+            .ok_or(LzxError::Corrupt)?
+            .min(out.len());
+
+        match block_type {
+            1 | 2 => {
+                let aligned_table = if block_type == 2 {
+                    let mut aligned_lens = [0u8; NUM_ALIGNED_SYMS];
+                    for l in &mut aligned_lens {
+                        *l = br.read_bits(3)? as u8;
+                    }
+                    Some(HuffTable::build(&aligned_lens)?)
+                } else {
+                    None
+                };
+
+                read_lengths(&mut br, &mut main_lens[..256])?;
+                read_lengths(&mut br, &mut main_lens[256..NUM_MAIN_SYMS])?;
+                read_lengths(&mut br, &mut length_lens)?;
+
+                let main_tree = HuffTable::build(&main_lens)?;
+                let len_tree = HuffTable::build(&length_lens)?;
+
+                while out_pos < block_end {
+                    let sym = usize::from(main_tree.decode(&mut br)?);
+                    if sym < 256 {
+                        out[out_pos] = sym as u8;
+                        out_pos += 1;
+                    } else {
+                        let m = sym - 256;
+                        let mut match_len = m & 7;
+                        let pos_slot = m >> 3;
+                        if pos_slot >= NUM_POS_SLOTS {
+                            return Err(LzxError::Corrupt);
+                        }
+                        if match_len == NUM_PRIMARY_LENGTHS {
+                            match_len += usize::from(len_tree.decode(&mut br)?);
+                        }
+                        match_len += MIN_MATCH;
+
+                        let match_offset = match pos_slot {
+                            0 => r0,
+                            1 => {
+                                core::mem::swap(&mut r0, &mut r1);
+                                r0
+                            }
+                            2 => {
+                                core::mem::swap(&mut r0, &mut r2);
+                                r0
+                            }
+                            _ => {
+                                let extra = u32::from(EXTRA_BITS[pos_slot]);
+                                let footer = if let Some(ref at) = aligned_table {
+                                    if extra >= 3 {
+                                        let verbatim = br.read_bits(extra - 3)? << 3;
+                                        let aligned = u32::from(at.decode(&mut br)?);
+                                        verbatim | aligned
+                                    } else {
+                                        br.read_bits(extra)?
+                                    }
+                                } else {
+                                    br.read_bits(extra)?
+                                };
+                                let off = POSITION_BASE[pos_slot] + footer - 2;
+                                r2 = r1;
+                                r1 = r0;
+                                r0 = off;
+                                off
+                            }
+                        };
+
+                        let off = match_offset as usize;
+                        if off == 0 || off > out_pos || out_pos + match_len > out.len() {
+                            return Err(LzxError::Corrupt);
+                        }
+                        let src_start = out_pos - off;
+                        for k in 0..match_len {
+                            out[out_pos + k] = out[src_start + k];
+                        }
+                        out_pos += match_len;
+                    }
+                }
+            }
+            3 => {
+                br.align_for_uncompressed()?;
+                r0 = br.read_u32_le_aligned()?;
+                r1 = br.read_u32_le_aligned()?;
+                r2 = br.read_u32_le_aligned()?;
+                if r0 == 0 || r1 == 0 || r2 == 0 {
+                    return Err(LzxError::Corrupt);
+                }
+                let take = block_end - out_pos;
+                br.read_raw_bytes(&mut out[out_pos..block_end])?;
+                if block_len % 2 == 1 && br.pos < br.data.len() {
+                    br.pos += 1;
+                }
+                out_pos += take;
+            }
+            _ => return Err(LzxError::Corrupt),
+        }
+    }
+
+    undo_e8(out);
+    Ok(())
+}

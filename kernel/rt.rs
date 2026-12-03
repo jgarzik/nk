@@ -82,10 +82,10 @@ unsafe impl GlobalAlloc for PoolAllocator {
         pool::alloc(size, TAG)
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: pool block is uniquely owned and no longer referenced.
         if let Err(e) = unsafe { pool::free(ptr) } {
-            panic!("kernel heap free failed: {e:?}");
+            panic!("kernel heap free failed: {e:?} ptr={ptr:p} layout={layout:?}");
         }
     }
 }

@@ -18,7 +18,7 @@ NK's core rule is **no fake success**: anything NK does not implement either ret
 | IOMMU & DMA remapping | No IOMMU driver; bus addresses equal physical addresses (Phase 14) | [devices.md](devices.md) |
 | Code Integrity, Secure Boot & MAC | Deferred to Phase 14 (`SeAccessCheck` runs on UserMode and `OBJ_FORCE_ACCESS_CHECK` opens) | [security.md](security.md) |
 | 32-bit / WoW64 & arm64 MS binaries | 64-bit only; Microsoft publishes no arm64 Windows 10 binaries NK may use | [processes.md](processes.md) |
-| Secondary filesystems | FAT32, NTFS 3.1, RAW, `npfs`, `msfs`, `wimmount` run; `exfat`/`udfs`/`cdfs`/network redirectors unexercised | [io.md](io.md) |
+| Secondary filesystems | FAT32, NTFS 3.1, RAW, `npfs`, `msfs`, `ramdisk`, `wimmount`, `wimfsf`, `fbwf` run; `exfat`/`udfs`/`cdfs`/network redirectors unexercised | [io.md](io.md) |
 | CLFS-native KTM logs | Log-backed TMs recover from NK's own compact WAL; KTM records interleaved in `clfs.sys` BLF logs are Phase 13 | [tm.md](tm.md) |
 | Dynamic clock tick & multi-group CPUs | Fixed 64 Hz tick; single processor group (`<= 64` CPUs) | [processors.md](processors.md) |
 | PnP eject, stop & rebalance | Surprise removal, orderly query-remove (`PiCMQueryRemove`), `\Device\DeviceApi` (`CMApi` + `Dev\Query`), and live `DrvInst`/`NetSetupSvc` INF installation work; eject/stop/rebalance are Phase 13 | [pnp.md](pnp.md) |

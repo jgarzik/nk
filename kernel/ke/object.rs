@@ -288,9 +288,13 @@ pub unsafe fn satisfy(object: *mut DISPATCHER_HEADER) -> Woken {
         let head = &raw mut (*object).WaitListHead;
         let mut entry = (*head).Flink;
         while entry != head && state.load(Ordering::Relaxed) > 0 {
-            if entry.is_null() {
+            if entry.is_null()
+                || entry.addr() < 0xffff_8000_0000_0000
+                || !entry.addr().is_multiple_of(8)
+            {
+                let pid = crate::ps::process::PsGetCurrentProcessId().addr();
                 crate::kd::bugcheck(format_args!(
-                    "ke::object::satisfy: null wait entry on obj={object:p} kind={:#x} head={head:p} flink={:p} blink={:p}",
+                    "ke::object::satisfy: bad wait entry={entry:p} on obj={object:p} kind={:#x} head={head:p} flink={:p} blink={:p} pid={pid}",
                     kind(object),
                     (*head).Flink,
                     (*head).Blink

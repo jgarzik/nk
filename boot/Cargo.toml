@@ -20,6 +20,7 @@ nk-cm = { path = "../lib/cm" }
 nk-mm = { path = "../lib/mm" }
 nk-ntabi = { path = "../lib/ntabi" }
 nk-pe = { path = "../lib/pe" }
+nk-wim = { path = "../lib/wim" }
 
 [lints]
 workspace = true

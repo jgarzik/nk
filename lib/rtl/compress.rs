@@ -1114,9 +1114,22 @@ impl HuffBitWriter {
         if count == 0 {
             return;
         }
+        // Per MS-XCA section 2.2.4, the decoder refills a 16-bit word only
+        // when `extra < 0` (on the 17th bit, not the 16th). Flush a full
+        // 16-bit word lazily when the next bit arrives so any intervening
+        // raw length bytes sit at the exact offset the decoder reads.
+        if self.bits == 16 {
+            let word = (self.reg & 0xFFFF) as u16;
+            self.buf[self.slot0..self.slot0 + 2].copy_from_slice(&word.to_le_bytes());
+            self.slot0 = self.slot1;
+            self.slot1 = self.buf.len();
+            self.buf.extend_from_slice(&[0, 0]);
+            self.bits = 0;
+            self.reg = 0;
+        }
         self.reg = (self.reg << count) | (val & ((1u32 << count) - 1));
         self.bits += count;
-        while self.bits >= 16 {
+        if self.bits > 16 {
             self.bits -= 16;
             let word = ((self.reg >> self.bits) & 0xFFFF) as u16;
             self.buf[self.slot0..self.slot0 + 2].copy_from_slice(&word.to_le_bytes());
