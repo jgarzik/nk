@@ -1,5 +1,7 @@
 //! x86-64 reading of the ACPI MADT: local APICs and I/O APICs.
 
+#![deny(unsafe_code)]
+
 use core::arch::x86_64::__cpuid_count;
 pub use nk_hal::x86::{Controllers, usable_cpu};
 

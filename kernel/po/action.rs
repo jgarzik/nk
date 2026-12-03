@@ -1,6 +1,8 @@
 //! `ZwInitiatePowerAction`: a driver asks for the system's power state
 //! to change.
 
+#![deny(unsafe_code)]
+
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER};
 use nk_po::action::{Outcome, outcome};
 

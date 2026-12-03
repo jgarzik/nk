@@ -2,6 +2,7 @@
 //! over `nk_fsrtl::status`.
 
 #![allow(non_snake_case)]
+#![deny(unsafe_code)]
 
 use nk_fsrtl::status;
 

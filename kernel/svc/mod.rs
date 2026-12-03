@@ -291,14 +291,10 @@ macro_rules! wrap_param {
     };
 }
 
-/// Invoke a safe, unsafe, or typed-caller `Nt*` handler with sequentially indexed raw args.
+/// Invoke a `safe` or `typed` `Nt*` handler with sequentially indexed raw args.
 macro_rules! call_from_args {
     (@step safe, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
         $func($($acc),*)
-    };
-    (@step unsafe, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
-        // SAFETY: caller guarantees `args` matches the NT service contract.
-        unsafe { $func($($acc),*) }
     };
     (@step typed, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
         // SAFETY: caller guarantees `args` matches the NT service contract.
@@ -320,7 +316,6 @@ macro_rules! call_from_args {
 /// Generate a C ABI `Nt*` boundary thunk inside `svc::nt` for `typed` services.
 macro_rules! define_nt_fn {
     (safe, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty)?),* $(,)?)) => {};
-    (unsafe, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty)?),* $(,)?)) => {};
     (typed, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty)?),* $(,)?)) => {
         #[doc = concat!("C ABI `", stringify!($nt), "` boundary thunk: captures `PreviousMode`, wraps raw caller pointers into `Caller*` handles, and delegates to the safe Rust implementation.\n\n# Safety\nPointer parameters must satisfy `PreviousMode`.")]
         #[allow(clippy::too_many_arguments)]
@@ -337,7 +332,7 @@ macro_rules! define_nt_fn {
     };
 }
 
-/// Generate a `Zw*` thunk for a safe, unsafe, or typed `Nt*` implementation.
+/// Generate a `Zw*` thunk for a `safe` or `typed` `Nt*` implementation.
 /// Uses `with_kernel_previous_mode` (`ke::seh::with_undo`) so an SEH unwind
 /// across a `Zw*` call always restores `KTHREAD.PreviousMode` (SEC-2).
 macro_rules! define_zw_fn {
@@ -346,14 +341,6 @@ macro_rules! define_zw_fn {
         #[allow(clippy::too_many_arguments)]
         pub extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
             with_kernel_previous_mode(|| $impl_path($($arg),*))
-        }
-    };
-    (unsafe, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty)?),* $(,)?)) => {
-        #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` implementation behind an SEH undo guard, and restores `PreviousMode`.\n\n# Safety\nPer the NT system-service contract for `", stringify!($zw), "`.")]
-        #[allow(clippy::too_many_arguments)]
-        pub unsafe extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
-            // SAFETY: caller satisfies the NT service contract; `PreviousMode` is `KernelMode`.
-            with_kernel_previous_mode(|| unsafe { $impl_path($($arg),*) })
         }
     };
     (typed, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty)?),* $(,)?)) => {

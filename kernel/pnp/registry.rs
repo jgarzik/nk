@@ -9,6 +9,8 @@
 //! driver database's record when it first sees a device and writes the
 //! values installation writes (`install`). `doc/design/pnp.md`.
 
+#![deny(unsafe_code)]
+
 use super::node::Node;
 use crate::cm;
 use alloc::format;
