@@ -32,7 +32,7 @@ static DATABASE: SpinLock<Database> = SpinLock::new(Rank::TableLeaf, Database::n
 /// reference to the provider's driver object.
 struct Provider {
     registration: u64,
-    driver: *mut c_void,
+    driver: *mut nk_ntabi::io::DRIVER_OBJECT,
 }
 
 /// The GUID at `guid`, none for a null pointer.
@@ -68,7 +68,7 @@ fn room<T>(count: u32) -> Option<Vec<T>> {
 /// `handle` is null or points to room for a pointer; `driver` is null
 /// or a driver object the caller holds.
 pub unsafe extern "C" fn EmProviderRegister(
-    driver: *mut c_void,
+    driver: *mut nk_ntabi::io::DRIVER_OBJECT,
     entries: *const EM_ENTRY_REGISTRATION,
     entry_count: u32,
     callbacks: *const EM_CALLBACK_REGISTRATION,
@@ -118,7 +118,7 @@ pub unsafe extern "C" fn EmProviderRegister(
             // SAFETY: the block just allocated; the caller's driver
             // object, which it holds; the caller's place for the handle.
             unsafe {
-                object::ObfReferenceObject(driver);
+                object::ObfReferenceObject(driver.cast());
                 provider.write(Provider {
                     registration,
                     driver,
@@ -149,7 +149,7 @@ pub unsafe extern "C" fn EmProviderDeregister(handle: *mut c_void) {
     let provider = unsafe { handle.cast::<Provider>().read() };
     DATABASE.lock().deregister(provider.registration);
     // SAFETY: the driver object the registration referenced.
-    unsafe { object::ObfDereferenceObject(provider.driver) };
+    unsafe { object::ObfDereferenceObject(provider.driver.cast()) };
     // SAFETY: pool block is uniquely owned and no longer referenced.
     let _ = unsafe { pool::free(handle.cast()) };
 }

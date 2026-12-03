@@ -40,11 +40,11 @@ pub const DRIVER_EXT_FRONT: usize = size_of::<NkDriverExt>().next_multiple_of(16
 ///
 /// # Safety
 /// `body` is a freshly created `DRIVER_TYPE` object not yet published or shared.
-unsafe fn attach_image(body: *mut u8, image: Image) {
+unsafe fn attach_image(body: *mut DRIVER_OBJECT, image: Image) {
     // SAFETY: `DRIVER_TYPE` registered `own_front = DRIVER_EXT_FRONT`; caller
     // has exclusive access to `body`.
     unsafe {
-        let ext_ptr = ob::object::own_record(body).cast::<NkDriverExt>();
+        let ext_ptr = ob::object::own_record(body.cast()).cast::<NkDriverExt>();
         ext_ptr.write(NkDriverExt {
             magic: DRIVER_EXT_MAGIC,
             image: UnsafeCell::new(Some(image)),
@@ -57,10 +57,10 @@ unsafe fn attach_image(body: *mut u8, image: Image) {
 /// # Safety
 /// `body` is a live `DRIVER_TYPE` object whose `NkDriverExt` is not concurrently
 /// being torn down (`driver::deleted` has not started).
-unsafe fn image_ref<'a>(body: *mut u8) -> Option<&'a Image> {
+unsafe fn image_ref<'a>(body: *mut DRIVER_OBJECT) -> Option<&'a Image> {
     // SAFETY: per the contract.
     unsafe {
-        let ext_ptr = ob::object::own_record(body).cast::<NkDriverExt>();
+        let ext_ptr = ob::object::own_record(body.cast()).cast::<NkDriverExt>();
         if (&raw const (*ext_ptr).magic).read() != DRIVER_EXT_MAGIC {
             return None;
         }
@@ -342,7 +342,7 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
     let image_shared = image.shared;
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT` + `DRIVER_EXTENSION`.
     unsafe {
-        attach_image(body, image);
+        attach_image(object, image);
         let entry: DRIVER_INITIALIZE = core::mem::transmute(entry_addr);
         let extension = object.add(1).cast::<DRIVER_EXTENSION>();
         (*extension).DriverObject = object;
@@ -494,7 +494,7 @@ pub(super) fn load(
     // SAFETY: `object` is a fresh zeroed block holding a DRIVER_OBJECT
     // followed by its DRIVER_EXTENSION.
     unsafe {
-        attach_image(body, image);
+        attach_image(object, image);
         let extension = object.add(1).cast::<DRIVER_EXTENSION>();
         (*extension).DriverObject = object;
         (*extension).ServiceKeyName = service_us;
@@ -578,7 +578,7 @@ pub(super) fn load(
     // writable+executable `INIT` pages survive.
     unsafe {
         super::device::mark_driver_devices_initialized(object);
-        if let Some(img) = image_ref(body) {
+        if let Some(img) = image_ref(object) {
             ldr::discard_init(img);
         }
     }

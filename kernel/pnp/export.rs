@@ -635,7 +635,7 @@ pub unsafe extern "C" fn IoRequestDeviceEjectEx(
     pdo: *mut DEVICE_OBJECT,
     callback: *mut c_void,
     context: *mut c_void,
-    _driver_object: *mut c_void,
+    _driver_object: *mut nk_ntabi::io::DRIVER_OBJECT,
 ) -> NTSTATUS {
     if pdo.is_null() {
         return STATUS_INVALID_PARAMETER;
@@ -675,7 +675,7 @@ pub unsafe extern "C" fn IoRequestDeviceRemovalForReset(
 /// # Safety
 /// `conflict_detected` is null or writable.
 pub unsafe extern "C" fn IoReportResourceForDetection(
-    _driver_object: *mut c_void,
+    _driver_object: *mut nk_ntabi::io::DRIVER_OBJECT,
     _driver_list: *mut c_void,
     _driver_list_size: u32,
     _device_object: *mut DEVICE_OBJECT,

@@ -2710,16 +2710,15 @@ pub unsafe extern "C" fn NtCreateSection(
         {
             req_file_access |= FILE_WRITE_DATA;
         }
-        let (file_ob, _) = match handle::reference_for(
-            fh,
-            Some(&raw const object::FILE_TYPE),
+        let (file_ob, _) = match handle::reference_typed::<FILE_OBJECT>(
+            nk_ntabi::ob::Handle::from_u64(fh),
             req_file_access,
             capture::handle_mode(mode),
         ) {
             Ok(v) => v,
             Err(st) => return st,
         };
-        let file_obj = file_ob.body().cast::<FILE_OBJECT>();
+        let file_obj = file_ob.as_ptr();
         // SAFETY: `file_ob` keeps `file_obj` alive across section creation.
         match unsafe {
             create_file_section_from_object(

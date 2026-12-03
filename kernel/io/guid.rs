@@ -273,13 +273,12 @@ pub unsafe extern "C" fn IoVolumeDeviceToGuid(
 /// # Safety
 /// `volume` is a live `DEVICE_OBJECT`; `dos_name` is writable. At `PASSIVE_LEVEL`.
 pub unsafe extern "C" fn IoVolumeDeviceToDosName(
-    volume: *mut c_void,
+    volume: *mut DEVICE_OBJECT,
     dos_name: *mut UNICODE_STRING,
 ) -> NTSTATUS {
     if volume.is_null() || dos_name.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let volume = volume.cast::<DEVICE_OBJECT>();
     // SAFETY: per the contract.
     unsafe {
         if !matches!((*volume).DeviceType, 0x02 | 0x07 | 0x1F | 0x24) {

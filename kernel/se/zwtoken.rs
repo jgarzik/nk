@@ -1775,9 +1775,8 @@ pub unsafe extern "C" fn NtGetCachedSigningLevel(
     } else {
         nk_ob::handles::Mode::Kernel
     };
-    if let Err(st) = handle::reference_for(
-        file.addr() as u64,
-        Some(&raw const object::FILE_TYPE),
+    if let Err(st) = handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
+        nk_ntabi::ob::Handle::from_raw(file),
         0,
         hmode,
     ) {

@@ -354,7 +354,7 @@ unsafe fn nt_transfer_file(
             Ok(found) => found,
             Err(st) => return st,
         };
-    let fo = file_ref.body().cast::<nk_ntabi::io::FILE_OBJECT>();
+    let fo = file_ref.as_ptr();
     // SAFETY: `file_ref` keeps `fo` alive.
     let is_sync = unsafe { (*fo).Flags & FO_SYNCHRONOUS_IO != 0 };
     let buf = file::Buffer {
@@ -834,13 +834,13 @@ pub unsafe extern "C" fn IoCreateFileSpecifyDeviceObjectHint(
     create_file_type: u32,
     internal_parameters: *mut c_void,
     options: u32,
-    device_object: *mut c_void,
+    device_object: *mut nk_ntabi::io::DEVICE_OBJECT,
 ) -> NTSTATUS {
     let mut ctx = IO_DRIVER_CREATE_CONTEXT {
         Size: size_of::<IO_DRIVER_CREATE_CONTEXT>() as i16,
         _pad: [0; 6],
         ExtraCreateParameter: core::ptr::null_mut(),
-        DeviceObjectHint: device_object,
+        DeviceObjectHint: device_object.cast(),
         TxnParameters: core::ptr::null_mut(),
         SiloContext: core::ptr::null_mut(),
     };
@@ -1014,7 +1014,7 @@ unsafe fn nt_control_file(
             Err(st) => return st,
         }
     }
-    let fo = file_ref.body().cast::<nk_ntabi::io::FILE_OBJECT>();
+    let fo = file_ref.as_ptr();
     // SAFETY: `file_ref` keeps `fo` and its `DeviceObject` alive.
     let (is_sync, dev_ptr) = unsafe { ((*fo).Flags & FO_SYNCHRONOUS_IO != 0, (*fo).DeviceObject) };
     // Snapshot the driver name while `file_ref` is still held so `log_ioctl_miss`
@@ -1217,16 +1217,15 @@ pub unsafe extern "C" fn NtQueryInformationFile(
             | FILE_MODE_INFORMATION
             | FILE_ALIGNMENT_INFORMATION
     ) {
-        let (held, info) = match crate::ob::handle::reference_for(
-            file_handle as u64,
-            Some(&raw const crate::ob::object::FILE_TYPE),
+        let (held, info) = match crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
+            nk_ntabi::ob::Handle::from_u64(file_handle as u64),
             0,
             crate::svc::capture::handle_mode(mode),
         ) {
             Ok(found) => found,
             Err(st) => return st,
         };
-        let fo = held.body().cast::<nk_ntabi::io::FILE_OBJECT>();
+        let fo = held.as_ptr();
         let mut small = [0u8; 8];
         let needed: usize = match file_information_class {
             FILE_ACCESS_INFORMATION => {
@@ -1371,16 +1370,15 @@ pub unsafe extern "C" fn NtSetInformationFile(
             | FILE_COMPLETION_INFORMATION_CLASS
             | FILE_IO_COMPLETION_NOTIFICATION_CLASS
     ) {
-        let (held, info) = match crate::ob::handle::reference_for(
-            file_handle as u64,
-            Some(&raw const crate::ob::object::FILE_TYPE),
+        let (held, info) = match crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
+            nk_ntabi::ob::Handle::from_u64(file_handle as u64),
             0,
             crate::svc::capture::handle_mode(mode),
         ) {
             Ok(found) => found,
             Err(st) => return st,
         };
-        let fo = held.body().cast::<nk_ntabi::io::FILE_OBJECT>();
+        let fo = held.as_ptr();
         if file_information_class == FILE_COMPLETION_INFORMATION_CLASS {
             if len < size_of::<FILE_COMPLETION_INFORMATION>() {
                 return STATUS_INFO_LENGTH_MISMATCH;
@@ -1795,9 +1793,7 @@ unsafe fn nt_notify_directory_common(
     let is_async =
         file::reference_file_for_io(h, mode, file::Needs::All(0)).is_ok_and(|(fo, _)| {
             // SAFETY: `fo` keeps `FILE_OBJECT` alive.
-            unsafe {
-                ((*fo.body().cast::<nk_ntabi::io::FILE_OBJECT>()).Flags & FO_SYNCHRONOUS_IO) == 0
-            }
+            unsafe { ((*fo.as_ptr()).Flags & FO_SYNCHRONOUS_IO) == 0 }
         });
     if is_async {
         let ev_opt = (!event.is_null()).then_some(event as u64);
@@ -2035,9 +2031,8 @@ pub unsafe extern "C" fn NtCancelIoFile(
     io_status_block: *mut IO_STATUS_BLOCK,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
-    let (held, _) = match crate::ob::handle::reference_for(
-        file_handle as u64,
-        Some(&raw const crate::ob::object::FILE_TYPE),
+    let (held, _) = match crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
+        nk_ntabi::ob::Handle::from_u64(file_handle as u64),
         0,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -2046,7 +2041,7 @@ pub unsafe extern "C" fn NtCancelIoFile(
     };
     let cur_thread = crate::ke::pcr::current_thread().addr();
     // SAFETY: `held` keeps `FILE_OBJECT` alive.
-    let _ = unsafe { super::irp::cancel_async_irps(held.body().cast(), Some(cur_thread), None) };
+    let _ = unsafe { super::irp::cancel_async_irps(held.as_ptr(), Some(cur_thread), None) };
     let iosb = IO_STATUS_BLOCK {
         Status: STATUS_SUCCESS,
         Information: 0,
@@ -2070,9 +2065,8 @@ pub unsafe extern "C" fn NtCancelIoFileEx(
     io_status_block: *mut IO_STATUS_BLOCK,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
-    let (held, _) = match crate::ob::handle::reference_for(
-        file_handle as u64,
-        Some(&raw const crate::ob::object::FILE_TYPE),
+    let (held, _) = match crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
+        nk_ntabi::ob::Handle::from_u64(file_handle as u64),
         0,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -2081,7 +2075,7 @@ pub unsafe extern "C" fn NtCancelIoFileEx(
     };
     let filter = (!io_request_to_cancel.is_null()).then_some(io_request_to_cancel.addr());
     // SAFETY: `held` keeps `FILE_OBJECT` alive.
-    let cancelled = unsafe { super::irp::cancel_async_irps(held.body().cast(), None, filter) };
+    let cancelled = unsafe { super::irp::cancel_async_irps(held.as_ptr(), None, filter) };
     let status = if cancelled == 0 {
         STATUS_NOT_FOUND
     } else {

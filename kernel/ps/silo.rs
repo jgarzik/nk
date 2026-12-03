@@ -809,7 +809,7 @@ pub unsafe extern "C" fn PsUnregisterSiloMonitor(monitor: *mut c_void) {
 /// `file_object` (`mup.sys`). In NK's host silo, no server-silo override is
 /// attached, so this returns null.
 pub extern "C" fn IoGetSiloParameters(
-    _file_object: *mut core::ffi::c_void,
+    _file_object: *mut nk_ntabi::io::FILE_OBJECT,
 ) -> *mut core::ffi::c_void {
     core::ptr::null_mut()
 }

@@ -861,9 +861,8 @@ pub extern "C" fn NtSaveKeyEx(
         Ok(h) => h,
         Err(st) => return st,
     };
-    let (file_obj, _) = match handle::reference_for(
-        file_handle as u64,
-        Some(&raw const object::FILE_TYPE),
+    let (file_obj, _) = match handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
+        nk_ntabi::ob::Handle::from_u64(file_handle as u64),
         FILE_WRITE_DATA,
         capture::handle_mode(mode),
     ) {
@@ -883,7 +882,7 @@ pub extern "C" fn NtSaveKeyEx(
     // SAFETY: `file_obj` is a live referenced `FILE_OBJECT`.
     let kh = match unsafe {
         handle::open_with(
-            file_obj.body(),
+            file_obj.as_ptr().cast(),
             GENERIC_RW_SYNC,
             nk_ob::handles::Attributes {
                 inherit: false,

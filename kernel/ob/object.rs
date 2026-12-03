@@ -549,6 +549,21 @@ pub static DRIVER_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 8, &DRIV
 pub static FILE_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 9, &FILE_NAME, None)
     .rights(nk_ntabi::io::FILE_GENERIC_MAPPING);
 
+// SAFETY: `DEVICE_TYPE` bodies are `nk_ntabi::io::DEVICE_OBJECT` (F-kind: driver-visible, never `SafeBody`).
+unsafe impl TypedBody for nk_ntabi::io::DEVICE_OBJECT {
+    const TYPE: &'static ObjectType = &DEVICE_TYPE;
+}
+
+// SAFETY: `DRIVER_TYPE` bodies are `nk_ntabi::io::DRIVER_OBJECT` (F-kind: driver-visible, never `SafeBody`).
+unsafe impl TypedBody for nk_ntabi::io::DRIVER_OBJECT {
+    const TYPE: &'static ObjectType = &DRIVER_TYPE;
+}
+
+// SAFETY: `FILE_TYPE` bodies are `nk_ntabi::io::FILE_OBJECT` (F-kind: driver-visible, never `SafeBody`).
+unsafe impl TypedBody for nk_ntabi::io::FILE_OBJECT {
+    const TYPE: &'static ObjectType = &FILE_TYPE;
+}
+
 /// [`IoGetFileObjectGenericMapping`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetfileobjectgenericmapping):
 /// what the generic rights stand for in a file. The answer points into
 /// the file type itself, at the mapping an open's desired access is

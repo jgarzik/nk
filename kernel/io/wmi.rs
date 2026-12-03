@@ -331,12 +331,14 @@ fn deregister(device: *mut DEVICE_OBJECT) -> NTSTATUS {
 /// # Safety
 /// `device` is a live device object, unless the action is by callback.
 /// Called at `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn IoWMIRegistrationControl(device: *mut c_void, action: u32) -> NTSTATUS {
+pub unsafe extern "C" fn IoWMIRegistrationControl(
+    device: *mut DEVICE_OBJECT,
+    action: u32,
+) -> NTSTATUS {
     if action & FLAG_CALLBACK != 0 {
         return STATUS_UNSUCCESSFUL;
     }
     let action = action & !TRACE_BITS;
-    let device = device.cast::<DEVICE_OBJECT>();
     // SAFETY: per the contract.
     unsafe { device::check(device, "IoWMIRegistrationControl") };
     match action {
@@ -551,9 +553,8 @@ pub unsafe extern "C" fn IoWMIHandleToInstanceName(
     let Some(guid) = (unsafe { block_guid(data_block_object) }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let (file_ref, _) = match ob::handle::reference_for(
-        device_handle as u64,
-        Some(&raw const ob::object::FILE_TYPE),
+    let (file_ref, _) = match ob::handle::reference_typed::<FILE_OBJECT>(
+        nk_ntabi::ob::Handle::from_u64(device_handle as u64),
         0,
         nk_ob::handles::Mode::Kernel,
     ) {
@@ -561,7 +562,7 @@ pub unsafe extern "C" fn IoWMIHandleToInstanceName(
         Err(st) => return st,
     };
     // SAFETY: `file_ref` holds a live `FILE_OBJECT`.
-    let dev = unsafe { (*file_ref.body().cast::<FILE_OBJECT>()).DeviceObject };
+    let dev = unsafe { (*file_ref.as_ptr()).DeviceObject };
     if dev.is_null() {
         return STATUS_WMI_INSTANCE_NOT_FOUND;
     }

@@ -558,7 +558,7 @@ pub unsafe extern "C" fn FsRtlFreeFileLock(lock: *mut FILE_LOCK) {
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn FsRtlPrivateLock(
     lock: *mut FILE_LOCK,
-    file_object: *mut c_void,
+    file_object: *mut nk_ntabi::io::FILE_OBJECT,
     file_offset: *const i64,
     length: *const i64,
     process_id: *mut crate::ps::process::Process,
@@ -687,7 +687,7 @@ pub unsafe extern "C" fn FsRtlProcessFileLock(
         (
             (*loc).MinorFunction,
             (*loc).Flags,
-            (*loc).FileObject.cast::<c_void>(),
+            (*loc).FileObject,
             (*loc).Parameters,
         )
     };
@@ -893,7 +893,7 @@ pub unsafe extern "C" fn FsRtlFastCheckLockForRead(
     start: *mut i64,
     length: *mut i64,
     key: u32,
-    _file: *mut c_void,
+    _file: *mut nk_ntabi::io::FILE_OBJECT,
     process: *mut crate::ps::process::Process,
 ) -> u8 {
     if lock.is_null() || start.is_null() || length.is_null() {
@@ -919,7 +919,7 @@ pub unsafe extern "C" fn FsRtlFastCheckLockForWrite(
     start: *mut i64,
     length: *mut i64,
     key: u32,
-    _file: *mut c_void,
+    _file: *mut nk_ntabi::io::FILE_OBJECT,
     process: *mut crate::ps::process::Process,
 ) -> u8 {
     if lock.is_null() || start.is_null() || length.is_null() {
@@ -985,7 +985,7 @@ pub unsafe extern "C" fn FsRtlAreThereCurrentOrInProgressFileLocks(lock: *mut FI
 /// `lock`, `start`, and `length` are valid pointers.
 pub unsafe extern "C" fn FsRtlFastUnlockSingle(
     lock: *mut FILE_LOCK,
-    file: *mut c_void,
+    file: *mut nk_ntabi::io::FILE_OBJECT,
     start: *mut i64,
     length: *mut i64,
     process: *mut crate::ps::process::Process,
@@ -1040,7 +1040,7 @@ pub unsafe extern "C" fn FsRtlFastUnlockSingle(
 /// `lock` is an initialized file lock.
 pub unsafe extern "C" fn FsRtlFastUnlockAll(
     lock: *mut FILE_LOCK,
-    file: *mut c_void,
+    file: *mut nk_ntabi::io::FILE_OBJECT,
     process: *mut crate::ps::process::Process,
     context: *mut c_void,
 ) -> NTSTATUS {
@@ -1085,7 +1085,7 @@ pub unsafe extern "C" fn FsRtlFastUnlockAll(
 /// `lock` is an initialized file lock.
 pub unsafe extern "C" fn FsRtlFastUnlockAllByKey(
     lock: *mut FILE_LOCK,
-    file: *mut c_void,
+    file: *mut nk_ntabi::io::FILE_OBJECT,
     process: *mut crate::ps::process::Process,
     key: u32,
     context: *mut c_void,

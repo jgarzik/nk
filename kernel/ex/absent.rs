@@ -20,7 +20,7 @@ pub extern "C" fn VfIsVerificationEnabled(_kind: u32, _object: *const c_void) ->
 /// a device that broke a rule. It asks `VfIsVerificationEnabled`
 /// first, and with the verifier not running reports nothing.
 pub extern "C" fn VfFailDeviceNode(
-    _device: *const c_void,
+    _device: *const nk_ntabi::io::DEVICE_OBJECT,
     _bugcheck_major: u32,
     _bugcheck_minor: u32,
 ) {
@@ -105,7 +105,7 @@ pub extern "C" fn ExSystemExceptionFilter() -> i32 {
 /// unavailable on NK.
 pub extern "C" fn ExShareAddressSpaceWithDevice(
     _process: *mut crate::ps::process::Process,
-    _device: *mut c_void,
+    _device: *mut nk_ntabi::io::DEVICE_OBJECT,
     _flags: u32,
 ) -> NTSTATUS {
     nk_ntabi::status::STATUS_NOT_SUPPORTED

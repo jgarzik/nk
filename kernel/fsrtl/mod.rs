@@ -191,8 +191,8 @@ pub unsafe extern "C" fn FsRtlTeardownPerStreamContexts(header: *mut FSRTL_ADVAN
 
 /// [`FsRtlIsSystemPagingFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlissystempagingfile):
 /// whether `file` is one of the system's active paging files (`1` or `0`).
-pub extern "C" fn FsRtlIsSystemPagingFile(file: *const core::ffi::c_void) -> u32 {
-    u32::from(crate::mm::pagefile::is_paging_file(file.cast_mut().cast()))
+pub extern "C" fn FsRtlIsSystemPagingFile(file: *const nk_ntabi::io::FILE_OBJECT) -> u32 {
+    u32::from(crate::mm::pagefile::is_paging_file(file.cast_mut()))
 }
 
 /// The control code `FsRtlGetVirtualDiskNestingLevel` asks a disk with

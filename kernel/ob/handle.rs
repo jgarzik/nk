@@ -644,7 +644,6 @@ pub fn reference_for(
 }
 
 /// As [`reference_for`], returning a typed [`ObRef<T>`] after checking `T::TYPE`.
-#[allow(dead_code)] // Consumed incrementally across L1/L2 migration.
 pub fn reference_typed<T: object::TypedBody>(
     handle: nk_ntabi::ob::Handle,
     desired: u32,

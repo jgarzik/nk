@@ -620,7 +620,7 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
     let (h, _) = file::open(&req).map_err(|_| "could not open alertable sync file")?;
     let (fo_ref, _) =
         file::reference_file_for_io(h, KERNEL_MODE, file::Needs::All(0)).map_err(|_| "file ref")?;
-    let fo = fo_ref.body().cast::<FILE_OBJECT>();
+    let fo = fo_ref.as_ptr();
 
     let mut ctx = LockCtx {
         file: fo,
