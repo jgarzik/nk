@@ -477,6 +477,11 @@ struct SessionObject {
     sequence: AtomicU32,
 }
 
+// SAFETY: `SESSION_TYPE` bodies are `SessionObject` initialized before publication.
+unsafe impl crate::ob::object::TypedBody for SessionObject {
+    const TYPE: &'static crate::ob::object::ObjectType = &crate::ob::object::SESSION_TYPE;
+}
+
 /// Parse trailing session number from `...\Session<N>` (case-insensitive).
 fn parse_session_id_from_name(wide: &[u16]) -> Option<u32> {
     let s = alloc::string::String::from_utf16_lossy(wide);
@@ -691,9 +696,8 @@ pub unsafe extern "C" fn NtNotifyChangeSession(
     } else {
         0
     };
-    let (held, _) = match crate::ob::handle::reference_for(
-        session_handle as u64,
-        Some(&raw const crate::ob::object::SESSION_TYPE),
+    let (held, _) = match crate::ob::handle::reference_typed::<SessionObject>(
+        nk_ntabi::ob::Handle::from_raw(session_handle),
         req_access,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -701,7 +705,7 @@ pub unsafe extern "C" fn NtNotifyChangeSession(
         Err(st) => return st,
     };
     // SAFETY: `held` keeps the `SessionObject` alive.
-    let obj = unsafe { &*held.body().cast::<SessionObject>() };
+    let obj = unsafe { &*held.as_ptr() };
     obj.state.store(new_state, Ordering::Release);
     obj.sequence
         .store(change_sequence_number, Ordering::Release);

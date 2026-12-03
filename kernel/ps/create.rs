@@ -5,8 +5,8 @@
 #![allow(non_snake_case)]
 
 use super::{job, process, session, user};
+use crate::ob::handle;
 use crate::ob::object::ObRef;
-use crate::ob::{handle, object};
 use crate::svc::capture;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -698,11 +698,10 @@ pub unsafe extern "C" fn NtCreateUserProcess(
     };
 
     // Resolve optional job list before creating the process.
-    let mut job_refs: Vec<ObRef> = Vec::new();
+    let mut job_refs: Vec<ObRef<job::Job>> = Vec::new();
     for jh in job_handles {
-        match handle::reference_for(
-            jh,
-            Some(&raw const object::JOB_TYPE),
+        match handle::reference_typed::<job::Job>(
+            nk_ntabi::ob::Handle::from_u64(jh),
             JOB_OBJECT_ASSIGN_PROCESS,
             hmode,
         ) {
@@ -839,7 +838,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         // Assign process to any requested jobs (or inherit parent's job if none listed).
         if let Some(first_job) = job_refs.first() {
             // SAFETY: both `first_job` and `proc_ref` are live.
-            let st = unsafe { job::assign_process(first_job.body(), proc_ref.as_ptr()) };
+            let st = unsafe { job::assign_process(first_job.as_ptr(), proc_ref.as_ptr()) };
             if !nt_success(st) {
                 return Err(st);
             }
@@ -847,7 +846,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
             // SAFETY: `parent_ptr` is live.
             if let Some(jr) = unsafe { process::reference_job(parent_ptr) } {
                 // SAFETY: both `jr` and `proc_ref` are live.
-                let st = unsafe { job::assign_process(jr.body(), proc_ref.as_ptr()) };
+                let st = unsafe { job::assign_process(jr.as_ptr(), proc_ref.as_ptr()) };
                 if !nt_success(st) {
                     return Err(st);
                 }

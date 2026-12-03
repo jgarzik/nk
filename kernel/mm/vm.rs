@@ -3692,9 +3692,8 @@ pub unsafe extern "C" fn NtManagePartition(
         } else {
             0
         };
-        if let Err(st) = crate::ob::handle::reference_for(
-            target_handle as u64,
-            Some(&raw const crate::ob::object::PARTITION_TYPE),
+        if let Err(st) = crate::ob::handle::reference_typed::<crate::ob::object::PartitionBody>(
+            nk_ntabi::ob::Handle::from_raw(target_handle),
             access,
             hmode,
         ) {
@@ -3707,9 +3706,8 @@ pub unsafe extern "C" fn NtManagePartition(
         } else {
             0
         };
-        if let Err(st) = crate::ob::handle::reference_for(
-            source_handle as u64,
-            Some(&raw const crate::ob::object::PARTITION_TYPE),
+        if let Err(st) = crate::ob::handle::reference_typed::<crate::ob::object::PartitionBody>(
+            nk_ntabi::ob::Handle::from_raw(source_handle),
             access,
             hmode,
         ) {

@@ -2505,7 +2505,7 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
                 return Err("IoWMIRegistrationControl(REGISTER) failed");
             }
             // Wait up to 200ms for the WMI worker to send `IRP_MN_REGINFO_EX`.
-            let mut block: *mut c_void = core::ptr::null_mut();
+            let mut block: *mut crate::io::wmi::WmiGuidBlock = core::ptr::null_mut();
             let mut opened = false;
             for _ in 0..40 {
                 if IoWMIOpenBlock(REVIEW_WMI_GUID_BYTES.as_ptr().cast(), 0, &raw mut block)
@@ -2541,7 +2541,7 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
                 single_buf.as_mut_ptr().cast(),
             );
 
-            ObfDereferenceObject(block);
+            ObfDereferenceObject(block.cast());
             let _ = IoWMIRegistrationControl(device.cast(), WMIREG_ACTION_DEREGISTER);
 
             if all_st != STATUS_SUCCESS

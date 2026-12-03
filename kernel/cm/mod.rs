@@ -567,6 +567,15 @@ fn status(error: Error) -> NTSTATUS {
     }
 }
 
+/// Body of a `KEY_TYPE` kernel object: the registry key's index written once at creation.
+#[repr(transparent)]
+pub struct KeyBody(pub usize);
+
+// SAFETY: `KEY_TYPE` bodies are a single `usize` (`KeyBody`) initialized before publication.
+unsafe impl object::TypedBody for KeyBody {
+    const TYPE: &'static object::ObjectType = &object::KEY_TYPE;
+}
+
 /// A key found through its key object, and the reference to that
 /// object, held for as long as this lives.
 ///
@@ -580,7 +589,7 @@ fn status(error: Error) -> NTSTATUS {
 /// Dropped with the registry's lock released: the object's last
 /// reference going takes that lock ([`closed`]).
 struct Held {
-    body: ObRef,
+    body: ObRef<KeyBody>,
     key: KeyId,
 }
 
@@ -590,7 +599,7 @@ impl Held {
     }
 
     fn body(&self) -> *mut u8 {
-        self.body.body()
+        self.body.as_ptr().cast()
     }
 }
 
@@ -606,35 +615,38 @@ const DELETE: u32 = 0x0001_0000;
 /// caller's `PreviousMode`, held open until the call that asked has done with it.
 fn key_of(handle: *mut c_void, desired_access: u32) -> Result<Held, NTSTATUS> {
     let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
-    let (body, _) = handle::reference_for(
-        handle as u64,
-        Some(&raw const object::KEY_TYPE),
+    let (body, _) = handle::reference_typed::<KeyBody>(
+        nk_ntabi::ob::Handle::from_raw(handle),
         desired_access,
         mode,
     )?;
     // SAFETY: a key object, referenced by the look-up: its body is the
     // key's number, written once when it was made.
-    let key = KeyId::from_index(unsafe { body.cast::<usize>().read() });
+    let key = KeyId::from_index(unsafe { (*body.as_ptr()).0 });
     Ok(Held { body, key })
 }
 
 /// Kernel-mode key handle lookup for `RtlQueryRegistryValues` (called by drivers).
 fn key_of_kernel(handle: *mut c_void) -> Result<Held, NTSTATUS> {
-    let body = handle::reference(handle as u64, Some(&raw const object::KEY_TYPE))?;
+    let (body, _) = handle::reference_typed::<KeyBody>(
+        nk_ntabi::ob::Handle::from_raw(handle),
+        0,
+        nk_ob::handles::Mode::Kernel,
+    )?;
     // SAFETY: a key object, referenced by the look-up.
-    let key = KeyId::from_index(unsafe { body.cast::<usize>().read() });
+    let key = KeyId::from_index(unsafe { (*body.as_ptr()).0 });
     Ok(Held { body, key })
 }
 
 /// The key the object `body` is, held by the caller's reference. What
 /// leads elsewhere in the namespace names no key.
 fn key_object(body: ObRef) -> Result<Held, NTSTATUS> {
-    if !body.is(&object::KEY_TYPE) {
-        return Err(STATUS_OBJECT_TYPE_MISMATCH);
-    }
+    let body = body
+        .downcast::<KeyBody>()
+        .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
     // SAFETY: a key object, alive while `body` holds its reference; its
     // body is the key's number, written once when it was made.
-    let key = KeyId::from_index(unsafe { body.cast::<usize>().read() });
+    let key = KeyId::from_index(unsafe { (*body.as_ptr()).0 });
     Ok(Held { body, key })
 }
 

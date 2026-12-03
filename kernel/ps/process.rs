@@ -1034,13 +1034,13 @@ static JOB_LINK_LOCK: crate::ke::spinlock::SpinLock<()> =
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
-pub unsafe fn reference_job(process: *mut Process) -> Option<object::ObRef> {
+pub unsafe fn reference_job(process: *mut Process) -> Option<object::ObRef<crate::ps::job::Job>> {
     if process.is_null() {
         return None;
     }
     let _g = JOB_LINK_LOCK.lock();
     // SAFETY: per the contract; `JOB_LINK_LOCK` prevents `take_job_ptr` from
-    // releasing `EPROCESS.Job`'s reference until `ObRef::try_new` completes.
+    // releasing `EPROCESS.Job`'s reference until `ObRef::try_new_typed` completes.
     let raw = unsafe {
         process
             .cast::<u8>()
@@ -1053,15 +1053,15 @@ pub unsafe fn reference_job(process: *mut Process) -> Option<object::ObRef> {
     if raw == 0 {
         return None;
     }
-    let ptr = core::ptr::with_exposed_provenance_mut::<u8>(raw);
+    let ptr = core::ptr::with_exposed_provenance_mut::<crate::ps::job::Job>(raw);
     // SAFETY: `ptr` is kept alive by `EPROCESS.Job`'s reference under `JOB_LINK_LOCK`.
-    unsafe { object::ObRef::try_new(ptr) }
+    unsafe { object::ObRef::try_new_typed(ptr) }
 }
 
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
-pub unsafe fn try_set_job_ptr(process: *mut Process, job: *mut c_void) -> bool {
+pub unsafe fn try_set_job_ptr(process: *mut Process, job: *mut crate::ps::job::Job) -> bool {
     let _g = JOB_LINK_LOCK.lock();
     // SAFETY: per the contract.
     unsafe {
@@ -1104,7 +1104,7 @@ pub unsafe fn is_terminating(process: *mut Process) -> bool {
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
-pub unsafe fn take_job_ptr(process: *mut Process) -> *mut c_void {
+pub unsafe fn take_job_ptr(process: *mut Process) -> *mut crate::ps::job::Job {
     let _g = JOB_LINK_LOCK.lock();
     // SAFETY: per the contract.
     let raw = unsafe {

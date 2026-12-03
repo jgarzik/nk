@@ -167,6 +167,11 @@ pub struct Job {
     inner: PushLock<JobInner>,
 }
 
+// SAFETY: `JOB_TYPE` bodies are `Job` initialized before publication.
+unsafe impl object::TypedBody for Job {
+    const TYPE: &'static object::ObjectType = &object::JOB_TYPE;
+}
+
 /// `JOB_TYPE` handle-close hook: enforce `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
 /// when the last handle to the job is closed.
 ///
@@ -192,8 +197,8 @@ pub unsafe extern "C" fn closing(
         (g.extended_limits.basic.limit_flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0
     };
     if kill_on_close {
-        // SAFETY: `body` is a live `Job`; zero-allocation chunked termination (`RUST-3`).
-        unsafe { terminate_job_members(body, STATUS_SUCCESS) };
+        // SAFETY: `job` is a live `Job`; zero-allocation chunked termination (`RUST-3`).
+        unsafe { terminate_job_members(job, STATUS_SUCCESS) };
     }
 }
 
@@ -215,36 +220,36 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
 ///
 /// # Safety
 /// `job` is a live `Job` (`EJOB`).
-pub unsafe extern "C" fn PsGetJobLock(job: *mut c_void) -> *mut nk_ntabi::ex::ERESOURCE {
+pub unsafe extern "C" fn PsGetJobLock(job: *mut Job) -> *mut nk_ntabi::ex::ERESOURCE {
     if job.is_null() {
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract.
-    unsafe { &raw mut (*job.cast::<Job>()).job_lock }
+    unsafe { &raw mut (*job).job_lock }
 }
 
 /// `PsGetJobUIRestrictionsClass`: return the job's `UIRestrictionsClass` mask.
 ///
 /// # Safety
 /// `job` is a live `Job` (`EJOB`).
-pub unsafe extern "C" fn PsGetJobUIRestrictionsClass(job: *mut c_void) -> u32 {
+pub unsafe extern "C" fn PsGetJobUIRestrictionsClass(job: *mut Job) -> u32 {
     if job.is_null() {
         return 0;
     }
     // SAFETY: per the contract.
-    unsafe { (*job.cast::<Job>()).inner.lock().ui_restrictions }
+    unsafe { (*job).inner.lock().ui_restrictions }
 }
 
 /// `PsGetJobSessionId`: return the session ID of `job` (`u32::MAX` if null).
 ///
 /// # Safety
 /// `job` is null or a live `Job` (`EJOB`).
-pub unsafe extern "C" fn PsGetJobSessionId(job: *mut c_void) -> u32 {
+pub unsafe extern "C" fn PsGetJobSessionId(job: *mut Job) -> u32 {
     if job.is_null() {
         return u32::MAX;
     }
     // SAFETY: per the contract.
-    unsafe { (*job.cast::<Job>()).session_id.load(Ordering::Acquire) }
+    unsafe { (*job).session_id.load(Ordering::Acquire) }
 }
 
 /// `PsGetProcessCommonJob`: return the common job shared by two processes, or null.
@@ -254,7 +259,7 @@ pub unsafe extern "C" fn PsGetJobSessionId(job: *mut c_void) -> u32 {
 pub unsafe extern "C" fn PsGetProcessCommonJob(
     process1: *mut super::process::Process,
     process2: *mut super::process::Process,
-) -> *mut c_void {
+) -> *mut Job {
     if process1.is_null() || process2.is_null() {
         return core::ptr::null_mut();
     }
@@ -263,7 +268,7 @@ pub unsafe extern "C" fn PsGetProcessCommonJob(
     // SAFETY: per the contract.
     let j2 = unsafe { super::process::reference_job(process2) };
     match (j1, j2) {
-        (Some(a), Some(b)) if a.body() == b.body() => a.body().cast(),
+        (Some(a), Some(b)) if a.as_ptr() == b.as_ptr() => a.as_ptr(),
         _ => core::ptr::null_mut(),
     }
 }
@@ -282,15 +287,14 @@ fn clone_iocp(inner: &JobInner) -> Option<(ObRef<completion::IoCompletion>, usiz
     unsafe { Some((ObRef::new_typed(ptr), b.key)) }
 }
 
-/// Terminate every still-live member `EPROCESS` in `job_body` using fixed
+/// Terminate every still-live member `EPROCESS` in `job` using fixed
 /// stack-buffered chunks (zero heap allocation on teardown, `RUST-3`), then
 /// signal the job's notification event.
 ///
 /// # Safety
-/// `job_body` must be a live referenced `Job`.
-unsafe fn terminate_job_members(job_body: *mut u8, exit_status: NTSTATUS) {
+/// `job` must be a live referenced `Job`.
+unsafe fn terminate_job_members(job: *mut Job, exit_status: NTSTATUS) {
     const CHUNK: usize = 16;
-    let job = job_body.cast::<Job>();
     let mut cursor: usize = 0;
     loop {
         let mut refs: [Option<ObRef<super::process::Process>>; CHUNK] =
@@ -344,38 +348,34 @@ unsafe fn terminate_job_members(job_body: *mut u8, exit_status: NTSTATUS) {
     unsafe { wait::KeSetEvent(&raw mut (*job).ready, 0, 0) };
 }
 
-/// Assign `proc_body` (`EPROCESS`) to `job_body` (`Job`). Used by both
+/// Assign `proc_body` (`EPROCESS`) to `job` (`Job`). Used by both
 /// `NtAssignProcessToJobObject` and `NtCreateUserProcess` (`PS_ATTRIBUTE_JOB_LIST`).
 ///
 /// # Safety
-/// Both `job_body` and `proc_body` must be live referenced objects.
-pub unsafe fn assign_process(
-    job_body: *mut u8,
-    proc_body: *mut super::process::Process,
-) -> NTSTATUS {
+/// Both `job` and `proc_body` must be live referenced objects.
+pub unsafe fn assign_process(job: *mut Job, proc_body: *mut super::process::Process) -> NTSTATUS {
     // SAFETY: per the contract.
     if unsafe { super::process::is_terminating(proc_body) } {
         return STATUS_PROCESS_IS_TERMINATING;
     }
     // SAFETY: per the contract.
     let pid = unsafe { super::process::PsGetProcessId(proc_body) }.addr();
-    let job = job_body.cast::<Job>();
 
     let iocp = {
         // Hold `inner` across CAS + member insertion so a racing `on_process_exit`
         // that takes `EPROCESS.Job` must wait until `proc_body` is inserted into
         // `inner.members` and will always find and remove it.
-        // SAFETY: `job_body` is live.
+        // SAFETY: `job` is live.
         let mut inner = unsafe { (*job).inner.lock() };
 
-        // Take one reference on `job_body` owned by `EPROCESS.Job`.
-        // SAFETY: `job_body` is live.
-        unsafe { object::reference(job_body) };
+        // Take one reference on `job` owned by `EPROCESS.Job`.
+        // SAFETY: `job` is live.
+        unsafe { object::reference(job.cast()) };
         // SAFETY: `proc_body` is live.
-        if !unsafe { super::process::try_set_job_ptr(proc_body, job_body.cast()) } {
+        if !unsafe { super::process::try_set_job_ptr(proc_body, job) } {
             // Process already belongs to a job; undo the reference.
             // SAFETY: balances the reference taken immediately above.
-            unsafe { object::dereference(job_body) };
+            unsafe { object::dereference(job.cast()) };
             return STATUS_ACCESS_DENIED;
         }
 
@@ -650,9 +650,8 @@ pub extern "C" fn NtAssignProcessToJobObject(
 ) -> NTSTATUS {
     let mode = capture::mode();
     let hmode = capture::handle_mode(mode);
-    let (job_ref, _) = match handle::reference_for(
-        job_handle as u64,
-        Some(&raw const object::JOB_TYPE),
+    let (job_ref, _) = match handle::reference_typed::<Job>(
+        nk_ntabi::ob::Handle::from_raw(job_handle),
         JOB_OBJECT_ASSIGN_PROCESS,
         hmode,
     ) {
@@ -668,7 +667,7 @@ pub extern "C" fn NtAssignProcessToJobObject(
         Err(st) => return st,
     };
     // SAFETY: both `job_ref` and `proc_ref` are live referenced objects.
-    unsafe { assign_process(job_ref.body(), proc_ref.as_ptr()) }
+    unsafe { assign_process(job_ref.as_ptr(), proc_ref.as_ptr()) }
 }
 
 /// `NtQueryInformationJobObject` (5 args, 1 stack).
@@ -692,9 +691,8 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
             None => return STATUS_ACCESS_DENIED,
         }
     } else {
-        match handle::reference_for(
-            job_handle as u64,
-            Some(&raw const object::JOB_TYPE),
+        match handle::reference_typed::<Job>(
+            nk_ntabi::ob::Handle::from_raw(job_handle),
             JOB_OBJECT_QUERY,
             capture::handle_mode(mode),
         ) {
@@ -703,7 +701,7 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
         }
     };
 
-    let job = job_ref.body().cast::<Job>();
+    let job = job_ref.as_ptr();
     let write_struct = |bytes: &[u8]| -> NTSTATUS {
         let needed = bytes.len() as u32;
         if !return_length.is_null() {
@@ -859,16 +857,15 @@ pub unsafe extern "C" fn NtSetInformationJobObject(
     length: u32,
 ) -> NTSTATUS {
     let mode = capture::mode();
-    let (job_ref, _) = match handle::reference_for(
-        job_handle as u64,
-        Some(&raw const object::JOB_TYPE),
+    let (job_ref, _) = match handle::reference_typed::<Job>(
+        nk_ntabi::ob::Handle::from_raw(job_handle),
         JOB_OBJECT_SET_ATTRIBUTES,
         capture::handle_mode(mode),
     ) {
         Ok(r) => r,
         Err(st) => return st,
     };
-    let job = job_ref.body().cast::<Job>();
+    let job = job_ref.as_ptr();
     match info_class {
         JOB_OBJECT_BASIC_LIMIT_INFORMATION => {
             if length as usize != size_of::<JobBasicLimits>() {
@@ -952,9 +949,8 @@ pub unsafe extern "C" fn NtSetInformationJobObject(
 /// `exit_status` and signal the job object.
 pub extern "C" fn NtTerminateJobObject(job_handle: *mut c_void, exit_status: NTSTATUS) -> NTSTATUS {
     let mode = capture::mode();
-    let (job_ref, _) = match handle::reference_for(
-        job_handle as u64,
-        Some(&raw const object::JOB_TYPE),
+    let (job_ref, _) = match handle::reference_typed::<Job>(
+        nk_ntabi::ob::Handle::from_raw(job_handle),
         JOB_OBJECT_TERMINATE,
         capture::handle_mode(mode),
     ) {
@@ -962,7 +958,7 @@ pub extern "C" fn NtTerminateJobObject(job_handle: *mut c_void, exit_status: NTS
         Err(st) => return st,
     };
     // SAFETY: `job_ref` keeps `Job` alive; zero-allocation chunked termination (`RUST-3`).
-    unsafe { terminate_job_members(job_ref.body(), exit_status) };
+    unsafe { terminate_job_members(job_ref.as_ptr(), exit_status) };
     STATUS_SUCCESS
 }
 
@@ -997,16 +993,15 @@ pub extern "C" fn NtIsProcessInJob(
     if job_handle.is_null() {
         return STATUS_PROCESS_IN_JOB_CODE;
     }
-    let (job_ref, _) = match handle::reference_for(
-        job_handle as u64,
-        Some(&raw const object::JOB_TYPE),
+    let (job_ref, _) = match handle::reference_typed::<Job>(
+        nk_ntabi::ob::Handle::from_raw(job_handle),
         0,
         hmode,
     ) {
         Ok(r) => r,
         Err(st) => return st,
     };
-    if assigned.body() == job_ref.body() {
+    if assigned.as_ptr() == job_ref.as_ptr() {
         STATUS_PROCESS_IN_JOB_CODE
     } else {
         STATUS_PROCESS_NOT_IN_JOB_CODE

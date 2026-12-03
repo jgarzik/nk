@@ -1578,7 +1578,7 @@ fn wmi_open_block() -> Result<(), &'static str> {
         Data3: 0x4E4B,
         Data4: *b"NoBlock!",
     };
-    let mut object = core::ptr::without_provenance_mut::<c_void>(0x5A5A);
+    let mut object = core::ptr::without_provenance_mut::<crate::io::wmi::WmiGuidBlock>(0x5A5A);
     // WMIGUID_QUERY | WMIGUID_EXECUTE, as acpi.sys asks.
     // SAFETY: locals that outlive the call.
     let status = unsafe { crate::io::wmi::IoWMIOpenBlock(&raw const guid, 0x11, &raw mut object) };

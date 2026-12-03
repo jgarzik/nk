@@ -524,9 +524,8 @@ pub unsafe extern "C" fn NtQuerySymbolicLinkObject(
 ) -> NTSTATUS {
     const SYMBOLIC_LINK_QUERY: u32 = 0x1;
     let mode = crate::svc::capture::mode();
-    let (held, _) = match handle::reference_for(
-        link_handle as u64,
-        Some(&raw const object::SYMBOLIC_LINK_TYPE),
+    let (held, _) = match handle::reference_typed::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>(
+        nk_ntabi::ob::Handle::from_raw(link_handle),
         SYMBOLIC_LINK_QUERY,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -540,7 +539,7 @@ pub unsafe extern "C" fn NtQuerySymbolicLinkObject(
     };
     // SAFETY: `held` is a live `OBJECT_SYMBOLIC_LINK`.
     let target = unsafe {
-        let sl = held.body().cast::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>();
+        let sl = held.as_ptr();
         crate::rtl::copy_unicode(&raw const (*sl).LinkTarget)
     };
     let bytes_len = target.len() * 2;
@@ -605,9 +604,8 @@ pub unsafe extern "C" fn NtQueryDirectoryObject(
 ) -> NTSTATUS {
     const DIRECTORY_QUERY: u32 = 0x0001;
     let mode = crate::svc::capture::mode();
-    let (held, _) = match handle::reference_for(
-        directory_handle as u64,
-        Some(&raw const object::DIRECTORY_TYPE),
+    let (held, _) = match handle::reference_typed::<object::DirectoryBody>(
+        nk_ntabi::ob::Handle::from_raw(directory_handle),
         DIRECTORY_QUERY,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -623,7 +621,7 @@ pub unsafe extern "C" fn NtQueryDirectoryObject(
             Err(st) => return st,
         }
     };
-    let entries = match super::list_directory(held.body()) {
+    let entries = match super::list_directory(held.as_ptr().cast()) {
         Ok(e) => e,
         Err(st) => return st,
     };

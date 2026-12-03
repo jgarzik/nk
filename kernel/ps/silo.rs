@@ -197,7 +197,7 @@ pub unsafe extern "C" fn PsGetJobSilo(job: *mut c_void, silo: *mut *mut c_void) 
 ///
 /// # Safety
 /// `job` is null or a live `Job` (`EJOB`).
-pub unsafe extern "C" fn PsGetJobSessionId(job: *mut c_void) -> u32 {
+pub unsafe extern "C" fn PsGetJobSessionId(job: *mut super::job::Job) -> u32 {
     // SAFETY: per the contract.
     unsafe { super::job::PsGetJobSessionId(job) }
 }

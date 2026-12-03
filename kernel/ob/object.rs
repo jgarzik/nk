@@ -549,6 +549,29 @@ pub static DRIVER_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 8, &DRIV
 pub static FILE_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 9, &FILE_NAME, None)
     .rights(nk_ntabi::io::FILE_GENERIC_MAPPING);
 
+/// Body of a `DIRECTORY_TYPE` object (`OBJECT_DIRECTORY_SIZE` bytes).
+#[repr(C)]
+pub struct DirectoryBody(pub [u8; nk_ntabi::ob::OBJECT_DIRECTORY_SIZE]);
+
+// SAFETY: `DIRECTORY_TYPE` bodies are allocated with `OBJECT_DIRECTORY_SIZE` bytes.
+unsafe impl TypedBody for DirectoryBody {
+    const TYPE: &'static ObjectType = &DIRECTORY_TYPE;
+}
+
+// SAFETY: `SYMBOLIC_LINK_TYPE` bodies are `nk_ntabi::ob::OBJECT_SYMBOLIC_LINK` (F-kind: never `SafeBody`).
+unsafe impl TypedBody for nk_ntabi::ob::OBJECT_SYMBOLIC_LINK {
+    const TYPE: &'static ObjectType = &SYMBOLIC_LINK_TYPE;
+}
+
+/// Body of a `PARTITION_TYPE` memory-partition object (16 bytes).
+#[repr(C)]
+pub struct PartitionBody(pub [u8; 16]);
+
+// SAFETY: `PARTITION_TYPE` bodies are allocated with 16 bytes.
+unsafe impl TypedBody for PartitionBody {
+    const TYPE: &'static ObjectType = &PARTITION_TYPE;
+}
+
 // SAFETY: `DEVICE_TYPE` bodies are `nk_ntabi::io::DEVICE_OBJECT` (F-kind: driver-visible, never `SafeBody`).
 unsafe impl TypedBody for nk_ntabi::io::DEVICE_OBJECT {
     const TYPE: &'static ObjectType = &DEVICE_TYPE;
@@ -2808,7 +2831,6 @@ impl ObRef {
 
     /// Recover the body type by checking the object header's [`ObjectType`]
     /// once. Returns `Err(self)` unchanged if the header does not match.
-    #[allow(dead_code)] // Consumed incrementally across L1/L2 migration.
     pub fn downcast<T: TypedBody>(self) -> Result<ObRef<T>, ObRef> {
         if self.is(T::TYPE) {
             Ok(ObRef(self.into_raw(), core::marker::PhantomData))

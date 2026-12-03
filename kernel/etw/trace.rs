@@ -75,25 +75,24 @@ struct EtwRegObject {
     reg_id: u64,
 }
 
+// SAFETY: `ETW_REG_TYPE` bodies are `EtwRegObject` initialized before publication.
+unsafe impl object::TypedBody for EtwRegObject {
+    const TYPE: &'static object::ObjectType = &object::ETW_REG_TYPE;
+}
+
 /// Body of an `ETW_CONSUMER_TYPE` kernel object backing `RealTimeConnectHandle`.
 #[repr(C)]
 struct EtwConsumerObject {
     consumer_id: u64,
 }
 
-/// Owned object reference (`EVENT_TYPE` or `PROCESS_TYPE`) stored under `TRACE_STATE`.
-struct OwnedObRef<T = crate::ob::object::Untyped>(usize, core::marker::PhantomData<fn() -> T>);
-
-impl OwnedObRef {
-    fn from_obref(r: ObRef) -> Self {
-        Self(r.into_raw().expose_provenance(), core::marker::PhantomData)
-    }
-
-    fn clone_obref(&self) -> ObRef {
-        // SAFETY: `self.0` holds a live referenced object under `TRACE_STATE`.
-        unsafe { ObRef::new(core::ptr::with_exposed_provenance_mut(self.0)) }
-    }
+// SAFETY: `ETW_CONSUMER_TYPE` bodies are `EtwConsumerObject` initialized before publication.
+unsafe impl object::TypedBody for EtwConsumerObject {
+    const TYPE: &'static object::ObjectType = &object::ETW_CONSUMER_TYPE;
 }
+
+/// Owned object reference (`EVENT_TYPE` or `PROCESS_TYPE`) stored under `TRACE_STATE`.
+struct OwnedObRef<T: object::TypedBody>(usize, core::marker::PhantomData<fn() -> T>);
 
 impl<T: object::TypedBody> OwnedObRef<T> {
     fn from_typed(r: ObRef<T>) -> Self {
@@ -109,10 +108,10 @@ impl<T: object::TypedBody> OwnedObRef<T> {
     }
 }
 
-impl<T> Drop for OwnedObRef<T> {
+impl<T: object::TypedBody> Drop for OwnedObRef<T> {
     fn drop(&mut self) {
         if self.0 != 0 {
-            // SAFETY: owns one reference from `ObRef::into_raw`.
+            // SAFETY: owns one reference from `ObRef::into_typed_raw`.
             unsafe {
                 crate::ob::object::dereference(core::ptr::with_exposed_provenance_mut(self.0))
             };
@@ -133,8 +132,8 @@ struct RealtimeConsumer {
     buffer_count_ptr: u64,
     events_lost_ptr: u64,
     buffers_lost_ptr: u64,
-    disconnect_event: Option<OwnedObRef>,
-    data_available_event: Option<OwnedObRef>,
+    disconnect_event: Option<OwnedObRef<KEVENT>>,
+    data_available_event: Option<OwnedObRef<KEVENT>>,
     seq: u64,
 }
 
@@ -178,7 +177,7 @@ struct UserRegEntry {
 
 struct ProcNotifState {
     pid: u64,
-    event: Option<OwnedObRef>,
+    event: Option<OwnedObRef<KEVENT>>,
     queue: VecDeque<Vec<u8>>,
 }
 
@@ -280,7 +279,7 @@ unsafe extern "C" fn delete_etw_consumer(obj: *mut c_void) {
             .position(|c| c.consumer_id == consumer_id)
         {
             let c = g.consumers.swap_remove(pos);
-            let ev = c.disconnect_event.as_ref().map(OwnedObRef::clone_obref);
+            let ev = c.disconnect_event.as_ref().map(OwnedObRef::clone_typed);
             if g.consumers.is_empty() {
                 g.consumers.shrink_to_fit();
             }
@@ -307,10 +306,10 @@ pub fn init() {
     });
 }
 
-fn signal_events(events: Vec<ObRef>) {
+fn signal_events(events: Vec<ObRef<KEVENT>>) {
     for ev in events {
         // SAFETY: `ev` is a live referenced `EVENT_TYPE` whose body starts with `KEVENT`.
-        unsafe { wait::KeSetEvent(ev.body().cast::<KEVENT>(), 0, 0) };
+        unsafe { wait::KeSetEvent(ev.as_ptr(), 0, 0) };
     }
 }
 
@@ -636,7 +635,7 @@ unsafe fn handle_logger_control(
                             if g.consumers[i].logger_id == removed.logger_id {
                                 let c = g.consumers.swap_remove(i);
                                 if let Some(ref ev) = c.disconnect_event {
-                                    to_signal.push(ev.clone_obref());
+                                    to_signal.push(ev.clone_typed());
                                 }
                                 dropped_consumers.push(c);
                             } else {
@@ -771,12 +770,13 @@ unsafe fn handle_realtime_connect(
     }
     let hmode = capture::handle_mode(mode);
 
-    let ref_event = |h: u64| -> Result<Option<OwnedObRef>, NTSTATUS> {
+    let ref_event = |h: u64| -> Result<Option<OwnedObRef<KEVENT>>, NTSTATUS> {
         if h == 0 {
             return Ok(None);
         }
-        let (obj, _) = handle::reference_for(h, Some(&raw const object::EVENT_TYPE), 0x2, hmode)?;
-        Ok(Some(OwnedObRef::from_obref(obj)))
+        let (obj, _) =
+            handle::reference_typed::<KEVENT>(nk_ntabi::ob::Handle::from_u64(h), 0x2, hmode)?;
+        Ok(Some(OwnedObRef::from_typed(obj)))
     };
     let disconnect_event = match ref_event(disc_h) {
         Ok(e) => e,
@@ -941,9 +941,8 @@ unsafe fn handle_realtime_disconnect(
         Ok(v) => v,
         Err(st) => return st,
     };
-    let (obj, _) = match handle::reference_for(
-        ch,
-        Some(&raw const object::ETW_CONSUMER_TYPE),
+    let (obj, _) = match handle::reference_typed::<EtwConsumerObject>(
+        nk_ntabi::ob::Handle::from_u64(ch),
         0,
         capture::handle_mode(mode),
     ) {
@@ -951,12 +950,12 @@ unsafe fn handle_realtime_disconnect(
         Err(st) => return st,
     };
     // SAFETY: `obj` is a live `ETW_CONSUMER_TYPE` body.
-    let consumer_id = unsafe { (*obj.body().cast::<EtwConsumerObject>()).consumer_id };
+    let consumer_id = unsafe { (*obj.as_ptr()).consumer_id };
     drop(obj);
 
     let caller_pid = crate::ps::process::PsGetCurrentProcessId() as u64;
     let is_user = capture::is_user(mode);
-    let (dropped, to_signal): (Vec<RealtimeConsumer>, Vec<ObRef>) = {
+    let (dropped, to_signal): (Vec<RealtimeConsumer>, Vec<ObRef<KEVENT>>) = {
         // Hold `DELIVERY_LOCK` before `TRACE_STATE` (`EtwDelivery < EtwState`)
         // so any in-flight `deliver_to_consumer` completes before returning to
         // user space, preventing cross-process user-VA corruption after unmap (SEC-2).
@@ -971,7 +970,7 @@ unsafe fn handle_realtime_disconnect(
             {
                 let c = g.consumers.swap_remove(i);
                 if let Some(ref ev) = c.disconnect_event {
-                    wakes.push(ev.clone_obref());
+                    wakes.push(ev.clone_typed());
                 }
                 removed.push(c);
             } else {
@@ -1021,9 +1020,8 @@ unsafe fn handle_register_proc_event(
             Err(st) => return st,
         }
     };
-    let (ev_obj, _) = match handle::reference_for(
-        ev_h,
-        Some(&raw const object::EVENT_TYPE),
+    let (ev_obj, _) = match handle::reference_typed::<KEVENT>(
+        nk_ntabi::ob::Handle::from_u64(ev_h),
         0x2,
         capture::handle_mode(mode),
     ) {
@@ -1038,11 +1036,8 @@ unsafe fn handle_register_proc_event(
                 Err((STATUS_ALREADY_REGISTERED, ev_obj))
             } else {
                 let has_pending = !pe.queue.is_empty();
-                let wake = has_pending.then(|| {
-                    // SAFETY: `ev_obj` is live.
-                    unsafe { ObRef::new(ev_obj.body()) }
-                });
-                pe.event = Some(OwnedObRef::from_obref(ev_obj));
+                let wake = has_pending.then(|| ev_obj.clone());
+                pe.event = Some(OwnedObRef::from_typed(ev_obj));
                 Ok(wake)
             }
         } else {
@@ -1212,7 +1207,7 @@ unsafe fn handle_register_um_guid(
             g.procs
                 .iter()
                 .find(|p| p.pid == pid)
-                .and_then(|pe| pe.event.as_ref().map(OwnedObRef::clone_obref))
+                .and_then(|pe| pe.event.as_ref().map(OwnedObRef::clone_typed))
         } else {
             None
         }
@@ -1293,7 +1288,7 @@ unsafe fn handle_receive_notification(
             let mut g = TRACE_STATE.lock();
             if let Some(pe) = g.try_proc_entry_mut(pid) {
                 pe.queue.push_front(pkt);
-                pe.event.as_ref().map(OwnedObRef::clone_obref)
+                pe.event.as_ref().map(OwnedObRef::clone_typed)
             } else {
                 None
             }
@@ -1446,7 +1441,7 @@ unsafe fn handle_send_notification(
                 if let Some(pe) = g.procs.iter().find(|p| p.pid == pid)
                     && let Some(ref ev) = pe.event
                 {
-                    wakes.push(ev.clone_obref());
+                    wakes.push(ev.clone_typed());
                 }
             }
             (targets.len() as u32, wakes)
@@ -1489,7 +1484,7 @@ struct DeliveryTarget {
     bitmap_ptr: u64,
     list_head_ptr: u64,
     buf_cnt_ptr: u64,
-    data_ev: Option<ObRef>,
+    data_ev: Option<ObRef<KEVENT>>,
 }
 
 /// Deliver one formatted event record (`EVENT_HEADER` + payload, 8-byte aligned)
@@ -1646,7 +1641,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     drop(delivery_guard);
     if should_signal && let Some(ref ev) = t.data_ev {
         // SAFETY: `ev` is a live `EVENT_TYPE`.
-        unsafe { wait::KeSetEvent(ev.body().cast::<KEVENT>(), 0, 0) };
+        unsafe { wait::KeSetEvent(ev.as_ptr(), 0, 0) };
     }
 }
 
@@ -1801,15 +1796,14 @@ pub extern "C" fn NtTraceEvent(
     // Resolve provider GUID from `ETW_REG_TYPE` handle (fallback to header at +0x18).
     let mut guid_from_reg = None;
     if !trace_handle.is_null()
-        && let Ok((obj, _)) = handle::reference_for(
-            trace_handle.addr() as u64,
-            Some(&raw const object::ETW_REG_TYPE),
+        && let Ok((obj, _)) = handle::reference_typed::<EtwRegObject>(
+            nk_ntabi::ob::Handle::from_raw(trace_handle),
             0,
             capture::handle_mode(mode),
         )
     {
         // SAFETY: `obj` is a live `ETW_REG_TYPE`.
-        let reg_id = unsafe { (*obj.body().cast::<EtwRegObject>()).reg_id };
+        let reg_id = unsafe { (*obj.as_ptr()).reg_id };
         let g = TRACE_STATE.read();
         if let Some(r) = g.regs.iter().find(|r| r.reg_id == reg_id) {
             guid_from_reg = Some(r.guid);
@@ -1919,7 +1913,7 @@ pub extern "C" fn NtTraceEvent(
                         bitmap_ptr: c.bitmap_ptr,
                         list_head_ptr: c.buffer_list_head_ptr,
                         buf_cnt_ptr: c.buffer_count_ptr,
-                        data_ev: c.data_available_event.as_ref().map(OwnedObRef::clone_obref),
+                        data_ev: c.data_available_event.as_ref().map(OwnedObRef::clone_typed),
                     });
                 }
             }
