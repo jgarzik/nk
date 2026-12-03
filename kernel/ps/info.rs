@@ -26,28 +26,20 @@ const STATUS_PORT_NOT_SET: NTSTATUS = 0xC000_0353u32 as NTSTATUS;
 
 /// Write `bytes` to caller buffer `(buf, len)` with optional `return_length`,
 /// returning `STATUS_INFO_LENGTH_MISMATCH` if `len < bytes.len()`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-unsafe fn write_info_out(
-    buf: *mut u8,
+fn write_info_out(
+    buf: capture::CallerOutBuf,
     len: u32,
-    return_length: *mut u32,
+    return_length: capture::CallerOut<u32>,
     bytes: &[u8],
-    mode: i8,
 ) -> NTSTATUS {
     let needed = bytes.len() as u32;
-    if !return_length.is_null() {
-        // SAFETY: per the contract; `capture::write` probes user pointers.
-        if let Err(st) = unsafe { capture::write(return_length, needed, mode) } {
-            return st;
-        }
+    if let Err(st) = return_length.write_opt(needed) {
+        return st;
     }
     if (len as usize) < bytes.len() {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
-    // SAFETY: per the contract; `capture::copy_to_caller` probes user pointers.
-    match unsafe { capture::copy_to_caller(buf, bytes, mode) } {
+    match buf.copy_from_slice(bytes) {
         Ok(()) => STATUS_SUCCESS,
         Err(st) => st,
     }
@@ -92,17 +84,14 @@ pub extern "C" fn NtTerminateProcess(
 /// `NtGetNextProcess`: enumerate live processes in PID order, returning an
 /// opened handle to the next process after `process_handle` (or the first
 /// process when `process_handle` is null).
-///
-/// # Safety
-/// `new_process_handle` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtGetNextProcess(
+pub fn get_next_process(
     process_handle: nk_ntabi::ob::Handle,
     desired_access: u32,
     handle_attributes: u32,
     _flags: u32,
-    new_process_handle: *mut nk_ntabi::ob::Handle,
+    new_process_handle: capture::CallerOut<nk_ntabi::ob::Handle>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = new_process_handle.mode();
     let hmode = capture::handle_mode(mode);
     let after_pid: u64 = if process_handle.is_null() {
         0
@@ -161,8 +150,7 @@ pub unsafe extern "C" fn NtGetNextProcess(
         if st != STATUS_SUCCESS {
             return st;
         }
-        // SAFETY: per the contract.
-        if let Err(err) = unsafe { capture::write(new_process_handle, h_out, mode) } {
+        if let Err(err) = new_process_handle.write(h_out) {
             let _ = handle::close_for(h_out.as_u64(), hmode);
             return err;
         }
@@ -174,19 +162,16 @@ pub unsafe extern "C" fn NtGetNextProcess(
 /// `NtGetNextThread`: enumerate live threads belonging to `process_handle` in
 /// TID order, returning an opened handle to the next thread after
 /// `thread_handle` (or the first thread when `thread_handle` is null).
-///
-/// # Safety
-/// `new_thread_handle` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtGetNextThread(
+pub fn get_next_thread(
     process_handle: nk_ntabi::ob::Handle,
     thread_handle: nk_ntabi::ob::Handle,
     desired_access: u32,
     handle_attributes: u32,
     _flags: u32,
-    new_thread_handle: *mut nk_ntabi::ob::Handle,
+    new_thread_handle: capture::CallerOut<nk_ntabi::ob::Handle>,
 ) -> NTSTATUS {
     const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
-    let mode = capture::mode();
+    let mode = new_thread_handle.mode();
     let hmode = capture::handle_mode(mode);
     let req_access = if capture::is_user(mode) {
         PROCESS_QUERY_INFORMATION
@@ -263,8 +248,7 @@ pub unsafe extern "C" fn NtGetNextThread(
     if st != STATUS_SUCCESS {
         return st;
     }
-    // SAFETY: per the contract.
-    if let Err(err) = unsafe { capture::write(new_thread_handle, h_out, mode) } {
+    if let Err(err) = new_thread_handle.write(h_out) {
         let _ = handle::close_for(h_out.as_u64(), hmode);
         return err;
     }
@@ -272,17 +256,15 @@ pub unsafe extern "C" fn NtGetNextThread(
 }
 
 /// [`NtQueryInformationProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwqueryinformationprocess).
-///
-/// # Safety
-/// Output buffer and `return_length` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryInformationProcess(
+pub fn query_information_process(
     process_handle: nk_ntabi::ob::Handle,
     class: u32,
-    information: *mut u8,
+    information: capture::CallerInOutBuf,
     length: u32,
-    return_length: *mut u32,
+    return_length: capture::CallerOut<u32>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = information.mode();
+    let out_buf = information.as_out_buf();
     let (target, info) = match handle::reference_typed::<process::Process>(
         process_handle,
         0,
@@ -303,10 +285,7 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             const BASIC_LEN: u32 = size_of::<PROCESS_BASIC_INFORMATION>() as u32;
             const EXT_LEN: u32 = BASIC_LEN + 16; // `PROCESS_EXTENDED_BASIC_INFORMATION` (64 bytes)
             if length != BASIC_LEN && length != EXT_LEN {
-                if !return_length.is_null() {
-                    // SAFETY: per the contract.
-                    let _ = unsafe { capture::write(return_length, BASIC_LEN, mode) };
-                }
+                let _ = return_length.write_opt(BASIC_LEN);
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             // SAFETY: `proc_body` is a live `EPROCESS` referenced by `target`.
@@ -348,11 +327,9 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
                 let mut ext = [0u8; 64];
                 ext[0..8].copy_from_slice(&u64::from(EXT_LEN).to_le_bytes());
                 ext[8..56].copy_from_slice(pbi_bytes);
-                // SAFETY: per the contract.
-                unsafe { write_info_out(information, length, return_length, &ext, mode) }
+                write_info_out(out_buf, length, return_length, &ext)
             } else {
-                // SAFETY: per the contract.
-                unsafe { write_info_out(information, length, return_length, pbi_bytes, mode) }
+                write_info_out(out_buf, length, return_length, pbi_bytes)
             }
         }
         PROCESS_TIMES_CLASS => {
@@ -362,20 +339,17 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             let times: [i64; 4] = [create, 0, 0, 0];
             // SAFETY: `[i64; 4]` is 32 contiguous bytes.
             let bytes = unsafe { core::slice::from_raw_parts(times.as_ptr().cast::<u8>(), 32) };
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, bytes, mode) }
+            write_info_out(out_buf, length, return_length, bytes)
         }
         PROCESS_DEBUG_PORT_CLASS | PROCESS_WOW64_INFORMATION_CLASS => {
             let zero = 0u64.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &zero, mode) }
+            write_info_out(out_buf, length, return_length, &zero)
         }
         PROCESS_DEBUG_OBJECT_HANDLE_CLASS => STATUS_PORT_NOT_SET,
         PROCESS_DEBUG_FLAGS_CLASS => {
             // `NoDebugInherit = 1` (no debugger attached).
             let val = 1u32.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(out_buf, length, return_length, &val)
         }
         PROCESS_DEFAULT_HARD_ERROR_MODE_CLASS => {
             // SAFETY: `proc_body` is live.
@@ -384,8 +358,7 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
                     .load(core::sync::atomic::Ordering::Acquire)
             });
             let val = v.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(out_buf, length, return_length, &val)
         }
         PROCESS_BREAK_ON_TERMINATION_CLASS => {
             // SAFETY: `proc_body` is live.
@@ -394,20 +367,17 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
                     .load(core::sync::atomic::Ordering::Acquire)
             });
             let val = v.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(out_buf, length, return_length, &val)
         }
         PROCESS_SESSION_INFORMATION_CLASS => {
             // SAFETY: `proc_body` is live.
             let sid = unsafe { process::PsGetProcessSessionId(proc_body) };
             let val = sid.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(out_buf, length, return_length, &val)
         }
         PROCESS_SUBSYSTEM_INFORMATION_CLASS => {
             let val = 0u32.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(out_buf, length, return_length, &val)
         }
         23 => {
             // `ProcessDeviceMap` (23): `PROCESS_DEVICEMAP_INFORMATION` query
@@ -416,14 +386,12 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             let mut dm = [0u8; size_of::<proc_layout::PROCESS_DEVICEMAP_INFORMATION_QUERY>()];
             dm[0..4].copy_from_slice(&drive_map.to_le_bytes());
             dm[4..36].copy_from_slice(&drive_type);
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &dm, mode) }
+            write_info_out(out_buf, length, return_length, &dm)
         }
         28 => {
             // `ProcessWx86Information` (28): 0 (no VDM/Wx86).
             let val = 0u32.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(out_buf, length, return_length, &val)
         }
         PROCESS_EXECUTE_FLAGS_CLASS => {
             // SAFETY: `proc_body` is live.
@@ -431,8 +399,7 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
                 s.execute_flags.load(core::sync::atomic::Ordering::Acquire)
             });
             let val = v.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(out_buf, length, return_length, &val)
         }
         PROCESS_PRIORITY_CLASS => {
             // `PROCESS_PRIORITY_CLASS`: `[foreground: u8, priority_class: u8]` (NORMAL = 2).
@@ -445,15 +412,13 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
                 }
             };
             let val = packed.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(out_buf, length, return_length, &val)
         }
         PROCESS_HANDLE_COUNT_CLASS => {
             // SAFETY: `proc_body` is live.
             let cnt = unsafe { handle::process_handle_count(proc_body) };
             let val = cnt.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(out_buf, length, return_length, &val)
         }
         49 => {
             // `ProcessConsoleHostProcess` (class 49 / `0x31`): 8-byte `ULONG_PTR`.
@@ -463,8 +428,7 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
                     .load(core::sync::atomic::Ordering::Acquire)
             });
             let val = v.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(out_buf, length, return_length, &val)
         }
         71 => {
             // `ProcessRaiseUMExceptionOnInvalidHandleClose` (71).
@@ -474,8 +438,7 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
                     .load(core::sync::atomic::Ordering::Acquire)
             });
             let val = v.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(out_buf, length, return_length, &val)
         }
         92 => {
             // `ProcessSequenceNumber` (class 92 / `0x5c`): 8-byte strictly
@@ -490,16 +453,12 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
                     .read()
             };
             let val = seq.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(out_buf, length, return_length, &val)
         }
         1 => {
             // `ProcessQuotaLimits` (1): `QUOTA_LIMITS` (48 bytes) or `QUOTA_LIMITS_EX` (88 bytes).
             if length != 48 && length != 88 {
-                if !return_length.is_null() {
-                    // SAFETY: per the contract.
-                    let _ = unsafe { capture::write(return_length, 48u32, mode) };
-                }
+                let _ = return_length.write_opt(48u32);
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             let mut out = [0u8; 88];
@@ -512,25 +471,13 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             out[16..24].copy_from_slice(&ws_min.to_le_bytes());
             out[24..32].copy_from_slice(&ws_max.to_le_bytes());
             out[32..40].copy_from_slice(&pf_lim.to_le_bytes());
-            // SAFETY: per the contract.
-            unsafe {
-                write_info_out(
-                    information,
-                    length,
-                    return_length,
-                    &out[..length as usize],
-                    mode,
-                )
-            }
+            write_info_out(out_buf, length, return_length, &out[..length as usize])
         }
         3 => {
             // `ProcessVmCounters` (3): `VM_COUNTERS` (88), `VM_COUNTERS_EX` (96),
             // or `VM_COUNTERS_EX2` (112).
             if length != 88 && length != 96 && length != 112 {
-                if !return_length.is_null() {
-                    // SAFETY: per the contract.
-                    let _ = unsafe { capture::write(return_length, 88u32, mode) };
-                }
+                let _ = return_length.write_opt(88u32);
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             let mut out = [0u8; 112];
@@ -543,16 +490,7 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             out[72..80].copy_from_slice(&ws.to_le_bytes()); // PagefileUsage
             out[80..88].copy_from_slice(&ws.to_le_bytes()); // PeakPagefileUsage
             out[88..96].copy_from_slice(&ws.to_le_bytes()); // PrivateUsage
-            // SAFETY: per the contract.
-            unsafe {
-                write_info_out(
-                    information,
-                    length,
-                    return_length,
-                    &out[..length as usize],
-                    mode,
-                )
-            }
+            write_info_out(out_buf, length, return_length, &out[..length as usize])
         }
         PROCESS_COOKIE_CLASS => {
             if capture::is_user(mode) && !core::ptr::eq(proc_body, process::PsGetCurrentProcess()) {
@@ -562,8 +500,7 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             let cookie =
                 unsafe { process::user_state(proc_body) }.map_or(0x4E4B_0001u32, |s| s.cookie);
             let val = cookie.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(out_buf, length, return_length, &val)
         }
         37 => {
             // `ProcessImageInformation` (37): `SECTION_IMAGE_INFORMATION` (64 bytes).
@@ -578,8 +515,7 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
                     size_of::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>(),
                 )
             };
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, bytes, mode) }
+            write_info_out(out_buf, length, return_length, bytes)
         }
         PROCESS_IMAGE_FILE_NAME_CLASS | PROCESS_IMAGE_FILE_NAME_WIN32_CLASS => {
             // SAFETY: `proc_body` is live; `image_path` is immutable after creation.
@@ -587,11 +523,8 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
                 unsafe { process::user_state(proc_body) }.map_or(&[], |s| s.image_path.as_slice());
             let str_bytes = path.len() * 2;
             let total = size_of::<UNICODE_STRING>() + str_bytes + 2;
-            if !return_length.is_null() {
-                // SAFETY: per the contract.
-                if let Err(st) = unsafe { capture::write(return_length, total as u32, mode) } {
-                    return st;
-                }
+            if let Err(st) = return_length.write_opt(total as u32) {
+                return st;
             }
             if (length as usize) < total {
                 return STATUS_INFO_LENGTH_MISMATCH;
@@ -627,8 +560,7 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
                 out.extend_from_slice(&unit.to_le_bytes());
             }
             out.extend_from_slice(&0u16.to_le_bytes());
-            // SAFETY: per the contract.
-            match unsafe { capture::copy_to_caller(information, &out, mode) } {
+            match out_buf.copy_from_slice(&out) {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
@@ -639,8 +571,7 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             if !(8..=64).contains(&length) {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract; read the requested `Policy` discriminant.
-            let policy = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+            let policy = match information.read::<u32>() {
                 Ok(p) => p as usize,
                 Err(st) => return st,
             };
@@ -655,45 +586,29 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             });
             let payload_len = (length as usize - 4).min(8);
             buf[4..4 + payload_len].copy_from_slice(&stored.to_le_bytes()[..payload_len]);
-            // SAFETY: per the contract.
-            unsafe {
-                write_info_out(
-                    information,
-                    length,
-                    return_length,
-                    &buf[..length as usize],
-                    mode,
-                )
-            }
+            write_info_out(out_buf, length, return_length, &buf[..length as usize])
         }
         61 => {
             // `ProcessProtectionInformation`: `PS_PROTECTION` is 1 byte
             // (`Type:3 | Audit:1 | Signer:4`); 0 = `PsProtectedTypeNone`.
             if length != 1 {
-                if !return_length.is_null() {
-                    // SAFETY: per the contract.
-                    let _ = unsafe { capture::write(return_length, 1u32, mode) };
-                }
+                let _ = return_length.write_opt(1u32);
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &[0u8], mode) }
+            write_info_out(out_buf, length, return_length, &[0u8])
         }
         _ => STATUS_INVALID_INFO_CLASS,
     }
 }
 
 /// [`NtSetInformationProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwsetinformationprocess).
-///
-/// # Safety
-/// `information` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtSetInformationProcess(
+pub fn set_information_process(
     process_handle: nk_ntabi::ob::Handle,
     class: u32,
-    information: *const c_void,
+    information: capture::CallerInBuf,
     length: u32,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = information.mode();
     let (target, _) = match handle::reference_typed::<process::Process>(
         process_handle,
         PROCESS_SET_INFORMATION,
@@ -713,8 +628,7 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             if length != 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            let val = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+            let val = match information.read::<u32>() {
                 Ok(v) => v,
                 Err(st) => return st,
             };
@@ -728,8 +642,7 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             if length != 2 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            let bytes = match unsafe { capture::read(information.cast::<[u8; 2]>(), mode) } {
+            let bytes = match information.read::<[u8; 2]>() {
                 Ok(b) => b,
                 Err(st) => return st,
             };
@@ -775,8 +688,7 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             if length != 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            let val = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+            let val = match information.read::<u32>() {
                 Ok(v) => v,
                 Err(st) => return st,
             };
@@ -802,8 +714,7 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             if length != 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            let sid = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+            let sid = match information.read::<u32>() {
                 Ok(v) => v,
                 Err(st) => return st,
             };
@@ -815,8 +726,7 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             if length != 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            let val = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+            let val = match information.read::<u32>() {
                 Ok(v) => v,
                 Err(st) => return st,
             };
@@ -843,10 +753,7 @@ pub unsafe extern "C" fn NtSetInformationProcess(
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             let mut buf = [0u8; 64];
-            // SAFETY: per the contract.
-            if let Err(st) = unsafe {
-                capture::copy_from_caller(&mut buf[..length as usize], information.cast(), mode)
-            } {
+            if let Err(st) = information.copy_to_slice(&mut buf[..length as usize]) {
                 return st;
             }
             let policy = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
@@ -881,8 +788,7 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             if length != 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            let prio = match unsafe { capture::read(information.cast::<i32>(), mode) } {
+            let prio = match information.read::<i32>() {
                 Ok(v) => v,
                 Err(st) => return st,
             };
@@ -931,8 +837,7 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            let port_h = match unsafe { capture::read(information.cast::<*mut c_void>(), mode) } {
+            let port_h = match information.read::<*mut c_void>() {
                 Ok(h) => h,
                 Err(st) => return st,
             };
@@ -954,8 +859,7 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             if length < 1 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            if let Err(st) = unsafe { capture::read(information.cast::<u8>(), mode) } {
+            if let Err(st) = information.read::<u8>() {
                 return st;
             }
             STATUS_SUCCESS
@@ -964,16 +868,19 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             // `ProcessTlsInformation` (class 35 / 0x23): `PROCESS_TLS_INFORMATION`
             // (in/out) used by `ntdll!LdrpHandleTlsData` to grow or update per-thread
             // `TEB.ThreadLocalStoragePointer` across all live threads in the process.
-            // SAFETY: `target` keeps `proc_body` alive; `information` obeys `mode`.
-            unsafe { set_process_tls_information(proc_body, information.cast_mut(), length, mode) }
+            // SAFETY: `target` keeps `proc_body` alive; `ProcessTlsInformation` is
+            // in/out per NT ABI even though `NtSetInformationProcess` takes `*const`.
+            let inout =
+                unsafe { capture::CallerInOutBuf::new(information.as_raw().cast_mut(), mode) };
+            // SAFETY: `target` keeps `proc_body` alive.
+            unsafe { set_process_tls_information(proc_body, inout, length) }
         }
         49 => {
             // `ProcessConsoleHostProcess` (class 49 / `0x31`): 8-byte `ULONG_PTR`.
             if length != size_of::<u64>() as u32 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            let val = match unsafe { capture::read(information.cast::<u64>(), mode) } {
+            let val = match information.read::<u64>() {
                 Ok(v) => v,
                 Err(st) => return st,
             };
@@ -988,8 +895,7 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             if length != 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            if let Err(st) = unsafe { capture::read(information.cast::<u32>(), mode) } {
+            if let Err(st) = information.read::<u32>() {
                 return st;
             }
             STATUS_SUCCESS
@@ -1004,8 +910,7 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             if length != 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            let val = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+            let val = match information.read::<u32>() {
                 Ok(v) => v,
                 Err(st) => return st,
             };
@@ -1022,12 +927,11 @@ pub unsafe extern "C" fn NtSetInformationProcess(
 /// Implement `NtSetInformationProcess(ProcessTlsInformation = 35)`.
 ///
 /// # Safety
-/// `proc_body` is a live `EPROCESS`; `information` obeys `PreviousMode`.
+/// `proc_body` is a live `EPROCESS`.
 unsafe fn set_process_tls_information(
     proc_body: *mut process::Process,
-    information: *mut c_void,
+    information: capture::CallerInOutBuf,
     length: u32,
-    mode: i8,
 ) -> NTSTATUS {
     const HDR_LEN: usize = 16;
     const ENTRY_LEN: usize = 24;
@@ -1037,6 +941,7 @@ unsafe fn set_process_tls_information(
     const MAX_TLS_INFO_BYTES: usize = 256 * 1024;
     const MAX_TLS_SLOTS: usize = 4096;
 
+    let mode = information.mode();
     if proc_body != process::PsGetCurrentProcess() {
         return STATUS_ACCESS_DENIED;
     }
@@ -1049,8 +954,7 @@ unsafe fn set_process_tls_information(
     }
     // Capture and validate the 16-byte header on the stack before allocating.
     let mut hdr = [0u8; HDR_LEN];
-    // SAFETY: per the contract; `capture::copy_from_caller` probes user pointers.
-    if let Err(st) = unsafe { capture::copy_from_caller(&mut hdr, information.cast(), mode) } {
+    if let Err(st) = information.copy_to_slice(&mut hdr) {
         return st;
     }
     let reserved = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
@@ -1080,16 +984,14 @@ unsafe fn set_process_tls_information(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     buf.resize(len, 0);
-    // SAFETY: per the contract; `capture::copy_from_caller` probes user pointers.
-    if let Err(st) = unsafe { capture::copy_from_caller(&mut buf, information.cast(), mode) } {
+    if let Err(st) = information.copy_to_slice(&mut buf) {
         return st;
     }
     // Verify the caller's in/out buffer is writable before mutating any thread's TEB.
-    if mode != nk_ntabi::io::KERNEL_MODE {
-        // SAFETY: `buf` holds the exact bytes we just read from `information`.
-        if let Err(st) = unsafe { capture::copy_to_caller(information.cast(), &buf, mode) } {
-            return st;
-        }
+    if mode != nk_ntabi::io::KERNEL_MODE
+        && let Err(st) = information.copy_from_slice(&buf)
+    {
+        return st;
     }
 
     // SAFETY: `proc_body` is a live `EPROCESS`.
@@ -1273,25 +1175,21 @@ unsafe fn set_process_tls_information(
     if status != STATUS_SUCCESS {
         return status;
     }
-    // SAFETY: per the contract; `capture::copy_to_caller` probes user pointers.
-    match unsafe { capture::copy_to_caller(information.cast(), &buf, mode) } {
+    match information.copy_from_slice(&buf) {
         Ok(()) => STATUS_SUCCESS,
         Err(st) => st,
     }
 }
 
 /// [`NtQueryInformationThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwqueryinformationthread).
-///
-/// # Safety
-/// Output buffer and `return_length` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryInformationThread(
+pub fn query_information_thread(
     thread_handle: nk_ntabi::ob::Handle,
     class: u32,
-    information: *mut u8,
+    information: capture::CallerOutBuf,
     length: u32,
-    return_length: *mut u32,
+    return_length: capture::CallerOut<u32>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = information.mode();
     let (target, info) = match handle::reference_typed::<thread::Thread>(
         thread_handle,
         0,
@@ -1346,26 +1244,22 @@ pub unsafe extern "C" fn NtQueryInformationThread(
                     size_of::<THREAD_BASIC_INFORMATION>(),
                 )
             };
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, bytes, mode) }
+            write_info_out(information, length, return_length, bytes)
         }
         THREAD_TIMES_CLASS => {
             let zeros = [0u8; 32];
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &zeros, mode) }
+            write_info_out(information, length, return_length, &zeros)
         }
         THREAD_QUERY_SET_WIN32_START_ADDRESS_CLASS => {
             // SAFETY: `th` is live.
             let addr =
                 unsafe { thread::object_field::<u64>(th, thread_layout::START_ADDRESS).read() };
             let val = addr.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(information, length, return_length, &val)
         }
         THREAD_IS_IO_PENDING_CLASS => {
             let val = 0u32.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(information, length, return_length, &val)
         }
         // `ThreadIsTerminated` (20 / 0x14): 1 if thread is terminating/terminated, else 0.
         20 => {
@@ -1375,8 +1269,7 @@ pub unsafe extern "C" fn NtQueryInformationThread(
             let term =
                 state == thread_layout::state::TERMINATED || unsafe { thread::is_terminating(th) };
             let val = u32::from(term).to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(information, length, return_length, &val)
         }
         // `ThreadAmILastThread` (12): 1 if this is the only live thread in its process.
         12 => {
@@ -1394,31 +1287,25 @@ pub unsafe extern "C" fn NtQueryInformationThread(
                 None => 0,
             };
             let val = is_last.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(information, length, return_length, &val)
         }
         THREAD_HIDE_FROM_DEBUGGER_CLASS => {
             // SAFETY: `th` is live.
             let val = [u8::from(unsafe { thread::hide_from_debugger(th) })];
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(information, length, return_length, &val)
         }
         THREAD_IDEAL_PROCESSOR_CLASS => {
             // SAFETY: `th` is live.
             let val = unsafe { thread::ideal_processor(th) }.to_le_bytes();
-            // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &val, mode) }
+            write_info_out(information, length, return_length, &val)
         }
         THREAD_NAME_INFORMATION_CLASS => {
             // SAFETY: `th` is live.
             let name = unsafe { thread::name(th) };
             let str_bytes = name.len() * 2;
             let total = size_of::<UNICODE_STRING>() + str_bytes;
-            if !return_length.is_null() {
-                // SAFETY: per the contract.
-                if let Err(st) = unsafe { capture::write(return_length, total as u32, mode) } {
-                    return st;
-                }
+            if let Err(st) = return_length.write_opt(total as u32) {
+                return st;
             }
             if (length as usize) < total {
                 return STATUS_BUFFER_TOO_SMALL;
@@ -1448,8 +1335,7 @@ pub unsafe extern "C" fn NtQueryInformationThread(
             for unit in name {
                 out.extend_from_slice(&unit.to_le_bytes());
             }
-            // SAFETY: per the contract.
-            match unsafe { capture::copy_to_caller(information, &out, mode) } {
+            match information.copy_from_slice(&out) {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
@@ -1459,14 +1345,11 @@ pub unsafe extern "C" fn NtQueryInformationThread(
 }
 
 /// `NtCreateThreadEx`: create a user-mode thread in `process_handle`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtCreateThreadEx(
-    thread_handle: *mut nk_ntabi::ob::Handle,
+pub fn create_thread_ex(
+    thread_handle: capture::CallerOut<nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+    object_attributes: capture::CallerIn<OBJECT_ATTRIBUTES>,
     process_handle: nk_ntabi::ob::Handle,
     start_routine: *mut c_void,
     argument: *mut c_void,
@@ -1474,7 +1357,7 @@ pub unsafe extern "C" fn NtCreateThreadEx(
     _zero_bits: usize,
     stack_size: usize,
     maximum_stack_size: usize,
-    attribute_list: *mut c_void,
+    attribute_list: capture::CallerInBuf,
 ) -> NTSTATUS {
     const PS_ATTR_CLIENT_ID: usize = 3;
     const PS_ATTR_TEB_ADDRESS: usize = 4;
@@ -1487,17 +1370,15 @@ pub unsafe extern "C" fn NtCreateThreadEx(
         return_length: *mut usize,
     }
 
-    let mode = capture::mode();
-    // SAFETY: per the contract.
-    let oa = match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+    let mode = thread_handle.mode();
+    let oa = match object_attributes.capture_oa() {
         Ok(oa) => oa,
         Err(st) => return st,
     };
     let mut out_client_id: Option<(usize, usize, *mut usize)> = None;
     let mut out_teb_addr: Option<(usize, usize, *mut usize)> = None;
     if !attribute_list.is_null() {
-        // SAFETY: per the contract.
-        let total_len = match unsafe { capture::read(attribute_list.cast::<usize>(), mode) } {
+        let total_len = match attribute_list.read::<usize>() {
             Ok(l) => l,
             Err(st) => return st,
         };
@@ -1510,8 +1391,7 @@ pub unsafe extern "C" fn NtCreateThreadEx(
             let entry_ptr = core::ptr::with_exposed_provenance::<PsAttribute>(
                 arr_base + i * size_of::<PsAttribute>(),
             );
-            // SAFETY: per the contract.
-            let attr = match unsafe { capture::read(entry_ptr, mode) } {
+            let attr = match attribute_list.nested_in(entry_ptr).read() {
                 Ok(a) => a,
                 Err(st) => return st,
             };
@@ -1566,23 +1446,17 @@ pub unsafe extern "C" fn NtCreateThreadEx(
                 UniqueThread: core::ptr::with_exposed_provenance_mut(raw[1] as usize),
             }
         };
-        // SAFETY: per the contract.
-        let wr = unsafe {
-            capture::write(
-                core::ptr::with_exposed_provenance_mut::<CLIENT_ID>(addr),
-                cid,
-                mode,
-            )
-        };
+        let wr = attribute_list
+            .nested_out(core::ptr::with_exposed_provenance_mut::<CLIENT_ID>(addr))
+            .write(cid);
         if let Err(st) = wr {
             // SAFETY: `th_ref` is a live suspended thread.
             unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
             return st;
         }
-        if !ret_len.is_null() {
-            // SAFETY: per the contract.
-            let _ = unsafe { capture::write(ret_len, size_of::<CLIENT_ID>(), mode) };
-        }
+        let _ = attribute_list
+            .nested_out(ret_len)
+            .write_opt(size_of::<CLIENT_ID>());
     }
     if let Some((addr, size, ret_len)) = out_teb_addr
         && addr != 0
@@ -1590,34 +1464,28 @@ pub unsafe extern "C" fn NtCreateThreadEx(
     {
         // SAFETY: `th_ref` is live.
         let teb_va = unsafe { process::PsGetThreadTeb(th_ref.as_ptr()) };
-        // SAFETY: per the contract.
-        let wr = unsafe {
-            capture::write(
-                core::ptr::with_exposed_provenance_mut::<*mut c_void>(addr),
-                teb_va,
-                mode,
-            )
-        };
+        let wr = attribute_list
+            .nested_out(core::ptr::with_exposed_provenance_mut::<*mut c_void>(addr))
+            .write(teb_va);
         if let Err(st) = wr {
             // SAFETY: `th_ref` is a live suspended thread.
             unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
             return st;
         }
-        if !ret_len.is_null() {
-            // SAFETY: per the contract.
-            let _ = unsafe { capture::write(ret_len, size_of::<*mut c_void>(), mode) };
-        }
+        let _ = attribute_list
+            .nested_out(ret_len)
+            .write_opt(size_of::<*mut c_void>());
     }
 
-    let (attrs, sd_ptr) = match oa {
-        Some(a) => (a.attributes, a.security_descriptor),
-        None => (0, core::ptr::null_mut()),
-    };
-    if !sd_ptr.is_null() {
-        // SAFETY: `sd_ptr` satisfies `mode`; `THREAD_TYPE.generic_mapping()` is static.
-        let sd = match unsafe {
-            crate::se::assign_created_sd(sd_ptr, false, object::THREAD_TYPE.generic_mapping(), mode)
-        } {
+    let attrs = oa.as_ref().map_or(0, |a| a.attributes);
+    if let Some(ref a) = oa
+        && !a.security_descriptor.is_null()
+    {
+        let sd = match crate::se::assign_created_sd_from_caller(
+            a.security_descriptor_buf(mode),
+            false,
+            object::THREAD_TYPE.generic_mapping_ref(),
+        ) {
             Ok(sd) => sd,
             Err(st) => {
                 // SAFETY: `th_ref` is a live suspended thread.
@@ -1650,9 +1518,7 @@ pub unsafe extern "C" fn NtCreateThreadEx(
             return st;
         }
     };
-    // SAFETY: per the contract.
-    let wr = unsafe { capture::write(thread_handle, nk_ntabi::ob::Handle::from_u64(h), mode) };
-    if let Err(st) = wr {
+    if let Err(st) = thread_handle.write(nk_ntabi::ob::Handle::from_u64(h)) {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         // SAFETY: `th_ref` is a live suspended thread.
         unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
@@ -1666,14 +1532,11 @@ pub unsafe extern "C" fn NtCreateThreadEx(
 }
 
 /// `NtResumeThread`: resume a suspended thread and optionally return its previous suspend count.
-///
-/// # Safety
-/// `previous_suspend_count` is null or satisfies `PreviousMode`.
-pub unsafe extern "C" fn NtResumeThread(
+pub fn resume_thread(
     thread_handle: nk_ntabi::ob::Handle,
-    previous_suspend_count: *mut u32,
+    previous_suspend_count: capture::CallerOut<u32>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = previous_suspend_count.mode();
     let (target, _) = match handle::reference_typed::<thread::Thread>(
         thread_handle,
         THREAD_SUSPEND_RESUME,
@@ -1684,22 +1547,22 @@ pub unsafe extern "C" fn NtResumeThread(
     };
     // SAFETY: `target` holds a live `ETHREAD`.
     let prev = unsafe { thread::resume_thread(target.as_ptr()) };
-    if !previous_suspend_count.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { capture::write(previous_suspend_count, prev, mode) } {
-            return st;
-        }
+    if let Err(st) = previous_suspend_count.write_opt(prev) {
+        return st;
     }
     STATUS_SUCCESS
 }
 
 /// `NtSuspendThread`: stub returning `STATUS_NOT_IMPLEMENTED` for active threads.
-///
-/// # Safety
-/// `previous_suspend_count` is null or satisfies `PreviousMode`.
-pub unsafe extern "C" fn NtSuspendThread(
+pub extern "C" fn NtSuspendThread(
     _thread_handle: nk_ntabi::ob::Handle,
     _previous_suspend_count: *mut u32,
 ) -> NTSTATUS {
     STATUS_NOT_IMPLEMENTED
 }
+
+#[allow(unused_imports)]
+pub use crate::svc::nt::{
+    NtCreateThreadEx, NtGetNextProcess, NtGetNextThread, NtQueryInformationProcess,
+    NtQueryInformationThread, NtResumeThread, NtSetInformationProcess,
+};

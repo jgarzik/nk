@@ -600,19 +600,16 @@ pub unsafe fn set_thread_impersonation_token(
 /// `OpenAsSelf` chooses whose security the access check of the open is
 /// made with. An open by kernel mode is not checked, so it changes
 /// nothing here.
-///
-/// # Safety
-/// `token_handle` is writable for a handle.
-pub unsafe extern "C" fn NtOpenThreadTokenEx(
+pub fn open_thread_token_ex(
     thread_handle: nk_ntabi::ob::Handle,
     desired_access: u32,
     open_as_self: u8,
     handle_attributes: u32,
-    token_handle: *mut nk_ntabi::ob::Handle,
+    token_handle: crate::svc::capture::CallerOut<nk_ntabi::ob::Handle>,
 ) -> NTSTATUS {
     const THREAD_QUERY_INFORMATION: u32 = 0x0040;
     const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
-    let mode = crate::svc::capture::mode();
+    let mode = token_handle.mode();
     let hmode = crate::svc::capture::handle_mode(mode);
     let me = thread::current();
     // When `open_as_self != 0`, Windows suspends the calling thread's
@@ -662,9 +659,6 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
         // SAFETY: `thread` is referenced by `found`.
         unsafe { reference(thread.as_ptr()) }
     };
-    // SAFETY: per the contract; `target_imp` owns a live reference to `worn.token`
-    // which we immediately adopt into `ObRef<TokenBody>`.
-    let out_handle = unsafe { crate::svc::capture::CallerOut::new(token_handle, mode) };
     let status = match target_imp {
         None => STATUS_NO_TOKEN,
         Some(worn) => {
@@ -689,7 +683,7 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
                             &copy,
                             desired_access,
                             handle_attributes,
-                            out_handle,
+                            token_handle,
                         );
                         if status == STATUS_SUCCESS
                             && worn.copy_on_open
@@ -712,7 +706,7 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
                     }
                 }
             } else {
-                zwtoken::open(&worn_ref, desired_access, handle_attributes, out_handle)
+                zwtoken::open(&worn_ref, desired_access, handle_attributes, token_handle)
             }
         }
     };
@@ -720,48 +714,23 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
     status
 }
 
-/// Safe internal wrapper around [`NtOpenThreadTokenEx`] for typed-caller
-/// service implementations (`zwtoken::open_thread_token`).
-pub(super) fn open_thread_token_ex(
-    thread_handle: nk_ntabi::ob::Handle,
-    desired_access: u32,
-    open_as_self: u8,
-    handle_attributes: u32,
-    token_handle: crate::svc::capture::CallerOut<nk_ntabi::ob::Handle>,
-) -> NTSTATUS {
-    // SAFETY: `CallerOut` guarantees `token_handle.as_raw()` satisfies `PreviousMode`.
-    unsafe {
-        NtOpenThreadTokenEx(
-            thread_handle,
-            desired_access,
-            open_as_self,
-            handle_attributes,
-            token_handle.as_raw(),
-        )
-    }
-}
-
 /// [`NtImpersonateThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/):
 /// make `server_thread_handle` impersonate `client_thread_handle`'s security
 /// context (effective impersonation token or owning process primary token)
 /// at the level requested in `security_qos`.
-///
-/// # Safety
-/// `security_qos` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtImpersonateThread(
+pub fn impersonate_thread(
     server_thread_handle: nk_ntabi::ob::Handle,
     client_thread_handle: nk_ntabi::ob::Handle,
-    security_qos: *const SECURITY_QUALITY_OF_SERVICE,
+    security_qos: crate::svc::capture::CallerIn<SECURITY_QUALITY_OF_SERVICE>,
 ) -> NTSTATUS {
     const THREAD_IMPERSONATE: u32 = 0x0100;
     const THREAD_DIRECT_IMPERSONATION: u32 = 0x0200;
-    let mode = crate::svc::capture::mode();
+    let mode = security_qos.mode();
     let hmode = crate::svc::capture::handle_mode(mode);
     if security_qos.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let qos = match unsafe { crate::svc::capture::read(security_qos, mode) } {
+    let qos = match security_qos.read() {
         Ok(q) => q,
         Err(st) => return st,
     };
@@ -813,4 +782,6 @@ pub unsafe extern "C" fn NtImpersonateThread(
     STATUS_SUCCESS
 }
 
+#[allow(unused_imports)]
+pub use crate::svc::nt::{NtImpersonateThread, NtOpenThreadTokenEx};
 pub use crate::svc::zw::{ZwImpersonateAnonymousToken, ZwOpenThreadTokenEx};

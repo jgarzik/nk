@@ -1308,10 +1308,10 @@ register_services! {
         context_record: *const crate::arch::seh::Context,
         continue_argument: *const c_void,
     );
-    unsafe Partial, NtCreateThreadEx => crate::ps::info::NtCreateThreadEx, ZwCreateThreadEx(
-        thread_handle: *mut nk_ntabi::ob::Handle,
+    typed Partial, NtCreateThreadEx => crate::ps::info::create_thread_ex, ZwCreateThreadEx(
+        thread_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         process_handle: nk_ntabi::ob::Handle,
         start_routine: *mut c_void,
         argument: *mut c_void,
@@ -1319,7 +1319,7 @@ register_services! {
         zero_bits: usize,
         stack_size: usize,
         maximum_stack_size: usize,
-        attribute_list: *mut c_void,
+        attribute_list: *mut c_void => CallerInBuf,
     );
     unsafe Implemented, NtDelayExecution => crate::ke::wait::NtDelayExecution, ZwDelayExecution(
         alertable: u8,
@@ -1338,31 +1338,31 @@ register_services! {
     safe Partial, NtShutdownSystem => crate::ex::misc::NtShutdownSystem, ZwShutdownSystem(
         action: u32,
     );
-    unsafe Implemented, NtOpenProcess => crate::ps::NtOpenProcess, ZwOpenProcess(
-        process_handle: *mut nk_ntabi::ob::Handle,
+    typed Implemented, NtOpenProcess => crate::ps::open_process, ZwOpenProcess(
+        process_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        client_id: *const nk_ntabi::user::CLIENT_ID,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        client_id: *const nk_ntabi::user::CLIENT_ID => CallerIn<nk_ntabi::user::CLIENT_ID>,
     );
-    unsafe Implemented, NtOpenThread => crate::ps::NtOpenThread, ZwOpenThread(
-        thread_handle: *mut nk_ntabi::ob::Handle,
+    typed Implemented, NtOpenThread => crate::ps::open_thread, ZwOpenThread(
+        thread_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        client_id: *const nk_ntabi::user::CLIENT_ID,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        client_id: *const nk_ntabi::user::CLIENT_ID => CallerIn<nk_ntabi::user::CLIENT_ID>,
     );
-    unsafe Partial, NtQueryInformationProcess => crate::ps::info::NtQueryInformationProcess, ZwQueryInformationProcess(
+    typed Partial, NtQueryInformationProcess => crate::ps::info::query_information_process, ZwQueryInformationProcess(
         process_handle: nk_ntabi::ob::Handle,
         class: u32,
-        information: *mut u8,
+        information: *mut u8 => CallerInOutBuf,
         length: u32,
-        return_length: *mut u32,
+        return_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Partial, NtQueryInformationThread => crate::ps::info::NtQueryInformationThread, ZwQueryInformationThread(
+    typed Partial, NtQueryInformationThread => crate::ps::info::query_information_thread, ZwQueryInformationThread(
         thread_handle: nk_ntabi::ob::Handle,
         class: u32,
-        information: *mut u8,
+        information: *mut u8 => CallerOutBuf,
         length: u32,
-        return_length: *mut u32,
+        return_length: *mut u32 => CallerOut<u32>,
     );
     safe Implemented, NtQueueApcThread => crate::ke::apc::NtQueueApcThread, ZwQueueApcThread(
         thread_handle: nk_ntabi::ob::Handle,
@@ -1389,23 +1389,23 @@ register_services! {
         output_length: u32,
         status: NTSTATUS,
     );
-    unsafe Implemented, NtResumeThread => crate::ps::info::NtResumeThread, ZwResumeThread(
+    typed Implemented, NtResumeThread => crate::ps::info::resume_thread, ZwResumeThread(
         thread_handle: nk_ntabi::ob::Handle,
-        previous_suspend_count: *mut u32,
+        previous_suspend_count: *mut u32 => CallerOut<u32>,
     );
-    unsafe Partial, NtSetInformationProcess => crate::ps::info::NtSetInformationProcess, ZwSetInformationProcess(
+    typed Partial, NtSetInformationProcess => crate::ps::info::set_information_process, ZwSetInformationProcess(
         process_handle: nk_ntabi::ob::Handle,
         class: u32,
-        information: *const c_void,
+        information: *const c_void => CallerInBuf,
         length: u32,
     );
-    unsafe Partial, NtSetInformationThread => crate::ps::NtSetInformationThread, ZwSetInformationThread(
+    typed Partial, NtSetInformationThread => crate::ps::set_information_thread, ZwSetInformationThread(
         thread_handle: nk_ntabi::ob::Handle,
         class: u32,
-        information: *const c_void,
+        information: *const c_void => CallerInBuf,
         length: u32,
     );
-    unsafe Partial, NtSuspendThread => crate::ps::info::NtSuspendThread, ZwSuspendThread(
+    safe Partial, NtSuspendThread => crate::ps::info::NtSuspendThread, ZwSuspendThread(
         thread_handle: nk_ntabi::ob::Handle,
         previous_suspend_count: *mut u32,
     );
@@ -1744,18 +1744,18 @@ register_services! {
     );
 
     // User process creation and session-manager support syscalls
-    unsafe Implemented, NtCreateUserProcess => crate::ps::create::NtCreateUserProcess, ZwCreateUserProcess(
-        process_handle: *mut nk_ntabi::ob::Handle,
-        thread_handle: *mut nk_ntabi::ob::Handle,
+    typed Implemented, NtCreateUserProcess => crate::ps::create::create_user_process, ZwCreateUserProcess(
+        process_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
+        thread_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
         process_desired_access: u32,
         thread_desired_access: u32,
-        process_object_attributes: *const OBJECT_ATTRIBUTES,
-        thread_object_attributes: *const OBJECT_ATTRIBUTES,
+        process_object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        thread_object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         process_flags: u32,
         thread_flags: u32,
-        process_parameters: *const c_void,
-        create_info: *mut crate::ps::create::PsCreateInfo,
-        attribute_list: *const c_void,
+        process_parameters: *const c_void => CallerInBuf,
+        create_info: *mut crate::ps::create::PsCreateInfo => CallerOut<crate::ps::create::PsCreateInfo>,
+        attribute_list: *const c_void => CallerInBuf,
     );
     typed Implemented, NtQueryEvent => crate::ob::event::query_event, ZwQueryEvent(
         event_handle: Handle,
@@ -1921,20 +1921,20 @@ register_services! {
         payload: *const c_void => CallerInBuf,
         payload_size: u32,
     );
-    unsafe Implemented, NtGetNextProcess => crate::ps::info::NtGetNextProcess, ZwGetNextProcess(
+    typed Implemented, NtGetNextProcess => crate::ps::info::get_next_process, ZwGetNextProcess(
         process_handle: nk_ntabi::ob::Handle,
         desired_access: u32,
         handle_attributes: u32,
         flags: u32,
-        new_process_handle: *mut nk_ntabi::ob::Handle,
+        new_process_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
     );
-    unsafe Implemented, NtGetNextThread => crate::ps::info::NtGetNextThread, ZwGetNextThread(
+    typed Implemented, NtGetNextThread => crate::ps::info::get_next_thread, ZwGetNextThread(
         process_handle: nk_ntabi::ob::Handle,
         thread_handle: nk_ntabi::ob::Handle,
         desired_access: u32,
         handle_attributes: u32,
         flags: u32,
-        new_thread_handle: *mut nk_ntabi::ob::Handle,
+        new_thread_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
     );
     safe Implemented, NtQueryDebugFilterState => crate::kd::NtQueryDebugFilterState, ZwQueryDebugFilterState(
         component_id: u32,
@@ -1999,12 +1999,12 @@ register_services! {
         open_as_self: u8,
         token_handle: *mut Handle => CallerOut<Handle>,
     );
-    unsafe Implemented, NtOpenThreadTokenEx => crate::se::impersonate::NtOpenThreadTokenEx, ZwOpenThreadTokenEx(
+    typed Implemented, NtOpenThreadTokenEx => crate::se::impersonate::open_thread_token_ex, ZwOpenThreadTokenEx(
         thread_handle: Handle,
         desired_access: u32,
         open_as_self: u8,
         handle_attributes: u32,
-        token_handle: *mut Handle,
+        token_handle: *mut Handle => CallerOut<Handle>,
     );
     typed Partial, NtAdjustPrivilegesToken => crate::se::zwtoken::adjust_privileges_token, ZwAdjustPrivilegesToken(
         token_handle: Handle,
@@ -2021,83 +2021,83 @@ register_services! {
         length: u32,
         return_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtQuerySecurityObject => crate::se::NtQuerySecurityObject, ZwQuerySecurityObject(
+    typed Implemented, NtQuerySecurityObject => crate::se::query_security_object, ZwQuerySecurityObject(
         handle: Handle,
         security_information: u32,
-        security_descriptor: *mut u8,
+        security_descriptor: *mut u8 => CallerOutBuf,
         length: u32,
-        length_needed: *mut u32,
+        length_needed: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtSetSecurityObject => crate::se::NtSetSecurityObject, ZwSetSecurityObject(
+    typed Implemented, NtSetSecurityObject => crate::se::set_security_object, ZwSetSecurityObject(
         handle: Handle,
         information: u32,
-        descriptor: *const c_void,
+        descriptor: *const c_void => CallerInBuf,
     );
-    unsafe Implemented, NtAccessCheck => crate::se::access::NtAccessCheck, ZwAccessCheck(
-        security_descriptor: *const c_void,
+    typed Implemented, NtAccessCheck => crate::se::access::nt_access_check, ZwAccessCheck(
+        security_descriptor: *const c_void => CallerInBuf,
         client_token: Handle,
         desired_access: u32,
-        generic_mapping: *const GENERIC_MAPPING,
-        privilege_set: *mut PRIVILEGE_SET,
-        privilege_set_length: *mut u32,
-        granted_access: *mut u32,
-        access_status: *mut NTSTATUS,
+        generic_mapping: *const GENERIC_MAPPING => CallerIn<GENERIC_MAPPING>,
+        privilege_set: *mut PRIVILEGE_SET => CallerOut<PRIVILEGE_SET>,
+        privilege_set_length: *mut u32 => CallerInOut<u32>,
+        granted_access: *mut u32 => CallerOut<u32>,
+        access_status: *mut NTSTATUS => CallerOut<NTSTATUS>,
     );
-    unsafe Partial, NtAccessCheckByType => crate::se::access::NtAccessCheckByType, ZwAccessCheckByType(
-        security_descriptor: *const c_void,
-        principal_self_sid: *const c_void,
+    typed Partial, NtAccessCheckByType => crate::se::access::nt_access_check_by_type, ZwAccessCheckByType(
+        security_descriptor: *const c_void => CallerInBuf,
+        principal_self_sid: *const c_void => CallerInBuf,
         client_token: Handle,
         desired_access: u32,
-        object_type_list: *const c_void,
+        object_type_list: *const c_void => CallerInBuf,
         object_type_list_length: u32,
-        generic_mapping: *const GENERIC_MAPPING,
-        privilege_set: *mut PRIVILEGE_SET,
-        privilege_set_length: *mut u32,
-        granted_access: *mut u32,
-        access_status: *mut NTSTATUS,
+        generic_mapping: *const GENERIC_MAPPING => CallerIn<GENERIC_MAPPING>,
+        privilege_set: *mut PRIVILEGE_SET => CallerOut<PRIVILEGE_SET>,
+        privilege_set_length: *mut u32 => CallerInOut<u32>,
+        granted_access: *mut u32 => CallerOut<u32>,
+        access_status: *mut NTSTATUS => CallerOut<NTSTATUS>,
     );
-    unsafe Partial, NtAccessCheckAndAuditAlarm => crate::se::access::NtAccessCheckAndAuditAlarm, ZwAccessCheckAndAuditAlarm(
-        subsystem_name: *const UNICODE_STRING,
+    typed Partial, NtAccessCheckAndAuditAlarm => crate::se::access::nt_access_check_and_audit_alarm, ZwAccessCheckAndAuditAlarm(
+        subsystem_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
         handle_id: *mut c_void,
-        object_type_name: *const UNICODE_STRING,
-        object_name: *const UNICODE_STRING,
-        security_descriptor: *const c_void,
+        object_type_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        object_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        security_descriptor: *const c_void => CallerInBuf,
         desired_access: u32,
-        generic_mapping: *const GENERIC_MAPPING,
+        generic_mapping: *const GENERIC_MAPPING => CallerIn<GENERIC_MAPPING>,
         object_creation: u8,
-        granted_access: *mut u32,
-        access_status: *mut NTSTATUS,
-        generate_on_close: *mut u8,
+        granted_access: *mut u32 => CallerOut<u32>,
+        access_status: *mut NTSTATUS => CallerOut<NTSTATUS>,
+        generate_on_close: *mut u8 => CallerOut<u8>,
     );
-    unsafe Partial, NtAccessCheckByTypeAndAuditAlarm => crate::se::access::NtAccessCheckByTypeAndAuditAlarm, ZwAccessCheckByTypeAndAuditAlarm(
-        subsystem_name: *const UNICODE_STRING,
+    typed Partial, NtAccessCheckByTypeAndAuditAlarm => crate::se::access::nt_access_check_by_type_and_audit_alarm, ZwAccessCheckByTypeAndAuditAlarm(
+        subsystem_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
         handle_id: *mut c_void,
-        object_type_name: *const UNICODE_STRING,
-        object_name: *const UNICODE_STRING,
-        security_descriptor: *const c_void,
-        principal_self_sid: *const c_void,
+        object_type_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        object_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        security_descriptor: *const c_void => CallerInBuf,
+        principal_self_sid: *const c_void => CallerInBuf,
         desired_access: u32,
         audit_type: u32,
         flags: u32,
-        object_type_list: *const c_void,
+        object_type_list: *const c_void => CallerInBuf,
         object_type_list_length: u32,
-        generic_mapping: *const GENERIC_MAPPING,
+        generic_mapping: *const GENERIC_MAPPING => CallerIn<GENERIC_MAPPING>,
         object_creation: u8,
-        granted_access: *mut u32,
-        access_status: *mut NTSTATUS,
-        generate_on_close: *mut u8,
+        granted_access: *mut u32 => CallerOut<u32>,
+        access_status: *mut NTSTATUS => CallerOut<NTSTATUS>,
+        generate_on_close: *mut u8 => CallerOut<u8>,
     );
-    unsafe Partial, NtCloseObjectAuditAlarm => crate::se::audit::NtCloseObjectAuditAlarm, ZwCloseObjectAuditAlarm(
+    safe Partial, NtCloseObjectAuditAlarm => crate::se::audit::NtCloseObjectAuditAlarm, ZwCloseObjectAuditAlarm(
         subsystem_name: *const UNICODE_STRING,
         handle_id: *mut c_void,
         generate_on_close: u8,
     );
-    unsafe Partial, NtDeleteObjectAuditAlarm => crate::se::audit::NtDeleteObjectAuditAlarm, ZwDeleteObjectAuditAlarm(
+    safe Partial, NtDeleteObjectAuditAlarm => crate::se::audit::NtDeleteObjectAuditAlarm, ZwDeleteObjectAuditAlarm(
         subsystem_name: *const UNICODE_STRING,
         handle_id: *mut c_void,
         generate_on_close: u8,
     );
-    unsafe Partial, NtPrivilegeObjectAuditAlarm => crate::se::audit::NtPrivilegeObjectAuditAlarm, ZwPrivilegeObjectAuditAlarm(
+    safe Partial, NtPrivilegeObjectAuditAlarm => crate::se::audit::NtPrivilegeObjectAuditAlarm, ZwPrivilegeObjectAuditAlarm(
         subsystem_name: *const UNICODE_STRING,
         handle_id: *mut c_void,
         client_token: nk_ntabi::ob::Handle,
@@ -2105,7 +2105,7 @@ register_services! {
         privileges: *const PRIVILEGE_SET,
         access_granted: u8,
     );
-    unsafe Partial, NtPrivilegedServiceAuditAlarm => crate::se::audit::NtPrivilegedServiceAuditAlarm, ZwPrivilegedServiceAuditAlarm(
+    safe Partial, NtPrivilegedServiceAuditAlarm => crate::se::audit::NtPrivilegedServiceAuditAlarm, ZwPrivilegedServiceAuditAlarm(
         subsystem_name: *const UNICODE_STRING,
         service_name: *const UNICODE_STRING,
         client_token: nk_ntabi::ob::Handle,
@@ -2117,10 +2117,10 @@ register_services! {
         second_token_handle: Handle,
         equal: *mut u8 => CallerOut<u8>,
     );
-    unsafe Implemented, NtImpersonateThread => crate::se::impersonate::NtImpersonateThread, ZwImpersonateThread(
+    typed Implemented, NtImpersonateThread => crate::se::impersonate::impersonate_thread, ZwImpersonateThread(
         server_thread_handle: Handle,
         client_thread_handle: Handle,
-        security_qos: *const SECURITY_QUALITY_OF_SERVICE,
+        security_qos: *const SECURITY_QUALITY_OF_SERVICE => CallerIn<SECURITY_QUALITY_OF_SERVICE>,
     );
     safe Implemented, NtFlushProcessWriteBuffers => crate::ke::NtFlushProcessWriteBuffers, ZwFlushProcessWriteBuffers();
     unsafe Implemented, NtQueryTimerResolution => crate::ke::time::NtQueryTimerResolution, ZwQueryTimerResolution(

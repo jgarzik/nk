@@ -1533,21 +1533,18 @@ impl Copies {
 }
 
 /// [`NtQuerySecurityObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwquerysecurityobject).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQuerySecurityObject(
+pub fn query_security_object(
     handle: nk_ntabi::ob::Handle,
     security_information: u32,
-    security_descriptor: *mut u8,
+    security_descriptor: crate::svc::capture::CallerOutBuf,
     length: u32,
-    length_needed: *mut u32,
+    length_needed: crate::svc::capture::CallerOut<u32>,
 ) -> NTSTATUS {
     use crate::ob::{handle as ob_handle, object as ob_object, security as ob_sec};
     const READ_CONTROL: u32 = 0x0002_0000;
     const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
     const SACL_SECURITY_INFORMATION: u32 = 0x0000_0008;
-    let mode = crate::svc::capture::mode();
+    let mode = security_descriptor.mode();
     let mut req_access = 0u32;
     if (security_information & !SACL_SECURITY_INFORMATION) != 0 {
         req_access |= READ_CONTROL;
@@ -1613,23 +1610,16 @@ pub unsafe extern "C" fn NtQuerySecurityObject(
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     let needed = filtered.len() as u32;
-    if !length_needed.is_null() {
-        // SAFETY: per the contract.
-        let wr = unsafe { crate::svc::capture::write(length_needed, needed, mode) };
-        if let Err(st) = wr {
-            return st;
-        }
+    if let Err(st) = length_needed.write_opt(needed) {
+        return st;
     }
     if length < needed {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    if !filtered.is_empty() {
-        // SAFETY: per the contract; `copy_to_caller` probes user pointers.
-        let cp =
-            unsafe { crate::svc::capture::copy_to_caller(security_descriptor, &filtered, mode) };
-        if let Err(st) = cp {
-            return st;
-        }
+    if !filtered.is_empty()
+        && let Err(st) = security_descriptor.copy_from_slice(&filtered)
+    {
+        return st;
     }
     STATUS_SUCCESS
 }
@@ -1812,13 +1802,10 @@ pub(crate) unsafe fn capture_sd(descriptor: *const c_void, mode: i8) -> Result<C
 /// replace the parts of the object's security descriptor that `information`
 /// names with those of `descriptor`, checking the handle's granted access and
 /// capturing `descriptor` according to `PreviousMode`.
-///
-/// # Safety
-/// `descriptor` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtSetSecurityObject(
+pub fn set_security_object(
     handle: nk_ntabi::ob::Handle,
     information: u32,
-    descriptor: *const c_void,
+    descriptor: crate::svc::capture::CallerInBuf,
 ) -> NTSTATUS {
     use crate::ob::handle;
     use crate::svc::capture;
@@ -1831,7 +1818,7 @@ pub unsafe extern "C" fn NtSetSecurityObject(
     const WRITE_OWNER: u32 = 0x0008_0000;
     const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
 
-    let mode = capture::mode();
+    let mode = descriptor.mode();
     let mut req_access = 0u32;
     if (information
         & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION))
@@ -1845,8 +1832,7 @@ pub unsafe extern "C" fn NtSetSecurityObject(
     if (information & SACL_SECURITY_INFORMATION) != 0 {
         req_access |= ACCESS_SYSTEM_SECURITY;
     }
-    // SAFETY: per the contract; `capture_sd` probes user pointers when `UserMode`.
-    let captured = match unsafe { capture_sd(descriptor, mode) } {
+    let captured = match descriptor.capture_sd() {
         Ok(c) => c,
         Err(status) => return status,
     };
@@ -2354,6 +2340,8 @@ pub unsafe extern "C" fn SeQuerySecurityAttributesTokenAccessInformation(
     STATUS_NOT_FOUND
 }
 
+#[allow(unused_imports)]
+pub use crate::svc::nt::{NtQuerySecurityObject, NtSetSecurityObject};
 pub use crate::svc::zw::ZwSetSecurityObject;
 
 /// `SeAssignSecurityEx`: extended security assignment; delegates to `SeAssignSecurity`.

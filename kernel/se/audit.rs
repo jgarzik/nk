@@ -435,10 +435,7 @@ pub(super) fn check_audit_privilege() -> NTSTATUS {
 /// `NtCloseObjectAuditAlarm`: emit a close-object audit alarm if auditing is
 /// active. Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while
 /// auditing is off.
-///
-/// # Safety
-/// `subsystem_name` satisfies `PreviousMode` when non-null.
-pub unsafe extern "C" fn NtCloseObjectAuditAlarm(
+pub extern "C" fn NtCloseObjectAuditAlarm(
     _subsystem_name: *const UNICODE_STRING,
     _handle_id: *mut c_void,
     _generate_on_close: u8,
@@ -449,10 +446,7 @@ pub unsafe extern "C" fn NtCloseObjectAuditAlarm(
 /// `NtDeleteObjectAuditAlarm`: emit a delete-object audit alarm if auditing is
 /// active. Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while
 /// auditing is off.
-///
-/// # Safety
-/// `subsystem_name` satisfies `PreviousMode` when non-null.
-pub unsafe extern "C" fn NtDeleteObjectAuditAlarm(
+pub extern "C" fn NtDeleteObjectAuditAlarm(
     _subsystem_name: *const UNICODE_STRING,
     _handle_id: *mut c_void,
     _generate_on_close: u8,
@@ -462,10 +456,7 @@ pub unsafe extern "C" fn NtDeleteObjectAuditAlarm(
 
 /// `NtPrivilegeObjectAuditAlarm`: emit a privilege-use-on-object audit alarm.
 /// Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while auditing is off.
-///
-/// # Safety
-/// Pointer parameters satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtPrivilegeObjectAuditAlarm(
+pub extern "C" fn NtPrivilegeObjectAuditAlarm(
     _subsystem_name: *const UNICODE_STRING,
     _handle_id: *mut c_void,
     _client_token: nk_ntabi::ob::Handle,
@@ -478,10 +469,7 @@ pub unsafe extern "C" fn NtPrivilegeObjectAuditAlarm(
 
 /// `NtPrivilegedServiceAuditAlarm`: emit a privileged-service audit alarm.
 /// Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while auditing is off.
-///
-/// # Safety
-/// Pointer parameters satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtPrivilegedServiceAuditAlarm(
+pub extern "C" fn NtPrivilegedServiceAuditAlarm(
     _subsystem_name: *const UNICODE_STRING,
     _service_name: *const UNICODE_STRING,
     _client_token: nk_ntabi::ob::Handle,
