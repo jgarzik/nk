@@ -143,7 +143,7 @@ fn alloc_in_attached(size: usize, protect: u32) -> Result<u64, NTSTATUS> {
     // SAFETY: kernel-mode `ZwAllocateVirtualMemory` targeting current attached process.
     let st = unsafe {
         crate::svc::zw::ZwAllocateVirtualMemory(
-            (-1isize) as *mut c_void,
+            nk_ntabi::ob::Handle::CURRENT_PROCESS,
             &raw mut base,
             0,
             &raw mut region,
@@ -780,7 +780,7 @@ pub unsafe fn create_thread(
             let mut stack_base_ptr: *mut c_void = core::ptr::null_mut();
             let mut res_sz = reserve as usize;
             let st = crate::svc::zw::ZwAllocateVirtualMemory(
-                (-1isize) as *mut c_void,
+                nk_ntabi::ob::Handle::CURRENT_PROCESS,
                 &raw mut stack_base_ptr,
                 0,
                 &raw mut res_sz,
@@ -801,7 +801,7 @@ pub unsafe fn create_thread(
                 core::ptr::with_exposed_provenance_mut::<c_void>(commit_lo as usize);
             let mut commit_sz = commit as usize;
             let st = crate::svc::zw::ZwAllocateVirtualMemory(
-                (-1isize) as *mut c_void,
+                nk_ntabi::ob::Handle::CURRENT_PROCESS,
                 &raw mut commit_ptr,
                 0,
                 &raw mut commit_sz,
@@ -816,7 +816,7 @@ pub unsafe fn create_thread(
             let mut guard_ptr = core::ptr::with_exposed_provenance_mut::<c_void>(guard_va as usize);
             let mut guard_sz = PAGE_SIZE;
             let st = crate::svc::zw::ZwAllocateVirtualMemory(
-                (-1isize) as *mut c_void,
+                nk_ntabi::ob::Handle::CURRENT_PROCESS,
                 &raw mut guard_ptr,
                 0,
                 &raw mut guard_sz,
@@ -913,7 +913,7 @@ pub unsafe fn create_thread(
                 let mut base = core::ptr::with_exposed_provenance_mut::<c_void>(va as usize);
                 let mut sz = 0usize;
                 let _ = crate::svc::zw::ZwFreeVirtualMemory(
-                    (-1isize) as *mut c_void,
+                    nk_ntabi::ob::Handle::CURRENT_PROCESS,
                     &raw mut base,
                     &raw mut sz,
                     nk_mm::protect::MEM_RELEASE,
@@ -923,7 +923,7 @@ pub unsafe fn create_thread(
                 let mut base = core::ptr::with_exposed_provenance_mut::<c_void>(va as usize);
                 let mut sz = 0usize;
                 let _ = crate::svc::zw::ZwFreeVirtualMemory(
-                    (-1isize) as *mut c_void,
+                    nk_ntabi::ob::Handle::CURRENT_PROCESS,
                     &raw mut base,
                     &raw mut sz,
                     nk_mm::protect::MEM_RELEASE,

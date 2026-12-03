@@ -597,7 +597,7 @@ fn device() -> Result<(), &'static str> {
             } else {
                 0
             };
-            ZwClose(ev.as_raw());
+            ZwClose(ev);
             if set_ev != 0 || got_ev != 0 || got_sd != 0 || ev_len < 20 + 64 {
                 return Err("a non-device object did not keep the security descriptor set on it");
             }
@@ -608,7 +608,7 @@ fn device() -> Result<(), &'static str> {
             if blocks() != held {
                 return Err("a device with an open handle was freed when deleted");
             }
-            if ZwClose(handle.as_raw()) != 0 || blocks() != before {
+            if ZwClose(handle) != 0 || blocks() != before {
                 return Err("closing the last handle did not free the device and its descriptor");
             }
             Ok(())

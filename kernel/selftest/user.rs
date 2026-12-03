@@ -1035,7 +1035,7 @@ nk_user_stub_cb_end:
                 // SAFETY: local pointers in kernel mode while attached to `proc`.
                 let st_alloc = unsafe {
                     crate::svc::zw::ZwAllocateVirtualMemory(
-                        (-1isize) as *mut core::ffi::c_void,
+                        nk_ntabi::ob::Handle::CURRENT_PROCESS,
                         &raw mut guard_base,
                         0,
                         &raw mut guard_size,
@@ -1044,7 +1044,7 @@ nk_user_stub_cb_end:
                     )
                 };
                 let st_flush = crate::mm::vm::NtFlushInstructionCache(
-                    (-1isize) as *mut core::ffi::c_void,
+                    nk_ntabi::ob::Handle::CURRENT_PROCESS,
                     core::ptr::with_exposed_provenance(CODE_VA as usize),
                     64,
                 );
@@ -1176,7 +1176,7 @@ nk_user_stub_cb_end:
                 let mut base: *mut c_void = core::ptr::null_mut();
                 let mut size: usize = 4 * mm::PAGE_SIZE;
                 let st = zw::ZwAllocateVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut base,
                     0,
                     &raw mut size,
@@ -1190,7 +1190,7 @@ nk_user_stub_cb_end:
                 let mut mbi = MEMORY_BASIC_INFORMATION::default();
                 let mut ret_len = 0usize;
                 let st = zw::ZwQueryVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     base,
                     MEMORY_BASIC_INFORMATION_CLASS,
                     (&raw mut mbi).cast(),
@@ -1209,7 +1209,7 @@ nk_user_stub_cb_end:
                 let mut cbase = base.wrapping_byte_add(mm::PAGE_SIZE);
                 let mut csize = 2 * mm::PAGE_SIZE;
                 let st = zw::ZwAllocateVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut cbase,
                     0,
                     &raw mut csize,
@@ -1222,7 +1222,7 @@ nk_user_stub_cb_end:
 
                 // Query page 0 -> RESERVE 1 page; page 1 -> COMMIT 2 pages RW.
                 let st = zw::ZwQueryVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     cbase,
                     MEMORY_BASIC_INFORMATION_CLASS,
                     (&raw mut mbi).cast(),
@@ -1268,7 +1268,7 @@ nk_user_stub_cb_end:
                 let mut psize = mm::PAGE_SIZE;
                 let mut old_prot = 0u32;
                 let st = zw::ZwProtectVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut pbase,
                     &raw mut psize,
                     PAGE_WRITECOPY,
@@ -1295,7 +1295,7 @@ nk_user_stub_cb_end:
                 }
                 // Protection must have promoted to PAGE_READWRITE.
                 let st = zw::ZwQueryVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     cbase,
                     MEMORY_BASIC_INFORMATION_CLASS,
                     (&raw mut mbi).cast(),
@@ -1308,7 +1308,7 @@ nk_user_stub_cb_end:
 
                 // 5. PAGE_NOACCESS preserves frame in Transition PTE and rejects read.
                 let st = zw::ZwProtectVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut pbase,
                     &raw mut psize,
                     PAGE_NOACCESS,
@@ -1327,7 +1327,7 @@ nk_user_stub_cb_end:
                     return Err("PAGE_NOACCESS read did not fault");
                 }
                 let st = zw::ZwProtectVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut pbase,
                     &raw mut psize,
                     PAGE_READWRITE,
@@ -1349,7 +1349,7 @@ nk_user_stub_cb_end:
 
                 // 6. One-shot PAGE_GUARD raises STATUS_GUARD_PAGE_VIOLATION once, then clears!
                 let st = zw::ZwProtectVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut pbase,
                     &raw mut psize,
                     PAGE_READWRITE | PAGE_GUARD,
@@ -1405,7 +1405,7 @@ nk_user_stub_cb_end:
                 let mut ebase: *mut c_void = core::ptr::null_mut();
                 let mut esize: usize = mm::PAGE_SIZE;
                 let st = zw::ZwAllocateVirtualMemoryEx(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut ebase,
                     &raw mut esize,
                     MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN,
@@ -1423,7 +1423,7 @@ nk_user_stub_cb_end:
                 let wbuf = 0xFEED_FACE_CAFE_BABEu64;
                 let mut wdone = 0usize;
                 let st = zw::ZwWriteVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     ebase,
                     (&raw const wbuf).cast(),
                     size_of::<u64>(),
@@ -1432,7 +1432,7 @@ nk_user_stub_cb_end:
                 let mut rbuf = 0u64;
                 let mut rdone = 0usize;
                 let st2 = zw::ZwReadVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     ebase,
                     (&raw mut rbuf).cast(),
                     size_of::<u64>(),
@@ -1461,7 +1461,7 @@ nk_user_stub_cb_end:
                 let mut verify_cpy = 0u64;
                 let mut vdone = 0usize;
                 let _ = zw::ZwReadVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     cbase,
                     (&raw mut verify_cpy).cast(),
                     size_of::<u64>(),
@@ -1478,13 +1478,17 @@ nk_user_stub_cb_end:
                 }
                 let mut tmp_b = ebase;
                 let mut tmp_s = 0usize;
-                let free_blocked =
-                    zw::ZwFreeVirtualMemory(cur, &raw mut tmp_b, &raw mut tmp_s, MEM_RELEASE);
+                let free_blocked = zw::ZwFreeVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut tmp_b,
+                    &raw mut tmp_s,
+                    MEM_RELEASE,
+                );
                 let mut prot_b = ebase;
                 let mut prot_s = mm::PAGE_SIZE;
                 let mut old_p = 0u32;
                 let prot_blocked = zw::ZwProtectVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut prot_b,
                     &raw mut prot_s,
                     PAGE_READONLY,
@@ -1501,8 +1505,12 @@ nk_user_stub_cb_end:
                 // idempotent MAP_PROCESS semantics + PAGE_NOACCESS rejection.
                 let mut lb = ebase;
                 let mut ls = mm::PAGE_SIZE;
-                if zw::ZwUnlockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1)
-                    != nk_ntabi::status::STATUS_NOT_LOCKED
+                if zw::ZwUnlockVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut lb,
+                    &raw mut ls,
+                    1,
+                ) != nk_ntabi::status::STATUS_NOT_LOCKED
                 {
                     return Err(
                         "ZwUnlockVirtualMemory on unlocked page did not return STATUS_NOT_LOCKED",
@@ -1513,7 +1521,7 @@ nk_user_stub_cb_end:
                 let mut dz_base: *mut c_void = core::ptr::null_mut();
                 let mut dz_size: usize = mm::PAGE_SIZE;
                 if zw::ZwAllocateVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut dz_base,
                     0,
                     &raw mut dz_size,
@@ -1525,7 +1533,13 @@ nk_user_stub_cb_end:
                 }
                 lb = dz_base;
                 ls = mm::PAGE_SIZE;
-                if zw::ZwLockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1) != STATUS_SUCCESS {
+                if zw::ZwLockVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut lb,
+                    &raw mut ls,
+                    1,
+                ) != STATUS_SUCCESS
+                {
                     return Err("ZwLockVirtualMemory on demand-zero page failed");
                 }
                 // Verify PTE is now hardware-present!
@@ -1546,18 +1560,34 @@ nk_user_stub_cb_end:
                 // clear it, and a second unlock must return STATUS_NOT_LOCKED.
                 lb = dz_base;
                 ls = mm::PAGE_SIZE;
-                if zw::ZwLockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1) != STATUS_SUCCESS {
+                if zw::ZwLockVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut lb,
+                    &raw mut ls,
+                    1,
+                ) != STATUS_SUCCESS
+                {
                     return Err("repeated ZwLockVirtualMemory(MAP_PROCESS) failed");
                 }
                 lb = dz_base;
                 ls = mm::PAGE_SIZE;
-                if zw::ZwUnlockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1) != STATUS_SUCCESS {
+                if zw::ZwUnlockVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut lb,
+                    &raw mut ls,
+                    1,
+                ) != STATUS_SUCCESS
+                {
                     return Err("ZwUnlockVirtualMemory after repeated lock failed");
                 }
                 lb = dz_base;
                 ls = mm::PAGE_SIZE;
-                if zw::ZwUnlockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1)
-                    != nk_ntabi::status::STATUS_NOT_LOCKED
+                if zw::ZwUnlockVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut lb,
+                    &raw mut ls,
+                    1,
+                ) != nk_ntabi::status::STATUS_NOT_LOCKED
                 {
                     return Err("second ZwUnlockVirtualMemory did not return STATUS_NOT_LOCKED");
                 }
@@ -1566,7 +1596,7 @@ nk_user_stub_cb_end:
                 let mut na_size = mm::PAGE_SIZE;
                 let mut old_prot = 0u32;
                 if zw::ZwProtectVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut na_base,
                     &raw mut na_size,
                     0x01, // PAGE_NOACCESS
@@ -1577,21 +1607,29 @@ nk_user_stub_cb_end:
                 }
                 lb = dz_base;
                 ls = mm::PAGE_SIZE;
-                if zw::ZwLockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1)
-                    != nk_ntabi::status::STATUS_ACCESS_VIOLATION
+                if zw::ZwLockVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut lb,
+                    &raw mut ls,
+                    1,
+                ) != nk_ntabi::status::STATUS_ACCESS_VIOLATION
                 {
                     return Err("ZwLockVirtualMemory on PAGE_NOACCESS did not fail with AV");
                 }
                 let mut free_base = dz_base;
                 let mut free_size = 0usize;
-                let _ =
-                    zw::ZwFreeVirtualMemory(cur, &raw mut free_base, &raw mut free_size, 0x8000);
+                let _ = zw::ZwFreeVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut free_base,
+                    &raw mut free_size,
+                    0x8000,
+                );
 
                 // 8e. MEM_WRITE_WATCH + ZwGetWriteWatch + ZwResetWriteWatch.
                 let mut ww_base: *mut c_void = core::ptr::null_mut();
                 let mut ww_size: usize = 2 * mm::PAGE_SIZE;
                 let st_ww = zw::ZwAllocateVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut ww_base,
                     0,
                     &raw mut ww_size,
@@ -1604,7 +1642,7 @@ nk_user_stub_cb_end:
                 let mut ww_written = 0usize;
                 let ww_val = 0x1234_5678u32;
                 let _ = zw::ZwWriteVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     ww_base,
                     (&raw const ww_val).cast(),
                     4,
@@ -1614,7 +1652,7 @@ nk_user_stub_cb_end:
                 let mut count = addrs.len();
                 let mut gran = 0u32;
                 let st_gw1 = zw::ZwGetWriteWatch(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     1, // WRITE_WATCH_FLAG_RESET
                     ww_base,
                     2 * mm::PAGE_SIZE,
@@ -1624,7 +1662,7 @@ nk_user_stub_cb_end:
                 );
                 let mut count2 = addrs.len();
                 let st_gw2 = zw::ZwGetWriteWatch(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     0,
                     ww_base,
                     2 * mm::PAGE_SIZE,
@@ -1646,7 +1684,7 @@ nk_user_stub_cb_end:
                 let mut ww_mbi = core::mem::zeroed::<MEMORY_BASIC_INFORMATION>();
                 let mut ww_ret = 0usize;
                 let st_q0 = zw::ZwQueryVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     ww_base,
                     0,
                     (&raw mut ww_mbi).cast(),
@@ -1663,7 +1701,7 @@ nk_user_stub_cb_end:
                 let mut prot_size = mm::PAGE_SIZE;
                 let mut prot_old = 0u32;
                 let st_pr = zw::ZwProtectVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut prot_base,
                     &raw mut prot_size,
                     PAGE_READWRITE,
@@ -1685,7 +1723,7 @@ nk_user_stub_cb_end:
                 );
                 let mut count3 = addrs.len();
                 let st_gw3 = zw::ZwGetWriteWatch(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     0,
                     ww_base,
                     2 * mm::PAGE_SIZE,
@@ -1693,10 +1731,14 @@ nk_user_stub_cb_end:
                     &raw mut count3,
                     &raw mut gran,
                 );
-                let st_rw = zw::ZwResetWriteWatch(cur, ww_base, 2 * mm::PAGE_SIZE);
+                let st_rw = zw::ZwResetWriteWatch(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    ww_base,
+                    2 * mm::PAGE_SIZE,
+                );
                 let mut count4 = addrs.len();
                 let st_gw4 = zw::ZwGetWriteWatch(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     0,
                     ww_base,
                     2 * mm::PAGE_SIZE,
@@ -1705,8 +1747,12 @@ nk_user_stub_cb_end:
                     &raw mut gran,
                 );
                 let mut ww_fsize = 0usize;
-                let _ =
-                    zw::ZwFreeVirtualMemory(cur, &raw mut ww_base, &raw mut ww_fsize, MEM_RELEASE);
+                let _ = zw::ZwFreeVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut ww_base,
+                    &raw mut ww_fsize,
+                    MEM_RELEASE,
+                );
                 if st_gw1 != STATUS_SUCCESS
                     || count != 1
                     || gran != mm::PAGE_SIZE as u32
@@ -1750,20 +1796,32 @@ nk_user_stub_cb_end:
                 // 9. Decommit page 1 and release both VADs cleanly.
                 let mut dbase = cbase;
                 let mut dsize = mm::PAGE_SIZE;
-                if zw::ZwFreeVirtualMemory(cur, &raw mut dbase, &raw mut dsize, MEM_DECOMMIT)
-                    != STATUS_SUCCESS
+                if zw::ZwFreeVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut dbase,
+                    &raw mut dsize,
+                    MEM_DECOMMIT,
+                ) != STATUS_SUCCESS
                 {
                     return Err("ZwFreeVirtualMemory(MEM_DECOMMIT) failed");
                 }
                 let mut fsize = 0usize;
-                if zw::ZwFreeVirtualMemory(cur, &raw mut base, &raw mut fsize, MEM_RELEASE)
-                    != STATUS_SUCCESS
+                if zw::ZwFreeVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut base,
+                    &raw mut fsize,
+                    MEM_RELEASE,
+                ) != STATUS_SUCCESS
                 {
                     return Err("ZwFreeVirtualMemory(MEM_RELEASE) failed");
                 }
                 fsize = 0;
-                if zw::ZwFreeVirtualMemory(cur, &raw mut ebase, &raw mut fsize, MEM_RELEASE)
-                    != STATUS_SUCCESS
+                if zw::ZwFreeVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut ebase,
+                    &raw mut fsize,
+                    MEM_RELEASE,
+                ) != STATUS_SUCCESS
                 {
                     return Err("ZwFreeVirtualMemory(MEM_RELEASE ex) failed");
                 }
@@ -1902,7 +1960,7 @@ nk_user_stub_cb_end:
                     SecurityQualityOfService: core::ptr::null_mut(),
                 };
                 let max_sz: i64 = (2 * mm::PAGE_SIZE) as i64;
-                let mut sec_h: *mut c_void = core::ptr::null_mut();
+                let mut sec_h = nk_ntabi::ob::Handle::NULL;
                 let st = zw::ZwCreateSection(
                     &raw mut sec_h,
                     SECTION_ALL_ACCESS,
@@ -1910,14 +1968,14 @@ nk_user_stub_cb_end:
                     &raw const max_sz,
                     PAGE_READWRITE,
                     SEC_COMMIT,
-                    core::ptr::null_mut(),
+                    nk_ntabi::ob::Handle::NULL,
                 );
                 if st != STATUS_SUCCESS || sec_h.is_null() {
                     return Err("ZwCreateSection(pagefile) failed");
                 }
 
                 // Open the same named section via ZwOpenSection.
-                let mut sec_h2: *mut c_void = core::ptr::null_mut();
+                let mut sec_h2 = nk_ntabi::ob::Handle::NULL;
                 let st = zw::ZwOpenSection(&raw mut sec_h2, SECTION_ALL_ACCESS, &raw const oa);
                 if st != STATUS_SUCCESS || sec_h2.is_null() {
                     let _ = zw::ZwClose(sec_h);
@@ -1949,7 +2007,7 @@ nk_user_stub_cb_end:
                 let mut sz_c: usize = 0;
                 let st_a = zw::ZwMapViewOfSection(
                     sec_h,
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut va_a,
                     0,
                     0,
@@ -1961,7 +2019,7 @@ nk_user_stub_cb_end:
                 );
                 let st_b = zw::ZwMapViewOfSection(
                     sec_h2,
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut va_b,
                     0,
                     0,
@@ -1973,7 +2031,7 @@ nk_user_stub_cb_end:
                 );
                 let st_c = zw::ZwMapViewOfSection(
                     sec_h,
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut va_c,
                     0,
                     0,
@@ -2026,9 +2084,12 @@ nk_user_stub_cb_end:
                 {
                     return Err("ZwExtendSection failed");
                 }
-                if zw::ZwUnmapViewOfSection(cur, va_a) != STATUS_SUCCESS
-                    || zw::ZwUnmapViewOfSection(cur, va_b) != STATUS_SUCCESS
-                    || zw::ZwUnmapViewOfSection(cur, va_c) != STATUS_SUCCESS
+                if zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), va_a)
+                    != STATUS_SUCCESS
+                    || zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), va_b)
+                        != STATUS_SUCCESS
+                    || zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), va_c)
+                        != STATUS_SUCCESS
                 {
                     return Err("ZwUnmapViewOfSection failed");
                 }
@@ -2201,7 +2262,7 @@ nk_user_stub_cb_end:
                 &raw const max_sz,
                 PAGE_READWRITE,
                 SEC_RESERVE,
-                core::ptr::null_mut(),
+                nk_ntabi::ob::Handle::NULL,
                 core::ptr::null_mut(),
             )
         };
@@ -2214,7 +2275,7 @@ nk_user_stub_cb_end:
                 &raw const max_sz,
                 PAGE_READWRITE,
                 SEC_COMMIT,
-                core::ptr::null_mut(),
+                nk_ntabi::ob::Handle::NULL,
                 core::ptr::null_mut(),
             )
         };
@@ -2822,7 +2883,7 @@ nk_user_stub_cb_end:
             // SAFETY: kernel-mode ZwAllocateVirtualMemory.
             let st_huge = unsafe {
                 zw::ZwAllocateVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut huge_base,
                     0,
                     &raw mut huge_sz,
@@ -2839,7 +2900,7 @@ nk_user_stub_cb_end:
 
             // 64 TiB SEC_COMMIT pagefile section must also fail with STATUS_COMMITMENT_LIMIT.
             let huge_sec_sz: i64 = (64i64) << 40;
-            let mut sec_h: *mut c_void = core::ptr::null_mut();
+            let mut sec_h = nk_ntabi::ob::Handle::NULL;
             // SAFETY: kernel-mode ZwCreateSection.
             let st_sec_huge = unsafe {
                 zw::ZwCreateSection(
@@ -2849,7 +2910,7 @@ nk_user_stub_cb_end:
                     &raw const huge_sec_sz,
                     PAGE_READWRITE,
                     SEC_COMMIT,
-                    core::ptr::null_mut(),
+                    nk_ntabi::ob::Handle::NULL,
                 )
             };
             if st_sec_huge != STATUS_COMMITMENT_LIMIT {
@@ -2866,7 +2927,7 @@ nk_user_stub_cb_end:
             // SAFETY: kernel-mode ZwAllocateVirtualMemory.
             if unsafe {
                 zw::ZwAllocateVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut tb_base,
                     0,
                     &raw mut tb_sz,
@@ -2882,7 +2943,7 @@ nk_user_stub_cb_end:
             // SAFETY: kernel-mode ZwQueryVirtualMemory.
             let st_q2tb = unsafe {
                 zw::ZwQueryVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     tb_base,
                     MEMORY_BASIC_INFORMATION_CLASS,
                     mbi.as_mut_ptr().cast(),
@@ -2894,7 +2955,12 @@ nk_user_stub_cb_end:
                 let mut fsz = 0usize;
                 // SAFETY: releasing `tb_base`.
                 let _ = unsafe {
-                    zw::ZwFreeVirtualMemory(cur, &raw mut tb_base, &raw mut fsz, MEM_RELEASE)
+                    zw::ZwFreeVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        &raw mut tb_base,
+                        &raw mut fsz,
+                        MEM_RELEASE,
+                    )
                 };
                 return Err("ZwQueryVirtualMemory on 2 TiB reservation failed");
             }
@@ -2904,7 +2970,12 @@ nk_user_stub_cb_end:
                 let mut fsz = 0usize;
                 // SAFETY: releasing `tb_base`.
                 let _ = unsafe {
-                    zw::ZwFreeVirtualMemory(cur, &raw mut tb_base, &raw mut fsz, MEM_RELEASE)
+                    zw::ZwFreeVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        &raw mut tb_base,
+                        &raw mut fsz,
+                        MEM_RELEASE,
+                    )
                 };
                 return Err("2 TiB reservation query returned wrong state/size");
             }
@@ -2916,7 +2987,7 @@ nk_user_stub_cb_end:
             // SAFETY: committing 1 page inside 2 TiB VAD.
             if unsafe {
                 zw::ZwAllocateVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut one_va,
                     0,
                     &raw mut one_sz,
@@ -2928,7 +2999,12 @@ nk_user_stub_cb_end:
                 let mut fsz = 0usize;
                 // SAFETY: releasing `tb_base`.
                 let _ = unsafe {
-                    zw::ZwFreeVirtualMemory(cur, &raw mut tb_base, &raw mut fsz, MEM_RELEASE)
+                    zw::ZwFreeVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        &raw mut tb_base,
+                        &raw mut fsz,
+                        MEM_RELEASE,
+                    )
                 };
                 return Err("1-page commit inside 2 TiB VAD failed");
             }
@@ -2938,14 +3014,25 @@ nk_user_stub_cb_end:
                 let mut fsz = 0usize;
                 // SAFETY: releasing `tb_base`.
                 let _ = unsafe {
-                    zw::ZwFreeVirtualMemory(cur, &raw mut tb_base, &raw mut fsz, MEM_RELEASE)
+                    zw::ZwFreeVirtualMemory(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        &raw mut tb_base,
+                        &raw mut fsz,
+                        MEM_RELEASE,
+                    )
                 };
                 return Err("faulting committed page inside 2 TiB VAD failed");
             }
             let mut fsz = 0usize;
             // SAFETY: releasing entire 2 TiB VAD (must also prune intermediate page tables).
-            if unsafe { zw::ZwFreeVirtualMemory(cur, &raw mut tb_base, &raw mut fsz, MEM_RELEASE) }
-                != STATUS_SUCCESS
+            if unsafe {
+                zw::ZwFreeVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut tb_base,
+                    &raw mut fsz,
+                    MEM_RELEASE,
+                )
+            } != STATUS_SUCCESS
             {
                 return Err("releasing 2 TiB VAD failed");
             }
@@ -2961,7 +3048,7 @@ nk_user_stub_cb_end:
             // SAFETY: kernel-mode ZwQueryVirtualMemory.
             let st_q0 = unsafe {
                 zw::ZwQueryVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     kusd_p0,
                     MEMORY_BASIC_INFORMATION_CLASS,
                     m0.as_mut_ptr().cast(),
@@ -2972,7 +3059,7 @@ nk_user_stub_cb_end:
             // SAFETY: kernel-mode ZwQueryVirtualMemory.
             let st_q1 = unsafe {
                 zw::ZwQueryVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     kusd_p1,
                     MEMORY_BASIC_INFORMATION_CLASS,
                     m1.as_mut_ptr().cast(),
@@ -3010,7 +3097,7 @@ nk_user_stub_cb_end:
             // SAFETY: kernel-mode ZwAllocateVirtualMemory.
             if unsafe {
                 zw::ZwAllocateVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut ql_base,
                     0,
                     &raw mut ql_sz,
@@ -3024,11 +3111,23 @@ nk_user_stub_cb_end:
             let mut lb = ql_base;
             let mut ls = ql_sz;
             // SAFETY: kernel-mode ZwLockVirtualMemory(MAP_PROCESS = 1).
-            let st_lock = unsafe { zw::ZwLockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1) };
+            let st_lock = unsafe {
+                zw::ZwLockVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut lb,
+                    &raw mut ls,
+                    1,
+                )
+            };
             let mut fsz = 0usize;
             // SAFETY: releasing `ql_base`.
             let _ = unsafe {
-                zw::ZwFreeVirtualMemory(cur, &raw mut ql_base, &raw mut fsz, MEM_RELEASE)
+                zw::ZwFreeVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    &raw mut ql_base,
+                    &raw mut fsz,
+                    MEM_RELEASE,
+                )
             };
             if st_lock != STATUS_WORKING_SET_QUOTA {
                 return Err(
@@ -3038,7 +3137,7 @@ nk_user_stub_cb_end:
 
             // 2e. M-14: MEM_COMMIT rejected on non-SEC_RESERVE mapped view + section max-prot check.
             let ro_sec_sz: i64 = mm::PAGE_SIZE as i64;
-            let mut ro_sec: *mut c_void = core::ptr::null_mut();
+            let mut ro_sec = nk_ntabi::ob::Handle::NULL;
             // SAFETY: kernel-mode ZwCreateSection(PAGE_READONLY | SEC_COMMIT).
             if unsafe {
                 zw::ZwCreateSection(
@@ -3048,7 +3147,7 @@ nk_user_stub_cb_end:
                     &raw const ro_sec_sz,
                     PAGE_READONLY,
                     SEC_COMMIT,
-                    core::ptr::null_mut(),
+                    nk_ntabi::ob::Handle::NULL,
                 )
             } != STATUS_SUCCESS
             {
@@ -3060,7 +3159,7 @@ nk_user_stub_cb_end:
             let st_map = unsafe {
                 zw::ZwMapViewOfSection(
                     ro_sec,
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut ro_view,
                     0,
                     0,
@@ -3080,7 +3179,7 @@ nk_user_stub_cb_end:
             // SAFETY: MEM_COMMIT on SEC_COMMIT mapped view must fail.
             let st_mc = unsafe {
                 zw::ZwAllocateVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut c_va,
                     0,
                     &raw mut c_sz,
@@ -3094,14 +3193,14 @@ nk_user_stub_cb_end:
             // SAFETY: upgrading RO section view to RW must fail with STATUS_SECTION_PROTECTION.
             let st_prot = unsafe {
                 zw::ZwProtectVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut p_va,
                     &raw mut p_sz,
                     PAGE_READWRITE,
                     &raw mut old_p,
                 )
             };
-            let _ = zw::ZwUnmapViewOfSection(cur, ro_view);
+            let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_view);
             let _ = zw::ZwClose(ro_sec);
             if st_mc != STATUS_CONFLICTING_ADDRESSES {
                 return Err("MEM_COMMIT on SEC_COMMIT mapped view did not fail");
@@ -3125,7 +3224,7 @@ nk_user_stub_cb_end:
                     &raw const df_sz,
                     PAGE_READWRITE,
                     SEC_COMMIT,
-                    core::ptr::null_mut(),
+                    nk_ntabi::ob::Handle::NULL,
                     vol.file,
                 )
             };
@@ -3158,7 +3257,7 @@ nk_user_stub_cb_end:
                 if unsafe { mm::user::copy(df_view.cast(), (&raw const sentinel).cast(), 8) }
                     .is_err()
                 {
-                    let _ = zw::ZwUnmapViewOfSection(cur, df_view);
+                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view);
                     return Err("initial RW write to data-file view failed");
                 }
                 let mut pb = df_view;
@@ -3167,7 +3266,7 @@ nk_user_stub_cb_end:
                 // SAFETY: downgrade page to PAGE_READONLY.
                 if unsafe {
                     zw::ZwProtectVirtualMemory(
-                        cur,
+                        nk_ntabi::ob::Handle::from_raw(cur),
                         &raw mut pb,
                         &raw mut ps,
                         PAGE_READONLY,
@@ -3175,7 +3274,7 @@ nk_user_stub_cb_end:
                     )
                 } != STATUS_SUCCESS
                 {
-                    let _ = zw::ZwUnmapViewOfSection(cur, df_view);
+                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view);
                     return Err("ZwProtectVirtualMemory(RO) on data-file view failed");
                 }
                 // Force working-set trim to demote the resident PTE back to `Prototype`.
@@ -3183,7 +3282,7 @@ nk_user_stub_cb_end:
                 let bad: u64 = 0xDEAD_BEEF_DEAD_BEEF;
                 // SAFETY: `mm::user::copy` fault-protects the write; must AV after trim!
                 if unsafe { mm::user::copy(df_view.cast(), (&raw const bad).cast(), 8) }.is_ok() {
-                    let _ = zw::ZwUnmapViewOfSection(cur, df_view);
+                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view);
                     return Err(
                         "write to RO data-file view SUCCEEDED after trim (M-06 regression)",
                     );
@@ -3193,10 +3292,10 @@ nk_user_stub_cb_end:
                 if unsafe { mm::user::copy((&raw mut got).cast(), df_view.cast(), 8) }.is_err()
                     || got != sentinel
                 {
-                    let _ = zw::ZwUnmapViewOfSection(cur, df_view);
+                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view);
                     return Err("read from RO data-file view after trim mismatched sentinel");
                 }
-                let _ = zw::ZwUnmapViewOfSection(cur, df_view);
+                let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view);
                 Ok(())
             })();
             // SAFETY: owned section reference from `MmCreateSection`.
@@ -3213,7 +3312,7 @@ nk_user_stub_cb_end:
             // SAFETY: kernel-mode ZwAllocateVirtualMemory.
             if unsafe {
                 zw::ZwAllocateVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut priv_base,
                     0,
                     &raw mut priv_sz,
@@ -3308,21 +3407,30 @@ nk_user_stub_cb_end:
                 }
                 .is_err()
                 {
-                    let _ = zw::ZwUnmapViewOfSection(cur, img_base as *mut c_void);
+                    let _ = zw::ZwUnmapViewOfSection(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        img_base as *mut c_void,
+                    );
                     return Err("initial fault of SEC_IMAGE .text failed");
                 }
                 let img_pa = p_space
                     .translate(text_va)
                     .ok_or("SEC_IMAGE .text not mapped after fault")?;
                 if mm::pfn::state(img_pa) != (Location::Active, 1, 1) {
-                    let _ = zw::ZwUnmapViewOfSection(cur, img_base as *mut c_void);
+                    let _ = zw::ZwUnmapViewOfSection(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        img_base as *mut c_void,
+                    );
                     return Err("SEC_IMAGE .text frame is not PFN Active(1, 1)");
                 }
                 let _ = mm::trim::trim_pass(512, true);
                 if p_space.translate(text_va).is_some()
                     || mm::pfn::state(img_pa).0 != Location::Standby
                 {
-                    let _ = zw::ZwUnmapViewOfSection(cur, img_base as *mut c_void);
+                    let _ = zw::ZwUnmapViewOfSection(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        img_base as *mut c_void,
+                    );
                     return Err("trimmed SEC_IMAGE .text frame did not transition to Standby");
                 }
                 let mut text_after = 0u64;
@@ -3339,14 +3447,20 @@ nk_user_stub_cb_end:
                     || p_space.translate(text_va) != Some(img_pa)
                     || mm::pfn::state(img_pa) != (Location::Active, 1, 1)
                 {
-                    let _ = zw::ZwUnmapViewOfSection(cur, img_base as *mut c_void);
+                    let _ = zw::ZwUnmapViewOfSection(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        img_base as *mut c_void,
+                    );
                     return Err("SEC_IMAGE .text soft-fault from Standby failed");
                 }
-                let _ = zw::ZwUnmapViewOfSection(cur, img_base as *mut c_void);
+                let _ = zw::ZwUnmapViewOfSection(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    img_base as *mut c_void,
+                );
                 drop(img_sec);
 
                 // 9b. `Pagefile` section -> fault & write -> trim -> `ModifiedNoWrite` -> soft-fault.
-                let mut pf_sec: *mut c_void = core::ptr::null_mut();
+                let mut pf_sec = nk_ntabi::ob::Handle::NULL;
                 let pf_sz: i64 = (4 * mm::PAGE_SIZE) as i64;
                 // SAFETY: kernel-mode ZwCreateSection for anonymous pagefile section.
                 let st_pf = unsafe {
@@ -3357,7 +3471,7 @@ nk_user_stub_cb_end:
                         &raw const pf_sz,
                         PAGE_READWRITE,
                         SEC_COMMIT,
-                        core::ptr::null_mut(),
+                        nk_ntabi::ob::Handle::NULL,
                     )
                 };
                 if st_pf != STATUS_SUCCESS || pf_sec.is_null() {
@@ -3369,7 +3483,7 @@ nk_user_stub_cb_end:
                 let st_map = unsafe {
                     zw::ZwMapViewOfSection(
                         pf_sec,
-                        cur,
+                        nk_ntabi::ob::Handle::from_raw(cur),
                         &raw mut pf_base,
                         0,
                         0,
@@ -3390,7 +3504,7 @@ nk_user_stub_cb_end:
                 if unsafe { mm::user::copy(pf_va as *mut u8, (&raw const sentinel).cast(), 8) }
                     .is_err()
                 {
-                    let _ = zw::ZwUnmapViewOfSection(cur, pf_base);
+                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base);
                     let _ = zw::ZwClose(pf_sec);
                     return Err("initial write to pagefile section failed");
                 }
@@ -3398,7 +3512,7 @@ nk_user_stub_cb_end:
                     .translate(pf_va)
                     .ok_or("pagefile section page not mapped after write")?;
                 if mm::pfn::state(pf_pa) != (Location::Active, 1, 1) {
-                    let _ = zw::ZwUnmapViewOfSection(cur, pf_base);
+                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base);
                     let _ = zw::ZwClose(pf_sec);
                     return Err("pagefile section frame is not PFN Active(1, 1)");
                 }
@@ -3406,7 +3520,7 @@ nk_user_stub_cb_end:
                 if p_space.translate(pf_va).is_some()
                     || mm::pfn::state(pf_pa).0 != Location::ModifiedNoWrite
                 {
-                    let _ = zw::ZwUnmapViewOfSection(cur, pf_base);
+                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base);
                     let _ = zw::ZwClose(pf_sec);
                     return Err("trimmed pagefile section frame did not enter ModifiedNoWrite");
                 }
@@ -3417,11 +3531,11 @@ nk_user_stub_cb_end:
                     || p_space.translate(pf_va) != Some(pf_pa)
                     || mm::pfn::state(pf_pa) != (Location::Active, 1, 1)
                 {
-                    let _ = zw::ZwUnmapViewOfSection(cur, pf_base);
+                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base);
                     let _ = zw::ZwClose(pf_sec);
                     return Err("pagefile section soft-fault from ModifiedNoWrite failed");
                 }
-                let _ = zw::ZwUnmapViewOfSection(cur, pf_base);
+                let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base);
                 let _ = zw::ZwClose(pf_sec);
                 Ok(())
             })();
@@ -3442,7 +3556,7 @@ nk_user_stub_cb_end:
         // SAFETY: kernel-mode ZwAllocateVirtualMemory against torn-down address space.
         let st_after = unsafe {
             zw::ZwAllocateVirtualMemory(
-                cur,
+                nk_ntabi::ob::Handle::from_raw(cur),
                 &raw mut after_base,
                 0,
                 &raw mut after_sz,
@@ -4676,7 +4790,7 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                 return Err("ZwCreateFile(\\Device\\NkFsLarge) failed");
             }
 
-            let mut sec: *mut c_void = core::ptr::null_mut();
+            let mut sec = nk_ntabi::ob::Handle::NULL;
             let max_sz: i64 = nkfs::LARGE_BYTES as i64;
             // SAFETY: creating a 64 MiB data-file section on `\Device\NkFsLarge`.
             let st_sec = unsafe {
@@ -4687,11 +4801,11 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                     &raw const max_sz,
                     PAGE_READWRITE,
                     SEC_COMMIT,
-                    fh,
+                    nk_ntabi::ob::Handle::from_raw(fh),
                 )
             };
             if st_sec != STATUS_SUCCESS {
-                let _ = zw::ZwClose(fh);
+                let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(fh));
                 return Err("ZwCreateSection(\\Device\\NkFsLarge) failed");
             }
 
@@ -4703,7 +4817,7 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
             let st_map = unsafe {
                 zw::ZwMapViewOfSection(
                     sec,
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut rw_base,
                     0,
                     0,
@@ -4716,7 +4830,7 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
             };
             if st_map != STATUS_SUCCESS || rw_base.is_null() {
                 let _ = zw::ZwClose(sec);
-                let _ = zw::ZwClose(fh);
+                let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(fh));
                 return Err("ZwMapViewOfSection(RW 72 MiB) failed");
             }
 
@@ -4732,9 +4846,9 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                 let ok =
                     unsafe { mm::user::copy(dst, page_buf.as_ptr().cast::<u8>(), mm::PAGE_SIZE) };
                 if ok.is_err() {
-                    let _ = zw::ZwUnmapViewOfSection(cur, rw_base);
+                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base);
                     let _ = zw::ZwClose(sec);
-                    let _ = zw::ZwClose(fh);
+                    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(fh));
                     return Err("writing dirty page in 72 MiB RW view failed");
                 }
             }
@@ -4749,25 +4863,25 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                     mm::user::copy(page_buf.as_mut_ptr().cast::<u8>(), src, mm::PAGE_SIZE)
                 };
                 if ok.is_err() {
-                    let _ = zw::ZwUnmapViewOfSection(cur, rw_base);
+                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base);
                     let _ = zw::ZwClose(sec);
-                    let _ = zw::ZwClose(fh);
+                    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(fh));
                     return Err("reading back page from 72 MiB RW view failed");
                 }
                 if page_buf[0] != large_word(p, 0, tag)
                     || page_buf[255] != large_word(p, 255, tag)
                     || page_buf[511] != large_word(p, 511, tag)
                 {
-                    let _ = zw::ZwUnmapViewOfSection(cur, rw_base);
+                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base);
                     let _ = zw::ZwClose(sec);
-                    let _ = zw::ZwClose(fh);
+                    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(fh));
                     return Err("data corruption detected after trim + mapped-page writeback");
                 }
             }
 
             // 3. Unmap RW view, map a 72 MiB RO view, and stream through all 18,432
             //    pages to verify clean standby trimming + reclaim.
-            let _ = zw::ZwUnmapViewOfSection(cur, rw_base);
+            let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base);
 
             let mut ro_base: *mut c_void = core::ptr::null_mut();
             let mut ro_size: usize = VIEW_BYTES;
@@ -4775,7 +4889,7 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
             let st_ro = unsafe {
                 zw::ZwMapViewOfSection(
                     sec,
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut ro_base,
                     0,
                     0,
@@ -4788,7 +4902,7 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
             };
             if st_ro != STATUS_SUCCESS || ro_base.is_null() {
                 let _ = zw::ZwClose(sec);
-                let _ = zw::ZwClose(fh);
+                let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(fh));
                 return Err("ZwMapViewOfSection(RO 72 MiB) failed");
             }
             for p in 0..VIEW_PAGES {
@@ -4799,16 +4913,16 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                 if unsafe { mm::user::copy((&raw mut w0).cast::<u8>(), src, 8) }.is_err()
                     || w0 != large_word(p, 0, tag)
                 {
-                    let _ = zw::ZwUnmapViewOfSection(cur, ro_base);
+                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_base);
                     let _ = zw::ZwClose(sec);
-                    let _ = zw::ZwClose(fh);
+                    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(fh));
                     return Err("72 MiB RO view verification mismatch");
                 }
             }
 
-            let _ = zw::ZwUnmapViewOfSection(cur, ro_base);
+            let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_base);
             let _ = zw::ZwClose(sec);
-            let _ = zw::ZwClose(fh);
+            let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(fh));
             Ok(())
         })();
 

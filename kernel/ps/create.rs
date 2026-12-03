@@ -385,8 +385,8 @@ pub unsafe extern "C" fn PsCaptureUserProcessParameters(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtCreateUserProcess(
-    process_handle: *mut *mut c_void,
-    thread_handle: *mut *mut c_void,
+    process_handle: *mut nk_ntabi::ob::Handle,
+    thread_handle: *mut nk_ntabi::ob::Handle,
     process_desired_access: u32,
     thread_desired_access: u32,
     process_object_attributes: *const OBJECT_ATTRIBUTES,
@@ -1035,9 +1035,11 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         };
 
         // SAFETY: per the contract.
-        let wr_p = unsafe { capture::write(process_handle, ph as *mut c_void, mode) };
+        let wr_p =
+            unsafe { capture::write(process_handle, nk_ntabi::ob::Handle::from_u64(ph), mode) };
         // SAFETY: per the contract.
-        let wr_t = unsafe { capture::write(thread_handle, th as *mut c_void, mode) };
+        let wr_t =
+            unsafe { capture::write(thread_handle, nk_ntabi::ob::Handle::from_u64(th), mode) };
         if let Err(st) = wr_p.and(wr_t) {
             let _ = handle::close_for(ph, hmode);
             let _ = handle::close_for(th, hmode);

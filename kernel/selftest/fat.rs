@@ -475,7 +475,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
         // SAFETY: attached to user process; kernel pointers to out params.
         let st = unsafe {
             zw::ZwAllocateVirtualMemory(
-                cur,
+                nk_ntabi::ob::Handle::from_raw(cur),
                 &raw mut base,
                 0,
                 &raw mut size,
@@ -498,7 +498,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
             // SAFETY: valid kernel buffer and user VA inside our process.
             let st_w = unsafe {
                 zw::ZwWriteVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     dst,
                     page_buf.as_ptr().cast(),
                     mm::PAGE_SIZE,
@@ -536,7 +536,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
             // SAFETY: valid kernel buffer and user VA.
             let st_r = unsafe {
                 zw::ZwReadVirtualMemory(
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     src,
                     read_buf.as_mut_ptr().cast(),
                     mm::PAGE_SIZE,
@@ -566,7 +566,13 @@ fn pagefile_proof() -> Result<(), &'static str> {
             let mut written = 0usize;
             // SAFETY: valid pointers.
             let _ = unsafe {
-                zw::ZwWriteVirtualMemory(cur, dst, (&raw const marker).cast(), 8, &raw mut written)
+                zw::ZwWriteVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    dst,
+                    (&raw const marker).cast(),
+                    8,
+                    &raw mut written,
+                )
             };
         }
         let swapped2 = mm::trim::swap_out_space(space, 64, true);
@@ -578,7 +584,13 @@ fn pagefile_proof() -> Result<(), &'static str> {
         let mut old_p = 0u32;
         // SAFETY: valid pointers.
         let st_p = unsafe {
-            zw::ZwProtectVirtualMemory(cur, &raw mut pb, &raw mut ps, PAGE_READONLY, &raw mut old_p)
+            zw::ZwProtectVirtualMemory(
+                nk_ntabi::ob::Handle::from_raw(cur),
+                &raw mut pb,
+                &raw mut ps,
+                PAGE_READONLY,
+                &raw mut old_p,
+            )
         };
         if st_p != STATUS_SUCCESS || old_p != PAGE_READWRITE {
             return Err("ZwProtectVirtualMemory on swapped Pagefile PTEs failed");
@@ -589,7 +601,13 @@ fn pagefile_proof() -> Result<(), &'static str> {
             let src = base.wrapping_byte_add(p * mm::PAGE_SIZE);
             // SAFETY: valid pointers.
             let st_r = unsafe {
-                zw::ZwReadVirtualMemory(cur, src, (&raw mut got).cast(), 8, &raw mut nread)
+                zw::ZwReadVirtualMemory(
+                    nk_ntabi::ob::Handle::from_raw(cur),
+                    src,
+                    (&raw mut got).cast(),
+                    8,
+                    &raw mut nread,
+                )
             };
             let expect = 0xCAFE_BABE_0000_0000u64 | (p as u64);
             if st_r != STATUS_SUCCESS || nread != 8 || got != expect {
@@ -599,8 +617,14 @@ fn pagefile_proof() -> Result<(), &'static str> {
 
         let mut fsize = 0usize;
         // SAFETY: release entire private VAD.
-        let st_f =
-            unsafe { zw::ZwFreeVirtualMemory(cur, &raw mut base, &raw mut fsize, MEM_RELEASE) };
+        let st_f = unsafe {
+            zw::ZwFreeVirtualMemory(
+                nk_ntabi::ob::Handle::from_raw(cur),
+                &raw mut base,
+                &raw mut fsize,
+                MEM_RELEASE,
+            )
+        };
         if st_f != STATUS_SUCCESS {
             return Err("ZwFreeVirtualMemory after swap proof failed");
         }
@@ -614,7 +638,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
             const SEC_PAGES: usize = 64;
             const SEC_BYTES: usize = SEC_PAGES * mm::PAGE_SIZE;
 
-            let mut sec_h: *mut c_void = core::ptr::null_mut();
+            let mut sec_h = nk_ntabi::ob::Handle::NULL;
             let max_sz: i64 = SEC_BYTES as i64;
             // SAFETY: kernel-mode ZwCreateSection for anonymous pagefile section.
             let st_s = unsafe {
@@ -625,7 +649,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
                     &raw const max_sz,
                     PAGE_READWRITE,
                     SEC_COMMIT,
-                    core::ptr::null_mut(),
+                    nk_ntabi::ob::Handle::NULL,
                 )
             };
             if st_s != STATUS_SUCCESS || sec_h.is_null() {
@@ -637,7 +661,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
             let st_m = unsafe {
                 zw::ZwMapViewOfSection(
                     sec_h,
-                    cur,
+                    nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut sec_base,
                     0,
                     0,
@@ -663,7 +687,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
                 // SAFETY: valid kernel buffer and mapped view VA.
                 let st_w = unsafe {
                     zw::ZwWriteVirtualMemory(
-                        cur,
+                        nk_ntabi::ob::Handle::from_raw(cur),
                         dst,
                         wbuf.as_ptr().cast(),
                         mm::PAGE_SIZE,
@@ -671,7 +695,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
                     )
                 };
                 if st_w != STATUS_SUCCESS || written != mm::PAGE_SIZE {
-                    let _ = zw::ZwUnmapViewOfSection(cur, sec_base);
+                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base);
                     let _ = zw::ZwClose(sec_h);
                     return Err("ZwWriteVirtualMemory on pagefile section failed");
                 }
@@ -688,19 +712,19 @@ fn pagefile_proof() -> Result<(), &'static str> {
                 || mm::pagefile::stats().used_pages < SEC_PAGES as u64
                 || mnw_before.saturating_sub(mnw_after) < SEC_PAGES as u64
             {
-                let _ = zw::ZwUnmapViewOfSection(cur, sec_base);
+                let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base);
                 let _ = zw::ZwClose(sec_h);
                 return Err("pagefile-section frames did not swap out to disk pagefile");
             }
             if reclaimable_after < reclaimable_before + SEC_PAGES as u64 {
-                let _ = zw::ZwUnmapViewOfSection(cur, sec_base);
+                let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base);
                 let _ = zw::ZwClose(sec_h);
                 return Err("pagefile-section swap-out did not reclaim physical frames");
             }
             for p in 0..SEC_PAGES {
                 let va = (sec_base as u64) + (p * mm::PAGE_SIZE) as u64;
                 if space.translate(va).is_some() {
-                    let _ = zw::ZwUnmapViewOfSection(cur, sec_base);
+                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base);
                     let _ = zw::ZwClose(sec_h);
                     return Err("pagefile-section page still hardware-mapped after swap-out");
                 }
@@ -713,7 +737,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
                 // SAFETY: valid kernel buffer and mapped view VA.
                 let st_r = unsafe {
                     zw::ZwReadVirtualMemory(
-                        cur,
+                        nk_ntabi::ob::Handle::from_raw(cur),
                         src,
                         read_buf.as_mut_ptr().cast(),
                         mm::PAGE_SIZE,
@@ -721,26 +745,27 @@ fn pagefile_proof() -> Result<(), &'static str> {
                     )
                 };
                 if st_r != STATUS_SUCCESS || nread != mm::PAGE_SIZE {
-                    let _ = zw::ZwUnmapViewOfSection(cur, sec_base);
+                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base);
                     let _ = zw::ZwClose(sec_h);
                     return Err("ZwReadVirtualMemory pagefile-section swap-in failed");
                 }
                 for (w, &got) in read_buf.iter().enumerate() {
                     let expect = ((p as u64) << 40) ^ (w as u64) ^ 0x5EED_FACE_0000_0000;
                     if got != expect {
-                        let _ = zw::ZwUnmapViewOfSection(cur, sec_base);
+                        let _ =
+                            zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base);
                         let _ = zw::ZwClose(sec_h);
                         return Err("pagefile-section swapped-in data mismatch");
                     }
                 }
             }
             if mm::pagefile::stats().used_pages != 0 {
-                let _ = zw::ZwUnmapViewOfSection(cur, sec_base);
+                let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base);
                 let _ = zw::ZwClose(sec_h);
                 return Err("pagefile-section swap-in did not release all swap slots");
             }
 
-            let _ = zw::ZwUnmapViewOfSection(cur, sec_base);
+            let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base);
             let _ = zw::ZwClose(sec_h);
             mm::pfn::check()?;
         }
@@ -895,8 +920,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         )
     };
     if st_req != STATUS_PENDING {
-        let _ = zw::ZwClose(ev_op1);
-        let _ = zw::ZwClose(h_op1);
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(ev_op1));
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h_op1));
         return Err("FSCTL_REQUEST_OPLOCK_LEVEL_1 did not pend on fastfat.sys");
     }
 
@@ -943,7 +968,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             )
         };
         if !nt_error(st) && !h2.is_null() {
-            let _ = zw::ZwClose(h2);
+            let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h2));
         }
         OP_HELPER_ST.store(st, Ordering::Release);
         OP_HELPER_DONE.store(1, Ordering::Release);
@@ -1002,9 +1027,9 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         crate::ob::object::dereference(op_tref.cast());
     }
     thread::settle(threads_before);
-    let _ = zw::ZwClose(ev_ack);
-    let _ = zw::ZwClose(ev_op1);
-    let _ = zw::ZwClose(h_op1);
+    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(ev_ack));
+    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(ev_op1));
+    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h_op1));
     if OP_HELPER_ST.load(Ordering::Acquire) != STATUS_SUCCESS {
         return Err("oplock breaker open did not succeed after ack");
     }
@@ -1039,8 +1064,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         )
     };
     if st_nd != STATUS_PENDING {
-        let _ = zw::ZwClose(ev_dir);
-        let _ = zw::ZwClose(h_dir);
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(ev_dir));
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h_dir));
         return Err("ZwNotifyChangeDirectoryFile did not pend on fastfat.sys");
     }
     // Create a file inside C:\ to trigger `FsRtlNotifyFullReportChange`!
@@ -1052,7 +1077,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
     )
     .map_err(|_| "failed to create C:\\NOTIFYME.TXT")?;
-    let _ = zw::ZwClose(h_new);
+    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h_new));
     // SAFETY: wait for directory notification event.
     let st_dw = unsafe {
         zw::ZwWaitForSingleObject(
@@ -1062,8 +1087,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         )
     };
     // Close directory watch & event (triggers `FsRtlNotifyCleanup`).
-    let _ = zw::ZwClose(ev_dir);
-    let _ = zw::ZwClose(h_dir);
+    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(ev_dir));
+    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h_dir));
     if st_dw != STATUS_SUCCESS || iosb_dir.Status != STATUS_SUCCESS || iosb_dir.Information < 12 {
         return Err("directory change notification did not complete on file creation");
     }
@@ -1107,8 +1132,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         )
     };
     if st_nd2 != STATUS_PENDING {
-        let _ = zw::ZwClose(ev_dir2);
-        let _ = zw::ZwClose(h_dir2);
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(ev_dir2));
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h_dir2));
         return Err("ZwNotifyChangeDirectoryFile (cancel test) did not pend");
     }
     let mut iosb_cancel = IO_STATUS_BLOCK {
@@ -1129,8 +1154,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         || st_cw != STATUS_SUCCESS
         || iosb_dir2.Status != nk_ntabi::status::STATUS_CANCELLED
     {
-        let _ = zw::ZwClose(ev_dir2);
-        let _ = zw::ZwClose(h_dir2);
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(ev_dir2));
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h_dir2));
         return Err("cancelled directory notify IRP did not complete with STATUS_CANCELLED");
     }
     // Trigger a directory change while the watch still exists after IRP cancel/free,
@@ -1143,9 +1168,9 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
     )
     .map_err(|_| "failed to overwrite C:\\NOTIFYME.TXT after notify cancel")?;
-    let _ = zw::ZwClose(h_after);
-    let _ = zw::ZwClose(ev_dir2);
-    let _ = zw::ZwClose(h_dir2);
+    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h_after));
+    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(ev_dir2));
+    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h_dir2));
 
     // 2c. Scatter/gather I/O validation & single-IRP round-trip:
     // - zero-length request with invalid handle must fail (not skip validation)
@@ -1282,8 +1307,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
                     )
                 };
             }
-            let _ = zw::ZwClose(ev_sg);
-            let _ = zw::ZwClose(h_sg);
+            let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(ev_sg));
+            let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h_sg));
             if (!nt_success(st_w) && st_w != STATUS_PENDING)
                 || !nt_success(w_iosb.Status)
                 || w_iosb.Information != 8192
@@ -1317,7 +1342,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
                 FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
             )
             .map_err(|_| "failed to reset C:\\NOTIFYME.TXT after scatter/gather")?;
-            let _ = zw::ZwClose(h_tr);
+            let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h_tr));
             Ok(())
         })();
         for p in [p0, p1, r0, r1] {
@@ -1359,7 +1384,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         )
     };
     if st_l1 != STATUS_SUCCESS {
-        let _ = zw::ZwClose(h_l1);
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h_l1));
         return Err("initial exclusive ZwLockFile failed on fastfat.sys");
     }
 
@@ -1433,7 +1458,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
                 let _ = zw::ZwUnlockFile(h2, &raw mut iosb, &raw const off, &raw const len, 2);
             }
         }
-        let _ = zw::ZwClose(h2);
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h2));
         LOCK_WAITER_ST.store(st_l, Ordering::Release);
         LOCK_WAITER_GOT.store(1, Ordering::Release);
     }
@@ -1452,7 +1477,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             crate::ob::object::dereference(lock_tref.cast());
         }
         thread::settle(lock_threads_before);
-        let _ = zw::ZwClose(h_l1);
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h_l1));
         return Err("blocking ZwLockFile returned before conflicting holder unlocked");
     }
     // Unlock [0, 64) on h_l1 -> promotes & wakes lock_waiter!
@@ -1465,7 +1490,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         crate::ob::object::dereference(lock_tref.cast());
     }
     thread::settle(lock_threads_before);
-    let _ = zw::ZwClose(h_l1);
+    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h_l1));
     if st_u != STATUS_SUCCESS || LOCK_WAITER_ST.load(Ordering::Acquire) != STATUS_SUCCESS {
         return Err("blocking ZwLockFile did not wake and succeed on unlock");
     }
@@ -1679,7 +1704,7 @@ fn fsrec_proof() -> Result<(), &'static str> {
             core::ptr::null(),
         )
     };
-    let _ = crate::svc::zw::ZwClose(handle);
+    let _ = crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
     if !nt_success(rst) || read_iosb.Information == 0 {
         return Err("read of C:\\hello.txt after fs_rec demand-load failed");
     }
@@ -1794,7 +1819,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     };
 
     // 1. Create and recover Transaction Manager + Resource Manager with callback.
-    let mut tm_h = core::ptr::null_mut();
+    let mut tm_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: valid kernel pointers.
     let st = unsafe {
         zw::ZwCreateTransactionManager(
@@ -1814,7 +1839,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         let _ = zw::ZwClose(tm_h);
         return Err("ZwRecoverTransactionManager failed");
     }
-    let mut rm_h = core::ptr::null_mut();
+    let mut rm_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: valid kernel pointers.
     let st = unsafe {
         zw::ZwCreateResourceManager(
@@ -1835,7 +1860,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     // SAFETY: valid RM handle.
     let st = unsafe {
         handle::ObReferenceObjectByHandle(
-            nk_ntabi::ob::Handle::from_raw(rm_h),
+            rm_h,
             0,
             &raw const object::RM_TYPE,
             0,
@@ -1871,7 +1896,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
 
     // 2. Full 2PC commit transaction.
     SEEN_MASK.store(0, Ordering::Release);
-    let mut tx_h = core::ptr::null_mut();
+    let mut tx_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: valid kernel pointers.
     let st = unsafe {
         zw::ZwCreateTransaction(
@@ -1898,7 +1923,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     // SAFETY: valid TX handle.
     let _ = unsafe {
         handle::ObReferenceObjectByHandle(
-            nk_ntabi::ob::Handle::from_raw(tx_h),
+            tx_h,
             0,
             &raw const object::TX_TYPE,
             0,
@@ -1960,7 +1985,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     let got_mask = SEEN_MASK.load(Ordering::Acquire);
     // SAFETY: drop `tx_obj` ref and close tx/en handles.
     unsafe { object::dereference(tx_obj.cast()) };
-    let _ = zw::ZwClose(en_h);
+    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(en_h));
     let _ = zw::ZwClose(tx_h);
     let want_commit_mask =
         TRANSACTION_NOTIFY_PREPREPARE | TRANSACTION_NOTIFY_PREPARE | TRANSACTION_NOTIFY_COMMIT;
@@ -1979,7 +2004,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     // 3. Vote-abort during PREPARE -> TransactionOutcome == Aborted.
     SEEN_MASK.store(0, Ordering::Release);
     ABORT_ON_PREPARE.store(1, Ordering::Release);
-    let mut tx2_h = core::ptr::null_mut();
+    let mut tx2_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: valid kernel pointers.
     let st = unsafe {
         zw::ZwCreateTransaction(
@@ -2006,7 +2031,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     // SAFETY: valid handle.
     let _ = unsafe {
         handle::ObReferenceObjectByHandle(
-            nk_ntabi::ob::Handle::from_raw(tx2_h),
+            tx2_h,
             0,
             &raw const object::TX_TYPE,
             0,
@@ -2048,7 +2073,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         object::dereference(tx2_obj.cast());
         object::dereference(rm_obj.cast());
     }
-    let _ = zw::ZwClose(en2_h);
+    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(en2_h));
     let _ = zw::ZwClose(tx2_h);
     let _ = zw::ZwClose(rm_h);
     let _ = zw::ZwClose(tm_h);
@@ -2156,7 +2181,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             MaximumLength: (log_w.len() * 2) as u16,
             Buffer: log_w.as_ptr().cast_mut(),
         };
-        let mut ptm_h = core::ptr::null_mut();
+        let mut ptm_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers; create non-volatile TM with disk log path.
         let st_ptm = unsafe {
             zw::ZwCreateTransactionManager(
@@ -2172,7 +2197,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             return Err("ZwCreateTransactionManager (persistent) failed");
         }
         // Before recovery, a persistent TM is offline and must reject new transactions.
-        let mut offline_tx_h = core::ptr::null_mut();
+        let mut offline_tx_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st_offline_tx = unsafe {
             zw::ZwCreateTransaction(
@@ -2208,7 +2233,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             let _ = zw::ZwClose(ptm_h);
             return Err("ZwSetInformationTransactionManager returned fake success");
         }
-        let mut prm_h = core::ptr::null_mut();
+        let mut prm_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers with explicit persistent RM GUID.
         let st_prm = unsafe {
             zw::ZwCreateResourceManager(
@@ -2229,7 +2254,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         // SAFETY: valid handle.
         let _ = unsafe {
             handle::ObReferenceObjectByHandle(
-                nk_ntabi::ob::Handle::from_raw(prm_h),
+                prm_h,
                 0,
                 &raw const object::RM_TYPE,
                 0,
@@ -2249,7 +2274,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             (*mut core::ffi::c_void, *mut core::ffi::c_void),
             &'static str,
         > {
-            let mut txh = core::ptr::null_mut();
+            let mut txh = nk_ntabi::ob::Handle::NULL;
             // SAFETY: valid kernel pointers.
             if !nt_success(unsafe {
                 zw::ZwCreateTransaction(
@@ -2271,7 +2296,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             // SAFETY: valid handle.
             let _ = unsafe {
                 handle::ObReferenceObjectByHandle(
-                    nk_ntabi::ob::Handle::from_raw(txh),
+                    txh,
                     0,
                     &raw const object::TX_TYPE,
                     0,
@@ -2303,25 +2328,25 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             // SAFETY: valid enlistment handle and recovery payload.
             let st_info = unsafe {
                 zw::ZwSetInformationEnlistment(
-                    enh,
+                    nk_ntabi::ob::Handle::from_raw(enh),
                     1, // EnlistmentRecoveryInformation
                     payload.as_ptr(),
                     payload.len() as u32,
                 )
             };
             if !nt_success(st_info) {
-                let _ = zw::ZwClose(enh);
+                let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(enh));
                 let _ = zw::ZwClose(txh);
                 return Err("ZwSetInformationEnlistment(recovery) failed");
             }
-            Ok((txh, enh))
+            Ok((txh.as_raw(), enh))
         };
 
         // TX_A: committed on WAL, intentionally NOT calling TmCommitComplete (simulates crash).
         SKIP_COMMIT_COMPLETE.store(1, Ordering::Release);
         let (tx_a, en_a) = make_tx_en(b"ktm-txA-commit")?;
         // SAFETY: async commit drives PrePrepare->Prepare->Commit WAL write without blocking.
-        let _ = unsafe { zw::ZwCommitTransaction(tx_a, 0) };
+        let _ = unsafe { zw::ZwCommitTransaction(nk_ntabi::ob::Handle::from_raw(tx_a), 0) };
 
         // TX_B: enlisted & in-doubt (no commit record -> must replay as ROLLBACK).
         let (tx_b, en_b) = make_tx_en(b"ktm-txB-indoubt")?;
@@ -2331,24 +2356,24 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         READONLY_ON_PREPARE.store(0, Ordering::Release);
         let (tx_c, en_c) = make_tx_en(b"ktm-txC-forgotten")?;
         // SAFETY: synchronous full commit + Forget.
-        let st_c = unsafe { zw::ZwCommitTransaction(tx_c, 1) };
+        let st_c = unsafe { zw::ZwCommitTransaction(nk_ntabi::ob::Handle::from_raw(tx_c), 1) };
 
         // TX_D: marks enlistment read-only during PREPARE -> must log Forget and NOT replay.
         READONLY_ON_PREPARE.store(1, Ordering::Release);
         let (tx_d, en_d) = make_tx_en(b"ktm-txD-readonly")?;
         // SAFETY: synchronous commit with read-only vote during prepare.
-        let st_d = unsafe { zw::ZwCommitTransaction(tx_d, 1) };
+        let st_d = unsafe { zw::ZwCommitTransaction(nk_ntabi::ob::Handle::from_raw(tx_d), 1) };
         READONLY_ON_PREPARE.store(0, Ordering::Release);
 
         // Tear down all pre-crash handles and object refs.
-        let _ = zw::ZwClose(en_d);
-        let _ = zw::ZwClose(tx_d);
-        let _ = zw::ZwClose(en_c);
-        let _ = zw::ZwClose(tx_c);
-        let _ = zw::ZwClose(en_b);
-        let _ = zw::ZwClose(tx_b);
-        let _ = zw::ZwClose(en_a);
-        let _ = zw::ZwClose(tx_a);
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(en_d));
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(tx_d));
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(en_c));
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(tx_c));
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(en_b));
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(tx_b));
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(en_a));
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(tx_a));
         // SAFETY: drop RM ref.
         unsafe { object::dereference(prm_obj.cast()) };
         let _ = zw::ZwClose(prm_h);
@@ -2388,7 +2413,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         RECOVER_READONLY_LEAK.store(0, Ordering::Release);
         RECOVER_LAST_SEEN.store(0, Ordering::Release);
 
-        let mut ptm2_h = core::ptr::null_mut();
+        let mut ptm2_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         if !nt_success(unsafe {
             zw::ZwCreateTransactionManager(
@@ -2425,7 +2450,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             let _ = zw::ZwClose(ptm2_h);
             return Err("persistent KTM log recovery across remount failed");
         }
-        let mut prm2_h = core::ptr::null_mut();
+        let mut prm2_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: create RM with same `PERSIST_RM_GUID` to receive replayed notifications.
         if !nt_success(unsafe {
             zw::ZwCreateResourceManager(
@@ -2445,7 +2470,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         // SAFETY: valid handle.
         let _ = unsafe {
             handle::ObReferenceObjectByHandle(
-                nk_ntabi::ob::Handle::from_raw(prm2_h),
+                prm2_h,
                 0,
                 &raw const object::RM_TYPE,
                 0,
@@ -2541,7 +2566,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         // `C:\KTM.BLF` exclusively so the WAL Commit write fails with sharing
         // violation. KTM must fail the commit without delivering COMMIT to the RM
         // and without advancing `log_offset`.
-        let mut tx_e = core::ptr::null_mut();
+        let mut tx_e = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         if !nt_success(unsafe {
             zw::ZwCreateTransaction(
@@ -2567,7 +2592,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         // SAFETY: valid handle.
         let _ = unsafe {
             handle::ObReferenceObjectByHandle(
-                nk_ntabi::ob::Handle::from_raw(tx_e),
+                tx_e,
                 0,
                 &raw const object::TX_TYPE,
                 0,
@@ -2619,7 +2644,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             ..OpenRequest::new("\\??\\C:\\KTM.BLF")
         };
         let (excl_h, _) = file::open(&excl_req).map_err(|_| {
-            let _ = zw::ZwClose(en_e);
+            let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(en_e));
             let _ = zw::ZwClose(tx_e);
             // SAFETY: release ref.
             unsafe { object::dereference(prm2_obj.cast()) };
@@ -2649,7 +2674,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         // SAFETY: valid handle and writable buffer.
         let _ = unsafe {
             zw::ZwQueryInformationEnlistment(
-                en_e,
+                nk_ntabi::ob::Handle::from_raw(en_e),
                 0, // EnlistmentBasicInformation
                 en_e_basic.as_mut_ptr(),
                 en_e_basic.len() as u32,
@@ -2663,7 +2688,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             Data4: en_e_basic[8..16].try_into().unwrap_or([0; 8]),
         };
         file::close(excl_h);
-        let _ = zw::ZwClose(en_e);
+        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(en_e));
         let _ = zw::ZwClose(tx_e);
         // SAFETY: release ref.
         unsafe { object::dereference(prm2_obj.cast()) };
@@ -2676,7 +2701,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         // Polling RM recovery must NOT write `Record::Forget` until the RM
         // calls `NtCommitComplete`/`NtRollbackComplete`, so a crash before
         // completion still replays TX_E on the next boot.
-        let mut ptm3_h = core::ptr::null_mut();
+        let mut ptm3_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         if !nt_success(unsafe {
             zw::ZwCreateTransactionManager(
@@ -2706,7 +2731,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 &raw mut rec_ret,
             )
         };
-        let mut prm3_h = core::ptr::null_mut();
+        let mut prm3_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: polling RM (no callbacks registered).
         if !nt_success(unsafe {
             zw::ZwCreateResourceManager(
@@ -2735,7 +2760,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 &raw mut rec_ret,
             )
         };
-        let mut poll_en_h = core::ptr::null_mut();
+        let mut poll_en_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: polling RM must be able to open the recovered enlistment by GUID.
         let st_open_en = unsafe {
             zw::ZwOpenEnlistment(
@@ -2804,7 +2829,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             }
             STATUS_SUCCESS
         }
-        let mut ptm4_h = core::ptr::null_mut();
+        let mut ptm4_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         if !nt_success(unsafe {
             zw::ZwCreateTransactionManager(
@@ -2834,7 +2859,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 &raw mut rec_ret,
             )
         };
-        let mut prm4_h = core::ptr::null_mut();
+        let mut prm4_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         if !nt_success(unsafe {
             zw::ZwCreateResourceManager(
@@ -2854,7 +2879,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         // SAFETY: valid handle.
         let _ = unsafe {
             handle::ObReferenceObjectByHandle(
-                nk_ntabi::ob::Handle::from_raw(prm4_h),
+                prm4_h,
                 0,
                 &raw const object::RM_TYPE,
                 0,
@@ -2922,7 +2947,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         }
 
         // Set/Query TransactionPropertiesInformation and unsupported class rejection.
-        let mut tx3_h = core::ptr::null_mut();
+        let mut tx3_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         if !nt_success(unsafe {
             zw::ZwCreateTransaction(
@@ -2930,7 +2955,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 ALL_ACCESS,
                 &raw const oa,
                 core::ptr::null(),
-                core::ptr::null_mut(),
+                nk_ntabi::ob::Handle::NULL,
                 0,
                 0,
                 0,
@@ -2990,7 +3015,9 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         fn commit_worker(tx_addr: usize) {
             let h = core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(tx_addr);
             // SAFETY: valid kernel transaction handle.
-            let _ = unsafe { crate::svc::zw::ZwCommitTransaction(h, 1) };
+            let _ = unsafe {
+                crate::svc::zw::ZwCommitTransaction(nk_ntabi::ob::Handle::from_raw(h), 1)
+            };
             COMMIT_DONE.store(1, Ordering::Release);
         }
         // SAFETY: freeze transactions.
@@ -3001,7 +3028,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         let before_t = crate::ke::thread::count();
         let _ = crate::ke::thread::create(
             commit_worker,
-            tx3_h.expose_provenance(),
+            tx3_h.as_usize(),
             crate::ke::thread::NORMAL_PRIORITY,
             crate::ke::thread::ANYWHERE,
         )

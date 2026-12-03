@@ -611,7 +611,7 @@ fn thread_without_handle() -> Result<(), &'static str> {
     while STARTED.load(Ordering::Acquire) != 1 || thread::count() != threads {
         thread::yield_now();
     }
-    if crate::ps::ZwClose(handle) != 0 {
+    if crate::ps::ZwClose(nk_ntabi::ob::Handle::from_raw(handle)) != 0 {
         return Err("the new thread's handle did not close");
     }
     if handle.is_null() || HANDLE_SEEN.load(Ordering::Acquire) != handle {
@@ -1638,12 +1638,12 @@ fn signal_wait_full_sem() -> Result<(), &'static str> {
             return Err("NtCreateSemaphore failed");
         }
         if NtCreateEvent(&raw mut ev, 0x001F_0003, core::ptr::null(), 0, 1) != STATUS_SUCCESS {
-            let _ = ZwClose(sem.as_raw());
+            let _ = ZwClose(sem);
             return Err("NtCreateEvent failed");
         }
         let st = NtSignalAndWaitForSingleObject(sem, ev, 0, &raw const timeout);
-        let _ = ZwClose(ev.as_raw());
-        let _ = ZwClose(sem.as_raw());
+        let _ = ZwClose(ev);
+        let _ = ZwClose(sem);
         if st != STATUS_SEMAPHORE_LIMIT_EXCEEDED {
             return Err(
                 "NtSignalAndWaitForSingleObject on full semaphore did not return STATUS_SEMAPHORE_LIMIT_EXCEEDED",
@@ -1902,7 +1902,7 @@ fn se_filter_token() -> Result<(), &'static str> {
         );
         if st_wr_empty != STATUS_INVALID_PARAMETER {
             if !filtered.is_null() {
-                let _ = ZwClose(filtered.as_raw());
+                let _ = ZwClose(filtered);
             }
             return Err(
                 "NtFilterToken(WRITE_RESTRICTED, null) did not fail with INVALID_PARAMETER",
@@ -1945,7 +1945,7 @@ fn se_filter_token() -> Result<(), &'static str> {
             &raw mut wr_obj,
             core::ptr::null_mut(),
         );
-        let _ = ZwClose(filtered.as_raw());
+        let _ = ZwClose(filtered);
         filtered = nk_ntabi::ob::Handle::NULL;
         if wr_ref != STATUS_SUCCESS || wr_obj.is_null() {
             return Err("failed to reference write-restricted token");
@@ -1978,7 +1978,7 @@ fn se_filter_token() -> Result<(), &'static str> {
             &raw mut obj,
             core::ptr::null_mut(),
         );
-        let _ = ZwClose(filtered.as_raw());
+        let _ = ZwClose(filtered);
         if ref_st != STATUS_SUCCESS || obj.is_null() {
             return Err("failed to reference filtered token");
         }
@@ -2595,7 +2595,7 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
         SecurityDescriptor: core::ptr::null_mut(),
         SecurityQualityOfService: core::ptr::null_mut(),
     };
-    let mut h1: *mut c_void = core::ptr::null_mut();
+    let mut h1 = nk_ntabi::ob::Handle::NULL;
     // SAFETY: local kernel pointers, kernel handle closed below.
     let st1 = unsafe { NtCreateRegistryTransaction(&raw mut h1, 0x001F_003F, &raw const oa, 0) };
     if st1 != STATUS_SUCCESS || h1.is_null() {
@@ -2606,7 +2606,7 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
     // Double commit on an already-committed transaction must fail.
     // SAFETY: `h1` is still an open handle.
     let commit2_st = unsafe { NtCommitRegistryTransaction(h1, 0) };
-    let _ = handle::close(h1 as u64);
+    let _ = handle::close(h1.as_u64());
     if commit_st != STATUS_SUCCESS {
         return Err("NtCommitRegistryTransaction failed");
     }
@@ -2614,7 +2614,7 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
         return Err("NtCommitRegistryTransaction succeeded twice");
     }
 
-    let mut h2: *mut c_void = core::ptr::null_mut();
+    let mut h2 = nk_ntabi::ob::Handle::NULL;
     // SAFETY: local kernel pointers, kernel handle closed below.
     let st2 = unsafe { NtCreateRegistryTransaction(&raw mut h2, 0x001F_003F, &raw const oa, 0) };
     if st2 != STATUS_SUCCESS || h2.is_null() {
@@ -2622,22 +2622,22 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
     }
     // SAFETY: `h2` is a live registry transaction handle.
     let rb_st = unsafe { NtRollbackRegistryTransaction(h2, 0) };
-    let _ = handle::close(h2 as u64);
+    let _ = handle::close(h2.as_u64());
     if rb_st != STATUS_SUCCESS {
         return Err("NtRollbackRegistryTransaction failed");
     }
     // Opening an unnamed/non-existent registry transaction must fail cleanly.
-    let mut h_open: *mut c_void = core::ptr::null_mut();
+    let mut h_open = nk_ntabi::ob::Handle::NULL;
     // SAFETY: local kernel pointers.
     if unsafe { NtOpenRegistryTransaction(&raw mut h_open, 0x001F_003F, &raw const oa) }
         == STATUS_SUCCESS
     {
-        let _ = handle::close(h_open as u64);
+        let _ = handle::close(h_open.as_u64());
         return Err("NtOpenRegistryTransaction succeeded on unnamed OA");
     }
     // Invalid handle must be rejected cleanly.
     // SAFETY: invalid handle value is handled safely.
-    if unsafe { NtCommitRegistryTransaction(core::ptr::null_mut(), 0) } == STATUS_SUCCESS {
+    if unsafe { NtCommitRegistryTransaction(nk_ntabi::ob::Handle::NULL, 0) } == STATUS_SUCCESS {
         return Err("NtCommitRegistryTransaction accepted null handle");
     }
     if pool::usage().blocks != before {
@@ -4056,7 +4056,7 @@ fn mm_audit() -> Result<(), &'static str> {
     use nk_ntabi::status::{STATUS_CANCELLED, STATUS_INVALID_PAGE_PROTECTION, STATUS_PENDING};
 
     // 1. MEM-5: NtCreateSection must reject PAGE_READWRITE | PAGE_GUARD.
-    let mut h_sec: *mut c_void = core::ptr::null_mut();
+    let mut h_sec = nk_ntabi::ob::Handle::NULL;
     let mut max_sz: i64 = 0x1000;
     // SAFETY: valid kernel pointers.
     let st_guard = unsafe {
@@ -4067,12 +4067,12 @@ fn mm_audit() -> Result<(), &'static str> {
             &raw mut max_sz,
             0x04 | 0x100, // PAGE_READWRITE | PAGE_GUARD
             0x0800_0000,  // SEC_COMMIT
-            core::ptr::null_mut(),
+            nk_ntabi::ob::Handle::NULL,
         )
     };
     if st_guard != STATUS_INVALID_PAGE_PROTECTION {
         if !h_sec.is_null() {
-            let _ = handle::close(h_sec as u64);
+            let _ = handle::close(h_sec.as_u64());
         }
         return Err("NtCreateSection accepted PAGE_GUARD");
     }
@@ -4290,8 +4290,8 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: null pointers with 0 length.
     let bad_part_cls = unsafe {
         crate::mm::vm::NtManagePartition(
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
+            nk_ntabi::ob::Handle::NULL,
+            nk_ntabi::ob::Handle::NULL,
             99,
             core::ptr::null_mut(),
             0,
@@ -4303,8 +4303,8 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: bogus handle value.
     let bad_part_h = unsafe {
         crate::mm::vm::NtManagePartition(
-            core::ptr::with_exposed_provenance_mut(0x7FFC),
-            core::ptr::null_mut(),
+            nk_ntabi::ob::Handle::from_usize(0x7FFC),
+            nk_ntabi::ob::Handle::NULL,
             0,
             core::ptr::null_mut(),
             0,
@@ -4373,7 +4373,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: kernel-mode buffer on stack.
     let st_oob_tls = unsafe {
         info::NtSetInformationProcess(
-            usize::MAX as *mut c_void,
+            nk_ntabi::ob::Handle::CURRENT_PROCESS,
             PROCESS_TLS_INFORMATION_CLASS,
             tls_hdr.as_ptr().cast(),
             tls_hdr.len() as u32,
@@ -4397,7 +4397,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: kernel-mode buffer on stack.
     let st_foreign_tls = unsafe {
         info::NtSetInformationProcess(
-            other_h as *mut c_void,
+            nk_ntabi::ob::Handle::from_raw(other_h as *mut c_void),
             PROCESS_TLS_INFORMATION_CLASS,
             tls_hdr.as_ptr().cast(),
             tls_hdr.len() as u32,
@@ -4413,7 +4413,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: kernel-mode stack variable.
     let st_bad_slot = unsafe {
         crate::ps::NtSetInformationThread(
-            (usize::MAX - 1) as *mut c_void,
+            nk_ntabi::ob::Handle::from_raw((usize::MAX - 1) as *mut c_void),
             10,
             (&raw const bad_slot).cast(),
             4,
@@ -4426,7 +4426,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: kernel-mode stack variable.
     let st_ok_slot = unsafe {
         crate::ps::NtSetInformationThread(
-            (usize::MAX - 1) as *mut c_void,
+            nk_ntabi::ob::Handle::from_raw((usize::MAX - 1) as *mut c_void),
             10,
             (&raw const ok_slot).cast(),
             4,
@@ -4442,7 +4442,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: kernel-mode stack outputs.
     let st_prot_short = unsafe {
         info::NtQueryInformationProcess(
-            usize::MAX as *mut c_void,
+            nk_ntabi::ob::Handle::CURRENT_PROCESS,
             61,
             (&raw mut prot).cast(),
             0,
@@ -4457,7 +4457,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: kernel-mode stack outputs.
     let st_prot = unsafe {
         info::NtQueryInformationProcess(
-            usize::MAX as *mut c_void,
+            nk_ntabi::ob::Handle::CURRENT_PROCESS,
             61,
             (&raw mut prot).cast(),
             1,
@@ -4625,9 +4625,9 @@ fn tm_audit() -> Result<(), &'static str> {
     alpc_sid_res?;
 
     // 3. TM-3: `NtCreateEnlistment` attaches explicit SD (and rejects bogus SD pointer).
-    let mut tm_h: *mut c_void = core::ptr::null_mut();
-    let mut rm_h: *mut c_void = core::ptr::null_mut();
-    let mut tx_h: *mut c_void = core::ptr::null_mut();
+    let mut tm_h = nk_ntabi::ob::Handle::NULL;
+    let mut rm_h = nk_ntabi::ob::Handle::NULL;
+    let mut tx_h = nk_ntabi::ob::Handle::NULL;
     let k_oa = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: core::ptr::null_mut(),
@@ -4664,7 +4664,7 @@ fn tm_audit() -> Result<(), &'static str> {
         )
     };
     if st_rm != STATUS_SUCCESS {
-        handle::close(tm_h as u64);
+        handle::close(tm_h.as_u64());
         return Err("NtCreateResourceManager failed in tm.audit");
     }
     // SAFETY: stack buffers.
@@ -4683,8 +4683,8 @@ fn tm_audit() -> Result<(), &'static str> {
         )
     };
     if st_tx != STATUS_SUCCESS {
-        handle::close(rm_h as u64);
-        handle::close(tm_h as u64);
+        handle::close(rm_h.as_u64());
+        handle::close(tm_h.as_u64());
         return Err("NtCreateTransaction failed in tm.audit");
     }
     // Pass an invalid self-relative SD header (revision = 99) -> must fail instead of being discarded!
@@ -4698,7 +4698,7 @@ fn tm_audit() -> Result<(), &'static str> {
         SecurityDescriptor: bad_sd.as_mut_ptr().cast(),
         SecurityQualityOfService: core::ptr::null_mut(),
     };
-    let mut en_h: *mut c_void = core::ptr::null_mut();
+    let mut en_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: stack buffers.
     let st_bad_en = unsafe {
         crate::tm::syscalls::NtCreateEnlistment(
@@ -4712,11 +4712,11 @@ fn tm_audit() -> Result<(), &'static str> {
             core::ptr::null_mut(),
         )
     };
-    handle::close(tx_h as u64);
-    handle::close(rm_h as u64);
-    handle::close(tm_h as u64);
+    handle::close(tx_h.as_u64());
+    handle::close(rm_h.as_u64());
+    handle::close(tm_h.as_u64());
     if st_bad_en == STATUS_SUCCESS {
-        handle::close(en_h as u64);
+        handle::close(en_h.as_u64());
         return Err("NtCreateEnlistment silently discarded invalid SecurityDescriptor (TM-3)");
     }
     Ok(())

@@ -473,7 +473,7 @@ pub unsafe extern "C" fn NtDeleteObjectAuditAlarm(
 pub unsafe extern "C" fn NtPrivilegeObjectAuditAlarm(
     _subsystem_name: *const UNICODE_STRING,
     _handle_id: *mut c_void,
-    _client_token: *mut c_void,
+    _client_token: nk_ntabi::ob::Handle,
     _desired_access: u32,
     _privileges: *const nk_ntabi::se::PRIVILEGE_SET,
     _access_granted: u8,
@@ -489,7 +489,7 @@ pub unsafe extern "C" fn NtPrivilegeObjectAuditAlarm(
 pub unsafe extern "C" fn NtPrivilegedServiceAuditAlarm(
     _subsystem_name: *const UNICODE_STRING,
     _service_name: *const UNICODE_STRING,
-    _client_token: *mut c_void,
+    _client_token: nk_ntabi::ob::Handle,
     _privileges: *const nk_ntabi::se::PRIVILEGE_SET,
     _access_granted: u8,
 ) -> NTSTATUS {

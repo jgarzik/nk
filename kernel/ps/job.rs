@@ -454,7 +454,7 @@ pub unsafe fn on_process_exit(proc_body: *mut super::process::Process) {
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreateJobObject(
-    job_handle: *mut *mut c_void,
+    job_handle: *mut nk_ntabi::ob::Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -572,7 +572,8 @@ pub unsafe extern "C" fn NtCreateJobObject(
         Err(st) => return st,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { capture::write(job_handle, h as *mut c_void, mode) } {
+    let wr = unsafe { capture::write(job_handle, nk_ntabi::ob::Handle::from_u64(h), mode) };
+    if let Err(st) = wr {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
@@ -588,7 +589,7 @@ pub unsafe extern "C" fn NtCreateJobObject(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenJobObject(
-    job_handle: *mut *mut c_void,
+    job_handle: *mut nk_ntabi::ob::Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -636,7 +637,8 @@ pub unsafe extern "C" fn NtOpenJobObject(
         Err(st) => return st,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { capture::write(job_handle, h as *mut c_void, mode) } {
+    let wr = unsafe { capture::write(job_handle, nk_ntabi::ob::Handle::from_u64(h), mode) };
+    if let Err(st) = wr {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
@@ -645,21 +647,18 @@ pub unsafe extern "C" fn NtOpenJobObject(
 
 /// `NtAssignProcessToJobObject`: assign `process_handle` to `job_handle`.
 pub extern "C" fn NtAssignProcessToJobObject(
-    job_handle: *mut c_void,
-    process_handle: *mut c_void,
+    job_handle: nk_ntabi::ob::Handle,
+    process_handle: nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
     let mode = capture::mode();
     let hmode = capture::handle_mode(mode);
-    let (job_ref, _) = match handle::reference_typed::<Job>(
-        nk_ntabi::ob::Handle::from_raw(job_handle),
-        JOB_OBJECT_ASSIGN_PROCESS,
-        hmode,
-    ) {
-        Ok(r) => r,
-        Err(st) => return st,
-    };
+    let (job_ref, _) =
+        match handle::reference_typed::<Job>(job_handle, JOB_OBJECT_ASSIGN_PROCESS, hmode) {
+            Ok(r) => r,
+            Err(st) => return st,
+        };
     let (proc_ref, _) = match handle::reference_typed::<super::process::Process>(
-        nk_ntabi::ob::Handle::from_raw(process_handle),
+        process_handle,
         PROCESS_SET_QUOTA | PROCESS_TERMINATE,
         hmode,
     ) {
@@ -675,7 +674,7 @@ pub extern "C" fn NtAssignProcessToJobObject(
 /// # Safety
 /// Output buffer and `return_length` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQueryInformationJobObject(
-    job_handle: *mut c_void,
+    job_handle: nk_ntabi::ob::Handle,
     info_class: u32,
     info: *mut u8,
     length: u32,
@@ -692,7 +691,7 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
         }
     } else {
         match handle::reference_typed::<Job>(
-            nk_ntabi::ob::Handle::from_raw(job_handle),
+            job_handle,
             JOB_OBJECT_QUERY,
             capture::handle_mode(mode),
         ) {
@@ -851,14 +850,14 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
 /// # Safety
 /// `info` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetInformationJobObject(
-    job_handle: *mut c_void,
+    job_handle: nk_ntabi::ob::Handle,
     info_class: u32,
     info: *const u8,
     length: u32,
 ) -> NTSTATUS {
     let mode = capture::mode();
     let (job_ref, _) = match handle::reference_typed::<Job>(
-        nk_ntabi::ob::Handle::from_raw(job_handle),
+        job_handle,
         JOB_OBJECT_SET_ATTRIBUTES,
         capture::handle_mode(mode),
     ) {
@@ -947,10 +946,13 @@ pub unsafe extern "C" fn NtSetInformationJobObject(
 
 /// `NtTerminateJobObject`: terminate all member processes of `job_handle` with
 /// `exit_status` and signal the job object.
-pub extern "C" fn NtTerminateJobObject(job_handle: *mut c_void, exit_status: NTSTATUS) -> NTSTATUS {
+pub extern "C" fn NtTerminateJobObject(
+    job_handle: nk_ntabi::ob::Handle,
+    exit_status: NTSTATUS,
+) -> NTSTATUS {
     let mode = capture::mode();
     let (job_ref, _) = match handle::reference_typed::<Job>(
-        nk_ntabi::ob::Handle::from_raw(job_handle),
+        job_handle,
         JOB_OBJECT_TERMINATE,
         capture::handle_mode(mode),
     ) {
@@ -965,25 +967,22 @@ pub extern "C" fn NtTerminateJobObject(job_handle: *mut c_void, exit_status: NTS
 /// `NtIsProcessInJob`: test whether `process_handle` belongs to `job_handle`
 /// (or any job when `job_handle` is null).
 pub extern "C" fn NtIsProcessInJob(
-    process_handle: *mut c_void,
-    job_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
+    job_handle: nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
     let mode = capture::mode();
     let hmode = capture::handle_mode(mode);
-    let proc_ref: ObRef<super::process::Process> = if process_handle as isize == -1 {
-        let cur = super::process::PsGetCurrentProcess();
-        // SAFETY: current process is live; take a reference.
-        unsafe { ObRef::new_typed(cur) }
-    } else {
-        match handle::reference_typed::<super::process::Process>(
-            nk_ntabi::ob::Handle::from_raw(process_handle),
-            0,
-            hmode,
-        ) {
-            Ok((r, _)) => r,
-            Err(st) => return st,
-        }
-    };
+    let proc_ref: ObRef<super::process::Process> =
+        if process_handle == nk_ntabi::ob::Handle::CURRENT_PROCESS {
+            let cur = super::process::PsGetCurrentProcess();
+            // SAFETY: current process is live; take a reference.
+            unsafe { ObRef::new_typed(cur) }
+        } else {
+            match handle::reference_typed::<super::process::Process>(process_handle, 0, hmode) {
+                Ok((r, _)) => r,
+                Err(st) => return st,
+            }
+        };
     const STATUS_PROCESS_NOT_IN_JOB_CODE: NTSTATUS = 0x0000_0123;
     const STATUS_PROCESS_IN_JOB_CODE: NTSTATUS = 0x0000_0124;
     // SAFETY: `proc_ref` is a live `EPROCESS`.
@@ -993,11 +992,7 @@ pub extern "C" fn NtIsProcessInJob(
     if job_handle.is_null() {
         return STATUS_PROCESS_IN_JOB_CODE;
     }
-    let (job_ref, _) = match handle::reference_typed::<Job>(
-        nk_ntabi::ob::Handle::from_raw(job_handle),
-        0,
-        hmode,
-    ) {
+    let (job_ref, _) = match handle::reference_typed::<Job>(job_handle, 0, hmode) {
         Ok(r) => r,
         Err(st) => return st,
     };

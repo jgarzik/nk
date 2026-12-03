@@ -411,7 +411,7 @@ pub unsafe extern "C" fn FsRtlCreateSectionForDataScan(
             maximum_size,
             section_page_protection,
             allocation_attributes,
-            core::ptr::null_mut(),
+            nk_ntabi::ob::Handle::NULL,
             file_object,
         )
     };

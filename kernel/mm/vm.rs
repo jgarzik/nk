@@ -81,7 +81,7 @@ pub(crate) struct TargetProcess {
 }
 
 pub(super) fn resolve_target_process(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     desired_access: u32,
     mode: i8,
 ) -> Result<TargetProcess, NTSTATUS> {
@@ -90,16 +90,16 @@ pub(super) fn resolve_target_process(
 
 impl TargetProcess {
     pub(crate) fn resolve(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         desired_access: u32,
         mode: i8,
     ) -> Result<Self, NTSTATUS> {
-        if process_handle.addr() == (-1isize) as usize {
+        if process_handle == nk_ntabi::ob::Handle::CURRENT_PROCESS {
             let proc = process::PsGetCurrentProcess();
             return Ok(Self { proc, _owned: None });
         }
         let (ob, _) = handle::reference_typed::<process::Process>(
-            nk_ntabi::ob::Handle::from_raw(process_handle),
+            process_handle,
             desired_access,
             capture::handle_mode(mode),
         )?;
@@ -824,7 +824,7 @@ fn allocate_vm(
 /// # Safety
 /// `base_address` and `region_size` must be valid pointers per `PreviousMode`.
 pub unsafe extern "C" fn NtAllocateVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut *mut c_void,
     zero_bits: usize,
     region_size: *mut usize,
@@ -892,7 +892,7 @@ pub unsafe extern "C" fn NtAllocateVirtualMemory(
 /// # Safety
 /// Pointer parameters must satisfy the NT service contract for `PreviousMode`.
 pub unsafe extern "C" fn NtAllocateVirtualMemoryEx(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut *mut c_void,
     region_size: *mut usize,
     allocation_type: u32,
@@ -1114,7 +1114,7 @@ fn decommit_private_range(
 /// # Safety
 /// `base_address` and `region_size` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtFreeVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut *mut c_void,
     region_size: *mut usize,
     free_type: u32,
@@ -1311,7 +1311,7 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtProtectVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut *mut c_void,
     region_size: *mut usize,
     new_protect: u32,
@@ -1441,7 +1441,7 @@ pub unsafe extern "C" fn NtProtectVirtualMemory(
 /// # Safety
 /// Output buffer and `return_length` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQueryVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *const c_void,
     memory_information_class: u32,
     memory_information: *mut c_void,
@@ -1803,7 +1803,7 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetInformationVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     vm_information_class: u32,
     number_of_entries: usize,
     virtual_addresses: *const MEMORY_RANGE_ENTRY,
@@ -1834,7 +1834,7 @@ pub unsafe extern "C" fn NtSetInformationVirtualMemory(
 /// # Safety
 /// `base_address` and `region_size` must satisfy `PreviousMode`.
 unsafe fn lock_or_unlock_range(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut *mut c_void,
     region_size: *mut usize,
     map_type: u32,
@@ -2060,7 +2060,7 @@ unsafe fn lock_or_unlock_range(
 /// # Safety
 /// `base_address` and `region_size` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtLockVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut *mut c_void,
     region_size: *mut usize,
     map_type: u32,
@@ -2075,7 +2075,7 @@ pub unsafe extern "C" fn NtLockVirtualMemory(
 /// # Safety
 /// `base_address` and `region_size` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtUnlockVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut *mut c_void,
     region_size: *mut usize,
     map_type: u32,
@@ -2114,7 +2114,7 @@ fn arm_write_watch_pte(space: &AddressSpace, va: u64, pte: u64) -> (bool, bool) 
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtGetWriteWatch(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     flags: u32,
     base_address: *mut c_void,
     region_size: usize,
@@ -2235,7 +2235,7 @@ pub unsafe extern "C" fn NtGetWriteWatch(
 /// [`NtResetWriteWatch`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-resetwritewatch):
 /// reset the write-tracking state for pages in `[base_address, base_address + region_size)`.
 pub extern "C" fn NtResetWriteWatch(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut c_void,
     region_size: usize,
 ) -> NTSTATUS {
@@ -2302,7 +2302,7 @@ pub extern "C" fn NtResetWriteWatch(
 /// # Safety
 /// `partition_handle` and `object_attributes` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenPartition(
-    partition_handle: *mut *mut c_void,
+    partition_handle: *mut nk_ntabi::ob::Handle,
     desired_access: u32,
     object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -2347,7 +2347,9 @@ pub unsafe extern "C" fn NtOpenPartition(
     match opened {
         Ok(h) => {
             // SAFETY: per the contract.
-            match unsafe { capture::write(partition_handle, h as *mut c_void, mode) } {
+            match unsafe {
+                capture::write(partition_handle, nk_ntabi::ob::Handle::from_u64(h), mode)
+            } {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => {
                     let _ = crate::ob::handle::close_for(h, capture::handle_mode(mode));
@@ -2364,7 +2366,7 @@ pub unsafe extern "C" fn NtOpenPartition(
 /// # Safety
 /// `buffer` and `bytes_read` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtReadVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *const c_void,
     buffer: *mut c_void,
     number_of_bytes_to_read: usize,
@@ -2432,7 +2434,7 @@ pub unsafe extern "C" fn NtReadVirtualMemory(
 /// # Safety
 /// `buffer` and `bytes_written` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtWriteVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut c_void,
     buffer: *const c_void,
     number_of_bytes_to_write: usize,
@@ -3608,7 +3610,7 @@ pub(crate) unsafe fn atomic_and_u32(
 /// `NtFlushInstructionCache`: synchronize instruction and data caches for
 /// `[base_address, base_address + length)` in `process_handle` (`ARCH-C4`).
 pub extern "C" fn NtFlushInstructionCache(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *const c_void,
     length: usize,
 ) -> NTSTATUS {
@@ -3660,8 +3662,8 @@ pub extern "C" fn NtFlushInstructionCache(
 /// # Safety
 /// `partition_information` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtManagePartition(
-    target_handle: *mut c_void,
-    source_handle: *mut c_void,
+    target_handle: nk_ntabi::ob::Handle,
+    source_handle: nk_ntabi::ob::Handle,
     partition_information_class: u32,
     partition_information: *mut c_void,
     partition_information_length: u32,
@@ -3671,8 +3673,8 @@ pub unsafe extern "C" fn NtManagePartition(
     const MEMORY_PARTITION_MODIFY_ACCESS: u32 = 0x0002;
     // Windows memory-partition pseudo-handles: `-1` (current partition) and
     // `-2` (system partition).
-    let is_partition_pseudo = |h: *mut c_void| {
-        let raw = h.addr();
+    let is_partition_pseudo = |h: nk_ntabi::ob::Handle| {
+        let raw = h.as_usize();
         raw == usize::MAX || raw == usize::MAX - 1
     };
     let mode = capture::mode();
@@ -3693,7 +3695,7 @@ pub unsafe extern "C" fn NtManagePartition(
             0
         };
         if let Err(st) = crate::ob::handle::reference_typed::<crate::ob::object::PartitionBody>(
-            nk_ntabi::ob::Handle::from_raw(target_handle),
+            target_handle,
             access,
             hmode,
         ) {
@@ -3707,7 +3709,7 @@ pub unsafe extern "C" fn NtManagePartition(
             0
         };
         if let Err(st) = crate::ob::handle::reference_typed::<crate::ob::object::PartitionBody>(
-            nk_ntabi::ob::Handle::from_raw(source_handle),
+            source_handle,
             access,
             hmode,
         ) {

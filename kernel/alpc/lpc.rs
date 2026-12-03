@@ -133,7 +133,7 @@ pub unsafe extern "C" fn NtConnectPort(
     let unmap_client_view = |mapped: Option<(PORT_VIEW, u64)>| {
         if let Some((_, cbase)) = mapped {
             let _ = crate::mm::view::NtUnmapViewOfSection(
-                (-1isize) as *mut c_void,
+                nk_ntabi::ob::Handle::CURRENT_PROCESS,
                 core::ptr::with_exposed_provenance_mut(cbase as usize),
             );
         }

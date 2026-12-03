@@ -1676,7 +1676,7 @@ mod embedded_tests {
             return Err("no memory for an event");
         }
         let alerts = [
-            crate::ps::ZwAlertThread(-2i64 as *mut c_void),
+            crate::ps::ZwAlertThread(Handle::CURRENT_THREAD),
             wait_on(event, 0, Some(0)),
             wait_on(event, 1, Some(0)),
             wait_on(event, 1, Some(0)),

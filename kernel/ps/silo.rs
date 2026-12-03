@@ -929,7 +929,7 @@ mod embedded_tests {
             return Err("PsGetJobSilo did not reject a non-job object cleanly");
         }
         // Live job object must succeed and report the host silo (null).
-        let mut job_h: *mut c_void = core::ptr::null_mut();
+        let mut job_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: kernel-mode job creation and cleanup.
         let jst = unsafe {
             crate::ps::job::NtCreateJobObject(&raw mut job_h, 0x001F_001F, core::ptr::null())
@@ -938,12 +938,12 @@ mod embedded_tests {
             return Err("NtCreateJobObject failed in PsGetJobSilo test");
         }
         let jref = crate::ob::handle::reference_for(
-            job_h as u64,
+            job_h.as_u64(),
             Some(&raw const object::JOB_TYPE),
             0,
             nk_ob::handles::Mode::Kernel,
         );
-        let _ = crate::ob::handle::close_for(job_h as u64, nk_ob::handles::Mode::Kernel);
+        let _ = crate::ob::handle::close_for(job_h.as_u64(), nk_ob::handles::Mode::Kernel);
         let (job_ob, _) = jref.map_err(|_| "PsGetJobSilo test failed to ref job")?;
         // SAFETY: `job_ob` keeps the live `JOB_TYPE` object alive.
         if unsafe { PsGetJobSilo(job_ob.body().cast(), &raw mut silo) } != STATUS_SUCCESS

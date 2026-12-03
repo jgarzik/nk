@@ -855,7 +855,7 @@ pub extern "C" fn NtTestAlert() -> NTSTATUS {
 
 /// `NtQueueApcThread`: queue a user-mode APC to the thread named by `thread_handle`.
 pub extern "C" fn NtQueueApcThread(
-    thread_handle: *mut c_void,
+    thread_handle: nk_ntabi::ob::Handle,
     apc_routine: *mut c_void,
     apc_arg1: *mut c_void,
     apc_arg2: *mut c_void,
@@ -863,7 +863,7 @@ pub extern "C" fn NtQueueApcThread(
 ) -> NTSTATUS {
     NtQueueApcThreadEx(
         thread_handle,
-        core::ptr::null_mut(),
+        nk_ntabi::ob::Handle::NULL,
         apc_routine,
         apc_arg1,
         apc_arg2,
@@ -966,38 +966,26 @@ pub unsafe fn queue_kernel_apc_to_thread(
 /// `NtQueueApcThreadEx`: queue a user-mode APC (special user APCs with
 /// `reserve_handle == 1` are also supported as normal user APCs).
 pub extern "C" fn NtQueueApcThreadEx(
-    thread_handle: *mut c_void,
-    _reserve_handle: *mut c_void,
+    thread_handle: nk_ntabi::ob::Handle,
+    _reserve_handle: nk_ntabi::ob::Handle,
     apc_routine: *mut c_void,
     apc_arg1: *mut c_void,
     apc_arg2: *mut c_void,
     apc_arg3: *mut c_void,
 ) -> NTSTATUS {
-    use crate::ob::{handle, object};
+    use crate::ob::handle;
     const THREAD_SET_CONTEXT: u32 = 0x0010;
     if apc_routine.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
     let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
-    let (target, _) = match handle::reference_for(
-        thread_handle as u64,
-        Some(&raw const object::THREAD_TYPE),
-        THREAD_SET_CONTEXT,
-        mode,
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
+    let (target, _) =
+        match handle::reference_typed::<thread::Thread>(thread_handle, THREAD_SET_CONTEXT, mode) {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
     // SAFETY: `target` holds a live `ETHREAD` reference; `apc_routine` checked non-null.
-    unsafe {
-        queue_user_apc_to_thread(
-            target.body().cast(),
-            apc_routine,
-            apc_arg1,
-            apc_arg2,
-            apc_arg3,
-        )
-    }
+    unsafe { queue_user_apc_to_thread(target.as_ptr(), apc_routine, apc_arg1, apc_arg2, apc_arg3) }
 }
 
 // ---- tests --------------------------------------------------------------

@@ -2294,7 +2294,7 @@ mod embedded_tests {
                     UniqueProcess: p2_pid,
                     UniqueThread: core::ptr::null_mut(),
                 };
-                let mut h_p2: *mut c_void = core::ptr::null_mut();
+                let mut h_p2 = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: local pointers in kernel mode.
                 let st = unsafe {
                     super::super::ZwOpenProcess(
@@ -2307,12 +2307,12 @@ mod embedded_tests {
                 if st != STATUS_SUCCESS || h_p2.is_null() {
                     return Err("ZwOpenProcess failed for live P2");
                 }
-                let _ = handle::close(h_p2 as u64);
+                let _ = handle::close(h_p2.as_u64());
                 let cid_me = CLIENT_ID {
                     UniqueProcess: PsGetCurrentProcessId(),
                     UniqueThread: PsGetCurrentThreadId(),
                 };
-                let mut h_th: *mut c_void = core::ptr::null_mut();
+                let mut h_th = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: local pointers in kernel mode.
                 let st = unsafe {
                     super::super::ZwOpenThread(
@@ -2325,7 +2325,7 @@ mod embedded_tests {
                 if st != STATUS_SUCCESS || h_th.is_null() {
                     return Err("ZwOpenThread failed for current thread");
                 }
-                let _ = handle::close(h_th as u64);
+                let _ = handle::close(h_th.as_u64());
                 let cid_bad = CLIENT_ID {
                     UniqueProcess: core::ptr::with_exposed_provenance_mut(0xDEAD_0000),
                     UniqueThread: core::ptr::null_mut(),

@@ -2546,13 +2546,13 @@ pub fn fault_mapped_page(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreateSection(
-    section_handle: *mut *mut c_void,
+    section_handle: *mut nk_ntabi::ob::Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     maximum_size: *const i64,
     section_page_protection: u32,
     allocation_attributes: u32,
-    file_handle: *mut c_void,
+    file_handle: nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
     let mode = capture::mode();
     let max_size_opt = if maximum_size.is_null() {
@@ -2639,7 +2639,9 @@ pub unsafe extern "C" fn NtCreateSection(
                         Err(st) => return st,
                     };
                     // SAFETY: per the contract; `capture::write` probes user pointers.
-                    let written = unsafe { capture::write(section_handle, h as *mut c_void, mode) };
+                    let written = unsafe {
+                        capture::write(section_handle, nk_ntabi::ob::Handle::from_u64(h), mode)
+                    };
                     if let Err(st) = written {
                         let _ = handle::close_for(h, capture::handle_mode(mode));
                         return st;
@@ -2677,7 +2679,6 @@ pub unsafe extern "C" fn NtCreateSection(
             Err(st) => return st,
         }
     } else {
-        let fh = file_handle.addr() as u64;
         const FILE_READ_DATA: u32 = 0x0001;
         const FILE_WRITE_DATA: u32 = 0x0002;
         const FILE_EXECUTE: u32 = 0x0020;
@@ -2713,7 +2714,7 @@ pub unsafe extern "C" fn NtCreateSection(
             req_file_access |= FILE_WRITE_DATA;
         }
         let (file_ob, _) = match handle::reference_typed::<FILE_OBJECT>(
-            nk_ntabi::ob::Handle::from_u64(fh),
+            file_handle,
             req_file_access,
             capture::handle_mode(mode),
         ) {
@@ -2808,7 +2809,8 @@ pub unsafe extern "C" fn NtCreateSection(
         Err(st) => return st,
     };
     // SAFETY: per the contract; `capture::write` probes user pointers.
-    if let Err(st) = unsafe { capture::write(section_handle, h as *mut c_void, mode) } {
+    let wr = unsafe { capture::write(section_handle, nk_ntabi::ob::Handle::from_u64(h), mode) };
+    if let Err(st) = wr {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
@@ -2824,7 +2826,7 @@ pub unsafe extern "C" fn NtCreateSection(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenSection(
-    section_handle: *mut *mut c_void,
+    section_handle: *mut nk_ntabi::ob::Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -2872,7 +2874,8 @@ pub unsafe extern "C" fn NtOpenSection(
         Err(st) => return st,
     };
     // SAFETY: per the contract; `capture::write` probes user pointers.
-    if let Err(st) = unsafe { capture::write(section_handle, h as *mut c_void, mode) } {
+    let wr = unsafe { capture::write(section_handle, nk_ntabi::ob::Handle::from_u64(h), mode) };
+    if let Err(st) = wr {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
@@ -2884,7 +2887,7 @@ pub unsafe extern "C" fn NtOpenSection(
 /// # Safety
 /// Output buffer and `return_length` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQuerySection(
-    section_handle: *mut c_void,
+    section_handle: nk_ntabi::ob::Handle,
     section_information_class: u32,
     section_information: *mut c_void,
     section_information_length: usize,
@@ -2892,7 +2895,7 @@ pub unsafe extern "C" fn NtQuerySection(
 ) -> NTSTATUS {
     let mode = capture::mode();
     let (sec_ob, _) = match handle::reference_typed::<section::Section>(
-        nk_ntabi::ob::Handle::from_raw(section_handle),
+        section_handle,
         SECTION_QUERY,
         capture::handle_mode(mode),
     ) {
@@ -3083,8 +3086,8 @@ unsafe fn map_view_objects(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtMapViewOfSection(
-    section_handle: *mut c_void,
-    process_handle: *mut c_void,
+    section_handle: nk_ntabi::ob::Handle,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut *mut c_void,
     zero_bits: usize,
     commit_size: usize,
@@ -3107,7 +3110,7 @@ pub unsafe extern "C" fn NtMapViewOfSection(
         _ => SECTION_MAP_READ,
     };
     let (sec_ob, _) = match handle::reference_typed::<section::Section>(
-        nk_ntabi::ob::Handle::from_raw(section_handle),
+        section_handle,
         req_access,
         capture::handle_mode(mode),
     ) {
@@ -3173,7 +3176,7 @@ pub fn unmap_view_in_space(space: &AddressSpace, base_va: u64) -> NTSTATUS {
 
 /// [`NtUnmapViewOfSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwunmapviewofsection).
 pub extern "C" fn NtUnmapViewOfSection(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut c_void,
 ) -> NTSTATUS {
     NtUnmapViewOfSectionEx(process_handle, base_address, 0)
@@ -3181,7 +3184,7 @@ pub extern "C" fn NtUnmapViewOfSection(
 
 /// [`NtUnmapViewOfSectionEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwunmapviewofsection).
 pub extern "C" fn NtUnmapViewOfSectionEx(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut c_void,
     _flags: u32,
 ) -> NTSTATUS {
@@ -3295,7 +3298,7 @@ pub extern "C" fn NtAreMappedFilesTheSame(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtFlushVirtualMemory(
-    process_handle: *mut c_void,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut *mut c_void,
     region_size: *mut usize,
     io_status: *mut IO_STATUS_BLOCK,
@@ -3448,7 +3451,7 @@ pub unsafe extern "C" fn NtFlushVirtualMemory(
 /// # Safety
 /// `new_section_size` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtExtendSection(
-    section_handle: *mut c_void,
+    section_handle: nk_ntabi::ob::Handle,
     new_section_size: *mut i64,
 ) -> NTSTATUS {
     let mode = capture::mode();
@@ -3459,7 +3462,7 @@ pub unsafe extern "C" fn NtExtendSection(
         Err(st) => return st,
     };
     let (sec_ob, _) = match handle::reference_typed::<section::Section>(
-        nk_ntabi::ob::Handle::from_raw(section_handle),
+        section_handle,
         SECTION_EXTEND_SIZE,
         capture::handle_mode(mode),
     ) {
@@ -3752,7 +3755,7 @@ pub unsafe extern "C" fn MmCreateSection(
     maximum_size: *const i64,
     section_page_protection: u32,
     allocation_attributes: u32,
-    file_handle: *mut c_void,
+    file_handle: nk_ntabi::ob::Handle,
     file_object: *mut FILE_OBJECT,
 ) -> NTSTATUS {
     if section_object.is_null() {
@@ -3790,7 +3793,7 @@ pub unsafe extern "C" fn MmCreateSection(
         unsafe { section_object.write(raw) };
         return STATUS_SUCCESS;
     }
-    let mut handle_out: *mut c_void = core::ptr::null_mut();
+    let mut handle_out = nk_ntabi::ob::Handle::NULL;
     let st = crate::ke::thread::with_kernel_previous_mode(|| {
         // SAFETY: kernel-mode call with valid pointers per contract.
         unsafe {
@@ -3814,17 +3817,17 @@ pub unsafe extern "C" fn MmCreateSection(
         return st;
     }
     let obj = match handle::reference_typed::<section::Section>(
-        nk_ntabi::ob::Handle::from_raw(handle_out),
+        handle_out,
         0,
         nk_ob::handles::Mode::Kernel,
     ) {
         Ok((r, _)) => r,
         Err(e) => {
-            let _ = handle::close_for(handle_out.addr() as u64, nk_ob::handles::Mode::Kernel);
+            let _ = handle::close_for(handle_out.as_u64(), nk_ob::handles::Mode::Kernel);
             return e;
         }
     };
-    let _ = handle::close_for(handle_out.addr() as u64, nk_ob::handles::Mode::Kernel);
+    let _ = handle::close_for(handle_out.as_u64(), nk_ob::handles::Mode::Kernel);
     // Transfer the single ObRef ownership to the caller (released via ObDereferenceObject).
     let raw = obj.into_typed_raw();
     // SAFETY: per the contract.
@@ -3937,13 +3940,13 @@ pub unsafe extern "C" fn MmUnmapViewOfSection(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtCreateSectionEx(
-    section_handle: *mut *mut c_void,
+    section_handle: *mut nk_ntabi::ob::Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     maximum_size: *const i64,
     section_page_protection: u32,
     allocation_attributes: u32,
-    file_handle: *mut c_void,
+    file_handle: nk_ntabi::ob::Handle,
     _extended_parameters: *mut c_void,
     _extended_parameter_count: u32,
 ) -> NTSTATUS {
@@ -3967,8 +3970,8 @@ pub unsafe extern "C" fn NtCreateSectionEx(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtMapViewOfSectionEx(
-    section_handle: *mut c_void,
-    process_handle: *mut c_void,
+    section_handle: nk_ntabi::ob::Handle,
+    process_handle: nk_ntabi::ob::Handle,
     base_address: *mut *mut c_void,
     section_offset: *mut i64,
     view_size: *mut usize,

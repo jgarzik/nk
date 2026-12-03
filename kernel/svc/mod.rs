@@ -875,7 +875,7 @@ register_services! {
 
     // Memory (`kernel/mm`)
     unsafe Implemented, NtAllocateVirtualMemory => crate::mm::vm::NtAllocateVirtualMemory, ZwAllocateVirtualMemory(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         base_address: *mut *mut c_void,
         zero_bits: usize,
         region_size: *mut usize,
@@ -883,7 +883,7 @@ register_services! {
         protect: u32,
     );
     unsafe Partial, NtAllocateVirtualMemoryEx => crate::mm::vm::NtAllocateVirtualMemoryEx, ZwAllocateVirtualMemoryEx(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         base_address: *mut *mut c_void,
         region_size: *mut usize,
         allocation_type: u32,
@@ -892,20 +892,20 @@ register_services! {
         extended_parameter_count: u32,
     );
     unsafe Implemented, NtFreeVirtualMemory => crate::mm::vm::NtFreeVirtualMemory, ZwFreeVirtualMemory(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         base_address: *mut *mut c_void,
         region_size: *mut usize,
         free_type: u32,
     );
     unsafe Implemented, NtProtectVirtualMemory => crate::mm::vm::NtProtectVirtualMemory, ZwProtectVirtualMemory(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         base_address: *mut *mut c_void,
         region_size: *mut usize,
         new_protect: u32,
         old_protect: *mut u32,
     );
     unsafe Partial, NtQueryVirtualMemory => crate::mm::vm::NtQueryVirtualMemory, ZwQueryVirtualMemory(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         base_address: *const c_void,
         memory_information_class: u32,
         memory_information: *mut c_void,
@@ -913,7 +913,7 @@ register_services! {
         return_length: *mut usize,
     );
     unsafe Partial, NtSetInformationVirtualMemory => crate::mm::vm::NtSetInformationVirtualMemory, ZwSetInformationVirtualMemory(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         vm_information_class: u32,
         number_of_entries: usize,
         virtual_addresses: *const nk_ntabi::mm::MEMORY_RANGE_ENTRY,
@@ -921,43 +921,43 @@ register_services! {
         vm_information_length: usize,
     );
     unsafe Implemented, NtReadVirtualMemory => crate::mm::vm::NtReadVirtualMemory, ZwReadVirtualMemory(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         base_address: *const c_void,
         buffer: *mut c_void,
         number_of_bytes_to_read: usize,
         number_of_bytes_read: *mut usize,
     );
     unsafe Implemented, NtWriteVirtualMemory => crate::mm::vm::NtWriteVirtualMemory, ZwWriteVirtualMemory(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         base_address: *mut c_void,
         buffer: *const c_void,
         number_of_bytes_to_write: usize,
         number_of_bytes_written: *mut usize,
     );
     unsafe Partial, NtCreateSection => crate::mm::view::NtCreateSection, ZwCreateSection(
-        section_handle: *mut *mut c_void,
+        section_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES,
         maximum_size: *const i64,
         section_page_protection: u32,
         allocation_attributes: u32,
-        file_handle: *mut c_void,
+        file_handle: nk_ntabi::ob::Handle,
     );
     unsafe Implemented, NtOpenSection => crate::mm::view::NtOpenSection, ZwOpenSection(
-        section_handle: *mut *mut c_void,
+        section_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES,
     );
     unsafe Implemented, NtQuerySection => crate::mm::view::NtQuerySection, ZwQuerySection(
-        section_handle: *mut c_void,
+        section_handle: nk_ntabi::ob::Handle,
         section_information_class: u32,
         section_information: *mut c_void,
         section_information_length: usize,
         return_length: *mut usize,
     );
     unsafe Partial, NtMapViewOfSection => crate::mm::view::NtMapViewOfSection, ZwMapViewOfSection(
-        section_handle: *mut c_void,
-        process_handle: *mut c_void,
+        section_handle: nk_ntabi::ob::Handle,
+        process_handle: nk_ntabi::ob::Handle,
         base_address: *mut *mut c_void,
         zero_bits: usize,
         commit_size: usize,
@@ -968,16 +968,16 @@ register_services! {
         win32_protect: u32,
     );
     safe Implemented, NtUnmapViewOfSection => crate::mm::view::NtUnmapViewOfSection, ZwUnmapViewOfSection(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         base_address: *mut c_void,
     );
     safe Implemented, NtUnmapViewOfSectionEx => crate::mm::view::NtUnmapViewOfSectionEx, ZwUnmapViewOfSectionEx(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         base_address: *mut c_void,
         flags: u32,
     );
     unsafe Implemented, NtFlushVirtualMemory => crate::mm::view::NtFlushVirtualMemory, ZwFlushVirtualMemory(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         base_address: *mut *mut c_void,
         region_size: *mut usize,
         io_status: *mut IO_STATUS_BLOCK,
@@ -987,7 +987,7 @@ register_services! {
         file2_mapped_as_file: *mut c_void,
     );
     unsafe Implemented, NtExtendSection => crate::mm::view::NtExtendSection, ZwExtendSection(
-        section_handle: *mut c_void,
+        section_handle: nk_ntabi::ob::Handle,
         new_section_size: *mut i64,
     );
 
@@ -1134,7 +1134,7 @@ register_services! {
 
     // Process, thread, APC, exception & delay (`kernel/ps`, `kernel/ke`, `kernel/arch`)
     safe Implemented, NtAlertThread => crate::ps::NtAlertThread, ZwAlertThread(
-        thread_handle: *mut c_void,
+        thread_handle: nk_ntabi::ob::Handle,
     );
     safe Implemented, NtAlertThreadByThreadId => crate::ke::thread::NtAlertThreadByThreadId, ZwAlertThreadByThreadId(
         thread_id: *mut c_void,
@@ -1144,7 +1144,7 @@ register_services! {
         timeout: *const i64,
     );
     safe Implemented, NtClose => crate::ps::NtClose, ZwClose(
-        handle: *mut c_void,
+        handle: nk_ntabi::ob::Handle,
     );
     unsafe Implemented, NtContinue => crate::arch::NtContinue, ZwContinue(
         context_record: *const crate::arch::seh::Context,
@@ -1155,10 +1155,10 @@ register_services! {
         continue_argument: *const c_void,
     );
     unsafe Partial, NtCreateThreadEx => crate::ps::info::NtCreateThreadEx, ZwCreateThreadEx(
-        thread_handle: *mut *mut c_void,
+        thread_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES,
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         start_routine: *mut c_void,
         argument: *mut c_void,
         create_flags: u32,
@@ -1185,41 +1185,41 @@ register_services! {
         action: u32,
     );
     unsafe Implemented, NtOpenProcess => crate::ps::NtOpenProcess, ZwOpenProcess(
-        process_handle: *mut *mut c_void,
+        process_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES,
         client_id: *const nk_ntabi::user::CLIENT_ID,
     );
     unsafe Implemented, NtOpenThread => crate::ps::NtOpenThread, ZwOpenThread(
-        thread_handle: *mut *mut c_void,
+        thread_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES,
         client_id: *const nk_ntabi::user::CLIENT_ID,
     );
     unsafe Partial, NtQueryInformationProcess => crate::ps::info::NtQueryInformationProcess, ZwQueryInformationProcess(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         class: u32,
         information: *mut u8,
         length: u32,
         return_length: *mut u32,
     );
     unsafe Partial, NtQueryInformationThread => crate::ps::info::NtQueryInformationThread, ZwQueryInformationThread(
-        thread_handle: *mut c_void,
+        thread_handle: nk_ntabi::ob::Handle,
         class: u32,
         information: *mut u8,
         length: u32,
         return_length: *mut u32,
     );
     safe Implemented, NtQueueApcThread => crate::ke::apc::NtQueueApcThread, ZwQueueApcThread(
-        thread_handle: *mut c_void,
+        thread_handle: nk_ntabi::ob::Handle,
         apc_routine: *mut c_void,
         apc_arg1: *mut c_void,
         apc_arg2: *mut c_void,
         apc_arg3: *mut c_void,
     );
     safe Partial, NtQueueApcThreadEx => crate::ke::apc::NtQueueApcThreadEx, ZwQueueApcThreadEx(
-        thread_handle: *mut c_void,
-        reserve_handle: *mut c_void,
+        thread_handle: nk_ntabi::ob::Handle,
+        reserve_handle: nk_ntabi::ob::Handle,
         apc_routine: *mut c_void,
         apc_arg1: *mut c_void,
         apc_arg2: *mut c_void,
@@ -1236,31 +1236,31 @@ register_services! {
         status: NTSTATUS,
     );
     unsafe Implemented, NtResumeThread => crate::ps::info::NtResumeThread, ZwResumeThread(
-        thread_handle: *mut c_void,
+        thread_handle: nk_ntabi::ob::Handle,
         previous_suspend_count: *mut u32,
     );
     unsafe Partial, NtSetInformationProcess => crate::ps::info::NtSetInformationProcess, ZwSetInformationProcess(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         class: u32,
         information: *const c_void,
         length: u32,
     );
     unsafe Partial, NtSetInformationThread => crate::ps::NtSetInformationThread, ZwSetInformationThread(
-        thread_handle: *mut c_void,
+        thread_handle: nk_ntabi::ob::Handle,
         class: u32,
         information: *const c_void,
         length: u32,
     );
     unsafe Partial, NtSuspendThread => crate::ps::info::NtSuspendThread, ZwSuspendThread(
-        thread_handle: *mut c_void,
+        thread_handle: nk_ntabi::ob::Handle,
         previous_suspend_count: *mut u32,
     );
     safe Partial, NtTerminateProcess => crate::ps::info::NtTerminateProcess, ZwTerminateProcess(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         exit_status: NTSTATUS,
     );
     safe Partial, NtTerminateThread => crate::ps::NtTerminateThread, ZwTerminateThread(
-        thread_handle: *mut c_void,
+        thread_handle: nk_ntabi::ob::Handle,
         exit_status: NTSTATUS,
     );
     safe Implemented, NtTestAlert => crate::ke::apc::NtTestAlert, ZwTestAlert();
@@ -1328,7 +1328,7 @@ register_services! {
         section_size: *mut u32,
     );
     safe Implemented, NtFlushInstructionCache => crate::mm::vm::NtFlushInstructionCache, ZwFlushInstructionCache(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         base_address: *const c_void,
         length: usize,
     );
@@ -1552,34 +1552,34 @@ register_services! {
 
     // Job objects (`kernel/ps/job.rs`) and token setters (`kernel/se/zwtoken.rs`)
     unsafe Implemented, NtCreateJobObject => crate::ps::job::NtCreateJobObject, ZwCreateJobObject(
-        job_handle: *mut *mut c_void,
+        job_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES,
     );
     unsafe Implemented, NtOpenJobObject => crate::ps::job::NtOpenJobObject, ZwOpenJobObject(
-        job_handle: *mut *mut c_void,
+        job_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES,
     );
     safe Implemented, NtAssignProcessToJobObject => crate::ps::job::NtAssignProcessToJobObject, ZwAssignProcessToJobObject(
-        job_handle: *mut c_void,
-        process_handle: *mut c_void,
+        job_handle: nk_ntabi::ob::Handle,
+        process_handle: nk_ntabi::ob::Handle,
     );
     unsafe Implemented, NtQueryInformationJobObject => crate::ps::job::NtQueryInformationJobObject, ZwQueryInformationJobObject(
-        job_handle: *mut c_void,
+        job_handle: nk_ntabi::ob::Handle,
         info_class: u32,
         info: *mut u8,
         length: u32,
         return_length: *mut u32,
     );
     unsafe Implemented, NtSetInformationJobObject => crate::ps::job::NtSetInformationJobObject, ZwSetInformationJobObject(
-        job_handle: *mut c_void,
+        job_handle: nk_ntabi::ob::Handle,
         info_class: u32,
         info: *const u8,
         length: u32,
     );
     safe Implemented, NtTerminateJobObject => crate::ps::job::NtTerminateJobObject, ZwTerminateJobObject(
-        job_handle: *mut c_void,
+        job_handle: nk_ntabi::ob::Handle,
         exit_status: NTSTATUS,
     );
     unsafe Partial, NtSetInformationToken => crate::se::zwtoken::NtSetInformationToken, ZwSetInformationToken(
@@ -1591,8 +1591,8 @@ register_services! {
 
     // User process creation and session-manager support syscalls
     unsafe Implemented, NtCreateUserProcess => crate::ps::create::NtCreateUserProcess, ZwCreateUserProcess(
-        process_handle: *mut *mut c_void,
-        thread_handle: *mut *mut c_void,
+        process_handle: *mut nk_ntabi::ob::Handle,
+        thread_handle: *mut nk_ntabi::ob::Handle,
         process_desired_access: u32,
         thread_desired_access: u32,
         process_object_attributes: *const OBJECT_ATTRIBUTES,
@@ -1753,12 +1753,12 @@ register_services! {
         required_buffer_length: *mut u32,
     );
     unsafe Implemented, NtOpenSession => crate::ps::session::NtOpenSession, ZwOpenSession(
-        session_handle: *mut *mut c_void,
+        session_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES,
     );
     unsafe Implemented, NtNotifyChangeSession => crate::ps::session::NtNotifyChangeSession, ZwNotifyChangeSession(
-        session_handle: *mut c_void,
+        session_handle: nk_ntabi::ob::Handle,
         change_sequence_number: u32,
         change_time_stamp: *const i64,
         event: u32,
@@ -1768,19 +1768,19 @@ register_services! {
         payload_size: u32,
     );
     unsafe Implemented, NtGetNextProcess => crate::ps::info::NtGetNextProcess, ZwGetNextProcess(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         desired_access: u32,
         handle_attributes: u32,
         flags: u32,
-        new_process_handle: *mut *mut c_void,
+        new_process_handle: *mut nk_ntabi::ob::Handle,
     );
     unsafe Implemented, NtGetNextThread => crate::ps::info::NtGetNextThread, ZwGetNextThread(
-        process_handle: *mut c_void,
-        thread_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
+        thread_handle: nk_ntabi::ob::Handle,
         desired_access: u32,
         handle_attributes: u32,
         flags: u32,
-        new_thread_handle: *mut *mut c_void,
+        new_thread_handle: *mut nk_ntabi::ob::Handle,
     );
     safe Implemented, NtQueryDebugFilterState => crate::kd::NtQueryDebugFilterState, ZwQueryDebugFilterState(
         component_id: u32,
@@ -1792,8 +1792,8 @@ register_services! {
         state: u8,
     );
     unsafe Partial, NtManagePartition => crate::mm::vm::NtManagePartition, ZwManagePartition(
-        target_handle: *mut c_void,
-        source_handle: *mut c_void,
+        target_handle: nk_ntabi::ob::Handle,
+        source_handle: nk_ntabi::ob::Handle,
         partition_information_class: u32,
         partition_information: *mut c_void,
         partition_information_length: u32,
@@ -1946,7 +1946,7 @@ register_services! {
     unsafe Partial, NtPrivilegeObjectAuditAlarm => crate::se::audit::NtPrivilegeObjectAuditAlarm, ZwPrivilegeObjectAuditAlarm(
         subsystem_name: *const UNICODE_STRING,
         handle_id: *mut c_void,
-        client_token: *mut c_void,
+        client_token: nk_ntabi::ob::Handle,
         desired_access: u32,
         privileges: *const PRIVILEGE_SET,
         access_granted: u8,
@@ -1954,7 +1954,7 @@ register_services! {
     unsafe Partial, NtPrivilegedServiceAuditAlarm => crate::se::audit::NtPrivilegedServiceAuditAlarm, ZwPrivilegedServiceAuditAlarm(
         subsystem_name: *const UNICODE_STRING,
         service_name: *const UNICODE_STRING,
-        client_token: *mut c_void,
+        client_token: nk_ntabi::ob::Handle,
         privileges: *const PRIVILEGE_SET,
         access_granted: u8,
     );
@@ -1997,8 +1997,8 @@ register_services! {
         due_time: *const i64,
     );
     safe Implemented, NtIsProcessInJob => crate::ps::job::NtIsProcessInJob, ZwIsProcessInJob(
-        process_handle: *mut c_void,
-        job_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
+        job_handle: nk_ntabi::ob::Handle,
     );
     unsafe Implemented, NtCreateDirectoryObjectEx => crate::ob::directory::NtCreateDirectoryObjectEx, ZwCreateDirectoryObjectEx(
         directory_handle: *mut Handle,
@@ -2061,19 +2061,19 @@ register_services! {
         return_len: *mut u32,
     );
     unsafe Partial, NtCreateSectionEx => crate::mm::view::NtCreateSectionEx, ZwCreateSectionEx(
-        section_handle: *mut *mut c_void,
+        section_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES,
         maximum_size: *const i64,
         section_page_protection: u32,
         allocation_attributes: u32,
-        file_handle: *mut c_void,
+        file_handle: nk_ntabi::ob::Handle,
         extended_parameters: *mut c_void,
         extended_parameter_count: u32,
     );
     unsafe Partial, NtMapViewOfSectionEx => crate::mm::view::NtMapViewOfSectionEx, ZwMapViewOfSectionEx(
-        section_handle: *mut c_void,
-        process_handle: *mut c_void,
+        section_handle: nk_ntabi::ob::Handle,
+        process_handle: nk_ntabi::ob::Handle,
         base_address: *mut *mut c_void,
         section_offset: *mut i64,
         view_size: *mut usize,
@@ -2179,19 +2179,19 @@ register_services! {
         second: u8,
     );
     unsafe Implemented, NtLockVirtualMemory => crate::mm::vm::NtLockVirtualMemory, ZwLockVirtualMemory(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         base_address: *mut *mut c_void,
         region_size: *mut usize,
         map_type: u32,
     );
     unsafe Implemented, NtUnlockVirtualMemory => crate::mm::vm::NtUnlockVirtualMemory, ZwUnlockVirtualMemory(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         base_address: *mut *mut c_void,
         region_size: *mut usize,
         map_type: u32,
     );
     unsafe Implemented, NtGetWriteWatch => crate::mm::vm::NtGetWriteWatch, ZwGetWriteWatch(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         flags: u32,
         base_address: *mut c_void,
         region_size: usize,
@@ -2200,18 +2200,18 @@ register_services! {
         granularity: *mut u32,
     );
     safe Implemented, NtResetWriteWatch => crate::mm::vm::NtResetWriteWatch, ZwResetWriteWatch(
-        process_handle: *mut c_void,
+        process_handle: nk_ntabi::ob::Handle,
         base_address: *mut c_void,
         region_size: usize,
     );
     unsafe Partial, NtOpenPartition => crate::mm::vm::NtOpenPartition, ZwOpenPartition(
-        partition_handle: *mut *mut c_void,
+        partition_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES,
     );
     // ---- Kernel Transaction Manager (KTM) ----
     unsafe Implemented, NtCreateTransactionManager => crate::tm::syscalls::NtCreateTransactionManager, ZwCreateTransactionManager(
-        tm_handle: *mut *mut c_void,
+        tm_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES,
         log_file_name: *const UNICODE_STRING,
@@ -2219,7 +2219,7 @@ register_services! {
         commit_strength: u32,
     );
     unsafe Implemented, NtOpenTransactionManager => crate::tm::syscalls::NtOpenTransactionManager, ZwOpenTransactionManager(
-        tm_handle: *mut *mut c_void,
+        tm_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES,
         log_file_name: *const UNICODE_STRING,
@@ -2227,23 +2227,23 @@ register_services! {
         open_options: u32,
     );
     unsafe Implemented, NtQueryInformationTransactionManager => crate::tm::syscalls::NtQueryInformationTransactionManager, ZwQueryInformationTransactionManager(
-        tm_handle: *mut c_void,
+        tm_handle: nk_ntabi::ob::Handle,
         info_class: u32,
         info_buf: *mut u8,
         info_len: u32,
         return_len: *mut u32,
     );
     unsafe Implemented, NtSetInformationTransactionManager => crate::tm::syscalls::NtSetInformationTransactionManager, ZwSetInformationTransactionManager(
-        tm_handle: *mut c_void,
+        tm_handle: nk_ntabi::ob::Handle,
         info_class: u32,
         info_buf: *const u8,
         info_len: u32,
     );
     unsafe Implemented, NtRecoverTransactionManager => crate::tm::syscalls::NtRecoverTransactionManager, ZwRecoverTransactionManager(
-        tm_handle: *mut c_void,
+        tm_handle: nk_ntabi::ob::Handle,
     );
     unsafe Implemented, NtRollforwardTransactionManager => crate::tm::syscalls::NtRollforwardTransactionManager, ZwRollforwardTransactionManager(
-        tm_handle: *mut c_void,
+        tm_handle: nk_ntabi::ob::Handle,
         tm_virtual_clock: *const i64,
     );
     unsafe Implemented, NtRenameTransactionManager => crate::tm::syscalls::NtRenameTransactionManager, ZwRenameTransactionManager(
@@ -2251,39 +2251,39 @@ register_services! {
         existing_tm_guid: *const nk_ntabi::etw::GUID,
     );
     unsafe Implemented, NtCreateResourceManager => crate::tm::syscalls::NtCreateResourceManager, ZwCreateResourceManager(
-        rm_handle: *mut *mut c_void,
+        rm_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
-        tm_handle: *mut c_void,
+        tm_handle: nk_ntabi::ob::Handle,
         rm_guid: *const nk_ntabi::etw::GUID,
         object_attributes: *const OBJECT_ATTRIBUTES,
         create_options: u32,
         description: *const UNICODE_STRING,
     );
     unsafe Implemented, NtOpenResourceManager => crate::tm::syscalls::NtOpenResourceManager, ZwOpenResourceManager(
-        rm_handle: *mut *mut c_void,
+        rm_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
-        tm_handle: *mut c_void,
+        tm_handle: nk_ntabi::ob::Handle,
         rm_guid: *const nk_ntabi::etw::GUID,
         object_attributes: *const OBJECT_ATTRIBUTES,
     );
     unsafe Implemented, NtQueryInformationResourceManager => crate::tm::syscalls::NtQueryInformationResourceManager, ZwQueryInformationResourceManager(
-        rm_handle: *mut c_void,
+        rm_handle: nk_ntabi::ob::Handle,
         info_class: u32,
         info_buf: *mut u8,
         info_len: u32,
         return_len: *mut u32,
     );
     unsafe Implemented, NtSetInformationResourceManager => crate::tm::syscalls::NtSetInformationResourceManager, ZwSetInformationResourceManager(
-        rm_handle: *mut c_void,
+        rm_handle: nk_ntabi::ob::Handle,
         info_class: u32,
         info_buf: *const u8,
         info_len: u32,
     );
     unsafe Implemented, NtRecoverResourceManager => crate::tm::syscalls::NtRecoverResourceManager, ZwRecoverResourceManager(
-        rm_handle: *mut c_void,
+        rm_handle: nk_ntabi::ob::Handle,
     );
     unsafe Implemented, NtGetNotificationResourceManager => crate::tm::syscalls::NtGetNotificationResourceManager, ZwGetNotificationResourceManager(
-        rm_handle: *mut c_void,
+        rm_handle: nk_ntabi::ob::Handle,
         transaction_notification: *mut u8,
         notification_length: u32,
         timeout: *const i64,
@@ -2292,11 +2292,11 @@ register_services! {
         async_context: usize,
     );
     unsafe Implemented, NtCreateTransaction => crate::tm::syscalls::NtCreateTransaction, ZwCreateTransaction(
-        tx_handle: *mut *mut c_void,
+        tx_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES,
         uow: *const nk_ntabi::etw::GUID,
-        tm_handle: *mut c_void,
+        tm_handle: nk_ntabi::ob::Handle,
         create_options: u32,
         isolation_level: u32,
         isolation_flags: u32,
@@ -2304,54 +2304,54 @@ register_services! {
         description: *const UNICODE_STRING,
     );
     unsafe Implemented, NtOpenTransaction => crate::tm::syscalls::NtOpenTransaction, ZwOpenTransaction(
-        tx_handle: *mut *mut c_void,
+        tx_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES,
         uow: *const nk_ntabi::etw::GUID,
-        tm_handle: *mut c_void,
+        tm_handle: nk_ntabi::ob::Handle,
     );
     unsafe Implemented, NtCommitTransaction => crate::tm::syscalls::NtCommitTransaction, ZwCommitTransaction(
-        tx_handle: *mut c_void,
+        tx_handle: nk_ntabi::ob::Handle,
         wait: u8,
     );
     unsafe Implemented, NtRollbackTransaction => crate::tm::syscalls::NtRollbackTransaction, ZwRollbackTransaction(
-        tx_handle: *mut c_void,
+        tx_handle: nk_ntabi::ob::Handle,
         wait: u8,
     );
     unsafe Partial, NtCreateRegistryTransaction => crate::tm::syscalls::NtCreateRegistryTransaction, ZwCreateRegistryTransaction(
-        tx_handle: *mut *mut c_void,
+        tx_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES,
         create_options: u32,
     );
     unsafe Partial, NtOpenRegistryTransaction => crate::tm::syscalls::NtOpenRegistryTransaction, ZwOpenRegistryTransaction(
-        tx_handle: *mut *mut c_void,
+        tx_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES,
     );
     unsafe Partial, NtCommitRegistryTransaction => crate::tm::syscalls::NtCommitRegistryTransaction, ZwCommitRegistryTransaction(
-        tx_handle: *mut c_void,
+        tx_handle: nk_ntabi::ob::Handle,
         flags: u32,
     );
     unsafe Partial, NtRollbackRegistryTransaction => crate::tm::syscalls::NtRollbackRegistryTransaction, ZwRollbackRegistryTransaction(
-        tx_handle: *mut c_void,
+        tx_handle: nk_ntabi::ob::Handle,
         flags: u32,
     );
     unsafe Implemented, NtQueryInformationTransaction => crate::tm::syscalls::NtQueryInformationTransaction, ZwQueryInformationTransaction(
-        tx_handle: *mut c_void,
+        tx_handle: nk_ntabi::ob::Handle,
         info_class: u32,
         info_buf: *mut u8,
         info_len: u32,
         return_len: *mut u32,
     );
     unsafe Implemented, NtSetInformationTransaction => crate::tm::syscalls::NtSetInformationTransaction, ZwSetInformationTransaction(
-        tx_handle: *mut c_void,
+        tx_handle: nk_ntabi::ob::Handle,
         info_class: u32,
         info_buf: *const u8,
         info_len: u32,
     );
     unsafe Implemented, NtEnumerateTransactionObject => crate::tm::syscalls::NtEnumerateTransactionObject, ZwEnumerateTransactionObject(
-        root_object_handle: *mut c_void,
+        root_object_handle: nk_ntabi::ob::Handle,
         query_type: u32,
         object_cursor: *mut u8,
         cursor_length: u32,
@@ -2363,77 +2363,77 @@ register_services! {
     );
     safe Implemented, NtThawTransactions => crate::tm::syscalls::NtThawTransactions, ZwThawTransactions();
     unsafe Implemented, NtCreateEnlistment => crate::tm::syscalls::NtCreateEnlistment, ZwCreateEnlistment(
-        en_handle: *mut *mut c_void,
+        en_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
-        rm_handle: *mut c_void,
-        tx_handle: *mut c_void,
+        rm_handle: nk_ntabi::ob::Handle,
+        tx_handle: nk_ntabi::ob::Handle,
         object_attributes: *const OBJECT_ATTRIBUTES,
         create_options: u32,
         notification_mask: u32,
         enlistment_key: *mut c_void,
     );
     unsafe Implemented, NtOpenEnlistment => crate::tm::syscalls::NtOpenEnlistment, ZwOpenEnlistment(
-        en_handle: *mut *mut c_void,
+        en_handle: *mut nk_ntabi::ob::Handle,
         desired_access: u32,
-        rm_handle: *mut c_void,
+        rm_handle: nk_ntabi::ob::Handle,
         en_guid: *const nk_ntabi::etw::GUID,
         object_attributes: *const OBJECT_ATTRIBUTES,
     );
     unsafe Implemented, NtQueryInformationEnlistment => crate::tm::syscalls::NtQueryInformationEnlistment, ZwQueryInformationEnlistment(
-        en_handle: *mut c_void,
+        en_handle: nk_ntabi::ob::Handle,
         info_class: u32,
         info_buf: *mut u8,
         info_len: u32,
         return_len: *mut u32,
     );
     unsafe Implemented, NtSetInformationEnlistment => crate::tm::syscalls::NtSetInformationEnlistment, ZwSetInformationEnlistment(
-        en_handle: *mut c_void,
+        en_handle: nk_ntabi::ob::Handle,
         info_class: u32,
         info_buf: *const u8,
         info_len: u32,
     );
     unsafe Implemented, NtPrePrepareComplete => crate::tm::syscalls::NtPrePrepareComplete, ZwPrePrepareComplete(
-        en_handle: *mut c_void,
+        en_handle: nk_ntabi::ob::Handle,
         tm_virtual_clock: *const i64,
     );
     unsafe Implemented, NtPrepareComplete => crate::tm::syscalls::NtPrepareComplete, ZwPrepareComplete(
-        en_handle: *mut c_void,
+        en_handle: nk_ntabi::ob::Handle,
         tm_virtual_clock: *const i64,
     );
     unsafe Implemented, NtCommitComplete => crate::tm::syscalls::NtCommitComplete, ZwCommitComplete(
-        en_handle: *mut c_void,
+        en_handle: nk_ntabi::ob::Handle,
         tm_virtual_clock: *const i64,
     );
     unsafe Implemented, NtRollbackComplete => crate::tm::syscalls::NtRollbackComplete, ZwRollbackComplete(
-        en_handle: *mut c_void,
+        en_handle: nk_ntabi::ob::Handle,
         tm_virtual_clock: *const i64,
     );
     unsafe Implemented, NtRollbackEnlistment => crate::tm::syscalls::NtRollbackEnlistment, ZwRollbackEnlistment(
-        en_handle: *mut c_void,
+        en_handle: nk_ntabi::ob::Handle,
         tm_virtual_clock: *const i64,
     );
     unsafe Implemented, NtReadOnlyEnlistment => crate::tm::syscalls::NtReadOnlyEnlistment, ZwReadOnlyEnlistment(
-        en_handle: *mut c_void,
+        en_handle: nk_ntabi::ob::Handle,
         tm_virtual_clock: *const i64,
     );
     unsafe Implemented, NtRecoverEnlistment => crate::tm::syscalls::NtRecoverEnlistment, ZwRecoverEnlistment(
-        en_handle: *mut c_void,
+        en_handle: nk_ntabi::ob::Handle,
         enlistment_key: *mut c_void,
     );
     unsafe Implemented, NtSinglePhaseReject => crate::tm::syscalls::NtSinglePhaseReject, ZwSinglePhaseReject(
-        en_handle: *mut c_void,
+        en_handle: nk_ntabi::ob::Handle,
         tm_virtual_clock: *const i64,
     );
     unsafe Implemented, NtPrePrepareEnlistment => crate::tm::syscalls::NtPrePrepareEnlistment, ZwPrePrepareEnlistment(
-        en_handle: *mut c_void,
+        en_handle: nk_ntabi::ob::Handle,
         tm_virtual_clock: *const i64,
     );
     unsafe Implemented, NtPrepareEnlistment => crate::tm::syscalls::NtPrepareEnlistment, ZwPrepareEnlistment(
-        en_handle: *mut c_void,
+        en_handle: nk_ntabi::ob::Handle,
         tm_virtual_clock: *const i64,
     );
     unsafe Implemented, NtCommitEnlistment => crate::tm::syscalls::NtCommitEnlistment, ZwCommitEnlistment(
-        en_handle: *mut c_void,
+        en_handle: nk_ntabi::ob::Handle,
         tm_virtual_clock: *const i64,
     );
 }
@@ -2541,7 +2541,7 @@ pub fn self_test() -> Result<(), &'static str> {
         }
         // Calling a Zw* thunk from UserMode must enter Nt* with KernelMode and
         // restore UserMode on return.
-        let status = zw::ZwClose(core::ptr::with_exposed_provenance_mut(0x7FFC));
+        let status = zw::ZwClose(nk_ntabi::ob::Handle::from_usize(0x7FFC));
         if status != STATUS_INVALID_HANDLE {
             return Err("ZwClose on an invalid handle did not return STATUS_INVALID_HANDLE");
         }
@@ -2572,22 +2572,20 @@ pub fn self_test() -> Result<(), &'static str> {
             return Err("SYSTEM user-mode check on default device SD did not grant GENERIC_READ");
         }
         // Impersonate anonymous token: not in SYSTEM/Admins/World, so denied.
-        let current = (-2isize) as *mut c_void;
-        if crate::se::impersonate::ZwImpersonateAnonymousToken(nk_ntabi::ob::Handle::CURRENT_THREAD)
-            != 0
-        {
+        let current = nk_ntabi::ob::Handle::CURRENT_THREAD;
+        if crate::se::impersonate::ZwImpersonateAnonymousToken(current) != 0 {
             return Err("ZwImpersonateAnonymousToken failed");
         }
         // SAFETY: `dev` holds a reference to `\Device\RawDisk`.
         let denied = unsafe { crate::ob::check_access(dev.body(), 0x8000_0000, USER_MODE, false) };
-        let null_tok: *mut c_void = core::ptr::null_mut();
+        let null_tok = nk_ntabi::ob::Handle::NULL;
         // SAFETY: clearing impersonation token on current thread.
         let _ = unsafe {
             crate::ps::ZwSetInformationThread(
                 current,
                 5, // ThreadImpersonationToken
                 (&raw const null_tok).cast(),
-                size_of::<*mut c_void>() as u32,
+                size_of::<nk_ntabi::ob::Handle>() as u32,
             )
         };
         if denied != Err(nk_ntabi::status::STATUS_ACCESS_DENIED) {
@@ -2646,17 +2644,17 @@ pub fn self_test() -> Result<(), &'static str> {
         let mut h = core::ptr::null_mut();
         // SAFETY: valid local `OBJECT_ATTRIBUTES` and output slot.
         if unsafe { zw::ZwAlpcCreatePort(&raw mut h, &raw const oa, core::ptr::null_mut()) } != 0
-            || zw::ZwClose(h) != 0
+            || zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h)) != 0
         {
             return Err("named ALPC port create+close failed");
         }
         let mut job_name: alloc::vec::Vec<u16> =
             "\\BaseNamedObjects\\NkSvcJobRef".encode_utf16().collect();
         let oa = make_oa(&mut job_name, &mut us);
-        h = core::ptr::null_mut();
+        let mut job_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid local `OBJECT_ATTRIBUTES` and output slot.
-        if unsafe { zw::ZwCreateJobObject(&raw mut h, 0x001F_001F, &raw const oa) } != 0
-            || zw::ZwClose(h) != 0
+        if unsafe { zw::ZwCreateJobObject(&raw mut job_h, 0x001F_001F, &raw const oa) } != 0
+            || zw::ZwClose(job_h) != 0
         {
             return Err("named Job object create+close failed");
         }
@@ -2666,7 +2664,7 @@ pub fn self_test() -> Result<(), &'static str> {
         h = core::ptr::null_mut();
         // SAFETY: valid local `OBJECT_ATTRIBUTES` and output slot.
         if unsafe { zw::ZwCreateIoCompletion(&raw mut h, 0x001F_0003, &raw const oa, 0) } != 0
-            || zw::ZwClose(h) != 0
+            || zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h)) != 0
         {
             return Err("named IoCompletion create+close failed");
         }

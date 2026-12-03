@@ -505,7 +505,7 @@ fn parse_session_id_from_name(wide: &[u16]) -> Option<u32> {
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn NtOpenSession(
-    session_handle: *mut *mut c_void,
+    session_handle: *mut nk_ntabi::ob::Handle,
     desired_access: u32,
     object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -636,7 +636,10 @@ pub unsafe extern "C" fn NtOpenSession(
         Err(st) => return st,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write(session_handle, h as *mut c_void, mode) } {
+    let wr = unsafe {
+        crate::svc::capture::write(session_handle, nk_ntabi::ob::Handle::from_u64(h), mode)
+    };
+    if let Err(st) = wr {
         let _ = crate::ob::handle::close_for(h, crate::svc::capture::handle_mode(mode));
         return st;
     }
@@ -650,7 +653,7 @@ pub unsafe extern "C" fn NtOpenSession(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(non_snake_case, clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtNotifyChangeSession(
-    session_handle: *mut c_void,
+    session_handle: nk_ntabi::ob::Handle,
     change_sequence_number: u32,
     change_time_stamp: *const i64,
     event: u32,
@@ -697,7 +700,7 @@ pub unsafe extern "C" fn NtNotifyChangeSession(
         0
     };
     let (held, _) = match crate::ob::handle::reference_typed::<SessionObject>(
-        nk_ntabi::ob::Handle::from_raw(session_handle),
+        session_handle,
         req_access,
         crate::svc::capture::handle_mode(mode),
     ) {

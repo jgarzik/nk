@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use nk_ntabi::etw::GUID;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ke::KEVENT;
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
 use nk_tm::state::TransactionMachine;
 
@@ -65,7 +65,7 @@ unsafe fn finish_ktm_create(
     oa_attrs: u32,
     explicit_sd: *const c_void,
     mode: i8,
-    out_handle: *mut *mut c_void,
+    out_handle: *mut Handle,
     publish: impl FnOnce(),
 ) -> NTSTATUS {
     // SAFETY: `body` is owned by `ob` until consumed or dropped on error.
@@ -98,13 +98,8 @@ unsafe fn finish_ktm_create(
     };
     drop(ob);
     // SAFETY: per caller contract.
-    if let Err(st) = unsafe {
-        capture::write(
-            out_handle,
-            core::ptr::with_exposed_provenance_mut(h as usize),
-            mode,
-        )
-    } {
+    let wr = unsafe { capture::write(out_handle, Handle::from_u64(h), mode) };
+    if let Err(st) = wr {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
@@ -123,7 +118,7 @@ unsafe fn finish_ktm_open(
     desired_access: u32,
     oa_attrs: u32,
     mode: i8,
-    out_handle: *mut *mut c_void,
+    out_handle: *mut Handle,
 ) -> NTSTATUS {
     // SAFETY: `ob` owns the lookup reference on `body`.
     let ob = unsafe { object::ObRef::adopt(body) };
@@ -141,13 +136,8 @@ unsafe fn finish_ktm_open(
     };
     drop(ob);
     // SAFETY: per caller contract.
-    if let Err(st) = unsafe {
-        capture::write(
-            out_handle,
-            core::ptr::with_exposed_provenance_mut(h as usize),
-            mode,
-        )
-    } {
+    let wr = unsafe { capture::write(out_handle, Handle::from_u64(h), mode) };
+    if let Err(st) = wr {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
@@ -179,16 +169,11 @@ unsafe fn open_ktm_handle(
 /// Reference a KTM object from a handle, verifying its expected `ObjectType`
 /// and operation-specific `desired_access` mask.
 fn ref_handle<T: object::TypedBody>(
-    h: *mut c_void,
+    h: Handle,
     desired_access: u32,
     mode: i8,
 ) -> Result<object::ObRef<T>, NTSTATUS> {
-    handle::reference_typed::<T>(
-        nk_ntabi::ob::Handle::from_raw(h),
-        desired_access,
-        capture::handle_mode(mode),
-    )
-    .map(|(r, _)| r)
+    handle::reference_typed::<T>(h, desired_access, capture::handle_mode(mode)).map(|(r, _)| r)
 }
 
 /// Capture an optional `UNICODE_STRING` into a `Vec<u16>` via the canonical
@@ -208,7 +193,7 @@ unsafe fn capture_opt_unicode(us: *const UNICODE_STRING, mode: i8) -> Result<Vec
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreateTransactionManager(
-    tm_handle: *mut *mut c_void,
+    tm_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     log_file_name: *const UNICODE_STRING,
@@ -281,7 +266,7 @@ pub unsafe extern "C" fn NtCreateTransactionManager(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenTransactionManager(
-    tm_handle: *mut *mut c_void,
+    tm_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     _log_file_name: *const UNICODE_STRING,
@@ -336,7 +321,7 @@ pub unsafe extern "C" fn NtOpenTransactionManager(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQueryInformationTransactionManager(
-    tm_handle: *mut c_void,
+    tm_handle: Handle,
     info_class: u32,
     info_buf: *mut u8,
     info_len: u32,
@@ -415,7 +400,7 @@ pub unsafe extern "C" fn NtQueryInformationTransactionManager(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetInformationTransactionManager(
-    tm_handle: *mut c_void,
+    tm_handle: Handle,
     info_class: u32,
     _info_buf: *const u8,
     _info_len: u32,
@@ -441,7 +426,7 @@ pub unsafe extern "C" fn NtSetInformationTransactionManager(
 ///
 /// # Safety
 /// `tm_handle` is a valid TM handle.
-pub unsafe extern "C" fn NtRecoverTransactionManager(tm_handle: *mut c_void) -> NTSTATUS {
+pub unsafe extern "C" fn NtRecoverTransactionManager(tm_handle: Handle) -> NTSTATUS {
     let mode = capture::mode();
     let body = match ref_handle::<TransactionManager>(tm_handle, TRANSACTIONMANAGER_RECOVER, mode) {
         Ok(b) => b,
@@ -456,7 +441,7 @@ pub unsafe extern "C" fn NtRecoverTransactionManager(tm_handle: *mut c_void) -> 
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtRollforwardTransactionManager(
-    tm_handle: *mut c_void,
+    tm_handle: Handle,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     let mode = capture::mode();
@@ -505,9 +490,9 @@ pub unsafe extern "C" fn NtRenameTransactionManager(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtCreateResourceManager(
-    rm_handle: *mut *mut c_void,
+    rm_handle: *mut Handle,
     desired_access: u32,
-    tm_handle: *mut c_void,
+    tm_handle: Handle,
     rm_guid: *const GUID,
     object_attributes: *const OBJECT_ATTRIBUTES,
     create_options: u32,
@@ -592,9 +577,9 @@ pub unsafe extern "C" fn NtCreateResourceManager(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenResourceManager(
-    rm_handle: *mut *mut c_void,
+    rm_handle: *mut Handle,
     desired_access: u32,
-    tm_handle: *mut c_void,
+    tm_handle: Handle,
     rm_guid: *const GUID,
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -656,7 +641,7 @@ pub unsafe extern "C" fn NtOpenResourceManager(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQueryInformationResourceManager(
-    rm_handle: *mut c_void,
+    rm_handle: Handle,
     info_class: u32,
     info_buf: *mut u8,
     info_len: u32,
@@ -717,7 +702,7 @@ pub unsafe extern "C" fn NtQueryInformationResourceManager(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetInformationResourceManager(
-    rm_handle: *mut c_void,
+    rm_handle: Handle,
     info_class: u32,
     _info_buf: *const u8,
     _info_len: u32,
@@ -738,7 +723,7 @@ pub unsafe extern "C" fn NtSetInformationResourceManager(
 ///
 /// # Safety
 /// `rm_handle` is a valid RM handle.
-pub unsafe extern "C" fn NtRecoverResourceManager(rm_handle: *mut c_void) -> NTSTATUS {
+pub unsafe extern "C" fn NtRecoverResourceManager(rm_handle: Handle) -> NTSTATUS {
     let mode = capture::mode();
     let body = match ref_handle::<ResourceManager>(rm_handle, RESOURCEMANAGER_RECOVER, mode) {
         Ok(b) => b,
@@ -754,7 +739,7 @@ pub unsafe extern "C" fn NtRecoverResourceManager(rm_handle: *mut c_void) -> NTS
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtGetNotificationResourceManager(
-    rm_handle: *mut c_void,
+    rm_handle: Handle,
     transaction_notification: *mut u8,
     notification_length: u32,
     timeout: *const i64,
@@ -911,11 +896,11 @@ pub unsafe extern "C" fn NtGetNotificationResourceManager(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtCreateTransaction(
-    tx_handle: *mut *mut c_void,
+    tx_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     uow: *const GUID,
-    tm_handle: *mut c_void,
+    tm_handle: Handle,
     _create_options: u32,
     isolation_level: u32,
     isolation_flags: u32,
@@ -1020,11 +1005,11 @@ pub unsafe extern "C" fn NtCreateTransaction(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenTransaction(
-    tx_handle: *mut *mut c_void,
+    tx_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     uow: *const GUID,
-    _tm_handle: *mut c_void,
+    _tm_handle: Handle,
 ) -> NTSTATUS {
     let mode = capture::mode();
     if uow.is_null() {
@@ -1073,7 +1058,7 @@ pub unsafe extern "C" fn NtOpenTransaction(
 ///
 /// # Safety
 /// `tx_handle` is a valid transaction handle.
-pub unsafe extern "C" fn NtCommitTransaction(tx_handle: *mut c_void, wait: u8) -> NTSTATUS {
+pub unsafe extern "C" fn NtCommitTransaction(tx_handle: Handle, wait: u8) -> NTSTATUS {
     let mode = capture::mode();
     let body = match ref_handle::<Transaction>(tx_handle, TRANSACTION_COMMIT, mode) {
         Ok(b) => b,
@@ -1120,7 +1105,7 @@ pub unsafe extern "C" fn NtCommitTransaction(tx_handle: *mut c_void, wait: u8) -
 ///
 /// # Safety
 /// `tx_handle` is a valid transaction handle.
-pub unsafe extern "C" fn NtRollbackTransaction(tx_handle: *mut c_void, wait: u8) -> NTSTATUS {
+pub unsafe extern "C" fn NtRollbackTransaction(tx_handle: Handle, wait: u8) -> NTSTATUS {
     let mode = capture::mode();
     let body = match ref_handle::<Transaction>(tx_handle, TRANSACTION_ROLLBACK, mode) {
         Ok(b) => b,
@@ -1159,7 +1144,7 @@ pub unsafe extern "C" fn NtRollbackTransaction(tx_handle: *mut c_void, wait: u8)
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreateRegistryTransaction(
-    tx_handle: *mut *mut c_void,
+    tx_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     create_options: u32,
@@ -1176,7 +1161,7 @@ pub unsafe extern "C" fn NtCreateRegistryTransaction(
             eff_access,
             object_attributes,
             core::ptr::null(),
-            core::ptr::null_mut(),
+            Handle::NULL,
             create_options,
             0,
             0,
@@ -1192,7 +1177,7 @@ pub unsafe extern "C" fn NtCreateRegistryTransaction(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenRegistryTransaction(
-    tx_handle: *mut *mut c_void,
+    tx_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -1203,7 +1188,7 @@ pub unsafe extern "C" fn NtOpenRegistryTransaction(
             desired_access,
             object_attributes,
             core::ptr::null(),
-            core::ptr::null_mut(),
+            Handle::NULL,
         )
     }
 }
@@ -1213,10 +1198,7 @@ pub unsafe extern "C" fn NtOpenRegistryTransaction(
 ///
 /// # Safety
 /// Handle must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtCommitRegistryTransaction(
-    tx_handle: *mut c_void,
-    _flags: u32,
-) -> NTSTATUS {
+pub unsafe extern "C" fn NtCommitRegistryTransaction(tx_handle: Handle, _flags: u32) -> NTSTATUS {
     // SAFETY: delegates to synchronous `NtCommitTransaction`.
     unsafe { NtCommitTransaction(tx_handle, 1) }
 }
@@ -1226,10 +1208,7 @@ pub unsafe extern "C" fn NtCommitRegistryTransaction(
 ///
 /// # Safety
 /// Handle must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtRollbackRegistryTransaction(
-    tx_handle: *mut c_void,
-    _flags: u32,
-) -> NTSTATUS {
+pub unsafe extern "C" fn NtRollbackRegistryTransaction(tx_handle: Handle, _flags: u32) -> NTSTATUS {
     // SAFETY: delegates to synchronous `NtRollbackTransaction`.
     unsafe { NtRollbackTransaction(tx_handle, 1) }
 }
@@ -1239,7 +1218,7 @@ pub unsafe extern "C" fn NtRollbackRegistryTransaction(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQueryInformationTransaction(
-    tx_handle: *mut c_void,
+    tx_handle: Handle,
     info_class: u32,
     info_buf: *mut u8,
     info_len: u32,
@@ -1313,7 +1292,7 @@ pub unsafe extern "C" fn NtQueryInformationTransaction(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetInformationTransaction(
-    tx_handle: *mut c_void,
+    tx_handle: Handle,
     info_class: u32,
     info_buf: *const u8,
     info_len: u32,
@@ -1371,7 +1350,7 @@ pub unsafe extern "C" fn NtSetInformationTransaction(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtEnumerateTransactionObject(
-    root_object_handle: *mut c_void,
+    root_object_handle: Handle,
     query_type: u32,
     object_cursor: *mut u8,
     cursor_length: u32,
@@ -1559,10 +1538,10 @@ pub extern "C" fn NtThawTransactions() -> NTSTATUS {
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtCreateEnlistment(
-    en_handle: *mut *mut c_void,
+    en_handle: *mut Handle,
     desired_access: u32,
-    rm_handle: *mut c_void,
-    tx_handle: *mut c_void,
+    rm_handle: Handle,
+    tx_handle: Handle,
     object_attributes: *const OBJECT_ATTRIBUTES,
     create_options: u32,
     notification_mask: u32,
@@ -1620,7 +1599,8 @@ pub unsafe extern "C" fn NtCreateEnlistment(
         return st;
     }
     // SAFETY: per caller contract.
-    if let Err(wst) = unsafe { capture::write(en_handle, k_handle, mode) } {
+    let wr = unsafe { capture::write(en_handle, Handle::from_raw(k_handle), mode) };
+    if let Err(wst) = wr {
         let _ = handle::close_for(k_handle as u64, capture::handle_mode(mode));
         return wst;
     }
@@ -1632,9 +1612,9 @@ pub unsafe extern "C" fn NtCreateEnlistment(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenEnlistment(
-    en_handle: *mut *mut c_void,
+    en_handle: *mut Handle,
     desired_access: u32,
-    rm_handle: *mut c_void,
+    rm_handle: Handle,
     en_guid: *const GUID,
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -1696,7 +1676,7 @@ pub unsafe extern "C" fn NtOpenEnlistment(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQueryInformationEnlistment(
-    en_handle: *mut c_void,
+    en_handle: Handle,
     info_class: u32,
     info_buf: *mut u8,
     info_len: u32,
@@ -1754,7 +1734,7 @@ pub unsafe extern "C" fn NtQueryInformationEnlistment(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetInformationEnlistment(
-    en_handle: *mut c_void,
+    en_handle: Handle,
     info_class: u32,
     info_buf: *const u8,
     info_len: u32,
@@ -1792,7 +1772,7 @@ pub unsafe extern "C" fn NtSetInformationEnlistment(
 /// # Safety
 /// `tm_virtual_clock` is null or readable under `PreviousMode`.
 unsafe fn enlistment_handle_op(
-    en_handle: *mut c_void,
+    en_handle: Handle,
     tm_virtual_clock: *const i64,
     desired_access: u32,
     op: unsafe extern "C" fn(*mut Enlistment, *const i64) -> NTSTATUS,
@@ -1823,7 +1803,7 @@ unsafe fn enlistment_handle_op(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtPrePrepareComplete(
-    en_handle: *mut c_void,
+    en_handle: Handle,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
@@ -1842,7 +1822,7 @@ pub unsafe extern "C" fn NtPrePrepareComplete(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtPrepareComplete(
-    en_handle: *mut c_void,
+    en_handle: Handle,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
@@ -1861,7 +1841,7 @@ pub unsafe extern "C" fn NtPrepareComplete(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCommitComplete(
-    en_handle: *mut c_void,
+    en_handle: Handle,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
@@ -1880,7 +1860,7 @@ pub unsafe extern "C" fn NtCommitComplete(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtRollbackComplete(
-    en_handle: *mut c_void,
+    en_handle: Handle,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
@@ -1899,7 +1879,7 @@ pub unsafe extern "C" fn NtRollbackComplete(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtRollbackEnlistment(
-    en_handle: *mut c_void,
+    en_handle: Handle,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
@@ -1918,7 +1898,7 @@ pub unsafe extern "C" fn NtRollbackEnlistment(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtReadOnlyEnlistment(
-    en_handle: *mut c_void,
+    en_handle: Handle,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
@@ -1938,7 +1918,7 @@ pub unsafe extern "C" fn NtReadOnlyEnlistment(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSinglePhaseReject(
-    en_handle: *mut c_void,
+    en_handle: Handle,
     _tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     let mode = capture::mode();
@@ -1954,7 +1934,7 @@ pub unsafe extern "C" fn NtSinglePhaseReject(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtRecoverEnlistment(
-    en_handle: *mut c_void,
+    en_handle: Handle,
     _enlistment_key: *mut c_void,
 ) -> NTSTATUS {
     let mode = capture::mode();
@@ -1972,7 +1952,7 @@ pub unsafe extern "C" fn NtRecoverEnlistment(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtPrePrepareEnlistment(
-    en_handle: *mut c_void,
+    en_handle: Handle,
     _tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     let mode = capture::mode();
@@ -1989,7 +1969,7 @@ pub unsafe extern "C" fn NtPrePrepareEnlistment(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtPrepareEnlistment(
-    en_handle: *mut c_void,
+    en_handle: Handle,
     _tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     let mode = capture::mode();
@@ -2006,7 +1986,7 @@ pub unsafe extern "C" fn NtPrepareEnlistment(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCommitEnlistment(
-    en_handle: *mut c_void,
+    en_handle: Handle,
     _tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     let mode = capture::mode();
