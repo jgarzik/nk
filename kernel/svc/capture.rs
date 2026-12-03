@@ -766,6 +766,13 @@ impl CallerInBuf {
         unsafe { capture_bytes(self.ptr, len, self.mode) }
     }
 
+    /// Copy bytes from caller memory into `dst`.
+    #[inline]
+    pub fn copy_to_slice(self, dst: &mut [u8]) -> Result<(), NTSTATUS> {
+        // SAFETY: `CallerInBuf` invariant for kernel; probed and fault-copied for user.
+        unsafe { copy_from_caller(dst, self.ptr, self.mode) }
+    }
+
     /// Return a `CallerInBuf` shifted by `byte_offset` bytes.
     #[inline(always)]
     pub fn offset(self, byte_offset: usize) -> Self {
@@ -953,6 +960,24 @@ impl CallerInOutBuf {
     #[inline]
     pub fn write<T: Copy>(self, value: T) -> Result<(), NTSTATUS> {
         self.as_out_buf().write(value)
+    }
+
+    /// Fault-protected read of `T` at `byte_offset` bytes from the base pointer.
+    #[inline]
+    pub fn read_at<T: Copy>(self, byte_offset: usize) -> Result<T, NTSTATUS> {
+        self.as_in_buf().read_at(byte_offset)
+    }
+
+    /// Fault-protected write of `T` at `byte_offset` bytes from the base pointer.
+    #[inline]
+    pub fn write_at<T: Copy>(self, byte_offset: usize, value: T) -> Result<(), NTSTATUS> {
+        self.as_out_buf().write_at(byte_offset, value)
+    }
+
+    /// Copy bytes from caller memory into `dst`.
+    #[inline]
+    pub fn copy_to_slice(self, dst: &mut [u8]) -> Result<(), NTSTATUS> {
+        self.as_in_buf().copy_to_slice(dst)
     }
 
     /// Copy `len` bytes from caller memory into a freshly allocated `Vec<u8>`.

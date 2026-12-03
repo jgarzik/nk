@@ -17,7 +17,6 @@ use crate::svc::capture;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nk_cm::log::{self, LogError};
 use nk_cm::regf::{BASE_BLOCK, Regf, checksum};
@@ -413,12 +412,9 @@ fn update_hivelist(reg_path: &str, file_path: Option<&str>) {
 
 /// Resolve an `OBJECT_ATTRIBUTES` into a full NT path string (supporting
 /// `RootDirectory` via `ob::query_name`).
-///
-/// # Safety
-/// `oa_ptr` must satisfy `mode` (`PreviousMode`).
-unsafe fn resolve_oa_path(oa_ptr: *const OBJECT_ATTRIBUTES, mode: i8) -> Result<String, NTSTATUS> {
-    // SAFETY: per caller contract.
-    let Some(oa) = unsafe { capture::capture_object_attributes(oa_ptr, mode) }? else {
+fn resolve_oa_path(oa_in: capture::CallerIn<OBJECT_ATTRIBUTES>) -> Result<String, NTSTATUS> {
+    let mode = oa_in.mode();
+    let Some(oa) = oa_in.capture_oa()? else {
         return Err(STATUS_INVALID_PARAMETER);
     };
     let rel = oa.name.unwrap_or_default();
@@ -899,37 +895,28 @@ pub extern "C" fn NtSaveKeyEx(key_handle: Handle, file_handle: Handle, _format: 
 }
 
 /// `NtLoadKey`: load a REGF hive from `source_file` onto `target_key`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtLoadKey(
-    target_key: *const OBJECT_ATTRIBUTES,
-    source_file: *const OBJECT_ATTRIBUTES,
+pub(crate) fn load_key(
+    target_key: capture::CallerIn<OBJECT_ATTRIBUTES>,
+    source_file: capture::CallerIn<OBJECT_ATTRIBUTES>,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { NtLoadKey2(target_key, source_file, 0) }
+    load_key2(target_key, source_file, 0)
 }
 
 /// `NtLoadKey2`: load a REGF hive from `source_file` onto `target_key`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtLoadKey2(
-    target_key: *const OBJECT_ATTRIBUTES,
-    source_file: *const OBJECT_ATTRIBUTES,
+pub(crate) fn load_key2(
+    target_key: capture::CallerIn<OBJECT_ATTRIBUTES>,
+    source_file: capture::CallerIn<OBJECT_ATTRIBUTES>,
     _flags: u32,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = target_key.mode();
     if let Err(st) = require_privilege(SE_RESTORE_PRIVILEGE, mode) {
         return st;
     }
-    // SAFETY: per the contract.
-    let reg_path = match unsafe { resolve_oa_path(target_key, mode) } {
+    let reg_path = match resolve_oa_path(target_key) {
         Ok(p) => p,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let file_path = match unsafe { resolve_oa_path(source_file, mode) } {
+    let file_path = match resolve_oa_path(source_file) {
         Ok(p) => p,
         Err(st) => return st,
     };
@@ -940,86 +927,69 @@ pub unsafe extern "C" fn NtLoadKey2(
 }
 
 /// `NtLoadKeyEx`: load a REGF hive and optionally return a root handle.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtLoadKeyEx(
-    target_key: *const OBJECT_ATTRIBUTES,
-    source_file: *const OBJECT_ATTRIBUTES,
+pub(crate) fn load_key_ex(
+    target_key: capture::CallerIn<OBJECT_ATTRIBUTES>,
+    source_file: capture::CallerIn<OBJECT_ATTRIBUTES>,
     flags: u32,
     _trust_class_key: Handle,
     _event: Handle,
     desired_access: u32,
-    root_handle: *mut Handle,
-    _io_status: *mut c_void,
+    root_handle: capture::CallerOut<Handle>,
+    _io_status: capture::CallerOutBuf,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    let st = unsafe { NtLoadKey2(target_key, source_file, flags) };
+    let st = load_key2(target_key, source_file, flags);
     if !nt_success(st) {
         return st;
     }
     if !root_handle.is_null() {
-        // SAFETY: per the contract.
-        return unsafe { super::NtOpenKey(root_handle, desired_access, target_key) };
+        return super::open_key(root_handle, desired_access, target_key);
     }
     STATUS_SUCCESS
 }
 
 /// `NtLoadKey3`: extended `NtLoadKeyEx`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtLoadKey3(
-    target_key: *const OBJECT_ATTRIBUTES,
-    source_file: *const OBJECT_ATTRIBUTES,
+pub(crate) fn load_key3(
+    target_key: capture::CallerIn<OBJECT_ATTRIBUTES>,
+    source_file: capture::CallerIn<OBJECT_ATTRIBUTES>,
     flags: u32,
-    _load_parameters: *const c_void,
+    _load_parameters: capture::CallerInBuf,
     _load_parameter_count: u32,
     desired_access: u32,
-    root_handle: *mut Handle,
+    root_handle: capture::CallerOut<Handle>,
     _reserved: u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        NtLoadKeyEx(
-            target_key,
-            source_file,
-            flags,
-            Handle::NULL,
-            Handle::NULL,
-            desired_access,
-            root_handle,
-            core::ptr::null_mut(),
-        )
-    }
+    let mode = target_key.mode();
+    load_key_ex(
+        target_key,
+        source_file,
+        flags,
+        Handle::NULL,
+        Handle::NULL,
+        desired_access,
+        root_handle,
+        // SAFETY: null pointer is valid for any mode.
+        unsafe { capture::CallerOutBuf::new(core::ptr::null_mut(), mode) },
+    )
 }
 
 /// `NtUnloadKey`: flush and unload a mounted hive subtree.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtUnloadKey(target_key: *const OBJECT_ATTRIBUTES) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { NtUnloadKey2(target_key, 0) }
+pub(crate) fn unload_key(target_key: capture::CallerIn<OBJECT_ATTRIBUTES>) -> NTSTATUS {
+    unload_key2(target_key, 0)
 }
 
 /// `NtUnloadKey2`: flush and unload a mounted hive subtree (`REG_FORCE_UNLOAD`
 /// forces unload even with open handles).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtUnloadKey2(
-    target_key: *const OBJECT_ATTRIBUTES,
+pub(crate) fn unload_key2(
+    target_key: capture::CallerIn<OBJECT_ATTRIBUTES>,
     flags: u32,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = target_key.mode();
     if let Err(st) = require_privilege(SE_RESTORE_PRIVILEGE, mode) {
         return st;
     }
-    // SAFETY: per the contract.
-    let reg_path = match unsafe { resolve_oa_path(target_key, mode) } {
+    let reg_path = match resolve_oa_path(target_key) {
         Ok(p) => p,
         Err(st) => return st,
     };
@@ -1082,27 +1052,29 @@ pub unsafe extern "C" fn NtUnloadKey2(
 }
 
 /// `NtUnloadKeyEx`: unload a mounted hive subtree and optionally signal `event`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtUnloadKeyEx(
-    target_key: *const OBJECT_ATTRIBUTES,
+pub(crate) fn unload_key_ex(
+    target_key: capture::CallerIn<OBJECT_ATTRIBUTES>,
     event: Handle,
 ) -> NTSTATUS {
     const EVENT_MODIFY_STATE: u32 = 0x0002;
-    // SAFETY: per the contract.
-    let st = unsafe { NtUnloadKey2(target_key, 0) };
-    if nt_success(st) && !event.is_null() {
-        let mode = capture::mode();
-        if let Ok((ev, _)) = handle::reference_for(
+    let mode = target_key.mode();
+    let st = unload_key2(target_key, 0);
+    if nt_success(st)
+        && !event.is_null()
+        && let Ok((ev, _)) = handle::reference_for(
             event.as_u64(),
             Some(&raw const object::EVENT_TYPE),
             EVENT_MODIFY_STATE,
             capture::handle_mode(mode),
-        ) {
-            // SAFETY: `ev` is a live `EVENT_TYPE` object (`KEVENT`).
-            unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
-        }
+        )
+    {
+        // SAFETY: `ev` is a live `EVENT_TYPE` object (`KEVENT`).
+        unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
     }
     st
 }
+
+#[allow(unused_imports)]
+pub use crate::svc::nt::{
+    NtLoadKey, NtLoadKey2, NtLoadKey3, NtLoadKeyEx, NtUnloadKey, NtUnloadKey2, NtUnloadKeyEx,
+};

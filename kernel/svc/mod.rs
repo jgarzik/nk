@@ -423,14 +423,14 @@ macro_rules! register_services {
 
 register_services! {
     // Registry (`kernel/cm`)
-    unsafe Implemented, NtCreateKey => crate::cm::NtCreateKey, ZwCreateKey(
-        key_handle: *mut Handle,
+    typed Implemented, NtCreateKey => crate::cm::create_key, ZwCreateKey(
+        key_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        attributes: *const OBJECT_ATTRIBUTES,
+        attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         title_index: u32,
-        class: *const UNICODE_STRING,
+        class: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
         create_options: u32,
-        disposition: *mut u32,
+        disposition: *mut u32 => CallerOut<u32>,
     );
     safe Implemented, NtDeleteKey => crate::cm::NtDeleteKey, ZwDeleteKey(
         key_handle: Handle,
@@ -441,33 +441,33 @@ register_services! {
     safe Implemented, NtInitializeRegistry => crate::cm::hive::NtInitializeRegistry, ZwInitializeRegistry(
         boot_condition: u16,
     );
-    unsafe Implemented, NtLoadKey => crate::cm::hive::NtLoadKey, ZwLoadKey(
-        target_key: *const OBJECT_ATTRIBUTES,
-        source_file: *const OBJECT_ATTRIBUTES,
+    typed Implemented, NtLoadKey => crate::cm::hive::load_key, ZwLoadKey(
+        target_key: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        source_file: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtLoadKey2 => crate::cm::hive::NtLoadKey2, ZwLoadKey2(
-        target_key: *const OBJECT_ATTRIBUTES,
-        source_file: *const OBJECT_ATTRIBUTES,
+    typed Implemented, NtLoadKey2 => crate::cm::hive::load_key2, ZwLoadKey2(
+        target_key: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        source_file: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         flags: u32,
     );
-    unsafe Implemented, NtLoadKeyEx => crate::cm::hive::NtLoadKeyEx, ZwLoadKeyEx(
-        target_key: *const OBJECT_ATTRIBUTES,
-        source_file: *const OBJECT_ATTRIBUTES,
+    typed Implemented, NtLoadKeyEx => crate::cm::hive::load_key_ex, ZwLoadKeyEx(
+        target_key: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        source_file: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         flags: u32,
         trust_class_key: Handle,
         event: Handle,
         desired_access: u32,
-        root_handle: *mut Handle,
-        io_status: *mut c_void,
+        root_handle: *mut Handle => CallerOut<Handle>,
+        io_status: *mut c_void => CallerOutBuf,
     );
-    unsafe Implemented, NtLoadKey3 => crate::cm::hive::NtLoadKey3, ZwLoadKey3(
-        target_key: *const OBJECT_ATTRIBUTES,
-        source_file: *const OBJECT_ATTRIBUTES,
+    typed Implemented, NtLoadKey3 => crate::cm::hive::load_key3, ZwLoadKey3(
+        target_key: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        source_file: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         flags: u32,
-        load_parameters: *const c_void,
+        load_parameters: *const c_void => CallerInBuf,
         load_parameter_count: u32,
         desired_access: u32,
-        root_handle: *mut Handle,
+        root_handle: *mut Handle => CallerOut<Handle>,
         reserved: u32,
     );
     safe Implemented, NtSaveKey => crate::cm::hive::NtSaveKey, ZwSaveKey(
@@ -479,104 +479,104 @@ register_services! {
         file_handle: Handle,
         format: u32,
     );
-    unsafe Implemented, NtUnloadKey => crate::cm::hive::NtUnloadKey, ZwUnloadKey(
-        target_key: *const OBJECT_ATTRIBUTES,
+    typed Implemented, NtUnloadKey => crate::cm::hive::unload_key, ZwUnloadKey(
+        target_key: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtUnloadKey2 => crate::cm::hive::NtUnloadKey2, ZwUnloadKey2(
-        target_key: *const OBJECT_ATTRIBUTES,
+    typed Implemented, NtUnloadKey2 => crate::cm::hive::unload_key2, ZwUnloadKey2(
+        target_key: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         flags: u32,
     );
-    unsafe Implemented, NtUnloadKeyEx => crate::cm::hive::NtUnloadKeyEx, ZwUnloadKeyEx(
-        target_key: *const OBJECT_ATTRIBUTES,
+    typed Implemented, NtUnloadKeyEx => crate::cm::hive::unload_key_ex, ZwUnloadKeyEx(
+        target_key: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         event: Handle,
     );
-    unsafe Implemented, NtDeleteValueKey => crate::cm::NtDeleteValueKey, ZwDeleteValueKey(
+    typed Implemented, NtDeleteValueKey => crate::cm::delete_value_key, ZwDeleteValueKey(
         key_handle: Handle,
-        value_name: *const UNICODE_STRING,
+        value_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
     );
-    unsafe Partial, NtNotifyChangeKey => crate::cm::notify::NtNotifyChangeKey, ZwNotifyChangeKey(
+    typed Partial, NtNotifyChangeKey => crate::cm::notify::notify_change_key, ZwNotifyChangeKey(
         key_handle: Handle,
         event: Handle,
         work_item: *mut c_void,
         queue: *mut c_void,
-        status_block: *mut IO_STATUS_BLOCK,
+        status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
         filter: u32,
         watch_tree: u8,
-        buffer: *mut c_void,
+        buffer: *mut c_void => CallerOutBuf,
         buffer_size: u32,
         asynchronous: u8,
     );
-    unsafe Implemented, NtEnumerateKey => crate::cm::NtEnumerateKey, ZwEnumerateKey(
+    typed Implemented, NtEnumerateKey => crate::cm::enumerate_key, ZwEnumerateKey(
         key_handle: Handle,
         index: u32,
         class: u32,
-        information: *mut u8,
+        information: *mut u8 => CallerInOutBuf,
         length: u32,
-        result_length: *mut u32,
+        result_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtEnumerateValueKey => crate::cm::NtEnumerateValueKey, ZwEnumerateValueKey(
+    typed Implemented, NtEnumerateValueKey => crate::cm::enumerate_value_key, ZwEnumerateValueKey(
         key_handle: Handle,
         index: u32,
         class: u32,
-        information: *mut u8,
+        information: *mut u8 => CallerInOutBuf,
         length: u32,
-        result_length: *mut u32,
+        result_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtOpenKey => crate::cm::NtOpenKey, ZwOpenKey(
-        key_handle: *mut Handle,
+    typed Implemented, NtOpenKey => crate::cm::open_key, ZwOpenKey(
+        key_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        attributes: *const OBJECT_ATTRIBUTES,
+        attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtOpenKeyEx => crate::cm::NtOpenKeyEx, ZwOpenKeyEx(
-        key_handle: *mut Handle,
+    typed Implemented, NtOpenKeyEx => crate::cm::open_key_ex, ZwOpenKeyEx(
+        key_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        attributes: *const OBJECT_ATTRIBUTES,
+        attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         open_options: u32,
     );
-    unsafe Partial, NtOpenKeyTransacted => crate::cm::NtOpenKeyTransacted, ZwOpenKeyTransacted(
-        key_handle: *mut Handle,
+    typed Partial, NtOpenKeyTransacted => crate::cm::open_key_transacted, ZwOpenKeyTransacted(
+        key_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        attributes: *const OBJECT_ATTRIBUTES,
+        attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         transaction_handle: Handle,
     );
-    unsafe Partial, NtOpenKeyTransactedEx => crate::cm::NtOpenKeyTransactedEx, ZwOpenKeyTransactedEx(
-        key_handle: *mut Handle,
+    typed Partial, NtOpenKeyTransactedEx => crate::cm::open_key_transacted_ex, ZwOpenKeyTransactedEx(
+        key_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        attributes: *const OBJECT_ATTRIBUTES,
+        attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         open_options: u32,
         transaction_handle: Handle,
     );
-    unsafe Partial, NtCreateKeyTransacted => crate::cm::NtCreateKeyTransacted, ZwCreateKeyTransacted(
-        key_handle: *mut Handle,
+    typed Partial, NtCreateKeyTransacted => crate::cm::create_key_transacted, ZwCreateKeyTransacted(
+        key_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        attributes: *const OBJECT_ATTRIBUTES,
+        attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         title_index: u32,
-        class: *const UNICODE_STRING,
+        class: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
         create_options: u32,
         transaction_handle: Handle,
-        disposition: *mut u32,
+        disposition: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtQueryKey => crate::cm::NtQueryKey, ZwQueryKey(
+    typed Implemented, NtQueryKey => crate::cm::query_key, ZwQueryKey(
         key_handle: Handle,
         class: u32,
-        information: *mut u8,
+        information: *mut u8 => CallerInOutBuf,
         length: u32,
-        result_length: *mut u32,
+        result_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtQueryValueKey => crate::cm::NtQueryValueKey, ZwQueryValueKey(
+    typed Implemented, NtQueryValueKey => crate::cm::query_value_key, ZwQueryValueKey(
         key_handle: Handle,
-        value_name: *const UNICODE_STRING,
+        value_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
         class: u32,
-        information: *mut u8,
+        information: *mut u8 => CallerInOutBuf,
         length: u32,
-        result_length: *mut u32,
+        result_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtSetValueKey => crate::cm::NtSetValueKey, ZwSetValueKey(
+    typed Implemented, NtSetValueKey => crate::cm::set_value_key, ZwSetValueKey(
         key_handle: Handle,
-        value_name: *const UNICODE_STRING,
+        value_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
         title_index: u32,
         kind: u32,
-        data: *const u8,
+        data: *const u8 => CallerInBuf,
         data_size: u32,
     );
 
@@ -1892,19 +1892,19 @@ register_services! {
         timer_set_information: *mut c_void,
         timer_set_information_length: u32,
     );
-    unsafe Partial, NtSetInformationKey => crate::cm::NtSetInformationKey, ZwSetInformationKey(
+    typed Partial, NtSetInformationKey => crate::cm::set_information_key, ZwSetInformationKey(
         key_handle: Handle,
         key_set_information_class: u32,
-        key_set_information: *const c_void,
+        key_set_information: *const c_void => CallerInBuf,
         key_set_information_length: u32,
     );
-    unsafe Implemented, NtQueryMultipleValueKey => crate::cm::NtQueryMultipleValueKey, ZwQueryMultipleValueKey(
+    typed Implemented, NtQueryMultipleValueKey => crate::cm::query_multiple_value_key, ZwQueryMultipleValueKey(
         key_handle: Handle,
-        value_entries: *mut c_void,
+        value_entries: *mut c_void => CallerInOutBuf,
         entry_count: u32,
-        value_buffer: *mut u8,
-        buffer_length: *mut u32,
-        required_buffer_length: *mut u32,
+        value_buffer: *mut u8 => CallerOutBuf,
+        buffer_length: *mut u32 => CallerInOut<u32>,
+        required_buffer_length: *mut u32 => CallerOut<u32>,
     );
     unsafe Implemented, NtOpenSession => crate::ps::session::NtOpenSession, ZwOpenSession(
         session_handle: *mut nk_ntabi::ob::Handle,

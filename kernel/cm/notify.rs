@@ -250,24 +250,20 @@ pub unsafe extern "C" fn CmUnregisterMachineHiveLoadedNotification(handle: *mut 
 /// | a filter of no change, or of unknown ones | `STATUS_INVALID_PARAMETER` |
 /// | a handle that is not a key's, or an event handle that is not an event's | what the handle look-up says |
 /// | no memory | `STATUS_INSUFFICIENT_RESOURCES` |
-///
-/// # Safety
-/// `work_item` is null or stays valid until the watcher is told; for
-/// synchronous or user-mode calls `status_block` is null or writable.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtNotifyChangeKey(
+pub(crate) fn notify_change_key(
     key_handle: Handle,
     event: Handle,
     work_item: *mut c_void,
     queue: *mut c_void,
-    status_block: *mut IO_STATUS_BLOCK,
+    status_block: crate::svc::capture::CallerOut<IO_STATUS_BLOCK>,
     filter: u32,
     watch_tree: u8,
-    _buffer: *mut c_void,
+    _buffer: crate::svc::capture::CallerOutBuf,
     _buffer_size: u32,
     asynchronous: u8,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+    let mode = status_block.mode();
     let handle_mode = crate::svc::capture::handle_mode(mode);
     // Held to the end of the call: longer than any lock.
     let held = match key_of(key_handle, super::KEY_NOTIFY) {
@@ -329,9 +325,7 @@ pub unsafe extern "C" fn NtNotifyChangeKey(
                 Status: final_status,
                 Information: 0,
             };
-            // SAFETY: per the contract; fault-protected for `UserMode`.
-            if let Err(fault) = unsafe { crate::svc::capture::write_iosb(status_block, iosb, mode) }
-            {
+            if let Err(fault) = status_block.write_iosb(iosb) {
                 return fault;
             }
         }
@@ -345,7 +339,7 @@ pub unsafe extern "C" fn NtNotifyChangeKey(
     // kernel `WORK_QUEUE_ITEM`.
     let is_user = crate::svc::capture::is_user(mode);
     let async_status_block = if is_user {
-        status_block.expose_provenance()
+        status_block.as_raw().expose_provenance()
     } else {
         0
     };
@@ -402,4 +396,6 @@ pub fn watches() -> usize {
     WATCHES.lock().count()
 }
 
+#[allow(unused_imports)]
+pub use crate::svc::nt::NtNotifyChangeKey;
 pub use crate::svc::zw::ZwNotifyChangeKey;
