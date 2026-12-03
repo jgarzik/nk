@@ -1146,126 +1146,126 @@ register_services! {
     );
 
     // Object manager (`kernel/ob`)
-    unsafe Partial, NtCreateEvent => crate::ob::event::NtCreateEvent, ZwCreateEvent(
-        event_handle: *mut Handle,
+    typed Partial, NtCreateEvent => crate::ob::event::create_event, ZwCreateEvent(
+        event_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         event_type: u32,
         initial_state: u8,
     );
-    unsafe Implemented, NtOpenEvent => crate::ob::event::NtOpenEvent, ZwOpenEvent(
-        event_handle: *mut Handle,
+    typed Implemented, NtOpenEvent => crate::ob::event::open_event, ZwOpenEvent(
+        event_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtSetEvent => crate::ob::event::NtSetEvent, ZwSetEvent(
+    typed Implemented, NtSetEvent => crate::ob::event::set_event, ZwSetEvent(
         event_handle: Handle,
-        previous_state: *mut i32,
+        previous_state: *mut i32 => CallerOut<i32>,
     );
     safe Implemented, NtSetEventBoostPriority => crate::ob::event::NtSetEventBoostPriority, ZwSetEventBoostPriority(
         event_handle: Handle,
     );
-    unsafe Implemented, NtResetEvent => crate::ob::event::NtResetEvent, ZwResetEvent(
+    typed Implemented, NtResetEvent => crate::ob::event::reset_event, ZwResetEvent(
         event_handle: Handle,
-        previous_state: *mut i32,
+        previous_state: *mut i32 => CallerOut<i32>,
     );
     safe Implemented, NtClearEvent => crate::ob::event::NtClearEvent, ZwClearEvent(
         event_handle: Handle,
     );
-    unsafe Partial, NtWaitForSingleObject => crate::ob::event::NtWaitForSingleObject, ZwWaitForSingleObject(
+    typed Partial, NtWaitForSingleObject => crate::ob::event::wait_for_single_object, ZwWaitForSingleObject(
         handle: Handle,
         alertable: u8,
-        timeout: *const i64,
+        timeout: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtWaitForMultipleObjects => crate::ob::event::NtWaitForMultipleObjects, ZwWaitForMultipleObjects(
+    typed Implemented, NtWaitForMultipleObjects => crate::ob::event::wait_for_multiple_objects, ZwWaitForMultipleObjects(
         count: u32,
-        handles: *const Handle,
+        handles: *const Handle => CallerIn<Handle>,
         wait_type: u32,
         alertable: u8,
-        timeout: *const i64,
+        timeout: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtCreateMutant => crate::ob::event::NtCreateMutant, ZwCreateMutant(
-        mutant_handle: *mut Handle,
+    typed Implemented, NtCreateMutant => crate::ob::event::create_mutant, ZwCreateMutant(
+        mutant_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         initial_owner: u8,
     );
-    unsafe Implemented, NtOpenMutant => crate::ob::event::NtOpenMutant, ZwOpenMutant(
-        mutant_handle: *mut Handle,
+    typed Implemented, NtOpenMutant => crate::ob::event::open_mutant, ZwOpenMutant(
+        mutant_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtReleaseMutant => crate::ob::event::NtReleaseMutant, ZwReleaseMutant(
+    typed Implemented, NtReleaseMutant => crate::ob::event::release_mutant, ZwReleaseMutant(
         mutant_handle: Handle,
-        previous_count: *mut i32,
+        previous_count: *mut i32 => CallerOut<i32>,
     );
-    unsafe Implemented, NtCreateSemaphore => crate::ob::event::NtCreateSemaphore, ZwCreateSemaphore(
-        semaphore_handle: *mut Handle,
+    typed Implemented, NtCreateSemaphore => crate::ob::event::create_semaphore, ZwCreateSemaphore(
+        semaphore_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         initial_count: i32,
         maximum_count: i32,
     );
-    unsafe Implemented, NtOpenSemaphore => crate::ob::event::NtOpenSemaphore, ZwOpenSemaphore(
-        semaphore_handle: *mut Handle,
+    typed Implemented, NtOpenSemaphore => crate::ob::event::open_semaphore, ZwOpenSemaphore(
+        semaphore_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtReleaseSemaphore => crate::ob::event::NtReleaseSemaphore, ZwReleaseSemaphore(
+    typed Implemented, NtReleaseSemaphore => crate::ob::event::release_semaphore, ZwReleaseSemaphore(
         semaphore_handle: Handle,
         release_count: i32,
-        previous_count: *mut i32,
+        previous_count: *mut i32 => CallerOut<i32>,
     );
-    unsafe Partial, NtCreateDirectoryObject => crate::ob::directory::NtCreateDirectoryObject, ZwCreateDirectoryObject(
-        directory_handle: *mut Handle,
+    typed Partial, NtCreateDirectoryObject => crate::ob::directory::create_directory_object, ZwCreateDirectoryObject(
+        directory_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtOpenDirectoryObject => crate::ob::directory::NtOpenDirectoryObject, ZwOpenDirectoryObject(
-        directory_handle: *mut Handle,
+    typed Implemented, NtOpenDirectoryObject => crate::ob::directory::open_directory_object, ZwOpenDirectoryObject(
+        directory_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtQueryDirectoryObject => crate::ob::directory::NtQueryDirectoryObject, ZwQueryDirectoryObject(
+    typed Implemented, NtQueryDirectoryObject => crate::ob::directory::query_directory_object, ZwQueryDirectoryObject(
         directory_handle: Handle,
-        buffer: *mut u8,
+        buffer: *mut u8 => CallerOutBuf,
         length: u32,
         return_single_entry: u8,
         restart_scan: u8,
-        context: *mut u32,
-        return_length: *mut u32,
+        context: *mut u32 => CallerInOut<u32>,
+        return_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtCreateSymbolicLinkObject => crate::ob::directory::NtCreateSymbolicLinkObject, ZwCreateSymbolicLinkObject(
-        link_handle: *mut Handle,
+    typed Implemented, NtCreateSymbolicLinkObject => crate::ob::directory::create_symbolic_link_object, ZwCreateSymbolicLinkObject(
+        link_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        link_target: *const UNICODE_STRING,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        link_target: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
     );
-    unsafe Implemented, NtOpenSymbolicLinkObject => crate::ob::directory::NtOpenSymbolicLinkObject, ZwOpenSymbolicLinkObject(
-        link_handle: *mut Handle,
+    typed Implemented, NtOpenSymbolicLinkObject => crate::ob::directory::open_symbolic_link_object, ZwOpenSymbolicLinkObject(
+        link_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtQuerySymbolicLinkObject => crate::ob::directory::NtQuerySymbolicLinkObject, ZwQuerySymbolicLinkObject(
+    typed Implemented, NtQuerySymbolicLinkObject => crate::ob::directory::query_symbolic_link_object, ZwQuerySymbolicLinkObject(
         link_handle: Handle,
-        link_target: *mut UNICODE_STRING,
-        returned_length: *mut u32,
+        link_target: *mut UNICODE_STRING => CallerInOut<UNICODE_STRING>,
+        returned_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Partial, NtDuplicateObject => crate::ob::directory::NtDuplicateObject, ZwDuplicateObject(
+    typed Partial, NtDuplicateObject => crate::ob::directory::duplicate_object, ZwDuplicateObject(
         source_process_handle: Handle,
         source_handle: Handle,
         target_process_handle: Handle,
-        target_handle: *mut Handle,
+        target_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
         handle_attributes: u32,
         options: u32,
     );
-    unsafe Partial, NtQueryObject => crate::ob::directory::NtQueryObject, ZwQueryObject(
+    typed Partial, NtQueryObject => crate::ob::directory::query_object, ZwQueryObject(
         object_handle: Handle,
         class: u32,
-        information: *mut u8,
+        information: *mut u8 => CallerOutBuf,
         length: u32,
-        return_length: *mut u32,
+        return_length: *mut u32 => CallerOut<u32>,
     );
     safe Partial, NtMakeTemporaryObject => crate::ob::directory::NtMakeTemporaryObject, ZwMakeTemporaryObject(
         handle: Handle,
@@ -1444,9 +1444,9 @@ register_services! {
     safe Implemented, NtSetDefaultUILanguage => crate::ex::misc::NtSetDefaultUILanguage, ZwSetDefaultUILanguage(
         language_id: u16,
     );
-    unsafe Implemented, NtAllocateReserveObject => crate::ob::directory::NtAllocateReserveObject, ZwAllocateReserveObject(
-        memory_reserve_handle: *mut Handle,
-        object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
+    typed Implemented, NtAllocateReserveObject => crate::ob::directory::allocate_reserve_object, ZwAllocateReserveObject(
+        memory_reserve_handle: *mut Handle => CallerOut<Handle>,
+        object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES => CallerIn<nk_ntabi::ob::OBJECT_ATTRIBUTES>,
         reserve_type: u32,
     );
     typed Implemented, NtSecureConnectPort => crate::alpc::secure_connect_port, ZwSecureConnectPort(
@@ -1757,12 +1757,12 @@ register_services! {
         create_info: *mut crate::ps::create::PsCreateInfo,
         attribute_list: *const c_void,
     );
-    unsafe Implemented, NtQueryEvent => crate::ob::event::NtQueryEvent, ZwQueryEvent(
+    typed Implemented, NtQueryEvent => crate::ob::event::query_event, ZwQueryEvent(
         event_handle: Handle,
         event_information_class: u32,
-        event_information: *mut u8,
+        event_information: *mut u8 => CallerOutBuf,
         event_information_length: u32,
-        return_length: *mut u32,
+        return_length: *mut u32 => CallerOut<u32>,
     );
     unsafe Implemented, NtCreatePagingFile => crate::mm::vm::NtCreatePagingFile, ZwCreatePagingFile(
         page_file_name: *const UNICODE_STRING,
@@ -1839,10 +1839,10 @@ register_services! {
     safe Implemented, NtMakePermanentObject => crate::ob::directory::NtMakePermanentObject, ZwMakePermanentObject(
         handle: Handle,
     );
-    unsafe Implemented, NtSetInformationObject => crate::ob::directory::NtSetInformationObject, ZwSetInformationObject(
+    typed Implemented, NtSetInformationObject => crate::ob::directory::set_information_object, ZwSetInformationObject(
         handle: Handle,
         object_information_class: u32,
-        object_information: *const c_void,
+        object_information: *const c_void => CallerInBuf,
         object_information_length: u32,
     );
     typed Implemented, NtCreatePort => crate::alpc::create_port, ZwCreatePort(
@@ -2154,29 +2154,29 @@ register_services! {
         process_handle: nk_ntabi::ob::Handle,
         job_handle: nk_ntabi::ob::Handle,
     );
-    unsafe Implemented, NtCreateDirectoryObjectEx => crate::ob::directory::NtCreateDirectoryObjectEx, ZwCreateDirectoryObjectEx(
-        directory_handle: *mut Handle,
+    typed Implemented, NtCreateDirectoryObjectEx => crate::ob::directory::create_directory_object_ex, ZwCreateDirectoryObjectEx(
+        directory_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         shadow_directory_handle: Handle,
         flags: u32,
     );
-    unsafe Implemented, NtPulseEvent => crate::ob::event::NtPulseEvent, ZwPulseEvent(
+    typed Implemented, NtPulseEvent => crate::ob::event::pulse_event, ZwPulseEvent(
         event_handle: Handle,
-        previous_state: *mut i32,
+        previous_state: *mut i32 => CallerOut<i32>,
     );
-    unsafe Implemented, NtSignalAndWaitForSingleObject => crate::ob::event::NtSignalAndWaitForSingleObject, ZwSignalAndWaitForSingleObject(
+    typed Implemented, NtSignalAndWaitForSingleObject => crate::ob::event::signal_and_wait_for_single_object, ZwSignalAndWaitForSingleObject(
         signal_handle: Handle,
         wait_handle: Handle,
         alertable: u8,
-        timeout: *const i64,
+        timeout: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtQueryMutant => crate::ob::event::NtQueryMutant, ZwQueryMutant(
+    typed Implemented, NtQueryMutant => crate::ob::event::query_mutant, ZwQueryMutant(
         mutant_handle: Handle,
         info_class: u32,
-        info: *mut c_void,
+        info: *mut c_void => CallerOutBuf,
         info_len: u32,
-        return_len: *mut u32,
+        return_len: *mut u32 => CallerOut<u32>,
     );
     safe Implemented, NtCompareObjects => crate::ob::object::NtCompareObjects, ZwCompareObjects(
         first_handle: Handle,

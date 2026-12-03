@@ -6,6 +6,8 @@
 
 use super::handle::{self, OBJ_KERNEL_HANDLE};
 use super::object::{self, ObRef};
+use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerInOut, CallerOut, CallerOutBuf};
+#[cfg(feature = "selftest")]
 use core::ffi::c_void;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
@@ -27,59 +29,31 @@ pub(super) unsafe fn is(body: *mut u8, ty: &'static object::ObjectType) -> bool 
     core::ptr::eq(unsafe { object::type_of(body) }, ty)
 }
 
-/// [`ZwCreateDirectoryObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwcreatedirectoryobject):
-/// make a directory object and give a handle to it, granted the access
-/// asked for. With a name in the attributes the directory is an entry
-/// of the namespace, at that path from the root or from the
-/// attributes' root directory; without, it is reached by its handle
-/// alone. `OBJ_PERMANENT` makes it permanent: a temporary directory
-/// loses its name when its last handle closes. A name that is taken is
-/// `STATUS_OBJECT_NAME_COLLISION`; with `OBJ_OPENIF`, and a directory
-/// having the name, that directory is opened and the status is
-/// `STATUS_OBJECT_NAME_EXISTS`.
-///
-/// The handle is written when the attributes were acceptable: null if
-/// the directory could then not be made or named, as the pinned
-/// kernel's `ObpCreateDirectoryObject` leaves it.
-///
-/// `OBJ_OPENLINK` is invalid for a directory, as on Windows. The gap
-/// the ledger's "partial" stands for: `OBJ_EXCLUSIVE` is refused with
-/// `STATUS_NOT_IMPLEMENTED`. A security descriptor in the attributes
-/// is not looked at: nothing checks access to an object.
 /// `NtCreateDirectoryObjectEx`: create a directory object (optional shadow
-/// directory ignored on NK; delegates to [`NtCreateDirectoryObject`]).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtCreateDirectoryObjectEx(
-    directory_handle: *mut Handle,
+/// directory ignored on NK; delegates to [`create_directory_object`]).
+pub(crate) fn create_directory_object_ex(
+    directory_handle: CallerOut<Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
     _shadow_directory_handle: Handle,
     _flags: u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { NtCreateDirectoryObject(directory_handle, desired_access, object_attributes) }
+    create_directory_object(directory_handle, desired_access, object_attributes)
 }
 
-///
-/// # Safety
-/// `directory_handle` is writable; `object_attributes` is null or
-/// points to an `OBJECT_ATTRIBUTES` whose name is null or a counted
-/// string.
-pub unsafe extern "C" fn NtCreateDirectoryObject(
-    directory_handle: *mut Handle,
+/// [`ZwCreateDirectoryObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwcreatedirectoryobject):
+/// make a directory object and give a handle to it.
+pub(crate) fn create_directory_object(
+    directory_handle: CallerOut<Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let oa =
-        match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(oa) => oa,
-            Err(status) => return status,
-        };
-    let (root, name, attributes, sd_ptr) = match oa {
+    let mode = directory_handle.mode();
+    let oa = match object_attributes.capture_oa() {
+        Ok(oa) => oa,
+        Err(status) => return status,
+    };
+    let (root, name, attributes, sd_buf) = match oa {
         Some(oa) => {
             if oa.attributes & OBJ_OPENLINK != 0 {
                 return STATUS_INVALID_PARAMETER;
@@ -87,32 +61,27 @@ pub unsafe extern "C" fn NtCreateDirectoryObject(
             if oa.attributes & OBJ_EXCLUSIVE != 0 {
                 return STATUS_NOT_IMPLEMENTED;
             }
-            (
-                oa.root,
-                oa.name.unwrap_or_default(),
-                oa.attributes,
-                oa.security_descriptor,
-            )
+            let sd = oa.security_descriptor_buf(mode);
+            (oa.root, oa.name.unwrap_or_default(), oa.attributes, sd)
         }
         None => (
             core::ptr::null_mut(),
             alloc::vec::Vec::new(),
             0,
-            core::ptr::null_mut(),
+            CallerInBuf::null(mode),
         ),
     };
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let assigned_sd = unsafe {
-        crate::se::assign_created_sd(sd_ptr, true, object::DIRECTORY_TYPE.generic_mapping(), mode)
-    };
+    let assigned_sd = crate::se::assign_created_sd_from_caller(
+        sd_buf,
+        true,
+        object::DIRECTORY_TYPE.generic_mapping_ref(),
+    );
     let (body, existed, granted) = match assigned_sd {
         Ok(sd_bytes) => {
             let start = match super::resolve_namespace_root(root, name.is_empty(), mode) {
                 Ok(start) => start,
                 Err(status) => {
-                    // SAFETY: per the contract; fault-protected for `UserMode`.
-                    let _ =
-                        unsafe { crate::svc::capture::write(directory_handle, Handle::NULL, mode) };
+                    let _ = directory_handle.write(Handle::NULL);
                     return status;
                 }
             };
@@ -128,9 +97,7 @@ pub unsafe extern "C" fn NtCreateDirectoryObject(
             let (body, existed) = match made {
                 Ok(made) => made,
                 Err(status) => {
-                    // SAFETY: per the contract; fault-protected for `UserMode`.
-                    let _ =
-                        unsafe { crate::svc::capture::write(directory_handle, Handle::NULL, mode) };
+                    let _ = directory_handle.write(Handle::NULL);
                     return status;
                 }
             };
@@ -147,11 +114,8 @@ pub unsafe extern "C" fn NtCreateDirectoryObject(
                     Ok(g) => g,
                     Err(status) => {
                         // SAFETY: releasing the reference from `create_directory`.
-                        unsafe {
-                            object::dereference(body);
-                            let _ =
-                                crate::svc::capture::write(directory_handle, Handle::NULL, mode);
-                        }
+                        unsafe { object::dereference(body) };
+                        let _ = directory_handle.write(Handle::NULL);
                         return status;
                     }
                 }
@@ -161,42 +125,32 @@ pub unsafe extern "C" fn NtCreateDirectoryObject(
             (body, existed, granted)
         }
         Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
-            // SAFETY: no parse context needed for directory opens.
-            match unsafe {
-                super::open_by_name(
-                    root,
-                    &name,
-                    attributes,
-                    Some(&object::DIRECTORY_TYPE),
-                    desired_access,
-                    mode,
-                    core::ptr::null_mut(),
-                )
-            } {
-                Ok((held, granted)) => (held.into_raw(), true, granted),
+            match super::open_by_name_typed::<object::DirectoryBody>(
+                root,
+                &name,
+                attributes,
+                desired_access,
+                mode,
+            ) {
+                Ok((held, granted)) => (held.into_typed_raw().cast(), true, granted),
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
-                    // SAFETY: per the contract; fault-protected for `UserMode`.
-                    let _ =
-                        unsafe { crate::svc::capture::write(directory_handle, Handle::NULL, mode) };
+                    let _ = directory_handle.write(Handle::NULL);
                     return sd_err;
                 }
                 Err(status) => {
-                    // SAFETY: per the contract; fault-protected for `UserMode`.
-                    let _ =
-                        unsafe { crate::svc::capture::write(directory_handle, Handle::NULL, mode) };
+                    let _ = directory_handle.write(Handle::NULL);
                     return status;
                 }
             }
         }
         Err(status) => {
-            // SAFETY: per the contract; fault-protected for `UserMode`.
-            let _ = unsafe { crate::svc::capture::write(directory_handle, Handle::NULL, mode) };
+            let _ = directory_handle.write(Handle::NULL);
             return status;
         }
     };
-    // SAFETY: per the contract for the handle; `body` is the reference
-    // the directory came with, given up once the handle holds it.
-    unsafe {
+    // SAFETY: `body` is the reference the directory came with, given up once
+    // the handle holds it.
+    let opened = unsafe {
         let opened = handle::open_with(
             body,
             granted,
@@ -212,24 +166,23 @@ pub unsafe extern "C" fn NtCreateDirectoryObject(
             super::directory_handle_closed(core::ptr::null_mut(), body.cast(), 1, 1);
         }
         object::dereference(body);
-        match opened {
-            Ok(opened) => {
-                if let Err(status) =
-                    crate::svc::capture::write(directory_handle, Handle::from_u64(opened), mode)
-                {
-                    let _ = handle::close_for(opened, crate::svc::capture::handle_mode(mode));
-                    return status;
-                }
-                if existed {
-                    STATUS_OBJECT_NAME_EXISTS
-                } else {
-                    STATUS_SUCCESS
-                }
+        opened
+    };
+    match opened {
+        Ok(opened) => {
+            if let Err(status) = directory_handle.write(Handle::from_u64(opened)) {
+                let _ = handle::close_for(opened, capture::handle_mode(mode));
+                return status;
             }
-            Err(status) => {
-                let _ = crate::svc::capture::write(directory_handle, Handle::NULL, mode);
-                status
+            if existed {
+                STATUS_OBJECT_NAME_EXISTS
+            } else {
+                STATUS_SUCCESS
             }
+        }
+        Err(status) => {
+            let _ = directory_handle.write(Handle::NULL);
+            status
         }
     }
 }
@@ -315,30 +268,24 @@ pub extern "C" fn NtMakePermanentObject(handle: Handle) -> NTSTATUS {
 
 /// [`NtSetInformationObject`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntsetinformationobject):
 /// update handle flags (`ObjectHandleFlagInformation` = class 4).
-///
-/// # Safety
-/// `object_information` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtSetInformationObject(
+pub(crate) fn set_information_object(
     handle: Handle,
     object_information_class: u32,
-    object_information: *const c_void,
+    object_information: CallerInBuf,
     object_information_length: u32,
 ) -> NTSTATUS {
     const OBJECT_HANDLE_FLAG_INFORMATION: u32 = 4;
     const OBJECT_SESSION_INFORMATION: u32 = 5;
     const OBJECT_SESSION_OBJECT_INFORMATION: u32 = 6;
-    let mode = crate::svc::capture::mode();
-    let hmode = crate::svc::capture::handle_mode(mode);
+    let mode = object_information.mode();
+    let hmode = capture::handle_mode(mode);
     match object_information_class {
         OBJECT_HANDLE_FLAG_INFORMATION => {
             if object_information_length < 2 || object_information.is_null() {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             let mut flags = [0u8; 2];
-            // SAFETY: per the contract; fault-protected for `UserMode`.
-            if let Err(st) = unsafe {
-                crate::svc::capture::copy_from_caller(&mut flags, object_information.cast(), mode)
-            } {
+            if let Err(st) = object_information.copy_to_slice(&mut flags) {
                 return st;
             }
             handle::set_attributes(
@@ -361,40 +308,29 @@ pub unsafe extern "C" fn NtSetInformationObject(
 }
 
 /// [`NtOpenDirectoryObject`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntopendirectoryobject).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtOpenDirectoryObject(
-    directory_handle: *mut Handle,
+pub(crate) fn open_directory_object(
+    directory_handle: CallerOut<Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract.
-    let Some(oa) =
-        (match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(oa) => oa,
-            Err(st) => return st,
-        })
-    else {
+    let mode = directory_handle.mode();
+    let Some(oa) = (match object_attributes.capture_oa() {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    }) else {
         return STATUS_INVALID_PARAMETER;
     };
     let name = oa.name.unwrap_or_default();
     if name.is_empty() {
         return STATUS_OBJECT_NAME_INVALID;
     }
-    // SAFETY: `parse_context` is null for directory opens.
-    let (found, granted) = match unsafe {
-        super::open_by_name(
-            oa.root,
-            &name,
-            oa.attributes,
-            Some(&object::DIRECTORY_TYPE),
-            desired_access,
-            mode,
-            core::ptr::null_mut(),
-        )
-    } {
+    let (found, granted) = match super::open_by_name_typed::<object::DirectoryBody>(
+        oa.root,
+        &name,
+        oa.attributes,
+        desired_access,
+        mode,
+    ) {
         Ok(res) => res,
         Err(st) => {
             if crate::kd::trace_miss() {
@@ -408,47 +344,36 @@ pub unsafe extern "C" fn NtOpenDirectoryObject(
         }
     };
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
-    // SAFETY: `found` keeps the directory alive while opening the handle.
-    let h = match unsafe {
-        handle::open_with(
-            found.body(),
-            granted,
-            Attributes {
-                inherit: (oa.attributes & OBJ_INHERIT) != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    } {
+    let h = match handle::open_typed(
+        &found,
+        granted,
+        Attributes {
+            inherit: (oa.attributes & OBJ_INHERIT) != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    ) {
         Ok(h) => h,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let wr = unsafe { crate::svc::capture::write(directory_handle, Handle::from_u64(h), mode) };
-    if let Err(st) = wr {
-        let _ = handle::close_for(h, crate::svc::capture::handle_mode(mode));
+    if let Err(st) = directory_handle.write(h) {
+        let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
         return st;
     }
     STATUS_SUCCESS
 }
 
 /// [`NtOpenSymbolicLinkObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwopensymboliclinkobject).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtOpenSymbolicLinkObject(
-    link_handle: *mut Handle,
+pub(crate) fn open_symbolic_link_object(
+    link_handle: CallerOut<Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract.
-    let Some(oa) =
-        (match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(oa) => oa,
-            Err(st) => return st,
-        })
-    else {
+    let mode = link_handle.mode();
+    let Some(oa) = (match object_attributes.capture_oa() {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    }) else {
         return STATUS_INVALID_PARAMETER;
     };
     let name = oa.name.unwrap_or_default();
@@ -456,18 +381,13 @@ pub unsafe extern "C" fn NtOpenSymbolicLinkObject(
         return STATUS_OBJECT_NAME_INVALID;
     }
     // Opening a symbolic link itself always stops at the final link (`OBJ_OPENLINK`).
-    // SAFETY: `parse_context` is null for symbolic link opens.
-    let (found, granted) = match unsafe {
-        super::open_by_name(
-            oa.root,
-            &name,
-            oa.attributes | OBJ_OPENLINK,
-            Some(&object::SYMBOLIC_LINK_TYPE),
-            desired_access,
-            mode,
-            core::ptr::null_mut(),
-        )
-    } {
+    let (found, granted) = match super::open_by_name_typed::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>(
+        oa.root,
+        &name,
+        oa.attributes | OBJ_OPENLINK,
+        desired_access,
+        mode,
+    ) {
         Ok(res) => res,
         Err(st) => {
             if crate::kd::trace_miss() {
@@ -481,50 +401,42 @@ pub unsafe extern "C" fn NtOpenSymbolicLinkObject(
         }
     };
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
-    // SAFETY: `found` keeps the symbolic link alive while opening the handle.
-    let h = match unsafe {
-        handle::open_with(
-            found.body(),
-            granted,
-            Attributes {
-                inherit: (oa.attributes & OBJ_INHERIT) != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    } {
+    let h = match handle::open_typed(
+        &found,
+        granted,
+        Attributes {
+            inherit: (oa.attributes & OBJ_INHERIT) != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    ) {
         Ok(h) => h,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write(link_handle, Handle::from_u64(h), mode) } {
-        let _ = handle::close_for(h, crate::svc::capture::handle_mode(mode));
+    if let Err(st) = link_handle.write(h) {
+        let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
         return st;
     }
     STATUS_SUCCESS
 }
 
 /// [`NtQuerySymbolicLinkObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwquerysymboliclinkobject).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQuerySymbolicLinkObject(
+pub(crate) fn query_symbolic_link_object(
     link_handle: Handle,
-    link_target: *mut UNICODE_STRING,
-    returned_length: *mut u32,
+    link_target: CallerInOut<UNICODE_STRING>,
+    returned_length: CallerOut<u32>,
 ) -> NTSTATUS {
     const SYMBOLIC_LINK_QUERY: u32 = 0x1;
-    let mode = crate::svc::capture::mode();
+    let mode = link_target.mode();
     let (held, _) = match handle::reference_typed::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>(
         link_handle,
         SYMBOLIC_LINK_QUERY,
-        crate::svc::capture::handle_mode(mode),
+        capture::handle_mode(mode),
     ) {
         Ok(found) => found,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let mut out_us = match unsafe { crate::svc::capture::read(link_target, mode) } {
+    let mut out_us = match link_target.read() {
         Ok(u) => u,
         Err(st) => return st,
     };
@@ -535,38 +447,25 @@ pub unsafe extern "C" fn NtQuerySymbolicLinkObject(
     };
     let bytes_len = target.len() * 2;
     let needed = (bytes_len + 2) as u32;
-    if !returned_length.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write(returned_length, needed, mode) } {
-            return st;
-        }
+    if let Err(st) = returned_length.write_opt(needed) {
+        return st;
     }
     if usize::from(out_us.MaximumLength) < bytes_len {
         return STATUS_BUFFER_TOO_SMALL;
     }
+    let buf_out = link_target.nested_out_buf(out_us.Buffer.cast::<u8>());
     if bytes_len > 0 {
         // SAFETY: `target` is valid UTF-16 code units.
         let src = unsafe { core::slice::from_raw_parts(target.as_ptr().cast::<u8>(), bytes_len) };
-        // SAFETY: `copy_to_caller` probes user pointers.
-        let cp =
-            unsafe { crate::svc::capture::copy_to_caller(out_us.Buffer.cast::<u8>(), src, mode) };
-        if let Err(st) = cp {
+        if let Err(st) = buf_out.copy_from_slice(src) {
             return st;
         }
     }
     if usize::from(out_us.MaximumLength) >= bytes_len + 2 {
-        // SAFETY: room for trailing NUL.
-        let _ = unsafe {
-            crate::svc::capture::copy_to_caller(
-                out_us.Buffer.cast::<u8>().add(bytes_len),
-                &[0u8; 2],
-                mode,
-            )
-        };
+        let _ = buf_out.offset(bytes_len).copy_from_slice(&[0u8; 2]);
     }
     out_us.Length = bytes_len as u16;
-    // SAFETY: per the contract.
-    match unsafe { crate::svc::capture::write_unicode_string(link_target, out_us, mode) } {
+    match link_target.write_unicode_string(out_us) {
         Ok(()) => STATUS_SUCCESS,
         Err(st) => st,
     }
@@ -581,24 +480,21 @@ struct ObjectDirectoryInformation {
 }
 
 /// [`NtQueryDirectoryObject`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntquerydirectoryobject).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryDirectoryObject(
+pub(crate) fn query_directory_object(
     directory_handle: Handle,
-    buffer: *mut u8,
+    buffer: CallerOutBuf,
     length: u32,
     return_single_entry: u8,
     restart_scan: u8,
-    context: *mut u32,
-    return_length: *mut u32,
+    context: CallerInOut<u32>,
+    return_length: CallerOut<u32>,
 ) -> NTSTATUS {
     const DIRECTORY_QUERY: u32 = 0x0001;
-    let mode = crate::svc::capture::mode();
+    let mode = buffer.mode();
     let (held, _) = match handle::reference_typed::<object::DirectoryBody>(
         directory_handle,
         DIRECTORY_QUERY,
-        crate::svc::capture::handle_mode(mode),
+        capture::handle_mode(mode),
     ) {
         Ok(found) => found,
         Err(st) => return st,
@@ -606,8 +502,7 @@ pub unsafe extern "C" fn NtQueryDirectoryObject(
     let start_idx = if restart_scan != 0 {
         0usize
     } else {
-        // SAFETY: per the contract.
-        match unsafe { crate::svc::capture::read(context, mode) } {
+        match context.read() {
             Ok(c) => c as usize,
             Err(st) => return st,
         }
@@ -617,10 +512,7 @@ pub unsafe extern "C" fn NtQueryDirectoryObject(
         Err(st) => return st,
     };
     if start_idx >= entries.len() {
-        if !return_length.is_null() {
-            // SAFETY: per the contract.
-            let _ = unsafe { crate::svc::capture::write(return_length, 0u32, mode) };
-        }
+        let _ = return_length.write_opt(0u32);
         return STATUS_NO_MORE_ENTRIES;
     }
 
@@ -644,10 +536,7 @@ pub unsafe extern "C" fn NtQueryDirectoryObject(
         let entry = &entries[start_idx];
         let needed =
             (2 * rec_size + (entry.name.len() + 1) * 2 + (entry.type_name.len() + 1) * 2) as u32;
-        if !return_length.is_null() {
-            // SAFETY: per the contract.
-            let _ = unsafe { crate::svc::capture::write(return_length, needed, mode) };
-        }
+        let _ = return_length.write_opt(needed);
         return STATUS_BUFFER_TOO_SMALL;
     }
 
@@ -691,20 +580,15 @@ pub unsafe extern "C" fn NtQueryDirectoryObject(
         );
     }
     // Note: slot `chosen` is already zeroed as the null terminator entry.
-    // SAFETY: per the contract; `copy_to_caller` probes user pointers.
-    if let Err(st) = unsafe { crate::svc::capture::copy_to_caller(buffer, &out, mode) } {
+    if let Err(st) = buffer.copy_from_slice(&out) {
         return st;
     }
     let next_ctx = (start_idx + chosen) as u32;
-    // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write(context, next_ctx, mode) } {
+    if let Err(st) = context.write(next_ctx) {
         return st;
     }
-    if !return_length.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write(return_length, total as u32, mode) } {
-            return st;
-        }
+    if let Err(st) = return_length.write_opt(total as u32) {
+        return st;
     }
     if start_idx + chosen < entries.len() {
         STATUS_MORE_ENTRIES
@@ -714,43 +598,33 @@ pub unsafe extern "C" fn NtQueryDirectoryObject(
 }
 
 /// [`NtCreateSymbolicLinkObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwcreatesymboliclinkobject).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
-    link_handle: *mut Handle,
+pub(crate) fn create_symbolic_link_object(
+    link_handle: CallerOut<Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
-    link_target: *const nk_ntabi::io::UNICODE_STRING,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
+    link_target: CallerIn<nk_ntabi::io::UNICODE_STRING>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract.
-    let Some(oa) =
-        (match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(oa) => oa,
-            Err(st) => return st,
-        })
-    else {
+    let mode = link_handle.mode();
+    let Some(oa) = (match object_attributes.capture_oa() {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    // SAFETY: per the contract.
-    let target = match unsafe { crate::svc::capture::capture_unicode_string(link_target, mode) } {
+    let target = match link_target.capture_unicode_string() {
         Ok(t) => t,
         Err(st) => return st,
     };
+    let sd_buf = oa.security_descriptor_buf(mode);
     let name = oa.name.unwrap_or_default();
     if name.is_empty() || target.is_empty() {
         return STATUS_OBJECT_NAME_INVALID;
     }
-    // SAFETY: `oa.security_descriptor` satisfies `mode`; `SYMBOLIC_LINK_TYPE.generic_mapping()` is static.
-    let sd = match unsafe {
-        crate::se::assign_created_sd(
-            oa.security_descriptor,
-            false,
-            object::SYMBOLIC_LINK_TYPE.generic_mapping(),
-            mode,
-        )
-    } {
+    let sd = match crate::se::assign_created_sd_from_caller(
+        sd_buf,
+        false,
+        object::SYMBOLIC_LINK_TYPE.generic_mapping_ref(),
+    ) {
         Ok(sd) => sd,
         Err(st) => return st,
     };
@@ -771,19 +645,14 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
             object::SYMBOLIC_LINK_TYPE.resolve_access(desired_access),
         ),
         Err(STATUS_OBJECT_NAME_COLLISION) if oa.attributes & OBJ_OPENIF != 0 => {
-            // SAFETY: open the existing symbolic link itself (`OBJ_OPENLINK`).
-            match unsafe {
-                super::open_by_name(
-                    oa.root,
-                    &name,
-                    oa.attributes | OBJ_OPENLINK,
-                    Some(&object::SYMBOLIC_LINK_TYPE),
-                    desired_access,
-                    mode,
-                    core::ptr::null_mut(),
-                )
-            } {
-                Ok((existing, granted)) => (existing.into_raw(), true, granted),
+            match super::open_by_name_typed::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>(
+                oa.root,
+                &name,
+                oa.attributes | OBJ_OPENLINK,
+                desired_access,
+                mode,
+            ) {
+                Ok((existing, granted)) => (existing.into_typed_raw().cast(), true, granted),
                 Err(st) => return st,
             }
         }
@@ -807,7 +676,7 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
     }
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `body` carries the caller reference from `create_link` or `open_by_name`.
-    unsafe {
+    let opened = unsafe {
         let opened = handle::open_with(
             body,
             granted,
@@ -818,21 +687,21 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
             kernel_handle,
         );
         object::dereference(body);
-        match opened {
-            Ok(h) => {
-                if let Err(st) = crate::svc::capture::write(link_handle, Handle::from_u64(h), mode)
-                {
-                    let _ = handle::close_for(h, crate::svc::capture::handle_mode(mode));
-                    return st;
-                }
-                if existed {
-                    STATUS_OBJECT_NAME_EXISTS
-                } else {
-                    STATUS_SUCCESS
-                }
+        opened
+    };
+    match opened {
+        Ok(h) => {
+            if let Err(st) = link_handle.write(Handle::from_u64(h)) {
+                let _ = handle::close_for(h, capture::handle_mode(mode));
+                return st;
             }
-            Err(st) => st,
+            if existed {
+                STATUS_OBJECT_NAME_EXISTS
+            } else {
+                STATUS_SUCCESS
+            }
         }
+        Err(st) => st,
     }
 }
 
@@ -969,20 +838,19 @@ pub(super) unsafe fn duplicate_object_in(
     STATUS_SUCCESS
 }
 
-/// # Safety
-/// `target_handle` is null or satisfies `PreviousMode`.
-pub unsafe extern "C" fn NtDuplicateObject(
+/// `NtDuplicateObject`.
+pub(crate) fn duplicate_object(
     source_process_handle: Handle,
     source_handle: Handle,
     target_process_handle: Handle,
-    target_handle: *mut Handle,
+    target_handle: CallerOut<Handle>,
     desired_access: u32,
     handle_attributes: u32,
     options: u32,
 ) -> NTSTATUS {
     const PROCESS_DUP_HANDLE: u32 = 0x0040;
-    let mode = crate::svc::capture::mode();
-    let hmode = crate::svc::capture::handle_mode(mode);
+    let mode = target_handle.mode();
+    let hmode = capture::handle_mode(mode);
 
     let (src_proc, _) = match handle::reference_typed::<crate::ps::process::Process>(
         source_process_handle,
@@ -1004,7 +872,8 @@ pub unsafe extern "C" fn NtDuplicateObject(
             Err(st) => return st,
         }
     };
-    // SAFETY: `src_proc` and `dst_proc` are pinned by `ObRef` for this call.
+    // SAFETY: `src_proc` and `dst_proc` are pinned by `ObRef` for this call;
+    // `target_handle.as_raw()` satisfies `mode` via `CallerOut`.
     unsafe {
         duplicate_object_in(
             src_proc.as_ptr(),
@@ -1012,7 +881,7 @@ pub unsafe extern "C" fn NtDuplicateObject(
             dst_proc
                 .as_ref()
                 .map_or(core::ptr::null_mut(), object::ObRef::as_ptr),
-            target_handle,
+            target_handle.as_raw(),
             desired_access,
             handle_attributes,
             options,
@@ -1022,30 +891,23 @@ pub unsafe extern "C" fn NtDuplicateObject(
 }
 
 /// [`NtQueryObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryobject).
-///
-/// # Safety
-/// Output buffer and `return_length` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryObject(
+pub(crate) fn query_object(
     object_handle: Handle,
     class: u32,
-    information: *mut u8,
+    information: CallerOutBuf,
     length: u32,
-    return_length: *mut u32,
+    return_length: CallerOut<u32>,
 ) -> NTSTATUS {
     const OBJECT_BASIC_INFORMATION: u32 = 0;
     const OBJECT_NAME_INFORMATION: u32 = 1;
     const OBJECT_TYPE_INFORMATION: u32 = 2;
     const OBJECT_HANDLE_FLAG_INFORMATION: u32 = 4;
-    let mode = crate::svc::capture::mode();
-    let (held, info) = match handle::reference_for(
-        object_handle.as_u64(),
-        None,
-        0,
-        crate::svc::capture::handle_mode(mode),
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
+    let mode = information.mode();
+    let (held, info) =
+        match handle::reference_for(object_handle.as_u64(), None, 0, capture::handle_mode(mode)) {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
     match class {
         OBJECT_BASIC_INFORMATION => {
             // `PUBLIC_OBJECT_BASIC_INFORMATION`: 56 bytes.
@@ -1053,17 +915,13 @@ pub unsafe extern "C" fn NtQueryObject(
             buf[4..8].copy_from_slice(&info.granted.to_le_bytes());
             buf[8..12].copy_from_slice(&1u32.to_le_bytes()); // HandleCount
             buf[12..16].copy_from_slice(&1u32.to_le_bytes()); // PointerCount
-            if !return_length.is_null() {
-                // SAFETY: per the contract.
-                if let Err(st) = unsafe { crate::svc::capture::write(return_length, 56u32, mode) } {
-                    return st;
-                }
+            if let Err(st) = return_length.write_opt(56u32) {
+                return st;
             }
             if length < 56 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            match unsafe { crate::svc::capture::copy_to_caller(information, &buf, mode) } {
+            match information.copy_from_slice(&buf) {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
@@ -1107,12 +965,8 @@ pub unsafe extern "C" fn NtQueryObject(
                     (needed, buf)
                 }
             };
-            if !return_length.is_null() {
-                // SAFETY: per the contract.
-                if let Err(st) = unsafe { crate::svc::capture::write(return_length, needed, mode) }
-                {
-                    return st;
-                }
+            if let Err(st) = return_length.write_opt(needed) {
+                return st;
             }
             // SAFETY: `held` is a live object.
             let is_file = unsafe { is(held.body(), &object::FILE_TYPE) };
@@ -1132,22 +986,14 @@ pub unsafe extern "C" fn NtQueryObject(
                         avail as u16,
                         str_va,
                     );
-                    // SAFETY: per the contract; writes at most `length` bytes.
-                    if let Err(st) = unsafe {
-                        crate::svc::capture::copy_to_caller(
-                            information,
-                            &trunc[..hdr_size + avail],
-                            mode,
-                        )
-                    } {
+                    if let Err(st) = information.copy_from_slice(&trunc[..hdr_size + avail]) {
                         return st;
                     }
                     return STATUS_BUFFER_OVERFLOW;
                 }
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            match unsafe { crate::svc::capture::copy_to_caller(information, &out, mode) } {
+            match information.copy_from_slice(&out) {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
@@ -1159,12 +1005,8 @@ pub unsafe extern "C" fn NtQueryObject(
             let name_bytes = name.len() * 2;
             let hdr_size = 104usize;
             let total = hdr_size + name_bytes + 2;
-            if !return_length.is_null() {
-                // SAFETY: per the contract.
-                let wr = unsafe { crate::svc::capture::write(return_length, total as u32, mode) };
-                if let Err(st) = wr {
-                    return st;
-                }
+            if let Err(st) = return_length.write_opt(total as u32) {
+                return st;
             }
             if (length as usize) < total {
                 return STATUS_INFO_LENGTH_MISMATCH;
@@ -1185,8 +1027,7 @@ pub unsafe extern "C" fn NtQueryObject(
             for (i, &unit) in name.iter().enumerate() {
                 out[hdr_size + i * 2..hdr_size + i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
             }
-            // SAFETY: per the contract.
-            match unsafe { crate::svc::capture::copy_to_caller(information, &out, mode) } {
+            match information.copy_from_slice(&out) {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
@@ -1197,17 +1038,13 @@ pub unsafe extern "C" fn NtQueryObject(
                 u8::from(info.attributes.inherit),
                 u8::from(info.attributes.protect_from_close),
             ];
-            if !return_length.is_null() {
-                // SAFETY: per the contract.
-                if let Err(st) = unsafe { crate::svc::capture::write(return_length, 2u32, mode) } {
-                    return st;
-                }
+            if let Err(st) = return_length.write_opt(2u32) {
+                return st;
             }
             if length < 2 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            match unsafe { crate::svc::capture::copy_to_caller(information, &buf, mode) } {
+            match information.copy_from_slice(&buf) {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
@@ -1240,24 +1077,19 @@ pub unsafe extern "C" fn ObIsDosDeviceLocallyMapped(
 
 /// `NtAllocateReserveObject`: allocate a `UserApcReserve` (0) or
 /// `IoCompletionReserve` (1) object and return a handle to it (`ARCH-C4`).
-///
-/// # Safety
-/// `memory_reserve_handle` and `object_attributes` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtAllocateReserveObject(
-    memory_reserve_handle: *mut Handle,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+pub(crate) fn allocate_reserve_object(
+    memory_reserve_handle: CallerOut<Handle>,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
     reserve_type: u32,
 ) -> NTSTATUS {
     if reserve_type > 1 || memory_reserve_handle.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract.
-    let oa =
-        match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(oa) => oa,
-            Err(st) => return st,
-        };
+    let mode = memory_reserve_handle.mode();
+    let oa = match object_attributes.capture_oa() {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    };
     let attrs_bits = oa.as_ref().map_or(0, |o| o.attributes);
     let Some(body) = object::create(&object::RESERVE_OBJECT_TYPE, 16) else {
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1266,7 +1098,7 @@ pub unsafe extern "C" fn NtAllocateReserveObject(
     unsafe { body.cast::<u32>().write_unaligned(reserve_type) };
     // SAFETY: `body` carries the creator's reference.
     let held = unsafe { object::ObRef::adopt(body) };
-    let hmode = crate::svc::capture::handle_mode(mode);
+    let hmode = capture::handle_mode(mode);
     let handle_attrs = Attributes {
         inherit: (attrs_bits & OBJ_INHERIT) != 0,
         protect_from_close: false,
@@ -1278,16 +1110,19 @@ pub unsafe extern "C" fn NtAllocateReserveObject(
             Ok(h) => h,
             Err(st) => return st,
         };
-    let write_res =
-        // SAFETY: per the contract.
-        unsafe { crate::svc::capture::write(memory_reserve_handle, Handle::from_u64(h), mode) };
-    if let Err(st) = write_res {
+    if let Err(st) = memory_reserve_handle.write(Handle::from_u64(h)) {
         let _ = handle::close_for(h, hmode);
         return st;
     }
     STATUS_SUCCESS
 }
 
+#[allow(unused_imports)]
+pub use crate::svc::nt::{
+    NtAllocateReserveObject, NtCreateDirectoryObject, NtCreateDirectoryObjectEx,
+    NtCreateSymbolicLinkObject, NtDuplicateObject, NtOpenDirectoryObject, NtOpenSymbolicLinkObject,
+    NtQueryDirectoryObject, NtQueryObject, NtQuerySymbolicLinkObject, NtSetInformationObject,
+};
 pub use crate::svc::zw::{ZwCreateDirectoryObject, ZwMakeTemporaryObject};
 
 // ---- tests --------------------------------------------------------------

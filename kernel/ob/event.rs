@@ -14,6 +14,7 @@ use super::handle;
 use super::handle::OBJ_KERNEL_HANDLE;
 use super::object::{self, ObRef, ObjectType};
 use crate::ke::wait;
+use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerOut, CallerOutBuf};
 use core::ffi::c_void;
 #[cfg(feature = "selftest")]
 use nk_ntabi::io::KERNEL_MODE;
@@ -32,61 +33,41 @@ use nk_ntabi::ob::{
 /// synchronization event) and a handle to it, granted the access asked
 /// for: a kernel handle with `OBJ_KERNEL_HANDLE` or without, as every
 /// handle made in the System process is on Windows.
-///
-/// With a name in the attributes, the event is entered in the
-/// namespace at that path (from the root or from `RootDirectory`): a
-/// temporary event loses its name when its last handle closes, a
-/// permanent one (`OBJ_PERMANENT`) keeps it until made temporary; a
-/// collision fails with `STATUS_OBJECT_NAME_COLLISION`, or with
-/// `OBJ_OPENIF` opens an existing event and returns
-/// `STATUS_OBJECT_NAME_EXISTS`. `OBJ_EXCLUSIVE` is refused with
-/// `STATUS_NOT_IMPLEMENTED` (the gap the ledger's "partial" stands
-/// for). A security descriptor in the attributes is not looked at:
-/// nothing checks access to an object.
-///
-/// # Safety
-/// `event_handle` points to room for a handle; `object_attributes` is
-/// null or points to an `OBJECT_ATTRIBUTES`.
-pub unsafe extern "C" fn NtCreateEvent(
-    event_handle: *mut Handle,
+pub(crate) fn create_event(
+    event_handle: CallerOut<Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
     event_type: u32,
     initial_state: u8,
 ) -> NTSTATUS {
     if event_type > 1 {
         return STATUS_INVALID_PARAMETER;
     }
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let oa =
-        match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(oa) => oa,
-            Err(status) => return status,
-        };
-    let (root, name, attributes, sd_ptr) = match oa {
+    let mode = event_handle.mode();
+    let oa = match object_attributes.capture_oa() {
+        Ok(oa) => oa,
+        Err(status) => return status,
+    };
+    let (root, name, attributes, sd_buf) = match oa {
         Some(oa) => {
             if oa.attributes & OBJ_OPENLINK != 0 {
                 return STATUS_INVALID_PARAMETER;
             }
-            (
-                oa.root,
-                oa.name.unwrap_or_default(),
-                oa.attributes,
-                oa.security_descriptor,
-            )
+            let sd = oa.security_descriptor_buf(mode);
+            (oa.root, oa.name.unwrap_or_default(), oa.attributes, sd)
         }
         None => (
             core::ptr::null_mut(),
             alloc::vec::Vec::new(),
             0,
-            core::ptr::null_mut(),
+            CallerInBuf::null(mode),
         ),
     };
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let assigned_sd = unsafe {
-        crate::se::assign_created_sd(sd_ptr, false, object::EVENT_TYPE.generic_mapping(), mode)
-    };
+    let assigned_sd = crate::se::assign_created_sd_from_caller(
+        sd_buf,
+        false,
+        object::EVENT_TYPE.generic_mapping_ref(),
+    );
     let (body, existed, granted) = match assigned_sd {
         Ok(sd_bytes) => {
             let start = match super::resolve_namespace_root(root, name.is_empty(), mode) {
@@ -155,7 +136,7 @@ pub unsafe extern "C" fn NtCreateEvent(
     let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
     // SAFETY: the reference `create_event` returned is given up once
     // the handle, if there is one, holds the event.
-    unsafe {
+    let opened = unsafe {
         let opened = handle::open_with(
             body,
             granted,
@@ -170,50 +151,37 @@ pub unsafe extern "C" fn NtCreateEvent(
             super::make_temporary(body);
         }
         object::dereference(body);
-        match opened {
-            Ok(opened) => {
-                if let Err(status) =
-                    crate::svc::capture::write(event_handle, Handle::from_u64(opened), mode)
-                {
-                    let _ = handle::close_for(opened, crate::svc::capture::handle_mode(mode));
-                    return status;
-                }
-                if existed {
-                    STATUS_OBJECT_NAME_EXISTS
-                } else {
-                    STATUS_SUCCESS
-                }
+        opened
+    };
+    match opened {
+        Ok(opened) => {
+            if let Err(status) = event_handle.write(Handle::from_u64(opened)) {
+                let _ = handle::close_for(opened, capture::handle_mode(mode));
+                return status;
             }
-            Err(status) => status,
+            if existed {
+                STATUS_OBJECT_NAME_EXISTS
+            } else {
+                STATUS_SUCCESS
+            }
         }
+        Err(status) => status,
     }
 }
 
 /// [`ZwOpenEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwopenevent):
 /// a handle, granted the access asked for, to the event the attributes
-/// name (absolute, or relative to `RootDirectory`). A name that leads
-/// to nothing is what the namespace says of it
-/// (`STATUS_OBJECT_NAME_NOT_FOUND`, `STATUS_OBJECT_PATH_NOT_FOUND`); to
-/// an object that is not an event, `STATUS_OBJECT_TYPE_MISMATCH`.
-/// `mountmgr.sys` asks for an event the session manager makes on
-/// Windows, which no one makes on NK: it is not found.
-///
-/// # Safety
-/// `event_handle` points to room for a handle; `object_attributes`
-/// points to an `OBJECT_ATTRIBUTES` whose name is a counted string.
-pub unsafe extern "C" fn NtOpenEvent(
-    event_handle: *mut Handle,
+/// name (absolute, or relative to `RootDirectory`).
+pub(crate) fn open_event(
+    event_handle: CallerOut<Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let Some(oa) =
-        (match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(oa) => oa,
-            Err(status) => return status,
-        })
-    else {
+    let mode = event_handle.mode();
+    let Some(oa) = (match object_attributes.capture_oa() {
+        Ok(oa) => oa,
+        Err(status) => return status,
+    }) else {
         return STATUS_INVALID_PARAMETER;
     };
     if oa.attributes & OBJ_OPENLINK != 0 {
@@ -252,8 +220,8 @@ pub unsafe extern "C" fn NtOpenEvent(
     let kernel_handle = handle::is_kernel_handle_open(mode, given);
     // SAFETY: the look-up's reference, given up once the handle, if
     // there is one, holds the event.
-    unsafe {
-        let opened = handle::open_with(
+    let opened = unsafe {
+        handle::open_with(
             body,
             granted,
             Attributes {
@@ -261,20 +229,18 @@ pub unsafe extern "C" fn NtOpenEvent(
                 protect_from_close: false,
             },
             kernel_handle,
-        );
-        drop(held);
-        match opened {
-            Ok(opened) => {
-                if let Err(status) =
-                    crate::svc::capture::write(event_handle, Handle::from_u64(opened), mode)
-                {
-                    let _ = handle::close_for(opened, crate::svc::capture::handle_mode(mode));
-                    return status;
-                }
-                STATUS_SUCCESS
+        )
+    };
+    drop(held);
+    match opened {
+        Ok(opened) => {
+            if let Err(status) = event_handle.write(Handle::from_u64(opened)) {
+                let _ = handle::close_for(opened, capture::handle_mode(mode));
+                return status;
             }
-            Err(status) => status,
+            STATUS_SUCCESS
         }
+        Err(status) => status,
     }
 }
 
@@ -307,38 +273,22 @@ pub(super) unsafe fn waitable_dispatcher(body: *mut u8, ty: &ObjectType) -> Opti
 }
 
 /// [`ZwWaitForSingleObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwwaitforsingleobject):
-/// wait, in kernel mode, on the object a handle names, which stays
-/// referenced for the wait. Returns what the wait returns
-/// (`STATUS_SUCCESS`, `STATUS_TIMEOUT`, `STATUS_ALERTED` if alertable),
-/// or why the handle gave no object.
-///
-/// Events, threads and the process can be waited on. A handle to an
-/// object of another type, which Windows would wait on through the
-/// type's default object, stops the system by name: the ledger's
-/// "partial".
-///
-/// # Safety
-/// `timeout` is null or points to a due time.
-pub unsafe extern "C" fn NtWaitForSingleObject(
+/// wait on the object a handle names, which stays referenced for the wait.
+pub(crate) fn wait_for_single_object(
     handle: Handle,
     alertable: u8,
-    timeout: *const i64,
+    timeout: CallerIn<i64>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    let timeout_val = if timeout.is_null() {
-        None
-    } else {
-        // SAFETY: per the contract; fault-protected for `UserMode`.
-        match unsafe { crate::svc::capture::read(timeout, mode) } {
-            Ok(v) => Some(v),
-            Err(status) => return status,
-        }
+    let mode = timeout.mode();
+    let timeout_val = match timeout.read_opt() {
+        Ok(v) => v,
+        Err(status) => return status,
     };
     let held = match handle::reference_for(
         handle.as_u64(),
         None,
         SYNCHRONIZE,
-        crate::svc::capture::handle_mode(mode),
+        capture::handle_mode(mode),
     ) {
         Ok((held, _)) => held,
         Err(status) => return status,
@@ -358,68 +308,55 @@ pub unsafe extern "C" fn NtWaitForSingleObject(
 const EVENT_MODIFY_STATE: u32 = 0x2;
 
 /// [`NtSetEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwsetevent).
-///
-/// # Safety
-/// `previous_state` is null or satisfies `PreviousMode`.
-pub unsafe extern "C" fn NtSetEvent(event_handle: Handle, previous_state: *mut i32) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+pub(crate) fn set_event(event_handle: Handle, previous_state: CallerOut<i32>) -> NTSTATUS {
+    let mode = previous_state.mode();
     let (held, _) = match handle::reference_typed::<nk_ntabi::ke::KEVENT>(
         event_handle,
         EVENT_MODIFY_STATE,
-        crate::svc::capture::handle_mode(mode),
+        capture::handle_mode(mode),
     ) {
         Ok(found) => found,
         Err(st) => return st,
     };
     // SAFETY: `held` keeps the `KEVENT` alive.
     let prev = unsafe { wait::KeSetEvent(held.as_ptr(), 0, 0) };
-    if !previous_state.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write(previous_state, prev, mode) } {
-            return st;
-        }
+    if let Err(st) = previous_state.write_opt(prev) {
+        return st;
     }
     STATUS_SUCCESS
 }
 
 /// [`NtResetEvent`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntresetevent).
-///
-/// # Safety
-/// `previous_state` is null or satisfies `PreviousMode`.
-pub unsafe extern "C" fn NtResetEvent(event_handle: Handle, previous_state: *mut i32) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+pub(crate) fn reset_event(event_handle: Handle, previous_state: CallerOut<i32>) -> NTSTATUS {
+    let mode = previous_state.mode();
     let (held, _) = match handle::reference_typed::<nk_ntabi::ke::KEVENT>(
         event_handle,
         EVENT_MODIFY_STATE,
-        crate::svc::capture::handle_mode(mode),
+        capture::handle_mode(mode),
     ) {
         Ok(found) => found,
         Err(st) => return st,
     };
     // SAFETY: `held` keeps the `KEVENT` alive.
     let prev = unsafe { wait::KeResetEvent(held.as_ptr()) };
-    if !previous_state.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write(previous_state, prev, mode) } {
-            return st;
-        }
+    if let Err(st) = previous_state.write_opt(prev) {
+        return st;
     }
     STATUS_SUCCESS
 }
 
 /// `NtSetEventBoostPriority`: set event with priority boost (NK does not apply boosts).
 pub extern "C" fn NtSetEventBoostPriority(event_handle: Handle) -> NTSTATUS {
-    // SAFETY: `previous_state` is null.
-    unsafe { NtSetEvent(event_handle, core::ptr::null_mut()) }
+    set_event(event_handle, CallerOut::null(capture::mode()))
 }
 
 /// `NtClearEvent`: reset an event without returning its previous state.
 pub extern "C" fn NtClearEvent(event_handle: Handle) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+    let mode = capture::mode();
     let (held, _) = match handle::reference_typed::<nk_ntabi::ke::KEVENT>(
         event_handle,
         EVENT_MODIFY_STATE,
-        crate::svc::capture::handle_mode(mode),
+        capture::handle_mode(mode),
     ) {
         Ok(found) => found,
         Err(st) => return st,
@@ -430,47 +367,35 @@ pub extern "C" fn NtClearEvent(event_handle: Handle) -> NTSTATUS {
 }
 
 /// [`NtWaitForMultipleObjects`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntwaitformultipleobjects).
-///
-/// # Safety
-/// `handles` and `timeout` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtWaitForMultipleObjects(
+pub(crate) fn wait_for_multiple_objects(
     count: u32,
-    handles: *const Handle,
+    handles: CallerIn<Handle>,
     wait_type: u32,
     alertable: u8,
-    timeout: *const i64,
+    timeout: CallerIn<i64>,
 ) -> NTSTATUS {
     const MAX_WAIT: usize = 64;
     let n = count as usize;
     if n == 0 || n > MAX_WAIT || wait_type > 1 || handles.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mode = crate::svc::capture::mode();
-    let timeout_val = if timeout.is_null() {
-        None
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { crate::svc::capture::read(timeout, mode) } {
-            Ok(v) => Some(v),
-            Err(st) => return st,
-        }
+    let mode = handles.mode();
+    let timeout_val = match timeout.read_opt() {
+        Ok(v) => v,
+        Err(st) => return st,
     };
     let mut raw_handles = [Handle::NULL; MAX_WAIT];
-    // SAFETY: per the contract; `copy_from_caller` probes user pointers.
-    let cp = unsafe {
-        crate::svc::capture::copy_from_caller(
-            core::slice::from_raw_parts_mut(
-                raw_handles.as_mut_ptr().cast::<u8>(),
-                n * size_of::<Handle>(),
-            ),
-            handles.cast::<u8>(),
-            mode,
+    // SAFETY: `Handle` is a transparent `u64` / pointer wrapper with no padding.
+    let dst_bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            raw_handles.as_mut_ptr().cast::<u8>(),
+            n * size_of::<Handle>(),
         )
     };
-    if let Err(st) = cp {
+    if let Err(st) = handles.as_in_buf().copy_to_slice(dst_bytes) {
         return st;
     }
-    let hmode = crate::svc::capture::handle_mode(mode);
+    let hmode = capture::handle_mode(mode);
     let Ok(mut refs) = crate::rt::try_vec_with_capacity::<ObRef>(n) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
@@ -518,45 +443,37 @@ pub unsafe extern "C" fn NtWaitForMultipleObjects(
 }
 
 /// [`NtCreateMutant`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatemutant).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtCreateMutant(
-    mutant_handle: *mut Handle,
+pub(crate) fn create_mutant(
+    mutant_handle: CallerOut<Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
     initial_owner: u8,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract.
-    let oa =
-        match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(oa) => oa,
-            Err(st) => return st,
-        };
-    let (root, name, attributes, sd_ptr) = match oa {
+    let mode = mutant_handle.mode();
+    let oa = match object_attributes.capture_oa() {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    };
+    let (root, name, attributes, sd_buf) = match oa {
         Some(oa) => {
             if oa.attributes & OBJ_OPENLINK != 0 {
                 return STATUS_INVALID_PARAMETER;
             }
-            (
-                oa.root,
-                oa.name.unwrap_or_default(),
-                oa.attributes,
-                oa.security_descriptor,
-            )
+            let sd = oa.security_descriptor_buf(mode);
+            (oa.root, oa.name.unwrap_or_default(), oa.attributes, sd)
         }
         None => (
             core::ptr::null_mut(),
             alloc::vec::Vec::new(),
             0,
-            core::ptr::null_mut(),
+            CallerInBuf::null(mode),
         ),
     };
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let assigned_sd = match unsafe {
-        crate::se::assign_created_sd(sd_ptr, false, object::MUTANT_TYPE.generic_mapping(), mode)
-    } {
+    let assigned_sd = match crate::se::assign_created_sd_from_caller(
+        sd_buf,
+        false,
+        object::MUTANT_TYPE.generic_mapping_ref(),
+    ) {
         Ok(sd) => sd,
         Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
             // SAFETY: no parse context needed for mutant opens.
@@ -587,12 +504,8 @@ pub unsafe extern "C" fn NtCreateMutant(
                     };
                     return match opened {
                         Ok(h) => {
-                            // SAFETY: per the contract.
-                            if let Err(st) = unsafe {
-                                crate::svc::capture::write(mutant_handle, Handle::from_u64(h), mode)
-                            } {
-                                let _ =
-                                    handle::close_for(h, crate::svc::capture::handle_mode(mode));
+                            if let Err(st) = mutant_handle.write(Handle::from_u64(h)) {
+                                let _ = handle::close_for(h, capture::handle_mode(mode));
                                 return st;
                             }
                             STATUS_OBJECT_NAME_EXISTS
@@ -702,7 +615,7 @@ pub unsafe extern "C" fn NtCreateMutant(
     drop(start);
     let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
     // SAFETY: `final_body` carries one caller reference.
-    unsafe {
+    let opened = unsafe {
         let opened = handle::open_with(
             final_body,
             granted,
@@ -716,42 +629,35 @@ pub unsafe extern "C" fn NtCreateMutant(
             super::make_temporary(final_body);
         }
         object::dereference(final_body);
-        match opened {
-            Ok(h) => {
-                if let Err(st) =
-                    crate::svc::capture::write(mutant_handle, Handle::from_u64(h), mode)
-                {
-                    let _ = handle::close_for(h, crate::svc::capture::handle_mode(mode));
-                    return st;
-                }
-                if existed {
-                    STATUS_OBJECT_NAME_EXISTS
-                } else {
-                    STATUS_SUCCESS
-                }
+        opened
+    };
+    match opened {
+        Ok(h) => {
+            if let Err(st) = mutant_handle.write(Handle::from_u64(h)) {
+                let _ = handle::close_for(h, capture::handle_mode(mode));
+                return st;
             }
-            Err(st) => st,
+            if existed {
+                STATUS_OBJECT_NAME_EXISTS
+            } else {
+                STATUS_SUCCESS
+            }
         }
+        Err(st) => st,
     }
 }
 
 /// `NtOpenMutant`: open an existing named `MUTANT_TYPE` object.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtOpenMutant(
-    mutant_handle: *mut Handle,
+pub(crate) fn open_mutant(
+    mutant_handle: CallerOut<Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract.
-    let Some(oa) =
-        (match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(oa) => oa,
-            Err(st) => return st,
-        })
-    else {
+    let mode = mutant_handle.mode();
+    let Some(oa) = (match object_attributes.capture_oa() {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    }) else {
         return STATUS_INVALID_PARAMETER;
     };
     let Some(wide) = oa.name else {
@@ -797,28 +703,20 @@ pub unsafe extern "C" fn NtOpenMutant(
         Ok(h) => h,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write(mutant_handle, Handle::from_u64(h), mode) }
-    {
-        let _ = handle::close_for(h, crate::svc::capture::handle_mode(mode));
+    if let Err(st) = mutant_handle.write(Handle::from_u64(h)) {
+        let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
     STATUS_SUCCESS
 }
 
 /// `NtReleaseMutant`: release a `MUTANT_TYPE` object owned by the calling thread.
-///
-/// # Safety
-/// `previous_count` is null or satisfies `PreviousMode`.
-pub unsafe extern "C" fn NtReleaseMutant(
-    mutant_handle: Handle,
-    previous_count: *mut i32,
-) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+pub(crate) fn release_mutant(mutant_handle: Handle, previous_count: CallerOut<i32>) -> NTSTATUS {
+    let mode = previous_count.mode();
     let (held, _) = match handle::reference_typed::<nk_ntabi::ke::KMUTANT>(
         mutant_handle,
         0,
-        crate::svc::capture::handle_mode(mode),
+        capture::handle_mode(mode),
     ) {
         Ok(found) => found,
         Err(st) => return st,
@@ -828,64 +726,48 @@ pub unsafe extern "C" fn NtReleaseMutant(
         Ok(p) => p,
         Err(st) => return st,
     };
-    if !previous_count.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write(previous_count, prev, mode) } {
-            return st;
-        }
+    if let Err(st) = previous_count.write_opt(prev) {
+        return st;
     }
     STATUS_SUCCESS
 }
 
 /// `NtCreateSemaphore`: create a `SEMAPHORE_TYPE` (`KSEMAPHORE`) object.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtCreateSemaphore(
-    semaphore_handle: *mut Handle,
+pub(crate) fn create_semaphore(
+    semaphore_handle: CallerOut<Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
     initial_count: i32,
     maximum_count: i32,
 ) -> NTSTATUS {
     if maximum_count <= 0 || initial_count < 0 || initial_count > maximum_count {
         return STATUS_INVALID_PARAMETER;
     }
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract.
-    let oa =
-        match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(oa) => oa,
-            Err(st) => return st,
-        };
-    let (root, name, attributes, sd_ptr) = match oa {
+    let mode = semaphore_handle.mode();
+    let oa = match object_attributes.capture_oa() {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    };
+    let (root, name, attributes, sd_buf) = match oa {
         Some(oa) => {
             if oa.attributes & OBJ_OPENLINK != 0 {
                 return STATUS_INVALID_PARAMETER;
             }
-            (
-                oa.root,
-                oa.name.unwrap_or_default(),
-                oa.attributes,
-                oa.security_descriptor,
-            )
+            let sd = oa.security_descriptor_buf(mode);
+            (oa.root, oa.name.unwrap_or_default(), oa.attributes, sd)
         }
         None => (
             core::ptr::null_mut(),
             alloc::vec::Vec::new(),
             0,
-            core::ptr::null_mut(),
+            CallerInBuf::null(mode),
         ),
     };
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let assigned_sd = match unsafe {
-        crate::se::assign_created_sd(
-            sd_ptr,
-            false,
-            object::SEMAPHORE_TYPE.generic_mapping(),
-            mode,
-        )
-    } {
+    let assigned_sd = match crate::se::assign_created_sd_from_caller(
+        sd_buf,
+        false,
+        object::SEMAPHORE_TYPE.generic_mapping_ref(),
+    ) {
         Ok(sd) => sd,
         Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
             // SAFETY: no parse context needed for semaphore opens.
@@ -916,16 +798,8 @@ pub unsafe extern "C" fn NtCreateSemaphore(
                     };
                     return match opened {
                         Ok(h) => {
-                            // SAFETY: per the contract.
-                            if let Err(st) = unsafe {
-                                crate::svc::capture::write(
-                                    semaphore_handle,
-                                    Handle::from_u64(h),
-                                    mode,
-                                )
-                            } {
-                                let _ =
-                                    handle::close_for(h, crate::svc::capture::handle_mode(mode));
+                            if let Err(st) = semaphore_handle.write(Handle::from_u64(h)) {
+                                let _ = handle::close_for(h, capture::handle_mode(mode));
                                 return st;
                             }
                             STATUS_OBJECT_NAME_EXISTS
@@ -1025,7 +899,7 @@ pub unsafe extern "C" fn NtCreateSemaphore(
     drop(start);
     let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
     // SAFETY: `final_body` carries one caller reference.
-    unsafe {
+    let opened = unsafe {
         let opened = handle::open_with(
             final_body,
             granted,
@@ -1039,42 +913,35 @@ pub unsafe extern "C" fn NtCreateSemaphore(
             super::make_temporary(final_body);
         }
         object::dereference(final_body);
-        match opened {
-            Ok(h) => {
-                if let Err(st) =
-                    crate::svc::capture::write(semaphore_handle, Handle::from_u64(h), mode)
-                {
-                    let _ = handle::close_for(h, crate::svc::capture::handle_mode(mode));
-                    return st;
-                }
-                if existed {
-                    STATUS_OBJECT_NAME_EXISTS
-                } else {
-                    STATUS_SUCCESS
-                }
+        opened
+    };
+    match opened {
+        Ok(h) => {
+            if let Err(st) = semaphore_handle.write(Handle::from_u64(h)) {
+                let _ = handle::close_for(h, capture::handle_mode(mode));
+                return st;
             }
-            Err(st) => st,
+            if existed {
+                STATUS_OBJECT_NAME_EXISTS
+            } else {
+                STATUS_SUCCESS
+            }
         }
+        Err(st) => st,
     }
 }
 
 /// `NtOpenSemaphore`: open an existing named `SEMAPHORE_TYPE` object.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtOpenSemaphore(
-    semaphore_handle: *mut Handle,
+pub(crate) fn open_semaphore(
+    semaphore_handle: CallerOut<Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract.
-    let Some(oa) =
-        (match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(oa) => oa,
-            Err(st) => return st,
-        })
-    else {
+    let mode = semaphore_handle.mode();
+    let Some(oa) = (match object_attributes.capture_oa() {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    }) else {
         return STATUS_INVALID_PARAMETER;
     };
     let Some(wide) = oa.name else {
@@ -1120,30 +987,25 @@ pub unsafe extern "C" fn NtOpenSemaphore(
         Ok(h) => h,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let wr = unsafe { crate::svc::capture::write(semaphore_handle, Handle::from_u64(h), mode) };
-    if let Err(st) = wr {
-        let _ = handle::close_for(h, crate::svc::capture::handle_mode(mode));
+    if let Err(st) = semaphore_handle.write(Handle::from_u64(h)) {
+        let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
     STATUS_SUCCESS
 }
 
 /// `NtReleaseSemaphore`: increment a `SEMAPHORE_TYPE` object's count.
-///
-/// # Safety
-/// `previous_count` is null or satisfies `PreviousMode`.
-pub unsafe extern "C" fn NtReleaseSemaphore(
+pub(crate) fn release_semaphore(
     semaphore_handle: Handle,
     release_count: i32,
-    previous_count: *mut i32,
+    previous_count: CallerOut<i32>,
 ) -> NTSTATUS {
     const SEMAPHORE_MODIFY_STATE: u32 = 0x0002;
-    let mode = crate::svc::capture::mode();
+    let mode = previous_count.mode();
     let (held, _) = match handle::reference_typed::<nk_ntabi::ke::KSEMAPHORE>(
         semaphore_handle,
         SEMAPHORE_MODIFY_STATE,
-        crate::svc::capture::handle_mode(mode),
+        capture::handle_mode(mode),
     ) {
         Ok(found) => found,
         Err(st) => return st,
@@ -1153,26 +1015,20 @@ pub unsafe extern "C" fn NtReleaseSemaphore(
         Ok(p) => p,
         Err(st) => return st,
     };
-    if !previous_count.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write(previous_count, prev, mode) } {
-            return st;
-        }
+    if let Err(st) = previous_count.write_opt(prev) {
+        return st;
     }
     STATUS_SUCCESS
 }
 
 /// `NtPulseEvent`: signal an event to release waiting threads and immediately
 /// reset it to non-signaled.
-///
-/// # Safety
-/// `previous_state` is null or satisfies `PreviousMode`.
-pub unsafe extern "C" fn NtPulseEvent(event_handle: Handle, previous_state: *mut i32) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+pub(crate) fn pulse_event(event_handle: Handle, previous_state: CallerOut<i32>) -> NTSTATUS {
+    let mode = previous_state.mode();
     let (held, _) = match handle::reference_typed::<nk_ntabi::ke::KEVENT>(
         event_handle,
         EVENT_MODIFY_STATE,
-        crate::svc::capture::handle_mode(mode),
+        capture::handle_mode(mode),
     ) {
         Ok(found) => found,
         Err(st) => return st,
@@ -1183,37 +1039,27 @@ pub unsafe extern "C" fn NtPulseEvent(event_handle: Handle, previous_state: *mut
         crate::ke::wait::KeResetEvent(held.as_ptr());
         p
     };
-    if !previous_state.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write(previous_state, prev, mode) } {
-            return st;
-        }
+    if let Err(st) = previous_state.write_opt(prev) {
+        return st;
     }
     STATUS_SUCCESS
 }
 
 /// `NtSignalAndWaitForSingleObject`: signal `signal_handle` (event, semaphore,
 /// or mutant) and wait on `wait_handle`.
-///
-/// # Safety
-/// `timeout` is null or satisfies `PreviousMode`.
-pub unsafe extern "C" fn NtSignalAndWaitForSingleObject(
+pub(crate) fn signal_and_wait_for_single_object(
     signal_handle: Handle,
     wait_handle: Handle,
     alertable: u8,
-    timeout: *const i64,
+    timeout: CallerIn<i64>,
 ) -> NTSTATUS {
     const SEMAPHORE_MODIFY_STATE: u32 = 0x0002;
-    let mode = crate::svc::capture::mode();
-    let (sig, info) = match handle::reference_for(
-        signal_handle.as_u64(),
-        None,
-        0,
-        crate::svc::capture::handle_mode(mode),
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
+    let mode = timeout.mode();
+    let (sig, info) =
+        match handle::reference_for(signal_handle.as_u64(), None, 0, capture::handle_mode(mode)) {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
     // SAFETY: `sig` is a live referenced object.
     let ty = unsafe { object::type_of(sig.body()) };
     if core::ptr::eq(ty, &raw const object::EVENT_TYPE) {
@@ -1241,20 +1087,16 @@ pub unsafe extern "C" fn NtSignalAndWaitForSingleObject(
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
     drop(sig);
-    // SAFETY: per the contract.
-    unsafe { NtWaitForSingleObject(wait_handle, alertable, timeout) }
+    wait_for_single_object(wait_handle, alertable, timeout)
 }
 
 /// `NtQueryMutant`: query `MutantBasicInformation` (class 0).
-///
-/// # Safety
-/// Output pointers must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryMutant(
+pub(crate) fn query_mutant(
     mutant_handle: Handle,
     info_class: u32,
-    info: *mut c_void,
+    info: CallerOutBuf,
     info_len: u32,
-    return_len: *mut u32,
+    return_len: CallerOut<u32>,
 ) -> NTSTATUS {
     const MUTANT_QUERY_STATE: u32 = 0x0001;
     if info_class != 0 {
@@ -1269,18 +1111,15 @@ pub unsafe extern "C" fn NtQueryMutant(
         _pad: [u8; 2],
     }
     let needed = size_of::<MutantBasicInformation>() as u32;
-    let mode = crate::svc::capture::mode();
+    let mode = info.mode();
     if info_len < needed {
-        if !return_len.is_null() {
-            // SAFETY: per the contract.
-            let _ = unsafe { crate::svc::capture::write(return_len, needed, mode) };
-        }
+        let _ = return_len.write_opt(needed);
         return STATUS_INFO_LENGTH_MISMATCH;
     }
     let (held, _) = match handle::reference_typed::<nk_ntabi::ke::KMUTANT>(
         mutant_handle,
         MUTANT_QUERY_STATE,
-        crate::svc::capture::handle_mode(mode),
+        capture::handle_mode(mode),
     ) {
         Ok(found) => found,
         Err(st) => return st,
@@ -1303,50 +1142,38 @@ pub unsafe extern "C" fn NtQueryMutant(
         abandoned_state: abandoned,
         _pad: [0; 2],
     };
-    let res =
-        // SAFETY: per the contract.
-        unsafe { crate::svc::capture::write(info.cast::<MutantBasicInformation>(), out, mode) };
-    if let Err(st) = res {
+    if let Err(st) = info.write(out) {
         return st;
     }
-    if !return_len.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write(return_len, needed, mode) } {
-            return st;
-        }
+    if let Err(st) = return_len.write_opt(needed) {
+        return st;
     }
     STATUS_SUCCESS
 }
 
 /// `NtQueryEvent` (slot 86, 5 args / 1 stack): return `EVENT_BASIC_INFORMATION`
 /// (`EventType: u32`, `EventState: i32`).
-///
-/// # Safety
-/// Output buffer and `return_length` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryEvent(
+pub(crate) fn query_event(
     event_handle: Handle,
     event_information_class: u32,
-    event_information: *mut u8,
+    event_information: CallerOutBuf,
     event_information_length: u32,
-    return_length: *mut u32,
+    return_length: CallerOut<u32>,
 ) -> NTSTATUS {
     const EVENT_QUERY_STATE: u32 = 0x0001;
-    let mode = crate::svc::capture::mode();
+    let mode = event_information.mode();
     if event_information_class != 0 {
         return STATUS_INVALID_INFO_CLASS;
     }
     let (held, _) = match handle::reference_typed::<nk_ntabi::ke::KEVENT>(
         event_handle,
         EVENT_QUERY_STATE,
-        crate::svc::capture::handle_mode(mode),
+        capture::handle_mode(mode),
     ) {
         Ok(r) => r,
         Err(st) => return st,
     };
-    if !return_length.is_null() {
-        // SAFETY: per the contract.
-        let _ = unsafe { crate::svc::capture::write(return_length, 8u32, mode) };
-    }
+    let _ = return_length.write_opt(8u32);
     if event_information_length < 8 {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
@@ -1360,13 +1187,18 @@ pub unsafe extern "C" fn NtQueryEvent(
     let mut out = [0u8; 8];
     out[0..4].copy_from_slice(&ev_type.to_le_bytes());
     out[4..8].copy_from_slice(&ev_state.to_le_bytes());
-    // SAFETY: per the contract.
-    match unsafe { crate::svc::capture::copy_to_caller(event_information, &out, mode) } {
+    match event_information.copy_from_slice(&out) {
         Ok(()) => STATUS_SUCCESS,
         Err(st) => st,
     }
 }
 
+#[allow(unused_imports)]
+pub use crate::svc::nt::{
+    NtCreateEvent, NtCreateMutant, NtCreateSemaphore, NtOpenEvent, NtOpenMutant, NtOpenSemaphore,
+    NtPulseEvent, NtQueryEvent, NtQueryMutant, NtReleaseMutant, NtReleaseSemaphore, NtResetEvent,
+    NtSetEvent, NtSignalAndWaitForSingleObject, NtWaitForMultipleObjects, NtWaitForSingleObject,
+};
 pub use crate::svc::zw::{ZwCreateEvent, ZwOpenEvent, ZwWaitForSingleObject};
 
 /// [`IoCreateNotificationEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocreatenotificationevent):

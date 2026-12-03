@@ -713,6 +713,27 @@ impl<T: Copy> CallerInOut<T> {
     }
 }
 
+impl CallerInOut<UNICODE_STRING> {
+    /// Wrap a nested caller output buffer pointer (`UNICODE_STRING.Buffer`)
+    /// with the same `PreviousMode`.
+    #[inline(always)]
+    pub fn nested_out_buf(self, ptr: *mut u8) -> CallerOutBuf {
+        CallerOutBuf {
+            ptr,
+            mode: self.mode,
+        }
+    }
+
+    /// Fault-protected write of a `UNICODE_STRING`, zeroing its 4-byte
+    /// inter-field padding so uninitialized stack bytes never reach user mode.
+    #[inline]
+    pub fn write_unicode_string(self, value: UNICODE_STRING) -> Result<(), NTSTATUS> {
+        // SAFETY: `CallerInOut` invariant for kernel; `capture::write_unicode_string`
+        // probes and fault-copies for user.
+        unsafe { write_unicode_string(self.ptr, value, self.mode) }
+    }
+}
+
 /// Untyped read-only byte buffer in caller memory, bound to `PreviousMode`.
 #[derive(Clone, Copy)]
 pub struct CallerInBuf {

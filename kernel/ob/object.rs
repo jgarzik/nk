@@ -564,6 +564,10 @@ unsafe impl TypedBody for DirectoryBody {
     const TYPE: &'static ObjectType = &DIRECTORY_TYPE;
 }
 
+// SAFETY: `DirectoryBody` is NK-private; namespace entries live in `NAMESPACE`,
+// so the body bytes are immutable after allocation.
+unsafe impl SafeBody for DirectoryBody {}
+
 // SAFETY: `SYMBOLIC_LINK_TYPE` bodies are `nk_ntabi::ob::OBJECT_SYMBOLIC_LINK` (F-kind: never `SafeBody`).
 unsafe impl TypedBody for nk_ntabi::ob::OBJECT_SYMBOLIC_LINK {
     const TYPE: &'static ObjectType = &SYMBOLIC_LINK_TYPE;
@@ -577,6 +581,9 @@ pub struct PartitionBody(pub [u8; 16]);
 unsafe impl TypedBody for PartitionBody {
     const TYPE: &'static ObjectType = &PARTITION_TYPE;
 }
+
+// SAFETY: `PartitionBody` is NK-private and its bytes are immutable after allocation.
+unsafe impl SafeBody for PartitionBody {}
 
 // SAFETY: `DEVICE_TYPE` bodies are `nk_ntabi::io::DEVICE_OBJECT` (F-kind: driver-visible, never `SafeBody`).
 unsafe impl TypedBody for nk_ntabi::io::DEVICE_OBJECT {
