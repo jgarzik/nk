@@ -2114,3 +2114,38 @@ paths = [
     "kernel/ps/create.rs",
     "tools/winpe.py",
 ]
+
+# Phase 11b: untouched Microsoft Windows 10 `boot.wim` + `boot.sdi` RAM-disk
+# boot (`nkload` + self-test-free `nkkrnl` `build-os`, unmodified `ramdisk.sys`
+# + `ntfs.sys` + `fltmgr.sys` + `wimfsf.sys` + `fbwf.sys`) on QEMU q35 with
+# AHCI + xHCI USB keyboard + e1000 user-mode NAT. Verifies live RAM-disk
+# overlay writes (`X:\nk-witness.txt` -> `C:\nk-witness.txt`), `wpeinit` ->
+# `E1G6032E.sys`, DHCP `10.0.2.15`, `ping 10.0.2.2`, GOP output, and clean
+# `wpeutil shutdown`. Skips cleanly when untouched `boot.wim`+`boot.sdi` are
+# absent unless `NK_REQUIRE_WINPE=1`.
+
+[x86_64-winpe-wim]
+arch = "x86_64"
+tier = "gate"
+kernel = "os"
+expect = "winpe-wim"
+allow_skip = "winpe"
+cmdline = "winpe=1"
+smp = 2
+memory = "2560M"
+vga = "std"
+usb = "xhci"
+usb_kbd = true
+nic = "e1000"
+paths = [
+    "boot/",
+    "lib/wim/",
+    "lib/bootinfo/lib.rs",
+    "kernel/cm/mod.rs",
+    "kernel/hal/description.rs",
+    "kernel/io/service.rs",
+    "kernel/io/irp.rs",
+    "kernel/etw/trace.rs",
+    "kernel/ex/tp.rs",
+    "tools/winpe.py",
+]

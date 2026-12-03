@@ -28,6 +28,7 @@ import mkesp
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = Path(os.environ.get("NK_CACHE", Path.home() / ".cache" / "nk"))
 WINPE_CACHE = CACHE / "winpe"
+ISO_CACHE = CACHE / "iso"
 
 SECTOR = 512
 IMAGE_MIB = 4096
@@ -203,6 +204,209 @@ def extract_winre_from_vm(dest: Path, qcow: Path | None = None) -> Path | None:
                     _stop_fuse(pp)
         finally:
             _stop_fuse(q)
+    return None
+
+
+def _udf_decode_dstring(raw: bytes) -> str:
+    """Decode an OSTA CS0 compressed Unicode filename."""
+    if not raw:
+        return ""
+    comp = raw[0]
+    if comp == 8:
+        return raw[1:].decode("latin-1")
+    if comp == 16:
+        return raw[1:].decode("utf-16-be", errors="replace")
+    return ""
+
+
+def _udf_parse_fe(raw: bytes) -> tuple[int, int, list[tuple[int, int]] | bytes]:
+    """Parse a UDF File Entry (261) or Extended File Entry (266).
+    Returns `(info_len, alloc_type, extents_or_inline)` where extents are
+    `(lba_in_partition, byte_len)` pairs."""
+    tag = struct.unpack_from("<H", raw, 0)[0]
+    icb_flags = struct.unpack_from("<H", raw, 34)[0]
+    alloc_type = icb_flags & 7
+    info_len = struct.unpack_from("<Q", raw, 56)[0]
+    if tag == 261:
+        l_ea, l_ad = struct.unpack_from("<II", raw, 168)
+        ad_off = 176 + l_ea
+    elif tag == 266:
+        l_ea, l_ad = struct.unpack_from("<II", raw, 208)
+        ad_off = 216 + l_ea
+    else:
+        raise ValueError(f"unexpected UDF file entry tag {tag}")
+    ad = raw[ad_off : ad_off + l_ad]
+    if alloc_type == 3:
+        return info_len, alloc_type, ad[:info_len]
+    extents: list[tuple[int, int]] = []
+    step = 8 if alloc_type == 0 else 16
+    for off in range(0, len(ad) - step + 1, step):
+        el_raw = struct.unpack_from("<I", ad, off)[0]
+        etype = el_raw >> 30
+        elen = el_raw & 0x3FFF_FFFF
+        eloc = struct.unpack_from("<I", ad, off + 4)[0]
+        if elen == 0:
+            break
+        if etype == 0:
+            extents.append((eloc, elen))
+    return info_len, alloc_type, extents
+
+
+def _udf_extract_files(iso_path: Path, mapping: dict[str, Path]) -> bool:
+    """Pure-Python read-only UDF (ECMA-167) extraction of case-insensitive
+    paths (e.g. `sources/boot.wim`, `boot/boot.sdi`) from a Windows ISO."""
+    sec = 2048
+    with open(iso_path, "rb") as f:
+        f.seek(256 * sec)
+        avdp = f.read(sec)
+        if len(avdp) < 24 or struct.unpack_from("<H", avdp, 0)[0] != 2:
+            return False
+        vds_len, vds_loc = struct.unpack_from("<II", avdp, 16)
+        part_start = None
+        fsd_loc = None
+        block_size = sec
+        for i in range(max(1, vds_len // sec)):
+            f.seek((vds_loc + i) * sec)
+            d = f.read(sec)
+            if len(d) < sec:
+                break
+            tag = struct.unpack_from("<H", d, 0)[0]
+            if tag == 8:
+                break
+            if tag == 5:
+                part_start = struct.unpack_from("<I", d, 188)[0]
+            elif tag == 6:
+                block_size = struct.unpack_from("<I", d, 212)[0]
+                fsd_loc = struct.unpack_from("<I", d, 252)[0]
+        if part_start is None or fsd_loc is None or block_size == 0:
+            return False
+
+        f.seek((part_start + fsd_loc) * block_size)
+        fsd = f.read(block_size)
+        if len(fsd) < 416 or struct.unpack_from("<H", fsd, 0)[0] != 256:
+            return False
+        root_icb = struct.unpack_from("<I", fsd, 404)[0]
+
+        def read_fe_bytes(icb_loc: int) -> tuple[int, int, list[tuple[int, int]] | bytes]:
+            f.seek((part_start + icb_loc) * block_size)
+            return _udf_parse_fe(f.read(block_size))
+
+        def read_dir(icb_loc: int) -> dict[str, int]:
+            info_len, alloc_type, data_or_ext = read_fe_bytes(icb_loc)
+            if alloc_type == 3:
+                buf = data_or_ext
+            else:
+                chunks = bytearray()
+                rem = info_len
+                for eloc, elen in data_or_ext:
+                    take = min(rem, elen)
+                    f.seek((part_start + eloc) * block_size)
+                    chunks.extend(f.read(take))
+                    rem -= take
+                buf = bytes(chunks)
+            entries: dict[str, int] = {}
+            pos = 0
+            while pos + 38 <= len(buf):
+                if struct.unpack_from("<H", buf, pos)[0] != 257:
+                    break
+                chars = buf[pos + 18]
+                l_fi = buf[pos + 19]
+                child_icb = struct.unpack_from("<I", buf, pos + 24)[0]
+                l_iu = struct.unpack_from("<H", buf, pos + 36)[0]
+                name_off = pos + 38 + l_iu
+                name = _udf_decode_dstring(buf[name_off : name_off + l_fi])
+                step = (38 + l_iu + l_fi + 3) & ~3
+                pos += step
+                if (chars & 0x08) == 0 and name:
+                    entries[name.lower()] = child_icb
+            return entries
+
+        for rel_path, dest in mapping.items():
+            cur_icb = root_icb
+            parts = [p.lower() for p in rel_path.strip("/").split("/") if p]
+            for part in parts:
+                cur_dir = read_dir(cur_icb)
+                if part not in cur_dir:
+                    return False
+                cur_icb = cur_dir[part]
+            info_len, alloc_type, data_or_ext = read_fe_bytes(cur_icb)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(f"{dest.name}.tmp.{os.getpid()}")
+            try:
+                with open(tmp, "wb") as out:
+                    if alloc_type == 3:
+                        out.write(data_or_ext[:info_len])
+                    else:
+                        rem = info_len
+                        for eloc, elen in data_or_ext:
+                            f.seek((part_start + eloc) * block_size)
+                            take = min(rem, elen)
+                            while take > 0:
+                                chunk = f.read(min(1 << 20, take))
+                                if not chunk:
+                                    break
+                                out.write(chunk)
+                                take -= len(chunk)
+                                rem -= len(chunk)
+                os.replace(tmp, dest)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+    return True
+
+
+def extract_boot_wim_and_sdi_from_iso(
+    wim_dest: Path, sdi_dest: Path, iso: Path | None = None
+) -> tuple[Path, Path] | None:
+    """Read-only extraction of `sources/boot.wim` and `boot/boot.sdi` from a
+    cached Windows 10 ISO."""
+    candidates: list[Path] = []
+    if iso is not None:
+        candidates.append(iso)
+    env_iso = os.environ.get("NK_WINPE_ISO")
+    if env_iso:
+        candidates.append(Path(env_iso))
+    candidates.append(ISO_CACHE / "win10-22h2-eval-x64.iso")
+    if ISO_CACHE.is_dir():
+        candidates.extend(sorted(ISO_CACHE.glob("*.iso")))
+    iso_path = next((p for p in candidates if p.is_file()), None)
+    if iso_path is None:
+        return None
+    if _udf_extract_files(
+        iso_path,
+        {"sources/boot.wim": wim_dest, "boot/boot.sdi": sdi_dest},
+    ):
+        return (wim_dest, sdi_dest)
+    return None
+
+
+def find_boot_wim_and_sdi(
+    explicit_wim: str | Path | None = None,
+    explicit_sdi: str | Path | None = None,
+    *,
+    allow_extract: bool = True,
+) -> tuple[Path, Path] | None:
+    """Locate untouched `boot.wim` and `boot.sdi` for Phase 11b RAM-disk boot."""
+    wim_cands = []
+    sdi_cands = []
+    if explicit_wim:
+        wim_cands.append(Path(explicit_wim))
+    if explicit_sdi:
+        sdi_cands.append(Path(explicit_sdi))
+    if env_w := os.environ.get("NK_WINPE_BOOT_WIM"):
+        wim_cands.append(Path(env_w))
+    if env_s := os.environ.get("NK_WINPE_BOOT_SDI"):
+        sdi_cands.append(Path(env_s))
+    wim_cands.append(WINPE_CACHE / "boot.wim")
+    sdi_cands.append(WINPE_CACHE / "boot.sdi")
+    wim = next((p for p in wim_cands if p.is_file()), None)
+    sdi = next((p for p in sdi_cands if p.is_file()), None)
+    if wim is not None and sdi is not None:
+        return (wim, sdi)
+    if allow_extract:
+        return extract_boot_wim_and_sdi_from_iso(
+            WINPE_CACHE / "boot.wim", WINPE_CACHE / "boot.sdi"
+        )
     return None
 
 
@@ -683,6 +887,70 @@ def patch_startnet(image: Path, extra: str):
         _mtools("mcopy", "-i", volume, "-o", str(tmp), "::Windows/System32/startnet.cmd")
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def build_wim_base_image(
+    wim_path: Path, sdi_path: Path, cache_dir: Path = WINPE_CACHE
+) -> Path:
+    """Build a cached GPT FAT32 disk image holding untouched `boot/boot.sdi`
+    and `sources/boot.wim` for Phase 11b RAM-disk boot."""
+    digest = hashlib.sha256(
+        f"{_sha256_file(wim_path)}:{_sha256_file(sdi_path)}".encode("ascii")
+    ).hexdigest()[:16]
+    cached = cache_dir / f"wim-base-{BASE_VERSION}-{digest}.img"
+    if cached.exists():
+        return cached
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp_img = cache_dir / f"wim-base-{BASE_VERSION}-{digest}.img.tmp.{os.getpid()}"
+    total_mib = (wim_path.stat().st_size + sdi_path.stat().st_size) // (1024 * 1024)
+    size_mib = max(768, total_mib + 128)
+    try:
+        with tempfile.TemporaryDirectory(prefix="nk-winpe-wim-", dir=cache_dir) as td:
+            tree = Path(td) / "root"
+            (tree / "boot").mkdir(parents=True)
+            (tree / "sources").mkdir(parents=True)
+            for src, dst in (
+                (sdi_path.resolve(), tree / "boot" / "boot.sdi"),
+                (wim_path.resolve(), tree / "sources" / "boot.wim"),
+            ):
+                try:
+                    os.link(src, dst)
+                except OSError:
+                    shutil.copyfile(src, dst)
+            populate_gpt_fat32(tmp_img, tree, size_mib=size_mib)
+        os.replace(tmp_img, cached)
+    except BaseException:
+        tmp_img.unlink(missing_ok=True)
+        raise
+    return cached
+
+
+def build_wim_image(
+    out: Path,
+    *,
+    wim: str | Path | None = None,
+    sdi: str | Path | None = None,
+    arch: str = "x86_64",
+    kernel_variant: str = "os",
+    cmdline: str = "winpe=1",
+    allow_extract: bool = True,
+) -> Path | None:
+    """Build `out` from the cached untouched `boot.wim` + `boot.sdi` base image
+    and install `nkload` + `nkkrnl` (+ `cmdline.txt`)."""
+    found = find_boot_wim_and_sdi(wim, sdi, allow_extract=allow_extract)
+    if found is None:
+        return None
+    wim_path, sdi_path = found
+    base = build_wim_base_image(wim_path, sdi_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(base, out)
+    install_nk_payload(
+        out,
+        arch=arch,
+        kernel_variant=kernel_variant,
+        cmdline=cmdline,
+    )
+    return out
 
 
 def build_flat_image(

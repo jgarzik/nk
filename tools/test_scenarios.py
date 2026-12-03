@@ -45,7 +45,7 @@ class Scenarios(unittest.TestCase):
                 self.assertIn(sc["arch"], ("x86_64", "aarch64"))
                 self.assertIn(sc["tier"], ("gate", "soak"))
                 expect = sc.get("expect", "ok")
-                self.assertIn(expect, ("ok", "bugcheck", "fail", "os-boot", "winpe-flat"))
+                self.assertIn(expect, ("ok", "bugcheck", "fail", "os-boot", "winpe-flat", "winpe-wim"))
                 if "kernel" in sc:
                     self.assertIn(sc["kernel"], ("default", "os"))
                 if "allow_skip" in sc:
@@ -53,7 +53,7 @@ class Scenarios(unittest.TestCase):
                     if sc["allow_skip"] == "winvm":
                         self.assertEqual(expect, "ok")
                     else:
-                        self.assertEqual(expect, "winpe-flat")
+                        self.assertIn(expect, ("winpe-flat", "winpe-wim"))
                 self.assertEqual("match" in sc, expect == "bugcheck")
                 self.assertEqual("must_fail" in sc, expect == "fail")
                 if "match" in sc:
@@ -143,7 +143,7 @@ class Scenarios(unittest.TestCase):
         # With nothing changed, the batch gate still boots all that must pass.
         self.assertEqual(boot_test.select(SCENARIOS, "batch", []),
                          [n for n in gate if SCENARIOS[n]["arch"] == "x86_64"
-                          and SCENARIOS[n].get("expect", "ok") in ("ok", "os-boot", "winpe-flat")])
+                          and SCENARIOS[n].get("expect", "ok") in ("ok", "os-boot", "winpe-flat", "winpe-wim")])
 
     def test_the_gate_proves_failures_are_seen(self):
         for arch in ("x86_64", "aarch64"):

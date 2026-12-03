@@ -274,6 +274,58 @@ def judge_winpe_flat(
     return problems
 
 
+def judge_winpe_wim(
+    text,
+    *,
+    net_text="",
+    witness_text="",
+    nonce="",
+    frame_rgb=None,
+    timed_out=0,
+):
+    """Judge a Phase 11b untouched `boot.wim` RAM-disk WinPE run (`expect = "winpe-wim"`)."""
+    log = Log(text)
+    problems = [f"malformed test line: {l}" for l in log.malformed]
+    problems += log.verify
+    problems += [l for _, l in log.fatal]
+    if timed_out:
+        problems.append(f"timeout after {timed_out}s waiting for WinPE WIM boot/NIC start")
+    if log.plans or log.tests or log.completes:
+        problems.append("self-test lines emitted during a self-test-free WinPE OS boot")
+    if "nkload: WIM ramdisk boot loaded " not in text:
+        problems.append("missing nkload WIM ramdisk boot marker")
+    if "io: boot ramdisk created (" not in text:
+        problems.append("missing kernel FSCTL_CREATE_RAM_DISK boot ramdisk marker")
+    if not any(l.startswith("NK-OS-BOOT started ") for l in log.lines):
+        problems.append("missing NK-OS-BOOT started line")
+    if "started (E1G60)" not in text:
+        problems.append("E1G6032E.sys did not reach 'started (E1G60)' via wpeinit/DrvInst/NetSetupSvc")
+    for needle, desc in (
+        ("10.0.2.15", "DHCP IPv4 address 10.0.2.15"),
+        ("Reply from 10.0.2.2:", "live ICMP echo reply from 10.0.2.2"),
+        ("Lost = 0", "0% ICMP packet loss"),
+    ):
+        if needle not in net_text:
+            problems.append(f"WinPE WIM network output missing {desc} ({needle!r})")
+    if not re.search(
+        r"Default Gateway[^\n]*:(?:[ \t]*[^\n]*\n[ \t]+)*[ \t]*10\.0\.2\.2\b",
+        net_text,
+    ):
+        problems.append("WinPE WIM network output missing DHCP default gateway 10.0.2.2")
+    expected_witness = f"NK-WIM-OK-{nonce}" if nonce else "NK-WIM-OK"
+    if expected_witness not in witness_text:
+        problems.append(f"fbwf.sys RAM-disk witness X:\\nk-witness.txt missing {expected_witness!r}")
+    if frame_rgb is None:
+        if not timed_out and not log.fatal:
+            problems.append("missing WinPE WIM UEFI GOP framebuffer screendump")
+    else:
+        import screendump
+
+        if screendump.non_black_pixels(frame_rgb) < 16:
+            problems.append("WinPE WIM UEFI GOP framebuffer is blank or near-black")
+    return problems
+
+
 def judge(text, expect="ok", *, golden=None, degraded=False, allow_skip=False,
           match=None, then=None, must_fail=(), timed_out=0, marks=None):
     """Return the list of problems; an empty list means the boot passed.

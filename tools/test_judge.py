@@ -365,6 +365,53 @@ class WinpeFlat(unittest.TestCase):
             [],
         )
 
+    def test_valid_winpe_wim_boot_passes_and_missing_ramdisk_markers_fail(self):
+        from judge import judge_winpe_wim
+
+        serial = (
+            "nkload: WIM ramdisk boot loaded 114 boot-start images (ramdisk=0x73940000, total=0x285aeb42)\n"
+            "io: boot ramdisk created (base_page=0x73940, part_off=0x2000, part_len=0x303c00)\n"
+            "NK-OS-BOOT started \\SystemRoot\\System32\\smss.exe\n"
+            "pnp: PCI\\VEN_8086&DEV_100E\\3&11583659&0&20: started (E1G60)\n"
+        )
+        net = (
+            "IPv4 Address. . . . . . . . . . . : 10.0.2.15\n"
+            "Default Gateway . . . . . . . . . : 10.0.2.2\n"
+            "Reply from 10.0.2.2: bytes=32 time<1ms TTL=255\n"
+            "Packets: Sent = 2, Received = 2, Lost = 0 (0% loss)\n"
+        )
+        witness = "NK-WIM-OK-BEEF5678\r\n"
+        frame = bytes([200, 200, 200] * 32)
+        self.assertEqual(
+            judge_winpe_wim(serial, net_text=net, witness_text=witness, nonce="BEEF5678", frame_rgb=frame),
+            [],
+        )
+        # Missing nkload or kernel ramdisk marker must fail.
+        self.assertNotEqual(
+            judge_winpe_wim(
+                serial.replace("nkload: WIM ramdisk boot loaded ", ""),
+                net_text=net,
+                witness_text=witness,
+                nonce="BEEF5678",
+                frame_rgb=frame,
+            ),
+            [],
+        )
+        self.assertNotEqual(
+            judge_winpe_wim(
+                serial.replace("io: boot ramdisk created (", ""),
+                net_text=net,
+                witness_text=witness,
+                nonce="BEEF5678",
+                frame_rgb=frame,
+            ),
+            [],
+        )
+        self.assertNotEqual(
+            judge_winpe_wim(serial, net_text=net, witness_text="wrong", nonce="BEEF5678", frame_rgb=frame),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
