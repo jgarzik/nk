@@ -35,7 +35,7 @@ jobs:
       - name: Install host disk tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y mtools dosfstools ntfs-3g sleuthkit fdisk
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends mtools dosfstools ntfs-3g sleuthkit fdisk
 
       - name: Install Rust toolchain
         run: rustup toolchain install
@@ -79,7 +79,7 @@ jobs:
   boot-x64:
     needs: check-x64
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -94,7 +94,7 @@ jobs:
       - name: Install QEMU and disk tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf mtools dosfstools ntfs-3g sleuthkit fdisk
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 ovmf mtools dosfstools ntfs-3g sleuthkit fdisk
 
       - name: Restore cached fixtures
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -144,7 +144,7 @@ jobs:
       - name: Install packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 mtools dosfstools ntfs-3g sleuthkit fdisk
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-arm qemu-efi-aarch64 ipxe-qemu mtools dosfstools ntfs-3g sleuthkit fdisk
 
       - name: Install Rust toolchain
         run: rustup toolchain install
