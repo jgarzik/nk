@@ -10,13 +10,18 @@
 //! RM<->LSA initialization and logon-session commands over the paired ports.
 
 use crate::alpc;
+use crate::ex::rundown;
+use crate::ke::seh::{self, Guard};
 use crate::ke::{Rank, SpinLock};
 use crate::ob::{self, handle, object};
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_ntabi::alpc::PORT_MESSAGE;
+use nk_ntabi::ex::EX_RUNDOWN_REF;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJ_PERMANENT, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::LUID;
@@ -64,10 +69,76 @@ pub struct LogonSession {
     pub notify_on_terminate: bool,
 }
 
+/// One registered logon-session termination callback guarded by per-slot
+/// rundown protection so callbacks execute with zero kernel locks held while
+/// `SeUnregisterLogonSessionTerminatedRoutineEx` drains in-flight callers.
+struct RmCallbackSlot {
+    callback: usize,
+    context: usize,
+    rundown: UnsafeCell<EX_RUNDOWN_REF>,
+}
+
+// SAFETY: `callback`/`context` are immutable after construction and `rundown`
+// is coordinated atomically via `ex::rundown`.
+unsafe impl Sync for RmCallbackSlot {}
+
+impl RmCallbackSlot {
+    fn new(callback: usize, context: usize) -> Arc<Self> {
+        let slot = Arc::new(Self {
+            callback,
+            context,
+            rundown: UnsafeCell::new(0),
+        });
+        // SAFETY: `slot.rundown` is at its final heap address inside `Arc`.
+        unsafe { rundown::ExInitializeRundownProtection(slot.rundown.get()) };
+        slot
+    }
+
+    fn acquire(&self) -> bool {
+        // SAFETY: `self.rundown` was initialized by `new`.
+        unsafe { rundown::ExAcquireRundownProtection(self.rundown.get()) != 0 }
+    }
+
+    fn release(&self) {
+        // SAFETY: matches a prior successful `acquire`.
+        unsafe { rundown::ExReleaseRundownProtection(self.rundown.get()) };
+    }
+
+    fn wait_for_release(&self) {
+        // SAFETY: `self.rundown` was initialized by `new` and called at `PASSIVE_LEVEL`.
+        unsafe { rundown::ExWaitForRundownProtectionRelease(self.rundown.get()) };
+    }
+}
+
+/// Cursor passed to SEH `Guard::Undo` so an unhandled exception inside a
+/// termination callback releases rundown on BOTH the active slot and all
+/// remaining snapshotted slots.
+struct RmDispatchCursor {
+    slots: *mut Vec<Option<Arc<RmCallbackSlot>>>,
+    index: usize,
+}
+
+/// Release rundown on all remaining snapshotted slots if a callback unwinds.
+///
+/// # Safety
+/// `ctx` points to a live [`RmDispatchCursor`] on the unwinding stack frame.
+unsafe fn release_rm_slots_unwind(ctx: *mut c_void) {
+    // SAFETY: per the contract.
+    let cursor = unsafe { &mut *ctx.cast::<RmDispatchCursor>() };
+    // SAFETY: `cursor.slots` points to the caller's live `Vec`.
+    let slots = unsafe { &mut *cursor.slots };
+    for slot_opt in slots.iter_mut().skip(cursor.index) {
+        if let Some(slot) = slot_opt.take() {
+            slot.release();
+            drop(slot);
+        }
+    }
+}
+
 /// Logon-session state and termination callbacks guarded by `LOGON_SESSIONS`.
 struct LogonTable {
     sessions: BTreeMap<LuidKey, LogonSession>,
-    callbacks: Vec<(usize, usize)>,
+    callbacks: Vec<Arc<RmCallbackSlot>>,
 }
 
 /// Kernel logon-session table (`SeCreateLogonSession` / `SeDeleteLogonSession`).
@@ -78,12 +149,6 @@ static LOGON_SESSIONS: SpinLock<LogonTable> = SpinLock::new(
         callbacks: Vec::new(),
     },
 );
-
-/// Passive-level lock serializing termination-callback execution with
-/// `SeUnregisterLogonSessionTerminatedRoutineEx` so an unregistering driver
-/// cannot unload while a callback is still running on another CPU.
-static RM_CALLBACK_LOCK: crate::ex::pushlock::PushLock<()> =
-    crate::ex::pushlock::PushLock::ranked(crate::ex::pushlock::PassiveRank::RmCallback, ());
 
 /// Maximum concurrent `\SeRmCommandPort` client communication handles.
 const MAX_RM_CLIENTS: usize = 64;
@@ -120,8 +185,7 @@ pub fn create_logon_session(luid: LUID) -> NTSTATUS {
 /// drops and the session was marked for notification.
 pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
     let key = LuidKey(luid_key(luid));
-    let _cb_guard = RM_CALLBACK_LOCK.lock();
-    let callbacks = {
+    let mut callbacks: Vec<Option<Arc<RmCallbackSlot>>> = {
         let mut table = LOGON_SESSIONS.lock();
         let notify = {
             let Some(sess) = table.sessions.get_mut(&key) else {
@@ -135,19 +199,41 @@ pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
         };
         table.sessions.remove(&key);
         if notify {
-            table.callbacks.clone()
+            let mut snap = Vec::new();
+            for slot in &table.callbacks {
+                if slot.acquire() {
+                    snap.push(Some(Arc::clone(slot)));
+                }
+            }
+            snap
         } else {
             Vec::new()
         }
     };
-    for (cb_addr, ctx_addr) in callbacks {
-        // SAFETY: `cb_addr` was registered via `SeRegisterLogonSessionTerminatedRoutineEx`
-        // and cannot be unregistered until `RM_CALLBACK_LOCK` is released.
-        let cb: unsafe extern "C" fn(*mut core::ffi::c_void, *mut LUID) -> NTSTATUS =
-            unsafe { core::mem::transmute(cb_addr) };
-        let ctx = core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(ctx_addr);
-        // SAFETY: per caller registration contract.
-        let _ = unsafe { cb(ctx, &raw mut luid) };
+    let count = callbacks.len();
+    for i in 0..count {
+        let Some((cb_addr, ctx_addr)) = callbacks[i].as_ref().map(|s| (s.callback, s.context))
+        else {
+            continue;
+        };
+        let mut cursor = RmDispatchCursor {
+            slots: &raw mut callbacks,
+            index: i,
+        };
+        let guard = Guard::Undo {
+            undo: release_rm_slots_unwind,
+            context: (&raw mut cursor).cast(),
+        };
+        // SAFETY: `cb_addr` was registered via
+        // `SeRegisterLogonSessionTerminatedRoutineEx` and rundown keeps the
+        // registering driver image alive through the call with no lock held.
+        unsafe {
+            seh::call(cb_addr, [ctx_addr, (&raw mut luid).addr(), 0, 0], &guard);
+        }
+        if let Some(slot) = callbacks[i].take() {
+            slot.release();
+            drop(slot);
+        }
     }
     STATUS_SUCCESS
 }
@@ -187,8 +273,9 @@ pub extern "C" fn SeRegisterLogonSessionTerminatedRoutineEx(
     if callback.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    let slot = RmCallbackSlot::new(callback.addr(), context.addr());
     let mut table = LOGON_SESSIONS.lock();
-    table.callbacks.push((callback.addr(), context.addr()));
+    table.callbacks.push(slot);
     STATUS_SUCCESS
 }
 
@@ -199,20 +286,21 @@ pub extern "C" fn SeUnregisterLogonSessionTerminatedRoutineEx(
     callback: *mut core::ffi::c_void,
     context: *mut core::ffi::c_void,
 ) -> NTSTATUS {
-    // Wait for any in-flight `delete_logon_session` callbacks to drain before
-    // returning so the calling driver can safely unload.
-    let _cb_guard = RM_CALLBACK_LOCK.lock();
-    let mut table = LOGON_SESSIONS.lock();
-    if let Some(pos) = table
-        .callbacks
-        .iter()
-        .position(|&(cb, ctx)| cb == callback.addr() && ctx == context.addr())
-    {
-        table.callbacks.remove(pos);
-        STATUS_SUCCESS
-    } else {
-        STATUS_NOT_FOUND
-    }
+    let removed = {
+        let mut table = LOGON_SESSIONS.lock();
+        table
+            .callbacks
+            .iter()
+            .position(|s| s.callback == callback.addr() && s.context == context.addr())
+            .map(|pos| table.callbacks.remove(pos))
+    };
+    let Some(slot) = removed else {
+        return STATUS_NOT_FOUND;
+    };
+    // Wait outside all locks for any in-flight `delete_logon_session` callbacks
+    // on this registration to finish before returning so the driver can unload.
+    slot.wait_for_release();
+    STATUS_SUCCESS
 }
 
 /// Initialize the Security Reference Monitor Phase 1 namespace objects

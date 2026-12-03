@@ -318,11 +318,7 @@ pub extern "C" fn NtMakePermanentObject(handle: *mut c_void) -> NTSTATUS {
         Err(status) => return status,
     };
     // SAFETY: `held` keeps `body` alive.
-    unsafe {
-        if object::has_name(held.body()) {
-            object::set_permanent(held.body(), true);
-        }
-    }
+    unsafe { super::make_permanent(held.body()) };
     STATUS_SUCCESS
 }
 

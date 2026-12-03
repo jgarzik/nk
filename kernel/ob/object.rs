@@ -1372,63 +1372,69 @@ pub unsafe extern "C" fn ObSetSecurityDescriptorInfo(
     // SAFETY: `body` is a live OB object body.
     let hdr_sd_field = unsafe { &raw mut (*header(body)).SecurityDescriptor };
     if core::ptr::eq(objects_security_descriptor, hdr_sd_field) {
-        // SAFETY: `body` is a live OB object; obtain a referenced baseline SD.
-        let (old_ref, used_default) = unsafe {
-            let cur = super::security::reference(body);
-            if !cur.is_null() {
-                (cur, false)
+        // CAS retry loop so concurrent updates to disjoint security-descriptor
+        // components (e.g. Owner vs DACL) merge cleanly instead of clobbering.
+        for _ in 0..16 {
+            // SAFETY: `body` is a live OB object; obtain a referenced baseline SD.
+            let (expected_slot, old_ref, used_default) = unsafe {
+                let cur = super::security::reference(body);
+                if !cur.is_null() {
+                    (cur, cur, false)
+                } else {
+                    let Some(def) = crate::se::default_device_sd() else {
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                    };
+                    (core::ptr::null_mut(), def, true)
+                }
+            };
+            let mut working: *mut c_void = old_ref.cast();
+            // SAFETY: `working` points to a valid self-relative SD; `SeSetSecurityDescriptorInfo`
+            // allocates a new pool block in `working` on success without freeing `old_ref`.
+            let st = unsafe {
+                crate::se::descriptor::SeSetSecurityDescriptorInfo(
+                    object,
+                    security_information,
+                    security_descriptor,
+                    &raw mut working,
+                    pool_type,
+                    generic_mapping,
+                )
+            };
+            if used_default {
+                // SAFETY: pool block is uniquely owned and no longer referenced.
+                let _ = unsafe { pool::free(old_ref) };
             } else {
-                let Some(def) = crate::se::default_device_sd() else {
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                };
-                (def, true)
+                // SAFETY: matches `super::security::reference(body)` above.
+                unsafe { super::security::ObDereferenceSecurityDescriptor(old_ref.cast(), 1) };
             }
-        };
-        let mut working: *mut c_void = old_ref.cast();
-        // SAFETY: `working` points to a valid self-relative SD; `SeSetSecurityDescriptorInfo`
-        // allocates a new pool block in `working` on success without freeing `old_ref`.
-        let st = unsafe {
-            crate::se::descriptor::SeSetSecurityDescriptorInfo(
-                object,
-                security_information,
-                security_descriptor,
-                &raw mut working,
-                pool_type,
-                generic_mapping,
-            )
-        };
-        if used_default {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(old_ref) };
-        } else {
-            // SAFETY: matches `super::security::reference(body)` above.
-            unsafe { super::security::ObDereferenceSecurityDescriptor(old_ref.cast(), 1) };
-        }
-        if st != STATUS_SUCCESS {
-            if crate::kd::trace_miss() {
-                crate::kd::print(format_args!("ob-setsd-err: st={:#x}\n", st as u32));
+            if st != STATUS_SUCCESS {
+                if crate::kd::trace_miss() {
+                    crate::kd::print(format_args!("ob-setsd-err: st={:#x}\n", st as u32));
+                }
+                return st;
             }
-            return st;
+            // Copy the newly constructed self-relative SD into the OB descriptor store
+            // and free the temporary pool block returned by `SeSetSecurityDescriptorInfo`.
+            // SAFETY: `working` is a valid self-relative SD pool block from `SeSetSecurityDescriptorInfo`.
+            let copied = unsafe { crate::se::Copies::of(working.cast()) };
+            // SAFETY: `working` was allocated from pool by `SeSetSecurityDescriptorInfo`.
+            unsafe { pool::ExFreePoolWithTag(working, 0) };
+            let Some(copies) = copied else {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            };
+            let parts = copies.parts();
+            let mut rel = alloc::vec![0u8; parts.relative_length()];
+            if parts.write_relative(&mut rel).is_err() {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            // SAFETY: `body` is a live OB object.
+            match unsafe { super::security::compare_and_set(body, expected_slot, &rel) } {
+                Ok(true) => return STATUS_SUCCESS,
+                Ok(false) => continue,
+                Err(()) => return STATUS_INSUFFICIENT_RESOURCES,
+            }
         }
-        // Copy the newly constructed self-relative SD into the OB descriptor store
-        // and free the temporary pool block returned by `SeSetSecurityDescriptorInfo`.
-        // SAFETY: `working` is a valid self-relative SD pool block from `SeSetSecurityDescriptorInfo`.
-        let copied = unsafe { crate::se::Copies::of(working.cast()) };
-        // SAFETY: `working` was allocated from pool by `SeSetSecurityDescriptorInfo`.
-        unsafe { pool::ExFreePoolWithTag(working, 0) };
-        let Some(copies) = copied else {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
-        let parts = copies.parts();
-        let mut rel = alloc::vec![0u8; parts.relative_length()];
-        if parts.write_relative(&mut rel).is_err() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        // SAFETY: `body` is a live OB object.
-        if !unsafe { super::security::set(body, &rel) } {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        return STATUS_SUCCESS;
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
     // Non-header descriptor slot (e.g. `DEVICE_OBJECT.SecurityDescriptor`):
     // forward directly to `SeSetSecurityDescriptorInfo`.
@@ -1660,10 +1666,14 @@ pub unsafe fn name_info(body: *mut u8) -> *mut OBJECT_HEADER_NAME_INFO {
 /// # Safety
 /// `body` is a live object from [`create`] or [`create_named`].
 pub unsafe fn has_name(body: *mut u8) -> bool {
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; atomic Acquire load pairs with Release stores
+    // in `entered`/`left`.
     unsafe {
         let info = name_info(body);
-        !info.is_null() && !(&raw const (*info).Directory).read().is_null()
+        !info.is_null()
+            && !AtomicPtr::from_ptr(&raw mut (*info).Directory)
+                .load(Ordering::Acquire)
+                .is_null()
     }
 }
 
@@ -1825,8 +1835,6 @@ fn allocate(ty: &'static ObjectType, size: usize, name: Option<&[u16]>) -> Optio
             COOKIE.load(Ordering::Relaxed),
             header as u64,
         ));
-        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*header).Reserved)
-            .store(header_tag(header as u64, ty.index()), Ordering::Release);
         if named {
             let info = block.add(own).cast::<OBJECT_HEADER_NAME_INFO>();
             let buffer = block.add(characters).cast::<u16>();
@@ -1839,6 +1847,11 @@ fn allocate(ty: &'static ObjectType, size: usize, name: Option<&[u16]>) -> Optio
             (&raw mut (*info).ReferenceCount).write(1);
             (&raw mut (*header).InfoMask).write(OB_INFOMASK_NAME);
         }
+        // Publish authentication tag LAST (`Release`) so lock-free
+        // `verified_block_of_type` (`Acquire`) always observes the final
+        // `InfoMask` and `OBJECT_HEADER_NAME_INFO`.
+        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*header).Reserved)
+            .store(header_tag(header as u64, ty.index()), Ordering::Release);
         Some(block.add(front + OBJECT_BODY))
     }
 }
@@ -1855,7 +1868,8 @@ pub unsafe fn entered(body: *mut u8, directory: *mut u8) {
     // SAFETY: per the contract: the object has name information.
     unsafe {
         reference(directory);
-        (&raw mut (*name_info(body)).Directory).write(directory.cast());
+        AtomicPtr::from_ptr(&raw mut (*name_info(body)).Directory)
+            .store(directory.cast(), Ordering::Release);
     }
 }
 
@@ -1873,8 +1887,9 @@ pub unsafe fn left(body: *mut u8) -> *mut u8 {
     // SAFETY: per the contract: the object has name information.
     unsafe {
         let info = name_info(body);
-        let directory = (&raw const (*info).Directory).read().cast::<u8>();
-        (&raw mut (*info).Directory).write(core::ptr::null_mut());
+        let directory = AtomicPtr::from_ptr(&raw mut (*info).Directory)
+            .swap(core::ptr::null_mut(), Ordering::AcqRel)
+            .cast::<u8>();
         (&raw mut (*info).Name).write(UNICODE_STRING {
             Length: 0,
             MaximumLength: 0,
@@ -1891,9 +1906,11 @@ pub unsafe fn left(body: *mut u8) -> *mut u8 {
 /// # Safety
 /// `body` is a live object from [`create`].
 pub unsafe fn permanent(body: *mut u8) -> bool {
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; atomic Acquire pairs with `set_permanent`/`set_exclusive`.
     unsafe {
-        (&raw const (*header(body)).Flags).read() & nk_ntabi::ob::OB_FLAG_PERMANENT_OBJECT != 0
+        AtomicU8::from_ptr(&raw mut (*header(body)).Flags).load(Ordering::Acquire)
+            & nk_ntabi::ob::OB_FLAG_PERMANENT_OBJECT
+            != 0
     }
 }
 
@@ -2581,13 +2598,19 @@ pub unsafe fn dereference(body: *mut u8) -> i64 {
     // SAFETY: per the contract.
     let left = unsafe { pointer_count(body) }.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
-        // SAFETY: nothing refers to the object any more. Defer deletion when
-        // holding any ranked NK spin lock (KE-6: delete() takes Pool,
-        // ObjectHeader, Descriptors, and type-specific locks) or when a
-        // passive-delete type drops above PASSIVE_LEVEL.
+        // SAFETY: nothing refers to the object any more. Defer deletion when:
+        // - holding any ranked NK spin lock (KE-6: delete() takes Pool,
+        //   ObjectHeader, Descriptors, and type-specific locks),
+        // - running above DISPATCH_LEVEL (delete() takes DISPATCH_LEVEL locks),
+        // - or a passive-delete type drops above PASSIVE_LEVEL or while
+        //   holding any passive PushLock (preventing passive-rank inversions
+        //   or self-deadlock inside DeleteProcedure).
         unsafe {
+            let level = irql::current();
             if crate::ke::spinlock::held_depth() > 0
-                || (type_of(body).deletes_at_passive() && irql::current() != irql::PASSIVE_LEVEL)
+                || level > irql::DISPATCH_LEVEL
+                || (type_of(body).deletes_at_passive()
+                    && (level != irql::PASSIVE_LEVEL || crate::ex::pushlock::held_depth() > 0))
             {
                 defer(body);
             } else {

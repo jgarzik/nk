@@ -173,6 +173,7 @@ pub struct Thread {
 #[repr(C)]
 pub struct ShadowPinNode {
     pub raw: usize,
+    pub session: usize,
     pub prev: *mut ShadowPinNode,
 }
 
@@ -1243,7 +1244,7 @@ pub unsafe fn push_shadow_pin(node: *mut ShadowPinNode) -> bool {
 ///
 /// # Safety
 /// `node` must be the node pushed by the matching [`push_shadow_pin`] call.
-pub unsafe fn pop_shadow_pin(node: *mut ShadowPinNode) -> Option<usize> {
+pub unsafe fn pop_shadow_pin(node: *mut ShadowPinNode) -> Option<(usize, usize)> {
     let me = current();
     if me.is_null() {
         return None;
@@ -1256,14 +1257,14 @@ pub unsafe fn pop_shadow_pin(node: *mut ShadowPinNode) -> Option<usize> {
         }
         *head = (*node).prev;
         (*node).prev = core::ptr::null_mut();
-        Some((*node).raw)
+        Some(((*node).raw, (*node).session))
     }
 }
 
-/// Drain every remaining raw `Arc<ShadowTable>` pointer from the current
-/// thread's intrusive shadow-syscall pin list (called during thread exit before
-/// the thread switches off its stack).
-pub fn drain_shadow_pins(mut f: impl FnMut(usize)) {
+/// Drain every remaining raw `(Arc<ShadowTable>, SessionRef)` pair from the
+/// current thread's intrusive shadow-syscall pin list (called during thread
+/// exit before the thread switches off its stack).
+pub fn drain_shadow_pins(mut f: impl FnMut(usize, usize)) {
     let me = current();
     if me.is_null() {
         return;
@@ -1278,9 +1279,9 @@ pub fn drain_shadow_pins(mut f: impl FnMut(usize)) {
     };
     while !cur.is_null() {
         // SAFETY: `cur` is a live stack `ShadowPinNode` on this thread's stack.
-        let (raw, prev) = unsafe { ((*cur).raw, (*cur).prev) };
+        let (raw, session, prev) = unsafe { ((*cur).raw, (*cur).session, (*cur).prev) };
         cur = prev;
-        f(raw);
+        f(raw, session);
     }
 }
 

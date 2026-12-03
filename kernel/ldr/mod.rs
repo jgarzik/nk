@@ -1138,14 +1138,14 @@ static SESSION_IMAGES: crate::ex::pushlock::PushLock<Vec<SessionImage>> =
 /// Whether `name` is already registered as a session-space driver image.
 pub fn is_session_image(name: &str) -> bool {
     SESSION_IMAGES
-        .lock()
+        .read()
         .iter()
         .any(|s| s.name.eq_ignore_ascii_case(name))
 }
 
 /// Whether session-space driver `name` is currently mapped in `session_id`.
 pub fn is_session_image_mapped(name: &str, session_id: u32) -> bool {
-    SESSION_IMAGES.lock().iter().any(|s| {
+    SESSION_IMAGES.read().iter().any(|s| {
         s.name.eq_ignore_ascii_case(name)
             && s.mapped_sessions.iter().any(|m| m.session_id == session_id)
     })

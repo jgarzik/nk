@@ -742,6 +742,23 @@ pub unsafe extern "C" fn NtCreateUserProcess(
     // and inherit only the explicitly listed inheritable handles (plus the
     // caller's own `ConsoleHandle` when `parent == current`).
     let bulk_inherit = inherit_handles && !has_handle_list;
+    // Duplicate any explicit primary token (`PS_ATTRIBUTE_TOKEN`) BEFORE
+    // creating & publishing the process so `EPROCESS.Token` is set before
+    // `publish_cid` and `notify::dispatch_process` (eliminating UAF vs
+    // concurrent `PsReferencePrimaryToken`).
+    let explicit_token = if let Some(tr) = token_ref {
+        // SAFETY: `tr` is a live `TOKEN_TYPE` object.
+        let Some(dup_ptr) = (unsafe {
+            crate::se::token::duplicate(tr.body(), nk_se::token::TokenType::Primary, 0, false)
+        }) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        // SAFETY: `duplicate` returned one owned reference.
+        Some(unsafe { ObRef::adopt(dup_ptr) })
+    } else {
+        None
+    };
+
     // SAFETY: `parent_ptr` is live; enforce caller `mode` when opening the image (`SEC-7`).
     let (proc_ref, params_va) = match unsafe {
         user::create_process_with_params_as(
@@ -751,6 +768,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
             bulk_inherit,
             initial_session_id,
             mode,
+            explicit_token,
         )
     } {
         Ok(r) => r,
@@ -769,19 +787,6 @@ pub unsafe extern "C" fn NtCreateUserProcess(
     // failure (job assignment, bad output pointers, handle allocation) can roll
     // back cleanly without leaving a runnable or job-attached orphan process.
     let setup_res = (|| -> Result<ObRef, NTSTATUS> {
-        // Apply cloned explicit primary token if passed via `PS_ATTRIBUTE_TOKEN`.
-        if let Some(tr) = token_ref {
-            // SAFETY: `tr` is a live `TOKEN_TYPE` object.
-            let Some(dup_ptr) = (unsafe {
-                crate::se::token::duplicate(tr.body(), nk_se::token::TokenType::Primary, 0, false)
-            }) else {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
-            };
-            // SAFETY: `duplicate` returned one owned reference.
-            let dup_ref = unsafe { ObRef::adopt(dup_ptr) };
-            // SAFETY: `proc_ref` and `dup_ref` are live before any thread runs.
-            unsafe { process::replace_primary_token(proc_ref.body(), dup_ref) };
-        }
         // Duplicate `ConsoleHandle` (only when spawning from the current process,
         // matching Windows `PspSetupUserProcessAddressSpace` which shares the
         // console handle even without `OBJ_INHERIT`), inheritable standard I/O

@@ -703,9 +703,6 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
     };
 
     let job = job_ref.body().cast::<Job>();
-    // SAFETY: `job_ref` keeps `Job` alive.
-    let inner = unsafe { (*job).inner.read() };
-
     let write_struct = |bytes: &[u8]| -> NTSTATUS {
         let needed = bytes.len() as u32;
         if !return_length.is_null() {
@@ -722,13 +719,20 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
         }
     };
 
+    // Snapshot all fields under `(*job).inner.read()` and drop the `PushLock`
+    // BEFORE calling `capture::write` / `capture::copy_to_caller` so a user-mode
+    // page fault cannot re-enter lower passive ranks while holding `Job (14)`.
     match info_class {
         JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION => {
-            let acct = JobBasicAccounting {
-                total_processes: inner.total_processes,
-                active_processes: inner.members.len() as u32,
-                total_terminated_processes: inner.terminated_processes,
-                ..JobBasicAccounting::default()
+            let acct = {
+                // SAFETY: `job_ref` keeps `Job` alive.
+                let inner = unsafe { (*job).inner.read() };
+                JobBasicAccounting {
+                    total_processes: inner.total_processes,
+                    active_processes: inner.members.len() as u32,
+                    total_terminated_processes: inner.terminated_processes,
+                    ..JobBasicAccounting::default()
+                }
             };
             // SAFETY: POD struct.
             let raw = unsafe {
@@ -740,14 +744,18 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
             write_struct(raw)
         }
         JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION => {
-            let acct = JobBasicAndIoAccounting {
-                basic: JobBasicAccounting {
-                    total_processes: inner.total_processes,
-                    active_processes: inner.members.len() as u32,
-                    total_terminated_processes: inner.terminated_processes,
-                    ..JobBasicAccounting::default()
-                },
-                io: IoCounters::default(),
+            let acct = {
+                // SAFETY: `job_ref` keeps `Job` alive.
+                let inner = unsafe { (*job).inner.read() };
+                JobBasicAndIoAccounting {
+                    basic: JobBasicAccounting {
+                        total_processes: inner.total_processes,
+                        active_processes: inner.members.len() as u32,
+                        total_terminated_processes: inner.terminated_processes,
+                        ..JobBasicAccounting::default()
+                    },
+                    io: IoCounters::default(),
+                }
             };
             // SAFETY: POD struct.
             let raw = unsafe {
@@ -759,7 +767,8 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
             write_struct(raw)
         }
         JOB_OBJECT_BASIC_LIMIT_INFORMATION => {
-            let lim = inner.extended_limits.basic;
+            // SAFETY: `job_ref` keeps `Job` alive.
+            let lim = unsafe { (*job).inner.read().extended_limits.basic };
             // SAFETY: POD struct.
             let raw = unsafe {
                 core::slice::from_raw_parts(
@@ -770,7 +779,8 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
             write_struct(raw)
         }
         JOB_OBJECT_EXTENDED_LIMIT_INFORMATION => {
-            let lim = inner.extended_limits;
+            // SAFETY: `job_ref` keeps `Job` alive.
+            let lim = unsafe { (*job).inner.read().extended_limits };
             // SAFETY: POD struct.
             let raw = unsafe {
                 core::slice::from_raw_parts(
@@ -780,28 +790,44 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
             };
             write_struct(raw)
         }
-        JOB_OBJECT_BASIC_UI_RESTRICTIONS => write_struct(&inner.ui_restrictions.to_le_bytes()),
+        JOB_OBJECT_BASIC_UI_RESTRICTIONS => {
+            // SAFETY: `job_ref` keeps `Job` alive.
+            let ui = unsafe { (*job).inner.read().ui_restrictions };
+            write_struct(&ui.to_le_bytes())
+        }
         JOB_OBJECT_BASIC_PROCESS_ID_LIST => {
-            let count = inner.member_pids.len();
-            let needed = (8 + count * size_of::<usize>()) as u32;
+            let (count, needed, out_res) = {
+                // SAFETY: `job_ref` keeps `Job` alive.
+                let inner = unsafe { (*job).inner.read() };
+                let count = inner.member_pids.len();
+                let needed = (8 + count * size_of::<usize>()) as u32;
+                let out_res = if length < 8 {
+                    Err(STATUS_INFO_LENGTH_MISMATCH)
+                } else {
+                    let max_fit = ((length as usize) - 8) / size_of::<usize>();
+                    let fit = count.min(max_fit);
+                    match crate::rt::try_vec_with_capacity::<u8>(8 + fit * size_of::<usize>()) {
+                        Ok(mut out) => {
+                            out.extend_from_slice(&(count as u32).to_le_bytes());
+                            out.extend_from_slice(&(fit as u32).to_le_bytes());
+                            for &pid in inner.member_pids.iter().take(fit) {
+                                out.extend_from_slice(&pid.to_le_bytes());
+                            }
+                            Ok((out, fit))
+                        }
+                        Err(_) => Err(STATUS_INSUFFICIENT_RESOURCES),
+                    }
+                };
+                (count, needed, out_res)
+            };
             if !return_length.is_null() {
                 // SAFETY: per the contract.
                 let _ = unsafe { capture::write(return_length, needed, mode) };
             }
-            if length < 8 {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            let max_fit = ((length as usize) - 8) / size_of::<usize>();
-            let fit = count.min(max_fit);
-            let Ok(mut out) = crate::rt::try_vec_with_capacity::<u8>(8 + fit * size_of::<usize>())
-            else {
-                return STATUS_INSUFFICIENT_RESOURCES;
+            let (out, fit) = match out_res {
+                Ok(v) => v,
+                Err(st) => return st,
             };
-            out.extend_from_slice(&(count as u32).to_le_bytes());
-            out.extend_from_slice(&(fit as u32).to_le_bytes());
-            for &pid in inner.member_pids.iter().take(fit) {
-                out.extend_from_slice(&pid.to_le_bytes());
-            }
             // SAFETY: per the contract.
             if let Err(st) = unsafe { capture::copy_to_caller(info, &out, mode) } {
                 return st;
@@ -909,8 +935,10 @@ pub unsafe extern "C" fn NtSetInformationJobObject(
                     key: assoc.completion_key.addr(),
                 })
             };
+            // Drop any replaced `IocpBinding` (`ObRef`) outside `Job::inner.lock()`.
             // SAFETY: `job_ref` keeps `Job` alive.
-            unsafe { (*job).inner.lock().iocp = binding };
+            let old = unsafe { core::mem::replace(&mut (*job).inner.lock().iocp, binding) };
+            drop(old);
             STATUS_SUCCESS
         }
         JOB_OBJECT_END_OF_JOB_TIME_INFORMATION

@@ -212,7 +212,7 @@ pub unsafe extern "C" fn RtlLookupAtomInAtomTable(
     }
     // SAFETY: per the contract.
     let table = unsafe { &*atom_table_handle.cast::<AtomTable>() };
-    let inner = table.inner.lock();
+    let inner = table.inner.read();
     match inner.lookup(&name) {
         Some(val) => {
             if !atom.is_null() {
@@ -289,7 +289,7 @@ pub unsafe extern "C" fn RtlQueryAtomInAtomTable(
     } else {
         // SAFETY: per the contract.
         let table = unsafe { &*atom_table_handle.cast::<AtomTable>() };
-        let inner = table.inner.lock();
+        let inner = table.inner.read();
         let Some(info) = inner.query(atom) else {
             return STATUS_INVALID_HANDLE;
         };

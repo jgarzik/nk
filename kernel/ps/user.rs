@@ -435,14 +435,16 @@ pub unsafe fn create_process_with_params(
             inherit_handles,
             session_id,
             nk_ntabi::io::KERNEL_MODE,
+            None,
         )
     }
 }
 
 /// Create a user-mode process with optional caller-captured
-/// `RTL_USER_PROCESS_PARAMETERS`, initial `session_id`, and explicit
-/// `requestor_mode` for executable file access checks (`SEC-7`), returning
-/// `(process_ref, params_va)`.
+/// `RTL_USER_PROCESS_PARAMETERS`, initial `session_id`, explicit
+/// `requestor_mode` for executable file access checks (`SEC-7`), and optional
+/// `explicit_token` (installed BEFORE `publish_cid` so `EPROCESS.Token` is
+/// immutable once visible), returning `(process_ref, params_va)`.
 ///
 /// # Safety
 /// `parent` is a live `EPROCESS`.
@@ -453,6 +455,7 @@ pub unsafe fn create_process_with_params_as(
     inherit_handles: bool,
     session_id: u32,
     requestor_mode: i8,
+    explicit_token: Option<ObRef>,
 ) -> Result<(ObRef, u64), NTSTATUS> {
     sysdll::ensure_loaded()?;
     let exe_bytes = crate::io::file::read_file_bytes_as(image_path, requestor_mode)?;
@@ -480,6 +483,13 @@ pub unsafe fn create_process_with_params_as(
         )
     }?;
     let proc_body = proc_ref.body();
+
+    // Install any explicit primary token BEFORE `set_process_session` and
+    // `publish_cid` so `EPROCESS.Token` is immutable once globally visible.
+    if let Some(tok) = explicit_token {
+        // SAFETY: `proc_body` is unpublished and exclusively owned here.
+        unsafe { super::process::replace_primary_token(proc_body, tok) };
+    }
 
     // Assign the process to its session (`EPROCESS.Session`, per-session PDPT
     // in PML4 slot 498, and primary token session ID).

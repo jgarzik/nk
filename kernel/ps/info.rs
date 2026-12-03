@@ -322,14 +322,20 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             // SAFETY: `proc_body` is a live `EPROCESS` referenced by `target`.
             let pbi = unsafe {
                 PROCESS_BASIC_INFORMATION {
-                    ExitStatus: proc_body
-                        .add(proc_layout::EXIT_STATUS)
-                        .cast::<NTSTATUS>()
-                        .read(),
+                    ExitStatus: core::sync::atomic::AtomicU32::from_ptr(
+                        proc_body.add(proc_layout::EXIT_STATUS).cast::<u32>(),
+                    )
+                    .load(core::sync::atomic::Ordering::Acquire)
+                        as NTSTATUS,
                     _pad0: 0,
                     PebBaseAddress: proc_body.add(proc_layout::PEB).cast::<*mut PEB>().read(),
                     AffinityMask: crate::ke::smp::online() as usize,
-                    BasePriority: i32::from(proc_body.add(proc_layout::BASE_PRIORITY).read() as i8),
+                    BasePriority: i32::from(
+                        core::sync::atomic::AtomicU8::from_ptr(
+                            proc_body.add(proc_layout::BASE_PRIORITY),
+                        )
+                        .load(core::sync::atomic::Ordering::Acquire) as i8,
+                    ),
                     _pad1: 0,
                     UniqueProcessId: proc_body
                         .add(proc_layout::UNIQUE_PROCESS_ID)
@@ -880,27 +886,41 @@ pub unsafe extern "C" fn NtSetInformationProcess(
                 Ok(v) => v,
                 Err(st) => return st,
             };
-            // SAFETY: `target` keeps `proc_body` alive.
-            let cur = i32::from(unsafe { proc_body.add(nk_ntabi::process::BASE_PRIORITY).read() });
-            if prio > cur && capture::is_user(mode) {
-                let ok = crate::se::access::SeSinglePrivilegeCheck(
+            let clamped = prio.clamp(1, 31) as u8;
+            let allow_raise = !capture::is_user(mode)
+                || crate::se::access::SeSinglePrivilegeCheck(
                     nk_ntabi::se::LUID {
                         LowPart: nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE as u32,
                         HighPart: 0,
                     },
                     mode,
-                );
-                if ok == 0 {
-                    return STATUS_PRIVILEGE_NOT_HELD;
+                ) != 0;
+            // SAFETY: `target` keeps `proc_body` alive; CAS enforces monotonic
+            // non-privileged priority updates race-free.
+            let atom = unsafe {
+                core::sync::atomic::AtomicU8::from_ptr(
+                    proc_body.add(nk_ntabi::process::BASE_PRIORITY),
+                )
+            };
+            if allow_raise {
+                atom.store(clamped, core::sync::atomic::Ordering::Release);
+            } else {
+                let mut cur = atom.load(core::sync::atomic::Ordering::Acquire);
+                loop {
+                    if prio > i32::from(cur) {
+                        return STATUS_PRIVILEGE_NOT_HELD;
+                    }
+                    match atom.compare_exchange_weak(
+                        cur,
+                        clamped,
+                        core::sync::atomic::Ordering::AcqRel,
+                        core::sync::atomic::Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(now) => cur = now,
+                    }
                 }
             }
-            let clamped = prio.clamp(1, 31) as u8;
-            // SAFETY: `target` keeps `proc_body` alive.
-            unsafe {
-                proc_body
-                    .add(nk_ntabi::process::BASE_PRIORITY)
-                    .write(clamped)
-            };
             STATUS_SUCCESS
         }
         8 => {

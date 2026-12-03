@@ -73,13 +73,31 @@ impl<T: Copy + PartialEq> NotifySlot<T> {
 /// and drops its `Arc` if a driver callback unwinds via an exception.
 ///
 /// # Safety
-/// `ctx` came from `Arc::into_raw` on a `NotifySlot<T>` with an acquired
-/// rundown reference.
-unsafe fn release_slot_unwind<T: Copy + PartialEq>(ctx: *mut c_void) {
+/// Cursor passed to SEH `Guard::Undo` so an exception unwinding past a notify
+/// callback releases rundown on the active slot AND all remaining snapshotted
+/// slots (`i..count`), preventing `PsRemove*NotifyRoutine` from hanging forever.
+struct DispatchCursor<T: Copy + PartialEq> {
+    snapshot: *mut [Option<Arc<NotifySlot<T>>>; SLOTS],
+    index: usize,
+    count: usize,
+}
+
+/// Release rundown on all remaining snapshotted slots if a notify callback
+/// unwinds via SEH.
+///
+/// # Safety
+/// `ctx` points to a live [`DispatchCursor<T>`] on the unwinding stack frame.
+unsafe fn release_remaining_unwind<T: Copy + PartialEq>(ctx: *mut c_void) {
     // SAFETY: per the contract.
-    let slot = unsafe { Arc::from_raw(ctx.cast::<NotifySlot<T>>()) };
-    slot.release();
-    drop(slot);
+    let cursor = unsafe { &mut *ctx.cast::<DispatchCursor<T>>() };
+    // SAFETY: `cursor.snapshot` points to the caller's live stack array.
+    let snapshot = unsafe { &mut *cursor.snapshot };
+    for slot_opt in snapshot[cursor.index..cursor.count].iter_mut() {
+        if let Some(slot) = slot_opt.take() {
+            slot.release();
+            drop(slot);
+        }
+    }
 }
 
 struct NotifyTables {
@@ -292,20 +310,25 @@ pub unsafe fn dispatch_process(
         None => core::ptr::null_mut(),
     };
     let mut result = STATUS_SUCCESS;
-    for slot_opt in snapshot.iter_mut().take(count) {
-        let Some(slot) = slot_opt.take() else {
-            continue;
-        };
+    for i in 0..count {
         if !nt_success(result) {
-            slot.release();
-            drop(slot);
+            if let Some(slot) = snapshot[i].take() {
+                slot.release();
+                drop(slot);
+            }
             continue;
         }
-        let entry = slot.item;
-        let raw_slot = Arc::into_raw(slot).cast_mut().cast::<c_void>();
+        let Some(entry) = snapshot[i].as_ref().map(|s| s.item) else {
+            continue;
+        };
+        let mut cursor = DispatchCursor {
+            snapshot: &raw mut snapshot,
+            index: i,
+            count,
+        };
         let guard = Guard::Undo {
-            undo: release_slot_unwind::<Entry>,
-            context: raw_slot,
+            undo: release_remaining_unwind::<Entry>,
+            context: (&raw mut cursor).cast(),
         };
         if entry.flags & EX != 0 {
             // SAFETY: registered via `PsSetCreateProcessNotifyRoutineEx*`;
@@ -317,10 +340,10 @@ pub unsafe fn dispatch_process(
                     &guard,
                 );
             }
-            // SAFETY: normal return; reclaim the `Arc` and release rundown.
-            let slot = unsafe { Arc::from_raw(raw_slot.cast::<NotifySlot<Entry>>()) };
-            slot.release();
-            drop(slot);
+            if let Some(slot) = snapshot[i].take() {
+                slot.release();
+                drop(slot);
+            }
             if !info_ptr.is_null() {
                 // SAFETY: `info_ptr` came from a valid `&mut PS_CREATE_NOTIFY_INFO`.
                 let st = unsafe { (*info_ptr).CreationStatus };
@@ -338,10 +361,10 @@ pub unsafe fn dispatch_process(
                     &guard,
                 );
             }
-            // SAFETY: normal return; reclaim the `Arc` and release rundown.
-            let slot = unsafe { Arc::from_raw(raw_slot.cast::<NotifySlot<Entry>>()) };
-            slot.release();
-            drop(slot);
+            if let Some(slot) = snapshot[i].take() {
+                slot.release();
+                drop(slot);
+            }
         }
     }
     result
@@ -354,15 +377,18 @@ pub fn dispatch_thread(pid: u64, tid: u64, create: bool) {
         let tables = TABLES.lock();
         snapshot_acquired(&tables.thread)
     };
-    for slot_opt in snapshot.iter_mut().take(count) {
-        let Some(slot) = slot_opt.take() else {
+    for i in 0..count {
+        let Some(routine) = snapshot[i].as_ref().map(|s| s.item) else {
             continue;
         };
-        let routine = slot.item;
-        let raw_slot = Arc::into_raw(slot).cast_mut().cast::<c_void>();
+        let mut cursor = DispatchCursor {
+            snapshot: &raw mut snapshot,
+            index: i,
+            count,
+        };
         let guard = Guard::Undo {
-            undo: release_slot_unwind::<usize>,
-            context: raw_slot,
+            undo: release_remaining_unwind::<usize>,
+            context: (&raw mut cursor).cast(),
         };
         // SAFETY: registered via `PsSetCreateThreadNotifyRoutine`; rundown
         // keeps the driver image alive through the call.
@@ -373,10 +399,10 @@ pub fn dispatch_thread(pid: u64, tid: u64, create: bool) {
                 &guard,
             );
         }
-        // SAFETY: normal return; reclaim the `Arc` and release rundown.
-        let slot = unsafe { Arc::from_raw(raw_slot.cast::<NotifySlot<usize>>()) };
-        slot.release();
-        drop(slot);
+        if let Some(slot) = snapshot[i].take() {
+            slot.release();
+            drop(slot);
+        }
     }
 }
 
@@ -421,15 +447,18 @@ pub unsafe fn dispatch_image(
         let tables = TABLES.lock();
         snapshot_acquired(&tables.image)
     };
-    for slot_opt in snapshot.iter_mut().take(count) {
-        let Some(slot) = slot_opt.take() else {
+    for i in 0..count {
+        let Some(routine) = snapshot[i].as_ref().map(|s| s.item) else {
             continue;
         };
-        let routine = slot.item;
-        let raw_slot = Arc::into_raw(slot).cast_mut().cast::<c_void>();
+        let mut cursor = DispatchCursor {
+            snapshot: &raw mut snapshot,
+            index: i,
+            count,
+        };
         let guard = Guard::Undo {
-            undo: release_slot_unwind::<usize>,
-            context: raw_slot,
+            undo: release_remaining_unwind::<usize>,
+            context: (&raw mut cursor).cast(),
         };
         // SAFETY: registered via `PsSetLoadImageNotifyRoutine`; rundown keeps
         // the driver image alive through the call.
@@ -440,9 +469,9 @@ pub unsafe fn dispatch_image(
                 &guard,
             );
         }
-        // SAFETY: normal return; reclaim the `Arc` and release rundown.
-        let slot = unsafe { Arc::from_raw(raw_slot.cast::<NotifySlot<usize>>()) };
-        slot.release();
-        drop(slot);
+        if let Some(slot) = snapshot[i].take() {
+            slot.release();
+            drop(slot);
+        }
     }
 }

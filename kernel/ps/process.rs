@@ -1056,11 +1056,11 @@ pub unsafe fn take_job_ptr(process: *mut u8) -> *mut c_void {
 /// # Safety
 /// `process` is a newly created `EPROCESS` (before any thread starts running in it).
 pub unsafe fn replace_primary_token(process: *mut u8, new_token: object::ObRef) {
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; `process` is not yet published in `PspCidTable`.
     unsafe {
-        let slot = process.add(layout::TOKEN).cast::<usize>();
-        let old = slot.read();
-        slot.write(new_token.into_raw().expose_provenance());
+        let atom =
+            core::sync::atomic::AtomicUsize::from_ptr(process.add(layout::TOKEN).cast::<usize>());
+        let old = atom.swap(new_token.into_raw().expose_provenance(), Ordering::AcqRel);
         let old_ptr = (old & !layout::FAST_REF_COUNT_MASK) as *mut u8;
         if !old_ptr.is_null() {
             object::dereference(old_ptr);
@@ -1677,13 +1677,12 @@ pub unsafe extern "C" fn PsGetProcessExitStatus(process: *mut c_void) -> NTSTATU
     if process.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; atomic Acquire pairs with `mark_process_terminated`.
     unsafe {
-        process
-            .cast::<u8>()
-            .add(layout::EXIT_STATUS)
-            .cast::<NTSTATUS>()
-            .read()
+        core::sync::atomic::AtomicU32::from_ptr(
+            process.cast::<u8>().add(layout::EXIT_STATUS).cast::<u32>(),
+        )
+        .load(Ordering::Acquire) as NTSTATUS
     }
 }
 
@@ -1843,11 +1842,10 @@ pub unsafe extern "C" fn PsReferencePrimaryToken(process: *mut c_void) -> *mut c
     // as it lives, at a pointer-aligned offset; the field is written
     // once, when the process is made.
     unsafe {
-        let field = process
-            .cast::<u8>()
-            .add(layout::TOKEN)
-            .cast::<usize>()
-            .read();
+        let field = core::sync::atomic::AtomicUsize::from_ptr(
+            process.cast::<u8>().add(layout::TOKEN).cast::<usize>(),
+        )
+        .load(Ordering::Acquire);
         let token = (field & !layout::FAST_REF_COUNT_MASK) as *mut u8;
         object::reference(token);
         token.cast()

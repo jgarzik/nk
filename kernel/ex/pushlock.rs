@@ -197,6 +197,12 @@ const _: () = {
     }
 };
 
+/// Number of ranked passive locks currently held by the calling thread.
+#[inline]
+pub fn held_depth() -> usize {
+    crate::ke::thread::with_passive_ranks(|h| h.depth()).unwrap_or(0)
+}
+
 /// A passive reader/writer lock built on [`EX_PUSH_LOCK`].
 ///
 /// Acquiring enters a kernel critical region (`KeEnterCriticalRegion`) and
