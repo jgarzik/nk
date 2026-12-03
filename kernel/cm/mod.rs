@@ -1868,6 +1868,23 @@ pub(crate) fn enumerate_key(
 
 /// [`ZwQueryKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwquerykey):
 /// describe an open key, in every form of `KEY_INFORMATION_CLASS`.
+///
+/// The name form gives the key's full name from `\REGISTRY`, each part
+/// in the letter case it was created in and with any symbolic link
+/// followed: the key the handle is open to, not the path it was opened
+/// by. The cached form is the counts of the full form and the length
+/// of the key's name, without the name: 40 bytes are wanted, the size
+/// of the structure, and 36 written.
+///
+/// The forms that describe what NK has none of answer as Windows does
+/// for a key without it: no flags (there are no 32-bit programs to
+/// redirect and no keys that must stay), no virtualization, no handle
+/// tags. Every key is trusted: the registry holds the system's own hive
+/// and nothing a user loaded. Virtualization and trust are words of bit
+/// fields, of which Windows writes the flags and leaves the reserved
+/// bits as the caller had them. There is no layer form
+/// (`KeyLayerInformation`): Windows 10 refuses it,
+/// `STATUS_INVALID_PARAMETER`.
 pub(crate) fn query_key(
     key_handle: Handle,
     class: u32,

@@ -125,7 +125,25 @@ fn create_file_inner(
     }
 }
 
-/// [`NtCreateFile`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile).
+/// [`NtCreateFile`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile)
+/// / [`ZwCreateFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntcreatefile):
+/// open or create what the object attributes name and give a handle to it.
+/// The name is looked up in the object namespace, from its root or from the
+/// attributes' root directory (a directory object, or an open file whose
+/// device parses the name); what the namespace says about a name that leads
+/// nowhere is the status. The handle is the kernel handle with
+/// `OBJ_KERNEL_HANDLE` and the System process's own without. The handle and
+/// the status block are written when the create succeeds, and only then, as
+/// on Windows.
+///
+/// The remaining gaps the ledger's "partial" stands for: security quality of
+/// service in `OBJECT_ATTRIBUTES` is currently ignored rather than applied as
+/// impersonation QoS on named pipes/remote opens, and namespace lookup compares
+/// case-insensitively by default while passing `SL_CASE_SENSITIVE` through to
+/// the target device/filesystem when `OBJ_CASE_INSENSITIVE` is clear. Security
+/// descriptors on `OBJECT_ATTRIBUTES` are captured and passed through
+/// `ACCESS_STATE`, and EA buffers are forwarded to filesystems via
+/// `IRP.AssociatedIrp.SystemBuffer` / `IrpSp.Parameters.Create.EaLength`.
 #[allow(clippy::too_many_arguments)]
 pub fn create_file(
     file_handle: CallerOut<Handle>,

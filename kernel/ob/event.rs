@@ -33,6 +33,17 @@ use nk_ntabi::ob::{
 /// synchronization event) and a handle to it, granted the access asked
 /// for: a kernel handle with `OBJ_KERNEL_HANDLE` or without, as every
 /// handle made in the System process is on Windows.
+///
+/// With a name in the attributes, the event is entered in the
+/// namespace at that path (from the root or from `RootDirectory`): a
+/// temporary event loses its name when its last handle closes, a
+/// permanent one (`OBJ_PERMANENT`) keeps it until made temporary; a
+/// collision fails with `STATUS_OBJECT_NAME_COLLISION`, or with
+/// `OBJ_OPENIF` opens an existing event and returns
+/// `STATUS_OBJECT_NAME_EXISTS`. `OBJ_EXCLUSIVE` is refused with
+/// `STATUS_NOT_IMPLEMENTED` (the gap the ledger's "partial" stands
+/// for). A security descriptor in the attributes is not looked at:
+/// nothing checks access to an object.
 pub(crate) fn create_event(
     event_handle: CallerOut<Handle>,
     desired_access: u32,
@@ -171,7 +182,12 @@ pub(crate) fn create_event(
 
 /// [`ZwOpenEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwopenevent):
 /// a handle, granted the access asked for, to the event the attributes
-/// name (absolute, or relative to `RootDirectory`).
+/// name (absolute, or relative to `RootDirectory`). A name that leads
+/// to nothing is what the namespace says of it
+/// (`STATUS_OBJECT_NAME_NOT_FOUND`, `STATUS_OBJECT_PATH_NOT_FOUND`); to
+/// an object that is not an event, `STATUS_OBJECT_TYPE_MISMATCH`.
+/// `mountmgr.sys` asks for an event the session manager makes on
+/// Windows, which no one makes on NK: it is not found.
 pub(crate) fn open_event(
     event_handle: CallerOut<Handle>,
     desired_access: u32,
@@ -273,7 +289,15 @@ pub(super) unsafe fn waitable_dispatcher(body: *mut u8, ty: &ObjectType) -> Opti
 }
 
 /// [`ZwWaitForSingleObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwwaitforsingleobject):
-/// wait on the object a handle names, which stays referenced for the wait.
+/// wait, in kernel mode, on the object a handle names, which stays
+/// referenced for the wait. Returns what the wait returns
+/// (`STATUS_SUCCESS`, `STATUS_TIMEOUT`, `STATUS_ALERTED` if alertable),
+/// or why the handle gave no object.
+///
+/// Events, threads and the process can be waited on. A handle to an
+/// object of another type, which Windows would wait on through the
+/// type's default object, stops the system by name: the ledger's
+/// "partial".
 pub(crate) fn wait_for_single_object(
     handle: Handle,
     alertable: u8,

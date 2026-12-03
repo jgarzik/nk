@@ -42,7 +42,24 @@ pub(crate) fn create_directory_object_ex(
 }
 
 /// [`ZwCreateDirectoryObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwcreatedirectoryobject):
-/// make a directory object and give a handle to it.
+/// make a directory object and give a handle to it, granted the access
+/// asked for. With a name in the attributes the directory is an entry
+/// of the namespace, at that path from the root or from the
+/// attributes' root directory; without, it is reached by its handle
+/// alone. `OBJ_PERMANENT` makes it permanent: a temporary directory
+/// loses its name when its last handle closes. A name that is taken is
+/// `STATUS_OBJECT_NAME_COLLISION`; with `OBJ_OPENIF`, and a directory
+/// having the name, that directory is opened and the status is
+/// `STATUS_OBJECT_NAME_EXISTS`.
+///
+/// The handle is written when the attributes were acceptable: null if
+/// the directory could then not be made or named, as the pinned
+/// kernel's `ObpCreateDirectoryObject` leaves it.
+///
+/// `OBJ_OPENLINK` is invalid for a directory, as on Windows. The gap
+/// the ledger's "partial" stands for: `OBJ_EXCLUSIVE` is refused with
+/// `STATUS_NOT_IMPLEMENTED`. A security descriptor in the attributes
+/// is not looked at: nothing checks access to an object.
 pub(crate) fn create_directory_object(
     directory_handle: CallerOut<Handle>,
     desired_access: u32,
