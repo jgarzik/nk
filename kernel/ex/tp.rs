@@ -55,7 +55,7 @@ const STATUS_CANCELLED_WCP: NTSTATUS = 0xC000_0120u32 as NTSTATUS;
 struct WcpPayload {
     associated: bool,
     generation: u64,
-    iocp: Option<ObRef>,
+    iocp: Option<ObRef<completion::IoCompletion>>,
     target: Option<ObRef>,
     key: usize,
     apc_context: usize,
@@ -70,7 +70,7 @@ unsafe impl Send for WcpPayload {}
 #[repr(C)]
 pub struct WaitCompletionPacket {
     wait_block: KWAIT_BLOCK,
-    wake_link: AtomicPtr<u8>,
+    wake_link: AtomicPtr<WaitCompletionPacket>,
     wait_gen: AtomicU64,
     /// Passive-level serializer for `NtAssociateWaitCompletionPacket` and
     /// `NtCancelWaitCompletionPacket` so concurrent associate/cancel calls
@@ -80,16 +80,19 @@ pub struct WaitCompletionPacket {
     state: SpinLock<WcpPayload>,
 }
 
+// SAFETY: `WAIT_COMPLETION_PACKET_TYPE` bodies are `WaitCompletionPacket` initialized before publication.
+unsafe impl object::TypedBody for WaitCompletionPacket {
+    const TYPE: &'static object::ObjectType = &object::WAIT_COMPLETION_PACKET_TYPE;
+}
+
 /// Chain `wcp` onto `Woken::wcps` under the target dispatcher object's `ObjectLock`.
 ///
 /// # Safety
 /// `wcp` is a live `WaitCompletionPacket` whose `wait_block` was just unlinked by `satisfy`.
-pub unsafe fn set_wcp_wake_link(wcp: *mut u8, next: *mut u8) {
+pub unsafe fn set_wcp_wake_link(wcp: *mut WaitCompletionPacket, next: *mut WaitCompletionPacket) {
     // SAFETY: per the contract.
     unsafe {
-        (*wcp.cast::<WaitCompletionPacket>())
-            .wake_link
-            .store(next, Ordering::Relaxed);
+        (*wcp).wake_link.store(next, Ordering::Relaxed);
     }
 }
 
@@ -97,10 +100,10 @@ pub unsafe fn set_wcp_wake_link(wcp: *mut u8, next: *mut u8) {
 ///
 /// # Safety
 /// `wcp` is a live `WaitCompletionPacket` owned by `Woken`.
-pub unsafe fn take_wcp_wake_link(wcp: *mut u8) -> *mut u8 {
+pub unsafe fn take_wcp_wake_link(wcp: *mut WaitCompletionPacket) -> *mut WaitCompletionPacket {
     // SAFETY: per the contract.
     unsafe {
-        (*wcp.cast::<WaitCompletionPacket>())
+        (*wcp)
             .wake_link
             .swap(core::ptr::null_mut(), Ordering::Relaxed)
     }
@@ -111,9 +114,8 @@ pub unsafe fn take_wcp_wake_link(wcp: *mut u8) -> *mut u8 {
 /// Called from `ke::object::Woken::ready` after releasing `ObjectLock`.
 ///
 /// # Safety
-/// `wcp_body` is a live `WaitCompletionPacket` whose `wait_block` was unlinked by `satisfy`.
-pub unsafe fn fire_wcp(wcp_body: *mut u8) {
-    let wcp = wcp_body.cast::<WaitCompletionPacket>();
+/// `wcp` is a live `WaitCompletionPacket` whose `wait_block` was unlinked by `satisfy`.
+pub unsafe fn fire_wcp(wcp: *mut WaitCompletionPacket) {
     // Drop `target` and `iocp` `ObRef`s OUTSIDE `wcp.state` (`Rank::WaitCompletion`)
     // so final deletion never runs while holding a Band 1 spinlock.
     // SAFETY: per the contract.
@@ -140,11 +142,11 @@ pub unsafe fn fire_wcp(wcp_body: *mut u8) {
     drop(_dropped_target);
     if let Some((Some(iocp), key, apc_context, status, info)) = to_post {
         // SAFETY: `iocp` is a live `IO_COMPLETION_TYPE` object; `completion::post` is DISPATCH-safe.
-        let _ = unsafe { completion::post(iocp.body(), key, apc_context, status, info) };
+        let _ = unsafe { completion::post(iocp.as_ptr(), key, apc_context, status, info) };
     }
     // Release the self-reference taken when `wait_block` was linked.
-    // SAFETY: matched with `object::reference(wcp_body)` in `NtAssociateWaitCompletionPacket`.
-    unsafe { object::dereference(wcp_body) };
+    // SAFETY: matched with `object::reference(wcp_ref.body())` in `NtAssociateWaitCompletionPacket`.
+    unsafe { object::dereference(wcp.cast()) };
 }
 
 /// `WAIT_COMPLETION_PACKET_TYPE`'s delete procedure.
@@ -262,18 +264,16 @@ pub unsafe extern "C" fn NtAssociateWaitCompletionPacket(
 ) -> NTSTATUS {
     let mode = capture::mode();
     let hmode = capture::handle_mode(mode);
-    let (wcp_ref, _) = match handle::reference_for(
-        wcp_handle as u64,
-        Some(&raw const object::WAIT_COMPLETION_PACKET_TYPE),
+    let (wcp_ref, _) = match handle::reference_typed::<WaitCompletionPacket>(
+        nk_ntabi::ob::Handle::from_raw(wcp_handle),
         1,
         hmode,
     ) {
         Ok(found) => found,
         Err(st) => return st,
     };
-    let (iocp_ref, _) = match handle::reference_for(
-        iocp_handle as u64,
-        Some(&raw const object::IO_COMPLETION_TYPE),
+    let (iocp_ref, _) = match handle::reference_typed::<completion::IoCompletion>(
+        nk_ntabi::ob::Handle::from_raw(iocp_handle),
         IO_COMPLETION_MODIFY_STATE,
         hmode,
     ) {
@@ -291,9 +291,9 @@ pub unsafe extern "C" fn NtAssociateWaitCompletionPacket(
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
 
-    let wcp = wcp_ref.body().cast::<WaitCompletionPacket>();
+    let wcp = wcp_ref.as_ptr();
     let target_hdr = target_ref.body().cast::<DISPATCHER_HEADER>();
-    let iocp_body = iocp_ref.body();
+    let iocp_body = iocp_ref.as_ptr();
 
     // Serialize associate/cancel on `op_lock` (released before dropping any
     // `ObRef` or posting to IOCP) so `wait_block` is never mutated concurrently
@@ -332,11 +332,11 @@ pub unsafe extern "C" fn NtAssociateWaitCompletionPacket(
                 let block = &raw mut (*wcp).wait_block;
                 (&raw mut (*block).WaitType).write(WAIT_WCP);
                 (&raw mut (*block).WaitKey).write(0);
-                (&raw mut (*block).Thread).write(wcp_ref.body().cast());
+                (&raw mut (*block).Thread).write(wcp_ref.as_ptr().cast());
                 (&raw mut (*block).Object).write(target_hdr.cast());
                 (*wcp).wait_gen.store(assoc_gen, Ordering::Release);
                 // Self-reference keeps `wcp` alive while linked on `target_hdr`.
-                object::reference(wcp_ref.body());
+                object::reference(wcp_ref.as_ptr().cast());
                 ke_obj::link(target_hdr, block);
                 false
             }
@@ -365,7 +365,7 @@ pub unsafe extern "C" fn NtAssociateWaitCompletionPacket(
             // SAFETY: `iocp_owned` is live.
             let post_st = unsafe {
                 completion::post(
-                    iocp_owned.body(),
+                    iocp_owned.as_ptr(),
                     key_context.addr(),
                     apc_context.addr(),
                     io_status,
@@ -401,16 +401,15 @@ pub extern "C" fn NtCancelWaitCompletionPacket(
     _remove_signaled_packet: u8,
 ) -> NTSTATUS {
     let mode = capture::handle_mode(capture::mode());
-    let (wcp_ref, _) = match handle::reference_for(
-        wcp_handle as u64,
-        Some(&raw const object::WAIT_COMPLETION_PACKET_TYPE),
+    let (wcp_ref, _) = match handle::reference_typed::<WaitCompletionPacket>(
+        nk_ntabi::ob::Handle::from_raw(wcp_handle),
         1,
         mode,
     ) {
         Ok(found) => found,
         Err(st) => return st,
     };
-    let wcp = wcp_ref.body().cast::<WaitCompletionPacket>();
+    let wcp = wcp_ref.as_ptr();
     // Hold `op_lock` across peek + unlink + state clear so no concurrent
     // associate can write `wait_block`, and drop all `ObRef`s AFTER `op_lock`.
     let (res, target_ref, dropped_iocp, dropped_target) = {
@@ -470,7 +469,7 @@ pub extern "C" fn NtCancelWaitCompletionPacket(
     drop(target_ref);
     if res {
         // SAFETY: balances the self-reference taken when `wait_block` was linked.
-        unsafe { object::dereference(wcp_ref.body()) };
+        unsafe { object::dereference(wcp_ref.as_ptr().cast()) };
         STATUS_SUCCESS
     } else {
         STATUS_PENDING
@@ -483,6 +482,11 @@ pub extern "C" fn NtCancelWaitCompletionPacket(
 #[repr(C)]
 pub struct UserTimer2 {
     timer: KTIMER2,
+}
+
+// SAFETY: `TIMER_TYPE` bodies are `UserTimer2` initialized before publication.
+unsafe impl object::TypedBody for UserTimer2 {
+    const TYPE: &'static object::ObjectType = &object::TIMER_TYPE;
 }
 
 /// `TIMER_TYPE`'s delete procedure: cancel the underlying `KTIMER2` and wait
@@ -602,9 +606,8 @@ pub unsafe extern "C" fn NtSetTimer2(
     if nk_ex::timer::period_ms(per).is_err() {
         return STATUS_INVALID_PARAMETER;
     }
-    let (held, _) = match handle::reference_for(
-        timer_handle as u64,
-        Some(&raw const object::TIMER_TYPE),
+    let (held, _) = match handle::reference_typed::<UserTimer2>(
+        nk_ntabi::ob::Handle::from_raw(timer_handle),
         TIMER_MODIFY_STATE,
         capture::handle_mode(mode),
     ) {
@@ -614,7 +617,7 @@ pub unsafe extern "C" fn NtSetTimer2(
     // SAFETY: `held` keeps the `KTIMER2` alive; `per` was validated above.
     unsafe {
         timer2::KeSetTimer2(
-            held.body().cast::<KTIMER2>(),
+            held.as_ptr().cast::<KTIMER2>(),
             due,
             per,
             core::ptr::null_mut(),
@@ -633,9 +636,8 @@ pub unsafe extern "C" fn NtCancelTimer2(
 ) -> NTSTATUS {
     const TIMER_MODIFY_STATE: u32 = 0x2;
     let mode = capture::handle_mode(capture::mode());
-    let (held, _) = match handle::reference_for(
-        timer_handle as u64,
-        Some(&raw const object::TIMER_TYPE),
+    let (held, _) = match handle::reference_typed::<UserTimer2>(
+        nk_ntabi::ob::Handle::from_raw(timer_handle),
         TIMER_MODIFY_STATE,
         mode,
     ) {
@@ -644,7 +646,7 @@ pub unsafe extern "C" fn NtCancelTimer2(
     };
     // SAFETY: `held` keeps the `KTIMER2` alive.
     unsafe {
-        timer2::KeCancelTimer2(held.body().cast::<KTIMER2>(), core::ptr::null_mut());
+        timer2::KeCancelTimer2(held.as_ptr().cast::<KTIMER2>(), core::ptr::null_mut());
     }
     STATUS_SUCCESS
 }
@@ -920,9 +922,8 @@ pub unsafe extern "C" fn NtSetTimer(
         Ok(v) => v,
         Err(st) => return st,
     };
-    let (held, _) = match handle::reference_for(
-        timer_handle as u64,
-        Some(&raw const object::TIMER_TYPE),
+    let (held, _) = match handle::reference_typed::<UserTimer2>(
+        nk_ntabi::ob::Handle::from_raw(timer_handle),
         TIMER_MODIFY_STATE,
         capture::handle_mode(mode),
     ) {
@@ -934,7 +935,7 @@ pub unsafe extern "C" fn NtSetTimer(
     // `0..=i32::MAX` ms legacy range is preserved without 100ns overflow.
     let prev = unsafe {
         crate::ke::timer::KeSetTimerEx(
-            held.body().cast::<nk_ntabi::ke::KTIMER>(),
+            held.as_ptr().cast::<nk_ntabi::ke::KTIMER>(),
             due,
             period,
             core::ptr::null_mut(),
@@ -996,9 +997,8 @@ pub unsafe extern "C" fn NtSetTimerEx(
     }
     let period = info.period as i32;
     const TIMER_MODIFY_STATE: u32 = 0x2;
-    let (held, _) = match handle::reference_for(
-        timer_handle as u64,
-        Some(&raw const object::TIMER_TYPE),
+    let (held, _) = match handle::reference_typed::<UserTimer2>(
+        nk_ntabi::ob::Handle::from_raw(timer_handle),
         TIMER_MODIFY_STATE,
         capture::handle_mode(mode),
     ) {
@@ -1010,7 +1010,7 @@ pub unsafe extern "C" fn NtSetTimerEx(
     // `0..=i32::MAX` ms legacy range is preserved without 100ns overflow.
     let prev = unsafe {
         crate::ke::timer::KeSetTimerEx(
-            held.body().cast::<nk_ntabi::ke::KTIMER>(),
+            held.as_ptr().cast::<nk_ntabi::ke::KTIMER>(),
             due,
             period,
             core::ptr::null_mut(),
@@ -1035,9 +1035,8 @@ pub unsafe extern "C" fn NtCancelTimer(
 ) -> NTSTATUS {
     const TIMER_MODIFY_STATE: u32 = 0x2;
     let mode = capture::mode();
-    let (held, _) = match handle::reference_for(
-        timer_handle as u64,
-        Some(&raw const object::TIMER_TYPE),
+    let (held, _) = match handle::reference_typed::<UserTimer2>(
+        nk_ntabi::ob::Handle::from_raw(timer_handle),
         TIMER_MODIFY_STATE,
         capture::handle_mode(mode),
     ) {
@@ -1046,7 +1045,7 @@ pub unsafe extern "C" fn NtCancelTimer(
     };
     // SAFETY: `held` keeps the `KTIMER2` alive.
     let was_set =
-        unsafe { timer2::KeCancelTimer2(held.body().cast::<KTIMER2>(), core::ptr::null_mut()) };
+        unsafe { timer2::KeCancelTimer2(held.as_ptr().cast::<KTIMER2>(), core::ptr::null_mut()) };
     if !current_state.is_null() {
         // SAFETY: per the contract.
         if let Err(st) = unsafe { capture::write(current_state, u8::from(was_set != 0), mode) } {
@@ -1060,7 +1059,7 @@ pub unsafe extern "C" fn NtCancelTimer(
 
 /// Body of a `WORKER_FACTORY_TYPE` object.
 pub struct WorkerFactory {
-    iocp: ObRef,
+    iocp: ObRef<completion::IoCompletion>,
     process: ObRef<crate::ps::process::Process>,
     start_routine: u64,
     start_param: u64,
@@ -1083,6 +1082,11 @@ pub struct WorkerFactory {
     create_work: core::cell::UnsafeCell<nk_ntabi::ex::WORK_QUEUE_ITEM>,
 }
 
+// SAFETY: `WORKER_FACTORY_TYPE` bodies are `WorkerFactory` initialized before publication.
+unsafe impl object::TypedBody for WorkerFactory {
+    const TYPE: &'static object::ObjectType = &object::WORKER_FACTORY_TYPE;
+}
+
 /// `WORKER_FACTORY_TYPE`'s delete procedure.
 ///
 /// # Safety
@@ -1091,7 +1095,7 @@ pub unsafe extern "C" fn wf_deleted(body: *mut c_void) {
     // SAFETY: per the contract; `iocp` is still alive until `drop_in_place`.
     unsafe {
         let wf = &*body.cast::<WorkerFactory>();
-        completion::unbind_worker_factory(wf.iocp.body(), body.cast());
+        completion::unbind_worker_factory(wf.iocp.as_ptr(), body.cast());
         core::ptr::drop_in_place(body.cast::<WorkerFactory>());
     }
 }
@@ -1150,7 +1154,7 @@ fn maybe_spawn_worker_for_backlog(wf: &WorkerFactory) {
         return;
     }
     // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object.
-    let has_work = unsafe { completion::depth(wf.iocp.body()) } > 0
+    let has_work = unsafe { completion::depth(wf.iocp.as_ptr()) } > 0
         || wf.release_count.load(Ordering::Acquire) > 0;
     if !has_work {
         return;
@@ -1170,9 +1174,9 @@ fn maybe_spawn_worker_for_backlog(wf: &WorkerFactory) {
 /// [`ObRef::into_raw`] in [`on_iocp_packet`].
 unsafe extern "C" fn wf_deferred_create(param: *mut c_void) {
     // SAFETY: per the contract; adopts the reference queued by `on_iocp_packet`.
-    let wf_ref = unsafe { ObRef::adopt(param.cast::<u8>()) };
+    let wf_ref = unsafe { ObRef::<WorkerFactory>::adopt_typed(param.cast::<WorkerFactory>()) };
     // SAFETY: `wf_ref` keeps the `WorkerFactory` alive.
-    let wf = unsafe { &*wf_ref.body().cast::<WorkerFactory>() };
+    let wf = unsafe { &*wf_ref.as_ptr() };
     let spawn_if_needed = || {
         if wf.shutdown.load(Ordering::Acquire) || wf.paused.load(Ordering::Acquire) {
             return;
@@ -1183,7 +1187,7 @@ unsafe extern "C" fn wf_deferred_create(param: *mut c_void) {
             return;
         }
         // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object.
-        if unsafe { completion::depth(wf.iocp.body()) } == 0 {
+        if unsafe { completion::depth(wf.iocp.as_ptr()) } == 0 {
             return;
         }
         let cur = wf.total_workers.load(Ordering::Acquire);
@@ -1201,9 +1205,9 @@ unsafe extern "C" fn wf_deferred_create(param: *mut c_void) {
 /// bound to a `WorkerFactory` (`ExpWorkerFactoryCheckCreate`). If no worker is
 /// currently waiting or starting, spawns one (directly at `PASSIVE_LEVEL`, or
 /// via `ExQueueWorkItem` when called at `DISPATCH_LEVEL`).
-pub fn on_iocp_packet(wf_ref: ObRef) {
+pub fn on_iocp_packet(wf_ref: ObRef<WorkerFactory>) {
     // SAFETY: `wf_ref` keeps the `WorkerFactory` alive.
-    let wf = unsafe { &*wf_ref.body().cast::<WorkerFactory>() };
+    let wf = unsafe { &*wf_ref.as_ptr() };
     if wf.shutdown.load(Ordering::Acquire) || wf.paused.load(Ordering::Acquire) {
         return;
     }
@@ -1224,7 +1228,7 @@ pub fn on_iocp_packet(wf_ref: ObRef) {
         wf.create_queued.store(false, Ordering::Release);
         ensure_workers(wf, cur.saturating_add(1));
     } else {
-        let raw = wf_ref.into_raw();
+        let raw = wf_ref.into_typed_raw();
         // SAFETY: `create_queued` flipped `false -> true`, granting exclusive
         // access to `wf.create_work`; `wf_deferred_create` adopts `raw`.
         unsafe {
@@ -1263,9 +1267,8 @@ pub unsafe extern "C" fn NtCreateWorkerFactory(
         Ok(oa) => oa,
         Err(st) => return st,
     };
-    let (iocp, _) = match handle::reference_for(
-        iocp_handle as u64,
-        Some(&raw const object::IO_COMPLETION_TYPE),
+    let (iocp, _) = match handle::reference_typed::<completion::IoCompletion>(
+        nk_ntabi::ob::Handle::from_raw(iocp_handle),
         IO_COMPLETION_MODIFY_STATE,
         hmode,
     ) {
@@ -1317,13 +1320,13 @@ pub unsafe extern "C" fn NtCreateWorkerFactory(
         crate::ke::wait::KeInitializeEvent(wf.wake.get(), 1 /* SynchronizationEvent */, 0);
     }
     // SAFETY: `body` starts with 1 reference.
-    let held = unsafe { ObRef::adopt(body) };
+    let held = unsafe { ObRef::<WorkerFactory>::adopt_typed(body.cast()) };
     let attrs = oa.map_or(0, |a| a.attributes);
     let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     // SAFETY: `held` keeps `body` alive.
     let h = match unsafe {
         handle::open_with(
-            held.body(),
+            held.as_ptr().cast(),
             desired_access,
             Attributes {
                 inherit: (attrs & OBJ_INHERIT) != 0,
@@ -1344,9 +1347,9 @@ pub unsafe extern "C" fn NtCreateWorkerFactory(
     // so a faulting `wf_handle` never leaves a bound factory or orphan threads.
     // SAFETY: `held` keeps `body` alive.
     unsafe {
-        let wf = &*held.body().cast::<WorkerFactory>();
-        completion::bind_worker_factory(wf.iocp.body(), held.body());
-        if completion::depth(wf.iocp.body()) > 0 {
+        let wf = &*held.as_ptr();
+        completion::bind_worker_factory(wf.iocp.as_ptr(), held.as_ptr());
+        if completion::depth(wf.iocp.as_ptr()) > 0 {
             ensure_workers(wf, 1);
         }
     }
@@ -1398,9 +1401,8 @@ pub unsafe extern "C" fn NtQueryInformationWorkerFactory(
 ) -> NTSTATUS {
     const WORKER_FACTORY_BASIC_INFORMATION: u32 = 7;
     let mode = capture::mode();
-    let (held, _) = match handle::reference_for(
-        wf_handle as u64,
-        Some(&raw const object::WORKER_FACTORY_TYPE),
+    let (held, _) = match handle::reference_typed::<WorkerFactory>(
+        nk_ntabi::ob::Handle::from_raw(wf_handle),
         0x0008,
         capture::handle_mode(mode),
     ) {
@@ -1421,7 +1423,7 @@ pub unsafe extern "C" fn NtQueryInformationWorkerFactory(
         return STATUS_INFO_LENGTH_MISMATCH;
     }
     // SAFETY: `held` is a live `WorkerFactory`.
-    let wf = unsafe { &*held.body().cast::<WorkerFactory>() };
+    let wf = unsafe { &*held.as_ptr() };
     // SAFETY: `wf.process` is a live `EPROCESS`.
     let pid = unsafe { crate::ps::process::PsGetProcessId(wf.process.as_ptr()) };
     let info = WorkerFactoryBasicInformation {
@@ -1484,9 +1486,8 @@ pub unsafe extern "C" fn NtSetInformationWorkerFactory(
     const WF_PAUSED: u32 = 6;
     const WF_ADJUST_THREAD_GOAL: u32 = 8;
     let mode = capture::mode();
-    let (held, _) = match handle::reference_for(
-        wf_handle as u64,
-        Some(&raw const object::WORKER_FACTORY_TYPE),
+    let (held, _) = match handle::reference_typed::<WorkerFactory>(
+        nk_ntabi::ob::Handle::from_raw(wf_handle),
         0x0002,
         capture::handle_mode(mode),
     ) {
@@ -1494,7 +1495,7 @@ pub unsafe extern "C" fn NtSetInformationWorkerFactory(
         Err(st) => return st,
     };
     // SAFETY: `held` is a live `WorkerFactory`.
-    let wf = unsafe { &*held.body().cast::<WorkerFactory>() };
+    let wf = unsafe { &*held.as_ptr() };
     match class {
         WF_TIMEOUT | WF_IDLE_TIMEOUT => {
             if length < 8 {
@@ -1591,9 +1592,8 @@ pub unsafe extern "C" fn NtSetInformationWorkerFactory(
 /// one if none is currently waiting) to drain user-mode threadpool work items.
 pub extern "C" fn NtReleaseWorkerFactoryWorker(wf_handle: *mut c_void) -> NTSTATUS {
     let mode = capture::handle_mode(capture::mode());
-    let (held, _) = match handle::reference_for(
-        wf_handle as u64,
-        Some(&raw const object::WORKER_FACTORY_TYPE),
+    let (held, _) = match handle::reference_typed::<WorkerFactory>(
+        nk_ntabi::ob::Handle::from_raw(wf_handle),
         0x0001,
         mode,
     ) {
@@ -1601,7 +1601,7 @@ pub extern "C" fn NtReleaseWorkerFactoryWorker(wf_handle: *mut c_void) -> NTSTAT
         Err(st) => return st,
     };
     // SAFETY: `held` is a live `WorkerFactory`.
-    let wf = unsafe { &*held.body().cast::<WorkerFactory>() };
+    let wf = unsafe { &*held.as_ptr() };
     let pending = wf.release_count.fetch_add(1, Ordering::AcqRel) + 1;
     // SAFETY: `wf.wake` is an initialized `KEVENT`.
     unsafe { crate::ke::wait::KeSetEvent(wf.wake.get(), 0, 0) };
@@ -1617,9 +1617,8 @@ pub extern "C" fn NtReleaseWorkerFactoryWorker(wf_handle: *mut c_void) -> NTSTAT
 /// `NtWorkerFactoryWorkerReady`: called by a newly spawned worker thread before waiting.
 pub extern "C" fn NtWorkerFactoryWorkerReady(wf_handle: *mut c_void) -> NTSTATUS {
     let mode = capture::handle_mode(capture::mode());
-    let (held, _) = match handle::reference_for(
-        wf_handle as u64,
-        Some(&raw const object::WORKER_FACTORY_TYPE),
+    let (held, _) = match handle::reference_typed::<WorkerFactory>(
+        nk_ntabi::ob::Handle::from_raw(wf_handle),
         0x0004,
         mode,
     ) {
@@ -1627,7 +1626,7 @@ pub extern "C" fn NtWorkerFactoryWorkerReady(wf_handle: *mut c_void) -> NTSTATUS
         Err(st) => return st,
     };
     // SAFETY: `held` is a live `WorkerFactory`.
-    let wf = unsafe { &*held.body().cast::<WorkerFactory>() };
+    let wf = unsafe { &*held.as_ptr() };
     wf.ready_workers.fetch_add(1, Ordering::AcqRel);
     let _ = wf
         .starting_workers
@@ -1694,9 +1693,8 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
             };
         }
     }
-    let (held, _) = match handle::reference_for(
-        wf_handle as u64,
-        Some(&raw const object::WORKER_FACTORY_TYPE),
+    let (held, _) = match handle::reference_typed::<WorkerFactory>(
+        nk_ntabi::ob::Handle::from_raw(wf_handle),
         0x0004,
         capture::handle_mode(mode),
     ) {
@@ -1704,7 +1702,7 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
         Err(st) => return st,
     };
     // SAFETY: `held` is a live `WorkerFactory`.
-    let wf = unsafe { &*held.body().cast::<WorkerFactory>() };
+    let wf = unsafe { &*held.as_ptr() };
     let capped = (count as usize).min(64);
     let mut entries = [FileIoCompletionInformation::ZERO; 64];
     let timeout = wf.timeout.load(Ordering::Acquire);
@@ -1712,7 +1710,7 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
         (timeout != 0).then(|| nk_ke::wait::deadline(timeout, crate::ke::time::system_time()));
     // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object and `wf.wake` is a live `KEVENT`.
     let objs = [
-        unsafe { completion::ready_event(wf.iocp.body()) },
+        unsafe { completion::ready_event(wf.iocp.as_ptr()) },
         wf.wake.get().cast::<nk_ntabi::ke::DISPATCHER_HEADER>(),
     ];
     let mut blocks = core::mem::MaybeUninit::<[nk_ntabi::ke::KWAIT_BLOCK; 2]>::zeroed();
@@ -1729,7 +1727,7 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
             return STATUS_ABANDONED_WAIT_0;
         }
         // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object.
-        let popped = unsafe { completion::try_pop(wf.iocp.body(), &mut entries[..capped]) };
+        let popped = unsafe { completion::try_pop(wf.iocp.as_ptr(), &mut entries[..capped]) };
         if popped > 0 {
             maybe_spawn_worker_for_backlog(wf);
             let bytes_len = popped * size_of::<FileIoCompletionInformation>();
@@ -1816,9 +1814,8 @@ pub unsafe extern "C" fn NtShutdownWorkerFactory(
     pending_worker_count: *mut u32,
 ) -> NTSTATUS {
     let mode = capture::mode();
-    let (held, _) = match handle::reference_for(
-        wf_handle as u64,
-        Some(&raw const object::WORKER_FACTORY_TYPE),
+    let (held, _) = match handle::reference_typed::<WorkerFactory>(
+        nk_ntabi::ob::Handle::from_raw(wf_handle),
         0x0010,
         capture::handle_mode(mode),
     ) {
@@ -1826,7 +1823,7 @@ pub unsafe extern "C" fn NtShutdownWorkerFactory(
         Err(st) => return st,
     };
     // SAFETY: `held` is a live `WorkerFactory`.
-    let wf = unsafe { &*held.body().cast::<WorkerFactory>() };
+    let wf = unsafe { &*held.as_ptr() };
     wf.shutdown.store(true, Ordering::Release);
     // SAFETY: `wf.wake` is an initialized `KEVENT`.
     unsafe { crate::ke::wait::KeSetEvent(wf.wake.get(), 0, 0) };

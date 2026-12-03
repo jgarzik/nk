@@ -28,7 +28,7 @@ use nk_tm::state::{
 
 /// `PTM_RM_NOTIFICATION` callback registered by [`TmEnableCallbacks`].
 pub type TmRmNotification = unsafe extern "C" fn(
-    enlistment_object: *mut c_void,
+    enlistment_object: *mut Enlistment,
     rm_context: *mut c_void,
     transaction_context: *mut c_void,
     transaction_notification: u32,
@@ -62,6 +62,11 @@ pub struct TransactionManager {
     pub state: SpinLock<TmInner>,
 }
 
+// SAFETY: `TM_TYPE` bodies are `TransactionManager` initialized before publication.
+unsafe impl object::TypedBody for TransactionManager {
+    const TYPE: &'static object::ObjectType = &object::TM_TYPE;
+}
+
 pub struct TmInner {
     pub recovered: bool,
     pub rms: Vec<usize>,
@@ -77,6 +82,11 @@ pub struct ResourceManager {
     pub description: Vec<u16>,
     pub notify_event: KEVENT,
     pub state: SpinLock<RmInner>,
+}
+
+// SAFETY: `RM_TYPE` bodies are `ResourceManager` initialized before publication.
+unsafe impl object::TypedBody for ResourceManager {
+    const TYPE: &'static object::ObjectType = &object::RM_TYPE;
 }
 
 pub struct RmInner {
@@ -99,6 +109,11 @@ pub struct Transaction {
     pub isolation_flags: u32,
     pub done_event: KEVENT,
     pub state: SpinLock<TxInner>,
+}
+
+// SAFETY: `TX_TYPE` bodies are `Transaction` initialized before publication.
+unsafe impl object::TypedBody for Transaction {
+    const TYPE: &'static object::ObjectType = &object::TX_TYPE;
 }
 
 pub struct TxInner {
@@ -129,6 +144,11 @@ pub struct Enlistment {
     pub recovered_outcome: Outcome,
     pub recovered_vclock: i64,
     pub recovery_info: SpinLock<Vec<u8>>,
+}
+
+// SAFETY: `EN_TYPE` bodies are `Enlistment` initialized before publication.
+unsafe impl object::TypedBody for Enlistment {
+    const TYPE: &'static object::ObjectType = &object::EN_TYPE;
 }
 
 /// Convert a `GUID` into a comparable 16-byte key.
@@ -1235,7 +1255,7 @@ unsafe fn deliver_enlistment_notification(en: *mut Enlistment, mask: u32, vclock
         // SAFETY: RM callback registered via `TmEnableCallbacks`, invoked outside all locks.
         let _ = unsafe {
             cb(
-                en.cast(),
+                en,
                 core::ptr::with_exposed_provenance_mut(rm_key),
                 core::ptr::with_exposed_provenance_mut(en_key),
                 mask,
@@ -1316,8 +1336,8 @@ pub unsafe extern "C" fn TmCreateEnlistment(
     access_mode: i8,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
-    resource_manager: *mut c_void,
-    transaction: *mut c_void,
+    resource_manager: *mut ResourceManager,
+    transaction: *mut Transaction,
     create_options: u32,
     notification_mask: u32,
     enlistment_key: *mut c_void,
@@ -1325,8 +1345,8 @@ pub unsafe extern "C" fn TmCreateEnlistment(
     if enlistment_handle.is_null() || resource_manager.is_null() || transaction.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let rm = resource_manager.cast::<ResourceManager>();
-    let tx = transaction.cast::<Transaction>();
+    let rm = resource_manager;
+    let tx = transaction;
     // Persistent TMs must complete `NtRecoverTransactionManager` before accepting
     // enlistments so WAL appends never overwrite unrecovered log records.
     // SAFETY: `tx` is live per caller contract.
@@ -1514,14 +1534,14 @@ pub unsafe extern "C" fn TmCreateEnlistment(
 /// # Safety
 /// `resource_manager` is a live `RM_TYPE` object.
 pub unsafe extern "C" fn TmEnableCallbacks(
-    resource_manager: *mut c_void,
+    resource_manager: *mut ResourceManager,
     callback_routine: Option<TmRmNotification>,
     rm_key: *mut c_void,
 ) -> NTSTATUS {
     if resource_manager.is_null() || callback_routine.is_none() {
         return STATUS_INVALID_PARAMETER;
     }
-    let rm = resource_manager.cast::<ResourceManager>();
+    let rm = resource_manager;
     // SAFETY: per caller contract.
     let mut st = unsafe { (*rm).state.lock() };
     st.callback = callback_routine;
@@ -1534,12 +1554,12 @@ pub unsafe extern "C" fn TmEnableCallbacks(
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
 pub unsafe extern "C" fn TmPrePrepareComplete(
-    enlistment: *mut c_void,
+    enlistment: *mut Enlistment,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
     unsafe {
-        advance_enlistment(enlistment.cast(), tm_virtual_clock, |m, id| {
+        advance_enlistment(enlistment, tm_virtual_clock, |m, id| {
             m.pre_prepare_complete(id)
         })
     }
@@ -1550,15 +1570,11 @@ pub unsafe extern "C" fn TmPrePrepareComplete(
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
 pub unsafe extern "C" fn TmPrepareComplete(
-    enlistment: *mut c_void,
+    enlistment: *mut Enlistment,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
-    unsafe {
-        advance_enlistment(enlistment.cast(), tm_virtual_clock, |m, id| {
-            m.prepare_complete(id)
-        })
-    }
+    unsafe { advance_enlistment(enlistment, tm_virtual_clock, |m, id| m.prepare_complete(id)) }
 }
 
 /// [`TmCommitComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmcommitcomplete).
@@ -1566,18 +1582,15 @@ pub unsafe extern "C" fn TmPrepareComplete(
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
 pub unsafe extern "C" fn TmCommitComplete(
-    enlistment: *mut c_void,
+    enlistment: *mut Enlistment,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
-    let st = unsafe {
-        advance_enlistment(enlistment.cast(), tm_virtual_clock, |m, id| {
-            m.commit_complete(id)
-        })
-    };
+    let st =
+        unsafe { advance_enlistment(enlistment, tm_virtual_clock, |m, id| m.commit_complete(id)) };
     if st == STATUS_SUCCESS && !enlistment.is_null() {
         // SAFETY: `enlistment` is live per caller contract.
-        return unsafe { forget_enlistment(enlistment.cast()) };
+        return unsafe { forget_enlistment(enlistment) };
     }
     st
 }
@@ -1587,18 +1600,18 @@ pub unsafe extern "C" fn TmCommitComplete(
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
 pub unsafe extern "C" fn TmRollbackComplete(
-    enlistment: *mut c_void,
+    enlistment: *mut Enlistment,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
     let st = unsafe {
-        advance_enlistment(enlistment.cast(), tm_virtual_clock, |m, id| {
+        advance_enlistment(enlistment, tm_virtual_clock, |m, id| {
             m.rollback_complete(id)
         })
     };
     if st == STATUS_SUCCESS && !enlistment.is_null() {
         // SAFETY: `enlistment` is live per caller contract.
-        return unsafe { forget_enlistment(enlistment.cast()) };
+        return unsafe { forget_enlistment(enlistment) };
     }
     st
 }
@@ -1608,12 +1621,12 @@ pub unsafe extern "C" fn TmRollbackComplete(
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
 pub unsafe extern "C" fn TmRollbackEnlistment(
-    enlistment: *mut c_void,
+    enlistment: *mut Enlistment,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
     let st = unsafe {
-        advance_enlistment(enlistment.cast(), tm_virtual_clock, |m, id| {
+        advance_enlistment(enlistment, tm_virtual_clock, |m, id| {
             m.rollback_enlistment(id)
         })
     };
@@ -1621,7 +1634,7 @@ pub unsafe extern "C" fn TmRollbackEnlistment(
         // Initiating RM has exited the 2PC protocol (it will not receive a
         // subsequent `TRANSACTION_NOTIFY_ROLLBACK` or call `TmRollbackComplete`).
         // SAFETY: `enlistment` is live per caller contract.
-        return unsafe { forget_enlistment(enlistment.cast()) };
+        return unsafe { forget_enlistment(enlistment) };
     }
     st
 }
@@ -1631,17 +1644,16 @@ pub unsafe extern "C" fn TmRollbackEnlistment(
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
 pub unsafe extern "C" fn TmReadOnlyEnlistment(
-    enlistment: *mut c_void,
+    enlistment: *mut Enlistment,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
-    let st =
-        unsafe { advance_enlistment(enlistment.cast(), tm_virtual_clock, |m, id| m.read_only(id)) };
+    let st = unsafe { advance_enlistment(enlistment, tm_virtual_clock, |m, id| m.read_only(id)) };
     if st == STATUS_SUCCESS && !enlistment.is_null() {
         // Read-only RM leaves the 2PC protocol cleanly and must not reappear
         // as pending on subsequent crash recovery.
         // SAFETY: `enlistment` is live per caller contract.
-        return unsafe { forget_enlistment(enlistment.cast()) };
+        return unsafe { forget_enlistment(enlistment) };
     }
     st
 }
@@ -1651,11 +1663,13 @@ pub unsafe extern "C" fn TmReadOnlyEnlistment(
 ///
 /// # Safety
 /// `resource_manager` is a live `RM_TYPE` object.
-pub unsafe extern "C" fn TmRecoverResourceManager(resource_manager: *mut c_void) -> NTSTATUS {
+pub unsafe extern "C" fn TmRecoverResourceManager(
+    resource_manager: *mut ResourceManager,
+) -> NTSTATUS {
     if resource_manager.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let rm = resource_manager.cast::<ResourceManager>();
+    let rm = resource_manager;
     // Persistent TMs must recover their log before RMs can recover against them.
     // SAFETY: `rm` is a live `ResourceManager` holding a reference to `(*rm).tm`.
     if !unsafe { is_tm_online((*rm).tm) } {
@@ -1769,7 +1783,7 @@ pub unsafe extern "C" fn TmRecoverResourceManager(resource_manager: *mut c_void)
             // (`STATUS_PENDING`) or crashes before finishing recovery.
             let _ = unsafe {
                 cb(
-                    en_ptr.cast(),
+                    en_ptr,
                     core::ptr::with_exposed_provenance_mut(rm_key),
                     core::ptr::null_mut(),
                     mask,
@@ -1836,13 +1850,13 @@ pub unsafe extern "C" fn TmRecoverResourceManager(resource_manager: *mut c_void)
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `key` is writable.
 pub unsafe extern "C" fn TmReferenceEnlistmentKey(
-    enlistment: *mut c_void,
+    enlistment: *mut Enlistment,
     key: *mut *mut c_void,
 ) -> NTSTATUS {
     if enlistment.is_null() || key.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let en = enlistment.cast::<Enlistment>();
+    let en = enlistment;
     // SAFETY: per caller contract.
     unsafe {
         (*en).key_refs.fetch_add(1, Ordering::AcqRel);
@@ -1857,13 +1871,13 @@ pub unsafe extern "C" fn TmReferenceEnlistmentKey(
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `last_reference` is null or writable.
 pub unsafe extern "C" fn TmDereferenceEnlistmentKey(
-    enlistment: *mut c_void,
+    enlistment: *mut Enlistment,
     last_reference: *mut u8,
 ) -> NTSTATUS {
     if enlistment.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let en = enlistment.cast::<Enlistment>();
+    let en = enlistment;
     // SAFETY: per caller contract.
     let prev = unsafe {
         (*en)
@@ -1886,13 +1900,13 @@ pub unsafe extern "C" fn TmDereferenceEnlistmentKey(
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
 pub unsafe extern "C" fn TmRequestOutcomeEnlistment(
-    enlistment: *mut c_void,
+    enlistment: *mut Enlistment,
     _tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     if enlistment.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let en = enlistment.cast::<Enlistment>();
+    let en = enlistment;
     // SAFETY: per caller contract.
     unsafe {
         let tx = (*en).tx;
@@ -1925,11 +1939,14 @@ pub unsafe extern "C" fn TmRequestOutcomeEnlistment(
 ///
 /// # Safety
 /// `transaction` is a live `TX_TYPE` object; `transaction_id` is writable.
-pub unsafe extern "C" fn TmGetTransactionId(transaction: *mut c_void, transaction_id: *mut GUID) {
+pub unsafe extern "C" fn TmGetTransactionId(
+    transaction: *mut Transaction,
+    transaction_id: *mut GUID,
+) {
     if transaction.is_null() || transaction_id.is_null() {
         return;
     }
-    let tx = transaction.cast::<Transaction>();
+    let tx = transaction;
     // SAFETY: per caller contract.
     unsafe { transaction_id.write_unaligned((*tx).guid) };
 }
@@ -1938,23 +1955,23 @@ pub unsafe extern "C" fn TmGetTransactionId(transaction: *mut c_void, transactio
 ///
 /// # Safety
 /// `transaction` is a live `TX_TYPE` object.
-pub unsafe extern "C" fn TmIsTransactionActive(transaction: *mut c_void) -> u8 {
+pub unsafe extern "C" fn TmIsTransactionActive(transaction: *mut Transaction) -> u8 {
     if transaction.is_null() {
         return 0;
     }
-    let tx = transaction.cast::<Transaction>();
+    let tx = transaction;
     // SAFETY: per caller contract.
     u8::from(unsafe { (*tx).state.lock().machine.is_active() })
 }
 
 /// [`TmIsKTMCommitCoordinator`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmisktmcommitcoordinator):
 /// NK's KTM is always the commit coordinator for local transactions.
-pub extern "C" fn TmIsKTMCommitCoordinator(transaction: *mut c_void) -> u8 {
+pub extern "C" fn TmIsKTMCommitCoordinator(transaction: *mut Transaction) -> u8 {
     u8::from(!transaction.is_null())
 }
 
 /// [`TmCurrentTransaction`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmcurrenttransaction):
 /// return the current thread's active transaction object, or null if none.
-pub extern "C" fn TmCurrentTransaction() -> *mut c_void {
+pub extern "C" fn TmCurrentTransaction() -> *mut Transaction {
     core::ptr::null_mut()
 }

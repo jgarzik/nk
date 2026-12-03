@@ -227,7 +227,7 @@ pub unsafe fn unlink(block: *mut KWAIT_BLOCK) {
 #[must_use = "claimed threads sleep for ever unless they are made ready"]
 pub struct Woken {
     threads: *mut thread::Thread,
-    wcps: *mut u8,
+    wcps: *mut crate::ex::tp::WaitCompletionPacket,
 }
 
 impl Woken {
@@ -304,7 +304,9 @@ pub unsafe fn satisfy(object: *mut DISPATCHER_HEADER) -> Woken {
             entry = (*entry).Flink;
             let wait_type = (&raw const (*block).WaitType).read();
             if wait_type == WAIT_WCP {
-                let wcp = (&raw const (*block).Thread).read().cast::<u8>();
+                let wcp = (&raw const (*block).Thread)
+                    .read()
+                    .cast::<crate::ex::tp::WaitCompletionPacket>();
                 unlink(block);
                 if kind(object) != MUTANT_OBJECT {
                     take(object, core::ptr::null_mut());

@@ -268,18 +268,18 @@ pub unsafe extern "C" fn PsGetProcessCommonJob(
     }
 }
 
-fn post_job_msg(iocp: Option<(ObRef, usize)>, msg: usize, pid: usize) {
+fn post_job_msg(iocp: Option<(ObRef<completion::IoCompletion>, usize)>, msg: usize, pid: usize) {
     if let Some((port, key)) = iocp {
         // SAFETY: `port` keeps the `IO_COMPLETION_TYPE` object alive.
-        let _ = unsafe { completion::post(port.body(), key, pid, msg as NTSTATUS, 0) };
+        let _ = unsafe { completion::post(port.as_ptr(), key, pid, msg as NTSTATUS, 0) };
     }
 }
 
-fn clone_iocp(inner: &JobInner) -> Option<(ObRef, usize)> {
+fn clone_iocp(inner: &JobInner) -> Option<(ObRef<completion::IoCompletion>, usize)> {
     let b = inner.iocp.as_ref()?;
-    let ptr = core::ptr::with_exposed_provenance_mut::<u8>(b.body);
+    let ptr = core::ptr::with_exposed_provenance_mut::<completion::IoCompletion>(b.body);
     // SAFETY: `IocpBinding` holds a live reference while `inner` is locked.
-    unsafe { Some((ObRef::new(ptr), b.key)) }
+    unsafe { Some((ObRef::new_typed(ptr), b.key)) }
 }
 
 /// Terminate every still-live member `EPROCESS` in `job_body` using fixed
@@ -434,10 +434,7 @@ pub unsafe fn on_process_exit(proc_body: *mut super::process::Process) {
         (clone_iocp(&inner), empty)
     };
     post_job_msg(
-        iocp.as_ref().map(|(r, k)| {
-            // SAFETY: `r` is live.
-            (unsafe { ObRef::new(r.body()) }, *k)
-        }),
+        iocp.as_ref().map(|(r, k)| (r.clone(), *k)),
         JOB_OBJECT_MSG_EXIT_PROCESS,
         pid,
     );
@@ -925,9 +922,8 @@ pub unsafe extern "C" fn NtSetInformationJobObject(
             let binding = if assoc.completion_port.is_null() {
                 None
             } else {
-                let (port_ref, _) = match handle::reference_for(
-                    assoc.completion_port as u64,
-                    Some(&raw const object::IO_COMPLETION_TYPE),
+                let (port_ref, _) = match handle::reference_typed::<completion::IoCompletion>(
+                    nk_ntabi::ob::Handle::from_raw(assoc.completion_port),
                     IO_COMPLETION_MODIFY_STATE,
                     capture::handle_mode(mode),
                 ) {
@@ -935,7 +931,7 @@ pub unsafe extern "C" fn NtSetInformationJobObject(
                     Err(st) => return st,
                 };
                 Some(IocpBinding {
-                    body: port_ref.into_raw().expose_provenance(),
+                    body: port_ref.into_typed_raw().expose_provenance(),
                     key: assoc.completion_key.addr(),
                 })
             };

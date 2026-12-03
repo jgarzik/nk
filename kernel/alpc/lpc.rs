@@ -199,7 +199,8 @@ pub unsafe extern "C" fn NtConnectPort(
                 // SAFETY: per the contract.
                 let _ = unsafe { capture::write(max_message_length, max_l, mode) };
             }
-            let h = match open_port_handle(connected.client_obj.body(), PORT_ALL_ACCESS, 0, mode) {
+            let h = match open_port_handle(connected.client_obj.as_ptr(), PORT_ALL_ACCESS, 0, mode)
+            {
                 Ok(h) => h,
                 Err(st) => {
                     unmap_client_view(mapped_view);
@@ -493,7 +494,7 @@ pub unsafe extern "C" fn NtSecureConnectPort(
 /// `port_object` is a live `AlpcPort` object body; `request_message` is a valid
 /// kernel-mode `PORT_MESSAGE`.
 pub unsafe extern "C" fn LpcRequestPort(
-    port_object: *mut c_void,
+    port_object: *mut AlpcPort,
     request_message: *const PORT_MESSAGE,
 ) -> NTSTATUS {
     if port_object.is_null() || request_message.is_null() {
@@ -505,9 +506,9 @@ pub unsafe extern "C" fn LpcRequestPort(
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
     // SAFETY: verified live `ALPC_PORT_TYPE` object; take a reference across the call.
-    let port_obj = unsafe { ObRef::new(port_object.cast()) };
+    let port_obj = unsafe { ObRef::<AlpcPort>::new_typed(port_object) };
     // SAFETY: `port_obj` keeps `AlpcPort` alive.
-    let port_id = unsafe { (*port_obj.body().cast::<AlpcPort>()).id };
+    let port_id = unsafe { (*port_obj.as_ptr()).id };
     // SAFETY: kernel-mode pointers per contract.
     unsafe {
         send_wait_receive_core(
@@ -533,7 +534,7 @@ pub unsafe extern "C" fn LpcRequestPort(
 /// `port_object` is a live `AlpcPort` object body; message/length/timeout
 /// pointers are valid kernel-mode pointers when non-null.
 pub unsafe extern "C" fn LpcSendWaitReceivePort(
-    port_object: *mut c_void,
+    port_object: *mut AlpcPort,
     flags: u32,
     send_message: *const PORT_MESSAGE,
     receive_message: *mut PORT_MESSAGE,
@@ -549,9 +550,9 @@ pub unsafe extern "C" fn LpcSendWaitReceivePort(
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
     // SAFETY: verified live `ALPC_PORT_TYPE` object; take a reference across the call.
-    let port_obj = unsafe { ObRef::new(port_object.cast()) };
+    let port_obj = unsafe { ObRef::<AlpcPort>::new_typed(port_object) };
     // SAFETY: `port_obj` keeps `AlpcPort` alive.
-    let port_id = unsafe { (*port_obj.body().cast::<AlpcPort>()).id };
+    let port_id = unsafe { (*port_obj.as_ptr()).id };
     // SAFETY: kernel-mode pointers per contract.
     unsafe {
         send_wait_receive_core(

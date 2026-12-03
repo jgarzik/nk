@@ -112,6 +112,11 @@ pub struct IoCompletion {
     concurrency: u32,
 }
 
+// SAFETY: `IO_COMPLETION_TYPE` bodies are `IoCompletion` initialized before publication.
+unsafe impl object::TypedBody for IoCompletion {
+    const TYPE: &'static object::ObjectType = &object::IO_COMPLETION_TYPE;
+}
+
 /// `IO_COMPLETION_TYPE`'s delete procedure.
 ///
 /// # Safety
@@ -131,9 +136,8 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
 /// Initialize a freshly allocated `IoCompletion` body.
 ///
 /// # Safety
-/// `body` points to zeroed storage of at least `size_of::<IoCompletion>()` bytes.
-unsafe fn init_body(body: *mut u8, concurrency: u32) {
-    let iocp = body.cast::<IoCompletion>();
+/// `iocp` points to zeroed storage of at least `size_of::<IoCompletion>()` bytes.
+unsafe fn init_body(iocp: *mut IoCompletion, concurrency: u32) {
     // SAFETY: per the contract.
     unsafe {
         wait::KeInitializeEvent(&raw mut (*iocp).ready, 0 /* NotificationEvent */, 0);
@@ -148,28 +152,29 @@ unsafe fn init_body(body: *mut u8, concurrency: u32) {
     }
 }
 
-/// Bind `wf_body` (`WORKER_FACTORY_TYPE`) to receive packet arrival
-/// notifications whenever a completion packet is posted to `body`.
+/// Bind `wf` (`WORKER_FACTORY_TYPE`) to receive packet arrival
+/// notifications whenever a completion packet is posted to `iocp`.
 ///
 /// # Safety
-/// `body` is a live `IO_COMPLETION_TYPE` object and `wf_body` is a live
+/// `iocp` is a live `IO_COMPLETION_TYPE` object and `wf` is a live
 /// `WORKER_FACTORY_TYPE` object that calls [`unbind_worker_factory`] in its
-/// delete procedure before dropping its reference to `body`.
-pub unsafe fn bind_worker_factory(body: *mut u8, wf_body: *mut u8) {
-    let iocp = body.cast::<IoCompletion>();
+/// delete procedure before dropping its reference to `iocp`.
+pub unsafe fn bind_worker_factory(iocp: *mut IoCompletion, wf: *mut crate::ex::tp::WorkerFactory) {
     // SAFETY: per the contract.
     unsafe {
-        (*iocp).queue.lock().worker_factory = wf_body.expose_provenance();
+        (*iocp).queue.lock().worker_factory = wf.expose_provenance();
     }
 }
 
-/// Unbind `wf_body` from `body` during `WorkerFactory` teardown.
+/// Unbind `wf` from `iocp` during `WorkerFactory` teardown.
 ///
 /// # Safety
-/// `body` is a live `IO_COMPLETION_TYPE` object.
-pub unsafe fn unbind_worker_factory(body: *mut u8, wf_body: *mut u8) {
-    let iocp = body.cast::<IoCompletion>();
-    let addr = wf_body.addr();
+/// `iocp` is a live `IO_COMPLETION_TYPE` object.
+pub unsafe fn unbind_worker_factory(
+    iocp: *mut IoCompletion,
+    wf: *mut crate::ex::tp::WorkerFactory,
+) {
+    let addr = wf.addr();
     // SAFETY: per the contract.
     unsafe {
         let mut q = (*iocp).queue.lock();
@@ -179,37 +184,36 @@ pub unsafe fn unbind_worker_factory(body: *mut u8, wf_body: *mut u8) {
     }
 }
 
-/// Post a completion packet onto `body` (safe at `<= DISPATCH_LEVEL`, e.g.
+/// Post a completion packet onto `iocp` (safe at `<= DISPATCH_LEVEL`, e.g.
 /// from `NtSetIoCompletion` or `WaitCompletionPacket` firing).
 ///
 /// # Safety
-/// `body` is a live `IO_COMPLETION_TYPE` object.
+/// `iocp` is a live `IO_COMPLETION_TYPE` object.
 pub unsafe fn post(
-    body: *mut u8,
+    iocp: *mut IoCompletion,
     key: usize,
     apc_context: usize,
     status: NTSTATUS,
     information: usize,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe { post_with_mini(body, key, apc_context, status, information, 0) }
+    unsafe { post_with_mini(iocp, key, apc_context, status, information, 0) }
 }
 
-/// Post a completion packet onto `body`, optionally carrying an
+/// Post a completion packet onto `iocp`, optionally carrying an
 /// `IO_MINI_COMPLETION_PACKET_USER` pointer whose callback runs on dequeue.
 ///
 /// # Safety
-/// `body` is a live `IO_COMPLETION_TYPE` object; `mini_packet` is 0 or a live
+/// `iocp` is a live `IO_COMPLETION_TYPE` object; `mini_packet` is 0 or a live
 /// `IO_MINI_COMPLETION_PACKET_USER` pointer.
 unsafe fn post_with_mini(
-    body: *mut u8,
+    iocp: *mut IoCompletion,
     key: usize,
     apc_context: usize,
     status: NTSTATUS,
     information: usize,
     mini_packet: usize,
 ) -> NTSTATUS {
-    let iocp = body.cast::<IoCompletion>();
     // SAFETY: per the contract.
     let wf_ref = unsafe {
         let mut q = (*iocp).queue.lock();
@@ -224,9 +228,9 @@ unsafe fn post_with_mini(
             mini_packet,
         });
         let wf = if q.worker_factory != 0 {
-            crate::ob::object::ObRef::try_new(core::ptr::with_exposed_provenance_mut(
-                q.worker_factory,
-            ))
+            crate::ob::object::ObRef::<crate::ex::tp::WorkerFactory>::try_new_typed(
+                core::ptr::with_exposed_provenance_mut(q.worker_factory),
+            )
         } else {
             None
         };
@@ -241,35 +245,32 @@ unsafe fn post_with_mini(
     STATUS_SUCCESS
 }
 
-/// Current queue depth of `body`.
+/// Current queue depth of `iocp`.
 ///
 /// # Safety
-/// `body` is a live `IO_COMPLETION_TYPE` object.
-pub unsafe fn depth(body: *mut u8) -> u32 {
-    let iocp = body.cast::<IoCompletion>();
+/// `iocp` is a live `IO_COMPLETION_TYPE` object.
+pub unsafe fn depth(iocp: *mut IoCompletion) -> u32 {
     // SAFETY: per the contract.
     unsafe { (*iocp).queue.lock().packets.len() as u32 }
 }
 
-/// Dispatcher header of `body`'s notification event (signaled while non-empty).
+/// Dispatcher header of `iocp`'s notification event (signaled while non-empty).
 ///
 /// # Safety
-/// `body` is a live `IO_COMPLETION_TYPE` object.
-pub unsafe fn ready_event(body: *mut u8) -> *mut nk_ntabi::ke::DISPATCHER_HEADER {
-    let iocp = body.cast::<IoCompletion>();
+/// `iocp` is a live `IO_COMPLETION_TYPE` object.
+pub unsafe fn ready_event(iocp: *mut IoCompletion) -> *mut nk_ntabi::ke::DISPATCHER_HEADER {
     // SAFETY: per the contract; `ready` is a `KEVENT` whose header is at offset 0.
     unsafe { (&raw mut (*iocp).ready).cast() }
 }
 
-/// Non-blocking pop of up to `out.len()` completion packets from `body`.
+/// Non-blocking pop of up to `out.len()` completion packets from `iocp`.
 ///
 /// # Safety
-/// `body` is a live `IO_COMPLETION_TYPE` object.
-pub unsafe fn try_pop(body: *mut u8, out: &mut [FileIoCompletionInformation]) -> usize {
+/// `iocp` is a live `IO_COMPLETION_TYPE` object.
+pub unsafe fn try_pop(iocp: *mut IoCompletion, out: &mut [FileIoCompletionInformation]) -> usize {
     if out.is_empty() {
         return 0;
     }
-    let iocp = body.cast::<IoCompletion>();
     // SAFETY: per the contract.
     let mut q = unsafe { (*iocp).queue.lock() };
     let mut n = 0usize;
@@ -308,14 +309,14 @@ pub unsafe fn try_pop(body: *mut u8, out: &mut [FileIoCompletionInformation]) ->
     n
 }
 
-/// Dequeue up to `out.len()` completion packets from `body`, blocking until
+/// Dequeue up to `out.len()` completion packets from `iocp`, blocking until
 /// at least one packet arrives, `timeout` expires, or an alert/user APC wakes
 /// an alertable wait.
 ///
 /// # Safety
-/// `body` is a live `IO_COMPLETION_TYPE` object at `PASSIVE_LEVEL`.
+/// `iocp` is a live `IO_COMPLETION_TYPE` object at `PASSIVE_LEVEL`.
 pub unsafe fn remove_ex(
-    body: *mut u8,
+    iocp: *mut IoCompletion,
     out: &mut [FileIoCompletionInformation],
     timeout: Option<i64>,
     alertable: bool,
@@ -324,7 +325,6 @@ pub unsafe fn remove_ex(
     if out.is_empty() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let iocp = body.cast::<IoCompletion>();
     let deadline = timeout.map(|due| {
         if due == 0 {
             0i64
@@ -450,7 +450,7 @@ pub unsafe extern "C" fn NtCreateIoCompletion(
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     // SAFETY: `body` is a fresh `IoCompletion` allocation.
-    unsafe { init_body(body, number_of_concurrent_threads) };
+    unsafe { init_body(body.cast(), number_of_concurrent_threads) };
     // SAFETY: `body` starts with 1 reference.
     let held = unsafe { object::ObRef::adopt(body) };
     if let Some(ref sd_bytes) = sd
@@ -587,9 +587,8 @@ pub extern "C" fn NtSetIoCompletion(
     io_status_information: usize,
 ) -> NTSTATUS {
     let mode = capture::handle_mode(capture::mode());
-    let (held, _) = match handle::reference_for(
-        io_completion_handle as u64,
-        Some(&raw const object::IO_COMPLETION_TYPE),
+    let (held, _) = match handle::reference_typed::<IoCompletion>(
+        nk_ntabi::ob::Handle::from_raw(io_completion_handle),
         IO_COMPLETION_MODIFY_STATE,
         mode,
     ) {
@@ -599,7 +598,7 @@ pub extern "C" fn NtSetIoCompletion(
     // SAFETY: `held` is a live `IoCompletion`.
     unsafe {
         post(
-            held.body(),
+            held.as_ptr(),
             key_context.addr(),
             apc_context.addr(),
             io_status,
@@ -651,9 +650,8 @@ pub unsafe extern "C" fn NtQueryIoCompletion(
     if length < 4 {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
-    let (held, _) = match handle::reference_for(
-        io_completion_handle as u64,
-        Some(&raw const object::IO_COMPLETION_TYPE),
+    let (held, _) = match handle::reference_typed::<IoCompletion>(
+        nk_ntabi::ob::Handle::from_raw(io_completion_handle),
         IO_COMPLETION_QUERY_STATE,
         capture::handle_mode(mode),
     ) {
@@ -661,7 +659,7 @@ pub unsafe extern "C" fn NtQueryIoCompletion(
         Err(st) => return st,
     };
     // SAFETY: `held` is a live `IoCompletion`.
-    let d = unsafe { depth(held.body()) };
+    let d = unsafe { depth(held.as_ptr()) };
     // SAFETY: per the contract.
     match unsafe { capture::write(information.cast::<u32>(), d, mode) } {
         Ok(()) => STATUS_SUCCESS,
@@ -690,9 +688,8 @@ pub unsafe extern "C" fn NtRemoveIoCompletion(
             Err(st) => return st,
         }
     };
-    let (held, _) = match handle::reference_for(
-        io_completion_handle as u64,
-        Some(&raw const object::IO_COMPLETION_TYPE),
+    let (held, _) = match handle::reference_typed::<IoCompletion>(
+        nk_ntabi::ob::Handle::from_raw(io_completion_handle),
         IO_COMPLETION_MODIFY_STATE,
         capture::handle_mode(mode),
     ) {
@@ -701,7 +698,7 @@ pub unsafe extern "C" fn NtRemoveIoCompletion(
     };
     let mut entry = [FileIoCompletionInformation::ZERO];
     // SAFETY: `held` is a live `IoCompletion`.
-    match unsafe { remove_ex(held.body(), &mut entry, timeout_val, false, mode) } {
+    match unsafe { remove_ex(held.as_ptr(), &mut entry, timeout_val, false, mode) } {
         Ok(_) => {
             // SAFETY: per the contract.
             unsafe {
@@ -754,9 +751,8 @@ pub unsafe extern "C" fn NtRemoveIoCompletionEx(
             Err(st) => return st,
         }
     };
-    let (held, _) = match handle::reference_for(
-        io_completion_handle as u64,
-        Some(&raw const object::IO_COMPLETION_TYPE),
+    let (held, _) = match handle::reference_typed::<IoCompletion>(
+        nk_ntabi::ob::Handle::from_raw(io_completion_handle),
         IO_COMPLETION_MODIFY_STATE,
         capture::handle_mode(mode),
     ) {
@@ -767,7 +763,7 @@ pub unsafe extern "C" fn NtRemoveIoCompletionEx(
     // SAFETY: `held` is a live `IoCompletion`.
     match unsafe {
         remove_ex(
-            held.body(),
+            held.as_ptr(),
             &mut entries[..capped],
             timeout_val,
             alertable != 0,
@@ -803,7 +799,7 @@ pub unsafe extern "C" fn NtRemoveIoCompletionEx(
 /// # Safety
 /// `io_completion` must be a live `IO_COMPLETION_TYPE` object pointer.
 pub unsafe extern "C" fn IoSetIoCompletion(
-    io_completion: *mut c_void,
+    io_completion: *mut IoCompletion,
     key_context: *mut c_void,
     apc_context: *mut c_void,
     io_status: NTSTATUS,
@@ -816,7 +812,7 @@ pub unsafe extern "C" fn IoSetIoCompletion(
     // SAFETY: per the contract.
     unsafe {
         post(
-            io_completion.cast(),
+            io_completion,
             key_context.expose_provenance(),
             apc_context.expose_provenance(),
             io_status,
@@ -832,13 +828,13 @@ pub unsafe extern "C" fn IoSetIoCompletion(
 /// `io_completion` must be a live `IO_COMPLETION_TYPE` object pointer;
 /// `mini_packet` is null or a live `IO_MINI_COMPLETION_PACKET_USER`.
 pub unsafe extern "C" fn IoSetIoCompletionEx(
-    io_completion: *mut c_void,
+    io_completion: *mut IoCompletion,
     key_context: *mut c_void,
     apc_context: *mut c_void,
     io_status: NTSTATUS,
     io_status_information: usize,
     _quota: u8,
-    mini_packet: *mut c_void,
+    mini_packet: *mut nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER,
 ) -> NTSTATUS {
     if io_completion.is_null() {
         return STATUS_INVALID_PARAMETER;
@@ -846,20 +842,19 @@ pub unsafe extern "C" fn IoSetIoCompletionEx(
     let mp_addr = if mini_packet.is_null() {
         0
     } else {
-        let mp = mini_packet.cast::<nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER>();
         // SAFETY: per the contract.
         unsafe {
-            (*mp).KeyContext = key_context;
-            (*mp).ApcContext = apc_context;
-            (*mp).IoStatus = io_status;
-            (*mp).IoStatusInformation = io_status_information;
+            (*mini_packet).KeyContext = key_context;
+            (*mini_packet).ApcContext = apc_context;
+            (*mini_packet).IoStatus = io_status;
+            (*mini_packet).IoStatusInformation = io_status_information;
         }
         mini_packet.expose_provenance()
     };
     // SAFETY: per the contract.
     unsafe {
         post_with_mini(
-            io_completion.cast(),
+            io_completion,
             key_context.expose_provenance(),
             apc_context.expose_provenance(),
             io_status,
@@ -874,7 +869,7 @@ pub unsafe extern "C" fn IoSetIoCompletionEx(
 pub extern "C" fn IoAllocateMiniCompletionPacket(
     callback: Option<nk_ntabi::io::PIO_MINI_COMPLETION_PACKET_CALLBACK>,
     context: *mut c_void,
-) -> *mut c_void {
+) -> *mut nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER {
     let mp = crate::mm::pool::alloc_zeroed(
         size_of::<nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER>(),
         TAG_MINI_PACKET,
@@ -890,7 +885,7 @@ pub extern "C" fn IoAllocateMiniCompletionPacket(
         (*mp).Context = context;
         (*mp).Allocated = 1;
     }
-    mp.cast()
+    mp
 }
 
 /// `IoInitializeMiniCompletionPacket`: initialize a caller-embedded

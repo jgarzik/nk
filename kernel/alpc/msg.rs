@@ -102,13 +102,13 @@ pub(super) unsafe fn write_port_message(
 
 /// Wait until a message arrives in `port_obj`'s inbox (or `timeout` expires).
 pub(super) fn wait_for_inbox_message(
-    port_obj: &ObRef,
+    port_obj: &ObRef<AlpcPort>,
     port_id: PortId,
     timeout: Option<i64>,
     alertable: bool,
     mode: i8,
 ) -> Result<KernelMessage, NTSTATUS> {
-    let p = port_obj.body().cast::<AlpcPort>();
+    let p = port_obj.as_ptr();
     let deadline = timeout.map(|due| {
         if due == 0 {
             0
@@ -183,7 +183,7 @@ pub(super) fn wait_for_inbox_message(
 /// Pointer parameters must satisfy `mode`.
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn send_wait_receive_core(
-    port_obj: &ObRef,
+    port_obj: &ObRef<AlpcPort>,
     port_id: PortId,
     flags: u32,
     send_message: *const PORT_MESSAGE,
@@ -471,7 +471,7 @@ pub(super) unsafe fn send_wait_receive_core(
             let requeued = STATE.lock().engine.requeue_front(port_id, delivered);
             match requeued {
                 None => {
-                    let p = port_obj.body().cast::<AlpcPort>();
+                    let p = port_obj.as_ptr();
                     // SAFETY: `port_obj` keeps `AlpcPort.ready` alive.
                     unsafe { wait::KeSetEvent(&raw mut (*p).ready, 0, 0) };
                     return st;

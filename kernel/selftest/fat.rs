@@ -1721,7 +1721,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     /// # Safety
     /// Invoked by KTM during 2PC commit/rollback/recovery.
     unsafe extern "C" fn rm_callback(
-        en_obj: *mut c_void,
+        en_obj: *mut tm::Enlistment,
         _rm_ctx: *mut c_void,
         _tx_ctx: *mut c_void,
         notif: u32,
@@ -1815,13 +1815,13 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     // SAFETY: `rm_obj` is live.
     let en_cb_st = unsafe {
         tm::TmEnableCallbacks(
-            rm_obj,
+            rm_obj.cast(),
             Some(rm_callback),
             core::ptr::without_provenance_mut(0xBEEF),
         )
     };
     // SAFETY: `rm_obj` is live.
-    let rec_st = unsafe { tm::TmRecoverResourceManager(rm_obj) };
+    let rec_st = unsafe { tm::TmRecoverResourceManager(rm_obj.cast()) };
     if !nt_success(en_cb_st)
         || !nt_success(rec_st)
         || (SEEN_MASK.load(Ordering::Acquire) & TRANSACTION_NOTIFY_LAST_RECOVER) == 0
@@ -1877,9 +1877,9 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         Data4: [0; 8],
     };
     // SAFETY: `tx_obj` is live.
-    unsafe { tm::TmGetTransactionId(tx_obj, &raw mut tx_guid) };
+    unsafe { tm::TmGetTransactionId(tx_obj.cast(), &raw mut tx_guid) };
     // SAFETY: `tx_obj` is live.
-    let active_before = unsafe { tm::TmIsTransactionActive(tx_obj) };
+    let active_before = unsafe { tm::TmIsTransactionActive(tx_obj.cast()) };
     let mut en_h = core::ptr::null_mut();
     // SAFETY: `rm_obj` and `tx_obj` are live.
     let st = unsafe {
@@ -1888,8 +1888,8 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             0,
             ALL_ACCESS,
             &raw const oa,
-            rm_obj,
-            tx_obj,
+            rm_obj.cast(),
+            tx_obj.cast(),
             0,
             FULL_MASK,
             core::ptr::without_provenance_mut(0xCAFE),
@@ -1986,8 +1986,8 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             0,
             ALL_ACCESS,
             &raw const oa,
-            rm_obj,
-            tx2_obj,
+            rm_obj.cast(),
+            tx2_obj.cast(),
             0,
             FULL_MASK,
             core::ptr::without_provenance_mut(0xD00D),
@@ -2043,7 +2043,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         /// # Safety
         /// Invoked by KTM during 2PC commit/rollback/recovery with valid pointers.
         unsafe extern "C" fn persist_rm_cb(
-            enlistment: *mut core::ffi::c_void,
+            enlistment: *mut tm::Enlistment,
             _rm_ctx: *mut core::ffi::c_void,
             _tx_ctx: *mut core::ffi::c_void,
             notification: u32,
@@ -2202,10 +2202,11 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             )
         };
         // SAFETY: live RM object.
-        let _ =
-            unsafe { tm::TmEnableCallbacks(prm_obj, Some(persist_rm_cb), core::ptr::null_mut()) };
+        let _ = unsafe {
+            tm::TmEnableCallbacks(prm_obj.cast(), Some(persist_rm_cb), core::ptr::null_mut())
+        };
         // SAFETY: live RM object.
-        let _ = unsafe { tm::TmRecoverResourceManager(prm_obj) };
+        let _ = unsafe { tm::TmRecoverResourceManager(prm_obj.cast()) };
 
         // Helper to create a transaction, enlist `prm_obj`, and persist recovery_info.
         let make_tx_en = |payload: &[u8]| -> Result<
@@ -2250,8 +2251,8 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                     0,
                     ALL_ACCESS,
                     &raw const oa,
-                    prm_obj,
-                    tx_obj,
+                    prm_obj.cast(),
+                    tx_obj.cast(),
                     0,
                     FULL_MASK,
                     core::ptr::null_mut(),
@@ -2417,10 +2418,11 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             )
         };
         // SAFETY: live RM object.
-        let _ =
-            unsafe { tm::TmEnableCallbacks(prm2_obj, Some(persist_rm_cb), core::ptr::null_mut()) };
+        let _ = unsafe {
+            tm::TmEnableCallbacks(prm2_obj.cast(), Some(persist_rm_cb), core::ptr::null_mut())
+        };
         // SAFETY: deliver recovered notifications + LAST_RECOVER.
-        let st_rm_rec = unsafe { tm::TmRecoverResourceManager(prm2_obj) };
+        let st_rm_rec = unsafe { tm::TmRecoverResourceManager(prm2_obj.cast()) };
         if !nt_success(st_rm_rec)
             || RECOVER_COMMIT_MATCH.load(Ordering::Acquire) != 1
             || RECOVER_ROLLBACK_MATCH.load(Ordering::Acquire) != 1
@@ -2480,7 +2482,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             )
         };
         // SAFETY: second RM recovery must NOT redeliver already-recovered enlistments.
-        let st_rm_rec2 = unsafe { tm::TmRecoverResourceManager(prm2_obj) };
+        let st_rm_rec2 = unsafe { tm::TmRecoverResourceManager(prm2_obj.cast()) };
         if !nt_success(st_rf)
             || !nt_success(st_qbasic)
             || got_clk < target_clk
@@ -2545,8 +2547,8 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 0,
                 ALL_ACCESS,
                 &raw const oa,
-                prm2_obj,
-                tx_e_obj,
+                prm2_obj.cast(),
+                tx_e_obj.cast(),
                 0,
                 FULL_MASK,
                 core::ptr::null_mut(),
@@ -2750,7 +2752,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         /// # Safety
         /// Called by KTM (`TmRecoverResourceManager`) with a live recovery enlistment object.
         unsafe extern "C" fn async_recover_cb(
-            enlistment: *mut core::ffi::c_void,
+            enlistment: *mut tm::Enlistment,
             _rm_key: *mut core::ffi::c_void,
             _tx_key: *mut core::ffi::c_void,
             notification: u32,
@@ -2826,10 +2828,14 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         };
         // SAFETY: register async recovery callback.
         let _ = unsafe {
-            tm::TmEnableCallbacks(prm4_obj, Some(async_recover_cb), core::ptr::null_mut())
+            tm::TmEnableCallbacks(
+                prm4_obj.cast(),
+                Some(async_recover_cb),
+                core::ptr::null_mut(),
+            )
         };
         // SAFETY: deliver recovered TX_E to async callback.
-        let st_async_rec = unsafe { tm::TmRecoverResourceManager(prm4_obj) };
+        let st_async_rec = unsafe { tm::TmRecoverResourceManager(prm4_obj.cast()) };
         let mut lsn4_mid = 0u64;
         // SAFETY: query `log_offset` right after `STATUS_PENDING` callback returned.
         let _ = unsafe {
@@ -2841,7 +2847,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 &raw mut rec_ret,
             )
         };
-        let saved_en = core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(
+        let saved_en = core::ptr::with_exposed_provenance_mut::<tm::Enlistment>(
             ASYNC_EN_PTR.load(Ordering::Acquire),
         );
         let st_async_done = if !saved_en.is_null() {
