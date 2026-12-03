@@ -25,7 +25,7 @@ pub mod shadow;
 use crate::export::State;
 use crate::kd;
 use crate::ke::thread::with_kernel_previous_mode;
-use capture::{CallerIn, CallerInBuf, CallerInOut, CallerOut, CallerOutBuf};
+use capture::{CallerIn, CallerInBuf, CallerInOut, CallerInOutBuf, CallerOut, CallerOutBuf};
 use core::ffi::c_void;
 use nk_ntabi::alpc::{
     ALPC_CONTEXT_ATTR, ALPC_DATA_VIEW_ATTR, ALPC_MESSAGE_ATTRIBUTES, ALPC_PORT_ATTRIBUTES,
@@ -218,6 +218,22 @@ impl FromRawParam<*mut crate::io::completion::FileIoCompletionInformation> for C
     ) -> Self {
         // SAFETY: per the contract.
         unsafe { CallerOutBuf::new(raw.cast(), mode) }
+    }
+}
+
+impl FromRawParam<*mut c_void> for CallerInOutBuf {
+    #[inline(always)]
+    unsafe fn from_raw(raw: *mut c_void, mode: i8) -> Self {
+        // SAFETY: per the contract.
+        unsafe { CallerInOutBuf::new(raw.cast(), mode) }
+    }
+}
+
+impl FromRawParam<*mut u8> for CallerInOutBuf {
+    #[inline(always)]
+    unsafe fn from_raw(raw: *mut u8, mode: i8) -> Self {
+        // SAFETY: per the contract.
+        unsafe { CallerInOutBuf::new(raw, mode) }
     }
 }
 
@@ -1433,16 +1449,16 @@ register_services! {
         object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
         reserve_type: u32,
     );
-    unsafe Implemented, NtSecureConnectPort => crate::alpc::NtSecureConnectPort, ZwSecureConnectPort(
-        port_handle: *mut Handle,
-        port_name: *const UNICODE_STRING,
-        security_qos: *const nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE,
-        client_view: *mut nk_ntabi::alpc::PORT_VIEW,
-        required_server_sid: *mut c_void,
-        server_view: *mut nk_ntabi::alpc::REMOTE_PORT_VIEW,
-        max_message_length: *mut u32,
-        connection_information: *mut c_void,
-        connection_information_length: *mut u32,
+    typed Implemented, NtSecureConnectPort => crate::alpc::secure_connect_port, ZwSecureConnectPort(
+        port_handle: *mut Handle => CallerOut<Handle>,
+        port_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        security_qos: *const nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE => CallerIn<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>,
+        client_view: *mut nk_ntabi::alpc::PORT_VIEW => CallerInOut<nk_ntabi::alpc::PORT_VIEW>,
+        required_server_sid: *mut c_void => CallerInBuf,
+        server_view: *mut nk_ntabi::alpc::REMOTE_PORT_VIEW => CallerOut<nk_ntabi::alpc::REMOTE_PORT_VIEW>,
+        max_message_length: *mut u32 => CallerOut<u32>,
+        connection_information: *mut c_void => CallerInOutBuf,
+        connection_information_length: *mut u32 => CallerInOut<u32>,
     );
     unsafe Implemented, NtQueryInstallUILanguage => crate::ex::misc::NtQueryInstallUILanguage, ZwQueryInstallUILanguage(
         language_id: *mut u16,
@@ -1491,126 +1507,126 @@ register_services! {
     safe Implemented, NtSerializeBoot => crate::ex::misc::NtSerializeBoot, ZwSerializeBoot();
 
     // ALPC and legacy LPC (`kernel/alpc`)
-    unsafe Implemented, NtAlpcCreatePort => crate::alpc::NtAlpcCreatePort, ZwAlpcCreatePort(
-        port_handle: *mut Handle,
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        port_attributes: *const ALPC_PORT_ATTRIBUTES,
+    typed Implemented, NtAlpcCreatePort => crate::alpc::alpc_create_port, ZwAlpcCreatePort(
+        port_handle: *mut Handle => CallerOut<Handle>,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        port_attributes: *const ALPC_PORT_ATTRIBUTES => CallerIn<ALPC_PORT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtAlpcConnectPort => crate::alpc::NtAlpcConnectPort, ZwAlpcConnectPort(
-        port_handle: *mut Handle,
-        port_name: *const UNICODE_STRING,
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        port_attributes: *const ALPC_PORT_ATTRIBUTES,
+    typed Implemented, NtAlpcConnectPort => crate::alpc::alpc_connect_port, ZwAlpcConnectPort(
+        port_handle: *mut Handle => CallerOut<Handle>,
+        port_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        port_attributes: *const ALPC_PORT_ATTRIBUTES => CallerIn<ALPC_PORT_ATTRIBUTES>,
         flags: u32,
-        required_server_sid: *const c_void,
-        connection_message: *mut PORT_MESSAGE,
-        buffer_length: *mut usize,
-        out_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
-        in_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
-        timeout: *const i64,
+        required_server_sid: *const c_void => CallerInBuf,
+        connection_message: *mut PORT_MESSAGE => CallerInOut<PORT_MESSAGE>,
+        buffer_length: *mut usize => CallerInOut<usize>,
+        out_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES => CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
+        in_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES => CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
+        timeout: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtAlpcConnectPortEx => crate::alpc::NtAlpcConnectPortEx, ZwAlpcConnectPortEx(
-        port_handle: *mut Handle,
-        connection_port_oa: *const OBJECT_ATTRIBUTES,
-        client_port_oa: *const OBJECT_ATTRIBUTES,
-        port_attributes: *const ALPC_PORT_ATTRIBUTES,
+    typed Implemented, NtAlpcConnectPortEx => crate::alpc::alpc_connect_port_ex, ZwAlpcConnectPortEx(
+        port_handle: *mut Handle => CallerOut<Handle>,
+        connection_port_oa: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        client_port_oa: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        port_attributes: *const ALPC_PORT_ATTRIBUTES => CallerIn<ALPC_PORT_ATTRIBUTES>,
         flags: u32,
-        server_security_requirements: *const c_void,
-        connection_message: *mut PORT_MESSAGE,
-        buffer_length: *mut usize,
-        out_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
-        in_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
-        timeout: *const i64,
+        server_security_requirements: *const c_void => CallerInBuf,
+        connection_message: *mut PORT_MESSAGE => CallerInOut<PORT_MESSAGE>,
+        buffer_length: *mut usize => CallerInOut<usize>,
+        out_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES => CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
+        in_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES => CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
+        timeout: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtAlpcAcceptConnectPort => crate::alpc::NtAlpcAcceptConnectPort, ZwAlpcAcceptConnectPort(
-        port_handle: *mut Handle,
+    typed Implemented, NtAlpcAcceptConnectPort => crate::alpc::alpc_accept_connect_port, ZwAlpcAcceptConnectPort(
+        port_handle: *mut Handle => CallerOut<Handle>,
         connection_port_handle: Handle,
         flags: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        port_attributes: *const ALPC_PORT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        port_attributes: *const ALPC_PORT_ATTRIBUTES => CallerIn<ALPC_PORT_ATTRIBUTES>,
         port_context: *mut c_void,
-        connection_request: *const PORT_MESSAGE,
-        connection_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
+        connection_request: *const PORT_MESSAGE => CallerIn<PORT_MESSAGE>,
+        connection_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES => CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
         accept_connection: u8,
     );
-    unsafe Implemented, NtAlpcSendWaitReceivePort => crate::alpc::NtAlpcSendWaitReceivePort, ZwAlpcSendWaitReceivePort(
+    typed Implemented, NtAlpcSendWaitReceivePort => crate::alpc::alpc_send_wait_receive_port, ZwAlpcSendWaitReceivePort(
         port_handle: Handle,
         flags: u32,
-        send_message: *const PORT_MESSAGE,
-        send_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
-        receive_message: *mut PORT_MESSAGE,
-        buffer_length: *mut usize,
-        receive_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
-        timeout: *const i64,
+        send_message: *const PORT_MESSAGE => CallerIn<PORT_MESSAGE>,
+        send_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES => CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
+        receive_message: *mut PORT_MESSAGE => CallerOut<PORT_MESSAGE>,
+        buffer_length: *mut usize => CallerInOut<usize>,
+        receive_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES => CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
+        timeout: *const i64 => CallerIn<i64>,
     );
     safe Implemented, NtAlpcDisconnectPort => crate::alpc::NtAlpcDisconnectPort, ZwAlpcDisconnectPort(
         port_handle: Handle,
         flags: u32,
     );
-    unsafe Implemented, NtAlpcCancelMessage => crate::alpc::NtAlpcCancelMessage, ZwAlpcCancelMessage(
+    typed Implemented, NtAlpcCancelMessage => crate::alpc::alpc_cancel_message, ZwAlpcCancelMessage(
         port_handle: Handle,
         flags: u32,
-        message_context: *mut ALPC_CONTEXT_ATTR,
+        message_context: *mut ALPC_CONTEXT_ATTR => CallerInOut<ALPC_CONTEXT_ATTR>,
     );
-    unsafe Implemented, NtAlpcSetInformation => crate::alpc::NtAlpcSetInformation, ZwAlpcSetInformation(
+    typed Implemented, NtAlpcSetInformation => crate::alpc::alpc_set_information, ZwAlpcSetInformation(
         port_handle: Handle,
         port_information_class: u32,
-        port_information: *const c_void,
+        port_information: *const c_void => CallerInBuf,
         length: u32,
     );
-    unsafe Implemented, NtAlpcQueryInformation => crate::alpc::NtAlpcQueryInformation, ZwAlpcQueryInformation(
+    typed Implemented, NtAlpcQueryInformation => crate::alpc::alpc_query_information, ZwAlpcQueryInformation(
         port_handle: Handle,
         port_information_class: u32,
-        port_information: *mut c_void,
+        port_information: *mut c_void => CallerOutBuf,
         length: u32,
-        return_length: *mut u32,
+        return_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtAlpcQueryInformationMessage => crate::alpc::NtAlpcQueryInformationMessage, ZwAlpcQueryInformationMessage(
+    typed Implemented, NtAlpcQueryInformationMessage => crate::alpc::alpc_query_information_message, ZwAlpcQueryInformationMessage(
         port_handle: Handle,
-        port_message: *const PORT_MESSAGE,
+        port_message: *const PORT_MESSAGE => CallerIn<PORT_MESSAGE>,
         message_information_class: u32,
-        message_information: *mut c_void,
+        message_information: *mut c_void => CallerInOutBuf,
         length: u32,
-        return_length: *mut u32,
+        return_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtAlpcCreatePortSection => crate::alpc::NtAlpcCreatePortSection, ZwAlpcCreatePortSection(
+    typed Implemented, NtAlpcCreatePortSection => crate::alpc::alpc_create_port_section, ZwAlpcCreatePortSection(
         port_handle: Handle,
         flags: u32,
         section_handle: Handle,
         section_size: usize,
-        alpc_section_handle: *mut *mut c_void,
-        actual_section_size: *mut usize,
+        alpc_section_handle: *mut *mut c_void => CallerOut<*mut c_void>,
+        actual_section_size: *mut usize => CallerOut<usize>,
     );
     safe Implemented, NtAlpcDeletePortSection => crate::alpc::NtAlpcDeletePortSection, ZwAlpcDeletePortSection(
         port_handle: Handle,
         flags: u32,
         section_handle: *mut c_void,
     );
-    unsafe Implemented, NtAlpcCreateSectionView => crate::alpc::NtAlpcCreateSectionView, ZwAlpcCreateSectionView(
+    typed Implemented, NtAlpcCreateSectionView => crate::alpc::alpc_create_section_view, ZwAlpcCreateSectionView(
         port_handle: Handle,
         flags: u32,
-        view_attributes: *mut ALPC_DATA_VIEW_ATTR,
+        view_attributes: *mut ALPC_DATA_VIEW_ATTR => CallerInOut<ALPC_DATA_VIEW_ATTR>,
     );
     safe Implemented, NtAlpcDeleteSectionView => crate::alpc::NtAlpcDeleteSectionView, ZwAlpcDeleteSectionView(
         port_handle: Handle,
         flags: u32,
         view_base: *mut c_void,
     );
-    unsafe Implemented, NtAlpcCreateResourceReserve => crate::alpc::NtAlpcCreateResourceReserve, ZwAlpcCreateResourceReserve(
+    typed Implemented, NtAlpcCreateResourceReserve => crate::alpc::alpc_create_resource_reserve, ZwAlpcCreateResourceReserve(
         port_handle: Handle,
         flags: u32,
         message_size: usize,
-        resource_id: *mut *mut c_void,
+        resource_id: *mut *mut c_void => CallerOut<*mut c_void>,
     );
     safe Implemented, NtAlpcDeleteResourceReserve => crate::alpc::NtAlpcDeleteResourceReserve, ZwAlpcDeleteResourceReserve(
         port_handle: Handle,
         flags: u32,
         resource_id: *mut c_void,
     );
-    unsafe Implemented, NtAlpcCreateSecurityContext => crate::alpc::NtAlpcCreateSecurityContext, ZwAlpcCreateSecurityContext(
+    typed Implemented, NtAlpcCreateSecurityContext => crate::alpc::alpc_create_security_context, ZwAlpcCreateSecurityContext(
         port_handle: Handle,
         flags: u32,
-        security_attribute: *mut ALPC_SECURITY_ATTR,
+        security_attribute: *mut ALPC_SECURITY_ATTR => CallerInOut<ALPC_SECURITY_ATTR>,
     );
     safe Implemented, NtAlpcDeleteSecurityContext => crate::alpc::NtAlpcDeleteSecurityContext, ZwAlpcDeleteSecurityContext(
         port_handle: Handle,
@@ -1622,67 +1638,67 @@ register_services! {
         flags: u32,
         context_handle: *mut c_void,
     );
-    unsafe Implemented, NtAlpcImpersonateClientOfPort => crate::alpc::NtAlpcImpersonateClientOfPort, ZwAlpcImpersonateClientOfPort(
+    typed Implemented, NtAlpcImpersonateClientOfPort => crate::alpc::alpc_impersonate_client_of_port, ZwAlpcImpersonateClientOfPort(
         port_handle: Handle,
-        message: *const PORT_MESSAGE,
+        message: *const PORT_MESSAGE => CallerIn<PORT_MESSAGE>,
         flags: u32,
     );
-    unsafe Implemented, NtAlpcImpersonateClientContainerOfPort => crate::alpc::NtAlpcImpersonateClientContainerOfPort, ZwAlpcImpersonateClientContainerOfPort(
+    typed Implemented, NtAlpcImpersonateClientContainerOfPort => crate::alpc::alpc_impersonate_client_container_of_port, ZwAlpcImpersonateClientContainerOfPort(
         port_handle: Handle,
-        message: *const PORT_MESSAGE,
+        message: *const PORT_MESSAGE => CallerIn<PORT_MESSAGE>,
         flags: u32,
     );
-    unsafe Implemented, NtAlpcOpenSenderProcess => crate::alpc::NtAlpcOpenSenderProcess, ZwAlpcOpenSenderProcess(
-        process_handle: *mut Handle,
+    typed Implemented, NtAlpcOpenSenderProcess => crate::alpc::alpc_open_sender_process, ZwAlpcOpenSenderProcess(
+        process_handle: *mut Handle => CallerOut<Handle>,
         port_handle: Handle,
-        port_message: *const PORT_MESSAGE,
-        flags: u32,
-        desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
-    );
-    unsafe Implemented, NtAlpcOpenSenderThread => crate::alpc::NtAlpcOpenSenderThread, ZwAlpcOpenSenderThread(
-        thread_handle: *mut Handle,
-        port_handle: Handle,
-        port_message: *const PORT_MESSAGE,
+        port_message: *const PORT_MESSAGE => CallerIn<PORT_MESSAGE>,
         flags: u32,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtConnectPort => crate::alpc::NtConnectPort, ZwConnectPort(
-        port_handle: *mut Handle,
-        port_name: *const UNICODE_STRING,
-        security_qos: *const SECURITY_QUALITY_OF_SERVICE,
-        client_view: *mut PORT_VIEW,
-        server_view: *mut REMOTE_PORT_VIEW,
-        max_message_length: *mut u32,
-        connection_information: *mut u8,
-        connection_information_length: *mut u32,
-    );
-    unsafe Implemented, NtRequestWaitReplyPort => crate::alpc::NtRequestWaitReplyPort, ZwRequestWaitReplyPort(
+    typed Implemented, NtAlpcOpenSenderThread => crate::alpc::alpc_open_sender_thread, ZwAlpcOpenSenderThread(
+        thread_handle: *mut Handle => CallerOut<Handle>,
         port_handle: Handle,
-        request_message: *const PORT_MESSAGE,
-        reply_message: *mut PORT_MESSAGE,
+        port_message: *const PORT_MESSAGE => CallerIn<PORT_MESSAGE>,
+        flags: u32,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtReplyWaitReceivePort => crate::alpc::NtReplyWaitReceivePort, ZwReplyWaitReceivePort(
+    typed Implemented, NtConnectPort => crate::alpc::connect_port, ZwConnectPort(
+        port_handle: *mut Handle => CallerOut<Handle>,
+        port_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        security_qos: *const SECURITY_QUALITY_OF_SERVICE => CallerIn<SECURITY_QUALITY_OF_SERVICE>,
+        client_view: *mut PORT_VIEW => CallerInOut<PORT_VIEW>,
+        server_view: *mut REMOTE_PORT_VIEW => CallerOut<REMOTE_PORT_VIEW>,
+        max_message_length: *mut u32 => CallerOut<u32>,
+        connection_information: *mut u8 => CallerInOutBuf,
+        connection_information_length: *mut u32 => CallerInOut<u32>,
+    );
+    typed Implemented, NtRequestWaitReplyPort => crate::alpc::request_wait_reply_port, ZwRequestWaitReplyPort(
         port_handle: Handle,
-        port_context: *mut *mut c_void,
-        reply_message: *const PORT_MESSAGE,
-        receive_message: *mut PORT_MESSAGE,
+        request_message: *const PORT_MESSAGE => CallerIn<PORT_MESSAGE>,
+        reply_message: *mut PORT_MESSAGE => CallerOut<PORT_MESSAGE>,
     );
-    unsafe Implemented, NtReplyWaitReceivePortEx => crate::alpc::NtReplyWaitReceivePortEx, ZwReplyWaitReceivePortEx(
+    typed Implemented, NtReplyWaitReceivePort => crate::alpc::reply_wait_receive_port, ZwReplyWaitReceivePort(
         port_handle: Handle,
-        port_context: *mut *mut c_void,
-        reply_message: *const PORT_MESSAGE,
-        receive_message: *mut PORT_MESSAGE,
-        timeout: *const i64,
+        port_context: *mut *mut c_void => CallerOut<*mut c_void>,
+        reply_message: *const PORT_MESSAGE => CallerIn<PORT_MESSAGE>,
+        receive_message: *mut PORT_MESSAGE => CallerOut<PORT_MESSAGE>,
     );
-    unsafe Implemented, NtAcceptConnectPort => crate::alpc::NtAcceptConnectPort, ZwAcceptConnectPort(
-        port_handle: *mut Handle,
+    typed Implemented, NtReplyWaitReceivePortEx => crate::alpc::reply_wait_receive_port_ex, ZwReplyWaitReceivePortEx(
+        port_handle: Handle,
+        port_context: *mut *mut c_void => CallerOut<*mut c_void>,
+        reply_message: *const PORT_MESSAGE => CallerIn<PORT_MESSAGE>,
+        receive_message: *mut PORT_MESSAGE => CallerOut<PORT_MESSAGE>,
+        timeout: *const i64 => CallerIn<i64>,
+    );
+    typed Implemented, NtAcceptConnectPort => crate::alpc::accept_connect_port, ZwAcceptConnectPort(
+        port_handle: *mut Handle => CallerOut<Handle>,
         port_context: *mut c_void,
-        connection_request: *const PORT_MESSAGE,
+        connection_request: *const PORT_MESSAGE => CallerIn<PORT_MESSAGE>,
         accept_connection: u8,
-        server_view: *mut PORT_VIEW,
-        client_view: *mut REMOTE_PORT_VIEW,
+        server_view: *mut PORT_VIEW => CallerInOut<PORT_VIEW>,
+        client_view: *mut REMOTE_PORT_VIEW => CallerOut<REMOTE_PORT_VIEW>,
     );
     safe Implemented, NtCompleteConnectPort => crate::alpc::NtCompleteConnectPort, ZwCompleteConnectPort(
         port_handle: Handle,
@@ -1829,16 +1845,16 @@ register_services! {
         object_information: *const c_void,
         object_information_length: u32,
     );
-    unsafe Implemented, NtCreatePort => crate::alpc::NtCreatePort, ZwCreatePort(
-        port_handle: *mut Handle,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+    typed Implemented, NtCreatePort => crate::alpc::create_port, ZwCreatePort(
+        port_handle: *mut Handle => CallerOut<Handle>,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         max_connection_info_length: u32,
         max_message_length: u32,
         max_pool_usage: u32,
     );
-    unsafe Implemented, NtListenPort => crate::alpc::NtListenPort, ZwListenPort(
+    typed Implemented, NtListenPort => crate::alpc::listen_port, ZwListenPort(
         port_handle: Handle,
-        connection_request: *mut nk_ntabi::alpc::PORT_MESSAGE,
+        connection_request: *mut nk_ntabi::alpc::PORT_MESSAGE => CallerOut<nk_ntabi::alpc::PORT_MESSAGE>,
     );
     safe Partial, NtRegisterThreadTerminatePort => crate::alpc::NtRegisterThreadTerminatePort, ZwRegisterThreadTerminatePort(
         port_handle: Handle,
@@ -2166,16 +2182,16 @@ register_services! {
         first_handle: Handle,
         second_handle: Handle,
     );
-    unsafe Implemented, NtCreateWaitablePort => crate::alpc::NtCreateWaitablePort, ZwCreateWaitablePort(
-        port_handle: *mut Handle,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+    typed Implemented, NtCreateWaitablePort => crate::alpc::create_waitable_port, ZwCreateWaitablePort(
+        port_handle: *mut Handle => CallerOut<Handle>,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         max_connection_info_length: u32,
         max_message_length: u32,
         max_pool_usage: u32,
     );
-    unsafe Implemented, NtReplyPort => crate::alpc::NtReplyPort, ZwReplyPort(
+    typed Implemented, NtReplyPort => crate::alpc::reply_port, ZwReplyPort(
         port_handle: Handle,
-        reply_message: *const PORT_MESSAGE,
+        reply_message: *const PORT_MESSAGE => CallerIn<PORT_MESSAGE>,
     );
     unsafe Implemented, NtAddAtomEx => crate::rtl::atom::NtAddAtomEx, ZwAddAtomEx(
         atom_name: *const u16,

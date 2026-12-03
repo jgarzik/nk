@@ -462,6 +462,20 @@ impl<T> CallerIn<T> {
     pub fn mode(self) -> i8 {
         self.mode
     }
+
+    #[inline(always)]
+    pub fn as_raw(self) -> *const T {
+        self.ptr
+    }
+
+    /// View this input pointer as an untyped byte buffer with the same `PreviousMode`.
+    #[inline(always)]
+    pub fn as_in_buf(self) -> CallerInBuf {
+        CallerInBuf {
+            ptr: self.ptr.cast(),
+            mode: self.mode,
+        }
+    }
 }
 
 impl<T: Copy> CallerIn<T> {
@@ -529,6 +543,15 @@ impl<T> CallerOut<T> {
         Self { ptr, mode }
     }
 
+    /// Construct a null `CallerOut<T>` for `mode`.
+    #[inline(always)]
+    pub const fn null(mode: i8) -> Self {
+        Self {
+            ptr: core::ptr::null_mut(),
+            mode,
+        }
+    }
+
     #[inline(always)]
     pub fn is_null(self) -> bool {
         self.ptr.is_null()
@@ -542,6 +565,15 @@ impl<T> CallerOut<T> {
     #[inline(always)]
     pub fn mode(self) -> i8 {
         self.mode
+    }
+
+    /// View this output pointer as an untyped byte buffer with the same `PreviousMode`.
+    #[inline(always)]
+    pub fn as_out_buf(self) -> CallerOutBuf {
+        CallerOutBuf {
+            ptr: self.ptr.cast(),
+            mode: self.mode,
+        }
     }
 }
 
@@ -602,9 +634,50 @@ impl<T> CallerInOut<T> {
         Self { ptr, mode }
     }
 
+    /// Construct a null `CallerInOut<T>` for `mode`.
+    #[inline(always)]
+    pub const fn null(mode: i8) -> Self {
+        Self {
+            ptr: core::ptr::null_mut(),
+            mode,
+        }
+    }
+
     #[inline(always)]
     pub fn is_null(self) -> bool {
         self.ptr.is_null()
+    }
+
+    #[inline(always)]
+    pub fn mode(self) -> i8 {
+        self.mode
+    }
+
+    /// View this in/out pointer as a read-only `CallerIn<T>`.
+    #[inline(always)]
+    pub fn as_in(self) -> CallerIn<T> {
+        CallerIn {
+            ptr: self.ptr,
+            mode: self.mode,
+        }
+    }
+
+    /// View this in/out pointer as a write-only `CallerOut<T>`.
+    #[inline(always)]
+    pub fn as_out(self) -> CallerOut<T> {
+        CallerOut {
+            ptr: self.ptr,
+            mode: self.mode,
+        }
+    }
+
+    /// View this in/out pointer as an untyped read-only byte buffer.
+    #[inline(always)]
+    pub fn as_in_buf(self) -> CallerInBuf {
+        CallerInBuf {
+            ptr: self.ptr.cast(),
+            mode: self.mode,
+        }
     }
 
     /// Fault-protected read of `U` at `byte_offset` bytes from the base pointer.
@@ -621,6 +694,22 @@ impl<T> CallerInOut<T> {
         let p = self.ptr.cast::<u8>().wrapping_add(byte_offset).cast::<U>();
         // SAFETY: `CallerInOut` invariant for kernel; probed and fault-copied for user.
         unsafe { write(p, value, self.mode) }
+    }
+}
+
+impl<T: Copy> CallerInOut<T> {
+    /// Fault-protected read of `T` from caller memory.
+    #[inline]
+    pub fn read(self) -> Result<T, NTSTATUS> {
+        // SAFETY: `CallerInOut` invariant for kernel; probed and fault-copied for user.
+        unsafe { read(self.ptr, self.mode) }
+    }
+
+    /// Fault-protected write of `value` to caller memory.
+    #[inline]
+    pub fn write(self, value: T) -> Result<(), NTSTATUS> {
+        // SAFETY: `CallerInOut` invariant for kernel; probed and fault-copied for user.
+        unsafe { write(self.ptr, value, self.mode) }
     }
 }
 
@@ -675,6 +764,25 @@ impl CallerInBuf {
     pub fn capture_bytes(self, len: usize) -> Result<Vec<u8>, NTSTATUS> {
         // SAFETY: `CallerInBuf` invariant for kernel; probed and fault-copied for user.
         unsafe { capture_bytes(self.ptr, len, self.mode) }
+    }
+
+    /// Return a `CallerInBuf` shifted by `byte_offset` bytes.
+    #[inline(always)]
+    pub fn offset(self, byte_offset: usize) -> Self {
+        Self {
+            ptr: self.ptr.wrapping_add(byte_offset),
+            mode: self.mode,
+        }
+    }
+
+    /// Wrap a nested caller pointer read from this buffer as a `CallerIn<U>`
+    /// bound to the same `PreviousMode`.
+    #[inline(always)]
+    pub fn nested_in<U>(self, ptr: *const U) -> CallerIn<U> {
+        CallerIn {
+            ptr,
+            mode: self.mode,
+        }
     }
 
     /// Probe `[self, self + len)` for reading with alignment `align`.
@@ -783,6 +891,80 @@ impl CallerOutBuf {
     pub fn copy_from_slice(self, src: &[u8]) -> Result<(), NTSTATUS> {
         // SAFETY: `CallerOutBuf` invariant for kernel; probed and fault-copied for user.
         unsafe { copy_to_caller(self.ptr, src, self.mode) }
+    }
+
+    /// Return a `CallerOutBuf` shifted by `byte_offset` bytes.
+    #[inline(always)]
+    pub fn offset(self, byte_offset: usize) -> Self {
+        Self {
+            ptr: self.ptr.wrapping_add(byte_offset),
+            mode: self.mode,
+        }
+    }
+}
+
+/// Untyped read-write byte buffer in caller memory, bound to `PreviousMode`.
+#[derive(Clone, Copy)]
+pub struct CallerInOutBuf {
+    ptr: *mut u8,
+    mode: i8,
+}
+
+impl CallerInOutBuf {
+    /// Wrap a raw caller read-write buffer pointer with its `PreviousMode`.
+    ///
+    /// # Safety
+    /// For `KernelMode`, `ptr` must satisfy the service's buffer contract.
+    #[inline(always)]
+    pub unsafe fn new(ptr: *mut u8, mode: i8) -> Self {
+        Self { ptr, mode }
+    }
+
+    #[inline(always)]
+    pub fn is_null(self) -> bool {
+        self.ptr.is_null()
+    }
+
+    /// View this buffer as a read-only [`CallerInBuf`].
+    #[inline(always)]
+    pub fn as_in_buf(self) -> CallerInBuf {
+        CallerInBuf {
+            ptr: self.ptr.cast_const(),
+            mode: self.mode,
+        }
+    }
+
+    /// View this buffer as a write-only [`CallerOutBuf`].
+    #[inline(always)]
+    pub fn as_out_buf(self) -> CallerOutBuf {
+        CallerOutBuf {
+            ptr: self.ptr,
+            mode: self.mode,
+        }
+    }
+
+    /// Fault-protected read of `T` at offset 0.
+    #[inline]
+    pub fn read<T: Copy>(self) -> Result<T, NTSTATUS> {
+        self.as_in_buf().read()
+    }
+
+    /// Fault-protected write of `T` at offset 0.
+    #[inline]
+    pub fn write<T: Copy>(self, value: T) -> Result<(), NTSTATUS> {
+        self.as_out_buf().write(value)
+    }
+
+    /// Copy `len` bytes from caller memory into a freshly allocated `Vec<u8>`.
+    #[inline]
+    pub fn capture_bytes(self, len: usize) -> Result<Vec<u8>, NTSTATUS> {
+        self.as_in_buf().capture_bytes(len)
+    }
+
+    /// Fault-protected copy of `src` into caller memory.
+    #[inline]
+    pub fn copy_from_slice(self, src: &[u8]) -> Result<(), NTSTATUS> {
+        self.as_out_buf().copy_from_slice(src)
     }
 }
 

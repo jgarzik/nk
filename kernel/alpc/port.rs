@@ -14,7 +14,7 @@ use super::{
 use crate::io::completion;
 use crate::ob::object::ObRef;
 use crate::ob::{self, handle, object};
-use crate::svc::capture;
+use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerInOut, CallerOut, CallerOutBuf};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -34,23 +34,18 @@ fn bind_port_body(port_id: PortId, obj: &ObRef<AlpcPort>) {
         st.engine.has_messages(port_id) || st.engine.is_disconnected(port_id)
     };
     if should_signal {
-        let p = obj.as_ptr();
-        // SAFETY: `obj` keeps `AlpcPort` alive.
-        unsafe { crate::ke::wait::KeSetEvent(&raw mut (*p).ready, 0, 0) };
+        obj.signal_ready();
     }
 }
 
 /// Common port creation path for `NtAlpcCreatePort` and legacy `NtCreatePort`.
-///
-/// # Safety
-/// `port_handle` must satisfy `mode`.
-pub(super) unsafe fn create_port_with_params(
-    port_handle: *mut Handle,
+pub(super) fn create_port_with_params(
+    port_handle: CallerOut<Handle>,
     oa: Option<capture::CapturedObjectAttributes>,
     flags: u32,
     max_len: usize,
-    mode: i8,
 ) -> NTSTATUS {
+    let mode = port_handle.mode();
     let (root, name, attrs, sd_ptr) = match oa {
         Some(o) => (
             o.root,
@@ -98,34 +93,22 @@ pub(super) unsafe fn create_port_with_params(
         }
     };
     if let Some(ref sd_bytes) = sd
-        // SAFETY: `obj` is a newly created live `ALPC_PORT_TYPE` object.
-        && !unsafe { ob::security::set(obj.as_ptr().cast(), sd_bytes) }
+        && !ob::security::set_typed(&obj, sd_bytes)
     {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     bind_port_body(port_id, &obj);
 
     let (target_ref, existed) = if !name.is_empty() {
-        // SAFETY: `obj` is a fresh named `ALPC_PORT_TYPE` object.
-        match unsafe {
-            ob::insert_named_as(
-                start.as_ref().map(ObRef::body),
-                &name,
-                obj.as_ptr().cast(),
-                &object::ALPC_PORT_TYPE,
-                (attrs & OBJ_PERMANENT) != 0,
-                (attrs & OBJ_OPENIF) != 0,
-                mode,
-            )
-        } {
-            Ok((found, true)) => {
-                // SAFETY: `insert_named_as` returned a new reference to the existing `ALPC_PORT_TYPE` object.
-                (
-                    unsafe { ObRef::<AlpcPort>::adopt_typed(found.cast()) },
-                    true,
-                )
-            }
-            Ok((_, false)) => (obj, false),
+        match ob::insert_named_typed(
+            start.as_ref(),
+            &name,
+            obj,
+            (attrs & OBJ_PERMANENT) != 0,
+            (attrs & OBJ_OPENIF) != 0,
+            mode,
+        ) {
+            Ok(res) => res,
             Err(st) => {
                 if crate::kd::trace_miss() {
                     kprintln!(
@@ -143,23 +126,19 @@ pub(super) unsafe fn create_port_with_params(
 
     let granted = if existed {
         let force = (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0;
-        // SAFETY: `target_ref` keeps the existing port object alive.
-        match unsafe { ob::check_access(target_ref.as_ptr().cast(), PORT_ALL_ACCESS, mode, force) }
-        {
+        match ob::check_access_typed(&target_ref, PORT_ALL_ACCESS, mode, force) {
             Ok(g) => g,
             Err(st) => return st,
         }
     } else {
         PORT_ALL_ACCESS
     };
-    let h = match open_port_handle(target_ref.as_ptr(), granted, attrs, mode) {
+    let h = match open_port_handle(&target_ref, granted, attrs, mode) {
         Ok(h) => h,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let wr = unsafe { capture::write(port_handle, Handle::from_u64(h), mode) };
-    if let Err(st) = wr {
-        let _ = handle::close_for(h, capture::handle_mode(mode));
+    if let Err(st) = port_handle.write(h) {
+        let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
         return st;
     }
     if existed {
@@ -170,31 +149,21 @@ pub(super) unsafe fn create_port_with_params(
 }
 
 /// `NtAlpcCreatePort`: create a listening ALPC connection port (named or unnamed).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtAlpcCreatePort(
-    port_handle: *mut Handle,
-    object_attributes: *const OBJECT_ATTRIBUTES,
-    port_attributes: *const ALPC_PORT_ATTRIBUTES,
+pub(crate) fn alpc_create_port(
+    port_handle: CallerOut<Handle>,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
+    port_attributes: CallerIn<ALPC_PORT_ATTRIBUTES>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    // SAFETY: per the contract.
-    let oa = match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+    let oa = match object_attributes.capture_oa() {
         Ok(oa) => oa,
         Err(st) => return st,
     };
-    let (flags, max_len) = if port_attributes.is_null() {
-        (0u32, 65536usize)
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { capture::read(port_attributes, mode) } {
-            Ok(pa) => (pa.Flags, pa.MaxMessageLength),
-            Err(st) => return st,
-        }
+    let (flags, max_len) = match port_attributes.read_opt() {
+        Ok(Some(pa)) => (pa.Flags, pa.MaxMessageLength),
+        Ok(None) => (0u32, 65536usize),
+        Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    unsafe { create_port_with_params(port_handle, oa, flags, max_len, mode) }
+    create_port_with_params(port_handle, oa, flags, max_len)
 }
 
 /// Parameters for [`connect_core`], shared between `NtAlpcConnectPort(Ex)` and
@@ -259,32 +228,22 @@ pub(super) fn connect_core(req: ConnectRequest<'_>) -> Result<ConnectedPort, NTS
     if name.is_empty() {
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
-    // SAFETY: `parse_context` is null; connecting requires `PORT_CONNECT` (`SEC-2`).
-    let (conn_obj, _) = match unsafe {
-        ob::open_by_name(
-            root,
-            name,
-            oa_attrs,
-            Some(&object::ALPC_PORT_TYPE),
-            PORT_CONNECT,
-            mode,
-            core::ptr::null_mut(),
-        )
-    } {
-        Ok(found) => found,
-        Err(st) => {
-            if crate::kd::trace_miss() {
-                kprintln!(
-                    "alpc-miss: connect(\"{}\") -> {:#x}",
-                    alloc::string::String::from_utf16_lossy(name),
-                    st as u32
-                );
+    // Connecting requires `PORT_CONNECT` (`SEC-2`).
+    let (conn_obj, _) =
+        match ob::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, mode) {
+            Ok(found) => found,
+            Err(st) => {
+                if crate::kd::trace_miss() {
+                    kprintln!(
+                        "alpc-miss: connect(\"{}\") -> {:#x}",
+                        alloc::string::String::from_utf16_lossy(name),
+                        st as u32
+                    );
+                }
+                return Err(st);
             }
-            return Err(st);
-        }
-    };
-    // SAFETY: `conn_obj` is a live `AlpcPort`.
-    let conn_id = unsafe { (*conn_obj.body().cast::<AlpcPort>()).id };
+        };
+    let conn_id = conn_obj.id;
 
     let (pid, tid) = current_ids();
     let waiter = (!is_async).then(WaiterEvent::new);
@@ -422,57 +381,44 @@ pub(super) fn connect_core(req: ConnectRequest<'_>) -> Result<ConnectedPort, NTS
 }
 
 /// Common implementation for `NtAlpcConnectPort` and `NtAlpcConnectPortEx`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `mode`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn connect_port_common(
-    port_handle: *mut Handle,
+fn connect_port_common(
+    port_handle: CallerOut<Handle>,
     root: *mut c_void,
     name: &[u16],
     oa_attrs: u32,
-    port_attributes: *const ALPC_PORT_ATTRIBUTES,
+    port_attributes: CallerIn<ALPC_PORT_ATTRIBUTES>,
     flags: u32,
-    connection_message: *mut PORT_MESSAGE,
-    buffer_length: *mut usize,
-    out_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
-    in_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
-    timeout: *const i64,
-    mode: i8,
+    connection_message: CallerInOut<PORT_MESSAGE>,
+    buffer_length: CallerInOut<usize>,
+    out_message_attributes: CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
+    in_message_attributes: CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
+    timeout: CallerIn<i64>,
 ) -> NTSTATUS {
+    let mode = port_handle.mode();
     if name.is_empty() {
         return STATUS_OBJECT_NAME_INVALID;
     }
-    let (p_flags, max_len, qos_imp) = if port_attributes.is_null() {
-        (0u32, 0usize, nk_alpc::SECURITY_IMPERSONATION)
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { capture::read(port_attributes, mode) } {
-            Ok(pa) => {
-                let imp = if pa.SecurityQos.Length >= 8 {
-                    pa.SecurityQos.ImpersonationLevel
-                } else {
-                    nk_alpc::SECURITY_IMPERSONATION
-                };
-                (pa.Flags, pa.MaxMessageLength, imp)
-            }
-            Err(st) => return st,
+    let (p_flags, max_len, qos_imp) = match port_attributes.read_opt() {
+        Ok(Some(pa)) => {
+            let imp = if pa.SecurityQos.Length >= 8 {
+                pa.SecurityQos.ImpersonationLevel
+            } else {
+                nk_alpc::SECURITY_IMPERSONATION
+            };
+            (pa.Flags, pa.MaxMessageLength, imp)
         }
+        Ok(None) => (0u32, 0usize, nk_alpc::SECURITY_IMPERSONATION),
+        Err(st) => return st,
     };
-    let timeout_val = if timeout.is_null() {
-        None
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { capture::read(timeout, mode) } {
-            Ok(v) => Some(v),
-            Err(st) => return st,
-        }
+    let timeout_val = match timeout.read_opt() {
+        Ok(v) => v,
+        Err(st) => return st,
     };
     let (conn_cb_id, conn_payload) = if connection_message.is_null() {
         (0usize, Vec::new())
     } else {
-        // SAFETY: per the contract.
-        match unsafe { capture_port_message(connection_message, mode) } {
+        match capture_port_message(connection_message.as_in()) {
             Ok((h, p)) => (h.ClientViewSizeOrCallbackId, p),
             Err(st) => return st,
         }
@@ -483,31 +429,19 @@ unsafe fn connect_port_common(
     let (view_tx, msg_ctx) = if out_message_attributes.is_null() {
         (None, 0usize)
     } else {
-        // SAFETY: `parse_context` is null; connecting requires `PORT_CONNECT`.
-        let (conn_obj, _) = match unsafe {
-            ob::open_by_name(
-                root,
-                name,
-                oa_attrs,
-                Some(&object::ALPC_PORT_TYPE),
-                PORT_CONNECT,
-                mode,
-                core::ptr::null_mut(),
-            )
-        } {
-            Ok(found) => found,
-            Err(st) => return st,
-        };
-        // SAFETY: `conn_obj` is a live `AlpcPort`.
-        let conn_id = unsafe { (*conn_obj.body().cast::<AlpcPort>()).id };
-        // SAFETY: per the contract.
+        let (conn_obj, _) =
+            match ob::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, mode) {
+                Ok(found) => found,
+                Err(st) => return st,
+            };
+        let conn_id = conn_obj.id;
         let CapturedSendAttrs {
             view,
             handle,
             extra_handles,
             msg_ctx,
             ..
-        } = match unsafe { capture_send_attrs(conn_id, out_message_attributes, mode) } {
+        } = match capture_send_attrs(conn_id, out_message_attributes.as_in()) {
             Ok(a) => a,
             Err(st) => return st,
         };
@@ -542,31 +476,22 @@ unsafe fn connect_port_common(
     };
 
     if is_async {
-        let h = match open_port_handle(
-            connected.client_obj.as_ptr(),
-            PORT_ALL_ACCESS,
-            oa_attrs,
-            mode,
-        ) {
+        let h = match open_port_handle(&connected.client_obj, PORT_ALL_ACCESS, oa_attrs, mode) {
             Ok(h) => h,
             Err(st) => {
                 rollback_port(connected.client_id, Some(connected.msg_id));
                 return st;
             }
         };
-        // SAFETY: per the contract.
-        let wr = unsafe { capture::write(port_handle, Handle::from_u64(h), mode) };
-        if let Err(st) = wr {
-            let _ = handle::close_for(h, capture::handle_mode(mode));
+        if let Err(st) = port_handle.write(h) {
+            let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
             return st;
         }
         if !connection_message.is_null() {
-            let msg_id_ptr = connection_message
-                .cast::<u8>()
-                .wrapping_add(core::mem::offset_of!(PORT_MESSAGE, MessageId))
-                .cast::<u32>();
-            // SAFETY: fault-protected write of kernel-assigned `MessageId`.
-            let _ = unsafe { capture::write(msg_id_ptr, connected.msg_id.0, mode) };
+            let _ = connection_message.write_at(
+                core::mem::offset_of!(PORT_MESSAGE, MessageId),
+                connected.msg_id.0,
+            );
         }
         if let Some(rw) = connected.async_wake {
             rw.fire();
@@ -596,34 +521,23 @@ unsafe fn connect_port_common(
                 extra_handles: Vec::new(),
                 sender: None,
             };
-            if !connection_message.is_null() {
-                // SAFETY: per the contract.
-                if let Err(st) = unsafe {
-                    write_port_message(connection_message, buffer_length, &reply_msg, mode)
-                } {
-                    return st;
-                }
-            }
-            // SAFETY: per the contract.
-            let attrs_res = unsafe {
-                write_recv_attrs(connected.client_id, in_message_attributes, &reply_msg, mode)
-            };
-            if let Err(st) = attrs_res {
+            if !connection_message.is_null()
+                && let Err(st) =
+                    write_port_message(connection_message.as_out(), buffer_length, &reply_msg)
+            {
                 return st;
             }
-            let h = match open_port_handle(
-                connected.client_obj.as_ptr(),
-                PORT_ALL_ACCESS,
-                oa_attrs,
-                mode,
-            ) {
+            if let Err(st) =
+                write_recv_attrs(connected.client_id, in_message_attributes, &reply_msg)
+            {
+                return st;
+            }
+            let h = match open_port_handle(&connected.client_obj, PORT_ALL_ACCESS, oa_attrs, mode) {
                 Ok(h) => h,
                 Err(st) => return st,
             };
-            // SAFETY: per the contract.
-            let wr = unsafe { capture::write(port_handle, Handle::from_u64(h), mode) };
-            if let Err(st) = wr {
-                let _ = handle::close_for(h, capture::handle_mode(mode));
+            if let Err(st) = port_handle.write(h) {
+                let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
                 return st;
             }
             STATUS_SUCCESS
@@ -649,9 +563,7 @@ unsafe fn connect_port_common(
                     extra_handles: Vec::new(),
                     sender: None,
                 };
-                // SAFETY: best-effort copy of refusal payload.
-                let _ =
-                    unsafe { write_port_message(connection_message, buffer_length, &msg, mode) };
+                let _ = write_port_message(connection_message.as_out(), buffer_length, &msg);
             }
             STATUS_PORT_CONNECTION_REFUSED
         }
@@ -661,128 +573,95 @@ unsafe fn connect_port_common(
 }
 
 /// `NtAlpcConnectPort` (11 args, 7 stack).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtAlpcConnectPort(
-    port_handle: *mut Handle,
-    port_name: *const UNICODE_STRING,
-    object_attributes: *const OBJECT_ATTRIBUTES,
-    port_attributes: *const ALPC_PORT_ATTRIBUTES,
+pub(crate) fn alpc_connect_port(
+    port_handle: CallerOut<Handle>,
+    port_name: CallerIn<UNICODE_STRING>,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
+    port_attributes: CallerIn<ALPC_PORT_ATTRIBUTES>,
     flags: u32,
-    _required_server_sid: *const c_void,
-    connection_message: *mut PORT_MESSAGE,
-    buffer_length: *mut usize,
-    out_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
-    in_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
-    timeout: *const i64,
+    _required_server_sid: CallerInBuf,
+    connection_message: CallerInOut<PORT_MESSAGE>,
+    buffer_length: CallerInOut<usize>,
+    out_message_attributes: CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
+    in_message_attributes: CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
+    timeout: CallerIn<i64>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    // SAFETY: per the contract.
-    let name = match unsafe { capture::capture_unicode_string(port_name, mode) } {
+    let name = match port_name.capture_unicode_string() {
         Ok(n) => n,
         Err(st) => return st,
     };
-    let (root, oa_attrs) = if object_attributes.is_null() {
-        (core::ptr::null_mut(), 0)
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(Some(o)) => (o.root, o.attributes),
-            Ok(None) => (core::ptr::null_mut(), 0),
-            Err(st) => return st,
-        }
+    let (root, oa_attrs) = match object_attributes.capture_oa() {
+        Ok(Some(o)) => (o.root, o.attributes),
+        Ok(None) => (core::ptr::null_mut(), 0),
+        Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    unsafe {
-        connect_port_common(
-            port_handle,
-            root,
-            &name,
-            oa_attrs,
-            port_attributes,
-            flags,
-            connection_message,
-            buffer_length,
-            out_message_attributes,
-            in_message_attributes,
-            timeout,
-            mode,
-        )
-    }
+    connect_port_common(
+        port_handle,
+        root,
+        &name,
+        oa_attrs,
+        port_attributes,
+        flags,
+        connection_message,
+        buffer_length,
+        out_message_attributes,
+        in_message_attributes,
+        timeout,
+    )
 }
 
 /// `NtAlpcConnectPortEx` (11 args, 7 stack).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtAlpcConnectPortEx(
-    port_handle: *mut Handle,
-    connection_port_oa: *const OBJECT_ATTRIBUTES,
-    client_port_oa: *const OBJECT_ATTRIBUTES,
-    port_attributes: *const ALPC_PORT_ATTRIBUTES,
+pub(crate) fn alpc_connect_port_ex(
+    port_handle: CallerOut<Handle>,
+    connection_port_oa: CallerIn<OBJECT_ATTRIBUTES>,
+    client_port_oa: CallerIn<OBJECT_ATTRIBUTES>,
+    port_attributes: CallerIn<ALPC_PORT_ATTRIBUTES>,
     flags: u32,
-    _server_security_requirements: *const c_void,
-    connection_message: *mut PORT_MESSAGE,
-    buffer_length: *mut usize,
-    out_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
-    in_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
-    timeout: *const i64,
+    _server_security_requirements: CallerInBuf,
+    connection_message: CallerInOut<PORT_MESSAGE>,
+    buffer_length: CallerInOut<usize>,
+    out_message_attributes: CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
+    in_message_attributes: CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
+    timeout: CallerIn<i64>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    // SAFETY: per the contract.
-    let Some(conn_oa) =
-        (match unsafe { capture::capture_object_attributes(connection_port_oa, mode) } {
-            Ok(o) => o,
-            Err(st) => return st,
-        })
-    else {
+    let Some(conn_oa) = (match connection_port_oa.capture_oa() {
+        Ok(o) => o,
+        Err(st) => return st,
+    }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let client_attrs = if client_port_oa.is_null() {
-        conn_oa.attributes
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { capture::capture_object_attributes(client_port_oa, mode) } {
-            Ok(Some(o)) => o.attributes,
-            Ok(None) => conn_oa.attributes,
-            Err(st) => return st,
-        }
+    let client_attrs = match client_port_oa.capture_oa() {
+        Ok(Some(o)) => o.attributes,
+        Ok(None) => conn_oa.attributes,
+        Err(st) => return st,
     };
     let name = conn_oa.name.unwrap_or_default();
-    // SAFETY: per the contract.
-    unsafe {
-        connect_port_common(
-            port_handle,
-            conn_oa.root,
-            &name,
-            client_attrs,
-            port_attributes,
-            flags,
-            connection_message,
-            buffer_length,
-            out_message_attributes,
-            in_message_attributes,
-            timeout,
-            mode,
-        )
-    }
+    connect_port_common(
+        port_handle,
+        conn_oa.root,
+        &name,
+        client_attrs,
+        port_attributes,
+        flags,
+        connection_message,
+        buffer_length,
+        out_message_attributes,
+        in_message_attributes,
+        timeout,
+    )
 }
 
 /// Finish server-side port object creation and handle installation after
 /// `accept_connect` / `accept_connect_any`, firing `ready_wake` on every exit.
-///
-/// # Safety
-/// `port_handle` satisfies `mode`.
-pub(super) unsafe fn finish_accept_server_port(
+pub(super) fn finish_accept_server_port(
     srv_id_opt: Option<PortId>,
-    port_handle: *mut Handle,
+    port_handle: CallerOut<Handle>,
     oa_attrs: u32,
     ready_wake: ReadyWake,
-    mode: i8,
 ) -> NTSTATUS {
+    let mode = port_handle.mode();
     if let Some(srv_id) = srv_id_opt {
         let srv_obj = match alloc_port_object(srv_id, None) {
             Ok(o) => o,
@@ -793,17 +672,15 @@ pub(super) unsafe fn finish_accept_server_port(
             }
         };
         bind_port_body(srv_id, &srv_obj);
-        let h = match open_port_handle(srv_obj.as_ptr(), PORT_ALL_ACCESS, oa_attrs, mode) {
+        let h = match open_port_handle(&srv_obj, PORT_ALL_ACCESS, oa_attrs, mode) {
             Ok(h) => h,
             Err(st) => {
                 ready_wake.fire();
                 return st;
             }
         };
-        // SAFETY: per the contract.
-        let wr = unsafe { capture::write(port_handle, Handle::from_u64(h), mode) };
-        if let Err(st) = wr {
-            let _ = handle::close_for(h, capture::handle_mode(mode));
+        if let Err(st) = port_handle.write(h) {
+            let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
             ready_wake.fire();
             return st;
         }
@@ -813,22 +690,19 @@ pub(super) unsafe fn finish_accept_server_port(
 }
 
 /// `NtAlpcAcceptConnectPort` (9 args, 5 stack).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtAlpcAcceptConnectPort(
-    port_handle: *mut Handle,
+pub(crate) fn alpc_accept_connect_port(
+    port_handle: CallerOut<Handle>,
     connection_port_handle: Handle,
     _flags: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
-    port_attributes: *const ALPC_PORT_ATTRIBUTES,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
+    port_attributes: CallerIn<ALPC_PORT_ATTRIBUTES>,
     port_context: *mut c_void,
-    connection_request: *const PORT_MESSAGE,
-    connection_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
+    connection_request: CallerIn<PORT_MESSAGE>,
+    connection_message_attributes: CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
     accept_connection: u8,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = port_handle.mode();
     let (_conn_obj, conn_id) = match ref_port(connection_port_handle, mode) {
         Ok(r) => r,
         Err(st) => return st,
@@ -836,37 +710,26 @@ pub unsafe extern "C" fn NtAlpcAcceptConnectPort(
     if connection_request.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let (hdr, reply_payload) = match unsafe { capture_port_message(connection_request, mode) } {
+    let (hdr, reply_payload) = match capture_port_message(connection_request) {
         Ok(r) => r,
         Err(st) => return st,
     };
-    let (p_flags, max_len) = if port_attributes.is_null() {
-        (0u32, 0usize)
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { capture::read(port_attributes, mode) } {
-            Ok(pa) => (pa.Flags, pa.MaxMessageLength),
-            Err(st) => return st,
-        }
+    let (p_flags, max_len) = match port_attributes.read_opt() {
+        Ok(Some(pa)) => (pa.Flags, pa.MaxMessageLength),
+        Ok(None) => (0u32, 0usize),
+        Err(st) => return st,
     };
-    let oa_attrs = if object_attributes.is_null() {
-        0
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(Some(o)) => o.attributes,
-            Ok(None) => 0,
-            Err(st) => return st,
-        }
+    let oa_attrs = match object_attributes.capture_oa() {
+        Ok(Some(o)) => o.attributes,
+        Ok(None) => 0,
+        Err(st) => return st,
     };
-    // SAFETY: per the contract.
     let CapturedSendAttrs {
         view: reply_view,
         handle: reply_handle,
         extra_handles: reply_extra_handles,
         ..
-    } = match unsafe { capture_send_attrs(conn_id, connection_message_attributes, mode) } {
+    } = match capture_send_attrs(conn_id, connection_message_attributes.as_in()) {
         Ok(a) => a,
         Err(st) => return st,
     };
@@ -902,8 +765,7 @@ pub unsafe extern "C" fn NtAlpcAcceptConnectPort(
         }
     };
 
-    // SAFETY: per the contract.
-    unsafe { finish_accept_server_port(srv_id_opt, port_handle, oa_attrs, ready_wake, mode) }
+    finish_accept_server_port(srv_id_opt, port_handle, oa_attrs, ready_wake)
 }
 
 /// `NtAlpcDisconnectPort`: disconnect an ALPC port and notify peers/waiters.
@@ -928,16 +790,13 @@ pub extern "C" fn NtAlpcDisconnectPort(port_handle: Handle, _flags: u32) -> NTST
 
 /// `NtAlpcSetInformation`: configure an ALPC port (notably
 /// `AlpcAssociateCompletionPortInformation` for `ntdll!TpAllocAlpcCompletion`).
-///
-/// # Safety
-/// `port_information` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtAlpcSetInformation(
+pub(crate) fn alpc_set_information(
     port_handle: Handle,
     port_information_class: u32,
-    port_information: *const c_void,
+    port_information: CallerInBuf,
     length: u32,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = port_information.mode();
     let (_port_obj, port_id) = match ref_port(port_handle, mode) {
         Ok(r) => r,
         Err(st) => return st,
@@ -949,13 +808,7 @@ pub unsafe extern "C" fn NtAlpcSetInformation(
             {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            let info = match unsafe {
-                capture::read(
-                    port_information.cast::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>(),
-                    mode,
-                )
-            } {
+            let info = match port_information.read::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>() {
                 Ok(i) => i,
                 Err(st) => return st,
             };
@@ -1021,11 +874,9 @@ pub unsafe extern "C" fn NtAlpcSetInformation(
             {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: kernel-mode caller per check above.
-            let info = unsafe {
-                port_information
-                    .cast::<ALPC_REGISTER_CALLBACK>()
-                    .read_unaligned()
+            let info = match port_information.read::<ALPC_REGISTER_CALLBACK>() {
+                Ok(i) => i,
+                Err(st) => return st,
             };
             let (new_cb_pair, mut new_cb_ref) = if info.CallbackObject.is_null() {
                 (None, None)
@@ -1095,17 +946,14 @@ pub unsafe extern "C" fn NtAlpcSetInformation(
 }
 
 /// `NtAlpcQueryInformation` (5 args, 1 stack).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtAlpcQueryInformation(
+pub(crate) fn alpc_query_information(
     port_handle: Handle,
     port_information_class: u32,
-    port_information: *mut c_void,
+    port_information: CallerOutBuf,
     length: u32,
-    return_length: *mut u32,
+    return_length: CallerOut<u32>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = port_information.mode();
     let (port_obj, port_id) = match ref_port(port_handle, mode) {
         Ok(r) => r,
         Err(st) => return st,
@@ -1117,10 +965,7 @@ pub unsafe extern "C" fn NtAlpcQueryInformation(
     match port_information_class {
         ALPC_BASIC_INFORMATION_CLASS => {
             let needed = size_of::<ALPC_BASIC_INFORMATION>() as u32;
-            if !return_length.is_null() {
-                // SAFETY: per the contract.
-                let _ = unsafe { capture::write(return_length, needed, mode) };
-            }
+            let _ = return_length.write_opt(needed);
             if length < needed || port_information.is_null() {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
@@ -1129,29 +974,18 @@ pub unsafe extern "C" fn NtAlpcQueryInformation(
                 SequenceNo: seq,
                 PortContext: core::ptr::with_exposed_provenance_mut(ctx),
             };
-            // SAFETY: per the contract.
-            match unsafe {
-                capture::write(
-                    port_information.cast::<ALPC_BASIC_INFORMATION>(),
-                    info,
-                    mode,
-                )
-            } {
+            match port_information.write(info) {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
         }
         ALPC_MAX_ALLOWED_MESSAGE_LENGTH_INFORMATION => {
             let needed = size_of::<usize>() as u32;
-            if !return_length.is_null() {
-                // SAFETY: per the contract.
-                let _ = unsafe { capture::write(return_length, needed, mode) };
-            }
+            let _ = return_length.write_opt(needed);
             if length < needed || port_information.is_null() {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            match unsafe { capture::write(port_information.cast::<usize>(), max_len, mode) } {
+            match port_information.write(max_len) {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
@@ -1160,19 +994,12 @@ pub unsafe extern "C" fn NtAlpcQueryInformation(
             if length < 16 || port_information.is_null() {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: `port_obj` is a live `AlpcPort`.
-            let owner_pid = unsafe { (*port_obj.as_ptr()).owner_pid };
+            let owner_pid = port_obj.owner_pid;
             let mut buf = [0u8; 24];
             buf[8..16].copy_from_slice(&(owner_pid as u64).to_le_bytes());
             let copy_len = (length as usize).min(buf.len());
-            if !return_length.is_null() {
-                // SAFETY: per the contract.
-                let _ = unsafe { capture::write(return_length, copy_len as u32, mode) };
-            }
-            // SAFETY: per the contract.
-            match unsafe {
-                capture::copy_to_caller(port_information.cast(), &buf[..copy_len], mode)
-            } {
+            let _ = return_length.write_opt(copy_len as u32);
+            match port_information.copy_from_slice(&buf[..copy_len]) {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
