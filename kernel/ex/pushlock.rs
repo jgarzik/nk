@@ -365,8 +365,10 @@ unsafe impl Sync for RankedGuardedMutex {}
 
 /// RAII hold on a [`RankedGuardedMutex`].
 ///
-/// `_mutex` is listed first so `Drop` releases the fast mutex before
-/// `RankedGuardedMutexGuard::drop` leaves the passive rank and lowers IRQL.
+/// `_mutex` is wrapped in `ManuallyDrop` and dropped explicitly at the top of
+/// `Drop::drop` so the fast mutex is released before `leave_passive_rank` and
+/// `irql::lower` (the release order is controlled by `Drop::drop`, not field
+/// declaration order).
 pub struct RankedGuardedMutexGuard<'a> {
     lock: &'a RankedGuardedMutex,
     old_irql: u8,

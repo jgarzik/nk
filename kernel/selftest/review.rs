@@ -4312,6 +4312,11 @@ fn ps_audit() -> Result<(), &'static str> {
     if bad_pnp != STATUS_INVALID_PARAMETER {
         return Err("NtPlugPlayControl accepted out-of-range class (SEC-10)");
     }
+    // SAFETY: null buffer with 0 length; valid class must report STATUS_NOT_IMPLEMENTED.
+    let unimpl_pnp = unsafe { crate::svc::nt::NtPlugPlayControl(0, core::ptr::null_mut(), 0) };
+    if unimpl_pnp != STATUS_NOT_IMPLEMENTED {
+        return Err("NtPlugPlayControl returned fake success for unimplemented class");
+    }
 
     // 4. SEC-10: `SystemBootGraphicsInformation` and `SystemConsoleInformation`
     //    require privilege in `UserMode`.

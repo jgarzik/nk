@@ -1993,7 +1993,7 @@ register_services! {
     );
     typed Partial, NtPlugPlayControl => crate::pnp::plug_play_control, ZwPlugPlayControl(
         pnp_control_class: u32,
-        pnp_control_data: *mut c_void => CallerInBuf[pnp_control_data_length as usize],
+        pnp_control_data: *mut c_void => CallerInOutBuf[pnp_control_data_length as usize],
         pnp_control_data_length: u32,
     );
     safe Implemented, NtVdmControl => crate::ex::misc::NtVdmControl, ZwVdmControl(

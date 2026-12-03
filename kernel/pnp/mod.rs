@@ -42,10 +42,12 @@ pub fn init() -> Result<(), &'static str> {
 /// `NtPlugPlayControl`: user-mode Plug and Play control interface (`ARCH-C4`, `SEC-10`).
 ///
 /// Validates `pnp_control_class` against the Windows 10 `PLUGPLAY_CONTROL_CLASS`
-/// range (`0..=0x1C`) and probes user-mode input/output buffers before returning.
+/// range (`0..=0x1C`), probes user-mode in/out buffers, and returns
+/// `STATUS_NOT_IMPLEMENTED` because PnP control classes are not yet implemented
+/// (never faking `STATUS_SUCCESS`).
 pub fn plug_play_control(
     pnp_control_class: u32,
-    pnp_control_data: crate::svc::capture::CallerInBuf,
+    pnp_control_data: crate::svc::capture::CallerInOutBuf,
     pnp_control_data_length: u32,
 ) -> nk_ntabi::status::NTSTATUS {
     const MAX_PLUGPLAY_CONTROL_CLASS: u32 = 0x1C;
@@ -69,5 +71,5 @@ pub fn plug_play_control(
             return st;
         }
     }
-    nk_ntabi::status::STATUS_SUCCESS
+    nk_ntabi::status::STATUS_NOT_IMPLEMENTED
 }
