@@ -414,7 +414,8 @@ impl Ramdisk {
         let Some(wim_end) = self.wim_offset.checked_add(self.wim_size) else {
             return false;
         };
-        self.phys.checked_add(self.size).is_some()
+        (self.phys & 0xFFF) == 0
+            && self.phys.checked_add(self.size).is_some()
             && self.part_size != 0
             && part_end <= self.size
             && self.wim_size != 0
@@ -1370,5 +1371,24 @@ mod tests {
         assert!(Framebuffer::validate(0x1000, 4096, 1, 1, 1, 3).is_none());
         assert!(Framebuffer::validate(0x1000, 1280 * 800 * 4 - 4, 1280, 800, 1280, 4).is_none());
         assert!(Framebuffer::validate(u64::MAX - 0x100, 0x1000, 1, 1, 1, 2).is_none());
+    }
+
+    #[test]
+    fn ramdisk_validation_requires_page_alignment() {
+        let valid = Ramdisk {
+            phys: 0x1000_0000,
+            size: 0x40_0000,
+            part_offset: 0x2000,
+            part_size: 0x10_0000,
+            wim_offset: 0x30_6000,
+            wim_size: 0xF_A000,
+        };
+        assert!(valid.is_valid());
+        let unaligned = Ramdisk {
+            phys: 0x1000_0004,
+            ..valid
+        };
+        assert!(!unaligned.is_valid());
+        assert!(Ramdisk::NONE.is_valid());
     }
 }

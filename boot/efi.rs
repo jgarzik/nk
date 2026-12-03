@@ -658,7 +658,7 @@ impl File {
         while !buf.is_empty() {
             let want = buf.len().min(CHUNK);
             let got = self.read(&mut buf[..want])?;
-            if got == 0 {
+            if got == 0 || got > want {
                 return None;
             }
             buf = &mut buf[got..];

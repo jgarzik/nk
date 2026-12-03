@@ -134,7 +134,12 @@ impl<'a> Wim<'a> {
             return Err(WimError::UnsupportedCompression);
         };
 
-        if compression != Compression::None && (chunk_size == 0 || chunk_size > 65536) {
+        let max_chunk = match compression {
+            Compression::None => usize::MAX,
+            Compression::Lzx => 32768,
+            Compression::Xpress => 65536,
+        };
+        if compression != Compression::None && (chunk_size == 0 || chunk_size > max_chunk) {
             return Err(WimError::UnsupportedCompression);
         }
         let chunk_size = if chunk_size == 0 { 32768 } else { chunk_size };
@@ -200,7 +205,7 @@ impl<'a> Wim<'a> {
         if root_entry.subdir_offset == 0 {
             return Err(WimError::NotFound);
         }
-        dir_off = root_entry.subdir_offset as usize;
+        dir_off = usize::try_from(root_entry.subdir_offset).map_err(|_| WimError::Corrupt)?;
 
         let parts: Vec<&str> = path.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
         if parts.is_empty() {
@@ -224,7 +229,7 @@ impl<'a> Wim<'a> {
             if entry.subdir_offset == 0 {
                 return Err(WimError::NotFound);
             }
-            dir_off = entry.subdir_offset as usize;
+            dir_off = usize::try_from(entry.subdir_offset).map_err(|_| WimError::Corrupt)?;
         }
         Err(WimError::NotFound)
     }
@@ -278,10 +283,12 @@ struct DirEntry<'a> {
 const DIRENTRY_FIXED: usize = 102;
 
 fn parse_direntry(meta: &[u8], off: usize) -> Result<DirEntry<'_>, WimError> {
-    if off + 8 > meta.len() {
+    let hdr_end = off.checked_add(8).ok_or(WimError::Corrupt)?;
+    if hdr_end > meta.len() {
         return Err(WimError::Corrupt);
     }
-    let len = u64::from_le_bytes(meta[off..off + 8].try_into().unwrap()) as usize;
+    let len = usize::try_from(u64::from_le_bytes(meta[off..hdr_end].try_into().unwrap()))
+        .map_err(|_| WimError::Corrupt)?;
     if len == 0 {
         return Ok(DirEntry {
             length: 0,
@@ -291,10 +298,11 @@ fn parse_direntry(meta: &[u8], off: usize) -> Result<DirEntry<'_>, WimError> {
             name_utf16le: &[],
         });
     }
-    if len < DIRENTRY_FIXED || off + len > meta.len() {
+    let rec_end = off.checked_add(len).ok_or(WimError::Corrupt)?;
+    if len < DIRENTRY_FIXED || rec_end > meta.len() {
         return Err(WimError::Corrupt);
     }
-    let rec = &meta[off..off + len];
+    let rec = &meta[off..rec_end];
     let attributes = u32::from_le_bytes(rec[0x08..0x0C].try_into().unwrap());
     let subdir_offset = u64::from_le_bytes(rec[0x10..0x18].try_into().unwrap());
     let mut hash = [0u8; 20];
@@ -695,5 +703,29 @@ mod tests {
         let plan = sdi::plan_sdi_wim(&sdi_bytes, data.len() as u64).unwrap();
         assert_eq!(plan.part_offset, 0x2000);
         assert_eq!(plan.wim_offset, 0x306000);
+    }
+
+    #[test]
+    fn corrupt_direntry_and_lzx_edge_cases_do_not_panic() {
+        // Overflowing `off` and `len` in `parse_direntry` must return Corrupt, not panic.
+        let mut meta = [0u8; 32];
+        meta[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(parse_direntry(&meta, 0).err(), Some(WimError::Corrupt));
+        assert_eq!(
+            parse_direntry(&meta, usize::MAX - 2).err(),
+            Some(WimError::Corrupt)
+        );
+        // LZX zero-length block (block_type=3, default_size=0, block_len=0) -> Corrupt.
+        let mut out = [0u8; 4];
+        // Bits: 011 (type 3) + 0 (non-default) + 16 zero bits (block_len=0)
+        assert_eq!(
+            lzx::decompress_chunk(&[0x00, 0x60, 0x00, 0x00], &mut out),
+            Err(lzx::LzxError::Corrupt)
+        );
+        // LZX truncated uncompressed block (type 3, default_size=1, no R0/R1/R2) -> Truncated.
+        assert_eq!(
+            lzx::decompress_chunk(&[0x00, 0x70], &mut out),
+            Err(lzx::LzxError::Truncated)
+        );
     }
 }

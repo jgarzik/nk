@@ -51,6 +51,8 @@ struct BitReader<'a> {
     pos: usize,
     buf: u32,
     bits: u32,
+    /// Synthetic zero bytes appended to `buf` past `data.len()`.
+    eof_pad: u32,
 }
 
 impl<'a> BitReader<'a> {
@@ -60,6 +62,7 @@ impl<'a> BitReader<'a> {
             pos: 0,
             buf: 0,
             bits: 0,
+            eof_pad: 0,
         }
     }
 
@@ -73,8 +76,10 @@ impl<'a> BitReader<'a> {
             } else if self.pos < self.data.len() {
                 let w = u32::from(self.data[self.pos]);
                 self.pos += 1;
+                self.eof_pad += 1;
                 w
             } else {
+                self.eof_pad += 2;
                 0
             };
             self.buf |= word << (16 - self.bits);
@@ -114,12 +119,10 @@ impl<'a> BitReader<'a> {
     }
 
     /// Align to the next 16-bit boundary for an uncompressed block, rewinding
-    /// any prefetched whole 16-bit word back into the byte cursor.
+    /// any prefetched whole 16-bit words back into the byte cursor.
     fn align_for_uncompressed(&mut self) -> Result<(), LzxError> {
-        // Per LZX spec, if already on a 16-bit boundary (0 bits consumed in
-        // current word), skip one full 16-bit padding word (Wait: specifically,
-        // if bits remaining in current word == 0 -> ensure 16 bits, else discard
-        // remainder of current 16-bit word).
+        // Per MS-PATCH/LZX, discard the remainder of the current 16-bit word
+        // (or a full 16-bit padding word if already on a 16-bit boundary).
         if self.bits == 0 {
             self.ensure(16);
         }
@@ -127,25 +130,22 @@ impl<'a> BitReader<'a> {
         if drop_bits != 0 {
             self.consume(drop_bits);
         } else {
-            // Exactly on a 16-bit boundary: LZX always emits a 16-bit alignment
-            // word when 0 bits of the current word were used? Wait: in LZX
-            // uncompressed blocks, after reading block_type (3 bits) and
-            // block_size (1 or 17 bits), at least 4 bits were read so we only
-            // align to the next 16-bit boundary; if bits is a multiple of 16,
-            // 0 padding bits are needed only when the bit count mod 16 == 0
-            // *and* we consumed 16 bits — except LZX spec says align to 16 bits
-            // by skipping 16 bits if bit_offset == 0. Rewind any whole prefetched
-            // 16-bit words!
             self.consume(16);
         }
-        // Rewind remaining whole 16-bit words in `buf` back to `self.pos`.
-        let rewind_bytes = ((self.bits / 16) * 2) as usize;
+        // Rewind only real (non-EOF-padded) bytes remaining in `buf` back to `self.pos`.
+        let rem_bytes = ((self.bits / 16) * 2) as usize;
+        let pad_bytes = self.eof_pad as usize;
+        if pad_bytes > rem_bytes {
+            return Err(LzxError::Truncated);
+        }
+        let rewind_bytes = rem_bytes - pad_bytes;
         if rewind_bytes > self.pos {
             return Err(LzxError::Corrupt);
         }
         self.pos -= rewind_bytes;
         self.buf = 0;
         self.bits = 0;
+        self.eof_pad = 0;
         Ok(())
     }
 
@@ -426,6 +426,9 @@ pub fn decompress_chunk(src: &[u8], out: &mut [u8]) -> Result<(), LzxError> {
         } else {
             br.read_bits(16)? as usize
         };
+        if block_len == 0 {
+            return Err(LzxError::Corrupt);
+        }
         let block_end = out_pos
             .checked_add(block_len)
             .ok_or(LzxError::Corrupt)?

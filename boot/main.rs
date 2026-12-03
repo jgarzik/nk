@@ -274,7 +274,7 @@ fn load_wim_modules(
     // SAFETY: `ramdisk_phys` is a freshly allocated unique buffer of `total_usize` bytes.
     let ramdisk_buf = unsafe { efi::page_slice(ramdisk_phys, total_usize) };
     let wim_off = plan.wim_offset as usize;
-    ramdisk_buf[..sdi_tmp.len()].copy_from_slice(&sdi_tmp);
+    ramdisk_buf[..wim_off].copy_from_slice(&sdi_tmp[..wim_off]);
     drop(sdi_tmp);
     nk_wim::sdi::patch_wim_size(&mut ramdisk_buf[..wim_off], plan.wim_size)
         .map_err(|_| "cannot patch SDI WIM TOC size")?;

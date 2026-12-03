@@ -829,7 +829,6 @@ unsafe fn handle_realtime_connect(
             return st;
         }
     };
-    drop(obj_ref);
 
     let sys_time = crate::ke::time::system_time();
     // SAFETY: null frequency pointer is permitted by `KeQueryPerformanceCounter`.
@@ -839,11 +838,13 @@ unsafe fn handle_realtime_connect(
     write_u64_le(&mut ctx, 0x58, perf);
     // Copy the connection context out to the caller BEFORE publishing the
     // consumer so no event can be delivered into its buffers before
-    // `NtTraceControl` populates `RealTimeConnectHandle`.
+    // `NtTraceControl` populates `RealTimeConnectHandle`. Keep `obj_ref` alive
+    // until after insertion so a concurrent `NtClose(connect_handle)` cannot
+    // run `delete_etw_consumer` before `consumer_id` is in `g.consumers`.
     // SAFETY: fault-protected copy of `0x60` bytes to caller output buffer.
     if let Err(st) = unsafe { capture::copy_to_caller(out_buf.cast(), &ctx, mode) } {
         let _ = handle::close_for(connect_handle, hmode);
-        drop((disconnect_event, data_available_event));
+        drop((obj_ref, disconnect_event, data_available_event));
         return st;
     }
 
@@ -897,9 +898,10 @@ unsafe fn handle_realtime_connect(
     };
     if let Err((st, p, d, a)) = insert_res {
         let _ = handle::close_for(connect_handle, hmode);
-        drop((p, d, a));
+        drop((obj_ref, p, d, a));
         return st;
     }
+    drop(obj_ref);
     if !return_length.is_null() {
         // SAFETY: per the contract.
         let _ = unsafe { capture::write(return_length, REALTIME_CONNECT_SIZE as u32, mode) };

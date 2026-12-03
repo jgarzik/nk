@@ -325,19 +325,28 @@ def _udf_extract_files(iso_path: Path, mapping: dict[str, Path]) -> bool:
             cur_icb = root_icb
             parts = [p.lower() for p in rel_path.strip("/").split("/") if p]
             for part in parts:
-                cur_dir = read_dir(cur_icb)
+                try:
+                    cur_dir = read_dir(cur_icb)
+                except (ValueError, struct.error):
+                    return False
                 if part not in cur_dir:
                     return False
                 cur_icb = cur_dir[part]
-            info_len, alloc_type, data_or_ext = read_fe_bytes(cur_icb)
+            try:
+                info_len, alloc_type, data_or_ext = read_fe_bytes(cur_icb)
+            except (ValueError, struct.error):
+                return False
             dest.parent.mkdir(parents=True, exist_ok=True)
             tmp = dest.with_name(f"{dest.name}.tmp.{os.getpid()}")
             try:
-                with open(tmp, "wb") as out:
-                    if alloc_type == 3:
+                if alloc_type == 3:
+                    if len(data_or_ext) < info_len:
+                        return False
+                    with open(tmp, "wb") as out:
                         out.write(data_or_ext[:info_len])
-                    else:
-                        rem = info_len
+                else:
+                    rem = info_len
+                    with open(tmp, "wb") as out:
                         for eloc, elen in data_or_ext:
                             f.seek((part_start + eloc) * block_size)
                             take = min(rem, elen)
@@ -348,6 +357,9 @@ def _udf_extract_files(iso_path: Path, mapping: dict[str, Path]) -> bool:
                                 out.write(chunk)
                                 take -= len(chunk)
                                 rem -= len(chunk)
+                    if rem != 0:
+                        tmp.unlink(missing_ok=True)
+                        return False
                 os.replace(tmp, dest)
             except BaseException:
                 tmp.unlink(missing_ok=True)
@@ -404,9 +416,11 @@ def find_boot_wim_and_sdi(
     if wim is not None and sdi is not None:
         return (wim, sdi)
     if allow_extract:
-        return extract_boot_wim_and_sdi_from_iso(
+        extracted = extract_boot_wim_and_sdi_from_iso(
             WINPE_CACHE / "boot.wim", WINPE_CACHE / "boot.sdi"
         )
+        if extracted is not None:
+            return (wim or extracted[0], sdi or extracted[1])
     return None
 
 

@@ -59,6 +59,15 @@ class TestWinpeHelpers(unittest.TestCase):
                 self.assertEqual(winpe.find_boot_wim_and_sdi(allow_extract=False), (w, s))
                 self.assertEqual(winpe.find_boot_wim_and_sdi(w, s, allow_extract=False), (w, s))
 
+    def test_udf_extract_rejects_corrupt_or_truncated_iso(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            bad_iso = d / "bad.iso"
+            bad_iso.write_bytes(b"\x00" * 4096)
+            out = d / "out.wim"
+            self.assertFalse(winpe._udf_extract_files(bad_iso, {"sources/boot.wim": out}))
+            self.assertFalse(out.exists())
+
     def test_format_gpt_fat32_and_patch_startnet(self):
         with tempfile.TemporaryDirectory() as td:
             img = Path(td) / "small.img"
