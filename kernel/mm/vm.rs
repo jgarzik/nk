@@ -180,7 +180,7 @@ fn is_page_committed_at(vad: Vad, va: u64, raw: u64) -> bool {
             section, offset, ..
         } = vad.kind
         {
-            let sec_ptr = core::ptr::with_exposed_provenance::<u8>(section);
+            let sec_ptr = core::ptr::with_exposed_provenance::<super::section::Section>(section);
             let sec_page = (offset + (va - vad.start)) / PAGE_SIZE as u64;
             // SAFETY: `vad` holds a counted reference on `sec_ptr` under `space.lock()`.
             return unsafe { super::view::section_is_page_committed(sec_ptr, sec_page) };
@@ -219,7 +219,8 @@ fn pte_state_and_protect(vad: Vad, page: u64, raw: u64) -> (u32, u32) {
                 section, offset, ..
             } = vad.kind
             {
-                let sec_ptr = core::ptr::with_exposed_provenance::<u8>(section);
+                let sec_ptr =
+                    core::ptr::with_exposed_provenance::<super::section::Section>(section);
                 let sec_page = (offset + (page - vad.start)) / PAGE_SIZE as u64;
                 // SAFETY: `vad` holds a counted reference on `sec_ptr` under `space.lock()`.
                 if unsafe { super::view::section_is_page_committed(sec_ptr, sec_page) } {
@@ -598,7 +599,7 @@ fn allocate_vm(
             ..
         } = vad.kind
         {
-            let sec_ptr = core::ptr::with_exposed_provenance::<u8>(section);
+            let sec_ptr = core::ptr::with_exposed_provenance::<super::section::Section>(section);
             // SAFETY: `vad` holds a counted section reference while `space.lock()` is held.
             if is_image || !unsafe { super::view::is_reserve_section(sec_ptr) } {
                 return Err(STATUS_CONFLICTING_ADDRESSES);
@@ -606,13 +607,13 @@ fn allocate_vm(
             let vad_start = vad.start;
             let vad_end = vad.end;
             // SAFETY: `vad` holds a live section reference while `space.lock()` is held.
-            let sec_ref = unsafe { crate::ob::object::ObRef::new(sec_ptr.cast_mut()) };
+            let sec_ref = unsafe { crate::ob::object::ObRef::new_typed(sec_ptr.cast_mut()) };
             drop(inner);
             let mut commit_va = start;
             while commit_va < end {
                 let sec_page = (offset + (commit_va - vad_start)) / PAGE_SIZE as u64;
                 // SAFETY: `sec_ref` keeps the section alive outside `space.lock()`.
-                match unsafe { super::view::section_commit_page(sec_ref.body(), sec_page) } {
+                match unsafe { super::view::section_commit_page(sec_ref.as_ptr(), sec_page) } {
                     Ok(()) | Err(STATUS_NOT_SUPPORTED) => {}
                     Err(st) => {
                         drop(sec_ref);
@@ -3164,12 +3165,13 @@ fn resolve_in_space(
             else {
                 return UserFault::AccessViolation;
             };
-            let section_body = core::ptr::with_exposed_provenance_mut::<u8>(sec_addr);
+            let section_body =
+                core::ptr::with_exposed_provenance_mut::<super::section::Section>(sec_addr);
             // Take a section reference WHILE still holding `space.lock()` so a
             // concurrent `NtUnmapViewOfSection` cannot free `section_body` in
             // the gap before `fault_mapped_page` runs.
             // SAFETY: `vad` in `inner.vads` owns a live reference to `section_body`.
-            let section_ref = unsafe { crate::ob::object::ObRef::new(section_body) };
+            let section_ref = unsafe { crate::ob::object::ObRef::new_typed(section_body) };
             // Drop `space.lock()` before resolving a mapped section page so
             // data-file paging I/O can block freely without holding the VAD lock.
             drop(inner);

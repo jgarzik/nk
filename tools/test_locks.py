@@ -201,6 +201,8 @@ class LockHierarchyFitnessTests(unittest.TestCase):
             "size_of::<",
             "offset_of!(",
             "fn ",
+            "reference_typed::<",
+            "impl TypedBody for ",
         )
         offenders: list[str] = []
         for path in sorted((ROOT / "kernel").rglob("*.rs")):

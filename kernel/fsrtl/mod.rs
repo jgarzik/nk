@@ -387,7 +387,7 @@ pub extern "C" fn FsRtlSetDriverBacking(
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn FsRtlCreateSectionForDataScan(
     section_handle: *mut *mut core::ffi::c_void,
-    section_object: *mut *mut core::ffi::c_void,
+    section_object: *mut *mut crate::mm::section::Section,
     section_file_size: *mut i64,
     file_object: *mut nk_ntabi::io::FILE_OBJECT,
     desired_access: u32,
@@ -401,7 +401,7 @@ pub unsafe extern "C" fn FsRtlCreateSectionForDataScan(
     if section_handle.is_null() || section_object.is_null() || file_object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut sec_obj: *mut core::ffi::c_void = core::ptr::null_mut();
+    let mut sec_obj: *mut crate::mm::section::Section = core::ptr::null_mut();
     // SAFETY: per caller contract.
     let st = unsafe {
         crate::mm::view::MmCreateSection(
@@ -422,7 +422,7 @@ pub unsafe extern "C" fn FsRtlCreateSectionForDataScan(
     // SAFETY: `sec_obj` is a referenced kernel section object.
     let st_h = unsafe {
         crate::ob::handle::ObOpenObjectByPointer(
-            sec_obj,
+            sec_obj.cast(),
             0x200, // OBJ_KERNEL_HANDLE
             core::ptr::null_mut(),
             desired_access,

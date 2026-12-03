@@ -423,7 +423,7 @@ pub(super) fn map_alpc_section_into_current(
     // SAFETY: `sec_ref` is a live `SECTION_TYPE` object and `space` is current process's space.
     let (base, size, _) = unsafe {
         view::map_view_in_space(
-            sec_ref.body(),
+            sec_ref.body().cast(),
             space,
             0,
             sec_offset,
@@ -489,9 +489,8 @@ pub unsafe extern "C" fn NtAlpcCreatePortSection(
         return STATUS_INVALID_PARAMETER;
     };
     let (sec_ref, writable) = if !section_handle.is_null() {
-        match handle::reference_for(
-            section_handle as u64,
-            Some(&raw const object::SECTION_TYPE),
+        match handle::reference_typed::<crate::mm::section::Section>(
+            nk_ntabi::ob::Handle::from_raw(section_handle),
             SECTION_MAP_READ,
             capture::handle_mode(mode),
         ) {
@@ -505,7 +504,7 @@ pub unsafe extern "C" fn NtAlpcCreatePortSection(
         }
     };
 
-    let sec_send = SendRef::from_obref(sec_ref);
+    let sec_send = SendRef::from_obref(sec_ref.into_untyped());
     let insert_res: Result<u64, (NTSTATUS, SendRef)> = {
         let mut st = STATE.lock();
         let next_id = st.next_section_id;

@@ -2042,7 +2042,7 @@ nk_user_stub_cb_end:
                     "\\Device\\Test\\synth.exe".encode_utf16().collect();
                 let img_sec = mm::view::create_image_section_from_bytes(&img_name, &pe_bytes)
                     .map_err(|_| "create_image_section_from_bytes failed")?;
-                let img_info = mm::view::image_info(img_sec.body())
+                let img_info = mm::view::image_info(img_sec.as_ptr())
                     .ok_or("missing SECTION_IMAGE_INFORMATION")?;
                 if img_info.TransferAddress != pref + 0x1000
                     || img_info.SubSystemType != 1
@@ -2055,7 +2055,7 @@ nk_user_stub_cb_end:
 
                 // First mapping lands at preferred base (`STATUS_SUCCESS`).
                 let (base1, sz1, st1) = mm::view::map_view_in_space(
-                    img_sec.body(),
+                    img_sec.as_ptr(),
                     space,
                     0,
                     0,
@@ -2070,7 +2070,7 @@ nk_user_stub_cb_end:
                 }
                 // Second mapping cannot take `pref` -> relocated with `STATUS_IMAGE_NOT_AT_BASE`!
                 let (base2, sz2, st2) = mm::view::map_view_in_space(
-                    img_sec.body(),
+                    img_sec.as_ptr(),
                     space,
                     0,
                     0,
@@ -2190,8 +2190,8 @@ nk_user_stub_cb_end:
 
         // Create two independent 2-page sections: one SEC_RESERVE (Session 1), one SEC_COMMIT (Session 2).
         let max_sz = (2 * mm::PAGE_SIZE) as i64;
-        let mut sec1: *mut c_void = core::ptr::null_mut();
-        let mut sec2: *mut c_void = core::ptr::null_mut();
+        let mut sec1: *mut mm::section::Section = core::ptr::null_mut();
+        let mut sec2: *mut mm::section::Section = core::ptr::null_mut();
         // SAFETY: valid kernel pointers.
         let st1 = unsafe {
             MmCreateSection(
@@ -3114,7 +3114,7 @@ nk_user_stub_cb_end:
 
             // 2f. M-06: NtProtectVirtualMemory(RO) on a data-file view survives working-set trim.
             let vol = super::super::nkfs::Volume::new()?;
-            let mut df_sec: *mut c_void = core::ptr::null_mut();
+            let mut df_sec: *mut mm::section::Section = core::ptr::null_mut();
             let df_sz: i64 = (4 * mm::PAGE_SIZE) as i64;
             // SAFETY: `vol.file` is a live NkFs `FILE_OBJECT`.
             let st_df = unsafe {
@@ -3282,7 +3282,7 @@ nk_user_stub_cb_end:
                 // SAFETY: `img_sec` is a live section object and `p_space` is `p_body`'s space.
                 let (img_base, _img_sz, img_st) = unsafe {
                     mm::view::map_view_in_space(
-                        img_sec.body(),
+                        img_sec.as_ptr(),
                         p_space,
                         0,
                         0,

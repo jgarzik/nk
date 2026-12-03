@@ -467,7 +467,7 @@ pub unsafe fn create_process_with_params_as(
     let exe_sec = mm::view::create_image_section_from_bytes(&image_path_w, &exe_bytes)?;
     // SAFETY: `exe_sec` is a live `SEC_IMAGE` section.
     let image_info =
-        unsafe { mm::view::image_info(exe_sec.body()) }.ok_or(STATUS_INVALID_IMAGE_FORMAT)?;
+        unsafe { mm::view::image_info(exe_sec.as_ptr()) }.ok_or(STATUS_INVALID_IMAGE_FORMAT)?;
 
     let short_name = leaf_ascii_name(image_path);
     let short_len = short_name
@@ -504,7 +504,7 @@ pub unsafe fn create_process_with_params_as(
     // SAFETY: `exe_sec` is a live `SEC_IMAGE` section.
     let (image_base, _, _) = unsafe {
         mm::view::map_view_in_space(
-            exe_sec.body(),
+            exe_sec.as_ptr(),
             space,
             0,
             0,
@@ -593,8 +593,7 @@ pub unsafe fn create_process_with_params_as(
         mitigation_policies: [const { AtomicU64::new(0) }; MAX_MITIGATION_POLICIES],
     });
     // Transfer the `exe_sec` reference into `EPROCESS.SectionObject` (dropped in `process::deleted`).
-    let sec_ptr = exe_sec.body();
-    core::mem::forget(exe_sec);
+    let sec_ptr = exe_sec.into_typed_raw().cast::<u8>();
     // SAFETY: `proc_body` is newly created and exclusively owned here.
     unsafe {
         let proc_raw = proc_body.cast::<u8>();

@@ -93,9 +93,8 @@ pub unsafe extern "C" fn NtConnectPort(
             Err(st) => return st,
         };
         if !pv.SectionHandle.is_null() && pv.ViewSize > 0 {
-            let (sec_ref, _) = match handle::reference_for(
-                pv.SectionHandle as u64,
-                Some(&raw const object::SECTION_TYPE),
+            let (sec_ref, _) = match handle::reference_typed::<crate::mm::section::Section>(
+                nk_ntabi::ob::Handle::from_raw(pv.SectionHandle),
                 SECTION_MAP_READ | SECTION_MAP_WRITE,
                 capture::handle_mode(mode),
             ) {
@@ -111,7 +110,7 @@ pub unsafe extern "C" fn NtConnectPort(
             // SAFETY: `sec_ref` is a live `SECTION_TYPE` object.
             let (cbase, csize, _) = match unsafe {
                 view::map_view_in_space(
-                    sec_ref.body(),
+                    sec_ref.as_ptr(),
                     space,
                     0,
                     sec_offset,
@@ -127,7 +126,7 @@ pub unsafe extern "C" fn NtConnectPort(
             pv.ViewBase = core::ptr::with_exposed_provenance_mut(cbase as usize);
             pv.ViewSize = csize as usize;
             mapped_view = Some((pv, cbase));
-            client_section = Some((sec_ref, sec_offset, csize as usize));
+            client_section = Some((sec_ref.into_untyped(), sec_offset, csize as usize));
         }
     }
 

@@ -140,7 +140,7 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
         else {
             continue;
         };
-        let sec_body = core::ptr::with_exposed_provenance_mut::<u8>(sec_addr);
+        let sec_body = core::ptr::with_exposed_provenance_mut::<section::Section>(sec_addr);
         // SAFETY: `vad` holds a live reference to `sec_body` under `space.lock()`.
         let user_sec = unsafe { section::user_section(sec_body) };
         let track_dirty = matches!(user_sec, Some(UserSection::DataFile(_))) && share_write;

@@ -675,6 +675,21 @@ pub static SEMAPHORE_TYPE: ObjectType =
             GenericAll: 0x001F_0003,
         });
 
+// SAFETY: `EVENT_TYPE` bodies are `nk_ntabi::ke::KEVENT` (F-kind: driver-visible, never `SafeBody`).
+unsafe impl TypedBody for nk_ntabi::ke::KEVENT {
+    const TYPE: &'static ObjectType = &EVENT_TYPE;
+}
+
+// SAFETY: `MUTANT_TYPE` bodies are `nk_ntabi::ke::KMUTANT` (F-kind: driver-visible, never `SafeBody`).
+unsafe impl TypedBody for nk_ntabi::ke::KMUTANT {
+    const TYPE: &'static ObjectType = &MUTANT_TYPE;
+}
+
+// SAFETY: `SEMAPHORE_TYPE` bodies are `nk_ntabi::ke::KSEMAPHORE` (F-kind: driver-visible, never `SafeBody`).
+unsafe impl TypedBody for nk_ntabi::ke::KSEMAPHORE {
+    const TYPE: &'static ObjectType = &SEMAPHORE_TYPE;
+}
+
 /// ALPC ports (`kernel/alpc`): `AlpcPortObjectType` generic rights.
 pub static ALPC_PORT_TYPE: ObjectType =
     ObjectType::new(FIRST_TYPE_INDEX + 21, &ALPC_PORT_NAME, None)

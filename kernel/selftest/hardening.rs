@@ -2958,7 +2958,7 @@ nk_harden_ss_end:
                 // SAFETY: `sec_obj` is live.
                 let ro_h = unsafe {
                     handle::open_with(
-                        sec_obj.body(),
+                        sec_obj.as_ptr().cast(),
                         0x0001,
                         nk_ob::handles::Attributes {
                             inherit: false,
@@ -4932,10 +4932,10 @@ nk_harden_ss_end:
         // Commit page 0 via `section_share_frame` then release our temporary share,
         // leaving page 0 committed in the section's backing table.
         // SAFETY: `sec_obj` pins the section object.
-        let committed_pa = unsafe { mm::view::section_share_frame(sec_obj.body(), 0) }
+        let committed_pa = unsafe { mm::view::section_share_frame(sec_obj.body().cast(), 0) }
             .map_err(|_| "section_share_frame(0) failed")?;
         // SAFETY: `sec_obj` pins the section object.
-        unsafe { mm::view::section_unshare_frame(sec_obj.body(), 0, committed_pa) };
+        unsafe { mm::view::section_unshare_frame(sec_obj.body().cast(), 0, committed_pa) };
 
         let va0 = view_base.addr() as u64;
         let f1 = mm::session::fault_system_view(va0, false);
@@ -5037,7 +5037,7 @@ nk_harden_ss_end:
         let base = mm::map::alloc_va(ROLLBACK_PAGES).ok_or("alloc_va(130) failed")?;
         for i in 0..ROLLBACK_PAGES {
             // SAFETY: `big_obj` pins the section object.
-            let pa = unsafe { mm::view::section_share_frame(big_obj.body(), i as u64) }
+            let pa = unsafe { mm::view::section_share_frame(big_obj.body().cast(), i as u64) }
                 .map_err(|_| "section_share_frame(rollback) failed")?;
             mm::map::map(base + (i * mm::PAGE_SIZE) as u64, pa, 1, Prot::RW)
                 .map_err(|_| "map::map(rollback) failed")?;
@@ -5048,7 +5048,7 @@ nk_harden_ss_end:
                 base,
                 ROLLBACK_PAGES,
                 ROLLBACK_PAGES,
-                big_obj.body(),
+                big_obj.body().cast(),
             );
         }
         drop(big_obj);
