@@ -2579,7 +2579,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             SecurityDescriptor: key_sd.pointer(),
             SecurityQualityOfService: core::ptr::null_mut(),
         };
-        let mut key_sys_h = core::ptr::null_mut();
+        let mut key_sys_h = nk_ntabi::ob::Handle::NULL;
         let mut disp = 0u32;
         // SAFETY: valid kernel pointers.
         let st = unsafe {
@@ -2606,19 +2606,19 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         };
 
         impersonate_user();
-        let mut kr_h = core::ptr::null_mut();
+        let mut kr_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st_key_r = unsafe { ZwOpenKey(&raw mut kr_h, KEY_QUERY_VALUE, &raw const key_open_oa) };
         if st_key_r == STATUS_SUCCESS {
-            ZwClose(nk_ntabi::ob::Handle::from_raw(kr_h));
+            ZwClose(kr_h);
         }
-        let mut kw_h = core::ptr::null_mut();
+        let mut kw_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st_key_w = unsafe { ZwOpenKey(&raw mut kw_h, KEY_SET_VALUE, &raw const key_open_oa) };
         if st_key_w == STATUS_SUCCESS {
-            ZwClose(nk_ntabi::ob::Handle::from_raw(kw_h));
+            ZwClose(kw_h);
         }
-        let mut kc_h = core::ptr::null_mut();
+        let mut kc_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st_key_create_existing = unsafe {
             ZwCreateKey(
@@ -2632,7 +2632,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             )
         };
         if st_key_create_existing == STATUS_SUCCESS {
-            ZwClose(nk_ntabi::ob::Handle::from_raw(kc_h));
+            ZwClose(kc_h);
         }
         revert_system();
 
@@ -2642,23 +2642,19 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             Absolute::new(Some(&SYSTEM), Some(&SYSTEM), Dacl::List(&SYSTEM_ONLY_DACL));
         // SAFETY: valid handle and absolute SD.
         let st_set_sd = unsafe {
-            ZwSetSecurityObject(
-                nk_ntabi::ob::Handle::from_raw(key_sys_h),
-                DACL_SECURITY_INFORMATION,
-                tight_sd.pointer(),
-            )
+            ZwSetSecurityObject(key_sys_h, DACL_SECURITY_INFORMATION, tight_sd.pointer())
         };
         impersonate_user();
-        let mut kr2_h = core::ptr::null_mut();
+        let mut kr2_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st_key_r_after =
             unsafe { ZwOpenKey(&raw mut kr2_h, KEY_QUERY_VALUE, &raw const key_open_oa) };
         if st_key_r_after == STATUS_SUCCESS {
-            ZwClose(nk_ntabi::ob::Handle::from_raw(kr2_h));
+            ZwClose(kr2_h);
         }
         revert_system();
 
-        let mut key_sys_check = core::ptr::null_mut();
+        let mut key_sys_check = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st_sys_key = unsafe {
             ZwOpenKey(
@@ -2668,10 +2664,10 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             )
         };
         if st_sys_key == STATUS_SUCCESS {
-            ZwClose(nk_ntabi::ob::Handle::from_raw(key_sys_check));
+            ZwClose(key_sys_check);
         }
         let _ = ZwDeleteKey(key_sys_h);
-        ZwClose(nk_ntabi::ob::Handle::from_raw(key_sys_h));
+        ZwClose(key_sys_h);
 
         // Recreating a key without a DACL in the freed slot must not inherit
         // the deleted key's restrictive DACL.
@@ -2683,7 +2679,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             SecurityDescriptor: core::ptr::null_mut(),
             SecurityQualityOfService: core::ptr::null_mut(),
         };
-        let mut key_reused_h = core::ptr::null_mut();
+        let mut key_reused_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st_recreate = unsafe {
             ZwCreateKey(
@@ -2700,16 +2696,16 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             return Err("se.acl: failed to recreate key after delete");
         }
         impersonate_user();
-        let mut kreused_u = core::ptr::null_mut();
+        let mut kreused_u = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st_reused_open =
             unsafe { ZwOpenKey(&raw mut kreused_u, KEY_SET_VALUE, &raw const key_open_oa) };
         if st_reused_open == STATUS_SUCCESS {
-            ZwClose(nk_ntabi::ob::Handle::from_raw(kreused_u));
+            ZwClose(kreused_u);
         }
         revert_system();
         let _ = ZwDeleteKey(key_reused_h);
-        ZwClose(nk_ntabi::ob::Handle::from_raw(key_reused_h));
+        ZwClose(key_reused_h);
         // With ARCH-4 default SDs, a key recreated as SYSTEM with a null SD
         // receives SYSTEM's default DACL (denying non-admin `KEY_SET_VALUE`),
         // whereas recreating it while impersonating `user_tok` (no default
@@ -2718,7 +2714,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             return Err("se.acl: SYSTEM-recreated key with null SD did not enforce default DACL");
         }
         impersonate_user();
-        let mut key_user_h = core::ptr::null_mut();
+        let mut key_user_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st_recreate_u = unsafe {
             ZwCreateKey(
@@ -2731,7 +2727,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 core::ptr::null_mut(),
             )
         };
-        let mut kreused_u2 = core::ptr::null_mut();
+        let mut kreused_u2 = nk_ntabi::ob::Handle::NULL;
         let st_reused_open_u = if st_recreate_u == STATUS_SUCCESS {
             // SAFETY: valid kernel pointers.
             unsafe { ZwOpenKey(&raw mut kreused_u2, KEY_SET_VALUE, &raw const key_open_oa) }
@@ -2739,12 +2735,12 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             st_recreate_u
         };
         if st_reused_open_u == STATUS_SUCCESS {
-            ZwClose(nk_ntabi::ob::Handle::from_raw(kreused_u2));
+            ZwClose(kreused_u2);
         }
         revert_system();
         if st_recreate_u == STATUS_SUCCESS {
             let _ = ZwDeleteKey(key_user_h);
-            ZwClose(nk_ntabi::ob::Handle::from_raw(key_user_h));
+            ZwClose(key_user_h);
         }
         if st_reused_open_u != STATUS_SUCCESS {
             return Err("se.acl: recreated key inherited stale DACL from deleted slot");
@@ -2834,7 +2830,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                         Information: 0,
                     };
                     impersonate_user();
-                    let mut fh_r = core::ptr::null_mut();
+                    let mut fh_r = nk_ntabi::ob::Handle::NULL;
                     let st_dr = zwfile::ZwCreateFile(
                         &raw mut fh_r,
                         FILE_READ_DATA,
@@ -2849,9 +2845,9 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                         0,
                     );
                     if st_dr == STATUS_SUCCESS {
-                        ZwClose(nk_ntabi::ob::Handle::from_raw(fh_r));
+                        ZwClose(fh_r);
                     }
-                    let mut fh_w = core::ptr::null_mut();
+                    let mut fh_w = nk_ntabi::ob::Handle::NULL;
                     let st_dw = zwfile::ZwCreateFile(
                         &raw mut fh_w,
                         FILE_WRITE_DATA,
@@ -2866,11 +2862,11 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                         0,
                     );
                     if st_dw == STATUS_SUCCESS {
-                        ZwClose(nk_ntabi::ob::Handle::from_raw(fh_w));
+                        ZwClose(fh_w);
                     }
                     revert_system();
 
-                    let mut fh_sys = core::ptr::null_mut();
+                    let mut fh_sys = nk_ntabi::ob::Handle::NULL;
                     let st_dsys = zwfile::ZwCreateFile(
                         &raw mut fh_sys,
                         FILE_WRITE_DATA,
@@ -2885,7 +2881,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                         0,
                     );
                     if st_dsys == STATUS_SUCCESS {
-                        ZwClose(nk_ntabi::ob::Handle::from_raw(fh_sys));
+                        ZwClose(fh_sys);
                     }
                     device::IoDeleteDevice(dev_obj);
 
@@ -2984,7 +2980,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 SecurityDescriptor: port_sd.pointer(),
                 SecurityQualityOfService: core::ptr::null_mut(),
             };
-            let mut srv_port = core::ptr::null_mut();
+            let mut srv_port = nk_ntabi::ob::Handle::NULL;
             // SAFETY: valid kernel pointers.
             let st_srv = unsafe {
                 crate::alpc::NtAlpcCreatePort(
@@ -3004,7 +3000,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 SecurityDescriptor: core::ptr::null_mut(),
                 SecurityQualityOfService: core::ptr::null_mut(),
             };
-            let mut cli_port = core::ptr::null_mut();
+            let mut cli_port = nk_ntabi::ob::Handle::NULL;
             let timeout: i64 = -100_000; // 10 ms
             impersonate_user();
             // SAFETY: valid kernel pointers; `OBJ_FORCE_ACCESS_CHECK` forces `PORT_CONNECT` check.
@@ -3025,9 +3021,9 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             };
             revert_system();
             if st_conn == STATUS_SUCCESS {
-                ZwClose(nk_ntabi::ob::Handle::from_raw(cli_port));
+                ZwClose(cli_port);
             }
-            ZwClose(nk_ntabi::ob::Handle::from_raw(srv_port));
+            ZwClose(srv_port);
             if st_conn != STATUS_ACCESS_DENIED {
                 return Err("se.acl: Everyone-deny ALPC port did not refuse connect");
             }

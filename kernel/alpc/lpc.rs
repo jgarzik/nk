@@ -26,7 +26,7 @@ use core::mem::size_of;
 use nk_alpc::MessageId;
 use nk_ntabi::alpc::*;
 use nk_ntabi::io::UNICODE_STRING;
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
 use nk_ntabi::status::*;
 
@@ -37,7 +37,7 @@ use nk_ntabi::status::*;
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtConnectPort(
-    port_handle: *mut *mut c_void,
+    port_handle: *mut Handle,
     port_name: *const UNICODE_STRING,
     security_qos: *const SECURITY_QUALITY_OF_SERVICE,
     client_view: *mut PORT_VIEW,
@@ -208,7 +208,8 @@ pub unsafe extern "C" fn NtConnectPort(
                 }
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { capture::write(port_handle, h as *mut c_void, mode) } {
+            let wr = unsafe { capture::write(port_handle, Handle::from_u64(h), mode) };
+            if let Err(st) = wr {
                 let _ = handle::close_for(h, capture::handle_mode(mode));
                 unmap_client_view(mapped_view);
                 return st;
@@ -236,7 +237,7 @@ pub unsafe extern "C" fn NtConnectPort(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreatePort(
-    port_handle: *mut *mut c_void,
+    port_handle: *mut Handle,
     object_attributes: *const OBJECT_ATTRIBUTES,
     max_connection_info_length: u32,
     max_message_length: u32,
@@ -260,7 +261,7 @@ pub unsafe extern "C" fn NtCreatePort(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtRequestWaitReplyPort(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     request_message: *const PORT_MESSAGE,
     reply_message: *mut PORT_MESSAGE,
 ) -> NTSTATUS {
@@ -284,7 +285,7 @@ pub unsafe extern "C" fn NtRequestWaitReplyPort(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtReplyWaitReceivePort(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     port_context: *mut *mut c_void,
     reply_message: *const PORT_MESSAGE,
     receive_message: *mut PORT_MESSAGE,
@@ -307,7 +308,7 @@ pub unsafe extern "C" fn NtReplyWaitReceivePort(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtReplyWaitReceivePortEx(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     port_context: *mut *mut c_void,
     reply_message: *const PORT_MESSAGE,
     receive_message: *mut PORT_MESSAGE,
@@ -348,7 +349,7 @@ pub unsafe extern "C" fn NtReplyWaitReceivePortEx(
 /// # Safety
 /// `connection_request` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtListenPort(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     connection_request: *mut PORT_MESSAGE,
 ) -> NTSTATUS {
     let mode = capture::mode();
@@ -398,7 +399,7 @@ pub unsafe extern "C" fn NtListenPort(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAcceptConnectPort(
-    port_handle: *mut *mut c_void,
+    port_handle: *mut Handle,
     port_context: *mut c_void,
     connection_request: *const PORT_MESSAGE,
     accept_connection: u8,
@@ -447,7 +448,7 @@ pub unsafe extern "C" fn NtAcceptConnectPort(
 
 /// `NtCompleteConnectPort` (1 arg): legacy LPC completion (no-op once
 /// `NtAcceptConnectPort` has woken the client).
-pub extern "C" fn NtCompleteConnectPort(port_handle: *mut c_void) -> NTSTATUS {
+pub extern "C" fn NtCompleteConnectPort(port_handle: Handle) -> NTSTATUS {
     let mode = capture::mode();
     match ref_port(port_handle, mode) {
         Ok(_) => STATUS_SUCCESS,
@@ -462,7 +463,7 @@ pub extern "C" fn NtCompleteConnectPort(port_handle: *mut c_void) -> NTSTATUS {
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtSecureConnectPort(
-    port_handle: *mut *mut c_void,
+    port_handle: *mut Handle,
     port_name: *const UNICODE_STRING,
     security_qos: *const SECURITY_QUALITY_OF_SERVICE,
     client_view: *mut PORT_VIEW,
@@ -577,7 +578,7 @@ pub unsafe extern "C" fn LpcSendWaitReceivePort(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreateWaitablePort(
-    port_handle: *mut *mut c_void,
+    port_handle: *mut Handle,
     object_attributes: *const OBJECT_ATTRIBUTES,
     max_connection_info_length: u32,
     max_message_length: u32,
@@ -601,7 +602,7 @@ pub unsafe extern "C" fn NtCreateWaitablePort(
 /// # Safety
 /// `reply_message` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtReplyPort(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     reply_message: *const PORT_MESSAGE,
 ) -> NTSTATUS {
     // SAFETY: per the contract; `NtAlpcSendWaitReceivePort` with send-only.

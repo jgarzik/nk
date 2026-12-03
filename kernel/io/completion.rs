@@ -13,7 +13,7 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use nk_ntabi::io::IO_STATUS_BLOCK;
 use nk_ntabi::ke::KEVENT;
-use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES};
+use nk_ntabi::ob::{Handle, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
 use nk_ob::handles::Attributes;
 
@@ -400,7 +400,7 @@ pub unsafe fn remove_ex(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreateIoCompletion(
-    io_completion_handle: *mut *mut c_void,
+    io_completion_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     number_of_concurrent_threads: u32,
@@ -507,7 +507,8 @@ pub unsafe extern "C" fn NtCreateIoCompletion(
         Err(st) => return st,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { capture::write(io_completion_handle, h as *mut c_void, mode) } {
+    let wr = unsafe { capture::write(io_completion_handle, Handle::from_u64(h), mode) };
+    if let Err(st) = wr {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
@@ -523,7 +524,7 @@ pub unsafe extern "C" fn NtCreateIoCompletion(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenIoCompletion(
-    io_completion_handle: *mut *mut c_void,
+    io_completion_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -571,7 +572,8 @@ pub unsafe extern "C" fn NtOpenIoCompletion(
         Err(st) => return st,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { capture::write(io_completion_handle, h as *mut c_void, mode) } {
+    let wr = unsafe { capture::write(io_completion_handle, Handle::from_u64(h), mode) };
+    if let Err(st) = wr {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
@@ -580,7 +582,7 @@ pub unsafe extern "C" fn NtOpenIoCompletion(
 
 /// `NtSetIoCompletion`: post a completion packet to `io_completion_handle`.
 pub extern "C" fn NtSetIoCompletion(
-    io_completion_handle: *mut c_void,
+    io_completion_handle: Handle,
     key_context: *mut c_void,
     apc_context: *mut c_void,
     io_status: NTSTATUS,
@@ -588,7 +590,7 @@ pub extern "C" fn NtSetIoCompletion(
 ) -> NTSTATUS {
     let mode = capture::handle_mode(capture::mode());
     let (held, _) = match handle::reference_typed::<IoCompletion>(
-        nk_ntabi::ob::Handle::from_raw(io_completion_handle),
+        io_completion_handle,
         IO_COMPLETION_MODIFY_STATE,
         mode,
     ) {
@@ -610,8 +612,8 @@ pub extern "C" fn NtSetIoCompletion(
 /// `NtSetIoCompletionEx`: post a completion packet (accepting an optional
 /// reserve packet handle).
 pub extern "C" fn NtSetIoCompletionEx(
-    io_completion_handle: *mut c_void,
-    _io_completion_packet_handle: *mut c_void,
+    io_completion_handle: Handle,
+    _io_completion_packet_handle: Handle,
     key_context: *mut c_void,
     apc_context: *mut c_void,
     io_status: NTSTATUS,
@@ -631,7 +633,7 @@ pub extern "C" fn NtSetIoCompletionEx(
 /// # Safety
 /// Output buffer and `return_length` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQueryIoCompletion(
-    io_completion_handle: *mut c_void,
+    io_completion_handle: Handle,
     class: u32,
     information: *mut u8,
     length: u32,
@@ -651,7 +653,7 @@ pub unsafe extern "C" fn NtQueryIoCompletion(
         return STATUS_INFO_LENGTH_MISMATCH;
     }
     let (held, _) = match handle::reference_typed::<IoCompletion>(
-        nk_ntabi::ob::Handle::from_raw(io_completion_handle),
+        io_completion_handle,
         IO_COMPLETION_QUERY_STATE,
         capture::handle_mode(mode),
     ) {
@@ -672,7 +674,7 @@ pub unsafe extern "C" fn NtQueryIoCompletion(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtRemoveIoCompletion(
-    io_completion_handle: *mut c_void,
+    io_completion_handle: Handle,
     key_context: *mut *mut c_void,
     apc_context: *mut *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -689,7 +691,7 @@ pub unsafe extern "C" fn NtRemoveIoCompletion(
         }
     };
     let (held, _) = match handle::reference_typed::<IoCompletion>(
-        nk_ntabi::ob::Handle::from_raw(io_completion_handle),
+        io_completion_handle,
         IO_COMPLETION_MODIFY_STATE,
         capture::handle_mode(mode),
     ) {
@@ -730,7 +732,7 @@ pub unsafe extern "C" fn NtRemoveIoCompletion(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtRemoveIoCompletionEx(
-    io_completion_handle: *mut c_void,
+    io_completion_handle: Handle,
     io_completion_information: *mut FileIoCompletionInformation,
     count: u32,
     num_entries_removed: *mut u32,
@@ -752,7 +754,7 @@ pub unsafe extern "C" fn NtRemoveIoCompletionEx(
         }
     };
     let (held, _) = match handle::reference_typed::<IoCompletion>(
-        nk_ntabi::ob::Handle::from_raw(io_completion_handle),
+        io_completion_handle,
         IO_COMPLETION_MODIFY_STATE,
         capture::handle_mode(mode),
     ) {

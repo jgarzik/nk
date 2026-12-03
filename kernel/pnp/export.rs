@@ -229,11 +229,11 @@ pub unsafe extern "C" fn IoOpenDeviceRegistryKey(
     device: *mut DEVICE_OBJECT,
     key_type: u32,
     desired_access: u32,
-    handle: *mut *mut core::ffi::c_void,
+    handle: *mut nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
-        handle.write_unaligned(core::ptr::null_mut());
+        handle.write_unaligned(nk_ntabi::ob::Handle::NULL);
         if device.is_null() {
             return STATUS_INVALID_DEVICE_REQUEST;
         }

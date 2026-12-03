@@ -1037,14 +1037,14 @@ pub unsafe extern "C" fn IoOpenDriverRegistryKey(
     reg_key_type: u32,
     desired_access: u32,
     flags: u32,
-    driver_reg_key: *mut *mut c_void,
+    driver_reg_key: *mut nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
     irql::expect_passive("IoOpenDriverRegistryKey");
     if driver_object.is_null() || driver_reg_key.is_null() || flags != 0 {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: checked non-null; per the contract.
-    unsafe { driver_reg_key.write_unaligned(core::ptr::null_mut()) };
+    unsafe { driver_reg_key.write_unaligned(nk_ntabi::ob::Handle::NULL) };
     let suffix = match reg_key_type {
         DRIVER_REGKEY_PARAMETERS => "\\Parameters",
         DRIVER_REGKEY_PERSISTENT_STATE => "\\Parameters\\PersistentState",

@@ -4765,7 +4765,7 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                 SecurityDescriptor: core::ptr::null_mut(),
                 SecurityQualityOfService: core::ptr::null_mut(),
             };
-            let mut fh: *mut c_void = core::ptr::null_mut();
+            let mut fh = nk_ntabi::ob::Handle::NULL;
             let mut iosb = IO_STATUS_BLOCK {
                 Status: 0,
                 Information: 0,
@@ -4801,11 +4801,11 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                     &raw const max_sz,
                     PAGE_READWRITE,
                     SEC_COMMIT,
-                    nk_ntabi::ob::Handle::from_raw(fh),
+                    fh,
                 )
             };
             if st_sec != STATUS_SUCCESS {
-                let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(fh));
+                let _ = zw::ZwClose(fh);
                 return Err("ZwCreateSection(\\Device\\NkFsLarge) failed");
             }
 
@@ -4830,7 +4830,7 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
             };
             if st_map != STATUS_SUCCESS || rw_base.is_null() {
                 let _ = zw::ZwClose(sec);
-                let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(fh));
+                let _ = zw::ZwClose(fh);
                 return Err("ZwMapViewOfSection(RW 72 MiB) failed");
             }
 
@@ -4848,7 +4848,7 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                 if ok.is_err() {
                     let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base);
                     let _ = zw::ZwClose(sec);
-                    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(fh));
+                    let _ = zw::ZwClose(fh);
                     return Err("writing dirty page in 72 MiB RW view failed");
                 }
             }
@@ -4865,7 +4865,7 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                 if ok.is_err() {
                     let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base);
                     let _ = zw::ZwClose(sec);
-                    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(fh));
+                    let _ = zw::ZwClose(fh);
                     return Err("reading back page from 72 MiB RW view failed");
                 }
                 if page_buf[0] != large_word(p, 0, tag)
@@ -4874,7 +4874,7 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                 {
                     let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base);
                     let _ = zw::ZwClose(sec);
-                    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(fh));
+                    let _ = zw::ZwClose(fh);
                     return Err("data corruption detected after trim + mapped-page writeback");
                 }
             }
@@ -4902,7 +4902,7 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
             };
             if st_ro != STATUS_SUCCESS || ro_base.is_null() {
                 let _ = zw::ZwClose(sec);
-                let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(fh));
+                let _ = zw::ZwClose(fh);
                 return Err("ZwMapViewOfSection(RO 72 MiB) failed");
             }
             for p in 0..VIEW_PAGES {
@@ -4915,14 +4915,14 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                 {
                     let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_base);
                     let _ = zw::ZwClose(sec);
-                    let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(fh));
+                    let _ = zw::ZwClose(fh);
                     return Err("72 MiB RO view verification mismatch");
                 }
             }
 
             let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_base);
             let _ = zw::ZwClose(sec);
-            let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(fh));
+            let _ = zw::ZwClose(fh);
             Ok(())
         })();
 

@@ -24,7 +24,7 @@ use nk_cm::regf::{BASE_BLOCK, Regf, checksum};
 use nk_cm::save::{self, SaveError};
 use nk_cm::{ImportError, KeyId};
 use nk_ntabi::io::KERNEL_MODE;
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::LUID;
 use nk_ntabi::status::*;
 use nk_se::token::{SE_BACKUP_PRIVILEGE, SE_RESTORE_PRIVILEGE};
@@ -832,7 +832,7 @@ pub extern "C" fn NtInitializeRegistry(_boot_condition: u16) -> NTSTATUS {
 /// [`NtFlushKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwflushkey):
 /// atomically flush the disk-backed hive containing `key_handle` (writing
 /// `.LOG1`/`.LOG2` `HvLE` first, then updating primary bins and sequence numbers).
-pub extern "C" fn NtFlushKey(key_handle: *mut c_void) -> NTSTATUS {
+pub extern "C" fn NtFlushKey(key_handle: Handle) -> NTSTATUS {
     let held = match key_of(key_handle, 0) {
         Ok(h) => h,
         Err(st) => return st,
@@ -842,17 +842,13 @@ pub extern "C" fn NtFlushKey(key_handle: *mut c_void) -> NTSTATUS {
 
 /// `NtSaveKey`: serialize the subtree rooted at `key_handle` as a clean REGF
 /// v1.5 file and write it to `file_handle`.
-pub extern "C" fn NtSaveKey(key_handle: *mut c_void, file_handle: *mut c_void) -> NTSTATUS {
+pub extern "C" fn NtSaveKey(key_handle: Handle, file_handle: Handle) -> NTSTATUS {
     NtSaveKeyEx(key_handle, file_handle, 0)
 }
 
 /// `NtSaveKeyEx`: serialize the subtree rooted at `key_handle` as a clean REGF
 /// v1.5 file and write it to `file_handle`.
-pub extern "C" fn NtSaveKeyEx(
-    key_handle: *mut c_void,
-    file_handle: *mut c_void,
-    _format: u32,
-) -> NTSTATUS {
+pub extern "C" fn NtSaveKeyEx(key_handle: Handle, file_handle: Handle, _format: u32) -> NTSTATUS {
     let mode = capture::mode();
     if let Err(st) = require_privilege(SE_BACKUP_PRIVILEGE, mode) {
         return st;
@@ -862,7 +858,7 @@ pub extern "C" fn NtSaveKeyEx(
         Err(st) => return st,
     };
     let (file_obj, _) = match handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
-        nk_ntabi::ob::Handle::from_u64(file_handle as u64),
+        file_handle,
         FILE_WRITE_DATA,
         capture::handle_mode(mode),
     ) {
@@ -952,10 +948,10 @@ pub unsafe extern "C" fn NtLoadKeyEx(
     target_key: *const OBJECT_ATTRIBUTES,
     source_file: *const OBJECT_ATTRIBUTES,
     flags: u32,
-    _trust_class_key: *mut c_void,
-    _event: *mut c_void,
+    _trust_class_key: Handle,
+    _event: Handle,
     desired_access: u32,
-    root_handle: *mut *mut c_void,
+    root_handle: *mut Handle,
     _io_status: *mut c_void,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
@@ -982,7 +978,7 @@ pub unsafe extern "C" fn NtLoadKey3(
     _load_parameters: *const c_void,
     _load_parameter_count: u32,
     desired_access: u32,
-    root_handle: *mut *mut c_void,
+    root_handle: *mut Handle,
     _reserved: u32,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
@@ -991,8 +987,8 @@ pub unsafe extern "C" fn NtLoadKey3(
             target_key,
             source_file,
             flags,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
+            Handle::NULL,
+            Handle::NULL,
             desired_access,
             root_handle,
             core::ptr::null_mut(),
@@ -1091,7 +1087,7 @@ pub unsafe extern "C" fn NtUnloadKey2(
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtUnloadKeyEx(
     target_key: *const OBJECT_ATTRIBUTES,
-    event: *mut c_void,
+    event: Handle,
 ) -> NTSTATUS {
     const EVENT_MODIFY_STATE: u32 = 0x0002;
     // SAFETY: per the contract.
@@ -1099,7 +1095,7 @@ pub unsafe extern "C" fn NtUnloadKeyEx(
     if nt_success(st) && !event.is_null() {
         let mode = capture::mode();
         if let Ok((ev, _)) = handle::reference_for(
-            event as u64,
+            event.as_u64(),
             Some(&raw const object::EVENT_TYPE),
             EVENT_MODIFY_STATE,
             capture::handle_mode(mode),

@@ -57,7 +57,7 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use nk_alpc::{AlpcError, Engine, HandleTransfer, PortId, RemovedPort, Wake};
 use nk_ntabi::ke::{DISPATCHER_HEADER, KEVENT};
-use nk_ntabi::ob::OBJ_INHERIT;
+use nk_ntabi::ob::{Handle, OBJ_INHERIT};
 use nk_ntabi::status::*;
 use nk_ob::handles::Attributes;
 
@@ -944,14 +944,11 @@ pub(super) fn current_ids() -> (usize, usize) {
 
 /// Reference an `ALPC_PORT_TYPE` handle requiring `PORT_CONNECT` (`SEC-5`).
 pub(super) fn ref_port(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     mode: i8,
 ) -> Result<(ObRef<AlpcPort>, PortId), NTSTATUS> {
-    let (held, _) = handle::reference_typed::<AlpcPort>(
-        nk_ntabi::ob::Handle::from_raw(port_handle),
-        PORT_CONNECT,
-        capture::handle_mode(mode),
-    )?;
+    let (held, _) =
+        handle::reference_typed::<AlpcPort>(port_handle, PORT_CONNECT, capture::handle_mode(mode))?;
     // SAFETY: `held` is a live `AlpcPort`.
     let id = unsafe { (*held.as_ptr()).id };
     Ok((held, id))

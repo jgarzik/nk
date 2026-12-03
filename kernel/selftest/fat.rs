@@ -852,7 +852,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             Status: 0,
             Information: 0,
         };
-        let mut h: *mut c_void = core::ptr::null_mut();
+        let mut h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel-mode parameters.
         let st = unsafe {
             zw::ZwCreateFile(
@@ -869,7 +869,11 @@ fn fsrtl_proof() -> Result<(), &'static str> {
                 0,
             )
         };
-        if nt_error(st) { Err(st) } else { Ok(h) }
+        if nt_error(st) {
+            Err(st)
+        } else {
+            Ok(h.as_raw())
+        }
     };
 
     let make_event = || -> Result<*mut c_void, &'static str> {
@@ -907,8 +911,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     // SAFETY: valid async handle, event, and IOSB kept alive until completion.
     let st_req = unsafe {
         zw::ZwFsControlFile(
-            h_op1,
-            ev_op1,
+            nk_ntabi::ob::Handle::from_raw(h_op1),
+            nk_ntabi::ob::Handle::from_raw(ev_op1),
             core::ptr::null_mut(),
             core::ptr::null_mut(),
             &raw mut iosb_op1,
@@ -950,7 +954,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             Status: 0,
             Information: 0,
         };
-        let mut h2: *mut c_void = core::ptr::null_mut();
+        let mut h2 = nk_ntabi::ob::Handle::NULL;
         // SAFETY: kernel-mode ZwCreateFile.
         let st = unsafe {
             zw::ZwCreateFile(
@@ -968,7 +972,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             )
         };
         if !nt_error(st) && !h2.is_null() {
-            let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h2));
+            let _ = zw::ZwClose(h2);
         }
         OP_HELPER_ST.store(st, Ordering::Release);
         OP_HELPER_DONE.store(1, Ordering::Release);
@@ -998,8 +1002,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     // SAFETY: valid async ack FSCTL.
     let st_ack = unsafe {
         zw::ZwFsControlFile(
-            h_op1,
-            ev_ack,
+            nk_ntabi::ob::Handle::from_raw(h_op1),
+            nk_ntabi::ob::Handle::from_raw(ev_ack),
             core::ptr::null_mut(),
             core::ptr::null_mut(),
             &raw mut iosb_ack,
@@ -1052,8 +1056,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     // SAFETY: valid async directory handle, event, IOSB, and buffer.
     let st_nd = unsafe {
         zw::ZwNotifyChangeDirectoryFile(
-            h_dir,
-            ev_dir,
+            nk_ntabi::ob::Handle::from_raw(h_dir),
+            nk_ntabi::ob::Handle::from_raw(ev_dir),
             core::ptr::null_mut(),
             core::ptr::null_mut(),
             &raw mut iosb_dir,
@@ -1120,8 +1124,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     // SAFETY: valid async directory handle, event, IOSB, and buffer.
     let st_nd2 = unsafe {
         zw::ZwNotifyChangeDirectoryFile(
-            h_dir2,
-            ev_dir2,
+            nk_ntabi::ob::Handle::from_raw(h_dir2),
+            nk_ntabi::ob::Handle::from_raw(ev_dir2),
             core::ptr::null_mut(),
             core::ptr::null_mut(),
             &raw mut iosb_dir2,
@@ -1141,7 +1145,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         Information: 0,
     };
     // SAFETY: valid directory handle and local IOSB.
-    let st_cancel = unsafe { zw::ZwCancelIoFile(h_dir2, &raw mut iosb_cancel) };
+    let st_cancel =
+        unsafe { zw::ZwCancelIoFile(nk_ntabi::ob::Handle::from_raw(h_dir2), &raw mut iosb_cancel) };
     // SAFETY: wait for cancelled notify IRP completion.
     let st_cw = unsafe {
         zw::ZwWaitForSingleObject(
@@ -1185,8 +1190,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         // SAFETY: invalid handle with valid local IOSB and dummy segment array.
         let st_bad_h = unsafe {
             zw::ZwReadFileScatter(
-                core::ptr::without_provenance_mut(0xDEAD),
-                core::ptr::null_mut(),
+                nk_ntabi::ob::Handle::from_raw(core::ptr::without_provenance_mut(0xDEAD)),
+                nk_ntabi::ob::Handle::NULL,
                 core::ptr::null(),
                 core::ptr::null_mut(),
                 &raw mut sg_iosb,
@@ -1203,8 +1208,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         // SAFETY: overflowing byte offset with valid local IOSB and segment array.
         let st_ovf = unsafe {
             zw::ZwWriteFileGather(
-                core::ptr::without_provenance_mut(0xDEAD),
-                core::ptr::null_mut(),
+                nk_ntabi::ob::Handle::from_raw(core::ptr::without_provenance_mut(0xDEAD)),
+                nk_ntabi::ob::Handle::NULL,
                 core::ptr::null(),
                 core::ptr::null_mut(),
                 &raw mut sg_iosb,
@@ -1258,8 +1263,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             // SAFETY: valid async handle, event, IOSB, and 2 page-aligned segments.
             let st_w = unsafe {
                 zw::ZwWriteFileGather(
-                    h_sg,
-                    ev_sg,
+                    nk_ntabi::ob::Handle::from_raw(h_sg),
+                    nk_ntabi::ob::Handle::from_raw(ev_sg),
                     core::ptr::null(),
                     core::ptr::null_mut(),
                     &raw mut w_iosb,
@@ -1286,8 +1291,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             // SAFETY: valid async handle, event, IOSB, and 2 page-aligned segments.
             let st_r = unsafe {
                 zw::ZwReadFileScatter(
-                    h_sg,
-                    ev_sg,
+                    nk_ntabi::ob::Handle::from_raw(h_sg),
+                    nk_ntabi::ob::Handle::from_raw(ev_sg),
                     core::ptr::null(),
                     core::ptr::null_mut(),
                     &raw mut r_iosb,
@@ -1371,8 +1376,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     // SAFETY: valid kernel pointers.
     let st_l1 = unsafe {
         zw::ZwLockFile(
-            h_l1,
-            core::ptr::null_mut(),
+            nk_ntabi::ob::Handle::from_raw(h_l1),
+            nk_ntabi::ob::Handle::NULL,
             core::ptr::null_mut(),
             core::ptr::null_mut(),
             &raw mut iosb_l,
@@ -1412,7 +1417,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             Status: 0,
             Information: 0,
         };
-        let mut h2: *mut c_void = core::ptr::null_mut();
+        let mut h2 = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel ZwCreateFile.
         let st_o = unsafe {
             zw::ZwCreateFile(
@@ -1441,7 +1446,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         let st_l = unsafe {
             zw::ZwLockFile(
                 h2,
-                core::ptr::null_mut(),
+                nk_ntabi::ob::Handle::NULL,
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
                 &raw mut iosb,
@@ -1458,7 +1463,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
                 let _ = zw::ZwUnlockFile(h2, &raw mut iosb, &raw const off, &raw const len, 2);
             }
         }
-        let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h2));
+        let _ = zw::ZwClose(h2);
         LOCK_WAITER_ST.store(st_l, Ordering::Release);
         LOCK_WAITER_GOT.store(1, Ordering::Release);
     }
@@ -1482,8 +1487,15 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     }
     // Unlock [0, 64) on h_l1 -> promotes & wakes lock_waiter!
     // SAFETY: valid kernel ZwUnlockFile.
-    let st_u =
-        unsafe { zw::ZwUnlockFile(h_l1, &raw mut iosb_l, &raw const off0, &raw const len64, 1) };
+    let st_u = unsafe {
+        zw::ZwUnlockFile(
+            nk_ntabi::ob::Handle::from_raw(h_l1),
+            &raw mut iosb_l,
+            &raw const off0,
+            &raw const len64,
+            1,
+        )
+    };
     // SAFETY: `lock_tref` is a live referenced thread.
     unsafe {
         wait::wait(Some(lock_tref.cast()), None);
@@ -1647,7 +1659,7 @@ fn fsrec_proof() -> Result<(), &'static str> {
 
     // Opening C:\hello.txt must trigger fs_rec.sys recognition ->
     // IRP_MN_LOAD_FILE_SYSTEM -> ZwLoadDriver(Fastfat) -> fastfat mount.
-    let mut handle = core::ptr::null_mut();
+    let mut handle = nk_ntabi::ob::Handle::NULL;
     let mut iosb = IO_STATUS_BLOCK {
         Status: 0,
         Information: 0,
@@ -1694,7 +1706,7 @@ fn fsrec_proof() -> Result<(), &'static str> {
     let rst = unsafe {
         crate::svc::zw::ZwReadFile(
             handle,
-            core::ptr::null_mut(),
+            nk_ntabi::ob::Handle::NULL,
             core::ptr::null(),
             core::ptr::null_mut(),
             &raw mut read_iosb,
@@ -1704,7 +1716,7 @@ fn fsrec_proof() -> Result<(), &'static str> {
             core::ptr::null(),
         )
     };
-    let _ = crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
+    let _ = crate::svc::zw::ZwClose(handle);
     if !nt_success(rst) || read_iosb.Information == 0 {
         return Err("read of C:\\hello.txt after fs_rec demand-load failed");
     }

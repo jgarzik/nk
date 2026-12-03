@@ -3020,8 +3020,8 @@ fn ke_sync_audit() -> Result<(), &'static str> {
 
     // 1. SYNC-2: signaled Mutant must be rejected by NtAssociateWaitCompletionPacket.
     let mut h_mutant = nk_ntabi::ob::Handle::NULL;
-    let mut h_iocp: *mut c_void = core::ptr::null_mut();
-    let mut h_wcp: *mut c_void = core::ptr::null_mut();
+    let mut h_iocp = nk_ntabi::ob::Handle::NULL;
+    let mut h_wcp = nk_ntabi::ob::Handle::NULL;
     // SAFETY: local output handles in kernel mode.
     let st_m = unsafe { NtCreateMutant(&raw mut h_mutant, 0x001F_0001, core::ptr::null(), 0) };
     // SAFETY: local output handle in kernel mode.
@@ -3031,10 +3031,10 @@ fn ke_sync_audit() -> Result<(), &'static str> {
         unsafe { NtCreateWaitCompletionPacket(&raw mut h_wcp, 0x001F_0001, core::ptr::null()) };
     if st_m != STATUS_SUCCESS || st_i != STATUS_SUCCESS || st_w != STATUS_SUCCESS {
         if !h_wcp.is_null() {
-            let _ = handle::close(h_wcp as u64);
+            let _ = handle::close(h_wcp.as_u64());
         }
         if !h_iocp.is_null() {
-            let _ = handle::close(h_iocp as u64);
+            let _ = handle::close(h_iocp.as_u64());
         }
         if !h_mutant.is_null() {
             let _ = handle::close(h_mutant.as_u64());
@@ -3047,7 +3047,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
         NtAssociateWaitCompletionPacket(
             h_wcp,
             h_iocp,
-            h_mutant.as_raw(),
+            h_mutant,
             core::ptr::null_mut(),
             core::ptr::null_mut(),
             STATUS_SUCCESS,
@@ -3055,8 +3055,8 @@ fn ke_sync_audit() -> Result<(), &'static str> {
             &raw mut already,
         )
     };
-    let _ = handle::close(h_wcp as u64);
-    let _ = handle::close(h_iocp as u64);
+    let _ = handle::close(h_wcp.as_u64());
+    let _ = handle::close(h_iocp.as_u64());
     let _ = handle::close(h_mutant.as_u64());
     if st_assoc != STATUS_OBJECT_TYPE_MISMATCH {
         return Err("NtAssociateWaitCompletionPacket did not reject MUTANT_TYPE");
@@ -4475,7 +4475,6 @@ fn ps_audit() -> Result<(), &'static str> {
 fn tm_audit() -> Result<(), &'static str> {
     use crate::alpc;
     use crate::ob::{handle, object};
-    use core::ffi::c_void;
     use nk_ntabi::alpc::{
         ALPC_MESSAGE_SID_INFORMATION, ALPC_PORT_ATTRIBUTES, LPC_DATAGRAM, PORT_MESSAGE,
     };
@@ -4487,7 +4486,7 @@ fn tm_audit() -> Result<(), &'static str> {
     let mut forged_req: PORT_MESSAGE = unsafe { core::mem::zeroed() };
     forged_req.TotalLength = size_of::<PORT_MESSAGE>() as u16;
     forged_req.MessageId = 0x7FFF_1234;
-    let mut srv_h: *mut c_void = core::ptr::null_mut();
+    let mut srv_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: kernel-mode stack buffers.
     let st_forge = unsafe {
         alpc::NtAcceptConnectPort(
@@ -4530,7 +4529,7 @@ fn tm_audit() -> Result<(), &'static str> {
         DupObjectTypes: 0,
         Reserved: 0,
     };
-    let mut port_h: *mut c_void = core::ptr::null_mut();
+    let mut port_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: stack buffers.
     let st_cp = unsafe { alpc::NtAlpcCreatePort(&raw mut port_h, &raw const oa, &raw const pattr) };
     if st_cp != STATUS_SUCCESS {
@@ -4621,7 +4620,7 @@ fn tm_audit() -> Result<(), &'static str> {
         Ok(())
     })();
     crate::se::impersonate::PsRevertToSelf();
-    handle::close(port_h as u64);
+    handle::close(port_h.as_u64());
     alpc_sid_res?;
 
     // 3. TM-3: `NtCreateEnlistment` attaches explicit SD (and rejects bogus SD pointer).

@@ -14,7 +14,9 @@ use super::file::{self, Extra, Kind, OpenRequest};
 use crate::ob::handle::OBJ_KERNEL_HANDLE;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
-use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJECT_ATTRIBUTES};
+use nk_ntabi::ob::{
+    Handle, OBJ_CASE_INSENSITIVE, OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJECT_ATTRIBUTES,
+};
 use nk_ntabi::status::*;
 
 /// [`ZwCreateFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntcreatefile):
@@ -49,7 +51,7 @@ use nk_ntabi::status::*;
 /// Pointer parameters must satisfy `mode` (`KernelMode` or `UserMode`).
 #[allow(clippy::too_many_arguments)]
 unsafe fn create_file_inner(
-    file_handle: *mut *mut c_void,
+    file_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -144,7 +146,7 @@ unsafe fn create_file_inner(
             };
             // SAFETY: per the contract; written fault-safely when `UserMode`.
             let write = unsafe {
-                crate::svc::capture::write(file_handle, handle as *mut c_void, mode)
+                crate::svc::capture::write(file_handle, Handle::from_u64(handle), mode)
                     .and_then(|()| crate::svc::capture::write_iosb(io_status_block, iosb, mode))
             };
             if let Err(status) = write {
@@ -168,7 +170,7 @@ unsafe fn create_file_inner(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreateFile(
-    file_handle: *mut *mut c_void,
+    file_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -213,7 +215,7 @@ pub unsafe extern "C" fn NtCreateFile(
 /// # Safety
 /// As [`ZwCreateFile`].
 pub unsafe extern "C" fn NtOpenFile(
-    file_handle: *mut *mut c_void,
+    file_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -241,17 +243,14 @@ pub unsafe extern "C" fn NtOpenFile(
 /// Validate and reset an optional caller event handle (`EVENT_MODIFY_STATE`)
 /// before dispatching a file I/O request, returning the held `ObRef` so the
 /// completion path can signal it safely.
-fn prepare_io_event(
-    event: *mut c_void,
-    mode: i8,
-) -> Result<Option<crate::ob::object::ObRef>, NTSTATUS> {
+fn prepare_io_event(event: Handle, mode: i8) -> Result<Option<crate::ob::object::ObRef>, NTSTATUS> {
     const EVENT_MODIFY_STATE: u32 = 0x0002;
     if event.is_null() {
         return Ok(None);
     }
     // Strip bit 0 (suppress-IOCP flag) when resolving the event handle (IO-2).
     let (ev, _) = crate::ob::handle::reference_for(
-        (event as u64) & !1,
+        event.as_u64() & !1,
         Some(&raw const crate::ob::object::EVENT_TYPE),
         EVENT_MODIFY_STATE,
         crate::svc::capture::handle_mode(mode),
@@ -315,8 +314,8 @@ impl Drop for SyncFileLock {
 #[allow(clippy::too_many_arguments)]
 unsafe fn nt_transfer_file(
     major: u8,
-    file_handle: *mut c_void,
-    event: *mut c_void,
+    file_handle: Handle,
+    event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -349,11 +348,14 @@ unsafe fn nt_transfer_file(
             Err(st) => return st,
         }
     };
-    let (file_ref, granted) =
-        match file::reference_file_for_io(file_handle as u64, mode, file::transfer_needs(major)) {
-            Ok(found) => found,
-            Err(st) => return st,
-        };
+    let (file_ref, granted) = match file::reference_file_for_io(
+        file_handle.as_u64(),
+        mode,
+        file::transfer_needs(major),
+    ) {
+        Ok(found) => found,
+        Err(st) => return st,
+    };
     let fo = file_ref.as_ptr();
     // SAFETY: `file_ref` keeps `fo` alive.
     let is_sync = unsafe { (*fo).Flags & FO_SYNCHRONOUS_IO != 0 };
@@ -362,7 +364,7 @@ unsafe fn nt_transfer_file(
         len: length as usize,
     };
     if !is_sync {
-        let ev_opt = (!event.is_null()).then_some(event as u64);
+        let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: per the contract; consumes `file_ref`.
         return match unsafe {
             file::transfer_referenced_async(
@@ -433,8 +435,8 @@ unsafe fn nt_transfer_file(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtReadFile(
-    file_handle: *mut c_void,
-    event: *mut c_void,
+    file_handle: Handle,
+    event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -536,8 +538,8 @@ pub unsafe extern "C" fn NtQueryAttributesFile(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtWriteFile(
-    file_handle: *mut c_void,
-    event: *mut c_void,
+    file_handle: Handle,
+    event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -567,7 +569,7 @@ pub unsafe extern "C" fn NtWriteFile(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQueryVolumeInformationFile(
-    file_handle: *mut c_void,
+    file_handle: Handle,
     io_status_block: *mut IO_STATUS_BLOCK,
     fs_information: *mut u8,
     length: u32,
@@ -586,7 +588,7 @@ pub unsafe extern "C" fn NtQueryVolumeInformationFile(
         address: fs_information.addr(),
         len: length as usize,
     };
-    match file::query_volume_information_as(file_handle as u64, fs_information_class, out, mode) {
+    match file::query_volume_information_as(file_handle.as_u64(), fs_information_class, out, mode) {
         Ok(r) => {
             let iosb = IO_STATUS_BLOCK {
                 Status: r.status,
@@ -609,7 +611,7 @@ pub unsafe extern "C" fn NtQueryVolumeInformationFile(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetVolumeInformationFile(
-    file_handle: *mut c_void,
+    file_handle: Handle,
     io_status_block: *mut IO_STATUS_BLOCK,
     fs_information: *const u8,
     length: u32,
@@ -628,7 +630,7 @@ pub unsafe extern "C" fn NtSetVolumeInformationFile(
         address: fs_information.addr(),
         len: length as usize,
     };
-    match file::set_volume_information_as(file_handle as u64, fs_information_class, input, mode) {
+    match file::set_volume_information_as(file_handle.as_u64(), fs_information_class, input, mode) {
         Ok(r) => {
             let iosb = IO_STATUS_BLOCK {
                 Status: r.status,
@@ -652,7 +654,7 @@ pub unsafe extern "C" fn NtSetVolumeInformationFile(
 /// Pointer parameters must be valid for kernel mode.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn IoCreateFile(
-    file_handle: *mut *mut c_void,
+    file_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -697,7 +699,7 @@ pub unsafe extern "C" fn IoCreateFile(
 /// As [`IoCreateFile`].
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn IoCreateFileEx(
-    file_handle: *mut *mut c_void,
+    file_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -820,7 +822,7 @@ pub unsafe extern "C" fn IoCreateFileEx(
 /// Pointer parameters must be valid for kernel mode.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn IoCreateFileSpecifyDeviceObjectHint(
-    file_handle: *mut *mut c_void,
+    file_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -883,7 +885,7 @@ pub unsafe extern "C" fn IoQueryInformationByName(
 ) -> NTSTATUS {
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SHARE_VALID_FLAGS: u32 = 0x7;
-    let mut handle = core::ptr::null_mut();
+    let mut handle = Handle::NULL;
     let mut iosb = IO_STATUS_BLOCK {
         Status: 0,
         Information: 0,
@@ -916,7 +918,7 @@ pub unsafe extern "C" fn IoQueryInformationByName(
             file_information_class,
         )
     };
-    let _ = crate::ob::handle::close(handle as u64);
+    let _ = crate::ob::handle::close(handle.as_u64());
     query_st
 }
 
@@ -931,8 +933,8 @@ fn io_error_to_status(e: file::IoError) -> NTSTATUS {
 #[allow(clippy::too_many_arguments)]
 unsafe fn nt_control_file(
     is_fsctl: bool,
-    file_handle: *mut c_void,
-    event: *mut c_void,
+    file_handle: Handle,
+    event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -951,7 +953,7 @@ unsafe fn nt_control_file(
     ) {
         return st;
     }
-    let h = file_handle as u64;
+    let h = file_handle.as_u64();
     let input = file::Buffer {
         address: input_buffer.addr(),
         len: input_buffer_length as usize,
@@ -973,7 +975,7 @@ unsafe fn nt_control_file(
             Err(st) => return st,
         };
     if !is_fsctl {
-        let ev_opt = (!event.is_null()).then_some(event as u64);
+        let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: per the contract; `file_ref` holds a live `FILE_OBJECT`.
         match unsafe {
             file::try_fast_device_control(
@@ -982,7 +984,7 @@ unsafe fn nt_control_file(
                 input,
                 output,
                 ev_opt,
-                event.expose_provenance(),
+                event.as_raw().expose_provenance(),
                 apc_routine.expose_provenance(),
                 apc_context.expose_provenance(),
                 mode,
@@ -1049,7 +1051,7 @@ unsafe fn nt_control_file(
         st
     };
     if !is_sync {
-        let ev_opt = (!event.is_null()).then_some(event as u64);
+        let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: per the contract; consumes `file_ref`.
         return log_ioctl_miss(
             match unsafe {
@@ -1125,8 +1127,8 @@ unsafe fn nt_control_file(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtDeviceIoControlFile(
-    file_handle: *mut c_void,
-    event: *mut c_void,
+    file_handle: Handle,
+    event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -1160,8 +1162,8 @@ pub unsafe extern "C" fn NtDeviceIoControlFile(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtFsControlFile(
-    file_handle: *mut c_void,
-    event: *mut c_void,
+    file_handle: Handle,
+    event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -1194,7 +1196,7 @@ pub unsafe extern "C" fn NtFsControlFile(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQueryInformationFile(
-    file_handle: *mut c_void,
+    file_handle: Handle,
     io_status_block: *mut IO_STATUS_BLOCK,
     file_information: *mut u8,
     length: u32,
@@ -1218,7 +1220,7 @@ pub unsafe extern "C" fn NtQueryInformationFile(
             | FILE_ALIGNMENT_INFORMATION
     ) {
         let (held, info) = match crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
-            nk_ntabi::ob::Handle::from_u64(file_handle as u64),
+            file_handle,
             0,
             crate::svc::capture::handle_mode(mode),
         ) {
@@ -1315,7 +1317,7 @@ pub unsafe extern "C" fn NtQueryInformationFile(
     // SAFETY: per the contract; `query_information_as` validates handle first,
     // probes user buffer, and enforces bounded system-buffer allocation.
     match unsafe {
-        file::query_information_as(file_handle as u64, file_information_class, out, mode)
+        file::query_information_as(file_handle.as_u64(), file_information_class, out, mode)
     } {
         Ok(r) => {
             let iosb = IO_STATUS_BLOCK {
@@ -1338,7 +1340,7 @@ pub unsafe extern "C" fn NtQueryInformationFile(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetInformationFile(
-    file_handle: *mut c_void,
+    file_handle: Handle,
     io_status_block: *mut IO_STATUS_BLOCK,
     file_information: *const u8,
     length: u32,
@@ -1371,7 +1373,7 @@ pub unsafe extern "C" fn NtSetInformationFile(
             | FILE_IO_COMPLETION_NOTIFICATION_CLASS
     ) {
         let (held, info) = match crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
-            nk_ntabi::ob::Handle::from_u64(file_handle as u64),
+            file_handle,
             0,
             crate::svc::capture::handle_mode(mode),
         ) {
@@ -1515,7 +1517,7 @@ pub unsafe extern "C" fn NtSetInformationFile(
     // SAFETY: per the contract; `set_information_as` validates handle + access first,
     // probes user buffer, and enforces bounded system-buffer allocation.
     match unsafe {
-        file::set_information_as(file_handle as u64, file_information_class, input, mode)
+        file::set_information_as(file_handle.as_u64(), file_information_class, input, mode)
     } {
         Ok(r) => {
             let iosb = IO_STATUS_BLOCK {
@@ -1539,8 +1541,8 @@ pub unsafe extern "C" fn NtSetInformationFile(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtQueryDirectoryFile(
-    file_handle: *mut c_void,
-    event: *mut c_void,
+    file_handle: Handle,
+    event: Handle,
     _apc_routine: *const c_void,
     _apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -1579,8 +1581,8 @@ pub unsafe extern "C" fn NtQueryDirectoryFile(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtQueryDirectoryFileEx(
-    file_handle: *mut c_void,
-    event: *mut c_void,
+    file_handle: Handle,
+    event: Handle,
     _apc_routine: *const c_void,
     _apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -1624,8 +1626,8 @@ pub unsafe extern "C" fn NtQueryDirectoryFileEx(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn nt_query_directory_common(
-    file_handle: *mut c_void,
-    event: *mut c_void,
+    file_handle: Handle,
+    event: Handle,
     io_status_block: *mut IO_STATUS_BLOCK,
     file_information: *mut u8,
     length: u32,
@@ -1663,7 +1665,7 @@ unsafe fn nt_query_directory_common(
     // probes user buffer, and runs with `RequestorMode = mode`.
     match unsafe {
         file::query_directory_as(
-            file_handle as u64,
+            file_handle.as_u64(),
             file_information_class,
             pattern.as_deref(),
             flags,
@@ -1698,8 +1700,8 @@ unsafe fn nt_query_directory_common(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtNotifyChangeDirectoryFile(
-    file_handle: *mut c_void,
-    event: *mut c_void,
+    file_handle: Handle,
+    event: Handle,
     apc_routine: *mut c_void,
     apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -1731,8 +1733,8 @@ pub unsafe extern "C" fn NtNotifyChangeDirectoryFile(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtNotifyChangeDirectoryFileEx(
-    file_handle: *mut c_void,
-    event: *mut c_void,
+    file_handle: Handle,
+    event: Handle,
     apc_routine: *mut c_void,
     apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -1765,8 +1767,8 @@ pub unsafe extern "C" fn NtNotifyChangeDirectoryFileEx(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn nt_notify_directory_common(
-    file_handle: *mut c_void,
-    event: *mut c_void,
+    file_handle: Handle,
+    event: Handle,
     apc_routine: *mut c_void,
     apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -1789,14 +1791,14 @@ unsafe fn nt_notify_directory_common(
         address: buffer.addr(),
         len: length as usize,
     };
-    let h = file_handle as u64;
+    let h = file_handle.as_u64();
     let is_async =
         file::reference_file_for_io(h, mode, file::Needs::All(0)).is_ok_and(|(fo, _)| {
             // SAFETY: `fo` keeps `FILE_OBJECT` alive.
             unsafe { ((*fo.as_ptr()).Flags & FO_SYNCHRONOUS_IO) == 0 }
         });
     if is_async {
-        let ev_opt = (!event.is_null()).then_some(event as u64);
+        let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: per caller contract; async path probes user pointers.
         return match unsafe {
             file::notify_directory_async(
@@ -1848,7 +1850,7 @@ unsafe fn nt_notify_directory_common(
 /// # Safety
 /// `io_status_block` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtFlushBuffersFile(
-    file_handle: *mut c_void,
+    file_handle: Handle,
     io_status_block: *mut IO_STATUS_BLOCK,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
@@ -1860,7 +1862,7 @@ pub unsafe extern "C" fn NtFlushBuffersFile(
     ) {
         return st;
     }
-    match file::flush_as(file_handle as u64, mode) {
+    match file::flush_as(file_handle.as_u64(), mode) {
         Ok(r) => {
             let iosb = IO_STATUS_BLOCK {
                 Status: r.status,
@@ -1882,7 +1884,7 @@ pub unsafe extern "C" fn NtFlushBuffersFile(
 /// # Safety
 /// `io_status_block` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtFlushBuffersFileEx(
-    file_handle: *mut c_void,
+    file_handle: Handle,
     _flags: u32,
     _parameters: *const c_void,
     _parameters_size: u32,
@@ -2027,12 +2029,12 @@ pub unsafe extern "C" fn NtDeleteFile(object_attributes: *const OBJECT_ATTRIBUTE
 /// # Safety
 /// `io_status_block` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCancelIoFile(
-    file_handle: *mut c_void,
+    file_handle: Handle,
     io_status_block: *mut IO_STATUS_BLOCK,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
     let (held, _) = match crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
-        nk_ntabi::ob::Handle::from_u64(file_handle as u64),
+        file_handle,
         0,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -2060,13 +2062,13 @@ pub unsafe extern "C" fn NtCancelIoFile(
 /// # Safety
 /// `io_status_block` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCancelIoFileEx(
-    file_handle: *mut c_void,
+    file_handle: Handle,
     io_request_to_cancel: *mut IO_STATUS_BLOCK,
     io_status_block: *mut IO_STATUS_BLOCK,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
     let (held, _) = match crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
-        nk_ntabi::ob::Handle::from_u64(file_handle as u64),
+        file_handle,
         0,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -2099,14 +2101,14 @@ pub unsafe extern "C" fn NtCancelIoFileEx(
 /// # Safety
 /// `io_status_block` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCancelSynchronousIoFile(
-    thread_handle: *mut c_void,
+    thread_handle: Handle,
     io_request_to_cancel: *mut IO_STATUS_BLOCK,
     io_status_block: *mut IO_STATUS_BLOCK,
 ) -> NTSTATUS {
     const THREAD_TERMINATE: u32 = 0x0001;
     let mode = crate::svc::capture::mode();
     let (thread_ref, _) = match crate::ob::handle::reference_for(
-        thread_handle as u64,
+        thread_handle.as_u64(),
         Some(&raw const crate::ob::object::THREAD_TYPE),
         THREAD_TERMINATE,
         crate::svc::capture::handle_mode(mode),
@@ -2145,7 +2147,7 @@ pub unsafe extern "C" fn NtCancelSynchronousIoFile(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtCreateNamedPipeFile(
-    file_handle: *mut *mut c_void,
+    file_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -2227,7 +2229,7 @@ pub unsafe extern "C" fn NtCreateNamedPipeFile(
             };
             // SAFETY: per the contract.
             let write = unsafe {
-                crate::svc::capture::write(file_handle, handle as *mut c_void, mode)
+                crate::svc::capture::write(file_handle, Handle::from_u64(handle), mode)
                     .and_then(|()| crate::svc::capture::write_iosb(io_status_block, iosb, mode))
             };
             if let Err(st) = write {
@@ -2247,8 +2249,8 @@ pub unsafe extern "C" fn NtCreateNamedPipeFile(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtLockFile(
-    file_handle: *mut c_void,
-    event: *mut c_void,
+    file_handle: Handle,
+    event: Handle,
     _apc_routine: *const c_void,
     _apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -2288,7 +2290,15 @@ pub unsafe extern "C" fn NtLockFile(
     if exclusive_lock != 0 {
         flags |= SL_EXCLUSIVE_LOCK;
     }
-    match file::lock_control_as(file_handle as u64, IRP_MN_LOCK, flags, off, len, key, mode) {
+    match file::lock_control_as(
+        file_handle.as_u64(),
+        IRP_MN_LOCK,
+        flags,
+        off,
+        len,
+        key,
+        mode,
+    ) {
         Ok(r) => {
             let iosb = IO_STATUS_BLOCK {
                 Status: r.status,
@@ -2315,7 +2325,7 @@ pub unsafe extern "C" fn NtLockFile(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtUnlockFile(
-    file_handle: *mut c_void,
+    file_handle: Handle,
     io_status_block: *mut IO_STATUS_BLOCK,
     byte_offset: *const i64,
     length: *const i64,
@@ -2341,7 +2351,7 @@ pub unsafe extern "C" fn NtUnlockFile(
         Err(st) => return st,
     };
     match file::lock_control_as(
-        file_handle as u64,
+        file_handle.as_u64(),
         IRP_MN_UNLOCK_SINGLE,
         0,
         off,
@@ -2372,7 +2382,7 @@ pub unsafe extern "C" fn NtUnlockFile(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtQueryEaFile(
-    file_handle: *mut c_void,
+    file_handle: Handle,
     io_status_block: *mut IO_STATUS_BLOCK,
     buffer: *mut u8,
     length: u32,
@@ -2418,7 +2428,7 @@ pub unsafe extern "C" fn NtQueryEaFile(
         len: length as usize,
     };
     match file::query_ea_as(
-        file_handle as u64,
+        file_handle.as_u64(),
         out,
         return_single_entry != 0,
         captured_list.as_deref(),
@@ -2448,7 +2458,7 @@ pub unsafe extern "C" fn NtQueryEaFile(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetEaFile(
-    file_handle: *mut c_void,
+    file_handle: Handle,
     io_status_block: *mut IO_STATUS_BLOCK,
     buffer: *const u8,
     length: u32,
@@ -2483,7 +2493,7 @@ pub unsafe extern "C" fn NtSetEaFile(
         let _ = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) };
         return status;
     }
-    match file::set_ea_captured(file_handle as u64, &captured, mode) {
+    match file::set_ea_captured(file_handle.as_u64(), &captured, mode) {
         Ok(r) => {
             let iosb = IO_STATUS_BLOCK {
                 Status: r.status,
@@ -2507,7 +2517,7 @@ pub unsafe extern "C" fn NtSetEaFile(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtQueryQuotaInformationFile(
-    file_handle: *mut c_void,
+    file_handle: Handle,
     io_status_block: *mut IO_STATUS_BLOCK,
     buffer: *mut u8,
     length: u32,
@@ -2554,7 +2564,7 @@ pub unsafe extern "C" fn NtQueryQuotaInformationFile(
         len: length as usize,
     };
     match file::query_quota_as(
-        file_handle as u64,
+        file_handle.as_u64(),
         out,
         return_single_entry != 0,
         captured_sids.as_deref(),
@@ -2584,7 +2594,7 @@ pub unsafe extern "C" fn NtQueryQuotaInformationFile(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetQuotaInformationFile(
-    file_handle: *mut c_void,
+    file_handle: Handle,
     io_status_block: *mut IO_STATUS_BLOCK,
     buffer: *const u8,
     length: u32,
@@ -2619,7 +2629,7 @@ pub unsafe extern "C" fn NtSetQuotaInformationFile(
         let _ = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) };
         return status;
     }
-    match file::set_quota_captured(file_handle as u64, &captured, mode) {
+    match file::set_quota_captured(file_handle.as_u64(), &captured, mode) {
         Ok(r) => {
             let iosb = IO_STATUS_BLOCK {
                 Status: r.status,
@@ -2646,8 +2656,8 @@ pub unsafe extern "C" fn NtSetQuotaInformationFile(
 #[allow(clippy::too_many_arguments)]
 unsafe fn scatter_gather_io(
     major: u8,
-    file_handle: *mut c_void,
-    event: *mut c_void,
+    file_handle: Handle,
+    event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -2714,8 +2724,8 @@ unsafe fn scatter_gather_io(
         }
         segs.push(seg);
     }
-    let h = file_handle as u64;
-    let ev_opt = (!event.is_null()).then_some(event as u64);
+    let h = file_handle.as_u64();
+    let ev_opt = (!event.is_null()).then_some(event.as_u64());
     // SAFETY: handle access, full-range offset overflow, and segment probes
     // are validated before dispatch; single IRP handles event/APC/IOCP.
     match unsafe {
@@ -2742,8 +2752,8 @@ unsafe fn scatter_gather_io(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtReadFileScatter(
-    file_handle: *mut c_void,
-    event: *mut c_void,
+    file_handle: Handle,
+    event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
@@ -2774,8 +2784,8 @@ pub unsafe extern "C" fn NtReadFileScatter(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtWriteFileGather(
-    file_handle: *mut c_void,
-    event: *mut c_void,
+    file_handle: Handle,
+    event: Handle,
     apc_routine: *const c_void,
     apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,

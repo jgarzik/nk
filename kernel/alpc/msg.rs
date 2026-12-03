@@ -20,7 +20,7 @@ use core::mem::size_of;
 use nk_alpc::{MessageId, PortId};
 use nk_ntabi::alpc::*;
 use nk_ntabi::ke::DISPATCHER_HEADER;
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
 use nk_ntabi::user::CLIENT_ID;
 use nk_ob::handles::Attributes;
@@ -529,7 +529,7 @@ pub(super) unsafe fn send_wait_receive_core(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtAlpcSendWaitReceivePort(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     flags: u32,
     send_message: *const PORT_MESSAGE,
     send_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
@@ -566,7 +566,7 @@ pub unsafe extern "C" fn NtAlpcSendWaitReceivePort(
 /// # Safety
 /// `message_context` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAlpcCancelMessage(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     _flags: u32,
     message_context: *mut ALPC_CONTEXT_ATTR,
 ) -> NTSTATUS {
@@ -601,7 +601,7 @@ pub unsafe extern "C" fn NtAlpcCancelMessage(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAlpcQueryInformationMessage(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     port_message: *const PORT_MESSAGE,
     message_information_class: u32,
     message_information: *mut c_void,
@@ -705,7 +705,7 @@ pub unsafe extern "C" fn NtAlpcQueryInformationMessage(
 /// # Safety
 /// `message` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAlpcImpersonateClientOfPort(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     message: *const PORT_MESSAGE,
     _flags: u32,
 ) -> NTSTATUS {
@@ -770,7 +770,7 @@ pub unsafe extern "C" fn NtAlpcImpersonateClientOfPort(
 /// # Safety
 /// `message` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAlpcImpersonateClientContainerOfPort(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     message: *const PORT_MESSAGE,
     flags: u32,
 ) -> NTSTATUS {
@@ -784,8 +784,8 @@ pub unsafe extern "C" fn NtAlpcImpersonateClientContainerOfPort(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAlpcOpenSenderProcess(
-    process_handle: *mut *mut c_void,
-    port_handle: *mut c_void,
+    process_handle: *mut Handle,
+    port_handle: Handle,
     port_message: *const PORT_MESSAGE,
     _flags: u32,
     desired_access: u32,
@@ -832,7 +832,8 @@ pub unsafe extern "C" fn NtAlpcOpenSenderProcess(
         Err(st) => return st,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { capture::write(process_handle, h as *mut c_void, mode) } {
+    let wr = unsafe { capture::write(process_handle, Handle::from_u64(h), mode) };
+    if let Err(st) = wr {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
@@ -845,8 +846,8 @@ pub unsafe extern "C" fn NtAlpcOpenSenderProcess(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAlpcOpenSenderThread(
-    thread_handle: *mut *mut c_void,
-    port_handle: *mut c_void,
+    thread_handle: *mut Handle,
+    port_handle: Handle,
     port_message: *const PORT_MESSAGE,
     _flags: u32,
     desired_access: u32,
@@ -894,7 +895,8 @@ pub unsafe extern "C" fn NtAlpcOpenSenderThread(
         Err(st) => return st,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { capture::write(thread_handle, h as *mut c_void, mode) } {
+    let wr = unsafe { capture::write(thread_handle, Handle::from_u64(h), mode) };
+    if let Err(st) = wr {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }

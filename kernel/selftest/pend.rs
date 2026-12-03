@@ -498,8 +498,8 @@ fn cancel_sync_io(opened: u64) -> Result<u32, &'static str> {
                 .thread_ptr
                 .store(thread::current().addr(), Ordering::Release);
             let st = zwfile::NtDeviceIoControlFile(
-                (*ctx).handle as *mut c_void,
-                core::ptr::null_mut(),
+                nk_ntabi::ob::Handle::from_u64((*ctx).handle),
+                nk_ntabi::ob::Handle::NULL,
                 core::ptr::null(),
                 core::ptr::null_mut(),
                 &raw mut (*ctx).iosb,
@@ -556,7 +556,7 @@ fn cancel_sync_io(opened: u64) -> Result<u32, &'static str> {
     // SAFETY: kernel-mode call with valid thread handle and local IOSBs.
     let cancel_st = unsafe {
         zwfile::NtCancelSynchronousIoFile(
-            th_handle as *mut c_void,
+            nk_ntabi::ob::Handle::from_raw(th_handle as *mut c_void),
             &raw mut ctx.iosb,
             &raw mut cancel_iosb,
         )

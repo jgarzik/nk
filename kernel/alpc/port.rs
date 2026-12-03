@@ -21,7 +21,7 @@ use core::mem::size_of;
 use nk_alpc::{MessageId, PortId, ViewTransfer};
 use nk_ntabi::alpc::*;
 use nk_ntabi::io::UNICODE_STRING;
-use nk_ntabi::ob::{OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES};
+use nk_ntabi::ob::{Handle, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
 
 /// Bind `obj`'s body pointer to `port_id` under `STATE` and signal its `ready`
@@ -45,7 +45,7 @@ fn bind_port_body(port_id: PortId, obj: &ObRef<AlpcPort>) {
 /// # Safety
 /// `port_handle` must satisfy `mode`.
 pub(super) unsafe fn create_port_with_params(
-    port_handle: *mut *mut c_void,
+    port_handle: *mut Handle,
     oa: Option<capture::CapturedObjectAttributes>,
     flags: u32,
     max_len: usize,
@@ -157,7 +157,8 @@ pub(super) unsafe fn create_port_with_params(
         Err(st) => return st,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { capture::write(port_handle, h as *mut c_void, mode) } {
+    let wr = unsafe { capture::write(port_handle, Handle::from_u64(h), mode) };
+    if let Err(st) = wr {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
@@ -173,7 +174,7 @@ pub(super) unsafe fn create_port_with_params(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAlpcCreatePort(
-    port_handle: *mut *mut c_void,
+    port_handle: *mut Handle,
     object_attributes: *const OBJECT_ATTRIBUTES,
     port_attributes: *const ALPC_PORT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -426,7 +427,7 @@ pub(super) fn connect_core(req: ConnectRequest<'_>) -> Result<ConnectedPort, NTS
 /// Pointer parameters must satisfy `mode`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn connect_port_common(
-    port_handle: *mut *mut c_void,
+    port_handle: *mut Handle,
     root: *mut c_void,
     name: &[u16],
     oa_attrs: u32,
@@ -554,7 +555,8 @@ unsafe fn connect_port_common(
             }
         };
         // SAFETY: per the contract.
-        if let Err(st) = unsafe { capture::write(port_handle, h as *mut c_void, mode) } {
+        let wr = unsafe { capture::write(port_handle, Handle::from_u64(h), mode) };
+        if let Err(st) = wr {
             let _ = handle::close_for(h, capture::handle_mode(mode));
             return st;
         }
@@ -619,7 +621,8 @@ unsafe fn connect_port_common(
                 Err(st) => return st,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { capture::write(port_handle, h as *mut c_void, mode) } {
+            let wr = unsafe { capture::write(port_handle, Handle::from_u64(h), mode) };
+            if let Err(st) = wr {
                 let _ = handle::close_for(h, capture::handle_mode(mode));
                 return st;
             }
@@ -663,7 +666,7 @@ unsafe fn connect_port_common(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtAlpcConnectPort(
-    port_handle: *mut *mut c_void,
+    port_handle: *mut Handle,
     port_name: *const UNICODE_STRING,
     object_attributes: *const OBJECT_ATTRIBUTES,
     port_attributes: *const ALPC_PORT_ATTRIBUTES,
@@ -716,7 +719,7 @@ pub unsafe extern "C" fn NtAlpcConnectPort(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtAlpcConnectPortEx(
-    port_handle: *mut *mut c_void,
+    port_handle: *mut Handle,
     connection_port_oa: *const OBJECT_ATTRIBUTES,
     client_port_oa: *const OBJECT_ATTRIBUTES,
     port_attributes: *const ALPC_PORT_ATTRIBUTES,
@@ -775,7 +778,7 @@ pub unsafe extern "C" fn NtAlpcConnectPortEx(
 /// `port_handle` satisfies `mode`.
 pub(super) unsafe fn finish_accept_server_port(
     srv_id_opt: Option<PortId>,
-    port_handle: *mut *mut c_void,
+    port_handle: *mut Handle,
     oa_attrs: u32,
     ready_wake: ReadyWake,
     mode: i8,
@@ -798,7 +801,8 @@ pub(super) unsafe fn finish_accept_server_port(
             }
         };
         // SAFETY: per the contract.
-        if let Err(st) = unsafe { capture::write(port_handle, h as *mut c_void, mode) } {
+        let wr = unsafe { capture::write(port_handle, Handle::from_u64(h), mode) };
+        if let Err(st) = wr {
             let _ = handle::close_for(h, capture::handle_mode(mode));
             ready_wake.fire();
             return st;
@@ -814,8 +818,8 @@ pub(super) unsafe fn finish_accept_server_port(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtAlpcAcceptConnectPort(
-    port_handle: *mut *mut c_void,
-    connection_port_handle: *mut c_void,
+    port_handle: *mut Handle,
+    connection_port_handle: Handle,
     _flags: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     port_attributes: *const ALPC_PORT_ATTRIBUTES,
@@ -903,7 +907,7 @@ pub unsafe extern "C" fn NtAlpcAcceptConnectPort(
 }
 
 /// `NtAlpcDisconnectPort`: disconnect an ALPC port and notify peers/waiters.
-pub extern "C" fn NtAlpcDisconnectPort(port_handle: *mut c_void, _flags: u32) -> NTSTATUS {
+pub extern "C" fn NtAlpcDisconnectPort(port_handle: Handle, _flags: u32) -> NTSTATUS {
     let mode = capture::mode();
     let (_obj, port_id) = match ref_port(port_handle, mode) {
         Ok(r) => r,
@@ -928,7 +932,7 @@ pub extern "C" fn NtAlpcDisconnectPort(port_handle: *mut c_void, _flags: u32) ->
 /// # Safety
 /// `port_information` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAlpcSetInformation(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     port_information_class: u32,
     port_information: *const c_void,
     length: u32,
@@ -1097,7 +1101,7 @@ pub unsafe extern "C" fn NtAlpcSetInformation(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAlpcQueryInformation(
-    port_handle: *mut c_void,
+    port_handle: Handle,
     port_information_class: u32,
     port_information: *mut c_void,
     length: u32,
@@ -1181,7 +1185,7 @@ pub unsafe extern "C" fn NtAlpcQueryInformation(
 
 /// `NtRegisterThreadTerminatePort`: register `port_handle` to receive an
 /// `LPC_CLIENT_DIED` notification when the current thread terminates.
-pub extern "C" fn NtRegisterThreadTerminatePort(port_handle: *mut c_void) -> NTSTATUS {
+pub extern "C" fn NtRegisterThreadTerminatePort(port_handle: Handle) -> NTSTATUS {
     let mode = capture::mode();
     let (_port_obj, port_id) = match ref_port(port_handle, mode) {
         Ok(r) => r,
@@ -1206,7 +1210,7 @@ pub fn notify_thread_terminated(thread_addr: usize) {
 
 /// `NtSetDefaultHardErrorPort`: register the system default hard-error port
 /// (called by `csrss.exe` during initialization).
-pub extern "C" fn NtSetDefaultHardErrorPort(default_hard_error_port: *mut c_void) -> NTSTATUS {
+pub extern "C" fn NtSetDefaultHardErrorPort(default_hard_error_port: Handle) -> NTSTATUS {
     let mode = capture::mode();
     let (_port_obj, port_id) = match ref_port(default_hard_error_port, mode) {
         Ok(r) => r,

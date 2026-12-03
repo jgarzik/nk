@@ -21,6 +21,7 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ex::wnf;
 use nk_ntabi::ke::KEVENT;
+use nk_ntabi::ob::Handle;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL,
     STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NO_MORE_ENTRIES,
@@ -1153,7 +1154,7 @@ pub unsafe extern "C" fn NtGetCompleteWnfStateSubscription(
 
 /// `NtSetWnfProcessNotificationEvent`: bind (or clear) the calling process's
 /// WNF notification `KEVENT` handle.
-pub extern "C" fn NtSetWnfProcessNotificationEvent(notification_event: *mut c_void) -> NTSTATUS {
+pub extern "C" fn NtSetWnfProcessNotificationEvent(notification_event: Handle) -> NTSTATUS {
     let hmode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
     let pid = caller_pid();
     if notification_event.is_null() {
@@ -1168,7 +1169,7 @@ pub extern "C" fn NtSetWnfProcessNotificationEvent(notification_event: *mut c_vo
         return STATUS_SUCCESS;
     }
     let ev_ref = match crate::ob::handle::reference_typed::<nk_ntabi::ke::KEVENT>(
-        nk_ntabi::ob::Handle::from_raw(notification_event),
+        notification_event,
         0x2,
         hmode,
     ) {

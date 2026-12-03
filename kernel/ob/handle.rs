@@ -1613,16 +1613,16 @@ mod embedded_tests {
             SecurityDescriptor: core::ptr::null_mut(),
             SecurityQualityOfService: core::ptr::null_mut(),
         };
-        let mut key = core::ptr::null_mut();
+        let mut key = nk_ntabi::ob::Handle::NULL;
         // SAFETY: locals that outlive the call.
         let opened =
             unsafe { crate::cm::ZwOpenKey(&raw mut key, 0x8000_0000, &raw const attributes) };
         // Asked of the entry by the name user mode can use.
-        let own = key as u64 & !nk_ntabi::ob::KERNEL_HANDLE;
+        let own = key.as_u64() & !nk_ntabi::ob::KERNEL_HANDLE;
         let information = by_handle(own, 0x0002_0019, USER_MODE);
         let refused = by_handle(own, 0x2, USER_MODE).0;
         looked += 2;
-        close(key as u64);
+        close(key.as_u64());
         drop(path);
         if opened != STATUS_SUCCESS
             || (information.0, information.2) != (STATUS_SUCCESS, [0, 0x0002_0019])

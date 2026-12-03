@@ -365,13 +365,13 @@ pub fn init() -> Result<(), &'static str> {
         SecurityDescriptor: core::ptr::null_mut(),
         SecurityQualityOfService: core::ptr::null_mut(),
     };
-    let mut port_h: *mut c_void = core::ptr::null_mut();
+    let mut port_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: kernel-mode call with valid stack-owned `OBJECT_ATTRIBUTES`.
     let st = unsafe { alpc::NtCreatePort(&raw mut port_h, &raw const oa, 256, 512, 0) };
     if st != STATUS_SUCCESS {
         return Err("cannot create \\SeRmCommandPort");
     }
-    RM_PORT_HANDLE.store(port_h.addr(), Ordering::Release);
+    RM_PORT_HANDLE.store(port_h.as_usize(), Ordering::Release);
 
     // 4. Spawn the kernel RM command server thread.
     let mut th_handle: *mut c_void = core::ptr::null_mut();
@@ -412,7 +412,7 @@ fn try_connect_lsa_port() {
         ContextTrackingMode: 1, // SECURITY_DYNAMIC_TRACKING
         EffectiveOnly: 1,
     };
-    let mut client_h: *mut c_void = core::ptr::null_mut();
+    let mut client_h = nk_ntabi::ob::Handle::NULL;
     let mut max_len: u32 = 0;
     // SAFETY: kernel-mode call with valid stack-owned parameters.
     let st = unsafe {
@@ -428,10 +428,10 @@ fn try_connect_lsa_port() {
         )
     };
     if crate::kd::trace_miss() {
-        kprintln!("se-rm: connect \\SeLsaCommandPort -> {st:#x} h={client_h:p}");
+        kprintln!("se-rm: connect \\SeLsaCommandPort -> {st:#x} h={client_h:?}");
     }
     if st == STATUS_SUCCESS {
-        LSA_CLIENT_PORT.store(client_h.addr(), Ordering::Release);
+        LSA_CLIENT_PORT.store(client_h.as_usize(), Ordering::Release);
     }
 }
 
@@ -441,8 +441,7 @@ fn try_connect_lsa_port() {
 /// # Safety
 /// Must be spawned by `se::rm::init` after `RM_PORT_HANDLE` is initialized.
 unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
-    let port_h =
-        core::ptr::with_exposed_provenance_mut::<c_void>(RM_PORT_HANDLE.load(Ordering::Acquire));
+    let port_h = nk_ntabi::ob::Handle::from_usize(RM_PORT_HANDLE.load(Ordering::Acquire));
     let mut recv = RmMessage::zeroed();
     let mut reply = RmMessage::zeroed();
     let mut have_reply = false;
@@ -493,7 +492,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                     );
                 }
                 let accept = u8::from(active_clients.len() < MAX_RM_CLIENTS);
-                let mut comm_h: *mut c_void = core::ptr::null_mut();
+                let mut comm_h = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: kernel-mode accept/reject on valid `LPC_CONNECTION_REQUEST`.
                 let acc = unsafe {
                     alpc::NtAcceptConnectPort(
@@ -508,14 +507,13 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                 if accept != 0 && acc == STATUS_SUCCESS {
                     let comp = alpc::NtCompleteConnectPort(comm_h);
                     if crate::kd::trace_miss() {
-                        kprintln!("se-rm: accepted h={comm_h:p} complete={comp:#x}");
+                        kprintln!("se-rm: accepted h={comm_h:?} complete={comp:#x}");
                     }
                     if comp == STATUS_SUCCESS {
-                        active_clients.push((client_pid, comm_h.addr()));
+                        active_clients.push((client_pid, comm_h.as_usize()));
                         try_connect_lsa_port();
                     } else {
-                        let _ =
-                            handle::close_for(comm_h.addr() as u64, nk_ob::handles::Mode::Kernel);
+                        let _ = handle::close_for(comm_h.as_u64(), nk_ob::handles::Mode::Kernel);
                     }
                 } else if crate::kd::trace_miss() {
                     kprintln!("se-rm: NtAcceptConnectPort failed: {acc:#x}");

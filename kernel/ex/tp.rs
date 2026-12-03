@@ -24,7 +24,7 @@ use nk_ntabi::ke::{
     DISPATCHER_HEADER, KTIMER2, KWAIT_BLOCK, WAIT_BLOCK_ACTIVE, WAIT_BLOCK_INACTIVE,
 };
 use nk_ntabi::ob::{
-    OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK, OBJ_PERMANENT, OBJECT_ATTRIBUTES,
+    Handle, OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK, OBJ_PERMANENT, OBJECT_ATTRIBUTES,
 };
 use nk_ntabi::status::*;
 use nk_ob::handles::Attributes;
@@ -179,7 +179,7 @@ fn is_dispatcher_object(ty: &object::ObjectType) -> bool {
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreateWaitCompletionPacket(
-    wcp_handle: *mut *mut c_void,
+    wcp_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -239,7 +239,8 @@ pub unsafe extern "C" fn NtCreateWaitCompletionPacket(
         Err(st) => return st,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { capture::write(wcp_handle, h as *mut c_void, mode) } {
+    let wr = unsafe { capture::write(wcp_handle, Handle::from_u64(h), mode) };
+    if let Err(st) = wr {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
@@ -253,9 +254,9 @@ pub unsafe extern "C" fn NtCreateWaitCompletionPacket(
 /// `already_signaled` is null or satisfies `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtAssociateWaitCompletionPacket(
-    wcp_handle: *mut c_void,
-    iocp_handle: *mut c_void,
-    target_handle: *mut c_void,
+    wcp_handle: Handle,
+    iocp_handle: Handle,
+    target_handle: Handle,
     key_context: *mut c_void,
     apc_context: *mut c_void,
     io_status: NTSTATUS,
@@ -264,16 +265,12 @@ pub unsafe extern "C" fn NtAssociateWaitCompletionPacket(
 ) -> NTSTATUS {
     let mode = capture::mode();
     let hmode = capture::handle_mode(mode);
-    let (wcp_ref, _) = match handle::reference_typed::<WaitCompletionPacket>(
-        nk_ntabi::ob::Handle::from_raw(wcp_handle),
-        1,
-        hmode,
-    ) {
+    let (wcp_ref, _) = match handle::reference_typed::<WaitCompletionPacket>(wcp_handle, 1, hmode) {
         Ok(found) => found,
         Err(st) => return st,
     };
     let (iocp_ref, _) = match handle::reference_typed::<completion::IoCompletion>(
-        nk_ntabi::ob::Handle::from_raw(iocp_handle),
+        iocp_handle,
         IO_COMPLETION_MODIFY_STATE,
         hmode,
     ) {
@@ -281,7 +278,7 @@ pub unsafe extern "C" fn NtAssociateWaitCompletionPacket(
         Err(st) => return st,
     };
     let (target_ref, _) =
-        match handle::reference_for(target_handle as u64, None, 0x0010_0000, hmode) {
+        match handle::reference_for(target_handle.as_u64(), None, 0x0010_0000, hmode) {
             Ok(found) => found,
             Err(st) => return st,
         };
@@ -397,15 +394,11 @@ pub unsafe extern "C" fn NtAssociateWaitCompletionPacket(
 
 /// `NtCancelWaitCompletionPacket`: cancel an active association.
 pub extern "C" fn NtCancelWaitCompletionPacket(
-    wcp_handle: *mut c_void,
+    wcp_handle: Handle,
     _remove_signaled_packet: u8,
 ) -> NTSTATUS {
     let mode = capture::handle_mode(capture::mode());
-    let (wcp_ref, _) = match handle::reference_typed::<WaitCompletionPacket>(
-        nk_ntabi::ob::Handle::from_raw(wcp_handle),
-        1,
-        mode,
-    ) {
+    let (wcp_ref, _) = match handle::reference_typed::<WaitCompletionPacket>(wcp_handle, 1, mode) {
         Ok(found) => found,
         Err(st) => return st,
     };
@@ -508,7 +501,7 @@ pub unsafe extern "C" fn timer2_deleted(body: *mut c_void) {
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreateTimer2(
-    timer_handle: *mut *mut c_void,
+    timer_handle: *mut Handle,
     _reserved1: *mut c_void,
     object_attributes: *const OBJECT_ATTRIBUTES,
     attributes: u32,
@@ -568,7 +561,8 @@ pub unsafe extern "C" fn NtCreateTimer2(
         Err(st) => return st,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { capture::write(timer_handle, h as *mut c_void, mode) } {
+    let wr = unsafe { capture::write(timer_handle, Handle::from_u64(h), mode) };
+    if let Err(st) = wr {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
@@ -580,7 +574,7 @@ pub unsafe extern "C" fn NtCreateTimer2(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetTimer2(
-    timer_handle: *mut c_void,
+    timer_handle: Handle,
     due_time: *const i64,
     period: *const i64,
     _parameters: *const c_void,
@@ -607,7 +601,7 @@ pub unsafe extern "C" fn NtSetTimer2(
         return STATUS_INVALID_PARAMETER;
     }
     let (held, _) = match handle::reference_typed::<UserTimer2>(
-        nk_ntabi::ob::Handle::from_raw(timer_handle),
+        timer_handle,
         TIMER_MODIFY_STATE,
         capture::handle_mode(mode),
     ) {
@@ -631,19 +625,16 @@ pub unsafe extern "C" fn NtSetTimer2(
 /// # Safety
 /// `parameters` is null or satisfies `PreviousMode`.
 pub unsafe extern "C" fn NtCancelTimer2(
-    timer_handle: *mut c_void,
+    timer_handle: Handle,
     _parameters: *mut c_void,
 ) -> NTSTATUS {
     const TIMER_MODIFY_STATE: u32 = 0x2;
     let mode = capture::handle_mode(capture::mode());
-    let (held, _) = match handle::reference_typed::<UserTimer2>(
-        nk_ntabi::ob::Handle::from_raw(timer_handle),
-        TIMER_MODIFY_STATE,
-        mode,
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
+    let (held, _) =
+        match handle::reference_typed::<UserTimer2>(timer_handle, TIMER_MODIFY_STATE, mode) {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
     // SAFETY: `held` keeps the `KTIMER2` alive.
     unsafe {
         timer2::KeCancelTimer2(held.as_ptr().cast::<KTIMER2>(), core::ptr::null_mut());
@@ -657,7 +648,7 @@ pub unsafe extern "C" fn NtCancelTimer2(
 /// # Safety
 /// `timer_handle` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreateIRTimer(
-    timer_handle: *mut *mut c_void,
+    timer_handle: *mut Handle,
     desired_access: u32,
 ) -> NTSTATUS {
     // SAFETY: delegates to `NtCreateTimer` with null `OBJECT_ATTRIBUTES` and
@@ -670,7 +661,7 @@ pub unsafe extern "C" fn NtCreateIRTimer(
 ///
 /// # Safety
 /// `due_time` is null (cancel) or points to a readable `i64` for `PreviousMode`.
-pub unsafe extern "C" fn NtSetIRTimer(timer_handle: *mut c_void, due_time: *const i64) -> NTSTATUS {
+pub unsafe extern "C" fn NtSetIRTimer(timer_handle: Handle, due_time: *const i64) -> NTSTATUS {
     if due_time.is_null() {
         // SAFETY: null `previous_state` is valid.
         return unsafe { NtCancelTimer(timer_handle, core::ptr::null_mut()) };
@@ -695,7 +686,7 @@ pub unsafe extern "C" fn NtSetIRTimer(timer_handle: *mut c_void, due_time: *cons
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreateTimer(
-    timer_handle: *mut *mut c_void,
+    timer_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     timer_type: u32,
@@ -821,7 +812,7 @@ pub unsafe extern "C" fn NtCreateTimer(
         object::dereference(final_body);
         match opened {
             Ok(h) => {
-                if let Err(st) = capture::write(timer_handle, h as *mut c_void, mode) {
+                if let Err(st) = capture::write(timer_handle, Handle::from_u64(h), mode) {
                     let _ = handle::close_for(h, capture::handle_mode(mode));
                     return st;
                 }
@@ -841,7 +832,7 @@ pub unsafe extern "C" fn NtCreateTimer(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenTimer(
-    timer_handle: *mut *mut c_void,
+    timer_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -888,7 +879,8 @@ pub unsafe extern "C" fn NtOpenTimer(
         Err(st) => return st,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { capture::write(timer_handle, h as *mut c_void, mode) } {
+    let wr = unsafe { capture::write(timer_handle, Handle::from_u64(h), mode) };
+    if let Err(st) = wr {
         let _ = handle::close_for(h, capture::handle_mode(mode));
         return st;
     }
@@ -901,7 +893,7 @@ pub unsafe extern "C" fn NtOpenTimer(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtSetTimer(
-    timer_handle: *mut c_void,
+    timer_handle: Handle,
     due_time: *const i64,
     timer_apc_routine: *mut c_void,
     _timer_context: *mut c_void,
@@ -923,7 +915,7 @@ pub unsafe extern "C" fn NtSetTimer(
         Err(st) => return st,
     };
     let (held, _) = match handle::reference_typed::<UserTimer2>(
-        nk_ntabi::ob::Handle::from_raw(timer_handle),
+        timer_handle,
         TIMER_MODIFY_STATE,
         capture::handle_mode(mode),
     ) {
@@ -955,7 +947,7 @@ pub unsafe extern "C" fn NtSetTimer(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetTimerEx(
-    timer_handle: *mut c_void,
+    timer_handle: Handle,
     timer_set_information_class: u32,
     timer_set_information: *mut c_void,
     timer_set_information_length: u32,
@@ -998,7 +990,7 @@ pub unsafe extern "C" fn NtSetTimerEx(
     let period = info.period as i32;
     const TIMER_MODIFY_STATE: u32 = 0x2;
     let (held, _) = match handle::reference_typed::<UserTimer2>(
-        nk_ntabi::ob::Handle::from_raw(timer_handle),
+        timer_handle,
         TIMER_MODIFY_STATE,
         capture::handle_mode(mode),
     ) {
@@ -1029,14 +1021,11 @@ pub unsafe extern "C" fn NtSetTimerEx(
 ///
 /// # Safety
 /// `current_state` is null or satisfies `PreviousMode`.
-pub unsafe extern "C" fn NtCancelTimer(
-    timer_handle: *mut c_void,
-    current_state: *mut u8,
-) -> NTSTATUS {
+pub unsafe extern "C" fn NtCancelTimer(timer_handle: Handle, current_state: *mut u8) -> NTSTATUS {
     const TIMER_MODIFY_STATE: u32 = 0x2;
     let mode = capture::mode();
     let (held, _) = match handle::reference_typed::<UserTimer2>(
-        nk_ntabi::ob::Handle::from_raw(timer_handle),
+        timer_handle,
         TIMER_MODIFY_STATE,
         capture::handle_mode(mode),
     ) {
@@ -1249,11 +1238,11 @@ pub fn on_iocp_packet(wf_ref: ObRef<WorkerFactory>) {
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtCreateWorkerFactory(
-    wf_handle: *mut *mut c_void,
+    wf_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
-    iocp_handle: *mut c_void,
-    process_handle: *mut c_void,
+    iocp_handle: Handle,
+    process_handle: Handle,
     start_routine: *mut c_void,
     start_param: *mut c_void,
     max_thread_count: u32,
@@ -1268,7 +1257,7 @@ pub unsafe extern "C" fn NtCreateWorkerFactory(
         Err(st) => return st,
     };
     let (iocp, _) = match handle::reference_typed::<completion::IoCompletion>(
-        nk_ntabi::ob::Handle::from_raw(iocp_handle),
+        iocp_handle,
         IO_COMPLETION_MODIFY_STATE,
         hmode,
     ) {
@@ -1276,7 +1265,7 @@ pub unsafe extern "C" fn NtCreateWorkerFactory(
         Err(st) => return st,
     };
     let (process, _) = match handle::reference_typed::<crate::ps::process::Process>(
-        nk_ntabi::ob::Handle::from_raw(process_handle),
+        process_handle,
         nk_ntabi::user::PROCESS_CREATE_THREAD,
         hmode,
     ) {
@@ -1339,7 +1328,8 @@ pub unsafe extern "C" fn NtCreateWorkerFactory(
         Err(st) => return st,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { capture::write(wf_handle, h as *mut c_void, mode) } {
+    let wr = unsafe { capture::write(wf_handle, Handle::from_u64(h), mode) };
+    if let Err(st) = wr {
         let _ = handle::close_for(h, hmode);
         return st;
     }
@@ -1393,7 +1383,7 @@ struct WorkerFactoryBasicInformation {
 /// # Safety
 /// Output buffer and `return_length` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQueryInformationWorkerFactory(
-    wf_handle: *mut c_void,
+    wf_handle: Handle,
     class: u32,
     information: *mut u8,
     length: u32,
@@ -1402,7 +1392,7 @@ pub unsafe extern "C" fn NtQueryInformationWorkerFactory(
     const WORKER_FACTORY_BASIC_INFORMATION: u32 = 7;
     let mode = capture::mode();
     let (held, _) = match handle::reference_typed::<WorkerFactory>(
-        nk_ntabi::ob::Handle::from_raw(wf_handle),
+        wf_handle,
         0x0008,
         capture::handle_mode(mode),
     ) {
@@ -1473,7 +1463,7 @@ pub unsafe extern "C" fn NtQueryInformationWorkerFactory(
 /// # Safety
 /// `information` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetInformationWorkerFactory(
-    wf_handle: *mut c_void,
+    wf_handle: Handle,
     class: u32,
     information: *const c_void,
     length: u32,
@@ -1487,7 +1477,7 @@ pub unsafe extern "C" fn NtSetInformationWorkerFactory(
     const WF_ADJUST_THREAD_GOAL: u32 = 8;
     let mode = capture::mode();
     let (held, _) = match handle::reference_typed::<WorkerFactory>(
-        nk_ntabi::ob::Handle::from_raw(wf_handle),
+        wf_handle,
         0x0002,
         capture::handle_mode(mode),
     ) {
@@ -1590,13 +1580,9 @@ pub unsafe extern "C" fn NtSetInformationWorkerFactory(
 
 /// `NtReleaseWorkerFactoryWorker`: release a waiting worker thread (or spawn
 /// one if none is currently waiting) to drain user-mode threadpool work items.
-pub extern "C" fn NtReleaseWorkerFactoryWorker(wf_handle: *mut c_void) -> NTSTATUS {
+pub extern "C" fn NtReleaseWorkerFactoryWorker(wf_handle: Handle) -> NTSTATUS {
     let mode = capture::handle_mode(capture::mode());
-    let (held, _) = match handle::reference_typed::<WorkerFactory>(
-        nk_ntabi::ob::Handle::from_raw(wf_handle),
-        0x0001,
-        mode,
-    ) {
+    let (held, _) = match handle::reference_typed::<WorkerFactory>(wf_handle, 0x0001, mode) {
         Ok(found) => found,
         Err(st) => return st,
     };
@@ -1615,13 +1601,9 @@ pub extern "C" fn NtReleaseWorkerFactoryWorker(wf_handle: *mut c_void) -> NTSTAT
 }
 
 /// `NtWorkerFactoryWorkerReady`: called by a newly spawned worker thread before waiting.
-pub extern "C" fn NtWorkerFactoryWorkerReady(wf_handle: *mut c_void) -> NTSTATUS {
+pub extern "C" fn NtWorkerFactoryWorkerReady(wf_handle: Handle) -> NTSTATUS {
     let mode = capture::handle_mode(capture::mode());
-    let (held, _) = match handle::reference_typed::<WorkerFactory>(
-        nk_ntabi::ob::Handle::from_raw(wf_handle),
-        0x0004,
-        mode,
-    ) {
+    let (held, _) = match handle::reference_typed::<WorkerFactory>(wf_handle, 0x0004, mode) {
         Ok(found) => found,
         Err(st) => return st,
     };
@@ -1653,7 +1635,7 @@ struct WorkerFactoryDeferredWork {
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
-    wf_handle: *mut c_void,
+    wf_handle: Handle,
     mini_packets: *mut FileIoCompletionInformation,
     count: u32,
     packets_returned: *mut u32,
@@ -1681,7 +1663,7 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
             // SAFETY: `dw` pointers belong to the current caller under `mode`.
             let _ = unsafe {
                 crate::alpc::NtAlpcSendWaitReceivePort(
-                    dw.alpc_send_message_port,
+                    Handle::from_raw(dw.alpc_send_message_port),
                     dw.alpc_send_message_flags,
                     dw.alpc_send_message,
                     core::ptr::null_mut(),
@@ -1694,7 +1676,7 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
         }
     }
     let (held, _) = match handle::reference_typed::<WorkerFactory>(
-        nk_ntabi::ob::Handle::from_raw(wf_handle),
+        wf_handle,
         0x0004,
         capture::handle_mode(mode),
     ) {
@@ -1810,12 +1792,12 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
 /// # Safety
 /// `pending_worker_count` is null or satisfies `PreviousMode`.
 pub unsafe extern "C" fn NtShutdownWorkerFactory(
-    wf_handle: *mut c_void,
+    wf_handle: Handle,
     pending_worker_count: *mut u32,
 ) -> NTSTATUS {
     let mode = capture::mode();
     let (held, _) = match handle::reference_typed::<WorkerFactory>(
-        nk_ntabi::ob::Handle::from_raw(wf_handle),
+        wf_handle,
         0x0010,
         capture::handle_mode(mode),
     ) {
