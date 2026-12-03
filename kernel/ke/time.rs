@@ -361,23 +361,17 @@ pub extern "C" fn ExSetTimerResolution(_desired_time: u32, _set_resolution: u8) 
 
 /// `NtQueryTimerResolution`: return maximum, minimum, and current timer
 /// resolution in 100 ns units (imported by `combase.dll`, `kernel32.dll`).
-///
-/// # Safety
-/// Output pointers must satisfy `PreviousMode`.
-#[allow(non_snake_case)]
-pub unsafe extern "C" fn NtQueryTimerResolution(
-    maximum_time: *mut u32,
-    minimum_time: *mut u32,
-    current_time: *mut u32,
+pub fn query_timer_resolution(
+    maximum_time: crate::svc::capture::CallerOut<u32>,
+    minimum_time: crate::svc::capture::CallerOut<u32>,
+    current_time: crate::svc::capture::CallerOut<u32>,
 ) -> nk_ntabi::status::NTSTATUS {
-    let mode = crate::svc::capture::mode();
     let res = TIME_INCREMENT as u32;
-    for ptr in [maximum_time, minimum_time, current_time] {
-        if ptr.is_null() {
+    for out in [maximum_time, minimum_time, current_time] {
+        if out.is_null() {
             return nk_ntabi::status::STATUS_ACCESS_VIOLATION;
         }
-        // SAFETY: per the contract; `capture::write` probes user pointers.
-        if let Err(st) = unsafe { crate::svc::capture::write(ptr, res, mode) } {
+        if let Err(st) = out.write(res) {
             return st;
         }
     }
@@ -386,24 +380,15 @@ pub unsafe extern "C" fn NtQueryTimerResolution(
 
 /// `NtSetTimerResolution`: request a timer resolution and report the active
 /// resolution in 100 ns units (imported by `kernel32.dll`).
-///
-/// # Safety
-/// `current_time` must satisfy `PreviousMode`.
-#[allow(non_snake_case)]
-pub unsafe extern "C" fn NtSetTimerResolution(
+pub fn set_timer_resolution(
     _desired_time: u32,
     _set_resolution: u8,
-    current_time: *mut u32,
+    current_time: crate::svc::capture::CallerOut<u32>,
 ) -> nk_ntabi::status::NTSTATUS {
-    let mode = crate::svc::capture::mode();
     if current_time.is_null() {
         return nk_ntabi::status::STATUS_ACCESS_VIOLATION;
     }
-    let res = {
-        // SAFETY: per the contract; `capture::write` probes user pointers.
-        unsafe { crate::svc::capture::write(current_time, TIME_INCREMENT as u32, mode) }
-    };
-    if let Err(st) = res {
+    if let Err(st) = current_time.write(TIME_INCREMENT as u32) {
         return st;
     }
     nk_ntabi::status::STATUS_SUCCESS
@@ -473,40 +458,26 @@ pub unsafe extern "C" fn KeQueryInterruptTimePrecise(qpc_time_stamp: *mut u64) -
 
 /// [`NtQueryPerformanceCounter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-kequeryperformancecounter):
 /// return the monotonic performance counter and optionally its frequency.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-#[allow(non_snake_case)]
-pub unsafe extern "C" fn NtQueryPerformanceCounter(
-    counter: *mut i64,
-    frequency_out: *mut i64,
+pub fn query_performance_counter(
+    counter: crate::svc::capture::CallerOut<i64>,
+    frequency_out: crate::svc::capture::CallerOut<i64>,
 ) -> nk_ntabi::status::NTSTATUS {
-    let mode = crate::svc::capture::mode();
     let count = arch::counter().wrapping_sub(EPOCH.load(Ordering::Relaxed)) as i64;
-    // SAFETY: per the contract; `capture::write` probes user pointers.
-    if let Err(st) = unsafe { crate::svc::capture::write(counter, count, mode) } {
+    if let Err(st) = counter.write(count) {
         return st;
     }
-    if !frequency_out.is_null() {
-        let freq = frequency() as i64;
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write(frequency_out, freq, mode) } {
-            return st;
-        }
+    if let Err(st) = frequency_out.write_opt(frequency() as i64) {
+        return st;
     }
     nk_ntabi::status::STATUS_SUCCESS
 }
 
 /// `NtQuerySystemTime`: return current UTC system time (100ns since 1601-01-01).
-///
-/// # Safety
-/// `current_time` must satisfy `PreviousMode`.
-#[allow(non_snake_case)]
-pub unsafe extern "C" fn NtQuerySystemTime(current_time: *mut i64) -> nk_ntabi::status::NTSTATUS {
-    let mode = crate::svc::capture::mode();
+pub fn query_system_time(
+    current_time: crate::svc::capture::CallerOut<i64>,
+) -> nk_ntabi::status::NTSTATUS {
     let now = system_time() as i64;
-    // SAFETY: per the contract; `capture::write` probes user pointers.
-    match unsafe { crate::svc::capture::write(current_time, now, mode) } {
+    match current_time.write(now) {
         Ok(()) => nk_ntabi::status::STATUS_SUCCESS,
         Err(st) => st,
     }
@@ -515,20 +486,14 @@ pub unsafe extern "C" fn NtQuerySystemTime(current_time: *mut i64) -> nk_ntabi::
 /// [`NtSetSystemTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetsystemtime):
 /// set the current UTC system wall clock (100 ns since 1601-01-01) and
 /// optionally return the prior wall-clock time in `previous_time`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-#[allow(non_snake_case)]
-pub unsafe extern "C" fn NtSetSystemTime(
-    new_time: *const i64,
-    previous_time: *mut i64,
+pub fn set_system_time(
+    new_time: crate::svc::capture::CallerIn<i64>,
+    previous_time: crate::svc::capture::CallerOut<i64>,
 ) -> nk_ntabi::status::NTSTATUS {
-    let mode = crate::svc::capture::mode();
     if new_time.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: `capture::read` probes user pointers when `mode == User`.
-    let requested = match unsafe { crate::svc::capture::read(new_time, mode) } {
+    let requested = match new_time.read() {
         Ok(t) => t,
         Err(st) => return st,
     };
@@ -536,11 +501,8 @@ pub unsafe extern "C" fn NtSetSystemTime(
         return STATUS_INVALID_PARAMETER;
     }
     let old = system_time() as i64;
-    if !previous_time.is_null() {
-        // SAFETY: `capture::write` probes user pointers when `mode == User`.
-        if let Err(st) = unsafe { crate::svc::capture::write(previous_time, old, mode) } {
-            return st;
-        }
+    if let Err(st) = previous_time.write_opt(old) {
+        return st;
     }
     // Serialize `BOOT_TIME` + `SHARED_SYSTEM_TIME` update on CPU 0 at
     // `IPI_LEVEL` (> `CLOCK_LEVEL`) so it never races CPU 0's `tick()`
@@ -855,5 +817,11 @@ mod embedded_tests {
         Ok(2)
     }
 }
+#[allow(unused_imports)]
+pub use crate::svc::nt::{
+    NtQueryPerformanceCounter, NtQuerySystemTime, NtQueryTimerResolution, NtSetSystemTime,
+    NtSetTimerResolution,
+};
+
 #[cfg(feature = "selftest")]
 pub use embedded_tests::*;

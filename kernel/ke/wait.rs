@@ -521,16 +521,12 @@ pub unsafe fn init_thread(thread: *mut thread::Thread) {
 
 /// [`NtDelayExecution`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kedelayexecutionthread):
 /// sleep for `delay_interval` (negative = relative 100ns, positive = absolute).
-///
-/// # Safety
-/// `delay_interval` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtDelayExecution(
+pub fn delay_execution(
     alertable: u8,
-    delay_interval: *const i64,
+    delay_interval: crate::svc::capture::CallerIn<i64>,
 ) -> nk_ntabi::status::NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract; `capture::read` probes user pointers.
-    let interval = match unsafe { crate::svc::capture::read(delay_interval, mode) } {
+    let mode = delay_interval.mode();
+    let interval = match delay_interval.read() {
         Ok(v) => v,
         Err(st) => return st,
     };
@@ -553,6 +549,9 @@ pub unsafe extern "C" fn NtDelayExecution(
         status as nk_ntabi::status::NTSTATUS
     }
 }
+
+#[allow(unused_imports)]
+pub use crate::svc::nt::NtDelayExecution;
 
 /// `NtYieldExecution`: yield the current processor timeslice.
 pub extern "C" fn NtYieldExecution() -> nk_ntabi::status::NTSTATUS {

@@ -1278,11 +1278,11 @@ register_services! {
         flags: u32,
         asynchronous: u8,
     );
-    unsafe Partial, NtPowerInformation => crate::po::NtPowerInformation, ZwPowerInformation(
+    typed Partial, NtPowerInformation => crate::po::power_information, ZwPowerInformation(
         level: i32,
-        input: *mut c_void,
+        input: *mut c_void => CallerInBuf,
         input_length: u32,
-        output: *mut c_void,
+        output: *mut c_void => CallerOutBuf,
         output_length: u32,
     );
 
@@ -1293,20 +1293,20 @@ register_services! {
     safe Implemented, NtAlertThreadByThreadId => crate::ke::thread::NtAlertThreadByThreadId, ZwAlertThreadByThreadId(
         thread_id: *mut c_void,
     );
-    unsafe Implemented, NtWaitForAlertByThreadId => crate::ke::thread::NtWaitForAlertByThreadId, ZwWaitForAlertByThreadId(
+    typed Implemented, NtWaitForAlertByThreadId => crate::ke::thread::wait_for_alert_by_thread_id, ZwWaitForAlertByThreadId(
         address: *const c_void,
-        timeout: *const i64,
+        timeout: *const i64 => CallerIn<i64>,
     );
     safe Implemented, NtClose => crate::ps::NtClose, ZwClose(
         handle: nk_ntabi::ob::Handle,
     );
-    unsafe Implemented, NtContinue => crate::arch::NtContinue, ZwContinue(
-        context_record: *const crate::arch::seh::Context,
+    typed Implemented, NtContinue => crate::arch::continue_thread, ZwContinue(
+        context_record: *const crate::arch::seh::Context => CallerIn<crate::arch::seh::Context>,
         test_alert: u8,
     );
-    unsafe Implemented, NtContinueEx => crate::arch::NtContinueEx, ZwContinueEx(
-        context_record: *const crate::arch::seh::Context,
-        continue_argument: *const c_void,
+    typed Implemented, NtContinueEx => crate::arch::continue_ex, ZwContinueEx(
+        context_record: *const crate::arch::seh::Context => CallerIn<crate::arch::seh::Context>,
+        continue_argument: *const c_void => CallerInBuf,
     );
     typed Partial, NtCreateThreadEx => crate::ps::info::create_thread_ex, ZwCreateThreadEx(
         thread_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
@@ -1321,19 +1321,19 @@ register_services! {
         maximum_stack_size: usize,
         attribute_list: *mut c_void => CallerInBuf,
     );
-    unsafe Implemented, NtDelayExecution => crate::ke::wait::NtDelayExecution, ZwDelayExecution(
+    typed Implemented, NtDelayExecution => crate::ke::wait::delay_execution, ZwDelayExecution(
         alertable: u8,
-        delay_interval: *const i64,
+        delay_interval: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtDisplayString => crate::kd::NtDisplayString, ZwDisplayString(
-        string: *const UNICODE_STRING,
+    typed Implemented, NtDisplayString => crate::kd::display_string, ZwDisplayString(
+        string: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
     );
-    unsafe Implemented, NtDrawText => crate::kd::NtDrawText, ZwDrawText(
-        text: *const UNICODE_STRING,
+    typed Implemented, NtDrawText => crate::kd::draw_text, ZwDrawText(
+        text: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
     );
-    unsafe Implemented, NtSetThreadExecutionState => crate::po::NtSetThreadExecutionState, ZwSetThreadExecutionState(
+    typed Implemented, NtSetThreadExecutionState => crate::po::set_thread_execution_state, ZwSetThreadExecutionState(
         new_flags: u32,
-        previous_flags: *mut u32,
+        previous_flags: *mut u32 => CallerOut<u32>,
     );
     safe Partial, NtShutdownSystem => crate::ex::misc::NtShutdownSystem, ZwShutdownSystem(
         action: u32,
@@ -1379,12 +1379,12 @@ register_services! {
         apc_arg2: *mut c_void,
         apc_arg3: *mut c_void,
     );
-    unsafe Implemented, NtRaiseException => crate::arch::NtRaiseException, ZwRaiseException(
-        exception_record: *const nk_ntabi::seh::EXCEPTION_RECORD,
-        context_record: *const crate::arch::seh::Context,
+    typed Implemented, NtRaiseException => crate::arch::raise_exception, ZwRaiseException(
+        exception_record: *const nk_ntabi::seh::EXCEPTION_RECORD => CallerIn<nk_ntabi::seh::EXCEPTION_RECORD>,
+        context_record: *const crate::arch::seh::Context => CallerIn<crate::arch::seh::Context>,
         first_chance: u8,
     );
-    unsafe Implemented, NtCallbackReturn => crate::arch::NtCallbackReturn, ZwCallbackReturn(
+    safe Implemented, NtCallbackReturn => crate::arch::NtCallbackReturn, ZwCallbackReturn(
         output_buffer: *mut c_void,
         output_length: u32,
         status: NTSTATUS,
@@ -1419,16 +1419,16 @@ register_services! {
     );
     safe Implemented, NtTestAlert => crate::ke::apc::NtTestAlert, ZwTestAlert();
     safe Implemented, NtYieldExecution => crate::ke::wait::NtYieldExecution, ZwYieldExecution();
-    unsafe Implemented, NtQueryPerformanceCounter => crate::ke::time::NtQueryPerformanceCounter, ZwQueryPerformanceCounter(
-        counter: *mut i64,
-        frequency: *mut i64,
+    typed Implemented, NtQueryPerformanceCounter => crate::ke::time::query_performance_counter, ZwQueryPerformanceCounter(
+        counter: *mut i64 => CallerOut<i64>,
+        frequency: *mut i64 => CallerOut<i64>,
     );
-    unsafe Implemented, NtQuerySystemTime => crate::ke::time::NtQuerySystemTime, ZwQuerySystemTime(
-        current_time: *mut i64,
+    typed Implemented, NtQuerySystemTime => crate::ke::time::query_system_time, ZwQuerySystemTime(
+        current_time: *mut i64 => CallerOut<i64>,
     );
-    unsafe Implemented, NtSetSystemTime => crate::ke::time::NtSetSystemTime, ZwSetSystemTime(
-        system_time: *const i64,
-        previous_time: *mut i64,
+    typed Implemented, NtSetSystemTime => crate::ke::time::set_system_time, ZwSetSystemTime(
+        system_time: *const i64 => CallerIn<i64>,
+        previous_time: *mut i64 => CallerOut<i64>,
     );
     typed Implemented, NtQueryDefaultLocale => crate::ex::misc::query_default_locale, ZwQueryDefaultLocale(
         user_profile: u8,
@@ -1952,9 +1952,9 @@ register_services! {
         partition_information: *mut c_void => CallerOutBuf,
         partition_information_length: u32,
     );
-    unsafe Partial, NtPlugPlayControl => crate::pnp::NtPlugPlayControl, ZwPlugPlayControl(
+    typed Partial, NtPlugPlayControl => crate::pnp::plug_play_control, ZwPlugPlayControl(
         pnp_control_class: u32,
-        pnp_control_data: *mut c_void,
+        pnp_control_data: *mut c_void => CallerInBuf,
         pnp_control_data_length: u32,
     );
     safe Implemented, NtVdmControl => crate::ex::misc::NtVdmControl, ZwVdmControl(
@@ -2123,15 +2123,15 @@ register_services! {
         security_qos: *const SECURITY_QUALITY_OF_SERVICE => CallerIn<SECURITY_QUALITY_OF_SERVICE>,
     );
     safe Implemented, NtFlushProcessWriteBuffers => crate::ke::NtFlushProcessWriteBuffers, ZwFlushProcessWriteBuffers();
-    unsafe Implemented, NtQueryTimerResolution => crate::ke::time::NtQueryTimerResolution, ZwQueryTimerResolution(
-        maximum_time: *mut u32,
-        minimum_time: *mut u32,
-        current_time: *mut u32,
+    typed Implemented, NtQueryTimerResolution => crate::ke::time::query_timer_resolution, ZwQueryTimerResolution(
+        maximum_time: *mut u32 => CallerOut<u32>,
+        minimum_time: *mut u32 => CallerOut<u32>,
+        current_time: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtSetTimerResolution => crate::ke::time::NtSetTimerResolution, ZwSetTimerResolution(
+    typed Implemented, NtSetTimerResolution => crate::ke::time::set_timer_resolution, ZwSetTimerResolution(
         desired_time: u32,
         set_resolution: u8,
-        current_time: *mut u32,
+        current_time: *mut u32 => CallerOut<u32>,
     );
     typed Implemented, NtAllocateUuids => crate::ex::uuid::allocate_uuids, ZwAllocateUuids(
         time_out: *mut i64 => CallerOut<i64>,
@@ -2193,26 +2193,26 @@ register_services! {
         port_handle: Handle,
         reply_message: *const PORT_MESSAGE => CallerIn<PORT_MESSAGE>,
     );
-    unsafe Implemented, NtAddAtomEx => crate::rtl::atom::NtAddAtomEx, ZwAddAtomEx(
-        atom_name: *const u16,
+    typed Implemented, NtAddAtomEx => crate::rtl::atom::add_atom_ex, ZwAddAtomEx(
+        atom_name: *const u16 => CallerIn<u16>,
         length: u32,
-        atom: *mut u16,
+        atom: *mut u16 => CallerOut<u16>,
         flags: u32,
     );
-    unsafe Implemented, NtFindAtom => crate::rtl::atom::NtFindAtom, ZwFindAtom(
-        atom_name: *const u16,
+    typed Implemented, NtFindAtom => crate::rtl::atom::find_atom, ZwFindAtom(
+        atom_name: *const u16 => CallerIn<u16>,
         length: u32,
-        atom: *mut u16,
+        atom: *mut u16 => CallerOut<u16>,
     );
     safe Implemented, NtDeleteAtom => crate::rtl::atom::NtDeleteAtom, ZwDeleteAtom(
         atom: u16,
     );
-    unsafe Implemented, NtQueryInformationAtom => crate::rtl::atom::NtQueryInformationAtom, ZwQueryInformationAtom(
+    typed Implemented, NtQueryInformationAtom => crate::rtl::atom::query_information_atom, ZwQueryInformationAtom(
         atom: u16,
         info_class: u32,
-        info: *mut c_void,
+        info: *mut c_void => CallerOutBuf,
         info_len: u32,
-        return_len: *mut u32,
+        return_len: *mut u32 => CallerOut<u32>,
     );
     typed Partial, NtCreateSectionEx => crate::mm::view::create_section_ex, ZwCreateSectionEx(
         section_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
@@ -2302,12 +2302,12 @@ register_services! {
         previous_state: *mut c_void => CallerOutBuf,
         return_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtQuerySystemEnvironmentValueEx => crate::hal::variables::NtQuerySystemEnvironmentValueEx, ZwQuerySystemEnvironmentValueEx(
-        variable_name: *const UNICODE_STRING,
-        vendor_guid: *const [u8; 16],
-        value: *mut c_void,
-        value_length: *mut u32,
-        attributes: *mut u32,
+    typed Implemented, NtQuerySystemEnvironmentValueEx => crate::hal::variables::query_system_environment_value_ex, ZwQuerySystemEnvironmentValueEx(
+        variable_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        vendor_guid: *const [u8; 16] => CallerIn<[u8; 16]>,
+        value: *mut c_void => CallerOutBuf,
+        value_length: *mut u32 => CallerInOut<u32>,
+        attributes: *mut u32 => CallerOut<u32>,
     );
     safe Partial, NtSetSystemEnvironmentValue => crate::hal::variables::NtSetSystemEnvironmentValue, ZwSetSystemEnvironmentValue(
         variable_name: *const UNICODE_STRING,

@@ -672,46 +672,37 @@ fn deliver_user_apc(tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_FRAME) -> bool {
 
 /// [`NtContinue`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwcontinue):
 /// restore the calling thread's user-mode `CONTEXT` and optionally test for alerts/user APCs.
-///
-/// # Safety
-/// `context_record` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtContinue(context_record: *const CONTEXT, test_alert: u8) -> NTSTATUS {
-    let arg = core::ptr::with_exposed_provenance(usize::from(test_alert != 0));
-    // SAFETY: per the contract.
-    unsafe { NtContinueEx(context_record, arg) }
+pub fn continue_thread(context_record: capture::CallerIn<CONTEXT>, test_alert: u8) -> NTSTATUS {
+    let mode = context_record.mode();
+    let arg = core::ptr::with_exposed_provenance::<u8>(usize::from(test_alert != 0));
+    // SAFETY: `arg` is a 0/1 boolean sentinel handled before any dereference in `continue_ex`.
+    let arg_buf = unsafe { capture::CallerInBuf::new(arg, mode) };
+    continue_ex(context_record, arg_buf)
 }
 
 /// `NtContinueEx`: Windows 10 extended `NtContinue` accepting either a boolean
 /// (`0`/`1`) or a pointer to `KCONTINUE_ARGUMENT` as `continue_argument`.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtContinueEx(
-    context_record: *const CONTEXT,
-    continue_argument: *const c_void,
+pub fn continue_ex(
+    context_record: capture::CallerIn<CONTEXT>,
+    continue_argument: capture::CallerInBuf,
 ) -> NTSTATUS {
-    let mode = capture::mode();
     if context_record.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; `capture::read` probes user pointers.
-    let ctx = match unsafe { capture::read(context_record, mode) } {
+    let ctx = match context_record.read() {
         Ok(c) => c,
         Err(st) => return st,
     };
     let test_alert = match continue_argument.addr() {
         0 => false,
         1 => true,
-        _ => {
-            // SAFETY: non-boolean `continue_argument` points to `KCONTINUE_ARGUMENT`.
-            match unsafe { capture::read(continue_argument.cast::<KContinueArgument>(), mode) } {
-                Ok(arg) => {
-                    (arg.continue_flags & KCONTINUE_FLAG_TEST_ALERT) != 0
-                        || arg.continue_type == KCONTINUE_APC
-                }
-                Err(st) => return st,
+        _ => match continue_argument.read::<KContinueArgument>() {
+            Ok(arg) => {
+                (arg.continue_flags & KCONTINUE_FLAG_TEST_ALERT) != 0
+                    || arg.continue_type == KCONTINUE_APC
             }
-        }
+            Err(st) => return st,
+        },
     };
     // Reject non-canonical or kernel-space Rip/Rsp before mutating the trap
     // frame so Ring 0 `iretq` can never `#GP` with user GS active.
@@ -746,20 +737,15 @@ pub unsafe extern "C" fn NtContinueEx(
 
 /// `NtRaiseException`: raise a user-mode exception (`first_chance != 0` dispatches
 /// to `KiUserExceptionDispatcher`; `first_chance == 0` terminates the process).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtRaiseException(
-    exception_record: *const EXCEPTION_RECORD,
-    context_record: *const CONTEXT,
+pub fn raise_exception(
+    exception_record: capture::CallerIn<EXCEPTION_RECORD>,
+    context_record: capture::CallerIn<CONTEXT>,
     first_chance: u8,
 ) -> NTSTATUS {
-    let mode = capture::mode();
     if exception_record.is_null() || context_record.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; `capture::read` probes user pointers.
-    let exc = match unsafe { capture::read(exception_record, mode) } {
+    let exc = match exception_record.read() {
         Ok(e) => e,
         Err(st) => return st,
     };
@@ -772,8 +758,7 @@ pub unsafe extern "C" fn NtRaiseException(
             exc.ExceptionAddress.addr()
         );
     }
-    // SAFETY: per the contract; `capture::read` probes user pointers.
-    let ctx = match unsafe { capture::read(context_record, mode) } {
+    let ctx = match context_record.read() {
         Ok(c) => c,
         Err(st) => return st,
     };
@@ -1081,10 +1066,7 @@ pub unsafe extern "C" fn KeUserModeCallback(
 /// [`NtCallbackReturn`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/):
 /// complete the innermost active [`KeUserModeCallback`] on the current thread
 /// and resume the suspended kernel call stack with `(output_buffer, output_length, status)`.
-///
-/// # Safety
-/// Must be called via NT system service slot 5 from Ring 3.
-pub unsafe extern "C" fn NtCallbackReturn(
+pub extern "C" fn NtCallbackReturn(
     output_buffer: *mut c_void,
     output_length: u32,
     status: NTSTATUS,

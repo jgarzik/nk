@@ -43,13 +43,9 @@ pub fn init() -> Result<(), &'static str> {
 ///
 /// Validates `pnp_control_class` against the Windows 10 `PLUGPLAY_CONTROL_CLASS`
 /// range (`0..=0x1C`) and probes user-mode input/output buffers before returning.
-///
-/// # Safety
-/// `pnp_control_data` must satisfy `PreviousMode`.
-#[allow(non_snake_case)]
-pub unsafe extern "C" fn NtPlugPlayControl(
+pub fn plug_play_control(
     pnp_control_class: u32,
-    pnp_control_data: *mut core::ffi::c_void,
+    pnp_control_data: crate::svc::capture::CallerInBuf,
     pnp_control_data_length: u32,
 ) -> nk_ntabi::status::NTSTATUS {
     const MAX_PLUGPLAY_CONTROL_CLASS: u32 = 0x1C;
@@ -59,7 +55,7 @@ pub unsafe extern "C" fn NtPlugPlayControl(
     if pnp_control_data_length > 0 && pnp_control_data.is_null() {
         return nk_ntabi::status::STATUS_INVALID_PARAMETER;
     }
-    let mode = crate::svc::capture::mode();
+    let mode = pnp_control_data.mode();
     if !pnp_control_data.is_null()
         && pnp_control_data_length > 0
         && crate::svc::capture::is_user(mode)
@@ -69,12 +65,12 @@ pub unsafe extern "C" fn NtPlugPlayControl(
         }
         // Fault-probe first byte so unmapped user pointers fail cleanly.
         let mut probe = [0u8; 1];
-        // SAFETY: range validated above; `copy_from_caller` is fault-protected.
-        if let Err(st) = unsafe {
-            crate::svc::capture::copy_from_caller(&mut probe, pnp_control_data.cast(), mode)
-        } {
+        if let Err(st) = pnp_control_data.copy_to_slice(&mut probe) {
             return st;
         }
     }
     nk_ntabi::status::STATUS_SUCCESS
 }
+
+#[allow(unused_imports)]
+pub use crate::svc::nt::NtPlugPlayControl;

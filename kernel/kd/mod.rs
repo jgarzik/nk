@@ -380,16 +380,10 @@ pub fn halt() -> ! {
 // ---- NT debug / native console system services (`ARCH-C4`) ------------------
 
 /// `NtDisplayString`: print a native user-mode UTF-16 message to the serial console.
-///
-/// # Safety
-/// `string` must satisfy `PreviousMode`.
-#[allow(non_snake_case)]
-pub unsafe extern "C" fn NtDisplayString(
-    string: *const nk_ntabi::io::UNICODE_STRING,
+pub fn display_string(
+    string: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
 ) -> nk_ntabi::status::NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    // SAFETY: per the contract; `capture_unicode_string` probes user pointers.
-    let wide = match unsafe { crate::svc::capture::capture_unicode_string(string, mode) } {
+    let wide = match string.capture_unicode_string() {
         Ok(w) => w,
         Err(st) => return st,
     };
@@ -403,17 +397,15 @@ pub unsafe extern "C" fn NtDisplayString(
     nk_ntabi::status::STATUS_SUCCESS
 }
 
-/// `NtDrawText`: draw native boot-time text (routed to serial console via `NtDisplayString`).
-///
-/// # Safety
-/// `text` must satisfy `PreviousMode`.
-#[allow(non_snake_case)]
-pub unsafe extern "C" fn NtDrawText(
-    text: *const nk_ntabi::io::UNICODE_STRING,
+/// `NtDrawText`: draw native boot-time text (routed to serial console via `display_string`).
+pub fn draw_text(
+    text: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
 ) -> nk_ntabi::status::NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { NtDisplayString(text) }
+    display_string(text)
 }
+
+#[allow(unused_imports)]
+pub use crate::svc::nt::{NtDisplayString, NtDrawText};
 
 /// `NtQueryDebugFilterState`: report whether debug output is enabled for
 /// `(component_id, level)` via the kernel's `DbgPrintEx` filter masks.
