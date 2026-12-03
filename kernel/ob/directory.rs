@@ -8,7 +8,7 @@ use super::handle::{self, OBJ_KERNEL_HANDLE};
 use super::object::{self, ObRef};
 use core::ffi::c_void;
 use nk_ntabi::io::UNICODE_STRING;
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
 use nk_ob::handles::Attributes;
 
@@ -52,10 +52,10 @@ pub(super) unsafe fn is(body: *mut u8, ty: &'static object::ObjectType) -> bool 
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreateDirectoryObjectEx(
-    directory_handle: *mut *mut c_void,
+    directory_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
-    _shadow_directory_handle: *mut c_void,
+    _shadow_directory_handle: Handle,
     _flags: u32,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
@@ -68,7 +68,7 @@ pub unsafe extern "C" fn NtCreateDirectoryObjectEx(
 /// points to an `OBJECT_ATTRIBUTES` whose name is null or a counted
 /// string.
 pub unsafe extern "C" fn NtCreateDirectoryObject(
-    directory_handle: *mut *mut c_void,
+    directory_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -111,9 +111,8 @@ pub unsafe extern "C" fn NtCreateDirectoryObject(
                 Ok(start) => start,
                 Err(status) => {
                     // SAFETY: per the contract; fault-protected for `UserMode`.
-                    let _ = unsafe {
-                        crate::svc::capture::write(directory_handle, core::ptr::null_mut(), mode)
-                    };
+                    let _ =
+                        unsafe { crate::svc::capture::write(directory_handle, Handle::NULL, mode) };
                     return status;
                 }
             };
@@ -130,9 +129,8 @@ pub unsafe extern "C" fn NtCreateDirectoryObject(
                 Ok(made) => made,
                 Err(status) => {
                     // SAFETY: per the contract; fault-protected for `UserMode`.
-                    let _ = unsafe {
-                        crate::svc::capture::write(directory_handle, core::ptr::null_mut(), mode)
-                    };
+                    let _ =
+                        unsafe { crate::svc::capture::write(directory_handle, Handle::NULL, mode) };
                     return status;
                 }
             };
@@ -151,11 +149,8 @@ pub unsafe extern "C" fn NtCreateDirectoryObject(
                         // SAFETY: releasing the reference from `create_directory`.
                         unsafe {
                             object::dereference(body);
-                            let _ = crate::svc::capture::write(
-                                directory_handle,
-                                core::ptr::null_mut(),
-                                mode,
-                            );
+                            let _ =
+                                crate::svc::capture::write(directory_handle, Handle::NULL, mode);
                         }
                         return status;
                     }
@@ -181,25 +176,21 @@ pub unsafe extern "C" fn NtCreateDirectoryObject(
                 Ok((held, granted)) => (held.into_raw(), true, granted),
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
                     // SAFETY: per the contract; fault-protected for `UserMode`.
-                    let _ = unsafe {
-                        crate::svc::capture::write(directory_handle, core::ptr::null_mut(), mode)
-                    };
+                    let _ =
+                        unsafe { crate::svc::capture::write(directory_handle, Handle::NULL, mode) };
                     return sd_err;
                 }
                 Err(status) => {
                     // SAFETY: per the contract; fault-protected for `UserMode`.
-                    let _ = unsafe {
-                        crate::svc::capture::write(directory_handle, core::ptr::null_mut(), mode)
-                    };
+                    let _ =
+                        unsafe { crate::svc::capture::write(directory_handle, Handle::NULL, mode) };
                     return status;
                 }
             }
         }
         Err(status) => {
             // SAFETY: per the contract; fault-protected for `UserMode`.
-            let _ = unsafe {
-                crate::svc::capture::write(directory_handle, core::ptr::null_mut(), mode)
-            };
+            let _ = unsafe { crate::svc::capture::write(directory_handle, Handle::NULL, mode) };
             return status;
         }
     };
@@ -224,7 +215,7 @@ pub unsafe extern "C" fn NtCreateDirectoryObject(
         match opened {
             Ok(opened) => {
                 if let Err(status) =
-                    crate::svc::capture::write(directory_handle, opened as *mut c_void, mode)
+                    crate::svc::capture::write(directory_handle, Handle::from_u64(opened), mode)
                 {
                     let _ = handle::close_for(opened, crate::svc::capture::handle_mode(mode));
                     return status;
@@ -236,7 +227,7 @@ pub unsafe extern "C" fn NtCreateDirectoryObject(
                 }
             }
             Err(status) => {
-                let _ = crate::svc::capture::write(directory_handle, core::ptr::null_mut(), mode);
+                let _ = crate::svc::capture::write(directory_handle, Handle::NULL, mode);
                 status
             }
         }
@@ -262,10 +253,10 @@ fn write_unicode_header(dst: &mut [u8], len: u16, max_len: u16, buf_va: usize) {
 /// object of another type has its name from the kernel code that made
 /// it, which takes it away again; making one temporary by handle stops
 /// the system by name: the ledger's "partial".
-pub extern "C" fn NtMakeTemporaryObject(handle: *mut c_void) -> NTSTATUS {
+pub extern "C" fn NtMakeTemporaryObject(handle: Handle) -> NTSTATUS {
     const DELETE: u32 = 0x0001_0000;
     let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
-    let (held, _) = match handle::reference_for(handle as u64, None, DELETE, mode) {
+    let (held, _) = match handle::reference_for(handle.as_u64(), None, DELETE, mode) {
         Ok(found) => found,
         Err(status) => return status,
     };
@@ -301,7 +292,7 @@ pub extern "C" fn NtMakeTemporaryObject(handle: *mut c_void) -> NTSTATUS {
 
 /// [`NtMakePermanentObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/):
 /// mark the named object referenced by `handle` permanent (`OBJ_PERMANENT`).
-pub extern "C" fn NtMakePermanentObject(handle: *mut c_void) -> NTSTATUS {
+pub extern "C" fn NtMakePermanentObject(handle: Handle) -> NTSTATUS {
     let raw_mode = crate::svc::capture::mode();
     if crate::svc::capture::is_user(raw_mode) {
         let luid = nk_ntabi::se::LUID {
@@ -313,7 +304,7 @@ pub extern "C" fn NtMakePermanentObject(handle: *mut c_void) -> NTSTATUS {
         }
     }
     let mode = crate::svc::capture::handle_mode(raw_mode);
-    let (held, _) = match handle::reference_for(handle as u64, None, 0, mode) {
+    let (held, _) = match handle::reference_for(handle.as_u64(), None, 0, mode) {
         Ok(found) => found,
         Err(status) => return status,
     };
@@ -328,7 +319,7 @@ pub extern "C" fn NtMakePermanentObject(handle: *mut c_void) -> NTSTATUS {
 /// # Safety
 /// `object_information` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetInformationObject(
-    handle: *mut c_void,
+    handle: Handle,
     object_information_class: u32,
     object_information: *const c_void,
     object_information_length: u32,
@@ -351,7 +342,7 @@ pub unsafe extern "C" fn NtSetInformationObject(
                 return st;
             }
             handle::set_attributes(
-                handle as u64,
+                handle.as_u64(),
                 Attributes {
                     inherit: flags[0] != 0,
                     protect_from_close: flags[1] != 0,
@@ -360,7 +351,7 @@ pub unsafe extern "C" fn NtSetInformationObject(
             )
         }
         OBJECT_SESSION_INFORMATION | OBJECT_SESSION_OBJECT_INFORMATION => {
-            match handle::reference_for(handle as u64, None, 0, hmode) {
+            match handle::reference_for(handle.as_u64(), None, 0, hmode) {
                 Ok(_) => STATUS_SUCCESS,
                 Err(st) => st,
             }
@@ -374,7 +365,7 @@ pub unsafe extern "C" fn NtSetInformationObject(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenDirectoryObject(
-    directory_handle: *mut *mut c_void,
+    directory_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -433,8 +424,8 @@ pub unsafe extern "C" fn NtOpenDirectoryObject(
         Err(st) => return st,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write(directory_handle, h as *mut c_void, mode) }
-    {
+    let wr = unsafe { crate::svc::capture::write(directory_handle, Handle::from_u64(h), mode) };
+    if let Err(st) = wr {
         let _ = handle::close_for(h, crate::svc::capture::handle_mode(mode));
         return st;
     }
@@ -446,7 +437,7 @@ pub unsafe extern "C" fn NtOpenDirectoryObject(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenSymbolicLinkObject(
-    link_handle: *mut *mut c_void,
+    link_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
@@ -506,7 +497,7 @@ pub unsafe extern "C" fn NtOpenSymbolicLinkObject(
         Err(st) => return st,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write(link_handle, h as *mut c_void, mode) } {
+    if let Err(st) = unsafe { crate::svc::capture::write(link_handle, Handle::from_u64(h), mode) } {
         let _ = handle::close_for(h, crate::svc::capture::handle_mode(mode));
         return st;
     }
@@ -518,14 +509,14 @@ pub unsafe extern "C" fn NtOpenSymbolicLinkObject(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQuerySymbolicLinkObject(
-    link_handle: *mut c_void,
+    link_handle: Handle,
     link_target: *mut UNICODE_STRING,
     returned_length: *mut u32,
 ) -> NTSTATUS {
     const SYMBOLIC_LINK_QUERY: u32 = 0x1;
     let mode = crate::svc::capture::mode();
     let (held, _) = match handle::reference_typed::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>(
-        nk_ntabi::ob::Handle::from_raw(link_handle),
+        link_handle,
         SYMBOLIC_LINK_QUERY,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -594,7 +585,7 @@ struct ObjectDirectoryInformation {
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQueryDirectoryObject(
-    directory_handle: *mut c_void,
+    directory_handle: Handle,
     buffer: *mut u8,
     length: u32,
     return_single_entry: u8,
@@ -605,7 +596,7 @@ pub unsafe extern "C" fn NtQueryDirectoryObject(
     const DIRECTORY_QUERY: u32 = 0x0001;
     let mode = crate::svc::capture::mode();
     let (held, _) = match handle::reference_typed::<object::DirectoryBody>(
-        nk_ntabi::ob::Handle::from_raw(directory_handle),
+        directory_handle,
         DIRECTORY_QUERY,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -727,7 +718,7 @@ pub unsafe extern "C" fn NtQueryDirectoryObject(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
-    link_handle: *mut *mut c_void,
+    link_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     link_target: *const nk_ntabi::io::UNICODE_STRING,
@@ -829,7 +820,8 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
         object::dereference(body);
         match opened {
             Ok(h) => {
-                if let Err(st) = crate::svc::capture::write(link_handle, h as *mut c_void, mode) {
+                if let Err(st) = crate::svc::capture::write(link_handle, Handle::from_u64(h), mode)
+                {
                     let _ = handle::close_for(h, crate::svc::capture::handle_mode(mode));
                     return st;
                 }
@@ -854,9 +846,9 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn duplicate_object_in(
     src_proc: *mut crate::ps::process::Process,
-    source_handle: *mut c_void,
+    source_handle: Handle,
     dst_proc: *mut crate::ps::process::Process,
-    target_handle: *mut *mut c_void,
+    target_handle: *mut Handle,
     desired_access: u32,
     handle_attributes: u32,
     options: u32,
@@ -869,7 +861,7 @@ pub(super) unsafe fn duplicate_object_in(
 
     // SAFETY: `src_proc` is a live `EPROCESS`.
     let (obj, info) =
-        match unsafe { handle::reference_in(src_proc, source_handle as u64, None, 0, hmode) } {
+        match unsafe { handle::reference_in(src_proc, source_handle.as_u64(), None, 0, hmode) } {
             Ok(found) => found,
             Err(st) => return st,
         };
@@ -878,7 +870,7 @@ pub(super) unsafe fn duplicate_object_in(
     if dst_proc.is_null() {
         if close_source {
             // SAFETY: `src_proc` is a live `EPROCESS`.
-            let _ = unsafe { handle::close_in(src_proc, source_handle as u64, hmode) };
+            let _ = unsafe { handle::close_in(src_proc, source_handle.as_u64(), hmode) };
         }
         return STATUS_SUCCESS;
     }
@@ -964,7 +956,8 @@ pub(super) unsafe fn duplicate_object_in(
     };
     if !target_handle.is_null() {
         // SAFETY: per the contract.
-        let wr = unsafe { crate::svc::capture::write(target_handle, new_h as *mut c_void, mode) };
+        let wr =
+            unsafe { crate::svc::capture::write(target_handle, Handle::from_u64(new_h), mode) };
         if let Err(st) = wr {
             // SAFETY: roll back the newly created handle (even if
             // `DUPLICATE_SAME_ATTRIBUTES` copied `OBJ_PROTECT_CLOSE`).
@@ -974,7 +967,7 @@ pub(super) unsafe fn duplicate_object_in(
     }
     if close_source {
         // SAFETY: `src_proc` is a live `EPROCESS`.
-        let _ = unsafe { handle::close_in(src_proc, source_handle as u64, hmode) };
+        let _ = unsafe { handle::close_in(src_proc, source_handle.as_u64(), hmode) };
     }
     STATUS_SUCCESS
 }
@@ -982,10 +975,10 @@ pub(super) unsafe fn duplicate_object_in(
 /// # Safety
 /// `target_handle` is null or satisfies `PreviousMode`.
 pub unsafe extern "C" fn NtDuplicateObject(
-    source_process_handle: *mut c_void,
-    source_handle: *mut c_void,
-    target_process_handle: *mut c_void,
-    target_handle: *mut *mut c_void,
+    source_process_handle: Handle,
+    source_handle: Handle,
+    target_process_handle: Handle,
+    target_handle: *mut Handle,
     desired_access: u32,
     handle_attributes: u32,
     options: u32,
@@ -995,7 +988,7 @@ pub unsafe extern "C" fn NtDuplicateObject(
     let hmode = crate::svc::capture::handle_mode(mode);
 
     let (src_proc, _) = match handle::reference_typed::<crate::ps::process::Process>(
-        nk_ntabi::ob::Handle::from_raw(source_process_handle),
+        source_process_handle,
         PROCESS_DUP_HANDLE,
         hmode,
     ) {
@@ -1006,7 +999,7 @@ pub unsafe extern "C" fn NtDuplicateObject(
         None
     } else {
         match handle::reference_typed::<crate::ps::process::Process>(
-            nk_ntabi::ob::Handle::from_raw(target_process_handle),
+            target_process_handle,
             PROCESS_DUP_HANDLE,
             hmode,
         ) {
@@ -1036,7 +1029,7 @@ pub unsafe extern "C" fn NtDuplicateObject(
 /// # Safety
 /// Output buffer and `return_length` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQueryObject(
-    object_handle: *mut c_void,
+    object_handle: Handle,
     class: u32,
     information: *mut u8,
     length: u32,
@@ -1048,7 +1041,7 @@ pub unsafe extern "C" fn NtQueryObject(
     const OBJECT_HANDLE_FLAG_INFORMATION: u32 = 4;
     let mode = crate::svc::capture::mode();
     let (held, info) = match handle::reference_for(
-        object_handle as u64,
+        object_handle.as_u64(),
         None,
         0,
         crate::svc::capture::handle_mode(mode),
@@ -1254,7 +1247,7 @@ pub unsafe extern "C" fn ObIsDosDeviceLocallyMapped(
 /// # Safety
 /// `memory_reserve_handle` and `object_attributes` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAllocateReserveObject(
-    memory_reserve_handle: *mut *mut c_void,
+    memory_reserve_handle: *mut Handle,
     object_attributes: *const OBJECT_ATTRIBUTES,
     reserve_type: u32,
 ) -> NTSTATUS {
@@ -1290,7 +1283,7 @@ pub unsafe extern "C" fn NtAllocateReserveObject(
         };
     let write_res =
         // SAFETY: per the contract.
-        unsafe { crate::svc::capture::write(memory_reserve_handle, h as *mut c_void, mode) };
+        unsafe { crate::svc::capture::write(memory_reserve_handle, Handle::from_u64(h), mode) };
     if let Err(st) = write_res {
         let _ = handle::close_for(h, hmode);
         return st;
@@ -1329,11 +1322,11 @@ mod embedded_tests {
             SecurityDescriptor: core::ptr::null_mut(),
             SecurityQualityOfService: core::ptr::null_mut(),
         };
-        let mut handle = 0x5A5A as *mut c_void;
+        let mut handle = Handle::from_usize(0x5A5A);
         // SAFETY: locals that outlive the call.
         let status =
             unsafe { ZwCreateDirectoryObject(&raw mut handle, 0xF000F, &raw const attributes) };
-        (status, handle as u64)
+        (status, handle.as_u64())
     }
 
     /// Whether `path` leads to something.
@@ -1445,7 +1438,7 @@ mod embedded_tests {
             // Made temporary with a handle open: the name stays until the
             // handle closes, and then goes though the directory is not
             // empty. What is in it is still in it, and it is still there.
-            let temporary = ZwMakeTemporaryObject(disk as *mut c_void);
+            let temporary = ZwMakeTemporaryObject(Handle::from_u64(disk));
             let still = there(DISK);
             close(disk);
             let gone = (there(DISK), there("\\Device\\NkHarddisk7\\DR0"));
@@ -1507,7 +1500,7 @@ mod embedded_tests {
             // Whatever is left of the permanent directory.
             let (status, disk) = create(DISK, 0, KERNEL | OBJ_OPENIF);
             if nt_success(status) {
-                ZwMakeTemporaryObject(disk as *mut c_void);
+                ZwMakeTemporaryObject(Handle::from_u64(disk));
                 close(disk);
             }
         }
@@ -1517,8 +1510,8 @@ mod embedded_tests {
         let (status, unnamed) = create("", 0, PERMANENT);
         let (below_status, below) = create("Below", unnamed, KERNEL);
         let (again_status, again) = create("below", unnamed, KERNEL | OBJ_OPENIF);
-        let made_temporary = ZwMakeTemporaryObject(unnamed as *mut c_void);
-        let no_handle = ZwMakeTemporaryObject(0x7FFC as *mut c_void);
+        let made_temporary = ZwMakeTemporaryObject(Handle::from_u64(unnamed));
+        let no_handle = ZwMakeTemporaryObject(Handle::from_usize(0x7FFC));
         for handle in [again, below, unnamed] {
             close(handle);
         }
@@ -1533,11 +1526,11 @@ mod embedded_tests {
                 "ZwMakeTemporaryObject did not answer for an unnamed directory or no handle",
             );
         }
-        let mut handle = core::ptr::null_mut();
+        let mut handle = Handle::NULL;
         // SAFETY: no attributes at all, and a local for the handle.
         let status =
             unsafe { ZwCreateDirectoryObject(&raw mut handle, 0xF000F, core::ptr::null()) };
-        close(handle as u64);
+        close(handle.as_u64());
         if status != STATUS_SUCCESS {
             return Err("a directory was not made without object attributes");
         }

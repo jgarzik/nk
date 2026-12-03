@@ -185,7 +185,7 @@ fn mount() -> Result<(), &'static str> {
         ..OpenRequest::new(testdisk::NAME)
     };
     let (ah, _) = file::open(&async_req).map_err(|_| "async open on RAW disk failed")?;
-    let mut ev: *mut core::ffi::c_void = core::ptr::null_mut();
+    let mut ev = nk_ntabi::ob::Handle::NULL;
     // SAFETY: local handle pointer.
     let ev_st = unsafe {
         crate::ob::event::ZwCreateEvent(&raw mut ev, 0x001F_0003, core::ptr::null(), 0, 0)
@@ -207,7 +207,7 @@ fn mount() -> Result<(), &'static str> {
     let st = unsafe {
         file::read_async(
             ah,
-            Some(ev as u64),
+            Some(ev.as_u64()),
             &raw mut async_iosb,
             buf,
             Some(0),
@@ -220,7 +220,7 @@ fn mount() -> Result<(), &'static str> {
     } else {
         STATUS_SUCCESS
     };
-    crate::ob::handle::close(ev as u64);
+    crate::ob::handle::close(ev.as_u64());
     file::close(ah);
     if !matches!(st, Ok(STATUS_SUCCESS | STATUS_PENDING))
         || waited != STATUS_SUCCESS

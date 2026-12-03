@@ -601,7 +601,7 @@ impl Volume {
         // the volume's until it is dropped.
         let status = unsafe {
             handle::ObReferenceObjectByHandle(
-                volume.handle as *mut c_void,
+                nk_ntabi::ob::Handle::from_u64(volume.handle),
                 0,
                 core::ptr::null(),
                 KERNEL_MODE,
@@ -629,7 +629,7 @@ impl Volume {
         // SAFETY: a kernel handle just opened.
         let status = unsafe {
             handle::ObReferenceObjectByHandle(
-                handle as *mut c_void,
+                nk_ntabi::ob::Handle::from_u64(handle),
                 0,
                 core::ptr::null(),
                 KERNEL_MODE,
@@ -697,7 +697,7 @@ impl Volume {
         // SAFETY: kernel handle just opened.
         let status = unsafe {
             handle::ObReferenceObjectByHandle(
-                handle as *mut c_void,
+                nk_ntabi::ob::Handle::from_u64(handle),
                 0,
                 core::ptr::null(),
                 KERNEL_MODE,

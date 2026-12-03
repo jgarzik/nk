@@ -75,7 +75,7 @@ fn other_processor() -> usize {
 /// `NtCurrentThread()` is a handle like any other to
 /// `ObReferenceObjectByHandle`: it names the calling thread.
 fn current_thread() -> Result<(), &'static str> {
-    let pseudo = -2isize as *mut c_void;
+    let pseudo = nk_ntabi::ob::Handle::CURRENT_THREAD;
     let me = thread::current().cast::<c_void>();
     let mut object = core::ptr::null_mut();
     // SAFETY: the outputs are locals; the reference taken is given up.
@@ -1629,8 +1629,8 @@ fn signal_wait_full_sem() -> Result<(), &'static str> {
     use crate::svc::zw::ZwClose;
     use nk_ntabi::status::{STATUS_SEMAPHORE_LIMIT_EXCEEDED, STATUS_SUCCESS};
 
-    let mut sem: *mut c_void = core::ptr::null_mut();
-    let mut ev: *mut c_void = core::ptr::null_mut();
+    let mut sem = nk_ntabi::ob::Handle::NULL;
+    let mut ev = nk_ntabi::ob::Handle::NULL;
     let timeout: i64 = 0;
     // SAFETY: stack-owned output handles and timeout.
     unsafe {
@@ -1638,12 +1638,12 @@ fn signal_wait_full_sem() -> Result<(), &'static str> {
             return Err("NtCreateSemaphore failed");
         }
         if NtCreateEvent(&raw mut ev, 0x001F_0003, core::ptr::null(), 0, 1) != STATUS_SUCCESS {
-            let _ = ZwClose(sem);
+            let _ = ZwClose(sem.as_raw());
             return Err("NtCreateEvent failed");
         }
         let st = NtSignalAndWaitForSingleObject(sem, ev, 0, &raw const timeout);
-        let _ = ZwClose(ev);
-        let _ = ZwClose(sem);
+        let _ = ZwClose(ev.as_raw());
+        let _ = ZwClose(sem.as_raw());
         if st != STATUS_SEMAPHORE_LIMIT_EXCEEDED {
             return Err(
                 "NtSignalAndWaitForSingleObject on full semaphore did not return STATUS_SEMAPHORE_LIMIT_EXCEEDED",
@@ -1887,8 +1887,8 @@ fn se_filter_token() -> Result<(), &'static str> {
 
     const DISABLE_MAX_PRIVILEGE: u32 = 0x1;
     const WRITE_RESTRICTED: u32 = 0x8;
-    let cur_token = (-4isize) as *mut c_void;
-    let mut filtered: *mut c_void = core::ptr::null_mut();
+    let cur_token = nk_ntabi::ob::Handle::CURRENT_PROCESS_TOKEN;
+    let mut filtered = nk_ntabi::ob::Handle::NULL;
     // SAFETY: kernel-mode call with valid local handle output.
     unsafe {
         // `WRITE_RESTRICTED` without restricting SIDs must fail with `STATUS_INVALID_PARAMETER`.
@@ -1902,7 +1902,7 @@ fn se_filter_token() -> Result<(), &'static str> {
         );
         if st_wr_empty != STATUS_INVALID_PARAMETER {
             if !filtered.is_null() {
-                let _ = ZwClose(filtered);
+                let _ = ZwClose(filtered.as_raw());
             }
             return Err(
                 "NtFilterToken(WRITE_RESTRICTED, null) did not fail with INVALID_PARAMETER",
@@ -1945,8 +1945,8 @@ fn se_filter_token() -> Result<(), &'static str> {
             &raw mut wr_obj,
             core::ptr::null_mut(),
         );
-        let _ = ZwClose(filtered);
-        filtered = core::ptr::null_mut();
+        let _ = ZwClose(filtered.as_raw());
+        filtered = nk_ntabi::ob::Handle::NULL;
         if wr_ref != STATUS_SUCCESS || wr_obj.is_null() {
             return Err("failed to reference write-restricted token");
         }
@@ -1978,7 +1978,7 @@ fn se_filter_token() -> Result<(), &'static str> {
             &raw mut obj,
             core::ptr::null_mut(),
         );
-        let _ = ZwClose(filtered);
+        let _ = ZwClose(filtered.as_raw());
         if ref_st != STATUS_SUCCESS || obj.is_null() {
             return Err("failed to reference filtered token");
         }
@@ -1988,7 +1988,7 @@ fn se_filter_token() -> Result<(), &'static str> {
         if !priv_ok {
             return Err("NtFilterToken(DISABLE_MAX_PRIVILEGE) did not strip privileges");
         }
-        if NtSetCachedSigningLevel(0, 8, core::ptr::null_mut(), 0, core::ptr::null_mut())
+        if NtSetCachedSigningLevel(0, 8, core::ptr::null_mut(), 0, nk_ntabi::ob::Handle::NULL)
             != STATUS_NOT_SUPPORTED
         {
             return Err("NtSetCachedSigningLevel faked success");
@@ -2151,7 +2151,7 @@ fn ob_wait_multiple_abi() -> Result<(), &'static str> {
     // SAFETY: handle now owns the reference.
     unsafe { crate::ob::object::dereference(ev) };
 
-    let handles = [h as *mut c_void];
+    let handles = [nk_ntabi::ob::Handle::from_u64(h)];
     let zero_timeout: i64 = 0;
     // SAFETY: `handles` has 1 valid handle; `zero_timeout` is readable.
     let st = unsafe {
@@ -2897,7 +2897,7 @@ fn etw_trace_control() -> Result<(), &'static str> {
 
         // Connect a real-time consumer backed by `ETW_CONSUMER_TYPE`, then close its
         // handle and verify `DisconnectEvent` is signaled by `delete_etw_consumer`.
-        let mut disc_h: *mut c_void = core::ptr::null_mut();
+        let mut disc_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: local output handle in kernel mode.
         if unsafe {
             crate::ob::event::NtCreateEvent(&raw mut disc_h, 0x001F_0003, core::ptr::null(), 0, 0)
@@ -2910,7 +2910,7 @@ fn etw_trace_control() -> Result<(), &'static str> {
         conn_in[0x04..0x08].copy_from_slice(&4096u32.to_le_bytes()); // reserve_size
         conn_in[0x08..0x10].copy_from_slice(&0x0001_0000u64.to_le_bytes()); // reserve_ptr
         conn_in[0x10..0x18].copy_from_slice(&0x0002_0000u64.to_le_bytes()); // bitmap_ptr
-        conn_in[0x18..0x20].copy_from_slice(&(disc_h as u64).to_le_bytes());
+        conn_in[0x18..0x20].copy_from_slice(&disc_h.as_u64().to_le_bytes());
         let mut conn_out = [0u8; 0x60];
         // SAFETY: local kernel buffers.
         let st_conn = unsafe {
@@ -2928,7 +2928,7 @@ fn etw_trace_control() -> Result<(), &'static str> {
         let mut disc_signaled_after = 0i32;
         if st_conn == STATUS_SUCCESS && connect_h != 0 {
             if let Ok((ev_obj, _)) = handle::reference_for(
-                disc_h as u64,
+                disc_h.as_u64(),
                 Some(&raw const crate::ob::object::EVENT_TYPE),
                 0,
                 nk_ob::handles::Mode::Kernel,
@@ -2944,7 +2944,7 @@ fn etw_trace_control() -> Result<(), &'static str> {
                 let _ = handle::close(connect_h);
             }
         }
-        let _ = handle::close(disc_h as u64);
+        let _ = handle::close(disc_h.as_u64());
         if st_conn != STATUS_SUCCESS || connect_h == 0 {
             return Err("NtTraceControl(RealtimeConnect) failed");
         }
@@ -3019,7 +3019,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
     use nk_ntabi::status::{STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS};
 
     // 1. SYNC-2: signaled Mutant must be rejected by NtAssociateWaitCompletionPacket.
-    let mut h_mutant: *mut c_void = core::ptr::null_mut();
+    let mut h_mutant = nk_ntabi::ob::Handle::NULL;
     let mut h_iocp: *mut c_void = core::ptr::null_mut();
     let mut h_wcp: *mut c_void = core::ptr::null_mut();
     // SAFETY: local output handles in kernel mode.
@@ -3037,7 +3037,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
             let _ = handle::close(h_iocp as u64);
         }
         if !h_mutant.is_null() {
-            let _ = handle::close(h_mutant as u64);
+            let _ = handle::close(h_mutant.as_u64());
         }
         return Err("failed to create handles for WCP mutant regression test");
     }
@@ -3047,7 +3047,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
         NtAssociateWaitCompletionPacket(
             h_wcp,
             h_iocp,
-            h_mutant,
+            h_mutant.as_raw(),
             core::ptr::null_mut(),
             core::ptr::null_mut(),
             STATUS_SUCCESS,
@@ -3057,7 +3057,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
     };
     let _ = handle::close(h_wcp as u64);
     let _ = handle::close(h_iocp as u64);
-    let _ = handle::close(h_mutant as u64);
+    let _ = handle::close(h_mutant.as_u64());
     if st_assoc != STATUS_OBJECT_TYPE_MISMATCH {
         return Err("NtAssociateWaitCompletionPacket did not reject MUTANT_TYPE");
     }
@@ -3187,11 +3187,11 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     use nk_se::token::{ADMINISTRATORS, LOCAL_SYSTEM};
 
     // Open current process's primary token (for KernelMode tests).
-    let mut h_tok: *mut c_void = core::ptr::null_mut();
+    let mut h_tok = nk_ntabi::ob::Handle::NULL;
     // SAFETY: kernel-mode handle output.
     let st = unsafe {
         NtOpenProcessTokenEx(
-            -1isize as *mut c_void,
+            nk_ntabi::ob::Handle::CURRENT_PROCESS,
             0x000F_01FF,
             0x0200, // OBJ_KERNEL_HANDLE
             &raw mut h_tok,
@@ -3250,13 +3250,13 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         )
     };
     if st_ac != STATUS_NO_IMPERSONATION_TOKEN {
-        let _ = handle::close(h_tok as u64);
+        let _ = handle::close(h_tok.as_u64());
         return Err("NtAccessCheck did not return STATUS_NO_IMPERSONATION_TOKEN (0xC000005B)");
     }
 
     // 2. SEC-1: NtCreateLowBoxToken must reject S-1-5-18 and S-1-5-32-544, and
     // accept a valid S-1-15-2-* package SID without adding it to enabled groups.
-    let mut h_bad: *mut c_void = core::ptr::null_mut();
+    let mut h_bad = nk_ntabi::ob::Handle::NULL;
     for bad_sid in [&LOCAL_SYSTEM[..], &ADMINISTRATORS[..]] {
         // SAFETY: valid kernel SID bytes.
         let st_bad = unsafe {
@@ -3273,12 +3273,12 @@ fn se_hardening_audit() -> Result<(), &'static str> {
             )
         };
         if st_bad != STATUS_INVALID_PARAMETER {
-            let _ = handle::close(h_tok as u64);
+            let _ = handle::close(h_tok.as_u64());
             return Err("NtCreateLowBoxToken accepted non-AppContainer SID");
         }
     }
     let (pkg_bytes, pkg_len) = nk_se::sid(15, &[2, 1, 2, 3, 4, 5, 6, 7]);
-    let mut h_low: *mut c_void = core::ptr::null_mut();
+    let mut h_low = nk_ntabi::ob::Handle::NULL;
     // SAFETY: valid AppContainer package SID.
     let st_low = unsafe {
         NtCreateLowBoxToken(
@@ -3294,7 +3294,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         )
     };
     if st_low != STATUS_SUCCESS {
-        let _ = handle::close(h_tok as u64);
+        let _ = handle::close(h_tok.as_u64());
         return Err("NtCreateLowBoxToken failed for valid S-1-15-2-* package SID");
     }
     let mut is_ac = 0u32;
@@ -3310,8 +3310,8 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         )
     };
     if st_qac != STATUS_SUCCESS || is_ac != 1 {
-        let _ = handle::close(h_low as u64);
-        let _ = handle::close(h_tok as u64);
+        let _ = handle::close(h_low.as_u64());
+        let _ = handle::close(h_tok.as_u64());
         return Err("LowBox token did not report TokenIsAppContainer == 1");
     }
 
@@ -3339,8 +3339,8 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         )
     };
     if st_set_il != STATUS_SUCCESS {
-        let _ = handle::close(h_low as u64);
-        let _ = handle::close(h_tok as u64);
+        let _ = handle::close(h_low.as_u64());
+        let _ = handle::close(h_tok.as_u64());
         return Err("NtSetInformationToken(TokenIntegrityLevel) failed");
     }
     let mut il_buf = [0u8; 64];
@@ -3355,8 +3355,8 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         )
     };
     if st_qil != STATUS_SUCCESS {
-        let _ = handle::close(h_low as u64);
-        let _ = handle::close(h_tok as u64);
+        let _ = handle::close(h_low.as_u64());
+        let _ = handle::close(h_tok.as_u64());
         return Err("NtQueryInformationToken(TokenIntegrityLevel) failed");
     }
     let sid_out_ptr = usize::from_le_bytes(il_buf[0..8].try_into().unwrap());
@@ -3364,14 +3364,14 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     if sid_off + 12 > il_buf.len()
         || u32::from_le_bytes(il_buf[sid_off + 8..sid_off + 12].try_into().unwrap()) != 0x1000
     {
-        let _ = handle::close(h_low as u64);
-        let _ = handle::close(h_tok as u64);
+        let _ = handle::close(h_low.as_u64());
+        let _ = handle::close(h_tok.as_u64());
         return Err("NtSetInformationToken(TokenIntegrityLevel) did not persist lowered RID");
     }
 
     // Read-only non-kernel handle must fail TOKEN_INTEGRITY_LEVEL under UserMode.
     let low_ref = handle::reference_for(
-        h_low as u64,
+        h_low.as_u64(),
         Some(&raw const crate::ob::object::TOKEN_TYPE),
         0,
         nk_ob::handles::Mode::Kernel,
@@ -3395,7 +3395,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
             // SAFETY: access check runs before probing pointer.
             unsafe {
                 NtSetInformationToken(
-                    h_ro as *mut c_void,
+                    nk_ntabi::ob::Handle::from_u64(h_ro),
                     TOKEN_INTEGRITY_LEVEL,
                     core::ptr::null(),
                     size_of::<MandatoryLabel>() as u32,
@@ -3404,8 +3404,8 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         };
         let _ = handle::close_for(h_ro, nk_ob::handles::Mode::User);
         if st_denied != STATUS_ACCESS_DENIED {
-            let _ = handle::close(h_low as u64);
-            let _ = handle::close(h_tok as u64);
+            let _ = handle::close(h_low.as_u64());
+            let _ = handle::close(h_tok.as_u64());
             return Err(
                 "NtSetInformationToken(TokenIntegrityLevel) lacked TOKEN_ADJUST_DEFAULT check",
             );
@@ -3419,8 +3419,8 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         let after = previous_mode();
         (inside, after)
     };
-    let _ = handle::close(h_low as u64);
-    let _ = handle::close(h_tok as u64);
+    let _ = handle::close(h_low.as_u64());
+    let _ = handle::close(h_tok.as_u64());
     if seen_inside != KERNEL_MODE || restored != USER_MODE {
         return Err("with_kernel_previous_mode failed to switch/restore PreviousMode");
     }
@@ -3615,7 +3615,7 @@ fn ob_audit() -> Result<(), &'static str> {
         if st_cr != STATUS_SUCCESS {
             return Err("ObCreateObject failed for OBJ_OPENIF check");
         }
-        let mut h_out: *mut c_void = core::ptr::null_mut();
+        let mut h_out = nk_ntabi::ob::Handle::NULL;
         let st_ins = {
             let _um = PreviousModeGuard::enter(USER_MODE);
             // SAFETY: `obj` is a freshly created event from `ObCreateObject`; `ObInsertObject` consumes its reference.
@@ -3632,7 +3632,7 @@ fn ob_audit() -> Result<(), &'static str> {
         };
         if st_ins != STATUS_ACCESS_DENIED {
             if !h_out.is_null() {
-                let _ = handle::close_for(h_out as u64, nk_ob::handles::Mode::User);
+                let _ = handle::close_for(h_out.as_u64(), nk_ob::handles::Mode::User);
             }
             return Err("ObInsertObject(OBJ_OPENIF) bypassed target SD access check");
         }
@@ -3702,15 +3702,15 @@ fn ob_audit() -> Result<(), &'static str> {
     .map_err(|_| "open_with failed for null-SD event")?;
     // SAFETY: handle now owns a reference; drop creation reference.
     unsafe { object::dereference(null_sd_evt) };
-    let mut h_dup: *mut c_void = core::ptr::null_mut();
+    let mut h_dup = nk_ntabi::ob::Handle::NULL;
     let st_dup = {
         let _um = PreviousModeGuard::enter(USER_MODE);
         // SAFETY: NtDuplicateObject checks access expansion before copying handle.
         unsafe {
             directory::NtDuplicateObject(
-                -1isize as *mut c_void,
-                h_ro as *mut c_void,
-                -1isize as *mut c_void,
+                nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                nk_ntabi::ob::Handle::from_u64(h_ro),
+                nk_ntabi::ob::Handle::CURRENT_PROCESS,
                 &raw mut h_dup,
                 0x001F_0003, // EVENT_ALL_ACCESS (expansion from READ_CONTROL)
                 0,
@@ -3720,7 +3720,7 @@ fn ob_audit() -> Result<(), &'static str> {
     };
     let _ = handle::close_for(h_ro, nk_ob::handles::Mode::User);
     if !h_dup.is_null() {
-        let _ = handle::close_for(h_dup as u64, nk_ob::handles::Mode::User);
+        let _ = handle::close_for(h_dup.as_u64(), nk_ob::handles::Mode::User);
     }
     if st_dup != STATUS_ACCESS_DENIED {
         return Err("NtDuplicateObject allowed UserMode access expansion on null-SD object");

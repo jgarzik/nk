@@ -1075,7 +1075,7 @@ fn cleanup_then_close(device: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     // Two handles and a reference that outlives both.
     let first = open("\\Device\\NkOpen\\two").map_err(|_| "the open failed")?;
     let file = last().file;
-    let mut second = core::ptr::null_mut();
+    let mut second = nk_ntabi::ob::Handle::NULL;
     // SAFETY: the file is open, so its object is live; the outputs are
     // locals.
     let status = unsafe {
@@ -1093,7 +1093,7 @@ fn cleanup_then_close(device: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
         file::close(first);
         return Err("a second handle to an open file could not be made");
     }
-    let second = second as u64;
+    let second = second.as_u64();
     if file::close(first) != STATUS_SUCCESS || counts() != (cleanups + 1, closes + 1) {
         file::close(second);
         return Err("the driver heard of a handle closing while another was open");

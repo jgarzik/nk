@@ -1917,7 +1917,7 @@ fn run(r: &mut Report, _: &BootInfo) {
                         // SAFETY: open file handle.
                         let ref_st = unsafe {
                             crate::ob::handle::ObReferenceObjectByHandle(
-                                fh as *mut core::ffi::c_void,
+                                nk_ntabi::ob::Handle::from_u64(fh),
                                 0,
                                 crate::ob::object::IoFileObjectType.value(),
                                 KERNEL_MODE,

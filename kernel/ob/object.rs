@@ -1381,7 +1381,7 @@ pub unsafe extern "C" fn ObQueryNameInfo(object: *mut c_void) -> *mut OBJECT_HEA
 /// # Safety
 /// `handle_flags` points to a readable 2-byte `OBJECT_HANDLE_FLAG_INFORMATION`.
 pub unsafe extern "C" fn ObSetHandleAttributes(
-    handle: *mut c_void,
+    handle: nk_ntabi::ob::Handle,
     handle_flags: *const u8,
     previous_mode: i8,
 ) -> NTSTATUS {
@@ -1397,7 +1397,7 @@ pub unsafe extern "C" fn ObSetHandleAttributes(
         nk_ob::handles::Mode::User
     };
     super::handle::set_attributes(
-        handle as u64,
+        handle.as_u64(),
         nk_ob::handles::Attributes {
             inherit,
             protect_from_close,
@@ -1531,7 +1531,7 @@ pub unsafe extern "C" fn ObSetSecurityDescriptorInfo(
 /// # Safety
 /// `timeout` is null or points to a readable `LARGE_INTEGER`.
 pub unsafe extern "C" fn ObWaitForSingleObject(
-    handle: *mut c_void,
+    handle: nk_ntabi::ob::Handle,
     alertable: u8,
     timeout: *const i64,
 ) -> NTSTATUS {
@@ -1549,7 +1549,7 @@ pub unsafe extern "C" fn ObWaitForSingleObject(
 /// `handles` points to `count` handles; `timeout` is null or readable.
 pub unsafe extern "C" fn ObWaitForMultipleObjects(
     count: u32,
-    handles: *const *mut c_void,
+    handles: *const nk_ntabi::ob::Handle,
     wait_type: u32,
     wait_mode: i8,
     alertable: u8,
@@ -1572,7 +1572,7 @@ pub unsafe extern "C" fn ObWaitForMultipleObjects(
         // SAFETY: `ObWaitForMultipleObjects` is a kernel DDI; `handles` points
         // to `count` kernel-accessible handle values per the contract.
         let h = unsafe { handles.add(i).read_unaligned() };
-        let (obj, _) = match super::handle::reference_for(h as u64, None, SYNCHRONIZE, hmode) {
+        let (obj, _) = match super::handle::reference_for(h.as_u64(), None, SYNCHRONIZE, hmode) {
             Ok(found) => found,
             Err(st) => return st,
         };
@@ -1639,9 +1639,9 @@ pub unsafe extern "C" fn ObReferenceObjectSafe(object: *mut c_void) -> u8 {
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ObDuplicateObject(
     source_process: *mut crate::ps::process::Process,
-    source_handle: *mut c_void,
+    source_handle: nk_ntabi::ob::Handle,
     target_process: *mut crate::ps::process::Process,
-    target_handle: *mut *mut c_void,
+    target_handle: *mut nk_ntabi::ob::Handle,
     desired_access: u32,
     handle_attributes: u32,
     options: u32,
@@ -1669,16 +1669,16 @@ pub unsafe extern "C" fn ObDuplicateObject(
 /// `NtCompareObjects`: return `STATUS_SUCCESS` if two handles refer to the
 /// same underlying kernel object, else `STATUS_NOT_SAME_OBJECT`.
 pub extern "C" fn NtCompareObjects(
-    first_handle: *mut c_void,
-    second_handle: *mut c_void,
+    first_handle: nk_ntabi::ob::Handle,
+    second_handle: nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
     let hmode = crate::svc::capture::handle_mode(mode);
-    let (a, _) = match super::handle::reference_for(first_handle as u64, None, 0, hmode) {
+    let (a, _) = match super::handle::reference_for(first_handle.as_u64(), None, 0, hmode) {
         Ok(r) => r,
         Err(st) => return st,
     };
-    let (b, _) = match super::handle::reference_for(second_handle as u64, None, 0, hmode) {
+    let (b, _) = match super::handle::reference_for(second_handle.as_u64(), None, 0, hmode) {
         Ok(r) => r,
         Err(st) => return st,
     };
@@ -2290,7 +2290,7 @@ pub unsafe extern "C" fn ObInsertObject(
     desired_access: u32,
     object_pointer_bias: u32,
     new_object: *mut *mut c_void,
-    handle: *mut *mut c_void,
+    handle: *mut nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
     use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
     if object.is_null() {
@@ -2468,7 +2468,7 @@ pub unsafe extern "C" fn ObInsertObject(
         match opened {
             Ok(h) => {
                 // SAFETY: per the contract.
-                unsafe { handle.write_unaligned(h as *mut c_void) };
+                unsafe { handle.write_unaligned(nk_ntabi::ob::Handle::from_u64(h)) };
             }
             Err(st) => {
                 for _ in 0..object_pointer_bias {

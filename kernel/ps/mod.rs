@@ -670,12 +670,12 @@ pub unsafe extern "C" fn NtSetInformationThread(
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             // SAFETY: per the contract; fault-protected for `UserMode`.
-            let token =
-                match unsafe { crate::svc::capture::read(information.cast::<*mut c_void>(), mode) }
-                {
-                    Ok(t) => t,
-                    Err(status) => return status,
-                };
+            let token = match unsafe {
+                crate::svc::capture::read(information.cast::<nk_ntabi::ob::Handle>(), mode)
+            } {
+                Ok(t) => t,
+                Err(status) => return status,
+            };
             with_thread(thread_handle, THREAD_SET_THREAD_TOKEN, |thread| {
                 // SAFETY: a thread, referenced by the look-up.
                 unsafe { crate::se::impersonate::set_thread_impersonation_token(thread, token) }

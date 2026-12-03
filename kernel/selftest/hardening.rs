@@ -174,7 +174,7 @@ mod x64 {
         with_attached_proc(b"h-sec.exe", |_proc| -> Result<(), &'static str> {
             let user_page = alloc_user_buf(mm::PAGE_SIZE)?;
             // Create a user-process event handle with only SYNCHRONIZE (no WRITE_DAC).
-            let ev_handle_slot = user_page.cast::<*mut c_void>();
+            let ev_handle_slot = user_page.cast::<nk_ntabi::ob::Handle>();
             let st = as_user_mode(|| {
                 // SAFETY: `ev_handle_slot` is a valid writable user VA.
                 unsafe {
@@ -205,7 +205,7 @@ mod x64 {
                 }
             });
             if bad_sd != STATUS_ACCESS_VIOLATION {
-                let _ = as_user_mode(|| crate::ps::NtClose(ev_h));
+                let _ = as_user_mode(|| crate::ps::NtClose(ev_h.as_raw()));
                 return Err(
                     "NtSetSecurityObject(bad user ptr) did not return STATUS_ACCESS_VIOLATION",
                 );
@@ -224,7 +224,7 @@ mod x64 {
                 // SAFETY: `sd_buf` is a valid user-mode SD.
                 unsafe { crate::se::NtSetSecurityObject(ev_h, 0x0000_0004, sd_buf.cast()) }
             });
-            let _ = as_user_mode(|| crate::ps::NtClose(ev_h));
+            let _ = as_user_mode(|| crate::ps::NtClose(ev_h.as_raw()));
             if denied_sd != STATUS_ACCESS_DENIED {
                 return Err(
                     "NtSetSecurityObject without WRITE_DAC did not return STATUS_ACCESS_DENIED",
@@ -232,7 +232,7 @@ mod x64 {
             }
 
             // 1c. `NtMakeTemporaryObject` without DELETE right -> STATUS_ACCESS_DENIED.
-            let dir_h_slot = user_page.wrapping_add(0x200).cast::<*mut c_void>();
+            let dir_h_slot = user_page.wrapping_add(0x200).cast::<nk_ntabi::ob::Handle>();
             let st_dir = as_user_mode(|| {
                 // SAFETY: `dir_h_slot` is writable user memory.
                 unsafe {
@@ -249,7 +249,7 @@ mod x64 {
             // SAFETY: readable user slot.
             let dir_h = unsafe { dir_h_slot.read() };
             let st_tmp = as_user_mode(|| crate::ob::directory::NtMakeTemporaryObject(dir_h));
-            let _ = as_user_mode(|| crate::ps::NtClose(dir_h));
+            let _ = as_user_mode(|| crate::ps::NtClose(dir_h.as_raw()));
             if st_tmp != STATUS_ACCESS_DENIED {
                 return Err(
                     "NtMakeTemporaryObject without DELETE did not return STATUS_ACCESS_DENIED",
@@ -637,7 +637,7 @@ mod x64 {
             // Finding 7: Single-IRP delivery for 96 KiB buffered read (NOT split into 64 KiB IRPs!).
             MSG_IRP_COUNT.store(0, Ordering::Release);
             MSG_LAST_LEN.store(0, Ordering::Release);
-            let ev_h_slot = user_page.wrapping_add(0x1C0).cast::<*mut c_void>();
+            let ev_h_slot = user_page.wrapping_add(0x1C0).cast::<nk_ntabi::ob::Handle>();
             let st_ev = as_user_mode(|| {
                 // SAFETY: valid user slot.
                 unsafe {
@@ -655,7 +655,7 @@ mod x64 {
                 return Err("NtCreateEvent for I/O event failed");
             }
             // SAFETY: reading handle stored above.
-            let ev_h = unsafe { ev_h_slot.read() };
+            let ev_h = unsafe { ev_h_slot.read() }.as_raw();
             let st_96k = as_user_mode(|| {
                 // SAFETY: `io_buf` has 124 KiB room.
                 unsafe {
@@ -760,7 +760,7 @@ mod x64 {
 
             // Finding 7: deterministic OOM injection via `rt::watch` on `NtQuerySecurityObject`
             // (which uses fallible `Vec::try_reserve_exact`).
-            let ev2_slot = user_page.wrapping_add(0x1F0).cast::<*mut c_void>();
+            let ev2_slot = user_page.wrapping_add(0x1F0).cast::<nk_ntabi::ob::Handle>();
             let st_ev2 = as_user_mode(|| {
                 // SAFETY: valid user slot.
                 unsafe {
@@ -787,7 +787,7 @@ mod x64 {
                 }
             });
             let _ = rt::unwatch();
-            let _ = as_user_mode(|| crate::ps::NtClose(ev2_h));
+            let _ = as_user_mode(|| crate::ps::NtClose(ev2_h.as_raw()));
             if st_oom != STATUS_INSUFFICIENT_RESOURCES && st_oom != STATUS_SUCCESS {
                 return Err("NtQuerySecurityObject under OOM returned unexpected status");
             }
@@ -1076,12 +1076,12 @@ mod x64 {
             // (a) Token pseudo-handle `-4` grants ONLY `TOKEN_QUERY | TOKEN_QUERY_SOURCE`
             // in `UserMode` (`NtFilterToken` requires `TOKEN_DUPLICATE` -> `STATUS_ACCESS_DENIED`).
             {
-                let out_tok = user_page.wrapping_add(0x280).cast::<*mut c_void>();
+                let out_tok = user_page.wrapping_add(0x280).cast::<nk_ntabi::ob::Handle>();
                 let st_pseudo_dup = as_user_mode(|| {
                     // SAFETY: valid user out-pointer; testing pseudo-handle `-4` access cap.
                     unsafe {
                         crate::se::zwtoken::NtFilterToken(
-                            (-4isize) as *mut c_void,
+                            nk_ntabi::ob::Handle::CURRENT_PROCESS_TOKEN,
                             0,
                             core::ptr::null_mut(),
                             core::ptr::null_mut(),
@@ -3319,7 +3319,7 @@ nk_harden_ss_end:
                 // SAFETY: valid kernel buffer passed in `KernelMode`.
                 let adj_dis = unsafe {
                     crate::se::zwtoken::NtAdjustPrivilegesToken(
-                        (-4isize) as *mut c_void,
+                        nk_ntabi::ob::Handle::CURRENT_PROCESS_TOKEN,
                         0,
                         (&raw const dis).cast(),
                         0,
@@ -3361,7 +3361,7 @@ nk_harden_ss_end:
                 // SAFETY: restore both privileges unconditionally.
                 let _ = unsafe {
                     crate::se::zwtoken::NtAdjustPrivilegesToken(
-                        (-4isize) as *mut c_void,
+                        nk_ntabi::ob::Handle::CURRENT_PROCESS_TOKEN,
                         0,
                         (&raw const en).cast(),
                         0,
@@ -3528,7 +3528,7 @@ nk_harden_ss_end:
             // SAFETY: valid kernel buffer passed in `KernelMode` to adjust token.
             let st_adj = unsafe {
                 crate::se::zwtoken::NtAdjustPrivilegesToken(
-                    (-4isize) as *mut c_void,
+                    nk_ntabi::ob::Handle::CURRENT_PROCESS_TOKEN,
                     0,
                     (&raw const enable_req).cast(),
                     0,
@@ -3584,7 +3584,7 @@ nk_harden_ss_end:
             // SAFETY: valid kernel buffer.
             let _ = unsafe {
                 crate::se::zwtoken::NtAdjustPrivilegesToken(
-                    (-4isize) as *mut c_void,
+                    nk_ntabi::ob::Handle::CURRENT_PROCESS_TOKEN,
                     0,
                     (&raw const disable_req).cast(),
                     0,
@@ -3773,7 +3773,7 @@ nk_harden_ss_end:
                 // SAFETY: `sid_buf` is mapped user memory.
                 unsafe {
                     crate::se::zwtoken::NtSetInformationToken(
-                        tok_ro_h as *mut c_void,
+                        nk_ntabi::ob::Handle::from_u64(tok_ro_h),
                         12, // TokenSessionId
                         sid_buf.cast(),
                         4,
@@ -3784,7 +3784,7 @@ nk_harden_ss_end:
                 // SAFETY: `sid_buf` is mapped user memory.
                 unsafe {
                     crate::se::zwtoken::NtSetInformationToken(
-                        tok_rw_h as *mut c_void,
+                        nk_ntabi::ob::Handle::from_u64(tok_rw_h),
                         12, // TokenSessionId
                         sid_buf.cast(),
                         4,
@@ -3923,7 +3923,7 @@ nk_harden_ss_end:
             // 1. `NtDuplicateObject` must deny access escalation in UserMode when
             //    the caller's effective token is denied by the object's default SD
             //    (`ARCH-4`: default SD grants SYSTEM full access, not Everyone).
-            let ev_slot = ubuf.cast::<*mut c_void>();
+            let ev_slot = ubuf.cast::<nk_ntabi::ob::Handle>();
             let st = as_user_mode(|| {
                 // SAFETY: `ev_slot` is writable mapped user memory.
                 unsafe {
@@ -3950,14 +3950,14 @@ nk_harden_ss_end:
                     }),
                 );
             }
-            let dup_slot = ubuf.wrapping_add(8).cast::<*mut c_void>();
+            let dup_slot = ubuf.wrapping_add(8).cast::<nk_ntabi::ob::Handle>();
             let st_esc = as_user_mode(|| {
                 // SAFETY: valid user pointer.
                 unsafe {
                     crate::ob::directory::NtDuplicateObject(
-                        (-1isize) as *mut c_void,
+                        nk_ntabi::ob::Handle::CURRENT_PROCESS,
                         ev_h,
-                        (-1isize) as *mut c_void,
+                        nk_ntabi::ob::Handle::CURRENT_PROCESS,
                         dup_slot,
                         0x001F_0003, // EVENT_ALL_ACCESS > SYNCHRONIZE
                         0,
@@ -3970,14 +3970,14 @@ nk_harden_ss_end:
                 crate::se::impersonate::set(cur_thr, None);
                 object::dereference(anon_tok.cast());
             }
-            let _ = as_user_mode(|| crate::ps::NtClose(ev_h));
+            let _ = as_user_mode(|| crate::ps::NtClose(ev_h.as_raw()));
             if st_esc != STATUS_ACCESS_DENIED {
                 return Err("NtDuplicateObject allowed UserMode access escalation");
             }
 
             // 2. `NtWaitForSingleObject` on a non-waitable handle (directory) returns
             //    `STATUS_INVALID_HANDLE` instead of bugchecking.
-            let dir_slot = ubuf.wrapping_add(16).cast::<*mut c_void>();
+            let dir_slot = ubuf.wrapping_add(16).cast::<nk_ntabi::ob::Handle>();
             let st = as_user_mode(|| {
                 // SAFETY: `dir_slot` is writable user memory.
                 unsafe {
@@ -3997,7 +3997,7 @@ nk_harden_ss_end:
                 // SAFETY: null timeout.
                 unsafe { crate::ob::event::NtWaitForSingleObject(dir_h, 0, core::ptr::null()) }
             });
-            let _ = as_user_mode(|| crate::ps::NtClose(dir_h));
+            let _ = as_user_mode(|| crate::ps::NtClose(dir_h.as_raw()));
             if st_wait != STATUS_INVALID_HANDLE {
                 return Err(
                     "NtWaitForSingleObject on directory did not return STATUS_INVALID_HANDLE",
@@ -4153,13 +4153,13 @@ nk_harden_ss_end:
             }
 
             // 8. `NtAdjustPrivilegesToken` live propagation into `NtPrivilegeCheck`.
-            let tok_slot = ubuf.wrapping_add(0x400).cast::<*mut c_void>();
-            let dup_tok_slot = ubuf.wrapping_add(0x408).cast::<*mut c_void>();
+            let tok_slot = ubuf.wrapping_add(0x400).cast::<nk_ntabi::ob::Handle>();
+            let dup_tok_slot = ubuf.wrapping_add(0x408).cast::<nk_ntabi::ob::Handle>();
             let st_opt = as_user_mode(|| {
                 // SAFETY: mapped user pointer.
                 unsafe {
                     crate::se::zwtoken::NtOpenProcessTokenEx(
-                        (-1isize) as *mut c_void,
+                        nk_ntabi::ob::Handle::CURRENT_PROCESS,
                         0x0002 | 0x0008 | 0x0020, // DUPLICATE | QUERY | ADJUST_PRIVILEGES
                         0,
                         tok_slot,
@@ -4184,7 +4184,7 @@ nk_harden_ss_end:
                     )
                 }
             });
-            let _ = as_user_mode(|| crate::ps::NtClose(tok_h));
+            let _ = as_user_mode(|| crate::ps::NtClose(tok_h.as_raw()));
             if st_dt != STATUS_SUCCESS {
                 return Err("NtDuplicateToken failed");
             }
@@ -4231,7 +4231,7 @@ nk_harden_ss_end:
             });
             // SAFETY: mapped user memory.
             let held_after = unsafe { res_ptr.read() };
-            let _ = as_user_mode(|| crate::ps::NtClose(dup_tok_h));
+            let _ = as_user_mode(|| crate::ps::NtClose(dup_tok_h.as_raw()));
             if st_pc1 != STATUS_SUCCESS
                 || held_before != 1
                 || st_adj != STATUS_SUCCESS
@@ -4284,8 +4284,8 @@ nk_harden_ss_end:
                 let sd_bytes = nk_se::sddl::parse(sddl).map_err(|_| "sddl parse failed")?;
                 let sd_ptr = ubuf.wrapping_add(0x500);
                 let oa_ptr = ubuf.wrapping_add(0x600).cast::<OBJECT_ATTRIBUTES>();
-                let ev_out = ubuf.wrapping_add(0x640).cast::<*mut c_void>();
-                let dup_out = ubuf.wrapping_add(0x648).cast::<*mut c_void>();
+                let ev_out = ubuf.wrapping_add(0x640).cast::<nk_ntabi::ob::Handle>();
+                let dup_out = ubuf.wrapping_add(0x648).cast::<nk_ntabi::ob::Handle>();
                 // SAFETY: `ubuf` is mapped writable user memory (4 KiB).
                 unsafe {
                     core::ptr::copy_nonoverlapping(sd_bytes.as_ptr(), sd_ptr, sd_bytes.len());
@@ -4311,9 +4311,9 @@ nk_harden_ss_end:
                     // SAFETY: mapped user pointers.
                     unsafe {
                         crate::ob::directory::NtDuplicateObject(
-                            (-1isize) as *mut c_void,
+                            nk_ntabi::ob::Handle::CURRENT_PROCESS,
                             h,
-                            (-1isize) as *mut c_void,
+                            nk_ntabi::ob::Handle::CURRENT_PROCESS,
                             dup_out,
                             0x001F_0003, // EVENT_ALL_ACCESS > SYNCHRONIZE
                             0,
@@ -4321,11 +4321,11 @@ nk_harden_ss_end:
                         )
                     }
                 });
-                let _ = as_user_mode(|| crate::ps::NtClose(h));
+                let _ = as_user_mode(|| crate::ps::NtClose(h.as_raw()));
                 if st_d == STATUS_SUCCESS {
                     // SAFETY: mapped user memory.
                     let dh = unsafe { dup_out.read() };
-                    let _ = as_user_mode(|| crate::ps::NtClose(dh));
+                    let _ = as_user_mode(|| crate::ps::NtClose(dh.as_raw()));
                 }
                 if expect_ok && st_d != STATUS_SUCCESS {
                     return Err("NtDuplicateObject denied UserMode upgrade allowed by object SD");
@@ -4517,7 +4517,7 @@ nk_harden_ss_end:
                 // without panicking or leaking.
                 {
                     // (a) OB: `NtQueryObject(ObjectNameInformation)` under OOM.
-                    let qobj_ev_slot = ubuf.wrapping_add(0x900).cast::<*mut c_void>();
+                    let qobj_ev_slot = ubuf.wrapping_add(0x900).cast::<nk_ntabi::ob::Handle>();
                     let st_qe = as_user_mode(|| {
                         // SAFETY: mapped user pointer.
                         unsafe {
@@ -4550,7 +4550,7 @@ nk_harden_ss_end:
                         }
                     });
                     let _ = crate::testhooks::unwatch();
-                    let _ = as_user_mode(|| crate::ps::NtClose(qobj_ev));
+                    let _ = as_user_mode(|| crate::ps::NtClose(qobj_ev.as_raw()));
                     if st_qobj_oom != STATUS_INSUFFICIENT_RESOURCES {
                         return Err(
                             "ARCH-3: NtQueryObject(Name) under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
@@ -4600,9 +4600,9 @@ nk_harden_ss_end:
                     }
 
                     // (d) OB wait: `NtWaitForMultipleObjects` under OOM.
-                    let wait_arr = ubuf.wrapping_add(0xA70).cast::<*mut c_void>();
+                    let wait_arr = ubuf.wrapping_add(0xA70).cast::<nk_ntabi::ob::Handle>();
                     // SAFETY: mapped writable user memory.
-                    unsafe { wait_arr.write((-1isize) as *mut c_void) };
+                    unsafe { wait_arr.write(nk_ntabi::ob::Handle::CURRENT_PROCESS) };
                     crate::testhooks::watch(1);
                     let st_wait_oom = as_user_mode(|| {
                         // SAFETY: mapped user pointers.

@@ -266,7 +266,7 @@ fn values() -> Result<(), &'static str> {
         if query(handle, "Number", 6, 28).0 != 0xC000_000D {
             return Err("a form of query there is none of did not say so");
         }
-        let mut thread = core::ptr::null_mut();
+        let mut thread = nk_ntabi::ob::Handle::NULL;
         // SAFETY: the running thread is an object; the handle is closed
         // below.
         unsafe {
@@ -281,10 +281,10 @@ fn values() -> Result<(), &'static str> {
             );
         }
         let mismatched = (
-            query(thread, "Number", 2, 28).0,
-            set(thread, "Number", 4, &[0; 4]),
+            query(thread.as_raw(), "Number", 2, 28).0,
+            set(thread.as_raw(), "Number", 4, &[0; 4]),
         );
-        ZwClose(thread);
+        ZwClose(thread.as_raw());
         if mismatched != (0xC000_0024, 0xC000_0024) {
             return Err("a thread handle was taken for a key");
         }

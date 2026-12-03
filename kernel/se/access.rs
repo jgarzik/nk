@@ -762,7 +762,7 @@ unsafe fn nt_access_check_core(
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtAccessCheck(
     security_descriptor: *const c_void,
-    client_token: *mut c_void,
+    client_token: nk_ntabi::ob::Handle,
     desired_access: u32,
     generic_mapping: *const GENERIC_MAPPING,
     privilege_set: *mut PRIVILEGE_SET,
@@ -772,7 +772,7 @@ pub unsafe extern "C" fn NtAccessCheck(
 ) -> NTSTATUS {
     const TOKEN_QUERY: u32 = 0x0008;
     let mode = crate::svc::capture::mode();
-    let is_pseudo_token = matches!(client_token as isize, -6..=-4);
+    let is_pseudo_token = matches!(client_token.as_usize() as isize, -6..=-4);
     let (tok_ref, granted_tok) = match super::zwtoken::referenced_token(client_token, TOKEN_QUERY) {
         Ok(found) => found,
         Err(st) => return st,
@@ -808,7 +808,7 @@ pub unsafe extern "C" fn NtAccessCheck(
 pub unsafe extern "C" fn NtAccessCheckByType(
     security_descriptor: *const c_void,
     _principal_self_sid: *const c_void,
-    client_token: *mut c_void,
+    client_token: nk_ntabi::ob::Handle,
     desired_access: u32,
     _object_type_list: *const c_void,
     _object_type_list_length: u32,

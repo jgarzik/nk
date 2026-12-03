@@ -144,7 +144,7 @@ pub unsafe extern "C" fn NtGetNextProcess(
     candidates.sort_unstable_by_key(|&(pid, _)| pid);
     for (_, idx) in candidates {
         let next = &procs[idx];
-        let mut h_out = core::ptr::null_mut();
+        let mut h_out = nk_ntabi::ob::Handle::NULL;
         // SAFETY: `next` holds a live `EPROCESS`; enforces `SeAccessCheck` for `UserMode`.
         let st = unsafe {
             crate::ob::handle::ObOpenObjectByPointer(
@@ -166,8 +166,8 @@ pub unsafe extern "C" fn NtGetNextProcess(
             return st;
         }
         // SAFETY: per the contract.
-        if let Err(err) = unsafe { capture::write(new_process_handle, h_out, mode) } {
-            let _ = handle::close_for(h_out as u64, hmode);
+        if let Err(err) = unsafe { capture::write(new_process_handle, h_out.as_raw(), mode) } {
+            let _ = handle::close_for(h_out.as_u64(), hmode);
             return err;
         }
         return STATUS_SUCCESS;
@@ -258,7 +258,7 @@ pub unsafe extern "C" fn NtGetNextThread(
         return STATUS_NO_MORE_ENTRIES;
     };
     let next = &threads[idx];
-    let mut h_out = core::ptr::null_mut();
+    let mut h_out = nk_ntabi::ob::Handle::NULL;
     // SAFETY: `next` holds a live `ETHREAD`; enforces `SeAccessCheck` for `UserMode`.
     let st = unsafe {
         crate::ob::handle::ObOpenObjectByPointer(
@@ -275,8 +275,8 @@ pub unsafe extern "C" fn NtGetNextThread(
         return st;
     }
     // SAFETY: per the contract.
-    if let Err(err) = unsafe { capture::write(new_thread_handle, h_out, mode) } {
-        let _ = handle::close_for(h_out as u64, hmode);
+    if let Err(err) = unsafe { capture::write(new_thread_handle, h_out.as_raw(), mode) } {
+        let _ = handle::close_for(h_out.as_u64(), hmode);
         return err;
     }
     STATUS_SUCCESS

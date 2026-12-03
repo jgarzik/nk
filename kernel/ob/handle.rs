@@ -772,13 +772,13 @@ pub fn close(handle: u64) -> NTSTATUS {
 /// [`ObCloseHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obclosehandle):
 /// close `handle` honoring `previous_mode` (`KernelMode` or `UserMode`).
 #[allow(non_snake_case)]
-pub extern "C" fn ObCloseHandle(handle: *mut c_void, previous_mode: i8) -> NTSTATUS {
+pub extern "C" fn ObCloseHandle(handle: nk_ntabi::ob::Handle, previous_mode: i8) -> NTSTATUS {
     let mode = if previous_mode == nk_ntabi::io::KERNEL_MODE {
         Mode::Kernel
     } else {
         Mode::User
     };
-    close_for(handle as u64, mode)
+    close_for(handle.as_u64(), mode)
 }
 
 /// Close a handle on behalf of `mode`: it stops naming its object, the
@@ -935,8 +935,8 @@ pub unsafe fn force_close_in(process: *mut crate::ps::process::Process, handle: 
 /// [`ObIsKernelHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obiskernelhandle):
 /// whether `handle` is a kernel handle (has `KERNEL_HANDLE` bits set and is
 /// not one of the negative pseudo-handles such as `NtCurrentProcess`).
-pub extern "C" fn ObIsKernelHandle(handle: *mut c_void) -> u8 {
-    let h = handle as u64;
+pub extern "C" fn ObIsKernelHandle(handle: nk_ntabi::ob::Handle) -> u8 {
+    let h = handle.as_u64();
     let is_pseudo = (h as i64) >= -6 && (h as i64) < 0;
     u8::from(
         !is_pseudo
@@ -954,7 +954,7 @@ pub extern "C" fn ObIsKernelHandle(handle: *mut c_void) -> u8 {
 /// `object` points to room for a pointer; `handle_information` is null
 /// or points to room for an `OBJECT_HANDLE_INFORMATION`.
 pub unsafe extern "C" fn ObReferenceObjectByHandle(
-    handle: *mut c_void,
+    handle: nk_ntabi::ob::Handle,
     desired_access: u32,
     object_type: *const ObjectType,
     access_mode: i8,
@@ -968,7 +968,7 @@ pub unsafe extern "C" fn ObReferenceObjectByHandle(
     };
     // SAFETY: per the contract.
     unsafe {
-        match reference_for(handle as u64, wanted, desired_access, mode) {
+        match reference_for(handle.as_u64(), wanted, desired_access, mode) {
             Ok((body, information)) => {
                 // The driver's reference now.
                 object.write_unaligned(body.into_raw().cast());
@@ -1000,7 +1000,7 @@ pub unsafe extern "C" fn ObReferenceObjectByHandle(
 /// # Safety
 /// As [`ObReferenceObjectByHandle`].
 pub unsafe extern "C" fn ObReferenceObjectByHandleWithTag(
-    handle: *mut c_void,
+    handle: nk_ntabi::ob::Handle,
     desired_access: u32,
     object_type: *const ObjectType,
     access_mode: i8,
@@ -1036,7 +1036,7 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
     desired_access: u32,
     object_type: *const ObjectType,
     access_mode: i8,
-    handle: *mut *mut c_void,
+    handle: *mut nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
     let attributes = Attributes {
         inherit: handle_attributes & OBJ_INHERIT != 0,
@@ -1045,7 +1045,7 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
     // SAFETY: per the contract.
     unsafe {
         if !object_type.is_null() && !core::ptr::eq(object_type, object::type_of(object.cast())) {
-            handle.write_unaligned(core::ptr::null_mut());
+            handle.write_unaligned(nk_ntabi::ob::Handle::NULL);
             return STATUS_OBJECT_TYPE_MISMATCH;
         }
         let force_access_check = handle_attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK != 0;
@@ -1078,7 +1078,7 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
                 g
             }
             Err(status) => {
-                handle.write_unaligned(core::ptr::null_mut());
+                handle.write_unaligned(nk_ntabi::ob::Handle::NULL);
                 return status;
             }
         };
@@ -1091,11 +1091,11 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
             1, /* ObOpenHandle */
         ) {
             Ok(opened) => {
-                handle.write_unaligned(opened as *mut c_void);
+                handle.write_unaligned(nk_ntabi::ob::Handle::from_u64(opened));
                 STATUS_SUCCESS
             }
             Err(status) => {
-                handle.write_unaligned(core::ptr::null_mut());
+                handle.write_unaligned(nk_ntabi::ob::Handle::NULL);
                 status
             }
         }
@@ -1114,7 +1114,7 @@ pub unsafe extern "C" fn ObFindHandleForObject(
     object: *mut c_void,
     object_type: *const object::ObjectType,
     _handle_info: *const c_void,
-    handle_out: *mut *mut c_void,
+    handle_out: *mut nk_ntabi::ob::Handle,
 ) -> u8 {
     if object.is_null() {
         return 0;
@@ -1146,7 +1146,7 @@ pub unsafe extern "C" fn ObFindHandleForObject(
                     process_handle(idx)
                 };
                 // SAFETY: per the contract.
-                unsafe { handle_out.write_unaligned(val as *mut c_void) };
+                unsafe { handle_out.write_unaligned(nk_ntabi::ob::Handle::from_u64(val)) };
             }
             return 1;
         }
@@ -1162,13 +1162,13 @@ pub unsafe extern "C" fn ObFindHandleForObject(
 /// `generate_on_close` is writable.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn ObQueryObjectAuditingByHandle(
-    handle: *mut c_void,
+    handle: nk_ntabi::ob::Handle,
     generate_on_close: *mut u8,
 ) -> NTSTATUS {
     if generate_on_close.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    match reference(handle as u64, None) {
+    match reference(handle.as_u64(), None) {
         Ok(_obj) => {
             // SAFETY: per the contract.
             unsafe { generate_on_close.write_unaligned(0) };
@@ -1304,7 +1304,7 @@ mod embedded_tests {
             // SAFETY: both outputs are locals.
             let status = unsafe {
                 ObReferenceObjectByHandle(
-                    handle as *mut c_void,
+                    nk_ntabi::ob::Handle::from_u64(handle),
                     0,
                     ty,
                     0,
@@ -1454,7 +1454,7 @@ mod embedded_tests {
             // SAFETY: both outputs are locals.
             let status = unsafe {
                 ObReferenceObjectByHandle(
-                    handle as *mut c_void,
+                    nk_ntabi::ob::Handle::from_u64(handle),
                     desired,
                     core::ptr::null(),
                     mode,
@@ -1520,7 +1520,7 @@ mod embedded_tests {
                     }
                 }
                 // A second handle, with its own access and attributes.
-                let mut second = core::ptr::null_mut();
+                let mut second = nk_ntabi::ob::Handle::NULL;
                 let status = ObOpenObjectByPointer(
                     body.cast(),
                     OBJ_INHERIT,
@@ -1530,10 +1530,10 @@ mod embedded_tests {
                     KERNEL_MODE,
                     &raw mut second,
                 );
-                let second = second as u64;
+                let second = second.as_u64();
                 // Asked for with `OBJ_KERNEL_HANDLE` or without, the kernel
                 // handle comes back.
-                let mut third = core::ptr::null_mut();
+                let mut third = nk_ntabi::ob::Handle::NULL;
                 let opened = ObOpenObjectByPointer(
                     body.cast(),
                     OBJ_KERNEL_HANDLE,
@@ -1543,7 +1543,7 @@ mod embedded_tests {
                     KERNEL_MODE,
                     &raw mut third,
                 );
-                let third = third as u64;
+                let third = third.as_u64();
                 looked += 1;
                 let kinds = ((second as i64) < 0, (third as i64) < 0);
                 let refused = (
@@ -1644,7 +1644,7 @@ mod embedded_tests {
         let Ok(body) = new_event() else {
             return "no memory";
         };
-        let mut handle = core::ptr::null_mut();
+        let mut handle = nk_ntabi::ob::Handle::NULL;
         // SAFETY: a live object this test holds a reference to; the handle
         // is a local.
         let status = unsafe {
@@ -1658,7 +1658,7 @@ mod embedded_tests {
                 &raw mut handle,
             )
         };
-        let handle = handle as u64;
+        let handle = handle.as_u64();
         if status != STATUS_SUCCESS {
             return "a protected handle could not be opened";
         }

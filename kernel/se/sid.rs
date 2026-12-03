@@ -205,7 +205,7 @@ pub unsafe extern "C" fn SeConvertStringSidToSid(
 /// # Safety
 /// `capability_sid` points to a valid SID; `has_capability` is writable.
 pub unsafe extern "C" fn RtlCheckTokenCapability(
-    token_handle: *mut c_void,
+    token_handle: nk_ntabi::ob::Handle,
     capability_sid: PSID,
     has_capability: *mut u8,
 ) -> NTSTATUS {
@@ -217,7 +217,7 @@ pub unsafe extern "C" fn RtlCheckTokenCapability(
         return STATUS_INVALID_SID;
     };
     let eff = if token_handle.is_null() {
-        (-6isize) as *mut c_void
+        nk_ntabi::ob::Handle::CURRENT_EFFECTIVE_TOKEN
     } else {
         token_handle
     };

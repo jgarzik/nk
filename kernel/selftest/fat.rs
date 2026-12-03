@@ -856,13 +856,13 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             SecurityDescriptor: core::ptr::null_mut(),
             SecurityQualityOfService: core::ptr::null_mut(),
         };
-        let mut eh: *mut c_void = core::ptr::null_mut();
+        let mut eh = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel-mode parameters.
         let st = unsafe { zw::ZwCreateEvent(&raw mut eh, 0x001F_0003, &raw const oa, 0, 0) };
         if st != STATUS_SUCCESS {
             return Err("ZwCreateEvent failed");
         }
-        Ok(eh)
+        Ok(eh.as_raw())
     };
 
     // --- 1. Live fastfat.sys Oplock Level 1 grant -> break -> ack ---
@@ -954,7 +954,13 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         .map_err(|_| "failed to spawn oplock breaker thread")?;
     let timeout = -50_000_000i64; // 5 seconds
     // SAFETY: wait for oplock break completion event.
-    let st_w = unsafe { zw::ZwWaitForSingleObject(ev_op1, 0, &raw const timeout) };
+    let st_w = unsafe {
+        zw::ZwWaitForSingleObject(
+            nk_ntabi::ob::Handle::from_raw(ev_op1),
+            0,
+            &raw const timeout,
+        )
+    };
     if st_w != STATUS_SUCCESS || iosb_op1.Status != STATUS_SUCCESS {
         return Err("oplock Level 1 break did not fire when second open arrived");
     }
@@ -981,7 +987,13 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     };
     if st_ack == STATUS_PENDING {
         // SAFETY: wait for ack completion.
-        let _ = unsafe { zw::ZwWaitForSingleObject(ev_ack, 0, &raw const timeout) };
+        let _ = unsafe {
+            zw::ZwWaitForSingleObject(
+                nk_ntabi::ob::Handle::from_raw(ev_ack),
+                0,
+                &raw const timeout,
+            )
+        };
     }
     // Wait for breaker thread to finish cleanly.
     // SAFETY: `op_tref` holds a live reference from `create_referenced`.
@@ -1042,7 +1054,13 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     .map_err(|_| "failed to create C:\\NOTIFYME.TXT")?;
     let _ = zw::ZwClose(h_new);
     // SAFETY: wait for directory notification event.
-    let st_dw = unsafe { zw::ZwWaitForSingleObject(ev_dir, 0, &raw const timeout) };
+    let st_dw = unsafe {
+        zw::ZwWaitForSingleObject(
+            nk_ntabi::ob::Handle::from_raw(ev_dir),
+            0,
+            &raw const timeout,
+        )
+    };
     // Close directory watch & event (triggers `FsRtlNotifyCleanup`).
     let _ = zw::ZwClose(ev_dir);
     let _ = zw::ZwClose(h_dir);
@@ -1100,7 +1118,13 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     // SAFETY: valid directory handle and local IOSB.
     let st_cancel = unsafe { zw::ZwCancelIoFile(h_dir2, &raw mut iosb_cancel) };
     // SAFETY: wait for cancelled notify IRP completion.
-    let st_cw = unsafe { zw::ZwWaitForSingleObject(ev_dir2, 0, &raw const timeout) };
+    let st_cw = unsafe {
+        zw::ZwWaitForSingleObject(
+            nk_ntabi::ob::Handle::from_raw(ev_dir2),
+            0,
+            &raw const timeout,
+        )
+    };
     if st_cancel != STATUS_SUCCESS
         || st_cw != STATUS_SUCCESS
         || iosb_dir2.Status != nk_ntabi::status::STATUS_CANCELLED
@@ -1222,7 +1246,13 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             };
             if st_w == STATUS_PENDING {
                 // SAFETY: wait for gather-write completion.
-                let _ = unsafe { zw::ZwWaitForSingleObject(ev_sg, 0, &raw const timeout) };
+                let _ = unsafe {
+                    zw::ZwWaitForSingleObject(
+                        nk_ntabi::ob::Handle::from_raw(ev_sg),
+                        0,
+                        &raw const timeout,
+                    )
+                };
             }
             let mut r_iosb = IO_STATUS_BLOCK {
                 Status: STATUS_PENDING,
@@ -1244,7 +1274,13 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             };
             if st_r == STATUS_PENDING {
                 // SAFETY: wait for scatter-read completion.
-                let _ = unsafe { zw::ZwWaitForSingleObject(ev_sg, 0, &raw const timeout) };
+                let _ = unsafe {
+                    zw::ZwWaitForSingleObject(
+                        nk_ntabi::ob::Handle::from_raw(ev_sg),
+                        0,
+                        &raw const timeout,
+                    )
+                };
             }
             let _ = zw::ZwClose(ev_sg);
             let _ = zw::ZwClose(h_sg);
@@ -1799,7 +1835,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     // SAFETY: valid RM handle.
     let st = unsafe {
         handle::ObReferenceObjectByHandle(
-            rm_h,
+            nk_ntabi::ob::Handle::from_raw(rm_h),
             0,
             &raw const object::RM_TYPE,
             0,
@@ -1862,7 +1898,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     // SAFETY: valid TX handle.
     let _ = unsafe {
         handle::ObReferenceObjectByHandle(
-            tx_h,
+            nk_ntabi::ob::Handle::from_raw(tx_h),
             0,
             &raw const object::TX_TYPE,
             0,
@@ -1970,7 +2006,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     // SAFETY: valid handle.
     let _ = unsafe {
         handle::ObReferenceObjectByHandle(
-            tx2_h,
+            nk_ntabi::ob::Handle::from_raw(tx2_h),
             0,
             &raw const object::TX_TYPE,
             0,
@@ -2193,7 +2229,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         // SAFETY: valid handle.
         let _ = unsafe {
             handle::ObReferenceObjectByHandle(
-                prm_h,
+                nk_ntabi::ob::Handle::from_raw(prm_h),
                 0,
                 &raw const object::RM_TYPE,
                 0,
@@ -2235,7 +2271,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             // SAFETY: valid handle.
             let _ = unsafe {
                 handle::ObReferenceObjectByHandle(
-                    txh,
+                    nk_ntabi::ob::Handle::from_raw(txh),
                     0,
                     &raw const object::TX_TYPE,
                     0,
@@ -2409,7 +2445,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         // SAFETY: valid handle.
         let _ = unsafe {
             handle::ObReferenceObjectByHandle(
-                prm2_h,
+                nk_ntabi::ob::Handle::from_raw(prm2_h),
                 0,
                 &raw const object::RM_TYPE,
                 0,
@@ -2531,7 +2567,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         // SAFETY: valid handle.
         let _ = unsafe {
             handle::ObReferenceObjectByHandle(
-                tx_e,
+                nk_ntabi::ob::Handle::from_raw(tx_e),
                 0,
                 &raw const object::TX_TYPE,
                 0,
@@ -2818,7 +2854,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         // SAFETY: valid handle.
         let _ = unsafe {
             handle::ObReferenceObjectByHandle(
-                prm4_h,
+                nk_ntabi::ob::Handle::from_raw(prm4_h),
                 0,
                 &raw const object::RM_TYPE,
                 0,

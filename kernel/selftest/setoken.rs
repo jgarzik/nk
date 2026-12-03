@@ -1473,7 +1473,7 @@ fn ask(handle: *mut c_void, class: u32, room: u32) -> (i32, u32, [u64; 8], u64) 
     // SAFETY: the buffer is 64 bytes, and no `room` is more.
     let status = unsafe {
         ZwQueryInformationToken(
-            handle,
+            nk_ntabi::ob::Handle::from_raw(handle),
             class,
             buffer.as_mut_ptr().cast(),
             room,
@@ -1517,11 +1517,11 @@ fn duplicate(source: *mut c_void, kind: u32, level: Option<u32>) -> (i32, *mut c
             None => core::ptr::null_mut(),
         },
     };
-    let mut copy = core::ptr::null_mut();
+    let mut copy = nk_ntabi::ob::Handle::NULL;
     // SAFETY: locals that outlive the call.
     let status = unsafe {
         ZwDuplicateToken(
-            source,
+            nk_ntabi::ob::Handle::from_raw(source),
             TOKEN_QUERY | TOKEN_DUPLICATE,
             &raw const attributes,
             0,
@@ -1529,23 +1529,23 @@ fn duplicate(source: *mut c_void, kind: u32, level: Option<u32>) -> (i32, *mut c
             &raw mut copy,
         )
     };
-    (status, copy)
+    (status, copy.as_raw())
 }
 
 /// The System process's token opened, asked and copied by handle, as
 /// `nkc-se` does.
 fn token_handles() -> Result<(), &'static str> {
-    let current_process = usize::MAX as *mut c_void;
-    let mut primary = core::ptr::null_mut();
+    let mut primary = nk_ntabi::ob::Handle::NULL;
     // SAFETY: the result is a local.
     let opened = unsafe {
         ZwOpenProcessTokenEx(
-            current_process,
+            nk_ntabi::ob::Handle::CURRENT_PROCESS,
             TOKEN_QUERY | TOKEN_DUPLICATE,
             OBJ_KERNEL_HANDLE,
             &raw mut primary,
         )
     };
+    let primary = primary.as_raw();
     if opened != 0 {
         return Err("the process's token was not opened");
     }
@@ -1688,18 +1688,18 @@ fn wear(token: *mut c_void, length: u32) -> i32 {
 /// The calling thread's token, opened: the status and the handle,
 /// which is 1 where the routine wrote nothing.
 fn open_thread_token() -> (i32, *mut c_void) {
-    let mut opened = core::ptr::dangling_mut::<c_void>();
+    let mut opened = nk_ntabi::ob::Handle::from_raw(core::ptr::dangling_mut::<c_void>());
     // SAFETY: the result is a local.
     let status = unsafe {
         ZwOpenThreadTokenEx(
-            CURRENT_THREAD,
+            nk_ntabi::ob::Handle::CURRENT_THREAD,
             TOKEN_QUERY,
             1,
             OBJ_KERNEL_HANDLE,
             &raw mut opened,
         )
     };
-    (status, opened)
+    (status, opened.as_raw())
 }
 
 /// The object a token handle names; the reference taken to find it is
@@ -1718,16 +1718,17 @@ fn impersonating() -> Result<(), &'static str> {
     if open_thread_token() != (NO_TOKEN, core::ptr::dangling_mut()) {
         return Err("a thread that impersonates nobody had a token to open");
     }
-    let mut primary = core::ptr::null_mut();
+    let mut primary = nk_ntabi::ob::Handle::NULL;
     // SAFETY: the result is a local.
     let opened = unsafe {
         ZwOpenProcessTokenEx(
-            usize::MAX as *mut c_void,
+            nk_ntabi::ob::Handle::CURRENT_PROCESS,
             TOKEN_QUERY | TOKEN_DUPLICATE,
             OBJ_KERNEL_HANDLE,
             &raw mut primary,
         )
     };
+    let primary = primary.as_raw();
     let (made, worn) = duplicate(primary, 2, Some(2));
     if opened != 0 || made != 0 {
         return Err("no token to impersonate with");
@@ -2013,7 +2014,7 @@ static UNTRUSTED_LABEL: Sid = sid(16, &[0]);
 /// does, with the answers of the pinned kernel's code.
 fn anonymous_on_thread() -> Result<(), &'static str> {
     let nobody = anonymous();
-    if ZwImpersonateAnonymousToken(CURRENT_THREAD) != 0 {
+    if ZwImpersonateAnonymousToken(nk_ntabi::ob::Handle::CURRENT_THREAD) != 0 {
         return Err("the anonymous token was not taken on");
     }
     // At the impersonation level, copied on open.
@@ -2318,7 +2319,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             SecurityDescriptor: ev_sd.pointer(),
             SecurityQualityOfService: core::ptr::null_mut(),
         };
-        let mut ev_sys_h = core::ptr::null_mut();
+        let mut ev_sys_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st = unsafe {
             ZwCreateEvent(
@@ -2350,20 +2351,20 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         };
 
         impersonate_user();
-        let mut h = core::ptr::null_mut();
+        let mut h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st_read = unsafe { ZwOpenEvent(&raw mut h, EVENT_QUERY_STATE, &raw const ev_open_oa) };
         if st_read == STATUS_SUCCESS {
-            ZwClose(h);
+            ZwClose(h.as_raw());
         }
-        let mut h_deny = core::ptr::null_mut();
+        let mut h_deny = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st_write =
             unsafe { ZwOpenEvent(&raw mut h_deny, EVENT_MODIFY_STATE, &raw const ev_open_oa) };
         if st_write == STATUS_SUCCESS {
-            ZwClose(h_deny);
+            ZwClose(h_deny.as_raw());
         }
-        let mut h_openif_deny = core::ptr::null_mut();
+        let mut h_openif_deny = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st_openif_deny = unsafe {
             ZwCreateEvent(
@@ -2375,9 +2376,9 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             )
         };
         if nt_success(st_openif_deny) {
-            ZwClose(h_openif_deny);
+            ZwClose(h_openif_deny.as_raw());
         }
-        let mut h_openif_ok = core::ptr::null_mut();
+        let mut h_openif_ok = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st_openif_ok = unsafe {
             ZwCreateEvent(
@@ -2389,12 +2390,12 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             )
         };
         if nt_success(st_openif_ok) {
-            ZwClose(h_openif_ok);
+            ZwClose(h_openif_ok.as_raw());
         }
         revert_system();
 
         // SYSTEM must still succeed with EVENT_MODIFY_STATE under OBJ_FORCE_ACCESS_CHECK.
-        let mut h_sys_check = core::ptr::null_mut();
+        let mut h_sys_check = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st_sys_ev = unsafe {
             ZwOpenEvent(
@@ -2404,7 +2405,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             )
         };
         if st_sys_ev == STATUS_SUCCESS {
-            ZwClose(h_sys_check);
+            ZwClose(h_sys_check.as_raw());
         }
         // OBJ_OPENIF on an existing event with an invalid creation SD must ignore
         // the creation SD and still open the existing event (`STATUS_OBJECT_NAME_EXISTS`).
@@ -2413,7 +2414,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             SecurityDescriptor: bad_sd.as_mut_ptr().cast(),
             ..ev_openif_oa
         };
-        let mut h_bad_sd = core::ptr::null_mut();
+        let mut h_bad_sd = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st_bad_sd_openif = unsafe {
             ZwCreateEvent(
@@ -2425,9 +2426,9 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             )
         };
         if nt_success(st_bad_sd_openif) {
-            ZwClose(h_bad_sd);
+            ZwClose(h_bad_sd.as_raw());
         }
-        ZwClose(ev_sys_h);
+        ZwClose(ev_sys_h.as_raw());
 
         if st_read != STATUS_SUCCESS {
             return Err("se.acl: non-System user denied allowed EVENT_QUERY_STATE");
@@ -2641,7 +2642,11 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             Absolute::new(Some(&SYSTEM), Some(&SYSTEM), Dacl::List(&SYSTEM_ONLY_DACL));
         // SAFETY: valid handle and absolute SD.
         let st_set_sd = unsafe {
-            ZwSetSecurityObject(key_sys_h, DACL_SECURITY_INFORMATION, tight_sd.pointer())
+            ZwSetSecurityObject(
+                nk_ntabi::ob::Handle::from_raw(key_sys_h),
+                DACL_SECURITY_INFORMATION,
+                tight_sd.pointer(),
+            )
         };
         impersonate_user();
         let mut kr2_h = core::ptr::null_mut();
@@ -2908,8 +2913,8 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFF;
             const TOKEN_ALL_ACCESS: u32 = 0x000F_01FF;
             let sys_proc = crate::ps::process::system();
-            let mut proc_h = core::ptr::null_mut();
-            let mut tok_h = core::ptr::null_mut();
+            let mut proc_h = nk_ntabi::ob::Handle::NULL;
+            let mut tok_h = nk_ntabi::ob::Handle::NULL;
             impersonate_user();
             // SAFETY: `sys_proc` is live forever; `OBJ_FORCE_ACCESS_CHECK` forces `SeAccessCheck`.
             let st_proc = unsafe {
@@ -2924,7 +2929,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 )
             };
             if st_proc == STATUS_SUCCESS {
-                ZwClose(proc_h);
+                ZwClose(proc_h.as_raw());
             }
             // SAFETY: `sys_proc` is live; open its primary token directly with `OBJ_FORCE_ACCESS_CHECK`.
             let sys_tok = unsafe { crate::ps::process::PsReferencePrimaryToken(sys_proc.cast()) };
@@ -2943,7 +2948,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             // SAFETY: release reference from `PsReferencePrimaryToken`.
             unsafe { object::dereference(sys_tok.cast()) };
             if st_tok == STATUS_SUCCESS {
-                ZwClose(tok_h);
+                ZwClose(tok_h.as_raw());
             }
             revert_system();
             if st_proc != STATUS_ACCESS_DENIED {
@@ -3048,7 +3053,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 SecurityDescriptor: dir_sd.pointer(),
                 SecurityQualityOfService: core::ptr::null_mut(),
             };
-            let mut dir_h = core::ptr::null_mut();
+            let mut dir_h = nk_ntabi::ob::Handle::NULL;
             // SAFETY: valid kernel pointers.
             let st_dir = unsafe {
                 crate::ob::directory::NtCreateDirectoryObject(
@@ -3078,7 +3083,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 SecurityDescriptor: child_sd.pointer(),
                 SecurityQualityOfService: core::ptr::null_mut(),
             };
-            let mut child_h = core::ptr::null_mut();
+            let mut child_h = nk_ntabi::ob::Handle::NULL;
             // SAFETY: valid kernel pointers.
             let st_child = unsafe {
                 ZwCreateEvent(
@@ -3090,7 +3095,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 )
             };
             if st_child != STATUS_SUCCESS {
-                ZwClose(dir_h);
+                ZwClose(dir_h.as_raw());
                 return Err("se.acl: failed to create child event in traverse-denied dir");
             }
 
@@ -3116,33 +3121,33 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             };
 
             impersonate_user();
-            let mut h1 = core::ptr::null_mut();
+            let mut h1 = nk_ntabi::ob::Handle::NULL;
             // SAFETY: valid kernel pointers.
             let st_exist =
                 unsafe { ZwOpenEvent(&raw mut h1, EVENT_QUERY_STATE, &raw const open_exist_oa) };
             if st_exist == STATUS_SUCCESS {
-                ZwClose(h1);
+                ZwClose(h1.as_raw());
             }
-            let mut h2 = core::ptr::null_mut();
+            let mut h2 = nk_ntabi::ob::Handle::NULL;
             // SAFETY: valid kernel pointers.
             let st_missing =
                 unsafe { ZwOpenEvent(&raw mut h2, EVENT_QUERY_STATE, &raw const open_missing_oa) };
             if st_missing == STATUS_SUCCESS {
-                ZwClose(h2);
+                ZwClose(h2.as_raw());
             }
             revert_system();
 
             // SYSTEM (with `SeChangeNotifyPrivilege`) still reaches the child.
-            let mut h3 = core::ptr::null_mut();
+            let mut h3 = nk_ntabi::ob::Handle::NULL;
             // SAFETY: valid kernel pointers.
             let st_sys_child =
                 unsafe { ZwOpenEvent(&raw mut h3, EVENT_QUERY_STATE, &raw const open_exist_oa) };
             if st_sys_child == STATUS_SUCCESS {
-                ZwClose(h3);
+                ZwClose(h3.as_raw());
             }
 
-            ZwClose(child_h);
-            ZwClose(dir_h);
+            ZwClose(child_h.as_raw());
+            ZwClose(dir_h.as_raw());
 
             if st_exist != STATUS_ACCESS_DENIED {
                 return Err("se.acl: traverse-denied directory exposed existing child");

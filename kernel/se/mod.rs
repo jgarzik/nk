@@ -1548,7 +1548,7 @@ impl Copies {
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQuerySecurityObject(
-    handle: *mut c_void,
+    handle: nk_ntabi::ob::Handle,
     security_information: u32,
     security_descriptor: *mut u8,
     length: u32,
@@ -1567,7 +1567,7 @@ pub unsafe extern "C" fn NtQuerySecurityObject(
         req_access |= ACCESS_SYSTEM_SECURITY;
     }
     let (held, _) = match ob_handle::reference_for(
-        handle as u64,
+        handle.as_u64(),
         None,
         req_access,
         crate::svc::capture::handle_mode(mode),
@@ -1827,7 +1827,7 @@ pub(crate) unsafe fn capture_sd(descriptor: *const c_void, mode: i8) -> Result<C
 /// # Safety
 /// `descriptor` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetSecurityObject(
-    handle: *mut c_void,
+    handle: nk_ntabi::ob::Handle,
     information: u32,
     descriptor: *const c_void,
 ) -> NTSTATUS {
@@ -1877,11 +1877,15 @@ pub unsafe extern "C" fn NtSetSecurityObject(
             return STATUS_INVALID_OWNER;
         }
     }
-    let (body, _) =
-        match handle::reference_for(handle as u64, None, req_access, capture::handle_mode(mode)) {
-            Ok(found) => found,
-            Err(status) => return status,
-        };
+    let (body, _) = match handle::reference_for(
+        handle.as_u64(),
+        None,
+        req_access,
+        capture::handle_mode(mode),
+    ) {
+        Ok(found) => found,
+        Err(status) => return status,
+    };
     let Some(kblock) = Copies::block(&captured.parts()) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };

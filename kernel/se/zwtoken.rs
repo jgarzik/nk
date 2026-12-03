@@ -9,7 +9,7 @@ use super::token;
 use crate::ob::handle::{self, ObOpenObjectByPointer};
 use crate::ob::object::{self, ObRef};
 use core::ffi::c_void;
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
 use nk_se::information::{class_known, token_information_buffer};
 use nk_se::token::TokenType;
@@ -18,7 +18,7 @@ use nk_se::token::TokenType;
 /// Also resolves Windows 10 token pseudo-handles (`-4` = current process
 /// token, `-5` = current thread token, `-6` = effective token).
 pub(super) fn referenced_token(
-    handle: *mut c_void,
+    handle: Handle,
     desired: u32,
 ) -> Result<(ObRef<token::TokenBody>, u32), NTSTATUS> {
     let mode = crate::svc::capture::mode();
@@ -27,7 +27,7 @@ pub(super) fn referenced_token(
     // rights (SEC-4).
     const PSEUDO_GRANTED: u32 = 0x0018;
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
-    let raw = handle as isize;
+    let raw = handle.as_usize() as isize;
     if matches!(raw, -6..=-4) {
         if crate::svc::capture::is_user(mode) {
             let mapped = object::TOKEN_TYPE.resolve_access(desired & !MAXIMUM_ALLOWED);
@@ -81,12 +81,8 @@ pub(super) fn referenced_token(
         }
     }
     let hmode = crate::svc::capture::handle_mode(mode);
-    handle::reference_typed::<token::TokenBody>(
-        nk_ntabi::ob::Handle::from_raw(handle),
-        desired,
-        hmode,
-    )
-    .map(|(body, information)| (body, information.granted))
+    handle::reference_typed::<token::TokenBody>(handle, desired, hmode)
+        .map(|(body, information)| (body, information.granted))
 }
 
 /// Open a creation handle for a brand-new token object `token`, granting the
@@ -100,7 +96,7 @@ pub(super) unsafe fn open_created(
     token: *mut token::TokenBody,
     access: u32,
     attributes: u32,
-    opened: *mut *mut c_void,
+    opened: *mut Handle,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
     let granted = object::TOKEN_TYPE.resolve_access(access);
@@ -121,7 +117,7 @@ pub(super) unsafe fn open_created(
         Err(status) => return status,
     };
     // SAFETY: per the contract; fault-protected for `UserMode`.
-    if let Err(err) = unsafe { crate::svc::capture::write(opened, raw as *mut c_void, mode) } {
+    if let Err(err) = unsafe { crate::svc::capture::write(opened, Handle::from_u64(raw), mode) } {
         let _ = handle::close_for(raw, crate::svc::capture::handle_mode(mode));
         return err;
     }
@@ -139,10 +135,10 @@ pub(super) unsafe fn open(
     token: *mut token::TokenBody,
     access: u32,
     attributes: u32,
-    opened: *mut *mut c_void,
+    opened: *mut Handle,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
-    let mut handle = core::ptr::null_mut();
+    let mut handle = Handle::NULL;
     // SAFETY: per the contract; write handle into a kernel local first, then
     // write back fault-safely when `UserMode`.
     let status = unsafe {
@@ -161,7 +157,7 @@ pub(super) unsafe fn open(
     }
     // SAFETY: per the contract; fault-protected for `UserMode`.
     if let Err(err) = unsafe { crate::svc::capture::write(opened, handle, mode) } {
-        let _ = handle::close_for(handle as u64, crate::svc::capture::handle_mode(mode));
+        let _ = handle::close_for(handle.as_u64(), crate::svc::capture::handle_mode(mode));
         return err;
     }
     STATUS_SUCCESS
@@ -173,16 +169,16 @@ pub(super) unsafe fn open(
 /// # Safety
 /// `token_handle` is writable for a handle.
 pub unsafe extern "C" fn NtOpenProcessTokenEx(
-    process_handle: *mut c_void,
+    process_handle: Handle,
     desired_access: u32,
     handle_attributes: u32,
-    token_handle: *mut *mut c_void,
+    token_handle: *mut Handle,
 ) -> NTSTATUS {
     const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     let mode = crate::svc::capture::mode();
     let (process, info) = match handle::reference_typed::<crate::ps::process::Process>(
-        nk_ntabi::ob::Handle::from_raw(process_handle),
+        process_handle,
         0,
         crate::svc::capture::handle_mode(mode),
     ) {
@@ -223,12 +219,12 @@ pub unsafe extern "C" fn NtOpenProcessTokenEx(
 /// quality of service is null or points to one; `new_handle` is
 /// writable for a handle.
 pub unsafe extern "C" fn NtDuplicateToken(
-    existing_handle: *mut c_void,
+    existing_handle: Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     effective_only: u8,
     token_type: u32,
-    new_handle: *mut *mut c_void,
+    new_handle: *mut Handle,
 ) -> NTSTATUS {
     let new_type = match token_type {
         1 => TokenType::Primary,
@@ -299,7 +295,7 @@ pub unsafe extern "C" fn NtDuplicateToken(
 /// `buffer` is writable for `length` bytes; `return_length` is
 /// writable.
 pub unsafe extern "C" fn NtQueryInformationToken(
-    token_handle: *mut c_void,
+    token_handle: Handle,
     class: u32,
     buffer: *mut u8,
     length: u32,
@@ -374,7 +370,7 @@ pub unsafe extern "C" fn NtQueryInformationToken(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtQuerySecurityAttributesToken(
-    token_handle: *mut c_void,
+    token_handle: Handle,
     attributes: *const c_void,
     number_of_attributes: u32,
     buffer: *mut c_void,
@@ -420,9 +416,9 @@ pub unsafe extern "C" fn NtQuerySecurityAttributesToken(
 /// # Safety
 /// `token_handle` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenProcessToken(
-    process_handle: *mut c_void,
+    process_handle: Handle,
     desired_access: u32,
-    token_handle: *mut *mut c_void,
+    token_handle: *mut Handle,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe { NtOpenProcessTokenEx(process_handle, desired_access, 0, token_handle) }
@@ -433,10 +429,10 @@ pub unsafe extern "C" fn NtOpenProcessToken(
 /// # Safety
 /// `token_handle` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtOpenThreadToken(
-    thread_handle: *mut c_void,
+    thread_handle: Handle,
     desired_access: u32,
     open_as_self: u8,
-    token_handle: *mut *mut c_void,
+    token_handle: *mut Handle,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
@@ -455,7 +451,7 @@ pub unsafe extern "C" fn NtOpenThreadToken(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAdjustPrivilegesToken(
-    token_handle: *mut c_void,
+    token_handle: Handle,
     disable_all_privileges: u8,
     new_state: *const c_void,
     buffer_length: u32,
@@ -565,7 +561,7 @@ pub unsafe extern "C" fn NtAdjustPrivilegesToken(
 /// # Safety
 /// `token_information` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetInformationToken(
-    token_handle: *mut c_void,
+    token_handle: Handle,
     token_information_class: u32,
     token_information: *const u8,
     token_information_length: u32,
@@ -1002,8 +998,8 @@ pub unsafe extern "C" fn NtSetInformationToken(
 /// # Safety
 /// `equal` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCompareTokens(
-    first_token_handle: *mut c_void,
-    second_token_handle: *mut c_void,
+    first_token_handle: Handle,
+    second_token_handle: Handle,
     equal: *mut u8,
 ) -> NTSTATUS {
     const TOKEN_QUERY: u32 = 0x0008;
@@ -1044,7 +1040,7 @@ pub unsafe extern "C" fn NtCompareTokens(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtPrivilegeCheck(
-    client_token: *mut c_void,
+    client_token: Handle,
     required_privileges: *mut nk_ntabi::se::PRIVILEGE_SET,
     result: *mut u8,
 ) -> NTSTATUS {
@@ -1120,12 +1116,12 @@ pub unsafe extern "C" fn NtPrivilegeCheck(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtFilterToken(
-    existing_token_handle: *mut c_void,
+    existing_token_handle: Handle,
     flags: u32,
     sids_to_disable: *mut c_void,
     privileges_to_delete: *mut c_void,
     restricted_sids: *mut c_void,
-    new_token_handle: *mut *mut c_void,
+    new_token_handle: *mut Handle,
 ) -> NTSTATUS {
     const TOKEN_DUPLICATE: u32 = 0x0002;
     if new_token_handle.is_null() {
@@ -1187,7 +1183,7 @@ unsafe fn capture_acl_bytes(acl_ptr: *const u8, mode: i8) -> Result<alloc::vec::
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtCreateToken(
-    token_handle: *mut *mut c_void,
+    token_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     token_type: u32,
@@ -1232,7 +1228,7 @@ pub unsafe extern "C" fn NtCreateToken(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtCreateTokenEx(
-    token_handle: *mut *mut c_void,
+    token_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     token_type: u32,
@@ -1530,15 +1526,15 @@ pub unsafe extern "C" fn NtCreateTokenEx(
 /// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtCreateLowBoxToken(
-    token_handle: *mut *mut c_void,
-    existing_token_handle: *mut c_void,
+    token_handle: *mut Handle,
+    existing_token_handle: Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     package_sid: *const c_void,
     _capability_count: u32,
     _capabilities: *const c_void,
     _handle_count: u32,
-    _handles: *const *mut c_void,
+    _handles: *const Handle,
 ) -> NTSTATUS {
     const TOKEN_DUPLICATE: u32 = 0x0002;
     let mode = crate::svc::capture::mode();
@@ -1639,7 +1635,7 @@ pub unsafe extern "C" fn NtCreateLowBoxToken(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAdjustGroupsToken(
-    token_handle: *mut c_void,
+    token_handle: Handle,
     reset_to_default: u8,
     new_state: *const c_void,
     buffer_length: u32,
@@ -1763,7 +1759,7 @@ pub unsafe extern "C" fn NtAdjustGroupsToken(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtGetCachedSigningLevel(
-    file: *mut c_void,
+    file: Handle,
     _flags: *mut u32,
     _signing_level: *mut u8,
     _thumbprint: *mut u8,
@@ -1776,11 +1772,7 @@ pub unsafe extern "C" fn NtGetCachedSigningLevel(
     } else {
         nk_ob::handles::Mode::Kernel
     };
-    if let Err(st) = handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
-        nk_ntabi::ob::Handle::from_raw(file),
-        0,
-        hmode,
-    ) {
+    if let Err(st) = handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(file, 0, hmode) {
         return st;
     }
     STATUS_NOT_SUPPORTED
@@ -1791,9 +1783,9 @@ pub unsafe extern "C" fn NtGetCachedSigningLevel(
 pub extern "C" fn NtSetCachedSigningLevel(
     _flags: u32,
     _input_signing_level: u8,
-    _source_files: *mut *mut c_void,
+    _source_files: *mut Handle,
     _source_file_count: u32,
-    _target_file: *mut c_void,
+    _target_file: Handle,
 ) -> NTSTATUS {
     STATUS_NOT_SUPPORTED
 }

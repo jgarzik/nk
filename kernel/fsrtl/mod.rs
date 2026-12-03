@@ -418,7 +418,7 @@ pub unsafe extern "C" fn FsRtlCreateSectionForDataScan(
     if nt_error(st) {
         return st;
     }
-    let mut handle_out: *mut core::ffi::c_void = core::ptr::null_mut();
+    let mut handle_out = nk_ntabi::ob::Handle::NULL;
     // SAFETY: `sec_obj` is a referenced kernel section object.
     let st_h = unsafe {
         crate::ob::handle::ObOpenObjectByPointer(
@@ -455,7 +455,7 @@ pub unsafe extern "C" fn FsRtlCreateSectionForDataScan(
     }
     // SAFETY: caller-supplied writable pointers.
     unsafe {
-        section_handle.write_unaligned(handle_out);
+        section_handle.write_unaligned(handle_out.as_raw());
         section_object.write_unaligned(sec_obj);
     }
     STATUS_SUCCESS

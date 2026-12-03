@@ -727,7 +727,9 @@ pub unsafe extern "C" fn NtAlpcImpersonateClientOfPort(
     if sender.impersonation_level == 0 {
         // `SecurityAnonymous`: impersonate the anonymous token while honoring
         // caller `PreviousMode` (refusing restricted user-mode processes, `SEC-9`).
-        return crate::se::impersonate::NtImpersonateAnonymousToken((-2isize) as *mut c_void);
+        return crate::se::impersonate::NtImpersonateAnonymousToken(
+            nk_ntabi::ob::Handle::CURRENT_THREAD,
+        );
     }
     let Some(tok_ref) = sender.sender_token else {
         return STATUS_NO_TOKEN;
