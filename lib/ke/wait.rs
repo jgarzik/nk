@@ -31,7 +31,14 @@ pub fn repeated<T: PartialEq>(items: &[T]) -> bool {
 pub const fn deadline(timeout: i64, system_time: u64) -> i64 {
     match timeout {
         0 => 0,
-        relative if relative < 0 => (system_time + relative.unsigned_abs()) as i64,
+        relative if relative < 0 => {
+            let sum = system_time.saturating_add(relative.unsigned_abs());
+            if sum > i64::MAX as u64 {
+                i64::MAX
+            } else {
+                sum as i64
+            }
+        }
         absolute => absolute,
     }
 }
@@ -219,5 +226,16 @@ mod tests {
         assert_eq!(semaphore_release(5, -1, 10), None);
         assert_eq!(semaphore_release(0, i32::MIN, 10), None);
         assert_eq!(semaphore_release(-5, i32::MIN, 10), None);
+    }
+
+    #[test]
+    fn a_relative_deadline_never_wraps_negative_or_overflows() {
+        const NOW: u64 = 0x01DB_0000_0000_0000;
+        assert_eq!(deadline(i64::MIN, NOW), i64::MAX);
+        assert_eq!(deadline(i64::MIN, u64::MAX - 1), i64::MAX);
+        assert_eq!(deadline(-100, i64::MAX as u64), i64::MAX);
+        assert_eq!(deadline(-500, 1000), 1500);
+        assert_eq!(deadline(0, NOW), 0);
+        assert_eq!(deadline(42, NOW), 42);
     }
 }

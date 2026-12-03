@@ -86,7 +86,8 @@ fn low_memory(r: &mut Report, _: &BootInfo) {
     kprintln!("NK-NEG-ARMED neg.low-memory");
     // SAFETY: not safe, by design: the read must fault.
     let byte = unsafe { (frame as *const u8).read_volatile() };
-    mm::free_frames(frame, 1);
+    // SAFETY: physical frames are unmapped and no longer referenced.
+    unsafe { mm::free_frames(frame, 1) };
     r.fail(
         "neg.low-memory",
         format_args!("read of memory at its physical address {frame:#x} returned {byte:#x}"),

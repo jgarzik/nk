@@ -117,12 +117,13 @@ pub unsafe extern "C" fn NtCreateDirectoryObject(
                     return status;
                 }
             };
-            let made = super::create_directory_with_sd(
+            let made = super::create_directory_with_sd_as(
                 start.as_ref().map(ObRef::body),
                 &name,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
                 sd_bytes.as_deref(),
+                mode,
             );
             drop(start);
             let (body, existed) = match made {
@@ -772,11 +773,12 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
         Ok(s) => s,
         Err(st) => return st,
     };
-    let (body, existed, granted) = match super::create_link(
+    let (body, existed, granted) = match super::create_link_as(
         start.as_ref().map(ObRef::body),
         &name,
         &target,
         oa.attributes & OBJ_PERMANENT != 0,
+        mode,
     ) {
         Ok(b) => (
             b,
@@ -908,6 +910,16 @@ pub(super) unsafe fn duplicate_object_in(
             if core::ptr::eq(ty, &raw const object::FILE_TYPE) {
                 return Err(STATUS_ACCESS_DENIED);
             }
+            // Fail closed on access expansion if the object carries no security
+            // descriptor (SEC-7): `se::access::check_access` grants `GenericAll`
+            // for a null SD, which must not allow expanding a restricted handle.
+            // SAFETY: `obj` is a live referenced object.
+            let sd_ref = unsafe { super::security::reference(obj.body()) };
+            if sd_ref.is_null() {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+            // SAFETY: release reference acquired above.
+            unsafe { super::security::release(sd_ref) };
             // SAFETY: `obj` is a live referenced object.
             unsafe { super::check_access(obj.body(), requested, mode, false) }
         };
@@ -1241,6 +1253,56 @@ pub unsafe extern "C" fn ObIsDosDeviceLocallyMapped(
     }
     // SAFETY: checked non-null; per the contract.
     unsafe { is_locally_mapped.write_unaligned(0) };
+    STATUS_SUCCESS
+}
+
+/// `NtAllocateReserveObject`: allocate a `UserApcReserve` (0) or
+/// `IoCompletionReserve` (1) object and return a handle to it (`ARCH-C4`).
+///
+/// # Safety
+/// `memory_reserve_handle` and `object_attributes` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtAllocateReserveObject(
+    memory_reserve_handle: *mut *mut c_void,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    reserve_type: u32,
+) -> NTSTATUS {
+    if reserve_type > 1 || memory_reserve_handle.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mode = crate::svc::capture::mode();
+    // SAFETY: per the contract.
+    let oa =
+        match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
+            Ok(oa) => oa,
+            Err(st) => return st,
+        };
+    let attrs_bits = oa.as_ref().map_or(0, |o| o.attributes);
+    let Some(body) = object::create(&object::RESERVE_OBJECT_TYPE, 16) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    // SAFETY: newly created 16-byte reserve object body.
+    unsafe { body.cast::<u32>().write_unaligned(reserve_type) };
+    // SAFETY: `body` carries the creator's reference.
+    let held = unsafe { object::ObRef::adopt(body) };
+    let hmode = crate::svc::capture::handle_mode(mode);
+    let handle_attrs = Attributes {
+        inherit: (attrs_bits & OBJ_INHERIT) != 0,
+        protect_from_close: false,
+    };
+    let kernel_handle = handle::is_kernel_handle_open(mode, attrs_bits);
+    // SAFETY: `held` owns a live `RESERVE_OBJECT_TYPE` body.
+    let h =
+        match unsafe { handle::open_with(held.body(), 0x001F_0003, handle_attrs, kernel_handle) } {
+            Ok(h) => h,
+            Err(st) => return st,
+        };
+    let write_res =
+        // SAFETY: per the contract.
+        unsafe { crate::svc::capture::write(memory_reserve_handle, h as *mut c_void, mode) };
+    if let Err(st) = write_res {
+        let _ = handle::close_for(h, hmode);
+        return st;
+    }
     STATUS_SUCCESS
 }
 

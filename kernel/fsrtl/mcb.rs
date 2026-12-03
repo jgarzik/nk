@@ -181,7 +181,8 @@ unsafe extern "C" fn nk_fsrtl_initialize_large_mcb(
     if mutex.is_null() || array.is_null() {
         for block in [mutex.cast::<u8>(), array] {
             if !block.is_null() {
-                let _ = pool::free(block);
+                // SAFETY: pool block is uniquely owned and no longer referenced.
+                let _ = unsafe { pool::free(block) };
             }
         }
         // SAFETY: the caller's context; nothing is held.

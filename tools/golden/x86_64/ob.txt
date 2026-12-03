@@ -20,3 +20,4 @@ ob.auth.access-and-assign ok
 ob.partition-type ok
 ob.wait-multiple-abi ok
 ob.reference-by-pointer ok
+ob.audit ok

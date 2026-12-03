@@ -339,7 +339,8 @@ mod embedded_tests {
             map::unmap(va, 1);
             map::free_va(va, 1);
         }
-        mm::free_frames(frames, 2);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(frames, 2) };
         verdict.map(|()| cpus)
     }
 

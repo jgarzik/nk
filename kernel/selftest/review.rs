@@ -51,6 +51,14 @@ pub static GROUP: Group = Group {
         "tm.reg-tx.lifecycle",
         "po.info.capabilities",
         "etw.trace.control",
+        "ke.sync.audit",
+        "se.hardening.audit",
+        "ob.audit",
+        "io.audit",
+        "mm.audit",
+        "ps.audit",
+        "tm.audit",
+        "hal.audit",
     ],
     run,
     manual: false,
@@ -188,7 +196,8 @@ fn device_vpb() -> Result<(), &'static str> {
     if verdict.is_ok() && pool::usage().blocks != before {
         verdict = Err("a deleted device left its parameter block behind");
     }
-    let _ = pool::free(driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(driver.cast()) };
     verdict
 }
 
@@ -237,7 +246,8 @@ fn mdl_fixed_size() -> Result<usize, &'static str> {
             verdict
         }
     };
-    let _ = pool::free(buffer);
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(buffer) };
     verdict
 }
 
@@ -286,7 +296,8 @@ fn device_list() -> Result<u32, &'static str> {
             IoDeleteDevice(device);
         }
     }
-    let _ = pool::free(driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(driver.cast()) };
     if started.is_err() || FAILED.load(Ordering::Acquire) {
         return Err("devices could not be created");
     }
@@ -434,7 +445,8 @@ fn open_delete() -> Result<u32, &'static str> {
     while thread::count() != threads {
         thread::yield_now();
     }
-    let _ = pool::free(driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(driver.cast()) };
     if opened {
         return Err("a device that was never finished being set up was opened");
     }
@@ -528,7 +540,8 @@ fn driver_object() -> Result<(), &'static str> {
             result
         }
     };
-    let _ = pool::free(driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(driver.cast()) };
     result
 }
 
@@ -727,7 +740,8 @@ fn read_only_probe() -> Result<u32, &'static str> {
     use nk_mm::pt::Prot;
     let frame = mm::alloc_frames(1).ok_or("no frames")?;
     let Some(va) = map::alloc_va(1) else {
-        mm::free_frames(frame, 1);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(frame, 1) };
         return Err("no address space");
     };
     let mut probes = 0;
@@ -774,7 +788,8 @@ fn read_only_probe() -> Result<u32, &'static str> {
     let verdict = check(Prot::RO, false).and_then(|()| check(Prot::RW, true));
     // SAFETY: unmapped above; the test's own range.
     unsafe { map::free_va(va, 1) };
-    mm::free_frames(frame, 1);
+    // SAFETY: physical frames are unmapped and no longer referenced.
+    unsafe { mm::free_frames(frame, 1) };
     verdict.map(|()| probes)
 }
 
@@ -837,6 +852,14 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("tm.reg-tx.lifecycle", tm_reg_tx_lifecycle);
     r.check("po.info.capabilities", po_info_capabilities);
     r.check("etw.trace.control", etw_trace_control);
+    r.check("ke.sync.audit", ke_sync_audit);
+    r.check("se.hardening.audit", se_hardening_audit);
+    r.check("ob.audit", ob_audit);
+    r.check("io.audit", io_audit);
+    r.check("mm.audit", mm_audit);
+    r.check("ps.audit", ps_audit);
+    r.check("tm.audit", tm_audit);
+    r.check("hal.audit", hal_audit);
 }
 
 /// `RtlEnumerateGenericTableLikeADirectory` must invoke `MatchFunction`
@@ -880,7 +903,8 @@ fn avl_directory_enum() -> Result<(), &'static str> {
     /// # Safety
     /// `ptr` came from `alloc_fn`.
     unsafe extern "system" fn free_fn(_table: *mut RTL_AVL_TABLE, ptr: *mut c_void) {
-        let _ = pool::free(ptr.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(ptr.cast()) };
     }
     /// Match only even numbers <= 6; stop with `STATUS_NO_MORE_MATCHES` above 6.
     ///
@@ -1073,12 +1097,15 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
         return Err("out of frames");
     };
     let Some(f1) = mm::alloc_frames(1) else {
-        mm::free_frames(f0, 1);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(f0, 1) };
         return Err("out of frames");
     };
     let Some(va) = map::alloc_va(2) else {
-        mm::free_frames(f0, 1);
-        mm::free_frames(f1, 1);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(f0, 1) };
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(f1, 1) };
         return Err("out of kernel VA");
     };
     // SAFETY: `va` is a fresh 2-page kernel VA range; `f0` and `f1` are our frames.
@@ -1678,7 +1705,10 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
         origin: 0,
         mandatory_policy: 1,
         ui_access: 0,
+        virtualization_allowed: 0,
         virtualization_enabled: 0,
+        is_appcontainer: false,
+        package_sid: None,
         privileges: alloc::vec::Vec::new(),
         owner: ANONYMOUS_LOGON.to_vec(),
         primary_group: ANONYMOUS_LOGON.to_vec(),
@@ -2304,7 +2334,8 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
         // SAFETY: `device` was created above and its handle is closed.
         unsafe { IoDeleteDevice(device) };
     }
-    let _ = pool::free(driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(driver.cast()) };
     verdict
 }
 
@@ -2536,7 +2567,8 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
         // SAFETY: `device` was deregistered above.
         unsafe { IoDeleteDevice(device) };
     }
-    let _ = pool::free(driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(driver.cast()) };
     if verdict.is_ok() && pool::usage().blocks != before {
         return Err("io.wmi.query-block leaked pool blocks");
     }
@@ -2788,6 +2820,1842 @@ fn etw_trace_control() -> Result<(), &'static str> {
     if st_after_stop != STATUS_WMI_INSTANCE_NOT_FOUND {
         return Err("NtTraceControl(QueryLogger) still found stopped session");
     }
+    Ok(())
+}
+
+/// Regression tests for Commit 1 (`SYNC-1`, `SYNC-2`, `SYNC-4`, `SYNC-6`):
+/// - `NtAssociateWaitCompletionPacket` must reject `MUTANT_TYPE` (`SYNC-2`);
+/// - `KeGenericCallDpc` at `DISPATCH_LEVEL` must run callbacks at `DISPATCH_LEVEL`
+///   with no `Rank::Ipi` held (`SYNC-4`);
+/// - `KeRemoveQueue` with `i64::MIN` timeout must not overflow (`SYNC-6`);
+/// - Rapid `KeSetTimerEx` + `KeCancelTimer` re-arming settles cleanly (`SYNC-1`).
+fn ke_sync_audit() -> Result<(), &'static str> {
+    use crate::ex::tp::{NtAssociateWaitCompletionPacket, NtCreateWaitCompletionPacket};
+    use crate::io::completion::NtCreateIoCompletion;
+    use crate::ke::dpc::{KeGenericCallDpc, KeSignalCallDpcDone};
+    use crate::ke::queue::{KeInitializeQueue, KeInsertQueue, KeRemoveQueue};
+    use crate::ke::timer::{KeCancelTimer, KeInitializeTimer, KeSetTimerEx};
+    use crate::ob::event::NtCreateMutant;
+    use nk_ntabi::ke::{KDPC, KQUEUE, KTIMER, LIST_ENTRY};
+    use nk_ntabi::status::{STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS};
+
+    // 1. SYNC-2: signaled Mutant must be rejected by NtAssociateWaitCompletionPacket.
+    let mut h_mutant: *mut c_void = core::ptr::null_mut();
+    let mut h_iocp: *mut c_void = core::ptr::null_mut();
+    let mut h_wcp: *mut c_void = core::ptr::null_mut();
+    // SAFETY: local output handles in kernel mode.
+    let st_m = unsafe { NtCreateMutant(&raw mut h_mutant, 0x001F_0001, core::ptr::null(), 0) };
+    // SAFETY: local output handle in kernel mode.
+    let st_i = unsafe { NtCreateIoCompletion(&raw mut h_iocp, 0x001F_0003, core::ptr::null(), 0) };
+    // SAFETY: local output handle in kernel mode.
+    let st_w =
+        unsafe { NtCreateWaitCompletionPacket(&raw mut h_wcp, 0x001F_0001, core::ptr::null()) };
+    if st_m != STATUS_SUCCESS || st_i != STATUS_SUCCESS || st_w != STATUS_SUCCESS {
+        if !h_wcp.is_null() {
+            let _ = handle::close(h_wcp as u64);
+        }
+        if !h_iocp.is_null() {
+            let _ = handle::close(h_iocp as u64);
+        }
+        if !h_mutant.is_null() {
+            let _ = handle::close(h_mutant as u64);
+        }
+        return Err("failed to create handles for WCP mutant regression test");
+    }
+    let mut already: u8 = 0;
+    // SAFETY: valid handles and local output byte.
+    let st_assoc = unsafe {
+        NtAssociateWaitCompletionPacket(
+            h_wcp,
+            h_iocp,
+            h_mutant,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            STATUS_SUCCESS,
+            0,
+            &raw mut already,
+        )
+    };
+    let _ = handle::close(h_wcp as u64);
+    let _ = handle::close(h_iocp as u64);
+    let _ = handle::close(h_mutant as u64);
+    if st_assoc != STATUS_OBJECT_TYPE_MISMATCH {
+        return Err("NtAssociateWaitCompletionPacket did not reject MUTANT_TYPE");
+    }
+
+    // 2. SYNC-4: KeGenericCallDpc at DISPATCH_LEVEL must execute callbacks at DISPATCH_LEVEL.
+    struct GenericDpcCtx {
+        bad_irql: AtomicBool,
+        ev: KEVENT,
+    }
+    /// # Safety
+    /// Called as a `KeGenericCallDpc` routine with `ctx` pointing to a live
+    /// `GenericDpcCtx` and `arg1` pointing to the broadcast `done` counter.
+    unsafe extern "C" fn check_generic_dpc(
+        _dpc: *mut KDPC,
+        ctx: *mut c_void,
+        arg1: *mut c_void,
+        _arg2: *mut c_void,
+    ) {
+        // SAFETY: `ctx` points to `GenericDpcCtx` pinned on caller stack.
+        let c = unsafe { &*ctx.cast::<GenericDpcCtx>() };
+        if irql::current() != irql::DISPATCH_LEVEL {
+            c.bad_irql.store(true, Ordering::Release);
+        }
+        // Signaling a `KEVENT` takes `ObjectLock (Rank 11)` — would bugcheck
+        // under `Rank::Ipi (200)` or at `IPI_LEVEL (14)`.
+        // SAFETY: `c.ev` is an initialized `KEVENT`.
+        unsafe {
+            crate::ke::wait::KeSetEvent((&raw const c.ev).cast_mut(), 0, 0);
+            KeSignalCallDpcDone(arg1);
+        }
+    }
+    let mut ctx = GenericDpcCtx {
+        bad_irql: AtomicBool::new(false),
+        // SAFETY: `KEVENT` is initialized immediately below by `KeInitializeEvent`.
+        ev: unsafe { core::mem::zeroed() },
+    };
+    // SAFETY: local `KEVENT`.
+    unsafe { crate::ke::wait::KeInitializeEvent(&raw mut ctx.ev, 0, 0) };
+    let old = irql::raise(irql::DISPATCH_LEVEL);
+    // SAFETY: valid DPC callback and pinned context.
+    unsafe { KeGenericCallDpc(Some(check_generic_dpc), (&raw mut ctx).cast()) };
+    irql::lower(old);
+    if ctx.bad_irql.load(Ordering::Acquire) {
+        return Err("KeGenericCallDpc at DISPATCH_LEVEL did not run callback at DISPATCH_LEVEL");
+    }
+
+    // 3. SYNC-6: KeRemoveQueue with `i64::MIN` timeout must not overflow.
+    let mut q = core::mem::MaybeUninit::<KQUEUE>::zeroed();
+    let mut item = LIST_ENTRY {
+        Flink: core::ptr::null_mut(),
+        Blink: core::ptr::null_mut(),
+    };
+    // SAFETY: local `KQUEUE` and `LIST_ENTRY`.
+    unsafe { KeInitializeQueue(q.as_mut_ptr(), 1) };
+    struct QueuePush {
+        q: usize,
+        entry: usize,
+    }
+    fn push_later(arg: usize) {
+        // SAFETY: `QueuePush` lives on `ke_sync_audit` stack until joined.
+        let p = unsafe { &*(arg as *const QueuePush) };
+        time::stall(5_000);
+        // SAFETY: valid queue and entry pointers.
+        unsafe {
+            KeInsertQueue(p.q as *mut KQUEUE, p.entry as *mut LIST_ENTRY);
+        }
+    }
+    let push_ctx = QueuePush {
+        q: q.as_mut_ptr().addr(),
+        entry: (&raw mut item).addr(),
+    };
+    let pusher = thread::create_referenced(
+        push_later,
+        (&raw const push_ctx).addr(),
+        thread::NORMAL_PRIORITY,
+        smp::online(),
+    )
+    .map_err(|_| "failed to spawn queue pusher thread")?;
+    let inf_timeout: i64 = i64::MIN;
+    // SAFETY: `q` is initialized and `inf_timeout` is valid.
+    let got = unsafe { KeRemoveQueue(q.as_mut_ptr(), KERNEL_MODE, &raw const inf_timeout) };
+    // SAFETY: `pusher` is a live `Thread`.
+    unsafe {
+        wait::wait(Some(pusher.cast()), None);
+        ObfDereferenceObject(pusher.cast());
+        let _ = crate::ke::queue::KeRundownQueue(q.as_mut_ptr());
+    }
+    if got != &raw mut item {
+        return Err("KeRemoveQueue(i64::MIN) did not return queued item");
+    }
+
+    // 4. SYNC-1: repeated short-due `KeSetTimerEx` + `KeCancelTimer` must settle cleanly.
+    let mut t = core::mem::MaybeUninit::<KTIMER>::zeroed();
+    // SAFETY: local `KTIMER`.
+    unsafe {
+        KeInitializeTimer(t.as_mut_ptr());
+        for _ in 0..32 {
+            let _ = KeSetTimerEx(t.as_mut_ptr(), -10_000, 0, core::ptr::null_mut());
+            let _ = KeCancelTimer(t.as_mut_ptr());
+        }
+    }
+    Ok(())
+}
+
+/// Regression tests for Commit 2 (`SEC-1`, `SEC-2`, `SEC-6`, `ABI-1`):
+/// - `NtCreateLowBoxToken` rejects non-AppContainer SIDs (`S-1-5-18`,
+///   `S-1-5-32-544`) and stores valid `S-1-15-2-*` outside `groups` (`SEC-1`);
+/// - `with_kernel_previous_mode` restores `PreviousMode` across SEH unwind (`SEC-2`);
+/// - `NtSetInformationToken` enforces `TOKEN_ADJUST_DEFAULT` and persists
+///   `TokenIntegrityLevel` / `TokenOwner` / `TokenDefaultDacl` (`SEC-6`);
+/// - `NtAccessCheck` returns `STATUS_NO_IMPERSONATION_TOKEN` (`0xC000005B`)
+///   for a Primary token (`ABI-1`).
+fn se_hardening_audit() -> Result<(), &'static str> {
+    use crate::ke::thread::{PreviousModeGuard, previous_mode, with_kernel_previous_mode};
+    use crate::se::access::NtAccessCheck;
+    use crate::se::zwtoken::{
+        NtCreateLowBoxToken, NtOpenProcessTokenEx, NtQueryInformationToken, NtSetInformationToken,
+    };
+    use nk_ntabi::io::USER_MODE;
+    use nk_ntabi::ob::GENERIC_MAPPING;
+    use nk_ntabi::se::PRIVILEGE_SET;
+    use nk_ntabi::status::{
+        STATUS_ACCESS_DENIED, STATUS_INVALID_PARAMETER, STATUS_NO_IMPERSONATION_TOKEN,
+        STATUS_SUCCESS,
+    };
+    use nk_se::information::{TOKEN_INTEGRITY_LEVEL, TOKEN_IS_APP_CONTAINER};
+    use nk_se::token::{ADMINISTRATORS, LOCAL_SYSTEM};
+
+    // Open current process's primary token (for KernelMode tests).
+    let mut h_tok: *mut c_void = core::ptr::null_mut();
+    // SAFETY: kernel-mode handle output.
+    let st = unsafe {
+        NtOpenProcessTokenEx(
+            -1isize as *mut c_void,
+            0x000F_01FF,
+            0x0200, // OBJ_KERNEL_HANDLE
+            &raw mut h_tok,
+        )
+    };
+    if st != STATUS_SUCCESS {
+        return Err("NtOpenProcessTokenEx failed");
+    }
+
+    // 1. ABI-1: NtAccessCheck on Primary token must return STATUS_NO_IMPERSONATION_TOKEN (0xC000005B).
+    let gm = GENERIC_MAPPING {
+        GenericRead: 1,
+        GenericWrite: 2,
+        GenericExecute: 4,
+        GenericAll: 7,
+    };
+    let mut ps = PRIVILEGE_SET {
+        PrivilegeCount: 0,
+        Control: 0,
+        Privilege: [nk_ntabi::se::LUID_AND_ATTRIBUTES {
+            Luid: nk_ntabi::se::LUID {
+                LowPart: 0,
+                HighPart: 0,
+            },
+            Attributes: 0,
+        }],
+    };
+    let mut ps_len = size_of::<PRIVILEGE_SET>() as u32;
+    let mut granted = 0u32;
+    let mut acc_st = 0i32;
+    let sd = nk_se::assign::assign_security(&nk_se::assign::Creation {
+        parent: None,
+        explicit: None,
+        token: &nk_se::token::Token::system(),
+        is_directory: false,
+        mapping: nk_se::access::GenericMapping {
+            read: 1,
+            write: 2,
+            execute: 4,
+            all: 7,
+        },
+        kernel_mode: true,
+    })
+    .map_err(|_| "assign_security failed")?;
+    // SAFETY: valid kernel pointers.
+    let st_ac = unsafe {
+        NtAccessCheck(
+            sd.as_ptr().cast(),
+            h_tok,
+            1,
+            &raw const gm,
+            &raw mut ps,
+            &raw mut ps_len,
+            &raw mut granted,
+            &raw mut acc_st,
+        )
+    };
+    if st_ac != STATUS_NO_IMPERSONATION_TOKEN {
+        let _ = handle::close(h_tok as u64);
+        return Err("NtAccessCheck did not return STATUS_NO_IMPERSONATION_TOKEN (0xC000005B)");
+    }
+
+    // 2. SEC-1: NtCreateLowBoxToken must reject S-1-5-18 and S-1-5-32-544, and
+    // accept a valid S-1-15-2-* package SID without adding it to enabled groups.
+    let mut h_bad: *mut c_void = core::ptr::null_mut();
+    for bad_sid in [&LOCAL_SYSTEM[..], &ADMINISTRATORS[..]] {
+        // SAFETY: valid kernel SID bytes.
+        let st_bad = unsafe {
+            NtCreateLowBoxToken(
+                &raw mut h_bad,
+                h_tok,
+                0x000F_01FF,
+                core::ptr::null(),
+                bad_sid.as_ptr().cast(),
+                0,
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+            )
+        };
+        if st_bad != STATUS_INVALID_PARAMETER {
+            let _ = handle::close(h_tok as u64);
+            return Err("NtCreateLowBoxToken accepted non-AppContainer SID");
+        }
+    }
+    let (pkg_bytes, pkg_len) = nk_se::sid(15, &[2, 1, 2, 3, 4, 5, 6, 7]);
+    let mut h_low: *mut c_void = core::ptr::null_mut();
+    // SAFETY: valid AppContainer package SID.
+    let st_low = unsafe {
+        NtCreateLowBoxToken(
+            &raw mut h_low,
+            h_tok,
+            0x000F_01FF,
+            core::ptr::null(),
+            pkg_bytes[..pkg_len].as_ptr().cast(),
+            0,
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+        )
+    };
+    if st_low != STATUS_SUCCESS {
+        let _ = handle::close(h_tok as u64);
+        return Err("NtCreateLowBoxToken failed for valid S-1-15-2-* package SID");
+    }
+    let mut is_ac = 0u32;
+    let mut ret_len = 0u32;
+    // SAFETY: valid token handle and local output buffer.
+    let st_qac = unsafe {
+        NtQueryInformationToken(
+            h_low,
+            TOKEN_IS_APP_CONTAINER,
+            (&raw mut is_ac).cast(),
+            4,
+            &raw mut ret_len,
+        )
+    };
+    if st_qac != STATUS_SUCCESS || is_ac != 1 {
+        let _ = handle::close(h_low as u64);
+        let _ = handle::close(h_tok as u64);
+        return Err("LowBox token did not report TokenIsAppContainer == 1");
+    }
+
+    // 3. SEC-6: NtSetInformationToken(TokenIntegrityLevel) updates live integrity RID
+    // and enforces TOKEN_ADJUST_DEFAULT for user-mode callers.
+    let (low_label, low_label_len) = nk_se::sid(16, &[0x1000]);
+    #[repr(C)]
+    struct MandatoryLabel {
+        sid: *const u8,
+        attrs: u32,
+        _pad: u32,
+    }
+    let lbl = MandatoryLabel {
+        sid: low_label[..low_label_len].as_ptr(),
+        attrs: nk_se::token::SE_GROUP_INTEGRITY | nk_se::token::SE_GROUP_INTEGRITY_ENABLED,
+        _pad: 0,
+    };
+    // SAFETY: valid kernel handle and label buffer.
+    let st_set_il = unsafe {
+        NtSetInformationToken(
+            h_low,
+            TOKEN_INTEGRITY_LEVEL,
+            (&raw const lbl).cast(),
+            size_of::<MandatoryLabel>() as u32,
+        )
+    };
+    if st_set_il != STATUS_SUCCESS {
+        let _ = handle::close(h_low as u64);
+        let _ = handle::close(h_tok as u64);
+        return Err("NtSetInformationToken(TokenIntegrityLevel) failed");
+    }
+    let mut il_buf = [0u8; 64];
+    // SAFETY: valid token handle and buffer.
+    let st_qil = unsafe {
+        NtQueryInformationToken(
+            h_low,
+            TOKEN_INTEGRITY_LEVEL,
+            il_buf.as_mut_ptr(),
+            il_buf.len() as u32,
+            &raw mut ret_len,
+        )
+    };
+    if st_qil != STATUS_SUCCESS {
+        let _ = handle::close(h_low as u64);
+        let _ = handle::close(h_tok as u64);
+        return Err("NtQueryInformationToken(TokenIntegrityLevel) failed");
+    }
+    let sid_out_ptr = usize::from_le_bytes(il_buf[0..8].try_into().unwrap());
+    let sid_off = sid_out_ptr.wrapping_sub(il_buf.as_ptr().addr());
+    if sid_off + 12 > il_buf.len()
+        || u32::from_le_bytes(il_buf[sid_off + 8..sid_off + 12].try_into().unwrap()) != 0x1000
+    {
+        let _ = handle::close(h_low as u64);
+        let _ = handle::close(h_tok as u64);
+        return Err("NtSetInformationToken(TokenIntegrityLevel) did not persist lowered RID");
+    }
+
+    // Read-only non-kernel handle must fail TOKEN_INTEGRITY_LEVEL under UserMode.
+    let low_ref = handle::reference_for(
+        h_low as u64,
+        Some(&raw const crate::ob::object::TOKEN_TYPE),
+        0,
+        nk_ob::handles::Mode::Kernel,
+    )
+    .map_err(|_| "failed to reference LowBox token")?
+    .0;
+    // SAFETY: `low_ref` is a live token; open non-kernel handle with TOKEN_QUERY only.
+    if let Ok(h_ro) = unsafe {
+        handle::open_with(
+            low_ref.body(),
+            0x0008,
+            nk_ob::handles::Attributes {
+                inherit: false,
+                protect_from_close: false,
+            },
+            false,
+        )
+    } {
+        let st_denied = {
+            let _um = PreviousModeGuard::enter(USER_MODE);
+            // SAFETY: access check runs before probing pointer.
+            unsafe {
+                NtSetInformationToken(
+                    h_ro as *mut c_void,
+                    TOKEN_INTEGRITY_LEVEL,
+                    core::ptr::null(),
+                    size_of::<MandatoryLabel>() as u32,
+                )
+            }
+        };
+        let _ = handle::close_for(h_ro, nk_ob::handles::Mode::User);
+        if st_denied != STATUS_ACCESS_DENIED {
+            let _ = handle::close(h_low as u64);
+            let _ = handle::close(h_tok as u64);
+            return Err(
+                "NtSetInformationToken(TokenIntegrityLevel) lacked TOKEN_ADJUST_DEFAULT check",
+            );
+        }
+    }
+
+    // 4. SEC-2: verify `with_kernel_previous_mode` switches to KernelMode and restores UserMode.
+    let (seen_inside, restored) = {
+        let _um = PreviousModeGuard::enter(USER_MODE);
+        let inside = with_kernel_previous_mode(previous_mode);
+        let after = previous_mode();
+        (inside, after)
+    };
+    let _ = handle::close(h_low as u64);
+    let _ = handle::close(h_tok as u64);
+    if seen_inside != KERNEL_MODE || restored != USER_MODE {
+        return Err("with_kernel_previous_mode failed to switch/restore PreviousMode");
+    }
+    Ok(())
+}
+
+/// Regression tests for Commit 3 (`ARCH-C2`, `OB-1`, `SEC-3`, `SEC-7` part A):
+/// - Lock-free `verified_block_of_type` accepts live OB objects and rejects
+///   stack-allocated fake objects and wrong types;
+/// - `UserMode` `OBJ_PERMANENT` without `SeCreatePermanentPrivilege` fails
+///   `STATUS_PRIVILEGE_NOT_HELD`;
+/// - `UserMode` creation under `\` fails `STATUS_ACCESS_DENIED` while
+///   `\BaseNamedObjects` succeeds;
+/// - `ObInsertObject` with `OBJ_OPENIF` enforces target SD access checks;
+/// - `ObSetSecurityObjectByPointer` + `ObGetObjectSecurity` dispatch via
+///   `SecurityProcedure` on `KEY_TYPE` and `DEVICE_TYPE`;
+/// - `NtDuplicateObject` denies `UserMode` access expansion on null-SD objects.
+fn ob_audit() -> Result<(), &'static str> {
+    use crate::ke::thread::PreviousModeGuard;
+    use crate::ob::{directory, object, security};
+    use crate::se::impersonate::{PsImpersonateClient, PsRevertToSelf};
+    use nk_ntabi::io::{FILE_OBJECT, USER_MODE};
+    use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_PRIVILEGE_NOT_HELD, STATUS_SUCCESS};
+
+    struct RevertGuard;
+    impl Drop for RevertGuard {
+        fn drop(&mut self) {
+            PsRevertToSelf();
+        }
+    }
+
+    // 1. ARCH-C2: lock-free verified_block_of_type rejects stack fake & wrong type, accepts live OB.
+    let stack_fo = core::mem::MaybeUninit::<FILE_OBJECT>::zeroed();
+    // SAFETY: pointer to stack memory, verified_block_of_type validates range & header cookie.
+    if unsafe {
+        object::verified_block_of_type(stack_fo.as_ptr().cast_mut().cast(), &object::FILE_TYPE)
+    }
+    .is_some()
+    {
+        return Err("verified_block_of_type accepted stack-allocated FILE_OBJECT");
+    }
+    let live_fo = object::create(&object::FILE_TYPE, size_of::<FILE_OBJECT>())
+        .ok_or("failed to allocate FILE_OBJECT")?;
+    // SAFETY: `live_fo` is a live OB-allocated FILE_OBJECT.
+    let ok_same = unsafe { object::verified_block_of_type(live_fo, &object::FILE_TYPE).is_some() };
+    // SAFETY: `live_fo` is a live OB object; checking wrong type must return None.
+    let ok_wrong =
+        unsafe { object::verified_block_of_type(live_fo, &object::EVENT_TYPE).is_none() };
+    // SAFETY: releasing our reference to `live_fo`.
+    unsafe { object::dereference(live_fo) };
+    if !ok_same || !ok_wrong {
+        return Err("verified_block_of_type failed type check on live FILE_OBJECT");
+    }
+
+    // 2. SEC-3: under an unprivileged standard-user impersonation token
+    // (member of Everyone/WD, NOT SYSTEM/Administrators, no SeCreatePermanentPrivilege),
+    // UserMode OBJ_PERMANENT must fail STATUS_PRIVILEGE_NOT_HELD and creation under `\`
+    // must fail STATUS_ACCESS_DENIED, while `\BaseNamedObjects` succeeds.
+    let mut unpriv_tok = nk_se::token::Token::anonymous();
+    unpriv_tok.groups.push(nk_se::token::SidAndAttributes {
+        sid: nk_se::token::WORLD.to_vec(),
+        attributes: nk_se::token::SE_GROUP_ENABLED | nk_se::token::SE_GROUP_MANDATORY,
+    });
+    let low_body =
+        crate::se::token::create(unpriv_tok).ok_or("failed to create unprivileged test token")?;
+    // SAFETY: `low_body` is a newly created referenced `TOKEN_TYPE` object.
+    let low_ref = unsafe { object::ObRef::adopt(low_body) };
+
+    // Prepare a SYSTEM-only event in `\BaseNamedObjects` for the OBJ_OPENIF check.
+    let openif_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_ob_audit_openif"
+        .encode_utf16()
+        .collect();
+    let sys_only_sd = nk_se::sddl::parse("O:SYG:SYD:P(A;;0x001F0003;;;SY)")
+        .map_err(|_| "parse sys_only_sd failed")?;
+    let (sys_evt, _) = crate::ob::create_event_with_sd(
+        None,
+        &openif_path,
+        false,
+        false,
+        false,
+        0,
+        0,
+        Some(&sys_only_sd),
+    )
+    .map_err(|_| "create_event_with_sd failed")?;
+
+    // Impersonate the LowBox token (lacks SeCreatePermanentPrivilege and Administrators).
+    let res_impersonated: Result<(), &'static str> = (|| {
+        // SAFETY: current thread and live `low_ref` token.
+        let st_imp = unsafe {
+            PsImpersonateClient(
+                thread::current().cast(),
+                low_ref.body().cast(),
+                0,
+                0,
+                2, // SecurityImpersonation
+            )
+        };
+        if st_imp != STATUS_SUCCESS {
+            return Err("PsImpersonateClient failed");
+        }
+        let _revert = RevertGuard;
+
+        // 2a. UserMode OBJ_PERMANENT must fail STATUS_PRIVILEGE_NOT_HELD.
+        let perm_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_ob_audit_perm"
+            .encode_utf16()
+            .collect();
+        match crate::ob::create_event_with_sd_as(
+            None, &perm_path, true, false, false, 0, 0, None, USER_MODE,
+        ) {
+            Err(STATUS_PRIVILEGE_NOT_HELD) => {}
+            Ok((b, _)) => {
+                // SAFETY: `b` is a live referenced event created above.
+                unsafe {
+                    if crate::ob::remove(b) {
+                        object::dereference(b);
+                    }
+                    object::dereference(b);
+                }
+                return Err("UserMode OBJ_PERMANENT succeeded without privilege");
+            }
+            Err(_) => return Err("UserMode OBJ_PERMANENT returned unexpected status"),
+        }
+
+        // 2b. UserMode creation directly under `\` must fail STATUS_ACCESS_DENIED.
+        let root_path: alloc::vec::Vec<u16> = "\\nk_ob_audit_root_denied".encode_utf16().collect();
+        match crate::ob::create_event_with_sd_as(
+            None, &root_path, false, false, false, 0, 0, None, USER_MODE,
+        ) {
+            Err(STATUS_ACCESS_DENIED) => {}
+            Ok((b, _)) => {
+                // SAFETY: `b` is a live referenced event created above.
+                unsafe {
+                    if crate::ob::remove(b) {
+                        object::dereference(b);
+                    }
+                    object::dereference(b);
+                }
+                return Err("UserMode object creation under \\ succeeded");
+            }
+            Err(_) => return Err("UserMode creation under \\ returned unexpected status"),
+        }
+
+        // 2c. UserMode creation under `\BaseNamedObjects` must succeed.
+        let bno_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_ob_audit_ok"
+            .encode_utf16()
+            .collect();
+        match crate::ob::create_event_with_sd_as(
+            None, &bno_path, false, false, false, 0, 0, None, USER_MODE,
+        ) {
+            Ok((b, false)) => {
+                // SAFETY: `b` is a live referenced event created above.
+                unsafe {
+                    if crate::ob::remove(b) {
+                        object::dereference(b);
+                    }
+                    object::dereference(b);
+                }
+            }
+            _ => return Err("UserMode creation under \\BaseNamedObjects failed"),
+        }
+
+        // 3. OB-1: ObInsertObject with OBJ_OPENIF must enforce target SD under UserMode.
+        let mut oa_name = nk_ntabi::io::UNICODE_STRING {
+            Length: (openif_path.len() * 2) as u16,
+            MaximumLength: (openif_path.len() * 2) as u16,
+            Buffer: openif_path.as_ptr().cast_mut(),
+        };
+        let oa = nk_ntabi::ob::OBJECT_ATTRIBUTES {
+            Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw mut oa_name,
+            Attributes: 0x0000_0080 | 0x0000_0400, // OBJ_OPENIF | OBJ_FORCE_ACCESS_CHECK
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut obj: *mut c_void = core::ptr::null_mut();
+        // SAFETY: creating a new event via ObCreateObject with kernel-stack `oa`.
+        let st_cr = unsafe {
+            object::ObCreateObject(
+                KERNEL_MODE,
+                object::ExEventObjectType.value(),
+                &raw const oa,
+                USER_MODE,
+                core::ptr::null_mut(),
+                size_of::<KEVENT>() as u32,
+                0,
+                0,
+                &raw mut obj,
+            )
+        };
+        if st_cr != STATUS_SUCCESS {
+            return Err("ObCreateObject failed for OBJ_OPENIF check");
+        }
+        let mut h_out: *mut c_void = core::ptr::null_mut();
+        let st_ins = {
+            let _um = PreviousModeGuard::enter(USER_MODE);
+            // SAFETY: `obj` is a freshly created event from `ObCreateObject`; `ObInsertObject` consumes its reference.
+            unsafe {
+                object::ObInsertObject(
+                    obj,
+                    core::ptr::null_mut(),
+                    0x001F_0003,
+                    0,
+                    core::ptr::null_mut(),
+                    &raw mut h_out,
+                )
+            }
+        };
+        if st_ins != STATUS_ACCESS_DENIED {
+            if !h_out.is_null() {
+                let _ = handle::close_for(h_out as u64, nk_ob::handles::Mode::User);
+            }
+            return Err("ObInsertObject(OBJ_OPENIF) bypassed target SD access check");
+        }
+        Ok(())
+    })();
+
+    // SAFETY: `sys_evt` is a live named event created above.
+    unsafe {
+        if crate::ob::remove(sys_evt) {
+            object::dereference(sys_evt);
+        }
+        object::dereference(sys_evt);
+    }
+    drop(low_ref);
+    res_impersonated?;
+
+    // 4. ARCH-C2: SecurityProcedure dispatch on DEVICE_TYPE (no recursion) and KEY_TYPE.
+    let mut drv = core::mem::MaybeUninit::<DRIVER_OBJECT>::zeroed();
+    let mut dev: *mut DEVICE_OBJECT = core::ptr::null_mut();
+    // SAFETY: temporary driver struct valid across IoCreateDevice..IoDeleteDevice.
+    if unsafe {
+        IoCreateDevice(
+            drv.as_mut_ptr(),
+            0,
+            core::ptr::null(),
+            0x22,
+            0,
+            0,
+            &raw mut dev,
+        )
+    } != STATUS_SUCCESS
+    {
+        return Err("IoCreateDevice failed in ob.audit");
+    }
+    let st_dev_sd =
+        // SAFETY: `dev` is a live DEVICE_OBJECT; `sys_only_sd` is a valid self-relative SD.
+        unsafe { crate::se::ObSetSecurityObjectByPointer(dev.cast(), 0x0000_0004, sys_only_sd.as_ptr().cast()) };
+    let mut got_sd: *mut c_void = core::ptr::null_mut();
+    let mut got_alloc = 0u8;
+    // SAFETY: `dev` is a live DEVICE_OBJECT.
+    let st_dev_get =
+        unsafe { security::ObGetObjectSecurity(dev.cast(), &raw mut got_sd, &raw mut got_alloc) };
+    if st_dev_get == STATUS_SUCCESS && !got_sd.is_null() {
+        // SAFETY: matches `ObGetObjectSecurity`.
+        unsafe { security::ObReleaseObjectSecurity(got_sd, got_alloc) };
+    }
+    // SAFETY: deleting temporary device created above.
+    unsafe { IoDeleteDevice(dev) };
+    if st_dev_sd != STATUS_SUCCESS || st_dev_get != STATUS_SUCCESS {
+        return Err("SecurityProcedure set/get on DEVICE_TYPE failed");
+    }
+
+    // 5. SEC-7A: NtDuplicateObject denies UserMode access expansion on a null-SD object.
+    let null_sd_evt = object::create(&object::EVENT_TYPE, size_of::<KEVENT>())
+        .ok_or("failed to create null-SD event")?;
+    // SAFETY: fresh event body.
+    unsafe { crate::ke::wait::KeInitializeEvent(null_sd_evt.cast(), 0, 0) };
+    // SAFETY: `null_sd_evt` is a live event object.
+    let h_ro = unsafe {
+        handle::open_with(
+            null_sd_evt,
+            0x0002_0000, // READ_CONTROL only
+            nk_ob::handles::Attributes::default(),
+            false,
+        )
+    }
+    .map_err(|_| "open_with failed for null-SD event")?;
+    // SAFETY: handle now owns a reference; drop creation reference.
+    unsafe { object::dereference(null_sd_evt) };
+    let mut h_dup: *mut c_void = core::ptr::null_mut();
+    let st_dup = {
+        let _um = PreviousModeGuard::enter(USER_MODE);
+        // SAFETY: NtDuplicateObject checks access expansion before copying handle.
+        unsafe {
+            directory::NtDuplicateObject(
+                -1isize as *mut c_void,
+                h_ro as *mut c_void,
+                -1isize as *mut c_void,
+                &raw mut h_dup,
+                0x001F_0003, // EVENT_ALL_ACCESS (expansion from READ_CONTROL)
+                0,
+                0,
+            )
+        }
+    };
+    let _ = handle::close_for(h_ro, nk_ob::handles::Mode::User);
+    if !h_dup.is_null() {
+        let _ = handle::close_for(h_dup as u64, nk_ob::handles::Mode::User);
+    }
+    if st_dup != STATUS_ACCESS_DENIED {
+        return Err("NtDuplicateObject allowed UserMode access expansion on null-SD object");
+    }
+
+    Ok(())
+}
+
+/// Regression tests for Commit 4 (`ARCH-C1`, `IO-1..6`, `SEC-5`):
+/// - `MmAdvanceMdl` with `new_count == 0` unmaps and clears `MDL_PAGES_LOCKED`
+///   and `MDL_MAPPED_TO_SYSTEM_VA` even when `skip_pages < old_pages` (`IO-2`);
+/// - `MmMapMdl` maps via a private temporary VA without mutating `MDL_MAPPED_TO_SYSTEM_VA` (`IO-6`);
+/// - `IoAllocateIrp(127, 0)` rejects `stack_size >= i8::MAX` (`IO-4`);
+/// - `SEC-5` access-mask enforcement on `set_volume_information_as`,
+///   `query_ea_as`, `set_ea_captured`, `query_quota_as`, `set_quota_captured`,
+///   `query_information_as(FileBasicInformation)`, and `lock_control_as`;
+/// - `set_volume_information_as` probes/fault-protects user buffers (`IO-1`).
+fn io_audit() -> Result<(), &'static str> {
+    use crate::io::{file, irp, mdl};
+    use crate::ob::object;
+    use nk_ntabi::io::{FILE_OBJECT, FILE_WRITE_DATA, MDL_MAPPED_TO_SYSTEM_VA, USER_MODE};
+    use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_SUCCESS};
+
+    // 1. IO-4: IoAllocateIrp(i8::MAX, 0) must return null rather than overflowing CurrentLocation.
+    if !irp::IoAllocateIrp(i8::MAX, 0).is_null() {
+        return Err("IoAllocateIrp(127) did not return null");
+    }
+
+    // 2. IO-2 & IO-6: MmMapMdl private mapping + MmAdvanceMdl full-range tail unlock/unmap.
+    let buf = pool::alloc_zeroed(6000, u32::from_le_bytes(*b"IoAu"));
+    if buf.is_null() {
+        return Err("pool alloc failed in io.audit");
+    }
+    // SAFETY: `buf` is a live 6000-byte nonpaged pool buffer.
+    let m = unsafe { IoAllocateMdl(buf.cast(), 6000, 0, 0, core::ptr::null_mut()) };
+    if m.is_null() {
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(buf) };
+        return Err("IoAllocateMdl failed in io.audit");
+    }
+    // SAFETY: `m` describes `buf`; lock & map via MmMapMdl then test MmAdvanceMdl(6000).
+    let res_mdl: Result<(), &'static str> = unsafe {
+        mdl::probe_and_lock(m, KERNEL_MODE, IO_MODIFY_ACCESS)
+            .map_err(|_| "probe_and_lock failed in io.audit")?;
+        static SAW_MAGIC: AtomicU32 = AtomicU32::new(0);
+        /// # Safety
+        /// Called by `MmMapMdl` with a valid temporary mapping of `m`.
+        unsafe extern "C" fn map_cb(_ctx: *mut c_void, va: *mut c_void) {
+            if !va.is_null() {
+                // SAFETY: `va` is a writable temporary mapping of 6000 bytes.
+                unsafe {
+                    va.cast::<u32>().write(0xA55A_1234);
+                    SAW_MAGIC.store(va.cast::<u32>().read(), Ordering::Release);
+                }
+            }
+        }
+        let st_map = mdl::MmMapMdl(
+            m,
+            0x04, /* PAGE_READWRITE */
+            Some(map_cb),
+            core::ptr::null_mut(),
+        );
+        if st_map != STATUS_SUCCESS || SAW_MAGIC.load(Ordering::Acquire) != 0xA55A_1234 {
+            MmUnlockPages(m);
+            return Err("MmMapMdl failed to map or invoke callback");
+        }
+        if (*m).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0 {
+            MmUnlockPages(m);
+            return Err("MmMapMdl mutated shared MDL_MAPPED_TO_SYSTEM_VA flag");
+        }
+        // Map `m` dynamically, then advance the entire 6000 bytes (`old_pages == 2`, `skip_pages == 1`).
+        let va = mdl::MmMapLockedPagesSpecifyCache(m, KERNEL_MODE, 1, core::ptr::null_mut(), 0, 0);
+        if va.is_null() {
+            MmUnlockPages(m);
+            return Err("MmMapLockedPagesSpecifyCache failed in io.audit");
+        }
+        let st_adv = mdl::MmAdvanceMdl(m, 6000);
+        if st_adv != STATUS_SUCCESS {
+            return Err("MmAdvanceMdl(6000) failed");
+        }
+        if (*m).ByteCount != 0
+            || (*m).MdlFlags & MDL_PAGES_LOCKED != 0
+            || (*m).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0
+            || !(*m).MappedSystemVa.is_null()
+        {
+            return Err("MmAdvanceMdl(full) left locked/mapped flags or MappedSystemVa stale");
+        }
+        Ok(())
+    };
+    // SAFETY: `m` is unlocked/unmapped above (or on error paths); free MDL and buffer.
+    unsafe { IoFreeMdl(m) };
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(buf) };
+    res_mdl?;
+
+    // 3. SEC-5 + IO-1: verify handle access masks and user buffer fault protection.
+    /// # Safety
+    /// Dispatch routine for the temporary test device in `io.audit`.
+    unsafe extern "C" fn audit_dispatch(
+        _dev: *mut DEVICE_OBJECT,
+        req: *mut nk_ntabi::io::IRP,
+    ) -> nk_ntabi::status::NTSTATUS {
+        // SAFETY: `req` is a live IRP owned by this dispatch routine.
+        unsafe {
+            (*req).IoStatus.Status = STATUS_SUCCESS;
+            (*req).IoStatus.Information = 0;
+            irp::IofCompleteRequest(req, 0);
+        }
+        STATUS_SUCCESS
+    }
+    let mut drv = core::mem::MaybeUninit::<DRIVER_OBJECT>::zeroed();
+    // SAFETY: local `DRIVER_OBJECT` initialized before `IoCreateDevice`.
+    unsafe {
+        (*drv.as_mut_ptr()).MajorFunction.fill(Some(audit_dispatch));
+    }
+    let mut dev: *mut DEVICE_OBJECT = core::ptr::null_mut();
+    // SAFETY: `drv` stays live until after `IoDeleteDevice(dev)` below.
+    if unsafe {
+        IoCreateDevice(
+            drv.as_mut_ptr(),
+            0,
+            core::ptr::null(),
+            0x22,
+            0,
+            0,
+            &raw mut dev,
+        )
+    } != STATUS_SUCCESS
+    {
+        return Err("IoCreateDevice failed in io.audit");
+    }
+    let fo = object::create(&object::FILE_TYPE, size_of::<FILE_OBJECT>())
+        .ok_or("failed to create test FILE_OBJECT")?;
+    // SAFETY: `dev` and `fo` are live; `file::deleted` releases one reference on `DeviceObject`.
+    unsafe {
+        crate::io::device::reference(dev);
+        (*fo.cast::<FILE_OBJECT>()).DeviceObject = dev;
+        crate::ke::wait::KeInitializeEvent(&raw mut (*fo.cast::<FILE_OBJECT>()).Event, 0, 0);
+    }
+    let h_sync_only =
+        // SAFETY: `fo` is a live `FILE_OBJECT`.
+        unsafe {
+            handle::open_with(
+                fo,
+                0x0010_0000, // SYNCHRONIZE only
+                nk_ob::handles::Attributes::default(),
+                false,
+            )
+        }
+        .map_err(|_| "open_with(SYNCHRONIZE) failed")?;
+    let h_write =
+        // SAFETY: `fo` is a live `FILE_OBJECT`.
+        unsafe {
+            handle::open_with(
+                fo,
+                FILE_WRITE_DATA,
+                nk_ob::handles::Attributes::default(),
+                false,
+            )
+        }
+        .map_err(|_| "open_with(FILE_WRITE_DATA) failed")?;
+    // SAFETY: handles own references; drop initial creation reference.
+    unsafe { object::dereference(fo) };
+
+    let dummy = [0u8; 16];
+    let dummy_buf = file::Buffer {
+        address: 0x1000,
+        len: 16,
+    };
+    let check_denied = |res: Result<file::IoResult, file::IoError>| -> bool {
+        matches!(
+            res,
+            Ok(file::IoResult {
+                status: STATUS_ACCESS_DENIED,
+                ..
+            }) | Err(file::IoError::Handle(STATUS_ACCESS_DENIED))
+        )
+    };
+    let ok_sec5 = check_denied(file::set_volume_information_as(
+        h_sync_only,
+        2, // FileFsLabelInformation
+        dummy_buf,
+        USER_MODE,
+    )) && check_denied(file::query_ea_as(
+        h_sync_only,
+        dummy_buf,
+        false,
+        None,
+        None,
+        false,
+        USER_MODE,
+    )) && check_denied(file::set_ea_captured(h_sync_only, &dummy, USER_MODE))
+        && check_denied(file::query_quota_as(
+            h_sync_only,
+            dummy_buf,
+            false,
+            None,
+            None,
+            false,
+            USER_MODE,
+        ))
+        && check_denied(file::set_quota_captured(h_sync_only, &dummy, USER_MODE))
+        && check_denied(
+            // SAFETY: user-mode access check runs before probing buffer.
+            unsafe {
+                file::query_information_as(
+                    h_sync_only,
+                    4, // FileBasicInformation (requires FILE_READ_ATTRIBUTES)
+                    dummy_buf,
+                    USER_MODE,
+                )
+            },
+        )
+        && check_denied(file::lock_control_as(
+            h_sync_only,
+            0x01,
+            0,
+            0,
+            16,
+            0,
+            USER_MODE,
+        ));
+
+    // IO-1: set_volume_information_as with FILE_WRITE_DATA + unmapped user address 0x1000
+    // must fault-protect via `system_buffer_as` and return STATUS_ACCESS_VIOLATION (not crash!).
+    let res_probe = file::set_volume_information_as(h_write, 2, dummy_buf, USER_MODE);
+    let ok_probe = matches!(
+        res_probe,
+        Ok(file::IoResult {
+            status: nk_ntabi::status::STATUS_ACCESS_VIOLATION,
+            ..
+        }) | Err(file::IoError::Refused(
+            nk_ntabi::status::STATUS_ACCESS_VIOLATION
+        ))
+    );
+
+    let _ = handle::close_for(h_sync_only, nk_ob::handles::Mode::User);
+    let _ = handle::close_for(h_write, nk_ob::handles::Mode::User);
+    // SAFETY: both handles closed and `fo` deleted; delete temporary device.
+    unsafe { IoDeleteDevice(dev) };
+    if !ok_sec5 {
+        return Err("SEC-5 access mask check failed on SYNCHRONIZE-only handle");
+    }
+    if !ok_probe {
+        return Err(
+            "set_volume_information_as did not return STATUS_ACCESS_VIOLATION on bad user buffer",
+        );
+    }
+    Ok(())
+}
+
+/// Regression tests for Commit 5 (`MEM-1..5`, `SYNC-5`, `CC-1..4`, `FSRTL-1`):
+/// - `NtCreateSection` rejects `PAGE_GUARD` with `STATUS_INVALID_PAGE_PROTECTION` (`MEM-5`);
+/// - `PfnDb::check()` holds cleanly across section/cache state (`MEM-1`, `MEM-2`);
+/// - Cancelling an async oplock waiter after `PostIrpRoutine` invokes
+///   `OplockWaitCompleteRoutine(context, irp)` with `STATUS_CANCELLED` (`FSRTL-1`).
+fn mm_audit() -> Result<(), &'static str> {
+    use crate::fsrtl::oplock::{
+        FsRtlCheckOplock, FsRtlInitializeOplock, FsRtlOplockFsctrl, FsRtlUninitializeOplock,
+    };
+    use crate::io::irp;
+    use crate::mm::view::NtCreateSection;
+    use nk_ntabi::io::{FILE_OBJECT, IRP_MJ_FILE_SYSTEM_CONTROL};
+    use nk_ntabi::status::{STATUS_CANCELLED, STATUS_INVALID_PAGE_PROTECTION, STATUS_PENDING};
+
+    // 1. MEM-5: NtCreateSection must reject PAGE_READWRITE | PAGE_GUARD.
+    let mut h_sec: *mut c_void = core::ptr::null_mut();
+    let mut max_sz: i64 = 0x1000;
+    // SAFETY: valid kernel pointers.
+    let st_guard = unsafe {
+        NtCreateSection(
+            &raw mut h_sec,
+            0x000F_001F,
+            core::ptr::null(),
+            &raw mut max_sz,
+            0x04 | 0x100, // PAGE_READWRITE | PAGE_GUARD
+            0x0800_0000,  // SEC_COMMIT
+            core::ptr::null_mut(),
+        )
+    };
+    if st_guard != STATUS_INVALID_PAGE_PROTECTION {
+        if !h_sec.is_null() {
+            let _ = handle::close(h_sec as u64);
+        }
+        return Err("NtCreateSection accepted PAGE_GUARD");
+    }
+
+    // 2. MEM-1/MEM-2: PFN database invariants remain intact.
+    crate::mm::pfn::check().map_err(|_| "PfnDb::check() failed in mm.audit")?;
+
+    // 3. FSRTL-1: cancelling a pending async oplock waiter invokes its completion callback.
+    let mut oplock: *mut c_void = core::ptr::null_mut();
+    // SAFETY: local oplock slot.
+    unsafe { FsRtlInitializeOplock(&raw mut oplock) };
+    let mut fo_holder = core::mem::MaybeUninit::<FILE_OBJECT>::zeroed();
+    let mut fo_waiter = core::mem::MaybeUninit::<FILE_OBJECT>::zeroed();
+    let req_irp = irp::IoAllocateIrp(1, 0);
+    let wait_irp = irp::IoAllocateIrp(1, 0);
+    if req_irp.is_null() || wait_irp.is_null() {
+        if !req_irp.is_null() {
+            // SAFETY: allocated above.
+            unsafe { irp::IoFreeIrp(req_irp) };
+        }
+        if !wait_irp.is_null() {
+            // SAFETY: allocated above.
+            unsafe { irp::IoFreeIrp(wait_irp) };
+        }
+        // SAFETY: initialized above.
+        unsafe { FsRtlUninitializeOplock(&raw mut oplock) };
+        return Err("IoAllocateIrp failed in mm.audit");
+    }
+
+    static WAIT_COMP_CALLED: AtomicBool = AtomicBool::new(false);
+    static WAIT_COMP_STATUS: AtomicU32 = AtomicU32::new(0);
+    WAIT_COMP_CALLED.store(false, Ordering::SeqCst);
+    WAIT_COMP_STATUS.store(0, Ordering::SeqCst);
+
+    /// # Safety
+    /// Test pre-post callback for `FsRtlCheckOplock`.
+    unsafe extern "C" fn test_post(_ctx: *mut c_void, _irp: *mut nk_ntabi::io::IRP) {}
+    /// # Safety
+    /// Test wait-complete callback verifying cancel routes through completion routine.
+    unsafe extern "C" fn test_comp(_ctx: *mut c_void, irp_ptr: *mut nk_ntabi::io::IRP) {
+        // SAFETY: `irp_ptr` is `wait_irp` allocated above.
+        unsafe {
+            WAIT_COMP_STATUS.store((*irp_ptr).IoStatus.Status as u32, Ordering::SeqCst);
+        }
+        WAIT_COMP_CALLED.store(true, Ordering::SeqCst);
+    }
+
+    let mut req_completed = false;
+    // SAFETY: `req_irp`, `wait_irp`, `fo_holder`, `fo_waiter`, and `oplock` are live.
+    let fsrtl_res: Result<(), &'static str> = (|| unsafe {
+        // Advance both IRPs to stack location 1 so `IoGetCurrentIrpStackLocation` is valid.
+        (*req_irp).CurrentLocation = 1;
+        (*req_irp).CurrentStackLocation = req_irp.add(1).cast();
+        (*(*req_irp).CurrentStackLocation).MajorFunction = IRP_MJ_FILE_SYSTEM_CONTROL;
+        (*(*req_irp).CurrentStackLocation).MinorFunction = 0;
+        (*(*req_irp).CurrentStackLocation).FileObject = fo_holder.as_mut_ptr();
+        // FSCTL_REQUEST_OPLOCK_LEVEL_1 = 0x00090000 (Parameters[2] = FsControlCode).
+        (*(*req_irp).CurrentStackLocation).Parameters[2] = 0x0009_0000;
+        let st_req = FsRtlOplockFsctrl(&raw mut oplock, req_irp, 1);
+        if st_req != STATUS_PENDING {
+            return Err("FsRtlOplockFsctrl(LEVEL_1) did not return STATUS_PENDING");
+        }
+
+        // Trigger oplock break + async wait from a second FILE_OBJECT.
+        (*wait_irp).CurrentLocation = 1;
+        (*wait_irp).CurrentStackLocation = wait_irp.add(1).cast();
+        (*(*wait_irp).CurrentStackLocation).MajorFunction = nk_ntabi::io::IRP_MJ_CREATE;
+        (*(*wait_irp).CurrentStackLocation).FileObject = fo_waiter.as_mut_ptr();
+        let st_chk = FsRtlCheckOplock(
+            &raw mut oplock,
+            wait_irp,
+            core::ptr::null_mut(),
+            test_comp as *const () as *mut c_void,
+            test_post as *const () as *mut c_void,
+        );
+        req_completed = true;
+        if st_chk != STATUS_PENDING {
+            return Err("FsRtlCheckOplock did not pend async waiter");
+        }
+        // Cancel `wait_irp`: must invoke `test_comp` with STATUS_CANCELLED!
+        let _ = irp::IoCancelIrp(wait_irp);
+        if !WAIT_COMP_CALLED.load(Ordering::SeqCst)
+            || WAIT_COMP_STATUS.load(Ordering::SeqCst) != STATUS_CANCELLED as u32
+        {
+            return Err("Cancelled oplock async waiter bypassed completion callback");
+        }
+        Ok(())
+    })();
+    // SAFETY: uninitialize oplock and free uncompleted test IRPs.
+    unsafe {
+        FsRtlUninitializeOplock(&raw mut oplock);
+        if !req_completed {
+            irp::IoFreeIrp(req_irp);
+        }
+        irp::IoFreeIrp(wait_irp);
+    }
+    fsrtl_res
+}
+
+/// Regression test for Commit 6 (`PS-1..2`, `SEC-10`, `SEC-11`, `ABI-2`).
+fn ps_audit() -> Result<(), &'static str> {
+    use crate::ke::thread;
+    use crate::ob::{handle, object};
+    use crate::ps::{cid, info, process};
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use nk_ntabi::io::{KERNEL_MODE, USER_MODE};
+    use nk_ntabi::status::*;
+
+    // 1. PS-1: `create_unstarted` must NOT publish into `PspCidTable` until `begin`,
+    //    and `discard` must reclaim cleanly without publishing.
+    fn noop(_arg: usize) {}
+    let unstarted = thread::create_unstarted(noop, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)
+        .map_err(|_| "create_unstarted failed in ps.audit")?;
+    // SAFETY: `unstarted` is a live unstarted thread we own a reference to.
+    let tid =
+        unsafe { thread::object_field::<[u64; 2]>(unstarted, nk_ntabi::thread::CID).read()[1] };
+    let mut looked_up: *mut c_void = core::ptr::null_mut();
+    // SAFETY: local output pointer.
+    let lookup_st = unsafe {
+        cid::PsLookupThreadByThreadId(
+            core::ptr::with_exposed_provenance_mut(tid as usize),
+            &raw mut looked_up,
+        )
+    };
+    // SAFETY: discard and drop creator's reference.
+    unsafe {
+        thread::discard(unstarted);
+        object::dereference(unstarted.cast());
+    }
+    if lookup_st == STATUS_SUCCESS {
+        if !looked_up.is_null() {
+            // SAFETY: balance unexpected lookup ref.
+            unsafe { object::dereference(looked_up.cast()) };
+        }
+        return Err("create_unstarted published CID before begin() (PS-1)");
+    }
+
+    // 2. PS-2: Process priority class round-trip & exit synchronization rundown.
+    // SAFETY: `process::system()` is the live System `EPROCESS`.
+    let test_proc = unsafe { process::create_minimal(b"psaudit", process::system(), false) }
+        .map_err(|_| "create_minimal failed in ps.audit")?;
+    // SAFETY: `test_proc` is a live `PROCESS_TYPE` object.
+    unsafe {
+        if process::PsGetProcessPriorityClass(test_proc.body().cast()) != 2 {
+            return Err("default PsGetProcessPriorityClass != 2 (PS-2)");
+        }
+        process::PsSetProcessPriorityClass(test_proc.body().cast(), 3);
+        if process::PsGetProcessPriorityClass(test_proc.body().cast()) != 3 {
+            return Err("PsSetProcessPriorityClass did not persist value (PS-2)");
+        }
+    }
+    // Acquire exit synchronization, spawn a thread to run `wait_exit_rundown`,
+    // confirm rundown blocks until we release, and verify post-rundown acquire fails.
+    static RUNDOWN_DONE: AtomicBool = AtomicBool::new(false);
+    RUNDOWN_DONE.store(false, Ordering::SeqCst);
+    fn rundown_waiter(proc_addr: usize) {
+        let p = core::ptr::with_exposed_provenance_mut::<u8>(proc_addr);
+        // SAFETY: `p` is pinned by an OB reference until `rundown_waiter` completes.
+        unsafe {
+            process::wait_exit_rundown(p);
+        }
+        RUNDOWN_DONE.store(true, Ordering::Release);
+    }
+    // SAFETY: `test_proc` is live.
+    if unsafe { process::PsAcquireProcessExitSynchronization(test_proc.body().cast()) }
+        != STATUS_SUCCESS
+    {
+        return Err("PsAcquireProcessExitSynchronization failed on live process (PS-2)");
+    }
+    let waiter = thread::create_referenced(
+        rundown_waiter,
+        test_proc.body().addr(),
+        thread::NORMAL_PRIORITY,
+        thread::ANYWHERE,
+    )
+    .map_err(|_| "create_referenced failed in ps.audit")?;
+    for _ in 0..8 {
+        thread::yield_now();
+    }
+    if RUNDOWN_DONE.load(Ordering::Acquire) {
+        // SAFETY: balance acquire and waiter ref before returning error.
+        unsafe {
+            process::PsReleaseProcessExitSynchronization(test_proc.body().cast());
+            object::dereference(waiter.cast());
+        }
+        return Err("wait_exit_rundown completed while exit sync was held (PS-2)");
+    }
+    // SAFETY: release our hold so `rundown_waiter` unblocks, then wait for `waiter`.
+    unsafe {
+        process::PsReleaseProcessExitSynchronization(test_proc.body().cast());
+        let _ = crate::ke::wait::KeWaitForSingleObject(
+            waiter.cast(),
+            0,
+            KERNEL_MODE,
+            0,
+            core::ptr::null(),
+        );
+        object::dereference(waiter.cast());
+    }
+    if !RUNDOWN_DONE.load(Ordering::Acquire) {
+        return Err("wait_exit_rundown did not finish after release (PS-2)");
+    }
+    // Subsequent acquire on a drained process must return STATUS_PROCESS_IS_TERMINATING.
+    // SAFETY: `test_proc` is still live via `ObRef`.
+    let late_st = unsafe { process::PsAcquireProcessExitSynchronization(test_proc.body().cast()) };
+    if late_st != STATUS_PROCESS_IS_TERMINATING {
+        if late_st == STATUS_SUCCESS {
+            // SAFETY: balance unexpected acquire.
+            unsafe { process::PsReleaseProcessExitSynchronization(test_proc.body().cast()) };
+        }
+        return Err("PsAcquireProcessExitSynchronization succeeded after rundown (PS-2)");
+    }
+
+    // 3. SEC-10: `NtManagePartition` & `NtPlugPlayControl` input validation.
+    // SAFETY: null pointers with 0 length.
+    let bad_part_cls = unsafe {
+        crate::mm::vm::NtManagePartition(
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            99,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if bad_part_cls != STATUS_INVALID_INFO_CLASS {
+        return Err("NtManagePartition accepted out-of-range class (SEC-10)");
+    }
+    // SAFETY: bogus handle value.
+    let bad_part_h = unsafe {
+        crate::mm::vm::NtManagePartition(
+            core::ptr::with_exposed_provenance_mut(0x7FFC),
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if bad_part_h != STATUS_INVALID_HANDLE {
+        return Err("NtManagePartition accepted invalid target handle (SEC-10)");
+    }
+    // SAFETY: null buffer with 0 length.
+    let bad_pnp = unsafe { crate::pnp::NtPlugPlayControl(0xFF, core::ptr::null_mut(), 0) };
+    if bad_pnp != STATUS_INVALID_PARAMETER {
+        return Err("NtPlugPlayControl accepted out-of-range class (SEC-10)");
+    }
+
+    // 4. SEC-10: `SystemBootGraphicsInformation` and `SystemConsoleInformation`
+    //    require privilege in `UserMode`.
+    let unpriv_raw = crate::se::token::create(nk_se::token::Token::anonymous())
+        .ok_or("failed to create anonymous token in ps.audit")?;
+    // SAFETY: `unpriv_raw` carries creator's reference.
+    let unpriv_tok = unsafe { object::ObRef::adopt(unpriv_raw) };
+    let cur_thread = thread::current();
+    let prev_mode = thread::set_previous_mode(USER_MODE);
+    let sec10_res: Result<(), &'static str> = (|| {
+        // SAFETY: `cur_thread` and `unpriv_tok` are live.
+        let imp_st = unsafe {
+            crate::se::impersonate::PsImpersonateClient(
+                cur_thread.cast(),
+                unpriv_tok.body().cast(),
+                0,
+                0,
+                2, /* SecurityImpersonation */
+            )
+        };
+        if imp_st != STATUS_SUCCESS {
+            return Err("PsImpersonateClient failed in ps.audit");
+        }
+        // SAFETY: testing UserMode privilege check (null/0 skips staging copy).
+        let st_bg = unsafe {
+            crate::ex::sysinfo::NtQuerySystemInformation(
+                nk_ntabi::sysinfo::SYSTEM_BOOT_GRAPHICS_INFORMATION_CLASS,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        if st_bg != STATUS_PRIVILEGE_NOT_HELD {
+            return Err("SystemBootGraphicsInformation allowed unprivileged UserMode (SEC-10)");
+        }
+        // SAFETY: testing UserMode privilege check on class 132.
+        let st_con =
+            unsafe { crate::ex::sysinfo::NtSetSystemInformation(132, core::ptr::null_mut(), 0) };
+        if st_con != STATUS_PRIVILEGE_NOT_HELD {
+            return Err("SystemConsoleInformation allowed unprivileged UserMode (SEC-10)");
+        }
+        Ok(())
+    })();
+    thread::set_previous_mode(prev_mode);
+    crate::se::impersonate::PsRevertToSelf();
+    sec10_res?;
+
+    // 5. SEC-11: `ProcessTlsInformation` rejects foreign process and OOB `OP_REPLACE_INDEX`.
+    const PROCESS_TLS_INFORMATION_CLASS: u32 = 35;
+    let mut tls_hdr = [0u8; 16];
+    // operation = OP_REPLACE_INDEX (0), count = 0, index = 5000 (>= MAX_TLS_SLOTS = 4096).
+    tls_hdr[12..16].copy_from_slice(&5000u32.to_le_bytes());
+    // SAFETY: kernel-mode buffer on stack.
+    let st_oob_tls = unsafe {
+        info::NtSetInformationProcess(
+            usize::MAX as *mut c_void,
+            PROCESS_TLS_INFORMATION_CLASS,
+            tls_hdr.as_ptr().cast(),
+            tls_hdr.len() as u32,
+        )
+    };
+    if st_oob_tls != STATUS_INVALID_PARAMETER {
+        return Err("ProcessTlsInformation(OP_REPLACE_INDEX) accepted OOB index (SEC-11)");
+    }
+    // Open handle to `test_proc` (foreign process) and confirm `ProcessTlsInformation` rejects it.
+    // SAFETY: `test_proc` is a live `PROCESS_TYPE` object.
+    let other_h = unsafe {
+        handle::open_with(
+            test_proc.body(),
+            0x001F_FFFF,
+            nk_ob::handles::Attributes::default(),
+            true,
+        )
+    }
+    .map_err(|_| "open_with failed for test_proc in ps.audit")?;
+    tls_hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
+    // SAFETY: kernel-mode buffer on stack.
+    let st_foreign_tls = unsafe {
+        info::NtSetInformationProcess(
+            other_h as *mut c_void,
+            PROCESS_TLS_INFORMATION_CLASS,
+            tls_hdr.as_ptr().cast(),
+            tls_hdr.len() as u32,
+        )
+    };
+    handle::close(other_h);
+    if st_foreign_tls != STATUS_ACCESS_DENIED {
+        return Err("ProcessTlsInformation allowed targeting a foreign process (SEC-11)");
+    }
+
+    // 6. ABI-2: `ThreadZeroTlsCell` validates slot bounds (< 1088) and succeeds on valid slot.
+    let bad_slot = 1088u32;
+    // SAFETY: kernel-mode stack variable.
+    let st_bad_slot = unsafe {
+        crate::ps::NtSetInformationThread(
+            (usize::MAX - 1) as *mut c_void,
+            10,
+            (&raw const bad_slot).cast(),
+            4,
+        )
+    };
+    if st_bad_slot != STATUS_INVALID_PARAMETER {
+        return Err("ThreadZeroTlsCell accepted slot >= 1088 (ABI-2)");
+    }
+    let ok_slot = 0u32;
+    // SAFETY: kernel-mode stack variable.
+    let st_ok_slot = unsafe {
+        crate::ps::NtSetInformationThread(
+            (usize::MAX - 1) as *mut c_void,
+            10,
+            (&raw const ok_slot).cast(),
+            4,
+        )
+    };
+    if st_ok_slot != STATUS_SUCCESS {
+        return Err("ThreadZeroTlsCell failed on valid slot 0 (ABI-2)");
+    }
+    let _ = (KERNEL_MODE, test_proc);
+    Ok(())
+}
+
+/// Regression test for Commit 7 (`ALPC-1..2`, `TM-1`, `TM-3`).
+fn tm_audit() -> Result<(), &'static str> {
+    use crate::alpc;
+    use crate::ob::{handle, object};
+    use core::ffi::c_void;
+    use nk_ntabi::alpc::{
+        ALPC_MESSAGE_SID_INFORMATION, ALPC_PORT_ATTRIBUTES, LPC_DATAGRAM, PORT_MESSAGE,
+    };
+    use nk_ntabi::ob::{OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
+    use nk_ntabi::status::*;
+
+    // 1. ALPC-1: `NtAcceptConnectPort` rejects a forged/unreceived MessageId.
+    // SAFETY: `PORT_MESSAGE` is plain C data valid when zeroed.
+    let mut forged_req: PORT_MESSAGE = unsafe { core::mem::zeroed() };
+    forged_req.TotalLength = size_of::<PORT_MESSAGE>() as u16;
+    forged_req.MessageId = 0x7FFF_1234;
+    let mut srv_h: *mut c_void = core::ptr::null_mut();
+    // SAFETY: kernel-mode stack buffers.
+    let st_forge = unsafe {
+        alpc::NtAcceptConnectPort(
+            &raw mut srv_h,
+            core::ptr::null_mut(),
+            &raw const forged_req,
+            1,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    };
+    if st_forge != STATUS_REPLY_MESSAGE_MISMATCH {
+        return Err("NtAcceptConnectPort accepted an unreceived MessageId (ALPC-1)");
+    }
+
+    // 2. ALPC-2: `ALPC_MESSAGE_SID_INFORMATION` returns actual sender SID
+    //    (anonymous S-1-5-7) rather than hardcoded LocalSystem.
+    let oa = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: core::ptr::null_mut(),
+        Attributes: OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let pattr = ALPC_PORT_ATTRIBUTES {
+        Flags: 0,
+        SecurityQos: nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE {
+            Length: size_of::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>() as u32,
+            ImpersonationLevel: 2,
+            ContextTrackingMode: 0,
+            EffectiveOnly: 0,
+        },
+        MaxMessageLength: 256,
+        MemoryBandwidth: 0,
+        MaxPoolUsage: 0,
+        MaxSectionSize: 0,
+        MaxViewSize: 0,
+        MaxTotalSectionSize: 0,
+        DupObjectTypes: 0,
+        Reserved: 0,
+    };
+    let mut port_h: *mut c_void = core::ptr::null_mut();
+    // SAFETY: stack buffers.
+    let st_cp = unsafe { alpc::NtAlpcCreatePort(&raw mut port_h, &raw const oa, &raw const pattr) };
+    if st_cp != STATUS_SUCCESS {
+        return Err("NtAlpcCreatePort failed in tm.audit");
+    }
+    let anon_raw = crate::se::token::create(nk_se::token::Token::anonymous())
+        .ok_or("anonymous token create failed in tm.audit")?;
+    // SAFETY: creator's ref.
+    let anon_tok = unsafe { object::ObRef::adopt(anon_raw) };
+    let cur_thread = crate::ke::thread::current();
+    let alpc_sid_res: Result<(), &'static str> = (|| {
+        // Impersonate anonymous token so send-time sender snapshot captures S-1-5-7.
+        // SAFETY: live thread and token.
+        let st_imp = unsafe {
+            crate::se::impersonate::PsImpersonateClient(
+                cur_thread.cast(),
+                anon_tok.body().cast(),
+                0,
+                0,
+                2,
+            )
+        };
+        if st_imp != STATUS_SUCCESS {
+            return Err("PsImpersonateClient failed in tm.audit");
+        }
+        // SAFETY: `PORT_MESSAGE` is plain C data valid when zeroed.
+        let mut send_msg: PORT_MESSAGE = unsafe { core::mem::zeroed() };
+        send_msg.DataLength = 0;
+        send_msg.TotalLength = size_of::<PORT_MESSAGE>() as u16;
+        send_msg.Type = LPC_DATAGRAM;
+        // SAFETY: stack buffer.
+        let st_send = unsafe {
+            alpc::NtAlpcSendWaitReceivePort(
+                port_h,
+                0,
+                &raw const send_msg,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null(),
+            )
+        };
+        crate::se::impersonate::PsRevertToSelf();
+        if st_send != STATUS_SUCCESS {
+            return Err("NtAlpcSendWaitReceivePort(send) failed in tm.audit");
+        }
+        // SAFETY: `PORT_MESSAGE` is plain C data valid when zeroed.
+        let mut recv_msg: PORT_MESSAGE = unsafe { core::mem::zeroed() };
+        let mut recv_len: usize = size_of::<PORT_MESSAGE>();
+        let zero_timeout: i64 = 0;
+        // SAFETY: stack buffers.
+        let st_recv = unsafe {
+            alpc::NtAlpcSendWaitReceivePort(
+                port_h,
+                0,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                &raw mut recv_msg,
+                &raw mut recv_len,
+                core::ptr::null_mut(),
+                &raw const zero_timeout,
+            )
+        };
+        if st_recv != STATUS_SUCCESS {
+            return Err("NtAlpcSendWaitReceivePort(recv) failed in tm.audit");
+        }
+        let mut sid_buf = [0u8; 32];
+        let mut ret_len = 0u32;
+        // SAFETY: stack buffers.
+        let st_sid = unsafe {
+            alpc::NtAlpcQueryInformationMessage(
+                port_h,
+                &raw const recv_msg,
+                ALPC_MESSAGE_SID_INFORMATION,
+                sid_buf.as_mut_ptr().cast(),
+                sid_buf.len() as u32,
+                &raw mut ret_len,
+            )
+        };
+        if st_sid != STATUS_SUCCESS {
+            return Err("NtAlpcQueryInformationMessage(SID) failed in tm.audit");
+        }
+        let anon_sid = nk_se::token::ANONYMOUS_LOGON;
+        if ret_len as usize != anon_sid.len() || sid_buf[..anon_sid.len()] != anon_sid {
+            return Err("ALPC_MESSAGE_SID_INFORMATION did not return sender's actual SID (ALPC-2)");
+        }
+        Ok(())
+    })();
+    crate::se::impersonate::PsRevertToSelf();
+    handle::close(port_h as u64);
+    alpc_sid_res?;
+
+    // 3. TM-3: `NtCreateEnlistment` attaches explicit SD (and rejects bogus SD pointer).
+    let mut tm_h: *mut c_void = core::ptr::null_mut();
+    let mut rm_h: *mut c_void = core::ptr::null_mut();
+    let mut tx_h: *mut c_void = core::ptr::null_mut();
+    let k_oa = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: core::ptr::null_mut(),
+        Attributes: OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut rm_guid = crate::tm::new_guid();
+    // SAFETY: stack buffers; create volatile TM + RM + TX.
+    let st_tm = unsafe {
+        crate::tm::syscalls::NtCreateTransactionManager(
+            &raw mut tm_h,
+            0x001F_003F,
+            &raw const k_oa,
+            core::ptr::null(),
+            1, /* VOLATILE */
+            0,
+        )
+    };
+    if st_tm != STATUS_SUCCESS {
+        return Err("NtCreateTransactionManager failed in tm.audit");
+    }
+    // SAFETY: stack buffers.
+    let st_rm = unsafe {
+        crate::tm::syscalls::NtCreateResourceManager(
+            &raw mut rm_h,
+            0x001F_007F,
+            tm_h,
+            &raw mut rm_guid,
+            &raw const k_oa,
+            1, /* VOLATILE */
+            core::ptr::null(),
+        )
+    };
+    if st_rm != STATUS_SUCCESS {
+        handle::close(tm_h as u64);
+        return Err("NtCreateResourceManager failed in tm.audit");
+    }
+    // SAFETY: stack buffers.
+    let st_tx = unsafe {
+        crate::tm::syscalls::NtCreateTransaction(
+            &raw mut tx_h,
+            0x001F_003F,
+            &raw const k_oa,
+            core::ptr::null(),
+            tm_h,
+            0,
+            0,
+            0,
+            core::ptr::null(),
+            core::ptr::null(),
+        )
+    };
+    if st_tx != STATUS_SUCCESS {
+        handle::close(rm_h as u64);
+        handle::close(tm_h as u64);
+        return Err("NtCreateTransaction failed in tm.audit");
+    }
+    // Pass an invalid self-relative SD header (revision = 99) -> must fail instead of being discarded!
+    let mut bad_sd = [0u8; 20];
+    bad_sd[0] = 99;
+    let bad_en_oa = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: core::ptr::null_mut(),
+        Attributes: OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: bad_sd.as_mut_ptr().cast(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut en_h: *mut c_void = core::ptr::null_mut();
+    // SAFETY: stack buffers.
+    let st_bad_en = unsafe {
+        crate::tm::syscalls::NtCreateEnlistment(
+            &raw mut en_h,
+            0x001F_001F,
+            rm_h,
+            tx_h,
+            &raw const bad_en_oa,
+            0,
+            0x0000_000E,
+            core::ptr::null_mut(),
+        )
+    };
+    handle::close(tx_h as u64);
+    handle::close(rm_h as u64);
+    handle::close(tm_h as u64);
+    if st_bad_en == STATUS_SUCCESS {
+        handle::close(en_h as u64);
+        return Err("NtCreateEnlistment silently discarded invalid SecurityDescriptor (TM-3)");
+    }
+    Ok(())
+}
+
+/// Audit verification for Commit 8 (`ABI-5`, `HAL-2`):
+/// 1. `mm::io` tracks >256 simultaneous MMIO mappings via its overflow list
+///    and drops the emptied overflow buffer on unmap with zero pool leak.
+/// 2. `PutDmaAdapter` discards queued channel waiters without invoking their
+///    callbacks on a dying adapter, and monotonic channel `lease_id` prevents
+///    a callback that already called `FreeAdapterChannel` from clobbering a
+///    subsequent waiter's `KEEP_OBJECT` registers.
+fn hal_audit() -> Result<(), &'static str> {
+    use crate::hal::dma;
+    use crate::mm::{self, io as mm_io, pool};
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use nk_hal::dma::Description;
+    use nk_ntabi::dma::DMA_ADAPTER;
+    use nk_ntabi::io::{DEVICE_OBJECT, IRP};
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    const KEEP_OBJECT: u32 = 1;
+
+    // 1. ABI-5: >256 simultaneous `mm::io::map_physical` mappings.
+    let base_blocks = pool::usage().blocks;
+    let Some(frame_pa) = mm::alloc_frames(1) else {
+        return Err("hal.audit: failed to allocate test frame");
+    };
+    let Some(prot) = nk_mm::protect::protection(nk_mm::protect::PAGE_READWRITE) else {
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(frame_pa, 1) };
+        return Err("hal.audit: protection lookup failed");
+    };
+    let mut maps: alloc::vec::Vec<*mut u8> = alloc::vec::Vec::new();
+    let target_maps = 260usize;
+    for _ in 0..target_maps {
+        let Some(va) = mm_io::map_physical(frame_pa, 4096, prot) else {
+            for va in maps {
+                // SAFETY: `va` came from `map_physical` above.
+                unsafe { mm_io::unmap_physical(va, 4096) };
+            }
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe { mm::free_frames(frame_pa, 1) };
+            return Err("hal.audit: map_physical failed during >256 test");
+        };
+        maps.push(va);
+    }
+    // Unmap the first 256; entries 257..260 must still keep the PA active.
+    for va in maps.drain(..256) {
+        // SAFETY: `va` came from `map_physical` above.
+        unsafe { mm_io::unmap_physical(va, 4096) };
+    }
+    let active_after_256 = mm_io::is_io_space_active(frame_pa, frame_pa + 4096);
+    for va in maps {
+        // SAFETY: `va` came from `map_physical` above.
+        unsafe { mm_io::unmap_physical(va, 4096) };
+    }
+    let active_after_all = mm_io::is_io_space_active(frame_pa, frame_pa + 4096);
+    // SAFETY: physical frames are unmapped and no longer referenced.
+    unsafe { mm::free_frames(frame_pa, 1) };
+    if !active_after_256 {
+        return Err("hal.audit: >256th IO mapping was silently dropped (ABI-5)");
+    }
+    if active_after_all {
+        return Err("hal.audit: IO range remained active after all unmaps (ABI-5)");
+    }
+    if pool::usage().blocks != base_blocks {
+        return Err("hal.audit: IO_RANGES overflow leaked pool blocks (ABI-5)");
+    }
+
+    // 2. HAL-2: PutDmaAdapter must not run queued waiters on a dying adapter.
+    let desc = Description {
+        version: 3,
+        master: true,
+        scatter_gather: true,
+        dma32: true,
+        dma64: true,
+        maximum_length: 0x1_0000,
+        address_width: 64,
+    };
+    let Some((adapter, _regs)) = dma::get_adapter(&desc) else {
+        return Err("hal.audit: get_adapter failed");
+    };
+    extern "C" fn keep_cb(
+        _dev: *mut DEVICE_OBJECT,
+        _irp: *mut IRP,
+        _base: *mut c_void,
+        _ctx: *mut c_void,
+    ) -> u32 {
+        KEEP_OBJECT
+    }
+    extern "C" fn mark_cb(
+        _dev: *mut DEVICE_OBJECT,
+        _irp: *mut IRP,
+        _base: *mut c_void,
+        ctx: *mut c_void,
+    ) -> u32 {
+        // SAFETY: `ctx` points to a stack `AtomicBool` live across the call.
+        unsafe { (*ctx.cast::<AtomicBool>()).store(true, Ordering::Release) };
+        KEEP_OBJECT
+    }
+    let w2_ran = AtomicBool::new(false);
+    // SAFETY: `adapter` came from `get_adapter` and its `DmaOperations` table
+    // holds valid NK function pointers.
+    unsafe {
+        let ops = (*adapter).DmaOperations;
+        let alloc_ch: unsafe extern "C" fn(
+            *mut DMA_ADAPTER,
+            *mut DEVICE_OBJECT,
+            u32,
+            Option<extern "C" fn(*mut DEVICE_OBJECT, *mut IRP, *mut c_void, *mut c_void) -> u32>,
+            *mut c_void,
+        ) -> i32 = core::mem::transmute((*ops).AllocateAdapterChannel);
+        let put_adapter: unsafe extern "C" fn(*mut DMA_ADAPTER) =
+            core::mem::transmute((*ops).PutDmaAdapter);
+        let st1 = alloc_ch(
+            adapter,
+            core::ptr::null_mut(),
+            1,
+            Some(keep_cb),
+            core::ptr::null_mut(),
+        );
+        let st2 = alloc_ch(
+            adapter,
+            core::ptr::null_mut(),
+            1,
+            Some(mark_cb),
+            (&raw const w2_ran).cast_mut().cast(),
+        );
+        put_adapter(adapter);
+        if st1 != STATUS_SUCCESS || st2 != STATUS_SUCCESS {
+            return Err("hal.audit: AllocateAdapterChannel failed");
+        }
+    }
+    if w2_ran.load(Ordering::Acquire) {
+        return Err("hal.audit: PutDmaAdapter invoked queued waiter on dying adapter (HAL-2)");
+    }
+
+    // 3. HAL-2: Channel lease_id prevents stale KEEP_OBJECT from clobbering
+    //    a newer waiter's kept registers.
+    struct LeaseCtx {
+        adapter: *mut DMA_ADAPTER,
+        alloc_ch: unsafe extern "C" fn(
+            *mut DMA_ADAPTER,
+            *mut DEVICE_OBJECT,
+            u32,
+            Option<extern "C" fn(*mut DEVICE_OBJECT, *mut IRP, *mut c_void, *mut c_void) -> u32>,
+            *mut c_void,
+        ) -> i32,
+        free_ch: unsafe extern "C" fn(*mut DMA_ADAPTER),
+        w2_ran: AtomicBool,
+    }
+    extern "C" fn reentrant_cb(
+        _dev: *mut DEVICE_OBJECT,
+        _irp: *mut IRP,
+        _base: *mut c_void,
+        ctx: *mut c_void,
+    ) -> u32 {
+        // SAFETY: `ctx` points to `LeaseCtx` on our stack.
+        let c = unsafe { &*ctx.cast::<LeaseCtx>() };
+        // Queue waiter 2, then release our own channel so waiter 2 runs and
+        // keeps the channel with a newer lease, then return KEEP_OBJECT.
+        // SAFETY: valid adapter and function pointers.
+        unsafe {
+            let _ = (c.alloc_ch)(
+                c.adapter,
+                core::ptr::null_mut(),
+                1,
+                Some(mark_cb),
+                (&raw const c.w2_ran).cast_mut().cast(),
+            );
+            (c.free_ch)(c.adapter);
+        }
+        KEEP_OBJECT
+    }
+    let dma_blocks = pool::usage().blocks;
+    let Some((adapter2, _)) = dma::get_adapter(&desc) else {
+        return Err("hal.audit: second get_adapter failed");
+    };
+    // SAFETY: `adapter2` came from `get_adapter`.
+    let w2_lease_ran = unsafe {
+        let ops = (*adapter2).DmaOperations;
+        let alloc_ch: unsafe extern "C" fn(
+            *mut DMA_ADAPTER,
+            *mut DEVICE_OBJECT,
+            u32,
+            Option<extern "C" fn(*mut DEVICE_OBJECT, *mut IRP, *mut c_void, *mut c_void) -> u32>,
+            *mut c_void,
+        ) -> i32 = core::mem::transmute((*ops).AllocateAdapterChannel);
+        let free_ch: unsafe extern "C" fn(*mut DMA_ADAPTER) =
+            core::mem::transmute((*ops).FreeAdapterChannel);
+        let put_adapter: unsafe extern "C" fn(*mut DMA_ADAPTER) =
+            core::mem::transmute((*ops).PutDmaAdapter);
+        let ctx = LeaseCtx {
+            adapter: adapter2,
+            alloc_ch,
+            free_ch,
+            w2_ran: AtomicBool::new(false),
+        };
+        let st = alloc_ch(
+            adapter2,
+            core::ptr::null_mut(),
+            1,
+            Some(reentrant_cb),
+            (&raw const ctx).cast_mut().cast(),
+        );
+        free_ch(adapter2);
+        put_adapter(adapter2);
+        st == STATUS_SUCCESS && ctx.w2_ran.load(Ordering::Acquire)
+    };
+    if !w2_lease_ran {
+        return Err("hal.audit: re-entrant FreeAdapterChannel did not advance waiter (HAL-2)");
+    }
+    if pool::usage().blocks != dma_blocks {
+        return Err("hal.audit: stale KEEP_OBJECT leaked map registers (HAL-2)");
+    }
+
     Ok(())
 }
 

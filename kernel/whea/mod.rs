@@ -141,7 +141,8 @@ fn add(
         block.expose_provenance(),
         packets.map(|p| p.expose_provenance()),
     ) else {
-        let _ = pool::free(block.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(block.cast()) };
         return (STATUS_INSUFFICIENT_RESOURCES, none);
     };
     // SAFETY: the block just allocated, of a descriptor's size.
@@ -192,7 +193,8 @@ fn add(
         (status, block)
     } else {
         SOURCES.lock().table.forget(id);
-        let _ = pool::free(block.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(block.cast()) };
         (status, none)
     }
 }
@@ -239,7 +241,8 @@ fn add_device_driver(
 fn free_packets(buffer: *mut u8, states: *mut u8) {
     for block in [buffer, states] {
         if !block.is_null() {
-            let _ = pool::free(block);
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { pool::free(block) };
         }
     }
 }

@@ -38,3 +38,43 @@ pub fn init() -> Result<(), &'static str> {
     root::init()?;
     devapi::init()
 }
+
+/// `NtPlugPlayControl`: user-mode Plug and Play control interface (`ARCH-C4`, `SEC-10`).
+///
+/// Validates `pnp_control_class` against the Windows 10 `PLUGPLAY_CONTROL_CLASS`
+/// range (`0..=0x1C`) and probes user-mode input/output buffers before returning.
+///
+/// # Safety
+/// `pnp_control_data` must satisfy `PreviousMode`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn NtPlugPlayControl(
+    pnp_control_class: u32,
+    pnp_control_data: *mut core::ffi::c_void,
+    pnp_control_data_length: u32,
+) -> nk_ntabi::status::NTSTATUS {
+    const MAX_PLUGPLAY_CONTROL_CLASS: u32 = 0x1C;
+    if pnp_control_class > MAX_PLUGPLAY_CONTROL_CLASS {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    if pnp_control_data_length > 0 && pnp_control_data.is_null() {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    let mode = crate::svc::capture::mode();
+    if !pnp_control_data.is_null()
+        && pnp_control_data_length > 0
+        && crate::svc::capture::is_user(mode)
+    {
+        if !crate::mm::user::in_range(pnp_control_data.addr(), pnp_control_data_length as usize) {
+            return nk_ntabi::status::STATUS_ACCESS_VIOLATION;
+        }
+        // Fault-probe first byte so unmapped user pointers fail cleanly.
+        let mut probe = [0u8; 1];
+        // SAFETY: range validated above; `copy_from_caller` is fault-protected.
+        if let Err(st) = unsafe {
+            crate::svc::capture::copy_from_caller(&mut probe, pnp_control_data.cast(), mode)
+        } {
+            return st;
+        }
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}

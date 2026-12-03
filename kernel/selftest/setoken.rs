@@ -2204,7 +2204,10 @@ fn make_non_system_token() -> Result<*mut u8, &'static str> {
         origin: 0,
         mandatory_policy: 1,
         ui_access: 0,
+        virtualization_allowed: 0,
         virtualization_enabled: 0,
+        is_appcontainer: false,
+        package_sid: None,
         privileges: Vec::new(),
         owner: TEST_USER.bytes().to_vec(),
         primary_group: TEST_USER.bytes().to_vec(),
@@ -2738,7 +2741,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             return Err("se.acl: recreated key inherited stale DACL from deleted slot");
         }
 
-        if crate::ps::info::NtShutdownSystem(99) != STATUS_INVALID_PARAMETER {
+        if crate::ex::misc::NtShutdownSystem(99) != STATUS_INVALID_PARAMETER {
             return Err("se.acl: NtShutdownSystem accepted invalid action");
         }
 
@@ -2891,7 +2894,8 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 }
             }
         };
-        let _ = pool::free(drv.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(drv.cast()) };
         dev_res?;
 
         // 5. ARCH-4 / SEC-1: Default SD on System process & System token blocks

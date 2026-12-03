@@ -108,7 +108,8 @@ fn with_driver<T>(test: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &
         device::IoDeleteDevice(device_object);
         result
     };
-    let _ = pool::free(driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(driver.cast()) };
     result
 }
 
@@ -143,7 +144,8 @@ fn requestor_process() -> Result<u32, &'static str> {
     let request = irp::IoAllocateIrp(1, 0);
     if thread.is_null() || request.is_null() {
         if !thread.is_null() {
-            let _ = pool::free(thread);
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { pool::free(thread) };
         }
         if !request.is_null() {
             // SAFETY: the IRP just allocated.
@@ -195,7 +197,8 @@ fn requestor_process() -> Result<u32, &'static str> {
             mine,
         ]
     };
-    let _ = pool::free(thread);
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(thread) };
     let expected = [
         (0, "an IRP with no thread has a requestor"),
         (OWN, "the requestor is not the thread's own process"),
@@ -425,7 +428,8 @@ impl Stream {
         if header.is_null() || fast_mutex.is_null() {
             for block in [header.cast::<u8>(), fast_mutex.cast()] {
                 if !block.is_null() {
-                    let _ = pool::free(block);
+                    // SAFETY: pool block is uniquely owned and no longer referenced.
+                    let _ = unsafe { pool::free(block) };
                 }
             }
             return Err("no memory for a stream's control block");
@@ -675,7 +679,8 @@ fn driver_paging() -> Result<(), &'static str> {
             ldr::MmResetDriverPaging(nowhere);
         }
     }
-    let _ = pool::free(block);
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(block) };
     if ldr::modules().map(|list| list.len()) != images || at_dispatch() != before {
         return Err("the paging routines changed the images");
     }

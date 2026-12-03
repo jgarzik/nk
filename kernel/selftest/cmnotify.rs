@@ -172,7 +172,8 @@ impl Drop for Watcher {
             self.status.cast(),
         ] {
             if !block.is_null() {
-                let _ = pool::free(block);
+                // SAFETY: pool block is uniquely owned and no longer referenced.
+                let _ = unsafe { pool::free(block) };
             }
         }
     }

@@ -274,6 +274,26 @@ nk_enter_user_mode:
     xor r13d, r13d
     xor r14d, r14d
     xor r15d, r15d
+    // Sanitize SIMD/MXCSR state before entering Ring 3 so kernel XMM contents
+    // never leak to user mode (SEC-8).
+    mov dword ptr [rsp - 4], 0x1F80
+    ldmxcsr dword ptr [rsp - 4]
+    xorps xmm0, xmm0
+    xorps xmm1, xmm1
+    xorps xmm2, xmm2
+    xorps xmm3, xmm3
+    xorps xmm4, xmm4
+    xorps xmm5, xmm5
+    xorps xmm6, xmm6
+    xorps xmm7, xmm7
+    xorps xmm8, xmm8
+    xorps xmm9, xmm9
+    xorps xmm10, xmm10
+    xorps xmm11, xmm11
+    xorps xmm12, xmm12
+    xorps xmm13, xmm13
+    xorps xmm14, xmm14
+    xorps xmm15, xmm15
     swapgs
     .globl nk_enter_user_iret
 nk_enter_user_iret:
@@ -351,6 +371,26 @@ nk_call_user_mode:
     xor r13d, r13d
     xor r14d, r14d
     xor r15d, r15d
+    // Sanitize SIMD/MXCSR state before entering Ring 3 callback (SEC-8);
+    // callee-saved XMM6..XMM15 and MXCSR were saved in our frame above.
+    mov dword ptr [rsp - 4], 0x1F80
+    ldmxcsr dword ptr [rsp - 4]
+    xorps xmm0, xmm0
+    xorps xmm1, xmm1
+    xorps xmm2, xmm2
+    xorps xmm3, xmm3
+    xorps xmm4, xmm4
+    xorps xmm5, xmm5
+    xorps xmm6, xmm6
+    xorps xmm7, xmm7
+    xorps xmm8, xmm8
+    xorps xmm9, xmm9
+    xorps xmm10, xmm10
+    xorps xmm11, xmm11
+    xorps xmm12, xmm12
+    xorps xmm13, xmm13
+    xorps xmm14, xmm14
+    xorps xmm15, xmm15
     swapgs
     .globl nk_call_user_mode_iret
 nk_call_user_mode_iret:
@@ -1433,6 +1473,57 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
         crate::ps::user::terminate_current_process(code as NTSTATUS);
     }
     frame.rip = sysdll.ki_user_exception_dispatcher;
+    frame.rsp = new_rsp;
+    frame.rflags = (frame.rflags & !0x500) | 0x202;
+    frame.mxcsr = 0x1F80;
+    super::disable_interrupts();
+    true
+}
+
+/// Deliver a pending user-mode APC when returning from a hardware interrupt to
+/// Ring 3, matching ARM64 (`arch/aarch64/trap.rs`) and Windows (ARCH-5).
+pub fn deliver_user_apc_from_trap(frame: &mut Frame) -> bool {
+    let Some(sysdll) = current_sysdll() else {
+        return false;
+    };
+    let Some((normal, ctx_arg, arg1, arg2)) = crate::ke::apc::pop_user_apc() else {
+        return false;
+    };
+    let mut ctx = trap::context_of(frame);
+    ctx.PHome[0] = ctx_arg;
+    ctx.PHome[1] = arg1;
+    ctx.PHome[2] = arg2;
+    ctx.PHome[3] = normal;
+
+    let frame_bytes = (USER_FRAME_EXTRA_OFFSET + size_of::<KContinueArgument>() as u64 + 15) & !15;
+    let new_rsp = frame.rsp.saturating_sub(frame_bytes) & !15;
+    let cont_arg = KContinueArgument {
+        continue_type: KCONTINUE_APC,
+        continue_flags: KCONTINUE_FLAG_TEST_ALERT,
+        reserved: [0; 2],
+    };
+    // SAFETY: `mm::user::copy` fault-protects writes to user memory.
+    let ok = unsafe {
+        crate::mm::user::in_range(new_rsp as usize, frame_bytes as usize)
+            && crate::mm::user::copy(
+                core::ptr::with_exposed_provenance_mut(new_rsp as usize),
+                (&raw const ctx).cast::<u8>(),
+                size_of::<CONTEXT>(),
+            )
+            .is_ok()
+            && crate::mm::user::copy(
+                core::ptr::with_exposed_provenance_mut(
+                    (new_rsp + USER_FRAME_EXTRA_OFFSET) as usize,
+                ),
+                (&raw const cont_arg).cast::<u8>(),
+                size_of::<KContinueArgument>(),
+            )
+            .is_ok()
+    };
+    if !ok {
+        crate::ps::user::terminate_current_process(STATUS_ACCESS_VIOLATION);
+    }
+    frame.rip = sysdll.ki_user_apc_dispatcher;
     frame.rsp = new_rsp;
     frame.rflags = (frame.rflags & !0x500) | 0x202;
     frame.mxcsr = 0x1F80;

@@ -169,9 +169,10 @@ fn load_flat_modules(
         queue.push(String::from(rel_path));
     })
     .map_err(|_| "cannot enumerate boot-start drivers from SYSTEM hive")?;
-    // Boot volume FS driver (`Start=3` in WinPE/Windows hives; winload always
+    // Boot volume FS drivers (`Start=3` in WinPE/Windows hives; winload always
     // preloads the boot volume's filesystem before ExitBootServices).
     queue.push(String::from("System32\\drivers\\fastfat.sys"));
+    queue.push(String::from("System32\\drivers\\ntfs.sys"));
 
     let mut idx = 0usize;
     let mut loaded = 0usize;
@@ -314,6 +315,7 @@ fn build_tables(
                 // Runtime driver images mix code and writable data.
                 Some(FirmwareUse::RuntimeCode) => Prot::RWX,
                 Some(FirmwareUse::RuntimeData) => Prot::RW,
+                Some(FirmwareUse::RuntimeMmio) => Prot::DEVICE,
                 None => continue,
             };
             pt::map_range(&mut t, arch, root, r.phys, r.phys, r.pages * 4096, 0, prot)

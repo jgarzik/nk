@@ -29,8 +29,13 @@ pub fn alloc(bytes: usize, lowest: u64, highest: u64, boundary: u64) -> *mut u8 
 }
 
 /// Free memory from [`alloc`]; anything else stops the system.
-pub fn free(base: *mut u8) {
-    if pool::free(base).is_err() {
+///
+/// # Safety
+/// `base` must be a live allocation from [`alloc`] that has not been freed and
+/// has no remaining live references or DMA accesses.
+pub unsafe fn free(base: *mut u8) {
+    // SAFETY: per the contract.
+    if unsafe { pool::free(base) }.is_err() {
         crate::kd::bugcheck(format_args!(
             "0x000000C2 BAD_POOL_CALLER: free of {base:p}, which is not live contiguous memory"
         ));
@@ -90,7 +95,8 @@ pub extern "C" fn MmAllocateContiguousMemorySpecifyCache(
 
 /// [`MmFreeContiguousMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmfreecontiguousmemory).
 pub extern "C" fn MmFreeContiguousMemory(base_address: *mut c_void) {
-    free(base_address.cast());
+    // SAFETY: contiguous allocation is no longer referenced or used by DMA.
+    unsafe { free(base_address.cast()) };
 }
 
 /// [`MmFreeContiguousMemorySpecifyCache`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmfreecontiguousmemoryspecifycache).
@@ -100,7 +106,8 @@ pub extern "C" fn MmFreeContiguousMemorySpecifyCache(
     _number_of_bytes: usize,
     _cache_type: u32,
 ) {
-    free(base_address.cast());
+    // SAFETY: contiguous allocation is no longer referenced or used by DMA.
+    unsafe { free(base_address.cast()) };
 }
 
 /// [`MmAllocateNonCachedMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatenoncachedmemory):
@@ -115,7 +122,8 @@ pub extern "C" fn MmAllocateNonCachedMemory(number_of_bytes: usize) -> *mut c_vo
         return core::ptr::null_mut();
     };
     let Some(va) = super::map::alloc_va(pages) else {
-        super::free_frames(pa, pages);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { super::free_frames(pa, pages) };
         return core::ptr::null_mut();
     };
     if super::map::map(va, pa, pages, nk_mm::pt::Prot::DEVICE).is_err() {
@@ -124,7 +132,8 @@ pub extern "C" fn MmAllocateNonCachedMemory(number_of_bytes: usize) -> *mut c_vo
             super::map::unmap(va, pages);
             super::map::free_va(va, pages);
         }
-        super::free_frames(pa, pages);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { super::free_frames(pa, pages) };
         return core::ptr::null_mut();
     }
     va as *mut c_void
@@ -149,6 +158,7 @@ pub unsafe extern "C" fn MmFreeNonCachedMemory(base_address: *mut c_void, number
         super::map::free_va(va, pages);
     }
     if let Some(pa) = pa {
-        super::free_frames(pa, pages);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { super::free_frames(pa, pages) };
     }
 }

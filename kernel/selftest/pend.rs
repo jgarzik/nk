@@ -264,7 +264,8 @@ fn with_driver(test: impl FnOnce(u64) -> Result<u32, &'static str>) -> Result<u3
         device::IoDeleteDevice(device_object);
         result
     };
-    let _ = pool::free(driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(driver.cast()) };
     result
 }
 

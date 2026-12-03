@@ -39,6 +39,59 @@ use nk_ntabi::ke::{
     TIMER_NOTIFICATION_OBJECT, TIMER_SYNCHRONIZATION_OBJECT,
 };
 
+/// Bits `0..=4` of `DISPATCHER_HEADER.TimerMiscFlags` count expiries that have
+/// popped this timer from a table bucket and have not yet finished their
+/// `lock(timer)` signaling critical section. Unlike `TIMER_EXPIRED` (bit 7),
+/// `KeSetTimerEx` never clears this counter, so `KeCancelTimer` and
+/// `KeSetTimerEx` always wait out in-flight expiries before mutating or freeing
+/// the `KTIMER` (SYNC-1).
+const TIMER_IN_FLIGHT_MASK: u8 = 0x1F;
+
+/// Atomically increment the in-flight expiry counter and set `TIMER_EXPIRED`.
+#[inline]
+fn begin_in_flight_expiry(flags: &AtomicU8) {
+    let mut cur = flags.load(Ordering::Relaxed);
+    loop {
+        let count = cur & TIMER_IN_FLIGHT_MASK;
+        debug_assert!(
+            count < TIMER_IN_FLIGHT_MASK,
+            "KTIMER in-flight expiry overflow"
+        );
+        let next =
+            (cur & !TIMER_IN_FLIGHT_MASK) | ((count + 1) & TIMER_IN_FLIGHT_MASK) | TIMER_EXPIRED;
+        match flags.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(now) => cur = now,
+        }
+    }
+}
+
+/// Atomically decrement the in-flight expiry counter and clear `TIMER_EXPIRED`,
+/// returning whether `TIMER_EXPIRED` was still set (i.e., not canceled/re-armed
+/// by `KeSetTimerEx`).
+#[inline]
+fn finish_in_flight_expiry(flags: &AtomicU8) -> bool {
+    let mut cur = flags.load(Ordering::Acquire);
+    loop {
+        let was_expired = cur & TIMER_EXPIRED != 0;
+        let count = cur & TIMER_IN_FLIGHT_MASK;
+        debug_assert!(count > 0, "KTIMER in-flight expiry underflow");
+        let next_count = count.saturating_sub(1);
+        // Only clear `TIMER_EXPIRED` when this was the last in-flight expiry,
+        // or if it was already cleared.
+        let keep_expired = if next_count > 0 && was_expired {
+            TIMER_EXPIRED
+        } else {
+            0
+        };
+        let next = (cur & !(TIMER_IN_FLIGHT_MASK | TIMER_EXPIRED)) | next_count | keep_expired;
+        match flags.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return was_expired,
+            Err(now) => cur = now,
+        }
+    }
+}
+
 /// One processor's pending timers.
 pub struct Table {
     buckets: SpinLock<TimerBuckets>,
@@ -232,7 +285,7 @@ unsafe extern "C" fn expire(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mu
                     timer_dpc = (&raw const (*timer).Dpc).read();
                     let period = (&raw const (*timer).Period).read();
                     // It has gone off, and nobody has set it since.
-                    misc_flags(timer).fetch_or(TIMER_EXPIRED, Ordering::Release);
+                    begin_in_flight_expiry(misc_flags(timer));
                     expired = timer;
                     if period == 0 {
                         misc_flags(timer).fetch_and(!TIMER_INSERTED, Ordering::Release);
@@ -254,8 +307,7 @@ unsafe extern "C" fn expire(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mu
             unsafe {
                 let (woken, still_expired) = {
                     let _lock = lock(expired);
-                    let flags = misc_flags(expired);
-                    if flags.fetch_and(!TIMER_EXPIRED, Ordering::AcqRel) & TIMER_EXPIRED != 0 {
+                    if finish_in_flight_expiry(misc_flags(expired)) {
                         signal(expired).store(1, Ordering::Release);
                         (object::satisfy(&raw mut (*expired).Header), true)
                     } else {
@@ -279,7 +331,9 @@ unsafe extern "C" fn expire(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mu
 /// `timer` points to a live `KTIMER`.
 pub unsafe fn pending(timer: *mut KTIMER) -> bool {
     // SAFETY: per the contract.
-    unsafe { misc_flags(timer) }.load(Ordering::Acquire) & (TIMER_INSERTED | TIMER_EXPIRED) != 0
+    unsafe { misc_flags(timer) }.load(Ordering::Acquire)
+        & (TIMER_INSERTED | TIMER_EXPIRED | TIMER_IN_FLIGHT_MASK)
+        != 0
 }
 
 /// Cancel `timer` and do not return while an expiry is still working on
@@ -372,13 +426,27 @@ pub unsafe extern "C" fn KeSetTimerEx(
 ) -> u8 {
     // SAFETY: per the contract throughout.
     unsafe {
-        let timer_lock = lock(timer);
-        let was_pending = withdraw(timer);
-        // In no table now, so these are this call's to write. An expiry
-        // still on its way to signal the timer finds it set anew.
+        let mut was_pending = false;
+        let timer_lock = loop {
+            let guard = lock(timer);
+            was_pending |= withdraw(timer);
+            // Suppress signaling for any in-flight expiry that already popped
+            // this timer before we took its lock, then wait out its lock(timer)
+            // critical section outside the lock so it cannot touch the timer
+            // after a subsequent `KeCancelTimer` + free (SYNC-1).
+            misc_flags(timer).fetch_and(!TIMER_EXPIRED, Ordering::AcqRel);
+            if misc_flags(timer).load(Ordering::Acquire) & TIMER_IN_FLIGHT_MASK == 0 {
+                break guard;
+            }
+            drop(guard);
+            while misc_flags(timer).load(Ordering::Acquire) & TIMER_IN_FLIGHT_MASK != 0 {
+                core::hint::spin_loop();
+            }
+        };
+        // In no table now and no expiry is in flight, so these are this call's
+        // to write.
         (&raw mut (*timer).Dpc).write(timer_dpc);
         (&raw mut (*timer).Period).write(nk_ke::wait::period_ms(period));
-        misc_flags(timer).fetch_and(!TIMER_EXPIRED, Ordering::Release);
         signal(timer).store(0, Ordering::Release);
 
         let now = time::interrupt_time();
@@ -478,15 +546,18 @@ pub unsafe extern "C" fn KeCancelTimer(timer: *mut KTIMER) -> u8 {
     let (was_pending, expiring) = unsafe {
         let _lock = lock(timer);
         let pending = withdraw(timer);
-        let expiring = misc_flags(timer).load(Ordering::Acquire) & TIMER_EXPIRED != 0;
+        let expiring =
+            misc_flags(timer).load(Ordering::Acquire) & (TIMER_EXPIRED | TIMER_IN_FLIGHT_MASK) != 0;
         (pending, expiring)
     };
     if expiring {
-        // SAFETY: per the contract; wait outside `lock(timer)` so the expiry
-        // DPC on the other CPU can acquire `lock(timer)`, clear
-        // `TIMER_EXPIRED`, and finish signaling before we acquire/drop it.
+        // SAFETY: per the contract; wait outside `lock(timer)` so every
+        // in-flight expiry DPC on another CPU can acquire `lock(timer)`,
+        // decrement `TIMER_IN_FLIGHT_MASK`, and finish before we acquire/drop it.
         unsafe {
-            while misc_flags(timer).load(Ordering::Acquire) & TIMER_EXPIRED != 0 {
+            while misc_flags(timer).load(Ordering::Acquire) & (TIMER_EXPIRED | TIMER_IN_FLIGHT_MASK)
+                != 0
+            {
                 core::hint::spin_loop();
             }
             drop(lock(timer));

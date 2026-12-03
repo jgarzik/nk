@@ -160,12 +160,13 @@ pub unsafe extern "C" fn wcp_deleted(body: *mut c_void) {
 }
 
 fn is_dispatcher_object(ty: &object::ObjectType) -> bool {
+    // Windows forbids associating a Mutant (`KMUTANT`) with a Wait Completion
+    // Packet because acquiring a mutant requires an owning thread.
     [
         &raw const object::EVENT_TYPE,
         &raw const object::THREAD_TYPE,
         &raw const object::PROCESS_TYPE,
         &raw const object::TIMER_TYPE,
-        &raw const object::MUTANT_TYPE,
         &raw const object::SEMAPHORE_TYPE,
     ]
     .iter()
@@ -776,13 +777,14 @@ pub unsafe extern "C" fn NtCreateTimer(
     } else {
         // SAFETY: `body` is a fresh named `TIMER_TYPE` object.
         match unsafe {
-            crate::ob::insert_named(
+            crate::ob::insert_named_as(
                 start.as_ref().map(ObRef::body),
                 &name,
                 body,
                 &object::TIMER_TYPE,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
+                mode,
             )
         } {
             Ok((b, ex)) => {

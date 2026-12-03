@@ -161,6 +161,11 @@ pub struct Thread {
     terminating: AtomicBool,
     /// Set by `NtSetInformationThread(ThreadHideFromDebugger)`.
     hide_from_debugger: AtomicBool,
+    /// Set once `publish_cid` has inserted this thread into `PspCidTable`.
+    cid_published: AtomicBool,
+    /// Start lifecycle state for unstarted threads (`0` = unstarted, `1` = started,
+    /// `2` = discarded) so `begin` and `discard` are mutually exclusive (`PS-1`).
+    start_claimed: AtomicU8,
 }
 
 /// Stack-allocated node linking an in-flight Win32k shadow syscall's pinned
@@ -440,6 +445,33 @@ pub fn set_previous_mode(mode: i8) -> i8 {
     }
 }
 
+/// SEH unwind callback that restores `KTHREAD.PreviousMode` if an exception
+/// unwinds past a [`with_kernel_previous_mode`] frame (SEC-2).
+///
+/// # Safety
+/// `ctx` encodes the saved `KPROCESSOR_MODE` (`i8`) in its low byte.
+unsafe fn restore_previous_mode_unwind(ctx: *mut core::ffi::c_void) {
+    let saved = (ctx.addr() as u8) as i8;
+    set_previous_mode(saved);
+}
+
+/// Switch `KTHREAD.PreviousMode` to `KernelMode`, execute `work` behind an SEH
+/// [`Guard::Undo`](super::seh::Guard::Undo) frame, and restore the previous mode
+/// on both normal return and SEH unwind (SEC-2).
+pub fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R {
+    let saved = set_previous_mode(nk_ntabi::io::KERNEL_MODE);
+    // SAFETY: `restore_previous_mode_unwind` restores `saved` if SEH unwinds.
+    let result = unsafe {
+        super::seh::with_undo(
+            restore_previous_mode_unwind,
+            core::ptr::without_provenance_mut(usize::from(saved as u8)),
+            work,
+        )
+    };
+    set_previous_mode(saved);
+    result
+}
+
 /// RAII guard that switches `KTHREAD.PreviousMode` for the current
 /// scope and restores the prior value on drop.
 pub struct PreviousModeGuard {
@@ -447,13 +479,6 @@ pub struct PreviousModeGuard {
 }
 
 impl PreviousModeGuard {
-    /// Switch `PreviousMode` to `KERNEL_MODE` (used by `Zw*` thunks).
-    pub fn kernel() -> Self {
-        Self {
-            old: set_previous_mode(nk_ntabi::io::KERNEL_MODE),
-        }
-    }
-
     /// Switch `PreviousMode` to `mode`.
     #[allow(dead_code)]
     pub fn enter(mode: i8) -> Self {
@@ -589,7 +614,8 @@ pub fn pop_segment_returning(unwinding: bool) -> Option<mm::stack::Stack> {
 
 pub fn pop_segment(unwinding: bool) {
     if let Some(segment) = pop_segment_returning(unwinding) {
-        mm::stack::free(segment);
+        // SAFETY: kernel stack is no longer in use by any thread or CPU.
+        unsafe { mm::stack::free(segment) };
     }
 }
 
@@ -602,7 +628,8 @@ struct Dead {
 impl Dead {
     fn free(self) {
         for &segment in &self.stacks[..self.count] {
-            mm::stack::free(segment);
+            // SAFETY: kernel stack is no longer in use by any thread or CPU.
+            unsafe { mm::stack::free(segment) };
         }
     }
 }
@@ -788,14 +815,19 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
 }
 
 /// Publish `thread` into `PspCidTable` once its owning process (`CID[0]`),
-/// TEB, and start address are initialized.
+/// TEB, and start address are initialized. Idempotent.
 ///
 /// # Safety
-/// `thread` is a live `Thread` not yet published in `PspCidTable`.
+/// `thread` is a live `Thread`.
 pub unsafe fn publish_cid(thread: *mut Thread) {
     // SAFETY: per the contract.
-    let tid = unsafe { field::<[u64; 2]>(thread, layout::CID).read()[1] };
-    crate::ps::cid::insert_thread(tid, thread.cast());
+    unsafe {
+        if (*thread).cid_published.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let tid = field::<[u64; 2]>(thread, layout::CID).read()[1];
+        crate::ps::cid::insert_thread(tid, thread.cast());
+    }
 }
 
 /// Register `THREAD_TYPE`'s delete procedure with the object manager.
@@ -853,19 +885,16 @@ fn create_thread(
 }
 
 /// Create a thread as [`create_referenced`] does, but do not make it
-/// ready: it runs once [`begin`] has started it, or never, if
-/// [`discard`] takes it back. For a creator that has something to do
-/// that may fail before the thread may run.
+/// ready or publish its CID yet: it is published and runs once [`begin`]
+/// has started it, or never, if [`discard`] takes it back. For a creator
+/// that has something to do that may fail before the thread may run (`PS-1`).
 pub fn create_unstarted(
     entry: Entry,
     argument: usize,
     thread_priority: u8,
     affinity: u64,
 ) -> Result<*mut Thread, &'static str> {
-    let thread = create_unstarted_unpublished(entry, argument, thread_priority, affinity)?;
-    // SAFETY: system thread is ready to publish into `PspCidTable`.
-    unsafe { publish_cid(thread) };
-    Ok(thread)
+    create_unstarted_unpublished(entry, argument, thread_priority, affinity)
 }
 
 /// Create an unstarted thread without publishing it in `PspCidTable` yet;
@@ -1437,14 +1466,25 @@ pub extern "C" fn NtAlertThreadByThreadId(
     nk_ntabi::status::STATUS_SUCCESS
 }
 
-/// Start a thread from [`create_unstarted`].
+/// Start a thread from [`create_unstarted`]. Publishes the thread into
+/// `PspCidTable` (if not already published) and readies it atomically (`PS-1`).
 ///
 /// # Safety
 /// `thread` came from `create_unstarted` and has been neither started
 /// nor discarded.
 pub unsafe fn begin(thread: *mut Thread) {
     // SAFETY: per the contract: whole, and on no queue.
-    unsafe { make_ready(thread) };
+    unsafe {
+        if (*thread)
+            .start_claimed
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        publish_cid(thread);
+        make_ready(thread);
+    }
 }
 
 /// Take back a thread from [`create_unstarted`] that will never run:
@@ -1455,16 +1495,32 @@ pub unsafe fn begin(thread: *mut Thread) {
 /// As [`begin`].
 pub unsafe fn discard(thread: *mut Thread) {
     // SAFETY: per the contract: the thread is on no queue and never
-    // ran, so nothing waits on it and nothing uses its stack. Mark
-    // `TERMINATED` before freeing the stack so no concurrent caller
-    // holding a handle from `CID_TABLE` can schedule it onto freed memory.
+    // ran, so nothing waits on it and nothing uses its stack. Claim the
+    // discard transition atomically and remove any CID entry before freeing
+    // the stack so no concurrent caller can start or schedule it (`PS-1`).
     unsafe {
+        if (*thread)
+            .start_claimed
+            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
         AtomicU8::from_ptr(field(thread, layout::STATE))
             .store(layout::state::TERMINATED, Ordering::Release);
+        if (*thread).cid_published.swap(false, Ordering::AcqRel) {
+            let tid = field::<[u64; 2]>(thread, layout::CID).read()[1];
+            crate::ps::cid::remove(tid);
+        }
+        let counted = (*thread).counted;
         mm::stack::free((*thread).stack);
         ob::object::dereference(thread.cast());
+        if counted {
+            THREADS.fetch_sub(1, Ordering::AcqRel);
+        } else {
+            UNCOUNTED_STACKS.fetch_sub(1, Ordering::AcqRel);
+        }
     }
-    THREADS.fetch_sub(1, Ordering::AcqRel);
 }
 
 /// A new thread that will run `entry(argument)`, whole, on no queue
@@ -1486,7 +1542,8 @@ fn new_thread(
     let _transition = UncountedTransition::begin(!counted);
     let stack = mm::stack::alloc().ok_or("no memory for a thread's stack")?;
     let Some(thread) = allocate(stack, thread_priority, layout::state::INITIALIZED) else {
-        mm::stack::free(stack);
+        // SAFETY: kernel stack is no longer in use by any thread or CPU.
+        unsafe { mm::stack::free(stack) };
         return Err("no memory for a thread");
     };
     // SAFETY: nothing else has the thread yet; the stack is fresh.
@@ -1532,23 +1589,20 @@ pub fn create_uncounted(
 ) -> Result<*mut Thread, &'static str> {
     let thread = create_uncounted_unstarted(entry, argument, thread_priority, affinity)?;
     // SAFETY: the thread is whole and on no queue.
-    unsafe { make_ready(thread) };
+    unsafe { begin(thread) };
     Ok(thread)
 }
 
-/// As [`create_uncounted`], but not yet made ready: the caller records
-/// the thread in its pool state and then calls [`begin`], so the thread
-/// cannot run before its pool counts it.
+/// As [`create_uncounted`], but not yet published or made ready: the caller
+/// records the thread in its pool state and then calls [`begin`], so the
+/// thread cannot run or be observed in `PspCidTable` before its pool counts it.
 pub fn create_uncounted_unstarted(
     entry: Entry,
     argument: usize,
     thread_priority: u8,
     affinity: u64,
 ) -> Result<*mut Thread, &'static str> {
-    let thread = new_thread(entry, argument, thread_priority, affinity, false)?;
-    // SAFETY: worker thread is initialized and ready to publish into `PspCidTable`.
-    unsafe { publish_cid(thread) };
-    Ok(thread)
+    new_thread(entry, argument, thread_priority, affinity, false)
 }
 
 #[cfg(feature = "selftest")]

@@ -28,14 +28,14 @@ use nk_ntabi::status::*;
 /// block are written when the create succeeds, and only then, as on
 /// Windows.
 ///
-/// The gaps the ledger's "partial" stands for: an extended-attribute
-/// buffer is refused with `STATUS_EAS_NOT_SUPPORTED`, and a security
-/// quality of service in the attributes with
-/// `STATUS_NOT_IMPLEMENTED`. A security descriptor in the attributes
-/// is not looked at: nothing checks access to an object, and no
-/// driver NK runs stores one. Names compare case-insensitively
-/// whatever the attributes say, which is Windows' default too; the
-/// device's driver is told which was asked for (`SL_CASE_SENSITIVE`).
+/// The remaining gaps the ledger's "partial" stands for: security quality of
+/// service in `OBJECT_ATTRIBUTES` is currently ignored rather than applied as
+/// impersonation QoS on named pipes/remote opens, and namespace lookup compares
+/// case-insensitively by default while passing `SL_CASE_SENSITIVE` through to
+/// the target device/filesystem when `OBJ_CASE_INSENSITIVE` is clear. Security
+/// descriptors on `OBJECT_ATTRIBUTES` are captured and passed through
+/// `ACCESS_STATE`, and EA buffers are forwarded to filesystems via
+/// `IRP.AssociatedIrp.SystemBuffer` / `IrpSp.Parameters.Create.EaLength`.
 ///
 /// # Safety
 /// `file_handle` and `io_status_block` are writable;
@@ -1021,8 +1021,8 @@ unsafe fn nt_control_file(
         // SAFETY: `file_ref` keeps `dev_ptr` and its `DriverObject` alive.
         let d = unsafe { (*dev_ptr).DriverObject };
         if !d.is_null() {
-            // SAFETY: `DriverName` is a valid kernel `UNICODE_STRING`.
-            let us = unsafe { &(*d).DriverName };
+            // SAFETY: `DriverName` is a valid kernel `UNICODE_STRING` (raw read avoids `&DRIVER_OBJECT` ref).
+            let us = unsafe { (&raw const (*d).DriverName).read() };
             if !us.Buffer.is_null() && us.Length > 0 {
                 // SAFETY: `Buffer` holds `Length / 2` UTF-16 code units.
                 let units =
@@ -1071,14 +1071,16 @@ unsafe fn nt_control_file(
             },
         );
     }
-    let ev_ref = match prepare_io_event(event, mode) {
-        Ok(e) => e,
-        Err(st) => return st,
-    };
-    // Serialize synchronous control I/O on `FileObject->Lock` (IO-2).
+    // Serialize synchronous control I/O on `FileObject->Lock` BEFORE resetting
+    // the caller's event (consistent with `nt_transfer_file` and Windows
+    // `IopAcquireFileObjectLock`, `ARCH-C1`).
     // SAFETY: `file_ref` keeps `fo` alive while acquiring the lock.
     let _sync_lock = match unsafe { SyncFileLock::acquire_for(fo, mode) } {
         Ok(lock) => lock,
+        Err(st) => return st,
+    };
+    let ev_ref = match prepare_io_event(event, mode) {
+        Ok(e) => e,
         Err(st) => return st,
     };
     // SAFETY: per the contract; consumes `file_ref`.

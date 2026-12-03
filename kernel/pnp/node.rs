@@ -272,7 +272,8 @@ pub fn remove(pdo: usize) -> Option<Node> {
     drop(tree);
     // The block was the node's alone and is now unlinked; the device's
     // field was cleared by the caller.
-    let _ = crate::mm::pool::free(visible.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { crate::mm::pool::free(visible.cast()) };
     Some(*node)
 }
 

@@ -824,7 +824,8 @@ fn test_txrx() -> Result<alloc::string::String, alloc::string::String> {
                 // SAFETY: `tx_buf` is a 60-byte nonpaged buffer; MDL is freed below.
                 let mdl = unsafe { (api.alloc_mdl)(binding, tx_buf.cast(), 60) };
                 if mdl.is_null() {
-                    let _ = pool::free(tx_buf);
+                    // SAFETY: pool block is uniquely owned and no longer referenced.
+                    let _ = unsafe { pool::free(tx_buf) };
                     // SAFETY: `nbl_pool` is valid and has no outstanding NBLs.
                     unsafe { (api.free_nbl_pool)(nbl_pool) };
                     return Err(alloc::string::String::from("NdisAllocateMdl returned null"));
@@ -858,7 +859,8 @@ fn test_txrx() -> Result<alloc::string::String, alloc::string::String> {
                         (api.free_mdl)(mdl);
                     }
                 } else {
-                    let _ = pool::free(tx_buf);
+                    // SAFETY: pool block is uniquely owned and no longer referenced.
+                    let _ = unsafe { pool::free(tx_buf) };
                     // SAFETY: destroy NBL pool before returning timeout error.
                     unsafe { (api.free_nbl_pool)(nbl_pool) };
                     return Err(alloc::format!(
@@ -877,7 +879,8 @@ fn test_txrx() -> Result<alloc::string::String, alloc::string::String> {
                 }
             }
 
-            let _ = pool::free(tx_buf);
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { pool::free(tx_buf) };
             // SAFETY: all NBLs have been freed before destroying the pool.
             unsafe { (api.free_nbl_pool)(nbl_pool) };
 

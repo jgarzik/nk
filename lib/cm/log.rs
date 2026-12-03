@@ -342,6 +342,18 @@ pub fn replay(
     log1: Option<&[u8]>,
     log2: Option<&[u8]>,
 ) -> Result<u32, LogError> {
+    replay_with_slot(primary, log1, log2).map(|(applied, _)| applied)
+}
+
+/// Like [`replay`], additionally returning the active recovery log slot
+/// (`Some(0)` for `.LOG1`, `Some(1)` for `.LOG2`) that supplied the highest
+/// replayed sequence so the caller can target the inactive log slot on the
+/// next flush (`CM-1`).
+pub fn replay_with_slot(
+    primary: &mut Vec<u8>,
+    log1: Option<&[u8]>,
+    log2: Option<&[u8]>,
+) -> Result<(u32, Option<u8>), LogError> {
     if primary.len() < BASE_BLOCK || &primary[0..4] != b"regf" {
         return Err(LogError::BadPrimary);
     }
@@ -352,15 +364,15 @@ pub fn replay(
     let primary_seq = u32::from_le_bytes(primary[0x04..0x08].try_into().unwrap());
     let secondary_seq = u32::from_le_bytes(primary[0x08..0x0C].try_into().unwrap());
     if primary_seq == secondary_seq {
-        return Ok(0);
+        return Ok((0, None));
     }
 
-    let mut entries: Vec<ParsedEntry<'_>> = Vec::new();
+    let mut entries: Vec<(u8, ParsedEntry<'_>)> = Vec::new();
     if let Some(l1) = log1 {
-        entries.extend(parse_log_entries(l1));
+        entries.extend(parse_log_entries(l1).into_iter().map(|e| (0u8, e)));
     }
     if let Some(l2) = log2 {
-        entries.extend(parse_log_entries(l2));
+        entries.extend(parse_log_entries(l2).into_iter().map(|e| (1u8, e)));
     }
 
     // Apply contiguous entries starting from `secondary_seq + 1` (skipping 0 on wrap).
@@ -372,8 +384,9 @@ pub fn replay(
     let mut expected = next_seq(secondary_seq);
     let mut applied = 0u32;
     let mut last_seq = secondary_seq;
+    let mut last_slot: Option<u8> = None;
 
-    while let Some(entry) = entries.iter().find(|e| e.sequence == expected) {
+    while let Some((slot, entry)) = entries.iter().find(|(_, e)| e.sequence == expected) {
         let target_len = BASE_BLOCK + entry.bins_size as usize;
         if primary.len() < target_len {
             primary
@@ -402,6 +415,7 @@ pub fn replay(
         }
         primary[0x28..0x2C].copy_from_slice(&entry.bins_size.to_le_bytes());
         last_seq = entry.sequence;
+        last_slot = Some(*slot);
         applied += 1;
         expected = next_seq(expected);
     }
@@ -414,7 +428,7 @@ pub fn replay(
     primary[0x08..0x0C].copy_from_slice(&last_seq.to_le_bytes());
     let new_sum = checksum(&primary[..BASE_BLOCK]);
     primary[0x1FC..0x200].copy_from_slice(&new_sum.to_le_bytes());
-    Ok(applied)
+    Ok((applied, last_slot))
 }
 
 #[cfg(test)]
@@ -793,6 +807,29 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(torn[0x24..0x28].try_into().unwrap()),
             new_root_off
+        );
+    }
+
+    #[test]
+    fn replay_with_slot_reports_active_log_slot() {
+        let mut h = Hive::new();
+        let root = h.root().unwrap();
+        let (sys, _) = h.create(root, &w("System")).unwrap();
+        let v1 = save(&h, sys, 1).unwrap();
+        h.set_value(sys, &w("K"), 4, &42u32.to_le_bytes()).unwrap();
+        let v2 = save(&h, sys, 2).unwrap();
+        let log2 = build_log_file(&v2, 2, &diff_dirty_pages(Some(&v1), &v2).unwrap()).unwrap();
+
+        let mut torn = v1.clone();
+        torn[0x04..0x08].copy_from_slice(&2u32.to_le_bytes());
+        torn[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
+        let sum = checksum(&torn[..BASE_BLOCK]);
+        torn[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
+
+        // Winning entry lives in `.LOG2` (slot 1), so caller must choose `.LOG1` (slot 0) next.
+        assert_eq!(
+            replay_with_slot(&mut torn, None, Some(&log2)),
+            Ok((1, Some(1)))
         );
     }
 }

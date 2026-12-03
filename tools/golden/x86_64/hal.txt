@@ -22,3 +22,4 @@ hal.description ok
 hal.pm-registers ok
 hal.queries ok
 hal.firmware-variables ok
+hal.audit ok

@@ -243,6 +243,64 @@ pub fn find(
     }
 }
 
+/// Locate the root resource directory (`type_id = None`), the type-level
+/// subdirectory (`type_id = Some(t), name_id = None`), or the name-level
+/// subdirectory (`type_id = Some(t), name_id = Some(n)`) inside `image`.
+/// Returns the RVA of the target `IMAGE_RESOURCE_DIRECTORY` relative to the
+/// image base (`LdrResFindResourceDirectory`).
+pub fn find_directory(
+    image: &[u8],
+    dir: DataDir,
+    type_id: Option<u32>,
+    name_id: Option<u32>,
+) -> Result<u32, ResourceError> {
+    if dir.rva == 0 || dir.size == 0 {
+        return Err(ResourceError::NoResources);
+    }
+    let section = image
+        .get(dir.rva as usize..)
+        .ok_or(ResourceError::Malformed)?;
+    if section.len() < 16 {
+        return Err(ResourceError::Malformed);
+    }
+    let step = |at: usize, id: u32, missing: ResourceError| {
+        numbered(section, at)
+            .ok_or(ResourceError::Malformed)?
+            .find(|(entry, _)| *entry == id)
+            .map(|(_, leads)| leads)
+            .ok_or(missing)
+    };
+    let mut at = 0usize;
+    if let Some(t) = type_id {
+        match step(at, t, ResourceError::Type)? {
+            Leads::Directory(sub) => at = sub,
+            Leads::Data(_) => return Err(ResourceError::Malformed),
+        }
+        if section
+            .get(at..at.checked_add(16).ok_or(ResourceError::Malformed)?)
+            .is_none()
+        {
+            return Err(ResourceError::Malformed);
+        }
+        if let Some(n) = name_id {
+            match step(at, n, ResourceError::Name)? {
+                Leads::Directory(sub) => at = sub,
+                Leads::Data(_) => return Err(ResourceError::Malformed),
+            }
+            if section
+                .get(at..at.checked_add(16).ok_or(ResourceError::Malformed)?)
+                .is_none()
+            {
+                return Err(ResourceError::Malformed);
+            }
+        }
+    }
+    u32::try_from(at)
+        .ok()
+        .and_then(|off| dir.rva.checked_add(off))
+        .ok_or(ResourceError::Malformed)
+}
+
 /// Where message `id` is in the message table `table` (a
 /// `MESSAGE_RESOURCE_DATA`): the offset of its `MESSAGE_RESOURCE_ENTRY`,
 /// which begins with its own length. `None` if no block of the table
@@ -479,5 +537,27 @@ mod tests {
             }
         }
         assert_eq!(find_message(&[], 1), None);
+    }
+
+    #[test]
+    fn find_directory_descends_type_and_name() {
+        let (image, dir) = image();
+        // Root directory.
+        assert_eq!(find_directory(&image, dir, None, None), Ok(RSRC));
+        // Type directory (RT_MESSAGETABLE = 11).
+        let type_rva = find_directory(&image, dir, Some(11), None).unwrap();
+        assert!(type_rva > RSRC);
+        // Name directory (11 / 1).
+        let name_rva = find_directory(&image, dir, Some(11), Some(1)).unwrap();
+        assert!(name_rva > type_rva);
+        // Missing type and missing name return Windows-aligned errors.
+        assert_eq!(
+            find_directory(&image, dir, Some(99), None),
+            Err(ResourceError::Type)
+        );
+        assert_eq!(
+            find_directory(&image, dir, Some(11), Some(99)),
+            Err(ResourceError::Name)
+        );
     }
 }

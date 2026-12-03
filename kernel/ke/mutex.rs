@@ -227,6 +227,10 @@ pub unsafe fn is_abandoned(mutant: *mut KMUTANT) -> bool {
 /// owns it; `thread` is the running thread or one the caller has
 /// claimed.
 pub unsafe fn taken(mutant: *mut KMUTANT, thread: *mut thread::Thread) -> bool {
+    debug_assert!(
+        !thread.is_null(),
+        "ke::mutex::taken requires a non-null owning thread"
+    );
     // SAFETY: per the contract; `MutantListHead` is serialized by `MUTANT_LIST_LOCK`.
     unsafe {
         let state = object::signal(mutant.cast());

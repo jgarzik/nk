@@ -3,6 +3,6 @@
 # open does not return.
 scenario: x86_64-neg-create-not-completed
 fails: scenario
-file: kernel/io/file.rs
+file: kernel/io/file/parse.rs
 replace:                     Err(IoError::NotCompleted { dispatch_status }) => {
 with:                     Err(IoError::NotCompleted { dispatch_status }) if false => {

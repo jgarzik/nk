@@ -45,6 +45,9 @@ pub struct Tables;
 impl TableMem for Tables {
     fn alloc_table(&mut self) -> Option<u64> {
         let frame = alloc_frames(1)?;
+        // Ensure zeroing stores to `frame` are visible to hardware page-table
+        // walkers before the caller publishes a parent descriptor (ARCH-1).
+        arch::page_table_publish_barrier();
         TABLE_FRAMES.fetch_add(1, Ordering::Relaxed);
         Some(frame)
     }
@@ -52,15 +55,15 @@ impl TableMem for Tables {
     fn read(&self, table: u64, index: usize) -> u64 {
         // SAFETY: `table` is a page-table frame reachable through the
         // direct map; `index` is below 512. Edits hold `NEXT_VA`; a read
-        // may be made without it (`physical`), so entries are atomics.
+        // may be made without it (`physical`), so entries use Acquire/Release.
         unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(index)) }
-            .load(Ordering::Relaxed)
+            .load(Ordering::Acquire)
     }
 
     fn write(&mut self, table: u64, index: usize, entry: u64) {
         // SAFETY: as in `read`.
         unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(index)) }
-            .store(entry, Ordering::Relaxed);
+            .store(entry, Ordering::Release);
     }
 }
 
@@ -382,7 +385,8 @@ pub fn low_half_test() -> Result<usize, &'static str> {
     }
     let frame = alloc_frames(1).ok_or("no frames")?;
     let stray = translate(frame);
-    super::free_frames(frame, 1);
+    // SAFETY: physical frames are unmapped and no longer referenced.
+    unsafe { super::free_frames(frame, 1) };
     if stray.is_some() {
         return Err("ordinary memory is mapped at its physical address");
     }
@@ -439,7 +443,8 @@ pub fn self_test() -> Result<(), &'static str> {
     if translate(phys_to_virt(pa) as u64) != Some(pa) {
         return Err("direct map translation is wrong");
     }
-    super::free_frames(pa, 2);
+    // SAFETY: physical frames are unmapped and no longer referenced.
+    unsafe { super::free_frames(pa, 2) };
     // SAFETY: unmapped above; the test's own range.
     unsafe { free_va(va, 2) };
     if alloc_va(2) != Some(va) {

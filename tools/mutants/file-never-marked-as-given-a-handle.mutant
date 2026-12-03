@@ -3,5 +3,5 @@
 # file it has cleaned up already.
 scenario: x86_64
 fails: io.open.closed-at-once
-file: kernel/io/file.rs
+file: kernel/io/file/parse.rs
 remove:         set_file_flags(file, FO_HANDLE_CREATED);

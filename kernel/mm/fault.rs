@@ -157,7 +157,8 @@ impl InPage {
     unsafe fn release(block: *mut InPage) {
         // SAFETY: per the contract.
         if unsafe { (*block).refs.fetch_sub(1, Ordering::AcqRel) } == 1
-            && let Err(e) = pool::free(block.cast())
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            && let Err(e) = unsafe { pool::free(block.cast()) }
         {
             crate::kd::bugcheck(format_args!("mm: freeing an in-page block: {e:?}"));
         }

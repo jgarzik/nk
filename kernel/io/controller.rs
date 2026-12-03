@@ -80,7 +80,8 @@ pub unsafe extern "C" fn IoDeleteController(controller: *mut CONTROLLER_OBJECT) 
     if controller.is_null() {
         return;
     }
-    let _ = pool::free(controller.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(controller.cast()) };
 }
 
 /// Lower IRQL back to `old` if a controller callback unwinds via SEH.

@@ -9,6 +9,7 @@ pub mod extension;
 pub mod firmware;
 pub mod license;
 pub mod lookaside;
+pub mod misc;
 pub mod pcw;
 pub mod pushlock;
 pub mod resource;

@@ -534,7 +534,8 @@ unsafe fn work(run: *mut Run, context: *mut c_void) -> NTSTATUS {
                 // and what it was lent is taken back.
                 let lent = unsafe { core::mem::replace(&mut (*run).lent, core::ptr::null_mut()) };
                 if !lent.is_null()
-                    && let Err(error) = pool::free(lent)
+                    // SAFETY: pool block is uniquely owned and no longer referenced.
+                    && let Err(error) = unsafe { pool::free(lent) }
                 {
                     crate::kd::bugcheck(format_args!("a query routine's value: {error:?}"));
                 }
@@ -639,7 +640,8 @@ unsafe fn query_table(
     let run = pool::alloc(size_of::<Run>(), TAG).cast::<Run>();
     let (Some(rows), false) = (copied, run.is_null()) else {
         if !run.is_null() {
-            let _ = pool::free(run.cast());
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { pool::free(run.cast()) };
         }
         HIVE.lock().closed(key);
         return STATUS_INSUFFICIENT_RESOURCES;

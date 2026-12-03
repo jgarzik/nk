@@ -455,14 +455,25 @@ impl<'a> Pe<'a> {
         let image = image.get_mut(..size).ok_or(PeError::BufferTooSmall)?;
         image.fill(0);
         let hdr = self.headers.size_of_headers as usize;
+        let hdr_src = self.file.get(..hdr).ok_or(PeError::OutOfBounds)?;
         image
             .get_mut(..hdr)
             .ok_or(PeError::OutOfBounds)?
-            .copy_from_slice(&self.file[..hdr]);
+            .copy_from_slice(hdr_src);
         for s in self.sections() {
             let n = s.raw_size.min(s.mem_size()) as usize;
-            let src = &self.file[s.raw_off as usize..][..n];
-            image[s.rva as usize..][..n].copy_from_slice(src);
+            let raw_off = s.raw_off as usize;
+            let raw_end = raw_off.checked_add(n).ok_or(PeError::OutOfBounds)?;
+            let src = self
+                .file
+                .get(raw_off..raw_end)
+                .ok_or(PeError::OutOfBounds)?;
+            let rva = s.rva as usize;
+            let dst_end = rva.checked_add(n).ok_or(PeError::OutOfBounds)?;
+            image
+                .get_mut(rva..dst_end)
+                .ok_or(PeError::OutOfBounds)?
+                .copy_from_slice(src);
         }
         Ok(())
     }

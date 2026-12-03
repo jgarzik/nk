@@ -184,7 +184,8 @@ pub unsafe fn release(vpb: *mut VPB) {
     };
     dismount(volume);
     if free_vpb {
-        let _ = crate::mm::pool::free(vpb.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { crate::mm::pool::free(vpb.cast()) };
     }
 }
 
@@ -222,14 +223,19 @@ unsafe fn take_if_free(vpb: *mut VPB) -> (*mut DEVICE_OBJECT, bool) {
     unsafe {
         let flags = (*vpb).Flags;
         let volume = (*vpb).DeviceObject;
-        if flags & VPB_REMOVE_PENDING == 0
-            || (*vpb).ReferenceCount != 1
-            || volume.is_null()
-            || !raw::owns(volume)
-        {
+        if flags & VPB_REMOVE_PENDING == 0 {
             return (core::ptr::null_mut(), false);
         }
-        let detached = flags & VPB_MOUNTED == 0;
+        let real = (*vpb).RealDevice;
+        let detached =
+            flags & VPB_MOUNTED == 0 && (real.is_null() || (*real).Vpb.cast::<VPB>() != vpb);
+        if detached && (*vpb).ReferenceCount == 0 && (volume.is_null() || !raw::owns(volume)) {
+            (*vpb).DeviceObject = core::ptr::null_mut();
+            return (core::ptr::null_mut(), true);
+        }
+        if (*vpb).ReferenceCount != 1 || volume.is_null() || !raw::owns(volume) {
+            return (core::ptr::null_mut(), false);
+        }
         (*vpb).DeviceObject = core::ptr::null_mut();
         (*vpb).Flags &= !VPB_MOUNTED;
         (*vpb).ReferenceCount = 0;
@@ -287,11 +293,13 @@ pub unsafe fn dismount_raw(vpb: *mut VPB) -> NTSTATUS {
         }
     };
     if !swapped {
-        let _ = crate::mm::pool::free(fresh.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { crate::mm::pool::free(fresh.cast()) };
     }
     dismount(volume);
     if free_vpb {
-        let _ = crate::mm::pool::free(vpb.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { crate::mm::pool::free(vpb.cast()) };
     }
     STATUS_SUCCESS
 }
@@ -331,24 +339,26 @@ pub unsafe extern "C" fn IoVerifyVolume(
             if ((*device).Flags & DO_VERIFY_VOLUME) == 0 {
                 return (STATUS_SUCCESS, false);
             }
-            let vpb = (*device).Vpb.cast::<VPB>();
-            if vpb.is_null() {
-                (*device).Flags &= !DO_VERIFY_VOLUME;
-                return (STATUS_SUCCESS, false);
-            }
-            let fs_dev = {
+            let (vpb, fs_dev) = {
                 let _lock = VPB_LOCK.lock();
-                if ((*vpb).Flags & VPB_MOUNTED) == 0 || (*vpb).DeviceObject.is_null() {
-                    core::ptr::null_mut()
+                let vpb = (*device).Vpb.cast::<VPB>();
+                if vpb.is_null() {
+                    (core::ptr::null_mut(), core::ptr::null_mut())
+                } else if ((*vpb).Flags & VPB_MOUNTED) == 0 || (*vpb).DeviceObject.is_null() {
+                    (vpb, core::ptr::null_mut())
                 } else {
                     let dev = (*vpb).DeviceObject;
                     // Hold an OB reference across `VPB_LOCK` release so a
                     // concurrent dismount/delete cannot free `fs_dev` before
-                    // `IoGetAttachedDeviceReference` touches it (IO-3).
+                    // `IoGetAttachedDeviceReference` touches it (IO-3, IO-5).
                     object::reference(dev.cast());
-                    dev
+                    (vpb, dev)
                 }
             };
+            if vpb.is_null() {
+                (*device).Flags &= !DO_VERIFY_VOLUME;
+                return (STATUS_SUCCESS, false);
+            }
             if fs_dev.is_null() {
                 return (STATUS_SUCCESS, true);
             }
@@ -400,19 +410,31 @@ pub unsafe extern "C" fn IoVerifyVolume(
                     crate::mm::pool::alloc_zeroed(size_of::<VPB>(), u32::from_le_bytes(*b"Vpb "))
                         .cast::<VPB>();
                 let mut swapped = false;
+                let mut dismount_vol: *mut DEVICE_OBJECT = core::ptr::null_mut();
+                let mut free_old: *mut VPB = core::ptr::null_mut();
                 {
                     let _lock = VPB_LOCK.lock();
                     let current_vpb = (*device).Vpb.cast::<VPB>();
                     if !current_vpb.is_null() {
                         (*current_vpb).Flags &= !VPB_MOUNTED;
                         if !fresh.is_null() && current_vpb == vpb {
+                            (*current_vpb).Flags |= VPB_REMOVE_PENDING;
                             (*fresh).Type = IO_TYPE_VPB;
                             (*fresh).Size = size_of::<VPB>() as i16;
                             (*fresh).RealDevice = device;
                             (*device).Vpb = fresh.cast();
                             swapped = true;
+                            let (vol, free_vpb) = take_if_free(current_vpb);
+                            dismount_vol = vol;
+                            if free_vpb {
+                                free_old = current_vpb;
+                            }
                         }
                     }
+                }
+                dismount(dismount_vol);
+                if !free_old.is_null() {
+                    let _ = crate::mm::pool::free(free_old.cast());
                 }
                 if !fresh.is_null() && !swapped {
                     let _ = crate::mm::pool::free(fresh.cast());

@@ -526,29 +526,33 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
             }
         }
         SYSTEM_BOOT_GRAPHICS_INFORMATION_CLASS => {
-            let size = SYSTEM_BOOT_GRAPHICS_INFORMATION_SIZE as u32;
-            if length != size {
-                (STATUS_INFO_LENGTH_MISMATCH, size)
-            } else if let Some(fb) = super::bootgfx::framebuffer() {
-                let info = SYSTEM_BOOT_GRAPHICS_INFORMATION {
-                    FrameBuffer: fb.phys as i64,
-                    Width: fb.width,
-                    Height: fb.height,
-                    PixelStride: fb.stride,
-                    Flags: 0,
-                    Format: fb.format,
-                    DisplayRotation: 0,
-                };
-                // SAFETY: `buffer` is writable for `SYSTEM_BOOT_GRAPHICS_INFORMATION_SIZE` bytes.
-                unsafe {
-                    buffer
-                        .cast::<SYSTEM_BOOT_GRAPHICS_INFORMATION>()
-                        .write_unaligned(info);
-                }
-                (STATUS_SUCCESS, size)
+            if let Err(st) = require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, mode) {
+                (st, 0)
             } else {
-                // No boot graphics framebuffer (`BgkQueryBootGraphicsInformation`).
-                (STATUS_UNSUCCESSFUL, size)
+                let size = SYSTEM_BOOT_GRAPHICS_INFORMATION_SIZE as u32;
+                if length != size {
+                    (STATUS_INFO_LENGTH_MISMATCH, size)
+                } else if let Some(fb) = super::bootgfx::framebuffer() {
+                    let info = SYSTEM_BOOT_GRAPHICS_INFORMATION {
+                        FrameBuffer: fb.phys as i64,
+                        Width: fb.width,
+                        Height: fb.height,
+                        PixelStride: fb.stride,
+                        Flags: 0,
+                        Format: fb.format,
+                        DisplayRotation: 0,
+                    };
+                    // SAFETY: `buffer` is writable for `SYSTEM_BOOT_GRAPHICS_INFORMATION_SIZE` bytes.
+                    unsafe {
+                        buffer
+                            .cast::<SYSTEM_BOOT_GRAPHICS_INFORMATION>()
+                            .write_unaligned(info);
+                    }
+                    (STATUS_SUCCESS, size)
+                } else {
+                    // No boot graphics framebuffer (`BgkQueryBootGraphicsInformation`).
+                    (STATUS_UNSUCCESSFUL, size)
+                }
             }
         }
         SYSTEM_POOL_ZEROING_INFORMATION_CLASS => fixed(Fixed::Exactly(1), &|| {
@@ -1324,17 +1328,19 @@ pub unsafe extern "C" fn NtSetSystemInformation(
         if information.is_null() || length as usize != size_of::<SYSTEM_GDI_DRIVER_INFORMATION>() {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
-        // SAFETY: kernel-mode buffer of `SYSTEM_GDI_DRIVER_INFORMATION`.
-        let info = unsafe { &mut *information.cast::<SYSTEM_GDI_DRIVER_INFORMATION>() };
+        let info_ptr = information.cast::<SYSTEM_GDI_DRIVER_INFORMATION>();
         let mut section: *mut c_void = core::ptr::null_mut();
         let mut base: *mut c_void = core::ptr::null_mut();
         // Class 26 (`SystemLoadGdiDriverInformation`) loads into session space;
         // class 54 (`SystemLoadGdiDriverInSystemSpace`) loads into system space.
         let load_flags = if class == 26 { 1 } else { 0 };
-        // SAFETY: `info.DriverName` is a valid kernel `UNICODE_STRING`.
+        // SAFETY: `info_ptr` is a valid kernel `SYSTEM_GDI_DRIVER_INFORMATION`
+        // accessed strictly via raw pointers (`RUST-1`).
+        let driver_name_ptr = unsafe { &raw const (*info_ptr).DriverName };
+        // SAFETY: `driver_name_ptr` points to a valid kernel `UNICODE_STRING`.
         let st = unsafe {
             crate::mm::MmLoadSystemImage(
-                &raw const info.DriverName,
+                driver_name_ptr,
                 core::ptr::null(),
                 core::ptr::null(),
                 load_flags,
@@ -1343,35 +1349,45 @@ pub unsafe extern "C" fn NtSetSystemInformation(
             )
         };
         if !base.is_null() && (nt_success(st) || st == STATUS_IMAGE_ALREADY_LOADED) {
-            info.ImageAddress = base;
-            info.SectionPointer = section;
-            if let Some(module) =
-                crate::ldr::module_containing(base as u64).filter(|m| m.base == base as u64)
-            {
-                // SAFETY: `module` is loaded in system space.
-                let image = unsafe { crate::ldr::view(&module) };
-                if let Ok(headers) = nk_pe::image_headers(image)
-                    && headers.entry_rva != 0
-                {
-                    info.EntryPoint = core::ptr::with_exposed_provenance_mut(
-                        (module.base + u64::from(headers.entry_rva)) as usize,
-                    );
+            let base_addr = base.addr() as u64;
+            let meta = crate::ldr::with_module_view(base_addr, |module, image| {
+                if module.base != base_addr {
+                    return None;
                 }
-                if module.exports.rva != 0 && module.exports.size != 0 {
-                    info.ExportSectionPointer = core::ptr::with_exposed_provenance_mut(
-                        (module.base + u64::from(module.exports.rva)) as usize,
-                    );
+                let entry_va = nk_pe::image_headers(image)
+                    .ok()
+                    .filter(|h| h.entry_rva != 0)
+                    .map(|h| module.base + u64::from(h.entry_rva));
+                let export_va = (module.exports.rva != 0 && module.exports.size != 0)
+                    .then_some(module.base + u64::from(module.exports.rva));
+                Some((entry_va, export_va, module.size as u32))
+            })
+            .flatten();
+            // SAFETY: `info_ptr` is a writable kernel `SYSTEM_GDI_DRIVER_INFORMATION`.
+            unsafe {
+                (&raw mut (*info_ptr).ImageAddress).write_unaligned(base);
+                (&raw mut (*info_ptr).SectionPointer).write_unaligned(section);
+                if let Some((entry_va, export_va, img_len)) = meta {
+                    if let Some(ev) = entry_va {
+                        (&raw mut (*info_ptr).EntryPoint)
+                            .write_unaligned(core::ptr::with_exposed_provenance_mut(ev as usize));
+                    }
+                    if let Some(xv) = export_va {
+                        (&raw mut (*info_ptr).ExportSectionPointer)
+                            .write_unaligned(core::ptr::with_exposed_provenance_mut(xv as usize));
+                    }
+                    (&raw mut (*info_ptr).ImageLength).write_unaligned(img_len);
                 }
-                info.ImageLength = module.size as u32;
             }
         }
         if crate::kd::trace_miss() {
-            // SAFETY: `info.DriverName` is a valid kernel `UNICODE_STRING`.
-            let units = unsafe { crate::rtl::copy_unicode(&raw const info.DriverName) };
+            // SAFETY: `driver_name_ptr` is a valid kernel `UNICODE_STRING`.
+            let units = unsafe { crate::rtl::copy_unicode(driver_name_ptr) };
             let name = alloc::string::String::from_utf16_lossy(&units);
+            // SAFETY: `info_ptr` is readable.
+            let img_addr = unsafe { (&raw const (*info_ptr).ImageAddress).read_unaligned() };
             crate::kd::print(format_args!(
-                "gdi-load: class={class} {name} -> {st:#x} base={:p}\n",
-                info.ImageAddress
+                "gdi-load: class={class} {name} -> {st:#x} base={img_addr:p}\n",
             ));
         }
         return st;
@@ -1429,8 +1445,15 @@ pub unsafe extern "C" fn NtSetSystemInformation(
     // `SystemConsoleInformation` (132 / `0x84`): `kernelbase!ConsoleAllocate`
     // requests that `ConDrv` be demand-started via SCM (`io::service::start`),
     // falling back to the standard driver path only when a minimal test hive
-    // omits a `Services\ConDrv` key.
+    // omits a `Services\ConDrv` key. Require `SeTcbPrivilege` or
+    // `SeLoadDriverPrivilege` in `UserMode` (`SEC-10`).
     if class == 132 {
+        if is_user
+            && require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, mode).is_err()
+            && require_set_privilege(nk_se::token::SE_LOAD_DRIVER_PRIVILEGE, mode).is_err()
+        {
+            return STATUS_PRIVILEGE_NOT_HELD;
+        }
         return match crate::io::service::start("ConDrv") {
             Ok(_) | Err(crate::io::service::ServiceError::Running) => STATUS_SUCCESS,
             Err(crate::io::service::ServiceError::NoKey) => crate::io::driver::load_demand_service(

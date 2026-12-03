@@ -110,7 +110,8 @@ pub fn map_pages(va: u64, pages: usize) -> Result<(), UserError> {
             .ok_or(UserError::NoMemory)
             .and_then(|frame| {
                 map::map(at, frame, 1, Prot::RW).map_err(|e| {
-                    free_frames(frame, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { free_frames(frame, 1) };
                     match e {
                         MapError::AlreadyMapped => UserError::AlreadyMapped,
                         _ => UserError::NoMemory,
@@ -145,7 +146,8 @@ fn release(va: u64, pages: usize) {
         if let Some(frame) = frame_of(at) {
             // SAFETY: the region is being given up; nothing uses it.
             unsafe { map::unmap(at, 1) };
-            free_frames(frame, 1);
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe { free_frames(frame, 1) };
         }
     }
 }

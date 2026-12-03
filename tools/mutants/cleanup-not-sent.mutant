@@ -3,6 +3,6 @@
 # cancelled and it never sees its client go.
 scenario: aarch64
 fails: io.close.cleanup-then-close
-file: kernel/io/file.rs
+file: kernel/io/file/parse.rs
 replace:     if system_handle_count != 1 {
 with:     if true {

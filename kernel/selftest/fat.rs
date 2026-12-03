@@ -1178,7 +1178,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         if p0.is_null() || p1.is_null() || r0.is_null() || r1.is_null() {
             for p in [p0, p1, r0, r1] {
                 if !p.is_null() {
-                    let _ = crate::mm::pool::free(p);
+                    // SAFETY: pool block is uniquely owned and no longer referenced.
+                    let _ = unsafe { crate::mm::pool::free(p) };
                 }
             }
             return Err("out of pool for scatter/gather test");
@@ -1284,7 +1285,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             Ok(())
         })();
         for p in [p0, p1, r0, r1] {
-            let _ = crate::mm::pool::free(p);
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { crate::mm::pool::free(p) };
         }
         sg_res?;
     }

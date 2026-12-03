@@ -56,15 +56,18 @@ for group in $steps; do
         exit 1
     fi
 done
-# What the batch gate next compares the tree with: this commit, if the
-# tree is this commit. The full gate proves all the batch gate does.
-if { [ "$1" = batch ] || [ "$1" = full ]; } && [ -z "$(git status --porcelain)" ]; then
-    git rev-parse HEAD >target/gate-passed
-fi
 grep -h '^tier gate' "$out"/boot-*.out
 if grep -qh '^DEGRADED:' "$out"/boot-*.out 2>/dev/null \
     || grep -qh '^ledger: SKIP' "$out"/ledger-check*.out 2>/dev/null; then
     grep -h '^DEGRADED:' "$out"/boot-*.out 2>/dev/null || true
     ok=GATE-DEGRADED
+fi
+# What the batch gate next compares the tree with: this commit, if the
+# tree is this commit and the gate was not degraded (`TEST-1`). The full
+# gate proves all the batch gate does.
+if [ "$ok" != GATE-DEGRADED ] \
+    && { [ "$1" = batch ] || [ "$1" = full ]; } \
+    && [ -z "$(git status --porcelain)" ]; then
+    git rev-parse HEAD >target/gate-passed
 fi
 echo "$ok ($(( $(date +%s) - start ))s)"

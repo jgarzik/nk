@@ -186,7 +186,8 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
             // SAFETY: `from_pool` implies `context` is a live `CalloutStackPool`.
             unsafe { (*context.cast::<CalloutStackPool>()).give_back(segment) };
         } else {
-            stack::free(segment);
+            // SAFETY: kernel stack is no longer in use by any thread or CPU.
+            unsafe { stack::free(segment) };
         }
         return STATUS_NO_MEMORY;
     }
@@ -199,7 +200,8 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
             // SAFETY: `from_pool` implies `context` is a live `CalloutStackPool`.
             unsafe { (*context.cast::<CalloutStackPool>()).give_back(returned) };
         } else {
-            stack::free(returned);
+            // SAFETY: kernel stack is no longer in use by any thread or CPU.
+            unsafe { stack::free(returned) };
         }
     }
     STATUS_SUCCESS
@@ -251,7 +253,8 @@ pub unsafe extern "C" fn KeAllocateCalloutStackEx(
     for _ in 0..stack_count {
         let Some(seg) = stack::alloc_sized(bytes) else {
             for s in stacks {
-                stack::free(s);
+                // SAFETY: kernel stack is no longer in use by any thread or CPU.
+                unsafe { stack::free(s) };
             }
             return STATUS_INSUFFICIENT_RESOURCES;
         };
@@ -279,7 +282,8 @@ pub unsafe extern "C" fn KeFreeCalloutStack(context: *mut c_void) {
     let pool = unsafe { Box::from_raw(context.cast::<CalloutStackPool>()) };
     let segs = core::mem::take(&mut *pool.stacks.lock());
     for seg in segs {
-        stack::free(seg);
+        // SAFETY: kernel stack is no longer in use by any thread or CPU.
+        unsafe { stack::free(seg) };
     }
 }
 

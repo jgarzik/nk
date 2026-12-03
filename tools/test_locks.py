@@ -145,6 +145,14 @@ class LockHierarchyFitnessTests(unittest.TestCase):
             "stale TmCurrent reference in doc/LOCKING.md",
         )
 
+        # Every SpinLock Rank variant must be documented in doc/LOCKING.md.
+        for name, val in ranks:
+            self.assertIn(
+                f"{name}({val})",
+                doc_text,
+                f"doc/LOCKING.md missing Rank::{name}({val})",
+            )
+
         # Every PassiveRank variant must be documented in doc/LOCKING.md.
         passive = parse_enum_variants(pushlock_text, "PassiveRank")
         for name, val in passive:

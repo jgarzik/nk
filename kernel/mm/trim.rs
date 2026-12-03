@@ -391,7 +391,8 @@ pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool
                     .encode();
                     if space.write_pte(c.va, pf_pte).is_ok() {
                         pfn::unpin_frame(c.pfn);
-                        free_frames(c.pfn * PAGE_SIZE as u64, 1);
+                        // SAFETY: physical frames are unmapped and no longer referenced.
+                        unsafe { free_frames(c.pfn * PAGE_SIZE as u64, 1) };
                         round_swapped += 1;
                         continue;
                     }
@@ -594,21 +595,20 @@ pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
 /// unmapped pagefile sections when a paging file is active) and inactive
 /// system-cache views.
 pub fn trim_pass(target_pages: usize, force_hot: bool) -> usize {
-    let procs = cid::snapshot_user_processes();
     let mut total_trimmed = 0usize;
     let mut any_dirty = false;
-    for proc_ref in &procs {
+    cid::for_each_user_process(|proc_ref| {
         if total_trimmed >= target_pages {
-            break;
+            return false;
         }
         // SAFETY: `proc_ref` keeps `EPROCESS` alive.
-        let Some(space) = (unsafe { process::address_space(proc_ref.body()) }) else {
-            continue;
-        };
-        let (t, d) = trim_space(space, target_pages - total_trimmed, force_hot);
-        total_trimmed += t;
-        any_dirty |= d;
-    }
+        if let Some(space) = unsafe { process::address_space(proc_ref.body()) } {
+            let (t, d) = trim_space(space, target_pages - total_trimmed, force_hot);
+            total_trimmed += t;
+            any_dirty |= d;
+        }
+        total_trimmed < target_pages
+    });
     // Under memory pressure, also trim inactive system-cache views first, then
     // swap unmapped pagefile-section frames and cold private anonymous pages out
     // to any active disk paging file.
@@ -618,15 +618,17 @@ pub fn trim_pass(target_pages: usize, force_hot: bool) -> usize {
     }
     if total_trimmed < target_pages && pagefile::has_pagefile() {
         total_trimmed += swap_out_pagefile_sections(target_pages - total_trimmed);
-        for proc_ref in &procs {
-            if total_trimmed >= target_pages {
-                break;
-            }
-            // SAFETY: `proc_ref` keeps `EPROCESS` alive.
-            let Some(space) = (unsafe { process::address_space(proc_ref.body()) }) else {
-                continue;
-            };
-            total_trimmed += swap_out_space(space, target_pages - total_trimmed, force_hot);
+        if total_trimmed < target_pages {
+            cid::for_each_user_process(|proc_ref| {
+                if total_trimmed >= target_pages {
+                    return false;
+                }
+                // SAFETY: `proc_ref` keeps `EPROCESS` alive.
+                if let Some(space) = unsafe { process::address_space(proc_ref.body()) } {
+                    total_trimmed += swap_out_space(space, target_pages - total_trimmed, force_hot);
+                }
+                total_trimmed < target_pages
+            });
         }
     }
     if any_dirty || pfn::modified_count() >= 64 {

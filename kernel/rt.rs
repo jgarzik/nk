@@ -83,7 +83,8 @@ unsafe impl GlobalAlloc for PoolAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
-        if let Err(e) = pool::free(ptr) {
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        if let Err(e) = unsafe { pool::free(ptr) } {
             panic!("kernel heap free failed: {e:?}");
         }
     }
@@ -121,6 +122,33 @@ pub fn try_push<T>(
         .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
     vec.push(value);
     Ok(())
+}
+
+/// Fallibly allocate `value` on the kernel heap (`Box<T>`), returning
+/// `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion instead of calling the
+/// Rust allocation error handler (`RUST-3`).
+pub fn try_box<T>(value: T) -> Result<alloc::boxed::Box<T>, nk_ntabi::status::NTSTATUS> {
+    let layout = Layout::new::<T>();
+    if layout.size() == 0 {
+        let ptr = core::ptr::NonNull::<T>::dangling().as_ptr();
+        // SAFETY: `T` is a ZST; `ptr` is aligned and dangling, which matches
+        // `Box::from_raw`'s contract for zero-sized allocations.
+        return Ok(unsafe {
+            ptr.write(value);
+            alloc::boxed::Box::from_raw(ptr)
+        });
+    }
+    // SAFETY: `layout.size() > 0` checked above.
+    let raw = unsafe { alloc::alloc::alloc(layout) }.cast::<T>();
+    if raw.is_null() {
+        return Err(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
+    }
+    // SAFETY: `raw` is a fresh, properly aligned allocation of `Layout::new::<T>()`
+    // from the global allocator.
+    Ok(unsafe {
+        raw.write(value);
+        alloc::boxed::Box::from_raw(raw)
+    })
 }
 
 /// Fallibly append `src` onto `vec`, returning `STATUS_INSUFFICIENT_RESOURCES`

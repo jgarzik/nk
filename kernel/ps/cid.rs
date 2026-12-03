@@ -20,7 +20,7 @@ const INLINE_SLOTS: usize = 1024;
 
 #[derive(Clone, Copy)]
 struct CidSlot {
-    /// `0` = empty, `u64::MAX` = tombstone, otherwise a live PID/TID.
+    /// `0` = empty, otherwise a live PID/TID.
     id: u64,
     body: usize,
     is_process: bool,
@@ -34,12 +34,9 @@ impl CidSlot {
     };
 }
 
-const TOMBSTONE: u64 = u64::MAX;
-
 struct CidTable {
     slots: [CidSlot; INLINE_SLOTS],
     count: usize,
-    tombstones: usize,
     overflow: BTreeMap<u64, (usize, bool)>,
 }
 
@@ -48,7 +45,6 @@ impl CidTable {
         Self {
             slots: [CidSlot::EMPTY; INLINE_SLOTS],
             count: 0,
-            tombstones: 0,
             overflow: BTreeMap::new(),
         }
     }
@@ -57,42 +53,12 @@ impl CidTable {
         ((id >> 2) as usize) & (INLINE_SLOTS - 1)
     }
 
-    /// Compact the inline open-addressing table by clearing all tombstones
-    /// and re-inserting live inline entries (plus promoting overflow entries
-    /// back inline while load remains below 75%).
-    fn rehash_inline(&mut self) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "bounded inline CID table rehash (<= 512 entries)"
-        )]
-        let mut live = alloc::vec::Vec::with_capacity(self.count);
-        for slot in self.slots.iter_mut() {
-            if slot.id != 0 && slot.id != TOMBSTONE {
-                live.push(*slot);
-            }
-            *slot = CidSlot::EMPTY;
-        }
-        self.count = 0;
-        self.tombstones = 0;
-        for entry in live {
-            self.insert(entry.id, entry.body, entry.is_process);
-        }
-        while self.count * 4 < INLINE_SLOTS * 3 {
-            let Some((&id, &(body, is_process))) = self.overflow.iter().next() else {
-                break;
-            };
-            self.overflow.remove(&id);
-            self.insert(id, body, is_process);
-        }
-    }
-
     fn insert(&mut self, id: u64, body: usize, is_process: bool) {
-        if id == 0 || id == TOMBSTONE {
+        if id == 0 {
             return;
         }
         if self.count * 4 < INLINE_SLOTS * 3 {
             let start = Self::hash(id);
-            let mut first_tomb = None;
             for step in 0..INLINE_SLOTS {
                 let idx = (start + step) & (INLINE_SLOTS - 1);
                 let s = self.slots[idx].id;
@@ -104,18 +70,8 @@ impl CidTable {
                     };
                     return;
                 }
-                if s == TOMBSTONE && first_tomb.is_none() {
-                    first_tomb = Some(idx);
-                }
                 if s == 0 {
-                    let target = match first_tomb {
-                        Some(t) => {
-                            self.tombstones = self.tombstones.saturating_sub(1);
-                            t
-                        }
-                        None => idx,
-                    };
-                    self.slots[target] = CidSlot {
+                    self.slots[idx] = CidSlot {
                         id,
                         body,
                         is_process,
@@ -124,22 +80,12 @@ impl CidTable {
                     return;
                 }
             }
-            if let Some(target) = first_tomb {
-                self.tombstones = self.tombstones.saturating_sub(1);
-                self.slots[target] = CidSlot {
-                    id,
-                    body,
-                    is_process,
-                };
-                self.count += 1;
-                return;
-            }
         }
         self.overflow.insert(id, (body, is_process));
     }
 
     fn get(&self, id: u64) -> Option<(usize, bool)> {
-        if id == 0 || id == TOMBSTONE {
+        if id == 0 {
             return None;
         }
         let start = Self::hash(id);
@@ -156,8 +102,10 @@ impl CidTable {
         self.overflow.get(&id).copied()
     }
 
+    /// Delete `id` using in-place backward-shift compaction (Knuth Algorithm R):
+    /// zero tombstones and zero heap allocation on process/thread teardown (`RUST-3`).
     fn remove(&mut self, id: u64) {
-        if id == 0 || id == TOMBSTONE {
+        if id == 0 {
             return;
         }
         let start = Self::hash(id);
@@ -165,12 +113,30 @@ impl CidTable {
             let idx = (start + step) & (INLINE_SLOTS - 1);
             let s = self.slots[idx].id;
             if s == id {
-                self.slots[idx].id = TOMBSTONE;
-                self.slots[idx].body = 0;
+                let mut hole = idx;
+                let mut cur = (hole + 1) & (INLINE_SLOTS - 1);
+                loop {
+                    let slot = self.slots[cur];
+                    if slot.id == 0 {
+                        break;
+                    }
+                    let home = Self::hash(slot.id);
+                    let dist_cur = cur.wrapping_sub(home) & (INLINE_SLOTS - 1);
+                    let dist_hole = hole.wrapping_sub(home) & (INLINE_SLOTS - 1);
+                    if dist_hole < dist_cur {
+                        self.slots[hole] = slot;
+                        hole = cur;
+                    }
+                    cur = (cur + 1) & (INLINE_SLOTS - 1);
+                }
+                self.slots[hole] = CidSlot::EMPTY;
                 self.count = self.count.saturating_sub(1);
-                self.tombstones += 1;
-                if self.tombstones > INLINE_SLOTS / 4 {
-                    self.rehash_inline();
+                // Promote one overflow entry inline if space opened up (no alloc).
+                if self.count * 4 < INLINE_SLOTS * 3
+                    && let Some((&ov_id, &(ov_body, ov_proc))) = self.overflow.iter().next()
+                {
+                    self.overflow.remove(&ov_id);
+                    self.insert(ov_id, ov_body, ov_proc);
                 }
                 return;
             }
@@ -183,10 +149,10 @@ impl CidTable {
 }
 
 #[cfg(feature = "selftest")]
-/// Verify that heavy PID/TID churn compacts tombstones instead of degrading
-/// inline open-addressing probes to O(INLINE_SLOTS).
+/// Verify that heavy PID/TID churn compacts inline slots in place without
+/// tombstones or heap allocation (`RUST-3`).
 pub fn verify_tombstone_rehash() -> Result<(), &'static str> {
-    let mut tbl = alloc::boxed::Box::new(CidTable::new());
+    let mut tbl = crate::rt::try_box(CidTable::new()).map_err(|_| "cid table alloc failed")?;
     tbl.insert(4, 0x1000, true);
     for i in 1..=2000u64 {
         let id = (i + 1) * 4;
@@ -196,11 +162,11 @@ pub fn verify_tombstone_rehash() -> Result<(), &'static str> {
         }
         tbl.remove(id);
     }
-    if tbl.tombstones > INLINE_SLOTS / 4 {
-        return Err("cid table did not rehash tombstones after churn");
+    if tbl.count != 1 {
+        return Err("cid table count mismatch after churn");
     }
     if tbl.get(4) != Some((0x1000, true)) {
-        return Err("cid table lost live entry across rehash");
+        return Err("cid table lost live entry across churn");
     }
     Ok(())
 }
@@ -222,34 +188,71 @@ pub fn remove(id: u64) {
     CID_TABLE.lock().remove(id);
 }
 
-/// Snapshot an [`ObRef`] for every live non-System `EPROCESS` in `PspCidTable`.
-/// Used by the working-set trimmer (`mm::trim`) so it can iterate user address
-/// spaces at `PASSIVE_LEVEL` after releasing `CID_TABLE`.
-pub fn snapshot_user_processes() -> alloc::vec::Vec<ObRef> {
+/// Visit every live non-System `EPROCESS` in ascending PID order using a fixed
+/// stack-buffered chunk so OOM working-set trimming (`mm::trim`) performs zero
+/// heap allocation (`RUST-3`). Stops early when `f` returns `false`.
+pub fn for_each_user_process(mut f: impl FnMut(&ObRef) -> bool) {
+    const CHUNK: usize = 16;
     let sys = super::process::system();
-    let table = CID_TABLE.lock();
-    let mut out = alloc::vec::Vec::new();
-    for slot in &table.slots {
-        if slot.id != 0 && slot.id != TOMBSTONE && slot.is_process {
-            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(slot.body);
-            // SAFETY: `CID_TABLE` is held so `ptr` cannot be freed concurrently.
-            if ptr != sys && unsafe { object::try_reference(ptr) } {
-                // SAFETY: `try_reference` took a new reference.
-                out.push(unsafe { ObRef::adopt(ptr) });
+    let mut cursor: u64 = 0;
+    loop {
+        let mut refs: [Option<ObRef>; CHUNK] = core::array::from_fn(|_| None);
+        let mut nrefs = 0usize;
+        let mut max_pid = cursor;
+        {
+            let table = CID_TABLE.lock();
+            // Collect up to `CHUNK` smallest live user-process PIDs > `cursor`
+            // before taking any `ObRef` so no `ObRef` is ever dropped under lock.
+            let mut chosen = [(u64::MAX, 0usize); CHUNK];
+            let mut len = 0usize;
+            let mut consider = |pid: u64, body: usize| {
+                if pid <= cursor || body == sys.addr() {
+                    return;
+                }
+                if len == CHUNK && pid >= chosen[CHUNK - 1].0 {
+                    return;
+                }
+                let pos = chosen[..len].partition_point(|&(p, _)| p < pid);
+                if pos < len && chosen[pos].0 == pid {
+                    return;
+                }
+                if len < CHUNK {
+                    len += 1;
+                }
+                chosen.copy_within(pos..len - 1, pos + 1);
+                chosen[pos] = (pid, body);
+            };
+            for slot in &table.slots {
+                if slot.id != 0 && slot.is_process {
+                    consider(slot.id, slot.body);
+                }
+            }
+            for (&pid, &(body, is_proc)) in &table.overflow {
+                if is_proc {
+                    consider(pid, body);
+                }
+            }
+            for &(pid, body) in &chosen[..len] {
+                max_pid = pid;
+                let ptr = core::ptr::with_exposed_provenance_mut::<u8>(body);
+                // SAFETY: `CID_TABLE` is held so `ptr` cannot be freed concurrently.
+                if unsafe { object::try_reference(ptr) } {
+                    // SAFETY: `try_reference` took a new reference.
+                    refs[nrefs] = Some(unsafe { ObRef::adopt(ptr) });
+                    nrefs += 1;
+                }
+            }
+        }
+        if max_pid == cursor {
+            break;
+        }
+        cursor = max_pid;
+        for held in refs[..nrefs].iter().flatten() {
+            if !f(held) {
+                return;
             }
         }
     }
-    for &(body, is_proc) in table.overflow.values() {
-        if is_proc {
-            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(body);
-            // SAFETY: as above.
-            if ptr != sys && unsafe { object::try_reference(ptr) } {
-                // SAFETY: `try_reference` took a new reference.
-                out.push(unsafe { ObRef::adopt(ptr) });
-            }
-        }
-    }
-    out
 }
 
 /// Snapshot an [`ObRef`] for every live `ETHREAD` belonging to `pid` in
@@ -271,7 +274,7 @@ pub fn snapshot_process_threads(pid: u64) -> alloc::vec::Vec<ObRef> {
         }
     };
     for slot in &table.slots {
-        if slot.id != 0 && slot.id != TOMBSTONE && !slot.is_process {
+        if slot.id != 0 && !slot.is_process {
             maybe_push(slot.body);
         }
     }
@@ -326,7 +329,7 @@ pub fn try_reference_thread_by_body(body: usize) -> Option<ObRef> {
     let found = table
         .slots
         .iter()
-        .any(|s| s.id != 0 && s.id != TOMBSTONE && !s.is_process && s.body == body)
+        .any(|s| s.id != 0 && !s.is_process && s.body == body)
         || table
             .overflow
             .values()
@@ -368,7 +371,7 @@ pub fn snapshot_all() -> (alloc::vec::Vec<ObRef>, alloc::vec::Vec<ObRef>) {
         }
     };
     for s in &table.slots {
-        if s.id != 0 && s.id != TOMBSTONE {
+        if s.id != 0 {
             collect(s.body, s.is_process);
         }
     }

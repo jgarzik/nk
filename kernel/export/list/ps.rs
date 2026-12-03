@@ -143,7 +143,6 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ps::process::PsGetProcessServerSilo),
     export!(Implemented, ps::win32::PsEstablishWin32Callouts),
     export!(Partial, ps::info::NtQueryInformationProcess),
-    export!(Partial, ps::info::NtShutdownSystem),
     export!(Partial, crate::svc::zw::ZwTerminateProcess),
     export!(Implemented, crate::svc::zw::ZwSystemDebugControl),
     export!(Implemented, ps::process::PsIsProcessBeingDebugged),

@@ -92,13 +92,14 @@ pub(super) unsafe fn create_port_with_params(
     let (target_ref, existed) = if !name.is_empty() {
         // SAFETY: `obj` is a fresh named `ALPC_PORT_TYPE` object.
         match unsafe {
-            ob::insert_named(
+            ob::insert_named_as(
                 start.as_ref().map(ObRef::body),
                 &name,
                 obj.body(),
                 &object::ALPC_PORT_TYPE,
                 (attrs & OBJ_PERMANENT) != 0,
                 (attrs & OBJ_OPENIF) != 0,
+                mode,
             )
         } {
             Ok((found, true)) => {

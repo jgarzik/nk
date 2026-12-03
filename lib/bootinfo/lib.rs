@@ -579,6 +579,9 @@ impl MemRegion {
         match self.kind {
             EFI_LOADER_CODE => Some(FirmwareUse::LoaderCode),
             EFI_RUNTIME_CODE => Some(FirmwareUse::RuntimeCode),
+            EFI_MMIO | EFI_MMIO_PORT if self.attr & EFI_ATTR_RUNTIME != 0 => {
+                Some(FirmwareUse::RuntimeMmio)
+            }
             _ if self.attr & EFI_ATTR_RUNTIME != 0 => Some(FirmwareUse::RuntimeData),
             _ => None,
         }
@@ -592,8 +595,11 @@ pub enum FirmwareUse {
     LoaderCode,
     /// Code of UEFI runtime services.
     RuntimeCode,
-    /// Anything else runtime services use: their data, device registers.
+    /// Cacheable data of UEFI runtime services.
     RuntimeData,
+    /// Memory-mapped device registers used by UEFI runtime services (`EFI_MMIO`
+    /// or `EFI_MMIO_PORT` with `EFI_ATTR_RUNTIME`).
+    RuntimeMmio,
 }
 
 /// Where direct-mapped memory ends: the highest address of any cacheable RAM
@@ -924,7 +930,11 @@ mod tests {
         );
         assert_eq!(
             region(EFI_MMIO, MMIO_ATTR).firmware_use(),
-            Some(FirmwareUse::RuntimeData)
+            Some(FirmwareUse::RuntimeMmio)
+        );
+        assert_eq!(
+            region(EFI_MMIO_PORT, MMIO_ATTR).firmware_use(),
+            Some(FirmwareUse::RuntimeMmio)
         );
         // Everything else is the kernel's to map as it likes.
         assert_eq!(region(EFI_CONVENTIONAL, 0xF).firmware_use(), None);

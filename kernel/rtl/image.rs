@@ -49,47 +49,53 @@ pub unsafe extern "C" fn RtlFindMessage(
     message_entry: *mut *mut c_void,
 ) -> NTSTATUS {
     let base = dll_handle as u64;
-    let Some(module) = ldr::module_containing(base).filter(|module| module.base == base) else {
-        return STATUS_RESOURCE_DATA_NOT_FOUND;
-    };
-    // SAFETY: per the contract, the image stays loaded.
-    let image = unsafe { ldr::view(&module) };
-    let Ok(headers) = nk_pe::image_headers(image) else {
-        return STATUS_RESOURCE_DATA_NOT_FOUND;
-    };
-    let languages = resources::languages(
-        message_language_id as u16,
-        SYSTEM_LANGUAGE,
-        SYSTEM_LANGUAGE,
-        SYSTEM_LANGUAGE,
-    );
-    let found = resources::find(
-        image,
-        headers.dir(resources::DIR_RESOURCE),
-        message_table_id,
-        1,
-        &languages,
-    );
-    let data = match found {
-        Ok(data) => data,
-        Err(ResourceError::NoResources | ResourceError::Malformed) => {
-            return STATUS_RESOURCE_DATA_NOT_FOUND;
+    let found = ldr::with_module_view(base, |module, image| {
+        if module.base != base {
+            return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         }
-        Err(ResourceError::Type) => return STATUS_RESOURCE_TYPE_NOT_FOUND,
-        Err(ResourceError::Name) => return STATUS_RESOURCE_NAME_NOT_FOUND,
-        Err(ResourceError::Language) => return STATUS_RESOURCE_LANG_NOT_FOUND,
-    };
-    let (start, end) = (data.rva as usize, data.rva as usize + data.size as usize);
-    let Some(table) = image.get(start..end) else {
-        return STATUS_RESOURCE_DATA_NOT_FOUND;
-    };
-    let Some(entry) = resources::find_message(table, message_id) else {
-        return STATUS_MESSAGE_NOT_FOUND;
-    };
-    // SAFETY: per the contract. The entry is given by its address in
-    // the image as the driver sees it, not in the kernel's view.
-    unsafe { message_entry.write_unaligned((base + start as u64 + entry as u64) as *mut c_void) };
-    STATUS_SUCCESS
+        let Ok(headers) = nk_pe::image_headers(image) else {
+            return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
+        };
+        let languages = resources::languages(
+            message_language_id as u16,
+            SYSTEM_LANGUAGE,
+            SYSTEM_LANGUAGE,
+            SYSTEM_LANGUAGE,
+        );
+        let data = match resources::find(
+            image,
+            headers.dir(resources::DIR_RESOURCE),
+            message_table_id,
+            1,
+            &languages,
+        ) {
+            Ok(data) => data,
+            Err(ResourceError::NoResources | ResourceError::Malformed) => {
+                return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
+            }
+            Err(ResourceError::Type) => return Err(STATUS_RESOURCE_TYPE_NOT_FOUND),
+            Err(ResourceError::Name) => return Err(STATUS_RESOURCE_NAME_NOT_FOUND),
+            Err(ResourceError::Language) => return Err(STATUS_RESOURCE_LANG_NOT_FOUND),
+        };
+        let (start, end) = (data.rva as usize, data.rva as usize + data.size as usize);
+        let Some(table) = image.get(start..end) else {
+            return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
+        };
+        let Some(entry) = resources::find_message(table, message_id) else {
+            return Err(STATUS_MESSAGE_NOT_FOUND);
+        };
+        Ok(base + start as u64 + entry as u64)
+    });
+    match found {
+        Some(Ok(addr)) => {
+            // SAFETY: per the contract. The entry is given by its address in
+            // the image as the driver sees it, not in the kernel's view.
+            unsafe { message_entry.write_unaligned(addr as *mut c_void) };
+            STATUS_SUCCESS
+        }
+        Some(Err(st)) => st,
+        None => STATUS_RESOURCE_DATA_NOT_FOUND,
+    }
 }
 
 /// [`RtlFindExportedRoutineByName`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/):
@@ -114,23 +120,22 @@ pub unsafe extern "C" fn RtlFindExportedRoutineByName(
         core::slice::from_raw_parts(routine_name, len)
     };
     let base = dll_base.addr() as u64;
-    let Some(module) = ldr::module_containing(base).filter(|m| m.base == base) else {
-        return core::ptr::null_mut();
-    };
-    // SAFETY: `module` is live in `ldr`.
-    let image = unsafe { ldr::view(&module) };
-    let Ok(headers) = nk_pe::image_headers(image) else {
-        return core::ptr::null_mut();
-    };
-    let dir = headers.dir(nk_pe::DIR_EXPORT);
-    let Ok(Some(exports)) = nk_pe::exports::Exports::parse(image, dir) else {
-        return core::ptr::null_mut();
-    };
-    match exports.by_name(name) {
-        Ok(Some(nk_pe::exports::Export::Rva(rva))) => {
-            core::ptr::with_exposed_provenance_mut((base + u64::from(rva)) as usize)
+    let found = ldr::with_module_view(base, |module, image| {
+        if module.base != base {
+            return None;
         }
-        _ => core::ptr::null_mut(),
+        let headers = nk_pe::image_headers(image).ok()?;
+        let dir = headers.dir(nk_pe::DIR_EXPORT);
+        let exports = nk_pe::exports::Exports::parse(image, dir).ok()??;
+        match exports.by_name(name) {
+            Ok(Some(nk_pe::exports::Export::Rva(rva))) => Some(base + u64::from(rva)),
+            _ => None,
+        }
+    })
+    .flatten();
+    match found {
+        Some(addr) => core::ptr::with_exposed_provenance_mut(addr as usize),
+        None => core::ptr::null_mut(),
     }
 }
 
@@ -153,38 +158,42 @@ pub unsafe extern "C" fn LdrResFindResource(
     _flags: u32,
 ) -> NTSTATUS {
     let base = dll_handle.addr() as u64;
-    let Some(module) = ldr::module_containing(base).filter(|m| m.base == base) else {
-        return STATUS_RESOURCE_DATA_NOT_FOUND;
-    };
     if type_ >= 0x10000 || name >= 0x10000 {
         return STATUS_RESOURCE_NAME_NOT_FOUND;
     }
-    // SAFETY: `module` is live in `ldr`.
-    let image = unsafe { ldr::view(&module) };
-    let Ok(headers) = nk_pe::image_headers(image) else {
-        return STATUS_RESOURCE_DATA_NOT_FOUND;
-    };
-    let languages = resources::languages(
-        language as u16,
-        SYSTEM_LANGUAGE,
-        SYSTEM_LANGUAGE,
-        SYSTEM_LANGUAGE,
-    );
-    let found = resources::find(
-        image,
-        headers.dir(resources::DIR_RESOURCE),
-        type_ as u32,
-        name as u32,
-        &languages,
-    );
-    let data = match found {
-        Ok(d) => d,
-        Err(ResourceError::NoResources | ResourceError::Malformed) => {
-            return STATUS_RESOURCE_DATA_NOT_FOUND;
+    let found = ldr::with_module_view(base, |module, image| {
+        if module.base != base {
+            return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         }
-        Err(ResourceError::Type) => return STATUS_RESOURCE_TYPE_NOT_FOUND,
-        Err(ResourceError::Name) => return STATUS_RESOURCE_NAME_NOT_FOUND,
-        Err(ResourceError::Language) => return STATUS_RESOURCE_LANG_NOT_FOUND,
+        let Ok(headers) = nk_pe::image_headers(image) else {
+            return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
+        };
+        let languages = resources::languages(
+            language as u16,
+            SYSTEM_LANGUAGE,
+            SYSTEM_LANGUAGE,
+            SYSTEM_LANGUAGE,
+        );
+        match resources::find(
+            image,
+            headers.dir(resources::DIR_RESOURCE),
+            type_ as u32,
+            name as u32,
+            &languages,
+        ) {
+            Ok(d) => Ok(d),
+            Err(ResourceError::NoResources | ResourceError::Malformed) => {
+                Err(STATUS_RESOURCE_DATA_NOT_FOUND)
+            }
+            Err(ResourceError::Type) => Err(STATUS_RESOURCE_TYPE_NOT_FOUND),
+            Err(ResourceError::Name) => Err(STATUS_RESOURCE_NAME_NOT_FOUND),
+            Err(ResourceError::Language) => Err(STATUS_RESOURCE_LANG_NOT_FOUND),
+        }
+    });
+    let data = match found {
+        Some(Ok(d)) => d,
+        Some(Err(st)) => return st,
+        None => return STATUS_RESOURCE_DATA_NOT_FOUND,
     };
     // SAFETY: per the contract.
     unsafe {
@@ -200,8 +209,8 @@ pub unsafe extern "C" fn LdrResFindResource(
     STATUS_SUCCESS
 }
 
-/// `LdrResFindResourceDirectory`: locate the root (or sub) resource directory
-/// of a loaded image.
+/// `LdrResFindResourceDirectory`: locate the root (or type/name sub-) resource
+/// directory of a loaded image (`ABI-3`, `LDR-1`).
 ///
 /// # Safety
 /// Output pointers are null or writable per NT ABI.
@@ -216,24 +225,43 @@ pub unsafe extern "C" fn LdrResFindResourceDirectory(
     _flags: u32,
 ) -> NTSTATUS {
     let base = dll_handle.addr() as u64;
-    let Some(module) = ldr::module_containing(base).filter(|m| m.base == base) else {
-        return STATUS_RESOURCE_DATA_NOT_FOUND;
-    };
-    // SAFETY: `module` is live in `ldr`.
-    let image = unsafe { ldr::view(&module) };
-    let Ok(headers) = nk_pe::image_headers(image) else {
-        return STATUS_RESOURCE_DATA_NOT_FOUND;
-    };
-    let dir = headers.dir(resources::DIR_RESOURCE);
-    if dir.rva == 0 || dir.size == 0 {
-        return STATUS_RESOURCE_DATA_NOT_FOUND;
+    if type_ >= 0x10000 || name >= 0x10000 {
+        return STATUS_RESOURCE_NAME_NOT_FOUND;
     }
-    let _ = (type_, name);
+    let type_id = (type_ != 0).then_some(type_ as u32);
+    let name_id = (type_ != 0 && name != 0).then_some(name as u32);
+    let found = ldr::with_module_view(base, |module, image| {
+        if module.base != base {
+            return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
+        }
+        let Ok(headers) = nk_pe::image_headers(image) else {
+            return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
+        };
+        match resources::find_directory(
+            image,
+            headers.dir(resources::DIR_RESOURCE),
+            type_id,
+            name_id,
+        ) {
+            Ok(rva) => Ok(rva),
+            Err(ResourceError::NoResources | ResourceError::Malformed) => {
+                Err(STATUS_RESOURCE_DATA_NOT_FOUND)
+            }
+            Err(ResourceError::Type) => Err(STATUS_RESOURCE_TYPE_NOT_FOUND),
+            Err(ResourceError::Name) => Err(STATUS_RESOURCE_NAME_NOT_FOUND),
+            Err(ResourceError::Language) => Err(STATUS_RESOURCE_LANG_NOT_FOUND),
+        }
+    });
+    let dir_rva = match found {
+        Some(Ok(rva)) => rva,
+        Some(Err(st)) => return st,
+        None => return STATUS_RESOURCE_DATA_NOT_FOUND,
+    };
     if !resource_directory.is_null() {
         // SAFETY: per the contract.
         unsafe {
             resource_directory.write_unaligned(core::ptr::with_exposed_provenance_mut(
-                (base + u64::from(dir.rva)) as usize,
+                (base + u64::from(dir_rva)) as usize,
             ));
         }
     }

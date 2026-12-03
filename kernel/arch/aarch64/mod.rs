@@ -212,7 +212,8 @@ pub fn low_half_init() -> Result<(), &'static str> {
     for (region, used_as) in crate::mm::firmware_regions() {
         let prot = match used_as {
             FirmwareUse::RuntimeCode => Prot::RWX,
-            _ if region.is_ram() => Prot::RW,
+            FirmwareUse::RuntimeMmio => Prot::DEVICE,
+            FirmwareUse::RuntimeData if region.is_ram() => Prot::RW,
             _ => Prot::DEVICE,
         };
         pt::map_range(
@@ -616,6 +617,16 @@ pub fn flush_tlb_range(va: u64, pages: usize) {
 pub fn mapping_sync() {
     // SAFETY: barriers have no memory-safety effect.
     unsafe { core::arch::asm!("dsb ishst", "isb", options(nostack)) };
+}
+
+/// Order prior zeroing/initialization stores to a newly allocated page-table
+/// frame before writing the parent table descriptor that publishes it so
+/// ARM64 hardware translation-table walkers never observe stale pre-zero bytes
+/// from a recycled frame (ARCH-1).
+#[inline]
+pub fn page_table_publish_barrier() {
+    // SAFETY: data synchronization barrier only orders memory visibility.
+    unsafe { core::arch::asm!("dsb ishst", options(nostack)) };
 }
 
 pub use clock::{CLOCK, calibrate as clock_calibrate, next as clock_next};

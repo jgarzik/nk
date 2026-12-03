@@ -469,13 +469,14 @@ pub unsafe extern "C" fn NtCreateIoCompletion(
         let open_if = (attrs & OBJ_OPENIF) != 0;
         // SAFETY: `held` is a live `IO_COMPLETION_TYPE` object created with `create_named`.
         match unsafe {
-            ob::insert_named(
+            ob::insert_named_as(
                 start.as_ref().map(object::ObRef::body),
                 &name,
                 held.body(),
                 &object::IO_COMPLETION_TYPE,
                 permanent,
                 open_if,
+                mode,
             )
         } {
             Ok((found, true)) => {

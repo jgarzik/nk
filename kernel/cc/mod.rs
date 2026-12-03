@@ -726,7 +726,8 @@ fn alloc_in_pool<T>(value: T, tag: u32) -> *mut T {
 unsafe fn free_in_pool<T>(block: *mut T) {
     // SAFETY: per the contract.
     unsafe { core::ptr::drop_in_place(block) };
-    if let Err(e) = pool::free(block.cast()) {
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    if let Err(e) = unsafe { pool::free(block.cast()) } {
         crate::kd::bugcheck(format_args!("cc: freeing {block:p}: {e:?}"));
     }
 }

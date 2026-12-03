@@ -280,6 +280,10 @@ pub(super) struct DeliveredHandle {
 /// `receiving_port` (never trusted from caller-supplied `ClientId`).
 struct DeliveredSender {
     receiving_port: PortId,
+    /// Owning process PID that received this message (used to bind legacy
+    /// `NtAcceptConnectPort` to the server process that received the
+    /// `LPC_CONNECTION_REQUEST`, `ALPC-1`).
+    receiving_pid: usize,
     #[allow(dead_code)]
     pid: usize,
     #[allow(dead_code)]
@@ -420,10 +424,12 @@ pub(super) fn record_delivered_sender(
                 }
             }
         }
+        let (receiving_pid, _) = current_ids();
         tbl.entries.insert(
             msg_id,
             DeliveredSender {
                 receiving_port,
+                receiving_pid,
                 pid,
                 tid,
                 impersonation_level,
@@ -481,8 +487,11 @@ pub(super) fn release_delivered_reply(caller_port: PortId, msg_id: u32) -> bool 
     let Some(recv_port) = recv_port else {
         return false;
     };
-    let same_group =
-        recv_port == caller_port || STATE.read().engine.can_use_section(caller_port, recv_port);
+    let same_group = recv_port == caller_port
+        || STATE
+            .read()
+            .engine
+            .same_server_group(caller_port, recv_port);
     if !same_group {
         return false;
     }
@@ -563,6 +572,19 @@ fn purge_port_delivered_senders(port_id: PortId) {
             drop(removed);
         }
     }
+}
+
+/// Look up the receiving `Connection` port for a legacy `NtAcceptConnectPort`
+/// call, requiring that `msg_id` was delivered to `caller_pid` (`ALPC-1`).
+pub(super) fn lookup_delivered_connect_port(msg_id: u32, caller_pid: usize) -> Option<PortId> {
+    if msg_id == 0 {
+        return None;
+    }
+    DELIVERED_SENDERS
+        .read()
+        .entries
+        .get(&msg_id)
+        .and_then(|d| (d.receiving_pid == caller_pid).then_some(d.receiving_port))
 }
 
 /// Look up an authenticated sender record for `msg_id` visible to `caller_port`.

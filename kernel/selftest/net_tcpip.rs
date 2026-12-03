@@ -342,7 +342,8 @@ impl WskBuffer {
         // SAFETY: `ptr` is a live nonpaged allocation of `len` bytes.
         let m = unsafe { mdl::IoAllocateMdl(ptr.cast(), len as u32, 0, 0, core::ptr::null_mut()) };
         if m.is_null() {
-            let _ = pool::free(ptr);
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { pool::free(ptr) };
             return None;
         }
         // SAFETY: `m` describes the nonpaged pool block `ptr`.
@@ -374,7 +375,8 @@ impl Drop for WskBuffer {
     fn drop(&mut self) {
         // SAFETY: `self.mdl` was allocated by `IoAllocateMdl`; free before pool block.
         unsafe { mdl::IoFreeMdl(self.mdl) };
-        let _ = pool::free(self.ptr);
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(self.ptr) };
     }
 }
 

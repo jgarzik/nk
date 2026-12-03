@@ -718,3 +718,25 @@ fn for_each_import_dll_reads_raw_pe_without_mapping() {
         .unwrap();
     assert_eq!(dlls, vec!["ntoskrnl.exe", "STORPORT.SYS"]);
 }
+
+#[test]
+fn map_into_rejects_out_of_bounds_without_panicking() {
+    let file = Builder::new().build();
+    let pe = Pe::parse(&file).unwrap();
+    let mut img = vec![0u8; pe.headers().size_of_image as usize];
+    assert_eq!(pe.map_into(&mut img[..16]), Err(PeError::BufferTooSmall));
+    assert_eq!(pe.map_into(&mut img), Ok(()));
+    // Construct a `Pe` whose `file` slice is shorter than `size_of_headers` or
+    // section `raw_off + n`, proving `map_into` returns `Err(OutOfBounds)`
+    // instead of panicking on slice indexing (LDR-3).
+    let truncated_hdr = Pe {
+        file: &file[..16],
+        ..pe
+    };
+    assert_eq!(truncated_hdr.map_into(&mut img), Err(PeError::OutOfBounds));
+    let truncated_sec = Pe {
+        file: &file[..pe.headers.size_of_headers as usize],
+        ..pe
+    };
+    assert_eq!(truncated_sec.map_into(&mut img), Err(PeError::OutOfBounds));
+}

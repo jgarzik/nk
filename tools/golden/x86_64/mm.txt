@@ -29,3 +29,4 @@ mm.section-purge ok
 mm.section-mdl-evict-purge ok
 mm.routine-address ok
 mm.driver-paging ok
+mm.audit ok

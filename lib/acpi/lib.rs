@@ -517,12 +517,21 @@ impl<'a> Madt<'a> {
     }
 }
 
+/// How the ACPI power-management timer's 32-bit counter register is addressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PmTimerAddress {
+    /// I/O port (`PM_TMR_BLK` or `X_PM_TMR_BLK` with `AddressSpaceID == 1`).
+    IoPort(u16),
+    /// Memory-mapped 32-bit counter (`X_PM_TMR_BLK` with `AddressSpaceID == 0`).
+    Mmio(u64),
+}
+
 /// The ACPI power-management timer: a free-running counter at a fixed,
 /// known rate, which makes it a reference to calibrate other clocks by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PmTimer {
-    /// I/O port of the 32-bit counter register.
-    pub port: u16,
+    /// Address of the 32-bit counter register (I/O port or MMIO).
+    pub address: PmTimerAddress,
     /// Whether all 32 bits count; otherwise only the low 24 do.
     pub wide: bool,
 }
@@ -530,18 +539,45 @@ pub struct PmTimer {
 /// The power-management timer's rate, in ticks per second.
 pub const PM_TIMER_HZ: u64 = 3_579_545;
 
-/// The power-management timer described by a FADT (`FACP`) table, if it
-/// has one on I/O ports.
+/// The power-management timer described by a FADT (`FACP`) table, via
+/// ACPI 2.0+ `X_PM_TMR_BLK` (I/O port or MMIO) or legacy `PM_TMR_BLK`
+/// (`PORT-4`).
 pub fn pm_timer(fadt: &[u8]) -> Option<PmTimer> {
-    let port = u32_at(fadt, 76)?;
     let length = *fadt.get(91)?;
     let flags = u32_at(fadt, 112)?;
-    if port == 0 || port > 0xFFFF || length != 4 {
+    if length != 4 {
+        return None;
+    }
+    let wide = flags & (1 << 8) != 0;
+    // ACPI 2.0+ `X_PM_TMR_BLK` GAS at offset 208 (12 bytes):
+    // byte 208 = AddressSpaceID (0 = System Memory, 1 = System I/O),
+    // bytes 212..220 = 64-bit Address.
+    if let (Some(&space), Some(addr)) = (fadt.get(208), u64_at(fadt, 212))
+        && addr != 0
+    {
+        match space {
+            0 => {
+                return Some(PmTimer {
+                    address: PmTimerAddress::Mmio(addr),
+                    wide,
+                });
+            }
+            1 if addr <= 0xFFFF => {
+                return Some(PmTimer {
+                    address: PmTimerAddress::IoPort(addr as u16),
+                    wide,
+                });
+            }
+            _ => {}
+        }
+    }
+    let port = u32_at(fadt, 76)?;
+    if port == 0 || port > 0xFFFF {
         return None;
     }
     Some(PmTimer {
-        port: port as u16,
-        wide: flags & 1 << 8 != 0,
+        address: PmTimerAddress::IoPort(port as u16),
+        wide,
     })
 }
 
@@ -1365,7 +1401,12 @@ mod tests {
 
     #[test]
     fn pm_timer_from_the_fadt() {
-        let at = |wide| Some(PmTimer { port: 0x608, wide });
+        let at = |wide| {
+            Some(PmTimer {
+                address: PmTimerAddress::IoPort(0x608),
+                wide,
+            })
+        };
         assert_eq!(pm_timer(&fadt_table(0x608, 4, 1 << 8)), at(true));
         assert_eq!(pm_timer(&fadt_table(0x608, 4, 0)), at(false));
         assert_eq!(pm_timer(&fadt_table(0, 4, 0)), None, "no timer");
@@ -1380,6 +1421,30 @@ mod tests {
             "not an I/O port"
         );
         assert_eq!(pm_timer(&fadt_table(0x608, 4, 0)[..100]), None, "truncated");
+
+        // ACPI 2.0+ `X_PM_TMR_BLK` MMIO register takes precedence when present.
+        let mut body = vec![0u8; 220 - SDT_HEADER];
+        body[91 - SDT_HEADER] = 4;
+        body[112 - SDT_HEADER..116 - SDT_HEADER].copy_from_slice(&(1u32 << 8).to_le_bytes());
+        body[208 - SDT_HEADER] = 0; // System Memory (MMIO)
+        body[212 - SDT_HEADER..220 - SDT_HEADER].copy_from_slice(&0xFED0_8008u64.to_le_bytes());
+        assert_eq!(
+            pm_timer(&sdt(b"FACP", &body)),
+            Some(PmTimer {
+                address: PmTimerAddress::Mmio(0xFED0_8008),
+                wide: true,
+            })
+        );
+        // `X_PM_TMR_BLK` System I/O overrides legacy 32-bit port.
+        body[208 - SDT_HEADER] = 1; // System I/O
+        body[212 - SDT_HEADER..220 - SDT_HEADER].copy_from_slice(&0x1808u64.to_le_bytes());
+        assert_eq!(
+            pm_timer(&sdt(b"FACP", &body)),
+            Some(PmTimer {
+                address: PmTimerAddress::IoPort(0x1808),
+                wide: true,
+            })
+        );
     }
 
     #[test]
@@ -1404,11 +1469,11 @@ mod tests {
     #[test]
     fn pm_timer_deltas_survive_a_wrap() {
         let narrow = PmTimer {
-            port: 0x608,
+            address: PmTimerAddress::IoPort(0x608),
             wide: false,
         };
         let wide = PmTimer {
-            port: 0x608,
+            address: PmTimerAddress::IoPort(0x608),
             wide: true,
         };
         assert_eq!(pm_timer_delta(narrow, 100, 350), 250);

@@ -530,32 +530,107 @@ pub unsafe fn prepare_device(pdo: *mut DEVICE_OBJECT) {
     }
 }
 
+/// Unlink a live PoFx registration under `POWER`, returning `(wait, drained_vecs)`.
+///
+/// # Safety
+/// Caller holds `POWER`, `handle` is present in `power.fx`, and `quiet` is a
+/// live, initialized `KEVENT` that remains alive until any `wait` finishes.
+unsafe fn unlink_locked(
+    power: &mut super::Power,
+    handle: usize,
+    quiet: &mut KEVENT,
+) -> (bool, Vec<usize>, Vec<usize>) {
+    power.fx.retain(|&live| live != handle);
+    power.fx_work.retain(|&queued| queued != handle);
+    let (old_fx, old_work) = if power.fx.is_empty() {
+        // Empty lists hold no memory; drop buffers outside the lock.
+        (
+            core::mem::take(&mut power.fx),
+            core::mem::take(&mut power.fx_work),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    // SAFETY: `handle` was present in `power.fx`, so it points to a live `Fx`.
+    let fx = unsafe { &mut *core::ptr::with_exposed_provenance_mut::<Fx>(handle) };
+    // SAFETY: `fx.base` is kept alive by the registration.
+    unsafe {
+        let block = (*(*fx.base).DeviceObjectExtension)
+            .Dope
+            .cast::<super::Dope>();
+        if !block.is_null() && (*block).fx == handle {
+            (*block).fx = 0;
+        }
+    }
+    let wait = fx.serving != 0;
+    if wait {
+        fx.leaving = (&raw mut *quiet).addr();
+    }
+    (wait, old_fx, old_work)
+}
+
+/// Complete teardown of an unlinked PoFx registration outside `POWER`.
+///
+/// # Safety
+/// `handle` has been unlinked from `POWER` and `quiet` was registered as its
+/// `leaving` event if `wait` is true.
+unsafe fn finish_unregister(handle: *mut c_void, wait: bool, quiet: &mut KEVENT) {
+    // SAFETY: the device is off every list: nothing reaches it now but
+    // the workers counted in `serving`, which this waits for.
+    unsafe {
+        if wait {
+            ke::wait::wait(Some((&raw mut *quiet).cast()), None);
+        }
+        let fx = handle.cast::<Fx>();
+        let base = (*fx).base;
+        fx.drop_in_place();
+        let _ = pool::free(fx.cast());
+        object::dereference(base.cast());
+    }
+}
+
 /// The Plug and Play manager is removing the device whose stack has
 /// `pdo` at the bottom: it is no longer prepared, and a registration
-/// its drivers left behind is taken away, as Windows' `IopRemoveDevice`
-/// does (`PoFxAbandonDevice`).
+/// its drivers left behind is taken away atomically under `POWER`, as
+/// Windows' `IopRemoveDevice` does (`PoFxAbandonDevice`, `PO-1`).
 ///
 /// # Safety
 /// `pdo` is a live device object, the bottom of its stack. Called at
 /// `PASSIVE_LEVEL`.
 pub unsafe fn abandon_device(pdo: *mut DEVICE_OBJECT) {
-    let left = {
-        let _power = POWER.lock();
-        // SAFETY: per the contract; under the lock.
+    // SAFETY: an all-zero event is a valid value; initialized below.
+    let mut quiet: KEVENT = unsafe { core::mem::zeroed() };
+    // SAFETY: local event not yet visible to any other thread.
+    unsafe { ke::wait::KeInitializeEvent(&raw mut quiet, 0, 0) };
+    let (claimed, old_fx, old_work) = {
+        let mut power = POWER.lock();
+        // SAFETY: per the contract; under `POWER`.
         unsafe {
             let block = (*(*pdo).DeviceObjectExtension).Dope.cast::<super::Dope>();
             if block.is_null() {
-                0
+                (None, Vec::new(), Vec::new())
             } else {
                 (*block).fx_prepared = false;
-                (*block).fx
+                let left = core::mem::replace(&mut (*block).fx, 0);
+                if left != 0 && power.fx.contains(&left) {
+                    let (wait, old_fx, old_work) = unlink_locked(&mut power, left, &mut quiet);
+                    (Some((left, wait)), old_fx, old_work)
+                } else {
+                    (None, Vec::new(), Vec::new())
+                }
             }
         }
     };
-    if left != 0 {
-        // SAFETY: the device's registration, which its drivers did not
-        // take back.
-        unsafe { unregister(core::ptr::without_provenance_mut(left)) };
+    drop((old_fx, old_work));
+    if let Some((left, wait)) = claimed {
+        // SAFETY: `left` was atomically claimed and unlinked under `POWER`.
+        unsafe {
+            finish_unregister(
+                core::ptr::with_exposed_provenance_mut(left),
+                wait,
+                &mut quiet,
+            )
+        };
     }
 }
 
@@ -659,26 +734,34 @@ pub unsafe extern "C" fn PoFxRegisterDevice(
             serving: 0,
             leaving: 0,
         });
-        let registered = {
+        let reg_status = {
             let mut power = POWER.lock();
             let block = dope(&mut power, base);
-            if (*block).fx != 0 {
-                misuse(FX_ALREADY_REGISTERED, base.addr(), 0, 0);
+            // Re-check `fx_prepared` under `POWER` in case `abandon_device`
+            // ran while `Fx` was being allocated (`PO-1`).
+            if block.is_null() || !(*block).fx_prepared {
+                STATUS_DEVICE_NOT_READY
+            } else {
+                if (*block).fx != 0 {
+                    misuse(FX_ALREADY_REGISTERED, base.addr(), 0, 0);
+                }
+                // Room on the worker's list for every registered device.
+                let devices = power.fx.len() + 1;
+                let room =
+                    power.fx.try_reserve(1).is_ok() && power.fx_work.try_reserve(devices).is_ok();
+                if room {
+                    power.fx.push(fx.addr());
+                    (*block).fx = fx.addr();
+                    STATUS_SUCCESS
+                } else {
+                    STATUS_INSUFFICIENT_RESOURCES
+                }
             }
-            // Room on the worker's list for every registered device.
-            let devices = power.fx.len() + 1;
-            let room =
-                power.fx.try_reserve(1).is_ok() && power.fx_work.try_reserve(devices).is_ok();
-            if room {
-                power.fx.push(fx.addr());
-                (*block).fx = fx.addr();
-            }
-            room
         };
-        if !registered {
+        if reg_status != STATUS_SUCCESS {
             fx.drop_in_place();
             let _ = pool::free(fx.cast());
-            return STATUS_INSUFFICIENT_RESOURCES;
+            return reg_status;
         }
         held.into_raw();
         handle.write(fx.cast());
@@ -699,41 +782,13 @@ unsafe fn unregister(handle: *mut c_void) {
     let mut quiet: KEVENT = unsafe { core::mem::zeroed() };
     // SAFETY: a local nothing waits on yet.
     unsafe { ke::wait::KeInitializeEvent(&raw mut quiet, 0, 0) };
-    let wait = with("PoFxUnregisterDevice", handle, |power, fx| {
-        power.fx.retain(|&live| live != handle.addr());
-        power.fx_work.retain(|&queued| queued != handle.addr());
-        if power.fx.is_empty() {
-            // Empty lists hold no memory.
-            power.fx = Vec::new();
-            power.fx_work = Vec::new();
-        }
-        // SAFETY: the device's bottom, kept by the registration; its
-        // block is the one the registration was recorded in.
-        unsafe {
-            let block = (*(*fx.base).DeviceObjectExtension)
-                .Dope
-                .cast::<super::Dope>();
-            if !block.is_null() {
-                (*block).fx = 0;
-            }
-        }
-        if fx.serving != 0 {
-            fx.leaving = (&raw mut quiet).addr();
-        }
-        fx.serving != 0
+    let (wait, old_fx, old_work) = with("PoFxUnregisterDevice", handle, |power, _fx| {
+        // SAFETY: `with` holds `POWER` and verified `handle` is live in `power.fx`.
+        unsafe { unlink_locked(power, handle.addr(), &mut quiet) }
     });
-    // SAFETY: the device is off every list: nothing reaches it now but
-    // the workers counted in `serving`, which this waits for.
-    unsafe {
-        if wait {
-            ke::wait::wait(Some((&raw mut quiet).cast()), None);
-        }
-        let fx = handle.cast::<Fx>();
-        let base = (*fx).base;
-        fx.drop_in_place();
-        let _ = pool::free(fx.cast());
-        object::dereference(base.cast());
-    }
+    drop((old_fx, old_work));
+    // SAFETY: `handle` was unlinked under `POWER` above.
+    unsafe { finish_unregister(handle, wait, &mut quiet) };
 }
 
 /// `PoFxEnableDStateReporting` (exported, undocumented): enable D-state

@@ -24,7 +24,7 @@ pub mod shadow;
 
 use crate::export::State;
 use crate::kd;
-use crate::ke::thread::PreviousModeGuard;
+use crate::ke::thread::with_kernel_previous_mode;
 use core::ffi::c_void;
 use nk_ntabi::alpc::{
     ALPC_CONTEXT_ATTR, ALPC_DATA_VIEW_ATTR, ALPC_MESSAGE_ATTRIBUTES, ALPC_PORT_ATTRIBUTES,
@@ -195,22 +195,22 @@ macro_rules! call_from_args {
 }
 
 /// Generate a `Zw*` thunk for a safe or unsafe `Nt*` implementation.
+/// Uses `with_kernel_previous_mode` (`ke::seh::with_undo`) so an SEH unwind
+/// across a `Zw*` call always restores `KTHREAD.PreviousMode` (SEC-2).
 macro_rules! define_zw_fn {
     (safe, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty),* $(,)?)) => {
-        #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` implementation, and restores `PreviousMode`.")]
+        #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` implementation behind an SEH undo guard, and restores `PreviousMode`.")]
         #[allow(clippy::too_many_arguments)]
         pub extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
-            let _mode = PreviousModeGuard::kernel();
-            $impl_path($($arg),*)
+            with_kernel_previous_mode(|| $impl_path($($arg),*))
         }
     };
     (unsafe, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty),* $(,)?)) => {
-        #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` implementation, and restores `PreviousMode`.\n\n# Safety\nPer the NT system-service contract for `", stringify!($zw), "`.")]
+        #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` implementation behind an SEH undo guard, and restores `PreviousMode`.\n\n# Safety\nPer the NT system-service contract for `", stringify!($zw), "`.")]
         #[allow(clippy::too_many_arguments)]
         pub unsafe extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
-            let _mode = PreviousModeGuard::kernel();
             // SAFETY: caller satisfies the NT service contract; `PreviousMode` is `KernelMode`.
-            unsafe { $impl_path($($arg),*) }
+            with_kernel_previous_mode(|| unsafe { $impl_path($($arg),*) })
         }
     };
 }
@@ -1164,17 +1164,17 @@ register_services! {
         alertable: u8,
         delay_interval: *const i64,
     );
-    unsafe Implemented, NtDisplayString => crate::ps::info::NtDisplayString, ZwDisplayString(
+    unsafe Implemented, NtDisplayString => crate::kd::NtDisplayString, ZwDisplayString(
         string: *const UNICODE_STRING,
     );
-    unsafe Implemented, NtDrawText => crate::ps::info::NtDrawText, ZwDrawText(
+    unsafe Implemented, NtDrawText => crate::kd::NtDrawText, ZwDrawText(
         text: *const UNICODE_STRING,
     );
-    unsafe Implemented, NtSetThreadExecutionState => crate::ps::info::NtSetThreadExecutionState, ZwSetThreadExecutionState(
+    unsafe Implemented, NtSetThreadExecutionState => crate::po::NtSetThreadExecutionState, ZwSetThreadExecutionState(
         new_flags: u32,
         previous_flags: *mut u32,
     );
-    safe Partial, NtShutdownSystem => crate::ps::info::NtShutdownSystem, ZwShutdownSystem(
+    safe Partial, NtShutdownSystem => crate::ex::misc::NtShutdownSystem, ZwShutdownSystem(
         action: u32,
     );
     unsafe Implemented, NtOpenProcess => crate::ps::NtOpenProcess, ZwOpenProcess(
@@ -1269,21 +1269,21 @@ register_services! {
         system_time: *const i64,
         previous_time: *mut i64,
     );
-    unsafe Implemented, NtQueryDefaultLocale => crate::ps::info::NtQueryDefaultLocale, ZwQueryDefaultLocale(
+    unsafe Implemented, NtQueryDefaultLocale => crate::ex::misc::NtQueryDefaultLocale, ZwQueryDefaultLocale(
         user_profile: u8,
         default_locale_id: *mut u32,
     );
-    unsafe Implemented, NtQueryDefaultUILanguage => crate::ps::info::NtQueryDefaultUILanguage, ZwQueryDefaultUILanguage(
+    unsafe Implemented, NtQueryDefaultUILanguage => crate::ex::misc::NtQueryDefaultUILanguage, ZwQueryDefaultUILanguage(
         language_id: *mut u16,
     );
-    safe Implemented, NtSetDefaultLocale => crate::ps::info::NtSetDefaultLocale, ZwSetDefaultLocale(
+    safe Implemented, NtSetDefaultLocale => crate::ex::misc::NtSetDefaultLocale, ZwSetDefaultLocale(
         user_profile: u8,
         default_locale_id: u32,
     );
-    safe Implemented, NtSetDefaultUILanguage => crate::ps::info::NtSetDefaultUILanguage, ZwSetDefaultUILanguage(
+    safe Implemented, NtSetDefaultUILanguage => crate::ex::misc::NtSetDefaultUILanguage, ZwSetDefaultUILanguage(
         language_id: u16,
     );
-    unsafe Implemented, NtAllocateReserveObject => crate::ps::info::NtAllocateReserveObject, ZwAllocateReserveObject(
+    unsafe Implemented, NtAllocateReserveObject => crate::ob::directory::NtAllocateReserveObject, ZwAllocateReserveObject(
         memory_reserve_handle: *mut *mut c_void,
         object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
         reserve_type: u32,
@@ -1299,28 +1299,28 @@ register_services! {
         connection_information: *mut c_void,
         connection_information_length: *mut u32,
     );
-    unsafe Implemented, NtQueryInstallUILanguage => crate::ps::info::NtQueryInstallUILanguage, ZwQueryInstallUILanguage(
+    unsafe Implemented, NtQueryInstallUILanguage => crate::ex::misc::NtQueryInstallUILanguage, ZwQueryInstallUILanguage(
         language_id: *mut u16,
     );
-    unsafe Partial, NtGetMUIRegistryInfo => crate::ps::info::NtGetMUIRegistryInfo, ZwGetMUIRegistryInfo(
+    unsafe Partial, NtGetMUIRegistryInfo => crate::ex::misc::NtGetMUIRegistryInfo, ZwGetMUIRegistryInfo(
         flags: u32,
         data_size: *mut u32,
         data: *mut c_void,
     );
-    safe Implemented, NtIsUILanguageComitted => crate::ps::info::NtIsUILanguageComitted, ZwIsUILanguageComitted();
-    unsafe Implemented, NtInitializeNlsFiles => crate::ps::info::NtInitializeNlsFiles, ZwInitializeNlsFiles(
+    safe Implemented, NtIsUILanguageComitted => crate::ex::misc::NtIsUILanguageComitted, ZwIsUILanguageComitted();
+    unsafe Implemented, NtInitializeNlsFiles => crate::ex::misc::NtInitializeNlsFiles, ZwInitializeNlsFiles(
         base_address: *mut *mut c_void,
         default_locale_id: *mut u32,
         default_casing_table_size: *mut i64,
     );
-    unsafe Implemented, NtGetNlsSectionPtr => crate::ps::info::NtGetNlsSectionPtr, ZwGetNlsSectionPtr(
+    unsafe Implemented, NtGetNlsSectionPtr => crate::ex::misc::NtGetNlsSectionPtr, ZwGetNlsSectionPtr(
         nls_type: u32,
         code_page: u32,
         context_data: *mut c_void,
         section_pointer: *mut *mut c_void,
         section_size: *mut u32,
     );
-    safe Implemented, NtFlushInstructionCache => crate::ps::info::NtFlushInstructionCache, ZwFlushInstructionCache(
+    safe Implemented, NtFlushInstructionCache => crate::mm::vm::NtFlushInstructionCache, ZwFlushInstructionCache(
         process_handle: *mut c_void,
         base_address: *const c_void,
         length: usize,
@@ -1333,7 +1333,7 @@ register_services! {
         out_len: u32,
         return_length: *mut u32,
     );
-    safe Partial, NtApphelpCacheControl => crate::ps::info::NtApphelpCacheControl, ZwApphelpCacheControl(
+    safe Partial, NtApphelpCacheControl => crate::ex::misc::NtApphelpCacheControl, ZwApphelpCacheControl(
         command: u32,
         data: *mut c_void,
     );
@@ -1343,7 +1343,7 @@ register_services! {
         field_size: u32,
         fields: *const c_void,
     );
-    safe Implemented, NtSerializeBoot => crate::ps::info::NtSerializeBoot, ZwSerializeBoot();
+    safe Implemented, NtSerializeBoot => crate::ex::misc::NtSerializeBoot, ZwSerializeBoot();
 
     // ALPC and legacy LPC (`kernel/alpc`)
     unsafe Implemented, NtAlpcCreatePort => crate::alpc::NtAlpcCreatePort, ZwAlpcCreatePort(
@@ -1609,7 +1609,7 @@ register_services! {
         maximum_size: *const i64,
         priority: u32,
     );
-    safe Implemented, NtSystemDebugControl => crate::ps::info::NtSystemDebugControl, ZwSystemDebugControl(
+    safe Implemented, NtSystemDebugControl => crate::kd::NtSystemDebugControl, ZwSystemDebugControl(
         command: u32,
         input_buffer: *const c_void,
         input_buffer_length: u32,
@@ -1617,10 +1617,10 @@ register_services! {
         output_buffer_length: u32,
         return_length: *mut u32,
     );
-    unsafe Implemented, NtAllocateLocallyUniqueId => crate::ps::info::NtAllocateLocallyUniqueId, ZwAllocateLocallyUniqueId(
+    unsafe Implemented, NtAllocateLocallyUniqueId => crate::ex::misc::NtAllocateLocallyUniqueId, ZwAllocateLocallyUniqueId(
         luid: *mut u64,
     );
-    unsafe Partial, NtRaiseHardError => crate::ps::info::NtRaiseHardError, ZwRaiseHardError(
+    unsafe Partial, NtRaiseHardError => crate::ex::misc::NtRaiseHardError, ZwRaiseHardError(
         error_status: NTSTATUS,
         number_of_parameters: u32,
         unicode_string_parameter_mask: u32,
@@ -1775,28 +1775,28 @@ register_services! {
         flags: u32,
         new_thread_handle: *mut *mut c_void,
     );
-    safe Implemented, NtQueryDebugFilterState => crate::ps::info::NtQueryDebugFilterState, ZwQueryDebugFilterState(
+    safe Implemented, NtQueryDebugFilterState => crate::kd::NtQueryDebugFilterState, ZwQueryDebugFilterState(
         component_id: u32,
         level: u32,
     );
-    safe Implemented, NtSetDebugFilterState => crate::ps::info::NtSetDebugFilterState, ZwSetDebugFilterState(
+    safe Implemented, NtSetDebugFilterState => crate::kd::NtSetDebugFilterState, ZwSetDebugFilterState(
         component_id: u32,
         level: u32,
         state: u8,
     );
-    unsafe Partial, NtManagePartition => crate::ps::info::NtManagePartition, ZwManagePartition(
+    unsafe Partial, NtManagePartition => crate::mm::vm::NtManagePartition, ZwManagePartition(
         target_handle: *mut c_void,
         source_handle: *mut c_void,
         partition_information_class: u32,
         partition_information: *mut c_void,
         partition_information_length: u32,
     );
-    unsafe Partial, NtPlugPlayControl => crate::ps::info::NtPlugPlayControl, ZwPlugPlayControl(
+    unsafe Partial, NtPlugPlayControl => crate::pnp::NtPlugPlayControl, ZwPlugPlayControl(
         pnp_control_class: u32,
         pnp_control_data: *mut c_void,
         pnp_control_data_length: u32,
     );
-    safe Implemented, NtVdmControl => crate::ps::info::NtVdmControl, ZwVdmControl(
+    safe Implemented, NtVdmControl => crate::ex::misc::NtVdmControl, ZwVdmControl(
         service: u32,
         service_data: *mut c_void,
     );

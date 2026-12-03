@@ -775,16 +775,27 @@ fn allocate_vm(
         write_watch: do_write_watch,
         default_committed: do_commit,
     };
+    let ww_bitmap = if do_write_watch {
+        match super::space::WriteWatchBitmap::try_new(start, end) {
+            Ok(bm) => Some(bm),
+            Err(st) => {
+                if do_commit {
+                    inner.uncharge_commit(pages);
+                }
+                return Err(st);
+            }
+        }
+    } else {
+        None
+    };
     if inner.vads.insert(vad).is_err() {
         if do_commit {
             inner.uncharge_commit(pages);
         }
         return Err(STATUS_CONFLICTING_ADDRESSES);
     }
-    if do_write_watch {
-        inner
-            .write_watch
-            .insert(start, alloc::collections::BTreeSet::new());
+    if let Some(bm) = ww_bitmap {
+        inner.write_watch.insert(start, bm);
     }
     Ok((start, size))
 }
@@ -1012,7 +1023,8 @@ fn decommit_private_range(
             *hi = 0;
         }
         for &pa in &batch[..*batch_len] {
-            free_frames(pa, 1);
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe { free_frames(pa, 1) };
         }
         *batch_len = 0;
     };
@@ -1151,16 +1163,38 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
                 return STATUS_UNABLE_TO_FREE_VM;
             }
             // Splitting a private VAD in the middle adds one net VAD entry;
-            // verify capacity before mutating PTEs or removing the parent VAD.
+            // verify capacity and pre-allocate any split write-watch bitmaps
+            // before mutating PTEs or removing the parent VAD.
             if start > vad.start && end < vad.end && inner.vads.len() >= MAX_VADS_PER_PROCESS {
                 return STATUS_COMMITMENT_LIMIT;
             }
+            let (prefix_ww, suffix_ww) = if let Some(old_bm) = inner.write_watch.get(&vad.start) {
+                let p = if start > vad.start {
+                    match old_bm.try_slice(vad.start, start) {
+                        Ok(bm) => Some(bm),
+                        Err(st) => return st,
+                    }
+                } else {
+                    None
+                };
+                let s = if end < vad.end {
+                    match old_bm.try_slice(end, vad.end) {
+                        Ok(bm) => Some(bm),
+                        Err(st) => return st,
+                    }
+                } else {
+                    None
+                };
+                (p, s)
+            } else {
+                (None, None)
+            };
             let decommitted = match decommit_private_range(space, vad, start, end, false) {
                 Ok(n) => n,
                 Err(st) => return st,
             };
             inner.clear_locks_in(start, end);
-            let old_ww = inner.write_watch.remove(&vad.start);
+            inner.write_watch.remove(&vad.start);
             inner.vads.remove(vad.start);
             // Re-insert any surviving prefix and/or suffix of the private VAD
             // (Windows' `ntdll` heap manager trims alignment slack via partial `MEM_RELEASE`).
@@ -1175,9 +1209,8 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
                     default_committed: vad.default_committed,
                 });
                 debug_assert!(inserted.is_ok(), "prefix VAD re-insert after split failed");
-                if let Some(ref set) = old_ww {
-                    let kept = set.range(vad.start..start).copied().collect();
-                    inner.write_watch.insert(vad.start, kept);
+                if let Some(bm) = prefix_ww {
+                    inner.write_watch.insert(vad.start, bm);
                 }
             }
             if end < vad.end {
@@ -1191,9 +1224,8 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
                     default_committed: vad.default_committed,
                 });
                 debug_assert!(inserted.is_ok(), "suffix VAD re-insert after split failed");
-                if let Some(ref set) = old_ww {
-                    let kept = set.range(end..vad.end).copied().collect();
-                    inner.write_watch.insert(end, kept);
+                if let Some(bm) = suffix_ww {
+                    inner.write_watch.insert(end, bm);
                 }
             }
             inner.uncharge_commit(decommitted);
@@ -1222,8 +1254,8 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
             Err(st) => return st,
         };
         inner.clear_locks_in(start, end);
-        if let Some(set) = inner.write_watch.get_mut(&vad.start) {
-            set.retain(|&p| !(start..end).contains(&p));
+        if let Some(bm) = inner.write_watch.get_mut(&vad.start) {
+            bm.clear_range(start, end);
         }
         if let Some(vad_mut) = inner.vads.find_containing_mut(start) {
             if whole_vad {
@@ -2146,24 +2178,14 @@ pub unsafe extern "C" fn NtGetWriteWatch(
                 ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
             );
         }
-        let mut out = alloc::vec::Vec::new();
-        if let Some(set) = inner.write_watch.get_mut(&vad.start) {
-            for &p in set.range(start..end) {
-                if out.len() >= capacity {
-                    break;
-                }
-                if out.try_reserve(1).is_err() {
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                }
-                out.push(p);
+        if let Some(bm) = inner.write_watch.get_mut(&vad.start) {
+            match bm.collect(start, end, capacity, reset) {
+                Ok(out) => out,
+                Err(st) => return st,
             }
-            if reset {
-                for &p in &out {
-                    set.remove(&p);
-                }
-            }
+        } else {
+            alloc::vec::Vec::new()
         }
-        out
     };
 
     for (i, &addr) in collected.iter().enumerate() {
@@ -2248,8 +2270,8 @@ pub extern "C" fn NtResetWriteWatch(
             ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
         );
     }
-    if let Some(set) = inner.write_watch.get_mut(&vad.start) {
-        set.retain(|&p| !(start..end).contains(&p));
+    if let Some(bm) = inner.write_watch.get_mut(&vad.start) {
+        bm.clear_range(start, end);
     }
     STATUS_SUCCESS
 }
@@ -2825,7 +2847,8 @@ fn resolve_in_space(
             let old_mm = user_hw_to_mm(false, executable, true);
             let new_mm = mm_break_cow(old_mm);
             let Some((hw_prot, _)) = mm_to_user_hw(new_mm) else {
-                free_frames(new_pa, 1);
+                // SAFETY: physical frames are unmapped and no longer referenced.
+                unsafe { free_frames(new_pa, 1) };
                 return UserFault::AccessViolation;
             };
             if executable {
@@ -2839,13 +2862,15 @@ fn resolve_in_space(
                     }
                 }
                 None => {
-                    free_frames(new_pa, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { free_frames(new_pa, 1) };
                     return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                 }
             }
             // Release old frame ownership per VAD kind.
             match vad.kind {
-                VadKind::Private => free_frames(old_pa, 1),
+                // SAFETY: physical frames are unmapped and no longer referenced.
+                VadKind::Private => unsafe { free_frames(old_pa, 1) },
                 VadKind::Mapped { .. } => super::view::cow_released_frame(vad, page, old_pa),
             }
             return UserFault::Resolved;
@@ -2903,7 +2928,8 @@ fn resolve_in_space(
                     .encode()
                 };
                 if space.write_pte(page, new_entry).is_err() {
-                    free_frames(pa, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { free_frames(pa, 1) };
                     return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                 }
                 arch::mapping_sync();
@@ -2927,7 +2953,8 @@ fn resolve_in_space(
                 mm_prot
             };
             let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) else {
-                free_frames(pa, 1);
+                // SAFETY: physical frames are unmapped and no longer referenced.
+                unsafe { free_frames(pa, 1) };
                 return UserFault::AccessViolation;
             };
             let new_pte = valid_user_pte_for_vad(
@@ -2937,7 +2964,8 @@ fn resolve_in_space(
                 vad.write_watch && access != Access::Write,
             );
             if space.write_pte(page, new_pte).is_err() {
-                free_frames(pa, 1);
+                // SAFETY: physical frames are unmapped and no longer referenced.
+                unsafe { free_frames(pa, 1) };
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
             }
             if access == Access::Write && vad.write_watch {
@@ -2979,7 +3007,8 @@ fn resolve_in_space(
             };
             let st = super::pagefile::read_page(pf_index, page_offset, pa);
             if nt_error(st) {
-                free_frames(pa, 1);
+                // SAFETY: physical frames are unmapped and no longer referenced.
+                unsafe { free_frames(pa, 1) };
                 return UserFault::InPageError(st);
             }
             let mut inner = space.lock();
@@ -2987,7 +3016,8 @@ fn resolve_in_space(
             // `_slot_pin` keeps `(pf_index, page_offset)` allocated in the
             // bitmap, no newly swapped page can reuse it and cause an ABA match.
             if space.read_pte(page) != raw {
-                free_frames(pa, 1);
+                // SAFETY: physical frames are unmapped and no longer referenced.
+                unsafe { free_frames(pa, 1) };
                 return UserFault::Resolved;
             }
             let eff_prot = if access == Access::Write && mm_is_cow(base_prot) {
@@ -3010,7 +3040,8 @@ fn resolve_in_space(
                 .encode()
             };
             if space.write_pte(page, new_entry).is_err() {
-                free_frames(pa, 1);
+                // SAFETY: physical frames are unmapped and no longer referenced.
+                unsafe { free_frames(pa, 1) };
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
             }
             if !is_guard && access == Access::Write && vad.write_watch {
@@ -3234,10 +3265,12 @@ pub extern "C" fn MmSecureVirtualMemory(
     }
     // SAFETY: current process is live.
     let Some(space) = (unsafe { process::address_space(proc) }) else {
-        let h = alloc::boxed::Box::new(SecureHandle {
+        let Ok(h) = crate::rt::try_box(SecureHandle {
             process: core::ptr::null_mut(),
             id: 0,
-        });
+        }) else {
+            return core::ptr::null_mut();
+        };
         return alloc::boxed::Box::into_raw(h).cast();
     };
     let id = {
@@ -3267,9 +3300,12 @@ pub extern "C" fn MmSecureVirtualMemory(
         };
         id
     };
+    let Ok(h) = crate::rt::try_box(SecureHandle { process: proc, id }) else {
+        space.lock().remove_secure(id);
+        return core::ptr::null_mut();
+    };
     // SAFETY: keep `proc` alive until `MmUnsecureVirtualMemory`.
     unsafe { crate::ob::object::reference(proc) };
-    let h = alloc::boxed::Box::new(SecureHandle { process: proc, id });
     alloc::boxed::Box::into_raw(h).cast()
 }
 
@@ -3522,4 +3558,134 @@ pub(crate) unsafe fn atomic_or_u32(
     let prev = unsafe { (&*phys_to_virt(pa).cast::<AtomicU32>()).fetch_or(mask, Ordering::AcqRel) };
     super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
     Ok(prev)
+}
+
+/// `NtFlushInstructionCache`: synchronize instruction and data caches for
+/// `[base_address, base_address + length)` in `process_handle` (`ARCH-C4`).
+pub extern "C" fn NtFlushInstructionCache(
+    process_handle: *mut c_void,
+    base_address: *const c_void,
+    length: usize,
+) -> NTSTATUS {
+    use nk_mm::pt::Arch;
+    const PROCESS_VM_WRITE: u32 = 0x0020;
+    let mode = capture::mode();
+    let target = match TargetProcess::resolve(process_handle, PROCESS_VM_WRITE, mode) {
+        Ok(t) => t,
+        Err(st) => return st,
+    };
+    if base_address.is_null() || length == 0 {
+        crate::arch::flush_icache_all();
+        return STATUS_SUCCESS;
+    }
+    let start = base_address.addr() as u64;
+    let Some(end) = start.checked_add(length as u64) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if !crate::mm::user::in_range(start as usize, length) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if let Ok(space) = target.space() {
+        let arch_pt = crate::arch::pt_arch();
+        let page_size = PAGE_SIZE as u64;
+        let _guard = space.read();
+        let mut va = start & !(page_size - 1);
+        while va < end {
+            let pte = space.read_pte(va);
+            if arch_pt.present(pte) {
+                let pa = arch_pt.addr(pte);
+                let lo = va.max(start) - va;
+                let hi = (va + page_size).min(end) - va;
+                let kva = phys_to_virt(pa + lo);
+                crate::arch::sync_icache(kva, (hi - lo) as usize);
+            }
+            va = va.saturating_add(page_size);
+        }
+    } else {
+        crate::arch::flush_icache_all();
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtManagePartition`: memory partition query/management service (`ARCH-C4`, `SEC-10`).
+///
+/// Validates non-null partition handles against `PARTITION_TYPE` and enforces
+/// the Windows `MEMORY_PARTITION_INFORMATION_CLASS` range (`0..=13`).
+///
+/// # Safety
+/// `partition_information` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtManagePartition(
+    target_handle: *mut c_void,
+    source_handle: *mut c_void,
+    partition_information_class: u32,
+    partition_information: *mut c_void,
+    partition_information_length: u32,
+) -> NTSTATUS {
+    const MAX_PARTITION_INFO_CLASS: u32 = 13;
+    const MEMORY_PARTITION_QUERY_ACCESS: u32 = 0x0001;
+    const MEMORY_PARTITION_MODIFY_ACCESS: u32 = 0x0002;
+    // Windows memory-partition pseudo-handles: `-1` (current partition) and
+    // `-2` (system partition).
+    let is_partition_pseudo = |h: *mut c_void| {
+        let raw = h.addr();
+        raw == usize::MAX || raw == usize::MAX - 1
+    };
+    let mode = capture::mode();
+    let hmode = capture::handle_mode(mode);
+    if partition_information_class > MAX_PARTITION_INFO_CLASS {
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    let is_query = matches!(partition_information_class, 0 | 5 | 7);
+    let required_access = if is_query {
+        MEMORY_PARTITION_QUERY_ACCESS
+    } else {
+        MEMORY_PARTITION_MODIFY_ACCESS
+    };
+    if !target_handle.is_null() && !is_partition_pseudo(target_handle) {
+        let access = if capture::is_user(mode) {
+            required_access
+        } else {
+            0
+        };
+        if let Err(st) = crate::ob::handle::reference_for(
+            target_handle as u64,
+            Some(&raw const crate::ob::object::PARTITION_TYPE),
+            access,
+            hmode,
+        ) {
+            return st;
+        }
+    }
+    if !source_handle.is_null() && !is_partition_pseudo(source_handle) {
+        let access = if capture::is_user(mode) {
+            MEMORY_PARTITION_QUERY_ACCESS
+        } else {
+            0
+        };
+        if let Err(st) = crate::ob::handle::reference_for(
+            source_handle as u64,
+            Some(&raw const crate::ob::object::PARTITION_TYPE),
+            access,
+            hmode,
+        ) {
+            return st;
+        }
+    }
+    if partition_information_length > 0 && partition_information.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if partition_information_class == 0
+        && !partition_information.is_null()
+        && partition_information_length > 0
+    {
+        let n = (partition_information_length as usize).min(256);
+        let zeros = [0u8; 256];
+        // SAFETY: per the contract.
+        if let Err(st) = unsafe {
+            capture::copy_to_caller(partition_information.cast::<u8>(), &zeros[..n], mode)
+        } {
+            return st;
+        }
+    }
+    STATUS_SUCCESS
 }

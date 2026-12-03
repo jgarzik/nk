@@ -19,3 +19,4 @@ se.anonymous ok
 se.audit ok
 se.access-from-state.empty-sid ok
 se.filter-token ok
+se.hardening.audit ok

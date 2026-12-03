@@ -123,6 +123,11 @@ pub struct Enlistment {
     pub enlistment_key: AtomicUsize,
     pub key_refs: AtomicU32,
     pub persisted: AtomicBool,
+    /// Stored outcome & virtual clock for WAL-recovered enlistments (`tx == null`),
+    /// so `TmRequestOutcomeEnlistment` / `NtRecoverEnlistment` never dereference
+    /// a null transaction pointer (`TM-1`).
+    pub recovered_outcome: Outcome,
+    pub recovered_vclock: i64,
     pub recovery_info: SpinLock<Vec<u8>>,
 }
 
@@ -530,6 +535,28 @@ pub unsafe extern "C" fn en_deleted(body: *mut c_void) {
             reg.ens.remove(&key);
             if reg.ens.is_empty() {
                 reg.ens.clear();
+            }
+        }
+    }
+    // If this enlistment was still counted in `tm.persisted_pins` (e.g. closed
+    // without a successful `Record::Forget`), release the pin now so the WAL
+    // cannot be pinned against compaction forever (`TM-2`).
+    // SAFETY: `en`, `tx`, and `rm` are live until dereferenced below.
+    unsafe {
+        if (*en).persisted.swap(false, Ordering::AcqRel) {
+            let tm = if !tx.is_null() {
+                (*tx).tm
+            } else if !rm.is_null() {
+                (*rm).tm
+            } else {
+                core::ptr::null_mut()
+            };
+            if !tm.is_null() {
+                let _ = (*tm)
+                    .persisted_pins
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                        Some(c.saturating_sub(1))
+                    });
             }
         }
     }
@@ -1009,18 +1036,25 @@ unsafe fn dispatch_actions_inner(
             }
         };
         if let Err(st) = persist_res {
+            let notify_rollback = wave_mask & TRANSACTION_NOTIFY_COMMIT != 0;
             if wave_mask & (TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_PREPARE) != 0 {
-                // SAFETY: `tx` is live; abort before any RM receives Commit so
-                // synchronous waiters see `Outcome::Aborted` instead of stalling.
-                unsafe {
-                    (*tx).state.lock().machine.fail_durability();
-                    ke::wait::KeSetEvent(&raw mut (*tx).done_event, 0, 0);
+                // SAFETY: `tx` is live; transition prepared RMs subscribed to
+                // rollback into `RollingBack` so their subsequent
+                // `TmRollbackComplete` calls succeed (`TM-2`), and signal
+                // `done_event` if no rollback acks are needed.
+                let finished = unsafe {
+                    let mut st_tx = (*tx).state.lock();
+                    st_tx.machine.fail_durability(notify_rollback);
+                    st_tx.machine.is_finished()
+                };
+                if finished {
+                    // SAFETY: `done_event` lives in `tx`.
+                    unsafe { ke::wait::KeSetEvent(&raw mut (*tx).done_event, 0, 0) };
                 }
             }
             // If WAL `Commit` failed after RMs were already prepared, deliver
             // `TRANSACTION_NOTIFY_ROLLBACK` to every prepared RM subscribed to
             // rollback so they release locks and roll back local state.
-            let notify_rollback = wave_mask & TRANSACTION_NOTIFY_COMMIT != 0;
             for (en, _) in targets {
                 if notify_rollback {
                     // SAFETY: we hold a temporary OB reference to `en`.
@@ -1048,14 +1082,31 @@ unsafe fn dispatch_actions_inner(
     }
     // Signal `done_event` if the transaction already reached a terminal state.
     // SAFETY: `tx` is live per caller contract.
-    let finished = unsafe { (*tx).state.lock().machine.is_finished() };
+    let (finished, already_aborted) = unsafe {
+        let st_tx = (*tx).state.lock();
+        (
+            st_tx.machine.is_finished(),
+            st_tx.machine.outcome() == Outcome::Aborted
+                || matches!(
+                    st_tx.machine.phase(),
+                    nk_tm::state::Phase::RollingBack | nk_tm::state::Phase::RolledBack
+                ),
+        )
+    };
     if finished {
         // SAFETY: `done_event` lives in `tx`.
         unsafe { ke::wait::KeSetEvent(&raw mut (*tx).done_event, 0, 0) };
     }
     for (en, mask) in targets {
-        // SAFETY: we hold a temporary OB reference to `en`.
-        unsafe { deliver_enlistment_notification(en, mask, vclock) };
+        // Skip delivering stale PrePrepare/Prepare notifications if a
+        // concurrent rollback already transitioned `tx` to RollingBack/Aborted (`TM-4`).
+        let stale_prepare = already_aborted
+            && (mask & (nk_tm::state::TRANSACTION_NOTIFY_PREPREPARE | TRANSACTION_NOTIFY_PREPARE))
+                != 0;
+        if !stale_prepare {
+            // SAFETY: we hold a temporary OB reference to `en`.
+            unsafe { deliver_enlistment_notification(en, mask, vclock) };
+        }
         // SAFETY: drop temporary OB reference taken above.
         unsafe { object::dereference(en.cast()) };
     }
@@ -1168,7 +1219,7 @@ unsafe fn advance_enlistment(
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn TmCreateEnlistment(
     enlistment_handle: *mut *mut c_void,
-    _access_mode: i8,
+    access_mode: i8,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
     resource_manager: *mut c_void,
@@ -1212,6 +1263,8 @@ pub unsafe extern "C" fn TmCreateEnlistment(
             enlistment_key: AtomicUsize::new(enlistment_key.expose_provenance()),
             key_refs: AtomicU32::new(1),
             persisted: AtomicBool::new(false),
+            recovered_outcome: Outcome::Undetermined,
+            recovered_vclock: 0,
             recovery_info: SpinLock::new(Rank::TmEnlistment, Vec::new()),
         });
     }
@@ -1287,29 +1340,30 @@ pub unsafe extern "C" fn TmCreateEnlistment(
         }
         return tx_err_status(e);
     }
-    TM_REGISTRY.lock().ens.insert(guid_key(&guid), body.addr());
     let attrs = if object_attributes.is_null() {
-        0x200u32 // OBJ_KERNEL_HANDLE default for kernel callers
+        nk_ntabi::ob::OBJ_KERNEL_HANDLE // default for kernel callers without OA
     } else {
         // SAFETY: kernel-mode OA pointer.
         unsafe { (*object_attributes).Attributes }
     };
-    // Assign security descriptor to the new enlistment before publishing it (SEC-5).
+    // Assign security descriptor BEFORE publishing into `TM_REGISTRY.ens` (`TM-3`),
+    // honoring `access_mode` when capturing caller-supplied `SecurityDescriptor`.
     let explicit_sd = if object_attributes.is_null() {
         core::ptr::null()
     } else {
-        // SAFETY: `TmCreateEnlistment` receives a kernel `OBJECT_ATTRIBUTES`.
+        // SAFETY: `TmCreateEnlistment` receives a kernel `OBJECT_ATTRIBUTES` wrapper
+        // whose `SecurityDescriptor` pointer obeys `access_mode`.
         unsafe { (&raw const (*object_attributes).SecurityDescriptor).read_unaligned() }
             .cast_const()
     };
-    // SAFETY: `body` is a fresh `EN_TYPE` object; `explicit_sd` is kernel-mode.
+    // SAFETY: `body` is a fresh `EN_TYPE` object; `explicit_sd` obeys `access_mode`.
     match unsafe {
         crate::se::assign_created_sd_with_parent(
             None,
             explicit_sd,
             false,
             object::EN_TYPE.generic_mapping(),
-            nk_ntabi::io::KERNEL_MODE,
+            access_mode,
         )
     } {
         Ok(Some(sd_bytes)) => {
@@ -1331,9 +1385,10 @@ pub unsafe extern "C" fn TmCreateEnlistment(
             return st;
         }
     }
-    let kernel_handle = (attrs & 0x200) != 0;
+    TM_REGISTRY.lock().ens.insert(guid_key(&guid), body.addr());
+    let kernel_handle = handle::is_kernel_handle_open(access_mode, attrs);
     let h_attrs = nk_ob::handles::Attributes {
-        inherit: (attrs & 0x2) != 0,
+        inherit: (attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
         protect_from_close: false,
     };
     let access = object::EN_TYPE.resolve_access(desired_access);
@@ -1571,8 +1626,11 @@ pub unsafe extern "C" fn TmRecoverResourceManager(resource_manager: *mut c_void)
                 enlistment_key: AtomicUsize::new(0),
                 key_refs: AtomicU32::new(1),
                 persisted: AtomicBool::new(true),
+                recovered_outcome: entry.outcome,
+                recovered_vclock: entry.virtual_clock,
                 recovery_info: SpinLock::new(Rank::TmEnlistment, entry.recovery_info.clone()),
             });
+            let _ = crate::se::assign_default_sd(body, false);
             TM_REGISTRY.lock().ens.insert(entry.en_guid, body.addr());
             (*rm).state.lock().recovery_enlistments.push(body.addr());
         }
@@ -1746,6 +1804,16 @@ pub unsafe extern "C" fn TmRequestOutcomeEnlistment(
     // SAFETY: per caller contract.
     unsafe {
         let tx = (*en).tx;
+        if tx.is_null() {
+            // WAL-recovered enlistment with no live `Transaction`: deliver the
+            // persisted outcome directly (`TM-1`).
+            let mask = match (*en).recovered_outcome {
+                Outcome::Committed => TRANSACTION_NOTIFY_COMMIT,
+                Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,
+            };
+            deliver_enlistment_notification(en, mask, (*en).recovered_vclock);
+            return STATUS_SUCCESS;
+        }
         let outcome = (*tx).state.lock().machine.outcome();
         let mask = match outcome {
             Outcome::Committed => TRANSACTION_NOTIFY_COMMIT,

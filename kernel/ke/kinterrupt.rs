@@ -408,7 +408,8 @@ pub unsafe fn connect(connection: &Connection) -> Result<*mut KINTERRUPT, NTSTAT
 /// # Safety
 /// `interrupt` came from [`connect`] and is not in a chain.
 unsafe fn free(interrupt: *mut KINTERRUPT) {
-    if pool::free(interrupt.cast()).is_err() {
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    if unsafe { pool::free(interrupt.cast()) }.is_err() {
         crate::kd::bugcheck(format_args!(
             "{interrupt:p} is not an interrupt object to free"
         ));

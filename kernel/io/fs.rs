@@ -18,13 +18,24 @@
 
 use super::{device, irp};
 use crate::ke::{self, Rank, SpinLock};
-use crate::ob::object;
+use crate::ob::object::{self, ObRef};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicU32, Ordering};
 use nk_io::mount::{self as rules, Next, Offer, Queue};
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 use nk_ntabi::thread::{DEVICE_TO_VERIFY, MISC_FLAG_SYSTEM_THREAD, MISC_FLAGS, TOP_LEVEL_IRP};
+
+/// Registered file-system registration-change callback entry with active-call
+/// rundown so `IoUnregisterFsRegistrationChange` waits for in-flight
+/// `notify_fs_change` invocations before dropping the driver reference (`IO-5`).
+struct FsNotification {
+    driver: usize,
+    callback: usize,
+    active: AtomicU32,
+}
 
 /// The registered file systems' control devices, each queue in the
 /// order its file systems are asked; how many registrations there have
@@ -34,9 +45,8 @@ struct Database {
     queues: [Vec<usize>; 4],
     changes: u32,
     shut_down: bool,
-    /// `(driver_addr, callback_addr)` registered via
-    /// `IoRegisterFsRegistrationChangeMountAware`.
-    notifications: Vec<(usize, usize)>,
+    /// Entries registered via `IoRegisterFsRegistrationChangeMountAware`.
+    notifications: Vec<Arc<FsNotification>>,
 }
 
 /// Windows keeps this under `IopDatabaseResource`. NK holds its lock
@@ -94,23 +104,32 @@ pub unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT) {
     trace(format_args!("registered {device:p}"));
 }
 
-/// Notify all registered FS-change callbacks outside [`DATABASE`].
+/// Notify all registered FS-change callbacks outside [`DATABASE`], pinning
+/// each entry's active rundown count under [`DATABASE`] so concurrent
+/// unregistration waits until every in-flight callback returns (`IO-5`).
 ///
 /// # Safety
 /// `device` is a live control device object.
 unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
-    let callbacks: Vec<usize> = DATABASE
-        .lock()
-        .notifications
-        .iter()
-        .map(|&(_, cb)| cb)
-        .collect();
-    for cb in callbacks {
-        // SAFETY: registered `PDRIVER_FS_NOTIFICATION` callback.
+    let entries: Vec<Arc<FsNotification>> = {
+        let database = DATABASE.lock();
+        let mut out = Vec::new();
+        if out.try_reserve_exact(database.notifications.len()).is_err() {
+            return;
+        }
+        for entry in &database.notifications {
+            entry.active.fetch_add(1, Ordering::AcqRel);
+            out.push(Arc::clone(entry));
+        }
+        out
+    };
+    for entry in entries {
+        // SAFETY: registered `PDRIVER_FS_NOTIFICATION` callback kept alive by `entry.active`.
         let func: unsafe extern "C" fn(*mut DEVICE_OBJECT, u8) =
-            unsafe { core::mem::transmute(cb) };
+            unsafe { core::mem::transmute(entry.callback) };
         // SAFETY: per the contract.
         unsafe { func(device, active) };
+        entry.active.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -132,14 +151,22 @@ pub unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
     if driver.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    let entry = Arc::new(FsNotification {
+        driver: driver.addr(),
+        callback: routine as usize,
+        active: AtomicU32::new(0),
+    });
     let existing: Vec<*mut DEVICE_OBJECT> = {
         let mut database = DATABASE.lock();
         if database.notifications.try_reserve(1).is_err() {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        database
-            .notifications
-            .push((driver.addr(), routine as usize));
+        // Hold a reference on `driver` while the registration is active so
+        // concurrent `IoEnumerateRegisteredFiltersList` and `notify_fs_change`
+        // always observe a live `DRIVER_OBJECT` under `DATABASE` (`IO-5`).
+        // SAFETY: `driver` is a live `DRIVER_OBJECT` per caller contract.
+        unsafe { object::reference(driver.cast()) };
+        database.notifications.push(entry);
         let mut devs = Vec::new();
         for q in &database.queues {
             for &addr in q {
@@ -162,7 +189,9 @@ pub unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
 }
 
 /// [`IoUnregisterFsRegistrationChange`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iounregisterfsregistrationchange):
-/// remove a previously registered file-system registration-change callback.
+/// remove a previously registered file-system registration-change callback,
+/// waiting for any in-flight `notify_fs_change` callback to finish before
+/// releasing the registration's driver reference (`IO-5`).
 ///
 /// # Safety
 /// `driver` is a live `DRIVER_OBJECT`; `routine` was passed to
@@ -177,16 +206,32 @@ pub unsafe extern "C" fn IoUnregisterFsRegistrationChange(
     if driver.is_null() {
         return;
     }
-    let mut database = DATABASE.lock();
-    if let Some(pos) = database
-        .notifications
-        .iter()
-        .position(|&(drv, cb)| drv == driver.addr() && cb == routine as usize)
-    {
-        database.notifications.remove(pos);
-        if database.notifications.is_empty() {
-            database.notifications.shrink_to_fit();
+    let removed = {
+        let mut database = DATABASE.lock();
+        if let Some(pos) = database
+            .notifications
+            .iter()
+            .position(|e| e.driver == driver.addr() && e.callback == routine as usize)
+        {
+            let entry = database.notifications.remove(pos);
+            if database.notifications.is_empty() {
+                database.notifications.shrink_to_fit();
+            }
+            Some(entry)
+        } else {
+            None
         }
+    };
+    if let Some(entry) = removed {
+        while entry.active.load(Ordering::Acquire) != 0 {
+            if ke::irql::current() < nk_ntabi::pcr::DISPATCH_LEVEL {
+                ke::thread::yield_now();
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+        // SAFETY: matches `object::reference` taken in `IoRegisterFsRegistrationChangeMountAware`.
+        unsafe { object::dereference(driver.cast()) };
     }
 }
 
@@ -204,13 +249,20 @@ pub unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
     if actual_count.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let drivers: Vec<*mut DRIVER_OBJECT> = {
+    // Acquire OB references while `DATABASE` is held so concurrent
+    // unregistration cannot drop a driver between snapshot and reference (`IO-5`).
+    let drivers: Vec<ObRef> = {
         let database = DATABASE.lock();
-        database
-            .notifications
-            .iter()
-            .map(|&(drv, _)| core::ptr::with_exposed_provenance_mut::<DRIVER_OBJECT>(drv))
-            .collect()
+        let mut out = Vec::new();
+        if out.try_reserve_exact(database.notifications.len()).is_err() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        for entry in &database.notifications {
+            let drv = core::ptr::with_exposed_provenance_mut::<u8>(entry.driver);
+            // SAFETY: registration holds an OB reference on `drv` under `DATABASE`.
+            out.push(unsafe { ObRef::new(drv) });
+        }
+        out
     };
     // SAFETY: per the contract.
     unsafe { actual_count.write_unaligned(drivers.len() as u32) };
@@ -223,10 +275,11 @@ pub unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
         };
     }
     for (i, drv) in drivers.into_iter().enumerate() {
-        // SAFETY: per the contract; take a caller reference on each driver.
+        // SAFETY: per the contract; transfer the caller reference acquired under `DATABASE`.
         unsafe {
-            object::reference(drv.cast());
-            driver_list.add(i).write_unaligned(drv);
+            driver_list
+                .add(i)
+                .write_unaligned(drv.into_raw().cast::<DRIVER_OBJECT>());
         }
     }
     STATUS_SUCCESS
@@ -334,8 +387,10 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
             return STATUS_NO_SUCH_DEVICE;
         }
         (*real).Flags &= !DO_VERIFY_VOLUME;
-        let target = device::top(real);
-        object::reference(target.cast());
+        let target = device::IoGetAttachedDeviceReference(real);
+        if target.is_null() {
+            return STATUS_NO_SUCH_DEVICE;
+        }
         let queue = index(rules::mount_queue((*real).DeviceType));
         let raw_block = flags & VPB_RAW_MOUNT != 0;
         let mut status = STATUS_UNSUCCESSFUL;
@@ -457,19 +512,18 @@ unsafe fn ask(
         if top.is_null() {
             return (STATUS_NO_SUCH_DEVICE, 0);
         }
-        let mut depth = 1u8;
-        let mut walk = cdo;
-        while !(*walk).AttachedDevice.is_null() {
-            walk = (*walk).AttachedDevice;
-            depth += 1;
-        }
         let mut event = core::mem::zeroed::<KEVENT>();
         ke::wait::KeInitializeEvent(&raw mut event, 0, 0);
         let mut iosb = IO_STATUS_BLOCK {
             Status: 0,
             Information: 0,
         };
-        let request = irp::alloc((*target).StackSize.saturating_add(depth as i8));
+        let stack_size = (*target)
+            .StackSize
+            .checked_add((*top).StackSize)
+            .filter(|&n| n < i8::MAX)
+            .unwrap_or(i8::MAX - 1);
+        let request = irp::alloc(stack_size);
         if request.is_null() {
             object::dereference(top.cast());
             return (STATUS_INSUFFICIENT_RESOURCES, 0);

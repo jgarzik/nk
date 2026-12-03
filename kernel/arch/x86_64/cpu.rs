@@ -402,8 +402,13 @@ pub fn set_kernel_stack(base: u64, top: u64) {
 /// mirror it into `KPCR.Used_Self` (`gs:[0x30]`), which `win32k*.sys` reads
 /// via inlined `NtCurrentTeb()`.
 pub fn set_user_gs_base(base: u64) {
+    // Disable interrupts so the thread cannot migrate between writing
+    // `IA32_KERNEL_GS_BASE` and updating this processor's `KPCR.Used_Self`
+    // (ARCH-3).
+    let saved = super::interrupts_off();
     // SAFETY: writing `IA32_KERNEL_GS_BASE` only affects the swapped-out GS
-    // base visible after `swapgs`; `KPCR.Used_Self` is an aligned per-CPU u64.
+    // base visible after `swapgs`; with interrupts off, `pcr()` stays on this
+    // CPU for the `KPCR.Used_Self` store.
     unsafe {
         core::arch::asm!(
             "wrmsr",
@@ -416,6 +421,7 @@ pub fn set_user_gs_base(base: u64) {
             pcr().add(off).cast::<u64>().write(base);
         }
     }
+    super::interrupts_restore(saved);
 }
 
 /// Read the current user-mode GS base (`IA32_KERNEL_GS_BASE`).

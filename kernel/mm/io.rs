@@ -12,19 +12,22 @@
 
 use super::{PAGE_SIZE, map};
 use crate::ke::{Rank, SpinLock};
+use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_mm::protect::{self, Protection};
 use nk_mm::pt::{Cache, Prot};
 
 const MAX_IO_RANGES: usize = 256;
 
-/// Fixed-capacity inline table of active physical I/O space mappings
-/// `(va_start, pa_start, pa_end)` (where `va_start == 0` denotes permanent
-/// `map_device_for_good` mappings). Inline storage avoids any pool traffic
-/// during driver MMIO map/unmap cycles.
+/// Table of active physical I/O space mappings `(va_start, pa_start, pa_end)`
+/// (where `va_start == 0` denotes permanent `map_device_for_good` mappings).
+/// Keeps up to `MAX_IO_RANGES` entries inline to avoid pool traffic in the
+/// common case, spilling into `overflow` when more than 256 mappings are live
+/// simultaneously (`ABI-5`).
 struct IoRangeTable {
     entries: [(u64, u64, u64); MAX_IO_RANGES],
     len: usize,
+    overflow: Vec<(u64, u64, u64)>,
 }
 
 impl IoRangeTable {
@@ -32,30 +35,48 @@ impl IoRangeTable {
         Self {
             entries: [(0, 0, 0); MAX_IO_RANGES],
             len: 0,
+            overflow: Vec::new(),
         }
     }
 
-    fn insert(&mut self, va: u64, pa_start: u64, pa_end: u64) {
+    fn insert(&mut self, va: u64, pa_start: u64, pa_end: u64) -> bool {
         if self.len < MAX_IO_RANGES {
             self.entries[self.len] = (va, pa_start, pa_end);
             self.len += 1;
+            return true;
         }
+        if self.overflow.try_reserve(1).is_err() {
+            return false;
+        }
+        self.overflow.push((va, pa_start, pa_end));
+        true
     }
 
-    fn remove_va(&mut self, va: u64) {
+    /// Remove `va`, returning an emptied overflow buffer (if any) to drop
+    /// outside `IO_RANGES`.
+    fn remove_va(&mut self, va: u64) -> Option<Vec<(u64, u64, u64)>> {
         if let Some(pos) = self.entries[..self.len]
             .iter()
             .position(|&(v, _, _)| v == va)
         {
-            self.len -= 1;
-            self.entries[pos] = self.entries[self.len];
-            self.entries[self.len] = (0, 0, 0);
+            if let Some(moved) = self.overflow.pop() {
+                self.entries[pos] = moved;
+            } else {
+                self.len -= 1;
+                self.entries[pos] = self.entries[self.len];
+                self.entries[self.len] = (0, 0, 0);
+            }
+        } else if let Some(pos) = self.overflow.iter().position(|&(v, _, _)| v == va) {
+            self.overflow.swap_remove(pos);
         }
+        (self.overflow.is_empty() && self.overflow.capacity() > 0)
+            .then(|| core::mem::take(&mut self.overflow))
     }
 
     fn contains_range(&self, start: u64, end: u64) -> bool {
         self.entries[..self.len]
             .iter()
+            .chain(self.overflow.iter())
             .any(|&(_, lo, hi)| start < hi && lo < end)
     }
 }
@@ -65,7 +86,7 @@ static IO_RANGES: SpinLock<IoRangeTable> = SpinLock::new(Rank::IoRanges, IoRange
 /// Record a permanent device MMIO mapping (`map_device_for_good`) so
 /// `MmIsIoSpaceActive` recognizes it.
 pub(super) fn record_permanent_io(pa_start: u64, pa_end: u64) {
-    IO_RANGES.lock().insert(0, pa_start, pa_end);
+    let _ = IO_RANGES.lock().insert(0, pa_start, pa_end);
 }
 
 /// True if physical range `[start, end)` overlaps an active system I/O space
@@ -117,9 +138,17 @@ pub fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Option<*mu
         }
         return None;
     }
-    IO_RANGES
+    if !IO_RANGES
         .lock()
-        .insert(va, first, first.saturating_add((pages * PAGE_SIZE) as u64));
+        .insert(va, first, first.saturating_add((pages * PAGE_SIZE) as u64))
+    {
+        // SAFETY: the range was just mapped and has not been exposed.
+        unsafe {
+            map::unmap(va, pages);
+            map::free_va(va, pages);
+        }
+        return None;
+    }
     Some((va + (pa - first)) as *mut u8)
 }
 
@@ -135,7 +164,8 @@ pub unsafe fn unmap_physical(va: *mut u8, bytes: usize) {
         return;
     };
     map::check_held(first, pages);
-    IO_RANGES.lock().remove_va(first);
+    let freed_overflow = IO_RANGES.lock().remove_va(first);
+    drop(freed_overflow);
     // SAFETY: the pages are a mapping's, which the caller gives up.
     unsafe {
         map::unmap(first, pages);

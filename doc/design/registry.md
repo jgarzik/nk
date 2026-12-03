@@ -23,7 +23,7 @@ flowchart LR
     S3 --> S4["4. Set SecondarySequence = PrimarySequence<br/>in primary base block & flush"]
 ```
 
-On mount (`log::replay`), if `PrimarySequence != SecondarySequence` (indicating a crash between steps 2 and 4), NK validates Marvin32 checksums in `.LOG1`/`.LOG2` and replays the highest valid `HvLE` transaction sequence — including updating the primary header's `RootCellOffset` (`base[0x24..0x28]`) — before exposing the hive. Whenever Step 1 commits a log file, `flush_mount_locked` alternates `.LOG1`/`.LOG2` even if Step 3 fails so a subsequent retry never overwrites the sole recovery log.
+On mount (`log::replay_with_slot`, serialized under `FLUSH_LOCK`), if `PrimarySequence != SecondarySequence` (indicating a crash between steps 2 and 4), NK validates Marvin32 checksums in `.LOG1`/`.LOG2` and replays the highest valid `HvLE` transaction sequence — including updating the primary header's `RootCellOffset` (`base[0x24..0x28]`) — keeping the mount dirty and targeting the inactive `.LOG` slot on the next flush so recovery logs are never prematurely overwritten. Whenever Step 1 commits a log file, `flush_mount_locked` alternates `.LOG1`/`.LOG2` and advances `sequence` on post-Step-2 failures so a subsequent retry never overwrites the sole recovery log.
 
 ---
 

@@ -1042,7 +1042,8 @@ mod x64 {
                     device::IoCreateDevice(rdrv, 0, &raw const rus, 0x22, 0, 0, &raw mut rdev)
                 };
                 if st_rdev != STATUS_SUCCESS || rdev.is_null() {
-                    let _ = mm::pool::free(rdrv.cast());
+                    // SAFETY: pool block is uniquely owned and no longer referenced.
+                    let _ = unsafe { mm::pool::free(rdrv.cast()) };
                     return Err("IoCreateDevice(\\Device\\NkReparseSrc) failed");
                 }
                 // SAFETY: clear initializing flag on freshly created device.
@@ -1059,7 +1060,8 @@ mod x64 {
                 };
                 // SAFETY: no handles remain on `rdev`.
                 unsafe { device::IoDeleteDevice(rdev) };
-                let _ = mm::pool::free(rdrv.cast());
+                // SAFETY: pool block is uniquely owned and no longer referenced.
+                let _ = unsafe { mm::pool::free(rdrv.cast()) };
                 if !reparse_ok {
                     return Err(
                         "STATUS_REPARSE redirection failed or sent cleanup/close to reparsing device",
@@ -1222,15 +1224,14 @@ mod x64 {
                 fn child_exec_state(_: usize) {
                     let mut p = 0u32;
                     // SAFETY: kernel-mode local pointer.
-                    let _ = unsafe {
-                        crate::ps::info::NtSetThreadExecutionState(0x8000_0001, &raw mut p)
-                    };
+                    let _ =
+                        unsafe { crate::po::NtSetThreadExecutionState(0x8000_0001, &raw mut p) };
                     CHILD_PREV.store(p, Ordering::Release);
                 }
                 let mut parent_prev = 0u32;
                 // SAFETY: kernel-mode local pointer.
                 let st1 = unsafe {
-                    crate::ps::info::NtSetThreadExecutionState(0x8000_0003, &raw mut parent_prev)
+                    crate::po::NtSetThreadExecutionState(0x8000_0003, &raw mut parent_prev)
                 };
                 CHILD_PREV.store(0, Ordering::Release);
                 let child = crate::ke::thread::create_referenced(
@@ -1253,7 +1254,7 @@ mod x64 {
                 let mut restored_prev = 0u32;
                 // SAFETY: kernel-mode local pointer.
                 let st2 = unsafe {
-                    crate::ps::info::NtSetThreadExecutionState(parent_prev, &raw mut restored_prev)
+                    crate::po::NtSetThreadExecutionState(parent_prev, &raw mut restored_prev)
                 };
                 if st1 != STATUS_SUCCESS
                     || st2 != STATUS_SUCCESS
@@ -1297,7 +1298,8 @@ mod x64 {
         unsafe {
             device::IoDeleteDevice(dev);
         }
-        let _ = mm::pool::free(drv.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { mm::pool::free(drv.cast()) };
         res?
     }
 
@@ -1804,7 +1806,8 @@ nk_harden_ss_end:
         let space = unsafe { process::address_space(proc) }.ok_or("no AddressSpace")?;
         let code_pa = mm::alloc_frames(1).ok_or("OOM code_pa")?;
         let Some(data_pa) = mm::alloc_frames(1) else {
-            mm::free_frames(code_pa, 1);
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe { mm::free_frames(code_pa, 1) };
             return Err("OOM data_pa");
         };
         if space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_err()
@@ -1812,8 +1815,10 @@ nk_harden_ss_end:
         {
             let _ = space.unmap_page(CODE_VA);
             let _ = space.unmap_page(DATA_VA);
-            mm::free_frames(code_pa, 1);
-            mm::free_frames(data_pa, 1);
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe { mm::free_frames(code_pa, 1) };
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe { mm::free_frames(data_pa, 1) };
             return Err("failed to map trap test pages");
         }
 
@@ -1964,8 +1969,10 @@ nk_harden_ss_end:
 
         let _ = space.unmap_page(CODE_VA);
         let _ = space.unmap_page(DATA_VA);
-        mm::free_frames(code_pa, 1);
-        mm::free_frames(data_pa, 1);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(code_pa, 1) };
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(data_pa, 1) };
         drop(proc_ref);
         res
     }
@@ -4235,7 +4242,7 @@ nk_harden_ss_end:
             let k_luid = crate::se::token::allocate_luid();
             let st_luid = as_user_mode(|| {
                 // SAFETY: mapped user slot.
-                unsafe { ps_info::NtAllocateLocallyUniqueId(luid_ptr) }
+                unsafe { crate::ex::misc::NtAllocateLocallyUniqueId(luid_ptr) }
             });
             // SAFETY: mapped user slot.
             let u_luid = unsafe { luid_ptr.read() };

@@ -184,7 +184,8 @@ unsafe fn get_or_init_per_file(slot: *mut *mut c_void) -> Option<*mut PerFileCon
     ) {
         Ok(_) => Some(fresh),
         Err(winner) => {
-            let _ = pool::free(fresh.cast());
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { pool::free(fresh.cast()) };
             Some(winner.cast())
         }
     }

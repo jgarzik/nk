@@ -70,7 +70,8 @@ pub unsafe fn block(address: usize) -> Option<Vec<u8>> {
 unsafe fn take(address: usize) -> Option<Vec<u8>> {
     // SAFETY: per the contract.
     let bytes = unsafe { block(address) }?;
-    let _ = pool::free(address as *mut u8);
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(address as *mut u8) };
     Some(bytes)
 }
 

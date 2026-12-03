@@ -235,7 +235,8 @@ pub unsafe extern "C" fn IoFreeMdl(mdl: *mut MDL) {
             unmap(mdl);
         }
     }
-    if let Err(e) = pool::free(mdl.cast()) {
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    if let Err(e) = unsafe { pool::free(mdl.cast()) } {
         kd::bugcheck(format_args!("IoFreeMdl: {mdl:p}: {e:?}"));
     }
 }
@@ -1124,9 +1125,10 @@ pub unsafe extern "C" fn MmProbeAndLockSelectedPages(
 }
 
 /// [`MmMapMdl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmapmdl):
-/// map `mdl` into system space with `protect`, invoke optional
-/// `PMM_MDL_ROUTINE(DriverContext, MappedVa)`, and unmap if this call created
-/// the mapping (`pmem.sys`).
+/// create a private temporary system-space mapping of `mdl` with `protect`,
+/// invoke optional `PMM_MDL_ROUTINE(DriverContext, MappedVa)`, and unmap the
+/// temporary mapping before returning without mutating `mdl`'s shared flags
+/// or `MappedSystemVa` (IO-6: race-free under concurrent callers).
 ///
 /// # Safety
 /// `mdl` is a live locked/built MDL; `callback` is null or a valid `PMM_MDL_ROUTINE`.
@@ -1139,28 +1141,50 @@ pub unsafe extern "C" fn MmMapMdl(
     if mdl.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: `mdl` checked non-null.
-    let was_mapped = unsafe { (*mdl).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0 };
-    let cache_type = if protect & 0x200 != 0 {
-        0 // MmNonCached
-    } else if protect & 0x400 != 0 {
-        2 // MmWriteCombined
-    } else {
-        1 // MmCached
-    };
-    // SAFETY: per caller contract.
-    let va =
-        unsafe { MmMapLockedPagesSpecifyCache(mdl, 0, cache_type, core::ptr::null_mut(), 0, 16) };
-    if va.is_null() {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    if let Some(cb) = callback {
-        // SAFETY: WDM `PMM_MDL_ROUTINE` takes `(DriverContext, MappedVa)`.
-        unsafe { cb(context, va) };
-    }
-    if !was_mapped {
-        // SAFETY: `va` was mapped by this call; unmap on return per MSDN contract.
-        unsafe { MmUnmapLockedPages(va, mdl) };
+    // SAFETY: per caller contract; `mdl` is a live built/locked MDL.
+    unsafe {
+        if (*mdl).MdlFlags & (MDL_PAGES_LOCKED | MDL_PARTIAL | MDL_SOURCE_IS_NONPAGED_POOL) == 0 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let count = pages(mdl);
+        if count == 0 {
+            if let Some(cb) = callback {
+                cb(context, (*mdl).MappedSystemVa);
+            }
+            return STATUS_SUCCESS;
+        }
+        let cache_type = if protect & 0x200 != 0 {
+            0 // MmNonCached
+        } else if protect & 0x400 != 0 {
+            2 // MmWriteCombined
+        } else {
+            1 // MmCached
+        };
+        let cache = protect::cache_type(cache_type).unwrap_or(nk_mm::pt::Cache::Cached);
+        let write = protect & (0x04 | 0x08 | 0x40 | 0x80) != 0;
+        let prot = Prot {
+            write,
+            exec: false,
+            user: false,
+            cache,
+        };
+        let Some(va) = map::alloc_va(count) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        for i in 0..count {
+            let pa = pfns(mdl).add(i).read() * PAGE_SIZE as u64;
+            if map::map(va + (i * PAGE_SIZE) as u64, pa, 1, prot).is_err() {
+                map::unmap(va, i);
+                map::free_va(va, count);
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
+        let mapped_va = (va + u64::from((*mdl).ByteOffset)) as *mut c_void;
+        if let Some(cb) = callback {
+            cb(context, mapped_va);
+        }
+        map::unmap(va, count);
+        map::free_va(va, count);
     }
     STATUS_SUCCESS
 }
@@ -1205,16 +1229,43 @@ pub unsafe extern "C" fn MmAdvanceMdl(mdl: *mut MDL, number_of_bytes: u32) -> NT
             && flags & MDL_SOURCE_IS_NONPAGED_POOL == 0
             && flags & (MDL_PARTIAL | MDL_PARTIAL_HAS_BEEN_MAPPED) != MDL_PARTIAL;
 
-        if skip_pages > 0 {
+        if new_count == 0 {
+            // Advancing past the entire MDL must unmap any dynamic system
+            // mapping and unlock ALL previously locked pages — including tail
+            // pages when `skip_pages < old_pages` (IO-2).
+            if mapped_dynamic {
+                unmap(mdl);
+                (*mdl).MdlFlags &= !(MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL_HAS_BEEN_MAPPED);
+                (*mdl).MappedSystemVa = core::ptr::null_mut();
+            } else if flags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL) != 0
+                && !(*mdl).MappedSystemVa.is_null()
+            {
+                (*mdl).MappedSystemVa = (*mdl)
+                    .MappedSystemVa
+                    .cast::<u8>()
+                    .wrapping_add(number_of_bytes as usize)
+                    .cast();
+            }
+            if flags & MDL_PAGES_LOCKED != 0 {
+                unlock_locked_pages(mdl, old_pages, true);
+                (*mdl).MdlFlags &= !MDL_PAGES_LOCKED;
+            }
+            if skip_pages > 0 {
+                (*mdl).StartVa = (*mdl)
+                    .StartVa
+                    .cast::<u8>()
+                    .wrapping_add(skip_pages * PAGE_SIZE)
+                    .cast();
+            }
+            (*mdl).ByteOffset = rem_offset;
+            (*mdl).ByteCount = 0;
+        } else if skip_pages > 0 {
             if mapped_dynamic {
                 unmap(mdl);
                 (*mdl).MdlFlags &= !(MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL_HAS_BEEN_MAPPED);
             }
             if flags & MDL_PAGES_LOCKED != 0 {
-                unlock_locked_pages(mdl, skip_pages.min(old_pages), new_count == 0);
-                if new_count == 0 {
-                    (*mdl).MdlFlags &= !MDL_PAGES_LOCKED;
-                }
+                unlock_locked_pages(mdl, skip_pages.min(old_pages), false);
             }
             let keep_pages = old_pages.saturating_sub(skip_pages);
             if keep_pages > 0 {
@@ -1228,20 +1279,16 @@ pub unsafe extern "C" fn MmAdvanceMdl(mdl: *mut MDL, number_of_bytes: u32) -> NT
             (*mdl).ByteOffset = rem_offset;
             (*mdl).ByteCount = new_count;
             if mapped_dynamic {
-                if new_count > 0 {
-                    let mapped = MmMapLockedPagesSpecifyCache(
-                        mdl,
-                        KERNEL_MODE,
-                        1, // MmCached
-                        core::ptr::null_mut(),
-                        0,
-                        0,
-                    );
-                    if mapped.is_null() {
-                        return STATUS_INSUFFICIENT_RESOURCES;
-                    }
-                } else {
-                    (*mdl).MappedSystemVa = core::ptr::null_mut();
+                let mapped = MmMapLockedPagesSpecifyCache(
+                    mdl,
+                    KERNEL_MODE,
+                    1, // MmCached
+                    core::ptr::null_mut(),
+                    0,
+                    0,
+                );
+                if mapped.is_null() {
+                    return STATUS_INSUFFICIENT_RESOURCES;
                 }
             } else if flags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL) != 0
                 && !(*mdl).MappedSystemVa.is_null()

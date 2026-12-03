@@ -421,8 +421,10 @@ fn callers_packets() -> Result<(), &'static str> {
         driver.PacketBuffer == buffer && driver.PacketStateBuffer == states
     };
     if kept {
-        let _ = pool::free(buffer);
-        let _ = pool::free(states);
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(buffer) };
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(states) };
     }
     if !kept || !named {
         return Err("removing a source freed or forgot packets the kernel did not allocate");

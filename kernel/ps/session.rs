@@ -115,10 +115,7 @@ unsafe fn teardown_and_free(dead: *mut Session) {
         crate::svc::shadow::drain_session_tables(&(*dead).shadow_tables);
         crate::rtl::heap::tear_down_session_heaps(&(*dead).region_heaps);
         crate::ldr::on_session_exit(sid, pdpt);
-        {
-            let mut views = (*dead).views.lock();
-            crate::mm::session::tear_down_views(pdpt, &mut views);
-        }
+        crate::mm::session::tear_down_views(pdpt, &(*dead).views);
         crate::mm::session::free_session_pdpt(pdpt);
         drop(Box::from_raw(dead));
     }

@@ -204,9 +204,11 @@ fn map_entries(_: &Guard, ss: *mut Subsection, va: u64, pages: usize) {
 /// `front_of_list`, to be reused first) or modified.
 pub fn unmap_cache_view(s: &SectionRef, slot: CacheSlot, front_of_list: bool) {
     let va = slot.0 as u64;
+    let a = arch::pt_arch();
     let mut old = [0u64; SUBSECTION_PAGES];
+    let mut dirty = 0usize;
     let (ss_ptr, ca_ptr) = {
-        let _g = pfn::lock();
+        let mut g = pfn::lock();
         let ss = OWNER[slot_index(va)].swap(core::ptr::null_mut(), Ordering::AcqRel);
         // SAFETY: a mapped view keeps its subsection; null is a slot never
         // mapped, a caller's bug.
@@ -219,17 +221,36 @@ pub fn unmap_cache_view(s: &SectionRef, slot: CacheSlot, front_of_list: bool) {
         if !core::ptr::eq(ca, s.ca()) {
             crate::kd::bugcheck(format_args!("mm: slot {va:#x} maps another section"));
         }
+        // Detach `view_va` and transfer hardware dirty bits + pin every present
+        // frame BEFORE dropping `pfn::lock()` for cross-CPU TLB shootdown
+        // (`MEM-1`): concurrent `flush::gather` sees every dirty bit without
+        // touching the vacated slot, and concurrent `purge_section` sees
+        // `ref_count > 1` so it cannot free/unshare frames mid-shootdown.
+        ss_ref.view_va.set(0);
+        let db = &mut pfn::frames(&mut g).db;
         for (i, slot_entry) in old.iter_mut().enumerate() {
-            *slot_entry = entry(va + (i * PAGE_SIZE) as u64).swap(0, Ordering::AcqRel);
+            let e = entry(va + (i * PAGE_SIZE) as u64).swap(0, Ordering::AcqRel);
+            *slot_entry = e;
+            if a.present(e) {
+                let frame = a.addr(e) / PAGE_SIZE as u64;
+                if a.dirty(e) {
+                    db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
+                    dirty += 1;
+                }
+                if let Err(err) = db.reference(frame) {
+                    crate::kd::bugcheck(format_args!(
+                        "mm: pinning cache frame {frame:#x} during unmap: {}",
+                        err.0
+                    ));
+                }
+            }
         }
         (ss, ca)
     };
     // Perform cross-CPU TLB shootdown outside `pfn::lock()` (`M-13`).
-    // `ss.views`, `ca.mapped_views`, and each present frame's `share_count`
-    // remain elevated until the second lock acquisition below, pinning them.
+    // `ss.views`, `ca.mapped_views`, and each present frame's Phase-1
+    // `db.reference()` pin remain elevated until Phase 2 below.
     arch::flush_tlb_range(va, SUBSECTION_PAGES);
-    let a = arch::pt_arch();
-    let mut dirty = 0;
     {
         let mut g = pfn::lock();
         // SAFETY: `ss_ptr` and `ca_ptr` remain pinned by `ss.views`/`ca.mapped_views`.
@@ -243,10 +264,6 @@ pub fn unmap_cache_view(s: &SectionRef, slot: CacheSlot, front_of_list: bool) {
             }
             let frame = a.addr(e) / PAGE_SIZE as u64;
             let db = &mut pfn::frames(&mut g).db;
-            if a.dirty(e) {
-                db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
-                dirty += 1;
-            }
             match db.unshare(frame, no_write, front_of_list) {
                 Ok(nk_mm::pfn::Unshared::Transition | nk_mm::pfn::Unshared::Listed(_)) => {
                     ss.protos[i].store(Proto::Transition(frame).encode(), Ordering::Relaxed);
@@ -254,9 +271,16 @@ pub fn unmap_cache_view(s: &SectionRef, slot: CacheSlot, front_of_list: bool) {
                 Ok(nk_mm::pfn::Unshared::StillMapped) => {}
                 Err(e) => crate::kd::bugcheck(format_args!("mm: unmapping a view: {}", e.0)),
             }
+            // Drop the Phase-1 shootdown pin, moving unmapped frames to their
+            // standby/modified list once all references reach zero.
+            if let Err(err) = db.dereference(frame, no_write, front_of_list) {
+                crate::kd::bugcheck(format_args!(
+                    "mm: unpinning cache frame {frame:#x} after unmap: {}",
+                    err.0
+                ));
+            }
         }
         ss.views.set(ss.views.get() - 1);
-        ss.view_va.set(0);
         ca.mapped_views.set(ca.mapped_views.get() - 1);
         ca.cache_views.set(ca.cache_views.get() - 1);
         section::unused_subsection(&g, ss);
@@ -506,39 +530,57 @@ pub fn set_section_range_modified(
         return false;
     };
     let mut marked = false;
-    let mut g = pfn::lock();
-    let Some(ca_ptr) = section::control_area(&g, sop).map(|ca| core::ptr::from_ref(ca).cast_mut())
-    else {
-        return false;
-    };
-    // SAFETY: `ca_ptr` is live under `pfn::lock()`.
-    let size = unsafe { (*ca_ptr).size.get() };
-    let stop = end.min(size);
-    if stop <= offset {
-        return false;
-    }
-    let first_page = offset / PAGE_SIZE as u64;
-    let last_page = stop.div_ceil(PAGE_SIZE as u64);
-    let per = SUBSECTION_PAGES as u64;
-    for ss_idx in (first_page / per)..last_page.div_ceil(per) {
-        // SAFETY: `ca_ptr` is live under `pfn::lock()`, and non-null subsection
-        // pointers remain valid for the duration of the PFN lock hold.
-        let ss_ptr = unsafe { (*ca_ptr).subsection(&g, ss_idx as usize) };
-        // SAFETY: `ss_ptr` is either null or a live `Subsection` under `pfn::lock()`.
-        let Some(ss) = (unsafe { ss_ptr.as_ref() }) else {
-            continue;
+    let mut kick_writer = false;
+    {
+        let mut g = pfn::lock();
+        let Some(ca_ptr) =
+            section::control_area(&g, sop).map(|ca| core::ptr::from_ref(ca).cast_mut())
+        else {
+            return false;
         };
-        let lo = (first_page.max(ss_idx * per) - ss_idx * per) as usize;
-        let hi = (last_page.min((ss_idx + 1) * per) - ss_idx * per) as usize;
-        for proto in &ss.protos[lo..hi] {
-            let (Proto::Valid(frame) | Proto::Transition(frame)) =
-                Proto::decode(proto.load(Ordering::Relaxed))
-            else {
+        // SAFETY: `ca_ptr` is live under `pfn::lock()`.
+        let (size, no_write) = unsafe { ((*ca_ptr).size.get(), (*ca_ptr).no_write()) };
+        let stop = end.min(size);
+        if stop <= offset {
+            return false;
+        }
+        let first_page = offset / PAGE_SIZE as u64;
+        let last_page = stop.div_ceil(PAGE_SIZE as u64);
+        let per = SUBSECTION_PAGES as u64;
+        for ss_idx in (first_page / per)..last_page.div_ceil(per) {
+            // SAFETY: `ca_ptr` is live under `pfn::lock()`, and non-null subsection
+            // pointers remain valid for the duration of the PFN lock hold.
+            let ss_ptr = unsafe { (*ca_ptr).subsection(&g, ss_idx as usize) };
+            // SAFETY: `ss_ptr` is either null or a live `Subsection` under `pfn::lock()`.
+            let Some(ss) = (unsafe { ss_ptr.as_ref() }) else {
                 continue;
             };
-            pfn::frames(&mut g).db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
-            marked = true;
+            let lo = (first_page.max(ss_idx * per) - ss_idx * per) as usize;
+            let hi = (last_page.min((ss_idx + 1) * per) - ss_idx * per) as usize;
+            for proto in &ss.protos[lo..hi] {
+                match Proto::decode(proto.load(Ordering::Relaxed)) {
+                    Proto::Valid(frame) => {
+                        pfn::frames(&mut g).db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
+                        marked = true;
+                    }
+                    Proto::Transition(frame) => {
+                        // Relist Standby -> Modified/ModifiedNoWrite so `PfnDb::check()`
+                        // holds and the mapped page writer sees the dirty frame (`MEM-2`).
+                        let db = &mut pfn::frames(&mut g).db;
+                        db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
+                        db.relist(frame, no_write);
+                        if !no_write {
+                            kick_writer = true;
+                        }
+                        marked = true;
+                    }
+                    _ => {}
+                }
+            }
         }
+    }
+    if kick_writer {
+        super::writer::kick();
     }
     marked
 }

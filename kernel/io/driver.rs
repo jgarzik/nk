@@ -428,7 +428,8 @@ pub(super) fn load(
     let path = &driver_name[..driver_name.len() - 1];
     let Some(body) = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
     else {
-        let _ = pool::free(driver_us.Buffer.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
         ldr::unload(&image);
         return Err(DriverError::NoMemory);
     };
@@ -437,7 +438,8 @@ pub(super) fn load(
     // before it gives up the reference.
     let named = unsafe { ob::insert(path, body) };
     if !nt_success(named) {
-        let _ = pool::free(driver_us.Buffer.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
         // SAFETY: the creating reference of an object nothing else has.
         unsafe { ob::object::dereference(body) };
         ldr::unload(&image);
@@ -590,7 +592,8 @@ pub fn builtin_in(
     let path = &driver_name[..driver_name.len() - 1];
     let Some(body) = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
     else {
-        let _ = pool::free(driver_us.Buffer.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
         return Err(DriverError::NoMemory);
     };
     let object = body.cast::<DRIVER_OBJECT>();
@@ -598,7 +601,8 @@ pub fn builtin_in(
     // name away before it gives up the reference.
     let named = unsafe { ob::insert(path, body) };
     if !nt_success(named) {
-        let _ = pool::free(driver_us.Buffer.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
         // SAFETY: the creating reference of an object nothing else has.
         unsafe { ob::object::dereference(body) };
         return Err(DriverError::Name(named));
@@ -674,14 +678,16 @@ pub unsafe extern "C" fn IoCreateDriver(
     let path = &wide_name[..wide_name.len() - 1];
     let Some(body) = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
     else {
-        let _ = pool::free(driver_us.Buffer.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     let object = body.cast::<DRIVER_OBJECT>();
     // SAFETY: newly created named `DRIVER_TYPE` object.
     let named = unsafe { ob::insert(path, body) };
     if !nt_success(named) {
-        let _ = pool::free(driver_us.Buffer.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
         // SAFETY: creator's sole reference.
         unsafe { ob::object::dereference(body) };
         return named;
@@ -712,19 +718,41 @@ pub unsafe extern "C" fn IoCreateDriver(
             active_completions: 0,
         });
     }
-    // SAFETY: invoking caller-provided `InitializationFunction(object, null)`.
-    let status = unsafe { init_fn(object, core::ptr::null_mut()) };
+    // SAFETY: SEH-guarded invocation of caller-provided
+    // `InitializationFunction(object, null)` (`LDR-2`).
+    let status = unsafe {
+        seh::call(
+            init_fn as usize,
+            [object.addr(), 0, 0, 0],
+            &Guard::Base(Unhandled::SystemThread),
+        ) as u32 as NTSTATUS
+    };
     if nt_success(status) {
         let mut drivers = DRIVERS.lock();
         if let Some(rec) = drivers.iter_mut().find(|r| r.object == object) {
             rec.ready = true;
         }
     } else {
-        let mut drivers = DRIVERS.lock();
-        if let Some(pos) = drivers.iter().position(|r| r.object == object) {
-            drivers.swap_remove(pos);
+        let removed = {
+            let mut drivers = DRIVERS.lock();
+            drivers
+                .iter()
+                .position(|r| r.object == object)
+                .map(|pos| drivers.swap_remove(pos))
+        };
+        drop(removed);
+        // SAFETY: `object` is live; drain any queued reinit entries and check
+        // for lingering device objects before dropping the creator reference (`LDR-2`).
+        let leftover = unsafe {
+            drain_reinitialize(object);
+            !(*object).DeviceObject.is_null()
+        };
+        if leftover {
+            crate::kd::verify(format_args!(
+                "IoCreateDriver: init failed ({:#010x}) and left device objects behind",
+                status as u32
+            ));
         }
-        drop(drivers);
         // SAFETY: `body` was inserted into the namespace above.
         unsafe { ob::remove(body) };
         // SAFETY: balances creator's reference.
@@ -903,14 +931,16 @@ pub(crate) fn with_initializing_driver<R>(
     let path = &driver_name[..driver_name.len() - 1];
     let Some(body) = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
     else {
-        let _ = pool::free(driver_us.Buffer.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
         return Err(DriverError::NoMemory);
     };
     let object = body.cast::<DRIVER_OBJECT>();
     // SAFETY: fresh named object.
     let named = unsafe { ob::insert(path, body) };
     if !nt_success(named) {
-        let _ = pool::free(driver_us.Buffer.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
         // SAFETY: creating reference of an unused object.
         unsafe { ob::object::dereference(body) };
         return Err(DriverError::Name(named));
@@ -1231,6 +1261,7 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
         }
     };
     if let Some(image) = image {
+        let mut pin_image = false;
         if !image.shared && image.size != 0 {
             let base = image.base;
             let end = base.saturating_add(image.size as u64);
@@ -1241,11 +1272,15 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
             if reinit != 0 || timers != 0 || notify != 0 || callbacks != 0 {
                 crate::kd::verify(format_args!(
                     "driver image {base:#x}..{end:#x} unloading with lingering pointers \
-                     (reinit={reinit}, timers={timers}, ps_notify={notify}, callbacks={callbacks})"
+                     (reinit={reinit}, timers={timers}, ps_notify={notify}, callbacks={callbacks}); \
+                     pinning image to prevent UAF"
                 ));
+                pin_image = true;
             }
         }
-        ldr::unload(&image);
+        if !pin_image {
+            ldr::unload(&image);
+        }
     }
 }
 

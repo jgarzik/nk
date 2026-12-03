@@ -1156,9 +1156,16 @@ unsafe fn handle_send_notification(
                 raw_match_any
             };
 
+            let pid_caller = crate::ps::process::PsGetCurrentProcessId() as u64;
+            let is_admin = caller_can_control_etw(mode);
             let mut g = TRACE_STATE.lock();
-            if !g.sessions.iter().any(|s| s.logger_id == logger_id) {
+            let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) else {
                 return STATUS_WMI_INSTANCE_NOT_FOUND;
+            };
+            // Modifying session provider enables / injecting ETW notifications
+            // requires ETW control privileges or session ownership (SEC-4).
+            if !is_admin && sess.owner_pid != pid_caller {
+                return STATUS_ACCESS_DENIED;
             }
             if is_enabled == 0 {
                 g.enables
@@ -1194,7 +1201,6 @@ unsafe fn handle_send_notification(
                 .filter(|r| r.guid == dest_guid)
                 .map(|r| (r.pid, r.reg_index))
                 .collect();
-            let pid_caller = crate::ps::process::PsGetCurrentProcessId() as u64;
             let mut wake_pids = Vec::new();
             for (pid, reg_index) in &targets {
                 let Ok(mut pkt) = crate::rt::try_zeroed_bytes(ENABLE_PACKET_MIN_SIZE) else {

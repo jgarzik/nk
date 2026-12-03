@@ -333,7 +333,10 @@ impl TicketLock {
 
     /// Take the lock if it is free.
     pub fn try_lock(&self) -> bool {
-        let serving = self.serving.load(Ordering::Relaxed);
+        // `Acquire` pairs with `unlock()`'s `Release` on `serving` so all
+        // previous-holder writes are visible before the caller enters the
+        // critical section on weakly ordered architectures (ARM64).
+        let serving = self.serving.load(Ordering::Acquire);
         self.next
             .compare_exchange(
                 serving,

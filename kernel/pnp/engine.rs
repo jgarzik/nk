@@ -301,50 +301,99 @@ pub fn retry_deferred_after_sysroot() {
     boot_drivers_loaded();
 }
 
+/// Collect all currently started nodes in the subtree rooted at `pdo` in
+/// post-order (children before parents) so query-remove and remove run
+/// strictly bottom-up.
+fn collect_started_subtree(pdo: usize, out: &mut Vec<usize>) {
+    let Some(found) = node::get(pdo) else {
+        return;
+    };
+    for child in &found.children {
+        collect_started_subtree(*child, out);
+    }
+    if found.state == State::Started {
+        out.push(pdo);
+    }
+}
+
 /// Recursively query-remove a device subtree (`PiCMQueryRemove` /
-/// `CM_Query_And_Remove_SubTree`) bottom-up, rolling back with
-/// `IRP_MN_CANCEL_REMOVE_DEVICE` if any device in the subtree vetoes.
+/// `CM_Query_And_Remove_SubTree`) in two phases bottom-up (`PNP-1`):
+/// Phase 1 checks open references and sends `IRP_MN_QUERY_REMOVE_DEVICE` to
+/// every started node, cancelling all previously queried nodes in reverse
+/// order with `IRP_MN_CANCEL_REMOVE_DEVICE` if any node vetoes.
+/// Phase 2 commits `IRP_MN_REMOVE_DEVICE` and teardown bottom-up once the
+/// entire subtree has agreed.
 ///
 /// # Safety
 /// Caller holds the PnP engine serialization mutex at `PASSIVE_LEVEL`.
 unsafe fn query_remove_subtree_locked(pdo: usize) -> Result<(), (NTSTATUS, u32)> {
-    let Some(found) = node::get(pdo) else {
+    if node::get(pdo).is_none() {
         return Err((STATUS_NO_SUCH_DEVICE, 0));
-    };
-    let mut queried_children: Vec<usize> = Vec::new();
-    for child in &found.children {
-        if let Some(cn) = node::get(*child)
-            && cn.state == State::Started
-        {
-            // SAFETY: engine mutex is held; `child` is a live PDO in `node::TREE`.
-            unsafe { query_remove_subtree_locked(*child) }?;
-            queried_children.push(*child);
-        }
     }
-    let _ = queried_children;
-    if found.state == State::Started {
-        let device = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(pdo);
+    let mut targets: Vec<usize> = Vec::new();
+    collect_started_subtree(pdo, &mut targets);
+
+    // Phase 1: query every started node bottom-up; roll back all queried nodes
+    // on any open-reference or driver veto before removing anything.
+    let mut queried: Vec<usize> = Vec::new();
+    for &target in &targets {
+        let device = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(target);
+        // SAFETY: `device` is a live PDO in `node::TREE`; the engine mutex is
+        // held at `PASSIVE_LEVEL`.
+        let veto = unsafe {
+            if device::stack_has_references(device) {
+                // `PNP_VetoOutstandingOpen = 6`.
+                Some((STATUS_UNSUCCESSFUL, 6))
+            } else {
+                let (qst, _) = query::pnp(device, IRP_MN_QUERY_REMOVE_DEVICE, [0; 4]);
+                (!nt_success(qst)).then(|| {
+                    query::pnp(device, IRP_MN_CANCEL_REMOVE_DEVICE, [0; 4]);
+                    // `PNP_VetoDriver = 3`.
+                    (STATUS_UNSUCCESSFUL, 3)
+                })
+            }
+        };
+        if let Some(err) = veto {
+            for &prev in queried.iter().rev() {
+                let prev_dev = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(prev);
+                // SAFETY: `prev_dev` succeeded `IRP_MN_QUERY_REMOVE_DEVICE` above.
+                unsafe {
+                    query::pnp(prev_dev, IRP_MN_CANCEL_REMOVE_DEVICE, [0; 4]);
+                }
+            }
+            return Err(err);
+        }
+        queried.push(target);
+    }
+
+    // Phase 2: every started node in the subtree agreed — commit removal
+    // bottom-up.
+    for &target in &targets {
+        let Some(found) = node::get(target) else {
+            continue;
+        };
+        let device = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(target);
         // SAFETY: `device` is a live PDO in the tree; the engine mutex is held
         // at `PASSIVE_LEVEL`.
         unsafe {
-            let (qst, _) = query::pnp(device, IRP_MN_QUERY_REMOVE_DEVICE, [0; 4]);
-            if !nt_success(qst) {
-                query::pnp(device, IRP_MN_CANCEL_REMOVE_DEVICE, [0; 4]);
-                // `PNP_VetoDriver = 3`.
-                return Err((STATUS_UNSUCCESSFUL, 3));
-            }
-            super::interface::device_stopped(pdo, false);
-            super::depend::forget(pdo);
+            super::interface::device_stopped(target, false);
+            super::depend::forget(target);
             if !found.reported {
                 query::pnp(device, IRP_MN_REMOVE_DEVICE, [0; 4]);
             }
             crate::po::fx::abandon_device(device);
-            take_back(pdo);
+            take_back(target);
         }
         for svc in &found.drivers {
             registry::service_stopped_serving(svc, &found.instance);
         }
         registry::clear_allocation(&found.instance);
+        node::with(target, |n| {
+            n.state = State::Failed;
+            n.problem = node::CM_PROB_WILL_BE_REMOVED;
+            n.enumerated = false;
+            n.drivers.clear();
+        });
     }
     node::with(pdo, |n| {
         n.state = State::Failed;
@@ -953,7 +1002,8 @@ impl Handed {
 impl Drop for Handed {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            let _ = crate::mm::pool::free(self.0);
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { crate::mm::pool::free(self.0) };
         }
     }
 }
@@ -1594,6 +1644,8 @@ fn finish_remove_subtree(pdo: usize) -> bool {
     };
     if !found.children.is_empty() {
         if !matches!(found.state, State::SurpriseRemoved | State::RemovePending) {
+            // SAFETY: the tree holds a pointer reference to `pdo`.
+            unsafe { device::mark_remove_pending(pdo as *mut DEVICE_OBJECT) };
             super::interface::device_stopped(pdo, true);
             super::depend::forget(pdo);
             node::with(pdo, |node| node.state = State::RemovePending);
@@ -1608,6 +1660,8 @@ fn finish_remove_subtree(pdo: usize) -> bool {
     // SAFETY: the tree holds a pointer reference to `device`.
     if unsafe { device::stack_has_references(device) } {
         if !matches!(found.state, State::SurpriseRemoved | State::RemovePending) {
+            // SAFETY: the tree holds a pointer reference to `device`.
+            unsafe { device::mark_remove_pending(device) };
             super::interface::device_stopped(pdo, true);
             super::depend::forget(pdo);
             node::with(pdo, |node| node.state = State::RemovePending);

@@ -93,7 +93,7 @@ pub unsafe extern "C" fn NtCreateEvent(
                 Ok(start) => start,
                 Err(status) => return status,
             };
-            let made = super::create_event_with_sd(
+            let made = super::create_event_with_sd_as(
                 start.as_ref().map(ObRef::body),
                 &name,
                 attributes & OBJ_PERMANENT != 0,
@@ -102,6 +102,7 @@ pub unsafe extern "C" fn NtCreateEvent(
                 event_type,
                 initial_state,
                 sd_bytes.as_deref(),
+                mode,
             );
             drop(start);
             let (body, existed) = match made {
@@ -654,13 +655,14 @@ pub unsafe extern "C" fn NtCreateMutant(
     } else {
         // SAFETY: `body` is a fresh named `MUTANT_TYPE` object.
         match unsafe {
-            super::insert_named(
+            super::insert_named_as(
                 start.as_ref().map(ObRef::body),
                 &name,
                 body,
                 &object::MUTANT_TYPE,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
+                mode,
             )
         } {
             Ok((b, ex)) => {
@@ -979,13 +981,14 @@ pub unsafe extern "C" fn NtCreateSemaphore(
     } else {
         // SAFETY: `body` is a fresh named `SEMAPHORE_TYPE` object.
         match unsafe {
-            super::insert_named(
+            super::insert_named_as(
                 start.as_ref().map(ObRef::body),
                 &name,
                 body,
                 &object::SEMAPHORE_TYPE,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
+                mode,
             )
         } {
             Ok((b, ex)) => {

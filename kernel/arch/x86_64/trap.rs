@@ -705,6 +705,11 @@ extern "C" fn trap_handler(frame: &mut Frame) {
                 crate::ps::user::notify_thread_exit(st);
                 crate::ke::thread::exit();
             }
+            if !me.is_null() && crate::ke::apc::user_pending(me) {
+                super::enable_interrupts();
+                let _ = super::user::deliver_user_apc_from_trap(frame);
+                super::disable_interrupts();
+            }
         }
         return;
     }

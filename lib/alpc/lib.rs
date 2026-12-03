@@ -375,6 +375,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
         match (caller.role, recv.role) {
             (PortRole::ServerComm { conn, .. }, PortRole::Connection) => conn == receiving_port,
             (PortRole::Connection, PortRole::ServerComm { conn, .. }) => conn == caller_port,
+            (PortRole::ServerComm { conn: a, .. }, PortRole::ServerComm { conn: b, .. }) => a == b,
             _ => false,
         }
     }
@@ -1459,6 +1460,39 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
                         waiter: None,
                     });
                 }
+                // Wake/fail any client threads waiting on pending synchronous or
+                // asynchronous requests sent through this server comm port (`ALPC-3`).
+                let mut async_peer_wake = false;
+                let mut i = 0;
+                while i < self.pending.len() {
+                    if self.pending[i].outcome.is_none()
+                        && (self.pending[i].waiter_port == peer
+                            || self.pending[i].responder_port == port_id)
+                    {
+                        if !self.pending[i].is_sync {
+                            self.pending.swap_remove(i);
+                            async_peer_wake = true;
+                            continue;
+                        }
+                        self.pending[i].outcome = Some(ReplyOutcome::Disconnected);
+                        let w = self.pending[i].waiter.take();
+                        wakes.push(Wake {
+                            port: None,
+                            iocp: None,
+                            callback: None,
+                            waiter: w,
+                        });
+                    }
+                    i += 1;
+                }
+                if async_peer_wake && let Some(cp) = self.port(peer) {
+                    wakes.push(Wake {
+                        port: Some(peer),
+                        iocp: cp.iocp,
+                        callback: cp.callback,
+                        waiter: None,
+                    });
+                }
             }
             PortRole::Connection => {
                 // Mark all child comm ports disconnected as well and wake them.
@@ -1517,6 +1551,20 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
             }
         }
         wakes
+    }
+
+    /// Push a previously dequeued message back onto the front of `port_id`'s
+    /// inbox (e.g. when `write_port_message` returned `STATUS_BUFFER_TOO_SMALL`
+    /// so the caller can retry with a larger buffer without losing the message,
+    /// `ALPC-3`). Returns `None` on success, or `Some(msg)` if `port_id` no
+    /// longer exists.
+    pub fn requeue_front(&mut self, port_id: PortId, msg: Message<S>) -> Option<Message<S>> {
+        let Some(p) = self.port_mut(port_id) else {
+            return Some(msg);
+        };
+        p.queued_bytes = p.queued_bytes.saturating_add(msg.payload.len());
+        p.inbox.push_front(msg);
+        None
     }
 
     /// Permanently remove `port_id` from the engine (on object delete),
@@ -2852,5 +2900,58 @@ mod tests {
         let removed = eng.remove_port(conn);
         assert_eq!(removed.meta, Some(PortMeta { tag: 77 }));
         assert_eq!(removed.dropped_senders, vec![SenderMeta(Some(0x5678))]);
+    }
+
+    #[test]
+    fn server_comm_disconnect_wakes_pending_client_and_requeue_preserves_order() {
+        let mut eng: Engine<(), (), u64> = Engine::new();
+        let conn = eng.create_connection_port(0, 256).unwrap();
+        let mut cw = Some(101u64);
+        let (client, cmid, _) = eng
+            .begin_connect(conn, 1, 2, vec![], None, &mut cw, 0, 256, 2, &mut ())
+            .unwrap();
+        let _ = eng.try_receive(conn).unwrap().unwrap();
+        let (srv, _) = eng
+            .accept_connect(conn, cmid, true, 0, vec![], None, 0, 256)
+            .unwrap();
+        let srv = srv.unwrap();
+        let _ = eng.take_reply(cmid);
+
+        // Client sends a synchronous request waiting on `srv`.
+        let mut req_waiter = Some(202u64);
+        let (mid, _) = eng
+            .send_message(
+                client,
+                LPC_REQUEST,
+                0,
+                1,
+                2,
+                0,
+                b"hello".to_vec(),
+                None,
+                None,
+                true,
+                &mut req_waiter,
+                2,
+                &mut (),
+            )
+            .unwrap();
+        assert!(req_waiter.is_none());
+
+        // Requeue test (`ALPC-3`): dequeue and push back to front preserves order.
+        let m = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(m.id, mid);
+        assert!(eng.requeue_front(conn, m).is_none());
+        let m2 = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(m2.id, mid);
+        assert_eq!(m2.payload, b"hello");
+
+        // Disconnecting `ServerComm` wakes the pending client waiter with Disconnected (`ALPC-3`).
+        let wakes = eng.disconnect(srv);
+        assert!(wakes.iter().any(|w| w.waiter == Some(202)));
+        assert!(matches!(
+            eng.take_reply(mid),
+            Some(ReplyOutcome::Disconnected)
+        ));
     }
 }

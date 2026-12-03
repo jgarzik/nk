@@ -934,7 +934,8 @@ fn load_image(
     let pages = size.div_ceil(PAGE_SIZE);
     let phys = mm::alloc_frames(pages).ok_or(LoadError::NoMemory)?;
     let Some(base) = map::alloc_va(pages) else {
-        mm::free_frames(phys, pages);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(phys, pages) };
         return Err(LoadError::NoMemory);
     };
     let mut image = Image {
@@ -1170,7 +1171,8 @@ pub fn unmap_session_image(name: &str, sess_id: u32, pdpt: u64) {
         mm::session::unmap_session_image_range(pdpt, rec.base, rec.pages);
         mm::session::flush_session_image_range(rec.base, rec.pages);
         for pa in mapping.private_frames {
-            mm::free_frames(pa, 1);
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe { mm::free_frames(pa, 1) };
         }
     });
 }
@@ -1190,7 +1192,8 @@ pub fn on_session_exit(sess_id: u32, pdpt: u64) {
                 mm::session::unmap_session_image_range(pdpt, rec.base, rec.pages);
                 mm::session::flush_session_image_range(rec.base, rec.pages);
                 for pa in mapping.private_frames {
-                    mm::free_frames(pa, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { mm::free_frames(pa, 1) };
                 }
             }
         }
@@ -1248,7 +1251,8 @@ fn load_session_inner(
                         if mm::session::map_session_image_page(pdpt, va, *pa, *prot).is_err() {
                             mm::session::unmap_session_image_range(pdpt, rec.base, i);
                             for pa in allocated_priv {
-                                mm::free_frames(pa, 1);
+                                // SAFETY: physical frames are unmapped and no longer referenced.
+                                unsafe { mm::free_frames(pa, 1) };
                             }
                             return Err(LoadError::NoMemory);
                         }
@@ -1257,7 +1261,8 @@ fn load_session_inner(
                         let Some(new_pa) = mm::alloc_frames(1) else {
                             mm::session::unmap_session_image_range(pdpt, rec.base, i);
                             for pa in allocated_priv {
-                                mm::free_frames(pa, 1);
+                                // SAFETY: physical frames are unmapped and no longer referenced.
+                                unsafe { mm::free_frames(pa, 1) };
                             }
                             return Err(LoadError::NoMemory);
                         };
@@ -1270,10 +1275,12 @@ fn load_session_inner(
                             );
                         }
                         if mm::session::map_session_image_page(pdpt, va, new_pa, *prot).is_err() {
-                            mm::free_frames(new_pa, 1);
+                            // SAFETY: physical frames are unmapped and no longer referenced.
+                            unsafe { mm::free_frames(new_pa, 1) };
                             mm::session::unmap_session_image_range(pdpt, rec.base, i);
                             for pa in allocated_priv {
-                                mm::free_frames(pa, 1);
+                                // SAFETY: physical frames are unmapped and no longer referenced.
+                                unsafe { mm::free_frames(pa, 1) };
                             }
                             return Err(LoadError::NoMemory);
                         }
@@ -1304,7 +1311,8 @@ fn load_session_inner(
     let pages = size.div_ceil(PAGE_SIZE);
     let phys = mm::alloc_frames(pages).ok_or(LoadError::NoMemory)?;
     let Some(base) = mm::session::alloc_session_image_va(pages) else {
-        mm::free_frames(phys, pages);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(phys, pages) };
         return Err(LoadError::NoMemory);
     };
     let entry = base + u64::from(h.entry_rva);
@@ -1316,12 +1324,14 @@ fn load_session_inner(
         .and_then(|()| nk_pe::relocate(mem, &h, base))
     {
         mm::session::free_session_image_va(base, pages);
-        mm::free_frames(phys, pages);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(phys, pages) };
         return Err(LoadError::Pe(e));
     }
     let Some(view) = map_view(phys, pages, |rva| pe.page_flags(rva)) else {
         mm::session::free_session_image_va(base, pages);
-        mm::free_frames(phys, pages);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(phys, pages) };
         return Err(LoadError::NoMemory);
     };
     let entered = Module::new(
@@ -1339,7 +1349,8 @@ fn load_session_inner(
     if !entered {
         unmap_view(view, pages);
         mm::session::free_session_image_va(base, pages);
-        mm::free_frames(phys, pages);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(phys, pages) };
         return Err(LoadError::TooMany);
     }
 
@@ -1485,12 +1496,14 @@ fn load_session_inner(
         Err(e) => {
             rollback_pending(pending);
             for pa in first_priv_frames {
-                mm::free_frames(pa, 1);
+                // SAFETY: physical frames are unmapped and no longer referenced.
+                unsafe { mm::free_frames(pa, 1) };
             }
             MODULES.lock().remove(base);
             unmap_view(view, pages);
             mm::session::free_session_image_va(base, pages);
-            mm::free_frames(phys, pages);
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe { mm::free_frames(phys, pages) };
             for &lib in &held {
                 drop_importer(lib);
             }
@@ -1500,12 +1513,14 @@ fn load_session_inner(
     if let Err(err) = commit_pending(pending) {
         mm::session::unmap_session_image_range(pdpt, base, pages);
         for pa in first_priv_frames {
-            mm::free_frames(pa, 1);
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe { mm::free_frames(pa, 1) };
         }
         MODULES.lock().remove(base);
         unmap_view(view, pages);
         mm::session::free_session_image_va(base, pages);
-        mm::free_frames(phys, pages);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(phys, pages) };
         for &lib in &held {
             drop_importer(lib);
         }
@@ -1560,7 +1575,8 @@ fn release(image: &Image, quarantine_va: bool) {
             map::free_va(image.base, image.pages);
         }
     }
-    mm::free_frames(image.phys, image.pages);
+    // SAFETY: physical frames are unmapped and no longer referenced.
+    unsafe { mm::free_frames(image.phys, image.pages) };
     for &library in &image.libraries {
         drop_importer(library);
     }

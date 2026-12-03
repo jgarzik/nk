@@ -25,17 +25,34 @@ pub fn map_top(ram_top: u64) -> u64 {
 pub const NEEDS_IDENTITY_MAP: bool = false;
 
 pub fn pt_arch(info: &mut BootInfo) -> Result<PtArch, &'static str> {
-    let (el, mair): (u64, u64);
-    // SAFETY: reading two system registers has no side effects.
+    let raw_el: u64;
+    // SAFETY: reading `CurrentEL` has no side effects.
     unsafe {
-        core::arch::asm!("mrs {}, CurrentEL", "mrs {}, mair_el1", out(reg) el, out(reg) mair);
+        core::arch::asm!("mrs {}, CurrentEL", out(reg) raw_el);
     }
-    if el >> 2 != 1 {
-        return Err("firmware is not running at EL1");
-    }
+    let mair: u64 = match raw_el >> 2 {
+        1 => {
+            let v: u64;
+            // SAFETY: at EL1, reading `MAIR_EL1` has no side effects.
+            unsafe { core::arch::asm!("mrs {}, mair_el1", out(reg) v) };
+            v
+        }
+        2 => {
+            let (hcr, v): (u64, u64);
+            // SAFETY: at EL2, reading `HCR_EL2` and `MAIR_EL2` has no side effects.
+            unsafe {
+                core::arch::asm!("mrs {}, hcr_el2", "mrs {}, mair_el2", out(reg) hcr, out(reg) v);
+            }
+            if hcr & (1 << 34) != 0 {
+                return Err("firmware runs at EL2 with VHE (HCR_EL2.E2H) enabled");
+            }
+            v
+        }
+        _ => return Err("firmware is not running at EL1 or EL2"),
+    };
     let arch = pt::Aarch64::from_mair(mair).map_err(|e| match e {
-        MairError::NoNormal => "MAIR_EL1 has no write-back normal memory attribute",
-        MairError::NoDevice => "MAIR_EL1 has no device memory attribute",
+        MairError::NoNormal => "MAIR has no write-back normal memory attribute",
+        MairError::NoDevice => "MAIR has no device memory attribute",
     })?;
     info.mair_normal = arch.mair_normal;
     info.mair_device = arch.mair_device;
@@ -47,13 +64,80 @@ pub fn pt_arch(info: &mut BootInfo) -> Result<PtArch, &'static str> {
 const TCR_T1_MASK: u64 = 0xFFFF_0000;
 const TCR_T1: u64 = (16 << 16) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30);
 
-/// Install the kernel's page tables in TTBR1 and jump to its entry point.
+/// ARMv8 `SCTLR_EL1` RES1 bits (LSMAOE, nTLSMD, SPAN, EIS, TSCXT, EOS).
+const SCTLR_EL1_RES1: u64 = 0x30D0_0800;
+/// `SCTLR_EL2` enable bits preserved into `SCTLR_EL1` (M | C | I).
+const SCTLR_MMU_CACHE_MASK: u64 = (1 << 0) | (1 << 2) | (1 << 12);
+/// `SPSR_EL2` value for dropping to EL1h with DAIF masked.
+const SPSR_EL1H_MASKED: u64 = 0x3C5;
+
+/// Install the kernel's page tables in TTBR1 and jump to its entry point
+/// at EL1 (dropping from EL2 via `eret` when bare-metal firmware boots the
+/// loader at EL2, `PORT-5`).
 ///
 /// # Safety
 /// Boot services must have been exited. `root` must map `entry` executable
 /// and `stack` writable in the high half; `info` is passed to the kernel as
 /// its only argument.
 pub unsafe fn enter(root: u64, entry: u64, stack: u64, info: u64) -> ! {
+    let raw_el: u64;
+    // SAFETY: reading `CurrentEL` has no side effects.
+    unsafe { core::arch::asm!("mrs {}, CurrentEL", out(reg) raw_el) };
+    if raw_el >> 2 == 2 {
+        // SAFETY: per the contract above. Configure EL1 translation, timer,
+        // FP/SIMD, and AArch64 execution state from EL2 (non-VHE) while
+        // preserving firmware's live MAIR/TTBR0/MMU+cache settings, then
+        // `eret` straight into `entry` at EL1h with `x0 = info` and `sp = stack`.
+        unsafe {
+            core::arch::asm!(
+                "msr daifset, #0xf",
+                "mrs x9, mair_el2",
+                "msr mair_el1, x9",
+                "mrs x9, ttbr0_el2",
+                "msr ttbr0_el1, x9",
+                "msr ttbr1_el1, x1",
+                // Copy T0 fields [15:0] and move PS [18:16] -> IPS [34:32],
+                // then install NK's T1 fields [31:16].
+                "mrs x9, tcr_el2",
+                "and x10, x9, #0xffff",
+                "ubfx x11, x9, #16, #3",
+                "orr x10, x10, x11, lsl #32",
+                "orr x10, x10, x6",
+                "msr tcr_el1, x10",
+                // Preserve M, C, I from SCTLR_EL2 over SCTLR_EL1 RES1 bits.
+                "mrs x9, sctlr_el2",
+                "and x9, x9, x7",
+                "orr x9, x9, x8",
+                "msr sctlr_el1, x9",
+                // Enable AArch64 at EL1 (`HCR_EL2.RW = 1`), timer & FP access.
+                "mov x9, #(1 << 31)",
+                "msr hcr_el2, x9",
+                "mov x9, #3",
+                "msr cnthctl_el2, x9",
+                "msr cntvoff_el2, xzr",
+                "msr cptr_el2, xzr",
+                "mov x9, #(3 << 20)",
+                "msr cpacr_el1, x9",
+                "msr sp_el1, x2",
+                "msr elr_el2, x3",
+                "msr spsr_el2, x4",
+                "isb",
+                "tlbi vmalle1",
+                "dsb nsh",
+                "isb",
+                "eret",
+                in("x0") info,
+                in("x1") root,
+                in("x2") stack,
+                in("x3") entry,
+                in("x4") SPSR_EL1H_MASKED,
+                in("x6") TCR_T1,
+                in("x7") SCTLR_MMU_CACHE_MASK,
+                in("x8") SCTLR_EL1_RES1,
+                options(noreturn),
+            )
+        }
+    }
     // SAFETY: per the contract above. Only the TTBR1 half of TCR changes,
     // so the firmware identity map this code runs from is undisturbed.
     unsafe {
