@@ -890,11 +890,21 @@ pub unsafe extern "C" fn NtGetNotificationResourceManager(
         }
         // SAFETY: `rm.notify_event` is live while `rm` is referenced.
         unsafe { ke::wait::KeResetEvent(&raw mut (*rm).notify_event) };
-        // Re-check after reset to avoid lost wakeup.
-        if let Some(n) = {
+        // Re-check after reset to avoid lost wakeup. If more notifications
+        // remain queued after popping one, re-signal `notify_event` so
+        // concurrent multi-waiters on the same RM are not stranded asleep.
+        let (recheck, more) = {
             // SAFETY: `rm` is live.
-            unsafe { (*rm).state.lock().notifications.pop_front() }
-        } {
+            let mut st = unsafe { (*rm).state.lock() };
+            let popped = st.notifications.pop_front();
+            let more = !st.notifications.is_empty();
+            (popped, more)
+        };
+        if let Some(n) = recheck {
+            if more {
+                // SAFETY: `rm.notify_event` is live while `rm` is referenced.
+                unsafe { ke::wait::KeSetEvent(&raw mut (*rm).notify_event, 0, 0) };
+            }
             break Ok(n);
         }
         let step_to = match (to, abs_deadline_interrupt) {
@@ -1971,27 +1981,7 @@ pub unsafe extern "C" fn NtSetInformationEnlistment(
                     Ok(bytes) => {
                         let en = body.cast::<Enlistment>();
                         // SAFETY: `en` is live.
-                        let pst = unsafe {
-                            if !(*en).tx.is_null() && (*en).persisted.load(Ordering::Acquire) {
-                                super::persist_record(
-                                    (*(*en).tx).tm,
-                                    &nk_tm::log::Record::RecoveryInfo {
-                                        en_guid: guid_key(&(*en).guid),
-                                        recovery_info: bytes.clone(),
-                                    },
-                                )
-                            } else {
-                                Ok(())
-                            }
-                        };
-                        match pst {
-                            Ok(()) => {
-                                // SAFETY: `en` is live.
-                                unsafe { *(*en).recovery_info.lock() = bytes };
-                                STATUS_SUCCESS
-                            }
-                            Err(s) => s,
-                        }
+                        unsafe { super::set_recovery_info(en, bytes) }
                     }
                     Err(s) => s,
                 }

@@ -24,6 +24,22 @@ use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::{OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
 
+/// Bind `obj`'s body pointer to `port_id` under `STATE` and signal its `ready`
+/// event outside `STATE` if messages or a disconnect already arrived while the
+/// body pointer was still unset.
+fn bind_port_body(port_id: PortId, obj: &ObRef) {
+    let should_signal = {
+        let mut st = STATE.lock();
+        st.set_port_body(port_id, obj.body());
+        st.engine.has_messages(port_id) || st.engine.is_disconnected(port_id)
+    };
+    if should_signal {
+        let p = obj.body().cast::<AlpcPort>();
+        // SAFETY: `obj` keeps `AlpcPort` alive.
+        unsafe { crate::ke::wait::KeSetEvent(&raw mut (*p).ready, 0, 0) };
+    }
+}
+
 /// Common port creation path for `NtAlpcCreatePort` and legacy `NtCreatePort`.
 ///
 /// # Safety
@@ -87,7 +103,7 @@ pub(super) unsafe fn create_port_with_params(
     {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    STATE.lock().set_port_body(port_id, obj.body());
+    bind_port_body(port_id, &obj);
 
     let (target_ref, existed) = if !name.is_empty() {
         // SAFETY: `obj` is a fresh named `ALPC_PORT_TYPE` object.
@@ -301,11 +317,12 @@ pub(super) fn connect_core(req: ConnectRequest<'_>) -> Result<ConnectedPort, NTS
             &mut sender_slot,
         ) {
             Ok((cid, mid, wake)) => {
-                if let (Some(sec_id), Some((sec_ref, sec_off, sec_sz))) =
-                    (pre_sec_id, pending_client_sec.take())
+                if let Some(sec_id) = pre_sec_id
+                    && pending_client_sec.is_some()
                     && let Some(meta) = st.engine.port_meta_mut(cid)
                     && meta.sections.len() < MAX_PORT_SECTIONS
                     && meta.sections.try_reserve(1).is_ok()
+                    && let Some((sec_ref, sec_off, sec_sz)) = pending_client_sec.take()
                 {
                     meta.sections.push(AlpcSection {
                         id: sec_id,
@@ -315,9 +332,6 @@ pub(super) fn connect_core(req: ConnectRequest<'_>) -> Result<ConnectedPort, NTS
                         writable: true,
                         remote_view_base: 0,
                     });
-                } else if let Some((sec_ref, sec_off, sec_sz)) = pending_client_sec.take() {
-                    // Put back so it drops outside `STATE.lock()`.
-                    pending_client_sec = Some((sec_ref, sec_off, sec_sz));
                 }
                 if is_async {
                     if msg_ctx != 0 {
@@ -347,7 +361,7 @@ pub(super) fn connect_core(req: ConnectRequest<'_>) -> Result<ConnectedPort, NTS
             return Err(st);
         }
     };
-    STATE.lock().set_port_body(client_id, client_obj.body());
+    bind_port_body(client_id, &client_obj);
 
     if is_async {
         return Ok(ConnectedPort {
@@ -767,7 +781,7 @@ pub(super) unsafe fn finish_accept_server_port(
                 return st;
             }
         };
-        STATE.lock().set_port_body(srv_id, srv_obj.body());
+        bind_port_body(srv_id, &srv_obj);
         let h = match open_port_handle(srv_obj.body(), PORT_ALL_ACCESS, oa_attrs, mode) {
             Ok(h) => h,
             Err(st) => {

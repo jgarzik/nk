@@ -54,6 +54,12 @@ struct MountedHive {
     next_log: u8,
     dirty: bool,
     generation: u64,
+    /// `HIVE_WRITE_SEQ` snapshot captured under `HIVE.read()` when
+    /// `last_flushed` was serialized. Any hive mutation increments
+    /// `HIVE_WRITE_SEQ` while still holding `HIVE.lock()`, closing the
+    /// durability gap between releasing `HIVE` and acquiring `MOUNTS` in
+    /// [`mark_dirty`].
+    flushed_write_seq: u64,
     last_flushed: Option<Vec<u8>>,
 }
 
@@ -66,8 +72,18 @@ static FLUSH_LOCK: PushLock<()> = PushLock::ranked(crate::ex::pushlock::PassiveR
 /// held across filesystem I/O or hive serialization (see `doc/LOCKING.md`).
 static MOUNTS: PushLock<Vec<MountedHive>> =
     PushLock::ranked(crate::ex::pushlock::PassiveRank::CmMounts, Vec::new());
+/// Monotonic counter incremented under `HIVE.lock()` on every hive mutation.
+static HIVE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 static NEXT_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
 static REGISTRY_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+/// Record that a mutation occurred under `HIVE.lock()` before releasing `HIVE`
+/// so concurrent `NtFlushKey` / `NtUnloadKey2` calls never skip flushing a
+/// mutation whose [`mark_dirty`] has not yet acquired [`MOUNTS`].
+#[inline]
+pub(super) fn bump_write_seq() {
+    HIVE_WRITE_SEQ.fetch_add(1, Ordering::Release);
+}
 
 fn require_privilege(luid: u64, mode: i8) -> Result<(), NTSTATUS> {
     let ok = crate::se::access::SeSinglePrivilegeCheck(
@@ -367,7 +383,10 @@ fn update_hivelist(reg_path: &str, file_path: Option<&str>) {
                 return;
             };
             match hive.create(ctrl_key, &wide("hivelist")) {
-                Ok((k, _)) => k,
+                Ok((k, _)) => {
+                    bump_write_seq();
+                    k
+                }
                 Err(_) => return,
             }
         }
@@ -382,9 +401,12 @@ fn update_hivelist(reg_path: &str, file_path: Option<&str>) {
             }
             bytes.extend_from_slice(&0u16.to_le_bytes());
             let _ = hive.set_value(key, &vname, REG_SZ, &bytes);
+            bump_write_seq();
         }
         None => {
-            let _ = hive.delete_value(key, &vname);
+            if hive.delete_value(key, &vname).is_ok() {
+                bump_write_seq();
+            }
         }
     }
 }
@@ -507,10 +529,11 @@ fn load_hive_internal(
     let (staged, staged_root) = stage_regf_image(&primary)?;
 
     let target = create_path_under_root(&rel)?;
-    {
+    let graft_write_seq = {
         let mut hive = HIVE.lock();
         hive.graft(target, &staged, staged_root).map_err(status)?;
-    }
+        HIVE_WRITE_SEQ.fetch_add(1, Ordering::AcqRel) + 1
+    };
     let canonical_reg = format!("\\REGISTRY\\{}", rel.to_ascii_uppercase());
     // When crash recovery replayed `.LOG1`/`.LOG2` in memory, the on-disk primary
     // file is still dirty: leave `last_flushed = None`, mark `dirty = true`, and
@@ -534,6 +557,7 @@ fn load_hive_internal(
             existing.next_log = next_log;
             existing.dirty = dirty;
             existing.generation = u64::from(dirty);
+            existing.flushed_write_seq = if dirty { 0 } else { graft_write_seq };
             existing.last_flushed = last_flushed;
         } else {
             mounts.push(MountedHive {
@@ -545,6 +569,7 @@ fn load_hive_internal(
                 next_log,
                 dirty,
                 generation: u64::from(dirty),
+                flushed_write_seq: if dirty { 0 } else { graft_write_seq },
                 last_flushed,
             });
         }
@@ -554,21 +579,25 @@ fn load_hive_internal(
 }
 
 /// Flush a single mounted hive containing `key`. Caller must hold `FLUSH_LOCK`.
-fn flush_mount_locked(key: KeyId) -> NTSTATUS {
+/// Returns `Ok(write_seq)` where `write_seq` is the `HIVE_WRITE_SEQ` value
+/// captured under `HIVE.read()` when the flushed image was serialized (or
+/// verified clean).
+fn flush_mount_locked(key: KeyId) -> Result<u64, NTSTATUS> {
     // Snapshot mount metadata briefly under `MOUNTS.read()` + `HIVE.read()` —
     // never serialize or clone large buffers while holding `MOUNTS` + `HIVE`.
     let meta = {
         let mounts = MOUNTS.read();
         let hive = HIVE.read();
+        let cur_write_seq = HIVE_WRITE_SEQ.load(Ordering::Acquire);
         let mount = mounts
             .iter()
             .filter(|m| hive.is_descendant(m.root, key))
             .max_by_key(|m| m.reg_path.len());
         let Some(m) = mount else {
-            return STATUS_SUCCESS;
+            return Ok(cur_write_seq);
         };
-        if !m.dirty && m.last_flushed.is_some() {
-            return STATUS_SUCCESS;
+        if !m.dirty && m.last_flushed.is_some() && m.flushed_write_seq == cur_write_seq {
+            return Ok(cur_write_seq);
         }
         let log_suffix = if m.next_log == 0 { ".LOG1" } else { ".LOG2" };
         let log_path = format!("{}{log_suffix}", m.file_path);
@@ -585,12 +614,14 @@ fn flush_mount_locked(key: KeyId) -> NTSTATUS {
 
     let (mount_id, root, file_path, log_path, prev_seq, new_seq, snap_gen) = meta;
 
-    // Serialize under `HIVE.read()` only (without holding `MOUNTS`).
-    let new_image = {
+    // Serialize under `HIVE.read()` only (without holding `MOUNTS`), capturing
+    // the exact `HIVE_WRITE_SEQ` corresponding to `new_image`.
+    let (new_image, ser_write_seq) = {
         let hive = HIVE.read();
+        let seq = HIVE_WRITE_SEQ.load(Ordering::Acquire);
         match save::save(&hive, root, new_seq) {
-            Ok(bytes) => bytes,
-            Err(e) => return save_err(e),
+            Ok(bytes) => (bytes, seq),
+            Err(e) => return Err(save_err(e)),
         }
     };
 
@@ -626,7 +657,7 @@ fn flush_mount_locked(key: KeyId) -> NTSTATUS {
                 m.last_flushed = None;
             }
         }
-        return st;
+        return Err(st);
     }
 
     let mut mounts = MOUNTS.lock();
@@ -636,20 +667,26 @@ fn flush_mount_locked(key: KeyId) -> NTSTATUS {
     {
         m.sequence = new_seq;
         m.next_log ^= 1;
+        m.flushed_write_seq = ser_write_seq;
         // Only clear `dirty` if no concurrent mutation bumped `generation`
-        // since we captured `snap_gen` before serializing `new_image`.
+        // since we captured `snap_gen` before serializing `new_image`. Any
+        // mutation that completed after `ser_write_seq` but has not yet run
+        // `mark_dirty` is still caught by `flushed_write_seq != HIVE_WRITE_SEQ`.
         if m.generation == snap_gen {
             m.dirty = false;
         }
         m.last_flushed = Some(new_image);
     }
-    STATUS_SUCCESS
+    Ok(ser_write_seq)
 }
 
 /// Flush a single mounted hive by its `root` (or any descendant) `KeyId`.
 fn flush_mount_by_key(key: KeyId) -> NTSTATUS {
     let _guard = FLUSH_LOCK.lock();
-    flush_mount_locked(key)
+    match flush_mount_locked(key) {
+        Ok(_) => STATUS_SUCCESS,
+        Err(st) => st,
+    }
 }
 
 /// True once `\Registry\Machine\DRIVERS` has been loaded from `\SystemRoot`.
@@ -694,6 +731,7 @@ pub extern "C" fn NtInitializeRegistry(_boot_condition: u16) -> NTSTATUS {
         update_hivelist("\\REGISTRY\\MACHINE\\HARDWARE", Some(""));
         if !super::is_winpe() {
             let sys_path = "\\SystemRoot\\System32\\Config\\SYSTEM";
+            let _flush_guard = FLUSH_LOCK.lock();
             let sys_key = {
                 let hive = HIVE.read();
                 hive.open(KeyId::from_index(0), &wide("MACHINE\\SYSTEM"))
@@ -714,6 +752,8 @@ pub extern "C" fn NtInitializeRegistry(_boot_condition: u16) -> NTSTATUS {
                                             kprintln!(
                                                 "cm: failed to graft recovered SYSTEM hive: {e:?}"
                                             );
+                                        } else {
+                                            bump_write_seq();
                                         }
                                     }
                                     Err(st) => {
@@ -745,6 +785,7 @@ pub extern "C" fn NtInitializeRegistry(_boot_condition: u16) -> NTSTATUS {
                             // Mark dirty so the first NtFlushKey persists boot/overlay state.
                             dirty: true,
                             generation: 1,
+                            flushed_write_seq: 0,
                             last_flushed,
                         });
                     }
@@ -752,7 +793,7 @@ pub extern "C" fn NtInitializeRegistry(_boot_condition: u16) -> NTSTATUS {
                 update_hivelist("\\REGISTRY\\MACHINE\\SYSTEM", Some(sys_path));
                 // Flush SYSTEM immediately once writable so boot/BootExecute
                 // mutations and `hivelist` updates reach disk + `.LOG1`.
-                let _ = flush_mount_by_key(root);
+                let _ = flush_mount_locked(root);
             }
         }
 
@@ -1007,18 +1048,31 @@ pub unsafe extern "C" fn NtUnloadKey2(
         return STATUS_INVALID_PARAMETER;
     }
 
-    // Flush before unloading; abort if flushing fails so dirty state is not lost.
-    let flush_st = flush_mount_locked(key);
-    if !nt_success(flush_st) {
-        return flush_st;
-    }
-
+    // Flush before unloading; abort if flushing fails so dirty state is not
+    // lost. Re-check `HIVE_WRITE_SEQ` under `HIVE.lock()` before removing the
+    // subtree so a concurrent mutation in the flush-to-unload window cannot be
+    // silently dropped without reaching disk.
     let force = (flags & REG_FORCE_UNLOAD) != 0;
-    {
+    const MAX_UNLOAD_RETRIES: usize = 8;
+    let mut removed = false;
+    for _ in 0..MAX_UNLOAD_RETRIES {
+        let flushed_seq = match flush_mount_locked(key) {
+            Ok(seq) => seq,
+            Err(st) => return st,
+        };
         let mut hive = HIVE.lock();
+        if HIVE_WRITE_SEQ.load(Ordering::Acquire) != flushed_seq {
+            continue;
+        }
         if let Err(e) = hive.remove_subtree(key, force) {
             return status(e);
         }
+        bump_write_seq();
+        removed = true;
+        break;
+    }
+    if !removed {
+        return STATUS_CANNOT_DELETE;
     }
 
     let removed_reg = {

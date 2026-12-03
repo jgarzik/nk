@@ -47,12 +47,14 @@ use nk_ntabi::ke::KEVENT;
 pub enum PassiveRank {
     /// Registry flush serializer (`cm::hive::FLUSH_LOCK`).
     CmFlush = 1,
-    /// Registry mounted-hive table (`cm::hive::MOUNTS`).
-    CmMounts = 2,
-    /// In-memory registry hive tree (`cm::HIVE`).
-    CmHive = 3,
     /// KTM persistent log-file serializer (`tm::TransactionManager::log_lock`).
-    TmLog = 4,
+    /// Ordered strictly before `CmMounts`/`CmHive` because WAL I/O enters
+    /// filesystem drivers that may query the registry.
+    TmLog = 2,
+    /// Registry mounted-hive table (`cm::hive::MOUNTS`).
+    CmMounts = 3,
+    /// In-memory registry hive tree (`cm::HIVE`).
+    CmHive = 4,
     /// RAW filesystem volume state (`io::raw::Vcb::state`).
     RawVcb = 5,
     /// Wait completion packet associate/cancel serializer (`ex::tp::WaitCompletionPacket::op_lock`).
@@ -113,9 +115,9 @@ impl PassiveRank {
     const fn ordinal(self) -> usize {
         match self {
             PassiveRank::CmFlush => 0,
-            PassiveRank::CmMounts => 1,
-            PassiveRank::CmHive => 2,
-            PassiveRank::TmLog => 3,
+            PassiveRank::TmLog => 1,
+            PassiveRank::CmMounts => 2,
+            PassiveRank::CmHive => 3,
             PassiveRank::RawVcb => 4,
             PassiveRank::WcpOp => 5,
             PassiveRank::EtwDelivery => 6,
@@ -150,9 +152,9 @@ impl PassiveRank {
 const _: () = {
     const ALL: &[PassiveRank] = &[
         PassiveRank::CmFlush,
+        PassiveRank::TmLog,
         PassiveRank::CmMounts,
         PassiveRank::CmHive,
-        PassiveRank::TmLog,
         PassiveRank::RawVcb,
         PassiveRank::WcpOp,
         PassiveRank::EtwDelivery,

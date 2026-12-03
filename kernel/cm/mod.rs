@@ -136,7 +136,14 @@ static HIVE: PushLock<Hive> =
 pub(crate) unsafe fn set_key_security(body: *mut u8, bytes: &[u8]) -> NTSTATUS {
     // SAFETY: per the contract, `body` stores the key's `KeyId` index.
     let key = KeyId::from_index(unsafe { body.cast::<usize>().read() });
-    let res = HIVE.lock().set_security(key, bytes);
+    let res = {
+        let mut hive = HIVE.lock();
+        let res = hive.set_security(key, bytes);
+        if res.is_ok() {
+            hive::bump_write_seq();
+        }
+        res
+    };
     match res {
         Ok(()) => {
             hive::mark_dirty(key);
@@ -835,6 +842,9 @@ pub fn write(path: &str, values: &[(&str, u32, &[u8])]) -> Result<(), NTSTATUS> 
         }
     }
     let set = (!values.is_empty()).then(|| notify::changed(&hive, key, CHANGE_LAST_SET));
+    if new || !values.is_empty() {
+        hive::bump_write_seq();
+    }
     drop(hive);
     if new || !values.is_empty() {
         hive::mark_dirty(key);
@@ -1065,6 +1075,9 @@ pub fn delete_tree(path: &str) -> Result<(), NTSTATUS> {
     });
     let dirty_parent = deleted.ok();
     let met = dirty_parent.map(|parent| notify::changed(&hive, parent, CHANGE_NAME));
+    if dirty_parent.is_some() {
+        hive::bump_write_seq();
+    }
     drop(hive);
     if let Some(parent) = dirty_parent {
         hive::mark_dirty(parent);
@@ -1092,6 +1105,9 @@ pub fn delete_value(path: &str, name: &str) {
             let _ = hive.set_last_write(key, now);
             Some((key, notify::changed(&hive, key, CHANGE_LAST_SET)))
         });
+    if changed_key.is_some() {
+        hive::bump_write_seq();
+    }
     drop(hive);
     if let Some((key, met)) = changed_key {
         hive::mark_dirty(key);
@@ -1121,6 +1137,9 @@ pub extern "C" fn NtDeleteKey(key_handle: *mut c_void) -> NTSTATUS {
     let met = deleted
         .ok()
         .map(|parent| notify::changed(&hive, parent, CHANGE_NAME));
+    if deleted.is_ok() {
+        hive::bump_write_seq();
+    }
     drop(hive);
     if let Ok(parent) = deleted {
         hive::mark_dirty(parent);
@@ -1518,6 +1537,9 @@ fn create_below_id(
     };
     hive.opened(key);
     let met = new.then(|| new_key_seen(&hive, key));
+    if new {
+        hive::bump_write_seq();
+    }
     drop(hive);
     if new {
         hive::mark_dirty(key);
@@ -1538,6 +1560,9 @@ fn set_value(key: KeyId, name: &[u16], kind: u32, data: &[u8]) -> NTSTATUS {
     let met = set
         .is_ok()
         .then(|| notify::changed(&hive, key, CHANGE_LAST_SET));
+    if set.is_ok() {
+        hive::bump_write_seq();
+    }
     drop(hive);
     if set.is_ok() {
         hive::mark_dirty(key);
@@ -1561,6 +1586,9 @@ fn delete_value_of(key: KeyId, name: &[u16]) -> NTSTATUS {
     let met = deleted
         .is_ok()
         .then(|| notify::changed(&hive, key, CHANGE_LAST_SET));
+    if deleted.is_ok() {
+        hive::bump_write_seq();
+    }
     drop(hive);
     if deleted.is_ok() {
         hive::mark_dirty(key);
@@ -1860,7 +1888,7 @@ pub unsafe extern "C" fn NtEnumerateKey(
     };
     let key = held.key();
     let format = |out: &mut [u8]| {
-        let hive = HIVE.lock();
+        let hive = HIVE.read();
         let subkey = hive
             .subkey(key, index as usize)
             .map_err(status)?
@@ -1922,7 +1950,7 @@ pub unsafe extern "C" fn NtQueryKey(
     };
     let key = held.key();
     let format = |out: &mut [u8]| {
-        let hive = HIVE.lock();
+        let hive = HIVE.read();
         let info = hive.info(key).map_err(status)?;
         Ok(match class {
             KEY_BASIC | KEY_NODE | KEY_FULL => key_information(class, &info, out),
@@ -1967,7 +1995,7 @@ pub unsafe extern "C" fn NtEnumerateValueKey(
     };
     let key = held.key();
     let format = |out: &mut [u8]| {
-        let hive = HIVE.lock();
+        let hive = HIVE.read();
         let (name, kind, data) = hive
             .value_at(key, index as usize)
             .map_err(status)?
@@ -2013,7 +2041,7 @@ pub unsafe extern "C" fn NtQueryValueKey(
         Err(status) => return status,
     };
     let format = |out: &mut [u8]| {
-        let hive = HIVE.lock();
+        let hive = HIVE.read();
         let (stored_name, kind, data) = hive.value(key, &name).map_err(status)?;
         Ok(value_information(class, stored_name, kind, data, out))
     };
@@ -2141,7 +2169,7 @@ pub unsafe extern "C" fn NtQueryMultipleValueKey(
     let key = held.key();
     let mut packed = Vec::new();
     {
-        let hive = HIVE.lock();
+        let hive = HIVE.read();
         for (i, n) in names.iter().enumerate() {
             let (_, kind, data) = match hive.value(key, n) {
                 Ok(v) => v,
