@@ -1,10 +1,11 @@
-//! The System process: the one process there is.
+//! Process objects (`EPROCESS`): the System process (PID 4) and user-mode
+//! processes created via `NtCreateUserProcess` / `NtCreateProcessEx`.
 //!
-//! Every thread belongs to it. Its block has `EPROCESS`'s size and
-//! Windows' layout for the fields NK keeps; the rest is zero. It is made
-//! before the first thread and never goes away, so threads point at it
-//! without counting references. It holds the SYSTEM token
-//! (`se::token`), the only token there is.
+//! Each process block has `EPROCESS`'s Windows 10 22H2 size and field offsets
+//! for every kernel-exported field, plus an owned [`AddressSpace`], handle
+//! table, primary token (`se::token`), job pointer, exit rundown protection,
+//! and session ID. The System process is created before the first thread with
+//! the SYSTEM token and lives for the duration of the boot.
 
 #![allow(non_snake_case, non_upper_case_globals)]
 
@@ -2463,8 +2464,10 @@ mod embedded_tests {
         if s1.unmap_page(TEST_VA) != Some(f1) || s2.unmap_page(TEST_VA) != Some(f2) {
             return Err("F7: unmap_page did not return the mapped frame");
         }
-        mm::free_frames(f1, 1);
-        mm::free_frames(f2, 1);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(f1, 1) };
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(f2, 1) };
         drop(p2);
         drop(p1);
         if mm::free_frame_count() != frames_before {

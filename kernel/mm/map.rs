@@ -385,7 +385,8 @@ pub fn low_half_test() -> Result<usize, &'static str> {
     }
     let frame = alloc_frames(1).ok_or("no frames")?;
     let stray = translate(frame);
-    super::free_frames(frame, 1);
+    // SAFETY: physical frames are unmapped and no longer referenced.
+    unsafe { super::free_frames(frame, 1) };
     if stray.is_some() {
         return Err("ordinary memory is mapped at its physical address");
     }
@@ -442,7 +443,8 @@ pub fn self_test() -> Result<(), &'static str> {
     if translate(phys_to_virt(pa) as u64) != Some(pa) {
         return Err("direct map translation is wrong");
     }
-    super::free_frames(pa, 2);
+    // SAFETY: physical frames are unmapped and no longer referenced.
+    unsafe { super::free_frames(pa, 2) };
     // SAFETY: unmapped above; the test's own range.
     unsafe { free_va(va, 2) };
     if alloc_va(2) != Some(va) {

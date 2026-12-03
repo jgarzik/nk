@@ -6,7 +6,7 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 Documents the kernel infrastructure that lets unmodified Windows 10 22H2 display, window-system, and console binaries (`watchdog.sys`, `dxgkrnl.sys`, `BasicDisplay.sys`, `BasicRender.sys`, `win32k*.sys`, `cdd.dll`, `condrv.sys`, `csrss.exe`, `winlogon.exe`, `fontdrvhost.exe`, `conhost.exe`, `cmd.exe`) boot and run interactively over UEFI GOP and USB HID.
 
-- **Kernel implementation:** `kernel/mm/session.rs`, `kernel/ps/{session,win32}.rs`, `kernel/svc/shadow.rs`, `kernel/ke/callback.rs`, `kernel/ldr/mod.rs` (session images), `kernel/rtl/heap.rs` (session heaps), `kernel/io/file.rs` (`try_fast_device_control`, `\Device\ConDrv\Server` sub-paths).
+- **Kernel implementation:** `kernel/mm/session.rs`, `kernel/ps/{session,win32}.rs`, `kernel/svc/shadow.rs`, `kernel/ke/callback.rs`, `kernel/ldr/mod.rs` (session images), `kernel/rtl/heap.rs` (session heaps), `kernel/io/file/` (`try_fast_device_control`, `\Device\ConDrv\Server` sub-paths).
 
 ---
 

@@ -316,7 +316,8 @@ unsafe fn common_buffer(
             // SAFETY: unmapped private reservation.
             unsafe { mm::map::free_va(va, pages) };
         }
-        contig::free(buffer);
+        // SAFETY: contiguous allocation is no longer referenced or used by DMA.
+        unsafe { contig::free(buffer) };
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract.
@@ -435,11 +436,13 @@ unsafe extern "C" fn FreeCommonBuffer(
                 mm::map::unmap(va as u64, pages);
                 mm::map::free_va(va as u64, pages);
             }
-            contig::free(core::ptr::with_exposed_provenance_mut(pool_va));
+            // SAFETY: contiguous allocation is no longer referenced or used by DMA.
+            unsafe { contig::free(core::ptr::with_exposed_provenance_mut(pool_va)) };
             return;
         }
     }
-    contig::free(virtual_address.cast());
+    // SAFETY: contiguous allocation is no longer referenced or used by DMA.
+    unsafe { contig::free(virtual_address.cast()) };
 }
 
 /// `GetDmaAlignment`: a bus master's buffers need none.

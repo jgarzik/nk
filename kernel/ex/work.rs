@@ -406,7 +406,8 @@ pub unsafe extern "C" fn IoAllocateWorkItem(device: *mut DEVICE_OBJECT) -> *mut 
 /// # Safety
 /// `item` came from `IoAllocateWorkItem` and is not queued.
 pub unsafe extern "C" fn IoFreeWorkItem(item: *mut IO_WORKITEM) {
-    let freed = pool::free(item.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let freed = unsafe { pool::free(item.cast()) };
     debug_assert!(freed.is_ok());
 }
 

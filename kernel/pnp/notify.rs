@@ -207,7 +207,8 @@ fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
     for &id in ids {
         call(id, EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE, structure.cast());
     }
-    let _ = pool::free(block);
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(block) };
 }
 
 /// Number of async PnP notification events queued or currently delivering.
@@ -291,7 +292,8 @@ unsafe extern "C" fn drain_queue(parameter: *mut c_void) {
                         }
                         call(id, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, notif.cast());
                     }
-                    let _ = pool::free(block);
+                    // SAFETY: pool block is uniquely owned and no longer referenced.
+                    let _ = unsafe { pool::free(block) };
                 }
             }
         }

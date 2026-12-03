@@ -235,7 +235,8 @@ pub unsafe extern "C" fn IoFreeMdl(mdl: *mut MDL) {
             unmap(mdl);
         }
     }
-    if let Err(e) = pool::free(mdl.cast()) {
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    if let Err(e) = unsafe { pool::free(mdl.cast()) } {
         kd::bugcheck(format_args!("IoFreeMdl: {mdl:p}: {e:?}"));
     }
 }

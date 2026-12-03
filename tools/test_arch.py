@@ -302,6 +302,102 @@ class ArchitectureFitnessTests(unittest.TestCase):
             self.assertIn(phase, VALID_TARGET_PHASES, f"{key}: invalid phase {phase!r}")
             self.assertTrue(reason.strip(), str(key))
 
+    def test_no_zw_calls_inside_nt_syscalls(self) -> None:
+        """`Nt*` syscall handlers must not call `Zw*` wrappers (prevents PreviousMode escalation, SEC-2)."""
+        fn_re = re.compile(r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(Nt[A-Za-z0-9_]+)\s*\(')
+        offenders: list[str] = []
+        for path in sorted((ROOT / "kernel").rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            if rel.startswith("kernel/selftest/"):
+                continue
+            txt = path.read_text(encoding="utf-8")
+            for m in fn_re.finditer(txt):
+                i = txt.find("{", m.end())
+                if i < 0:
+                    continue
+                depth = 0
+                j = i
+                while j < len(txt):
+                    ch = txt[j]
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    j += 1
+                body = re.sub(r"//[^\n]*", "", txt[i:j])
+                body = re.sub(r'"(?:\\.|[^"\\])*"', '""', body)
+                zws = sorted(set(re.findall(r"\b(Zw[A-Z][A-Za-z0-9_]+)\s*\(", body)))
+                if zws:
+                    offenders.append(f"{rel}: {m.group(1)} calls {', '.join(zws)}")
+        self.assertEqual(
+            offenders,
+            [],
+            "Nt* syscall handlers must not invoke Zw* wrappers (PreviousMode escalation risk):\n"
+            + "\n".join(offenders),
+        )
+
+    def test_se_and_ob_layering_boundaries(self) -> None:
+        """`kernel/se/` and `kernel/ob/` must stay decoupled from `crate::io::device` and `crate::cm`."""
+        offenders: list[str] = []
+        for subdir in ("kernel/se", "kernel/ob"):
+            for path in sorted((ROOT / subdir).rglob("*.rs")):
+                rel = path.relative_to(ROOT).as_posix()
+                in_selftest = False
+                for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                    code = line.split("//", 1)[0]
+                    if 'cfg(feature = "selftest")' in code:
+                        in_selftest = True
+                    if in_selftest and rel == "kernel/ob/handle.rs":
+                        continue
+                    for forbidden in ("crate::io::device", "crate::cm"):
+                        if re.search(rf"\b{re.escape(forbidden)}\b", code):
+                            offenders.append(f"{rel}:{lineno}: references {forbidden}")
+        self.assertEqual(
+            offenders,
+            [],
+            "Layering violation in kernel/se or kernel/ob:\n" + "\n".join(offenders),
+        )
+
+    def test_ldr_view_confined_to_seh_and_unwind(self) -> None:
+        """Raw `ldr::view(` must stay confined to SEH/unwind paths; callers use `ldr::with_module_view` (LDR-2)."""
+        allowed = {
+            "kernel/ke/seh.rs",
+            "kernel/ke/unwind.rs",
+        }
+        offenders: list[str] = []
+        for path in sorted((ROOT / "kernel").rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            if rel.startswith("kernel/ldr/") or rel.startswith("kernel/selftest/") or rel in allowed:
+                continue
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                code = line.split("//", 1)[0]
+                if "ldr::view(" in code:
+                    offenders.append(f"{rel}:{lineno}: {code.strip()}")
+        self.assertEqual(
+            offenders,
+            [],
+            "Raw `ldr::view(` used outside SEH/unwind:\n" + "\n".join(offenders),
+        )
+
+    def test_no_raw_obj_kernel_handle_literal(self) -> None:
+        """Use `nk_ntabi::ob::OBJ_KERNEL_HANDLE` instead of raw `0x200` bitmasks in core subsystems."""
+        pat = re.compile(r"&\s*0x0*200\b|\b0x0*200\s*&")
+        offenders: list[str] = []
+        for subdir in ("kernel/tm", "kernel/alpc", "kernel/ps", "kernel/ob"):
+            for path in sorted((ROOT / subdir).rglob("*.rs")):
+                rel = path.relative_to(ROOT).as_posix()
+                for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                    code = line.split("//", 1)[0]
+                    if pat.search(code):
+                        offenders.append(f"{rel}:{lineno}: {code.strip()}")
+        self.assertEqual(
+            offenders,
+            [],
+            "Raw 0x200 OBJ_KERNEL_HANDLE literal found:\n" + "\n".join(offenders),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

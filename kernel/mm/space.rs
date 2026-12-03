@@ -15,7 +15,7 @@
 use super::{PAGE_SIZE, alloc_frames, free_frames, phys_to_virt};
 use crate::arch;
 use crate::ex::pushlock::{PassiveRank, PushLock, ReadGuard, WriteGuard};
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_mm::pt::{self, Arch, MapError, Prot, TableMem};
@@ -72,6 +72,134 @@ impl PageLockState {
 /// Maximum secured ranges (`MmSecureVirtualMemory`) per process.
 const MAX_SECURED_RANGES: usize = 4096;
 
+/// Pre-allocated per-VAD bitmap for `MEM_WRITE_WATCH` dirty-page tracking
+/// (`RUST-3`). Allocated once when the VAD is created so page faults and
+/// working-set trims record dirty pages in O(1) with zero heap allocation.
+pub struct WriteWatchBitmap {
+    base: u64,
+    pages: usize,
+    words: Vec<u64>,
+}
+
+impl WriteWatchBitmap {
+    /// Fallibly allocate a zeroed bitmap covering `[start, end)`.
+    pub fn try_new(start: u64, end: u64) -> Result<Self, nk_ntabi::status::NTSTATUS> {
+        let pages = ((end.saturating_sub(start)) / PAGE_SIZE as u64) as usize;
+        let nwords = pages.div_ceil(64);
+        let mut words = crate::rt::try_vec_with_capacity::<u64>(nwords)?;
+        words.resize(nwords, 0);
+        Ok(Self {
+            base: start,
+            pages,
+            words,
+        })
+    }
+
+    /// Record a write to `page` (O(1), zero heap allocation).
+    #[inline]
+    pub fn mark(&mut self, page: u64) {
+        if page < self.base {
+            return;
+        }
+        let idx = ((page - self.base) / PAGE_SIZE as u64) as usize;
+        if idx < self.pages {
+            self.words[idx >> 6] |= 1u64 << (idx & 63);
+        }
+    }
+
+    /// Clear recorded writes in `[start, end)` (zero heap allocation).
+    pub fn clear_range(&mut self, start: u64, end: u64) {
+        let lo = start.max(self.base);
+        let hi = end.min(self.base + (self.pages as u64) * PAGE_SIZE as u64);
+        if lo >= hi {
+            return;
+        }
+        let first = ((lo - self.base) / PAGE_SIZE as u64) as usize;
+        let last = ((hi - self.base) / PAGE_SIZE as u64) as usize;
+        for idx in first..last {
+            self.words[idx >> 6] &= !(1u64 << (idx & 63));
+        }
+    }
+
+    /// Collect up to `limit` dirty page addresses in `[start, end)` in ascending
+    /// order, optionally clearing each collected bit when `reset` is true.
+    pub fn collect(
+        &mut self,
+        start: u64,
+        end: u64,
+        limit: usize,
+        reset: bool,
+    ) -> Result<Vec<u64>, nk_ntabi::status::NTSTATUS> {
+        let mut out = Vec::new();
+        let lo = start.max(self.base);
+        let hi = end.min(self.base + (self.pages as u64) * PAGE_SIZE as u64);
+        if lo >= hi || limit == 0 {
+            return Ok(out);
+        }
+        let first = ((lo - self.base) / PAGE_SIZE as u64) as usize;
+        let last = ((hi - self.base) / PAGE_SIZE as u64) as usize;
+        let first_word = first >> 6;
+        let last_word = (last - 1) >> 6;
+        for w in first_word..=last_word {
+            let mut bits = self.words[w];
+            if bits == 0 {
+                continue;
+            }
+            if w == first_word {
+                bits &= u64::MAX << (first & 63);
+            }
+            if w == last_word && (last & 63) != 0 {
+                bits &= (1u64 << (last & 63)) - 1;
+            }
+            let mut cleared = 0u64;
+            while bits != 0 {
+                if out.len() >= limit {
+                    if reset && cleared != 0 {
+                        self.words[w] &= !cleared;
+                    }
+                    return Ok(out);
+                }
+                let tz = bits.trailing_zeros();
+                let bit = 1u64 << tz;
+                bits &= !bit;
+                let idx = (w << 6) + tz as usize;
+                let page = self.base + (idx as u64) * PAGE_SIZE as u64;
+                if out.try_reserve(1).is_err() {
+                    return Err(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
+                }
+                out.push(page);
+                cleared |= bit;
+            }
+            if reset && cleared != 0 {
+                self.words[w] &= !cleared;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fallibly slice `[new_start, new_end)` into a fresh bitmap when partial
+    /// `MEM_RELEASE` splits a `MEM_WRITE_WATCH` VAD.
+    pub fn try_slice(
+        &self,
+        new_start: u64,
+        new_end: u64,
+    ) -> Result<Self, nk_ntabi::status::NTSTATUS> {
+        let mut sliced = Self::try_new(new_start, new_end)?;
+        let lo = new_start.max(self.base);
+        let hi = new_end.min(self.base + (self.pages as u64) * PAGE_SIZE as u64);
+        if lo < hi {
+            let first = ((lo - self.base) / PAGE_SIZE as u64) as usize;
+            let last = ((hi - self.base) / PAGE_SIZE as u64) as usize;
+            for idx in first..last {
+                if (self.words[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                    sliced.mark(self.base + (idx as u64) * PAGE_SIZE as u64);
+                }
+            }
+        }
+        Ok(sliced)
+    }
+}
+
 /// Mutable virtual-memory state protected by [`AddressSpace::lock`].
 pub struct AddressSpaceInner {
     pub vads: VadTree,
@@ -82,8 +210,8 @@ pub struct AddressSpaceInner {
     next_secure_id: u64,
     /// Working-set locked pages (`NtLockVirtualMemory` page VA -> lock state).
     pub locked_pages: BTreeMap<u64, PageLockState>,
-    /// Per-VAD written-page sets for `MEM_WRITE_WATCH` private regions (VAD base -> page VAs).
-    pub write_watch: BTreeMap<u64, BTreeSet<u64>>,
+    /// Pre-allocated dirty-page bitmaps for `MEM_WRITE_WATCH` private regions (VAD base -> bitmap).
+    pub write_watch: BTreeMap<u64, WriteWatchBitmap>,
     /// Set once exit-time address-space teardown (`clean_user_mappings`) has run;
     /// subsequent VM syscalls fail with `STATUS_PROCESS_IS_TERMINATING`.
     pub torn_down: bool,
@@ -173,10 +301,11 @@ impl AddressSpaceInner {
         self.locked_pages.retain(|&k, _| !(start..end).contains(&k));
     }
 
-    /// Record a write to `page` inside a `MEM_WRITE_WATCH` VAD rooted at `vad_start`.
+    /// Record a write to `page` inside a `MEM_WRITE_WATCH` VAD rooted at
+    /// `vad_start` (O(1), zero heap allocation on page fault / trim, `RUST-3`).
     pub fn record_write_watch(&mut self, vad_start: u64, page: u64) {
-        if let Some(set) = self.write_watch.get_mut(&vad_start) {
-            set.insert(page);
+        if let Some(bm) = self.write_watch.get_mut(&vad_start) {
+            bm.mark(page);
         }
     }
 }
@@ -631,7 +760,8 @@ impl AddressSpace {
                                     *hi = 0;
                                 }
                                 for &pa in &batch[..*len] {
-                                    free_frames(pa, 1);
+                                    // SAFETY: physical frames are unmapped and no longer referenced.
+                                    unsafe { free_frames(pa, 1) };
                                 }
                                 *len = 0;
                             };
@@ -711,7 +841,8 @@ impl AddressSpace {
         let arch_pt = arch::pt_arch();
         self.root = 0;
         free_subtables(&arch_pt, root, 3, USER_ROOT_SLOTS);
-        free_frames(root, 1);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { free_frames(root, 1) };
     }
 }
 
@@ -801,7 +932,8 @@ impl PruneBatch {
             arch::flush_tlb_range(0, 64);
         }
         for &pa in &self.frames[..self.len] {
-            free_frames(pa, 1);
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe { free_frames(pa, 1) };
         }
         self.len = 0;
     }
@@ -870,6 +1002,7 @@ fn free_subtables(arch_pt: &impl Arch, table: u64, level: u8, slots: usize) {
         }
         let child = arch_pt.addr(entry);
         free_subtables(arch_pt, child, level - 1, 512);
-        free_frames(child, 1);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { free_frames(child, 1) };
     }
 }

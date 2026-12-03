@@ -103,7 +103,8 @@ pub unsafe extern "C" fn IoCreateDevice(
     };
     let Some(default_sd) = crate::se::default_device_sd() else {
         if !vpb.is_null() {
-            let _ = pool::free(vpb.cast());
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { pool::free(vpb.cast()) };
         }
         return STATUS_INSUFFICIENT_RESOURCES;
     };
@@ -115,9 +116,11 @@ pub unsafe extern "C" fn IoCreateDevice(
         ob::object::create_named(&ob::object::DEVICE_TYPE, total, ob::leaf(&name))
     };
     let Some(body) = created else {
-        let _ = pool::free(default_sd);
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(default_sd) };
         if !vpb.is_null() {
-            let _ = pool::free(vpb.cast());
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { pool::free(vpb.cast()) };
         }
         return STATUS_INSUFFICIENT_RESOURCES;
     };

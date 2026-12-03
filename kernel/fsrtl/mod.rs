@@ -796,7 +796,8 @@ pub unsafe extern "C" fn FsRtlDeregisterUncProvider(handle: *mut core::ffi::c_vo
                 crate::ob::object::dereference(dev);
             }
         }
-        let _ = crate::mm::pool::free(handle.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { crate::mm::pool::free(handle.cast()) };
     }
 }
 

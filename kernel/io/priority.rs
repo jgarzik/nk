@@ -175,13 +175,15 @@ pub unsafe extern "C" fn IoAllocateSfioStreamIdentifier(
     if let Some(&(_, data)) = table.iter().find(|&&(s, _)| s == sig) {
         let ptr = core::ptr::with_exposed_provenance_mut(data);
         drop(table);
-        let _ = crate::mm::pool::free(raw);
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { crate::mm::pool::free(raw) };
         set_status(STATUS_SUCCESS);
         return ptr;
     }
     if table.try_reserve(1).is_err() {
         drop(table);
-        let _ = crate::mm::pool::free(raw);
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { crate::mm::pool::free(raw) };
         set_status(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
         return core::ptr::null_mut();
     }
@@ -237,7 +239,8 @@ pub extern "C" fn IoFreeSfioStreamIdentifier(
     };
     match removed {
         Some((_, data)) => {
-            let _ = crate::mm::pool::free(core::ptr::with_exposed_provenance_mut(data));
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { crate::mm::pool::free(core::ptr::with_exposed_provenance_mut(data)) };
             STATUS_SUCCESS
         }
         None => nk_ntabi::status::STATUS_NOT_FOUND,

@@ -684,7 +684,8 @@ pub unsafe extern "C" fn PsRegisterSiloMonitor(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     let Some(slot) = HOST.lock().slots.allocate() else {
-        let freed = pool::free(new.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let freed = unsafe { pool::free(new.cast()) };
         debug_assert!(freed.is_ok());
         return STATUS_INSUFFICIENT_RESOURCES;
     };
@@ -809,7 +810,8 @@ pub unsafe extern "C" fn PsUnregisterSiloMonitor(monitor: *mut c_void) {
     }
     let was_allocated = HOST.lock().slots.free(slot);
     debug_assert!(was_allocated);
-    let freed = pool::free(monitor.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let freed = unsafe { pool::free(monitor.cast()) };
     debug_assert!(freed.is_ok());
 }
 

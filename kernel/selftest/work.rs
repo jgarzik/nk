@@ -57,7 +57,8 @@ fn with_device(
     } else {
         Err("could not create a device object")
     };
-    let _ = pool::free(driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(driver.cast()) };
     result
 }
 
@@ -98,7 +99,8 @@ fn delete_race() -> Result<u64, &'static str> {
     }
     DRIVER.store(driver, core::sync::atomic::Ordering::Release);
     let result = work::delete_race_test(make_device);
-    let _ = pool::free(driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(driver.cast()) };
     result
 }
 

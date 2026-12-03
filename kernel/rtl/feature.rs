@@ -80,7 +80,8 @@ pub unsafe extern "C" fn RtlRegisterFeatureConfigurationChangeNotification(
 pub unsafe extern "C" fn RtlUnregisterFeatureConfigurationChangeNotification(
     registration: *mut c_void,
 ) -> NTSTATUS {
-    if registration.is_null() || pool::free(registration.cast()).is_err() {
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    if registration.is_null() || unsafe { pool::free(registration.cast()) }.is_err() {
         return STATUS_INVALID_PARAMETER;
     }
     STATUS_SUCCESS

@@ -412,7 +412,8 @@ pub unsafe extern "C" fn RtlFreeHeap(
             if let Some(pos) = ptrs.iter().position(|&p| p == addr) {
                 ptrs.swap_remove(pos);
             }
-            let _ = pool::free(base_address.cast());
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { pool::free(base_address.cast()) };
             1
         }
         HeapBacking::Region(reg) => {
@@ -480,7 +481,8 @@ pub unsafe extern "C" fn RtlDestroyHeap(heap_handle: *mut c_void) -> *mut c_void
         }
     };
     for addr in ptrs {
-        let _ = pool::free(core::ptr::with_exposed_provenance_mut(addr));
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(core::ptr::with_exposed_provenance_mut(addr)) };
     }
     core::ptr::null_mut()
 }

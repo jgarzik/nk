@@ -771,19 +771,21 @@ pub unsafe extern "C" fn parse_key(
             }
         }
         if !access_state.is_null() && (ctx.options & REG_OPTION_BACKUP_RESTORE) != 0 {
+            let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
             // SAFETY: `access_state` is a valid `ACCESS_STATE` from `open_by_name`.
-            let as_mut = unsafe { &mut *access_state.cast::<nk_ntabi::se::ACCESS_STATE>() };
-            let priv_rights = backup_restore_rights(
-                ctx.options,
-                as_mut.RemainingDesiredAccess,
-                access_mode,
-                ctx.caller_token,
-            );
+            let remaining = unsafe { (&raw const (*as_ptr).RemainingDesiredAccess).read() };
+            let priv_rights =
+                backup_restore_rights(ctx.options, remaining, access_mode, ctx.caller_token);
             if priv_rights != 0 {
-                as_mut.PreviouslyGrantedAccess |= priv_rights;
-                // Keep `MAXIMUM_ALLOWED` in `RemainingDesiredAccess` so the
-                // DACL check can still accumulate additional allowed rights.
-                as_mut.RemainingDesiredAccess &= !priv_rights;
+                // SAFETY: `access_state` is a valid `ACCESS_STATE`; update via raw pointers
+                // rather than creating `&mut ACCESS_STATE` over a caller-owned struct (`RUST-1`).
+                unsafe {
+                    let prev = (&raw const (*as_ptr).PreviouslyGrantedAccess).read();
+                    (&raw mut (*as_ptr).PreviouslyGrantedAccess).write(prev | priv_rights);
+                    // Keep `MAXIMUM_ALLOWED` in `RemainingDesiredAccess` so the
+                    // DACL check can still accumulate additional allowed rights.
+                    (&raw mut (*as_ptr).RemainingDesiredAccess).write(remaining & !priv_rights);
+                }
             }
         }
     }

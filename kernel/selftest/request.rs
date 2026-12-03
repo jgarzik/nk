@@ -813,7 +813,8 @@ fn partial_mdl_test() -> Result<u32, &'static str> {
         }
         result
     };
-    let _ = pool::free(block);
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(block) };
     result
 }
 

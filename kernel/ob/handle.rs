@@ -1003,13 +1003,15 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
         }
         let force_access_check = handle_attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK != 0;
         let (eff_desired, prev_granted) = if !access_state.is_null() {
-            let as_ref = &*access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+            let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+            let remaining = (&raw const (*as_ptr).RemainingDesiredAccess).read();
+            let prev = (&raw const (*as_ptr).PreviouslyGrantedAccess).read();
             let d = if desired_access != 0 {
                 desired_access
             } else {
-                as_ref.RemainingDesiredAccess
+                remaining
             };
-            (d, as_ref.PreviouslyGrantedAccess)
+            (d, prev)
         } else {
             (desired_access, 0)
         };
@@ -1022,9 +1024,9 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
         ) {
             Ok(g) => {
                 if !access_state.is_null() {
-                    let as_ref = &mut *access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
-                    as_ref.PreviouslyGrantedAccess = g;
-                    as_ref.RemainingDesiredAccess = 0;
+                    let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+                    (&raw mut (*as_ptr).PreviouslyGrantedAccess).write(g);
+                    (&raw mut (*as_ptr).RemainingDesiredAccess).write(0);
                 }
                 g
             }

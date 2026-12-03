@@ -201,7 +201,8 @@ impl PagefileBacking {
                         if charge_on_commit {
                             super::uncharge_commit(1);
                         }
-                        free_frames(pa, 1);
+                        // SAFETY: physical frames are unmapped and no longer referenced.
+                        unsafe { free_frames(pa, 1) };
                     }
                     Action::SwapIn {
                         raw,
@@ -232,7 +233,8 @@ impl PagefileBacking {
                         };
                         let st = super::pagefile::read_page(pf_index, page_offset, pa);
                         if nt_error(st) {
-                            free_frames(pa, 1);
+                            // SAFETY: physical frames are unmapped and no longer referenced.
+                            unsafe { free_frames(pa, 1) };
                             return Err(st);
                         }
                         let frame = pa / PAGE_SIZE as u64;
@@ -262,7 +264,8 @@ impl PagefileBacking {
                             super::pagefile::free_slot(pf_index, page_offset);
                             return Ok(Some(pa));
                         }
-                        free_frames(pa, 1);
+                        // SAFETY: physical frames are unmapped and no longer referenced.
+                        unsafe { free_frames(pa, 1) };
                     }
                 }
             }
@@ -451,7 +454,8 @@ unsafe fn paging_read_file_range(
         }
         Ok(())
     })();
-    free_frames(scratch_pa, 1);
+    // SAFETY: physical frames are unmapped and no longer referenced.
+    unsafe { free_frames(scratch_pa, 1) };
     res
 }
 
@@ -551,7 +555,8 @@ impl ImageBacking {
                 // SAFETY: fresh 4 KiB frame in the direct map.
                 let page_buf = unsafe { &mut *phys_to_virt(pa).cast::<[u8; PAGE_SIZE]>() };
                 if let Err(st) = self.fill_page(idx, page_buf) {
-                    free_frames(pa, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { free_frames(pa, 1) };
                     return Err(st);
                 }
                 let frame = pa / PAGE_SIZE as u64;
@@ -582,7 +587,8 @@ impl ImageBacking {
                 if won {
                     return Ok(pa);
                 }
-                free_frames(pa, 1);
+                // SAFETY: physical frames are unmapped and no longer referenced.
+                unsafe { free_frames(pa, 1) };
             }
         })();
         release_subsection_hold(ss_ptr);
@@ -1903,7 +1909,8 @@ pub(super) fn trim_proto_page(ca: *mut ControlArea, page_idx: u64, pa: u64, dirt
 /// relocated image copy so free it directly.
 fn release_proto_page(ca: *mut ControlArea, page_idx: u64, pa: u64, dirty: bool) {
     if ca.is_null() {
-        free_frames(pa, 1);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { free_frames(pa, 1) };
         return;
     }
     let frame = pa / PAGE_SIZE as u64;
@@ -1956,7 +1963,8 @@ fn release_proto_page(ca: *mut ControlArea, page_idx: u64, pa: u64, dirty: bool)
         super::writer::kick();
     }
     if !is_shared {
-        free_frames(pa, 1);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { free_frames(pa, 1) };
     }
 }
 
@@ -2248,7 +2256,8 @@ pub fn fault_mapped_page(
                 if used_shared {
                     release_proto_page(pf.ca, idx, shared_pa, false);
                 } else {
-                    free_frames(install_pa, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { free_frames(install_pa, 1) };
                 }
                 return UserFault::AccessViolation;
             };
@@ -2257,7 +2266,8 @@ pub fn fault_mapped_page(
                 if used_shared {
                     release_proto_page(pf.ca, idx, shared_pa, false);
                 } else {
-                    free_frames(install_pa, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { free_frames(install_pa, 1) };
                 }
                 return UserFault::Resolved;
             }
@@ -2268,7 +2278,8 @@ pub fn fault_mapped_page(
                 if used_shared {
                     release_proto_page(pf.ca, idx, shared_pa, false);
                 } else {
-                    free_frames(install_pa, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { free_frames(install_pa, 1) };
                 }
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
             }
@@ -2324,7 +2335,8 @@ pub fn fault_mapped_page(
                 // SAFETY: `pa` is our fresh 4 KiB frame in the direct map.
                 let page_buf = unsafe { &mut *phys_to_virt(pa).cast::<[u8; PAGE_SIZE]>() };
                 if let Err(st) = img.fill_page(idx, page_buf) {
-                    free_frames(pa, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { free_frames(pa, 1) };
                     return UserFault::InPageError(st);
                 }
                 let page_rva = (idx * PAGE_SIZE) as u32;
@@ -2333,7 +2345,8 @@ pub fn fault_mapped_page(
                 })
                 .is_err()
                 {
-                    free_frames(pa, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { free_frames(pa, 1) };
                     return UserFault::InPageError(STATUS_INVALID_IMAGE_FORMAT);
                 }
                 let eff = if access == Access::Write && mm_is_cow(mm_prot) {
@@ -2370,7 +2383,8 @@ pub fn fault_mapped_page(
 
             let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) else {
                 if owned_priv {
-                    free_frames(install_pa, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { free_frames(install_pa, 1) };
                 } else {
                     release_proto_page(img.ca, idx as u64, install_pa, false);
                 }
@@ -2384,7 +2398,8 @@ pub fn fault_mapped_page(
             let inner = space.lock();
             if !vad_still_expected(space, &inner, vad, page, expected_raw) {
                 if owned_priv {
-                    free_frames(install_pa, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { free_frames(install_pa, 1) };
                 } else {
                     release_proto_page(img.ca, idx as u64, install_pa, false);
                 }
@@ -2395,7 +2410,8 @@ pub fn fault_mapped_page(
                 .is_err()
             {
                 if owned_priv {
-                    free_frames(install_pa, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { free_frames(install_pa, 1) };
                 } else {
                     release_proto_page(img.ca, idx as u64, install_pa, false);
                 }
@@ -2489,7 +2505,8 @@ pub fn fault_mapped_page(
                 if used_shared {
                     release_proto_page(ca, file_page, shared_pa, false);
                 } else {
-                    free_frames(install_pa, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { free_frames(install_pa, 1) };
                 }
                 return UserFault::AccessViolation;
             };
@@ -2499,7 +2516,8 @@ pub fn fault_mapped_page(
                 if used_shared {
                     release_proto_page(ca, file_page, shared_pa, false);
                 } else {
-                    free_frames(install_pa, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { free_frames(install_pa, 1) };
                 }
                 return UserFault::Resolved;
             }
@@ -2510,7 +2528,8 @@ pub fn fault_mapped_page(
                 if used_shared {
                     release_proto_page(ca, file_page, shared_pa, false);
                 } else {
-                    free_frames(install_pa, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { free_frames(install_pa, 1) };
                 }
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
             }

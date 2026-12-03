@@ -184,7 +184,8 @@ pub unsafe fn release(vpb: *mut VPB) {
     };
     dismount(volume);
     if free_vpb {
-        let _ = crate::mm::pool::free(vpb.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { crate::mm::pool::free(vpb.cast()) };
     }
 }
 
@@ -292,11 +293,13 @@ pub unsafe fn dismount_raw(vpb: *mut VPB) -> NTSTATUS {
         }
     };
     if !swapped {
-        let _ = crate::mm::pool::free(fresh.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { crate::mm::pool::free(fresh.cast()) };
     }
     dismount(volume);
     if free_vpb {
-        let _ = crate::mm::pool::free(vpb.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { crate::mm::pool::free(vpb.cast()) };
     }
     STATUS_SUCCESS
 }

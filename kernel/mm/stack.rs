@@ -44,12 +44,14 @@ pub fn alloc_sized(bytes: usize) -> Option<Stack> {
         let mapped = alloc_frames(1).is_some_and(|frame| {
             let ok = map::map(va, frame, 1, Prot::RW).is_ok();
             if !ok {
-                free_frames(frame, 1);
+                // SAFETY: `frame` was just allocated and never mapped.
+                unsafe { free_frames(frame, 1) };
             }
             ok
         });
         if !mapped {
-            release(stack, page);
+            // SAFETY: `stack` was never returned or used by any thread.
+            unsafe { release(stack, page) };
             return None;
         }
     }
@@ -58,13 +60,18 @@ pub fn alloc_sized(bytes: usize) -> Option<Stack> {
 
 /// Unmap the first `mapped_pages` pages of `stack`, free their frames and give
 /// back the address space (including the `KERNEL_STACK_SIZE` guard below `base`).
-fn release(stack: Stack, mapped_pages: usize) {
+///
+/// # Safety
+/// Nothing is running on or referencing `stack`.
+unsafe fn release(stack: Stack, mapped_pages: usize) {
     for page in 0..mapped_pages {
         let va = stack.base + (page * PAGE_SIZE) as u64;
         if let Some(frame) = map::translate(va) {
             // SAFETY: the stack's thread is gone, or never ran on it.
-            unsafe { map::unmap(va, 1) };
-            free_frames(frame, 1);
+            unsafe {
+                map::unmap(va, 1);
+                free_frames(frame, 1);
+            }
         }
     }
     let stack_pages = ((stack.top - stack.base) as usize) / PAGE_SIZE;
@@ -73,9 +80,14 @@ fn release(stack: Stack, mapped_pages: usize) {
 }
 
 /// Free a stack from [`alloc`] or [`alloc_sized`]. Nothing may be running on it.
-pub fn free(stack: Stack) {
+///
+/// # Safety
+/// `stack` must be a live stack from [`alloc`] or [`alloc_sized`] that is no
+/// longer in use by any CPU or thread, and has not already been freed.
+pub unsafe fn free(stack: Stack) {
     let stack_pages = ((stack.top - stack.base) as usize) / PAGE_SIZE;
-    release(stack, stack_pages);
+    // SAFETY: per the contract.
+    unsafe { release(stack, stack_pages) };
 }
 
 #[cfg(any(target_arch = "x86_64", feature = "selftest"))]
@@ -121,8 +133,10 @@ pub fn self_test() -> Result<(), &'static str> {
         Ok(())
     };
     let verdict = check();
-    free(second);
-    free(stack);
+    // SAFETY: kernel stack is no longer in use by any thread or CPU.
+    unsafe { free(second) };
+    // SAFETY: kernel stack is no longer in use by any thread or CPU.
+    unsafe { free(stack) };
     verdict?;
     // Page tables made for the stacks stay; the frames must come back.
     if super::free_frame_count() + (STACK_PAGES as u64) < frames {

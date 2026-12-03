@@ -174,11 +174,14 @@ pub unsafe fn free_session_pdpt(pdpt: u64) {
             if !arch_pt.present(pt_e) {
                 continue;
             }
-            crate::mm::free_frames(arch_pt.addr(pt_e), 1);
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe { crate::mm::free_frames(arch_pt.addr(pt_e), 1) };
         }
-        crate::mm::free_frames(pd, 1);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { crate::mm::free_frames(pd, 1) };
     }
-    crate::mm::free_frames(pdpt, 1);
+    // SAFETY: physical frames are unmapped and no longer referenced.
+    unsafe { crate::mm::free_frames(pdpt, 1) };
 }
 
 /// One active view mapped in a session's address space.

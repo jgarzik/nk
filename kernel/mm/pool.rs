@@ -154,10 +154,13 @@ impl Pool {
         pooltab::rehash(self.slots(), to);
         let old = core::mem::replace(&mut self.large, bigger);
         if !old.ptr.is_null() {
-            free_frames(
-                direct_to_phys(old.ptr.cast()),
-                FrameVec::<Entry>::pages(old.cap),
-            );
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe {
+                free_frames(
+                    direct_to_phys(old.ptr.cast()),
+                    FrameVec::<Entry>::pages(old.cap),
+                )
+            };
         }
         true
     }
@@ -263,12 +266,18 @@ pub fn alloc_contiguous(size: usize, tag: u32, within: &Within) -> *mut u8 {
 }
 
 /// Free an allocation. Returns its size and tag.
-pub fn free(ptr: *mut u8) -> Result<(usize, u32), PoolError> {
+///
+/// # Safety
+/// `ptr` must be a live allocation from [`alloc`], [`alloc_zeroed`], or
+/// [`alloc_contiguous`] that has not already been freed and has no remaining
+/// live references or pointers dereferencing it.
+pub unsafe fn free(ptr: *mut u8) -> Result<(usize, u32), PoolError> {
     let addr = ptr as usize;
     let mut pool = POOL.lock();
     if let Some(l) = pooltab::remove(pool.slots(), addr) {
         pool.large.len -= 1;
-        free_frames(direct_to_phys(ptr), l.pages);
+        // SAFETY: `l.pages` frames were allocated exclusively for `ptr`.
+        unsafe { free_frames(direct_to_phys(ptr), l.pages) };
         return Ok((l.size, l.tag));
     }
     let (base, arena) = pool.arena_of(addr).ok_or(PoolError::NotAllocated)?;
@@ -387,13 +396,23 @@ pub fn self_test() -> Result<(), &'static str> {
         return Err("usage does not account for the allocations");
     }
     check().map_err(|_| "pool walk failed after in-bounds writes")?;
-    if free(small.wrapping_add(16)) != Err(PoolError::NotAllocated) {
+    // SAFETY: selftest deliberately passes an interior pointer to verify `free`
+    // rejects it with `PoolError::NotAllocated`.
+    if unsafe { free(small.wrapping_add(16)) } != Err(PoolError::NotAllocated) {
         return Err("free of an interior pointer was not refused");
     }
-    if free(small) != Ok((100, TAG)) || free(large) != Ok((3 * PAGE_SIZE + 1, TAG)) {
+    // SAFETY: `small` and `large` were just allocated and are no longer referenced.
+    let small_res = unsafe { free(small) };
+    // SAFETY: `large` was just allocated and is no longer referenced.
+    let large_res = unsafe { free(large) };
+    if small_res != Ok((100, TAG)) || large_res != Ok((3 * PAGE_SIZE + 1, TAG)) {
         return Err("free returned the wrong size or tag");
     }
-    if free(small) != Err(PoolError::NotAllocated) || free(large) != Err(PoolError::NotAllocated) {
+    // SAFETY: selftest deliberately tests double-free rejection on `small` and `large`.
+    let small_dup = unsafe { free(small) };
+    // SAFETY: selftest deliberately tests double-free rejection on `large`.
+    let large_dup = unsafe { free(large) };
+    if small_dup != Err(PoolError::NotAllocated) || large_dup != Err(PoolError::NotAllocated) {
         return Err("double free was not refused");
     }
     // An overrun must be reported at free time.
@@ -401,7 +420,8 @@ pub fn self_test() -> Result<(), &'static str> {
     // SAFETY: deliberately writes one byte past a 24-byte block; the
     // allocator keeps at least 8 guard bytes there for exactly this.
     unsafe { victim.add(24).write(0) };
-    if free(victim) != Err(PoolError::Overrun { tag: TAG, size: 24 }) {
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    if unsafe { free(victim) } != Err(PoolError::Overrun { tag: TAG, size: 24 }) {
         return Err("overrun was not detected");
     }
     // More large blocks at once than the table's first size holds, and
@@ -423,7 +443,8 @@ pub fn self_test() -> Result<(), &'static str> {
         }
     }
     for block in many.drain(..) {
-        free(block).map_err(|_| "a large block could not be freed")?;
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        unsafe { free(block) }.map_err(|_| "a large block could not be freed")?;
     }
     drop(many);
     if usage() != before {
@@ -544,7 +565,8 @@ pub extern "C" fn ExAllocatePoolWithQuotaTag(
 /// `p` came from a pool allocation routine and is not used afterwards.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn ExFreePoolWithTag(p: *mut core::ffi::c_void, _tag: u32) {
-    match free(p.cast()) {
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    match unsafe { free(p.cast()) } {
         Ok(_) => {}
         Err(PoolError::NotAllocated) => crate::kd::bugcheck(format_args!(
             "0x000000C2 BAD_POOL_CALLER: free of {p:p}, which is not a live pool block"

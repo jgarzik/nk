@@ -168,10 +168,11 @@ pub unsafe extern "C" fn parse_device(
     // Default open parameters when invoked externally via `ObOpenObjectByName`
     // / `ObReferenceObjectByName` without an `OpenPacket`.
     let default_desired = if !access_state.is_null() {
-        // SAFETY: `access_state` is a live `ACCESS_STATE`.
+        let as_ptr = access_state.cast::<ACCESS_STATE>();
+        // SAFETY: `access_state` is a live `ACCESS_STATE` (raw-pointer read, `RUST-1`).
         unsafe {
-            let as_ref = &*access_state.cast::<ACCESS_STATE>();
-            as_ref.RemainingDesiredAccess | as_ref.PreviouslyGrantedAccess
+            (&raw const (*as_ptr).RemainingDesiredAccess).read()
+                | (&raw const (*as_ptr).PreviouslyGrantedAccess).read()
         }
     } else {
         0x0010_0000 // SYNCHRONIZE
@@ -453,11 +454,11 @@ pub unsafe extern "C" fn parse_device(
                 }
             }
             if !access_state.is_null() {
-                // SAFETY: `access_state` is a live `ACCESS_STATE`.
+                let as_ptr = access_state.cast::<ACCESS_STATE>();
+                // SAFETY: `access_state` is a live `ACCESS_STATE` (raw-pointer write, `RUST-1`).
                 unsafe {
-                    let as_ref = &mut *access_state.cast::<ACCESS_STATE>();
-                    as_ref.PreviouslyGrantedAccess = granted;
-                    as_ref.RemainingDesiredAccess = 0;
+                    (&raw mut (*as_ptr).PreviouslyGrantedAccess).write(granted);
+                    (&raw mut (*as_ptr).RemainingDesiredAccess).write(0);
                 }
             }
             // SAFETY: transfer the creator's reference on `body` to `ob`.
@@ -569,8 +570,9 @@ pub unsafe extern "C" fn parse_file(
             // External `ObOpenObjectByName` with a `FILE_OBJECT` root: wrap a
             // stack-local `OpenPacket` carrying the related file object.
             let default_desired = if !access_state.is_null() {
-                let as_ref = &*access_state.cast::<ACCESS_STATE>();
-                as_ref.RemainingDesiredAccess | as_ref.PreviouslyGrantedAccess
+                let as_ptr = access_state.cast::<ACCESS_STATE>();
+                (&raw const (*as_ptr).RemainingDesiredAccess).read()
+                    | (&raw const (*as_ptr).PreviouslyGrantedAccess).read()
             } else {
                 0x0010_0000
             };

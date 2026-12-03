@@ -113,7 +113,8 @@ fn out_direct(file: u64) -> Check {
         }
         Ok(())
     });
-    let _ = pool::free(pages);
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(pages) };
     check
 }
 

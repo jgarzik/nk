@@ -614,7 +614,8 @@ pub fn pop_segment_returning(unwinding: bool) -> Option<mm::stack::Stack> {
 
 pub fn pop_segment(unwinding: bool) {
     if let Some(segment) = pop_segment_returning(unwinding) {
-        mm::stack::free(segment);
+        // SAFETY: kernel stack is no longer in use by any thread or CPU.
+        unsafe { mm::stack::free(segment) };
     }
 }
 
@@ -627,7 +628,8 @@ struct Dead {
 impl Dead {
     fn free(self) {
         for &segment in &self.stacks[..self.count] {
-            mm::stack::free(segment);
+            // SAFETY: kernel stack is no longer in use by any thread or CPU.
+            unsafe { mm::stack::free(segment) };
         }
     }
 }
@@ -1540,7 +1542,8 @@ fn new_thread(
     let _transition = UncountedTransition::begin(!counted);
     let stack = mm::stack::alloc().ok_or("no memory for a thread's stack")?;
     let Some(thread) = allocate(stack, thread_priority, layout::state::INITIALIZED) else {
-        mm::stack::free(stack);
+        // SAFETY: kernel stack is no longer in use by any thread or CPU.
+        unsafe { mm::stack::free(stack) };
         return Err("no memory for a thread");
     };
     // SAFETY: nothing else has the thread yet; the stack is fresh.

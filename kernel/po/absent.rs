@@ -93,7 +93,8 @@ pub unsafe extern "C" fn PoDisableSleepStates(
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn PoReenableSleepStates(handle: *mut c_void) {
     if !handle.is_null() {
-        let _ = crate::mm::pool::free(handle.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { crate::mm::pool::free(handle.cast()) };
     }
 }
 
@@ -242,7 +243,8 @@ pub unsafe extern "C" fn PoClearPowerRequest(
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn PoDeletePowerRequest(power_request: *mut c_void) {
     if !power_request.is_null() {
-        let _ = crate::mm::pool::free(power_request.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { crate::mm::pool::free(power_request.cast()) };
     }
 }
 

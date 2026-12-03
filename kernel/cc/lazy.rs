@@ -456,7 +456,8 @@ unsafe extern "C" fn worker_item(parameter: *mut c_void) {
             // SAFETY: an entry taken off the queue, now this worker's.
             let work = unsafe { core::ptr::read(&raw const (*entry).work) };
             // The entry's work was moved out: only its block is left.
-            if let Err(e) = pool::free(entry.cast()) {
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            if let Err(e) = unsafe { pool::free(entry.cast()) } {
                 crate::kd::bugcheck(format_args!("cc: freeing a work item: {e:?}"));
             }
             run(work);

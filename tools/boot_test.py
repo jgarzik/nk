@@ -1922,6 +1922,14 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
                 boot1_problems.append("boot 1 timed out before abrupt power-off")
             if boot1_log.fatal:
                 boot1_problems.append(f"boot 1 fatal: {boot1_log.fatal[0][1]}")
+            if boot1_log.verify:
+                boot1_problems.append(f"boot 1 verifier: {boot1_log.verify[0]}")
+            if boot1_log.malformed:
+                boot1_problems.append(f"boot 1 malformed: {boot1_log.malformed[0]}")
+            for tname, verdict, detail in boot1_log.tests:
+                if verdict not in ("ok", "skip"):
+                    suffix = f": {detail}" if detail else ""
+                    boot1_problems.append(f"boot 1 test {tname} {verdict}{suffix}")
             if "NK-CRASH-SEED-POWEROFF" not in text:
                 boot1_problems.append("boot 1 did not reach NK-CRASH-SEED-POWEROFF")
             boot1_problems += host_errors

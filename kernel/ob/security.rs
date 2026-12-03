@@ -434,7 +434,8 @@ pub unsafe extern "C" fn ObReleaseObjectSecurity(
         return;
     }
     if memory_allocated != 0 {
-        let freed = pool::free(security_descriptor.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let freed = unsafe { pool::free(security_descriptor.cast()) };
         debug_assert!(freed.is_ok());
     } else {
         // SAFETY: per the contract, a reference from `reference`.

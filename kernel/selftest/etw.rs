@@ -1780,7 +1780,8 @@ fn with_wmi_device(
     } else {
         Err("could not create a device object")
     };
-    let _ = crate::mm::pool::free(driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { crate::mm::pool::free(driver.cast()) };
     result
 }
 
@@ -2055,7 +2056,8 @@ fn wmi_event() -> Result<(), &'static str> {
         if crate::mm::pool::usage().blocks != before + 1 {
             return Err("a refused event's block was freed");
         }
-        let _ = crate::mm::pool::free(block.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { crate::mm::pool::free(block.cast()) };
         if status != expected {
             return Err("a trace event was not refused with Windows' status");
         }

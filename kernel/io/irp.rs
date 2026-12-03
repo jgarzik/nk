@@ -827,7 +827,8 @@ unsafe extern "C" fn completion_ex_trampoline(
     let raw = context.cast::<CompletionEx>();
     // SAFETY: allocated by `IoSetCompletionRoutineEx`; consumed once here.
     let saved = unsafe { raw.read() };
-    let _ = pool::free(raw.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(raw.cast()) };
     // SAFETY: `irp` is live during completion; `saved.device` and `saved.driver`
     // were pinned by `IoSetCompletionRoutineEx`.
     let status = unsafe {
@@ -1614,7 +1615,8 @@ unsafe fn free_now(irp: *mut IRP) {
         super::irpext::freed(irp);
         (*irp).Type = 0;
     }
-    if let Err(e) = pool::free(irp.cast()) {
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    if let Err(e) = unsafe { pool::free(irp.cast()) } {
         kd::bugcheck(format_args!("freeing IRP {irp:p}: {e:?}"));
     }
 }

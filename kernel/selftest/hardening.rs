@@ -1042,7 +1042,8 @@ mod x64 {
                     device::IoCreateDevice(rdrv, 0, &raw const rus, 0x22, 0, 0, &raw mut rdev)
                 };
                 if st_rdev != STATUS_SUCCESS || rdev.is_null() {
-                    let _ = mm::pool::free(rdrv.cast());
+                    // SAFETY: pool block is uniquely owned and no longer referenced.
+                    let _ = unsafe { mm::pool::free(rdrv.cast()) };
                     return Err("IoCreateDevice(\\Device\\NkReparseSrc) failed");
                 }
                 // SAFETY: clear initializing flag on freshly created device.
@@ -1059,7 +1060,8 @@ mod x64 {
                 };
                 // SAFETY: no handles remain on `rdev`.
                 unsafe { device::IoDeleteDevice(rdev) };
-                let _ = mm::pool::free(rdrv.cast());
+                // SAFETY: pool block is uniquely owned and no longer referenced.
+                let _ = unsafe { mm::pool::free(rdrv.cast()) };
                 if !reparse_ok {
                     return Err(
                         "STATUS_REPARSE redirection failed or sent cleanup/close to reparsing device",
@@ -1296,7 +1298,8 @@ mod x64 {
         unsafe {
             device::IoDeleteDevice(dev);
         }
-        let _ = mm::pool::free(drv.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { mm::pool::free(drv.cast()) };
         res?
     }
 
@@ -1803,7 +1806,8 @@ nk_harden_ss_end:
         let space = unsafe { process::address_space(proc) }.ok_or("no AddressSpace")?;
         let code_pa = mm::alloc_frames(1).ok_or("OOM code_pa")?;
         let Some(data_pa) = mm::alloc_frames(1) else {
-            mm::free_frames(code_pa, 1);
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe { mm::free_frames(code_pa, 1) };
             return Err("OOM data_pa");
         };
         if space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_err()
@@ -1811,8 +1815,10 @@ nk_harden_ss_end:
         {
             let _ = space.unmap_page(CODE_VA);
             let _ = space.unmap_page(DATA_VA);
-            mm::free_frames(code_pa, 1);
-            mm::free_frames(data_pa, 1);
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe { mm::free_frames(code_pa, 1) };
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe { mm::free_frames(data_pa, 1) };
             return Err("failed to map trap test pages");
         }
 
@@ -1963,8 +1969,10 @@ nk_harden_ss_end:
 
         let _ = space.unmap_page(CODE_VA);
         let _ = space.unmap_page(DATA_VA);
-        mm::free_frames(code_pa, 1);
-        mm::free_frames(data_pa, 1);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(code_pa, 1) };
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(data_pa, 1) };
         drop(proc_ref);
         res
     }

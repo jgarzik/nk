@@ -442,7 +442,8 @@ unsafe fn zero_data_on_disk(
                 result = Err(wr);
             }
         }
-        let _ = crate::mm::pool::free(buf);
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { crate::mm::pool::free(buf) };
         return result;
     }
 
@@ -453,7 +454,8 @@ unsafe fn zero_data_on_disk(
         // SAFETY: `buf` has `CHUNK >= sector` bytes.
         let rd = unsafe { paging_io_sync(file, buf, head_sec, sector as usize, false) };
         if !nt_success(rd) && rd != STATUS_END_OF_FILE {
-            let _ = crate::mm::pool::free(buf);
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { crate::mm::pool::free(buf) };
             return Err(rd);
         }
         let z_off = (start - head_sec) as usize;
@@ -463,7 +465,8 @@ unsafe fn zero_data_on_disk(
         // SAFETY: write modified leading sector back.
         let wr = unsafe { paging_io_sync(file, buf, head_sec, sector as usize, true) };
         if !nt_success(wr) {
-            let _ = crate::mm::pool::free(buf);
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { crate::mm::pool::free(buf) };
             return Err(wr);
         }
         // Re-zero `buf[..sector]` before middle zero chunks.
@@ -503,7 +506,8 @@ unsafe fn zero_data_on_disk(
         }
     }
 
-    let _ = crate::mm::pool::free(buf);
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { crate::mm::pool::free(buf) };
     result
 }
 

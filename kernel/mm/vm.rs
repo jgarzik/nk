@@ -775,16 +775,27 @@ fn allocate_vm(
         write_watch: do_write_watch,
         default_committed: do_commit,
     };
+    let ww_bitmap = if do_write_watch {
+        match super::space::WriteWatchBitmap::try_new(start, end) {
+            Ok(bm) => Some(bm),
+            Err(st) => {
+                if do_commit {
+                    inner.uncharge_commit(pages);
+                }
+                return Err(st);
+            }
+        }
+    } else {
+        None
+    };
     if inner.vads.insert(vad).is_err() {
         if do_commit {
             inner.uncharge_commit(pages);
         }
         return Err(STATUS_CONFLICTING_ADDRESSES);
     }
-    if do_write_watch {
-        inner
-            .write_watch
-            .insert(start, alloc::collections::BTreeSet::new());
+    if let Some(bm) = ww_bitmap {
+        inner.write_watch.insert(start, bm);
     }
     Ok((start, size))
 }
@@ -1012,7 +1023,8 @@ fn decommit_private_range(
             *hi = 0;
         }
         for &pa in &batch[..*batch_len] {
-            free_frames(pa, 1);
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe { free_frames(pa, 1) };
         }
         *batch_len = 0;
     };
@@ -1151,16 +1163,38 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
                 return STATUS_UNABLE_TO_FREE_VM;
             }
             // Splitting a private VAD in the middle adds one net VAD entry;
-            // verify capacity before mutating PTEs or removing the parent VAD.
+            // verify capacity and pre-allocate any split write-watch bitmaps
+            // before mutating PTEs or removing the parent VAD.
             if start > vad.start && end < vad.end && inner.vads.len() >= MAX_VADS_PER_PROCESS {
                 return STATUS_COMMITMENT_LIMIT;
             }
+            let (prefix_ww, suffix_ww) = if let Some(old_bm) = inner.write_watch.get(&vad.start) {
+                let p = if start > vad.start {
+                    match old_bm.try_slice(vad.start, start) {
+                        Ok(bm) => Some(bm),
+                        Err(st) => return st,
+                    }
+                } else {
+                    None
+                };
+                let s = if end < vad.end {
+                    match old_bm.try_slice(end, vad.end) {
+                        Ok(bm) => Some(bm),
+                        Err(st) => return st,
+                    }
+                } else {
+                    None
+                };
+                (p, s)
+            } else {
+                (None, None)
+            };
             let decommitted = match decommit_private_range(space, vad, start, end, false) {
                 Ok(n) => n,
                 Err(st) => return st,
             };
             inner.clear_locks_in(start, end);
-            let old_ww = inner.write_watch.remove(&vad.start);
+            inner.write_watch.remove(&vad.start);
             inner.vads.remove(vad.start);
             // Re-insert any surviving prefix and/or suffix of the private VAD
             // (Windows' `ntdll` heap manager trims alignment slack via partial `MEM_RELEASE`).
@@ -1175,9 +1209,8 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
                     default_committed: vad.default_committed,
                 });
                 debug_assert!(inserted.is_ok(), "prefix VAD re-insert after split failed");
-                if let Some(ref set) = old_ww {
-                    let kept = set.range(vad.start..start).copied().collect();
-                    inner.write_watch.insert(vad.start, kept);
+                if let Some(bm) = prefix_ww {
+                    inner.write_watch.insert(vad.start, bm);
                 }
             }
             if end < vad.end {
@@ -1191,9 +1224,8 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
                     default_committed: vad.default_committed,
                 });
                 debug_assert!(inserted.is_ok(), "suffix VAD re-insert after split failed");
-                if let Some(ref set) = old_ww {
-                    let kept = set.range(end..vad.end).copied().collect();
-                    inner.write_watch.insert(end, kept);
+                if let Some(bm) = suffix_ww {
+                    inner.write_watch.insert(end, bm);
                 }
             }
             inner.uncharge_commit(decommitted);
@@ -1222,8 +1254,8 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
             Err(st) => return st,
         };
         inner.clear_locks_in(start, end);
-        if let Some(set) = inner.write_watch.get_mut(&vad.start) {
-            set.retain(|&p| !(start..end).contains(&p));
+        if let Some(bm) = inner.write_watch.get_mut(&vad.start) {
+            bm.clear_range(start, end);
         }
         if let Some(vad_mut) = inner.vads.find_containing_mut(start) {
             if whole_vad {
@@ -2146,24 +2178,14 @@ pub unsafe extern "C" fn NtGetWriteWatch(
                 ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
             );
         }
-        let mut out = alloc::vec::Vec::new();
-        if let Some(set) = inner.write_watch.get_mut(&vad.start) {
-            for &p in set.range(start..end) {
-                if out.len() >= capacity {
-                    break;
-                }
-                if out.try_reserve(1).is_err() {
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                }
-                out.push(p);
+        if let Some(bm) = inner.write_watch.get_mut(&vad.start) {
+            match bm.collect(start, end, capacity, reset) {
+                Ok(out) => out,
+                Err(st) => return st,
             }
-            if reset {
-                for &p in &out {
-                    set.remove(&p);
-                }
-            }
+        } else {
+            alloc::vec::Vec::new()
         }
-        out
     };
 
     for (i, &addr) in collected.iter().enumerate() {
@@ -2248,8 +2270,8 @@ pub extern "C" fn NtResetWriteWatch(
             ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
         );
     }
-    if let Some(set) = inner.write_watch.get_mut(&vad.start) {
-        set.retain(|&p| !(start..end).contains(&p));
+    if let Some(bm) = inner.write_watch.get_mut(&vad.start) {
+        bm.clear_range(start, end);
     }
     STATUS_SUCCESS
 }
@@ -2825,7 +2847,8 @@ fn resolve_in_space(
             let old_mm = user_hw_to_mm(false, executable, true);
             let new_mm = mm_break_cow(old_mm);
             let Some((hw_prot, _)) = mm_to_user_hw(new_mm) else {
-                free_frames(new_pa, 1);
+                // SAFETY: physical frames are unmapped and no longer referenced.
+                unsafe { free_frames(new_pa, 1) };
                 return UserFault::AccessViolation;
             };
             if executable {
@@ -2839,13 +2862,15 @@ fn resolve_in_space(
                     }
                 }
                 None => {
-                    free_frames(new_pa, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { free_frames(new_pa, 1) };
                     return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                 }
             }
             // Release old frame ownership per VAD kind.
             match vad.kind {
-                VadKind::Private => free_frames(old_pa, 1),
+                // SAFETY: physical frames are unmapped and no longer referenced.
+                VadKind::Private => unsafe { free_frames(old_pa, 1) },
                 VadKind::Mapped { .. } => super::view::cow_released_frame(vad, page, old_pa),
             }
             return UserFault::Resolved;
@@ -2903,7 +2928,8 @@ fn resolve_in_space(
                     .encode()
                 };
                 if space.write_pte(page, new_entry).is_err() {
-                    free_frames(pa, 1);
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { free_frames(pa, 1) };
                     return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                 }
                 arch::mapping_sync();
@@ -2927,7 +2953,8 @@ fn resolve_in_space(
                 mm_prot
             };
             let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) else {
-                free_frames(pa, 1);
+                // SAFETY: physical frames are unmapped and no longer referenced.
+                unsafe { free_frames(pa, 1) };
                 return UserFault::AccessViolation;
             };
             let new_pte = valid_user_pte_for_vad(
@@ -2937,7 +2964,8 @@ fn resolve_in_space(
                 vad.write_watch && access != Access::Write,
             );
             if space.write_pte(page, new_pte).is_err() {
-                free_frames(pa, 1);
+                // SAFETY: physical frames are unmapped and no longer referenced.
+                unsafe { free_frames(pa, 1) };
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
             }
             if access == Access::Write && vad.write_watch {
@@ -2979,7 +3007,8 @@ fn resolve_in_space(
             };
             let st = super::pagefile::read_page(pf_index, page_offset, pa);
             if nt_error(st) {
-                free_frames(pa, 1);
+                // SAFETY: physical frames are unmapped and no longer referenced.
+                unsafe { free_frames(pa, 1) };
                 return UserFault::InPageError(st);
             }
             let mut inner = space.lock();
@@ -2987,7 +3016,8 @@ fn resolve_in_space(
             // `_slot_pin` keeps `(pf_index, page_offset)` allocated in the
             // bitmap, no newly swapped page can reuse it and cause an ABA match.
             if space.read_pte(page) != raw {
-                free_frames(pa, 1);
+                // SAFETY: physical frames are unmapped and no longer referenced.
+                unsafe { free_frames(pa, 1) };
                 return UserFault::Resolved;
             }
             let eff_prot = if access == Access::Write && mm_is_cow(base_prot) {
@@ -3010,7 +3040,8 @@ fn resolve_in_space(
                 .encode()
             };
             if space.write_pte(page, new_entry).is_err() {
-                free_frames(pa, 1);
+                // SAFETY: physical frames are unmapped and no longer referenced.
+                unsafe { free_frames(pa, 1) };
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
             }
             if !is_guard && access == Access::Write && vad.write_watch {
@@ -3234,10 +3265,12 @@ pub extern "C" fn MmSecureVirtualMemory(
     }
     // SAFETY: current process is live.
     let Some(space) = (unsafe { process::address_space(proc) }) else {
-        let h = alloc::boxed::Box::new(SecureHandle {
+        let Ok(h) = crate::rt::try_box(SecureHandle {
             process: core::ptr::null_mut(),
             id: 0,
-        });
+        }) else {
+            return core::ptr::null_mut();
+        };
         return alloc::boxed::Box::into_raw(h).cast();
     };
     let id = {
@@ -3267,9 +3300,12 @@ pub extern "C" fn MmSecureVirtualMemory(
         };
         id
     };
+    let Ok(h) = crate::rt::try_box(SecureHandle { process: proc, id }) else {
+        space.lock().remove_secure(id);
+        return core::ptr::null_mut();
+    };
     // SAFETY: keep `proc` alive until `MmUnsecureVirtualMemory`.
     unsafe { crate::ob::object::reference(proc) };
-    let h = alloc::boxed::Box::new(SecureHandle { process: proc, id });
     alloc::boxed::Box::into_raw(h).cast()
 }
 

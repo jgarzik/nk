@@ -28,14 +28,14 @@ use nk_ntabi::status::*;
 /// block are written when the create succeeds, and only then, as on
 /// Windows.
 ///
-/// The gaps the ledger's "partial" stands for: an extended-attribute
-/// buffer is refused with `STATUS_EAS_NOT_SUPPORTED`, and a security
-/// quality of service in the attributes with
-/// `STATUS_NOT_IMPLEMENTED`. A security descriptor in the attributes
-/// is not looked at: nothing checks access to an object, and no
-/// driver NK runs stores one. Names compare case-insensitively
-/// whatever the attributes say, which is Windows' default too; the
-/// device's driver is told which was asked for (`SL_CASE_SENSITIVE`).
+/// The remaining gaps the ledger's "partial" stands for: security quality of
+/// service in `OBJECT_ATTRIBUTES` is currently ignored rather than applied as
+/// impersonation QoS on named pipes/remote opens, and namespace lookup compares
+/// case-insensitively by default while passing `SL_CASE_SENSITIVE` through to
+/// the target device/filesystem when `OBJ_CASE_INSENSITIVE` is clear. Security
+/// descriptors on `OBJECT_ATTRIBUTES` are captured and passed through
+/// `ACCESS_STATE`, and EA buffers are forwarded to filesystems via
+/// `IRP.AssociatedIrp.SystemBuffer` / `IrpSp.Parameters.Create.EaLength`.
 ///
 /// # Safety
 /// `file_handle` and `io_status_block` are writable;

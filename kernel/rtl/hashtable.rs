@@ -61,7 +61,8 @@ fn alloc_chunk() -> Option<*mut LIST_ENTRY> {
 /// # Safety
 /// `chunk` came from [`alloc_chunk`] and no list head inside it is referenced.
 unsafe fn free_chunk(chunk: *mut LIST_ENTRY) {
-    let _ = pool::free(chunk.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(chunk.cast()) };
 }
 
 /// Read the `Directory` behind `table->Directory`.

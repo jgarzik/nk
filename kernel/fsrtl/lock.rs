@@ -536,7 +536,8 @@ pub unsafe extern "C" fn FsRtlFreeFileLock(lock: *mut FILE_LOCK) {
     }
     // SAFETY: per the contract.
     unsafe { FsRtlUninitializeFileLock(lock) };
-    let _ = crate::mm::pool::free(lock.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { crate::mm::pool::free(lock.cast()) };
 }
 
 /// [`FsRtlPrivateLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlprivatelock):

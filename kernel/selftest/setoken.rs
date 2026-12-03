@@ -2894,7 +2894,8 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 }
             }
         };
-        let _ = pool::free(drv.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(drv.cast()) };
         dev_res?;
 
         // 5. ARCH-4 / SEC-1: Default SD on System process & System token blocks

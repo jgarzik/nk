@@ -1888,7 +1888,8 @@ pub unsafe extern "C" fn NtSetSecurityObject(
     };
     // SAFETY: `body` is referenced and `kblock` is a validated self-relative kernel SD.
     let st = unsafe { ObSetSecurityObjectByPointer(body.cast(), information, kblock.cast()) };
-    let _ = pool::free(kblock);
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(kblock) };
     st
 }
 
@@ -2529,7 +2530,8 @@ pub unsafe extern "C" fn SeReleaseSecurityDescriptor(
     if !captured_sd.is_null()
         && (access_mode != nk_ntabi::io::KERNEL_MODE || capture_if_kernel != 0)
     {
-        let _ = crate::mm::pool::free(captured_sd.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { crate::mm::pool::free(captured_sd.cast()) };
     }
 }
 
@@ -2540,7 +2542,8 @@ pub unsafe extern "C" fn SeReleaseSecurityDescriptor(
 /// `buffer` is null or a pool buffer allocated by kernel LSA.
 pub unsafe extern "C" fn LsaFreeReturnBuffer(buffer: *mut c_void) -> NTSTATUS {
     if !buffer.is_null() {
-        let _ = crate::mm::pool::free(buffer.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { crate::mm::pool::free(buffer.cast()) };
     }
     STATUS_SUCCESS
 }

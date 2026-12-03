@@ -475,8 +475,10 @@ fn run(r: &mut Report, _: &BootInfo) {
         unregister_race_test(disk_driver)
     });
     r.check("io.mount.raw-dismount", || raw_dismount_test(disk_driver));
-    let _ = pool::free(fs_driver.cast());
-    let _ = pool::free(disk_driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(fs_driver.cast()) };
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(disk_driver.cast()) };
 }
 
 const RACE_MAGIC: u64 = 0x4E4B_4653_5241_4345;
@@ -518,7 +520,8 @@ fn unregister_race_test(disk_driver: *mut DRIVER_OBJECT) -> Result<(), &'static 
         return Err("no memory for the unregister-race driver");
     };
     let Some(disk) = create_device(disk_driver, None, FILE_DEVICE_DISK) else {
-        let _ = pool::free(race_driver.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(race_driver.cast()) };
         return Err("no memory for the unregister-race disk");
     };
     RACE_STOP.store(false, Ordering::Release);

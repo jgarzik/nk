@@ -1620,11 +1620,11 @@ pub unsafe extern "C" fn ObOpenObjectByName(
     } {
         Ok((found, granted, parse_st, parsed)) => {
             if !access_state.is_null() {
-                // SAFETY: caller supplied a live `ACCESS_STATE`.
+                let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+                // SAFETY: caller supplied a live `ACCESS_STATE` (raw-pointer write, `RUST-1`).
                 unsafe {
-                    let as_ref = &mut *access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
-                    as_ref.PreviouslyGrantedAccess = granted;
-                    as_ref.RemainingDesiredAccess = 0;
+                    (&raw mut (*as_ptr).PreviouslyGrantedAccess).write(granted);
+                    (&raw mut (*as_ptr).RemainingDesiredAccess).write(0);
                 }
             }
             let kernel_handle = handle::is_kernel_handle_open(access_mode, oa.attributes);

@@ -196,7 +196,8 @@ fn device_vpb() -> Result<(), &'static str> {
     if verdict.is_ok() && pool::usage().blocks != before {
         verdict = Err("a deleted device left its parameter block behind");
     }
-    let _ = pool::free(driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(driver.cast()) };
     verdict
 }
 
@@ -245,7 +246,8 @@ fn mdl_fixed_size() -> Result<usize, &'static str> {
             verdict
         }
     };
-    let _ = pool::free(buffer);
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(buffer) };
     verdict
 }
 
@@ -294,7 +296,8 @@ fn device_list() -> Result<u32, &'static str> {
             IoDeleteDevice(device);
         }
     }
-    let _ = pool::free(driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(driver.cast()) };
     if started.is_err() || FAILED.load(Ordering::Acquire) {
         return Err("devices could not be created");
     }
@@ -442,7 +445,8 @@ fn open_delete() -> Result<u32, &'static str> {
     while thread::count() != threads {
         thread::yield_now();
     }
-    let _ = pool::free(driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(driver.cast()) };
     if opened {
         return Err("a device that was never finished being set up was opened");
     }
@@ -536,7 +540,8 @@ fn driver_object() -> Result<(), &'static str> {
             result
         }
     };
-    let _ = pool::free(driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(driver.cast()) };
     result
 }
 
@@ -735,7 +740,8 @@ fn read_only_probe() -> Result<u32, &'static str> {
     use nk_mm::pt::Prot;
     let frame = mm::alloc_frames(1).ok_or("no frames")?;
     let Some(va) = map::alloc_va(1) else {
-        mm::free_frames(frame, 1);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(frame, 1) };
         return Err("no address space");
     };
     let mut probes = 0;
@@ -782,7 +788,8 @@ fn read_only_probe() -> Result<u32, &'static str> {
     let verdict = check(Prot::RO, false).and_then(|()| check(Prot::RW, true));
     // SAFETY: unmapped above; the test's own range.
     unsafe { map::free_va(va, 1) };
-    mm::free_frames(frame, 1);
+    // SAFETY: physical frames are unmapped and no longer referenced.
+    unsafe { mm::free_frames(frame, 1) };
     verdict.map(|()| probes)
 }
 
@@ -896,7 +903,8 @@ fn avl_directory_enum() -> Result<(), &'static str> {
     /// # Safety
     /// `ptr` came from `alloc_fn`.
     unsafe extern "system" fn free_fn(_table: *mut RTL_AVL_TABLE, ptr: *mut c_void) {
-        let _ = pool::free(ptr.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(ptr.cast()) };
     }
     /// Match only even numbers <= 6; stop with `STATUS_NO_MORE_MATCHES` above 6.
     ///
@@ -1089,12 +1097,15 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
         return Err("out of frames");
     };
     let Some(f1) = mm::alloc_frames(1) else {
-        mm::free_frames(f0, 1);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(f0, 1) };
         return Err("out of frames");
     };
     let Some(va) = map::alloc_va(2) else {
-        mm::free_frames(f0, 1);
-        mm::free_frames(f1, 1);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(f0, 1) };
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(f1, 1) };
         return Err("out of kernel VA");
     };
     // SAFETY: `va` is a fresh 2-page kernel VA range; `f0` and `f1` are our frames.
@@ -2323,7 +2334,8 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
         // SAFETY: `device` was created above and its handle is closed.
         unsafe { IoDeleteDevice(device) };
     }
-    let _ = pool::free(driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(driver.cast()) };
     verdict
 }
 
@@ -2555,7 +2567,8 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
         // SAFETY: `device` was deregistered above.
         unsafe { IoDeleteDevice(device) };
     }
-    let _ = pool::free(driver.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(driver.cast()) };
     if verdict.is_ok() && pool::usage().blocks != before {
         return Err("io.wmi.query-block leaked pool blocks");
     }
@@ -3565,7 +3578,8 @@ fn io_audit() -> Result<(), &'static str> {
     // SAFETY: `buf` is a live 6000-byte nonpaged pool buffer.
     let m = unsafe { IoAllocateMdl(buf.cast(), 6000, 0, 0, core::ptr::null_mut()) };
     if m.is_null() {
-        let _ = pool::free(buf);
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(buf) };
         return Err("IoAllocateMdl failed in io.audit");
     }
     // SAFETY: `m` describes `buf`; lock & map via MmMapMdl then test MmAdvanceMdl(6000).
@@ -3619,7 +3633,8 @@ fn io_audit() -> Result<(), &'static str> {
     };
     // SAFETY: `m` is unlocked/unmapped above (or on error paths); free MDL and buffer.
     unsafe { IoFreeMdl(m) };
-    let _ = pool::free(buf);
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(buf) };
     res_mdl?;
 
     // 3. SEC-5 + IO-1: verify handle access masks and user buffer fault protection.
@@ -4453,7 +4468,8 @@ fn hal_audit() -> Result<(), &'static str> {
         return Err("hal.audit: failed to allocate test frame");
     };
     let Some(prot) = nk_mm::protect::protection(nk_mm::protect::PAGE_READWRITE) else {
-        mm::free_frames(frame_pa, 1);
+        // SAFETY: physical frames are unmapped and no longer referenced.
+        unsafe { mm::free_frames(frame_pa, 1) };
         return Err("hal.audit: protection lookup failed");
     };
     let mut maps: alloc::vec::Vec<*mut u8> = alloc::vec::Vec::new();
@@ -4464,7 +4480,8 @@ fn hal_audit() -> Result<(), &'static str> {
                 // SAFETY: `va` came from `map_physical` above.
                 unsafe { mm_io::unmap_physical(va, 4096) };
             }
-            mm::free_frames(frame_pa, 1);
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe { mm::free_frames(frame_pa, 1) };
             return Err("hal.audit: map_physical failed during >256 test");
         };
         maps.push(va);
@@ -4480,7 +4497,8 @@ fn hal_audit() -> Result<(), &'static str> {
         unsafe { mm_io::unmap_physical(va, 4096) };
     }
     let active_after_all = mm_io::is_io_space_active(frame_pa, frame_pa + 4096);
-    mm::free_frames(frame_pa, 1);
+    // SAFETY: physical frames are unmapped and no longer referenced.
+    unsafe { mm::free_frames(frame_pa, 1) };
     if !active_after_256 {
         return Err("hal.audit: >256th IO mapping was silently dropped (ABI-5)");
     }

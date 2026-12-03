@@ -128,7 +128,8 @@ pub unsafe extern "C" fn EmProviderRegister(
             STATUS_SUCCESS
         }
         Err(status) => {
-            let _ = pool::free(provider.cast());
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { pool::free(provider.cast()) };
             status
         }
     }
@@ -149,7 +150,8 @@ pub unsafe extern "C" fn EmProviderDeregister(handle: *mut c_void) {
     DATABASE.lock().deregister(provider.registration);
     // SAFETY: the driver object the registration referenced.
     unsafe { object::ObfDereferenceObject(provider.driver) };
-    let _ = pool::free(handle.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(handle.cast()) };
 }
 
 /// Answer a client's question about `rule`, into `state`.

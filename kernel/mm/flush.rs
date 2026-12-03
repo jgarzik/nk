@@ -222,7 +222,8 @@ pub fn flush_section(
             for (i, lo, hi) in runs(range, size) {
                 flush_subsection(ca_ptr, file, i, lo, hi, block, &mut result);
             }
-            let _ = pool::free(block.cast());
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { pool::free(block.cast()) };
         }
         if let Some(a) = acquire {
             (a.release)(file);

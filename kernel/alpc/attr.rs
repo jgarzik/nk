@@ -354,7 +354,7 @@ pub(super) unsafe fn write_recv_attrs(
             let _ = handle::close_for(dh.handle, capture::handle_mode(mode));
         }
         if let Some(vbase) = mapped_view {
-            let _ = crate::svc::zw::ZwUnmapViewOfSection((-1isize) as *mut c_void, vbase);
+            let _ = crate::mm::view::NtUnmapViewOfSection((-1isize) as *mut c_void, vbase);
         }
     } else if !opened_handles.is_empty() {
         attach_delivered_handles(msg.id.0, opened_handles);
@@ -609,7 +609,7 @@ pub unsafe extern "C" fn NtAlpcCreateSectionView(
     match unsafe { capture::write(view_attributes, attr, mode) } {
         Ok(()) => STATUS_SUCCESS,
         Err(st) => {
-            let _ = crate::svc::zw::ZwUnmapViewOfSection((-1isize) as *mut c_void, base);
+            let _ = crate::mm::view::NtUnmapViewOfSection((-1isize) as *mut c_void, base);
             st
         }
     }
@@ -629,7 +629,7 @@ pub extern "C" fn NtAlpcDeleteSectionView(
     if view_base.is_null() {
         return STATUS_SUCCESS;
     }
-    crate::svc::zw::ZwUnmapViewOfSection((-1isize) as *mut c_void, view_base)
+    crate::mm::view::NtUnmapViewOfSection((-1isize) as *mut c_void, view_base)
 }
 
 /// `NtAlpcCreateResourceReserve`: reserve a message resource slot on `port_handle`.

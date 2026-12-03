@@ -243,7 +243,12 @@ pub fn direct_map_bytes() -> u64 {
 }
 
 /// Return frames from `alloc_frames`. A double free is a kernel bug.
-pub fn free_frames(pa: u64, count: usize) {
+///
+/// # Safety
+/// `[pa, pa + count * PAGE_SIZE)` must be a live allocation from
+/// [`alloc_frames`] or [`alloc_frames_within`] with no remaining references,
+/// page-table mappings, or DMA accesses.
+pub unsafe fn free_frames(pa: u64, count: usize) {
     pfn::give_back(&mut pfn::lock(), pa / PAGE_SIZE as u64, count as u64);
 }
 
@@ -491,8 +496,10 @@ pub fn frames_self_test() -> Result<(), &'static str> {
     if pfn::state(b + 15 * PAGE_SIZE as u64) != (nk_mm::pfn::Location::Active, 1, 0) {
         return Err("an allocated frame is not active in the PFN database");
     }
-    free_frames(a, 1);
-    free_frames(b, 16);
+    // SAFETY: physical frames are unmapped and no longer referenced.
+    unsafe { free_frames(a, 1) };
+    // SAFETY: physical frames are unmapped and no longer referenced.
+    unsafe { free_frames(b, 16) };
     if free_frame_count() != before {
         return Err("frames leaked");
     }

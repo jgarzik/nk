@@ -428,7 +428,8 @@ pub(super) fn load(
     let path = &driver_name[..driver_name.len() - 1];
     let Some(body) = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
     else {
-        let _ = pool::free(driver_us.Buffer.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
         ldr::unload(&image);
         return Err(DriverError::NoMemory);
     };
@@ -437,7 +438,8 @@ pub(super) fn load(
     // before it gives up the reference.
     let named = unsafe { ob::insert(path, body) };
     if !nt_success(named) {
-        let _ = pool::free(driver_us.Buffer.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
         // SAFETY: the creating reference of an object nothing else has.
         unsafe { ob::object::dereference(body) };
         ldr::unload(&image);
@@ -590,7 +592,8 @@ pub fn builtin_in(
     let path = &driver_name[..driver_name.len() - 1];
     let Some(body) = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
     else {
-        let _ = pool::free(driver_us.Buffer.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
         return Err(DriverError::NoMemory);
     };
     let object = body.cast::<DRIVER_OBJECT>();
@@ -598,7 +601,8 @@ pub fn builtin_in(
     // name away before it gives up the reference.
     let named = unsafe { ob::insert(path, body) };
     if !nt_success(named) {
-        let _ = pool::free(driver_us.Buffer.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
         // SAFETY: the creating reference of an object nothing else has.
         unsafe { ob::object::dereference(body) };
         return Err(DriverError::Name(named));
@@ -674,14 +678,16 @@ pub unsafe extern "C" fn IoCreateDriver(
     let path = &wide_name[..wide_name.len() - 1];
     let Some(body) = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
     else {
-        let _ = pool::free(driver_us.Buffer.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     let object = body.cast::<DRIVER_OBJECT>();
     // SAFETY: newly created named `DRIVER_TYPE` object.
     let named = unsafe { ob::insert(path, body) };
     if !nt_success(named) {
-        let _ = pool::free(driver_us.Buffer.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
         // SAFETY: creator's sole reference.
         unsafe { ob::object::dereference(body) };
         return named;
@@ -925,14 +931,16 @@ pub(crate) fn with_initializing_driver<R>(
     let path = &driver_name[..driver_name.len() - 1];
     let Some(body) = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
     else {
-        let _ = pool::free(driver_us.Buffer.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
         return Err(DriverError::NoMemory);
     };
     let object = body.cast::<DRIVER_OBJECT>();
     // SAFETY: fresh named object.
     let named = unsafe { ob::insert(path, body) };
     if !nt_success(named) {
-        let _ = pool::free(driver_us.Buffer.cast());
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
         // SAFETY: creating reference of an unused object.
         unsafe { ob::object::dereference(body) };
         return Err(DriverError::Name(named));

@@ -186,19 +186,15 @@ pub unsafe extern "C" fn closing(
     }
     let body = object.cast::<u8>();
     let job = body.cast::<Job>();
-    // Snapshot live `ObRef`s WHILE holding `inner.lock()` so `process::deleted`
-    // (which removes the process from `inner.members` before freeing `EPROCESS`)
-    // cannot free any member before `ObRef::try_new` pins it.
     // SAFETY: `body` is a live `Job`.
-    let kill_targets = unsafe {
+    let kill_on_close = unsafe {
         let g = (*job).inner.lock();
-        if (g.extended_limits.basic.limit_flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0 {
-            snapshot_live_members(&g)
-        } else {
-            Vec::new()
-        }
+        (g.extended_limits.basic.limit_flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0
     };
-    terminate_member_list(body, &kill_targets, STATUS_SUCCESS);
+    if kill_on_close {
+        // SAFETY: `body` is a live `Job`; zero-allocation chunked termination (`RUST-3`).
+        unsafe { terminate_job_members(body, STATUS_SUCCESS) };
+    }
 }
 
 /// `JOB_TYPE` delete procedure.
@@ -286,32 +282,62 @@ fn clone_iocp(inner: &JobInner) -> Option<(ObRef, usize)> {
     unsafe { Some((ObRef::new(ptr), b.key)) }
 }
 
-/// Pin every still-live member `EPROCESS` with an `ObRef` while `inner` is locked.
-/// Because `process::deleted` calls `on_process_exit` (which locks `inner` and
-/// removes `EPROCESS`) before freeing the object, every raw pointer in
-/// `inner.members` is guaranteed un-freed while `inner` is held.
-fn snapshot_live_members(inner: &JobInner) -> Vec<ObRef> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "bounded job member snapshot used on non-failing teardown path"
-    )]
-    let mut out = Vec::with_capacity(inner.members.len());
-    for &proc_addr in &inner.members {
-        let proc_ptr = core::ptr::with_exposed_provenance_mut::<u8>(proc_addr);
-        // SAFETY: `proc_ptr` cannot be freed while `inner` is locked.
-        if let Some(held) = unsafe { ObRef::try_new(proc_ptr) } {
-            out.push(held);
+/// Terminate every still-live member `EPROCESS` in `job_body` using fixed
+/// stack-buffered chunks (zero heap allocation on teardown, `RUST-3`), then
+/// signal the job's notification event.
+///
+/// # Safety
+/// `job_body` must be a live referenced `Job`.
+unsafe fn terminate_job_members(job_body: *mut u8, exit_status: NTSTATUS) {
+    const CHUNK: usize = 16;
+    let job = job_body.cast::<Job>();
+    let mut cursor: usize = 0;
+    loop {
+        let mut refs: [Option<ObRef>; CHUNK] = core::array::from_fn(|_| None);
+        let mut nrefs = 0usize;
+        let mut max_addr = cursor;
+        {
+            // SAFETY: `job_body` is live; holding `inner` prevents `process::deleted`
+            // from freeing any member before `ObRef::try_new` pins it.
+            let inner = unsafe { (*job).inner.lock() };
+            let mut chosen = [usize::MAX; CHUNK];
+            let mut len = 0usize;
+            for &proc_addr in &inner.members {
+                if proc_addr <= cursor {
+                    continue;
+                }
+                if len == CHUNK && proc_addr >= chosen[CHUNK - 1] {
+                    continue;
+                }
+                let pos = chosen[..len].partition_point(|&a| a < proc_addr);
+                if pos < len && chosen[pos] == proc_addr {
+                    continue;
+                }
+                if len < CHUNK {
+                    len += 1;
+                }
+                chosen.copy_within(pos..len - 1, pos + 1);
+                chosen[pos] = proc_addr;
+            }
+            for &proc_addr in &chosen[..len] {
+                max_addr = proc_addr;
+                let proc_ptr = core::ptr::with_exposed_provenance_mut::<u8>(proc_addr);
+                // SAFETY: `proc_ptr` cannot be freed while `inner` is locked.
+                if let Some(held) = unsafe { ObRef::try_new(proc_ptr) } {
+                    refs[nrefs] = Some(held);
+                    nrefs += 1;
+                }
+            }
+        }
+        if max_addr == cursor {
+            break;
+        }
+        cursor = max_addr;
+        for held in refs[..nrefs].iter().flatten() {
+            // SAFETY: `held` keeps `EPROCESS` alive.
+            unsafe { super::user::mark_process_terminated(held.body(), exit_status) };
         }
     }
-    out
-}
-
-fn terminate_member_list(job_body: *mut u8, members: &[ObRef], exit_status: NTSTATUS) {
-    for held in members {
-        // SAFETY: `held` keeps `EPROCESS` alive.
-        unsafe { super::user::mark_process_terminated(held.body(), exit_status) };
-    }
-    let job = job_body.cast::<Job>();
     // SAFETY: `job_body` is live.
     unsafe { wait::KeSetEvent(&raw mut (*job).ready, 0, 0) };
 }
@@ -907,11 +933,8 @@ pub extern "C" fn NtTerminateJobObject(job_handle: *mut c_void, exit_status: NTS
         Ok(r) => r,
         Err(st) => return st,
     };
-    let job = job_ref.body().cast::<Job>();
-    // Pin member `EPROCESS` references while holding `inner.lock()`.
-    // SAFETY: `job_ref` keeps `Job` alive.
-    let members = unsafe { snapshot_live_members(&(*job).inner.lock()) };
-    terminate_member_list(job_ref.body(), &members, exit_status);
+    // SAFETY: `job_ref` keeps `Job` alive; zero-allocation chunked termination (`RUST-3`).
+    unsafe { terminate_job_members(job_ref.body(), exit_status) };
     STATUS_SUCCESS
 }
 

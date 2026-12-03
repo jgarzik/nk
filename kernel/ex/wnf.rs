@@ -532,7 +532,8 @@ pub extern "C" fn ExUnsubscribeWnfStateChange(subscription: *mut c_void) {
     }
     // SAFETY: invalidate magic before freeing.
     unsafe { (&raw mut (*subscription.cast::<Subscription>()).magic).write(0) };
-    let _ = pool::free(subscription.cast());
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    let _ = unsafe { pool::free(subscription.cast()) };
 }
 
 /// `ExQueryWnfStateData` (undocumented): read the data of a subscribed WNF

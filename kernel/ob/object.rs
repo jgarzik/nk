@@ -1398,7 +1398,8 @@ pub unsafe extern "C" fn ObSetSecurityDescriptorInfo(
             )
         };
         if used_default {
-            let _ = pool::free(old_ref);
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { pool::free(old_ref) };
         } else {
             // SAFETY: matches `super::security::reference(body)` above.
             unsafe { super::security::ObDereferenceSecurityDescriptor(old_ref.cast(), 1) };
@@ -2082,9 +2083,9 @@ unsafe fn delete(body: *mut u8) {
         core::sync::atomic::AtomicU32::from_ptr(&raw mut (*header(body)).Reserved)
             .store(0, Ordering::Release);
     }
-    // SAFETY: still the object's memory; its block is found before it
-    // is given back.
-    let freed = pool::free(unsafe { block(body) });
+    // SAFETY: `body` is uniquely owned with zero references; compute its
+    // block base before returning the allocation to the pool.
+    let freed = unsafe { pool::free(block(body)) };
     debug_assert!(freed.is_ok());
 }
 
@@ -2164,13 +2165,17 @@ pub unsafe extern "C" fn ObCreateObject(
     let Some(body) = body else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    let pending = alloc::boxed::Box::new(PendingCreate {
+    let Ok(pending) = crate::rt::try_box(PendingCreate {
         root,
         path,
         attributes,
         sd,
         probe_mode,
-    });
+    }) else {
+        // SAFETY: `body` was just created and not yet exposed to any caller.
+        unsafe { dereference(body) };
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
     // SAFETY: fresh object owned exclusively by this call.
     unsafe {
         (&raw mut (*header(body)).ObjectCreateInfo)

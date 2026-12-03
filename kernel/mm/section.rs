@@ -15,7 +15,7 @@
 //! A prototype PTE of a page that is only in the file is in subsection
 //! format, so a fault finds the file and the offset from it.
 //!
-//! The PFN lock (`pfn::PFN`, rank 60) guards every count, flag and
+//! The PFN lock (`pfn::PFN`, `Rank::Pfn`, 120) guards every count, flag and
 //! prototype PTE here, and `SectionObjectPointer->DataSectionObject`.
 //! Memory is allocated before the lock is taken and freed after it is
 //! dropped; what becomes unused under the lock is put on a list and
@@ -186,7 +186,8 @@ fn new_directory(size: u64) -> (*mut *mut Subsection, usize) {
 
 /// Free memory the pool gave, as this module's own.
 fn free(block: *mut u8) {
-    if let Err(e) = pool::free(block) {
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    if let Err(e) = unsafe { pool::free(block) } {
         crate::kd::bugcheck(format_args!("mm: freeing a section block {block:p}: {e:?}"));
     }
 }
