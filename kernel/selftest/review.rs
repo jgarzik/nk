@@ -2601,11 +2601,9 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
     if st1 != STATUS_SUCCESS || h1.is_null() {
         return Err("NtCreateRegistryTransaction(commit) failed");
     }
-    // SAFETY: `h1` is a live registry transaction handle.
-    let commit_st = unsafe { NtCommitRegistryTransaction(h1, 0) };
+    let commit_st = NtCommitRegistryTransaction(h1, 0);
     // Double commit on an already-committed transaction must fail.
-    // SAFETY: `h1` is still an open handle.
-    let commit2_st = unsafe { NtCommitRegistryTransaction(h1, 0) };
+    let commit2_st = NtCommitRegistryTransaction(h1, 0);
     let _ = handle::close(h1.as_u64());
     if commit_st != STATUS_SUCCESS {
         return Err("NtCommitRegistryTransaction failed");
@@ -2620,8 +2618,7 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
     if st2 != STATUS_SUCCESS || h2.is_null() {
         return Err("NtCreateRegistryTransaction(rollback) failed");
     }
-    // SAFETY: `h2` is a live registry transaction handle.
-    let rb_st = unsafe { NtRollbackRegistryTransaction(h2, 0) };
+    let rb_st = NtRollbackRegistryTransaction(h2, 0);
     let _ = handle::close(h2.as_u64());
     if rb_st != STATUS_SUCCESS {
         return Err("NtRollbackRegistryTransaction failed");
@@ -2636,8 +2633,7 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
         return Err("NtOpenRegistryTransaction succeeded on unnamed OA");
     }
     // Invalid handle must be rejected cleanly.
-    // SAFETY: invalid handle value is handled safely.
-    if unsafe { NtCommitRegistryTransaction(nk_ntabi::ob::Handle::NULL, 0) } == STATUS_SUCCESS {
+    if NtCommitRegistryTransaction(nk_ntabi::ob::Handle::NULL, 0) == STATUS_SUCCESS {
         return Err("NtCommitRegistryTransaction accepted null handle");
     }
     if pool::usage().blocks != before {

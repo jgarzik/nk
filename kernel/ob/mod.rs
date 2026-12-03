@@ -696,6 +696,17 @@ pub unsafe fn check_access(
     unsafe { check_access_with_prev(body, desired, 0, mode, force_access_check) }
 }
 
+/// Safe typed wrapper around [`check_access`] for an owned [`object::ObRef<T>`].
+pub fn check_access_typed<T: object::TypedBody>(
+    obj: &object::ObRef<T>,
+    desired: u32,
+    mode: i8,
+    force_access_check: bool,
+) -> Result<u32, NTSTATUS> {
+    // SAFETY: `obj` owns a live OB reference to a `T::TYPE` object.
+    unsafe { check_access(obj.as_ptr().cast(), desired, mode, force_access_check) }
+}
+
 /// Like [`check_access`], carrying `previously_granted` rights forward from a
 /// `ParseProcedure` (`ACCESS_STATE.PreviouslyGrantedAccess`).
 ///

@@ -1846,8 +1846,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     if !nt_success(st) {
         return Err("ZwCreateTransactionManager failed");
     }
-    // SAFETY: valid TM handle.
-    if !nt_success(unsafe { zw::ZwRecoverTransactionManager(tm_h) }) {
+    if !nt_success(zw::ZwRecoverTransactionManager(tm_h)) {
         let _ = zw::ZwClose(tm_h);
         return Err("ZwRecoverTransactionManager failed");
     }
@@ -1979,8 +1978,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         let _ = zw::ZwClose(tm_h);
         return Err("TmCreateEnlistment failed");
     }
-    // SAFETY: commit synchronously and drive full PREPREPARE->PREPARE->COMMIT.
-    let commit_st = unsafe { zw::ZwCommitTransaction(tx_h, 1) };
+    let commit_st = zw::ZwCommitTransaction(tx_h, 1);
     let mut basic = [0u8; 24];
     let mut ret_len = 0u32;
     // SAFETY: query `TransactionBasicInformation`.
@@ -2066,8 +2064,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             core::ptr::without_provenance_mut(0xD00D),
         )
     };
-    // SAFETY: commit will trigger RM vote-abort in PREPARE.
-    let abort_st = unsafe { zw::ZwCommitTransaction(tx2_h, 1) };
+    let abort_st = zw::ZwCommitTransaction(tx2_h, 1);
     let mut basic2 = [0u8; 24];
     // SAFETY: query outcome.
     let _ = unsafe {
@@ -2232,8 +2229,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             let _ = zw::ZwClose(ptm_h);
             return Err("unrecovered persistent TM allowed ZwCreateTransaction");
         }
-        // SAFETY: valid handle; creates empty log file on C:\KTM.BLF.
-        let st_rec_init = unsafe { zw::ZwRecoverTransactionManager(ptm_h) };
+        let st_rec_init = zw::ZwRecoverTransactionManager(ptm_h);
         let st_set_tm =
             // SAFETY: valid handle.
             unsafe { zw::ZwSetInformationTransactionManager(ptm_h, 0, core::ptr::null(), 0) };
@@ -2357,8 +2353,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         // TX_A: committed on WAL, intentionally NOT calling TmCommitComplete (simulates crash).
         SKIP_COMMIT_COMPLETE.store(1, Ordering::Release);
         let (tx_a, en_a) = make_tx_en(b"ktm-txA-commit")?;
-        // SAFETY: async commit drives PrePrepare->Prepare->Commit WAL write without blocking.
-        let _ = unsafe { zw::ZwCommitTransaction(nk_ntabi::ob::Handle::from_raw(tx_a), 0) };
+        let _ = zw::ZwCommitTransaction(nk_ntabi::ob::Handle::from_raw(tx_a), 0);
 
         // TX_B: enlisted & in-doubt (no commit record -> must replay as ROLLBACK).
         let (tx_b, en_b) = make_tx_en(b"ktm-txB-indoubt")?;
@@ -2367,14 +2362,12 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         SKIP_COMMIT_COMPLETE.store(0, Ordering::Release);
         READONLY_ON_PREPARE.store(0, Ordering::Release);
         let (tx_c, en_c) = make_tx_en(b"ktm-txC-forgotten")?;
-        // SAFETY: synchronous full commit + Forget.
-        let st_c = unsafe { zw::ZwCommitTransaction(nk_ntabi::ob::Handle::from_raw(tx_c), 1) };
+        let st_c = zw::ZwCommitTransaction(nk_ntabi::ob::Handle::from_raw(tx_c), 1);
 
         // TX_D: marks enlistment read-only during PREPARE -> must log Forget and NOT replay.
         READONLY_ON_PREPARE.store(1, Ordering::Release);
         let (tx_d, en_d) = make_tx_en(b"ktm-txD-readonly")?;
-        // SAFETY: synchronous commit with read-only vote during prepare.
-        let st_d = unsafe { zw::ZwCommitTransaction(nk_ntabi::ob::Handle::from_raw(tx_d), 1) };
+        let st_d = zw::ZwCommitTransaction(nk_ntabi::ob::Handle::from_raw(tx_d), 1);
         READONLY_ON_PREPARE.store(0, Ordering::Release);
 
         // Tear down all pre-crash handles and object refs.
@@ -2439,8 +2432,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         }) {
             return Err("ZwCreateTransactionManager (recovery) failed");
         }
-        // SAFETY: valid handle; replays C:\KTM.BLF from freshly remounted C:.
-        let st_rec2 = unsafe { zw::ZwRecoverTransactionManager(ptm2_h) };
+        let st_rec2 = zw::ZwRecoverTransactionManager(ptm2_h);
         let mounts_after = crate::io::mount::mount_count();
         let mut rec_lsn = 0u64;
         let mut rec_ret = 0u32;
@@ -2665,8 +2657,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             "exclusive open of C:\\KTM.BLF failed"
         })?;
         COMMIT_DELIVERED.store(0, Ordering::Release);
-        // SAFETY: WAL write for Prepare/Commit must fail due to sharing violation.
-        let st_commit_err = unsafe { zw::ZwCommitTransaction(tx_e, 1) };
+        let st_commit_err = zw::ZwCommitTransaction(tx_e, 1);
         let commit_delivered = COMMIT_DELIVERED.load(Ordering::Acquire);
         let mut lsn_after_err = 0u64;
         // SAFETY: query `log_offset` after failed commit.
@@ -2727,8 +2718,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         }) {
             return Err("ZwCreateTransactionManager (ptm3) failed");
         }
-        // SAFETY: valid TM handle.
-        if !nt_success(unsafe { zw::ZwRecoverTransactionManager(ptm3_h) }) {
+        if !nt_success(zw::ZwRecoverTransactionManager(ptm3_h)) {
             let _ = zw::ZwClose(ptm3_h);
             return Err("ZwRecoverTransactionManager (ptm3) failed");
         }
@@ -2759,8 +2749,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             let _ = zw::ZwClose(ptm3_h);
             return Err("ZwCreateResourceManager (prm3) failed");
         }
-        // SAFETY: valid RM handle.
-        let st_poll_rec = unsafe { zw::ZwRecoverResourceManager(prm3_h) };
+        let st_poll_rec = zw::ZwRecoverResourceManager(prm3_h);
         let mut lsn3_after = 0u64;
         // SAFETY: query `TransactionManagerRecoveryInformation`.
         let _ = unsafe {
@@ -2855,8 +2844,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         }) {
             return Err("ZwCreateTransactionManager (ptm4) failed");
         }
-        // SAFETY: valid TM handle.
-        if !nt_success(unsafe { zw::ZwRecoverTransactionManager(ptm4_h) }) {
+        if !nt_success(zw::ZwRecoverTransactionManager(ptm4_h)) {
             let _ = zw::ZwClose(ptm4_h);
             return Err("ZwRecoverTransactionManager (ptm4) failed");
         }
@@ -3026,10 +3014,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         COMMIT_DONE.store(0, Ordering::Release);
         fn commit_worker(tx_addr: usize) {
             let h = core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(tx_addr);
-            // SAFETY: valid kernel transaction handle.
-            let _ = unsafe {
-                crate::svc::zw::ZwCommitTransaction(nk_ntabi::ob::Handle::from_raw(h), 1)
-            };
+            let _ = crate::svc::zw::ZwCommitTransaction(nk_ntabi::ob::Handle::from_raw(h), 1);
             COMMIT_DONE.store(1, Ordering::Release);
         }
         // SAFETY: freeze transactions.

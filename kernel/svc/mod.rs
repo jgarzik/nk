@@ -2337,231 +2337,231 @@ register_services! {
         object_attributes: *const OBJECT_ATTRIBUTES,
     );
     // ---- Kernel Transaction Manager (KTM) ----
-    unsafe Implemented, NtCreateTransactionManager => crate::tm::syscalls::NtCreateTransactionManager, ZwCreateTransactionManager(
-        tm_handle: *mut nk_ntabi::ob::Handle,
+    typed Implemented, NtCreateTransactionManager => crate::tm::syscalls::create_transaction_manager, ZwCreateTransactionManager(
+        tm_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        log_file_name: *const UNICODE_STRING,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        log_file_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
         create_options: u32,
         commit_strength: u32,
     );
-    unsafe Implemented, NtOpenTransactionManager => crate::tm::syscalls::NtOpenTransactionManager, ZwOpenTransactionManager(
-        tm_handle: *mut nk_ntabi::ob::Handle,
+    typed Implemented, NtOpenTransactionManager => crate::tm::syscalls::open_transaction_manager, ZwOpenTransactionManager(
+        tm_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        log_file_name: *const UNICODE_STRING,
-        tm_identity: *const nk_ntabi::etw::GUID,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        log_file_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        tm_identity: *const nk_ntabi::etw::GUID => CallerIn<nk_ntabi::etw::GUID>,
         open_options: u32,
     );
-    unsafe Implemented, NtQueryInformationTransactionManager => crate::tm::syscalls::NtQueryInformationTransactionManager, ZwQueryInformationTransactionManager(
+    typed Implemented, NtQueryInformationTransactionManager => crate::tm::syscalls::query_information_transaction_manager, ZwQueryInformationTransactionManager(
         tm_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info_buf: *mut u8,
+        info_buf: *mut u8 => CallerOutBuf,
         info_len: u32,
-        return_len: *mut u32,
+        return_len: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtSetInformationTransactionManager => crate::tm::syscalls::NtSetInformationTransactionManager, ZwSetInformationTransactionManager(
+    typed Implemented, NtSetInformationTransactionManager => crate::tm::syscalls::set_information_transaction_manager, ZwSetInformationTransactionManager(
         tm_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info_buf: *const u8,
+        info_buf: *const u8 => CallerInBuf,
         info_len: u32,
     );
-    unsafe Implemented, NtRecoverTransactionManager => crate::tm::syscalls::NtRecoverTransactionManager, ZwRecoverTransactionManager(
+    safe Implemented, NtRecoverTransactionManager => crate::tm::syscalls::NtRecoverTransactionManager, ZwRecoverTransactionManager(
         tm_handle: nk_ntabi::ob::Handle,
     );
-    unsafe Implemented, NtRollforwardTransactionManager => crate::tm::syscalls::NtRollforwardTransactionManager, ZwRollforwardTransactionManager(
+    typed Implemented, NtRollforwardTransactionManager => crate::tm::syscalls::rollforward_transaction_manager, ZwRollforwardTransactionManager(
         tm_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64,
+        tm_virtual_clock: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtRenameTransactionManager => crate::tm::syscalls::NtRenameTransactionManager, ZwRenameTransactionManager(
-        log_file_name: *const UNICODE_STRING,
-        existing_tm_guid: *const nk_ntabi::etw::GUID,
+    typed Implemented, NtRenameTransactionManager => crate::tm::syscalls::rename_transaction_manager, ZwRenameTransactionManager(
+        log_file_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        existing_tm_guid: *const nk_ntabi::etw::GUID => CallerIn<nk_ntabi::etw::GUID>,
     );
-    unsafe Implemented, NtCreateResourceManager => crate::tm::syscalls::NtCreateResourceManager, ZwCreateResourceManager(
-        rm_handle: *mut nk_ntabi::ob::Handle,
+    typed Implemented, NtCreateResourceManager => crate::tm::syscalls::create_resource_manager, ZwCreateResourceManager(
+        rm_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
         desired_access: u32,
         tm_handle: nk_ntabi::ob::Handle,
-        rm_guid: *const nk_ntabi::etw::GUID,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        rm_guid: *const nk_ntabi::etw::GUID => CallerIn<nk_ntabi::etw::GUID>,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         create_options: u32,
-        description: *const UNICODE_STRING,
+        description: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
     );
-    unsafe Implemented, NtOpenResourceManager => crate::tm::syscalls::NtOpenResourceManager, ZwOpenResourceManager(
-        rm_handle: *mut nk_ntabi::ob::Handle,
+    typed Implemented, NtOpenResourceManager => crate::tm::syscalls::open_resource_manager, ZwOpenResourceManager(
+        rm_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
         desired_access: u32,
         tm_handle: nk_ntabi::ob::Handle,
-        rm_guid: *const nk_ntabi::etw::GUID,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        rm_guid: *const nk_ntabi::etw::GUID => CallerIn<nk_ntabi::etw::GUID>,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtQueryInformationResourceManager => crate::tm::syscalls::NtQueryInformationResourceManager, ZwQueryInformationResourceManager(
+    typed Implemented, NtQueryInformationResourceManager => crate::tm::syscalls::query_information_resource_manager, ZwQueryInformationResourceManager(
         rm_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info_buf: *mut u8,
+        info_buf: *mut u8 => CallerOutBuf,
         info_len: u32,
-        return_len: *mut u32,
+        return_len: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtSetInformationResourceManager => crate::tm::syscalls::NtSetInformationResourceManager, ZwSetInformationResourceManager(
+    typed Implemented, NtSetInformationResourceManager => crate::tm::syscalls::set_information_resource_manager, ZwSetInformationResourceManager(
         rm_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info_buf: *const u8,
+        info_buf: *const u8 => CallerInBuf,
         info_len: u32,
     );
-    unsafe Implemented, NtRecoverResourceManager => crate::tm::syscalls::NtRecoverResourceManager, ZwRecoverResourceManager(
+    safe Implemented, NtRecoverResourceManager => crate::tm::syscalls::NtRecoverResourceManager, ZwRecoverResourceManager(
         rm_handle: nk_ntabi::ob::Handle,
     );
-    unsafe Implemented, NtGetNotificationResourceManager => crate::tm::syscalls::NtGetNotificationResourceManager, ZwGetNotificationResourceManager(
+    typed Implemented, NtGetNotificationResourceManager => crate::tm::syscalls::get_notification_resource_manager, ZwGetNotificationResourceManager(
         rm_handle: nk_ntabi::ob::Handle,
-        transaction_notification: *mut u8,
+        transaction_notification: *mut u8 => CallerOutBuf,
         notification_length: u32,
-        timeout: *const i64,
-        return_length: *mut u32,
+        timeout: *const i64 => CallerIn<i64>,
+        return_length: *mut u32 => CallerOut<u32>,
         async_flag: u32,
         async_context: usize,
     );
-    unsafe Implemented, NtCreateTransaction => crate::tm::syscalls::NtCreateTransaction, ZwCreateTransaction(
-        tx_handle: *mut nk_ntabi::ob::Handle,
+    typed Implemented, NtCreateTransaction => crate::tm::syscalls::create_transaction, ZwCreateTransaction(
+        tx_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        uow: *const nk_ntabi::etw::GUID,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        uow: *const nk_ntabi::etw::GUID => CallerIn<nk_ntabi::etw::GUID>,
         tm_handle: nk_ntabi::ob::Handle,
         create_options: u32,
         isolation_level: u32,
         isolation_flags: u32,
-        timeout: *const i64,
-        description: *const UNICODE_STRING,
+        timeout: *const i64 => CallerIn<i64>,
+        description: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
     );
-    unsafe Implemented, NtOpenTransaction => crate::tm::syscalls::NtOpenTransaction, ZwOpenTransaction(
-        tx_handle: *mut nk_ntabi::ob::Handle,
+    typed Implemented, NtOpenTransaction => crate::tm::syscalls::open_transaction, ZwOpenTransaction(
+        tx_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        uow: *const nk_ntabi::etw::GUID,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        uow: *const nk_ntabi::etw::GUID => CallerIn<nk_ntabi::etw::GUID>,
         tm_handle: nk_ntabi::ob::Handle,
     );
-    unsafe Implemented, NtCommitTransaction => crate::tm::syscalls::NtCommitTransaction, ZwCommitTransaction(
+    safe Implemented, NtCommitTransaction => crate::tm::syscalls::NtCommitTransaction, ZwCommitTransaction(
         tx_handle: nk_ntabi::ob::Handle,
         wait: u8,
     );
-    unsafe Implemented, NtRollbackTransaction => crate::tm::syscalls::NtRollbackTransaction, ZwRollbackTransaction(
+    safe Implemented, NtRollbackTransaction => crate::tm::syscalls::NtRollbackTransaction, ZwRollbackTransaction(
         tx_handle: nk_ntabi::ob::Handle,
         wait: u8,
     );
-    unsafe Partial, NtCreateRegistryTransaction => crate::tm::syscalls::NtCreateRegistryTransaction, ZwCreateRegistryTransaction(
-        tx_handle: *mut nk_ntabi::ob::Handle,
+    typed Partial, NtCreateRegistryTransaction => crate::tm::syscalls::create_registry_transaction, ZwCreateRegistryTransaction(
+        tx_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         create_options: u32,
     );
-    unsafe Partial, NtOpenRegistryTransaction => crate::tm::syscalls::NtOpenRegistryTransaction, ZwOpenRegistryTransaction(
-        tx_handle: *mut nk_ntabi::ob::Handle,
+    typed Partial, NtOpenRegistryTransaction => crate::tm::syscalls::open_registry_transaction, ZwOpenRegistryTransaction(
+        tx_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Partial, NtCommitRegistryTransaction => crate::tm::syscalls::NtCommitRegistryTransaction, ZwCommitRegistryTransaction(
+    safe Partial, NtCommitRegistryTransaction => crate::tm::syscalls::NtCommitRegistryTransaction, ZwCommitRegistryTransaction(
         tx_handle: nk_ntabi::ob::Handle,
         flags: u32,
     );
-    unsafe Partial, NtRollbackRegistryTransaction => crate::tm::syscalls::NtRollbackRegistryTransaction, ZwRollbackRegistryTransaction(
+    safe Partial, NtRollbackRegistryTransaction => crate::tm::syscalls::NtRollbackRegistryTransaction, ZwRollbackRegistryTransaction(
         tx_handle: nk_ntabi::ob::Handle,
         flags: u32,
     );
-    unsafe Implemented, NtQueryInformationTransaction => crate::tm::syscalls::NtQueryInformationTransaction, ZwQueryInformationTransaction(
+    typed Implemented, NtQueryInformationTransaction => crate::tm::syscalls::query_information_transaction, ZwQueryInformationTransaction(
         tx_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info_buf: *mut u8,
+        info_buf: *mut u8 => CallerOutBuf,
         info_len: u32,
-        return_len: *mut u32,
+        return_len: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtSetInformationTransaction => crate::tm::syscalls::NtSetInformationTransaction, ZwSetInformationTransaction(
+    typed Implemented, NtSetInformationTransaction => crate::tm::syscalls::set_information_transaction, ZwSetInformationTransaction(
         tx_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info_buf: *const u8,
+        info_buf: *const u8 => CallerInBuf,
         info_len: u32,
     );
-    unsafe Implemented, NtEnumerateTransactionObject => crate::tm::syscalls::NtEnumerateTransactionObject, ZwEnumerateTransactionObject(
+    typed Implemented, NtEnumerateTransactionObject => crate::tm::syscalls::enumerate_transaction_object, ZwEnumerateTransactionObject(
         root_object_handle: nk_ntabi::ob::Handle,
         query_type: u32,
-        object_cursor: *mut u8,
+        object_cursor: *mut u8 => CallerOutBuf,
         cursor_length: u32,
-        return_length: *mut u32,
+        return_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtFreezeTransactions => crate::tm::syscalls::NtFreezeTransactions, ZwFreezeTransactions(
-        freeze_timeout: *const i64,
-        thaw_timeout: *const i64,
+    typed Implemented, NtFreezeTransactions => crate::tm::syscalls::freeze_transactions_svc, ZwFreezeTransactions(
+        freeze_timeout: *const i64 => CallerIn<i64>,
+        thaw_timeout: *const i64 => CallerIn<i64>,
     );
     safe Implemented, NtThawTransactions => crate::tm::syscalls::NtThawTransactions, ZwThawTransactions();
-    unsafe Implemented, NtCreateEnlistment => crate::tm::syscalls::NtCreateEnlistment, ZwCreateEnlistment(
-        en_handle: *mut nk_ntabi::ob::Handle,
+    typed Implemented, NtCreateEnlistment => crate::tm::syscalls::create_enlistment, ZwCreateEnlistment(
+        en_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
         desired_access: u32,
         rm_handle: nk_ntabi::ob::Handle,
         tx_handle: nk_ntabi::ob::Handle,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         create_options: u32,
         notification_mask: u32,
-        enlistment_key: *mut c_void,
+        enlistment_key: *mut c_void => CallerInBuf,
     );
-    unsafe Implemented, NtOpenEnlistment => crate::tm::syscalls::NtOpenEnlistment, ZwOpenEnlistment(
-        en_handle: *mut nk_ntabi::ob::Handle,
+    typed Implemented, NtOpenEnlistment => crate::tm::syscalls::open_enlistment, ZwOpenEnlistment(
+        en_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
         desired_access: u32,
         rm_handle: nk_ntabi::ob::Handle,
-        en_guid: *const nk_ntabi::etw::GUID,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        en_guid: *const nk_ntabi::etw::GUID => CallerIn<nk_ntabi::etw::GUID>,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtQueryInformationEnlistment => crate::tm::syscalls::NtQueryInformationEnlistment, ZwQueryInformationEnlistment(
+    typed Implemented, NtQueryInformationEnlistment => crate::tm::syscalls::query_information_enlistment, ZwQueryInformationEnlistment(
         en_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info_buf: *mut u8,
+        info_buf: *mut u8 => CallerOutBuf,
         info_len: u32,
-        return_len: *mut u32,
+        return_len: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtSetInformationEnlistment => crate::tm::syscalls::NtSetInformationEnlistment, ZwSetInformationEnlistment(
+    typed Implemented, NtSetInformationEnlistment => crate::tm::syscalls::set_information_enlistment, ZwSetInformationEnlistment(
         en_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info_buf: *const u8,
+        info_buf: *const u8 => CallerInBuf,
         info_len: u32,
     );
-    unsafe Implemented, NtPrePrepareComplete => crate::tm::syscalls::NtPrePrepareComplete, ZwPrePrepareComplete(
+    typed Implemented, NtPrePrepareComplete => crate::tm::syscalls::pre_prepare_complete, ZwPrePrepareComplete(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64,
+        tm_virtual_clock: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtPrepareComplete => crate::tm::syscalls::NtPrepareComplete, ZwPrepareComplete(
+    typed Implemented, NtPrepareComplete => crate::tm::syscalls::prepare_complete, ZwPrepareComplete(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64,
+        tm_virtual_clock: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtCommitComplete => crate::tm::syscalls::NtCommitComplete, ZwCommitComplete(
+    typed Implemented, NtCommitComplete => crate::tm::syscalls::commit_complete, ZwCommitComplete(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64,
+        tm_virtual_clock: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtRollbackComplete => crate::tm::syscalls::NtRollbackComplete, ZwRollbackComplete(
+    typed Implemented, NtRollbackComplete => crate::tm::syscalls::rollback_complete, ZwRollbackComplete(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64,
+        tm_virtual_clock: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtRollbackEnlistment => crate::tm::syscalls::NtRollbackEnlistment, ZwRollbackEnlistment(
+    typed Implemented, NtRollbackEnlistment => crate::tm::syscalls::rollback_enlistment, ZwRollbackEnlistment(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64,
+        tm_virtual_clock: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtReadOnlyEnlistment => crate::tm::syscalls::NtReadOnlyEnlistment, ZwReadOnlyEnlistment(
+    typed Implemented, NtReadOnlyEnlistment => crate::tm::syscalls::read_only_enlistment, ZwReadOnlyEnlistment(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64,
+        tm_virtual_clock: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtRecoverEnlistment => crate::tm::syscalls::NtRecoverEnlistment, ZwRecoverEnlistment(
+    typed Implemented, NtRecoverEnlistment => crate::tm::syscalls::recover_enlistment, ZwRecoverEnlistment(
         en_handle: nk_ntabi::ob::Handle,
-        enlistment_key: *mut c_void,
+        enlistment_key: *mut c_void => CallerInBuf,
     );
-    unsafe Implemented, NtSinglePhaseReject => crate::tm::syscalls::NtSinglePhaseReject, ZwSinglePhaseReject(
+    typed Implemented, NtSinglePhaseReject => crate::tm::syscalls::single_phase_reject, ZwSinglePhaseReject(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64,
+        tm_virtual_clock: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtPrePrepareEnlistment => crate::tm::syscalls::NtPrePrepareEnlistment, ZwPrePrepareEnlistment(
+    typed Implemented, NtPrePrepareEnlistment => crate::tm::syscalls::pre_prepare_enlistment, ZwPrePrepareEnlistment(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64,
+        tm_virtual_clock: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtPrepareEnlistment => crate::tm::syscalls::NtPrepareEnlistment, ZwPrepareEnlistment(
+    typed Implemented, NtPrepareEnlistment => crate::tm::syscalls::prepare_enlistment, ZwPrepareEnlistment(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64,
+        tm_virtual_clock: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtCommitEnlistment => crate::tm::syscalls::NtCommitEnlistment, ZwCommitEnlistment(
+    typed Implemented, NtCommitEnlistment => crate::tm::syscalls::commit_enlistment, ZwCommitEnlistment(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64,
+        tm_virtual_clock: *const i64 => CallerIn<i64>,
     );
 }
 

@@ -67,6 +67,10 @@ unsafe impl object::TypedBody for TransactionManager {
     const TYPE: &'static object::ObjectType = &object::TM_TYPE;
 }
 
+// SAFETY: `TransactionManager` fields are immutable post-init, atomic, or behind
+// `PushLock`/`SpinLock`; drivers never dereference `TransactionManager` directly.
+unsafe impl object::SafeBody for TransactionManager {}
+
 pub struct TmInner {
     pub recovered: bool,
     pub rms: Vec<usize>,
@@ -80,7 +84,7 @@ pub struct ResourceManager {
     pub tm: *mut TransactionManager,
     pub create_options: u32,
     pub description: Vec<u16>,
-    pub notify_event: KEVENT,
+    pub notify_event: object::Opaque<KEVENT>,
     pub state: SpinLock<RmInner>,
 }
 
@@ -88,6 +92,12 @@ pub struct ResourceManager {
 unsafe impl object::TypedBody for ResourceManager {
     const TYPE: &'static object::ObjectType = &object::RM_TYPE;
 }
+
+// SAFETY: `tm` is immutable and pinned by RM's OB reference; `notify_event` is
+// synchronized by dispatcher locks; `state` is guarded by `SpinLock`.
+unsafe impl Sync for ResourceManager {}
+// SAFETY: `ResourceManager` is `Sync` and NK-private.
+unsafe impl object::SafeBody for ResourceManager {}
 
 pub struct RmInner {
     pub callback: Option<TmRmNotification>,
@@ -107,7 +117,7 @@ pub struct Transaction {
     pub tm: *mut TransactionManager,
     pub isolation_level: u32,
     pub isolation_flags: u32,
-    pub done_event: KEVENT,
+    pub done_event: object::Opaque<KEVENT>,
     pub state: SpinLock<TxInner>,
 }
 
@@ -115,6 +125,12 @@ pub struct Transaction {
 unsafe impl object::TypedBody for Transaction {
     const TYPE: &'static object::ObjectType = &object::TX_TYPE;
 }
+
+// SAFETY: `tm` is immutable and pinned by TX's OB reference; `done_event` is
+// synchronized by dispatcher locks; `state` is guarded by `SpinLock`.
+unsafe impl Sync for Transaction {}
+// SAFETY: `Transaction` is `Sync` and NK-private.
+unsafe impl object::SafeBody for Transaction {}
 
 pub struct TxInner {
     pub timeout: i64,
@@ -149,6 +165,369 @@ pub struct Enlistment {
 // SAFETY: `EN_TYPE` bodies are `Enlistment` initialized before publication.
 unsafe impl object::TypedBody for Enlistment {
     const TYPE: &'static object::ObjectType = &object::EN_TYPE;
+}
+
+// SAFETY: `rm` and `tx` are immutable and pinned by OB references; mutable fields
+// are atomic or behind `SpinLock`.
+unsafe impl Sync for Enlistment {}
+// SAFETY: `Enlistment` is `Sync` and NK-private.
+unsafe impl object::SafeBody for Enlistment {}
+
+impl TransactionManager {
+    /// Return `true` when this TM is volatile or has completed initial recovery.
+    pub fn is_online(&self) -> bool {
+        self.volatile || self.log_file_name.is_empty() || self.state.lock().recovered
+    }
+
+    /// Replay this TM's persistent WAL log once (`NtRecoverTransactionManager`).
+    pub fn recover_log(&self) -> NTSTATUS {
+        // SAFETY: `self` is a live `TransactionManager` at `PASSIVE_LEVEL`.
+        unsafe { recover_log(core::ptr::from_ref(self).cast_mut()) }
+    }
+}
+
+impl ResourceManager {
+    /// Complete RM recovery (`NtRecoverResourceManager`).
+    pub fn recover(&self) -> NTSTATUS {
+        // SAFETY: `self` is a live `ResourceManager`.
+        unsafe { TmRecoverResourceManager(core::ptr::from_ref(self).cast_mut()) }
+    }
+
+    /// Signal this RM's notification event.
+    pub fn signal_notify(&self) {
+        // SAFETY: `notify_event` was initialized by `KeInitializeEvent` in `create_rm`.
+        unsafe { ke::wait::KeSetEvent(self.notify_event.as_ptr(), 0, 0) };
+    }
+
+    /// Reset this RM's notification event.
+    pub fn reset_notify(&self) {
+        // SAFETY: `notify_event` was initialized by `KeInitializeEvent` in `create_rm`.
+        unsafe { ke::wait::KeResetEvent(self.notify_event.as_ptr()) };
+    }
+
+    /// Wait on this RM's notification event with optional timeout and mode.
+    pub fn wait_notify(&self, timeout: Option<i64>, mode: i8) -> u32 {
+        // SAFETY: `notify_event` lives inside `self`.
+        unsafe {
+            ke::wait::wait_as(
+                Some(self.notify_event.as_ptr().cast()),
+                timeout,
+                mode,
+                false,
+            )
+        }
+    }
+}
+
+impl Transaction {
+    /// Dispatch a wave of 2PC notifications outside all locks.
+    pub fn dispatch_actions(&self, actions: Vec<NotifyAction>) -> NTSTATUS {
+        // SAFETY: `self` is a live `Transaction`.
+        unsafe { dispatch_actions(core::ptr::from_ref(self).cast_mut(), actions) }
+    }
+
+    /// Wait until this transaction reaches a terminal 2PC state.
+    pub fn wait_done(&self, mode: i8) -> u32 {
+        // SAFETY: `done_event` lives inside `self`.
+        unsafe { ke::wait::wait_as(Some(self.done_event.as_ptr().cast()), None, mode, false) }
+    }
+}
+
+impl Enlistment {
+    /// Return the owning `ResourceManager`'s GUID.
+    pub fn rm_guid(&self) -> GUID {
+        // SAFETY: `self.rm` is non-null and pinned by `self`'s OB reference.
+        unsafe { (*self.rm).guid }
+    }
+
+    /// Persist and update this enlistment's recovery info.
+    pub fn set_recovery_info(&self, bytes: Vec<u8>) -> NTSTATUS {
+        // SAFETY: `self` is a live `Enlistment`.
+        unsafe { set_recovery_info(core::ptr::from_ref(self).cast_mut(), bytes) }
+    }
+
+    /// Deliver recovered outcome (`NtRecoverEnlistment`).
+    pub fn request_outcome(&self) -> NTSTATUS {
+        // SAFETY: `self` is a live `Enlistment`.
+        unsafe {
+            TmRequestOutcomeEnlistment(core::ptr::from_ref(self).cast_mut(), core::ptr::null())
+        }
+    }
+
+    /// Complete a subordinate 2PC transition with optional virtual clock.
+    pub fn complete_op(
+        &self,
+        clk: Option<i64>,
+        op: unsafe extern "C" fn(*mut Enlistment, *const i64) -> NTSTATUS,
+    ) -> NTSTATUS {
+        let clk_ptr = clk.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
+        // SAFETY: `self` is a live `Enlistment`; `clk_ptr` is null or local stack.
+        unsafe { op(core::ptr::from_ref(self).cast_mut(), clk_ptr) }
+    }
+}
+
+/// Allocate and initialize a new `TransactionManager` object.
+pub(super) fn create_tm(
+    guid: GUID,
+    log_file_name: Vec<u16>,
+    volatile: bool,
+) -> Option<object::ObRef<TransactionManager>> {
+    object::create_typed(TransactionManager {
+        guid,
+        volatile,
+        virtual_clock: AtomicI64::new(0),
+        log_offset: AtomicU64::new(0),
+        persisted_pins: AtomicUsize::new(0),
+        log_file_name,
+        log_lock: crate::ex::pushlock::PushLock::ranked(
+            crate::ex::pushlock::PassiveRank::TmLog,
+            (),
+        ),
+        state: SpinLock::new(
+            Rank::TmManager,
+            TmInner {
+                recovered: false,
+                rms: Vec::new(),
+                recovered_enlistments: Vec::new(),
+            },
+        ),
+    })
+}
+
+/// Allocate and initialize a new `ResourceManager` linked to `tm`.
+pub(super) fn create_rm(
+    guid: GUID,
+    tm_ref: object::ObRef<TransactionManager>,
+    create_options: u32,
+    description: Vec<u16>,
+) -> Option<object::ObRef<ResourceManager>> {
+    let tm_ptr = tm_ref.as_ptr();
+    let rm = object::create_typed(ResourceManager {
+        guid,
+        tm: tm_ptr,
+        create_options,
+        description,
+        // SAFETY: `KEVENT` is POD and initialized by `KeInitializeEvent` below.
+        notify_event: object::Opaque::new(unsafe { core::mem::zeroed() }),
+        state: SpinLock::new(
+            Rank::TmResourceManager,
+            RmInner {
+                callback: None,
+                rm_key: 0,
+                recovered: false,
+                notifications: VecDeque::new(),
+                recovery_enlistments: Vec::new(),
+            },
+        ),
+    })?;
+    // Transfer `tm_ref`'s OB reference into `rm.tm` (released in `rm_deleted`).
+    let _ = tm_ref.into_typed_raw();
+    // SAFETY: freshly created `notify_event` inside `rm`.
+    unsafe { ke::wait::KeInitializeEvent(rm.notify_event.as_ptr(), 0, 0) };
+    // SAFETY: `tm_ptr` is pinned by `rm`'s OB reference.
+    unsafe { (*tm_ptr).state.lock().rms.push(rm.as_ptr().addr()) };
+    Some(rm)
+}
+
+/// Allocate and initialize a new `Transaction` optionally bound to `tm`.
+pub(super) fn create_tx(
+    guid: GUID,
+    tm_ref: Option<object::ObRef<TransactionManager>>,
+    isolation_level: u32,
+    isolation_flags: u32,
+    timeout: i64,
+    description: Vec<u16>,
+) -> Option<object::ObRef<Transaction>> {
+    let tm_ptr = tm_ref
+        .as_ref()
+        .map_or(core::ptr::null_mut(), object::ObRef::as_ptr);
+    let tx = object::create_typed(Transaction {
+        guid,
+        tm: tm_ptr,
+        isolation_level,
+        isolation_flags,
+        // SAFETY: `KEVENT` is POD and initialized by `KeInitializeEvent` below.
+        done_event: object::Opaque::new(unsafe { core::mem::zeroed() }),
+        state: SpinLock::new(
+            Rank::TmTransaction,
+            TxInner {
+                timeout,
+                description,
+                machine: TransactionMachine::new(),
+                enlistments: Vec::new(),
+            },
+        ),
+    })?;
+    // Transfer `tm_ref`'s OB reference into `tx.tm` (released in `tx_deleted`).
+    if let Some(r) = tm_ref {
+        let _ = r.into_typed_raw();
+    }
+    // SAFETY: freshly created `done_event` inside `tx`.
+    unsafe { ke::wait::KeInitializeEvent(tx.done_event.as_ptr(), 0, 0) };
+    Some(tx)
+}
+
+/// Safe wrapper around [`TmCreateEnlistment`] for `tm::syscalls::create_enlistment`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn create_enlistment_handle(
+    rm: &object::ObRef<ResourceManager>,
+    tx: &object::ObRef<Transaction>,
+    desired_access: u32,
+    oa_attrs: u32,
+    explicit_sd: crate::svc::capture::CallerInBuf,
+    create_options: u32,
+    notification_mask: u32,
+    enlistment_key_addr: usize,
+    mode: i8,
+) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+    let mut local_oa = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: core::ptr::null_mut(),
+        Attributes: if mode == nk_ntabi::io::KERNEL_MODE {
+            oa_attrs
+        } else {
+            oa_attrs & !nk_ntabi::ob::OBJ_KERNEL_HANDLE
+        },
+        SecurityDescriptor: explicit_sd.as_raw().cast_mut().cast(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut k_handle = core::ptr::null_mut();
+    // SAFETY: `rm` and `tx` are live OB references; `local_oa.SecurityDescriptor`
+    // comes from a validated `CallerInBuf` matching `mode`.
+    let st = unsafe {
+        TmCreateEnlistment(
+            &raw mut k_handle,
+            mode,
+            desired_access,
+            &raw mut local_oa,
+            rm.as_ptr(),
+            tx.as_ptr(),
+            create_options,
+            notification_mask,
+            core::ptr::with_exposed_provenance_mut(enlistment_key_addr),
+        )
+    };
+    if nt_success(st) {
+        Ok(nk_ntabi::ob::Handle::from_raw(k_handle))
+    } else {
+        Err(st)
+    }
+}
+
+pub(super) fn register_tm(tm: &object::ObRef<TransactionManager>) {
+    TM_REGISTRY
+        .lock()
+        .tms
+        .insert(guid_key(&tm.guid), tm.as_ptr().addr());
+}
+
+pub(super) fn register_rm(rm: &object::ObRef<ResourceManager>) {
+    TM_REGISTRY
+        .lock()
+        .rms
+        .insert(guid_key(&rm.guid), rm.as_ptr().addr());
+}
+
+pub(super) fn register_tx(tx: &object::ObRef<Transaction>) {
+    TM_REGISTRY
+        .lock()
+        .txs
+        .insert(guid_key(&tx.guid), tx.as_ptr().addr());
+}
+
+pub(super) fn find_tm_by_guid(guid: &GUID) -> Option<object::ObRef<TransactionManager>> {
+    let reg = TM_REGISTRY.lock();
+    let addr = *reg.tms.get(&guid_key(guid))?;
+    let p = core::ptr::with_exposed_provenance_mut::<TransactionManager>(addr);
+    // SAFETY: `TM_REGISTRY` keeps `p` from being freed before unlinking.
+    unsafe { object::ObRef::try_new_typed(p) }
+}
+
+pub(super) fn find_rm_by_guid(
+    guid: &GUID,
+    tm: &object::ObRef<TransactionManager>,
+) -> Option<object::ObRef<ResourceManager>> {
+    let reg = TM_REGISTRY.lock();
+    let addr = *reg.rms.get(&guid_key(guid))?;
+    let p = core::ptr::with_exposed_provenance_mut::<ResourceManager>(addr);
+    // SAFETY: `TM_REGISTRY` keeps `p` alive until unlinked; `rm.tm` is immutable.
+    if unsafe { (*p).tm } != tm.as_ptr() {
+        return None;
+    }
+    // SAFETY: `TM_REGISTRY` keeps `p` from being freed before unlinking.
+    unsafe { object::ObRef::try_new_typed(p) }
+}
+
+pub(super) fn find_tx_by_guid(guid: &GUID) -> Option<object::ObRef<Transaction>> {
+    let reg = TM_REGISTRY.lock();
+    let addr = *reg.txs.get(&guid_key(guid))?;
+    let p = core::ptr::with_exposed_provenance_mut::<Transaction>(addr);
+    // SAFETY: `TM_REGISTRY` keeps `p` from being freed before unlinking.
+    unsafe { object::ObRef::try_new_typed(p) }
+}
+
+pub(super) fn find_en_by_guid(
+    guid: &GUID,
+    rm: &object::ObRef<ResourceManager>,
+) -> Option<object::ObRef<Enlistment>> {
+    let reg = TM_REGISTRY.lock();
+    let addr = *reg.ens.get(&guid_key(guid))?;
+    let p = core::ptr::with_exposed_provenance_mut::<Enlistment>(addr);
+    // SAFETY: `TM_REGISTRY` keeps `p` alive until unlinked; `en.rm` is immutable.
+    if unsafe { (*p).rm } != rm.as_ptr() {
+        return None;
+    }
+    // SAFETY: `TM_REGISTRY` keeps `p` from being freed before unlinking.
+    unsafe { object::ObRef::try_new_typed(p) }
+}
+
+pub(super) fn enumerate_tx_guids(
+    tm_filter: Option<&object::ObRef<TransactionManager>>,
+) -> Vec<[u8; 16]> {
+    let reg = TM_REGISTRY.lock();
+    reg.txs
+        .iter()
+        .filter(|&(_, &addr)| match tm_filter {
+            Some(tm_body) => {
+                let p = core::ptr::with_exposed_provenance::<Transaction>(addr);
+                // SAFETY: `TM_REGISTRY` keeps `p` alive; `tm` is immutable.
+                unsafe { (*p).tm == tm_body.as_ptr() }
+            }
+            None => true,
+        })
+        .map(|(k, _)| *k)
+        .collect()
+}
+
+pub(super) fn enumerate_tm_guids() -> Vec<[u8; 16]> {
+    TM_REGISTRY.lock().tms.keys().copied().collect()
+}
+
+pub(super) fn enumerate_rm_guids(tm_body: &object::ObRef<TransactionManager>) -> Vec<[u8; 16]> {
+    let reg = TM_REGISTRY.lock();
+    reg.rms
+        .iter()
+        .filter(|&(_, &addr)| {
+            let p = core::ptr::with_exposed_provenance::<ResourceManager>(addr);
+            // SAFETY: `TM_REGISTRY` keeps `p` alive; `tm` is immutable.
+            unsafe { (*p).tm == tm_body.as_ptr() }
+        })
+        .map(|(k, _)| *k)
+        .collect()
+}
+
+pub(super) fn enumerate_en_guids(rm_body: &object::ObRef<ResourceManager>) -> Vec<[u8; 16]> {
+    let reg = TM_REGISTRY.lock();
+    reg.ens
+        .iter()
+        .filter(|&(_, &addr)| {
+            let p = core::ptr::with_exposed_provenance::<Enlistment>(addr);
+            // SAFETY: `TM_REGISTRY` keeps `p` alive; `rm` is immutable.
+            unsafe { (*p).rm == rm_body.as_ptr() }
+        })
+        .map(|(k, _)| *k)
+        .collect()
 }
 
 /// Convert a `GUID` into a comparable 16-byte key.
@@ -1071,7 +1450,7 @@ unsafe fn dispatch_actions_inner(
                 unsafe { forget_unnotified_enlistments(tx, outcome) };
             }
             // SAFETY: `done_event` lives in `tx`.
-            unsafe { ke::wait::KeSetEvent(&raw mut (*tx).done_event, 0, 0) };
+            unsafe { ke::wait::KeSetEvent((*tx).done_event.as_ptr(), 0, 0) };
         }
         return STATUS_SUCCESS;
     }
@@ -1163,7 +1542,7 @@ unsafe fn dispatch_actions_inner(
                 };
                 if finished {
                     // SAFETY: `done_event` lives in `tx`.
-                    unsafe { ke::wait::KeSetEvent(&raw mut (*tx).done_event, 0, 0) };
+                    unsafe { ke::wait::KeSetEvent((*tx).done_event.as_ptr(), 0, 0) };
                 }
             }
             // If WAL `Commit` failed after RMs were already prepared, deliver
@@ -1209,7 +1588,7 @@ unsafe fn dispatch_actions_inner(
     };
     if finished {
         // SAFETY: `done_event` lives in `tx`.
-        unsafe { ke::wait::KeSetEvent(&raw mut (*tx).done_event, 0, 0) };
+        unsafe { ke::wait::KeSetEvent((*tx).done_event.as_ptr(), 0, 0) };
     }
     for (en, mask) in targets {
         // Skip delivering stale PrePrepare/Prepare notifications if a
@@ -1266,7 +1645,7 @@ unsafe fn deliver_enlistment_notification(en: *mut Enlistment, mask: u32, vclock
         };
     } else {
         // SAFETY: wake any thread polling `NtGetNotificationResourceManager`.
-        unsafe { ke::wait::KeSetEvent(&raw mut (*rm).notify_event, 0, 0) };
+        unsafe { ke::wait::KeSetEvent((*rm).notify_event.as_ptr(), 0, 0) };
     }
 }
 
@@ -1840,7 +2219,7 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
             });
         }
         // SAFETY: signal RM notification event for polling callers.
-        unsafe { ke::wait::KeSetEvent(&raw mut (*rm).notify_event, 0, 0) };
+        unsafe { ke::wait::KeSetEvent((*rm).notify_event.as_ptr(), 0, 0) };
     }
     STATUS_SUCCESS
 }

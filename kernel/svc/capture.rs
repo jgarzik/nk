@@ -444,6 +444,15 @@ impl<T> CallerIn<T> {
         Self { ptr, mode }
     }
 
+    /// Construct a null `CallerIn<T>` for `mode`.
+    #[inline(always)]
+    pub const fn null(mode: i8) -> Self {
+        Self {
+            ptr: core::ptr::null(),
+            mode,
+        }
+    }
+
     #[inline(always)]
     pub fn is_null(self) -> bool {
         self.ptr.is_null()
@@ -462,6 +471,25 @@ impl<T: Copy> CallerIn<T> {
         // SAFETY: `CallerIn` invariant guarantees kernel pointers are valid and
         // `capture::read` probes and fault-copies user pointers.
         unsafe { read(self.ptr, self.mode) }
+    }
+
+    /// Fault-protected read of an optional `T` (`Ok(None)` when null).
+    #[inline]
+    pub fn read_opt(self) -> Result<Option<T>, NTSTATUS> {
+        if self.is_null() {
+            Ok(None)
+        } else {
+            self.read().map(Some)
+        }
+    }
+}
+
+impl CallerIn<UNICODE_STRING> {
+    /// Capture an optional caller `UNICODE_STRING` into a `Vec<u16>` (`Ok(Vec::new())` when null).
+    #[inline]
+    pub fn capture_unicode_string(self) -> Result<Vec<u16>, NTSTATUS> {
+        // SAFETY: `CallerIn` invariant for kernel; `capture_unicode_string` probes/fault-copies user.
+        unsafe { capture_unicode_string(self.ptr, self.mode) }
     }
 }
 
@@ -524,6 +552,16 @@ impl<T: Copy> CallerOut<T> {
         // SAFETY: `CallerOut` invariant guarantees kernel pointers are valid
         // and `capture::write` probes and fault-copies user pointers.
         unsafe { write(self.ptr, value, self.mode) }
+    }
+
+    /// Fault-protected write of `value` when non-null (no-op when null).
+    #[inline]
+    pub fn write_opt(self, value: T) -> Result<(), NTSTATUS> {
+        if self.is_null() {
+            Ok(())
+        } else {
+            self.write(value)
+        }
     }
 }
 
@@ -614,6 +652,18 @@ impl CallerInBuf {
     #[inline(always)]
     pub fn as_raw(self) -> *const u8 {
         self.ptr
+    }
+
+    #[inline(always)]
+    pub fn addr(self) -> usize {
+        self.ptr.addr()
+    }
+
+    /// Copy `len` bytes from caller memory into a freshly allocated `Vec<u8>`.
+    #[inline]
+    pub fn capture_bytes(self, len: usize) -> Result<Vec<u8>, NTSTATUS> {
+        // SAFETY: `CallerInBuf` invariant for kernel; probed and fault-copied for user.
+        unsafe { capture_bytes(self.ptr, len, self.mode) }
     }
 
     /// Probe `[self, self + len)` for reading with alignment `align`.

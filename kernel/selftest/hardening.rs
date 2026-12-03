@@ -3432,14 +3432,8 @@ nk_harden_ss_end:
                         )
                     }
                 });
-                let st_commit = as_user_mode(|| {
-                    // SAFETY: valid user-mode handle.
-                    unsafe { crate::tm::syscalls::NtCommitTransaction(tx_h, 0) }
-                });
-                let st_rb = as_user_mode(|| {
-                    // SAFETY: valid user-mode handle.
-                    unsafe { crate::tm::syscalls::NtRollbackTransaction(tx_h, 0) }
-                });
+                let st_commit = as_user_mode(|| crate::tm::syscalls::NtCommitTransaction(tx_h, 0));
+                let st_rb = as_user_mode(|| crate::tm::syscalls::NtRollbackTransaction(tx_h, 0));
                 let _ = handle::close_for(tx_h.as_u64(), nk_ob::handles::Mode::User);
                 if st_q != STATUS_SUCCESS {
                     return Err(
