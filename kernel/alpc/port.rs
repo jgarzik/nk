@@ -1008,9 +1008,7 @@ pub unsafe extern "C" fn NtAlpcSetInformation(
             }
             if let Some((iocp_held, key, count)) = post_iocp {
                 for _ in 0..count {
-                    // SAFETY: `iocp_held` keeps the `IO_COMPLETION_TYPE` object alive.
-                    let _ =
-                        unsafe { completion::post(iocp_held.as_ptr(), key, 0, STATUS_SUCCESS, 0) };
+                    let _ = iocp_held.post(key, 0, STATUS_SUCCESS, 0);
                 }
             }
             STATUS_SUCCESS

@@ -565,6 +565,17 @@ impl<T: Copy> CallerOut<T> {
     }
 }
 
+impl CallerOut<IO_STATUS_BLOCK> {
+    /// Fault-protected write of an `IO_STATUS_BLOCK`, zeroing its 4-byte
+    /// inter-field padding so uninitialized stack bytes never reach user mode.
+    #[inline]
+    pub fn write_iosb(self, iosb: IO_STATUS_BLOCK) -> Result<(), NTSTATUS> {
+        // SAFETY: `CallerOut` invariant for kernel; `capture::write_iosb` probes and
+        // fault-copies for user.
+        unsafe { write_iosb(self.ptr, iosb, self.mode) }
+    }
+}
+
 /// Typed read-write pointer into caller memory, bound to `PreviousMode`.
 pub struct CallerInOut<T> {
     ptr: *mut T,
@@ -740,6 +751,11 @@ impl CallerOutBuf {
     #[inline(always)]
     pub fn is_null(self) -> bool {
         self.ptr.is_null()
+    }
+
+    #[inline(always)]
+    pub fn mode(self) -> i8 {
+        self.mode
     }
 
     #[inline(always)]

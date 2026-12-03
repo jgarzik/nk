@@ -792,8 +792,7 @@ impl ReadyWake {
             unsafe { wait::KeSetEvent(&raw mut (*p).ready, 0, 0) };
         }
         if let Some((iocp, key)) = self.iocp {
-            // SAFETY: `iocp` keeps the `IO_COMPLETION_TYPE` object alive.
-            let _ = unsafe { completion::post(iocp.as_ptr(), key, 0, STATUS_SUCCESS, 0) };
+            let _ = iocp.post(key, 0, STATUS_SUCCESS, 0);
         }
         if let Some((cb, ctx)) = self.callback {
             // SAFETY: `cb` keeps the `CALLBACK_TYPE` object alive; `STATE` is dropped.

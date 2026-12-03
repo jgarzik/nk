@@ -210,6 +210,17 @@ impl FromRawParam<*mut u8> for CallerOutBuf {
     }
 }
 
+impl FromRawParam<*mut crate::io::completion::FileIoCompletionInformation> for CallerOutBuf {
+    #[inline(always)]
+    unsafe fn from_raw(
+        raw: *mut crate::io::completion::FileIoCompletionInformation,
+        mode: i8,
+    ) -> Self {
+        // SAFETY: per the contract.
+        unsafe { CallerOutBuf::new(raw.cast(), mode) }
+    }
+}
+
 /// A registered system-service dispatch entry.
 #[derive(Clone, Copy)]
 pub struct ServiceSlot {
@@ -867,16 +878,16 @@ register_services! {
         length: *const i64,
         key: u32,
     );
-    unsafe Implemented, NtCreateIoCompletion => crate::io::completion::NtCreateIoCompletion, ZwCreateIoCompletion(
-        io_completion_handle: *mut Handle,
+    typed Implemented, NtCreateIoCompletion => crate::io::completion::create_io_completion, ZwCreateIoCompletion(
+        io_completion_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         number_of_concurrent_threads: u32,
     );
-    unsafe Implemented, NtOpenIoCompletion => crate::io::completion::NtOpenIoCompletion, ZwOpenIoCompletion(
-        io_completion_handle: *mut Handle,
+    typed Implemented, NtOpenIoCompletion => crate::io::completion::open_io_completion, ZwOpenIoCompletion(
+        io_completion_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
     safe Implemented, NtSetIoCompletion => crate::io::completion::NtSetIoCompletion, ZwSetIoCompletion(
         io_completion_handle: Handle,
@@ -893,26 +904,26 @@ register_services! {
         io_status: NTSTATUS,
         io_status_information: usize,
     );
-    unsafe Implemented, NtQueryIoCompletion => crate::io::completion::NtQueryIoCompletion, ZwQueryIoCompletion(
+    typed Implemented, NtQueryIoCompletion => crate::io::completion::query_io_completion, ZwQueryIoCompletion(
         io_completion_handle: Handle,
         class: u32,
-        information: *mut u8,
+        information: *mut u8 => CallerOutBuf,
         length: u32,
-        return_length: *mut u32,
+        return_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtRemoveIoCompletion => crate::io::completion::NtRemoveIoCompletion, ZwRemoveIoCompletion(
+    typed Implemented, NtRemoveIoCompletion => crate::io::completion::remove_io_completion, ZwRemoveIoCompletion(
         io_completion_handle: Handle,
-        key_context: *mut *mut c_void,
-        apc_context: *mut *mut c_void,
-        io_status_block: *mut IO_STATUS_BLOCK,
-        timeout: *const i64,
+        key_context: *mut *mut c_void => CallerOut<*mut c_void>,
+        apc_context: *mut *mut c_void => CallerOut<*mut c_void>,
+        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        timeout: *const i64 => CallerIn<i64>,
     );
-    unsafe Implemented, NtRemoveIoCompletionEx => crate::io::completion::NtRemoveIoCompletionEx, ZwRemoveIoCompletionEx(
+    typed Implemented, NtRemoveIoCompletionEx => crate::io::completion::remove_io_completion_ex, ZwRemoveIoCompletionEx(
         io_completion_handle: Handle,
-        io_completion_information: *mut crate::io::completion::FileIoCompletionInformation,
+        io_completion_information: *mut crate::io::completion::FileIoCompletionInformation => CallerOutBuf,
         count: u32,
-        num_entries_removed: *mut u32,
-        timeout: *const i64,
+        num_entries_removed: *mut u32 => CallerOut<u32>,
+        timeout: *const i64 => CallerIn<i64>,
         alertable: u8,
     );
     unsafe Implemented, NtCreateWaitCompletionPacket => crate::ex::tp::NtCreateWaitCompletionPacket, ZwCreateWaitCompletionPacket(

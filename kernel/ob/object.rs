@@ -2957,6 +2957,24 @@ pub fn create_typed<T: SafeBody>(value: T) -> Option<ObRef<T>> {
     }
 }
 
+/// Allocate a named `T::TYPE` object, write `value` into its body, and return
+/// a typed [`ObRef<T>`] owning the initial reference.
+pub fn create_named_typed<T: SafeBody>(name: &[u16], value: T) -> Option<ObRef<T>> {
+    const {
+        assert!(
+            core::mem::align_of::<T>() <= 16,
+            "OB pool allocations are 16-byte aligned"
+        );
+    }
+    let body = create_named(T::TYPE, size_of::<T>(), name)?;
+    // SAFETY: `create_named` allocated a fresh, unshared, 16-byte-aligned block of
+    // `size_of::<T>()` bytes with `PointerCount == 1` and type `T::TYPE`.
+    unsafe {
+        body.cast::<T>().write(value);
+        Some(ObRef::adopt_typed(body.cast::<T>()))
+    }
+}
+
 /// Generic `OBJECT_TYPE_INITIALIZER.DeleteProcedure` that runs `drop_in_place`
 /// on a [`SafeBody`] body `T` when its last OB reference drops.
 ///

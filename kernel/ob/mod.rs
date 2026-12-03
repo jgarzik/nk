@@ -779,6 +779,33 @@ pub unsafe fn open_by_name(
     Ok((obj, granted))
 }
 
+/// Safe typed wrapper around [`open_by_name`] for objects without a custom
+/// parse context.
+pub fn open_by_name_typed<T: object::TypedBody>(
+    root: *mut core::ffi::c_void,
+    path: &[u16],
+    attributes: u32,
+    desired_access: u32,
+    mode: i8,
+) -> Result<(ObRef<T>, u32), NTSTATUS> {
+    // SAFETY: `parse_context` is null; `open_by_name` validates `root`, `path`,
+    // and that the opened object has type `T::TYPE`.
+    let (obj, granted) = unsafe {
+        open_by_name(
+            root,
+            path,
+            attributes,
+            Some(T::TYPE),
+            desired_access,
+            mode,
+            core::ptr::null_mut(),
+        )
+    }?;
+    // SAFETY: `open_by_name` verified `T::TYPE`; transfer the owned reference.
+    let typed = unsafe { ObRef::<T>::adopt_typed(obj.into_raw().cast::<T>()) };
+    Ok((typed, granted))
+}
+
 /// Like [`open_by_name`], forwarding a caller-provided `ACCESS_STATE` (or
 /// creating a temporary one via `SeCreateAccessState` when null) into any
 /// `ParseProcedure` invoked during namespace traversal, and returning the
@@ -1210,6 +1237,42 @@ pub unsafe fn insert_named(
             open_if,
             nk_ntabi::io::KERNEL_MODE,
         )
+    }
+}
+
+/// Safe typed wrapper around [`insert_named_as`].
+///
+/// Inserts `obj` into the object namespace (checking `T::TYPE` on `OBJ_OPENIF`
+/// collisions) and returns `(target, existed)`. When `existed` is `true`,
+/// `obj` is dropped and the returned `ObRef<T>` references the pre-existing
+/// object.
+pub fn insert_named_typed<T: object::TypedBody>(
+    start: Option<&ObRef>,
+    path: &[u16],
+    obj: ObRef<T>,
+    permanent: bool,
+    open_if: bool,
+    mode: i8,
+) -> Result<(ObRef<T>, bool), NTSTATUS> {
+    // SAFETY: `obj` is a live `T::TYPE` object and `start` (if `Some`) is a live
+    // OB object; `insert_named_as` enforces `T::TYPE` on existing entries.
+    match unsafe {
+        insert_named_as(
+            start.map(ObRef::body),
+            path,
+            obj.as_ptr().cast(),
+            T::TYPE,
+            permanent,
+            open_if,
+            mode,
+        )
+    } {
+        Ok((found, true)) => {
+            // SAFETY: `insert_named_as` returned a new reference to a verified `T::TYPE` object.
+            Ok((unsafe { ObRef::<T>::adopt_typed(found.cast::<T>()) }, true))
+        }
+        Ok((_, false)) => Ok((obj, false)),
+        Err(st) => Err(st),
     }
 }
 

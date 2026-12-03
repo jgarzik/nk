@@ -141,8 +141,7 @@ pub unsafe fn fire_wcp(wcp: *mut WaitCompletionPacket) {
     };
     drop(_dropped_target);
     if let Some((Some(iocp), key, apc_context, status, info)) = to_post {
-        // SAFETY: `iocp` is a live `IO_COMPLETION_TYPE` object; `completion::post` is DISPATCH-safe.
-        let _ = unsafe { completion::post(iocp.as_ptr(), key, apc_context, status, info) };
+        let _ = iocp.post(key, apc_context, status, info);
     }
     // Release the self-reference taken when `wait_block` was linked.
     // SAFETY: matched with `object::reference(wcp_ref.body())` in `NtAssociateWaitCompletionPacket`.
@@ -359,16 +358,12 @@ pub unsafe extern "C" fn NtAssociateWaitCompletionPacket(
 
     if signaled_now {
         if let Some(iocp_owned) = iocp_owned {
-            // SAFETY: `iocp_owned` is live.
-            let post_st = unsafe {
-                completion::post(
-                    iocp_owned.as_ptr(),
-                    key_context.addr(),
-                    apc_context.addr(),
-                    io_status,
-                    io_status_information,
-                )
-            };
+            let post_st = iocp_owned.post(
+                key_context.addr(),
+                apc_context.addr(),
+                io_status,
+                io_status_information,
+            );
             if post_st != STATUS_SUCCESS {
                 return post_st;
             }
@@ -1084,7 +1079,7 @@ pub unsafe extern "C" fn wf_deleted(body: *mut c_void) {
     // SAFETY: per the contract; `iocp` is still alive until `drop_in_place`.
     unsafe {
         let wf = &*body.cast::<WorkerFactory>();
-        completion::unbind_worker_factory(wf.iocp.as_ptr(), body.cast());
+        wf.iocp.unbind_worker_factory(body.cast());
         core::ptr::drop_in_place(body.cast::<WorkerFactory>());
     }
 }
@@ -1142,9 +1137,7 @@ fn maybe_spawn_worker_for_backlog(wf: &WorkerFactory) {
     {
         return;
     }
-    // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object.
-    let has_work = unsafe { completion::depth(wf.iocp.as_ptr()) } > 0
-        || wf.release_count.load(Ordering::Acquire) > 0;
+    let has_work = wf.iocp.depth() > 0 || wf.release_count.load(Ordering::Acquire) > 0;
     if !has_work {
         return;
     }
@@ -1175,8 +1168,7 @@ unsafe extern "C" fn wf_deferred_create(param: *mut c_void) {
         {
             return;
         }
-        // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object.
-        if unsafe { completion::depth(wf.iocp.as_ptr()) } == 0 {
+        if wf.iocp.depth() == 0 {
             return;
         }
         let cur = wf.total_workers.load(Ordering::Acquire);
@@ -1338,8 +1330,8 @@ pub unsafe extern "C" fn NtCreateWorkerFactory(
     // SAFETY: `held` keeps `body` alive.
     unsafe {
         let wf = &*held.as_ptr();
-        completion::bind_worker_factory(wf.iocp.as_ptr(), held.as_ptr());
-        if completion::depth(wf.iocp.as_ptr()) > 0 {
+        wf.iocp.bind_worker_factory(held.as_ptr());
+        if wf.iocp.depth() > 0 {
             ensure_workers(wf, 1);
         }
     }
@@ -1690,9 +1682,8 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
     let timeout = wf.timeout.load(Ordering::Acquire);
     let deadline =
         (timeout != 0).then(|| nk_ke::wait::deadline(timeout, crate::ke::time::system_time()));
-    // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object and `wf.wake` is a live `KEVENT`.
     let objs = [
-        unsafe { completion::ready_event(wf.iocp.as_ptr()) },
+        wf.iocp.ready_event(),
         wf.wake.get().cast::<nk_ntabi::ke::DISPATCHER_HEADER>(),
     ];
     let mut blocks = core::mem::MaybeUninit::<[nk_ntabi::ke::KWAIT_BLOCK; 2]>::zeroed();
@@ -1708,15 +1699,10 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
             // status causes it to loop and call `NtWaitForWorkViaWorkerFactory` again.
             return STATUS_ABANDONED_WAIT_0;
         }
-        // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object.
-        let popped = unsafe { completion::try_pop(wf.iocp.as_ptr(), &mut entries[..capped]) };
+        let popped = wf.iocp.try_pop(&mut entries[..capped]);
         if popped > 0 {
             maybe_spawn_worker_for_backlog(wf);
-            let bytes_len = popped * size_of::<FileIoCompletionInformation>();
-            // SAFETY: `FileIoCompletionInformation` has explicit `_pad: 0` with no
-            // uninitialized padding bytes.
-            let src =
-                unsafe { core::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), bytes_len) };
+            let src = FileIoCompletionInformation::as_bytes_slice(&entries[..popped]);
             // SAFETY: per the contract.
             unsafe {
                 if let Err(st) = capture::copy_to_caller(mini_packets.cast::<u8>(), src, mode) {

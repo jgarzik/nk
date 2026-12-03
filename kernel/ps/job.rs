@@ -275,8 +275,7 @@ pub unsafe extern "C" fn PsGetProcessCommonJob(
 
 fn post_job_msg(iocp: Option<(ObRef<completion::IoCompletion>, usize)>, msg: usize, pid: usize) {
     if let Some((port, key)) = iocp {
-        // SAFETY: `port` keeps the `IO_COMPLETION_TYPE` object alive.
-        let _ = unsafe { completion::post(port.as_ptr(), key, pid, msg as NTSTATUS, 0) };
+        let _ = port.post(key, pid, msg as NTSTATUS, 0);
     }
 }
 
