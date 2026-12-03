@@ -5,9 +5,9 @@
 //! initially null. On the first oplock request, NK allocates a heap-owned
 //! [`OplockObject`] containing the pure [`nk_fsrtl::oplock::OplockMachine`] and
 //! pending IRP/waiter lists, storing its pointer in `*oplock`. All oplock
-//! state transitions and IRP list mutations run under [`OPLOCK_LOCK`] (rank 23,
-//! `DISPATCH_LEVEL`); IRP completions, event signals, and driver callbacks
-//! always run after dropping [`OPLOCK_LOCK`].
+//! state transitions and IRP list mutations run under [`OPLOCK_LOCK`]
+//! (`Rank::TableLeaf`, `DISPATCH_LEVEL`); IRP completions, event signals, and
+//! driver callbacks always run after dropping [`OPLOCK_LOCK`].
 
 #![allow(non_snake_case)]
 
@@ -207,10 +207,16 @@ unsafe fn mark_pending_and_arm_cancel(irp: *mut IRP) -> bool {
             cancel_oplock_irp as *const () as *mut c_void,
             Ordering::SeqCst,
         );
-        if core::ptr::read_volatile(&raw const (*irp).Cancel) != 0 {
+        if crate::io::irp::cancel_flag(irp).load(Ordering::SeqCst) != 0 {
             let prev = AtomicPtr::from_ptr(&raw mut (*irp).CancelRoutine)
                 .swap(core::ptr::null_mut(), Ordering::SeqCst);
-            return prev.is_null();
+            if !prev.is_null() {
+                if !loc.is_null() {
+                    (*loc).Control &= !SL_PENDING_RETURNED;
+                }
+                return false;
+            }
+            return true;
         }
         true
     }

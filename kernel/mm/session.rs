@@ -141,7 +141,7 @@ pub fn tear_down_views(pdpt: u64, views_lock: &PushLock<SessionViews>) {
 fn pt_read_slot(table: u64, idx: usize) -> u64 {
     // SAFETY: `table` is a live page-table frame reachable through HHDM; `idx < 512`.
     unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
-        .load(Ordering::Relaxed)
+        .load(Ordering::Acquire)
 }
 
 /// Write slot `idx` of a direct-mapped page-table frame.
@@ -150,6 +150,16 @@ fn pt_write_slot(table: u64, idx: usize, val: u64) {
     // SAFETY: `table` is a live page-table frame reachable through HHDM; `idx < 512`.
     unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
         .store(val, Ordering::Release);
+}
+
+/// Atomically install `new` into slot `idx` of a direct-mapped page-table frame
+/// if it still holds `expected`, returning `Ok(())` or `Err(actual)`.
+#[inline]
+fn pt_cas_slot(table: u64, idx: usize, expected: u64, new: u64) -> Result<(), u64> {
+    // SAFETY: `table` is a live page-table frame reachable through HHDM; `idx < 512`.
+    unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
+        .compare_exchange(expected, new, Ordering::AcqRel, Ordering::Acquire)
+        .map(|_| ())
 }
 
 /// Reclaim a destroyed session's PDPT frame and all child PD/PT page-table
@@ -231,8 +241,14 @@ fn map_session_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result<(), MapEr
         if !arch_pt.present(e) {
             let f = crate::mm::alloc_frames(1).ok_or(MapError::NoMemory)?;
             arch::page_table_publish_barrier();
-            pt_write_slot(pdpt, pdpt_idx, arch_pt.table(f));
-            f
+            match pt_cas_slot(pdpt, pdpt_idx, e, arch_pt.table(f)) {
+                Ok(()) => f,
+                Err(actual) => {
+                    // SAFETY: `f` lost the CAS and was never published.
+                    unsafe { crate::mm::free_frames(f, 1) };
+                    arch_pt.addr(actual)
+                }
+            }
         } else {
             arch_pt.addr(e)
         }
@@ -242,8 +258,14 @@ fn map_session_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result<(), MapEr
         if !arch_pt.present(e) {
             let f = crate::mm::alloc_frames(1).ok_or(MapError::NoMemory)?;
             arch::page_table_publish_barrier();
-            pt_write_slot(pd, pd_idx, arch_pt.table(f));
-            f
+            match pt_cas_slot(pd, pd_idx, e, arch_pt.table(f)) {
+                Ok(()) => f,
+                Err(actual) => {
+                    // SAFETY: `f` lost the CAS and was never published.
+                    unsafe { crate::mm::free_frames(f, 1) };
+                    arch_pt.addr(actual)
+                }
+            }
         } else {
             arch_pt.addr(e)
         }

@@ -15,7 +15,7 @@
 
 use super::interrupt;
 use crate::{arch, mm};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_ke::{
     TICK_MULTIPLIER, TIME_INCREMENT, counter_to_time, micros_to_counter, plausible_frequency,
@@ -125,21 +125,31 @@ pub fn stall(micros: u64) {
     }
 }
 
-/// Write a time into the shared page. A 64-bit time there is three
-/// 32-bit words: low, high, and high again. 64-bit code reads the first
-/// two as one value, so they are stored as one; the fields are not all
-/// 8-byte aligned, so the store is an unaligned one.
+/// Write a `KSYSTEM_TIME` into `KUSER_SHARED_DATA` using Windows' seqlock
+/// publication order (`High2Time` -> `LowPart` -> `High1Time`) with atomic
+/// `Release` stores so readers on weakly ordered architectures (arm64) never
+/// observe a torn 64-bit timestamp.
 fn publish(offset: usize, value: u64) {
+    debug_assert!(offset.is_multiple_of(4));
+    let lo = value as u32;
+    let hi = (value >> 32) as u32;
     // SAFETY: the shared page is mapped for the life of the kernel and
-    // the offsets are inside it; readers tolerate concurrent updates by
-    // design.
+    // `offset` is a 4-byte-aligned `KSYSTEM_TIME` inside it.
     unsafe {
         let field = (SHARED_DATA as *mut u8).add(offset);
-        field
-            .add(8)
-            .cast::<u32>()
-            .write_unaligned((value >> 32) as u32);
-        field.cast::<u64>().write_unaligned(value);
+        let high2 = AtomicU32::from_ptr(field.add(8).cast());
+        high2.store(hi, Ordering::Release);
+        core::sync::atomic::fence(Ordering::Release);
+        if offset.is_multiple_of(8) {
+            // 8-byte-aligned fields (`InterruptTime`, `TickCount`,
+            // `TimeZoneBias`) can publish `LowPart` + `High1Time` in a single
+            // atomic 64-bit store for 64-bit readers.
+            AtomicU64::from_ptr(field.cast()).store(value, Ordering::Release);
+        } else {
+            AtomicU32::from_ptr(field.cast()).store(lo, Ordering::Release);
+            core::sync::atomic::fence(Ordering::Release);
+            AtomicU32::from_ptr(field.add(4).cast()).store(hi, Ordering::Release);
+        }
     }
 }
 
@@ -147,7 +157,13 @@ fn publish(offset: usize, value: u64) {
 fn update() {
     let now = interrupt_time();
     publish(SHARED_INTERRUPT_TIME, now);
-    publish(SHARED_SYSTEM_TIME, BOOT_TIME.load(Ordering::Relaxed) + now);
+    // Mask interrupts across `BOOT_TIME.load` + `publish(SHARED_SYSTEM_TIME)`
+    // so `NtSetSystemTime`'s CPU-0 IPI cannot land between them and have this
+    // tick overwrite the newly set system time with the old `BOOT_TIME`.
+    let saved = arch::interrupts_off();
+    let sys = BOOT_TIME.load(Ordering::Acquire).wrapping_add(now);
+    publish(SHARED_SYSTEM_TIME, sys);
+    arch::interrupts_restore(saved);
     publish(SHARED_TICK_COUNT, ticks_in(now));
 }
 
@@ -526,12 +542,22 @@ pub unsafe extern "C" fn NtSetSystemTime(
             return st;
         }
     }
-    let elapsed = interrupt_time();
-    BOOT_TIME.store(
-        (requested as u64).saturating_sub(elapsed),
-        Ordering::Release,
+    // Serialize `BOOT_TIME` + `SHARED_SYSTEM_TIME` update on CPU 0 at
+    // `IPI_LEVEL` (> `CLOCK_LEVEL`) so it never races CPU 0's `tick()`
+    // `update()` or concurrent `NtSetSystemTime` callers.
+    let target = requested as u64;
+    super::ipi::call(
+        1u64 << 0,
+        |arg| {
+            // SAFETY: `arg` points to `target` on the caller's stack, which
+            // waits for `ipi::call` to complete before returning.
+            let wanted = unsafe { *(arg as *const u64) };
+            let elapsed = interrupt_time();
+            BOOT_TIME.store(wanted.saturating_sub(elapsed), Ordering::Release);
+            publish(SHARED_SYSTEM_TIME, wanted);
+        },
+        core::ptr::from_ref(&target).addr(),
     );
-    publish(SHARED_SYSTEM_TIME, requested as u64);
     STATUS_SUCCESS
 }
 

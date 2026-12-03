@@ -158,7 +158,15 @@ pub unsafe extern "C" fn CcCanIWrite(
             schedule_scan();
             return 0;
         }
-        crate::mm::trim::ensure_free_frames(MIN_AVAIL_FRAMES);
+        let safe_to_trim = crate::ke::irql::current() == crate::ke::irql::PASSIVE_LEVEL
+            && crate::ke::mutex::KeAreApcsDisabled() == 0
+            && crate::ke::thread::with_passive_ranks(|h| h.depth() == 0).unwrap_or(true);
+        if safe_to_trim {
+            crate::mm::trim::ensure_free_frames(MIN_AVAIL_FRAMES);
+        } else {
+            schedule_scan();
+            crate::mm::writer::kick();
+        }
     }
     {
         let d = DIRTY.lock();

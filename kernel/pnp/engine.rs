@@ -21,9 +21,10 @@
 
 use super::node::{self, Node, State};
 use super::{query, registry};
+use crate::ex::pushlock::{PassiveRank, RankedMutex};
 use crate::io::{self, device, service};
 use crate::ke::seh::{self, Guard, Unhandled};
-use crate::ke::{Rank, SpinLock, mutex, wait};
+use crate::ke::{Rank, SpinLock, wait};
 use crate::ob::object;
 #[cfg(feature = "selftest")]
 use crate::ob::object::ObRef;
@@ -33,7 +34,7 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use nk_ntabi::io::*;
-use nk_ntabi::ke::{KEVENT, KMUTANT};
+use nk_ntabi::ke::KEVENT;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
 use nk_pnp::assign::{self, Claims};
@@ -47,7 +48,7 @@ const DO_BUS_ENUMERATED_DEVICE: u32 = 0x1000;
 /// The engine's mutex, the event its thread waits for, and what only
 /// the mutex's holder touches: which resources every device holds.
 struct Engine {
-    mutex: UnsafeCell<MaybeUninit<KMUTANT>>,
+    mutex: RankedMutex,
     /// Set when a request has been queued: a synchronisation event.
     wake: UnsafeCell<MaybeUninit<KEVENT>>,
     claims: UnsafeCell<Claims>,
@@ -59,7 +60,7 @@ struct Engine {
 unsafe impl Sync for Engine {}
 
 static ENGINE: Engine = Engine {
-    mutex: UnsafeCell::new(MaybeUninit::uninit()),
+    mutex: RankedMutex::new_uninit(PassiveRank::PnpEngine),
     wake: UnsafeCell::new(MaybeUninit::uninit()),
     claims: UnsafeCell::new(Claims::new()),
 };
@@ -89,6 +90,15 @@ enum Action {
     /// Ask this device, which the entry holds a reference to, for its
     /// state again.
     Requery(usize),
+    /// Eject (`eject = true`) or remove-for-reset (`eject = false`) `pdo` on
+    /// the dedicated PnP engine thread under `ENGINE.mutex` (never from
+    /// `DELAYED_WORK_QUEUE`, which would deadlock with `ENGINE.mutex`).
+    Eject {
+        pdo: usize,
+        eject: bool,
+        callback: usize,
+        context: usize,
+    },
     /// Look at every device again: something a device waited for may
     /// have come.
     Look,
@@ -123,7 +133,7 @@ pub fn init() -> Result<(), &'static str> {
     // SAFETY: the storage of the mutex and of the event, initialised
     // here before any use: a synchronisation event, not signalled.
     unsafe {
-        mutex::KeInitializeMutex(ENGINE.mutex.get().cast(), 0);
+        ENGINE.mutex.init();
         wait::KeInitializeEvent(ENGINE.wake.get().cast(), 1, 0);
     }
     seed_system_claims();
@@ -174,15 +184,8 @@ fn thread(_: usize) {
 /// mutex may be taken again by the thread that holds it.
 fn serialised<R>(f: impl FnOnce() -> R) -> R {
     crate::ke::irql::expect_passive("Plug and Play work");
-    let mutex = ENGINE.mutex.get();
-    // SAFETY: the engine's mutex, initialised by `init`; released by
-    // the thread that took it.
-    unsafe {
-        wait::wait(Some(mutex.cast()), None);
-        let result = f();
-        mutex::KeReleaseMutex(mutex.cast(), 0);
-        result
-    }
+    let _guard = ENGINE.mutex.lock();
+    f()
 }
 
 /// Run `f` on the table of claims. For the thread that holds the
@@ -226,6 +229,33 @@ pub unsafe fn enumerate_later(pdo: *mut DEVICE_OBJECT) {
 pub unsafe fn requery_later(pdo: *mut DEVICE_OBJECT) {
     // SAFETY: per the contract.
     unsafe { later(pdo, Action::Requery(pdo as usize)) }
+}
+
+/// Queue an asynchronous eject (`eject = true`) or reset-removal
+/// (`eject = false`) on the dedicated PnP engine thread.
+///
+/// # Safety
+/// `pdo` is a live `DEVICE_OBJECT`.
+pub unsafe fn eject_later(
+    pdo: *mut DEVICE_OBJECT,
+    eject: bool,
+    callback: usize,
+    context: usize,
+) -> NTSTATUS {
+    // SAFETY: per the contract; the reference is owned by the queued action.
+    unsafe {
+        object::reference(pdo.cast());
+        if !request(Action::Eject {
+            pdo: pdo.expose_provenance(),
+            eject,
+            callback,
+            context,
+        }) {
+            object::dereference(pdo.cast());
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    STATUS_SUCCESS
 }
 
 /// Have the engine's thread look at every device again: a dependency
@@ -490,6 +520,55 @@ pub fn settle() {
                     }
                     // SAFETY: the action's reference.
                     unsafe { object::dereference(pdo as *mut u8) };
+                }
+                Some(Action::Eject {
+                    pdo,
+                    eject,
+                    callback,
+                    context,
+                }) => {
+                    use nk_ntabi::pnp::{
+                        IRP_MN_CANCEL_REMOVE_DEVICE, IRP_MN_EJECT, IRP_MN_QUERY_REMOVE_DEVICE,
+                    };
+                    let pdo_ptr = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(pdo);
+                    let eject_status = if eject {
+                        // SAFETY: `pdo_ptr` is pinned by the action's reference,
+                        // executing on the PnP engine thread under `ENGINE.mutex`.
+                        let (qr_st, _) =
+                            unsafe { query::pnp(pdo_ptr, IRP_MN_QUERY_REMOVE_DEVICE, [0; 4]) };
+                        if !nt_success(qr_st) && qr_st != STATUS_NOT_SUPPORTED {
+                            // SAFETY: `pdo_ptr` is still live.
+                            let _ =
+                                unsafe { query::pnp(pdo_ptr, IRP_MN_CANCEL_REMOVE_DEVICE, [0; 4]) };
+                            qr_st
+                        } else {
+                            remove(pdo, false);
+                            // SAFETY: `pdo_ptr` stays alive until `object::dereference` below.
+                            let (ej_st, _) = unsafe { query::pnp(pdo_ptr, IRP_MN_EJECT, [0; 4]) };
+                            if ej_st == STATUS_NOT_SUPPORTED {
+                                STATUS_SUCCESS
+                            } else {
+                                ej_st
+                            }
+                        }
+                    } else {
+                        remove(pdo, true);
+                        STATUS_SUCCESS
+                    };
+                    if callback != 0 {
+                        // SAFETY: caller-supplied `PIO_DEVICE_EJECT_CALLBACK(NTSTATUS, PVOID)`.
+                        // Use `Guard::Base(Unhandled::SystemThread)` so an exception in the
+                        // callback cannot unwind past `serialised()` and leak `ENGINE.mutex`.
+                        unsafe {
+                            crate::ke::seh::call(
+                                callback,
+                                [eject_status as u32 as usize, context, 0, 0],
+                                &Guard::Base(Unhandled::SystemThread),
+                            );
+                        }
+                    }
+                    // SAFETY: balances `object::reference` in `eject_later`.
+                    unsafe { object::dereference(pdo_ptr.cast()) };
                 }
                 Some(Action::Look) => {}
                 None => {
@@ -1370,7 +1449,7 @@ fn translate_interrupt(
 /// (for PCIe bridge-window verification in self-tests).
 #[cfg(feature = "selftest")]
 pub fn assigned_ranges(pdo: usize) -> Vec<assign::Range> {
-    with_claims(|claims| claims.assigned_ranges(pdo))
+    serialised(|| with_claims(|claims| claims.assigned_ranges(pdo)))
 }
 
 /// Take from the device everything `start` gave it.
@@ -1559,19 +1638,24 @@ fn enumerate(pdo: usize) {
         }
     }
     for child in change.arrived {
+        // Set `DO_BUS_ENUMERATED_DEVICE` atomically BEFORE inserting into
+        // `TREE` so any concurrent observer sees the flag immediately.
+        // SAFETY: `child` is a live PDO referenced by the bus driver's report.
+        unsafe {
+            crate::io::device::set_device_flags(
+                child as *mut DEVICE_OBJECT,
+                DO_BUS_ENUMERATED_DEVICE,
+            );
+        }
         let Some(address) = node::insert(Node::new(child, pdo, level + 1)) else {
             // No memory: the device is reported again another time.
             // SAFETY: the reference the driver took.
             unsafe { object::dereference(child as *mut u8) };
             continue;
         };
-        // SAFETY: a live device object the tree now holds a reference
-        // to; the fields are written through pointers, the device being
-        // its bus driver's to write too.
+        // SAFETY: a live device object the tree now holds a reference to.
         unsafe {
             let child = child as *mut DEVICE_OBJECT;
-            let flags = &raw mut (*child).Flags;
-            flags.write(flags.read() | DO_BUS_ENUMERATED_DEVICE);
             (&raw mut (*(*child).DeviceObjectExtension).DeviceNode).write(address as PVOID);
         }
     }
@@ -1724,6 +1808,7 @@ pub fn remove(pdo: usize, surprise: bool) {
 }
 
 /// [`remove`], for a caller that does not hold the engine's mutex.
+#[cfg(feature = "selftest")]
 pub fn remove_now(pdo: usize, surprise: bool) {
     serialised(|| remove(pdo, surprise));
 }

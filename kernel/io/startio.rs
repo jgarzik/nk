@@ -278,14 +278,14 @@ pub unsafe extern "C" fn IoStartNextPacket(device: *mut DEVICE_OBJECT, cancelabl
                 // Another call is at work: it will see this.
                 flags.fetch_or(asked, Ordering::AcqRel);
             } else {
-                flags.fetch_and(!ASKED, Ordering::AcqRel);
                 start_next(device, asked & DOE_SIO_CANCELABLE != 0);
             }
             if count.fetch_sub(1, Ordering::AcqRel) != 1 {
                 return;
             }
-            // The last call out carries out what was asked meanwhile.
-            asked = flags.load(Ordering::Acquire) & ASKED;
+            // Atomically consume any deferred start requests recorded while
+            // `start_next` ran so a concurrent caller's `fetch_or` is never lost.
+            asked = flags.fetch_and(!ASKED, Ordering::AcqRel) & ASKED;
             if asked & DOE_SIO_NO_KEY == 0 {
                 return;
             }

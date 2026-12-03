@@ -217,7 +217,7 @@ impl Registry {
 
 impl Reader for Registry {
     fn has_key(&mut self, subkey: &[u16]) -> Result<bool, i32> {
-        match self.key(&HIVE.lock(), Some(subkey)) {
+        match self.key(&HIVE.read(), Some(subkey)) {
             Ok(_) => Ok(true),
             Err(Error::NotFound) => Ok(false),
             Err(error) => Err(status(error)),
@@ -225,7 +225,7 @@ impl Reader for Registry {
     }
 
     fn value(&mut self, subkey: Option<&[u16]>, name: &[u16]) -> Result<Option<Value>, i32> {
-        let hive = HIVE.lock();
+        let hive = HIVE.read();
         let key = self.key(&hive, subkey).map_err(status)?;
         match hive.value(key, name) {
             Ok((_, kind, data)) => Ok(Some((kind, copy(data)?))),
@@ -239,7 +239,7 @@ impl Reader for Registry {
         subkey: Option<&[u16]>,
         index: usize,
     ) -> Result<Option<(Vec<u16>, Value)>, i32> {
-        let hive = HIVE.lock();
+        let hive = HIVE.read();
         let key = self.key(&hive, subkey).map_err(status)?;
         match hive.value_at(key, index).map_err(status)? {
             Some((name, kind, data)) => Ok(Some((copy(name)?, (kind, copy(data)?)))),
@@ -473,12 +473,22 @@ unsafe fn act(
             Action::Delete { subkey, name } => {
                 let now = now();
                 let mut hive = HIVE.lock();
-                hive.open(key, subkey.unwrap_or(&[]))
+                let deleted = hive
+                    .open(key, subkey.unwrap_or(&[]))
                     .and_then(|key| {
                         hive.delete_value(key, name)?;
-                        hive.set_last_write(key, now)
+                        hive.set_last_write(key, now)?;
+                        Ok(key)
                     })
-                    .map_err(status)
+                    .map_err(status);
+                if deleted.is_ok() {
+                    super::hive::bump_write_seq();
+                }
+                drop(hive);
+                if let Ok(key) = deleted {
+                    super::hive::mark_dirty(key);
+                }
+                deleted.map(|_| ())
             }
         }
     })

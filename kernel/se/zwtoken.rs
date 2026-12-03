@@ -772,33 +772,29 @@ pub unsafe extern "C" fn NtSetInformationToken(
                 return STATUS_INVALID_SID;
             }
             let new_rid = u32::from_le_bytes([sid[8], sid[9], sid[10], sid[11]]);
-            // SAFETY: `source` is a live `TOKEN_TYPE` object.
-            let cur_rid = unsafe { token::get_integrity_rid(source.body()) };
             // Windows: lowering integrity requires only `TOKEN_ADJUST_DEFAULT`;
             // raising above the current level requires `SeRelabelPrivilege` or
             // `SeTcbPrivilege` (used by `lsass.exe`/`services.exe`, where
             // `SeRelabelPrivilege` is held disabled in the System token).
-            if crate::svc::capture::is_user(mode)
-                && new_rid > cur_rid
-                && super::access::SeSinglePrivilegeCheck(
+            let allow_raise = !crate::svc::capture::is_user(mode)
+                || super::access::SeSinglePrivilegeCheck(
                     nk_ntabi::se::LUID {
                         LowPart: nk_se::token::SE_RELABEL_PRIVILEGE as u32,
                         HighPart: 0,
                     },
                     mode,
-                ) == 0
-                && super::access::SeSinglePrivilegeCheck(
+                ) != 0
+                || super::access::SeSinglePrivilegeCheck(
                     nk_ntabi::se::LUID {
                         LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
                         HighPart: 0,
                     },
                     mode,
-                ) == 0
-            {
+                ) != 0;
+            // SAFETY: `source` is a live `TOKEN_TYPE` object.
+            if !unsafe { token::try_set_integrity_rid(source.body(), new_rid, allow_raise) } {
                 return STATUS_PRIVILEGE_NOT_HELD;
             }
-            // SAFETY: `source` is a live `TOKEN_TYPE` object.
-            unsafe { token::set_integrity_rid(source.body(), new_rid) };
             STATUS_SUCCESS
         }
         TOKEN_OWNER => {

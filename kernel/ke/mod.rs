@@ -64,18 +64,16 @@ pub unsafe extern "C" fn KeInvalidateRangeAllCaches(base: *const core::ffi::c_vo
 /// processor (imported by `d3d11.dll`).
 #[allow(non_snake_case)]
 pub extern "C" fn NtFlushProcessWriteBuffers() -> nk_ntabi::status::NTSTATUS {
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     if smp::online_count() > 1 {
-        let mask = smp::online() & !(1u64 << pcr::current_processor());
-        if mask != 0 {
-            ipi::call(
-                mask,
-                |_| {
-                    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                },
-                0,
-            );
-        }
+        ipi::call(
+            u64::MAX,
+            |_| {
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            },
+            0,
+        );
+    } else {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     }
     nk_ntabi::status::STATUS_SUCCESS
 }

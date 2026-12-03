@@ -229,17 +229,46 @@ impl Table {
         }
     }
 
-    /// Enter a source, stopped, and give it the next id: ids count from
-    /// zero in the order sources are added. None, and no id is used,
-    /// when there is no memory for the entry.
-    pub fn insert(
+    /// Free slots available before `sources` must grow.
+    pub fn spare_capacity(&self) -> usize {
+        self.sources.capacity() - self.sources.len()
+    }
+
+    /// Capacity to pre-allocate outside any `HIGH_LEVEL` lock before calling
+    /// [`Table::swap_backing`].
+    pub fn next_capacity(&self) -> Option<usize> {
+        let cur = self.sources.capacity();
+        if cur == 0 {
+            Some(4)
+        } else {
+            cur.checked_mul(2)
+        }
+    }
+
+    /// Replace the backing `Vec` with a larger caller-allocated buffer without
+    /// allocating or freeing under a `HIGH_LEVEL` lock. Returns the old buffer
+    /// so the caller can drop it after releasing the lock.
+    pub fn swap_backing(&mut self, mut grown: Vec<Source>) -> Vec<Source> {
+        if grown.capacity() <= self.sources.capacity() {
+            return grown;
+        }
+        grown.clear();
+        grown.extend_from_slice(&self.sources);
+        core::mem::replace(&mut self.sources, grown)
+    }
+
+    /// Enter a source, stopped, without allocating (caller must ensure
+    /// [`Table::spare_capacity`] > 0).
+    pub fn insert_reserved(
         &mut self,
         kind: u32,
         context: usize,
         descriptor: usize,
         packets: [usize; 2],
     ) -> Option<u32> {
-        self.sources.try_reserve(1).ok()?;
+        if self.sources.len() == self.sources.capacity() {
+            return None;
+        }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         self.sources.push(Source {
@@ -252,6 +281,20 @@ impl Table {
             packets,
         });
         Some(id)
+    }
+
+    /// Enter a source, stopped, and give it the next id: ids count from
+    /// zero in the order sources are added. None, and no id is used,
+    /// when there is no memory for the entry.
+    pub fn insert(
+        &mut self,
+        kind: u32,
+        context: usize,
+        descriptor: usize,
+        packets: [usize; 2],
+    ) -> Option<u32> {
+        self.sources.try_reserve(1).ok()?;
+        self.insert_reserved(kind, context, descriptor, packets)
     }
 
     fn any(&mut self, id: u32) -> Option<&mut Source> {
@@ -272,6 +315,18 @@ impl Table {
         if let Some(source) = self.any(id) {
             source.state = state;
         }
+    }
+
+    /// Atomically look up started source `id` and increment its active-call
+    /// (`busy`) counter so `WheaRemoveErrorSource` waits until the caller
+    /// calls [`Table::leave`].
+    pub fn enter_started(&mut self, id: u32) -> Option<Source> {
+        let source = self
+            .sources
+            .iter_mut()
+            .find(|s| s.id == id && s.state == WHEA_ERR_SRC_STATE_STARTED && s.busy >= 0)?;
+        source.busy += 1;
+        Some(*source)
     }
 
     /// Begin a call into a routine of source `id`: false, and no call
@@ -1074,5 +1129,32 @@ mod tests {
         assert_eq!(c.unconfigure(4), STATUS_UNSUCCESSFUL);
         assert_eq!(c.unconfigure(17), STATUS_INVALID_PARAMETER);
         assert_eq!(c.configure(16, routines), STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn reserved_insert_and_enter_started_lifecycle() {
+        let mut t = Table::new();
+        assert_eq!(t.spare_capacity(), 0);
+        assert_eq!(t.insert_reserved(16, 1, 0x1000, [0, 0]), None);
+
+        let cap = t.next_capacity().unwrap();
+        let old = t.swap_backing(Vec::with_capacity(cap));
+        assert_eq!(old.capacity(), 0);
+        assert!(t.spare_capacity() >= 4);
+
+        let id = t.insert_reserved(16, 1, 0x1000, [0, 0]).unwrap();
+        // Stopped source is invisible to `started`, `enter_started`, and `begin_remove`.
+        assert!(t.started(id).is_none());
+        assert!(t.enter_started(id).is_none());
+        assert!(t.begin_remove(id).is_none());
+
+        // Starting exposes it and `enter_started` pins removal until `leave`.
+        t.set_state(id, WHEA_ERR_SRC_STATE_STARTED);
+        assert!(t.enter_started(id).is_some());
+        assert!(t.begin_remove(id).is_some());
+        assert!(t.enter_started(id).is_none());
+        assert_eq!(t.retire(id), Retire::Busy);
+        t.leave(id);
+        assert_eq!(t.retire(id), Retire::Quiet);
     }
 }

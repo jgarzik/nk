@@ -12,8 +12,9 @@
 //! atomic step, and only a contended one waits. Taking it raises the
 //! IRQL to `APC_LEVEL`.
 //!
-//! NK queues no APCs yet, so "APCs disabled" is so far only what
-//! `KeAreApcsDisabled` reports and what the IRQL shows.
+//! Leaving a critical region or releasing a guarded/fast mutex triggers
+//! pending kernel APC delivery when the thread's disable counts reach zero
+//! (`apc::deliver_if_pending`).
 
 #![allow(non_snake_case)]
 

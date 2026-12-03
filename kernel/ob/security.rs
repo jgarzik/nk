@@ -226,6 +226,52 @@ pub unsafe fn set(body: *mut u8, descriptor: &[u8]) -> bool {
     true
 }
 
+/// Atomically replace `body`'s security descriptor with `descriptor` only if
+/// its current header pointer still equals `expected`. Returns `Ok(true)` on
+/// swap, `Ok(false)` on concurrent mismatch (caller should retry), or `Err(())`
+/// on OOM.
+///
+/// # Safety
+/// `body` is a live object the caller holds a reference to; the IRQL is at
+/// most `DISPATCH_LEVEL`.
+pub unsafe fn compare_and_set(
+    body: *mut u8,
+    expected: *mut u8,
+    descriptor: &[u8],
+) -> Result<bool, ()> {
+    // SAFETY: the slice is readable for its length.
+    let Some(new) = (unsafe { log(descriptor.as_ptr(), descriptor.len(), 1) }) else {
+        return Err(());
+    };
+    // SAFETY: per the contract. Release any displaced/unused descriptor AFTER
+    // dropping `ObjectHeader` (which ranks above `Pool`).
+    let outcome = unsafe {
+        locked(body, |field| {
+            let cur = field.read().cast::<u8>();
+            if cur == expected {
+                field.write(new.cast());
+                Ok(cur)
+            } else {
+                Err(())
+            }
+        })
+    };
+    match outcome {
+        Ok(old) => {
+            if !old.is_null() {
+                // SAFETY: `old` was replaced under `ObjectHeader`.
+                unsafe { release(old) };
+            }
+            Ok(true)
+        }
+        Err(()) => {
+            // SAFETY: `new` was not installed; release outside `ObjectHeader`.
+            unsafe { release(new) };
+            Ok(false)
+        }
+    }
+}
+
 /// The object's security descriptor, with a reference for the caller
 /// to [`release`]; null if the object has none.
 ///

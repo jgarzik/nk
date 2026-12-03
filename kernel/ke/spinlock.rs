@@ -137,6 +137,9 @@ pub enum Rank {
     /// PCI configuration space (`hal::pci`): read and written from any
     /// context.
     PciConfig = 238,
+    /// WHEA hardware error source table (`whea`): queried and reported from
+    /// any IRQL up to `HIGH_LEVEL` (no pool allocation while held).
+    WheaSources = 239,
     /// A processor's queue of deferred procedure calls (`ke::dpc`).
     DpcQueue = 240,
     /// The bugcheck callback records drivers registered (`ke::bugcheck`):
@@ -161,6 +164,7 @@ impl Rank {
             | Rank::Modules
             | Rank::BugCheckCallbacks
             | Rank::DpcQueue
+            | Rank::WheaSources
             | Rank::PciConfig => irql::HIGH_LEVEL,
             _ => irql::DISPATCH_LEVEL,
         }
@@ -214,10 +218,11 @@ impl Rank {
             Rank::ObjectHeader => 41,
             Rank::MutantList => 42,
             Rank::PciConfig => 43,
-            Rank::DpcQueue => 44,
-            Rank::BugCheckCallbacks => 45,
-            Rank::Modules => 46,
-            Rank::Console => 47,
+            Rank::WheaSources => 44,
+            Rank::DpcQueue => 45,
+            Rank::BugCheckCallbacks => 46,
+            Rank::Modules => 47,
+            Rank::Console => 48,
         }
     }
 }
@@ -271,12 +276,13 @@ const _: () = {
         Rank::ObjectHeader,
         Rank::MutantList,
         Rank::PciConfig,
+        Rank::WheaSources,
         Rank::DpcQueue,
         Rank::BugCheckCallbacks,
         Rank::Modules,
         Rank::Console,
     ];
-    assert!(ALL.len() == 48, "ALL must cover every Rank variant");
+    assert!(ALL.len() == 49, "ALL must cover every Rank variant");
     let mut i = 0;
     let mut max_dispatch: u8 = 0;
     let mut min_high: u8 = u8::MAX;

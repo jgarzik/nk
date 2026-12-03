@@ -596,71 +596,9 @@ pub extern "C" fn IoGetConfigurationInformation() -> *mut CONFIGURATION_INFORMAT
     CONFIGURATION.0.get()
 }
 
-/// Work payload for asynchronous PnP device eject / reset-removal requests.
-struct EjectWork {
-    item: nk_ntabi::ex::WORK_QUEUE_ITEM,
-    pdo: usize,
-    eject: bool,
-    callback: usize,
-    context: usize,
-}
-
-/// Worker routine executing [`IoRequestDeviceEject`], [`IoRequestDeviceEjectEx`],
-/// and [`IoRequestDeviceRemovalForReset`] at `PASSIVE_LEVEL`.
-///
-/// # Safety
-/// `param` is a `Box<EjectWork>` allocated by `queue_eject_work`.
-unsafe extern "C" fn eject_worker(param: *mut c_void) {
-    use nk_ntabi::pnp::{IRP_MN_CANCEL_REMOVE_DEVICE, IRP_MN_EJECT, IRP_MN_QUERY_REMOVE_DEVICE};
-    use nk_ntabi::status::{STATUS_NOT_SUPPORTED, nt_success};
-
-    // SAFETY: allocated with `Box::into_raw` in `queue_eject_work`.
-    let work = unsafe { alloc::boxed::Box::from_raw(param.cast::<EjectWork>()) };
-    let pdo = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(work.pdo);
-    let eject_status = if work.eject {
-        // Windows PnP eject order:
-        // 1. Query-remove the stack so drivers with open handles can veto.
-        // 2. If vetoed, send cancel-remove and abort without ejecting.
-        // 3. Otherwise remove the device stack (`IRP_MN_REMOVE_DEVICE`) first
-        //    so function/filter drivers detach and release hardware.
-        // 4. Finally send `IRP_MN_EJECT` to the PDO.
-        // SAFETY: `pdo` is held alive by the reference taken before queueing.
-        let (qr_st, _) = unsafe { super::query::pnp(pdo, IRP_MN_QUERY_REMOVE_DEVICE, [0; 4]) };
-        if !nt_success(qr_st) && qr_st != STATUS_NOT_SUPPORTED {
-            // SAFETY: `pdo` is still live.
-            let _ = unsafe { super::query::pnp(pdo, IRP_MN_CANCEL_REMOVE_DEVICE, [0; 4]) };
-            qr_st
-        } else {
-            super::engine::remove_now(work.pdo, false);
-            // SAFETY: `pdo` stays alive until our `ObfDereferenceObject` below.
-            let (ej_st, _) = unsafe { super::query::pnp(pdo, IRP_MN_EJECT, [0; 4]) };
-            if ej_st == STATUS_NOT_SUPPORTED {
-                STATUS_SUCCESS
-            } else {
-                ej_st
-            }
-        }
-    } else {
-        super::engine::remove_now(work.pdo, true);
-        STATUS_SUCCESS
-    };
-    if work.callback != 0 {
-        // SAFETY: `PIO_DEVICE_EJECT_CALLBACK(NTSTATUS Status, PVOID Context)`
-        // supplied by caller (verified against Windows 10 `ntoskrnl!IopProcessEjectWorker`).
-        unsafe {
-            crate::ke::seh::call(
-                work.callback,
-                [eject_status as u32 as usize, work.context, 0, 0],
-                &crate::ke::seh::Guard::Nothing,
-            );
-        }
-    }
-    // SAFETY: balances the reference taken in `queue_eject_work`.
-    unsafe { crate::ob::object::ObfDereferenceObject(pdo.cast()) };
-}
-
 /// Queue an asynchronous eject (`eject = true`) or reset-removal
-/// (`eject = false`) on `pdo`.
+/// (`eject = false`) on `pdo` via the dedicated PnP engine thread (never on
+/// `DELAYED_WORK_QUEUE`, which would deadlock with `ENGINE.mutex`).
 ///
 /// # Safety
 /// `pdo` is a live `DEVICE_OBJECT`.
@@ -671,27 +609,7 @@ unsafe fn queue_eject_work(
     context: *mut c_void,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe { crate::ob::object::ObfReferenceObject(pdo.cast()) };
-    let work = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(EjectWork {
-        item: nk_ntabi::ex::WORK_QUEUE_ITEM {
-            List: nk_ntabi::ke::LIST_ENTRY {
-                Flink: core::ptr::null_mut(),
-                Blink: core::ptr::null_mut(),
-            },
-            WorkerRoutine: Some(eject_worker),
-            Parameter: core::ptr::null_mut(),
-        },
-        pdo: pdo.expose_provenance(),
-        eject,
-        callback: callback.addr(),
-        context: context.addr(),
-    }));
-    // SAFETY: `work` is freshly allocated and exclusively owned until queued.
-    unsafe {
-        (*work).item.Parameter = work.cast();
-        crate::ex::work::ExQueueWorkItem(&raw mut (*work).item, nk_ntabi::ex::DELAYED_WORK_QUEUE);
-    }
-    STATUS_SUCCESS
+    unsafe { super::engine::eject_later(pdo, eject, callback.addr(), context.addr()) }
 }
 
 /// [`IoRequestDeviceEject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iorequestdeviceeject):

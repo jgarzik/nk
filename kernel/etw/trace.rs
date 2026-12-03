@@ -492,7 +492,23 @@ unsafe fn handle_logger_control(
     let mut to_signal = Vec::new();
     let mut dropped_consumers = Vec::new();
     let mut started_id: Option<u16> = None;
-    let (status, ret_len) = {
+    let (status, ret_len) = if matches!(operation, ETW_QUERY_LOGGER | ETW_FLUSH_LOGGER) {
+        let g = TRACE_STATE.read();
+        if let Some(idx) = g.find_session_idx(req_logger_id, &name_lower, &guid) {
+            if !is_admin && g.sessions[idx].owner_pid != caller_pid {
+                (STATUS_ACCESS_DENIED, 0)
+            } else {
+                let n = if let Some(ref mut ob) = out_bytes {
+                    fill_logger_info(&g.sessions[idx], ob, out_buf.addr())
+                } else {
+                    0
+                };
+                (STATUS_SUCCESS, n)
+            }
+        } else {
+            (STATUS_WMI_INSTANCE_NOT_FOUND, 0)
+        }
+    } else {
         // Hold `DELIVERY_LOCK` before `TRACE_STATE` on `ETW_STOP_LOGGER` so
         // any in-flight `deliver_to_consumer` completes before consumer buffers
         // are torn down (`PassiveRank::EtwDelivery < PassiveRank::EtwState`, SEC-2).
@@ -543,22 +559,6 @@ unsafe fn handle_logger_control(
                     }
                 } else {
                     (STATUS_INSUFFICIENT_RESOURCES, 0)
-                }
-            }
-            ETW_QUERY_LOGGER => {
-                if let Some(idx) = g.find_session_idx(req_logger_id, &name_lower, &guid) {
-                    if !is_admin && g.sessions[idx].owner_pid != caller_pid {
-                        (STATUS_ACCESS_DENIED, 0)
-                    } else {
-                        let n = if let Some(ref mut ob) = out_bytes {
-                            fill_logger_info(&g.sessions[idx], ob, out_buf.addr())
-                        } else {
-                            0
-                        };
-                        (STATUS_SUCCESS, n)
-                    }
-                } else {
-                    (STATUS_WMI_INSTANCE_NOT_FOUND, 0)
                 }
             }
             ETW_STOP_LOGGER => {
@@ -614,22 +614,6 @@ unsafe fn handle_logger_control(
                         s.enable_flags = read_u32_le(&in_bytes, 0x48);
                         let n = if let Some(ref mut ob) = out_bytes {
                             fill_logger_info(s, ob, out_buf.addr())
-                        } else {
-                            0
-                        };
-                        (STATUS_SUCCESS, n)
-                    }
-                } else {
-                    (STATUS_WMI_INSTANCE_NOT_FOUND, 0)
-                }
-            }
-            ETW_FLUSH_LOGGER => {
-                if let Some(idx) = g.find_session_idx(req_logger_id, &name_lower, &guid) {
-                    if !is_admin && g.sessions[idx].owner_pid != caller_pid {
-                        (STATUS_ACCESS_DENIED, 0)
-                    } else {
-                        let n = if let Some(ref mut ob) = out_bytes {
-                            fill_logger_info(&g.sessions[idx], ob, out_buf.addr())
                         } else {
                             0
                         };
@@ -806,6 +790,9 @@ unsafe fn handle_realtime_connect(
     // SAFETY: fault-protected copy of `0x60` bytes to caller output buffer.
     if let Err(st) = unsafe { capture::copy_to_caller(out_buf.cast(), &ctx, mode) } {
         let rolled = {
+            // Serialize rollback against any concurrent `deliver_to_consumer`
+            // (`PassiveRank::EtwDelivery < PassiveRank::EtwState`, SEC-2).
+            let _delivery_guard = DELIVERY_LOCK.lock();
             let mut g = TRACE_STATE.lock();
             g.consumers
                 .iter()
@@ -1290,12 +1277,12 @@ struct DeliveryTarget {
 /// Deliver one formatted event record (`EVENT_HEADER` + payload, 8-byte aligned)
 /// into a consumer's `ReserveBufferSpace` and signal `DataAvailableEvent`.
 fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
-    let _delivery_guard = DELIVERY_LOCK.lock();
+    let delivery_guard = DELIVERY_LOCK.lock();
     // Re-verify the consumer is still connected while holding `DELIVERY_LOCK`
     // (`EtwDelivery < EtwState`): if `handle_realtime_disconnect` or
     // `ETW_STOP_LOGGER` already removed it, do not touch its user VAs (SEC-2).
     if !TRACE_STATE
-        .lock()
+        .read()
         .consumers
         .iter()
         .any(|c| c.connect_handle == t.connect_handle)
@@ -1399,6 +1386,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
             let _ = crate::mm::vm::atomic_inc_u32(t.proc_ref.body(), t.buf_cnt_ptr);
         }
     }
+    drop(delivery_guard);
     if let Some(ref ev) = t.data_ev {
         // SAFETY: `ev` is a live `EVENT_TYPE`.
         unsafe { wait::KeSetEvent(ev.body().cast::<KEVENT>(), 0, 0) };

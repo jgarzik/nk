@@ -687,6 +687,7 @@ extern "C" fn trap_handler(frame: &mut Frame) {
     }
     if vector == NMI && crate::kd::stopping() {
         // Another processor is stopping the system and said so.
+        crate::kd::note_stopped();
         super::halt();
     }
     // The APC interrupt's vector is below 32, in the range of the
@@ -849,7 +850,7 @@ extern "C" fn trap_handler(frame: &mut Frame) {
         FAST_FAIL => "driver fast-fail (reason code in rcx)",
         _ => "exception",
     };
-    let image = crate::ldr::locate_fatal(frame.rip);
+    let image = crate::ldr::FatalLocation(frame.rip);
     let stop = crate::ke::seh::StopLine(stop);
     crate::kd::bugcheck(format_args!(
         "{stop}{what} (vector {}, error {:#x}) at rip={:#018x} in {image}\n\

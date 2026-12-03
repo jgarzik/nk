@@ -533,30 +533,29 @@ pub unsafe fn set_virtualization_allowed(body: *mut u8, val: u32) {
     }
 }
 
-/// Read the token's live integrity RID (`0` if untrusted / no mandatory label).
+/// Atomically lower (or keep equal) the token's mandatory integrity RID via
+/// CAS when `allow_raise` is false; if `allow_raise` is true, unconditionally
+/// stores `new_rid`. Returns `false` if `!allow_raise && new_rid > cur_rid`.
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn get_integrity_rid(body: *mut u8) -> u32 {
+pub unsafe fn try_set_integrity_rid(body: *mut u8, new_rid: u32, allow_raise: bool) -> bool {
     // SAFETY: per the contract.
-    let rid = unsafe {
-        (*body.cast::<TokenBody>())
-            .integrity_rid
-            .load(Ordering::Acquire)
-    };
-    if rid == u32::MAX { 0 } else { rid }
-}
-
-/// Update the token's mandatory integrity RID (`S-1-16-<rid>`).
-///
-/// # Safety
-/// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn set_integrity_rid(body: *mut u8, rid: u32) {
-    // SAFETY: per the contract.
-    unsafe {
-        (*body.cast::<TokenBody>())
-            .integrity_rid
-            .store(rid, Ordering::Release);
+    let atom = unsafe { &(*body.cast::<TokenBody>()).integrity_rid };
+    if allow_raise {
+        atom.store(new_rid, Ordering::Release);
+        return true;
+    }
+    let mut raw = atom.load(Ordering::Acquire);
+    loop {
+        let cur = if raw == u32::MAX { 0 } else { raw };
+        if new_rid > cur {
+            return false;
+        }
+        match atom.compare_exchange_weak(raw, new_rid, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(now) => raw = now,
+        }
     }
 }
 

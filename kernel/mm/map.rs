@@ -199,8 +199,7 @@ pub fn check_held(va: u64, pages: usize) {
 /// # Safety
 /// Nothing is mapped in the pages any more, and nothing refers to them.
 pub unsafe fn free_va(va: u64, pages: usize) {
-    check_held(va, pages);
-    let whole = {
+    let outcome = {
         let mut live = LIVE.lock();
         match space::holder(&live, va, pages) {
             Some(at) => {
@@ -215,10 +214,13 @@ pub unsafe fn free_va(va: u64, pages: usize) {
                         live.insert(at, piece);
                     }
                 }
-                range == (va, pages)
+                Some(range == (va, pages))
             }
-            None => false,
+            None => None,
         }
+    };
+    let Some(whole) = outcome else {
+        crate::ke::bugcheck::KeBugCheckEx(0xDA, 0x302, va as usize, pages, 0);
     };
     if whole {
         NEXT_VA.lock().give_back(va, pages);

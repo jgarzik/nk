@@ -82,10 +82,10 @@ pub unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT) {
     unsafe {
         let queue = rules::registration_queue((*device).DeviceType);
         if matches!(queue, Some(Queue::Disk | Queue::CdRom | Queue::Tape)) {
-            (*(*device).DriverObject).Flags |= DRVO_BASE_FILESYSTEM_DRIVER;
+            super::driver::set_driver_flags((*device).DriverObject, DRVO_BASE_FILESYSTEM_DRIVER);
         }
         let low = (*device).Flags & DO_LOW_PRIORITY_FILESYSTEM != 0;
-        (*device).Flags &= !DO_DEVICE_INITIALIZING;
+        device::clear_device_flags(device, DO_DEVICE_INITIALIZING);
         {
             let mut database = DATABASE.lock();
             if let Some(queue) = queue {
@@ -93,7 +93,7 @@ pub unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT) {
                 let at = if low { list.len().saturating_sub(1) } else { 0 };
                 // Count the control device before publishing it on the
                 // queue so concurrent mount walks or unregistrations
-                // always see a referenced device (rank 12 -> rank 25).
+                // always see a referenced device (`IoDatabase` -> `ObjectHeader`).
                 device::reference(device);
                 list.insert(at, device.addr());
             }
@@ -104,6 +104,29 @@ pub unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT) {
     trace(format_args!("registered {device:p}"));
 }
 
+/// Release `FsNotification::active` on all remaining entries if a driver's
+/// `PDRIVER_FS_NOTIFICATION` callback unwinds via SEH.
+///
+/// # Safety
+/// `ctx` points to a live `FsNotifyCursor` on the unwinding stack frame.
+unsafe fn release_fs_notify_unwind(ctx: *mut core::ffi::c_void) {
+    // SAFETY: per the contract.
+    let cursor = unsafe { &mut *ctx.cast::<FsNotifyCursor>() };
+    // SAFETY: `cursor.entries` points to the caller's live `Vec`.
+    let entries = unsafe { &mut *cursor.entries };
+    for entry_opt in entries.iter_mut().skip(cursor.index) {
+        if let Some(entry) = entry_opt.take() {
+            entry.active.fetch_sub(1, Ordering::Release);
+            drop(entry);
+        }
+    }
+}
+
+struct FsNotifyCursor {
+    entries: *mut Vec<Option<Arc<FsNotification>>>,
+    index: usize,
+}
+
 /// Notify all registered FS-change callbacks outside [`DATABASE`], pinning
 /// each entry's active rundown count under [`DATABASE`] so concurrent
 /// unregistration waits until every in-flight callback returns (`IO-5`).
@@ -111,7 +134,7 @@ pub unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT) {
 /// # Safety
 /// `device` is a live control device object.
 unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
-    let entries: Vec<Arc<FsNotification>> = {
+    let mut entries: Vec<Option<Arc<FsNotification>>> = {
         let database = DATABASE.lock();
         let mut out = Vec::new();
         if out.try_reserve_exact(database.notifications.len()).is_err() {
@@ -119,17 +142,31 @@ unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
         }
         for entry in &database.notifications {
             entry.active.fetch_add(1, Ordering::AcqRel);
-            out.push(Arc::clone(entry));
+            out.push(Some(Arc::clone(entry)));
         }
         out
     };
-    for entry in entries {
+    let count = entries.len();
+    for i in 0..count {
+        let Some(cb) = entries[i].as_ref().map(|e| e.callback) else {
+            continue;
+        };
+        let mut cursor = FsNotifyCursor {
+            entries: &raw mut entries,
+            index: i,
+        };
+        let guard = crate::ke::seh::Guard::Undo {
+            undo: release_fs_notify_unwind,
+            context: (&raw mut cursor).cast(),
+        };
         // SAFETY: registered `PDRIVER_FS_NOTIFICATION` callback kept alive by `entry.active`.
-        let func: unsafe extern "C" fn(*mut DEVICE_OBJECT, u8) =
-            unsafe { core::mem::transmute(entry.callback) };
-        // SAFETY: per the contract.
-        unsafe { func(device, active) };
-        entry.active.fetch_sub(1, Ordering::Release);
+        unsafe {
+            crate::ke::seh::call(cb, [device.addr(), usize::from(active), 0, 0], &guard);
+        }
+        if let Some(entry) = entries[i].take() {
+            entry.active.fetch_sub(1, Ordering::Release);
+            drop(entry);
+        }
     }
 }
 
@@ -386,7 +423,7 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
         if flags & VPB_REMOVE_PENDING != 0 {
             return STATUS_NO_SUCH_DEVICE;
         }
-        (*real).Flags &= !DO_VERIFY_VOLUME;
+        device::clear_device_flags(real, DO_VERIFY_VOLUME);
         let target = device::IoGetAttachedDeviceReference(real);
         if target.is_null() {
             return STATUS_NO_SUCH_DEVICE;

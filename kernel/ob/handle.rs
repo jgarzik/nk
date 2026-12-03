@@ -197,12 +197,15 @@ pub unsafe fn inherit_handles(parent: *mut u8, child: *mut u8) -> Result<(), NTS
         let src_guard = src.0.read();
         for (index, h) in src_guard.handles.iter() {
             if h.attributes.inherit {
-                let target = h.object.0;
-                // SAFETY: `src` holds a reference while locked.
-                let held = unsafe { ObRef::new(target) };
+                // Reserve BEFORE taking `ObRef::new` so an OOM error cannot
+                // drop `ObRef` (potentially triggering `delete()`) while
+                // holding `PassiveRank::HandleTable`.
                 if inherited.try_reserve(1).is_err() {
                     return Err(STATUS_INSUFFICIENT_RESOURCES);
                 }
+                let target = h.object.0;
+                // SAFETY: `src` holds a reference while locked.
+                let held = unsafe { ObRef::new(target) };
                 inherited.push((index, held, h.granted, h.attributes));
             }
         }

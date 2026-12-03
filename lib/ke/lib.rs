@@ -252,6 +252,17 @@ impl PassiveHeld {
         usize::from(self.depth)
     }
 
+    /// True if passive lock `id` is already held by this thread.
+    pub fn contains(&self, id: usize) -> bool {
+        self.locks[..usize::from(self.depth)].contains(&id)
+    }
+
+    /// Highest passive rank currently held by this thread, or `0` if none.
+    pub fn max_rank(&self) -> u8 {
+        let depth = usize::from(self.depth);
+        if depth == 0 { 0 } else { self.ranks[depth - 1] }
+    }
+
     /// Record acquisition of passive lock `id` at `rank` (non-zero).
     pub fn acquire(&mut self, id: usize, rank: u8) -> Result<(), PassiveViolation> {
         let depth = usize::from(self.depth);
@@ -1702,10 +1713,17 @@ mod tests {
             Err(PassiveViolation::Order { held: 5, wanted: 4 })
         );
         // Release out of LIFO order keeps remaining locks intact and ordered.
+        assert!(h.contains(0x2000));
+        assert!(!h.contains(0x9999));
+        assert_eq!(h.max_rank(), 5);
         h.release(0x2000);
+        assert!(!h.contains(0x2000));
         assert_eq!(h.depth(), 2);
+        assert_eq!(h.max_rank(), 5);
         h.release(0x3000);
+        assert_eq!(h.max_rank(), 1);
         h.release(0x1000);
         assert_eq!(h.depth(), 0);
+        assert_eq!(h.max_rank(), 0);
     }
 }

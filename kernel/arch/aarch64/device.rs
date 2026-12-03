@@ -51,6 +51,7 @@ pub fn line_route(line: Line, _vector: u32, level: u8, processor: usize) -> bool
     let distributor = gic::distributor();
     let (word, bit) = bit_of(intid);
     gic::write32(distributor, GICD_ICENABLER + word, bit);
+    gic::wait_distributor_rwp(distributor);
     // Group 1, the group this kernel takes as ordinary interrupts.
     gic::write32(
         distributor,
@@ -81,9 +82,18 @@ pub fn line_route(line: Line, _vector: u32, level: u8, processor: usize) -> bool
 /// Enable or disable the line `gsi`.
 pub fn line_enable(gsi: u32, on: bool) {
     if is_line(gsi) {
+        let distributor = gic::distributor();
         let (word, bit) = bit_of(gsi);
-        let register = if on { GICD_ISENABLER } else { GICD_ICENABLER };
-        gic::write32(gic::distributor(), register + word, bit);
+        if on {
+            // Ensure prior `LEVELS`/handler stores are globally visible before
+            // the distributor can signal this SPI to another CPU.
+            // SAFETY: memory barrier only.
+            unsafe { core::arch::asm!("dsb ishst", options(nostack)) };
+            gic::write32(distributor, GICD_ISENABLER + word, bit);
+        } else {
+            gic::write32(distributor, GICD_ICENABLER + word, bit);
+            gic::wait_distributor_rwp(distributor);
+        }
     }
 }
 

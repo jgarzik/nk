@@ -281,7 +281,10 @@ pub unsafe extern "C" fn RtlAllocateHeap(
             }
             ptr.cast()
         }
-        HeapBacking::Region(reg) => {
+        HeapBacking::Region(_) => loop {
+            let HeapBacking::Region(reg) = &mut *guard else {
+                return core::ptr::null_mut();
+            };
             // 1. Check free list (first-fit).
             if let Some(pos) = reg.free_list.iter().position(|f| f.size >= alloc_size) {
                 if reg.live.try_reserve(1).is_err() {
@@ -322,7 +325,10 @@ pub unsafe extern "C" fn RtlAllocateHeap(
                 let commit_delta = new_committed - old_committed;
                 if let Some(commit_fn) = commit_fn {
                     // Release lock before invoking caller's CommitRoutine
-                    // (which runs at PASSIVE_LEVEL, e.g. `MmCommitSessionMappedView`).
+                    // (which runs at PASSIVE_LEVEL, e.g. `MmCommitSessionMappedView`),
+                    // then re-acquire and retry from the top of the loop so
+                    // concurrent allocators advancing `cursor` never cause a
+                    // spurious OOM while reserved space remains.
                     drop(guard);
                     let mut commit_addr =
                         core::ptr::with_exposed_provenance_mut::<c_void>(base_addr + old_committed);
@@ -335,33 +341,12 @@ pub unsafe extern "C" fn RtlAllocateHeap(
                         return core::ptr::null_mut();
                     }
                     guard = heap.backing.lock();
-                    let HeapBacking::Region(reg) = &mut *guard else {
-                        return core::ptr::null_mut();
-                    };
-                    if new_committed > reg.committed {
+                    if let HeapBacking::Region(reg) = &mut *guard
+                        && new_committed > reg.committed
+                    {
                         reg.committed = new_committed;
                     }
-                    let offset2 = align_up(reg.cursor, ALIGN);
-                    let Some(end2) = offset2.checked_add(alloc_size) else {
-                        return core::ptr::null_mut();
-                    };
-                    if end2 > reg.committed
-                        || end2 > reg.reserved
-                        || reg.live.try_reserve(1).is_err()
-                    {
-                        return core::ptr::null_mut();
-                    }
-                    reg.cursor = end2;
-                    reg.live.push(AllocSpan {
-                        offset: offset2,
-                        size: alloc_size,
-                    });
-                    let ptr = core::ptr::with_exposed_provenance_mut::<u8>(reg.base + offset2);
-                    if zero {
-                        // SAFETY: `[base+offset2, base+offset2+alloc_size)` is committed.
-                        unsafe { ptr.write_bytes(0, alloc_size) };
-                    }
-                    return ptr.cast();
+                    continue;
                 }
                 reg.committed = new_committed;
             }
@@ -378,8 +363,8 @@ pub unsafe extern "C" fn RtlAllocateHeap(
                 // SAFETY: `[base+offset, base+offset+alloc_size)` is committed.
                 unsafe { ptr.write_bytes(0, alloc_size) };
             }
-            ptr.cast()
-        }
+            return ptr.cast();
+        },
     }
 }
 

@@ -1501,6 +1501,20 @@ pub unsafe fn make_temporary(body: *mut u8) {
     }
 }
 
+/// Mark a named object permanent under `NAMESPACE.lock()`.
+///
+/// # Safety
+/// `body` is a live referenced object.
+pub unsafe fn make_permanent(body: *mut u8) {
+    let _ns = NAMESPACE.lock();
+    // SAFETY: per the contract; `NAMESPACE` serializes name presence and permanence.
+    unsafe {
+        if object::has_name(body) {
+            object::set_permanent(body, true);
+        }
+    }
+}
+
 /// [`ObMakeTemporaryObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obmaketemporaryobject):
 /// clear the permanent flag on `object` and remove its name if no handles are
 /// open to it.

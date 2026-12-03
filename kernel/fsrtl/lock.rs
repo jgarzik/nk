@@ -198,8 +198,13 @@ static FILE_LOCK_SPIN: SpinLock<FileLockGlobal> =
 /// `lock` is an initialized `FILE_LOCK`.
 #[inline]
 unsafe fn record_of(lock: *const FILE_LOCK) -> *mut LockRecord {
-    // SAFETY: per the contract.
-    unsafe { (&raw const (*lock).LockInformation).read_unaligned().cast() }
+    // SAFETY: per the contract; `LockInformation` is a pointer-aligned field
+    // published via `AtomicPtr::compare_exchange(..., AcqRel, Acquire)`.
+    unsafe {
+        AtomicPtr::from_ptr(&raw mut (*lock.cast_mut()).LockInformation)
+            .load(Ordering::Acquire)
+            .cast()
+    }
 }
 
 /// Return or lazily allocate the [`LockRecord`] for `lock`.
@@ -278,10 +283,13 @@ unsafe fn arm_waiting_irp(
             cancel_lock_irp as *const () as *mut c_void,
             Ordering::SeqCst,
         );
-        if core::ptr::read_volatile(&raw const (*irp_ptr).Cancel) != 0 {
+        if crate::io::irp::cancel_flag(irp_ptr).load(Ordering::SeqCst) != 0 {
             let prev = AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine)
                 .swap(core::ptr::null_mut(), Ordering::SeqCst);
             if !prev.is_null() {
+                if !loc.is_null() {
+                    (*loc).Control &= !SL_PENDING_RETURNED;
+                }
                 g.remove_armed(irp_ptr as usize);
                 return false;
             }

@@ -173,6 +173,7 @@ pub struct Thread {
 #[repr(C)]
 pub struct ShadowPinNode {
     pub raw: usize,
+    pub session: usize,
     pub prev: *mut ShadowPinNode,
 }
 
@@ -1135,6 +1136,10 @@ pub unsafe fn request_terminate(target: *mut Thread, status: nk_ntabi::status::N
         // returns true immediately (e.g. `win32kfull!xxxRealSleepThread`).
         core::sync::atomic::AtomicU32::from_ptr(field::<u32>(target, layout::CROSS_THREAD_FLAGS))
             .fetch_or(1, Ordering::AcqRel);
+        // Full fence pairing with `wait_objects_as` (`register.begin()` ->
+        // `fence(SeqCst)` -> `is_terminating`) so a concurrent waiter cannot
+        // miss termination and sleep indefinitely.
+        core::sync::atomic::fence(Ordering::SeqCst);
         let state_atom = AtomicU8::from_ptr(field(target, layout::STATE));
         let st = state_atom.load(Ordering::Acquire);
         if st == layout::state::TERMINATED {
@@ -1162,9 +1167,9 @@ pub unsafe fn request_terminate(target: *mut Thread, status: nk_ntabi::status::N
             }
             return;
         }
-        // If actively running on another processor (e.g. spinning in Ring 3),
-        // interrupt it so `trap_handler` sees `is_terminating` immediately.
-        if st == layout::state::RUNNING {
+        // Re-read state after `wait.claim` failed so a `READY -> RUNNING`
+        // transition during termination is never missed.
+        if state_atom.load(Ordering::Acquire) == layout::state::RUNNING {
             let cpu = processor(target);
             if cpu != pcr::current_processor() as usize {
                 arch::interrupt_processor(cpu, arch::APC.0);
@@ -1239,7 +1244,7 @@ pub unsafe fn push_shadow_pin(node: *mut ShadowPinNode) -> bool {
 ///
 /// # Safety
 /// `node` must be the node pushed by the matching [`push_shadow_pin`] call.
-pub unsafe fn pop_shadow_pin(node: *mut ShadowPinNode) -> Option<usize> {
+pub unsafe fn pop_shadow_pin(node: *mut ShadowPinNode) -> Option<(usize, usize)> {
     let me = current();
     if me.is_null() {
         return None;
@@ -1252,14 +1257,14 @@ pub unsafe fn pop_shadow_pin(node: *mut ShadowPinNode) -> Option<usize> {
         }
         *head = (*node).prev;
         (*node).prev = core::ptr::null_mut();
-        Some((*node).raw)
+        Some(((*node).raw, (*node).session))
     }
 }
 
-/// Drain every remaining raw `Arc<ShadowTable>` pointer from the current
-/// thread's intrusive shadow-syscall pin list (called during thread exit before
-/// the thread switches off its stack).
-pub fn drain_shadow_pins(mut f: impl FnMut(usize)) {
+/// Drain every remaining raw `(Arc<ShadowTable>, SessionRef)` pair from the
+/// current thread's intrusive shadow-syscall pin list (called during thread
+/// exit before the thread switches off its stack).
+pub fn drain_shadow_pins(mut f: impl FnMut(usize, usize)) {
     let me = current();
     if me.is_null() {
         return;
@@ -1274,9 +1279,9 @@ pub fn drain_shadow_pins(mut f: impl FnMut(usize)) {
     };
     while !cur.is_null() {
         // SAFETY: `cur` is a live stack `ShadowPinNode` on this thread's stack.
-        let (raw, prev) = unsafe { ((*cur).raw, (*cur).prev) };
+        let (raw, session, prev) = unsafe { ((*cur).raw, (*cur).session, (*cur).prev) };
         cur = prev;
-        f(raw);
+        f(raw, session);
     }
 }
 

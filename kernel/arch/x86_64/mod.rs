@@ -497,8 +497,10 @@ fn flush_range_local(range: usize) {
                 );
             }
         } else {
-            // SAFETY: toggling CR4.PGE (bit 7) off and back on inside the IPI
-            // handler (interrupts masked) discards all global and non-global TLBs.
+            let were_on = interrupts_off();
+            // SAFETY: toggling CR4.PGE (bit 7) off and back on with interrupts
+            // masked discards all global and non-global TLBs without racing an
+            // interrupt handler while PGE is temporarily clear.
             unsafe {
                 core::arch::asm!(
                     "mov {cr4}, cr4",
@@ -511,6 +513,7 @@ fn flush_range_local(range: usize) {
                     options(nostack)
                 );
             }
+            interrupts_restore(were_on);
         }
         return;
     }

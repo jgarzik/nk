@@ -1364,7 +1364,6 @@ fn adjust_data_view_counts(
                     }
                     section::check(&g, ca_ref);
                 }
-                section::reap();
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
         }
@@ -1656,6 +1655,7 @@ pub unsafe fn map_view_in_space_commit(
         && let Err(st) = adjust_data_view_counts(ca, section_offset, view_size, share_write, true)
     {
         drop(inner);
+        section::reap();
         // SAFETY: dropping the reference we just took.
         unsafe { object::dereference(section_body) };
         return Err(st);

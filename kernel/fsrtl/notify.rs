@@ -8,7 +8,7 @@
 //! buffered `FILE_NOTIFY_INFORMATION` records, and pending notify IRPs.
 //!
 //! Pending IRPs carry an IRP cancel routine coordinated via
-//! [`ACTIVE_NOTIFY_IRPS`] (`Rank::FsNotify`, 29) so `cancel_notify_irp` runs
+//! [`ACTIVE_NOTIFY_IRPS`] (`Rank::TableLeaf`) so `cancel_notify_irp` runs
 //! safely at `DISPATCH_LEVEL` without touching the passive `FAST_MUTEX`.
 
 #![allow(non_snake_case)]
@@ -129,11 +129,15 @@ struct NotifyCompletion {
 unsafe fn acquire_sync(sync: *mut c_void) {
     let s = sync.cast::<Sync>();
     let me = KeGetCurrentThread();
-    // SAFETY: per caller contract.
+    // SAFETY: per caller contract; enter a kernel critical region on the
+    // outer 0->1 acquisition (matching WDK `FsRtlEnterFileSystem`) and access
+    // `owner` atomically so concurrent callers never race.
     unsafe {
-        if (&raw const (*s).owner).read() != me {
+        let owner = AtomicPtr::from_ptr(&raw mut (*s).owner);
+        if owner.load(Ordering::Acquire) != me {
+            crate::ke::mutex::KeEnterCriticalRegion();
             ExAcquireFastMutexUnsafe(&raw mut (*s).mutex);
-            (&raw mut (*s).owner).write(me);
+            owner.store(me, Ordering::Release);
         }
         (&raw mut (*s).count).write((*s).count + 1);
     }
@@ -150,8 +154,10 @@ unsafe fn release_sync(sync: *mut c_void) {
         let count = (*s).count.saturating_sub(1);
         (&raw mut (*s).count).write(count);
         if count == 0 {
-            (&raw mut (*s).owner).write(core::ptr::null_mut());
+            AtomicPtr::from_ptr(&raw mut (*s).owner)
+                .store(core::ptr::null_mut(), Ordering::Release);
             ExReleaseFastMutexUnsafe(&raw mut (*s).mutex);
+            crate::ke::mutex::KeLeaveCriticalRegion();
         }
     }
 }
@@ -203,10 +209,13 @@ unsafe fn arm_notify_irp(watch_id: u64, irp_ptr: *mut IRP) -> bool {
             cancel_notify_irp as *const () as *mut c_void,
             Ordering::SeqCst,
         );
-        if core::ptr::read_volatile(&raw const (*irp_ptr).Cancel) != 0 {
+        if crate::io::irp::cancel_flag(irp_ptr).load(Ordering::SeqCst) != 0 {
             let prev = AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine)
                 .swap(core::ptr::null_mut(), Ordering::SeqCst);
             if !prev.is_null() {
+                if !loc.is_null() {
+                    (*loc).Control &= !SL_PENDING_RETURNED;
+                }
                 table.armed.remove(&irp_addr);
                 table.unlink_from_queue(watch_id, irp_addr);
                 return false;
@@ -378,14 +387,16 @@ unsafe fn find_node(list: *mut LIST_ENTRY, fs_context: *mut c_void) -> Option<*m
 /// # Safety
 /// Caller holds `REAL_NOTIFY_SYNC`; `list` and `node` are valid and `node` is unlinked.
 unsafe fn insert_tail(list: *mut LIST_ENTRY, node: *mut NotifyChange) {
-    // SAFETY: standard doubly-linked circular `LIST_ENTRY` insertion.
+    // SAFETY: standard doubly-linked circular `LIST_ENTRY` insertion; publish
+    // `(*blink).Flink` with `Release` so lock-free empty checks (`Acquire`)
+    // never observe a stale empty list on weakly ordered architectures.
     unsafe {
         let entry = &raw mut (*node).list_entry;
         let blink = (*list).Blink;
         (*entry).Flink = list;
         (*entry).Blink = blink;
-        (*blink).Flink = entry;
         (*list).Blink = entry;
+        AtomicPtr::from_ptr(&raw mut (*blink).Flink).store(entry, Ordering::Release);
     }
 }
 
@@ -399,8 +410,8 @@ unsafe fn remove_entry(node: *mut NotifyChange) {
         let entry = &raw mut (*node).list_entry;
         let flink = (*entry).Flink;
         let blink = (*entry).Blink;
-        (*blink).Flink = flink;
         (*flink).Blink = blink;
+        AtomicPtr::from_ptr(&raw mut (*blink).Flink).store(flink, Ordering::Release);
         (*entry).Flink = entry;
         (*entry).Blink = entry;
     }
@@ -777,7 +788,9 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
     // Fast lock-free empty check: avoid acquiring the mutex on every file op
     // when no directory watches are active on the volume.
     // SAFETY: `notify_list` is a valid `LIST_ENTRY` head.
-    if unsafe { (&raw const (*notify_list).Flink).read_volatile() == notify_list } {
+    if unsafe {
+        AtomicPtr::from_ptr(&raw mut (*notify_list).Flink).load(Ordering::Acquire) == notify_list
+    } {
         return;
     }
 
@@ -914,7 +927,9 @@ pub unsafe extern "C" fn FsRtlNotifyCleanup(
     }
     // Fast lock-free check if no watches exist.
     // SAFETY: `notify_list` is a valid `LIST_ENTRY` head.
-    if unsafe { (&raw const (*notify_list).Flink).read_volatile() == notify_list } {
+    if unsafe {
+        AtomicPtr::from_ptr(&raw mut (*notify_list).Flink).load(Ordering::Acquire) == notify_list
+    } {
         return;
     }
 

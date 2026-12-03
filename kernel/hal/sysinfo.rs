@@ -81,9 +81,20 @@ pub unsafe extern "C" fn aml_pci_ports(read: u8, port: u32, size: u32, data: *mu
     const ADDRESS: u32 = 0xCF8;
     const DATA: u32 = 0xCFC;
     if port == ADDRESS {
-        // SAFETY: the caller's.
-        let address = unsafe { data.read_unaligned() };
-        AML_PCI_ADDRESS.store(1 << 32 | u64::from(address), Ordering::Release);
+        if read != 0 {
+            let latched = AML_PCI_ADDRESS.load(Ordering::Acquire);
+            let value = if latched >> 32 != 0 {
+                latched as u32
+            } else {
+                0
+            };
+            // SAFETY: the caller's four bytes.
+            unsafe { data.write_unaligned(value) };
+        } else {
+            // SAFETY: the caller's.
+            let address = unsafe { data.read_unaligned() };
+            AML_PCI_ADDRESS.store(1 << 32 | u64::from(address), Ordering::Release);
+        }
         return STATUS_SUCCESS;
     }
     let latched = AML_PCI_ADDRESS.load(Ordering::Acquire);

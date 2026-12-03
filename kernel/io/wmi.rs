@@ -694,8 +694,9 @@ pub unsafe extern "C" fn IoWMIQuerySingleInstance(
         let answered =
             unsafe { send_query(dev, IRP_MN_QUERY_SINGLE_INSTANCE, &guid, buf, buf_size) };
         let Some((status, written)) = answered else {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(buf) };
+            // `send_query` intentionally leaked the uncompleted IRP whose
+            // `SystemBuffer` points at `buf`; do not free `buf` here or a
+            // tardy driver touching `SystemBuffer` would hit a UAF.
             return STATUS_UNSUCCESSFUL;
         };
         if status == STATUS_WMI_INSTANCE_NOT_FOUND || status == STATUS_WMI_GUID_NOT_FOUND {
@@ -782,8 +783,9 @@ pub unsafe extern "C" fn IoWMIQueryAllData(
         // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool.
         let answered = unsafe { send_query(dev, IRP_MN_QUERY_ALL_DATA, &guid, buf, buf_size) };
         let Some((status, written)) = answered else {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(buf) };
+            // `send_query` intentionally leaked the uncompleted IRP whose
+            // `SystemBuffer` points at `buf`; do not free `buf` here or a
+            // tardy driver touching `SystemBuffer` would hit a UAF.
             return STATUS_UNSUCCESSFUL;
         };
         if status == STATUS_WMI_GUID_NOT_FOUND || status == STATUS_WMI_INSTANCE_NOT_FOUND {
@@ -977,8 +979,9 @@ pub unsafe extern "C" fn IoWMIExecuteMethod(
         // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool.
         let answered = unsafe { send_query(dev, IRP_MN_EXECUTE_METHOD, &guid, buf, buf_size) };
         let Some((status, written)) = answered else {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(buf) };
+            // `send_query` intentionally leaked the uncompleted IRP whose
+            // `SystemBuffer` points at `buf`; do not free `buf` here or a
+            // tardy driver touching `SystemBuffer` would hit a UAF.
             return STATUS_UNSUCCESSFUL;
         };
         if status == STATUS_WMI_INSTANCE_NOT_FOUND || status == STATUS_WMI_GUID_NOT_FOUND {

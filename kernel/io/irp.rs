@@ -1692,23 +1692,27 @@ pub unsafe extern "C" fn IoInitializeIrp(irp: *mut IRP, packet_size: u16, stack_
             }
             _ => None,
         };
-        let saved_refs = if let Some(expected) = own_expected {
+        if own_expected.is_some() {
             untrack_irp(irp);
-            let priv_block = irp.cast::<u8>().add(expected).cast::<Private>();
-            (*priv_block).live_refs.load(Ordering::Acquire).max(1)
-        } else {
-            1
-        };
+        }
         init(irp, packet_size, stack_size);
         if let Some(expected) = own_expected {
             let priv_block = irp.cast::<u8>().add(expected).cast::<Private>();
-            priv_block.write_bytes(0, 1);
+            // Zero every `Private` field EXCEPT `live_refs` so a concurrent
+            // `CancelBatch` releasing its pin cannot race with a non-atomic
+            // zero-then-restore of `live_refs`.
+            priv_block
+                .cast::<u8>()
+                .write_bytes(0, core::mem::offset_of!(Private, live_refs));
+            (*priv_block).priority_boost = 0;
             (*priv_block).irp_self = irp;
             let fl = &raw mut (*priv_block).file_link;
             (*fl).Flink = fl;
             (*fl).Blink = fl;
-            // Preserve live reference count across `IoInitializeIrp` / `IoReuseIrp` (`IO-4`).
-            (*priv_block).live_refs.store(saved_refs, Ordering::Release);
+            let _ =
+                (*priv_block)
+                    .live_refs
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
         }
     }
 }

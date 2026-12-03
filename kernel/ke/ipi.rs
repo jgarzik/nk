@@ -121,7 +121,14 @@ fn broadcast(packet: usize) {
     let packet = unsafe { &*(packet as *const Broadcast) };
     let caller = pcr::current_processor() == packet.caller;
     if caller {
+        let deadline = time::interrupt_time() + TIMEOUT;
         while packet.waiting.load(Ordering::Acquire) != 1 {
+            if time::interrupt_time() > deadline {
+                crate::kd::bugcheck(format_args!(
+                    "KeIpiGenericCall timed out waiting for {} remote processor(s) at IPI_LEVEL",
+                    packet.waiting.load(Ordering::Acquire).saturating_sub(1)
+                ));
+            }
             core::hint::spin_loop();
         }
         packet.waiting.store(0, Ordering::Release);

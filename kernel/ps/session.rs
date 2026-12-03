@@ -82,6 +82,25 @@ impl Deref for SessionRef {
     }
 }
 
+impl SessionRef {
+    /// Convert into a raw non-zero provenance address without decrementing
+    /// `reference_count` (paired with [`SessionRef::from_raw`]).
+    pub fn into_raw(self) -> usize {
+        let ptr = self.0;
+        core::mem::forget(self);
+        ptr.expose_provenance()
+    }
+
+    /// Reconstruct a [`SessionRef`] previously converted via [`SessionRef::into_raw`].
+    ///
+    /// # Safety
+    /// `raw` must be a non-zero address returned by [`SessionRef::into_raw`]
+    /// and not yet reconstructed.
+    pub unsafe fn from_raw(raw: usize) -> Self {
+        Self(core::ptr::with_exposed_provenance_mut(raw))
+    }
+}
+
 impl Clone for SessionRef {
     fn clone(&self) -> Self {
         // SAFETY: `self` already holds a live reference, so count >= 1.

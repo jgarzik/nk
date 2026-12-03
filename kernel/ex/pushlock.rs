@@ -34,130 +34,152 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ex::pushlock::{self, Access, Acquire, NotHeld, Release, Wake};
 use nk_ntabi::ex::EX_PUSH_LOCK;
-use nk_ntabi::ke::KEVENT;
+use nk_ntabi::ke::{FAST_MUTEX, KEVENT, KMUTANT};
 
-/// Mandatory passive-lock acquisition rank for [`PushLock`] (`doc/LOCKING.md`).
+/// Mandatory passive-lock acquisition rank for all kernel-internal sleeping
+/// locks ([`PushLock`], [`RankedMutex`], and [`RankedGuardedMutex`]; see
+/// `doc/LOCKING.md`).
 ///
-/// Every kernel [`PushLock`] carries an explicit non-zero rank. Acquiring a
-/// `PushLock` unconditionally verifies that no passive lock of higher rank
-/// (or equal rank with address `>=` this lock) is already held on the current
-/// thread, catching passive-lock inversions immediately.
+/// Every kernel passive lock carries an explicit non-zero rank. Acquiring one
+/// unconditionally verifies that no passive lock of higher rank (or equal rank
+/// with address `>=` this lock) is already held on the current thread, catching
+/// passive-lock inversions immediately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PassiveRank {
+    /// PnP device-tree and driver-lifecycle engine (`pnp::engine::ENGINE`).
+    PnpEngine = 1,
+    /// Kernel image loader and unload serializer (`ldr::LOADER`).
+    LdrLoader = 2,
+    /// Silo monitor registration/callback serializer (`ps::silo::MONITORS`).
+    SiloMonitors = 3,
     /// Registry flush serializer (`cm::hive::FLUSH_LOCK`).
-    CmFlush = 1,
-    /// Registry mounted-hive table (`cm::hive::MOUNTS`).
-    CmMounts = 2,
-    /// In-memory registry hive tree (`cm::HIVE`).
-    CmHive = 3,
+    CmFlush = 4,
     /// KTM persistent log-file serializer (`tm::TransactionManager::log_lock`).
-    TmLog = 4,
+    /// Ordered strictly before `CmMounts`/`CmHive` because WAL I/O enters
+    /// filesystem drivers that may query the registry.
+    TmLog = 5,
+    /// Device interface registry and link-state serializer (`pnp::interface::INTERFACES`).
+    PnpInterface = 6,
+    /// Registry mounted-hive table (`cm::hive::MOUNTS`).
+    CmMounts = 7,
+    /// In-memory registry hive tree (`cm::HIVE`).
+    CmHive = 8,
     /// RAW filesystem volume state (`io::raw::Vcb::state`).
-    RawVcb = 5,
+    RawVcb = 9,
     /// Wait completion packet associate/cancel serializer (`ex::tp::WaitCompletionPacket::op_lock`).
-    WcpOp = 6,
+    WcpOp = 10,
     /// ETW real-time event delivery barrier (`etw::trace::DELIVERY_LOCK`).
-    EtwDelivery = 7,
+    EtwDelivery = 11,
     /// ETW session/provider/consumer registry (`etw::trace::TRACE_STATE`).
-    EtwState = 8,
-    /// Security Reference Monitor callback serializer (`se::rm::RM_CALLBACK_LOCK`).
-    RmCallback = 9,
+    EtwState = 12,
     /// Object manager directory namespace (`ob::NAMESPACE`).
-    Namespace = 10,
+    Namespace = 13,
     /// ALPC engine state (`alpc::STATE`).
-    AlpcState = 11,
+    AlpcState = 14,
     /// ALPC delivered-sender table (`alpc::DELIVERED_SENDERS`).
-    AlpcDelivered = 12,
+    AlpcDelivered = 15,
     /// Windows Notification Facility state table (`ex::wnf::WNF_TABLE`).
-    WnfTable = 13,
+    WnfTable = 16,
     /// Per-job object state (`ps::job::Job::inner`).
-    Job = 14,
+    Job = 17,
     /// Active session directory (`ps::session::SESSIONS`).
-    Sessions = 15,
+    Sessions = 18,
     /// Session-loaded driver image table (`ldr::SESSION_IMAGES`).
-    SessionImages = 16,
+    SessionImages = 19,
     /// Session image VA allocator (`mm::session::SESSION_IMAGE_VA`).
-    SessionImageVa = 17,
+    SessionImageVa = 20,
     /// Cached system DLL / NLS sections (`ps::sysdll::{SYSDLL, LOCALE_NLS, SORT_DEFAULT_NLS}`).
-    SysDll = 18,
+    SysDll = 21,
     /// Session region-heap registry (`rtl::heap::REGION_HEAPS`).
-    RegionHeaps = 19,
+    RegionHeaps = 22,
     /// Per-heap backing allocator (`rtl::heap::KernelHeap::backing`).
-    HeapBacking = 20,
+    HeapBacking = 23,
     /// Per-`AddressSpace` multi-phase swap serializer (`mm::space::AddressSpace::swap_lock`).
-    AddressSpaceSwap = 21,
+    AddressSpaceSwap = 24,
     /// Per-`AddressSpace` VAD + PTE lock (`mm::space::AddressSpace::lock`).
-    AddressSpace = 22,
+    AddressSpace = 25,
     /// Per-session and system view tables (`ps::session::Session::views`, `mm::session::SYSTEM_VIEWS`).
-    SessionViews = 23,
+    SessionViews = 26,
     /// Active paging-file registry (`mm::pagefile::PAGEFILES`).
-    Pagefiles = 24,
+    Pagefiles = 27,
     /// Per-process and kernel handle tables (`ob::handle::HandleTable`).
-    HandleTable = 25,
+    HandleTable = 28,
     /// Win32k shadow SSDT registration tables (`Session::shadow_tables`, `svc::shadow::GLOBAL_SHADOW_TABLES`).
-    ShadowTables = 26,
+    ShadowTables = 29,
     /// Kernel/global atom tables (`rtl::atom::AtomTable::inner`).
-    AtomTable = 27,
+    AtomTable = 30,
     /// PnP DeviceApi notification table (`pnp::devapi::NOTIFICATIONS`).
-    DevApiNotify = 28,
+    DevApiNotify = 31,
     /// Per-thread UTF-16 name buffer (`ke::thread::Thread::thread_name`).
-    ThreadName = 29,
+    ThreadName = 32,
+    /// Cache manager per-`Scm` BCB/MBCB guarded mutex (`cc::Scm::bcb_lock`).
+    CcBcb = 33,
+    /// FsRtl per-file context list (`fsrtl::context::PerFileControl`).
+    FsRtlContext = 34,
     /// Broadcast DPC serializer (`ke::dpc::GENERIC_CALL_LOCK`).
-    GenericCallDpc = 30,
+    GenericCallDpc = 35,
     /// UEFI firmware runtime call serializer (`hal::variables::FIRMWARE`).
-    Firmware = 31,
+    Firmware = 36,
 }
 
 impl PassiveRank {
     const fn ordinal(self) -> usize {
         match self {
-            PassiveRank::CmFlush => 0,
-            PassiveRank::CmMounts => 1,
-            PassiveRank::CmHive => 2,
-            PassiveRank::TmLog => 3,
-            PassiveRank::RawVcb => 4,
-            PassiveRank::WcpOp => 5,
-            PassiveRank::EtwDelivery => 6,
-            PassiveRank::EtwState => 7,
-            PassiveRank::RmCallback => 8,
-            PassiveRank::Namespace => 9,
-            PassiveRank::AlpcState => 10,
-            PassiveRank::AlpcDelivered => 11,
-            PassiveRank::WnfTable => 12,
-            PassiveRank::Job => 13,
-            PassiveRank::Sessions => 14,
-            PassiveRank::SessionImages => 15,
-            PassiveRank::SessionImageVa => 16,
-            PassiveRank::SysDll => 17,
-            PassiveRank::RegionHeaps => 18,
-            PassiveRank::HeapBacking => 19,
-            PassiveRank::AddressSpaceSwap => 20,
-            PassiveRank::AddressSpace => 21,
-            PassiveRank::SessionViews => 22,
-            PassiveRank::Pagefiles => 23,
-            PassiveRank::HandleTable => 24,
-            PassiveRank::ShadowTables => 25,
-            PassiveRank::AtomTable => 26,
-            PassiveRank::DevApiNotify => 27,
-            PassiveRank::ThreadName => 28,
-            PassiveRank::GenericCallDpc => 29,
-            PassiveRank::Firmware => 30,
+            PassiveRank::PnpEngine => 0,
+            PassiveRank::LdrLoader => 1,
+            PassiveRank::SiloMonitors => 2,
+            PassiveRank::CmFlush => 3,
+            PassiveRank::TmLog => 4,
+            PassiveRank::PnpInterface => 5,
+            PassiveRank::CmMounts => 6,
+            PassiveRank::CmHive => 7,
+            PassiveRank::RawVcb => 8,
+            PassiveRank::WcpOp => 9,
+            PassiveRank::EtwDelivery => 10,
+            PassiveRank::EtwState => 11,
+            PassiveRank::Namespace => 12,
+            PassiveRank::AlpcState => 13,
+            PassiveRank::AlpcDelivered => 14,
+            PassiveRank::WnfTable => 15,
+            PassiveRank::Job => 16,
+            PassiveRank::Sessions => 17,
+            PassiveRank::SessionImages => 18,
+            PassiveRank::SessionImageVa => 19,
+            PassiveRank::SysDll => 20,
+            PassiveRank::RegionHeaps => 21,
+            PassiveRank::HeapBacking => 22,
+            PassiveRank::AddressSpaceSwap => 23,
+            PassiveRank::AddressSpace => 24,
+            PassiveRank::SessionViews => 25,
+            PassiveRank::Pagefiles => 26,
+            PassiveRank::HandleTable => 27,
+            PassiveRank::ShadowTables => 28,
+            PassiveRank::AtomTable => 29,
+            PassiveRank::DevApiNotify => 30,
+            PassiveRank::ThreadName => 31,
+            PassiveRank::CcBcb => 32,
+            PassiveRank::FsRtlContext => 33,
+            PassiveRank::GenericCallDpc => 34,
+            PassiveRank::Firmware => 35,
         }
     }
 }
 
 const _: () = {
     const ALL: &[PassiveRank] = &[
+        PassiveRank::PnpEngine,
+        PassiveRank::LdrLoader,
+        PassiveRank::SiloMonitors,
         PassiveRank::CmFlush,
+        PassiveRank::TmLog,
+        PassiveRank::PnpInterface,
         PassiveRank::CmMounts,
         PassiveRank::CmHive,
-        PassiveRank::TmLog,
         PassiveRank::RawVcb,
         PassiveRank::WcpOp,
         PassiveRank::EtwDelivery,
         PassiveRank::EtwState,
-        PassiveRank::RmCallback,
         PassiveRank::Namespace,
         PassiveRank::AlpcState,
         PassiveRank::AlpcDelivered,
@@ -178,10 +200,12 @@ const _: () = {
         PassiveRank::AtomTable,
         PassiveRank::DevApiNotify,
         PassiveRank::ThreadName,
+        PassiveRank::CcBcb,
+        PassiveRank::FsRtlContext,
         PassiveRank::GenericCallDpc,
         PassiveRank::Firmware,
     ];
-    assert!(ALL.len() == 31, "ALL must cover every PassiveRank variant");
+    assert!(ALL.len() == 36, "ALL must cover every PassiveRank variant");
     let mut i = 0;
     while i < ALL.len() {
         assert!(ALL[i].ordinal() == i, "PassiveRank::ALL out of sync");
@@ -196,6 +220,207 @@ const _: () = {
         i += 1;
     }
 };
+
+/// True if the calling thread holds any inner passive lock (`rank >= SiloMonitors`).
+/// Only outer driver/engine mutexes (`PnpEngine`, `LdrLoader`) are excluded:
+/// `DRIVER_TYPE`'s delete procedure calls `ldr::unload` (`LdrLoader`), so
+/// holding `SiloMonitors(3)` or deeper must defer passive teardown to avoid
+/// `SiloMonitors(3) -> LdrLoader(2)` rank inversions.
+#[inline]
+pub fn holds_inner_passive_lock() -> bool {
+    crate::ke::thread::with_passive_ranks(|h| h.max_rank() >= PassiveRank::SiloMonitors as u8)
+        .unwrap_or(false)
+}
+
+#[inline]
+fn enter_passive_rank(id: usize, rank: PassiveRank) {
+    let r = rank as u8;
+    if let Some(Err(v)) = crate::ke::thread::with_passive_ranks(|h| h.acquire(id, r)) {
+        crate::kd::bugcheck(format_args!(
+            "passive lock rank violation acquiring {rank:?} (rank {r}, lock {id:#x}): {v:?}",
+        ));
+    }
+}
+
+#[inline]
+fn leave_passive_rank(id: usize) {
+    let _ = crate::ke::thread::with_passive_ranks(|h| h.release(id));
+}
+
+#[inline]
+fn is_passive_held(id: usize) -> bool {
+    crate::ke::thread::with_passive_ranks(|h| h.contains(id)).unwrap_or(false)
+}
+
+/// A kernel-internal re-entrant `KMUTANT` tracked in `Thread::held_passive_ranks`
+/// at a mandatory [`PassiveRank`].
+///
+/// The first (outermost) acquisition by a thread checks and records `rank` in
+/// `Thread::held_passive_ranks`; recursive re-entry by the owning thread is
+/// permitted without re-entering the rank stack and only leaves the rank stack
+/// when the outermost guard drops.
+pub struct RankedMutex {
+    mutant: UnsafeCell<MaybeUninit<KMUTANT>>,
+    rank: PassiveRank,
+}
+
+// SAFETY: `KMUTANT` is synchronized internally by the kernel dispatcher.
+unsafe impl Sync for RankedMutex {}
+
+/// RAII hold on a [`RankedMutex`].
+pub struct RankedMutexGuard<'a> {
+    lock: &'a RankedMutex,
+    entered_rank: bool,
+}
+
+impl RankedMutex {
+    /// Uninitialized static storage for a ranked `KMUTANT`. Caller must invoke
+    /// [`Self::init`] once before the first [`Self::lock`].
+    pub const fn new_uninit(rank: PassiveRank) -> Self {
+        Self {
+            mutant: UnsafeCell::new(MaybeUninit::uninit()),
+            rank,
+        }
+    }
+
+    /// Initialize the underlying `KMUTANT`.
+    ///
+    /// # Safety
+    /// Must be called once during subsystem initialization before any thread
+    /// calls [`Self::lock`].
+    pub unsafe fn init(&self) {
+        // SAFETY: per caller contract, single initialization before use.
+        unsafe { crate::ke::mutex::KeInitializeMutex(self.mutant.get().cast(), 0) };
+    }
+
+    /// Acquire the mutex (re-entrant for the current owner), checking
+    /// [`PassiveRank`] on the outermost acquisition.
+    pub fn lock(&self) -> RankedMutexGuard<'_> {
+        let level = crate::ke::irql::current();
+        if level >= crate::ke::irql::DISPATCH_LEVEL {
+            crate::kd::bugcheck(format_args!(
+                "0x0000000A IRQL_NOT_LESS_OR_EQUAL: passive RankedMutex {:?} at {:p} taken at IRQL {level}",
+                self.rank,
+                self.mutant.get()
+            ));
+        }
+        let id = self.mutant.get().addr();
+        let entered_rank = !is_passive_held(id);
+        if entered_rank {
+            enter_passive_rank(id, self.rank);
+        }
+        // SAFETY: `mutant` was initialized by `init`.
+        unsafe { wait::wait(Some(self.mutant.get().cast()), None) };
+        RankedMutexGuard {
+            lock: self,
+            entered_rank,
+        }
+    }
+
+    /// Release a hold from an SEH `Guard::Undo` unwind handler whose Rust stack
+    /// frame (and `RankedMutexGuard::drop`) is being unwound past.
+    ///
+    /// # Safety
+    /// The calling thread holds this mutex and `entered_rank` matches the
+    /// unwound [`RankedMutexGuard`]'s rank-entry flag.
+    pub unsafe fn unlock_for_unwind(&self, entered_rank: bool) {
+        // SAFETY: per the contract.
+        unsafe { crate::ke::mutex::KeReleaseMutex(self.mutant.get().cast(), 0) };
+        if entered_rank {
+            leave_passive_rank(self.mutant.get().addr());
+        }
+    }
+}
+
+impl RankedMutexGuard<'_> {
+    /// Whether this guard recorded the passive rank entry (true on outermost
+    /// acquisition, false on recursive re-entry). Needed when pairing with
+    /// [`RankedMutex::unlock_for_unwind`] across an SEH boundary.
+    #[inline]
+    pub fn entered_rank(&self) -> bool {
+        self.entered_rank
+    }
+}
+
+impl Drop for RankedMutexGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: matching acquisition in `RankedMutex::lock`.
+        unsafe { crate::ke::mutex::KeReleaseMutex(self.lock.mutant.get().cast(), 0) };
+        if self.entered_rank {
+            leave_passive_rank(self.lock.mutant.get().addr());
+        }
+    }
+}
+
+/// A kernel-internal guarded mutex (`FAST_MUTEX` acquired via
+/// `KeAcquireGuardedMutex` at `APC_LEVEL`) tracked in
+/// `Thread::held_passive_ranks` at a mandatory [`PassiveRank`].
+pub struct RankedGuardedMutex {
+    mutex: UnsafeCell<MaybeUninit<FAST_MUTEX>>,
+    rank: PassiveRank,
+}
+
+// SAFETY: `FAST_MUTEX` is synchronized internally by `KeAcquireGuardedMutex`.
+unsafe impl Sync for RankedGuardedMutex {}
+
+/// RAII hold on a [`RankedGuardedMutex`].
+pub struct RankedGuardedMutexGuard<'a> {
+    lock: &'a RankedGuardedMutex,
+    old_irql: u8,
+}
+
+impl RankedGuardedMutex {
+    /// Zeroed storage for a ranked guarded mutex; call [`Self::init`] before
+    /// first acquisition.
+    pub const fn new_zeroed(rank: PassiveRank) -> Self {
+        Self {
+            mutex: UnsafeCell::new(MaybeUninit::zeroed()),
+            rank,
+        }
+    }
+
+    /// Initialize the underlying `FAST_MUTEX` for guarded-mutex use.
+    ///
+    /// # Safety
+    /// Must be called once before any thread calls [`Self::lock`].
+    pub unsafe fn init(&self) {
+        // SAFETY: per caller contract.
+        unsafe { crate::ke::mutex::KeInitializeGuardedMutex(self.mutex.get().cast()) };
+    }
+
+    /// Acquire the guarded mutex (raising to `APC_LEVEL`) after verifying
+    /// [`PassiveRank`]. Raising to `APC_LEVEL` before recording the rank and
+    /// lowering after leaving the rank ensures no pending kernel APC delivers
+    /// while this lock is still on `Thread::held_passive_ranks`.
+    pub fn lock(&self) -> RankedGuardedMutexGuard<'_> {
+        let level = crate::ke::irql::current();
+        if level >= crate::ke::irql::DISPATCH_LEVEL {
+            crate::kd::bugcheck(format_args!(
+                "0x0000000A IRQL_NOT_LESS_OR_EQUAL: passive RankedGuardedMutex {:?} at {:p} taken at IRQL {level}",
+                self.rank,
+                self.mutex.get()
+            ));
+        }
+        let old_irql = crate::ke::irql::raise(nk_ntabi::pcr::APC_LEVEL);
+        let id = self.mutex.get().addr();
+        enter_passive_rank(id, self.rank);
+        // SAFETY: `mutex` was initialized by `init` and IRQL is `APC_LEVEL`.
+        unsafe { crate::ke::mutex::ExAcquireFastMutexUnsafe(self.mutex.get().cast()) };
+        RankedGuardedMutexGuard {
+            lock: self,
+            old_irql,
+        }
+    }
+}
+
+impl Drop for RankedGuardedMutexGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: matching acquisition in `RankedGuardedMutex::lock`.
+        unsafe { crate::ke::mutex::ExReleaseFastMutexUnsafe(self.lock.mutex.get().cast()) };
+        leave_passive_rank(self.lock.mutex.get().addr());
+        crate::ke::irql::lower(self.old_irql);
+    }
+}
 
 /// A passive reader/writer lock built on [`EX_PUSH_LOCK`].
 ///
@@ -941,23 +1166,30 @@ static ADDR_WAITERS: SpinLock<AddrWaitList> = SpinLock::new(
     },
 );
 
-/// Compare `size` bytes (`1`, `2`, `4`, or `8`) at `a` and `b`.
+/// Read `size` bytes (`1`, `2`, `4`, or `8`) at `ptr` atomically when naturally
+/// aligned (falling back to unaligned load otherwise) at `<= APC_LEVEL`.
 ///
 /// # Safety
-/// `a` and `b` must be readable for `size` bytes.
-unsafe fn addr_bytes_equal(
-    a: *const core::ffi::c_void,
-    b: *const core::ffi::c_void,
-    size: usize,
-) -> bool {
-    // SAFETY: per the contract.
+/// `ptr` must be readable for `size` bytes.
+unsafe fn read_addr_value(ptr: *const core::ffi::c_void, size: usize) -> u64 {
+    use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32};
+    // SAFETY: per the contract; atomic casts are guarded by alignment checks.
     unsafe {
         match size {
-            1 => a.cast::<u8>().read_unaligned() == b.cast::<u8>().read_unaligned(),
-            2 => a.cast::<u16>().read_unaligned() == b.cast::<u16>().read_unaligned(),
-            4 => a.cast::<u32>().read_unaligned() == b.cast::<u32>().read_unaligned(),
-            8 => a.cast::<u64>().read_unaligned() == b.cast::<u64>().read_unaligned(),
-            _ => false,
+            1 => u64::from(AtomicU8::from_ptr(ptr.cast_mut().cast()).load(Ordering::Acquire)),
+            2 if ptr.addr().is_multiple_of(2) => {
+                u64::from(AtomicU16::from_ptr(ptr.cast_mut().cast()).load(Ordering::Acquire))
+            }
+            2 => u64::from(ptr.cast::<u16>().read_unaligned()),
+            4 if ptr.addr().is_multiple_of(4) => {
+                u64::from(AtomicU32::from_ptr(ptr.cast_mut().cast()).load(Ordering::Acquire))
+            }
+            4 => u64::from(ptr.cast::<u32>().read_unaligned()),
+            8 if ptr.addr().is_multiple_of(8) => {
+                AtomicU64::from_ptr(ptr.cast_mut().cast()).load(Ordering::Acquire)
+            }
+            8 => ptr.cast::<u64>().read_unaligned(),
+            _ => 0,
         }
     }
 }
@@ -1006,38 +1238,38 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
     unsafe {
         wait::KeInitializeEvent(slot.event.get(), 0 /* NotificationEvent */, 0)
     };
+    // Snapshot `*compare_address` at caller's IRQL (`<= APC_LEVEL`) before
+    // taking any `DISPATCH_LEVEL` spinlock so paged-pool operands never fault
+    // under `ADDR_WAITERS`.
+    // SAFETY: checked non-null and valid `address_size` above.
+    let expected = unsafe { read_addr_value(compare_address, address_size) };
+
     let list_ref = alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&slot));
 
-    let inserted = {
+    {
         let mut list = ADDR_WAITERS.lock();
-        // Publish waiter presence in `*lock` + SeqCst fence BEFORE comparing
-        // `*address`, pairing with `ExUnblockOnAddressPushLockEx`'s SeqCst
-        // fence + `*lock` load so no concurrent wake can be lost.
+        // Publish waiter presence in `*lock` and link `list_ref` under
+        // `ADDR_WAITERS`, then drop `ADDR_WAITERS` before reading `*address`.
         // SAFETY: `lock` is a live `EX_PUSH_LOCK` per contract.
         let w = unsafe { word(lock) };
         let cur = w.load(Ordering::Relaxed);
         w.store(cur.saturating_add(1), Ordering::Release);
-        core::sync::atomic::fence(Ordering::SeqCst);
-        // SAFETY: checked non-null and valid `address_size` above.
-        let same = unsafe { addr_bytes_equal(address, compare_address, address_size) };
-        if same {
-            // SAFETY: `list_ref` is not yet in any list; `ADDR_WAITERS` is held.
-            unsafe { (*list_ref).next.get().write(list.head) };
-            list.head = list_ref;
-            true
-        } else {
-            w.store(cur, Ordering::Release);
-            false
-        }
-    };
-    if !inserted {
-        // SAFETY: `list_ref` was never linked; drop outside `ADDR_WAITERS`.
-        drop(unsafe { alloc::sync::Arc::from_raw(list_ref) });
-        return STATUS_SUCCESS;
+        // SAFETY: `list_ref` is not yet in any list; `ADDR_WAITERS` is held.
+        unsafe { (*list_ref).next.get().write(list.head) };
+        list.head = list_ref;
     }
-
-    // SAFETY: `slot` stays alive via `Arc` for the entire wait.
-    let st = unsafe { wait::KeWaitForSingleObject(slot.event.get().cast(), 0, 0, 0, timeout) };
+    // Full Dekker fence pairing with `ExUnblockOnAddressPushLockEx`'s `SeqCst`
+    // fence + `*lock` load: either we observe the new `*address` below, or the
+    // unblocker observes `*lock != 0` and wakes `list_ref`.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    // SAFETY: checked non-null and valid `address_size` above; IRQL <= APC_LEVEL.
+    let actual = unsafe { read_addr_value(address, address_size) };
+    let st = if actual == expected {
+        // SAFETY: `slot` stays alive via `Arc` for the entire wait.
+        unsafe { wait::KeWaitForSingleObject(slot.event.get().cast(), 0, 0, 0, timeout) }
+    } else {
+        STATUS_SUCCESS
+    };
     let unlinked = {
         let mut list = ADDR_WAITERS.lock();
         let mut prev: *const AddrWaitSlot = core::ptr::null();
@@ -1070,6 +1302,12 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
     if unlinked {
         // SAFETY: we reclaimed the list's `Arc` ref; drop outside the lock.
         drop(unsafe { alloc::sync::Arc::from_raw(list_ref) });
+    } else if actual != expected {
+        // An unblocker popped our bailing-out slot before we could unlink it.
+        // Forward one wake so a single-waiter `ExUnblockOnAddressPushLockEx(_, 1)`
+        // cannot strand another sleeping waiter on the same address lock.
+        // SAFETY: `lock` is a live `EX_PUSH_LOCK` per caller contract.
+        unsafe { ExUnblockOnAddressPushLockEx(lock, 1) };
     }
     if st == STATUS_TIMEOUT {
         STATUS_TIMEOUT

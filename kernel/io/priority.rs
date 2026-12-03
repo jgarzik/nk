@@ -61,7 +61,7 @@ pub unsafe extern "C" fn IoRegisterPriorityCallback(
                 .is_ok()
             {
                 place.routine.store(routine, Ordering::Release);
-                (*driver).Flags |= DRVO_PRIORITY_CALLBACK;
+                super::driver::set_driver_flags(driver, DRVO_PRIORITY_CALLBACK);
                 return STATUS_SUCCESS;
             }
         }
@@ -86,7 +86,7 @@ pub unsafe extern "C" fn IoUnregisterPriorityCallback(driver: *mut DRIVER_OBJECT
                 place.driver.store(core::ptr::null_mut(), Ordering::Release);
             }
         }
-        (*driver).Flags &= !DRVO_PRIORITY_CALLBACK;
+        super::driver::clear_driver_flags(driver, DRVO_PRIORITY_CALLBACK);
     }
 }
 
@@ -158,12 +158,16 @@ pub unsafe extern "C" fn IoAllocateSfioStreamIdentifier(
         return core::ptr::null_mut();
     };
     let sig = signature.addr();
-    {
+    let existing = {
         let table = ext.sfio.lock();
-        if let Some(&(_, data)) = table.iter().find(|&&(s, _)| s == sig) {
-            set_status(STATUS_SUCCESS);
-            return core::ptr::with_exposed_provenance_mut(data);
-        }
+        table
+            .iter()
+            .find(|&&(s, _)| s == sig)
+            .map(|&(_, data)| data)
+    };
+    if let Some(data) = existing {
+        set_status(STATUS_SUCCESS);
+        return core::ptr::with_exposed_provenance_mut(data);
     }
     let raw = crate::mm::pool::alloc_zeroed(length as usize, TAG_SFIO);
     if raw.is_null() {

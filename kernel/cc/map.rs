@@ -35,7 +35,7 @@ fn new_pcm(file: *mut FILE_OBJECT, scm: *mut Scm) -> Pcm {
         scm: Cell::new(scm),
         next: Cell::new(core::ptr::null_mut()),
         history: Cell::new(nk_cc::readahead::History::default()),
-        read_ahead_mask: Cell::new(READ_AHEAD_MASK),
+        read_ahead_mask: core::sync::atomic::AtomicU32::new(READ_AHEAD_MASK),
     }
 }
 
@@ -73,10 +73,8 @@ fn new_scm(
             section: UnsafeCell::new(None),
             index: UnsafeCell::new(None),
             dirty_pages: core::sync::atomic::AtomicU64::new(0),
-            bcb_lock: UnsafeCell::new(
-                // SAFETY: a FAST_MUTEX is plain data; it is initialised
-                // below before use.
-                unsafe { core::mem::zeroed() },
+            bcb_lock: crate::ex::pushlock::RankedGuardedMutex::new_zeroed(
+                crate::ex::pushlock::PassiveRank::CcBcb,
             ),
             bcbs: UnsafeCell::new(alloc::vec::Vec::new()),
             mbcb: UnsafeCell::new(Mbcb::new()),
@@ -88,7 +86,7 @@ fn new_scm(
     if !scm.is_null() {
         // SAFETY: the fresh block, ours alone; it does not move.
         unsafe {
-            crate::ke::mutex::KeInitializeGuardedMutex((*scm).bcb_lock.get());
+            (*scm).bcb_lock.init();
             core::ptr::write(&raw mut (*scm).pcm, new_pcm(core::ptr::null_mut(), scm));
         }
     }
@@ -345,9 +343,11 @@ unsafe fn initialize(
             }
             scm.open_count.set(scm.open_count.get() + 1);
         }
+        let open_count = scm.open_count.get();
         scm.refs.set(scm.refs.get() - 1);
-        used_spare
+        (used_spare, open_count)
     };
+    let (used_spare, open_count) = used_spare;
     free_unused(
         if created {
             core::ptr::null_mut()
@@ -361,10 +361,9 @@ unsafe fn initialize(
         },
     );
     trace(format_args!(
-        "initialize {file:p}: map {:p}{}, open {}",
+        "initialize {file:p}: map {:p}{}, open {open_count}",
         core::ptr::from_ref(scm),
         if created { " (new)" } else { "" },
-        scm.open_count.get()
     ));
     Ok(())
 }

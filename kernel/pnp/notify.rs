@@ -524,6 +524,7 @@ pub unsafe extern "C" fn IoUnregisterPlugPlayNotificationEx(handle: *mut c_void)
         // A callback is running on another thread: sleep briefly rather than
         // spinning on yield_now so a higher-priority unregisterer cannot
         // starve a lower-priority callback thread on a single-CPU system.
+        crate::ke::irql::expect_passive("IoUnregisterPlugPlayNotificationEx");
         // SAFETY: relative delay wait at PASSIVE_LEVEL with no object.
         unsafe { crate::ke::wait::wait(None, Some(-10_000)) };
     };
@@ -705,6 +706,21 @@ pub unsafe extern "C" fn IoReportTargetDeviceChange(
     unsafe { report_target_change(physical_device_object, notification_structure) }
 }
 
+/// Release `Report`'s device reference and pool block if the reporter's
+/// completion callback unwinds via SEH.
+///
+/// # Safety
+/// `ctx` points to the live `Report` pool block.
+unsafe fn free_report_unwind(ctx: *mut c_void) {
+    // SAFETY: per the contract.
+    unsafe {
+        let block = ctx.cast::<u8>();
+        let device = (*ctx.cast::<Report>()).device;
+        object::dereference(device as *mut u8);
+        let _ = pool::free(block);
+    }
+}
+
 /// The worker's part of [`IoReportTargetDeviceChangeAsynchronous`].
 ///
 /// # Safety
@@ -733,9 +749,13 @@ unsafe extern "C" fn deliver(parameter: *mut c_void) {
         }
         let (callback, context) = ((*report).callback, (*report).context);
         if callback != 0 {
+            let guard = Guard::Undo {
+                undo: free_report_unwind,
+                context: block.cast(),
+            };
             // SAFETY: the reporter's routine, called at `PASSIVE_LEVEL`
-            // with its context. Nothing is owed if it is unwound.
-            seh::call(callback, [context, 0, 0, 0], &Guard::Nothing);
+            // with its context. `guard` frees `block` and derefs `device` on unwind.
+            seh::call(callback, [context, 0, 0, 0], &guard);
         }
         object::dereference(device as *mut u8);
         let _ = pool::free(block);

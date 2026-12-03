@@ -10,8 +10,9 @@
 #![allow(non_snake_case)]
 
 use crate::ke::seh::{self, Guard};
-use crate::ke::{Rank, SpinLock, bugcheck, time, wait};
+use crate::ke::{Rank, SpinLock, bugcheck, irql, time, wait};
 use crate::mm::pool;
+use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::ex::GUID;
@@ -47,13 +48,46 @@ struct Sources {
 }
 
 static SOURCES: SpinLock<Sources> = SpinLock::new(
-    Rank::TableLeaf,
+    Rank::WheaSources,
     Sources {
         table: Table::new(),
         configurations: Configurations::new(),
         kept: 0,
     },
 );
+
+/// Insert a new source into `SOURCES` without performing any pool allocation
+/// or deallocation while holding the `HIGH_LEVEL` `Rank::WheaSources` lock.
+fn insert_source(kind: u32, context: usize, descriptor: usize, packets: [usize; 2]) -> Option<u32> {
+    loop {
+        let need = {
+            let mut sources = SOURCES.lock();
+            if let Some(id) = sources
+                .table
+                .insert_reserved(kind, context, descriptor, packets)
+            {
+                return Some(id);
+            }
+            sources.table.next_capacity()?
+        };
+        let mut grown = Vec::new();
+        grown.try_reserve_exact(need).ok()?;
+        let old = {
+            let mut sources = SOURCES.lock();
+            let old = sources.table.swap_backing(grown);
+            if let Some(id) = sources
+                .table
+                .insert_reserved(kind, context, descriptor, packets)
+            {
+                drop(sources);
+                drop(old);
+                return Some(id);
+            }
+            old
+        };
+        drop(old);
+    }
+}
 
 #[cfg(feature = "selftest")]
 /// The pool memory held for good, as `(blocks, bytes)`: the table, and
@@ -94,13 +128,15 @@ unsafe fn leave(id: *mut c_void) {
 }
 
 /// Set the state of source `id` at `block`: NK's, and the copy in the
-/// descriptor that drivers read.
+/// descriptor that drivers read, both updated atomically under `SOURCES`.
 ///
 /// # Safety
 /// `block` is the source's descriptor.
 unsafe fn set_state(id: u32, block: *mut WHEA_ERROR_SOURCE_DESCRIPTOR, state: u32) {
-    SOURCES.lock().table.set_state(id, state);
-    // SAFETY: per the contract.
+    let mut sources = SOURCES.lock();
+    sources.table.set_state(id, state);
+    // SAFETY: per the contract; updated under `SOURCES` so state transitions
+    // in the table and descriptor never reorder.
     unsafe { (&raw mut (*block).State).write_unaligned(state) };
 }
 
@@ -135,7 +171,7 @@ fn add(
     if block.is_null() {
         return (STATUS_INSUFFICIENT_RESOURCES, none);
     }
-    let Some(id) = SOURCES.lock().table.insert(
+    let Some(id) = insert_source(
         kind,
         context,
         block.expose_provenance(),
@@ -145,11 +181,14 @@ fn add(
         let _ = unsafe { pool::free(block.cast()) };
         return (STATUS_INSUFFICIENT_RESOURCES, none);
     };
+    // Keep the source in `WHEA_ERR_SRC_STATE_STOPPED` until `Initialize`
+    // succeeds so concurrent `WheaGetErrorSource` / `WheaRemoveErrorSource`
+    // cannot observe or tear down a half-initialized source.
     // SAFETY: the block just allocated, of a descriptor's size.
     unsafe {
         block.write_unaligned(*descriptor);
         (&raw mut (*block).ErrorSourceId).write_unaligned(id);
-        set_state(id, block, WHEA_ERR_SRC_STATE_STARTED);
+        (&raw mut (*block).State).write_unaligned(nk_ntabi::whea::WHEA_ERR_SRC_STATE_STOPPED);
     }
     let routines = SOURCES.lock().configurations.routines(kind);
     let (initialize, arguments) = if kind == WHEA_ERR_SRC_TYPE_DEVICE_DRIVER {
@@ -190,6 +229,9 @@ fn add(
     };
     kprintln!("whea: error source {id} of type {kind} added: status {status:#x}");
     if nt_success(status) {
+        // SAFETY: `block` is live and `Initialize` succeeded; publish as
+        // `STARTED` under `SOURCES`.
+        unsafe { set_state(id, block, WHEA_ERR_SRC_STATE_STARTED) };
         (status, block)
     } else {
         SOURCES.lock().table.forget(id);
@@ -295,16 +337,21 @@ pub extern "C" fn WheaGetErrorSource(id: u32) -> *mut WHEA_ERROR_SOURCE_DESCRIPT
 /// descriptor a driver brought to `WheaAddErrorSource` are the
 /// driver's and are left alone, as Windows' routine leaves them.
 pub extern "C" fn WheaRemoveErrorSource(id: u32) {
-    let Some(source) = SOURCES.lock().table.begin_remove(id) else {
-        return;
+    let (source, block) = {
+        let mut sources = SOURCES.lock();
+        let Some(source) = sources.table.begin_remove(id) else {
+            return;
+        };
+        let block: *mut WHEA_ERROR_SOURCE_DESCRIPTOR =
+            core::ptr::with_exposed_provenance_mut(source.descriptor);
+        // SAFETY: the source's descriptor, which is never freed; updated under
+        // `SOURCES` alongside `begin_remove`.
+        unsafe {
+            (&raw mut (*block).State)
+                .write_unaligned(nk_ntabi::whea::WHEA_ERR_SRC_STATE_REMOVE_PENDING);
+        }
+        (source, block)
     };
-    let block: *mut WHEA_ERROR_SOURCE_DESCRIPTOR =
-        core::ptr::with_exposed_provenance_mut(source.descriptor);
-    // SAFETY: the source's descriptor, which is never freed.
-    unsafe {
-        (&raw mut (*block).State)
-            .write_unaligned(nk_ntabi::whea::WHEA_ERR_SRC_STATE_REMOVE_PENDING);
-    }
     while SOURCES.lock().table.retire(id) == Retire::Busy {
         // Windows' interval: 100 microseconds.
         let interval = -1000i64;
@@ -344,9 +391,10 @@ pub extern "C" fn WheaRemoveErrorSource(id: u32) {
                 &Guard::Nothing,
             );
         }
-        (&raw mut (*block).State).write_unaligned(WHEA_ERR_SRC_STATE_REMOVED);
     }
     let mut sources = SOURCES.lock();
+    // SAFETY: the source's descriptor, updated under `SOURCES` before `forget`.
+    unsafe { (&raw mut (*block).State).write_unaligned(WHEA_ERR_SRC_STATE_REMOVED) };
     sources.table.forget(id);
     sources.kept += 1;
     drop(sources);
@@ -476,6 +524,16 @@ struct DriverReport {
     fatal: Option<usize>,
 }
 
+/// RAII pin holding an active-call (`busy`) reference on a WHEA source so
+/// `WheaRemoveErrorSource` cannot tear down its descriptor/packets concurrently.
+struct SourcePin(u32);
+
+impl Drop for SourcePin {
+    fn drop(&mut self) {
+        SOURCES.lock().table.leave(self.0);
+    }
+}
+
 /// Make the error record of a device driver's report and log its
 /// summary; stop the system for a fatal one.
 ///
@@ -483,22 +541,26 @@ struct DriverReport {
 /// `data` is readable for `data_length` bytes, `section_type` points to
 /// a GUID, and `device_name` is null or NUL-terminated.
 unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
-    let Some(source) = SOURCES
-        .lock()
-        .table
-        .started(report.id)
-        .filter(|s| s.kind == WHEA_ERR_SRC_TYPE_DEVICE_DRIVER)
-    else {
-        return STATUS_INSUFFICIENT_RESOURCES;
+    let source = {
+        let mut sources = SOURCES.lock();
+        let Some(source) = sources.table.enter_started(report.id) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        if source.kind != WHEA_ERR_SRC_TYPE_DEVICE_DRIVER {
+            sources.table.leave(report.id);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        source
     };
+    let _pin = SourcePin(report.id);
     if report.log_length > nk_whea::MAX_LOG_DATA {
         // Windows' routine copies the log data to nowhere then.
         bugcheck::KeBugCheckEx(0x50, 0, 1, 0, 0);
     }
     let block: *const WHEA_ERROR_SOURCE_DESCRIPTOR =
         core::ptr::with_exposed_provenance(source.descriptor);
-    // SAFETY: the descriptor of a started source; copies of what it
-    // holds, since drivers may write it.
+    // SAFETY: the descriptor of a started source, pinned by `_pin`; copies of
+    // what it holds, since drivers may write it.
     let (driver, max_raw) = unsafe {
         (
             (&raw const (*block).Info.DeviceDriverDescriptor).read_unaligned(),
@@ -526,6 +588,32 @@ unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
         }
     }
     let record_id = next_record_id();
+    // Above `DISPATCH_LEVEL` (e.g. DIRQL ISR / NMI), `Pool` (`DISPATCH_LEVEL`)
+    // cannot be taken; log the summary directly and bugcheck if fatal.
+    if irql::current() > irql::DISPATCH_LEVEL {
+        kprintln!(
+            "whea: hardware error from source {}: severity {}, record {record_id:#x} ({} data bytes), section {:08x}-{:04x}-{:04x}, device {:?}",
+            report.id,
+            report.severity,
+            data.len(),
+            section_type.Data1,
+            section_type.Data2,
+            section_type.Data3,
+            core::str::from_utf8(&name[..name_length]).unwrap_or("?")
+        );
+        if let Some(context) = report.fatal {
+            // SAFETY: the descriptor, which is never freed.
+            let guid = unsafe { &raw const (*block).Info.DeviceDriverDescriptor.SourceGuid };
+            bugcheck::KeBugCheckEx(
+                0x124,
+                WHEA_ERR_SRC_TYPE_DEVICE_DRIVER as usize,
+                0,
+                guid.addr(),
+                context,
+            );
+        }
+        return STATUS_SUCCESS;
+    }
     let Some(record) = nk_whea::device_driver_record(&Report {
         driver: &driver,
         severity: report.severity,

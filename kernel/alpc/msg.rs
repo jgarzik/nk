@@ -137,12 +137,27 @@ pub(super) fn wait_for_inbox_message(
                     }
                     return Ok(msg);
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    drop(st);
+                    if timeout == Some(0) {
+                        return Err(STATUS_TIMEOUT);
+                    }
+                    // Clear `ready` before blocking so a stale signal (left by a
+                    // concurrent receiver draining the inbox or a peer disconnect
+                    // transition) cannot cause `wait_as` to return immediately in
+                    // a 100% CPU busy-spin loop.
+                    // SAFETY: `port_obj` keeps `AlpcPort` alive.
+                    unsafe { wait::KeClearEvent(&raw mut (*p).ready) };
+                    let rd = STATE.read();
+                    if rd.engine.has_messages(port_id) || rd.engine.is_disconnected(port_id) {
+                        drop(rd);
+                        // SAFETY: `port_obj` keeps `AlpcPort` alive.
+                        unsafe { wait::KeSetEvent(&raw mut (*p).ready, 0, 0) };
+                        continue;
+                    }
+                }
                 Err(e) => return Err(alpc_err(e)),
             }
-        }
-        if timeout == Some(0) {
-            return Err(STATUS_TIMEOUT);
         }
         // SAFETY: `port_obj` keeps `AlpcPort.ready` alive across wait.
         let wst = unsafe {

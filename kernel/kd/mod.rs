@@ -6,7 +6,7 @@ pub mod variables;
 use crate::arch::{self, Uart};
 use crate::ke::{Rank, SpinLock};
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
 
 static CONSOLE: SpinLock<Option<Uart>> = SpinLock::new(Rank::Console, None);
@@ -202,6 +202,20 @@ macro_rules! kprintln {
 /// zero while nothing is.
 static STOPPER: AtomicU32 = AtomicU32::new(0);
 
+/// Bitmask of processors that have entered their stop handler and are about
+/// to halt. Using a per-CPU bitmask instead of a counter prevents an x86-64
+/// NMI waking a secondary CPU that already halted in `stop()` from counting
+/// that CPU twice and releasing the stopper prematurely.
+static STOPPED_MASK: AtomicU64 = AtomicU64::new(0);
+
+/// Called by a non-stopping processor just before halting during system stop.
+pub fn note_stopped() {
+    let cpu = crate::ke::pcr::current_processor();
+    if cpu < 64 {
+        STOPPED_MASK.fetch_or(1u64 << cpu, Ordering::Release);
+    }
+}
+
 /// Whether this processor is the one stopping the system.
 fn stopping_here() -> bool {
     let stopper = STOPPER.load(Ordering::SeqCst);
@@ -241,10 +255,26 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
             crate::hal::power_off_or_halt()
         }
         // One processor reports; any other that gets here just stops.
-        Err(_) => arch::halt(),
+        Err(_) => {
+            note_stopped();
+            arch::halt();
+        }
     }
-    if crate::ke::smp::online_count() > 1 {
+    let me_bit = 1u64.checked_shl(here - 1).unwrap_or(0);
+    let expected_mask = crate::ke::smp::online() & !me_bit;
+    if expected_mask != 0 {
         arch::stop_others();
+        // Wait (with a bounded spin timeout) for every other online CPU to
+        // enter its stop handler before calling `force_lock()` or firmware
+        // reset, so a CPU briefly inside a Band 4 lock (`MODULES`, `CONSOLE`)
+        // finishes and halts cleanly.
+        let mut spins = 0u32;
+        while (STOPPED_MASK.load(Ordering::Acquire) & expected_mask) != expected_mask
+            && spins < 5_000_000
+        {
+            core::hint::spin_loop();
+            spins += 1;
+        }
     }
     if let Some(data) = data {
         crate::ke::bugcheck::record(data);

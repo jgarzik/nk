@@ -342,10 +342,17 @@ fn new_device() -> Option<*mut DEVICE_OBJECT> {
 /// # Safety
 /// `device` is a live device of the manager's.
 unsafe fn adopt(device: *mut DEVICE_OBJECT, node: Node) -> Option<()> {
-    let address = node::insert(node)?;
+    // Take the tree's OB reference BEFORE inserting `node` into `TREE` so no
+    // concurrent removal/lookup can observe the node without its reference.
+    // SAFETY: a live device of the manager's.
+    unsafe { crate::ob::object::reference(device.cast()) };
+    let Some(address) = node::insert(node) else {
+        // SAFETY: balances `reference` above.
+        unsafe { crate::ob::object::dereference(device.cast()) };
+        return None;
+    };
     // SAFETY: a live device of the manager's.
     unsafe {
-        crate::ob::object::reference(device.cast());
         (&raw mut (*(*device).DeviceObjectExtension).DeviceNode).write(address as PVOID);
     }
     Some(())

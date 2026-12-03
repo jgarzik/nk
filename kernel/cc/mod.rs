@@ -9,12 +9,13 @@
 //! is a VACB of the pool in [`vacb`], mapped through the memory
 //! manager's system cache; each pinned range a BCB ([`pin`]).
 //!
-//! Locks, in rank order (`doc/LOCKING.md`): [`MASTER`] (41) guards the
-//! shared cache maps' counts, flags, sizes and list, and the private
-//! maps' links; [`vacb::VACBS`] (42) the views; [`DIRTY`] (43) the dirty
-//! counts and dirty marks. A shared cache map's BCB list and dirty
-//! bitmap are under its own guarded mutex, a sleeping lock taken outside
-//! every ranked one. No ranked lock is held across a call to the memory
+//! Locks, in rank order (`doc/LOCKING.md`): [`MASTER`] (`Rank::CcMaster`)
+//! guards the shared cache maps' counts, flags, sizes and list, and the
+//! private maps' links; [`vacb::VACBS`] (`Rank::CcVacbs`) the views;
+//! [`DIRTY`] (`Rank::CcDirty`) the dirty counts and dirty marks. A shared
+//! cache map's BCB list and dirty bitmap are under its own ranked guarded
+//! mutex (`PassiveRank::CcBcb`), a sleeping lock taken outside every ranked
+//! spin lock. No ranked spin lock is held across a call to the memory
 //! manager, the pool or a file system.
 //!
 //! A routine documented to raise is entered through
@@ -45,7 +46,7 @@ use nk_cc::mbcb::Mbcb;
 use nk_cc::vacbidx::VacbIndex;
 use nk_ntabi::cc::CACHE_UNINITIALIZE_EVENT;
 use nk_ntabi::io::{FILE_OBJECT, SECTION_OBJECT_POINTERS};
-use nk_ntabi::ke::{FAST_MUTEX, KEVENT};
+use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
 
 /// Windows' pool tags: shared cache map, private cache map, BCB.
@@ -80,7 +81,7 @@ pub struct Pcm {
     /// The last two reads, under [`MASTER`].
     pub history: Cell<nk_cc::readahead::History>,
     /// The read-ahead granularity minus one.
-    pub read_ahead_mask: Cell<u32>,
+    pub read_ahead_mask: AtomicU32,
 }
 
 /// `PFLUSH_TO_LSN` callback registered via [`CcSetLogHandleForFileEx`].
@@ -145,8 +146,8 @@ pub struct Scm {
     index: UnsafeCell<Option<VacbIndex>>,
     /// Updated under [`DIRTY`]; atomic so lock-free readers do not race.
     pub dirty_pages: AtomicU64,
-    /// Guards `bcbs` and `mbcb`.
-    bcb_lock: UnsafeCell<FAST_MUTEX>,
+    /// Guards `bcbs` and `mbcb` (`PassiveRank::CcBcb`).
+    bcb_lock: crate::ex::pushlock::RankedGuardedMutex,
     bcbs: UnsafeCell<alloc::vec::Vec<*mut pin::Bcb>>,
     mbcb: UnsafeCell<Mbcb>,
     /// The first file object's private map lives here.
@@ -366,7 +367,7 @@ pub unsafe extern "C" fn CcGetDirtyPages(
     context2: *mut core::ffi::c_void,
 ) -> i64 {
     // Snapshot referenced `Scm`s matching `log_handle` under `MASTER` without
-    // allocating from the pool (rank 40) while holding `MASTER` (rank 41).
+    // allocating from the pool (`Rank::Pool`) while holding `MASTER` (`Rank::CcMaster`).
     let mut matching: alloc::vec::Vec<*const Scm> = alloc::vec::Vec::new();
     loop {
         let needed = {
@@ -415,9 +416,11 @@ pub unsafe extern "C" fn CcGetDirtyPages(
             for &bptr in bcbs.iter() {
                 // SAFETY: BCBs on list are live under `bcb_lock`.
                 let b = unsafe { &*bptr };
+                let _d = DIRTY.lock();
                 if b.is_dirty() {
-                    let old = b.oldest_lsn.get();
-                    let new = b.newest_lsn.get();
+                    let old = b.oldest_lsn.load(Ordering::Acquire);
+                    let new = b.newest_lsn.load(Ordering::Acquire);
+                    drop(_d);
                     items.push((b.file_offset as i64, b.byte_length, old, new));
                 }
             }
@@ -643,13 +646,9 @@ impl Scm {
         &self,
         f: impl FnOnce(&mut alloc::vec::Vec<*mut pin::Bcb>, &mut Mbcb) -> R,
     ) -> R {
-        // SAFETY: the mutex guards both; the references end with `f`.
-        unsafe {
-            crate::ke::mutex::KeAcquireGuardedMutex(self.bcb_lock.get());
-            let r = f(&mut *self.bcbs.get(), &mut *self.mbcb.get());
-            crate::ke::mutex::KeReleaseGuardedMutex(self.bcb_lock.get());
-            r
-        }
+        let _guard = self.bcb_lock.lock();
+        // SAFETY: `bcb_lock` guards both; the references end with `f`.
+        unsafe { f(&mut *self.bcbs.get(), &mut *self.mbcb.get()) }
     }
 
     /// The first private map on the list, or null. Under [`MASTER`].

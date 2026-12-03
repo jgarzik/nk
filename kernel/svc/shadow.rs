@@ -66,11 +66,19 @@ struct ActiveShadowGuard {
 impl Drop for ActiveShadowGuard {
     fn drop(&mut self) {
         // SAFETY: `self.node` is the stack node pushed in `ShadowCall::invoke`.
-        if let Some(raw) = unsafe { crate::ke::thread::pop_shadow_pin(self.node) } {
+        if let Some((raw, session_raw)) = unsafe { crate::ke::thread::pop_shadow_pin(self.node) } {
+            // Drop `Arc<ShadowTable>` BEFORE `SessionRef` so if `SessionRef`
+            // is the last reference and runs `drain_session_tables`, it never
+            // self-deadlocks waiting on our own `Arc<ShadowTable>`.
             // SAFETY: `raw` was produced by `Arc::into_raw` in `ShadowCall::invoke`.
             let table =
                 unsafe { Arc::from_raw(core::ptr::with_exposed_provenance::<ShadowTable>(raw)) };
             drop(table);
+            if session_raw != 0 {
+                // SAFETY: `session_raw` was produced by `SessionRef::into_raw`.
+                let sess = unsafe { crate::ps::session::SessionRef::from_raw(session_raw) };
+                drop(sess);
+            }
         }
     }
 }
@@ -79,11 +87,16 @@ impl Drop for ActiveShadowGuard {
 /// [`KeRemoveSystemServiceTable`] cannot hang if a Win32k service terminates
 /// the thread mid-callout. Lock-free and zero-allocation.
 pub fn on_thread_exit() {
-    crate::ke::thread::drain_shadow_pins(|raw| {
+    crate::ke::thread::drain_shadow_pins(|raw, session_raw| {
         // SAFETY: `raw` was produced by `Arc::into_raw` in `ShadowCall::invoke`.
         let table =
             unsafe { Arc::from_raw(core::ptr::with_exposed_provenance::<ShadowTable>(raw)) };
         drop(table);
+        if session_raw != 0 {
+            // SAFETY: `session_raw` was produced by `SessionRef::into_raw`.
+            let sess = unsafe { crate::ps::session::SessionRef::from_raw(session_raw) };
+            drop(sess);
+        }
     });
 }
 
@@ -103,9 +116,14 @@ pub(crate) fn drain_session_tables(tables: &PushLock<[Option<Arc<ShadowTable>>; 
 
 /// A resolved shadow service invocation pinning its [`ShadowTable`] snapshot
 /// from argument capture through handler return.
+///
+/// Field drop order is load-bearing: `table` MUST drop before `_session` so
+/// releasing the last `SessionRef` (which runs `drain_session_tables`) cannot
+/// self-deadlock on our own `Arc<ShadowTable>`.
 pub struct ShadowCall {
     table: Arc<ShadowTable>,
     entry: ShadowEntry,
+    _session: Option<crate::ps::session::SessionRef>,
 }
 
 impl ShadowCall {
@@ -127,18 +145,29 @@ impl ShadowCall {
     /// Must be called from Ring 3 syscall dispatch with `PreviousMode == UserMode`
     /// and `args` populated for at least `4 + self.stack_args()` slots.
     pub unsafe fn invoke(self, nr: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> usize {
-        let entry = self.entry;
-        let raw = Arc::into_raw(self.table).expose_provenance();
+        let ShadowCall {
+            table,
+            entry,
+            _session,
+        } = self;
+        let raw = Arc::into_raw(table).expose_provenance();
+        let session_raw = _session.map_or(0, crate::ps::session::SessionRef::into_raw);
         let mut node = crate::ke::thread::ShadowPinNode {
             raw,
+            session: session_raw,
             prev: core::ptr::null_mut(),
         };
         // SAFETY: `node` stays at this fixed stack address until `_pin_guard`
         // drops or `thread::exit()` drains `shadow_pin_head` before switching
         // off this stack.
         let pushed = unsafe { crate::ke::thread::push_shadow_pin(&raw mut node) };
+        let _fallback_session = (!pushed && session_raw != 0).then(|| {
+            // SAFETY: `session_raw` came from `SessionRef::into_raw` above.
+            unsafe { crate::ps::session::SessionRef::from_raw(session_raw) }
+        });
         let _fallback = (!pushed).then(|| {
-            // Threading not active: reconstruct `Arc` on stack as fallback.
+            // Threading not active: reconstruct `Arc` on stack as fallback
+            // (declared after `_fallback_session` so `Arc` drops first).
             // SAFETY: `raw` came from `Arc::into_raw` above and was not pushed.
             unsafe { Arc::from_raw(core::ptr::with_exposed_provenance::<ShadowTable>(raw)) }
         });
@@ -299,7 +328,11 @@ pub fn lookup_shadow(nr: u32) -> Option<ShadowCall> {
             return None;
         }
     }
-    Some(ShadowCall { table, entry })
+    Some(ShadowCall {
+        table,
+        entry,
+        _session: cur,
+    })
 }
 
 /// Invoke a Win32k C-ABI service function pointer with `4 + stack_args` arguments,

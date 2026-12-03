@@ -168,7 +168,7 @@ unsafe fn read_path(
             match as_fast_io(|| read(start as u64, length)) {
                 Ok(true) => {
                     report(iosb, STATUS_SUCCESS, length as usize);
-                    (*file).Flags |= FO_FILE_FAST_IO_READ;
+                    crate::io::file::set_file_flags(file, FO_FILE_FAST_IO_READ);
                     (*file).CurrentByteOffset = start + i64::from(length);
                     true
                 }
@@ -366,14 +366,14 @@ unsafe fn write_path(
             if end > valid {
                 set(&raw mut (*h).ValidDataLength, end);
             }
-            (*file).Flags |= FO_FILE_MODIFIED;
+            crate::io::file::set_file_flags(file, FO_FILE_MODIFIED);
             if grows {
                 if let Some(scm) = cc::scm_of(file).as_ref() {
                     let _m = cc::MASTER.lock();
                     scm.file_size
                         .store(end, core::sync::atomic::Ordering::Release);
                 }
-                (*file).Flags |= FO_FILE_SIZE_CHANGED;
+                crate::io::file::set_file_flags(file, FO_FILE_SIZE_CHANGED);
             }
             (*file).CurrentByteOffset = end;
             report(iosb, STATUS_SUCCESS, length as usize);

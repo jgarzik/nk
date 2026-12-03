@@ -162,6 +162,66 @@ class LockHierarchyFitnessTests(unittest.TestCase):
                 f"doc/LOCKING.md missing PassiveRank::{name}({val})",
             )
 
+        # Ensure every `Name(N)` token in the Band 0–4 mermaid diagram matches a
+        # real Rank or PassiveRank variant with the exact same numeric value.
+        mermaid = re.search(r"```mermaid(.*?)```", doc_text, re.S)
+        self.assertIsNotNone(mermaid, "doc/LOCKING.md missing mermaid diagram")
+        known_ranks = dict(ranks)
+        known_passive = dict(passive)
+        stale: list[str] = []
+        for m in re.finditer(r"\b([A-Z][A-Za-z0-9_]*)\((\d+)\)", mermaid.group(1)):
+            name, num = m.group(1), int(m.group(2))
+            if known_ranks.get(name) != num and known_passive.get(name) != num:
+                stale.append(f"{name}({num})")
+        self.assertEqual(
+            stale,
+            [],
+            f"Stale or mismatched rank entries in doc/LOCKING.md diagram: {stale}",
+        )
+
+    def test_no_unranked_raw_passive_locks_in_kernel(self) -> None:
+        """All kernel-internal passive locks must use PushLock, RankedMutex, or RankedGuardedMutex.
+
+        Raw `KMUTANT`, `FAST_MUTEX`, `KGUARDED_MUTEX`, and `EX_PUSH_LOCK` storage
+        inside non-selftest `kernel/` is restricted to the ranked wrapper
+        definitions themselves (`kernel/ex/pushlock.rs`), driver-ABI opaque sync
+        blocks (`kernel/fsrtl/notify.rs`), and unit-test slots (`kernel/ke/mutex.rs`).
+        """
+        allowlisted_files = {
+            "kernel/ex/pushlock.rs",
+            "kernel/fsrtl/notify.rs",
+            "kernel/ke/mutex.rs",
+        }
+        raw_pat = re.compile(r"\b(KMUTANT|FAST_MUTEX|KGUARDED_MUTEX|EX_PUSH_LOCK)\b")
+        non_storage_tokens = (
+            "use ",
+            "*mut ",
+            "*const ",
+            "cast::<",
+            "size_of::<",
+            "offset_of!(",
+            "fn ",
+        )
+        offenders: list[str] = []
+        for path in sorted((ROOT / "kernel").rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            if rel.startswith("kernel/selftest/") or rel in allowlisted_files:
+                continue
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                code = line.split("//", 1)[0]
+                if not raw_pat.search(code):
+                    continue
+                if any(tok in code for tok in non_storage_tokens):
+                    continue
+                offenders.append(f"{rel}:{lineno}: {code.strip()}")
+        self.assertEqual(
+            offenders,
+            [],
+            "Unranked raw passive lock storage found outside allowlist "
+            "(use PushLock, RankedMutex, or RankedGuardedMutex):\n"
+            + "\n".join(offenders),
+        )
+
     def test_passive_rank_checks_are_unconditional(self) -> None:
         """Passive lock rank checks must run unconditionally in OS builds too (§9.6 / KE-1)."""
         pushlock = (ROOT / "kernel/ex/pushlock.rs").read_text(encoding="utf-8")
