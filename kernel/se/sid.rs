@@ -221,12 +221,12 @@ pub unsafe extern "C" fn RtlCheckTokenCapability(
     } else {
         token_handle
     };
-    let (tok_ref, _) = match super::zwtoken::referenced(eff, &crate::ob::object::TOKEN_TYPE, 0) {
+    let (tok_ref, _) = match super::zwtoken::referenced_token(eff, 0) {
         Ok(pair) => pair,
         Err(st) => return st,
     };
     // SAFETY: `tok_ref` keeps the `Token` object alive; snapshot reflects live group adjustments.
-    let snap = unsafe { super::token::snapshot(tok_ref.body()) };
+    let snap = unsafe { super::token::snapshot(tok_ref.as_ptr()) };
     let has = snap.has_sid(&sid_bytes[..sid_len], false)
         && (!snap.is_restricted()
             || snap.write_restricted
@@ -243,8 +243,8 @@ pub unsafe extern "C" fn RtlCheckTokenCapability(
 /// # Safety
 /// `linked_token` is writable.
 pub unsafe extern "C" fn SeGetLinkedToken(
-    _token: *mut c_void,
-    linked_token: *mut *mut c_void,
+    _token: *mut super::token::DriverToken,
+    linked_token: *mut *mut super::token::TokenBody,
 ) -> NTSTATUS {
     if !linked_token.is_null() {
         // SAFETY: per caller contract.

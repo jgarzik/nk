@@ -819,7 +819,7 @@ fn create_request(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     }
     let token = crate::ps::process::reference_primary_token();
     // SAFETY: the reference just taken.
-    unsafe { object::dereference(token) };
+    unsafe { object::dereference(token.cast()) };
     if seen.token != token.cast() || seen.state_flags != nk_ntabi::se::TOKEN_HAS_TRAVERSE_PRIVILEGE
     {
         return Err("the access state's subject is not the System process");

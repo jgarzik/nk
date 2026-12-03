@@ -645,7 +645,7 @@ pub unsafe extern "C" fn NtAlpcQueryInformationMessage(
                 return STATUS_NO_TOKEN;
             };
             // SAFETY: `tok_ref` holds a live reference to the sender's `TOKEN_TYPE`.
-            let sid = unsafe { crate::se::token::of(tok_ref.body()).user.sid.clone() };
+            let sid = unsafe { crate::se::token::of(tok_ref.body().cast()).user.sid.clone() };
             if !return_length.is_null() {
                 // SAFETY: per the contract.
                 let _ = unsafe { capture::write(return_length, sid.len() as u32, mode) };
@@ -740,7 +740,12 @@ pub unsafe extern "C" fn NtAlpcImpersonateClientOfPort(
     // / `SeTokenCanImpersonate` downgrade to `SecurityIdentification` for
     // unprivileged servers (`SEC-1`).
     let level = unsafe {
-        crate::se::impersonate::cap_impersonation_level(cur_thread, tok_ref.body(), requested, mode)
+        crate::se::impersonate::cap_impersonation_level(
+            cur_thread,
+            tok_ref.body().cast(),
+            requested,
+            mode,
+        )
     };
     // SAFETY: current thread and send-time snapshotted `tok_ref` are live;
     // `PsImpersonateClient` takes its own reference (`SEC-8`). Pass

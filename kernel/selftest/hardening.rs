@@ -3190,7 +3190,7 @@ nk_harden_ss_end:
                             } {
                                 imp_ok = worn.level <= 1;
                                 // SAFETY: release reference from `impersonate::reference`.
-                                unsafe { object::dereference(worn.token) };
+                                unsafe { object::dereference(worn.token.cast()) };
                             }
                             crate::se::impersonate::PsRevertToSelf();
                         }
@@ -3794,8 +3794,8 @@ nk_harden_ss_end:
             // SAFETY: both tokens are live.
             let (child_sid, parent_sid) = unsafe {
                 (
-                    crate::se::token::get_session_id(child_tok),
-                    crate::se::token::get_session_id(parent_tok),
+                    crate::se::token::get_session_id(child_tok.cast()),
+                    crate::se::token::get_session_id(parent_tok.cast()),
                 )
             };
             // SAFETY: drop temporary primary-token references.
@@ -3968,7 +3968,7 @@ nk_harden_ss_end:
             // SAFETY: revert impersonation and release `anon_tok`.
             unsafe {
                 crate::se::impersonate::set(cur_thr, None);
-                object::dereference(anon_tok);
+                object::dereference(anon_tok.cast());
             }
             let _ = as_user_mode(|| crate::ps::NtClose(ev_h));
             if st_esc != STATUS_ACCESS_DENIED {
@@ -4100,7 +4100,7 @@ nk_harden_ss_end:
             //    and `PsImpersonateClient` does not leak token pointer references.
             let anon = crate::se::token::anonymous();
             // SAFETY: `anon` is the live eternal anonymous token.
-            let refs_before = unsafe { object::pointer_count(anon).load(Ordering::Acquire) };
+            let refs_before = unsafe { object::pointer_count(anon.cast()).load(Ordering::Acquire) };
             // SAFETY: current thread and `anon` are live.
             let st_imp = unsafe {
                 crate::se::impersonate::PsImpersonateClient(
@@ -4144,7 +4144,7 @@ nk_harden_ss_end:
             });
             crate::se::impersonate::PsRevertToSelf();
             // SAFETY: `anon` is live.
-            let refs_after = unsafe { object::pointer_count(anon).load(Ordering::Acquire) };
+            let refs_after = unsafe { object::pointer_count(anon.cast()).load(Ordering::Acquire) };
             if st_pm != STATUS_ACCESS_DENIED {
                 return Err("\\Device\\PhysicalMemory was not denied to non-SYSTEM caller");
             }
@@ -4408,7 +4408,7 @@ nk_harden_ss_end:
                 // SAFETY: revert impersonation and release `unpriv_tok`.
                 unsafe {
                     crate::se::impersonate::set(cur_thr, None);
-                    object::dereference(unpriv_tok);
+                    object::dereference(unpriv_tok.cast());
                 }
                 if st_rt_thr != STATUS_PRIVILEGE_NOT_HELD {
                     return Err("SEC-4: unprivileged realtime ThreadPriority was not denied");

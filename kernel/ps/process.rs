@@ -248,7 +248,10 @@ pub fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
             .write(core::sync::atomic::AtomicU8::new(2));
         // An `EX_FAST_REF`. Its count bits stay zero: NK hands out no
         // references in advance, every one is taken from the object.
-        process.add(layout::TOKEN).cast::<*mut u8>().write(token);
+        process
+            .add(layout::TOKEN)
+            .cast::<*mut crate::se::token::TokenBody>()
+            .write(token);
         process
             .add(layout::OBJECT_TABLE)
             .cast::<*mut crate::ob::handle::HandleTable>()
@@ -290,7 +293,7 @@ pub fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
     // default security descriptors to both (`ARCH-4`).
     unsafe {
         let _ = crate::se::assign_default_sd(process, false);
-        let _ = crate::se::assign_default_sd(token, false);
+        let _ = crate::se::assign_default_sd(token.cast(), false);
     }
     super::cid::insert_process(layout::SYSTEM_PROCESS_ID, process.cast());
     super::silo::init();
@@ -377,13 +380,13 @@ pub unsafe fn create_minimal_unpublished(
     // Clone parent's primary token into an independent `TokenBody` so session
     // and privilege adjustments on the child never mutate the parent's token.
     // SAFETY: `parent` is live per the contract.
-    let parent_token = unsafe { PsReferencePrimaryToken(parent).cast::<u8>() };
+    let parent_token = unsafe { PsReferencePrimaryToken(parent) };
     // SAFETY: `parent_token` is a live referenced `TOKEN_TYPE` object.
     let cloned_token = unsafe {
         crate::se::token::duplicate(parent_token, nk_se::token::TokenType::Primary, 0, false)
     };
     // SAFETY: release temporary reference on `parent_token`.
-    unsafe { object::dereference(parent_token) };
+    unsafe { object::dereference(parent_token.cast()) };
     let Some(token) = cloned_token else {
         // SAFETY: newly created process; tear down space and table before dereferencing.
         unsafe {
@@ -418,7 +421,10 @@ pub unsafe fn create_minimal_unpublished(
         );
         (&raw mut (*process.cast::<Process>()).priority_class)
             .write(core::sync::atomic::AtomicU8::new(2));
-        process.add(layout::TOKEN).cast::<*mut u8>().write(token);
+        process
+            .add(layout::TOKEN)
+            .cast::<*mut crate::se::token::TokenBody>()
+            .write(token);
         process
             .add(layout::OBJECT_TABLE)
             .cast::<*mut crate::ob::handle::HandleTable>()
@@ -516,9 +522,9 @@ pub fn system() -> *mut Process {
 #[cfg(feature = "selftest")]
 /// The System process's primary token, with a reference for the caller
 /// to drop (`object::dereference`).
-pub fn reference_primary_token() -> *mut u8 {
+pub fn reference_primary_token() -> *mut crate::se::token::TokenBody {
     // SAFETY: the System process, which lives for ever.
-    unsafe { PsReferencePrimaryToken(system()).cast() }
+    unsafe { PsReferencePrimaryToken(system()) }
 }
 
 /// Zero-sized capability witnessing that the calling thread is attached to a
@@ -1890,7 +1896,9 @@ pub unsafe extern "C" fn IoThreadToProcess(thread: *mut thread::Thread) -> *mut 
 ///
 /// # Safety
 /// `process` is a process object.
-pub unsafe extern "C" fn PsReferencePrimaryToken(process: *mut Process) -> *mut c_void {
+pub unsafe extern "C" fn PsReferencePrimaryToken(
+    process: *mut Process,
+) -> *mut crate::se::token::TokenBody {
     // SAFETY: per the contract: a process holds its token for as long
     // as it lives, at a pointer-aligned offset; the field is written
     // once, when the process is made.
@@ -1913,7 +1921,7 @@ pub unsafe extern "C" fn PsReferencePrimaryToken(process: *mut Process) -> *mut 
 /// # Safety
 /// `token` came from [`PsReferencePrimaryToken`] and the caller owns
 /// that reference.
-pub unsafe extern "C" fn PsDereferencePrimaryToken(token: *mut c_void) {
+pub unsafe extern "C" fn PsDereferencePrimaryToken(token: *mut crate::se::token::TokenBody) {
     // SAFETY: per the contract.
     unsafe { object::dereference(token.cast()) };
 }

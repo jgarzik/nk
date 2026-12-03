@@ -67,7 +67,7 @@ fn dirty<T>() -> T {
 
 /// The System process's token with a reference, and how many it has.
 fn primary() -> (*mut u8, i64) {
-    let token = process::reference_primary_token();
+    let token = process::reference_primary_token().cast::<u8>();
     // SAFETY: the reference just taken.
     (token, unsafe { references(token) })
 }
@@ -734,7 +734,9 @@ fn privileged_token() -> Result<*mut u8, &'static str> {
             privilege.attributes |= SE_PRIVILEGE_ENABLED;
         }
     }
-    create(token).ok_or("no memory for a token")
+    create(token)
+        .map(|p| p.cast())
+        .ok_or("no memory for a token")
 }
 
 /// The privileges of a set: each number, with its attributes.
@@ -1665,7 +1667,7 @@ fn wearing() -> (*mut c_void, u8, u8, u32) {
             &raw mut level,
         );
         PsDereferenceImpersonationToken(token);
-        (token, copy_on_open, effective_only, level)
+        (token.cast(), copy_on_open, effective_only, level)
     }
 }
 
@@ -1760,7 +1762,7 @@ fn impersonating() -> Result<(), &'static str> {
         };
         let system = process::reference_primary_token();
         // SAFETY: the reference just taken.
-        unsafe { object::dereference(system) };
+        unsafe { object::dereference(system.cast()) };
         if captured.ClientToken != token
             || captured.ImpersonationLevel != 2
             || captured.PrimaryToken != system.cast()
@@ -1875,10 +1877,10 @@ fn client_of(level: u32, dynamic: bool) -> (i32, SECURITY_CLIENT_CONTEXT) {
 fn delete_client(context: &SECURITY_CLIENT_CONTEXT) {
     // SAFETY: a context that holds a reference to its token.
     unsafe {
-        if SeTokenType(context.ClientToken) == 1 {
-            process::PsDereferencePrimaryToken(context.ClientToken);
+        if SeTokenType(context.ClientToken.cast()) == 1 {
+            process::PsDereferencePrimaryToken(context.ClientToken.cast());
         } else {
-            PsDereferenceImpersonationToken(context.ClientToken);
+            PsDereferenceImpersonationToken(context.ClientToken.cast());
         }
     }
 }
@@ -1925,7 +1927,7 @@ fn client_security_on_thread() -> Result<(), &'static str> {
             return Err("no client context with a copy");
         }
         // SAFETY: the context's token, which it holds.
-        let kind = unsafe { SeTokenType(client.ClientToken) };
+        let kind = unsafe { SeTokenType(client.ClientToken.cast()) };
         let right = client.DirectlyAccessClientToken == 0
             && kind == 2
             && client.ClientToken != primary.cast()
@@ -2020,11 +2022,11 @@ fn anonymous_on_thread() -> Result<(), &'static str> {
     // SAFETY: the anonymous token lives for ever; each block is read
     // within its length and freed once.
     let itself = unsafe {
-        let user = block_of(nobody, 1, 2);
-        let groups = block_of(nobody, 2, 3);
+        let user = block_of(nobody.cast(), 1, 2);
+        let groups = block_of(nobody.cast(), 2, 3);
         let right = SeTokenType(nobody.cast()) == 1
-            && query(nobody, 9).0 == INVALID_INFO_CLASS
-            && query(nobody, 25).1 as u32 == 0
+            && query(nobody.cast(), 9).0 == INVALID_INFO_CLASS
+            && query(nobody.cast(), 25).1 as u32 == 0
             && user
                 .as_ref()
                 .is_some_and(|(_, user)| sid_at(user[0]) == ANONYMOUS.bytes())
@@ -2222,7 +2224,9 @@ fn make_non_system_token() -> Result<*mut u8, &'static str> {
         dynamic_charged: DYNAMIC_CHARGE,
         dynamic_available: 0,
     };
-    crate::se::token::create(tok).ok_or("failed to create non-System user token")
+    crate::se::token::create(tok)
+        .map(|p| p.cast())
+        .ok_or("failed to create non-System user token")
 }
 
 /// # Safety
@@ -2283,7 +2287,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             crate::se::impersonate::set(
                 cur_thread,
                 Some(crate::se::impersonate::Impersonation {
-                    token: user_tok,
+                    token: user_tok.cast(),
                     level: SECURITY_IMPERSONATION,
                     effective_only: false,
                     copy_on_open: false,
@@ -2927,7 +2931,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             // SAFETY: `sys_tok` is referenced above.
             let st_tok = unsafe {
                 crate::ob::handle::ObOpenObjectByPointer(
-                    sys_tok,
+                    sys_tok.cast(),
                     OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
                     core::ptr::null_mut(),
                     TOKEN_ALL_ACCESS,

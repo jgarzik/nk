@@ -353,8 +353,8 @@ pub unsafe extern "C" fn SeAccessCheckFromState(
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn SeAccessCheckFromStateEx(
     sd: *mut c_void,
-    primary_token: *mut c_void,
-    client_token: *mut c_void,
+    primary_token: *mut token::DriverToken,
+    client_token: *mut token::DriverToken,
     desired: u32,
     previously_granted: u32,
     privileges: *mut *mut PRIVILEGE_SET,
@@ -366,7 +366,7 @@ pub unsafe extern "C" fn SeAccessCheckFromStateEx(
     // SAFETY: per the contract.
     unsafe {
         let (tok, restricted, imp) = if !client_token.is_null() {
-            match token::resolve(client_token.cast()) {
+            match token::resolve(client_token) {
                 Some((t, r)) => {
                     let level = t.impersonation_level;
                     (Some(t), r, Some(level))
@@ -374,7 +374,7 @@ pub unsafe extern "C" fn SeAccessCheckFromStateEx(
                 None => (None, None, None),
             }
         } else if !primary_token.is_null() {
-            match token::resolve(primary_token.cast()) {
+            match token::resolve(primary_token) {
                 Some((t, r)) => (Some(t), r, None),
                 None => (None, None, None),
             }
@@ -773,17 +773,15 @@ pub unsafe extern "C" fn NtAccessCheck(
     const TOKEN_QUERY: u32 = 0x0008;
     let mode = crate::svc::capture::mode();
     let is_pseudo_token = matches!(client_token as isize, -6..=-4);
-    let (tok_ref, granted_tok) =
-        match super::zwtoken::referenced(client_token, &crate::ob::object::TOKEN_TYPE, TOKEN_QUERY)
-        {
-            Ok(found) => found,
-            Err(st) => return st,
-        };
+    let (tok_ref, granted_tok) = match super::zwtoken::referenced_token(client_token, TOKEN_QUERY) {
+        Ok(found) => found,
+        Err(st) => return st,
+    };
     if crate::svc::capture::is_user(mode) && (granted_tok & TOKEN_QUERY) == 0 {
         return STATUS_ACCESS_DENIED;
     }
     // SAFETY: `tok_ref` holds a live `TOKEN_TYPE` object.
-    let tok = unsafe { token::snapshot(tok_ref.body()) };
+    let tok = unsafe { token::snapshot(tok_ref.as_ptr()) };
     if tok.token_type != nk_se::token::TokenType::Impersonation && !is_pseudo_token {
         return STATUS_NO_IMPERSONATION_TOKEN;
     }
@@ -870,7 +868,7 @@ pub unsafe extern "C" fn NtAccessCheckAndAuditAlarm(
     let tok = unsafe {
         let mut t = token::snapshot(imp.token);
         t.impersonation_level = imp.level;
-        crate::ob::object::dereference(imp.token);
+        crate::ob::object::dereference(imp.token.cast());
         t
     };
     // SAFETY: per the contract.
@@ -1108,7 +1106,7 @@ pub extern "C" fn SeShouldCheckForAccessRightsFromParent(
 /// `token` is null or a live `TOKEN_TYPE` object.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn SeSrpAccessCheck(
-    token: *mut c_void,
+    token: *mut token::DriverToken,
     _flags: u32,
     _enterprise_id: *const c_void,
     _context: *mut c_void,

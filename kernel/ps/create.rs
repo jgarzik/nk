@@ -644,10 +644,9 @@ pub unsafe extern "C" fn NtCreateUserProcess(
 
     // Resolve optional explicit primary token (requires `TOKEN_ASSIGN_PRIMARY`,
     // `TokenType::Primary`, and `SeAssignPrimaryTokenPrivilege` in `UserMode`).
-    let token_ref: Option<ObRef> = if let Some(th) = token_handle {
-        let (r, _) = match handle::reference_for(
-            th,
-            Some(&raw const object::TOKEN_TYPE),
+    let token_ref: Option<ObRef<crate::se::token::TokenBody>> = if let Some(th) = token_handle {
+        let (r, _) = match handle::reference_typed::<crate::se::token::TokenBody>(
+            nk_ntabi::ob::Handle::from_u64(th),
             TOKEN_ASSIGN_PRIMARY,
             hmode,
         ) {
@@ -655,7 +654,8 @@ pub unsafe extern "C" fn NtCreateUserProcess(
             Err(st) => return st,
         };
         // SAFETY: `r` is a live `TOKEN_TYPE` object.
-        if unsafe { crate::se::token::of(r.body()).token_type } != nk_se::token::TokenType::Primary
+        if unsafe { crate::se::token::of(r.as_ptr()).token_type }
+            != nk_se::token::TokenType::Primary
         {
             return STATUS_BAD_TOKEN_TYPE;
         }
@@ -676,11 +676,11 @@ pub unsafe extern "C" fn NtCreateUserProcess(
             let assignable = unsafe {
                 crate::se::token::SeCaptureSubjectContext(subj.as_mut_ptr());
                 let eff = crate::se::token::effective_body(subj.as_ptr());
-                let ok = crate::se::token::is_child_or_sibling(eff, r.body());
+                let ok = crate::se::token::is_child_or_sibling(eff, r.as_ptr());
                 if !ok && crate::kd::trace_miss() {
                     let c_auth = crate::se::token::of(eff).authentication_id;
-                    let t_auth = crate::se::token::of(r.body()).authentication_id;
-                    let t_orig = crate::se::token::get_origin(r.body());
+                    let t_auth = crate::se::token::of(r.as_ptr()).authentication_id;
+                    let t_orig = crate::se::token::get_origin(r.as_ptr());
                     kprintln!(
                         "ps-token-deny: caller_auth={c_auth:#x} target_auth={t_auth:#x} target_origin={t_orig:#x}"
                     );
@@ -731,7 +731,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         session::alloc_session_id()
     } else if let Some(ref tr) = token_ref {
         // SAFETY: `tr` is a live `TOKEN_TYPE` object.
-        unsafe { crate::se::token::get_session_id(tr.body()) }
+        unsafe { crate::se::token::get_session_id(tr.as_ptr()) }
     } else {
         // SAFETY: `parent_ptr` is a live `EPROCESS`.
         unsafe { process::PsGetProcessSessionId(parent_ptr) }
@@ -748,12 +748,12 @@ pub unsafe extern "C" fn NtCreateUserProcess(
     let explicit_token = if let Some(tr) = token_ref {
         // SAFETY: `tr` is a live `TOKEN_TYPE` object.
         let Some(dup_ptr) = (unsafe {
-            crate::se::token::duplicate(tr.body(), nk_se::token::TokenType::Primary, 0, false)
+            crate::se::token::duplicate(tr.as_ptr(), nk_se::token::TokenType::Primary, 0, false)
         }) else {
             return STATUS_INSUFFICIENT_RESOURCES;
         };
         // SAFETY: `duplicate` returned one owned reference.
-        Some(unsafe { ObRef::adopt(dup_ptr) })
+        Some(unsafe { ObRef::adopt(dup_ptr.cast()) })
     } else {
         None
     };

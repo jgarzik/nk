@@ -942,9 +942,8 @@ pub unsafe extern "C" fn RtlCheckTokenMembership(
     // SAFETY: `sid` has `sid_len` readable bytes.
     let sid_slice = unsafe { core::slice::from_raw_parts(sid.cast::<u8>(), sid_len) };
     let member = if !token_handle.is_null() {
-        let (tok_ref, _) = match crate::ob::handle::reference_for(
-            token_handle as u64,
-            Some(&raw const crate::ob::object::TOKEN_TYPE),
+        let (tok_ref, _) = match crate::ob::handle::reference_typed::<token::TokenBody>(
+            nk_ntabi::ob::Handle::from_raw(token_handle),
             0,
             nk_ob::handles::Mode::Kernel,
         ) {
@@ -952,7 +951,7 @@ pub unsafe extern "C" fn RtlCheckTokenMembership(
             Err(st) => return st,
         };
         // SAFETY: `tok_ref` holds a reference to a `TOKEN_TYPE` object.
-        let snap = unsafe { token::snapshot(tok_ref.body()) };
+        let snap = unsafe { token::snapshot(tok_ref.as_ptr()) };
         snap.has_sid(sid_slice, false)
             && (!snap.is_restricted()
                 || snap.write_restricted
@@ -2335,7 +2334,10 @@ pub unsafe extern "C" fn SeCaptureSecurityDescriptor(
 /// `SeSecurityAttributePresent`: return whether a token carries a named
 /// security attribute (`WIN://...` claim). NK tokens carry no custom security
 /// attributes, so this always returns `FALSE` (`0`).
-pub extern "C" fn SeSecurityAttributePresent(_token: *mut c_void, _name: *const c_void) -> u8 {
+pub extern "C" fn SeSecurityAttributePresent(
+    _token: *mut token::DriverToken,
+    _name: *const c_void,
+) -> u8 {
     0
 }
 
@@ -2346,7 +2348,7 @@ pub extern "C" fn SeSecurityAttributePresent(_token: *mut c_void, _name: *const 
 /// # Safety
 /// `return_length` is null or writable.
 pub unsafe extern "C" fn SeQuerySecurityAttributesToken(
-    _token: *mut c_void,
+    _token: *mut token::DriverToken,
     _attributes: *const c_void,
     _number_of_attributes: u32,
     _buffer: *mut c_void,
@@ -2476,12 +2478,12 @@ pub extern "C" fn SePrivilegeObjectAuditAlarm(
 ///
 /// # Safety
 /// `token` is null or points to a live `TOKEN_TYPE` body or access-info pseudo-token.
-pub unsafe extern "C" fn SeTokenIsRestricted(token: *mut c_void) -> u8 {
+pub unsafe extern "C" fn SeTokenIsRestricted(token: *mut token::DriverToken) -> u8 {
     if token.is_null() {
         return 0;
     }
     // SAFETY: per the contract; `resolve` dispatches by magic tag.
-    let Some((tok, _)) = (unsafe { token::resolve(token.cast()) }) else {
+    let Some((tok, _)) = (unsafe { token::resolve(token) }) else {
         return 0;
     };
     u8::from(tok.is_restricted())
@@ -2495,14 +2497,14 @@ pub unsafe extern "C" fn SeTokenIsRestricted(token: *mut c_void) -> u8 {
 /// `token` is null or a live `TOKEN_TYPE` object / access-info pseudo-token;
 /// `authentication_id` is writable.
 pub unsafe extern "C" fn SeQueryAuthenticationIdToken(
-    token: *mut c_void,
+    token: *mut token::DriverToken,
     authentication_id: *mut nk_ntabi::se::LUID,
 ) -> NTSTATUS {
     if token.is_null() || authentication_id.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract; `resolve` checks magic before reading fields.
-    let Some((tok, _)) = (unsafe { token::resolve(token.cast()) }) else {
+    let Some((tok, _)) = (unsafe { token::resolve(token) }) else {
         return STATUS_INVALID_PARAMETER;
     };
     let luid = tok.authentication_id;

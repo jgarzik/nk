@@ -59,7 +59,7 @@ struct TokenDefaults {
 
 /// Body of a kernel `TOKEN_TYPE` object.
 #[repr(C)]
-struct TokenBody {
+pub struct TokenBody {
     magic: u64,
     /// Mutable session ID updated by `NtSetInformationToken(TokenSessionId)`
     /// and `ps::session::set_process_session`.
@@ -99,6 +99,25 @@ struct AccessInfoToken {
     info: TOKEN_ACCESS_INFORMATION,
 }
 
+/// Opaque driver-facing `PACCESS_TOKEN` pointer target at the C export boundary.
+///
+/// Drivers may pass either a real kernel `TOKEN_TYPE` object ([`TokenBody`],
+/// magic [`MAGIC_REAL`]) or a caller-owned buffer filled by
+/// [`SeTokenFromAccessInformation`] (`AccessInfoToken`, magic
+/// [`MAGIC_ACCESS_INFO`], carrying NO `OBJECT_HEADER`). Keeping `DriverToken`
+/// opaque (no public fields, no `Deref`) forces every driver-facing `Se*`
+/// export to classify the pointer through [`resolve`] rather than assuming an
+/// `OBJECT_HEADER` precedes it.
+#[repr(C)]
+pub struct DriverToken {
+    _magic: u64,
+}
+
+// SAFETY: `TOKEN_TYPE` bodies are `TokenBody`.
+unsafe impl object::TypedBody for TokenBody {
+    const TYPE: &'static object::ObjectType = &object::TOKEN_TYPE;
+}
+
 /// The next locally unique identifier. Windows keeps the values below
 /// 1000 for well-known ones (`SYSTEM_LUID` is 999).
 static NEXT_LUID: AtomicU64 = AtomicU64::new(1000);
@@ -111,7 +130,7 @@ pub fn allocate_luid() -> u64 {
 
 /// A token object holding `token`, with one reference: the caller's.
 /// The token is given its own id and modification id.
-pub fn create(mut token: Token) -> Option<*mut u8> {
+pub fn create(mut token: Token) -> Option<*mut TokenBody> {
     token.token_id = allocate_luid();
     token.modified_id = allocate_luid();
     let initial_session = token.session_id;
@@ -168,7 +187,7 @@ pub fn create(mut token: Token) -> Option<*mut u8> {
         });
         let _ = crate::se::assign_default_sd(body, false);
     }
-    Some(body)
+    Some(body.cast())
 }
 
 /// The object manager's call when the last reference to a token has
@@ -196,13 +215,13 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
 /// `existing_token` is a live referenced `TOKEN_TYPE` object; optional list
 /// pointers satisfy `mode`.
 pub(super) unsafe fn filter_token_core(
-    existing_token: *mut u8,
+    existing_token: *mut TokenBody,
     flags: u32,
     sids_to_disable: *const c_void,
     privileges_to_delete: *const c_void,
     restricted_sids: *const c_void,
     mode: i8,
-) -> Result<*mut u8, NTSTATUS> {
+) -> Result<*mut TokenBody, NTSTATUS> {
     const DISABLE_MAX_PRIVILEGE: u32 = 0x1;
     const SANDBOX_INERT: u32 = 0x2;
     const LUA_TOKEN: u32 = 0x4;
@@ -328,12 +347,12 @@ pub(super) unsafe fn filter_token_core(
 /// `existing_token` is a live referenced token object; `new_token` is writable.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn SeFilterToken(
-    existing_token: *mut c_void,
+    existing_token: *mut TokenBody,
     flags: u32,
     sids_to_disable: *const c_void,
     privileges_to_delete: *const c_void,
     restricted_sids: *const c_void,
-    new_token: *mut *mut c_void,
+    new_token: *mut *mut TokenBody,
 ) -> NTSTATUS {
     if existing_token.is_null() || new_token.is_null() {
         return STATUS_INVALID_PARAMETER;
@@ -341,7 +360,7 @@ pub unsafe extern "C" fn SeFilterToken(
     // SAFETY: per the contract; `SeFilterToken` is a kernel-mode DDI.
     let body = match unsafe {
         filter_token_core(
-            existing_token.cast(),
+            existing_token,
             flags,
             sids_to_disable,
             privileges_to_delete,
@@ -353,7 +372,7 @@ pub unsafe extern "C" fn SeFilterToken(
         Err(st) => return st,
     };
     // SAFETY: per the contract; `filter_token_core` returns one caller reference.
-    unsafe { new_token.write(body.cast()) };
+    unsafe { new_token.write(body) };
     STATUS_SUCCESS
 }
 
@@ -363,34 +382,28 @@ pub unsafe extern "C" fn SeFilterToken(
 /// `body` is a token object the caller holds a reference to for as long
 /// as it uses the result. No driver can write a token: its layout is
 /// NK's own, and nothing changes one after `create`.
-pub unsafe fn of<'a>(body: *mut u8) -> &'a Token {
+pub unsafe fn of<'a>(body: *mut TokenBody) -> &'a Token {
     // SAFETY: per the contract.
-    unsafe { &(*body.cast::<TokenBody>()).token }
+    unsafe { &(*body).token }
 }
 
 /// Atomically read a real token object's session ID.
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn get_session_id(body: *mut u8) -> u32 {
+pub unsafe fn get_session_id(body: *mut TokenBody) -> u32 {
     // SAFETY: per the contract.
-    unsafe {
-        (*body.cast::<TokenBody>())
-            .session_id
-            .load(Ordering::Acquire)
-    }
+    unsafe { (*body).session_id.load(Ordering::Acquire) }
 }
 
 /// Atomically update a real token object's session ID (`TokenSessionId`).
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn set_session_id(body: *mut u8, session_id: u32) {
+pub unsafe fn set_session_id(body: *mut TokenBody, session_id: u32) {
     // SAFETY: per the contract.
     unsafe {
-        (*body.cast::<TokenBody>())
-            .session_id
-            .store(session_id, Ordering::Release);
+        (*body).session_id.store(session_id, Ordering::Release);
     }
 }
 
@@ -398,12 +411,10 @@ pub unsafe fn set_session_id(body: *mut u8, session_id: u32) {
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn set_mandatory_policy(body: *mut u8, policy: u32) {
+pub unsafe fn set_mandatory_policy(body: *mut TokenBody, policy: u32) {
     // SAFETY: per the contract.
     unsafe {
-        (*body.cast::<TokenBody>())
-            .mandatory_policy
-            .store(policy, Ordering::Release);
+        (*body).mandatory_policy.store(policy, Ordering::Release);
     }
 }
 
@@ -411,12 +422,10 @@ pub unsafe fn set_mandatory_policy(body: *mut u8, policy: u32) {
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn set_ui_access(body: *mut u8, ui_access: u32) {
+pub unsafe fn set_ui_access(body: *mut TokenBody, ui_access: u32) {
     // SAFETY: per the contract.
     unsafe {
-        (*body.cast::<TokenBody>())
-            .ui_access
-            .store(ui_access, Ordering::Release);
+        (*body).ui_access.store(ui_access, Ordering::Release);
     }
 }
 
@@ -424,10 +433,10 @@ pub unsafe fn set_ui_access(body: *mut u8, ui_access: u32) {
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn set_virtualization_enabled(body: *mut u8, enabled: u32) {
+pub unsafe fn set_virtualization_enabled(body: *mut TokenBody, enabled: u32) {
     // SAFETY: per the contract.
     unsafe {
-        (*body.cast::<TokenBody>())
+        (*body)
             .virtualization_enabled
             .store(enabled, Ordering::Release);
     }
@@ -437,12 +446,10 @@ pub unsafe fn set_virtualization_enabled(body: *mut u8, enabled: u32) {
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn set_origin(body: *mut u8, origin: u64) {
+pub unsafe fn set_origin(body: *mut TokenBody, origin: u64) {
     // SAFETY: per the contract.
     unsafe {
-        (*body.cast::<TokenBody>())
-            .origin
-            .store(origin, Ordering::Release);
+        (*body).origin.store(origin, Ordering::Release);
     }
 }
 
@@ -450,9 +457,9 @@ pub unsafe fn set_origin(body: *mut u8, origin: u64) {
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn get_origin(body: *mut u8) -> u64 {
+pub unsafe fn get_origin(body: *mut TokenBody) -> u64 {
     // SAFETY: per the contract.
-    unsafe { (*body.cast::<TokenBody>()).origin.load(Ordering::Acquire) }
+    unsafe { (*body).origin.load(Ordering::Acquire) }
 }
 
 /// Record the parent `TokenId` and inherited `TokenOrigin` for a derived token
@@ -460,10 +467,10 @@ pub unsafe fn get_origin(body: *mut u8) -> u64 {
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn set_parent(body: *mut u8, parent_token_id: u64, origin: u64) {
+pub unsafe fn set_parent(body: *mut TokenBody, parent_token_id: u64, origin: u64) {
     // SAFETY: per the contract.
     unsafe {
-        let tb = &*body.cast::<TokenBody>();
+        let tb = &*body;
         tb.parent_token_id.store(parent_token_id, Ordering::Release);
         if origin != 0 {
             tb.origin.store(origin, Ordering::Release);
@@ -478,11 +485,11 @@ pub unsafe fn set_parent(body: *mut u8, parent_token_id: u64, origin: u64) {
 ///
 /// # Safety
 /// `caller` and `target` are live `TOKEN_TYPE` objects.
-pub unsafe fn is_child_or_sibling(caller: *mut u8, target: *mut u8) -> bool {
+pub unsafe fn is_child_or_sibling(caller: *mut TokenBody, target: *mut TokenBody) -> bool {
     // SAFETY: per the contract.
     unsafe {
-        let c = &*caller.cast::<TokenBody>();
-        let t = &*target.cast::<TokenBody>();
+        let c = &*caller;
+        let t = &*target;
         let caller_auth = c.token.authentication_id;
         if t.token.authentication_id == caller_auth {
             return true;
@@ -500,9 +507,9 @@ pub unsafe fn is_child_or_sibling(caller: *mut u8, target: *mut u8) -> bool {
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn authentication_id(body: *mut u8) -> u64 {
+pub unsafe fn authentication_id(body: *mut TokenBody) -> u64 {
     // SAFETY: per the contract.
-    unsafe { (*body.cast::<TokenBody>()).token.authentication_id }
+    unsafe { (*body).token.authentication_id }
 }
 
 /// Atomically check whether `luid` is currently enabled in a real `TOKEN_TYPE`
@@ -510,9 +517,9 @@ pub unsafe fn authentication_id(body: *mut u8) -> u64 {
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn privilege_enabled(body: *mut u8, luid: u64) -> bool {
+pub unsafe fn privilege_enabled(body: *mut TokenBody, luid: u64) -> bool {
     // SAFETY: per the contract.
-    let tb = unsafe { &*body.cast::<TokenBody>() };
+    let tb = unsafe { &*body };
     if luid < 64 {
         (tb.enabled_privileges.load(Ordering::Acquire) & (1u64 << luid)) != 0
     } else {
@@ -524,12 +531,10 @@ pub unsafe fn privilege_enabled(body: *mut u8, luid: u64) -> bool {
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn set_virtualization_allowed(body: *mut u8, val: u32) {
+pub unsafe fn set_virtualization_allowed(body: *mut TokenBody, val: u32) {
     // SAFETY: per the contract.
     unsafe {
-        (*body.cast::<TokenBody>())
-            .virtualization_allowed
-            .store(val, Ordering::Release);
+        (*body).virtualization_allowed.store(val, Ordering::Release);
     }
 }
 
@@ -539,9 +544,9 @@ pub unsafe fn set_virtualization_allowed(body: *mut u8, val: u32) {
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn try_set_integrity_rid(body: *mut u8, new_rid: u32, allow_raise: bool) -> bool {
+pub unsafe fn try_set_integrity_rid(body: *mut TokenBody, new_rid: u32, allow_raise: bool) -> bool {
     // SAFETY: per the contract.
-    let atom = unsafe { &(*body.cast::<TokenBody>()).integrity_rid };
+    let atom = unsafe { &(*body).integrity_rid };
     if allow_raise {
         atom.store(new_rid, Ordering::Release);
         return true;
@@ -564,16 +569,10 @@ pub unsafe fn try_set_integrity_rid(body: *mut u8, new_rid: u32, allow_raise: bo
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn set_owner(body: *mut u8, sid: alloc::vec::Vec<u8>) {
+pub unsafe fn set_owner(body: *mut TokenBody, sid: alloc::vec::Vec<u8>) {
     let next = alloc::sync::Arc::new(sid);
     // SAFETY: per the contract.
-    let old = unsafe {
-        (*body.cast::<TokenBody>())
-            .defaults
-            .lock()
-            .owner
-            .replace(next)
-    };
+    let old = unsafe { (*body).defaults.lock().owner.replace(next) };
     drop(old);
 }
 
@@ -582,16 +581,10 @@ pub unsafe fn set_owner(body: *mut u8, sid: alloc::vec::Vec<u8>) {
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn set_primary_group(body: *mut u8, sid: alloc::vec::Vec<u8>) {
+pub unsafe fn set_primary_group(body: *mut TokenBody, sid: alloc::vec::Vec<u8>) {
     let next = alloc::sync::Arc::new(sid);
     // SAFETY: per the contract.
-    let old = unsafe {
-        (*body.cast::<TokenBody>())
-            .defaults
-            .lock()
-            .primary_group
-            .replace(next)
-    };
+    let old = unsafe { (*body).defaults.lock().primary_group.replace(next) };
     drop(old);
 }
 
@@ -600,16 +593,10 @@ pub unsafe fn set_primary_group(body: *mut u8, sid: alloc::vec::Vec<u8>) {
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn set_default_dacl(body: *mut u8, dacl: Option<alloc::vec::Vec<u8>>) {
+pub unsafe fn set_default_dacl(body: *mut TokenBody, dacl: Option<alloc::vec::Vec<u8>>) {
     let next = dacl.map(alloc::sync::Arc::new);
     // SAFETY: per the contract.
-    let old = unsafe {
-        (*body.cast::<TokenBody>())
-            .defaults
-            .lock()
-            .default_dacl
-            .replace(next)
-    };
+    let old = unsafe { (*body).defaults.lock().default_dacl.replace(next) };
     drop(old);
 }
 
@@ -619,9 +606,9 @@ pub unsafe fn set_default_dacl(body: *mut u8, dacl: Option<alloc::vec::Vec<u8>>)
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
-pub unsafe fn snapshot(body: *mut u8) -> Token {
+pub unsafe fn snapshot(body: *mut TokenBody) -> Token {
     // SAFETY: per the contract.
-    let tb = unsafe { &*body.cast::<TokenBody>() };
+    let tb = unsafe { &*body };
     let mut tok = tb.token.clone();
     tok.session_id = tb.session_id.load(Ordering::Acquire);
     tok.origin = tb.origin.load(Ordering::Acquire);
@@ -736,7 +723,7 @@ pub enum AdjustGroupsOutcome {
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
 pub unsafe fn adjust_groups(
-    body: *mut u8,
+    body: *mut TokenBody,
     reset_to_default: bool,
     reqs: &[(alloc::vec::Vec<u8>, u32)],
     prev_buf_cap: Option<u32>,
@@ -748,7 +735,7 @@ pub unsafe fn adjust_groups(
     const STATUS_CANT_DISABLE_MANDATORY: NTSTATUS = 0xC000_005D_u32 as NTSTATUS;
 
     // SAFETY: per the contract.
-    let tb = unsafe { &*body.cast::<TokenBody>() };
+    let tb = unsafe { &*body };
     let mut prev = alloc::vec::Vec::new();
 
     if reset_to_default {
@@ -871,12 +858,12 @@ pub unsafe fn adjust_groups(
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
 pub unsafe fn adjust_privileges(
-    body: *mut u8,
+    body: *mut TokenBody,
     disable_all: bool,
     reqs: &[(u64, u32)],
 ) -> (alloc::vec::Vec<(u64, u32)>, bool) {
     // SAFETY: per the contract.
-    let tb = unsafe { &*body.cast::<TokenBody>() };
+    let tb = unsafe { &*body };
     let mut prev = alloc::vec::Vec::new();
     let mut all_assigned = true;
 
@@ -1064,7 +1051,7 @@ pub unsafe fn from_access_info(
 /// # Safety
 /// `ptr` is a live `TOKEN_TYPE` body or a buffer initialized by
 /// `SeTokenFromAccessInformation`.
-pub unsafe fn resolve(ptr: *mut u8) -> Option<(Token, Option<Token>)> {
+pub unsafe fn resolve(ptr: *mut DriverToken) -> Option<(Token, Option<Token>)> {
     // SAFETY: both `TokenBody` and `AccessInfoToken` start with `magic: u64`.
     unsafe {
         let magic = ptr.cast::<u64>().read_unaligned();
@@ -1073,7 +1060,7 @@ pub unsafe fn resolve(ptr: *mut u8) -> Option<(Token, Option<Token>)> {
             let (tok, restricted) = from_access_info(info_ptr)?;
             Some((tok, restricted))
         } else {
-            Some((snapshot(ptr), None))
+            Some((snapshot(ptr.cast()), None))
         }
     }
 }
@@ -1088,7 +1075,7 @@ pub unsafe fn resolve(ptr: *mut u8) -> Option<(Token, Option<Token>)> {
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn SeTokenFromAccessInformation(
     access_info: *const TOKEN_ACCESS_INFORMATION,
-    token_buf: *mut c_void,
+    token_buf: *mut DriverToken,
     token_buf_size: u32,
     required_size: *mut u32,
 ) -> NTSTATUS {
@@ -1117,7 +1104,7 @@ pub unsafe extern "C" fn SeTokenFromAccessInformation(
 
 /// The anonymous logon's token (`Token::anonymous`): made once at
 /// boot, as on Windows, and kept for ever.
-static ANONYMOUS: core::sync::atomic::AtomicPtr<u8> =
+static ANONYMOUS: core::sync::atomic::AtomicPtr<TokenBody> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 /// Make the anonymous logon's token. Called once, before any driver.
@@ -1128,7 +1115,7 @@ pub fn init() -> Result<(), &'static str> {
 }
 
 /// The anonymous logon's token: an object that is never freed.
-pub fn anonymous() -> *mut u8 {
+pub fn anonymous() -> *mut TokenBody {
     ANONYMOUS.load(Ordering::Acquire)
 }
 
@@ -1137,7 +1124,7 @@ pub fn anonymous() -> *mut u8 {
 ///
 /// # Safety
 /// `context` is readable for a `SECURITY_SUBJECT_CONTEXT`.
-unsafe fn tokens(context: *const SECURITY_SUBJECT_CONTEXT) -> (*mut u8, *mut u8) {
+unsafe fn tokens(context: *const SECURITY_SUBJECT_CONTEXT) -> (*mut TokenBody, *mut TokenBody) {
     // SAFETY: per the contract.
     unsafe {
         (
@@ -1152,7 +1139,7 @@ unsafe fn tokens(context: *const SECURITY_SUBJECT_CONTEXT) -> (*mut u8, *mut u8)
 ///
 /// # Safety
 /// `context` is a captured subject context, not released.
-pub unsafe fn effective_body(context: *const SECURITY_SUBJECT_CONTEXT) -> *mut u8 {
+pub unsafe fn effective_body(context: *const SECURITY_SUBJECT_CONTEXT) -> *mut TokenBody {
     // SAFETY: per the contract.
     unsafe {
         let (client, primary) = tokens(context);
@@ -1208,7 +1195,8 @@ pub unsafe extern "C" fn SeCaptureSubjectContextEx(
             }
         };
         (&raw mut (*context).ClientToken).write(client.cast());
-        (&raw mut (*context).PrimaryToken).write(process::PsReferencePrimaryToken(target_process));
+        (&raw mut (*context).PrimaryToken)
+            .write(process::PsReferencePrimaryToken(target_process).cast());
     }
 }
 
@@ -1245,9 +1233,9 @@ pub unsafe extern "C" fn SeReleaseSubjectContext(context: *mut SECURITY_SUBJECT_
         let (client, primary) = tokens(context);
         (&raw mut (*context).PrimaryToken).write(core::ptr::null_mut());
         (&raw mut (*context).ClientToken).write(core::ptr::null_mut());
-        object::dereference(primary);
+        object::dereference(primary.cast());
         if !client.is_null() {
-            object::dereference(client);
+            object::dereference(client.cast());
         }
     }
 }
@@ -1386,11 +1374,11 @@ pub unsafe extern "C" fn SeDeleteAccessState(state: *mut ACCESS_STATE) {
 /// # Safety
 /// `source` is a token object the caller holds a reference to.
 pub unsafe fn duplicate(
-    source: *mut u8,
+    source: *mut TokenBody,
     new_type: TokenType,
     level: u32,
     effective_only: bool,
-) -> Option<*mut u8> {
+) -> Option<*mut TokenBody> {
     // SAFETY: per the contract.
     let (snap, parent_id, orig) = unsafe {
         let s = snapshot(source);
@@ -1413,13 +1401,12 @@ const TAG_INFORMATION: u32 = u32::from_le_bytes(*b"Se  ");
 ///
 /// # Safety
 /// `token` is a token object the caller holds a reference to.
-pub unsafe extern "C" fn SeTokenType(token: *mut c_void) -> u32 {
+pub unsafe extern "C" fn SeTokenType(token: *mut DriverToken) -> u32 {
     if token.is_null() {
         return TokenType::Primary as u32;
     }
     // SAFETY: per the contract.
-    unsafe { resolve(token.cast()) }
-        .map_or(TokenType::Primary as u32, |(tok, _)| tok.token_type as u32)
+    unsafe { resolve(token) }.map_or(TokenType::Primary as u32, |(tok, _)| tok.token_type as u32)
 }
 
 /// [`SeQueryInformationToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sequeryinformationtoken):
@@ -1435,13 +1422,13 @@ pub unsafe extern "C" fn SeTokenType(token: *mut c_void) -> u32 {
 /// `token` is a token object the caller holds a reference to;
 /// `information` is writable for a pointer.
 pub unsafe extern "C" fn SeQueryInformationToken(
-    token: *mut c_void,
+    token: *mut DriverToken,
     class: u32,
     information: *mut *mut c_void,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
-        let Some((token, _)) = resolve(token.cast()) else {
+        let Some((token, _)) = resolve(token) else {
             return STATUS_INVALID_PARAMETER;
         };
         // Once for the length, then again with the address the block
@@ -1487,7 +1474,7 @@ pub unsafe extern "C" fn SeQueryInformationToken(
 /// `token` is a live token object; `session_id` is writable.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn SeQuerySessionIdToken(
-    token: *mut c_void,
+    token: *mut DriverToken,
     session_id: *mut u32,
 ) -> NTSTATUS {
     if token.is_null() || session_id.is_null() {
@@ -1500,7 +1487,7 @@ pub unsafe extern "C" fn SeQuerySessionIdToken(
             session_id.write_unaligned(get_session_id(token.cast()));
             return STATUS_SUCCESS;
         }
-        let Some((tok, _)) = resolve(token.cast()) else {
+        let Some((tok, _)) = resolve(token) else {
             return STATUS_INVALID_PARAMETER;
         };
         session_id.write_unaligned(tok.session_id);
@@ -1516,7 +1503,7 @@ pub unsafe extern "C" fn SeQuerySessionIdToken(
 /// `token` is null or a live token object.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn SeSetSessionIdTokenWithLinked(
-    token: *mut c_void,
+    token: *mut DriverToken,
     session_id: u32,
 ) -> NTSTATUS {
     if token.is_null() {
@@ -1539,12 +1526,12 @@ pub unsafe extern "C" fn SeSetSessionIdTokenWithLinked(
 /// # Safety
 /// `token` is a live token object.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn SeTokenIsAdmin(token: *mut c_void) -> u8 {
+pub unsafe extern "C" fn SeTokenIsAdmin(token: *mut DriverToken) -> u8 {
     if token.is_null() {
         return 0;
     }
     // SAFETY: per the contract.
-    let Some((tok, _)) = (unsafe { resolve(token.cast()) }) else {
+    let Some((tok, _)) = (unsafe { resolve(token) }) else {
         return 0;
     };
     let is_admin = tok.groups.iter().any(|g| {
@@ -1561,12 +1548,12 @@ pub unsafe extern "C" fn SeTokenIsAdmin(token: *mut c_void) -> u8 {
 /// # Safety
 /// `token` is a live token object.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn SeTokenImpersonationLevel(token: *mut c_void) -> u32 {
+pub unsafe extern "C" fn SeTokenImpersonationLevel(token: *mut DriverToken) -> u32 {
     if token.is_null() {
         return 0;
     }
     // SAFETY: per caller contract.
-    let Some((tok, _)) = (unsafe { resolve(token.cast()) }) else {
+    let Some((tok, _)) = (unsafe { resolve(token) }) else {
         return 0;
     };
     tok.impersonation_level
@@ -1683,8 +1670,8 @@ mod embedded_tests {
             if field == 0 || field & FAST_REF_COUNT_MASK != 0 {
                 return Err("the System process's token field is not a pointer with a zero count");
             }
-            let body = field as *mut u8;
-            if !core::ptr::eq(object::type_of(body), &raw const object::TOKEN_TYPE) {
+            let body = field as *mut TokenBody;
+            if !core::ptr::eq(object::type_of(body.cast()), &raw const object::TOKEN_TYPE) {
                 return Err("the System process's token is not a token object");
             }
             let token = of(body);
@@ -1700,12 +1687,12 @@ mod embedded_tests {
             if token.token_id < 1000 || token.modified_id <= token.token_id {
                 return Err("the System token was not given ids of its own");
             }
-            let before = references(body);
+            let before = references(body.cast());
             let referenced = process::reference_primary_token();
-            if referenced != body || references(body) != before + 1 {
+            if referenced != body || references(body.cast()) != before + 1 {
                 return Err("referencing the primary token did not reference the System token");
             }
-            object::dereference(referenced);
+            object::dereference(referenced.cast());
         }
         Ok(())
     }

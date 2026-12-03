@@ -486,7 +486,7 @@ pub unsafe extern "C" fn IoComputeRedirectionTrustLevel(
         } else {
             (*ctx).PrimaryToken
         };
-        let is_admin = !token.is_null() && crate::se::token::SeTokenIsAdmin(token) != 0;
+        let is_admin = !token.is_null() && crate::se::token::SeTokenIsAdmin(token.cast()) != 0;
         trust_level.write_unaligned(if is_admin { 2 } else { 1 });
         if subject_context.is_null() {
             crate::se::token::SeReleaseSubjectContext(&raw mut captured);

@@ -3487,7 +3487,7 @@ fn ob_audit() -> Result<(), &'static str> {
     let low_body =
         crate::se::token::create(unpriv_tok).ok_or("failed to create unprivileged test token")?;
     // SAFETY: `low_body` is a newly created referenced `TOKEN_TYPE` object.
-    let low_ref = unsafe { object::ObRef::adopt(low_body) };
+    let low_ref = unsafe { object::ObRef::adopt_typed(low_body) };
 
     // Prepare a SYSTEM-only event in `\BaseNamedObjects` for the OBJ_OPENIF check.
     let openif_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_ob_audit_openif"
@@ -3513,7 +3513,7 @@ fn ob_audit() -> Result<(), &'static str> {
         let st_imp = unsafe {
             PsImpersonateClient(
                 thread::current().cast(),
-                low_ref.body().cast(),
+                low_ref.as_ptr(),
                 0,
                 0,
                 2, // SecurityImpersonation
@@ -4324,7 +4324,7 @@ fn ps_audit() -> Result<(), &'static str> {
     let unpriv_raw = crate::se::token::create(nk_se::token::Token::anonymous())
         .ok_or("failed to create anonymous token in ps.audit")?;
     // SAFETY: `unpriv_raw` carries creator's reference.
-    let unpriv_tok = unsafe { object::ObRef::adopt(unpriv_raw) };
+    let unpriv_tok = unsafe { object::ObRef::adopt_typed(unpriv_raw) };
     let cur_thread = thread::current();
     let prev_mode = thread::set_previous_mode(USER_MODE);
     let sec10_res: Result<(), &'static str> = (|| {
@@ -4332,7 +4332,7 @@ fn ps_audit() -> Result<(), &'static str> {
         let imp_st = unsafe {
             crate::se::impersonate::PsImpersonateClient(
                 cur_thread.cast(),
-                unpriv_tok.body().cast(),
+                unpriv_tok.as_ptr(),
                 0,
                 0,
                 2, /* SecurityImpersonation */
@@ -4539,7 +4539,7 @@ fn tm_audit() -> Result<(), &'static str> {
     let anon_raw = crate::se::token::create(nk_se::token::Token::anonymous())
         .ok_or("anonymous token create failed in tm.audit")?;
     // SAFETY: creator's ref.
-    let anon_tok = unsafe { object::ObRef::adopt(anon_raw) };
+    let anon_tok = unsafe { object::ObRef::adopt_typed(anon_raw) };
     let cur_thread = crate::ke::thread::current();
     let alpc_sid_res: Result<(), &'static str> = (|| {
         // Impersonate anonymous token so send-time sender snapshot captures S-1-5-7.
@@ -4547,7 +4547,7 @@ fn tm_audit() -> Result<(), &'static str> {
         let st_imp = unsafe {
             crate::se::impersonate::PsImpersonateClient(
                 cur_thread.cast(),
-                anon_tok.body().cast(),
+                anon_tok.as_ptr(),
                 0,
                 0,
                 2,
