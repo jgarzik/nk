@@ -348,6 +348,11 @@ pub unsafe fn wait_objects_as(
             // will now interrupt it for, are delivered first.
             if old == irql::PASSIVE_LEVEL && super::apc::interrupts_wait() {
                 let _ = register.claim(STATUS_KERNEL_APC);
+            } else if user_interruptible {
+                // Ensure `SeqCst` ordering between `register.begin()` and
+                // `is_terminating(me)` even if `old != PASSIVE_LEVEL` skipped
+                // `apc::interrupts_wait()`'s fence.
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             }
             if user_interruptible && thread::is_terminating(me) {
                 let _ = register.claim(nk_ntabi::status::STATUS_USER_APC as u32);

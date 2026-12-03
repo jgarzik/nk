@@ -15,7 +15,7 @@ use super::seh::{self, Guard, Unhandled};
 use crate::arch;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use nk_ntabi::ke::KENTROPY_TIMING_STATE;
 use nk_ntabi::status::*;
 
@@ -163,12 +163,13 @@ impl Timing {
             // SAFETY: exclusive ownership while `gate == GATE_RECORDING`
             // with interrupts masked on this processor.
             let full = unsafe {
-                let count = (&raw const (*state).EntropyCount).read();
+                let count_atom = AtomicU32::from_ptr(&raw mut (*state).EntropyCount);
+                let count = count_atom.load(Ordering::Relaxed);
                 let word = (count % (WORDS << PER_WORD_SHIFT)) >> PER_WORD_SHIFT;
                 let slot = (&raw mut (*state).Buffer).cast::<u32>().add(word as usize);
                 slot.write(slot.read().rotate_right(5) ^ time);
                 let count = count.wrapping_add(1);
-                (&raw mut (*state).EntropyCount).write(count);
+                count_atom.store(count, Ordering::Release);
                 count % (1 << HALF_SHIFT) == 0
             };
             self.gate.store(GATE_IDLE, Ordering::Release);
@@ -211,22 +212,31 @@ unsafe extern "C" fn deliver(
     _argument2: *mut c_void,
 ) {
     let state = context.cast::<KENTROPY_TIMING_STATE>();
-    // SAFETY: the state of the processor this DPC runs on, which only
-    // its interrupts write, and they write the other half.
+    // SAFETY: the state of the processor this DPC runs on. Mask interrupts
+    // briefly to read `EntropyCount` and snapshot the completed half into a
+    // local buffer so a burst of ISRs on this processor cannot race or wrap
+    // into the half while the driver's callback reads it.
     unsafe {
-        let count = (&raw const (*state).EntropyCount).read();
+        let mut snapshot = [0u8; HALF_BYTES];
+        let saved = arch::interrupts_off();
+        let count = AtomicU32::from_ptr(&raw mut (*state).EntropyCount).load(Ordering::Acquire);
         let half = ((count >> HALF_SHIFT).wrapping_sub(1)) & 1;
-        if half == (&raw const (*state).LastDeliveredBuffer).read() {
+        let last = (&raw const (*state).LastDeliveredBuffer).read();
+        if half != last {
+            let src = (&raw const (*state).Buffer)
+                .cast::<u8>()
+                .add(half as usize * HALF_BYTES);
+            core::ptr::copy_nonoverlapping(src, snapshot.as_mut_ptr(), HALF_BYTES);
+        }
+        arch::interrupts_restore(saved);
+        if half == last {
             return;
         }
-        let buffer = (&raw mut (*state).Buffer)
-            .cast::<u8>()
-            .add(half as usize * HALF_BYTES);
         // The driver's routine, at DISPATCH_LEVEL; nothing beneath it
         // can handle an exception it lets out.
         seh::call(
             SYSTEM.routine.load(Ordering::Acquire),
-            [buffer.addr(), HALF_BYTES, 0, 0],
+            [snapshot.as_mut_ptr().addr(), HALF_BYTES, 0, 0],
             &Guard::Base(Unhandled::KernelMode),
         );
         (&raw mut (*state).LastDeliveredBuffer).write(half);

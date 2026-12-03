@@ -550,13 +550,14 @@ pub unsafe extern "C" fn ExReleaseResourceForThreadLite(resource: *mut ERESOURCE
 pub unsafe extern "C" fn ExSetResourceOwnerPointer(resource: *mut ERESOURCE, owner: usize) {
     // SAFETY: per the contract.
     unsafe {
+        let me = thread::current() as usize;
+        let _lock = Locked::take(resource);
         if (&raw const (*resource).Flag).read() & 1 != 0 {
+            drop(_lock);
             crate::kd::bugcheck(format_args!(
                 "0x000001C6 FAST_ERESOURCE_PRECONDITION_VIOLATION: (parameter 1 0xe) resource {resource:p}"
             ));
         }
-        let me = thread::current() as usize;
-        let _lock = Locked::take(resource);
         let mut state = read(resource);
         if state.set_owner(owners(resource), me, owner).is_err() {
             not_owned(resource, me);

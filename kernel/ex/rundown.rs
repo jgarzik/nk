@@ -78,11 +78,11 @@ fn release_ex(word: &AtomicUsize, count: u32) {
     if count == 0 {
         return;
     }
-    let mut old = word.load(Ordering::Relaxed);
+    let mut old = word.load(Ordering::Acquire);
     loop {
         match rundown::release_ex(old, count) {
             Release::Store(new) => {
-                match word.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Relaxed) {
+                match word.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Acquire) {
                     Ok(_) => return,
                     Err(now) => old = now,
                 }

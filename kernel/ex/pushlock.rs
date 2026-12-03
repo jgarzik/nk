@@ -941,23 +941,30 @@ static ADDR_WAITERS: SpinLock<AddrWaitList> = SpinLock::new(
     },
 );
 
-/// Compare `size` bytes (`1`, `2`, `4`, or `8`) at `a` and `b`.
+/// Read `size` bytes (`1`, `2`, `4`, or `8`) at `ptr` atomically when naturally
+/// aligned (falling back to unaligned load otherwise) at `<= APC_LEVEL`.
 ///
 /// # Safety
-/// `a` and `b` must be readable for `size` bytes.
-unsafe fn addr_bytes_equal(
-    a: *const core::ffi::c_void,
-    b: *const core::ffi::c_void,
-    size: usize,
-) -> bool {
-    // SAFETY: per the contract.
+/// `ptr` must be readable for `size` bytes.
+unsafe fn read_addr_value(ptr: *const core::ffi::c_void, size: usize) -> u64 {
+    use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32};
+    // SAFETY: per the contract; atomic casts are guarded by alignment checks.
     unsafe {
         match size {
-            1 => a.cast::<u8>().read_unaligned() == b.cast::<u8>().read_unaligned(),
-            2 => a.cast::<u16>().read_unaligned() == b.cast::<u16>().read_unaligned(),
-            4 => a.cast::<u32>().read_unaligned() == b.cast::<u32>().read_unaligned(),
-            8 => a.cast::<u64>().read_unaligned() == b.cast::<u64>().read_unaligned(),
-            _ => false,
+            1 => u64::from(AtomicU8::from_ptr(ptr.cast_mut().cast()).load(Ordering::Acquire)),
+            2 if ptr.addr().is_multiple_of(2) => {
+                u64::from(AtomicU16::from_ptr(ptr.cast_mut().cast()).load(Ordering::Acquire))
+            }
+            2 => u64::from(ptr.cast::<u16>().read_unaligned()),
+            4 if ptr.addr().is_multiple_of(4) => {
+                u64::from(AtomicU32::from_ptr(ptr.cast_mut().cast()).load(Ordering::Acquire))
+            }
+            4 => u64::from(ptr.cast::<u32>().read_unaligned()),
+            8 if ptr.addr().is_multiple_of(8) => {
+                AtomicU64::from_ptr(ptr.cast_mut().cast()).load(Ordering::Acquire)
+            }
+            8 => ptr.cast::<u64>().read_unaligned(),
+            _ => 0,
         }
     }
 }
@@ -1006,38 +1013,38 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
     unsafe {
         wait::KeInitializeEvent(slot.event.get(), 0 /* NotificationEvent */, 0)
     };
+    // Snapshot `*compare_address` at caller's IRQL (`<= APC_LEVEL`) before
+    // taking any `DISPATCH_LEVEL` spinlock so paged-pool operands never fault
+    // under `ADDR_WAITERS`.
+    // SAFETY: checked non-null and valid `address_size` above.
+    let expected = unsafe { read_addr_value(compare_address, address_size) };
+
     let list_ref = alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&slot));
 
-    let inserted = {
+    {
         let mut list = ADDR_WAITERS.lock();
-        // Publish waiter presence in `*lock` + SeqCst fence BEFORE comparing
-        // `*address`, pairing with `ExUnblockOnAddressPushLockEx`'s SeqCst
-        // fence + `*lock` load so no concurrent wake can be lost.
+        // Publish waiter presence in `*lock` and link `list_ref` under
+        // `ADDR_WAITERS`, then drop `ADDR_WAITERS` before reading `*address`.
         // SAFETY: `lock` is a live `EX_PUSH_LOCK` per contract.
         let w = unsafe { word(lock) };
         let cur = w.load(Ordering::Relaxed);
         w.store(cur.saturating_add(1), Ordering::Release);
-        core::sync::atomic::fence(Ordering::SeqCst);
-        // SAFETY: checked non-null and valid `address_size` above.
-        let same = unsafe { addr_bytes_equal(address, compare_address, address_size) };
-        if same {
-            // SAFETY: `list_ref` is not yet in any list; `ADDR_WAITERS` is held.
-            unsafe { (*list_ref).next.get().write(list.head) };
-            list.head = list_ref;
-            true
-        } else {
-            w.store(cur, Ordering::Release);
-            false
-        }
-    };
-    if !inserted {
-        // SAFETY: `list_ref` was never linked; drop outside `ADDR_WAITERS`.
-        drop(unsafe { alloc::sync::Arc::from_raw(list_ref) });
-        return STATUS_SUCCESS;
+        // SAFETY: `list_ref` is not yet in any list; `ADDR_WAITERS` is held.
+        unsafe { (*list_ref).next.get().write(list.head) };
+        list.head = list_ref;
     }
-
-    // SAFETY: `slot` stays alive via `Arc` for the entire wait.
-    let st = unsafe { wait::KeWaitForSingleObject(slot.event.get().cast(), 0, 0, 0, timeout) };
+    // Full Dekker fence pairing with `ExUnblockOnAddressPushLockEx`'s `SeqCst`
+    // fence + `*lock` load: either we observe the new `*address` below, or the
+    // unblocker observes `*lock != 0` and wakes `list_ref`.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    // SAFETY: checked non-null and valid `address_size` above; IRQL <= APC_LEVEL.
+    let actual = unsafe { read_addr_value(address, address_size) };
+    let st = if actual == expected {
+        // SAFETY: `slot` stays alive via `Arc` for the entire wait.
+        unsafe { wait::KeWaitForSingleObject(slot.event.get().cast(), 0, 0, 0, timeout) }
+    } else {
+        STATUS_SUCCESS
+    };
     let unlinked = {
         let mut list = ADDR_WAITERS.lock();
         let mut prev: *const AddrWaitSlot = core::ptr::null();

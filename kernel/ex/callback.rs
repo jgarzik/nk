@@ -409,8 +409,9 @@ pub unsafe extern "C" fn ExNotifyCallback(
                 let function = (&raw const (*registration).function).read();
                 let context = (&raw const (*registration).context).read();
                 drop(lock);
-                if !owed.is_null() {
-                    wait::KeSetEvent(owed, 0, 0);
+                let prev_owed = core::mem::replace(&mut owed, core::ptr::null_mut());
+                if !prev_owed.is_null() {
+                    wait::KeSetEvent(prev_owed, 0, 0);
                 }
                 // The driver's routine, with no lock held. If it does
                 // not return, the registration is counted off all the

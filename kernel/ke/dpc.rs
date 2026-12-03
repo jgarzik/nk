@@ -33,7 +33,7 @@ use crate::mm::stack::{self, Stack};
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, offset_of};
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_ke::{DPC_TIME_LIMIT_TICKS, Fifo, Link, TIME_INCREMENT, topology};
 use nk_ntabi::ke::{
@@ -609,7 +609,7 @@ pub unsafe extern "C" fn KeSetTargetProcessorDpcEx(
             return STATUS_INVALID_PARAMETER;
         };
         if queue_word(dpc).load(Ordering::Acquire).is_null() {
-            (&raw mut (*dpc).Number).write(target);
+            AtomicU16::from_ptr(&raw mut (*dpc).Number).store(target, Ordering::Release);
         }
     }
     STATUS_SUCCESS
@@ -636,7 +636,7 @@ pub unsafe extern "C" fn KeInsertQueueDpc(
     }
     let here = super::pcr::current_processor();
     // SAFETY: per the contract.
-    let number = unsafe { (&raw const (*dpc).Number).read() };
+    let number = unsafe { AtomicU16::from_ptr(&raw mut (*dpc).Number).load(Ordering::Acquire) };
     let target = topology::dpc_target(number).unwrap_or(here);
     let Some(queue) = arch::percpu_of(target as usize).map(|p| p.dpcs()) else {
         crate::kd::bugcheck(format_args!(
@@ -662,7 +662,8 @@ pub unsafe extern "C" fn KeInsertQueueDpc(
                 (&raw mut (*dpc).SystemArgument2).write(system_argument2);
                 if topology::dpc_target(number).is_none() {
                     // Where Windows notes the processor that queued it.
-                    (&raw mut (*dpc).Number).write(here as u16);
+                    AtomicU16::from_ptr(&raw mut (*dpc).Number)
+                        .store(here as u16, Ordering::Release);
                 }
                 let history = &raw mut (*dpc).ProcessorHistory;
                 history.write(history.read() | 1 << target);
