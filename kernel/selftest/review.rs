@@ -1832,7 +1832,7 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
 
             // 3. Swap subject's primary token to ANONYMOUS_LOGON: both checks must deny!
             let orig_tok = state.SubjectSecurityContext.PrimaryToken;
-            state.SubjectSecurityContext.PrimaryToken = anon_body.cast();
+            state.SubjectSecurityContext.PrimaryToken = anon_body.as_ptr().cast();
             state.RemainingDesiredAccess = READ_RIGHT;
             state.PreviouslyGrantedAccess = 0;
             status = 0;
@@ -1868,9 +1868,9 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
         }
     })();
 
+    drop(anon_body);
     // SAFETY: release all creator references.
     unsafe {
-        ObfDereferenceObject(anon_body.cast());
         ObfDereferenceObject(child.cast());
         ObfDereferenceObject(obj.cast());
     }
@@ -1951,7 +1951,7 @@ fn se_filter_token() -> Result<(), &'static str> {
             return Err("failed to reference write-restricted token");
         }
         let wr_ok = {
-            let t = crate::se::token::of(wr_obj.cast());
+            let t = (&*wr_obj.cast::<crate::se::token::TokenBody>()).token();
             t.write_restricted && t.restricted_sids.len() == 1
         };
         ObfDereferenceObject(wr_obj);
@@ -1982,7 +1982,7 @@ fn se_filter_token() -> Result<(), &'static str> {
         if ref_st != STATUS_SUCCESS || obj.is_null() {
             return Err("failed to reference filtered token");
         }
-        let tok = crate::se::token::of(obj.cast());
+        let tok = (&*obj.cast::<crate::se::token::TokenBody>()).token();
         let priv_ok = tok.privileges.len() <= 1 && tok.privileges.iter().all(|p| p.luid == 23);
         ObfDereferenceObject(obj);
         if !priv_ok {
@@ -3484,10 +3484,8 @@ fn ob_audit() -> Result<(), &'static str> {
         sid: nk_se::token::WORLD.to_vec(),
         attributes: nk_se::token::SE_GROUP_ENABLED | nk_se::token::SE_GROUP_MANDATORY,
     });
-    let low_body =
+    let low_ref =
         crate::se::token::create(unpriv_tok).ok_or("failed to create unprivileged test token")?;
-    // SAFETY: `low_body` is a newly created referenced `TOKEN_TYPE` object.
-    let low_ref = unsafe { object::ObRef::adopt_typed(low_body) };
 
     // Prepare a SYSTEM-only event in `\BaseNamedObjects` for the OBJ_OPENIF check.
     let openif_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_ob_audit_openif"
@@ -4321,10 +4319,8 @@ fn ps_audit() -> Result<(), &'static str> {
 
     // 4. SEC-10: `SystemBootGraphicsInformation` and `SystemConsoleInformation`
     //    require privilege in `UserMode`.
-    let unpriv_raw = crate::se::token::create(nk_se::token::Token::anonymous())
+    let unpriv_tok = crate::se::token::create(nk_se::token::Token::anonymous())
         .ok_or("failed to create anonymous token in ps.audit")?;
-    // SAFETY: `unpriv_raw` carries creator's reference.
-    let unpriv_tok = unsafe { object::ObRef::adopt_typed(unpriv_raw) };
     let cur_thread = thread::current();
     let prev_mode = thread::set_previous_mode(USER_MODE);
     let sec10_res: Result<(), &'static str> = (|| {
@@ -4474,7 +4470,7 @@ fn ps_audit() -> Result<(), &'static str> {
 /// Regression test for Commit 7 (`ALPC-1..2`, `TM-1`, `TM-3`).
 fn tm_audit() -> Result<(), &'static str> {
     use crate::alpc;
-    use crate::ob::{handle, object};
+    use crate::ob::handle;
     use nk_ntabi::alpc::{
         ALPC_MESSAGE_SID_INFORMATION, ALPC_PORT_ATTRIBUTES, LPC_DATAGRAM, PORT_MESSAGE,
     };
@@ -4535,10 +4531,8 @@ fn tm_audit() -> Result<(), &'static str> {
     if st_cp != STATUS_SUCCESS {
         return Err("NtAlpcCreatePort failed in tm.audit");
     }
-    let anon_raw = crate::se::token::create(nk_se::token::Token::anonymous())
+    let anon_tok = crate::se::token::create(nk_se::token::Token::anonymous())
         .ok_or("anonymous token create failed in tm.audit")?;
-    // SAFETY: creator's ref.
-    let anon_tok = unsafe { object::ObRef::adopt_typed(anon_raw) };
     let cur_thread = crate::ke::thread::current();
     let alpc_sid_res: Result<(), &'static str> = (|| {
         // Impersonate anonymous token so send-time sender snapshot captures S-1-5-7.

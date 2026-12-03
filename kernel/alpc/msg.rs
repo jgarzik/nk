@@ -645,7 +645,11 @@ pub unsafe extern "C" fn NtAlpcQueryInformationMessage(
                 return STATUS_NO_TOKEN;
             };
             // SAFETY: `tok_ref` holds a live reference to the sender's `TOKEN_TYPE`.
-            let sid = unsafe { crate::se::token::of(tok_ref.body().cast()).user.sid.clone() };
+            let sid = unsafe { &*tok_ref.body().cast::<crate::se::token::TokenBody>() }
+                .token()
+                .user
+                .sid
+                .clone();
             if !return_length.is_null() {
                 // SAFETY: per the contract.
                 let _ = unsafe { capture::write(return_length, sid.len() as u32, mode) };

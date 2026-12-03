@@ -311,15 +311,11 @@ pub unsafe extern "C" fn SeCreateClientSecurity(
         let token = if dynamic {
             client
         } else {
-            let copy = token::duplicate(
-                client,
-                TokenType::Impersonation,
-                asked.ImpersonationLevel,
-                false,
-            );
+            let copy =
+                (&*client).duplicate(TokenType::Impersonation, asked.ImpersonationLevel, false);
             object::dereference(client.cast());
             match copy {
-                Some(copy) => copy,
+                Some(copy) => copy.into_typed_raw(),
                 None => return STATUS_INSUFFICIENT_RESOURCES,
             }
         };
@@ -378,15 +374,11 @@ pub unsafe extern "C" fn SeCreateClientSecurityFromSubjectContext(
         let token = if dynamic {
             client
         } else {
-            let copy = token::duplicate(
-                client,
-                TokenType::Impersonation,
-                asked.ImpersonationLevel,
-                false,
-            );
+            let copy =
+                (&*client).duplicate(TokenType::Impersonation, asked.ImpersonationLevel, false);
             object::dereference(client.cast());
             match copy {
-                Some(copy) => copy,
+                Some(copy) => copy.into_typed_raw(),
                 None => return STATUS_INSUFFICIENT_RESOURCES,
             }
         };
@@ -497,8 +489,8 @@ pub(crate) unsafe fn cap_impersonation_level(
         if prim.is_null() {
             false
         } else {
-            let p = token::of(prim.cast());
-            let i = token::of(imp_token);
+            let p = (&*prim).token();
+            let i = (&*imp_token).token();
             let same_user = p.user.sid == i.user.sid;
             let not_less_restricted = p.restricted_sids.is_empty() || !i.restricted_sids.is_empty();
             object::dereference(prim.cast());
@@ -522,19 +514,9 @@ pub extern "C" fn NtImpersonateAnonymousToken(thread_handle: nk_ntabi::ob::Handl
     let mode = crate::svc::capture::mode();
     let hmode = crate::svc::capture::handle_mode(mode);
     if crate::svc::capture::is_user(mode) {
-        // SAFETY: `PsGetCurrentProcess` returns the live calling `EPROCESS`.
-        let restricted = unsafe {
-            let prim = crate::ps::process::PsReferencePrimaryToken(
-                crate::ps::process::PsGetCurrentProcess(),
-            );
-            if prim.is_null() {
-                false
-            } else {
-                let r = !token::of(prim.cast()).restricted_sids.is_empty();
-                object::dereference(prim.cast());
-                r
-            }
-        };
+        let restricted = crate::ps::process::CurrentProcess::get()
+            .and_then(|p| p.primary_token())
+            .is_some_and(|prim| !prim.token().restricted_sids.is_empty());
         if restricted {
             return STATUS_ACCESS_DENIED;
         }
@@ -589,9 +571,9 @@ pub unsafe fn set_thread_impersonation_token(
             Ok(found) => found,
             Err(status) => return status,
         };
-        let body = held.as_ptr();
-        let its = token::of(body);
+        let its = held.token();
         if its.token_type == TokenType::Impersonation {
+            let body = held.as_ptr();
             let eff_level =
                 cap_impersonation_level(thread, body, its.impersonation_level, prev_mode);
             let new = Impersonation {
@@ -689,7 +671,7 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
                 let status = if worn.level == SECURITY_ANONYMOUS {
                     STATUS_CANT_OPEN_ANONYMOUS
                 } else if worn.copy_on_open
-                    || token::of(worn.token).token_type != TokenType::Impersonation
+                    || (&*worn.token).token().token_type != TokenType::Impersonation
                 {
                     // Mirrors Windows `NtOpenThreadTokenEx` (`CopyOnOpen`):
                     // the caller already passed `THREAD_QUERY_(LIMITED_)INFORMATION`
@@ -699,8 +681,7 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
                     // was set, replace the thread's impersonation token with
                     // `copy` (`copy_on_open = false`) so subsequent opens go
                     // through `ObOpenObjectByPointer` (`SeAccessCheck`).
-                    let copy = token::duplicate(
-                        worn.token,
+                    let copy = (&*worn.token).duplicate(
                         TokenType::Impersonation,
                         worn.level,
                         worn.effective_only,
@@ -709,7 +690,7 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
                         None => STATUS_INSUFFICIENT_RESOURCES,
                         Some(copy) => {
                             let status = zwtoken::open_created(
-                                copy,
+                                copy.as_ptr(),
                                 desired_access,
                                 handle_attributes,
                                 token_handle,
@@ -721,14 +702,13 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
                                 set(
                                     thread.as_ptr(),
                                     Some(Impersonation {
-                                        token: copy,
+                                        token: copy.as_ptr(),
                                         level: worn.level,
                                         effective_only: worn.effective_only,
                                         copy_on_open: false,
                                     }),
                                 );
                             }
-                            object::dereference(copy.cast());
                             status
                         }
                     }
@@ -798,12 +778,7 @@ pub unsafe extern "C" fn NtImpersonateThread(
             (prim, qos.ImpersonationLevel)
         };
         let level = cap_impersonation_level(server.as_ptr(), tok_ptr, level, mode);
-        let dup = token::duplicate(
-            tok_ptr,
-            TokenType::Impersonation,
-            level,
-            qos.EffectiveOnly != 0,
-        );
+        let dup = (&*tok_ptr).duplicate(TokenType::Impersonation, level, qos.EffectiveOnly != 0);
         object::dereference(tok_ptr.cast());
         let Some(imp_tok) = dup else {
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -811,13 +786,12 @@ pub unsafe extern "C" fn NtImpersonateThread(
         set(
             server.as_ptr(),
             Some(Impersonation {
-                token: imp_tok,
+                token: imp_tok.as_ptr(),
                 level,
                 effective_only: qos.EffectiveOnly != 0,
                 copy_on_open: false,
             }),
         );
-        object::dereference(imp_tok.cast());
     }
     STATUS_SUCCESS
 }

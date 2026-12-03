@@ -144,7 +144,10 @@ pub unsafe extern "C" fn SeAccessCheck(
                 }
             }
         };
-        let snap = token::snapshot(token::effective_body(subject));
+        let Some(snap) = token::effective_body(subject).map(token::TokenBody::snapshot) else {
+            status.write_unaligned(STATUS_NO_TOKEN);
+            return 0;
+        };
         let map = mapping_of(mapping);
         let Outcome {
             granted: rights,
@@ -514,7 +517,9 @@ pub unsafe extern "C" fn SePrivilegeCheck(
         let Some((control, mut privileges)) = copied_set(required) else {
             return 0;
         };
-        let snap = token::snapshot(token::effective_body(subject));
+        let Some(snap) = token::effective_body(subject).map(token::TokenBody::snapshot) else {
+            return 0;
+        };
         let held = privilege_check(
             &snap,
             impersonation_level(subject),
@@ -536,19 +541,13 @@ pub extern "C" fn SeSinglePrivilegeCheck(privilege: LUID, access_mode: i8) -> u8
     if access_mode == KERNEL_MODE {
         return 1;
     }
-    // SAFETY: an all-zero subject context is a valid value.
-    let mut subject: SECURITY_SUBJECT_CONTEXT = unsafe { core::mem::zeroed() };
-    let subject = &raw mut subject;
-    // SAFETY: a local, captured for as long as it is used.
-    unsafe {
-        token::SeCaptureSubjectContext(subject);
-        let imp_ok = impersonation_level(subject)
-            .is_none_or(|lvl| lvl >= nk_se::token::SECURITY_IMPERSONATION);
-        let held =
-            imp_ok && token::privilege_enabled(token::effective_body(subject), luid_of(privilege));
-        token::SeReleaseSubjectContext(subject);
-        u8::from(held)
-    }
+    let Some((tok, imp_level)) =
+        crate::ke::thread::CurrentThread::get().and_then(|t| t.effective_token())
+    else {
+        return 0;
+    };
+    let imp_ok = imp_level.is_none_or(|lvl| lvl >= nk_se::token::SECURITY_IMPERSONATION);
+    u8::from(imp_ok && tok.privilege_enabled(luid_of(privilege)))
 }
 
 /// The bytes a privilege set of `count` privileges takes.
@@ -780,8 +779,7 @@ pub unsafe extern "C" fn NtAccessCheck(
     if crate::svc::capture::is_user(mode) && (granted_tok & TOKEN_QUERY) == 0 {
         return STATUS_ACCESS_DENIED;
     }
-    // SAFETY: `tok_ref` holds a live `TOKEN_TYPE` object.
-    let tok = unsafe { token::snapshot(tok_ref.as_ptr()) };
+    let tok = tok_ref.snapshot();
     if tok.token_type != nk_se::token::TokenType::Impersonation && !is_pseudo_token {
         return STATUS_NO_IMPERSONATION_TOKEN;
     }
@@ -860,17 +858,13 @@ pub unsafe extern "C" fn NtAccessCheckAndAuditAlarm(
     // Windows `NtAccessCheckAndAuditAlarm` requires the calling thread to be
     // impersonating a client token (`STATUS_NO_IMPERSONATION_TOKEN` otherwise).
     const STATUS_NO_IMPERSONATION_TOKEN: NTSTATUS = 0xC000_005Bu32 as NTSTATUS;
-    // SAFETY: `ke::thread::current()` is the running thread.
-    let Some(imp) = (unsafe { super::impersonate::reference(crate::ke::thread::current()) }) else {
+    let Some((imp_tok, imp_level)) =
+        crate::ke::thread::CurrentThread::get().and_then(|t| t.impersonation_token())
+    else {
         return STATUS_NO_IMPERSONATION_TOKEN;
     };
-    // SAFETY: `imp.token` is referenced by `impersonate::reference`.
-    let tok = unsafe {
-        let mut t = token::snapshot(imp.token);
-        t.impersonation_level = imp.level;
-        crate::ob::object::dereference(imp.token.cast());
-        t
-    };
+    let mut tok = imp_tok.snapshot();
+    tok.impersonation_level = imp_level;
     // SAFETY: per the contract.
     let st = unsafe {
         nt_access_check_core(

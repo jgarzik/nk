@@ -950,24 +950,13 @@ pub unsafe extern "C" fn RtlCheckTokenMembership(
             Ok(r) => r,
             Err(st) => return st,
         };
-        // SAFETY: `tok_ref` holds a reference to a `TOKEN_TYPE` object.
-        let snap = unsafe { token::snapshot(tok_ref.as_ptr()) };
+        let snap = tok_ref.snapshot();
         snap.has_sid(sid_slice, false)
             && (!snap.is_restricted()
                 || snap.write_restricted
                 || snap.has_restricted_sid(sid_slice, false))
     } else {
-        let mut subject =
-            core::mem::MaybeUninit::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>::zeroed();
-        // SAFETY: capture current thread/process subject context.
-        let snap = unsafe {
-            token::SeCaptureSubjectContext(subject.as_mut_ptr());
-            let body = token::effective_body(subject.as_ptr());
-            let snap = (!body.is_null()).then(|| token::snapshot(body));
-            token::SeReleaseSubjectContext(subject.as_mut_ptr());
-            snap
-        };
-        let Some(snap) = snap else {
+        let Some(snap) = token::snapshot_current_effective() else {
             return STATUS_NO_TOKEN;
         };
         snap.has_sid(sid_slice, false)
@@ -1865,14 +1854,7 @@ pub unsafe extern "C" fn NtSetSecurityObject(
         && (information & OWNER_SECURITY_INFORMATION) != 0
         && let Some(owner) = captured.parts().owner
     {
-        // SAFETY: local subject context, captured and released here.
-        let valid = unsafe {
-            let mut subject: nk_ntabi::se::SECURITY_SUBJECT_CONTEXT = core::mem::zeroed();
-            token::SeCaptureSubjectContext(&raw mut subject);
-            let ok = token::snapshot(token::effective_body(&raw const subject)).valid_owner(owner);
-            token::SeReleaseSubjectContext(&raw mut subject);
-            ok
-        };
+        let valid = token::snapshot_current_effective().is_some_and(|t| t.valid_owner(owner));
         if !valid {
             return STATUS_INVALID_OWNER;
         }
@@ -2093,15 +2075,9 @@ pub unsafe fn assign_created_sd_with_parent(
     mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
     mode: i8,
 ) -> Result<Option<Vec<u8>>, NTSTATUS> {
-    let cur_thread = crate::ke::thread::current();
-    let cur_proc = if !cur_thread.is_null() {
-        crate::ps::process::PsGetCurrentProcess()
-    } else {
-        crate::ps::process::system().cast()
-    };
-    if cur_proc.is_null() {
+    let Some(eff_snap) = token::snapshot_current_effective() else {
         return Ok(None);
-    }
+    };
     let parent_copies = parent_body.and_then(|p| {
         // SAFETY: per the contract, `p` is a live object body.
         let psd = unsafe { crate::ob::security::reference(p) };
@@ -2120,23 +2096,18 @@ pub unsafe fn assign_created_sd_with_parent(
         // SAFETY: per the contract; fault-protected for `UserMode`.
         Some(unsafe { capture_sd(explicit, mode) }?)
     };
-    let mut subject = core::mem::MaybeUninit::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>::zeroed();
-    // SAFETY: local subject context, live `cur_proc`, and valid `mapping` pointer.
-    let assigned = unsafe {
-        token::SeCaptureSubjectContextEx(cur_thread.cast(), cur_proc, subject.as_mut_ptr());
-        let parent_parts = parent_copies.as_ref().map(Copies::parts);
-        let explicit_parts = captured.as_ref().map(Copies::parts);
-        let res = nk_se::assign::assign_security(&nk_se::assign::Creation {
-            parent: parent_parts.as_ref(),
-            explicit: explicit_parts.as_ref(),
-            token: token::effective(subject.as_ptr()),
-            is_directory,
-            mapping: access::mapping_of(mapping),
-            kernel_mode: mode == nk_ntabi::io::KERNEL_MODE,
-        });
-        token::SeReleaseSubjectContext(subject.as_mut_ptr());
-        res
-    };
+    let parent_parts = parent_copies.as_ref().map(Copies::parts);
+    let explicit_parts = captured.as_ref().map(Copies::parts);
+    // SAFETY: per the contract, `mapping` points to a valid `GENERIC_MAPPING`.
+    let generic_mapping = unsafe { access::mapping_of(mapping) };
+    let assigned = nk_se::assign::assign_security(&nk_se::assign::Creation {
+        parent: parent_parts.as_ref(),
+        explicit: explicit_parts.as_ref(),
+        token: &eff_snap,
+        is_directory,
+        mapping: generic_mapping,
+        kernel_mode: mode == nk_ntabi::io::KERNEL_MODE,
+    });
     match assigned {
         Ok(bytes) => Ok(Some(bytes)),
         Err(nk_se::assign::AssignError::InvalidOwner) => Err(STATUS_INVALID_OWNER),
@@ -2198,19 +2169,11 @@ pub fn base_named_objects_sd() -> Option<Vec<u8>> {
 /// Whether the calling thread's effective token holds `SeChangeNotifyPrivilege`
 /// enabled (Windows bypass-traverse-checking privilege, `SEC-5`).
 pub fn subject_has_traverse_privilege() -> bool {
-    let cur_thread = crate::ke::thread::current();
-    if cur_thread.is_null() {
+    let Some(cur) = crate::ke::thread::CurrentThread::get() else {
         return true;
-    }
-    let mut subject = core::mem::MaybeUninit::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>::zeroed();
-    // SAFETY: current thread and process are live.
-    unsafe {
-        token::SeCaptureSubjectContext(subject.as_mut_ptr());
-        let has = token::effective(subject.as_ptr())
-            .privilege_enabled(nk_se::token::SE_CHANGE_NOTIFY_PRIVILEGE);
-        token::SeReleaseSubjectContext(subject.as_mut_ptr());
-        has
-    }
+    };
+    cur.effective_token()
+        .is_some_and(|(tok, _)| tok.privilege_enabled(nk_se::token::SE_CHANGE_NOTIFY_PRIVILEGE))
 }
 
 /// `ObSetSecurityObjectByPointer` (`ntifs.h`): replace the parts of

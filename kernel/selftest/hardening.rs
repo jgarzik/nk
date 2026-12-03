@@ -3824,8 +3824,8 @@ nk_harden_ss_end:
             // SAFETY: both tokens are live.
             let (child_sid, parent_sid) = unsafe {
                 (
-                    crate::se::token::get_session_id(child_tok.cast()),
-                    crate::se::token::get_session_id(parent_tok.cast()),
+                    (&*child_tok.cast::<crate::se::token::TokenBody>()).session_id(),
+                    (&*parent_tok.cast::<crate::se::token::TokenBody>()).session_id(),
                 )
             };
             // SAFETY: drop temporary primary-token references.
@@ -3973,7 +3973,7 @@ nk_harden_ss_end:
                 crate::se::impersonate::set(
                     cur_thr,
                     Some(crate::se::impersonate::Impersonation {
-                        token: anon_tok,
+                        token: anon_tok.as_ptr(),
                         level: nk_se::token::SECURITY_IMPERSONATION,
                         effective_only: false,
                         copy_on_open: false,
@@ -3995,11 +3995,11 @@ nk_harden_ss_end:
                     )
                 }
             });
-            // SAFETY: revert impersonation and release `anon_tok`.
+            // SAFETY: revert impersonation.
             unsafe {
                 crate::se::impersonate::set(cur_thr, None);
-                object::dereference(anon_tok.cast());
             }
+            drop(anon_tok);
             let _ = as_user_mode(|| crate::ps::NtClose(ev_h));
             if st_esc != STATUS_ACCESS_DENIED {
                 return Err("NtDuplicateObject allowed UserMode access escalation");
@@ -4389,7 +4389,7 @@ nk_harden_ss_end:
                     crate::se::impersonate::set(
                         cur_thr,
                         Some(crate::se::impersonate::Impersonation {
-                            token: unpriv_tok,
+                            token: unpriv_tok.as_ptr(),
                             level: nk_se::token::SECURITY_IMPERSONATION,
                             effective_only: false,
                             copy_on_open: false,
@@ -4438,11 +4438,11 @@ nk_harden_ss_end:
                         )
                     }
                 });
-                // SAFETY: revert impersonation and release `unpriv_tok`.
+                // SAFETY: revert impersonation.
                 unsafe {
                     crate::se::impersonate::set(cur_thr, None);
-                    object::dereference(unpriv_tok.cast());
                 }
+                drop(unpriv_tok);
                 if st_rt_thr != STATUS_PRIVILEGE_NOT_HELD {
                     return Err("SEC-4: unprivileged realtime ThreadPriority was not denied");
                 }

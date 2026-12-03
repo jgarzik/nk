@@ -481,20 +481,14 @@ fn caller_can_control_etw(mode: i8) -> bool {
         return true;
     }
     // Check effective token for SYSTEM or enabled Administrators group.
-    let mut subject = core::mem::MaybeUninit::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>::zeroed();
-    // SAFETY: local subject context captured for the calling thread.
-    unsafe {
-        crate::se::token::SeCaptureSubjectContext(subject.as_mut_ptr());
-        let tok = crate::se::token::effective(subject.as_ptr());
-        let is_admin = tok.user.sid.as_slice() == nk_se::token::LOCAL_SYSTEM
+    crate::se::token::snapshot_current_effective().is_some_and(|tok| {
+        tok.user.sid.as_slice() == nk_se::token::LOCAL_SYSTEM
             || tok.groups.iter().any(|g| {
                 (g.attributes & nk_se::token::SE_GROUP_ENABLED) != 0
                     && (g.sid.as_slice() == nk_se::token::ADMINISTRATORS
                         || g.sid.as_slice() == nk_se::token::LOCAL_SYSTEM)
-            });
-        crate::se::token::SeReleaseSubjectContext(subject.as_mut_ptr());
-        is_admin
-    }
+            })
+    })
 }
 
 /// Handle `NtTraceControl` operations `1..=5` (`WMI_LOGGER_INFORMATION`).

@@ -424,11 +424,9 @@ unsafe fn set_state(thread: *mut Thread, state: u8) {
 /// mere existence proves [`Self::ptr`] is non-null and live for the duration
 /// of the current call without requiring callers to repeat raw-pointer safety
 /// contracts.
-#[allow(dead_code)] // Consumed incrementally across L1/L2 migration.
 #[derive(Clone, Copy)]
 pub struct CurrentThread(core::marker::PhantomData<*mut ()>);
 
-#[allow(dead_code)] // Consumed incrementally across L1/L2 migration.
 impl CurrentThread {
     /// Obtain the capability for the currently running thread, or `None`
     /// during early boot before the idle thread is installed.
@@ -445,6 +443,35 @@ impl CurrentThread {
     #[inline]
     pub fn ptr(self) -> *mut Thread {
         current()
+    }
+
+    /// Owned reference to the running thread's active impersonation token and
+    /// its `SECURITY_IMPERSONATION_LEVEL`, if it is impersonating.
+    pub fn impersonation_token(
+        self,
+    ) -> Option<(crate::ob::object::ObRef<crate::se::token::TokenBody>, u32)> {
+        // SAFETY: `self` witnesses the live currently executing thread.
+        let worn = unsafe { crate::se::impersonate::reference(self.ptr()) }?;
+        // SAFETY: `impersonate::reference` returned a live `TokenBody` with +1 ref.
+        let tok = unsafe { crate::ob::object::ObRef::adopt_typed(worn.token) };
+        Some((tok, worn.level))
+    }
+
+    /// Owned reference to the running thread's effective token: its
+    /// impersonation token (with `Some(level)`) if impersonating, otherwise
+    /// the current process's primary token (with `None`).
+    pub fn effective_token(
+        self,
+    ) -> Option<(
+        crate::ob::object::ObRef<crate::se::token::TokenBody>,
+        Option<u32>,
+    )> {
+        if let Some((tok, level)) = self.impersonation_token() {
+            Some((tok, Some(level)))
+        } else {
+            let tok = crate::ps::process::CurrentProcess::get()?.primary_token()?;
+            Some((tok, None))
+        }
     }
 }
 

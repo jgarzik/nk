@@ -2845,7 +2845,6 @@ impl ObRef {
     }
 }
 
-#[allow(dead_code)] // Consumed incrementally across L1/L2 migration.
 impl<T: TypedBody> ObRef<T> {
     /// Take ownership of an existing pointer reference to a typed object.
     ///
@@ -2936,7 +2935,6 @@ impl<T> Drop for ObRef<T> {
 ///
 /// The caller must ensure `T::TYPE` has a delete procedure (e.g.
 /// [`drop_body::<T>`]) if `T` owns heap resources that need dropping.
-#[allow(dead_code)] // Consumed incrementally across L2 migration.
 pub fn create_typed<T: SafeBody>(value: T) -> Option<ObRef<T>> {
     const {
         assert!(
@@ -2959,7 +2957,6 @@ pub fn create_typed<T: SafeBody>(value: T) -> Option<ObRef<T>> {
 /// # Safety
 /// `body` is a `T::TYPE` object initialized with a valid `T` and has no
 /// remaining references.
-#[allow(dead_code)] // Consumed incrementally across L2 migration.
 pub unsafe extern "C" fn drop_body<T>(body: *mut c_void) {
     // SAFETY: per the contract; exclusive access at final OB teardown.
     unsafe { core::ptr::drop_in_place(body.cast::<T>()) };

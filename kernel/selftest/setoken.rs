@@ -735,7 +735,7 @@ fn privileged_token() -> Result<*mut u8, &'static str> {
         }
     }
     create(token)
-        .map(|p| p.cast())
+        .map(|p| p.into_typed_raw().cast())
         .ok_or("no memory for a token")
 }
 
@@ -2226,7 +2226,7 @@ fn make_non_system_token() -> Result<*mut u8, &'static str> {
         dynamic_available: 0,
     };
     crate::se::token::create(tok)
-        .map(|p| p.cast())
+        .map(|p| p.into_typed_raw().cast())
         .ok_or("failed to create non-System user token")
 }
 

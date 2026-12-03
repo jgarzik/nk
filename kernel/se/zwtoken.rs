@@ -37,45 +37,22 @@ pub(super) fn referenced_token(
         }
         match raw {
             -4 => {
-                // SAFETY: `PsGetCurrentProcess` returns the live calling `EPROCESS`.
-                let tok = unsafe {
-                    crate::ps::process::PsReferencePrimaryToken(
-                        crate::ps::process::PsGetCurrentProcess(),
-                    )
-                };
-                if tok.is_null() {
-                    return Err(STATUS_NO_TOKEN);
-                }
-                // SAFETY: `PsReferencePrimaryToken` returned a new reference.
-                return Ok((unsafe { ObRef::adopt_typed(tok) }, PSEUDO_GRANTED));
+                let tok = crate::ps::process::CurrentProcess::get()
+                    .and_then(|p| p.primary_token())
+                    .ok_or(STATUS_NO_TOKEN)?;
+                return Ok((tok, PSEUDO_GRANTED));
             }
             -5 => {
-                // SAFETY: `ke::thread::current` is the live calling thread.
-                let imp = unsafe { super::impersonate::reference(crate::ke::thread::current()) };
-                let Some(imp) = imp else {
-                    return Err(STATUS_NO_TOKEN);
-                };
-                // SAFETY: `impersonate::reference` returned a new reference.
-                return Ok((unsafe { ObRef::adopt_typed(imp.token) }, PSEUDO_GRANTED));
+                let (tok, _) = crate::ke::thread::CurrentThread::get()
+                    .and_then(|t| t.impersonation_token())
+                    .ok_or(STATUS_NO_TOKEN)?;
+                return Ok((tok, PSEUDO_GRANTED));
             }
             -6 => {
-                // SAFETY: `ke::thread::current` is the live calling thread.
-                let imp = unsafe { super::impersonate::reference(crate::ke::thread::current()) };
-                if let Some(imp) = imp {
-                    // SAFETY: `impersonate::reference` returned a new reference.
-                    return Ok((unsafe { ObRef::adopt_typed(imp.token) }, PSEUDO_GRANTED));
-                }
-                // SAFETY: `PsGetCurrentProcess` returns the live calling `EPROCESS`.
-                let tok = unsafe {
-                    crate::ps::process::PsReferencePrimaryToken(
-                        crate::ps::process::PsGetCurrentProcess(),
-                    )
-                };
-                if tok.is_null() {
-                    return Err(STATUS_NO_TOKEN);
-                }
-                // SAFETY: `PsReferencePrimaryToken` returned a new reference.
-                return Ok((unsafe { ObRef::adopt_typed(tok) }, PSEUDO_GRANTED));
+                let (tok, _) = crate::ke::thread::CurrentThread::get()
+                    .and_then(|t| t.effective_token())
+                    .ok_or(STATUS_NO_TOKEN)?;
+                return Ok((tok, PSEUDO_GRANTED));
             }
             _ => unreachable!(),
         }
@@ -190,12 +167,11 @@ pub unsafe extern "C" fn NtOpenProcessTokenEx(
     {
         return STATUS_ACCESS_DENIED;
     }
-    // SAFETY: per the contract; the process and its token are
-    // referenced from the look-ups to the last lines.
+    let Some(primary) = crate::ps::process::primary_token_of(&process) else {
+        return STATUS_NO_TOKEN;
+    };
+    // SAFETY: per the contract; `primary` owns a live token reference.
     unsafe {
-        let primary = ObRef::adopt_typed(crate::ps::process::PsReferencePrimaryToken(
-            process.as_ptr(),
-        ));
         open(
             primary.as_ptr(),
             desired_access,
@@ -255,30 +231,26 @@ pub unsafe extern "C" fn NtDuplicateToken(
         Ok(found) => found,
         Err(status) => return status,
     };
-    // SAFETY: per the contract; the source is referenced until the
-    // last line, the copy until its handle holds it.
-    unsafe {
-        let source = source.as_ptr();
-        match token::of(source).duplicate_level(new_type, requested) {
-            Err(_) => STATUS_BAD_IMPERSONATION_LEVEL,
-            Ok(level) => match token::duplicate(source, new_type, level, effective_only != 0) {
-                None => STATUS_INSUFFICIENT_RESOURCES,
-                Some(copy) => {
-                    let held = ObRef::adopt_typed(copy);
-                    if let Some(ref sd_bytes) = sd
-                        && !crate::ob::security::set(held.as_ptr().cast(), sd_bytes)
-                    {
-                        return STATUS_INSUFFICIENT_RESOURCES;
-                    }
-                    let access = if desired_access == 0 {
-                        granted
-                    } else {
-                        desired_access
-                    };
-                    open_created(held.as_ptr(), access, attributes, new_handle)
+    match source.token().duplicate_level(new_type, requested) {
+        Err(_) => STATUS_BAD_IMPERSONATION_LEVEL,
+        Ok(level) => match source.duplicate(new_type, level, effective_only != 0) {
+            None => STATUS_INSUFFICIENT_RESOURCES,
+            Some(held) => {
+                if let Some(ref sd_bytes) = sd
+                    // SAFETY: `held` owns a live `TOKEN_TYPE` object.
+                    && !unsafe { crate::ob::security::set(held.as_ptr().cast(), sd_bytes) }
+                {
+                    return STATUS_INSUFFICIENT_RESOURCES;
                 }
-            },
-        }
+                let access = if desired_access == 0 {
+                    granted
+                } else {
+                    desired_access
+                };
+                // SAFETY: per the contract; `held` keeps the new token alive.
+                unsafe { open_created(held.as_ptr(), access, attributes, new_handle) }
+            }
+        },
     }
 }
 
@@ -319,41 +291,41 @@ pub unsafe extern "C" fn NtQueryInformationToken(
         Ok((source, _)) => source,
         Err(status) => return status,
     };
-    // SAFETY: per the contract; the token is referenced until the
-    // last line.
-    unsafe {
-        if class == 12
-        /* TokenSessionId */
-        {
-            let sid = token::get_session_id(source.as_ptr()).to_le_bytes();
-            if let Err(status) = crate::svc::capture::write(return_length, sid.len() as u32, mode) {
+    if class == 12
+    /* TokenSessionId */
+    {
+        let sid = source.session_id().to_le_bytes();
+        // SAFETY: per the contract.
+        let r = unsafe { crate::svc::capture::write(return_length, sid.len() as u32, mode) };
+        if let Err(status) = r {
+            return status;
+        }
+        if sid.len() > length as usize {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        // SAFETY: per the contract.
+        return match unsafe { crate::svc::capture::copy_to_caller(buffer, &sid, mode) } {
+            Ok(()) => STATUS_SUCCESS,
+            Err(status) => status,
+        };
+    }
+    let snap = source.snapshot();
+    match token_information_buffer(&snap, class, buffer as u64) {
+        Err(nk_se::information::QueryError::NotFound) => STATUS_NOT_FOUND,
+        Err(nk_se::information::QueryError::InvalidInfoClass) => STATUS_INVALID_INFO_CLASS,
+        Ok(answer) => {
+            // SAFETY: per the contract.
+            let r = unsafe { crate::svc::capture::write(return_length, answer.len() as u32, mode) };
+            if let Err(status) = r {
                 return status;
             }
-            if sid.len() > length as usize {
-                return STATUS_BUFFER_TOO_SMALL;
-            }
-            return match crate::svc::capture::copy_to_caller(buffer, &sid, mode) {
-                Ok(()) => STATUS_SUCCESS,
-                Err(status) => status,
-            };
-        }
-        let snap = token::snapshot(source.as_ptr());
-        match token_information_buffer(&snap, class, buffer as u64) {
-            Err(nk_se::information::QueryError::NotFound) => STATUS_NOT_FOUND,
-            Err(nk_se::information::QueryError::InvalidInfoClass) => STATUS_INVALID_INFO_CLASS,
-            Ok(answer) => {
-                if let Err(status) =
-                    crate::svc::capture::write(return_length, answer.len() as u32, mode)
-                {
-                    return status;
-                }
-                if answer.len() > length as usize {
-                    STATUS_BUFFER_TOO_SMALL
-                } else {
-                    match crate::svc::capture::copy_to_caller(buffer, &answer, mode) {
-                        Ok(()) => STATUS_SUCCESS,
-                        Err(status) => status,
-                    }
+            if answer.len() > length as usize {
+                STATUS_BUFFER_TOO_SMALL
+            } else {
+                // SAFETY: per the contract.
+                match unsafe { crate::svc::capture::copy_to_caller(buffer, &answer, mode) } {
+                    Ok(()) => STATUS_SUCCESS,
+                    Err(status) => status,
                 }
             }
         }
@@ -505,9 +477,7 @@ pub unsafe extern "C" fn NtAdjustPrivilegesToken(
         }
     }
 
-    // SAFETY: `source` is a live `TOKEN_TYPE` object.
-    let (prev, all_assigned) =
-        unsafe { token::adjust_privileges(source.as_ptr(), disable_all_privileges != 0, &reqs) };
+    let (prev, all_assigned) = source.adjust_privileges(disable_all_privileges != 0, &reqs);
 
     let needed =
         (4 + prev.len() * core::mem::size_of::<nk_ntabi::se::LUID_AND_ATTRIBUTES>()) as u32;
@@ -613,8 +583,7 @@ pub unsafe extern "C" fn NtSetInformationToken(
                     Ok(v) => v,
                     Err(st) => return st,
                 };
-            // SAFETY: `source` is a live `TOKEN_TYPE` object.
-            unsafe { token::set_session_id(source.as_ptr(), sid) };
+            source.set_session_id(sid);
             STATUS_SUCCESS
         }
         TOKEN_MANDATORY_POLICY => {
@@ -633,8 +602,7 @@ pub unsafe extern "C" fn NtSetInformationToken(
             if (policy & !0x3) != 0 {
                 return STATUS_INVALID_PARAMETER;
             }
-            // SAFETY: `source` is a live `TOKEN_TYPE` object.
-            unsafe { token::set_mandatory_policy(source.as_ptr(), policy) };
+            source.set_mandatory_policy(policy);
             STATUS_SUCCESS
         }
         TOKEN_UI_ACCESS => {
@@ -662,8 +630,7 @@ pub unsafe extern "C" fn NtSetInformationToken(
                     Ok(v) => v,
                     Err(st) => return st,
                 };
-            // SAFETY: `source` is a live `TOKEN_TYPE` object.
-            unsafe { token::set_ui_access(source.as_ptr(), u32::from(val != 0)) };
+            source.set_ui_access(u32::from(val != 0));
             STATUS_SUCCESS
         }
         TOKEN_VIRTUALIZATION_ENABLED => {
@@ -679,8 +646,7 @@ pub unsafe extern "C" fn NtSetInformationToken(
                     Ok(v) => v,
                     Err(st) => return st,
                 };
-            // SAFETY: `source` is a live `TOKEN_TYPE` object.
-            unsafe { token::set_virtualization_enabled(source.as_ptr(), u32::from(val != 0)) };
+            source.set_virtualization_enabled(u32::from(val != 0));
             STATUS_SUCCESS
         }
         TOKEN_ORIGIN => {
@@ -708,8 +674,7 @@ pub unsafe extern "C" fn NtSetInformationToken(
                     Ok(v) => v,
                     Err(st) => return st,
                 };
-            // SAFETY: `source` is a live `TOKEN_TYPE` object.
-            unsafe { token::set_origin(source.as_ptr(), origin) };
+            source.set_origin(origin);
             STATUS_SUCCESS
         }
         TOKEN_VIRTUALIZATION_ALLOWED => {
@@ -737,8 +702,7 @@ pub unsafe extern "C" fn NtSetInformationToken(
                     Ok(v) => v,
                     Err(st) => return st,
                 };
-            // SAFETY: `source` is a live `TOKEN_TYPE` object.
-            unsafe { token::set_virtualization_allowed(source.as_ptr(), u32::from(val != 0)) };
+            source.set_virtualization_allowed(u32::from(val != 0));
             STATUS_SUCCESS
         }
         TOKEN_INTEGRITY_LEVEL => {
@@ -790,8 +754,7 @@ pub unsafe extern "C" fn NtSetInformationToken(
                     },
                     mode,
                 ) != 0;
-            // SAFETY: `source` is a live `TOKEN_TYPE` object.
-            if !unsafe { token::try_set_integrity_rid(source.as_ptr(), new_rid, allow_raise) } {
+            if !source.try_set_integrity_rid(new_rid, allow_raise) {
                 return STATUS_PRIVILEGE_NOT_HELD;
             }
             STATUS_SUCCESS
@@ -819,8 +782,7 @@ pub unsafe extern "C" fn NtSetInformationToken(
                 Ok(s) => s,
                 Err(st) => return st,
             };
-            // SAFETY: `source` is a live `TOKEN_TYPE` object.
-            let snap = unsafe { token::snapshot(source.as_ptr()) };
+            let snap = source.snapshot();
             if crate::svc::capture::is_user(mode)
                 && !snap.may_own(&sid)
                 && super::access::SeSinglePrivilegeCheck(
@@ -840,8 +802,7 @@ pub unsafe extern "C" fn NtSetInformationToken(
             {
                 return STATUS_INVALID_OWNER;
             }
-            // SAFETY: `source` is a live `TOKEN_TYPE` object.
-            unsafe { token::set_owner(source.as_ptr(), sid) };
+            source.set_owner(sid);
             STATUS_SUCCESS
         }
         TOKEN_PRIMARY_GROUP => {
@@ -867,8 +828,7 @@ pub unsafe extern "C" fn NtSetInformationToken(
                 Ok(s) => s,
                 Err(st) => return st,
             };
-            // SAFETY: `source` is a live `TOKEN_TYPE` object.
-            unsafe { token::set_primary_group(source.as_ptr(), sid) };
+            source.set_primary_group(sid);
             STATUS_SUCCESS
         }
         TOKEN_DEFAULT_DACL => {
@@ -895,8 +855,7 @@ pub unsafe extern "C" fn NtSetInformationToken(
                     Err(st) => return st,
                 }
             };
-            // SAFETY: `source` is a live `TOKEN_TYPE` object.
-            unsafe { token::set_default_dacl(source.as_ptr(), dacl) };
+            source.set_default_dacl(dacl);
             STATUS_SUCCESS
         }
         TOKEN_SESSION_REFERENCE => {
@@ -1015,18 +974,15 @@ pub unsafe extern "C" fn NtCompareTokens(
         Ok(s) => s,
         Err(st) => return st,
     };
-    // SAFETY: `a` and `b` keep both `TOKEN_TYPE` objects alive.
-    let same = unsafe {
-        let ta = token::snapshot(a.as_ptr());
-        let tb = token::snapshot(b.as_ptr());
-        ta.user == tb.user
-            && ta.session_id == tb.session_id
-            && ta.groups == tb.groups
-            && ta.privileges == tb.privileges
-            && ta.is_restricted() == tb.is_restricted()
-            && ta.restricted_sids == tb.restricted_sids
-            && ta.write_restricted == tb.write_restricted
-    };
+    let ta = a.snapshot();
+    let tb = b.snapshot();
+    let same = ta.user == tb.user
+        && ta.session_id == tb.session_id
+        && ta.groups == tb.groups
+        && ta.privileges == tb.privileges
+        && ta.is_restricted() == tb.is_restricted()
+        && ta.restricted_sids == tb.restricted_sids
+        && ta.write_restricted == tb.write_restricted;
     // SAFETY: per the contract.
     match unsafe { crate::svc::capture::write(equal, u8::from(same), mode) } {
         Ok(()) => STATUS_SUCCESS,
@@ -1083,8 +1039,7 @@ pub unsafe extern "C" fn NtPrivilegeCheck(
             Err(st) => return st,
         };
         let luid = (u64::from(entry.Luid.HighPart as u32) << 32) | u64::from(entry.Luid.LowPart);
-        // SAFETY: `tok_ref` keeps `TOKEN_TYPE` alive; checks live adjusted privileges.
-        let has = unsafe { token::privilege_enabled(tok_ref.as_ptr(), luid) };
+        let has = tok_ref.privilege_enabled(luid);
         if has {
             matched += 1;
             entry.Attributes |= 0x8000_0000; // SE_PRIVILEGE_USED_FOR_ACCESS
@@ -1136,10 +1091,10 @@ pub unsafe extern "C" fn NtFilterToken(
         return STATUS_ACCESS_DENIED;
     }
     // Delegate to the unified `token::filter_token_core` (ARCH-2, SEC-3).
-    // SAFETY: `tok_ref` keeps `TOKEN_TYPE` alive; optional list pointers satisfy `mode`.
+    // SAFETY: optional list pointers satisfy `mode`.
     let new_body = match unsafe {
         token::filter_token_core(
-            tok_ref.as_ptr(),
+            &tok_ref,
             flags,
             sids_to_disable,
             privileges_to_delete,
@@ -1150,11 +1105,8 @@ pub unsafe extern "C" fn NtFilterToken(
         Ok(b) => b,
         Err(st) => return st,
     };
-    // SAFETY: `new_body` is a newly created referenced token object.
-    let st = unsafe { open_created(new_body, granted, 0, new_token_handle) };
-    // SAFETY: release creation reference (handle now holds one on success).
-    unsafe { object::dereference(new_body.cast()) };
-    st
+    // SAFETY: `new_body` owns a newly created referenced token object.
+    unsafe { open_created(new_body.as_ptr(), granted, 0, new_token_handle) }
 }
 
 /// Capture a binary Windows SID from caller memory via canonical `se::capture_sid`.
@@ -1500,11 +1452,9 @@ pub unsafe extern "C" fn NtCreateTokenEx(
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     if let Some(ref sd_bytes) = sd
-        // SAFETY: `new_body` is a freshly created referenced `TOKEN_TYPE` object.
-        && !unsafe { crate::ob::security::set(new_body.cast(), sd_bytes) }
+        // SAFETY: `new_body` owns a freshly created referenced `TOKEN_TYPE` object.
+        && !unsafe { crate::ob::security::set(new_body.as_ptr().cast(), sd_bytes) }
     {
-        // SAFETY: release creation reference.
-        unsafe { object::dereference(new_body.cast()) };
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     let grant = if desired_access == 0 {
@@ -1512,11 +1462,8 @@ pub unsafe extern "C" fn NtCreateTokenEx(
     } else {
         desired_access
     };
-    // SAFETY: `new_body` is a freshly created referenced token object.
-    let st = unsafe { open_created(new_body, grant, oa_attrs, token_handle) };
-    // SAFETY: release creation reference (handle now holds one on success).
-    unsafe { object::dereference(new_body.cast()) };
-    st
+    // SAFETY: `new_body` owns a freshly created referenced token object.
+    unsafe { open_created(new_body.as_ptr(), grant, oa_attrs, token_handle) }
 }
 
 /// `NtCreateLowBoxToken`: create a LowBox / AppContainer duplicate of
@@ -1565,13 +1512,9 @@ pub unsafe extern "C" fn NtCreateLowBoxToken(
         Ok(sd) => sd,
         Err(st) => return st,
     };
-    // SAFETY: `tok_ref` keeps `TOKEN_TYPE` alive.
-    let (mut copy, parent_id, orig) = unsafe {
-        let s = token::snapshot(tok_ref.as_ptr());
-        let pid = s.token_id;
-        let o = token::get_origin(tok_ref.as_ptr());
-        (s, pid, o)
-    };
+    let mut copy = tok_ref.snapshot();
+    let parent_id = copy.token_id;
+    let orig = tok_ref.origin();
     copy.token_id = token::allocate_luid();
     copy.modified_id = token::allocate_luid();
     if !package_sid.is_null() {
@@ -1608,25 +1551,19 @@ pub unsafe extern "C" fn NtCreateLowBoxToken(
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     if let Some(ref sd_bytes) = sd
-        // SAFETY: `new_body` is a freshly allocated `TOKEN_TYPE` object.
-        && !unsafe { crate::ob::security::set(new_body.cast(), sd_bytes) }
+        // SAFETY: `new_body` owns a freshly allocated `TOKEN_TYPE` object.
+        && !unsafe { crate::ob::security::set(new_body.as_ptr().cast(), sd_bytes) }
     {
-        // SAFETY: release creation reference.
-        unsafe { object::dereference(new_body.cast()) };
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: `new_body` is a freshly allocated `TOKEN_TYPE` object.
-    unsafe { token::set_parent(new_body, parent_id, orig) };
+    new_body.set_parent(parent_id, orig);
     let grant = if desired_access == 0 {
         granted
     } else {
         object::TOKEN_TYPE.resolve_access(desired_access)
     };
-    // SAFETY: `new_body` is a newly created referenced token object.
-    let st = unsafe { open_created(new_body, grant, oa_attrs, token_handle) };
-    // SAFETY: release creation reference.
-    unsafe { object::dereference(new_body.cast()) };
-    st
+    // SAFETY: `new_body` owns a newly created referenced token object.
+    unsafe { open_created(new_body.as_ptr(), grant, oa_attrs, token_handle) }
 }
 
 /// `NtAdjustGroupsToken`: enable/disable non-mandatory groups in `token_handle`
@@ -1697,23 +1634,21 @@ pub unsafe extern "C" fn NtAdjustGroupsToken(
     }
 
     let prev_cap = (!previous_state.is_null()).then_some(buffer_length);
-    // SAFETY: `tok_ref` keeps `TOKEN_TYPE` alive.
-    let ((prev, all_assigned), needed) = match unsafe {
-        token::adjust_groups(tok_ref.as_ptr(), reset_to_default != 0, &reqs, prev_cap)
-    } {
-        token::AdjustGroupsOutcome::Applied(res, needed) => (res, needed),
-        token::AdjustGroupsOutcome::BufferTooSmall(needed) => {
-            if !return_length.is_null() {
-                // SAFETY: per the contract.
-                if let Err(st) = unsafe { crate::svc::capture::write(return_length, needed, mode) }
-                {
-                    return st;
+    let ((prev, all_assigned), needed) =
+        match tok_ref.adjust_groups(reset_to_default != 0, &reqs, prev_cap) {
+            token::AdjustGroupsOutcome::Applied(res, needed) => (res, needed),
+            token::AdjustGroupsOutcome::BufferTooSmall(needed) => {
+                if !return_length.is_null() {
+                    // SAFETY: per the contract.
+                    let r = unsafe { crate::svc::capture::write(return_length, needed, mode) };
+                    if let Err(st) = r {
+                        return st;
+                    }
                 }
+                return STATUS_BUFFER_TOO_SMALL;
             }
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        token::AdjustGroupsOutcome::Error(st) => return st,
-    };
+            token::AdjustGroupsOutcome::Error(st) => return st,
+        };
 
     let header_bytes = 8 + prev.len() * 16;
     if !return_length.is_null() {

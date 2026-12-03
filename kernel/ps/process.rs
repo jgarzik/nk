@@ -226,8 +226,9 @@ pub fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
     } else {
         nk_se::token::Token::system()
     };
-    let token =
-        crate::se::token::create(sys_token).ok_or("no memory for the System process's token")?;
+    let token = crate::se::token::create(sys_token)
+        .ok_or("no memory for the System process's token")?
+        .into_typed_raw();
     crate::se::token::init()?;
     // SAFETY: a fresh, zeroed object of a process's size, which the pool
     // aligns to 16 bytes; nothing else has it yet.
@@ -380,13 +381,9 @@ pub unsafe fn create_minimal_unpublished(
     // Clone parent's primary token into an independent `TokenBody` so session
     // and privilege adjustments on the child never mutate the parent's token.
     // SAFETY: `parent` is live per the contract.
-    let parent_token = unsafe { PsReferencePrimaryToken(parent) };
-    // SAFETY: `parent_token` is a live referenced `TOKEN_TYPE` object.
-    let cloned_token = unsafe {
-        crate::se::token::duplicate(parent_token, nk_se::token::TokenType::Primary, 0, false)
-    };
-    // SAFETY: release temporary reference on `parent_token`.
-    unsafe { object::dereference(parent_token.cast()) };
+    let parent_token = unsafe { object::ObRef::adopt_typed(PsReferencePrimaryToken(parent)) };
+    let cloned_token = parent_token.duplicate(nk_se::token::TokenType::Primary, 0, false);
+    drop(parent_token);
     let Some(token) = cloned_token else {
         // SAFETY: newly created process; tear down space and table before dereferencing.
         unsafe {
@@ -424,7 +421,7 @@ pub unsafe fn create_minimal_unpublished(
         process
             .add(layout::TOKEN)
             .cast::<*mut crate::se::token::TokenBody>()
-            .write(token);
+            .write(token.into_typed_raw());
         process
             .add(layout::OBJECT_TABLE)
             .cast::<*mut crate::ob::handle::HandleTable>()
@@ -533,11 +530,9 @@ pub fn reference_primary_token() -> *mut crate::se::token::TokenBody {
 /// `!Send` and `!Sync` so the capability stays on the calling thread; its
 /// methods provide safe access to the current process without repeating
 /// raw-pointer contracts at internal call sites.
-#[allow(dead_code)] // Consumed incrementally across L1/L2 migration.
 #[derive(Clone, Copy)]
 pub struct CurrentProcess(core::marker::PhantomData<*mut ()>);
 
-#[allow(dead_code)] // Consumed incrementally across L1/L2 migration.
 impl CurrentProcess {
     /// Obtain the capability for the calling thread's current process, or
     /// `None` during early boot before a thread is attached to a process.
@@ -555,6 +550,32 @@ impl CurrentProcess {
     #[inline]
     pub fn ptr(self) -> *mut Process {
         current_ptr()
+    }
+
+    /// Owned reference to the current process's primary token.
+    pub fn primary_token(self) -> Option<object::ObRef<crate::se::token::TokenBody>> {
+        // SAFETY: `self` witnesses a live current process.
+        let tok = unsafe { PsReferencePrimaryToken(self.ptr()) };
+        if tok.is_null() {
+            None
+        } else {
+            // SAFETY: `PsReferencePrimaryToken` returned a live `TokenBody` with +1 ref.
+            Some(unsafe { object::ObRef::adopt_typed(tok) })
+        }
+    }
+}
+
+/// Owned reference to `process`'s primary token.
+pub fn primary_token_of(
+    process: &object::ObRef<Process>,
+) -> Option<object::ObRef<crate::se::token::TokenBody>> {
+    // SAFETY: `process` owns a live OB reference to a `Process`.
+    let tok = unsafe { PsReferencePrimaryToken(process.as_ptr()) };
+    if tok.is_null() {
+        None
+    } else {
+        // SAFETY: `PsReferencePrimaryToken` returned a live `TokenBody` with +1 ref.
+        Some(unsafe { object::ObRef::adopt_typed(tok) })
     }
 }
 

@@ -225,8 +225,7 @@ pub unsafe extern "C" fn RtlCheckTokenCapability(
         Ok(pair) => pair,
         Err(st) => return st,
     };
-    // SAFETY: `tok_ref` keeps the `Token` object alive; snapshot reflects live group adjustments.
-    let snap = unsafe { super::token::snapshot(tok_ref.as_ptr()) };
+    let snap = tok_ref.snapshot();
     let has = snap.has_sid(&sid_bytes[..sid_len], false)
         && (!snap.is_restricted()
             || snap.write_restricted

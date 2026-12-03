@@ -85,7 +85,9 @@ pub unsafe extern "C" fn SeAssignSecurity(
             (Ok(parent), Ok(explicit)) => (parent, explicit),
             (Err(status), _) | (_, Err(status)) => return status,
         };
-        let snap = token::snapshot(token::effective_body(subject));
+        let Some(snap) = token::effective_body(subject).map(token::TokenBody::snapshot) else {
+            return STATUS_NO_TOKEN;
+        };
         let assigned = assign_security(&Creation {
             parent: parent.as_ref().map(Copies::parts).as_ref(),
             explicit: explicit.as_ref().map(Copies::parts).as_ref(),
@@ -220,12 +222,7 @@ pub unsafe extern "C" fn SeSetSecurityDescriptorInfo(
         if information & nk_se::OWNER_SECURITY_INFORMATION != 0
             && let Some(owner) = new.parts().owner
         {
-            // SAFETY: an all-zero subject context is a valid value.
-            let mut subject: SECURITY_SUBJECT_CONTEXT = core::mem::zeroed();
-            let subject = &raw mut subject;
-            token::SeCaptureSubjectContext(subject);
-            let valid = token::snapshot(token::effective_body(subject)).valid_owner(owner);
-            token::SeReleaseSubjectContext(subject);
+            let valid = token::snapshot_current_effective().is_some_and(|t| t.valid_owner(owner));
             if !valid {
                 return STATUS_INVALID_OWNER;
             }

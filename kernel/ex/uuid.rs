@@ -129,31 +129,9 @@ pub unsafe extern "C" fn NtAllocateUuids(
 pub unsafe extern "C" fn NtSetUuidSeed(seed: *const u8) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
     if crate::svc::capture::is_user(mode) {
-        let mut ctx = nk_ntabi::se::SECURITY_SUBJECT_CONTEXT {
-            ClientToken: core::ptr::null_mut(),
-            ImpersonationLevel: 0,
-            PrimaryToken: core::ptr::null_mut(),
-            ProcessAuditId: core::ptr::null_mut(),
-        };
-        // SAFETY: valid local `SECURITY_SUBJECT_CONTEXT`.
-        unsafe { crate::se::token::SeCaptureSubjectContext(&raw mut ctx) };
-        let tok = if !ctx.ClientToken.is_null() {
-            ctx.ClientToken
-        } else {
-            ctx.PrimaryToken
-        };
-        let auth_id = if !tok.is_null() && {
-            // SAFETY: `SeCaptureSubjectContext` returned a live OB object pointer.
-            let ty = unsafe { crate::ob::object::type_of(tok.cast()) };
-            core::ptr::eq(ty, &raw const crate::ob::object::TOKEN_TYPE)
-        } {
-            // SAFETY: captured reference to a live `TOKEN_TYPE` body.
-            unsafe { crate::se::token::authentication_id(tok.cast()) }
-        } else {
-            0
-        };
-        // SAFETY: balances `SeCaptureSubjectContext`.
-        unsafe { crate::se::token::SeReleaseSubjectContext(&raw mut ctx) };
+        let auth_id = crate::ke::thread::CurrentThread::get()
+            .and_then(|t| t.effective_token())
+            .map_or(0, |(tok, _)| tok.authentication_id());
         const NETWORK_SERVICE_LUID: u64 = 0x3E4;
         if auth_id != nk_se::token::SYSTEM_LUID && auth_id != NETWORK_SERVICE_LUID {
             return nk_ntabi::status::STATUS_ACCESS_DENIED;

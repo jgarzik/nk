@@ -405,7 +405,7 @@ pub unsafe fn set_process_session(
         // Update primary token's session ID as well (Windows keeps them aligned).
         let tok = super::process::PsReferencePrimaryToken(proc_body);
         if !tok.is_null() {
-            crate::se::token::set_session_id(tok.cast(), session_id);
+            (&*tok).set_session_id(session_id);
             crate::ob::object::dereference(tok.cast());
         }
 
