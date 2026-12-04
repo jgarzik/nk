@@ -367,8 +367,8 @@ pub unsafe fn wait_objects_as(
             {
                 if alertable_wait_begins(me, mode) {
                     let _ = register.claim(STATUS_ALERTED);
-                } else if mode == nk_ntabi::io::USER_MODE && !super::apc::user_queue_empty(me) {
-                    super::apc::set_user_pending(me);
+                } else if mode == nk_ntabi::io::USER_MODE && !super::apc::user_queue_empty() {
+                    super::apc::set_user_pending();
                     let _ = register.claim(nk_ntabi::status::STATUS_USER_APC as u32);
                 }
             }
@@ -532,8 +532,8 @@ pub(crate) fn delay_execution(
 ) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
     let interval = delay_interval.read()?;
     if interval == 0 {
-        if alertable != 0 && rq.is_user() && !super::apc::user_queue_empty(thread::current()) {
-            super::apc::set_user_pending(thread::current());
+        if alertable != 0 && rq.is_user() && !super::apc::user_queue_empty() {
+            super::apc::set_user_pending();
             return Ok(nk_ntabi::status::STATUS_USER_APC);
         }
         thread::yield_now();

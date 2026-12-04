@@ -1777,22 +1777,27 @@ pub fn with_module_view<R>(address: u64, f: impl FnOnce(&Module, &[u8]) -> R) ->
 
 /// Where `address` is, for the report of a fatal error: prints as
 /// `sioctl.sys+0x1234`, or as `no image`. Takes the table whoever holds
-/// it, so only the path that stops the system may ask.
-pub fn locate_fatal(address: u64) -> Located {
+/// it, so only the path that stops the system may ask (`ARCH-2`, `KE-4`).
+///
+/// # Safety
+/// Every other online processor must be stopped (`kd::stopping()`).
+pub unsafe fn locate_fatal(address: u64) -> Located {
+    // SAFETY: per caller contract.
     Located(
-        MODULES
-            .force_lock()
+        unsafe { MODULES.force_lock() }
             .containing(address)
             .map(|module| (module, address - module.base)),
     )
 }
 
 /// Like [`locate_fatal`], returning `None` when `address` does not lie inside
-/// any loaded image. Only safe to call from the stopping processor.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-pub fn try_locate_fatal(address: u64) -> Option<Located> {
-    MODULES
-        .force_lock()
+/// any loaded image.
+///
+/// # Safety
+/// Every other online processor must be stopped (`kd::stopping()`).
+pub unsafe fn try_locate_fatal(address: u64) -> Option<Located> {
+    // SAFETY: per caller contract.
+    unsafe { MODULES.force_lock() }
         .containing(address)
         .map(|module| Located(Some((module, address - module.base))))
 }
@@ -1803,7 +1808,13 @@ pub struct FatalLocation(pub u64);
 
 impl core::fmt::Display for FatalLocation {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Display::fmt(&locate_fatal(self.0), f)
+        let loc = if crate::kd::stopping() {
+            // SAFETY: `kd::stopping()` is set only once `kd::stop()` owns system stop.
+            unsafe { locate_fatal(self.0) }
+        } else {
+            Located(module_containing(self.0).map(|m| (m, self.0 - m.base)))
+        };
+        core::fmt::Display::fmt(&loc, f)
     }
 }
 

@@ -792,7 +792,7 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                 if unsafe { crate::ke::thread::is_terminating(me) } {
                     return super::user::finish_user_trap_exit(frame);
                 }
-                if crate::ke::apc::user_pending(me) {
+                if crate::ke::apc::user_pending() {
                     super::enable_interrupts();
                     let _ = super::user::deliver_user_apc(frame);
                     // SAFETY: `me` is the live current `Thread`.

@@ -707,7 +707,7 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
             if unsafe { crate::ke::thread::is_terminating(me) } {
                 return super::user::finish_user_trap_exit(frame);
             }
-            if !me.is_null() && crate::ke::apc::user_pending(me) {
+            if crate::ke::apc::user_pending() {
                 super::enable_interrupts();
                 let _ = super::user::deliver_user_apc_from_trap(frame);
                 // SAFETY: `me` is the running Ring 3 thread.
@@ -915,9 +915,9 @@ static IDT: Idt = Idt(UnsafeCell::new(
 ));
 
 /// Build and load the IDT. `code_selector` is the kernel code segment;
-/// `fault_ist` is the interrupt-stack index for faults that must not trust
-/// the current stack (double fault, NMI).
-pub fn init(code_selector: u16, fault_ist: u8) {
+/// `df_ist`, `nmi_ist`, and `mc_ist` are separate interrupt-stack indices for
+/// double fault (vector 8), NMI (vector 2), and machine check (vector 18) (`ARCH-10`).
+pub fn init(code_selector: u16, df_ist: u8, nmi_ist: u8, mc_ist: u8) {
     // SAFETY: single-threaded early boot; nothing else references the IDT.
     let idt = unsafe { &mut *IDT.0.get() };
     for (vector, gate) in idt.iter_mut().enumerate() {
@@ -925,10 +925,11 @@ pub fn init(code_selector: u16, fault_ist: u8) {
         *gate = Gate {
             offset_low: addr as u16,
             selector: code_selector,
-            ist: if vector == 2 || vector == 8 {
-                fault_ist
-            } else {
-                0
+            ist: match vector {
+                2 => nmi_ist,
+                8 => df_ist,
+                18 => mc_ist,
+                _ => 0,
             },
             kind: if matches!(
                 vector as u64,

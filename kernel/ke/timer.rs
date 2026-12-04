@@ -141,11 +141,12 @@ fn link_of(timer: *mut KTIMER) -> *mut ListEntry {
         .cast()
 }
 
-/// The due time of a listed timer, given its link.
-fn due_of(link: *mut ListEntry) -> u64 {
-    // SAFETY: called by the table on links of listed timers, which their
-    // owners keep valid while listed, under the table's lock, which owns
-    // `DueTime`.
+/// The due time of a listed timer, given its link (`KE-14`).
+///
+/// # Safety
+/// `link` must point to the `TimerListEntry` field of a live `KTIMER`.
+unsafe fn due_of(link: *mut ListEntry) -> u64 {
+    // SAFETY: per caller contract.
     unsafe { (&raw const (*timer_of(link)).DueTime).read() }
 }
 
@@ -195,7 +196,7 @@ unsafe fn withdraw(timer: *mut KTIMER) -> bool {
             return false;
         }
         let due = (&raw const (*timer).DueTime).read();
-        let earliest = buckets.remove(link_of(timer), due, due_of);
+        let earliest = buckets.remove(link_of(timer), due, |l| due_of(l));
         table.earliest[timer_hand(due)].store(earliest, Ordering::Release);
         misc_flags(timer).fetch_and(!TIMER_INSERTED, Ordering::Release);
         true
@@ -214,7 +215,7 @@ unsafe fn insert(table: &Table, buckets: &mut TimerBuckets, timer: *mut KTIMER, 
         (&raw mut (*timer).DueTime).write(due);
         (&raw mut (*timer).Processor).write(pcr::current_processor() as u16);
         (&raw mut (*timer).Header.Hand).write(timer_hand(due) as u8);
-        let earliest = buckets.insert(link_of(timer), due, due_of);
+        let earliest = buckets.insert(link_of(timer), due, |l| due_of(l));
         table.earliest[timer_hand(due)].store(earliest, Ordering::Release);
         misc_flags(timer).fetch_or(TIMER_INSERTED, Ordering::Release);
     }
@@ -274,7 +275,8 @@ unsafe extern "C" fn expire(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mu
             {
                 let mut buckets = table.buckets.lock();
                 // SAFETY: listed timers are kept valid by their owners.
-                let Some((link, earliest)) = (unsafe { buckets.pop_due(hand, now, due_of) }) else {
+                let Some((link, earliest)) = (unsafe { buckets.pop_due(hand, now, |l| due_of(l)) })
+                else {
                     break;
                 };
                 table.earliest[hand].store(earliest, Ordering::Release);

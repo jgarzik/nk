@@ -128,17 +128,17 @@ pub fn pcr() -> *mut u8 {
     pcr as *mut u8
 }
 
-/// This processor's area. The PCR is its first field.
-fn area() -> &'static CpuArea {
-    // SAFETY: x18 holds the address of this processor's `CpuArea`, which
-    // lives forever; the fields reached through this reference are only
-    // ever accessed through shared references.
-    unsafe { &*pcr().cast::<CpuArea>() }
-}
-
-/// The generic kernel's state for this processor.
+/// The generic kernel's state for this processor (`ARCH-5`: projects directly
+/// to `CpuArea.generic` without forming `&CpuArea` over mutable `pcr` or
+/// `overflow_stack` bytes).
 pub fn percpu() -> &'static PerCpu {
-    &area().generic
+    // SAFETY: `pcr()` points to this processor's forever-live `CpuArea`, and
+    // `generic` (`PerCpu`) is only ever accessed via shared references.
+    unsafe {
+        &*pcr()
+            .byte_add(core::mem::offset_of!(CpuArea, generic))
+            .cast::<PerCpu>()
+    }
 }
 
 /// The current IRQL. It is the interrupt controller's priority mask and

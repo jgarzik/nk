@@ -228,14 +228,13 @@ const _: () = {
 /// `SiloMonitors(3) -> LdrLoader(2)` rank inversions.
 #[inline]
 pub fn holds_inner_passive_lock() -> bool {
-    crate::ke::thread::with_passive_ranks(|h| h.max_rank() >= PassiveRank::SiloMonitors as u8)
-        .unwrap_or(false)
+    crate::ke::thread::passive_ranks_max_rank() >= PassiveRank::SiloMonitors as u8
 }
 
 #[inline]
 fn enter_passive_rank(id: usize, rank: PassiveRank) {
     let r = rank as u8;
-    if let Some(Err(v)) = crate::ke::thread::with_passive_ranks(|h| h.acquire(id, r)) {
+    if let Some(Err(v)) = crate::ke::thread::passive_ranks_enter(id, r) {
         crate::kd::bugcheck(format_args!(
             "passive lock rank violation acquiring {rank:?} (rank {r}, lock {id:#x}): {v:?}",
         ));
@@ -244,12 +243,12 @@ fn enter_passive_rank(id: usize, rank: PassiveRank) {
 
 #[inline]
 fn leave_passive_rank(id: usize) {
-    let _ = crate::ke::thread::with_passive_ranks(|h| h.release(id));
+    crate::ke::thread::passive_ranks_leave(id);
 }
 
 #[inline]
 fn is_passive_held(id: usize) -> bool {
-    crate::ke::thread::with_passive_ranks(|h| h.contains(id)).unwrap_or(false)
+    crate::ke::thread::passive_ranks_contains(id)
 }
 
 /// A kernel-internal re-entrant `KMUTANT` tracked in `Thread::held_passive_ranks`
@@ -490,7 +489,7 @@ impl<T> PushLock<T> {
     fn enter_rank(&self) {
         let r = self.rank as u8;
         let id = self.lock.get().addr();
-        if let Some(Err(v)) = crate::ke::thread::with_passive_ranks(|h| h.acquire(id, r)) {
+        if let Some(Err(v)) = crate::ke::thread::passive_ranks_enter(id, r) {
             crate::kd::bugcheck(format_args!(
                 "passive lock rank violation acquiring {:?} (rank {r}, lock {id:#x}): {v:?}",
                 self.rank
@@ -501,7 +500,7 @@ impl<T> PushLock<T> {
     #[inline]
     fn leave_rank(&self) {
         let id = self.lock.get().addr();
-        let _ = crate::ke::thread::with_passive_ranks(|h| h.release(id));
+        crate::ke::thread::passive_ranks_leave(id);
     }
 
     /// Acquire exclusive access (writer), entering a critical region.

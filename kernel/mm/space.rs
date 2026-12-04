@@ -433,7 +433,8 @@ impl AddressSpace {
     /// `0x7FFE_0000`.
     pub fn new() -> Option<Self> {
         let root = alloc_frames(1)?;
-        arch::copy_kernel_half(root);
+        // SAFETY: `root` is a freshly allocated, zeroed page-table frame.
+        unsafe { arch::copy_kernel_half(root) };
         let space = Self {
             root,
             lock: PushLock::ranked(

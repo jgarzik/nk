@@ -12,7 +12,6 @@
 //!   where `callout_type == 0` initializes and `1` exits.
 
 #![allow(non_snake_case)]
-#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};

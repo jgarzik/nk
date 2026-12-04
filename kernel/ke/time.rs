@@ -205,12 +205,7 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
         page.add(SHARED_TICK_MULTIPLIER)
             .cast::<u32>()
             .write_volatile(TICK_MULTIPLIER);
-        let (image_machine, native_arch, test_ret): (u16, u16, u64) =
-            if cfg!(target_arch = "x86_64") {
-                (0x8664, 9, 0xC3)
-            } else {
-                (0xAA64, 12, 0)
-            };
+        let (image_machine, native_arch, test_ret): (u16, u16, u64) = arch::KUSD_MACHINE_TUPLE;
         page.add(SHARED_IMAGE_NUMBER_LOW)
             .cast::<u16>()
             .write_volatile(image_machine);

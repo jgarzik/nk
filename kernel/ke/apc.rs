@@ -97,23 +97,33 @@ unsafe fn user_pending_slot<'a>(thread: *mut thread::Thread) -> &'a AtomicU8 {
 }
 
 /// Whether the running thread has a user-mode APC marked pending for delivery
-/// on return to Ring 3.
-#[allow(dead_code)]
-pub fn user_pending(thread: *mut thread::Thread) -> bool {
-    // SAFETY: `thread` is the running thread.
-    unsafe { user_pending_slot(thread) }.load(Ordering::Acquire) != 0
+/// on return to Ring 3 (`KE-1`).
+pub fn user_pending() -> bool {
+    let me = thread::current();
+    if me.is_null() {
+        return false;
+    }
+    // SAFETY: `me` is the live running thread.
+    unsafe { user_pending_slot(me) }.load(Ordering::Acquire) != 0
 }
 
-/// Whether `thread`'s user-mode APC queue is empty.
-pub fn user_queue_empty(thread: *mut thread::Thread) -> bool {
-    // SAFETY: `thread` is the running thread.
-    unsafe { empty(user_queue(thread)) }
+/// Whether the running thread's user-mode APC queue is empty (`KE-1`).
+pub fn user_queue_empty() -> bool {
+    let me = thread::current();
+    if me.is_null() {
+        return true;
+    }
+    // SAFETY: `me` is the live running thread.
+    unsafe { empty(user_queue(me)) }
 }
 
-/// Mark user-mode APC delivery pending on `thread`.
-pub fn set_user_pending(thread: *mut thread::Thread) {
-    // SAFETY: `thread` is live.
-    unsafe { user_pending_slot(thread) }.fetch_or(1, Ordering::Release);
+/// Mark user-mode APC delivery pending on the running thread (`KE-1`).
+pub fn set_user_pending() {
+    let me = thread::current();
+    if !me.is_null() {
+        // SAFETY: `me` is the live running thread.
+        unsafe { user_pending_slot(me) }.fetch_or(1, Ordering::Release);
+    }
 }
 
 /// Pop one pending user-mode APC from the running thread, invoke its
@@ -660,14 +670,17 @@ pub fn deliver() {
 
 /// `KiCheckForKernelApcDelivery`: the thread has left the region that
 /// held its kernel APCs back. At `PASSIVE_LEVEL` they run now; above,
-/// when the IRQL falls.
-fn check_delivery(me: *mut thread::Thread) {
+/// when the IRQL falls (`KE-14`).
+///
+/// # Safety
+/// `me` must be the live running thread.
+unsafe fn check_delivery(me: *mut thread::Thread) {
     if irql::current() == irql::PASSIVE_LEVEL {
         irql::raise(APC_LEVEL);
         deliver();
         irql::lower(irql::PASSIVE_LEVEL);
     } else {
-        // SAFETY: the running thread.
+        // SAFETY: per caller contract, `me` is the running thread.
         unsafe { pending(me).store(1, Ordering::Relaxed) };
         arch::self_interrupt(arch::APC.0);
     }
@@ -843,8 +856,8 @@ pub(crate) fn test_alert(rq: &crate::svc::capture::Requestor<'_>) -> Result<NTST
         a_mode.swap(0, Ordering::AcqRel) != 0
             || (rq.is_user() && a_kern.swap(0, Ordering::AcqRel) != 0)
     };
-    if rq.is_user() && !user_queue_empty(me) {
-        set_user_pending(me);
+    if rq.is_user() && !user_queue_empty() {
+        set_user_pending();
     }
     Ok(if was_alerted {
         STATUS_ALERTED

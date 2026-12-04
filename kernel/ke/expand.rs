@@ -141,7 +141,8 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
             // SAFETY: caller supplied a handle from `KeAllocateCalloutStack{,Ex}`.
             let pool = unsafe { &*context.cast::<CalloutStackPool>() };
             if let Some(segment) = pool.take_fitting(need) {
-                if let Err(segment) = thread::push_segment(segment) {
+                // SAFETY: `segment` is a valid exclusive kernel stack from `CalloutStackPool`.
+                if let Err(segment) = unsafe { thread::push_segment(segment) } {
                     pool.give_back(segment);
                     return STATUS_NO_MEMORY;
                 }
@@ -150,7 +151,8 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
                 unsafe {
                     arch::call_on_stack(segment.top, on_segment, (&raw const callout).addr())
                 };
-                if let Some(returned) = thread::pop_segment_returning(false) {
+                // SAFETY: `call_on_stack` returned normally on our original stack.
+                if let Some(returned) = unsafe { thread::pop_segment_returning(false) } {
                     pool.give_back(returned);
                 }
                 return STATUS_SUCCESS;
@@ -181,7 +183,8 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
     let Some(segment) = segment else {
         return STATUS_NO_MEMORY;
     };
-    if let Err(segment) = thread::push_segment(segment) {
+    // SAFETY: `segment` is a valid exclusive kernel stack.
+    if let Err(segment) = unsafe { thread::push_segment(segment) } {
         if from_pool {
             // SAFETY: `from_pool` implies `context` is a live `CalloutStackPool`.
             unsafe { (*context.cast::<CalloutStackPool>()).give_back(segment) };
@@ -195,7 +198,8 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
     // SAFETY: the segment is mapped, the thread's own and unused; the
     // callout outlives the call.
     unsafe { arch::call_on_stack(segment.top, on_segment, (&raw const callout).addr()) };
-    if let Some(returned) = thread::pop_segment_returning(false) {
+    // SAFETY: `call_on_stack` returned normally on our original stack.
+    if let Some(returned) = unsafe { thread::pop_segment_returning(false) } {
         if from_pool {
             // SAFETY: `from_pool` implies `context` is a live `CalloutStackPool`.
             unsafe { (*context.cast::<CalloutStackPool>()).give_back(returned) };
@@ -312,7 +316,8 @@ extern "C" fn on_segment(callout: usize) {
 /// # Safety
 /// Called once by the unwind, on the segment.
 unsafe fn unwound(_: *mut c_void) {
-    thread::pop_segment(true);
+    // SAFETY: unwinding off the pushed expanded segment.
+    unsafe { thread::pop_segment(true) };
 }
 
 // ---- tests --------------------------------------------------------------

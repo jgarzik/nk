@@ -10,11 +10,16 @@
 
 #![cfg_attr(not(test), no_std)]
 
+#[deny(unsafe_code)]
 pub mod apc;
+#[deny(unsafe_code)]
 pub mod bugcheck;
+#[deny(unsafe_code)]
 pub mod kdpower;
 pub mod sched;
+#[deny(unsafe_code)]
 pub mod topology;
+#[deny(unsafe_code)]
 pub mod wait;
 
 use core::sync::atomic::{AtomicU32, Ordering};

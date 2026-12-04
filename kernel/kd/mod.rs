@@ -241,7 +241,8 @@ pub fn print(args: fmt::Arguments<'_>) {
     // What the stopping processor prints, a driver's bugcheck callback
     // included, goes out whoever held the console.
     if stopping_here() {
-        return print_forced(args);
+        // SAFETY: `stopping_here()` proves this CPU is the sole stopping processor.
+        return unsafe { print_forced(args) };
     }
     CONSOLE.lock().write_fmt(args);
 }
@@ -250,15 +251,20 @@ pub fn print(args: fmt::Arguments<'_>) {
 /// sink only, avoiding flooding the GOP framebuffer at `HIGH_LEVEL`.
 pub fn print_serial(args: fmt::Arguments<'_>) {
     if stopping_here() {
-        return print_forced(args);
+        // SAFETY: `stopping_here()` proves this CPU is the sole stopping processor.
+        return unsafe { print_forced(args) };
     }
     CONSOLE.lock().write_fmt_uart_only(args);
 }
 
 /// Print on the way to stopping the system: the error may have struck
 /// while printing, so the console is taken anyway.
-fn print_forced(args: fmt::Arguments<'_>) {
-    CONSOLE.force_lock().write_fmt_forced(args);
+///
+/// # Safety
+/// Caller must be the sole stopping processor in [`stop`].
+unsafe fn print_forced(args: fmt::Arguments<'_>) {
+    // SAFETY: per caller contract, all other CPUs are stopped.
+    unsafe { CONSOLE.force_lock() }.write_fmt_forced(args);
 }
 
 /// Print a line on the diagnostic console.
@@ -321,8 +327,11 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
         // idempotent and fault-safe, ensuring a secondary error before reclaim
         // still reaches GOP while a VRAM fault inside reclaim skips GOP.
         Err(stopper) if stopper == here => {
-            CONSOLE.force_lock().on_bugcheck_forced();
-            print_forced(format_args!("\na second error while stopping: {why}\n"));
+            // SAFETY: this CPU is already the sole stopping processor.
+            unsafe {
+                CONSOLE.force_lock().on_bugcheck_forced();
+                print_forced(format_args!("\na second error while stopping: {why}\n"));
+            }
             if BUGCHECK_HALT.load(Ordering::Relaxed) {
                 halt()
             }
@@ -353,9 +362,12 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
     if let Some(data) = data {
         crate::ke::bugcheck::record(data);
     }
-    CONSOLE.force_lock().on_bugcheck_forced();
-    print_forced(format_args!("\nBUGCHECK: {why}\n"));
-    dump_fatal_stack();
+    // SAFETY: every other online CPU has been sent the stop NMI/IPI and waited on.
+    unsafe {
+        CONSOLE.force_lock().on_bugcheck_forced();
+        print_forced(format_args!("\nBUGCHECK: {why}\n"));
+        dump_fatal_stack();
+    }
     // SAFETY: this processor alone runs, at HIGH_LEVEL, and gets here
     // once.
     unsafe { crate::ke::bugcheck::run_callbacks() };
@@ -402,7 +414,10 @@ pub fn dump_stack_trace(prefix: &str) {
 /// Print up to 10 resolved return addresses (`image+0xRVA`) scanned from the
 /// stopping processor's current stack page. Never faults and avoids printing
 /// the word "BUGCHECK" so negative test judges match only the stop line.
-fn dump_fatal_stack() {
+///
+/// # Safety
+/// Caller must be the sole stopping processor in [`stop`].
+unsafe fn dump_fatal_stack() {
     let sp = arch::stack_pointer();
     let start = (sp + 7) & !7;
     // Stay strictly within the current 4 KiB page so we cannot trigger a
@@ -411,21 +426,26 @@ fn dump_fatal_stack() {
     let mut printed = 0usize;
     let mut p = start;
     while p + 8 <= end && printed < 10 {
-        // SAFETY: `p` is 8-byte aligned within the live current stack page.
+        // SAFETY: `p` is 8-byte aligned within the live current stack page, and
+        // per caller contract all other CPUs are stopped.
         let word = unsafe { (p as *const u64).read_volatile() };
         if word >= 0xFFFF_8000_0000_0000
-            && let Some(loc) = crate::ldr::try_locate_fatal(word)
+            // SAFETY: per caller contract, all other CPUs are stopped.
+            && let Some(loc) = unsafe { crate::ldr::try_locate_fatal(word) }
         {
             if printed == 0 {
-                print_forced(format_args!("STACK:"));
+                // SAFETY: per caller contract.
+                unsafe { print_forced(format_args!("STACK:")) };
             }
-            print_forced(format_args!(" {loc}"));
+            // SAFETY: per caller contract.
+            unsafe { print_forced(format_args!(" {loc}")) };
             printed += 1;
         }
         p += 8;
     }
     if printed > 0 {
-        print_forced(format_args!("\n"));
+        // SAFETY: per caller contract, this CPU is the sole stopping processor.
+        unsafe { print_forced(format_args!("\n")) };
     }
 }
 

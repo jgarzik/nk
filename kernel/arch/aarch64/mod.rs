@@ -126,8 +126,13 @@ pub fn halt() -> ! {
 }
 
 /// Continue on a new stack: call `entry(info)` with the stack pointer at
-/// `top`. Whatever was on the old stack is abandoned.
-pub fn switch_stack(
+/// `top`. Whatever was on the old stack is abandoned (`ARCH-4`).
+///
+/// # Safety
+/// `top` must be the 16-byte-aligned top of a mapped kernel stack exclusively
+/// owned by this processor, and no live Rust frames on the old stack may need
+/// destructors to run.
+pub unsafe fn switch_stack(
     top: u64,
     entry: extern "C" fn(&'static BootInfo) -> !,
     info: &'static BootInfo,
@@ -153,8 +158,12 @@ pub fn switch_stack(
 pub fn smp_finish() {}
 
 /// Record the kernel stack this processor now runs on. Nothing to do
-/// here: exception entry recognises an overflow from the stack pointer.
-pub fn set_kernel_stack(_base: u64, _top: u64) {}
+/// here: exception entry recognises an overflow from the stack pointer (`ARCH-4`).
+///
+/// # Safety
+/// Mirrors x86-64's `set_kernel_stack` contract (`[base, top)` is a live
+/// exclusively owned kernel stack).
+pub unsafe fn set_kernel_stack(_base: u64, _top: u64) {}
 
 /// Set the user-mode thread-local base (`TPIDR_EL0` / x86 `KERNEL_GS_BASE`).
 pub fn set_user_gs_base(base: u64) {
@@ -163,8 +172,11 @@ pub fn set_user_gs_base(base: u64) {
 }
 
 /// Take over the boot CPU, processor 0: exception vectors, PCR. Prints
-/// nothing and takes no lock: it runs before either works.
-pub fn cpu_init() {
+/// nothing and takes no lock: it runs before either works (`ARCH-4`).
+///
+/// # Safety
+/// Must be called exactly once during single-threaded early boot on CPU 0.
+pub unsafe fn cpu_init() {
     trap::init();
     cpu::init(0);
 }
@@ -200,8 +212,12 @@ static LOW_ROOT: AtomicU64 = AtomicU64::new(0);
 /// the regions firmware's runtime services use, each at its physical
 /// address. Code regions are writable too, because runtime driver
 /// images mix code and data; device registers get device attributes.
-/// Run once, on the boot processor, when memory can be allocated.
-pub fn low_half_init() -> Result<(), &'static str> {
+/// Run once, on the boot processor, when memory can be allocated (`ARCH-4`).
+///
+/// # Safety
+/// Must be called once during single-threaded early boot after memory
+/// allocation is initialized.
+pub unsafe fn low_half_init() -> Result<(), &'static str> {
     use crate::mm::map::Tables;
     use nk_bootinfo::FirmwareUse;
     use nk_mm::pt::{self, Prot, TableMem};
@@ -249,12 +265,15 @@ pub fn current_address_space() -> u64 {
 /// Switch this CPU's low half (`TTBR0_EL1`) to the root page table at `root`
 /// using break-before-make (`TCR_EL1.EPD0 = 1` -> `tlbi vmalle1` -> update
 /// `TTBR0_EL1` -> `TCR_EL1.EPD0 = 0`) so speculative walks under ASID 0 cannot
-/// populate conflicting TLB entries across address spaces.
-pub fn switch_address_space(root: u64) {
+/// populate conflicting TLB entries across address spaces (`ARCH-4`).
+///
+/// # Safety
+/// `root` must be the physical address of a live L0 page-table frame in NK's format.
+pub unsafe fn switch_address_space(root: u64) {
     if current_address_space() != root {
-        let saved = interrupts_off();
-        // SAFETY: `root` is a valid L0 table in NK's format; the kernel runs
-        // in TTBR1 and interrupts are masked while `TCR_EL1.EPD0` (bit 7) is set.
+        let _irq = super::InterruptsOff::new();
+        // SAFETY: per caller contract; the kernel runs in TTBR1 and interrupts
+        // are masked while `TCR_EL1.EPD0` (bit 7) is set.
         unsafe {
             core::arch::asm!(
                 "mrs {tcr}, tcr_el1",
@@ -274,13 +293,15 @@ pub fn switch_address_space(root: u64) {
                 options(nostack),
             );
         }
-        interrupts_restore(saved);
     }
 }
 
 /// Nothing to copy on arm64: `TTBR1_EL1` holds the kernel half independently
-/// of each process's `TTBR0_EL1`.
-pub fn copy_kernel_half(_dst_root: u64) {}
+/// of each process's `TTBR0_EL1` (`ARCH-4`).
+///
+/// # Safety
+/// Mirrors x86-64's `copy_kernel_half` contract.
+pub unsafe fn copy_kernel_half(_dst_root: u64) {}
 
 /// Make NK's low half this processor's. The caller runs in the upper
 /// half with interrupts masked, so nothing uses the lower one while the
@@ -324,16 +345,21 @@ pub fn firmware_enter() -> u64 {
     let saved = current_address_space();
     let system = kernel_address_space();
     if system != 0 && saved != system {
-        switch_address_space(system);
+        // SAFETY: `system` is `LOW_ROOT`.
+        unsafe { switch_address_space(system) };
     }
     saved
 }
 
 /// After a firmware call that returned: restore the low-half root saved by
-/// [`firmware_enter`].
-pub fn firmware_leave(saved: u64) {
+/// [`firmware_enter`] (`ARCH-4`).
+///
+/// # Safety
+/// `saved` must be `0` or a live L0 table address returned by [`firmware_enter`].
+pub unsafe fn firmware_leave(saved: u64) {
     if saved != 0 && current_address_space() != saved {
-        switch_address_space(saved);
+        // SAFETY: per caller contract.
+        unsafe { switch_address_space(saved) };
     }
 }
 
@@ -382,7 +408,8 @@ pub fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
     }
     let saved = firmware_enter();
     let result = call();
-    firmware_leave(saved);
+    // SAFETY: `saved` came from `firmware_enter` on this CPU.
+    unsafe { firmware_leave(saved) };
     // SAFETY: restoring the exact state saved above.
     unsafe {
         core::arch::asm!(
@@ -419,8 +446,44 @@ pub const fn session_space_supported() -> bool {
     false
 }
 
-/// Per-session PDPT hook (no-op on arm64 while `TTBR1_EL1` is shared globally).
-pub fn set_session_pdpt(_root: u64, _pdpt: u64) {}
+/// Per-session PDPT hook (no-op on arm64 while `TTBR1_EL1` is shared globally, `ARCH-4`).
+///
+/// # Safety
+/// Mirrors x86-64's `set_session_pdpt` contract.
+pub unsafe fn set_session_pdpt(_root: u64, _pdpt: u64) {}
+
+/// `KUSER_SHARED_DATA` `(ImageNumber, NativeProcessorArchitecture, TestRetInstruction)` (`ARCH-14`).
+pub const KUSD_MACHINE_TUPLE: (u16, u16, u64) = (0xAA64, 12, 0);
+
+/// Order prior stores (`dsb ishst`, `ARCH-14`).
+#[inline]
+pub fn store_barrier() {
+    // SAFETY: `dsb ishst` orders prior stores without touching memory or flags.
+    unsafe { core::arch::asm!("dsb ishst", options(nostack, preserves_flags)) };
+}
+
+// IEEE-754 double/single-precision `sqrt` (`d0 -> d0` / `s0 -> s0`) exported by
+// `ntoskrnl.exe` (`ARCH-14`).
+core::arch::global_asm!(
+    r#"
+    .text
+    .globl nk_sqrt
+nk_sqrt:
+    .seh_proc nk_sqrt
+    .seh_endprologue
+    fsqrt d0, d0
+    ret
+    .seh_endproc
+
+    .globl nk_sqrtf
+nk_sqrtf:
+    .seh_proc nk_sqrtf
+    .seh_endprologue
+    fsqrt s0, s0
+    ret
+    .seh_endproc
+"#
+);
 
 /// `PROCESSOR_ARCHITECTURE_ARM64` (12) for `SystemProcessorInformation`.
 pub const PROCESSOR_ARCHITECTURE: u16 = 12;

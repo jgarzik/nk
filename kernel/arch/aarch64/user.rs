@@ -1092,7 +1092,7 @@ pub unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
             // SAFETY: `frame` is exclusively ours after service dispatch returned.
             unsafe { (*frame).x[0] = ret_x0 };
         }
-        if crate::ke::apc::user_pending(me) {
+        if crate::ke::apc::user_pending() {
             // SAFETY: `frame` is exclusively ours.
             let _ = unsafe { deliver_user_apc(&mut *frame) };
         }

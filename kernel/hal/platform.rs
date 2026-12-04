@@ -57,13 +57,21 @@ pub fn boot_info() -> Option<&'static BootInfo> {
     unsafe { BOOT.load(Ordering::Acquire).as_ref() }
 }
 
-/// `length` bytes of memory the firmware described, at the physical
-/// address `at`, in the kernel's map of physical memory.
-pub fn firmware_memory(at: u64, length: usize) -> Option<&'static [u8]> {
-    let memory = DirectMap(boot_info()?);
-    let bytes = memory.bytes(at, length)?;
-    // SAFETY: as in `acpi_table`: firmware memory in the direct map.
-    Some(unsafe { core::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) })
+/// Raw pointer to `length` bytes of memory the firmware described at physical
+/// address `at` in the kernel's direct map (`ARCH-1`).
+///
+/// # Safety
+/// The UEFI memory map includes mutable regions (conventional RAM and FACS).
+/// Callers must never form a shared Rust `&[u8]` slice over memory that
+/// firmware or drivers may mutate concurrently; access mutable firmware blocks
+/// (such as FACS) only through volatile/atomic raw pointer operations.
+pub unsafe fn firmware_memory_ptr(at: u64, length: usize) -> Option<*mut u8> {
+    let info = boot_info()?;
+    // SAFETY: the loader left the UEFI memory map in direct-mapped reserved memory.
+    let map = unsafe {
+        core::slice::from_raw_parts(mm::phys_to_virt(info.mmap_phys), info.mmap_len as usize)
+    };
+    described(map, info.mmap_desc_size as usize, at, length as u64).then(|| mm::phys_to_virt(at))
 }
 
 /// The physical address of the firmware's root ACPI table.

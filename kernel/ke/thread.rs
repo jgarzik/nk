@@ -621,13 +621,17 @@ fn stack_pointer() -> u64 {
 /// check look. Gives `fresh` back if the thread runs on as many as it
 /// may. The counts are read and changed at `DISPATCH_LEVEL`, so an APC
 /// that expands the stack in between finds them whole.
-pub fn push_segment(fresh: Stack) -> Result<(), Stack> {
+/// # Safety
+/// `fresh` must be a valid kernel stack allocated by `mm::stack::alloc` and
+/// exclusively owned by the calling thread until popped via
+/// [`pop_segment`] / [`pop_segment_returning`] (`KE-2`).
+pub unsafe fn push_segment(fresh: Stack) -> Result<(), Stack> {
     let me = current();
     let sp = stack_pointer();
     // SAFETY: the running thread, which alone changes its segments; at
     // DISPATCH_LEVEL nothing else runs on it meanwhile.
     let (pushed, dead) = unsafe {
-        let old = irql::raise(irql::DISPATCH_LEVEL);
+        let _irql = irql::raise_to(irql::DISPATCH_LEVEL);
         let dead = reap_stranded(me, sp);
         let in_use = usize::from((*me).segments_in_use);
         let pushed = in_use < MAX_SEGMENTS;
@@ -637,7 +641,6 @@ pub fn push_segment(fresh: Stack) -> Result<(), Stack> {
             (*me).segments_in_use += 1;
             publish_stack(me, fresh);
         }
-        irql::lower(old);
         (pushed, dead)
     };
     dead.free();
@@ -652,13 +655,18 @@ pub fn push_segment(fresh: Stack) -> Result<(), Stack> {
 /// Pop the top expanded-stack segment and return it when `!unwinding` so
 /// callers that lent a pre-allocated segment (e.g. `CalloutStackPool`) can
 /// recycle it instead of freeing it.
-pub fn pop_segment_returning(unwinding: bool) -> Option<mm::stack::Stack> {
+///
+/// # Safety
+/// Must pair with a prior [`push_segment`] on the running thread, and when
+/// `!unwinding` the thread must already have switched back off the popped
+/// segment (`KE-2`).
+pub unsafe fn pop_segment_returning(unwinding: bool) -> Option<mm::stack::Stack> {
     let me = current();
     let sp = stack_pointer();
     // SAFETY: the running thread, which alone changes its segments; at
     // DISPATCH_LEVEL nothing else runs on it meanwhile.
     let (segment, dead) = unsafe {
-        let old = irql::raise(irql::DISPATCH_LEVEL);
+        let _irql = irql::raise_to(irql::DISPATCH_LEVEL);
         (*me).segments_in_use -= 1;
         let segment = (*me).segments[usize::from((*me).segments_in_use)];
         publish_stack(me, active_stack(me));
@@ -670,15 +678,19 @@ pub fn pop_segment_returning(unwinding: bool) -> Option<mm::stack::Stack> {
             (*me).stranded[left] = segment;
             (*me).stranded_count += 1;
         }
-        irql::lower(old);
         (segment, dead)
     };
     dead.free();
     (!unwinding).then_some(segment)
 }
 
-pub fn pop_segment(unwinding: bool) {
-    if let Some(segment) = pop_segment_returning(unwinding) {
+/// Pop and free the top expanded-stack segment (`KE-2`).
+///
+/// # Safety
+/// As [`pop_segment_returning`].
+pub unsafe fn pop_segment(unwinding: bool) {
+    // SAFETY: per caller contract.
+    if let Some(segment) = unsafe { pop_segment_returning(unwinding) } {
         // SAFETY: kernel stack is no longer in use by any thread or CPU.
         unsafe { mm::stack::free(segment) };
     }
@@ -774,10 +786,13 @@ unsafe fn publish_stack(me: *mut Thread, stack: Stack) {
         field::<u64>(me, layout::STACK_BASE).write(stack.top);
         field::<u64>(me, layout::STACK_LIMIT).write(stack.base);
     }
-    arch::set_kernel_stack(stack.base, eff_top);
+    // SAFETY: `stack` is the running thread's live kernel stack.
+    unsafe { arch::set_kernel_stack(stack.base, eff_top) };
 }
 
-fn set_current(thread: *mut Thread) {
+/// # Safety
+/// `thread` must point to a live `Thread` that is now running on this processor (`KE-14`).
+unsafe fn set_current(thread: *mut Thread) {
     // SAFETY: the field is this processor's, an aligned pointer; drivers
     // read it but never write it.
     unsafe {
@@ -924,7 +939,8 @@ pub fn init_cpu(stack: Stack) -> Result<(), &'static str> {
         .dispatcher()
         .idle
         .store(thread, Ordering::Release);
-    set_current(thread);
+    // SAFETY: `thread` is this processor's newly created idle thread.
+    unsafe { set_current(thread) };
     Ok(())
 }
 
@@ -1036,10 +1052,17 @@ pub unsafe fn set_teb(thread: *mut Thread, teb: u64) {
     }
 }
 
-/// Set/get the active syscall `KEXCEPTION_FRAME` pointer on the running thread.
+/// Set/get the active syscall `KEXCEPTION_FRAME` pointer on the running thread (`KE-2`).
+///
+/// # Safety
+/// `ef` must be `0` or the address of a live `KEXCEPTION_FRAME` on the running
+/// thread's kernel stack that outlives this active syscall frame.
 #[allow(dead_code)]
-pub fn swap_active_ef(ef: u64) -> u64 {
+pub unsafe fn swap_active_ef(ef: u64) -> u64 {
     let me = current();
+    if me.is_null() {
+        return 0;
+    }
     // SAFETY: `me` is the running thread; only this thread touches `active_ef`.
     unsafe {
         let old = (*me).active_ef;
@@ -1052,6 +1075,9 @@ pub fn swap_active_ef(ef: u64) -> u64 {
 #[allow(dead_code)]
 pub fn active_ef() -> u64 {
     let me = current();
+    if me.is_null() {
+        return 0;
+    }
     // SAFETY: `me` is the running thread.
     unsafe { (*me).active_ef }
 }
@@ -1061,14 +1087,19 @@ pub fn active_ef() -> u64 {
 #[allow(dead_code)]
 pub fn set_force_iret(v: bool) {
     let me = current();
-    // SAFETY: `me` is the running thread.
-    unsafe { (*me).force_iret = v };
+    if !me.is_null() {
+        // SAFETY: `me` is the running thread.
+        unsafe { (*me).force_iret = v };
+    }
 }
 
 /// Read and clear the `force_iret` flag on the running thread.
 #[allow(dead_code)]
 pub fn take_force_iret() -> bool {
     let me = current();
+    if me.is_null() {
+        return false;
+    }
     // SAFETY: `me` is the running thread.
     unsafe {
         let old = (*me).force_iret;
@@ -1382,22 +1413,43 @@ pub fn drain_shadow_pins(mut f: impl FnMut(usize, usize)) {
     }
 }
 
-/// Access the current thread's held passive-lock rank stack, or return `None`
-/// before threading is initialized. Disables interrupts briefly around the
-/// stack mutation so a special kernel APC or interrupt cannot re-enter while
-/// `&mut PassiveHeld` is live.
-pub fn with_passive_ranks<R>(f: impl FnOnce(&mut nk_ke::PassiveHeld) -> R) -> Option<R> {
+/// Private helper to operate on the running thread's `held_passive_ranks`
+/// without exposing `&mut PassiveHeld` to arbitrary re-entrant closures (`KE-3`).
+fn with_passive_ranks_inner<R>(f: impl FnOnce(&mut nk_ke::PassiveHeld) -> R) -> Option<R> {
     let me = current();
     if me.is_null() {
         return None;
     }
-    let saved = arch::interrupts_off();
+    let _irq = arch::InterruptsOff::new();
     // SAFETY: `me` is the running `Thread` on this processor, interrupts are
-    // disabled so neither an APC nor an ISR can re-enter on this CPU, and only
-    // the running thread accesses its own `held_passive_ranks`.
-    let out = f(unsafe { &mut *(*me).held_passive_ranks.get() });
-    arch::interrupts_restore(saved);
-    Some(out)
+    // disabled so neither an APC nor an ISR can re-enter on this CPU, and `f`
+    // is a fixed leaf operation inside this module (never re-entrant).
+    Some(f(unsafe { &mut *(*me).held_passive_ranks.get() }))
+}
+
+/// Record acquisition of passive lock `id` at `rank` on the running thread (`KE-3`).
+pub fn passive_ranks_enter(id: usize, rank: u8) -> Option<Result<(), nk_ke::PassiveViolation>> {
+    with_passive_ranks_inner(|h| h.acquire(id, rank))
+}
+
+/// Record release of passive lock `id` on the running thread (`KE-3`).
+pub fn passive_ranks_leave(id: usize) {
+    let _ = with_passive_ranks_inner(|h| h.release(id));
+}
+
+/// Whether the running thread currently holds ranked passive lock `id` (`KE-3`).
+pub fn passive_ranks_contains(id: usize) -> bool {
+    with_passive_ranks_inner(|h| h.contains(id)).unwrap_or(false)
+}
+
+/// Highest passive lock rank held by the running thread, or `0` if none (`KE-3`).
+pub fn passive_ranks_max_rank() -> u8 {
+    with_passive_ranks_inner(|h| h.max_rank()).unwrap_or(0)
+}
+
+/// Number of ranked passive locks currently held by the running thread (`KE-3`).
+pub fn passive_ranks_depth() -> usize {
+    with_passive_ranks_inner(|h| h.depth()).unwrap_or(0)
 }
 
 /// Inspect or update the running thread's `APC_LEVEL` raised-IRQL stack
@@ -2603,14 +2655,25 @@ pub unsafe extern "C" fn KeRevertToUserGroupAffinityThread(previous: *mut GROUP_
 
 /// Active `KQUEUE` currently counting the calling thread toward `CurrentCount`.
 pub fn active_queue() -> *mut nk_ntabi::ke::KQUEUE {
-    // SAFETY: `current()` is always live for the calling thread.
-    unsafe { (*current()).queue.load(Ordering::Acquire) }
+    let me = current();
+    if me.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `me` is the live running thread.
+    unsafe { (*me).queue.load(Ordering::Acquire) }
 }
 
-/// Record the calling thread's active `KQUEUE` association.
-pub fn set_active_queue(queue: *mut nk_ntabi::ke::KQUEUE) {
-    // SAFETY: `current()` is always live for the calling thread.
-    unsafe { (*current()).queue.store(queue, Ordering::Release) };
+/// Record the calling thread's active `KQUEUE` association (`KE-2`).
+///
+/// # Safety
+/// `queue` must be null or point to a live `KQUEUE` whose `ObjectLock` guards
+/// this thread's membership until cleared or `KeRundownQueue` detaches it.
+pub unsafe fn set_active_queue(queue: *mut nk_ntabi::ke::KQUEUE) {
+    let me = current();
+    if !me.is_null() {
+        // SAFETY: `me` is the live running thread.
+        unsafe { (*me).queue.store(queue, Ordering::Release) };
+    }
 }
 
 /// Pointer to the calling thread's `queue_link` entry (owned by `ke::queue`
@@ -2646,7 +2709,7 @@ pub unsafe fn exit() -> ! {
     irql::expect_passive("thread exit");
     let live = live_guards();
     let spin = arch::percpu().spin_guard_depth();
-    let passive = with_passive_ranks(|h| h.depth()).unwrap_or(0);
+    let passive = passive_ranks_depth();
     let apc_irql = with_apc_irql_stack(|s| s.depth()).unwrap_or(0);
     let cb_active = !callback_frame().is_null();
     if live != 0 || spin != 0 || passive != 0 || apc_irql != 0 || cb_active {

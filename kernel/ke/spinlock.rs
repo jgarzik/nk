@@ -512,8 +512,13 @@ impl<T> SpinLock<T> {
     }
 
     /// Take the lock even if it is held, checking nothing. For the path
-    /// that stops the system only: the holder will never run again.
-    pub fn force_lock(&self) -> Forced<'_, T> {
+    /// that stops the system only: the holder will never run again (`ARCH-2`, `KE-4`).
+    ///
+    /// # Safety
+    /// Every other online processor must be stopped (or this processor must be
+    /// the sole stopping CPU in `kd::stop`), so no live `Guard` can concurrently
+    /// mutate `T` while `Forced<'_, T>` holds `&T`.
+    pub unsafe fn force_lock(&self) -> Forced<'_, T> {
         // SAFETY: fatal bugcheck path; the processor will not return.
         unsafe { arch::set_irql(irql::HIGH_LEVEL) };
         self.lock.force();

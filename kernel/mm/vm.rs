@@ -2507,7 +2507,7 @@ fn resolve_in_space(
     // mutexes or trigger a passive-lock rank violation).
     if crate::ke::irql::current() == crate::ke::irql::PASSIVE_LEVEL
         && crate::ke::mutex::KeAreApcsDisabled() == 0
-        && crate::ke::thread::with_passive_ranks(|h| h.depth() == 0).unwrap_or(true)
+        && crate::ke::thread::passive_ranks_depth() == 0
     {
         super::trim::ensure_free_frames(super::trim::LOW_WATER_FRAMES);
     }

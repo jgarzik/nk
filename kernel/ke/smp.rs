@@ -129,7 +129,8 @@ pub fn start_all(info: &BootInfo) -> Result<usize, &'static str> {
         super::dpc::prepare_cpu(number)?;
         let stack = mm::stack::alloc().ok_or("no memory for a processor's stack")?;
         set_stack(number, stack);
-        arch::cpu_start(number, stack.top)?;
+        // SAFETY: `smp_prepare` and `cpu_prepare(number)` succeeded and `stack` is exclusively owned.
+        unsafe { arch::cpu_start(number, stack.top) }?;
         let deadline = time::interrupt_time() + START_TIMEOUT;
         while !is_online(number) {
             if time::interrupt_time() > deadline {

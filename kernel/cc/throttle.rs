@@ -181,7 +181,7 @@ pub unsafe extern "C" fn CcCanIWrite(
         }
         let safe_to_trim = crate::ke::irql::current() == crate::ke::irql::PASSIVE_LEVEL
             && crate::ke::mutex::KeAreApcsDisabled() == 0
-            && crate::ke::thread::with_passive_ranks(|h| h.depth() == 0).unwrap_or(true);
+            && crate::ke::thread::passive_ranks_depth() == 0;
         if safe_to_trim {
             crate::mm::trim::ensure_free_frames(MIN_AVAIL_FRAMES);
         } else {

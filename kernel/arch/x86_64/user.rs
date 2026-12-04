@@ -1357,7 +1357,7 @@ extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) 
             unsafe { (*tf).Rax = ret_rax };
         }
         // SAFETY: `tf` and `ef` are exclusively ours after service dispatch returned.
-        if crate::ke::apc::user_pending(me) && unsafe { deliver_user_apc(&mut *tf, &mut *ef) } {
+        if crate::ke::apc::user_pending() && unsafe { deliver_user_apc(&mut *tf, &mut *ef) } {
             force_iret = true;
         }
     }
