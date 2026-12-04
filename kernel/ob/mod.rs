@@ -315,24 +315,44 @@ pub unsafe fn insert(path: &[u16], body: *mut u8) -> NTSTATUS {
 }
 
 /// Take every name of `body` out of the namespace. Links that led to
-/// them stay, and lead nowhere. Returns `true` if at least one namespace
-/// entry was removed (so the caller can release the namespace's reference
-/// when rolling back `insert_named`).
+/// them stay, and lead nowhere. Releases the directory reference (if any)
+/// and every namespace-owned reference on `body` outside the lock. Returns
+/// `true` if at least one namespace entry was removed.
 ///
 /// # Safety
 /// `body` is an object the caller holds a reference to.
 pub unsafe fn remove(body: *mut u8) -> bool {
-    let directory = {
+    let (directory, owned_refs) = {
         let mut ns = NAMESPACE.lock();
-        if ns.tree.remove_object(&Entry::borrowed(body)) == 0 {
+        let mut owned_refs = 0usize;
+        let removed = ns.tree.remove_object_matching(|e| {
+            if e.0 == body {
+                if e.1 {
+                    owned_refs += 1;
+                }
+                true
+            } else {
+                false
+            }
+        });
+        if removed == 0 {
             return false;
         }
-        // SAFETY: only an object from `create_named` is given a name.
-        unsafe { object::left(body) }
+        // SAFETY: `body` is a live object; `left` returns `None` if unnamed
+        // (e.g. removed via an alias) or not linked to a directory.
+        (unsafe { object::left(body) }, owned_refs)
     };
-    // SAFETY: the reference the object held on its directory, given
-    // up with the lock released.
-    unsafe { object::dereference(directory) };
+    // SAFETY: the reference the object held on its directory and any
+    // namespace-owned references on `body`, given up with the lock released
+    // while the caller's own reference keeps `body` alive.
+    unsafe {
+        if let Some(dir) = directory {
+            object::dereference(dir);
+        }
+        for _ in 0..owned_refs {
+            object::dereference(body);
+        }
+    }
     true
 }
 
@@ -587,7 +607,9 @@ pub fn remove_link(path: &[u16]) -> NTSTATUS {
     // on its directory, given up outside the lock.
     unsafe {
         object::dereference(link);
-        object::dereference(directory);
+        if let Some(dir) = directory {
+            object::dereference(dir);
+        }
     }
     STATUS_SUCCESS
 }
@@ -1573,14 +1595,16 @@ unsafe fn delete_name_check(body: *mut u8) {
             // It has no name: never had one, or lost it already.
             return;
         }
-        // SAFETY: a directory that had a name was made with one.
+        // SAFETY: `body` is a live directory object; `left` handles absent name info.
         unsafe { object::left(body) }
     };
     // SAFETY: the reference the directory held on the one it was in,
     // and the name's on the directory, with the lock released; the
     // caller's own keeps `body` meanwhile.
     unsafe {
-        object::dereference(parent);
+        if let Some(parent) = parent {
+            object::dereference(parent);
+        }
         object::dereference(body);
     }
 }
@@ -1635,14 +1659,17 @@ unsafe fn delete_object_name_check(body: *mut u8) {
             // It has no name: never had one, or lost it already.
             return;
         }
-        // SAFETY: an object that had a name was made with one.
+        // SAFETY: `body` is a live object; `left` returns `None` for unnamed
+        // objects that only had alias entries.
         (unsafe { object::left(body) }, owned_refs)
     };
     // SAFETY: the reference the object held on the directory it was in,
     // and any namespace-owned references on the object, released outside the
     // lock while the caller's reference keeps `body` alive.
     unsafe {
-        object::dereference(parent);
+        if let Some(parent) = parent {
+            object::dereference(parent);
+        }
         for _ in 0..owned_refs {
             object::dereference(body);
         }
@@ -2408,33 +2435,95 @@ mod embedded_tests {
             let obj = named_event(TEMP_AT)?;
             // SAFETY: `obj` is a freshly created named event; take an extra
             // guard reference so an erroneous deref cannot UAF during testing.
-            unsafe { object::reference(obj) };
-            // SAFETY: `obj` was created with leaf name `NkInsertTemp` and is held live.
-            let insert_st = unsafe { insert(&wide(TEMP_AT), obj) };
-            if insert_st != STATUS_SUCCESS {
-                // SAFETY: release both references on setup failure.
-                unsafe {
+            let (insert_st, before_refs, after_refs) = unsafe {
+                object::reference(obj);
+                let insert_st = insert(&wide(TEMP_AT), obj);
+                if insert_st != STATUS_SUCCESS {
                     object::dereference(obj);
                     object::dereference(obj);
+                    return Err("borrowed insert temp setup: insert failed");
                 }
-                return Err("ob-5 setup: insert failed");
-            }
-            // SAFETY: `obj` is live with 2 caller references (0 namespace refs).
-            let before_refs =
-                unsafe { object::pointer_count(obj).load(core::sync::atomic::Ordering::Acquire) };
-            // SAFETY: `obj` is live.
-            unsafe { make_temporary(obj) };
-            // SAFETY: `obj` is still live because of the guard reference.
-            let after_refs =
-                unsafe { object::pointer_count(obj).load(core::sync::atomic::Ordering::Acquire) };
-            // SAFETY: clean up any remaining namespace entry and both caller refs.
-            unsafe {
+                let before_refs =
+                    object::pointer_count(obj).load(core::sync::atomic::Ordering::Acquire);
+                make_temporary(obj);
+                let after_refs =
+                    object::pointer_count(obj).load(core::sync::atomic::Ordering::Acquire);
                 remove(obj);
                 object::dereference(obj);
                 object::dereference(obj);
-            }
+                (insert_st, before_refs, after_refs)
+            };
+            let _ = insert_st;
             if after_refs != before_refs {
                 return Err("make_temporary dropped a caller reference on an ob::insert object");
+            }
+        }
+
+        // Regression test: `remove` and `make_temporary` on an unnamed object
+        // whose only namespace entry is an alias (`insert_alias`) must not
+        // dereference a null `name_info`, and `remove` on a ref-owning named
+        // object must release the namespace-owned reference itself.
+        {
+            const ALIAS_AT: &str = "\\KernelObjects\\NkUnnamedAlias";
+            const OWNED_AT: &str = "\\KernelObjects\\NkOwnedRemove";
+            const OWNED_ALIAS_AT: &str = "\\KernelObjects\\NkOwnedRemoveAlias";
+            let Some(unnamed) = object::create(&object::EVENT_TYPE, size_of::<KEVENT>()) else {
+                return Err("unnamed alias test: create failed");
+            };
+            // SAFETY: `unnamed` is a freshly created event held by the test.
+            let res: Result<(), &'static str> = unsafe {
+                let st1 = insert_alias(&wide(ALIAS_AT), unnamed);
+                if st1 != STATUS_SUCCESS {
+                    object::dereference(unnamed);
+                    return Err("unnamed alias test: first insert_alias failed");
+                }
+                if !remove(unnamed) {
+                    object::dereference(unnamed);
+                    return Err("unnamed alias test: remove did not remove alias");
+                }
+                let st2 = insert_alias(&wide(ALIAS_AT), unnamed);
+                if st2 != STATUS_SUCCESS {
+                    object::dereference(unnamed);
+                    return Err("unnamed alias test: second insert_alias failed");
+                }
+                make_temporary(unnamed);
+                if remove(unnamed) {
+                    object::dereference(unnamed);
+                    return Err("unnamed alias test: make_temporary left alias behind");
+                }
+                object::dereference(unnamed);
+                Ok(())
+            };
+            res?;
+
+            let (owned, existed) = create_event_with_sd_as(
+                None,
+                &wide(OWNED_AT),
+                false,
+                false,
+                false,
+                0,
+                0,
+                None,
+                nk_ntabi::io::KERNEL_MODE,
+            )
+            .map_err(|_| "owned remove test: create_event_with_sd_as failed")?;
+            if existed {
+                // SAFETY: releasing unexpected existing event ref.
+                unsafe { object::dereference(owned) };
+                return Err("owned remove test: event unexpectedly existed");
+            }
+            // SAFETY: `owned` holds caller ref + 1 namespace-owned ref.
+            let owned_ok = unsafe {
+                let st = insert_alias(&wide(OWNED_ALIAS_AT), owned);
+                let removed = remove(owned);
+                let refs_after =
+                    object::pointer_count(owned).load(core::sync::atomic::Ordering::Acquire);
+                object::dereference(owned);
+                st == STATUS_SUCCESS && removed && refs_after == 1
+            };
+            if !owned_ok {
+                return Err("remove did not release namespace-owned reference cleanly");
             }
         }
 

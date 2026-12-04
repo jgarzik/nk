@@ -2030,16 +2030,20 @@ pub unsafe fn entered(body: *mut u8, directory: *mut u8) {
 /// directory and its name is empty, as Windows leaves it. The
 /// namespace calls this under its lock. Returns the directory the
 /// object was in, whose reference the caller gives up once that lock
-/// is released.
+/// is released, or `None` if the object has no `OBJECT_HEADER_NAME_INFO`
+/// (e.g. an unnamed object removed via an alias) or had no directory.
 ///
 /// # Safety
-/// `body` is a live object from [`create_named`] that is in a
-/// directory.
+/// `body` is a live object from [`create`] or [`create_named`].
 #[must_use]
-pub unsafe fn left(body: *mut u8) -> *mut u8 {
-    // SAFETY: per the contract: the object has name information.
+pub unsafe fn left(body: *mut u8) -> Option<*mut u8> {
+    // SAFETY: per the contract, `body` is a live object; `name_info` returns
+    // null when the object was created without name information.
     unsafe {
         let info = name_info(body);
+        if info.is_null() {
+            return None;
+        }
         let directory = AtomicPtr::from_ptr(&raw mut (*info).Directory)
             .swap(core::ptr::null_mut(), Ordering::AcqRel)
             .cast::<u8>();
@@ -2048,7 +2052,7 @@ pub unsafe fn left(body: *mut u8) -> *mut u8 {
             MaximumLength: 0,
             Buffer: core::ptr::null_mut(),
         });
-        directory
+        (!directory.is_null()).then_some(directory)
     }
 }
 
@@ -2568,14 +2572,13 @@ pub unsafe extern "C" fn ObInsertObject(
                     // SAFETY: drop temporary lookup reference on `existing`.
                     unsafe { dereference(target) };
                 } else if !path.is_empty() {
-                    // Undo namespace publication of the newly inserted object and
-                    // release the namespace's reference if it was still linked (OB-1).
+                    // Undo namespace publication of the newly inserted object;
+                    // `ob::remove` releases the directory and namespace-owned
+                    // references itself.
                     // SAFETY: `body` is still referenced by the creator until below.
                     unsafe {
                         set_permanent(body, false);
-                        if super::remove(body) {
-                            dereference(body);
-                        }
+                        super::remove(body);
                     }
                 }
                 // SAFETY: consume creator's reference on failure.

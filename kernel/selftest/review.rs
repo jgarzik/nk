@@ -3527,9 +3527,7 @@ fn ob_audit() -> Result<(), &'static str> {
             Ok((b, _)) => {
                 // SAFETY: `b` is a live referenced event created above.
                 unsafe {
-                    if crate::ob::remove(b) {
-                        object::dereference(b);
-                    }
+                    crate::ob::remove(b);
                     object::dereference(b);
                 }
                 return Err("UserMode OBJ_PERMANENT succeeded without privilege");
@@ -3546,9 +3544,7 @@ fn ob_audit() -> Result<(), &'static str> {
             Ok((b, _)) => {
                 // SAFETY: `b` is a live referenced event created above.
                 unsafe {
-                    if crate::ob::remove(b) {
-                        object::dereference(b);
-                    }
+                    crate::ob::remove(b);
                     object::dereference(b);
                 }
                 return Err("UserMode object creation under \\ succeeded");
@@ -3566,9 +3562,7 @@ fn ob_audit() -> Result<(), &'static str> {
             Ok((b, false)) => {
                 // SAFETY: `b` is a live referenced event created above.
                 unsafe {
-                    if crate::ob::remove(b) {
-                        object::dereference(b);
-                    }
+                    crate::ob::remove(b);
                     object::dereference(b);
                 }
             }
@@ -3633,9 +3627,7 @@ fn ob_audit() -> Result<(), &'static str> {
 
     // SAFETY: `sys_evt` is a live named event created above.
     unsafe {
-        if crate::ob::remove(sys_evt) {
-            object::dereference(sys_evt);
-        }
+        crate::ob::remove(sys_evt);
         object::dereference(sys_evt);
     }
     drop(low_ref);
