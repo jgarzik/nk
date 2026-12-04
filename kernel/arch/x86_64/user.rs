@@ -438,6 +438,20 @@ nk_callback_return:
     sti
     ret
     .seh_endproc
+
+    .globl nk_cstar_entry
+nk_cstar_entry:
+    .seh_proc nk_cstar_entry
+    swapgs
+    mov rsp, gs:[{kernel_rsp0}]
+    sub rsp, 32
+    .seh_stackalloc 32
+    .seh_endprologue
+    cld
+    sti
+    call {cstar_abort}
+    ud2
+    .seh_endproc
 "#,
     user_rsp = const GS_USER_RSP,
     kernel_rsp0 = const GS_KERNEL_RSP0,
@@ -446,12 +460,24 @@ nk_callback_return:
     user_ss = const USER_DATA,
     dispatch = sym syscall_dispatch,
     activate_rsp0 = sym activate_callback_rsp0,
+    cstar_abort = sym compat_syscall_abort,
 );
 
 unsafe extern "C" {
     fn nk_syscall_entry();
+    fn nk_cstar_entry();
     fn nk_enter_user_mode(rip: u64, rsp: u64, arg0: u64, arg1: u64) -> !;
     fn nk_call_user_mode(frame: *mut CallbackFrame, user_rip: u64, user_rsp: u64) -> NTSTATUS;
+}
+
+/// Abort a thread that somehow reached `IA32_CSTAR` (compatibility-mode `syscall`).
+extern "C" fn compat_syscall_abort() -> ! {
+    let status = crate::ke::seh::STATUS_ILLEGAL_INSTRUCTION as NTSTATUS;
+    crate::ps::user::request_terminate_current_process(status);
+    crate::ps::user::notify_thread_exit(status);
+    // SAFETY: `nk_cstar_entry` entered directly from ring 3 with no NK guards
+    // or callbacks on the kernel stack.
+    unsafe { thread::exit() }
 }
 
 /// Helper invoked from `nk_call_user_mode` with interrupts disabled to program
@@ -464,6 +490,11 @@ extern "C" fn activate_callback_rsp0(rsp0: u64) {
 /// Entry address programmed into `IA32_LSTAR`.
 pub fn syscall_entry_addr() -> u64 {
     nk_syscall_entry as *const () as usize as u64
+}
+
+/// Entry address programmed into `IA32_CSTAR`.
+pub fn cstar_entry_addr() -> u64 {
+    nk_cstar_entry as *const () as usize as u64
 }
 
 /// Transition the current thread into Ring 3 at `(rip, rsp)` with `arg0` in `rcx`
@@ -1466,20 +1497,30 @@ pub fn observed_exception() -> (u32, u64, u64, u64) {
     )
 }
 
+/// Record a Ring 3 exception for the `user.stub` selftest observer and exit the thread.
+fn exit_observer(code: u32, rip: u64, info0: u64, info1: u64) -> ! {
+    OBSERVER_CODE.store(code, Ordering::Relaxed);
+    OBSERVER_RIP.store(rip, Ordering::Relaxed);
+    OBSERVER_INFO0.store(info0, Ordering::Relaxed);
+    OBSERVER_INFO1.store(info1, Ordering::Relaxed);
+    OBSERVER_ARMED.store(false, Ordering::Release);
+    super::enable_interrupts();
+    // SAFETY: selftest observer thread holds no NK guards or callbacks.
+    unsafe { thread::exit() }
+}
+
 /// Dispatch a Ring 3 hardware exception to `ntdll!KiUserExceptionDispatcher`
 /// (or report to the `user.stub` observer when armed).
 /// Returns `0` for normal `iretq` return, or `2` to unwind an active
 /// `KeUserModeCallback` via `nk_callback_return` (`ARCH-7`).
 pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -> u8 {
     if OBSERVER_ARMED.load(Ordering::Acquire) {
-        OBSERVER_CODE.store(code, Ordering::Relaxed);
-        OBSERVER_RIP.store(frame.rip, Ordering::Relaxed);
-        OBSERVER_INFO0.store(parameters.first().copied().unwrap_or(0), Ordering::Relaxed);
-        OBSERVER_INFO1.store(parameters.get(1).copied().unwrap_or(0), Ordering::Relaxed);
-        OBSERVER_ARMED.store(false, Ordering::Release);
-        super::enable_interrupts();
-        // SAFETY: selftest observer thread holds no NK guards or callbacks.
-        unsafe { thread::exit() };
+        exit_observer(
+            code,
+            frame.rip,
+            parameters.first().copied().unwrap_or(0),
+            parameters.get(1).copied().unwrap_or(0),
+        );
     }
     let Some(sysdll) = current_sysdll() else {
         return terminate_user_trap(frame, code as NTSTATUS);
@@ -1568,7 +1609,9 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
         return terminate_user_trap(frame, code as NTSTATUS);
     }
     frame.rip = sysdll.ki_user_exception_dispatcher;
+    frame.cs = u64::from(USER_CODE64);
     frame.rsp = new_rsp;
+    frame.ss = u64::from(USER_DATA);
     frame.rflags = (frame.rflags & !0x500) | 0x202;
     frame.mxcsr = 0x1F80;
     super::disable_interrupts();
@@ -1620,7 +1663,9 @@ pub fn deliver_user_apc_from_trap(frame: &mut Frame) -> bool {
         return false;
     }
     frame.rip = sysdll.ki_user_apc_dispatcher;
+    frame.cs = u64::from(USER_CODE64);
     frame.rsp = new_rsp;
+    frame.ss = u64::from(USER_DATA);
     frame.rflags = (frame.rflags & !0x500) | 0x202;
     frame.mxcsr = 0x1F80;
     true
@@ -1632,14 +1677,7 @@ pub fn deliver_user_apc_from_trap(frame: &mut Frame) -> bool {
 /// immediately terminating the faulting process with `STATUS_STACK_BUFFER_OVERRUN`.
 pub fn handle_user_fast_fail(frame: &mut Frame) -> u8 {
     if OBSERVER_ARMED.load(Ordering::Acquire) {
-        OBSERVER_CODE.store(STATUS_STACK_BUFFER_OVERRUN, Ordering::Relaxed);
-        OBSERVER_RIP.store(frame.rip, Ordering::Relaxed);
-        OBSERVER_INFO0.store(frame.rcx, Ordering::Relaxed);
-        OBSERVER_INFO1.store(0, Ordering::Relaxed);
-        OBSERVER_ARMED.store(false, Ordering::Release);
-        super::enable_interrupts();
-        // SAFETY: selftest observer thread holds no NK guards or callbacks.
-        unsafe { thread::exit() };
+        exit_observer(STATUS_STACK_BUFFER_OVERRUN, frame.rip, frame.rcx, 0);
     }
     super::enable_interrupts();
     kprintln!(

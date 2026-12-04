@@ -34,10 +34,12 @@ pub const NMI_IST: u8 = 2;
 /// Separate interrupt-stack-table slot for `#MC` (vector 18) (`ARCH-10`).
 pub const MC_IST: u8 = 3;
 const FAULT_STACK_SIZE: usize = 0x4000;
+const MSR_SYSENTER_CS: u32 = 0x0000_0174;
 const MSR_PAT: u32 = 0x0000_0277;
 const MSR_EFER: u32 = 0xC000_0080;
 const MSR_STAR: u32 = 0xC000_0081;
 const MSR_LSTAR: u32 = 0xC000_0082;
+const MSR_CSTAR: u32 = 0xC000_0083;
 const MSR_SFMASK: u32 = 0xC000_0084;
 const MSR_GS_BASE: u32 = 0xC000_0101;
 const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
@@ -196,7 +198,9 @@ pub fn init(number: u32) {
         let gdt = &mut (*area).gdt;
         gdt[usize::from(KERNEL_CODE) / 8] = 0x0020_9B00_0000_0000; // 0x10: 64-bit code, ring 0
         gdt[usize::from(KERNEL_DATA) / 8] = 0x0000_9300_0000_0000; // 0x18: data, ring 0
-        gdt[usize::from(USER_CODE32 & !3) / 8] = 0x00CF_FB00_0000_FFFF; // 0x20: 32-bit code, ring 3
+        // 0x20: reserved not-present slot for `IA32_STAR`'s SYSRET base;
+        // compatibility mode is disabled (no WoW64).
+        gdt[usize::from(USER_CODE32 & !3) / 8] = 0;
         gdt[usize::from(USER_DATA & !3) / 8] = 0x00CF_F300_0000_FFFF; // 0x28: data, ring 3
         gdt[usize::from(USER_CODE64 & !3) / 8] = 0x0020_FB00_0000_0000; // 0x30: 64-bit code, ring 3
         gdt[usize::from(TSS_SELECTOR) / 8] = (size_of::<Tss>() as u64 - 1)
@@ -311,6 +315,14 @@ pub fn init(number: u32) {
             in("edx") (lstar >> 32) as u32,
             options(nomem, nostack),
         );
+        let cstar = super::user::cstar_entry_addr();
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") MSR_CSTAR,
+            in("eax") cstar as u32,
+            in("edx") (cstar >> 32) as u32,
+            options(nomem, nostack),
+        );
         core::arch::asm!(
             "wrmsr",
             in("ecx") MSR_SFMASK,
@@ -338,6 +350,16 @@ pub fn init(number: u32) {
             out("ecx") _,
             options(nomem),
         );
+        if pat_edx & (1 << 11) != 0 {
+            // Clear `IA32_SYSENTER_CS` so any ring-3 `sysenter` faults with `#GP`.
+            core::arch::asm!(
+                "wrmsr",
+                in("ecx") MSR_SYSENTER_CS,
+                in("eax") 0u32,
+                in("edx") 0u32,
+                options(nomem, nostack),
+            );
+        }
         if pat_edx & (1 << 16) != 0 {
             let pat = nk_mm::pt::IA32_PAT_VALUE;
             core::arch::asm!(

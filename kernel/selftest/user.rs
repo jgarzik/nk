@@ -315,6 +315,18 @@ nk_user_stub_cli:
 nk_user_stub_cli_end:
 
     .balign 16
+    .globl nk_user_stub_compat_cs
+nk_user_stub_compat_cs:
+    push 0x23
+    lea rax, [rip + 1f]
+    push rax
+    retfq
+1:
+    ud2
+    .globl nk_user_stub_compat_cs_end
+nk_user_stub_compat_cs_end:
+
+    .balign 16
     .globl nk_user_stub_read_ptr
 nk_user_stub_read_ptr:
     mov rax, qword ptr [rcx]
@@ -814,6 +826,10 @@ nk_user_stub_cb_end:
         static nk_user_stub_read_kernel_end: u8;
         static nk_user_stub_cli: u8;
         static nk_user_stub_cli_end: u8;
+        #[cfg(target_arch = "x86_64")]
+        static nk_user_stub_compat_cs: u8;
+        #[cfg(target_arch = "x86_64")]
+        static nk_user_stub_compat_cs_end: u8;
         static nk_user_stub_read_ptr: u8;
         static nk_user_stub_read_ptr_end: u8;
         static nk_user_stub_spin: u8;
@@ -1026,6 +1042,27 @@ nk_user_stub_cb_end:
             let (code, _, _, _) = arch::user::observed_exception();
             if code != STATUS_PRIVILEGED_INSTRUCTION as u32 {
                 return Err("Ring 3 `cli` did not raise STATUS_PRIVILEGED_INSTRUCTION");
+            }
+
+            // Isolation check 4: Ring 3 far return into 32-bit compatibility CS (0x23)
+            // must fault before reaching the target instruction (`ud2`).
+            #[cfg(target_arch = "x86_64")]
+            {
+                arch::user::set_exception_observer(true);
+                run_user_snippet(
+                    proc,
+                    code_pa,
+                    &raw const nk_user_stub_compat_cs,
+                    &raw const nk_user_stub_compat_cs_end,
+                    0,
+                )?;
+                arch::user::set_exception_observer(false);
+                let (code, _, _, _) = arch::user::observed_exception();
+                if code != STATUS_ACCESS_VIOLATION as u32 {
+                    return Err(
+                        "Ring 3 far return into CS=0x23 did not raise STATUS_ACCESS_VIOLATION",
+                    );
+                }
             }
 
             // Arch check: `SystemProcessorInformation` must report native

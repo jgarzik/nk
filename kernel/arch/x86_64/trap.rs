@@ -200,6 +200,9 @@ nk_trap_common:
     lea rcx, [rip + nk_syscall_entry]
     cmp rax, rcx
     je 1f
+    lea rcx, [rip + nk_cstar_entry]
+    cmp rax, rcx
+    je 1f
     lea rcx, [rip + nk_trap_user_iret]
     cmp rax, rcx
     je 1f
