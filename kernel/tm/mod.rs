@@ -2225,6 +2225,12 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
             recovered_vclock: entry.virtual_clock,
             recovery_info: SpinLock::new(Rank::TmEnlistment, entry.recovery_info.clone()),
         })?;
+        // Assign default SD before publishing in `TM_REGISTRY.ens`; fail closed
+        // on pool exhaustion instead of exposing an unlabeled enlistment.
+        // SAFETY: `en_ref` is a fresh live `EN_TYPE` object.
+        if !unsafe { crate::se::assign_default_sd(en_ref.as_ptr().cast(), false) } {
+            return None;
+        }
         let body_addr = en_ref.as_ptr().addr();
         {
             use alloc::collections::btree_map::Entry;
@@ -2240,14 +2246,8 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
                 }
             }
         }
-        let en = en_ref.into_typed_raw();
-        let body = en.cast::<u8>();
-        // SAFETY: `body` is a live `EN_TYPE` object owned by `rm.recovery_enlistments`.
-        unsafe {
-            let _ = crate::se::assign_default_sd(body, false);
-            (*rm).state.lock().recovery_enlistments.push(body.addr());
-        }
-        Some(en)
+        en_ref.rm.state.lock().recovery_enlistments.push(body_addr);
+        Some(en_ref.into_typed_raw())
     };
     let (cb, rm_key) = {
         // SAFETY: per caller contract.
