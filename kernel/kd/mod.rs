@@ -454,13 +454,11 @@ pub fn halt() -> ! {
 // ---- NT debug / native console system services (`ARCH-C4`) ------------------
 
 /// `NtDisplayString`: print a native user-mode UTF-16 message to the diagnostic console.
-pub fn display_string(
-    string: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
-) -> nk_ntabi::status::NTSTATUS {
-    let wide = match string.capture_unicode_string() {
-        Ok(w) => w,
-        Err(st) => return st,
-    };
+pub(crate) fn display_string(
+    _rq: &crate::svc::capture::Requestor<'_>,
+    string: crate::svc::capture::UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+    let wide = string.capture_unicode_string()?;
     let text: alloc::string::String = char::decode_utf16(wide.iter().copied())
         .map(|r| r.unwrap_or('?'))
         .filter(|&c| c != '\r')
@@ -468,63 +466,70 @@ pub fn display_string(
     if !text.is_empty() {
         print(format_args!("{text}"));
     }
-    nk_ntabi::status::STATUS_SUCCESS
+    Ok(nk_ntabi::status::STATUS_SUCCESS)
 }
 
 /// `NtDrawText`: draw native boot-time text (routed to the diagnostic console via `display_string`).
-pub fn draw_text(
-    text: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
-) -> nk_ntabi::status::NTSTATUS {
-    display_string(text)
+pub(crate) fn draw_text(
+    rq: &crate::svc::capture::Requestor<'_>,
+    text: crate::svc::capture::UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+    display_string(rq, text)
 }
 
 /// `NtQueryDebugFilterState`: report whether debug output is enabled for
 /// `(component_id, level)` via the kernel's `DbgPrintEx` filter masks.
-#[allow(non_snake_case)]
-pub extern "C" fn NtQueryDebugFilterState(
+pub(crate) fn query_debug_filter_state(
+    rq: &crate::svc::capture::Requestor<'_>,
     component_id: u32,
     level: u32,
-) -> nk_ntabi::status::NTSTATUS {
-    if dbgprint_user() && crate::svc::capture::is_user(crate::svc::capture::mode()) {
-        return 1;
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+    if dbgprint_user() && rq.is_user() {
+        return Ok(1);
     }
-    i32::from(crate::rtl::print::debug_filter_passes(component_id, level))
+    Ok(i32::from(crate::rtl::print::debug_filter_passes(
+        component_id,
+        level,
+    )))
 }
 
 /// `NtSetDebugFilterState`: update the kernel's `DbgPrintEx` filter mask for
 /// `(component_id, level)`. User-mode callers require `SeDebugPrivilege`.
-#[allow(non_snake_case)]
-pub extern "C" fn NtSetDebugFilterState(
+pub(crate) fn set_debug_filter_state(
+    rq: &crate::svc::capture::Requestor<'_>,
     component_id: u32,
     level: u32,
     state: u8,
-) -> nk_ntabi::status::NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if crate::svc::capture::is_user(mode) {
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+    if rq.is_user() {
         let ok = crate::se::access::SeSinglePrivilegeCheck(
             nk_ntabi::se::LUID {
                 LowPart: nk_se::token::SE_DEBUG_PRIVILEGE as u32,
                 HighPart: 0,
             },
-            mode,
+            rq.raw_mode(),
         );
         if ok == 0 {
-            return nk_ntabi::status::STATUS_ACCESS_DENIED;
+            return Err(nk_ntabi::status::STATUS_ACCESS_DENIED);
         }
     }
-    crate::rtl::print::DbgSetDebugFilterState(component_id, level, state)
+    Ok(crate::rtl::print::DbgSetDebugFilterState(
+        component_id,
+        level,
+        state,
+    ))
 }
 
 /// `NtSystemDebugControl` (slot 445, 6 args / 2 stack): no kernel debugger is
 /// attached; returns `STATUS_DEBUGGER_INACTIVE`.
-#[allow(non_snake_case)]
-pub fn NtSystemDebugControl(
+pub(crate) fn system_debug_control(
+    _rq: &crate::svc::capture::Requestor<'_>,
     _command: u32,
     _input_buffer: crate::svc::capture::Unsupported,
     _input_buffer_length: u32,
     _output_buffer: crate::svc::capture::Unsupported,
     _output_buffer_length: u32,
     _return_length: crate::svc::capture::Unsupported,
-) -> nk_ntabi::status::NTSTATUS {
-    nk_ntabi::status::STATUS_DEBUGGER_INACTIVE
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+    Err(nk_ntabi::status::STATUS_DEBUGGER_INACTIVE)
 }

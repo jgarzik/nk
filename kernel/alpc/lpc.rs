@@ -3,8 +3,8 @@
 //! `create_port_with_params`, `finish_accept_server_port`).
 
 use super::msg::{
-    alpc_send_wait_receive_port, capture_port_message, send_wait_receive_core,
-    wait_for_inbox_message, write_port_message,
+    SendMsg, capture_port_message, send_wait_receive_core, wait_for_inbox_message,
+    write_port_message,
 };
 use super::port::{
     ConnectRequest, connect_core, create_port_with_params, finish_accept_server_port,
@@ -19,7 +19,9 @@ use crate::mm::view;
 use crate::ob::object::ObRef;
 use crate::ob::{handle, object};
 use crate::ps;
-use crate::svc::capture::{self, CallerIn, CallerInOut, CallerInOutBuf, CallerOut};
+use crate::svc::capture::{
+    Requestor, UserIn, UserInOut, UserInOutBuf, UserOut, UserSelfDelimited, UserVa,
+};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -34,120 +36,103 @@ use nk_ntabi::status::*;
 /// and `ntdll!RtlConnectToSm`), delegated onto [`connect_core`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn connect_port(
-    port_handle: CallerOut<Handle>,
-    port_name: CallerIn<UNICODE_STRING>,
-    security_qos: CallerIn<SECURITY_QUALITY_OF_SERVICE>,
-    client_view: CallerInOut<PORT_VIEW>,
-    _server_view: CallerOut<REMOTE_PORT_VIEW>,
-    max_message_length: CallerOut<u32>,
-    connection_information: CallerInOutBuf,
-    connection_information_length: CallerInOut<u32>,
-) -> NTSTATUS {
-    let mode = port_handle.mode();
-    let qos_imp = match security_qos.read_opt() {
-        Ok(Some(q)) if q.Length >= 8 => q.ImpersonationLevel,
-        Ok(_) => nk_alpc::SECURITY_IMPERSONATION,
-        Err(st) => return st,
+    rq: &Requestor<'_>,
+    port_handle: UserOut<'_, Handle>,
+    port_name: UserIn<'_, UNICODE_STRING>,
+    security_qos: UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
+    client_view: UserInOut<'_, PORT_VIEW>,
+    _server_view: UserOut<'_, REMOTE_PORT_VIEW>,
+    max_message_length: UserOut<'_, u32>,
+    connection_information: UserInOutBuf<'_>,
+    connection_information_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let qos_imp = match security_qos.read_opt()? {
+        Some(q) if q.Length >= 8 => q.ImpersonationLevel,
+        _ => nk_alpc::SECURITY_IMPERSONATION,
     };
-    let name = match port_name.capture_unicode_string() {
-        Ok(n) => n,
-        Err(st) => return st,
-    };
-    let conn_len = if connection_information.is_null() || connection_information_length.is_null() {
-        0usize
-    } else {
-        match connection_information_length.read() {
-            Ok(n) => (n as usize).min(MAX_INLINE_MSG),
-            Err(st) => return st,
-        }
-    };
-    let conn_payload = if conn_len > 0 {
-        match connection_information.capture_bytes(conn_len) {
-            Ok(b) => b,
-            Err(st) => return st,
-        }
-    } else {
-        Vec::new()
-    };
+    let name = port_name.capture_unicode_string()?;
+    let (conn_len, conn_payload, mut conn_info_out) =
+        if connection_information.is_null() || connection_information_length.is_null() {
+            (0usize, Vec::new(), None)
+        } else {
+            let len = connection_information.len_checked()?.min(MAX_INLINE_MSG);
+            let (payload, out) = connection_information.capture_for_write(len)?;
+            (len, payload, Some(out))
+        };
 
     // Optional LPC `ClientView` (`PORT_VIEW`): map the client's section into the
     // caller's address space and hand the referenced section to `connect_core`
     // so it is owned directly by the new client communication port.
+    let (pv_opt, client_view_out) = client_view.read_opt_for_write()?;
     let mut mapped_view: Option<(PORT_VIEW, u64)> = None;
     let mut client_section: Option<(ObRef, u64, usize)> = None;
-    if !client_view.is_null() {
-        let mut pv = match client_view.read() {
-            Ok(v) => v,
-            Err(st) => return st,
+    if let Some(mut pv) = pv_opt
+        && !pv.SectionHandle.is_null()
+        && pv.ViewSize > 0
+    {
+        let (sec_ref, _) = handle::reference_typed::<crate::mm::section::Section>(
+            nk_ntabi::ob::Handle::from_raw(pv.SectionHandle),
+            SECTION_MAP_READ | SECTION_MAP_WRITE,
+            rq.handle_mode(),
+        )?;
+        let cur_proc = ps::process::PsGetCurrentProcess();
+        // SAFETY: current process is live.
+        let Some(space) = (unsafe { ps::process::address_space(cur_proc) }) else {
+            return Err(STATUS_INVALID_HANDLE);
         };
-        if !pv.SectionHandle.is_null() && pv.ViewSize > 0 {
-            let (sec_ref, _) = match handle::reference_typed::<crate::mm::section::Section>(
-                nk_ntabi::ob::Handle::from_raw(pv.SectionHandle),
-                SECTION_MAP_READ | SECTION_MAP_WRITE,
-                capture::handle_mode(mode),
-            ) {
-                Ok(found) => found,
-                Err(st) => return st,
-            };
-            let cur_proc = ps::process::PsGetCurrentProcess();
-            // SAFETY: current process is live.
-            let Some(space) = (unsafe { ps::process::address_space(cur_proc) }) else {
-                return STATUS_INVALID_HANDLE;
-            };
-            let sec_offset = u64::from(pv.SectionOffset);
-            // SAFETY: `sec_ref` is a live `SECTION_TYPE` object.
-            let (cbase, csize, _) = match unsafe {
-                view::map_view_in_space(
-                    sec_ref.as_ptr(),
-                    space,
-                    0,
-                    sec_offset,
-                    pv.ViewSize as u64,
-                    0,
-                    PAGE_READWRITE,
-                    nk_mm::vad::USER_PROBE_VA,
-                )
-            } {
-                Ok(m) => m,
-                Err(st) => return st,
-            };
-            pv.ViewBase = core::ptr::with_exposed_provenance_mut(cbase as usize);
-            pv.ViewSize = csize as usize;
-            mapped_view = Some((pv, cbase));
-            client_section = Some((sec_ref.into_untyped(), sec_offset, csize as usize));
-        }
+        let sec_offset = u64::from(pv.SectionOffset);
+        // SAFETY: `sec_ref` is a live `SECTION_TYPE` object.
+        let (cbase, csize, _) = unsafe {
+            view::map_view_in_space(
+                sec_ref.as_ptr(),
+                space,
+                0,
+                sec_offset,
+                pv.ViewSize as u64,
+                0,
+                PAGE_READWRITE,
+                nk_mm::vad::USER_PROBE_VA,
+            )
+        }?;
+        pv.ViewBase = core::ptr::with_exposed_provenance_mut(cbase as usize);
+        pv.ViewSize = csize as usize;
+        mapped_view = Some((pv, cbase));
+        client_section = Some((sec_ref.into_untyped(), sec_offset, csize as usize));
     }
 
     let unmap_client_view = |mapped: Option<(PORT_VIEW, u64)>| {
         if let Some((_, cbase)) = mapped {
-            let _ = crate::mm::view::NtUnmapViewOfSection(
+            let _ = crate::mm::view::unmap_view_of_section(
+                rq,
                 nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                crate::svc::capture::UserVa::from_usize(cbase as usize),
+                UserVa::from_usize(cbase as usize),
             );
         }
     };
 
-    let connected = match connect_core(ConnectRequest {
-        root: core::ptr::null_mut(),
-        name: &name,
-        oa_attrs: 0,
-        port_flags: 0,
-        max_len: 0,
-        qos_imp,
-        is_async: false,
-        alertable: false,
-        timeout: None,
-        payload: conn_payload,
-        msg_ctx: 0,
-        conn_cb_id: 0,
-        view_tx: None,
-        client_section,
-        mode,
-    }) {
+    let connected = match connect_core(
+        rq,
+        ConnectRequest {
+            root: core::ptr::null_mut(),
+            name: &name,
+            oa_attrs: 0,
+            port_flags: 0,
+            max_len: 0,
+            qos_imp,
+            is_async: false,
+            alertable: false,
+            timeout: None,
+            payload: conn_payload,
+            msg_ctx: 0,
+            conn_cb_id: 0,
+            view_tx: None,
+            client_section,
+        },
+    ) {
         Ok(c) => c,
         Err(st) => {
             unmap_client_view(mapped_view);
-            return st;
+            return Err(st);
         }
     };
 
@@ -161,12 +146,12 @@ pub(crate) fn connect_port(
                     .and_then(|meta| meta.sections.iter().find(|s| s.id == sec_id))
                     .map_or(0u64, |s| s.remote_view_base);
                 pv.ViewRemoteBase = core::ptr::with_exposed_provenance_mut(remote_base as usize);
-                let _ = client_view.write(pv);
+                let _ = client_view_out.write(pv);
             }
-            if !connection_information.is_null() && !connection_information_length.is_null() {
+            if let Some(ref mut out) = conn_info_out {
                 let copy = payload.len().min(conn_len);
                 if copy > 0 {
-                    let _ = connection_information.copy_from_slice(&payload[..copy]);
+                    let _ = out.copy_from_slice(&payload[..copy]);
                 }
                 let _ = connection_information_length.write(payload.len() as u32);
             }
@@ -179,31 +164,31 @@ pub(crate) fn connect_port(
                     .unwrap_or(4096);
                 let _ = max_message_length.write(max_l);
             }
-            let h = match open_port_handle(&connected.client_obj, PORT_ALL_ACCESS, 0, mode) {
+            let h = match open_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, 0) {
                 Ok(h) => h,
                 Err(st) => {
                     unmap_client_view(mapped_view);
-                    return st;
+                    return Err(st);
                 }
             };
             if let Err(st) = port_handle.write(h) {
-                let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
+                let _ = handle::close_for(h.as_u64(), rq.handle_mode());
                 unmap_client_view(mapped_view);
-                return st;
+                return Err(st);
             }
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
         Some(KernelReplyOutcome::Refused { .. }) => {
             unmap_client_view(mapped_view);
-            STATUS_PORT_CONNECTION_REFUSED
+            Err(STATUS_PORT_CONNECTION_REFUSED)
         }
         Some(KernelReplyOutcome::Canceled) => {
             unmap_client_view(mapped_view);
-            STATUS_CANCELLED
+            Err(STATUS_CANCELLED)
         }
         _ => {
             unmap_client_view(mapped_view);
-            STATUS_PORT_DISCONNECTED
+            Err(STATUS_PORT_DISCONNECTED)
         }
     }
 }
@@ -211,86 +196,87 @@ pub(crate) fn connect_port(
 /// `NtCreatePort` (5 args, 1 stack): legacy LPC connection port creation,
 /// backed directly by [`create_port_with_params`].
 pub(crate) fn create_port(
-    port_handle: CallerOut<Handle>,
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
+    rq: &Requestor<'_>,
+    port_handle: UserOut<'_, Handle>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     max_connection_info_length: u32,
     max_message_length: u32,
     _max_pool_usage: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     let max_len = (usize::try_from(max_message_length).unwrap_or(256))
         .max(usize::try_from(max_connection_info_length).unwrap_or(0) + size_of::<PORT_MESSAGE>())
         .clamp(size_of::<PORT_MESSAGE>(), MAX_INLINE_MSG);
-    let oa = match object_attributes.capture_oa() {
-        Ok(o) => o,
-        Err(st) => return st,
-    };
-    create_port_with_params(port_handle, oa, 0, max_len)
+    let oa = object_attributes.capture_oa()?;
+    create_port_with_params(rq, port_handle, oa, 0, max_len)
 }
 
 /// `NtRequestWaitReplyPort` (3 args): legacy synchronous LPC request/reply.
-pub(crate) fn request_wait_reply_port(
+pub(crate) fn request_wait_reply_port<'s>(
+    rq: &'s Requestor<'s>,
     port_handle: Handle,
-    request_message: CallerIn<PORT_MESSAGE>,
-    reply_message: CallerOut<PORT_MESSAGE>,
-) -> NTSTATUS {
-    let mode = request_message.mode();
-    alpc_send_wait_receive_port(
-        port_handle,
+    request_message: UserIn<'s, PORT_MESSAGE>,
+    reply_message: UserOut<'s, PORT_MESSAGE>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let (port_obj, port_id) = ref_port(rq, port_handle)?;
+    send_wait_receive_core(
+        rq,
+        &port_obj,
+        port_id,
         ALPC_MSGFLG_SYNC_REQUEST | ALPC_MSGFLG_LPC_MODE,
-        request_message,
-        CallerInOut::null(mode),
+        SendMsg::In(request_message),
+        UserInOut::null(rq),
         reply_message,
-        CallerInOut::null(mode),
-        CallerInOut::null(mode),
-        CallerIn::null(mode),
+        UserInOut::null(rq),
+        UserInOut::null(rq),
+        UserIn::null(rq),
+        UserOut::null(rq),
     )
 }
 
 /// `NtReplyWaitReceivePort` (4 args): legacy LPC server loop.
-pub(crate) fn reply_wait_receive_port(
+pub(crate) fn reply_wait_receive_port<'s>(
+    rq: &'s Requestor<'s>,
     port_handle: Handle,
-    port_context: CallerOut<*mut c_void>,
-    reply_message: CallerIn<PORT_MESSAGE>,
-    receive_message: CallerOut<PORT_MESSAGE>,
-) -> NTSTATUS {
-    let mode = port_context.mode();
+    port_context: UserOut<'s, *mut c_void>,
+    reply_message: UserIn<'s, PORT_MESSAGE>,
+    receive_message: UserOut<'s, PORT_MESSAGE>,
+) -> Result<NTSTATUS, NTSTATUS> {
     reply_wait_receive_port_ex(
+        rq,
         port_handle,
         port_context,
         reply_message,
         receive_message,
-        CallerIn::null(mode),
+        UserIn::null(rq),
     )
 }
 
 /// `NtReplyWaitReceivePortEx` (5 args, 1 stack): legacy LPC server loop with
 /// optional timeout, delegated onto [`send_wait_receive_core`].
-pub(crate) fn reply_wait_receive_port_ex(
+pub(crate) fn reply_wait_receive_port_ex<'s>(
+    rq: &'s Requestor<'s>,
     port_handle: Handle,
-    port_context: CallerOut<*mut c_void>,
-    reply_message: CallerIn<PORT_MESSAGE>,
-    receive_message: CallerOut<PORT_MESSAGE>,
-    timeout: CallerIn<i64>,
-) -> NTSTATUS {
-    let mode = port_context.mode();
-    let (port_obj, port_id) = match ref_port(port_handle, mode) {
-        Ok(r) => r,
-        Err(st) => return st,
-    };
+    port_context: UserOut<'s, *mut c_void>,
+    reply_message: UserIn<'s, PORT_MESSAGE>,
+    receive_message: UserOut<'s, PORT_MESSAGE>,
+    timeout: UserIn<'s, i64>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let (port_obj, port_id) = ref_port(rq, port_handle)?;
     let flags = if reply_message.is_null() {
         ALPC_MSGFLG_LPC_MODE
     } else {
         ALPC_MSGFLG_LPC_MODE | ALPC_MSGFLG_REPLY_MESSAGE
     };
     send_wait_receive_core(
+        rq,
         &port_obj,
         port_id,
         flags,
-        reply_message,
-        CallerInOut::null(mode),
+        SendMsg::In(reply_message),
+        UserInOut::null(rq),
         receive_message,
-        CallerInOut::null(mode),
-        CallerInOut::null(mode),
+        UserInOut::null(rq),
+        UserInOut::null(rq),
         timeout,
         port_context,
     )
@@ -299,43 +285,33 @@ pub(crate) fn reply_wait_receive_port_ex(
 /// `NtListenPort` (2 args): legacy LPC listen — blocks on connection port
 /// `port_handle` until an `LPC_CONNECTION_REQUEST` arrives and copies it into
 /// `connection_request` (used by `lsass.exe` on `\SeLsaCommandPort`).
-pub(crate) fn listen_port(
+pub(crate) fn listen_port<'s>(
+    rq: &'s Requestor<'s>,
     port_handle: Handle,
-    connection_request: CallerOut<PORT_MESSAGE>,
-) -> NTSTATUS {
-    let mode = connection_request.mode();
+    connection_request: UserOut<'s, PORT_MESSAGE>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if connection_request.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let (port_obj, port_id) = match ref_port(port_handle, mode) {
-        Ok(r) => r,
-        Err(st) => return st,
-    };
+    let (port_obj, port_id) = ref_port(rq, port_handle)?;
     loop {
-        let mut msg = match wait_for_inbox_message(&port_obj, port_id, None, false, mode) {
-            Ok(m) => m,
-            Err(st) => return st,
-        };
+        let mut msg = wait_for_inbox_message(rq, &port_obj, port_id, None, false)?;
         if let Some(ht) = msg.handle {
             release_handle_transfer(ht);
         }
         release_handle_transfers(core::mem::take(&mut msg.extra_handles));
         if msg.msg_type == nk_ntabi::alpc::LPC_CONNECTION_REQUEST {
-            return match write_port_message(connection_request, CallerInOut::null(mode), &msg) {
-                Ok(()) => {
-                    record_delivered_sender(
-                        port_id,
-                        msg.id.0,
-                        msg.client_pid,
-                        msg.client_tid,
-                        msg.impersonation_level,
-                        msg.expects_reply,
-                        msg.sender.take(),
-                    );
-                    STATUS_SUCCESS
-                }
-                Err(st) => st,
-            };
+            write_port_message(connection_request, UserInOut::null(rq), &msg)?;
+            record_delivered_sender(
+                port_id,
+                msg.id.0,
+                msg.client_pid,
+                msg.client_tid,
+                msg.impersonation_level,
+                msg.expects_reply,
+                msg.sender.take(),
+            );
+            return Ok(STATUS_SUCCESS);
         }
     }
 }
@@ -344,23 +320,21 @@ pub(crate) fn listen_port(
 /// bound to the `Connection` port that delivered `connection_request.MessageId`
 /// to the calling process (`ALPC-1`).
 pub(crate) fn accept_connect_port(
-    port_handle: CallerOut<Handle>,
-    port_context: capture::UserVa,
-    connection_request: CallerIn<PORT_MESSAGE>,
+    rq: &Requestor<'_>,
+    port_handle: UserOut<'_, Handle>,
+    port_context: UserVa,
+    connection_request: UserIn<'_, PORT_MESSAGE>,
     accept_connection: u8,
-    _server_view: CallerInOut<PORT_VIEW>,
-    _client_view: CallerOut<REMOTE_PORT_VIEW>,
-) -> NTSTATUS {
+    _server_view: UserInOut<'_, PORT_VIEW>,
+    _client_view: UserOut<'_, REMOTE_PORT_VIEW>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if connection_request.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let (hdr, reply_payload) = match capture_port_message(connection_request) {
-        Ok(r) => r,
-        Err(st) => return st,
-    };
+    let (hdr, reply_payload) = capture_port_message(connection_request)?;
     let (caller_pid, _) = current_ids();
     let Some(conn_port) = lookup_delivered_connect_port(hdr.MessageId, caller_pid) else {
-        return STATUS_REPLY_MESSAGE_MISMATCH;
+        return Err(STATUS_REPLY_MESSAGE_MISMATCH);
     };
     let accept_res = {
         let mut st = STATE.lock();
@@ -383,36 +357,38 @@ pub(crate) fn accept_connect_port(
             remove_delivered_sender(hdr.MessageId);
             pair
         }
-        Err(e) => return alpc_err(e),
+        Err(e) => return Err(alpc_err(e)),
     };
-    finish_accept_server_port(srv_opt, port_handle, 0, ready_wake)
+    finish_accept_server_port(rq, srv_opt, port_handle, 0, ready_wake)
 }
 
 /// `NtCompleteConnectPort` (1 arg): legacy LPC completion (no-op once
 /// `NtAcceptConnectPort` has woken the client).
-pub extern "C" fn NtCompleteConnectPort(port_handle: Handle) -> NTSTATUS {
-    let mode = capture::mode();
-    match ref_port(port_handle, mode) {
-        Ok(_) => STATUS_SUCCESS,
-        Err(st) => st,
-    }
+pub(crate) fn complete_connect_port(
+    rq: &Requestor<'_>,
+    port_handle: Handle,
+) -> Result<NTSTATUS, NTSTATUS> {
+    ref_port(rq, port_handle)?;
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtSecureConnectPort` (9 args): legacy LPC connect with optional server SID
 /// check. Delegates to [`connect_port`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn secure_connect_port(
-    port_handle: CallerOut<Handle>,
-    port_name: CallerIn<UNICODE_STRING>,
-    security_qos: CallerIn<SECURITY_QUALITY_OF_SERVICE>,
-    client_view: CallerInOut<PORT_VIEW>,
-    _required_server_sid: crate::svc::capture::CallerSelfDelimited,
-    server_view: CallerOut<REMOTE_PORT_VIEW>,
-    max_message_length: CallerOut<u32>,
-    connection_information: CallerInOutBuf,
-    connection_information_length: CallerInOut<u32>,
-) -> NTSTATUS {
+    rq: &Requestor<'_>,
+    port_handle: UserOut<'_, Handle>,
+    port_name: UserIn<'_, UNICODE_STRING>,
+    security_qos: UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
+    client_view: UserInOut<'_, PORT_VIEW>,
+    _required_server_sid: UserSelfDelimited<'_>,
+    server_view: UserOut<'_, REMOTE_PORT_VIEW>,
+    max_message_length: UserOut<'_, u32>,
+    connection_information: UserInOutBuf<'_>,
+    connection_information_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     connect_port(
+        rq,
         port_handle,
         port_name,
         security_qos,
@@ -445,21 +421,25 @@ pub unsafe extern "C" fn LpcRequestPort(
     // SAFETY: verified live `ALPC_PORT_TYPE` object; take a reference across the call.
     let port_obj = unsafe { ObRef::<AlpcPort>::new_typed(port_object) };
     let port_id = port_obj.id;
-    let mode = nk_ntabi::io::KERNEL_MODE;
+    // SAFETY: kernel-mode export with trusted kernel-mode pointers per contract.
+    let rq = unsafe { Requestor::kernel() };
     // SAFETY: kernel-mode pointer per contract.
-    let req = unsafe { CallerIn::new(request_message, mode) };
-    send_wait_receive_core(
+    let req = unsafe { UserIn::new(request_message, &rq) };
+    match send_wait_receive_core(
+        &rq,
         &port_obj,
         port_id,
         ALPC_MSGFLG_LPC_MODE,
-        req,
-        CallerInOut::null(mode),
-        CallerOut::null(mode),
-        CallerInOut::null(mode),
-        CallerInOut::null(mode),
-        CallerIn::null(mode),
-        CallerOut::null(mode),
-    )
+        SendMsg::In(req),
+        UserInOut::null(&rq),
+        UserOut::null(&rq),
+        UserInOut::null(&rq),
+        UserInOut::null(&rq),
+        UserIn::null(&rq),
+        UserOut::null(&rq),
+    ) {
+        Ok(st) | Err(st) => st,
+    }
 }
 
 /// `LpcSendWaitReceivePort`: kernel-mode LPC/ALPC send/receive directly on a
@@ -487,40 +467,46 @@ pub unsafe extern "C" fn LpcSendWaitReceivePort(
     // SAFETY: verified live `ALPC_PORT_TYPE` object; take a reference across the call.
     let port_obj = unsafe { ObRef::<AlpcPort>::new_typed(port_object) };
     let port_id = port_obj.id;
-    let mode = nk_ntabi::io::KERNEL_MODE;
+    // SAFETY: kernel-mode export with trusted kernel-mode pointers per contract.
+    let rq = unsafe { Requestor::kernel() };
     // SAFETY: kernel-mode pointers per contract.
     let (send, recv, blen, to) = unsafe {
         (
-            CallerIn::new(send_message, mode),
-            CallerOut::new(receive_message, mode),
-            CallerInOut::new(buffer_length, mode),
-            CallerIn::new(timeout, mode),
+            UserIn::new(send_message, &rq),
+            UserOut::new(receive_message, &rq),
+            UserInOut::new(buffer_length, &rq),
+            UserIn::new(timeout, &rq),
         )
     };
-    send_wait_receive_core(
+    match send_wait_receive_core(
+        &rq,
         &port_obj,
         port_id,
         flags | ALPC_MSGFLG_LPC_MODE,
-        send,
-        CallerInOut::null(mode),
+        SendMsg::In(send),
+        UserInOut::null(&rq),
         recv,
         blen,
-        CallerInOut::null(mode),
+        UserInOut::null(&rq),
         to,
-        CallerOut::null(mode),
-    )
+        UserOut::null(&rq),
+    ) {
+        Ok(st) | Err(st) => st,
+    }
 }
 
 /// `NtCreateWaitablePort`: create a waitable LPC/ALPC connection port
 /// (imported by `dwmredir.dll`; delegates to [`create_port`]).
 pub(crate) fn create_waitable_port(
-    port_handle: CallerOut<Handle>,
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
+    rq: &Requestor<'_>,
+    port_handle: UserOut<'_, Handle>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     max_connection_info_length: u32,
     max_message_length: u32,
     max_pool_usage: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     create_port(
+        rq,
         port_handle,
         object_attributes,
         max_connection_info_length,
@@ -531,16 +517,23 @@ pub(crate) fn create_waitable_port(
 
 /// `NtReplyPort`: send an LPC reply on `port_handle` (imported by
 /// `dwmredir.dll`).
-pub(crate) fn reply_port(port_handle: Handle, reply_message: CallerIn<PORT_MESSAGE>) -> NTSTATUS {
-    let mode = reply_message.mode();
-    alpc_send_wait_receive_port(
-        port_handle,
+pub(crate) fn reply_port<'s>(
+    rq: &'s Requestor<'s>,
+    port_handle: Handle,
+    reply_message: UserIn<'s, PORT_MESSAGE>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let (port_obj, port_id) = ref_port(rq, port_handle)?;
+    send_wait_receive_core(
+        rq,
+        &port_obj,
+        port_id,
         ALPC_MSGFLG_LPC_MODE,
-        reply_message,
-        CallerInOut::null(mode),
-        CallerOut::null(mode),
-        CallerInOut::null(mode),
-        CallerInOut::null(mode),
-        CallerIn::null(mode),
+        SendMsg::In(reply_message),
+        UserInOut::null(rq),
+        UserOut::null(rq),
+        UserInOut::null(rq),
+        UserInOut::null(rq),
+        UserIn::null(rq),
+        UserOut::null(rq),
     )
 }

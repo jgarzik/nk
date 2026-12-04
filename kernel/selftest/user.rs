@@ -1043,11 +1043,14 @@ nk_user_stub_cb_end:
                         nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_GUARD,
                     )
                 };
-                let st_flush = crate::mm::vm::NtFlushInstructionCache(
-                    nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                    crate::svc::capture::UserVa::from_usize(CODE_VA as usize),
-                    64,
-                );
+                // SAFETY: valid user address for instruction cache flush.
+                let st_flush = unsafe {
+                    crate::svc::nt::NtFlushInstructionCache(
+                        nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                        core::ptr::with_exposed_provenance(CODE_VA as usize),
+                        64,
+                    )
+                };
                 // SAFETY: detaching from `proc`.
                 unsafe {
                     process::KeUnstackDetachProcess(apc_state.as_mut_ptr());

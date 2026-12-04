@@ -361,37 +361,29 @@ pub extern "C" fn ExSetTimerResolution(_desired_time: u32, _set_resolution: u8) 
 
 /// `NtQueryTimerResolution`: return maximum, minimum, and current timer
 /// resolution in 100 ns units (imported by `combase.dll`, `kernel32.dll`).
-pub fn query_timer_resolution(
-    maximum_time: crate::svc::capture::CallerOut<u32>,
-    minimum_time: crate::svc::capture::CallerOut<u32>,
-    current_time: crate::svc::capture::CallerOut<u32>,
-) -> nk_ntabi::status::NTSTATUS {
+pub(crate) fn query_timer_resolution(
+    _rq: &crate::svc::capture::Requestor<'_>,
+    maximum_time: crate::svc::capture::UserOut<'_, u32>,
+    minimum_time: crate::svc::capture::UserOut<'_, u32>,
+    current_time: crate::svc::capture::UserOut<'_, u32>,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
     let res = TIME_INCREMENT as u32;
     for out in [maximum_time, minimum_time, current_time] {
-        if out.is_null() {
-            return nk_ntabi::status::STATUS_ACCESS_VIOLATION;
-        }
-        if let Err(st) = out.write(res) {
-            return st;
-        }
+        out.write(res)?;
     }
-    nk_ntabi::status::STATUS_SUCCESS
+    Ok(nk_ntabi::status::STATUS_SUCCESS)
 }
 
 /// `NtSetTimerResolution`: request a timer resolution and report the active
 /// resolution in 100 ns units (imported by `kernel32.dll`).
-pub fn set_timer_resolution(
+pub(crate) fn set_timer_resolution(
+    _rq: &crate::svc::capture::Requestor<'_>,
     _desired_time: u32,
     _set_resolution: u8,
-    current_time: crate::svc::capture::CallerOut<u32>,
-) -> nk_ntabi::status::NTSTATUS {
-    if current_time.is_null() {
-        return nk_ntabi::status::STATUS_ACCESS_VIOLATION;
-    }
-    if let Err(st) = current_time.write(TIME_INCREMENT as u32) {
-        return st;
-    }
-    nk_ntabi::status::STATUS_SUCCESS
+    current_time: crate::svc::capture::UserOut<'_, u32>,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+    current_time.write(TIME_INCREMENT as u32)?;
+    Ok(nk_ntabi::status::STATUS_SUCCESS)
 }
 
 /// `ExGetCurrentProcessorCounts` (exported, undocumented): report idle ticks,
@@ -458,52 +450,41 @@ pub unsafe extern "C" fn KeQueryInterruptTimePrecise(qpc_time_stamp: *mut u64) -
 
 /// [`NtQueryPerformanceCounter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-kequeryperformancecounter):
 /// return the monotonic performance counter and optionally its frequency.
-pub fn query_performance_counter(
-    counter: crate::svc::capture::CallerOut<i64>,
-    frequency_out: crate::svc::capture::CallerOut<i64>,
-) -> nk_ntabi::status::NTSTATUS {
+pub(crate) fn query_performance_counter(
+    _rq: &crate::svc::capture::Requestor<'_>,
+    counter: crate::svc::capture::UserOut<'_, i64>,
+    frequency_out: crate::svc::capture::UserOut<'_, i64>,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
     let count = arch::counter().wrapping_sub(EPOCH.load(Ordering::Relaxed)) as i64;
-    if let Err(st) = counter.write(count) {
-        return st;
-    }
-    if let Err(st) = frequency_out.write_opt(frequency() as i64) {
-        return st;
-    }
-    nk_ntabi::status::STATUS_SUCCESS
+    counter.write(count)?;
+    frequency_out.write_opt(frequency() as i64)?;
+    Ok(nk_ntabi::status::STATUS_SUCCESS)
 }
 
 /// `NtQuerySystemTime`: return current UTC system time (100ns since 1601-01-01).
-pub fn query_system_time(
-    current_time: crate::svc::capture::CallerOut<i64>,
-) -> nk_ntabi::status::NTSTATUS {
+pub(crate) fn query_system_time(
+    _rq: &crate::svc::capture::Requestor<'_>,
+    current_time: crate::svc::capture::UserOut<'_, i64>,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
     let now = system_time() as i64;
-    match current_time.write(now) {
-        Ok(()) => nk_ntabi::status::STATUS_SUCCESS,
-        Err(st) => st,
-    }
+    current_time.write(now)?;
+    Ok(nk_ntabi::status::STATUS_SUCCESS)
 }
 
 /// [`NtSetSystemTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetsystemtime):
 /// set the current UTC system wall clock (100 ns since 1601-01-01) and
 /// optionally return the prior wall-clock time in `previous_time`.
-pub fn set_system_time(
-    new_time: crate::svc::capture::CallerIn<i64>,
-    previous_time: crate::svc::capture::CallerOut<i64>,
-) -> nk_ntabi::status::NTSTATUS {
-    if new_time.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let requested = match new_time.read() {
-        Ok(t) => t,
-        Err(st) => return st,
-    };
+pub(crate) fn set_system_time(
+    _rq: &crate::svc::capture::Requestor<'_>,
+    new_time: crate::svc::capture::UserIn<'_, i64>,
+    previous_time: crate::svc::capture::UserOut<'_, i64>,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+    let requested = new_time.read_opt()?.ok_or(STATUS_INVALID_PARAMETER)?;
     if requested < 0 {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let old = system_time() as i64;
-    if let Err(st) = previous_time.write_opt(old) {
-        return st;
-    }
+    previous_time.write_opt(old)?;
     // Serialize `BOOT_TIME` + `SHARED_SYSTEM_TIME` update on CPU 0 at
     // `IPI_LEVEL` (> `CLOCK_LEVEL`) so it never races CPU 0's `tick()`
     // `update()` or concurrent `NtSetSystemTime` callers.
@@ -520,7 +501,7 @@ pub fn set_system_time(
         },
         core::ptr::from_ref(&target).addr(),
     );
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// [`KeQueryUnbiasedInterruptTimePrecise`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryunbiasedinterrupttimeprecise):

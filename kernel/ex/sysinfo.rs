@@ -11,7 +11,7 @@
 
 use crate::ke::{irql, smp, time};
 use crate::mm::user::{LOWEST_USER_ADDRESS, USER_PROBE_ADDRESS};
-use crate::svc::capture::{self, CallerInOutBuf, CallerOut};
+use crate::svc::capture::{Requestor, UserInOutBuf, UserOut};
 use crate::{kd, ldr, mm, rtl};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -88,9 +88,9 @@ unsafe fn write_path(to: *mut u8, path: &[u8; MODULE_PATH_LENGTH]) {
 /// `SYSTEM_THREAD_INFORMATION` layout.
 ///
 /// # Safety
-/// `buffer` is writable for `length` bytes; `buffer_orig` is the caller's base
-/// pointer corresponding to `buffer`.
-unsafe fn process_list(buffer: *mut u8, buffer_orig: *mut u8, length: u32) -> (NTSTATUS, u32) {
+/// `buffer` is writable for `length` bytes; `buffer_orig_addr` is the caller's
+/// base virtual address corresponding to `buffer`.
+unsafe fn process_list(buffer: *mut u8, buffer_orig_addr: usize, length: u32) -> (NTSTATUS, u32) {
     struct ProcSnap {
         pid: u64,
         parent_pid: u64,
@@ -254,7 +254,9 @@ unsafe fn process_list(buffer: *mut u8, buffer_orig: *mut u8, length: u32) -> (N
                     UNICODE_STRING {
                         Length: byte_len,
                         MaximumLength: max_len,
-                        Buffer: buffer_orig.wrapping_add(name_off).cast::<u16>(),
+                        Buffer: core::ptr::with_exposed_provenance_mut::<u16>(
+                            buffer_orig_addr.wrapping_add(name_off),
+                        ),
                     },
                     nk_ntabi::io::KERNEL_MODE,
                 );
@@ -386,47 +388,35 @@ const MAX_SYSTEM_INFO_CLASS: u32 = 228;
 /// touching `return_length`, as Windows does. Known Windows classes NK
 /// does not yet implement stop the system naming the class. Without
 /// memory to list modules, class 11 returns `STATUS_INSUFFICIENT_RESOURCES`.
-pub fn query_system_information(
+pub(crate) fn query_system_information(
+    rq: &Requestor<'_>,
     class: u32,
-    caller_buffer: CallerInOutBuf,
+    caller_buffer: UserInOutBuf<'_>,
     length: u32,
-    return_length: CallerOut<u32>,
-) -> NTSTATUS {
-    let mode = caller_buffer.mode();
-    if capture::is_user(mode) {
-        if let Err(status) = caller_buffer.probe_read(length as usize, 1) {
-            return status;
-        }
-        if !return_length.is_null()
-            && let Err(status) = return_length.probe_read(1)
-        {
-            return status;
+    return_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    if rq.is_user() {
+        caller_buffer.probe_read(length as usize, 1)?;
+        if !return_length.is_null() {
+            return_length.probe_read(1)?;
         }
     }
-    // For user-mode callers, stage into a kernel copy so no internal helper
-    // ever dereferences a user pointer directly. Cap staging length so an
-    // unprivileged caller cannot request a multi-gigabyte non-paged pool
-    // allocation.
-    const MAX_USER_SYSINFO_LEN: u32 = 16 * 1024 * 1024;
-    let mut staged = Vec::new();
-    let target = if capture::is_user(mode) && length > 0 {
-        if length > MAX_USER_SYSINFO_LEN {
-            return STATUS_INSUFFICIENT_RESOURCES;
+    // Always stage into a kernel `Vec<u8>` so no internal helper ever holds or
+    // dereferences a raw caller pointer (`SVC-11`), preserving caller bytes in
+    // padding and in/out request headers (e.g. `SystemBasicInformation`,
+    // `SystemFirmwareTableInformation`, `SystemProcessIdInformation`). Cap
+    // staging length so a caller cannot request a multi-gigabyte pool block.
+    const MAX_SYSINFO_LEN: u32 = 16 * 1024 * 1024;
+    let buffer_orig_addr = caller_buffer.addr();
+    let (mut staged, mut caller_out) = if length > 0 {
+        if length > MAX_SYSINFO_LEN {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
-        if staged.try_reserve_exact(length as usize).is_err() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        staged.resize(length as usize, 0);
-        // Preserve caller bytes in padding/input fields (e.g. FirmwareTable).
-        if let Err(status) = caller_buffer.copy_to_slice(&mut staged) {
-            return status;
-        }
-        staged.as_mut_ptr()
+        caller_buffer.capture_for_write(length as usize)?
     } else {
-        caller_buffer.as_raw_mut()
+        (Vec::new(), caller_buffer.into_out())
     };
-    let buffer_orig = caller_buffer.as_raw_mut();
-    let buffer = target;
+    let buffer = staged.as_mut_ptr();
     let fixed = |rule: Fixed, write: &dyn Fn()| {
         let answer = rule.answer(length);
         if answer.fits {
@@ -467,7 +457,7 @@ pub fn query_system_information(
             },
         ),
         SYSTEM_HYPERVISOR_INFORMATION_CLASS => {
-            if crate::ke::thread::previous_mode() != nk_ntabi::io::KERNEL_MODE {
+            if rq.is_user() {
                 (STATUS_ACCESS_DENIED, 0)
             } else if length == SYSTEM_HYPERVISOR_INFORMATION_SIZE as u32 {
                 // No Hyper-V enlightenments active (`HvlQueryEnlightenmentInfo`).
@@ -519,7 +509,7 @@ pub fn query_system_information(
             }
         }
         SYSTEM_BOOT_GRAPHICS_INFORMATION_CLASS => {
-            if let Err(st) = require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, mode) {
+            if let Err(st) = require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, rq) {
                 (st, 0)
             } else {
                 let size = SYSTEM_BOOT_GRAPHICS_INFORMATION_SIZE as u32;
@@ -554,23 +544,19 @@ pub fn query_system_information(
             unsafe { buffer.write(1) };
         }),
         SYSTEM_FIRMWARE_TABLE_INFORMATION_CLASS => {
-            // SAFETY: `buffer` is staged kernel storage or a kernel caller buffer.
+            // SAFETY: `buffer` is staged kernel storage of `length` bytes.
             let (status, reported) = unsafe { super::firmware::query_table(buffer, length) };
-            if !staged.is_empty()
-                && let Err(err) = caller_buffer.copy_from_slice(&staged)
-            {
-                return err;
+            if !staged.is_empty() {
+                caller_out.copy_from_slice(&staged)?;
             }
-            if let Some(reported) = reported
-                && let Err(err) = return_length.write_opt(reported)
-            {
-                return err;
+            if let Some(reported) = reported {
+                return_length.write_opt(reported)?;
             }
-            return status;
+            return Ok(status);
         }
         SYSTEM_BOOT_ENTROPY_INFORMATION_CLASS => {
-            if crate::svc::capture::is_user(mode) {
-                return STATUS_ACCESS_DENIED;
+            if rq.is_user() {
+                return Err(STATUS_ACCESS_DENIED);
             }
             let size = SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE as u32;
             if length == size {
@@ -583,12 +569,12 @@ pub fn query_system_information(
         // SAFETY: per the contract.
         SYSTEM_MODULE_INFORMATION_CLASS => match unsafe { modules(buffer, length) } {
             Some(answer) => answer,
-            None => return STATUS_INSUFFICIENT_RESOURCES,
+            None => return Err(STATUS_INSUFFICIENT_RESOURCES),
         },
         // SAFETY: per the contract.
         SYSTEM_MODULE_INFORMATION_EX_CLASS => match unsafe { modules_ex(buffer, length) } {
             Some(answer) => answer,
-            None => return STATUS_INSUFFICIENT_RESOURCES,
+            None => return Err(STATUS_INSUFFICIENT_RESOURCES),
         },
         // `SystemProcessorInformation` (1) & `SystemEmulationProcessorInformation` (63): 12 bytes.
         1 | 63 => fixed(Fixed::Exactly(12), &|| {
@@ -696,8 +682,8 @@ pub fn query_system_information(
         }),
         // `SystemProcessInformation` (5): snapshot of all live processes and their threads.
         SYSTEM_PROCESS_INFORMATION_CLASS => {
-            // SAFETY: `buffer` is staged/probed for `length` bytes.
-            unsafe { process_list(buffer, buffer_orig, length) }
+            // SAFETY: `buffer` is staged kernel storage of `length` bytes.
+            unsafe { process_list(buffer, buffer_orig_addr, length) }
         }
         // `SystemFlagsInformation` (9): 4-byte `NtGlobalFlag` (0).
         9 => fixed(Fixed::Exactly(4), &|| {
@@ -718,7 +704,7 @@ pub fn query_system_information(
                     total_needed = total_needed.saturating_add(entry_size);
                 }
                 let Ok(needed_u32) = u32::try_from(total_needed) else {
-                    return STATUS_INSUFFICIENT_RESOURCES;
+                    return Err(STATUS_INSUFFICIENT_RESOURCES);
                 };
                 if length < needed_u32 {
                     (STATUS_INFO_LENGTH_MISMATCH, needed_u32)
@@ -748,8 +734,9 @@ pub fn query_system_information(
                                     .copy_from_nonoverlapping(pf.name.as_ptr(), pf.name.len());
                             }
                             dst_name_local.add(pf.name.len()).write_unaligned(0);
-                            let caller_name_ptr =
-                                buffer_orig.wrapping_add(offset + hdr_size).cast::<u16>();
+                            let caller_name_ptr = core::ptr::with_exposed_provenance_mut::<u16>(
+                                buffer_orig_addr.wrapping_add(offset + hdr_size),
+                            );
                             let _ = crate::svc::capture::write_unicode_string(
                                 &raw mut (*entry).PageFileName,
                                 UNICODE_STRING {
@@ -867,7 +854,11 @@ pub fn query_system_information(
                             };
                             // SAFETY: fault-protected copy to caller's `ImageName.Buffer`.
                             unsafe {
-                                crate::svc::capture::copy_to_caller(dst_buf.cast(), bytes, mode)
+                                crate::svc::capture::copy_to_caller(
+                                    dst_buf.cast(),
+                                    bytes,
+                                    rq.raw_mode(),
+                                )
                             }
                         } else {
                             Ok(())
@@ -952,8 +943,8 @@ pub fn query_system_information(
         // `SystemSecureBootPolicyInformation`, `SystemBootMetadataInformation`,
         // `SystemVmGenerationCountInformation`, `SystemWriteConstraintInformation`: not present on NK.
         66 | 67 | 95 | 133 | 138 | 143 | 150 | 161 | 195 => (STATUS_NOT_SUPPORTED, 0),
-        c if c >= MAX_SYSTEM_INFO_CLASS => return STATUS_INVALID_INFO_CLASS,
-        other if crate::svc::capture::is_user(mode) => {
+        c if c >= MAX_SYSTEM_INFO_CLASS => return Err(STATUS_INVALID_INFO_CLASS),
+        other if rq.is_user() => {
             if kd::trace_miss() {
                 let pid = crate::ps::process::PsGetCurrentProcessId().addr();
                 kd::print(format_args!(
@@ -966,15 +957,11 @@ pub fn query_system_information(
             "NtQuerySystemInformation: NK does not implement information class {other}"
         )),
     };
-    if !staged.is_empty()
-        && let Err(err) = caller_buffer.copy_from_slice(&staged)
-    {
-        return err;
+    if !staged.is_empty() {
+        caller_out.copy_from_slice(&staged)?;
     }
-    if let Err(err) = return_length.write_opt(reported) {
-        return err;
-    }
-    status
+    return_length.write_opt(reported)?;
+    Ok(status)
 }
 
 /// `RtlQueryModuleInformation`, which the WDK's auxiliary library
@@ -1206,8 +1193,8 @@ pub extern "C" fn ExIsProcessorFeaturePresent(feature: u32) -> u8 {
 }
 
 /// Require `privilege` when the caller is in `UserMode`.
-fn require_set_privilege(luid: u64, mode: i8) -> Result<(), NTSTATUS> {
-    if !crate::svc::capture::is_user(mode) {
+fn require_set_privilege(luid: u64, rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
+    if !rq.is_user() {
         return Ok(());
     }
     let ok = crate::se::access::SeSinglePrivilegeCheck(
@@ -1215,7 +1202,7 @@ fn require_set_privilege(luid: u64, mode: i8) -> Result<(), NTSTATUS> {
             LowPart: luid as u32,
             HighPart: (luid >> 32) as i32,
         },
-        mode,
+        rq.raw_mode(),
     );
     if ok == 0 {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
@@ -1230,77 +1217,70 @@ fn require_set_privilege(luid: u64, mode: i8) -> Result<(), NTSTATUS> {
 /// handler registration `0x4B`) are restricted to `KernelMode`. Privileged
 /// user-mode classes (`38`, `39`, `47`, `48`, `82`) check the corresponding
 /// Windows privilege and capture user buffers via `svc::capture`.
-pub fn set_system_information(class: u32, information: CallerInOutBuf, length: u32) -> NTSTATUS {
+pub(crate) fn set_system_information(
+    rq: &Requestor<'_>,
+    class: u32,
+    information: UserInOutBuf<'_>,
+    length: u32,
+) -> Result<NTSTATUS, NTSTATUS> {
     use nk_ntabi::sysinfo::{
         SYSTEM_ENTROPY_INTERRUPT_TIMING_INFORMATION_CLASS, SYSTEM_ENTROPY_TIMING_INFORMATION,
         SYSTEM_GDI_DRIVER_INFORMATION, SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS,
         SYSTEM_THREAD_CID_PRIORITY_INFORMATION,
     };
 
-    let mode = information.mode();
-    let is_user = capture::is_user(mode);
-
     if class == SYSTEM_ENTROPY_INTERRUPT_TIMING_INFORMATION_CLASS {
-        if is_user {
-            return STATUS_ACCESS_DENIED;
+        let Some(ptr) = information.as_kernel_raw_mut() else {
+            return Err(STATUS_ACCESS_DENIED);
+        };
+        if ptr.is_null() || length as usize != size_of::<SYSTEM_ENTROPY_TIMING_INFORMATION>() {
+            return Err(STATUS_INFO_LENGTH_MISMATCH);
         }
-        if information.is_null()
-            || length as usize != size_of::<SYSTEM_ENTROPY_TIMING_INFORMATION>()
-        {
-            return STATUS_INFO_LENGTH_MISMATCH;
-        }
-        // SAFETY: kernel-mode buffer of the exact structure length.
+        // SAFETY: `as_kernel_raw_mut` guarantees `KernelMode`; exact structure length checked.
         let request = unsafe {
-            information
-                .as_raw_mut()
-                .cast::<SYSTEM_ENTROPY_TIMING_INFORMATION>()
+            ptr.cast::<SYSTEM_ENTROPY_TIMING_INFORMATION>()
                 .read_unaligned()
         };
         // SAFETY: kernel-mode caller contract, the driver's routines.
-        return unsafe {
+        return Ok(unsafe {
             crate::ke::entropy::register(
                 request.EntropyRoutine.addr(),
                 request.InitializationRoutine.addr(),
                 request.InitializationContext.addr(),
             )
-        };
+        });
     }
     // `SystemExtendServiceTableInformation` (38 / `0x26`): `smss.exe` loads
     // `\SystemRoot\System32\win32k.sys` (and initializes it per session).
     if class == 38 {
-        if let Err(st) = require_set_privilege(nk_se::token::SE_LOAD_DRIVER_PRIVILEGE, mode) {
-            return st;
-        }
+        require_set_privilege(nk_se::token::SE_LOAD_DRIVER_PRIVILEGE, rq)?;
         if information.is_null() || length as usize != size_of::<nk_ntabi::io::UNICODE_STRING>() {
-            return STATUS_INFO_LENGTH_MISMATCH;
+            return Err(STATUS_INFO_LENGTH_MISMATCH);
         }
-        let wide = match information.capture_unicode_string() {
-            Ok(v) if !v.is_empty() => v,
-            Ok(_) => return STATUS_INVALID_PARAMETER,
-            Err(st) => return st,
-        };
+        let wide = information.capture_unicode_string()?;
+        if wide.is_empty() {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
         let path = alloc::string::String::from_utf16_lossy(&wide);
-        return crate::io::driver::load_or_reinit_extended_service(&path);
+        return Ok(crate::io::driver::load_or_reinit_extended_service(&path));
     }
     // `SystemCrashDumpStateInformation` (34): `smss.exe` reports paging-file
     // crash-dump readiness; NK does not write crash dumps.
     if class == 34 {
-        return STATUS_NOT_SUPPORTED;
+        return Err(STATUS_NOT_SUPPORTED);
     }
     // `SystemLoadGdiDriverInformation` (26 / `0x1A`) and
     // `SystemLoadGdiDriverInSystemSpace` (54 / `0x36`): kernel-only GDI / Win32k
     // helper image loader (`hidparse.sys`, `cdd.dll`, etc.); writes raw kernel
     // image pointers back into `SYSTEM_GDI_DRIVER_INFORMATION`.
     if class == 26 || class == 54 {
-        if is_user {
-            return STATUS_ACCESS_DENIED;
+        let Some(ptr) = information.as_kernel_raw_mut() else {
+            return Err(STATUS_ACCESS_DENIED);
+        };
+        if ptr.is_null() || length as usize != size_of::<SYSTEM_GDI_DRIVER_INFORMATION>() {
+            return Err(STATUS_INFO_LENGTH_MISMATCH);
         }
-        if information.is_null() || length as usize != size_of::<SYSTEM_GDI_DRIVER_INFORMATION>() {
-            return STATUS_INFO_LENGTH_MISMATCH;
-        }
-        let info_ptr = information
-            .as_raw_mut()
-            .cast::<SYSTEM_GDI_DRIVER_INFORMATION>();
+        let info_ptr = ptr.cast::<SYSTEM_GDI_DRIVER_INFORMATION>();
         let mut section: *mut c_void = core::ptr::null_mut();
         let mut base: *mut c_void = core::ptr::null_mut();
         // Class 26 (`SystemLoadGdiDriverInformation`) loads into session space;
@@ -1362,43 +1342,32 @@ pub fn set_system_information(class: u32, information: CallerInOutBuf, length: u
                 "gdi-load: class={class} {name} -> {st:#x} base={img_addr:p}\n",
             ));
         }
-        return st;
+        return Ok(st);
     }
     // `SystemUnloadGdiDriverInformation` (27 / `0x1B`): kernel-only unload of
     // an image loaded via class 26 / 54.
     if class == 27 {
-        if is_user {
-            return STATUS_ACCESS_DENIED;
+        if rq.is_user() {
+            return Err(STATUS_ACCESS_DENIED);
         }
         if information.is_null() || length as usize != size_of::<*mut c_void>() {
-            return STATUS_INFO_LENGTH_MISMATCH;
+            return Err(STATUS_INFO_LENGTH_MISMATCH);
         }
-        // SAFETY: kernel-mode buffer holds a `SectionPointer`.
-        let section = unsafe {
-            information
-                .as_raw_mut()
-                .cast::<*mut c_void>()
-                .read_unaligned()
-        };
+        let section = information.read::<*mut c_void>()?;
         // SAFETY: `section` came from class 26 / 54 (or is null).
-        return unsafe { crate::mm::MmUnloadSystemImage(section) };
+        return Ok(unsafe { crate::mm::MmUnloadSystemImage(section) });
     }
     // `SystemThreadPriorityClientIdInformation` (82 / `0x52`): set a thread's
     // base priority by `CLIENT_ID` (used by `win32kbase`/`win32kfull` and
     // privileged services).
     if class == 82 {
-        if let Err(st) = require_set_privilege(nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE, mode) {
-            return st;
-        }
+        require_set_privilege(nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE, rq)?;
         if information.is_null()
             || length as usize != size_of::<SYSTEM_THREAD_CID_PRIORITY_INFORMATION>()
         {
-            return STATUS_INFO_LENGTH_MISMATCH;
+            return Err(STATUS_INFO_LENGTH_MISMATCH);
         }
-        let req = match information.read::<SYSTEM_THREAD_CID_PRIORITY_INFORMATION>() {
-            Ok(r) => r,
-            Err(st) => return st,
-        };
+        let req = information.read::<SYSTEM_THREAD_CID_PRIORITY_INFORMATION>()?;
         let mut thread_ptr: *mut crate::ke::thread::Thread = core::ptr::null_mut();
         // SAFETY: local output pointer.
         let st = unsafe {
@@ -1411,7 +1380,7 @@ pub fn set_system_information(class: u32, information: CallerInOutBuf, length: u
                 crate::ob::object::dereference(thread_ptr.cast());
             }
         }
-        return st;
+        return Ok(st);
     }
     // `SystemConsoleInformation` (132 / `0x84`): `kernelbase!ConsoleAllocate`
     // requests that `ConDrv` be demand-started via SCM (`io::service::start`),
@@ -1419,90 +1388,78 @@ pub fn set_system_information(class: u32, information: CallerInOutBuf, length: u
     // omits a `Services\ConDrv` key. Require `SeTcbPrivilege` or
     // `SeLoadDriverPrivilege` in `UserMode` (`SEC-10`).
     if class == 132 {
-        if is_user
-            && require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, mode).is_err()
-            && require_set_privilege(nk_se::token::SE_LOAD_DRIVER_PRIVILEGE, mode).is_err()
+        if rq.is_user()
+            && require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, rq).is_err()
+            && require_set_privilege(nk_se::token::SE_LOAD_DRIVER_PRIVILEGE, rq).is_err()
         {
-            return STATUS_PRIVILEGE_NOT_HELD;
+            return Err(STATUS_PRIVILEGE_NOT_HELD);
         }
-        return match crate::io::service::start("ConDrv") {
+        return Ok(match crate::io::service::start("ConDrv") {
             Ok(_) | Err(crate::io::service::ServiceError::Running) => STATUS_SUCCESS,
             Err(crate::io::service::ServiceError::NoKey) => crate::io::driver::load_demand_service(
                 "ConDrv",
                 "\\SystemRoot\\System32\\drivers\\condrv.sys",
             ),
             Err(e) => e.status(),
-        };
+        });
     }
     // `SystemPrioritySeperation` (39 / `0x27`): `winsrvext.dll` sets the
     // foreground quantum boost separation.
     if class == 39 {
-        if let Err(st) = require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, mode) {
-            return st;
-        }
+        require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, rq)?;
         if information.is_null() || length != 4 {
-            return STATUS_INFO_LENGTH_MISMATCH;
+            return Err(STATUS_INFO_LENGTH_MISMATCH);
         }
-        if let Err(st) = information.read::<u32>() {
-            return st;
-        }
-        return STATUS_SUCCESS;
+        let _ = information.read::<u32>()?;
+        return Ok(STATUS_SUCCESS);
     }
     // `SystemSessionCreate` (47 / `0x2F`): `smss.exe` creates a new session,
     // attaches itself to it, and receives the assigned `SessionId`.
     if class == 47 {
-        if let Err(st) = require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, mode) {
-            return st;
-        }
+        require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, rq)?;
         if information.is_null() || length != 4 {
-            return STATUS_INFO_LENGTH_MISMATCH;
+            return Err(STATUS_INFO_LENGTH_MISMATCH);
         }
         let sid = crate::ps::session::alloc_session_id();
         let proc_body = crate::ps::process::PsGetCurrentProcess();
         // SAFETY: `proc_body` is live.
         let assign_st = unsafe { crate::ps::session::set_process_session(proc_body.cast(), sid) };
         if !nk_ntabi::status::nt_success(assign_st) {
-            return assign_st;
+            return Err(assign_st);
         }
-        if let Err(st) = information.write::<u32>(sid) {
-            return st;
-        }
-        return STATUS_SUCCESS;
+        information.into_out().write::<u32>(sid)?;
+        return Ok(STATUS_SUCCESS);
     }
     // `SystemSessionDetach` (48 / `0x30`): `smss.exe` detaches from a session
     // after starting its initial processes, releasing its `process_refs` pin.
     if class == 48 {
-        if let Err(st) = require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, mode) {
-            return st;
-        }
+        require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, rq)?;
         let proc_body = crate::ps::process::PsGetCurrentProcess();
         if !proc_body.is_null() {
             // SAFETY: `proc_body` is live.
             unsafe { crate::ps::session::detach_process_session(proc_body.cast()) };
         }
-        return STATUS_SUCCESS;
+        return Ok(STATUS_SUCCESS);
     }
     // `SystemSuperfetchInformation` (79 / `0x4F`): Superfetch/ReadyBoost is
     // not active on NK.
     if class == 79 {
-        return STATUS_NOT_SUPPORTED;
+        return Err(STATUS_NOT_SUPPORTED);
     }
     if class == SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS {
-        if is_user {
-            return STATUS_ACCESS_DENIED;
-        }
-        // SAFETY: kernel-mode caller per check above.
-        return unsafe {
-            super::firmware::register_provider(information.as_raw_mut().cast(), length)
+        let Some(ptr) = information.as_kernel_raw_mut() else {
+            return Err(STATUS_ACCESS_DENIED);
         };
+        // SAFETY: `as_kernel_raw_mut` guarantees `KernelMode`.
+        return Ok(unsafe { super::firmware::register_provider(ptr.cast(), length) });
     }
-    if is_user {
+    if rq.is_user() {
         if crate::kd::trace_miss() {
             crate::kd::print(format_args!(
                 "ex: NtSetSystemInformation(class={class}) unimplemented for user\n"
             ));
         }
-        return STATUS_INVALID_INFO_CLASS;
+        return Err(STATUS_INVALID_INFO_CLASS);
     }
     crate::kd::bugcheck(format_args!(
         "ZwSetSystemInformation: NK does not implement information class {class}"

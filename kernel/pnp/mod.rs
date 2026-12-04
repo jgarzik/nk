@@ -45,31 +45,26 @@ pub fn init() -> Result<(), &'static str> {
 /// range (`0..=0x1C`), probes user-mode in/out buffers, and returns
 /// `STATUS_NOT_IMPLEMENTED` because PnP control classes are not yet implemented
 /// (never faking `STATUS_SUCCESS`).
-pub fn plug_play_control(
+pub(crate) fn plug_play_control(
+    rq: &crate::svc::capture::Requestor<'_>,
     pnp_control_class: u32,
-    pnp_control_data: crate::svc::capture::CallerInOutBuf,
+    pnp_control_data: crate::svc::capture::UserInOutBuf<'_>,
     pnp_control_data_length: u32,
-) -> nk_ntabi::status::NTSTATUS {
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
     const MAX_PLUGPLAY_CONTROL_CLASS: u32 = 0x1C;
     if pnp_control_class > MAX_PLUGPLAY_CONTROL_CLASS {
-        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+        return Err(nk_ntabi::status::STATUS_INVALID_PARAMETER);
     }
     if pnp_control_data_length > 0 && pnp_control_data.is_null() {
-        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+        return Err(nk_ntabi::status::STATUS_INVALID_PARAMETER);
     }
-    let mode = pnp_control_data.mode();
-    if !pnp_control_data.is_null()
-        && pnp_control_data_length > 0
-        && crate::svc::capture::is_user(mode)
-    {
+    if !pnp_control_data.is_null() && pnp_control_data_length > 0 && rq.is_user() {
         if !crate::mm::user::in_range(pnp_control_data.addr(), pnp_control_data_length as usize) {
-            return nk_ntabi::status::STATUS_ACCESS_VIOLATION;
+            return Err(nk_ntabi::status::STATUS_ACCESS_VIOLATION);
         }
         // Fault-probe first byte so unmapped user pointers fail cleanly.
         let mut probe = [0u8; 1];
-        if let Err(st) = pnp_control_data.copy_to_slice(&mut probe) {
-            return st;
-        }
+        let _ = pnp_control_data.copy_to_slice_for_write(&mut probe)?;
     }
-    nk_ntabi::status::STATUS_NOT_IMPLEMENTED
+    Err(nk_ntabi::status::STATUS_NOT_IMPLEMENTED)
 }

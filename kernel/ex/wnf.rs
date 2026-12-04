@@ -15,7 +15,9 @@ use crate::ex::pushlock::PushLock;
 use crate::ke::wait;
 use crate::mm::pool;
 use crate::ob::object::ObRef;
-use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerInOut, CallerOut, CallerOutBuf};
+use crate::svc::capture::{
+    Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserSelfDelimited, UserVa,
+};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -375,50 +377,33 @@ fn is_listed(state_name: u64) -> bool {
 /// the data and change stamp of a state. Listed well-known/permanent states
 /// answer with change stamp 0 and 0 bytes until updated; unlisted states answer
 /// `STATUS_OBJECT_NAME_NOT_FOUND` without touching output buffers.
-pub fn query_wnf_state_data(
-    state_name: CallerIn<u64>,
-    _type_id: CallerInBuf,
-    _explicit_scope: capture::UserVa,
-    change_stamp: CallerOut<u32>,
-    buffer: CallerOutBuf,
-    buffer_size: CallerInOut<u32>,
-) -> NTSTATUS {
+pub(crate) fn query_wnf_state_data(
+    rq: &Requestor<'_>,
+    state_name: UserIn<'_, u64>,
+    _type_id: UserInBuf<'_>,
+    _explicit_scope: UserVa,
+    change_stamp: UserOut<'_, u32>,
+    mut buffer: UserOutBuf<'_>,
+    buffer_size: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if state_name.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let mode = state_name.mode();
-    let name = match state_name.read() {
-        Ok(v) => v,
-        Err(status) => return status,
-    };
-    let is_kernel = !capture::is_user(mode);
-    match find_dyn(name, caller_pid(), is_kernel) {
-        Err(st) => return st,
-        Ok(Some((stamp, data))) => {
-            if let Err(status) = change_stamp.write_opt(stamp) {
-                return status;
+    let name = state_name.read()?;
+    let is_kernel = rq.is_kernel();
+    if let Some((stamp, data)) = find_dyn(name, caller_pid(), is_kernel)? {
+        change_stamp.write_opt(stamp)?;
+        if !buffer_size.is_null() {
+            let cap = buffer.len_checked()?;
+            buffer_size.write(data.len() as u32)?;
+            if cap < data.len() {
+                return Err(STATUS_BUFFER_TOO_SMALL);
             }
-            if !buffer_size.is_null() {
-                let cap = match buffer_size.read() {
-                    Ok(v) => v as usize,
-                    Err(status) => return status,
-                };
-                if let Err(status) = buffer_size.write(data.len() as u32) {
-                    return status;
-                }
-                if cap < data.len() {
-                    return STATUS_BUFFER_TOO_SMALL;
-                }
-                if !data.is_empty()
-                    && !buffer.is_null()
-                    && let Err(status) = buffer.copy_from_slice(&data)
-                {
-                    return status;
-                }
+            if !data.is_empty() && !buffer.is_null() {
+                buffer.copy_from_slice(&data)?;
             }
-            return STATUS_SUCCESS;
         }
-        Ok(None) => {}
+        return Ok(STATUS_SUCCESS);
     }
     if !is_listed(name) {
         if crate::kd::trace_miss() {
@@ -426,17 +411,13 @@ pub fn query_wnf_state_data(
             let digits = core::str::from_utf8(&digits).unwrap_or("?");
             kprintln!("wnf: state {digits} asked for by ZwQueryWnfStateData: NK has no such state");
         }
-        return STATUS_OBJECT_NAME_NOT_FOUND;
+        return Err(STATUS_OBJECT_NAME_NOT_FOUND);
     }
-    if let Err(status) = change_stamp.write_opt(0) {
-        return status;
+    change_stamp.write_opt(0)?;
+    if !buffer_size.is_null() {
+        buffer_size.write(0)?;
     }
-    if !buffer_size.is_null()
-        && let Err(status) = buffer_size.write(0)
-    {
-        return status;
-    }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `ExSubscribeWnfStateChange` (undocumented): subscribe to notifications for
@@ -540,70 +521,62 @@ pub unsafe extern "C" fn ExQueryWnfStateData(
 
 /// `ZwQueryWnfStateNameInformation` (undocumented): query metadata about a
 /// WNF state name (existence, subscribers present, quiescence).
-pub fn query_wnf_state_name_information(
-    state_name: CallerIn<u64>,
+pub(crate) fn query_wnf_state_name_information(
+    rq: &Requestor<'_>,
+    state_name: UserIn<'_, u64>,
     name_info_class: u32,
-    _explicit_scope: capture::UserVa,
-    info_buffer: CallerOutBuf,
+    _explicit_scope: UserVa,
+    mut info_buffer: UserOutBuf<'_>,
     info_buffer_size: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     if state_name.is_null() || info_buffer.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     if info_buffer_size < 4 {
-        return STATUS_BUFFER_TOO_SMALL;
+        return Err(STATUS_BUFFER_TOO_SMALL);
     }
-    let mode = state_name.mode();
-    let name = match state_name.read() {
-        Ok(v) => v,
-        Err(status) => return status,
-    };
-    let is_kernel = !capture::is_user(mode);
-    let dyn_exists = matches!(find_dyn(name, caller_pid(), is_kernel), Ok(Some(_)));
+    let name = state_name.read()?;
+    let dyn_exists = matches!(find_dyn(name, caller_pid(), rq.is_kernel()), Ok(Some(_)));
     let exists = is_listed(name) || dyn_exists;
     let has_subs = WNF_TABLE.read().subs.iter().any(|s| s.state_name == name);
     let answer = match name_info_class {
         0 => u32::from(exists),   // WnfInfoStateNameExist
         1 => u32::from(has_subs), // WnfInfoSubscribersPresent
         2 => 1u32,                // WnfInfoIsQuiescent
-        _ => return STATUS_INVALID_PARAMETER,
+        _ => return Err(STATUS_INVALID_PARAMETER),
     };
-    match info_buffer.write::<u32>(answer) {
-        Ok(()) => STATUS_SUCCESS,
-        Err(status) => status,
-    }
+    info_buffer.write::<u32>(answer)?;
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtCreateWnfStateName` (7 args / 3 stack): allocate a temporary/volatile
 /// WNF state name in NK's in-memory WNF table, bounded by creator scope,
 /// maximum payload size, and aggregate state quota.
 #[allow(clippy::too_many_arguments)]
-pub fn create_wnf_state_name(
-    state_name: CallerOut<u64>,
+pub(crate) fn create_wnf_state_name(
+    _rq: &Requestor<'_>,
+    state_name: UserOut<'_, u64>,
     name_lifetime: u32,
     data_scope: u32,
     _persist_data: u8,
-    type_id: CallerInBuf,
+    type_id: UserInBuf<'_>,
     maximum_state_size: u32,
-    _security_descriptor: crate::svc::capture::CallerSelfDelimited,
-) -> NTSTATUS {
+    _security_descriptor: UserSelfDelimited<'_>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if state_name.is_null() || name_lifetime > WNF_LIFETIME_TEMPORARY || data_scope > 6 {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let max_size = if maximum_state_size == 0 {
         MAX_WNF_DATA_SIZE
     } else if (maximum_state_size as usize) > MAX_WNF_DATA_SIZE {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     } else {
         maximum_state_size as usize
     };
     let tid = if type_id.is_null() {
         [0u8; 16]
     } else {
-        match type_id.read::<[u8; 16]>() {
-            Ok(v) => v,
-            Err(st) => return st,
-        }
+        type_id.read::<[u8; 16]>()?
     };
     let seq = NEXT_WNF_SEQ.fetch_add(1, Ordering::Relaxed);
     // Encode version=1 (bits 0..4), lifetime (bits 4..6), scope (bits 6..10),
@@ -615,7 +588,7 @@ pub fn create_wnf_state_name(
     {
         let mut g = WNF_TABLE.lock();
         if g.states.len() >= MAX_DYN_WNF_STATES {
-            return STATUS_INSUFFICIENT_RESOURCES;
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         g.states.push(DynWnfState {
             name: encoded,
@@ -629,37 +602,34 @@ pub fn create_wnf_state_name(
             key: None,
         });
     }
-    match state_name.write(encoded) {
-        Ok(()) => STATUS_SUCCESS,
-        Err(st) => {
-            let mut g = WNF_TABLE.lock();
-            g.states.retain(|s| s.name != encoded);
-            g.shrink_if_empty();
-            st
-        }
+    if let Err(st) = state_name.write(encoded) {
+        let mut g = WNF_TABLE.lock();
+        g.states.retain(|s| s.name != encoded);
+        g.shrink_if_empty();
+        return Err(st);
     }
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtDeleteWnfStateName`: remove a dynamically created WNF state name owned by
 /// the calling process (or kernel mode) and notify subscribers of destruction.
-pub fn delete_wnf_state_name(state_name: CallerIn<u64>) -> NTSTATUS {
-    let mode = state_name.mode();
+pub(crate) fn delete_wnf_state_name(
+    rq: &Requestor<'_>,
+    state_name: UserIn<'_, u64>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if state_name.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let name = match state_name.read() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+    let name = state_name.read()?;
     let pid = caller_pid();
-    let privileged = caller_is_privileged(!capture::is_user(mode));
+    let privileged = caller_is_privileged(rq.is_kernel());
     let wakes = {
         let mut g = WNF_TABLE.lock();
         let Some(pos) = g.states.iter().position(|s| s.name == name) else {
-            return STATUS_OBJECT_NAME_NOT_FOUND;
+            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
         };
         if !can_modify_state(&g.states[pos], pid, privileged, false) {
-            return STATUS_ACCESS_DENIED;
+            return Err(STATUS_ACCESS_DENIED);
         }
         g.states.swap_remove(pos);
         let mut notify_pids = Vec::new();
@@ -681,66 +651,57 @@ pub fn delete_wnf_state_name(state_name: CallerIn<u64>) -> NTSTATUS {
         wakes
     };
     signal_events(wakes);
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtUpdateWnfStateData`: update an existing dynamically created WNF state
 /// (or materialize a registry-listed state), and wake any subscribed user-mode
 /// processes via their WNF notification events.
 #[allow(clippy::too_many_arguments)]
-pub fn update_wnf_state_data(
-    state_name: CallerIn<u64>,
-    buffer: CallerInBuf,
+pub(crate) fn update_wnf_state_data(
+    rq: &Requestor<'_>,
+    state_name: UserIn<'_, u64>,
+    buffer: UserInBuf<'_>,
     length: u32,
-    type_id: CallerInBuf,
-    _explicit_scope: capture::UserVa,
+    type_id: UserInBuf<'_>,
+    _explicit_scope: UserVa,
     matching_change_stamp: u32,
     check_stamp: u32,
-) -> NTSTATUS {
-    let mode = state_name.mode();
+) -> Result<NTSTATUS, NTSTATUS> {
     if state_name.is_null()
         || (length as usize) > MAX_WNF_DATA_SIZE
         || (length > 0 && buffer.is_null())
     {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let name = match state_name.read() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+    let name = state_name.read()?;
     let payload = if length == 0 {
         Vec::new()
     } else {
-        match buffer.capture_bytes(length as usize) {
-            Ok(b) => b,
-            Err(st) => return st,
-        }
+        buffer.capture_bytes(length as usize)?
     };
     let tid = if type_id.is_null() {
         None
     } else {
-        match type_id.read::<[u8; 16]>() {
-            Ok(v) => Some(v),
-            Err(st) => return st,
-        }
+        Some(type_id.read::<[u8; 16]>()?)
     };
     let pid = caller_pid();
-    let privileged = caller_is_privileged(!crate::svc::capture::is_user(mode));
+    let privileged = caller_is_privileged(rq.is_kernel());
     let listed_sd = read_listed_sd(name);
     let listed_write_ok = can_modify_listed(listed_sd.as_deref(), privileged);
     let wakes = {
         let mut g = WNF_TABLE.lock();
         let entry_idx = if let Some(idx) = g.states.iter().position(|s| s.name == name) {
             if !can_modify_state(&g.states[idx], pid, privileged, listed_write_ok) {
-                return STATUS_ACCESS_DENIED;
+                return Err(STATUS_ACCESS_DENIED);
             }
             Some(idx)
         } else if listed_sd.is_some() {
             if !listed_write_ok {
-                return STATUS_ACCESS_DENIED;
+                return Err(STATUS_ACCESS_DENIED);
             }
             if g.states.len() >= MAX_DYN_WNF_STATES {
-                return STATUS_INSUFFICIENT_RESOURCES;
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
             g.states.push(DynWnfState {
                 name,
@@ -758,14 +719,14 @@ pub fn update_wnf_state_data(
             None
         };
         let Some(idx) = entry_idx else {
-            return STATUS_OBJECT_NAME_NOT_FOUND;
+            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
         };
         let entry = &mut g.states[idx];
         if check_stamp != 0 && entry.change_stamp != matching_change_stamp {
-            return nk_ntabi::status::STATUS_UNSUCCESSFUL;
+            return Err(nk_ntabi::status::STATUS_UNSUCCESSFUL);
         }
         if payload.len() > entry.max_size {
-            return STATUS_BUFFER_OVERFLOW;
+            return Err(STATUS_BUFFER_OVERFLOW);
         }
         entry.change_stamp = entry.change_stamp.wrapping_add(1);
         if let Some(t) = tid {
@@ -790,26 +751,23 @@ pub fn update_wnf_state_data(
         wakes
     };
     signal_events(wakes);
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtDeleteWnfStateData`: clear the data stored for a dynamic WNF state (or
 /// succeed quietly for a registry-listed quiescent state). Uncreated names
 /// return `STATUS_OBJECT_NAME_NOT_FOUND`.
-pub fn delete_wnf_state_data(
-    state_name: CallerIn<u64>,
-    _explicit_scope: capture::UserVa,
-) -> NTSTATUS {
-    let mode = state_name.mode();
+pub(crate) fn delete_wnf_state_data(
+    rq: &Requestor<'_>,
+    state_name: UserIn<'_, u64>,
+    _explicit_scope: UserVa,
+) -> Result<NTSTATUS, NTSTATUS> {
     if state_name.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let name = match state_name.read() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+    let name = state_name.read()?;
     let pid = caller_pid();
-    let privileged = caller_is_privileged(!capture::is_user(mode));
+    let privileged = caller_is_privileged(rq.is_kernel());
     // Probe the registry outside `WNF_TABLE` so `HIVE` is never acquired while
     // holding `WNF_TABLE`.
     let listed_sd = read_listed_sd(name);
@@ -818,7 +776,7 @@ pub fn delete_wnf_state_data(
         let mut g = WNF_TABLE.lock();
         if let Some(entry) = g.states.iter_mut().find(|s| s.name == name) {
             if !can_modify_state(entry, pid, privileged, listed_write_ok) {
-                return STATUS_ACCESS_DENIED;
+                return Err(STATUS_ACCESS_DENIED);
             }
             entry.change_stamp = entry.change_stamp.wrapping_add(1);
             entry.data.clear();
@@ -840,43 +798,40 @@ pub fn delete_wnf_state_data(
             wakes
         } else if listed_sd.is_some() {
             if !listed_write_ok {
-                return STATUS_ACCESS_DENIED;
+                return Err(STATUS_ACCESS_DENIED);
             }
-            return STATUS_SUCCESS;
+            return Ok(STATUS_SUCCESS);
         } else {
-            return STATUS_OBJECT_NAME_NOT_FOUND;
+            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
         }
     };
     signal_events(wakes);
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtSubscribeWnfStateChange`: subscribe the calling process to a WNF state
 /// name. If the state already has a newer change stamp than `change_stamp`,
 /// immediately queues a delivery and signals the process's WNF notification
 /// event.
-pub fn subscribe_wnf_state_change(
-    state_name: CallerIn<u64>,
+pub(crate) fn subscribe_wnf_state_change(
+    rq: &Requestor<'_>,
+    state_name: UserIn<'_, u64>,
     change_stamp: u32,
     event_mask: u32,
-    subscription_id: CallerOut<u64>,
-) -> NTSTATUS {
-    let mode = state_name.mode();
+    subscription_id: UserOut<'_, u64>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if state_name.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let name = match state_name.read() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+    let name = state_name.read()?;
     let pid = caller_pid();
-    let is_kernel = !capture::is_user(mode);
+    let is_kernel = rq.is_kernel();
     let sub_id = NEXT_WNF_SEQ.fetch_add(1, Ordering::Relaxed);
     let wake = {
         let mut g = WNF_TABLE.lock();
         let current_stamp = if let Some(s) = g.states.iter().find(|s| s.name == name) {
             if !can_read_state(s, pid, is_kernel) {
-                return STATUS_ACCESS_DENIED;
+                return Err(STATUS_ACCESS_DENIED);
             }
             Some(s.change_stamp)
         } else {
@@ -908,16 +863,14 @@ pub fn subscribe_wnf_state_change(
                 None
             };
             drop(g);
-            if let Err(st) = subscription_id.write_opt(existing_id) {
-                return st;
-            }
+            subscription_id.write_opt(existing_id)?;
             if let Some(ev) = wake {
                 signal_events(alloc::vec![ev]);
             }
-            return STATUS_SUCCESS;
+            return Ok(STATUS_SUCCESS);
         }
         if g.subs.len() >= MAX_USER_WNF_SUBS {
-            return STATUS_INSUFFICIENT_RESOURCES;
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         g.subs.push(UserWnfSub {
             pid,
@@ -938,48 +891,49 @@ pub fn subscribe_wnf_state_change(
         g.subs
             .retain(|s| !(s.pid == pid && s.subscription_id == sub_id));
         g.shrink_if_empty();
-        return st;
+        return Err(st);
     }
     if let Some(ev) = wake {
         signal_events(alloc::vec![ev]);
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtUnsubscribeWnfStateChange`: cancel a user-mode WNF subscription for the
 /// calling process.
-pub fn unsubscribe_wnf_state_change(state_name: CallerIn<u64>) -> NTSTATUS {
+pub(crate) fn unsubscribe_wnf_state_change(
+    _rq: &Requestor<'_>,
+    state_name: UserIn<'_, u64>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if state_name.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let name = match state_name.read() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+    let name = state_name.read()?;
     let pid = caller_pid();
     let mut g = WNF_TABLE.lock();
     g.subs.retain(|s| !(s.pid == pid && s.state_name == name));
     g.shrink_if_empty();
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtGetCompleteWnfStateSubscription`: acknowledge a prior delivery (if any)
 /// and dequeue the next pending user-mode WNF notification into
 /// `new_delivery_descriptor`.
 #[allow(clippy::too_many_arguments)]
-pub fn get_complete_wnf_state_subscription(
-    _old_descriptor_state_name: CallerIn<u64>,
-    _old_subscription_id: CallerIn<u64>,
+pub(crate) fn get_complete_wnf_state_subscription(
+    _rq: &Requestor<'_>,
+    _old_descriptor_state_name: UserIn<'_, u64>,
+    _old_subscription_id: UserIn<'_, u64>,
     _old_descriptor_event_mask: u32,
     _old_descriptor_status: u32,
-    new_delivery_descriptor: CallerOutBuf,
+    mut new_delivery_descriptor: UserOutBuf<'_>,
     descriptor_size: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     if new_delivery_descriptor.is_null() {
-        return STATUS_NO_MORE_ENTRIES;
+        return Err(STATUS_NO_MORE_ENTRIES);
     }
     if (descriptor_size as usize) < size_of::<WnfDeliveryDescriptor>() {
-        return STATUS_BUFFER_TOO_SMALL;
+        return Err(STATUS_BUFFER_TOO_SMALL);
     }
     let pid = caller_pid();
     let delivery = {
@@ -989,7 +943,7 @@ pub fn get_complete_wnf_state_subscription(
             .iter()
             .position(|s| s.pid == pid && s.pending_mask != 0)
         else {
-            return STATUS_NO_MORE_ENTRIES;
+            return Err(STATUS_NO_MORE_ENTRIES);
         };
         let sub_id = g.subs[sub_idx].subscription_id;
         let state_name = g.subs[sub_idx].state_name;
@@ -1047,26 +1001,28 @@ pub fn get_complete_wnf_state_subscription(
     };
     if let Err(st) = new_delivery_descriptor.write(desc) {
         restore_pending();
-        return st;
+        return Err(st);
     }
     if !fits {
-        return STATUS_BUFFER_TOO_SMALL;
+        return Err(STATUS_BUFFER_TOO_SMALL);
     }
     if !data.is_empty()
-        && let Err(st) = new_delivery_descriptor
-            .offset(size_of::<WnfDeliveryDescriptor>())
-            .and_then(|dst| dst.copy_from_slice(&data))
+        && let Err(st) =
+            new_delivery_descriptor.write_slice_at(size_of::<WnfDeliveryDescriptor>(), &data)
     {
         restore_pending();
-        return st;
+        return Err(st);
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtSetWnfProcessNotificationEvent`: bind (or clear) the calling process's
 /// WNF notification `KEVENT` handle.
-pub extern "C" fn NtSetWnfProcessNotificationEvent(notification_event: Handle) -> NTSTATUS {
-    let hmode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
+pub(crate) fn set_wnf_process_notification_event(
+    rq: &Requestor<'_>,
+    notification_event: Handle,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let hmode = rq.handle_mode();
     let pid = caller_pid();
     if notification_event.is_null() {
         let old = {
@@ -1077,16 +1033,10 @@ pub extern "C" fn NtSetWnfProcessNotificationEvent(notification_event: Handle) -
             removed
         };
         drop(old);
-        return STATUS_SUCCESS;
+        return Ok(STATUS_SUCCESS);
     }
-    let ev_ref = match crate::ob::handle::reference_typed::<nk_ntabi::ke::KEVENT>(
-        notification_event,
-        0x2,
-        hmode,
-    ) {
-        Ok((obj, _)) => obj,
-        Err(st) => return st,
-    };
+    let (ev_ref, _) =
+        crate::ob::handle::reference_typed::<nk_ntabi::ke::KEVENT>(notification_event, 0x2, hmode)?;
     let (old, wake) = {
         let mut g = WNF_TABLE.lock();
         let has_pending = g.subs.iter().any(|s| s.pid == pid && s.pending_mask != 0);
@@ -1103,7 +1053,7 @@ pub extern "C" fn NtSetWnfProcessNotificationEvent(notification_event: Handle) -
     if let Some(ev) = wake {
         signal_events(alloc::vec![ev]);
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 pub use crate::svc::zw::{ZwQueryWnfStateData, ZwQueryWnfStateNameInformation};

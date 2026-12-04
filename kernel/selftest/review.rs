@@ -2046,10 +2046,8 @@ unsafe extern "C" fn test_atom_callout(
 /// (`CALLOUT_GLOBAL_ATOM_TABLE`) when registered, isolating atoms from the
 /// fallback global table.
 fn rtl_atom_win32_callout() -> Result<(), &'static str> {
-    use crate::rtl::atom::{
-        NtDeleteAtom, RtlCreateAtomTable, RtlDestroyAtomTable, RtlLookupAtomInAtomTable,
-    };
-    use crate::svc::nt::{NtAddAtomEx, NtFindAtom};
+    use crate::rtl::atom::{RtlCreateAtomTable, RtlDestroyAtomTable, RtlLookupAtomInAtomTable};
+    use crate::svc::nt::{NtAddAtomEx, NtDeleteAtom, NtFindAtom};
     use nk_ntabi::status::{STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS};
 
     let mut table: *mut c_void = core::ptr::null_mut();
@@ -4561,7 +4559,7 @@ fn tm_audit() -> Result<(), &'static str> {
             crate::svc::nt::NtAlpcSendWaitReceivePort(
                 port_h,
                 0,
-                &raw const send_msg,
+                &raw mut send_msg,
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
@@ -4582,7 +4580,7 @@ fn tm_audit() -> Result<(), &'static str> {
             crate::svc::nt::NtAlpcSendWaitReceivePort(
                 port_h,
                 0,
-                core::ptr::null(),
+                core::ptr::null_mut(),
                 core::ptr::null_mut(),
                 &raw mut recv_msg,
                 &raw mut recv_len,

@@ -521,39 +521,35 @@ pub unsafe fn init_thread(thread: *mut thread::Thread) {
 
 /// [`NtDelayExecution`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kedelayexecutionthread):
 /// sleep for `delay_interval` (negative = relative 100ns, positive = absolute).
-pub fn delay_execution(
+pub(crate) fn delay_execution(
+    rq: &crate::svc::capture::Requestor<'_>,
     alertable: u8,
-    delay_interval: crate::svc::capture::CallerIn<i64>,
-) -> nk_ntabi::status::NTSTATUS {
-    let mode = delay_interval.mode();
-    let interval = match delay_interval.read() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+    delay_interval: crate::svc::capture::UserIn<'_, i64>,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+    let interval = delay_interval.read()?;
     if interval == 0 {
-        if alertable != 0
-            && mode == nk_ntabi::io::USER_MODE
-            && !super::apc::user_queue_empty(thread::current())
-        {
+        if alertable != 0 && rq.is_user() && !super::apc::user_queue_empty(thread::current()) {
             super::apc::set_user_pending(thread::current());
-            return nk_ntabi::status::STATUS_USER_APC;
+            return Ok(nk_ntabi::status::STATUS_USER_APC);
         }
         thread::yield_now();
-        return 0;
+        return Ok(0);
     }
     // SAFETY: no dispatcher object waited on; `interval` is a valid timeout.
-    let status = unsafe { wait_as(None, Some(interval), mode, alertable != 0) };
-    if status == STATUS_TIMEOUT {
+    let status = unsafe { wait_as(None, Some(interval), rq.raw_mode(), alertable != 0) };
+    Ok(if status == STATUS_TIMEOUT {
         0
     } else {
         status as nk_ntabi::status::NTSTATUS
-    }
+    })
 }
 
 /// `NtYieldExecution`: yield the current processor timeslice.
-pub extern "C" fn NtYieldExecution() -> nk_ntabi::status::NTSTATUS {
+pub(crate) fn yield_execution(
+    _rq: &crate::svc::capture::Requestor<'_>,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
     thread::yield_now();
-    0
+    Ok(0)
 }
 
 /// [`KeInitializeEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializeevent).

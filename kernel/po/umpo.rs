@@ -128,9 +128,9 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
     loop {
         let mut buf_len = size_of::<UmpoMessage>();
         let send_ptr = if have_reply {
-            &raw const reply.header
+            &raw mut reply.header
         } else {
-            core::ptr::null()
+            core::ptr::null_mut()
         };
         have_reply = false;
         // SAFETY: kernel-mode ALPC receive with valid stack buffers.

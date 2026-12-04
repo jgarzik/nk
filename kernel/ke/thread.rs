@@ -1471,14 +1471,12 @@ pub unsafe fn name(thread: *mut Thread) -> alloc::vec::Vec<u16> {
 
 /// `NtWaitForAlertByThreadId`: wait on the calling thread's per-thread alert
 /// latch (used by `ntdll` SRW locks, condition variables, and `RtlWaitOnAddress`).
-pub fn wait_for_alert_by_thread_id(
+pub(crate) fn wait_for_alert_by_thread_id(
+    _rq: &crate::svc::capture::Requestor<'_>,
     _address: crate::svc::capture::UserVa,
-    timeout: crate::svc::capture::CallerIn<i64>,
-) -> nk_ntabi::status::NTSTATUS {
-    let due = match timeout.read_opt() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+    timeout: crate::svc::capture::UserIn<'_, i64>,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+    let due = timeout.read_opt()?;
     let me = current();
     // SAFETY: `me` is the running thread; `tid_alert_event` is an initialized `KEVENT`.
     // Always use `USER_MODE` so process termination (`request_terminate`) wakes
@@ -1491,29 +1489,26 @@ pub fn wait_for_alert_by_thread_id(
             false,
         )
     };
-    if st == 0 {
+    Ok(if st == 0 {
         nk_ntabi::status::STATUS_ALERTED
     } else {
         st as nk_ntabi::status::NTSTATUS
-    }
+    })
 }
 
 /// `NtAlertThreadByThreadId`: signal the target thread's per-thread alert latch.
-#[allow(non_snake_case)]
-pub fn NtAlertThreadByThreadId(
+pub(crate) fn alert_thread_by_thread_id(
+    _rq: &crate::svc::capture::Requestor<'_>,
     thread_id: crate::svc::capture::UserVa,
-) -> nk_ntabi::status::NTSTATUS {
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
     let tid = thread_id.addr() as u64;
-    let target = match crate::ps::cid::lookup_thread(tid) {
-        Ok(t) => t,
-        Err(st) => return st,
-    };
+    let target = crate::ps::cid::lookup_thread(tid)?;
     let th = target.as_ptr();
     // SAFETY: `target` holds a live `ETHREAD` reference.
     unsafe {
         super::wait::KeSetEvent(&raw mut (*th).tid_alert_event, 0, 0);
     }
-    nk_ntabi::status::STATUS_SUCCESS
+    Ok(nk_ntabi::status::STATUS_SUCCESS)
 }
 
 /// Start a thread from [`create_unstarted`]. Publishes the thread into

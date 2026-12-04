@@ -354,7 +354,7 @@ fn global_atom_table() -> *mut c_void {
 }
 
 fn capture_atom_name(
-    atom_name: crate::svc::capture::CallerInBuf,
+    atom_name: crate::svc::capture::UserInBuf<'_>,
     length: u32,
 ) -> Result<Vec<u16>, NTSTATUS> {
     if atom_name.is_null() || length == 0 {
@@ -379,16 +379,14 @@ fn capture_atom_name(
 }
 
 /// `NtAddAtomEx`: add a string or integer atom to the global atom table.
-pub fn add_atom_ex(
-    atom_name: crate::svc::capture::CallerInBuf,
+pub(crate) fn add_atom_ex(
+    _rq: &crate::svc::capture::Requestor<'_>,
+    atom_name: crate::svc::capture::UserInBuf<'_>,
     length: u32,
-    atom: crate::svc::capture::CallerOut<u16>,
+    atom: crate::svc::capture::UserOut<'_, u16>,
     flags: u32,
-) -> NTSTATUS {
-    let wide = match capture_atom_name(atom_name, length) {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+) -> Result<NTSTATUS, NTSTATUS> {
+    let wide = capture_atom_name(atom_name, length)?;
     let mut out_atom = 0u16;
     let name_ptr = if wide.is_empty() {
         core::ptr::null()
@@ -398,24 +396,20 @@ pub fn add_atom_ex(
     // SAFETY: `GLOBAL_ATOMS` has the same layout as `AtomTable` (single `PushLock<AtomTableInner>`).
     let st =
         unsafe { RtlAddAtomToAtomTableEx(global_atom_table(), name_ptr, &raw mut out_atom, flags) };
-    if st == STATUS_SUCCESS
-        && let Err(err) = atom.write_opt(out_atom)
-    {
-        return err;
+    if st == STATUS_SUCCESS {
+        atom.write_opt(out_atom)?;
     }
-    st
+    Ok(st)
 }
 
 /// `NtFindAtom`: look up a string or integer atom in the global atom table.
-pub fn find_atom(
-    atom_name: crate::svc::capture::CallerInBuf,
+pub(crate) fn find_atom(
+    _rq: &crate::svc::capture::Requestor<'_>,
+    atom_name: crate::svc::capture::UserInBuf<'_>,
     length: u32,
-    atom: crate::svc::capture::CallerOut<u16>,
-) -> NTSTATUS {
-    let wide = match capture_atom_name(atom_name, length) {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+    atom: crate::svc::capture::UserOut<'_, u16>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let wide = capture_atom_name(atom_name, length)?;
     let mut out_atom = 0u16;
     let name_ptr = if wide.is_empty() {
         core::ptr::null()
@@ -424,30 +418,32 @@ pub fn find_atom(
     };
     // SAFETY: `global_atom_table()` is a valid `AtomTable`.
     let st = unsafe { RtlLookupAtomInAtomTable(global_atom_table(), name_ptr, &raw mut out_atom) };
-    if st == STATUS_SUCCESS
-        && let Err(err) = atom.write_opt(out_atom)
-    {
-        return err;
+    if st == STATUS_SUCCESS {
+        atom.write_opt(out_atom)?;
     }
-    st
+    Ok(st)
 }
 
 /// `NtDeleteAtom`: decrement the reference count of an atom in the global table.
-pub extern "C" fn NtDeleteAtom(atom: u16) -> NTSTATUS {
+pub(crate) fn delete_atom(
+    _rq: &crate::svc::capture::Requestor<'_>,
+    atom: u16,
+) -> Result<NTSTATUS, NTSTATUS> {
     // SAFETY: `global_atom_table()` is a valid `AtomTable`.
-    unsafe { RtlDeleteAtomFromAtomTable(global_atom_table(), atom) }
+    Ok(unsafe { RtlDeleteAtomFromAtomTable(global_atom_table(), atom) })
 }
 
 /// `NtQueryInformationAtom`: query `AtomBasicInformation` (class 0).
-pub fn query_information_atom(
+pub(crate) fn query_information_atom(
+    _rq: &crate::svc::capture::Requestor<'_>,
     atom: u16,
     info_class: u32,
-    info: crate::svc::capture::CallerOutBuf,
+    mut info: crate::svc::capture::UserOutBuf<'_>,
     info_len: u32,
-    return_len: crate::svc::capture::CallerOut<u32>,
-) -> NTSTATUS {
+    return_len: crate::svc::capture::UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if info_class != 0 {
-        return STATUS_INVALID_INFO_CLASS;
+        return Err(STATUS_INVALID_INFO_CLASS);
     }
     let mut usage = 0u32;
     let mut flags = 0u32;
@@ -465,19 +461,15 @@ pub fn query_information_atom(
         )
     };
     if st != STATUS_SUCCESS {
-        return st;
+        return Err(st);
     }
     // `ATOM_BASIC_INFORMATION`: UsageCount(u16), Flags(u16), NameLength(u16), Name[1](u16)
     let needed = 6 + name_bytes + 2;
-    if let Err(err) = return_len.write_opt(needed) {
-        return err;
-    }
+    return_len.write_opt(needed)?;
     if info.is_null() || info_len < needed {
-        return STATUS_INFO_LENGTH_MISMATCH;
+        return Err(STATUS_INFO_LENGTH_MISMATCH);
     }
-    let Ok(mut out) = crate::rt::try_vec_with_capacity::<u8>(needed as usize) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
+    let mut out = crate::rt::try_vec_with_capacity::<u8>(needed as usize)?;
     out.extend_from_slice(&(usage as u16).to_le_bytes());
     out.extend_from_slice(&(flags as u16).to_le_bytes());
     out.extend_from_slice(&(name_bytes as u16).to_le_bytes());
@@ -486,8 +478,6 @@ pub fn query_information_atom(
         out.extend_from_slice(&ch.to_le_bytes());
     }
     out.extend_from_slice(&[0u8, 0u8]);
-    match info.copy_from_slice(&out) {
-        Ok(()) => STATUS_SUCCESS,
-        Err(err) => err,
-    }
+    info.copy_from_slice(&out)?;
+    Ok(STATUS_SUCCESS)
 }

@@ -676,46 +676,17 @@ fn deliver_user_apc(tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_FRAME) -> bool {
     true
 }
 
-/// [`NtContinue`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwcontinue):
-/// restore the calling thread's user-mode `CONTEXT` and optionally test for alerts/user APCs.
-pub fn continue_thread(context_record: capture::CallerIn<CONTEXT>, test_alert: u8) -> NTSTATUS {
-    let mode = context_record.mode();
-    let arg = core::ptr::with_exposed_provenance::<u8>(usize::from(test_alert != 0));
-    // SAFETY: `arg` is a 0/1 boolean sentinel handled before any dereference in `continue_ex`.
-    let arg_buf = unsafe { capture::CallerInBuf::new(arg, 0, mode) };
-    continue_ex(context_record, arg_buf)
-}
-
-/// `NtContinueEx`: Windows 10 extended `NtContinue` accepting either a boolean
-/// (`0`/`1`) or a pointer to `KCONTINUE_ARGUMENT` as `continue_argument`.
-pub fn continue_ex(
-    context_record: capture::CallerIn<CONTEXT>,
-    continue_argument: capture::CallerInBuf,
-) -> NTSTATUS {
-    if context_record.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let ctx = match context_record.read() {
-        Ok(c) => c,
-        Err(st) => return st,
-    };
-    let test_alert = match continue_argument.addr() {
-        0 => false,
-        1 => true,
-        _ => match continue_argument.read::<KContinueArgument>() {
-            Ok(arg) => {
-                (arg.continue_flags & KCONTINUE_FLAG_TEST_ALERT) != 0
-                    || arg.continue_type == KCONTINUE_APC
-            }
-            Err(st) => return st,
-        },
-    };
+fn continue_with_context(
+    rq: &capture::Requestor<'_>,
+    ctx: &CONTEXT,
+    test_alert: bool,
+) -> Result<NTSTATUS, NTSTATUS> {
     // Reject non-canonical or kernel-space Rip/Rsp before mutating the trap
     // frame so Ring 0 `iretq` can never `#GP` with user GS active.
     if (ctx.ContextFlags & (CONTEXT_CONTROL & 0xFF)) != 0
         && (!is_valid_user_va(ctx.Rip) || !is_valid_user_va(ctx.Rsp))
     {
-        return STATUS_ACCESS_VIOLATION;
+        return Err(STATUS_ACCESS_VIOLATION);
     }
     let me = thread::current();
     // SAFETY: active syscall trap and exception frames live on the current thread's kernel stack.
@@ -726,35 +697,70 @@ pub fn continue_ex(
         )
     };
     if tf_ptr == 0 || ef_ptr == 0 {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     // SAFETY: `tf_ptr` and `ef_ptr` are valid mutable frames belonging to this syscall.
     unsafe {
         let tf = &mut *core::ptr::with_exposed_provenance_mut::<KTRAP_FRAME>(tf_ptr as usize);
         let ef = &mut *core::ptr::with_exposed_provenance_mut::<KEXCEPTION_FRAME>(ef_ptr as usize);
-        apply_context_to_trap(&ctx, tf, ef);
+        apply_context_to_trap(ctx, tf, ef);
     }
     if test_alert {
-        let _ = crate::ke::apc::NtTestAlert();
+        let _ = crate::ke::apc::test_alert(rq);
     }
     thread::set_force_iret(true);
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
+}
+
+/// [`NtContinue`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwcontinue):
+/// restore the calling thread's user-mode `CONTEXT` and optionally test for alerts/user APCs.
+pub fn continue_thread(
+    rq: &capture::Requestor<'_>,
+    context_record: capture::UserIn<'_, CONTEXT>,
+    test_alert: u8,
+) -> Result<NTSTATUS, NTSTATUS> {
+    if context_record.is_null() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let ctx = context_record.read()?;
+    continue_with_context(rq, &ctx, test_alert != 0)
+}
+
+/// `NtContinueEx`: Windows 10 extended `NtContinue` accepting either a boolean
+/// (`0`/`1`) or a pointer to `KCONTINUE_ARGUMENT` as `continue_argument`.
+pub fn continue_ex(
+    rq: &capture::Requestor<'_>,
+    context_record: capture::UserIn<'_, CONTEXT>,
+    continue_argument: capture::UserInBuf<'_>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    if context_record.is_null() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let ctx = context_record.read()?;
+    let test_alert = match continue_argument.addr() {
+        0 => false,
+        1 => true,
+        _ => {
+            let arg = continue_argument.read::<KContinueArgument>()?;
+            (arg.continue_flags & KCONTINUE_FLAG_TEST_ALERT) != 0
+                || arg.continue_type == KCONTINUE_APC
+        }
+    };
+    continue_with_context(rq, &ctx, test_alert)
 }
 
 /// `NtRaiseException`: raise a user-mode exception (`first_chance != 0` dispatches
 /// to `KiUserExceptionDispatcher`; `first_chance == 0` terminates the process).
 pub fn raise_exception(
-    exception_record: capture::CallerIn<EXCEPTION_RECORD>,
-    context_record: capture::CallerIn<CONTEXT>,
+    _rq: &capture::Requestor<'_>,
+    exception_record: capture::UserIn<'_, EXCEPTION_RECORD>,
+    context_record: capture::UserIn<'_, CONTEXT>,
     first_chance: u8,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     if exception_record.is_null() || context_record.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let exc = match exception_record.read() {
-        Ok(e) => e,
-        Err(st) => return st,
-    };
+    let exc = exception_record.read()?;
     if crate::kd::trace_miss() {
         let pid = crate::ps::process::PsGetCurrentProcessId().addr();
         let tid = crate::ps::process::PsGetCurrentThreadId().addr();
@@ -764,10 +770,7 @@ pub fn raise_exception(
             exc.ExceptionAddress.addr()
         );
     }
-    let ctx = match context_record.read() {
-        Ok(c) => c,
-        Err(st) => return st,
-    };
+    let ctx = context_record.read()?;
     if first_chance == 0 {
         let pid = crate::ps::process::PsGetCurrentProcessId().addr();
         kprintln!(
@@ -789,7 +792,7 @@ pub fn raise_exception(
         )
     };
     if tf_ptr == 0 || ef_ptr == 0 {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let frame_bytes = (USER_FRAME_EXTRA_OFFSET + size_of::<EXCEPTION_RECORD>() as u64 + 15) & !15;
     let new_rsp = ctx.Rsp.saturating_sub(frame_bytes) & !15;
@@ -825,7 +828,7 @@ pub fn raise_exception(
         tf.EFlags = (tf.EFlags & !0x500) | 0x202;
     }
     thread::set_force_iret(true);
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// Optional synthetic `KiUserCallbackDispatcher` address used ONLY by

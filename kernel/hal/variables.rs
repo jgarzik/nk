@@ -280,53 +280,44 @@ pub unsafe extern "C" fn NtGetEnvironmentVariableEx(
 /// `NtQuerySystemEnvironmentValueEx`: query a UEFI runtime firmware variable
 /// (`wininit.exe`, `lsass.exe`, `svchost.exe`). Requires
 /// `SeSystemEnvironmentPrivilege` for user-mode callers.
-pub fn query_system_environment_value_ex(
-    variable_name: capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
-    vendor_guid: capture::CallerIn<Guid>,
-    value: capture::CallerOutBuf,
-    value_length: capture::CallerInOut<u32>,
-    attributes: capture::CallerOut<u32>,
-) -> NTSTATUS {
-    let mode = variable_name.mode();
-    if capture::is_user(mode)
+pub(crate) fn query_system_environment_value_ex(
+    rq: &capture::Requestor<'_>,
+    variable_name: capture::UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
+    vendor_guid: capture::UserIn<'_, Guid>,
+    mut value: capture::UserOutBuf<'_>,
+    value_length: capture::UserOut<'_, u32>,
+    attributes: capture::UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    if rq.is_user()
         && crate::se::access::SeSinglePrivilegeCheck(
             nk_ntabi::se::LUID {
                 LowPart: nk_se::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE as u32,
                 HighPart: 0,
             },
-            mode,
+            rq.raw_mode(),
         ) == 0
     {
-        return STATUS_PRIVILEGE_NOT_HELD;
+        return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
     if variable_name.is_null() || vendor_guid.is_null() || value_length.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     if !has_firmware() {
-        return STATUS_NOT_IMPLEMENTED;
+        return Err(STATUS_NOT_IMPLEMENTED);
     }
-    let name_units = match variable_name.capture_unicode_string() {
-        Ok(u) if !u.is_empty() && u.len() < NAME_UNITS => u,
-        Ok(_) => return STATUS_INVALID_PARAMETER,
-        Err(st) => return st,
-    };
+    let name_units = variable_name.capture_unicode_string()?;
+    if name_units.is_empty() || name_units.len() >= NAME_UNITS {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
     let mut name = [0u16; NAME_UNITS];
     name[..name_units.len()].copy_from_slice(&name_units);
-    let guid = match vendor_guid.read() {
-        Ok(g) => g,
-        Err(st) => return st,
-    };
-    let req_len = match value_length.read() {
-        Ok(l) => l as usize,
-        Err(st) => return st,
-    };
+    let guid = vendor_guid.read()?;
+    // Single-fetch initial length already captured by the thunk (`SVC-5`).
+    let req_len = value.len_checked()?;
     if req_len > 65536 {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let mut kbuf = match crate::rt::try_zeroed_bytes(req_len) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
+    let mut kbuf = crate::rt::try_zeroed_bytes(req_len)?;
     let dst = if value.is_null() || req_len == 0 {
         core::ptr::null_mut()
     } else {
@@ -335,46 +326,40 @@ pub fn query_system_environment_value_ex(
     // SAFETY: `kbuf` is writable for `req_len` bytes in kernel memory.
     let (efi_status, size, found_attrs) = unsafe { get(&name, &guid, dst, req_len) };
     if efi_status == u64::MAX {
-        return STATUS_NOT_IMPLEMENTED;
+        return Err(STATUS_NOT_IMPLEMENTED);
     }
     let nt = rules::nt_status(efi_status);
-    if let Err(st) = value_length.write(size as u32) {
-        return st;
-    }
-    if let Some(a) = found_attrs
-        && let Err(st) = attributes.write_opt(a)
-    {
-        return st;
+    value_length.write(size as u32)?;
+    if let Some(a) = found_attrs {
+        attributes.write_opt(a)?;
     }
     if efi_status == 0 && size != 0 && !value.is_null() {
         let to_copy = size.min(req_len);
-        if let Err(st) = value.copy_from_slice(&kbuf[..to_copy]) {
-            return st;
-        }
+        value.copy_from_slice(&kbuf[..to_copy])?;
     }
-    nt
+    Ok(nt)
 }
 
 /// `NtSetSystemEnvironmentValue`: legacy ARC firmware environment write
 /// (`services.exe`). Requires `SeSystemEnvironmentPrivilege`; returns
 /// `STATUS_NOT_SUPPORTED` on UEFI platforms.
-pub fn NtSetSystemEnvironmentValue(
+pub(crate) fn set_system_environment_value(
+    rq: &capture::Requestor<'_>,
     _variable_name: capture::Unsupported,
     _variable_value: capture::Unsupported,
-) -> NTSTATUS {
-    let mode = capture::mode();
-    if capture::is_user(mode)
+) -> Result<NTSTATUS, NTSTATUS> {
+    if rq.is_user()
         && crate::se::access::SeSinglePrivilegeCheck(
             nk_ntabi::se::LUID {
                 LowPart: nk_se::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE as u32,
                 HighPart: 0,
             },
-            mode,
+            rq.raw_mode(),
         ) == 0
     {
-        return STATUS_PRIVILEGE_NOT_HELD;
+        return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
-    STATUS_NOT_SUPPORTED
+    Err(STATUS_NOT_SUPPORTED)
 }
 
 /// `NtQueryEnvironmentVariableInfoEx`: how much room the firmware has

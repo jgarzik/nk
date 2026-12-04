@@ -1600,10 +1600,13 @@ mod x64 {
                 }
             });
             let _ = as_user_mode(|| {
-                mm::view::NtUnmapViewOfSection(
-                    nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                    crate::svc::capture::UserVa::from_usize(mapped.addr()),
-                )
+                // SAFETY: valid mapped user base address.
+                unsafe {
+                    crate::svc::nt::NtUnmapViewOfSection(
+                        nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                        mapped,
+                    )
+                }
             });
             let _ = as_user_mode(|| crate::ps::NtClose(sh));
             if st_flush != STATUS_SUCCESS {
@@ -2781,7 +2784,6 @@ nk_harden_ss_end:
     ///     forged sender MessageId, section handle rights, handle-transfer
     ///     access cap & null-attribute release, and disconnect wakeup.
     pub fn check_alpc_hardening() -> Result<(), &'static str> {
-        use crate::alpc;
         use nk_ntabi::alpc::*;
 
         // 1. Create two unrelated anonymous connection ports A and B.
@@ -2863,11 +2865,8 @@ nk_harden_ss_end:
             // SAFETY: valid kernel pointer.
             let st_cross =
                 unsafe { crate::svc::nt::NtAlpcCreateSectionView(port_b, 0, &raw mut dv) };
-            let _ = alpc::NtAlpcDeletePortSection(
-                port_a,
-                0,
-                crate::svc::capture::UserVa::from_usize(sec_h.addr()),
-            );
+            // SAFETY: valid ALPC port section handle.
+            let _ = unsafe { crate::svc::nt::NtAlpcDeletePortSection(port_a, 0, sec_h) };
             if st_cross != STATUS_INVALID_HANDLE {
                 return Err("NtAlpcCreateSectionView allowed cross-port section");
             }
@@ -2940,7 +2939,7 @@ nk_harden_ss_end:
 
             // 5. Disconnect on a port makes a receive-only call return
             //    `STATUS_PORT_DISCONNECTED` immediately instead of hanging.
-            if alpc::NtAlpcDisconnectPort(port_b, 0) != STATUS_SUCCESS {
+            if crate::svc::nt::NtAlpcDisconnectPort(port_b, 0) != STATUS_SUCCESS {
                 return Err("NtAlpcDisconnectPort failed");
             }
             let mut rmsg: PORT_MESSAGE =
@@ -2952,7 +2951,7 @@ nk_harden_ss_end:
                 crate::svc::nt::NtAlpcSendWaitReceivePort(
                     port_b,
                     0,
-                    core::ptr::null(),
+                    core::ptr::null_mut(),
                     core::ptr::null_mut(),
                     &raw mut rmsg,
                     &raw mut rlen,
@@ -3050,7 +3049,10 @@ nk_harden_ss_end:
                 }
                 .map_err(|_| "open zero-access port handle failed")?;
                 let st_no_port = as_user_mode(|| {
-                    alpc::NtAlpcDisconnectPort(nk_ntabi::ob::Handle::from_u64(no_access_port), 0)
+                    crate::svc::nt::NtAlpcDisconnectPort(
+                        nk_ntabi::ob::Handle::from_u64(no_access_port),
+                        0,
+                    )
                 });
                 let _ = handle::close_for(no_access_port, nk_ob::handles::Mode::User);
                 if st_no_port != STATUS_ACCESS_DENIED {
@@ -3210,7 +3212,7 @@ nk_harden_ss_end:
                         crate::svc::nt::NtAlpcSendWaitReceivePort(
                             srv_port,
                             0,
-                            core::ptr::null(),
+                            core::ptr::null_mut(),
                             core::ptr::null_mut(),
                             &raw mut req_msg,
                             &raw mut rlen,
@@ -4881,7 +4883,7 @@ nk_harden_ss_end:
                         crate::svc::nt::NtAlpcSendWaitReceivePort(
                             srv,
                             0,
-                            core::ptr::null(),
+                            core::ptr::null_mut(),
                             core::ptr::null_mut(),
                             &raw mut conn_msg,
                             &raw mut rlen,
@@ -4969,7 +4971,7 @@ nk_harden_ss_end:
                     crate::svc::nt::NtAlpcSendWaitReceivePort(
                         cli_port,
                         ALPC_MSGFLG_SYNC_REQUEST,
-                        &raw const req,
+                        &raw mut req,
                         core::ptr::null_mut(),
                         &raw mut reply_buf,
                         &raw mut reply_len,
@@ -4987,7 +4989,7 @@ nk_harden_ss_end:
                     crate::svc::nt::NtAlpcSendWaitReceivePort(
                         srv_port,
                         0,
-                        core::ptr::null(),
+                        core::ptr::null_mut(),
                         core::ptr::null_mut(),
                         &raw mut srv_msg,
                         &raw mut srv_len,
@@ -5003,7 +5005,7 @@ nk_harden_ss_end:
                         crate::svc::nt::NtAlpcSendWaitReceivePort(
                             comm_port,
                             ALPC_MSGFLG_REPLY_MESSAGE,
-                            &raw const srv_msg,
+                            &raw mut srv_msg,
                             core::ptr::null_mut(),
                             core::ptr::null_mut(),
                             core::ptr::null_mut(),
