@@ -2,5 +2,5 @@
 scenario: aarch64
 fails: user.stub
 file: kernel/arch/aarch64/user.rs
-replace:         unsafe { (*frame).x[0] = ret_x0 };
-with:         unsafe { (*frame).x[0] = 0 };
+replace:             unsafe { (*frame).x[0] = ret_x0 };
+with:             unsafe { (*frame).x[0] = 0 };

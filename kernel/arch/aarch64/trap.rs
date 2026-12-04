@@ -443,6 +443,14 @@ nk_trap_common:
     mov x0, sp
     bl {handler}
     msr daifset, #2
+    // Disposition 2: `NtCallbackReturn` or terminating callback unwind
+    // (`ARCH-17`, `ARCH-7`). All Rust frames have returned cleanly; hand
+    // `(saved_sp, status)` from `frame.x[0..2]` directly to `nk_callback_return`.
+    cmp w0, #2
+    b.ne 3f
+    ldp x0, x1, [sp, #0]
+    b nk_callback_return
+3:
     add x11, sp, #768
     ldp x9, x10, [x11, #32]
     msr fpcr, x9
@@ -746,7 +754,7 @@ fn resume_as(frame: &mut Frame, c: &Context) {
 /// Hand the fault to the exception dispatcher as `code`. Returns if a
 /// handler has the code continue; a handler that takes the exception
 /// unwinds, and this frame is gone with the rest.
-fn deliver(frame: &mut Frame, code: u32, parameters: &[u64]) {
+fn deliver(frame: &mut Frame, code: u32, parameters: &[u64]) -> u8 {
     let mut context = context_of(frame);
     // Handlers run as the interrupted code did: with interrupts on, if
     // it had them on.
@@ -762,9 +770,10 @@ fn deliver(frame: &mut Frame, code: u32, parameters: &[u64]) {
         super::disable_interrupts();
     }
     resume_as(frame, &context);
+    0
 }
 
-extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
+extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
     use crate::ke::seh::{
         ACCESS_EXECUTE, ACCESS_READ, ACCESS_WRITE, STATUS_ACCESS_VIOLATION, STATUS_BREAKPOINT,
         STATUS_ILLEGAL_INSTRUCTION, STATUS_IN_PAGE_ERROR, STATUS_INTEGER_DIVIDE_BY_ZERO,
@@ -781,20 +790,20 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
             if !me.is_null() {
                 // SAFETY: `me` is the live current `Thread`.
                 if unsafe { crate::ke::thread::is_terminating(me) } {
-                    // SAFETY: as above.
-                    let st = unsafe { crate::ke::thread::exit_status(me) };
-                    super::enable_interrupts();
-                    crate::ps::user::notify_thread_exit(st);
-                    crate::ke::thread::exit();
+                    return super::user::finish_user_trap_exit(frame);
                 }
                 if crate::ke::apc::user_pending(me) {
                     super::enable_interrupts();
                     let _ = super::user::deliver_user_apc(frame);
+                    // SAFETY: `me` is the live current `Thread`.
+                    if unsafe { crate::ke::thread::is_terminating(me) } {
+                        return super::user::finish_user_trap_exit(frame);
+                    }
                     super::disable_interrupts();
                 }
             }
         }
-        return;
+        return 0;
     }
 
     // EL0 synchronous traps: `svc` system calls and user-mode exceptions.
@@ -805,23 +814,19 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
             let frame_ptr = core::ptr::from_mut(frame);
             super::enable_interrupts();
             // SAFETY: `frame_ptr` points to the live EL0 `Frame` on our stack.
-            unsafe { super::user::syscall_dispatch(frame_ptr) };
+            let disp = unsafe { super::user::syscall_dispatch(frame_ptr) };
             super::disable_interrupts();
-            return;
+            return disp;
         }
         let brk = (class == Some(EC_BRK)).then_some(frame.esr & 0xFFFF);
-        match class {
+        let disp = match class {
             Some(EC_PC_ALIGNMENT | EC_SP_ALIGNMENT) => {
                 super::enable_interrupts();
-                super::user::handle_user_exception(frame, STATUS_DATATYPE_MISALIGNMENT as u32, &[]);
-                super::disable_interrupts();
-                return;
+                super::user::handle_user_exception(frame, STATUS_DATATYPE_MISALIGNMENT as u32, &[])
             }
             Some(EC_DATA_ABORT_LOWER) if frame.esr & ABORT_STATUS == DFSC_ALIGNMENT => {
                 super::enable_interrupts();
-                super::user::handle_user_exception(frame, STATUS_DATATYPE_MISALIGNMENT as u32, &[]);
-                super::disable_interrupts();
-                return;
+                super::user::handle_user_exception(frame, STATUS_DATATYPE_MISALIGNMENT as u32, &[])
             }
             Some(abort @ (EC_DATA_ABORT_LOWER | EC_INSTRUCTION_ABORT_LOWER))
                 if frame.esr & ABORT_STATUS < ABORT_BY_TABLES =>
@@ -837,7 +842,7 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
                     true,
                     frame.spsr & SPSR_I == 0,
                 ) {
-                    Some(Ok(())) => return,
+                    Some(Ok(())) => return 0,
                     Some(Err(status)) => {
                         super::enable_interrupts();
                         if status == nk_ntabi::status::STATUS_GUARD_PAGE_VIOLATION
@@ -847,16 +852,14 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
                                 frame,
                                 status as u32,
                                 &[access, frame.far],
-                            );
+                            )
                         } else {
                             super::user::handle_user_exception(
                                 frame,
                                 STATUS_IN_PAGE_ERROR,
                                 &[access, frame.far, u64::from(status as u32)],
-                            );
+                            )
                         }
-                        super::disable_interrupts();
-                        return;
                     }
                     None => {
                         super::enable_interrupts();
@@ -864,21 +867,13 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
                             frame,
                             STATUS_ACCESS_VIOLATION,
                             &[access, frame.far],
-                        );
-                        super::disable_interrupts();
-                        return;
+                        )
                     }
                 }
             }
             Some(EC_SYSREG) => {
                 super::enable_interrupts();
-                super::user::handle_user_exception(
-                    frame,
-                    STATUS_PRIVILEGED_INSTRUCTION as u32,
-                    &[],
-                );
-                super::disable_interrupts();
-                return;
+                super::user::handle_user_exception(frame, STATUS_PRIVILEGED_INSTRUCTION as u32, &[])
             }
             Some(EC_UNKNOWN) => {
                 super::enable_interrupts();
@@ -899,30 +894,26 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
                 } else {
                     STATUS_ILLEGAL_INSTRUCTION
                 };
-                super::user::handle_user_exception(frame, code, &[]);
-                super::disable_interrupts();
-                return;
+                super::user::handle_user_exception(frame, code, &[])
             }
             Some(EC_BRK) => {
                 if brk == Some(BRK_FAST_FAIL) {
-                    super::user::handle_user_fast_fail(frame);
+                    return super::user::handle_user_fast_fail(frame);
                 }
                 super::enable_interrupts();
                 let code = match brk {
                     Some(BRK_DIVIDE_BY_ZERO) => STATUS_INTEGER_DIVIDE_BY_ZERO,
                     _ => STATUS_BREAKPOINT,
                 };
-                super::user::handle_user_exception(frame, code, &[0]);
-                super::disable_interrupts();
-                return;
+                super::user::handle_user_exception(frame, code, &[0])
             }
             _ => {
                 super::enable_interrupts();
-                super::user::handle_user_exception(frame, STATUS_ILLEGAL_INSTRUCTION, &[]);
-                super::disable_interrupts();
-                return;
+                super::user::handle_user_exception(frame, STATUS_ILLEGAL_INSTRUCTION, &[])
             }
-        }
+        };
+        super::disable_interrupts();
+        return disp;
     }
 
     let brk = (class == Some(EC_BRK)).then_some(frame.esr & 0xFFFF);
@@ -937,7 +928,7 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
                 // function may.
                 HANDLER_FPCR.store(unsafe { nk_fp_clobber() }, Ordering::Relaxed);
             }
-            return;
+            return 0;
         }
         return deliver(frame, STATUS_BREAKPOINT, &[0]);
     }
@@ -962,7 +953,7 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
                 frame.spsr & SPSR_M == 0,
                 frame.spsr & SPSR_I == 0,
             ) {
-                Some(Ok(())) => return,
+                Some(Ok(())) => return 0,
                 Some(Err(status)) => Some(status),
                 None => None,
             };
@@ -970,7 +961,7 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
             // the routine returns an error instead.
             if let Some(resume) = seh::fixup(frame.elr) {
                 (frame.elr, frame.x[9], frame.x[10]) = (resume, frame.far, access);
-                return;
+                return 0;
             }
             if let Some(status) = in_page {
                 return deliver(

@@ -378,8 +378,13 @@ nk_user_stub_cb_main:
     cmp r15, rax
     jne 9f
     mov dword ptr [r12 + 0x28], 1
+    // 3. ARCH-7 regression: shadow syscall 0x1002 enters KeUserModeCallback(api=3),
+    //    where Ring 3 invokes NtTerminateThread(0, 0). The callback must unwind
+    //    cleanly to the outer kernel frame (running its Rust Drop) before exit.
+    mov eax, 0x1002
+    syscall
 9:
-    // Exit thread cleanly: NtTerminateThread(0, 0).
+    // Fallback exit thread cleanly: NtTerminateThread(0, 0).
     xor r10d, r10d
     xor edx, edx
     mov eax, 83                         // nr::NtTerminateThread
@@ -404,6 +409,8 @@ nk_user_stub_cb_dispatch:
     je 1f
     cmp eax, 2
     je 2f
+    cmp eax, 3
+    je 3f
     jmp 8f
 
 1:  // Depth-1 callback (ApiNumber == 1):
@@ -447,6 +454,13 @@ nk_user_stub_cb_dispatch:
     mov edx, 8
     xor r8d, r8d
     mov eax, 5                          // nr::NtCallbackReturn
+    syscall
+    ud2
+
+3:  // ARCH-7 callback (ApiNumber == 3): terminate current thread inside callback.
+    xor r10d, r10d
+    xor edx, edx
+    mov eax, 83                         // nr::NtTerminateThread
     syscall
     ud2
 
@@ -704,6 +718,9 @@ nk_user_stub_cb_main:
     b.ne 9f
     mov w0, #1
     str w0, [x19, #0x28]
+    // 3. ARCH-7 regression: shadow syscall 0x1002 enters KeUserModeCallback(api=3),
+    //    where EL0 invokes NtTerminateThread(0, 0).
+    svc #0x1002
 9:
     mov x0, xzr
     mov x1, xzr
@@ -728,6 +745,8 @@ nk_user_stub_cb_dispatch:
     b.eq 1f
     cmp w2, #2
     b.eq 2f
+    cmp w2, #3
+    b.eq 3f
     b 8f
 
 1:  // Depth-1 callback (ApiNumber == 1):
@@ -765,6 +784,12 @@ nk_user_stub_cb_dispatch:
     mov x1, #8
     mov x2, xzr
     svc #5                              // nr::NtCallbackReturn
+    brk #0
+
+3:  // ARCH-7 callback (ApiNumber == 3): terminate current thread inside callback.
+    mov x0, xzr
+    mov x1, xzr
+    svc #83                             // nr::NtTerminateThread
     brk #0
 
 8:  // Error fallback: return STATUS_UNSUCCESSFUL via NtCallbackReturn.
@@ -2650,33 +2675,75 @@ nk_user_stub_cb_end:
             0x2200_0000_0000_0000usize | (got as usize)
         }
 
-        // Place the synthetic 2-entry compacted shadow table in static kernel data
+        static CB_TERM_DROPPED: AtomicU32 = AtomicU32::new(0);
+        static CB_TERM_STATUS: AtomicU32 = AtomicU32::new(0);
+        CB_TERM_DROPPED.store(0, Ordering::SeqCst);
+        CB_TERM_STATUS.store(0, Ordering::SeqCst);
+
+        /// Shadow service 0x1002: enters `KeUserModeCallback(api=3)` whose user
+        /// code calls `NtTerminateThread(0, 0)`. Verifies `ARCH-7`: the callback
+        /// unwinds with `STATUS_THREAD_IS_TERMINATING` so our Rust RAII drop
+        /// guard executes before the thread exits.
+        ///
+        /// # Safety
+        /// Invoked via shadow SSDT dispatch from Ring 3.
+        unsafe extern "C" fn svc_w32_terminate_in_cb() -> usize {
+            struct DropRecorder;
+            impl Drop for DropRecorder {
+                fn drop(&mut self) {
+                    CB_TERM_DROPPED.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            let _guard = DropRecorder;
+            let input: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+            let mut out_buf: *mut c_void = core::ptr::null_mut();
+            let mut out_len: u32 = 0;
+            // SAFETY: valid kernel input/output pointers inside Ring 3 syscall.
+            let st = unsafe {
+                arch::KeUserModeCallback(
+                    3,
+                    (&raw const input).cast(),
+                    8,
+                    &raw mut out_buf,
+                    &raw mut out_len,
+                )
+            };
+            CB_TERM_STATUS.store(st as u32, Ordering::SeqCst);
+            st as u32 as usize
+        }
+
+        // Place the synthetic 3-entry compacted shadow table in static kernel data
         // so the signed 28-bit `(handler - table_base) << 4` offset stays within
         // the kernel image's address range (unlike a kernel stack local at 0xFFFF_F880...).
-        static TEST_SHADOW_TABLE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+        static TEST_SHADOW_TABLE: [AtomicU32; 3] =
+            [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
         let table_ptr = (&raw const TEST_SHADOW_TABLE).cast::<u32>();
         let table_base = table_ptr.addr() as isize;
         let d0 = (svc_w32_depth1 as *const () as usize as isize) - table_base;
         let d1 = (svc_w32_depth2 as *const () as usize as isize) - table_base;
+        let d2 = (svc_w32_terminate_in_cb as *const () as usize as isize) - table_base;
         assert!(
-            (-0x0800_0000..0x0800_0000).contains(&d0) && (-0x0800_0000..0x0800_0000).contains(&d1),
+            (-0x0800_0000..0x0800_0000).contains(&d0)
+                && (-0x0800_0000..0x0800_0000).contains(&d1)
+                && (-0x0800_0000..0x0800_0000).contains(&d2),
             "test shadow handlers out of 28-bit relative range"
         );
         TEST_SHADOW_TABLE[0].store(((d0 as i32) << 4) as u32, Ordering::Release);
         TEST_SHADOW_TABLE[1].store((((d1 as i32) << 4) | 2) as u32, Ordering::Release);
-        let arg_table: [u8; 2] = [0, 8]; // 0 stack args, 2 stack args (8 = 2*4)
+        TEST_SHADOW_TABLE[2].store(((d2 as i32) << 4) as u32, Ordering::Release);
+        let arg_table: [u8; 3] = [0, 8, 0]; // 0 stack args, 2 stack args (8 = 2*4), 0 stack args
 
         // Register Win32 callout and shadow service table 1.
         // SAFETY: `test_win32_callout` and `table_ptr`/`arg_table` are valid for registration.
         unsafe {
             PsEstablishWin32Callouts((test_win32_callout as *const ()).cast::<c_void>());
-            if KeAddSystemServiceTable(table_ptr, core::ptr::null(), 2, arg_table.as_ptr(), 1) == 0
+            if KeAddSystemServiceTable(table_ptr, core::ptr::null(), 3, arg_table.as_ptr(), 1) == 0
             {
                 win32::clear_for_test();
                 return Err("KeAddSystemServiceTable(1) failed");
             }
             // Duplicate registration on index 1 must fail.
-            if KeAddSystemServiceTable(table_ptr, core::ptr::null(), 2, arg_table.as_ptr(), 1) != 0
+            if KeAddSystemServiceTable(table_ptr, core::ptr::null(), 3, arg_table.as_ptr(), 1) != 0
             {
                 let _ = KeRemoveSystemServiceTable(1);
                 win32::clear_for_test();
@@ -2781,6 +2848,14 @@ nk_user_stub_cb_end:
             }
             if THREAD_EXIT.load(Ordering::SeqCst) != 1 {
                 return Err("Win32 thread exit callout did not fire on GUI thread exit");
+            }
+            if CB_TERM_STATUS.load(Ordering::SeqCst)
+                != nk_ntabi::status::STATUS_THREAD_IS_TERMINATING as u32
+            {
+                return Err("NtTerminateThread inside KeUserModeCallback did not unwind with STATUS_THREAD_IS_TERMINATING");
+            }
+            if CB_TERM_DROPPED.load(Ordering::SeqCst) != 1 {
+                return Err("outer kernel Drop guard did not run when thread terminated inside KeUserModeCallback");
             }
             Ok(())
         });

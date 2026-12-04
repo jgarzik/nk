@@ -2607,7 +2607,8 @@ nk_harden_ss_end:
             // SAFETY: `me` is running thread.
             let st = unsafe { thread::exit_status(me) };
             ps_user::notify_thread_exit(st);
-            thread::exit();
+            // SAFETY: test thread holds no guards or callback frames.
+            unsafe { thread::exit() };
         }
 
         let sib = thread::create_unstarted(

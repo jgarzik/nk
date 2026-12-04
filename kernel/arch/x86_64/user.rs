@@ -139,7 +139,17 @@ nk_syscall_entry:
     cli
     add rsp, 32
 
-    // If `syscall_dispatch` returned non-zero (e.g. NtContinue / user APC),
+    // Disposition 2: `NtCallbackReturn` or terminating callback unwind (`ARCH-17`, `ARCH-7`).
+    // All Rust frames above `nk_syscall_entry` have returned cleanly; hand
+    // `(saved_rsp, status)` directly to `nk_callback_return`.
+    cmp al, 2
+    jne 3f
+    mov rcx, [rsp + 0x140 + 0x38]
+    mov edx, dword ptr [rsp + 0x140 + 0x40]
+    jmp nk_callback_return
+3:
+
+    // If `syscall_dispatch` returned 1 (e.g. NtContinue / user APC),
     // restore the full frame via `iretq`.
     test al, al
     jnz 2f
@@ -442,7 +452,6 @@ unsafe extern "C" {
     fn nk_syscall_entry();
     fn nk_enter_user_mode(rip: u64, rsp: u64, arg0: u64, arg1: u64) -> !;
     fn nk_call_user_mode(frame: *mut CallbackFrame, user_rip: u64, user_rsp: u64) -> NTSTATUS;
-    fn nk_callback_return(saved_rsp: u64, status: NTSTATUS) -> !;
 }
 
 /// Helper invoked from `nk_call_user_mode` with interrupts disabled to program
@@ -666,7 +675,8 @@ fn deliver_user_apc(tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_FRAME) -> bool {
             .is_ok()
     };
     if !ok {
-        crate::ps::user::terminate_current_process(STATUS_ACCESS_VIOLATION);
+        crate::ps::user::request_terminate_current_process(STATUS_ACCESS_VIOLATION);
+        return false;
     }
     tf.Rsp = new_rsp;
     tf.Rip = sysdll.ki_user_apc_dispatcher;
@@ -778,10 +788,12 @@ pub fn raise_exception(
             exc.ExceptionCode,
             exc.ExceptionAddress.addr()
         );
-        crate::ps::user::terminate_current_process(exc.ExceptionCode as NTSTATUS);
+        crate::ps::user::request_terminate_current_process(exc.ExceptionCode as NTSTATUS);
+        return Ok(STATUS_SUCCESS);
     }
     let Some(sysdll) = current_sysdll() else {
-        crate::ps::user::terminate_current_process(exc.ExceptionCode as NTSTATUS);
+        crate::ps::user::request_terminate_current_process(exc.ExceptionCode as NTSTATUS);
+        return Ok(STATUS_SUCCESS);
     };
     let me = thread::current();
     // SAFETY: active syscall trap and exception frames live on the current thread's kernel stack.
@@ -814,7 +826,8 @@ pub fn raise_exception(
             .is_ok()
     };
     if !ok {
-        crate::ps::user::terminate_current_process(exc.ExceptionCode as NTSTATUS);
+        crate::ps::user::request_terminate_current_process(exc.ExceptionCode as NTSTATUS);
+        return Ok(STATUS_SUCCESS);
     }
     // SAFETY: `tf_ptr` and `ef_ptr` are valid mutable frames belonging to this syscall.
     unsafe {
@@ -1071,31 +1084,27 @@ pub unsafe extern "C" fn KeUserModeCallback(
     status
 }
 
-/// [`NtCallbackReturn`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/):
-/// complete the innermost active [`KeUserModeCallback`] on the current thread
-/// and resume the suspended kernel call stack with `(output_buffer, output_length, status)`.
+/// Unlink the innermost active [`CallbackFrame`] on `me` with interrupts
+/// disabled (`cli`) and restore the suspended outer kernel frame's thread
+/// state (`CALLBACK_NESTING_LEVEL`, `callback_frame`, `callback_rsp0`,
+/// `TRAP_FRAME`, `active_ef`, `previous_mode`).
+///
+/// Leaves interrupts disabled so the caller can return disposition `2` to
+/// `nk_syscall_entry` / `nk_trap_common`, which jumps to `nk_callback_return`
+/// (which re-enables interrupts via `sti; ret`).
 ///
 /// # Safety
-/// Must only be invoked via NT system service slot 5 from Ring 3. Calling this
-/// directly from kernel code jumps via `nk_callback_return` to the suspended
-/// `KeUserModeCallback` stack, skipping Rust frames and leaving any active
-/// destructors or `seh::with_undo` guards linked to dead stack memory.
-pub unsafe extern "C" fn NtCallbackReturn(
-    output_buffer: *mut c_void,
-    output_length: u32,
-    status: NTSTATUS,
-) -> NTSTATUS {
+/// Must be called on the running thread `me` at an assembly-return boundary
+/// (all inner Rust frames above `nk_syscall_entry` / `nk_trap_common` must
+/// return immediately with disposition `2` and never execute `sti` first).
+unsafe fn pop_callback_frame_cli(me: *mut thread::Thread) -> Option<u64> {
     let frame_ptr = thread::callback_frame().cast::<CallbackFrame>();
     if frame_ptr.is_null() {
-        return STATUS_NO_CALLBACK_ACTIVE;
+        return None;
     }
-    let me = thread::current();
     // SAFETY: `frame_ptr` points to the live `CallbackFrame` on this thread's
-    // kernel stack; use raw-pointer accesses (no aliasing `&mut`) and restore
-    // all thread state with interrupts disabled before jumping to `saved_rsp`.
+    // kernel stack; restore all thread state with interrupts disabled (`cli`).
     unsafe {
-        (*frame_ptr).out_buffer = output_buffer;
-        (*frame_ptr).out_length = output_length;
         let saved_rsp = (*frame_ptr).saved_rsp;
         let prev = (*frame_ptr).prev;
         let prev_rsp0 = (*frame_ptr).prev_rsp0;
@@ -1112,9 +1121,71 @@ pub unsafe extern "C" fn NtCallbackReturn(
         thread::object_field::<u64>(me, thread_layout::TRAP_FRAME).write(saved_tf);
         thread::swap_active_ef(saved_ef);
         thread::set_previous_mode(saved_prev_mode);
-
-        nk_callback_return(saved_rsp, status)
+        Some(saved_rsp)
     }
+}
+
+/// Complete a terminating user-mode hardware trap or interrupt cleanly (`ARCH-7`).
+///
+/// If a `KeUserModeCallback` frame is active on the current thread, pops that
+/// frame with interrupts disabled, places `(saved_rsp, STATUS_THREAD_IS_TERMINATING)`
+/// into `frame.rcx`/`frame.rdx`, and returns `2` so `nk_trap_common` transfers
+/// directly to `nk_callback_return` once `trap_handler` has returned.
+/// Otherwise notifies thread exit and calls `thread::exit()`.
+pub fn finish_user_trap_exit(frame: &mut Frame) -> u8 {
+    let me = thread::current();
+    // SAFETY: called at the end of `trap_handler` for a Ring 3 trap; if a
+    // callback frame is active we return `2` straight to `nk_trap_common`.
+    if let Some(saved_rsp) = unsafe { pop_callback_frame_cli(me) } {
+        frame.rcx = saved_rsp;
+        frame.rdx = u64::from(nk_ntabi::status::STATUS_THREAD_IS_TERMINATING as u32);
+        return 2;
+    }
+    super::enable_interrupts();
+    // SAFETY: `me` is the running thread at `PASSIVE_LEVEL` with no active
+    // callback frames or live NK guards.
+    let st = unsafe { thread::exit_status(me) };
+    crate::ps::user::notify_thread_exit(st);
+    // SAFETY: as above.
+    unsafe { thread::exit() }
+}
+
+/// Mark the current process terminated with `status` and either unwind an
+/// active `KeUserModeCallback` (returning `2`) or exit the thread cleanly.
+pub fn terminate_user_trap(frame: &mut Frame, status: NTSTATUS) -> u8 {
+    super::enable_interrupts();
+    crate::ps::user::request_terminate_current_process(status);
+    finish_user_trap_exit(frame)
+}
+
+/// [`NtCallbackReturn`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/):
+/// complete the innermost active [`KeUserModeCallback`] on the current thread
+/// and resume the suspended kernel call stack with `(output_buffer, output_length, status)`.
+///
+/// Records outputs in the active `CallbackFrame` and marks the callback return
+/// pending on `Thread`; the actual stack switch via `nk_callback_return` runs
+/// in `nk_syscall_entry` only after `svc::dispatch`, `seh::system_service`, and
+/// `syscall_dispatch` have returned cleanly (`ARCH-17`).
+///
+/// # Safety
+/// Must only be invoked via NT system service slot 5 from Ring 3.
+pub unsafe extern "C" fn NtCallbackReturn(
+    output_buffer: *mut c_void,
+    output_length: u32,
+    status: NTSTATUS,
+) -> NTSTATUS {
+    let frame_ptr = thread::callback_frame().cast::<CallbackFrame>();
+    if frame_ptr.is_null() {
+        return STATUS_NO_CALLBACK_ACTIVE;
+    }
+    // SAFETY: `frame_ptr` points to the live `CallbackFrame` on this thread's
+    // kernel stack; only this running thread reads or writes its output slots.
+    unsafe {
+        (*frame_ptr).out_buffer = output_buffer;
+        (*frame_ptr).out_length = output_length;
+    }
+    thread::set_pending_callback_return(status);
+    status
 }
 
 /// C-ABI system-call dispatcher invoked from `nk_syscall_entry`.
@@ -1261,15 +1332,66 @@ extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) 
         u64::from(STATUS_INVALID_SYSTEM_SERVICE as u32)
     };
 
-    let mut force_iret = thread::take_force_iret();
-    if !force_iret {
-        // SAFETY: `tf` is live on `nk_syscall_entry`'s stack and no nested
-        // callback/syscall is active now.
-        unsafe { (*tf).Rax = ret_rax };
+    // `NtCallbackReturn` path (`ARCH-17`): all inner Rust frames (`svc::dispatch`,
+    // `seh::system_service`) have returned cleanly. Unlink the `CallbackFrame`
+    // with interrupts disabled and return disposition `2` to `nk_syscall_entry`.
+    if let Some(cb_status) = thread::take_pending_callback_return() {
+        // SAFETY: returning `2` transfers directly to `nk_callback_return` in
+        // `nk_syscall_entry` with interrupts disabled.
+        if let Some(saved_rsp) = unsafe { pop_callback_frame_cli(me) } {
+            // SAFETY: `tf` is live on `nk_syscall_entry`'s stack.
+            unsafe {
+                (*tf).Rcx = saved_rsp;
+                (*tf).Rdx = u64::from(cb_status as u32);
+            }
+            return 2;
+        }
     }
-    // SAFETY: `tf` and `ef` are exclusively ours after service dispatch returned.
-    if crate::ke::apc::user_pending(me) && unsafe { deliver_user_apc(&mut *tf, &mut *ef) } {
-        force_iret = true;
+
+    let mut force_iret = thread::take_force_iret();
+    // SAFETY: `me` is the live current `Thread`.
+    if !unsafe { thread::is_terminating(me) } {
+        if !force_iret {
+            // SAFETY: `tf` is live on `nk_syscall_entry`'s stack and no nested
+            // callback/syscall is active now.
+            unsafe { (*tf).Rax = ret_rax };
+        }
+        // SAFETY: `tf` and `ef` are exclusively ours after service dispatch returned.
+        if crate::ke::apc::user_pending(me) && unsafe { deliver_user_apc(&mut *tf, &mut *ef) } {
+            force_iret = true;
+        }
+    }
+
+    // If this syscall requested self-termination or another thread marked us
+    // terminating while it ran, unwind any active `KeUserModeCallback` first
+    // (`ARCH-7`) so suspended outer kernel frames run all their destructors,
+    // then exit cleanly once `callback_frame()` is null.
+    // SAFETY: `me` is the running thread at `PASSIVE_LEVEL` with no locks held.
+    if unsafe { thread::is_terminating(me) } {
+        // SAFETY: if a callback is active we return `2` straight to `nk_syscall_entry`.
+        if let Some(saved_rsp) = unsafe { pop_callback_frame_cli(me) } {
+            // SAFETY: `tf` is live on `nk_syscall_entry`'s stack.
+            unsafe {
+                (*tf).Rcx = saved_rsp;
+                (*tf).Rdx = u64::from(nk_ntabi::status::STATUS_THREAD_IS_TERMINATING as u32);
+            }
+            return 2;
+        }
+        // SAFETY: restore prior mode and frame pointers before exiting.
+        unsafe {
+            thread::set_previous_mode(if old_mode == USER_MODE {
+                KERNEL_MODE
+            } else {
+                old_mode
+            });
+            thread::swap_active_ef(old_ef);
+            thread::object_field::<u64>(me, thread_layout::TRAP_FRAME).write(old_tf);
+        }
+        // SAFETY: `me` is the running thread with zero live guards or callbacks.
+        let exit_st = unsafe { thread::exit_status(me) };
+        crate::ps::user::notify_thread_exit(exit_st);
+        // SAFETY: all syscall guards and SEH frames have unwound and no callback is active.
+        unsafe { thread::exit() };
     }
 
     // SAFETY: `me` is still the running thread; restore prior mode and frame pointers.
@@ -1281,15 +1403,6 @@ extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) 
         });
         thread::swap_active_ef(old_ef);
         thread::object_field::<u64>(me, thread_layout::TRAP_FRAME).write(old_tf);
-    }
-    // If another thread requested our termination while this syscall ran,
-    // exit cleanly now that all syscall RAII guards have dropped.
-    // SAFETY: `me` is the running thread at `PASSIVE_LEVEL` with no locks held.
-    if unsafe { thread::is_terminating(me) } {
-        // SAFETY: as above.
-        let exit_st = unsafe { thread::exit_status(me) };
-        crate::ps::user::notify_thread_exit(exit_st);
-        thread::exit();
     }
     u8::from(force_iret)
 }
@@ -1371,8 +1484,9 @@ pub fn observed_exception() -> (u32, u64, u64, u64) {
 
 /// Dispatch a Ring 3 hardware exception to `ntdll!KiUserExceptionDispatcher`
 /// (or report to the `user.stub` observer when armed).
-/// Returns `true` if `frame` was redirected to Ring 3 exception dispatch.
-pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -> bool {
+/// Returns `0` for normal `iretq` return, or `2` to unwind an active
+/// `KeUserModeCallback` via `nk_callback_return` (`ARCH-7`).
+pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -> u8 {
     if OBSERVER_ARMED.load(Ordering::Acquire) {
         OBSERVER_CODE.store(code, Ordering::Relaxed);
         OBSERVER_RIP.store(frame.rip, Ordering::Relaxed);
@@ -1380,10 +1494,11 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
         OBSERVER_INFO1.store(parameters.get(1).copied().unwrap_or(0), Ordering::Relaxed);
         OBSERVER_ARMED.store(false, Ordering::Release);
         super::enable_interrupts();
-        thread::exit();
+        // SAFETY: selftest observer thread holds no NK guards or callbacks.
+        unsafe { thread::exit() };
     }
     let Some(sysdll) = current_sysdll() else {
-        return false;
+        return terminate_user_trap(frame, code as NTSTATUS);
     };
     let ctx = trap::context_of(frame);
     let mut exc = EXCEPTION_RECORD {
@@ -1466,14 +1581,14 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
             "user: exception {code:#010x} at {:#x} could not push user stack frame",
             frame.rip
         );
-        crate::ps::user::terminate_current_process(code as NTSTATUS);
+        return terminate_user_trap(frame, code as NTSTATUS);
     }
     frame.rip = sysdll.ki_user_exception_dispatcher;
     frame.rsp = new_rsp;
     frame.rflags = (frame.rflags & !0x500) | 0x202;
     frame.mxcsr = 0x1F80;
     super::disable_interrupts();
-    true
+    0
 }
 
 /// Deliver a pending user-mode APC when returning from a hardware interrupt to
@@ -1517,7 +1632,8 @@ pub fn deliver_user_apc_from_trap(frame: &mut Frame) -> bool {
             .is_ok()
     };
     if !ok {
-        crate::ps::user::terminate_current_process(STATUS_ACCESS_VIOLATION);
+        crate::ps::user::request_terminate_current_process(STATUS_ACCESS_VIOLATION);
+        return false;
     }
     frame.rip = sysdll.ki_user_apc_dispatcher;
     frame.rsp = new_rsp;
@@ -1530,7 +1646,7 @@ pub fn deliver_user_apc_from_trap(frame: &mut Frame) -> bool {
 ///
 /// Windows treats `__fastfail` as non-continuable and bypasses user-mode SEH,
 /// immediately terminating the faulting process with `STATUS_STACK_BUFFER_OVERRUN`.
-pub fn handle_user_fast_fail(frame: &Frame) -> ! {
+pub fn handle_user_fast_fail(frame: &mut Frame) -> u8 {
     if OBSERVER_ARMED.load(Ordering::Acquire) {
         OBSERVER_CODE.store(STATUS_STACK_BUFFER_OVERRUN, Ordering::Relaxed);
         OBSERVER_RIP.store(frame.rip, Ordering::Relaxed);
@@ -1538,7 +1654,8 @@ pub fn handle_user_fast_fail(frame: &Frame) -> ! {
         OBSERVER_INFO1.store(0, Ordering::Relaxed);
         OBSERVER_ARMED.store(false, Ordering::Release);
         super::enable_interrupts();
-        thread::exit();
+        // SAFETY: selftest observer thread holds no NK guards or callbacks.
+        unsafe { thread::exit() };
     }
     super::enable_interrupts();
     kprintln!(
@@ -1547,5 +1664,5 @@ pub fn handle_user_fast_fail(frame: &Frame) -> ! {
         frame.rcx,
         frame.rsp
     );
-    crate::ps::user::terminate_current_process(STATUS_STACK_BUFFER_OVERRUN as NTSTATUS);
+    terminate_user_trap(frame, STATUS_STACK_BUFFER_OVERRUN as NTSTATUS)
 }

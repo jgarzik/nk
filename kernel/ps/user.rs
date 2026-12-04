@@ -681,7 +681,8 @@ fn user_thread_trampoline(arg: usize) {
         // SAFETY: as above.
         let st = unsafe { thread::exit_status(me) };
         notify_thread_exit(st);
-        thread::exit();
+        // SAFETY: `start` has been freed and no guards or callback frames are active.
+        unsafe { thread::exit() };
     }
     arch::set_user_gs_base(start.teb_va);
     // SAFETY: thread belongs to the target user process whose `ntdll.dll`,
@@ -1142,13 +1143,14 @@ pub unsafe fn mark_process_terminated(
     }
 }
 
-/// Terminate the calling user thread's owning process with `exit_status` and
-/// exit the current thread immediately.
-pub fn terminate_current_process(exit_status: NTSTATUS) -> ! {
+/// Mark the calling user thread's owning process terminated with `exit_status`
+/// and request clean termination of the calling thread at the syscall or trap
+/// boundary (unwinding any active `KeUserModeCallback` frames first, `ARCH-7`).
+pub fn request_terminate_current_process(exit_status: NTSTATUS) {
     let me = thread::current();
     // SAFETY: `me` is the running thread.
     let proc_ptr = unsafe {
-        thread::set_exit_status(me, exit_status);
+        thread::request_terminate(me, exit_status);
         super::process::PsGetThreadProcess(me)
     };
     if crate::kd::trace_miss() && !proc_ptr.is_null() {
@@ -1178,8 +1180,21 @@ pub fn terminate_current_process(exit_status: NTSTATUS) -> ! {
     }
     // SAFETY: `proc_ptr` is kept alive by `me`.
     unsafe { mark_process_terminated(proc_ptr, exit_status) };
+}
+
+/// Terminate the calling thread's owning process with `exit_status` and exit
+/// the current thread immediately.
+///
+/// # Safety
+/// Must satisfy [`thread::exit`]'s preconditions (zero live RAII guards, zero
+/// locks, zero active `KeUserModeCallback` frames). User-mode syscalls and
+/// traps must call [`request_terminate_current_process`] and unwind to the
+/// assembly boundary instead.
+pub unsafe fn terminate_current_process(exit_status: NTSTATUS) -> ! {
+    request_terminate_current_process(exit_status);
     notify_thread_exit(exit_status);
-    thread::exit()
+    // SAFETY: per caller contract.
+    unsafe { thread::exit() }
 }
 
 /// Called when a user-mode thread is terminating: decrements its owning

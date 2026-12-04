@@ -241,6 +241,14 @@ nk_trap_common:
     call {handler}
     mov rsp, rbp
     cli
+    // Disposition 2: unwind an active `KeUserModeCallback` frame after
+    // `trap_handler` has returned cleanly (`ARCH-7`). GS is already kernel PCR.
+    cmp al, 2
+    jne 7f
+    mov rcx, [rbp + {rcx_off}]
+    mov edx, dword ptr [rbp + {rdx_off}]
+    jmp nk_callback_return
+7:
     // Normal Ring 3 returns swap GS immediately before `nk_trap_user_iret`.
     // Ring 0 returns undo `swapgs` iff this entry performed it (`r12d != 0`).
     test byte ptr [rbp + {cs_off}], 3
@@ -346,6 +354,8 @@ nk_fp_clobber:
     cs_off = const core::mem::offset_of!(Frame, cs),
     rip_off = const core::mem::offset_of!(Frame, rip),
     stub_off = const core::mem::offset_of!(Frame, stub),
+    rcx_off = const core::mem::offset_of!(Frame, rcx),
+    rdx_off = const core::mem::offset_of!(Frame, rdx),
 );
 
 /// Bytes from one vector's entry stub to the next.
@@ -483,7 +493,7 @@ fn resume_as(frame: &mut Frame, c: &Context) {
 /// Hand the fault to the exception dispatcher as `code`. Returns if a
 /// handler has the code continue; a handler that takes the exception
 /// unwinds, and this frame is gone with the rest.
-fn deliver(frame: &mut Frame, code: u32, parameters: &[u64]) {
+fn deliver(frame: &mut Frame, code: u32, parameters: &[u64]) -> u8 {
     let mut context = context_of(frame);
     // Handlers run as the interrupted code did: with interrupts on, if
     // it had them on.
@@ -499,6 +509,7 @@ fn deliver(frame: &mut Frame, code: u32, parameters: &[u64]) {
         super::disable_interrupts();
     }
     resume_as(frame, &context);
+    0
 }
 
 /// Exception codes for x86-64 hardware exceptions delivered to user mode.
@@ -569,7 +580,7 @@ pub const fn simd_exception_code(mxcsr: u32) -> u32 {
     }
 }
 
-extern "C" fn trap_handler(frame: &mut Frame) {
+extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
     use crate::ke::seh::{
         ACCESS_EXECUTE, ACCESS_READ, ACCESS_WRITE, STATUS_ACCESS_VIOLATION, STATUS_BREAKPOINT,
         STATUS_ILLEGAL_INSTRUCTION, STATUS_IN_PAGE_ERROR, STATUS_INTEGER_DIVIDE_BY_ZERO,
@@ -596,13 +607,7 @@ extern "C" fn trap_handler(frame: &mut Frame) {
     if vector == BREAKPOINT {
         if from_user {
             frame.rip -= 1;
-            if super::user::handle_user_exception(frame, STATUS_BREAKPOINT, &[0]) {
-                return;
-            }
-            super::enable_interrupts();
-            crate::ps::user::terminate_current_process(
-                STATUS_BREAKPOINT as nk_ntabi::status::NTSTATUS,
-            );
+            return super::user::handle_user_exception(frame, STATUS_BREAKPOINT, &[0]);
         } else {
             // `int3` is a trap: rip already points past it.
             if crate::kd::breakpoint(frame.rip - 1) {
@@ -613,7 +618,7 @@ extern "C" fn trap_handler(frame: &mut Frame) {
                     unsafe { nk_fp_clobber(&raw mut mxcsr) };
                     HANDLER_MXCSR.store(mxcsr, Ordering::Relaxed);
                 }
-                return;
+                return 0;
             }
             // An exception at the instruction itself, as Windows reports it.
             frame.rip -= 1;
@@ -683,7 +688,7 @@ extern "C" fn trap_handler(frame: &mut Frame) {
         if from_user {
             super::disable_interrupts();
         }
-        return;
+        return 0;
     }
     if vector == NMI && crate::kd::stopping() {
         // Another processor is stopping the system and said so.
@@ -700,19 +705,19 @@ extern "C" fn trap_handler(frame: &mut Frame) {
             // SAFETY: `me` is the running Ring 3 thread, now back at `PASSIVE_LEVEL`
             // after EOI with no kernel frames or locks held.
             if unsafe { crate::ke::thread::is_terminating(me) } {
-                super::enable_interrupts();
-                // SAFETY: as above.
-                let st = unsafe { crate::ke::thread::exit_status(me) };
-                crate::ps::user::notify_thread_exit(st);
-                crate::ke::thread::exit();
+                return super::user::finish_user_trap_exit(frame);
             }
             if !me.is_null() && crate::ke::apc::user_pending(me) {
                 super::enable_interrupts();
                 let _ = super::user::deliver_user_apc_from_trap(frame);
+                // SAFETY: `me` is the running Ring 3 thread.
+                if unsafe { crate::ke::thread::is_terminating(me) } {
+                    return super::user::finish_user_trap_exit(frame);
+                }
                 super::disable_interrupts();
             }
         }
-        return;
+        return 0;
     }
     let cr2: u64;
     // SAFETY: reading CR2 has no side effects.
@@ -755,7 +760,7 @@ extern "C" fn trap_handler(frame: &mut Frame) {
             frame.error & PF_USER != 0,
             frame.rflags & FLAG_IF != 0,
         ) {
-            Some(Ok(())) => return,
+            Some(Ok(())) => return 0,
             Some(Err(status)) => in_page = Some(status),
             None => {}
         }
@@ -786,17 +791,13 @@ extern "C" fn trap_handler(frame: &mut Frame) {
             } else {
                 (STATUS_ACCESS_VIOLATION, &[access, address])
             };
-            if super::user::handle_user_exception(frame, code, params) {
-                return;
-            }
-            super::enable_interrupts();
-            crate::ps::user::terminate_current_process(code as nk_ntabi::status::NTSTATUS);
+            return super::user::handle_user_exception(frame, code, params);
         } else {
             // The kernel's own access to memory that may not be there: the
             // routine returns an error instead.
             if let Some(resume) = seh::fixup(frame.rip) {
                 (frame.rip, frame.rax, frame.rdx) = (resume, address, access);
-                return;
+                return 0;
             }
             if let Some(status) = in_page {
                 return deliver(
@@ -812,7 +813,7 @@ extern "C" fn trap_handler(frame: &mut Frame) {
     }
     if from_user {
         if vector == FAST_FAIL {
-            super::user::handle_user_fast_fail(frame);
+            return super::user::handle_user_fast_fail(frame);
         }
         let (code, params): (u32, &[u64]) = match vector {
             DIVIDE_ERROR => (STATUS_INTEGER_DIVIDE_BY_ZERO, &[]),
@@ -833,12 +834,7 @@ extern "C" fn trap_handler(frame: &mut Frame) {
             SIMD_FP => (simd_exception_code(frame.mxcsr as u32), &[]),
             _ => (nk_ntabi::status::STATUS_UNSUCCESSFUL as u32, &[]),
         };
-        if super::user::handle_user_exception(frame, code, params) {
-            return;
-        }
-        // Never allow a Ring 3 trap to bugcheck the kernel.
-        super::enable_interrupts();
-        crate::ps::user::terminate_current_process(code as nk_ntabi::status::NTSTATUS);
+        return super::user::handle_user_exception(frame, code, params);
     }
     let what = match vector {
         _ if overflow => "kernel stack overflow",

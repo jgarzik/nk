@@ -103,6 +103,10 @@ pub struct Thread {
     /// so interrupts and nested syscalls land below suspended kernel frames
     /// (`0` when no callback is active -> use `active_stack().top`).
     callback_rsp0: u64,
+    /// Pending `NtCallbackReturn` status to be executed at the assembly boundary
+    /// (`nk_syscall_entry` / `nk_trap_common`) once all inner Rust frames have
+    /// returned cleanly (`0` = none, `(1 << 32) | (status as u32)` = pending).
+    pending_cb_return: AtomicU64,
     /// Per-thread synchronization event used by `NtWaitForAlertByThreadId` /
     /// `NtAlertThreadByThreadId` (SRW locks, condition variables, `RtlWaitOnAddress`).
     tid_alert_event: KEVENT,
@@ -816,6 +820,7 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         (&raw mut (*thread).force_iret).write(false);
         (&raw mut (*thread).callback_frame).write(core::ptr::null_mut());
         (&raw mut (*thread).callback_rsp0).write(0);
+        (&raw mut (*thread).pending_cb_return).write(AtomicU64::new(0));
         (&raw mut (*thread).suspend_count).write(AtomicU32::new(0));
         (&raw mut (*thread).queue).write(AtomicPtr::new(core::ptr::null_mut()));
         (&raw mut (*thread).queue_link).write(nk_ntabi::ke::LIST_ENTRY {
@@ -1071,8 +1076,32 @@ pub fn take_force_iret() -> bool {
 #[allow(dead_code)]
 pub fn callback_frame() -> *mut u8 {
     let me = current();
+    if me.is_null() {
+        return core::ptr::null_mut();
+    }
     // SAFETY: `me` is the running thread.
     unsafe { (*me).callback_frame }
+}
+
+/// Record a pending `NtCallbackReturn` status on the running thread so the
+/// syscall assembly exit transfers to `nk_callback_return` only after all
+/// inner Rust frames have returned cleanly (`ARCH-17`).
+pub fn set_pending_callback_return(status: nk_ntabi::status::NTSTATUS) {
+    let me = current();
+    let encoded = (1u64 << 32) | u64::from(status as u32);
+    // SAFETY: `me` is the running thread.
+    unsafe { (*me).pending_cb_return.store(encoded, Ordering::Release) };
+}
+
+/// Consume any pending `NtCallbackReturn` status recorded on the running thread.
+pub fn take_pending_callback_return() -> Option<nk_ntabi::status::NTSTATUS> {
+    let me = current();
+    if me.is_null() {
+        return None;
+    }
+    // SAFETY: `me` is the running thread.
+    let raw = unsafe { (*me).pending_cb_return.swap(0, Ordering::AcqRel) };
+    (raw != 0).then_some((raw as u32) as nk_ntabi::status::NTSTATUS)
 }
 
 /// Set the active `KeUserModeCallback` frame pointer on the running thread.
@@ -2344,7 +2373,8 @@ extern "C" fn start() -> ! {
     if let Some(entry) = entry {
         entry(argument);
     }
-    exit()
+    // SAFETY: thread entry returned cleanly; no Rust guards or stack frames remain live.
+    unsafe { exit() }
 }
 
 /// Let threads of this thread's priority or above run, if any are ready.
@@ -2585,8 +2615,25 @@ pub unsafe fn clear_queue_from_link(link: *mut nk_ntabi::ke::LIST_ENTRY) {
 }
 
 /// End the calling thread.
-pub fn exit() -> ! {
+///
+/// # Safety
+/// The caller must hold zero live NK RAII guards (`live_guards() == 0`),
+/// zero processor spinlock guards, zero ranked passive locks, zero active
+/// `KeUserModeCallback` frames (`callback_frame().is_null()`), and zero
+/// stack-linked objects on any live Rust frame above this call, because
+/// `exit()` switches away permanently without running destructors (`KE-8`, `ARCH-7`).
+pub unsafe fn exit() -> ! {
     irql::expect_passive("thread exit");
+    let live = live_guards();
+    let spin = arch::percpu().spin_guard_depth();
+    let passive = with_passive_ranks(|h| h.depth()).unwrap_or(0);
+    let cb_active = !callback_frame().is_null();
+    if live != 0 || spin != 0 || passive != 0 || cb_active {
+        crate::kd::bugcheck(format_args!(
+            "0x00000139 KERNEL_SECURITY_CHECK_FAILURE: thread::exit with live state \
+             (live_guards={live}, spin_guards={spin}, passive_ranks={passive}, callback_active={cb_active})"
+        ));
+    }
     crate::svc::shadow::on_thread_exit();
     super::queue::thread_exit();
     // SAFETY: cancelling any IRPs queued to this exiting thread at PASSIVE_LEVEL.
