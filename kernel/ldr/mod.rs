@@ -771,7 +771,12 @@ fn refused(name: &str, error: &LoadError) {
 /// refused (`STATUS_IMAGE_ALREADY_LOADED`), as Windows refuses to load a
 /// driver whose image is in memory.
 pub fn load(name: &str, file: &[u8]) -> Result<Image, LoadError> {
-    serialised(|| load_top(name, file)).inspect_err(|error| refused(name, error))
+    let image = serialised(|| load_top(name, file)).inspect_err(|error| refused(name, error))?;
+    if crate::ps::notify::has_image_callbacks() {
+        let wide: Vec<u16> = name.encode_utf16().collect();
+        crate::ps::notify::notify_image_load(&wide, 0, image.base, image.size, true);
+    }
+    Ok(image)
 }
 
 /// Load a top-level driver image and initialise every library loaded on
@@ -799,7 +804,7 @@ fn load_top(name: &str, file: &[u8]) -> Result<Image, LoadError> {
 /// imports from) still has its entry point called as its turn comes.
 /// The library keeps that image.
 pub fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
-    serialised(|| {
+    let image = serialised(|| {
         let module = MODULES.lock().named(name.as_bytes());
         if let Some(module) = module.filter(|m| m.library && !m.unloading) {
             let entry = with_libraries(|libraries| {
@@ -822,7 +827,12 @@ pub fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
         }
         load_top(name, file)
     })
-    .inspect_err(|error| refused(name, error))
+    .inspect_err(|error| refused(name, error))?;
+    if !image.shared && crate::ps::notify::has_image_callbacks() {
+        let wide: Vec<u16> = name.encode_utf16().collect();
+        crate::ps::notify::notify_image_load(&wide, 0, image.base, image.size, true);
+    }
+    Ok(image)
 }
 
 /// Validate PE headers, section alignment, and image size cap (LDR-4).

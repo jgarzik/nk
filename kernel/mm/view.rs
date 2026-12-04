@@ -2910,6 +2910,7 @@ pub fn query_section(
 unsafe fn map_view_objects(
     section_body: *mut section::Section,
     space: &AddressSpace,
+    target_pid: u64,
     base_address: CallerInOut<*mut c_void>,
     zero_bits: usize,
     commit_size: usize,
@@ -2977,6 +2978,18 @@ unsafe fn map_view_objects(
             return st;
         }
     }
+    if crate::ps::notify::has_image_callbacks() {
+        // SAFETY: `section_body` is a live `SECTION_TYPE` kept alive by the caller.
+        if let Some(UserSection::Image(img, _)) = unsafe { section::user_section(section_body) } {
+            crate::ps::notify::notify_image_load(
+                &img.file_name,
+                target_pid,
+                out_base,
+                out_size as usize,
+                false,
+            );
+        }
+    }
     status
 }
 
@@ -3023,11 +3036,13 @@ pub fn map_view_of_section(
         Ok(s) => s,
         Err(st) => return st,
     };
+    let target_pid = target.pid();
     // SAFETY: `sec_ob` keeps the section alive and `target` keeps `space` alive.
     unsafe {
         map_view_objects(
             sec_ob.as_ptr(),
             space,
+            target_pid,
             base_address,
             zero_bits,
             commit_size,
@@ -3750,11 +3765,20 @@ pub unsafe extern "C" fn MmMapViewOfSection(
     let Some(space) = (unsafe { crate::ps::process::address_space(process) }) else {
         return STATUS_INVALID_HANDLE;
     };
+    // SAFETY: `process` is a live `PROCESS_TYPE` object per contract.
+    let target_pid = unsafe {
+        process
+            .cast::<u8>()
+            .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
+            .cast::<u64>()
+            .read_unaligned()
+    };
     // SAFETY: live section & process objects with kernel-mode pointer parameters.
     let st = unsafe {
         map_view_objects(
             section_object,
             space,
+            target_pid,
             CallerInOut::new(base_address, nk_ntabi::io::KERNEL_MODE),
             zero_bits,
             commit_size,

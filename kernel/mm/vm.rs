@@ -117,6 +117,17 @@ impl TargetProcess {
         unsafe { process::address_space(self.proc) }.ok_or(STATUS_INVALID_HANDLE)
     }
 
+    pub(super) fn pid(&self) -> u64 {
+        // SAFETY: `self.proc` is either the current process or kept alive by `self._owned`.
+        unsafe {
+            self.proc
+                .cast::<u8>()
+                .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
+                .cast::<u64>()
+                .read_unaligned()
+        }
+    }
+
     fn is_current(&self) -> bool {
         self.proc == process::PsGetCurrentProcess()
     }

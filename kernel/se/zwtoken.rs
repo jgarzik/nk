@@ -773,7 +773,7 @@ pub fn set_information_token(
             if let Err(st) = token_information.read::<u32>() {
                 return st;
             }
-            STATUS_SUCCESS
+            STATUS_NOT_SUPPORTED
         }
         TOKEN_LINKED_TOKEN => {
             if crate::svc::capture::is_user(mode) {
@@ -804,7 +804,7 @@ pub fn set_information_token(
             if let Err(st) = token_information.read::<u64>() {
                 return st;
             }
-            STATUS_SUCCESS
+            STATUS_NOT_SUPPORTED
         }
         TOKEN_AUDIT_POLICY => {
             // Windows requires `SeTcbPrivilege` to set `TokenAuditPolicy`
@@ -829,7 +829,7 @@ pub fn set_information_token(
             {
                 return st;
             }
-            STATUS_SUCCESS
+            STATUS_NOT_SUPPORTED
         }
         _ => STATUS_INVALID_INFO_CLASS,
     }
