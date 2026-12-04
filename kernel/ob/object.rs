@@ -2949,13 +2949,6 @@ impl<T: TypedBody> ObRef<T> {
         self.0.cast()
     }
 
-    /// Increment the object's reference count and return another owned handle.
-    pub fn clone_ref(&self) -> Self {
-        // SAFETY: `self` owns a live reference, so `pointer_count >= 1`.
-        unsafe { reference(self.0) };
-        Self(self.0, core::marker::PhantomData)
-    }
-
     /// Hand the owned reference on as a typed raw pointer.
     #[inline(always)]
     pub fn into_typed_raw(self) -> *mut T {
@@ -2972,7 +2965,16 @@ impl<T: TypedBody> ObRef<T> {
     }
 }
 
-impl<T: TypedBody> Clone for ObRef<T> {
+impl<T> ObRef<T> {
+    /// Increment the object's reference count and return another owned handle.
+    pub fn clone_ref(&self) -> Self {
+        // SAFETY: `self` owns a live reference, so `pointer_count >= 1`.
+        unsafe { reference(self.0) };
+        Self(self.0, core::marker::PhantomData)
+    }
+}
+
+impl<T> Clone for ObRef<T> {
     fn clone(&self) -> Self {
         self.clone_ref()
     }

@@ -3,8 +3,8 @@
 
 use super::attr::{CapturedSendAttrs, capture_send_attrs, write_recv_attrs};
 use super::{
-    AlpcPort, KernelMessage, KernelReplyOutcome, MAX_INLINE_MSG, ReadyWake, STATE, SendRef,
-    WaiterEvent, alpc_err, capture_current_sender, current_ids, lookup_delivered_sender,
+    AlpcPort, KernelMessage, KernelReplyOutcome, MAX_INLINE_MSG, ReadyWake, STATE, WaiterEvent,
+    alpc_err, capture_current_sender, current_ids, lookup_delivered_sender,
     record_delivered_sender, ref_port, release_delivered_reply, release_handle_transfer,
     release_handle_transfers, remove_delivered_sender, remove_delivered_sender_if_owned,
 };
@@ -257,7 +257,7 @@ pub(super) fn send_wait_receive_core(
             // - Otherwise `caller_eff_level` caps the port's configured level.
             let (max_imp, imp_override) = if let Some((sec_tok, imp, from_ctx)) = sec_override {
                 if let Some(t) = sec_tok {
-                    sender_snap.token = Some(SendRef::from_obref(t));
+                    sender_snap.token = Some(t);
                 }
                 let clamped = if from_ctx {
                     imp.min(3)

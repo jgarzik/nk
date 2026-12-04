@@ -6,7 +6,7 @@ use super::attr::{CapturedSendAttrs, capture_send_attrs, write_recv_attrs};
 use super::msg::{capture_port_message, write_port_message};
 use super::{
     AlpcPort, AlpcSection, KernelMessage, KernelReplyOutcome, MAX_PORT_SECTIONS, PORT_ALL_ACCESS,
-    PORT_CONNECT, ReadyWake, STATE, SendRef, WaiterEvent, alloc_port_object, alpc_err,
+    PORT_CONNECT, ReadyWake, STATE, WaiterEvent, alloc_port_object, alpc_err,
     capture_current_sender, current_ids, open_port_handle, ref_port, release_handle_transfer,
     release_handle_transfers, remove_delivered_sender, remove_delivered_sender_if_owned,
     rollback_port,
@@ -252,8 +252,7 @@ pub(super) fn connect_core(req: ConnectRequest<'_>) -> Result<ConnectedPort, NTS
     // Clamp requested QoS impersonation level to caller's effective level (`SEC-1`).
     let eff_imp = qos_imp.min(3).min(sender_snap.effective_level);
     let mut sender_slot = Some(sender_snap);
-    let mut pending_client_sec =
-        client_section.map(|(r, off, sz)| (SendRef::from_obref(r), off, sz));
+    let mut pending_client_sec = client_section;
 
     let begin_res: Result<(PortId, MessageId, Option<u64>, ReadyWake), NTSTATUS> = {
         let mut st = STATE.lock();
@@ -824,8 +823,8 @@ pub(crate) fn alpc_set_information(
                     Ok(r) => r,
                     Err(st) => return st,
                 };
-                let sr = SendRef::from_obref(iocp_ref.into_untyped());
-                let addr = sr.raw_addr();
+                let sr = iocp_ref.into_untyped();
+                let addr = sr.body().expose_provenance();
                 (Some((addr, info.CompletionKey.addr())), Some(sr))
             };
 
@@ -890,8 +889,8 @@ pub(crate) fn alpc_set_information(
                     return STATUS_OBJECT_TYPE_MISMATCH;
                 }
                 // SAFETY: verified live `CALLBACK_TYPE` object; take a reference.
-                let sr = SendRef::from_obref(unsafe { ObRef::new(cb_body) });
-                let addr = sr.raw_addr();
+                let sr = unsafe { ObRef::new(cb_body) };
+                let addr = sr.body().expose_provenance();
                 (Some((addr, info.CallbackContext.addr())), Some(sr))
             };
 

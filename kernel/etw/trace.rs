@@ -96,40 +96,12 @@ unsafe impl object::TypedBody for EtwConsumerObject {
 // SAFETY: `EtwConsumerObject` contains a single immutable `u64` written once at creation.
 unsafe impl object::SafeBody for EtwConsumerObject {}
 
-/// Owned object reference (`EVENT_TYPE` or `PROCESS_TYPE`) stored under `TRACE_STATE`.
-struct OwnedObRef<T: object::TypedBody>(usize, core::marker::PhantomData<fn() -> T>);
-
-impl<T: object::TypedBody> OwnedObRef<T> {
-    fn from_typed(r: ObRef<T>) -> Self {
-        Self(
-            r.into_typed_raw().expose_provenance(),
-            core::marker::PhantomData,
-        )
-    }
-
-    fn clone_typed(&self) -> ObRef<T> {
-        // SAFETY: `self.0` holds a live referenced `T::TYPE` object under `TRACE_STATE`.
-        unsafe { ObRef::new_typed(core::ptr::with_exposed_provenance_mut(self.0)) }
-    }
-}
-
-impl<T: object::TypedBody> Drop for OwnedObRef<T> {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            // SAFETY: owns one reference from `ObRef::into_typed_raw`.
-            unsafe {
-                crate::ob::object::dereference(core::ptr::with_exposed_provenance_mut(self.0))
-            };
-        }
-    }
-}
-
 #[allow(dead_code)]
 struct RealtimeConsumer {
     consumer_id: u64,
     pid: u64,
     logger_id: u16,
-    process: OwnedObRef<crate::ps::process::Process>,
+    process: ObRef<crate::ps::process::Process>,
     reserve_ptr: u64,
     reserve_size: u32,
     bitmap_ptr: u64,
@@ -137,8 +109,8 @@ struct RealtimeConsumer {
     buffer_count_ptr: u64,
     events_lost_ptr: u64,
     buffers_lost_ptr: u64,
-    disconnect_event: Option<OwnedObRef<KEVENT>>,
-    data_available_event: Option<OwnedObRef<KEVENT>>,
+    disconnect_event: Option<ObRef<KEVENT>>,
+    data_available_event: Option<ObRef<KEVENT>>,
     seq: u64,
 }
 
@@ -182,7 +154,7 @@ struct UserRegEntry {
 
 struct ProcNotifState {
     pid: u64,
-    event: Option<OwnedObRef<KEVENT>>,
+    event: Option<ObRef<KEVENT>>,
     queue: VecDeque<Vec<u8>>,
 }
 
@@ -284,7 +256,7 @@ unsafe extern "C" fn delete_etw_consumer(obj: *mut c_void) {
             .position(|c| c.consumer_id == consumer_id)
         {
             let c = g.consumers.swap_remove(pos);
-            let ev = c.disconnect_event.as_ref().map(OwnedObRef::clone_typed);
+            let ev = c.disconnect_event.as_ref().map(ObRef::clone_ref);
             if g.consumers.is_empty() {
                 g.consumers.shrink_to_fit();
             }
@@ -621,7 +593,7 @@ fn handle_logger_control(
                             if g.consumers[i].logger_id == removed.logger_id {
                                 let c = g.consumers.swap_remove(i);
                                 if let Some(ref ev) = c.disconnect_event {
-                                    to_signal.push(ev.clone_typed());
+                                    to_signal.push(ev.clone_ref());
                                 }
                                 dropped_consumers.push(c);
                             } else {
@@ -671,7 +643,7 @@ fn handle_logger_control(
         }
     };
 
-    // Drop removed `RealtimeConsumer`s (and their `OwnedObRef`s) outside `TRACE_STATE`.
+    // Drop removed `RealtimeConsumer`s (and their `ObRef`s) outside `TRACE_STATE`.
     drop(dropped_consumers);
     if !to_signal.is_empty() {
         signal_events(to_signal);
@@ -746,13 +718,13 @@ fn handle_realtime_connect(
     }
     let hmode = capture::handle_mode(mode);
 
-    let ref_event = |h: u64| -> Result<Option<OwnedObRef<KEVENT>>, NTSTATUS> {
+    let ref_event = |h: u64| -> Result<Option<ObRef<KEVENT>>, NTSTATUS> {
         if h == 0 {
             return Ok(None);
         }
         let (obj, _) =
             handle::reference_typed::<KEVENT>(nk_ntabi::ob::Handle::from_u64(h), 0x2, hmode)?;
-        Ok(Some(OwnedObRef::from_typed(obj)))
+        Ok(Some(obj))
     };
     let disconnect_event = match ref_event(disc_h) {
         Ok(e) => e,
@@ -828,7 +800,7 @@ fn handle_realtime_connect(
 
     let proc_ptr = crate::ps::process::PsGetCurrentProcess();
     // SAFETY: current process is live; take a counted `ObRef<Process>`.
-    let proc_ref = OwnedObRef::from_typed(unsafe { ObRef::new_typed(proc_ptr) });
+    let proc_ref = unsafe { ObRef::new_typed(proc_ptr) };
     let insert_res = {
         let mut g = TRACE_STATE.lock();
         if let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) {
@@ -926,7 +898,7 @@ fn handle_realtime_disconnect(
             {
                 let c = g.consumers.swap_remove(i);
                 if let Some(ref ev) = c.disconnect_event {
-                    wakes.push(ev.clone_typed());
+                    wakes.push(ev.clone_ref());
                 }
                 removed.push(c);
             } else {
@@ -985,7 +957,7 @@ fn handle_register_proc_event(
             } else {
                 let has_pending = !pe.queue.is_empty();
                 let wake = has_pending.then(|| ev_obj.clone());
-                pe.event = Some(OwnedObRef::from_typed(ev_obj));
+                pe.event = Some(ev_obj);
                 Ok(wake)
             }
         } else {
@@ -1140,7 +1112,7 @@ fn handle_register_um_guid(
             g.procs
                 .iter()
                 .find(|p| p.pid == pid)
-                .and_then(|pe| pe.event.as_ref().map(OwnedObRef::clone_typed))
+                .and_then(|pe| pe.event.as_ref().map(ObRef::clone_ref))
         } else {
             None
         }
@@ -1207,7 +1179,7 @@ fn handle_receive_notification(
             let mut g = TRACE_STATE.lock();
             if let Some(pe) = g.try_proc_entry_mut(pid) {
                 pe.queue.push_front(pkt);
-                pe.event.as_ref().map(OwnedObRef::clone_typed)
+                pe.event.as_ref().map(ObRef::clone_ref)
             } else {
                 None
             }
@@ -1353,7 +1325,7 @@ fn handle_send_notification(
                 if let Some(pe) = g.procs.iter().find(|p| p.pid == pid)
                     && let Some(ref ev) = pe.event
                 {
-                    wakes.push(ev.clone_typed());
+                    wakes.push(ev.clone_ref());
                 }
             }
             (targets.len() as u32, wakes)
@@ -1775,13 +1747,13 @@ pub fn trace_event(
                         logger_id: lid,
                         buf_size_bytes: buf_sz,
                         seq: c.seq,
-                        proc_ref: c.process.clone_typed(),
+                        proc_ref: c.process.clone_ref(),
                         reserve_ptr: c.reserve_ptr,
                         reserve_size: c.reserve_size,
                         bitmap_ptr: c.bitmap_ptr,
                         list_head_ptr: c.buffer_list_head_ptr,
                         buf_cnt_ptr: c.buffer_count_ptr,
-                        data_ev: c.data_available_event.as_ref().map(OwnedObRef::clone_typed),
+                        data_ev: c.data_available_event.as_ref().map(ObRef::clone_ref),
                     });
                 }
             }

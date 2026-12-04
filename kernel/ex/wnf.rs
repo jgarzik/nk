@@ -82,34 +82,9 @@ struct UserWnfSub {
     pending_mask: u32,
 }
 
-/// Thread-safe owned `KEVENT` object reference stored in `WnfTable`.
-struct EventRef(usize);
-
-impl EventRef {
-    fn from_obref(r: ObRef<nk_ntabi::ke::KEVENT>) -> Self {
-        Self(r.into_typed_raw().expose_provenance())
-    }
-
-    fn clone_obref(&self) -> ObRef<nk_ntabi::ke::KEVENT> {
-        // SAFETY: `self.0` holds a live referenced `EVENT_TYPE` object under `WNF_TABLE`.
-        unsafe { ObRef::new_typed(core::ptr::with_exposed_provenance_mut(self.0)) }
-    }
-}
-
-impl Drop for EventRef {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            // SAFETY: owns one reference from `ObRef::into_raw`.
-            unsafe {
-                crate::ob::object::dereference(core::ptr::with_exposed_provenance_mut(self.0))
-            };
-        }
-    }
-}
-
 struct ProcWnfEvent {
     pid: u64,
-    event: EventRef,
+    event: ObRef<KEVENT>,
 }
 
 struct WnfTable {
@@ -131,7 +106,7 @@ impl WnfTable {
         self.proc_events
             .iter()
             .find(|p| p.pid == pid)
-            .map(|p| p.event.clone_obref())
+            .map(|p| p.event.clone_ref())
     }
 
     fn shrink_if_empty(&mut self) {
@@ -1103,11 +1078,10 @@ pub extern "C" fn NtSetWnfProcessNotificationEvent(notification_event: Handle) -
         let mut g = WNF_TABLE.lock();
         let has_pending = g.subs.iter().any(|s| s.pid == pid && s.pending_mask != 0);
         let wake = has_pending.then(|| ev_ref.clone_ref());
-        let new_er = EventRef::from_obref(ev_ref);
         let old = if let Some(slot) = g.proc_events.iter_mut().find(|p| p.pid == pid) {
-            Some(core::mem::replace(&mut slot.event, new_er))
+            Some(core::mem::replace(&mut slot.event, ev_ref))
         } else {
-            g.proc_events.push(ProcWnfEvent { pid, event: new_er });
+            g.proc_events.push(ProcWnfEvent { pid, event: ev_ref });
             None
         };
         (old, wake)

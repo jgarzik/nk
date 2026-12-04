@@ -127,18 +127,8 @@ const _: () = {
 
 /// Owned IOCP reference stored inside `JobInner`.
 struct IocpBinding {
-    body: usize,
+    port: ObRef<completion::IoCompletion>,
     key: usize,
-}
-
-impl Drop for IocpBinding {
-    fn drop(&mut self) {
-        if self.body != 0 {
-            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(self.body);
-            // SAFETY: `IocpBinding` owns one reference to `IO_COMPLETION_TYPE`.
-            unsafe { object::dereference(ptr) };
-        }
-    }
 }
 
 struct JobInner {
@@ -379,9 +369,7 @@ fn post_job_msg(iocp: Option<(ObRef<completion::IoCompletion>, usize)>, msg: usi
 
 fn clone_iocp(inner: &JobInner) -> Option<(ObRef<completion::IoCompletion>, usize)> {
     let b = inner.iocp.as_ref()?;
-    let ptr = core::ptr::with_exposed_provenance_mut::<completion::IoCompletion>(b.body);
-    // SAFETY: `IocpBinding` holds a live reference while `inner` is locked.
-    unsafe { Some((ObRef::new_typed(ptr), b.key)) }
+    Some((b.port.clone_ref(), b.key))
 }
 
 /// Assign `proc_body` (`EPROCESS`) to `job` (`Job`). Used by both
@@ -871,7 +859,7 @@ pub(crate) fn set_information_job_object(
                     Err(st) => return st,
                 };
                 Some(IocpBinding {
-                    body: port_ref.into_typed_raw().expose_provenance(),
+                    port: port_ref,
                     key: assoc.completion_key.addr(),
                 })
             };

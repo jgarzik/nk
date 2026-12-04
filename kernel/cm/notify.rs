@@ -65,9 +65,9 @@ struct Telling {
     status_block: usize,
     /// Referenced owning `EPROCESS` for `status_block` so `tell` attaches to
     /// the watcher's address space before writing a user-mode `IO_STATUS_BLOCK`.
-    process: usize,
+    process: Option<object::ObRef<crate::ps::process::Process>>,
     /// The caller's event, an object referenced for the watch.
-    event: usize,
+    event: Option<object::ObRef<KEVENT>>,
     /// The caller's `WORK_QUEUE_ITEM`, and the queue it goes on.
     work_item: usize,
     queue: u32,
@@ -118,27 +118,21 @@ unsafe fn tell(telling: Telling, status: NTSTATUS) {
             };
             let ptr =
                 core::ptr::with_exposed_provenance_mut::<IO_STATUS_BLOCK>(telling.status_block);
-            if telling.process != 0 {
-                let proc_ptr = core::ptr::with_exposed_provenance_mut::<u8>(telling.process);
-                if crate::ps::process::PsGetCurrentProcess().cast::<u8>() == proc_ptr {
+            if let Some(ref proc_ref) = telling.process {
+                let proc_ptr = proc_ref.as_ptr();
+                if crate::ps::process::PsGetCurrentProcess() == proc_ptr {
                     let _ = crate::svc::capture::write_iosb(ptr, iosb, nk_ntabi::io::USER_MODE);
                 } else {
-                    crate::ps::process::with_attached_process_ptr(proc_ptr.cast(), || {
+                    crate::ps::process::with_attached_process_ptr(proc_ptr, || {
                         let _ = crate::svc::capture::write_iosb(ptr, iosb, nk_ntabi::io::USER_MODE);
                     });
                 }
-                object::dereference(proc_ptr);
             } else {
                 let _ = crate::svc::capture::write_iosb(ptr, iosb, nk_ntabi::io::USER_MODE);
             }
-        } else if telling.process != 0 {
-            let proc_ptr = core::ptr::with_exposed_provenance_mut::<u8>(telling.process);
-            object::dereference(proc_ptr);
         }
-        if telling.event != 0 {
-            let event = core::ptr::with_exposed_provenance_mut::<u8>(telling.event);
-            wait::KeSetEvent(event.cast(), 0, 0);
-            object::dereference(event);
+        if let Some(ref event) = telling.event {
+            wait::KeSetEvent(event.as_ptr(), 0, 0);
         }
         if let Some(ref sync) = telling.sync {
             wait::KeSetEvent(sync.ev.get(), 0, 0);
@@ -274,17 +268,12 @@ pub(crate) fn notify_change_key(
         return STATUS_INVALID_PARAMETER;
     }
     let event = if event.is_null() {
-        core::ptr::null_mut()
+        None
     } else {
-        match handle::reference_for(
-            event.as_u64(),
-            Some(&raw const object::EVENT_TYPE),
-            0x2,
-            handle_mode,
-        ) {
-            // The watch's reference from here: given up when it fires
-            // or goes.
-            Ok((body, _)) => body.into_raw(),
+        match handle::reference_typed::<KEVENT>(event, 0x2, handle_mode) {
+            // The watch's reference from here: dropped automatically when
+            // `Telling` completes or fails to register.
+            Ok((ev, _)) => Some(ev),
             Err(status) => return status,
         }
     };
@@ -297,18 +286,14 @@ pub(crate) fn notify_change_key(
             subtree: watch_tree != 0,
             what: Telling {
                 status_block: 0,
-                process: 0,
-                event: event.expose_provenance(),
+                process: None,
+                event,
                 work_item: 0,
                 queue: 0,
                 sync: Some(sync.clone()),
             },
         };
         if WATCHES.lock().add(watch).is_err() {
-            if !event.is_null() {
-                // SAFETY: the reference taken above.
-                unsafe { object::dereference(event) };
-            }
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         // SAFETY: `sync` is heap-allocated and kept alive by `Arc` even if
@@ -348,14 +333,11 @@ pub(crate) fn notify_change_key(
     } else {
         work_item.expose_provenance()
     };
-    let async_process = if is_user && !status_block.is_null() {
-        let p = crate::ps::process::PsGetCurrentProcess().cast::<u8>();
-        // SAFETY: `p` is the live calling `EPROCESS`; reference is released by `tell` or error path.
-        unsafe { object::reference(p) };
-        p.expose_provenance()
-    } else {
-        0
-    };
+    let async_process = (is_user && !status_block.is_null()).then(|| {
+        let p = crate::ps::process::PsGetCurrentProcess();
+        // SAFETY: `p` is the live calling `EPROCESS`.
+        unsafe { object::ObRef::new_typed(p) }
+    });
     let watch = Watch {
         key: held.key().index(),
         owner: held.body().addr(),
@@ -364,7 +346,7 @@ pub(crate) fn notify_change_key(
         what: Telling {
             status_block: async_status_block,
             process: async_process,
-            event: event.expose_provenance(),
+            event,
             work_item: async_work_item,
             // A `WORK_QUEUE_TYPE`, passed in a pointer's place.
             queue: queue.addr() as u32,
@@ -374,19 +356,7 @@ pub(crate) fn notify_change_key(
     let added = WATCHES.lock().add(watch);
     match added {
         Ok(()) => STATUS_PENDING,
-        Err(_) => {
-            if !event.is_null() {
-                // SAFETY: the reference taken above.
-                unsafe { object::dereference(event) };
-            }
-            if async_process != 0 {
-                // SAFETY: the process reference taken above.
-                unsafe {
-                    object::dereference(core::ptr::with_exposed_provenance_mut(async_process));
-                }
-            }
-            STATUS_INSUFFICIENT_RESOURCES
-        }
+        Err(_) => STATUS_INSUFFICIENT_RESOURCES,
     }
 }
 

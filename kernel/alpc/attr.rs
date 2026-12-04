@@ -4,8 +4,8 @@
 use super::{
     AlpcSection, DeliveredHandle, KernelMessage, MAX_ALPC_RESERVES, MAX_ALPC_SECTION_SIZE,
     MAX_PORT_SEC_CTXS, MAX_PORT_SECTIONS, PAGE_READWRITE, SECTION_MAP_READ, SECTION_MAP_WRITE,
-    STATE, SecCtx, SendRef, alpc_object_type_code, attach_delivered_handles,
-    capture_current_sender, ref_port, release_handle_transfer, release_handle_transfers,
+    STATE, SecCtx, alpc_object_type_code, attach_delivered_handles, capture_current_sender,
+    ref_port, release_handle_transfer, release_handle_transfers,
 };
 use crate::mm::view;
 use crate::ob::object::ObRef;
@@ -67,10 +67,7 @@ pub(super) fn capture_send_attrs(
                     .iter()
                     .find(|c| c.handle == s.ContextHandle)
                     .map(|ctx| {
-                        let tok = ctx.token.as_ref().map(|sr| {
-                            // SAFETY: `sr` holds a live reference under `STATE`.
-                            unsafe { ObRef::new(sr.body()) }
-                        });
+                        let tok = ctx.token.as_ref().map(ObRef::clone_ref);
                         (tok, ctx.impersonation_level, true)
                     })
             })
@@ -377,7 +374,7 @@ pub(super) fn map_alpc_section_into_current(
                     (
                         owner_pid,
                         // SAFETY: `sec.section` is live under `STATE`.
-                        unsafe { ObRef::new(sec.section.body()) },
+                        sec.section.clone_ref(),
                         sec.offset,
                         sec.size,
                         sec.writable,
@@ -495,8 +492,8 @@ pub(crate) fn alpc_create_port_section(
         }
     };
 
-    let sec_send = SendRef::from_obref(sec_ref.into_untyped());
-    let insert_res: Result<u64, (NTSTATUS, SendRef)> = {
+    let sec_send = sec_ref.into_untyped();
+    let insert_res: Result<u64, (NTSTATUS, ObRef)> = {
         let mut st = STATE.lock();
         let next_id = st.next_section_id;
         match st.engine.port_meta_mut(port_id) {
@@ -709,7 +706,7 @@ pub(crate) fn alpc_create_security_context(
     let captured = capture_current_sender();
     let imp_level = req_imp.min(captured.effective_level);
     let tok_ref = captured.token;
-    let insert_res: Result<usize, (NTSTATUS, Option<SendRef>)> = {
+    let insert_res: Result<usize, (NTSTATUS, Option<ObRef>)> = {
         let mut st = STATE.lock();
         let next_id = st.next_sec_id;
         match st.engine.port_meta_mut(port_id) {

@@ -192,38 +192,9 @@ impl AlpcPort {
     }
 }
 
-/// Thread-safe owned reference to a kernel object stored inside `AlpcState`.
-///
-/// Must ALWAYS be dropped outside `STATE.lock()` and `DELIVERED_SENDERS.lock()`.
-pub(super) struct SendRef(usize);
-
-impl SendRef {
-    pub(super) fn from_obref(r: ObRef) -> Self {
-        Self(r.into_raw().expose_provenance())
-    }
-
-    pub(super) fn body(&self) -> *mut u8 {
-        core::ptr::with_exposed_provenance_mut(self.0)
-    }
-
-    pub(super) fn raw_addr(&self) -> usize {
-        self.0
-    }
-}
-
-impl Drop for SendRef {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            let ptr = self.body();
-            // SAFETY: `SendRef` owns one reference from `ObRef::into_raw`.
-            unsafe { object::dereference(ptr) };
-        }
-    }
-}
-
 pub(super) struct AlpcSection {
     pub(super) id: u64,
-    pub(super) section: SendRef,
+    pub(super) section: ObRef,
     pub(super) offset: u64,
     pub(super) size: usize,
     pub(super) writable: bool,
@@ -232,13 +203,13 @@ pub(super) struct AlpcSection {
 
 pub(super) struct SecCtx {
     pub(super) handle: usize,
-    pub(super) token: Option<SendRef>,
+    pub(super) token: Option<ObRef>,
     pub(super) impersonation_level: u32,
 }
 
 /// Kernel metadata owned directly by each [`nk_alpc::Engine`] port entry.
 ///
-/// Returned by [`Engine::remove_port`] on port deletion so every `SendRef`
+/// Returned by [`Engine::remove_port`] on port deletion so every `ObRef`
 /// (sections, security contexts, IOCP, callback) drops outside `STATE.lock()`.
 #[derive(Default)]
 pub(super) struct PortMeta {
@@ -246,9 +217,9 @@ pub(super) struct PortMeta {
     /// attaches it, cleared when removed in `deleted`).
     pub(super) body: usize,
     /// Owned reference to the associated `IO_COMPLETION_TYPE` object, if any.
-    pub(super) iocp_ref: Option<SendRef>,
+    pub(super) iocp_ref: Option<ObRef>,
     /// Owned reference to the associated `CALLBACK_TYPE` object, if any.
-    pub(super) callback_ref: Option<SendRef>,
+    pub(super) callback_ref: Option<ObRef>,
     /// Port sections created on this port (`NtAlpcCreatePortSection`).
     pub(super) sections: Vec<AlpcSection>,
     /// Resource reserves created on this port (`(reserve_id, message_size)`).
@@ -261,9 +232,9 @@ pub(super) struct PortMeta {
 /// thread (preventing PID/TID reuse hazards and preserving effective
 /// impersonation level, `SEC-1` / `SEC-8`).
 pub(super) struct CapturedSender {
-    pub(super) token: Option<SendRef>,
-    pub(super) process: Option<SendRef>,
-    pub(super) thread: Option<SendRef>,
+    pub(super) token: Option<ObRef>,
+    pub(super) process: Option<ObRef>,
+    pub(super) thread: Option<ObRef>,
     /// Effective impersonation ceiling of the sending thread: the thread's
     /// active impersonation level when impersonating, or `3` (`Delegation`)
     /// when acting under its primary token.
@@ -289,7 +260,7 @@ pub(super) fn capture_current_sender() -> CapturedSender {
             } else {
                 (primary, 3u32)
             };
-            let held = (!eff.is_null()).then(|| SendRef::from_obref(ObRef::new(eff.cast())));
+            let held = (!eff.is_null()).then(|| ObRef::new(eff.cast()));
             crate::se::token::SeReleaseSubjectContext(subject.as_mut_ptr());
             (held, level)
         }
@@ -298,10 +269,10 @@ pub(super) fn capture_current_sender() -> CapturedSender {
     };
     let process = (!cur_proc.is_null())
         // SAFETY: current process is live for the duration of this call.
-        .then(|| SendRef::from_obref(unsafe { ObRef::new(cur_proc.cast()) }));
+        .then(|| unsafe { ObRef::new(cur_proc.cast()) });
     let thread = (!cur_thread.is_null())
         // SAFETY: current thread is live for the duration of this call.
-        .then(|| SendRef::from_obref(unsafe { ObRef::new(cur_thread.cast()) }));
+        .then(|| unsafe { ObRef::new(cur_thread.cast()) });
     CapturedSender {
         token,
         process,
@@ -333,9 +304,9 @@ struct DeliveredSender {
     tid: usize,
     impersonation_level: u32,
     expects_reply: bool,
-    sender_token: Option<SendRef>,
-    sender_process: Option<SendRef>,
-    sender_thread: Option<SendRef>,
+    sender_token: Option<ObRef>,
+    sender_process: Option<ObRef>,
+    sender_thread: Option<ObRef>,
     handles: Vec<DeliveredHandle>,
 }
 
@@ -639,18 +610,9 @@ pub(super) fn lookup_delivered_sender(caller_port: PortId, msg_id: u32) -> Optio
     let (recv_port, snap) = {
         let tbl = DELIVERED_SENDERS.read();
         let d = tbl.entries.get(&msg_id)?;
-        let tok = d.sender_token.as_ref().map(|sr| {
-            // SAFETY: `sr` holds a live reference while `DELIVERED_SENDERS` is read-locked.
-            unsafe { ObRef::new(sr.body()) }
-        });
-        let proc_ref = d.sender_process.as_ref().map(|sr| {
-            // SAFETY: `sr` holds a live reference while `DELIVERED_SENDERS` is read-locked.
-            unsafe { ObRef::new(sr.body()) }
-        });
-        let thr_ref = d.sender_thread.as_ref().map(|sr| {
-            // SAFETY: `sr` holds a live reference while `DELIVERED_SENDERS` is read-locked.
-            unsafe { ObRef::new(sr.body()) }
-        });
+        let tok = d.sender_token.as_ref().map(ObRef::clone_ref);
+        let proc_ref = d.sender_process.as_ref().map(ObRef::clone_ref);
+        let thr_ref = d.sender_thread.as_ref().map(ObRef::clone_ref);
         (
             d.receiving_port,
             SenderSnapshot {
