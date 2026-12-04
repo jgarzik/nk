@@ -937,8 +937,11 @@ pub(crate) fn load_key_ex(
     _event: Handle,
     desired_access: u32,
     root_handle: capture::CallerOut<Handle>,
-    _io_status: capture::CallerOutBuf,
+    io_status: capture::Unsupported,
 ) -> NTSTATUS {
+    if let Err(st) = io_status.reject_if_present() {
+        return st;
+    }
     let st = load_key2(target_key, source_file, flags);
     if !nt_success(st) {
         return st;
@@ -955,13 +958,17 @@ pub(crate) fn load_key3(
     target_key: capture::CallerIn<OBJECT_ATTRIBUTES>,
     source_file: capture::CallerIn<OBJECT_ATTRIBUTES>,
     flags: u32,
-    _load_parameters: capture::CallerInBuf,
-    _load_parameter_count: u32,
+    load_parameters: capture::Unsupported,
+    load_parameter_count: u32,
     desired_access: u32,
     root_handle: capture::CallerOut<Handle>,
     _reserved: u32,
 ) -> NTSTATUS {
-    let mode = target_key.mode();
+    if load_parameter_count != 0
+        && let Err(st) = load_parameters.reject_if_present()
+    {
+        return st;
+    }
     load_key_ex(
         target_key,
         source_file,
@@ -970,7 +977,7 @@ pub(crate) fn load_key3(
         Handle::NULL,
         desired_access,
         root_handle,
-        capture::CallerOutBuf::null(mode),
+        capture::Unsupported::absent(),
     )
 }
 

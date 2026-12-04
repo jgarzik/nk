@@ -518,13 +518,13 @@ pub extern "C" fn NtSetDebugFilterState(
 /// `NtSystemDebugControl` (slot 445, 6 args / 2 stack): no kernel debugger is
 /// attached; returns `STATUS_DEBUGGER_INACTIVE`.
 #[allow(non_snake_case)]
-pub extern "C" fn NtSystemDebugControl(
+pub fn NtSystemDebugControl(
     _command: u32,
-    _input_buffer: *const core::ffi::c_void,
+    _input_buffer: crate::svc::capture::Unsupported,
     _input_buffer_length: u32,
-    _output_buffer: *mut core::ffi::c_void,
+    _output_buffer: crate::svc::capture::Unsupported,
     _output_buffer_length: u32,
-    _return_length: *mut u32,
+    _return_length: crate::svc::capture::Unsupported,
 ) -> nk_ntabi::status::NTSTATUS {
     nk_ntabi::status::STATUS_DEBUGGER_INACTIVE
 }

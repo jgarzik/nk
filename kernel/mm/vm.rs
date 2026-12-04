@@ -1404,7 +1404,7 @@ pub fn protect_virtual_memory(
 /// [`NtQueryVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryvirtualmemory).
 pub fn query_virtual_memory(
     process_handle: nk_ntabi::ob::Handle,
-    base_address: *const c_void,
+    base_address: capture::UserVa,
     memory_information_class: u32,
     memory_information: CallerInOutBuf,
     memory_information_length: usize,
@@ -2004,7 +2004,7 @@ fn arm_write_watch_pte(space: &AddressSpace, va: u64, pte: u64) -> (bool, bool) 
 pub fn get_write_watch(
     process_handle: nk_ntabi::ob::Handle,
     flags: u32,
-    base_address: *mut c_void,
+    base_address: capture::UserVa,
     region_size: usize,
     user_address_array: CallerOutBuf,
     entries_in_user_address_array: CallerInOut<usize>,
@@ -2113,9 +2113,9 @@ pub fn get_write_watch(
 
 /// [`NtResetWriteWatch`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-resetwritewatch):
 /// reset the write-tracking state for pages in `[base_address, base_address + region_size)`.
-pub extern "C" fn NtResetWriteWatch(
+pub fn NtResetWriteWatch(
     process_handle: nk_ntabi::ob::Handle,
-    base_address: *mut c_void,
+    base_address: capture::UserVa,
     region_size: usize,
 ) -> NTSTATUS {
     if region_size == 0 {
@@ -2226,7 +2226,7 @@ pub fn open_partition(
 /// [`NtReadVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-readprocessmemory).
 pub fn read_virtual_memory(
     process_handle: nk_ntabi::ob::Handle,
-    base_address: *const c_void,
+    base_address: capture::UserVa,
     buffer: CallerOutBuf,
     number_of_bytes_to_read: usize,
     number_of_bytes_read: CallerOut<usize>,
@@ -2288,7 +2288,7 @@ pub fn read_virtual_memory(
 /// [`NtWriteVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-writeprocessmemory).
 pub fn write_virtual_memory(
     process_handle: nk_ntabi::ob::Handle,
-    base_address: *mut c_void,
+    base_address: capture::UserVa,
     buffer: CallerInBuf,
     number_of_bytes_to_write: usize,
     number_of_bytes_written: CallerOut<usize>,
@@ -3452,9 +3452,9 @@ pub(crate) unsafe fn atomic_and_u32(
 
 /// `NtFlushInstructionCache`: synchronize instruction and data caches for
 /// `[base_address, base_address + length)` in `process_handle` (`ARCH-C4`).
-pub extern "C" fn NtFlushInstructionCache(
+pub fn NtFlushInstructionCache(
     process_handle: nk_ntabi::ob::Handle,
-    base_address: *const c_void,
+    base_address: capture::UserVa,
     length: usize,
 ) -> NTSTATUS {
     use nk_mm::pt::Arch;

@@ -1356,8 +1356,8 @@ pub fn create_thread_ex(
     desired_access: u32,
     object_attributes: capture::CallerIn<OBJECT_ATTRIBUTES>,
     process_handle: nk_ntabi::ob::Handle,
-    start_routine: *mut c_void,
-    argument: *mut c_void,
+    start_routine: capture::UserVa,
+    argument: capture::UserVa,
     create_flags: u32,
     _zero_bits: usize,
     stack_size: usize,
@@ -1576,9 +1576,9 @@ pub fn resume_thread(
 }
 
 /// `NtSuspendThread`: stub returning `STATUS_NOT_IMPLEMENTED` for active threads.
-pub extern "C" fn NtSuspendThread(
+pub fn NtSuspendThread(
     _thread_handle: nk_ntabi::ob::Handle,
-    _previous_suspend_count: *mut u32,
+    _previous_suspend_count: capture::CallerOut<u32>,
 ) -> NTSTATUS {
     STATUS_NOT_IMPLEMENTED
 }

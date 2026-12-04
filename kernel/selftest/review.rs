@@ -1989,8 +1989,13 @@ fn se_filter_token() -> Result<(), &'static str> {
         if !priv_ok {
             return Err("NtFilterToken(DISABLE_MAX_PRIVILEGE) did not strip privileges");
         }
-        if NtSetCachedSigningLevel(0, 8, core::ptr::null_mut(), 0, nk_ntabi::ob::Handle::NULL)
-            != STATUS_NOT_SUPPORTED
+        if NtSetCachedSigningLevel(
+            0,
+            8,
+            crate::svc::capture::Unsupported::absent(),
+            0,
+            nk_ntabi::ob::Handle::NULL,
+        ) != STATUS_NOT_SUPPORTED
         {
             return Err("NtSetCachedSigningLevel faked success");
         }
@@ -2274,10 +2279,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
                 .map_err(|_| "reference_file_for_io failed")?;
         let before_fast = pool::usage().blocks;
         let mut kbuf = [0u8; 16];
-        let k_out = Buffer {
-            address: kbuf.as_mut_ptr().addr(),
-            len: kbuf.len(),
-        };
+        let k_out = Buffer::of_mut(&mut kbuf);
         FAST_IOCTL_CALLED.store(false, Ordering::Release);
         // SAFETY: probing user-mode rejection of a kernel buffer address.
         let user_res = unsafe {
@@ -3889,10 +3891,9 @@ fn io_audit() -> Result<(), &'static str> {
     unsafe { object::dereference(fo) };
 
     let dummy = [0u8; 16];
-    let dummy_buf = file::Buffer {
-        address: 0x1000,
-        len: 16,
-    };
+    // SAFETY: user-mode access-denied test; buffer is never touched.
+    let dummy_buf =
+        unsafe { file::Buffer::from_raw(core::ptr::with_exposed_provenance_mut(0x1000), 16) };
     let check_denied = |res: Result<file::IoResult, file::IoError>| -> bool {
         matches!(
             res,

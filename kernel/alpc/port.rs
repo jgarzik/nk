@@ -714,7 +714,7 @@ pub(crate) fn alpc_accept_connect_port(
     _flags: u32,
     object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
     port_attributes: CallerIn<ALPC_PORT_ATTRIBUTES>,
-    port_context: *mut c_void,
+    port_context: capture::UserVa,
     connection_request: CallerIn<PORT_MESSAGE>,
     connection_message_attributes: CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
     accept_connection: u8,

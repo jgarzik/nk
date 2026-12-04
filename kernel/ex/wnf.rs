@@ -378,7 +378,7 @@ fn is_listed(state_name: u64) -> bool {
 pub fn query_wnf_state_data(
     state_name: CallerIn<u64>,
     _type_id: CallerInBuf,
-    _explicit_scope: CallerInBuf,
+    _explicit_scope: capture::UserVa,
     change_stamp: CallerOut<u32>,
     buffer: CallerOutBuf,
     buffer_size: CallerInOut<u32>,
@@ -543,7 +543,7 @@ pub unsafe extern "C" fn ExQueryWnfStateData(
 pub fn query_wnf_state_name_information(
     state_name: CallerIn<u64>,
     name_info_class: u32,
-    _explicit_scope: CallerInBuf,
+    _explicit_scope: capture::UserVa,
     info_buffer: CallerOutBuf,
     info_buffer_size: u32,
 ) -> NTSTATUS {
@@ -693,7 +693,7 @@ pub fn update_wnf_state_data(
     buffer: CallerInBuf,
     length: u32,
     type_id: CallerInBuf,
-    _explicit_scope: CallerInBuf,
+    _explicit_scope: capture::UserVa,
     matching_change_stamp: u32,
     check_stamp: u32,
 ) -> NTSTATUS {
@@ -796,7 +796,10 @@ pub fn update_wnf_state_data(
 /// `NtDeleteWnfStateData`: clear the data stored for a dynamic WNF state (or
 /// succeed quietly for a registry-listed quiescent state). Uncreated names
 /// return `STATUS_OBJECT_NAME_NOT_FOUND`.
-pub fn delete_wnf_state_data(state_name: CallerIn<u64>, _explicit_scope: CallerInBuf) -> NTSTATUS {
+pub fn delete_wnf_state_data(
+    state_name: CallerIn<u64>,
+    _explicit_scope: capture::UserVa,
+) -> NTSTATUS {
     let mode = state_name.mode();
     if state_name.is_null() {
         return STATUS_INVALID_PARAMETER;

@@ -335,8 +335,10 @@ pub(super) fn write_recv_attrs(
             let _ = handle::close_for(dh.handle, capture::handle_mode(mode));
         }
         if let Some(vbase) = mapped_view {
-            let _ =
-                crate::mm::view::NtUnmapViewOfSection(nk_ntabi::ob::Handle::CURRENT_PROCESS, vbase);
+            let _ = crate::mm::view::NtUnmapViewOfSection(
+                nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                capture::UserVa::from_usize(vbase.addr()),
+            );
         }
     } else if !opened_handles.is_empty() {
         attach_delivered_handles(msg.id.0, opened_handles);
@@ -529,17 +531,17 @@ pub(crate) fn alpc_create_port_section(
 
 /// `NtAlpcDeletePortSection`: destroy an ALPC port section created by
 /// `NtAlpcCreatePortSection`.
-pub extern "C" fn NtAlpcDeletePortSection(
+pub fn NtAlpcDeletePortSection(
     port_handle: Handle,
     _flags: u32,
-    section_handle: *mut c_void,
+    section_handle: capture::UserVa,
 ) -> NTSTATUS {
     let mode = capture::mode();
     let (_obj, port_id) = match ref_port(port_handle, mode) {
         Ok(r) => r,
         Err(st) => return st,
     };
-    if remove_port_section(port_id, section_handle as u64) {
+    if remove_port_section(port_id, section_handle.as_u64()) {
         STATUS_SUCCESS
     } else {
         STATUS_NOT_FOUND
@@ -578,8 +580,10 @@ pub(crate) fn alpc_create_section_view(
     match view_attributes.write(attr) {
         Ok(()) => STATUS_SUCCESS,
         Err(st) => {
-            let _ =
-                crate::mm::view::NtUnmapViewOfSection(nk_ntabi::ob::Handle::CURRENT_PROCESS, base);
+            let _ = crate::mm::view::NtUnmapViewOfSection(
+                nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                capture::UserVa::from_usize(base.addr()),
+            );
             st
         }
     }
@@ -587,10 +591,10 @@ pub(crate) fn alpc_create_section_view(
 
 /// `NtAlpcDeleteSectionView`: unmap a view previously created by
 /// `NtAlpcCreateSectionView`.
-pub extern "C" fn NtAlpcDeleteSectionView(
+pub fn NtAlpcDeleteSectionView(
     port_handle: Handle,
     _flags: u32,
-    view_base: *mut c_void,
+    view_base: capture::UserVa,
 ) -> NTSTATUS {
     let mode = capture::mode();
     if ref_port(port_handle, mode).is_err() {
@@ -639,10 +643,10 @@ pub(crate) fn alpc_create_resource_reserve(
 
 /// `NtAlpcDeleteResourceReserve`: release a resource reserve created by
 /// `NtAlpcCreateResourceReserve`.
-pub extern "C" fn NtAlpcDeleteResourceReserve(
+pub fn NtAlpcDeleteResourceReserve(
     port_handle: Handle,
     _flags: u32,
-    resource_id: *mut c_void,
+    resource_id: capture::UserVa,
 ) -> NTSTATUS {
     let mode = capture::mode();
     let (_obj, port_id) = match ref_port(port_handle, mode) {
@@ -744,10 +748,10 @@ pub(crate) fn alpc_create_security_context(
 
 /// `NtAlpcDeleteSecurityContext`: delete an ALPC security context, dropping its
 /// referenced token strictly outside `STATE.lock()`.
-pub extern "C" fn NtAlpcDeleteSecurityContext(
+pub fn NtAlpcDeleteSecurityContext(
     port_handle: Handle,
     _flags: u32,
-    context_handle: *mut c_void,
+    context_handle: capture::UserVa,
 ) -> NTSTATUS {
     let mode = capture::mode();
     let (_obj, port_id) = match ref_port(port_handle, mode) {
@@ -769,10 +773,10 @@ pub extern "C" fn NtAlpcDeleteSecurityContext(
 }
 
 /// `NtAlpcRevokeSecurityContext`: revoke an ALPC security context.
-pub extern "C" fn NtAlpcRevokeSecurityContext(
+pub fn NtAlpcRevokeSecurityContext(
     port_handle: Handle,
     flags: u32,
-    context_handle: *mut c_void,
+    context_handle: capture::UserVa,
 ) -> NTSTATUS {
     NtAlpcDeleteSecurityContext(port_handle, flags, context_handle)
 }

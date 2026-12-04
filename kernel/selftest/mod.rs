@@ -153,9 +153,12 @@ impl UserMemory {
         if self.len == 0 {
             file::Buffer::NONE
         } else {
-            file::Buffer {
-                address: self.va as usize,
-                len: self.len,
+            // SAFETY: `self.va` is a mapped user buffer of `self.len` bytes.
+            unsafe {
+                file::Buffer::from_raw(
+                    core::ptr::with_exposed_provenance_mut(self.va as usize),
+                    self.len,
+                )
             }
         }
     }

@@ -232,8 +232,8 @@ pub unsafe extern "C" fn CmUnregisterMachineHiveLoadedNotification(handle: *mut 
 pub(crate) fn notify_change_key(
     key_handle: Handle,
     event: Handle,
-    work_item: *mut c_void,
-    queue: *mut c_void,
+    work_item: crate::svc::capture::KernelOnlyPtr<nk_ntabi::ex::WORK_QUEUE_ITEM>,
+    queue: crate::svc::capture::UserVa,
     status_block: crate::svc::capture::CallerOut<IO_STATUS_BLOCK>,
     filter: u32,
     watch_tree: u8,
@@ -314,11 +314,9 @@ pub(crate) fn notify_change_key(
     } else {
         None
     };
-    let async_work_item = if is_user {
-        0
-    } else {
-        work_item.expose_provenance()
-    };
+    let async_work_item = work_item
+        .as_kernel_ptr()
+        .map_or(0, |p| p.expose_provenance());
     let watch = Watch {
         key: held.key().index(),
         owner: held.body().addr(),

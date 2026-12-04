@@ -477,10 +477,10 @@ pub(crate) fn open_io_completion(
 }
 
 /// `NtSetIoCompletion`: post a completion packet to `io_completion_handle`.
-pub extern "C" fn NtSetIoCompletion(
+pub fn NtSetIoCompletion(
     io_completion_handle: Handle,
-    key_context: *mut c_void,
-    apc_context: *mut c_void,
+    key_context: capture::UserVa,
+    apc_context: capture::UserVa,
     io_status: NTSTATUS,
     io_status_information: usize,
 ) -> NTSTATUS {
@@ -503,11 +503,11 @@ pub extern "C" fn NtSetIoCompletion(
 
 /// `NtSetIoCompletionEx`: post a completion packet (accepting an optional
 /// reserve packet handle).
-pub extern "C" fn NtSetIoCompletionEx(
+pub fn NtSetIoCompletionEx(
     io_completion_handle: Handle,
     _io_completion_packet_handle: Handle,
-    key_context: *mut c_void,
-    apc_context: *mut c_void,
+    key_context: capture::UserVa,
+    apc_context: capture::UserVa,
     io_status: NTSTATUS,
     io_status_information: usize,
 ) -> NTSTATUS {

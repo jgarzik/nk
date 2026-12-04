@@ -289,9 +289,14 @@ impl<'a> Replay<'a> {
         output: Output<'_>,
     ) -> Result<String, String> {
         let file = self.file(handle)?;
-        let at = |at: nk_oracle::At<'_>| Buffer {
-            address: at.address as usize,
-            len: at.len,
+        let at = |at: nk_oracle::At<'_>| {
+            // SAFETY: oracle test constructs user-mode probe buffer addresses.
+            unsafe {
+                Buffer::from_raw(
+                    core::ptr::with_exposed_provenance_mut(at.address as usize),
+                    at.len,
+                )
+            }
         };
         let (input, own_input) = match input {
             Input::Bytes(bytes) => {

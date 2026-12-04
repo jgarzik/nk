@@ -1600,7 +1600,10 @@ mod x64 {
                 }
             });
             let _ = as_user_mode(|| {
-                mm::view::NtUnmapViewOfSection(nk_ntabi::ob::Handle::CURRENT_PROCESS, mapped)
+                mm::view::NtUnmapViewOfSection(
+                    nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                    crate::svc::capture::UserVa::from_usize(mapped.addr()),
+                )
             });
             let _ = as_user_mode(|| crate::ps::NtClose(sh));
             if st_flush != STATUS_SUCCESS {
@@ -2164,7 +2167,9 @@ nk_harden_ss_end:
                     .is_ok()
             };
             if !write_ok {
-                let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), base);
+                // SAFETY: valid mapped view VA in current process.
+                let _ =
+                    unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), base) };
                 let _ = zw::ZwClose(sec);
                 let _ = zw::ZwClose(fh);
                 return Err("writing to mapped data-file view failed");
@@ -2200,7 +2205,8 @@ nk_harden_ss_end:
                     &raw mut old1,
                 )
             };
-            let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), base);
+            // SAFETY: valid mapped view VA in current process.
+            let _ = unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), base) };
             let _ = zw::ZwClose(sec);
             let _ = zw::ZwClose(fh);
             if st_p0 != STATUS_SUCCESS || st_p1 != STATUS_SUCCESS {
@@ -2350,7 +2356,9 @@ nk_harden_ss_end:
                 RACE_BASE.store(base.addr(), Ordering::Release);
                 thread::yield_now();
                 RACE_BASE.store(0, Ordering::Release);
-                let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), base);
+                // SAFETY: valid mapped view VA in current process.
+                let _ =
+                    unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), base) };
             }
             let _ = zw::ZwClose(fh);
             Ok(())
@@ -2855,7 +2863,11 @@ nk_harden_ss_end:
             // SAFETY: valid kernel pointer.
             let st_cross =
                 unsafe { crate::svc::nt::NtAlpcCreateSectionView(port_b, 0, &raw mut dv) };
-            let _ = alpc::NtAlpcDeletePortSection(port_a, 0, sec_h);
+            let _ = alpc::NtAlpcDeletePortSection(
+                port_a,
+                0,
+                crate::svc::capture::UserVa::from_usize(sec_h.addr()),
+            );
             if st_cross != STATUS_INVALID_HANDLE {
                 return Err("NtAlpcCreateSectionView allowed cross-port section");
             }

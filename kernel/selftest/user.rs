@@ -1045,7 +1045,7 @@ nk_user_stub_cb_end:
                 };
                 let st_flush = crate::mm::vm::NtFlushInstructionCache(
                     nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                    core::ptr::with_exposed_provenance(CODE_VA as usize),
+                    crate::svc::capture::UserVa::from_usize(CODE_VA as usize),
                     64,
                 );
                 // SAFETY: detaching from `proc`.
@@ -3200,7 +3200,9 @@ nk_user_stub_cb_end:
                     &raw mut old_p,
                 )
             };
-            let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_view);
+            // SAFETY: valid mapped view VA in current process.
+            let _ =
+                unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_view) };
             let _ = zw::ZwClose(ro_sec);
             if st_mc != STATUS_CONFLICTING_ADDRESSES {
                 return Err("MEM_COMMIT on SEC_COMMIT mapped view did not fail");
@@ -3257,7 +3259,10 @@ nk_user_stub_cb_end:
                 if unsafe { mm::user::copy(df_view.cast(), (&raw const sentinel).cast(), 8) }
                     .is_err()
                 {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view)
+                    };
                     return Err("initial RW write to data-file view failed");
                 }
                 let mut pb = df_view;
@@ -3274,7 +3279,10 @@ nk_user_stub_cb_end:
                     )
                 } != STATUS_SUCCESS
                 {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view)
+                    };
                     return Err("ZwProtectVirtualMemory(RO) on data-file view failed");
                 }
                 // Force working-set trim to demote the resident PTE back to `Prototype`.
@@ -3282,7 +3290,10 @@ nk_user_stub_cb_end:
                 let bad: u64 = 0xDEAD_BEEF_DEAD_BEEF;
                 // SAFETY: `mm::user::copy` fault-protects the write; must AV after trim!
                 if unsafe { mm::user::copy(df_view.cast(), (&raw const bad).cast(), 8) }.is_ok() {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view)
+                    };
                     return Err(
                         "write to RO data-file view SUCCEEDED after trim (M-06 regression)",
                     );
@@ -3292,10 +3303,16 @@ nk_user_stub_cb_end:
                 if unsafe { mm::user::copy((&raw mut got).cast(), df_view.cast(), 8) }.is_err()
                     || got != sentinel
                 {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view)
+                    };
                     return Err("read from RO data-file view after trim mismatched sentinel");
                 }
-                let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view);
+                // SAFETY: valid mapped view VA in current process.
+                let _ = unsafe {
+                    zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view)
+                };
                 Ok(())
             })();
             // SAFETY: owned section reference from `MmCreateSection`.
@@ -3407,30 +3424,39 @@ nk_user_stub_cb_end:
                 }
                 .is_err()
                 {
-                    let _ = zw::ZwUnmapViewOfSection(
-                        nk_ntabi::ob::Handle::from_raw(cur),
-                        img_base as *mut c_void,
-                    );
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(
+                            nk_ntabi::ob::Handle::from_raw(cur),
+                            img_base as *mut c_void,
+                        )
+                    };
                     return Err("initial fault of SEC_IMAGE .text failed");
                 }
                 let img_pa = p_space
                     .translate(text_va)
                     .ok_or("SEC_IMAGE .text not mapped after fault")?;
                 if mm::pfn::state(img_pa) != (Location::Active, 1, 1) {
-                    let _ = zw::ZwUnmapViewOfSection(
-                        nk_ntabi::ob::Handle::from_raw(cur),
-                        img_base as *mut c_void,
-                    );
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(
+                            nk_ntabi::ob::Handle::from_raw(cur),
+                            img_base as *mut c_void,
+                        )
+                    };
                     return Err("SEC_IMAGE .text frame is not PFN Active(1, 1)");
                 }
                 let _ = mm::trim::trim_pass(512, true);
                 if p_space.translate(text_va).is_some()
                     || mm::pfn::state(img_pa).0 != Location::Standby
                 {
-                    let _ = zw::ZwUnmapViewOfSection(
-                        nk_ntabi::ob::Handle::from_raw(cur),
-                        img_base as *mut c_void,
-                    );
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(
+                            nk_ntabi::ob::Handle::from_raw(cur),
+                            img_base as *mut c_void,
+                        )
+                    };
                     return Err("trimmed SEC_IMAGE .text frame did not transition to Standby");
                 }
                 let mut text_after = 0u64;
@@ -3447,16 +3473,22 @@ nk_user_stub_cb_end:
                     || p_space.translate(text_va) != Some(img_pa)
                     || mm::pfn::state(img_pa) != (Location::Active, 1, 1)
                 {
-                    let _ = zw::ZwUnmapViewOfSection(
-                        nk_ntabi::ob::Handle::from_raw(cur),
-                        img_base as *mut c_void,
-                    );
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(
+                            nk_ntabi::ob::Handle::from_raw(cur),
+                            img_base as *mut c_void,
+                        )
+                    };
                     return Err("SEC_IMAGE .text soft-fault from Standby failed");
                 }
-                let _ = zw::ZwUnmapViewOfSection(
-                    nk_ntabi::ob::Handle::from_raw(cur),
-                    img_base as *mut c_void,
-                );
+                // SAFETY: valid mapped view VA in current process.
+                let _ = unsafe {
+                    zw::ZwUnmapViewOfSection(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        img_base as *mut c_void,
+                    )
+                };
                 drop(img_sec);
 
                 // 9b. `Pagefile` section -> fault & write -> trim -> `ModifiedNoWrite` -> soft-fault.
@@ -3504,7 +3536,10 @@ nk_user_stub_cb_end:
                 if unsafe { mm::user::copy(pf_va as *mut u8, (&raw const sentinel).cast(), 8) }
                     .is_err()
                 {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base)
+                    };
                     let _ = zw::ZwClose(pf_sec);
                     return Err("initial write to pagefile section failed");
                 }
@@ -3512,7 +3547,10 @@ nk_user_stub_cb_end:
                     .translate(pf_va)
                     .ok_or("pagefile section page not mapped after write")?;
                 if mm::pfn::state(pf_pa) != (Location::Active, 1, 1) {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base)
+                    };
                     let _ = zw::ZwClose(pf_sec);
                     return Err("pagefile section frame is not PFN Active(1, 1)");
                 }
@@ -3520,7 +3558,10 @@ nk_user_stub_cb_end:
                 if p_space.translate(pf_va).is_some()
                     || mm::pfn::state(pf_pa).0 != Location::ModifiedNoWrite
                 {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base)
+                    };
                     let _ = zw::ZwClose(pf_sec);
                     return Err("trimmed pagefile section frame did not enter ModifiedNoWrite");
                 }
@@ -3531,11 +3572,17 @@ nk_user_stub_cb_end:
                     || p_space.translate(pf_va) != Some(pf_pa)
                     || mm::pfn::state(pf_pa) != (Location::Active, 1, 1)
                 {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base)
+                    };
                     let _ = zw::ZwClose(pf_sec);
                     return Err("pagefile section soft-fault from ModifiedNoWrite failed");
                 }
-                let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base);
+                // SAFETY: valid mapped view VA in current process.
+                let _ = unsafe {
+                    zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base)
+                };
                 let _ = zw::ZwClose(pf_sec);
                 Ok(())
             })();
@@ -4847,7 +4894,10 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                 let ok =
                     unsafe { mm::user::copy(dst, page_buf.as_ptr().cast::<u8>(), mm::PAGE_SIZE) };
                 if ok.is_err() {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base)
+                    };
                     let _ = zw::ZwClose(sec);
                     let _ = zw::ZwClose(fh);
                     return Err("writing dirty page in 72 MiB RW view failed");
@@ -4864,7 +4914,10 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                     mm::user::copy(page_buf.as_mut_ptr().cast::<u8>(), src, mm::PAGE_SIZE)
                 };
                 if ok.is_err() {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base)
+                    };
                     let _ = zw::ZwClose(sec);
                     let _ = zw::ZwClose(fh);
                     return Err("reading back page from 72 MiB RW view failed");
@@ -4873,7 +4926,10 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                     || page_buf[255] != large_word(p, 255, tag)
                     || page_buf[511] != large_word(p, 511, tag)
                 {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base)
+                    };
                     let _ = zw::ZwClose(sec);
                     let _ = zw::ZwClose(fh);
                     return Err("data corruption detected after trim + mapped-page writeback");
@@ -4882,7 +4938,9 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
 
             // 3. Unmap RW view, map a 72 MiB RO view, and stream through all 18,432
             //    pages to verify clean standby trimming + reclaim.
-            let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base);
+            // SAFETY: valid mapped view VA in current process.
+            let _ =
+                unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base) };
 
             let mut ro_base: *mut c_void = core::ptr::null_mut();
             let mut ro_size: usize = VIEW_BYTES;
@@ -4914,14 +4972,19 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                 if unsafe { mm::user::copy((&raw mut w0).cast::<u8>(), src, 8) }.is_err()
                     || w0 != large_word(p, 0, tag)
                 {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_base)
+                    };
                     let _ = zw::ZwClose(sec);
                     let _ = zw::ZwClose(fh);
                     return Err("72 MiB RO view verification mismatch");
                 }
             }
 
-            let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_base);
+            // SAFETY: valid mapped view VA in current process.
+            let _ =
+                unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_base) };
             let _ = zw::ZwClose(sec);
             let _ = zw::ZwClose(fh);
             Ok(())

@@ -3080,17 +3080,17 @@ pub fn unmap_view_in_space(space: &AddressSpace, base_va: u64) -> NTSTATUS {
 }
 
 /// [`NtUnmapViewOfSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwunmapviewofsection).
-pub extern "C" fn NtUnmapViewOfSection(
+pub fn NtUnmapViewOfSection(
     process_handle: nk_ntabi::ob::Handle,
-    base_address: *mut c_void,
+    base_address: capture::UserVa,
 ) -> NTSTATUS {
     NtUnmapViewOfSectionEx(process_handle, base_address, 0)
 }
 
 /// [`NtUnmapViewOfSectionEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwunmapviewofsection).
-pub extern "C" fn NtUnmapViewOfSectionEx(
+pub fn NtUnmapViewOfSectionEx(
     process_handle: nk_ntabi::ob::Handle,
-    base_address: *mut c_void,
+    base_address: capture::UserVa,
     _flags: u32,
 ) -> NTSTATUS {
     let mode = capture::mode();
@@ -3110,9 +3110,9 @@ pub extern "C" fn NtUnmapViewOfSectionEx(
 /// the same backing file (`STATUS_SUCCESS`), different files
 /// (`STATUS_NOT_SAME_DEVICE`), or are not both file-backed mapped views
 /// (`STATUS_INVALID_ADDRESS`).
-pub extern "C" fn NtAreMappedFilesTheSame(
-    file1_mapped_as_an_image: *mut c_void,
-    file2_mapped_as_file: *mut c_void,
+pub fn NtAreMappedFilesTheSame(
+    file1_mapped_as_an_image: capture::UserVa,
+    file2_mapped_as_file: capture::UserVa,
 ) -> NTSTATUS {
     let va1 = (file1_mapped_as_an_image.addr() as u64) & !PAGE_MASK;
     let va2 = (file2_mapped_as_file.addr() as u64) & !PAGE_MASK;

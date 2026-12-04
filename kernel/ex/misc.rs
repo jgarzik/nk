@@ -95,7 +95,7 @@ pub fn initialize_nls_files(
 pub fn get_nls_section_ptr(
     nls_type: u32,
     code_page: u32,
-    _context_data: CallerOutBuf,
+    _context_data: capture::UserVa,
     section_pointer: CallerOut<*mut c_void>,
     section_size: CallerOut<u32>,
 ) -> NTSTATUS {
@@ -118,7 +118,7 @@ pub fn get_nls_section_ptr(
 }
 
 /// `NtApphelpCacheControl`: shim cache query (no shims cached on NK).
-pub extern "C" fn NtApphelpCacheControl(_command: u32, _data: *mut c_void) -> NTSTATUS {
+pub fn NtApphelpCacheControl(_command: u32, _data: capture::Unsupported) -> NTSTATUS {
     STATUS_NOT_FOUND
 }
 
@@ -137,7 +137,7 @@ pub fn allocate_locally_unique_id(luid: CallerOut<u64>) -> NTSTATUS {
 }
 
 /// `NtVdmControl`: 16-bit VDM subsystem is unsupported on x86-64 Windows.
-pub extern "C" fn NtVdmControl(_service: u32, _service_data: *mut c_void) -> NTSTATUS {
+pub fn NtVdmControl(_service: u32, _service_data: capture::Unsupported) -> NTSTATUS {
     STATUS_NOT_SUPPORTED
 }
 

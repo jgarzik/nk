@@ -241,8 +241,8 @@ pub fn associate_wait_completion_packet(
     wcp_handle: Handle,
     iocp_handle: Handle,
     target_handle: Handle,
-    key_context: *mut c_void,
-    apc_context: *mut c_void,
+    key_context: capture::UserVa,
+    apc_context: capture::UserVa,
     io_status: NTSTATUS,
     io_status_information: usize,
     already_signaled: CallerOut<u8>,
@@ -486,7 +486,7 @@ pub unsafe extern "C" fn timer2_deleted(body: *mut c_void) {
 /// `NtCreateTimer2`: create a user-mode `TIMER_TYPE` object backed by `KTIMER2`.
 pub fn create_timer2(
     timer_handle: CallerOut<Handle>,
-    _reserved1: *mut c_void,
+    _reserved1: capture::UserVa,
     object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
     attributes: u32,
     desired_access: u32,
@@ -539,7 +539,7 @@ pub fn set_timer2(
     timer_handle: Handle,
     due_time: CallerIn<i64>,
     period: CallerIn<i64>,
-    _parameters: CallerInBuf,
+    _parameters: capture::UserVa,
 ) -> NTSTATUS {
     const TIMER_MODIFY_STATE: u32 = 0x2;
     let mode = due_time.mode();
@@ -572,9 +572,9 @@ pub fn set_timer2(
 }
 
 /// `NtCancelTimer2`: cancel a `TIMER_TYPE` object.
-pub fn cancel_timer2(timer_handle: Handle, _parameters: CallerOutBuf) -> NTSTATUS {
+pub fn cancel_timer2(timer_handle: Handle, _parameters: capture::UserVa) -> NTSTATUS {
     const TIMER_MODIFY_STATE: u32 = 0x2;
-    let mode = capture::handle_mode(_parameters.mode());
+    let mode = capture::Requestor::from_current_thread().handle_mode();
     let (held, _) =
         match handle::reference_typed::<UserTimer2>(timer_handle, TIMER_MODIFY_STATE, mode) {
             Ok(found) => found,
@@ -608,8 +608,8 @@ pub fn set_ir_timer(timer_handle: Handle, due_time: CallerIn<i64>) -> NTSTATUS {
     set_timer(
         timer_handle,
         due_time,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
+        capture::UserVa::NULL,
+        capture::UserVa::NULL,
         0,
         0,
         CallerOut::null(mode),
@@ -774,8 +774,8 @@ pub fn open_timer(
 pub fn set_timer(
     timer_handle: Handle,
     due_time: CallerIn<i64>,
-    timer_apc_routine: *mut c_void,
-    _timer_context: *mut c_void,
+    timer_apc_routine: capture::UserVa,
+    _timer_context: capture::UserVa,
     _resume_timer: u8,
     period: i32,
     previous_state: CallerOut<u8>,
@@ -1106,8 +1106,8 @@ pub fn create_worker_factory(
     object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
     iocp_handle: Handle,
     process_handle: Handle,
-    start_routine: *mut c_void,
-    start_param: *mut c_void,
+    start_routine: capture::UserVa,
+    start_param: capture::UserVa,
     max_thread_count: u32,
     stack_reserve: usize,
     stack_commit: usize,

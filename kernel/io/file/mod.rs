@@ -395,35 +395,83 @@ pub(super) fn file_for(
 /// `mm::user::copy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Buffer {
-    pub address: usize,
-    pub len: usize,
+    ptr: *mut u8,
+    len: usize,
 }
 
 impl Buffer {
     /// No buffer: a null pointer and no length.
-    pub const NONE: Self = Self { address: 0, len: 0 };
+    pub const NONE: Self = Self {
+        ptr: core::ptr::null_mut(),
+        len: 0,
+    };
 
-    /// The kernel's own memory. An empty slice is no buffer.
-    fn of(bytes: &[u8]) -> Self {
+    /// Construct from a read-only kernel slice. An empty slice is no buffer.
+    pub(crate) fn of(bytes: &[u8]) -> Self {
         if bytes.is_empty() {
             Self::NONE
         } else {
             Self {
-                address: bytes.as_ptr().addr(),
+                ptr: bytes.as_ptr().cast_mut(),
                 len: bytes.len(),
             }
         }
     }
 
-    fn ptr(self) -> *mut u8 {
-        core::ptr::with_exposed_provenance_mut(self.address)
+    /// Construct from a writable kernel slice, preserving mutable provenance (`IO-4`).
+    pub(crate) fn of_mut(bytes: &mut [u8]) -> Self {
+        if bytes.is_empty() {
+            Self::NONE
+        } else {
+            Self {
+                ptr: bytes.as_mut_ptr(),
+                len: bytes.len(),
+            }
+        }
+    }
+
+    /// Construct from a length-bounded [`CallerInBuf`](crate::svc::capture::CallerInBuf),
+    /// deriving both pointer and length from the wrapper (`IO-2`).
+    pub(crate) fn from_caller_in(buf: crate::svc::capture::CallerInBuf) -> Result<Self, NTSTATUS> {
+        let len = buf.len_checked()?;
+        // SAFETY: `CallerInBuf` upholds the kernel/user contract for `[ptr, ptr + len)`.
+        Ok(unsafe { Self::from_raw(buf.as_raw().cast_mut(), len) })
+    }
+
+    /// Construct from a length-bounded [`CallerOutBuf`](crate::svc::capture::CallerOutBuf),
+    /// deriving both pointer and length from the wrapper (`IO-2`).
+    pub(crate) fn from_caller_out(
+        buf: crate::svc::capture::CallerOutBuf,
+    ) -> Result<Self, NTSTATUS> {
+        let len = buf.len_checked()?;
+        // SAFETY: `CallerOutBuf` upholds the kernel/user contract for `[ptr, ptr + len)`.
+        Ok(unsafe { Self::from_raw(buf.as_raw_mut(), len) })
+    }
+
+    /// Construct from a raw pointer and byte length (internal kernel/driver paths).
+    ///
+    /// # Safety
+    /// For `KernelMode`, `ptr` must be null or valid for `len` bytes.
+    pub(crate) unsafe fn from_raw(ptr: *mut u8, len: usize) -> Self {
+        Self { ptr, len }
+    }
+
+    /// Numeric address of the buffer (`0` when absent).
+    #[inline(always)]
+    pub(crate) fn addr(self) -> usize {
+        self.ptr.addr()
+    }
+
+    #[inline(always)]
+    pub(super) fn ptr(self) -> *mut u8 {
+        self.ptr
     }
 
     /// What Windows makes of a user-mode requestor's buffer that the
     /// I/O manager copies: a null pointer is no buffer, whatever length
     /// came with it.
     fn if_present(self) -> Self {
-        if self.address == 0 { Self::NONE } else { self }
+        if self.ptr.is_null() { Self::NONE } else { self }
     }
 }
 
@@ -434,7 +482,7 @@ pub(super) const REFUSED: IoError = IoError::Refused(STATUS_ACCESS_VIOLATION);
 /// Probe a user-mode requestor's buffer for reading: it lies in the
 /// user range. Nothing is touched (`ProbeForRead`).
 pub(super) fn probe_read(buffer: Buffer) -> Result<(), IoError> {
-    if user::in_range(buffer.address, buffer.len) {
+    if user::in_range(buffer.addr(), buffer.len) {
         Ok(())
     } else {
         Err(REFUSED)
@@ -445,7 +493,7 @@ pub(super) fn probe_read(buffer: Buffer) -> Result<(), IoError> {
 /// user range and every page of it can be written (`ProbeForWrite`).
 pub(super) fn probe_write(buffer: Buffer) -> Result<(), IoError> {
     probe_read(buffer)?;
-    user::probe_pages(buffer.address, buffer.len).map_err(|_| REFUSED)
+    user::probe_pages(buffer.addr(), buffer.len).map_err(|_| REFUSED)
 }
 
 /// Copy a requestor's bytes into a system buffer: plainly from kernel

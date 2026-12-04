@@ -1633,7 +1633,7 @@ pub fn trace_control(
 /// `NtTraceEvent`: emit a user-mode ETW event and deliver it to any real-time
 /// consumer attached to a session that has enabled the provider.
 pub fn trace_event(
-    trace_handle: *mut c_void,
+    trace_handle: capture::UserVa,
     flags: u32,
     field_size: u32,
     fields: CallerInBuf,
@@ -1651,7 +1651,7 @@ pub fn trace_event(
     let mut guid_from_reg = None;
     if !trace_handle.is_null()
         && let Ok((obj, _)) = handle::reference_typed::<EtwRegObject>(
-            nk_ntabi::ob::Handle::from_raw(trace_handle),
+            nk_ntabi::ob::Handle::from_u64(trace_handle.as_u64()),
             0,
             capture::handle_mode(mode),
         )

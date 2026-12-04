@@ -854,12 +854,12 @@ pub extern "C" fn NtTestAlert() -> NTSTATUS {
 }
 
 /// `NtQueueApcThread`: queue a user-mode APC to the thread named by `thread_handle`.
-pub extern "C" fn NtQueueApcThread(
+pub fn NtQueueApcThread(
     thread_handle: nk_ntabi::ob::Handle,
-    apc_routine: *mut c_void,
-    apc_arg1: *mut c_void,
-    apc_arg2: *mut c_void,
-    apc_arg3: *mut c_void,
+    apc_routine: crate::svc::capture::UserVa,
+    apc_arg1: crate::svc::capture::UserVa,
+    apc_arg2: crate::svc::capture::UserVa,
+    apc_arg3: crate::svc::capture::UserVa,
 ) -> NTSTATUS {
     NtQueueApcThreadEx(
         thread_handle,
@@ -965,13 +965,13 @@ pub unsafe fn queue_kernel_apc_to_thread(
 
 /// `NtQueueApcThreadEx`: queue a user-mode APC (special user APCs with
 /// `reserve_handle == 1` are also supported as normal user APCs).
-pub extern "C" fn NtQueueApcThreadEx(
+pub fn NtQueueApcThreadEx(
     thread_handle: nk_ntabi::ob::Handle,
     _reserve_handle: nk_ntabi::ob::Handle,
-    apc_routine: *mut c_void,
-    apc_arg1: *mut c_void,
-    apc_arg2: *mut c_void,
-    apc_arg3: *mut c_void,
+    apc_routine: crate::svc::capture::UserVa,
+    apc_arg1: crate::svc::capture::UserVa,
+    apc_arg2: crate::svc::capture::UserVa,
+    apc_arg3: crate::svc::capture::UserVa,
 ) -> NTSTATUS {
     use crate::ob::handle;
     const THREAD_SET_CONTEXT: u32 = 0x0010;
@@ -985,7 +985,15 @@ pub extern "C" fn NtQueueApcThreadEx(
             Err(st) => return st,
         };
     // SAFETY: `target` holds a live `ETHREAD` reference; `apc_routine` checked non-null.
-    unsafe { queue_user_apc_to_thread(target.as_ptr(), apc_routine, apc_arg1, apc_arg2, apc_arg3) }
+    unsafe {
+        queue_user_apc_to_thread(
+            target.as_ptr(),
+            core::ptr::with_exposed_provenance_mut(apc_routine.addr()),
+            core::ptr::with_exposed_provenance_mut(apc_arg1.addr()),
+            core::ptr::with_exposed_provenance_mut(apc_arg2.addr()),
+            core::ptr::with_exposed_provenance_mut(apc_arg3.addr()),
+        )
+    }
 }
 
 // ---- tests --------------------------------------------------------------

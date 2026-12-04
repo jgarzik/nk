@@ -358,9 +358,9 @@ pub fn query_system_environment_value_ex(
 /// `NtSetSystemEnvironmentValue`: legacy ARC firmware environment write
 /// (`services.exe`). Requires `SeSystemEnvironmentPrivilege`; returns
 /// `STATUS_NOT_SUPPORTED` on UEFI platforms.
-pub extern "C" fn NtSetSystemEnvironmentValue(
-    _variable_name: *const nk_ntabi::io::UNICODE_STRING,
-    _variable_value: *const nk_ntabi::io::UNICODE_STRING,
+pub fn NtSetSystemEnvironmentValue(
+    _variable_name: capture::Unsupported,
+    _variable_value: capture::Unsupported,
 ) -> NTSTATUS {
     let mode = capture::mode();
     if capture::is_user(mode)

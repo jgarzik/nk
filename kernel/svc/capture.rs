@@ -685,6 +685,123 @@ pub unsafe fn read_token_array_len(
         .ok_or(STATUS_INVALID_PARAMETER)
 }
 
+/// Opaque caller virtual address, key, or context token (`SVC-9`, `SVC-10`).
+///
+/// Wraps pointer-sized system-call arguments that the kernel treats strictly as
+/// opaque numbers (base addresses, APC routines/contexts, completion keys,
+/// enlistment keys, port contexts, thread IDs) and never dereferences directly.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct UserVa(usize);
+
+impl UserVa {
+    /// Null (`0`) address.
+    pub const NULL: Self = Self(0);
+
+    /// Construct from a raw address integer.
+    #[inline(always)]
+    pub const fn from_usize(addr: usize) -> Self {
+        Self(addr)
+    }
+
+    /// Raw address value as `usize`.
+    #[inline(always)]
+    pub const fn addr(self) -> usize {
+        self.0
+    }
+
+    /// Raw address value as `u64`.
+    #[inline(always)]
+    pub const fn as_u64(self) -> u64 {
+        self.0 as u64
+    }
+
+    /// Whether the address is zero (`NULL`).
+    #[inline(always)]
+    pub const fn is_null(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Optional pointer parameter whose feature is not yet implemented (`SVC-10`).
+///
+/// Replaces `Caller*Buf[0]` silent-ignore placeholders so the syscall boundary
+/// records whether a non-null pointer was supplied and services can reject
+/// unsupported non-null inputs explicitly (`reject_if_present`) instead of
+/// silently discarding them.
+#[derive(Clone, Copy, Debug)]
+pub struct Unsupported {
+    present: bool,
+}
+
+impl Unsupported {
+    /// Wrap a raw optional pointer parameter at the syscall boundary.
+    #[inline(always)]
+    pub const fn from_present(present: bool) -> Self {
+        Self { present }
+    }
+
+    /// Construct a null (absent) `Unsupported` placeholder.
+    #[inline(always)]
+    pub const fn absent() -> Self {
+        Self { present: false }
+    }
+
+    /// Reject a non-null caller pointer with `STATUS_NOT_SUPPORTED`.
+    #[inline(always)]
+    pub const fn reject_if_present(self) -> Result<(), NTSTATUS> {
+        if self.present {
+            Err(STATUS_NOT_SUPPORTED)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Kernel-only pointer parameter (`CM-1`): automatically nullified when
+/// constructed under `UserMode` at the syscall thunk so safe service code can
+/// never accidentally dereference or queue a user-supplied pointer as a kernel
+/// structure (e.g. `NtNotifyChangeKey`'s `WORK_QUEUE_ITEM`).
+pub struct KernelOnlyPtr<T> {
+    ptr: *mut T,
+}
+
+impl<T> Clone for KernelOnlyPtr<T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for KernelOnlyPtr<T> {}
+
+impl<T> KernelOnlyPtr<T> {
+    /// Wrap a raw pointer at the syscall thunk, clearing it for `UserMode`.
+    ///
+    /// # Safety
+    /// For `KernelMode`, `ptr` must be null or satisfy the NT kernel-mode
+    /// service contract for `*mut T`.
+    #[inline(always)]
+    pub unsafe fn new(ptr: *mut T, mode: i8) -> Self {
+        Self {
+            ptr: if is_user(mode) {
+                core::ptr::null_mut()
+            } else {
+                ptr
+            },
+        }
+    }
+
+    /// Return the validated kernel pointer if non-null (always `None` for `UserMode`).
+    #[inline(always)]
+    pub const fn as_kernel_ptr(self) -> Option<*mut T> {
+        if self.ptr.is_null() {
+            None
+        } else {
+            Some(self.ptr)
+        }
+    }
+}
+
 /// Variable-extent caller header layout (`SVC-14`).
 ///
 /// Implemented for self-describing NT header structs (`PORT_MESSAGE`,
@@ -1558,7 +1675,11 @@ impl CallerInBuf {
     pub unsafe fn new_result(ptr: *const u8, len: Result<usize, NTSTATUS>, mode: i8) -> Self {
         Self {
             ptr,
-            len: if ptr.is_null() { Ok(0) } else { len },
+            len: if ptr.is_null() {
+                Ok(len.unwrap_or(0))
+            } else {
+                len
+            },
             mode,
         }
     }
@@ -1786,17 +1907,11 @@ impl CallerOutBuf {
     pub unsafe fn new_result(ptr: *mut u8, len: Result<usize, NTSTATUS>, mode: i8) -> Self {
         Self {
             ptr,
-            len: if ptr.is_null() { Ok(0) } else { len },
-            mode,
-        }
-    }
-
-    /// Construct a null (0-byte) `CallerOutBuf` for `mode`.
-    #[inline(always)]
-    pub const fn null(mode: i8) -> Self {
-        Self {
-            ptr: core::ptr::null_mut(),
-            len: Ok(0),
+            len: if ptr.is_null() {
+                Ok(len.unwrap_or(0))
+            } else {
+                len
+            },
             mode,
         }
     }
@@ -1807,8 +1922,18 @@ impl CallerOutBuf {
     }
 
     #[inline(always)]
+    pub fn len_checked(self) -> Result<usize, NTSTATUS> {
+        self.len
+    }
+
+    #[inline(always)]
     pub fn mode(self) -> i8 {
         self.mode
+    }
+
+    #[inline(always)]
+    pub fn as_raw_mut(self) -> *mut u8 {
+        self.ptr
     }
 
     #[inline(always)]
@@ -1891,7 +2016,11 @@ impl CallerInOutBuf {
     pub unsafe fn new_result(ptr: *mut u8, len: Result<usize, NTSTATUS>, mode: i8) -> Self {
         Self {
             ptr,
-            len: if ptr.is_null() { Ok(0) } else { len },
+            len: if ptr.is_null() {
+                Ok(len.unwrap_or(0))
+            } else {
+                len
+            },
             mode,
         }
     }
@@ -2148,10 +2277,15 @@ pub fn self_test() -> Result<(), &'static str> {
         {
             return Err("CallerInOut::null(KERNEL_MODE) did not return STATUS_ACCESS_VIOLATION");
         }
+        let null_out_buf = CallerOutBuf {
+            ptr: core::ptr::null_mut(),
+            len: Ok(0),
+            mode: KERNEL_MODE,
+        };
         if CallerInBuf::null(KERNEL_MODE).read::<u64>() != Err(STATUS_ACCESS_VIOLATION)
             || CallerInBuf::null(KERNEL_MODE).capture_bytes(1) != Err(STATUS_ACCESS_VIOLATION)
-            || CallerOutBuf::null(KERNEL_MODE).write(0u64) != Err(STATUS_ACCESS_VIOLATION)
-            || CallerOutBuf::null(KERNEL_MODE).copy_from_slice(&[1]) != Err(STATUS_ACCESS_VIOLATION)
+            || null_out_buf.write(0u64) != Err(STATUS_ACCESS_VIOLATION)
+            || null_out_buf.copy_from_slice(&[1]) != Err(STATUS_ACCESS_VIOLATION)
         {
             return Err("null Caller*Buf(KERNEL_MODE) did not return STATUS_ACCESS_VIOLATION");
         }

@@ -1144,8 +1144,7 @@ pub fn create_token(
     default_dacl: CallerInBuf,
     source: CallerInBuf,
 ) -> NTSTATUS {
-    let mode = token_handle.mode();
-    let null_buf = CallerInBuf::null(mode);
+    let absent = capture::Unsupported::absent();
     create_token_ex(
         token_handle,
         desired_access,
@@ -1156,10 +1155,10 @@ pub fn create_token(
         user,
         groups,
         privileges,
-        null_buf,
-        null_buf,
-        null_buf,
-        null_buf,
+        absent,
+        absent,
+        absent,
+        absent,
         owner,
         primary_group,
         default_dacl,
@@ -1180,15 +1179,23 @@ pub fn create_token_ex(
     user: CallerInBuf,
     groups: CallerInBuf,
     privileges: CallerInBuf,
-    _user_attributes: CallerInBuf,
-    _device_attributes: CallerInBuf,
-    _device_groups: CallerInBuf,
-    _mandatory_policy: CallerInBuf,
+    user_attributes: capture::Unsupported,
+    device_attributes: capture::Unsupported,
+    device_groups: capture::Unsupported,
+    mandatory_policy: capture::Unsupported,
     owner: CallerInBuf,
     primary_group: CallerInBuf,
     default_dacl: CallerInBuf,
     _source: CallerInBuf,
 ) -> NTSTATUS {
+    if let Err(st) = user_attributes
+        .reject_if_present()
+        .and_then(|()| device_attributes.reject_if_present())
+        .and_then(|()| device_groups.reject_if_present())
+        .and_then(|()| mandatory_policy.reject_if_present())
+    {
+        return st;
+    }
     let mode = token_handle.mode();
     if token_handle.is_null()
         || authentication_id.is_null()
@@ -1441,11 +1448,16 @@ pub fn create_low_box_token(
     desired_access: u32,
     object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
     package_sid: CallerSelfDelimited,
-    _capability_count: u32,
-    _capabilities: CallerInBuf,
+    capability_count: u32,
+    capabilities: capture::Unsupported,
     _handle_count: u32,
     _handles: CallerIn<Handle>,
 ) -> NTSTATUS {
+    if capability_count != 0
+        && let Err(st) = capabilities.reject_if_present()
+    {
+        return st;
+    }
     const TOKEN_DUPLICATE: u32 = 0x0002;
     let mode = token_handle.mode();
     if token_handle.is_null() {
@@ -1653,10 +1665,10 @@ pub fn get_cached_signing_level(
 
 /// `NtSetCachedSigningLevel`: NK does not maintain a code-integrity signing
 /// level cache; report `STATUS_NOT_SUPPORTED` per contract.
-pub extern "C" fn NtSetCachedSigningLevel(
+pub fn NtSetCachedSigningLevel(
     _flags: u32,
     _input_signing_level: u8,
-    _source_files: *mut Handle,
+    _source_files: capture::Unsupported,
     _source_file_count: u32,
     _target_file: Handle,
 ) -> NTSTATUS {

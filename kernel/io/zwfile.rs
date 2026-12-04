@@ -12,7 +12,7 @@
 
 use super::file::{self, Extra, Kind, OpenRequest};
 use crate::ob::handle::OBJ_KERNEL_HANDLE;
-use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerOut, CallerOutBuf};
+use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerOut, CallerOutBuf, UserVa};
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::ob::{
@@ -280,11 +280,10 @@ fn nt_transfer_file(
     major: u8,
     file_handle: Handle,
     event: Handle,
-    apc_routine: *const c_void,
-    apc_context: *mut c_void,
+    apc_routine: UserVa,
+    apc_context: UserVa,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    buffer_addr: usize,
-    length: u32,
+    buf: file::Buffer,
     byte_offset: CallerIn<i64>,
 ) -> NTSTATUS {
     const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
@@ -313,10 +312,6 @@ fn nt_transfer_file(
     let fo = file_ref.as_ptr();
     // SAFETY: `file_ref` keeps `fo` alive.
     let is_sync = unsafe { (*fo).Flags & FO_SYNCHRONOUS_IO != 0 };
-    let buf = file::Buffer {
-        address: buffer_addr,
-        len: length as usize,
-    };
     if !is_sync {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: `io_status_block` and `buf` satisfy `mode`; consumes `file_ref`.
@@ -330,8 +325,8 @@ fn nt_transfer_file(
                 mode,
                 file::AsyncCompletion {
                     event_handle: ev_opt,
-                    apc_routine: apc_routine.expose_provenance(),
-                    apc_context: apc_context.expose_provenance(),
+                    apc_routine: apc_routine.addr(),
+                    apc_context: apc_context.addr(),
                     iosb: io_status_block.as_raw(),
                 },
             )
@@ -386,14 +381,18 @@ fn nt_transfer_file(
 pub fn read_file(
     file_handle: Handle,
     event: Handle,
-    apc_routine: *const c_void,
-    apc_context: *mut c_void,
+    apc_routine: UserVa,
+    apc_context: UserVa,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     buffer: CallerOutBuf,
-    length: u32,
+    _length: u32,
     byte_offset: CallerIn<i64>,
     _key: CallerIn<u32>,
 ) -> NTSTATUS {
+    let buf = match file::Buffer::from_caller_out(buffer) {
+        Ok(b) => b,
+        Err(st) => return st,
+    };
     nt_transfer_file(
         IRP_MJ_READ,
         file_handle,
@@ -401,8 +400,7 @@ pub fn read_file(
         apc_routine,
         apc_context,
         io_status_block,
-        buffer.addr(),
-        length,
+        buf,
         byte_offset,
     )
 }
@@ -475,14 +473,18 @@ pub fn query_attributes_file(
 pub fn write_file(
     file_handle: Handle,
     event: Handle,
-    apc_routine: *const c_void,
-    apc_context: *mut c_void,
+    apc_routine: UserVa,
+    apc_context: UserVa,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     buffer: CallerInBuf,
-    length: u32,
+    _length: u32,
     byte_offset: CallerIn<i64>,
     _key: CallerIn<u32>,
 ) -> NTSTATUS {
+    let buf = match file::Buffer::from_caller_in(buffer) {
+        Ok(b) => b,
+        Err(st) => return st,
+    };
     nt_transfer_file(
         IRP_MJ_WRITE,
         file_handle,
@@ -490,8 +492,7 @@ pub fn write_file(
         apc_routine,
         apc_context,
         io_status_block,
-        buffer.addr(),
-        length,
+        buf,
         byte_offset,
     )
 }
@@ -501,16 +502,16 @@ pub fn query_volume_information_file(
     file_handle: Handle,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     fs_information: CallerOutBuf,
-    length: u32,
+    _length: u32,
     fs_information_class: u32,
 ) -> NTSTATUS {
     let mode = io_status_block.mode();
     if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
-    let out = file::Buffer {
-        address: fs_information.addr(),
-        len: length as usize,
+    let out = match file::Buffer::from_caller_out(fs_information) {
+        Ok(b) => b,
+        Err(st) => return st,
     };
     match file::query_volume_information_as(file_handle.as_u64(), fs_information_class, out, mode) {
         Ok(r) => {
@@ -533,16 +534,16 @@ pub fn set_volume_information_file(
     file_handle: Handle,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     fs_information: CallerInBuf,
-    length: u32,
+    _length: u32,
     fs_information_class: u32,
 ) -> NTSTATUS {
     let mode = io_status_block.mode();
     if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
-    let input = file::Buffer {
-        address: fs_information.addr(),
-        len: length as usize,
+    let input = match file::Buffer::from_caller_in(fs_information) {
+        Ok(b) => b,
+        Err(st) => return st,
     };
     match file::set_volume_information_as(file_handle.as_u64(), fs_information_class, input, mode) {
         Ok(r) => {
@@ -850,8 +851,8 @@ fn nt_control_file(
     is_fsctl: bool,
     file_handle: Handle,
     event: Handle,
-    apc_routine: *const c_void,
-    apc_context: *mut c_void,
+    apc_routine: UserVa,
+    apc_context: UserVa,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     control_code: u32,
     input_buffer: CallerInBuf,
@@ -864,13 +865,13 @@ fn nt_control_file(
         return st;
     }
     let h = file_handle.as_u64();
-    let input = file::Buffer {
-        address: input_buffer.addr(),
-        len: input_buffer_length as usize,
+    let input = match file::Buffer::from_caller_in(input_buffer) {
+        Ok(b) => b,
+        Err(st) => return st,
     };
-    let output = file::Buffer {
-        address: output_buffer.addr(),
-        len: output_buffer_length as usize,
+    let output = match file::Buffer::from_caller_out(output_buffer) {
+        Ok(b) => b,
+        Err(st) => return st,
     };
     let major = if is_fsctl {
         IRP_MJ_FILE_SYSTEM_CONTROL
@@ -895,8 +896,8 @@ fn nt_control_file(
                 output,
                 ev_opt,
                 event.as_raw().expose_provenance(),
-                apc_routine.expose_provenance(),
-                apc_context.expose_provenance(),
+                apc_routine.addr(),
+                apc_context.addr(),
                 mode,
             )
         } {
@@ -973,8 +974,8 @@ fn nt_control_file(
                     mode,
                     file::AsyncCompletion {
                         event_handle: ev_opt,
-                        apc_routine: apc_routine.expose_provenance(),
-                        apc_context: apc_context.expose_provenance(),
+                        apc_routine: apc_routine.addr(),
+                        apc_context: apc_context.addr(),
                         iosb: io_status_block.as_raw(),
                     },
                 )
@@ -1032,8 +1033,8 @@ fn nt_control_file(
 pub fn device_io_control_file(
     file_handle: Handle,
     event: Handle,
-    apc_routine: *const c_void,
-    apc_context: *mut c_void,
+    apc_routine: UserVa,
+    apc_context: UserVa,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     io_control_code: u32,
     input_buffer: CallerInBuf,
@@ -1061,8 +1062,8 @@ pub fn device_io_control_file(
 pub fn fs_control_file(
     file_handle: Handle,
     event: Handle,
-    apc_routine: *const c_void,
-    apc_context: *mut c_void,
+    apc_routine: UserVa,
+    apc_context: UserVa,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     fs_control_code: u32,
     input_buffer: CallerInBuf,
@@ -1191,9 +1192,9 @@ pub fn query_information_file(
     if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
-    let out = file::Buffer {
-        address: file_information.addr(),
-        len,
+    let out = match file::Buffer::from_caller_out(file_information) {
+        Ok(b) => b,
+        Err(st) => return st,
     };
     // SAFETY: `out` satisfies `mode`; `query_information_as` validates handle first,
     // probes user buffer, and enforces bounded system-buffer allocation.
@@ -1360,9 +1361,9 @@ pub fn set_information_file(
         }
         return STATUS_SUCCESS;
     }
-    let input = file::Buffer {
-        address: file_information.addr(),
-        len,
+    let input = match file::Buffer::from_caller_in(file_information) {
+        Ok(b) => b,
+        Err(st) => return st,
     };
     // SAFETY: `input` satisfies `mode`; `set_information_as` validates handle + access first,
     // probes user buffer, and enforces bounded system-buffer allocation.
@@ -1388,8 +1389,8 @@ pub fn set_information_file(
 pub fn query_directory_file(
     file_handle: Handle,
     event: Handle,
-    _apc_routine: *const c_void,
-    _apc_context: *mut c_void,
+    _apc_routine: UserVa,
+    _apc_context: UserVa,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     file_information: CallerOutBuf,
     length: u32,
@@ -1422,8 +1423,8 @@ pub fn query_directory_file(
 pub fn query_directory_file_ex(
     file_handle: Handle,
     event: Handle,
-    _apc_routine: *const c_void,
-    _apc_context: *mut c_void,
+    _apc_routine: UserVa,
+    _apc_context: UserVa,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     file_information: CallerOutBuf,
     length: u32,
@@ -1463,7 +1464,7 @@ fn nt_query_directory_common(
     event: Handle,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     file_information: CallerOutBuf,
-    length: u32,
+    _length: u32,
     file_information_class: u32,
     flags: u8,
     file_name: CallerIn<UNICODE_STRING>,
@@ -1484,9 +1485,9 @@ fn nt_query_directory_common(
             Err(st) => return st,
         }
     };
-    let out = file::Buffer {
-        address: file_information.addr(),
-        len: length as usize,
+    let out = match file::Buffer::from_caller_out(file_information) {
+        Ok(b) => b,
+        Err(st) => return st,
     };
     // SAFETY: `out` satisfies `mode`; `query_directory_as` validates handle + access first,
     // probes user buffer, and runs with `RequestorMode = mode`.
@@ -1524,8 +1525,8 @@ fn nt_query_directory_common(
 pub fn notify_change_directory_file(
     file_handle: Handle,
     event: Handle,
-    apc_routine: *mut c_void,
-    apc_context: *mut c_void,
+    apc_routine: UserVa,
+    apc_context: UserVa,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     buffer: CallerOutBuf,
     length: u32,
@@ -1551,8 +1552,8 @@ pub fn notify_change_directory_file(
 pub fn notify_change_directory_file_ex(
     file_handle: Handle,
     event: Handle,
-    apc_routine: *mut c_void,
-    apc_context: *mut c_void,
+    apc_routine: UserVa,
+    apc_context: UserVa,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     buffer: CallerOutBuf,
     length: u32,
@@ -1579,11 +1580,11 @@ pub fn notify_change_directory_file_ex(
 fn nt_notify_directory_common(
     file_handle: Handle,
     event: Handle,
-    apc_routine: *mut c_void,
-    apc_context: *mut c_void,
+    apc_routine: UserVa,
+    apc_context: UserVa,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     buffer: CallerOutBuf,
-    length: u32,
+    _length: u32,
     completion_filter: u32,
     watch_tree: u8,
     info_class: u32,
@@ -1592,9 +1593,9 @@ fn nt_notify_directory_common(
     if let Err(st) = io_status_block.probe_write(1) {
         return st;
     }
-    let out = file::Buffer {
-        address: buffer.addr(),
-        len: length as usize,
+    let out = match file::Buffer::from_caller_out(buffer) {
+        Ok(b) => b,
+        Err(st) => return st,
     };
     let h = file_handle.as_u64();
     let is_async =
@@ -1830,7 +1831,7 @@ pub fn cancel_io_file(
 /// threads (or matching `io_request_to_cancel` when non-null).
 pub fn cancel_io_file_ex(
     file_handle: Handle,
-    io_request_to_cancel: *mut IO_STATUS_BLOCK,
+    io_request_to_cancel: UserVa,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
 ) -> NTSTATUS {
     let mode = io_status_block.mode();
@@ -1865,7 +1866,7 @@ pub fn cancel_io_file_ex(
 /// `STATUS_SUCCESS` if any request was cancelled or `STATUS_NOT_FOUND` (IO-3).
 pub fn cancel_synchronous_io_file(
     thread_handle: Handle,
-    io_request_to_cancel: *mut IO_STATUS_BLOCK,
+    io_request_to_cancel: UserVa,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
 ) -> NTSTATUS {
     const THREAD_TERMINATE: u32 = 0x0001;
@@ -2001,8 +2002,8 @@ pub fn create_named_pipe_file(
 pub fn lock_file(
     file_handle: Handle,
     event: Handle,
-    _apc_routine: *const c_void,
-    _apc_context: *mut c_void,
+    _apc_routine: UserVa,
+    _apc_context: UserVa,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     byte_offset: CallerIn<i64>,
     length: CallerIn<i64>,
@@ -2111,7 +2112,7 @@ pub fn query_ea_file(
     file_handle: Handle,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     buffer: CallerOutBuf,
-    length: u32,
+    _length: u32,
     return_single_entry: u8,
     ea_list: CallerInBuf,
     ea_list_length: u32,
@@ -2137,9 +2138,9 @@ pub fn query_ea_file(
         Ok(v) => v,
         Err(st) => return st,
     };
-    let out = file::Buffer {
-        address: buffer.addr(),
-        len: length as usize,
+    let out = match file::Buffer::from_caller_out(buffer) {
+        Ok(b) => b,
+        Err(st) => return st,
     };
     match file::query_ea_as(
         file_handle.as_u64(),
@@ -2216,7 +2217,7 @@ pub fn query_quota_information_file(
     file_handle: Handle,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     buffer: CallerOutBuf,
-    length: u32,
+    _length: u32,
     return_single_entry: u8,
     sid_list: CallerInBuf,
     sid_list_length: u32,
@@ -2246,9 +2247,9 @@ pub fn query_quota_information_file(
     } else {
         None
     };
-    let out = file::Buffer {
-        address: buffer.addr(),
-        len: length as usize,
+    let out = match file::Buffer::from_caller_out(buffer) {
+        Ok(b) => b,
+        Err(st) => return st,
     };
     match file::query_quota_as(
         file_handle.as_u64(),
@@ -2327,8 +2328,8 @@ fn scatter_gather_io(
     major: u8,
     file_handle: Handle,
     event: Handle,
-    apc_routine: *const c_void,
-    apc_context: *mut c_void,
+    apc_routine: UserVa,
+    apc_context: UserVa,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     segment_array: CallerInBuf,
     length: u32,
@@ -2389,8 +2390,8 @@ fn scatter_gather_io(
             h,
             major,
             ev_opt,
-            apc_routine.expose_provenance(),
-            apc_context.expose_provenance(),
+            apc_routine.addr(),
+            apc_context.addr(),
             io_status_block.as_raw(),
             &segs,
             total_len,
@@ -2407,8 +2408,8 @@ fn scatter_gather_io(
 pub fn read_file_scatter(
     file_handle: Handle,
     event: Handle,
-    apc_routine: *const c_void,
-    apc_context: *mut c_void,
+    apc_routine: UserVa,
+    apc_context: UserVa,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     segment_array: CallerInBuf,
     length: u32,
@@ -2433,8 +2434,8 @@ pub fn read_file_scatter(
 pub fn write_file_gather(
     file_handle: Handle,
     event: Handle,
-    apc_routine: *const c_void,
-    apc_context: *mut c_void,
+    apc_routine: UserVa,
+    apc_context: UserVa,
     io_status_block: CallerOut<IO_STATUS_BLOCK>,
     segment_array: CallerInBuf,
     length: u32,

@@ -699,7 +699,7 @@ pub fn read(handle: u64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
 /// Read up to `buffer.len()` bytes at byte `offset` of the file, as
 /// `NtReadFile` does when it is given a `ByteOffset`.
 pub fn read_at(handle: u64, offset: i64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
-    let buffer = Buffer::of(buffer);
+    let buffer = Buffer::of_mut(buffer);
     // SAFETY: a valid writable slice, borrowed until the request has
     // been waited for, here.
     unsafe { transfer(handle, IRP_MJ_READ, buffer, Some(offset), KERNEL_MODE) }?.wait()
@@ -987,7 +987,7 @@ fn prepare_control_params(
         _ => (input, output),
     };
     let type3 = if method == METHOD_NEITHER {
-        input.address as u64
+        input.addr() as u64
     } else {
         0
     };
@@ -1437,7 +1437,15 @@ pub(super) unsafe fn setup_device_buffer(
 pub unsafe fn read_start(handle: u64, buffer: &mut [u8]) -> Result<Pending, IoError> {
     // SAFETY: `buffer` is a valid writable slice; the rest per the
     // contract.
-    unsafe { transfer(handle, IRP_MJ_READ, Buffer::of(buffer), None, KERNEL_MODE) }
+    unsafe {
+        transfer(
+            handle,
+            IRP_MJ_READ,
+            Buffer::of_mut(buffer),
+            None,
+            KERNEL_MODE,
+        )
+    }
 }
 
 #[cfg(feature = "selftest")]
@@ -1484,7 +1492,7 @@ pub unsafe fn device_control_start(
     input: &[u8],
     output: &mut [u8],
 ) -> Result<Pending, IoError> {
-    let (input, output) = (Buffer::of(input), Buffer::of(output));
+    let (input, output) = (Buffer::of(input), Buffer::of_mut(output));
     // SAFETY: per the contract; the slices are valid for their lengths.
     unsafe {
         control(
@@ -1508,7 +1516,7 @@ pub fn fs_control(
     input: &[u8],
     output: &mut [u8],
 ) -> Result<IoResult, IoError> {
-    let (input, output) = (Buffer::of(input), Buffer::of(output));
+    let (input, output) = (Buffer::of(input), Buffer::of_mut(output));
     // SAFETY: the slices are borrowed until the request has been waited
     // for, here.
     unsafe {
@@ -1670,9 +1678,9 @@ pub unsafe fn try_fast_device_control(
     let mut call_ctx = FastIoctlCall {
         fast_fn,
         file,
-        input: core::ptr::with_exposed_provenance_mut(input.address),
+        input: input.ptr().cast(),
         input_len: input.len as u32,
-        output: core::ptr::with_exposed_provenance_mut(output.address),
+        output: output.ptr().cast(),
         output_len: output.len as u32,
         code,
         iosb: &raw mut iosb,

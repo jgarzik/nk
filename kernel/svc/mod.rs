@@ -28,7 +28,7 @@ use crate::kd;
 use crate::ke::thread::with_kernel_previous_mode;
 use capture::{
     CallerIn, CallerInBuf, CallerInOut, CallerInOutBuf, CallerOut, CallerOutBuf,
-    CallerSelfDelimited,
+    CallerSelfDelimited, KernelOnlyPtr, Unsupported, UserVa,
 };
 use core::ffi::c_void;
 use nk_ntabi::alpc::{
@@ -46,9 +46,45 @@ include!(concat!(env!("OUT_DIR"), "/svc_table.rs"));
 /// (4 register arguments + up to 13 stack arguments).
 pub const MAX_SYSCALL_ARGS: usize = 17;
 
-/// Converts a raw 64-bit system-call argument slot into a typed parameter.
+/// Converts a raw 64-bit system-call argument slot into a scalar or [`Handle`]
+/// parameter (`SVC-9`: raw pointers are intentionally NOT `FromSyscallArg` so
+/// neither `safe` nor unwrapped `typed` services can receive a raw pointer).
 trait FromSyscallArg: Copy {
     fn from_arg(raw: usize) -> Self;
+}
+
+/// Converts a raw 64-bit system-call argument slot into any C-ABI parameter
+/// (including raw pointers) for `typed` / `usermode_only` boundary thunks only.
+trait FromRawSlot: Copy {
+    fn from_slot(raw: usize) -> Self;
+}
+
+impl<T: FromSyscallArg> FromRawSlot for T {
+    #[inline(always)]
+    fn from_slot(raw: usize) -> Self {
+        <T as FromSyscallArg>::from_arg(raw)
+    }
+}
+
+impl<T> FromRawSlot for *const T {
+    #[inline(always)]
+    fn from_slot(raw: usize) -> Self {
+        core::ptr::with_exposed_provenance(raw)
+    }
+}
+
+impl<T> FromRawSlot for *mut T {
+    #[inline(always)]
+    fn from_slot(raw: usize) -> Self {
+        core::ptr::with_exposed_provenance_mut(raw)
+    }
+}
+
+/// Compile-time assertion that an unwrapped parameter in a `typed` service is a
+/// scalar or [`Handle`], never a raw pointer (`SVC-9`).
+#[inline(always)]
+fn assert_scalar<T: FromSyscallArg>(val: T) -> T {
+    val
 }
 
 impl FromSyscallArg for usize {
@@ -121,20 +157,6 @@ impl FromSyscallArg for i8 {
     }
 }
 
-impl<T> FromSyscallArg for *const T {
-    #[inline(always)]
-    fn from_arg(raw: usize) -> Self {
-        core::ptr::with_exposed_provenance(raw)
-    }
-}
-
-impl<T> FromSyscallArg for *mut T {
-    #[inline(always)]
-    fn from_arg(raw: usize) -> Self {
-        core::ptr::with_exposed_provenance_mut(raw)
-    }
-}
-
 impl FromSyscallArg for nk_ntabi::ob::Handle {
     #[inline(always)]
     fn from_arg(raw: usize) -> Self {
@@ -187,6 +209,42 @@ impl<T> FromRawParam<*mut T> for CallerSelfDelimited {
     unsafe fn from_raw(raw: *mut T, mode: i8) -> Self {
         // SAFETY: per the contract.
         unsafe { CallerSelfDelimited::new(raw.cast(), mode) }
+    }
+}
+
+impl<T> FromRawParam<*const T> for UserVa {
+    #[inline(always)]
+    unsafe fn from_raw(raw: *const T, _mode: i8) -> Self {
+        UserVa::from_usize(raw.addr())
+    }
+}
+
+impl<T> FromRawParam<*mut T> for UserVa {
+    #[inline(always)]
+    unsafe fn from_raw(raw: *mut T, _mode: i8) -> Self {
+        UserVa::from_usize(raw.addr())
+    }
+}
+
+impl<T> FromRawParam<*const T> for Unsupported {
+    #[inline(always)]
+    unsafe fn from_raw(raw: *const T, _mode: i8) -> Self {
+        Unsupported::from_present(!raw.is_null())
+    }
+}
+
+impl<T> FromRawParam<*mut T> for Unsupported {
+    #[inline(always)]
+    unsafe fn from_raw(raw: *mut T, _mode: i8) -> Self {
+        Unsupported::from_present(!raw.is_null())
+    }
+}
+
+impl<T> FromRawParam<*mut c_void> for KernelOnlyPtr<T> {
+    #[inline(always)]
+    unsafe fn from_raw(raw: *mut c_void, mode: i8) -> Self {
+        // SAFETY: per the contract; cleared to null for `UserMode`.
+        unsafe { KernelOnlyPtr::new(raw.cast(), mode) }
     }
 }
 
@@ -327,7 +385,7 @@ macro_rules! count_args {
 /// values through unchanged.
 macro_rules! wrap_param {
     ($arg:ident, $raw:ty, $mode:ident) => {
-        $arg
+        assert_scalar::<$raw>($arg)
     };
     ($arg:ident, $raw:ty => $safe:ty, $mode:ident) => {
         <$safe as FromRawParam<$raw>>::from_raw($arg, $mode)
@@ -351,6 +409,17 @@ macro_rules! call_from_args {
         // intervening Rust drop or `seh::with_undo` guards on the syscall stack.
         unsafe { $func($($acc),*) }
     };
+    (@step safe, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*), $name:ident : $ty:ty $(, $rest_n:ident : $rest_t:ty)*) => {
+        call_from_args!(
+            @step safe,
+            $nt,
+            $func,
+            $args,
+            $idx + 1usize,
+            ($($acc,)* <$ty as FromSyscallArg>::from_arg($args[$idx]),)
+            $(, $rest_n : $rest_t)*
+        )
+    };
     (@step $safety:ident, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*), $name:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)? $(, $rest_n:ident : $rest_t:ty $(=> $rest_s:ty $([$rest_l:expr])?)?)*) => {
         call_from_args!(
             @step $safety,
@@ -358,7 +427,7 @@ macro_rules! call_from_args {
             $func,
             $args,
             $idx + 1usize,
-            ($($acc,)* <$ty as FromSyscallArg>::from_arg($args[$idx]),)
+            ($($acc,)* <$ty as FromRawSlot>::from_slot($args[$idx]),)
             $(, $rest_n : $rest_t $(=> $rest_s $([$rest_l])?)?)*
         )
     };
@@ -498,13 +567,13 @@ register_services! {
         event: Handle,
         desired_access: u32,
         root_handle: *mut Handle => CallerOut<Handle>,
-        io_status: *mut c_void => CallerOutBuf[0],
+        io_status: *mut c_void => Unsupported,
     );
     typed Implemented, NtLoadKey3 => crate::cm::hive::load_key3, ZwLoadKey3(
         target_key: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         source_file: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         flags: u32,
-        load_parameters: *const c_void => CallerInBuf[0],
+        load_parameters: *const c_void => Unsupported,
         load_parameter_count: u32,
         desired_access: u32,
         root_handle: *mut Handle => CallerOut<Handle>,
@@ -537,8 +606,8 @@ register_services! {
     typed Partial, NtNotifyChangeKey => crate::cm::notify::notify_change_key, ZwNotifyChangeKey(
         key_handle: Handle,
         event: Handle,
-        work_item: *mut c_void,
-        queue: *mut c_void,
+        work_item: *mut c_void => KernelOnlyPtr<nk_ntabi::ex::WORK_QUEUE_ITEM>,
+        queue: *mut c_void => UserVa,
         status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
         filter: u32,
         watch_tree: u8,
@@ -624,7 +693,7 @@ register_services! {
     typed Partial, NtQueryWnfStateData => crate::ex::wnf::query_wnf_state_data, ZwQueryWnfStateData(
         state_name: *const u64 => CallerIn<u64>,
         type_id: *const c_void => CallerInBuf[16],
-        explicit_scope: *const c_void => CallerInBuf[0],
+        explicit_scope: *const c_void => UserVa,
         change_stamp: *mut u32 => CallerOut<u32>,
         buffer: *mut c_void => CallerOutBuf[DynLen::U32(buffer_size)],
         buffer_size: *mut u32 => CallerInOut<u32>,
@@ -632,7 +701,7 @@ register_services! {
     typed Partial, NtQueryWnfStateNameInformation => crate::ex::wnf::query_wnf_state_name_information, ZwQueryWnfStateNameInformation(
         state_name: *const u64 => CallerIn<u64>,
         name_info_class: u32,
-        explicit_scope: *const c_void => CallerInBuf[0],
+        explicit_scope: *const c_void => UserVa,
         info_buffer: *mut c_void => CallerOutBuf[info_buffer_size as usize],
         info_buffer_size: u32,
     );
@@ -692,8 +761,8 @@ register_services! {
     typed Partial, NtReadFile => crate::io::zwfile::read_file, ZwReadFile(
         file_handle: Handle,
         event: Handle,
-        apc_routine: *const c_void,
-        apc_context: *mut c_void,
+        apc_routine: *const c_void => UserVa,
+        apc_context: *mut c_void => UserVa,
         io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
         buffer: *mut u8 => CallerOutBuf[length as usize],
         length: u32,
@@ -703,8 +772,8 @@ register_services! {
     typed Partial, NtWriteFile => crate::io::zwfile::write_file, ZwWriteFile(
         file_handle: Handle,
         event: Handle,
-        apc_routine: *const c_void,
-        apc_context: *mut c_void,
+        apc_routine: *const c_void => UserVa,
+        apc_context: *mut c_void => UserVa,
         io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
         buffer: *const u8 => CallerInBuf[length as usize],
         length: u32,
@@ -721,8 +790,8 @@ register_services! {
     typed Implemented, NtDeviceIoControlFile => crate::io::zwfile::device_io_control_file, ZwDeviceIoControlFile(
         file_handle: Handle,
         event: Handle,
-        apc_routine: *const c_void,
-        apc_context: *mut c_void,
+        apc_routine: *const c_void => UserVa,
+        apc_context: *mut c_void => UserVa,
         io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
         io_control_code: u32,
         input_buffer: *const u8 => CallerInBuf[input_buffer_length as usize],
@@ -733,8 +802,8 @@ register_services! {
     typed Implemented, NtFsControlFile => crate::io::zwfile::fs_control_file, ZwFsControlFile(
         file_handle: Handle,
         event: Handle,
-        apc_routine: *const c_void,
-        apc_context: *mut c_void,
+        apc_routine: *const c_void => UserVa,
+        apc_context: *mut c_void => UserVa,
         io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
         fs_control_code: u32,
         input_buffer: *const u8 => CallerInBuf[input_buffer_length as usize],
@@ -759,8 +828,8 @@ register_services! {
     typed Implemented, NtQueryDirectoryFile => crate::io::zwfile::query_directory_file, ZwQueryDirectoryFile(
         file_handle: Handle,
         event: Handle,
-        apc_routine: *const c_void,
-        apc_context: *mut c_void,
+        apc_routine: *const c_void => UserVa,
+        apc_context: *mut c_void => UserVa,
         io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
         file_information: *mut u8 => CallerOutBuf[length as usize],
         length: u32,
@@ -772,8 +841,8 @@ register_services! {
     typed Implemented, NtQueryDirectoryFileEx => crate::io::zwfile::query_directory_file_ex, ZwQueryDirectoryFileEx(
         file_handle: Handle,
         event: Handle,
-        apc_routine: *const c_void,
-        apc_context: *mut c_void,
+        apc_routine: *const c_void => UserVa,
+        apc_context: *mut c_void => UserVa,
         io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
         file_information: *mut u8 => CallerOutBuf[length as usize],
         length: u32,
@@ -784,8 +853,8 @@ register_services! {
     typed Implemented, NtNotifyChangeDirectoryFile => crate::io::zwfile::notify_change_directory_file, ZwNotifyChangeDirectoryFile(
         file_handle: Handle,
         event: Handle,
-        apc_routine: *mut c_void,
-        apc_context: *mut c_void,
+        apc_routine: *mut c_void => UserVa,
+        apc_context: *mut c_void => UserVa,
         io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
         buffer: *mut u8 => CallerOutBuf[length as usize],
         length: u32,
@@ -795,8 +864,8 @@ register_services! {
     typed Implemented, NtNotifyChangeDirectoryFileEx => crate::io::zwfile::notify_change_directory_file_ex, ZwNotifyChangeDirectoryFileEx(
         file_handle: Handle,
         event: Handle,
-        apc_routine: *mut c_void,
-        apc_context: *mut c_void,
+        apc_routine: *mut c_void => UserVa,
+        apc_context: *mut c_void => UserVa,
         io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
         buffer: *mut u8 => CallerOutBuf[length as usize],
         length: u32,
@@ -848,8 +917,8 @@ register_services! {
     typed Implemented, NtReadFileScatter => crate::io::zwfile::read_file_scatter, ZwReadFileScatter(
         file_handle: Handle,
         event: Handle,
-        apc_routine: *const c_void,
-        apc_context: *mut c_void,
+        apc_routine: *const c_void => UserVa,
+        apc_context: *mut c_void => UserVa,
         io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
         segment_array: *const u64 => CallerInBuf[((length as usize).div_ceil(4096)).saturating_mul(core::mem::size_of::<u64>())],
         length: u32,
@@ -859,8 +928,8 @@ register_services! {
     typed Implemented, NtWriteFileGather => crate::io::zwfile::write_file_gather, ZwWriteFileGather(
         file_handle: Handle,
         event: Handle,
-        apc_routine: *const c_void,
-        apc_context: *mut c_void,
+        apc_routine: *const c_void => UserVa,
+        apc_context: *mut c_void => UserVa,
         io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
         segment_array: *const u64 => CallerInBuf[((length as usize).div_ceil(4096)).saturating_mul(core::mem::size_of::<u64>())],
         length: u32,
@@ -891,12 +960,12 @@ register_services! {
     );
     typed Implemented, NtCancelIoFileEx => crate::io::zwfile::cancel_io_file_ex, ZwCancelIoFileEx(
         file_handle: Handle,
-        io_request_to_cancel: *mut IO_STATUS_BLOCK,
+        io_request_to_cancel: *mut IO_STATUS_BLOCK => UserVa,
         io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
     );
     typed Implemented, NtCancelSynchronousIoFile => crate::io::zwfile::cancel_synchronous_io_file, ZwCancelSynchronousIoFile(
         thread_handle: Handle,
-        io_request_to_cancel: *mut IO_STATUS_BLOCK,
+        io_request_to_cancel: *mut IO_STATUS_BLOCK => UserVa,
         io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
     );
     typed Implemented, NtCreateNamedPipeFile => crate::io::zwfile::create_named_pipe_file, ZwCreateNamedPipeFile(
@@ -918,8 +987,8 @@ register_services! {
     typed Implemented, NtLockFile => crate::io::zwfile::lock_file, ZwLockFile(
         file_handle: Handle,
         event: Handle,
-        apc_routine: *const c_void,
-        apc_context: *mut c_void,
+        apc_routine: *const c_void => UserVa,
+        apc_context: *mut c_void => UserVa,
         io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
         byte_offset: *const i64 => CallerIn<i64>,
         length: *const i64 => CallerIn<i64>,
@@ -945,18 +1014,18 @@ register_services! {
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    safe Implemented, NtSetIoCompletion => crate::io::completion::NtSetIoCompletion, ZwSetIoCompletion(
+    typed Implemented, NtSetIoCompletion => crate::io::completion::NtSetIoCompletion, ZwSetIoCompletion(
         io_completion_handle: Handle,
-        key_context: *mut c_void,
-        apc_context: *mut c_void,
+        key_context: *mut c_void => UserVa,
+        apc_context: *mut c_void => UserVa,
         io_status: NTSTATUS,
         io_status_information: usize,
     );
-    safe Partial, NtSetIoCompletionEx => crate::io::completion::NtSetIoCompletionEx, ZwSetIoCompletionEx(
+    typed Partial, NtSetIoCompletionEx => crate::io::completion::NtSetIoCompletionEx, ZwSetIoCompletionEx(
         io_completion_handle: Handle,
         io_completion_packet_handle: Handle,
-        key_context: *mut c_void,
-        apc_context: *mut c_void,
+        key_context: *mut c_void => UserVa,
+        apc_context: *mut c_void => UserVa,
         io_status: NTSTATUS,
         io_status_information: usize,
     );
@@ -991,8 +1060,8 @@ register_services! {
         wcp_handle: Handle,
         iocp_handle: Handle,
         target_handle: Handle,
-        key_context: *mut c_void,
-        apc_context: *mut c_void,
+        key_context: *mut c_void => UserVa,
+        apc_context: *mut c_void => UserVa,
         io_status: NTSTATUS,
         io_status_information: usize,
         already_signaled: *mut u8 => CallerOut<u8>,
@@ -1003,7 +1072,7 @@ register_services! {
     );
     typed Implemented, NtCreateTimer2 => crate::ex::tp::create_timer2, ZwCreateTimer2(
         timer_handle: *mut Handle => CallerOut<Handle>,
-        reserved1: *mut c_void,
+        reserved1: *mut c_void => UserVa,
         object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         attributes: u32,
         desired_access: u32,
@@ -1012,11 +1081,11 @@ register_services! {
         timer_handle: Handle,
         due_time: *const i64 => CallerIn<i64>,
         period: *const i64 => CallerIn<i64>,
-        parameters: *const c_void => CallerInBuf[0],
+        parameters: *const c_void => UserVa,
     );
     typed Implemented, NtCancelTimer2 => crate::ex::tp::cancel_timer2, ZwCancelTimer2(
         timer_handle: Handle,
-        parameters: *mut c_void => CallerOutBuf[0],
+        parameters: *mut c_void => UserVa,
     );
     typed Partial, NtCreateWorkerFactory => crate::ex::tp::create_worker_factory, ZwCreateWorkerFactory(
         wf_handle: *mut Handle => CallerOut<Handle>,
@@ -1024,8 +1093,8 @@ register_services! {
         object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         iocp_handle: Handle,
         process_handle: Handle,
-        start_routine: *mut c_void,
-        start_param: *mut c_void,
+        start_routine: *mut c_void => UserVa,
+        start_param: *mut c_void => UserVa,
         max_thread_count: u32,
         stack_reserve: usize,
         stack_commit: usize,
@@ -1100,7 +1169,7 @@ register_services! {
     );
     typed Partial, NtQueryVirtualMemory => crate::mm::vm::query_virtual_memory, ZwQueryVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *const c_void,
+        base_address: *const c_void => UserVa,
         memory_information_class: u32,
         memory_information: *mut c_void => CallerInOutBuf[memory_information_length],
         memory_information_length: usize,
@@ -1116,14 +1185,14 @@ register_services! {
     );
     typed Implemented, NtReadVirtualMemory => crate::mm::vm::read_virtual_memory, ZwReadVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *const c_void,
+        base_address: *const c_void => UserVa,
         buffer: *mut c_void => CallerOutBuf[number_of_bytes_to_read],
         number_of_bytes_to_read: usize,
         number_of_bytes_read: *mut usize => CallerOut<usize>,
     );
     typed Implemented, NtWriteVirtualMemory => crate::mm::vm::write_virtual_memory, ZwWriteVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut c_void,
+        base_address: *mut c_void => UserVa,
         buffer: *const c_void => CallerInBuf[number_of_bytes_to_write],
         number_of_bytes_to_write: usize,
         number_of_bytes_written: *mut usize => CallerOut<usize>,
@@ -1161,13 +1230,13 @@ register_services! {
         allocation_type: u32,
         win32_protect: u32,
     );
-    safe Implemented, NtUnmapViewOfSection => crate::mm::view::NtUnmapViewOfSection, ZwUnmapViewOfSection(
+    typed Implemented, NtUnmapViewOfSection => crate::mm::view::NtUnmapViewOfSection, ZwUnmapViewOfSection(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut c_void,
+        base_address: *mut c_void => UserVa,
     );
-    safe Implemented, NtUnmapViewOfSectionEx => crate::mm::view::NtUnmapViewOfSectionEx, ZwUnmapViewOfSectionEx(
+    typed Implemented, NtUnmapViewOfSectionEx => crate::mm::view::NtUnmapViewOfSectionEx, ZwUnmapViewOfSectionEx(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut c_void,
+        base_address: *mut c_void => UserVa,
         flags: u32,
     );
     typed Implemented, NtFlushVirtualMemory => crate::mm::view::flush_virtual_memory, ZwFlushVirtualMemory(
@@ -1176,9 +1245,9 @@ register_services! {
         region_size: *mut usize => CallerInOut<usize>,
         io_status: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
     );
-    safe Implemented, NtAreMappedFilesTheSame => crate::mm::view::NtAreMappedFilesTheSame, ZwAreMappedFilesTheSame(
-        file1_mapped_as_an_image: *mut c_void,
-        file2_mapped_as_file: *mut c_void,
+    typed Implemented, NtAreMappedFilesTheSame => crate::mm::view::NtAreMappedFilesTheSame, ZwAreMappedFilesTheSame(
+        file1_mapped_as_an_image: *mut c_void => UserVa,
+        file2_mapped_as_file: *mut c_void => UserVa,
     );
     typed Implemented, NtExtendSection => crate::mm::view::extend_section, ZwExtendSection(
         section_handle: nk_ntabi::ob::Handle,
@@ -1330,11 +1399,11 @@ register_services! {
     safe Implemented, NtAlertThread => crate::ps::NtAlertThread, ZwAlertThread(
         thread_handle: nk_ntabi::ob::Handle,
     );
-    safe Implemented, NtAlertThreadByThreadId => crate::ke::thread::NtAlertThreadByThreadId, ZwAlertThreadByThreadId(
-        thread_id: *mut c_void,
+    typed Implemented, NtAlertThreadByThreadId => crate::ke::thread::NtAlertThreadByThreadId, ZwAlertThreadByThreadId(
+        thread_id: *mut c_void => UserVa,
     );
     typed Implemented, NtWaitForAlertByThreadId => crate::ke::thread::wait_for_alert_by_thread_id, ZwWaitForAlertByThreadId(
-        address: *const c_void,
+        address: *const c_void => UserVa,
         timeout: *const i64 => CallerIn<i64>,
     );
     safe Implemented, NtClose => crate::ps::NtClose, ZwClose(
@@ -1353,8 +1422,8 @@ register_services! {
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         process_handle: nk_ntabi::ob::Handle,
-        start_routine: *mut c_void,
-        argument: *mut c_void,
+        start_routine: *mut c_void => UserVa,
+        argument: *mut c_void => UserVa,
         create_flags: u32,
         zero_bits: usize,
         stack_size: usize,
@@ -1404,20 +1473,20 @@ register_services! {
         length: u32,
         return_length: *mut u32 => CallerOut<u32>,
     );
-    safe Implemented, NtQueueApcThread => crate::ke::apc::NtQueueApcThread, ZwQueueApcThread(
+    typed Implemented, NtQueueApcThread => crate::ke::apc::NtQueueApcThread, ZwQueueApcThread(
         thread_handle: nk_ntabi::ob::Handle,
-        apc_routine: *mut c_void,
-        apc_arg1: *mut c_void,
-        apc_arg2: *mut c_void,
-        apc_arg3: *mut c_void,
+        apc_routine: *mut c_void => UserVa,
+        apc_arg1: *mut c_void => UserVa,
+        apc_arg2: *mut c_void => UserVa,
+        apc_arg3: *mut c_void => UserVa,
     );
-    safe Partial, NtQueueApcThreadEx => crate::ke::apc::NtQueueApcThreadEx, ZwQueueApcThreadEx(
+    typed Partial, NtQueueApcThreadEx => crate::ke::apc::NtQueueApcThreadEx, ZwQueueApcThreadEx(
         thread_handle: nk_ntabi::ob::Handle,
         reserve_handle: nk_ntabi::ob::Handle,
-        apc_routine: *mut c_void,
-        apc_arg1: *mut c_void,
-        apc_arg2: *mut c_void,
-        apc_arg3: *mut c_void,
+        apc_routine: *mut c_void => UserVa,
+        apc_arg1: *mut c_void => UserVa,
+        apc_arg2: *mut c_void => UserVa,
+        apc_arg3: *mut c_void => UserVa,
     );
     typed Implemented, NtRaiseException => crate::arch::raise_exception, ZwRaiseException(
         exception_record: *const nk_ntabi::seh::EXCEPTION_RECORD => CallerIn<nk_ntabi::seh::EXCEPTION_RECORD>,
@@ -1445,9 +1514,9 @@ register_services! {
         information: *const c_void => CallerInBuf[length as usize],
         length: u32,
     );
-    safe Partial, NtSuspendThread => crate::ps::info::NtSuspendThread, ZwSuspendThread(
+    typed Partial, NtSuspendThread => crate::ps::info::NtSuspendThread, ZwSuspendThread(
         thread_handle: nk_ntabi::ob::Handle,
-        previous_suspend_count: *mut u32,
+        previous_suspend_count: *mut u32 => CallerOut<u32>,
     );
     safe Partial, NtTerminateProcess => crate::ps::info::NtTerminateProcess, ZwTerminateProcess(
         process_handle: nk_ntabi::ob::Handle,
@@ -1517,13 +1586,13 @@ register_services! {
     typed Implemented, NtGetNlsSectionPtr => crate::ex::misc::get_nls_section_ptr, ZwGetNlsSectionPtr(
         nls_type: u32,
         code_page: u32,
-        context_data: *mut c_void => CallerOutBuf[0],
+        context_data: *mut c_void => UserVa,
         section_pointer: *mut *mut c_void => CallerOut<*mut c_void>,
         section_size: *mut u32 => CallerOut<u32>,
     );
-    safe Implemented, NtFlushInstructionCache => crate::mm::vm::NtFlushInstructionCache, ZwFlushInstructionCache(
+    typed Implemented, NtFlushInstructionCache => crate::mm::vm::NtFlushInstructionCache, ZwFlushInstructionCache(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *const c_void,
+        base_address: *const c_void => UserVa,
         length: usize,
     );
     typed Partial, NtTraceControl => crate::etw::trace::trace_control, ZwTraceControl(
@@ -1534,12 +1603,12 @@ register_services! {
         out_len: u32,
         return_length: *mut u32 => CallerOut<u32>,
     );
-    safe Partial, NtApphelpCacheControl => crate::ex::misc::NtApphelpCacheControl, ZwApphelpCacheControl(
+    typed Partial, NtApphelpCacheControl => crate::ex::misc::NtApphelpCacheControl, ZwApphelpCacheControl(
         command: u32,
-        data: *mut c_void,
+        data: *mut c_void => Unsupported,
     );
     typed Partial, NtTraceEvent => crate::etw::trace::trace_event, ZwTraceEvent(
-        trace_handle: *mut c_void,
+        trace_handle: *mut c_void => UserVa,
         flags: u32,
         field_size: u32,
         fields: *const c_void => CallerInBuf[field_size as usize],
@@ -1584,7 +1653,7 @@ register_services! {
         flags: u32,
         object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         port_attributes: *const ALPC_PORT_ATTRIBUTES => CallerIn<ALPC_PORT_ATTRIBUTES>,
-        port_context: *mut c_void,
+        port_context: *mut c_void => UserVa,
         connection_request: *const PORT_MESSAGE => CallerIn<PORT_MESSAGE>,
         connection_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES => CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
         accept_connection: u8,
@@ -1637,20 +1706,20 @@ register_services! {
         alpc_section_handle: *mut *mut c_void => CallerOut<*mut c_void>,
         actual_section_size: *mut usize => CallerOut<usize>,
     );
-    safe Implemented, NtAlpcDeletePortSection => crate::alpc::NtAlpcDeletePortSection, ZwAlpcDeletePortSection(
+    typed Implemented, NtAlpcDeletePortSection => crate::alpc::NtAlpcDeletePortSection, ZwAlpcDeletePortSection(
         port_handle: Handle,
         flags: u32,
-        section_handle: *mut c_void,
+        section_handle: *mut c_void => UserVa,
     );
     typed Implemented, NtAlpcCreateSectionView => crate::alpc::alpc_create_section_view, ZwAlpcCreateSectionView(
         port_handle: Handle,
         flags: u32,
         view_attributes: *mut ALPC_DATA_VIEW_ATTR => CallerInOut<ALPC_DATA_VIEW_ATTR>,
     );
-    safe Implemented, NtAlpcDeleteSectionView => crate::alpc::NtAlpcDeleteSectionView, ZwAlpcDeleteSectionView(
+    typed Implemented, NtAlpcDeleteSectionView => crate::alpc::NtAlpcDeleteSectionView, ZwAlpcDeleteSectionView(
         port_handle: Handle,
         flags: u32,
-        view_base: *mut c_void,
+        view_base: *mut c_void => UserVa,
     );
     typed Implemented, NtAlpcCreateResourceReserve => crate::alpc::alpc_create_resource_reserve, ZwAlpcCreateResourceReserve(
         port_handle: Handle,
@@ -1658,25 +1727,25 @@ register_services! {
         message_size: usize,
         resource_id: *mut *mut c_void => CallerOut<*mut c_void>,
     );
-    safe Implemented, NtAlpcDeleteResourceReserve => crate::alpc::NtAlpcDeleteResourceReserve, ZwAlpcDeleteResourceReserve(
+    typed Implemented, NtAlpcDeleteResourceReserve => crate::alpc::NtAlpcDeleteResourceReserve, ZwAlpcDeleteResourceReserve(
         port_handle: Handle,
         flags: u32,
-        resource_id: *mut c_void,
+        resource_id: *mut c_void => UserVa,
     );
     typed Implemented, NtAlpcCreateSecurityContext => crate::alpc::alpc_create_security_context, ZwAlpcCreateSecurityContext(
         port_handle: Handle,
         flags: u32,
         security_attribute: *mut ALPC_SECURITY_ATTR => CallerInOut<ALPC_SECURITY_ATTR>,
     );
-    safe Implemented, NtAlpcDeleteSecurityContext => crate::alpc::NtAlpcDeleteSecurityContext, ZwAlpcDeleteSecurityContext(
+    typed Implemented, NtAlpcDeleteSecurityContext => crate::alpc::NtAlpcDeleteSecurityContext, ZwAlpcDeleteSecurityContext(
         port_handle: Handle,
         flags: u32,
-        context_handle: *mut c_void,
+        context_handle: *mut c_void => UserVa,
     );
-    safe Implemented, NtAlpcRevokeSecurityContext => crate::alpc::NtAlpcRevokeSecurityContext, ZwAlpcRevokeSecurityContext(
+    typed Implemented, NtAlpcRevokeSecurityContext => crate::alpc::NtAlpcRevokeSecurityContext, ZwAlpcRevokeSecurityContext(
         port_handle: Handle,
         flags: u32,
-        context_handle: *mut c_void,
+        context_handle: *mut c_void => UserVa,
     );
     typed Implemented, NtAlpcImpersonateClientOfPort => crate::alpc::alpc_impersonate_client_of_port, ZwAlpcImpersonateClientOfPort(
         port_handle: Handle,
@@ -1734,7 +1803,7 @@ register_services! {
     );
     typed Implemented, NtAcceptConnectPort => crate::alpc::accept_connect_port, ZwAcceptConnectPort(
         port_handle: *mut Handle => CallerOut<Handle>,
-        port_context: *mut c_void,
+        port_context: *mut c_void => UserVa,
         connection_request: *const PORT_MESSAGE => CallerIn<PORT_MESSAGE>,
         accept_connection: u8,
         server_view: *mut PORT_VIEW => CallerInOut<PORT_VIEW>,
@@ -1810,13 +1879,13 @@ register_services! {
         maximum_size: *const i64 => CallerIn<i64>,
         priority: u32,
     );
-    safe Implemented, NtSystemDebugControl => crate::kd::NtSystemDebugControl, ZwSystemDebugControl(
+    typed Implemented, NtSystemDebugControl => crate::kd::NtSystemDebugControl, ZwSystemDebugControl(
         command: u32,
-        input_buffer: *const c_void,
+        input_buffer: *const c_void => Unsupported,
         input_buffer_length: u32,
-        output_buffer: *mut c_void,
+        output_buffer: *mut c_void => Unsupported,
         output_buffer_length: u32,
-        return_length: *mut u32,
+        return_length: *mut u32 => Unsupported,
     );
     typed Implemented, NtAllocateLocallyUniqueId => crate::ex::misc::allocate_locally_unique_id, ZwAllocateLocallyUniqueId(
         luid: *mut u64 => CallerOut<u64>,
@@ -1834,7 +1903,7 @@ register_services! {
         buffer: *const c_void => CallerInBuf[length as usize],
         length: u32,
         type_id: *const c_void => CallerInBuf[16],
-        explicit_scope: *const c_void => CallerInBuf[0],
+        explicit_scope: *const c_void => UserVa,
         matching_change_stamp: u32,
         check_stamp: u32,
     );
@@ -1849,7 +1918,7 @@ register_services! {
     );
     typed Implemented, NtDeleteWnfStateData => crate::ex::wnf::delete_wnf_state_data, ZwDeleteWnfStateData(
         state_name: *const u64 => CallerIn<u64>,
-        explicit_scope: *const c_void => CallerInBuf[0],
+        explicit_scope: *const c_void => UserVa,
     );
     typed Implemented, NtDeleteWnfStateName => crate::ex::wnf::delete_wnf_state_name, ZwDeleteWnfStateName(
         state_name: *const u64 => CallerIn<u64>,
@@ -1920,8 +1989,8 @@ register_services! {
     typed Partial, NtSetTimer => crate::ex::tp::set_timer, ZwSetTimer(
         timer_handle: Handle,
         due_time: *const i64 => CallerIn<i64>,
-        timer_apc_routine: *mut c_void,
-        timer_context: *mut c_void,
+        timer_apc_routine: *mut c_void => UserVa,
+        timer_context: *mut c_void => UserVa,
         resume_timer: u8,
         period: i32,
         previous_state: *mut u8 => CallerOut<u8>,
@@ -1997,9 +2066,9 @@ register_services! {
         pnp_control_data: *mut c_void => CallerInOutBuf[pnp_control_data_length as usize],
         pnp_control_data_length: u32,
     );
-    safe Implemented, NtVdmControl => crate::ex::misc::NtVdmControl, ZwVdmControl(
+    typed Implemented, NtVdmControl => crate::ex::misc::NtVdmControl, ZwVdmControl(
         service: u32,
-        service_data: *mut c_void,
+        service_data: *mut c_void => Unsupported,
     );
 
     // Security (`kernel/se`)
@@ -2088,7 +2157,7 @@ register_services! {
         principal_self_sid: *const c_void => CallerSelfDelimited,
         client_token: Handle,
         desired_access: u32,
-        object_type_list: *const c_void => CallerInBuf[0],
+        object_type_list: *const c_void => Unsupported,
         object_type_list_length: u32,
         generic_mapping: *const GENERIC_MAPPING => CallerIn<GENERIC_MAPPING>,
         privilege_set: *mut PRIVILEGE_SET => CallerOutBuf[DynLen::U32(privilege_set_length)],
@@ -2098,7 +2167,7 @@ register_services! {
     );
     typed Partial, NtAccessCheckAndAuditAlarm => crate::se::access::nt_access_check_and_audit_alarm, ZwAccessCheckAndAuditAlarm(
         subsystem_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
-        handle_id: *mut c_void,
+        handle_id: *mut c_void => UserVa,
         object_type_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
         object_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
         security_descriptor: *const c_void => CallerSelfDelimited,
@@ -2111,7 +2180,7 @@ register_services! {
     );
     typed Partial, NtAccessCheckByTypeAndAuditAlarm => crate::se::access::nt_access_check_by_type_and_audit_alarm, ZwAccessCheckByTypeAndAuditAlarm(
         subsystem_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
-        handle_id: *mut c_void,
+        handle_id: *mut c_void => UserVa,
         object_type_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
         object_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
         security_descriptor: *const c_void => CallerSelfDelimited,
@@ -2119,7 +2188,7 @@ register_services! {
         desired_access: u32,
         audit_type: u32,
         flags: u32,
-        object_type_list: *const c_void => CallerInBuf[0],
+        object_type_list: *const c_void => Unsupported,
         object_type_list_length: u32,
         generic_mapping: *const GENERIC_MAPPING => CallerIn<GENERIC_MAPPING>,
         object_creation: u8,
@@ -2127,29 +2196,29 @@ register_services! {
         access_status: *mut NTSTATUS => CallerOut<NTSTATUS>,
         generate_on_close: *mut u8 => CallerOut<u8>,
     );
-    safe Partial, NtCloseObjectAuditAlarm => crate::se::audit::NtCloseObjectAuditAlarm, ZwCloseObjectAuditAlarm(
-        subsystem_name: *const UNICODE_STRING,
-        handle_id: *mut c_void,
+    typed Partial, NtCloseObjectAuditAlarm => crate::se::audit::NtCloseObjectAuditAlarm, ZwCloseObjectAuditAlarm(
+        subsystem_name: *const UNICODE_STRING => Unsupported,
+        handle_id: *mut c_void => UserVa,
         generate_on_close: u8,
     );
-    safe Partial, NtDeleteObjectAuditAlarm => crate::se::audit::NtDeleteObjectAuditAlarm, ZwDeleteObjectAuditAlarm(
-        subsystem_name: *const UNICODE_STRING,
-        handle_id: *mut c_void,
+    typed Partial, NtDeleteObjectAuditAlarm => crate::se::audit::NtDeleteObjectAuditAlarm, ZwDeleteObjectAuditAlarm(
+        subsystem_name: *const UNICODE_STRING => Unsupported,
+        handle_id: *mut c_void => UserVa,
         generate_on_close: u8,
     );
-    safe Partial, NtPrivilegeObjectAuditAlarm => crate::se::audit::NtPrivilegeObjectAuditAlarm, ZwPrivilegeObjectAuditAlarm(
-        subsystem_name: *const UNICODE_STRING,
-        handle_id: *mut c_void,
+    typed Partial, NtPrivilegeObjectAuditAlarm => crate::se::audit::NtPrivilegeObjectAuditAlarm, ZwPrivilegeObjectAuditAlarm(
+        subsystem_name: *const UNICODE_STRING => Unsupported,
+        handle_id: *mut c_void => UserVa,
         client_token: nk_ntabi::ob::Handle,
         desired_access: u32,
-        privileges: *const PRIVILEGE_SET,
+        privileges: *const PRIVILEGE_SET => Unsupported,
         access_granted: u8,
     );
-    safe Partial, NtPrivilegedServiceAuditAlarm => crate::se::audit::NtPrivilegedServiceAuditAlarm, ZwPrivilegedServiceAuditAlarm(
-        subsystem_name: *const UNICODE_STRING,
-        service_name: *const UNICODE_STRING,
+    typed Partial, NtPrivilegedServiceAuditAlarm => crate::se::audit::NtPrivilegedServiceAuditAlarm, ZwPrivilegedServiceAuditAlarm(
+        subsystem_name: *const UNICODE_STRING => Unsupported,
+        service_name: *const UNICODE_STRING => Unsupported,
         client_token: nk_ntabi::ob::Handle,
-        privileges: *const PRIVILEGE_SET,
+        privileges: *const PRIVILEGE_SET => Unsupported,
         access_granted: u8,
     );
     typed Implemented, NtCompareTokens => crate::se::zwtoken::compare_tokens, ZwCompareTokens(
@@ -2314,10 +2383,10 @@ register_services! {
         user: *const c_void => CallerInBuf[16],
         groups: *const c_void => CallerInBuf[DynLen::TokenArray(groups.cast(), 8, 16)],
         privileges: *const c_void => CallerInBuf[DynLen::TokenArray(privileges.cast(), 4, 12)],
-        user_attributes: *const c_void => CallerInBuf[0],
-        device_attributes: *const c_void => CallerInBuf[0],
-        device_groups: *const c_void => CallerInBuf[0],
-        mandatory_policy: *const c_void => CallerInBuf[0],
+        user_attributes: *const c_void => Unsupported,
+        device_attributes: *const c_void => Unsupported,
+        device_groups: *const c_void => Unsupported,
+        mandatory_policy: *const c_void => Unsupported,
         owner: *const c_void => CallerInBuf[8],
         primary_group: *const c_void => CallerInBuf[8],
         default_dacl: *const c_void => CallerInBuf[8],
@@ -2330,7 +2399,7 @@ register_services! {
         object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         package_sid: *const c_void => CallerSelfDelimited,
         capability_count: u32,
-        capabilities: *const c_void => CallerInBuf[0],
+        capabilities: *const c_void => Unsupported,
         handle_count: u32,
         handles: *const Handle => CallerIn<Handle>,
     );
@@ -2349,9 +2418,9 @@ register_services! {
         value_length: *mut u32 => CallerInOut<u32>,
         attributes: *mut u32 => CallerOut<u32>,
     );
-    safe Partial, NtSetSystemEnvironmentValue => crate::hal::variables::NtSetSystemEnvironmentValue, ZwSetSystemEnvironmentValue(
-        variable_name: *const UNICODE_STRING,
-        variable_value: *const UNICODE_STRING,
+    typed Partial, NtSetSystemEnvironmentValue => crate::hal::variables::NtSetSystemEnvironmentValue, ZwSetSystemEnvironmentValue(
+        variable_name: *const UNICODE_STRING => Unsupported,
+        variable_value: *const UNICODE_STRING => Unsupported,
     );
     typed Partial, NtGetCachedSigningLevel => crate::se::zwtoken::get_cached_signing_level, ZwGetCachedSigningLevel(
         file: Handle,
@@ -2361,10 +2430,10 @@ register_services! {
         thumbprint_size: *mut u32 => CallerOut<u32>,
         thumbprint_algorithm: *mut u32 => CallerOut<u32>,
     );
-    safe Partial, NtSetCachedSigningLevel => crate::se::zwtoken::NtSetCachedSigningLevel, ZwSetCachedSigningLevel(
+    typed Partial, NtSetCachedSigningLevel => crate::se::zwtoken::NtSetCachedSigningLevel, ZwSetCachedSigningLevel(
         flags: u32,
         input_signing_level: u8,
-        source_files: *mut Handle,
+        source_files: *mut Handle => Unsupported,
         source_file_count: u32,
         target_file: Handle,
     );
@@ -2387,15 +2456,15 @@ register_services! {
     typed Implemented, NtGetWriteWatch => crate::mm::vm::get_write_watch, ZwGetWriteWatch(
         process_handle: nk_ntabi::ob::Handle,
         flags: u32,
-        base_address: *mut c_void,
+        base_address: *mut c_void => UserVa,
         region_size: usize,
         user_address_array: *mut *mut c_void => CallerOutBuf[DynLen::UsizeMul(entries_in_user_address_array, core::mem::size_of::<*mut c_void>())],
         entries_in_user_address_array: *mut usize => CallerInOut<usize>,
         granularity: *mut u32 => CallerOut<u32>,
     );
-    safe Implemented, NtResetWriteWatch => crate::mm::vm::NtResetWriteWatch, ZwResetWriteWatch(
+    typed Implemented, NtResetWriteWatch => crate::mm::vm::NtResetWriteWatch, ZwResetWriteWatch(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut c_void,
+        base_address: *mut c_void => UserVa,
         region_size: usize,
     );
     typed Partial, NtOpenPartition => crate::mm::vm::open_partition, ZwOpenPartition(
@@ -2564,7 +2633,7 @@ register_services! {
         object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         create_options: u32,
         notification_mask: u32,
-        enlistment_key: *mut c_void => CallerInBuf[0],
+        enlistment_key: *mut c_void => UserVa,
     );
     typed Implemented, NtOpenEnlistment => crate::tm::syscalls::open_enlistment, ZwOpenEnlistment(
         en_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
@@ -2612,7 +2681,7 @@ register_services! {
     );
     typed Implemented, NtRecoverEnlistment => crate::tm::syscalls::recover_enlistment, ZwRecoverEnlistment(
         en_handle: nk_ntabi::ob::Handle,
-        enlistment_key: *mut c_void => CallerInBuf[0],
+        enlistment_key: *mut c_void => UserVa,
     );
     typed Implemented, NtSinglePhaseReject => crate::tm::syscalls::single_phase_reject, ZwSinglePhaseReject(
         en_handle: nk_ntabi::ob::Handle,

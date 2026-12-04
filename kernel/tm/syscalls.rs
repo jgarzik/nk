@@ -18,7 +18,7 @@ use super::{
 };
 use crate::ke;
 use crate::ob::{handle, object};
-use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerOut, CallerOutBuf};
+use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerOut, CallerOutBuf, UserVa};
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use nk_ntabi::etw::GUID;
@@ -1070,7 +1070,7 @@ pub fn create_enlistment(
     object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
     create_options: u32,
     notification_mask: u32,
-    enlistment_key: CallerInBuf,
+    enlistment_key: UserVa,
 ) -> NTSTATUS {
     let mode = en_handle.mode();
     let rm_body = match ref_handle::<ResourceManager>(rm_handle, RESOURCEMANAGER_ENLIST, mode) {
@@ -1299,9 +1299,9 @@ pub fn single_phase_reject(en_handle: Handle, tm_virtual_clock: CallerIn<i64>) -
 }
 
 /// `NtRecoverEnlistment` (slot 361).
-pub fn recover_enlistment(en_handle: Handle, enlistment_key: CallerInBuf) -> NTSTATUS {
-    let body = match ref_handle::<Enlistment>(en_handle, ENLISTMENT_RECOVER, enlistment_key.mode())
-    {
+pub fn recover_enlistment(en_handle: Handle, _enlistment_key: UserVa) -> NTSTATUS {
+    let mode = capture::mode();
+    let body = match ref_handle::<Enlistment>(en_handle, ENLISTMENT_RECOVER, mode) {
         Ok(b) => b,
         Err(st) => return st,
     };

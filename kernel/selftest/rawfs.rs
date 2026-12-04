@@ -199,10 +199,7 @@ fn mount() -> Result<(), &'static str> {
         Status: STATUS_PENDING,
         Information: 0,
     };
-    let buf = file::Buffer {
-        address: async_buf.as_mut_ptr().addr(),
-        len: async_buf.len(),
-    };
+    let buf = file::Buffer::of_mut(&mut async_buf);
     // SAFETY: `async_buf` and `async_iosb` stay alive until the event signals below.
     let st = unsafe {
         file::read_async(

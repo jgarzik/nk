@@ -1472,7 +1472,7 @@ pub unsafe fn name(thread: *mut Thread) -> alloc::vec::Vec<u16> {
 /// `NtWaitForAlertByThreadId`: wait on the calling thread's per-thread alert
 /// latch (used by `ntdll` SRW locks, condition variables, and `RtlWaitOnAddress`).
 pub fn wait_for_alert_by_thread_id(
-    _address: *const core::ffi::c_void,
+    _address: crate::svc::capture::UserVa,
     timeout: crate::svc::capture::CallerIn<i64>,
 ) -> nk_ntabi::status::NTSTATUS {
     let due = match timeout.read_opt() {
@@ -1500,8 +1500,8 @@ pub fn wait_for_alert_by_thread_id(
 
 /// `NtAlertThreadByThreadId`: signal the target thread's per-thread alert latch.
 #[allow(non_snake_case)]
-pub extern "C" fn NtAlertThreadByThreadId(
-    thread_id: *mut core::ffi::c_void,
+pub fn NtAlertThreadByThreadId(
+    thread_id: crate::svc::capture::UserVa,
 ) -> nk_ntabi::status::NTSTATUS {
     let tid = thread_id.addr() as u64;
     let target = match crate::ps::cid::lookup_thread(tid) {

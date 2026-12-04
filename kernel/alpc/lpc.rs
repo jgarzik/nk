@@ -122,7 +122,7 @@ pub(crate) fn connect_port(
         if let Some((_, cbase)) = mapped {
             let _ = crate::mm::view::NtUnmapViewOfSection(
                 nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                core::ptr::with_exposed_provenance_mut(cbase as usize),
+                crate::svc::capture::UserVa::from_usize(cbase as usize),
             );
         }
     };
@@ -345,7 +345,7 @@ pub(crate) fn listen_port(
 /// to the calling process (`ALPC-1`).
 pub(crate) fn accept_connect_port(
     port_handle: CallerOut<Handle>,
-    port_context: *mut c_void,
+    port_context: capture::UserVa,
     connection_request: CallerIn<PORT_MESSAGE>,
     accept_connection: u8,
     _server_view: CallerInOut<PORT_VIEW>,

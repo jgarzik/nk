@@ -790,14 +790,19 @@ pub fn nt_access_check_by_type(
     _principal_self_sid: crate::svc::capture::CallerSelfDelimited,
     client_token: nk_ntabi::ob::Handle,
     desired_access: u32,
-    _object_type_list: crate::svc::capture::CallerInBuf,
-    _object_type_list_length: u32,
+    object_type_list: crate::svc::capture::Unsupported,
+    object_type_list_length: u32,
     generic_mapping: crate::svc::capture::CallerIn<GENERIC_MAPPING>,
     privilege_set: crate::svc::capture::CallerOutBuf,
     privilege_set_length: crate::svc::capture::CallerInOut<u32>,
     granted_access: crate::svc::capture::CallerOut<u32>,
     access_status: crate::svc::capture::CallerOut<NTSTATUS>,
 ) -> NTSTATUS {
+    if object_type_list_length != 0
+        && let Err(st) = object_type_list.reject_if_present()
+    {
+        return st;
+    }
     nt_access_check(
         security_descriptor,
         client_token,
@@ -815,7 +820,7 @@ pub fn nt_access_check_by_type(
 #[allow(clippy::too_many_arguments)]
 pub fn nt_access_check_and_audit_alarm(
     _subsystem_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
-    _handle_id: *mut c_void,
+    _handle_id: crate::svc::capture::UserVa,
     _object_type_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
     _object_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
     security_descriptor: crate::svc::capture::CallerSelfDelimited,
@@ -862,7 +867,7 @@ pub fn nt_access_check_and_audit_alarm(
 #[allow(clippy::too_many_arguments)]
 pub fn nt_access_check_by_type_and_audit_alarm(
     subsystem_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
-    handle_id: *mut c_void,
+    handle_id: crate::svc::capture::UserVa,
     object_type_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
     object_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
     security_descriptor: crate::svc::capture::CallerSelfDelimited,
@@ -870,14 +875,19 @@ pub fn nt_access_check_by_type_and_audit_alarm(
     desired_access: u32,
     _audit_type: u32,
     _flags: u32,
-    _object_type_list: crate::svc::capture::CallerInBuf,
-    _object_type_list_length: u32,
+    object_type_list: crate::svc::capture::Unsupported,
+    object_type_list_length: u32,
     generic_mapping: crate::svc::capture::CallerIn<GENERIC_MAPPING>,
     object_creation: u8,
     granted_access: crate::svc::capture::CallerOut<u32>,
     access_status: crate::svc::capture::CallerOut<NTSTATUS>,
     generate_on_close: crate::svc::capture::CallerOut<u8>,
 ) -> NTSTATUS {
+    if object_type_list_length != 0
+        && let Err(st) = object_type_list.reject_if_present()
+    {
+        return st;
+    }
     nt_access_check_and_audit_alarm(
         subsystem_name,
         handle_id,
