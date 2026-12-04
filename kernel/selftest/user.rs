@@ -948,6 +948,17 @@ nk_user_stub_cb_end:
         end: *const u8,
         teb: u64,
     ) -> Result<(), &'static str> {
+        run_user_snippet_on(proc, code_pa, start, end, teb, thread::ANYWHERE)
+    }
+
+    fn run_user_snippet_on(
+        proc: *mut process::Process,
+        code_pa: u64,
+        start: *const u8,
+        end: *const u8,
+        teb: u64,
+        affinity: u64,
+    ) -> Result<(), &'static str> {
         // SAFETY: `start..end` is a valid `.rdata` stub smaller than one page;
         // `code_pa` is our owned physical code frame mapped at `CODE_VA`.
         unsafe {
@@ -959,12 +970,8 @@ nk_user_stub_cb_end:
             arch::sync_icache(dst, mm::PAGE_SIZE);
         }
 
-        let t = thread::create_unstarted(
-            enter_user_trampoline,
-            0,
-            thread::NORMAL_PRIORITY,
-            thread::ANYWHERE,
-        )?;
+        let t =
+            thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, affinity)?;
         // SAFETY: `t` is unstarted and `proc` is a live process.
         unsafe {
             thread::assign_process(t, proc);
@@ -1305,6 +1312,35 @@ nk_user_stub_cb_end:
                     || info1 != guard_base.addr() as u64
                 {
                     return Err("Ring 3 guard-page read did not raise STATUS_GUARD_PAGE_VIOLATION");
+                }
+                // Ring 3 reading a kernel-stack guard page (e.g. CPU 0's DPC
+                // stack guard) must report `STATUS_ACCESS_VIOLATION` identically
+                // to any other kernel address, never `STATUS_UNSUCCESSFUL`.
+                let dpc_guard_va = arch::percpu_of(0)
+                    .ok_or("CPU 0 percpu missing")?
+                    .dpcs()
+                    .stack()
+                    .base
+                    - mm::PAGE_SIZE as u64;
+                // SAFETY: `data_pa` is our owned page mapped at `DATA_VA`.
+                unsafe {
+                    mm::phys_to_virt(data_pa).cast::<u64>().write(dpc_guard_va);
+                }
+                arch::user::set_exception_observer(true);
+                run_user_snippet_on(
+                    proc,
+                    code_pa,
+                    &raw const nk_user_stub_read_ptr,
+                    &raw const nk_user_stub_read_ptr_end,
+                    0,
+                    1u64 << 0,
+                )?;
+                arch::user::set_exception_observer(false);
+                let (kcode, _, _, kinfo1) = arch::user::observed_exception();
+                if kcode != crate::ke::seh::STATUS_ACCESS_VIOLATION || kinfo1 != dpc_guard_va {
+                    return Err(
+                        "Ring 3 read of kernel-stack guard did not raise STATUS_ACCESS_VIOLATION",
+                    );
                 }
             }
 

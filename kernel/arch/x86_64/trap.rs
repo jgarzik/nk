@@ -733,7 +733,8 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
         super::cpu::kernel_stack(),
         super::cpu::percpu().dpcs().stack().base,
     ];
-    let overflow = matches!(vector, DOUBLE_FAULT | PAGE_FAULT)
+    let overflow = !from_user
+        && matches!(vector, DOUBLE_FAULT | PAGE_FAULT)
         && stacks
             .iter()
             .any(|&base| crate::mm::stack::is_overflow(base, cr2));
