@@ -10,10 +10,12 @@
 //! over the whole arena (`doc/UNSAFE.md`).
 
 #![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
 
 extern crate alloc;
 
 pub mod frames;
+#[allow(unsafe_code)]
 pub mod heap;
 pub mod pagefile;
 pub mod pfn;

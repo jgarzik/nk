@@ -1096,7 +1096,8 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
                     .file_size
                     .load(core::sync::atomic::Ordering::Acquire)
             };
-            let unlocked = crate::mm::cache::unlock_page(frame);
+            // SAFETY: `frame` was locked by `cache::lock_page` above.
+            let unlocked = unsafe { crate::mm::cache::unlock_page(frame) };
             st == STATUS_USER_MAPPED_FILE
                 && dirty_still > 0
                 && size_still == nkfs::FILE_BYTES as i64

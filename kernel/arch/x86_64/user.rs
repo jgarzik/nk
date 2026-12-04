@@ -1532,7 +1532,7 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
             let inner = space.read();
             if let Some(&vad) = inner.vads.find_containing(frame.rip) {
                 mod_off = frame.rip.saturating_sub(vad.start);
-                if let Some(wname) = crate::mm::view::mapped_filename(vad) {
+                if let Some(wname) = crate::mm::view::mapped_filename(&inner, vad) {
                     let start = wname
                         .iter()
                         .rposition(|&c| c == u16::from(b'\\'))

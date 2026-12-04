@@ -184,19 +184,17 @@ fn valid_user_pte_for_vad(pa: u64, prot: nk_mm::pt::Prot, cow: bool, arm_ww: boo
 /// True if `raw` at `va` represents a committed page inside `vad` (honoring
 /// lazy VAD-level commit, explicit `UserSwPte::Decommitted` markers, and
 /// section-wide prototype-PTE commit state for `SEC_RESERVE` mapped views).
-fn is_page_committed_at(vad: Vad, va: u64, raw: u64) -> bool {
+fn is_page_committed_at(inner: &AddressSpaceInner, vad: Vad, va: u64, raw: u64) -> bool {
     if raw == 0 {
         if vad.default_committed {
             return true;
         }
-        if let VadKind::Mapped {
-            section, offset, ..
-        } = vad.kind
+        if let VadKind::Mapped { offset, .. } = vad.kind
+            && let Some(sec) = inner.section_of(vad.start)
         {
-            let sec_ptr = core::ptr::with_exposed_provenance::<super::section::Section>(section);
             let sec_page = (offset + (va - vad.start)) / PAGE_SIZE as u64;
-            // SAFETY: `vad` holds a counted reference on `sec_ptr` under `space.lock()`.
-            return unsafe { super::view::section_is_page_committed(sec_ptr, sec_page) };
+            // SAFETY: `sec` is a live `SECTION_TYPE` object owned by `inner`.
+            return unsafe { super::view::section_is_page_committed(sec, sec_page) };
         }
         false
     } else if arch::pt_arch().present(raw) {
@@ -224,27 +222,30 @@ fn is_page_committed(vad: Vad, raw: u64) -> bool {
 }
 
 /// Extract `(state, win32_protect)` of one page inside a known VAD from its raw PTE.
-fn pte_state_and_protect(vad: Vad, page: u64, raw: u64) -> (u32, u32) {
+fn pte_state_and_protect(inner: &AddressSpaceInner, vad: Vad, page: u64, raw: u64) -> (u32, u32) {
     let arch_pt = arch::pt_arch();
     if raw == 0 {
         if !vad.default_committed {
-            if let VadKind::Mapped {
-                section, offset, ..
-            } = vad.kind
+            if let VadKind::Mapped { offset, .. } = vad.kind
+                && let Some(sec) = inner.section_of(vad.start)
             {
-                let sec_ptr =
-                    core::ptr::with_exposed_provenance::<super::section::Section>(section);
                 let sec_page = (offset + (page - vad.start)) / PAGE_SIZE as u64;
-                // SAFETY: `vad` holds a counted reference on `sec_ptr` under `space.lock()`.
-                if unsafe { super::view::section_is_page_committed(sec_ptr, sec_page) } {
-                    return (MEM_COMMIT, super::view::prototype_page_protect(vad, page));
+                // SAFETY: `sec` is a live `SECTION_TYPE` object owned by `inner`.
+                if unsafe { super::view::section_is_page_committed(sec, sec_page) } {
+                    return (
+                        MEM_COMMIT,
+                        super::view::prototype_page_protect(inner, vad, page),
+                    );
                 }
             }
             return (MEM_RESERVE, 0);
         }
         return match vad.kind {
             VadKind::Private => (MEM_COMMIT, vad.protect),
-            VadKind::Mapped { .. } => (MEM_COMMIT, super::view::prototype_page_protect(vad, page)),
+            VadKind::Mapped { .. } => (
+                MEM_COMMIT,
+                super::view::prototype_page_protect(inner, vad, page),
+            ),
         };
     }
     if arch_pt.present(raw) {
@@ -264,7 +265,7 @@ fn pte_state_and_protect(vad: Vad, page: u64, raw: u64) -> (u32, u32) {
             let w32 = if mm_prot != 0 {
                 mm_to_win32(mm_prot)
             } else {
-                super::view::prototype_page_protect(vad, page)
+                super::view::prototype_page_protect(inner, vad, page)
             };
             (MEM_COMMIT, w32)
         }
@@ -300,14 +301,20 @@ fn downgrade_mm_for_cow(mm_prot: u8) -> u8 {
 /// Downgrade direct-write protection to copy-on-write (preserving `MM_PROT_GUARD`
 /// if present) whenever `pa` is a shared prototype frame on a `!share_write`
 /// mapped view (`SEC_IMAGE` or `PAGE_WRITECOPY`).
-fn downgrade_shared_write_prot(vad: Vad, va: u64, pa: u64, mm_prot: u8) -> u8 {
+fn downgrade_shared_write_prot(
+    inner: &AddressSpaceInner,
+    vad: Vad,
+    va: u64,
+    pa: u64,
+    mm_prot: u8,
+) -> u8 {
     if matches!(
         vad.kind,
         VadKind::Mapped {
             share_write: false,
             ..
         }
-    ) && super::view::is_shared_frame(vad, va, pa)
+    ) && super::view::is_shared_frame(inner, vad, va, pa)
     {
         downgrade_mm_for_cow(mm_prot)
     } else {
@@ -319,16 +326,15 @@ fn downgrade_shared_write_prot(vad: Vad, va: u64, pa: u64, mm_prot: u8) -> u8 {
 /// if the page is uncommitted, or `Err(STATUS_INSUFFICIENT_RESOURCES)` if page
 /// tables cannot be allocated. Also returns `(old_win32_prot, needs_tlb_flush)`.
 fn protect_one_page(
-    space: &AddressSpace,
     inner: &mut AddressSpaceInner,
     vad: Vad,
     va: u64,
     new_mm_prot: u8,
 ) -> Result<(u32, bool), NTSTATUS> {
     let arch_pt = arch::pt_arch();
-    let old = space.read_pte(va);
+    let old = inner.read_pte(va);
     if old == 0 {
-        if !is_page_committed_at(vad, va, 0) {
+        if !is_page_committed_at(inner, vad, va, 0) {
             return Err(STATUS_NOT_COMMITTED);
         }
         return match vad.kind {
@@ -337,13 +343,13 @@ fn protect_one_page(
                     mm_prot: new_mm_prot,
                 }
                 .encode();
-                space
+                inner
                     .write_pte(va, dz)
                     .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
                 Ok((vad.protect, false))
             }
             VadKind::Mapped { share_write, .. } => {
-                let old_w32 = super::view::prototype_page_protect(vad, va);
+                let old_w32 = super::view::prototype_page_protect(inner, vad, va);
                 let eff_mm = if share_write {
                     new_mm_prot
                 } else {
@@ -354,7 +360,7 @@ fn protect_one_page(
                     mm_prot: eff_mm,
                 }
                 .encode();
-                space
+                inner
                     .write_pte(va, proto)
                     .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
                 Ok((old_w32, false))
@@ -371,7 +377,7 @@ fn protect_one_page(
         // Never grant direct write access to a shared prototype frame on a CoW
         // or image view (even combined with `PAGE_GUARD`): downgrade RW/RWX to
         // WRITECOPY/EXECUTE_WRITECOPY so the first write breaks CoW cleanly.
-        let eff_mm = downgrade_shared_write_prot(vad, va, pa, new_mm_prot);
+        let eff_mm = downgrade_shared_write_prot(inner, vad, va, pa, new_mm_prot);
         let new_entry = if let Some((hw_prot, cow)) = mm_to_user_hw(eff_mm) {
             valid_user_pte_for_vad(pa, hw_prot, cow, vad.write_watch)
         } else {
@@ -386,7 +392,7 @@ fn protect_one_page(
         // Replace the live PTE using Break-Before-Make where required (arm64),
         // atomically capturing any hardware Dirty bit set by a concurrent write
         // so it is preserved in the PFN database and write-watch set.
-        let (swapped, flushed) = space
+        let (swapped, flushed) = inner
             .replace_pte_bbm(va, new_entry)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         if vad.write_watch && arch_pt.dirty(swapped) {
@@ -412,7 +418,7 @@ fn protect_one_page(
                     mm_prot: new_mm_prot,
                 }
                 .encode();
-                space
+                inner
                     .write_pte(va, new_entry)
                     .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
                 Ok((mm_to_win32(mm_prot), false))
@@ -428,14 +434,14 @@ fn protect_one_page(
                     mm_prot: new_mm_prot,
                 }
                 .encode();
-                space
+                inner
                     .write_pte(va, new_entry)
                     .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
                 Ok((mm_to_win32(mm_prot), false))
             }
             UserSwPte::Transition { pfn, mm_prot } => {
                 let pa = pfn * PAGE_SIZE as u64;
-                let eff_mm = downgrade_shared_write_prot(vad, va, pa, new_mm_prot);
+                let eff_mm = downgrade_shared_write_prot(inner, vad, va, pa, new_mm_prot);
                 let new_entry = if let Some((hw_prot, cow)) = mm_to_user_hw(eff_mm) {
                     valid_user_pte_for_vad(pa, hw_prot, cow, vad.write_watch)
                 } else {
@@ -445,7 +451,7 @@ fn protect_one_page(
                     }
                     .encode()
                 };
-                space
+                inner
                     .write_pte(va, new_entry)
                     .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
                 Ok((mm_to_win32(mm_prot), false))
@@ -454,7 +460,7 @@ fn protect_one_page(
                 let old_w32 = if mm_prot != 0 {
                     mm_to_win32(mm_prot)
                 } else {
-                    super::view::prototype_page_protect(vad, va)
+                    super::view::prototype_page_protect(inner, vad, va)
                 };
                 let eff_mm = match vad.kind {
                     VadKind::Mapped {
@@ -467,7 +473,7 @@ fn protect_one_page(
                     mm_prot: eff_mm,
                 }
                 .encode();
-                space
+                inner
                     .write_pte(va, new_entry)
                     .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
                 Ok((old_w32, false))
@@ -478,7 +484,7 @@ fn protect_one_page(
 
 /// Count committed pages in `[lo, hi)` inside `vad` using the subtree-skipping
 /// page-table range walker (O(populated PTEs), never O(VA span)).
-fn count_committed_in_vad(space: &AddressSpace, vad: Vad, lo: u64, hi: u64) -> u64 {
+fn count_committed_in_vad(inner: &AddressSpaceInner, vad: Vad, lo: u64, hi: u64) -> u64 {
     if lo >= hi {
         return 0;
     }
@@ -486,7 +492,7 @@ fn count_committed_in_vad(space: &AddressSpace, vad: Vad, lo: u64, hi: u64) -> u
     let arch_pt = arch::pt_arch();
     if vad.default_committed {
         let mut decommitted = 0u64;
-        space.walk_ptes(lo, hi, |_, slot| {
+        inner.walk_ptes(lo, hi, |_, slot| {
             let raw = slot.load(core::sync::atomic::Ordering::Relaxed);
             if !arch_pt.present(raw) && matches!(UserSwPte::decode(raw), UserSwPte::Decommitted) {
                 decommitted += 1;
@@ -496,7 +502,7 @@ fn count_committed_in_vad(space: &AddressSpace, vad: Vad, lo: u64, hi: u64) -> u
         total.saturating_sub(decommitted)
     } else {
         let mut committed = 0u64;
-        space.walk_ptes(lo, hi, |_, slot| {
+        inner.walk_ptes(lo, hi, |_, slot| {
             let raw = slot.load(core::sync::atomic::Ordering::Relaxed);
             if arch_pt.present(raw)
                 || !matches!(
@@ -612,15 +618,14 @@ fn allocate_vm(
             ..
         } = vad.kind
         {
-            let sec_ptr = core::ptr::with_exposed_provenance::<super::section::Section>(section);
-            // SAFETY: `vad` holds a counted section reference while `space.lock()` is held.
-            if is_image || !unsafe { super::view::is_reserve_section(sec_ptr) } {
+            let Some(sec_ref) = inner.section_ref_of(vad.start) else {
+                return Err(STATUS_CONFLICTING_ADDRESSES);
+            };
+            if is_image || !super::view::is_reserve_section(&sec_ref) {
                 return Err(STATUS_CONFLICTING_ADDRESSES);
             }
             let vad_start = vad.start;
             let vad_end = vad.end;
-            // SAFETY: `vad` holds a live section reference while `space.lock()` is held.
-            let sec_ref = unsafe { crate::ob::object::ObRef::new_typed(sec_ptr.cast_mut()) };
             drop(inner);
             let mut commit_va = start;
             while commit_va < end {
@@ -683,7 +688,7 @@ fn allocate_vm(
 
         // Charge global commit BEFORE allocating any intermediate page tables (`M-01`).
         let to_charge = if matches!(vad.kind, VadKind::Private) {
-            let already = count_committed_in_vad(space, vad, start, end);
+            let already = count_committed_in_vad(&inner, vad, start, end);
             total_pages.saturating_sub(already)
         } else {
             0
@@ -697,9 +702,9 @@ fn allocate_vm(
         // wipe already-committed resident pages.
         let mut pt_va = start;
         while pt_va < end {
-            if space.ensure_pt(pt_va).is_err() {
+            if inner.ensure_pt(pt_va).is_err() {
                 inner.uncharge_commit(to_charge);
-                space.prune_empty_tables(start, pt_va, false);
+                inner.prune_empty_tables(start, pt_va, false);
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
             let next_pt = (pt_va & !0x1F_FFFF).saturating_add(0x20_0000);
@@ -709,7 +714,7 @@ fn allocate_vm(
         let mut flushed = false;
         let mut va = start;
         while va < end {
-            let raw = space.read_pte(va);
+            let raw = inner.read_pte(va);
             if !is_page_committed(vad, raw) {
                 let sw_pte = match vad.kind {
                     VadKind::Private => UserSwPte::DemandZero { mm_prot }.encode(),
@@ -719,7 +724,7 @@ fn allocate_vm(
                     }
                     .encode(),
                 };
-                if space.write_pte(va, sw_pte).is_err() {
+                if inner.write_pte(va, sw_pte).is_err() {
                     inner.uncharge_commit(to_charge.saturating_sub(newly_committed));
                     if let Some(vad_mut) = inner.vads.find_containing_mut(start) {
                         vad_mut.committed_pages += newly_committed;
@@ -732,7 +737,7 @@ fn allocate_vm(
                 newly_committed += 1;
             } else {
                 // Already committed: Windows updates its protection to `protect`.
-                match protect_one_page(space, &mut inner, vad, va, mm_prot) {
+                match protect_one_page(&mut inner, vad, va, mm_prot) {
                     Ok((_, need_flush)) => flushed |= need_flush,
                     Err(st) => {
                         inner.uncharge_commit(to_charge.saturating_sub(newly_committed));
@@ -969,7 +974,7 @@ pub(crate) fn allocate_virtual_memory_ex<'s>(
 /// pre-allocated before any PTE is cleared so OOM fails cleanly without losing
 /// decommit markers or drifting commit accounting.
 fn decommit_private_range(
-    space: &AddressSpace,
+    inner: &mut AddressSpaceInner,
     vad: Vad,
     start: u64,
     end: u64,
@@ -979,9 +984,9 @@ fn decommit_private_range(
         const PT_SPAN: u64 = 512 * PAGE_SIZE as u64;
         let mut pt_va = start & !(PT_SPAN - 1);
         while pt_va < end {
-            if space.ensure_pt(pt_va).is_err() {
+            if inner.ensure_pt(pt_va).is_err() {
                 if pt_va > start {
-                    space.prune_empty_tables(start, pt_va, true);
+                    inner.prune_empty_tables(start, pt_va, true);
                 }
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
@@ -1015,7 +1020,7 @@ fn decommit_private_range(
         *batch_len = 0;
     };
 
-    space.clear_range(start, end, |va, old| {
+    inner.clear_range(start, end, |va, old| {
         let pa_to_free = if arch_pt.present(old) {
             non_default_decommitted += 1;
             flush_lo = flush_lo.min(va);
@@ -1061,12 +1066,12 @@ fn decommit_private_range(
         let marker = UserSwPte::Decommitted.encode();
         let mut va = start;
         while va < end {
-            let ok = space.write_pte(va, marker);
+            let ok = inner.write_pte(va, marker);
             debug_assert!(ok.is_ok(), "pre-allocated page table missing for {va:#x}");
             va += PAGE_SIZE as u64;
         }
     } else {
-        space.prune_empty_tables(start, end, true);
+        inner.prune_empty_tables(start, end, true);
     }
 
     Ok(if vad.default_committed {
@@ -1114,7 +1119,7 @@ pub(crate) fn free_virtual_memory(
             if inner.is_secured(vad.start, vad.end) {
                 return Err(STATUS_UNABLE_TO_FREE_VM);
             }
-            let decommitted = decommit_private_range(space, vad, vad.start, vad.end, false)?;
+            let decommitted = decommit_private_range(&mut inner, vad, vad.start, vad.end, false)?;
             inner.clear_locks_in(vad.start, vad.end);
             inner.write_watch.remove(&vad.start);
             inner.vads.remove(vad.start);
@@ -1151,19 +1156,20 @@ pub(crate) fn free_virtual_memory(
             } else {
                 (None, None)
             };
-            let decommitted = decommit_private_range(space, vad, start, end, false)?;
+            let decommitted = decommit_private_range(&mut inner, vad, start, end, false)?;
             inner.clear_locks_in(start, end);
             inner.write_watch.remove(&vad.start);
             inner.vads.remove(vad.start);
             // Re-insert any surviving prefix and/or suffix of the private VAD
             // (Windows' `ntdll` heap manager trims alignment slack via partial `MEM_RELEASE`).
             if start > vad.start {
+                let prefix_committed = count_committed_in_vad(&inner, vad, vad.start, start);
                 let inserted = inner.vads.insert(Vad {
                     start: vad.start,
                     end: start,
                     protect: vad.protect,
                     kind: VadKind::Private,
-                    committed_pages: count_committed_in_vad(space, vad, vad.start, start),
+                    committed_pages: prefix_committed,
                     write_watch: vad.write_watch,
                     default_committed: vad.default_committed,
                 });
@@ -1173,12 +1179,13 @@ pub(crate) fn free_virtual_memory(
                 }
             }
             if end < vad.end {
+                let suffix_committed = count_committed_in_vad(&inner, vad, end, vad.end);
                 let inserted = inner.vads.insert(Vad {
                     start: end,
                     end: vad.end,
                     protect: vad.protect,
                     kind: VadKind::Private,
-                    committed_pages: count_committed_in_vad(space, vad, end, vad.end),
+                    committed_pages: suffix_committed,
                     write_watch: vad.write_watch,
                     default_committed: vad.default_committed,
                 });
@@ -1208,7 +1215,7 @@ pub(crate) fn free_virtual_memory(
         }
         let whole_vad = start == vad.start && end == vad.end;
         let mark_decommitted = vad.default_committed && !whole_vad;
-        let decommitted = decommit_private_range(space, vad, start, end, mark_decommitted)?;
+        let decommitted = decommit_private_range(&mut inner, vad, start, end, mark_decommitted)?;
         inner.clear_locks_in(start, end);
         if let Some(bm) = inner.write_watch.get_mut(&vad.start) {
             bm.clear_range(start, end);
@@ -1270,7 +1277,7 @@ pub(crate) fn protect_virtual_memory(
     if end > vad.end {
         return Err(STATUS_CONFLICTING_ADDRESSES);
     }
-    if !super::view::section_protect_allows(vad, new_protect) {
+    if !super::view::section_protect_allows(&inner, vad, new_protect) {
         return Err(STATUS_SECTION_PROTECTION);
     }
     if inner.protect_blocked_by_secure(start, end, new_protect) {
@@ -1280,7 +1287,7 @@ pub(crate) fn protect_virtual_memory(
     if vad.default_committed {
         let arch_pt = arch::pt_arch();
         let mut all_committed = true;
-        space.walk_ptes(start, end, |_, slot| {
+        inner.walk_ptes(start, end, |_, slot| {
             let raw = slot.load(core::sync::atomic::Ordering::Relaxed);
             if !arch_pt.present(raw) && matches!(UserSwPte::decode(raw), UserSwPte::Decommitted) {
                 all_committed = false;
@@ -1294,7 +1301,7 @@ pub(crate) fn protect_virtual_memory(
     } else {
         let mut check = start;
         while check < end {
-            if !is_page_committed_at(vad, check, space.read_pte(check)) {
+            if !is_page_committed_at(&inner, vad, check, inner.read_pte(check)) {
                 return Err(STATUS_NOT_COMMITTED);
             }
             check += PAGE_SIZE as u64;
@@ -1305,7 +1312,7 @@ pub(crate) fn protect_virtual_memory(
     let mut flushed = false;
     let mut va = start;
     while va < end {
-        let (old_w32, need_flush) = match protect_one_page(space, &mut inner, vad, va, new_mm) {
+        let (old_w32, need_flush) = match protect_one_page(&mut inner, vad, va, new_mm) {
             Ok(v) => v,
             Err(st) => {
                 if flushed && va > start {
@@ -1385,17 +1392,21 @@ pub(crate) fn query_virtual_memory(
                     _pad1: 0,
                 }
             } else if let Some(&vad) = inner.vads.find_containing(va) {
-                let (state, prot) = pte_state_and_protect(vad, va, space.read_pte(va));
+                let (state, prot) = pte_state_and_protect(&inner, vad, va, inner.read_pte(va));
                 let uniform_zero = !matches!(vad.kind, VadKind::Mapped { is_image: true, .. });
-                let default_zero = uniform_zero.then(|| pte_state_and_protect(vad, va, 0));
+                let default_zero = uniform_zero.then(|| pte_state_and_protect(&inner, vad, va, 0));
                 let mut end = va + PAGE_SIZE as u64;
                 while end < vad.end {
                     if default_zero == Some((state, prot)) {
                         // Skip empty page-table subtrees in O(1) (`M-02`).
-                        match space.find_first_nonzero_pte(end, vad.end) {
+                        match inner.find_first_nonzero_pte(end, vad.end) {
                             Some(next_nz) => {
-                                let (s2, p2) =
-                                    pte_state_and_protect(vad, next_nz, space.read_pte(next_nz));
+                                let (s2, p2) = pte_state_and_protect(
+                                    &inner,
+                                    vad,
+                                    next_nz,
+                                    inner.read_pte(next_nz),
+                                );
                                 if s2 != state || p2 != prot {
                                     end = next_nz;
                                     break;
@@ -1409,7 +1420,7 @@ pub(crate) fn query_virtual_memory(
                             }
                         }
                     }
-                    let (s2, p2) = pte_state_and_protect(vad, end, space.read_pte(end));
+                    let (s2, p2) = pte_state_and_protect(&inner, vad, end, inner.read_pte(end));
                     if s2 != state || p2 != prot {
                         break;
                     }
@@ -1500,7 +1511,7 @@ pub(crate) fn query_virtual_memory(
             let (mut raw, mut out) = memory_information.capture_for_write(total_bytes)?;
             let arch_pt = arch::pt_arch();
             {
-                let _guard = space.read();
+                let guard = space.read();
                 for chunk in raw.as_chunks_mut::<ENTRY_SZ>().0 {
                     let entry_va = u64::from_le_bytes([
                         chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
@@ -1508,7 +1519,7 @@ pub(crate) fn query_virtual_memory(
                     ]);
                     let pva = page_down(entry_va);
                     let attrs = if pva < USER_PROBE_VA {
-                        let pte = space.read_pte(pva);
+                        let pte = guard.read_pte(pva);
                         u64::from(arch_pt.present(pte))
                     } else {
                         0
@@ -1553,7 +1564,7 @@ pub(crate) fn query_virtual_memory(
                     .vads
                     .find_containing(va)
                     .copied()
-                    .and_then(super::view::mapped_filename)
+                    .and_then(|vad| super::view::mapped_filename(&inner, vad))
             };
             let Some(name) = name_opt else {
                 return Err(STATUS_INVALID_ADDRESS);
@@ -1717,7 +1728,7 @@ fn lock_or_unlock_range(
                     let Some(&vad) = inner.vads.find_containing(va) else {
                         return Err(STATUS_NOT_COMMITTED);
                     };
-                    let pte = space.read_pte(va);
+                    let pte = inner.read_pte(va);
                     if !is_page_committed(vad, pte) {
                         return Err(STATUS_NOT_COMMITTED);
                     }
@@ -1755,7 +1766,7 @@ fn lock_or_unlock_range(
                         let Some(&vad) = inner.vads.find_containing(va) else {
                             return Err(STATUS_NOT_COMMITTED);
                         };
-                        let pte = space.read_pte(va);
+                        let pte = inner.read_pte(va);
                         if !is_page_committed(vad, pte) {
                             return Err(STATUS_NOT_COMMITTED);
                         }
@@ -1790,7 +1801,7 @@ fn lock_or_unlock_range(
             let Some(&vad) = inner.vads.find_containing(va) else {
                 return Err(STATUS_NOT_COMMITTED);
             };
-            if !is_page_committed(vad, space.read_pte(va)) {
+            if !is_page_committed(vad, inner.read_pte(va)) {
                 return Err(STATUS_NOT_COMMITTED);
             }
             let state = inner.locked_pages.get(&va).copied().unwrap_or_default();
@@ -1862,11 +1873,12 @@ pub(crate) fn unlock_virtual_memory(
     )
 }
 
-/// Arm write-watch tracking on one present PTE (clears hardware dirty on
-/// x86-64 via atomic `fetch_and_pte` observing its exact previous value, or
-/// transitions to `AP_RO | WW` via Break-Before-Make `replace_pte_bbm` on
-/// arm64, `M-12`). Returns `(was_dirty, needs_tlb_flush)`.
-fn arm_write_watch_pte(space: &AddressSpace, va: u64, pte: u64) -> (bool, bool) {
+/// Arm write-watch tracking directly on one present leaf PTE `slot` (clears
+/// hardware dirty on x86-64 via atomic `fetch_and` observing its exact previous
+/// value, or transitions to `AP_RO | WW` via Break-Before-Make on arm64,
+/// `M-12`). Returns `(was_dirty, needs_tlb_flush)`.
+fn arm_write_watch_slot(slot: &core::sync::atomic::AtomicU64, va: u64, pte: u64) -> (bool, bool) {
+    use core::sync::atomic::Ordering;
     let arch_pt = arch::pt_arch();
     let armed = arch_pt.arm_write_watch(pte);
     if armed == pte {
@@ -1875,12 +1887,19 @@ fn arm_write_watch_pte(space: &AddressSpace, va: u64, pte: u64) -> (bool, bool) 
     let set_bits = armed & !pte;
     let clear_bits = pte & !armed;
     if set_bits == 0 {
-        let prev = space.fetch_and_pte(va, !clear_bits).unwrap_or(pte);
+        let prev = slot.fetch_and(!clear_bits, Ordering::AcqRel);
         (arch_pt.dirty(prev), true)
-    } else if let Some((prev, flushed)) = space.replace_pte_bbm(va, armed) {
-        (arch_pt.dirty(prev), !flushed)
+    } else if arch::REQUIRES_BBM && arch_pt.present(armed) {
+        let prev = slot.swap(0, Ordering::AcqRel);
+        if arch_pt.present(prev) {
+            arch::flush_tlb_page(va);
+        }
+        slot.store(armed, Ordering::Release);
+        arch::mapping_sync();
+        (arch_pt.dirty(prev), false)
     } else {
-        (arch_pt.dirty(pte), false)
+        let prev = slot.swap(armed, Ordering::AcqRel);
+        (arch_pt.dirty(prev), true)
     }
 }
 
@@ -1939,20 +1958,22 @@ pub(crate) fn get_write_watch(
         let mut flush_lo = u64::MAX;
         let mut flush_hi = 0u64;
         let vad_start = vad.start;
-        space.walk_ptes(start, end, |va, slot| {
+        inner.walk_ptes_with_write_watch(vad_start, start, end, |va, slot, bm| {
             let pte = slot.load(core::sync::atomic::Ordering::Relaxed);
             if arch_pt.present(pte) {
                 if reset {
-                    let (was_dirty, need_flush) = arm_write_watch_pte(space, va, pte);
-                    if was_dirty {
-                        inner.record_write_watch(vad_start, va);
+                    let (was_dirty, need_flush) = arm_write_watch_slot(slot, va, pte);
+                    if was_dirty && let Some(b) = bm {
+                        b.mark(va);
                     }
                     if need_flush {
                         flush_lo = flush_lo.min(va);
                         flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
                     }
-                } else if arch_pt.dirty(pte) {
-                    inner.record_write_watch(vad_start, va);
+                } else if arch_pt.dirty(pte)
+                    && let Some(b) = bm
+                {
+                    b.mark(va);
                 }
             }
             true
@@ -2015,10 +2036,10 @@ pub(crate) fn reset_write_watch(
     }
     let mut flush_lo = u64::MAX;
     let mut flush_hi = 0u64;
-    space.walk_ptes(start, end, |va, slot| {
+    inner.walk_ptes(start, end, |va, slot| {
         let pte = slot.load(core::sync::atomic::Ordering::Relaxed);
         if arch_pt.present(pte) {
-            let (_, need_flush) = arm_write_watch_pte(space, va, pte);
+            let (_, need_flush) = arm_write_watch_slot(slot, va, pte);
             if need_flush {
                 flush_lo = flush_lo.min(va);
                 flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
@@ -2111,15 +2132,15 @@ pub(crate) fn read_virtual_memory(
     while rem > 0 {
         let off = (cur_src & PAGE_MASK) as usize;
         let chunk = rem.min(PAGE_SIZE - off);
-        let Ok(pa) = fault_and_pin(space, cur_src, false, target.is_current()) else {
+        let Ok((_pin, pa)) = fault_and_pin(space, cur_src, false, target.is_current()) else {
             status = STATUS_PARTIAL_COPY;
             break;
         };
-        // SAFETY: `pa` is pinned in the PFN database until `unpin_frame` below.
+        // SAFETY: `_pin` pins `pa` in the PFN database for the duration of this block.
         let src_slice =
             unsafe { core::slice::from_raw_parts(phys_to_virt(pa).cast_const(), chunk) };
         let copy_res = buffer.write_slice_at(copied, src_slice);
-        super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
+        drop(_pin);
         if copy_res.is_err() {
             status = STATUS_ACCESS_VIOLATION;
             break;
@@ -2169,11 +2190,11 @@ pub(crate) fn write_virtual_memory(
     while rem > 0 {
         let off = (cur_dst & PAGE_MASK) as usize;
         let chunk = rem.min(PAGE_SIZE - off);
-        let Ok(pa) = fault_and_pin(space, cur_dst, true, target.is_current()) else {
+        let Ok((_pin, pa)) = fault_and_pin(space, cur_dst, true, target.is_current()) else {
             status = STATUS_PARTIAL_COPY;
             break;
         };
-        // SAFETY: `pa` is pinned in the PFN database until `unpin_frame` below.
+        // SAFETY: `_pin` pins `pa` in the PFN database for the duration of this block.
         let dst_slice = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(pa), chunk) };
         let copy_res = if src_ptr.is_null()
             || copied.checked_add(chunk).is_none_or(|e| e > src_avail)
@@ -2186,7 +2207,7 @@ pub(crate) fn write_virtual_memory(
                 capture::copy_from_caller(dst_slice, src_ptr.wrapping_add(copied), rq.raw_mode())
             }
         };
-        super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
+        drop(_pin);
         if copy_res.is_err() {
             status = STATUS_ACCESS_VIOLATION;
             break;
@@ -2272,7 +2293,7 @@ pub unsafe extern "C" fn MmCopyVirtualMemory(
                 break;
             };
             match fault_and_pin(sp, cur_src, false, src_is_current) {
-                Ok(pa) => Some(pa),
+                Ok(pinned) => Some(pinned),
                 Err(_) => {
                     status = STATUS_PARTIAL_COPY;
                     break;
@@ -2288,53 +2309,40 @@ pub unsafe extern "C" fn MmCopyVirtualMemory(
 
         let dst_pin = if cur_dst < USER_PROBE_VA {
             let Some(sp) = dst_space else {
-                if let Some(pa) = src_pin {
-                    super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
-                }
                 status = STATUS_PARTIAL_COPY;
                 break;
             };
             match fault_and_pin(sp, cur_dst, true, dst_is_current) {
-                Ok(pa) => Some(pa),
+                Ok(pinned) => Some(pinned),
                 Err(_) => {
-                    if let Some(pa) = src_pin {
-                        super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
-                    }
                     status = STATUS_PARTIAL_COPY;
                     break;
                 }
             }
         } else {
             if previous_mode != 0 {
-                if let Some(pa) = src_pin {
-                    super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
-                }
                 status = STATUS_ACCESS_VIOLATION;
                 break;
             }
             None
         };
 
-        let src_ptr = match src_pin {
-            Some(pa) => phys_to_virt(pa).cast_const(),
+        let src_ptr = match &src_pin {
+            Some((_, pa)) => phys_to_virt(*pa).cast_const(),
             None => core::ptr::with_exposed_provenance::<u8>(cur_src as usize),
         };
-        let dst_ptr = match dst_pin {
-            Some(pa) => phys_to_virt(pa),
+        let dst_ptr = match &dst_pin {
+            Some((_, pa)) => phys_to_virt(*pa),
             None => core::ptr::with_exposed_provenance_mut::<u8>(cur_dst as usize),
         };
 
-        // SAFETY: user endpoints are pinned in PFN database until unpin below;
+        // SAFETY: user endpoints are pinned in PFN database until `dst_pin`/`src_pin` drop;
         // kernel endpoints are trusted per `previous_mode == 0`. Use `copy` in
         // case `from_process == to_process` and ranges overlap.
         unsafe { core::ptr::copy(src_ptr, dst_ptr, chunk) };
 
-        if let Some(pa) = dst_pin {
-            super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
-        }
-        if let Some(pa) = src_pin {
-            super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
-        }
+        drop(dst_pin);
+        drop(src_pin);
 
         copied += chunk;
         cur_src += chunk as u64;
@@ -2351,14 +2359,14 @@ pub unsafe extern "C" fn MmCopyVirtualMemory(
 
 /// Resolve any demand-zero/CoW/prototype fault on `va` inside `space`, pin its
 /// physical frame in the PFN database while holding `space.lock()`, and return
-/// the byte-exact physical address `pa + (va & 0xFFF)`. Caller MUST balance with
-/// `pfn::unpin_frame(pa / PAGE_SIZE as u64)`.
+/// `(FramePin, byte_pa)` where `byte_pa = pa + (va & 0xFFF)`. Dropping `FramePin`
+/// releases the pin automatically.
 fn fault_and_pin(
     space: &AddressSpace,
     va: u64,
     write: bool,
     is_current: bool,
-) -> Result<u64, NTSTATUS> {
+) -> Result<(super::pfn::FramePin, u64), NTSTATUS> {
     let access = if write { Access::Write } else { Access::Read };
     let page = page_down(va);
     let arch_pt = arch::pt_arch();
@@ -2366,20 +2374,20 @@ fn fault_and_pin(
         match resolve_in_space(space, va, access, is_current) {
             UserFault::Resolved => {
                 let mut inner = space.lock();
-                let raw = space.read_pte(page);
+                let raw = inner.read_pte(page);
                 if !arch_pt.present(raw) || (write && !arch_pt.writable(raw)) {
                     // Concurrent trim or protect raced between resolve and lock; retry.
                     continue;
                 }
                 let page_pa = arch_pt.addr(raw);
-                super::pfn::pin_frame(page_pa / PAGE_SIZE as u64, write)?;
+                let pin = super::pfn::FramePin::new(page_pa / PAGE_SIZE as u64, write)?;
                 if write
                     && let Some(&vad) = inner.vads.find_containing(page)
                     && vad.write_watch
                 {
                     inner.record_write_watch(vad.start, page);
                 }
-                return Ok(page_pa + (va & PAGE_MASK));
+                return Ok((pin, page_pa + (va & PAGE_MASK)));
             }
             UserFault::InPageError(st) => return Err(st),
             _ => return Err(STATUS_ACCESS_VIOLATION),
@@ -2398,19 +2406,16 @@ pub fn probe_and_lock_user_page(va: u64, write: bool) -> Result<u64, NTSTATUS> {
         return Err(STATUS_ACCESS_VIOLATION);
     };
     let page = page_down(va);
-    fault_and_pin(space, page, write, true)
+    let (pin, pa) = fault_and_pin(space, page, write, true)?;
+    let _ = pin.into_raw();
+    Ok(pa)
 }
 
 /// Attempt Windows-style automatic user stack growth after a `PAGE_GUARD`
 /// fault at `page` inside `vad`. Returns `Some(UserFault::Resolved)` if stack
 /// grew transparently, `Some(UserFault::StackOverflow)` if the stack hit its
 /// bottom limit, or `None` if `page` is not inside the current thread's stack.
-fn try_grow_user_stack(
-    page: u64,
-    vad: Vad,
-    space: &AddressSpace,
-    inner: &mut AddressSpaceInner,
-) -> Option<UserFault> {
+fn try_grow_user_stack(page: u64, vad: Vad, inner: &mut AddressSpaceInner) -> Option<UserFault> {
     let me = thread::current();
     if me.is_null() {
         return None;
@@ -2423,9 +2428,9 @@ fn try_grow_user_stack(
     // Read TEB.StackBase, TEB.StackLimit, TEB.DeallocationStack directly from
     // the address space (via `translate` + `phys_to_virt` so we don't recurse
     // into page faults while holding `space.lock()`!).
-    let read_u64 = |offset: u64| -> Option<u64> {
+    let read_u64 = |inner: &AddressSpaceInner, offset: u64| -> Option<u64> {
         let addr = teb.checked_add(offset)?;
-        let pte = space.read_pte(page_down(addr));
+        let pte = inner.read_pte(page_down(addr));
         let arch_pt = arch::pt_arch();
         if !arch_pt.present(pte) {
             return None;
@@ -2434,9 +2439,9 @@ fn try_grow_user_stack(
         // SAFETY: `pa` is a valid resident page of the current process's TEB.
         Some(unsafe { phys_to_virt(pa).cast::<u64>().read_unaligned() })
     };
-    let write_u64 = |offset: u64, val: u64| {
+    let write_u64 = |inner: &AddressSpaceInner, offset: u64, val: u64| {
         if let Some(addr) = teb.checked_add(offset) {
-            let pte = space.read_pte(page_down(addr));
+            let pte = inner.read_pte(page_down(addr));
             let arch_pt = arch::pt_arch();
             if arch_pt.present(pte) && arch_pt.writable(pte) {
                 let pa = arch_pt.addr(pte) + (addr & PAGE_MASK);
@@ -2446,25 +2451,25 @@ fn try_grow_user_stack(
         }
     };
 
-    let stack_base = read_u64(TEB_STACK_BASE)?;
-    let stack_limit = read_u64(TEB_STACK_LIMIT)?;
-    let dealloc = read_u64(TEB_DEALLOCATION_STACK)?;
+    let stack_base = read_u64(inner, TEB_STACK_BASE)?;
+    let stack_limit = read_u64(inner, TEB_STACK_LIMIT)?;
+    let dealloc = read_u64(inner, TEB_DEALLOCATION_STACK)?;
     if dealloc == 0 || page < dealloc || page >= stack_base {
         return None;
     }
     if page < stack_limit {
-        write_u64(TEB_STACK_LIMIT, page);
+        write_u64(inner, TEB_STACK_LIMIT, page);
     }
     // Leave at least one page above `dealloc` so the final page triggers
     // `STATUS_STACK_OVERFLOW` before running off the bottom of the stack VAD.
     let next_guard = page.checked_sub(PAGE_SIZE as u64)?;
     if next_guard >= dealloc + PAGE_SIZE as u64 && vad.contains(next_guard) {
-        if !is_page_committed(vad, space.read_pte(next_guard)) && inner.try_charge_commit(1) {
+        if !is_page_committed(vad, inner.read_pte(next_guard)) && inner.try_charge_commit(1) {
             let dz = UserSwPte::DemandZero {
                 mm_prot: MM_PROT_READWRITE | MM_PROT_GUARD,
             }
             .encode();
-            if space.write_pte(next_guard, dz).is_ok() {
+            if inner.write_pte(next_guard, dz).is_ok() {
                 if let Some(v) = inner.vads.find_containing_mut(next_guard) {
                     v.committed_pages += 1;
                 }
@@ -2522,7 +2527,7 @@ fn resolve_in_space(
         return UserFault::AccessViolation;
     };
 
-    let raw = space.read_pte(page);
+    let raw = inner.read_pte(page);
     if arch_pt.present(raw) {
         let writable = arch_pt.writable(raw);
         let executable = arch_pt.executable(raw);
@@ -2535,7 +2540,7 @@ fn resolve_in_space(
             // Re-set the hardware Access Flag (`AF` on arm64) if the working-set
             // trimmer cleared it for page aging.
             if (raw & arch::PTE_ACCESSED_BIT) == 0 {
-                let _ = space.fetch_or_pte(page, arch::PTE_ACCESSED_BIT);
+                let _ = inner.fetch_or_pte(page, arch::PTE_ACCESSED_BIT);
                 arch::mapping_sync();
             }
             if access == Access::Write && vad.write_watch {
@@ -2551,7 +2556,7 @@ fn resolve_in_space(
             && arch_pt.is_write_watch_armed(raw)
         {
             let disarmed = arch_pt.disarm_write_watch(raw) | arch::PTE_ACCESSED_BIT;
-            let _ = space.replace_pte_bbm(page, disarmed);
+            let _ = inner.replace_pte_bbm(page, disarmed);
             if !arch::REQUIRES_BBM {
                 arch::flush_tlb_page(page);
             }
@@ -2583,7 +2588,7 @@ fn resolve_in_space(
                 arch::sync_icache(phys_to_virt(new_pa), PAGE_SIZE);
             }
             let new_pte = valid_user_pte(new_pa, hw_prot, false);
-            match space.replace_pte_bbm(page, new_pte) {
+            match inner.replace_pte_bbm(page, new_pte) {
                 Some((_, flushed)) => {
                     if !flushed {
                         arch::flush_tlb_page(page);
@@ -2599,7 +2604,10 @@ fn resolve_in_space(
             match vad.kind {
                 // SAFETY: physical frames are unmapped and no longer referenced.
                 VadKind::Private => unsafe { free_frames(old_pa, 1) },
-                VadKind::Mapped { .. } => super::view::cow_released_frame(vad, page, old_pa),
+                // SAFETY: `old_pa` was replaced in the PTE and TLB-flushed above.
+                VadKind::Mapped { .. } => unsafe {
+                    super::view::cow_released_frame(&inner, vad, page, old_pa);
+                },
             }
             return UserFault::Resolved;
         }
@@ -2655,14 +2663,14 @@ fn resolve_in_space(
                     }
                     .encode()
                 };
-                if space.write_pte(page, new_entry).is_err() {
+                if inner.write_pte(page, new_entry).is_err() {
                     // SAFETY: physical frames are unmapped and no longer referenced.
                     unsafe { free_frames(pa, 1) };
                     return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                 }
                 arch::mapping_sync();
                 if allow_stack_growth
-                    && let Some(outcome) = try_grow_user_stack(page, vad, space, &mut inner)
+                    && let Some(outcome) = try_grow_user_stack(page, vad, &mut inner)
                 {
                     return outcome;
                 }
@@ -2691,7 +2699,7 @@ fn resolve_in_space(
                 cow,
                 vad.write_watch && access != Access::Write,
             );
-            if space.write_pte(page, new_pte).is_err() {
+            if inner.write_pte(page, new_pte).is_err() {
                 // SAFETY: physical frames are unmapped and no longer referenced.
                 unsafe { free_frames(pa, 1) };
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
@@ -2743,7 +2751,7 @@ fn resolve_in_space(
             // Re-verify PTE is still the exact same Pagefile slot. Because
             // `_slot_pin` keeps `(pf_index, page_offset)` allocated in the
             // bitmap, no newly swapped page can reuse it and cause an ABA match.
-            if space.read_pte(page) != raw {
+            if inner.read_pte(page) != raw {
                 // SAFETY: physical frames are unmapped and no longer referenced.
                 unsafe { free_frames(pa, 1) };
                 return UserFault::Resolved;
@@ -2767,7 +2775,7 @@ fn resolve_in_space(
                 }
                 .encode()
             };
-            if space.write_pte(page, new_entry).is_err() {
+            if inner.write_pte(page, new_entry).is_err() {
                 // SAFETY: physical frames are unmapped and no longer referenced.
                 unsafe { free_frames(pa, 1) };
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
@@ -2779,7 +2787,7 @@ fn resolve_in_space(
             arch::mapping_sync();
             if is_guard {
                 if allow_stack_growth
-                    && let Some(outcome) = try_grow_user_stack(page, vad, space, &mut inner)
+                    && let Some(outcome) = try_grow_user_stack(page, vad, &mut inner)
                 {
                     return outcome;
                 }
@@ -2796,7 +2804,7 @@ fn resolve_in_space(
                     share_write: false,
                     ..
                 }
-            ) && super::view::is_shared_frame(vad, page, pa);
+            ) && super::view::is_shared_frame(&inner, vad, page, pa);
             if !mm_is_guard(mm_prot) {
                 // Soft transition fault (e.g., private page demoted to Transition
                 // during swap-out, or PAGE_NOACCESS): validate access and promote
@@ -2810,7 +2818,7 @@ fn resolve_in_space(
                 // Never break CoW in place on a shared prototype frame: keep
                 // `cow = true` so the hardware write retry allocates a private copy.
                 let safe_prot = if is_shared {
-                    downgrade_shared_write_prot(vad, page, pa, mm_prot)
+                    downgrade_shared_write_prot(&inner, vad, page, pa, mm_prot)
                 } else {
                     mm_prot
                 };
@@ -2828,7 +2836,7 @@ fn resolve_in_space(
                     cow,
                     vad.write_watch && access != Access::Write,
                 );
-                if space.write_pte(page, new_entry).is_err() {
+                if inner.write_pte(page, new_entry).is_err() {
                     return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                 }
                 if access == Access::Write && vad.write_watch {
@@ -2838,7 +2846,7 @@ fn resolve_in_space(
                 return UserFault::Resolved;
             }
             let base_prot = if is_shared {
-                downgrade_shared_write_prot(vad, page, pa, mm_prot & !MM_PROT_GUARD)
+                downgrade_shared_write_prot(&inner, vad, page, pa, mm_prot & !MM_PROT_GUARD)
             } else {
                 mm_prot & !MM_PROT_GUARD
             };
@@ -2856,31 +2864,26 @@ fn resolve_in_space(
                 }
                 .encode()
             };
-            if space.write_pte(page, new_entry).is_err() {
+            if inner.write_pte(page, new_entry).is_err() {
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
             }
             arch::flush_tlb_page(page);
-            if allow_stack_growth
-                && let Some(outcome) = try_grow_user_stack(page, vad, space, &mut inner)
+            if allow_stack_growth && let Some(outcome) = try_grow_user_stack(page, vad, &mut inner)
             {
                 return outcome;
             }
             UserFault::GuardViolation
         }
         UserSwPte::Prototype { mm_prot, .. } => {
-            let VadKind::Mapped {
-                section: sec_addr, ..
-            } = vad.kind
-            else {
+            if !matches!(vad.kind, VadKind::Mapped { .. }) {
+                return UserFault::AccessViolation;
+            }
+            // Clone the section's `ObRef<Section>` WHILE still holding
+            // `space.lock()` so a concurrent `NtUnmapViewOfSection` cannot
+            // drop the section before `fault_mapped_page` runs.
+            let Some(section_ref) = inner.section_ref_of(vad.start) else {
                 return UserFault::AccessViolation;
             };
-            let section_body =
-                core::ptr::with_exposed_provenance_mut::<super::section::Section>(sec_addr);
-            // Take a section reference WHILE still holding `space.lock()` so a
-            // concurrent `NtUnmapViewOfSection` cannot free `section_body` in
-            // the gap before `fault_mapped_page` runs.
-            // SAFETY: `vad` in `inner.vads` owns a live reference to `section_body`.
-            let section_ref = unsafe { crate::ob::object::ObRef::new_typed(section_body) };
             // Drop `space.lock()` before resolving a mapped section page so
             // data-file paging I/O can block freely without holding the VAD lock.
             drop(inner);
@@ -3126,13 +3129,14 @@ pub(crate) unsafe fn read_process_bytes(
     while off_dst < dst.len() {
         let page_off = (cur & PAGE_MASK) as usize;
         let chunk = (dst.len() - off_dst).min(PAGE_SIZE - page_off);
-        let pa = fault_and_pin(space, cur, false, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+        let (_pin, pa) =
+            fault_and_pin(space, cur, false, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
         let src_ptr = phys_to_virt(pa);
-        // SAFETY: `pa` is pinned until `unpin_frame`; `chunk` fits in one page.
+        // SAFETY: `_pin` pins `pa` for this iteration; `chunk` fits in one page.
         unsafe {
             core::ptr::copy_nonoverlapping(src_ptr, dst.as_mut_ptr().add(off_dst), chunk);
         }
-        super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
+        drop(_pin);
         cur += chunk as u64;
         off_dst += chunk;
     }
@@ -3166,13 +3170,14 @@ pub(crate) unsafe fn write_process_bytes(
     while off_src < src.len() {
         let page_off = (cur & PAGE_MASK) as usize;
         let chunk = (src.len() - off_src).min(PAGE_SIZE - page_off);
-        let pa = fault_and_pin(space, cur, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+        let (_pin, pa) =
+            fault_and_pin(space, cur, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
         let dst_ptr = phys_to_virt(pa);
-        // SAFETY: `pa` is pinned until `unpin_frame`; `chunk` fits in one page.
+        // SAFETY: `_pin` pins `pa` for this iteration; `chunk` fits in one page.
         unsafe {
             core::ptr::copy_nonoverlapping(src.as_ptr().add(off_src), dst_ptr, chunk);
         }
-        super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
+        drop(_pin);
         cur += chunk as u64;
         off_src += chunk;
     }
@@ -3204,12 +3209,10 @@ pub(crate) unsafe fn atomic_push_slist_u64(
     let is_cur = proc_body == process::PsGetCurrentProcess();
     // SAFETY: `proc_body` is a live `EPROCESS`.
     let space = unsafe { process::address_space(proc_body) }.ok_or(STATUS_INVALID_HANDLE)?;
-    let head_pa =
+    let (_head_pin, head_pa) =
         fault_and_pin(space, head_va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
-    let Ok(entry_pa) = fault_and_pin(space, entry_va, true, is_cur) else {
-        super::pfn::unpin_frame(head_pa / PAGE_SIZE as u64);
-        return Err(STATUS_ACCESS_VIOLATION);
-    };
+    let (_entry_pin, entry_pa) =
+        fault_and_pin(space, entry_va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
     let mut prev_head = None;
     // SAFETY: both addresses are 8-byte aligned, writable, and pinned in PFN.
     unsafe {
@@ -3228,8 +3231,6 @@ pub(crate) unsafe fn atomic_push_slist_u64(
             core::hint::spin_loop();
         }
     }
-    super::pfn::unpin_frame(entry_pa / PAGE_SIZE as u64);
-    super::pfn::unpin_frame(head_pa / PAGE_SIZE as u64);
     prev_head.ok_or(STATUS_INSUFFICIENT_RESOURCES)
 }
 
@@ -3248,10 +3249,9 @@ pub(crate) unsafe fn atomic_inc_u32(
     let is_cur = proc_body == process::PsGetCurrentProcess();
     // SAFETY: `proc_body` is a live `EPROCESS`.
     let space = unsafe { process::address_space(proc_body) }.ok_or(STATUS_INVALID_HANDLE)?;
-    let pa = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    let (_pin, pa) = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
     // SAFETY: 4-byte aligned, writable, pinned frame.
     let prev = unsafe { (&*phys_to_virt(pa).cast::<AtomicU32>()).fetch_add(1, Ordering::AcqRel) };
-    super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
     Ok(prev)
 }
 
@@ -3272,10 +3272,9 @@ pub(crate) unsafe fn atomic_or_u32(
     let is_cur = proc_body == process::PsGetCurrentProcess();
     // SAFETY: `proc_body` is a live `EPROCESS`.
     let space = unsafe { process::address_space(proc_body) }.ok_or(STATUS_INVALID_HANDLE)?;
-    let pa = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    let (_pin, pa) = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
     // SAFETY: 4-byte aligned, writable, pinned frame.
     let prev = unsafe { (&*phys_to_virt(pa).cast::<AtomicU32>()).fetch_or(mask, Ordering::AcqRel) };
-    super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
     Ok(prev)
 }
 
@@ -3296,11 +3295,10 @@ pub(crate) unsafe fn atomic_and_u32(
     let is_cur = proc_body == process::PsGetCurrentProcess();
     // SAFETY: `proc_body` is a live `EPROCESS`.
     let space = unsafe { process::address_space(proc_body) }.ok_or(STATUS_INVALID_HANDLE)?;
-    let pa = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    let (_pin, pa) = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
     // SAFETY: 4-byte aligned, writable, pinned frame.
     let prev =
         unsafe { (&*phys_to_virt(pa).cast::<AtomicU32>()).fetch_and(mask, Ordering::AcqRel) };
-    super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
     Ok(prev)
 }
 
@@ -3329,10 +3327,10 @@ pub(crate) fn flush_instruction_cache(
     if let Ok(space) = target.space() {
         let arch_pt = crate::arch::pt_arch();
         let page_size = PAGE_SIZE as u64;
-        let _guard = space.read();
+        let guard = space.read();
         let mut va = start & !(page_size - 1);
         while va < end {
-            let pte = space.read_pte(va);
+            let pte = guard.read_pte(va);
             if arch_pt.present(pte) {
                 let pa = arch_pt.addr(pte);
                 let lo = va.max(start) - va;

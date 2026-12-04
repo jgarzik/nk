@@ -796,7 +796,7 @@ fn load_top(name: &str, file: &[u8]) -> Result<Image, LoadError> {
         }
     };
     if let Err(err) = commit_pending(pending) {
-        unload_image(&image);
+        unload_image(image);
         return Err(err);
     }
     Ok(image)
@@ -1605,10 +1605,14 @@ pub fn begin_unload_at(base: u64, shared: bool) -> bool {
     serialised(|| MODULES.lock().begin_unload(base))
 }
 
-/// Unmap an image and free its memory. No code in it may run again.
-/// The libraries it imported from lose an importer; one that has none
-/// left is unloaded after it.
-pub fn unload(image: &Image) {
+/// Unmap an image and free its memory, consuming ownership of `image` so it
+/// cannot be unloaded twice. The libraries it imported from lose an importer;
+/// one that has none left is unloaded after it.
+///
+/// # Safety
+/// No processor may be executing code from `image`, and no lingering callbacks,
+/// timers, DPCs, or pointers into `image`'s mapped sections may remain live.
+pub unsafe fn unload(image: Image) {
     if image.shared {
         return;
     }
@@ -1616,11 +1620,11 @@ pub fn unload(image: &Image) {
 }
 
 /// As [`unload`], for the holder of the loader's mutex.
-fn unload_image(image: &Image) {
+fn unload_image(image: Image) {
     let module = MODULES.lock().remove(image.base);
     // The image's addresses go back first, so that the next image of
     // this size is given them again and its view the view's.
-    release(image, true);
+    release(&image, true);
     if let Some(module) = module {
         unmap_view(module.view, image.pages);
     }
@@ -1674,7 +1678,7 @@ fn drop_importer(base: u64) {
         Some(library)
     });
     if let Some(library) = library {
-        unload_image(&library.image);
+        unload_image(library.image);
     }
 }
 

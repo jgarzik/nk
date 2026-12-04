@@ -385,7 +385,12 @@ pub fn lock_page(va: u64) -> Result<u64, NTSTATUS> {
 /// or session-space section view locked by `MmProbeAndLockPages`), take a PFN
 /// reference and increment its control area's `locked_pages` so [`unlock_page`]
 /// balances symmetrically. No-op for non-prototype or MMIO frames.
-pub fn lock_if_prototype(frame: u64) {
+///
+/// # Safety
+/// `frame` must name a currently resident frame whose mapping cannot be torn
+/// down concurrently without synchronization, and every call on a prototype
+/// frame must be paired with [`unlock_page`].
+pub unsafe fn lock_if_prototype(frame: u64) {
     let mut g = pfn::lock();
     let db = &mut pfn::frames(&mut g).db;
     if frame >= db.len() {
@@ -409,7 +414,12 @@ pub fn lock_if_prototype(frame: u64) {
 
 /// Undo [`lock_page`] or [`lock_if_prototype`] for frame `frame`. False,
 /// changing nothing, if the frame is not a managed section page.
-pub fn unlock_page(frame: u64) -> bool {
+///
+/// # Safety
+/// If `frame` is a managed `PROTOTYPE` section page, the caller must own one
+/// live pin from [`lock_page`] or [`lock_if_prototype`], and must not unlock
+/// the same pin twice.
+pub unsafe fn unlock_page(frame: u64) -> bool {
     let mut g = pfn::lock();
     let db = &mut pfn::frames(&mut g).db;
     if frame >= db.len() {
@@ -620,12 +630,12 @@ pub extern "C" fn MmSetAddressRangeModified(address: *mut core::ffi::c_void, len
     };
     let start = va_u64 & !(PAGE_SIZE as u64 - 1);
     let a = arch::pt_arch();
-    let _guard = space.read();
+    let guard = space.read();
     let mut marked = false;
     let mut g = pfn::lock();
     let mut page = start;
     while page < end {
-        let e = space.read_pte(page);
+        let e = guard.read_pte(page);
         if a.present(e) {
             let pfn = a.addr(e) / PAGE_SIZE as u64;
             let db = &mut pfn::frames(&mut g).db;

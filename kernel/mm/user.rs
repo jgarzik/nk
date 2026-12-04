@@ -192,20 +192,33 @@ pub fn in_range(address: usize, len: usize) -> bool {
 }
 
 /// Read and write back one byte of every page of the `len` bytes at
-/// `address`, a range in the user half: what Windows' `ProbeForWrite`
-/// does after its range check. `Err` is the first fault.
+/// `address`, after verifying the range lies in the user half: what Windows'
+/// `ProbeForWrite` does. `Err` is the first fault (or an out-of-range check
+/// failure).
 pub fn probe_pages(address: usize, len: usize) -> Result<(), Fault> {
     if len == 0 {
         return Ok(());
     }
-    let end = address + len;
+    if !in_range(address, len) {
+        return Err(Fault {
+            address: address as u64,
+            access: crate::ke::seh::ACCESS_WRITE,
+        });
+    }
+    let Some(end) = address.checked_add(len) else {
+        return Err(Fault {
+            address: address as u64,
+            access: crate::ke::seh::ACCESS_WRITE,
+        });
+    };
     let mut at = address;
     while at < end {
         let byte = core::ptr::with_exposed_provenance_mut::<u8>(at);
-        // SAFETY: a byte of the requestor's range, copied onto itself;
-        // a fault is the result.
+        // SAFETY: `in_range(address, len)` verified `at` lies in the user half;
+        // copying a byte onto itself faults via the fixup handler if unmapped
+        // or read-only.
         unsafe { copy(byte, byte, 1) }?;
-        at = (at & !(PAGE_SIZE - 1)) + PAGE_SIZE;
+        at = (at & !(PAGE_SIZE - 1)).saturating_add(PAGE_SIZE);
     }
     Ok(())
 }

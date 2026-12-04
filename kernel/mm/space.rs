@@ -200,9 +200,23 @@ impl WriteWatchBitmap {
     }
 }
 
+/// A VAD detached from an [`AddressSpace`] together with its owned section
+/// reference (when `VadKind::Mapped`). Non-`Copy` so teardown
+/// ([`super::view::unmap_vad_finish`]) consumes ownership once and cannot
+/// double-dereference or use a stale section pointer.
+pub struct DetachedVad {
+    pub vad: nk_mm::vad::Vad,
+    pub section: Option<crate::ob::object::ObRef<super::section::Section>>,
+}
+
 /// Mutable virtual-memory state protected by [`AddressSpace::lock`].
 pub struct AddressSpaceInner {
+    /// Physical address of the owning address space's root page table (immutable).
+    root: u64,
     pub vads: VadTree,
+    /// Owned section references for every `VadKind::Mapped` VAD in `vads`,
+    /// keyed by `vad.start`.
+    mapped_sections: BTreeMap<u64, crate::ob::object::ObRef<super::section::Section>>,
     pub committed_pages: u64,
     pub peak_commit: u64,
     /// Ranges secured via `MmSecureVirtualMemory`.
@@ -222,6 +236,195 @@ pub struct AddressSpaceInner {
 }
 
 impl AddressSpaceInner {
+    /// Physical address of this address space's root page table.
+    pub fn root(&self) -> u64 {
+        self.root
+    }
+
+    /// Borrow the owned [`Section`](super::section::Section) backing the mapped
+    /// VAD at `vad_start`, tied to the lifetime of this lock guard.
+    pub fn section_of(&self, vad_start: u64) -> Option<&super::section::Section> {
+        self.mapped_sections.get(&vad_start).map(|r| &**r)
+    }
+
+    /// Clone a counted reference to the [`Section`](super::section::Section)
+    /// backing the mapped VAD at `vad_start` so callers can drop the lock
+    /// safely before performing blocking I/O.
+    pub fn section_ref_of(
+        &self,
+        vad_start: u64,
+    ) -> Option<crate::ob::object::ObRef<super::section::Section>> {
+        self.mapped_sections.get(&vad_start).cloned()
+    }
+
+    /// Insert a `VadKind::Mapped` VAD together with its owned section reference.
+    pub fn insert_mapped_vad(
+        &mut self,
+        vad: nk_mm::vad::Vad,
+        section: crate::ob::object::ObRef<super::section::Section>,
+    ) -> Result<(), nk_mm::vad::VadError> {
+        self.vads.insert(vad)?;
+        self.mapped_sections.insert(vad.start, section);
+        Ok(())
+    }
+
+    /// Remove the VAD starting at `start` along with its owned section
+    /// reference (if mapped), returning a non-`Copy` [`DetachedVad`].
+    pub fn remove_mapped_vad(&mut self, start: u64) -> Option<DetachedVad> {
+        let vad = self.vads.remove(start)?;
+        let section = self.mapped_sections.remove(&start);
+        Some(DetachedVad { vad, section })
+    }
+
+    /// Drain every VAD and its owned section reference (if mapped) for address-
+    /// space teardown.
+    pub fn drain_all_vads(&mut self) -> Vec<DetachedVad> {
+        let vads = self.vads.drain_all();
+        let mut sections = core::mem::take(&mut self.mapped_sections);
+        vads.into_iter()
+            .map(|vad| {
+                let section = sections.remove(&vad.start);
+                DetachedVad { vad, section }
+            })
+            .collect()
+    }
+
+    /// Read the raw leaf PTE for low-half `va`.
+    pub fn read_pte(&self, va: u64) -> u64 {
+        debug_assert!(va >> 63 == 0);
+        read_leaf_raw(self.root, va)
+    }
+
+    /// Ensure all intermediate user page tables exist for low-half `va` without
+    /// modifying the leaf PTE.
+    pub fn ensure_pt(&mut self, va: u64) -> Result<(), MapError> {
+        debug_assert!(va >> 63 == 0);
+        ensure_leaf_table(self.root, va)
+    }
+
+    /// Write raw leaf PTE `entry` for low-half `va`.
+    pub fn write_pte(&mut self, va: u64, entry: u64) -> Result<(), MapError> {
+        debug_assert!(va >> 63 == 0);
+        write_leaf_raw(self.root, va, entry)
+    }
+
+    /// Atomically clear bits in an existing leaf PTE (`entry &= mask`) without
+    /// racing against concurrent hardware `Accessed`/`Dirty` bit updates.
+    /// Returns the previous raw PTE if the leaf table exists.
+    pub fn fetch_and_pte(&self, va: u64, mask: u64) -> Option<u64> {
+        debug_assert!(va >> 63 == 0);
+        leaf_atomic(self.root, va).map(|slot| slot.fetch_and(mask, Ordering::AcqRel))
+    }
+
+    /// Atomically set bits in an existing leaf PTE (`entry |= bits`) without
+    /// racing against concurrent hardware `Accessed`/`Dirty` bit updates.
+    /// Returns the previous raw PTE if the leaf table exists.
+    pub fn fetch_or_pte(&self, va: u64, bits: u64) -> Option<u64> {
+        debug_assert!(va >> 63 == 0);
+        leaf_atomic(self.root, va).map(|slot| slot.fetch_or(bits, Ordering::AcqRel))
+    }
+
+    /// Replace an existing leaf PTE for low-half `va` with `new`, obeying
+    /// architecture Break-Before-Make rules (`arch::REQUIRES_BBM`): on arm64,
+    /// replacing one valid descriptor with another first clears the entry to
+    /// invalid (`0`), broadcasts `tlbi vaae1is` + `dsb ish; isb`, and only then
+    /// writes `new` + `dsb ishst; isb` so real silicon never takes a TLB
+    /// conflict abort. Returns `(previous_raw_pte, flushed_tlb)`.
+    pub fn replace_pte_bbm(&mut self, va: u64, new: u64) -> Option<(u64, bool)> {
+        debug_assert!(va >> 63 == 0);
+        let slot = leaf_atomic(self.root, va)?;
+        let arch_pt = arch::pt_arch();
+        if arch::REQUIRES_BBM && arch_pt.present(new) {
+            let old = slot.swap(0, Ordering::AcqRel);
+            if arch_pt.present(old) {
+                arch::flush_tlb_page(va);
+            }
+            slot.store(new, Ordering::Release);
+            arch::mapping_sync();
+            Some((old, true))
+        } else {
+            let old = slot.swap(new, Ordering::AcqRel);
+            Some((old, false))
+        }
+    }
+
+    /// Visit every non-zero leaf PTE in low-half `[start, end)`, skipping
+    /// absent PML4/PDPT/PD subtrees in O(1). Stops early if `f(va, slot)`
+    /// returns `false`.
+    pub fn walk_ptes(&self, start: u64, end: u64, mut f: impl FnMut(u64, &AtomicU64) -> bool) {
+        if self.root == 0 || start >= end {
+            return;
+        }
+        debug_assert!(end <= nk_mm::vad::USER_PROBE_VA);
+        let arch_pt = arch::pt_arch();
+        walk_ptes_level(&arch_pt, self.root, 3, 0, start, end, &mut f);
+    }
+
+    /// Walk every non-zero leaf PTE in low-half `[start, end)` while passing a
+    /// mutable reference to the write-watch bitmap for `vad_start` (if any),
+    /// enabling O(1) dirty-bit harvesting without extra allocation.
+    pub fn walk_ptes_with_write_watch(
+        &mut self,
+        vad_start: u64,
+        start: u64,
+        end: u64,
+        mut f: impl FnMut(u64, &AtomicU64, Option<&mut WriteWatchBitmap>) -> bool,
+    ) {
+        if self.root == 0 || start >= end {
+            return;
+        }
+        debug_assert!(end <= nk_mm::vad::USER_PROBE_VA);
+        let arch_pt = arch::pt_arch();
+        let root = self.root;
+        let mut bm = self.write_watch.get_mut(&vad_start);
+        walk_ptes_level(&arch_pt, root, 3, 0, start, end, &mut |va, slot| {
+            f(va, slot, bm.as_deref_mut())
+        });
+    }
+
+    /// Return the first virtual address in `[start, end)` whose leaf PTE is
+    /// non-zero, skipping absent page-table subtrees in O(1).
+    pub fn find_first_nonzero_pte(&self, start: u64, end: u64) -> Option<u64> {
+        let mut found = None;
+        self.walk_ptes(start, end, |va, _| {
+            found = Some(va);
+            false
+        });
+        found
+    }
+
+    /// Atomically swap every non-zero leaf PTE in low-half `[start, end)` to
+    /// `0`, skipping absent subtrees in O(1), and invoke `on_old(va, old_raw)`
+    /// for each non-zero entry cleared.
+    pub fn clear_range(&mut self, start: u64, end: u64, mut on_old: impl FnMut(u64, u64)) {
+        self.walk_ptes(start, end, |va, slot| {
+            let old = slot.swap(0, Ordering::AcqRel);
+            if old != 0 {
+                on_old(va, old);
+            }
+            true
+        });
+    }
+
+    /// Detach and free any completely empty intermediate user page tables
+    /// (PT/PD/PDPT) touching `[start, end)`. When `flush_tlb` is true, shoots
+    /// down cached paging-structure entries across CPUs BEFORE freeing detached
+    /// table frames.
+    pub fn prune_empty_tables(&mut self, start: u64, end: u64, flush_tlb: bool) {
+        if self.root == 0 || start >= end {
+            return;
+        }
+        debug_assert!(end <= nk_mm::vad::USER_PROBE_VA);
+        let arch_pt = arch::pt_arch();
+        let mut batch = PruneBatch {
+            frames: [0u64; 64],
+            len: 0,
+            flush_tlb,
+        };
+        prune_level(&arch_pt, self.root, 3, 0, start, end, &mut batch);
+        batch.flush();
+    }
+
     /// True once the process is terminating or its user mappings have been torn down.
     pub fn is_closing(&self) -> bool {
         self.torn_down || self.terminating
@@ -440,7 +643,9 @@ impl AddressSpace {
             lock: PushLock::ranked(
                 PassiveRank::AddressSpace,
                 AddressSpaceInner {
+                    root,
                     vads: VadTree::new(),
+                    mapped_sections: BTreeMap::new(),
                     committed_pages: 0,
                     peak_commit: 0,
                     secured: Vec::new(),
@@ -504,8 +709,11 @@ impl AddressSpace {
                 merged.push((start, end));
             }
         }
+        let kernel_root = arch::kernel_address_space();
         let mut inner = AddressSpaceInner {
+            root: kernel_root,
             vads: VadTree::new(),
+            mapped_sections: BTreeMap::new(),
             committed_pages: 0,
             peak_commit: 0,
             secured: Vec::new(),
@@ -554,65 +762,6 @@ impl AddressSpace {
         self.swap_lock.lock()
     }
 
-    /// Read the raw leaf PTE for low-half `va` while holding the address-space lock.
-    pub fn read_pte(&self, va: u64) -> u64 {
-        debug_assert!(va >> 63 == 0);
-        read_leaf_raw(self.root, va)
-    }
-
-    /// Ensure all intermediate user page tables exist for low-half `va` while
-    /// holding the lock, without modifying the leaf PTE.
-    pub fn ensure_pt(&self, va: u64) -> Result<(), MapError> {
-        debug_assert!(va >> 63 == 0);
-        ensure_leaf_table(self.root, va)
-    }
-
-    /// Write raw leaf PTE `entry` for low-half `va` while holding the lock.
-    pub fn write_pte(&self, va: u64, entry: u64) -> Result<(), MapError> {
-        debug_assert!(va >> 63 == 0);
-        write_leaf_raw(self.root, va, entry)
-    }
-
-    /// Atomically clear bits in an existing leaf PTE (`entry &= mask`) without
-    /// racing against concurrent hardware `Accessed`/`Dirty` bit updates.
-    /// Returns the previous raw PTE if the leaf table exists.
-    pub fn fetch_and_pte(&self, va: u64, mask: u64) -> Option<u64> {
-        debug_assert!(va >> 63 == 0);
-        leaf_atomic(self.root, va).map(|slot| slot.fetch_and(mask, Ordering::AcqRel))
-    }
-
-    /// Atomically set bits in an existing leaf PTE (`entry |= bits`) without
-    /// racing against concurrent hardware `Accessed`/`Dirty` bit updates.
-    /// Returns the previous raw PTE if the leaf table exists.
-    pub fn fetch_or_pte(&self, va: u64, bits: u64) -> Option<u64> {
-        debug_assert!(va >> 63 == 0);
-        leaf_atomic(self.root, va).map(|slot| slot.fetch_or(bits, Ordering::AcqRel))
-    }
-
-    /// Replace an existing leaf PTE for low-half `va` with `new`, obeying
-    /// architecture Break-Before-Make rules (`arch::REQUIRES_BBM`): on arm64,
-    /// replacing one valid descriptor with another first clears the entry to
-    /// invalid (`0`), broadcasts `tlbi vaae1is` + `dsb ish; isb`, and only then
-    /// writes `new` + `dsb ishst; isb` so real silicon never takes a TLB
-    /// conflict abort. Returns `(previous_raw_pte, flushed_tlb)`.
-    pub fn replace_pte_bbm(&self, va: u64, new: u64) -> Option<(u64, bool)> {
-        debug_assert!(va >> 63 == 0);
-        let slot = leaf_atomic(self.root, va)?;
-        let arch_pt = arch::pt_arch();
-        if arch::REQUIRES_BBM && arch_pt.present(new) {
-            let old = slot.swap(0, Ordering::AcqRel);
-            if arch_pt.present(old) {
-                arch::flush_tlb_page(va);
-            }
-            slot.store(new, Ordering::Release);
-            arch::mapping_sync();
-            Some((old, true))
-        } else {
-            let old = slot.swap(new, Ordering::AcqRel);
-            Some((old, false))
-        }
-    }
-
     /// Map one 4 KiB page at low-half virtual address `va` to physical frame
     /// `pa` with protection `prot`.
     pub fn map_page(&self, va: u64, pa: u64, prot: Prot) -> Result<(), MapError> {
@@ -650,61 +799,6 @@ impl AddressSpace {
         pt::translate(&UserTables, &arch_pt, self.root, va)
     }
 
-    /// Visit every non-zero leaf PTE in low-half `[start, end)`, skipping
-    /// absent PML4/PDPT/PD subtrees in O(1). Stops early if `f(va, slot)`
-    /// returns `false`. Caller must hold `self.lock()` or `self.read()`.
-    pub fn walk_ptes(&self, start: u64, end: u64, mut f: impl FnMut(u64, &AtomicU64) -> bool) {
-        if self.root == 0 || start >= end {
-            return;
-        }
-        debug_assert!(end <= nk_mm::vad::USER_PROBE_VA);
-        let arch_pt = arch::pt_arch();
-        walk_ptes_level(&arch_pt, self.root, 3, 0, start, end, &mut f);
-    }
-
-    /// Return the first virtual address in `[start, end)` whose leaf PTE is
-    /// non-zero, skipping absent page-table subtrees in O(1).
-    pub fn find_first_nonzero_pte(&self, start: u64, end: u64) -> Option<u64> {
-        let mut found = None;
-        self.walk_ptes(start, end, |va, _| {
-            found = Some(va);
-            false
-        });
-        found
-    }
-
-    /// Atomically swap every non-zero leaf PTE in low-half `[start, end)` to
-    /// `0`, skipping absent subtrees in O(1), and invoke `on_old(va, old_raw)`
-    /// for each non-zero entry cleared. Caller must hold `self.lock()`.
-    pub fn clear_range(&self, start: u64, end: u64, mut on_old: impl FnMut(u64, u64)) {
-        self.walk_ptes(start, end, |va, slot| {
-            let old = slot.swap(0, Ordering::AcqRel);
-            if old != 0 {
-                on_old(va, old);
-            }
-            true
-        });
-    }
-
-    /// Detach and free any completely empty intermediate user page tables
-    /// (PT/PD/PDPT) touching `[start, end)`. When `flush_tlb` is true, shoots
-    /// down cached paging-structure entries across CPUs BEFORE freeing detached
-    /// table frames. Caller must hold `self.lock()`.
-    pub fn prune_empty_tables(&self, start: u64, end: u64, flush_tlb: bool) {
-        if self.root == 0 || start >= end {
-            return;
-        }
-        debug_assert!(end <= nk_mm::vad::USER_PROBE_VA);
-        let arch_pt = arch::pt_arch();
-        let mut batch = PruneBatch {
-            frames: [0u64; 64],
-            len: 0,
-            flush_tlb,
-        };
-        prune_level(&arch_pt, self.root, 3, 0, start, end, &mut batch);
-        batch.flush();
-    }
-
     /// Mark the address space terminating without freeing live user mappings
     /// yet. Used when a sibling thread did not finish exiting before the exit
     /// wait timeout, deferring frame/page-table teardown to [`Self::destroy`]
@@ -740,9 +834,10 @@ impl AddressSpace {
             inner.locked_pages.clear();
             inner.write_watch.clear();
             inner.secured.clear();
-            let vads = inner.vads.drain_all();
+            let vads = inner.drain_all_vads();
 
-            for &vad in &vads {
+            for dv in &vads {
+                let vad = dv.vad;
                 match vad.kind {
                     VadKind::Private => {
                         let mut batch = [0u64; 64];
@@ -767,7 +862,7 @@ impl AddressSpace {
                                 *len = 0;
                             };
 
-                        self.clear_range(vad.start, vad.end, |va, old| {
+                        inner.clear_range(vad.start, vad.end, |va, old| {
                             let pa_opt = if arch_pt.present(old) {
                                 flush_lo = flush_lo.min(va);
                                 flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
@@ -804,18 +899,20 @@ impl AddressSpace {
                         flush_and_free(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
                     }
                     VadKind::Mapped { .. } => {
-                        super::view::unmap_vad_ptes(self, vad, flush_tlb);
+                        if let Some(ref sec) = dv.section {
+                            super::view::unmap_vad_ptes(&mut inner, vad, sec, flush_tlb);
+                        }
                     }
                 }
             }
             if !vads.is_empty() {
-                self.prune_empty_tables(0, nk_mm::vad::USER_PROBE_VA, flush_tlb);
+                inner.prune_empty_tables(0, nk_mm::vad::USER_PROBE_VA, flush_tlb);
             }
             vads
         };
-        for vad in vads {
-            if matches!(vad.kind, VadKind::Mapped { .. }) {
-                super::view::unmap_vad_finish(vad);
+        for dv in vads {
+            if matches!(dv.vad.kind, VadKind::Mapped { .. }) {
+                super::view::unmap_vad_finish(dv);
             }
         }
     }

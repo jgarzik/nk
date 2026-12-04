@@ -326,7 +326,8 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
                 ldr::unmap_session_image(leaf, sess.session_id, sess.pdpt);
             }
         } else {
-            ldr::unload(&image);
+            // SAFETY: `image` was just loaded and its entry point has not run.
+            unsafe { ldr::unload(image) };
         }
         return STATUS_INSUFFICIENT_RESOURCES;
     };
@@ -447,7 +448,8 @@ pub(super) fn load(
     let driver_name = wide(prefix, name);
     let Some((driver_us, service_us)) = alloc_driver_name_strings(&driver_name, prefix.len())
     else {
-        ldr::unload(&image);
+        // SAFETY: `image` was just loaded and its entry point has not run.
+        unsafe { ldr::unload(image) };
         return Err(DriverError::NoMemory);
     };
     // The driver object is an object called `\Driver\<service>` (or
@@ -459,7 +461,8 @@ pub(super) fn load(
     else {
         // SAFETY: pool block is uniquely owned and no longer referenced.
         let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
-        ldr::unload(&image);
+        // SAFETY: `image` was just loaded and its entry point has not run.
+        unsafe { ldr::unload(image) };
         return Err(DriverError::NoMemory);
     };
     let object = body.cast::<DRIVER_OBJECT>();
@@ -471,7 +474,8 @@ pub(super) fn load(
         let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
         // SAFETY: the creating reference of an object nothing else has.
         unsafe { ob::object::dereference(body) };
-        ldr::unload(&image);
+        // SAFETY: `image` was just loaded and its entry point has not run.
+        unsafe { ldr::unload(image) };
         return Err(DriverError::Name(named));
     }
     let mut registry_path = wide(
@@ -1305,7 +1309,8 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
             }
         }
         if !pin_image {
-            ldr::unload(&image);
+            // SAFETY: driver unload completed and zero lingering callbacks/timers remain.
+            unsafe { ldr::unload(image) };
         }
     }
 }

@@ -1575,10 +1575,10 @@ nk_user_stub_cb_end:
                     let proc = crate::ps::process::PsGetCurrentProcess();
                     let sp = crate::ps::process::address_space(proc)
                         .ok_or("no address space in lock residency check")?;
-                    let _g = sp.lock();
+                    let g = sp.lock();
                     nk_mm::pt::Arch::present(
                         &crate::arch::pt_arch(),
-                        sp.read_pte(dz_base.addr() as u64),
+                        g.read_pte(dz_base.addr() as u64),
                     )
                 };
                 if !present_after_lock {

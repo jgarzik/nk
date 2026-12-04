@@ -454,10 +454,12 @@ pub unsafe extern "C" fn MmUnloadSystemImage(
     section_object: *mut core::ffi::c_void,
 ) -> nk_ntabi::status::NTSTATUS {
     if !section_object.is_null() {
-        // SAFETY: allocated with `Box::into_raw` in `MmLoadSystemImage`.
-        let image =
-            unsafe { alloc::boxed::Box::from_raw(section_object.cast::<crate::ldr::Image>()) };
-        crate::ldr::unload(&image);
+        // SAFETY: allocated with `Box::into_raw` in `MmLoadSystemImage`; per the
+        // `MmUnloadSystemImage` contract, no code or pointers into the image remain live.
+        unsafe {
+            let image = alloc::boxed::Box::from_raw(section_object.cast::<crate::ldr::Image>());
+            crate::ldr::unload(*image);
+        }
     }
     nk_ntabi::status::STATUS_SUCCESS
 }

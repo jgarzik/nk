@@ -136,6 +136,11 @@ impl Section {
         self.ca
     }
 
+    /// Raw `ImageControlArea` of this section (non-null for image sections).
+    pub(super) fn ica(&self) -> *mut ImageControlArea {
+        self.ica
+    }
+
     /// Current byte size of this section.
     pub(super) fn size(&self) -> u64 {
         self.size.load(Ordering::Acquire)
@@ -615,15 +620,6 @@ pub(super) unsafe fn user_section<'a>(
 pub(super) unsafe fn section_ca(body: *const Section) -> *mut ControlArea {
     // SAFETY: per the contract.
     unsafe { (*body).ca }
-}
-
-/// Raw `ImageControlArea` of a live `Section` object (null unless file-backed `SEC_IMAGE`).
-///
-/// # Safety
-/// `body` points to a live `SECTION_TYPE` object.
-pub(super) unsafe fn section_ica(body: *const Section) -> *mut ImageControlArea {
-    // SAFETY: per the contract.
-    unsafe { (*body).ica }
 }
 
 /// Return the existing live `ImageControlArea` for `file` (incrementing its
