@@ -1804,6 +1804,75 @@ pub unsafe fn name_info(body: *mut u8) -> *mut OBJECT_HEADER_NAME_INFO {
     header.cast::<OBJECT_HEADER_NAME_INFO>().wrapping_sub(1)
 }
 
+/// Bit 31 of `OBJECT_HEADER_NAME_INFO.Reserved`: set when a last-handle
+/// close (or `ObMakeTemporaryObject`) tried to detach a temporary object's
+/// name while at least one by-name lookup pin was still in flight.
+const NAME_DELETE_PENDING: u32 = 1 << 31;
+
+/// Operations on a named object's `OBJECT_HEADER_NAME_INFO.Reserved` pin word.
+pub(super) enum NamePinOp {
+    /// Increment the in-flight lookup pin count (returns `true` if object has name info).
+    Pin,
+    /// Decrement the in-flight lookup pin count (returns `true` if count hit 0 while
+    /// `NAME_DELETE_PENDING` was set).
+    Unpin,
+    /// Under `NAMESPACE.lock()`: mark `NAME_DELETE_PENDING` and return `true` if
+    /// any lookup pin is active; else clear the bit and return `false`.
+    TryDeferDelete,
+    /// Under `NAMESPACE.lock()`: clear `NAME_DELETE_PENDING` (returns `false`).
+    ClearDeletePending,
+}
+
+/// Apply `op` atomically to `OBJECT_HEADER_NAME_INFO.Reserved` on `body`.
+///
+/// # Safety
+/// `body` is a live OB object body; `TryDeferDelete` and `ClearDeletePending`
+/// require `NAMESPACE.lock()`.
+pub(super) unsafe fn name_pin_op(body: *mut u8, op: NamePinOp) -> bool {
+    // SAFETY: `body` is a live OB object; `OBJECT_HEADER_NAME_INFO.Reserved`
+    // is reserved for NK's atomic `(NAME_DELETE_PENDING | pin_count)` word.
+    unsafe {
+        let info = name_info(body);
+        if info.is_null() {
+            return false;
+        }
+        let word = core::sync::atomic::AtomicU32::from_ptr(&raw mut (*info).Reserved);
+        match op {
+            NamePinOp::Pin => {
+                let prev = word.fetch_add(1, Ordering::AcqRel);
+                debug_assert!((prev & !NAME_DELETE_PENDING) < (NAME_DELETE_PENDING - 1));
+                true
+            }
+            NamePinOp::Unpin => {
+                let prev = word.fetch_sub(1, Ordering::AcqRel);
+                let count_before = prev & !NAME_DELETE_PENDING;
+                debug_assert!(count_before > 0);
+                count_before == 1 && (prev & NAME_DELETE_PENDING) != 0
+            }
+            NamePinOp::TryDeferDelete => {
+                let mut cur = word.load(Ordering::Acquire);
+                loop {
+                    let pins = cur & !NAME_DELETE_PENDING;
+                    let next = if pins != 0 {
+                        cur | NAME_DELETE_PENDING
+                    } else {
+                        0
+                    };
+                    match word.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                    {
+                        Ok(_) => return pins != 0,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+            NamePinOp::ClearDeletePending => {
+                word.fetch_and(!NAME_DELETE_PENDING, Ordering::AcqRel);
+                false
+            }
+        }
+    }
+}
+
 /// Whether an object has a name in the namespace now.
 ///
 /// # Safety
@@ -2866,7 +2935,16 @@ impl<T> Opaque<T> {
 /// dropped, however the holder leaves, unless [`ObRef::into_raw`] or
 /// [`ObRef::into_typed_raw`] hands it on first (to a handle, a driver, a
 /// table that keeps it).
-pub struct ObRef<T = Untyped>(*mut u8, core::marker::PhantomData<*const T>);
+///
+/// When created by a namespace lookup (`new_name_pinned`), also carries a
+/// lookup pin in `OBJECT_HEADER_NAME_INFO.Reserved` that prevents a
+/// concurrent last-handle close from stripping a temporary object's name
+/// before the caller opens its handle.
+pub struct ObRef<T = Untyped> {
+    body: *mut u8,
+    name_pin: bool,
+    _marker: core::marker::PhantomData<*const T>,
+}
 
 // SAFETY: `ObRef<Untyped>` owns an atomic OB reference count; the body is only
 // reachable via `downcast` (which verifies `T::TYPE`) or `unsafe` raw access,
@@ -2921,7 +2999,11 @@ impl ObRef {
     /// `body` is a live object from [`create`] and the caller owns one
     /// of its references, which this now owns.
     pub unsafe fn adopt(body: *mut u8) -> Self {
-        Self(body, core::marker::PhantomData)
+        Self {
+            body,
+            name_pin: false,
+            _marker: core::marker::PhantomData,
+        }
     }
 
     /// Take a new reference to `body`.
@@ -2931,7 +3013,30 @@ impl ObRef {
     pub unsafe fn new(body: *mut u8) -> Self {
         // SAFETY: per the contract.
         unsafe { reference(body) };
-        Self(body, core::marker::PhantomData)
+        Self {
+            body,
+            name_pin: false,
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    /// Take a new reference to `body` and pin its namespace entry against
+    /// concurrent temporary-name deletion until this `ObRef` is consumed or
+    /// dropped. Caller must hold `NAMESPACE` read or write lock.
+    ///
+    /// # Safety
+    /// As [`reference`], with `NAMESPACE` held.
+    pub(super) unsafe fn new_name_pinned(body: *mut u8) -> Self {
+        // SAFETY: `body` is a live named object held under `NAMESPACE`.
+        let name_pin = unsafe {
+            reference(body);
+            name_pin_op(body, NamePinOp::Pin)
+        };
+        Self {
+            body,
+            name_pin,
+            _marker: core::marker::PhantomData,
+        }
     }
 
     /// Take a new reference to `body` only if its pointer count is still
@@ -2948,7 +3053,13 @@ impl ObRef {
                 return None;
             }
             match count.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Some(Self(body, core::marker::PhantomData)),
+                Ok(_) => {
+                    return Some(Self {
+                        body,
+                        name_pin: false,
+                        _marker: core::marker::PhantomData,
+                    });
+                }
                 Err(next) => cur = next,
             }
         }
@@ -2956,26 +3067,31 @@ impl ObRef {
 
     /// The object's body.
     pub fn body(&self) -> *mut u8 {
-        self.0
+        self.body
     }
 
     /// The object's body, as the structure it is.
     pub fn cast<T>(&self) -> *mut T {
-        self.0.cast()
+        self.body.cast()
     }
 
     /// Whether the object is of the type `ty`.
     pub fn is(&self, ty: &ObjectType) -> bool {
         // SAFETY: the reference this owns keeps the object, and its
         // header, alive.
-        core::ptr::eq(unsafe { type_of(self.0) }, ty)
+        core::ptr::eq(unsafe { type_of(self.body) }, ty)
     }
 
     /// Recover the body type by checking the object header's [`ObjectType`]
     /// once. Returns `Err(self)` unchanged if the header does not match.
     pub fn downcast<T: TypedBody>(self) -> Result<ObRef<T>, ObRef> {
         if self.is(T::TYPE) {
-            Ok(ObRef(self.into_raw(), core::marker::PhantomData))
+            let this = core::mem::ManuallyDrop::new(self);
+            Ok(ObRef {
+                body: this.body,
+                name_pin: this.name_pin,
+                _marker: core::marker::PhantomData,
+            })
         } else {
             Err(self)
         }
@@ -2983,7 +3099,7 @@ impl ObRef {
 
     /// Hand the reference on: it is the caller's to give up.
     pub fn into_raw(self) -> *mut u8 {
-        core::mem::ManuallyDrop::new(self).0
+        self.take_raw_body()
     }
 }
 
@@ -2994,7 +3110,11 @@ impl<T: TypedBody> ObRef<T> {
     /// `body` is a live object of `T::TYPE` from [`create`] and the caller
     /// owns one of its references, which this now owns.
     pub unsafe fn adopt_typed(body: *mut T) -> Self {
-        Self(body.cast(), core::marker::PhantomData)
+        Self {
+            body: body.cast(),
+            name_pin: false,
+            _marker: core::marker::PhantomData,
+        }
     }
 
     /// Take a new pointer reference to a typed object.
@@ -3002,9 +3122,13 @@ impl<T: TypedBody> ObRef<T> {
     /// # Safety
     /// `body` is a live object of `T::TYPE` whose pointer count is non-zero.
     pub unsafe fn new_typed(body: *mut T) -> Self {
-        // SAFETY: per the contract.
+        // SAFETY: `body` is a live `T::TYPE` object with non-zero pointer count.
         unsafe { reference(body.cast()) };
-        Self(body.cast(), core::marker::PhantomData)
+        Self {
+            body: body.cast(),
+            name_pin: false,
+            _marker: core::marker::PhantomData,
+        }
     }
 
     /// Try to take a new pointer reference to a typed object without
@@ -3013,39 +3137,62 @@ impl<T: TypedBody> ObRef<T> {
     /// # Safety
     /// `body` points to an object of `T::TYPE` whose memory has not yet been freed.
     pub unsafe fn try_new_typed(body: *mut T) -> Option<Self> {
-        // SAFETY: per the contract.
+        // SAFETY: `body` is a live/unfreed `T::TYPE` allocation.
         let untyped = unsafe { ObRef::try_new(body.cast()) }?;
-        Some(ObRef(untyped.into_raw(), core::marker::PhantomData))
+        Some(ObRef {
+            body: untyped.into_raw(),
+            name_pin: false,
+            _marker: core::marker::PhantomData,
+        })
     }
 
     /// Raw typed pointer to the object's body.
     #[inline(always)]
     pub fn as_ptr(&self) -> *mut T {
-        self.0.cast()
+        self.body.cast()
     }
 
     /// Hand the owned reference on as a typed raw pointer.
     #[inline(always)]
     pub fn into_typed_raw(self) -> *mut T {
-        core::mem::ManuallyDrop::new(self).0.cast()
+        self.take_raw_body().cast()
     }
 
     /// Erase the body type while preserving the owned reference.
     #[inline(always)]
     pub fn into_untyped(self) -> ObRef {
-        ObRef(
-            core::mem::ManuallyDrop::new(self).0,
-            core::marker::PhantomData,
-        )
+        let this = core::mem::ManuallyDrop::new(self);
+        ObRef {
+            body: this.body,
+            name_pin: this.name_pin,
+            _marker: core::marker::PhantomData,
+        }
     }
 }
 
 impl<T> ObRef<T> {
+    fn take_raw_body(self) -> *mut u8 {
+        let this = core::mem::ManuallyDrop::new(self);
+        if this.name_pin {
+            // SAFETY: `this.body` is kept alive by the reference being handed out.
+            unsafe {
+                if name_pin_op(this.body, NamePinOp::Unpin) {
+                    super::check_deferred_name_delete(this.body);
+                }
+            }
+        }
+        this.body
+    }
+
     /// Increment the object's reference count and return another owned handle.
     pub fn clone_ref(&self) -> Self {
         // SAFETY: `self` owns a live reference, so `pointer_count >= 1`.
-        unsafe { reference(self.0) };
-        Self(self.0, core::marker::PhantomData)
+        unsafe { reference(self.body) };
+        Self {
+            body: self.body,
+            name_pin: false,
+            _marker: core::marker::PhantomData,
+        }
     }
 }
 
@@ -3063,11 +3210,13 @@ impl<T: SafeBody> ObRef<T> {
     /// # Safety
     /// The caller must hold a reference keeping the object alive for `'a`.
     pub unsafe fn borrow_verified<'a>(ptr: *const T) -> Option<&'a T> {
-        // SAFETY: per the contract; `verified_block_of_type` checks alignment,
-        // direct-map RAM, and the authenticated OB header tag before dereferencing.
-        unsafe { verified_block_of_type(ptr.cast_mut().cast(), T::TYPE)? };
-        // SAFETY: verified live `T::TYPE` body with `T: SafeBody`, alive for `'a`.
-        Some(unsafe { &*ptr })
+        // SAFETY: caller holds a reference keeping `ptr` alive for `'a`;
+        // `verified_block_of_type` checks alignment, direct-map RAM, and the
+        // authenticated OB header tag before dereferencing.
+        unsafe {
+            verified_block_of_type(ptr.cast_mut().cast(), T::TYPE)?;
+            Some(&*ptr)
+        }
     }
 }
 
@@ -3079,14 +3228,21 @@ impl<T: SafeBody> core::ops::Deref for ObRef<T> {
         // SAFETY: `ObRef<T>` is only constructed for live `T::TYPE` objects;
         // `SafeBody` guarantees a live, initialized, `Sync` `T` at the body
         // for the lifetime of this reference.
-        unsafe { &*self.0.cast::<T>() }
+        unsafe { &*self.body.cast::<T>() }
     }
 }
 
 impl<T> Drop for ObRef<T> {
     fn drop(&mut self) {
-        // SAFETY: the reference this owns.
-        unsafe { dereference(self.0) };
+        // SAFETY: the reference this owns; release any lookup pin before
+        // dropping the pointer reference so `check_deferred_name_delete`
+        // operates on a live referenced object.
+        unsafe {
+            if self.name_pin && name_pin_op(self.body, NamePinOp::Unpin) {
+                super::check_deferred_name_delete(self.body);
+            }
+            dereference(self.body);
+        }
     }
 }
 

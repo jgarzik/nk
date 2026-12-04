@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: scenario
 file: kernel/ob/handle.rs
-replace:         object::reference(body);
-with:         drop(table); object::reference(body);
+replace:                 unsafe { object::reference(body) };
+with:                 drop(table); unsafe { object::reference(body) };

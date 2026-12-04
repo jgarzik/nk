@@ -646,9 +646,10 @@ pub fn lookup_with(
     };
     // SAFETY: an object loses its names, under this lock, before it
     // gives up the reference it was made with; so one that still has a
-    // name is alive. A directory's name holds a reference to it, and
-    // the directory a look-up starts at is the caller's to hold.
-    Ok((unsafe { ObRef::new(body) }, outcome.remainder))
+    // name is alive. Pin the name while `NAMESPACE` is held so a concurrent
+    // last-handle close cannot strip a temporary object's name before the
+    // caller finishes opening its handle.
+    Ok((unsafe { ObRef::new_name_pinned(body) }, outcome.remainder))
 }
 
 /// As [`lookup_with`], enforcing `DIRECTORY_TRAVERSE` (`0x0002`) on every
@@ -696,8 +697,9 @@ pub fn lookup_with_access(
                     Found::Object(object) | Found::SymbolicLink(_, object) => object.0,
                     Found::Directory(dir) => directory(&ns, dir),
                 };
-                // SAFETY: object is live while `ns` read lock is held.
-                Ok((unsafe { ObRef::new(body) }, out.remainder))
+                // SAFETY: object is live while `ns` read lock is held; pin its
+                // namespace entry until the caller finishes opening or drops it.
+                Ok((unsafe { ObRef::new_name_pinned(body) }, out.remainder))
             }
             Err(e) => Err(status(e)),
         };
@@ -1580,10 +1582,17 @@ pub fn create_event_with_sd_as(
 unsafe fn delete_name_check(body: *mut u8) {
     let parent = {
         let mut ns = NAMESPACE.lock();
-        // SAFETY: per the contract.
+        // SAFETY: `body` is a live named object referenced by the caller,
+        // checked under `NAMESPACE.lock()`.
         let keeps = unsafe {
-            object::permanent(body)
-                || object::handle_count(body).load(core::sync::atomic::Ordering::Acquire) != 0
+            let keep = object::permanent(body)
+                || object::handle_count(body).load(core::sync::atomic::Ordering::Acquire) != 0;
+            if keep {
+                object::name_pin_op(body, object::NamePinOp::ClearDeletePending);
+                true
+            } else {
+                object::name_pin_op(body, object::NamePinOp::TryDeferDelete)
+            }
         };
         if keeps {
             return;
@@ -1619,10 +1628,17 @@ unsafe fn delete_name_check(body: *mut u8) {
 unsafe fn delete_object_name_check(body: *mut u8) {
     let (parent, owned_refs) = {
         let mut ns = NAMESPACE.lock();
-        // SAFETY: per the contract.
+        // SAFETY: `body` is a live named object referenced by the caller,
+        // checked under `NAMESPACE.lock()`.
         let keeps = unsafe {
-            object::permanent(body)
-                || object::handle_count(body).load(core::sync::atomic::Ordering::Acquire) != 0
+            let keep = object::permanent(body)
+                || object::handle_count(body).load(core::sync::atomic::Ordering::Acquire) != 0;
+            if keep {
+                object::name_pin_op(body, object::NamePinOp::ClearDeletePending);
+                true
+            } else {
+                object::name_pin_op(body, object::NamePinOp::TryDeferDelete)
+            }
         };
         if keeps {
             return;
@@ -1677,19 +1693,13 @@ unsafe fn delete_object_name_check(body: *mut u8) {
 }
 
 /// What `ObMakeTemporaryObject` does to a directory or a named event:
-/// it is no longer permanent, and loses its name now if no handle is
-/// open to it, or else when the last one closes.
+/// Run the appropriate namespace delete check after the last in-flight
+/// lookup pin drops with `NAME_DELETE_PENDING` set.
 ///
 /// # Safety
-/// `body` is a directory or event object the caller holds a reference
-/// to.
-pub unsafe fn make_temporary(body: *mut u8) {
-    {
-        let _ns = NAMESPACE.lock();
-        // SAFETY: per the contract; the flag is the namespace's.
-        unsafe { object::set_permanent(body, false) };
-    }
-    // SAFETY: per the contract.
+/// `body` is a live referenced OB object.
+pub(super) unsafe fn check_deferred_name_delete(body: *mut u8) {
+    // SAFETY: `body` is a live referenced OB object.
     unsafe {
         if core::ptr::eq(object::type_of(body), &raw const object::DIRECTORY_TYPE) {
             delete_name_check(body);
@@ -1697,6 +1707,22 @@ pub unsafe fn make_temporary(body: *mut u8) {
             delete_object_name_check(body);
         }
     }
+}
+
+/// Mark a named object temporary: it loses its permanent flag and loses its
+/// name now if no handle is open to it, or else when the last one closes.
+///
+/// # Safety
+/// `body` is a directory or event object the caller holds a reference
+/// to.
+pub unsafe fn make_temporary(body: *mut u8) {
+    {
+        let _ns = NAMESPACE.lock();
+        // SAFETY: `body` is live and `NAMESPACE.lock()` serializes permanence.
+        unsafe { object::set_permanent(body, false) };
+    }
+    // SAFETY: `body` is live and referenced by the caller.
+    unsafe { check_deferred_name_delete(body) };
 }
 
 /// Mark a named object permanent under `NAMESPACE.lock()`.
@@ -2586,6 +2612,56 @@ mod embedded_tests {
                     }
                 }
             })?;
+        }
+        // Closing the last handle while a by-name lookup is still in flight
+        // must not strip a temporary object's name until the lookup finishes;
+        // once the lookup drops without opening a handle, the name is removed.
+        {
+            const RACE_AT: &str = "\\KernelObjects\\NkLookupPinRace";
+            let (ev, existed) = create_event_with_sd_as(
+                None,
+                &wide(RACE_AT),
+                false,
+                false,
+                false,
+                0,
+                0,
+                None,
+                nk_ntabi::io::KERNEL_MODE,
+            )
+            .map_err(|_| "lookup-pin test: create_event_with_sd_as failed")?;
+            // SAFETY: `ev` is a live event owned by this test until dereferenced.
+            let race_res = unsafe {
+                if existed {
+                    object::dereference(ev);
+                    return Err("lookup-pin test: event unexpectedly already existed");
+                }
+                let Ok(h1) = handle::open(ev, 0) else {
+                    remove(ev);
+                    object::dereference(ev);
+                    return Err("lookup-pin test: handle::open failed");
+                };
+                object::dereference(ev);
+                let Ok((in_flight, _)) = lookup(None, &wide(RACE_AT)) else {
+                    let _ = handle::close(h1);
+                    return Err("lookup-pin test: initial lookup failed");
+                };
+                // Close the last handle while `in_flight` is still held.
+                let _ = handle::close(h1);
+                let still_visible = lookup(None, &wide(RACE_AT)).is_ok();
+                drop(in_flight);
+                let gone_after_drop = lookup(None, &wide(RACE_AT)).is_err();
+                if !still_visible {
+                    Err("temporary object lost its name while a by-name lookup was in flight")
+                } else if !gone_after_drop {
+                    Err(
+                        "temporary object kept its name after in-flight lookup dropped with zero handles",
+                    )
+                } else {
+                    Ok(())
+                }
+            };
+            race_res?;
         }
         Ok(())
     }

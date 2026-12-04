@@ -3,5 +3,4 @@
 scenario: x86_64
 fails: scenario
 file: kernel/ob/handle.rs
-occurrence: 1
-remove:         object::reference(body);
+remove:                 unsafe { object::reference(body) };
