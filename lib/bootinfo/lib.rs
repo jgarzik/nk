@@ -325,7 +325,7 @@ impl Framebuffer {
         stride: u32,
         format: u32,
     ) -> Option<Self> {
-        if phys == 0 || width == 0 || height == 0 || stride < width {
+        if phys == 0 || (phys & 3) != 0 || width == 0 || height == 0 || stride < width {
             return None;
         }
         if format != Self::PIXEL_FORMAT_RGBX && format != Self::PIXEL_FORMAT_BGRX {
@@ -1367,6 +1367,7 @@ mod tests {
         assert!(!Framebuffer::NONE.overlaps(0, 0x1000));
         // Reject zero phys/dims, stride < width, bad format, short aperture, overflow.
         assert!(Framebuffer::validate(0, 4096, 1, 1, 1, 4).is_none());
+        assert!(Framebuffer::validate(0x1002, 4096, 1, 1, 1, 4).is_none());
         assert!(Framebuffer::validate(0x1000, 4096, 0, 1, 1, 4).is_none());
         assert!(Framebuffer::validate(0x1000, 4096, 10, 1, 8, 4).is_none());
         assert!(Framebuffer::validate(0x1000, 4096, 1, 1, 1, 0).is_none());

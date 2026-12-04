@@ -80,14 +80,26 @@ pub fn overlaps_framebuffer(addr: u64, len: u64) -> bool {
 
 /// `InbvNotifyDisplayOwnershipChange`: called by `dxgkrnl.sys` when claiming or
 /// releasing the boot display framebuffer. Returns `STATUS_NOT_IMPLEMENTED`
-/// when no boot framebuffer exists (matching `ntoskrnl.exe`), otherwise records
-/// ownership and returns `STATUS_SUCCESS`.
+/// when no boot framebuffer exists (matching `ntoskrnl.exe`), otherwise
+/// synchronizes with `kd::CONSOLE` so no in-flight boot-console VRAM writes
+/// survive a claim and resuming after release clears stale driver graphics.
 pub extern "C" fn InbvNotifyDisplayOwnershipChange(flags: u32, _callback: *mut c_void) -> NTSTATUS {
     if framebuffer().is_none() {
         return STATUS_NOT_IMPLEMENTED;
     }
     let owned = flags != 0;
-    DISPLAY_OWNED_BY_DRIVER.store(owned, Ordering::Release);
+    if owned {
+        // Publish claim first, then take `kd::CONSOLE` to drain any CPU
+        // currently mid-`write_str` before returning to `dxgkrnl.sys`.
+        DISPLAY_OWNED_BY_DRIVER.store(true, Ordering::Release);
+        crate::kd::on_display_ownership_change(true);
+    } else {
+        // Invalidate the GOP console shadow grid under `kd::CONSOLE` before
+        // clearing `DISPLAY_OWNED_BY_DRIVER` so the first resumed write
+        // cleanly clears the framebuffer.
+        crate::kd::on_display_ownership_change(false);
+        DISPLAY_OWNED_BY_DRIVER.store(false, Ordering::Release);
+    }
     STATUS_SUCCESS
 }
 

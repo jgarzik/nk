@@ -50,7 +50,6 @@ pub struct FbConsole {
     width: usize,
     height: usize,
     stride: usize,
-    format: u32,
     cols: usize,
     rows: usize,
     col: usize,
@@ -94,7 +93,6 @@ impl FbConsole {
             width,
             height,
             stride,
-            format: fb.format,
             cols,
             rows,
             col: 0,
@@ -147,13 +145,10 @@ impl FbConsole {
         self.cleared = true;
     }
 
-    /// Switch to the high-contrast bugcheck palette, clear the screen, and
-    /// write a header banner so fatal stops stand out immediately.
-    pub fn enter_bugcheck<S: PixelSink>(&mut self, sink: &mut S, cells: &mut [u8]) {
-        self.fg = pack_pixel(self.format, BUGCHECK_FG.0, BUGCHECK_FG.1, BUGCHECK_FG.2);
-        self.bg = pack_pixel(self.format, BUGCHECK_BG.0, BUGCHECK_BG.1, BUGCHECK_BG.2);
-        self.clear(sink, cells);
-        self.write_str(sink, cells, "*** NK KERNEL STOP ***\n");
+    /// Mark the framebuffer contents stale (for example after a display driver
+    /// releases ownership) so the next write cleanly clears and resets the grid.
+    pub fn invalidate(&mut self) {
+        self.cleared = false;
     }
 
     /// Write UTF-8 text to the console, lazily clearing the screen on the
@@ -168,6 +163,9 @@ impl FbConsole {
                 '\n' => self.newline(sink, cells),
                 '\r' => self.col = 0,
                 '\t' => {
+                    if self.col >= self.cols {
+                        self.newline(sink, cells);
+                    }
                     let spaces = TAB_WIDTH - (self.col % TAB_WIDTH);
                     for _ in 0..spaces {
                         self.put_ascii(sink, cells, b' ');
@@ -278,6 +276,9 @@ pub fn draw_glyph<S: PixelSink>(
 
 /// Fill the visible framebuffer `(width x height)` with solid pixel `bg`.
 pub fn fill_screen<S: PixelSink>(sink: &mut S, fb: Framebuffer, bg: u32) {
+    if !fb.is_present() || fb.stride < fb.width {
+        return;
+    }
     let width = fb.width as usize;
     let height = fb.height as usize;
     let stride = fb.stride as usize;
@@ -291,6 +292,10 @@ pub fn fill_screen<S: PixelSink>(sink: &mut S, fb: Framebuffer, bg: u32) {
 
 /// Stateless write-only text renderer for forced bugcheck output (`&self`
 /// without mutating the normal `FbConsole` or shadow buffer).
+///
+/// Once the screen fills (`*row >= rows`), further text is dropped rather than
+/// overwriting earlier lines so the initial `BUGCHECK:` and `STACK:` lines stay
+/// readable.
 pub fn write_bugcheck_text<S: PixelSink>(
     sink: &mut S,
     fb: Framebuffer,
@@ -298,6 +303,9 @@ pub fn write_bugcheck_text<S: PixelSink>(
     row: &mut usize,
     text: &str,
 ) {
+    if !fb.is_present() || fb.stride < fb.width {
+        return;
+    }
     let cols = (fb.width as usize / GLYPH_WIDTH).min(MAX_COLS);
     let rows = (fb.height as usize / GLYPH_HEIGHT).min(MAX_ROWS);
     if cols == 0 || rows == 0 {
@@ -307,28 +315,47 @@ pub fn write_bugcheck_text<S: PixelSink>(
     let fg = pack_pixel(fb.format, BUGCHECK_FG.0, BUGCHECK_FG.1, BUGCHECK_FG.2);
     let bg = pack_pixel(fb.format, BUGCHECK_BG.0, BUGCHECK_BG.1, BUGCHECK_BG.2);
     for ch in text.chars() {
+        if *row >= rows {
+            return;
+        }
         match ch {
             '\n' => {
                 *col = 0;
-                if *row + 1 < rows {
-                    *row += 1;
-                }
+                *row = row.saturating_add(1);
             }
             '\r' => *col = 0,
+            '\x08' => {
+                if *col > 0 {
+                    *col -= 1;
+                }
+            }
             '\t' => {
+                if *col >= cols {
+                    *col = 0;
+                    *row = row.saturating_add(1);
+                    if *row >= rows {
+                        return;
+                    }
+                }
                 let spaces = TAB_WIDTH - (*col % TAB_WIDTH);
                 for _ in 0..spaces {
-                    if *col < cols {
-                        draw_glyph(sink, stride, *col, *row, b' ', fg, bg);
-                        *col += 1;
+                    if *col >= cols {
+                        *col = 0;
+                        *row = row.saturating_add(1);
+                        if *row >= rows {
+                            return;
+                        }
                     }
+                    draw_glyph(sink, stride, *col, *row, b' ', fg, bg);
+                    *col += 1;
                 }
             }
             c if c.is_ascii() && (c as u8) >= 0x20 && (c as u8) <= 0x7E => {
                 if *col >= cols {
                     *col = 0;
-                    if *row + 1 < rows {
-                        *row += 1;
+                    *row = row.saturating_add(1);
+                    if *row >= rows {
+                        return;
                     }
                 }
                 draw_glyph(sink, stride, *col, *row, c as u8, fg, bg);
@@ -337,8 +364,9 @@ pub fn write_bugcheck_text<S: PixelSink>(
             c if !c.is_ascii() => {
                 if *col >= cols {
                     *col = 0;
-                    if *row + 1 < rows {
-                        *row += 1;
+                    *row = row.saturating_add(1);
+                    if *row >= rows {
+                        return;
                     }
                 }
                 draw_glyph(sink, stride, *col, *row, 0xFF, fg, bg);
@@ -477,23 +505,35 @@ mod tests {
     }
 
     #[test]
-    fn enter_bugcheck_switches_palette_and_draws_banner() {
-        let fb = make_fb(240, 48, 240, Framebuffer::PIXEL_FORMAT_BGRX);
+    fn invalidate_forces_clean_full_clear_on_resume() {
+        let fb = make_fb(32, 32, 32, Framebuffer::PIXEL_FORMAT_BGRX);
         let mut con = FbConsole::new(fb).unwrap();
         let mut cells = vec![0u8; con.cell_count()];
-        let mut mem = MemFb::new(240, 48);
+        let mut mem = MemFb::new(32, 32);
 
-        con.write_str(&mut mem, &mut cells, "normal boot\n");
-        let normal_bg = con.bg_pixel();
+        con.write_str(&mut mem, &mut cells, "AB");
+        // Simulate a display driver overwriting the entire framebuffer.
+        mem.pixels.fill(0x0012_3456);
+        con.invalidate();
+        con.write_str(&mut mem, &mut cells, "X");
+        // Bottom-right pixel must be freshly cleared to bg (not stale driver pixel).
+        assert_eq!(mem.pixels[31 * 32 + 31], con.bg_pixel());
+        assert_eq!(&cells[0..4], b"X   ");
+    }
 
-        con.enter_bugcheck(&mut mem, &mut cells);
-        let stop_bg = con.bg_pixel();
-        assert_ne!(normal_bg, stop_bg);
-        assert_eq!(con.cursor(), (0, 1));
-        assert!(cells[..con.cols()].starts_with(b"*** NK KERNEL STOP ***"));
+    #[test]
+    fn tab_at_pending_wrap_on_non_multiple_of_8_width() {
+        // 10 cols (not a multiple of 8) x 2 rows.
+        let fb = make_fb(80, 32, 80, Framebuffer::PIXEL_FORMAT_BGRX);
+        let mut con = FbConsole::new(fb).unwrap();
+        let mut cells = vec![0u8; con.cell_count()];
+        let mut mem = MemFb::new(80, 32);
 
-        // Bottom-right untouched pixel has the new blue bugcheck background.
-        assert_eq!(mem.pixels[47 * 240 + 239], stop_bg);
+        // Fill all 10 columns of row 0 so cursor sits at pending wrap (col == 10).
+        con.write_str(&mut mem, &mut cells, "0123456789\tZ");
+        // Tab wraps to col 0 of row 1, then advances 8 spaces to col 8 for 'Z'.
+        assert_eq!(&cells[10..20], b"        Z ");
+        assert_eq!(con.cursor(), (9, 1));
     }
 
     #[test]
@@ -512,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn stateless_bugcheck_renderer_draws_and_clamps_bottom_row() {
+    fn stateless_bugcheck_renderer_stops_when_full_and_handles_oob_row() {
         let fb = make_fb(40, 32, 48, Framebuffer::PIXEL_FORMAT_BGRX);
         let mut mem = MemFb::new(48, 32);
         let bg = pack_pixel(fb.format, BUGCHECK_BG.0, BUGCHECK_BG.1, BUGCHECK_BG.2);
@@ -523,11 +563,21 @@ mod tests {
 
         let mut col = 0;
         let mut row = 0;
-        write_bugcheck_text(&mut mem, fb, &mut col, &mut row, "STOP!\nline2\nline3");
-        assert_eq!(row, 1); // clamped to rows - 1 = 1
-        assert_eq!(col, 5);
-        // Verify some foreground pixels were written on row 0 and row 1.
+        write_bugcheck_text(&mut mem, fb, &mut col, &mut row, "STOP!\nline2");
+        assert_eq!((col, row), (5, 1));
+        let snapshot = mem.pixels.clone();
+
+        // Overflow past the bottom row must not garble row 1 or panic.
+        write_bugcheck_text(&mut mem, fb, &mut col, &mut row, "\nshould_not_overwrite");
+        assert_eq!(row, 2);
+        assert_eq!(mem.pixels, snapshot);
         assert!(mem.pixels[0..48 * 16].contains(&fg));
         assert!(mem.pixels[48 * 16..48 * 32].contains(&fg));
+
+        // Initial usize::MAX row must not overflow or write.
+        let mut oob_col = 0;
+        let mut oob_row = usize::MAX;
+        write_bugcheck_text(&mut mem, fb, &mut oob_col, &mut oob_row, "ignored\n");
+        assert_eq!(mem.pixels, snapshot);
     }
 }
