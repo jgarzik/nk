@@ -971,27 +971,40 @@ pub unsafe fn create_thread(
         }
     };
 
-    // SAFETY: `th` is still unstarted; fill in `start_box`, `KTHREAD.Teb`, and start address.
+    // Reserve our active-thread slot before re-checking process termination
+    // (`SeqCst` pairs with `notify_thread_exit`'s `active_threads.fetch_sub(1)`
+    // followed by `thread_gate.fetch_or(THREAD_GATE_TERMINATED)`). If the
+    // process started terminating while `setup` ran, roll back and fail
+    // instead of publishing or starting a thread into a tearing-down process.
+    state.active_threads.fetch_add(1, Ordering::SeqCst);
+    if (state.thread_gate.load(Ordering::SeqCst) & THREAD_GATE_TERMINATED) != 0
+        || state.terminated.load(Ordering::SeqCst)
+    {
+        state.active_threads.fetch_sub(1, Ordering::SeqCst);
+        // SAFETY: `th` was never published or started; discard it and free `start_box`.
+        unsafe {
+            thread::discard(th);
+            object::dereference(th.cast());
+            drop(Box::from_raw(start_box));
+        }
+        return Err(STATUS_PROCESS_IS_TERMINATING);
+    }
+
+    // SAFETY: `th` is still unstarted and `process` is live; fill in
+    // `start_box`, `KTHREAD.Teb`, start address, `EPROCESS.ActiveThreads`, and
+    // publish into `PspCidTable` only after all fields are populated.
     unsafe {
         (*start_box).teb_va = teb_va;
         (*start_box).ctx_va = ctx_va;
         (*start_box).init_rsp = init_rsp;
         thread::set_teb(th, teb_va);
         thread::object_field::<u64>(th, thread_layout::START_ADDRESS).write(start_address);
-        // Publish into `PspCidTable` only after owning PID, TEB, and start
-        // address are populated.
-        thread::publish_cid(th);
-    }
-
-    // Increment active thread count on `EPROCESS`.
-    state.active_threads.fetch_add(1, Ordering::AcqRel);
-    // SAFETY: `process` is live.
-    unsafe {
         let slot = process
             .cast::<u8>()
             .add(proc_layout::ACTIVE_THREADS)
             .cast::<AtomicU32>();
         (*slot).fetch_add(1, Ordering::AcqRel);
+        thread::publish_cid(th);
     }
 
     super::notify::dispatch_thread(pid, tid, true);
@@ -1260,7 +1273,7 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
     let Some(state) = (unsafe { super::process::user_state(proc_ptr) }) else {
         return;
     };
-    let prev = state.active_threads.fetch_sub(1, Ordering::AcqRel);
+    let prev = state.active_threads.fetch_sub(1, Ordering::SeqCst);
     // SAFETY: `proc_ptr` is live.
     unsafe {
         let slot = proc_ptr
@@ -1272,10 +1285,12 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
     if prev == 1 {
         // Last thread of the process exited: ensure termination flags/status
         // are published (for natural last-thread exit without
-        // `NtTerminateProcess`) and run final process-exit teardown right here
-        // in this thread's context (`PsGetCurrentProcess() == proc_ptr`).
-        // SAFETY: `proc_ptr` is kept alive by `me`'s process reference and no
-        // other active user threads remain.
+        // `NtTerminateProcess`), drain any in-flight `create_thread` calls,
+        // terminate any thread that slipped in before `THREAD_GATE_TERMINATED`
+        // was visible, and run final process-exit teardown in this thread's
+        // context (`PsGetCurrentProcess() == proc_ptr`) only once zero active
+        // threads remain.
+        // SAFETY: `proc_ptr` is kept alive by `me`'s process reference.
         unsafe {
             let st_ptr = proc_ptr
                 .cast::<u8>()
@@ -1289,9 +1304,22 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
             );
             state
                 .thread_gate
-                .fetch_or(THREAD_GATE_TERMINATED, Ordering::AcqRel);
-            state.terminated.store(true, Ordering::Release);
-            finalize_process_exit(proc_ptr);
+                .fetch_or(THREAD_GATE_TERMINATED, Ordering::SeqCst);
+            state.terminated.store(true, Ordering::SeqCst);
+            while (state.thread_gate.load(Ordering::Acquire) & !THREAD_GATE_TERMINATED) != 0 {
+                thread::yield_now();
+            }
+            let mut no_live_threads = state.active_threads.load(Ordering::Acquire) == 0;
+            if !no_live_threads {
+                let all_exited = terminate_other_threads(proc_ptr, exit_status);
+                no_live_threads = all_exited && state.active_threads.load(Ordering::Acquire) == 0;
+                if !all_exited && let Some(space) = super::process::address_space(proc_ptr) {
+                    space.mark_terminating();
+                }
+            }
+            if no_live_threads {
+                finalize_process_exit(proc_ptr);
+            }
         }
     }
 }
