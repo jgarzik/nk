@@ -4163,17 +4163,42 @@ nk_harden_ss_end:
                 return Err("NtPowerInformation UserMode hardening check failed");
             }
 
-            // 4. `NtSetSystemInformation`: kernel-pointer classes denied; unknown class returns error.
-            let st_ssi_26 = as_user_mode(|| {
-                // SAFETY: mapped user buffer.
-                unsafe { crate::svc::nt::NtSetSystemInformation(26, ubuf.cast(), 64) }
-            });
-            let st_ssi_unk = as_user_mode(|| {
-                // SAFETY: null buffer.
-                unsafe { crate::svc::nt::NtSetSystemInformation(9999, core::ptr::null_mut(), 0) }
-            });
+            // 4. `NtSetSystemInformation`: kernel-pointer classes denied; unknown class returns error;
+            //    class 82 (`SystemThreadPriorityClientIdInformation`) rejects out-of-range priorities.
+            let call_ssi = |class: u32, ptr: *mut c_void, len: u32| {
+                as_user_mode(|| {
+                    // SAFETY: caller supplies a mapped user buffer or null pointer.
+                    unsafe { crate::svc::nt::NtSetSystemInformation(class, ptr, len) }
+                })
+            };
+            let st_ssi_26 = call_ssi(26, ubuf.cast(), 64);
+            let st_ssi_unk = call_ssi(9999, core::ptr::null_mut(), 0);
             if st_ssi_26 != STATUS_ACCESS_DENIED || st_ssi_unk != STATUS_INVALID_INFO_CLASS {
                 return Err("NtSetSystemInformation UserMode hardening check failed");
+            }
+            for bad_prio in [-1i32, 0, 32] {
+                let info_ptr = ubuf
+                    .wrapping_add(0x400)
+                    .cast::<nk_ntabi::sysinfo::SYSTEM_THREAD_CID_PRIORITY_INFORMATION>();
+                // SAFETY: `ubuf` is mapped writable user memory.
+                unsafe {
+                    info_ptr.write(nk_ntabi::sysinfo::SYSTEM_THREAD_CID_PRIORITY_INFORMATION {
+                        ClientId: nk_ntabi::user::CLIENT_ID {
+                            UniqueProcess: crate::ps::process::PsGetCurrentProcessId(),
+                            UniqueThread: crate::ps::process::PsGetCurrentThreadId(),
+                        },
+                        Priority: bad_prio,
+                        _pad: 0,
+                    });
+                }
+                let st_bad = call_ssi(
+                    82,
+                    info_ptr.cast(),
+                    size_of::<nk_ntabi::sysinfo::SYSTEM_THREAD_CID_PRIORITY_INFORMATION>() as u32,
+                );
+                if st_bad != STATUS_INVALID_PARAMETER {
+                    return Err("NtSetSystemInformation(82) accepted out-of-range priority");
+                }
             }
 
             // 5. `NtQuerySystemInformation` with huge length & `NtQuerySystemInformationEx` unknown class.

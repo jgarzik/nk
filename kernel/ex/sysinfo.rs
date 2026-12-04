@@ -1399,19 +1399,22 @@ pub(crate) fn set_system_information(
             return Err(STATUS_INFO_LENGTH_MISMATCH);
         }
         let req = information.read::<SYSTEM_THREAD_CID_PRIORITY_INFORMATION>()?;
-        let mut thread_ptr: *mut crate::ke::thread::Thread = core::ptr::null_mut();
-        // SAFETY: local output pointer.
-        let st = unsafe {
-            crate::ps::cid::PsLookupThreadByThreadId(req.ClientId.UniqueThread, &raw mut thread_ptr)
-        };
-        if nt_success(st) && !thread_ptr.is_null() {
-            // SAFETY: `thread_ptr` is a referenced `ETHREAD`.
-            unsafe {
-                crate::ke::thread::KeSetPriorityThread(thread_ptr, req.Priority);
-                crate::ob::object::dereference(thread_ptr.cast());
+        if !(1..=31).contains(&req.Priority) {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let held = crate::ps::cid::lookup_thread(req.ClientId.UniqueThread.addr() as u64)?;
+        if !req.ClientId.UniqueProcess.is_null() {
+            // SAFETY: `held` owns a live reference to the thread object.
+            let owner_pid = unsafe { crate::ps::process::PsGetThreadProcessId(held.as_ptr()) };
+            if owner_pid != req.ClientId.UniqueProcess {
+                return Err(nk_ntabi::status::STATUS_INVALID_CID);
             }
         }
-        return Ok(st);
+        // SAFETY: `held` owns a live `ETHREAD` and `req.Priority` is validated in `1..=31`.
+        unsafe {
+            crate::ke::thread::set_priority(held.as_ptr(), req.Priority as u8);
+        }
+        return Ok(STATUS_SUCCESS);
     }
     // `SystemConsoleInformation` (132 / `0x84`): `kernelbase!ConsoleAllocate`
     // requests that `ConDrv` be demand-started via SCM (`io::service::start`),
