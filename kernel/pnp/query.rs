@@ -10,13 +10,11 @@
 //! reaches. An answer that is not the start of a pool block is not
 //! read at all.
 
-use crate::io::stack::{send_synchronous, send_synchronous_from};
-use crate::io::{build, device, irp};
+use crate::io::stack::{ioctl_synchronous, send_synchronous};
 use crate::mm::pool;
-use crate::ob::object::ObRef;
 use alloc::string::String;
 use alloc::vec::Vec;
-use nk_ntabi::io::{DEVICE_OBJECT, IO_STATUS_BLOCK, IRP_MJ_PNP, KEVENT};
+use nk_ntabi::io::{DEVICE_OBJECT, IRP_MJ_PNP};
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
 use nk_pnp::resources::{Requirements, ResourceList};
@@ -40,7 +38,7 @@ pub unsafe fn pnp(
     parameters: [u64; 4],
 ) -> (NTSTATUS, usize) {
     // SAFETY: per the contract.
-    unsafe { send_synchronous(device, IRP_MJ_PNP, minor, parameters) }
+    unsafe { send_synchronous(device, IRP_MJ_PNP, minor, parameters, None) }
 }
 
 /// A copy of the pool block at `address`, as long as the block is.
@@ -273,7 +271,7 @@ pub unsafe fn filtered(device: *mut DEVICE_OBJECT, list: &[u8]) -> Result<Vec<u8
     // the list now in force, from the pool: the one sent, or a
     // driver's that replaced it (which freed the one sent).
     unsafe {
-        let (status, information) = send_synchronous_from(
+        let (status, information) = send_synchronous(
             device,
             IRP_MJ_PNP,
             IRP_MN_FILTER_RESOURCE_REQUIREMENTS,
@@ -391,43 +389,12 @@ pub unsafe fn pci_interrupt_pin(dev: *mut DEVICE_OBJECT) -> Option<u8> {
 ///
 /// # Safety
 /// `dev` is a live device object; caller is at `PASSIVE_LEVEL`.
-unsafe fn acpi_eval_ioctl(dev: *mut DEVICE_OBJECT, code: u32, input: &mut [u8]) -> Option<Vec<u8>> {
+unsafe fn acpi_eval_ioctl(dev: *mut DEVICE_OBJECT, code: u32, input: &[u8]) -> Option<Vec<u8>> {
     const STATUS_BUFFER_OVERFLOW: NTSTATUS = 0x8000_0005_u32 as NTSTATUS;
     let mut out_len = 512usize;
     for _ in 0..2 {
-        let mut output = alloc::vec![0u8; out_len];
-        // SAFETY: per the contract; `top` stays referenced until the IRP completes
-        // and the local event, status block, and buffers outlive the wait.
-        let (status, info) = unsafe {
-            let held = ObRef::adopt(device::IoGetAttachedDeviceReference(dev).cast());
-            let top = held.cast::<DEVICE_OBJECT>();
-            let mut event = core::mem::zeroed::<KEVENT>();
-            crate::ke::wait::KeInitializeEvent(&raw mut event, 0, 0);
-            let mut iosb = IO_STATUS_BLOCK {
-                Status: 0,
-                Information: 0,
-            };
-            let request = build::IoBuildDeviceIoControlRequest(
-                code,
-                top,
-                input.as_mut_ptr().cast(),
-                input.len() as u32,
-                output.as_mut_ptr().cast(),
-                output.len() as u32,
-                0,
-                &raw mut event,
-                &raw mut iosb,
-            );
-            if request.is_null() {
-                return None;
-            }
-            let mut status = irp::IofCallDriver(top, request);
-            if status == STATUS_PENDING {
-                crate::ke::wait::wait(Some((&raw mut event).cast()), None);
-                status = iosb.Status;
-            }
-            (status, iosb.Information)
-        };
+        // SAFETY: `dev` is a live device object and caller is at PASSIVE_LEVEL.
+        let (status, info, mut output) = unsafe { ioctl_synchronous(dev, code, input, out_len) };
         if nt_success(status) {
             let used = info.min(output.len());
             output.truncate(used);
@@ -453,9 +420,9 @@ unsafe fn acpi_eval_ioctl(dev: *mut DEVICE_OBJECT, code: u32, input: &mut [u8]) 
 /// # Safety
 /// `dev` is a live device object; caller is at `PASSIVE_LEVEL`.
 pub unsafe fn acpi_eval_method(dev: *mut DEVICE_OBJECT, method: [u8; 4]) -> Option<Vec<u8>> {
-    let mut input = nk_pnp::prt::eval_input(method);
+    let input = nk_pnp::prt::eval_input(method);
     // SAFETY: per the contract.
-    unsafe { acpi_eval_ioctl(dev, nk_pnp::prt::IOCTL_ACPI_EVAL_METHOD, &mut input) }
+    unsafe { acpi_eval_ioctl(dev, nk_pnp::prt::IOCTL_ACPI_EVAL_METHOD, &input) }
 }
 
 /// Evaluate a zero-argument ACPI method path (e.g. `"GSIH._CRS"`) relative to
@@ -464,7 +431,7 @@ pub unsafe fn acpi_eval_method(dev: *mut DEVICE_OBJECT, method: [u8; 4]) -> Opti
 /// # Safety
 /// `dev` is a live device object; caller is at `PASSIVE_LEVEL`.
 pub unsafe fn acpi_eval_method_ex(dev: *mut DEVICE_OBJECT, method_path: &str) -> Option<Vec<u8>> {
-    let mut input = nk_pnp::prt::eval_input_ex(method_path)?;
+    let input = nk_pnp::prt::eval_input_ex(method_path)?;
     // SAFETY: per the contract.
-    unsafe { acpi_eval_ioctl(dev, nk_pnp::prt::IOCTL_ACPI_EVAL_METHOD_EX, &mut input) }
+    unsafe { acpi_eval_ioctl(dev, nk_pnp::prt::IOCTL_ACPI_EVAL_METHOD_EX, &input) }
 }

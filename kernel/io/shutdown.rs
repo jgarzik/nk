@@ -115,7 +115,8 @@ fn shutdown_file_systems() {
     while let Some(device) = super::fs::next_base(&sent) {
         sent.push(device);
         // SAFETY: `next_base` counted the device for this.
-        let (status, _) = unsafe { stack::send_synchronous(device, IRP_MJ_SHUTDOWN, 0, [0; 4]) };
+        let (status, _) =
+            unsafe { stack::send_synchronous(device, IRP_MJ_SHUTDOWN, 0, [0; 4], None) };
         super::fs::trace(format_args!(
             "file system {device:p} shut down: {:#x}",
             status as u32
@@ -159,7 +160,7 @@ pub fn shutdown_system() {
             let Some(Device(device)) = next else { break };
             // SAFETY: the queue's reference, now ours, keeps the device.
             let (status, _) =
-                unsafe { stack::send_synchronous(device, IRP_MJ_SHUTDOWN, 0, [0; 4]) };
+                unsafe { stack::send_synchronous(device, IRP_MJ_SHUTDOWN, 0, [0; 4], None) };
             if !nt_success(status) {
                 kprintln!(
                     "io: a device's shutdown request failed: {:#010x}",
