@@ -6153,7 +6153,7 @@ nk_harden_ss_end:
                 state
                     .terminated
                     .store(true, core::sync::atomic::Ordering::Release);
-                let res = crate::ps::user::create_thread(proc, 0, 0, 0, 0, false, true);
+                let res = crate::ps::user::create_thread(proc, 0, 0, 0, 0, false, true, None);
                 if res.err() != Some(nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING) {
                     return Err("create_thread did not return STATUS_PROCESS_IS_TERMINATING");
                 }
@@ -6356,6 +6356,85 @@ nk_harden_ss_end:
                     if query_total(wf_h)? != 1 {
                         return Err(
                             "WorkerFactory stuck in starting state after worker died before ready",
+                        );
+                    }
+
+                    // Subtest (c): caller-supplied thread SD must be applied
+                    // BEFORE PspCidTable publication and create-notify dispatch.
+                    static SD_NOTIFY_TARGET_PID: AtomicUsize = AtomicUsize::new(0);
+                    static SD_NOTIFY_OBSERVED: AtomicUsize = AtomicUsize::new(0);
+                    extern "C" fn sd_check_thread_notify(pid: usize, tid: usize, create: u8) {
+                        if create == 0 || pid != SD_NOTIFY_TARGET_PID.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let mut th: *mut crate::ke::thread::Thread = core::ptr::null_mut();
+                        // SAFETY: `tid` was just published into PspCidTable.
+                        let ok = unsafe {
+                            if crate::ps::cid::PsLookupThreadByThreadId(
+                                core::ptr::without_provenance_mut(tid),
+                                &raw mut th,
+                            ) != STATUS_SUCCESS
+                                || th.is_null()
+                            {
+                                false
+                            } else {
+                                // An empty DACL denies THREAD_TERMINATE (0x1) even for SYSTEM,
+                                // whereas the default SD grants SYSTEM THREAD_ALL_ACCESS.
+                                let denied = crate::ob::check_access(
+                                    th.cast(),
+                                    0x1,
+                                    nk_ntabi::io::USER_MODE,
+                                    true,
+                                ) == Err(STATUS_ACCESS_DENIED);
+                                crate::ob::object::dereference(th.cast());
+                                denied
+                            }
+                        };
+                        SD_NOTIFY_OBSERVED.store(if ok { 1 } else { 2 }, Ordering::Release);
+                    }
+
+                    let empty_dacl_sd = nk_se::sddl::parse("O:SYG:SYD:P")
+                        .map_err(|_| "SDDL parse failed for empty DACL")?;
+                    SD_NOTIFY_TARGET_PID
+                        .store(process::PsGetProcessId(proc).addr(), Ordering::Release);
+                    SD_NOTIFY_OBSERVED.store(0, Ordering::Release);
+                    let cb_ptr = sd_check_thread_notify as *const () as *mut c_void;
+                    if crate::ps::notify::PsSetCreateThreadNotifyRoutine(cb_ptr) != STATUS_SUCCESS {
+                        return Err("PsSetCreateThreadNotifyRoutine failed");
+                    }
+                    let oa = nk_ntabi::ob::OBJECT_ATTRIBUTES {
+                        Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
+                        RootDirectory: core::ptr::null_mut(),
+                        ObjectName: core::ptr::null_mut(),
+                        Attributes: 0,
+                        SecurityDescriptor: empty_dacl_sd.as_ptr().cast_mut().cast(),
+                        SecurityQualityOfService: core::ptr::null_mut(),
+                    };
+                    let mut th_h = nk_ntabi::ob::Handle::NULL;
+                    let st_th = zw::ZwCreateThreadEx(
+                        &raw mut th_h,
+                        0x001F_FFFF,
+                        &raw const oa,
+                        nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                        core::ptr::without_provenance_mut(0x10000),
+                        core::ptr::null_mut(),
+                        1, // CREATE_SUSPENDED
+                        0,
+                        0,
+                        0,
+                        core::ptr::null_mut(),
+                    );
+                    let _ = crate::ps::notify::PsRemoveCreateThreadNotifyRoutine(cb_ptr);
+                    if !th_h.is_null() {
+                        let _ = zw::ZwTerminateThread(th_h, STATUS_SUCCESS);
+                        let _ = zw::ZwClose(th_h);
+                    }
+                    if st_th != STATUS_SUCCESS {
+                        return Err("ZwCreateThreadEx with custom SD failed");
+                    }
+                    if SD_NOTIFY_OBSERVED.load(Ordering::Acquire) != 1 {
+                        return Err(
+                            "thread was published to CID/notify before caller SD was applied",
                         );
                     }
                     Ok(())

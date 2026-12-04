@@ -961,6 +961,7 @@ fn spawn_reserved_worker(wf: &ObRef<WorkerFactory>) -> bool {
             wf.stack_commit,
             false,
             true, // start suspended until membership is recorded
+            None,
         )
     };
     match spawned {

@@ -753,7 +753,8 @@ pub fn create_user_process<'s>(
         None
     };
 
-    // SAFETY: `parent_ptr` is live; enforce caller `mode` when opening the image (`SEC-7`).
+    // SAFETY: `parent_ptr` is live; enforce caller `mode` when opening the image
+    // and apply `proc_assigned_sd` before `publish_cid` and create-notify dispatch.
     let (proc_ref, params_va) = unsafe {
         user::create_process_with_params_as(
             &image_path,
@@ -763,14 +764,9 @@ pub fn create_user_process<'s>(
             initial_session_id,
             mode,
             explicit_token,
+            proc_assigned_sd.as_deref(),
         )
     }?;
-    if let Some(sd) = proc_assigned_sd {
-        // SAFETY: `proc_ref` is a live `PROCESS_TYPE` object.
-        if !unsafe { crate::ob::security::set(proc_ref.as_ptr().cast(), &sd) } {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
-        }
-    }
 
     let caller_suspended = (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;
 
@@ -848,7 +844,8 @@ pub fn create_user_process<'s>(
                 ),
                 None => return Err(STATUS_UNSUCCESSFUL),
             };
-        // SAFETY: `proc_ref` is live.
+        // SAFETY: `proc_ref` is live; `thr_assigned_sd` is installed before
+        // `publish_cid` and thread-create notify dispatch.
         let th_ref = unsafe {
             user::create_thread(
                 proc_ref.as_ptr(),
@@ -858,14 +855,9 @@ pub fn create_user_process<'s>(
                 stack_commit,
                 true,
                 true,
+                thr_assigned_sd.as_deref(),
             )
         }?;
-        if let Some(sd) = thr_assigned_sd {
-            // SAFETY: `th_ref` is a live `THREAD_TYPE` object.
-            if !unsafe { crate::ob::security::set(th_ref.as_ptr().cast(), &sd) } {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
-            }
-        }
 
         // SAFETY: `proc_ref` and `th_ref` are live.
         let (child_pid, child_tid, teb_va) = unsafe {

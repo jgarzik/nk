@@ -448,6 +448,7 @@ pub unsafe fn create_process_with_params(
             session_id,
             nk_ntabi::io::KERNEL_MODE,
             None,
+            None,
         )
     }
 }
@@ -460,6 +461,7 @@ pub unsafe fn create_process_with_params(
 ///
 /// # Safety
 /// `parent` is a live `EPROCESS`.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn create_process_with_params_as(
     image_path: &str,
     caller_params: Option<&super::create::CapturedParams>,
@@ -468,6 +470,7 @@ pub unsafe fn create_process_with_params_as(
     session_id: u32,
     requestor_mode: i8,
     explicit_token: Option<ObRef>,
+    explicit_sd: Option<&[u8]>,
 ) -> Result<(ObRef<super::process::Process>, u64), NTSTATUS> {
     sysdll::ensure_loaded()?;
     let exe_bytes = crate::io::file::read_file_bytes_as(image_path, requestor_mode)?;
@@ -492,6 +495,7 @@ pub unsafe fn create_process_with_params_as(
             &short_name[..short_len],
             parent,
             inherit_handles,
+            explicit_sd,
         )
     }?;
     let proc_body = proc_ref.as_ptr();
@@ -721,6 +725,7 @@ pub unsafe fn create_thread(
     stack_commit: u64,
     initial_thread: bool,
     suspended: bool,
+    explicit_sd: Option<&[u8]>,
 ) -> Result<ObRef<thread::Thread>, NTSTATUS> {
     // SAFETY: per the contract.
     let state = unsafe { super::process::user_state(process) }.ok_or(STATUS_INVALID_PARAMETER)?;
@@ -761,8 +766,18 @@ pub unsafe fn create_thread(
         drop(unsafe { Box::from_raw(start_box) });
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
-    // SAFETY: `th` is unstarted and `process` is live.
+    // SAFETY: `th` is unstarted and unpublished; install any caller-supplied SD
+    // before `publish_cid` and create-notify dispatch so the thread is never
+    // globally visible with a less-restrictive default SD.
     let (pid, tid) = unsafe {
+        if let Some(sd_bytes) = explicit_sd
+            && !crate::ob::security::set(th.cast(), sd_bytes)
+        {
+            thread::discard(th);
+            object::dereference(th.cast());
+            drop(Box::from_raw(start_box));
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
         thread::assign_process(th, process);
         let cid = thread::object_field::<[u64; 2]>(th, thread_layout::CID).read();
         (cid[0], cid[1])
@@ -1280,6 +1295,7 @@ pub fn start_first(
             stack_commit,
             true,
             false,
+            None,
         )
     }?;
     Ok((proc_ref, th_ref))

@@ -1257,7 +1257,21 @@ pub fn create_thread_ex<'s>(
         rq.handle_mode(),
     )?;
     let caller_suspended = (create_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;
-    // SAFETY: `target_proc` holds a live `EPROCESS`.
+    let attrs = oa.as_ref().map_or(0, |a| a.attributes());
+    let assigned_sd = if let Some(ref a) = oa
+        && a.has_security_descriptor()
+    {
+        crate::se::assign_created_sd_from_oa(
+            Some(a),
+            false,
+            &object::THREAD_TYPE.generic_mapping_copy(),
+            rq.mode(),
+        )?
+    } else {
+        None
+    };
+    // SAFETY: `target_proc` holds a live `EPROCESS`; `assigned_sd` is installed
+    // before `publish_cid` and create-notify dispatch.
     let th_ref = unsafe {
         user::create_thread(
             target_proc.as_ptr(),
@@ -1267,6 +1281,7 @@ pub fn create_thread_ex<'s>(
             stack_size as u64,
             false,
             true,
+            assigned_sd.as_deref(),
         )
     }?;
 
@@ -1303,28 +1318,6 @@ pub fn create_thread_ex<'s>(
         let _ = ret_len.write_opt(size_of::<*mut c_void>());
     }
 
-    let attrs = oa.as_ref().map_or(0, |a| a.attributes());
-    if let Some(ref a) = oa
-        && a.has_security_descriptor()
-    {
-        let sd = match crate::se::assign_created_sd_from_oa(
-            Some(a),
-            false,
-            &object::THREAD_TYPE.generic_mapping_copy(),
-            rq.mode(),
-        ) {
-            Ok(sd) => sd,
-            Err(st) => {
-                // SAFETY: `th_ref` is a live suspended thread.
-                unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
-                return Err(st);
-            }
-        };
-        if let Some(ref sd_bytes) = sd {
-            // SAFETY: `th_ref` keeps the thread alive.
-            let _ = unsafe { crate::ob::security::set(th_ref.as_ptr().cast(), sd_bytes) };
-        }
-    }
     let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     // SAFETY: `th_ref` keeps the thread alive while opening the handle.
     let h = match unsafe {

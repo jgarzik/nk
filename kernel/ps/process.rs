@@ -316,7 +316,7 @@ pub unsafe fn create_minimal(
     inherit: bool,
 ) -> Result<object::ObRef<Process>, NTSTATUS> {
     // SAFETY: per the contract.
-    let held = unsafe { create_minimal_unpublished(name, parent, inherit) }?;
+    let held = unsafe { create_minimal_unpublished(name, parent, inherit, None) }?;
     // SAFETY: `held` is fully initialized for minimal process use.
     unsafe { publish_cid(held.as_ptr()) };
     Ok(held)
@@ -350,6 +350,7 @@ pub unsafe fn create_minimal_unpublished(
     name: &[u8],
     parent: *mut Process,
     inherit: bool,
+    sd: Option<&[u8]>,
 ) -> Result<object::ObRef<Process>, NTSTATUS> {
     let process = object::create(&object::PROCESS_TYPE, size_of::<Process>())
         .ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
@@ -399,11 +400,6 @@ pub unsafe fn create_minimal_unpublished(
     let parent_pid = unsafe { PsGetProcessId(parent).addr() as u64 };
     let pid = new_id();
     let now = crate::ke::time::system_time();
-    // SAFETY: `process` is a newly created `PROCESS_TYPE` object; assign
-    // default SD from the creator's effective token (`ARCH-4`).
-    unsafe {
-        let _ = crate::se::assign_default_sd(process, false);
-    }
     // SAFETY: `process` is a fresh zeroed `Process` block owned exclusively
     // until returned.
     unsafe {
@@ -460,6 +456,19 @@ pub unsafe fn create_minimal_unpublished(
     // SAFETY: `process` has its initial reference; `ObRef::adopt_typed` cleans
     // it up on error via `deleted`.
     let held = unsafe { object::ObRef::<Process>::adopt_typed(proc_ptr) };
+    // Apply caller-supplied or default security descriptor BEFORE the process
+    // is ever published to `PspCidTable` or announced to drivers, failing
+    // closed on pool exhaustion so a process is never left with a null SD.
+    // SAFETY: `held` is a live unpublished `PROCESS_TYPE` object.
+    let sd_ok = unsafe {
+        match sd {
+            Some(bytes) => crate::ob::security::set(held.as_ptr().cast(), bytes),
+            None => crate::se::assign_default_sd(held.as_ptr().cast(), false),
+        }
+    };
+    if !sd_ok {
+        return Err(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
+    }
     if inherit {
         // SAFETY: both `parent` and `process` are live with valid tables.
         unsafe { crate::ob::handle::inherit_handles(parent, held.as_ptr()) }?;
