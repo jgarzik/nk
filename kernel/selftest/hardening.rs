@@ -5583,6 +5583,201 @@ nk_harden_ss_end:
                 {
                     return Err("ALPC abandoned sync request leaked DELIVERED_SENDERS record");
                 }
+                // Verify UserMode ALPC handle transfer always reports the real
+                // kernel object type even when the sender writes a forged
+                // `ALPC_HANDLE_ATTR.ObjectType`.
+                with_attached_proc(b"h-alpc12.exe", |_proc| -> Result<(), &'static str> {
+                    let ubuf = alloc_user_buf(4096)?;
+                    #[repr(C)]
+                    struct Alpc12Scratch {
+                        srv_h: nk_ntabi::ob::Handle,
+                        cli_h: nk_ntabi::ob::Handle,
+                        comm_h: nk_ntabi::ob::Handle,
+                        ev_h: nk_ntabi::ob::Handle,
+                        pattr: ALPC_PORT_ATTRIBUTES,
+                        name_us: nk_ntabi::io::UNICODE_STRING,
+                        oa: OBJECT_ATTRIBUTES,
+                        smsg: PORT_MESSAGE,
+                        rmsg: PORT_MESSAGE,
+                        rlen: usize,
+                        s_hdr: nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES,
+                        s_ha: nk_ntabi::alpc::ALPC_HANDLE_ATTR,
+                        r_hdr: nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES,
+                        r_ha: nk_ntabi::alpc::ALPC_HANDLE_ATTR,
+                        hi: nk_ntabi::alpc::ALPC_MESSAGE_HANDLE_INFO,
+                        hi_ret: u32,
+                        to: i64,
+                        name: [u16; 32],
+                    }
+                    let sc = ubuf.cast::<Alpc12Scratch>();
+                    let pname: Vec<u16> = "\\NkAlpcObjTypeTest".encode_utf16().collect();
+                    // SAFETY: `ubuf` is mapped writable user memory in the attached process.
+                    let step_res: Result<u32, &'static str> = unsafe {
+                        core::ptr::write_bytes(sc, 0, 1);
+                        core::ptr::copy_nonoverlapping(
+                            pname.as_ptr(),
+                            (&raw mut (*sc).name).cast::<u16>(),
+                            pname.len(),
+                        );
+                        (*sc).name_us = nk_ntabi::io::UNICODE_STRING {
+                            Length: (pname.len() * 2) as u16,
+                            MaximumLength: (pname.len() * 2) as u16,
+                            Buffer: (&raw mut (*sc).name).cast::<u16>(),
+                        };
+                        (*sc).oa = OBJECT_ATTRIBUTES {
+                            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                            RootDirectory: core::ptr::null_mut(),
+                            ObjectName: &raw mut (*sc).name_us,
+                            Attributes: 0x40,
+                            SecurityDescriptor: core::ptr::null_mut(),
+                            SecurityQualityOfService: core::ptr::null_mut(),
+                        };
+                        (*sc).pattr.Flags = 0x8_0000; // ALPC_PORFLG_ALLOW_DUP_OBJECT
+                        (*sc).pattr.MaxMessageLength = 256;
+                        (*sc).pattr.DupObjectTypes = u32::MAX;
+                        (*sc).to = -50_000;
+                        let mut out_res: Result<u32, &'static str> = Ok(0);
+                        as_user_mode(|| {
+                            out_res = (|| -> Result<u32, &'static str> {
+                                if crate::svc::nt::NtAlpcCreatePort(
+                                    &raw mut (*sc).srv_h,
+                                    &raw const (*sc).oa,
+                                    &raw const (*sc).pattr,
+                                ) != STATUS_SUCCESS
+                                {
+                                    return Err("ALPC handle-type test: NtAlpcCreatePort failed");
+                                }
+                                if crate::svc::nt::NtAlpcConnectPort(
+                                    &raw mut (*sc).cli_h,
+                                    &raw const (*sc).name_us,
+                                    core::ptr::null(),
+                                    &raw const (*sc).pattr,
+                                    0, // async
+                                    core::ptr::null(),
+                                    core::ptr::null_mut(),
+                                    core::ptr::null_mut(),
+                                    core::ptr::null_mut(),
+                                    core::ptr::null_mut(),
+                                    &raw const (*sc).to,
+                                ) != STATUS_SUCCESS
+                                {
+                                    return Err("ALPC handle-type test: NtAlpcConnectPort failed");
+                                }
+                                (*sc).rlen = size_of::<PORT_MESSAGE>();
+                                if crate::svc::nt::NtAlpcSendWaitReceivePort(
+                                    (*sc).srv_h,
+                                    0,
+                                    core::ptr::null_mut(),
+                                    core::ptr::null_mut(),
+                                    &raw mut (*sc).rmsg,
+                                    &raw mut (*sc).rlen,
+                                    core::ptr::null_mut(),
+                                    &raw const (*sc).to,
+                                ) != STATUS_SUCCESS
+                                {
+                                    return Err("ALPC handle-type test: recv connect req failed");
+                                }
+                                if crate::svc::nt::NtAlpcAcceptConnectPort(
+                                    &raw mut (*sc).comm_h,
+                                    (*sc).srv_h,
+                                    0,
+                                    core::ptr::null(),
+                                    &raw const (*sc).pattr,
+                                    core::ptr::null_mut(),
+                                    &raw mut (*sc).rmsg,
+                                    core::ptr::null_mut(),
+                                    1,
+                                ) != STATUS_SUCCESS
+                                {
+                                    return Err("ALPC handle-type test: AcceptConnectPort failed");
+                                }
+                                if crate::svc::nt::NtCreateEvent(
+                                    &raw mut (*sc).ev_h,
+                                    0x001F_0003,
+                                    core::ptr::null(),
+                                    0,
+                                    0,
+                                ) != STATUS_SUCCESS
+                                {
+                                    return Err("ALPC handle-type test: NtCreateEvent failed");
+                                }
+                                (*sc).smsg.TotalLength = size_of::<PORT_MESSAGE>() as u16;
+                                (*sc).s_hdr = nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES {
+                                    AllocatedAttributes:
+                                        nk_ntabi::alpc::ALPC_MESSAGE_HANDLE_ATTRIBUTE,
+                                    ValidAttributes: nk_ntabi::alpc::ALPC_MESSAGE_HANDLE_ATTRIBUTE,
+                                };
+                                (*sc).s_ha = nk_ntabi::alpc::ALPC_HANDLE_ATTR {
+                                    Flags: nk_ntabi::alpc::ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS,
+                                    _pad: 0,
+                                    Handle: (*sc).ev_h.as_raw(),
+                                    ObjectType: 0x0040, // forged Mutant code for Event
+                                    DesiredAccess: 0,
+                                };
+                                (*sc).r_hdr = nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES {
+                                    AllocatedAttributes:
+                                        nk_ntabi::alpc::ALPC_MESSAGE_HANDLE_ATTRIBUTE,
+                                    ValidAttributes: 0,
+                                };
+                                (*sc).rlen = size_of::<PORT_MESSAGE>();
+                                if crate::svc::nt::NtAlpcSendWaitReceivePort(
+                                    (*sc).cli_h,
+                                    0,
+                                    &raw mut (*sc).smsg,
+                                    &raw mut (*sc).s_hdr,
+                                    core::ptr::null_mut(),
+                                    core::ptr::null_mut(),
+                                    core::ptr::null_mut(),
+                                    core::ptr::null(),
+                                ) != STATUS_SUCCESS
+                                {
+                                    return Err("ALPC handle-type test: send failed");
+                                }
+                                if crate::svc::nt::NtAlpcSendWaitReceivePort(
+                                    (*sc).srv_h,
+                                    0,
+                                    core::ptr::null_mut(),
+                                    core::ptr::null_mut(),
+                                    &raw mut (*sc).rmsg,
+                                    &raw mut (*sc).rlen,
+                                    &raw mut (*sc).r_hdr,
+                                    &raw const (*sc).to,
+                                ) != STATUS_SUCCESS
+                                {
+                                    return Err("ALPC handle-type test: recv failed");
+                                }
+                                if crate::svc::nt::NtAlpcQueryInformationMessage(
+                                    (*sc).srv_h,
+                                    &raw mut (*sc).rmsg,
+                                    nk_ntabi::alpc::ALPC_MESSAGE_HANDLE_INFORMATION,
+                                    (&raw mut (*sc).hi).cast(),
+                                    size_of::<nk_ntabi::alpc::ALPC_MESSAGE_HANDLE_INFO>() as u32,
+                                    &raw mut (*sc).hi_ret,
+                                ) != STATUS_SUCCESS
+                                {
+                                    return Err("ALPC handle-type test: QueryInfoMessage failed");
+                                }
+                                let got = (*sc).hi.ObjectType;
+                                if (*sc).hi.Handle != 0 {
+                                    let _ = crate::ps::NtClose(nk_ntabi::ob::Handle::from_u64(
+                                        u64::from((*sc).hi.Handle),
+                                    ));
+                                }
+                                Ok(got)
+                            })();
+                            for h in [(*sc).ev_h, (*sc).cli_h, (*sc).comm_h, (*sc).srv_h] {
+                                if !h.is_null() {
+                                    let _ = crate::ps::NtClose(h);
+                                }
+                            }
+                        });
+                        out_res
+                    };
+                    if step_res? != 0x0010 {
+                        return Err("ALPC handle transfer reported sender-forged ObjectType");
+                    }
+                    Ok(())
+                })??;
             }
             Ok(())
         })??;

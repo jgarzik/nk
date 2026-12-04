@@ -121,35 +121,30 @@ pub(super) fn capture_send_attrs<'s>(
 
     let mut handle_tx = None;
     let mut extra_handles_tx = Vec::new();
-    let capture_one_handle = |raw_handle: u64,
-                              hflags: u32,
-                              req_type: u32,
-                              desired: u32|
-     -> Result<HandleTransfer, NTSTATUS> {
-        let (obj, info) = handle::reference_for(raw_handle, None, 0, rq.handle_mode())?;
-        // SAFETY: `obj` is a live referenced object.
-        let ty = unsafe { object::type_of(obj.body()) };
-        let same_access = (hflags & ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS) != 0;
-        let effective_access = if same_access || desired == 0 {
-            info.granted
-        } else {
-            let req = ty.resolve_access(desired);
-            if rq.is_user() && (req & !info.granted) != 0 {
-                return Err(STATUS_ACCESS_DENIED);
-            }
-            req & info.granted
+    let capture_one_handle =
+        |raw_handle: u64, hflags: u32, desired: u32| -> Result<HandleTransfer, NTSTATUS> {
+            let (obj, info) = handle::reference_for(raw_handle, None, 0, rq.handle_mode())?;
+            // SAFETY: `obj` is a live referenced object.
+            let ty = unsafe { object::type_of(obj.body()) };
+            let same_access = (hflags & ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS) != 0;
+            let effective_access = if same_access || desired == 0 {
+                info.granted
+            } else {
+                let req = ty.resolve_access(desired);
+                if rq.is_user() && (req & !info.granted) != 0 {
+                    return Err(STATUS_ACCESS_DENIED);
+                }
+                req & info.granted
+            };
+            // Always derive the receiver-visible `ObjectType` from the kernel
+            // object's actual type rather than trusting the sender's attribute.
+            let type_code = alpc_object_type_code(ty);
+            Ok(HandleTransfer {
+                object_body: obj.into_raw().expose_provenance(),
+                object_type: type_code,
+                granted_access: effective_access,
+            })
         };
-        let type_code = if req_type != 0 {
-            req_type
-        } else {
-            alpc_object_type_code(ty)
-        };
-        Ok(HandleTransfer {
-            object_body: obj.into_raw().expose_provenance(),
-            object_type: type_code,
-            granted_access: effective_access,
-        })
-    };
     if (valid & ALPC_MESSAGE_HANDLE_ATTRIBUTE) != 0
         && let Some(off) = alpc_attr_offset(hdr.AllocatedAttributes, ALPC_MESSAGE_HANDLE_ATTRIBUTE)
     {
@@ -173,7 +168,6 @@ pub(super) fn capture_send_attrs<'s>(
                     let ht = match capture_one_handle(
                         u64::from(entry.Handle),
                         entry.Flags | (h.Flags & !ALPC_HANDLEFLG_DUPLICATE_INDIRECT),
-                        entry.ObjectType,
                         entry.DesiredAccess,
                     ) {
                         Ok(ht) => ht,
@@ -204,7 +198,6 @@ pub(super) fn capture_send_attrs<'s>(
             handle_tx = Some(capture_one_handle(
                 h.Handle as u64,
                 h.Flags,
-                h.ObjectType,
                 h.DesiredAccess,
             )?);
         }
