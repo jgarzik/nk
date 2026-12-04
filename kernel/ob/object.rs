@@ -3126,6 +3126,43 @@ mod embedded_tests {
 
     /// A type as a driver holding its address sees it, and an object's
     /// header as Windows 10 writes it.
+    /// Temporarily register a static test `ObjectType` with `parse` as its
+    /// `ParseProcedure`, run `f`, and remove the slot so zero pool memory is
+    /// retained after the test completes.
+    pub fn with_test_parse_type<R>(
+        parse: OB_PARSE_METHOD,
+        f: impl FnOnce(&'static ObjectType) -> R,
+    ) -> R {
+        static TEST_NAME: [u16; 14] = wide(b"NkOb1ParseType");
+        static TEST_TYPE: ObjectType = ObjectType::new(0, &TEST_NAME, None);
+        let _making = MAKING.lock();
+        let slot = MADE
+            .iter()
+            .position(|p| p.load(Ordering::Acquire).is_null())
+            .expect("free driver object type slot");
+        let index = FIRST_TYPE_INDEX + (TYPES.len() + slot) as u8;
+        // SAFETY: serialized by `MAKING` during single-threaded selftest;
+        // no objects of `TEST_TYPE` exist before or after `f`.
+        unsafe {
+            let raw = TEST_TYPE.0.get();
+            (*raw).Index = index;
+            (*raw).TypeInfo.ParseProcedure = parse as *const () as *mut c_void;
+        }
+        MADE[slot].store(
+            core::ptr::from_ref(&TEST_TYPE).cast_mut(),
+            Ordering::Release,
+        );
+        drop(_making);
+        let out = f(&TEST_TYPE);
+        let _making = MAKING.lock();
+        MADE[slot].store(core::ptr::null_mut(), Ordering::Release);
+        // SAFETY: no objects of `TEST_TYPE` remain; reset `ParseProcedure`.
+        unsafe {
+            (*TEST_TYPE.0.get()).TypeInfo.ParseProcedure = core::ptr::null_mut();
+        }
+        out
+    }
+
     pub fn type_test() -> Result<(), &'static str> {
         for (variable, name, index) in [
             (&ExEventObjectType, "Event", EVENT_TYPE.index()),

@@ -26,6 +26,7 @@ pub mod object;
 pub mod security;
 
 use crate::ex::pushlock::PushLock;
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ke::KEVENT;
@@ -51,6 +52,11 @@ struct Namespace {
     root: Entry,
     /// Every other directory's object.
     directories: Vec<(DirId, Entry)>,
+    /// Body addresses whose namespace entry owns a counted reference on the
+    /// object (`insert_named_as`, `create_event_with_sd_as`, `create_link`,
+    /// `insert_link`). Entries inserted via `ob::insert` or `ob::insert_alias`
+    /// do not own a reference, so `delete_object_name_check` must not drop one.
+    name_owns_ref: BTreeSet<usize>,
 }
 
 static NAMESPACE: PushLock<Namespace> = PushLock::ranked(
@@ -59,6 +65,7 @@ static NAMESPACE: PushLock<Namespace> = PushLock::ranked(
         tree: Tree::new(),
         root: Entry(core::ptr::null_mut()),
         directories: Vec::new(),
+        name_owns_ref: BTreeSet::new(),
     },
 );
 
@@ -304,6 +311,7 @@ pub unsafe fn remove(body: *mut u8) -> bool {
         if ns.tree.remove_object(&Entry(body)) == 0 {
             return false;
         }
+        ns.name_owns_ref.remove(&body.addr());
         // SAFETY: only an object from `create_named` is given a name.
         unsafe { object::left(body) }
     };
@@ -384,6 +392,7 @@ pub fn create_link_as(
         .tree
         .insert_link(start_dir, path, OPTIONS, target, Entry(link.body()))
         .map_err(status)?;
+    ns.name_owns_ref.insert(link.body().addr());
     // SAFETY: a named object made above; the namespace holds the creation
     // reference and we take a second reference to return to the caller.
     unsafe {
@@ -506,6 +515,7 @@ pub fn insert_link(path: &[u16], target: &[u16]) -> NTSTATUS {
             .tree
             .insert_link(None, path, OPTIONS, target, Entry(link));
         if let Ok(dir) = inserted {
+            ns.name_owns_ref.insert(link.addr());
             // SAFETY: a named object made above; kernel-created symlinks
             // (`IoCreateSymbolicLink`, `\SystemRoot`, `\DosDevices`) are
             // permanent until explicitly removed or made temporary.
@@ -539,6 +549,7 @@ pub fn remove_link(path: &[u16]) -> NTSTATUS {
         }
         match ns.tree.remove(None, path, OPTIONS) {
             Ok(Removed::SymbolicLink(_, Entry(link))) => {
+                ns.name_owns_ref.remove(&link.addr());
                 // SAFETY: a link object, still held by the reference
                 // its entry had.
                 (link, unsafe { object::left(link) })
@@ -801,8 +812,9 @@ pub fn open_by_name_typed<T: object::TypedBody>(
             core::ptr::null_mut(),
         )
     }?;
-    // SAFETY: `open_by_name` verified `T::TYPE`; transfer the owned reference.
-    let typed = unsafe { ObRef::<T>::adopt_typed(obj.into_raw().cast::<T>()) };
+    let typed = obj
+        .downcast::<T>()
+        .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
     Ok((typed, granted))
 }
 
@@ -964,6 +976,13 @@ pub unsafe fn open_by_name_with_state(
         }
         // SAFETY: `ParseProcedure` returns a referenced object in `out_obj`.
         let parsed = unsafe { ObRef::adopt(out_obj.cast()) };
+        if let Some(expected) = expected_type {
+            // SAFETY: `parsed` holds a reference.
+            let parsed_ty = unsafe { object::type_of(parsed.body()) };
+            if !core::ptr::eq(parsed_ty, expected) {
+                return Err(STATUS_OBJECT_TYPE_MISMATCH);
+            }
+        }
         let eff_desired = if parsed_remaining != 0 {
             parsed_remaining
         } else if parsed_prev != 0 {
@@ -1267,6 +1286,7 @@ pub unsafe fn insert_named_as(
     };
     match ns.tree.insert_object(start, path, OPTIONS, Entry(body)) {
         Ok(dir) => {
+            ns.name_owns_ref.insert(body.addr());
             let parent = directory(&ns, dir);
             // SAFETY: per the contract; the namespace takes its own reference.
             unsafe {
@@ -1396,6 +1416,7 @@ pub fn create_event_with_sd_as(
         };
         match ns.tree.insert_object(start, path, OPTIONS, Entry(body)) {
             Ok(dir) => {
+                ns.name_owns_ref.insert(body.addr());
                 let parent = directory(&ns, dir);
                 // SAFETY: the object made above, named now: the name
                 // holds a reference to it, and it one to the directory
@@ -1485,7 +1506,7 @@ unsafe fn delete_name_check(body: *mut u8) {
 /// `body` is a named object made through the namespace (whose name
 /// holds a reference to it), and the caller holds a reference to it.
 unsafe fn delete_object_name_check(body: *mut u8) {
-    let parent = {
+    let (parent, drop_name_ref) = {
         let mut ns = NAMESPACE.lock();
         // SAFETY: per the contract.
         let keeps = unsafe {
@@ -1508,15 +1529,19 @@ unsafe fn delete_object_name_check(body: *mut u8) {
             // It has no name: never had one, or lost it already.
             return;
         }
+        let drop_name_ref = ns.name_owns_ref.remove(&body.addr());
         // SAFETY: an object that had a name was made with one.
-        unsafe { object::left(body) }
+        (unsafe { object::left(body) }, drop_name_ref)
     };
     // SAFETY: the reference the object held on the directory it was in,
-    // and the name's on the object, with the lock released; the
-    // caller's own keeps `body` meanwhile.
+    // and (when the namespace entry owned one) the name's reference on the
+    // object, released outside the lock while the caller's reference keeps
+    // `body` alive.
     unsafe {
         object::dereference(parent);
-        object::dereference(body);
+        if drop_name_ref {
+            object::dereference(body);
+        }
     }
 }
 
@@ -2267,6 +2292,105 @@ mod embedded_tests {
         verdict?;
         if (count(), pool::usage().blocks) != before {
             return Err("a named or an unnamed object was not freed whole");
+        }
+
+        // OB-5 regression test: `make_temporary` on an object named via
+        // `ob::insert` (where the namespace does NOT own a reference) must not
+        // drop the caller's own reference.
+        {
+            const TEMP_AT: &str = "\\KernelObjects\\NkInsertTemp";
+            let obj = named_event(TEMP_AT)?;
+            // SAFETY: `obj` is a freshly created named event; take an extra
+            // guard reference so an erroneous deref cannot UAF during testing.
+            unsafe { object::reference(obj) };
+            // SAFETY: `obj` was created with leaf name `NkInsertTemp` and is held live.
+            let insert_st = unsafe { insert(&wide(TEMP_AT), obj) };
+            if insert_st != STATUS_SUCCESS {
+                // SAFETY: release both references on setup failure.
+                unsafe {
+                    object::dereference(obj);
+                    object::dereference(obj);
+                }
+                return Err("ob-5 setup: insert failed");
+            }
+            // SAFETY: `obj` is live with 2 caller references (0 namespace refs).
+            let before_refs =
+                unsafe { object::pointer_count(obj).load(core::sync::atomic::Ordering::Acquire) };
+            // SAFETY: `obj` is live.
+            unsafe { make_temporary(obj) };
+            // SAFETY: `obj` is still live because of the guard reference.
+            let after_refs =
+                unsafe { object::pointer_count(obj).load(core::sync::atomic::Ordering::Acquire) };
+            // SAFETY: clean up any remaining namespace entry and both caller refs.
+            unsafe {
+                remove(obj);
+                object::dereference(obj);
+                object::dereference(obj);
+            }
+            if after_refs != before_refs {
+                return Err("make_temporary dropped a caller reference on an ob::insert object");
+            }
+        }
+
+        // OB-1 regression test: `open_by_name_typed::<T>` must reject a
+        // ParseProcedure that ignores `ObjectType` and returns a different type.
+        {
+            /// Test `ParseProcedure` that ignores `ObjectType` and returns an Event.
+            ///
+            /// # Safety
+            /// `out_object` is writable per the NT `ParseProcedure` ABI.
+            unsafe extern "C" fn mismatch_parse(
+                _parse_obj: *mut core::ffi::c_void,
+                _object_type: *mut core::ffi::c_void,
+                _access_state: *mut core::ffi::c_void,
+                _access_mode: i8,
+                _attrs: u32,
+                _complete_name: *mut UNICODE_STRING,
+                _remaining_name: *mut UNICODE_STRING,
+                _context: *mut core::ffi::c_void,
+                _qos: *mut core::ffi::c_void,
+                out_object: *mut *mut core::ffi::c_void,
+            ) -> NTSTATUS {
+                let Some(ev) = object::create(&object::EVENT_TYPE, size_of::<KEVENT>()) else {
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                };
+                // SAFETY: `out_object` is writable per ParseProcedure ABI.
+                unsafe { out_object.write(ev.cast()) };
+                STATUS_SUCCESS
+            }
+
+            object::with_test_parse_type(mismatch_parse, |custom_ty| {
+                const PARSE_AT: &str = "\\KernelObjects\\NkOb1Parser";
+                let Some(host) = object::create_named(custom_ty, 8, leaf(&wide(PARSE_AT))) else {
+                    return Err("ob-1 setup: create_named failed");
+                };
+                // SAFETY: `host` is a freshly created named object.
+                let ins_st = unsafe { insert(&wide(PARSE_AT), host) };
+                if ins_st != STATUS_SUCCESS {
+                    // SAFETY: releasing creation reference on failure.
+                    unsafe { object::dereference(host) };
+                    return Err("ob-1 setup: insert failed");
+                }
+                let open_res = open_by_name_typed::<object::DirectoryBody>(
+                    core::ptr::null_mut(),
+                    &wide("\\KernelObjects\\NkOb1Parser\\child"),
+                    0,
+                    0,
+                    nk_ntabi::io::KERNEL_MODE,
+                );
+                // SAFETY: clean up namespace entry and creation reference.
+                unsafe {
+                    remove(host);
+                    object::dereference(host);
+                }
+                match open_res {
+                    Err(STATUS_OBJECT_TYPE_MISMATCH) => Ok(()),
+                    Ok(_) => Err("open_by_name_typed accepted mismatched type from ParseProcedure"),
+                    Err(_) => {
+                        Err("open_by_name_typed returned unexpected status on parse mismatch")
+                    }
+                }
+            })?;
         }
         Ok(())
     }
