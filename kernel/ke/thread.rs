@@ -173,6 +173,10 @@ pub struct Thread {
     hide_from_debugger: AtomicBool,
     /// Set once `publish_cid` has inserted this thread into `PspCidTable`.
     cid_published: AtomicBool,
+    /// Owning `ex::tp::WorkerFactory` reference (raw `ObRef::into_typed_raw`)
+    /// when this thread was spawned by a worker factory, or sentinel `1` once
+    /// `ps::user::notify_thread_exit` has run.
+    worker_factory: AtomicPtr<core::ffi::c_void>,
     /// Start lifecycle state for unstarted threads (`0` = unstarted, `1` = started,
     /// `2` = discarded) so `begin` and `discard` are mutually exclusive (`PS-1`).
     start_claimed: AtomicU8,
@@ -185,6 +189,14 @@ pub struct Thread {
 // at 16-byte alignment with `ETHREAD` bytes at offset 0.
 unsafe impl ob::object::TypedBody for Thread {
     const TYPE: &'static ob::object::ObjectType = &ob::object::THREAD_TYPE;
+}
+
+impl Thread {
+    /// Atomic `WorkerFactory` back-reference slot cleared on user thread exit.
+    #[inline]
+    pub fn worker_factory(&self) -> &AtomicPtr<core::ffi::c_void> {
+        &self.worker_factory
+    }
 }
 
 /// Stack-allocated node linking an in-flight Win32k shadow syscall's pinned

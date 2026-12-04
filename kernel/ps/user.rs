@@ -1203,7 +1203,10 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
         return;
     }
     // SAFETY: `me` is the exiting running thread.
-    unsafe { super::win32::on_thread_exit(me) };
+    unsafe {
+        crate::ex::tp::on_thread_exit(me);
+        super::win32::on_thread_exit(me);
+    }
     crate::alpc::notify_thread_terminated(me.addr());
     super::notify::dispatch_thread(pid, tid, false);
     // SAFETY: `proc_ptr` is kept alive by `me`'s process reference.

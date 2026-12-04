@@ -5824,6 +5824,183 @@ nk_harden_ss_end:
             }
             Ok(())
         })??;
+
+        // 6. WorkerFactory state-machine invariants:
+        //    (a) `STATUS_TIMEOUT` from `NtWaitForWorkViaWorkerFactory` must NOT
+        //        decrement `total_worker_count` or allow spawning past `max_threads`;
+        //    (b) terminating a worker before `NtWorkerFactoryWorkerReady` must
+        //        clean up membership so subsequent work spawns a replacement.
+        with_attached_proc(b"h-wfac.exe", |proc| -> Result<(), &'static str> {
+            let mut stub_base: *mut c_void = core::ptr::null_mut();
+            let mut stub_sz: usize = mm::PAGE_SIZE;
+            // SAFETY: attached to our fresh minimal test process; all pointers
+            // are kernel-stack locals and `proc` is kept alive by `with_attached_proc`.
+            let err: Result<(), &'static str> = unsafe {
+                let st_va = zw::ZwAllocateVirtualMemory(
+                    nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                    &raw mut stub_base,
+                    0,
+                    &raw mut stub_sz,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_EXECUTE_READWRITE,
+                );
+                if st_va != STATUS_SUCCESS {
+                    return Err("ZwAllocateVirtualMemory for WorkerFactory spin stub failed");
+                }
+                #[cfg(target_arch = "x86_64")]
+                let spin_code: [u8; 2] = [0xEB, 0xFE]; // jmp $
+                #[cfg(target_arch = "aarch64")]
+                let spin_code: [u8; 4] = [0x00, 0x00, 0x00, 0x14]; // b .
+                core::ptr::copy_nonoverlapping(
+                    spin_code.as_ptr(),
+                    stub_base.cast::<u8>(),
+                    spin_code.len(),
+                );
+                let mut ustate = crate::testhooks::minimal_user_process_state();
+                ustate.sysdll.ldr_initialize_thunk = stub_base.addr() as u64;
+                ustate.sysdll.rtl_user_thread_start = stub_base.addr() as u64;
+                // Keep a synthetic active-thread count so terminating the lone
+                // worker thread in subtest (b) does not auto-terminate `proc`.
+                ustate
+                    .active_threads
+                    .store(1, core::sync::atomic::Ordering::Release);
+                process::set_user_state(proc, ustate);
+
+                let mut iocp_h = nk_ntabi::ob::Handle::NULL;
+                let st_ic =
+                    zw::ZwCreateIoCompletion(&raw mut iocp_h, 0x001F_0003, core::ptr::null(), 1);
+                let mut wf_h = nk_ntabi::ob::Handle::NULL;
+                let st_wf = if st_ic == STATUS_SUCCESS {
+                    zw::ZwCreateWorkerFactory(
+                        &raw mut wf_h,
+                        0x001F_003F,
+                        core::ptr::null(),
+                        iocp_h,
+                        nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                        stub_base,
+                        core::ptr::null_mut(),
+                        1, // max_thread_count = 1
+                        0,
+                        0,
+                    )
+                } else {
+                    st_ic
+                };
+
+                let res = (|| -> Result<(), &'static str> {
+                    if st_ic != STATUS_SUCCESS || st_wf != STATUS_SUCCESS {
+                        return Err("ZwCreateIoCompletion/ZwCreateWorkerFactory failed");
+                    }
+                    // Short 1 ms idle timeout so timeout tests complete quickly.
+                    let short_to: i64 = -10_000;
+                    let st_to = zw::ZwSetInformationWorkerFactory(
+                        wf_h,
+                        0, // WF_TIMEOUT
+                        (&raw const short_to).cast(),
+                        8,
+                    );
+                    if st_to != STATUS_SUCCESS {
+                        return Err("ZwSetInformationWorkerFactory(timeout) failed");
+                    }
+                    let query_total = |h: nk_ntabi::ob::Handle| -> Result<u32, &'static str> {
+                        let mut buf = [0u8; 120];
+                        let mut rlen = 0u32;
+                        let st = zw::ZwQueryInformationWorkerFactory(
+                            h,
+                            7, // WorkerFactoryBasicInformation
+                            buf.as_mut_ptr(),
+                            buf.len() as u32,
+                            &raw mut rlen,
+                        );
+                        if st != STATUS_SUCCESS {
+                            return Err("ZwQueryInformationWorkerFactory failed");
+                        }
+                        // `total_worker_count` is at byte offset 52 of
+                        // `WORKER_FACTORY_BASIC_INFORMATION`.
+                        Ok(u32::from_le_bytes([buf[52], buf[53], buf[54], buf[55]]))
+                    };
+
+                    // Subtest (a): spawn 1 worker (cap = 1), consume the release
+                    // token, then let `NtWaitForWorkViaWorkerFactory` time out.
+                    // `total_worker_count` must remain 1 (never decremented by timeout).
+                    if zw::ZwReleaseWorkerFactoryWorker(wf_h) != STATUS_SUCCESS {
+                        return Err("ZwReleaseWorkerFactoryWorker failed");
+                    }
+                    if query_total(wf_h)? != 1 {
+                        return Err("WorkerFactory did not spawn initial worker");
+                    }
+                    let mut pkt = [crate::io::completion::FileIoCompletionInformation::ZERO; 1];
+                    let mut ret_cnt = 0u32;
+                    let st_w1 = zw::ZwWaitForWorkViaWorkerFactory(
+                        wf_h,
+                        pkt.as_mut_ptr(),
+                        1,
+                        &raw mut ret_cnt,
+                        core::ptr::null(),
+                    );
+                    if st_w1 != STATUS_SUCCESS {
+                        return Err("ZwWaitForWorkViaWorkerFactory did not consume release");
+                    }
+                    let st_w2 = zw::ZwWaitForWorkViaWorkerFactory(
+                        wf_h,
+                        pkt.as_mut_ptr(),
+                        1,
+                        &raw mut ret_cnt,
+                        core::ptr::null(),
+                    );
+                    if st_w2 != STATUS_TIMEOUT {
+                        return Err("ZwWaitForWorkViaWorkerFactory did not time out on idle");
+                    }
+                    if query_total(wf_h)? != 1 {
+                        return Err(
+                            "WorkerFactory timeout decremented total_worker_count while worker lived",
+                        );
+                    }
+
+                    // Subtest (b): kill the spawned worker before it ever calls
+                    // `NtWorkerFactoryWorkerReady`. Membership cleanup on thread
+                    // exit must drop `total_worker_count` to 0 and clear the
+                    // starting state so posting an IOCP packet spawns a replacement.
+                    if !crate::ps::user::terminate_other_threads(proc, 0) {
+                        return Err("terminate_other_threads did not reap initial worker");
+                    }
+                    if query_total(wf_h)? != 0 {
+                        return Err("WorkerFactory leaked worker count after thread exit");
+                    }
+                    let st_post = zw::ZwSetIoCompletion(
+                        iocp_h,
+                        core::ptr::without_provenance_mut(0x1234),
+                        core::ptr::null_mut(),
+                        STATUS_SUCCESS,
+                        0,
+                    );
+                    if st_post != STATUS_SUCCESS {
+                        return Err("ZwSetIoCompletion failed");
+                    }
+                    if query_total(wf_h)? != 1 {
+                        return Err(
+                            "WorkerFactory stuck in starting state after worker died before ready",
+                        );
+                    }
+                    Ok(())
+                })();
+
+                let _ = zw::ZwShutdownWorkerFactory(wf_h, core::ptr::null_mut());
+                let _ = crate::ps::user::terminate_other_threads(proc, 0);
+                if let Some(s) = process::user_state(proc) {
+                    s.active_threads
+                        .store(0, core::sync::atomic::Ordering::Release);
+                }
+                if !wf_h.is_null() {
+                    let _ = zw::ZwClose(wf_h);
+                }
+                if !iocp_h.is_null() {
+                    let _ = zw::ZwClose(iocp_h);
+                }
+                res
+            };
+            err
+        })??;
         Ok(())
     }
 }
