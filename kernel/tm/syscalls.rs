@@ -64,7 +64,7 @@ fn finish_ktm_create<T: object::TypedBody>(
     desired_access: u32,
     oa: Option<&CapturedObjectAttributes>,
     out_handle: UserOut<'_, Handle>,
-    publish: impl FnOnce(&object::ObRef<T>),
+    publish: impl FnOnce(&object::ObRef<T>) -> Result<(), NTSTATUS>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let oa_attrs = oa.map_or(0, |a| a.attributes());
     if let Some(sd_bytes) =
@@ -74,7 +74,7 @@ fn finish_ktm_create<T: object::TypedBody>(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     // Publish into `TM_REGISTRY` only AFTER `ob::security::set_typed` succeeds (`TM-3`).
-    publish(&ob);
+    publish(&ob)?;
     let h = open_ktm_handle(rq, &ob, desired_access, oa_attrs)?;
     drop(ob);
     if let Err(st) = out_handle.write(h) {

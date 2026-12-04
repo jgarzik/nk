@@ -4741,6 +4741,102 @@ nk_harden_ss_end:
                     } else {
                         s_dir
                     };
+                    // Verify duplicate KTM RM and TX GUIDs are rejected with
+                    // `STATUS_OBJECT_NAME_COLLISION` rather than overwriting registry entries.
+                    let mut vtm_h = nk_ntabi::ob::Handle::NULL;
+                    let mut rm1_h = nk_ntabi::ob::Handle::NULL;
+                    let mut rm2_h = nk_ntabi::ob::Handle::NULL;
+                    let mut tx1_h = nk_ntabi::ob::Handle::NULL;
+                    let mut tx2_h = nk_ntabi::ob::Handle::NULL;
+                    let dup_rm_guid = nk_ntabi::etw::GUID {
+                        Data1: 0x1122_3344,
+                        Data2: 0x5566,
+                        Data3: 0x7788,
+                        Data4: [1, 2, 3, 4, 5, 6, 7, 8],
+                    };
+                    let dup_tx_guid = nk_ntabi::etw::GUID {
+                        Data1: 0x8877_6655,
+                        Data2: 0x4433,
+                        Data3: 0x2211,
+                        Data4: [8, 7, 6, 5, 4, 3, 2, 1],
+                    };
+                    let mut st_rm_dup = STATUS_SUCCESS;
+                    let mut st_tx_dup = STATUS_SUCCESS;
+                    if crate::svc::zw::ZwCreateTransactionManager(
+                        &raw mut vtm_h,
+                        0x001F_003F,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        1, // TRANSACTION_MANAGER_VOLATILE
+                        0,
+                    ) == STATUS_SUCCESS
+                        && crate::svc::zw::ZwRecoverTransactionManager(vtm_h) == STATUS_SUCCESS
+                    {
+                        if crate::svc::zw::ZwCreateResourceManager(
+                            &raw mut rm1_h,
+                            0x001F_003F,
+                            vtm_h,
+                            &raw const dup_rm_guid,
+                            core::ptr::null(),
+                            1,
+                            core::ptr::null(),
+                        ) == STATUS_SUCCESS
+                        {
+                            st_rm_dup = crate::svc::zw::ZwCreateResourceManager(
+                                &raw mut rm2_h,
+                                0x001F_003F,
+                                vtm_h,
+                                &raw const dup_rm_guid,
+                                core::ptr::null(),
+                                1,
+                                core::ptr::null(),
+                            );
+                        }
+                        if crate::svc::zw::ZwCreateTransaction(
+                            &raw mut tx1_h,
+                            0x001F_003F,
+                            core::ptr::null(),
+                            &raw const dup_tx_guid,
+                            vtm_h,
+                            0,
+                            0,
+                            0,
+                            core::ptr::null(),
+                            core::ptr::null(),
+                        ) == STATUS_SUCCESS
+                        {
+                            st_tx_dup = crate::svc::zw::ZwCreateTransaction(
+                                &raw mut tx2_h,
+                                0x001F_003F,
+                                core::ptr::null(),
+                                &raw const dup_tx_guid,
+                                vtm_h,
+                                0,
+                                0,
+                                0,
+                                core::ptr::null(),
+                                core::ptr::null(),
+                            );
+                        }
+                    }
+                    for h in [tx2_h, tx1_h, rm2_h, rm1_h, vtm_h] {
+                        if !h.is_null() {
+                            let _ = crate::svc::zw::ZwClose(h);
+                        }
+                    }
+                    if st_rm_dup != STATUS_OBJECT_NAME_COLLISION
+                        || st_tx_dup != STATUS_OBJECT_NAME_COLLISION
+                    {
+                        if !link_h.is_null() {
+                            let _ = crate::ps::NtClose(link_h);
+                        }
+                        if !dir_h.is_null() {
+                            let _ = crate::ps::NtClose(dir_h);
+                        }
+                        return Err(
+                            "KTM registry allowed duplicate RM/TX GUID instead of STATUS_OBJECT_NAME_COLLISION",
+                        );
+                    }
                     crate::se::impersonate::set(
                         cur_thr,
                         Some(crate::se::impersonate::Impersonation {

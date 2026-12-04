@@ -446,25 +446,40 @@ pub(super) fn create_enlistment_handle(
     )
 }
 
-pub(super) fn register_tm(tm: &object::ObRef<TransactionManager>) {
-    TM_REGISTRY
-        .lock()
-        .tms
-        .insert(guid_key(&tm.guid), tm.as_ptr().addr());
+pub(super) fn register_tm(tm: &object::ObRef<TransactionManager>) -> Result<(), NTSTATUS> {
+    use alloc::collections::btree_map::Entry;
+    let mut reg = TM_REGISTRY.lock();
+    match reg.tms.entry(guid_key(&tm.guid)) {
+        Entry::Vacant(v) => {
+            v.insert(tm.as_ptr().addr());
+            Ok(())
+        }
+        Entry::Occupied(_) => Err(STATUS_OBJECT_NAME_COLLISION),
+    }
 }
 
-pub(super) fn register_rm(rm: &object::ObRef<ResourceManager>) {
-    TM_REGISTRY
-        .lock()
-        .rms
-        .insert(guid_key(&rm.guid), rm.as_ptr().addr());
+pub(super) fn register_rm(rm: &object::ObRef<ResourceManager>) -> Result<(), NTSTATUS> {
+    use alloc::collections::btree_map::Entry;
+    let mut reg = TM_REGISTRY.lock();
+    match reg.rms.entry(guid_key(&rm.guid)) {
+        Entry::Vacant(v) => {
+            v.insert(rm.as_ptr().addr());
+            Ok(())
+        }
+        Entry::Occupied(_) => Err(STATUS_OBJECT_NAME_COLLISION),
+    }
 }
 
-pub(super) fn register_tx(tx: &object::ObRef<Transaction>) {
-    TM_REGISTRY
-        .lock()
-        .txs
-        .insert(guid_key(&tx.guid), tx.as_ptr().addr());
+pub(super) fn register_tx(tx: &object::ObRef<Transaction>) -> Result<(), NTSTATUS> {
+    use alloc::collections::btree_map::Entry;
+    let mut reg = TM_REGISTRY.lock();
+    match reg.txs.entry(guid_key(&tx.guid)) {
+        Entry::Vacant(v) => {
+            v.insert(tx.as_ptr().addr());
+            Ok(())
+        }
+        Entry::Occupied(_) => Err(STATUS_OBJECT_NAME_COLLISION),
+    }
 }
 
 pub(super) fn find_tm_by_guid(guid: &GUID) -> Option<object::ObRef<TransactionManager>> {
@@ -1896,23 +1911,36 @@ fn create_enlistment_inner(
         }
         return Err(tx_err_status(e));
     }
-    TM_REGISTRY.lock().ens.insert(guid_key(&guid), body.addr());
-    let kernel_handle = handle::is_kernel_handle_open(access_mode, attrs);
-    let h_attrs = nk_ob::handles::Attributes {
-        inherit: (attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
-        protect_from_close: false,
-    };
-    let access = object::EN_TYPE.resolve_access(desired_access);
-    match handle::open_typed(&en_ref, access, h_attrs, kernel_handle) {
+    let open_res = (|| -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+        use alloc::collections::btree_map::Entry;
+        {
+            let mut reg = TM_REGISTRY.lock();
+            match reg.ens.entry(guid_key(&guid)) {
+                Entry::Vacant(v) => {
+                    v.insert(body.addr());
+                }
+                Entry::Occupied(_) => return Err(STATUS_OBJECT_NAME_COLLISION),
+            }
+        }
+        let kernel_handle = handle::is_kernel_handle_open(access_mode, attrs);
+        let h_attrs = nk_ob::handles::Attributes {
+            inherit: (attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
+            protect_from_close: false,
+        };
+        let access = object::EN_TYPE.resolve_access(desired_access);
+        handle::open_typed(&en_ref, access, h_attrs, kernel_handle)
+            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)
+    })();
+    match open_res {
         Ok(h) => {
             drop(en_ref);
             Ok(h)
         }
-        Err(_) => {
+        Err(st) => {
             // SAFETY: `en` is live while `en_ref` is held.
             let _ = unsafe { forget_enlistment(en) };
             drop(en_ref);
-            Err(STATUS_INSUFFICIENT_RESOURCES)
+            Err(st)
         }
     }
 }
@@ -2197,12 +2225,26 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
             recovered_vclock: entry.virtual_clock,
             recovery_info: SpinLock::new(Rank::TmEnlistment, entry.recovery_info.clone()),
         })?;
+        let body_addr = en_ref.as_ptr().addr();
+        {
+            use alloc::collections::btree_map::Entry;
+            let mut reg = TM_REGISTRY.lock();
+            match reg.ens.entry(entry.en_guid) {
+                Entry::Vacant(v) => {
+                    v.insert(body_addr);
+                }
+                Entry::Occupied(_) => {
+                    drop(reg);
+                    drop(en_ref);
+                    return None;
+                }
+            }
+        }
         let en = en_ref.into_typed_raw();
         let body = en.cast::<u8>();
         // SAFETY: `body` is a live `EN_TYPE` object owned by `rm.recovery_enlistments`.
         unsafe {
             let _ = crate::se::assign_default_sd(body, false);
-            TM_REGISTRY.lock().ens.insert(entry.en_guid, body.addr());
             (*rm).state.lock().recovery_enlistments.push(body.addr());
         }
         Some(en)
