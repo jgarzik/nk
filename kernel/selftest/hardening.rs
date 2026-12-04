@@ -5351,8 +5351,28 @@ nk_harden_ss_end:
                         ContextTrackingMode: 0,
                         EffectiveOnly: 0,
                     };
+                    let anon_tok = crate::se::token::create(nk_se::token::Token::anonymous())
+                        .ok_or("failed to create anonymous token for ALPC spoof test")?;
+                    let spoof_name: Vec<u16> = "\\NkAlpcImpSpoofTest".encode_utf16().collect();
+                    let spoof_us = nk_ntabi::io::UNICODE_STRING {
+                        Length: (spoof_name.len() * 2) as u16,
+                        MaximumLength: (spoof_name.len() * 2) as u16,
+                        Buffer: spoof_name.as_ptr().cast_mut(),
+                    };
+                    let mut spoof_oa = OBJECT_ATTRIBUTES {
+                        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                        RootDirectory: core::ptr::null_mut(),
+                        ObjectName: (&raw const spoof_us).cast_mut(),
+                        Attributes: 0x40,
+                        SecurityDescriptor: core::ptr::null_mut(),
+                        SecurityQualityOfService: core::ptr::null_mut(),
+                    };
+                    let mut spoof_srv = nk_ntabi::ob::Handle::NULL;
+                    let mut spoof_cli1 = nk_ntabi::ob::Handle::NULL;
+                    let mut spoof_cli2 = nk_ntabi::ob::Handle::NULL;
+                    let cur_thr = crate::ke::thread::current();
                     // SAFETY: local kernel buffers for connect calls with mismatched server SID.
-                    let (st_bad_alpc, st_bad_ex, st_bad_lpc) = unsafe {
+                    let (st_bad_alpc, st_bad_ex, st_bad_lpc, st_spoof_sid, st_spoof_sd) = unsafe {
                         let s1 = crate::svc::nt::NtAlpcConnectPort(
                             &raw mut dummy_h,
                             &raw const name_us,
@@ -5390,16 +5410,56 @@ nk_harden_ss_end:
                             core::ptr::null_mut(),
                             core::ptr::null_mut(),
                         );
-                        (s1, s2, s3)
+                        // Creating a port while impersonating at `SecurityIdentification`
+                        // must NOT adopt the impersonation token as the server port's
+                        // identity for `RequiredServerSid` or `ServerSecurityRequirements`.
+                        let _ = crate::se::impersonate::PsImpersonateClient(
+                            cur_thr,
+                            anon_tok.as_ptr(),
+                            0,
+                            0,
+                            1, // SecurityIdentification
+                        );
+                        let _ = crate::svc::nt::NtAlpcCreatePort(
+                            &raw mut spoof_srv,
+                            &raw const spoof_oa,
+                            &raw const pattr,
+                        );
+                        crate::se::impersonate::PsRevertToSelf();
+                        let s4 = crate::svc::nt::NtAlpcConnectPort(
+                            &raw mut spoof_cli1,
+                            &raw const spoof_us,
+                            core::ptr::null(),
+                            &raw const pattr,
+                            0,
+                            bad_sid.as_ptr().cast(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null(),
+                        );
+                        let s5 = crate::svc::nt::NtAlpcConnectPortEx(
+                            &raw mut spoof_cli2,
+                            &raw mut spoof_oa,
+                            core::ptr::null(),
+                            &raw const pattr,
+                            0,
+                            bad_sd.as_ptr().cast(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null(),
+                        );
+                        (s1, s2, s3, s4, s5)
                     };
-                    if !dummy_h.is_null() {
-                        let _ = crate::ps::NtClose(dummy_h);
-                    }
-                    if !dummy_h2.is_null() {
-                        let _ = crate::ps::NtClose(dummy_h2);
-                    }
-                    if !dummy_h3.is_null() {
-                        let _ = crate::ps::NtClose(dummy_h3);
+                    for h in [
+                        dummy_h, dummy_h2, dummy_h3, spoof_cli1, spoof_cli2, spoof_srv,
+                    ] {
+                        if !h.is_null() {
+                            let _ = crate::ps::NtClose(h);
+                        }
                     }
                     if st_bad_alpc != nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
                         || st_bad_ex != nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
@@ -5408,6 +5468,14 @@ nk_harden_ss_end:
                         let _ = crate::ps::NtClose(srv_port);
                         return Err(
                             "ALPC/LPC connect ignored mismatched RequiredServerSid/ServerSecurityRequirements",
+                        );
+                    }
+                    if st_spoof_sid != nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
+                        || st_spoof_sd != nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
+                    {
+                        let _ = crate::ps::NtClose(srv_port);
+                        return Err(
+                            "ALPC server port adopted SecurityIdentification impersonation token as server identity",
                         );
                     }
                 }

@@ -897,9 +897,10 @@ pub(super) fn alloc_port_object(
 ) -> Result<ObRef<AlpcPort>, NTSTATUS> {
     let pid = ps::process::PsGetCurrentProcessId() as usize;
     let mut owner_sid = [0u8; nk_se::SID_MAX_SIZE];
-    let creator_token = crate::ke::thread::CurrentThread::get()
-        .and_then(|t| t.effective_token())
-        .map(|(tok, _)| tok);
+    // Use the server process's primary token rather than any thread
+    // impersonation token so an unprivileged server impersonating a client at
+    // `SecurityIdentification` / `SecurityAnonymous` cannot spoof its identity.
+    let creator_token = ps::process::CurrentProcess::get().and_then(|p| p.primary_token());
     let sid_src = creator_token
         .as_ref()
         .map(|tok| tok.token().user.sid.clone())
