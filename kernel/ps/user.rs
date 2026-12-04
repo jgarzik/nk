@@ -40,7 +40,20 @@ const THREAD_GATE_TERMINATED: u32 = 1 << 31;
 
 /// RAII guard decrementing [`UserProcessState::thread_gate`]'s in-flight
 /// `create_thread` counter on drop.
+#[must_use]
 struct ThreadCreateGate<'a>(&'a AtomicU32);
+
+impl<'a> ThreadCreateGate<'a> {
+    /// Enter the thread-creation gate unless termination has already closed it.
+    fn enter(gate: &'a AtomicU32) -> Option<Self> {
+        gate.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            ((v & THREAD_GATE_TERMINATED) == 0 && (v & !THREAD_GATE_TERMINATED) < u32::MAX / 2)
+                .then_some(v + 1)
+        })
+        .ok()
+        .map(|_| Self(gate))
+    }
+}
 
 impl Drop for ThreadCreateGate<'_> {
     fn drop(&mut self) {
@@ -715,18 +728,11 @@ pub unsafe fn create_thread(
 ) -> Result<ObRef<thread::Thread>, NTSTATUS> {
     // SAFETY: per the contract.
     let state = unsafe { super::process::user_state(process) }.ok_or(STATUS_INVALID_PARAMETER)?;
-    if state
-        .thread_gate
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-            ((v & THREAD_GATE_TERMINATED) == 0 && (v & !THREAD_GATE_TERMINATED) < u32::MAX / 2)
-                .then_some(v + 1)
-        })
-        .is_err()
-        || state.terminated.load(Ordering::Acquire)
-    {
+    let _create_gate =
+        ThreadCreateGate::enter(&state.thread_gate).ok_or(STATUS_PROCESS_IS_TERMINATING)?;
+    if state.terminated.load(Ordering::Acquire) {
         return Err(STATUS_PROCESS_IS_TERMINATING);
     }
-    let _create_gate = ThreadCreateGate(&state.thread_gate);
     let sysdll = state.sysdll;
     let peb_va = state.peb_va;
     const MAX_STACK_RESERVE: u64 = 1024 * 1024 * 1024; // 1 GiB

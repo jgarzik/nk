@@ -5276,6 +5276,31 @@ nk_harden_ss_end:
             }
             Ok(())
         })??;
+
+        // 4. Process thread-creation gate must not leak its in-flight counter
+        //    when `create_thread` observes `terminated == true` after entering
+        //    the gate.
+        with_attached_proc(b"h-tgate.exe", |proc| -> Result<(), &'static str> {
+            // SAFETY: `proc` is our freshly created minimal process with no user state yet.
+            let leaked = unsafe {
+                process::set_user_state(proc, crate::testhooks::minimal_user_process_state());
+                let state = process::user_state(proc).ok_or("minimal user state missing")?;
+                state
+                    .terminated
+                    .store(true, core::sync::atomic::Ordering::Release);
+                let res = crate::ps::user::create_thread(proc, 0, 0, 0, 0, false, true);
+                if res.err() != Some(nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING) {
+                    return Err("create_thread did not return STATUS_PROCESS_IS_TERMINATING");
+                }
+                state
+                    .thread_gate
+                    .load(core::sync::atomic::Ordering::Acquire)
+            };
+            if leaked != 0 {
+                return Err("create_thread leaked thread_gate count on terminated race");
+            }
+            Ok(())
+        })??;
         Ok(())
     }
 }
