@@ -443,6 +443,7 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, params: &[u64]) {
         ExceptionRecord: core::ptr::null_mut(),
         ExceptionAddress: core::ptr::with_exposed_provenance_mut(frame.elr as usize),
         NumberParameters: params.len().min(15) as u32,
+        __unusedAlignment: 0,
         ExceptionInformation: [0; 15],
     };
     for (slot, &val) in exc.ExceptionInformation.iter_mut().zip(params) {

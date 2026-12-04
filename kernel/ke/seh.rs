@@ -739,6 +739,7 @@ fn new_record(code: u32, flags: u32, address: u64, parameters: &[u64]) -> EXCEPT
         ExceptionRecord: core::ptr::null_mut(),
         ExceptionAddress: address as *mut c_void,
         NumberParameters: parameters.len() as u32,
+        __unusedAlignment: 0,
         ExceptionInformation: information,
     }
 }
@@ -918,12 +919,12 @@ unsafe fn unhandled(
          exception flags {:#x}; {} parameters: {:#x} {:#x}\n\
          pid={pid} sid={sid} pc={pc:#018x} in {} sp={sp:#018x}\n\
          {regs}",
-        ldr::locate_fatal(address),
+        ldr::FatalLocation(address),
         record.ExceptionFlags,
         record.NumberParameters,
         record.ExceptionInformation[0],
         record.ExceptionInformation[1],
-        ldr::locate_fatal(pc),
+        ldr::FatalLocation(pc),
     ))
 }
 

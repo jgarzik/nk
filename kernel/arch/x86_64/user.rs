@@ -1384,6 +1384,7 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
         ExceptionRecord: core::ptr::null_mut(),
         ExceptionAddress: core::ptr::with_exposed_provenance_mut(frame.rip as usize),
         NumberParameters: parameters.len().min(15) as u32,
+        __unusedAlignment: 0,
         ExceptionInformation: [0; 15],
     };
     for (dst, &src) in exc.ExceptionInformation.iter_mut().zip(parameters.iter()) {
@@ -1402,11 +1403,11 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
         let cur_proc = crate::ps::process::IoGetCurrentProcess();
         // SAFETY: `cur_proc` is the live current `EPROCESS`.
         if let Some(space) = unsafe { crate::ps::process::address_space(cur_proc) } {
-            let found = {
-                let inner = space.read();
-                inner.vads.find_containing(frame.rip).copied()
-            };
-            if let Some(vad) = found {
+            // Keep the address-space read lock held across `mapped_filename`
+            // so a concurrent `NtUnmapViewOfSection` cannot drop the VAD's
+            // section reference while we inspect it.
+            let inner = space.read();
+            if let Some(&vad) = inner.vads.find_containing(frame.rip) {
                 mod_off = frame.rip.saturating_sub(vad.start);
                 if let Some(wname) = crate::mm::view::mapped_filename(vad) {
                     let start = wname
