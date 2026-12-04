@@ -921,26 +921,37 @@ pub extern "C" fn NtIsProcessInJob(
             unsafe { ObRef::new_typed(cur) }
         } else {
             match handle::reference_typed::<super::process::Process>(process_handle, 0, hmode) {
-                Ok((r, _)) => r,
+                Ok((r, info)) => {
+                    if capture::is_user(mode)
+                        && (info.granted
+                            & (nk_ntabi::user::PROCESS_QUERY_INFORMATION
+                                | nk_ntabi::user::PROCESS_QUERY_LIMITED_INFORMATION))
+                            == 0
+                    {
+                        return STATUS_ACCESS_DENIED;
+                    }
+                    r
+                }
                 Err(st) => return st,
             }
         };
+    let job_ref = if job_handle.is_null() {
+        None
+    } else {
+        match handle::reference_typed::<Job>(job_handle, JOB_OBJECT_QUERY, hmode) {
+            Ok((r, _)) => Some(r),
+            Err(st) => return st,
+        }
+    };
     const STATUS_PROCESS_NOT_IN_JOB_CODE: NTSTATUS = 0x0000_0123;
     const STATUS_PROCESS_IN_JOB_CODE: NTSTATUS = 0x0000_0124;
     // SAFETY: `proc_ref` is a live `EPROCESS`.
     let Some(assigned) = (unsafe { super::process::reference_job(proc_ref.as_ptr()) }) else {
         return STATUS_PROCESS_NOT_IN_JOB_CODE;
     };
-    if job_handle.is_null() {
-        return STATUS_PROCESS_IN_JOB_CODE;
-    }
-    let (job_ref, _) = match handle::reference_typed::<Job>(job_handle, 0, hmode) {
-        Ok(r) => r,
-        Err(st) => return st,
-    };
-    if assigned.as_ptr() == job_ref.as_ptr() {
-        STATUS_PROCESS_IN_JOB_CODE
-    } else {
-        STATUS_PROCESS_NOT_IN_JOB_CODE
+    match job_ref {
+        None => STATUS_PROCESS_IN_JOB_CODE,
+        Some(job_ref) if assigned.as_ptr() == job_ref.as_ptr() => STATUS_PROCESS_IN_JOB_CODE,
+        Some(_) => STATUS_PROCESS_NOT_IN_JOB_CODE,
     }
 }

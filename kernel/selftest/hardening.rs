@@ -3693,6 +3693,52 @@ nk_harden_ss_end:
                 return Err("query-only job handle allowed mutating operation");
             }
 
+            // 1b. SVC-7: `NtIsProcessInJob` requires `JOB_OBJECT_QUERY` on a
+            //     non-null job handle and `PROCESS_QUERY[_LIMITED]_INFORMATION`
+            //     on a non-pseudo process handle.
+            let sync_job_out = ubuf.wrapping_add(8).cast::<nk_ntabi::ob::Handle>();
+            let st_sj = as_user_mode(|| {
+                // SAFETY: `sync_job_out` is mapped user memory.
+                unsafe {
+                    crate::svc::nt::NtCreateJobObject(sync_job_out, 0x0010_0000, core::ptr::null())
+                }
+            });
+            if st_sj != STATUS_SUCCESS {
+                let _ = handle::close_for(job_q_h.as_u64(), nk_ob::handles::Mode::User);
+                return Err("NtCreateJobObject(SYNCHRONIZE) failed");
+            }
+            // SAFETY: `sync_job_out` was written by `NtCreateJobObject`.
+            let sync_job_h = unsafe { *sync_job_out };
+            // SAFETY: `parent_proc` is a live `Process` object.
+            let sync_proc_h = match unsafe {
+                crate::ob::handle::open_with(
+                    parent_proc.cast(),
+                    0x0010_0000, // SYNCHRONIZE only
+                    nk_ob::handles::Attributes::default(),
+                    false,
+                )
+            } {
+                Ok(h) => nk_ntabi::ob::Handle::from_u64(h),
+                Err(_) => {
+                    let _ = handle::close_for(sync_job_h.as_u64(), nk_ob::handles::Mode::User);
+                    let _ = handle::close_for(job_q_h.as_u64(), nk_ob::handles::Mode::User);
+                    return Err("open SYNCHRONIZE process handle failed");
+                }
+            };
+            let st_in_job_bad_proc =
+                as_user_mode(|| job::NtIsProcessInJob(sync_proc_h, nk_ntabi::ob::Handle::NULL));
+            let st_in_job_bad_job = as_user_mode(|| {
+                job::NtIsProcessInJob(nk_ntabi::ob::Handle::CURRENT_PROCESS, sync_job_h)
+            });
+            let _ = handle::close_for(sync_proc_h.as_u64(), nk_ob::handles::Mode::User);
+            let _ = handle::close_for(sync_job_h.as_u64(), nk_ob::handles::Mode::User);
+            if st_in_job_bad_proc != STATUS_ACCESS_DENIED
+                || st_in_job_bad_job != STATUS_ACCESS_DENIED
+            {
+                let _ = handle::close_for(job_q_h.as_u64(), nk_ob::handles::Mode::User);
+                return Err("NtIsProcessInJob allowed SYNCHRONIZE-only process or job handle");
+            }
+
             // 2. Full-access job + atomic CAS double-assign & terminating-process check.
             let job_a_out = ubuf.wrapping_add(16).cast::<nk_ntabi::ob::Handle>();
             let job_b_out = ubuf.wrapping_add(24).cast::<nk_ntabi::ob::Handle>();
@@ -4257,6 +4303,44 @@ nk_harden_ss_end:
             });
             // SAFETY: mapped user memory.
             let held_before = unsafe { res_ptr.read() };
+
+            // PSSE-7: `NtAdjustPrivilegesToken` with a non-null `PreviousState`
+            // buffer that is too small must return `STATUS_BUFFER_TOO_SMALL`,
+            // report `ReturnLength > 0`, and NOT modify the token's privileges.
+            let prev_buf_ptr = ubuf.wrapping_add(0x460);
+            let ret_len_ptr = ubuf.wrapping_add(0x470).cast::<u32>();
+            // SAFETY: mapped user memory.
+            unsafe { ret_len_ptr.write(0) };
+            let st_small = as_user_mode(|| {
+                // SAFETY: mapped user pointers; buffer_length=0 is too small.
+                unsafe {
+                    crate::svc::nt::NtAdjustPrivilegesToken(
+                        dup_tok_h,
+                        1, // disable_all_privileges
+                        core::ptr::null(),
+                        0,
+                        prev_buf_ptr.cast(),
+                        ret_len_ptr,
+                    )
+                }
+            });
+            // SAFETY: mapped user memory.
+            let small_needed = unsafe { ret_len_ptr.read() };
+            let st_pc_after_small = as_user_mode(|| {
+                // SAFETY: mapped user pointers.
+                unsafe { crate::svc::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr, res_ptr) }
+            });
+            // SAFETY: mapped user memory.
+            let held_after_small = unsafe { res_ptr.read() };
+            if st_small != STATUS_BUFFER_TOO_SMALL
+                || small_needed == 0
+                || st_pc_after_small != STATUS_SUCCESS
+                || held_after_small != 1
+            {
+                let _ = as_user_mode(|| crate::ps::NtClose(dup_tok_h));
+                return Err("NtAdjustPrivilegesToken mutated token on STATUS_BUFFER_TOO_SMALL");
+            }
+
             let st_adj = as_user_mode(|| {
                 // SAFETY: disable all privileges on the duplicate token.
                 unsafe {

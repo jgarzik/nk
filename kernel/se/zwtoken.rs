@@ -404,9 +404,20 @@ pub fn adjust_privileges_token(
         }
     }
 
-    let (prev, all_assigned) = source.adjust_privileges(disable_all_privileges != 0, &reqs);
+    let prev_cap = (!previous_state.is_null()).then_some(buffer_length);
+    let ((prev, all_assigned), needed) =
+        match source.adjust_privileges(disable_all_privileges != 0, &reqs, prev_cap) {
+            token::AdjustPrivilegesOutcome::Applied(res, needed) => (res, needed),
+            token::AdjustPrivilegesOutcome::BufferTooSmall(needed) => {
+                if !return_length.is_null()
+                    && let Err(st) = return_length.write(needed)
+                {
+                    return st;
+                }
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+        };
 
-    let needed = (4 + prev.len() * size_of::<LUID_AND_ATTRIBUTES>()) as u32;
     if !return_length.is_null()
         && let Err(st) = return_length.write(needed)
     {

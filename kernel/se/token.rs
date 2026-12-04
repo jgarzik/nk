@@ -787,51 +787,75 @@ impl TokenBody {
     }
 
     /// Adjust privileges on this token (`NtAdjustPrivilegesToken`).
-    /// Returns `(changed_previous_states, all_requested_were_held)`.
+    ///
+    /// When `prev_buf_cap` is `Some(cap)`, verifies the caller's `PreviousState`
+    /// buffer is large enough BEFORE atomically committing the new privilege
+    /// mask; on [`AdjustPrivilegesOutcome::BufferTooSmall`], no privileges are
+    /// modified.
     pub fn adjust_privileges(
         &self,
         disable_all: bool,
         reqs: &[(u64, u32)],
-    ) -> (alloc::vec::Vec<(u64, u32)>, bool) {
-        let mut prev = alloc::vec::Vec::new();
-        let mut all_assigned = true;
-
-        if disable_all {
-            let old = self.enabled_privileges.swap(0, Ordering::AcqRel);
-            for p in &self.token.privileges {
-                if p.luid < 64 && (old & (1u64 << p.luid)) != 0 {
-                    prev.push((p.luid, p.attributes | SE_PRIVILEGE_ENABLED));
+        prev_buf_cap: Option<u32>,
+    ) -> AdjustPrivilegesOutcome {
+        let mut old_mask = self.enabled_privileges.load(Ordering::Acquire);
+        loop {
+            let mut prev = alloc::vec::Vec::new();
+            let (new_mask, all_assigned) = if disable_all {
+                for p in &self.token.privileges {
+                    if p.luid < 64 && (old_mask & (1u64 << p.luid)) != 0 {
+                        prev.push((p.luid, p.attributes | SE_PRIVILEGE_ENABLED));
+                    }
                 }
-            }
-            return (prev, true);
-        }
-
-        for &(luid, attrs) in reqs {
-            let Some(held) = self.token.privileges.iter().find(|p| p.luid == luid) else {
-                all_assigned = false;
-                continue;
-            };
-            if luid >= 64 {
-                continue;
-            }
-            let bit = 1u64 << luid;
-            let enable = (attrs & SE_PRIVILEGE_ENABLED) != 0;
-            let old_mask = if enable {
-                self.enabled_privileges.fetch_or(bit, Ordering::AcqRel)
+                (0u64, true)
             } else {
-                self.enabled_privileges.fetch_and(!bit, Ordering::AcqRel)
+                let mut cur_mask = old_mask;
+                let mut all_assigned = true;
+                for &(luid, attrs) in reqs {
+                    let Some(held) = self.token.privileges.iter().find(|p| p.luid == luid) else {
+                        all_assigned = false;
+                        continue;
+                    };
+                    if luid >= 64 {
+                        continue;
+                    }
+                    let bit = 1u64 << luid;
+                    let enable = (attrs & SE_PRIVILEGE_ENABLED) != 0;
+                    let was_enabled = (cur_mask & bit) != 0;
+                    if enable {
+                        cur_mask |= bit;
+                    } else {
+                        cur_mask &= !bit;
+                    }
+                    if was_enabled != enable {
+                        let old_attrs = if was_enabled {
+                            held.attributes | SE_PRIVILEGE_ENABLED
+                        } else {
+                            held.attributes & !SE_PRIVILEGE_ENABLED
+                        };
+                        prev.push((luid, old_attrs));
+                    }
+                }
+                (cur_mask, all_assigned)
             };
-            let was_enabled = (old_mask & bit) != 0;
-            if was_enabled != enable {
-                let old_attrs = if was_enabled {
-                    held.attributes | SE_PRIVILEGE_ENABLED
-                } else {
-                    held.attributes & !SE_PRIVILEGE_ENABLED
-                };
-                prev.push((luid, old_attrs));
+
+            let needed = (4 + prev.len() * size_of::<nk_ntabi::se::LUID_AND_ATTRIBUTES>()) as u32;
+            if let Some(cap) = prev_buf_cap
+                && cap < needed
+            {
+                return AdjustPrivilegesOutcome::BufferTooSmall(needed);
+            }
+
+            match self.enabled_privileges.compare_exchange_weak(
+                old_mask,
+                new_mask,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return AdjustPrivilegesOutcome::Applied((prev, all_assigned), needed),
+                Err(actual) => old_mask = actual,
             }
         }
-        (prev, all_assigned)
     }
 
     /// Create a new token object that is a copy of `self`, of type `new_type`
@@ -891,6 +915,18 @@ pub enum AdjustGroupsOutcome {
     BufferTooSmall(u32),
     /// Validation error (e.g. `STATUS_CANT_DISABLE_MANDATORY`); no groups were modified.
     Error(NTSTATUS),
+}
+
+/// Changed privilege list plus whether every requested privilege was held.
+pub type AdjustedPrivileges = (alloc::vec::Vec<(u64, u32)>, bool);
+
+/// Outcome of [`TokenBody::adjust_privileges`].
+pub enum AdjustPrivilegesOutcome {
+    /// Mutation succeeded; contains `(changed_previous_states, all_assigned)` and `needed_bytes`.
+    Applied(AdjustedPrivileges, u32),
+    /// Caller's `PreviousState` buffer was smaller than `needed_bytes`; no
+    /// privileges were modified.
+    BufferTooSmall(u32),
 }
 
 /// Parse a `SID_AND_ATTRIBUTES_HASH` into `(entry_0, rest)`. Returns `None`
