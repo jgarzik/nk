@@ -1096,7 +1096,8 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
                     .file_size
                     .load(core::sync::atomic::Ordering::Acquire)
             };
-            let unlocked = crate::mm::cache::unlock_page(frame);
+            // SAFETY: `frame` was locked by `cache::lock_page` above.
+            let unlocked = unsafe { crate::mm::cache::unlock_page(frame) };
             st == STATUS_USER_MAPPED_FILE
                 && dirty_still > 0
                 && size_still == nkfs::FILE_BYTES as i64
@@ -1923,14 +1924,28 @@ fn fast_paths(volume: &Volume, verdicts: &mut Verdicts) {
                 core::ptr::null_mut(),
             )
         };
+        let overflow_off = i64::MAX - 1;
+        // SAFETY: as above; overflowing `offset + length` must decline (0), not panic.
+        let overflow = unsafe {
+            fastio::FsRtlCopyWrite(
+                file,
+                &raw const overflow_off,
+                0x10,
+                1,
+                0,
+                bytes.as_ptr().cast_mut().cast(),
+                (&raw mut iosb).cast(),
+                core::ptr::null_mut(),
+            )
+        };
         flush_all(sop);
         nkfs::take_log();
         if ok != 1 || flags & FO_FILE_MODIFIED == 0 {
             Err("FsRtlCopyWrite did not write through the cache and mark the file modified")
         } else if nkfs::data()[0x41000..0x41010] != bytes {
             Err("the file does not hold FsRtlCopyWrite's bytes after a flush")
-        } else if past != 0 {
-            Err("FsRtlCopyWrite wrote past the allocation size")
+        } else if past != 0 || overflow != 0 {
+            Err("FsRtlCopyWrite wrote past the allocation size or overflowed offset+length")
         } else {
             Ok(())
         }

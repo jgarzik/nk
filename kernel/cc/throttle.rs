@@ -71,6 +71,27 @@ impl Queue {
             (*at).next = d;
         }
     }
+
+    fn remove(&mut self, target: *mut Deferred) -> bool {
+        let mut prev: *mut Deferred = core::ptr::null_mut();
+        let mut cur = self.head;
+        while !cur.is_null() {
+            // SAFETY: entries are the queue's while on it.
+            let next = unsafe { (*cur).next };
+            if cur == target {
+                if prev.is_null() {
+                    self.head = next;
+                } else {
+                    // SAFETY: as above.
+                    unsafe { (*prev).next = next };
+                }
+                return true;
+            }
+            prev = cur;
+            cur = next;
+        }
+        false
+    }
 }
 
 // SAFETY: entries are reached only under the lock.
@@ -160,7 +181,7 @@ pub unsafe extern "C" fn CcCanIWrite(
         }
         let safe_to_trim = crate::ke::irql::current() == crate::ke::irql::PASSIVE_LEVEL
             && crate::ke::mutex::KeAreApcsDisabled() == 0
-            && crate::ke::thread::with_passive_ranks(|h| h.depth() == 0).unwrap_or(true);
+            && crate::ke::thread::passive_ranks_depth() == 0;
         if safe_to_trim {
             crate::mm::trim::ensure_free_frames(MIN_AVAIL_FRAMES);
         } else {
@@ -186,12 +207,40 @@ pub unsafe extern "C" fn CcCanIWrite(
         then: Then::Signal(event.as_mut_ptr()),
         pooled: false,
     };
+    struct DeferredEntryGuard {
+        entry: *mut Deferred,
+        event: *mut KEVENT,
+        armed: bool,
+    }
+    impl Drop for DeferredEntryGuard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            self.armed = false;
+            if !DIRTY.lock().deferred.remove(self.entry) {
+                // Another thread already popped `entry` and will signal `event`.
+                // SAFETY: stack event initialized above.
+                unsafe { wait::wait(Some(self.event.cast()), None) };
+            }
+        }
+    }
     DIRTY.lock().deferred.insert(&raw mut entry, retrying != 0);
-    schedule_scan();
-    post_deferred();
-    // SAFETY: as above; the entry leaves the queue before the event is
-    // signalled.
-    unsafe { wait::wait(Some(event.as_mut_ptr().cast()), None) };
+    seh::drop_on_unwind(
+        DeferredEntryGuard {
+            entry: &raw mut entry,
+            event: event.as_mut_ptr(),
+            armed: true,
+        },
+        |guard| {
+            schedule_scan();
+            post_deferred();
+            // SAFETY: as above; the entry leaves the queue before the event is
+            // signalled.
+            unsafe { wait::wait(Some(event.as_mut_ptr().cast()), None) };
+            guard.armed = false;
+        },
+    );
     1
 }
 

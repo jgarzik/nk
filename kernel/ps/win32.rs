@@ -12,7 +12,6 @@
 //!   where `callout_type == 0` initializes and `1` exits.
 
 #![allow(non_snake_case)]
-#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -60,7 +59,7 @@ static GLOBAL_WIN32_CALLOUT: AtomicUsize = AtomicUsize::new(0);
 fn current_callout_ptr() -> *mut c_void {
     let cur = super::session::current_session_ref();
     let addr = if let Some(ref sess) = cur {
-        let a = sess.win32_callout.load(Ordering::Acquire);
+        let a = sess.win32_callout();
         if a != 0 {
             a
         } else {
@@ -69,7 +68,7 @@ fn current_callout_ptr() -> *mut c_void {
                 g
             } else if sess.session_id != 0 {
                 super::session::session_ref(0)
-                    .map(|s0| s0.win32_callout.load(Ordering::Acquire))
+                    .map(|s0| s0.win32_callout())
                     .unwrap_or(0)
             } else {
                 0
@@ -81,7 +80,7 @@ fn current_callout_ptr() -> *mut c_void {
             g
         } else {
             super::session::session_ref(0)
-                .map(|s0| s0.win32_callout.load(Ordering::Acquire))
+                .map(|s0| s0.win32_callout())
                 .unwrap_or(0)
         }
     };
@@ -101,7 +100,8 @@ pub unsafe extern "C" fn PsEstablishWin32Callouts(routine: *const c_void) {
         routine.expose_provenance()
     };
     if let Some(sess) = super::session::current_session_ref() {
-        sess.win32_callout.store(addr, Ordering::Release);
+        // SAFETY: per `PsEstablishWin32Callouts`'s contract.
+        unsafe { sess.set_win32_callout(addr) };
     } else {
         GLOBAL_WIN32_CALLOUT.store(addr, Ordering::Release);
     }

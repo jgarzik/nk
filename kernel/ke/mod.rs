@@ -62,8 +62,9 @@ pub unsafe extern "C" fn KeInvalidateRangeAllCaches(base: *const core::ffi::c_vo
 
 /// `NtFlushProcessWriteBuffers`: execute a full memory barrier on every online
 /// processor (imported by `d3d11.dll`).
-#[allow(non_snake_case)]
-pub extern "C" fn NtFlushProcessWriteBuffers() -> nk_ntabi::status::NTSTATUS {
+pub(crate) fn flush_process_write_buffers(
+    _rq: &crate::svc::capture::Requestor<'_>,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
     if smp::online_count() > 1 {
         ipi::call(
             u64::MAX,
@@ -75,7 +76,7 @@ pub extern "C" fn NtFlushProcessWriteBuffers() -> nk_ntabi::status::NTSTATUS {
     } else {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     }
-    nk_ntabi::status::STATUS_SUCCESS
+    Ok(nk_ntabi::status::STATUS_SUCCESS)
 }
 
 /// `KeInvalidateAllCaches`: invalidate CPU caches across every online processor

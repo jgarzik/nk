@@ -94,7 +94,8 @@ pub(super) fn thread_exit() {
         let _attach = QUEUE_ATTACH_LOCK.lock();
         let q = thread::active_queue();
         if !q.is_null() {
-            thread::set_active_queue(core::ptr::null_mut());
+            // SAFETY: clearing active queue association under `QUEUE_ATTACH_LOCK`.
+            unsafe { thread::set_active_queue(core::ptr::null_mut()) };
             // SAFETY: `QUEUE_ATTACH_LOCK` prevents `KeRundownQueue(q)` from
             // completing while we hold it, so `q` is guaranteed live.
             unsafe { release_active_slot_locked(q) }
@@ -277,7 +278,8 @@ pub unsafe extern "C" fn KeRemoveQueue(
             let _attach = QUEUE_ATTACH_LOCK.lock();
             let prev_q = thread::active_queue();
             if !prev_q.is_null() && prev_q != queue {
-                thread::set_active_queue(core::ptr::null_mut());
+                // SAFETY: clearing active queue association under `QUEUE_ATTACH_LOCK`.
+                unsafe { thread::set_active_queue(core::ptr::null_mut()) };
                 // SAFETY: `QUEUE_ATTACH_LOCK` keeps `prev_q` live until released.
                 unsafe { release_active_slot_locked(prev_q) }
             } else {

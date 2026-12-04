@@ -699,12 +699,9 @@ impl<T> Tree<T> {
         })
     }
 
-    /// Take every name of `object` out of the tree, and say how many
-    /// there were. Links that led to those names stay, and lead nowhere.
-    pub fn remove_object(&mut self, object: &T) -> usize
-    where
-        T: PartialEq,
-    {
+    /// Take every object entry matching `pred` out of the tree, returning how
+    /// many were removed.
+    pub fn remove_object_matching(&mut self, mut pred: impl FnMut(&T) -> bool) -> usize {
         let before = self.counts().objects;
         let below = self
             .directories
@@ -712,10 +709,35 @@ impl<T> Tree<T> {
             .flatten()
             .map(|d| &mut d.entries);
         for entries in core::iter::once(&mut self.root).chain(below) {
-            entries.retain(|e| !matches!(&e.node, Node::Object(o) if o == object));
+            entries.retain(|e| !matches!(&e.node, Node::Object(o) if pred(o)));
             entries.shrink_to_fit();
         }
         before - self.counts().objects
+    }
+
+    /// Take every symbolic-link entry whose object matches `pred` out of the
+    /// tree, returning how many were removed.
+    pub fn remove_link_matching(&mut self, mut pred: impl FnMut(&T) -> bool) -> usize {
+        let before = self.counts().symbolic_links;
+        let below = self
+            .directories
+            .iter_mut()
+            .flatten()
+            .map(|d| &mut d.entries);
+        for entries in core::iter::once(&mut self.root).chain(below) {
+            entries.retain(|e| !matches!(&e.node, Node::SymbolicLink(_, o) if pred(o)));
+            entries.shrink_to_fit();
+        }
+        before - self.counts().symbolic_links
+    }
+
+    /// Take every name of `object` out of the tree, and say how many
+    /// there were. Links that led to those names stay, and lead nowhere.
+    pub fn remove_object(&mut self, object: &T) -> usize
+    where
+        T: PartialEq,
+    {
+        self.remove_object_matching(|o| o == object)
     }
 
     /// Take every symbolic-link entry whose object is `object` out of the
@@ -724,17 +746,7 @@ impl<T> Tree<T> {
     where
         T: PartialEq,
     {
-        let before = self.counts().symbolic_links;
-        let below = self
-            .directories
-            .iter_mut()
-            .flatten()
-            .map(|d| &mut d.entries);
-        for entries in core::iter::once(&mut self.root).chain(below) {
-            entries.retain(|e| !matches!(&e.node, Node::SymbolicLink(_, o) if o == object));
-            entries.shrink_to_fit();
-        }
-        before - self.counts().symbolic_links
+        self.remove_link_matching(|o| o == object)
     }
 
     /// The entries in the tree. The directories the kernel creates at

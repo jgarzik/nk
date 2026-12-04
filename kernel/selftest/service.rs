@@ -230,7 +230,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
         let drv = driver::running(PLAIN).ok_or("loaded driver not found for unload-race test")?;
         // SAFETY: `drv` is a live driver object owned by this test.
         let orig = unsafe { (*drv).DriverUnload }.ok_or("nkc-irql has no DriverUnload")?;
-        REAL_UNLOAD.store(orig as usize, Ordering::Release);
+        REAL_UNLOAD.store(orig as *const () as usize, Ordering::Release);
         IN_UNLOAD.store(false, Ordering::Release);
         RELEASE_UNLOAD.store(false, Ordering::Release);
         UNLOAD_CALLS.store(0, Ordering::Release);
@@ -341,7 +341,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
             driver::running(PLAIN).ok_or("loaded driver not found for completion-pin test")?;
         // SAFETY: live driver object.
         let orig = unsafe { (*drv).DriverUnload }.ok_or("nkc-irql has no DriverUnload")?;
-        EX_REAL_UNLOAD.store(orig as usize, Ordering::Release);
+        EX_REAL_UNLOAD.store(orig as *const () as usize, Ordering::Release);
         EX_UNLOAD_RETURNED.store(false, Ordering::Release);
         EX_STOP_DONE.store(false, Ordering::Release);
         EX_STOP_OK.store(false, Ordering::Release);

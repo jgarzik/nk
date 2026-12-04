@@ -179,7 +179,7 @@ fn controller(bus: &Bus) -> Result<String, &'static str> {
     {
         return Err("the controller is not installed with Windows' service and class");
     }
-    if stack(found.pdo) != ["\\Driver\\storahci", &format!("\\Driver\\{}", ahcibus::BUS)] {
+    if stack(found.pdo()) != ["\\Driver\\storahci", &format!("\\Driver\\{}", ahcibus::BUS)] {
         return Err("the controller's stack is not storahci on the bus's device");
     }
     let (raw, _) = ResourceList::parse(&found.raw).ok_or("the controller was given nothing")?;
@@ -286,7 +286,7 @@ fn disk(bus: &Bus) -> Result<String, &'static str> {
         );
         return Err("the disk's device is not started");
     }
-    if stack(found.pdo) != ["\\Driver\\disk", "\\Driver\\storahci"] {
+    if stack(found.pdo()) != ["\\Driver\\disk", "\\Driver\\storahci"] {
         return Err("the disk's stack is not disk on storahci");
     }
     if !storage::exists(storage::DISK) {
@@ -409,5 +409,5 @@ fn run(r: &mut Report, _: &BootInfo) {
         r.fail("stor.direct.io", format_args!("there is no disk device"));
     }
     // The stack stays, and the bus under it.
-    core::mem::forget(bus);
+    let _ = core::mem::ManuallyDrop::new(bus);
 }

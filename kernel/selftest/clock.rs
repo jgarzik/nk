@@ -1,6 +1,8 @@
 //! Tests of the clock: the counter, the tick, the shared data page, and
 //! NK's second against the host's.
 
+#![deny(unsafe_code)]
+
 use crate::ke::time;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;

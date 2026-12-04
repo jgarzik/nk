@@ -99,9 +99,12 @@ impl ResourceGuard {
     pub unsafe fn acquire_exclusive(resource: *mut ERESOURCE, wait: bool) -> Option<Self> {
         // SAFETY: per the contract.
         let got = unsafe { ExAcquireResourceExclusiveLite(resource, u8::from(wait)) };
-        (got != 0).then(|| Self {
-            resource,
-            _not_send: core::marker::PhantomData,
+        (got != 0).then(|| {
+            crate::ke::thread::guard_enter();
+            Self {
+                resource,
+                _not_send: core::marker::PhantomData,
+            }
         })
     }
 
@@ -114,9 +117,12 @@ impl ResourceGuard {
     pub unsafe fn acquire_shared(resource: *mut ERESOURCE, wait: bool) -> Option<Self> {
         // SAFETY: per the contract.
         let got = unsafe { ExAcquireResourceSharedLite(resource, u8::from(wait)) };
-        (got != 0).then(|| Self {
-            resource,
-            _not_send: core::marker::PhantomData,
+        (got != 0).then(|| {
+            crate::ke::thread::guard_enter();
+            Self {
+                resource,
+                _not_send: core::marker::PhantomData,
+            }
         })
     }
 }
@@ -124,6 +130,7 @@ impl ResourceGuard {
 impl Drop for ResourceGuard {
     #[inline]
     fn drop(&mut self) {
+        crate::ke::thread::guard_leave();
         // SAFETY: acquired in `acquire_exclusive` / `acquire_shared`.
         unsafe { ExReleaseResourceLite(self.resource) };
     }

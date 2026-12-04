@@ -97,23 +97,33 @@ unsafe fn user_pending_slot<'a>(thread: *mut thread::Thread) -> &'a AtomicU8 {
 }
 
 /// Whether the running thread has a user-mode APC marked pending for delivery
-/// on return to Ring 3.
-#[allow(dead_code)]
-pub fn user_pending(thread: *mut thread::Thread) -> bool {
-    // SAFETY: `thread` is the running thread.
-    unsafe { user_pending_slot(thread) }.load(Ordering::Acquire) != 0
+/// on return to Ring 3 (`KE-1`).
+pub fn user_pending() -> bool {
+    let me = thread::current();
+    if me.is_null() {
+        return false;
+    }
+    // SAFETY: `me` is the live running thread.
+    unsafe { user_pending_slot(me) }.load(Ordering::Acquire) != 0
 }
 
-/// Whether `thread`'s user-mode APC queue is empty.
-pub fn user_queue_empty(thread: *mut thread::Thread) -> bool {
-    // SAFETY: `thread` is the running thread.
-    unsafe { empty(user_queue(thread)) }
+/// Whether the running thread's user-mode APC queue is empty (`KE-1`).
+pub fn user_queue_empty() -> bool {
+    let me = thread::current();
+    if me.is_null() {
+        return true;
+    }
+    // SAFETY: `me` is the live running thread.
+    unsafe { empty(user_queue(me)) }
 }
 
-/// Mark user-mode APC delivery pending on `thread`.
-pub fn set_user_pending(thread: *mut thread::Thread) {
-    // SAFETY: `thread` is live.
-    unsafe { user_pending_slot(thread) }.fetch_or(1, Ordering::Release);
+/// Mark user-mode APC delivery pending on the running thread (`KE-1`).
+pub fn set_user_pending() {
+    let me = thread::current();
+    if !me.is_null() {
+        // SAFETY: `me` is the live running thread.
+        unsafe { user_pending_slot(me) }.fetch_or(1, Ordering::Release);
+    }
 }
 
 /// Pop one pending user-mode APC from the running thread, invoke its
@@ -647,7 +657,7 @@ pub fn deliver() {
                 };
                 irql::lower(irql::PASSIVE_LEVEL);
                 super::seh::call(
-                    normal as usize,
+                    normal as *const () as usize,
                     [context.addr(), argument1.addr(), argument2.addr(), 0],
                     &guard_normal,
                 );
@@ -660,14 +670,17 @@ pub fn deliver() {
 
 /// `KiCheckForKernelApcDelivery`: the thread has left the region that
 /// held its kernel APCs back. At `PASSIVE_LEVEL` they run now; above,
-/// when the IRQL falls.
-fn check_delivery(me: *mut thread::Thread) {
+/// when the IRQL falls (`KE-14`).
+///
+/// # Safety
+/// `me` must be the live running thread.
+unsafe fn check_delivery(me: *mut thread::Thread) {
     if irql::current() == irql::PASSIVE_LEVEL {
         irql::raise(APC_LEVEL);
         deliver();
         irql::lower(irql::PASSIVE_LEVEL);
     } else {
-        // SAFETY: the running thread.
+        // SAFETY: per caller contract, `me` is the running thread.
         unsafe { pending(me).store(1, Ordering::Relaxed) };
         arch::self_interrupt(arch::APC.0);
     }
@@ -832,8 +845,8 @@ unsafe extern "C" fn free_queued_user_apc_rundown(apc: *mut KAPC) {
 /// `NtTestAlert`: check whether the calling thread is alerted in its
 /// `PreviousMode`, clearing the alert flag, and mark user APC delivery pending
 /// if the caller is in `UserMode` and has queued user APCs.
-pub extern "C" fn NtTestAlert() -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+pub(crate) fn test_alert(rq: &crate::svc::capture::Requestor<'_>) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
     let me = thread::current();
     // SAFETY: `me` is the running thread; lock its header for `Alerted`.
     let was_alerted = unsafe {
@@ -841,27 +854,29 @@ pub extern "C" fn NtTestAlert() -> NTSTATUS {
         let a_mode = AtomicU8::from_ptr(thread::object_field(me, ALERTED + (mode as usize & 1)));
         let a_kern = AtomicU8::from_ptr(thread::object_field(me, ALERTED));
         a_mode.swap(0, Ordering::AcqRel) != 0
-            || (mode != KERNEL_MODE && a_kern.swap(0, Ordering::AcqRel) != 0)
+            || (rq.is_user() && a_kern.swap(0, Ordering::AcqRel) != 0)
     };
-    if mode == USER_MODE && !user_queue_empty(me) {
-        set_user_pending(me);
+    if rq.is_user() && !user_queue_empty() {
+        set_user_pending();
     }
-    if was_alerted {
+    Ok(if was_alerted {
         STATUS_ALERTED
     } else {
         STATUS_SUCCESS
-    }
+    })
 }
 
 /// `NtQueueApcThread`: queue a user-mode APC to the thread named by `thread_handle`.
-pub extern "C" fn NtQueueApcThread(
+pub(crate) fn queue_apc_thread(
+    rq: &crate::svc::capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
-    apc_routine: *mut c_void,
-    apc_arg1: *mut c_void,
-    apc_arg2: *mut c_void,
-    apc_arg3: *mut c_void,
-) -> NTSTATUS {
-    NtQueueApcThreadEx(
+    apc_routine: crate::svc::capture::UserVa,
+    apc_arg1: crate::svc::capture::UserVa,
+    apc_arg2: crate::svc::capture::UserVa,
+    apc_arg3: crate::svc::capture::UserVa,
+) -> Result<NTSTATUS, NTSTATUS> {
+    queue_apc_thread_ex(
+        rq,
         thread_handle,
         nk_ntabi::ob::Handle::NULL,
         apc_routine,
@@ -965,27 +980,35 @@ pub unsafe fn queue_kernel_apc_to_thread(
 
 /// `NtQueueApcThreadEx`: queue a user-mode APC (special user APCs with
 /// `reserve_handle == 1` are also supported as normal user APCs).
-pub extern "C" fn NtQueueApcThreadEx(
+pub(crate) fn queue_apc_thread_ex(
+    rq: &crate::svc::capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
     _reserve_handle: nk_ntabi::ob::Handle,
-    apc_routine: *mut c_void,
-    apc_arg1: *mut c_void,
-    apc_arg2: *mut c_void,
-    apc_arg3: *mut c_void,
-) -> NTSTATUS {
+    apc_routine: crate::svc::capture::UserVa,
+    apc_arg1: crate::svc::capture::UserVa,
+    apc_arg2: crate::svc::capture::UserVa,
+    apc_arg3: crate::svc::capture::UserVa,
+) -> Result<NTSTATUS, NTSTATUS> {
     use crate::ob::handle;
     const THREAD_SET_CONTEXT: u32 = 0x0010;
     if apc_routine.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
-    let (target, _) =
-        match handle::reference_typed::<thread::Thread>(thread_handle, THREAD_SET_CONTEXT, mode) {
-            Ok(found) => found,
-            Err(st) => return st,
-        };
+    let (target, _) = handle::reference_typed::<thread::Thread>(
+        thread_handle,
+        THREAD_SET_CONTEXT,
+        rq.handle_mode(),
+    )?;
     // SAFETY: `target` holds a live `ETHREAD` reference; `apc_routine` checked non-null.
-    unsafe { queue_user_apc_to_thread(target.as_ptr(), apc_routine, apc_arg1, apc_arg2, apc_arg3) }
+    Ok(unsafe {
+        queue_user_apc_to_thread(
+            target.as_ptr(),
+            core::ptr::with_exposed_provenance_mut(apc_routine.addr()),
+            core::ptr::with_exposed_provenance_mut(apc_arg1.addr()),
+            core::ptr::with_exposed_provenance_mut(apc_arg2.addr()),
+            core::ptr::with_exposed_provenance_mut(apc_arg3.addr()),
+        )
+    })
 }
 
 // ---- tests --------------------------------------------------------------
@@ -1163,7 +1186,8 @@ mod embedded_tests {
             queue_it(prepare(0, me, true), 0xA);
             let early = TRACE.load(Ordering::Acquire);
             // Lowered as WDK-built code lowers it, without a call.
-            arch::set_irql(old);
+            // SAFETY: selftest restoring saved IRQL after raising to `level`.
+            unsafe { arch::set_irql(old) };
             for _ in 0..20_000 {
                 if TRACE.load(Ordering::Acquire) != 0 {
                     break;

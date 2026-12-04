@@ -61,10 +61,13 @@ unsafe impl Send for Vacbs {}
 pub static VACBS: SpinLock<Option<Vacbs>> = SpinLock::new(Rank::CcVacbs, None);
 
 /// Signal every waiter detached from `Vacbs::waiters`, with `VACBS` dropped.
-fn wake_waiters(mut head: *mut Waiter) {
+///
+/// # Safety
+/// Every node reachable from `head` is a live `Waiter` exclusively owned by
+/// this wake pass.
+unsafe fn wake_waiters(mut head: *mut Waiter) {
     while !head.is_null() {
-        // SAFETY: each waiter lives on its sleeper's stack until signalled;
-        // read `next` before waking.
+        // SAFETY: per caller contract; read `next` before waking.
         unsafe {
             let next = (*head).next;
             wait::KeSetEvent((*head).event, 0, 0);
@@ -107,8 +110,11 @@ pub fn init(count: usize) -> Result<(), &'static str> {
 }
 
 impl Vacbs {
-    fn enqueue_waiter(&mut self, waiter: *mut Waiter) {
-        // SAFETY: `waiter` lives on the caller's stack until signalled.
+    /// # Safety
+    /// `waiter` points to a live `Waiter` that stays valid until detached and
+    /// signalled via [`wake_waiters`].
+    unsafe fn enqueue_waiter(&mut self, waiter: *mut Waiter) {
+        // SAFETY: per caller contract.
         unsafe { (*waiter).next = self.waiters };
         self.waiters = waiter;
     }
@@ -192,7 +198,8 @@ pub fn get_va_wait(scm: &Scm, offset: u64, wait_ok: bool) -> Result<Option<View>
                     next: core::ptr::null_mut(),
                     event: event.as_mut_ptr(),
                 };
-                v.enqueue_waiter(&raw mut waiter);
+                // SAFETY: `waiter` lives on this stack frame until signalled below.
+                unsafe { v.enqueue_waiter(&raw mut waiter) };
                 drop(g);
                 // SAFETY: as above.
                 unsafe { wait::wait(Some(event.as_mut_ptr().cast()), None) };
@@ -255,7 +262,8 @@ pub fn get_va_wait(scm: &Scm, offset: u64, wait_ok: bool) -> Result<Option<View>
                 e.ready = true;
                 v.take_waiters()
             };
-            wake_waiters(waiters);
+            // SAFETY: waiters were detached exclusively by `take_waiters`.
+            unsafe { wake_waiters(waiters) };
             continue;
         }
         v.tick += 1;
@@ -312,7 +320,8 @@ pub fn get_va_wait(scm: &Scm, offset: u64, wait_ok: bool) -> Result<Option<View>
             }
         }
     };
-    wake_waiters(waiters);
+    // SAFETY: waiters were detached exclusively by `take_waiters`.
+    unsafe { wake_waiters(waiters) };
     drop(drop_section);
     result
 }
@@ -343,7 +352,8 @@ pub fn free_va(i: usize) {
             core::ptr::null_mut()
         }
     };
-    wake_waiters(waiters);
+    // SAFETY: waiters were detached exclusively by `take_waiters`.
+    unsafe { wake_waiters(waiters) };
 }
 
 /// Whether to wait for views in use, or fail.
@@ -399,7 +409,8 @@ pub fn trim_inactive(max_views: usize) -> usize {
             e.ready = true;
             v.take_waiters()
         };
-        wake_waiters(waiters);
+        // SAFETY: waiters were detached exclusively by `take_waiters`.
+        unsafe { wake_waiters(waiters) };
         trimmed += 1;
     }
     trimmed
@@ -437,7 +448,8 @@ pub fn unmap_views(scm: &Scm, first: usize, busy: Busy) -> bool {
                 next: core::ptr::null_mut(),
                 event: event.as_mut_ptr(),
             };
-            v.enqueue_waiter(&raw mut waiter);
+            // SAFETY: `waiter` lives on this stack frame until signalled below.
+            unsafe { v.enqueue_waiter(&raw mut waiter) };
             drop(g);
             // SAFETY: as above.
             unsafe { wait::wait(Some(event.as_mut_ptr().cast()), None) };
@@ -473,7 +485,8 @@ pub fn unmap_views(scm: &Scm, first: usize, busy: Busy) -> bool {
             e.ready = true;
             v.take_waiters()
         };
-        wake_waiters(waiters);
+        // SAFETY: waiters were detached exclusively by `take_waiters`.
+        unsafe { wake_waiters(waiters) };
     }
     true
 }
@@ -662,7 +675,8 @@ mod embedded_tests {
                 v.vacbs[extra].active -= 1;
                 v.take_waiters()
             };
-            wake_waiters(waiters);
+            // SAFETY: waiters were detached exclusively by `take_waiters`.
+            unsafe { wake_waiters(waiters) };
         }
         for _ in 0..32 {
             if let Ok(v0) = get_va(scm, 0) {
@@ -696,7 +710,8 @@ mod embedded_tests {
             }
             v.take_waiters()
         };
-        wake_waiters(waiters);
+        // SAFETY: waiters were detached exclusively by `take_waiters`.
+        unsafe { wake_waiters(waiters) };
         unmap_views(scm, 0, Busy::Wait);
 
         if shared.bad.load(Ordering::Acquire) {

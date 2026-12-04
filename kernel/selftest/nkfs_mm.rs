@@ -428,10 +428,12 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
         let frame = cache::lock_page(slot.0 as u64).map_err(|_| "could not lock page")?;
         cache::unmap_cache_view(&s, slot, false);
         if flush::purge_section(sop, Some((0, PAGE_SIZE as u32)), false) {
-            let _ = cache::unlock_page(frame);
+            // SAFETY: `frame` was locked by `cache::lock_page` above.
+            let _ = unsafe { cache::unlock_page(frame) };
             return Err("purge succeeded while page was still locked");
         }
-        if !cache::unlock_page(frame) {
+        // SAFETY: `frame` was locked by `cache::lock_page` above.
+        if !unsafe { cache::unlock_page(frame) } {
             return Err("unlock_page did not recognize section frame");
         }
         if !flush::purge_section(sop, Some((0, PAGE_SIZE as u32)), false) {

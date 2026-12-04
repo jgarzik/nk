@@ -21,14 +21,15 @@ use nk_po::action::{Outcome, outcome};
 /// Partial: any other action (sleep, hibernation, a restart, none)
 /// goes to Windows' policy manager, which NK lacks, and stops the
 /// system naming the action.
-pub extern "C" fn NtInitiatePowerAction(
+pub(crate) fn initiate_power_action(
+    _rq: &crate::svc::capture::Requestor<'_>,
     action: i32,
     lightest_state: i32,
     flags: u32,
     _asynchronous: u8,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     match outcome(action, lightest_state, flags) {
-        Outcome::Invalid => STATUS_INVALID_PARAMETER,
+        Outcome::Invalid => Err(STATUS_INVALID_PARAMETER),
         Outcome::PowerOff => {
             kprintln!("po: a driver asked for a shutdown (flags {flags:#x}): powering off");
             crate::io::shutdown::shutdown_system();

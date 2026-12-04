@@ -79,8 +79,6 @@ pub struct Thread {
     wait: WaitRegister,
     /// The next thread in a waker's list of threads to make ready.
     wake_link: *mut Thread,
-    /// Guards the thread's APC queues (`ke::apc`).
-    apc: SpinLock<()>,
     /// Stack segments the thread has been given to expand its stack
     /// (`ke::expand`): the first `segments_in_use` of them it is running
     /// on, outermost first, and where the stack pointer was when each
@@ -103,6 +101,10 @@ pub struct Thread {
     /// so interrupts and nested syscalls land below suspended kernel frames
     /// (`0` when no callback is active -> use `active_stack().top`).
     callback_rsp0: u64,
+    /// Pending `NtCallbackReturn` status to be executed at the assembly boundary
+    /// (`nk_syscall_entry` / `nk_trap_common`) once all inner Rust frames have
+    /// returned cleanly (`0` = none, `(1 << 32) | (status as u32)` = pending).
+    pending_cb_return: AtomicU64,
     /// Per-thread synchronization event used by `NtWaitForAlertByThreadId` /
     /// `NtAlertThreadByThreadId` (SRW locks, condition variables, `RtlWaitOnAddress`).
     tid_alert_event: KEVENT,
@@ -120,9 +122,12 @@ pub struct Thread {
     /// Per-thread stack of ranked passive `PushLock`s currently held by this
     /// thread (unconditionally checked in all builds, KE-1).
     held_passive_ranks: core::cell::UnsafeCell<nk_ke::PassiveHeld>,
-    /// Guards this thread's intrusive `irp_list` (`IRP.ThreadListEntry`) at
-    /// `Rank::ThreadIrps` (ARCH-5, IO-2, IO-3).
-    irp_lock: SpinLock<()>,
+    /// Number of live thread-affine NK Rust RAII guards currently held on this
+    /// thread's stack (`ARCH-16`, `KE-8`).
+    live_guards: AtomicU32,
+    /// Baseline of `live_guards` covered by the innermost enclosing SEH
+    /// `Guard::Base` / `Guard::Undo` / `drop_on_unwind` frame (`ARCH-16`).
+    unwind_covered: AtomicU32,
     /// Intrusive circular sentinel head of in-flight IRPs owned by this thread.
     irp_list: core::cell::UnsafeCell<nk_ntabi::ke::LIST_ENTRY>,
     /// Intrusive per-thread stack of raw `Arc<ShadowTable>` pins held by
@@ -130,6 +135,11 @@ pub struct Thread {
     /// thread's kernel stack; accessed strictly by the running thread itself
     /// and drained in `exit()`).
     shadow_pin_head: core::cell::UnsafeCell<*mut ShadowPinNode>,
+    /// Guards the thread's APC queues (`ke::apc`).
+    apc: SpinLock<()>,
+    /// Guards this thread's intrusive `irp_list` (`IRP.ThreadListEntry`) at
+    /// `Rank::ThreadIrps` (ARCH-5, IO-2, IO-3).
+    irp_lock: SpinLock<()>,
     /// The processor whose ready queue the thread is on, plus one; zero
     /// while it is on none. Written under that queue's lock.
     queued_on: AtomicU32,
@@ -166,6 +176,9 @@ pub struct Thread {
     /// Start lifecycle state for unstarted threads (`0` = unstarted, `1` = started,
     /// `2` = discarded) so `begin` and `discard` are mutually exclusive (`PS-1`).
     start_claimed: AtomicU8,
+    /// Per-thread LIFO stack of `APC_LEVEL` `ke::irql::Raised` guards (such as
+    /// `FastMutexGuard`), which remain thread-affine across CPU migration (`KE-9`).
+    apc_irql_stack: core::cell::UnsafeCell<nk_ke::IrqlStack<16>>,
 }
 
 // SAFETY: every `THREAD_TYPE` object is allocated with `size_of::<Thread>()`
@@ -495,7 +508,13 @@ pub fn previous_mode() -> i8 {
 
 /// Set the current thread's `KTHREAD.PreviousMode`, returning its
 /// previous value.
-pub fn set_previous_mode(mode: i8) -> i8 {
+///
+/// # Safety
+/// Only the syscall/trap boundary (or `with_kernel_previous_mode` / selftest
+/// harnesses) may alter `PreviousMode`. Flipping `PreviousMode` to
+/// `KernelMode` while holding user-supplied pointers or handles bypasses
+/// probe and access checks (`SVC-6`).
+pub(crate) unsafe fn set_previous_mode(mode: i8) -> i8 {
     let me = current();
     if me.is_null() {
         return nk_ntabi::io::KERNEL_MODE;
@@ -517,14 +536,16 @@ pub fn set_previous_mode(mode: i8) -> i8 {
 /// `ctx` encodes the saved `KPROCESSOR_MODE` (`i8`) in its low byte.
 unsafe fn restore_previous_mode_unwind(ctx: *mut core::ffi::c_void) {
     let saved = (ctx.addr() as u8) as i8;
-    set_previous_mode(saved);
+    // SAFETY: restoring the thread's prior `PreviousMode` on SEH unwind.
+    unsafe { set_previous_mode(saved) };
 }
 
 /// Switch `KTHREAD.PreviousMode` to `KernelMode`, execute `work` behind an SEH
 /// [`Guard::Undo`](super::seh::Guard::Undo) frame, and restore the previous mode
 /// on both normal return and SEH unwind (SEC-2).
 pub fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R {
-    let saved = set_previous_mode(nk_ntabi::io::KERNEL_MODE);
+    // SAFETY: paired with restore below and via SEH undo frame.
+    let saved = unsafe { set_previous_mode(nk_ntabi::io::KERNEL_MODE) };
     // SAFETY: `restore_previous_mode_unwind` restores `saved` if SEH unwinds.
     let result = unsafe {
         super::seh::with_undo(
@@ -533,30 +554,9 @@ pub fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R {
             work,
         )
     };
-    set_previous_mode(saved);
+    // SAFETY: restoring the thread's prior `PreviousMode`.
+    unsafe { set_previous_mode(saved) };
     result
-}
-
-/// RAII guard that switches `KTHREAD.PreviousMode` for the current
-/// scope and restores the prior value on drop.
-pub struct PreviousModeGuard {
-    old: i8,
-}
-
-impl PreviousModeGuard {
-    /// Switch `PreviousMode` to `mode`.
-    #[allow(dead_code)]
-    pub fn enter(mode: i8) -> Self {
-        Self {
-            old: set_previous_mode(mode),
-        }
-    }
-}
-
-impl Drop for PreviousModeGuard {
-    fn drop(&mut self) {
-        set_previous_mode(self.old);
-    }
 }
 
 /// [`ExGetPreviousMode`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exgetpreviousmode):
@@ -621,13 +621,17 @@ fn stack_pointer() -> u64 {
 /// check look. Gives `fresh` back if the thread runs on as many as it
 /// may. The counts are read and changed at `DISPATCH_LEVEL`, so an APC
 /// that expands the stack in between finds them whole.
-pub fn push_segment(fresh: Stack) -> Result<(), Stack> {
+/// # Safety
+/// `fresh` must be a valid kernel stack allocated by `mm::stack::alloc` and
+/// exclusively owned by the calling thread until popped via
+/// [`pop_segment`] / [`pop_segment_returning`] (`KE-2`).
+pub unsafe fn push_segment(fresh: Stack) -> Result<(), Stack> {
     let me = current();
     let sp = stack_pointer();
     // SAFETY: the running thread, which alone changes its segments; at
     // DISPATCH_LEVEL nothing else runs on it meanwhile.
     let (pushed, dead) = unsafe {
-        let old = irql::raise(irql::DISPATCH_LEVEL);
+        let _irql = irql::raise_to(irql::DISPATCH_LEVEL);
         let dead = reap_stranded(me, sp);
         let in_use = usize::from((*me).segments_in_use);
         let pushed = in_use < MAX_SEGMENTS;
@@ -637,7 +641,6 @@ pub fn push_segment(fresh: Stack) -> Result<(), Stack> {
             (*me).segments_in_use += 1;
             publish_stack(me, fresh);
         }
-        irql::lower(old);
         (pushed, dead)
     };
     dead.free();
@@ -652,13 +655,18 @@ pub fn push_segment(fresh: Stack) -> Result<(), Stack> {
 /// Pop the top expanded-stack segment and return it when `!unwinding` so
 /// callers that lent a pre-allocated segment (e.g. `CalloutStackPool`) can
 /// recycle it instead of freeing it.
-pub fn pop_segment_returning(unwinding: bool) -> Option<mm::stack::Stack> {
+///
+/// # Safety
+/// Must pair with a prior [`push_segment`] on the running thread, and when
+/// `!unwinding` the thread must already have switched back off the popped
+/// segment (`KE-2`).
+pub unsafe fn pop_segment_returning(unwinding: bool) -> Option<mm::stack::Stack> {
     let me = current();
     let sp = stack_pointer();
     // SAFETY: the running thread, which alone changes its segments; at
     // DISPATCH_LEVEL nothing else runs on it meanwhile.
     let (segment, dead) = unsafe {
-        let old = irql::raise(irql::DISPATCH_LEVEL);
+        let _irql = irql::raise_to(irql::DISPATCH_LEVEL);
         (*me).segments_in_use -= 1;
         let segment = (*me).segments[usize::from((*me).segments_in_use)];
         publish_stack(me, active_stack(me));
@@ -670,15 +678,19 @@ pub fn pop_segment_returning(unwinding: bool) -> Option<mm::stack::Stack> {
             (*me).stranded[left] = segment;
             (*me).stranded_count += 1;
         }
-        irql::lower(old);
         (segment, dead)
     };
     dead.free();
     (!unwinding).then_some(segment)
 }
 
-pub fn pop_segment(unwinding: bool) {
-    if let Some(segment) = pop_segment_returning(unwinding) {
+/// Pop and free the top expanded-stack segment (`KE-2`).
+///
+/// # Safety
+/// As [`pop_segment_returning`].
+pub unsafe fn pop_segment(unwinding: bool) {
+    // SAFETY: per caller contract.
+    if let Some(segment) = unsafe { pop_segment_returning(unwinding) } {
         // SAFETY: kernel stack is no longer in use by any thread or CPU.
         unsafe { mm::stack::free(segment) };
     }
@@ -774,10 +786,13 @@ unsafe fn publish_stack(me: *mut Thread, stack: Stack) {
         field::<u64>(me, layout::STACK_BASE).write(stack.top);
         field::<u64>(me, layout::STACK_LIMIT).write(stack.base);
     }
-    arch::set_kernel_stack(stack.base, eff_top);
+    // SAFETY: `stack` is the running thread's live kernel stack.
+    unsafe { arch::set_kernel_stack(stack.base, eff_top) };
 }
 
-fn set_current(thread: *mut Thread) {
+/// # Safety
+/// `thread` must point to a live `Thread` that is now running on this processor (`KE-14`).
+unsafe fn set_current(thread: *mut Thread) {
     // SAFETY: the field is this processor's, an aligned pointer; drivers
     // read it but never write it.
     unsafe {
@@ -823,6 +838,7 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         (&raw mut (*thread).force_iret).write(false);
         (&raw mut (*thread).callback_frame).write(core::ptr::null_mut());
         (&raw mut (*thread).callback_rsp0).write(0);
+        (&raw mut (*thread).pending_cb_return).write(AtomicU64::new(0));
         (&raw mut (*thread).suspend_count).write(AtomicU32::new(0));
         (&raw mut (*thread).queue).write(AtomicPtr::new(core::ptr::null_mut()));
         (&raw mut (*thread).queue_link).write(nk_ntabi::ke::LIST_ENTRY {
@@ -846,6 +862,10 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         (&raw mut (*thread).ready_since).write(AtomicU64::new(0));
         (&raw mut (*thread).held_passive_ranks)
             .write(core::cell::UnsafeCell::new(nk_ke::PassiveHeld::new()));
+        (&raw mut (*thread).apc_irql_stack)
+            .write(core::cell::UnsafeCell::new(nk_ke::IrqlStack::new()));
+        (&raw mut (*thread).live_guards).write(AtomicU32::new(0));
+        (&raw mut (*thread).unwind_covered).write(AtomicU32::new(0));
         (&raw mut (*thread).irp_lock).write(SpinLock::new(Rank::ThreadIrps, ()));
         let irp_head = (&raw mut (*thread).irp_list).cast::<nk_ntabi::ke::LIST_ENTRY>();
         (*irp_head).Flink = irp_head;
@@ -897,10 +917,13 @@ pub unsafe fn publish_cid(thread: *mut Thread) {
 
 /// Register `THREAD_TYPE`'s delete procedure with the object manager.
 pub fn register_object_types() {
-    ob::object::THREAD_TYPE.register_procedures(ob::object::TypeProcedures {
-        delete: Some(deleted),
-        ..Default::default()
-    });
+    // SAFETY: called once during single-threaded early boot before concurrent thread creation.
+    unsafe {
+        ob::object::THREAD_TYPE.register_procedures(ob::object::TypeProcedures {
+            delete: Some(deleted),
+            ..Default::default()
+        });
+    }
 }
 
 /// Make the context this processor is running in its idle thread. Once
@@ -916,7 +939,8 @@ pub fn init_cpu(stack: Stack) -> Result<(), &'static str> {
         .dispatcher()
         .idle
         .store(thread, Ordering::Release);
-    set_current(thread);
+    // SAFETY: `thread` is this processor's newly created idle thread.
+    unsafe { set_current(thread) };
     Ok(())
 }
 
@@ -1028,10 +1052,17 @@ pub unsafe fn set_teb(thread: *mut Thread, teb: u64) {
     }
 }
 
-/// Set/get the active syscall `KEXCEPTION_FRAME` pointer on the running thread.
+/// Set/get the active syscall `KEXCEPTION_FRAME` pointer on the running thread (`KE-2`).
+///
+/// # Safety
+/// `ef` must be `0` or the address of a live `KEXCEPTION_FRAME` on the running
+/// thread's kernel stack that outlives this active syscall frame.
 #[allow(dead_code)]
-pub fn swap_active_ef(ef: u64) -> u64 {
+pub unsafe fn swap_active_ef(ef: u64) -> u64 {
     let me = current();
+    if me.is_null() {
+        return 0;
+    }
     // SAFETY: `me` is the running thread; only this thread touches `active_ef`.
     unsafe {
         let old = (*me).active_ef;
@@ -1044,6 +1075,9 @@ pub fn swap_active_ef(ef: u64) -> u64 {
 #[allow(dead_code)]
 pub fn active_ef() -> u64 {
     let me = current();
+    if me.is_null() {
+        return 0;
+    }
     // SAFETY: `me` is the running thread.
     unsafe { (*me).active_ef }
 }
@@ -1053,14 +1087,19 @@ pub fn active_ef() -> u64 {
 #[allow(dead_code)]
 pub fn set_force_iret(v: bool) {
     let me = current();
-    // SAFETY: `me` is the running thread.
-    unsafe { (*me).force_iret = v };
+    if !me.is_null() {
+        // SAFETY: `me` is the running thread.
+        unsafe { (*me).force_iret = v };
+    }
 }
 
 /// Read and clear the `force_iret` flag on the running thread.
 #[allow(dead_code)]
 pub fn take_force_iret() -> bool {
     let me = current();
+    if me.is_null() {
+        return false;
+    }
     // SAFETY: `me` is the running thread.
     unsafe {
         let old = (*me).force_iret;
@@ -1073,8 +1112,32 @@ pub fn take_force_iret() -> bool {
 #[allow(dead_code)]
 pub fn callback_frame() -> *mut u8 {
     let me = current();
+    if me.is_null() {
+        return core::ptr::null_mut();
+    }
     // SAFETY: `me` is the running thread.
     unsafe { (*me).callback_frame }
+}
+
+/// Record a pending `NtCallbackReturn` status on the running thread so the
+/// syscall assembly exit transfers to `nk_callback_return` only after all
+/// inner Rust frames have returned cleanly (`ARCH-17`).
+pub fn set_pending_callback_return(status: nk_ntabi::status::NTSTATUS) {
+    let me = current();
+    let encoded = (1u64 << 32) | u64::from(status as u32);
+    // SAFETY: `me` is the running thread.
+    unsafe { (*me).pending_cb_return.store(encoded, Ordering::Release) };
+}
+
+/// Consume any pending `NtCallbackReturn` status recorded on the running thread.
+pub fn take_pending_callback_return() -> Option<nk_ntabi::status::NTSTATUS> {
+    let me = current();
+    if me.is_null() {
+        return None;
+    }
+    // SAFETY: `me` is the running thread.
+    let raw = unsafe { (*me).pending_cb_return.swap(0, Ordering::AcqRel) };
+    (raw != 0).then_some((raw as u32) as nk_ntabi::status::NTSTATUS)
 }
 
 /// Set the active `KeUserModeCallback` frame pointer on the running thread.
@@ -1350,22 +1413,112 @@ pub fn drain_shadow_pins(mut f: impl FnMut(usize, usize)) {
     }
 }
 
-/// Access the current thread's held passive-lock rank stack, or return `None`
-/// before threading is initialized. Disables interrupts briefly around the
-/// stack mutation so a special kernel APC or interrupt cannot re-enter while
-/// `&mut PassiveHeld` is live.
-pub fn with_passive_ranks<R>(f: impl FnOnce(&mut nk_ke::PassiveHeld) -> R) -> Option<R> {
+/// Private helper to operate on the running thread's `held_passive_ranks`
+/// without exposing `&mut PassiveHeld` to arbitrary re-entrant closures (`KE-3`).
+fn with_passive_ranks_inner<R>(f: impl FnOnce(&mut nk_ke::PassiveHeld) -> R) -> Option<R> {
     let me = current();
     if me.is_null() {
         return None;
     }
-    let saved = arch::interrupts_off();
+    let _irq = arch::InterruptsOff::new();
     // SAFETY: `me` is the running `Thread` on this processor, interrupts are
-    // disabled so neither an APC nor an ISR can re-enter on this CPU, and only
-    // the running thread accesses its own `held_passive_ranks`.
-    let out = f(unsafe { &mut *(*me).held_passive_ranks.get() });
-    arch::interrupts_restore(saved);
-    Some(out)
+    // disabled so neither an APC nor an ISR can re-enter on this CPU, and `f`
+    // is a fixed leaf operation inside this module (never re-entrant).
+    Some(f(unsafe { &mut *(*me).held_passive_ranks.get() }))
+}
+
+/// Record acquisition of passive lock `id` at `rank` on the running thread (`KE-3`).
+pub fn passive_ranks_enter(id: usize, rank: u8) -> Option<Result<(), nk_ke::PassiveViolation>> {
+    with_passive_ranks_inner(|h| h.acquire(id, rank))
+}
+
+/// Record release of passive lock `id` on the running thread (`KE-3`).
+pub fn passive_ranks_leave(id: usize) {
+    let _ = with_passive_ranks_inner(|h| h.release(id));
+}
+
+/// Whether the running thread currently holds ranked passive lock `id` (`KE-3`).
+pub fn passive_ranks_contains(id: usize) -> bool {
+    with_passive_ranks_inner(|h| h.contains(id)).unwrap_or(false)
+}
+
+/// Highest passive lock rank held by the running thread, or `0` if none (`KE-3`).
+pub fn passive_ranks_max_rank() -> u8 {
+    with_passive_ranks_inner(|h| h.max_rank()).unwrap_or(0)
+}
+
+/// Number of ranked passive locks currently held by the running thread (`KE-3`).
+pub fn passive_ranks_depth() -> usize {
+    with_passive_ranks_inner(|h| h.depth()).unwrap_or(0)
+}
+
+/// Inspect or update the running thread's `APC_LEVEL` raised-IRQL stack
+/// (`KE-9`). Returns `None` during early boot before threading starts.
+pub(super) fn with_apc_irql_stack<R>(f: impl FnOnce(&mut nk_ke::IrqlStack<16>) -> R) -> Option<R> {
+    let me = current();
+    if me.is_null() {
+        return None;
+    }
+    let _irq = arch::InterruptsOff::new();
+    // SAFETY: `me` is the running thread and interrupts are masked on this CPU.
+    Some(f(unsafe { &mut *(*me).apc_irql_stack.get() }))
+}
+
+/// Record acquisition of a thread-affine NK Rust RAII guard on the current thread (`ARCH-16`).
+#[inline]
+pub(crate) fn guard_enter() {
+    let me = current();
+    if !me.is_null() {
+        // SAFETY: `me` is the live running `Thread` on this CPU.
+        unsafe { (*me).live_guards.fetch_add(1, Ordering::Relaxed) };
+    }
+}
+
+/// Record drop of a thread-affine NK Rust RAII guard on the current thread (`ARCH-16`).
+#[inline]
+pub(crate) fn guard_leave() {
+    let me = current();
+    if !me.is_null() {
+        // SAFETY: `me` is the live running `Thread` on this CPU.
+        let prev = unsafe { (*me).live_guards.fetch_sub(1, Ordering::Relaxed) };
+        debug_assert!(prev > 0, "Thread::live_guards underflow");
+    }
+}
+
+/// Current number of live thread-affine NK Rust RAII guards on the current thread.
+#[inline]
+pub(crate) fn live_guards() -> u32 {
+    let me = current();
+    if me.is_null() {
+        0
+    } else {
+        // SAFETY: `me` is the live running `Thread`.
+        unsafe { (*me).live_guards.load(Ordering::Relaxed) }
+    }
+}
+
+/// Current SEH-covered RAII guard baseline on the current thread.
+#[inline]
+pub(crate) fn unwind_covered() -> u32 {
+    let me = current();
+    if me.is_null() {
+        0
+    } else {
+        // SAFETY: `me` is the live running `Thread`.
+        unsafe { (*me).unwind_covered.load(Ordering::Relaxed) }
+    }
+}
+
+/// Replace the current thread's SEH-covered RAII guard baseline, returning the previous value.
+#[inline]
+pub(crate) fn swap_unwind_covered(val: u32) -> u32 {
+    let me = current();
+    if me.is_null() {
+        0
+    } else {
+        // SAFETY: `me` is the live running `Thread`.
+        unsafe { (*me).unwind_covered.swap(val, Ordering::Relaxed) }
+    }
 }
 
 /// Current scheduling priority of the running thread (`0` during early boot).
@@ -1481,14 +1634,12 @@ pub unsafe fn name(thread: *mut Thread) -> alloc::vec::Vec<u16> {
 
 /// `NtWaitForAlertByThreadId`: wait on the calling thread's per-thread alert
 /// latch (used by `ntdll` SRW locks, condition variables, and `RtlWaitOnAddress`).
-pub fn wait_for_alert_by_thread_id(
-    _address: *const core::ffi::c_void,
-    timeout: crate::svc::capture::CallerIn<i64>,
-) -> nk_ntabi::status::NTSTATUS {
-    let due = match timeout.read_opt() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+pub(crate) fn wait_for_alert_by_thread_id(
+    _rq: &crate::svc::capture::Requestor<'_>,
+    _address: crate::svc::capture::UserVa,
+    timeout: crate::svc::capture::UserIn<'_, i64>,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+    let due = timeout.read_opt()?;
     let me = current();
     // SAFETY: `me` is the running thread; `tid_alert_event` is an initialized `KEVENT`.
     // Always use `USER_MODE` so process termination (`request_terminate`) wakes
@@ -1501,29 +1652,26 @@ pub fn wait_for_alert_by_thread_id(
             false,
         )
     };
-    if st == 0 {
+    Ok(if st == 0 {
         nk_ntabi::status::STATUS_ALERTED
     } else {
         st as nk_ntabi::status::NTSTATUS
-    }
+    })
 }
 
 /// `NtAlertThreadByThreadId`: signal the target thread's per-thread alert latch.
-#[allow(non_snake_case)]
-pub extern "C" fn NtAlertThreadByThreadId(
-    thread_id: *mut core::ffi::c_void,
-) -> nk_ntabi::status::NTSTATUS {
+pub(crate) fn alert_thread_by_thread_id(
+    _rq: &crate::svc::capture::Requestor<'_>,
+    thread_id: crate::svc::capture::UserVa,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
     let tid = thread_id.addr() as u64;
-    let target = match crate::ps::cid::lookup_thread(tid) {
-        Ok(t) => t,
-        Err(st) => return st,
-    };
+    let target = crate::ps::cid::lookup_thread(tid)?;
     let th = target.as_ptr();
     // SAFETY: `target` holds a live `ETHREAD` reference.
     unsafe {
         super::wait::KeSetEvent(&raw mut (*th).tid_alert_event, 0, 0);
     }
-    nk_ntabi::status::STATUS_SUCCESS
+    Ok(nk_ntabi::status::STATUS_SUCCESS)
 }
 
 /// Start a thread from [`create_unstarted`]. Publishes the thread into
@@ -1610,7 +1758,7 @@ fn new_thread(
     unsafe {
         (&raw mut (*thread).entry).write(Some(entry));
         (&raw mut (*thread).argument).write(argument);
-        field::<u64>(thread, layout::START_ADDRESS).write(entry as usize as u64);
+        field::<u64>(thread, layout::START_ADDRESS).write(entry as *const () as usize as u64);
         field::<u64>(thread, layout::AFFINITY).write(allowed);
         field::<u64>(thread, layout::USER_AFFINITY).write(allowed);
         field::<u32>(thread, layout::IDEAL_PROCESSOR).write(ideal as u32);
@@ -1825,10 +1973,9 @@ pub fn sleep() {
 /// `thread` is live, on no queue, and not running (or about to stop:
 /// `swap_busy` set).
 pub unsafe fn make_ready(thread: *mut Thread) {
-    let old = irql::current();
-    if old < irql::DISPATCH_LEVEL {
-        arch::set_irql(irql::DISPATCH_LEVEL);
-    }
+    // May already be above `DISPATCH_LEVEL` when called from an ISR.
+    let _irql =
+        (irql::current() < irql::DISPATCH_LEVEL).then(|| irql::raise_to(irql::DISPATCH_LEVEL));
     // SAFETY: per the contract; on no queue, the thread is the caller's.
     let processor = unsafe {
         let prio = priority(thread);
@@ -1865,7 +2012,7 @@ pub unsafe fn make_ready(thread: *mut Thread) {
     } else {
         arch::ipi_send(processor);
     }
-    arch::set_irql(old);
+    drop(_irql);
 }
 
 /// Whether this processor has been asked to reconsider what it runs.
@@ -2287,14 +2434,16 @@ extern "C" fn start() -> ! {
     arch::enable_interrupts();
     after_switch();
     super::apc::switched_in();
-    arch::set_irql(irql::PASSIVE_LEVEL);
+    // SAFETY: new thread starts execution at `PASSIVE_LEVEL` after initial switch-in.
+    unsafe { arch::set_irql(irql::PASSIVE_LEVEL) };
     let me = current();
     // SAFETY: `me` is the running thread; these were written at creation.
     let (entry, argument) = unsafe { ((*me).entry, (*me).argument) };
     if let Some(entry) = entry {
         entry(argument);
     }
-    exit()
+    // SAFETY: thread entry returned cleanly; no Rust guards or stack frames remain live.
+    unsafe { exit() }
 }
 
 /// Let threads of this thread's priority or above run, if any are ready.
@@ -2328,7 +2477,8 @@ fn hold_processor(what: &str) -> u8 {
     if unsafe { (*current()).idle } {
         crate::kd::bugcheck(format_args!("{what} on a processor's idle thread"));
     }
-    arch::set_irql(irql::DISPATCH_LEVEL);
+    // SAFETY: `hold_processor` verified `old <= DISPATCH_LEVEL`; restored by `set_affinity`.
+    unsafe { arch::set_irql(irql::DISPATCH_LEVEL) };
     old
 }
 
@@ -2365,7 +2515,8 @@ fn set_affinity(affinity: u64, ideal: Option<u32>, old: u8) {
             arch::self_interrupt(arch::DPC.0);
         }
     }
-    arch::set_irql(old);
+    // SAFETY: restoring IRQL saved by `hold_processor` after affinity migration.
+    unsafe { arch::set_irql(old) };
 }
 
 /// [`KeSetSystemAffinityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetsystemaffinitythread):
@@ -2444,7 +2595,8 @@ pub unsafe extern "C" fn KeSetSystemGroupAffinityThread(
     };
     match new {
         Some(mask) => set_affinity(mask, None, old),
-        None => arch::set_irql(old),
+        // SAFETY: restoring IRQL saved by `hold_processor` when affinity did not change.
+        None => unsafe { arch::set_irql(old) },
     }
     if !previous.is_null() {
         // SAFETY: per the contract.
@@ -2503,14 +2655,25 @@ pub unsafe extern "C" fn KeRevertToUserGroupAffinityThread(previous: *mut GROUP_
 
 /// Active `KQUEUE` currently counting the calling thread toward `CurrentCount`.
 pub fn active_queue() -> *mut nk_ntabi::ke::KQUEUE {
-    // SAFETY: `current()` is always live for the calling thread.
-    unsafe { (*current()).queue.load(Ordering::Acquire) }
+    let me = current();
+    if me.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `me` is the live running thread.
+    unsafe { (*me).queue.load(Ordering::Acquire) }
 }
 
-/// Record the calling thread's active `KQUEUE` association.
-pub fn set_active_queue(queue: *mut nk_ntabi::ke::KQUEUE) {
-    // SAFETY: `current()` is always live for the calling thread.
-    unsafe { (*current()).queue.store(queue, Ordering::Release) };
+/// Record the calling thread's active `KQUEUE` association (`KE-2`).
+///
+/// # Safety
+/// `queue` must be null or point to a live `KQUEUE` whose `ObjectLock` guards
+/// this thread's membership until cleared or `KeRundownQueue` detaches it.
+pub unsafe fn set_active_queue(queue: *mut nk_ntabi::ke::KQUEUE) {
+    let me = current();
+    if !me.is_null() {
+        // SAFETY: `me` is the live running thread.
+        unsafe { (*me).queue.store(queue, Ordering::Release) };
+    }
 }
 
 /// Pointer to the calling thread's `queue_link` entry (owned by `ke::queue`
@@ -2535,14 +2698,34 @@ pub unsafe fn clear_queue_from_link(link: *mut nk_ntabi::ke::LIST_ENTRY) {
 }
 
 /// End the calling thread.
-pub fn exit() -> ! {
+///
+/// # Safety
+/// The caller must hold zero live NK RAII guards (`live_guards() == 0`),
+/// zero processor spinlock guards, zero ranked passive locks, zero active
+/// `KeUserModeCallback` frames (`callback_frame().is_null()`), and zero
+/// stack-linked objects on any live Rust frame above this call, because
+/// `exit()` switches away permanently without running destructors (`KE-8`, `ARCH-7`).
+pub unsafe fn exit() -> ! {
     irql::expect_passive("thread exit");
+    let live = live_guards();
+    let spin = arch::percpu().spin_guard_depth();
+    let passive = passive_ranks_depth();
+    let apc_irql = with_apc_irql_stack(|s| s.depth()).unwrap_or(0);
+    let cb_active = !callback_frame().is_null();
+    if live != 0 || spin != 0 || passive != 0 || apc_irql != 0 || cb_active {
+        crate::kd::bugcheck(format_args!(
+            "0x00000139 KERNEL_SECURITY_CHECK_FAILURE: thread::exit with live state \
+             (live_guards={live}, spin_guards={spin}, passive_ranks={passive}, \
+              apc_irql={apc_irql}, callback_active={cb_active})"
+        ));
+    }
     crate::svc::shadow::on_thread_exit();
     super::queue::thread_exit();
     // SAFETY: cancelling any IRPs queued to this exiting thread at PASSIVE_LEVEL.
     unsafe { crate::io::irp::cancel_thread_irps(current().cast()) };
     super::apc::rundown();
-    arch::set_irql(irql::DISPATCH_LEVEL);
+    // SAFETY: raising to `DISPATCH_LEVEL` for final thread exit into dispatcher.
+    unsafe { arch::set_irql(irql::DISPATCH_LEVEL) };
     dispatch(Leaving::Exit);
     unreachable!("a thread that exited ran again")
 }

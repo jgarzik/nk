@@ -151,8 +151,11 @@ pub unsafe extern "C" fn ExpInterlockedPopEntrySList(
             };
             let first = first as *mut SLIST_ENTRY;
             // Perhaps no longer on the list, nor even an entry: see the
-            // top of the file. The swap decides.
-            let next = (&raw const (*first).Next).read_volatile();
+            // top of the file. Entries are 16-byte aligned, so an atomic
+            // relaxed load avoids a Rust data race if another CPU pops and
+            // reuses `first` concurrently; the CAS below decides.
+            let next = core::sync::atomic::AtomicPtr::from_ptr(&raw mut (*first).Next)
+                .load(core::sync::atomic::Ordering::Relaxed);
             if swap(header, old, slist::pop(old, next as u64)) {
                 return first;
             }

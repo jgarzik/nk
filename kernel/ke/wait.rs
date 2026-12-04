@@ -318,7 +318,8 @@ pub unsafe fn wait_objects_as(
     if old > irql::DISPATCH_LEVEL {
         must_be_able_to_block(old);
     }
-    arch::set_irql(irql::DISPATCH_LEVEL);
+    // SAFETY: `wait` checked `old <= DISPATCH_LEVEL`; dispatcher wait loop runs at `DISPATCH_LEVEL`.
+    unsafe { arch::set_irql(irql::DISPATCH_LEVEL) };
     let me = thread::current();
     // SAFETY: the running thread.
     let register = unsafe { thread::wait_register(me) };
@@ -366,8 +367,8 @@ pub unsafe fn wait_objects_as(
             {
                 if alertable_wait_begins(me, mode) {
                     let _ = register.claim(STATUS_ALERTED);
-                } else if mode == nk_ntabi::io::USER_MODE && !super::apc::user_queue_empty(me) {
-                    super::apc::set_user_pending(me);
+                } else if mode == nk_ntabi::io::USER_MODE && !super::apc::user_queue_empty() {
+                    super::apc::set_user_pending();
                     let _ = register.claim(nk_ntabi::status::STATUS_USER_APC as u32);
                 }
             }
@@ -473,6 +474,8 @@ pub unsafe fn wait_objects_as(
                 // was. A wait entered above PASSIVE_LEVEL, ended by an
                 // APC queued as it began, just waits again.
                 if old == irql::PASSIVE_LEVEL {
+                    // Temporarily drop from `DISPATCH_LEVEL` to `APC_LEVEL` to
+                    // deliver a kernel APC inside the wait loop, then raise back.
                     arch::set_irql(nk_ntabi::pcr::APC_LEVEL);
                     super::apc::deliver();
                     arch::set_irql(irql::DISPATCH_LEVEL);
@@ -489,7 +492,8 @@ pub unsafe fn wait_objects_as(
     };
     // SAFETY: `me` is the running thread.
     unsafe { thread::set_wait_status(me, status) };
-    arch::set_irql(old);
+    // SAFETY: restoring IRQL saved on entry to `wait`.
+    unsafe { arch::set_irql(old) };
     status
 }
 
@@ -521,39 +525,35 @@ pub unsafe fn init_thread(thread: *mut thread::Thread) {
 
 /// [`NtDelayExecution`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kedelayexecutionthread):
 /// sleep for `delay_interval` (negative = relative 100ns, positive = absolute).
-pub fn delay_execution(
+pub(crate) fn delay_execution(
+    rq: &crate::svc::capture::Requestor<'_>,
     alertable: u8,
-    delay_interval: crate::svc::capture::CallerIn<i64>,
-) -> nk_ntabi::status::NTSTATUS {
-    let mode = delay_interval.mode();
-    let interval = match delay_interval.read() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+    delay_interval: crate::svc::capture::UserIn<'_, i64>,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+    let interval = delay_interval.read()?;
     if interval == 0 {
-        if alertable != 0
-            && mode == nk_ntabi::io::USER_MODE
-            && !super::apc::user_queue_empty(thread::current())
-        {
-            super::apc::set_user_pending(thread::current());
-            return nk_ntabi::status::STATUS_USER_APC;
+        if alertable != 0 && rq.is_user() && !super::apc::user_queue_empty() {
+            super::apc::set_user_pending();
+            return Ok(nk_ntabi::status::STATUS_USER_APC);
         }
         thread::yield_now();
-        return 0;
+        return Ok(0);
     }
     // SAFETY: no dispatcher object waited on; `interval` is a valid timeout.
-    let status = unsafe { wait_as(None, Some(interval), mode, alertable != 0) };
-    if status == STATUS_TIMEOUT {
+    let status = unsafe { wait_as(None, Some(interval), rq.raw_mode(), alertable != 0) };
+    Ok(if status == STATUS_TIMEOUT {
         0
     } else {
         status as nk_ntabi::status::NTSTATUS
-    }
+    })
 }
 
 /// `NtYieldExecution`: yield the current processor timeslice.
-pub extern "C" fn NtYieldExecution() -> nk_ntabi::status::NTSTATUS {
+pub(crate) fn yield_execution(
+    _rq: &crate::svc::capture::Requestor<'_>,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
     thread::yield_now();
-    0
+    Ok(0)
 }
 
 /// [`KeInitializeEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializeevent).
@@ -1560,7 +1560,9 @@ mod embedded_tests {
             _: *mut c_void,
         ) {
             if !lowered.is_null() {
-                arch::set_irql(irql::PASSIVE_LEVEL);
+                // SAFETY: negative test intentionally drops IRQL inside a DPC to
+                // verify the dispatcher still catches blocking in a DPC.
+                unsafe { arch::set_irql(irql::PASSIVE_LEVEL) };
             }
             wait_event(&EVENT, None);
         }

@@ -200,14 +200,14 @@ pub unsafe extern "C" fn ExReleaseSpinLockExclusive(lock: *mut EX_SPIN_LOCK, old
 /// # Safety
 /// `lock` points to an initialised `KSPIN_LOCK`.
 unsafe fn interlocked<R>(lock: *mut KSPIN_LOCK, change: impl FnOnce() -> R) -> R {
-    let old = irql::raise(irql::HIGH_LEVEL);
-    // SAFETY: per the contract.
-    unsafe { kspin::KeAcquireSpinLockAtDpcLevel(lock) };
-    let result = change();
-    // SAFETY: taken above.
-    unsafe { kspin::KeReleaseSpinLockFromDpcLevel(lock) };
-    irql::lower(old);
-    result
+    irql::at(irql::HIGH_LEVEL, || {
+        // SAFETY: per the contract.
+        unsafe { kspin::KeAcquireSpinLockAtDpcLevel(lock) };
+        let result = change();
+        // SAFETY: taken above.
+        unsafe { kspin::KeReleaseSpinLockFromDpcLevel(lock) };
+        result
+    })
 }
 
 /// [`ExInterlockedInsertHeadList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinterlockedinsertheadlist):

@@ -23,6 +23,9 @@ pub struct EXCEPTION_RECORD {
     pub ExceptionRecord: *mut EXCEPTION_RECORD,
     pub ExceptionAddress: *mut c_void,
     pub NumberParameters: u32,
+    /// Explicit alignment padding (`__unusedAlignment` in WDK `EXCEPTION_RECORD64`),
+    /// preventing kernel stack bytes at `0x1C..0x20` from leaking on user copy.
+    pub __unusedAlignment: u32,
     pub ExceptionInformation: [u64; EXCEPTION_MAXIMUM_PARAMETERS],
 }
 
@@ -470,8 +473,54 @@ const _: () = {
     assert!(size_of::<EXCEPTION_RECORD>() == 0x98);
     assert!(offset_of!(EXCEPTION_RECORD, ExceptionAddress) == 0x10);
     assert!(offset_of!(EXCEPTION_RECORD, NumberParameters) == 0x18);
+    assert!(offset_of!(EXCEPTION_RECORD, __unusedAlignment) == 0x1C);
     assert!(offset_of!(EXCEPTION_RECORD, ExceptionInformation) == 0x20);
     assert!(size_of::<EXCEPTION_POINTERS>() == 16);
     assert!(size_of::<M128A>() == 16);
     assert!(size_of::<SCOPE_RECORD>() == 16);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::{offset_of, size_of, size_of_val};
+
+    /// `EXCEPTION_RECORD` is copied directly to user stacks on exception
+    /// delivery; every byte must be covered by an explicit field (no implicit
+    /// padding that would leak kernel stack bytes).
+    #[test]
+    fn exception_record_has_no_implicit_padding() {
+        let rec = EXCEPTION_RECORD {
+            ExceptionCode: 0,
+            ExceptionFlags: 0,
+            ExceptionRecord: core::ptr::null_mut(),
+            ExceptionAddress: core::ptr::null_mut(),
+            NumberParameters: 0,
+            __unusedAlignment: 0,
+            ExceptionInformation: [0; EXCEPTION_MAXIMUM_PARAMETERS],
+        };
+        let EXCEPTION_RECORD {
+            ExceptionCode,
+            ExceptionFlags,
+            ExceptionRecord,
+            ExceptionAddress,
+            NumberParameters,
+            __unusedAlignment,
+            ExceptionInformation,
+        } = rec;
+        let field_bytes = size_of_val(&ExceptionCode)
+            + size_of_val(&ExceptionFlags)
+            + size_of_val(&ExceptionRecord)
+            + size_of_val(&ExceptionAddress)
+            + size_of_val(&NumberParameters)
+            + size_of_val(&__unusedAlignment)
+            + size_of_val(&ExceptionInformation);
+        assert_eq!(
+            field_bytes,
+            size_of::<EXCEPTION_RECORD>(),
+            "EXCEPTION_RECORD has implicit padding between NumberParameters ({:#x}) and ExceptionInformation ({:#x})",
+            offset_of!(EXCEPTION_RECORD, NumberParameters),
+            offset_of!(EXCEPTION_RECORD, ExceptionInformation),
+        );
+    }
+}

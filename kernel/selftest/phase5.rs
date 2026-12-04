@@ -4,6 +4,8 @@
 //! USB 3.0 + HID keyboard hotplug (`usbxhci`..`kbdclass`) all running together
 //! in one boot, followed by clean shutdown and offline `fatdisk.py` verification.
 
+#![deny(unsafe_code)]
+
 use crate::ldr;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;

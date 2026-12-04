@@ -378,8 +378,13 @@ nk_user_stub_cb_main:
     cmp r15, rax
     jne 9f
     mov dword ptr [r12 + 0x28], 1
+    // 3. ARCH-7 regression: shadow syscall 0x1002 enters KeUserModeCallback(api=3),
+    //    where Ring 3 invokes NtTerminateThread(0, 0). The callback must unwind
+    //    cleanly to the outer kernel frame (running its Rust Drop) before exit.
+    mov eax, 0x1002
+    syscall
 9:
-    // Exit thread cleanly: NtTerminateThread(0, 0).
+    // Fallback exit thread cleanly: NtTerminateThread(0, 0).
     xor r10d, r10d
     xor edx, edx
     mov eax, 83                         // nr::NtTerminateThread
@@ -404,6 +409,8 @@ nk_user_stub_cb_dispatch:
     je 1f
     cmp eax, 2
     je 2f
+    cmp eax, 3
+    je 3f
     jmp 8f
 
 1:  // Depth-1 callback (ApiNumber == 1):
@@ -447,6 +454,13 @@ nk_user_stub_cb_dispatch:
     mov edx, 8
     xor r8d, r8d
     mov eax, 5                          // nr::NtCallbackReturn
+    syscall
+    ud2
+
+3:  // ARCH-7 callback (ApiNumber == 3): terminate current thread inside callback.
+    xor r10d, r10d
+    xor edx, edx
+    mov eax, 83                         // nr::NtTerminateThread
     syscall
     ud2
 
@@ -704,6 +718,9 @@ nk_user_stub_cb_main:
     b.ne 9f
     mov w0, #1
     str w0, [x19, #0x28]
+    // 3. ARCH-7 regression: shadow syscall 0x1002 enters KeUserModeCallback(api=3),
+    //    where EL0 invokes NtTerminateThread(0, 0).
+    svc #0x1002
 9:
     mov x0, xzr
     mov x1, xzr
@@ -728,6 +745,8 @@ nk_user_stub_cb_dispatch:
     b.eq 1f
     cmp w2, #2
     b.eq 2f
+    cmp w2, #3
+    b.eq 3f
     b 8f
 
 1:  // Depth-1 callback (ApiNumber == 1):
@@ -765,6 +784,12 @@ nk_user_stub_cb_dispatch:
     mov x1, #8
     mov x2, xzr
     svc #5                              // nr::NtCallbackReturn
+    brk #0
+
+3:  // ARCH-7 callback (ApiNumber == 3): terminate current thread inside callback.
+    mov x0, xzr
+    mov x1, xzr
+    svc #83                             // nr::NtTerminateThread
     brk #0
 
 8:  // Error fallback: return STATUS_UNSUCCESSFUL via NtCallbackReturn.
@@ -1043,11 +1068,14 @@ nk_user_stub_cb_end:
                         nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_GUARD,
                     )
                 };
-                let st_flush = crate::mm::vm::NtFlushInstructionCache(
-                    nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                    core::ptr::with_exposed_provenance(CODE_VA as usize),
-                    64,
-                );
+                // SAFETY: valid user address for instruction cache flush.
+                let st_flush = unsafe {
+                    crate::svc::nt::NtFlushInstructionCache(
+                        nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                        core::ptr::with_exposed_provenance(CODE_VA as usize),
+                        64,
+                    )
+                };
                 // SAFETY: detaching from `proc`.
                 unsafe {
                     process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
@@ -1547,10 +1575,10 @@ nk_user_stub_cb_end:
                     let proc = crate::ps::process::PsGetCurrentProcess();
                     let sp = crate::ps::process::address_space(proc)
                         .ok_or("no address space in lock residency check")?;
-                    let _g = sp.lock();
+                    let g = sp.lock();
                     nk_mm::pt::Arch::present(
                         &crate::arch::pt_arch(),
-                        sp.read_pte(dz_base.addr() as u64),
+                        g.read_pte(dz_base.addr() as u64),
                     )
                 };
                 if !present_after_lock {
@@ -2647,33 +2675,75 @@ nk_user_stub_cb_end:
             0x2200_0000_0000_0000usize | (got as usize)
         }
 
-        // Place the synthetic 2-entry compacted shadow table in static kernel data
+        static CB_TERM_DROPPED: AtomicU32 = AtomicU32::new(0);
+        static CB_TERM_STATUS: AtomicU32 = AtomicU32::new(0);
+        CB_TERM_DROPPED.store(0, Ordering::SeqCst);
+        CB_TERM_STATUS.store(0, Ordering::SeqCst);
+
+        /// Shadow service 0x1002: enters `KeUserModeCallback(api=3)` whose user
+        /// code calls `NtTerminateThread(0, 0)`. Verifies `ARCH-7`: the callback
+        /// unwinds with `STATUS_THREAD_IS_TERMINATING` so our Rust RAII drop
+        /// guard executes before the thread exits.
+        ///
+        /// # Safety
+        /// Invoked via shadow SSDT dispatch from Ring 3.
+        unsafe extern "C" fn svc_w32_terminate_in_cb() -> usize {
+            struct DropRecorder;
+            impl Drop for DropRecorder {
+                fn drop(&mut self) {
+                    CB_TERM_DROPPED.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            let _guard = DropRecorder;
+            let input: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+            let mut out_buf: *mut c_void = core::ptr::null_mut();
+            let mut out_len: u32 = 0;
+            // SAFETY: valid kernel input/output pointers inside Ring 3 syscall.
+            let st = unsafe {
+                arch::KeUserModeCallback(
+                    3,
+                    (&raw const input).cast(),
+                    8,
+                    &raw mut out_buf,
+                    &raw mut out_len,
+                )
+            };
+            CB_TERM_STATUS.store(st as u32, Ordering::SeqCst);
+            st as u32 as usize
+        }
+
+        // Place the synthetic 3-entry compacted shadow table in static kernel data
         // so the signed 28-bit `(handler - table_base) << 4` offset stays within
         // the kernel image's address range (unlike a kernel stack local at 0xFFFF_F880...).
-        static TEST_SHADOW_TABLE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+        static TEST_SHADOW_TABLE: [AtomicU32; 3] =
+            [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
         let table_ptr = (&raw const TEST_SHADOW_TABLE).cast::<u32>();
         let table_base = table_ptr.addr() as isize;
         let d0 = (svc_w32_depth1 as *const () as usize as isize) - table_base;
         let d1 = (svc_w32_depth2 as *const () as usize as isize) - table_base;
+        let d2 = (svc_w32_terminate_in_cb as *const () as usize as isize) - table_base;
         assert!(
-            (-0x0800_0000..0x0800_0000).contains(&d0) && (-0x0800_0000..0x0800_0000).contains(&d1),
+            (-0x0800_0000..0x0800_0000).contains(&d0)
+                && (-0x0800_0000..0x0800_0000).contains(&d1)
+                && (-0x0800_0000..0x0800_0000).contains(&d2),
             "test shadow handlers out of 28-bit relative range"
         );
         TEST_SHADOW_TABLE[0].store(((d0 as i32) << 4) as u32, Ordering::Release);
         TEST_SHADOW_TABLE[1].store((((d1 as i32) << 4) | 2) as u32, Ordering::Release);
-        let arg_table: [u8; 2] = [0, 8]; // 0 stack args, 2 stack args (8 = 2*4)
+        TEST_SHADOW_TABLE[2].store(((d2 as i32) << 4) as u32, Ordering::Release);
+        let arg_table: [u8; 3] = [0, 8, 0]; // 0 stack args, 2 stack args (8 = 2*4), 0 stack args
 
         // Register Win32 callout and shadow service table 1.
         // SAFETY: `test_win32_callout` and `table_ptr`/`arg_table` are valid for registration.
         unsafe {
             PsEstablishWin32Callouts((test_win32_callout as *const ()).cast::<c_void>());
-            if KeAddSystemServiceTable(table_ptr, core::ptr::null(), 2, arg_table.as_ptr(), 1) == 0
+            if KeAddSystemServiceTable(table_ptr, core::ptr::null(), 3, arg_table.as_ptr(), 1) == 0
             {
                 win32::clear_for_test();
                 return Err("KeAddSystemServiceTable(1) failed");
             }
             // Duplicate registration on index 1 must fail.
-            if KeAddSystemServiceTable(table_ptr, core::ptr::null(), 2, arg_table.as_ptr(), 1) != 0
+            if KeAddSystemServiceTable(table_ptr, core::ptr::null(), 3, arg_table.as_ptr(), 1) != 0
             {
                 let _ = KeRemoveSystemServiceTable(1);
                 win32::clear_for_test();
@@ -2778,6 +2848,14 @@ nk_user_stub_cb_end:
             }
             if THREAD_EXIT.load(Ordering::SeqCst) != 1 {
                 return Err("Win32 thread exit callout did not fire on GUI thread exit");
+            }
+            if CB_TERM_STATUS.load(Ordering::SeqCst)
+                != nk_ntabi::status::STATUS_THREAD_IS_TERMINATING as u32
+            {
+                return Err("NtTerminateThread inside KeUserModeCallback did not unwind with STATUS_THREAD_IS_TERMINATING");
+            }
+            if CB_TERM_DROPPED.load(Ordering::SeqCst) != 1 {
+                return Err("outer kernel Drop guard did not run when thread terminated inside KeUserModeCallback");
             }
             Ok(())
         });
@@ -3200,7 +3278,9 @@ nk_user_stub_cb_end:
                     &raw mut old_p,
                 )
             };
-            let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_view);
+            // SAFETY: valid mapped view VA in current process.
+            let _ =
+                unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_view) };
             let _ = zw::ZwClose(ro_sec);
             if st_mc != STATUS_CONFLICTING_ADDRESSES {
                 return Err("MEM_COMMIT on SEC_COMMIT mapped view did not fail");
@@ -3257,7 +3337,10 @@ nk_user_stub_cb_end:
                 if unsafe { mm::user::copy(df_view.cast(), (&raw const sentinel).cast(), 8) }
                     .is_err()
                 {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view)
+                    };
                     return Err("initial RW write to data-file view failed");
                 }
                 let mut pb = df_view;
@@ -3274,7 +3357,10 @@ nk_user_stub_cb_end:
                     )
                 } != STATUS_SUCCESS
                 {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view)
+                    };
                     return Err("ZwProtectVirtualMemory(RO) on data-file view failed");
                 }
                 // Force working-set trim to demote the resident PTE back to `Prototype`.
@@ -3282,7 +3368,10 @@ nk_user_stub_cb_end:
                 let bad: u64 = 0xDEAD_BEEF_DEAD_BEEF;
                 // SAFETY: `mm::user::copy` fault-protects the write; must AV after trim!
                 if unsafe { mm::user::copy(df_view.cast(), (&raw const bad).cast(), 8) }.is_ok() {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view)
+                    };
                     return Err(
                         "write to RO data-file view SUCCEEDED after trim (M-06 regression)",
                     );
@@ -3292,10 +3381,16 @@ nk_user_stub_cb_end:
                 if unsafe { mm::user::copy((&raw mut got).cast(), df_view.cast(), 8) }.is_err()
                     || got != sentinel
                 {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view)
+                    };
                     return Err("read from RO data-file view after trim mismatched sentinel");
                 }
-                let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view);
+                // SAFETY: valid mapped view VA in current process.
+                let _ = unsafe {
+                    zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view)
+                };
                 Ok(())
             })();
             // SAFETY: owned section reference from `MmCreateSection`.
@@ -3407,30 +3502,39 @@ nk_user_stub_cb_end:
                 }
                 .is_err()
                 {
-                    let _ = zw::ZwUnmapViewOfSection(
-                        nk_ntabi::ob::Handle::from_raw(cur),
-                        img_base as *mut c_void,
-                    );
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(
+                            nk_ntabi::ob::Handle::from_raw(cur),
+                            img_base as *mut c_void,
+                        )
+                    };
                     return Err("initial fault of SEC_IMAGE .text failed");
                 }
                 let img_pa = p_space
                     .translate(text_va)
                     .ok_or("SEC_IMAGE .text not mapped after fault")?;
                 if mm::pfn::state(img_pa) != (Location::Active, 1, 1) {
-                    let _ = zw::ZwUnmapViewOfSection(
-                        nk_ntabi::ob::Handle::from_raw(cur),
-                        img_base as *mut c_void,
-                    );
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(
+                            nk_ntabi::ob::Handle::from_raw(cur),
+                            img_base as *mut c_void,
+                        )
+                    };
                     return Err("SEC_IMAGE .text frame is not PFN Active(1, 1)");
                 }
                 let _ = mm::trim::trim_pass(512, true);
                 if p_space.translate(text_va).is_some()
                     || mm::pfn::state(img_pa).0 != Location::Standby
                 {
-                    let _ = zw::ZwUnmapViewOfSection(
-                        nk_ntabi::ob::Handle::from_raw(cur),
-                        img_base as *mut c_void,
-                    );
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(
+                            nk_ntabi::ob::Handle::from_raw(cur),
+                            img_base as *mut c_void,
+                        )
+                    };
                     return Err("trimmed SEC_IMAGE .text frame did not transition to Standby");
                 }
                 let mut text_after = 0u64;
@@ -3447,16 +3551,22 @@ nk_user_stub_cb_end:
                     || p_space.translate(text_va) != Some(img_pa)
                     || mm::pfn::state(img_pa) != (Location::Active, 1, 1)
                 {
-                    let _ = zw::ZwUnmapViewOfSection(
-                        nk_ntabi::ob::Handle::from_raw(cur),
-                        img_base as *mut c_void,
-                    );
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(
+                            nk_ntabi::ob::Handle::from_raw(cur),
+                            img_base as *mut c_void,
+                        )
+                    };
                     return Err("SEC_IMAGE .text soft-fault from Standby failed");
                 }
-                let _ = zw::ZwUnmapViewOfSection(
-                    nk_ntabi::ob::Handle::from_raw(cur),
-                    img_base as *mut c_void,
-                );
+                // SAFETY: valid mapped view VA in current process.
+                let _ = unsafe {
+                    zw::ZwUnmapViewOfSection(
+                        nk_ntabi::ob::Handle::from_raw(cur),
+                        img_base as *mut c_void,
+                    )
+                };
                 drop(img_sec);
 
                 // 9b. `Pagefile` section -> fault & write -> trim -> `ModifiedNoWrite` -> soft-fault.
@@ -3504,7 +3614,10 @@ nk_user_stub_cb_end:
                 if unsafe { mm::user::copy(pf_va as *mut u8, (&raw const sentinel).cast(), 8) }
                     .is_err()
                 {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base)
+                    };
                     let _ = zw::ZwClose(pf_sec);
                     return Err("initial write to pagefile section failed");
                 }
@@ -3512,7 +3625,10 @@ nk_user_stub_cb_end:
                     .translate(pf_va)
                     .ok_or("pagefile section page not mapped after write")?;
                 if mm::pfn::state(pf_pa) != (Location::Active, 1, 1) {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base)
+                    };
                     let _ = zw::ZwClose(pf_sec);
                     return Err("pagefile section frame is not PFN Active(1, 1)");
                 }
@@ -3520,7 +3636,10 @@ nk_user_stub_cb_end:
                 if p_space.translate(pf_va).is_some()
                     || mm::pfn::state(pf_pa).0 != Location::ModifiedNoWrite
                 {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base)
+                    };
                     let _ = zw::ZwClose(pf_sec);
                     return Err("trimmed pagefile section frame did not enter ModifiedNoWrite");
                 }
@@ -3531,11 +3650,17 @@ nk_user_stub_cb_end:
                     || p_space.translate(pf_va) != Some(pf_pa)
                     || mm::pfn::state(pf_pa) != (Location::Active, 1, 1)
                 {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base)
+                    };
                     let _ = zw::ZwClose(pf_sec);
                     return Err("pagefile section soft-fault from ModifiedNoWrite failed");
                 }
-                let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base);
+                // SAFETY: valid mapped view VA in current process.
+                let _ = unsafe {
+                    zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base)
+                };
                 let _ = zw::ZwClose(pf_sec);
                 Ok(())
             })();
@@ -4537,12 +4662,13 @@ fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     use crate::arch;
-    use crate::ke::thread::{self, PreviousModeGuard};
+    use crate::ke::thread;
     use crate::ke::wait;
     use crate::mm;
     use crate::ob::object;
     use crate::ps::process;
     use crate::svc::{self, MAX_SYSCALL_ARGS, SERVICE_COUNT};
+    use crate::testhooks::PreviousModeGuard;
     use nk_mm::pt::Prot;
     use nk_ntabi::io::USER_MODE;
     use nk_ntabi::status::{STATUS_INVALID_SYSTEM_SERVICE, STATUS_NOT_IMPLEMENTED};
@@ -4846,7 +4972,10 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                 let ok =
                     unsafe { mm::user::copy(dst, page_buf.as_ptr().cast::<u8>(), mm::PAGE_SIZE) };
                 if ok.is_err() {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base)
+                    };
                     let _ = zw::ZwClose(sec);
                     let _ = zw::ZwClose(fh);
                     return Err("writing dirty page in 72 MiB RW view failed");
@@ -4863,7 +4992,10 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                     mm::user::copy(page_buf.as_mut_ptr().cast::<u8>(), src, mm::PAGE_SIZE)
                 };
                 if ok.is_err() {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base)
+                    };
                     let _ = zw::ZwClose(sec);
                     let _ = zw::ZwClose(fh);
                     return Err("reading back page from 72 MiB RW view failed");
@@ -4872,7 +5004,10 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                     || page_buf[255] != large_word(p, 255, tag)
                     || page_buf[511] != large_word(p, 511, tag)
                 {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base)
+                    };
                     let _ = zw::ZwClose(sec);
                     let _ = zw::ZwClose(fh);
                     return Err("data corruption detected after trim + mapped-page writeback");
@@ -4881,7 +5016,9 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
 
             // 3. Unmap RW view, map a 72 MiB RO view, and stream through all 18,432
             //    pages to verify clean standby trimming + reclaim.
-            let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base);
+            // SAFETY: valid mapped view VA in current process.
+            let _ =
+                unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), rw_base) };
 
             let mut ro_base: *mut c_void = core::ptr::null_mut();
             let mut ro_size: usize = VIEW_BYTES;
@@ -4913,14 +5050,19 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                 if unsafe { mm::user::copy((&raw mut w0).cast::<u8>(), src, 8) }.is_err()
                     || w0 != large_word(p, 0, tag)
                 {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_base)
+                    };
                     let _ = zw::ZwClose(sec);
                     let _ = zw::ZwClose(fh);
                     return Err("72 MiB RO view verification mismatch");
                 }
             }
 
-            let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_base);
+            // SAFETY: valid mapped view VA in current process.
+            let _ =
+                unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_base) };
             let _ = zw::ZwClose(sec);
             let _ = zw::ZwClose(fh);
             Ok(())

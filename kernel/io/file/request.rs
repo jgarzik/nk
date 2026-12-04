@@ -52,6 +52,13 @@ impl Pending {
         unsafe { irp::IoCancelIrp(self.irp) != 0 }
     }
 
+    /// Wait for the request to complete, returning `Err(IoError::NotCompleted)`
+    /// ONLY to [`super::parse`] so it can immediately bugcheck with the create
+    /// routine's name (never returning to a caller with borrowed buffers).
+    pub(super) fn wait_for_create(self) -> Result<IoResult, IoError> {
+        self.wait_inner(true)
+    }
+
     /// Wait for the request to complete, and return what it came back
     /// with: the status its system service returns on Windows, and the
     /// status block's count. The status is the dispatch routine's for
@@ -59,19 +66,32 @@ impl Pending {
     /// status of one the driver pended. They differ when the results
     /// could not be copied to a user-mode requestor: the fault is the
     /// final status, and no fault of the driver's.
-    pub fn wait(mut self) -> Result<IoResult, IoError> {
+    ///
+    /// If a buggy filter driver returns a non-`STATUS_PENDING` status after a
+    /// lower driver pended the IRP (completion event not yet set), we still
+    /// wait on the completion event before freeing the IRP and returning the
+    /// dispatch status, matching Windows I/O Manager behavior without UAF or
+    /// bugchecking the system.
+    pub fn wait(self) -> Result<IoResult, IoError> {
+        self.wait_inner(false)
+    }
+
+    fn wait_inner(mut self, for_create: bool) -> Result<IoResult, IoError> {
         let done = &raw mut self.waiting.done;
         let completed;
+        let returned_before_complete;
         // SAFETY: the event lives in `self.waiting` until this returns;
         // the IRP is the requestor's to free once it has completed, and
         // the file object's reference the request's to give up then.
         unsafe {
-            if self.dispatch_status != STATUS_PENDING && ke::wait::KeReadStateEvent(done) == 0 {
-                // The driver neither completed the request nor said it
-                // would later. It may still hold the IRP, which points
-                // at this request's results and its file: leave all be.
+            returned_before_complete =
+                self.dispatch_status != STATUS_PENDING && ke::wait::KeReadStateEvent(done) == 0;
+            if returned_before_complete && for_create {
+                // Only `parse::open` takes this branch and immediately calls
+                // `create_not_completed(..) -> !`, so `self` is never dropped
+                // while live in the driver.
                 let dispatch_status = self.dispatch_status;
-                core::mem::forget(self);
+                let _ = core::mem::ManuallyDrop::new(self);
                 return Err(IoError::NotCompleted { dispatch_status });
             }
             if (*self.irp).RequestorMode != KERNEL_MODE {
@@ -104,7 +124,7 @@ impl Pending {
                 information: self.waiting.iosb.Information,
             });
         }
-        if self.dispatch_status != completed {
+        if !returned_before_complete && self.dispatch_status != completed {
             return Err(IoError::StatusMismatch {
                 dispatch_status: self.dispatch_status,
                 completed,
@@ -115,15 +135,6 @@ impl Pending {
             information: self.waiting.iosb.Information,
         })
     }
-}
-
-/// What [`start`] owes if the dispatch routine is unwound: the critical
-/// region it called the routine in.
-///
-/// # Safety
-/// The thread is in that critical region.
-unsafe fn leave_critical_region(_: *mut c_void) {
-    ke::mutex::KeLeaveCriticalRegion();
 }
 
 /// Fill in the common requestor fields and send the IRP on behalf of
@@ -182,12 +193,10 @@ unsafe fn start_with_iosb(
         // nkc-mutex does (oracle/nkc-mutex.txt). The request goes to
         // the device it was sized for (`request`).
         let device_object = (*irp::next_location(irp)).DeviceObject;
-        let guard = Guard::Undo {
-            undo: leave_critical_region,
-            context: core::ptr::null_mut(),
-        };
         let dispatch_status =
-            ke::mutex::in_critical_region(|| irp::call_driver(device_object, irp, &guard));
+            ke::seh::drop_on_unwind(ke::mutex::CriticalRegionGuard::enter(), |_| {
+                irp::call_driver(device_object, irp, &Guard::Nothing)
+            });
         Pending {
             irp,
             waiting,
@@ -457,11 +466,9 @@ unsafe fn send_async_referenced_ex(
             event_raw,
         );
         let device_object = (*irp::next_location(irp)).DeviceObject;
-        let guard = Guard::Undo {
-            undo: leave_critical_region,
-            context: core::ptr::null_mut(),
-        };
-        let status = ke::mutex::in_critical_region(|| irp::call_driver(device_object, irp, &guard));
+        let status = ke::seh::drop_on_unwind(ke::mutex::CriticalRegionGuard::enter(), |_| {
+            irp::call_driver(device_object, irp, &Guard::Nothing)
+        });
         if sync_wait {
             if status == STATUS_PENDING {
                 let ev_ptr = if !held_event.is_null() {
@@ -675,7 +682,7 @@ pub fn read(handle: u64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
 /// Read up to `buffer.len()` bytes at byte `offset` of the file, as
 /// `NtReadFile` does when it is given a `ByteOffset`.
 pub fn read_at(handle: u64, offset: i64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
-    let buffer = Buffer::of(buffer);
+    let buffer = Buffer::of_mut(buffer);
     // SAFETY: a valid writable slice, borrowed until the request has
     // been waited for, here.
     unsafe { transfer(handle, IRP_MJ_READ, buffer, Some(offset), KERNEL_MODE) }?.wait()
@@ -963,7 +970,7 @@ fn prepare_control_params(
         _ => (input, output),
     };
     let type3 = if method == METHOD_NEITHER {
-        input.address as u64
+        input.addr() as u64
     } else {
         0
     };
@@ -1413,7 +1420,15 @@ pub(super) unsafe fn setup_device_buffer(
 pub unsafe fn read_start(handle: u64, buffer: &mut [u8]) -> Result<Pending, IoError> {
     // SAFETY: `buffer` is a valid writable slice; the rest per the
     // contract.
-    unsafe { transfer(handle, IRP_MJ_READ, Buffer::of(buffer), None, KERNEL_MODE) }
+    unsafe {
+        transfer(
+            handle,
+            IRP_MJ_READ,
+            Buffer::of_mut(buffer),
+            None,
+            KERNEL_MODE,
+        )
+    }
 }
 
 #[cfg(feature = "selftest")]
@@ -1460,7 +1475,7 @@ pub unsafe fn device_control_start(
     input: &[u8],
     output: &mut [u8],
 ) -> Result<Pending, IoError> {
-    let (input, output) = (Buffer::of(input), Buffer::of(output));
+    let (input, output) = (Buffer::of(input), Buffer::of_mut(output));
     // SAFETY: per the contract; the slices are valid for their lengths.
     unsafe {
         control(
@@ -1484,7 +1499,7 @@ pub fn fs_control(
     input: &[u8],
     output: &mut [u8],
 ) -> Result<IoResult, IoError> {
-    let (input, output) = (Buffer::of(input), Buffer::of(output));
+    let (input, output) = (Buffer::of(input), Buffer::of_mut(output));
     // SAFETY: the slices are borrowed until the request has been waited
     // for, here.
     unsafe {
@@ -1646,9 +1661,9 @@ pub unsafe fn try_fast_device_control(
     let mut call_ctx = FastIoctlCall {
         fast_fn,
         file,
-        input: core::ptr::with_exposed_provenance_mut(input.address),
+        input: input.ptr().cast(),
         input_len: input.len as u32,
-        output: core::ptr::with_exposed_provenance_mut(output.address),
+        output: output.ptr().cast(),
         output_len: output.len as u32,
         code,
         iosb: &raw mut iosb,
@@ -1702,9 +1717,11 @@ pub unsafe fn try_fast_device_control(
         if !comp_ctx.is_null() {
             // SAFETY: `comp_ctx` is a live `IO_COMPLETION_CONTEXT`.
             let (port, key) = unsafe { ((*comp_ctx).Port, (*comp_ctx).Key) };
-            if !port.is_null() {
-                // SAFETY: `port` is a live `IO_COMPLETION_TYPE` object (`IoCompletion: SafeBody`).
-                let iocp = unsafe { &*port.cast::<completion::IoCompletion>() };
+            // SAFETY: `port` is referenced by `CompletionContext`; `borrow_verified`
+            // validates `IO_COMPLETION_TYPE` (`IO-10`).
+            if let Some(iocp) = unsafe {
+                crate::ob::object::ObRef::<completion::IoCompletion>::borrow_verified(port.cast())
+            } {
                 let _ = iocp.post(key.addr(), apc_context, iosb.Status, iosb.Information);
             }
         }

@@ -144,7 +144,7 @@ pub fn prepare(_: &BootInfo) -> Result<(), &'static str> {
                 sctlr,
                 cpacr,
                 stack: 0,
-                entry: entry as extern "C" fn(u64) -> ! as usize as u64,
+                entry: (entry as extern "C" fn(u64) -> !) as *const () as usize as u64,
                 number: 0,
             });
     }
@@ -181,7 +181,10 @@ fn cpu_on(conduit: Psci, target: u64, entry: u64, context: u64) -> i64 {
 /// Wake processor `number` to run on the stack ending at `stack_top`.
 /// Returns once firmware has accepted the request; the processor reports
 /// in by itself.
-pub fn start(number: usize, stack_top: u64) -> Result<(), &'static str> {
+/// # Safety
+/// `prepare` must have been called, `cpu_prepare(number)` must have succeeded,
+/// and `stack_top` must be the top of an exclusively owned mapped stack (`ARCH-4`).
+pub unsafe fn start(number: usize, stack_top: u64) -> Result<(), &'static str> {
     let conduit = platform::get()
         .firmware
         .psci

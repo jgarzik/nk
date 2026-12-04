@@ -90,7 +90,7 @@ pub unsafe fn free(stack: Stack) {
     unsafe { release(stack, stack_pages) };
 }
 
-#[cfg(any(target_arch = "x86_64", feature = "selftest"))]
+#[allow(dead_code)]
 /// Whether `address` is in the unmapped stretch below the stack whose
 /// lowest address is `base`: where an overflowing stack lands.
 pub fn is_overflow(base: u64, address: u64) -> bool {

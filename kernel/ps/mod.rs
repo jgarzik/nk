@@ -32,68 +32,71 @@ use nk_ob::handles::Attributes;
 /// with the object manager during early boot.
 pub fn register_object_types() {
     use object::TypeProcedures;
-    object::PROCESS_TYPE.register_procedures(TypeProcedures {
-        delete: Some(process::deleted),
-        ..Default::default()
-    });
-    object::SILO_CONTEXT_PAGED_TYPE.register_procedures(TypeProcedures {
-        delete: Some(silo::context_deleted),
-        own_front: silo::CONTEXT_RECORD,
-        ..Default::default()
-    });
-    object::SILO_CONTEXT_NONPAGED_TYPE.register_procedures(TypeProcedures {
-        delete: Some(silo::context_deleted),
-        own_front: silo::CONTEXT_RECORD,
-        ..Default::default()
-    });
-    object::JOB_TYPE.register_procedures(TypeProcedures {
-        delete: Some(job::deleted),
-        close: Some(job::closing),
-        ..Default::default()
-    });
-    object::WINDOW_STATION_TYPE.register_procedures(TypeProcedures {
-        open: Some(win32::winsta::open),
-        close: Some(win32::winsta::close),
-        delete: Some(win32::winsta::delete),
-        parse: Some(win32::winsta_parse),
-        okay_to_close: Some(win32::winsta::okay_to_close),
-        ..Default::default()
-    });
-    object::DESKTOP_TYPE.register_procedures(TypeProcedures {
-        open: Some(win32::desktop::open),
-        close: Some(win32::desktop::close),
-        delete: Some(win32::desktop::delete),
-        okay_to_close: Some(win32::desktop::okay_to_close),
-        ..Default::default()
-    });
-    object::COMPOSITION_TYPE.register_procedures(TypeProcedures {
-        open: Some(win32::composition::open),
-        close: Some(win32::composition::close),
-        delete: Some(win32::composition::delete),
-        okay_to_close: Some(win32::composition::okay_to_close),
-        ..Default::default()
-    });
-    object::RAW_INPUT_MANAGER_TYPE.register_procedures(TypeProcedures {
-        open: Some(win32::raw_input::open),
-        close: Some(win32::raw_input::close),
-        delete: Some(win32::raw_input::delete),
-        okay_to_close: Some(win32::raw_input::okay_to_close),
-        ..Default::default()
-    });
-    object::CORE_MESSAGING_TYPE.register_procedures(TypeProcedures {
-        open: Some(win32::core_messaging::open),
-        close: Some(win32::core_messaging::close),
-        delete: Some(win32::core_messaging::delete),
-        okay_to_close: Some(win32::core_messaging::okay_to_close),
-        ..Default::default()
-    });
-    object::ACTIVATION_TYPE.register_procedures(TypeProcedures {
-        open: Some(win32::activation::open),
-        close: Some(win32::activation::close),
-        delete: Some(win32::activation::delete),
-        okay_to_close: Some(win32::activation::okay_to_close),
-        ..Default::default()
-    });
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
+        object::PROCESS_TYPE.register_procedures(TypeProcedures {
+            delete: Some(process::deleted),
+            ..Default::default()
+        });
+        object::SILO_CONTEXT_PAGED_TYPE.register_procedures(TypeProcedures {
+            delete: Some(silo::context_deleted),
+            own_front: silo::CONTEXT_RECORD,
+            ..Default::default()
+        });
+        object::SILO_CONTEXT_NONPAGED_TYPE.register_procedures(TypeProcedures {
+            delete: Some(silo::context_deleted),
+            own_front: silo::CONTEXT_RECORD,
+            ..Default::default()
+        });
+        object::Kind::<job::Job>::new().register(TypeProcedures {
+            delete: Some(job::deleted),
+            close: Some(job::closing),
+            ..Default::default()
+        });
+        object::WINDOW_STATION_TYPE.register_procedures(TypeProcedures {
+            open: Some(win32::winsta::open),
+            close: Some(win32::winsta::close),
+            delete: Some(win32::winsta::delete),
+            parse: Some(win32::winsta_parse),
+            okay_to_close: Some(win32::winsta::okay_to_close),
+            ..Default::default()
+        });
+        object::DESKTOP_TYPE.register_procedures(TypeProcedures {
+            open: Some(win32::desktop::open),
+            close: Some(win32::desktop::close),
+            delete: Some(win32::desktop::delete),
+            okay_to_close: Some(win32::desktop::okay_to_close),
+            ..Default::default()
+        });
+        object::COMPOSITION_TYPE.register_procedures(TypeProcedures {
+            open: Some(win32::composition::open),
+            close: Some(win32::composition::close),
+            delete: Some(win32::composition::delete),
+            okay_to_close: Some(win32::composition::okay_to_close),
+            ..Default::default()
+        });
+        object::RAW_INPUT_MANAGER_TYPE.register_procedures(TypeProcedures {
+            open: Some(win32::raw_input::open),
+            close: Some(win32::raw_input::close),
+            delete: Some(win32::raw_input::delete),
+            okay_to_close: Some(win32::raw_input::okay_to_close),
+            ..Default::default()
+        });
+        object::CORE_MESSAGING_TYPE.register_procedures(TypeProcedures {
+            open: Some(win32::core_messaging::open),
+            close: Some(win32::core_messaging::close),
+            delete: Some(win32::core_messaging::delete),
+            okay_to_close: Some(win32::core_messaging::okay_to_close),
+            ..Default::default()
+        });
+        object::ACTIVATION_TYPE.register_procedures(TypeProcedures {
+            open: Some(win32::activation::open),
+            close: Some(win32::activation::close),
+            delete: Some(win32::activation::delete),
+            okay_to_close: Some(win32::activation::okay_to_close),
+            ..Default::default()
+        });
+    }
 }
 
 /// `KSTART_ROUTINE`.
@@ -115,7 +118,7 @@ fn system_thread(start: usize) {
     // driver frame: an exception it lets out is unhandled.
     unsafe {
         seh::call(
-            routine as usize,
+            routine as *const () as usize,
             [context.addr(), 0, 0, 0],
             &Guard::Base(Unhandled::SystemThread),
         )
@@ -126,35 +129,37 @@ fn system_thread(start: usize) {
 /// [`NtTerminateThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwterminatethread):
 /// terminate the calling thread (`thread_handle` null or `-2`) or request
 /// termination of another thread referenced by `thread_handle` (`THREAD_TERMINATE`).
-pub extern "C" fn NtTerminateThread(
+pub fn terminate_thread(
+    rq: &capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
     exit_status: NTSTATUS,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     const THREAD_TERMINATE: u32 = 0x0001;
     if thread_handle.is_null() || thread_handle == nk_ntabi::ob::Handle::CURRENT_THREAD {
         let me = thread::current();
-        // SAFETY: `me` is the running thread.
-        unsafe { thread::set_exit_status(me, exit_status) };
-        user::notify_thread_exit(exit_status);
-        thread::exit();
+        // SAFETY: `me` is the running thread; defer actual exit to the
+        // syscall/trap boundary in every mode so Rust service/Zw frames,
+        // active `KeUserModeCallback` frames, and any live NK guards unwind
+        // cleanly (`ARCH-7`, `KE-8`).
+        unsafe { thread::request_terminate(me, exit_status) };
+        return Ok(STATUS_SUCCESS);
     }
-    let mode = capture::handle_mode(capture::mode());
-    let (target, _) =
-        match handle::reference_typed::<thread::Thread>(thread_handle, THREAD_TERMINATE, mode) {
-            Ok(found) => found,
-            Err(st) => return st,
-        };
+    let (target, _) = handle::reference_typed::<thread::Thread>(
+        thread_handle,
+        THREAD_TERMINATE,
+        rq.handle_mode(),
+    )?;
     let th = target.as_ptr();
     if th == thread::current() {
         drop(target);
-        // SAFETY: `th` is the running thread.
-        unsafe { thread::set_exit_status(th, exit_status) };
-        user::notify_thread_exit(exit_status);
-        thread::exit();
+        // SAFETY: `th` is the running thread; defer actual exit to the
+        // syscall/trap boundary (`ARCH-7`, `KE-8`).
+        unsafe { thread::request_terminate(th, exit_status) };
+        return Ok(STATUS_SUCCESS);
     }
     // SAFETY: `target` holds a live reference to `th`, and `th != current()`.
     unsafe { thread::request_terminate(th, exit_status) };
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// [`PsCreateSystemThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pscreatesystemthread).
@@ -321,8 +326,13 @@ pub unsafe fn create_system_thread(
 
 /// [`PsTerminateSystemThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-psterminatesystemthread):
 /// end the calling thread.
-pub extern "C" fn PsTerminateSystemThread(_exit_status: NTSTATUS) -> NTSTATUS {
-    thread::exit()
+pub extern "C" fn PsTerminateSystemThread(exit_status: NTSTATUS) -> NTSTATUS {
+    // SAFETY: WDK contract requires drivers calling `PsTerminateSystemThread`
+    // to have released all locks and kernel resources at `PASSIVE_LEVEL`.
+    unsafe {
+        thread::set_exit_status(thread::current(), exit_status);
+        thread::exit()
+    }
 }
 
 /// Access check for opening a process or thread handle, honoring
@@ -362,41 +372,33 @@ pub unsafe fn check_process_or_thread_access(
 /// [`NtOpenProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwopenprocess):
 /// open a handle to an existing process identified by `client_id`.
 pub fn open_process(
-    process_handle: capture::CallerOut<nk_ntabi::ob::Handle>,
+    rq: &capture::Requestor<'_>,
+    process_handle: capture::UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: capture::CallerIn<OBJECT_ATTRIBUTES>,
-    client_id: capture::CallerIn<CLIENT_ID>,
-) -> NTSTATUS {
+    object_attributes: capture::UserIn<'_, OBJECT_ATTRIBUTES>,
+    client_id: capture::UserIn<'_, CLIENT_ID>,
+) -> Result<NTSTATUS, NTSTATUS> {
     use nk_ntabi::ob::OBJ_INHERIT;
-    let mode = process_handle.mode();
-    let Some(oa) = (match object_attributes.capture_oa() {
-        Ok(oa) => oa,
-        Err(st) => return st,
-    }) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let has_name = oa.name.as_ref().is_some_and(|n| !n.is_empty());
+    let mode = rq.raw_mode();
+    let oa = object_attributes
+        .capture_oa()?
+        .ok_or(STATUS_INVALID_PARAMETER)?;
+    let has_name = oa.name().is_some_and(|n| !n.is_empty());
     if has_name && !client_id.is_null() {
-        return STATUS_INVALID_PARAMETER_MIX;
+        return Err(STATUS_INVALID_PARAMETER_MIX);
     }
     if has_name || client_id.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let cid = match client_id.read() {
-        Ok(c) => c,
-        Err(st) => return st,
-    };
+    let cid = client_id.read()?;
     let pid = cid.UniqueProcess.addr() as u64;
     let tid = cid.UniqueThread.addr() as u64;
     let target = if tid != 0 {
-        let th = match cid::lookup_thread(tid) {
-            Ok(t) => t,
-            Err(st) => return st,
-        };
+        let th = cid::lookup_thread(tid)?;
         // SAFETY: `th` holds a reference to a live `ETHREAD`.
         let th_pid = unsafe { process::PsGetThreadProcessId(th.as_ptr()).addr() as u64 };
         if pid != 0 && th_pid != pid {
-            return STATUS_INVALID_CID;
+            return Err(STATUS_INVALID_CID);
         }
         // SAFETY: `th` holds a reference to a live `ETHREAD`, whose process stays
         // live at least as long as the thread.
@@ -405,140 +407,108 @@ pub fn open_process(
             object::ObRef::new_typed(p)
         }
     } else {
-        match cid::lookup_process(pid) {
-            Ok(p) => p,
-            Err(st) => return st,
-        }
+        cid::lookup_process(pid)?
     };
     // SAFETY: `target` holds a live reference to the target `EPROCESS`.
-    let granted = match unsafe {
-        check_process_or_thread_access(target.as_ptr().cast(), desired_access, mode)
-    } {
-        Ok(g) => g,
-        Err(st) => return st,
-    };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
+    let granted =
+        unsafe { check_process_or_thread_access(target.as_ptr().cast(), desired_access, mode) }?;
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes());
     // SAFETY: `target` holds a reference for the duration of `open_with`.
-    let h = match unsafe {
+    let h = unsafe {
         handle::open_with(
             target.as_ptr().cast(),
             granted,
             Attributes {
-                inherit: (oa.attributes & OBJ_INHERIT) != 0,
+                inherit: (oa.attributes() & OBJ_INHERIT) != 0,
                 protect_from_close: false,
             },
             kernel_handle,
         )
-    } {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
+    }?;
     if let Err(st) = process_handle.write(nk_ntabi::ob::Handle::from_u64(h)) {
-        let _ = handle::close_for(h, capture::handle_mode(mode));
-        return st;
+        let _ = handle::close_for(h, rq.handle_mode());
+        return Err(st);
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// [`NtOpenThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwopenthread):
 /// open a handle to an existing thread identified by `client_id`.
 pub fn open_thread(
-    thread_handle: capture::CallerOut<nk_ntabi::ob::Handle>,
+    rq: &capture::Requestor<'_>,
+    thread_handle: capture::UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: capture::CallerIn<OBJECT_ATTRIBUTES>,
-    client_id: capture::CallerIn<CLIENT_ID>,
-) -> NTSTATUS {
+    object_attributes: capture::UserIn<'_, OBJECT_ATTRIBUTES>,
+    client_id: capture::UserIn<'_, CLIENT_ID>,
+) -> Result<NTSTATUS, NTSTATUS> {
     use nk_ntabi::ob::OBJ_INHERIT;
-    let mode = thread_handle.mode();
-    let Some(oa) = (match object_attributes.capture_oa() {
-        Ok(oa) => oa,
-        Err(st) => return st,
-    }) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let has_name = oa.name.as_ref().is_some_and(|n| !n.is_empty());
+    let mode = rq.raw_mode();
+    let oa = object_attributes
+        .capture_oa()?
+        .ok_or(STATUS_INVALID_PARAMETER)?;
+    let has_name = oa.name().is_some_and(|n| !n.is_empty());
     if has_name && !client_id.is_null() {
-        return STATUS_INVALID_PARAMETER_MIX;
+        return Err(STATUS_INVALID_PARAMETER_MIX);
     }
     if has_name || client_id.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let cid = match client_id.read() {
-        Ok(c) => c,
-        Err(st) => return st,
-    };
+    let cid = client_id.read()?;
     let pid = cid.UniqueProcess.addr() as u64;
     let tid = cid.UniqueThread.addr() as u64;
-    let target = match cid::lookup_thread(tid) {
-        Ok(t) => t,
-        Err(st) => return st,
-    };
+    let target = cid::lookup_thread(tid)?;
     if pid != 0 {
         // SAFETY: `target` holds a reference to a live `ETHREAD`.
         let th_pid = unsafe { process::PsGetThreadProcessId(target.as_ptr()).addr() as u64 };
         if th_pid != pid {
-            return STATUS_INVALID_CID;
+            return Err(STATUS_INVALID_CID);
         }
     }
     // SAFETY: `target` holds a live reference to the target `ETHREAD`.
-    let granted = match unsafe {
-        check_process_or_thread_access(target.as_ptr().cast(), desired_access, mode)
-    } {
-        Ok(g) => g,
-        Err(st) => return st,
-    };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
+    let granted =
+        unsafe { check_process_or_thread_access(target.as_ptr().cast(), desired_access, mode) }?;
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes());
     // SAFETY: `target` holds a reference for the duration of `open_with`.
-    let h = match unsafe {
+    let h = unsafe {
         handle::open_with(
             target.as_ptr().cast(),
             granted,
             Attributes {
-                inherit: (oa.attributes & OBJ_INHERIT) != 0,
+                inherit: (oa.attributes() & OBJ_INHERIT) != 0,
                 protect_from_close: false,
             },
             kernel_handle,
         )
-    } {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
+    }?;
     if let Err(st) = thread_handle.write(nk_ntabi::ob::Handle::from_u64(h)) {
-        let _ = handle::close_for(h, capture::handle_mode(mode));
-        return st;
+        let _ = handle::close_for(h, rq.handle_mode());
+        return Err(st);
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// [`ZwClose`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwclose).
-pub extern "C" fn NtClose(handle: nk_ntabi::ob::Handle) -> NTSTATUS {
-    let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
-    handle::close_for(handle.as_u64(), mode)
+pub fn close(
+    rq: &capture::Requestor<'_>,
+    handle: nk_ntabi::ob::Handle,
+) -> Result<NTSTATUS, NTSTATUS> {
+    Ok(handle::close_for(handle.as_u64(), rq.handle_mode()))
 }
 
 /// `THREAD_ALERT`: the right to alert a thread.
 const THREAD_ALERT: u32 = 0x4;
 
 /// `ZwAlertThread` (`ntifs.h`):
-/// alert the thread a handle names, in kernel mode, which is the mode
-/// of a caller of the `Zw` routine (`ke::wait::alert`). The handle
-/// must name a thread.
-pub extern "C" fn NtAlertThread(thread_handle: nk_ntabi::ob::Handle) -> NTSTATUS {
-    let prev = crate::svc::capture::mode();
-    let found = handle::reference_typed::<thread::Thread>(
-        thread_handle,
-        THREAD_ALERT,
-        crate::svc::capture::handle_mode(prev),
-    );
-    match found {
-        Ok((thread, _)) => {
-            // SAFETY: a thread, referenced by the look-up until the
-            // alert is made.
-            unsafe { crate::ke::wait::alert(thread.as_ptr(), prev) };
-            STATUS_SUCCESS
-        }
-        Err(status) => status,
-    }
+/// alert the thread a handle names.
+pub fn alert_thread(
+    rq: &capture::Requestor<'_>,
+    thread_handle: nk_ntabi::ob::Handle,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let (thread, _) =
+        handle::reference_typed::<thread::Thread>(thread_handle, THREAD_ALERT, rq.handle_mode())?;
+    // SAFETY: a thread, referenced by the look-up until the alert is made.
+    unsafe { crate::ke::wait::alert(thread.as_ptr(), rq.raw_mode()) };
+    Ok(STATUS_SUCCESS)
 }
 
 /// `THREAD_SET_LIMITED_INFORMATION`: the right the priority classes
@@ -551,105 +521,83 @@ const THREAD_SET_THREAD_TOKEN: u32 = 0x80;
 /// Run `set` on the thread `thread_handle` names, referenced meanwhile,
 /// or say why the handle gave no thread.
 fn with_thread(
+    rq: &capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
     access: u32,
     set: impl FnOnce(*mut thread::Thread) -> NTSTATUS,
-) -> NTSTATUS {
-    let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
-    let found = handle::reference_typed::<thread::Thread>(thread_handle, access, mode);
-    match found {
-        Ok((body, _)) => set(body.as_ptr()),
-        Err(status) => status,
-    }
+) -> Result<NTSTATUS, NTSTATUS> {
+    let (body, _) =
+        handle::reference_typed::<thread::Thread>(thread_handle, access, rq.handle_mode())?;
+    Ok(set(body.as_ptr()))
 }
 
-/// [`ZwSetInformationThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwsetinformationthread):
-/// set something about the thread a handle names, by information
-/// class. Each class checks in the order Windows 10 does, so that a
-/// call wrong in two ways fails the way it fails there.
-///
-/// | Class | Sets | Checks, in order |
-/// | --- | --- | --- |
-/// | `ThreadPriority` | the thread's priority (`KeSetPriorityThread`) | the length is 4 (`STATUS_INFO_LENGTH_MISMATCH`); the priority is 1 to 31 (`STATUS_INVALID_PARAMETER`); the handle |
-/// | `ThreadBasePriority` | the base priority, as a step from the process's, and the priority with it (`ke::thread::set_base_priority`) | the length is 4; the handle; the step is one there is (`STATUS_INVALID_PARAMETER`) |
-///
-/// | `ThreadImpersonationToken` | the token the thread impersonates, or none for a null handle (`se::impersonate`) | the length is a handle's; the thread's handle; the token's handle; the token is an impersonation token (`STATUS_BAD_TOKEN_TYPE`) |
-///
-/// A class Windows never sets is `STATUS_INVALID_INFO_CLASS`
-/// (`nk_ps::info::can_be_set`). The classes Windows sets and NK does
-/// not are `STATUS_NOT_IMPLEMENTED`: the ledger's "partial". Both
-/// kernel-mode callers and user-mode syscalls enter here; `PreviousMode`
-/// drives parameter capture and handle access checks.
 pub fn set_information_thread(
+    rq: &capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
     class: u32,
-    information: capture::CallerInBuf,
+    information: capture::UserInBuf<'_>,
     length: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     use nk_ps::info;
-    let mode = information.mode();
-    // A class whose information is one 32-bit number.
-    let number = || -> Result<Option<i32>, NTSTATUS> {
-        if length != 4 {
-            return Ok(None);
-        }
-        information.read::<i32>().map(Some)
-    };
+    let mode = rq.raw_mode();
     match class {
         info::THREAD_PRIORITY => {
-            let Some(priority) = (match number() {
-                Ok(v) => v,
-                Err(status) => return status,
-            }) else {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            };
-            if !info::priority_allowed(priority) {
-                return STATUS_INVALID_PARAMETER;
+            if length != 4 {
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            if priority >= 16 && crate::svc::capture::is_user(mode) {
-                let ok = crate::se::access::SeSinglePrivilegeCheck(
+            let priority = information.read::<i32>()?;
+            if !info::priority_allowed(priority) {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            if priority >= 16
+                && rq.is_user()
+                && crate::se::access::SeSinglePrivilegeCheck(
                     nk_ntabi::se::LUID {
                         LowPart: nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE as u32,
                         HighPart: 0,
                     },
                     mode,
-                );
-                if ok == 0 {
-                    return STATUS_PRIVILEGE_NOT_HELD;
-                }
+                ) == 0
+            {
+                return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
-            with_thread(thread_handle, THREAD_SET_LIMITED_INFORMATION, |thread| {
-                // SAFETY: a thread, referenced by the look-up.
-                unsafe { thread::set_priority(thread, priority as u8) };
-                STATUS_SUCCESS
-            })
+            with_thread(
+                rq,
+                thread_handle,
+                THREAD_SET_LIMITED_INFORMATION,
+                |thread| {
+                    // SAFETY: a thread, referenced by the look-up.
+                    unsafe { thread::set_priority(thread, priority as u8) };
+                    STATUS_SUCCESS
+                },
+            )
         }
         info::THREAD_BASE_PRIORITY => {
-            let Some(increment) = (match number() {
-                Ok(v) => v,
-                Err(status) => return status,
-            }) else {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            };
-            with_thread(thread_handle, THREAD_SET_LIMITED_INFORMATION, |thread| {
-                if !info::base_increment_allowed(increment) {
-                    return STATUS_INVALID_PARAMETER;
-                }
-                // SAFETY: a thread, referenced by the look-up; its
-                // process is the System process, whose base is 8.
-                unsafe { thread::set_base_priority(thread, increment) };
-                STATUS_SUCCESS
-            })
+            if length != 4 {
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
+            }
+            let increment = information.read::<i32>()?;
+            with_thread(
+                rq,
+                thread_handle,
+                THREAD_SET_LIMITED_INFORMATION,
+                |thread| {
+                    if !info::base_increment_allowed(increment) {
+                        return STATUS_INVALID_PARAMETER;
+                    }
+                    // SAFETY: a thread, referenced by the look-up; its
+                    // process is the System process, whose base is 8.
+                    unsafe { thread::set_base_priority(thread, increment) };
+                    STATUS_SUCCESS
+                },
+            )
         }
         info::THREAD_IMPERSONATION_TOKEN => {
             if length as usize != size_of::<*mut c_void>() {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let token = match information.read::<nk_ntabi::ob::Handle>() {
-                Ok(t) => t,
-                Err(status) => return status,
-            };
-            with_thread(thread_handle, THREAD_SET_THREAD_TOKEN, |thread| {
+            let token = information.read::<nk_ntabi::ob::Handle>()?;
+            with_thread(rq, thread_handle, THREAD_SET_THREAD_TOKEN, |thread| {
                 // SAFETY: a thread, referenced by the look-up.
                 unsafe { crate::se::impersonate::set_thread_impersonation_token(thread, token) }
             })
@@ -657,9 +605,9 @@ pub fn set_information_thread(
         nk_ntabi::user::THREAD_HIDE_FROM_DEBUGGER_CLASS => {
             const THREAD_SET_INFORMATION: u32 = 0x0020;
             if length != 0 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            with_thread(thread_handle, THREAD_SET_INFORMATION, |thread| {
+            with_thread(rq, thread_handle, THREAD_SET_INFORMATION, |thread| {
                 // SAFETY: `thread` is referenced by the lookup.
                 unsafe { thread::set_hide_from_debugger(thread, true) };
                 STATUS_SUCCESS
@@ -672,16 +620,13 @@ pub fn set_information_thread(
             const TLS_MINIMUM_AVAILABLE: u32 = 64;
             const TLS_EXPANSION_SLOTS: u32 = 1024;
             if length != 4 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let slot = match information.read::<u32>() {
-                Ok(v) => v,
-                Err(status) => return status,
-            };
+            let slot = information.read::<u32>()?;
             if slot >= TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS {
-                return STATUS_INVALID_PARAMETER;
+                return Err(STATUS_INVALID_PARAMETER);
             }
-            with_thread(thread_handle, THREAD_SET_INFORMATION, |target| {
+            with_thread(rq, thread_handle, THREAD_SET_INFORMATION, |target| {
                 // SAFETY: `target` is referenced by the handle lookup.
                 let proc_body = unsafe {
                     thread::object_field::<*mut u8>(target, nk_ntabi::thread::PROCESS).read()
@@ -762,17 +707,14 @@ pub fn set_information_thread(
         nk_ntabi::user::THREAD_IDEAL_PROCESSOR_CLASS => {
             const THREAD_SET_INFORMATION: u32 = 0x0020;
             if length != 4 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let cpu = match information.read::<u32>() {
-                Ok(v) => v,
-                Err(status) => return status,
-            };
+            let cpu = information.read::<u32>()?;
             let online = crate::ke::smp::online_count() as u32;
             if cpu >= online && cpu != 64 {
-                return STATUS_INVALID_PARAMETER;
+                return Err(STATUS_INVALID_PARAMETER);
             }
-            with_thread(thread_handle, THREAD_SET_INFORMATION, |thread| {
+            with_thread(rq, thread_handle, THREAD_SET_INFORMATION, |thread| {
                 if cpu < online {
                     // SAFETY: `thread` is referenced by the lookup.
                     unsafe {
@@ -785,20 +727,16 @@ pub fn set_information_thread(
         nk_ntabi::user::THREAD_IDEAL_PROCESSOR_EX_CLASS => {
             const THREAD_SET_INFORMATION: u32 = 0x0020;
             if length != 4 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            // `PROCESSOR_NUMBER`: `{ Group: u16, Number: u8, Reserved: u8 }`.
-            let raw = match information.read::<[u8; 4]>() {
-                Ok(v) => v,
-                Err(status) => return status,
-            };
+            let raw = information.read::<[u8; 4]>()?;
             let group = u16::from_le_bytes([raw[0], raw[1]]);
             let cpu = u32::from(raw[2]);
             let online = crate::ke::smp::online_count() as u32;
             if group != 0 || cpu >= online {
-                return STATUS_INVALID_PARAMETER;
+                return Err(STATUS_INVALID_PARAMETER);
             }
-            with_thread(thread_handle, THREAD_SET_INFORMATION, |thread| {
+            with_thread(rq, thread_handle, THREAD_SET_INFORMATION, |thread| {
                 // SAFETY: `thread` is referenced by the lookup.
                 unsafe {
                     let _ = thread::set_ideal_processor(thread, cpu);
@@ -808,25 +746,29 @@ pub fn set_information_thread(
         }
         nk_ntabi::user::THREAD_NAME_INFORMATION_CLASS => {
             if length as usize != size_of::<nk_ntabi::io::UNICODE_STRING>() {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let name = match information.capture_unicode_string() {
-                Ok(n) => n,
-                Err(status) => return status,
-            };
+            let name = information.capture_unicode_string()?;
             if name.len() > 4096 {
-                return STATUS_NAME_TOO_LONG;
+                return Err(STATUS_NAME_TOO_LONG);
             }
-            with_thread(thread_handle, THREAD_SET_LIMITED_INFORMATION, |thread| {
-                // SAFETY: `thread` is referenced by the lookup.
-                unsafe { thread::set_name(thread, name) };
-                STATUS_SUCCESS
-            })
+            with_thread(
+                rq,
+                thread_handle,
+                THREAD_SET_LIMITED_INFORMATION,
+                |thread| {
+                    // SAFETY: `thread` is referenced by the lookup.
+                    unsafe { thread::set_name(thread, name) };
+                    STATUS_SUCCESS
+                },
+            )
         }
-        class if !info::can_be_set(class) => STATUS_INVALID_INFO_CLASS,
-        _ => STATUS_NOT_IMPLEMENTED,
+        class if !info::can_be_set(class) => Err(STATUS_INVALID_INFO_CLASS),
+        _ => Err(STATUS_NOT_IMPLEMENTED),
     }
 }
+
+pub use crate::svc::nt::NtClose;
 
 #[cfg(feature = "selftest")]
 /// What `ZwSetInformationThread` does to a thread's priorities and

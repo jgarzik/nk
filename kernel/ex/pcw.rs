@@ -55,15 +55,6 @@ fn disabled_status() -> NTSTATUS {
     }
 }
 
-/// Give back the host's table if an exception unwinds a call made with
-/// it.
-///
-/// # Safety
-/// Called once, by the unwind, for a call made under [`extension::table`].
-unsafe fn release_on_unwind(_context: *mut c_void) {
-    extension::release(&PCW);
-}
-
 /// Call routine `index` of `pcw.sys`'s table with `args`, under the
 /// host's protection: what it returned, or `None` with no table.
 ///
@@ -71,14 +62,18 @@ unsafe fn release_on_unwind(_context: *mut c_void) {
 /// `args` are what that routine takes.
 unsafe fn forward(index: usize, args: [usize; 4]) -> Option<NTSTATUS> {
     let table = extension::table(&PCW)?;
-    let guard = Guard::Undo {
-        undo: release_on_unwind,
-        context: core::ptr::null_mut(),
-    };
-    // SAFETY: the registered table holds the host's five routines; per
-    // the contract for the arguments.
-    let status = unsafe { seh::call(table.add(index).read_unaligned() as usize, args, &guard) };
-    extension::release(&PCW);
+    let status = seh::drop_on_unwind(table, |table| {
+        // SAFETY: the registered table holds the host's five routines; per
+        // the contract for the arguments. `drop_on_unwind` releases `table`
+        // on both normal return and SEH unwind.
+        unsafe {
+            seh::call(
+                table.ptr().add(index).read_unaligned() as usize,
+                args,
+                &Guard::Nothing,
+            )
+        }
+    });
     Some(status as NTSTATUS)
 }
 
@@ -147,32 +142,30 @@ pub unsafe extern "C" fn PcwCreateInstance(
         }
         return disabled_status();
     };
-    let mut call = AddInstance {
-        // SAFETY: the registered table holds the host's five routines.
-        routine: unsafe { table.add(CREATE_INSTANCE).read_unaligned() } as usize,
-        args: [
-            instance.addr(),
-            registration.addr(),
-            name.addr(),
-            count as usize,
-            data.addr(),
-        ],
-        status: STATUS_SUCCESS,
-    };
-    let guard = Guard::Undo {
-        undo: release_on_unwind,
-        context: core::ptr::null_mut(),
-    };
-    // SAFETY: `add_instance` invokes a 5-argument PCW host routine.
-    unsafe {
-        seh::call(
-            add_instance as *const () as usize,
-            [(&raw mut call).addr(), 0, 0, 0],
-            &guard,
-        )
-    };
-    extension::release(&PCW);
-    call.status
+    seh::drop_on_unwind(table, |table| {
+        let mut call = AddInstance {
+            // SAFETY: the registered table holds the host's five routines.
+            routine: unsafe { table.ptr().add(CREATE_INSTANCE).read_unaligned() } as usize,
+            args: [
+                instance.addr(),
+                registration.addr(),
+                name.addr(),
+                count as usize,
+                data.addr(),
+            ],
+            status: STATUS_SUCCESS,
+        };
+        // SAFETY: `add_instance` invokes a 5-argument PCW host routine;
+        // `drop_on_unwind` releases `table` on both normal return and unwind.
+        unsafe {
+            seh::call(
+                add_instance as *const () as usize,
+                [(&raw mut call).addr(), 0, 0, 0],
+                &Guard::Nothing,
+            )
+        };
+        call.status
+    })
 }
 
 /// `pcw.sys`'s `PcwAddInstance`, called with its five arguments.
@@ -213,31 +206,28 @@ pub unsafe extern "C" fn PcwAddInstance(
     let Some(table) = extension::table(&PCW) else {
         return disabled_status();
     };
-    let mut call = AddInstance {
-        // SAFETY: the registered table holds the host's five routines.
-        routine: unsafe { table.add(ADD_INSTANCE).read_unaligned() } as usize,
-        args: [
-            buffer.addr(),
-            name.addr(),
-            id as usize,
-            count as usize,
-            data.addr(),
-        ],
-        status: STATUS_SUCCESS,
-    };
-    let guard = Guard::Undo {
-        undo: release_on_unwind,
-        context: core::ptr::null_mut(),
-    };
-    // SAFETY: `add_instance` takes the record, which lives until the
-    // call is over.
-    unsafe {
-        seh::call(
-            add_instance as *const () as usize,
-            [(&raw mut call).addr(), 0, 0, 0],
-            &guard,
-        )
-    };
-    extension::release(&PCW);
-    call.status
+    seh::drop_on_unwind(table, |table| {
+        let mut call = AddInstance {
+            // SAFETY: the registered table holds the host's five routines.
+            routine: unsafe { table.ptr().add(ADD_INSTANCE).read_unaligned() } as usize,
+            args: [
+                buffer.addr(),
+                name.addr(),
+                id as usize,
+                count as usize,
+                data.addr(),
+            ],
+            status: STATUS_SUCCESS,
+        };
+        // SAFETY: `add_instance` takes the record, which lives until the
+        // call is over; `drop_on_unwind` releases `table` on unwind.
+        unsafe {
+            seh::call(
+                add_instance as *const () as usize,
+                [(&raw mut call).addr(), 0, 0, 0],
+                &Guard::Nothing,
+            )
+        };
+        call.status
+    })
 }

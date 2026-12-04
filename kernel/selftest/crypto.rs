@@ -5,6 +5,8 @@
 //! and registers performance counters with `pcw.sys`, a boot driver
 //! before both. The proof is that both ran and their devices are there.
 
+#![deny(unsafe_code)]
+
 use crate::io::service;
 use crate::ldr;
 use crate::test::{Group, Report};

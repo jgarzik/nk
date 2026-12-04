@@ -219,7 +219,9 @@ fn neither(file: u64) -> Check {
         information: 0,
     };
     for address in [0, 0x1000, 0xFFFF_8000_0000_0000] {
-        let absent = |len| Buffer { address, len };
+        // SAFETY: negative user-mode buffer probe test.
+        let absent =
+            |len| unsafe { Buffer::from_raw(core::ptr::with_exposed_provenance_mut(address), len) };
         if ask(absent(14), output.buffer())? != failed(STATUS_ACCESS_VIOLATION) {
             return Err("an input buffer that is not there did not fail with an access violation");
         }
@@ -266,17 +268,18 @@ fn user_buffers(file: u64) -> Check {
     let before = output.contents();
     for code in [BUFFERED, IN_DIRECT, OUT_DIRECT] {
         for address in [0x1000, 0xFFFF_8000_0000_0000] {
-            let absent = |len| Buffer { address, len };
+            // SAFETY: negative user-mode buffer probe test.
+            let absent = |len| unsafe {
+                Buffer::from_raw(core::ptr::with_exposed_provenance_mut(address), len)
+            };
             if ask(code, absent(14), output.buffer())? != STATUS_ACCESS_VIOLATION
                 || ask(code, input.buffer(), absent(38))? != STATUS_ACCESS_VIOLATION
             {
                 return Err("a buffer that is not there did not fail with an access violation");
             }
         }
-        let null = Buffer {
-            address: 0,
-            len: 14,
-        };
+        // SAFETY: negative user-mode null buffer test with non-zero length.
+        let null = unsafe { Buffer::from_raw(core::ptr::null_mut(), 14) };
         // A null buffer the I/O manager would copy is no buffer; a
         // direct method's second buffer is locked, and null cannot be.
         let null_output = if code == BUFFERED {

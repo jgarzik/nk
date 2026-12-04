@@ -14,17 +14,18 @@ use nk_rtl::codepage::{self, ANSI_1252, CodePage};
 use nk_rtl::counted::{self, DuplicateError, Header};
 use nk_rtl::{convert, upcase};
 
-/// A driver's byte string, where it lies.
-#[derive(Clone, Copy)]
-pub(crate) struct Narrow {
+/// A driver's byte string, where it lies, scoped to the lifetime `'a` of the
+/// call that vouches for the underlying buffer (`EXRTL-2`).
+pub(crate) struct Narrow<'a> {
     buffer: *const u8,
     length: usize,
+    _lifetime: core::marker::PhantomData<&'a [u8]>,
 }
 
-impl Narrow {
+impl<'a> Narrow<'a> {
     /// # Safety
     /// `string` points to a counted string whose buffer holds `Length`
-    /// bytes, and stays so while the result is used.
+    /// bytes, and stays valid for `'a`.
     pub(crate) unsafe fn of(string: *const STRING) -> Self {
         // SAFETY: per the contract. Drivers may pack strings, so read
         // unaligned.
@@ -32,14 +33,18 @@ impl Narrow {
             Self {
                 buffer: (&raw const (*string).Buffer).read_unaligned(),
                 length: usize::from((&raw const (*string).Length).read_unaligned()),
+                _lifetime: core::marker::PhantomData,
             }
         }
     }
 
     /// The bytes in order, each read when it is asked for.
-    pub(crate) fn bytes(self) -> impl ExactSizeIterator<Item = u8> {
-        // SAFETY: `of`'s contract: the buffer holds `length` bytes.
-        (0..self.length).map(move |at| unsafe { self.buffer.add(at).read() })
+    pub(crate) fn bytes(&self) -> impl ExactSizeIterator<Item = u8> + '_ {
+        (0..self.length).map(|at| {
+            assert!(at < self.length);
+            // SAFETY: `of`'s contract: the buffer holds `length` bytes for `'a`.
+            unsafe { self.buffer.add(at).read() }
+        })
     }
 }
 

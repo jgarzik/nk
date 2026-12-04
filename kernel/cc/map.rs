@@ -270,7 +270,7 @@ unsafe fn initialize(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     // Find the map, or install the fresh one, holding a reference.
-    let (scm, created) = loop {
+    let (scm_ptr, created) = loop {
         let mut m = MASTER.lock();
         // SAFETY: the file system's block; the field is the cache
         // manager's, under the lock.
@@ -286,27 +286,34 @@ unsafe fn initialize(
                 link(&mut m, s);
                 // SAFETY: as above.
                 unsafe { (*sop).SharedCacheMap = fresh.cast() };
-                break (s, true);
+                break (fresh, true);
             }
             Some(s) if s.flags() & (flag::BEING_CREATED | flag::BEING_DELETED) != 0 => {
                 wait_lifecycle(m, sop);
             }
             Some(s) => {
                 s.refs.set(s.refs.get() + 1);
-                break (s, false);
+                break (existing, false);
             }
         }
     };
-    let result = if created {
-        create(scm, file, sizes)
-    } else {
-        extend_for(scm, sizes.AllocationSize as u64)
+    let result = {
+        // SAFETY: `scm_ptr` is either freshly installed (`BEING_CREATED`) or
+        // pinned by our `refs` increment above.
+        let scm = unsafe { &*scm_ptr };
+        if created {
+            create(scm, file, sizes)
+        } else {
+            extend_for(scm, sizes.AllocationSize as u64)
+        }
     };
     if let Err(status) = result {
         if created {
-            abandon(scm);
+            // SAFETY: no `&Scm` reference is alive; we own the `BEING_CREATED` map.
+            unsafe { abandon(scm_ptr) };
         } else {
-            release(scm);
+            // SAFETY: `scm_ptr` is still pinned by our `refs` increment.
+            release(unsafe { &*scm_ptr });
         }
         free_unused(
             if created {
@@ -318,6 +325,8 @@ unsafe fn initialize(
         );
         return Err(status);
     }
+    // SAFETY: `scm_ptr` is live (`BEING_CREATED` cleared or pinned by our ref).
+    let scm = unsafe { &*scm_ptr };
     // The file object's private map.
     let used_spare = {
         let _m = MASTER.lock();
@@ -384,7 +393,8 @@ fn create(scm: &Scm, file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> Result<()
     // SAFETY: the caller's live file object.
     unsafe { object::reference(file.cast()) };
     scm.file_object.set(file);
-    let (flags2, stream) = Scm::file_kind(file);
+    // SAFETY: `file` is the caller's live `FILE_OBJECT`.
+    let (flags2, stream) = unsafe { Scm::file_kind(file) };
     let mut flags = 0;
     if flags2 & FSRTL_FLAG2_DO_MODIFIED_WRITE == 0 && stream {
         section::disable_modified_write(scm.sop);
@@ -401,28 +411,40 @@ fn create(scm: &Scm, file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> Result<()
         scm.valid_data_goal
             .store(sizes.ValidDataLength, core::sync::atomic::Ordering::Release);
         scm.set_flags((scm.flags() | flags) & !flag::BEING_CREATED);
-        m.take_waiters_for(scm.sop)
+        // SAFETY: queued waiters are live under `MASTER`.
+        unsafe { m.take_waiters_for(scm.sop) }
     };
-    wake_lifecycle_waiters(waiters);
+    // SAFETY: waiters were detached exclusively by `take_waiters_for`.
+    unsafe { wake_lifecycle_waiters(waiters) };
     Ok(())
 }
 
 /// Undo a map whose creation failed: out of `SharedCacheMap` and freed.
-fn abandon(scm: &Scm) {
-    let waiters = {
-        let mut m = MASTER.lock();
-        unlink(&mut m, scm);
-        // SAFETY: the file system's block; the field is ours, under the
-        // lock.
-        unsafe { (*scm.sop).SharedCacheMap = core::ptr::null_mut() };
-        m.take_waiters_for(scm.sop)
+///
+/// # Safety
+/// `scm_ptr` is a `BEING_CREATED` `Scm` owned exclusively by this call; no
+/// `&Scm` reference may be live across this call (`FSCC-1`).
+unsafe fn abandon(scm_ptr: *mut Scm) {
+    let (waiters, file) = {
+        // SAFETY: `scm_ptr` is live until `free_in_pool` below.
+        let scm = unsafe { &*scm_ptr };
+        let waiters = {
+            let mut m = MASTER.lock();
+            unlink(&mut m, scm);
+            // SAFETY: the file system's block; the field is ours, under the
+            // lock.
+            unsafe { (*scm.sop).SharedCacheMap = core::ptr::null_mut() };
+            // SAFETY: queued waiters are live under `MASTER`.
+            unsafe { m.take_waiters_for(scm.sop) }
+        };
+        let file = scm.file_object.get();
+        vacb::drop_index(scm);
+        (waiters, file)
     };
-    let file = scm.file_object.get();
-    vacb::drop_index(scm);
-    // SAFETY: nobody finds the map any more: it was being created, so
-    // whoever looked waited and will look again.
-    unsafe { free_in_pool(core::ptr::from_ref(scm).cast_mut()) };
-    wake_lifecycle_waiters(waiters);
+    // SAFETY: nobody finds the map any more and all `&Scm` borrows ended above.
+    unsafe { free_in_pool(scm_ptr) };
+    // SAFETY: waiters were detached exclusively by `take_waiters_for`.
+    unsafe { wake_lifecycle_waiters(waiters) };
     if !file.is_null() {
         // SAFETY: the reference `create` took.
         unsafe { object::dereference(file.cast()) };
@@ -540,7 +562,7 @@ pub unsafe extern "C" fn CcUninitializeCacheMap(
                     unsafe { (*event).Next = scm.uninit_events.get() };
                     scm.uninit_events.set(event);
                 }
-                break Some((scm, outcome));
+                break Some((core::ptr::from_ref(scm).cast_mut(), outcome));
             }
         }
     };
@@ -559,8 +581,10 @@ pub unsafe extern "C" fn CcUninitializeCacheMap(
             }
             false
         }
-        Some((scm, Outcome::DeleteNow)) => {
-            delete(scm);
+        Some((scm_ptr, Outcome::DeleteNow)) => {
+            // SAFETY: `begin_delete` detached `scm_ptr` under `MASTER` and no
+            // `&Scm` reference survives into `delete` (`FSCC-1`).
+            unsafe { delete(scm_ptr) };
             if !event.is_null() {
                 // SAFETY: as above.
                 unsafe { signal(event) };
@@ -613,54 +637,61 @@ pub fn begin_delete(m: &mut super::Master, scm: &Scm) {
 /// clear `SharedCacheMap`, signal the uninitialize events, free the
 /// map, and drop the reference on the file object last (which may send
 /// its file system the close).
-pub fn delete(scm: &Scm) {
-    vacb::unmap_views(scm, 0, Busy::Wait);
-    if scm.flags() & flag::TRUNCATE_REQUIRED != 0 {
-        flush::purge_section(
-            scm.sop,
-            Some((
-                scm.file_size.load(core::sync::atomic::Ordering::Acquire) as u64,
-                0,
-            )),
-            false,
-        );
-    }
-    super::pin::delete_bcbs(scm);
-    vacb::drop_index(scm);
-    // SAFETY: the deletion owns the map now; nothing maps it.
-    let section = unsafe { (*scm.section.get()).take() };
-    drop(section);
-    let (events, waiters) = {
-        let mut m = MASTER.lock();
-        // SAFETY: the file system's block; the field is ours.
-        unsafe { (*scm.sop).SharedCacheMap = core::ptr::null_mut() };
-        (
-            scm.uninit_events.replace(core::ptr::null_mut()),
-            m.take_waiters_for(scm.sop),
-        )
-    };
-    let mut event = events;
-    while !event.is_null() {
-        // SAFETY: each event on the chain is its caller's, valid until
-        // signalled; its link is read before.
-        unsafe {
-            let next = (*event).Next;
-            signal(event);
-            event = next;
+///
+/// # Safety
+/// `scm_ptr` was detached via [`begin_delete`] and is exclusively owned by
+/// this deletion; no `&Scm` reference may remain live across this call (`FSCC-1`).
+pub unsafe fn delete(scm_ptr: *mut Scm) {
+    let (waiters, file) = {
+        // SAFETY: `scm_ptr` is live until `free_in_pool` after this scope ends.
+        let scm = unsafe { &*scm_ptr };
+        vacb::unmap_views(scm, 0, Busy::Wait);
+        if scm.flags() & flag::TRUNCATE_REQUIRED != 0 {
+            flush::purge_section(
+                scm.sop,
+                Some((
+                    scm.file_size.load(core::sync::atomic::Ordering::Acquire) as u64,
+                    0,
+                )),
+                false,
+            );
         }
-    }
-    let file = scm.file_object.get();
-    trace(format_args!(
-        "delete map {:p} of {file:p}",
-        core::ptr::from_ref(scm)
-    ));
-    // SAFETY: off the list and out of `SharedCacheMap`: nothing names
-    // it.
-    unsafe { free_in_pool(core::ptr::from_ref(scm).cast_mut()) };
+        super::pin::delete_bcbs(scm);
+        vacb::drop_index(scm);
+        // SAFETY: the deletion owns the map now; nothing maps it.
+        let section = unsafe { (*scm.section.get()).take() };
+        drop(section);
+        let (events, waiters) = {
+            let mut m = MASTER.lock();
+            // SAFETY: the file system's block; the field is ours.
+            unsafe { (*scm.sop).SharedCacheMap = core::ptr::null_mut() };
+            (
+                scm.uninit_events.replace(core::ptr::null_mut()),
+                // SAFETY: queued waiters are live under `MASTER`.
+                unsafe { m.take_waiters_for(scm.sop) },
+            )
+        };
+        let mut event = events;
+        while !event.is_null() {
+            // SAFETY: each event on the chain is its caller's, valid until
+            // signalled; its link is read before.
+            unsafe {
+                let next = (*event).Next;
+                signal(event);
+                event = next;
+            }
+        }
+        let file = scm.file_object.get();
+        trace(format_args!("delete map {scm_ptr:p} of {file:p}"));
+        (waiters, file)
+    };
+    // SAFETY: off the list, out of `SharedCacheMap`, and all `&Scm` borrows ended above.
+    unsafe { free_in_pool(scm_ptr) };
     // Wake lifecycle waiters before dropping the file reference (which may
     // call into the file system for IRP_MJ_CLOSE) so waiters never block on
     // file-system callbacks or FCB locks.
-    wake_lifecycle_waiters(waiters);
+    // SAFETY: waiters were detached exclusively by `take_waiters_for`.
+    unsafe { wake_lifecycle_waiters(waiters) };
     // SAFETY: the reference `create` took.
     unsafe { object::dereference(file.cast()) };
 }

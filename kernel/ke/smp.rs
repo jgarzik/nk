@@ -129,7 +129,8 @@ pub fn start_all(info: &BootInfo) -> Result<usize, &'static str> {
         super::dpc::prepare_cpu(number)?;
         let stack = mm::stack::alloc().ok_or("no memory for a processor's stack")?;
         set_stack(number, stack);
-        arch::cpu_start(number, stack.top)?;
+        // SAFETY: `smp_prepare` and `cpu_prepare(number)` succeeded and `stack` is exclusively owned.
+        unsafe { arch::cpu_start(number, stack.top) }?;
         let deadline = time::interrupt_time() + START_TIMEOUT;
         while !is_online(number) {
             if time::interrupt_time() > deadline {
@@ -149,7 +150,8 @@ pub fn start_all(info: &BootInfo) -> Result<usize, &'static str> {
 /// up its tables, its PCR and its interrupt controller.
 pub fn ap_main(number: usize) -> ! {
     debug_assert_eq!(super::pcr::current_processor() as usize, number);
-    arch::set_irql(irql::PASSIVE_LEVEL);
+    // SAFETY: AP bootstrap completes at `PASSIVE_LEVEL` before entering idle loop.
+    unsafe { arch::set_irql(irql::PASSIVE_LEVEL) };
     time::start_cpu();
     // The stack this processor was started on becomes its idle thread's.
     if let Err(why) = thread::init_cpu(stack_of(number)) {
@@ -489,7 +491,7 @@ unsafe fn notify_processor(
     // nothing: no lock is held.
     unsafe {
         super::seh::call(
-            function as usize,
+            function as *const () as usize,
             [
                 context.addr(),
                 (&raw mut change).addr(),

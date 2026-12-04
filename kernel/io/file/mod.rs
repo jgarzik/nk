@@ -108,7 +108,8 @@ pub unsafe fn related_device(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJECT {
     // IO-1: Honor `DeviceObjectHint` recorded in `NkFileExt` so creates and
     // subsequent requests route directly to the hinted device (bypassing
     // filters attached above it).
-    if let Some(ext) = ext(file) {
+    // SAFETY: per the contract, `file` is an open `FILE_OBJECT` for this call.
+    if let Some(ext) = unsafe { ext_raw(file) } {
         let hint = ext.device_hint.load(core::sync::atomic::Ordering::Acquire);
         if !hint.is_null() {
             return hint;
@@ -186,15 +187,15 @@ pub struct NkFileExt {
     pub sfio: ke::SpinLock<Vec<(usize, usize)>>,
     /// Target oplock key extracted from `IRP_MJ_CREATE` ECPs; synchronized by
     /// `fsrtl::oplock::OPLOCK_LOCK` and torn down in [`deleted`].
-    pub oplock_key: core::cell::UnsafeCell<Option<[u8; 16]>>,
+    oplock_key: core::cell::UnsafeCell<Option<[u8; 16]>>,
     /// Guards `FILE_OBJECT.IrpList` (intrusive list of in-flight async IRPs on
     /// this file object) at `Rank::FileIrps` (ARCH-5, IO-2).
     pub irp_lock: ke::SpinLock<()>,
 }
 
 // SAFETY: `device_hint` and `txn_parameters` are atomic, `contexts` and `sfio`
-// are guarded by their `SpinLock`s, and `oplock_key` is only accessed under
-// `fsrtl::oplock`'s `OPLOCK_LOCK` or during final `deleted` teardown.
+// are guarded by their `SpinLock`s, and `oplock_key` is private and only
+// accessed via `unsafe fn oplock_key_slot` under `OPLOCK_LOCK` or final teardown.
 unsafe impl Sync for NkFileExt {}
 
 /// Pool-aligned prefix size reserved in front of `FILE_OBJECT`'s `OBJECT_HEADER`.
@@ -211,6 +212,15 @@ impl NkFileExt {
             oplock_key: core::cell::UnsafeCell::new(None),
             irp_lock: ke::SpinLock::new(ke::Rank::FileIrps, ()),
         }
+    }
+
+    /// Raw pointer to the per-file oplock key slot (`IO-1`).
+    ///
+    /// # Safety
+    /// Caller must hold `fsrtl::oplock::OPLOCK_LOCK` (or have exclusive access
+    /// during final `FILE_OBJECT` teardown).
+    pub(crate) unsafe fn oplock_key_slot(&self) -> *mut Option<[u8; 16]> {
+        self.oplock_key.get()
     }
 }
 
@@ -229,21 +239,38 @@ pub(super) fn alloc_file_object() -> Option<*mut u8> {
     Some(body)
 }
 
+/// Return the [`NkFileExt`] prefix of a referenced `FILE_OBJECT`, tied to the
+/// lifetime of the caller's [`ObRef`](object::ObRef) (`IO-1`).
+#[allow(dead_code)]
+pub fn ext(file: &object::ObRef<FILE_OBJECT>) -> Option<&NkFileExt> {
+    // SAFETY: `file` holds a live reference keeping the `FILE_OBJECT` and its
+    // `NkFileExt` prefix alive for the borrow's lifetime.
+    unsafe { ext_raw(file.as_ptr()) }
+}
+
 /// Return the [`NkFileExt`] prefix of an NK-allocated `FILE_OBJECT`, or `None`
 /// if `file` is null or not an OB-managed `FILE_OBJECT` (e.g. a driver's
-/// stack-allocated dummy struct).
-pub fn ext(file: *mut FILE_OBJECT) -> Option<&'static NkFileExt> {
-    // SAFETY: `own_record_if_type` verifies via `pool::info` before dereferencing.
+/// stack-allocated dummy struct) (`IO-1`).
+///
+/// # Safety
+/// The caller must hold a reference keeping `file` alive (and not in final
+/// `deleted` teardown) for the entire lifetime `'a`.
+pub unsafe fn ext_raw<'a>(file: *mut FILE_OBJECT) -> Option<&'a NkFileExt> {
+    // SAFETY: `own_record_if_type` verifies via `pool::info` / header tag before dereferencing.
     let ptr =
         unsafe { object::own_record_if_type(file.cast(), &object::FILE_TYPE)? }.cast::<NkFileExt>();
-    // SAFETY: `ptr` points to the live `NkFileExt` prefix of `file`.
+    // SAFETY: per the contract, `file` stays alive for `'a`.
     let r = unsafe { &*ptr };
     (r.magic == NK_FILE_EXT_MAGIC).then_some(r)
 }
 
 /// Return the KTM `TXN_PARAMETER_BLOCK` pointer associated with `file`, or null.
-pub fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {
-    let Some(ext) = ext(file) else {
+///
+/// # Safety
+/// `file` must be null or a live `FILE_OBJECT` for the duration of this call.
+pub unsafe fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {
+    // SAFETY: per the contract.
+    let Some(ext) = (unsafe { ext_raw(file) }) else {
         return core::ptr::null_mut();
     };
     let addr = ext
@@ -395,35 +422,83 @@ pub(super) fn file_for(
 /// `mm::user::copy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Buffer {
-    pub address: usize,
-    pub len: usize,
+    ptr: *mut u8,
+    len: usize,
 }
 
 impl Buffer {
     /// No buffer: a null pointer and no length.
-    pub const NONE: Self = Self { address: 0, len: 0 };
+    pub const NONE: Self = Self {
+        ptr: core::ptr::null_mut(),
+        len: 0,
+    };
 
-    /// The kernel's own memory. An empty slice is no buffer.
-    fn of(bytes: &[u8]) -> Self {
+    /// Construct from a read-only kernel slice. An empty slice is no buffer.
+    pub(crate) fn of(bytes: &[u8]) -> Self {
         if bytes.is_empty() {
             Self::NONE
         } else {
             Self {
-                address: bytes.as_ptr().addr(),
+                ptr: bytes.as_ptr().cast_mut(),
                 len: bytes.len(),
             }
         }
     }
 
-    fn ptr(self) -> *mut u8 {
-        core::ptr::with_exposed_provenance_mut(self.address)
+    /// Construct from a writable kernel slice, preserving mutable provenance (`IO-4`).
+    pub(crate) fn of_mut(bytes: &mut [u8]) -> Self {
+        if bytes.is_empty() {
+            Self::NONE
+        } else {
+            Self {
+                ptr: bytes.as_mut_ptr(),
+                len: bytes.len(),
+            }
+        }
+    }
+
+    /// Construct from a length-bounded [`UserInBuf`](crate::svc::capture::UserInBuf),
+    /// deriving both pointer and length from the wrapper (`IO-2`).
+    pub(crate) fn from_user_in(buf: crate::svc::capture::UserInBuf<'_>) -> Result<Self, NTSTATUS> {
+        let (ptr, len) = buf.into_raw_parts()?;
+        // SAFETY: `UserInBuf` upholds the kernel/user contract for `[ptr, ptr + len)`.
+        Ok(unsafe { Self::from_raw(ptr.cast_mut(), len) })
+    }
+
+    /// Construct from a length-bounded [`UserOutBuf`](crate::svc::capture::UserOutBuf),
+    /// deriving both pointer and length from the wrapper (`IO-2`).
+    pub(crate) fn from_user_out(
+        buf: crate::svc::capture::UserOutBuf<'_>,
+    ) -> Result<Self, NTSTATUS> {
+        let (ptr, len) = buf.into_raw_parts()?;
+        // SAFETY: `UserOutBuf` upholds the kernel/user contract for `[ptr, ptr + len)`.
+        Ok(unsafe { Self::from_raw(ptr, len) })
+    }
+
+    /// Construct from a raw pointer and byte length (internal kernel/driver paths).
+    ///
+    /// # Safety
+    /// For `KernelMode`, `ptr` must be null or valid for `len` bytes.
+    pub(crate) unsafe fn from_raw(ptr: *mut u8, len: usize) -> Self {
+        Self { ptr, len }
+    }
+
+    /// Numeric address of the buffer (`0` when absent).
+    #[inline(always)]
+    pub(crate) fn addr(self) -> usize {
+        self.ptr.addr()
+    }
+
+    #[inline(always)]
+    pub(super) fn ptr(self) -> *mut u8 {
+        self.ptr
     }
 
     /// What Windows makes of a user-mode requestor's buffer that the
     /// I/O manager copies: a null pointer is no buffer, whatever length
     /// came with it.
     fn if_present(self) -> Self {
-        if self.address == 0 { Self::NONE } else { self }
+        if self.ptr.is_null() { Self::NONE } else { self }
     }
 }
 
@@ -434,7 +509,7 @@ pub(super) const REFUSED: IoError = IoError::Refused(STATUS_ACCESS_VIOLATION);
 /// Probe a user-mode requestor's buffer for reading: it lies in the
 /// user range. Nothing is touched (`ProbeForRead`).
 pub(super) fn probe_read(buffer: Buffer) -> Result<(), IoError> {
-    if user::in_range(buffer.address, buffer.len) {
+    if user::in_range(buffer.addr(), buffer.len) {
         Ok(())
     } else {
         Err(REFUSED)
@@ -445,7 +520,7 @@ pub(super) fn probe_read(buffer: Buffer) -> Result<(), IoError> {
 /// user range and every page of it can be written (`ProbeForWrite`).
 pub(super) fn probe_write(buffer: Buffer) -> Result<(), IoError> {
     probe_read(buffer)?;
-    user::probe_pages(buffer.address, buffer.len).map_err(|_| REFUSED)
+    user::probe_pages(buffer.addr(), buffer.len).map_err(|_| REFUSED)
 }
 
 /// Copy a requestor's bytes into a system buffer: plainly from kernel

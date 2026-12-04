@@ -180,8 +180,8 @@ const TAG_FLUSH: u32 = u32::from_le_bytes(*b"MmFl");
 /// asked to acquire the file.
 #[derive(Clone, Copy)]
 pub struct FlushAcquire {
-    pub acquire: fn(*mut FILE_OBJECT) -> NTSTATUS,
-    pub release: fn(*mut FILE_OBJECT),
+    pub acquire: unsafe fn(*mut FILE_OBJECT) -> NTSTATUS,
+    pub release: unsafe fn(*mut FILE_OBJECT),
 }
 
 /// `MmFlushSection`: write the modified pages `range` covers (`None`:
@@ -210,7 +210,8 @@ pub fn flush_section(
     let thread = crate::ke::pcr::current_thread();
     // SAFETY: the current thread's own ETHREAD byte.
     let was = unsafe { thread.add(CACHE_MANAGER_ACTIVE).replace(1) };
-    let status = acquire.map_or(STATUS_SUCCESS, |a| (a.acquire)(file));
+    // SAFETY: `file` is pinned by `ca.flushes` for the duration of this flush.
+    let status = acquire.map_or(STATUS_SUCCESS, |a| unsafe { (a.acquire)(file) });
     if nt_error(status) {
         result.Status = status;
     } else {
@@ -226,7 +227,8 @@ pub fn flush_section(
             let _ = unsafe { pool::free(block.cast()) };
         }
         if let Some(a) = acquire {
-            (a.release)(file);
+            // SAFETY: `file` was acquired above and remains pinned by `ca.flushes`.
+            unsafe { (a.release)(file) };
         }
     }
     // SAFETY: as above.

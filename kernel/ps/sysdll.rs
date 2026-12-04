@@ -63,11 +63,6 @@ struct CachedSysDll {
     apiset_section: ObRef<mm::section::Section>,
 }
 
-// SAFETY: `ObRef` points to kernel section objects safe to share across threads.
-unsafe impl Send for CachedSysDll {}
-// SAFETY: as above; `SYSDLL` is guarded by a `PushLock`.
-unsafe impl Sync for CachedSysDll {}
-
 static SYSDLL: PushLock<Option<CachedSysDll>> =
     PushLock::ranked(crate::ex::pushlock::PassiveRank::SysDll, None);
 
@@ -75,11 +70,6 @@ struct CachedNlsBlob {
     section: ObRef<mm::section::Section>,
     size: usize,
 }
-
-// SAFETY: `ObRef` points to a kernel section object safe to share across threads.
-unsafe impl Send for CachedNlsBlob {}
-// SAFETY: guarded by `PushLock`.
-unsafe impl Sync for CachedNlsBlob {}
 
 static LOCALE_NLS: PushLock<Option<CachedNlsBlob>> =
     PushLock::ranked(crate::ex::pushlock::PassiveRank::SysDll, None);

@@ -88,12 +88,145 @@ pub enum Guard {
 /// makes into a driver goes through here: the frame between is one the
 /// dispatcher knows, and `guard` says what it is to do there.
 ///
+/// For [`Guard::Nothing`], verifies at runtime (`ARCH-16`) that no uncovered
+/// NK Rust RAII guard (`Thread::live_guards` or `PerCpu::nk_spin_guards`) is
+/// live above the innermost `Guard::Base` / `Guard::Undo` / [`drop_on_unwind`]
+/// frame.
+///
 /// # Safety
 /// `routine` is the address of a function of the Windows calling
 /// convention that may be called with these arguments now.
 pub unsafe fn call(routine: usize, args: [usize; 4], guard: &Guard) -> usize {
-    // SAFETY: per the contract; the guard outlives the call.
-    unsafe { cpu::guarded_call(routine, args, core::ptr::from_ref(guard).cast()) }
+    let live = super::thread::live_guards();
+    let spin_live = crate::arch::percpu().spin_guard_depth();
+    match guard {
+        Guard::Nothing => {
+            let covered = super::thread::unwind_covered();
+            if live != covered {
+                kd::bugcheck(format_args!(
+                    "seh::call(Guard::Nothing) to {routine:#x} with {} uncovered thread RAII guard(s) (live={live}, covered={covered})",
+                    live.saturating_sub(covered),
+                ));
+            }
+            let spin_covered = crate::arch::percpu().spin_guard_covered();
+            if spin_live != spin_covered {
+                kd::bugcheck(format_args!(
+                    "seh::call(Guard::Nothing) to {routine:#x} with {} uncovered SpinLock guard(s) (live={spin_live}, covered={spin_covered})",
+                    spin_live.saturating_sub(spin_covered),
+                ));
+            }
+            // SAFETY: per the contract; the guard outlives the call.
+            unsafe { cpu::guarded_call(routine, args, core::ptr::from_ref(guard).cast()) }
+        }
+        Guard::Base(_) | Guard::Undo { .. } => {
+            let prev_thread = super::thread::swap_unwind_covered(live);
+            let prev_spin = crate::arch::percpu().swap_spin_guard_covered(spin_live);
+            // SAFETY: per the contract; the guard outlives the call.
+            let r = unsafe { cpu::guarded_call(routine, args, core::ptr::from_ref(guard).cast()) };
+            super::thread::swap_unwind_covered(prev_thread);
+            crate::arch::percpu().swap_spin_guard_covered(prev_spin);
+            r
+        }
+    }
+}
+
+/// Opaque wrapper around an optional driver-supplied function pointer (`F`)
+/// that cannot be called directly — only routed through [`call`] (`EXRTL-8`,
+/// `FSCC-4`, `TM-3`).
+///
+/// ABI-identical (`#[repr(transparent)]`) to `Option<F>` (a nullable C function
+/// pointer in WDK structs).
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct DriverFn<F: Copy>(Option<F>);
+
+impl<F: Copy> DriverFn<F> {
+    /// Wrap an optional driver function pointer.
+    #[inline(always)]
+    pub const fn new(f: Option<F>) -> Self {
+        Self(f)
+    }
+
+    /// Extract the raw function address, or `None` if null.
+    #[inline(always)]
+    pub fn addr(self) -> Option<usize> {
+        const { assert!(core::mem::size_of::<Option<F>>() == core::mem::size_of::<usize>()) };
+        // SAFETY: `Option<F>` for any `fn` pointer uses null-pointer optimization and
+        // has identical size and representation to `usize`.
+        let raw: usize = unsafe { core::mem::transmute_copy(&self.0) };
+        (raw != 0).then_some(raw)
+    }
+
+    /// Invoke this driver function through [`call`] with up to four arguments.
+    /// Returns `None` if the function pointer is null.
+    ///
+    /// # Safety
+    /// The underlying driver function is valid to call with `args` under `guard`.
+    #[inline]
+    pub unsafe fn invoke(self, args: [usize; 4], guard: &Guard) -> Option<usize> {
+        let addr = self.addr()?;
+        // SAFETY: per caller contract.
+        Some(unsafe { call(addr, args, guard) })
+    }
+}
+
+/// Run `work(&mut guards)` behind an SEH [`Guard::Undo`] frame so `guards` is
+/// dropped in place if an SEH unwind discards this Rust stack frame (where Rust
+/// `Drop` destructors do not run) (`KE-11`, `KE-6`, `FSCC-4`).
+///
+/// On normal return, `guards` is dropped cleanly after `work` finishes. Any NK
+/// RAII guards inside `guards` are marked SEH-covered for the duration of `work`.
+pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
+    struct Slot<G, F, R> {
+        guards: core::mem::ManuallyDrop<G>,
+        work: Option<F>,
+        result: Option<R>,
+        prev_thread_covered: u32,
+        prev_spin_covered: u32,
+    }
+    /// # Safety
+    /// `ctx` points to `slot` on `drop_on_unwind`'s stack frame during SEH unwind.
+    unsafe fn undo<G, F, R>(ctx: *mut c_void) {
+        // SAFETY: `ctx` points to `slot` on `drop_on_unwind`'s stack frame and
+        // SEH is unwinding past it so normal-return drop will never run.
+        let slot = unsafe { &mut *ctx.cast::<Slot<G, F, R>>() };
+        // SAFETY: `guards` is initialized and dropped at most once.
+        unsafe { core::mem::ManuallyDrop::drop(&mut slot.guards) };
+        super::thread::swap_unwind_covered(slot.prev_thread_covered);
+        crate::arch::percpu().swap_spin_guard_covered(slot.prev_spin_covered);
+    }
+    extern "C" fn run<G, F: FnOnce(&mut G) -> R, R>(ctx: *mut Slot<G, F, R>) {
+        // SAFETY: `ctx` lives on `drop_on_unwind`'s stack frame for the duration of `call`.
+        let slot = unsafe { &mut *ctx };
+        if let Some(work) = slot.work.take() {
+            slot.result = Some(work(&mut slot.guards));
+        }
+    }
+    let mut slot = Slot {
+        guards: core::mem::ManuallyDrop::new(guards),
+        work: Some(work),
+        result: None,
+        prev_thread_covered: super::thread::unwind_covered(),
+        prev_spin_covered: crate::arch::percpu().spin_guard_covered(),
+    };
+    let guard = Guard::Undo {
+        undo: undo::<G, F, R>,
+        context: (&raw mut slot).cast(),
+    };
+    // SAFETY: `run` takes one pointer to `slot`; `guard` outlives `call`.
+    unsafe {
+        call(
+            run::<G, F, R> as *const () as usize,
+            [(&raw mut slot).addr(), 0, 0, 0],
+            &guard,
+        )
+    };
+    // SAFETY: `call` returned normally so `undo` did not run.
+    unsafe { core::mem::ManuallyDrop::drop(&mut slot.guards) };
+    match slot.result {
+        Some(result) => result,
+        None => kd::bugcheck(format_args!("seh::drop_on_unwind closure did not run")),
+    }
 }
 
 /// Run `work` behind a [`Guard::Undo`] frame so `undo(context)` executes if
@@ -172,7 +305,17 @@ pub unsafe extern "C" fn guard_handler(
     match guard {
         Some(Guard::Undo { undo, context }) if unwinding => {
             // SAFETY: what the caller asked to have done in this case.
-            unsafe { undo(*context) }
+            unsafe { undo(*context) };
+            // Clamp SEH-covered baselines so legacy `Guard::Undo` handlers that
+            // release a guard never leave `covered > live`.
+            let live = super::thread::live_guards();
+            if super::thread::unwind_covered() > live {
+                super::thread::swap_unwind_covered(live);
+            }
+            let spin_live = crate::arch::percpu().spin_guard_depth();
+            if crate::arch::percpu().spin_guard_covered() > spin_live {
+                crate::arch::percpu().swap_spin_guard_covered(spin_live);
+            }
         }
         Some(Guard::Base(how)) if !unwinding => {
             // SAFETY: the exception being dispatched.
@@ -365,7 +508,7 @@ fn dispatcher_for(
         frame.establisher,
         target,
         context,
-        handler.routine as usize as u64,
+        handler.routine as *const () as usize as u64,
         handler.data,
         scope_index,
         !interrupted,
@@ -739,6 +882,7 @@ fn new_record(code: u32, flags: u32, address: u64, parameters: &[u64]) -> EXCEPT
         ExceptionRecord: core::ptr::null_mut(),
         ExceptionAddress: address as *mut c_void,
         NumberParameters: parameters.len() as u32,
+        __unusedAlignment: 0,
         ExceptionInformation: information,
     }
 }
@@ -918,12 +1062,12 @@ unsafe fn unhandled(
          exception flags {:#x}; {} parameters: {:#x} {:#x}\n\
          pid={pid} sid={sid} pc={pc:#018x} in {} sp={sp:#018x}\n\
          {regs}",
-        ldr::locate_fatal(address),
+        ldr::FatalLocation(address),
         record.ExceptionFlags,
         record.NumberParameters,
         record.ExceptionInformation[0],
         record.ExceptionInformation[1],
-        ldr::locate_fatal(pc),
+        ldr::FatalLocation(pc),
     ))
 }
 

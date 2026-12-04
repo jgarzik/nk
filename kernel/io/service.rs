@@ -10,6 +10,7 @@
 //! ([`start_boot_services`]).
 
 use super::driver::{self, DriverError};
+use crate::svc::capture::{Requestor, UserIn};
 use crate::{cm, ldr};
 use alloc::format;
 use alloc::string::String;
@@ -367,13 +368,13 @@ pub fn stop(name: &str) -> Result<(), &'static str> {
 
 /// Extract `<name>` from `\Registry\Machine\System\CurrentControlSet\Services\<name>`.
 fn parse_service_key(
+    rq: &Requestor<'_>,
     routine: &str,
-    driver_service_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
+    driver_service_name: UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
 ) -> Result<String, NTSTATUS> {
     if driver_service_name.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let mode = driver_service_name.mode();
     let path = driver_service_name.capture_unicode_string()?;
     let (root, rest) = crate::ob::lookup(None, &path)?;
     // SAFETY: the look-up's reference; the type is read before it is
@@ -404,7 +405,7 @@ fn parse_service_key(
         if !cm::exists(&rest) {
             return Err(STATUS_OBJECT_NAME_NOT_FOUND);
         }
-        if crate::svc::capture::is_user(mode) {
+        if rq.is_user() {
             return Err(STATUS_NOT_IMPLEMENTED);
         }
         crate::kd::bugcheck(format_args!(
@@ -415,8 +416,8 @@ fn parse_service_key(
 }
 
 /// Check `SeLoadDriverPrivilege` for user-mode driver load/unload calls.
-fn require_load_driver_privilege(mode: i8) -> Result<(), NTSTATUS> {
-    if !crate::svc::capture::is_user(mode) {
+fn require_load_driver_privilege(rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
+    if !rq.is_user() {
         return Ok(());
     }
     let ok = crate::se::access::SeSinglePrivilegeCheck(
@@ -424,7 +425,7 @@ fn require_load_driver_privilege(mode: i8) -> Result<(), NTSTATUS> {
             LowPart: nk_se::token::SE_LOAD_DRIVER_PRIVILEGE as u32,
             HighPart: 0,
         },
-        mode,
+        rq.raw_mode(),
     );
     if ok == 0 {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
@@ -442,22 +443,17 @@ fn require_load_driver_privilege(mode: i8) -> Result<(), NTSTATUS> {
 /// fails with the status of opening the key. A kernel-mode caller
 /// needs no privilege; a user-mode caller must hold `SeLoadDriverPrivilege`.
 pub fn load_driver(
-    driver_service_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
-) -> NTSTATUS {
-    let mode = driver_service_name.mode();
-    if let Err(status) = require_load_driver_privilege(mode) {
-        return status;
-    }
-    let name = match parse_service_key("ZwLoadDriver", driver_service_name) {
-        Ok(name) => name,
-        Err(status) => return status,
-    };
+    rq: &Requestor<'_>,
+    driver_service_name: UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    require_load_driver_privilege(rq)?;
+    let name = parse_service_key(rq, "ZwLoadDriver", driver_service_name)?;
     match start(&name) {
         Ok(_) => {
             driver::reinitialize_drivers();
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
-        Err(error) => error.status(),
+        Err(error) => Err(error.status()),
     }
 }
 
@@ -465,20 +461,15 @@ pub fn load_driver(
 /// unload the driver whose service key `driver_service_name` names.
 /// A user-mode caller must hold `SeLoadDriverPrivilege`.
 pub fn unload_driver(
-    driver_service_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
-) -> NTSTATUS {
-    let mode = driver_service_name.mode();
-    if let Err(status) = require_load_driver_privilege(mode) {
-        return status;
-    }
-    let name = match parse_service_key("ZwUnloadDriver", driver_service_name) {
-        Ok(name) => name,
-        Err(status) => return status,
-    };
+    rq: &Requestor<'_>,
+    driver_service_name: UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    require_load_driver_privilege(rq)?;
+    let name = parse_service_key(rq, "ZwUnloadDriver", driver_service_name)?;
     match stop(&name) {
-        Ok(()) => STATUS_SUCCESS,
-        Err("the service is not running") => STATUS_OBJECT_NAME_NOT_FOUND,
-        Err(_) => STATUS_INVALID_DEVICE_REQUEST,
+        Ok(()) => Ok(STATUS_SUCCESS),
+        Err("the service is not running") => Err(STATUS_OBJECT_NAME_NOT_FOUND),
+        Err(_) => Err(STATUS_INVALID_DEVICE_REQUEST),
     }
 }
 

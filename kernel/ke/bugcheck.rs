@@ -145,7 +145,7 @@ pub unsafe extern "C" fn KeRegisterBugCheckReasonCallback(
         (&raw mut (*record).Reason).write(reason);
         (&raw mut (*record).Component).write(component);
         (&raw mut (*record).Checksum).write(rules::checksum(
-            routine.map_or(0, |routine| routine as usize),
+            routine.map_or(0, |routine| routine as *const () as usize),
             reason,
             component.addr(),
         ));
@@ -229,7 +229,7 @@ pub unsafe extern "C" fn KeRegisterBugCheckCallback(
         (&raw mut (*record).Component).write(component);
         (&raw mut (*record).Checksum).write(
             routine
-                .map_or(0, |r| r as usize)
+                .map_or(0, |r| r as *const () as usize)
                 .wrapping_add(buffer.addr())
                 .wrapping_add(length as usize)
                 .wrapping_add(component.addr()),
@@ -289,7 +289,7 @@ unsafe fn call_reason(reason: u32, data: *mut c_void, length: u32, finished: imp
             let routine = (&raw const (*record).CallbackRoutine).read();
             let fields = rules::Record {
                 blink: (*entry).Blink.addr(),
-                routine: routine.map_or(0, |routine| routine as usize),
+                routine: routine.map_or(0, |routine| routine as *const () as usize),
                 component: (&raw const (*record).Component).read().addr(),
                 checksum: (&raw const (*record).Checksum).read(),
                 reason: (&raw const (*record).Reason).read(),
@@ -337,7 +337,7 @@ unsafe fn call_plain() {
             let checksum = (&raw const (*record).Checksum).read();
             let state = (&raw const (*record).State).read();
             let expected = routine
-                .map_or(0, |r| r as usize)
+                .map_or(0, |r| r as *const () as usize)
                 .wrapping_add(buffer.addr())
                 .wrapping_add(length as usize)
                 .wrapping_add(component.addr());
@@ -346,7 +346,7 @@ unsafe fn call_plain() {
             }
             if let Some(routine) = routine {
                 seh::call(
-                    routine as usize,
+                    routine as *const () as usize,
                     [buffer.addr(), length as usize, 0, 0],
                     &Guard::Base(Unhandled::KernelMode),
                 );

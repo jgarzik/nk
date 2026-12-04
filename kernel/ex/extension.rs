@@ -96,21 +96,41 @@ struct Registration {
     driver: *mut c_void,
 }
 
-/// The table registered with `host`, under run-down protection that the
-/// caller gives back with [`release`]; `None` with no table
-/// (`ExGetExtensionTable`).
-pub fn table(host: &Host) -> Option<*const *const c_void> {
+/// RAII guard holding run-down protection on a registered extension [`Host`]'s
+/// routine table. Dropping the guard releases the protection (`EXRTL-4`).
+#[must_use = "dropping ExtensionTable immediately releases rundown protection"]
+pub struct ExtensionTable<'h> {
+    host: &'h Host,
+    ptr: *const *const c_void,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl ExtensionTable<'_> {
+    /// Raw pointer to the registered routine table (valid while `self` is held).
+    pub fn ptr(&self) -> *const *const c_void {
+        self.ptr
+    }
+}
+
+impl Drop for ExtensionTable<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self` owns one run-down protection hold acquired in `table`.
+        unsafe { super::rundown::ExReleaseRundownProtection(self.host.rundown.as_ptr()) };
+    }
+}
+
+/// The table registered with `host`, under an RAII run-down protection guard
+/// ([`ExtensionTable`]); `None` with no table (`ExGetExtensionTable`).
+pub fn table(host: &Host) -> Option<ExtensionTable<'_>> {
     // SAFETY: the host's protection, which lives for ever.
     if unsafe { super::rundown::ExAcquireRundownProtection(host.rundown.as_ptr()) } == 0 {
         return None;
     }
-    Some(host.table.load(Ordering::Acquire).cast_const().cast())
-}
-
-/// Give back the protection [`table`] took (`ExReleaseExtensionTable`).
-pub fn release(host: &Host) {
-    // SAFETY: the caller holds the protection.
-    unsafe { super::rundown::ExReleaseRundownProtection(host.rundown.as_ptr()) };
+    Some(ExtensionTable {
+        host,
+        ptr: host.table.load(Ordering::Acquire).cast_const().cast(),
+        _not_send: core::marker::PhantomData,
+    })
 }
 
 /// `ExRegisterExtension` (exported, not documented): plug the
@@ -202,8 +222,11 @@ pub unsafe extern "C" fn ExRegisterExtension(
 /// # Safety
 /// `extension` is a handle `ExRegisterExtension` gave.
 pub unsafe extern "C" fn ExUnregisterExtension(extension: *const Host) {
-    // SAFETY: per the contract, one of the static hosts.
-    let host = unsafe { &*extension };
+    let Some(&host) = HOSTS.iter().find(|&&h| core::ptr::eq(h, extension)) else {
+        crate::kd::bugcheck(format_args!(
+            "ExUnregisterExtension: {extension:p} is not a registered extension host"
+        ));
+    };
     if let Some(notify) = host.notify {
         notify(2);
     }

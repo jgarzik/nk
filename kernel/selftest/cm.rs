@@ -1992,7 +1992,7 @@ fn table_raise(_: *mut c_void, export: Export) -> Result<(), &'static str> {
     let before = (resources(), crate::cm::open_count(TABLE_KEY_FROM_ROOT));
     RAISE_CALLS.store(0, Ordering::Relaxed);
     RAISE_RETURNED.store(0, Ordering::Relaxed);
-    RAISE_EXPORT.store(export as usize, Ordering::Relaxed);
+    RAISE_EXPORT.store(export as *const () as usize, Ordering::Relaxed);
     except::arm([except::ACCEPT, except::DECLINE]);
     except::caught(query_and_raise, 0)?;
     let ran = (

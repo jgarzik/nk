@@ -341,9 +341,12 @@ fn firmware_buffer() -> Result<u32, &'static str> {
         .map(|(region, _)| region)
         .find(|r| r.phys > user::LOWEST_USER_ADDRESS && r.end() <= user::USER_PROBE_ADDRESS)
         .ok_or("firmware has no runtime region in the user range")?;
-    let firmware = file::Buffer {
-        address: region.phys as usize,
-        len: 16,
+    // SAFETY: negative test probing firmware address as user-mode buffer.
+    let firmware = unsafe {
+        file::Buffer::from_raw(
+            core::ptr::with_exposed_provenance_mut(region.phys as usize),
+            16,
+        )
     };
     let handle = open_for(0x1F_01FF, false)?;
     let none = file::Buffer::NONE;
@@ -388,9 +391,12 @@ fn firmware_buffer() -> Result<u32, &'static str> {
 /// requests made.
 fn copy_out_fault() -> Result<u32, &'static str> {
     let handle = open_for(0x1F_01FF, false)?;
-    let output = file::Buffer {
-        address: USER_OUTPUT as usize,
-        len: 8,
+    // SAFETY: user-mode VA mapped below per iteration.
+    let output = unsafe {
+        file::Buffer::from_raw(
+            core::ptr::with_exposed_provenance_mut(USER_OUTPUT as usize),
+            8,
+        )
     };
     let mut results = [Err(IoError::NoMemory); 2];
     for (result, code) in results.iter_mut().zip([GONE, GONE_PENDED]) {

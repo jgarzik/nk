@@ -58,8 +58,10 @@ macro_rules! export {
                 while start > 0 && full[start - 1] != b':' {
                     start -= 1;
                 }
-                // SAFETY: `full` is ASCII and `start` is a char boundary.
-                unsafe { core::str::from_utf8_unchecked(full.split_at(start).1) }
+                match core::str::from_utf8(full.split_at(start).1) {
+                    Ok(name) => name,
+                    Err(_) => panic!("non-UTF-8 export name"),
+                }
             },
             addr: $path as *const (),
             state: State::$state,

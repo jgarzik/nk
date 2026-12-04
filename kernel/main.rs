@@ -75,7 +75,8 @@ unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
     // First of all: the processor block is where locks and IRQL keep
     // their state, and the console takes a lock. Validate BootInfo before
     // trusting any field (BOOT-6).
-    arch::cpu_init();
+    // SAFETY: single-threaded early boot on CPU 0.
+    unsafe { arch::cpu_init() };
     if !info.is_valid() {
         arch::halt();
     }
@@ -93,7 +94,8 @@ unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
         test::abort("mm.map", format_args!("{why}"));
     }
     kd::init_framebuffer();
-    if let Err(why) = arch::low_half_init() {
+    // SAFETY: single-threaded early boot on the System address space.
+    if let Err(why) = unsafe { arch::low_half_init() } {
         test::abort("mm.low-half", format_args!("{why}"));
     }
     if let Err(why) = ldr::init(info) {
@@ -108,9 +110,13 @@ unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
     let Some(stack) = mm::stack::alloc() else {
         test::abort("mm.stack", format_args!("cannot allocate the boot stack"));
     };
-    arch::set_kernel_stack(stack.base, stack.top);
-    ke::smp::set_stack(0, stack);
-    arch::switch_stack(stack.top, on_kernel_stack, info)
+    // SAFETY: `stack` is a freshly allocated exclusive boot stack; no destructors
+    // live on the loader stack being abandoned.
+    unsafe {
+        arch::set_kernel_stack(stack.base, stack.top);
+        ke::smp::set_stack(0, stack);
+        arch::switch_stack(stack.top, on_kernel_stack, info)
+    }
 }
 
 /// The rest of boot, on the kernel's own stack.

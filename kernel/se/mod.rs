@@ -1534,17 +1534,17 @@ impl Copies {
 
 /// [`NtQuerySecurityObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwquerysecurityobject).
 pub fn query_security_object(
+    rq: &crate::svc::capture::Requestor<'_>,
     handle: nk_ntabi::ob::Handle,
     security_information: u32,
-    security_descriptor: crate::svc::capture::CallerOutBuf,
+    mut security_descriptor: crate::svc::capture::UserOutBuf<'_>,
     length: u32,
-    length_needed: crate::svc::capture::CallerOut<u32>,
-) -> NTSTATUS {
+    length_needed: crate::svc::capture::UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     use crate::ob::{handle as ob_handle, object as ob_object, security as ob_sec};
     const READ_CONTROL: u32 = 0x0002_0000;
     const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
     const SACL_SECURITY_INFORMATION: u32 = 0x0000_0008;
-    let mode = security_descriptor.mode();
     let mut req_access = 0u32;
     if (security_information & !SACL_SECURITY_INFORMATION) != 0 {
         req_access |= READ_CONTROL;
@@ -1552,15 +1552,7 @@ pub fn query_security_object(
     if (security_information & SACL_SECURITY_INFORMATION) != 0 {
         req_access |= ACCESS_SYSTEM_SECURITY;
     }
-    let (held, _) = match ob_handle::reference_for(
-        handle.as_u64(),
-        None,
-        req_access,
-        crate::svc::capture::handle_mode(mode),
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
+    let (held, _) = ob_handle::reference_for(handle.as_u64(), None, req_access, rq.handle_mode())?;
     let encode_filtered = |c: &Copies| -> Option<Vec<u8>> {
         let p = Parts::default().replaced(&c.parts(), security_information);
         let needed = p.relative_length();
@@ -1575,11 +1567,7 @@ pub fn query_security_object(
         let body = held.body();
         let ty = ob_object::type_of(body);
         if let Some(proc) = ty.security_procedure() {
-            match ob_sec::query_via_procedure(body, proc, security_information) {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => Vec::new(),
-                Err(st) => return st,
-            }
+            ob_sec::query_via_procedure(body, proc, security_information)?.unwrap_or_default()
         } else {
             let sd_ptr = ob_sec::reference(body);
             if !sd_ptr.is_null() {
@@ -1602,26 +1590,19 @@ pub fn query_security_object(
             let _ = pool::free(def);
             b
         };
-        let Some(b) = b else {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
-        b
+        b.ok_or(STATUS_INSUFFICIENT_RESOURCES)?
     } else {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     let needed = filtered.len() as u32;
-    if let Err(st) = length_needed.write_opt(needed) {
-        return st;
-    }
+    length_needed.write_opt(needed)?;
     if length < needed {
-        return STATUS_BUFFER_TOO_SMALL;
+        return Ok(STATUS_BUFFER_TOO_SMALL);
     }
-    if !filtered.is_empty()
-        && let Err(st) = security_descriptor.copy_from_slice(&filtered)
-    {
-        return st;
+    if !filtered.is_empty() {
+        security_descriptor.copy_from_slice(&filtered)?;
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `ZwSetSecurityObject` (`ntifs.h`): replace the parts of an object's
@@ -1803,12 +1784,12 @@ pub(crate) unsafe fn capture_sd(descriptor: *const c_void, mode: i8) -> Result<C
 /// names with those of `descriptor`, checking the handle's granted access and
 /// capturing `descriptor` according to `PreviousMode`.
 pub fn set_security_object(
+    rq: &crate::svc::capture::Requestor<'_>,
     handle: nk_ntabi::ob::Handle,
     information: u32,
-    descriptor: crate::svc::capture::CallerSelfDelimited,
-) -> NTSTATUS {
+    descriptor: crate::svc::capture::UserSelfDelimited<'_>,
+) -> Result<NTSTATUS, NTSTATUS> {
     use crate::ob::handle;
-    use crate::svc::capture;
     const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
     const GROUP_SECURITY_INFORMATION: u32 = 0x0000_0002;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
@@ -1818,7 +1799,6 @@ pub fn set_security_object(
     const WRITE_OWNER: u32 = 0x0008_0000;
     const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
 
-    let mode = descriptor.mode();
     let mut req_access = 0u32;
     if (information
         & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION))
@@ -1832,36 +1812,23 @@ pub fn set_security_object(
     if (information & SACL_SECURITY_INFORMATION) != 0 {
         req_access |= ACCESS_SYSTEM_SECURITY;
     }
-    let captured = match descriptor.capture_sd() {
-        Ok(c) => c,
-        Err(status) => return status,
-    };
-    if capture::is_user(mode)
+    let captured = descriptor.capture_sd()?;
+    if rq.is_user()
         && (information & OWNER_SECURITY_INFORMATION) != 0
         && let Some(owner) = captured.parts().owner
     {
         let valid = token::snapshot_current_effective().is_some_and(|t| t.valid_owner(owner));
         if !valid {
-            return STATUS_INVALID_OWNER;
+            return Err(STATUS_INVALID_OWNER);
         }
     }
-    let (body, _) = match handle::reference_for(
-        handle.as_u64(),
-        None,
-        req_access,
-        capture::handle_mode(mode),
-    ) {
-        Ok(found) => found,
-        Err(status) => return status,
-    };
-    let Some(kblock) = Copies::block(&captured.parts()) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
+    let (body, _) = handle::reference_for(handle.as_u64(), None, req_access, rq.handle_mode())?;
+    let kblock = Copies::block(&captured.parts()).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     // SAFETY: `body` is referenced and `kblock` is a validated self-relative kernel SD.
     let st = unsafe { ObSetSecurityObjectByPointer(body.cast(), information, kblock.cast()) };
     // SAFETY: pool block is uniquely owned and no longer referenced.
     let _ = unsafe { pool::free(kblock) };
-    st
+    Ok(st)
 }
 
 /// Capture a kernel-mode security descriptor update and apply `generic_mapping`
@@ -2014,20 +1981,41 @@ pub(crate) unsafe fn capture_self_relative_bytes(
     Ok(buf)
 }
 
-/// Safe wrapper around [`assign_created_sd`] for a [`crate::svc::capture::CallerSelfDelimited`]
-/// explicit security descriptor and static [`nk_ntabi::ob::GENERIC_MAPPING`].
-pub fn assign_created_sd_from_caller(
-    explicit: crate::svc::capture::CallerSelfDelimited,
+/// Safe wrapper around [`assign_created_sd_from_copies`] for a
+/// [`CapturedObjectAttributes`](crate::svc::capture::CapturedObjectAttributes)
+/// whose `SecurityDescriptor` was eagerly captured at `capture_oa` time (`SVC-3`).
+pub fn assign_created_sd_from_oa(
+    oa: Option<&crate::svc::capture::CapturedObjectAttributes>,
     is_directory: bool,
     mapping: &nk_ntabi::ob::GENERIC_MAPPING,
+    mode: crate::svc::capture::PreviousMode,
 ) -> Result<Option<Vec<u8>>, NTSTATUS> {
-    // SAFETY: `CallerSelfDelimited` satisfies `explicit.mode()`; `mapping` is a live reference.
+    let explicit = match oa {
+        Some(o) => o.security_descriptor()?,
+        None => None,
+    };
+    let eff_mode = oa.map_or(mode, |o| o.mode());
+    assign_created_sd_from_copies(None, explicit, is_directory, mapping, eff_mode)
+}
+
+/// Safe `SeAssignSecurity` over an already-captured explicit security descriptor
+/// ([`Copies`]) and optional parent directory [`ObRef`](crate::ob::object::ObRef) (`SVC-3`).
+pub fn assign_created_sd_from_copies(
+    parent_body: Option<&crate::ob::object::ObRef>,
+    explicit: Option<&Copies>,
+    is_directory: bool,
+    mapping: &nk_ntabi::ob::GENERIC_MAPPING,
+    mode: crate::svc::capture::PreviousMode,
+) -> Result<Option<Vec<u8>>, NTSTATUS> {
+    let parent_ptr = parent_body.map(crate::ob::object::ObRef::body);
+    // SAFETY: `parent_ptr` (if `Some`) is kept live by `parent_body`.
     unsafe {
-        assign_created_sd(
-            explicit.as_raw().cast(),
+        assign_created_sd_inner(
+            parent_ptr,
+            explicit,
             is_directory,
             mapping,
-            explicit.mode(),
+            mode.is_kernel(),
         )
     }
 }
@@ -2068,6 +2056,35 @@ pub unsafe fn assign_created_sd_with_parent(
     mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
     mode: i8,
 ) -> Result<Option<Vec<u8>>, NTSTATUS> {
+    let captured = if explicit.is_null() {
+        None
+    } else {
+        // SAFETY: per the contract; fault-protected for `UserMode`.
+        Some(unsafe { capture_sd(explicit, mode) }?)
+    };
+    // SAFETY: per the contract, `mapping` points to a valid `GENERIC_MAPPING`.
+    let mapping_ref = unsafe { &*mapping };
+    // SAFETY: per the contract, `parent_body` (if `Some`) is a live object body.
+    unsafe {
+        assign_created_sd_inner(
+            parent_body,
+            captured.as_ref(),
+            is_directory,
+            mapping_ref,
+            mode == nk_ntabi::io::KERNEL_MODE,
+        )
+    }
+}
+
+/// # Safety
+/// `parent_body` (if `Some`) is a live object body.
+unsafe fn assign_created_sd_inner(
+    parent_body: Option<*mut u8>,
+    explicit: Option<&Copies>,
+    is_directory: bool,
+    mapping: &nk_ntabi::ob::GENERIC_MAPPING,
+    kernel_mode: bool,
+) -> Result<Option<Vec<u8>>, NTSTATUS> {
     let Some(eff_snap) = token::snapshot_current_effective() else {
         return Ok(None);
     };
@@ -2077,15 +2094,9 @@ pub unsafe fn assign_created_sd_with_parent(
         // SAFETY: `psd` holds a referenced self-relative SD.
         unsafe { Copies::of(psd.as_ptr()) }
     });
-    let captured = if explicit.is_null() {
-        None
-    } else {
-        // SAFETY: per the contract; fault-protected for `UserMode`.
-        Some(unsafe { capture_sd(explicit, mode) }?)
-    };
     let parent_parts = parent_copies.as_ref().map(Copies::parts);
-    let explicit_parts = captured.as_ref().map(Copies::parts);
-    // SAFETY: per the contract, `mapping` points to a valid `GENERIC_MAPPING`.
+    let explicit_parts = explicit.map(Copies::parts);
+    // SAFETY: `mapping` is a valid `&GENERIC_MAPPING`.
     let generic_mapping = unsafe { access::mapping_of(mapping) };
     let assigned = nk_se::assign::assign_security(&nk_se::assign::Creation {
         parent: parent_parts.as_ref(),
@@ -2093,7 +2104,7 @@ pub unsafe fn assign_created_sd_with_parent(
         token: &eff_snap,
         is_directory,
         mapping: generic_mapping,
-        kernel_mode: mode == nk_ntabi::io::KERNEL_MODE,
+        kernel_mode,
     });
     match assigned {
         Ok(bytes) => Ok(Some(bytes)),

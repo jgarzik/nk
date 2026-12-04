@@ -696,6 +696,161 @@ pub fn reference_typed<T: object::TypedBody>(
     }
 }
 
+/// Access-right capability marker for an object type `T` (`OB-15`, `SVC-7`).
+///
+/// Subsystems define zero-sized right marker types implementing `Right<T>`
+/// (using [`define_right!`](crate::define_right)) so handle lookups return a
+/// phantom-typed [`Granted<T, R>`] proving that `R::MASK` was checked against
+/// the caller's handle (or bypassed because the caller is `PreviousMode::Kernel`).
+pub trait Right<T: object::TypedBody> {
+    /// Required access-right bitmask (`ACCESS_MASK`).
+    const MASK: u32;
+}
+
+/// Marker representing a handle lookup that checked zero access rights (`OB-15`, `SVC-7`).
+///
+/// Callers needing info-class-dependent rights look up `Granted<T, NoAccess>`
+/// and upgrade it via [`Granted::check`] or [`Granted::check_any`] once the
+/// information class is matched.
+pub struct NoAccess;
+
+impl<T: object::TypedBody> Right<T> for NoAccess {
+    const MASK: u32 = 0;
+}
+
+/// Declare one or more zero-sized [`Right`] marker types for an object body `T`.
+#[macro_export]
+macro_rules! define_right {
+    ($body:ty => $( $(#[$meta:meta])* $vis:vis struct $name:ident = $mask:expr; )+) => {
+        $(
+            $(#[$meta])*
+            $vis struct $name;
+            impl $crate::ob::handle::Right<$body> for $name {
+                const MASK: u32 = $mask;
+            }
+        )+
+    };
+}
+
+/// A referenced kernel object `ObRef<T>` paired with compile-time proof that
+/// the caller's handle satisfied access right `R` (`OB-15`, `SVC-7`).
+pub struct Granted<T: object::TypedBody, R: Right<T>> {
+    obj: ObRef<T>,
+    info: Information,
+    _right: core::marker::PhantomData<R>,
+}
+
+impl<T: object::TypedBody, R: Right<T>> Granted<T, R> {
+    /// Construct a `Granted<T, R>` for a pseudo-handle object after checking
+    /// that `pseudo_granted` satisfies `R::MASK` (generic-mapped via `T::TYPE`)
+    /// when `rq.is_user()`.
+    #[inline]
+    pub fn from_pseudo(
+        obj: ObRef<T>,
+        pseudo_granted: u32,
+        rq: &crate::svc::capture::Requestor<'_>,
+    ) -> Result<Self, NTSTATUS> {
+        const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+        if rq.is_user() {
+            let mapped = T::TYPE.resolve_access(R::MASK & !MAXIMUM_ALLOWED);
+            if (mapped & !pseudo_granted) != 0 {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+        }
+        Ok(Self {
+            obj,
+            info: Information {
+                granted: pseudo_granted,
+                attributes: Attributes::default(),
+            },
+            _right: core::marker::PhantomData,
+        })
+    }
+
+    /// Consume `self` and return the underlying [`ObRef<T>`].
+    #[inline]
+    pub fn into_inner(self) -> ObRef<T> {
+        self.obj
+    }
+
+    /// The handle's full granted access mask.
+    #[inline]
+    pub fn granted_access(&self) -> u32 {
+        self.info.granted
+    }
+
+    /// Upgrade `self` to a stricter right `R2` requiring ALL bits of `R2::MASK`.
+    ///
+    /// In `PreviousMode::Kernel` the check succeeds unconditionally (matching
+    /// Windows); in `PreviousMode::User`, returns `STATUS_ACCESS_DENIED` unless
+    /// `(self.granted_access() & R2::MASK) == R2::MASK`.
+    #[inline]
+    pub fn check<R2: Right<T>>(
+        self,
+        rq: &crate::svc::capture::Requestor<'_>,
+    ) -> Result<Granted<T, R2>, NTSTATUS> {
+        if rq.is_user() && (self.info.granted & R2::MASK) != R2::MASK {
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        Ok(Granted {
+            obj: self.obj,
+            info: self.info,
+            _right: core::marker::PhantomData,
+        })
+    }
+
+    /// Upgrade `self` to right `R2` requiring ANY bit of `R2::MASK` to be set
+    /// (for NT operations accepting e.g. `PROCESS_QUERY_INFORMATION |
+    /// PROCESS_QUERY_LIMITED_INFORMATION`).
+    #[inline]
+    pub fn check_any<R2: Right<T>>(
+        self,
+        rq: &crate::svc::capture::Requestor<'_>,
+    ) -> Result<Granted<T, R2>, NTSTATUS> {
+        if rq.is_user() && R2::MASK != 0 && (self.info.granted & R2::MASK) == 0 {
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        Ok(Granted {
+            obj: self.obj,
+            info: self.info,
+            _right: core::marker::PhantomData,
+        })
+    }
+}
+
+impl<T: object::TypedBody, R: Right<T>> core::ops::Deref for Granted<T, R> {
+    type Target = ObRef<T>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.obj
+    }
+}
+
+/// Look up `handle` in the current process (or kernel table when `rq.is_kernel()`)
+/// verifying object type `T` and ALL access bits in `R::MASK` (`OB-15`, `SVC-7`).
+pub fn lookup<T: object::TypedBody, R: Right<T>>(
+    handle: nk_ntabi::ob::Handle,
+    rq: &crate::svc::capture::Requestor<'_>,
+) -> Result<Granted<T, R>, NTSTATUS> {
+    let (obj, info) = reference_typed::<T>(handle, R::MASK, rq.handle_mode())?;
+    Ok(Granted {
+        obj,
+        info,
+        _right: core::marker::PhantomData,
+    })
+}
+
+/// Look up `handle` verifying object type `T` and that ANY bit of `R::MASK` is
+/// granted in `PreviousMode::User` (`OB-15`, `SVC-7`).
+pub fn lookup_any<T: object::TypedBody, R: Right<T>>(
+    handle: nk_ntabi::ob::Handle,
+    rq: &crate::svc::capture::Requestor<'_>,
+) -> Result<Granted<T, R>, NTSTATUS> {
+    let base = lookup::<T, NoAccess>(handle, rq)?;
+    base.check_any::<R>(rq)
+}
+
 /// As [`reference_in`], returning a typed [`ObRef<T>`] after checking `T::TYPE`.
 ///
 /// # Safety

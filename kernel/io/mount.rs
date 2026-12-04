@@ -343,139 +343,173 @@ pub unsafe extern "C" fn IoVerifyVolume(
     if device.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let (status, needs_remount) = {
-        let _crit = ke::mutex::CriticalRegionGuard::enter();
-        // SAFETY: per caller contract; `DeviceLock` lives in `device`.
+
+    /// Holds the critical region, `device->DeviceLock`, and optional `vpb` /
+    /// `target` references across `IofCallDriver`, releasing them in exact
+    /// reverse acquisition order (`target` -> `vpb` -> `DeviceLock` ->
+    /// `CriticalRegionGuard`) on both normal return and SEH unwind (`KE-6`).
+    struct VerifyGuard {
+        target: Option<*mut DEVICE_OBJECT>,
+        vpb: Option<*mut VPB>,
+        device: *mut DEVICE_OBJECT,
+        _crit: ke::mutex::CriticalRegionGuard,
+    }
+
+    impl Drop for VerifyGuard {
+        fn drop(&mut self) {
+            if let Some(target) = self.target.take() {
+                // SAFETY: `target` holds an OB reference from `IoGetAttachedDeviceReference`.
+                unsafe { object::dereference(target.cast()) };
+            }
+            if let Some(vpb) = self.vpb.take() {
+                // SAFETY: `vpb` holds a `ReferenceCount` increment taken under `VPB_LOCK`.
+                unsafe { release(vpb) };
+            }
+            // SAFETY: `self.device` is live and `DeviceLock` was acquired before constructing `Self`.
+            unsafe { ke::wait::KeSetEvent(&raw mut (*self.device).DeviceLock, 0, 0) };
+        }
+    }
+
+    let crit = ke::mutex::CriticalRegionGuard::enter();
+    // SAFETY: per caller contract; `DeviceLock` lives in `device`.
+    unsafe { ke::wait::wait(Some((&raw mut (*device).DeviceLock).cast()), None) };
+    let guard = VerifyGuard {
+        target: None,
+        vpb: None,
+        device,
+        _crit: crit,
+    };
+    let (status, needs_remount) = ke::seh::drop_on_unwind(guard, |g| {
+        // SAFETY: per caller contract; `g` holds `DeviceLock` and the critical region.
         unsafe {
-            ke::wait::wait(Some((&raw mut (*device).DeviceLock).cast()), None);
-            let result = (|| -> (NTSTATUS, bool) {
-                if ((*device).Flags & DO_VERIFY_VOLUME) == 0 {
-                    return (STATUS_SUCCESS, false);
-                }
-                let (vpb, fs_dev) = {
-                    let _lock = VPB_LOCK.lock();
-                    let vpb = (*device).Vpb.cast::<VPB>();
-                    if vpb.is_null() {
-                        (core::ptr::null_mut(), core::ptr::null_mut())
-                    } else if ((*vpb).Flags & VPB_MOUNTED) == 0 || (*vpb).DeviceObject.is_null() {
-                        (vpb, core::ptr::null_mut())
-                    } else {
-                        let dev = (*vpb).DeviceObject;
-                        // Pin BOTH `fs_dev` (OB ref) AND `vpb` (`ReferenceCount`)
-                        // across `VPB_LOCK` release so a concurrent `dismount_raw`
-                        // cannot free `vpb` while the FS handles `IRP_MN_VERIFY_VOLUME`.
-                        (*vpb).ReferenceCount += 1;
-                        object::reference(dev.cast());
-                        (vpb, dev)
-                    }
-                };
+            if ((*device).Flags & DO_VERIFY_VOLUME) == 0 {
+                return (STATUS_SUCCESS, false);
+            }
+            let (vpb, fs_dev) = {
+                let _lock = VPB_LOCK.lock();
+                let vpb = (*device).Vpb.cast::<VPB>();
                 if vpb.is_null() {
-                    iodev::clear_device_flags(device, DO_VERIFY_VOLUME);
-                    return (STATUS_SUCCESS, false);
-                }
-                if fs_dev.is_null() {
-                    return (STATUS_SUCCESS, true);
-                }
-                let target = iodev::IoGetAttachedDeviceReference(fs_dev);
-                object::dereference(fs_dev.cast());
-                if target.is_null() {
-                    release(vpb);
-                    return (STATUS_SUCCESS, true);
-                }
-                let mut event = core::mem::zeroed::<KEVENT>();
-                ke::wait::KeInitializeEvent(&raw mut event, 0, 0);
-                let mut iosb = IO_STATUS_BLOCK {
-                    Status: 0,
-                    Information: 0,
-                };
-                let request = irp::alloc((*target).StackSize);
-                if request.is_null() {
-                    object::dereference(target.cast());
-                    release(vpb);
-                    return (STATUS_INSUFFICIENT_RESOURCES, false);
-                }
-                (*request).Flags = IRP_MOUNT_COMPLETION | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO;
-                (*request).RequestorMode = KERNEL_MODE;
-                (*request).UserEvent = &raw mut event;
-                (*request).UserIosb = &raw mut iosb;
-                irp::bind_current_thread(request);
-                let next = irp::next_location(request);
-                (*next).MajorFunction = IRP_MJ_FILE_SYSTEM_CONTROL;
-                (*next).MinorFunction = IRP_MN_VERIFY_VOLUME;
-                (*next).Flags = if allow_raw_mount != 0 {
-                    SL_ALLOW_RAW_MOUNT
+                    (core::ptr::null_mut(), core::ptr::null_mut())
+                } else if ((*vpb).Flags & VPB_MOUNTED) == 0 || (*vpb).DeviceObject.is_null() {
+                    (vpb, core::ptr::null_mut())
                 } else {
-                    0
-                };
-                // `Parameters.VerifyVolume.{Vpb, DeviceObject}`.
-                (*next).Parameters[0] = vpb.addr() as u64;
-                (*next).Parameters[1] = device.addr() as u64;
-                let mut st = irp::IofCallDriver(target, request);
-                if st == STATUS_PENDING {
-                    ke::wait::wait(Some((&raw mut event).cast()), None);
-                    st = iosb.Status;
+                    let dev = (*vpb).DeviceObject;
+                    // Pin BOTH `fs_dev` (OB ref) AND `vpb` (`ReferenceCount`)
+                    // across `VPB_LOCK` release so a concurrent `dismount_raw`
+                    // cannot free `vpb` while the FS handles `IRP_MN_VERIFY_VOLUME`.
+                    (*vpb).ReferenceCount += 1;
+                    object::reference(dev.cast());
+                    (vpb, dev)
                 }
-                object::dereference(target.cast());
-                if nt_success(st) {
-                    release(vpb);
-                    iodev::clear_device_flags(device, DO_VERIFY_VOLUME);
-                    (st, false)
-                } else if st == STATUS_WRONG_VOLUME {
-                    // Swap in a fresh unmounted VPB under `VPB_LOCK` so existing
-                    // handles keep their old VPB while remount gets a clean VPB.
-                    let fresh = crate::mm::pool::alloc_zeroed(
-                        size_of::<VPB>(),
-                        u32::from_le_bytes(*b"Vpb "),
-                    )
-                    .cast::<VPB>();
-                    let mut swapped = false;
-                    let (dismount_vol, free_old) = {
-                        let _lock = VPB_LOCK.lock();
-                        (*vpb).ReferenceCount = (*vpb).ReferenceCount.saturating_sub(1);
-                        let current_vpb = (*device).Vpb.cast::<VPB>();
-                        let target = if !current_vpb.is_null() {
-                            (*current_vpb).Flags &= !VPB_MOUNTED;
-                            if !fresh.is_null() && current_vpb == vpb {
-                                (*current_vpb).Flags |= VPB_REMOVE_PENDING;
-                                (*fresh).Type = IO_TYPE_VPB;
-                                (*fresh).Size = size_of::<VPB>() as i16;
-                                (*fresh).RealDevice = device;
-                                (*device).Vpb = fresh.cast();
-                                swapped = true;
-                                current_vpb
-                            } else {
-                                vpb
-                            }
+            };
+            if vpb.is_null() {
+                iodev::clear_device_flags(device, DO_VERIFY_VOLUME);
+                return (STATUS_SUCCESS, false);
+            }
+            if fs_dev.is_null() {
+                return (STATUS_SUCCESS, true);
+            }
+            g.vpb = Some(vpb);
+            let target = iodev::IoGetAttachedDeviceReference(fs_dev);
+            object::dereference(fs_dev.cast());
+            if target.is_null() {
+                return (STATUS_SUCCESS, true);
+            }
+            g.target = Some(target);
+            let mut event = core::mem::zeroed::<KEVENT>();
+            ke::wait::KeInitializeEvent(&raw mut event, 0, 0);
+            let mut iosb = IO_STATUS_BLOCK {
+                Status: 0,
+                Information: 0,
+            };
+            let request = irp::alloc((*target).StackSize);
+            if request.is_null() {
+                return (STATUS_INSUFFICIENT_RESOURCES, false);
+            }
+            (*request).Flags = IRP_MOUNT_COMPLETION | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO;
+            (*request).RequestorMode = KERNEL_MODE;
+            (*request).UserEvent = &raw mut event;
+            (*request).UserIosb = &raw mut iosb;
+            irp::bind_current_thread(request);
+            let next = irp::next_location(request);
+            (*next).MajorFunction = IRP_MJ_FILE_SYSTEM_CONTROL;
+            (*next).MinorFunction = IRP_MN_VERIFY_VOLUME;
+            (*next).Flags = if allow_raw_mount != 0 {
+                SL_ALLOW_RAW_MOUNT
+            } else {
+                0
+            };
+            // `Parameters.VerifyVolume.{Vpb, DeviceObject}`.
+            (*next).Parameters[0] = vpb.addr() as u64;
+            (*next).Parameters[1] = device.addr() as u64;
+            let mut st = irp::IofCallDriver(target, request);
+            if st == STATUS_PENDING {
+                ke::wait::wait(Some((&raw mut event).cast()), None);
+                st = iosb.Status;
+            }
+            if let Some(t) = g.target.take() {
+                object::dereference(t.cast());
+            }
+            if nt_success(st) {
+                if let Some(v) = g.vpb.take() {
+                    release(v);
+                }
+                iodev::clear_device_flags(device, DO_VERIFY_VOLUME);
+                (st, false)
+            } else if st == STATUS_WRONG_VOLUME {
+                // Swap in a fresh unmounted VPB under `VPB_LOCK` so existing
+                // handles keep their old VPB while remount gets a clean VPB.
+                let fresh =
+                    crate::mm::pool::alloc_zeroed(size_of::<VPB>(), u32::from_le_bytes(*b"Vpb "))
+                        .cast::<VPB>();
+                let mut swapped = false;
+                let (dismount_vol, free_old) = {
+                    let _lock = VPB_LOCK.lock();
+                    let vpb = g.vpb.take().unwrap_or(vpb);
+                    (*vpb).ReferenceCount = (*vpb).ReferenceCount.saturating_sub(1);
+                    let current_vpb = (*device).Vpb.cast::<VPB>();
+                    let target = if !current_vpb.is_null() {
+                        (*current_vpb).Flags &= !VPB_MOUNTED;
+                        if !fresh.is_null() && current_vpb == vpb {
+                            (*current_vpb).Flags |= VPB_REMOVE_PENDING;
+                            (*fresh).Type = IO_TYPE_VPB;
+                            (*fresh).Size = size_of::<VPB>() as i16;
+                            (*fresh).RealDevice = device;
+                            (*device).Vpb = fresh.cast();
+                            swapped = true;
+                            current_vpb
                         } else {
                             vpb
-                        };
-                        let (vol, free_vpb) = take_if_free(target);
-                        (
-                            vol,
-                            if free_vpb {
-                                target
-                            } else {
-                                core::ptr::null_mut()
-                            },
-                        )
+                        }
+                    } else {
+                        vpb
                     };
-                    dismount(dismount_vol);
-                    if !free_old.is_null() {
-                        let _ = crate::mm::pool::free(free_old.cast());
-                    }
-                    if !fresh.is_null() && !swapped {
-                        let _ = crate::mm::pool::free(fresh.cast());
-                    }
-                    (st, true)
-                } else {
-                    release(vpb);
-                    (st, false)
+                    let (vol, free_vpb) = take_if_free(target);
+                    (
+                        vol,
+                        if free_vpb {
+                            target
+                        } else {
+                            core::ptr::null_mut()
+                        },
+                    )
+                };
+                dismount(dismount_vol);
+                if !free_old.is_null() {
+                    let _ = crate::mm::pool::free(free_old.cast());
                 }
-            })();
-            ke::wait::KeSetEvent(&raw mut (*device).DeviceLock, 0, 0);
-            result
+                if !fresh.is_null() && !swapped {
+                    let _ = crate::mm::pool::free(fresh.cast());
+                }
+                (st, true)
+            } else {
+                if let Some(v) = g.vpb.take() {
+                    release(v);
+                }
+                (st, false)
+            }
         }
-    };
+    });
     if needs_remount {
         // SAFETY: `device` is live and `DeviceLock` has been released.
         return unsafe { super::fs::mount_volume(device, allow_raw_mount != 0) };

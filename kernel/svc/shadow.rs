@@ -16,7 +16,6 @@
 //! or pre-compacted callers).
 
 #![allow(non_snake_case)]
-#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 
 use super::MAX_SYSCALL_ARGS;
 use crate::ex::pushlock::PushLock;

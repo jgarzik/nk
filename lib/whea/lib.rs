@@ -9,11 +9,11 @@
 //! (`WheaAddErrorSourceDeviceDriver`, `WheapInitializeErrorSource`,
 //! `WheapAddErrorSource`, `WheaRemoveErrorSource`).
 //!
-//! `unsafe` (rule 6 of `doc/UNSAFE.md`): this crate uses `unsafe` strictly for
-//! reading/writing packed `#[repr(C)]` WHEA descriptor/record headers into
-//! caller-provided byte buffers after explicit bounds checks.
+//! `lib/whea` contains pure record/source logic with `#![forbid(unsafe_code)]`
+//! for all production code (`LIB-1`).
 
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), forbid(unsafe_code))]
 
 extern crate alloc;
 
@@ -551,18 +551,40 @@ pub fn device_driver_record(report: &Report<'_>) -> Option<Vec<u8>> {
     };
     let mut record = Vec::new();
     record.try_reserve_exact(length).ok()?;
-    // SAFETY: both are plain data of the sizes named, with no padding:
-    // they are packed.
-    unsafe {
-        record.extend_from_slice(core::slice::from_raw_parts(
-            (&raw const header).cast::<u8>(),
-            header_length,
-        ));
-        record.extend_from_slice(core::slice::from_raw_parts(
-            (&raw const section).cast::<u8>(),
-            descriptor_length,
-        ));
-    }
+    let push_guid = |out: &mut Vec<u8>, g: GUID| {
+        out.extend_from_slice(&g.Data1.to_le_bytes());
+        out.extend_from_slice(&g.Data2.to_le_bytes());
+        out.extend_from_slice(&g.Data3.to_le_bytes());
+        out.extend_from_slice(&g.Data4);
+    };
+    record.extend_from_slice(&{ header.Signature }.to_le_bytes());
+    record.extend_from_slice(&{ header.Revision }.to_le_bytes());
+    record.extend_from_slice(&{ header.SignatureEnd }.to_le_bytes());
+    record.extend_from_slice(&{ header.SectionCount }.to_le_bytes());
+    record.extend_from_slice(&{ header.Severity }.to_le_bytes());
+    record.extend_from_slice(&{ header.ValidBits }.to_le_bytes());
+    record.extend_from_slice(&{ header.Length }.to_le_bytes());
+    record.extend_from_slice(&{ header.Timestamp }.to_le_bytes());
+    push_guid(&mut record, { header.PlatformId });
+    push_guid(&mut record, { header.PartitionId });
+    push_guid(&mut record, { header.CreatorId });
+    push_guid(&mut record, { header.NotifyType });
+    record.extend_from_slice(&{ header.RecordId }.to_le_bytes());
+    record.extend_from_slice(&{ header.Flags }.to_le_bytes());
+    record.extend_from_slice(&{ header.PersistenceInfo }.to_le_bytes());
+    record.extend_from_slice(&header.Reserved);
+    debug_assert_eq!(record.len(), header_length);
+    record.extend_from_slice(&{ section.SectionOffset }.to_le_bytes());
+    record.extend_from_slice(&{ section.SectionLength }.to_le_bytes());
+    record.extend_from_slice(&{ section.Revision }.to_le_bytes());
+    record.push(section.ValidBits);
+    record.push(section.Reserved);
+    record.extend_from_slice(&{ section.Flags }.to_le_bytes());
+    push_guid(&mut record, { section.SectionType });
+    push_guid(&mut record, { section.FRUId });
+    record.extend_from_slice(&{ section.SectionSeverity }.to_le_bytes());
+    record.extend_from_slice(&section.FRUText);
+    debug_assert_eq!(record.len(), offset);
     record.extend_from_slice(report.data);
     Some(record)
 }

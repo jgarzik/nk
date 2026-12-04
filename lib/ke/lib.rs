@@ -10,11 +10,16 @@
 
 #![cfg_attr(not(test), no_std)]
 
+#[deny(unsafe_code)]
 pub mod apc;
+#[deny(unsafe_code)]
 pub mod bugcheck;
+#[deny(unsafe_code)]
 pub mod kdpower;
 pub mod sched;
+#[deny(unsafe_code)]
 pub mod topology;
+#[deny(unsafe_code)]
 pub mod wait;
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -195,6 +200,79 @@ impl Held {
             self.depth -= 1;
             self.counts[self.depth] = 0;
             Ok(())
+        }
+    }
+}
+
+/// LIFO stack of raised-IRQL guard tokens (`KE-9`, `ARCH-15`).
+///
+/// Each `ke::irql::Raised` guard pushes a unique non-zero token paired with
+/// the IRQL it raised from, and pops that token on drop. Dropping two guards
+/// out of order returns `Err(Violation::NotInnermost)` instead of silently
+/// lowering IRQL below an outer guard.
+#[derive(Debug)]
+pub struct IrqlStack<const N: usize> {
+    tokens: [u16; N],
+    old_irqls: [u8; N],
+    next_token: u16,
+    depth: u8,
+}
+
+impl<const N: usize> Default for IrqlStack<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> IrqlStack<N> {
+    pub const fn new() -> Self {
+        Self {
+            tokens: [0; N],
+            old_irqls: [0; N],
+            next_token: 1,
+            depth: 0,
+        }
+    }
+
+    pub fn depth(&self) -> usize {
+        usize::from(self.depth)
+    }
+
+    /// Push `old_irql` and return the unique non-zero token to pass to [`pop`](Self::pop).
+    pub fn push(&mut self, old_irql: u8) -> Result<u16, Violation> {
+        let depth = usize::from(self.depth);
+        if depth == N {
+            return Err(Violation::TooDeep);
+        }
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1);
+        if self.next_token == 0 {
+            self.next_token = 1;
+        }
+        self.tokens[depth] = token;
+        self.old_irqls[depth] = old_irql;
+        self.depth += 1;
+        Ok(token)
+    }
+
+    /// Pop the innermost guard token, returning its saved `old_irql`.
+    /// Returns `Violation::NotInnermost` if `token` is still live beneath a
+    /// newer guard, or `Violation::NotHeld` if `token` is not on the stack.
+    pub fn pop(&mut self, token: u16) -> Result<u8, Violation> {
+        let depth = usize::from(self.depth);
+        if depth == 0 {
+            return Err(Violation::NotHeld);
+        }
+        let top = depth - 1;
+        if self.tokens[top] == token {
+            self.depth -= 1;
+            self.tokens[top] = 0;
+            return Ok(self.old_irqls[top]);
+        }
+        if self.tokens[..depth].contains(&token) {
+            Err(Violation::NotInnermost)
+        } else {
+            Err(Violation::NotHeld)
         }
     }
 }
@@ -1269,7 +1347,10 @@ mod tests {
         // equal to another.
         let dues = [5 * T + 900, 5 * T + 100, TURN + 5 * T, 5 * T + 100];
         let mut nodes = timers(&dues);
-        let p: Vec<*mut ListEntry> = nodes.iter_mut().map(|n| &raw mut n.link).collect();
+        let p: Vec<*mut ListEntry> = nodes
+            .iter_mut()
+            .map(|n| core::ptr::from_mut(n).cast::<ListEntry>())
+            .collect();
         let mut table = TimerBuckets::new();
         // SAFETY: the nodes outlive the table's use of them.
         unsafe {
@@ -1306,7 +1387,10 @@ mod tests {
         let dues = [7 * T + 1, 7 * T + 2, 7 * T + 3];
         for victim in 0..3 {
             let mut nodes = timers(&dues);
-            let p: Vec<*mut ListEntry> = nodes.iter_mut().map(|n| &raw mut n.link).collect();
+            let p: Vec<*mut ListEntry> = nodes
+                .iter_mut()
+                .map(|n| core::ptr::from_mut(n).cast::<ListEntry>())
+                .collect();
             let mut table = TimerBuckets::new();
             // SAFETY: as above.
             unsafe {
@@ -1725,5 +1809,30 @@ mod tests {
         h.release(0x1000);
         assert_eq!(h.depth(), 0);
         assert_eq!(h.max_rank(), 0);
+    }
+
+    #[test]
+    fn irql_stack_enforces_strict_lifo_and_capacity() {
+        let mut s: IrqlStack<3> = IrqlStack::new();
+        assert_eq!(s.depth(), 0);
+        assert_eq!(s.pop(1), Err(Violation::NotHeld));
+
+        let t1 = s.push(0).unwrap();
+        let t2 = s.push(1).unwrap();
+        let t3 = s.push(2).unwrap();
+        assert_eq!(s.depth(), 3);
+        assert_eq!(s.push(2), Err(Violation::TooDeep));
+
+        // Dropping an outer token while inner tokens remain is rejected.
+        assert_eq!(s.pop(t1), Err(Violation::NotInnermost));
+        assert_eq!(s.pop(t2), Err(Violation::NotInnermost));
+        assert_eq!(s.pop(999), Err(Violation::NotHeld));
+
+        // Strict LIFO pops succeed and restore saved IRQLs.
+        assert_eq!(s.pop(t3), Ok(2));
+        assert_eq!(s.pop(t2), Ok(1));
+        assert_eq!(s.pop(t1), Ok(0));
+        assert_eq!(s.depth(), 0);
+        assert_eq!(s.pop(t1), Err(Violation::NotHeld));
     }
 }

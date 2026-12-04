@@ -206,6 +206,7 @@ pub struct LUID_AND_ATTRIBUTES {
 /// [`PRIVILEGE_SET`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_privilege_set):
 /// a count, a control word and that many privileges; one is declared.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PRIVILEGE_SET {
     pub PrivilegeCount: u32,
     pub Control: u32,
@@ -382,6 +383,36 @@ pub struct TOKEN_PRIVILEGES {
     pub Privileges: [LUID_AND_ATTRIBUTES; 1],
 }
 
+/// [`TOKEN_GROUPS`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_groups):
+/// count-prefixed array of [`SID_AND_ATTRIBUTES`] entries.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TOKEN_GROUPS {
+    pub GroupCount: u32,
+    pub Groups: [SID_AND_ATTRIBUTES; 1],
+}
+
+/// [`TOKEN_OWNER`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_owner).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TOKEN_OWNER {
+    pub Owner: *mut c_void,
+}
+
+/// [`TOKEN_PRIMARY_GROUP`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_primary_group).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TOKEN_PRIMARY_GROUP {
+    pub PrimaryGroup: *mut c_void,
+}
+
+/// [`TOKEN_DEFAULT_DACL`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_default_dacl).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TOKEN_DEFAULT_DACL {
+    pub DefaultDacl: *mut c_void,
+}
+
 /// [`TOKEN_ACCESS_INFORMATION`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_access_information):
 /// packed security snapshot used by `SeAccessCheckFromState` and
 /// `SeTokenFromAccessInformation`.
@@ -411,6 +442,14 @@ const _: () = {
     assert!(offset_of!(SID_AND_ATTRIBUTES_HASH, Hash) == 16);
     assert!(size_of::<TOKEN_PRIVILEGES>() == 16);
     assert!(offset_of!(TOKEN_PRIVILEGES, Privileges) == 4);
+    assert!(size_of::<TOKEN_GROUPS>() == 24);
+    assert!(offset_of!(TOKEN_GROUPS, Groups) == 8);
+    assert!(size_of::<TOKEN_OWNER>() == 8);
+    assert!(offset_of!(TOKEN_OWNER, Owner) == 0);
+    assert!(size_of::<TOKEN_PRIMARY_GROUP>() == 8);
+    assert!(offset_of!(TOKEN_PRIMARY_GROUP, PrimaryGroup) == 0);
+    assert!(size_of::<TOKEN_DEFAULT_DACL>() == 8);
+    assert!(offset_of!(TOKEN_DEFAULT_DACL, DefaultDacl) == 0);
     assert!(size_of::<TOKEN_ACCESS_INFORMATION>() == 88);
     assert!(offset_of!(TOKEN_ACCESS_INFORMATION, RestrictedSidHash) == 8);
     assert!(offset_of!(TOKEN_ACCESS_INFORMATION, Privileges) == 16);

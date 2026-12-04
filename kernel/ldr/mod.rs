@@ -771,7 +771,17 @@ fn refused(name: &str, error: &LoadError) {
 /// refused (`STATUS_IMAGE_ALREADY_LOADED`), as Windows refuses to load a
 /// driver whose image is in memory.
 pub fn load(name: &str, file: &[u8]) -> Result<Image, LoadError> {
-    serialised(|| load_top(name, file)).inspect_err(|error| refused(name, error))
+    let image = serialised(|| load_top(name, file)).inspect_err(|error| refused(name, error))?;
+    if crate::ps::notify::has_image_callbacks() {
+        let full = if name.starts_with('\\') {
+            alloc::string::String::from(name)
+        } else {
+            alloc::format!("\\SystemRoot\\System32\\drivers\\{name}")
+        };
+        let wide: Vec<u16> = full.encode_utf16().collect();
+        crate::ps::notify::notify_image_load(&wide, 0, image.base, image.size, true);
+    }
+    Ok(image)
 }
 
 /// Load a top-level driver image and initialise every library loaded on
@@ -786,7 +796,7 @@ fn load_top(name: &str, file: &[u8]) -> Result<Image, LoadError> {
         }
     };
     if let Err(err) = commit_pending(pending) {
-        unload_image(&image);
+        unload_image(image);
         return Err(err);
     }
     Ok(image)
@@ -799,7 +809,7 @@ fn load_top(name: &str, file: &[u8]) -> Result<Image, LoadError> {
 /// imports from) still has its entry point called as its turn comes.
 /// The library keeps that image.
 pub fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
-    serialised(|| {
+    let image = serialised(|| {
         let module = MODULES.lock().named(name.as_bytes());
         if let Some(module) = module.filter(|m| m.library && !m.unloading) {
             let entry = with_libraries(|libraries| {
@@ -822,7 +832,17 @@ pub fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
         }
         load_top(name, file)
     })
-    .inspect_err(|error| refused(name, error))
+    .inspect_err(|error| refused(name, error))?;
+    if !image.shared && crate::ps::notify::has_image_callbacks() {
+        let full = if name.starts_with('\\') {
+            alloc::string::String::from(name)
+        } else {
+            alloc::format!("\\SystemRoot\\System32\\drivers\\{name}")
+        };
+        let wide: Vec<u16> = full.encode_utf16().collect();
+        crate::ps::notify::notify_image_load(&wide, 0, image.base, image.size, true);
+    }
+    Ok(image)
 }
 
 /// Validate PE headers, section alignment, and image size cap (LDR-4).
@@ -1585,10 +1605,14 @@ pub fn begin_unload_at(base: u64, shared: bool) -> bool {
     serialised(|| MODULES.lock().begin_unload(base))
 }
 
-/// Unmap an image and free its memory. No code in it may run again.
-/// The libraries it imported from lose an importer; one that has none
-/// left is unloaded after it.
-pub fn unload(image: &Image) {
+/// Unmap an image and free its memory, consuming ownership of `image` so it
+/// cannot be unloaded twice. The libraries it imported from lose an importer;
+/// one that has none left is unloaded after it.
+///
+/// # Safety
+/// No processor may be executing code from `image`, and no lingering callbacks,
+/// timers, DPCs, or pointers into `image`'s mapped sections may remain live.
+pub unsafe fn unload(image: Image) {
     if image.shared {
         return;
     }
@@ -1596,11 +1620,11 @@ pub fn unload(image: &Image) {
 }
 
 /// As [`unload`], for the holder of the loader's mutex.
-fn unload_image(image: &Image) {
+fn unload_image(image: Image) {
     let module = MODULES.lock().remove(image.base);
     // The image's addresses go back first, so that the next image of
     // this size is given them again and its view the view's.
-    release(image, true);
+    release(&image, true);
     if let Some(module) = module {
         unmap_view(module.view, image.pages);
     }
@@ -1654,7 +1678,7 @@ fn drop_importer(base: u64) {
         Some(library)
     });
     if let Some(library) = library {
-        unload_image(&library.image);
+        unload_image(library.image);
     }
 }
 
@@ -1757,22 +1781,27 @@ pub fn with_module_view<R>(address: u64, f: impl FnOnce(&Module, &[u8]) -> R) ->
 
 /// Where `address` is, for the report of a fatal error: prints as
 /// `sioctl.sys+0x1234`, or as `no image`. Takes the table whoever holds
-/// it, so only the path that stops the system may ask.
-pub fn locate_fatal(address: u64) -> Located {
+/// it, so only the path that stops the system may ask (`ARCH-2`, `KE-4`).
+///
+/// # Safety
+/// Every other online processor must be stopped (`kd::stopping()`).
+pub unsafe fn locate_fatal(address: u64) -> Located {
+    // SAFETY: per caller contract.
     Located(
-        MODULES
-            .force_lock()
+        unsafe { MODULES.force_lock() }
             .containing(address)
             .map(|module| (module, address - module.base)),
     )
 }
 
 /// Like [`locate_fatal`], returning `None` when `address` does not lie inside
-/// any loaded image. Only safe to call from the stopping processor.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-pub fn try_locate_fatal(address: u64) -> Option<Located> {
-    MODULES
-        .force_lock()
+/// any loaded image.
+///
+/// # Safety
+/// Every other online processor must be stopped (`kd::stopping()`).
+pub unsafe fn try_locate_fatal(address: u64) -> Option<Located> {
+    // SAFETY: per caller contract.
+    unsafe { MODULES.force_lock() }
         .containing(address)
         .map(|module| Located(Some((module, address - module.base))))
 }
@@ -1783,7 +1812,13 @@ pub struct FatalLocation(pub u64);
 
 impl core::fmt::Display for FatalLocation {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Display::fmt(&locate_fatal(self.0), f)
+        let loc = if crate::kd::stopping() {
+            // SAFETY: `kd::stopping()` is set only once `kd::stop()` owns system stop.
+            unsafe { locate_fatal(self.0) }
+        } else {
+            Located(module_containing(self.0).map(|m| (m, self.0 - m.base)))
+        };
+        core::fmt::Display::fmt(&loc, f)
     }
 }
 

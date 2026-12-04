@@ -24,18 +24,19 @@ pub(crate) fn buffer(bytes: usize) -> *mut u8 {
     pool::alloc(bytes.max(1), TAG)
 }
 
-/// A driver's wide string, where it lies.
-#[derive(Clone, Copy)]
-pub(crate) struct Wide {
+/// A driver's wide string, where it lies, scoped to the lifetime `'a` of the
+/// call that vouches for the underlying buffer (`EXRTL-2`).
+pub(crate) struct Wide<'a> {
     buffer: *const u16,
     /// In units.
     length: usize,
+    _lifetime: core::marker::PhantomData<&'a [u16]>,
 }
 
-impl Wide {
+impl<'a> Wide<'a> {
     /// # Safety
     /// `string` points to a counted string whose buffer holds `Length`
-    /// bytes, and stays so while the result is used.
+    /// bytes, and stays valid for `'a`.
     pub(crate) unsafe fn of(string: *const UNICODE_STRING) -> Self {
         // SAFETY: per the contract. Drivers may pack strings, so read
         // unaligned.
@@ -43,23 +44,29 @@ impl Wide {
             Self {
                 buffer: (&raw const (*string).Buffer).read_unaligned(),
                 length: usize::from((&raw const (*string).Length).read_unaligned()) / 2,
+                _lifetime: core::marker::PhantomData,
             }
         }
     }
 
-    pub(crate) fn len(self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.length
     }
 
-    pub(crate) fn unit(self, at: usize) -> u16 {
-        debug_assert!(at < self.length);
-        // SAFETY: `of`'s contract: the buffer holds `length` units.
+    pub(crate) fn unit(&self, at: usize) -> u16 {
+        assert!(
+            at < self.length,
+            "Wide::unit index {at} out of bounds for len {}",
+            self.length
+        );
+        // SAFETY: `of`'s contract guarantees `buffer` holds `length` units for `'a`,
+        // and `at < self.length` was checked above.
         unsafe { self.buffer.add(at).read_unaligned() }
     }
 
     /// The units in order, each read when it is asked for.
-    pub(crate) fn units(self) -> impl ExactSizeIterator<Item = u16> {
-        (0..self.length).map(move |at| self.unit(at))
+    pub(crate) fn units(&self) -> impl ExactSizeIterator<Item = u16> + '_ {
+        (0..self.length).map(|at| self.unit(at))
     }
 }
 

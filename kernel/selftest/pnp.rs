@@ -705,14 +705,14 @@ fn hal_device() -> Result<(), &'static str> {
         return Err("the HAL's device's key does not hold what Windows' report writes");
     }
     // SAFETY: the tree's device.
-    let stack = unsafe { pnp::engine::stack_drivers(hal.pdo as *mut DEVICE_OBJECT) };
+    let stack = unsafe { pnp::engine::stack_drivers(hal.pdo() as *mut DEVICE_OBJECT) };
     if stack != ["\\Driver\\ACPI_HAL", "\\Driver\\PnpManager"] {
         return Err("the HAL's device's stack is not ACPI_HAL on PnpManager");
     }
     let acpi = node::by_instance("ACPI_HAL\\PNP0C08\\0")
         .and_then(node::get)
         .ok_or("there is no ACPI_HAL\\PNP0C08\\0")?;
-    if acpi.parent != hal.pdo
+    if acpi.parent != hal.pdo()
         || acpi.level != 2
         || acpi.hardware_ids != ["ACPI_HAL\\PNP0C08", "*PNP0C08"]
         || !acpi.compatible_ids.is_empty()
@@ -768,7 +768,7 @@ fn enumerate(bench: &Bench) -> Result<(), &'static str> {
         return Err("the node does not hold the requirements the installed device states");
     }
     // SAFETY: the tree's device.
-    let flags = unsafe { (*(found.pdo as *mut DEVICE_OBJECT)).Flags };
+    let flags = unsafe { (*(found.pdo() as *mut DEVICE_OBJECT)).Flags };
     if flags & 0x1000 == 0 {
         return Err("the child is not marked DO_BUS_ENUMERATED_DEVICE");
     }
@@ -836,7 +836,7 @@ fn property_of(device: *mut DEVICE_OBJECT, which: u32, room: usize) -> (NTSTATUS
 /// routines.
 fn properties(bench: &Bench) -> Result<(), &'static str> {
     let found = child(1).ok_or("the bus's child has no node")?;
-    let pdo = found.pdo as *mut DEVICE_OBJECT;
+    let pdo = found.pdo() as *mut DEVICE_OBJECT;
     let multi = |strings: &[&str]| -> Vec<u8> {
         ids::to_multi_sz(strings)
             .into_iter()
@@ -1064,7 +1064,7 @@ fn interface(bench: &Bench) -> Result<(), &'static str> {
     use pnp::interface::{IoRegisterDeviceInterface, IoSetDeviceInterfaceState};
     use pnp::notify::{IoRegisterPlugPlayNotification, IoUnregisterPlugPlayNotificationEx};
     let found = child(1).ok_or("the bus's child has no node")?;
-    let pdo = found.pdo as *mut DEVICE_OBJECT;
+    let pdo = found.pdo() as *mut DEVICE_OBJECT;
     let class = ids::guid_from_text(CLASS).ok_or("the class is not a GUID")?;
     let expected = format!("\\??\\{}#{CLASS}", found.instance.replace('\\', "#"));
     let mut wide_link: Vec<u16> = expected.encode_utf16().collect();
@@ -1534,7 +1534,7 @@ fn add_device_order() -> Result<u64, &'static str> {
         return Err("the node does not list the drivers added");
     }
     // SAFETY: the tree's device.
-    let stack = unsafe { pnp::engine::stack_drivers(found.pdo as *mut DEVICE_OBJECT) };
+    let stack = unsafe { pnp::engine::stack_drivers(found.pdo() as *mut DEVICE_OBJECT) };
     let expected = [UPPER, FUNCTION, LOWER, BUS].map(|name| format!("\\Driver\\{name}"));
     if stack != expected {
         return Err("the stack is not upper filter, driver, lower filter, bus");
@@ -1620,7 +1620,7 @@ fn failed_start() -> Result<(), &'static str> {
         return Err("the three devices added were not each told the device is removed");
     }
     // SAFETY: the tree's device.
-    let stack = unsafe { pnp::engine::stack_drivers(found.pdo as *mut DEVICE_OBJECT) };
+    let stack = unsafe { pnp::engine::stack_drivers(found.pdo() as *mut DEVICE_OBJECT) };
     if stack != [format!("\\Driver\\{BUS}")] {
         return Err("devices are still attached to the failed device");
     }

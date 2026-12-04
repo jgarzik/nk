@@ -234,7 +234,7 @@ fn worker(index: usize) {
         // unhandled in a system thread.
         unsafe {
             seh::call(
-                routine as usize,
+                routine as *const () as usize,
                 [parameter.addr(), 0, 0, 0],
                 &Guard::Base(Unhandled::SystemThread),
             )
@@ -939,7 +939,7 @@ mod embedded_tests {
         /// # Safety
         /// Called as a work routine.
         unsafe extern "C" fn raise(_: *mut c_void) {
-            crate::arch::set_irql(irql::DISPATCH_LEVEL);
+            let _ = irql::raise(irql::DISPATCH_LEVEL);
         }
         // SAFETY: static storage for an item that is on no queue.
         unsafe {

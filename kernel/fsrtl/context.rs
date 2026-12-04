@@ -5,6 +5,7 @@
 
 use super::{lock_contexts, unlock_contexts};
 use crate::ex::pushlock::{PassiveRank, PushLock};
+use crate::ke::seh::{self, Guard};
 use crate::mm::pool;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -27,7 +28,11 @@ pub extern "C" fn FsRtlRegisterFltMgrCalls(calls: *const c_void) {
     FLTMGR_CALLS.swap(calls.cast_mut(), Ordering::AcqRel);
 }
 
-fn stream_supported(header: *mut FSRTL_ADVANCED_FCB_HEADER) -> bool {
+/// True when `header` is an advanced FCB header that supports filter contexts.
+///
+/// # Safety
+/// `header` is null or a live `FSRTL_ADVANCED_FCB_HEADER`.
+unsafe fn stream_supported(header: *mut FSRTL_ADVANCED_FCB_HEADER) -> bool {
     if header.is_null() {
         return false;
     }
@@ -58,7 +63,8 @@ pub unsafe extern "C" fn FsRtlInsertPerStreamContext(
     header: *mut FSRTL_ADVANCED_FCB_HEADER,
     ctx: *mut FSRTL_PER_STREAM_CONTEXT,
 ) -> NTSTATUS {
-    if !stream_supported(header) || ctx.is_null() {
+    // SAFETY: `header` is a live advanced FCB header per caller contract.
+    if !unsafe { stream_supported(header) } || ctx.is_null() {
         return STATUS_INVALID_DEVICE_REQUEST;
     }
     // SAFETY: per the contract.
@@ -85,7 +91,8 @@ pub unsafe extern "C" fn FsRtlLookupPerStreamContextInternal(
     owner_id: *mut c_void,
     instance_id: *mut c_void,
 ) -> *mut FSRTL_PER_STREAM_CONTEXT {
-    if !stream_supported(header) {
+    // SAFETY: `header` is null or a live advanced FCB header per caller contract.
+    if !unsafe { stream_supported(header) } {
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract.
@@ -116,7 +123,8 @@ pub unsafe extern "C" fn FsRtlRemovePerStreamContext(
     owner_id: *mut c_void,
     instance_id: *mut c_void,
 ) -> *mut FSRTL_PER_STREAM_CONTEXT {
-    if !stream_supported(header) {
+    // SAFETY: `header` is null or a live advanced FCB header per caller contract.
+    if !unsafe { stream_supported(header) } {
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract.
@@ -351,12 +359,20 @@ pub unsafe extern "C" fn FsRtlTeardownPerFileContexts(per_file_ptr: *mut *mut c_
         }
         let _ = pool::free(ctrl.cast());
     }
-    for (ctx, cb) in to_free {
-        if let Some(free_fn) = cb {
-            // SAFETY: driver-supplied `FreeCallback` invoked outside lock.
-            unsafe { free_fn(ctx.cast()) };
+    seh::drop_on_unwind(to_free.into_iter(), |iter| {
+        for (ctx, cb) in iter {
+            if let Some(free_fn) = cb {
+                // SAFETY: driver-supplied `FreeCallback` invoked outside lock through SEH (`FSCC-4`).
+                unsafe {
+                    seh::call(
+                        free_fn as *const () as usize,
+                        [ctx.addr(), 0, 0, 0],
+                        &Guard::Nothing,
+                    );
+                }
+            }
         }
-    }
+    });
 }
 
 /// [`FsRtlInsertPerFileObjectContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlinsertperfileobjectcontext).
@@ -375,7 +391,8 @@ pub unsafe extern "C" fn FsRtlInsertPerFileObjectContext(
     if file_object.is_null() || ctx.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(ext) = crate::io::file::ext(file_object) else {
+    // SAFETY: `file_object` is a live `FILE_OBJECT` per caller contract.
+    let Some(ext) = (unsafe { crate::io::file::ext_raw(file_object) }) else {
         return STATUS_INVALID_PARAMETER;
     };
     let mut list = ext.contexts.lock();
@@ -400,7 +417,8 @@ pub unsafe extern "C" fn FsRtlLookupPerFileObjectContext(
     owner_id: *mut c_void,
     instance_id: *mut c_void,
 ) -> *mut FSRTL_PER_FILEOBJECT_CONTEXT {
-    let Some(ext) = crate::io::file::ext(file_object) else {
+    // SAFETY: `file_object` is null or a live `FILE_OBJECT` per caller contract.
+    let Some(ext) = (unsafe { crate::io::file::ext_raw(file_object) }) else {
         return core::ptr::null_mut();
     };
     let list = ext.contexts.lock();
@@ -423,7 +441,8 @@ pub unsafe extern "C" fn FsRtlRemovePerFileObjectContext(
     owner_id: *mut c_void,
     instance_id: *mut c_void,
 ) -> *mut FSRTL_PER_FILEOBJECT_CONTEXT {
-    let Some(ext) = crate::io::file::ext(file_object) else {
+    // SAFETY: `file_object` is null or a live `FILE_OBJECT` per caller contract.
+    let Some(ext) = (unsafe { crate::io::file::ext_raw(file_object) }) else {
         return core::ptr::null_mut();
     };
     let mut list = ext.contexts.lock();

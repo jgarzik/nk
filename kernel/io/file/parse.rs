@@ -4,7 +4,7 @@
 use super::super::{TAG_FILE_NAME, device, irp, mount};
 use super::{
     IoError, IoResult, NK_FILE_EXT_MAGIC, NkFileExt, alloc_file_object, clear_file_flags, discard,
-    ext, file_of, related_device, request, set_file_flags, start, submit,
+    file_of, related_device, request, set_file_flags, start, submit,
 };
 use crate::mm::pool;
 use crate::ob::object::ObRef;
@@ -71,8 +71,64 @@ impl<'a> OpenRequest<'a> {
     }
 }
 
-/// Magic tag verifying an `OpenPacket` passed as `ParseContext` to
-/// [`parse_device`] / [`parse_file`] (`IopParseDevice`, ARCH-4).
+/// Active in-flight `(thread_addr, open_packet_addr)` pairs created by NK's
+/// `open_object_as` / `parse_file` (`IO-11`). Checked instead of trusting magic
+/// bytes in a foreign driver's `ParseContext`.
+static ACTIVE_OPEN_PACKETS: ke::SpinLock<Vec<(usize, usize)>> =
+    ke::SpinLock::new(ke::Rank::TableLeaf, Vec::new());
+
+/// RAII registration of an in-flight stack [`OpenPacket`] for the current thread.
+struct OpenPacketGuard {
+    thread: usize,
+    pkt: usize,
+}
+
+impl OpenPacketGuard {
+    fn enter(pkt: *mut OpenPacket<'_>) -> Self {
+        ke::thread::guard_enter();
+        let thread = ke::thread::current().addr();
+        let pkt = pkt.addr();
+        ACTIVE_OPEN_PACKETS.lock().push((thread, pkt));
+        Self { thread, pkt }
+    }
+}
+
+impl Drop for OpenPacketGuard {
+    fn drop(&mut self) {
+        let empty = {
+            let mut active = ACTIVE_OPEN_PACKETS.lock();
+            if let Some(pos) = active
+                .iter()
+                .rposition(|&(t, p)| t == self.thread && p == self.pkt)
+            {
+                active.swap_remove(pos);
+            }
+            if active.is_empty() {
+                core::mem::take(&mut *active)
+            } else {
+                Vec::new()
+            }
+        };
+        drop(empty);
+        ke::thread::guard_leave();
+    }
+}
+
+/// True iff `context` is a live [`OpenPacket`] registered by the current thread.
+fn is_active_open_packet(context: *mut c_void) -> bool {
+    if context.is_null() {
+        return false;
+    }
+    let thread = ke::thread::current().addr();
+    let addr = context.addr();
+    ACTIVE_OPEN_PACKETS
+        .lock()
+        .iter()
+        .any(|&(t, p)| t == thread && p == addr)
+}
+
+/// Magic tag still carried on [`OpenPacket`] for diagnostics alongside
+/// [`ACTIVE_OPEN_PACKETS`] membership.
 const OPEN_PACKET_MAGIC: u64 = u64::from_le_bytes(*b"NKOPNPKT");
 
 /// Maximum number of `STATUS_REPARSE` redirections followed during one open
@@ -133,9 +189,9 @@ pub unsafe extern "C" fn parse_device(
             )
         }
     };
-    // SAFETY: `context` is either null or points to an `OpenPacket` created by
-    // `open_object_as` / `parse_file` (external callers pass null per WDK).
-    let is_pkt = !context.is_null() && unsafe { context.cast::<u64>().read() == OPEN_PACKET_MAGIC };
+    // Verify `context` against the current thread's active `OpenPacket` table
+    // rather than trusting magic bytes in foreign memory (`IO-11`).
+    let is_pkt = is_active_open_packet(context);
 
     // Direct `DEVICE_OBJECT` lookup via `ObReferenceObjectByName` /
     // `ObOpenObjectByName` with `IoDeviceObjectType` (ARCH-4).
@@ -381,7 +437,8 @@ pub unsafe extern "C" fn parse_device(
         (*file).IrpList.Blink = &raw mut (*file).IrpList;
         se::token::SeCreateAccessState(state, aux, desired, &FILE_GENERIC_MAPPING);
         let named = set_name(file, remainder);
-        if let Some(file_ext) = ext(file) {
+        // SAFETY: `file` is freshly allocated and owned by this open path.
+        if let Some(file_ext) = super::ext_raw(file) {
             if !hint_dev.is_null() {
                 file_ext
                     .device_hint
@@ -414,7 +471,7 @@ pub unsafe extern "C" fn parse_device(
                     (*irp).SystemBuffer = system.cast();
                     (*irp).Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
                 }
-                match start(file, irp, request.requestor_mode).wait() {
+                match start(file, irp, request.requestor_mode).wait_for_create() {
                     Err(IoError::NotCompleted { dispatch_status }) => {
                         create_not_completed(related_device(file), major, dispatch_status)
                     }
@@ -550,7 +607,7 @@ pub unsafe extern "C" fn parse_file(
         {
             return STATUS_OBJECT_PATH_SYNTAX_BAD;
         }
-        let is_pkt = !context.is_null() && context.cast::<u64>().read() == OPEN_PACKET_MAGIC;
+        let is_pkt = is_active_open_packet(context);
         if is_pkt {
             let pkt = &mut *context.cast::<OpenPacket<'_>>();
             pkt.related = Some(ObRef::new(parse_object.cast()));
@@ -608,18 +665,21 @@ pub unsafe extern "C" fn parse_file(
                 granted: 0,
                 reparse_name: None,
             };
-            parse_device(
-                dev.cast(),
-                object_type,
-                access_state,
-                access_mode,
-                attributes,
-                complete_name,
-                remaining_name,
-                (&raw mut pkt).cast(),
-                security_qos,
-                object,
-            )
+            let pkt_ptr = &raw mut pkt;
+            ke::seh::drop_on_unwind(OpenPacketGuard::enter(pkt_ptr), |_| {
+                parse_device(
+                    dev.cast(),
+                    object_type,
+                    access_state,
+                    access_mode,
+                    attributes,
+                    complete_name,
+                    remaining_name,
+                    pkt_ptr.cast(),
+                    security_qos,
+                    object,
+                )
+            })
         }
     }
 }
@@ -669,7 +729,7 @@ unsafe fn set_name(file: *mut FILE_OBJECT, name: &[u16]) -> bool {
 unsafe fn create_not_completed(device: *mut DEVICE_OBJECT, major: u8, status: NTSTATUS) -> ! {
     // SAFETY: per the contract; a device's driver object outlives it.
     let routine = unsafe { (*(*device).DriverObject).MajorFunction[usize::from(major)] }
-        .map_or(0, |routine| routine as usize as u64);
+        .map_or(0, |routine| routine as *const () as usize as u64);
     match crate::ldr::module_containing(routine) {
         Some(module) => crate::kd::bugcheck(format_args!(
             "a driver's dispatch routine at {}+{:#x} returned {status:#x} for a create request \
@@ -764,19 +824,25 @@ pub fn open_object_as(
             granted: 0,
             reparse_name: None,
         };
-        // SAFETY: `pkt` is a valid `OpenPacket` for the duration of this call.
-        match unsafe {
-            ob::open_by_name_with_state(
-                cur_root,
-                cur_name,
-                ob_attrs,
-                Some(&object::FILE_TYPE),
-                request.desired_access,
-                request.requestor_mode,
-                core::ptr::null_mut(),
-                (&raw mut pkt).cast(),
-            )
-        } {
+        let pkt_ptr = &raw mut pkt;
+        let open_res = ke::seh::drop_on_unwind(OpenPacketGuard::enter(pkt_ptr), |_| {
+            // SAFETY: `pkt_ptr` stays live on this stack frame and is registered
+            // in `ACTIVE_OPEN_PACKETS` until `OpenPacketGuard` drops on return or
+            // SEH unwind.
+            unsafe {
+                ob::open_by_name_with_state(
+                    cur_root,
+                    cur_name,
+                    ob_attrs,
+                    Some(&object::FILE_TYPE),
+                    request.desired_access,
+                    request.requestor_mode,
+                    core::ptr::null_mut(),
+                    pkt_ptr.cast(),
+                )
+            }
+        });
+        match open_res {
             Ok((ob, granted, _, _)) => {
                 let res = pkt.io_result.unwrap_or(IoResult {
                     status: STATUS_SUCCESS,
@@ -846,18 +912,38 @@ pub fn close(handle: u64) -> NTSTATUS {
     handle::close(handle)
 }
 
+/// Allocate an IRP for `IRP_MJ_CLEANUP` or `IRP_MJ_CLOSE`, which must not be
+/// silently dropped (`IopAllocateIrpMustSucceed`): retry briefly after yielding
+/// on pool pressure and bugcheck if memory remains exhausted rather than
+/// freeing the `FILE_OBJECT` behind the file system's back.
+///
+/// # Safety
+/// `file` is a live file object with a device, called at `PASSIVE_LEVEL`.
+unsafe fn request_must_succeed(file: *mut FILE_OBJECT, major: u8) -> *mut IRP {
+    for _ in 0..8 {
+        // SAFETY: per the contract.
+        if let Ok(irp) = unsafe { request(file, major, [0; 4]) } {
+            return irp;
+        }
+        ke::thread::yield_now();
+    }
+    crate::kd::bugcheck(format_args!(
+        "0x00000019 MUST_SUCCEED_POOL_EMPTY: failed to allocate IRP (major {major:#x}) for file {file:p}"
+    ));
+}
+
 /// Tell the driver the last handle to `file` has closed.
 ///
 /// # Safety
 /// `file` is a live file object with a device.
 unsafe fn cleanup(file: *mut FILE_OBJECT) {
     // SAFETY: per the contract. A driver may legitimately not handle
-    // cleanup, so its result is nobody's concern.
+    // cleanup, so its completion status is nobody's concern, but the
+    // request itself must be allocated and sent.
     unsafe {
-        let _ = request(file, IRP_MJ_CLEANUP, [0; 4]).and_then(|irp| {
-            (*irp).Flags = IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API;
-            submit(file, irp)
-        });
+        let irp = request_must_succeed(file, IRP_MJ_CLEANUP);
+        (*irp).Flags = IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API;
+        let _ = submit(file, irp);
         set_file_flags(file, FO_CLEANUP_COMPLETE);
     }
 }
@@ -912,10 +998,9 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
                 if (*file).Flags & FO_HANDLE_CREATED == 0 {
                     cleanup(file);
                 }
-                let _ = request(file, IRP_MJ_CLOSE, [0; 4]).and_then(|irp| {
-                    (*irp).Flags = IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API;
-                    submit(file, irp)
-                });
+                let irp = request_must_succeed(file, IRP_MJ_CLOSE);
+                (*irp).Flags = IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API;
+                let _ = submit(file, irp);
             }
             let vpb = (*file).Vpb.cast::<VPB>();
             if !vpb.is_null() {
@@ -1180,7 +1265,10 @@ pub unsafe extern "C" fn IoCopyDeviceObjectHint(
     source: *mut FILE_OBJECT,
     target: *mut FILE_OBJECT,
 ) -> NTSTATUS {
-    let (Some(src_ext), Some(dst_ext)) = (ext(source), ext(target)) else {
+    // SAFETY: `source` and `target` are live `FILE_OBJECT`s per caller contract.
+    let (Some(src_ext), Some(dst_ext)) = (unsafe { super::ext_raw(source) }, unsafe {
+        super::ext_raw(target)
+    }) else {
         return STATUS_INVALID_PARAMETER;
     };
     if !dst_ext

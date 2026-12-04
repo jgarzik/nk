@@ -17,6 +17,7 @@ use super::key_of;
 use crate::ex::work;
 use crate::ke::{Rank, SpinLock, wait};
 use crate::ob::{handle, object};
+use crate::svc::capture::{DeferredUserOut, KernelOnlyPtr, Requestor, UserOut, UserOutBuf, UserVa};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -61,13 +62,10 @@ impl SyncNotify {
 
 /// How a watcher is told: each part may be absent (0 / None).
 struct Telling {
-    /// The caller's `IO_STATUS_BLOCK` (for async user watches).
-    status_block: usize,
-    /// Referenced owning `EPROCESS` for `status_block` so `tell` attaches to
-    /// the watcher's address space before writing a user-mode `IO_STATUS_BLOCK`.
-    process: usize,
+    /// Deferred user-mode `IO_STATUS_BLOCK` bound to the owning process (`SVC-13`).
+    status_block: Option<DeferredUserOut<IO_STATUS_BLOCK>>,
     /// The caller's event, an object referenced for the watch.
-    event: usize,
+    event: Option<object::ObRef<KEVENT>>,
     /// The caller's `WORK_QUEUE_ITEM`, and the queue it goes on.
     work_item: usize,
     queue: u32,
@@ -111,34 +109,15 @@ unsafe fn tell(telling: Telling, status: NTSTATUS) {
         if let Some(ref sync) = telling.sync {
             sync.status.store(status, Ordering::Release);
         }
-        if telling.status_block != 0 {
+        if let Some(deferred_iosb) = telling.status_block {
             let iosb = IO_STATUS_BLOCK {
                 Status: status,
                 Information: 0,
             };
-            let ptr =
-                core::ptr::with_exposed_provenance_mut::<IO_STATUS_BLOCK>(telling.status_block);
-            if telling.process != 0 {
-                let proc_ptr = core::ptr::with_exposed_provenance_mut::<u8>(telling.process);
-                if crate::ps::process::PsGetCurrentProcess().cast::<u8>() == proc_ptr {
-                    let _ = crate::svc::capture::write_iosb(ptr, iosb, nk_ntabi::io::USER_MODE);
-                } else {
-                    crate::ps::process::with_attached_process_ptr(proc_ptr.cast(), || {
-                        let _ = crate::svc::capture::write_iosb(ptr, iosb, nk_ntabi::io::USER_MODE);
-                    });
-                }
-                object::dereference(proc_ptr);
-            } else {
-                let _ = crate::svc::capture::write_iosb(ptr, iosb, nk_ntabi::io::USER_MODE);
-            }
-        } else if telling.process != 0 {
-            let proc_ptr = core::ptr::with_exposed_provenance_mut::<u8>(telling.process);
-            object::dereference(proc_ptr);
+            let _ = deferred_iosb.complete_iosb(iosb);
         }
-        if telling.event != 0 {
-            let event = core::ptr::with_exposed_provenance_mut::<u8>(telling.event);
-            wait::KeSetEvent(event.cast(), 0, 0);
-            object::dereference(event);
+        if let Some(ref event) = telling.event {
+            wait::KeSetEvent(event.as_ptr(), 0, 0);
         }
         if let Some(ref sync) = telling.sync {
             wait::KeSetEvent(sync.ev.get(), 0, 0);
@@ -207,10 +186,15 @@ pub unsafe extern "C" fn CmRegisterMachineHiveLoadedNotification(
         return STATUS_INVALID_PARAMETER;
     }
     let cookie = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(0u64));
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; driver callback runs under `seh::call` with no
+    // live NK RAII guards or `Drop` locals (`cookie` is already owned by caller).
     unsafe {
         handle_out.write_unaligned(cookie.cast());
-        callback(context);
+        crate::ke::seh::call(
+            callback as *const () as usize,
+            [context.addr(), 0, 0, 0],
+            &crate::ke::seh::Guard::Nothing,
+        );
     }
     nk_ntabi::status::STATUS_SUCCESS
 }
@@ -252,41 +236,30 @@ pub unsafe extern "C" fn CmUnregisterMachineHiveLoadedNotification(handle: *mut 
 /// | no memory | `STATUS_INSUFFICIENT_RESOURCES` |
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn notify_change_key(
+    rq: &Requestor<'_>,
     key_handle: Handle,
     event: Handle,
-    work_item: *mut c_void,
-    queue: *mut c_void,
-    status_block: crate::svc::capture::CallerOut<IO_STATUS_BLOCK>,
+    work_item: KernelOnlyPtr<nk_ntabi::ex::WORK_QUEUE_ITEM>,
+    queue: UserVa,
+    status_block: UserOut<'_, IO_STATUS_BLOCK>,
     filter: u32,
     watch_tree: u8,
-    _buffer: crate::svc::capture::CallerOutBuf,
+    _buffer: UserOutBuf<'_>,
     _buffer_size: u32,
     asynchronous: u8,
-) -> NTSTATUS {
-    let mode = status_block.mode();
-    let handle_mode = crate::svc::capture::handle_mode(mode);
+) -> Result<NTSTATUS, NTSTATUS> {
     // Held to the end of the call: longer than any lock.
-    let held = match key_of(key_handle, super::KEY_NOTIFY) {
-        Ok(held) => held,
-        Err(status) => return status,
-    };
+    let held = key_of(rq, key_handle, super::KEY_NOTIFY)?;
     if !notify::filter_is_legal(filter) {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let event = if event.is_null() {
-        core::ptr::null_mut()
+        None
     } else {
-        match handle::reference_for(
-            event.as_u64(),
-            Some(&raw const object::EVENT_TYPE),
-            0x2,
-            handle_mode,
-        ) {
-            // The watch's reference from here: given up when it fires
-            // or goes.
-            Ok((body, _)) => body.into_raw(),
-            Err(status) => return status,
-        }
+        // The watch's reference from here: dropped automatically when
+        // `Telling` completes or fails to register.
+        let (ev, _) = handle::reference_typed::<KEVENT>(event, 0x2, rq.handle_mode())?;
+        Some(ev)
     };
     if asynchronous == 0 {
         let sync = SyncNotify::new();
@@ -296,24 +269,24 @@ pub(crate) fn notify_change_key(
             filter,
             subtree: watch_tree != 0,
             what: Telling {
-                status_block: 0,
-                process: 0,
-                event: event.expose_provenance(),
+                status_block: None,
+                event,
                 work_item: 0,
                 queue: 0,
                 sync: Some(sync.clone()),
             },
         };
-        if WATCHES.lock().add(watch).is_err() {
-            if !event.is_null() {
-                // SAFETY: the reference taken above.
-                unsafe { object::dereference(event) };
-            }
-            return STATUS_INSUFFICIENT_RESOURCES;
+        // Bind the result before dropping any rejected `Watch` (`ObRef` + `Arc`)
+        // so object dereferences never run while holding `WATCHES` at `DISPATCH_LEVEL`.
+        let added = WATCHES.lock().add(watch);
+        if added.is_err() {
+            drop(added);
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         // SAFETY: `sync` is heap-allocated and kept alive by `Arc` even if
         // `wait_as` returns early on thread termination before `tell` fires.
-        let wait_st = unsafe { wait::wait_as(Some(sync.ev.get().cast()), None, mode, false) };
+        let wait_st =
+            unsafe { wait::wait_as(Some(sync.ev.get().cast()), None, rq.raw_mode(), false) };
         let final_status = sync.status.load(Ordering::Acquire);
         let final_status = if final_status == STATUS_PENDING && wait_st != 0 {
             wait_st as NTSTATUS
@@ -325,11 +298,9 @@ pub(crate) fn notify_change_key(
                 Status: final_status,
                 Information: 0,
             };
-            if let Err(fault) = status_block.write_iosb(iosb) {
-                return fault;
-            }
+            status_block.write_iosb(iosb)?;
         }
-        return final_status;
+        return Ok(final_status);
     }
     // On Windows (`CM_ASYNC_KERNEL_POST_BLOCK` / `PostAsyncKernel`),
     // asynchronous kernel-mode `ZwNotifyChangeKey` never stores or
@@ -337,25 +308,17 @@ pub(crate) fn notify_change_key(
     // pass a stack-local `IO_STATUS_BLOCK` and return on `STATUS_PENDING`.
     // Conversely, user-mode async callers pass an APC routine rather than a
     // kernel `WORK_QUEUE_ITEM`.
-    let is_user = crate::svc::capture::is_user(mode);
-    let async_status_block = if is_user {
-        status_block.as_raw().expose_provenance()
+    let async_status_block = if rq.is_user() && !status_block.is_null() {
+        let p = crate::ps::process::PsGetCurrentProcess();
+        // SAFETY: `p` is the live calling `EPROCESS`.
+        let proc_ref = unsafe { object::ObRef::new_typed(p) };
+        status_block.defer(proc_ref)
     } else {
-        0
+        None
     };
-    let async_work_item = if is_user {
-        0
-    } else {
-        work_item.expose_provenance()
-    };
-    let async_process = if is_user && !status_block.is_null() {
-        let p = crate::ps::process::PsGetCurrentProcess().cast::<u8>();
-        // SAFETY: `p` is the live calling `EPROCESS`; reference is released by `tell` or error path.
-        unsafe { object::reference(p) };
-        p.expose_provenance()
-    } else {
-        0
-    };
+    let async_work_item = work_item
+        .as_kernel_ptr()
+        .map_or(0, |p| p.expose_provenance());
     let watch = Watch {
         key: held.key().index(),
         owner: held.body().addr(),
@@ -363,29 +326,22 @@ pub(crate) fn notify_change_key(
         subtree: watch_tree != 0,
         what: Telling {
             status_block: async_status_block,
-            process: async_process,
-            event: event.expose_provenance(),
+            event,
             work_item: async_work_item,
             // A `WORK_QUEUE_TYPE`, passed in a pointer's place.
             queue: queue.addr() as u32,
             sync: None,
         },
     };
+    // Drop the `WATCHES` spinlock guard before dropping any rejected `Watch`
+    // (`ObRef<KEVENT>`, `DeferredUserOut`, `Arc`) so object deletion never runs
+    // at `DISPATCH_LEVEL` under `Rank::TableLeaf`.
     let added = WATCHES.lock().add(watch);
     match added {
-        Ok(()) => STATUS_PENDING,
-        Err(_) => {
-            if !event.is_null() {
-                // SAFETY: the reference taken above.
-                unsafe { object::dereference(event) };
-            }
-            if async_process != 0 {
-                // SAFETY: the process reference taken above.
-                unsafe {
-                    object::dereference(core::ptr::with_exposed_provenance_mut(async_process));
-                }
-            }
-            STATUS_INSUFFICIENT_RESOURCES
+        Ok(()) => Ok(STATUS_PENDING),
+        Err(rejected) => {
+            drop(rejected);
+            Err(STATUS_INSUFFICIENT_RESOURCES)
         }
     }
 }

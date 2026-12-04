@@ -10,6 +10,7 @@
 #![allow(non_snake_case)]
 
 use super::splay::{RtlDelete, RtlSplay};
+use crate::ke::seh::{DriverFn, Guard};
 use core::cmp::Ordering;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
@@ -19,38 +20,56 @@ use nk_ntabi::rtl::{
     GENERIC_EQUAL, GENERIC_GREATER_THAN, GENERIC_LESS_THAN, RTL_GENERIC_TABLE, RTL_SPLAY_LINKS,
 };
 use nk_rtl::generic_table::{self as core_gt, Search};
-use nk_rtl::splay::Links;
 
-struct RawSplayLinks;
+mod adapter {
+    use core::ptr::null_mut;
+    use nk_ntabi::rtl::RTL_SPLAY_LINKS;
+    use nk_rtl::splay::Links;
 
-impl Links for RawSplayLinks {
-    type Node = *mut RTL_SPLAY_LINKS;
-    const NULL: Self::Node = null_mut();
-    fn parent(&self, n: Self::Node) -> Self::Node {
-        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
-        unsafe { (*n).Parent }
+    /// Adapter over live `RTL_SPLAY_LINKS` nodes; constructible only via
+    /// `unsafe fn new` (`EXRTL-1`).
+    pub(super) struct RawSplayLinks(());
+
+    impl RawSplayLinks {
+        /// # Safety
+        /// Every non-null `RTL_SPLAY_LINKS` pointer reachable from the tree
+        /// passed alongside this adapter must be live and writable for the call.
+        pub(super) unsafe fn new() -> Self {
+            Self(())
+        }
     }
-    fn left(&self, n: Self::Node) -> Self::Node {
-        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
-        unsafe { (*n).LeftChild }
-    }
-    fn right(&self, n: Self::Node) -> Self::Node {
-        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
-        unsafe { (*n).RightChild }
-    }
-    fn set_parent(&mut self, n: Self::Node, to: Self::Node) {
-        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
-        unsafe { (*n).Parent = to };
-    }
-    fn set_left(&mut self, n: Self::Node, to: Self::Node) {
-        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
-        unsafe { (*n).LeftChild = to };
-    }
-    fn set_right(&mut self, n: Self::Node, to: Self::Node) {
-        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
-        unsafe { (*n).RightChild = to };
+
+    impl Links for RawSplayLinks {
+        type Node = *mut RTL_SPLAY_LINKS;
+        const NULL: Self::Node = null_mut();
+        fn parent(&self, n: Self::Node) -> Self::Node {
+            // SAFETY: `RawSplayLinks::new` guarantees `n` is a live `RTL_SPLAY_LINKS`.
+            unsafe { (*n).Parent }
+        }
+        fn left(&self, n: Self::Node) -> Self::Node {
+            // SAFETY: as above.
+            unsafe { (*n).LeftChild }
+        }
+        fn right(&self, n: Self::Node) -> Self::Node {
+            // SAFETY: as above.
+            unsafe { (*n).RightChild }
+        }
+        fn set_parent(&mut self, n: Self::Node, to: Self::Node) {
+            // SAFETY: as above.
+            unsafe { (*n).Parent = to };
+        }
+        fn set_left(&mut self, n: Self::Node, to: Self::Node) {
+            // SAFETY: as above.
+            unsafe { (*n).LeftChild = to };
+        }
+        fn set_right(&mut self, n: Self::Node, to: Self::Node) {
+            // SAFETY: as above.
+            unsafe { (*n).RightChild = to };
+        }
     }
 }
+
+use adapter::RawSplayLinks;
 
 /// Header preceding the caller's element inside each `RTL_GENERIC_TABLE` node.
 #[repr(C)]
@@ -121,11 +140,21 @@ unsafe fn find_node(
         if root.is_null() {
             return Search::Empty;
         }
-        let compare = (*table)
-            .CompareRoutine
-            .expect("RTL_GENERIC_TABLE CompareRoutine");
-        core_gt::find_node(&RawSplayLinks, root, |node| {
-            match compare(table, buffer, elem_ptr(node.cast::<EntryHeader>())) {
+        let compare = DriverFn::new((*table).CompareRoutine);
+        let links = RawSplayLinks::new();
+        core_gt::find_node(&links, root, |node| {
+            let res = compare
+                .invoke(
+                    [
+                        table.addr(),
+                        buffer.addr(),
+                        elem_ptr(node.cast::<EntryHeader>()).addr(),
+                        0,
+                    ],
+                    &Guard::Nothing,
+                )
+                .expect("RTL_GENERIC_TABLE CompareRoutine") as u32;
+            match res {
                 GENERIC_LESS_THAN => Ordering::Less,
                 GENERIC_GREATER_THAN => Ordering::Greater,
                 _ => Ordering::Equal,
@@ -157,14 +186,15 @@ pub unsafe extern "C" fn RtlInsertElementGenericTable(
             }
             return elem_ptr(existing.cast::<EntryHeader>());
         }
-        let alloc_fn = (*table)
-            .AllocateRoutine
-            .expect("RTL_GENERIC_TABLE AllocateRoutine");
+        let alloc_fn = DriverFn::new((*table).AllocateRoutine);
         let total = HEADER_SIZE.saturating_add(buffer_size as usize);
         let Ok(total_u32) = u32::try_from(total) else {
             return null_mut();
         };
-        let raw = alloc_fn(table, total_u32).cast::<EntryHeader>();
+        let raw_addr = alloc_fn
+            .invoke([table.addr(), total_u32 as usize, 0, 0], &Guard::Nothing)
+            .expect("RTL_GENERIC_TABLE AllocateRoutine");
+        let raw = core::ptr::with_exposed_provenance_mut::<EntryHeader>(raw_addr);
         if raw.is_null() {
             if !new_element.is_null() {
                 new_element.write(0);
@@ -176,7 +206,7 @@ pub unsafe extern "C" fn RtlInsertElementGenericTable(
                 .cast::<u8>()
                 .copy_from_nonoverlapping(buffer.cast::<u8>(), buffer_size as usize);
         }
-        let mut links = RawSplayLinks;
+        let mut links = RawSplayLinks::new();
         (*table).TableRoot = core_gt::link_and_splay(&mut links, pos, &raw mut (*raw).splay);
         // Append to `InsertOrderList` tail.
         let head = &raw mut (*table).InsertOrderList;
@@ -244,8 +274,10 @@ pub unsafe extern "C" fn RtlDeleteElementGenericTable(
         (*table).OrderedPointer = head;
         (*table).WhichOrderedElement = 0;
         (*table).NumberGenericTableElements = (*table).NumberGenericTableElements.saturating_sub(1);
-        let free_fn = (*table).FreeRoutine.expect("RTL_GENERIC_TABLE FreeRoutine");
-        free_fn(table, node.cast());
+        let free_fn = DriverFn::new((*table).FreeRoutine);
+        free_fn
+            .invoke([table.addr(), node.addr(), 0, 0], &Guard::Nothing)
+            .expect("RTL_GENERIC_TABLE FreeRoutine");
         1
     }
 }
@@ -315,7 +347,8 @@ pub unsafe extern "C" fn RtlEnumerateGenericTable(
             return null_mut();
         }
         let prev = if restart != 0 { null_mut() } else { root };
-        let next = core_gt::next_in_order(&RawSplayLinks, root, prev);
+        let links = RawSplayLinks::new();
+        let next = core_gt::next_in_order(&links, root, prev);
         if next.is_null() {
             return null_mut();
         }
@@ -344,7 +377,8 @@ pub unsafe extern "C" fn RtlEnumerateGenericTableWithoutSplaying(
             return null_mut();
         }
         let prev = restart_key.read().cast::<RTL_SPLAY_LINKS>();
-        let next = core_gt::next_in_order(&RawSplayLinks, root, prev);
+        let links = RawSplayLinks::new();
+        let next = core_gt::next_in_order(&links, root, prev);
         restart_key.write(next.cast());
         if next.is_null() {
             null_mut()
@@ -452,9 +486,7 @@ pub unsafe extern "C" fn RtlInsertElementGenericTableFull(
             TABLE_INSERT_AS_RIGHT => Search::InsertRight(node_or_parent.cast::<RTL_SPLAY_LINKS>()),
             _ => return null_mut(),
         };
-        let alloc_fn = (*table)
-            .AllocateRoutine
-            .expect("RTL_GENERIC_TABLE AllocateRoutine");
+        let alloc_fn = DriverFn::new((*table).AllocateRoutine);
         let Some(total) = buffer_size.checked_add(core::mem::size_of::<EntryHeader>() as u32)
         else {
             if !new_element.is_null() {
@@ -462,7 +494,10 @@ pub unsafe extern "C" fn RtlInsertElementGenericTableFull(
             }
             return null_mut();
         };
-        let raw = alloc_fn(table, total).cast::<EntryHeader>();
+        let raw_addr = alloc_fn
+            .invoke([table.addr(), total as usize, 0, 0], &Guard::Nothing)
+            .expect("RTL_GENERIC_TABLE AllocateRoutine");
+        let raw = core::ptr::with_exposed_provenance_mut::<EntryHeader>(raw_addr);
         if raw.is_null() {
             if !new_element.is_null() {
                 new_element.write(0);
@@ -474,7 +509,7 @@ pub unsafe extern "C" fn RtlInsertElementGenericTableFull(
                 .cast::<u8>()
                 .copy_from_nonoverlapping(buffer.cast::<u8>(), buffer_size as usize);
         }
-        let mut links = RawSplayLinks;
+        let mut links = RawSplayLinks::new();
         (*table).TableRoot = core_gt::link_and_splay(&mut links, pos, &raw mut (*raw).splay);
         let head = &raw mut (*table).InsertOrderList;
         let tail = (*head).Blink;

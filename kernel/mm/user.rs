@@ -192,20 +192,33 @@ pub fn in_range(address: usize, len: usize) -> bool {
 }
 
 /// Read and write back one byte of every page of the `len` bytes at
-/// `address`, a range in the user half: what Windows' `ProbeForWrite`
-/// does after its range check. `Err` is the first fault.
+/// `address`, after verifying the range lies in the user half: what Windows'
+/// `ProbeForWrite` does. `Err` is the first fault (or an out-of-range check
+/// failure).
 pub fn probe_pages(address: usize, len: usize) -> Result<(), Fault> {
     if len == 0 {
         return Ok(());
     }
-    let end = address + len;
+    if !in_range(address, len) {
+        return Err(Fault {
+            address: address as u64,
+            access: crate::ke::seh::ACCESS_WRITE,
+        });
+    }
+    let Some(end) = address.checked_add(len) else {
+        return Err(Fault {
+            address: address as u64,
+            access: crate::ke::seh::ACCESS_WRITE,
+        });
+    };
     let mut at = address;
     while at < end {
         let byte = core::ptr::with_exposed_provenance_mut::<u8>(at);
-        // SAFETY: a byte of the requestor's range, copied onto itself;
-        // a fault is the result.
+        // SAFETY: `in_range(address, len)` verified `at` lies in the user half;
+        // copying a byte onto itself faults via the fixup handler if unmapped
+        // or read-only.
         unsafe { copy(byte, byte, 1) }?;
-        at = (at & !(PAGE_SIZE - 1)) + PAGE_SIZE;
+        at = (at & !(PAGE_SIZE - 1)).saturating_add(PAGE_SIZE);
     }
     Ok(())
 }
@@ -228,9 +241,33 @@ pub struct Fault {
 /// caller: the ranges are checked to be the requestor's, or are the
 /// kernel's own.
 pub unsafe fn copy(to: *mut u8, from: *const u8, len: usize) -> Result<(), Fault> {
+    debug_assert!(
+        crate::ke::irql::current() <= nk_ntabi::pcr::APC_LEVEL
+            && crate::ke::spinlock::held_depth() == 0,
+        "mm::user::copy called at raised IRQL or while holding a spin lock"
+    );
     // SAFETY: per the contract.
     unsafe { crate::arch::seh::fault_copy(to, from, len) }
         .map_err(|(address, access)| Fault { address, access })
+}
+
+/// Fault-protected write of a padding-free [`IntoBytes`](crate::svc::pod::IntoBytes)
+/// value to user memory (`ARCH-9`, `SVC-1`).
+///
+/// # Safety
+/// `dst` must lie in the caller's user address range.
+pub unsafe fn write_pod<T: crate::svc::pod::IntoBytes>(
+    dst: *mut T,
+    value: &T,
+) -> Result<(), Fault> {
+    // SAFETY: `T: IntoBytes` guarantees zero uninitialized padding bytes in `value`.
+    unsafe {
+        copy(
+            dst.cast::<u8>(),
+            core::ptr::from_ref(value).cast::<u8>(),
+            core::mem::size_of::<T>(),
+        )
+    }
 }
 
 // ---- tests --------------------------------------------------------------

@@ -5,6 +5,8 @@
 //! resume), and multi-row shadow-buffer scrolling with real VRAM pixel changes
 //! and zero resource leaks.
 
+#![deny(unsafe_code)]
+
 use crate::ex::bootgfx;
 use crate::kd;
 use crate::kd::fbcon;

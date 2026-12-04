@@ -1,5 +1,7 @@
 //! Tests of mutexes, fast mutexes and critical regions.
 
+#![deny(unsafe_code)]
+
 use crate::ke::mutex;
 use crate::test::{Group, Report};
 use core::fmt::Display;

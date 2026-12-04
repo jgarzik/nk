@@ -155,8 +155,13 @@ pub fn halt() -> ! {
 }
 
 /// Continue on a new stack: call `entry(info)` with the stack pointer at
-/// `top`. Whatever was on the old stack is abandoned.
-pub fn switch_stack(
+/// `top`. Whatever was on the old stack is abandoned (`ARCH-4`).
+///
+/// # Safety
+/// `top` must be the 16-byte-aligned top of a mapped kernel stack exclusively
+/// owned by this processor, and no live Rust frames on the old stack may need
+/// destructors to run.
+pub unsafe fn switch_stack(
     top: u64,
     entry: extern "C" fn(&'static BootInfo) -> !,
     info: &'static BootInfo,
@@ -181,8 +186,13 @@ pub fn switch_stack(
     }
 }
 
-/// Wake processor `number` to run on the stack ending at `stack_top`.
-pub fn cpu_start(number: usize, stack_top: u64) -> Result<(), &'static str> {
+/// Wake processor `number` to run on the stack ending at `stack_top` (`ARCH-4`).
+///
+/// # Safety
+/// `smp_prepare` must have been called, `smp_finish` must not have freed the
+/// trampoline, `cpu_prepare(number)` must have succeeded, and `stack_top` must
+/// be the top of an exclusively owned mapped stack.
+pub unsafe fn cpu_start(number: usize, stack_top: u64) -> Result<(), &'static str> {
     smp::start(number, smp::hardware_id(number), stack_top);
     Ok(())
 }
@@ -220,10 +230,13 @@ pub fn stop_others() {
 
 /// Take over the boot CPU, processor 0: descriptor tables, exception
 /// vectors, PCR. Prints nothing and takes no lock: it runs before either
-/// works.
-pub fn cpu_init() {
+/// works (`ARCH-4`).
+///
+/// # Safety
+/// Must be called exactly once during single-threaded early boot on CPU 0.
+pub unsafe fn cpu_init() {
     cpu::init(0);
-    trap::init(cpu::KERNEL_CODE, cpu::FAULT_IST);
+    trap::init(cpu::KERNEL_CODE, cpu::FAULT_IST, cpu::NMI_IST, cpu::MC_IST);
 }
 
 pub fn mm_init(_info: &BootInfo) {}
@@ -238,8 +251,12 @@ static SYSTEM_CR3: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 /// `LoaderCode` mapping and mapping runtime MMIO uncached, `PORT-1`), and
 /// pre-allocate an empty PDPT for every unused high-half slot (`256..512`),
 /// so every user process PML4 that copies the high half shares all future
-/// kernel mappings without PML4 synchronization.
-pub fn low_half_init() -> Result<(), &'static str> {
+/// kernel mappings without PML4 synchronization (`ARCH-4`).
+///
+/// # Safety
+/// Must be called once during single-threaded boot on the System PML4 after
+/// the kernel is running in the high half on its own stack.
+pub unsafe fn low_half_init() -> Result<(), &'static str> {
     use crate::mm::map::Tables;
     use nk_bootinfo::FirmwareUse;
     use nk_mm::pt::{self, Arch, Prot, TableMem};
@@ -301,18 +318,25 @@ pub fn current_address_space() -> u64 {
 
 /// Switch this CPU to the address space rooted at physical address `root`.
 /// A switch to the current root is a no-op; kernel global mappings survive
-/// via `CR4.PGE`.
-pub fn switch_address_space(root: u64) {
+/// via `CR4.PGE` (`ARCH-4`).
+///
+/// # Safety
+/// `root` must be the physical address of a live PML4 frame whose high half
+/// (`256..512`) matches `SYSTEM_CR3`.
+pub unsafe fn switch_address_space(root: u64) {
     if pt_root() != root {
-        // SAFETY: `root` is a valid PML4 whose high half matches `SYSTEM_CR3`,
-        // so the running kernel code and stack remain identically mapped.
+        // SAFETY: per caller contract.
         unsafe { core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack)) };
     }
 }
 
 /// Copy the shared kernel half (`256..512`) from `SYSTEM_CR3` into a fresh,
-/// zeroed process PML4 at physical address `dst_root`.
-pub fn copy_kernel_half(dst_root: u64) {
+/// zeroed process PML4 at physical address `dst_root` (`ARCH-4`).
+///
+/// # Safety
+/// `dst_root` must be the physical address of an exclusively owned, zeroed,
+/// 4 KiB-aligned page-table frame.
+pub unsafe fn copy_kernel_half(dst_root: u64) {
     let src_root = kernel_address_space();
     assert!(src_root != 0, "copy_kernel_half before low_half_init");
     // SAFETY: both `src_root` and `dst_root` are live page-table frames
@@ -338,8 +362,12 @@ pub const SESSION_PML4_SLOT: usize = 498;
 /// the slot on `SystemSessionDetach`) into PML4 slot [`SESSION_PML4_SLOT`] of
 /// the process address space rooted at `root`. Broadcasts an SMP IPI so every
 /// CPU currently running `root` reloads CR3 and drops any cached session
-/// paging-structure or TLB entries.
-pub fn set_session_pdpt(root: u64, pdpt: u64) {
+/// paging-structure or TLB entries (`ARCH-4`).
+///
+/// # Safety
+/// `root` must be a live process PML4 physical address, and `pdpt` must be `0`
+/// or a live PDPT physical address that remains valid until detached.
+pub unsafe fn set_session_pdpt(root: u64, pdpt: u64) {
     use nk_mm::pt::Arch;
     assert!(root != 0, "set_session_pdpt with null root");
     let entry = if pdpt == 0 { 0 } else { pt_arch().table(pdpt) };
@@ -410,16 +438,21 @@ pub fn firmware_enter() -> u64 {
     let saved = current_address_space();
     let system = kernel_address_space();
     if system != 0 && saved != system {
-        switch_address_space(system);
+        // SAFETY: `system` is `SYSTEM_CR3`.
+        unsafe { switch_address_space(system) };
     }
     saved
 }
 
 /// After a firmware call that returned: restore the address space saved by
-/// [`firmware_enter`].
-pub fn firmware_leave(saved: u64) {
+/// [`firmware_enter`] (`ARCH-4`).
+///
+/// # Safety
+/// `saved` must be `0` or a live PML4 physical address returned by [`firmware_enter`].
+pub unsafe fn firmware_leave(saved: u64) {
     if saved != 0 && current_address_space() != saved {
-        switch_address_space(saved);
+        // SAFETY: per caller contract.
+        unsafe { switch_address_space(saved) };
     }
 }
 
@@ -435,11 +468,45 @@ pub fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
     unsafe { xstate::save(fp.0.as_mut_ptr()) };
     let saved = firmware_enter();
     let result = call();
-    firmware_leave(saved);
+    // SAFETY: `saved` came from `firmware_enter` on this CPU.
+    unsafe { firmware_leave(saved) };
     // SAFETY: `fp` holds the exact image saved above on the same CPU.
     unsafe { xstate::restore(fp.0.as_mut_ptr()) };
     result
 }
+
+/// `KUSER_SHARED_DATA` `(ImageNumber, NativeProcessorArchitecture, TestRetInstruction)` (`ARCH-14`).
+pub const KUSD_MACHINE_TUPLE: (u16, u16, u64) = (0x8664, 9, 0xC3);
+
+/// Order prior stores / write-combining stores (`sfence`, `ARCH-14`).
+#[inline]
+pub fn store_barrier() {
+    // SAFETY: `sfence` only orders stores without touching memory or flags.
+    unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
+}
+
+// IEEE-754 double/single-precision `sqrt` (`xmm0 -> xmm0`) exported by
+// `ntoskrnl.exe` (`ARCH-14`).
+core::arch::global_asm!(
+    r#"
+    .text
+    .globl nk_sqrt
+nk_sqrt:
+    .seh_proc nk_sqrt
+    .seh_endprologue
+    sqrtsd xmm0, xmm0
+    ret
+    .seh_endproc
+
+    .globl nk_sqrtf
+nk_sqrtf:
+    .seh_proc nk_sqrtf
+    .seh_endprologue
+    sqrtss xmm0, xmm0
+    ret
+    .seh_endproc
+"#
+);
 
 /// Page-table entry encoding for this CPU.
 pub fn pt_arch() -> nk_mm::pt::X86_64 {

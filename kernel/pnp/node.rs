@@ -79,7 +79,7 @@ pub struct BusInformation {
 pub struct Node {
     /// The address of the physical device object: the node's name
     /// among nodes. The tree holds a reference to the object.
-    pub pdo: usize,
+    pdo: usize,
     /// The parent's device, or zero for the root.
     pub parent: usize,
     /// The children's devices, in the order they were first reported.
@@ -138,10 +138,23 @@ pub struct Node {
     /// identifiers, once one of them needed it.
     pub child_prefix: Option<String>,
     /// The address of the node's `DEVICE_NODE`, which the tree owns.
-    pub visible: usize,
+    visible: usize,
 }
 
 impl Node {
+    /// Address of this node's physical device object (read-only).
+    #[inline]
+    pub fn pdo(&self) -> usize {
+        self.pdo
+    }
+
+    /// Address of this node's driver-visible `DEVICE_NODE` block (read-only).
+    #[inline]
+    #[allow(dead_code)]
+    pub fn visible(&self) -> usize {
+        self.visible
+    }
+
     pub fn new(pdo: usize, parent: usize, level: u32) -> Self {
         Self {
             pdo,
@@ -243,26 +256,30 @@ pub fn remove(pdo: usize) -> Option<Node> {
     let at = tree.iter().position(|node| node.pdo == pdo)?;
     let node = tree.swap_remove(at);
     let visible = node.visible as *mut DEVICE_NODE;
-    if let Some(above) = tree.iter_mut().find(|known| known.pdo == node.parent) {
-        above.children.retain(|child| *child != pdo);
-        above.children.shrink_to_fit();
-        // SAFETY: both blocks are the tree's, changed only under its
-        // lock, which is held.
-        unsafe {
-            let up = above.visible as *mut DEVICE_NODE;
-            let mut before: *mut DEVICE_NODE = core::ptr::null_mut();
-            let mut at = (*up).Child;
-            while !at.is_null() && at != visible {
-                (before, at) = (at, (*at).Sibling);
-            }
-            if at == visible {
-                let after = (*visible).Sibling;
+    if let Some(parent_idx) = tree.iter().position(|known| known.pdo == node.parent) {
+        let up = tree[parent_idx].visible as *mut DEVICE_NODE;
+        // Recompute sibling linkage from NK's own `children` vector rather than
+        // trusting driver-visible `DEVICE_NODE.Sibling` pointers (`PNP-3`).
+        let child_pos = tree[parent_idx].children.iter().position(|&c| c == pdo);
+        if let Some(pos) = child_pos {
+            let prev_pdo = pos.checked_sub(1).map(|i| tree[parent_idx].children[i]);
+            let next_pdo = tree[parent_idx].children.get(pos + 1).copied();
+            let before = prev_pdo
+                .and_then(|p| tree.iter().find(|n| n.pdo == p))
+                .map_or(core::ptr::null_mut(), |n| n.visible as *mut DEVICE_NODE);
+            let after = next_pdo
+                .and_then(|p| tree.iter().find(|n| n.pdo == p))
+                .map_or(core::ptr::null_mut(), |n| n.visible as *mut DEVICE_NODE);
+            tree[parent_idx].children.remove(pos);
+            tree[parent_idx].children.shrink_to_fit();
+            // SAFETY: all `DEVICE_NODE` blocks are owned by `TREE` under its lock.
+            unsafe {
                 if before.is_null() {
                     (*up).Child = after;
                 } else {
                     (*before).Sibling = after;
                 }
-                if (*up).LastChild == visible {
+                if after.is_null() {
                     (*up).LastChild = before;
                 }
             }

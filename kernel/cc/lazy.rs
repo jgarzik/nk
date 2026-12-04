@@ -489,7 +489,7 @@ fn run(work: Work) {
     match work {
         Work::WriteBehind(scm) => {
             // SAFETY: queued with a reference on the map.
-            write_behind(unsafe { &*scm });
+            unsafe { write_behind(scm) };
         }
         Work::ReadAhead {
             scm,
@@ -664,7 +664,7 @@ fn acquire(routine: Option<nk_ntabi::cc::ACQUIRE_FOR_CC>, context: *mut c_void) 
         // Windows calls it, waiting.
         Some(r) => unsafe {
             seh::call(
-                r as usize,
+                r as *const () as usize,
                 [context.addr(), 1, 0, 0],
                 &Guard::Base(Unhandled::SystemThread),
             ) as u8
@@ -680,7 +680,7 @@ fn release(routine: Option<nk_ntabi::cc::RELEASE_FROM_CC>, context: *mut c_void)
         // SAFETY: as in `acquire`.
         unsafe {
             seh::call(
-                r as usize,
+                r as *const () as usize,
                 [context.addr(), 0, 0, 0],
                 &Guard::Base(Unhandled::SystemThread),
             )
@@ -837,78 +837,97 @@ fn advance_shutdown_drain(drain_gen: u32) {
 }
 
 /// `CcWriteBehind`.
-fn write_behind(scm: &Scm) {
-    let drain_gen = {
-        let d = DIRTY.lock();
-        if d.queue.drain_active {
-            d.queue.drain_gen
-        } else {
-            0
-        }
-    };
-    // SAFETY: the file system's callbacks, kept while the map lives.
-    let callbacks = unsafe { scm.callbacks.as_ref() };
-    let dirty_before = {
-        let _d = DIRTY.lock();
-        scm.dirty_pages.load(Ordering::Acquire)
-    };
-    if dirty_before != 0 {
-        let context = scm.lazy_write_context;
-        if !acquire(callbacks.and_then(|c| c.AcquireForLazyWrite), context) {
-            if drain_gen != 0 {
-                record_drain_attempt(
-                    scm,
-                    drain_gen,
-                    Attempt::AcquireFailed {
-                        dirty: dirty_before,
-                        status: STATUS_FILE_LOCK_CONFLICT,
-                    },
-                    0,
-                );
+///
+/// # Safety
+/// `scm_ptr` is a live `Scm` holding the write-behind queued reference; no
+/// `&Scm` reference may remain live across [`lazy_close`] (`FSCC-1`).
+unsafe fn write_behind(scm_ptr: *const Scm) {
+    let keep_going = {
+        // SAFETY: `scm_ptr` is pinned by the write-behind reference until `lazy_close`.
+        let scm = unsafe { &*scm_ptr };
+        let drain_gen = {
+            let d = DIRTY.lock();
+            if d.queue.drain_active {
+                d.queue.drain_gen
+            } else {
+                0
             }
-            // Not now: the next scan tries again (unless terminal for this drain).
-            unqueue(scm);
-            return;
+        };
+        // SAFETY: the file system's callbacks, kept while the map lives.
+        let callbacks = unsafe { scm.callbacks.as_ref() };
+        let dirty_before = {
+            let _d = DIRTY.lock();
+            scm.dirty_pages.load(Ordering::Acquire)
+        };
+        if dirty_before != 0 {
+            let context = scm.lazy_write_context;
+            if !acquire(callbacks.and_then(|c| c.AcquireForLazyWrite), context) {
+                if drain_gen != 0 {
+                    record_drain_attempt(
+                        scm,
+                        drain_gen,
+                        Attempt::AcquireFailed {
+                            dirty: dirty_before,
+                            status: STATUS_FILE_LOCK_CONFLICT,
+                        },
+                        0,
+                    );
+                }
+                // Not now: the next scan tries again (unless terminal for this drain).
+                unqueue(scm);
+                false
+            } else {
+                let share = scm.pages_to_write.load(Ordering::Acquire);
+                let result = flush_scm(scm, None, Some(share.max(1)));
+                release(callbacks.and_then(|c| c.ReleaseFromLazyWrite), context);
+                trace(format_args!(
+                    "write-behind {scm_ptr:p}: {:#x}, {:#x} bytes",
+                    result.Status, result.Information
+                ));
+                if drain_gen != 0 {
+                    let dirty_after = {
+                        let _d = DIRTY.lock();
+                        scm.dirty_pages.load(Ordering::Acquire)
+                    };
+                    let fatal = nt_error(result.Status)
+                        && nk_mm::section::is_write_error_fatal(true, false, result.Status);
+                    let pages_written =
+                        (result.Information as u64).div_ceil(crate::mm::PAGE_SIZE as u64);
+                    record_drain_attempt(
+                        scm,
+                        drain_gen,
+                        Attempt::Write {
+                            dirty_before,
+                            dirty_after,
+                            status: result.Status,
+                            fatal,
+                        },
+                        pages_written,
+                    );
+                }
+                true
+            }
+        } else {
+            true
         }
-        let share = scm.pages_to_write.load(Ordering::Acquire);
-        let result = flush_scm(scm, None, Some(share.max(1)));
-        release(callbacks.and_then(|c| c.ReleaseFromLazyWrite), context);
-        trace(format_args!(
-            "write-behind {:p}: {:#x}, {:#x} bytes",
-            core::ptr::from_ref(scm),
-            result.Status,
-            result.Information
-        ));
-        if drain_gen != 0 {
-            let dirty_after = {
-                let _d = DIRTY.lock();
-                scm.dirty_pages.load(Ordering::Acquire)
-            };
-            let fatal = nt_error(result.Status)
-                && nk_mm::section::is_write_error_fatal(true, false, result.Status);
-            let pages_written = (result.Information as u64).div_ceil(crate::mm::PAGE_SIZE as u64);
-            record_drain_attempt(
-                scm,
-                drain_gen,
-                Attempt::Write {
-                    dirty_before,
-                    dirty_after,
-                    status: result.Status,
-                    fatal,
-                },
-                pages_written,
-            );
-        }
+    };
+    if !keep_going {
+        return;
     }
     super::throttle::post_deferred();
-    lazy_close(scm);
+    // SAFETY: all `&Scm` borrows ended above; we still own the queued reference.
+    unsafe { lazy_close(scm_ptr) };
 }
 
 /// After a write-behind, which holds the queued reference on `scm` and
 /// gives it up here: delete the map if nobody has it open, nothing
 /// dirties it and no other work holds it, with its file taken
 /// exclusive.
-fn lazy_close(scm: &Scm) {
+///
+/// # Safety
+/// `scm_ptr` is a live `Scm` holding the write-behind queued reference; no
+/// `&Scm` reference may remain live across `map::delete` (`FSCC-1`).
+unsafe fn lazy_close(scm_ptr: *const Scm) {
     // With the write-behind's own reference the only one.
     let closing = |scm: &Scm| {
         let _d = DIRTY.lock();
@@ -918,6 +937,8 @@ fn lazy_close(scm: &Scm) {
             && scm.flags() & flag::BEING_DELETED == 0
     };
     let file = {
+        // SAFETY: `scm_ptr` is pinned by our queued reference.
+        let scm = unsafe { &*scm_ptr };
         let _m = MASTER.lock();
         scm.set_flags(scm.flags() & !flag::WRITE_QUEUED);
         if !closing(scm) {
@@ -930,9 +951,12 @@ fn lazy_close(scm: &Scm) {
     // deletion until the file is given back.
     // SAFETY: the map's file object, live while the map is.
     unsafe { crate::ob::object::reference(file.cast()) };
-    let acq = crate::fsrtl::acquire::acquire_file_exclusive(file);
+    // SAFETY: `file` is pinned by our reference at PASSIVE_LEVEL.
+    let acq = unsafe { crate::fsrtl::acquire::acquire_file_exclusive(file) };
     if nt_error(acq) {
         {
+            // SAFETY: `scm_ptr` is still pinned by our queued reference.
+            let scm = unsafe { &*scm_ptr };
             let _m = MASTER.lock();
             scm.refs.set(scm.refs.get() - 1);
         }
@@ -941,6 +965,8 @@ fn lazy_close(scm: &Scm) {
         return;
     }
     let delete = {
+        // SAFETY: `scm_ptr` is still pinned by our queued reference until `refs` drops.
+        let scm = unsafe { &*scm_ptr };
         let mut m = MASTER.lock();
         let now = closing(scm);
         scm.refs.set(scm.refs.get() - 1);
@@ -950,10 +976,12 @@ fn lazy_close(scm: &Scm) {
         now
     };
     if delete {
-        trace(format_args!("lazy close {:p}", core::ptr::from_ref(scm)));
-        map::delete(scm);
+        trace(format_args!("lazy close {scm_ptr:p}"));
+        // SAFETY: `begin_delete` detached `scm_ptr` and no `&Scm` reference is alive (`FSCC-1`).
+        unsafe { map::delete(scm_ptr.cast_mut()) };
     }
-    crate::fsrtl::acquire::release_file(file);
+    // SAFETY: matches `acquire_file_exclusive` above.
+    unsafe { crate::fsrtl::acquire::release_file(file) };
     // SAFETY: the reference taken above.
     unsafe { crate::ob::object::dereference(file.cast()) };
 }
@@ -984,7 +1012,10 @@ fn read_ahead(scm: &Scm, offset: u64, length: u32) {
 
 /// Queue a read-ahead after a read of `length` bytes at `offset` through
 /// `file`, if the read's pattern calls for one (`CcScheduleReadAhead`).
-pub fn schedule_read_ahead(
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT`.
+pub unsafe fn schedule_read_ahead(
     file: *mut FILE_OBJECT,
     scm: &Scm,
     before: nk_cc::readahead::History,

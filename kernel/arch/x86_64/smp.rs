@@ -264,7 +264,7 @@ pub fn start(number: usize, apic_id: u64, stack_top: u64) {
         patch(&raw const nk_ap_stack, stack_top);
         patch(
             &raw const nk_ap_entry,
-            entry as extern "C" fn(u64) -> ! as usize as u64,
+            (entry as extern "C" fn(u64) -> !) as *const () as usize as u64,
         );
         patch(&raw const nk_ap_argument, number as u64);
     }

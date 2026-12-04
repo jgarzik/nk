@@ -813,9 +813,13 @@ fn requestor() -> Result<u32, &'static str> {
     let (user, _) = file::open(&user_req).map_err(|_| "user mode could not open the disk")?;
     let outcome = (|| {
         let memory = super::UserMemory::new(super::USER_OUTPUT, &[0; 2 * PAGE_SIZE])?;
-        let mut there = memory.buffer();
-        there.address += 0x100;
-        there.len = 2 * SECTOR;
+        // SAFETY: slice within the mapped 2-page user buffer.
+        let there = unsafe {
+            file::Buffer::from_raw(
+                core::ptr::with_exposed_provenance_mut(memory.buffer().addr() + 0x100),
+                2 * SECTOR,
+            )
+        };
         let read = file::user_transfer(user, IRP_MJ_READ, there).map_err(why)?;
         let seen = testdisk::seen();
         if read.status != STATUS_SUCCESS
@@ -831,9 +835,12 @@ fn requestor() -> Result<u32, &'static str> {
             "user mode's direct read did not bring the disk's bytes",
         )?;
         // Pages that are not there.
-        let absent = file::Buffer {
-            address: super::USER_INPUT as usize,
-            len: SECTOR,
+        // SAFETY: user-mode probe test with intentionally unmapped user VA.
+        let absent = unsafe {
+            file::Buffer::from_raw(
+                core::ptr::with_exposed_provenance_mut(super::USER_INPUT as usize),
+                SECTOR,
+            )
         };
         let (transfers, ..) = testdisk::requests();
         let refused = file::user_transfer(user, IRP_MJ_READ, absent).map_err(why)?;

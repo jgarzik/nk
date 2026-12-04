@@ -319,6 +319,8 @@ pub unsafe fn probe_and_lock(
                 return Err(STATUS_ACCESS_VIOLATION);
             };
             let frame = pa / PAGE_SIZE as u64;
+            // SAFETY: `va` is a resident kernel mapping whose prototype PFN pin
+            // is paired with `unlock_page` in `unlock_locked_pages`.
             mm::cache::lock_if_prototype(frame);
             pfns(mdl).add(i).write(frame);
         }
@@ -409,6 +411,8 @@ pub unsafe fn probe_and_lock_scatter(
                 return Err(STATUS_ACCESS_VIOLATION);
             };
             let frame = pa / PAGE_SIZE as u64;
+            // SAFETY: `va` is a resident kernel mapping whose prototype PFN pin
+            // is paired with `unlock_page` in `unlock_locked_pages`.
             mm::cache::lock_if_prototype(frame);
             pfns(mdl).add(i).write(frame);
         }
@@ -431,9 +435,11 @@ unsafe fn unlock_locked_pages(mdl: *mut MDL, count: usize, clear_process: bool) 
         // SAFETY: per the contract.
         let frame = unsafe { pfns(mdl).add(i).read() };
         if user_locked {
-            mm::pfn::unpin_frame(frame);
+            // SAFETY: `frame` was pinned by `probe_and_lock` for this MDL entry.
+            unsafe { mm::pfn::unpin_frame(frame) };
         } else {
-            mm::cache::unlock_page(frame);
+            // SAFETY: `frame` was locked by `lock_if_prototype` for this MDL entry.
+            unsafe { mm::cache::unlock_page(frame) };
         }
     }
     if user_locked && clear_process {

@@ -228,14 +228,13 @@ const _: () = {
 /// `SiloMonitors(3) -> LdrLoader(2)` rank inversions.
 #[inline]
 pub fn holds_inner_passive_lock() -> bool {
-    crate::ke::thread::with_passive_ranks(|h| h.max_rank() >= PassiveRank::SiloMonitors as u8)
-        .unwrap_or(false)
+    crate::ke::thread::passive_ranks_max_rank() >= PassiveRank::SiloMonitors as u8
 }
 
 #[inline]
 fn enter_passive_rank(id: usize, rank: PassiveRank) {
     let r = rank as u8;
-    if let Some(Err(v)) = crate::ke::thread::with_passive_ranks(|h| h.acquire(id, r)) {
+    if let Some(Err(v)) = crate::ke::thread::passive_ranks_enter(id, r) {
         crate::kd::bugcheck(format_args!(
             "passive lock rank violation acquiring {rank:?} (rank {r}, lock {id:#x}): {v:?}",
         ));
@@ -244,12 +243,12 @@ fn enter_passive_rank(id: usize, rank: PassiveRank) {
 
 #[inline]
 fn leave_passive_rank(id: usize) {
-    let _ = crate::ke::thread::with_passive_ranks(|h| h.release(id));
+    crate::ke::thread::passive_ranks_leave(id);
 }
 
 #[inline]
 fn is_passive_held(id: usize) -> bool {
-    crate::ke::thread::with_passive_ranks(|h| h.contains(id)).unwrap_or(false)
+    crate::ke::thread::passive_ranks_contains(id)
 }
 
 /// A kernel-internal re-entrant `KMUTANT` tracked in `Thread::held_passive_ranks`
@@ -261,6 +260,7 @@ fn is_passive_held(id: usize) -> bool {
 /// when the outermost guard drops.
 pub struct RankedMutex {
     mutant: UnsafeCell<MaybeUninit<KMUTANT>>,
+    initialized: core::sync::atomic::AtomicBool,
     rank: PassiveRank,
 }
 
@@ -268,9 +268,11 @@ pub struct RankedMutex {
 unsafe impl Sync for RankedMutex {}
 
 /// RAII hold on a [`RankedMutex`].
+#[must_use = "dropping the guard immediately releases the mutex"]
 pub struct RankedMutexGuard<'a> {
     lock: &'a RankedMutex,
     entered_rank: bool,
+    _not_send: core::marker::PhantomData<*mut ()>,
 }
 
 impl RankedMutex {
@@ -279,6 +281,7 @@ impl RankedMutex {
     pub const fn new_uninit(rank: PassiveRank) -> Self {
         Self {
             mutant: UnsafeCell::new(MaybeUninit::uninit()),
+            initialized: core::sync::atomic::AtomicBool::new(false),
             rank,
         }
     }
@@ -291,11 +294,19 @@ impl RankedMutex {
     pub unsafe fn init(&self) {
         // SAFETY: per caller contract, single initialization before use.
         unsafe { crate::ke::mutex::KeInitializeMutex(self.mutant.get().cast(), 0) };
+        self.initialized.store(true, Ordering::Release);
     }
 
     /// Acquire the mutex (re-entrant for the current owner), checking
     /// [`PassiveRank`] on the outermost acquisition.
     pub fn lock(&self) -> RankedMutexGuard<'_> {
+        if !self.initialized.load(Ordering::Acquire) {
+            crate::kd::bugcheck(format_args!(
+                "RankedMutex {:?} at {:p} locked before init()",
+                self.rank,
+                self.mutant.get()
+            ));
+        }
         let level = crate::ke::irql::current();
         if level >= crate::ke::irql::DISPATCH_LEVEL {
             crate::kd::bugcheck(format_args!(
@@ -311,9 +322,11 @@ impl RankedMutex {
         }
         // SAFETY: `mutant` was initialized by `init`.
         unsafe { wait::wait(Some(self.mutant.get().cast()), None) };
+        crate::ke::thread::guard_enter();
         RankedMutexGuard {
             lock: self,
             entered_rank,
+            _not_send: core::marker::PhantomData,
         }
     }
 
@@ -324,6 +337,7 @@ impl RankedMutex {
     /// The calling thread holds this mutex and `entered_rank` matches the
     /// unwound [`RankedMutexGuard`]'s rank-entry flag.
     pub unsafe fn unlock_for_unwind(&self, entered_rank: bool) {
+        crate::ke::thread::guard_leave();
         // SAFETY: per the contract.
         unsafe { crate::ke::mutex::KeReleaseMutex(self.mutant.get().cast(), 0) };
         if entered_rank {
@@ -344,6 +358,7 @@ impl RankedMutexGuard<'_> {
 
 impl Drop for RankedMutexGuard<'_> {
     fn drop(&mut self) {
+        crate::ke::thread::guard_leave();
         // SAFETY: matching acquisition in `RankedMutex::lock`.
         unsafe { crate::ke::mutex::KeReleaseMutex(self.lock.mutant.get().cast(), 0) };
         if self.entered_rank {
@@ -357,6 +372,7 @@ impl Drop for RankedMutexGuard<'_> {
 /// `Thread::held_passive_ranks` at a mandatory [`PassiveRank`].
 pub struct RankedGuardedMutex {
     mutex: UnsafeCell<MaybeUninit<FAST_MUTEX>>,
+    initialized: core::sync::atomic::AtomicBool,
     rank: PassiveRank,
 }
 
@@ -369,10 +385,11 @@ unsafe impl Sync for RankedGuardedMutex {}
 /// `Drop::drop` so the fast mutex is released before `leave_passive_rank` and
 /// `irql::lower` (the release order is controlled by `Drop::drop`, not field
 /// declaration order).
+#[must_use = "dropping the guard immediately releases the guarded mutex"]
 pub struct RankedGuardedMutexGuard<'a> {
     lock: &'a RankedGuardedMutex,
-    old_irql: u8,
     _mutex: core::mem::ManuallyDrop<crate::ke::mutex::FastMutexUnsafeGuard>,
+    _irql: crate::ke::irql::Raised,
 }
 
 impl RankedGuardedMutex {
@@ -381,6 +398,7 @@ impl RankedGuardedMutex {
     pub const fn new_zeroed(rank: PassiveRank) -> Self {
         Self {
             mutex: UnsafeCell::new(MaybeUninit::zeroed()),
+            initialized: core::sync::atomic::AtomicBool::new(false),
             rank,
         }
     }
@@ -392,6 +410,7 @@ impl RankedGuardedMutex {
     pub unsafe fn init(&self) {
         // SAFETY: per caller contract.
         unsafe { crate::ke::mutex::KeInitializeGuardedMutex(self.mutex.get().cast()) };
+        self.initialized.store(true, Ordering::Release);
     }
 
     /// Acquire the guarded mutex (raising to `APC_LEVEL`) after verifying
@@ -399,6 +418,13 @@ impl RankedGuardedMutex {
     /// lowering after leaving the rank ensures no pending kernel APC delivers
     /// while this lock is still on `Thread::held_passive_ranks`.
     pub fn lock(&self) -> RankedGuardedMutexGuard<'_> {
+        if !self.initialized.load(Ordering::Acquire) {
+            crate::kd::bugcheck(format_args!(
+                "RankedGuardedMutex {:?} at {:p} locked before init()",
+                self.rank,
+                self.mutex.get()
+            ));
+        }
         let level = crate::ke::irql::current();
         if level >= crate::ke::irql::DISPATCH_LEVEL {
             crate::kd::bugcheck(format_args!(
@@ -407,7 +433,7 @@ impl RankedGuardedMutex {
                 self.mutex.get()
             ));
         }
-        let old_irql = crate::ke::irql::raise(nk_ntabi::pcr::APC_LEVEL);
+        let _irql = crate::ke::irql::raise_to(nk_ntabi::pcr::APC_LEVEL);
         let id = self.mutex.get().addr();
         enter_passive_rank(id, self.rank);
         // SAFETY: `mutex` was initialized by `init` and IRQL is `APC_LEVEL`.
@@ -415,8 +441,8 @@ impl RankedGuardedMutex {
             unsafe { crate::ke::mutex::FastMutexUnsafeGuard::acquire(self.mutex.get().cast()) };
         RankedGuardedMutexGuard {
             lock: self,
-            old_irql,
             _mutex: core::mem::ManuallyDrop::new(guard),
+            _irql,
         }
     }
 }
@@ -424,10 +450,9 @@ impl RankedGuardedMutex {
 impl Drop for RankedGuardedMutexGuard<'_> {
     fn drop(&mut self) {
         // SAFETY: dropped once here so the fast mutex releases BEFORE leaving
-        // the passive rank and lowering IRQL.
+        // the passive rank and dropping `_irql` to lower IRQL.
         unsafe { core::mem::ManuallyDrop::drop(&mut self._mutex) };
         leave_passive_rank(self.lock.mutex.get().addr());
-        crate::ke::irql::lower(self.old_irql);
     }
 }
 
@@ -447,13 +472,17 @@ pub struct PushLock<T> {
 unsafe impl<T: Send> Sync for PushLock<T> {}
 
 /// Shared (reader) guard for [`PushLock`].
+#[must_use = "dropping the guard immediately releases the push lock"]
 pub struct ReadGuard<'a, T> {
     lock: &'a PushLock<T>,
+    _not_send: core::marker::PhantomData<*mut ()>,
 }
 
 /// Exclusive (writer) guard for [`PushLock`].
+#[must_use = "dropping the guard immediately releases the push lock"]
 pub struct WriteGuard<'a, T> {
     lock: &'a PushLock<T>,
+    _not_send: core::marker::PhantomData<*mut ()>,
 }
 
 impl<T> PushLock<T> {
@@ -480,7 +509,7 @@ impl<T> PushLock<T> {
     fn enter_rank(&self) {
         let r = self.rank as u8;
         let id = self.lock.get().addr();
-        if let Some(Err(v)) = crate::ke::thread::with_passive_ranks(|h| h.acquire(id, r)) {
+        if let Some(Err(v)) = crate::ke::thread::passive_ranks_enter(id, r) {
             crate::kd::bugcheck(format_args!(
                 "passive lock rank violation acquiring {:?} (rank {r}, lock {id:#x}): {v:?}",
                 self.rank
@@ -491,7 +520,7 @@ impl<T> PushLock<T> {
     #[inline]
     fn leave_rank(&self) {
         let id = self.lock.get().addr();
-        let _ = crate::ke::thread::with_passive_ranks(|h| h.release(id));
+        crate::ke::thread::passive_ranks_leave(id);
     }
 
     /// Acquire exclusive access (writer), entering a critical region.
@@ -501,7 +530,11 @@ impl<T> PushLock<T> {
         self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
         unsafe { acquire(self.lock.get(), Access::Exclusive) };
-        WriteGuard { lock: self }
+        crate::ke::thread::guard_enter();
+        WriteGuard {
+            lock: self,
+            _not_send: core::marker::PhantomData,
+        }
     }
 
     /// Acquire shared access (reader), entering a critical region.
@@ -514,7 +547,11 @@ impl<T> PushLock<T> {
         self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
         unsafe { acquire(self.lock.get(), Access::Shared) };
-        ReadGuard { lock: self }
+        crate::ke::thread::guard_enter();
+        ReadGuard {
+            lock: self,
+            _not_send: core::marker::PhantomData,
+        }
     }
 
     /// Exclusive mutable access when the caller owns `&mut Self` (no lock needed;
@@ -531,6 +568,7 @@ impl<T> PushLock<T> {
     /// The calling thread holds an exclusive `WriteGuard` on `self` whose
     /// `Drop` will not run because SEH is unwinding past its frame.
     pub unsafe fn unlock_for_unwind(&self) {
+        crate::ke::thread::guard_leave();
         // SAFETY: per the contract.
         unsafe { release(self.lock.get(), pushlock::release_exclusive) };
         self.leave_rank();
@@ -548,6 +586,7 @@ impl<T> Deref for ReadGuard<'_, T> {
 
 impl<T> Drop for ReadGuard<'_, T> {
     fn drop(&mut self) {
+        crate::ke::thread::guard_leave();
         // SAFETY: matching shared acquire in `PushLock::read`.
         unsafe { release(self.lock.lock.get(), pushlock::release_shared) };
         self.lock.leave_rank();
@@ -572,6 +611,7 @@ impl<T> DerefMut for WriteGuard<'_, T> {
 
 impl<T> Drop for WriteGuard<'_, T> {
     fn drop(&mut self) {
+        crate::ke::thread::guard_leave();
         // SAFETY: matching exclusive acquire in `PushLock::lock`.
         unsafe { release(self.lock.lock.get(), pushlock::release_exclusive) };
         self.lock.leave_rank();

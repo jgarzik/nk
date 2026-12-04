@@ -195,7 +195,11 @@ pub extern "C" fn PsSetCreateProcessNotifyRoutineEx2(
 }
 
 /// [`PsSetCreateThreadNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetcreatethreadnotifyroutine).
-pub extern "C" fn PsSetCreateThreadNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
+///
+/// # Safety
+/// `routine` must be a valid `PCREATE_THREAD_NOTIFY_ROUTINE` function pointer
+/// that remains mapped until removed via [`PsRemoveCreateThreadNotifyRoutine`].
+pub unsafe extern "C" fn PsSetCreateThreadNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
     let fresh = NotifySlot::new(routine.addr());
     let mut tables = TABLES.lock();
     match tables.thread.iter_mut().find(|slot| slot.is_none()) {
@@ -232,13 +236,27 @@ pub extern "C" fn PsRemoveCreateThreadNotifyRoutine(routine: *mut c_void) -> NTS
     }
 }
 
+static IMAGE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Fast lock-free check for whether any `PsSetLoadImageNotifyRoutine` callback
+/// is currently registered.
+#[inline]
+pub fn has_image_callbacks() -> bool {
+    IMAGE_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
 /// [`PsSetLoadImageNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetloadimagenotifyroutine).
-pub extern "C" fn PsSetLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
+///
+/// # Safety
+/// `routine` must be a valid `PLOAD_IMAGE_NOTIFY_ROUTINE` function pointer
+/// that remains mapped until removed via [`PsRemoveLoadImageNotifyRoutine`].
+pub unsafe extern "C" fn PsSetLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
     let fresh = NotifySlot::new(routine.addr());
     let mut tables = TABLES.lock();
     match tables.image.iter_mut().find(|slot| slot.is_none()) {
         Some(slot) => {
             *slot = Some(fresh);
+            IMAGE_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
             STATUS_SUCCESS
         }
         None => {
@@ -254,11 +272,15 @@ pub extern "C" fn PsRemoveLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTAT
     let wanted = routine.addr();
     let removed = {
         let mut tables = TABLES.lock();
-        tables
+        let found = tables
             .image
             .iter_mut()
             .find(|slot| slot.as_ref().is_some_and(|s| s.item == wanted))
-            .and_then(Option::take)
+            .and_then(Option::take);
+        if found.is_some() {
+            IMAGE_COUNT.fetch_sub(1, core::sync::atomic::Ordering::Release);
+        }
+        found
     };
     match removed {
         Some(slot) => {
@@ -433,11 +455,42 @@ pub fn check_range_unused(base: u64, end: u64) -> usize {
     hits
 }
 
+/// Safe convenience wrapper to dispatch registered load-image callbacks at
+/// `PASSIVE_LEVEL` when an image is loaded (driver or `SEC_IMAGE` view).
+pub fn notify_image_load(name_utf16: &[u16], pid: u64, base: u64, size: usize, system_mode: bool) {
+    if !has_image_callbacks() {
+        return;
+    }
+    // UTF-16 `UNICODE_STRING.Length` must be even; cap at `0xFFFE` (never odd `0xFFFF`).
+    let byte_len = name_utf16.len().saturating_mul(2).min(0xFFFE) as u16;
+    let us = UNICODE_STRING {
+        Length: byte_len,
+        MaximumLength: byte_len,
+        Buffer: name_utf16.as_ptr().cast_mut(),
+    };
+    // `IMAGE_INFO.Properties`: bits 0..8 = `ImageAddressingMode`
+    // (`IMAGE_ADDRESSING_MODE_32BIT = 3` on Windows 64-bit), bit 8 (`0x100`) = `SystemModeImage`.
+    const IMAGE_ADDRESSING_MODE_32BIT: usize = 3;
+    let info = IMAGE_INFO {
+        Properties: IMAGE_ADDRESSING_MODE_32BIT | if system_mode { 1 << 8 } else { 0 },
+        ImageBase: core::ptr::with_exposed_provenance_mut(base as usize),
+        ImageSelector: 0,
+        ImageSize: size,
+        ImageSectionNumber: 0,
+    };
+    let name_ptr = if byte_len == 0 {
+        core::ptr::null()
+    } else {
+        &raw const us
+    };
+    // SAFETY: `us` and `info` live on this stack frame for the duration of the call.
+    unsafe { dispatch_image(name_ptr, pid, &raw const info) };
+}
+
 /// Dispatch registered load-image notify routines at `PASSIVE_LEVEL`.
 ///
 /// # Safety
 /// `full_image_name` (if non-null) and `image_info` are valid for the call.
-#[allow(dead_code)]
 pub unsafe fn dispatch_image(
     full_image_name: *const UNICODE_STRING,
     pid: u64,

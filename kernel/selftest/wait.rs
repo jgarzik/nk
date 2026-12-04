@@ -1,5 +1,7 @@
 //! Tests of waiting: events, semaphores, time limits, delays.
 
+#![deny(unsafe_code)]
+
 use crate::ke::wait;
 use crate::test::{Group, Report};
 use core::fmt::Display;

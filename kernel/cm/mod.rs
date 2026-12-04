@@ -32,6 +32,9 @@ pub use table::{RtlQueryRegistryValues, RtlQueryRegistryValuesEx};
 use crate::ex::pushlock::PushLock;
 use crate::ob::object::ObRef;
 use crate::ob::{handle, object};
+use crate::svc::capture::{
+    CapturedObjectAttributes, Requestor, UserIn, UserInBuf, UserInOutBuf, UserOut, UserOutBuf,
+};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -47,12 +50,15 @@ use nk_ntabi::status::*;
 /// Register `KEY_TYPE`'s delete, parse, and security procedures with the object
 /// manager.
 pub fn register_object_types() {
-    object::KEY_TYPE.register_procedures(object::TypeProcedures {
-        delete: Some(closed),
-        parse: Some(parse_key),
-        security: Some(key_security_procedure),
-        ..Default::default()
-    });
+    // SAFETY: called once during single-threaded early boot before concurrent key creation.
+    unsafe {
+        object::Kind::<KeyBody>::new().register(object::TypeProcedures {
+            delete: Some(closed),
+            parse: Some(parse_key),
+            security: Some(key_security_procedure),
+            ..Default::default()
+        });
+    }
 }
 
 /// `KEY_TYPE`'s `OB_SECURITY_METHOD` (`CmpSecurityMethod`): keeps both the
@@ -522,14 +528,14 @@ pub fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
     let path: Vec<u16> = "\\Registry".encode_utf16().collect();
     let body = object::create_named(
         &object::KEY_TYPE,
-        size_of::<usize>(),
+        size_of::<KeyBody>(),
         crate::ob::leaf(&path),
     )
     .ok_or(NO_MEMORY)?;
     // SAFETY: a fresh named key object of that size, made to be called
     // `Registry`; it keeps its name and its reference for ever.
     let named = unsafe {
-        body.cast::<usize>().write(root.index());
+        body.cast::<KeyBody>().write(KeyBody::new(root.index()));
         crate::ob::insert(&path, body)
     };
     match named {
@@ -567,16 +573,29 @@ fn status(error: Error) -> NTSTATUS {
     }
 }
 
-/// Body of a `KEY_TYPE` kernel object: the registry key's index written once at creation.
-#[repr(transparent)]
-pub struct KeyBody(pub usize);
+/// Body of a `KEY_TYPE` kernel object: the registry key's index written once at
+/// creation plus per-object handle tags (`KeySetHandleTagsInformation`).
+#[repr(C)]
+pub struct KeyBody {
+    pub index: usize,
+    pub handle_tags: core::sync::atomic::AtomicU32,
+}
 
-// SAFETY: `KEY_TYPE` bodies are a single `usize` (`KeyBody`) initialized before publication.
+impl KeyBody {
+    const fn new(index: usize) -> Self {
+        Self {
+            index,
+            handle_tags: core::sync::atomic::AtomicU32::new(0),
+        }
+    }
+}
+
+// SAFETY: `KEY_TYPE` bodies are `KeyBody` initialized before publication.
 unsafe impl object::TypedBody for KeyBody {
     const TYPE: &'static object::ObjectType = &object::KEY_TYPE;
 }
 
-// SAFETY: `KeyBody` is NK-private and holds an immutable `usize` written once at creation.
+// SAFETY: `KeyBody` is NK-private with immutable `index` and atomic `handle_tags`.
 unsafe impl object::SafeBody for KeyBody {}
 
 /// A key found through its key object, and the reference to that
@@ -604,6 +623,18 @@ impl Held {
     fn body(&self) -> *mut u8 {
         self.body.as_ptr().cast()
     }
+
+    fn handle_tags(&self) -> u32 {
+        self.body
+            .handle_tags
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    fn set_handle_tags(&self, tags: u32) {
+        self.body
+            .handle_tags
+            .store(tags, core::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Registry key access rights (`winnt.h`).
@@ -616,10 +647,9 @@ const DELETE: u32 = 0x0001_0000;
 
 /// The key a key handle names, checked against `desired_access` for the
 /// caller's `PreviousMode`, held open until the call that asked has done with it.
-fn key_of(handle: Handle, desired_access: u32) -> Result<Held, NTSTATUS> {
-    let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
-    let (body, _) = handle::reference_typed::<KeyBody>(handle, desired_access, mode)?;
-    let key = KeyId::from_index(body.0);
+fn key_of(rq: &Requestor<'_>, handle: Handle, desired_access: u32) -> Result<Held, NTSTATUS> {
+    let (body, _) = handle::reference_typed::<KeyBody>(handle, desired_access, rq.handle_mode())?;
+    let key = KeyId::from_index(body.index);
     Ok(Held { body, key })
 }
 
@@ -630,7 +660,7 @@ fn key_of_kernel(handle: *mut c_void) -> Result<Held, NTSTATUS> {
         0,
         nk_ob::handles::Mode::Kernel,
     )?;
-    let key = KeyId::from_index(body.0);
+    let key = KeyId::from_index(body.index);
     Ok(Held { body, key })
 }
 
@@ -640,7 +670,7 @@ fn key_object(body: ObRef) -> Result<Held, NTSTATUS> {
     let body = body
         .downcast::<KeyBody>()
         .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
-    let key = KeyId::from_index(body.0);
+    let key = KeyId::from_index(body.index);
     Ok(Held { body, key })
 }
 
@@ -805,14 +835,14 @@ pub unsafe extern "C" fn parse_key(
         hive.opened(key);
         (key, existing_sd)
     };
-    let Some(body) = object::create(&object::KEY_TYPE, size_of::<usize>()) else {
+    let Some(body) = object::create(&object::KEY_TYPE, size_of::<KeyBody>()) else {
         HIVE.lock().closed(key);
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     // SAFETY: fresh `KEY_TYPE` object; ownership of its initial reference is
     // handed to the caller via `object`.
     unsafe {
-        body.cast::<usize>().write(key.index());
+        body.cast::<KeyBody>().write(KeyBody::new(key.index()));
     }
     if !ctx.is_new {
         if let Some(sd) = existing_sd {
@@ -1168,12 +1198,9 @@ pub fn delete_value(path: &str, name: &str) {
 /// delete an open key that has no subkeys. It is gone by name at once;
 /// handles still open to it, this one included, are good only for
 /// closing.
-pub extern "C" fn NtDeleteKey(key_handle: Handle) -> NTSTATUS {
+pub(crate) fn delete_key(rq: &Requestor<'_>, key_handle: Handle) -> Result<NTSTATUS, NTSTATUS> {
     // Held to the end of the call: longer than the registry's lock.
-    let held = match key_of(key_handle, DELETE) {
-        Ok(held) => held,
-        Err(status) => return status,
-    };
+    let held = key_of(rq, key_handle, DELETE)?;
     let key = held.key();
     let now = now();
     let mut hive = HIVE.lock();
@@ -1196,83 +1223,64 @@ pub extern "C" fn NtDeleteKey(key_handle: Handle) -> NTSTATUS {
     if let Some(met) = met {
         met.tell();
     }
-    match deleted {
-        Ok(_) => STATUS_SUCCESS,
-        Err(error) => status(error),
-    }
+    deleted.map(|_| STATUS_SUCCESS).map_err(status)
 }
 
 /// `NtOpenKeyEx`: extended `NtOpenKey` accepting `open_options`.
 pub(crate) fn open_key_ex(
-    key_handle: crate::svc::capture::CallerOut<Handle>,
+    rq: &Requestor<'_>,
+    key_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    attributes: crate::svc::capture::CallerIn<OBJECT_ATTRIBUTES>,
+    attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     open_options: u32,
-) -> NTSTATUS {
-    open_key_inner(key_handle, desired_access, attributes, open_options)
+) -> Result<NTSTATUS, NTSTATUS> {
+    open_key_inner(rq, key_handle, desired_access, attributes, open_options)
 }
 
-/// `NtOpenKeyTransacted`: transacted variant of [`NtOpenKey`] (`lsasrv.dll`).
+/// `NtOpenKeyTransacted`: transacted variant of [`open_key`] (`lsasrv.dll`).
 /// Validates `transaction_handle` against `TX_TYPE` and delegates to [`open_key`].
 pub(crate) fn open_key_transacted(
-    key_handle: crate::svc::capture::CallerOut<Handle>,
+    rq: &Requestor<'_>,
+    key_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    attributes: crate::svc::capture::CallerIn<OBJECT_ATTRIBUTES>,
+    attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     transaction_handle: Handle,
-) -> NTSTATUS {
-    let mode = key_handle.mode();
-    if let Err(st) = handle::reference_typed::<crate::tm::Transaction>(
-        transaction_handle,
-        0,
-        crate::svc::capture::handle_mode(mode),
-    ) {
-        return st;
-    }
-    open_key(key_handle, desired_access, attributes)
+) -> Result<NTSTATUS, NTSTATUS> {
+    handle::reference_typed::<crate::tm::Transaction>(transaction_handle, 0, rq.handle_mode())?;
+    open_key(rq, key_handle, desired_access, attributes)
 }
 
-/// `NtOpenKeyTransactedEx`: transacted variant of [`NtOpenKeyEx`] (`bfe.dll`).
+/// `NtOpenKeyTransactedEx`: transacted variant of [`open_key_ex`] (`bfe.dll`).
 /// Validates `transaction_handle` against `TX_TYPE` and delegates to [`open_key_ex`].
 pub(crate) fn open_key_transacted_ex(
-    key_handle: crate::svc::capture::CallerOut<Handle>,
+    rq: &Requestor<'_>,
+    key_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    attributes: crate::svc::capture::CallerIn<OBJECT_ATTRIBUTES>,
+    attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     open_options: u32,
     transaction_handle: Handle,
-) -> NTSTATUS {
-    let mode = key_handle.mode();
-    if let Err(st) = handle::reference_typed::<crate::tm::Transaction>(
-        transaction_handle,
-        0,
-        crate::svc::capture::handle_mode(mode),
-    ) {
-        return st;
-    }
-    open_key_ex(key_handle, desired_access, attributes, open_options)
+) -> Result<NTSTATUS, NTSTATUS> {
+    handle::reference_typed::<crate::tm::Transaction>(transaction_handle, 0, rq.handle_mode())?;
+    open_key_ex(rq, key_handle, desired_access, attributes, open_options)
 }
 
-/// `NtCreateKeyTransacted`: transacted variant of [`NtCreateKey`] (`lsasrv.dll`).
+/// `NtCreateKeyTransacted`: transacted variant of [`create_key`] (`lsasrv.dll`).
 /// Validates `transaction_handle` against `TX_TYPE` and delegates to [`create_key`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_key_transacted(
-    key_handle: crate::svc::capture::CallerOut<Handle>,
+    rq: &Requestor<'_>,
+    key_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    attributes: crate::svc::capture::CallerIn<OBJECT_ATTRIBUTES>,
+    attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     title_index: u32,
-    class: crate::svc::capture::CallerIn<UNICODE_STRING>,
+    class: UserIn<'_, UNICODE_STRING>,
     create_options: u32,
     transaction_handle: Handle,
-    disposition: crate::svc::capture::CallerOut<u32>,
-) -> NTSTATUS {
-    let mode = key_handle.mode();
-    if let Err(st) = handle::reference_typed::<crate::tm::Transaction>(
-        transaction_handle,
-        0,
-        crate::svc::capture::handle_mode(mode),
-    ) {
-        return st;
-    }
+    disposition: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    handle::reference_typed::<crate::tm::Transaction>(transaction_handle, 0, rq.handle_mode())?;
     create_key(
+        rq,
         key_handle,
         desired_access,
         attributes,
@@ -1289,29 +1297,41 @@ const KEY_WOW64_RES: u32 = 0x0300;
 
 /// [`ZwOpenKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwopenkey).
 pub(crate) fn open_key(
-    key_handle: crate::svc::capture::CallerOut<Handle>,
+    rq: &Requestor<'_>,
+    key_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    attributes: crate::svc::capture::CallerIn<OBJECT_ATTRIBUTES>,
-) -> NTSTATUS {
-    open_key_inner(key_handle, desired_access, attributes, 0)
+    attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    open_key_inner(rq, key_handle, desired_access, attributes, 0)
 }
 
 /// Shared implementation of [`open_key`] and [`open_key_ex`].
 fn open_key_inner(
-    key_handle: crate::svc::capture::CallerOut<Handle>,
+    rq: &Requestor<'_>,
+    key_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    attributes: crate::svc::capture::CallerIn<OBJECT_ATTRIBUTES>,
+    attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     open_options: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
+    let oa = attributes.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
+    open_key_captured(rq, key_handle, desired_access, oa, open_options)
+}
+
+/// Open a key using an already-captured [`CapturedObjectAttributes`] snapshot
+/// (also used by [`hive::load_key_ex`] to avoid double-fetching `target_key`).
+pub(super) fn open_key_captured(
+    rq: &Requestor<'_>,
+    key_handle: UserOut<'_, Handle>,
+    desired_access: u32,
+    oa: CapturedObjectAttributes,
+    open_options: u32,
+) -> Result<NTSTATUS, NTSTATUS> {
     let desired_access = desired_access & !KEY_WOW64_RES;
-    let mode = key_handle.mode();
+    let mode = rq.raw_mode();
     let mut asked = Vec::new();
-    let oa = match attributes.capture_oa() {
-        Ok(Some(oa)) => oa,
-        Ok(None) => return STATUS_INVALID_PARAMETER,
-        Err(status) => return status,
-    };
-    let path = oa.name.unwrap_or_default();
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
+    let path = oa.into_name().unwrap_or_default();
     let mut ctx = KeyParseContext {
         create: false,
         options: open_options,
@@ -1325,32 +1345,35 @@ fn open_key_inner(
     // SAFETY: `ctx` is a valid `KeyParseContext` for the duration of the call.
     let found = unsafe {
         crate::ob::open_by_name(
-            oa.root,
+            root,
             &path,
-            oa.attributes,
+            oa_attrs,
             Some(&object::KEY_TYPE),
             desired_access,
             mode,
             (&raw mut ctx).cast(),
         )
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
     let attrs = nk_ob::handles::Attributes {
-        inherit: oa.attributes & 0x2 != 0,
+        inherit: oa_attrs & 0x2 != 0,
         protect_from_close: false,
     };
-    let status = match found.and_then(|(body, granted)| {
+    let res = match found.and_then(|(body, granted)| {
         // SAFETY: `body` is a live referenced `KEY_TYPE` object.
         unsafe { handle::open_with(body.body(), granted, attrs, kernel_handle) }
     }) {
         Ok(handle) => match key_handle.write(Handle::from_u64(handle)) {
-            Ok(()) => STATUS_SUCCESS,
+            Ok(()) => Ok(STATUS_SUCCESS),
             Err(status) => {
-                let _ = handle::close_for(handle, crate::svc::capture::handle_mode(mode));
-                status
+                let _ = handle::close_for(handle, rq.handle_mode());
+                Err(status)
             }
         },
-        Err(status) => status,
+        Err(status) => Err(status),
+    };
+    let status = match res {
+        Ok(st) | Err(st) => st,
     };
     if crate::kd::trace_registry() {
         kprintln!(
@@ -1400,11 +1423,11 @@ fn open_key_inner(
             ));
         }
     }
-    status
+    res
 }
 
 /// The bytes of the counted string `class`; none if it is null.
-fn class_of(class: crate::svc::capture::CallerIn<UNICODE_STRING>) -> Result<Vec<u8>, NTSTATUS> {
+fn class_of(class: UserIn<'_, UNICODE_STRING>) -> Result<Vec<u8>, NTSTATUS> {
     if class.is_null() {
         return Ok(Vec::new());
     }
@@ -1617,118 +1640,90 @@ fn delete_value_of(key: KeyId, name: &[u16]) -> NTSTATUS {
 /// open a key, making it if it is not there. A new key is given the
 /// class; one that exists keeps its own. Every key lives in memory, so
 /// the options (volatile or not) change nothing.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_key(
-    key_handle: crate::svc::capture::CallerOut<Handle>,
+    rq: &Requestor<'_>,
+    key_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    attributes: crate::svc::capture::CallerIn<OBJECT_ATTRIBUTES>,
+    attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     _title_index: u32,
-    class: crate::svc::capture::CallerIn<UNICODE_STRING>,
+    class: UserIn<'_, UNICODE_STRING>,
     create_options: u32,
-    disposition: crate::svc::capture::CallerOut<u32>,
-) -> NTSTATUS {
+    disposition: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     let desired_access = desired_access & !KEY_WOW64_RES;
-    let mode = key_handle.mode();
-    let class = match class_of(class) {
-        Ok(c) => c,
-        Err(status) => return status,
-    };
-    let oa = match attributes.capture_oa() {
-        Ok(Some(oa)) => oa,
-        Ok(None) => return STATUS_INVALID_PARAMETER,
-        Err(status) => return status,
-    };
-    let sd_buf = oa.security_descriptor_buf(mode);
-    let path = oa.name.unwrap_or_default();
+    let mode = rq.raw_mode();
+    let class = class_of(class)?;
+    let mut oa = attributes.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
+    let path = oa.take_name().unwrap_or_default();
     let caller_token = crate::se::token::snapshot_current_effective();
-    // Capture any explicit SecurityDescriptor before taking `HIVE`. Errors are
-    // held and only reported if a brand-new key is actually created, matching
+    // Explicit SecurityDescriptor was captured eagerly in `capture_oa()`; errors
+    // are held and only reported if a brand-new key is actually created, matching
     // Windows' rule that `NtCreateKey` ignores creation SDs on existing keys.
-    let captured_explicit = if sd_buf.is_null() {
-        Ok(None)
-    } else {
-        sd_buf.capture_sd().map(Some)
-    };
     let mut ctx = KeyParseContext {
         create: true,
         options: create_options,
         class: &class,
-        explicit_sd: captured_explicit
-            .as_ref()
-            .map(Option::as_ref)
-            .map_err(|&e| e),
+        explicit_sd: oa.security_descriptor(),
         caller_token: caller_token.as_ref(),
         assigned_sd: None,
         is_new: false,
         asked: None,
     };
     // SAFETY: `ctx` is a valid `KeyParseContext` for the duration of the call.
-    let found = unsafe {
+    let (body, granted) = unsafe {
         crate::ob::open_by_name(
-            oa.root,
+            oa.root(),
             &path,
-            oa.attributes,
+            oa.attributes(),
             Some(&object::KEY_TYPE),
             desired_access,
             mode,
             (&raw mut ctx).cast(),
         )
-    };
+    }?;
     let new = ctx.is_new;
     let sd_for_handle = ctx.assigned_sd;
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes());
     let attrs = nk_ob::handles::Attributes {
-        inherit: oa.attributes & 0x2 != 0,
+        inherit: oa.attributes() & 0x2 != 0,
         protect_from_close: false,
     };
-    match found.and_then(|(body, granted)| {
-        if new && let Some(ref sd) = sd_for_handle {
-            // SAFETY: `body` is the newly created handle's `KEY_TYPE` wrapper;
-            // `HIVE` already holds `sd` for all concurrent/future opens.
-            if !unsafe { crate::ob::security::set(body.body(), sd) } {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
-            }
+    if new && let Some(ref sd) = sd_for_handle {
+        // SAFETY: `body` is the newly created handle's `KEY_TYPE` wrapper;
+        // `HIVE` already holds `sd` for all concurrent/future opens.
+        if !unsafe { crate::ob::security::set(body.body(), sd) } {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
-        // SAFETY: `body` is a live referenced `KEY_TYPE` object.
-        unsafe { handle::open_with(body.body(), granted, attrs, kernel_handle) }
-    }) {
-        Ok(handle) => {
-            let write = key_handle
-                .write(Handle::from_u64(handle))
-                .and_then(|()| disposition.write_opt(if new { CREATED } else { OPENED }));
-            if let Err(status) = write {
-                let _ = handle::close_for(handle, crate::svc::capture::handle_mode(mode));
-                return status;
-            }
-            STATUS_SUCCESS
-        }
-        Err(status) => status,
     }
+    // SAFETY: `body` is a live referenced `KEY_TYPE` object.
+    let handle = unsafe { handle::open_with(body.body(), granted, attrs, kernel_handle) }?;
+    let write = key_handle
+        .write(Handle::from_u64(handle))
+        .and_then(|()| disposition.write_opt(if new { CREATED } else { OPENED }));
+    if let Err(status) = write {
+        let _ = handle::close_for(handle, rq.handle_mode());
+        return Err(status);
+    }
+    Ok(STATUS_SUCCESS)
 }
 
 /// [`ZwSetValueKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetvaluekey).
 pub(crate) fn set_value_key(
+    rq: &Requestor<'_>,
     key_handle: Handle,
-    value_name: crate::svc::capture::CallerIn<UNICODE_STRING>,
+    value_name: UserIn<'_, UNICODE_STRING>,
     _title_index: u32,
     kind: u32,
-    data: crate::svc::capture::CallerInBuf,
+    data: UserInBuf<'_>,
     data_size: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     // Held to the end of the call: longer than the registry's lock.
-    let held = match key_of(key_handle, KEY_SET_VALUE) {
-        Ok(held) => held,
-        Err(status) => return status,
-    };
+    let held = key_of(rq, key_handle, KEY_SET_VALUE)?;
     let key = held.key();
-    let name = match value_name.capture_unicode_string() {
-        Ok(n) => n,
-        Err(status) => return status,
-    };
-    let data = match data.capture_bytes(data_size as usize) {
-        Ok(d) => d,
-        Err(status) => return status,
-    };
-    set_value(key, &name, kind, &data)
+    let name = value_name.capture_unicode_string()?;
+    let data = data.capture_bytes(data_size as usize)?;
+    Ok(set_value(key, &name, kind, &data))
 }
 
 /// [`ZwDeleteValueKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwdeletevaluekey):
@@ -1736,20 +1731,15 @@ pub(crate) fn set_value_key(
 /// in the order they are enumerated in; set again, the value is the
 /// key's last.
 pub(crate) fn delete_value_key(
+    rq: &Requestor<'_>,
     key_handle: Handle,
-    value_name: crate::svc::capture::CallerIn<UNICODE_STRING>,
-) -> NTSTATUS {
+    value_name: UserIn<'_, UNICODE_STRING>,
+) -> Result<NTSTATUS, NTSTATUS> {
     // Held to the end of the call: longer than the registry's lock.
-    let held = match key_of(key_handle, KEY_SET_VALUE) {
-        Ok(held) => held,
-        Err(status) => return status,
-    };
+    let held = key_of(rq, key_handle, KEY_SET_VALUE)?;
     let key = held.key();
-    let name = match value_name.capture_unicode_string() {
-        Ok(n) => n,
-        Err(status) => return status,
-    };
-    delete_value_of(key, &name)
+    let name = value_name.capture_unicode_string()?;
+    Ok(delete_value_of(key, &name))
 }
 
 /// Answer a query for an information structure. `format` writes the
@@ -1764,44 +1754,43 @@ pub(crate) fn delete_value_key(
 /// the lock released, so the structure is formatted again if the
 /// registry changed its length meanwhile.
 fn inform(
-    information: crate::svc::capture::CallerInOutBuf,
+    information: UserInOutBuf<'_>,
     length: u32,
-    result_length: crate::svc::capture::CallerOut<u32>,
+    result_length: UserOut<'_, u32>,
     mut format: impl FnMut(&mut [u8]) -> Result<(Fit, usize), NTSTATUS>,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mut in_buf = Some(information);
+    let mut out_buf: Option<UserOutBuf<'_>> = None;
     let mut out = Vec::new();
     let (fit, needed) = loop {
-        let (fit, needed) = match format(&mut out) {
-            Ok(answer) => answer,
-            Err(status) => return status,
-        };
+        let (fit, needed) = format(&mut out)?;
         let room = (length as usize).min(needed);
         if out.len() == room {
             break (fit, needed);
         }
-        out.clear();
-        if out.try_reserve_exact(room).is_err() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        out.resize(room, 0);
-        let copied = information.copy_to_slice(&mut out);
-        if let Err(status) = copied {
-            return status;
+        if let Some(buf) = in_buf.take() {
+            let (bytes, writer) = buf.capture_for_write(room)?;
+            out = bytes;
+            out_buf = Some(writer);
+        } else {
+            out.clear();
+            if out.try_reserve_exact(room).is_err() {
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
+            }
+            out.resize(room, 0);
         }
     };
-    if let Err(status) = result_length.write(needed as u32) {
-        return status;
-    }
+    result_length.write(needed as u32)?;
     if fit != Fit::Nothing
-        && let Err(status) = information.copy_from_slice(&out)
+        && let Some(mut writer) = out_buf.or_else(|| in_buf.map(UserInOutBuf::into_out))
     {
-        return status;
+        writer.copy_from_slice(&out)?;
     }
-    match fit {
+    Ok(match fit {
         Fit::All => STATUS_SUCCESS,
         Fit::Part => STATUS_BUFFER_OVERFLOW,
         Fit::Nothing => STATUS_BUFFER_TOO_SMALL,
-    }
+    })
 }
 
 /// Write a key in the form `class`, one of [`KEY_BASIC`], [`KEY_NODE`]
@@ -1838,21 +1827,19 @@ fn value_information(
 /// the basic, node and full forms only, as on Windows; past the last,
 /// `STATUS_NO_MORE_ENTRIES`, whatever the buffer.
 pub(crate) fn enumerate_key(
+    rq: &Requestor<'_>,
     key_handle: Handle,
     index: u32,
     class: u32,
-    information: crate::svc::capture::CallerInOutBuf,
+    information: UserInOutBuf<'_>,
     length: u32,
-    result_length: crate::svc::capture::CallerOut<u32>,
-) -> NTSTATUS {
+    result_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if class > KEY_FULL {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     // Held to the end of the call: longer than the registry's lock.
-    let held = match key_of(key_handle, KEY_ENUMERATE_SUB_KEYS) {
-        Ok(held) => held,
-        Err(status) => return status,
-    };
+    let held = key_of(rq, key_handle, KEY_ENUMERATE_SUB_KEYS)?;
     let key = held.key();
     let format = |out: &mut [u8]| {
         let hive = HIVE.read();
@@ -1886,14 +1873,15 @@ pub(crate) fn enumerate_key(
 /// (`KeyLayerInformation`): Windows 10 refuses it,
 /// `STATUS_INVALID_PARAMETER`.
 pub(crate) fn query_key(
+    rq: &Requestor<'_>,
     key_handle: Handle,
     class: u32,
-    information: crate::svc::capture::CallerInOutBuf,
+    information: UserInOutBuf<'_>,
     length: u32,
-    result_length: crate::svc::capture::CallerOut<u32>,
-) -> NTSTATUS {
+    result_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if class > KEY_TRUST {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     // On Windows, `KeyNameInformation`, `KeyFlagsInformation`,
     // `KeyVirtualizationInformation`, `KeyHandleTagsInformation`, and
@@ -1906,10 +1894,7 @@ pub(crate) fn query_key(
         _ => KEY_QUERY_VALUE,
     };
     // Held to the end of the call: longer than the registry's lock.
-    let held = match key_of(key_handle, required_access) {
-        Ok(held) => held,
-        Err(status) => return status,
-    };
+    let held = key_of(rq, key_handle, required_access)?;
     let key = held.key();
     let format = |out: &mut [u8]| {
         let hive = HIVE.read();
@@ -1921,7 +1906,7 @@ pub(crate) fn query_key(
             // `KEY_FLAGS_INFORMATION`: three words.
             KEY_FLAGS => nk_cm::fixed_information(&[0, 0, 0], out),
             KEY_VIRTUALIZATION => nk_cm::flag_information(0, VIRTUALIZATION_FLAGS, out),
-            KEY_HANDLE_TAGS => nk_cm::fixed_information(&[0], out),
+            KEY_HANDLE_TAGS => nk_cm::fixed_information(&[held.handle_tags()], out),
             _ => nk_cm::flag_information(TRUSTED_KEY, TRUSTED_KEY, out),
         })
     };
@@ -1935,21 +1920,19 @@ pub(crate) fn query_key(
 /// (`STATUS_INVALID_PARAMETER`). Past the last,
 /// `STATUS_NO_MORE_ENTRIES`, whatever the buffer.
 pub(crate) fn enumerate_value_key(
+    rq: &Requestor<'_>,
     key_handle: Handle,
     index: u32,
     class: u32,
-    information: crate::svc::capture::CallerInOutBuf,
+    information: UserInOutBuf<'_>,
     length: u32,
-    result_length: crate::svc::capture::CallerOut<u32>,
-) -> NTSTATUS {
+    result_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if class > PARTIAL {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     // Held to the end of the call: longer than the registry's lock.
-    let held = match key_of(key_handle, KEY_QUERY_VALUE) {
-        Ok(held) => held,
-        Err(status) => return status,
-    };
+    let held = key_of(rq, key_handle, KEY_QUERY_VALUE)?;
     let key = held.key();
     let format = |out: &mut [u8]| {
         let hive = HIVE.read();
@@ -1969,40 +1952,38 @@ pub(crate) fn enumerate_value_key(
 /// The name is matched whatever its letter case and reported as it was
 /// set.
 pub(crate) fn query_value_key(
+    rq: &Requestor<'_>,
     key_handle: Handle,
-    value_name: crate::svc::capture::CallerIn<UNICODE_STRING>,
+    value_name: UserIn<'_, UNICODE_STRING>,
     class: u32,
-    information: crate::svc::capture::CallerInOutBuf,
+    information: UserInOutBuf<'_>,
     length: u32,
-    result_length: crate::svc::capture::CallerOut<u32>,
-) -> NTSTATUS {
+    result_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if class > VALUE_PARTIAL_ALIGN64 {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     // Held to the end of the call: longer than the registry's lock.
-    let held = match key_of(key_handle, KEY_QUERY_VALUE) {
-        Ok(held) => held,
-        Err(status) => return status,
-    };
+    let held = key_of(rq, key_handle, KEY_QUERY_VALUE)?;
     let key = held.key();
-    let name = match value_name.capture_unicode_string() {
-        Ok(n) => n,
-        Err(status) => return status,
-    };
+    let name = value_name.capture_unicode_string()?;
     let format = |out: &mut [u8]| {
         let hive = HIVE.read();
         let (stored_name, kind, data) = hive.value(key, &name).map_err(status)?;
         Ok(value_information(class, stored_name, kind, data, out))
     };
-    let status = inform(information, length, result_length, format);
+    let res = inform(information, length, result_length, format);
     if crate::kd::trace_registry() {
+        let st = match res {
+            Ok(st) | Err(st) => st,
+        };
         kprintln!(
             "cm: query value {}: {:#x}",
             alloc::string::String::from_utf16_lossy(&name),
-            status as u32
+            st as u32
         );
     }
-    status
+    res
 }
 
 /// [`NtSetInformationKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetinformationkey):
@@ -2010,11 +1991,12 @@ pub(crate) fn query_value_key(
 /// `KeyWow64FlagsInformation`, `KeyControlFlagsInformation`,
 /// `KeySetHandleTagsInformation`, `KeySetLayerInformation`).
 pub(crate) fn set_information_key(
+    rq: &Requestor<'_>,
     key_handle: Handle,
     key_set_information_class: u32,
-    key_set_information: crate::svc::capture::CallerInBuf,
+    key_set_information: UserInBuf<'_>,
     key_set_information_length: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     const KEY_SET_VALUE: u32 = 0x0002;
     // `KeySetHandleTagsInformation` (class 5) tags a caller's key handle and
     // works on read-only (`KEY_READ`) handles on Windows (used by `sxs.dll` and
@@ -2024,80 +2006,82 @@ pub(crate) fn set_information_key(
     } else {
         KEY_SET_VALUE
     };
-    let _held = match key_of(key_handle, desired) {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
-    let min_len = match key_set_information_class {
-        0 => 8u32, // KeyWriteTimeInformation
-        1 | 2 | 4 | 5 => 4u32,
-        _ => return STATUS_INVALID_INFO_CLASS,
-    };
-    if key_set_information_length < min_len || key_set_information.is_null() {
-        return STATUS_INFO_LENGTH_MISMATCH;
+    let held = key_of(rq, key_handle, desired)?;
+    match key_set_information_class {
+        // `KeyWriteTimeInformation`: update the key's `LastWriteTime` in the hive.
+        0 => {
+            if key_set_information_length != 8 || key_set_information.is_null() {
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
+            }
+            let raw = key_set_information.read::<u64>()?;
+            let res = {
+                let mut hive = HIVE.lock();
+                let res = hive.set_last_write(held.key(), raw);
+                if res.is_ok() {
+                    hive::bump_write_seq();
+                }
+                res
+            };
+            match res {
+                Ok(()) => {
+                    hive::mark_dirty(held.key());
+                    Ok(STATUS_SUCCESS)
+                }
+                Err(err) => Err(status(err)),
+            }
+        }
+        // `KeySetHandleTagsInformation`: record per-key handle tag bits
+        // returned by `NtQueryKey(KeyHandleTagsInformation)`.
+        5 => {
+            if key_set_information_length != 4 || key_set_information.is_null() {
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
+            }
+            let tags = key_set_information.read::<u32>()?;
+            held.set_handle_tags(tags);
+            Ok(STATUS_SUCCESS)
+        }
+        // `KeyWow64FlagsInformation` (1), `KeyControlFlagsInformation` (2),
+        // `KeySetLayerInformation` (4): not implemented on NK.
+        1 | 2 | 4 => Err(STATUS_NOT_IMPLEMENTED),
+        _ => Err(STATUS_INVALID_INFO_CLASS),
     }
-    if let Err(st) = key_set_information.capture_bytes(key_set_information_length as usize) {
-        return st;
-    }
-    STATUS_SUCCESS
-}
-
-/// `_KEY_VALUE_ENTRY` (24 bytes on 64-bit) used by [`query_multiple_value_key`].
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct KeyValueEntry {
-    value_name: *mut UNICODE_STRING,
-    data_length: u32,
-    data_offset: u32,
-    value_type: u32,
-    _pad: u32,
 }
 
 /// [`NtQueryMultipleValueKey`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntquerymultiplevaluekey):
 /// query multiple named values of `key_handle` in a single call, packing data
 /// 4-byte-aligned into `value_buffer`.
-pub(crate) fn query_multiple_value_key(
+pub(crate) fn query_multiple_value_key<'s>(
+    rq: &'s Requestor<'s>,
     key_handle: Handle,
-    value_entries: crate::svc::capture::CallerInOutBuf,
+    value_entries: UserInOutBuf<'s>,
     entry_count: u32,
-    value_buffer: crate::svc::capture::CallerOutBuf,
-    buffer_length: crate::svc::capture::CallerInOut<u32>,
-    required_buffer_length: crate::svc::capture::CallerOut<u32>,
-) -> NTSTATUS {
-    let held = match key_of(key_handle, KEY_QUERY_VALUE) {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
+    mut value_buffer: UserOutBuf<'s>,
+    buffer_length: UserOut<'s, u32>,
+    required_buffer_length: UserOut<'s, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let held = key_of(rq, key_handle, KEY_QUERY_VALUE)?;
     if buffer_length.is_null() || (entry_count != 0 && value_entries.is_null()) {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let buf_cap = match buffer_length.read() {
-        Ok(v) => v as usize,
-        Err(st) => return st,
-    };
+    // Single-fetch initial length already captured by the thunk (`SVC-5`).
+    let buf_cap = value_buffer.len_checked()?;
     let count = (entry_count as usize).min(256);
     let Ok(mut entries) = crate::rt::try_vec_with_capacity(count) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     let Ok(mut names) = crate::rt::try_vec_with_capacity(count) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
-    let stride = size_of::<KeyValueEntry>();
-    for i in 0..count {
-        let e = match value_entries.read_at::<KeyValueEntry>(i * stride) {
-            Ok(v) => v,
-            Err(st) => return st,
+    const STRIDE: usize = size_of::<nk_ntabi::cm::KEY_VALUE_ENTRY>();
+    let (raw_entries, mut entries_out) = value_entries.capture_for_write(count * STRIDE)?;
+    for chunk in raw_entries.as_chunks::<STRIDE>().0 {
+        // SAFETY: `KEY_VALUE_ENTRY: FromBytes`; `chunk` has exact size `STRIDE`.
+        let e = unsafe {
+            core::ptr::read_unaligned(chunk.as_ptr().cast::<nk_ntabi::cm::KEY_VALUE_ENTRY>())
         };
-        let n = match value_entries
-            .as_in_buf()
-            .read_nested_in::<UNICODE_STRING>(
-                i * stride + core::mem::offset_of!(KeyValueEntry, value_name),
-            )
-            .and_then(|c| c.capture_unicode_string())
-        {
-            Ok(v) => v,
-            Err(st) => return st,
-        };
+        // SAFETY: `e.ValueName` came from the single captured `KEY_VALUE_ENTRY` snapshot;
+        // `UserIn::capture_unicode_string` probes and fault-copies for `UserMode`.
+        let n = unsafe { UserIn::new(e.ValueName.cast_const(), rq) }.capture_unicode_string()?;
         entries.push(e);
         names.push(n);
     }
@@ -2107,42 +2091,30 @@ pub(crate) fn query_multiple_value_key(
     {
         let hive = HIVE.read();
         for (i, n) in names.iter().enumerate() {
-            let (_, kind, data) = match hive.value(key, n) {
-                Ok(v) => v,
-                Err(e) => return status(e),
-            };
+            let (_, kind, data) = hive.value(key, n).map_err(status)?;
             while !packed.len().is_multiple_of(4) {
                 packed.push(0);
             }
-            entries[i].data_offset = packed.len() as u32;
-            entries[i].data_length = data.len() as u32;
-            entries[i].value_type = kind;
+            entries[i].DataOffset = packed.len() as u32;
+            entries[i].DataLength = data.len() as u32;
+            entries[i].Type = kind;
             packed.extend_from_slice(data);
         }
     }
 
     let needed = packed.len();
-    if let Err(st) = required_buffer_length.write_opt(needed as u32) {
-        return st;
-    }
+    required_buffer_length.write_opt(needed as u32)?;
     if needed > buf_cap {
-        return STATUS_BUFFER_OVERFLOW;
+        return Ok(STATUS_BUFFER_OVERFLOW);
     }
-    if needed != 0
-        && !value_buffer.is_null()
-        && let Err(st) = value_buffer.copy_from_slice(&packed)
-    {
-        return st;
+    if needed != 0 && !value_buffer.is_null() {
+        value_buffer.copy_from_slice(&packed)?;
     }
     for (i, e) in entries.iter().enumerate() {
-        if let Err(st) = value_entries.write_at(i * stride, *e) {
-            return st;
-        }
+        entries_out.write_at(i * STRIDE, *e)?;
     }
-    if let Err(st) = buffer_length.write(needed as u32) {
-        return st;
-    }
-    STATUS_SUCCESS
+    buffer_length.write(needed as u32)?;
+    Ok(STATUS_SUCCESS)
 }
 
 pub use crate::svc::zw::{

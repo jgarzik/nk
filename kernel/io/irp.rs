@@ -75,7 +75,9 @@ pub unsafe fn alloc_system_buffer(irp: *mut IRP, len: usize) -> *mut u8 {
             Err(actual) => cur = actual,
         }
     }
-    let block = pool::alloc(len, TAG_IO_BUFFER);
+    // Zero the system buffer so METHOD_BUFFERED / DO_BUFFERED_IO never exposes
+    // stale kernel pool bytes to user mode if a driver over-reports Information.
+    let block = pool::alloc_zeroed(len, TAG_IO_BUFFER);
     if block.is_null() {
         SYSTEM_BUFFER_BYTES.fetch_sub(len, Ordering::AcqRel);
         return core::ptr::null_mut();
@@ -413,7 +415,7 @@ unsafe fn enroll_file_irp(irp: *mut IRP, file: *mut FILE_OBJECT, caller_iosb: us
         let Some(priv_block) = private(irp) else {
             return;
         };
-        let Some(file_ext) = super::file::ext(file) else {
+        let Some(file_ext) = super::file::ext_raw(file) else {
             return;
         };
         (*priv_block).caller_iosb = caller_iosb;
@@ -466,7 +468,7 @@ unsafe fn untrack_irp_keep_thread(irp: *mut IRP) -> *mut u8 {
             .tracked_file
             .swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !file.is_null() {
-            if let Some(file_ext) = super::file::ext(file) {
+            if let Some(file_ext) = super::file::ext_raw(file) {
                 let _guard = file_ext.irp_lock.lock();
                 list_remove(&raw mut (*priv_block).file_link);
             }
@@ -649,7 +651,8 @@ pub unsafe fn cancel_async_irps(
     thread_filter: Option<usize>,
     iosb_filter: Option<usize>,
 ) -> usize {
-    let Some(file_ext) = super::file::ext(file) else {
+    // SAFETY: per the contract, `file` is a live `FILE_OBJECT` for this call.
+    let Some(file_ext) = (unsafe { super::file::ext_raw(file) }) else {
         return 0;
     };
     let mut batch = CancelBatch::new();
@@ -739,10 +742,11 @@ pub unsafe fn call_driver(device: *mut DEVICE_OBJECT, irp: *mut IRP, guard: &Gua
         let driver = (*device).DriverObject;
         let major = usize::from((*location).MajorFunction);
         match (*driver).MajorFunction.get(major).copied().flatten() {
-            Some(dispatch) => {
-                seh::call(dispatch as usize, [device.addr(), irp.addr(), 0, 0], guard) as u32
-                    as NTSTATUS
-            }
+            Some(dispatch) => seh::call(
+                dispatch as *const () as usize,
+                [device.addr(), irp.addr(), 0, 0],
+                guard,
+            ) as u32 as NTSTATUS,
             None => kd::bugcheck(format_args!(
                 "IoCallDriver: no dispatch routine for major function {major:#x}"
             )),
@@ -835,30 +839,48 @@ unsafe extern "C" fn completion_ex_trampoline(
     let saved = unsafe { raw.read() };
     // SAFETY: pool block is uniquely owned and no longer referenced.
     let _ = unsafe { pool::free(raw.cast()) };
-    // SAFETY: `irp` is live during completion; `saved.device` and `saved.driver`
-    // were pinned by `IoSetCompletionRoutineEx`.
-    let status = unsafe {
-        let wanted =
-            completion_routine_wanted(saved.control, (*irp).IoStatus.Status, (*irp).Cancel != 0);
-        if wanted {
-            seh::call(
-                saved.routine as usize,
-                [device.addr(), irp.addr(), saved.context.addr(), 0],
-                &Guard::Nothing,
-            ) as u32 as NTSTATUS
-        } else {
-            if (*irp).PendingReturned != 0 && (*irp).CurrentLocation <= (*irp).StackCount {
-                (*(*irp).CurrentStackLocation).Control |= SL_PENDING_RETURNED;
-            }
-            STATUS_SUCCESS
-        }
-    };
-    // SAFETY: releases the reference taken in `IoSetCompletionRoutineEx`.
-    unsafe { crate::ob::object::dereference(saved.device.cast()) };
-    if saved.pinned {
-        super::driver::unpin_completion(saved.driver);
+    struct CompletionExGuard {
+        device: *mut DEVICE_OBJECT,
+        driver: *mut DRIVER_OBJECT,
+        pinned: bool,
     }
-    status
+    impl Drop for CompletionExGuard {
+        fn drop(&mut self) {
+            // SAFETY: releases the reference and driver pin taken in `IoSetCompletionRoutineEx`.
+            unsafe { crate::ob::object::dereference(self.device.cast()) };
+            if self.pinned {
+                super::driver::unpin_completion(self.driver);
+            }
+        }
+    }
+    let guard = CompletionExGuard {
+        device: saved.device,
+        driver: saved.driver,
+        pinned: saved.pinned,
+    };
+    seh::drop_on_unwind(guard, |_| {
+        // SAFETY: `irp` is live during completion; `saved.device` and `saved.driver`
+        // were pinned by `IoSetCompletionRoutineEx`.
+        unsafe {
+            let wanted = completion_routine_wanted(
+                saved.control,
+                (*irp).IoStatus.Status,
+                (*irp).Cancel != 0,
+            );
+            if wanted {
+                seh::call(
+                    saved.routine as *const () as usize,
+                    [device.addr(), irp.addr(), saved.context.addr(), 0],
+                    &Guard::Nothing,
+                ) as u32 as NTSTATUS
+            } else {
+                if (*irp).PendingReturned != 0 && (*irp).CurrentLocation <= (*irp).StackCount {
+                    (*(*irp).CurrentStackLocation).Control |= SL_PENDING_RETURNED;
+                }
+                STATUS_SUCCESS
+            }
+        }
+    })
 }
 
 /// Release any [`CompletionEx`] wrapper, device reference, and driver unload
@@ -1032,7 +1054,7 @@ pub unsafe extern "C" fn IofCompleteRequest(irp: *mut IRP, priority_boost: i8) {
                 // Nothing is held across the routine: an unwind
                 // through it leaves the IRP as the routine left it.
                 let status = seh::call(
-                    routine as usize,
+                    routine as *const () as usize,
                     [device.addr(), irp.addr(), context.addr(), 0],
                     &Guard::Nothing,
                 );
@@ -1456,13 +1478,12 @@ unsafe fn complete_request(irp: *mut IRP) {
         {
             let port = (*comp_ctx).Port;
             let key = (*comp_ctx).Key;
-            if !port.is_null() {
-                let _ = (*port.cast::<super::completion::IoCompletion>()).post(
-                    key.addr(),
-                    apc_context,
-                    result.Status,
-                    result.Information,
-                );
+            if let Some(iocp) =
+                crate::ob::object::ObRef::<super::completion::IoCompletion>::borrow_verified(
+                    port.cast(),
+                )
+            {
+                let _ = iocp.post(key.addr(), apc_context, result.Status, result.Information);
             }
         } else if !sync_error_async
             && apc_routine != 0
@@ -1925,7 +1946,7 @@ static CANCEL_LOCK: AtomicBool = AtomicBool::new(false);
 pub unsafe extern "C" fn IoAcquireCancelSpinLock(irql: *mut u8) {
     let old = ke::irql::current();
     if old < ke::irql::DISPATCH_LEVEL {
-        crate::arch::set_irql(ke::irql::DISPATCH_LEVEL);
+        let _ = ke::irql::raise(ke::irql::DISPATCH_LEVEL);
     }
     while CANCEL_LOCK
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -1943,7 +1964,7 @@ pub extern "C" fn IoReleaseCancelSpinLock(irql: u8) {
     if !CANCEL_LOCK.swap(false, Ordering::Release) {
         kd::verify(format_args!("the cancel spin lock released while not held"));
     }
-    crate::arch::set_irql(irql);
+    ke::irql::lower(irql);
 }
 
 /// A request's cancel flag (`Irp->Cancel`), for reading and writing

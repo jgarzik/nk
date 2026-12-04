@@ -22,7 +22,7 @@ IRQL is the hardware interrupt controller's priority mask and nothing else — N
 | IPI | 14 | Interprocessor calls (`0xE1` / SGI 1) |
 | `HIGH_LEVEL` | 15 | Innermost locks (DPC queues, image table, console, bugcheck) |
 
-**Rules (`kernel/ke/irql.rs`):** interrupts stay enabled from early boot; IRQL masks them. `raise` may never lower (`IRQL_NOT_GREATER_OR_EQUAL` 0x9) and `lower` may never raise (`IRQL_NOT_LESS_OR_EQUAL` 0xA). Moving below `DISPATCH_LEVEL` is the only point where preemption occurs, so any held spin lock pins the thread to its CPU.
+**Rules (`kernel/ke/irql.rs`):** interrupts stay enabled from early boot; IRQL masks them. `raise` may never lower (`IRQL_NOT_GREATER_OR_EQUAL` 0x9) and `lower` may never raise (`IRQL_NOT_LESS_OR_EQUAL` 0xA). Moving below `DISPATCH_LEVEL` is the only point where preemption occurs, so any held spin lock pins the thread to its CPU. Scoped `ke::irql::Raised` guards enforce strict LIFO drop order on two fixed 16-entry stacks: per-CPU `IrqlStack<16>` for `>= DISPATCH_LEVEL` guards and per-thread `Thread::apc_irql_stack` (`IrqlStack<16>`) for `APC_LEVEL` guards (such as `FastMutexGuard` / `RankedGuardedMutex`, which may migrate CPUs). Exceeding 16 nested guards bugchecks (`TooDeep`).
 
 ---
 
@@ -43,7 +43,7 @@ flowchart TB
 
 ### Critical Cross-Subsystem Ordering Invariants
 
-1. **Passive locks before spin locks (zero unranked kernel passive locks):** Sleeping locks (`PushLock`, `RankedMutex`, `RankedGuardedMutex`) are never acquired while holding any `SpinLock` or above `APC_LEVEL`. Every kernel-internal passive lock carries a mandatory non-zero `PassiveRank` checked unconditionally via per-thread `Thread::held_passive_ranks` (enforced in release builds and verified statically by `tools/test_locks.py`).
+1. **Passive locks before spin locks (zero unranked kernel passive locks):** Sleeping locks (`PushLock`, `RankedMutex`, `RankedGuardedMutex`) are never acquired while holding any `SpinLock` or above `APC_LEVEL`. Every kernel-internal passive lock carries a mandatory non-zero `PassiveRank` checked unconditionally via per-thread `Thread::held_passive_ranks` (`nk_ke::PassiveHeld`, fixed 16-entry stack matching `MAX_HELD = 16`; exceeding 16 nested passive locks bugchecks `TooDeep`; enforced in release builds and verified statically by `tools/test_locks.py`).
    - `pnp::engine::ENGINE` (`PassiveRank::PnpEngine`, re-entrant `RankedMutex`) may acquire `ldr::LOADER` (`PassiveRank::LdrLoader`, re-entrant `RankedMutex`) when loading a driver for a device, never the reverse. `ps::silo::MONITORS` (`PassiveRank::SiloMonitors`) sits strictly inner to both.
    - `cm::hive::FLUSH_LOCK` (`PassiveRank::CmFlush`) and `tm::TransactionManager::log_lock` (`PassiveRank::TmLog`) span synchronous filesystem I/O and therefore strictly precede `pnp::interface::INTERFACES` (`PassiveRank::PnpInterface`), `cm::hive::MOUNTS` (`PassiveRank::CmMounts`), and `cm::HIVE` (`PassiveRank::CmHive`).
    - `etw::trace::DELIVERY_LOCK` (`PassiveRank::EtwDelivery`) strictly precedes `TRACE_STATE` (`PassiveRank::EtwState`) and `AddressSpace` (`PassiveRank::AddressSpace`).

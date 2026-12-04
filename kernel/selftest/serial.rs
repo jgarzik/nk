@@ -88,8 +88,9 @@ pub(super) fn verify_load() -> Result<(), &'static str> {
         return Err("COM2 does not have Serial / Ports class");
     }
     // SAFETY: live device node in the tree.
-    let stack =
-        unsafe { crate::pnp::engine::stack_drivers(com2.pdo as *mut nk_ntabi::io::DEVICE_OBJECT) };
+    let stack = unsafe {
+        crate::pnp::engine::stack_drivers(com2.pdo() as *mut nk_ntabi::io::DEVICE_OBJECT)
+    };
     kprintln!("serial: COM2 {} stack={stack:?}", com2.instance);
     if !stack
         .iter()

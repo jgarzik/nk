@@ -7,7 +7,7 @@ use crate::ex::pushlock::PushLock;
 use crate::ke::wait;
 use crate::ob::handle;
 use crate::ob::object::{self, ObRef, TypeProcedures};
-use crate::svc::capture::{self, CallerInBuf, CallerOut, CallerOutBuf};
+use crate::svc::capture::{Requestor, UserInBuf, UserOut, UserOutBuf, UserVa};
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -96,40 +96,12 @@ unsafe impl object::TypedBody for EtwConsumerObject {
 // SAFETY: `EtwConsumerObject` contains a single immutable `u64` written once at creation.
 unsafe impl object::SafeBody for EtwConsumerObject {}
 
-/// Owned object reference (`EVENT_TYPE` or `PROCESS_TYPE`) stored under `TRACE_STATE`.
-struct OwnedObRef<T: object::TypedBody>(usize, core::marker::PhantomData<fn() -> T>);
-
-impl<T: object::TypedBody> OwnedObRef<T> {
-    fn from_typed(r: ObRef<T>) -> Self {
-        Self(
-            r.into_typed_raw().expose_provenance(),
-            core::marker::PhantomData,
-        )
-    }
-
-    fn clone_typed(&self) -> ObRef<T> {
-        // SAFETY: `self.0` holds a live referenced `T::TYPE` object under `TRACE_STATE`.
-        unsafe { ObRef::new_typed(core::ptr::with_exposed_provenance_mut(self.0)) }
-    }
-}
-
-impl<T: object::TypedBody> Drop for OwnedObRef<T> {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            // SAFETY: owns one reference from `ObRef::into_typed_raw`.
-            unsafe {
-                crate::ob::object::dereference(core::ptr::with_exposed_provenance_mut(self.0))
-            };
-        }
-    }
-}
-
 #[allow(dead_code)]
 struct RealtimeConsumer {
     consumer_id: u64,
     pid: u64,
     logger_id: u16,
-    process: OwnedObRef<crate::ps::process::Process>,
+    process: ObRef<crate::ps::process::Process>,
     reserve_ptr: u64,
     reserve_size: u32,
     bitmap_ptr: u64,
@@ -137,8 +109,8 @@ struct RealtimeConsumer {
     buffer_count_ptr: u64,
     events_lost_ptr: u64,
     buffers_lost_ptr: u64,
-    disconnect_event: Option<OwnedObRef<KEVENT>>,
-    data_available_event: Option<OwnedObRef<KEVENT>>,
+    disconnect_event: Option<ObRef<KEVENT>>,
+    data_available_event: Option<ObRef<KEVENT>>,
     seq: u64,
 }
 
@@ -182,7 +154,7 @@ struct UserRegEntry {
 
 struct ProcNotifState {
     pid: u64,
-    event: Option<OwnedObRef<KEVENT>>,
+    event: Option<ObRef<KEVENT>>,
     queue: VecDeque<Vec<u8>>,
 }
 
@@ -206,7 +178,8 @@ impl TraceState {
     }
 
     fn alloc_logger_id(&self) -> Option<u16> {
-        (1..(MAX_SESSIONS as u16)).find(|&id| !self.sessions.iter().any(|s| s.logger_id == id))
+        let max = u16::try_from(MAX_SESSIONS).unwrap_or(u16::MAX);
+        (1..max).find(|&id| !self.sessions.iter().any(|s| s.logger_id == id))
     }
 
     fn find_session_idx(&self, logger_id: u16, name_lower: &str, guid: &[u8; 16]) -> Option<usize> {
@@ -284,7 +257,7 @@ unsafe extern "C" fn delete_etw_consumer(obj: *mut c_void) {
             .position(|c| c.consumer_id == consumer_id)
         {
             let c = g.consumers.swap_remove(pos);
-            let ev = c.disconnect_event.as_ref().map(OwnedObRef::clone_typed);
+            let ev = c.disconnect_event.as_ref().map(ObRef::clone_ref);
             if g.consumers.is_empty() {
                 g.consumers.shrink_to_fit();
             }
@@ -301,14 +274,17 @@ unsafe extern "C" fn delete_etw_consumer(obj: *mut c_void) {
 
 /// Register `ETW_REG_TYPE` and `ETW_CONSUMER_TYPE` object procedures during boot.
 pub fn init() {
-    object::ETW_REG_TYPE.register_procedures(TypeProcedures {
-        delete: Some(delete_etw_reg),
-        ..TypeProcedures::default()
-    });
-    object::ETW_CONSUMER_TYPE.register_procedures(TypeProcedures {
-        delete: Some(delete_etw_consumer),
-        ..TypeProcedures::default()
-    });
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
+        object::Kind::<EtwRegObject>::new().register(TypeProcedures {
+            delete: Some(delete_etw_reg),
+            ..TypeProcedures::default()
+        });
+        object::Kind::<EtwConsumerObject>::new().register(TypeProcedures {
+            delete: Some(delete_etw_consumer),
+            ..TypeProcedures::default()
+        });
+    }
 }
 
 fn signal_events(events: Vec<ObRef<KEVENT>>) {
@@ -352,13 +328,19 @@ fn write_u64_le(buf: &mut [u8], off: usize, v: u64) {
 }
 
 /// Extract a `UNICODE_STRING` at `us_off` inside `WMI_LOGGER_INFORMATION`.
-fn read_logger_string(in_bytes: &[u8], in_buf: CallerInBuf, us_off: usize) -> Vec<u16> {
+fn read_logger_string<'s>(
+    rq: &'s Requestor<'s>,
+    in_bytes: &[u8],
+    in_base_addr: usize,
+    us_off: usize,
+) -> Vec<u16> {
     if in_bytes.len() < us_off + 16 {
         return Vec::new();
     }
-    let in_base_addr = in_buf.addr();
     let byte_len = (read_u16_le(in_bytes, us_off) as usize) & !1;
-    let buf_ptr = read_u64_le(in_bytes, us_off + 8) as usize;
+    let Ok(buf_ptr) = usize::try_from(read_u64_le(in_bytes, us_off + 8)) else {
+        return Vec::new();
+    };
     if byte_len == 0 || buf_ptr == 0 || byte_len > 2048 {
         return Vec::new();
     }
@@ -371,10 +353,10 @@ fn read_logger_string(in_bytes: &[u8], in_buf: CallerInBuf, us_off: usize) -> Ve
         let rel = buf_ptr - in_base_addr;
         in_bytes[rel..rel + byte_len].to_vec()
     } else {
-        // SAFETY: `byte_len` and `buf_ptr` (`us_off + 8`) come from the same
-        // caller `UNICODE_STRING` at `us_off`; `UserMode` reads are probed.
-        match unsafe { in_buf.read_nested_in_buf(us_off + 8, byte_len) }
-            .and_then(|b| b.capture_bytes(byte_len))
+        // SAFETY: `byte_len` and `buf_ptr` come from the single captured
+        // `in_bytes` snapshot at `us_off`; `UserMode` reads are probed (`SVC-4`).
+        match unsafe { rq.nested_in_buf(core::ptr::with_exposed_provenance(buf_ptr), byte_len) }
+            .capture_bytes(byte_len)
         {
             Ok(v) => v,
             Err(_) => return Vec::new(),
@@ -419,7 +401,7 @@ fn fill_logger_info(session: &TraceSession, out_bytes: &mut [u8], out_base_addr:
         }
         let byte_len = s.len() * 2;
         let need = byte_len + 2;
-        let existing_ptr = read_u64_le(dst, us_off + 8) as usize;
+        let existing_ptr = usize::try_from(read_u64_le(dst, us_off + 8)).unwrap_or(0);
         let existing_max = read_u16_le(dst, us_off + 2) as usize;
         let target_rel = if out_base_addr != 0
             && existing_ptr >= out_base_addr + WMI_LOGGER_INFO_SIZE
@@ -439,8 +421,8 @@ fn fill_logger_info(session: &TraceSession, out_bytes: &mut [u8], out_base_addr:
                 write_u16_le(dst, rel + i * 2, ch);
             }
             write_u16_le(dst, rel + byte_len, 0);
-            write_u16_le(dst, us_off, byte_len as u16);
-            write_u16_le(dst, us_off + 2, need as u16);
+            write_u16_le(dst, us_off, u16::try_from(byte_len).unwrap_or(u16::MAX));
+            write_u16_le(dst, us_off + 2, u16::try_from(need).unwrap_or(u16::MAX));
             write_u64_le(dst, us_off + 8, (out_base_addr + rel) as u64);
             if rel + need > *cur {
                 *cur = rel + need;
@@ -450,27 +432,28 @@ fn fill_logger_info(session: &TraceSession, out_bytes: &mut [u8], out_base_addr:
     write_us(out_bytes, &mut cursor, 0x90, &session.name_u16);
     write_us(out_bytes, &mut cursor, 0x80, &session.log_file_u16);
     let total = cursor.max(WMI_LOGGER_INFO_SIZE).min(out_bytes.len());
-    write_u32_le(out_bytes, 0x00, total as u32);
+    write_u32_le(out_bytes, 0x00, u32::try_from(total).unwrap_or(u32::MAX));
     total
 }
 
 /// Verify whether the calling thread is authorized to administer ETW trace
 /// sessions (`SEC-2`): `KernelMode`, `SeSystemProfilePrivilege`, `SeTcbPrivilege`,
 /// `SYSTEM`, or `Administrators` membership.
-fn caller_can_control_etw(mode: i8) -> bool {
-    if !capture::is_user(mode) {
+fn caller_can_control_etw(rq: &Requestor<'_>) -> bool {
+    if !rq.is_user() {
         return true;
     }
+    let mode = rq.raw_mode();
     if crate::se::access::SeSinglePrivilegeCheck(
         nk_ntabi::se::LUID {
-            LowPart: nk_se::token::SE_SYSTEM_PROFILE_PRIVILEGE as u32,
+            LowPart: u32::try_from(nk_se::token::SE_SYSTEM_PROFILE_PRIVILEGE).unwrap_or(u32::MAX),
             HighPart: 0,
         },
         mode,
     ) != 0
         || crate::se::access::SeSinglePrivilegeCheck(
             nk_ntabi::se::LUID {
-                LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
+                LowPart: u32::try_from(nk_se::token::SE_TCB_PRIVILEGE).unwrap_or(u32::MAX),
                 HighPart: 0,
             },
             mode,
@@ -490,37 +473,33 @@ fn caller_can_control_etw(mode: i8) -> bool {
 }
 
 /// Handle `NtTraceControl` operations `1..=5` (`WMI_LOGGER_INFORMATION`).
-fn handle_logger_control(
+fn handle_logger_control<'s>(
+    rq: &'s Requestor<'s>,
     operation: u32,
-    in_buf: CallerInBuf,
+    in_buf: UserInBuf<'s>,
     in_len: u32,
-    out_buf: CallerOutBuf,
+    mut out_buf: UserOutBuf<'s>,
     out_len: u32,
-    return_length: CallerOut<u32>,
-) -> NTSTATUS {
-    let mode = in_buf.mode();
+    return_length: UserOut<'s, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if in_buf.is_null() || (in_len as usize) < WMI_LOGGER_INFO_SIZE {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
+    let in_base_addr = in_buf.addr();
     let cap_in = (in_len as usize).min(16 * 1024);
-    let in_bytes = match in_buf.capture_bytes(cap_in) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
+    let in_bytes = in_buf.capture_bytes(cap_in)?;
     let hist = read_u64_le(&in_bytes, 0x08);
     let req_logger_id = (hist & 0xFFFF) as u16;
     let mut guid = [0u8; 16];
     guid.copy_from_slice(&in_bytes[0x18..0x28]);
-    let name_u16 = read_logger_string(&in_bytes, in_buf, 0x90);
+    let name_u16 = read_logger_string(rq, &in_bytes, in_base_addr, 0x90);
     let name_str = String::from_utf16_lossy(&name_u16);
     let name_lower = name_str.to_ascii_lowercase();
-    let log_file_u16 = read_logger_string(&in_bytes, in_buf, 0x80);
+    let log_file_u16 = read_logger_string(rq, &in_bytes, in_base_addr, 0x80);
 
     let mut out_bytes = if !out_buf.is_null() && (out_len as usize) >= WMI_LOGGER_INFO_SIZE {
         let cap_out = (out_len as usize).min(16 * 1024);
-        let Ok(mut v) = crate::rt::try_zeroed_bytes(cap_out) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
+        let mut v = crate::rt::try_zeroed_bytes(cap_out)?;
         let copy_n = in_bytes.len().min(cap_out);
         v[..copy_n].copy_from_slice(&in_bytes[..copy_n]);
         Some(v)
@@ -529,9 +508,9 @@ fn handle_logger_control(
     };
 
     let caller_pid = crate::ps::process::PsGetCurrentProcessId() as u64;
-    let is_admin = caller_can_control_etw(mode);
+    let is_admin = caller_can_control_etw(rq);
     if operation == ETW_START_LOGGER && !is_admin {
-        return STATUS_ACCESS_DENIED;
+        return Err(STATUS_ACCESS_DENIED);
     }
     let mut to_signal = Vec::new();
     let mut dropped_consumers = Vec::new();
@@ -621,7 +600,7 @@ fn handle_logger_control(
                             if g.consumers[i].logger_id == removed.logger_id {
                                 let c = g.consumers.swap_remove(i);
                                 if let Some(ref ev) = c.disconnect_event {
-                                    to_signal.push(ev.clone_typed());
+                                    to_signal.push(ev.clone_ref());
                                 }
                                 dropped_consumers.push(c);
                             } else {
@@ -671,7 +650,7 @@ fn handle_logger_control(
         }
     };
 
-    // Drop removed `RealtimeConsumer`s (and their `OwnedObRef`s) outside `TRACE_STATE`.
+    // Drop removed `RealtimeConsumer`s (and their `ObRef`s) outside `TRACE_STATE`.
     drop(dropped_consumers);
     if !to_signal.is_empty() {
         signal_events(to_signal);
@@ -686,31 +665,28 @@ fn handle_logger_control(
             let mut g = TRACE_STATE.lock();
             g.sessions.retain(|s| s.logger_id != id);
         }
-        return st;
+        return Err(st);
     }
-    let _ = return_length.write_opt(ret_len as u32);
-    status
+    let _ = return_length.write_opt(u32::try_from(ret_len).unwrap_or(u32::MAX));
+    Ok(status)
 }
 
 /// Handle `NtTraceControl(EtwRealtimeConnectCode = 11)`.
 fn handle_realtime_connect(
-    in_buf: CallerInBuf,
+    rq: &Requestor<'_>,
+    in_buf: UserInBuf<'_>,
     in_len: u32,
-    out_buf: CallerOutBuf,
+    mut out_buf: UserOutBuf<'_>,
     out_len: u32,
-    return_length: CallerOut<u32>,
-) -> NTSTATUS {
-    let mode = in_buf.mode();
+    return_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if in_buf.is_null() || (in_len as usize) < REALTIME_CONNECT_SIZE {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     if out_buf.is_null() || (out_len as usize) < REALTIME_CONNECT_SIZE {
-        return STATUS_BUFFER_TOO_SMALL;
+        return Err(STATUS_BUFFER_TOO_SMALL);
     }
-    let mut ctx = match in_buf.capture_bytes(REALTIME_CONNECT_SIZE) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
+    let mut ctx = in_buf.capture_bytes(REALTIME_CONNECT_SIZE)?;
     let logger_id = (read_u32_le(&ctx, 0x00) & 0xFFFF) as u16;
     let reserve_size = read_u32_le(&ctx, 0x04);
     let reserve_ptr = read_u64_le(&ctx, 0x08);
@@ -722,19 +698,20 @@ fn handle_realtime_connect(
     let ev_lost_ptr = read_u64_le(&ctx, 0x38);
     let buf_lost_ptr = read_u64_le(&ctx, 0x40);
     let user_limit = crate::mm::user::USER_PROBE_ADDRESS;
+    let is_user = rq.is_user();
     let valid_user_range = |ptr: u64, len: u64, align: u64| -> bool {
         ptr != 0
             && (ptr & (align - 1)) == 0
             && ptr
                 .checked_add(len)
-                .is_some_and(|end| !capture::is_user(mode) || end <= user_limit)
+                .is_some_and(|end| !is_user || end <= user_limit)
     };
     if reserve_size < 4096
         || (reserve_size & 0xFFF) != 0
         || reserve_size > MAX_RESERVE_SIZE
         || !valid_user_range(reserve_ptr, u64::from(reserve_size), 4096)
     {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let total_pages = u64::from(reserve_size) / 4096;
     let bm_bytes = total_pages.div_ceil(32).max(1) * 4;
@@ -742,29 +719,23 @@ fn handle_realtime_connect(
         || (list_head_ptr != 0 && !valid_user_range(list_head_ptr, 8, 8))
         || (buf_cnt_ptr != 0 && !valid_user_range(buf_cnt_ptr, 4, 4))
     {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let hmode = capture::handle_mode(mode);
+    let hmode = rq.handle_mode();
 
-    let ref_event = |h: u64| -> Result<Option<OwnedObRef<KEVENT>>, NTSTATUS> {
+    let ref_event = |h: u64| -> Result<Option<ObRef<KEVENT>>, NTSTATUS> {
         if h == 0 {
             return Ok(None);
         }
         let (obj, _) =
             handle::reference_typed::<KEVENT>(nk_ntabi::ob::Handle::from_u64(h), 0x2, hmode)?;
-        Ok(Some(OwnedObRef::from_typed(obj)))
+        Ok(Some(obj))
     };
-    let disconnect_event = match ref_event(disc_h) {
-        Ok(e) => e,
-        Err(st) => return st,
-    };
-    let data_available_event = match ref_event(data_h) {
-        Ok(e) => e,
-        Err(st) => return st,
-    };
+    let disconnect_event = ref_event(disc_h)?;
+    let data_available_event = ref_event(data_h)?;
 
     let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
-    let is_admin = caller_can_control_etw(mode);
+    let is_admin = caller_can_control_etw(rq);
     // Validate session existence, ownership, and capacity before allocating a
     // consumer object or touching the caller's output buffer.
     {
@@ -772,27 +743,27 @@ fn handle_realtime_connect(
         let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) else {
             drop(g);
             drop((disconnect_event, data_available_event));
-            return STATUS_WMI_INSTANCE_NOT_FOUND;
+            return Err(STATUS_WMI_INSTANCE_NOT_FOUND);
         };
         if !is_admin && sess.owner_pid != pid {
             drop(g);
             drop((disconnect_event, data_available_event));
-            return STATUS_ACCESS_DENIED;
+            return Err(STATUS_ACCESS_DENIED);
         }
         if g.consumers.len() >= MAX_CONSUMERS {
             drop(g);
             drop((disconnect_event, data_available_event));
-            return STATUS_INSUFFICIENT_RESOURCES;
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
     }
 
     let consumer_id = NEXT_CONSUMER_ID.fetch_add(1, Ordering::Relaxed);
     let Some(obj_ref) = object::create_typed(EtwConsumerObject { consumer_id }) else {
         drop((disconnect_event, data_available_event));
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
 
-    let kernel_handle = handle::is_kernel_handle_open(mode, 0);
+    let kernel_handle = handle::is_kernel_handle_open(rq.raw_mode(), 0);
     let connect_handle = match handle::open_typed(
         &obj_ref,
         object::ETW_CONSUMER_TYPE.generic_all(),
@@ -805,7 +776,7 @@ fn handle_realtime_connect(
         Ok(h) => h.as_u64(),
         Err(st) => {
             drop((obj_ref, disconnect_event, data_available_event));
-            return st;
+            return Err(st);
         }
     };
 
@@ -823,12 +794,12 @@ fn handle_realtime_connect(
     if let Err(st) = out_buf.copy_from_slice(&ctx) {
         let _ = handle::close_for(connect_handle, hmode);
         drop((obj_ref, disconnect_event, data_available_event));
-        return st;
+        return Err(st);
     }
 
     let proc_ptr = crate::ps::process::PsGetCurrentProcess();
     // SAFETY: current process is live; take a counted `ObRef<Process>`.
-    let proc_ref = OwnedObRef::from_typed(unsafe { ObRef::new_typed(proc_ptr) });
+    let proc_ref = unsafe { ObRef::new_typed(proc_ptr) };
     let insert_res = {
         let mut g = TRACE_STATE.lock();
         if let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) {
@@ -877,40 +848,34 @@ fn handle_realtime_connect(
     if let Err((st, p, d, a)) = insert_res {
         let _ = handle::close_for(connect_handle, hmode);
         drop((obj_ref, p, d, a));
-        return st;
+        return Err(st);
     }
     drop(obj_ref);
-    let _ = return_length.write_opt(REALTIME_CONNECT_SIZE as u32);
-    STATUS_SUCCESS
+    let _ = return_length.write_opt(u32::try_from(REALTIME_CONNECT_SIZE).unwrap_or(u32::MAX));
+    Ok(STATUS_SUCCESS)
 }
 
 /// Handle `NtTraceControl(EtwRealtimeDisconnectConsumerByHandle = 14)`.
 fn handle_realtime_disconnect(
-    in_buf: CallerInBuf,
+    rq: &Requestor<'_>,
+    in_buf: UserInBuf<'_>,
     in_len: u32,
-    return_length: CallerOut<u32>,
-) -> NTSTATUS {
-    let mode = in_buf.mode();
+    return_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if in_buf.is_null() || in_len < 8 {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let ch = match in_buf.read::<u64>() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
-    let (obj, _) = match handle::reference_typed::<EtwConsumerObject>(
+    let ch = in_buf.read::<u64>()?;
+    let (obj, _) = handle::reference_typed::<EtwConsumerObject>(
         nk_ntabi::ob::Handle::from_u64(ch),
         0,
-        capture::handle_mode(mode),
-    ) {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+        rq.handle_mode(),
+    )?;
     let consumer_id = obj.consumer_id;
     drop(obj);
 
     let caller_pid = crate::ps::process::PsGetCurrentProcessId() as u64;
-    let is_user = capture::is_user(mode);
+    let is_user = rq.is_user();
     let (dropped, to_signal): (Vec<RealtimeConsumer>, Vec<ObRef<KEVENT>>) = {
         // Hold `DELIVERY_LOCK` before `TRACE_STATE` (`EtwDelivery < EtwState`)
         // so any in-flight `deliver_to_consumer` completes before returning to
@@ -926,7 +891,7 @@ fn handle_realtime_disconnect(
             {
                 let c = g.consumers.swap_remove(i);
                 if let Some(ref ev) = c.disconnect_event {
-                    wakes.push(ev.clone_typed());
+                    wakes.push(ev.clone_ref());
                 }
                 removed.push(c);
             } else {
@@ -943,39 +908,30 @@ fn handle_realtime_disconnect(
         signal_events(to_signal);
     }
     let _ = return_length.write_opt(0u32);
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// Handle `NtTraceControl(op = 27)`: bind the calling process's ETW
 /// notification `KEVENT` handle.
 fn handle_register_proc_event(
-    in_buf: CallerInBuf,
+    rq: &Requestor<'_>,
+    in_buf: UserInBuf<'_>,
     in_len: u32,
-    return_length: CallerOut<u32>,
-) -> NTSTATUS {
-    let mode = in_buf.mode();
+    return_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if in_buf.is_null() || in_len < 4 {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let ev_h = if in_len >= 8 {
-        match in_buf.read::<u64>() {
-            Ok(h) => h,
-            Err(st) => return st,
-        }
+        in_buf.read::<u64>()?
     } else {
-        match in_buf.read::<u32>() {
-            Ok(h) => u64::from(h),
-            Err(st) => return st,
-        }
+        u64::from(in_buf.read::<u32>()?)
     };
-    let (ev_obj, _) = match handle::reference_typed::<KEVENT>(
+    let (ev_obj, _) = handle::reference_typed::<KEVENT>(
         nk_ntabi::ob::Handle::from_u64(ev_h),
         0x2,
-        capture::handle_mode(mode),
-    ) {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+        rq.handle_mode(),
+    )?;
     let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
     let reg_res = {
         let mut g = TRACE_STATE.lock();
@@ -985,7 +941,7 @@ fn handle_register_proc_event(
             } else {
                 let has_pending = !pe.queue.is_empty();
                 let wake = has_pending.then(|| ev_obj.clone());
-                pe.event = Some(OwnedObRef::from_typed(ev_obj));
+                pe.event = Some(ev_obj);
                 Ok(wake)
             }
         } else {
@@ -996,37 +952,34 @@ fn handle_register_proc_event(
         Ok(w) => w,
         Err((st, ev)) => {
             drop(ev);
-            return st;
+            return Err(st);
         }
     };
     if let Some(ev) = wake {
         signal_events(alloc::vec![ev]);
     }
     let _ = return_length.write_opt(0u32);
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// Handle `NtTraceControl(op = 15)`: register a user-mode ETW provider GUID.
 fn handle_register_um_guid(
-    in_buf: CallerInBuf,
+    rq: &Requestor<'_>,
+    in_buf: UserInBuf<'_>,
     in_len: u32,
-    out_buf: CallerOutBuf,
+    mut out_buf: UserOutBuf<'_>,
     out_len: u32,
-    return_length: CallerOut<u32>,
-) -> NTSTATUS {
-    let mode = in_buf.mode();
+    return_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if in_buf.is_null()
         || out_buf.is_null()
         || (in_len as usize) < 24
         || (out_len as usize) < REGISTER_GUID_SIZE
     {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let copy_in = (in_len as usize).min(REGISTER_GUID_SIZE);
-    let in_bytes = match in_buf.capture_bytes(copy_in) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
+    let in_bytes = in_buf.capture_bytes(copy_in)?;
     let mut guid = [0u8; 16];
     guid.copy_from_slice(&in_bytes[0..16]);
     let reg_index = read_u32_le(&in_bytes, 20);
@@ -1034,11 +987,11 @@ fn handle_register_um_guid(
     let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
 
     let Some(obj_ref) = object::create_typed(EtwRegObject { reg_id }) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
 
-    let kernel_handle = handle::is_kernel_handle_open(mode, 0);
-    let h = match handle::open_typed(
+    let kernel_handle = handle::is_kernel_handle_open(rq.raw_mode(), 0);
+    let h = handle::open_typed(
         &obj_ref,
         object::ETW_REG_TYPE.generic_all(),
         nk_ob::handles::Attributes {
@@ -1046,17 +999,15 @@ fn handle_register_um_guid(
             protect_from_close: false,
         },
         kernel_handle,
-    ) {
-        Ok(h) => h.as_u64(),
-        Err(st) => return st,
-    };
+    )?
+    .as_u64();
 
     let existing_enable = {
         let g = TRACE_STATE.read();
         if g.regs.len() >= MAX_REGS {
             drop(g);
-            let _ = handle::close_for(h, capture::handle_mode(mode));
-            return STATUS_INSUFFICIENT_RESOURCES;
+            let _ = handle::close_for(h, rq.handle_mode());
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         g.enables
             .iter()
@@ -1067,7 +1018,11 @@ fn handle_register_um_guid(
     let mut out = [0u8; REGISTER_GUID_SIZE];
     out[..copy_in].copy_from_slice(&in_bytes);
     write_u64_le(&mut out, 0x18, h);
-    write_u32_le(&mut out, 0x2C, REGISTER_GUID_SIZE as u32);
+    write_u32_le(
+        &mut out,
+        0x2C,
+        u32::try_from(REGISTER_GUID_SIZE).unwrap_or(u32::MAX),
+    );
     if let Some(en) = existing_enable {
         write_u32_le(&mut out, 0x70, en.is_enabled);
         out[0x74] = en.level;
@@ -1076,7 +1031,11 @@ fn handle_register_um_guid(
         write_u64_le(&mut out, 0x88, en.match_all);
         write_u16_le(&mut out, 0x90, en.logger_id);
         out[0x92] = en.level;
-        write_u32_le(&mut out, 0x94, en.match_any as u32);
+        write_u32_le(
+            &mut out,
+            0x94,
+            u32::try_from(en.match_any & u64::from(u32::MAX)).unwrap_or(0),
+        );
         write_u32_le(&mut out, 0x98, en.is_enabled);
     }
 
@@ -1084,16 +1043,16 @@ fn handle_register_um_guid(
     // process notification thread, so a fault never leaves queued packets or a
     // half-initialized registration.
     if let Err(st) = out_buf.copy_from_slice(&out) {
-        let _ = handle::close_for(h, capture::handle_mode(mode));
-        return st;
+        let _ = handle::close_for(h, rq.handle_mode());
+        return Err(st);
     }
 
     let wake_ev = {
         let mut g = TRACE_STATE.lock();
         if g.regs.len() >= MAX_REGS || g.regs.try_reserve(1).is_err() {
             drop(g);
-            let _ = handle::close_for(h, capture::handle_mode(mode));
-            return STATUS_INSUFFICIENT_RESOURCES;
+            let _ = handle::close_for(h, rq.handle_mode());
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         g.regs.push(UserRegEntry {
             reg_id,
@@ -1113,11 +1072,15 @@ fn handle_register_um_guid(
                 break;
             };
             write_u32_le(&mut pkt, 0x00, ETW_NOTIFICATION_TYPE_ENABLE);
-            write_u32_le(&mut pkt, 0x04, ENABLE_PACKET_MIN_SIZE as u32);
+            write_u32_le(
+                &mut pkt,
+                0x04,
+                u32::try_from(ENABLE_PACKET_MIN_SIZE).unwrap_or(u32::MAX),
+            );
             write_u32_le(&mut pkt, 0x08, 1);
             write_u32_le(&mut pkt, 0x14, 1);
             write_u64_le(&mut pkt, 0x18, u64::from(reg_index));
-            write_u32_le(&mut pkt, 0x24, pid as u32);
+            write_u32_le(&mut pkt, 0x24, u32::try_from(pid).unwrap_or(u32::MAX));
             pkt[0x28..0x38].copy_from_slice(&guid);
             write_u32_le(&mut pkt, 0x48, en.is_enabled);
             pkt[0x4C] = en.level;
@@ -1127,7 +1090,11 @@ fn handle_register_um_guid(
             write_u64_le(&mut pkt, 0x60, en.match_all);
             write_u16_le(&mut pkt, 0x68, en.logger_id);
             pkt[0x6A] = en.level;
-            write_u32_le(&mut pkt, 0x6C, en.match_any as u32);
+            write_u32_le(
+                &mut pkt,
+                0x6C,
+                u32::try_from(en.match_any & u64::from(u32::MAX)).unwrap_or(0),
+            );
             write_u32_le(&mut pkt, 0x70, en.is_enabled);
             if let Some(pe) = g.try_proc_entry_mut(pid)
                 && pe.queue.len() < 256
@@ -1140,7 +1107,7 @@ fn handle_register_um_guid(
             g.procs
                 .iter()
                 .find(|p| p.pid == pid)
-                .and_then(|pe| pe.event.as_ref().map(OwnedObRef::clone_typed))
+                .and_then(|pe| pe.event.as_ref().map(ObRef::clone_ref))
         } else {
             None
         }
@@ -1149,17 +1116,17 @@ fn handle_register_um_guid(
     if let Some(ev) = wake_ev {
         signal_events(alloc::vec![ev]);
     }
-    let _ = return_length.write_opt(REGISTER_GUID_SIZE as u32);
-    STATUS_SUCCESS
+    let _ = return_length.write_opt(u32::try_from(REGISTER_GUID_SIZE).unwrap_or(u32::MAX));
+    Ok(STATUS_SUCCESS)
 }
 
 /// Handle `NtTraceControl(op = 16)`: dequeue the next pending ETW notification
 /// for the calling process.
 fn handle_receive_notification(
-    out_buf: CallerOutBuf,
+    mut out_buf: UserOutBuf<'_>,
     out_len: u32,
-    return_length: CallerOut<u32>,
-) -> NTSTATUS {
+    return_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
     enum Dequeue {
         Empty,
@@ -1172,7 +1139,7 @@ fn handle_receive_notification(
             if let Some(front) = g.procs[pos].queue.front() {
                 let need = front.len();
                 if out_buf.is_null() || (out_len as usize) < need {
-                    Dequeue::TooSmall(need as u32)
+                    Dequeue::TooSmall(u32::try_from(need).unwrap_or(u32::MAX))
                 } else {
                     let pkt = g.procs[pos].queue.pop_front().unwrap();
                     let more = !g.procs[pos].queue.is_empty();
@@ -1194,11 +1161,11 @@ fn handle_receive_notification(
     let (pkt, more) = match res {
         Dequeue::Empty => {
             let _ = return_length.write_opt(0u32);
-            return STATUS_NO_MORE_ENTRIES;
+            return Err(STATUS_NO_MORE_ENTRIES);
         }
         Dequeue::TooSmall(need) => {
             let _ = return_length.write_opt(need);
-            return STATUS_BUFFER_TOO_SMALL;
+            return Err(STATUS_BUFFER_TOO_SMALL);
         }
         Dequeue::Packet(p, m) => (p, m),
     };
@@ -1207,7 +1174,7 @@ fn handle_receive_notification(
             let mut g = TRACE_STATE.lock();
             if let Some(pe) = g.try_proc_entry_mut(pid) {
                 pe.queue.push_front(pkt);
-                pe.event.as_ref().map(OwnedObRef::clone_typed)
+                pe.event.as_ref().map(ObRef::clone_ref)
             } else {
                 None
             }
@@ -1215,34 +1182,31 @@ fn handle_receive_notification(
         if let Some(ev) = wake {
             signal_events(alloc::vec![ev]);
         }
-        return st;
+        return Err(st);
     }
-    let _ = return_length.write_opt(pkt.len() as u32);
-    if more {
+    let _ = return_length.write_opt(u32::try_from(pkt.len()).unwrap_or(u32::MAX));
+    Ok(if more {
         STATUS_MORE_ENTRIES
     } else {
         STATUS_SUCCESS
-    }
+    })
 }
 
 /// Handle `NtTraceControl(op = 17)`: send an ETW notification (primarily
 /// `EtwNotificationTypeEnable = 3` from `EnableTraceEx2`).
 fn handle_send_notification(
-    in_buf: CallerInBuf,
+    rq: &Requestor<'_>,
+    in_buf: UserInBuf<'_>,
     in_len: u32,
-    out_buf: CallerOutBuf,
+    mut out_buf: UserOutBuf<'_>,
     out_len: u32,
-    return_length: CallerOut<u32>,
-) -> NTSTATUS {
-    let mode = in_buf.mode();
+    return_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if in_buf.is_null() || (in_len as usize) < NOTIFICATION_HEADER_SIZE {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let cap_in = (in_len as usize).min(16 * 1024);
-    let in_bytes = match in_buf.capture_bytes(cap_in) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
+    let in_bytes = in_buf.capture_bytes(cap_in)?;
     let ntype = read_u32_le(&in_bytes, 0x00);
     let mut dest_guid = [0u8; 16];
     dest_guid.copy_from_slice(&in_bytes[0x28..0x38]);
@@ -1269,15 +1233,15 @@ fn handle_send_notification(
             };
 
             let pid_caller = crate::ps::process::PsGetCurrentProcessId() as u64;
-            let is_admin = caller_can_control_etw(mode);
+            let is_admin = caller_can_control_etw(rq);
             let mut g = TRACE_STATE.lock();
             let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) else {
-                return STATUS_WMI_INSTANCE_NOT_FOUND;
+                return Err(STATUS_WMI_INSTANCE_NOT_FOUND);
             };
             // Modifying session provider enables / injecting ETW notifications
             // requires ETW control privileges or session ownership (SEC-4).
             if !is_admin && sess.owner_pid != pid_caller {
-                return STATUS_ACCESS_DENIED;
+                return Err(STATUS_ACCESS_DENIED);
             }
             if is_enabled == 0 {
                 g.enables
@@ -1294,7 +1258,7 @@ fn handle_send_notification(
                 slot.match_all = match_all;
             } else {
                 if g.enables.len() >= MAX_ENABLES || g.enables.try_reserve(1).is_err() {
-                    return STATUS_INSUFFICIENT_RESOURCES;
+                    return Err(STATUS_INSUFFICIENT_RESOURCES);
                 }
                 g.enables.push(EnableEntry {
                     guid: dest_guid,
@@ -1319,11 +1283,19 @@ fn handle_send_notification(
                     break;
                 };
                 write_u32_le(&mut pkt, 0x00, ETW_NOTIFICATION_TYPE_ENABLE);
-                write_u32_le(&mut pkt, 0x04, ENABLE_PACKET_MIN_SIZE as u32);
+                write_u32_le(
+                    &mut pkt,
+                    0x04,
+                    u32::try_from(ENABLE_PACKET_MIN_SIZE).unwrap_or(u32::MAX),
+                );
                 write_u32_le(&mut pkt, 0x08, 1);
                 write_u32_le(&mut pkt, 0x14, 1);
                 write_u64_le(&mut pkt, 0x18, u64::from(*reg_index));
-                write_u32_le(&mut pkt, 0x24, pid_caller as u32);
+                write_u32_le(
+                    &mut pkt,
+                    0x24,
+                    u32::try_from(pid_caller).unwrap_or(u32::MAX),
+                );
                 pkt[0x28..0x38].copy_from_slice(&dest_guid);
                 pkt[0x38..0x48].copy_from_slice(&in_bytes[0x38..0x48]);
                 // `TRACE_ENABLE_INFO` (`0x48..0x68`) with normalized `Level` / `MatchAnyKeyword`
@@ -1337,7 +1309,11 @@ fn handle_send_notification(
                 // `ETW_LAST_ENABLE_INFO` / user enable context (`0x68..0x78`).
                 write_u16_le(&mut pkt, 0x68, logger_id);
                 pkt[0x6A] = raw_level;
-                write_u32_le(&mut pkt, 0x6C, raw_match_any as u32);
+                write_u32_le(
+                    &mut pkt,
+                    0x6C,
+                    u32::try_from(raw_match_any & u64::from(u32::MAX)).unwrap_or(0),
+                );
                 write_u32_le(&mut pkt, 0x70, is_enabled);
                 if let Some(pe) = g.try_proc_entry_mut(*pid)
                     && pe.queue.len() < 256
@@ -1353,10 +1329,10 @@ fn handle_send_notification(
                 if let Some(pe) = g.procs.iter().find(|p| p.pid == pid)
                     && let Some(ref ev) = pe.event
                 {
-                    wakes.push(ev.clone_typed());
+                    wakes.push(ev.clone_ref());
                 }
             }
-            (targets.len() as u32, wakes)
+            (u32::try_from(targets.len()).unwrap_or(u32::MAX), wakes)
         } else {
             (0u32, Vec::new())
         };
@@ -1369,15 +1345,13 @@ fn handle_send_notification(
         let mut hdr = [0u8; NOTIFICATION_HEADER_SIZE];
         hdr.copy_from_slice(&in_bytes[..NOTIFICATION_HEADER_SIZE]);
         write_u32_le(&mut hdr, 0x14, notify_count);
-        if let Err(st) = out_buf.copy_from_slice(&hdr) {
-            return st;
-        }
-        NOTIFICATION_HEADER_SIZE as u32
+        out_buf.copy_from_slice(&hdr)?;
+        u32::try_from(NOTIFICATION_HEADER_SIZE).unwrap_or(u32::MAX)
     } else {
         0u32
     };
     let _ = return_length.write_opt(copy_out);
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// Snapshot of a real-time consumer target for lock-free delivery.
@@ -1462,16 +1436,19 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     let Ok(mut buf) = crate::rt::try_zeroed_bytes(filled) else {
         return;
     };
+    let Ok(filled_u32) = u32::try_from(filled) else {
+        return;
+    };
     write_u32_le(&mut buf, 0x00, t.buf_size_bytes);
-    write_u32_le(&mut buf, 0x04, filled as u32);
-    write_u32_le(&mut buf, 0x08, (filled as u32) | 0x0001_0000);
+    write_u32_le(&mut buf, 0x04, filled_u32);
+    write_u32_le(&mut buf, 0x08, filled_u32 | 0x0001_0000);
     write_u64_le(&mut buf, 0x10, qpc as u64);
     write_u64_le(&mut buf, 0x18, t.seq);
     // `ClientContext` (`_ETW_BUFFER_CONTEXT`): ProcessorIndex=0, LoggerId at +2.
     write_u16_le(&mut buf, 0x28, 0);
     write_u16_le(&mut buf, 0x2A, t.logger_id);
     write_u32_le(&mut buf, 0x2C, 3); // EtwBufferStateFlush
-    write_u32_le(&mut buf, 0x30, filled as u32);
+    write_u32_le(&mut buf, 0x30, filled_u32);
     write_u16_le(&mut buf, 0x34, 0x0021); // ETW_BUFFER_FLAG_FLUSH_MARKER | NORMAL
     write_u16_le(&mut buf, 0x36, 0); // ETW_BUFFER_TYPE_GENERIC
     buf[WMI_BUFFER_HEADER_SIZE..].copy_from_slice(event_record);
@@ -1593,89 +1570,80 @@ pub fn on_process_exit(pid: u64) {
 
 /// `NtTraceControl`: user-mode ETW session management, real-time consumer
 /// connection, and provider registration/notification control.
-pub fn trace_control(
+pub(crate) fn trace_control<'s>(
+    rq: &'s Requestor<'s>,
     operation: u32,
-    in_buf: CallerInBuf,
+    in_buf: UserInBuf<'s>,
     in_len: u32,
-    out_buf: CallerOutBuf,
+    mut out_buf: UserOutBuf<'s>,
     out_len: u32,
-    return_length: CallerOut<u32>,
-) -> NTSTATUS {
-    let mode = in_buf.mode();
+    return_length: UserOut<'s, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     match operation {
         ETW_START_LOGGER | ETW_STOP_LOGGER | ETW_QUERY_LOGGER | ETW_UPDATE_LOGGER
-        | ETW_FLUSH_LOGGER => {
-            return handle_logger_control(
-                operation,
-                in_buf,
-                in_len,
-                out_buf,
-                out_len,
-                return_length,
-            );
-        }
+        | ETW_FLUSH_LOGGER => handle_logger_control(
+            rq,
+            operation,
+            in_buf,
+            in_len,
+            out_buf,
+            out_len,
+            return_length,
+        ),
         ETW_REALTIME_CONNECT => {
-            return handle_realtime_connect(in_buf, in_len, out_buf, out_len, return_length);
+            handle_realtime_connect(rq, in_buf, in_len, out_buf, out_len, return_length)
         }
         ETW_REALTIME_DISCONNECT_BY_HANDLE => {
-            return handle_realtime_disconnect(in_buf, in_len, return_length);
+            handle_realtime_disconnect(rq, in_buf, in_len, return_length)
         }
         ETW_REGISTER_UM_GUID => {
-            return handle_register_um_guid(in_buf, in_len, out_buf, out_len, return_length);
+            handle_register_um_guid(rq, in_buf, in_len, out_buf, out_len, return_length)
         }
-        ETW_RECEIVE_NOTIFICATION => {
-            return handle_receive_notification(out_buf, out_len, return_length);
-        }
+        ETW_RECEIVE_NOTIFICATION => handle_receive_notification(out_buf, out_len, return_length),
         ETW_SEND_NOTIFICATION => {
-            if !caller_can_control_etw(mode) {
-                return STATUS_ACCESS_DENIED;
+            if !caller_can_control_etw(rq) {
+                return Err(STATUS_ACCESS_DENIED);
             }
-            return handle_send_notification(in_buf, in_len, out_buf, out_len, return_length);
+            handle_send_notification(rq, in_buf, in_len, out_buf, out_len, return_length)
         }
-        ETW_REGISTER_PROC_EVENT => {
-            return handle_register_proc_event(in_buf, in_len, return_length);
-        }
+        ETW_REGISTER_PROC_EVENT => handle_register_proc_event(rq, in_buf, in_len, return_length),
         ETW_GET_MAX_LOGGERS => {
             if out_buf.is_null() || out_len < 4 {
                 let _ = return_length.write_opt(4u32);
-                return STATUS_BUFFER_TOO_SMALL;
+                return Err(STATUS_BUFFER_TOO_SMALL);
             }
-            if let Err(st) = out_buf.write::<u32>(MAX_SESSIONS as u32) {
-                return st;
-            }
+            out_buf.write::<u32>(u32::try_from(MAX_SESSIONS).unwrap_or(u32::MAX))?;
             let _ = return_length.write_opt(4u32);
-            return STATUS_SUCCESS;
+            Ok(STATUS_SUCCESS)
         }
-        _ => {}
+        _ => {
+            let _ = return_length.write_opt(0u32);
+            Ok(STATUS_SUCCESS)
+        }
     }
-    let _ = return_length.write_opt(0u32);
-    STATUS_SUCCESS
 }
 
 /// `NtTraceEvent`: emit a user-mode ETW event and deliver it to any real-time
 /// consumer attached to a session that has enabled the provider.
-pub fn trace_event(
-    trace_handle: *mut c_void,
+pub(crate) fn trace_event<'s>(
+    rq: &'s Requestor<'s>,
+    trace_handle: UserVa,
     flags: u32,
     field_size: u32,
-    fields: CallerInBuf,
-) -> NTSTATUS {
-    let mode = fields.mode();
+    fields: UserInBuf<'s>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if fields.is_null() || field_size == 0 || field_size > 65536 {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let raw = match fields.capture_bytes(field_size as usize) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
+    let raw = fields.capture_all()?;
 
     // Resolve provider GUID from `ETW_REG_TYPE` handle (fallback to header at +0x18).
     let mut guid_from_reg = None;
     if !trace_handle.is_null()
         && let Ok((obj, _)) = handle::reference_typed::<EtwRegObject>(
-            nk_ntabi::ob::Handle::from_raw(trace_handle),
+            nk_ntabi::ob::Handle::from_u64(trace_handle.as_u64()),
             0,
-            capture::handle_mode(mode),
+            rq.handle_mode(),
         )
     {
         let reg_id = obj.reg_id;
@@ -1692,32 +1660,36 @@ pub fn trace_event(
     // followed by the concatenated user payload.
     let (provider_guid, event_record) = if (flags & 0x300) == 0x300 && raw.len() >= 0x60 {
         let Some(guid) = guid_from_reg else {
-            return STATUS_SUCCESS;
+            return Ok(STATUS_SUCCESS);
         };
         let ud_count = read_u32_le(&raw, 0x54) as usize;
-        let ud_ptr = read_u64_le(&raw, 0x58) as usize;
+        let ud_ptr = usize::try_from(read_u64_le(&raw, 0x58)).unwrap_or(0);
         let mut payload = Vec::new();
         if ud_count > 0
             && ud_count <= 128
             && ud_ptr != 0
-            // SAFETY: `UserDataCount` (+0x54) and `UserData` (+0x58) come from
-            // the same caller ETW descriptor block; `UserMode` reads are probed.
-            && let Ok(ud_buf) = unsafe { fields.read_nested_in_buf(0x58, ud_count * 16) }
-            && let Ok(descs) = ud_buf.capture_bytes(ud_count * 16)
+            // SAFETY: `ud_count` (+0x54) and `ud_ptr` (+0x58) come from the
+            // single captured `raw` ETW descriptor snapshot (`SVC-4`).
+            && let Ok(descs) = unsafe {
+                rq.nested_in_buf(core::ptr::with_exposed_provenance(ud_ptr), ud_count * 16)
+            }
+            .capture_bytes(ud_count * 16)
         {
             for i in 0..ud_count {
                 let off = i * 16;
-                let d_ptr = read_u64_le(&descs, off) as usize;
+                let d_ptr = usize::try_from(read_u64_le(&descs, off)).unwrap_or(0);
                 let d_sz = read_u32_le(&descs, off + 8) as usize;
                 let d_type = descs[off + 12];
                 if d_type == 0
                     && d_ptr != 0
                     && d_sz > 0
                     && payload.len().saturating_add(d_sz) <= 32768
-                    // SAFETY: `d_ptr` (`off`) and `d_sz` (`off + 8`) come from
-                    // the same caller `EVENT_DATA_DESCRIPTOR`; `UserMode` reads are probed.
-                    && let Ok(chunk) = unsafe { ud_buf.read_nested_in_buf(off, d_sz) }
-                        .and_then(|b| b.capture_bytes(d_sz))
+                    // SAFETY: `d_ptr` and `d_sz` come from the single captured
+                    // `descs` snapshot (`SVC-4`); `UserMode` reads are probed.
+                    && let Ok(chunk) = unsafe {
+                        rq.nested_in_buf(core::ptr::with_exposed_provenance(d_ptr), d_sz)
+                    }
+                    .capture_bytes(d_sz)
                 {
                     payload.extend_from_slice(&chunk);
                 }
@@ -1725,10 +1697,9 @@ pub fn trace_event(
         }
         let unaligned = EVENT_HEADER_SIZE + payload.len();
         let aligned = (unaligned + 7) & !7;
-        let Ok(mut rec) = crate::rt::try_zeroed_bytes(aligned) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
-        write_u16_le(&mut rec, 0x00, unaligned as u16);
+        let mut rec = crate::rt::try_zeroed_bytes(aligned)?;
+        let unaligned_u16 = u16::try_from(unaligned).map_err(|_| STATUS_INVALID_PARAMETER)?;
+        write_u16_le(&mut rec, 0x00, unaligned_u16);
         rec[0x02] = 0x13;
         rec[0x03] = 0xC0;
         let tid = crate::ps::process::PsGetCurrentThreadId() as u32;
@@ -1744,7 +1715,7 @@ pub fn trace_event(
         rec[EVENT_HEADER_SIZE..EVENT_HEADER_SIZE + payload.len()].copy_from_slice(&payload);
         (guid, rec)
     } else {
-        return STATUS_SUCCESS;
+        return Ok(STATUS_SUCCESS);
     };
 
     // SAFETY: null frequency pointer is permitted.
@@ -1758,7 +1729,7 @@ pub fn trace_event(
             .map(|e| e.logger_id)
             .collect();
         if enabled_loggers.is_empty() {
-            return STATUS_SUCCESS;
+            return Ok(STATUS_SUCCESS);
         }
         let mut out = Vec::new();
         for lid in enabled_loggers {
@@ -1775,13 +1746,13 @@ pub fn trace_event(
                         logger_id: lid,
                         buf_size_bytes: buf_sz,
                         seq: c.seq,
-                        proc_ref: c.process.clone_typed(),
+                        proc_ref: c.process.clone_ref(),
                         reserve_ptr: c.reserve_ptr,
                         reserve_size: c.reserve_size,
                         bitmap_ptr: c.bitmap_ptr,
                         list_head_ptr: c.buffer_list_head_ptr,
                         buf_cnt_ptr: c.buffer_count_ptr,
-                        data_ev: c.data_available_event.as_ref().map(OwnedObRef::clone_typed),
+                        data_ev: c.data_available_event.as_ref().map(ObRef::clone_ref),
                     });
                 }
             }
@@ -1795,5 +1766,5 @@ pub fn trace_event(
     for t in &targets {
         deliver_to_consumer(t, &event_record, qpc);
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }

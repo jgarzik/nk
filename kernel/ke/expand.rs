@@ -141,7 +141,8 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
             // SAFETY: caller supplied a handle from `KeAllocateCalloutStack{,Ex}`.
             let pool = unsafe { &*context.cast::<CalloutStackPool>() };
             if let Some(segment) = pool.take_fitting(need) {
-                if let Err(segment) = thread::push_segment(segment) {
+                // SAFETY: `segment` is a valid exclusive kernel stack from `CalloutStackPool`.
+                if let Err(segment) = unsafe { thread::push_segment(segment) } {
                     pool.give_back(segment);
                     return STATUS_NO_MEMORY;
                 }
@@ -150,7 +151,8 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
                 unsafe {
                     arch::call_on_stack(segment.top, on_segment, (&raw const callout).addr())
                 };
-                if let Some(returned) = thread::pop_segment_returning(false) {
+                // SAFETY: `call_on_stack` returned normally on our original stack.
+                if let Some(returned) = unsafe { thread::pop_segment_returning(false) } {
                     pool.give_back(returned);
                 }
                 return STATUS_SUCCESS;
@@ -181,7 +183,8 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
     let Some(segment) = segment else {
         return STATUS_NO_MEMORY;
     };
-    if let Err(segment) = thread::push_segment(segment) {
+    // SAFETY: `segment` is a valid exclusive kernel stack.
+    if let Err(segment) = unsafe { thread::push_segment(segment) } {
         if from_pool {
             // SAFETY: `from_pool` implies `context` is a live `CalloutStackPool`.
             unsafe { (*context.cast::<CalloutStackPool>()).give_back(segment) };
@@ -195,7 +198,8 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
     // SAFETY: the segment is mapped, the thread's own and unused; the
     // callout outlives the call.
     unsafe { arch::call_on_stack(segment.top, on_segment, (&raw const callout).addr()) };
-    if let Some(returned) = thread::pop_segment_returning(false) {
+    // SAFETY: `call_on_stack` returned normally on our original stack.
+    if let Some(returned) = unsafe { thread::pop_segment_returning(false) } {
         if from_pool {
             // SAFETY: `from_pool` implies `context` is a live `CalloutStackPool`.
             unsafe { (*context.cast::<CalloutStackPool>()).give_back(returned) };
@@ -299,7 +303,7 @@ extern "C" fn on_segment(callout: usize) {
     // SAFETY: per the contract of `KeExpandKernelStackAndCalloutEx`.
     unsafe {
         seh::call(
-            callout.routine as usize,
+            callout.routine as *const () as usize,
             [callout.parameter.addr(), 0, 0, 0],
             &guard,
         )
@@ -312,7 +316,8 @@ extern "C" fn on_segment(callout: usize) {
 /// # Safety
 /// Called once by the unwind, on the segment.
 unsafe fn unwound(_: *mut c_void) {
-    thread::pop_segment(true);
+    // SAFETY: unwinding off the pushed expanded segment.
+    unsafe { thread::pop_segment(true) };
 }
 
 // ---- tests --------------------------------------------------------------
@@ -407,13 +412,12 @@ mod embedded_tests {
         // `KeExpandKernelStackAndCallout` is documented for IRQL <= DISPATCH_LEVEL
         // and must succeed at DISPATCH_LEVEL when the current stack has room.
         SEEN_SP.store(0, Ordering::Relaxed);
-        let old = irql::current();
-        crate::arch::set_irql(irql::DISPATCH_LEVEL);
-        // SAFETY: `note` takes a null parameter.
-        let dispatch_st = unsafe {
-            thread::KeExpandKernelStackAndCallout(Some(note), core::ptr::null_mut(), 0x400)
-        };
-        crate::arch::set_irql(old);
+        let dispatch_st = irql::at(irql::DISPATCH_LEVEL, || {
+            // SAFETY: `note` takes a null parameter.
+            unsafe {
+                thread::KeExpandKernelStackAndCallout(Some(note), core::ptr::null_mut(), 0x400)
+            }
+        });
         if dispatch_st != STATUS_SUCCESS || SEEN_SP.load(Ordering::Relaxed) == 0 {
             return Err("KeExpandKernelStackAndCallout failed at DISPATCH_LEVEL");
         }

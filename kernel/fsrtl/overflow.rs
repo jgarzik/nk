@@ -9,6 +9,7 @@
 
 #![allow(non_snake_case)]
 
+use crate::ke::seh::{self, Guard};
 use crate::ke::{Rank, SpinLock, thread, wait};
 use alloc::collections::VecDeque;
 use core::cell::UnsafeCell;
@@ -77,7 +78,13 @@ fn worker_loop(queue_idx: usize) {
         while let Some(item) = queue.pop() {
             // SAFETY: caller supplied a valid `PFSRTL_STACK_OVERFLOW_ROUTINE`,
             // `context`, and `event` per DDI contract.
-            unsafe { (item.routine)(item.context, item.event) };
+            unsafe {
+                seh::call(
+                    item.routine as *const () as usize,
+                    [item.context.addr(), item.event.addr(), 0, 0],
+                    &Guard::Base(seh::Unhandled::SystemThread),
+                );
+            }
         }
         // SAFETY: `queue.event` was initialized in `init()`.
         unsafe {

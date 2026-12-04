@@ -221,8 +221,10 @@ pub unsafe extern "C" fn RtlCheckTokenCapability(
     } else {
         token_handle
     };
-    let (tok_ref, _) = match super::zwtoken::referenced_token(eff, 0) {
-        Ok(pair) => pair,
+    // SAFETY: `RtlCheckTokenCapability` is a kernel-mode export.
+    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let tok_ref = match super::zwtoken::lookup_token::<crate::ob::handle::NoAccess>(eff, &rq) {
+        Ok(g) => g,
         Err(st) => return st,
     };
     let snap = tok_ref.snapshot();
@@ -236,19 +238,27 @@ pub unsafe extern "C" fn RtlCheckTokenCapability(
 }
 
 /// `SeGetLinkedToken`: return the UAC split-token linked to `token` (`rdbss.sys`).
-/// NK tokens carry no UAC split link; returns `STATUS_NO_SUCH_LOGON_SESSION`
-/// (matching Windows for unlinked tokens).
 ///
 /// # Safety
-/// `linked_token` is writable.
+/// `token` is null or a valid `DriverToken`; `linked_token` is writable.
 pub unsafe extern "C" fn SeGetLinkedToken(
-    _token: *mut super::token::DriverToken,
+    token: *mut super::token::DriverToken,
     linked_token: *mut *mut super::token::TokenBody,
 ) -> NTSTATUS {
-    if !linked_token.is_null() {
-        // SAFETY: per caller contract.
-        unsafe { linked_token.write_unaligned(core::ptr::null_mut()) };
+    if linked_token.is_null() {
+        return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: per caller contract.
+    let kind = unsafe { super::token::DriverToken::classify(token) };
+    if let Some(super::token::TokenKind::Real(body)) = kind
+        && let Some(linked) = body.linked_token()
+    {
+        // SAFETY: per caller contract; transfers one OB reference to caller.
+        unsafe { linked_token.write_unaligned(linked.into_typed_raw()) };
+        return STATUS_SUCCESS;
+    }
+    // SAFETY: per caller contract.
+    unsafe { linked_token.write_unaligned(core::ptr::null_mut()) };
     STATUS_NO_SUCH_LOGON_SESSION
 }
 

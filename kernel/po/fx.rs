@@ -43,12 +43,35 @@ const FX_NO_DIRECTED_TRANSITION: usize = 0x910;
 /// The longest idle timeout the pinned kernel records.
 const LONGEST_IDLE_TIMEOUT: u64 = 0x3FFF_FFFF_FFFF_FFFF;
 
+/// Heap-pinned notification `KEVENT` for a component's at-rest waiter (`PO-1`).
+/// Kept outside `&mut Part` via `Arc<RestEvent>` so dispatcher wait-list writes
+/// never alias a live `&mut Fx` / `&mut Part` under [`POWER`].
+struct RestEvent(crate::ob::object::Opaque<KEVENT>);
+
+impl RestEvent {
+    fn new_signaled() -> alloc::sync::Arc<Self> {
+        let ev = alloc::sync::Arc::new(Self(crate::ob::object::Opaque::new(
+            // SAFETY: all-zero `KEVENT` is initialized immediately below via
+            // `KeInitializeEvent` before any waiter or signaler sees it.
+            unsafe { core::mem::zeroed() },
+        )));
+        // SAFETY: `Arc` pins the `Opaque<KEVENT>` on the heap; initialized once
+        // as a signaled notification event before returning.
+        unsafe { ke::wait::KeInitializeEvent(ev.0.as_ptr(), 0, 1) };
+        ev
+    }
+
+    fn as_ptr(&self) -> *mut KEVENT {
+        self.0.as_ptr()
+    }
+}
+
 /// One component of a registered device.
 struct Part {
     state: Component,
     /// Set while the component is at rest (`Component::at_rest`):
     /// what a blocking call waits on.
-    rest: KEVENT,
+    rest: alloc::sync::Arc<RestEvent>,
     /// What the driver has said it can tolerate, recorded and never
     /// acted on (`PoFxSetComponentLatency`,
     /// `PoFxSetComponentResidency`).
@@ -154,21 +177,19 @@ fn part(fx: &mut Fx, handle: *mut c_void, index: u32) -> &mut Part {
     }
 }
 
-/// Return `&raw mut part.rest` when `part` is at rest so the caller can signal
-/// it **after** releasing [`POWER`] (`DispatcherObject` precedes `TableLeaf`).
-fn rest_event_if_ready(part: &mut Part) -> Option<*mut KEVENT> {
-    part.state.at_rest().then_some(&raw mut part.rest)
+/// Clone `part.rest` when `part` is at rest so the caller can signal it
+/// **after** releasing [`POWER`] (`DispatcherObject` precedes `TableLeaf`).
+fn rest_event_if_ready(part: &Part) -> Option<alloc::sync::Arc<RestEvent>> {
+    part.state
+        .at_rest()
+        .then(|| alloc::sync::Arc::clone(&part.rest))
 }
 
 /// Signal a component's rest event outside [`POWER`].
-///
-/// # Safety
-/// `event` is `None`, or points to a live `Part::rest` event whose device stays
-/// registered for this call.
-unsafe fn signal_rest(event: Option<*mut KEVENT>) {
+fn signal_rest(event: Option<alloc::sync::Arc<RestEvent>>) {
     if let Some(ev) = event {
-        // SAFETY: per the contract.
-        unsafe { ke::wait::KeSetEvent(ev, 0, 0) };
+        // SAFETY: `ev` owns an initialized, heap-pinned `Opaque<KEVENT>`.
+        unsafe { ke::wait::KeSetEvent(ev.as_ptr(), 0, 0) };
     }
 }
 
@@ -210,26 +231,34 @@ unsafe fn lower(context: *mut c_void) {
 /// idle-condition callback is taken to have completed at once, as by
 /// the pinned kernel.
 ///
+/// When `step` is `Some`, it was already claimed atomically under
+/// [`POWER`] by the caller; follow-up transitions are claimed under the
+/// same [`POWER`] acquisition that records `told_active` / `told_idle`.
+///
 /// # Safety
-/// As [`locked`]; the device's callbacks may be called.
-unsafe fn drive(handle: *mut c_void, index: u32) {
+/// As [`locked`]; any `step` was just claimed from `part.state.owed()` on
+/// this device and component, and the device's callbacks may be called.
+unsafe fn drive(handle: *mut c_void, index: u32, mut step: Option<(Tell, usize, PO_FX_CALLBACKS)>) {
     loop {
-        // SAFETY: per the contract.
-        let (tell, context, callbacks, rest_ev) = unsafe {
-            locked(handle, |_, fx| {
-                let (context, callbacks) = (fx.context, fx.callbacks);
-                let part = &mut fx.parts[index as usize];
-                let tell = part.state.owed();
-                let rest_ev = rest_event_if_ready(part);
-                (tell, context, callbacks, rest_ev)
-            })
+        let Some((tell, context, callbacks)) = step.take().or_else(|| {
+            // SAFETY: `handle` is pinned by the caller's `serving` count.
+            let (first, rest_ev) = unsafe {
+                locked(handle, |_, fx| {
+                    let (context, callbacks) = (fx.context, fx.callbacks);
+                    let part = &mut fx.parts[index as usize];
+                    let first = part.state.owed().map(|t| (t, context, callbacks));
+                    let rest_ev = rest_event_if_ready(part);
+                    (first, rest_ev)
+                })
+            };
+            signal_rest(rest_ev);
+            first
+        }) else {
+            return;
         };
-        // SAFETY: device stays live while caller holds `serving` or registration.
-        unsafe { signal_rest(rest_ev) };
         let arguments = [context, index as usize, 0, 0];
-        match tell {
-            None => return,
-            Some(Tell::Active) => {
+        let (next, rest_ev) = match tell {
+            Tell::Active => {
                 let routine = callbacks.ComponentActiveConditionCallback;
                 if !routine.is_null() {
                     // SAFETY: the routine the driver registered.
@@ -237,18 +266,19 @@ unsafe fn drive(handle: *mut c_void, index: u32) {
                     // stays as it is, its transition never finished.
                     unsafe { seh::call(routine.addr(), arguments, &Guard::Nothing) };
                 }
-                // SAFETY: per the contract.
-                let rest_ev = unsafe {
+                // SAFETY: `handle` is pinned by the caller's `serving` count.
+                unsafe {
                     locked(handle, |_, fx| {
+                        let (context, callbacks) = (fx.context, fx.callbacks);
                         let part = &mut fx.parts[index as usize];
                         part.state.told_active();
-                        rest_event_if_ready(part)
+                        let next = part.state.owed().map(|t| (t, context, callbacks));
+                        let rest_ev = rest_event_if_ready(part);
+                        (next, rest_ev)
                     })
-                };
-                // SAFETY: as above.
-                unsafe { signal_rest(rest_ev) };
+                }
             }
-            Some(Tell::Idle) => {
+            Tell::Idle => {
                 let routine = callbacks.ComponentIdleConditionCallback;
                 if !routine.is_null() {
                     let old = irql::raise(irql::DISPATCH_LEVEL);
@@ -262,21 +292,27 @@ unsafe fn drive(handle: *mut c_void, index: u32) {
                     unsafe { seh::call(routine.addr(), arguments, &guard) };
                     irql::lower(old);
                 }
-                // SAFETY: per the contract.
-                let rest_ev = unsafe {
+                // SAFETY: `handle` is pinned by the caller's `serving` count.
+                unsafe {
                     locked(handle, |_, fx| {
+                        let (context, callbacks) = (fx.context, fx.callbacks);
                         let part = &mut fx.parts[index as usize];
                         if routine.is_null() {
                             let _ = part.state.idle_completed();
                         }
                         part.state.told_idle();
-                        rest_event_if_ready(part)
+                        let next = part.state.owed().map(|t| (t, context, callbacks));
+                        let rest_ev = rest_event_if_ready(part);
+                        (next, rest_ev)
                     })
-                };
-                // SAFETY: as above.
-                unsafe { signal_rest(rest_ev) };
+                }
             }
+        };
+        signal_rest(rest_ev);
+        if next.is_none() {
+            return;
         }
+        step = next;
     }
 }
 
@@ -290,8 +326,8 @@ unsafe fn await_rest(handle: *mut c_void, index: u32) {
         // SAFETY: per the contract.
         let (at_rest, rest) = unsafe {
             locked(handle, |_, fx| {
-                let part = &mut fx.parts[index as usize];
-                (part.state.at_rest(), &raw mut part.rest)
+                let part = &fx.parts[index as usize];
+                (part.state.at_rest(), alloc::sync::Arc::clone(&part.rest))
             })
         };
         if at_rest {
@@ -299,18 +335,18 @@ unsafe fn await_rest(handle: *mut c_void, index: u32) {
         }
         // Clear `rest` outside `POWER` (`DispatcherObject` precedes `TableLeaf`),
         // then re-check `at_rest` under `POWER` so a concurrent signal is never lost.
-        // SAFETY: the component's event stays live while registered.
-        unsafe { ke::wait::KeClearEvent(rest) };
+        // SAFETY: `rest` owns an initialized, heap-pinned `Opaque<KEVENT>`.
+        unsafe { ke::wait::KeClearEvent(rest.as_ptr()) };
         // SAFETY: per the contract.
         let now_at_rest =
             unsafe { locked(handle, |_, fx| fx.parts[index as usize].state.at_rest()) };
         if now_at_rest {
             // SAFETY: re-signal in case another waiter is sleeping on `rest`.
-            unsafe { ke::wait::KeSetEvent(rest, 0, 0) };
+            unsafe { ke::wait::KeSetEvent(rest.as_ptr(), 0, 0) };
             return;
         }
-        // SAFETY: the component's event, which stays with the device.
-        unsafe { ke::wait::wait(Some(rest.cast()), None) };
+        // SAFETY: `rest` owns an initialized, heap-pinned `Opaque<KEVENT>`.
+        unsafe { ke::wait::wait(Some(rest.as_ptr().cast()), None) };
     }
 }
 
@@ -341,7 +377,7 @@ unsafe extern "C" fn serve(_: *mut c_void) {
         };
         for index in 0..parts {
             // SAFETY: the count taken above keeps the device.
-            unsafe { drive(handle, index) };
+            unsafe { drive(handle, index, None) };
         }
         // SAFETY: as above.
         let leaving = unsafe {
@@ -705,17 +741,11 @@ pub unsafe extern "C" fn PoFxRegisterDevice(
         for _ in &read.components {
             parts.push(Part {
                 state: Component::new(),
-                // An all-zero event is a valid value; it is
-                // initialised below, where it stays.
-                rest: core::mem::zeroed(),
+                rest: RestEvent::new_signaled(),
                 latency: 0,
                 residency: 0,
                 perf_states: None,
             });
-        }
-        for part in &mut parts {
-            // A component as registered is at rest.
-            ke::wait::KeInitializeEvent(&raw mut part.rest, 0, 1);
         }
         let fx = pool::alloc(size_of::<Fx>(), TAG_FX).cast::<Fx>();
         if fx.is_null() {
@@ -832,21 +862,63 @@ fn checked_flags(handle: *mut c_void, index: u32, flags: u32) -> (bool, bool) {
     (blocking, other_thread)
 }
 
-/// After a component's count changed: have the driver told what is
-/// owed, here or from a worker, and wait for the component to be at
-/// rest if the caller asked to.
+/// What a `PoFxActivateComponent` / `PoFxIdleComponent` transition must do
+/// after releasing [`POWER`], having already claimed any synchronous callback
+/// or queued async work atomically under [`POWER`].
+struct Transition {
+    first: Option<(Tell, usize, PO_FX_CALLBACKS)>,
+    rest_ev: Option<alloc::sync::Arc<RestEvent>>,
+    start_worker: bool,
+}
+
+/// Claim a synchronous transition or enqueue async work under [`POWER`],
+/// immediately after updating `part.state`, so a concurrent worker sweeping
+/// the device for another component can never hijack a synchronous transition
+/// of an at-rest component.
+fn prepare_transition(
+    power: &mut Power,
+    fx: &mut Fx,
+    handle: *mut c_void,
+    index: u32,
+    other_thread: bool,
+) -> Transition {
+    let (context, callbacks) = (fx.context, fx.callbacks);
+    let (first, rest_ev, need_async) = {
+        let part = &mut fx.parts[index as usize];
+        if other_thread {
+            (None, rest_event_if_ready(part), !part.state.at_rest())
+        } else {
+            let first = part.state.owed().map(|t| (t, context, callbacks));
+            let rest_ev = rest_event_if_ready(part);
+            (first, rest_ev, false)
+        }
+    };
+    let start_worker = need_async && enqueue(power, fx, handle);
+    fx.serving += 1;
+    Transition {
+        first,
+        rest_ev,
+        start_worker,
+    }
+}
+
+/// After a component's count changed: signal any at-rest waiter, run the
+/// claimed synchronous transition or wake the worker, and wait for the
+/// component to be at rest if the caller asked to.
 ///
 /// # Safety
-/// `handle` is a registered device and `index` one of its components.
-unsafe fn settle(handle: *mut c_void, index: u32, blocking: bool, other_thread: bool) {
-    // SAFETY: per the contract.
+/// `handle` is a registered device pinned by a live [`ServingPin`] and `index`
+/// is one of its components.
+unsafe fn settle(handle: *mut c_void, index: u32, blocking: bool, transition: Transition) {
+    signal_rest(transition.rest_ev);
+    // SAFETY: `handle` is pinned by the caller's `ServingPin`, any `first`
+    // transition was claimed under `POWER`, and `blocking` callers are below
+    // `DISPATCH_LEVEL`.
     unsafe {
-        if other_thread {
-            if locked(handle, |power, fx| enqueue(power, fx, handle)) {
-                start_worker();
-            }
-        } else {
-            drive(handle, index);
+        if transition.start_worker {
+            start_worker();
+        } else if let Some(first) = transition.first {
+            drive(handle, index, Some(first));
         }
         if blocking {
             await_rest(handle, index);
@@ -894,18 +966,13 @@ pub unsafe extern "C" fn PoFxActivateComponent(handle: *mut c_void, index: u32, 
         misuse(FX_BAD_ARGUMENT, handle.addr(), index as usize, 0);
     }
     let (blocking, other_thread) = checked_flags(handle, index, flags);
-    let rest_ev = with("PoFxActivateComponent", handle, |_, fx| {
-        let part = part(fx, handle, index);
-        part.state.activate();
-        let rest_ev = rest_event_if_ready(part);
-        fx.serving += 1;
-        rest_ev
+    let transition = with("PoFxActivateComponent", handle, |power, fx| {
+        part(fx, handle, index).state.activate();
+        prepare_transition(power, fx, handle, index, other_thread)
     });
     let _pin = ServingPin(handle);
-    // SAFETY: `fx.serving` keeps `Fx` and `Part::rest` alive until `_pin` drops.
-    unsafe { signal_rest(rest_ev) };
-    // SAFETY: as above.
-    unsafe { settle(handle, index, blocking, other_thread) };
+    // SAFETY: pinned by `_pin`.
+    unsafe { settle(handle, index, blocking, transition) };
 }
 
 /// [`PoFxIdleComponent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxidlecomponent):
@@ -926,20 +993,15 @@ pub unsafe extern "C" fn PoFxIdleComponent(handle: *mut c_void, index: u32, flag
     if blocking {
         irql::expect_passive("idling a component and waiting for it");
     }
-    let rest_ev = with("PoFxIdleComponent", handle, |_, fx| {
-        let part = part(fx, handle, index);
-        if part.state.idle().is_err() {
+    let transition = with("PoFxIdleComponent", handle, |power, fx| {
+        if part(fx, handle, index).state.idle().is_err() {
             misuse(FX_NOT_ACTIVATED, handle.addr(), 0, 0);
         }
-        let rest_ev = rest_event_if_ready(part);
-        fx.serving += 1;
-        rest_ev
+        prepare_transition(power, fx, handle, index, other_thread)
     });
     let _pin = ServingPin(handle);
-    // SAFETY: `fx.serving` keeps `Fx` and `Part::rest` alive until `_pin` drops.
-    unsafe { signal_rest(rest_ev) };
-    // SAFETY: as above.
-    unsafe { settle(handle, index, blocking, other_thread) };
+    // SAFETY: pinned by `_pin`.
+    unsafe { settle(handle, index, blocking, transition) };
 }
 
 /// [`PoFxCompleteIdleCondition`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxcompleteidlecondition):
@@ -964,8 +1026,7 @@ pub unsafe extern "C" fn PoFxCompleteIdleCondition(handle: *mut c_void, index: u
         (owed && enqueue(power, fx, handle), rest_ev)
     });
     let _pin = ServingPin(handle);
-    // SAFETY: `fx.serving` keeps `Fx` and `Part::rest` alive until `_pin` drops.
-    unsafe { signal_rest(rest_ev) };
+    signal_rest(rest_ev);
     drop(_pin);
     if start {
         start_worker();

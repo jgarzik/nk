@@ -1,6 +1,8 @@
 //! Tests of the kernel's own foundations: processor state, memory and
 //! the description of the machine.
 
+#![deny(unsafe_code)]
+
 use crate::test::{Group, Report};
 use crate::{arch, hal, ke, mm};
 use nk_bootinfo::BootInfo;

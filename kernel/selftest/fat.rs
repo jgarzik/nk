@@ -695,7 +695,10 @@ fn pagefile_proof() -> Result<(), &'static str> {
                     )
                 };
                 if st_w != STATUS_SUCCESS || written != mm::PAGE_SIZE {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base)
+                    };
                     let _ = zw::ZwClose(sec_h);
                     return Err("ZwWriteVirtualMemory on pagefile section failed");
                 }
@@ -712,19 +715,28 @@ fn pagefile_proof() -> Result<(), &'static str> {
                 || mm::pagefile::stats().used_pages < SEC_PAGES as u64
                 || mnw_before.saturating_sub(mnw_after) < SEC_PAGES as u64
             {
-                let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base);
+                // SAFETY: valid mapped view VA in current process.
+                let _ = unsafe {
+                    zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base)
+                };
                 let _ = zw::ZwClose(sec_h);
                 return Err("pagefile-section frames did not swap out to disk pagefile");
             }
             if reclaimable_after < reclaimable_before + SEC_PAGES as u64 {
-                let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base);
+                // SAFETY: valid mapped view VA in current process.
+                let _ = unsafe {
+                    zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base)
+                };
                 let _ = zw::ZwClose(sec_h);
                 return Err("pagefile-section swap-out did not reclaim physical frames");
             }
             for p in 0..SEC_PAGES {
                 let va = (sec_base as u64) + (p * mm::PAGE_SIZE) as u64;
                 if space.translate(va).is_some() {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base)
+                    };
                     let _ = zw::ZwClose(sec_h);
                     return Err("pagefile-section page still hardware-mapped after swap-out");
                 }
@@ -745,27 +757,37 @@ fn pagefile_proof() -> Result<(), &'static str> {
                     )
                 };
                 if st_r != STATUS_SUCCESS || nread != mm::PAGE_SIZE {
-                    let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base);
+                    // SAFETY: valid mapped view VA in current process.
+                    let _ = unsafe {
+                        zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base)
+                    };
                     let _ = zw::ZwClose(sec_h);
                     return Err("ZwReadVirtualMemory pagefile-section swap-in failed");
                 }
                 for (w, &got) in read_buf.iter().enumerate() {
                     let expect = ((p as u64) << 40) ^ (w as u64) ^ 0x5EED_FACE_0000_0000;
                     if got != expect {
-                        let _ =
-                            zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base);
+                        // SAFETY: valid mapped view VA in current process.
+                        let _ = unsafe {
+                            zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base)
+                        };
                         let _ = zw::ZwClose(sec_h);
                         return Err("pagefile-section swapped-in data mismatch");
                     }
                 }
             }
             if mm::pagefile::stats().used_pages != 0 {
-                let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base);
+                // SAFETY: valid mapped view VA in current process.
+                let _ = unsafe {
+                    zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base)
+                };
                 let _ = zw::ZwClose(sec_h);
                 return Err("pagefile-section swap-in did not release all swap slots");
             }
 
-            let _ = zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base);
+            // SAFETY: valid mapped view VA in current process.
+            let _ =
+                unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base) };
             let _ = zw::ZwClose(sec_h);
             mm::pfn::check()?;
         }

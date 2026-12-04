@@ -119,7 +119,7 @@ impl Arena {
     /// The header at `off`: `HEADER` bytes read via raw pointer as four
     /// little-endian words without forming a slice over the arena.
     fn get(&self, off: usize) -> Block {
-        debug_assert!(off + HEADER <= self.len);
+        assert!(off.checked_add(HEADER).is_some_and(|e| e <= self.len));
         let mut h = [0u8; HEADER];
         // SAFETY: caller verified `off + HEADER <= self.len` and block headers
         // are exclusively owned by `Arena` (disjoint from live payloads).
@@ -138,7 +138,7 @@ impl Arena {
 
     /// Write `b` as the header at `off` via raw pointer.
     fn put(&mut self, off: usize, b: &Block) {
-        debug_assert!(off + HEADER <= self.len);
+        assert!(off.checked_add(HEADER).is_some_and(|e| e <= self.len));
         let mut h = [0u8; HEADER];
         for (i, v) in [b.units, b.prev_units, b.tag, b.req]
             .into_iter()
@@ -155,7 +155,7 @@ impl Arena {
 
     /// Fill guard bytes `[off, off + count)` via raw pointer.
     fn fill_guard(&mut self, off: usize, count: usize) {
-        debug_assert!(off + count <= self.len);
+        assert!(off.checked_add(count).is_some_and(|e| e <= self.len));
         // SAFETY: guard bytes lie outside live payload ranges and inside the arena.
         unsafe {
             core::ptr::write_bytes(self.base.add(off), GUARD_BYTE, count);
@@ -164,7 +164,7 @@ impl Arena {
 
     /// Verify all guard bytes in `[off, off + count)` still hold `GUARD_BYTE`.
     fn guard_intact(&self, off: usize, count: usize) -> bool {
-        debug_assert!(off + count <= self.len);
+        assert!(off.checked_add(count).is_some_and(|e| e <= self.len));
         for i in 0..count {
             // SAFETY: guard bytes lie outside live payload ranges and inside the arena.
             if unsafe { self.base.add(off + i).read() } != GUARD_BYTE {

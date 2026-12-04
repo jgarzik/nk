@@ -219,13 +219,24 @@ pub unsafe extern "C" fn HalAcpiPmRegisterWrite(
 /// firmware has none. The address is the table itself in the kernel's
 /// map of physical memory.
 pub extern "C" fn HalAcpiGetFacsMapping() -> *mut c_void {
-    platform::acpi_table(b"FACP", None, None)
-        .and_then(nk_acpi::facs_address)
-        .and_then(|at| platform::firmware_memory(at, 64))
-        .filter(|facs| &facs[..4] == b"FACS")
-        .map_or(core::ptr::null_mut(), |facs| {
-            facs.as_ptr().cast_mut().cast()
-        })
+    let Some(at) = platform::acpi_table(b"FACP", None, None).and_then(nk_acpi::facs_address) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: FACS is a mutable firmware table; validate the 4-byte signature
+    // with volatile reads rather than creating `&[u8]` over mutable memory (`ARCH-1`).
+    let Some(ptr) = (unsafe { platform::firmware_memory_ptr(at, 64) }) else {
+        return core::ptr::null_mut();
+    };
+    let mut sig = [0u8; 4];
+    for (i, slot) in sig.iter_mut().enumerate() {
+        // SAFETY: `firmware_memory_ptr` verified 64 mapped bytes at `ptr`.
+        *slot = unsafe { ptr.add(i).read_volatile() };
+    }
+    if &sig == b"FACS" {
+        ptr.cast()
+    } else {
+        core::ptr::null_mut()
+    }
 }
 
 #[cfg(feature = "selftest")]

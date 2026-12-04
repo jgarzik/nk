@@ -108,7 +108,8 @@ unsafe fn delete(list: *mut GENERAL_LOOKASIDE) {
         // over stay with nobody, as the driver chose.
         while !entry.is_null() {
             let next = (&raw const (*entry).Next).read();
-            seh::call(free as usize, [entry.addr(), 0, 0, 0], &Guard::Nothing);
+            let free_addr = free as *const () as usize;
+            seh::call(free_addr, [entry.addr(), 0, 0, 0], &Guard::Nothing);
             entry = next;
         }
     }
@@ -284,12 +285,17 @@ mod embedded_tests {
             }
             let misses = &raw mut (*list).AllocateMisses;
             misses.write(misses.read() + 1);
-            match (&raw const (*list).Allocate).read() {
-                Some(allocate) => allocate(
-                    (&raw const (*list).Type).read(),
+            let allocate = seh::DriverFn::new((&raw const (*list).Allocate).read());
+            match allocate.invoke(
+                [
+                    (&raw const (*list).Type).read() as usize,
                     (&raw const (*list).Size).read() as usize,
-                    (&raw const (*list).Tag).read(),
-                ),
+                    (&raw const (*list).Tag).read() as usize,
+                    list.addr(),
+                ],
+                &Guard::Nothing,
+            ) {
+                Some(ptr) => core::ptr::with_exposed_provenance_mut(ptr),
                 None => core::ptr::null_mut(),
             }
         }
@@ -308,9 +314,8 @@ mod embedded_tests {
             if slist::ExQueryDepthSList(head) >= (&raw const (*list).Depth).read() {
                 let misses = &raw mut (*list).FreeMisses;
                 misses.write(misses.read() + 1);
-                if let Some(free) = (&raw const (*list).Free).read() {
-                    free(block);
-                }
+                let free = seh::DriverFn::new((&raw const (*list).Free).read());
+                let _ = free.invoke([block.addr(), list.addr(), 0, 0], &Guard::Nothing);
             } else {
                 slist::ExpInterlockedPushEntrySList(head, block.cast());
             }

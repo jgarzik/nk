@@ -11,6 +11,7 @@
 #![allow(non_snake_case)]
 
 use crate::ex::pushlock::PushLock;
+use crate::ke::seh::{DriverFn, Guard};
 use crate::mm::pool;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -20,6 +21,12 @@ use nk_ntabi::status::{NTSTATUS, nt_success};
 const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
 const HEAP_TAG: u32 = u32::from_le_bytes(*b"HpNK");
 const ALIGN: usize = 16;
+
+type CommitRoutine = unsafe extern "C" fn(
+    base: *mut c_void,
+    commit_address: *mut *mut c_void,
+    commit_size: *mut usize,
+) -> NTSTATUS;
 
 /// Partial prefix of Windows' `RTL_HEAP_PARAMETERS` (x64):
 /// offset `0x20` holds `PRTL_HEAP_COMMIT_ROUTINE CommitRoutine`.
@@ -35,13 +42,7 @@ struct RtlHeapParametersPrefix {
     virtual_memory_threshold: usize,
     initial_commit: usize,
     initial_reserve: usize,
-    commit_routine: Option<
-        unsafe extern "C" fn(
-            base: *mut c_void,
-            commit_address: *mut *mut c_void,
-            commit_size: *mut usize,
-        ) -> NTSTATUS,
-    >,
+    commit_routine: DriverFn<CommitRoutine>,
 }
 
 struct FreeSpan {
@@ -59,13 +60,7 @@ struct RegionHeap {
     reserved: usize,
     committed: usize,
     cursor: usize,
-    commit_routine: Option<
-        unsafe extern "C" fn(
-            base: *mut c_void,
-            commit_address: *mut *mut c_void,
-            commit_size: *mut usize,
-        ) -> NTSTATUS,
-    >,
+    commit_routine: DriverFn<CommitRoutine>,
     free_list: Vec<FreeSpan>,
     live: Vec<AllocSpan>,
 }
@@ -168,10 +163,10 @@ pub unsafe extern "C" fn RtlCreateHeap(
             // SAFETY: buffer is at least `RtlHeapParametersPrefix` bytes.
             unsafe { (*parameters.cast::<RtlHeapParametersPrefix>()).commit_routine }
         } else {
-            None
+            DriverFn::new(None)
         }
     } else {
-        None
+        DriverFn::new(None)
     };
 
     let backing = if heap_base.is_null() {
@@ -179,7 +174,7 @@ pub unsafe extern "C" fn RtlCreateHeap(
     } else {
         let reserved = reserve_size.max(commit_size).max(0x1000);
         let mut committed = commit_size.min(reserved);
-        if let Some(commit_fn) = commit_routine {
+        if commit_routine.addr().is_some() {
             // Match Windows `RtlCreateHeap`: when the caller supplies a
             // `CommitRoutine` (e.g. Win32k desktop/session heaps over a
             // `SEC_RESERVE` section), invoke it for the initial commit range
@@ -187,8 +182,21 @@ pub unsafe extern "C" fn RtlCreateHeap(
             let initial = align_up(commit_size.max(0x1000), 0x1000).min(reserved);
             let mut commit_addr = heap_base;
             let mut commit_sz = initial;
-            // SAFETY: invoking caller-supplied `CommitRoutine` at caller IRQL.
-            let st = unsafe { commit_fn(heap_base, &raw mut commit_addr, &raw mut commit_sz) };
+            // SAFETY: invoking caller-supplied `CommitRoutine` through SEH trampoline
+            // at caller IRQL; no NK RAII guards are held.
+            let st = unsafe {
+                commit_routine
+                    .invoke(
+                        [
+                            heap_base.addr(),
+                            (&raw mut commit_addr).addr(),
+                            (&raw mut commit_sz).addr(),
+                            0,
+                        ],
+                        &Guard::Nothing,
+                    )
+                    .unwrap_or(0) as NTSTATUS
+            };
             if !nt_success(st) {
                 return core::ptr::null_mut();
             }
@@ -258,11 +266,11 @@ pub unsafe extern "C" fn RtlAllocateHeap(
     if heap_handle.is_null() {
         return core::ptr::null_mut();
     }
-    let _sess = crate::mm::session::is_session_address(heap_handle.addr() as u64)
+    let mut sess = crate::mm::session::is_session_address(heap_handle.addr() as u64)
         .then(crate::ps::session::current_session_ref)
         .flatten();
-    // SAFETY: per the contract; `_sess` pins the session if `heap_handle` is in session space.
-    let heap = unsafe { &*lookup_heap(heap_handle, _sess.as_ref()) };
+    // SAFETY: per the contract; `sess` pins the session if `heap_handle` is in session space.
+    let heap = unsafe { &*lookup_heap(heap_handle, sess.as_ref()) };
     let zero = ((heap.flags | flags) & HEAP_ZERO_MEMORY) != 0;
     let alloc_size = align_up(size.max(1), ALIGN);
     let mut guard = heap.backing.lock();
@@ -323,7 +331,7 @@ pub unsafe extern "C" fn RtlAllocateHeap(
                 let base_addr = reg.base;
                 let old_committed = reg.committed;
                 let commit_delta = new_committed - old_committed;
-                if let Some(commit_fn) = commit_fn {
+                if commit_fn.addr().is_some() {
                     // Release lock before invoking caller's CommitRoutine
                     // (which runs at PASSIVE_LEVEL, e.g. `MmCommitSessionMappedView`),
                     // then re-acquire and retry from the top of the loop so
@@ -334,9 +342,39 @@ pub unsafe extern "C" fn RtlAllocateHeap(
                         core::ptr::with_exposed_provenance_mut::<c_void>(base_addr + old_committed);
                     let mut commit_sz = commit_delta;
                     let base_ptr = core::ptr::with_exposed_provenance_mut::<c_void>(base_addr);
-                    // SAFETY: invoking caller-supplied `CommitRoutine` at caller IRQL.
-                    let st =
-                        unsafe { commit_fn(base_ptr, &raw mut commit_addr, &raw mut commit_sz) };
+                    /// # Safety
+                    /// `ctx` points to `sess` on `RtlAllocateHeap`'s stack during SEH unwind.
+                    unsafe fn drop_session_slot(ctx: *mut c_void) {
+                        // SAFETY: `ctx` points to `sess` on `RtlAllocateHeap`'s
+                        // frame, which is being unwound so normal drop will not run.
+                        let slot =
+                            unsafe { &mut *ctx.cast::<Option<crate::ps::session::SessionRef>>() };
+                        drop(slot.take());
+                    }
+                    let seh_guard = if sess.is_some() {
+                        Guard::Undo {
+                            undo: drop_session_slot,
+                            context: (&raw mut sess).cast(),
+                        }
+                    } else {
+                        Guard::Nothing
+                    };
+                    // SAFETY: invoking caller-supplied `CommitRoutine` through SEH
+                    // trampoline at caller IRQL; `guard` was dropped and `sess` is
+                    // covered by `seh_guard`.
+                    let st = unsafe {
+                        commit_fn
+                            .invoke(
+                                [
+                                    base_ptr.addr(),
+                                    (&raw mut commit_addr).addr(),
+                                    (&raw mut commit_sz).addr(),
+                                    0,
+                                ],
+                                &seh_guard,
+                            )
+                            .unwrap_or(0) as NTSTATUS
+                    };
                     if !nt_success(st) {
                         return core::ptr::null_mut();
                     }

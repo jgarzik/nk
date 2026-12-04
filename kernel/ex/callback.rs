@@ -108,26 +108,33 @@ fn wide(text: &str) -> alloc::vec::Vec<u16> {
 /// A new callback object, with one reference: unnamed, or to be given
 /// the name `leaf` in a directory.
 fn create(leaf: Option<&[u16]>, allow_multiple: bool) -> Option<object::ObRef<Callback>> {
-    let val = Callback {
-        registrations: object::Opaque::new(LIST_ENTRY {
-            Flink: core::ptr::null_mut(),
-            Blink: core::ptr::null_mut(),
-        }),
-        allow_multiple,
+    let init = |slot: *mut Callback| -> Result<(), ()> {
+        // SAFETY: `slot` is fresh unshared OB storage of `size_of::<Callback>()` bytes;
+        // initialize fields and self-link the empty list head before publishing `ObRef`.
+        unsafe {
+            slot.write(Callback {
+                registrations: object::Opaque::new(LIST_ENTRY {
+                    Flink: core::ptr::null_mut(),
+                    Blink: core::ptr::null_mut(),
+                }),
+                allow_multiple,
+            });
+            let head = (&*slot).registrations.as_ptr();
+            head.write(LIST_ENTRY {
+                Flink: head,
+                Blink: head,
+            });
+        }
+        Ok(())
     };
-    let obj = match leaf {
-        Some(leaf) => object::create_named_typed(leaf, val),
-        None => object::create_typed(val),
-    }?;
-    // SAFETY: fresh `Callback` not yet published; self-link empty list head.
-    unsafe {
-        let head = obj.registrations.as_ptr();
-        head.write(LIST_ENTRY {
-            Flink: head,
-            Blink: head,
-        });
-    }
-    Some(obj)
+    // SAFETY: `init` writes a fully initialized `Callback` on `Ok(())`.
+    let res = unsafe {
+        match leaf {
+            Some(leaf) => object::create_named_typed_with(leaf, init),
+            None => object::create_typed_with(init),
+        }
+    };
+    res.ok().flatten()
 }
 
 /// Make a callback object that has the name `path` for good. The

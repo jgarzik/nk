@@ -85,7 +85,7 @@ pub fn init() -> Result<(), &'static str> {
     let mut port_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: kernel-mode call with valid stack-owned descriptors.
     let st =
-        unsafe { crate::svc::nt::NtAlpcCreatePort(&raw mut port_h, &raw const oa, &raw const pa) };
+        unsafe { crate::svc::zw::ZwAlpcCreatePort(&raw mut port_h, &raw const oa, &raw const pa) };
     if st != STATUS_SUCCESS {
         return Err("cannot create \\PowerPort");
     }
@@ -128,14 +128,14 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
     loop {
         let mut buf_len = size_of::<UmpoMessage>();
         let send_ptr = if have_reply {
-            &raw const reply.header
+            &raw mut reply.header
         } else {
-            core::ptr::null()
+            core::ptr::null_mut()
         };
         have_reply = false;
         // SAFETY: kernel-mode ALPC receive with valid stack buffers.
         let st = unsafe {
-            crate::svc::nt::NtAlpcSendWaitReceivePort(
+            crate::svc::zw::ZwAlpcSendWaitReceivePort(
                 port_h,
                 0,
                 send_ptr,
@@ -172,7 +172,7 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
                 accept_msg.payload[..data_len].copy_from_slice(&recv.payload[..data_len]);
                 // SAFETY: kernel-mode accept on valid `LPC_CONNECTION_REQUEST`.
                 let acc = unsafe {
-                    crate::svc::nt::NtAlpcAcceptConnectPort(
+                    crate::svc::zw::ZwAlpcAcceptConnectPort(
                         &raw mut comm_h,
                         port_h,
                         0,

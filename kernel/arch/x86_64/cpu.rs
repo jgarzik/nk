@@ -26,8 +26,13 @@ pub const USER_CODE64: u16 = 0x33;
 const TSS_SELECTOR: u16 = 0x40;
 /// Ring 3 TEB/data selector (matches Windows x64 `0x53`).
 pub const USER_TEB: u16 = 0x53;
-/// Interrupt-stack-table slot for faults that cannot trust the stack.
+/// Interrupt-stack-table slot for `#DF` (vector 8).
 pub const FAULT_IST: u8 = 1;
+/// Separate interrupt-stack-table slot for NMI (vector 2) so a stop NMI
+/// during `#DF` reporting cannot overwrite `#DF` stack frames (`ARCH-10`).
+pub const NMI_IST: u8 = 2;
+/// Separate interrupt-stack-table slot for `#MC` (vector 18) (`ARCH-10`).
+pub const MC_IST: u8 = 3;
 const FAULT_STACK_SIZE: usize = 0x4000;
 const MSR_PAT: u32 = 0x0000_0277;
 const MSR_EFER: u32 = 0xC000_0080;
@@ -70,6 +75,8 @@ struct CpuArea {
     /// NK's own per-processor state. No driver can see it.
     private: Private,
     fault_stack: [u8; FAULT_STACK_SIZE],
+    nmi_stack: [u8; FAULT_STACK_SIZE],
+    mc_stack: [u8; FAULT_STACK_SIZE],
     gdt: [u64; 12],
     tss: Tss,
 }
@@ -110,6 +117,8 @@ static BOOT_CPU: Shared = Shared(UnsafeCell::new(CpuArea {
         generic: PerCpu::new(),
     },
     fault_stack: [0; FAULT_STACK_SIZE],
+    nmi_stack: [0; FAULT_STACK_SIZE],
+    mc_stack: [0; FAULT_STACK_SIZE],
     gdt: [0; 12],
     tss: Tss {
         reserved0: 0,
@@ -178,6 +187,10 @@ pub fn init(number: u32) {
         let tss = &raw mut (*area).tss;
         (*tss).ist[usize::from(FAULT_IST) - 1] =
             (&raw mut (*area).fault_stack) as u64 + FAULT_STACK_SIZE as u64;
+        (*tss).ist[usize::from(NMI_IST) - 1] =
+            (&raw mut (*area).nmi_stack) as u64 + FAULT_STACK_SIZE as u64;
+        (*tss).ist[usize::from(MC_IST) - 1] =
+            (&raw mut (*area).mc_stack) as u64 + FAULT_STACK_SIZE as u64;
 
         let tss_base = tss as u64;
         let gdt = &mut (*area).gdt;
@@ -384,8 +397,12 @@ fn private() -> &'static Private {
 
 /// Record the kernel stack this processor now runs on: `base` for the
 /// overflow check, and `top` in `TSS.RSP0` and `Private.kernel_rsp0` so
-/// Ring 3 interrupts, exceptions, and `syscall` land on this thread's stack.
-pub fn set_kernel_stack(base: u64, top: u64) {
+/// Ring 3 interrupts, exceptions, and `syscall` land on this thread's stack (`ARCH-4`).
+///
+/// # Safety
+/// `[base, top)` must be a mapped, 16-byte-aligned kernel stack exclusively
+/// owned by the running thread on this processor.
+pub unsafe fn set_kernel_stack(base: u64, top: u64) {
     let priv_ = private();
     priv_.stack_base.store(base, Ordering::Relaxed);
     priv_.kernel_rsp0.store(top, Ordering::Relaxed);
@@ -464,7 +481,14 @@ pub fn irql() -> u8 {
 /// `nomem`: what is done at a raised IRQL (a lock's record, a
 /// processor's own state) must not be moved across the change by the
 /// compiler.
-pub fn set_irql(level: u8) {
+/// Set the current processor's hardware IRQL (`CR8`) without checking direction
+/// or guard ordering (`ARCH-15`).
+///
+/// # Safety
+/// Direct calls bypass `ke::irql`'s direction and LIFO guard checks; callers
+/// must use `ke::irql::{raise_to, at, raise, lower}` unless implementing the
+/// `ke` IRQL/dispatcher/wait core or fatal bugcheck stop.
+pub unsafe fn set_irql(level: u8) {
     // SAFETY: CR8 only holds the task priority; any value up to 15 is
     // valid.
     unsafe { core::arch::asm!("mov cr8, {}", in(reg) u64::from(level), options(nostack)) };

@@ -27,7 +27,7 @@ pub unsafe fn query_information_object(
     class: u32,
     output: &mut [u8],
 ) -> Result<IoResult, IoError> {
-    let out = Buffer::of(output);
+    let out = Buffer::of_mut(output);
     // SAFETY: take a reference consumed by `send_referenced`; `output` lives until wait.
     unsafe {
         object::reference(file.cast());
@@ -226,7 +226,7 @@ pub fn query_volume_information(
     class: u32,
     output: &mut [u8],
 ) -> Result<IoResult, IoError> {
-    query_volume_information_as(handle, class, Buffer::of(output), KERNEL_MODE)
+    query_volume_information_as(handle, class, Buffer::of_mut(output), KERNEL_MODE)
 }
 
 /// As [`query_volume_information`], on behalf of `mode`.
@@ -263,13 +263,9 @@ pub fn query_volume_information_as(
         };
         let payload = [dev_type, chars];
         // SAFETY: `capture::write` probes and writes `output` per `mode`.
-        if let Err(st) = unsafe {
-            crate::svc::capture::write(
-                core::ptr::with_exposed_provenance_mut::<[u32; 2]>(output.address),
-                payload,
-                mode,
-            )
-        } {
+        let wres =
+            unsafe { crate::svc::capture::write(output.ptr().cast::<[u32; 2]>(), payload, mode) };
+        if let Err(st) = wres {
             return Err(IoError::Refused(st));
         }
         return Ok(IoResult {
@@ -572,10 +568,7 @@ pub fn query_ea_as(
 /// validated EA buffer (avoiding user-mode TOCTOU).
 pub fn set_ea_captured(handle: u64, data: &[u8], mode: i8) -> Result<IoResult, IoError> {
     const FILE_WRITE_EA: u32 = 0x0010;
-    let input = Buffer {
-        address: data.as_ptr().addr(),
-        len: data.len(),
-    };
+    let input = Buffer::of(data);
     // SAFETY: `data` is a live kernel slice owned by the caller across `wait`.
     let pending = unsafe {
         send(
@@ -644,10 +637,7 @@ pub fn query_quota_as(
 /// Set quota information (`IRP_MJ_SET_QUOTA`) using an already-captured and
 /// validated quota buffer (avoiding user-mode TOCTOU).
 pub fn set_quota_captured(handle: u64, data: &[u8], mode: i8) -> Result<IoResult, IoError> {
-    let input = Buffer {
-        address: data.as_ptr().addr(),
-        len: data.len(),
-    };
+    let input = Buffer::of(data);
     // SAFETY: `data` is a live kernel slice owned by the caller across `wait`.
     let pending = unsafe {
         send(
@@ -686,7 +676,7 @@ pub fn query_directory(
             file_name,
             flags,
             file_index,
-            Buffer::of(output),
+            Buffer::of_mut(output),
             KERNEL_MODE,
         )
     }
@@ -761,7 +751,7 @@ pub unsafe fn query_directory_as(
 /// completion.
 pub fn query_information(handle: u64, class: u32, output: &mut [u8]) -> Result<IoResult, IoError> {
     // SAFETY: `output` is a valid kernel slice borrowed until return.
-    unsafe { query_information_as(handle, class, Buffer::of(output), KERNEL_MODE) }
+    unsafe { query_information_as(handle, class, Buffer::of_mut(output), KERNEL_MODE) }
 }
 
 /// Mode-aware [`query_information`] on behalf of `mode`.

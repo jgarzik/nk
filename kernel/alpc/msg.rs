@@ -3,15 +3,15 @@
 
 use super::attr::{CapturedSendAttrs, capture_send_attrs, write_recv_attrs};
 use super::{
-    AlpcPort, KernelMessage, KernelReplyOutcome, MAX_INLINE_MSG, ReadyWake, STATE, SendRef,
-    WaiterEvent, alpc_err, capture_current_sender, current_ids, lookup_delivered_sender,
+    AlpcPort, KernelMessage, KernelReplyOutcome, MAX_INLINE_MSG, ReadyWake, STATE, WaiterEvent,
+    alpc_err, capture_current_sender, current_ids, lookup_delivered_sender,
     record_delivered_sender, ref_port, release_delivered_reply, release_handle_transfer,
     release_handle_transfers, remove_delivered_sender, remove_delivered_sender_if_owned,
 };
 use crate::ob::handle;
 use crate::ob::object::ObRef;
 use crate::ps;
-use crate::svc::capture::{self, CallerIn, CallerInOut, CallerInOutBuf, CallerOut};
+use crate::svc::capture::{Requestor, UserIn, UserInOut, UserInOutBuf, UserOut, UserOutBuf};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -23,31 +23,94 @@ use nk_ntabi::status::*;
 use nk_ntabi::user::CLIENT_ID;
 use nk_ob::handles::Attributes;
 
-/// Capture an incoming `PORT_MESSAGE` + payload bytes from caller memory.
+/// Validate `PORT_MESSAGE` header lengths after single-fetch capture.
+fn validate_port_message_header(hdr: &PORT_MESSAGE) -> Result<(), NTSTATUS> {
+    let data_len = usize::from(hdr.DataLength);
+    let total_len = usize::from(hdr.TotalLength);
+    if total_len < size_of::<PORT_MESSAGE>() || data_len > MAX_INLINE_MSG {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    if data_len > 0 {
+        let end = size_of::<PORT_MESSAGE>()
+            .checked_add(data_len)
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+        if end > total_len {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+    }
+    Ok(())
+}
+
+/// Capture an incoming read-only `PORT_MESSAGE` + payload bytes from caller memory.
 pub(super) fn capture_port_message(
-    msg: CallerIn<PORT_MESSAGE>,
+    msg: UserIn<'_, PORT_MESSAGE>,
 ) -> Result<(PORT_MESSAGE, Vec<u8>), NTSTATUS> {
-    msg.read_with_payload(MAX_INLINE_MSG)
+    let (hdr, payload) = msg.capture_port_message(MAX_INLINE_MSG)?;
+    validate_port_message_header(&hdr)?;
+    Ok((hdr, payload))
+}
+
+/// Capture an incoming read-write `PORT_MESSAGE` + payload bytes from caller
+/// memory, returning a write-only [`UserOutBuf`] over the header for echoing
+/// back `MessageId`.
+pub(super) fn capture_port_message_for_write<'s>(
+    msg: UserInOut<'s, PORT_MESSAGE>,
+) -> Result<(PORT_MESSAGE, Vec<u8>, UserOutBuf<'s>), NTSTATUS> {
+    let (hdr, payload, out) = msg.capture_port_message_for_write(MAX_INLINE_MSG)?;
+    validate_port_message_header(&hdr)?;
+    Ok((hdr, payload, out))
+}
+
+/// Caller send-message input for [`send_wait_receive_core`]: either read-only
+/// (legacy LPC services) or read-write (`NtAlpcSendWaitReceivePort`, which
+/// echoes back `MessageId`).
+pub(super) enum SendMsg<'s> {
+    In(UserIn<'s, PORT_MESSAGE>),
+    InOut(UserInOut<'s, PORT_MESSAGE>),
+}
+
+impl<'s> SendMsg<'s> {
+    #[inline]
+    fn is_null(&self) -> bool {
+        match self {
+            Self::In(m) => m.is_null(),
+            Self::InOut(m) => m.is_null(),
+        }
+    }
+
+    #[inline]
+    fn capture(self) -> Result<(PORT_MESSAGE, Vec<u8>, Option<UserOutBuf<'s>>), NTSTATUS> {
+        match self {
+            Self::In(m) => {
+                let (hdr, payload) = capture_port_message(m)?;
+                Ok((hdr, payload, None))
+            }
+            Self::InOut(m) => {
+                let (hdr, payload, out) = capture_port_message_for_write(m)?;
+                Ok((hdr, payload, Some(out)))
+            }
+        }
+    }
 }
 
 /// Write a `PORT_MESSAGE` + payload into caller memory (checking optional
 /// `buffer_length` in/out parameter).
 pub(super) fn write_port_message(
-    dst: CallerOut<PORT_MESSAGE>,
-    buf_len: CallerInOut<usize>,
+    dst: UserOut<'_, PORT_MESSAGE>,
+    buf_len: UserInOut<'_, usize>,
     msg: &KernelMessage,
 ) -> Result<(), NTSTATUS> {
     let needed = size_of::<PORT_MESSAGE>() + msg.payload.len();
-    if !buf_len.is_null() {
-        let avail = buf_len.read()?;
-        if avail < needed {
-            let _ = buf_len.write(needed);
-            return Err(STATUS_BUFFER_TOO_SMALL);
-        }
+    let (avail_opt, buf_len_out) = buf_len.read_opt_for_write()?;
+    if let Some(avail) = avail_opt
+        && avail < needed
+    {
+        let _ = buf_len_out.write(needed);
+        return Err(STATUS_BUFFER_TOO_SMALL);
     }
     let hdr = PORT_MESSAGE {
-        DataLength: msg.payload.len() as u16,
-        TotalLength: needed as u16,
+        DataLength: u16::try_from(msg.payload.len()).map_err(|_| STATUS_PORT_MESSAGE_TOO_LONG)?,
+        TotalLength: u16::try_from(needed).map_err(|_| STATUS_PORT_MESSAGE_TOO_LONG)?,
         Type: msg.msg_type,
         DataInfoOffset: msg.data_info_offset,
         ClientId: CLIENT_ID {
@@ -58,20 +121,20 @@ pub(super) fn write_port_message(
         _pad: 0,
         ClientViewSizeOrCallbackId: msg.callback_id,
     };
-    dst.write_with_payload(hdr, &msg.payload)?;
-    if !buf_len.is_null() {
-        buf_len.write(needed)?;
+    dst.write_port_message(hdr, &msg.payload)?;
+    if avail_opt.is_some() {
+        buf_len_out.write(needed)?;
     }
     Ok(())
 }
 
 /// Wait until a message arrives in `port_obj`'s inbox (or `timeout` expires).
 pub(super) fn wait_for_inbox_message(
+    rq: &Requestor<'_>,
     port_obj: &ObRef<AlpcPort>,
     port_id: PortId,
     timeout: Option<i64>,
     alertable: bool,
-    mode: i8,
 ) -> Result<KernelMessage, NTSTATUS> {
     let deadline = timeout.map(|due| {
         if due == 0 {
@@ -119,7 +182,7 @@ pub(super) fn wait_for_inbox_message(
                 Err(e) => return Err(alpc_err(e)),
             }
         }
-        let wst = port_obj.wait_ready(deadline, alertable, mode);
+        let wst = port_obj.wait_ready(deadline, alertable, rq.raw_mode());
         if wst != STATUS_SUCCESS {
             return Err(wst);
         }
@@ -131,23 +194,20 @@ pub(super) fn wait_for_inbox_message(
 /// `NtReplyWaitReceivePortEx`, `LpcRequestPort`, and `LpcSendWaitReceivePort`
 /// (without temporary kernel handle round-trips).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn send_wait_receive_core(
+pub(super) fn send_wait_receive_core<'s>(
+    rq: &'s Requestor<'s>,
     port_obj: &ObRef<AlpcPort>,
     port_id: PortId,
     flags: u32,
-    send_message: CallerIn<PORT_MESSAGE>,
-    send_message_attributes: CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
-    receive_message: CallerOut<PORT_MESSAGE>,
-    buffer_length: CallerInOut<usize>,
-    receive_message_attributes: CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
-    timeout: CallerIn<i64>,
-    port_context_out: CallerOut<*mut c_void>,
-) -> NTSTATUS {
-    let mode = send_message.mode();
-    let timeout_val = match timeout.read_opt() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+    send_message: SendMsg<'s>,
+    send_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
+    receive_message: UserOut<'s, PORT_MESSAGE>,
+    buffer_length: UserInOut<'s, usize>,
+    receive_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
+    timeout: UserIn<'s, i64>,
+    port_context_out: UserOut<'s, *mut c_void>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let timeout_val = timeout.read_opt()?;
     let alertable = (flags & ALPC_MSGFLG_WAIT_ALERTABLE) != 0;
     let (pid, tid) = current_ids();
 
@@ -155,20 +215,14 @@ pub(super) fn send_wait_receive_core(
     let mut sync_wait: Option<(MessageId, Arc<WaiterEvent>)> = None;
 
     if !send_message.is_null() {
-        let (hdr, payload) = match capture_port_message(send_message) {
-            Ok(r) => r,
-            Err(st) => return st,
-        };
+        let (hdr, payload, mut send_out) = send_message.capture()?;
         let CapturedSendAttrs {
             view: view_tx,
             handle: handle_tx,
             extra_handles: extra_handles_tx,
             msg_ctx,
             sec_override,
-        } = match capture_send_attrs(port_id, send_message_attributes.as_in()) {
-            Ok(a) => a,
-            Err(st) => return st,
-        };
+        } = capture_send_attrs(rq, port_id, send_message_attributes)?;
 
         let low_type = hdr.Type & 0xFF;
         let is_release_delivered = hdr.MessageId != 0
@@ -226,7 +280,7 @@ pub(super) fn send_wait_receive_core(
                         release_handle_transfer(ht);
                     }
                     release_handle_transfers(unused_extra);
-                    return alpc_err(e);
+                    return Err(alpc_err(e));
                 }
             };
             remove_delivered_sender(hdr.MessageId);
@@ -257,7 +311,7 @@ pub(super) fn send_wait_receive_core(
             // - Otherwise `caller_eff_level` caps the port's configured level.
             let (max_imp, imp_override) = if let Some((sec_tok, imp, from_ctx)) = sec_override {
                 if let Some(t) = sec_tok {
-                    sender_snap.token = Some(SendRef::from_obref(t));
+                    sender_snap.token = Some(t);
                 }
                 let clamped = if from_ctx {
                     imp.min(3)
@@ -272,7 +326,7 @@ pub(super) fn send_wait_receive_core(
 
             let send_res = {
                 let mut st = STATE.lock();
-                let res = if mode == nk_ntabi::io::KERNEL_MODE {
+                let res = if !rq.is_user() {
                     st.engine.send_message_kernel(
                         port_id,
                         hdr.Type,
@@ -331,20 +385,13 @@ pub(super) fn send_wait_receive_core(
                         release_handle_transfer(ht);
                     }
                     release_handle_transfers(unused_extra);
-                    return alpc_err(e);
+                    return Err(alpc_err(e));
                 }
             };
             // Echo the kernel-assigned `MessageId` back into `send_message`
             // (matching Windows `AlpcpSendMessage`, needed for async RPC tracking).
-            if expects_reply {
-                let msg_id_ptr = send_message
-                    .as_raw()
-                    .cast::<u8>()
-                    .wrapping_add(core::mem::offset_of!(PORT_MESSAGE, MessageId))
-                    .cast::<u32>()
-                    .cast_mut();
-                // SAFETY: fault-protected write; ignore if caller passed read-only buffer.
-                let _ = unsafe { capture::write(msg_id_ptr, msg_id.0, mode) };
+            if expects_reply && let Some(ref mut out_buf) = send_out {
+                let _ = out_buf.write_at(core::mem::offset_of!(PORT_MESSAGE, MessageId), msg_id.0);
             }
             ready_wake.fire();
             if let Some(w) = waiter {
@@ -354,13 +401,13 @@ pub(super) fn send_wait_receive_core(
     }
 
     if receive_message.is_null() {
-        return STATUS_SUCCESS;
+        return Ok(STATUS_SUCCESS);
     }
 
     // Receive path: either wait for our synchronous reply, or dequeue the next
     // message from `port_id`'s inbox.
     let (mut delivered, from_inbox) = if let Some((msg_id, waiter)) = sync_wait {
-        let wst = waiter.wait_until(timeout_val, alertable, mode);
+        let wst = waiter.wait_until(timeout_val, alertable, rq.raw_mode());
         let (outcome, abandoned, abandoned_waiter) = {
             let mut st = STATE.lock();
             if wst == STATUS_SUCCESS {
@@ -380,29 +427,31 @@ pub(super) fn send_wait_receive_core(
                 drop(m.sender);
             }
             remove_delivered_sender(msg_id.0);
-            return if wst != STATUS_SUCCESS {
+            return Err(if wst != STATUS_SUCCESS {
                 wst
             } else {
                 STATUS_PORT_DISCONNECTED
-            };
+            });
         }
         match outcome {
             Some(KernelReplyOutcome::Replied(msg)) => (msg, false),
-            Some(KernelReplyOutcome::Canceled) => return STATUS_CANCELLED,
-            Some(KernelReplyOutcome::Disconnected) | Some(_) => return STATUS_PORT_DISCONNECTED,
+            Some(KernelReplyOutcome::Canceled) => return Err(STATUS_CANCELLED),
+            Some(KernelReplyOutcome::Disconnected) | Some(_) => {
+                return Err(STATUS_PORT_DISCONNECTED);
+            }
             None => {
-                return if wst != STATUS_SUCCESS {
+                return Err(if wst != STATUS_SUCCESS {
                     wst
                 } else {
                     STATUS_PORT_DISCONNECTED
-                };
+                });
             }
         }
     } else {
-        match wait_for_inbox_message(port_obj, port_id, timeout_val, alertable, mode) {
-            Ok(msg) => (msg, true),
-            Err(st) => return st,
-        }
+        (
+            wait_for_inbox_message(rq, port_obj, port_id, timeout_val, alertable)?,
+            true,
+        )
     };
 
     if let Err(st) = write_port_message(receive_message, buffer_length, &delivered) {
@@ -413,7 +462,7 @@ pub(super) fn send_wait_receive_core(
             match requeued {
                 None => {
                     port_obj.signal_ready();
-                    return st;
+                    return Err(st);
                 }
                 Some(returned) => {
                     delivered = returned;
@@ -425,7 +474,7 @@ pub(super) fn send_wait_receive_core(
         }
         release_handle_transfers(delivered.extra_handles);
         drop(delivered.sender);
-        return st;
+        return Err(st);
     }
     let cap = delivered.sender.take();
     record_delivered_sender(
@@ -441,118 +490,106 @@ pub(super) fn send_wait_receive_core(
         },
         cap,
     );
-    if let Err(st) = write_recv_attrs(port_id, receive_message_attributes, &delivered) {
-        return st;
-    }
+    write_recv_attrs(rq, port_id, receive_message_attributes, &delivered)?;
     let _ = port_context_out.write_opt(core::ptr::with_exposed_provenance_mut(
         delivered.port_context,
     ));
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtAlpcSendWaitReceivePort` (8 args, 4 stack): send an optional message
 /// (new request, datagram, or reply to a pending request) and/or receive the
 /// reply or next incoming message on `port_handle`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn alpc_send_wait_receive_port(
+pub(crate) fn alpc_send_wait_receive_port<'s>(
+    rq: &'s Requestor<'s>,
     port_handle: Handle,
     flags: u32,
-    send_message: CallerIn<PORT_MESSAGE>,
-    send_message_attributes: CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
-    receive_message: CallerOut<PORT_MESSAGE>,
-    buffer_length: CallerInOut<usize>,
-    receive_message_attributes: CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
-    timeout: CallerIn<i64>,
-) -> NTSTATUS {
-    let mode = send_message.mode();
-    let (port_obj, port_id) = match ref_port(port_handle, mode) {
-        Ok(r) => r,
-        Err(st) => return st,
-    };
+    send_message: UserInOut<'s, PORT_MESSAGE>,
+    send_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
+    receive_message: UserOut<'s, PORT_MESSAGE>,
+    buffer_length: UserInOut<'s, usize>,
+    receive_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
+    timeout: UserIn<'s, i64>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let (port_obj, port_id) = ref_port(rq, port_handle)?;
     send_wait_receive_core(
+        rq,
         &port_obj,
         port_id,
         flags,
-        send_message,
+        SendMsg::InOut(send_message),
         send_message_attributes,
         receive_message,
         buffer_length,
         receive_message_attributes,
         timeout,
-        CallerOut::null(mode),
+        UserOut::null(rq),
     )
 }
 
 /// `NtAlpcCancelMessage`: cancel a pending message named in `message_context`.
 pub(crate) fn alpc_cancel_message(
+    rq: &Requestor<'_>,
     port_handle: Handle,
     _flags: u32,
-    message_context: CallerInOut<ALPC_CONTEXT_ATTR>,
-) -> NTSTATUS {
-    let mode = message_context.mode();
-    let Ok((_port_obj, port_id)) = ref_port(port_handle, mode) else {
-        return STATUS_INVALID_PORT_HANDLE;
+    message_context: UserInOut<'_, ALPC_CONTEXT_ATTR>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let Ok((_port_obj, port_id)) = ref_port(rq, port_handle) else {
+        return Err(STATUS_INVALID_PORT_HANDLE);
     };
     if message_context.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let ctx = match message_context.read() {
-        Ok(c) => c,
-        Err(st) => return st,
-    };
+    let ctx = message_context.read()?;
     let (rw, dropped_handles, dropped_senders) = {
         let mut st = STATE.lock();
         match st.engine.cancel_message(port_id, MessageId(ctx.MessageId)) {
             Ok((w, handles, senders)) => (ReadyWake::prepare(&st, w), handles, senders),
-            Err(e) => return alpc_err(e),
+            Err(e) => return Err(alpc_err(e)),
         }
     };
     drop(dropped_senders);
     remove_delivered_sender(ctx.MessageId);
     release_handle_transfers(dropped_handles);
     rw.fire();
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtAlpcQueryInformationMessage` (6 args, 2 stack).
 pub(crate) fn alpc_query_information_message(
+    rq: &Requestor<'_>,
     port_handle: Handle,
-    port_message: CallerIn<PORT_MESSAGE>,
+    port_message: UserIn<'_, PORT_MESSAGE>,
     message_information_class: u32,
-    message_information: CallerInOutBuf,
+    message_information: UserInOutBuf<'_>,
     length: u32,
-    return_length: CallerOut<u32>,
-) -> NTSTATUS {
-    let mode = port_message.mode();
-    let Ok((_obj, port_id)) = ref_port(port_handle, mode) else {
-        return STATUS_INVALID_PORT_HANDLE;
+    return_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let Ok((_obj, port_id)) = ref_port(rq, port_handle) else {
+        return Err(STATUS_INVALID_PORT_HANDLE);
     };
     if port_message.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let hdr = match port_message.read() {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
+    let hdr = port_message.read()?;
     let Some(sender) = lookup_delivered_sender(port_id, hdr.MessageId) else {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     };
     match message_information_class {
         ALPC_MESSAGE_TOKEN_MODIFIED_ID_INFORMATION => {
             let needed = 8u32;
             let _ = return_length.write_opt(needed);
             if length < needed || message_information.is_null() {
-                return STATUS_BUFFER_TOO_SMALL;
+                return Err(STATUS_BUFFER_TOO_SMALL);
             }
-            match message_information.write(1u64) {
-                Ok(()) => STATUS_SUCCESS,
-                Err(st) => st,
-            }
+            message_information.into_out().write(1u64)?;
+            Ok(STATUS_SUCCESS)
         }
         ALPC_MESSAGE_SID_INFORMATION => {
             // Return the authenticated sender's actual user SID (`ALPC-2`).
             let Some(tok_ref) = sender.sender_token else {
-                return STATUS_NO_TOKEN;
+                return Err(STATUS_NO_TOKEN);
             };
             // SAFETY: `tok_ref` holds a live reference to the sender's `TOKEN_TYPE`.
             let sid = unsafe { &*tok_ref.body().cast::<crate::se::token::TokenBody>() }
@@ -560,38 +597,33 @@ pub(crate) fn alpc_query_information_message(
                 .user
                 .sid
                 .clone();
-            let _ = return_length.write_opt(sid.len() as u32);
+            let sid_len = u32::try_from(sid.len()).unwrap_or(u32::MAX);
+            let _ = return_length.write_opt(sid_len);
             if (length as usize) < sid.len() || message_information.is_null() {
-                return STATUS_BUFFER_TOO_SMALL;
+                return Err(STATUS_BUFFER_TOO_SMALL);
             }
-            match message_information.copy_from_slice(&sid) {
-                Ok(()) => STATUS_SUCCESS,
-                Err(st) => st,
-            }
+            message_information.into_out().copy_from_slice(&sid)?;
+            Ok(STATUS_SUCCESS)
         }
         ALPC_MESSAGE_HANDLE_INFORMATION => {
-            let needed = size_of::<ALPC_MESSAGE_HANDLE_INFO>() as u32;
+            let needed = u32::try_from(size_of::<ALPC_MESSAGE_HANDLE_INFO>()).unwrap_or(u32::MAX);
             let _ = return_length.write_opt(needed);
             if length < needed || message_information.is_null() {
-                return STATUS_BUFFER_TOO_SMALL;
+                return Err(STATUS_BUFFER_TOO_SMALL);
             }
-            let mut req = match message_information.read::<ALPC_MESSAGE_HANDLE_INFO>() {
-                Ok(r) => r,
-                Err(st) => return st,
-            };
+            let (mut req, mut out) =
+                message_information.read_for_write::<ALPC_MESSAGE_HANDLE_INFO>()?;
             let Some(&dh) = sender.handles.get(req.Index as usize) else {
-                return STATUS_NO_MORE_ENTRIES;
+                return Err(STATUS_NO_MORE_ENTRIES);
             };
             req.Flags = 0;
-            req.Handle = dh.handle as u32;
+            req.Handle = u32::try_from(dh.handle).map_err(|_| STATUS_INVALID_HANDLE)?;
             req.ObjectType = dh.object_type;
             req.GrantedAccess = dh.granted_access;
-            match message_information.write(req) {
-                Ok(()) => STATUS_SUCCESS,
-                Err(st) => st,
-            }
+            out.write(req)?;
+            Ok(STATUS_SUCCESS)
         }
-        _ => STATUS_INVALID_INFO_CLASS,
+        _ => Err(STATUS_INVALID_INFO_CLASS),
     }
 }
 
@@ -599,33 +631,31 @@ pub(crate) fn alpc_query_information_message(
 /// respecting both the sender's clamped impersonation level and the server's
 /// `SeImpersonatePrivilege` / `SeTokenCanImpersonate` cap (`SEC-1`).
 pub(crate) fn alpc_impersonate_client_of_port(
+    rq: &Requestor<'_>,
     port_handle: Handle,
-    message: CallerIn<PORT_MESSAGE>,
+    message: UserIn<'_, PORT_MESSAGE>,
     _flags: u32,
-) -> NTSTATUS {
-    let mode = message.mode();
-    let Ok((_obj, port_id)) = ref_port(port_handle, mode) else {
-        return STATUS_INVALID_PORT_HANDLE;
+) -> Result<NTSTATUS, NTSTATUS> {
+    let Ok((_obj, port_id)) = ref_port(rq, port_handle) else {
+        return Err(STATUS_INVALID_PORT_HANDLE);
     };
     if message.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let hdr = match message.read() {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
+    let hdr = message.read()?;
     let Some(sender) = lookup_delivered_sender(port_id, hdr.MessageId) else {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     };
     if sender.impersonation_level == 0 {
         // `SecurityAnonymous`: impersonate the anonymous token while honoring
         // caller `PreviousMode` (refusing restricted user-mode processes, `SEC-9`).
-        return crate::se::impersonate::NtImpersonateAnonymousToken(
+        return crate::se::impersonate::impersonate_anonymous_token(
+            rq,
             nk_ntabi::ob::Handle::CURRENT_THREAD,
         );
     }
     let Some(tok_ref) = sender.sender_token else {
-        return STATUS_NO_TOKEN;
+        return Err(STATUS_NO_TOKEN);
     };
     let requested = sender
         .impersonation_level
@@ -639,14 +669,14 @@ pub(crate) fn alpc_impersonate_client_of_port(
             cur_thread,
             tok_ref.body().cast(),
             requested,
-            mode,
+            rq.raw_mode(),
         )
     };
     // SAFETY: current thread and send-time snapshotted `tok_ref` are live;
     // `PsImpersonateClient` takes its own reference (`SEC-8`). Pass
     // `copy_on_open = 1` so `NtOpenThreadToken` duplicates a captured primary
     // token into a `TokenType::Impersonation` token (required by `NtAccessCheck`).
-    unsafe {
+    let st = unsafe {
         crate::se::impersonate::PsImpersonateClient(
             cur_thread.cast(),
             tok_ref.body().cast(),
@@ -654,55 +684,55 @@ pub(crate) fn alpc_impersonate_client_of_port(
             0,
             level,
         )
+    };
+    if st == STATUS_SUCCESS {
+        Ok(st)
+    } else {
+        Err(st)
     }
 }
 
 /// `NtAlpcImpersonateClientContainerOfPort`: impersonate the client container
 /// (delegates to client impersonation in NK's single host silo).
 pub(crate) fn alpc_impersonate_client_container_of_port(
+    rq: &Requestor<'_>,
     port_handle: Handle,
-    message: CallerIn<PORT_MESSAGE>,
+    message: UserIn<'_, PORT_MESSAGE>,
     flags: u32,
-) -> NTSTATUS {
-    alpc_impersonate_client_of_port(port_handle, message, flags)
+) -> Result<NTSTATUS, NTSTATUS> {
+    alpc_impersonate_client_of_port(rq, port_handle, message, flags)
 }
 
 /// `NtAlpcOpenSenderProcess` (6 args, 2 stack): open a handle to the process
 /// that sent `port_message`.
 pub(crate) fn alpc_open_sender_process(
-    process_handle: CallerOut<Handle>,
+    rq: &Requestor<'_>,
+    process_handle: UserOut<'_, Handle>,
     port_handle: Handle,
-    port_message: CallerIn<PORT_MESSAGE>,
+    port_message: UserIn<'_, PORT_MESSAGE>,
     _flags: u32,
     desired_access: u32,
-    _object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
-) -> NTSTATUS {
-    let mode = process_handle.mode();
-    let Ok((_obj, port_id)) = ref_port(port_handle, mode) else {
-        return STATUS_INVALID_PORT_HANDLE;
+    _object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let Ok((_obj, port_id)) = ref_port(rq, port_handle) else {
+        return Err(STATUS_INVALID_PORT_HANDLE);
     };
     if port_message.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let hdr = match port_message.read() {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
+    let hdr = port_message.read()?;
     let Some(sender) = lookup_delivered_sender(port_id, hdr.MessageId) else {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     };
     let Some(held) = sender.sender_process else {
-        return STATUS_INVALID_CID;
+        return Err(STATUS_INVALID_CID);
     };
     // SAFETY: `held` keeps the send-time snapshotted `EPROCESS` alive (`SEC-8`).
     let granted =
-        match unsafe { ps::check_process_or_thread_access(held.body(), desired_access, mode) } {
-            Ok(g) => g,
-            Err(st) => return st,
-        };
-    let kernel_handle = !capture::is_user(mode);
+        unsafe { ps::check_process_or_thread_access(held.body(), desired_access, rq.raw_mode()) }?;
+    let kernel_handle = !rq.is_user();
     // SAFETY: `held` keeps `EPROCESS` alive.
-    let h = match unsafe {
+    let h = unsafe {
         handle::open_with(
             held.body(),
             granted,
@@ -712,54 +742,45 @@ pub(crate) fn alpc_open_sender_process(
             },
             kernel_handle,
         )
-    } {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
+    }?;
     if let Err(st) = process_handle.write(Handle::from_u64(h)) {
-        let _ = handle::close_for(h, capture::handle_mode(mode));
-        return st;
+        let _ = handle::close_for(h, rq.handle_mode());
+        return Err(st);
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtAlpcOpenSenderThread` (6 args, 2 stack): open a handle to the thread
 /// that sent `port_message`.
 pub(crate) fn alpc_open_sender_thread(
-    thread_handle: CallerOut<Handle>,
+    rq: &Requestor<'_>,
+    thread_handle: UserOut<'_, Handle>,
     port_handle: Handle,
-    port_message: CallerIn<PORT_MESSAGE>,
+    port_message: UserIn<'_, PORT_MESSAGE>,
     _flags: u32,
     desired_access: u32,
-    _object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
-) -> NTSTATUS {
-    let mode = thread_handle.mode();
-    let Ok((_obj, port_id)) = ref_port(port_handle, mode) else {
-        return STATUS_INVALID_PORT_HANDLE;
+    _object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let Ok((_obj, port_id)) = ref_port(rq, port_handle) else {
+        return Err(STATUS_INVALID_PORT_HANDLE);
     };
     if port_message.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let hdr = match port_message.read() {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
+    let hdr = port_message.read()?;
     let Some(sender) = lookup_delivered_sender(port_id, hdr.MessageId) else {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     };
     let Some(held) = sender.sender_thread else {
-        return STATUS_INVALID_CID;
+        return Err(STATUS_INVALID_CID);
     };
     // SAFETY: `held` keeps the send-time snapshotted `ETHREAD` alive; includes
     // `SeDebugPrivilege` bypass matching `NtAlpcOpenSenderProcess` (`SEC-8`).
     let granted =
-        match unsafe { ps::check_process_or_thread_access(held.body(), desired_access, mode) } {
-            Ok(g) => g,
-            Err(st) => return st,
-        };
-    let kernel_handle = !capture::is_user(mode);
+        unsafe { ps::check_process_or_thread_access(held.body(), desired_access, rq.raw_mode()) }?;
+    let kernel_handle = !rq.is_user();
     // SAFETY: `held` keeps `ETHREAD` alive.
-    let h = match unsafe {
+    let h = unsafe {
         handle::open_with(
             held.body(),
             granted,
@@ -769,13 +790,10 @@ pub(crate) fn alpc_open_sender_thread(
             },
             kernel_handle,
         )
-    } {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
+    }?;
     if let Err(st) = thread_handle.write(Handle::from_u64(h)) {
-        let _ = handle::close_for(h, capture::handle_mode(mode));
-        return st;
+        let _ = handle::close_for(h, rq.handle_mode());
+        return Err(st);
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }

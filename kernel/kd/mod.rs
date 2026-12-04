@@ -241,7 +241,8 @@ pub fn print(args: fmt::Arguments<'_>) {
     // What the stopping processor prints, a driver's bugcheck callback
     // included, goes out whoever held the console.
     if stopping_here() {
-        return print_forced(args);
+        // SAFETY: `stopping_here()` proves this CPU is the sole stopping processor.
+        return unsafe { print_forced(args) };
     }
     CONSOLE.lock().write_fmt(args);
 }
@@ -250,15 +251,20 @@ pub fn print(args: fmt::Arguments<'_>) {
 /// sink only, avoiding flooding the GOP framebuffer at `HIGH_LEVEL`.
 pub fn print_serial(args: fmt::Arguments<'_>) {
     if stopping_here() {
-        return print_forced(args);
+        // SAFETY: `stopping_here()` proves this CPU is the sole stopping processor.
+        return unsafe { print_forced(args) };
     }
     CONSOLE.lock().write_fmt_uart_only(args);
 }
 
 /// Print on the way to stopping the system: the error may have struck
 /// while printing, so the console is taken anyway.
-fn print_forced(args: fmt::Arguments<'_>) {
-    CONSOLE.force_lock().write_fmt_forced(args);
+///
+/// # Safety
+/// Caller must be the sole stopping processor in [`stop`].
+unsafe fn print_forced(args: fmt::Arguments<'_>) {
+    // SAFETY: per caller contract, all other CPUs are stopped.
+    unsafe { CONSOLE.force_lock() }.write_fmt_forced(args);
 }
 
 /// Print a line on the diagnostic console.
@@ -310,7 +316,8 @@ pub fn bugcheck_with(data: [usize; 5], why: fmt::Arguments<'_>) -> ! {
 /// Windows' screen does: a callback that goes wrong cannot lose it.
 fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
     // From here this processor is where it is, and nothing interrupts.
-    arch::set_irql(crate::ke::irql::HIGH_LEVEL);
+    // SAFETY: fatal bugcheck stop; raising to `HIGH_LEVEL` never returns.
+    unsafe { arch::set_irql(crate::ke::irql::HIGH_LEVEL) };
     let here = crate::ke::pcr::current_processor() + 1;
     match STOPPER.compare_exchange(0, here, Ordering::SeqCst, Ordering::SeqCst) {
         Ok(_) => {}
@@ -320,8 +327,11 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
         // idempotent and fault-safe, ensuring a secondary error before reclaim
         // still reaches GOP while a VRAM fault inside reclaim skips GOP.
         Err(stopper) if stopper == here => {
-            CONSOLE.force_lock().on_bugcheck_forced();
-            print_forced(format_args!("\na second error while stopping: {why}\n"));
+            // SAFETY: this CPU is already the sole stopping processor.
+            unsafe {
+                CONSOLE.force_lock().on_bugcheck_forced();
+                print_forced(format_args!("\na second error while stopping: {why}\n"));
+            }
             if BUGCHECK_HALT.load(Ordering::Relaxed) {
                 halt()
             }
@@ -352,9 +362,12 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
     if let Some(data) = data {
         crate::ke::bugcheck::record(data);
     }
-    CONSOLE.force_lock().on_bugcheck_forced();
-    print_forced(format_args!("\nBUGCHECK: {why}\n"));
-    dump_fatal_stack();
+    // SAFETY: every other online CPU has been sent the stop NMI/IPI and waited on.
+    unsafe {
+        CONSOLE.force_lock().on_bugcheck_forced();
+        print_forced(format_args!("\nBUGCHECK: {why}\n"));
+        dump_fatal_stack();
+    }
     // SAFETY: this processor alone runs, at HIGH_LEVEL, and gets here
     // once.
     unsafe { crate::ke::bugcheck::run_callbacks() };
@@ -401,7 +414,10 @@ pub fn dump_stack_trace(prefix: &str) {
 /// Print up to 10 resolved return addresses (`image+0xRVA`) scanned from the
 /// stopping processor's current stack page. Never faults and avoids printing
 /// the word "BUGCHECK" so negative test judges match only the stop line.
-fn dump_fatal_stack() {
+///
+/// # Safety
+/// Caller must be the sole stopping processor in [`stop`].
+unsafe fn dump_fatal_stack() {
     let sp = arch::stack_pointer();
     let start = (sp + 7) & !7;
     // Stay strictly within the current 4 KiB page so we cannot trigger a
@@ -410,21 +426,26 @@ fn dump_fatal_stack() {
     let mut printed = 0usize;
     let mut p = start;
     while p + 8 <= end && printed < 10 {
-        // SAFETY: `p` is 8-byte aligned within the live current stack page.
+        // SAFETY: `p` is 8-byte aligned within the live current stack page, and
+        // per caller contract all other CPUs are stopped.
         let word = unsafe { (p as *const u64).read_volatile() };
         if word >= 0xFFFF_8000_0000_0000
-            && let Some(loc) = crate::ldr::try_locate_fatal(word)
+            // SAFETY: per caller contract, all other CPUs are stopped.
+            && let Some(loc) = unsafe { crate::ldr::try_locate_fatal(word) }
         {
             if printed == 0 {
-                print_forced(format_args!("STACK:"));
+                // SAFETY: per caller contract.
+                unsafe { print_forced(format_args!("STACK:")) };
             }
-            print_forced(format_args!(" {loc}"));
+            // SAFETY: per caller contract.
+            unsafe { print_forced(format_args!(" {loc}")) };
             printed += 1;
         }
         p += 8;
     }
     if printed > 0 {
-        print_forced(format_args!("\n"));
+        // SAFETY: per caller contract, this CPU is the sole stopping processor.
+        unsafe { print_forced(format_args!("\n")) };
     }
 }
 
@@ -454,13 +475,11 @@ pub fn halt() -> ! {
 // ---- NT debug / native console system services (`ARCH-C4`) ------------------
 
 /// `NtDisplayString`: print a native user-mode UTF-16 message to the diagnostic console.
-pub fn display_string(
-    string: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
-) -> nk_ntabi::status::NTSTATUS {
-    let wide = match string.capture_unicode_string() {
-        Ok(w) => w,
-        Err(st) => return st,
-    };
+pub(crate) fn display_string(
+    _rq: &crate::svc::capture::Requestor<'_>,
+    string: crate::svc::capture::UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+    let wide = string.capture_unicode_string()?;
     let text: alloc::string::String = char::decode_utf16(wide.iter().copied())
         .map(|r| r.unwrap_or('?'))
         .filter(|&c| c != '\r')
@@ -468,63 +487,70 @@ pub fn display_string(
     if !text.is_empty() {
         print(format_args!("{text}"));
     }
-    nk_ntabi::status::STATUS_SUCCESS
+    Ok(nk_ntabi::status::STATUS_SUCCESS)
 }
 
 /// `NtDrawText`: draw native boot-time text (routed to the diagnostic console via `display_string`).
-pub fn draw_text(
-    text: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
-) -> nk_ntabi::status::NTSTATUS {
-    display_string(text)
+pub(crate) fn draw_text(
+    rq: &crate::svc::capture::Requestor<'_>,
+    text: crate::svc::capture::UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+    display_string(rq, text)
 }
 
 /// `NtQueryDebugFilterState`: report whether debug output is enabled for
 /// `(component_id, level)` via the kernel's `DbgPrintEx` filter masks.
-#[allow(non_snake_case)]
-pub extern "C" fn NtQueryDebugFilterState(
+pub(crate) fn query_debug_filter_state(
+    rq: &crate::svc::capture::Requestor<'_>,
     component_id: u32,
     level: u32,
-) -> nk_ntabi::status::NTSTATUS {
-    if dbgprint_user() && crate::svc::capture::is_user(crate::svc::capture::mode()) {
-        return 1;
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+    if dbgprint_user() && rq.is_user() {
+        return Ok(1);
     }
-    i32::from(crate::rtl::print::debug_filter_passes(component_id, level))
+    Ok(i32::from(crate::rtl::print::debug_filter_passes(
+        component_id,
+        level,
+    )))
 }
 
 /// `NtSetDebugFilterState`: update the kernel's `DbgPrintEx` filter mask for
 /// `(component_id, level)`. User-mode callers require `SeDebugPrivilege`.
-#[allow(non_snake_case)]
-pub extern "C" fn NtSetDebugFilterState(
+pub(crate) fn set_debug_filter_state(
+    rq: &crate::svc::capture::Requestor<'_>,
     component_id: u32,
     level: u32,
     state: u8,
-) -> nk_ntabi::status::NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if crate::svc::capture::is_user(mode) {
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+    if rq.is_user() {
         let ok = crate::se::access::SeSinglePrivilegeCheck(
             nk_ntabi::se::LUID {
                 LowPart: nk_se::token::SE_DEBUG_PRIVILEGE as u32,
                 HighPart: 0,
             },
-            mode,
+            rq.raw_mode(),
         );
         if ok == 0 {
-            return nk_ntabi::status::STATUS_ACCESS_DENIED;
+            return Err(nk_ntabi::status::STATUS_ACCESS_DENIED);
         }
     }
-    crate::rtl::print::DbgSetDebugFilterState(component_id, level, state)
+    Ok(crate::rtl::print::DbgSetDebugFilterState(
+        component_id,
+        level,
+        state,
+    ))
 }
 
 /// `NtSystemDebugControl` (slot 445, 6 args / 2 stack): no kernel debugger is
 /// attached; returns `STATUS_DEBUGGER_INACTIVE`.
-#[allow(non_snake_case)]
-pub extern "C" fn NtSystemDebugControl(
+pub(crate) fn system_debug_control(
+    _rq: &crate::svc::capture::Requestor<'_>,
     _command: u32,
-    _input_buffer: *const core::ffi::c_void,
+    _input_buffer: crate::svc::capture::Unsupported,
     _input_buffer_length: u32,
-    _output_buffer: *mut core::ffi::c_void,
+    _output_buffer: crate::svc::capture::Unsupported,
     _output_buffer_length: u32,
-    _return_length: *mut u32,
-) -> nk_ntabi::status::NTSTATUS {
-    nk_ntabi::status::STATUS_DEBUGGER_INACTIVE
+    _return_length: crate::svc::capture::Unsupported,
+) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+    Err(nk_ntabi::status::STATUS_DEBUGGER_INACTIVE)
 }

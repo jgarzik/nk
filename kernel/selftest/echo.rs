@@ -3,6 +3,8 @@
 //! `sleepstudyhelper.sys`) through standard root PnP enumeration
 //! (`ROOT\ECHO\0000`).
 
+#![deny(unsafe_code)]
+
 use crate::io::{file, service};
 use crate::ldr;
 use crate::pnp::interface;

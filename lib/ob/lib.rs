@@ -17,9 +17,11 @@
 //! allocated, reached by raw pointer. Nothing else in the crate does.
 
 #![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
 
 extern crate alloc;
 
+#[allow(unsafe_code)]
 pub mod descriptors;
 pub mod handles;
 pub mod header;

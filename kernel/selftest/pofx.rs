@@ -3,7 +3,7 @@
 //! watched.
 
 use super::po::Pair;
-use crate::ke::{self, irql, wait};
+use crate::ke::{self, Rank, SpinLock, irql, wait};
 use crate::mm::pool;
 use crate::po::fx;
 use crate::test::{Group, Report, Slot};
@@ -44,8 +44,7 @@ const CONTEXT: usize = 0x00C0_FFEE;
 const ACTIVE: u32 = 1;
 const IDLE: u32 = 2;
 const ELSEWHERE: u32 = 1 << 31;
-static LOG: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
-static LOGGED: AtomicUsize = AtomicUsize::new(0);
+static LOG: SpinLock<([u32; 16], usize)> = SpinLock::new(Rank::TableLeaf, ([0; 16], 0));
 /// The test's thread.
 static TEST_THREAD: AtomicUsize = AtomicUsize::new(0);
 /// Whether the idle-condition callback completes the transition
@@ -71,21 +70,30 @@ fn log(kind: u32, context: *mut c_void, component: u32) {
     if ke::pcr::current_thread().addr() != TEST_THREAD.load(Ordering::Acquire) {
         what |= ELSEWHERE;
     }
-    let at = LOGGED.fetch_add(1, Ordering::AcqRel);
-    if let Some(slot) = LOG.get(at) {
-        slot.store(what, Ordering::Release);
+    let mut guard = LOG.lock();
+    let (buf, n) = &mut *guard;
+    if *n < buf.len() {
+        buf[*n] = what;
     }
+    *n += 1;
 }
 
 /// What has been logged since the last call.
 fn logged() -> Vec<u32> {
-    let n = LOGGED.swap(0, Ordering::AcqRel).min(LOG.len());
-    LOG[..n].iter().map(|e| e.load(Ordering::Acquire)).collect()
+    let (snapshot, n) = {
+        let mut guard = LOG.lock();
+        let (buf, n) = &mut *guard;
+        let count = (*n).min(buf.len());
+        let snapshot = *buf;
+        *n = 0;
+        (snapshot, count)
+    };
+    snapshot[..n].to_vec()
 }
 
 /// Wait until `count` callbacks have been logged.
 fn await_logged(count: usize) {
-    while LOGGED.load(Ordering::Acquire) < count {
+    while LOG.lock().1 < count {
         // SAFETY: the event the callbacks set, initialised by the test.
         unsafe {
             wait::wait(Some(TOLD.ptr().cast()), None);
@@ -517,13 +525,47 @@ fn active_idle() -> Result<u32, &'static str> {
             if logged() != [event(IDLE, 0, dispatch)] || device.parts()[0] != (0, true) {
                 return Err("a blocking idling returned before the component was idle");
             }
+            // Concurrent async work on component 1 must never hijack a
+            // synchronous idle/activate of an at-rest component 0.
+            fx::PoFxActivateComponent(handle, 0, FLAG_BLOCKING);
+            let _ = logged();
+            for _ in 0..64 {
+                fx::PoFxIdleComponent(handle, 1, FLAG_ASYNC_ONLY);
+                for _ in 0..8 {
+                    fx::PoFxIdleComponent(handle, 0, FLAG_BLOCKING);
+                    if device.parts()[0] != (0, true) {
+                        return Err("concurrent async idle broke blocking idle of component 0");
+                    }
+                    fx::PoFxActivateComponent(handle, 0, FLAG_BLOCKING);
+                    let batch = logged();
+                    if batch.iter().any(|&e| {
+                        e == (event(IDLE, 0, dispatch) | ELSEWHERE)
+                            || e == (event(ACTIVE, 0, passive) | ELSEWHERE)
+                    }) {
+                        return Err(
+                            "worker hijacked synchronous transition of at-rest component 0",
+                        );
+                    }
+                }
+                fx::PoFxActivateComponent(handle, 1, FLAG_BLOCKING);
+                let batch = logged();
+                if batch.iter().any(|&e| {
+                    e == (event(IDLE, 0, dispatch) | ELSEWHERE)
+                        || e == (event(ACTIVE, 0, passive) | ELSEWHERE)
+                }) {
+                    return Err("worker hijacked synchronous transition of at-rest component 0");
+                }
+                if device.parts() != [(1, true), (1, true)] {
+                    return Err("concurrent async/sync transitions did not settle both components");
+                }
+            }
             if WRONG.load(Ordering::Acquire) != 0 {
                 return Err(
                     "a callback NK never makes was made, or one was handed the wrong context",
                 );
             }
         }
-        Ok(14)
+        Ok(15)
     })();
     if checked.is_ok() && (fx::test_devices() != devices || pool::usage().blocks != blocks) {
         return Err("the test's registration was not freed");

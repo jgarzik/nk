@@ -237,144 +237,128 @@ const INTERNAL_SLEEP_STUDY_ROUTINES: u32 = 0x3F;
 /// a path for a request that fails, on which they report nothing.
 ///
 /// Any other level, or internal request, stops the system naming it.
-pub fn power_information(
+pub(crate) fn power_information(
+    rq: &crate::svc::capture::Requestor<'_>,
     level: i32,
-    input: crate::svc::capture::CallerInBuf,
+    input: crate::svc::capture::UserInBuf<'_>,
     input_length: u32,
-    output: crate::svc::capture::CallerOutBuf,
+    mut output: crate::svc::capture::UserOutBuf<'_>,
     output_length: u32,
-) -> NTSTATUS {
-    let mode = input.mode();
-    let is_user = crate::svc::capture::is_user(mode);
+) -> Result<NTSTATUS, NTSTATUS> {
+    let is_user = rq.is_user();
     // As the pinned kernel: a null buffer has no length.
     let input_length = if input.is_null() { 0 } else { input_length };
     let output_length = if output.is_null() { 0 } else { output_length };
     if is_user {
-        if input_length > 0
-            && let Err(st) = input.probe_read(input_length as usize, 1)
-        {
-            return st;
+        if input_length > 0 {
+            input.probe_read(input_length as usize, 1)?;
         }
-        if output_length > 0
-            && let Err(st) =
-                crate::svc::capture::probe_read(output.addr(), output_length as usize, 1, mode)
-        {
-            return st;
+        if output_length > 0 {
+            crate::svc::capture::probe_read(
+                output.addr(),
+                output_length as usize,
+                1,
+                rq.raw_mode(),
+            )?;
         }
     }
-    // Helper to zero `output[..output_length]` safely under `mode` without
+    // Helper to zero `output[..output_length]` safely under `rq` without
     // allocating unbounded pool memory or looping over multi-GiB user requests.
-    let zero_output = |dst: crate::svc::capture::CallerOutBuf, len: u32| -> NTSTATUS {
-        const MAX_ZERO_LEN: u32 = 64 * 1024;
-        if dst.is_null() || len == 0 {
-            return STATUS_SUCCESS;
-        }
-        if is_user && len > MAX_ZERO_LEN {
-            return STATUS_INVALID_PARAMETER;
-        }
-        const CHUNK: usize = 4096;
-        let zeros = [0u8; CHUNK];
-        let mut off = 0usize;
-        let total = len as usize;
-        while off < total {
-            let n = (total - off).min(CHUNK);
-            if dst.addr().checked_add(off).is_none() {
-                return STATUS_ACCESS_VIOLATION;
+    let zero_output =
+        |dst: &mut crate::svc::capture::UserOutBuf<'_>, len: u32| -> Result<NTSTATUS, NTSTATUS> {
+            const MAX_ZERO_LEN: u32 = 64 * 1024;
+            if dst.is_null() || len == 0 {
+                return Ok(STATUS_SUCCESS);
             }
-            if let Err(st) = dst.offset(off).and_then(|d| d.copy_from_slice(&zeros[..n])) {
-                return st;
+            if is_user && len > MAX_ZERO_LEN {
+                return Err(STATUS_INVALID_PARAMETER);
             }
-            off += n;
-        }
-        STATUS_SUCCESS
-    };
+            const CHUNK: usize = 4096;
+            let zeros = [0u8; CHUNK];
+            let mut off = 0usize;
+            let total = len as usize;
+            while off < total {
+                let n = (total - off).min(CHUNK);
+                if dst.addr().checked_add(off).is_none() {
+                    return Err(STATUS_ACCESS_VIOLATION);
+                }
+                dst.write_slice_at(off, &zeros[..n])?;
+                off += n;
+            }
+            Ok(STATUS_SUCCESS)
+        };
     match level {
         SYSTEM_POWER_CAPABILITIES => {
             const CAPS_SIZE: u32 = 76;
             if output_length < CAPS_SIZE {
-                return STATUS_BUFFER_TOO_SMALL;
+                return Err(STATUS_BUFFER_TOO_SMALL);
             }
             let mut caps = [0u8; CAPS_SIZE as usize];
             caps[7] = 1; // SystemS5 = TRUE
             caps[68..72].copy_from_slice(&1u32.to_le_bytes()); // MinDeviceWakeState = PowerSystemWorking
-            match output.copy_from_slice(&caps) {
-                Ok(()) => STATUS_SUCCESS,
-                Err(st) => st,
-            }
+            output.copy_from_slice(&caps)?;
+            Ok(STATUS_SUCCESS)
         }
         SYSTEM_BATTERY_STATE => {
             const BATT_SIZE: u32 = 32;
             if output_length < BATT_SIZE {
-                return STATUS_BUFFER_TOO_SMALL;
+                return Err(STATUS_BUFFER_TOO_SMALL);
             }
             let mut batt = [0u8; BATT_SIZE as usize];
             batt[0] = 1; // AcOnLine = TRUE, BatteryPresent = FALSE
-            match output.copy_from_slice(&batt) {
-                Ok(()) => STATUS_SUCCESS,
-                Err(st) => st,
-            }
+            output.copy_from_slice(&batt)?;
+            Ok(STATUS_SUCCESS)
         }
         SYSTEM_POWER_LOGGING_ENTRY => {
             if input_length == 0 || output_length != 0 {
-                return STATUS_INVALID_PARAMETER;
+                return Err(STATUS_INVALID_PARAMETER);
             }
             if input_length < 8 {
-                return STATUS_BUFFER_TOO_SMALL;
+                return Err(STATUS_BUFFER_TOO_SMALL);
             }
             let mut raw = [0u8; 8];
-            if let Err(st) = input.copy_to_slice(&mut raw) {
-                return st;
-            }
+            input.copy_to_slice(&mut raw)?;
             let reason = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
             let states = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
             match POWER.lock().sleep_disabled.log(reason, states) {
-                Logged::Recorded => STATUS_SUCCESS,
-                Logged::Already => STATUS_OBJECT_NAME_COLLISION,
-                Logged::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+                Logged::Recorded => Ok(STATUS_SUCCESS),
+                Logged::Already => Err(STATUS_OBJECT_NAME_COLLISION),
+                Logged::NoMemory => Err(STATUS_INSUFFICIENT_RESOURCES),
             }
         }
         PLATFORM_INFORMATION => {
             if output_length < 1 {
-                return STATUS_BUFFER_TOO_SMALL;
+                return Err(STATUS_BUFFER_TOO_SMALL);
             }
-            match output.write(0u8) {
-                Ok(()) => STATUS_SUCCESS,
-                Err(st) => st,
-            }
+            output.write(0u8)?;
+            Ok(STATUS_SUCCESS)
         }
         POWER_SETTING_NOTIFICATION_NAME => {
             if input_length < 16 {
-                return STATUS_INVALID_PARAMETER;
+                return Err(STATUS_INVALID_PARAMETER);
             }
             if output_length < 8 {
-                return STATUS_BUFFER_TOO_SMALL;
+                return Err(STATUS_BUFFER_TOO_SMALL);
             }
             let mut guid = [0u8; 16];
-            if let Err(st) = input.copy_to_slice(&mut guid) {
-                return st;
-            }
-            let name = match crate::ex::wnf::get_or_create_power_setting_state(guid, is_user) {
-                Ok(n) => n,
-                Err(st) => return st,
-            };
-            match output.write(name) {
-                Ok(()) => STATUS_SUCCESS,
-                Err(st) => st,
-            }
+            input.copy_to_slice(&mut guid)?;
+            let name = crate::ex::wnf::get_or_create_power_setting_state(guid, is_user)?;
+            output.write(name)?;
+            Ok(STATUS_SUCCESS)
         }
         // Level 59 (`GetPowerSettingValue` / power setting query): accept GUID
         // input and zero caller's output buffer (AC/S0 defaults).
         59 => {
             if input.is_null() || input_length < 16 {
-                return STATUS_INVALID_PARAMETER;
+                return Err(STATUS_INVALID_PARAMETER);
             }
-            zero_output(output, output_length)
+            zero_output(&mut output, output_length)
         }
         FIRMWARE_TABLE_INFORMATION_REGISTERED => {
             if input_length != 0 || output_length != 0 {
-                return STATUS_INVALID_PARAMETER;
+                return Err(STATUS_INVALID_PARAMETER);
             }
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
         PDC_INVOCATION if !is_user && input_length >= 16 => {
             // `pdc.sys` registers with the power manager in two kernel-only calls:
@@ -387,46 +371,37 @@ pub fn power_information(
             }
             if output_length == 160 {
                 if output.is_null() {
-                    return STATUS_INVALID_PARAMETER;
+                    return Err(STATUS_INVALID_PARAMETER);
                 }
                 let p = pdc_noop as *const () as usize;
                 for i in 0..20 {
-                    if let Err(st) = output.write_at(i * core::mem::size_of::<usize>(), p) {
-                        return st;
-                    }
+                    output.write_at(i * core::mem::size_of::<usize>(), p)?;
                 }
-                STATUS_SUCCESS
+                Ok(STATUS_SUCCESS)
             } else if output_length == 0 {
-                STATUS_SUCCESS
+                Ok(STATUS_SUCCESS)
             } else {
-                STATUS_NOT_SUPPORTED
+                Err(STATUS_NOT_SUPPORTED)
             }
         }
-        PDC_INVOCATION | QUERY_POTENTIAL_DRIPS_CONSTRAINT => STATUS_NOT_SUPPORTED,
+        PDC_INVOCATION | QUERY_POTENTIAL_DRIPS_CONSTRAINT => Err(STATUS_NOT_SUPPORTED),
         // Level 41 (`SessionPowerInit` / Win32k power init): kernel-only!
         // Returns raw kernel `PBOOLEAN` pointers to Win32k; must never be
         // exposed to `UserMode`.
         41 => {
             if is_user {
-                return STATUS_ACCESS_DENIED;
+                return Err(STATUS_ACCESS_DENIED);
             }
             static POWER_STATE_FALSE: core::sync::atomic::AtomicU8 =
                 core::sync::atomic::AtomicU8::new(0);
             if output.is_null() || output_length < 0x10 {
-                return STATUS_BUFFER_TOO_SMALL;
+                return Err(STATUS_BUFFER_TOO_SMALL);
             }
-            let st = zero_output(output, output_length);
-            if st != STATUS_SUCCESS {
-                return st;
-            }
+            zero_output(&mut output, output_length)?;
             let flag_ptr = (&raw const POWER_STATE_FALSE).cast::<u8>() as usize;
-            if let Err(st) = output.write_at(0, flag_ptr) {
-                return st;
-            }
-            if let Err(st) = output.write_at(core::mem::size_of::<usize>(), flag_ptr) {
-                return st;
-            }
-            STATUS_SUCCESS
+            output.write_at(0, flag_ptr)?;
+            output.write_at(core::mem::size_of::<usize>(), flag_ptr)?;
+            Ok(STATUS_SUCCESS)
         }
         // Win32k / display / winlogon session power levels (`LastWakeTime` = 15,
         // `SessionLockState` = 28, `SessionDisplayState` = 42,
@@ -436,70 +411,69 @@ pub fn power_information(
         // `PowerRequestAction`/`ScreenOff`/session notifications = 29, 36, 53, 62, 75, 76, 81):
         // NK keeps the display powered on in S0; accept notifications and zero any output.
         15 | 28 | 29 | 36 | 42 | 47 | 53 | 61 | 62 | 63 | 64 | 65 | 68 | 71 | 75 | 76 | 79 | 81 => {
-            zero_output(output, output_length)
+            zero_output(&mut output, output_length)
         }
         // `SystemReserveHiberFile` (8) / `MonitorCapabilities` (30) /
         // `PowerSettingNotificationName` (31) / `PowerMonitorInvocation` (94, 95): not present.
-        8 | 30 | 31 | 94 | 95 => STATUS_NOT_SUPPORTED,
+        8 | 30 | 31 | 94 | 95 => Err(STATUS_NOT_SUPPORTED),
         INTERNAL => {
             if input_length < 8 {
-                return STATUS_INVALID_PARAMETER;
+                return Err(STATUS_INVALID_PARAMETER);
             }
-            let request = match input.read::<u32>() {
-                Ok(r) => r,
-                Err(st) => return st,
-            };
+            // Single-fetch up to `INTERNAL_DRIPS_INPUT` bytes so `request`,
+            // `device`, and `flags` all come from one snapshot (`SVC-15`).
+            let cap = (input_length as usize).min(INTERNAL_DRIPS_INPUT as usize);
+            let raw = input.capture_bytes(cap)?;
+            let request = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
             match request {
                 INTERNAL_DRIPS_SET_DEVICE_FLAGS | INTERNAL_DRIPS_CLEAR_DEVICE_FLAGS => {
                     if is_user {
-                        return STATUS_ACCESS_DENIED;
+                        return Err(STATUS_ACCESS_DENIED);
                     }
-                    if input_length < INTERNAL_DRIPS_INPUT {
-                        return STATUS_INVALID_PARAMETER;
+                    if raw.len() < INTERNAL_DRIPS_INPUT as usize {
+                        return Err(STATUS_INVALID_PARAMETER);
                     }
-                    let device = match input.read_at::<*mut DEVICE_OBJECT>(8) {
-                        Ok(d) => d,
-                        Err(st) => return st,
-                    };
-                    let flags = match input.read_at::<u32>(16) {
-                        Ok(f) => f,
-                        Err(st) => return st,
-                    };
+                    let device = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(
+                        u64::from_le_bytes([
+                            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+                        ]) as usize,
+                    );
+                    let flags = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
                     // SAFETY: kernel-mode caller's device pointer is null or live.
-                    unsafe {
+                    Ok(unsafe {
                         if request == INTERNAL_DRIPS_SET_DEVICE_FLAGS {
                             request::PoDirectedDripsSetDeviceFlags(device, flags)
                         } else {
                             request::drips_clear_device_flags(device, flags)
                         }
-                    }
+                    })
                 }
                 // `PowerInternalAcpiInterfaceRegister` (0x00): `acpiex.sys`
                 // registers its ACPI extension callback table (kernel-only).
                 0x00 => {
                     if is_user {
-                        return STATUS_ACCESS_DENIED;
+                        return Err(STATUS_ACCESS_DENIED);
                     }
-                    zero_output(output, output_length)
+                    zero_output(&mut output, output_length)
                 }
                 // Win32k / Winlogon / UMPO session, brightness, and absence-prediction
                 // internal power queries/notifications (0x2, 0x4, 0x10..=0x1e):
                 // NK stays in S0 with display on; accept and zero any output buffer.
-                0x02 | 0x04 | 0x10..=0x1E => zero_output(output, output_length),
+                0x02 | 0x04 | 0x10..=0x1E => zero_output(&mut output, output_length),
                 INTERNAL_SLEEP_STUDY_ROUTINES
                 | 0x1F // PowerInternalBootStatGet
                 | 0x20 // PowerInternalBootStatSet
                 | 0x22 // PowerInternalBootStatCheckIntegrity
                 | 0x23 // PowerInternalBootStatRestoreDefaults
                 | 0x26 // PowerInternalBootStatUnlock
-                => STATUS_NOT_SUPPORTED,
+                => Err(STATUS_NOT_SUPPORTED),
                 request if is_user => {
                     if crate::kd::trace_miss() {
                         crate::kd::print(format_args!(
                             "po: NtPowerInformation(INTERNAL, req={request:#x}) unimplemented for user\n"
                         ));
                     }
-                    STATUS_NOT_IMPLEMENTED
+                    Err(STATUS_NOT_IMPLEMENTED)
                 }
                 request => crate::kd::bugcheck(format_args!(
                     "ZwPowerInformation: NK does not implement internal request {request:#x}"
@@ -512,7 +486,7 @@ pub fn power_information(
                     "po: NtPowerInformation(level={level}) unimplemented for user\n"
                 ));
             }
-            STATUS_NOT_IMPLEMENTED
+            Err(STATUS_NOT_IMPLEMENTED)
         }
         _ => crate::kd::bugcheck(format_args!(
             "ZwPowerInformation: NK does not implement information level {level}"
@@ -674,13 +648,12 @@ pub use crate::svc::zw::ZwPowerInformation;
 
 /// `NtSetThreadExecutionState`: record per-thread display/system stay-awake state
 /// (`ARCH-C4`).
-pub fn set_thread_execution_state(
+pub(crate) fn set_thread_execution_state(
+    _rq: &crate::svc::capture::Requestor<'_>,
     new_flags: u32,
-    previous_flags: crate::svc::capture::CallerOut<u32>,
-) -> NTSTATUS {
+    previous_flags: crate::svc::capture::UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     let prev = crate::ke::thread::swap_execution_state(new_flags);
-    if let Err(st) = previous_flags.write_opt(prev) {
-        return st;
-    }
-    STATUS_SUCCESS
+    previous_flags.write_opt(prev)?;
+    Ok(STATUS_SUCCESS)
 }

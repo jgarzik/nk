@@ -12,6 +12,7 @@
 
 use super::{DIRTY, MASTER, Scm, dereference, reference, trace};
 use crate::fsrtl::acquire::CC_FLUSH;
+use crate::ke::seh;
 use crate::mm::{PAGE_SIZE, flush};
 use core::cell::Cell;
 use core::mem::MaybeUninit;
@@ -219,139 +220,223 @@ fn keep_dirty(status: NTSTATUS) -> bool {
     nt_error(status) && !nk_mm::section::is_write_error_fatal(true, false, status)
 }
 
+/// Releases one `Scm` reference on normal return or SEH unwind (`FSCC-4`).
+struct ScmRefGuard<'a>(&'a Scm);
+
+impl Drop for ScmRefGuard<'_> {
+    fn drop(&mut self) {
+        dereference(self.0);
+    }
+}
+
+/// Unlinks a stack [`InFlight`] node and finishes/redirties a pinned [`super::pin::DirtyRun`]
+/// on SEH unwind if `FlushToLsn` or `flush_section` raises (`FSCC-4`).
+struct PinnedRunGuard<'a> {
+    scm: &'a Scm,
+    inflight: *mut InFlight,
+    run: Option<super::pin::DirtyRun>,
+    armed: bool,
+}
+
+impl Drop for PinnedRunGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(run) = self.run.take() {
+            super::pin::finish_run(run, true);
+        }
+        if self.armed {
+            self.armed = false;
+            finish_inflight(self.scm, self.inflight, None);
+        }
+    }
+}
+
+/// Unlinks a stack [`InFlight`] node and redirties a bitmap [`Run`] on SEH unwind
+/// if `flush_section` raises (`FSCC-4`).
+struct BitmapRunGuard<'a> {
+    scm: &'a Scm,
+    inflight: *mut InFlight,
+    run: Option<Run>,
+    armed: bool,
+}
+
+impl Drop for BitmapRunGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(run) = self.run.take() {
+            redirty(self.scm, run);
+        }
+        if self.armed {
+            self.armed = false;
+            finish_inflight(self.scm, self.inflight, None);
+        }
+    }
+}
+
 /// `CcFlushCachePriv`: write the dirty runs of `scm` in `range` (`None`:
 /// the whole file), at most `budget` pages of them when one is given (the
 /// lazy writer's). A range flush ends with a flush of the whole range, for
 /// pages dirtied through other mappings.
 pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> IO_STATUS_BLOCK {
     reference(scm);
-    let mut result = IO_STATUS_BLOCK {
-        Status: STATUS_SUCCESS,
-        Information: 0,
-    };
-    let (start, end) = match range {
-        None => (0, u64::MAX),
-        Some((offset, 0)) => (offset, u64::MAX),
-        Some((offset, length)) => (offset, offset + u64::from(length)),
-    };
-    let page = PAGE_SIZE as u64;
-    let mut left = budget.unwrap_or(u64::MAX);
-    // Windows `CcFlushCachePriv` sets `MM_FLUSH_ACQUIRE_FILE` only for
-    // synchronous flushes (`budget.is_none()`). A lazy-writer flush already
-    // acquired the file via `AcquireForLazyWrite`.
-    let acquire = budget.is_none().then_some(CC_FLUSH);
-    loop {
-        // Pinned runs.
-        let mut from = start;
-        while left != 0 {
-            let mut inflight = InFlight {
-                next: core::ptr::null_mut(),
-                start: 0,
-                end: 0,
-            };
-            let Some(run) = super::pin::take_dirty_run(scm, from, end, RUN_PAGES * page, |s, e| {
-                // SAFETY: `inflight` stays on this stack until `finish_inflight`.
-                unsafe { register_inflight(scm, &raw mut inflight, s, e) };
-            }) else {
-                break;
-            };
-            from = run.offset + u64::from(run.length);
-            // Write-ahead logging: ensure log records up to `run.max_lsn` hit
-            // disk before flushing the corresponding modified metadata pages.
-            if run.max_lsn != 0 {
-                scm.flush_log_to_lsn(run.max_lsn);
-            }
-            let written = flush::flush_section(scm.sop, Some((run.offset, run.length)), acquire);
-            trace(format_args!(
-                "write pinned {:p} {:#x}+{:#x}: {:#x}",
-                core::ptr::from_ref(scm),
-                run.offset,
-                run.length,
-                written.Status
-            ));
-            let pages = u64::from(run.length).div_ceil(page);
-            left = left.saturating_sub(pages);
-            note(&mut result, &written);
-            let redirty_run = keep_dirty(written.Status);
-            super::pin::finish_run(run, redirty_run);
-            let fatal = (nt_error(written.Status) && !redirty_run).then_some(written.Status);
-            finish_inflight(scm, &raw mut inflight, fatal);
-        }
-        // Runs of the bitmap.
-        let (first, stop) = (start / page, end.div_ceil(page));
-        let mut from = first;
-        while left != 0 {
-            let most = RUN_PAGES.min(left);
-            let mut inflight = InFlight {
-                next: core::ptr::null_mut(),
-                start: 0,
-                end: 0,
-            };
-            let Some(run) = scm.with_bcbs(|_, mbcb| {
-                let run = if budget.is_some() {
-                    mbcb.take_lazy_run(most)
-                } else {
-                    mbcb.take_run(from, stop, most)
-                }?;
-                // Publish in-flight before releasing `bcb_lock` so a concurrent
-                // synchronous flush never observes the bitmap clean while this
-                // run has yet to reach disk.
-                // SAFETY: `inflight` stays on this stack until `finish_inflight`.
-                unsafe {
-                    register_inflight(
+    seh::drop_on_unwind(ScmRefGuard(scm), |_| {
+        let mut result = IO_STATUS_BLOCK {
+            Status: STATUS_SUCCESS,
+            Information: 0,
+        };
+        let (start, end) = match range {
+            None => (0, u64::MAX),
+            Some((offset, 0)) => (offset, u64::MAX),
+            Some((offset, length)) => (offset, offset + u64::from(length)),
+        };
+        let page = PAGE_SIZE as u64;
+        let mut left = budget.unwrap_or(u64::MAX);
+        // Windows `CcFlushCachePriv` sets `MM_FLUSH_ACQUIRE_FILE` only for
+        // synchronous flushes (`budget.is_none()`). A lazy-writer flush already
+        // acquired the file via `AcquireForLazyWrite`.
+        let acquire = budget.is_none().then_some(CC_FLUSH);
+        loop {
+            // Pinned runs.
+            let mut from = start;
+            while left != 0 {
+                let mut inflight = InFlight {
+                    next: core::ptr::null_mut(),
+                    start: 0,
+                    end: 0,
+                };
+                let Some(run) =
+                    super::pin::take_dirty_run(scm, from, end, RUN_PAGES * page, |s, e| {
+                        // SAFETY: `inflight` stays on this stack until `PinnedRunGuard` unlinks it.
+                        unsafe { register_inflight(scm, &raw mut inflight, s, e) };
+                    })
+                else {
+                    break;
+                };
+                let run_offset = run.offset;
+                let run_length = run.length;
+                let max_lsn = run.max_lsn;
+                from = run_offset + u64::from(run_length);
+                seh::drop_on_unwind(
+                    PinnedRunGuard {
                         scm,
-                        &raw mut inflight,
-                        run.page * page,
-                        (run.page + run.pages) * page,
-                    );
+                        inflight: &raw mut inflight,
+                        run: Some(run),
+                        armed: true,
+                    },
+                    |g| {
+                        // Write-ahead logging: ensure log records up to `max_lsn` hit
+                        // disk before flushing the corresponding modified metadata pages.
+                        if max_lsn != 0 {
+                            scm.flush_log_to_lsn(max_lsn);
+                        }
+                        let written =
+                            flush::flush_section(scm.sop, Some((run_offset, run_length)), acquire);
+                        trace(format_args!(
+                            "write pinned {:p} {:#x}+{:#x}: {:#x}",
+                            core::ptr::from_ref(scm),
+                            run_offset,
+                            run_length,
+                            written.Status
+                        ));
+                        let pages = u64::from(run_length).div_ceil(page);
+                        left = left.saturating_sub(pages);
+                        note(&mut result, &written);
+                        let redirty_run = keep_dirty(written.Status);
+                        if let Some(run) = g.run.take() {
+                            super::pin::finish_run(run, redirty_run);
+                        }
+                        let fatal =
+                            (nt_error(written.Status) && !redirty_run).then_some(written.Status);
+                        g.armed = false;
+                        finish_inflight(scm, g.inflight, fatal);
+                    },
+                );
+            }
+            // Runs of the bitmap.
+            let (first, stop) = (start / page, end.div_ceil(page));
+            let mut from = first;
+            while left != 0 {
+                let most = RUN_PAGES.min(left);
+                let mut inflight = InFlight {
+                    next: core::ptr::null_mut(),
+                    start: 0,
+                    end: 0,
+                };
+                let Some(run) = scm.with_bcbs(|_, mbcb| {
+                    let run = if budget.is_some() {
+                        mbcb.take_lazy_run(most)
+                    } else {
+                        mbcb.take_run(from, stop, most)
+                    }?;
+                    // Publish in-flight before releasing `bcb_lock` so a concurrent
+                    // synchronous flush never observes the bitmap clean while this
+                    // run has yet to reach disk.
+                    // SAFETY: `inflight` stays on this stack until `BitmapRunGuard` unlinks it.
+                    unsafe {
+                        register_inflight(
+                            scm,
+                            &raw mut inflight,
+                            run.page * page,
+                            (run.page + run.pages) * page,
+                        );
+                    }
+                    Some(run)
+                }) else {
+                    break;
+                };
+                charge(scm, -(run.pages as i64));
+                from = run.page + run.pages;
+                left = left.saturating_sub(run.pages);
+                let run_offset = run.page * page;
+                let run_length = (run.pages * page) as u32;
+                seh::drop_on_unwind(
+                    BitmapRunGuard {
+                        scm,
+                        inflight: &raw mut inflight,
+                        run: Some(run),
+                        armed: true,
+                    },
+                    |g| {
+                        let written =
+                            flush::flush_section(scm.sop, Some((run_offset, run_length)), acquire);
+                        trace(format_args!(
+                            "write {:p} {:#x}+{:#x}: {:#x}",
+                            core::ptr::from_ref(scm),
+                            run_offset,
+                            run_length,
+                            written.Status
+                        ));
+                        note(&mut result, &written);
+                        let redirty_run = keep_dirty(written.Status);
+                        let taken = g.run.take();
+                        if redirty_run && let Some(run) = taken {
+                            redirty(scm, run);
+                        }
+                        let fatal =
+                            (nt_error(written.Status) && !redirty_run).then_some(written.Status);
+                        g.armed = false;
+                        finish_inflight(scm, g.inflight, fatal);
+                    },
+                );
+            }
+            // For synchronous flushes (`budget.is_none()`), wait out any
+            // overlapping write-behind or concurrent flush already in flight,
+            // then re-check the BCBs/bitmap in case that write failed and
+            // redirtied its range.
+            if budget.is_none()
+                && let Some(fatal) = wait_overlapping_inflight(scm, start, end)
+            {
+                if nt_error(fatal) && !nt_error(result.Status) {
+                    result.Status = fatal;
                 }
-                Some(run)
-            }) else {
-                break;
-            };
-            charge(scm, -(run.pages as i64));
-            from = run.page + run.pages;
-            left = left.saturating_sub(run.pages);
-            let written = flush::flush_section(
-                scm.sop,
-                Some((run.page * page, (run.pages * page) as u32)),
-                acquire,
-            );
-            trace(format_args!(
-                "write {:p} {:#x}+{:#x}: {:#x}",
-                core::ptr::from_ref(scm),
-                run.page * page,
-                run.pages * page,
-                written.Status
-            ));
-            note(&mut result, &written);
-            let redirty_run = keep_dirty(written.Status);
-            if redirty_run {
-                redirty(scm, run);
+                continue;
             }
-            let fatal = (nt_error(written.Status) && !redirty_run).then_some(written.Status);
-            finish_inflight(scm, &raw mut inflight, fatal);
+            break;
         }
-        // For synchronous flushes (`budget.is_none()`), wait out any
-        // overlapping write-behind or concurrent flush already in flight,
-        // then re-check the BCBs/bitmap in case that write failed and
-        // redirtied its range.
-        if budget.is_none()
-            && let Some(fatal) = wait_overlapping_inflight(scm, start, end)
-        {
-            if nt_error(fatal) && !nt_error(result.Status) {
-                result.Status = fatal;
-            }
-            continue;
+        if range.is_some() || budget.is_none() {
+            let rest = flush::flush_section(scm.sop, range, Some(CC_FLUSH));
+            note(&mut result, &rest);
         }
-        break;
-    }
-    if range.is_some() || budget.is_none() {
-        let rest = flush::flush_section(scm.sop, range, Some(CC_FLUSH));
-        note(&mut result, &rest);
-    }
-    dereference(scm);
-    result
+        result
+    })
 }
 
 /// Put a run that failed back in the bitmap.
@@ -378,7 +463,8 @@ pub unsafe extern "C" fn CcFlushCache(
 ) {
     // SAFETY: per the contract.
     let range = unsafe { offset.as_ref() }.map(|&o| (o as u64, length));
-    let result = flush_sop(sop, range);
+    // SAFETY: per caller contract.
+    let result = unsafe { flush_sop(sop, range) };
     // SAFETY: per the contract.
     if let Some(iosb) = unsafe { iosb.as_mut() } {
         *iosb = result;
@@ -402,11 +488,13 @@ pub unsafe extern "C" fn CcFlushCacheToLsn(
     {
         // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
         if let Some(scm) = unsafe { super::acquire_map(sop) } {
-            scm.flush_log_to_lsn(target_lsn);
-            dereference(scm);
+            seh::drop_on_unwind(ScmRefGuard(scm), |_| {
+                scm.flush_log_to_lsn(target_lsn);
+            });
         }
     }
-    let result = flush_sop(sop, None);
+    // SAFETY: per caller contract.
+    let result = unsafe { flush_sop(sop, None) };
     // SAFETY: per caller contract.
     if let Some(iosb) = unsafe { iosb.as_mut() } {
         *iosb = result;
@@ -415,14 +503,16 @@ pub unsafe extern "C" fn CcFlushCacheToLsn(
 
 /// Flush a file by its section object pointers: through its cache map
 /// if it has one, else its section.
-pub fn flush_sop(sop: *mut SECTION_OBJECT_POINTERS, range: Option<(u64, u32)>) -> IO_STATUS_BLOCK {
+///
+/// # Safety
+/// `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
+pub unsafe fn flush_sop(
+    sop: *mut SECTION_OBJECT_POINTERS,
+    range: Option<(u64, u32)>,
+) -> IO_STATUS_BLOCK {
     // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
     match unsafe { super::acquire_map(sop) } {
-        Some(scm) => {
-            let result = flush_scm(scm, range, None);
-            dereference(scm);
-            result
-        }
+        Some(scm) => seh::drop_on_unwind(ScmRefGuard(scm), |_| flush_scm(scm, range, None)),
         None => flush::flush_section(sop, range, Some(CC_FLUSH)),
     }
 }

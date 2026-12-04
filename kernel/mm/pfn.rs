@@ -219,11 +219,62 @@ pub fn try_pin_if_unpinned(pfn: u64, mark_dirty_if_proto: bool) -> bool {
     }
 }
 
+/// RAII guard owning one PFN pin acquired via [`pin_frame`] or
+/// [`try_pin_if_unpinned`]. Non-`Copy` so the pin is released exactly once on
+/// drop (or transferred to a driver MDL via [`Self::into_raw`]).
+#[must_use]
+pub struct FramePin {
+    pfn: u64,
+}
+
+impl FramePin {
+    /// Pin `pfn` and return an RAII guard that unpins it on drop.
+    pub fn new(pfn: u64, mark_dirty_if_proto: bool) -> Result<Self, nk_ntabi::status::NTSTATUS> {
+        pin_frame(pfn, mark_dirty_if_proto)?;
+        Ok(Self { pfn })
+    }
+
+    /// Atomically pin `pfn` only if currently unpinned, returning an RAII guard.
+    pub fn try_if_unpinned(pfn: u64, mark_dirty_if_proto: bool) -> Option<Self> {
+        try_pin_if_unpinned(pfn, mark_dirty_if_proto).then_some(Self { pfn })
+    }
+
+    /// The pinned page frame number.
+    pub fn pfn(&self) -> u64 {
+        self.pfn
+    }
+
+    /// The page-aligned physical address of the pinned frame.
+    pub fn pa(&self) -> u64 {
+        self.pfn * super::PAGE_SIZE as u64
+    }
+
+    /// Consume the guard without unpinning, returning the raw PFN for hand-off
+    /// to an MDL array whose unlock path will call [`unpin_frame`].
+    pub fn into_raw(self) -> u64 {
+        let this = core::mem::ManuallyDrop::new(self);
+        this.pfn
+    }
+}
+
+impl Drop for FramePin {
+    fn drop(&mut self) {
+        // SAFETY: `self` owns one live pin acquired in `FramePin::new` or
+        // `FramePin::try_if_unpinned`.
+        unsafe { unpin_frame(self.pfn) };
+    }
+}
+
 /// Undo [`pin_frame`]. For prototype frames, decrements `ControlArea.locked_pages`
 /// and dereferences the frame (moving unmapped frames to Standby/Modified). For
 /// non-prototype frames already freed by their owner, returns the frame to the
 /// bitmap once the last pin leaves.
-pub fn unpin_frame(pfn: u64) {
+///
+/// # Safety
+/// The caller must own one live pin on `pfn` previously acquired by
+/// [`pin_frame`] or [`try_pin_if_unpinned`] (or extracted via
+/// [`FramePin::into_raw`]), and must not unpin the same pin more than once.
+pub unsafe fn unpin_frame(pfn: u64) {
     let mut kick_writer = false;
     {
         let mut guard = lock();

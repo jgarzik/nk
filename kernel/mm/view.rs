@@ -14,7 +14,7 @@ use super::{PAGE_SIZE, alloc_frames, free_frames, phys_to_virt};
 use crate::arch;
 use crate::io::file;
 use crate::ob::{self, handle, object};
-use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerInOut, CallerOut, CallerOutBuf};
+use crate::svc::capture::{Requestor, UserIn, UserInBuf, UserInOut, UserOut, UserOutBuf, UserVa};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -358,12 +358,6 @@ enum ImageSource {
     },
 }
 
-// SAFETY: `ImageSource::File` holds an owned `ObRef` to a kernel `FILE_OBJECT`
-// whose paging reads (`io::paging::page_read`) are safe from any thread.
-unsafe impl Send for ImageSource {}
-// SAFETY: as above; `ImageSource` is read-only after creation.
-unsafe impl Sync for ImageSource {}
-
 /// Issue a synchronous 4 KiB-aligned paging read of `[offset, offset + dst.len())`
 /// from `file_obj` into `dst` without buffering the whole image in pool.
 ///
@@ -517,7 +511,8 @@ impl ImageBacking {
     /// `pfn::lock()`.
     pub(super) fn prefetch_page(&self, idx: usize) {
         if let Ok(pa) = self.share_proto_frame(idx) {
-            release_proto_page(self.ca, idx as u64, pa, false);
+            // SAFETY: `self.ca` is live while `&self` is borrowed and `pa` holds a share count.
+            unsafe { release_proto_page(self.ca, idx as u64, pa, false) };
         }
     }
 
@@ -961,7 +956,8 @@ pub fn create_pagefile_section_from_bytes(
         }
         // Release the initialization share count so the frame rests cleanly on
         // `Location::ModifiedNoWrite` until mapped into a process.
-        release_proto_page(backing.ca, idx, pa, true);
+        // SAFETY: `backing.ca` is owned by `backing` and `pa` holds a share count.
+        unsafe { release_proto_page(backing.ca, idx, pa, true) };
     }
     // SAFETY: `ca` and `ica` are null (pagefile section owns its backing `ControlArea`).
     unsafe {
@@ -1204,10 +1200,13 @@ unsafe fn create_file_section_from_object(
         // SAFETY: per the contract; acquire for section sync around attachment.
         let has_dev = unsafe { !(*file_obj).DeviceObject.is_null() };
         if has_dev {
-            let acq = crate::fsrtl::acquire::acquire_for_nt_create_section(
-                file_obj,
-                section_page_protection,
-            );
+            // SAFETY: `file_obj` is pinned by `file_ref` at PASSIVE_LEVEL.
+            let acq = unsafe {
+                crate::fsrtl::acquire::acquire_for_nt_create_section(
+                    file_obj,
+                    section_page_protection,
+                )
+            };
             if nt_error(acq) {
                 return Err(acq);
             }
@@ -1215,7 +1214,8 @@ unsafe fn create_file_section_from_object(
         // SAFETY: per the contract.
         let attached = unsafe { section::attach_image_section(file_obj, parsed) };
         if has_dev {
-            crate::fsrtl::acquire::release_file(file_obj);
+            // SAFETY: matches `acquire_for_nt_create_section` above.
+            unsafe { crate::fsrtl::acquire::release_file(file_obj) };
         }
         let (ica, backing) = attached?;
         let size = backing.image_size;
@@ -1273,17 +1273,21 @@ unsafe fn create_file_section_from_object(
         // SAFETY: per the contract.
         let has_dev = unsafe { !(*file_obj).DeviceObject.is_null() };
         if has_dev {
-            let acq = crate::fsrtl::acquire::acquire_for_nt_create_section(
-                file_obj,
-                section_page_protection,
-            );
+            // SAFETY: `file_obj` is pinned by `file_ref` at PASSIVE_LEVEL.
+            let acq = unsafe {
+                crate::fsrtl::acquire::acquire_for_nt_create_section(
+                    file_obj,
+                    section_page_protection,
+                )
+            };
             if nt_error(acq) {
                 return Err(acq);
             }
         }
         let ca_res = section::attach_data_section(file_obj, eff_size);
         if has_dev {
-            crate::fsrtl::acquire::release_file(file_obj);
+            // SAFETY: matches `acquire_for_nt_create_section` above.
+            unsafe { crate::fsrtl::acquire::release_file(file_obj) };
         }
         let ca = ca_res?;
         let backing = DataFileBacking {
@@ -1644,26 +1648,25 @@ pub unsafe fn map_view_in_space_commit(
 
     let end = base + view_size;
 
-    // Take an object reference on the section owned by this VAD (released in `unmap_vad`).
+    // Take a counted `ObRef<Section>` owned by this VAD (stored in
+    // `AddressSpaceInner::mapped_sections` and released when `DetachedVad` is
+    // consumed by `unmap_vad_finish`).
     // SAFETY: `section_body` is a live `SECTION_TYPE` object.
-    unsafe { object::reference(section_body.cast()) };
+    let sec_ref = unsafe { object::ObRef::new_typed(section_body) };
 
     // Increment `ControlArea` / `ImageControlArea` view counts BEFORE inserting
     // the VAD into `inner.vads` so a concurrent `MmPurgeSection` cannot observe
     // a published user view while `user_refs == 0`.
-    // SAFETY: `section_body` is kept alive by the reference taken above.
-    let ca = unsafe { section::section_ca(section_body) };
+    let ca = sec_ref.ca();
     if !ca.is_null()
         && let Err(st) = adjust_data_view_counts(ca, section_offset, view_size, share_write, true)
     {
         drop(inner);
         section::reap();
-        // SAFETY: dropping the reference we just took.
-        unsafe { object::dereference(section_body.cast()) };
+        drop(sec_ref);
         return Err(st);
     }
-    // SAFETY: `section_body` is kept alive by the reference taken above.
-    let ica = unsafe { section::section_ica(section_body) };
+    let ica = sec_ref.ica();
     if !ica.is_null() {
         section::adjust_image_view_counts(ica, true);
     }
@@ -1696,7 +1699,7 @@ pub unsafe fn map_view_in_space_commit(
         write_watch: false,
         default_committed: !is_reserve_pf,
     };
-    if inner.vads.insert(vad).is_err() {
+    if inner.insert_mapped_vad(vad, sec_ref).is_err() {
         drop(inner);
         if !ca.is_null() {
             let _ = adjust_data_view_counts(ca, section_offset, view_size, share_write, false);
@@ -1704,8 +1707,6 @@ pub unsafe fn map_view_in_space_commit(
         if !ica.is_null() {
             section::adjust_image_view_counts(ica, false);
         }
-        // SAFETY: dropping the reference we just took.
-        unsafe { object::dereference(section_body.cast()) };
         return Err(STATUS_CONFLICTING_ADDRESSES);
     }
     drop(inner);
@@ -1713,19 +1714,12 @@ pub unsafe fn map_view_in_space_commit(
     Ok((base, view_size, status))
 }
 
-/// Return the `ControlArea` owning PFN prototype subsections for `section_body`
+/// Return the `ControlArea` owning PFN prototype subsections for `sec`
 /// (DataFile's shared `ControlArea`, PagefileBacking's standalone `ControlArea`,
 /// or ImageBacking's standalone `ControlArea`; null for `PhysicalMemory`).
-///
-/// # Safety
-/// `section_body` points to a live `SECTION_TYPE` object.
-pub(super) unsafe fn section_backing_ca(section_body: *const section::Section) -> *mut ControlArea {
-    // SAFETY: per the contract.
-    match unsafe { section::user_section(section_body) } {
-        Some(UserSection::DataFile(_)) => {
-            // SAFETY: per the contract.
-            unsafe { section::section_ca(section_body) }
-        }
+pub(super) fn section_backing_ca_ref(sec: &section::Section) -> *mut ControlArea {
+    match sec.user_section() {
+        Some(UserSection::DataFile(_)) => sec.ca(),
         Some(UserSection::Pagefile(pf)) => pf.ca,
         Some(UserSection::Image(img, _)) => img.ca,
         Some(UserSection::PhysicalMemory) | None => core::ptr::null_mut(),
@@ -1737,12 +1731,16 @@ pub(super) unsafe fn section_backing_ca(section_body: *const section::Section) -
 /// counts and free private CoW / relocated frames uniformly across `DataFile`,
 /// `Pagefile`, and `Image` sections (`ARCH-6` / `M-10`).
 ///
-/// Caller MUST hold `space.lock()` (or be inside `AddressSpace::destroy()` where
-/// no other thread accesses `space`) and MUST follow with [`unmap_vad_finish`]
-/// after dropping `space.lock()`.
-pub fn unmap_vad_ptes(space: &AddressSpace, vad: Vad, flush_tlb: bool) {
+/// The caller must follow with [`unmap_vad_finish`] after dropping
+/// `space.lock()`.
+pub fn unmap_vad_ptes(
+    inner: &mut super::space::AddressSpaceInner,
+    vad: Vad,
+    section: &section::Section,
+    flush_tlb: bool,
+) {
     let VadKind::Mapped {
-        section: sec_addr,
+        section: _,
         offset,
         is_image: _,
         share_write,
@@ -1750,16 +1748,14 @@ pub fn unmap_vad_ptes(space: &AddressSpace, vad: Vad, flush_tlb: bool) {
     else {
         return;
     };
-    let section_body = core::ptr::with_exposed_provenance_mut::<section::Section>(sec_addr);
-    // SAFETY: the VAD holds a reference to `section_body` until `unmap_vad_finish`.
-    let user_sec = unsafe { section::user_section(section_body) };
+    let user_sec = section.user_section();
     let arch_pt = arch::pt_arch();
-    let do_flush = flush_tlb && space.root() != 0;
+    let do_flush = flush_tlb && inner.root() != 0;
 
     if matches!(user_sec, Some(UserSection::PhysicalMemory)) {
         let mut flush_lo = u64::MAX;
         let mut flush_hi = 0u64;
-        space.clear_range(vad.start, vad.end, |va, old| {
+        inner.clear_range(vad.start, vad.end, |va, old| {
             if arch_pt.present(old) {
                 flush_lo = flush_lo.min(va);
                 flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
@@ -1779,10 +1775,7 @@ pub fn unmap_vad_ptes(space: &AddressSpace, vad: Vad, flush_tlb: bool) {
         Some(UserSection::Image(img, _)) if vad.start != img.preferred_base => {
             core::ptr::null_mut()
         }
-        Some(_) => {
-            // SAFETY: the VAD holds a reference to `section_body`.
-            unsafe { section_backing_ca(section_body) }
-        }
+        Some(_) => section_backing_ca_ref(section),
         None => return,
     };
 
@@ -1799,12 +1792,14 @@ pub fn unmap_vad_ptes(space: &AddressSpace, vad: Vad, flush_tlb: bool) {
                 *hi = 0;
             }
             for &(page_idx, pa, dirty) in &batch[..*len] {
-                release_proto_page(ca, page_idx, pa, dirty);
+                // SAFETY: `section` is live while `inner` holds the VAD, keeping `ca`
+                // alive, and the PTE was cleared + TLB flushed above.
+                unsafe { release_proto_page(ca, page_idx, pa, dirty) };
             }
             *len = 0;
         };
 
-    space.clear_range(vad.start, vad.end, |va, old| {
+    inner.clear_range(vad.start, vad.end, |va, old| {
         let entry = if arch_pt.present(old) {
             flush_lo = flush_lo.min(va);
             flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
@@ -1833,41 +1828,49 @@ pub fn unmap_vad_ptes(space: &AddressSpace, vad: Vad, flush_tlb: bool) {
     flush_and_release(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
 }
 
-/// Complete teardown of a `VadKind::Mapped` VAD after `space.lock()` has been
-/// dropped: decrement `ControlArea` view counts and release the VAD's `Section`
-/// object reference.
-pub fn unmap_vad_finish(vad: Vad) {
+/// Complete teardown of a detached `VadKind::Mapped` VAD after `space.lock()`
+/// has been dropped: decrement `ControlArea` view counts and consume the VAD's
+/// owned `ObRef<Section>`.
+pub fn unmap_vad_finish(detached: super::space::DetachedVad) {
     let VadKind::Mapped {
-        section: sec_addr,
+        section: _,
         offset,
         is_image: _,
         share_write,
-    } = vad.kind
+    } = detached.vad.kind
     else {
         return;
     };
-    let section_body = core::ptr::with_exposed_provenance_mut::<section::Section>(sec_addr);
-    // SAFETY: the VAD held a reference to `section_body` until the end of this function.
-    let ca = unsafe { section::section_ca(section_body) };
+    let Some(section) = detached.section else {
+        return;
+    };
+    let ca = section.ca();
     if !ca.is_null() {
-        let _ = adjust_data_view_counts(ca, offset, vad.len(), share_write, false);
+        let _ = adjust_data_view_counts(ca, offset, detached.vad.len(), share_write, false);
     }
-    // SAFETY: as above.
-    let ica = unsafe { section::section_ica(section_body) };
+    let ica = section.ica();
     if !ica.is_null() {
         section::adjust_image_view_counts(ica, false);
     }
-
-    // Drop the VAD's reference on the section object.
-    // SAFETY: balanced against `object::reference(section_body)` in `map_view_in_space`.
-    unsafe { object::dereference(section_body.cast()) };
+    // `section` (`ObRef<Section>`) drops here, releasing the VAD's reference once.
+    drop(section);
 }
 
 /// Demote a shared prototype frame (`DataFile`, `Pagefile`, or `Image`) evicted
 /// by the working-set trimmer: drop its PFN share count, propagate `dirty` into
 /// `flag::MODIFIED`, and return `true` if the frame landed on `Location::Modified`
 /// (so the trimmer wakes the mapped-page writer).
-pub(super) fn trim_proto_page(ca: *mut ControlArea, page_idx: u64, pa: u64, dirty: bool) -> bool {
+///
+/// # Safety
+/// `ca` must be null or point to a live `ControlArea` kept alive by the caller's
+/// section/VAD pin, and `pa` must have been unmapped and TLB-flushed from the
+/// user PTE whose prototype share count is being released.
+pub(super) unsafe fn trim_proto_page(
+    ca: *mut ControlArea,
+    page_idx: u64,
+    pa: u64,
+    dirty: bool,
+) -> bool {
     if ca.is_null() {
         return false;
     }
@@ -1875,7 +1878,7 @@ pub(super) fn trim_proto_page(ca: *mut ControlArea, page_idx: u64, pa: u64, dirt
     let ss_idx = (page_idx / SUBSECTION_PAGES as u64) as usize;
     let pg_idx = (page_idx % SUBSECTION_PAGES as u64) as usize;
     let mut g = pfn::lock();
-    // SAFETY: caller holds `space.lock()` and `vad` pins the section + `ca`.
+    // SAFETY: per the contract, `ca` is live while the caller pins the section.
     let ca_ref = unsafe { &*ca };
     let ss = ca_ref.subsection(&g, ss_idx);
     if ss.is_null() {
@@ -1909,7 +1912,12 @@ pub(super) fn trim_proto_page(ca: *mut ControlArea, page_idx: u64, pa: u64, dirt
 /// `Image`): if it matches the section's prototype frame in `ca`, drop its PFN
 /// share count (and propagate `dirty`); otherwise it was a private CoW or
 /// relocated image copy so free it directly.
-fn release_proto_page(ca: *mut ControlArea, page_idx: u64, pa: u64, dirty: bool) {
+///
+/// # Safety
+/// `ca` must be null or point to a live `ControlArea` kept alive by the caller,
+/// and `pa` must no longer be mapped by any live PTE (TLBs shot down) or must
+/// hold a share count exclusively owned by the caller.
+unsafe fn release_proto_page(ca: *mut ControlArea, page_idx: u64, pa: u64, dirty: bool) {
     if ca.is_null() {
         // SAFETY: physical frames are unmapped and no longer referenced.
         unsafe { free_frames(pa, 1) };
@@ -1920,7 +1928,7 @@ fn release_proto_page(ca: *mut ControlArea, page_idx: u64, pa: u64, dirty: bool)
     let pg_idx = (page_idx % SUBSECTION_PAGES as u64) as usize;
     let (is_shared, kick_writer) = {
         let mut g = pfn::lock();
-        // SAFETY: `ca` is alive via the VAD's section reference.
+        // SAFETY: per the contract, `ca` is alive via the caller's section reference.
         let ca_ref = unsafe { &*ca };
         let ss = ca_ref.subsection(&g, ss_idx);
         let shared = if !ss.is_null() {
@@ -1971,18 +1979,23 @@ fn release_proto_page(ca: *mut ControlArea, page_idx: u64, pa: u64, dirty: bool)
 }
 
 /// Called from `mm::vm` when a CoW write replaces `old_pa` inside a mapped VAD.
-pub fn cow_released_frame(vad: Vad, page: u64, old_pa: u64) {
-    let VadKind::Mapped {
-        section: sec_addr,
-        offset,
-        ..
-    } = vad.kind
-    else {
+///
+/// # Safety
+/// `old_pa` must have been replaced in the user PTE and TLB-flushed before
+/// releasing its share count or freeing it.
+pub unsafe fn cow_released_frame(
+    inner: &super::space::AddressSpaceInner,
+    vad: Vad,
+    page: u64,
+    old_pa: u64,
+) {
+    let VadKind::Mapped { offset, .. } = vad.kind else {
         return;
     };
-    let section_body = core::ptr::with_exposed_provenance_mut::<section::Section>(sec_addr);
-    // SAFETY: `vad` holds a live reference to `section_body`.
-    let user_sec = unsafe { section::user_section(section_body) };
+    let Some(section) = inner.section_of(vad.start) else {
+        return;
+    };
+    let user_sec = section.user_section();
     if matches!(user_sec, Some(UserSection::PhysicalMemory)) {
         return;
     }
@@ -1990,37 +2003,34 @@ pub fn cow_released_frame(vad: Vad, page: u64, old_pa: u64) {
         Some(UserSection::Image(img, _)) if vad.start != img.preferred_base => {
             core::ptr::null_mut()
         }
-        Some(_) => {
-            // SAFETY: `vad` holds a live reference to `section_body`.
-            unsafe { section_backing_ca(section_body) }
-        }
+        Some(_) => section_backing_ca_ref(section),
         None => core::ptr::null_mut(),
     };
     let page_idx = (offset + (page - vad.start)) / PAGE_SIZE as u64;
-    release_proto_page(ca, page_idx, old_pa, false);
+    // SAFETY: `section` is live while `inner` holds the VAD, and `old_pa` was
+    // unmapped and TLB-flushed by the caller.
+    unsafe { release_proto_page(ca, page_idx, old_pa, false) };
 }
 
 /// True if `pa` is currently a section-owned shared prototype frame for `(vad, page)`
 /// (as opposed to a private CoW copy or relocated image frame owned exclusively by
 /// this process's PTE).
-pub fn is_shared_frame(vad: Vad, page: u64, pa: u64) -> bool {
-    let VadKind::Mapped {
-        section: sec_addr,
-        offset,
-        ..
-    } = vad.kind
-    else {
+pub fn is_shared_frame(
+    inner: &super::space::AddressSpaceInner,
+    vad: Vad,
+    page: u64,
+    pa: u64,
+) -> bool {
+    let VadKind::Mapped { offset, .. } = vad.kind else {
         return false;
     };
-    let section_body = core::ptr::with_exposed_provenance::<section::Section>(sec_addr);
-    // SAFETY: `vad` keeps `section_body` alive under `space.lock()`.
-    let ca = match unsafe { section::user_section(section_body) } {
+    let Some(section) = inner.section_of(vad.start) else {
+        return false;
+    };
+    let ca = match section.user_section() {
         Some(UserSection::PhysicalMemory) => return true,
         Some(UserSection::Image(img, _)) if vad.start != img.preferred_base => return false,
-        Some(_) => {
-            // SAFETY: `vad` keeps `section_body` alive.
-            unsafe { section_backing_ca(section_body) }
-        }
+        Some(_) => section_backing_ca_ref(section),
         None => return false,
     };
     if ca.is_null() {
@@ -2031,7 +2041,7 @@ pub fn is_shared_frame(vad: Vad, page: u64, pa: u64) -> bool {
     let pg_idx = (page_idx % SUBSECTION_PAGES as u64) as usize;
     let frame = pa / PAGE_SIZE as u64;
     let g = pfn::lock();
-    // SAFETY: `ca` is live via `vad`.
+    // SAFETY: `ca` is live while `inner` owns `section`.
     let ss = unsafe { (*ca).subsection(&g, ss_idx) };
     if ss.is_null() {
         return false;
@@ -2041,38 +2051,33 @@ pub fn is_shared_frame(vad: Vad, page: u64, pa: u64) -> bool {
     matches!(Proto::decode(proto), Proto::Valid(f) if f == frame)
 }
 
-/// True if `section_body` is a `SEC_RESERVE` pagefile section whose view ranges
+/// True if `section` is a `SEC_RESERVE` pagefile section whose view ranges
 /// may be committed via `NtAllocateVirtualMemory(MEM_COMMIT)` (`M-14`).
-///
-/// # Safety
-/// `section_body` points to a live `SECTION_TYPE` object.
-pub unsafe fn is_reserve_section(section_body: *const section::Section) -> bool {
-    // SAFETY: per the contract.
-    let sec = unsafe { section::user_section(section_body) };
+pub fn is_reserve_section(section: &section::Section) -> bool {
     matches!(
-        sec,
+        section.user_section(),
         Some(UserSection::Pagefile(pf)) if (pf.alloc_attrs & SEC_RESERVE) != 0
     )
 }
 
 /// True if `new_protect` is compatible with the maximum protection of the
 /// section backing `vad` (for `NtProtectVirtualMemory`, `M-14`).
-pub fn section_protect_allows(vad: Vad, new_protect: u32) -> bool {
-    let VadKind::Mapped {
-        section: sec_addr,
-        is_image,
-        ..
-    } = vad.kind
-    else {
+pub fn section_protect_allows(
+    inner: &super::space::AddressSpaceInner,
+    vad: Vad,
+    new_protect: u32,
+) -> bool {
+    let VadKind::Mapped { is_image, .. } = vad.kind else {
         return true;
     };
     if is_image {
         // Image views allow any valid protection (writes break CoW).
         return true;
     }
-    let section_body = core::ptr::with_exposed_provenance::<section::Section>(sec_addr);
-    // SAFETY: `vad` keeps `section_body` alive under `space.lock()`.
-    let Some(user_sec) = (unsafe { section::user_section(section_body) }) else {
+    let Some(section) = inner.section_of(vad.start) else {
+        return false;
+    };
+    let Some(user_sec) = section.user_section() else {
         return false;
     };
     view_protect_compatible(user_sec.section_protect(), new_protect)
@@ -2080,16 +2085,14 @@ pub fn section_protect_allows(vad: Vad, new_protect: u32) -> bool {
 
 /// Return the Win32 protection of a not-yet-faulted `UserSwPte::Prototype` page
 /// inside a mapped VAD (for `NtQueryVirtualMemory`).
-pub fn prototype_page_protect(vad: Vad, page: u64) -> u32 {
-    let VadKind::Mapped {
-        section: sec_addr, ..
-    } = vad.kind
-    else {
+pub fn prototype_page_protect(inner: &super::space::AddressSpaceInner, vad: Vad, page: u64) -> u32 {
+    if !matches!(vad.kind, VadKind::Mapped { .. }) {
+        return vad.protect;
+    }
+    let Some(section) = inner.section_of(vad.start) else {
         return vad.protect;
     };
-    let section_body = core::ptr::with_exposed_provenance::<section::Section>(sec_addr);
-    // SAFETY: `vad` keeps `section_body` alive.
-    match unsafe { section::user_section(section_body) } {
+    match section.user_section() {
         Some(UserSection::Image(img, no_exec)) => {
             let idx = ((page - vad.start) / PAGE_SIZE as u64) as usize;
             img.pages.get(idx).map_or(PAGE_NOACCESS, |d| {
@@ -2107,16 +2110,13 @@ pub fn prototype_page_protect(vad: Vad, page: u64) -> u32 {
 
 /// Return the UTF-16 mapped filename for a `VadKind::Mapped` VAD (for
 /// `NtQueryVirtualMemory(MemoryMappedFilenameInformation)`).
-pub fn mapped_filename(vad: Vad) -> Option<Vec<u16>> {
-    let VadKind::Mapped {
-        section: sec_addr, ..
-    } = vad.kind
-    else {
+pub fn mapped_filename(inner: &super::space::AddressSpaceInner, vad: Vad) -> Option<Vec<u16>> {
+    if !matches!(vad.kind, VadKind::Mapped { .. }) {
         return None;
-    };
-    let section_body = core::ptr::with_exposed_provenance::<section::Section>(sec_addr);
-    // SAFETY: `vad` keeps `section_body` alive while caller holds `space.read()`.
-    unsafe { section::user_section(section_body) }
+    }
+    inner
+        .section_of(vad.start)?
+        .user_section()
         .and_then(|u| u.filename())
         .map(|s| s.to_vec())
 }
@@ -2137,7 +2137,6 @@ fn access_ok(mm_prot: u8, access: Access) -> bool {
 /// equals `expected_raw` (preventing races with concurrent `NtProtectVirtualMemory`
 /// or `NtUnmapViewOfSection`).
 fn vad_still_expected(
-    space: &AddressSpace,
     inner: &super::space::AddressSpaceInner,
     vad: Vad,
     page: u64,
@@ -2150,7 +2149,7 @@ fn vad_still_expected(
         .vads
         .find_containing(page)
         .is_some_and(|v| v.start == vad.start && v.end == vad.end && v.kind == vad.kind);
-    same_vad && space.read_pte(page) == expected_raw
+    same_vad && inner.read_pte(page) == expected_raw
 }
 
 /// Resolve a page fault on a `UserSwPte::Prototype` (or lazy `0`) entry inside
@@ -2193,8 +2192,8 @@ pub fn fault_mapped_page(
     // any backing I/O.
     if override_mm_prot != 0 && nk_mm::protect::mm_is_guard(override_mm_prot) {
         let base_prot = override_mm_prot & !nk_mm::protect::MM_PROT_GUARD;
-        let inner = space.lock();
-        if !vad_still_expected(space, &inner, vad, page, expected_raw) {
+        let mut inner = space.lock();
+        if !vad_still_expected(&inner, vad, page, expected_raw) {
             return UserFault::Resolved;
         }
         let next = UserSwPte::Prototype {
@@ -2202,7 +2201,7 @@ pub fn fault_mapped_page(
             mm_prot: base_prot,
         }
         .encode();
-        if space.write_pte(page, next).is_err() {
+        if inner.write_pte(page, next).is_err() {
             return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
         }
         return UserFault::GuardViolation;
@@ -2238,7 +2237,8 @@ pub fn fault_mapped_page(
             let (install_pa, eff_prot, used_shared) =
                 if access == Access::Write && mm_is_cow(mm_prot) {
                     let Some(priv_pa) = alloc_frames(1) else {
-                        release_proto_page(pf.ca, idx, shared_pa, false);
+                        // SAFETY: `section_ref` keeps `pf.ca` alive and `shared_pa` holds our share count.
+                        unsafe { release_proto_page(pf.ca, idx, shared_pa, false) };
                         return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                     };
                     // SAFETY: both frames are valid 4 KiB pages in the direct map.
@@ -2249,36 +2249,40 @@ pub fn fault_mapped_page(
                             PAGE_SIZE,
                         );
                     }
-                    release_proto_page(pf.ca, idx, shared_pa, false);
+                    // SAFETY: `section_ref` keeps `pf.ca` alive and `shared_pa` holds our share count.
+                    unsafe { release_proto_page(pf.ca, idx, shared_pa, false) };
                     (priv_pa, mm_break_cow(mm_prot), false)
                 } else {
                     (shared_pa, mm_prot, true)
                 };
             let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) else {
                 if used_shared {
-                    release_proto_page(pf.ca, idx, shared_pa, false);
+                    // SAFETY: `section_ref` keeps `pf.ca` alive and `shared_pa` holds our share count.
+                    unsafe { release_proto_page(pf.ca, idx, shared_pa, false) };
                 } else {
                     // SAFETY: physical frames are unmapped and no longer referenced.
                     unsafe { free_frames(install_pa, 1) };
                 }
                 return UserFault::AccessViolation;
             };
-            let inner = space.lock();
-            if !vad_still_expected(space, &inner, vad, page, expected_raw) {
+            let mut inner = space.lock();
+            if !vad_still_expected(&inner, vad, page, expected_raw) {
                 if used_shared {
-                    release_proto_page(pf.ca, idx, shared_pa, false);
+                    // SAFETY: `section_ref` keeps `pf.ca` alive and `shared_pa` holds our share count.
+                    unsafe { release_proto_page(pf.ca, idx, shared_pa, false) };
                 } else {
                     // SAFETY: physical frames are unmapped and no longer referenced.
                     unsafe { free_frames(install_pa, 1) };
                 }
                 return UserFault::Resolved;
             }
-            if space
+            if inner
                 .write_pte(page, valid_user_pte(install_pa, hw_prot, cow))
                 .is_err()
             {
                 if used_shared {
-                    release_proto_page(pf.ca, idx, shared_pa, false);
+                    // SAFETY: `section_ref` keeps `pf.ca` alive and `shared_pa` holds our share count.
+                    unsafe { release_proto_page(pf.ca, idx, shared_pa, false) };
                 } else {
                     // SAFETY: physical frames are unmapped and no longer referenced.
                     unsafe { free_frames(install_pa, 1) };
@@ -2299,11 +2303,11 @@ pub fn fault_mapped_page(
                 return UserFault::AccessViolation;
             };
             let pa = (offset + (page - vad.start)) & !(PAGE_SIZE as u64 - 1);
-            let inner = space.lock();
-            if !vad_still_expected(space, &inner, vad, page, expected_raw) {
+            let mut inner = space.lock();
+            if !vad_still_expected(&inner, vad, page, expected_raw) {
                 return UserFault::Resolved;
             }
-            if space
+            if inner
                 .write_pte(page, valid_user_pte(pa, hw_prot, false))
                 .is_err()
             {
@@ -2365,7 +2369,8 @@ pub fn fault_mapped_page(
                 };
                 if access == Access::Write && mm_is_cow(mm_prot) {
                     let Some(priv_pa) = alloc_frames(1) else {
-                        release_proto_page(img.ca, idx as u64, proto_pa, false);
+                        // SAFETY: `section_ref` keeps `img.ca` alive and `proto_pa` holds our share count.
+                        unsafe { release_proto_page(img.ca, idx as u64, proto_pa, false) };
                         return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                     };
                     // SAFETY: both frames are valid 4 KiB pages in the direct map.
@@ -2376,7 +2381,8 @@ pub fn fault_mapped_page(
                             PAGE_SIZE,
                         );
                     }
-                    release_proto_page(img.ca, idx as u64, proto_pa, false);
+                    // SAFETY: `section_ref` keeps `img.ca` alive and `proto_pa` holds our share count.
+                    unsafe { release_proto_page(img.ca, idx as u64, proto_pa, false) };
                     (priv_pa, true, mm_break_cow(mm_prot))
                 } else {
                     (proto_pa, false, mm_prot)
@@ -2388,7 +2394,8 @@ pub fn fault_mapped_page(
                     // SAFETY: physical frames are unmapped and no longer referenced.
                     unsafe { free_frames(install_pa, 1) };
                 } else {
-                    release_proto_page(img.ca, idx as u64, install_pa, false);
+                    // SAFETY: `section_ref` keeps `img.ca` alive and `install_pa` holds our share count.
+                    unsafe { release_proto_page(img.ca, idx as u64, install_pa, false) };
                 }
                 return UserFault::AccessViolation;
             };
@@ -2397,17 +2404,18 @@ pub fn fault_mapped_page(
                 // to the instruction cache on weakly-ordered architectures (arm64).
                 arch::sync_icache(phys_to_virt(install_pa), PAGE_SIZE);
             }
-            let inner = space.lock();
-            if !vad_still_expected(space, &inner, vad, page, expected_raw) {
+            let mut inner = space.lock();
+            if !vad_still_expected(&inner, vad, page, expected_raw) {
                 if owned_priv {
                     // SAFETY: physical frames are unmapped and no longer referenced.
                     unsafe { free_frames(install_pa, 1) };
                 } else {
-                    release_proto_page(img.ca, idx as u64, install_pa, false);
+                    // SAFETY: `section_ref` keeps `img.ca` alive and `install_pa` holds our share count.
+                    unsafe { release_proto_page(img.ca, idx as u64, install_pa, false) };
                 }
                 return UserFault::Resolved;
             }
-            if space
+            if inner
                 .write_pte(page, valid_user_pte(install_pa, hw_prot, cow))
                 .is_err()
             {
@@ -2415,7 +2423,8 @@ pub fn fault_mapped_page(
                     // SAFETY: physical frames are unmapped and no longer referenced.
                     unsafe { free_frames(install_pa, 1) };
                 } else {
-                    release_proto_page(img.ca, idx as u64, install_pa, false);
+                    // SAFETY: `section_ref` keeps `img.ca` alive and `install_pa` holds our share count.
+                    unsafe { release_proto_page(img.ca, idx as u64, install_pa, false) };
                 }
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
             }
@@ -2486,7 +2495,8 @@ pub fn fault_mapped_page(
             let (install_pa, eff_prot, used_shared) =
                 if access == Access::Write && mm_is_cow(mm_prot) {
                     let Some(priv_pa) = alloc_frames(1) else {
-                        release_proto_page(ca, file_page, shared_pa, false);
+                        // SAFETY: `section_ref` keeps `ca` alive and `shared_pa` holds our share count.
+                        unsafe { release_proto_page(ca, file_page, shared_pa, false) };
                         return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                     };
                     // SAFETY: both frames are valid 4 KiB pages in the direct map.
@@ -2497,7 +2507,8 @@ pub fn fault_mapped_page(
                             PAGE_SIZE,
                         );
                     }
-                    release_proto_page(ca, file_page, shared_pa, false);
+                    // SAFETY: `section_ref` keeps `ca` alive and `shared_pa` holds our share count.
+                    unsafe { release_proto_page(ca, file_page, shared_pa, false) };
                     (priv_pa, mm_break_cow(mm_prot), false)
                 } else {
                     (shared_pa, mm_prot, true)
@@ -2505,7 +2516,8 @@ pub fn fault_mapped_page(
 
             let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) else {
                 if used_shared {
-                    release_proto_page(ca, file_page, shared_pa, false);
+                    // SAFETY: `section_ref` keeps `ca` alive and `shared_pa` holds our share count.
+                    unsafe { release_proto_page(ca, file_page, shared_pa, false) };
                 } else {
                     // SAFETY: physical frames are unmapped and no longer referenced.
                     unsafe { free_frames(install_pa, 1) };
@@ -2513,22 +2525,24 @@ pub fn fault_mapped_page(
                 return UserFault::AccessViolation;
             };
 
-            let inner = space.lock();
-            if !vad_still_expected(space, &inner, vad, page, expected_raw) {
+            let mut inner = space.lock();
+            if !vad_still_expected(&inner, vad, page, expected_raw) {
                 if used_shared {
-                    release_proto_page(ca, file_page, shared_pa, false);
+                    // SAFETY: `section_ref` keeps `ca` alive and `shared_pa` holds our share count.
+                    unsafe { release_proto_page(ca, file_page, shared_pa, false) };
                 } else {
                     // SAFETY: physical frames are unmapped and no longer referenced.
                     unsafe { free_frames(install_pa, 1) };
                 }
                 return UserFault::Resolved;
             }
-            if space
+            if inner
                 .write_pte(page, valid_user_pte(install_pa, hw_prot, cow))
                 .is_err()
             {
                 if used_shared {
-                    release_proto_page(ca, file_page, shared_pa, false);
+                    // SAFETY: `section_ref` keeps `ca` alive and `shared_pa` holds our share count.
+                    unsafe { release_proto_page(ca, file_page, shared_pa, false) };
                 } else {
                     // SAFETY: physical frames are unmapped and no longer referenced.
                     unsafe { free_frames(install_pa, 1) };
@@ -2542,26 +2556,24 @@ pub fn fault_mapped_page(
 }
 
 /// [`NtCreateSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwcreatesection).
-pub fn create_section(
-    section_handle: CallerOut<nk_ntabi::ob::Handle>,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_section(
+    rq: &Requestor<'_>,
+    section_handle: UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
-    maximum_size: CallerIn<i64>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    maximum_size: UserIn<'_, i64>,
     section_page_protection: u32,
     allocation_attributes: u32,
     file_handle: nk_ntabi::ob::Handle,
-) -> NTSTATUS {
-    let mode = section_handle.mode();
-    let max_size_opt = match maximum_size.read_opt() {
-        Ok(Some(v)) if v < 0 => return STATUS_INVALID_PARAMETER_4,
-        Ok(Some(v)) => Some(v as u64),
-        Ok(None) => None,
-        Err(st) => return st,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    let max_size_opt = match maximum_size.read_opt()? {
+        Some(v) if v < 0 => return Err(STATUS_INVALID_PARAMETER_4),
+        Some(v) => Some(v as u64),
+        None => None,
     };
-    let oa = match object_attributes.capture_oa() {
-        Ok(oa) => oa,
-        Err(st) => return st,
-    };
+    let oa = object_attributes.capture_oa()?;
 
     const SEC_PARTITION_OWNER_HANDLE: u32 = 0x0004_0000;
     const SEC_64K_PAGES: u32 = 0x0008_0000;
@@ -2579,28 +2591,25 @@ pub fn create_section(
         | SEC_64K_PAGES
         | MEM_LARGE_PAGES;
     if (allocation_attributes & !valid_alloc) != 0 {
-        return STATUS_INVALID_PARAMETER_6;
+        return Err(STATUS_INVALID_PARAMETER_6);
     }
     let is_image = (allocation_attributes & SEC_IMAGE) != 0
         || (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
     let is_partition_owner = (allocation_attributes & SEC_PARTITION_OWNER_HANDLE) != 0;
 
-    let (root, name, attrs, sd_buf) = match oa {
-        Some(oa) => {
-            let sd_buf = oa.security_descriptor_buf(mode);
-            (oa.root, oa.name.unwrap_or_default(), oa.attributes, sd_buf)
-        }
-        None => (
-            core::ptr::null_mut(),
-            Vec::new(),
-            0,
-            capture::CallerSelfDelimited::null(mode),
+    let (root, name, attrs) = match oa.as_ref() {
+        Some(oa) => (
+            oa.root(),
+            oa.name().map(|n| n.to_vec()).unwrap_or_default(),
+            oa.attributes(),
         ),
+        None => (core::ptr::null_mut(), Vec::new(), 0),
     };
-    let assigned_sd = crate::se::assign_created_sd_from_caller(
-        sd_buf,
+    let assigned_sd = crate::se::assign_created_sd_from_oa(
+        oa.as_ref(),
         false,
-        object::SECTION_TYPE.generic_mapping_ref(),
+        &object::SECTION_TYPE.generic_mapping_copy(),
+        rq.mode(),
     );
     let assigned_sd = match assigned_sd {
         Ok(sd) => sd,
@@ -2614,7 +2623,7 @@ pub fn create_section(
             ) {
                 Ok((found, granted)) => {
                     let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
-                    let h = match handle::open_typed(
+                    let h = handle::open_typed(
                         &found,
                         granted,
                         Attributes {
@@ -2622,29 +2631,25 @@ pub fn create_section(
                             protect_from_close: false,
                         },
                         kernel_handle,
-                    ) {
-                        Ok(h) => h,
-                        Err(st) => return st,
-                    };
+                    )?;
                     if let Err(st) = section_handle.write(h) {
-                        let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
-                        return st;
+                        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+                        return Err(st);
                     }
-                    return STATUS_OBJECT_NAME_EXISTS;
+                    return Ok(STATUS_OBJECT_NAME_EXISTS);
                 }
-                Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => return sd_err,
-                Err(st) => return st,
+                Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
+                    return Err(sd_err);
+                }
+                Err(st) => return Err(st),
             }
         }
-        Err(st) => return st,
+        Err(st) => return Err(st),
     };
 
     // Resolve optional namespace root directory before allocating the section.
     let ns_root = if !name.is_empty() {
-        match ob::resolve_namespace_root(root, false, mode) {
-            Ok(r) => r,
-            Err(st) => return st,
-        }
+        ob::resolve_namespace_root(root, false, mode)?
     } else {
         None
     };
@@ -2652,16 +2657,13 @@ pub fn create_section(
     let leaf_name = (!name.is_empty()).then(|| ob::leaf(&name));
     let sec_ref: object::ObRef<section::Section> = if file_handle.is_null() || is_partition_owner {
         if is_image {
-            return STATUS_INVALID_FILE_FOR_SECTION;
+            return Err(STATUS_INVALID_FILE_FOR_SECTION);
         }
         let Some(sz) = max_size_opt.filter(|&s| s > 0) else {
-            return STATUS_INVALID_PARAMETER_4;
+            return Err(STATUS_INVALID_PARAMETER_4);
         };
         let committed = (allocation_attributes & SEC_RESERVE) == 0;
-        match create_pagefile_section_named(sz, section_page_protection, committed, leaf_name) {
-            Ok(r) => r,
-            Err(st) => return st,
-        }
+        create_pagefile_section_named(sz, section_page_protection, committed, leaf_name)?
     } else {
         const FILE_READ_DATA: u32 = 0x0001;
         const FILE_WRITE_DATA: u32 = 0x0002;
@@ -2697,17 +2699,11 @@ pub fn create_section(
         {
             req_file_access |= FILE_WRITE_DATA;
         }
-        let (file_ob, _) = match handle::reference_typed::<FILE_OBJECT>(
-            file_handle,
-            req_file_access,
-            capture::handle_mode(mode),
-        ) {
-            Ok(v) => v,
-            Err(st) => return st,
-        };
+        let (file_ob, _) =
+            handle::reference_typed::<FILE_OBJECT>(file_handle, req_file_access, rq.handle_mode())?;
         let file_obj = file_ob.as_ptr();
         // SAFETY: `file_ob` keeps `file_obj` alive across section creation.
-        match unsafe {
+        unsafe {
             create_file_section_from_object(
                 file_obj,
                 max_size_opt,
@@ -2716,10 +2712,7 @@ pub fn create_section(
                 is_image,
                 leaf_name,
             )
-        } {
-            Ok(r) => r,
-            Err(st) => return st,
-        }
+        }?
     };
 
     // Attach any explicit creation security descriptor before inserting into
@@ -2728,42 +2721,36 @@ pub fn create_section(
     if let Some(ref bytes) = assigned_sd
         && !ob::security::set_typed(&sec_ref, bytes)
     {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
 
     // Enter into OB namespace if named.
     let (final_ob, existed) = if !name.is_empty() {
-        match ob::insert_named_typed(
+        ob::insert_named_typed(
             ns_root.as_ref(),
             &name,
             sec_ref,
             attrs & OBJ_PERMANENT != 0,
             attrs & OBJ_OPENIF != 0,
             mode,
-        ) {
-            Ok(pair) => pair,
-            Err(st) => return st,
-        }
+        )?
     } else {
         (sec_ref, false)
     };
     drop(ns_root);
 
     let granted_access = if existed {
-        match ob::check_access_typed(
+        ob::check_access_typed(
             &final_ob,
             desired_access,
             mode,
             attrs & OBJ_FORCE_ACCESS_CHECK != 0,
-        ) {
-            Ok(g) => g,
-            Err(st) => return st,
-        }
+        )?
     } else {
         object::SECTION_TYPE.resolve_access(desired_access)
     };
     let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
-    let h = match handle::open_typed(
+    let h = handle::open_typed(
         &final_ob,
         granted_access,
         Attributes {
@@ -2771,87 +2758,70 @@ pub fn create_section(
             protect_from_close: false,
         },
         kernel_handle,
-    ) {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
+    )?;
     if let Err(st) = section_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
-        return st;
+        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        return Err(st);
     }
-    if existed {
+    Ok(if existed {
         STATUS_OBJECT_NAME_EXISTS
     } else {
         STATUS_SUCCESS
-    }
+    })
 }
 
 /// [`NtOpenSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwopensection).
-pub fn open_section(
-    section_handle: CallerOut<nk_ntabi::ob::Handle>,
+pub(crate) fn open_section(
+    rq: &Requestor<'_>,
+    section_handle: UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
-) -> NTSTATUS {
-    let mode = section_handle.mode();
-    let Some(oa) = (match object_attributes.capture_oa() {
-        Ok(oa) => oa,
-        Err(st) => return st,
-    }) else {
-        return STATUS_INVALID_PARAMETER;
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    let Some(oa) = object_attributes.capture_oa()? else {
+        return Err(STATUS_INVALID_PARAMETER);
     };
-    let name = oa.name.unwrap_or_default();
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
+    let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
-        return STATUS_OBJECT_NAME_INVALID;
+        return Err(STATUS_OBJECT_NAME_INVALID);
     }
-    let (found, granted) = match ob::open_by_name_typed::<section::Section>(
-        oa.root,
-        &name,
-        oa.attributes,
-        desired_access,
-        mode,
-    ) {
-        Ok(res) => res,
-        Err(st) => return st,
-    };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
-    let h = match handle::open_typed(
+    let (found, granted) =
+        ob::open_by_name_typed::<section::Section>(root, &name, oa_attrs, desired_access, mode)?;
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
+    let h = handle::open_typed(
         &found,
         granted,
         Attributes {
-            inherit: oa.attributes & OBJ_INHERIT != 0,
+            inherit: oa_attrs & OBJ_INHERIT != 0,
             protect_from_close: false,
         },
         kernel_handle,
-    ) {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
+    )?;
     if let Err(st) = section_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
-        return st;
+        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        return Err(st);
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// [`NtQuerySection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerysection).
-pub fn query_section(
+pub(crate) fn query_section(
+    rq: &Requestor<'_>,
     section_handle: nk_ntabi::ob::Handle,
     section_information_class: u32,
-    section_information: CallerOutBuf,
+    mut section_information: UserOutBuf<'_>,
     section_information_length: usize,
-    return_length: CallerOut<usize>,
-) -> NTSTATUS {
-    let mode = section_information.mode();
-    let (sec_ob, _) = match handle::reference_typed::<section::Section>(
+    return_length: UserOut<'_, usize>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let (sec_ob, _) = handle::reference_typed::<section::Section>(
         section_handle,
         SECTION_QUERY,
-        capture::handle_mode(mode),
-    ) {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+        rq.handle_mode(),
+    )?;
     let Some(user_sec) = sec_ob.user_section() else {
-        return STATUS_INVALID_HANDLE;
+        return Err(STATUS_INVALID_HANDLE);
     };
 
     match section_information_class {
@@ -2859,7 +2829,7 @@ pub fn query_section(
             let needed = size_of::<SECTION_BASIC_INFORMATION>();
             if section_information_length < needed {
                 let _ = return_length.write_opt(needed);
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let size = sec_ob.size();
             let info = SECTION_BASIC_INFORMATION {
@@ -2871,32 +2841,24 @@ pub fn query_section(
                 _pad0: 0,
                 MaximumSize: size as i64,
             };
-            if let Err(st) = section_information.write::<SECTION_BASIC_INFORMATION>(info) {
-                return st;
-            }
-            if let Err(st) = return_length.write_opt(needed) {
-                return st;
-            }
-            STATUS_SUCCESS
+            section_information.write::<SECTION_BASIC_INFORMATION>(info)?;
+            return_length.write_opt(needed)?;
+            Ok(STATUS_SUCCESS)
         }
         SECTION_IMAGE_INFORMATION_CLASS => {
             let UserSection::Image(img, _) = user_sec else {
-                return STATUS_SECTION_NOT_IMAGE;
+                return Err(STATUS_SECTION_NOT_IMAGE);
             };
             let needed = size_of::<SECTION_IMAGE_INFORMATION>();
             if section_information_length < needed {
                 let _ = return_length.write_opt(needed);
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            if let Err(st) = section_information.write::<SECTION_IMAGE_INFORMATION>(img.info) {
-                return st;
-            }
-            if let Err(st) = return_length.write_opt(needed) {
-                return st;
-            }
-            STATUS_SUCCESS
+            section_information.write::<SECTION_IMAGE_INFORMATION>(img.info)?;
+            return_length.write_opt(needed)?;
+            Ok(STATUS_SUCCESS)
         }
-        _ => STATUS_INVALID_INFO_CLASS,
+        _ => Err(STATUS_INVALID_INFO_CLASS),
     }
 }
 
@@ -2910,42 +2872,33 @@ pub fn query_section(
 unsafe fn map_view_objects(
     section_body: *mut section::Section,
     space: &AddressSpace,
-    base_address: CallerInOut<*mut c_void>,
+    target_pid: u64,
+    base_address: UserInOut<'_, *mut c_void>,
     zero_bits: usize,
     commit_size: usize,
-    section_offset: CallerInOut<i64>,
-    view_size: CallerInOut<usize>,
+    section_offset: UserInOut<'_, i64>,
+    view_size: UserInOut<'_, usize>,
     inherit_disposition: u32,
     allocation_type: u32,
     win32_protect: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     if inherit_disposition != VIEW_SHARE && inherit_disposition != VIEW_UNMAP {
-        return STATUS_INVALID_PARAMETER_8;
+        return Err(STATUS_INVALID_PARAMETER_8);
     }
-    let req_base = match base_address.read() {
-        Ok(p) => p.addr() as u64,
-        Err(st) => return st,
+    let (req_base_ptr, base_out) = base_address.read_for_write()?;
+    let req_base = req_base_ptr.addr() as u64;
+    let (req_view_size, size_out) = view_size.read_for_write()?;
+    let req_view_size = req_view_size as u64;
+    let (req_offset_opt, offset_out) = section_offset.read_opt_for_write()?;
+    let req_offset = match req_offset_opt {
+        None => 0u64,
+        Some(v) if v < 0 => return Err(STATUS_INVALID_PARAMETER_6),
+        Some(v) => v as u64,
     };
-    let req_view_size = match view_size.read() {
-        Ok(s) => s as u64,
-        Err(st) => return st,
-    };
-    let req_offset = if section_offset.is_null() {
-        0u64
-    } else {
-        match section_offset.read() {
-            Ok(v) if v < 0 => return STATUS_INVALID_PARAMETER_6,
-            Ok(v) => v as u64,
-            Err(st) => return st,
-        }
-    };
-    let max_va = match super::vm::zero_bits_ceiling(zero_bits) {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+    let max_va = super::vm::zero_bits_ceiling(zero_bits)?;
 
     // SAFETY: caller guarantees `section_body` is a live `SECTION_TYPE`.
-    let (out_base, out_size, status) = match unsafe {
+    let (out_base, out_size, status) = unsafe {
         map_view_in_space_commit(
             section_body,
             space,
@@ -2957,47 +2910,56 @@ unsafe fn map_view_objects(
             win32_protect,
             max_va,
         )
-    } {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+    }?;
 
-    if let Err(st) = base_address.write(core::ptr::with_exposed_provenance_mut(out_base as usize)) {
+    if let Err(st) = base_out.write(core::ptr::with_exposed_provenance_mut(out_base as usize)) {
         let _ = unmap_view_in_space(space, out_base);
-        return st;
+        return Err(st);
     }
-    if let Err(st) = view_size.write(out_size as usize) {
+    if let Err(st) = size_out.write(out_size as usize) {
         let _ = unmap_view_in_space(space, out_base);
-        return st;
+        return Err(st);
     }
-    if !section_offset.is_null() {
+    if req_offset_opt.is_some() {
         let aligned_off = req_offset & !(ALLOC_GRANULARITY - 1);
-        if let Err(st) = section_offset.write(aligned_off as i64) {
+        if let Err(st) = offset_out.write(aligned_off as i64) {
             let _ = unmap_view_in_space(space, out_base);
-            return st;
+            return Err(st);
         }
     }
-    status
+    if crate::ps::notify::has_image_callbacks() {
+        // SAFETY: `section_body` is a live `SECTION_TYPE` kept alive by the caller.
+        if let Some(UserSection::Image(img, _)) = unsafe { section::user_section(section_body) } {
+            crate::ps::notify::notify_image_load(
+                &img.file_name,
+                target_pid,
+                out_base,
+                out_size as usize,
+                false,
+            );
+        }
+    }
+    Ok(status)
 }
 
 /// [`NtMapViewOfSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwmapviewofsection):
 /// map a view of `section_handle` into `process_handle`.
 #[allow(clippy::too_many_arguments)]
-pub fn map_view_of_section(
+pub(crate) fn map_view_of_section(
+    rq: &Requestor<'_>,
     section_handle: nk_ntabi::ob::Handle,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: CallerInOut<*mut c_void>,
+    base_address: UserInOut<'_, *mut c_void>,
     zero_bits: usize,
     commit_size: usize,
-    section_offset: CallerInOut<i64>,
-    view_size: CallerInOut<usize>,
+    section_offset: UserInOut<'_, i64>,
+    view_size: UserInOut<'_, usize>,
     inherit_disposition: u32,
     allocation_type: u32,
     win32_protect: u32,
-) -> NTSTATUS {
-    let mode = base_address.mode();
+) -> Result<NTSTATUS, NTSTATUS> {
     if inherit_disposition != VIEW_SHARE && inherit_disposition != VIEW_UNMAP {
-        return STATUS_INVALID_PARAMETER_8;
+        return Err(STATUS_INVALID_PARAMETER_8);
     }
     let req_access = match win32_protect & 0xFF {
         PAGE_READWRITE => SECTION_MAP_READ | SECTION_MAP_WRITE,
@@ -3007,27 +2969,17 @@ pub fn map_view_of_section(
         PAGE_EXECUTE_READWRITE => SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_MAP_EXECUTE,
         _ => SECTION_MAP_READ,
     };
-    let (sec_ob, _) = match handle::reference_typed::<section::Section>(
-        section_handle,
-        req_access,
-        capture::handle_mode(mode),
-    ) {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
-    let target = match resolve_target_process(process_handle, PROCESS_VM_OPERATION, mode) {
-        Ok(t) => t,
-        Err(st) => return st,
-    };
-    let space = match target.space() {
-        Ok(s) => s,
-        Err(st) => return st,
-    };
+    let (sec_ob, _) =
+        handle::reference_typed::<section::Section>(section_handle, req_access, rq.handle_mode())?;
+    let target = resolve_target_process(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let space = target.space()?;
+    let target_pid = target.pid();
     // SAFETY: `sec_ob` keeps the section alive and `target` keeps `space` alive.
     unsafe {
         map_view_objects(
             sec_ob.as_ptr(),
             space,
+            target_pid,
             base_address,
             zero_bits,
             commit_size,
@@ -3061,40 +3013,40 @@ pub fn unmap_view_in_space(space: &AddressSpace, base_va: u64) -> NTSTATUS {
         // removing the VAD and dropping `space.lock()`, preventing any
         // concurrent map/allocate from reusing this VA range while old PTEs
         // are still being torn down.
-        unmap_vad_ptes(space, found, true);
-        space.prune_empty_tables(found.start, found.end, true);
+        let Some(detached) = inner.remove_mapped_vad(found.start) else {
+            return STATUS_NOT_MAPPED_VIEW;
+        };
+        if let Some(ref sec) = detached.section {
+            unmap_vad_ptes(&mut inner, detached.vad, sec, true);
+        }
+        inner.prune_empty_tables(found.start, found.end, true);
         inner.clear_locks_in(found.start, found.end);
-        inner.vads.remove(found.start);
-        found
+        detached
     };
     unmap_vad_finish(vad);
     STATUS_SUCCESS
 }
 
 /// [`NtUnmapViewOfSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwunmapviewofsection).
-pub extern "C" fn NtUnmapViewOfSection(
+pub(crate) fn unmap_view_of_section(
+    rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: *mut c_void,
-) -> NTSTATUS {
-    NtUnmapViewOfSectionEx(process_handle, base_address, 0)
+    base_address: UserVa,
+) -> Result<NTSTATUS, NTSTATUS> {
+    unmap_view_of_section_ex(rq, process_handle, base_address, 0)
 }
 
 /// [`NtUnmapViewOfSectionEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwunmapviewofsection).
-pub extern "C" fn NtUnmapViewOfSectionEx(
+pub(crate) fn unmap_view_of_section_ex(
+    rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: *mut c_void,
+    base_address: UserVa,
     _flags: u32,
-) -> NTSTATUS {
-    let mode = capture::mode();
-    let target = match resolve_target_process(process_handle, PROCESS_VM_OPERATION, mode) {
-        Ok(t) => t,
-        Err(st) => return st,
-    };
-    let space = match target.space() {
-        Ok(s) => s,
-        Err(st) => return st,
-    };
-    unmap_view_in_space(space, base_address.addr() as u64)
+) -> Result<NTSTATUS, NTSTATUS> {
+    let target = resolve_target_process(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let space = target.space()?;
+    let st = unmap_view_in_space(space, base_address.addr() as u64);
+    if nt_error(st) { Err(st) } else { Ok(st) }
 }
 
 /// [`NtAreMappedFilesTheSame`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/):
@@ -3102,47 +3054,42 @@ pub extern "C" fn NtUnmapViewOfSectionEx(
 /// the same backing file (`STATUS_SUCCESS`), different files
 /// (`STATUS_NOT_SAME_DEVICE`), or are not both file-backed mapped views
 /// (`STATUS_INVALID_ADDRESS`).
-pub extern "C" fn NtAreMappedFilesTheSame(
-    file1_mapped_as_an_image: *mut c_void,
-    file2_mapped_as_file: *mut c_void,
-) -> NTSTATUS {
+pub(crate) fn are_mapped_files_the_same(
+    _rq: &Requestor<'_>,
+    file1_mapped_as_an_image: UserVa,
+    file2_mapped_as_file: UserVa,
+) -> Result<NTSTATUS, NTSTATUS> {
     let va1 = (file1_mapped_as_an_image.addr() as u64) & !PAGE_MASK;
     let va2 = (file2_mapped_as_file.addr() as u64) & !PAGE_MASK;
     if !(MIN_USER_VA..USER_PROBE_VA).contains(&va1) || !(MIN_USER_VA..USER_PROBE_VA).contains(&va2)
     {
-        return STATUS_INVALID_ADDRESS;
+        return Err(STATUS_INVALID_ADDRESS);
     }
     let proc = crate::ps::process::PsGetCurrentProcess();
     if proc.is_null() {
-        return STATUS_INVALID_ADDRESS;
+        return Err(STATUS_INVALID_ADDRESS);
     }
     // SAFETY: current process is live.
     let Some(space) = (unsafe { crate::ps::process::address_space(proc) }) else {
-        return STATUS_INVALID_ADDRESS;
+        return Err(STATUS_INVALID_ADDRESS);
     };
     let inner = space.read();
     let (Some(v1), Some(v2)) = (
         inner.vads.find_containing(va1),
         inner.vads.find_containing(va2),
     ) else {
-        return STATUS_INVALID_ADDRESS;
+        return Err(STATUS_INVALID_ADDRESS);
     };
-    let (VadKind::Mapped { section: s1, .. }, VadKind::Mapped { section: s2, .. }) =
-        (v1.kind, v2.kind)
-    else {
-        return STATUS_INVALID_ADDRESS;
+    let (Some(b1), Some(b2)) = (inner.section_of(v1.start), inner.section_of(v2.start)) else {
+        return Err(STATUS_INVALID_ADDRESS);
     };
-    let b1 = core::ptr::with_exposed_provenance::<section::Section>(s1);
-    let b2 = core::ptr::with_exposed_provenance::<section::Section>(s2);
 
     // Extract `(Option<sop_addr>, Option<&[u16]>)` for each file-backed section.
-    let file_identity = |body: *const section::Section| -> Option<(usize, Option<&[u16]>)> {
-        // SAFETY: VAD keeps `body` alive while `space.read()` is held.
-        let usec = unsafe { section::user_section(body) }?;
+    fn file_identity(body: &section::Section) -> Option<(usize, Option<&[u16]>)> {
+        let usec = body.user_section()?;
         match usec {
             UserSection::DataFile(d) => {
-                // SAFETY: `body` is live.
-                let ca = unsafe { section::section_ca(body) };
+                let ca = body.ca();
                 let sop = if !ca.is_null() {
                     // SAFETY: `ca` is live while `body` holds a ref.
                     unsafe { (*ca).sop.addr() }
@@ -3155,8 +3102,7 @@ pub extern "C" fn NtAreMappedFilesTheSame(
                 ))
             }
             UserSection::Image(img, _) => {
-                // SAFETY: `body` is live.
-                let ica = unsafe { section::section_ica(body) };
+                let ica = body.ica();
                 let sop = if !ica.is_null() {
                     // SAFETY: `ica` is live while `body` holds a ref.
                     unsafe { (*ica).sop.addr() }
@@ -3170,58 +3116,48 @@ pub extern "C" fn NtAreMappedFilesTheSame(
             }
             UserSection::Pagefile(_) | UserSection::PhysicalMemory => None,
         }
-    };
+    }
 
     let (Some((sop1, name1)), Some((sop2, name2))) = (file_identity(b1), file_identity(b2)) else {
-        return STATUS_INVALID_ADDRESS;
+        return Err(STATUS_INVALID_ADDRESS);
     };
     if sop1 != 0 && sop2 != 0 {
         if sop1 == sop2 {
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         } else {
-            STATUS_NOT_SAME_DEVICE
+            Err(STATUS_NOT_SAME_DEVICE)
         }
-    } else if s1 == s2 || (name1.is_some() && name1 == name2) {
-        STATUS_SUCCESS
+    } else if core::ptr::eq(b1, b2) || (name1.is_some() && name1 == name2) {
+        Ok(STATUS_SUCCESS)
     } else {
-        STATUS_NOT_SAME_DEVICE
+        Err(STATUS_NOT_SAME_DEVICE)
     }
 }
 
 /// [`NtFlushVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwflushvirtualmemory):
 /// propagate hardware dirty bits from user PTEs into the PFN database and flush
 /// mapped file ranges through `mm::flush`.
-pub fn flush_virtual_memory(
+pub(crate) fn flush_virtual_memory(
+    rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: CallerInOut<*mut c_void>,
-    region_size: CallerInOut<usize>,
-    io_status: CallerOut<IO_STATUS_BLOCK>,
-) -> NTSTATUS {
-    let mode = base_address.mode();
-    let req_base = match base_address.read() {
-        Ok(p) => p.addr() as u64,
-        Err(st) => return st,
-    };
-    let req_size = match region_size.read() {
-        Ok(s) => s as u64,
-        Err(st) => return st,
-    };
-    let target = match resolve_target_process(process_handle, PROCESS_VM_OPERATION, mode) {
-        Ok(t) => t,
-        Err(st) => return st,
-    };
-    let space = match target.space() {
-        Ok(s) => s,
-        Err(st) => return st,
-    };
+    base_address: UserInOut<'_, *mut c_void>,
+    region_size: UserInOut<'_, usize>,
+    io_status: UserOut<'_, IO_STATUS_BLOCK>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let (req_base_ptr, base_out) = base_address.read_for_write()?;
+    let req_base = req_base_ptr.addr() as u64;
+    let (req_size, size_out) = region_size.read_for_write()?;
+    let req_size = req_size as u64;
+    let target = resolve_target_process(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let space = target.space()?;
     let start = req_base & !PAGE_MASK;
     let (flush_start, flush_len, ca_and_off) = {
         let inner = space.lock();
         if inner.torn_down {
-            return STATUS_PROCESS_IS_TERMINATING;
+            return Err(STATUS_PROCESS_IS_TERMINATING);
         }
         let Some(vad) = inner.vads.find_containing(start).copied() else {
-            return STATUS_NOT_MAPPED_VIEW;
+            return Err(STATUS_NOT_MAPPED_VIEW);
         };
         let end = if req_size == 0 {
             vad.end
@@ -3232,22 +3168,22 @@ pub fn flush_virtual_memory(
                 .map_or(vad.end, |e| e.min(vad.end))
         };
         let ca_info = if let VadKind::Mapped {
-            section: sec_addr,
             offset,
             share_write: true,
             ..
         } = vad.kind
         {
-            let sec_body = core::ptr::with_exposed_provenance_mut::<section::Section>(sec_addr);
-            // SAFETY: `vad` keeps `sec_body` alive under `space.lock()`.
-            let ca = unsafe { section::section_ca(sec_body) };
-            (!ca.is_null()).then(|| {
+            let sec_ref = inner.section_ref_of(vad.start);
+            let ca = sec_ref.as_ref().map_or(core::ptr::null_mut(), |s| s.ca());
+            if let Some(sec_ref) = sec_ref
+                && !ca.is_null()
+            {
                 // Transfer hardware dirty bits to PFN database and atomically clear
                 // the hardware dirty bit without racing against Accessed updates.
                 let arch_pt = arch::pt_arch();
                 let mut flush_lo = u64::MAX;
                 let mut flush_hi = 0u64;
-                space.walk_ptes(start, end, |va, slot| {
+                inner.walk_ptes(start, end, |va, slot| {
                     let pte = slot.load(Ordering::Relaxed);
                     if arch_pt.present(pte) && arch_pt.dirty(pte) {
                         let clear_bits = pte ^ arch_pt.clean(pte);
@@ -3273,22 +3209,22 @@ pub fn flush_virtual_memory(
                         ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
                     );
                 }
-                // Hold an object reference on the section across the flush so a
+                // `sec_ref` holds a counted `ObRef<Section>` across the flush so a
                 // concurrent `NtUnmapViewOfSection` cannot tear down `ca`/`sop`
                 // while `flush_section` runs outside `space.lock()`.
-                // SAFETY: `sec_body` is live while `vad` exists under `space.lock()`.
-                unsafe { object::reference(sec_body.cast()) };
-                // SAFETY: `ca` is live while `sec_body` is referenced.
+                // SAFETY: `ca` is live while `sec_ref` is referenced.
                 let sop = unsafe { (*ca).sop };
-                (sec_body, sop, offset + (start - vad.start))
-            })
+                Some((sec_ref, sop, offset + (start - vad.start)))
+            } else {
+                None
+            }
         } else {
             None
         };
         (start, end - start, ca_info)
     };
 
-    let iosb = if let Some((sec_body, sop, file_off)) = ca_and_off {
+    let iosb = if let Some((_sec_ref, sop, file_off)) = ca_and_off {
         // Chunk lengths > 16 MiB so `flush_section`'s `u32` byte-length
         // parameter never truncates large views.
         const FLUSH_CHUNK: u64 = 16 * 1024 * 1024;
@@ -3311,8 +3247,6 @@ pub fn flush_virtual_memory(
             }
             done += u64::from(part);
         }
-        // SAFETY: balances `object::reference(sec_body)` taken under `space.lock()`.
-        unsafe { object::dereference(sec_body.cast()) };
         last
     } else {
         IO_STATUS_BLOCK {
@@ -3321,43 +3255,44 @@ pub fn flush_virtual_memory(
         }
     };
 
-    let _ = base_address.write(core::ptr::with_exposed_provenance_mut(flush_start as usize));
-    let _ = region_size.write(flush_len as usize);
+    let _ = base_out.write(core::ptr::with_exposed_provenance_mut(flush_start as usize));
+    let _ = size_out.write(flush_len as usize);
     if !io_status.is_null() {
         let _ = io_status.write_iosb(iosb);
     }
-    iosb.Status
+    if nt_error(iosb.Status) {
+        Err(iosb.Status)
+    } else {
+        Ok(iosb.Status)
+    }
 }
 
 /// [`NtExtendSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntextendsection).
-pub fn extend_section(
+pub(crate) fn extend_section(
+    rq: &Requestor<'_>,
     section_handle: nk_ntabi::ob::Handle,
-    new_section_size: CallerInOut<i64>,
-) -> NTSTATUS {
-    let mode = new_section_size.mode();
-    let req = match new_section_size.read() {
-        Ok(v) if v < 0 => return STATUS_INVALID_PARAMETER_2,
-        Ok(v) => v as u64,
-        Err(st) => return st,
-    };
-    let (sec_ob, _) = match handle::reference_typed::<section::Section>(
+    new_section_size: UserInOut<'_, i64>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let (req_raw, size_out) = new_section_size.read_for_write()?;
+    if req_raw < 0 {
+        return Err(STATUS_INVALID_PARAMETER_2);
+    }
+    let req = req_raw as u64;
+    let (sec_ob, _) = handle::reference_typed::<section::Section>(
         section_handle,
         SECTION_EXTEND_SIZE,
-        capture::handle_mode(mode),
-    ) {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
+        rq.handle_mode(),
+    )?;
     let Some(user_sec) = sec_ob.user_section() else {
-        return STATUS_INVALID_HANDLE;
+        return Err(STATUS_INVALID_HANDLE);
     };
     let final_size = match user_sec {
         UserSection::Pagefile(pf) => {
             let Some(new_aligned) = req.checked_next_multiple_of(PAGE_SIZE as u64) else {
-                return STATUS_SECTION_TOO_BIG;
+                return Err(STATUS_SECTION_TOO_BIG);
             };
             if new_aligned > USER_PROBE_VA {
-                return STATUS_SECTION_TOO_BIG;
+                return Err(STATUS_SECTION_TOO_BIG);
             }
             let mut cur = pf.max_size.load(Ordering::Acquire);
             loop {
@@ -3367,7 +3302,7 @@ pub fn extend_section(
                 let delta_pages = if (pf.alloc_attrs & SEC_RESERVE) == 0 {
                     let dp = (new_aligned - cur) / PAGE_SIZE as u64;
                     if !super::try_charge_commit(dp) {
-                        return STATUS_COMMITMENT_LIMIT;
+                        return Err(STATUS_COMMITMENT_LIMIT);
                     }
                     dp
                 } else {
@@ -3396,7 +3331,7 @@ pub fn extend_section(
         UserSection::DataFile(df) => {
             // Only writable data-file sections may extend the backing file EOF.
             if !matches!(df.protect & 0xFF, PAGE_READWRITE | PAGE_EXECUTE_READWRITE) {
-                return STATUS_ACCESS_DENIED;
+                return Err(STATUS_ACCESS_DENIED);
             }
             let ca = sec_ob.ca();
             if !ca.is_null() {
@@ -3409,31 +3344,26 @@ pub fn extend_section(
                     {
                         let eof_bytes = (req as i64).to_le_bytes();
                         // SAFETY: `fobj` is live; `FileEndOfFileInformation` = 20.
-                        let res = unsafe { file::set_information_object(fobj, 20, &eof_bytes) }
-                            .map_err(io_err_status);
-                        match res {
-                            Ok(r) if nt_error(r.status) => return r.status,
-                            Err(st) => return st,
-                            Ok(_) => {}
+                        let r = unsafe { file::set_information_object(fobj, 20, &eof_bytes) }
+                            .map_err(io_err_status)?;
+                        if nt_error(r.status) {
+                            return Err(r.status);
                         }
                     }
                 }
                 // SAFETY: `sec_ob` pins `ca`.
-                let grown = match unsafe { section::extend_control_area(ca, req) } {
-                    Ok(sz) => sz,
-                    Err(st) => return st,
-                };
+                let grown = unsafe { section::extend_control_area(ca, req) }?;
                 sec_ob.grow_size(grown)
             } else {
                 sec_ob.size()
             }
         }
-        UserSection::Image(..) | UserSection::PhysicalMemory => return STATUS_SECTION_NOT_EXTENDED,
+        UserSection::Image(..) | UserSection::PhysicalMemory => {
+            return Err(STATUS_SECTION_NOT_EXTENDED);
+        }
     };
-    if let Err(st) = new_section_size.write(final_size as i64) {
-        return st;
-    }
-    STATUS_SUCCESS
+    size_out.write(final_size as i64)?;
+    Ok(STATUS_SUCCESS)
 }
 
 /// Create the permanent `\Device\PhysicalMemory` section object (opened by
@@ -3466,7 +3396,8 @@ pub fn init_physical_memory_section() {
     unsafe { crate::ob::object::set_permanent(body, true) };
     // SAFETY: `body` is a live `SECTION_TYPE` object kept alive by `sec_ref`.
     if unsafe { crate::ob::insert(&full, body) } == STATUS_SUCCESS {
-        core::mem::forget(sec_ref);
+        // Permanent namespace object; leak creation ref intentionally.
+        let _ = sec_ref.into_typed_raw();
     }
 }
 
@@ -3546,7 +3477,8 @@ pub(super) unsafe fn section_commit_page(
             let pa = pf
                 .share_page(page_index, true)?
                 .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-            release_proto_page(pf.ca, page_index, pa, true);
+            // SAFETY: `section_body` keeps `pf.ca` alive and `pa` holds our share count.
+            unsafe { release_proto_page(pf.ca, page_index, pa, true) };
             Ok(())
         }
         UserSection::PhysicalMemory => Ok(()),
@@ -3609,7 +3541,8 @@ pub(crate) unsafe fn section_unshare_frame(
 ) {
     // SAFETY: per the contract.
     if let Some(UserSection::Pagefile(pf)) = unsafe { section::user_section(section_body) } {
-        release_proto_page(pf.ca, page_index, pa, true);
+        // SAFETY: per the contract, `section_body` keeps `pf.ca` alive and `pa` holds a share count.
+        unsafe { release_proto_page(pf.ca, page_index, pa, true) };
     }
 }
 
@@ -3750,20 +3683,33 @@ pub unsafe extern "C" fn MmMapViewOfSection(
     let Some(space) = (unsafe { crate::ps::process::address_space(process) }) else {
         return STATUS_INVALID_HANDLE;
     };
+    // SAFETY: `process` is a live `PROCESS_TYPE` object per contract.
+    let target_pid = unsafe {
+        process
+            .cast::<u8>()
+            .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
+            .cast::<u64>()
+            .read_unaligned()
+    };
     // SAFETY: live section & process objects with kernel-mode pointer parameters.
-    let st = unsafe {
+    let rq = unsafe { Requestor::kernel() };
+    // SAFETY: kernel-mode `MmMapViewOfSection` caller guarantees live pointer parameters.
+    let st = match unsafe {
         map_view_objects(
             section_object,
             space,
-            CallerInOut::new(base_address, nk_ntabi::io::KERNEL_MODE),
+            target_pid,
+            UserInOut::new(base_address, &rq),
             zero_bits,
             commit_size,
-            CallerInOut::new(section_offset, nk_ntabi::io::KERNEL_MODE),
-            CallerInOut::new(view_size, nk_ntabi::io::KERNEL_MODE),
+            UserInOut::new(section_offset, &rq),
+            UserInOut::new(view_size, &rq),
             inherit_disposition,
             allocation_type,
             win32_protect,
         )
+    } {
+        Ok(s) | Err(s) => s,
     };
     if !nt_success(st) && crate::kd::trace_miss() {
         let is_sys = process == crate::ps::process::system();
@@ -3807,18 +3753,20 @@ pub unsafe extern "C" fn MmUnmapViewOfSection(
 
 /// `NtCreateSectionEx`: extended section creation (delegates to [`create_section`]).
 #[allow(clippy::too_many_arguments)]
-pub fn create_section_ex(
-    section_handle: CallerOut<nk_ntabi::ob::Handle>,
+pub(crate) fn create_section_ex(
+    rq: &Requestor<'_>,
+    section_handle: UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
-    maximum_size: CallerIn<i64>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    maximum_size: UserIn<'_, i64>,
     section_page_protection: u32,
     allocation_attributes: u32,
     file_handle: nk_ntabi::ob::Handle,
-    _extended_parameters: CallerInBuf,
+    _extended_parameters: UserInBuf<'_>,
     _extended_parameter_count: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     create_section(
+        rq,
         section_handle,
         desired_access,
         object_attributes,
@@ -3831,18 +3779,20 @@ pub fn create_section_ex(
 
 /// `NtMapViewOfSectionEx`: extended view mapping (delegates to [`map_view_of_section`]).
 #[allow(clippy::too_many_arguments)]
-pub fn map_view_of_section_ex(
+pub(crate) fn map_view_of_section_ex(
+    rq: &Requestor<'_>,
     section_handle: nk_ntabi::ob::Handle,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: CallerInOut<*mut c_void>,
-    section_offset: CallerInOut<i64>,
-    view_size: CallerInOut<usize>,
+    base_address: UserInOut<'_, *mut c_void>,
+    section_offset: UserInOut<'_, i64>,
+    view_size: UserInOut<'_, usize>,
     allocation_type: u32,
     page_protection: u32,
-    _extended_parameters: CallerInBuf,
+    _extended_parameters: UserInBuf<'_>,
     _extended_parameter_count: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     map_view_of_section(
+        rq,
         section_handle,
         process_handle,
         base_address,

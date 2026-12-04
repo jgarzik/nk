@@ -13,6 +13,7 @@
 //! - [`attr`]: message attributes, port sections, reserves, security contexts.
 //! - [`lpc`]: legacy LPC wrappers delegated onto the shared ALPC cores.
 
+#![warn(clippy::cast_possible_truncation)]
 #![allow(non_snake_case)]
 
 mod attr;
@@ -20,33 +21,29 @@ mod lpc;
 mod msg;
 mod port;
 
-pub use attr::{
-    AlpcGetMessageAttribute, AlpcInitializeMessageAttribute, NtAlpcDeletePortSection,
-    NtAlpcDeleteResourceReserve, NtAlpcDeleteSectionView, NtAlpcDeleteSecurityContext,
-    NtAlpcRevokeSecurityContext,
-};
+pub use crate::svc::nt::NtCompleteConnectPort;
+pub use attr::{AlpcGetMessageAttribute, AlpcInitializeMessageAttribute};
 pub(crate) use attr::{
     alpc_create_port_section, alpc_create_resource_reserve, alpc_create_section_view,
-    alpc_create_security_context,
+    alpc_create_security_context, alpc_delete_port_section, alpc_delete_resource_reserve,
+    alpc_delete_section_view, alpc_delete_security_context, alpc_revoke_security_context,
 };
-pub use lpc::{LpcRequestPort, LpcSendWaitReceivePort, NtCompleteConnectPort};
+pub use lpc::{LpcRequestPort, LpcSendWaitReceivePort};
 pub(crate) use lpc::{
-    accept_connect_port, connect_port, create_port, create_waitable_port, listen_port, reply_port,
-    reply_wait_receive_port, reply_wait_receive_port_ex, request_wait_reply_port,
-    secure_connect_port,
+    accept_connect_port, complete_connect_port, connect_port, create_port, create_waitable_port,
+    listen_port, reply_port, reply_wait_receive_port, reply_wait_receive_port_ex,
+    request_wait_reply_port, secure_connect_port,
 };
 pub(crate) use msg::{
     alpc_cancel_message, alpc_impersonate_client_container_of_port,
     alpc_impersonate_client_of_port, alpc_open_sender_process, alpc_open_sender_thread,
     alpc_query_information_message, alpc_send_wait_receive_port,
 };
-pub use port::{
-    NtAlpcDisconnectPort, NtRegisterThreadTerminatePort, NtSetDefaultHardErrorPort,
-    notify_thread_terminated,
-};
+pub use port::notify_thread_terminated;
 pub(crate) use port::{
     alpc_accept_connect_port, alpc_connect_port, alpc_connect_port_ex, alpc_create_port,
-    alpc_query_information, alpc_set_information,
+    alpc_disconnect_port, alpc_query_information, alpc_set_information,
+    register_thread_terminate_port, set_default_hard_error_port,
 };
 
 use crate::ex::pushlock::PushLock;
@@ -55,7 +52,7 @@ use crate::ke::wait;
 use crate::ob::object::ObRef;
 use crate::ob::{handle, object};
 use crate::ps;
-use crate::svc::capture;
+use crate::svc::capture::Requestor;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -192,38 +189,9 @@ impl AlpcPort {
     }
 }
 
-/// Thread-safe owned reference to a kernel object stored inside `AlpcState`.
-///
-/// Must ALWAYS be dropped outside `STATE.lock()` and `DELIVERED_SENDERS.lock()`.
-pub(super) struct SendRef(usize);
-
-impl SendRef {
-    pub(super) fn from_obref(r: ObRef) -> Self {
-        Self(r.into_raw().expose_provenance())
-    }
-
-    pub(super) fn body(&self) -> *mut u8 {
-        core::ptr::with_exposed_provenance_mut(self.0)
-    }
-
-    pub(super) fn raw_addr(&self) -> usize {
-        self.0
-    }
-}
-
-impl Drop for SendRef {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            let ptr = self.body();
-            // SAFETY: `SendRef` owns one reference from `ObRef::into_raw`.
-            unsafe { object::dereference(ptr) };
-        }
-    }
-}
-
 pub(super) struct AlpcSection {
     pub(super) id: u64,
-    pub(super) section: SendRef,
+    pub(super) section: ObRef,
     pub(super) offset: u64,
     pub(super) size: usize,
     pub(super) writable: bool,
@@ -232,13 +200,13 @@ pub(super) struct AlpcSection {
 
 pub(super) struct SecCtx {
     pub(super) handle: usize,
-    pub(super) token: Option<SendRef>,
+    pub(super) token: Option<ObRef>,
     pub(super) impersonation_level: u32,
 }
 
 /// Kernel metadata owned directly by each [`nk_alpc::Engine`] port entry.
 ///
-/// Returned by [`Engine::remove_port`] on port deletion so every `SendRef`
+/// Returned by [`Engine::remove_port`] on port deletion so every `ObRef`
 /// (sections, security contexts, IOCP, callback) drops outside `STATE.lock()`.
 #[derive(Default)]
 pub(super) struct PortMeta {
@@ -246,9 +214,9 @@ pub(super) struct PortMeta {
     /// attaches it, cleared when removed in `deleted`).
     pub(super) body: usize,
     /// Owned reference to the associated `IO_COMPLETION_TYPE` object, if any.
-    pub(super) iocp_ref: Option<SendRef>,
+    pub(super) iocp_ref: Option<ObRef>,
     /// Owned reference to the associated `CALLBACK_TYPE` object, if any.
-    pub(super) callback_ref: Option<SendRef>,
+    pub(super) callback_ref: Option<ObRef>,
     /// Port sections created on this port (`NtAlpcCreatePortSection`).
     pub(super) sections: Vec<AlpcSection>,
     /// Resource reserves created on this port (`(reserve_id, message_size)`).
@@ -261,9 +229,9 @@ pub(super) struct PortMeta {
 /// thread (preventing PID/TID reuse hazards and preserving effective
 /// impersonation level, `SEC-1` / `SEC-8`).
 pub(super) struct CapturedSender {
-    pub(super) token: Option<SendRef>,
-    pub(super) process: Option<SendRef>,
-    pub(super) thread: Option<SendRef>,
+    pub(super) token: Option<ObRef>,
+    pub(super) process: Option<ObRef>,
+    pub(super) thread: Option<ObRef>,
     /// Effective impersonation ceiling of the sending thread: the thread's
     /// active impersonation level when impersonating, or `3` (`Delegation`)
     /// when acting under its primary token.
@@ -289,7 +257,7 @@ pub(super) fn capture_current_sender() -> CapturedSender {
             } else {
                 (primary, 3u32)
             };
-            let held = (!eff.is_null()).then(|| SendRef::from_obref(ObRef::new(eff.cast())));
+            let held = (!eff.is_null()).then(|| ObRef::new(eff.cast()));
             crate::se::token::SeReleaseSubjectContext(subject.as_mut_ptr());
             (held, level)
         }
@@ -298,10 +266,10 @@ pub(super) fn capture_current_sender() -> CapturedSender {
     };
     let process = (!cur_proc.is_null())
         // SAFETY: current process is live for the duration of this call.
-        .then(|| SendRef::from_obref(unsafe { ObRef::new(cur_proc.cast()) }));
+        .then(|| unsafe { ObRef::new(cur_proc.cast()) });
     let thread = (!cur_thread.is_null())
         // SAFETY: current thread is live for the duration of this call.
-        .then(|| SendRef::from_obref(unsafe { ObRef::new(cur_thread.cast()) }));
+        .then(|| unsafe { ObRef::new(cur_thread.cast()) });
     CapturedSender {
         token,
         process,
@@ -333,9 +301,9 @@ struct DeliveredSender {
     tid: usize,
     impersonation_level: u32,
     expects_reply: bool,
-    sender_token: Option<SendRef>,
-    sender_process: Option<SendRef>,
-    sender_thread: Option<SendRef>,
+    sender_token: Option<ObRef>,
+    sender_process: Option<ObRef>,
+    sender_thread: Option<ObRef>,
     handles: Vec<DeliveredHandle>,
 }
 
@@ -639,18 +607,9 @@ pub(super) fn lookup_delivered_sender(caller_port: PortId, msg_id: u32) -> Optio
     let (recv_port, snap) = {
         let tbl = DELIVERED_SENDERS.read();
         let d = tbl.entries.get(&msg_id)?;
-        let tok = d.sender_token.as_ref().map(|sr| {
-            // SAFETY: `sr` holds a live reference while `DELIVERED_SENDERS` is read-locked.
-            unsafe { ObRef::new(sr.body()) }
-        });
-        let proc_ref = d.sender_process.as_ref().map(|sr| {
-            // SAFETY: `sr` holds a live reference while `DELIVERED_SENDERS` is read-locked.
-            unsafe { ObRef::new(sr.body()) }
-        });
-        let thr_ref = d.sender_thread.as_ref().map(|sr| {
-            // SAFETY: `sr` holds a live reference while `DELIVERED_SENDERS` is read-locked.
-            unsafe { ObRef::new(sr.body()) }
-        });
+        let tok = d.sender_token.as_ref().map(ObRef::clone_ref);
+        let proc_ref = d.sender_process.as_ref().map(ObRef::clone_ref);
+        let thr_ref = d.sender_thread.as_ref().map(ObRef::clone_ref);
         (
             d.receiving_port,
             SenderSnapshot {
@@ -921,10 +880,13 @@ pub(super) fn alloc_port_object(
 
 /// Register `ALPC_PORT_TYPE`'s delete procedure with the object manager.
 pub fn register_object_types() {
-    object::ALPC_PORT_TYPE.register_procedures(object::TypeProcedures {
-        delete: Some(deleted),
-        ..Default::default()
-    });
+    // SAFETY: called once during single-threaded early boot before concurrent ALPC port creation.
+    unsafe {
+        object::Kind::<AlpcPort>::new().register(object::TypeProcedures {
+            delete: Some(deleted),
+            ..Default::default()
+        });
+    }
 }
 
 /// `ALPC_PORT_TYPE` delete procedure: disconnect the port, remove it and all
@@ -978,22 +940,22 @@ pub(super) fn current_ids() -> (usize, usize) {
 
 /// Reference an `ALPC_PORT_TYPE` handle requiring `PORT_CONNECT` (`SEC-5`).
 pub(super) fn ref_port(
+    rq: &Requestor<'_>,
     port_handle: Handle,
-    mode: i8,
 ) -> Result<(ObRef<AlpcPort>, PortId), NTSTATUS> {
     let (held, _) =
-        handle::reference_typed::<AlpcPort>(port_handle, PORT_CONNECT, capture::handle_mode(mode))?;
+        handle::reference_typed::<AlpcPort>(port_handle, PORT_CONNECT, rq.handle_mode())?;
     let id = held.id;
     Ok((held, id))
 }
 
 pub(super) fn open_port_handle(
+    rq: &Requestor<'_>,
     port: &ObRef<AlpcPort>,
     granted: u32,
     attrs: u32,
-    mode: i8,
 ) -> Result<Handle, NTSTATUS> {
-    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
+    let kernel_handle = handle::is_kernel_handle_open(rq.raw_mode(), attrs);
     handle::open_typed(
         port,
         granted,

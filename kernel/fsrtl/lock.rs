@@ -11,6 +11,7 @@
 #![allow(non_snake_case)]
 
 use crate::io::irp;
+use crate::ke::seh::{self, Guard};
 use crate::ke::{Rank, SpinLock};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -46,8 +47,6 @@ struct FileLockInfo {
     process_id: *mut c_void,
     ending_byte: i64,
 }
-
-type UnlockRoutineFn = unsafe extern "C" fn(context: *mut c_void, info: *mut FileLockInfo);
 
 /// A single granted byte-range lock entry.
 #[derive(Clone, Copy)]
@@ -360,9 +359,11 @@ unsafe fn complete_lock_irp_raw(
             Information: 0,
         };
         if !complete_cb.is_null() {
-            let f: unsafe extern "C" fn(*mut c_void, *mut IRP) -> NTSTATUS =
-                core::mem::transmute(complete_cb);
-            f(context, irp_ptr)
+            seh::call(
+                complete_cb.addr(),
+                [context.addr(), irp_ptr.addr(), 0, 0],
+                &Guard::Nothing,
+            ) as NTSTATUS
         } else {
             irp::IofCompleteRequest(irp_ptr, 0);
             status
@@ -438,21 +439,31 @@ unsafe fn finish_unlock_and_wake(
 ) {
     // SAFETY: per caller contract.
     let unlock_cb = unsafe { (&raw const (*lock).UnlockRoutine).read_unaligned() };
-    if !unlock_cb.is_null() {
-        // SAFETY: driver-supplied `PUNLOCK_ROUTINE`.
-        let cb: UnlockRoutineFn = unsafe { core::mem::transmute(unlock_cb) };
-        for r in unlocked {
-            let mut info = r.to_info();
-            // SAFETY: invoking driver's unlock notification outside `FILE_LOCK_SPIN`.
-            unsafe { cb(context, &raw mut info) };
-        }
-    }
-    for w in promoted {
-        // SAFETY: `w.irp` was claimed under `FILE_LOCK_SPIN`.
-        unsafe {
-            let _ = complete_lock_irp(w.file_lock, w.context, w.irp, STATUS_SUCCESS);
-        }
-    }
+    seh::drop_on_unwind(
+        (unlocked.into_iter(), promoted.into_iter()),
+        |(unlocked_iter, promoted_iter)| {
+            if !unlock_cb.is_null() {
+                for r in unlocked_iter {
+                    let mut info = r.to_info();
+                    // SAFETY: invoking driver's unlock notification outside `FILE_LOCK_SPIN`
+                    // through SEH (`FSCC-4`).
+                    unsafe {
+                        seh::call(
+                            unlock_cb.addr(),
+                            [context.addr(), (&raw mut info).addr(), 0, 0],
+                            &Guard::Nothing,
+                        );
+                    }
+                }
+            }
+            for w in promoted_iter {
+                // SAFETY: `w.irp` was claimed under `FILE_LOCK_SPIN`.
+                unsafe {
+                    let _ = complete_lock_irp(w.file_lock, w.context, w.irp, STATUS_SUCCESS);
+                }
+            }
+        },
+    );
 }
 
 /// [`FsRtlInitializeFileLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlinitializefilelock):
@@ -510,14 +521,17 @@ pub unsafe extern "C" fn FsRtlUninitializeFileLock(lock: *mut FILE_LOCK) {
         }
         out
     };
-    for w in abandoned {
-        // SAFETY: claimed under `FILE_LOCK_SPIN`.
-        unsafe {
-            let _ = complete_lock_irp_raw(w.complete_cb, w.context, w.irp, STATUS_RANGE_NOT_LOCKED);
-        }
-    }
     // SAFETY: `rec_ptr` came from `Box::into_raw` in `ensure_record`.
-    drop(unsafe { Box::from_raw(rec_ptr) });
+    let rec = unsafe { Box::from_raw(rec_ptr) };
+    seh::drop_on_unwind((abandoned.into_iter(), rec), |(iter, _rec)| {
+        for w in iter {
+            // SAFETY: claimed under `FILE_LOCK_SPIN`.
+            unsafe {
+                let _ =
+                    complete_lock_irp_raw(w.complete_cb, w.context, w.irp, STATUS_RANGE_NOT_LOCKED);
+            }
+        }
+    });
 }
 
 /// [`FsRtlAllocateFileLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlallocatefilelock).
@@ -542,10 +556,17 @@ pub unsafe extern "C" fn FsRtlFreeFileLock(lock: *mut FILE_LOCK) {
     if lock.is_null() {
         return;
     }
-    // SAFETY: per the contract.
-    unsafe { FsRtlUninitializeFileLock(lock) };
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { crate::mm::pool::free(lock.cast()) };
+    struct FileLockPoolGuard(*mut FILE_LOCK);
+    impl Drop for FileLockPoolGuard {
+        fn drop(&mut self) {
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            let _ = unsafe { crate::mm::pool::free(self.0.cast()) };
+        }
+    }
+    seh::drop_on_unwind(FileLockPoolGuard(lock), |_| {
+        // SAFETY: per the contract.
+        unsafe { FsRtlUninitializeFileLock(lock) };
+    });
 }
 
 /// [`FsRtlPrivateLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlprivatelock):

@@ -143,7 +143,7 @@ pub unsafe extern "C" fn IoAllocateController(
     let Some(routine) = execution_routine else {
         return;
     };
-    let routine_addr = routine as usize;
+    let routine_addr = routine as *const () as usize;
 
     // Store callback and context in `device_object->Queue` (`WAIT_CONTEXT_BLOCK`)
     // before queueing, matching Windows `ntoskrnl!IoAllocateController` (zero

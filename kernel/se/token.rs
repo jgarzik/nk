@@ -35,10 +35,10 @@ use nk_se::token::{
 
 /// Register `TOKEN_TYPE`'s delete procedure with the object manager.
 pub fn register_object_types() {
-    object::TOKEN_TYPE.register_procedures(object::TypeProcedures {
-        delete: Some(object::drop_body::<TokenBody>),
-        ..Default::default()
-    });
+    // SAFETY: called once during single-threaded early boot before concurrent token creation.
+    unsafe {
+        object::Kind::<TokenBody>::new().register(object::TypeProcedures::default());
+    }
 }
 
 /// Magic tag identifying a real kernel `TOKEN_TYPE` object body.
@@ -46,6 +46,16 @@ const MAGIC_REAL: u64 = 0x4E4B_544F_4B4E_5245;
 /// Magic tag identifying a caller-buffered pseudo-token built by
 /// [`SeTokenFromAccessInformation`].
 const MAGIC_ACCESS_INFO: u64 = 0x4E4B_544F_4B4E_4149;
+
+/// Weak table of live `TOKEN_TYPE` bodies keyed by their unique `TokenId` LUID
+/// so `TokenLinkedToken` can pair tokens (including mutual UAC pairs) without
+/// creating strong `ObRef` reference cycles. Entries are inserted on creation
+/// and removed in `TokenBody::drop` before the pool block is freed.
+static TOKEN_REGISTRY: crate::ke::SpinLock<alloc::collections::BTreeMap<u64, usize>> =
+    crate::ke::SpinLock::new(
+        crate::ke::Rank::TableLeaf,
+        alloc::collections::BTreeMap::new(),
+    );
 
 /// Mutable default-SD overrides (`TokenOwner`, `TokenPrimaryGroup`,
 /// `TokenDefaultDacl`) stored behind `Arc<Vec<u8>>` so `snapshot()` clones only
@@ -55,6 +65,10 @@ struct TokenDefaults {
     owner: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
     primary_group: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
     default_dacl: Option<Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>>,
+    /// Weak `TokenId` LUID of the linked token, resolved via `TOKEN_REGISTRY`
+    /// with `ObRef::try_new` so mutual UAC pairs cannot cycle or leak.
+    linked_token_id: Option<u64>,
+    audit_policy: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
 }
 
 /// Body of a kernel `TOKEN_TYPE` object.
@@ -64,6 +78,8 @@ pub struct TokenBody {
     /// Mutable session ID updated by `NtSetInformationToken(TokenSessionId)`
     /// and `ps::session::set_process_session`.
     session_id: AtomicU32,
+    /// Mutable `TokenSessionReference` flag (`NtSetInformationToken`).
+    session_reference: AtomicU32,
     /// Mutable `TOKEN_MANDATORY_POLICY` flags (default `1` = `NO_WRITE_UP`).
     mandatory_policy: AtomicU32,
     /// Mutable `TokenUIAccess` flag (default `1` for system tokens).
@@ -111,6 +127,17 @@ struct AccessInfoToken {
 #[repr(C)]
 pub struct DriverToken {
     _magic: u64,
+}
+
+impl Drop for TokenBody {
+    fn drop(&mut self) {
+        if self.token.token_id != 0 {
+            let mut reg = TOKEN_REGISTRY.lock();
+            if reg.get(&self.token.token_id).copied() == Some(core::ptr::from_mut(self).addr()) {
+                reg.remove(&self.token.token_id);
+            }
+        }
+    }
 }
 
 // SAFETY: `TOKEN_TYPE` bodies are `TokenBody`.
@@ -209,6 +236,7 @@ pub fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
     let held = object::create_typed(TokenBody {
         magic: MAGIC_REAL,
         session_id: AtomicU32::new(initial_session),
+        session_reference: AtomicU32::new(1),
         mandatory_policy: AtomicU32::new(initial_mandatory),
         ui_access: AtomicU32::new(initial_ui_access),
         virtualization_allowed: AtomicU32::new(initial_virt_allowed),
@@ -223,11 +251,17 @@ pub fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
                 owner: None,
                 primary_group: None,
                 default_dacl: None,
+                linked_token_id: None,
+                audit_policy: None,
             },
         ),
         group_attrs,
         token,
     })?;
+    let tid = held.token.token_id;
+    if tid != 0 {
+        TOKEN_REGISTRY.lock().insert(tid, held.as_ptr().addr());
+    }
     // SAFETY: `held` owns a live freshly created `TOKEN_TYPE` object.
     unsafe {
         let _ = crate::se::assign_default_sd(held.as_ptr().cast(), false);
@@ -336,10 +370,11 @@ unsafe fn filter_token_core(
 }
 
 /// # Safety
-/// `existing_token` is a live referenced token object; `new_token` is writable.
+/// `existing_token` is a live referenced token object (or pseudo-token, which is
+/// rejected with `STATUS_INVALID_PARAMETER`); `new_token` is writable.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn SeFilterToken(
-    existing_token: *mut TokenBody,
+    existing_token: *mut DriverToken,
     flags: u32,
     sids_to_disable: *const c_void,
     privileges_to_delete: *const c_void,
@@ -349,11 +384,15 @@ pub unsafe extern "C" fn SeFilterToken(
     if existing_token.is_null() || new_token.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; `existing_token` is a live `TOKEN_TYPE` object
-    // and `SeFilterToken` is a kernel-mode DDI.
+    // SAFETY: per the contract; classify before forming `&TokenBody` (`PSSE-4`).
+    let Some(TokenKind::Real(existing)) = (unsafe { DriverToken::classify(existing_token) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // SAFETY: `existing` is a verified `TOKEN_TYPE` body and `SeFilterToken`
+    // is a kernel-mode DDI.
     let body = match unsafe {
         filter_token_core(
-            &*existing_token,
+            existing,
             flags,
             sids_to_disable,
             privileges_to_delete,
@@ -512,6 +551,46 @@ impl TokenBody {
     pub fn set_default_dacl(&self, dacl: Option<alloc::vec::Vec<u8>>) {
         let next = dacl.map(alloc::sync::Arc::new);
         let old = self.defaults.lock().default_dacl.replace(next);
+        drop(old);
+    }
+
+    /// Update the token's `TokenSessionReference` flag.
+    pub fn set_session_reference(&self, value: u32) {
+        self.session_reference.store(value, Ordering::Release);
+    }
+
+    /// This token's unique `TokenId` LUID.
+    pub fn token_id(&self) -> u64 {
+        self.token.token_id
+    }
+
+    /// Update the token's UAC linked token (`TokenLinkedToken`) by weak
+    /// `TokenId` LUID so mutual UAC pairs never form strong reference cycles.
+    pub fn set_linked_token(&self, linked_id: Option<u64>) {
+        self.defaults.lock().linked_token_id = linked_id;
+    }
+
+    /// Upgrade and return a counted reference to this token's linked token, if
+    /// it is still live.
+    pub fn linked_token(&self) -> Option<object::ObRef<TokenBody>> {
+        let id = self.defaults.lock().linked_token_id?;
+        let untyped = {
+            let reg = TOKEN_REGISTRY.lock();
+            let addr = *reg.get(&id)?;
+            // SAFETY: `addr` is registered in `TOKEN_REGISTRY` and removed in
+            // `TokenBody::drop` before its pool memory is freed; `ObRef::try_new`
+            // atomically bumps the refcount only if still > 0 while `TOKEN_REGISTRY`
+            // prevents teardown from freeing the block.
+            unsafe { object::ObRef::try_new(core::ptr::with_exposed_provenance_mut::<u8>(addr)) }?
+        };
+        untyped.downcast::<TokenBody>().ok()
+    }
+
+    /// Update the token's per-token audit policy blob (`TokenAuditPolicy`),
+    /// dropping any replaced buffer outside the spinlock.
+    pub fn set_audit_policy(&self, policy: Option<alloc::vec::Vec<u8>>) {
+        let next = policy.map(alloc::sync::Arc::new);
+        let old = core::mem::replace(&mut self.defaults.lock().audit_policy, next);
         drop(old);
     }
 
@@ -787,51 +866,75 @@ impl TokenBody {
     }
 
     /// Adjust privileges on this token (`NtAdjustPrivilegesToken`).
-    /// Returns `(changed_previous_states, all_requested_were_held)`.
+    ///
+    /// When `prev_buf_cap` is `Some(cap)`, verifies the caller's `PreviousState`
+    /// buffer is large enough BEFORE atomically committing the new privilege
+    /// mask; on [`AdjustPrivilegesOutcome::BufferTooSmall`], no privileges are
+    /// modified.
     pub fn adjust_privileges(
         &self,
         disable_all: bool,
         reqs: &[(u64, u32)],
-    ) -> (alloc::vec::Vec<(u64, u32)>, bool) {
-        let mut prev = alloc::vec::Vec::new();
-        let mut all_assigned = true;
-
-        if disable_all {
-            let old = self.enabled_privileges.swap(0, Ordering::AcqRel);
-            for p in &self.token.privileges {
-                if p.luid < 64 && (old & (1u64 << p.luid)) != 0 {
-                    prev.push((p.luid, p.attributes | SE_PRIVILEGE_ENABLED));
+        prev_buf_cap: Option<u32>,
+    ) -> AdjustPrivilegesOutcome {
+        let mut old_mask = self.enabled_privileges.load(Ordering::Acquire);
+        loop {
+            let mut prev = alloc::vec::Vec::new();
+            let (new_mask, all_assigned) = if disable_all {
+                for p in &self.token.privileges {
+                    if p.luid < 64 && (old_mask & (1u64 << p.luid)) != 0 {
+                        prev.push((p.luid, p.attributes | SE_PRIVILEGE_ENABLED));
+                    }
                 }
-            }
-            return (prev, true);
-        }
-
-        for &(luid, attrs) in reqs {
-            let Some(held) = self.token.privileges.iter().find(|p| p.luid == luid) else {
-                all_assigned = false;
-                continue;
-            };
-            if luid >= 64 {
-                continue;
-            }
-            let bit = 1u64 << luid;
-            let enable = (attrs & SE_PRIVILEGE_ENABLED) != 0;
-            let old_mask = if enable {
-                self.enabled_privileges.fetch_or(bit, Ordering::AcqRel)
+                (0u64, true)
             } else {
-                self.enabled_privileges.fetch_and(!bit, Ordering::AcqRel)
+                let mut cur_mask = old_mask;
+                let mut all_assigned = true;
+                for &(luid, attrs) in reqs {
+                    let Some(held) = self.token.privileges.iter().find(|p| p.luid == luid) else {
+                        all_assigned = false;
+                        continue;
+                    };
+                    if luid >= 64 {
+                        continue;
+                    }
+                    let bit = 1u64 << luid;
+                    let enable = (attrs & SE_PRIVILEGE_ENABLED) != 0;
+                    let was_enabled = (cur_mask & bit) != 0;
+                    if enable {
+                        cur_mask |= bit;
+                    } else {
+                        cur_mask &= !bit;
+                    }
+                    if was_enabled != enable {
+                        let old_attrs = if was_enabled {
+                            held.attributes | SE_PRIVILEGE_ENABLED
+                        } else {
+                            held.attributes & !SE_PRIVILEGE_ENABLED
+                        };
+                        prev.push((luid, old_attrs));
+                    }
+                }
+                (cur_mask, all_assigned)
             };
-            let was_enabled = (old_mask & bit) != 0;
-            if was_enabled != enable {
-                let old_attrs = if was_enabled {
-                    held.attributes | SE_PRIVILEGE_ENABLED
-                } else {
-                    held.attributes & !SE_PRIVILEGE_ENABLED
-                };
-                prev.push((luid, old_attrs));
+
+            let needed = (4 + prev.len() * size_of::<nk_ntabi::se::LUID_AND_ATTRIBUTES>()) as u32;
+            if let Some(cap) = prev_buf_cap
+                && cap < needed
+            {
+                return AdjustPrivilegesOutcome::BufferTooSmall(needed);
+            }
+
+            match self.enabled_privileges.compare_exchange_weak(
+                old_mask,
+                new_mask,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return AdjustPrivilegesOutcome::Applied((prev, all_assigned), needed),
+                Err(actual) => old_mask = actual,
             }
         }
-        (prev, all_assigned)
     }
 
     /// Create a new token object that is a copy of `self`, of type `new_type`
@@ -891,6 +994,18 @@ pub enum AdjustGroupsOutcome {
     BufferTooSmall(u32),
     /// Validation error (e.g. `STATUS_CANT_DISABLE_MANDATORY`); no groups were modified.
     Error(NTSTATUS),
+}
+
+/// Changed privilege list plus whether every requested privilege was held.
+pub type AdjustedPrivileges = (alloc::vec::Vec<(u64, u32)>, bool);
+
+/// Outcome of [`TokenBody::adjust_privileges`].
+pub enum AdjustPrivilegesOutcome {
+    /// Mutation succeeded; contains `(changed_previous_states, all_assigned)` and `needed_bytes`.
+    Applied(AdjustedPrivileges, u32),
+    /// Caller's `PreviousState` buffer was smaller than `needed_bytes`; no
+    /// privileges were modified.
+    BufferTooSmall(u32),
 }
 
 /// Parse a `SID_AND_ATTRIBUTES_HASH` into `(entry_0, rest)`. Returns `None`
@@ -1106,7 +1221,7 @@ pub fn anonymous() -> *mut TokenBody {
 ///
 /// # Safety
 /// `context` is readable for a `SECURITY_SUBJECT_CONTEXT`.
-unsafe fn tokens(context: *const SECURITY_SUBJECT_CONTEXT) -> (*mut TokenBody, *mut TokenBody) {
+unsafe fn tokens(context: *const SECURITY_SUBJECT_CONTEXT) -> (*mut DriverToken, *mut DriverToken) {
     // SAFETY: per the contract.
     unsafe {
         (
@@ -1117,7 +1232,8 @@ unsafe fn tokens(context: *const SECURITY_SUBJECT_CONTEXT) -> (*mut TokenBody, *
 }
 
 /// The live token object body a captured subject acts with: the client's if
-/// it has one, else the primary.
+/// it has one, else the primary. Classifies via [`DriverToken::classify`] so
+/// pseudo-tokens or invalid pointers never materialize `&TokenBody` (`PSSE-4`).
 ///
 /// # Safety
 /// `context` is a captured subject context, not released: its tokens are
@@ -1129,7 +1245,10 @@ pub unsafe fn effective_body<'a>(
     unsafe {
         let (client, primary) = tokens(context);
         let ptr = if client.is_null() { primary } else { client };
-        if ptr.is_null() { None } else { Some(&*ptr) }
+        match DriverToken::classify(ptr)? {
+            TokenKind::Real(tb) => Some(tb),
+            TokenKind::AccessInfo(_) => None,
+        }
     }
 }
 

@@ -6,6 +6,7 @@
 #![allow(non_snake_case)]
 
 use super::print::characters;
+use crate::ke::seh::{self, Guard};
 use core::sync::atomic::{AtomicU32, Ordering};
 use nk_rtl::crt;
 
@@ -435,8 +436,13 @@ pub unsafe extern "C" fn qsort(
     if base.is_null() || num < 2 || width == 0 {
         return;
     }
+    let cmp_addr = compare as *const () as usize;
     let bytes = base.cast::<u8>();
     let elem = |idx: usize| bytes.wrapping_add(idx * width);
+    let cmp = |a: *const u8, b: *const u8| -> i32 {
+        // SAFETY: `a` and `b` point to elements within `base`; no NK RAII guards are held.
+        unsafe { seh::call(cmp_addr, [a.addr(), b.addr(), 0, 0], &Guard::Nothing) as i32 }
+    };
     let sift_down = |mut root: usize, end: usize| {
         loop {
             let child = root * 2 + 1;
@@ -444,14 +450,10 @@ pub unsafe extern "C" fn qsort(
                 break;
             }
             let mut swap = root;
-            // SAFETY: `swap` and `child` are in `0..end <= num`.
-            if unsafe { compare(elem(swap).cast(), elem(child).cast()) } < 0 {
+            if cmp(elem(swap), elem(child)) < 0 {
                 swap = child;
             }
-            if child + 1 < end
-                // SAFETY: `swap` and `child + 1` are in `0..end <= num`.
-                && unsafe { compare(elem(swap).cast(), elem(child + 1).cast()) } < 0
-            {
+            if child + 1 < end && cmp(elem(swap), elem(child + 1)) < 0 {
                 swap = child + 1;
             }
             if swap == root {
@@ -491,13 +493,15 @@ pub unsafe extern "C" fn bsearch(
     if base.is_null() || width == 0 {
         return core::ptr::null_mut();
     }
+    let cmp_addr = compare as *const () as usize;
     let bytes = base.cast::<u8>();
     let (mut lo, mut hi) = (0usize, num);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let ptr = bytes.wrapping_add(mid * width);
-        // SAFETY: per the contract.
-        let cmp = unsafe { compare(key, ptr.cast()) };
+        // SAFETY: per the contract; no NK RAII guards are held.
+        let cmp =
+            unsafe { seh::call(cmp_addr, [key.addr(), ptr.addr(), 0, 0], &Guard::Nothing) as i32 };
         if cmp < 0 {
             hi = mid;
         } else if cmp > 0 {
@@ -530,8 +534,19 @@ pub unsafe extern "C" fn qsort_s(
     if base.is_null() || num < 2 || width == 0 {
         return;
     }
+    let cmp_addr = compare as *const () as usize;
     let bytes = base.cast::<u8>();
     let elem = |idx: usize| bytes.wrapping_add(idx * width);
+    let cmp = |a: *const u8, b: *const u8| -> i32 {
+        // SAFETY: `a` and `b` point to elements within `base`; no NK RAII guards are held.
+        unsafe {
+            seh::call(
+                cmp_addr,
+                [context.addr(), a.addr(), b.addr(), 0],
+                &Guard::Nothing,
+            ) as i32
+        }
+    };
     let sift_down = |mut root: usize, end: usize| {
         loop {
             let child = root * 2 + 1;
@@ -539,14 +554,10 @@ pub unsafe extern "C" fn qsort_s(
                 break;
             }
             let mut swap = root;
-            // SAFETY: `swap` and `child` are in `0..end <= num`.
-            if unsafe { compare(context, elem(swap).cast(), elem(child).cast()) } < 0 {
+            if cmp(elem(swap), elem(child)) < 0 {
                 swap = child;
             }
-            if child + 1 < end
-                // SAFETY: `swap` and `child + 1` are in `0..end <= num`.
-                && unsafe { compare(context, elem(swap).cast(), elem(child + 1).cast()) } < 0
-            {
+            if child + 1 < end && cmp(elem(swap), elem(child + 1)) < 0 {
                 swap = child + 1;
             }
             if swap == root {
@@ -592,13 +603,20 @@ pub unsafe extern "C" fn bsearch_s(
     if base.is_null() || width == 0 {
         return core::ptr::null_mut();
     }
+    let cmp_addr = compare as *const () as usize;
     let bytes = base.cast::<u8>();
     let (mut lo, mut hi) = (0usize, num);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let ptr = bytes.wrapping_add(mid * width);
-        // SAFETY: per the contract.
-        let cmp = unsafe { compare(context, key, ptr.cast()) };
+        // SAFETY: per the contract; no NK RAII guards are held.
+        let cmp = unsafe {
+            seh::call(
+                cmp_addr,
+                [context.addr(), key.addr(), ptr.addr(), 0],
+                &Guard::Nothing,
+            ) as i32
+        };
         if cmp < 0 {
             hi = mid;
         } else if cmp > 0 {
@@ -761,54 +779,8 @@ pub unsafe extern "C" fn _wcsupr(s: *mut u16) -> *mut u16 {
     s
 }
 
-// IEEE-754 double-precision `sqrt` (`xmm0 -> xmm0` on x86-64, `d0 -> d0` on
-// arm64) exported by `ntoskrnl.exe`. Implemented in assembly so it honors the
-// Windows hardware-FP calling convention even though the kernel itself builds
-// without compiler-emitted SSE/FP instructions.
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    r#"
-    .text
-    .globl nk_sqrt
-nk_sqrt:
-    .seh_proc nk_sqrt
-    .seh_endprologue
-    sqrtsd xmm0, xmm0
-    ret
-    .seh_endproc
-
-    .globl nk_sqrtf
-nk_sqrtf:
-    .seh_proc nk_sqrtf
-    .seh_endprologue
-    sqrtss xmm0, xmm0
-    ret
-    .seh_endproc
-"#
-);
-
-#[cfg(target_arch = "aarch64")]
-core::arch::global_asm!(
-    r#"
-    .text
-    .globl nk_sqrt
-nk_sqrt:
-    .seh_proc nk_sqrt
-    .seh_endprologue
-    fsqrt d0, d0
-    ret
-    .seh_endproc
-
-    .globl nk_sqrtf
-nk_sqrtf:
-    .seh_proc nk_sqrtf
-    .seh_endprologue
-    fsqrt s0, s0
-    ret
-    .seh_endproc
-"#
-);
-
+// IEEE-754 `nk_sqrt` / `nk_sqrtf` assembly symbols are defined in `kernel/arch/`
+// (`ARCH-14`).
 unsafe extern "C" {
     pub fn nk_sqrt();
     pub fn nk_sqrtf();

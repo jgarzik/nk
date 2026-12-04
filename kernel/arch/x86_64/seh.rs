@@ -578,7 +578,7 @@ pub fn fixup(pc: u64) -> Option<u64> {
 }
 
 /// Load xmm6-xmm15 from `context`.
-pub fn load_nonvolatile_vectors(context: &Context) {
+pub(super) fn load_nonvolatile_vectors(context: &Context) {
     // SAFETY: ten registers' worth of the context's sixteen, which a
     // called function is expected to leave as it found them: the caller
     // is the trap handler, restoring the interrupted code's.

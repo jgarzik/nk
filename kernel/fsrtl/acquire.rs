@@ -257,7 +257,10 @@ unsafe fn give_exclusive(header: *mut FSRTL_COMMON_FCB_HEADER) {
 /// `FsRtlAcquireFileForCcFlushEx`: take `file` for a flush of the cache
 /// manager's. Success leaves the thread in a critical region until
 /// [`release_for_cc_flush`].
-pub fn acquire_for_cc_flush(file: *mut FILE_OBJECT) -> NTSTATUS {
+///
+/// # Safety
+/// `file` is a live open file object at or below `APC_LEVEL`.
+pub unsafe fn acquire_for_cc_flush(file: *mut FILE_OBJECT) -> NTSTATUS {
     const OP: Operation = Operation {
         code: FS_FILTER_ACQUIRE_FOR_CC_FLUSH,
         pre: PRE_ACQUIRE_FOR_CC_FLUSH,
@@ -266,12 +269,15 @@ pub fn acquire_for_cc_flush(file: *mut FILE_OBJECT) -> NTSTATUS {
         default: take_for_flush,
         acquire: true,
     };
-    // SAFETY: the memory manager's flush of a file it holds open.
+    // SAFETY: per caller contract.
     unsafe { run(file, &OP, [0; 5]) }
 }
 
 /// `FsRtlReleaseFileForCcFlush`.
-pub fn release_for_cc_flush(file: *mut FILE_OBJECT) {
+///
+/// # Safety
+/// `file` is a live open file object previously acquired with [`acquire_for_cc_flush`].
+pub unsafe fn release_for_cc_flush(file: *mut FILE_OBJECT) {
     const OP: Operation = Operation {
         code: FS_FILTER_RELEASE_FOR_CC_FLUSH,
         pre: PRE_RELEASE_FOR_CC_FLUSH,
@@ -280,7 +286,7 @@ pub fn release_for_cc_flush(file: *mut FILE_OBJECT) {
         default: give_for_flush,
         acquire: false,
     };
-    // SAFETY: as above, after the acquisition.
+    // SAFETY: per caller contract.
     unsafe { run(file, &OP, [0; 5]) };
 }
 
@@ -294,7 +300,10 @@ pub const CC_FLUSH: FlushAcquire = FlushAcquire {
 /// `FsRtlAcquireFileExclusive`: take `file` exclusive, as for a section
 /// of no particular kind (`SyncTypeOther`); on success the thread stays in a
 /// critical region until [`release_file`].
-pub fn acquire_file_exclusive(file: *mut FILE_OBJECT) -> NTSTATUS {
+///
+/// # Safety
+/// `file` is a live open file object at or below `APC_LEVEL`.
+pub unsafe fn acquire_file_exclusive(file: *mut FILE_OBJECT) -> NTSTATUS {
     const OP: Operation = Operation {
         code: FS_FILTER_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
         pre: PRE_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
@@ -303,14 +312,20 @@ pub fn acquire_file_exclusive(file: *mut FILE_OBJECT) -> NTSTATUS {
         default: take_exclusive,
         acquire: true,
     };
-    // SAFETY: the lazy writer's file, which a cache map holds open.
+    // SAFETY: per caller contract.
     unsafe { run(file, &OP, [u64::from(SYNC_TYPE_OTHER), 0, 0, 0, 0]) }
 }
 
 /// `FsRtlAcquireFileForNtCreateSection`: synchronize section creation on `file`
 /// with `SyncTypeCreateSection` and `page_protection`. Success leaves the thread
 /// in a critical region until [`release_file`].
-pub fn acquire_for_nt_create_section(file: *mut FILE_OBJECT, page_protection: u32) -> NTSTATUS {
+///
+/// # Safety
+/// `file` is a live open file object at or below `APC_LEVEL`.
+pub unsafe fn acquire_for_nt_create_section(
+    file: *mut FILE_OBJECT,
+    page_protection: u32,
+) -> NTSTATUS {
     const OP: Operation = Operation {
         code: FS_FILTER_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
         pre: PRE_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
@@ -320,12 +335,16 @@ pub fn acquire_for_nt_create_section(file: *mut FILE_OBJECT, page_protection: u3
         acquire: true,
     };
     let param0 = u64::from(SYNC_TYPE_CREATE_SECTION) | (u64::from(page_protection) << 32);
-    // SAFETY: caller holds a live reference to `file` at PASSIVE_LEVEL.
+    // SAFETY: per caller contract.
     unsafe { run(file, &OP, [param0, 0, 0, 0, 0]) }
 }
 
 /// `FsRtlReleaseFile`.
-pub fn release_file(file: *mut FILE_OBJECT) {
+///
+/// # Safety
+/// `file` is a live open file object previously acquired with
+/// [`acquire_file_exclusive`] or [`acquire_for_nt_create_section`].
+pub unsafe fn release_file(file: *mut FILE_OBJECT) {
     const OP: Operation = Operation {
         code: FS_FILTER_RELEASE_FOR_SECTION_SYNCHRONIZATION,
         pre: PRE_RELEASE_FOR_SECTION_SYNCHRONIZATION,
@@ -334,14 +353,17 @@ pub fn release_file(file: *mut FILE_OBJECT) {
         default: give_exclusive,
         acquire: false,
     };
-    // SAFETY: as above, after the acquisition.
+    // SAFETY: per caller contract.
     unsafe { run(file, &OP, [0; 5]) };
 }
 
 /// `FsRtlAcquireFileForModWriteEx`: acquire `file` for the mapped-page writer
 /// up to `ending_offset`. Returns the resource to pass to
 /// [`release_for_mod_write`] on success (inside a critical region).
-pub fn acquire_for_mod_write(
+///
+/// # Safety
+/// `file` is a live open file object at or below `APC_LEVEL`.
+pub unsafe fn acquire_for_mod_write(
     file: *mut FILE_OBJECT,
     ending_offset: i64,
 ) -> Result<*mut nk_ntabi::ex::ERESOURCE, NTSTATUS> {
@@ -456,7 +478,14 @@ pub fn acquire_for_mod_write(
 
 /// `FsRtlReleaseFileForModWrite`: release the resource acquired by
 /// [`acquire_for_mod_write`] and leave the critical region.
-pub fn release_for_mod_write(file: *mut FILE_OBJECT, resource: *mut nk_ntabi::ex::ERESOURCE) {
+///
+/// # Safety
+/// `file` is live and matches the preceding [`acquire_for_mod_write`];
+/// `resource` is the pointer returned by that call.
+pub unsafe fn release_for_mod_write(
+    file: *mut FILE_OBJECT,
+    resource: *mut nk_ntabi::ex::ERESOURCE,
+) {
     use crate::ex::resource::ExReleaseResourceLite;
     // SAFETY: `file` is live and matches the preceding `acquire_for_mod_write`.
     unsafe {

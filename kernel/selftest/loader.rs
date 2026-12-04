@@ -288,7 +288,8 @@ fn reject_hardened_pe() -> Result<(), &'static str> {
     let r_sub = ldr::load("nk-align128-test.sys", &subpage);
     let ok_sub = match r_sub {
         Ok(img) => {
-            ldr::unload(&img);
+            // SAFETY: test image was never entered.
+            unsafe { ldr::unload(img) };
             true
         }
         Err(_) => false,
@@ -303,7 +304,8 @@ fn reject_hardened_pe() -> Result<(), &'static str> {
     let r_wx = ldr::load("nk-wx-test.sys", &wx);
     let ok_wx = match r_wx {
         Ok(img) => {
-            ldr::unload(&img);
+            // SAFETY: test image was never entered.
+            unsafe { ldr::unload(img) };
             true
         }
         Err(_) => false,

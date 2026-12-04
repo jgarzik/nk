@@ -393,10 +393,7 @@ fn write_proof() -> Result<(), &'static str> {
     let mut ea_out = vec![0u8; 128];
     let ea_get = file::query_ea_as(
         wh,
-        file::Buffer {
-            address: ea_out.as_mut_ptr().addr(),
-            len: ea_out.len(),
-        },
+        file::Buffer::of_mut(&mut ea_out),
         true,
         None,
         None,

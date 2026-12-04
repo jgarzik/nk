@@ -170,7 +170,7 @@ fn thread_walk() -> Result<usize, &'static str> {
     trace.complete(0)?;
     let chain = [inner as Level, middle, outer];
     for (at, function) in chain.into_iter().enumerate() {
-        if trace.frames()[at].function != Some(function as usize as u64) {
+        if trace.frames()[at].function != Some(function as *const () as usize as u64) {
             return Err("the first frames are not the functions that made the calls");
         }
     }
@@ -210,7 +210,7 @@ fn dpc_walk() -> Result<usize, &'static str> {
     }
     let trace = collect()?;
     trace.complete(1)?;
-    let routine = in_dpc as KDEFERRED_ROUTINE as usize;
+    let routine = (in_dpc as KDEFERRED_ROUTINE) as *const () as usize;
     if trace.frames()[0].function != Some(routine as u64) {
         return Err("the first frame is not the DPC routine");
     }
@@ -221,7 +221,7 @@ fn dpc_walk() -> Result<usize, &'static str> {
     // Beneath the routine: off the DPC stack, through the interrupt, to
     // the function that queued.
     let queued = trace
-        .find(queue_dpc as fn() -> u8 as usize, 1)
+        .find((queue_dpc as fn() -> u8) as *const () as usize, 1)
         .ok_or("the function that queued the DPC is not beneath its routine")?;
     let interrupt = trace.frames().iter().position(|f| f.interrupted);
     if !interrupt.is_some_and(|at| at <= queued) {
@@ -264,7 +264,7 @@ fn interrupt_walk() -> Result<usize, &'static str> {
     interrupt::unregister(vector);
     let trace = trace?;
     trace.complete(1)?;
-    if trace.frames()[0].function != Some(in_interrupt as fn(u32) as usize as u64) {
+    if trace.frames()[0].function != Some((in_interrupt as fn(u32)) as *const () as usize as u64) {
         return Err("the first frame is not the interrupt handler");
     }
     let interrupted = trace
@@ -272,7 +272,8 @@ fn interrupt_walk() -> Result<usize, &'static str> {
         .iter()
         .position(|f| f.interrupted)
         .ok_or("no frame is the interrupted code")?;
-    let taker = take_interrupt as fn() -> Result<&'static Trace, &'static str> as usize;
+    let taker =
+        (take_interrupt as fn() -> Result<&'static Trace, &'static str>) as *const () as usize;
     if trace.find(taker, interrupted).is_none() {
         return Err("the function that took the interrupt is not beneath its handler");
     }

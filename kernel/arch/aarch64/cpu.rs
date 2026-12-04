@@ -128,17 +128,17 @@ pub fn pcr() -> *mut u8 {
     pcr as *mut u8
 }
 
-/// This processor's area. The PCR is its first field.
-fn area() -> &'static CpuArea {
-    // SAFETY: x18 holds the address of this processor's `CpuArea`, which
-    // lives forever; the fields reached through this reference are only
-    // ever accessed through shared references.
-    unsafe { &*pcr().cast::<CpuArea>() }
-}
-
-/// The generic kernel's state for this processor.
+/// The generic kernel's state for this processor (`ARCH-5`: projects directly
+/// to `CpuArea.generic` without forming `&CpuArea` over mutable `pcr` or
+/// `overflow_stack` bytes).
 pub fn percpu() -> &'static PerCpu {
-    &area().generic
+    // SAFETY: `pcr()` points to this processor's forever-live `CpuArea`, and
+    // `generic` (`PerCpu`) is only ever accessed via shared references.
+    unsafe {
+        &*pcr()
+            .byte_add(core::mem::offset_of!(CpuArea, generic))
+            .cast::<PerCpu>()
+    }
 }
 
 /// The current IRQL. It is the interrupt controller's priority mask and
@@ -152,7 +152,14 @@ pub fn irql() -> u8 {
 
 /// Set the IRQL: have the interrupt controller hold back everything at
 /// or below it. The caller has checked the change is legal.
-pub fn set_irql(level: u8) {
+/// Set the current processor's hardware IRQL (`ICC_PMR_EL1`) without checking
+/// direction or guard ordering (`ARCH-15`).
+///
+/// # Safety
+/// Direct calls bypass `ke::irql`'s direction and LIFO guard checks; callers
+/// must use `ke::irql::{raise_to, at, raise, lower}` unless implementing the
+/// `ke` IRQL/dispatcher/wait core or fatal bugcheck stop.
+pub unsafe fn set_irql(level: u8) {
     super::gic::set_mask(level);
 }
 

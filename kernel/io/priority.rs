@@ -156,7 +156,8 @@ pub unsafe extern "C" fn IoAllocateSfioStreamIdentifier(
         set_status(STATUS_INVALID_PARAMETER);
         return core::ptr::null_mut();
     }
-    let Some(ext) = super::file::ext(file_object) else {
+    // SAFETY: per caller contract, `file_object` is a live `FILE_OBJECT`.
+    let Some(ext) = (unsafe { super::file::ext_raw(file_object) }) else {
         set_status(STATUS_INVALID_PARAMETER);
         return core::ptr::null_mut();
     };
@@ -202,15 +203,19 @@ pub unsafe extern "C" fn IoAllocateSfioStreamIdentifier(
 
 /// [`IoGetSfioStreamIdentifier`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetsfiostreamidentifier):
 /// look up the SFIO stream identifier block for `(file_object, signature)`, or null.
+///
+/// # Safety
+/// `file_object` must be null or a live `FILE_OBJECT` referenced by the caller.
 #[allow(non_snake_case)]
-pub extern "C" fn IoGetSfioStreamIdentifier(
+pub unsafe extern "C" fn IoGetSfioStreamIdentifier(
     file_object: *mut nk_ntabi::io::FILE_OBJECT,
     signature: *mut core::ffi::c_void,
 ) -> *mut core::ffi::c_void {
     if file_object.is_null() || signature.is_null() {
         return core::ptr::null_mut();
     }
-    let Some(ext) = super::file::ext(file_object) else {
+    // SAFETY: per the contract.
+    let Some(ext) = (unsafe { super::file::ext_raw(file_object) }) else {
         return core::ptr::null_mut();
     };
     let sig = signature.addr();
@@ -225,15 +230,19 @@ pub extern "C" fn IoGetSfioStreamIdentifier(
 
 /// [`IoFreeSfioStreamIdentifier`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iofreesfiostreamidentifier):
 /// remove and free the SFIO stream identifier block for `(file_object, signature)`.
+///
+/// # Safety
+/// `file_object` must be null or a live `FILE_OBJECT` referenced by the caller.
 #[allow(non_snake_case)]
-pub extern "C" fn IoFreeSfioStreamIdentifier(
+pub unsafe extern "C" fn IoFreeSfioStreamIdentifier(
     file_object: *mut nk_ntabi::io::FILE_OBJECT,
     signature: *mut core::ffi::c_void,
 ) -> NTSTATUS {
     if file_object.is_null() || signature.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(ext) = super::file::ext(file_object) else {
+    // SAFETY: per the contract.
+    let Some(ext) = (unsafe { super::file::ext_raw(file_object) }) else {
         return STATUS_INVALID_PARAMETER;
     };
     let sig = signature.addr();

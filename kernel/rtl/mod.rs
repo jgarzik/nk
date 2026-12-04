@@ -935,16 +935,7 @@ pub unsafe extern "C" fn RtlCopyMemoryNonTemporal(
     unsafe {
         core::ptr::copy_nonoverlapping(source.cast::<u8>(), destination.cast::<u8>(), length)
     };
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: `sfence` completes write-combining / non-temporal stores.
-    unsafe {
-        core::arch::asm!("sfence", options(nostack, preserves_flags));
-    }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: `dsb ishst` orders prior stores.
-    unsafe {
-        core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
-    }
+    crate::arch::store_barrier();
 }
 
 /// [`RtlCrc64`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlcrc64):
@@ -1196,16 +1187,7 @@ pub unsafe extern "C" fn RtlFillNonVolatileMemory(
     if size > 0 && !nv_destination.is_null() {
         // SAFETY: per the contract.
         unsafe { core::ptr::write_bytes(nv_destination.cast::<u8>(), value, size) };
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: `sfence` orders prior stores to persistent memory.
-        unsafe {
-            core::arch::asm!("sfence", options(nostack, preserves_flags));
-        }
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: `dsb ishst` orders prior stores.
-        unsafe {
-            core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
-        }
+        crate::arch::store_barrier();
     }
     STATUS_SUCCESS
 }
