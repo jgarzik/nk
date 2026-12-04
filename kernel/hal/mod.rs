@@ -25,13 +25,111 @@ use nk_bootinfo::BootInfo;
 /// Physical address of the UEFI runtime services table, or 0.
 static EFI_RUNTIME: AtomicU64 = AtomicU64::new(0);
 
-/// Offset of `ResetSystem` in `EFI_RUNTIME_SERVICES`: a 24-byte header,
-/// then ten function pointers before it.
-const RESET_SYSTEM: u64 = 24 + 10 * 8;
 const RESET_COLD: u32 = 0;
 const RESET_SHUTDOWN: u32 = 2;
 
-type ResetSystem = unsafe extern "efiapi" fn(u32, usize, usize, *const c_void) -> !;
+/// First UEFI revision that defines `QueryVariableInfo`: 2.0.
+pub(crate) const EFI_RUNTIME_REV_2_0: u32 = 0x0002_0000;
+
+pub(crate) type EfiGuid = [u8; 16];
+pub(crate) type ResetSystem = unsafe extern "efiapi" fn(u32, usize, usize, *const c_void);
+pub(crate) type GetVariable =
+    unsafe extern "efiapi" fn(*const u16, *const EfiGuid, *mut u32, *mut usize, *mut c_void) -> u64;
+pub(crate) type GetNextVariableName =
+    unsafe extern "efiapi" fn(*mut usize, *mut u16, *mut EfiGuid) -> u64;
+pub(crate) type SetVariable =
+    unsafe extern "efiapi" fn(*const u16, *const EfiGuid, u32, usize, *const c_void) -> u64;
+pub(crate) type QueryVariableInfo =
+    unsafe extern "efiapi" fn(u32, *mut u64, *mut u64, *mut u64) -> u64;
+
+/// Layout of UEFI `EFI_TABLE_HEADER`.
+#[repr(C)]
+pub(crate) struct EfiTableHeader {
+    pub signature: u64,
+    pub revision: u32,
+    pub header_size: u32,
+    pub crc32: u32,
+    pub reserved: u32,
+}
+
+/// Layout of UEFI `EFI_RUNTIME_SERVICES` (UEFI Specification Table 4.5).
+#[repr(C)]
+pub(crate) struct RuntimeServices {
+    pub hdr: EfiTableHeader,
+    pub get_time: usize,
+    pub set_time: usize,
+    pub get_wakeup_time: usize,
+    pub set_wakeup_time: usize,
+    pub set_virtual_address_map: usize,
+    pub convert_pointer: usize,
+    pub get_variable: Option<GetVariable>,
+    pub get_next_variable_name: Option<GetNextVariableName>,
+    pub set_variable: Option<SetVariable>,
+    pub get_next_high_monotonic_count: usize,
+    pub reset_system: Option<ResetSystem>,
+    pub update_capsule: usize,
+    pub query_capsule_capabilities: usize,
+    pub query_variable_info: Option<QueryVariableInfo>,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(RuntimeServices, hdr.revision) == 0x08);
+    assert!(core::mem::offset_of!(RuntimeServices, hdr.header_size) == 0x0C);
+    assert!(core::mem::offset_of!(RuntimeServices, get_variable) == 0x48);
+    assert!(core::mem::offset_of!(RuntimeServices, get_next_variable_name) == 0x50);
+    assert!(core::mem::offset_of!(RuntimeServices, set_variable) == 0x58);
+    assert!(core::mem::offset_of!(RuntimeServices, reset_system) == 0x68);
+    assert!(core::mem::offset_of!(RuntimeServices, query_variable_info) == 0x80);
+};
+
+/// Typed function pointers read once from the UEFI runtime services table.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RuntimeTable {
+    pub get_variable: Option<GetVariable>,
+    pub get_next_variable_name: Option<GetNextVariableName>,
+    pub set_variable: Option<SetVariable>,
+    pub reset_system: Option<ResetSystem>,
+    pub query_variable_info: Option<QueryVariableInfo>,
+}
+
+/// Read the available typed function-pointer slots from the UEFI runtime
+/// services table, checking `header_size` and `revision` for each slot.
+pub(crate) fn runtime_services() -> RuntimeTable {
+    let table = EFI_RUNTIME.load(Ordering::Relaxed);
+    if table == 0 {
+        return RuntimeTable::default();
+    }
+    // SAFETY: firmware's runtime services table, reachable via the HHDM direct
+    // map regardless of the calling thread's active user CR3; header_size and
+    // revision are checked before reading each slot.
+    unsafe {
+        let rt = crate::mm::phys_to_virt(table).cast::<RuntimeServices>();
+        let header_size = (&raw const (*rt).hdr.header_size).read() as usize;
+        let revision = (&raw const (*rt).hdr.revision).read();
+        let has = |offset: usize| offset + size_of::<usize>() <= header_size;
+        RuntimeTable {
+            get_variable: has(core::mem::offset_of!(RuntimeServices, get_variable))
+                .then(|| (&raw const (*rt).get_variable).read())
+                .flatten(),
+            get_next_variable_name: has(core::mem::offset_of!(
+                RuntimeServices,
+                get_next_variable_name
+            ))
+            .then(|| (&raw const (*rt).get_next_variable_name).read())
+            .flatten(),
+            set_variable: has(core::mem::offset_of!(RuntimeServices, set_variable))
+                .then(|| (&raw const (*rt).set_variable).read())
+                .flatten(),
+            reset_system: has(core::mem::offset_of!(RuntimeServices, reset_system))
+                .then(|| (&raw const (*rt).reset_system).read())
+                .flatten(),
+            query_variable_info: (revision >= EFI_RUNTIME_REV_2_0
+                && has(core::mem::offset_of!(RuntimeServices, query_variable_info)))
+            .then(|| (&raw const (*rt).query_variable_info).read())
+            .flatten(),
+        }
+    }
+}
 
 pub fn init(info: &BootInfo) {
     EFI_RUNTIME.store(info.efi_runtime, Ordering::Relaxed);
@@ -70,21 +168,16 @@ fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
 
 /// Power the machine off through UEFI runtime services, falling back to ACPI
 /// PM1a/PM1b `_S5` sleep (`SLP_TYPx | SLP_EN`) if firmware offers none or
-/// `ResetSystem` returns, and finally halting (BOOT-7).
+/// `ResetSystem` returns, and finally halting.
 pub fn power_off_or_halt() -> ! {
-    let table = EFI_RUNTIME.load(Ordering::Relaxed);
-    if table != 0 {
+    if let Some(reset) = runtime_services().reset_system {
         let _fw_guard = (crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
             && !crate::ke::pcr::current_thread().is_null())
         .then(variables::lock_firmware);
         firmware_call(|| {
-            // SAFETY: `table` is firmware's runtime services table,
-            // identity mapped and valid for the life of the system; the
-            // slot holds ResetSystem, which takes no pointers for shutdown.
-            unsafe {
-                let reset = ((table + RESET_SYSTEM) as *const ResetSystem).read();
-                reset(RESET_SHUTDOWN, 0, 0, core::ptr::null())
-            }
+            // SAFETY: `reset` is the firmware's `ResetSystem` service, and
+            // `EfiResetShutdown` takes no pointer arguments.
+            unsafe { reset(RESET_SHUTDOWN, 0, 0, core::ptr::null()) }
         });
     }
     acpi_pm1_power_off();
@@ -139,21 +232,15 @@ pub fn reboot_or_halt() -> ! {
 }
 
 fn reset_or_halt(kind: u32) -> ! {
-    let table = EFI_RUNTIME.load(Ordering::Relaxed);
-    if table != 0 {
+    if let Some(reset) = runtime_services().reset_system {
         let _fw_guard = (crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
             && !crate::ke::pcr::current_thread().is_null())
         .then(variables::lock_firmware);
         firmware_call(|| {
-            // SAFETY: `table` is firmware's runtime services table,
-            // identity mapped and valid for the life of the system; the
-            // slot holds ResetSystem, which takes no pointers for cold reset
-            // or shutdown.
-            unsafe {
-                let reset = ((table + RESET_SYSTEM) as *const ResetSystem).read();
-                reset(kind, 0, 0, core::ptr::null())
-            }
-        })
+            // SAFETY: `reset` is the firmware's `ResetSystem` service, and
+            // cold reset / shutdown take no pointer arguments.
+            unsafe { reset(kind, 0, 0, core::ptr::null()) }
+        });
     }
     crate::kd::halt()
 }
