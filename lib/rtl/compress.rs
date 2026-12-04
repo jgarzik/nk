@@ -699,6 +699,9 @@ fn xpress_lz_decompress_inner(
         bits_left -= 1;
 
         if !is_match {
+            let Some(&b) = src.get(in_pos) else {
+                return Err(CompressError::BadBuffer);
+            };
             if out_pos >= dst.len() {
                 return if allow_prefix {
                     Ok(out_pos)
@@ -706,7 +709,7 @@ fn xpress_lz_decompress_inner(
                     Err(CompressError::BadBuffer)
                 };
             }
-            dst[out_pos] = src[in_pos];
+            dst[out_pos] = b;
             in_pos += 1;
             out_pos += 1;
         } else {
@@ -771,7 +774,7 @@ fn xpress_lz_decompress_inner(
             let copy = if allow_prefix {
                 length.min(dst.len() - out_pos)
             } else {
-                if out_pos + length > dst.len() {
+                if length > dst.len() - out_pos {
                     return Err(CompressError::BadBuffer);
                 }
                 length
@@ -2162,6 +2165,34 @@ mod tests {
         let mut out = [0u8; 64];
         assert_eq!(
             decompress_buffer(COMPRESSION_FORMAT_XPRESS_HUFF, &src, &mut out, 4096),
+            Err(CompressError::BadBuffer)
+        );
+    }
+
+    #[test]
+    fn xpress_lz_truncated_after_indicator_returns_bad_buffer() {
+        let mut out = [0u8; 16];
+        assert_eq!(
+            decompress_buffer(COMPRESSION_FORMAT_XPRESS, &[0, 0, 0, 0], &mut out, 4096),
+            Err(CompressError::BadBuffer)
+        );
+        assert_eq!(
+            decompress_fragment(COMPRESSION_FORMAT_XPRESS, &[0, 0, 0, 0], &mut out, 0, 4096),
+            Err(CompressError::BadBuffer)
+        );
+        // Truncated right after an indicator word following a valid literal block.
+        let mut out2 = [0u8; 64];
+        let mut with_second_indicator = vec![0u8; 4 + 32 + 4];
+        for (i, b) in with_second_indicator[4..36].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_add(1);
+        }
+        assert_eq!(
+            decompress_buffer(
+                COMPRESSION_FORMAT_XPRESS,
+                &with_second_indicator,
+                &mut out2,
+                4096
+            ),
             Err(CompressError::BadBuffer)
         );
     }
