@@ -908,7 +908,7 @@ pub(crate) fn alpc_query_information(
     let (flags, seq, ctx, max_len) = STATE.read().engine.basic_info(port_id).map_err(alpc_err)?;
     match port_information_class {
         ALPC_BASIC_INFORMATION_CLASS => {
-            let needed = size_of::<ALPC_BASIC_INFORMATION>() as u32;
+            let needed = u32::try_from(size_of::<ALPC_BASIC_INFORMATION>()).unwrap_or(u32::MAX);
             let _ = return_length.write_opt(needed);
             if length < needed || port_information.is_null() {
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
@@ -922,7 +922,7 @@ pub(crate) fn alpc_query_information(
             Ok(STATUS_SUCCESS)
         }
         ALPC_MAX_ALLOWED_MESSAGE_LENGTH_INFORMATION => {
-            let needed = size_of::<usize>() as u32;
+            let needed = u32::try_from(size_of::<usize>()).unwrap_or(u32::MAX);
             let _ = return_length.write_opt(needed);
             if length < needed || port_information.is_null() {
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
@@ -938,7 +938,7 @@ pub(crate) fn alpc_query_information(
             let mut buf = [0u8; 24];
             buf[8..16].copy_from_slice(&(owner_pid as u64).to_le_bytes());
             let copy_len = (length as usize).min(buf.len());
-            let _ = return_length.write_opt(copy_len as u32);
+            let _ = return_length.write_opt(u32::try_from(copy_len).unwrap_or(u32::MAX));
             port_information.copy_from_slice(&buf[..copy_len])?;
             Ok(STATUS_SUCCESS)
         }

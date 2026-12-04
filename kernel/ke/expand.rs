@@ -303,7 +303,7 @@ extern "C" fn on_segment(callout: usize) {
     // SAFETY: per the contract of `KeExpandKernelStackAndCalloutEx`.
     unsafe {
         seh::call(
-            callout.routine as usize,
+            callout.routine as *const () as usize,
             [callout.parameter.addr(), 0, 0, 0],
             &guard,
         )

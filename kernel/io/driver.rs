@@ -752,7 +752,7 @@ pub unsafe extern "C" fn IoCreateDriver(
     // `InitializationFunction(object, null)` (`LDR-2`).
     let status = unsafe {
         seh::call(
-            init_fn as usize,
+            init_fn as *const () as usize,
             [object.addr(), 0, 0, 0],
             &Guard::Base(Unhandled::SystemThread),
         ) as u32 as NTSTATUS
@@ -902,7 +902,7 @@ pub(super) fn unload(object: *mut DRIVER_OBJECT) -> Result<(), &'static str> {
     // run after unload nor pin `object`.
     let leftover = unsafe {
         seh::call(
-            routine as usize,
+            routine as *const () as usize,
             [object.addr(), 0, 0, 0],
             &Guard::Base(Unhandled::SystemThread),
         );

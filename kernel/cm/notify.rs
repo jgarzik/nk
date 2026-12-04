@@ -191,7 +191,7 @@ pub unsafe extern "C" fn CmRegisterMachineHiveLoadedNotification(
     unsafe {
         handle_out.write_unaligned(cookie.cast());
         crate::ke::seh::call(
-            callback as usize,
+            callback as *const () as usize,
             [context.addr(), 0, 0, 0],
             &crate::ke::seh::Guard::Nothing,
         );

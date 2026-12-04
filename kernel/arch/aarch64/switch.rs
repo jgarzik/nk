@@ -793,7 +793,7 @@ pub unsafe fn new_context(stack_top: u64, entry: extern "C" fn() -> !) -> u64 {
     // the entry point in x19, the first register of the frame.
     unsafe {
         core::ptr::write_bytes(sp as *mut u8, 0, FRAME as usize + 16);
-        (sp as *mut u64).write(entry as usize as u64);
+        (sp as *mut u64).write(entry as *const () as usize as u64);
         ((sp + 88) as *mut u64).write(nk_thread_start as *const () as usize as u64);
     }
     sp

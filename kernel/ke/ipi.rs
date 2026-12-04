@@ -143,7 +143,13 @@ fn broadcast(packet: usize) {
     let guard = seh::Guard::Base(seh::Unhandled::KernelMode);
     // SAFETY: the driver's function, called as `KeIpiGenericCall`
     // promises: at the interprocessor IRQL, with its context.
-    let result = unsafe { seh::call(packet.function as usize, [packet.context, 0, 0, 0], &guard) };
+    let result = unsafe {
+        seh::call(
+            packet.function as *const () as usize,
+            [packet.context, 0, 0, 0],
+            &guard,
+        )
+    };
     if caller {
         packet.result.store(result, Ordering::Release);
     }

@@ -939,7 +939,7 @@ unsafe extern "C" fn BuildScatterGatherList(
         match built {
             Ok(list) => {
                 execute(
-                    routine as usize,
+                    routine as *const () as usize,
                     [
                         device as usize,
                         current_irp(device),
@@ -997,7 +997,7 @@ unsafe extern "C" fn GetScatterGatherList(
         match built {
             Ok(list) => {
                 execute(
-                    routine as usize,
+                    routine as *const () as usize,
                     [
                         device as usize,
                         current_irp(device),
@@ -1353,7 +1353,7 @@ unsafe fn run_channel_waiter(
                 true
             } else {
                 let action = execute(
-                    current.routine as usize,
+                    current.routine as *const () as usize,
                     [current.device, current.irp, base as usize, current.context],
                 ) as u32;
                 match action {
@@ -1895,7 +1895,7 @@ unsafe extern "C" fn GetScatterGatherListEx(
                 }
                 if let Some(routine) = execution_routine {
                     execute(
-                        routine as usize,
+                        routine as *const () as usize,
                         [
                             device as usize,
                             current_irp(device),
@@ -1957,7 +1957,7 @@ unsafe extern "C" fn BuildScatterGatherListEx(
                 }
                 if let Some(routine) = execution_routine {
                     execute(
-                        routine as usize,
+                        routine as *const () as usize,
                         [
                             device as usize,
                             current_irp(device),

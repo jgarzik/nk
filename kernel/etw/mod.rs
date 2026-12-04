@@ -7,6 +7,7 @@
 //! decisions are in `doc/design/tracing.md`.
 
 #![allow(non_snake_case)]
+#![warn(clippy::cast_possible_truncation)]
 
 pub mod trace;
 
@@ -149,7 +150,7 @@ pub extern "C" fn EtwUnregister(handle: REGHANDLE) -> NTSTATUS {
         KeBugCheckEx(
             EVENT_TRACING_FATAL_ERROR,
             BAD_REGISTRATION,
-            handle as usize,
+            usize::try_from(handle).unwrap_or(usize::MAX),
             1,
             0,
         );

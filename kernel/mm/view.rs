@@ -3396,7 +3396,8 @@ pub fn init_physical_memory_section() {
     unsafe { crate::ob::object::set_permanent(body, true) };
     // SAFETY: `body` is a live `SECTION_TYPE` object kept alive by `sec_ref`.
     if unsafe { crate::ob::insert(&full, body) } == STATUS_SUCCESS {
-        core::mem::forget(sec_ref);
+        // Permanent namespace object; leak creation ref intentionally.
+        let _ = sec_ref.into_typed_raw();
     }
 }
 

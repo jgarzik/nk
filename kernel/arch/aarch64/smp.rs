@@ -144,7 +144,7 @@ pub fn prepare(_: &BootInfo) -> Result<(), &'static str> {
                 sctlr,
                 cpacr,
                 stack: 0,
-                entry: entry as extern "C" fn(u64) -> ! as usize as u64,
+                entry: (entry as extern "C" fn(u64) -> !) as *const () as usize as u64,
                 number: 0,
             });
     }

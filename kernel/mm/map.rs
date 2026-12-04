@@ -439,7 +439,7 @@ pub fn self_test() -> Result<(), &'static str> {
     }
     // The kernel's own text must be mapped, and the direct map must agree
     // with the page tables about itself.
-    if translate(self_test as fn() -> _ as usize as u64).is_none() {
+    if translate((self_test as fn() -> _) as *const () as usize as u64).is_none() {
         return Err("kernel text is not mapped?");
     }
     if translate(phys_to_virt(pa) as u64) != Some(pa) {

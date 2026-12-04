@@ -115,7 +115,7 @@ unsafe extern "C" fn expired(_: *mut KDPC, timer: *mut c_void, _: *mut c_void, _
     unsafe {
         if let Some(callback) = (&raw const (*timer).callback).read() {
             seh::call(
-                callback as usize,
+                callback as *const () as usize,
                 [
                     timer.addr(),
                     (&raw const (*timer).context).read().addr(),
@@ -164,7 +164,7 @@ unsafe fn retire(timer: *mut ExTimer) {
         // nothing is owed.
         if let Some(callback) = callback {
             seh::call(
-                callback as usize,
+                callback as *const () as usize,
                 [context.addr(), 0, 0, 0],
                 &Guard::Nothing,
             );

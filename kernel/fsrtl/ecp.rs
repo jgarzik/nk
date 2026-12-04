@@ -324,7 +324,7 @@ pub unsafe extern "C" fn FsRtlFreeExtraCreateParameter(ecp_context: *mut c_void)
             // SAFETY: driver-supplied ECP cleanup callback routed through SEH (`FSCC-4`).
             unsafe {
                 seh::call(
-                    cb as usize,
+                    cb as *const () as usize,
                     [ecp_context.addr(), (&raw const guid).addr(), 0, 0],
                     &Guard::Nothing,
                 );

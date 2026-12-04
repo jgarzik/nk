@@ -508,7 +508,7 @@ fn dispatcher_for(
         frame.establisher,
         target,
         context,
-        handler.routine as usize as u64,
+        handler.routine as *const () as usize as u64,
         handler.data,
         scope_index,
         !interrupted,

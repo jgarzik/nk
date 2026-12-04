@@ -178,7 +178,8 @@ impl TraceState {
     }
 
     fn alloc_logger_id(&self) -> Option<u16> {
-        (1..(MAX_SESSIONS as u16)).find(|&id| !self.sessions.iter().any(|s| s.logger_id == id))
+        let max = u16::try_from(MAX_SESSIONS).unwrap_or(u16::MAX);
+        (1..max).find(|&id| !self.sessions.iter().any(|s| s.logger_id == id))
     }
 
     fn find_session_idx(&self, logger_id: u16, name_lower: &str, guid: &[u8; 16]) -> Option<usize> {
@@ -337,7 +338,9 @@ fn read_logger_string<'s>(
         return Vec::new();
     }
     let byte_len = (read_u16_le(in_bytes, us_off) as usize) & !1;
-    let buf_ptr = read_u64_le(in_bytes, us_off + 8) as usize;
+    let Ok(buf_ptr) = usize::try_from(read_u64_le(in_bytes, us_off + 8)) else {
+        return Vec::new();
+    };
     if byte_len == 0 || buf_ptr == 0 || byte_len > 2048 {
         return Vec::new();
     }
@@ -398,7 +401,7 @@ fn fill_logger_info(session: &TraceSession, out_bytes: &mut [u8], out_base_addr:
         }
         let byte_len = s.len() * 2;
         let need = byte_len + 2;
-        let existing_ptr = read_u64_le(dst, us_off + 8) as usize;
+        let existing_ptr = usize::try_from(read_u64_le(dst, us_off + 8)).unwrap_or(0);
         let existing_max = read_u16_le(dst, us_off + 2) as usize;
         let target_rel = if out_base_addr != 0
             && existing_ptr >= out_base_addr + WMI_LOGGER_INFO_SIZE
@@ -418,8 +421,8 @@ fn fill_logger_info(session: &TraceSession, out_bytes: &mut [u8], out_base_addr:
                 write_u16_le(dst, rel + i * 2, ch);
             }
             write_u16_le(dst, rel + byte_len, 0);
-            write_u16_le(dst, us_off, byte_len as u16);
-            write_u16_le(dst, us_off + 2, need as u16);
+            write_u16_le(dst, us_off, u16::try_from(byte_len).unwrap_or(u16::MAX));
+            write_u16_le(dst, us_off + 2, u16::try_from(need).unwrap_or(u16::MAX));
             write_u64_le(dst, us_off + 8, (out_base_addr + rel) as u64);
             if rel + need > *cur {
                 *cur = rel + need;
@@ -429,7 +432,7 @@ fn fill_logger_info(session: &TraceSession, out_bytes: &mut [u8], out_base_addr:
     write_us(out_bytes, &mut cursor, 0x90, &session.name_u16);
     write_us(out_bytes, &mut cursor, 0x80, &session.log_file_u16);
     let total = cursor.max(WMI_LOGGER_INFO_SIZE).min(out_bytes.len());
-    write_u32_le(out_bytes, 0x00, total as u32);
+    write_u32_le(out_bytes, 0x00, u32::try_from(total).unwrap_or(u32::MAX));
     total
 }
 
@@ -443,14 +446,14 @@ fn caller_can_control_etw(rq: &Requestor<'_>) -> bool {
     let mode = rq.raw_mode();
     if crate::se::access::SeSinglePrivilegeCheck(
         nk_ntabi::se::LUID {
-            LowPart: nk_se::token::SE_SYSTEM_PROFILE_PRIVILEGE as u32,
+            LowPart: u32::try_from(nk_se::token::SE_SYSTEM_PROFILE_PRIVILEGE).unwrap_or(u32::MAX),
             HighPart: 0,
         },
         mode,
     ) != 0
         || crate::se::access::SeSinglePrivilegeCheck(
             nk_ntabi::se::LUID {
-                LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
+                LowPart: u32::try_from(nk_se::token::SE_TCB_PRIVILEGE).unwrap_or(u32::MAX),
                 HighPart: 0,
             },
             mode,
@@ -664,7 +667,7 @@ fn handle_logger_control<'s>(
         }
         return Err(st);
     }
-    let _ = return_length.write_opt(ret_len as u32);
+    let _ = return_length.write_opt(u32::try_from(ret_len).unwrap_or(u32::MAX));
     Ok(status)
 }
 
@@ -848,7 +851,7 @@ fn handle_realtime_connect(
         return Err(st);
     }
     drop(obj_ref);
-    let _ = return_length.write_opt(REALTIME_CONNECT_SIZE as u32);
+    let _ = return_length.write_opt(u32::try_from(REALTIME_CONNECT_SIZE).unwrap_or(u32::MAX));
     Ok(STATUS_SUCCESS)
 }
 
@@ -1015,7 +1018,11 @@ fn handle_register_um_guid(
     let mut out = [0u8; REGISTER_GUID_SIZE];
     out[..copy_in].copy_from_slice(&in_bytes);
     write_u64_le(&mut out, 0x18, h);
-    write_u32_le(&mut out, 0x2C, REGISTER_GUID_SIZE as u32);
+    write_u32_le(
+        &mut out,
+        0x2C,
+        u32::try_from(REGISTER_GUID_SIZE).unwrap_or(u32::MAX),
+    );
     if let Some(en) = existing_enable {
         write_u32_le(&mut out, 0x70, en.is_enabled);
         out[0x74] = en.level;
@@ -1024,7 +1031,11 @@ fn handle_register_um_guid(
         write_u64_le(&mut out, 0x88, en.match_all);
         write_u16_le(&mut out, 0x90, en.logger_id);
         out[0x92] = en.level;
-        write_u32_le(&mut out, 0x94, en.match_any as u32);
+        write_u32_le(
+            &mut out,
+            0x94,
+            u32::try_from(en.match_any & u64::from(u32::MAX)).unwrap_or(0),
+        );
         write_u32_le(&mut out, 0x98, en.is_enabled);
     }
 
@@ -1061,11 +1072,15 @@ fn handle_register_um_guid(
                 break;
             };
             write_u32_le(&mut pkt, 0x00, ETW_NOTIFICATION_TYPE_ENABLE);
-            write_u32_le(&mut pkt, 0x04, ENABLE_PACKET_MIN_SIZE as u32);
+            write_u32_le(
+                &mut pkt,
+                0x04,
+                u32::try_from(ENABLE_PACKET_MIN_SIZE).unwrap_or(u32::MAX),
+            );
             write_u32_le(&mut pkt, 0x08, 1);
             write_u32_le(&mut pkt, 0x14, 1);
             write_u64_le(&mut pkt, 0x18, u64::from(reg_index));
-            write_u32_le(&mut pkt, 0x24, pid as u32);
+            write_u32_le(&mut pkt, 0x24, u32::try_from(pid).unwrap_or(u32::MAX));
             pkt[0x28..0x38].copy_from_slice(&guid);
             write_u32_le(&mut pkt, 0x48, en.is_enabled);
             pkt[0x4C] = en.level;
@@ -1075,7 +1090,11 @@ fn handle_register_um_guid(
             write_u64_le(&mut pkt, 0x60, en.match_all);
             write_u16_le(&mut pkt, 0x68, en.logger_id);
             pkt[0x6A] = en.level;
-            write_u32_le(&mut pkt, 0x6C, en.match_any as u32);
+            write_u32_le(
+                &mut pkt,
+                0x6C,
+                u32::try_from(en.match_any & u64::from(u32::MAX)).unwrap_or(0),
+            );
             write_u32_le(&mut pkt, 0x70, en.is_enabled);
             if let Some(pe) = g.try_proc_entry_mut(pid)
                 && pe.queue.len() < 256
@@ -1097,7 +1116,7 @@ fn handle_register_um_guid(
     if let Some(ev) = wake_ev {
         signal_events(alloc::vec![ev]);
     }
-    let _ = return_length.write_opt(REGISTER_GUID_SIZE as u32);
+    let _ = return_length.write_opt(u32::try_from(REGISTER_GUID_SIZE).unwrap_or(u32::MAX));
     Ok(STATUS_SUCCESS)
 }
 
@@ -1120,7 +1139,7 @@ fn handle_receive_notification(
             if let Some(front) = g.procs[pos].queue.front() {
                 let need = front.len();
                 if out_buf.is_null() || (out_len as usize) < need {
-                    Dequeue::TooSmall(need as u32)
+                    Dequeue::TooSmall(u32::try_from(need).unwrap_or(u32::MAX))
                 } else {
                     let pkt = g.procs[pos].queue.pop_front().unwrap();
                     let more = !g.procs[pos].queue.is_empty();
@@ -1165,7 +1184,7 @@ fn handle_receive_notification(
         }
         return Err(st);
     }
-    let _ = return_length.write_opt(pkt.len() as u32);
+    let _ = return_length.write_opt(u32::try_from(pkt.len()).unwrap_or(u32::MAX));
     Ok(if more {
         STATUS_MORE_ENTRIES
     } else {
@@ -1264,11 +1283,19 @@ fn handle_send_notification(
                     break;
                 };
                 write_u32_le(&mut pkt, 0x00, ETW_NOTIFICATION_TYPE_ENABLE);
-                write_u32_le(&mut pkt, 0x04, ENABLE_PACKET_MIN_SIZE as u32);
+                write_u32_le(
+                    &mut pkt,
+                    0x04,
+                    u32::try_from(ENABLE_PACKET_MIN_SIZE).unwrap_or(u32::MAX),
+                );
                 write_u32_le(&mut pkt, 0x08, 1);
                 write_u32_le(&mut pkt, 0x14, 1);
                 write_u64_le(&mut pkt, 0x18, u64::from(*reg_index));
-                write_u32_le(&mut pkt, 0x24, pid_caller as u32);
+                write_u32_le(
+                    &mut pkt,
+                    0x24,
+                    u32::try_from(pid_caller).unwrap_or(u32::MAX),
+                );
                 pkt[0x28..0x38].copy_from_slice(&dest_guid);
                 pkt[0x38..0x48].copy_from_slice(&in_bytes[0x38..0x48]);
                 // `TRACE_ENABLE_INFO` (`0x48..0x68`) with normalized `Level` / `MatchAnyKeyword`
@@ -1282,7 +1309,11 @@ fn handle_send_notification(
                 // `ETW_LAST_ENABLE_INFO` / user enable context (`0x68..0x78`).
                 write_u16_le(&mut pkt, 0x68, logger_id);
                 pkt[0x6A] = raw_level;
-                write_u32_le(&mut pkt, 0x6C, raw_match_any as u32);
+                write_u32_le(
+                    &mut pkt,
+                    0x6C,
+                    u32::try_from(raw_match_any & u64::from(u32::MAX)).unwrap_or(0),
+                );
                 write_u32_le(&mut pkt, 0x70, is_enabled);
                 if let Some(pe) = g.try_proc_entry_mut(*pid)
                     && pe.queue.len() < 256
@@ -1301,7 +1332,7 @@ fn handle_send_notification(
                     wakes.push(ev.clone_ref());
                 }
             }
-            (targets.len() as u32, wakes)
+            (u32::try_from(targets.len()).unwrap_or(u32::MAX), wakes)
         } else {
             (0u32, Vec::new())
         };
@@ -1315,7 +1346,7 @@ fn handle_send_notification(
         hdr.copy_from_slice(&in_bytes[..NOTIFICATION_HEADER_SIZE]);
         write_u32_le(&mut hdr, 0x14, notify_count);
         out_buf.copy_from_slice(&hdr)?;
-        NOTIFICATION_HEADER_SIZE as u32
+        u32::try_from(NOTIFICATION_HEADER_SIZE).unwrap_or(u32::MAX)
     } else {
         0u32
     };
@@ -1405,16 +1436,19 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     let Ok(mut buf) = crate::rt::try_zeroed_bytes(filled) else {
         return;
     };
+    let Ok(filled_u32) = u32::try_from(filled) else {
+        return;
+    };
     write_u32_le(&mut buf, 0x00, t.buf_size_bytes);
-    write_u32_le(&mut buf, 0x04, filled as u32);
-    write_u32_le(&mut buf, 0x08, (filled as u32) | 0x0001_0000);
+    write_u32_le(&mut buf, 0x04, filled_u32);
+    write_u32_le(&mut buf, 0x08, filled_u32 | 0x0001_0000);
     write_u64_le(&mut buf, 0x10, qpc as u64);
     write_u64_le(&mut buf, 0x18, t.seq);
     // `ClientContext` (`_ETW_BUFFER_CONTEXT`): ProcessorIndex=0, LoggerId at +2.
     write_u16_le(&mut buf, 0x28, 0);
     write_u16_le(&mut buf, 0x2A, t.logger_id);
     write_u32_le(&mut buf, 0x2C, 3); // EtwBufferStateFlush
-    write_u32_le(&mut buf, 0x30, filled as u32);
+    write_u32_le(&mut buf, 0x30, filled_u32);
     write_u16_le(&mut buf, 0x34, 0x0021); // ETW_BUFFER_FLAG_FLUSH_MARKER | NORMAL
     write_u16_le(&mut buf, 0x36, 0); // ETW_BUFFER_TYPE_GENERIC
     buf[WMI_BUFFER_HEADER_SIZE..].copy_from_slice(event_record);
@@ -1578,7 +1612,7 @@ pub(crate) fn trace_control<'s>(
                 let _ = return_length.write_opt(4u32);
                 return Err(STATUS_BUFFER_TOO_SMALL);
             }
-            out_buf.write::<u32>(MAX_SESSIONS as u32)?;
+            out_buf.write::<u32>(u32::try_from(MAX_SESSIONS).unwrap_or(u32::MAX))?;
             let _ = return_length.write_opt(4u32);
             Ok(STATUS_SUCCESS)
         }
@@ -1629,7 +1663,7 @@ pub(crate) fn trace_event<'s>(
             return Ok(STATUS_SUCCESS);
         };
         let ud_count = read_u32_le(&raw, 0x54) as usize;
-        let ud_ptr = read_u64_le(&raw, 0x58) as usize;
+        let ud_ptr = usize::try_from(read_u64_le(&raw, 0x58)).unwrap_or(0);
         let mut payload = Vec::new();
         if ud_count > 0
             && ud_count <= 128
@@ -1643,7 +1677,7 @@ pub(crate) fn trace_event<'s>(
         {
             for i in 0..ud_count {
                 let off = i * 16;
-                let d_ptr = read_u64_le(&descs, off) as usize;
+                let d_ptr = usize::try_from(read_u64_le(&descs, off)).unwrap_or(0);
                 let d_sz = read_u32_le(&descs, off + 8) as usize;
                 let d_type = descs[off + 12];
                 if d_type == 0
@@ -1664,7 +1698,8 @@ pub(crate) fn trace_event<'s>(
         let unaligned = EVENT_HEADER_SIZE + payload.len();
         let aligned = (unaligned + 7) & !7;
         let mut rec = crate::rt::try_zeroed_bytes(aligned)?;
-        write_u16_le(&mut rec, 0x00, unaligned as u16);
+        let unaligned_u16 = u16::try_from(unaligned).map_err(|_| STATUS_INVALID_PARAMETER)?;
+        write_u16_le(&mut rec, 0x00, unaligned_u16);
         rec[0x02] = 0x13;
         rec[0x03] = 0xC0;
         let tid = crate::ps::process::PsGetCurrentThreadId() as u32;

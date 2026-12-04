@@ -664,7 +664,7 @@ fn acquire(routine: Option<nk_ntabi::cc::ACQUIRE_FOR_CC>, context: *mut c_void) 
         // Windows calls it, waiting.
         Some(r) => unsafe {
             seh::call(
-                r as usize,
+                r as *const () as usize,
                 [context.addr(), 1, 0, 0],
                 &Guard::Base(Unhandled::SystemThread),
             ) as u8
@@ -680,7 +680,7 @@ fn release(routine: Option<nk_ntabi::cc::RELEASE_FROM_CC>, context: *mut c_void)
         // SAFETY: as in `acquire`.
         unsafe {
             seh::call(
-                r as usize,
+                r as *const () as usize,
                 [context.addr(), 0, 0, 0],
                 &Guard::Base(Unhandled::SystemThread),
             )

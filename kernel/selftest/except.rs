@@ -367,7 +367,7 @@ extern "C" fn through_kernel(kind: usize) {
     };
     let call = |guard: &Guard, callee: Body, argument: usize| {
         // SAFETY: the bodies of this file take any argument.
-        unsafe { seh::call(callee as usize, [argument, 0, 0, 0], guard) };
+        unsafe { seh::call(callee as *const () as usize, [argument, 0, 0, 0], guard) };
     };
     match kind & !QUIET {
         REGION => {

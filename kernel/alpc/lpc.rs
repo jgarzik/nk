@@ -64,7 +64,7 @@ pub(crate) fn connect_port(
     // caller's address space and hand the referenced section to `connect_core`
     // so it is owned directly by the new client communication port.
     let (pv_opt, client_view_out) = client_view.read_opt_for_write()?;
-    let mut mapped_view: Option<(PORT_VIEW, u64)> = None;
+    let mut mapped_view: Option<(PORT_VIEW, usize)> = None;
     let mut client_section: Option<(ObRef, u64, usize)> = None;
     if let Some(mut pv) = pv_opt
         && !pv.SectionHandle.is_null()
@@ -94,18 +94,20 @@ pub(crate) fn connect_port(
                 nk_mm::vad::USER_PROBE_VA,
             )
         }?;
-        pv.ViewBase = core::ptr::with_exposed_provenance_mut(cbase as usize);
-        pv.ViewSize = csize as usize;
-        mapped_view = Some((pv, cbase));
-        client_section = Some((sec_ref.into_untyped(), sec_offset, csize as usize));
+        let cbase_usize = usize::try_from(cbase).map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let csize_usize = usize::try_from(csize).map_err(|_| STATUS_INVALID_PARAMETER)?;
+        pv.ViewBase = core::ptr::with_exposed_provenance_mut(cbase_usize);
+        pv.ViewSize = csize_usize;
+        mapped_view = Some((pv, cbase_usize));
+        client_section = Some((sec_ref.into_untyped(), sec_offset, csize_usize));
     }
 
-    let unmap_client_view = |mapped: Option<(PORT_VIEW, u64)>| {
+    let unmap_client_view = |mapped: Option<(PORT_VIEW, usize)>| {
         if let Some((_, cbase)) = mapped {
             let _ = crate::mm::view::unmap_view_of_section(
                 rq,
                 nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                UserVa::from_usize(cbase as usize),
+                UserVa::from_usize(cbase),
             );
         }
     };
@@ -145,7 +147,8 @@ pub(crate) fn connect_port(
                     .port_meta(connected.client_id)
                     .and_then(|meta| meta.sections.iter().find(|s| s.id == sec_id))
                     .map_or(0u64, |s| s.remote_view_base);
-                pv.ViewRemoteBase = core::ptr::with_exposed_provenance_mut(remote_base as usize);
+                let remote_usize = usize::try_from(remote_base).unwrap_or(0);
+                pv.ViewRemoteBase = core::ptr::with_exposed_provenance_mut(remote_usize);
                 let _ = client_view_out.write(pv);
             }
             if let Some(ref mut out) = conn_info_out {
@@ -153,14 +156,15 @@ pub(crate) fn connect_port(
                 if copy > 0 {
                     let _ = out.copy_from_slice(&payload[..copy]);
                 }
-                let _ = connection_information_length.write(payload.len() as u32);
+                let _ = connection_information_length
+                    .write(u32::try_from(payload.len()).unwrap_or(u32::MAX));
             }
             if !max_message_length.is_null() {
                 let max_l = STATE
                     .read()
                     .engine
                     .basic_info(connected.client_id)
-                    .map(|i| i.3.min(u32::MAX as usize) as u32)
+                    .map(|i| u32::try_from(i.3).unwrap_or(u32::MAX))
                     .unwrap_or(4096);
                 let _ = max_message_length.write(max_l);
             }

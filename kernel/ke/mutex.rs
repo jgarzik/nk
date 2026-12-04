@@ -806,8 +806,8 @@ mod embedded_tests {
             }
         }
         let before = thread::count();
-        ENTER.store(enter as usize as u64, Ordering::Release);
-        LEAVE.store(leave as usize as u64, Ordering::Release);
+        ENTER.store(enter as *const () as usize as u64, Ordering::Release);
+        LEAVE.store(leave as *const () as usize as u64, Ordering::Release);
         COUNT.store(0, Ordering::Relaxed);
         WRONG.store(0, Ordering::Relaxed);
         INSIDE.store(false, Ordering::Release);

@@ -80,7 +80,7 @@ fn worker_loop(queue_idx: usize) {
             // `context`, and `event` per DDI contract.
             unsafe {
                 seh::call(
-                    item.routine as usize,
+                    item.routine as *const () as usize,
                     [item.context.addr(), item.event.addr(), 0, 0],
                     &Guard::Base(seh::Unhandled::SystemThread),
                 );

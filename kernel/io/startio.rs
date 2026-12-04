@@ -192,7 +192,7 @@ pub unsafe extern "C" fn IoStartPacket(
                 (*request).CancelRoutine = core::ptr::null_mut();
                 (*request).CancelIrql = cancel_irql;
                 seh::call(
-                    cancel as usize,
+                    cancel as *const () as usize,
                     [device.addr(), request.addr(), 0, 0],
                     &guard,
                 );

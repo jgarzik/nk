@@ -725,7 +725,7 @@ unsafe fn set_name(file: *mut FILE_OBJECT, name: &[u16]) -> bool {
 unsafe fn create_not_completed(device: *mut DEVICE_OBJECT, major: u8, status: NTSTATUS) -> ! {
     // SAFETY: per the contract; a device's driver object outlives it.
     let routine = unsafe { (*(*device).DriverObject).MajorFunction[usize::from(major)] }
-        .map_or(0, |routine| routine as usize as u64);
+        .map_or(0, |routine| routine as *const () as usize as u64);
     match crate::ldr::module_containing(routine) {
         Some(module) => crate::kd::bugcheck(format_args!(
             "a driver's dispatch routine at {}+{:#x} returned {status:#x} for a create request \

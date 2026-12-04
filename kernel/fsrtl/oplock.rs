@@ -354,7 +354,7 @@ unsafe fn wake_waiters(waiters: Vec<Waiter>) {
                     // SAFETY: `completion` is a valid driver callback and `irp_ptr` is owned.
                     unsafe {
                         seh::call(
-                            completion as usize,
+                            completion as *const () as usize,
                             [context.addr(), irp_ptr.addr(), 0, 0],
                             &Guard::Nothing,
                         );
@@ -497,7 +497,7 @@ unsafe extern "C" fn cancel_oplock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
                     // Invoke the filesystem's `OplockWaitCompleteRoutine` so it cleans
                     // up its `IRP_CONTEXT` allocated in `PostIrpRoutine` (`FSRTL-1`).
                     seh::call(
-                        completion as usize,
+                        completion as *const () as usize,
                         [context.addr(), irp_ptr.addr(), 0, 0],
                         &Guard::Nothing,
                     );
@@ -1267,7 +1267,7 @@ unsafe fn check_or_break_impl(
                                     (*irp_ptr).IoStatus.Status = STATUS_CANCELLED;
                                     (*irp_ptr).IoStatus.Information = 0;
                                     seh::call(
-                                        comp_fn as usize,
+                                        comp_fn as *const () as usize,
                                         [context.addr(), irp_ptr.addr(), 0, 0],
                                         &Guard::Nothing,
                                     );
@@ -1287,7 +1287,7 @@ unsafe fn check_or_break_impl(
                                 (*loc).Control |= SL_PENDING_RETURNED;
                             }
                             seh::call(
-                                comp_fn as usize,
+                                comp_fn as *const () as usize,
                                 [context.addr(), irp_ptr.addr(), 0, 0],
                                 &Guard::Nothing,
                             );

@@ -109,8 +109,8 @@ pub(super) fn write_port_message(
         return Err(STATUS_BUFFER_TOO_SMALL);
     }
     let hdr = PORT_MESSAGE {
-        DataLength: msg.payload.len() as u16,
-        TotalLength: needed as u16,
+        DataLength: u16::try_from(msg.payload.len()).map_err(|_| STATUS_PORT_MESSAGE_TOO_LONG)?,
+        TotalLength: u16::try_from(needed).map_err(|_| STATUS_PORT_MESSAGE_TOO_LONG)?,
         Type: msg.msg_type,
         DataInfoOffset: msg.data_info_offset,
         ClientId: CLIENT_ID {
@@ -597,7 +597,8 @@ pub(crate) fn alpc_query_information_message(
                 .user
                 .sid
                 .clone();
-            let _ = return_length.write_opt(sid.len() as u32);
+            let sid_len = u32::try_from(sid.len()).unwrap_or(u32::MAX);
+            let _ = return_length.write_opt(sid_len);
             if (length as usize) < sid.len() || message_information.is_null() {
                 return Err(STATUS_BUFFER_TOO_SMALL);
             }
@@ -605,7 +606,7 @@ pub(crate) fn alpc_query_information_message(
             Ok(STATUS_SUCCESS)
         }
         ALPC_MESSAGE_HANDLE_INFORMATION => {
-            let needed = size_of::<ALPC_MESSAGE_HANDLE_INFO>() as u32;
+            let needed = u32::try_from(size_of::<ALPC_MESSAGE_HANDLE_INFO>()).unwrap_or(u32::MAX);
             let _ = return_length.write_opt(needed);
             if length < needed || message_information.is_null() {
                 return Err(STATUS_BUFFER_TOO_SMALL);
@@ -616,7 +617,7 @@ pub(crate) fn alpc_query_information_message(
                 return Err(STATUS_NO_MORE_ENTRIES);
             };
             req.Flags = 0;
-            req.Handle = dh.handle as u32;
+            req.Handle = u32::try_from(dh.handle).map_err(|_| STATUS_INVALID_HANDLE)?;
             req.ObjectType = dh.object_type;
             req.GrantedAccess = dh.granted_access;
             out.write(req)?;

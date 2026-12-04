@@ -617,7 +617,7 @@ pub unsafe fn new_context(stack_top: u64, entry: extern "C" fn() -> !) -> u64 {
         ((sp + 0xA0) as *mut u32).write(MXCSR_DEFAULT);
         // rbx, restored by the switch, carries the entry point to the
         // start stub. It is the seventh of the eight pushed registers.
-        ((sp + SSE + 6 * 8) as *mut u64).write(entry as usize as u64);
+        ((sp + SSE + 6 * 8) as *mut u64).write(entry as *const () as usize as u64);
         (return_slot as *mut u64).write(nk_thread_start as *const () as usize as u64);
         // Where the start stub's own return address would be: zero, which
         // ends a walk of this stack.

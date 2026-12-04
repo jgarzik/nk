@@ -267,7 +267,7 @@ pub(super) fn write_recv_attrs(
                 MessageContext: core::ptr::with_exposed_provenance_mut(msg.message_context),
                 Sequence: msg.sequence,
                 MessageId: msg.id.0,
-                CallbackId: msg.callback_id as u32,
+                CallbackId: u32::try_from(msg.callback_id).unwrap_or(u32::MAX),
                 _pad: 0,
             };
             out.write_at(off, ctx)?;
@@ -324,7 +324,7 @@ pub(super) fn write_recv_attrs(
                         Flags: ALPC_HANDLEFLG_DUPLICATE_INDIRECT,
                         _pad: 0,
                         Handle: core::ptr::null_mut(),
-                        ObjectType: opened_handles.len() as u32,
+                        ObjectType: u32::try_from(opened_handles.len()).unwrap_or(u32::MAX),
                         DesiredAccess: 0,
                     };
                     out.write_at(off, ha)?;
@@ -436,9 +436,11 @@ pub(super) fn map_alpc_section_into_current(
             sec.remote_view_base = base;
         }
     }
+    let base_usize = usize::try_from(base).map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let size_usize = usize::try_from(size).map_err(|_| STATUS_INVALID_PARAMETER)?;
     Ok((
-        core::ptr::with_exposed_provenance_mut(base as usize),
-        size as usize,
+        core::ptr::with_exposed_provenance_mut(base_usize),
+        size_usize,
     ))
 }
 

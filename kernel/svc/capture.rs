@@ -10,6 +10,8 @@
 //! - NK never creates a Rust reference (`&T` / `&mut T`) into user memory and
 //!   never touches user memory while holding a spin lock.
 
+#![warn(clippy::cast_possible_truncation)]
+
 use super::pod::{FromBytes, IntoBytes};
 use crate::ke::thread;
 use crate::mm::user::{self, USER_PROBE_ADDRESS};
@@ -2275,7 +2277,8 @@ pub fn self_test() -> Result<(), &'static str> {
     let va = user::USER_PROBE_ADDRESS - 2 * crate::mm::PAGE_SIZE as u64;
     user::map_pages(va, 1).map_err(|_| "capture test: cannot map user page")?;
     let result = (|| {
-        let base = core::ptr::with_exposed_provenance_mut::<u8>(va as usize);
+        let va_usize = usize::try_from(va).map_err(|_| "64-bit VA")?;
+        let base = core::ptr::with_exposed_provenance_mut::<u8>(va_usize);
         // 1. Kernel pointer rejected for UserMode.
         let klocal = 0x1234_5678u32;
         // SAFETY: intentionally testing kernel-address rejection in UserMode.
@@ -2295,8 +2298,7 @@ pub fn self_test() -> Result<(), &'static str> {
             return Err("capture::probe_read did not return STATUS_DATATYPE_MISALIGNMENT");
         }
         // 3. Unmapped user page rejected with STATUS_ACCESS_VIOLATION.
-        let unmapped =
-            core::ptr::with_exposed_provenance::<u32>(va as usize + crate::mm::PAGE_SIZE);
+        let unmapped = core::ptr::with_exposed_provenance::<u32>(va_usize + crate::mm::PAGE_SIZE);
         // SAFETY: probed in UserMode.
         if unsafe { read(unmapped, USER_MODE) } != Err(STATUS_ACCESS_VIOLATION) {
             return Err("capture::read on unmapped page did not return STATUS_ACCESS_VIOLATION");
@@ -2371,7 +2373,8 @@ pub fn self_test() -> Result<(), &'static str> {
         // SAFETY: mapped user page.
         let oa_ptr = unsafe { base.add(0x140).cast::<OBJECT_ATTRIBUTES>() };
         let mut oa_bytes = [0u8; size_of::<OBJECT_ATTRIBUTES>()];
-        oa_bytes[0..4].copy_from_slice(&(size_of::<OBJECT_ATTRIBUTES>() as u32).to_le_bytes());
+        let oa_size = u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(u32::MAX);
+        oa_bytes[0..4].copy_from_slice(&oa_size.to_le_bytes());
         oa_bytes[offset_of!(OBJECT_ATTRIBUTES, ObjectName)
             ..offset_of!(OBJECT_ATTRIBUTES, ObjectName) + 8]
             .copy_from_slice(&(us_ptr.addr() as u64).to_le_bytes());

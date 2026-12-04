@@ -436,7 +436,7 @@ pub unsafe extern "C" fn qsort(
     if base.is_null() || num < 2 || width == 0 {
         return;
     }
-    let cmp_addr = compare as usize;
+    let cmp_addr = compare as *const () as usize;
     let bytes = base.cast::<u8>();
     let elem = |idx: usize| bytes.wrapping_add(idx * width);
     let cmp = |a: *const u8, b: *const u8| -> i32 {
@@ -493,7 +493,7 @@ pub unsafe extern "C" fn bsearch(
     if base.is_null() || width == 0 {
         return core::ptr::null_mut();
     }
-    let cmp_addr = compare as usize;
+    let cmp_addr = compare as *const () as usize;
     let bytes = base.cast::<u8>();
     let (mut lo, mut hi) = (0usize, num);
     while lo < hi {
@@ -534,7 +534,7 @@ pub unsafe extern "C" fn qsort_s(
     if base.is_null() || num < 2 || width == 0 {
         return;
     }
-    let cmp_addr = compare as usize;
+    let cmp_addr = compare as *const () as usize;
     let bytes = base.cast::<u8>();
     let elem = |idx: usize| bytes.wrapping_add(idx * width);
     let cmp = |a: *const u8, b: *const u8| -> i32 {
@@ -603,7 +603,7 @@ pub unsafe extern "C" fn bsearch_s(
     if base.is_null() || width == 0 {
         return core::ptr::null_mut();
     }
-    let cmp_addr = compare as usize;
+    let cmp_addr = compare as *const () as usize;
     let bytes = base.cast::<u8>();
     let (mut lo, mut hi) = (0usize, num);
     while lo < hi {

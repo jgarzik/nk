@@ -409,5 +409,5 @@ fn run(r: &mut Report, _: &BootInfo) {
         r.fail("stor.direct.io", format_args!("there is no disk device"));
     }
     // The stack stays, and the bus under it.
-    core::mem::forget(bus);
+    let _ = core::mem::ManuallyDrop::new(bus);
 }

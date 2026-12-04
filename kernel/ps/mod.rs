@@ -118,7 +118,7 @@ fn system_thread(start: usize) {
     // driver frame: an exception it lets out is unhandled.
     unsafe {
         seh::call(
-            routine as usize,
+            routine as *const () as usize,
             [context.addr(), 0, 0, 0],
             &Guard::Base(Unhandled::SystemThread),
         )

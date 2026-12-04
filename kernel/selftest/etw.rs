@@ -123,7 +123,7 @@ fn register() -> Result<(), &'static str> {
         )
     };
     let address = never as *const () as usize;
-    if routine.map(|routine| routine as usize) != Some(address)
+    if routine.map(|routine| routine as *const () as usize) != Some(address)
         || reason != SECONDARY_DUMP_DATA
         || name != component()
         || state(record) != BUFFER_INSERTED

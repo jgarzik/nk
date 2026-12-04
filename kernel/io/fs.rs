@@ -189,7 +189,7 @@ pub unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
     }
     let entry = Arc::new(FsNotification {
         driver: driver.addr(),
-        callback: routine as usize,
+        callback: routine as *const () as usize,
         active: AtomicU32::new(0),
     });
     let existing: Vec<*mut DEVICE_OBJECT> = {
@@ -242,22 +242,21 @@ pub unsafe extern "C" fn IoUnregisterFsRegistrationChange(
     if driver.is_null() {
         return;
     }
-    let removed = {
-        let mut database = DATABASE.lock();
-        if let Some(pos) = database
-            .notifications
-            .iter()
-            .position(|e| e.driver == driver.addr() && e.callback == routine as usize)
+    let removed =
         {
-            let entry = database.notifications.remove(pos);
-            if database.notifications.is_empty() {
-                database.notifications.shrink_to_fit();
+            let mut database = DATABASE.lock();
+            if let Some(pos) = database.notifications.iter().position(|e| {
+                e.driver == driver.addr() && e.callback == routine as *const () as usize
+            }) {
+                let entry = database.notifications.remove(pos);
+                if database.notifications.is_empty() {
+                    database.notifications.shrink_to_fit();
+                }
+                Some(entry)
+            } else {
+                None
             }
-            Some(entry)
-        } else {
-            None
-        }
-    };
+        };
     if let Some(entry) = removed {
         while entry.active.load(Ordering::Acquire) != 0 {
             if ke::irql::current() < nk_ntabi::pcr::DISPATCH_LEVEL {

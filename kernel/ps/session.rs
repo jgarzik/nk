@@ -103,9 +103,8 @@ impl SessionRef {
     /// Convert into a raw non-zero provenance address without decrementing
     /// `reference_count` (paired with [`SessionRef::from_raw`]).
     pub fn into_raw(self) -> usize {
-        let ptr = self.0;
-        core::mem::forget(self);
-        ptr.expose_provenance()
+        let this = core::mem::ManuallyDrop::new(self);
+        this.0.expose_provenance()
     }
 
     /// Reconstruct a [`SessionRef`] previously converted via [`SessionRef::into_raw`].

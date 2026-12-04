@@ -491,7 +491,7 @@ unsafe fn notify_processor(
     // nothing: no lock is held.
     unsafe {
         super::seh::call(
-            function as usize,
+            function as *const () as usize,
             [
                 context.addr(),
                 (&raw mut change).addr(),

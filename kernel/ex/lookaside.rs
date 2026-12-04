@@ -108,7 +108,8 @@ unsafe fn delete(list: *mut GENERAL_LOOKASIDE) {
         // over stay with nobody, as the driver chose.
         while !entry.is_null() {
             let next = (&raw const (*entry).Next).read();
-            seh::call(free as usize, [entry.addr(), 0, 0, 0], &Guard::Nothing);
+            let free_addr = free as *const () as usize;
+            seh::call(free_addr, [entry.addr(), 0, 0, 0], &Guard::Nothing);
             entry = next;
         }
     }

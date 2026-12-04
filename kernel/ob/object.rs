@@ -2820,8 +2820,8 @@ unsafe impl ForeignAbi for nk_ntabi::ex::ERESOURCE {}
 unsafe impl<const N: usize> ForeignAbi for [u8; N] {}
 
 /// Wrapper around a driver-visible struct or byte prefix embedded inside a
-/// kernel object body (such as `KEVENT`, `ERESOURCE`, or an `EPROCESS`/`ETHREAD`
-/// prefix).
+/// kernel object body (such as `KEVENT`, `ERESOURCE`, `WORK_QUEUE_ITEM`, or
+/// other driver-visible prefixes).
 ///
 /// Wrapping the driver-visible storage in `UnsafeCell` ensures that holding a
 /// shared Rust reference (`&Body`) to the outer object does not claim

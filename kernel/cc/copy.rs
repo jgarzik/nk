@@ -127,7 +127,7 @@ pub unsafe extern "C" fn CcAsyncCopyRead(
         // SAFETY: driver-supplied completion callback routed through SEH (`FSCC-4`).
         unsafe {
             seh::call(
-                cb as usize,
+                cb as *const () as usize,
                 [context.addr(), iosb.addr(), 0, 0],
                 &Guard::Nothing,
             );

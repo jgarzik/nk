@@ -494,7 +494,7 @@ pub fn check_range_unused(base: u64, end: u64) -> usize {
                 if !timer_dpc.is_null()
                     && let Some(routine) = (&raw const (*timer_dpc).DeferredRoutine).read()
                 {
-                    let addr = routine as usize as u64;
+                    let addr = routine as *const () as usize as u64;
                     if addr >= base && addr < end {
                         hits += 1;
                     }

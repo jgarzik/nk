@@ -1758,7 +1758,7 @@ fn new_thread(
     unsafe {
         (&raw mut (*thread).entry).write(Some(entry));
         (&raw mut (*thread).argument).write(argument);
-        field::<u64>(thread, layout::START_ADDRESS).write(entry as usize as u64);
+        field::<u64>(thread, layout::START_ADDRESS).write(entry as *const () as usize as u64);
         field::<u64>(thread, layout::AFFINITY).write(allowed);
         field::<u64>(thread, layout::USER_AFFINITY).write(allowed);
         field::<u32>(thread, layout::IDEAL_PROCESSOR).write(ideal as u32);

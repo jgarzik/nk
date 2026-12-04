@@ -234,7 +234,7 @@ fn worker(index: usize) {
         // unhandled in a system thread.
         unsafe {
             seh::call(
-                routine as usize,
+                routine as *const () as usize,
                 [parameter.addr(), 0, 0, 0],
                 &Guard::Base(Unhandled::SystemThread),
             )

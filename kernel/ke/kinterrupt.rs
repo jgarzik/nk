@@ -168,14 +168,14 @@ unsafe fn serve(interrupt: *mut KINTERRUPT) -> bool {
             Some(routine) => {
                 let message = (&raw const (*interrupt).MessageIndex).read();
                 seh::call(
-                    routine as usize,
+                    routine as *const () as usize,
                     [interrupt as usize, context as usize, message as usize, 0],
                     &guard,
                 )
             }
             None => {
                 let routine = (&raw const (*interrupt).ServiceRoutine).read();
-                let routine = routine.map_or(0, |r| r as usize);
+                let routine = routine.map_or(0, |r| r as *const () as usize);
                 seh::call(
                     routine,
                     [interrupt as usize, context as usize, 0, 0],
@@ -589,7 +589,11 @@ pub unsafe extern "C" fn KeSynchronizeExecution(
             undo: let_go,
             context: (&raw mut held).cast(),
         };
-        let result = seh::call(routine as usize, [context as usize, 0, 0, 0], &guard) as u8;
+        let result = seh::call(
+            routine as *const () as usize,
+            [context as usize, 0, 0, 0],
+            &guard,
+        ) as u8;
         KeReleaseInterruptSpinLock(interrupt, held.old_irql);
         result
     }

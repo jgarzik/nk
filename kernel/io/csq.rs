@@ -152,7 +152,12 @@ impl Callbacks {
     /// As the driver's `CsqRemoveIrp`.
     unsafe fn remove(&self, csq: *mut IO_CSQ, irp: *mut IRP) {
         // SAFETY: per the contract.
-        unsafe { Self::call(self.remove as usize, [csq.addr(), irp.addr(), 0, 0]) };
+        unsafe {
+            Self::call(
+                self.remove as *const () as usize,
+                [csq.addr(), irp.addr(), 0, 0],
+            )
+        };
     }
 
     /// # Safety
@@ -161,7 +166,7 @@ impl Callbacks {
         // SAFETY: per the contract.
         let next = unsafe {
             Self::call(
-                self.peek as usize,
+                self.peek as *const () as usize,
                 [csq.addr(), irp.addr(), context.addr(), 0],
             )
         };
@@ -172,21 +177,36 @@ impl Callbacks {
     /// As the driver's `CsqAcquireLock`.
     unsafe fn acquire(&self, csq: *mut IO_CSQ, irql: *mut u8) {
         // SAFETY: per the contract.
-        unsafe { Self::call(self.acquire as usize, [csq.addr(), irql.addr(), 0, 0]) };
+        unsafe {
+            Self::call(
+                self.acquire as *const () as usize,
+                [csq.addr(), irql.addr(), 0, 0],
+            )
+        };
     }
 
     /// # Safety
     /// As the driver's `CsqReleaseLock`.
     unsafe fn release(&self, csq: *mut IO_CSQ, irql: u8) {
         // SAFETY: per the contract.
-        unsafe { Self::call(self.release as usize, [csq.addr(), usize::from(irql), 0, 0]) };
+        unsafe {
+            Self::call(
+                self.release as *const () as usize,
+                [csq.addr(), usize::from(irql), 0, 0],
+            )
+        };
     }
 
     /// # Safety
     /// As the driver's `CsqCompleteCanceledIrp`.
     unsafe fn complete(&self, csq: *mut IO_CSQ, irp: *mut IRP) {
         // SAFETY: per the contract.
-        unsafe { Self::call(self.complete as usize, [csq.addr(), irp.addr(), 0, 0]) };
+        unsafe {
+            Self::call(
+                self.complete as *const () as usize,
+                [csq.addr(), irp.addr(), 0, 0],
+            )
+        };
     }
 }
 

@@ -41,6 +41,10 @@ ignored_unit_patterns = "warn"
 needless_bitwise_bool = "warn"
 no_mangle_with_rust_abi = "warn"
 float_arithmetic = "warn"
+fn_to_numeric_cast_any = "warn"
+transmute_ptr_to_ptr = "warn"
+transmute_undefined_repr = "warn"
+mem_forget = "warn"
 
 # The kernel favours correctness and observability over speed: release
 # builds keep overflow checks and debug assertions.

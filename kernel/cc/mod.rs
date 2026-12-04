@@ -337,7 +337,11 @@ impl Scm {
             // SAFETY: file system registered `FlushToLsn` via `CcSetLogHandleForFileEx`;
             // invoked outside all Cc spinlocks at `PASSIVE_LEVEL` through SEH (`FSCC-4`).
             unsafe {
-                seh::call(f as usize, [lh.addr(), lsn as usize, 0, 0], &Guard::Nothing);
+                seh::call(
+                    f as *const () as usize,
+                    [lh.addr(), lsn as usize, 0, 0],
+                    &Guard::Nothing,
+                );
             }
         }
     }

@@ -176,7 +176,7 @@ extern "C" fn drain(queue: usize) {
         // doing when the queue was run.
         unsafe {
             seh::call(
-                routine as usize,
+                routine as *const () as usize,
                 [
                     dpc.addr(),
                     context.addr(),
@@ -470,7 +470,7 @@ pub unsafe extern "C" fn KeGenericCallDpc(
     // SAFETY: local `KDPC`, `state`, and `unwind_ctx`; we are at DISPATCH_LEVEL.
     unsafe {
         seh::call(
-            routine as usize,
+            routine as *const () as usize,
             [
                 my_dpc.addr(),
                 context.addr(),

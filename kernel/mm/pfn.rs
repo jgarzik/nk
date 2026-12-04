@@ -252,9 +252,8 @@ impl FramePin {
     /// Consume the guard without unpinning, returning the raw PFN for hand-off
     /// to an MDL array whose unlock path will call [`unpin_frame`].
     pub fn into_raw(self) -> u64 {
-        let pfn = self.pfn;
-        core::mem::forget(self);
-        pfn
+        let this = core::mem::ManuallyDrop::new(self);
+        this.pfn
     }
 }
 

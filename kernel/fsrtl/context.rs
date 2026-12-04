@@ -364,7 +364,11 @@ pub unsafe extern "C" fn FsRtlTeardownPerFileContexts(per_file_ptr: *mut *mut c_
             if let Some(free_fn) = cb {
                 // SAFETY: driver-supplied `FreeCallback` invoked outside lock through SEH (`FSCC-4`).
                 unsafe {
-                    seh::call(free_fn as usize, [ctx.addr(), 0, 0, 0], &Guard::Nothing);
+                    seh::call(
+                        free_fn as *const () as usize,
+                        [ctx.addr(), 0, 0, 0],
+                        &Guard::Nothing,
+                    );
                 }
             }
         }

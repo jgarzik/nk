@@ -742,10 +742,11 @@ pub unsafe fn call_driver(device: *mut DEVICE_OBJECT, irp: *mut IRP, guard: &Gua
         let driver = (*device).DriverObject;
         let major = usize::from((*location).MajorFunction);
         match (*driver).MajorFunction.get(major).copied().flatten() {
-            Some(dispatch) => {
-                seh::call(dispatch as usize, [device.addr(), irp.addr(), 0, 0], guard) as u32
-                    as NTSTATUS
-            }
+            Some(dispatch) => seh::call(
+                dispatch as *const () as usize,
+                [device.addr(), irp.addr(), 0, 0],
+                guard,
+            ) as u32 as NTSTATUS,
             None => kd::bugcheck(format_args!(
                 "IoCallDriver: no dispatch routine for major function {major:#x}"
             )),
@@ -868,7 +869,7 @@ unsafe extern "C" fn completion_ex_trampoline(
             );
             if wanted {
                 seh::call(
-                    saved.routine as usize,
+                    saved.routine as *const () as usize,
                     [device.addr(), irp.addr(), saved.context.addr(), 0],
                     &Guard::Nothing,
                 ) as u32 as NTSTATUS
@@ -1053,7 +1054,7 @@ pub unsafe extern "C" fn IofCompleteRequest(irp: *mut IRP, priority_boost: i8) {
                 // Nothing is held across the routine: an unwind
                 // through it leaves the IRP as the routine left it.
                 let status = seh::call(
-                    routine as usize,
+                    routine as *const () as usize,
                     [device.addr(), irp.addr(), context.addr(), 0],
                     &Guard::Nothing,
                 );

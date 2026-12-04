@@ -657,7 +657,7 @@ pub fn deliver() {
                 };
                 irql::lower(irql::PASSIVE_LEVEL);
                 super::seh::call(
-                    normal as usize,
+                    normal as *const () as usize,
                     [context.addr(), argument1.addr(), argument2.addr(), 0],
                     &guard_normal,
                 );
