@@ -2602,10 +2602,12 @@ nk_user_stub_cb_end:
                 if heap != base2 {
                     return Err("Session 2 RtlCreateHeap failed");
                 }
-                // SAFETY: `heap` is live.
-                let a = unsafe { crate::rtl::heap::RtlAllocateHeap(heap, 0, 64) };
-                // SAFETY: `heap` is live.
-                let b = unsafe { crate::rtl::heap::RtlAllocateHeap(heap, 0, 64) };
+                let alloc = |sz: usize| {
+                    // SAFETY: `heap` is live for the duration of this scope.
+                    unsafe { crate::rtl::heap::RtlAllocateHeap(heap, 0, sz) }
+                };
+                let a = alloc(64);
+                let b = alloc(64);
                 if a.is_null() || b.is_null() {
                     return Err("Session 2 RtlAllocateHeap failed");
                 }
@@ -2617,10 +2619,13 @@ nk_user_stub_cb_end:
                     return Err("Session 2 RtlFreeHeap failed");
                 }
                 // Coalesced [a..b+64] must satisfy a single 128-byte alloc at `a`.
-                // SAFETY: `heap` is live.
-                let c = unsafe { crate::rtl::heap::RtlAllocateHeap(heap, 0, 128) };
+                let c = alloc(128);
                 if c != a {
                     return Err("RegionHeap failed to coalesce adjacent freed spans");
+                }
+                // Sizes near `usize::MAX` must fail with NULL instead of overflowing `align_up`.
+                if !alloc(usize::MAX - 7).is_null() || !alloc(usize::MAX).is_null() {
+                    return Err("RtlAllocateHeap near usize::MAX did not return null");
                 }
                 Ok(())
             })();

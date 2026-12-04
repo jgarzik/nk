@@ -138,8 +138,8 @@ fn insert_free_span_coalesced(free_list: &mut Vec<FreeSpan>, mut offset: usize, 
     }
 }
 
-fn align_up(v: usize, a: usize) -> usize {
-    (v + (a - 1)) & !(a - 1)
+fn align_up(v: usize, a: usize) -> Option<usize> {
+    v.checked_next_multiple_of(a)
 }
 
 /// [`RtlCreateHeap`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlcreateheap):
@@ -179,7 +179,8 @@ pub unsafe extern "C" fn RtlCreateHeap(
             // `CommitRoutine` (e.g. Win32k desktop/session heaps over a
             // `SEC_RESERVE` section), invoke it for the initial commit range
             // before any heap memory is touched.
-            let initial = align_up(commit_size.max(0x1000), 0x1000).min(reserved);
+            let initial =
+                align_up(commit_size.max(0x1000), 0x1000).map_or(reserved, |n| n.min(reserved));
             let mut commit_addr = heap_base;
             let mut commit_sz = initial;
             // SAFETY: invoking caller-supplied `CommitRoutine` through SEH trampoline
@@ -200,7 +201,8 @@ pub unsafe extern "C" fn RtlCreateHeap(
             if !nt_success(st) {
                 return core::ptr::null_mut();
             }
-            committed = align_up(commit_sz.max(initial), 0x1000).min(reserved);
+            committed =
+                align_up(commit_sz.max(initial), 0x1000).map_or(reserved, |n| n.min(reserved));
         }
         // Reserve a small header area at offset 0 (like NT's HEAP header) so
         // allocations never return `heap_base` directly.
@@ -272,7 +274,9 @@ pub unsafe extern "C" fn RtlAllocateHeap(
     // SAFETY: per the contract; `sess` pins the session if `heap_handle` is in session space.
     let heap = unsafe { &*lookup_heap(heap_handle, sess.as_ref()) };
     let zero = ((heap.flags | flags) & HEAP_ZERO_MEMORY) != 0;
-    let alloc_size = align_up(size.max(1), ALIGN);
+    let Some(alloc_size) = align_up(size.max(1), ALIGN) else {
+        return core::ptr::null_mut();
+    };
     let mut guard = heap.backing.lock();
     match &mut *guard {
         HeapBacking::Pool(ptrs) => {
@@ -318,7 +322,9 @@ pub unsafe extern "C" fn RtlAllocateHeap(
                 return ptr.cast();
             }
             // 2. Bump from cursor; commit if crossing `committed`.
-            let offset = align_up(reg.cursor, ALIGN);
+            let Some(offset) = align_up(reg.cursor, ALIGN) else {
+                return core::ptr::null_mut();
+            };
             let Some(end) = offset.checked_add(alloc_size) else {
                 return core::ptr::null_mut();
             };
@@ -326,7 +332,8 @@ pub unsafe extern "C" fn RtlAllocateHeap(
                 return core::ptr::null_mut();
             }
             if end > reg.committed {
-                let new_committed = align_up(end, 0x1000).min(reg.reserved);
+                let new_committed =
+                    align_up(end, 0x1000).map_or(reg.reserved, |n| n.min(reg.reserved));
                 let commit_fn = reg.commit_routine;
                 let base_addr = reg.base;
                 let old_committed = reg.committed;
