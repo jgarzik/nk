@@ -414,7 +414,7 @@ pub unsafe extern "C" fn parse_device(
                     (*irp).SystemBuffer = system.cast();
                     (*irp).Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
                 }
-                match start(file, irp, request.requestor_mode).wait() {
+                match start(file, irp, request.requestor_mode).wait_for_create() {
                     Err(IoError::NotCompleted { dispatch_status }) => {
                         create_not_completed(related_device(file), major, dispatch_status)
                     }
@@ -846,18 +846,38 @@ pub fn close(handle: u64) -> NTSTATUS {
     handle::close(handle)
 }
 
+/// Allocate an IRP for `IRP_MJ_CLEANUP` or `IRP_MJ_CLOSE`, which must not be
+/// silently dropped (`IopAllocateIrpMustSucceed`): retry briefly after yielding
+/// on pool pressure and bugcheck if memory remains exhausted rather than
+/// freeing the `FILE_OBJECT` behind the file system's back.
+///
+/// # Safety
+/// `file` is a live file object with a device, called at `PASSIVE_LEVEL`.
+unsafe fn request_must_succeed(file: *mut FILE_OBJECT, major: u8) -> *mut IRP {
+    for _ in 0..8 {
+        // SAFETY: per the contract.
+        if let Ok(irp) = unsafe { request(file, major, [0; 4]) } {
+            return irp;
+        }
+        ke::thread::yield_now();
+    }
+    crate::kd::bugcheck(format_args!(
+        "0x00000019 MUST_SUCCEED_POOL_EMPTY: failed to allocate IRP (major {major:#x}) for file {file:p}"
+    ));
+}
+
 /// Tell the driver the last handle to `file` has closed.
 ///
 /// # Safety
 /// `file` is a live file object with a device.
 unsafe fn cleanup(file: *mut FILE_OBJECT) {
     // SAFETY: per the contract. A driver may legitimately not handle
-    // cleanup, so its result is nobody's concern.
+    // cleanup, so its completion status is nobody's concern, but the
+    // request itself must be allocated and sent.
     unsafe {
-        let _ = request(file, IRP_MJ_CLEANUP, [0; 4]).and_then(|irp| {
-            (*irp).Flags = IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API;
-            submit(file, irp)
-        });
+        let irp = request_must_succeed(file, IRP_MJ_CLEANUP);
+        (*irp).Flags = IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API;
+        let _ = submit(file, irp);
         set_file_flags(file, FO_CLEANUP_COMPLETE);
     }
 }
@@ -912,10 +932,9 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
                 if (*file).Flags & FO_HANDLE_CREATED == 0 {
                     cleanup(file);
                 }
-                let _ = request(file, IRP_MJ_CLOSE, [0; 4]).and_then(|irp| {
-                    (*irp).Flags = IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API;
-                    submit(file, irp)
-                });
+                let irp = request_must_succeed(file, IRP_MJ_CLOSE);
+                (*irp).Flags = IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API;
+                let _ = submit(file, irp);
             }
             let vpb = (*file).Vpb.cast::<VPB>();
             if !vpb.is_null() {

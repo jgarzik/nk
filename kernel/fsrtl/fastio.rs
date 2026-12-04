@@ -308,7 +308,11 @@ unsafe fn write_path(
         let requested = offset.read_unaligned();
         let append = requested == -1;
         let valid = (&raw const (*h).ValidDataLength).read();
-        let exclusive = append || requested + i64::from(length) > valid;
+        let exclusive = append
+            || match requested.checked_add(i64::from(length)) {
+                Some(end) => end > valid,
+                None => return 0,
+            };
         let Some(_held) = take(resource, exclusive, wait) else {
             return 0;
         };

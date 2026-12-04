@@ -75,7 +75,9 @@ pub unsafe fn alloc_system_buffer(irp: *mut IRP, len: usize) -> *mut u8 {
             Err(actual) => cur = actual,
         }
     }
-    let block = pool::alloc(len, TAG_IO_BUFFER);
+    // Zero the system buffer so METHOD_BUFFERED / DO_BUFFERED_IO never exposes
+    // stale kernel pool bytes to user mode if a driver over-reports Information.
+    let block = pool::alloc_zeroed(len, TAG_IO_BUFFER);
     if block.is_null() {
         SYSTEM_BUFFER_BYTES.fetch_sub(len, Ordering::AcqRel);
         return core::ptr::null_mut();

@@ -52,6 +52,13 @@ impl Pending {
         unsafe { irp::IoCancelIrp(self.irp) != 0 }
     }
 
+    /// Wait for the request to complete, returning `Err(IoError::NotCompleted)`
+    /// ONLY to [`super::parse`] so it can immediately bugcheck with the create
+    /// routine's name (never returning to a caller with borrowed buffers).
+    pub(super) fn wait_for_create(self) -> Result<IoResult, IoError> {
+        self.wait_inner(false)
+    }
+
     /// Wait for the request to complete, and return what it came back
     /// with: the status its system service returns on Windows, and the
     /// status block's count. The status is the dispatch routine's for
@@ -59,7 +66,15 @@ impl Pending {
     /// status of one the driver pended. They differ when the results
     /// could not be copied to a user-mode requestor: the fault is the
     /// final status, and no fault of the driver's.
-    pub fn wait(mut self) -> Result<IoResult, IoError> {
+    ///
+    /// Bugchecks if the driver returned a non-`STATUS_PENDING` status without
+    /// completing the IRP, since returning would leave the driver holding
+    /// pointers into caller-borrowed buffers.
+    pub fn wait(self) -> Result<IoResult, IoError> {
+        self.wait_inner(true)
+    }
+
+    fn wait_inner(mut self, bugcheck_not_completed: bool) -> Result<IoResult, IoError> {
         let done = &raw mut self.waiting.done;
         let completed;
         // SAFETY: the event lives in `self.waiting` until this returns;
@@ -69,9 +84,18 @@ impl Pending {
             if self.dispatch_status != STATUS_PENDING && ke::wait::KeReadStateEvent(done) == 0 {
                 // The driver neither completed the request nor said it
                 // would later. It may still hold the IRP, which points
-                // at this request's results and its file: leave all be.
+                // at this request's results and caller buffers.
                 let dispatch_status = self.dispatch_status;
-                core::mem::forget(self);
+                if bugcheck_not_completed {
+                    crate::kd::bugcheck(format_args!(
+                        "a driver's dispatch routine returned {dispatch_status:#x} for an I/O \
+                         request it had not completed"
+                    ));
+                }
+                // Only `parse::open` takes this branch and immediately calls
+                // `create_not_completed(..) -> !`, so `self` is never dropped
+                // while live in the driver.
+                let _ = core::mem::ManuallyDrop::new(self);
                 return Err(IoError::NotCompleted { dispatch_status });
             }
             if (*self.irp).RequestorMode != KERNEL_MODE {
