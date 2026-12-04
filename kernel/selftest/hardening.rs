@@ -4570,6 +4570,76 @@ nk_harden_ss_end:
                 check_openif("\\BaseNamedObjects\\nk_openif_tmr", 2)?;
             }
 
+            // 12b. `NtTraceControl(QueryLogger)` with an unprobed output pointer
+            //      near `usize::MAX` must return `STATUS_ACCESS_VIOLATION`
+            //      rather than overflowing `out_base_addr + WMI_LOGGER_INFO_SIZE`.
+            {
+                let in_ptr = ubuf.wrapping_add(0x400);
+                let out_ptr = ubuf.wrapping_add(0x500);
+                let ret_ptr = ubuf.wrapping_add(0x600).cast::<u32>();
+                let name: [u16; 8] = (*b"nk_etw_o").map(u16::from);
+                let total: u32 = 0xB0 + 18;
+                // SAFETY: `ubuf` is mapped writable user memory (4 KiB); `in_ptr`..`in_ptr+0xC2`
+                // and `out_ptr`..`out_ptr+0xC2` are disjoint within `ubuf`.
+                let (st_start, st_ovf) = unsafe {
+                    core::ptr::write_bytes(in_ptr, 0, total as usize);
+                    core::ptr::write_bytes(out_ptr, 0, total as usize);
+                    in_ptr.cast::<u32>().write_unaligned(total);
+                    in_ptr.add(0x40).cast::<u32>().write_unaligned(0x0000_0100); // REAL_TIME
+                    // LoggerName UNICODE_STRING at +0x90 pointing to inline UTF-16 at +0xB0.
+                    in_ptr.add(0x90).cast::<u16>().write_unaligned(16);
+                    in_ptr.add(0x92).cast::<u16>().write_unaligned(18);
+                    in_ptr
+                        .add(0x98)
+                        .cast::<u64>()
+                        .write_unaligned(in_ptr.add(0xB0).addr() as u64);
+                    core::ptr::copy_nonoverlapping(
+                        name.as_ptr(),
+                        in_ptr.add(0xB0).cast::<u16>(),
+                        name.len(),
+                    );
+                    let st_s = as_user_mode(|| {
+                        crate::svc::nt::NtTraceControl(
+                            1,
+                            in_ptr.cast(),
+                            total,
+                            out_ptr.cast(),
+                            total,
+                            ret_ptr,
+                        )
+                    });
+                    let st_q = as_user_mode(|| {
+                        crate::svc::nt::NtTraceControl(
+                            3,
+                            in_ptr.cast(),
+                            total,
+                            core::ptr::without_provenance_mut(usize::MAX - 0x7F),
+                            total,
+                            ret_ptr,
+                        )
+                    });
+                    let _ = as_user_mode(|| {
+                        crate::svc::nt::NtTraceControl(
+                            2,
+                            in_ptr.cast(),
+                            total,
+                            out_ptr.cast(),
+                            total,
+                            ret_ptr,
+                        )
+                    });
+                    (st_s, st_q)
+                };
+                if st_start != STATUS_SUCCESS {
+                    return Err("NtTraceControl(StartLogger) for overflow test failed");
+                }
+                if st_ovf != STATUS_ACCESS_VIOLATION {
+                    return Err(
+                        "NtTraceControl(QueryLogger) near usize::MAX did not return STATUS_ACCESS_VIOLATION",
+                    );
+                }
+            }
+
             // 13. `SEC-4` / `SEC-6` / `SEC-10`: unprivileged RT priority & break-on-termination
             //     denied, sticky mitigation & DEP flags enforced, cross-process `ProcessCookie`
             //     denied, and `SystemBootEntropyInformation` denied from `UserMode`.

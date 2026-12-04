@@ -403,15 +403,18 @@ fn fill_logger_info(session: &TraceSession, out_bytes: &mut [u8], out_base_addr:
         let need = byte_len + 2;
         let existing_ptr = usize::try_from(read_u64_le(dst, us_off + 8)).unwrap_or(0);
         let existing_max = read_u16_le(dst, us_off + 2) as usize;
-        let target_rel = if out_base_addr != 0
-            && existing_ptr >= out_base_addr + WMI_LOGGER_INFO_SIZE
+        let base_after_hdr = (out_base_addr != 0)
+            .then(|| out_base_addr.checked_add(WMI_LOGGER_INFO_SIZE))
+            .flatten();
+        let target_rel = if let Some(min_ptr) = base_after_hdr
+            && existing_ptr >= min_ptr
             && (existing_ptr - out_base_addr).saturating_add(need) <= dst.len()
             && (existing_max == 0 || existing_max >= need)
         {
             Some(existing_ptr - out_base_addr)
         } else if cur.saturating_add(need) <= dst.len() {
             let r = *cur;
-            *cur = (*cur + need + 7) & !7;
+            *cur = r.saturating_add(need).saturating_add(7) & !7;
             Some(r)
         } else {
             None
@@ -423,9 +426,9 @@ fn fill_logger_info(session: &TraceSession, out_bytes: &mut [u8], out_base_addr:
             write_u16_le(dst, rel + byte_len, 0);
             write_u16_le(dst, us_off, u16::try_from(byte_len).unwrap_or(u16::MAX));
             write_u16_le(dst, us_off + 2, u16::try_from(need).unwrap_or(u16::MAX));
-            write_u64_le(dst, us_off + 8, (out_base_addr + rel) as u64);
-            if rel + need > *cur {
-                *cur = rel + need;
+            write_u64_le(dst, us_off + 8, out_base_addr.wrapping_add(rel) as u64);
+            if rel.saturating_add(need) > *cur {
+                *cur = rel.saturating_add(need);
             }
         }
     };
