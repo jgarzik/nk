@@ -178,6 +178,9 @@ pub(super) struct ConnectRequest<'a> {
     /// newly created client port (so it is owned and reclaimed with the client
     /// port and never leaked on `conn_id`).
     pub(super) client_section: Option<(ObRef, u64, usize)>,
+    /// Optional required server user SID (`RequiredServerSid` or the owner SID
+    /// of `ServerSecurityRequirements`).
+    pub(super) required_server_sid: Option<Vec<u8>>,
 }
 
 /// Result of [`connect_core`] once the client port is created (and waited on
@@ -218,6 +221,7 @@ pub(super) fn connect_core(
         conn_cb_id,
         mut view_tx,
         client_section,
+        required_server_sid,
     } = req;
     if name.is_empty() {
         return Err(STATUS_OBJECT_NAME_INVALID);
@@ -237,6 +241,11 @@ pub(super) fn connect_core(
                 return Err(st);
             }
         };
+    if let Some(req_sid) = required_server_sid.as_deref()
+        && conn_obj.owner_sid() != req_sid
+    {
+        return Err(nk_ntabi::status::STATUS_SERVER_SID_MISMATCH);
+    }
     let conn_id = conn_obj.id;
 
     let (pid, tid) = current_ids();
@@ -383,6 +392,7 @@ fn connect_port_common<'s>(
     oa_attrs: u32,
     port_attributes: UserIn<'s, ALPC_PORT_ATTRIBUTES>,
     flags: u32,
+    required_server_sid: Option<Vec<u8>>,
     connection_message: UserInOut<'s, PORT_MESSAGE>,
     buffer_length: UserInOut<'s, usize>,
     out_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
@@ -452,6 +462,7 @@ fn connect_port_common<'s>(
             conn_cb_id,
             view_tx,
             client_section: None,
+            required_server_sid,
         },
     )?;
 
@@ -560,7 +571,7 @@ pub(crate) fn alpc_connect_port<'s>(
     object_attributes: UserIn<'s, OBJECT_ATTRIBUTES>,
     port_attributes: UserIn<'s, ALPC_PORT_ATTRIBUTES>,
     flags: u32,
-    _required_server_sid: UserSelfDelimited<'s>,
+    required_server_sid: UserSelfDelimited<'s>,
     connection_message: UserInOut<'s, PORT_MESSAGE>,
     buffer_length: UserInOut<'s, usize>,
     out_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
@@ -572,6 +583,11 @@ pub(crate) fn alpc_connect_port<'s>(
         Some(o) => (o.root(), o.attributes()),
         None => (core::ptr::null_mut(), 0),
     };
+    let req_sid = if required_server_sid.is_null() {
+        None
+    } else {
+        Some(required_server_sid.capture_sid()?)
+    };
     connect_port_common(
         rq,
         port_handle,
@@ -580,6 +596,7 @@ pub(crate) fn alpc_connect_port<'s>(
         oa_attrs,
         port_attributes,
         flags,
+        req_sid,
         connection_message,
         buffer_length,
         out_message_attributes,
@@ -597,7 +614,7 @@ pub(crate) fn alpc_connect_port_ex<'s>(
     client_port_oa: UserIn<'s, OBJECT_ATTRIBUTES>,
     port_attributes: UserIn<'s, ALPC_PORT_ATTRIBUTES>,
     flags: u32,
-    _server_security_requirements: UserSelfDelimited<'s>,
+    server_security_requirements: UserSelfDelimited<'s>,
     connection_message: UserInOut<'s, PORT_MESSAGE>,
     buffer_length: UserInOut<'s, usize>,
     out_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
@@ -611,6 +628,23 @@ pub(crate) fn alpc_connect_port_ex<'s>(
         Some(o) => o.attributes(),
         None => conn_oa.attributes(),
     };
+    let req_sid = if server_security_requirements.is_null() {
+        None
+    } else {
+        let sd = server_security_requirements.capture_sd()?;
+        let parts = sd.parts();
+        if parts.dacl.is_some() || parts.sacl.is_some() || parts.group.is_some() {
+            return Err(STATUS_NOT_SUPPORTED);
+        }
+        match parts.owner {
+            Some(owner) => {
+                let mut v = crate::rt::try_vec_with_capacity::<u8>(owner.len())?;
+                v.extend_from_slice(owner);
+                Some(v)
+            }
+            None => None,
+        }
+    };
     let root = conn_oa.root();
     let name = conn_oa.into_name().unwrap_or_default();
     connect_port_common(
@@ -621,6 +655,7 @@ pub(crate) fn alpc_connect_port_ex<'s>(
         client_attrs,
         port_attributes,
         flags,
+        req_sid,
         connection_message,
         buffer_length,
         out_message_attributes,

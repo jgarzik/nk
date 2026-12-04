@@ -5212,6 +5212,89 @@ nk_harden_ss_end:
                         ACCEPT_DONE.store(comm.as_usize(), Ordering::Release);
                     }
                 }
+                // Before accepting, verify mismatched `RequiredServerSid` and
+                // `ServerSecurityRequirements` are rejected with `STATUS_SERVER_SID_MISMATCH`.
+                {
+                    let bad_sid = nk_se::token::Token::anonymous().user.sid;
+                    let bad_sd =
+                        nk_se::sddl::parse("O:AN").map_err(|_| "sddl parse O:AN failed")?;
+                    let mut conn_oa = OBJECT_ATTRIBUTES {
+                        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                        RootDirectory: core::ptr::null_mut(),
+                        ObjectName: (&raw const name_us).cast_mut(),
+                        Attributes: 0x40,
+                        SecurityDescriptor: core::ptr::null_mut(),
+                        SecurityQualityOfService: core::ptr::null_mut(),
+                    };
+                    let mut dummy_h = nk_ntabi::ob::Handle::NULL;
+                    let mut dummy_h2 = nk_ntabi::ob::Handle::NULL;
+                    let mut dummy_h3 = nk_ntabi::ob::Handle::NULL;
+                    let qos = nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE {
+                        Length: size_of::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>() as u32,
+                        ImpersonationLevel: 2,
+                        ContextTrackingMode: 0,
+                        EffectiveOnly: 0,
+                    };
+                    // SAFETY: local kernel buffers for connect calls with mismatched server SID.
+                    let (st_bad_alpc, st_bad_ex, st_bad_lpc) = unsafe {
+                        let s1 = crate::svc::nt::NtAlpcConnectPort(
+                            &raw mut dummy_h,
+                            &raw const name_us,
+                            core::ptr::null(),
+                            &raw const pattr,
+                            0, // async
+                            bad_sid.as_ptr().cast(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null(),
+                        );
+                        let s2 = crate::svc::nt::NtAlpcConnectPortEx(
+                            &raw mut dummy_h2,
+                            &raw mut conn_oa,
+                            core::ptr::null(),
+                            &raw const pattr,
+                            0, // async
+                            bad_sd.as_ptr().cast(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null(),
+                        );
+                        let s3 = crate::svc::nt::NtSecureConnectPort(
+                            &raw mut dummy_h3,
+                            &raw const name_us,
+                            &raw const qos,
+                            core::ptr::null_mut(),
+                            bad_sid.as_ptr().cast_mut().cast(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                        );
+                        (s1, s2, s3)
+                    };
+                    if !dummy_h.is_null() {
+                        let _ = crate::ps::NtClose(dummy_h);
+                    }
+                    if !dummy_h2.is_null() {
+                        let _ = crate::ps::NtClose(dummy_h2);
+                    }
+                    if !dummy_h3.is_null() {
+                        let _ = crate::ps::NtClose(dummy_h3);
+                    }
+                    if st_bad_alpc != nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
+                        || st_bad_ex != nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
+                        || st_bad_lpc != nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
+                    {
+                        let _ = crate::ps::NtClose(srv_port);
+                        return Err(
+                            "ALPC/LPC connect ignored mismatched RequiredServerSid/ServerSecurityRequirements",
+                        );
+                    }
+                }
                 let before_t = crate::ke::thread::count();
                 let _ = crate::ke::thread::create(
                     accept_worker,
@@ -5254,10 +5337,8 @@ nk_harden_ss_end:
                 let mut req: PORT_MESSAGE =
                     // SAFETY: POD.
                     unsafe { core::mem::zeroed() };
+                let mut reply_buf = req;
                 req.TotalLength = size_of::<PORT_MESSAGE>() as u16;
-                let mut reply_buf: PORT_MESSAGE =
-                    // SAFETY: POD.
-                    unsafe { core::mem::zeroed() };
                 let mut reply_len = size_of::<PORT_MESSAGE>();
                 let short_to: i64 = -10_000; // 1 ms
                 // SAFETY: kernel pointers.

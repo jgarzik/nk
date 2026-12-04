@@ -41,6 +41,33 @@ pub(crate) fn connect_port(
     port_name: UserIn<'_, UNICODE_STRING>,
     security_qos: UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
     client_view: UserInOut<'_, PORT_VIEW>,
+    server_view: UserOut<'_, REMOTE_PORT_VIEW>,
+    max_message_length: UserOut<'_, u32>,
+    connection_information: UserInOutBuf<'_>,
+    connection_information_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    connect_port_inner(
+        rq,
+        port_handle,
+        port_name,
+        security_qos,
+        client_view,
+        None,
+        server_view,
+        max_message_length,
+        connection_information,
+        connection_information_length,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn connect_port_inner(
+    rq: &Requestor<'_>,
+    port_handle: UserOut<'_, Handle>,
+    port_name: UserIn<'_, UNICODE_STRING>,
+    security_qos: UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
+    client_view: UserInOut<'_, PORT_VIEW>,
+    required_server_sid: Option<Vec<u8>>,
     _server_view: UserOut<'_, REMOTE_PORT_VIEW>,
     max_message_length: UserOut<'_, u32>,
     connection_information: UserInOutBuf<'_>,
@@ -129,6 +156,7 @@ pub(crate) fn connect_port(
             conn_cb_id: 0,
             view_tx: None,
             client_section,
+            required_server_sid,
         },
     ) {
         Ok(c) => c,
@@ -385,18 +413,24 @@ pub(crate) fn secure_connect_port(
     port_name: UserIn<'_, UNICODE_STRING>,
     security_qos: UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
     client_view: UserInOut<'_, PORT_VIEW>,
-    _required_server_sid: UserSelfDelimited<'_>,
+    required_server_sid: UserSelfDelimited<'_>,
     server_view: UserOut<'_, REMOTE_PORT_VIEW>,
     max_message_length: UserOut<'_, u32>,
     connection_information: UserInOutBuf<'_>,
     connection_information_length: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    connect_port(
+    let req_sid = if required_server_sid.is_null() {
+        None
+    } else {
+        Some(required_server_sid.capture_sid()?)
+    };
+    connect_port_inner(
         rq,
         port_handle,
         port_name,
         security_qos,
         client_view,
+        req_sid,
         server_view,
         max_message_length,
         connection_information,

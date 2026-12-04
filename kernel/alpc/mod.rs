@@ -150,6 +150,15 @@ pub struct AlpcPort {
     pub(super) ready: object::Opaque<KEVENT>,
     pub(super) id: PortId,
     pub(super) owner_pid: usize,
+    owner_sid_len: u8,
+    owner_sid: [u8; nk_se::SID_MAX_SIZE],
+}
+
+impl AlpcPort {
+    /// Binary user SID of the token that created this port.
+    pub(super) fn owner_sid(&self) -> &[u8] {
+        &self.owner_sid[..usize::from(self.owner_sid_len)]
+    }
 }
 
 // SAFETY: `ALPC_PORT_TYPE` bodies are `AlpcPort` initialized before publication.
@@ -858,11 +867,20 @@ pub(super) fn alloc_port_object(
     leaf_name: Option<&[u16]>,
 ) -> Result<ObRef<AlpcPort>, NTSTATUS> {
     let pid = ps::process::PsGetCurrentProcessId() as usize;
+    let mut owner_sid = [0u8; nk_se::SID_MAX_SIZE];
+    let sid_src = crate::ke::thread::CurrentThread::get()
+        .and_then(|t| t.effective_token())
+        .map(|(tok, _)| tok.token().user.sid.clone())
+        .unwrap_or_else(|| nk_se::token::Token::system().user.sid);
+    let sid_len = sid_src.len().min(nk_se::SID_MAX_SIZE);
+    owner_sid[..sid_len].copy_from_slice(&sid_src[..sid_len]);
     let init = AlpcPort {
         // SAFETY: `KEVENT` is POD and initialized immediately below.
         ready: object::Opaque::new(unsafe { core::mem::zeroed() }),
         id: port_id,
         owner_pid: pid,
+        owner_sid_len: u8::try_from(sid_len).unwrap_or(0),
+        owner_sid,
     };
     let held = match leaf_name {
         Some(n) if !n.is_empty() => object::create_named_typed(n, init),
