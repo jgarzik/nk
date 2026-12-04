@@ -1347,7 +1347,10 @@ mod tests {
         // equal to another.
         let dues = [5 * T + 900, 5 * T + 100, TURN + 5 * T, 5 * T + 100];
         let mut nodes = timers(&dues);
-        let p: Vec<*mut ListEntry> = nodes.iter_mut().map(|n| &raw mut n.link).collect();
+        let p: Vec<*mut ListEntry> = nodes
+            .iter_mut()
+            .map(|n| core::ptr::from_mut(n).cast::<ListEntry>())
+            .collect();
         let mut table = TimerBuckets::new();
         // SAFETY: the nodes outlive the table's use of them.
         unsafe {
@@ -1384,7 +1387,10 @@ mod tests {
         let dues = [7 * T + 1, 7 * T + 2, 7 * T + 3];
         for victim in 0..3 {
             let mut nodes = timers(&dues);
-            let p: Vec<*mut ListEntry> = nodes.iter_mut().map(|n| &raw mut n.link).collect();
+            let p: Vec<*mut ListEntry> = nodes
+                .iter_mut()
+                .map(|n| core::ptr::from_mut(n).cast::<ListEntry>())
+                .collect();
             let mut table = TimerBuckets::new();
             // SAFETY: as above.
             unsafe {
