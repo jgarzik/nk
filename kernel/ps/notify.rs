@@ -461,13 +461,8 @@ pub fn notify_image_load(name_utf16: &[u16], pid: u64, base: u64, size: usize, s
     if !has_image_callbacks() {
         return;
     }
-    // UTF-16 `UNICODE_STRING.Length` must be even; cap at `0xFFFE` (never odd `0xFFFF`).
-    let byte_len = name_utf16.len().saturating_mul(2).min(0xFFFE) as u16;
-    let us = UNICODE_STRING {
-        Length: byte_len,
-        MaximumLength: byte_len,
-        Buffer: name_utf16.as_ptr().cast_mut(),
-    };
+    let us = nk_rtl::counted::unicode_string_clamped(name_utf16);
+    let byte_len = us.Length;
     // `IMAGE_INFO.Properties`: bits 0..8 = `ImageAddressingMode`
     // (`IMAGE_ADDRESSING_MODE_32BIT = 3` on Windows 64-bit), bit 8 (`0x100`) = `SystemModeImage`.
     const IMAGE_ADDRESSING_MODE_32BIT: usize = 3;

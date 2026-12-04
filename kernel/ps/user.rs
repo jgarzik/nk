@@ -572,7 +572,6 @@ pub unsafe fn create_process_with_params_as(
         }
         None => image_path.encode_utf16().collect(),
     };
-    let cmd_byte_len = cmd_w.len() * 2;
     // SAFETY: `proc_body` is newly created and `INHERITED_FROM_UNIQUE_PROCESS_ID`
     // was written by `process::create_user_process`.
     let parent_pid = unsafe {
@@ -630,23 +629,20 @@ pub unsafe fn create_process_with_params_as(
             super::process::PsGetProcessId(parent).addr() as u64,
         )
     };
-    let mut img_us = UNICODE_STRING {
-        Length: (image_path.len() * 2) as u16,
-        MaximumLength: (image_path.len() * 2) as u16,
-        // SAFETY: `state` lives inside `proc_ref` for the duration of this call.
-        Buffer: unsafe {
-            super::process::user_state(proc_body)
-                .map_or(core::ptr::null_mut(), |s| s.image_path.as_ptr().cast_mut())
-        },
-    };
-    let mut cmd_us = UNICODE_STRING {
-        Length: cmd_byte_len as u16,
-        MaximumLength: cmd_byte_len as u16,
-        // SAFETY: as above.
-        Buffer: unsafe {
-            super::process::user_state(proc_body)
-                .map_or(core::ptr::null_mut(), |s| s.cmd_line.as_ptr().cast_mut())
-        },
+    // SAFETY: `state` lives inside `proc_ref` for the duration of the notify
+    // dispatch below; `unicode_string_clamped` computes byte lengths from the
+    // stored UTF-16 slices rather than UTF-8 byte counts.
+    let (mut img_us, mut cmd_us) = unsafe {
+        match super::process::user_state(proc_body) {
+            Some(s) => (
+                nk_rtl::counted::unicode_string_clamped(&s.image_path),
+                nk_rtl::counted::unicode_string_clamped(&s.cmd_line),
+            ),
+            None => (
+                nk_rtl::counted::unicode_string_clamped(&[]),
+                nk_rtl::counted::unicode_string_clamped(&[]),
+            ),
+        }
     };
     let mut notify_info = PS_CREATE_NOTIFY_INFO {
         Size: size_of::<PS_CREATE_NOTIFY_INFO>(),

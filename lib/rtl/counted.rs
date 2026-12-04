@@ -108,6 +108,25 @@ pub fn duplicate(flags: u32, source: Option<Header>) -> Result<(u16, u16), Dupli
     Ok((length, if terminate { length + 2 } else { length }))
 }
 
+/// Build a `UNICODE_STRING` referencing `units` (UTF-16 code units), clamping
+/// `Length` and `MaximumLength` to the largest valid even byte count (`0xFFFE`)
+/// so byte counts never wrap `u16` or exceed the backing UTF-16 slice.
+///
+/// The returned `Buffer` pointer borrows `units` and is valid only while
+/// `units` stays alive at the same address.
+pub fn unicode_string_clamped(units: &[u16]) -> nk_ntabi::io::UNICODE_STRING {
+    let bytes = units.len().saturating_mul(2).min(0xFFFE) as u16;
+    nk_ntabi::io::UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: if bytes == 0 {
+            core::ptr::null_mut()
+        } else {
+            units.as_ptr().cast_mut()
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +224,29 @@ mod tests {
         }
         // The flags are judged before the string.
         assert_eq!(duplicate(2, header(5, 10)), invalid);
+    }
+
+    #[test]
+    fn unicode_string_clamped_uses_utf16_units_and_caps_even() {
+        let empty = unicode_string_clamped(&[]);
+        assert_eq!(empty.Length, 0);
+        assert_eq!(empty.MaximumLength, 0);
+        assert!(empty.Buffer.is_null());
+
+        // Non-ASCII UTF-8 (3 bytes per char) encodes to 1 UTF-16 code unit (2 bytes).
+        let text = "\\??\\C:\\日本語.exe";
+        let units: alloc::vec::Vec<u16> = text.encode_utf16().collect();
+        assert_ne!(text.len(), units.len());
+        let us = unicode_string_clamped(&units);
+        assert_eq!(usize::from(us.Length), units.len() * 2);
+        assert_eq!(us.MaximumLength, us.Length);
+        assert_eq!(us.Buffer, units.as_ptr().cast_mut());
+
+        // Oversized slice (> 0x7FFF units) must saturate at even 0xFFFE, never wrap.
+        let huge = alloc::vec![u16::from(b'a'); 40_000];
+        let clamped = unicode_string_clamped(&huge);
+        assert_eq!(clamped.Length, 0xFFFE);
+        assert_eq!(clamped.MaximumLength, 0xFFFE);
+        assert_eq!(clamped.Buffer, huge.as_ptr().cast_mut());
     }
 }
