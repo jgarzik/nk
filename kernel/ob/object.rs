@@ -2720,6 +2720,77 @@ unsafe impl Sync for DeferredDpc {}
 
 static DEFERRED_DPC: DeferredDpc = DeferredDpc(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
 
+/// Fixed-size lock-free queue for deferred namespace delete checks when a
+/// lookup-pinned [`ObRef`] drops at `>= DISPATCH_LEVEL`, under a spinlock, or
+/// while holding a passive lock at or above `PassiveRank::Namespace`.
+const DEFERRED_NAME_SLOTS: usize = 64;
+static DEFERRED_NAME_CHECKS: [AtomicPtr<u8>; DEFERRED_NAME_SLOTS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; DEFERRED_NAME_SLOTS];
+
+fn has_deferred_work() -> bool {
+    !DEFERRED.load(Ordering::SeqCst).is_null()
+        || DEFERRED_NAME_CHECKS
+            .iter()
+            .any(|slot| !slot.load(Ordering::SeqCst).is_null())
+}
+
+/// Schedule `DEFERRED_WORK` (directly if at `<= DISPATCH_LEVEL` with no ranked
+/// spinlocks held, or via `DEFERRED_DPC` otherwise).
+///
+/// # Safety
+/// No Band 4 (`HIGH_LEVEL`, rank >= `DpcQueue`) lock is held.
+unsafe fn schedule_deferred_work() {
+    if crate::ke::spinlock::held_depth() > 0 || irql::current() > irql::DISPATCH_LEVEL {
+        if !DEFERRED_QUEUED.load(Ordering::SeqCst) {
+            // SAFETY: `DEFERRED_DPC` was initialized in `init`; queueing an
+            // already-queued DPC is a safe no-op.
+            unsafe {
+                crate::ke::dpc::KeInsertQueueDpc(
+                    DEFERRED_DPC.0.get().cast(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                );
+            }
+        }
+    } else if !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
+        // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`, so the static work
+        // item is not currently on any queue.
+        unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
+    }
+}
+
+/// Defer a namespace delete check for `body` to `DEFERRED_WORK` at
+/// `PASSIVE_LEVEL` with no locks held.
+///
+/// # Safety
+/// `body` is a live referenced OB object; no Band 4 (`HIGH_LEVEL`, rank >=
+/// `DpcQueue`) lock is held.
+pub(super) unsafe fn defer_name_check(body: *mut u8) {
+    // SAFETY: `body` is live and referenced by the caller; take an extra
+    // reference so the worker owns a live pointer until it finishes. No Band 4
+    // spinlock is held per caller contract.
+    unsafe {
+        reference(body);
+        for slot in &DEFERRED_NAME_CHECKS {
+            if slot
+                .compare_exchange(
+                    core::ptr::null_mut(),
+                    body,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                schedule_deferred_work();
+                return;
+            }
+        }
+        // Queue full: release only the extra reference taken above (caller's
+        // ref remains live, so count stays >= 1).
+        dereference(body);
+    }
+}
+
 /// DPC trampoline for [`defer`]: runs at `DISPATCH_LEVEL` with `held_depth() == 0`
 /// and queues `DEFERRED_WORK` if any deferred objects remain unclaimed.
 ///
@@ -2731,7 +2802,7 @@ unsafe extern "C" fn deferred_dpc_cb(
     _: *mut c_void,
     _: *mut c_void,
 ) {
-    if !DEFERRED.load(Ordering::SeqCst).is_null() && !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
+    if has_deferred_work() && !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
         // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`.
         unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
     }
@@ -2760,33 +2831,18 @@ unsafe fn defer(body: *mut u8) {
             Err(now) => head = now,
         }
     }
-    if crate::ke::spinlock::held_depth() > 0 || irql::current() > irql::DISPATCH_LEVEL {
-        if !DEFERRED_QUEUED.load(Ordering::SeqCst) {
-            // SAFETY: `DEFERRED_DPC` was initialized in `init`; queueing an
-            // already-queued DPC is a safe no-op.
-            unsafe {
-                crate::ke::dpc::KeInsertQueueDpc(
-                    DEFERRED_DPC.0.get().cast(),
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                );
-            }
-        }
-    } else if !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
-        // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`, so the static work
-        // item is not currently on any queue.
-        unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
-    }
+    // SAFETY: per caller contract.
+    unsafe { schedule_deferred_work() };
 }
 
-/// Pop one deferred object from `DEFERRED`, re-queue `DEFERRED_WORK` if more
-/// objects remain so other critical workers can process them concurrently
-/// (OB-8), and delete the popped object.
+/// Pop one deferred object from `DEFERRED` (and one deferred namespace delete
+/// check if queued), re-queue `DEFERRED_WORK` if more items remain so other
+/// critical workers can process them concurrently, and execute the popped work.
 ///
 /// # Safety
 /// Called as a work routine.
 unsafe extern "C" fn delete_deferred(_: *mut c_void) {
-    // Pop a single item from the lock-free stack.
+    // Pop a single item from the lock-free delete stack.
     let body = loop {
         let head = DEFERRED.load(Ordering::SeqCst);
         if head.is_null() {
@@ -2802,12 +2858,30 @@ unsafe extern "C" fn delete_deferred(_: *mut c_void) {
             break head;
         }
     };
+    let mut name_body = core::ptr::null_mut();
+    for slot in &DEFERRED_NAME_CHECKS {
+        if !slot.load(Ordering::Relaxed).is_null() {
+            let candidate = slot.swap(core::ptr::null_mut(), Ordering::SeqCst);
+            if !candidate.is_null() {
+                name_body = candidate;
+                break;
+            }
+        }
+    }
     // `ex::work` already unlinked `DEFERRED_WORK` before invoking us; mark it
-    // available and re-queue immediately if more deferred objects remain.
+    // available and re-queue immediately if more deferred items remain.
     DEFERRED_QUEUED.store(false, Ordering::SeqCst);
-    if !DEFERRED.load(Ordering::SeqCst).is_null() && !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
+    if has_deferred_work() && !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
         // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`.
         unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
+    }
+    if !name_body.is_null() {
+        // SAFETY: `name_body` carries a counted reference from `defer_name_check`,
+        // and we are at `PASSIVE_LEVEL` with no locks held.
+        unsafe {
+            super::check_deferred_name_delete_inline(name_body);
+            dereference(name_body);
+        }
     }
     if !body.is_null() {
         // SAFETY: `body` was popped exclusively by this worker and has no refs.

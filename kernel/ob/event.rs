@@ -76,7 +76,7 @@ pub(crate) fn create_event(
         &object::EVENT_TYPE.generic_mapping_copy(),
         rq.mode(),
     );
-    let (body, existed, granted) = match assigned_sd {
+    let (held, existed, granted) = match assigned_sd {
         Ok(sd_bytes) => {
             let start = super::resolve_namespace_root(root, name.is_empty(), mode)?;
             let made = super::create_event_with_sd_as(
@@ -92,43 +92,34 @@ pub(crate) fn create_event(
             );
             drop(start);
             let (body, existed) = made?;
-            let granted = if existed {
-                // SAFETY: `body` is a live referenced event; `check_access` enforces
-                // both `OBJ_EXCLUSIVE` and the object's DACL.
-                match unsafe {
+            // SAFETY: `create_event_with_sd_as` returned one caller reference
+            // to a live `EVENT_TYPE` (`KEVENT`) object; `check_access` enforces
+            // both `OBJ_EXCLUSIVE` and the object's DACL.
+            let (held, granted) = unsafe {
+                let held = ObRef::<nk_ntabi::ke::KEVENT>::adopt_typed(body.cast());
+                let granted = if existed {
                     super::check_access(
-                        body,
+                        held.as_ptr().cast(),
                         desired_access,
                         mode,
                         attributes & OBJ_FORCE_ACCESS_CHECK != 0,
-                    )
-                } {
-                    Ok(g) => g,
-                    Err(st) => {
-                        // SAFETY: releasing the reference from `create_event`.
-                        unsafe { object::dereference(body) };
-                        return Err(st);
-                    }
-                }
-            } else {
-                object::EVENT_TYPE.resolve_access(desired_access)
+                    )?
+                } else {
+                    object::EVENT_TYPE.resolve_access(desired_access)
+                };
+                (held, granted)
             };
-            (body, existed, granted)
+            (held, existed, granted)
         }
         Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
-            // SAFETY: no parse context needed for opening an existing event.
-            match unsafe {
-                super::open_by_name(
-                    root,
-                    &name,
-                    attributes,
-                    Some(&object::EVENT_TYPE),
-                    desired_access,
-                    mode,
-                    core::ptr::null_mut(),
-                )
-            } {
-                Ok((held, granted)) => (held.into_raw(), true, granted),
+            match super::open_by_name_typed::<nk_ntabi::ke::KEVENT>(
+                root,
+                &name,
+                attributes,
+                desired_access,
+                mode,
+            ) {
+                Ok((held, granted)) => (held, true, granted),
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
                     return Err(sd_err);
                 }
@@ -138,27 +129,25 @@ pub(crate) fn create_event(
         Err(status) => return Err(status),
     };
     let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
-    // SAFETY: the reference `create_event` returned is given up once
-    // the handle, if there is one, holds the event.
-    let opened = unsafe {
-        let opened = handle::open_with(
-            body,
-            granted,
-            Attributes {
-                inherit: attributes & OBJ_INHERIT != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        );
-        if opened.is_err() && !existed && !name.is_empty() {
-            // No handle was ever open: undo the namespace entry.
-            super::make_temporary(body);
-        }
-        object::dereference(body);
-        opened
-    }?;
-    if let Err(status) = event_handle.write(Handle::from_u64(opened)) {
-        let _ = handle::close_for(opened, rq.handle_mode());
+    // Keep `held` (and any lookup `name_pin`) alive across `handle::open_typed`.
+    let opened = handle::open_typed(
+        &held,
+        granted,
+        Attributes {
+            inherit: attributes & OBJ_INHERIT != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    );
+    if opened.is_err() && !existed && !name.is_empty() {
+        // No handle was ever open: undo the namespace entry.
+        // SAFETY: `held` keeps the newly created event alive.
+        unsafe { super::make_temporary(held.as_ptr().cast()) };
+    }
+    drop(held);
+    let opened = opened?;
+    if let Err(status) = event_handle.write(opened) {
+        let _ = handle::close_for(opened.as_u64(), rq.handle_mode());
         return Err(status);
     }
     Ok(if existed {

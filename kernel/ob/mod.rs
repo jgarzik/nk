@@ -1340,32 +1340,94 @@ pub fn insert_named_typed<T: object::TypedBody>(
     mode: i8,
 ) -> Result<Inserted<T>, NTSTATUS> {
     // SAFETY: `obj` is a live `T::TYPE` object and `start` (if `Some`) is a live
-    // OB object; `insert_named_as` enforces `T::TYPE` on existing entries.
+    // OB object; `insert_named_ref` enforces `T::TYPE` and pins existing entries.
     match unsafe {
-        insert_named_as(
+        insert_named_ref(
             start.map(ObRef::body),
             path,
             obj.as_ptr().cast(),
             T::TYPE,
             permanent,
             open_if,
-            mode,
+            crate::svc::capture::PreviousMode::from_raw(mode),
         )
     } {
-        Ok((found, true)) => {
-            // SAFETY: `insert_named_as` returned a new reference to a verified `T::TYPE` object.
-            Ok(Inserted::Existing(UncheckedExisting(unsafe {
-                ObRef::<T>::adopt_typed(found.cast::<T>())
-            })))
-        }
-        Ok((_, false)) => Ok(Inserted::Created(obj)),
+        Ok(Some(found)) => match found.downcast::<T>() {
+            Ok(typed) => Ok(Inserted::Existing(UncheckedExisting(typed))),
+            Err(_) => Err(STATUS_OBJECT_TYPE_MISMATCH),
+        },
+        Ok(None) => Ok(Inserted::Created(obj)),
         Err(st) => Err(st),
+    }
+}
+
+/// Internal helper for [`insert_named_typed`] and [`insert_named_as`]: inserts
+/// `body` or, on `OBJ_OPENIF` collision, returns a name-pinned [`ObRef`] to the
+/// existing entry while `NAMESPACE` is still held.
+///
+/// # Safety
+/// `body` is a live object of type `ty` allocated via `object::create` or
+/// `object::create_named`.
+unsafe fn insert_named_ref(
+    start: Option<*mut u8>,
+    path: &[u16],
+    body: *mut u8,
+    ty: &object::ObjectType,
+    permanent: bool,
+    open_if: bool,
+    mode: crate::svc::capture::PreviousMode,
+) -> Result<Option<ObRef>, NTSTATUS> {
+    // Fail closed if the object was not created with `OBJECT_HEADER_NAME_INFO`,
+    // preventing a null dereference in `object::entered`.
+    // SAFETY: `body` is a live OB object.
+    if !unsafe { object::has_name_info(body) } {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    check_namespace_create(start, path, false, permanent, open_if, mode.as_i8())?;
+    let mut ns = NAMESPACE.lock();
+    let start = match start {
+        None => None,
+        Some(object) => Some(dir_of(&ns, object).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
+    };
+    match ns
+        .tree
+        .insert_object(start, path, OPTIONS, Entry::owned(body))
+    {
+        Ok(dir) => {
+            let parent = directory(&ns, dir);
+            // SAFETY: `body` is live; the namespace takes its own reference.
+            unsafe {
+                object::set_permanent(body, permanent);
+                object::reference(body);
+                object::entered(body, parent);
+            }
+            Ok(None)
+        }
+        Err(Error::Collision) if open_if => {
+            let outcome = ns.tree.lookup(start, path, OPTIONS).map_err(status)?;
+            match outcome.found {
+                Found::Object(&Entry(existing, _)) if outcome.remainder.is_empty() => {
+                    // SAFETY: live under the namespace lock; pin its name while
+                    // `NAMESPACE` is held so a concurrent last-handle close
+                    // cannot unlink it before the caller opens a handle.
+                    unsafe {
+                        if core::ptr::eq(object::type_of(existing), ty) {
+                            Ok(Some(ObRef::new_name_pinned(existing)))
+                        } else {
+                            Err(STATUS_OBJECT_TYPE_MISMATCH)
+                        }
+                    }
+                }
+                _ => Err(STATUS_OBJECT_TYPE_MISMATCH),
+            }
+        }
+        Err(error) => Err(status(error)),
     }
 }
 
 /// Like [`insert_named`], enforcing `OBJ_PERMANENT` privilege and parent
 /// `DIRECTORY_CREATE_OBJECT` / `DIRECTORY_TRAVERSE` checks for `UserMode`
-/// callers (`SEC-3`).
+/// callers.
 ///
 /// # Safety
 /// `body` is a live object of type `ty` allocated via `object::create` or
@@ -1379,50 +1441,20 @@ pub unsafe fn insert_named_as(
     open_if: bool,
     mode: i8,
 ) -> Result<(*mut u8, bool), NTSTATUS> {
-    // Fail closed if the object was not created with `OBJECT_HEADER_NAME_INFO`
-    // (`OB-4`), preventing a null dereference in `object::entered`.
-    // SAFETY: per the contract, `body` is a live OB object.
-    if !unsafe { object::has_name_info(body) } {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    check_namespace_create(start, path, false, permanent, open_if, mode)?;
-    let mut ns = NAMESPACE.lock();
-    let start = match start {
-        None => None,
-        Some(object) => Some(dir_of(&ns, object).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
-    };
-    match ns
-        .tree
-        .insert_object(start, path, OPTIONS, Entry::owned(body))
-    {
-        Ok(dir) => {
-            let parent = directory(&ns, dir);
-            // SAFETY: per the contract; the namespace takes its own reference.
-            unsafe {
-                object::set_permanent(body, permanent);
-                object::reference(body);
-                object::entered(body, parent);
-            }
-            Ok((body, false))
-        }
-        Err(Error::Collision) if open_if => {
-            let outcome = ns.tree.lookup(start, path, OPTIONS).map_err(status)?;
-            match outcome.found {
-                Found::Object(&Entry(existing, _)) if outcome.remainder.is_empty() => {
-                    // SAFETY: live under the namespace lock.
-                    let same = unsafe { core::ptr::eq(object::type_of(existing), ty) };
-                    if same {
-                        // SAFETY: as above.
-                        unsafe { object::reference(existing) };
-                        Ok((existing, true))
-                    } else {
-                        Err(STATUS_OBJECT_TYPE_MISMATCH)
-                    }
-                }
-                _ => Err(STATUS_OBJECT_TYPE_MISMATCH),
-            }
-        }
-        Err(error) => Err(status(error)),
+    // SAFETY: per caller contract.
+    match unsafe {
+        insert_named_ref(
+            start,
+            path,
+            body,
+            ty,
+            permanent,
+            open_if,
+            crate::svc::capture::PreviousMode::from_raw(mode),
+        )
+    }? {
+        Some(existing) => Ok((existing.into_raw(), true)),
+        None => Ok((body, false)),
     }
 }
 
@@ -1692,19 +1724,41 @@ unsafe fn delete_object_name_check(body: *mut u8) {
     }
 }
 
-/// What `ObMakeTemporaryObject` does to a directory or a named event:
-/// Run the appropriate namespace delete check after the last in-flight
-/// lookup pin drops with `NAME_DELETE_PENDING` set.
+/// Run the appropriate namespace delete check immediately at `< DISPATCH_LEVEL`
+/// with no spinlocks or `>= Namespace` passive locks held.
 ///
 /// # Safety
-/// `body` is a live referenced OB object.
-pub(super) unsafe fn check_deferred_name_delete(body: *mut u8) {
+/// `body` is a live referenced OB object; caller is at `< DISPATCH_LEVEL` with
+/// `held_depth() == 0` and passive rank `< PassiveRank::Namespace`.
+pub(super) unsafe fn check_deferred_name_delete_inline(body: *mut u8) {
     // SAFETY: `body` is a live referenced OB object.
     unsafe {
         if core::ptr::eq(object::type_of(body), &raw const object::DIRECTORY_TYPE) {
             delete_name_check(body);
         } else {
             delete_object_name_check(body);
+        }
+    }
+}
+
+/// Run the appropriate namespace delete check after the last in-flight lookup
+/// pin drops with `NAME_DELETE_PENDING` set, deferring to a `PASSIVE_LEVEL`
+/// worker if called at `>= DISPATCH_LEVEL`, under a spinlock, or while holding
+/// a passive lock at or above `PassiveRank::Namespace`.
+///
+/// # Safety
+/// `body` is a live referenced OB object.
+pub(super) unsafe fn check_deferred_name_delete(body: *mut u8) {
+    let can_inline = crate::ke::spinlock::held_depth() == 0
+        && crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
+        && crate::ke::thread::passive_ranks_max_rank()
+            < crate::ex::pushlock::PassiveRank::Namespace as u8;
+    // SAFETY: `body` is a live referenced OB object.
+    unsafe {
+        if can_inline {
+            check_deferred_name_delete_inline(body);
+        } else {
+            object::defer_name_check(body);
         }
     }
 }
