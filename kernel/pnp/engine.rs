@@ -47,22 +47,67 @@ const DO_BUS_ENUMERATED_DEVICE: u32 = 0x1000;
 
 /// The engine's mutex, the event its thread waits for, and what only
 /// the mutex's holder touches: which resources every device holds.
+/// Exclusively-borrowed wrapper for `ENGINE.claims` (`PNP-2`): enforces via an
+/// atomic busy flag that neither concurrent threads nor recursive re-entry can
+/// ever materialize two live `&mut Claims` references, without raising IRQL or
+/// colliding with `Rank::TableLeaf` pool/tree locks inside claim closures.
+struct ClaimsCell {
+    in_use: AtomicBool,
+    inner: UnsafeCell<Claims>,
+}
+
+// SAFETY: `&mut Claims` is handed out only while `in_use` transitions `false -> true`
+// via `Acquire`/`Release` CAS and released on guard drop.
+unsafe impl Sync for ClaimsCell {}
+
+impl ClaimsCell {
+    const fn new() -> Self {
+        Self {
+            in_use: AtomicBool::new(false),
+            inner: UnsafeCell::new(Claims::new()),
+        }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut Claims) -> R) -> R {
+        if self
+            .in_use
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            crate::kd::bugcheck(format_args!(
+                "pnp: concurrent or re-entrant borrow of ENGINE.claims"
+            ));
+        }
+        struct Reset<'a>(&'a AtomicBool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _reset = Reset(&self.in_use);
+        // SAFETY: `in_use` transitioned `false -> true` with `Acquire`, so this
+        // call has exclusive access until `_reset` drops with `Release`.
+        f(unsafe { &mut *self.inner.get() })
+    }
+}
+
+/// The engine's mutex, the event its thread waits for, and what only
+/// the mutex's holder touches: which resources every device holds.
 struct Engine {
     mutex: RankedMutex,
     /// Set when a request has been queued: a synchronisation event.
     wake: UnsafeCell<MaybeUninit<KEVENT>>,
-    claims: UnsafeCell<Claims>,
+    claims: ClaimsCell,
 }
 
-// SAFETY: the mutex and the event are reached through the kernel's
-// routines for them, which lock for themselves; the claims only by the
-// thread that holds the mutex (`with_claims`).
+// SAFETY: the mutex and event are reached through kernel dispatcher routines;
+// `claims` is synchronized by `ClaimsCell` (`PNP-2`).
 unsafe impl Sync for Engine {}
 
 static ENGINE: Engine = Engine {
     mutex: RankedMutex::new_uninit(PassiveRank::PnpEngine),
     wake: UnsafeCell::new(MaybeUninit::uninit()),
-    claims: UnsafeCell::new(Claims::new()),
+    claims: ClaimsCell::new(),
 };
 
 /// Set once every boot-start driver has had its turn: from then on a
@@ -136,7 +181,7 @@ pub fn init() -> Result<(), &'static str> {
         ENGINE.mutex.init();
         wait::KeInitializeEvent(ENGINE.wake.get().cast(), 1, 0);
     }
-    seed_system_claims();
+    serialised(seed_system_claims);
     crate::ke::thread::create(thread, 0, PRIORITY, crate::ke::thread::ANYWHERE).map(|_| ())
 }
 
@@ -187,11 +232,10 @@ fn serialised<R>(f: impl FnOnce() -> R) -> R {
     seh::drop_on_unwind(ENGINE.mutex.lock(), |_| f())
 }
 
-/// Run `f` on the table of claims. For the thread that holds the
-/// engine's mutex; `f` calls nothing that comes back here.
+/// Run `f` on the table of claims under `ENGINE.claims` exclusion guard so
+/// concurrent or recursive callers can never alias `&mut Claims` (`PNP-2`).
 fn with_claims<R>(f: impl FnOnce(&mut Claims) -> R) -> R {
-    // SAFETY: per the contract above, this is the only reference.
-    f(unsafe { &mut *ENGINE.claims.get() })
+    ENGINE.claims.with(f)
 }
 
 /// Queue `action` for the engine's thread and wake it. `false` if there
@@ -1148,7 +1192,7 @@ fn give(found: &Node, filtered: &[u8]) -> Result<Given, (u32, &'static str)> {
     // `ACPI\PNP0A03`) or a PCI-to-PCI bridge (`PCI\...`), constrain child
     // Memory/Port/BusNumber allocations to lie inside the parent bridge's
     // assigned forwarding windows.
-    let pdo = found.pdo;
+    let pdo = found.pdo();
     let exempt = |holder: usize| node::is_at_or_above(holder, pdo);
     let is_pci_bridge_parent = found.parent != 0
         && node::get(found.parent).is_some_and(|p| {
@@ -1282,9 +1326,9 @@ fn route_pci_interrupt(found: &Node) -> Option<nk_pnp::prt::PrtIrq> {
     if found.address == u32::MAX {
         return None;
     }
-    // SAFETY: `found.pdo` is a live device object in the PnP tree; called at
+    // SAFETY: `found.pdo()` is a live device object in the PnP tree; called at
     // `PASSIVE_LEVEL` under the PnP engine mutex.
-    let mut pin = unsafe { query::pci_interrupt_pin(found.pdo as *mut DEVICE_OBJECT) }?;
+    let mut pin = unsafe { query::pci_interrupt_pin(found.pdo() as *mut DEVICE_OBJECT) }?;
     let mut slot = ((found.address >> 16) & 0x1F) as u8;
     let mut parent = found.parent;
     for _ in 0..16 {

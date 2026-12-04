@@ -257,8 +257,12 @@ pub unsafe extern "C" fn SeMarkLogonSessionForTerminationNotification(
 
 /// [`SeRegisterLogonSessionTerminatedRoutineEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seregisterlogonsessionterminatedroutineex):
 /// register a callback invoked when a marked logon session terminates (`mrxsmb.sys`).
+///
+/// # Safety
+/// `callback` must be a valid `PSE_LOGON_SESSION_TERMINATED_ROUTINE_EX`
+/// function pointer valid for `context` until unregistered.
 #[allow(non_snake_case)]
-pub extern "C" fn SeRegisterLogonSessionTerminatedRoutineEx(
+pub unsafe extern "C" fn SeRegisterLogonSessionTerminatedRoutineEx(
     callback: *mut core::ffi::c_void,
     context: *mut core::ffi::c_void,
 ) -> NTSTATUS {

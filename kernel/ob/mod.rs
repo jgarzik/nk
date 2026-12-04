@@ -1303,6 +1303,12 @@ pub unsafe fn insert_named_as(
     open_if: bool,
     mode: i8,
 ) -> Result<(*mut u8, bool), NTSTATUS> {
+    // Fail closed if the object was not created with `OBJECT_HEADER_NAME_INFO`
+    // (`OB-4`), preventing a null dereference in `object::entered`.
+    // SAFETY: per the contract, `body` is a live OB object.
+    if !unsafe { object::has_name_info(body) } {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
     check_namespace_create(start, path, false, permanent, open_if, mode)?;
     let mut ns = NAMESPACE.lock();
     let start = match start {

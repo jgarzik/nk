@@ -251,7 +251,9 @@ fn get_property(object: *mut c_void, key: *const c_void) -> *mut c_void {
         })
 }
 
-fn set_property(object: *mut c_void, key: *const c_void, value: *mut c_void) -> NTSTATUS {
+/// # Safety
+/// `value` is null or a live OB-managed object that the caller holds a reference to.
+unsafe fn set_property(object: *mut c_void, key: *const c_void, value: *mut c_void) -> NTSTATUS {
     if object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -294,12 +296,16 @@ pub extern "C" fn PsGetJobProperty(job: *mut c_void, key: *const c_void) -> *mut
 }
 
 /// `PsSetJobProperty`: attach or remove (`value == null`) a property on `job`.
-pub extern "C" fn PsSetJobProperty(
+///
+/// # Safety
+/// `value` is null or a live OB-managed object that the caller holds a reference to.
+pub unsafe extern "C" fn PsSetJobProperty(
     job: *mut c_void,
     key: *const c_void,
     value: *mut c_void,
 ) -> NTSTATUS {
-    set_property(job, key, value)
+    // SAFETY: per the contract.
+    unsafe { set_property(job, key, value) }
 }
 
 /// `PsGetThreadProperty`: retrieve a property previously attached to `thread`
@@ -317,12 +323,16 @@ pub extern "C" fn PsGetThreadProperty(
 
 /// `PsSetThreadProperty`: attach or remove (`value == null`) a property on
 /// `thread`.
-pub extern "C" fn PsSetThreadProperty(
+///
+/// # Safety
+/// `value` is null or a live OB-managed object that the caller holds a reference to.
+pub unsafe extern "C" fn PsSetThreadProperty(
     thread: *mut crate::ke::thread::Thread,
     key: *const c_void,
     value: *mut c_void,
 ) -> NTSTATUS {
-    set_property(thread.cast(), key, value)
+    // SAFETY: per the contract.
+    unsafe { set_property(thread.cast(), key, value) }
 }
 
 // ---- contexts and slots -------------------------------------------------

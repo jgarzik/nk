@@ -111,7 +111,7 @@ pub(super) fn verify_empty_xhci() -> Result<(), &'static str> {
     let xhci = find_started("PCI\\VEN_1B36&DEV_000D")
         .ok_or("no started QEMU xHCI controller (1b36:000d)")?;
     let hub = find_started("USB\\ROOT_HUB30\\").ok_or("no started USB\\ROOT_HUB30")?;
-    if hub.parent != xhci.pdo {
+    if hub.parent != xhci.pdo() {
         return Err("USB\\ROOT_HUB30 is not a child of the xHCI controller");
     }
     if find_any("HID\\VID_0627").is_some() {
@@ -214,7 +214,7 @@ pub(super) fn hotplug_lifecycle() -> Result<(), &'static str> {
     }
     // SAFETY: live device node in the tree.
     let stack = unsafe {
-        crate::pnp::engine::stack_drivers(hid_dev.pdo as *mut nk_ntabi::io::DEVICE_OBJECT)
+        crate::pnp::engine::stack_drivers(hid_dev.pdo() as *mut nk_ntabi::io::DEVICE_OBJECT)
     };
     kprintln!(
         "usb: attached {} -> {} stack={stack:?}",

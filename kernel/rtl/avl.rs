@@ -21,87 +21,210 @@ use nk_rtl::rb::{self, RbTree};
 /// Bytes of a node before the driver's element.
 const HEADER: usize = size_of::<RTL_BALANCED_LINKS>();
 
-/// A driver's table: nodes are addresses of `RTL_BALANCED_LINKS`.
-struct Table(*mut RTL_AVL_TABLE);
+mod adapter {
+    use core::cmp::Ordering;
+    use core::ffi::c_void;
+    use core::ptr::addr_of_mut;
 
-impl Table {
-    fn head(&self) -> usize {
-        // SAFETY: the header is the driver's table; no reference is made.
-        unsafe { addr_of_mut!((*self.0).BalancedRoot) as usize }
-    }
+    use crate::ke::seh::{DriverFn, Guard};
+    use nk_ntabi::rtl::{
+        GENERIC_GREATER_THAN, GENERIC_LESS_THAN, RTL_AVL_TABLE, RTL_AVL_TREE, RTL_BALANCED_LINKS,
+        RTL_BALANCED_NODE,
+    };
+    use nk_rtl::avl::{self, Links, Search};
 
-    fn node(at: usize) -> *mut RTL_BALANCED_LINKS {
-        at as *mut RTL_BALANCED_LINKS
-    }
+    use super::{BALANCED_HEAD, HEADER};
 
-    /// How `buffer` compares with the element of node `at`.
-    ///
-    /// # Safety
-    /// The table was initialised with a compare routine; `at` is a node.
-    unsafe fn order(&self, buffer: *mut c_void, at: usize) -> Ordering {
-        // SAFETY: per the contract; no NK RAII guards are held.
-        unsafe {
-            let compare = DriverFn::new((*self.0).CompareRoutine);
-            let res = compare
-                .invoke(
-                    [self.0.addr(), buffer.addr(), at + HEADER, 0],
-                    &Guard::Nothing,
-                )
-                .expect("an AVL table's compare routine") as u32;
-            match res {
-                GENERIC_LESS_THAN => Ordering::Less,
-                GENERIC_GREATER_THAN => Ordering::Greater,
-                _ => Ordering::Equal,
+    /// A driver's AVL table: nodes are addresses of `RTL_BALANCED_LINKS`.
+    /// Constructible only via `unsafe fn new` (`EXRTL-1`).
+    pub(super) struct Table(*mut RTL_AVL_TABLE);
+
+    impl Table {
+        /// # Safety
+        /// `table` must point to an initialised `RTL_AVL_TABLE` whose nodes
+        /// remain live and writable for the duration of this adapter.
+        pub(super) unsafe fn new(table: *mut RTL_AVL_TABLE) -> Self {
+            Self(table)
+        }
+
+        pub(super) fn head(&self) -> usize {
+            // SAFETY: `Table::new` guarantees `self.0` is a live `RTL_AVL_TABLE`.
+            unsafe { addr_of_mut!((*self.0).BalancedRoot) as usize }
+        }
+
+        fn node(at: usize) -> *mut RTL_BALANCED_LINKS {
+            at as *mut RTL_BALANCED_LINKS
+        }
+
+        /// How `buffer` compares with the element of node `at`.
+        ///
+        /// # Safety
+        /// The table was initialised with a compare routine; `at` is a node.
+        pub(super) unsafe fn order(&self, buffer: *mut c_void, at: usize) -> Ordering {
+            // SAFETY: per the contract; no NK RAII guards are held.
+            unsafe {
+                let compare = DriverFn::new((*self.0).CompareRoutine);
+                let res = compare
+                    .invoke(
+                        [self.0.addr(), buffer.addr(), at + HEADER, 0],
+                        &Guard::Nothing,
+                    )
+                    .expect("an AVL table's compare routine") as u32;
+                match res {
+                    GENERIC_LESS_THAN => Ordering::Less,
+                    GENERIC_GREATER_THAN => Ordering::Greater,
+                    _ => Ordering::Equal,
+                }
             }
+        }
+
+        /// The node holding an element equal to `buffer`, or where one goes.
+        ///
+        /// # Safety
+        /// As for [`Table::order`].
+        pub(super) unsafe fn search(&self, buffer: *mut c_void) -> Search {
+            // SAFETY: per the contract; the search hands back only nodes.
+            avl::find(self, self.head(), |at| unsafe { self.order(buffer, at) })
         }
     }
 
-    /// The node holding an element equal to `buffer`, or where one goes.
-    ///
-    /// # Safety
-    /// As for [`Table::order`].
-    unsafe fn search(&self, buffer: *mut c_void) -> Search {
-        // SAFETY: per the contract; the search hands back only nodes.
-        avl::find(self, self.head(), |at| unsafe { self.order(buffer, at) })
+    impl Links for Table {
+        fn parent(&self, at: usize) -> usize {
+            // SAFETY: `at` is the head or a node of this table.
+            unsafe { (*Self::node(at)).Parent as usize }
+        }
+        fn left(&self, at: usize) -> usize {
+            // SAFETY: as in `parent`.
+            unsafe { (*Self::node(at)).LeftChild as usize }
+        }
+        fn right(&self, at: usize) -> usize {
+            // SAFETY: as in `parent`.
+            unsafe { (*Self::node(at)).RightChild as usize }
+        }
+        fn balance(&self, at: usize) -> i8 {
+            // SAFETY: as in `parent`.
+            unsafe { (*Self::node(at)).Balance }
+        }
+        fn set_parent(&mut self, at: usize, to: usize) {
+            // SAFETY: as in `parent`.
+            unsafe { (*Self::node(at)).Parent = Self::node(to) }
+        }
+        fn set_left(&mut self, at: usize, to: usize) {
+            // SAFETY: as in `parent`.
+            unsafe { (*Self::node(at)).LeftChild = Self::node(to) }
+        }
+        fn set_right(&mut self, at: usize, to: usize) {
+            // SAFETY: as in `parent`.
+            unsafe { (*Self::node(at)).RightChild = Self::node(to) }
+        }
+        fn set_balance(&mut self, at: usize, to: i8) {
+            // SAFETY: as in `parent`.
+            unsafe { (*Self::node(at)).Balance = to }
+        }
+    }
+
+    /// Adapter over an intrusive `RTL_AVL_TREE` (`RTL_BALANCED_NODE`).
+    /// Constructible only via `unsafe fn new` (`EXRTL-1`).
+    pub(super) struct BalancedTree(*mut RTL_AVL_TREE);
+
+    impl BalancedTree {
+        /// # Safety
+        /// `tree` must point to a live `RTL_AVL_TREE` whose reachable nodes
+        /// are live and writable for the duration of this adapter.
+        pub(super) unsafe fn new(tree: *mut RTL_AVL_TREE) -> Self {
+            Self(tree)
+        }
+
+        fn node(at: usize) -> *mut RTL_BALANCED_NODE {
+            core::ptr::with_exposed_provenance_mut(at)
+        }
+    }
+
+    impl Links for BalancedTree {
+        fn parent(&self, at: usize) -> usize {
+            if at == BALANCED_HEAD {
+                return BALANCED_HEAD;
+            }
+            // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
+            let raw = unsafe { (*Self::node(at)).ParentValue & !3 };
+            if raw == 0 { BALANCED_HEAD } else { raw }
+        }
+
+        fn left(&self, at: usize) -> usize {
+            if at == BALANCED_HEAD {
+                return 0;
+            }
+            // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
+            unsafe { (*Self::node(at)).Left.addr() }
+        }
+
+        fn right(&self, at: usize) -> usize {
+            if at == BALANCED_HEAD {
+                // SAFETY: `self.0` is a live `RTL_AVL_TREE`.
+                return unsafe { (*self.0).Root.addr() };
+            }
+            // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
+            unsafe { (*Self::node(at)).Right.addr() }
+        }
+
+        fn balance(&self, at: usize) -> i8 {
+            if at == BALANCED_HEAD {
+                return 0;
+            }
+            // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
+            let bits = unsafe { (*Self::node(at)).ParentValue & 3 };
+            match bits {
+                1 => 1,
+                3 => -1,
+                _ => 0,
+            }
+        }
+
+        fn set_parent(&mut self, at: usize, to: usize) {
+            if at == BALANCED_HEAD {
+                return;
+            }
+            let parent_bits = if to == BALANCED_HEAD { 0 } else { to & !3 };
+            // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
+            unsafe {
+                let cur = (*Self::node(at)).ParentValue & 3;
+                (*Self::node(at)).ParentValue = parent_bits | cur;
+            }
+        }
+
+        fn set_left(&mut self, at: usize, to: usize) {
+            if at == BALANCED_HEAD {
+                return;
+            }
+            // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
+            unsafe { (*Self::node(at)).Left = Self::node(to) };
+        }
+
+        fn set_right(&mut self, at: usize, to: usize) {
+            if at == BALANCED_HEAD {
+                // SAFETY: `self.0` is a live `RTL_AVL_TREE`.
+                unsafe { (*self.0).Root = Self::node(to) };
+                return;
+            }
+            // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
+            unsafe { (*Self::node(at)).Right = Self::node(to) };
+        }
+
+        fn set_balance(&mut self, at: usize, to: i8) {
+            if at == BALANCED_HEAD {
+                return;
+            }
+            let bits = (to as usize) & 3;
+            // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
+            unsafe {
+                let parent_bits = (*Self::node(at)).ParentValue & !3;
+                (*Self::node(at)).ParentValue = parent_bits | bits;
+            }
+        }
     }
 }
 
-// The balancing hands back only the head and nodes it was given: memory
-// the driver gave this table and keeps while the table holds it.
-impl Links for Table {
-    fn parent(&self, at: usize) -> usize {
-        // SAFETY: `at` is the head or a node of this table.
-        unsafe { (*Self::node(at)).Parent as usize }
-    }
-    fn left(&self, at: usize) -> usize {
-        // SAFETY: as in `parent`.
-        unsafe { (*Self::node(at)).LeftChild as usize }
-    }
-    fn right(&self, at: usize) -> usize {
-        // SAFETY: as in `parent`.
-        unsafe { (*Self::node(at)).RightChild as usize }
-    }
-    fn balance(&self, at: usize) -> i8 {
-        // SAFETY: as in `parent`.
-        unsafe { (*Self::node(at)).Balance }
-    }
-    fn set_parent(&mut self, at: usize, to: usize) {
-        // SAFETY: as in `parent`.
-        unsafe { (*Self::node(at)).Parent = Self::node(to) }
-    }
-    fn set_left(&mut self, at: usize, to: usize) {
-        // SAFETY: as in `parent`.
-        unsafe { (*Self::node(at)).LeftChild = Self::node(to) }
-    }
-    fn set_right(&mut self, at: usize, to: usize) {
-        // SAFETY: as in `parent`.
-        unsafe { (*Self::node(at)).RightChild = Self::node(to) }
-    }
-    fn set_balance(&mut self, at: usize, to: i8) {
-        // SAFETY: as in `parent`.
-        unsafe { (*Self::node(at)).Balance = to }
-    }
-}
+use adapter::{BalancedTree, Table};
 
 /// [`RtlInitializeGenericTableAvl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlinitializegenerictableavl):
 /// an empty table with the driver's routines. Allocates nothing.
@@ -149,7 +272,8 @@ pub unsafe extern "C" fn RtlInsertElementGenericTableAvl(
     size: u32,
     new_element: *mut u8,
 ) -> *mut c_void {
-    let mut tree = Table(table);
+    // SAFETY: per the contract.
+    let mut tree = unsafe { Table::new(table) };
     // SAFETY: per the contract.
     unsafe {
         let say = |new: bool| {
@@ -205,7 +329,8 @@ pub unsafe extern "C" fn RtlInsertElementGenericTableFullAvl(
     node_or_parent: *mut c_void,
     search_result: u32,
 ) -> *mut c_void {
-    let mut tree = Table(table);
+    // SAFETY: per the contract.
+    let mut tree = unsafe { Table::new(table) };
     // SAFETY: per the contract.
     unsafe {
         let say = |new: bool| {
@@ -286,7 +411,8 @@ pub unsafe extern "system" fn RtlEnumerateGenericTableWithoutSplayingAvl(
     if table.is_null() || restart_key.is_null() {
         return null_mut();
     }
-    let tree = Table(table);
+    // SAFETY: per the contract.
+    let tree = unsafe { Table::new(table) };
     let head = tree.head();
     // SAFETY: per caller contract.
     unsafe {
@@ -323,7 +449,8 @@ pub unsafe extern "C" fn RtlLookupFirstMatchingElementGenericTableAvl(
     if table.is_null() || restart_key.is_null() {
         return null_mut();
     }
-    let tree = Table(table);
+    // SAFETY: per the contract.
+    let tree = unsafe { Table::new(table) };
     let head = tree.head();
     // SAFETY: per caller contract.
     unsafe {
@@ -358,7 +485,7 @@ pub unsafe extern "C" fn RtlLookupElementGenericTableAvl(
     buffer: *mut c_void,
 ) -> *mut c_void {
     // SAFETY: per the contract.
-    match unsafe { Table(table).search(buffer) } {
+    match unsafe { Table::new(table).search(buffer) } {
         Search::Found(at) => (at + HEADER) as *mut c_void,
         Search::Absent { .. } => null_mut(),
     }
@@ -374,7 +501,8 @@ pub unsafe extern "C" fn RtlDeleteElementGenericTableAvl(
     table: *mut RTL_AVL_TABLE,
     buffer: *mut c_void,
 ) -> u8 {
-    let mut tree = Table(table);
+    // SAFETY: per the contract.
+    let mut tree = unsafe { Table::new(table) };
     // SAFETY: per the contract.
     unsafe {
         let Search::Found(node) = tree.search(buffer) else {
@@ -407,7 +535,8 @@ pub unsafe extern "C" fn RtlDeleteElementGenericTableAvlEx(
     if table.is_null() || node_or_parent.is_null() {
         return;
     }
-    let mut tree = Table(table);
+    // SAFETY: per the contract.
+    let mut tree = unsafe { Table::new(table) };
     let head = tree.head();
     let node = node_or_parent.expose_provenance();
     // SAFETY: per the contract.
@@ -441,7 +570,8 @@ pub unsafe extern "C" fn RtlLookupElementGenericTableFullAvl(
     node_or_parent: *mut *mut c_void,
     search_result: *mut u32,
 ) -> *mut c_void {
-    let tree = Table(table);
+    // SAFETY: per the contract.
+    let tree = unsafe { Table::new(table) };
     let head = tree.head();
     // SAFETY: per the contract.
     unsafe {
@@ -485,7 +615,8 @@ pub unsafe extern "system" fn RtlEnumerateGenericTableAvl(
     if table.is_null() {
         return null_mut();
     }
-    let tree = Table(table);
+    // SAFETY: per the contract.
+    let tree = unsafe { Table::new(table) };
     let head = tree.head();
     // SAFETY: per the contract.
     unsafe {
@@ -528,7 +659,8 @@ pub unsafe extern "C" fn RtlEnumerateGenericTableLikeADirectory(
     use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
     const STATUS_NO_MATCH: NTSTATUS = 0xC000_0272_u32 as NTSTATUS;
 
-    let tree = Table(table);
+    // SAFETY: per the contract.
+    let tree = unsafe { Table::new(table) };
     let head = tree.head();
     // SAFETY: per the contract.
     unsafe {
@@ -609,99 +741,6 @@ pub unsafe extern "C" fn RtlEnumerateGenericTableLikeADirectory(
 /// 8-byte-aligned `RTL_BALANCED_NODE`).
 const BALANCED_HEAD: usize = 1;
 
-/// Adapter over an intrusive `RTL_AVL_TREE` (`RTL_BALANCED_NODE`) so
-/// `RtlAvlInsertNodeEx` / `RtlAvlRemoveNode` reuse `nk_rtl::avl` directly.
-struct BalancedTree(*mut RTL_AVL_TREE);
-
-impl BalancedTree {
-    fn node(at: usize) -> *mut RTL_BALANCED_NODE {
-        core::ptr::with_exposed_provenance_mut(at)
-    }
-}
-
-impl Links for BalancedTree {
-    fn parent(&self, at: usize) -> usize {
-        if at == BALANCED_HEAD {
-            return BALANCED_HEAD;
-        }
-        // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
-        let raw = unsafe { (*Self::node(at)).ParentValue & !3 };
-        if raw == 0 { BALANCED_HEAD } else { raw }
-    }
-
-    fn left(&self, at: usize) -> usize {
-        if at == BALANCED_HEAD {
-            return 0;
-        }
-        // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
-        unsafe { (*Self::node(at)).Left.addr() }
-    }
-
-    fn right(&self, at: usize) -> usize {
-        if at == BALANCED_HEAD {
-            // SAFETY: `self.0` is a live `RTL_AVL_TREE`.
-            return unsafe { (*self.0).Root.addr() };
-        }
-        // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
-        unsafe { (*Self::node(at)).Right.addr() }
-    }
-
-    fn balance(&self, at: usize) -> i8 {
-        if at == BALANCED_HEAD {
-            return 0;
-        }
-        // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
-        let bits = unsafe { (*Self::node(at)).ParentValue & 3 };
-        match bits {
-            1 => 1,
-            3 => -1,
-            _ => 0,
-        }
-    }
-
-    fn set_parent(&mut self, at: usize, to: usize) {
-        if at == BALANCED_HEAD {
-            return;
-        }
-        let parent_bits = if to == BALANCED_HEAD { 0 } else { to & !3 };
-        // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
-        unsafe {
-            let cur = (*Self::node(at)).ParentValue & 3;
-            (*Self::node(at)).ParentValue = parent_bits | cur;
-        }
-    }
-
-    fn set_left(&mut self, at: usize, to: usize) {
-        if at == BALANCED_HEAD {
-            return;
-        }
-        // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
-        unsafe { (*Self::node(at)).Left = Self::node(to) };
-    }
-
-    fn set_right(&mut self, at: usize, to: usize) {
-        if at == BALANCED_HEAD {
-            // SAFETY: `self.0` is a live `RTL_AVL_TREE`.
-            unsafe { (*self.0).Root = Self::node(to) };
-            return;
-        }
-        // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
-        unsafe { (*Self::node(at)).Right = Self::node(to) };
-    }
-
-    fn set_balance(&mut self, at: usize, to: i8) {
-        if at == BALANCED_HEAD {
-            return;
-        }
-        let bits = (to as usize) & 3;
-        // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
-        unsafe {
-            let parent_bits = (*Self::node(at)).ParentValue & !3;
-            (*Self::node(at)).ParentValue = parent_bits | bits;
-        }
-    }
-}
-
 /// `RtlAvlInsertNodeEx`: insert `node` as the left (`right == 0`) or right
 /// (`right != 0`) child of `parent` (or as root when `parent` is null) in `tree`,
 /// and rebalance the AVL tree.
@@ -717,7 +756,8 @@ pub unsafe extern "C" fn RtlAvlInsertNodeEx(
     if tree.is_null() || node.is_null() {
         return;
     }
-    let mut t = BalancedTree(tree);
+    // SAFETY: per the contract.
+    let mut t = unsafe { BalancedTree::new(tree) };
     let node_addr = node.expose_provenance();
     let (parent_addr, left) = if parent.is_null() {
         (BALANCED_HEAD, false)
@@ -735,7 +775,8 @@ pub unsafe extern "C" fn RtlAvlRemoveNode(tree: *mut RTL_AVL_TREE, node: *mut RT
     if tree.is_null() || node.is_null() {
         return;
     }
-    let mut t = BalancedTree(tree);
+    // SAFETY: per the contract.
+    let mut t = unsafe { BalancedTree::new(tree) };
     avl::remove(&mut t, BALANCED_HEAD, node.expose_provenance());
 }
 

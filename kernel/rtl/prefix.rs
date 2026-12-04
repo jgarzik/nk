@@ -14,12 +14,12 @@ use nk_ntabi::rtl::{RTL_SPLAY_LINKS, UNICODE_PREFIX_TABLE, UNICODE_PREFIX_TABLE_
 use nk_rtl::Text;
 use nk_rtl::prefix::{self, Nodes};
 
-impl Text for Wide {
+impl Text for Wide<'_> {
     fn length(&self) -> usize {
         self.len()
     }
     fn unit(&self, at: usize) -> u16 {
-        Wide::unit(*self, at)
+        Wide::unit(self, at)
     }
 }
 
@@ -28,15 +28,15 @@ type Entry = *mut UNICODE_PREFIX_TABLE_ENTRY;
 /// A driver's table. A node is the address of the table or of an
 /// entry: the table's first three fields lie where an entry's do
 /// (`nk_ntabi::rtl` asserts it) and are reached as an entry's.
-struct Driver(*mut UNICODE_PREFIX_TABLE);
+struct Driver<'a>(*mut UNICODE_PREFIX_TABLE, core::marker::PhantomData<&'a ()>);
 
-impl Driver {
+impl<'a> Driver<'a> {
     /// # Safety
     /// `table` is a prefix table, and it and every entry linked into
-    /// it, with the name each points to, are valid while the result is
-    /// used; so is any entry handed to the algorithm with it.
+    /// it, with the name each points to, are valid for `'a`; so is any
+    /// entry handed to the algorithm with it.
     unsafe fn of(table: *mut UNICODE_PREFIX_TABLE) -> Self {
-        Self(table)
+        Self(table, core::marker::PhantomData)
     }
 }
 
@@ -73,9 +73,9 @@ macro_rules! field {
     };
 }
 
-impl Nodes for Driver {
+impl<'a> Nodes for Driver<'a> {
     type Node = Entry;
-    type Name = Wide;
+    type Name = Wide<'a>;
 
     fn table(&self) -> Entry {
         self.0.cast()
@@ -125,7 +125,7 @@ impl Nodes for Driver {
     fn set_right(&mut self, entry: Entry, child: Option<Entry>) {
         field!(entry, Links.RightChild = link(child));
     }
-    fn name(&self, entry: Entry) -> Wide {
+    fn name(&self, entry: Entry) -> Wide<'a> {
         let name = field!(entry, Prefix);
         // SAFETY: an entry in a table points to the name it was
         // inserted under, which its owner keeps valid while it is in.

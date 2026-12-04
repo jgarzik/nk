@@ -14,7 +14,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
 use nk_rtl::dbgfilter;
-use nk_rtl::format::{Arguments, format, snprintf_result};
+use nk_rtl::format::{format, snprintf_result};
 
 unsafe extern "C" {
     /// [`DbgPrint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-dbgprint).
@@ -53,55 +53,72 @@ unsafe extern "C" {
     pub fn nk_variadic_sscanf_s(buffer: *const u8, format: *const u8, ...) -> i32;
 }
 
-/// The arguments of a variadic call, as the entry stub laid them out.
-struct Passed(*const u64);
+mod adapter {
+    use nk_rtl::format::Arguments;
 
-impl Arguments for Passed {
-    fn next(&mut self) -> u64 {
-        // SAFETY: the caller passed at least as many arguments as its
-        // format asks for; that is the C contract, and all there is.
-        unsafe {
-            let value = self.0.read();
-            self.0 = self.0.add(1);
-            value
+    /// The arguments of a variadic call, as the entry stub laid them out.
+    /// Constructible only via `unsafe fn new` (`EXRTL-1`).
+    pub(super) struct Passed(*const u64);
+
+    impl Passed {
+        /// # Safety
+        /// `args` must point to the variadic argument array matching the caller's
+        /// format string, and every string pointer read from it must satisfy the
+        /// C `printf` contract.
+        pub(super) unsafe fn new(args: *const u64) -> Self {
+            Self(args)
         }
     }
 
-    fn narrow(&mut self, address: u64, limit: usize, out: &mut dyn FnMut(u16)) {
-        let text = address as *const u8;
-        for i in 0..limit {
-            // SAFETY: the driver passed a string: NUL-terminated, or at
-            // least `limit` characters long.
-            match unsafe { text.add(i).read() } {
-                0 => break,
-                c => out(u16::from(c)),
+    impl Arguments for Passed {
+        fn next(&mut self) -> u64 {
+            // SAFETY: `Passed::new`'s contract guarantees at least as many
+            // arguments as the format string asks for.
+            unsafe {
+                let value = self.0.read();
+                self.0 = self.0.add(1);
+                value
             }
         }
-    }
 
-    fn wide(&mut self, address: u64, limit: usize, out: &mut dyn FnMut(u16)) {
-        let text = address as *const u16;
-        for i in 0..limit {
-            // SAFETY: as in `narrow`.
-            match unsafe { text.add(i).read_unaligned() } {
-                0 => break,
-                c => out(c),
+        fn narrow(&mut self, address: u64, limit: usize, out: &mut dyn FnMut(u16)) {
+            let text = address as *const u8;
+            for i in 0..limit {
+                // SAFETY: per `Passed::new`'s contract: NUL-terminated or at
+                // least `limit` characters long.
+                match unsafe { text.add(i).read() } {
+                    0 => break,
+                    c => out(u16::from(c)),
+                }
             }
         }
-    }
 
-    fn counted(&mut self, address: u64, wide: bool) -> (u64, usize) {
-        // `ANSI_STRING` and `UNICODE_STRING` share a shape: length in
-        // bytes, capacity, buffer.
-        let string = address as *const nk_ntabi::rtl::STRING;
-        // SAFETY: the driver passed a counted string.
-        unsafe {
-            let bytes = usize::from((&raw const (*string).Length).read_unaligned());
-            let buffer = (&raw const (*string).Buffer).read_unaligned() as u64;
-            (buffer, if wide { bytes / 2 } else { bytes })
+        fn wide(&mut self, address: u64, limit: usize, out: &mut dyn FnMut(u16)) {
+            let text = address as *const u16;
+            for i in 0..limit {
+                // SAFETY: as in `narrow`.
+                match unsafe { text.add(i).read_unaligned() } {
+                    0 => break,
+                    c => out(c),
+                }
+            }
+        }
+
+        fn counted(&mut self, address: u64, wide: bool) -> (u64, usize) {
+            // `ANSI_STRING` and `UNICODE_STRING` share a shape: length in
+            // bytes, capacity, buffer.
+            let string = address as *const nk_ntabi::rtl::STRING;
+            // SAFETY: the driver passed a counted string.
+            unsafe {
+                let bytes = usize::from((&raw const (*string).Length).read_unaligned());
+                let buffer = (&raw const (*string).Buffer).read_unaligned() as u64;
+                (buffer, if wide { bytes / 2 } else { bytes })
+            }
         }
     }
 }
+
+use adapter::Passed;
 
 /// The characters of a NUL-terminated string, read as they are asked
 /// for.
@@ -141,7 +158,7 @@ unsafe fn debug_message(prefix: *const u8, format_string: *const u8, arguments: 
         if !prefix.is_null() {
             characters(prefix).for_each(&mut put);
         }
-        let mut passed = Passed(arguments);
+        let mut passed = Passed::new(arguments);
         format(&mut characters(format_string), false, &mut passed, &mut put);
     }
     let text = core::str::from_utf8(&line[..len]).unwrap_or("?");
@@ -432,7 +449,7 @@ unsafe extern "C" fn nk_snprintf_s(args: *const u64) -> i32 {
             format_string.is_null(),
             |i, c| buffer.add(i).write(c as u8),
             |sink| {
-                let mut passed = Passed(args.add(4));
+                let mut passed = Passed::new(args.add(4));
                 format(&mut characters(format_string), false, &mut passed, sink);
             },
         )
@@ -459,7 +476,7 @@ unsafe extern "C" fn nk_snwprintf_s(args: *const u64) -> i32 {
             format_string.is_null(),
             |i, c| buffer.add(i).write_unaligned(c),
             |sink| {
-                let mut passed = Passed(args.add(4));
+                let mut passed = Passed::new(args.add(4));
                 format(&mut characters(format_string), true, &mut passed, sink);
             },
         )
@@ -485,7 +502,7 @@ unsafe extern "C" fn nk_swprintf_s(args: *const u64) -> i32 {
             format_string.is_null(),
             |i, c| buffer.add(i).write_unaligned(c),
             |sink| {
-                let mut passed = Passed(args.add(3));
+                let mut passed = Passed::new(args.add(3));
                 format(&mut characters(format_string), true, &mut passed, sink);
             },
         )
@@ -514,7 +531,7 @@ pub unsafe extern "C" fn vswprintf_s(
             format_string.is_null(),
             |i, c| buffer.add(i).write_unaligned(c),
             |sink| {
-                let mut passed = Passed(arguments);
+                let mut passed = Passed::new(arguments);
                 format(&mut characters(format_string), true, &mut passed, sink);
             },
         )
@@ -550,7 +567,7 @@ pub unsafe extern "C" fn _vsnprintf_s(
                     .write(nk_rtl::codepage::ANSI_1252.from_unicode(c))
             },
             |sink| {
-                let mut passed = Passed(arguments);
+                let mut passed = Passed::new(arguments);
                 format(&mut characters(format_string), false, &mut passed, sink);
             },
         )
@@ -576,7 +593,7 @@ pub unsafe extern "C" fn _vsnwprintf(
 ) -> i32 {
     // SAFETY: per the contract.
     unsafe {
-        let mut passed = Passed(arguments);
+        let mut passed = Passed::new(arguments);
         let mut produced = 0;
         format(
             &mut characters(format_string),
@@ -614,7 +631,7 @@ pub unsafe extern "C" fn _vsnprintf(
 ) -> i32 {
     // SAFETY: per the contract.
     unsafe {
-        let mut passed = Passed(arguments);
+        let mut passed = Passed::new(arguments);
         let mut produced = 0;
         format(
             &mut characters(format_string),
@@ -703,7 +720,7 @@ pub unsafe extern "C" fn vsprintf(
     }
     // SAFETY: per caller contract.
     unsafe {
-        let mut passed = Passed(arguments);
+        let mut passed = Passed::new(arguments);
         let mut produced = 0usize;
         format(
             &mut characters(format_string),
@@ -769,7 +786,7 @@ unsafe extern "C" fn nk_swprintf(args: *const u64) -> i32 {
         }
         // SAFETY: per caller contract.
         unsafe {
-            let mut passed = Passed(arguments);
+            let mut passed = Passed::new(arguments);
             let mut produced = 0usize;
             format(
                 &mut characters(format_string),

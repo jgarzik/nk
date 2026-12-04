@@ -626,7 +626,7 @@ fn handle_query_remove(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
     let Some((found, _held)) = find_node(&id) else {
         return caller.write_query_remove(STATUS_NO_SUCH_DEVICE, 0);
     };
-    let (st, veto) = match engine::query_remove_device(found.pdo) {
+    let (st, veto) = match engine::query_remove_device(found.pdo()) {
         Ok(()) => (STATUS_SUCCESS, 0),
         Err((s, v)) => (s, v),
     };
@@ -648,7 +648,7 @@ fn handle_device_action(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
     let Some((found, _held)) = find_node(&id) else {
         return caller.write_basic(STATUS_NO_SUCH_DEVICE);
     };
-    engine::restart_device(found.pdo);
+    engine::restart_device(found.pdo());
     caller.write_basic(STATUS_SUCCESS)
 }
 
@@ -669,7 +669,7 @@ fn handle_get_related(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
         1 => (found.parent != 0).then_some(found.parent),
         2 => found.children.first().copied(),
         3 => node::get(found.parent).and_then(|parent| {
-            let pos = parent.children.iter().position(|&c| c == found.pdo)?;
+            let pos = parent.children.iter().position(|&c| c == found.pdo())?;
             parent.children.get(pos + 1).copied()
         }),
         _ => None,
@@ -683,7 +683,7 @@ fn handle_get_related(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
 
 fn device_reg_property(found: &Node, prop: u32) -> Option<(u32, Vec<u8>)> {
     let key = registry::enum_key(&found.instance);
-    let pdo = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(found.pdo);
+    let pdo = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(found.pdo());
     let read_val = |name: &str| crate::cm::read(&key, name).ok();
     match prop {
         1 => read_val("DeviceDesc"),
@@ -787,7 +787,7 @@ fn handle_get_object_property_keys(in_buf: &[u8], caller: Caller) -> (NTSTATUS, 
 }
 
 fn device_object_property(found: &Node, key: &DEVPROPKEY) -> Option<(u32, Vec<u8>)> {
-    let pdo = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(found.pdo);
+    let pdo = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(found.pdo());
     if let Some(val) = export::computed(found, pdo, key) {
         return Some(val);
     }
@@ -842,7 +842,7 @@ fn device_object_property(found: &Node, key: &DEVPROPKEY) -> Option<(u32, Vec<u8
             let siblings: Vec<String> = parent
                 .children
                 .iter()
-                .filter(|&&c| c != found.pdo)
+                .filter(|&&c| c != found.pdo())
                 .filter_map(|&c| node::get(c).map(|n| n.instance))
                 .collect();
             if siblings.is_empty() {

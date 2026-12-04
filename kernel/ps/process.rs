@@ -638,7 +638,10 @@ unsafe fn move_apc_state(src: *mut KAPC_STATE, dst: *mut KAPC_STATE) {
         (&raw mut (*dst).InProgressFlags).write((*src).InProgressFlags);
         (&raw mut (*dst).KernelApcPending).write((*src).KernelApcPending);
         (&raw mut (*dst).UserApcPendingAll).write((*src).UserApcPendingAll);
-        (&raw mut (*src).Process).write_unaligned(core::ptr::null_mut());
+        // Leave `src.Process` non-null until the caller overwrites it (when
+        // `src` is `active`) or clears it explicitly (when `src` is detached),
+        // so an ISR/KD reading `PsGetCurrentProcess()` never observes null
+        // during an attach transition (`PSSE-6`).
         (&raw mut (*src).InProgressFlags).write(0);
         (&raw mut (*src).KernelApcPending).write(0);
         (&raw mut (*src).UserApcPendingAll).write(0);
@@ -692,8 +695,8 @@ pub unsafe extern "C" fn KeStackAttachProcess(process: *mut Process, apc_state: 
             // Nested attach: save current attached state in caller's `apc_state`.
             move_apc_state(active, apc_state);
         }
-        (&raw mut (*active).Process).write(process.cast());
         arch::switch_address_space(directory_table_base(process));
+        (&raw mut (*active).Process).write(process.cast());
     }
 }
 
@@ -836,8 +839,8 @@ pub unsafe extern "C" fn KeAttachProcess(process: *mut Process) {
         let saved = thread::object_field::<KAPC_STATE>(me, thread_layout::SAVED_APC_STATE);
         move_apc_state(active, saved);
         index_ptr.write(1);
-        (&raw mut (*active).Process).write(process.cast());
         arch::switch_address_space(directory_table_base(process));
+        (&raw mut (*active).Process).write(process.cast());
     }
 }
 

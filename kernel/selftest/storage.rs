@@ -139,7 +139,7 @@ fn enumerate() -> Result<(), &'static str> {
         let key = registry::enum_key(expected.instance);
         // SAFETY: the tree's device.
         let stack = unsafe {
-            crate::pnp::engine::stack_drivers(found.pdo as *mut nk_ntabi::io::DEVICE_OBJECT)
+            crate::pnp::engine::stack_drivers(found.pdo() as *mut nk_ntabi::io::DEVICE_OBJECT)
         };
         let wanted: alloc::vec::Vec<String> = expected
             .stack

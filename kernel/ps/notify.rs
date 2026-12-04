@@ -195,7 +195,11 @@ pub extern "C" fn PsSetCreateProcessNotifyRoutineEx2(
 }
 
 /// [`PsSetCreateThreadNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetcreatethreadnotifyroutine).
-pub extern "C" fn PsSetCreateThreadNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
+///
+/// # Safety
+/// `routine` must be a valid `PCREATE_THREAD_NOTIFY_ROUTINE` function pointer
+/// that remains mapped until removed via [`PsRemoveCreateThreadNotifyRoutine`].
+pub unsafe extern "C" fn PsSetCreateThreadNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
     let fresh = NotifySlot::new(routine.addr());
     let mut tables = TABLES.lock();
     match tables.thread.iter_mut().find(|slot| slot.is_none()) {
@@ -242,7 +246,11 @@ pub fn has_image_callbacks() -> bool {
 }
 
 /// [`PsSetLoadImageNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetloadimagenotifyroutine).
-pub extern "C" fn PsSetLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
+///
+/// # Safety
+/// `routine` must be a valid `PLOAD_IMAGE_NOTIFY_ROUTINE` function pointer
+/// that remains mapped until removed via [`PsRemoveLoadImageNotifyRoutine`].
+pub unsafe extern "C" fn PsSetLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
     let fresh = NotifySlot::new(routine.addr());
     let mut tables = TABLES.lock();
     match tables.image.iter_mut().find(|slot| slot.is_none()) {

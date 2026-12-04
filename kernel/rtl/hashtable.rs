@@ -65,32 +65,49 @@ unsafe fn free_chunk(chunk: *mut LIST_ENTRY) {
     let _ = unsafe { pool::free(chunk.cast()) };
 }
 
-/// Read the `Directory` behind `table->Directory`.
+/// Run `f` with a shared borrow of `table->Directory` scoped to this call so
+/// shared and mutable directory borrows can never interleave (`EXRTL-7`).
 ///
 /// # Safety
-/// `table` is a live hash table created by `RtlCreateHashTable*`.
-unsafe fn dir_ref<'a>(table: *const RTL_DYNAMIC_HASH_TABLE) -> &'a Directory {
+/// `table` is a live hash table created by `RtlCreateHashTable*`, with no
+/// concurrent mutable borrow of its `Directory`.
+unsafe fn with_dir<R>(table: *const RTL_DYNAMIC_HASH_TABLE, f: impl FnOnce(&Directory) -> R) -> R {
     // SAFETY: per the contract, `Directory` is a live `Box<Directory>` pointer.
-    unsafe { &*(&raw const (*table).Directory).read().cast::<Directory>() }
+    let dir = unsafe { &*(&raw const (*table).Directory).read().cast::<Directory>() };
+    f(dir)
 }
 
-/// Mutably borrow the `Directory` behind `table->Directory`.
+/// Run `f` with an exclusive borrow of `table->Directory` scoped to this call.
 ///
 /// # Safety
 /// `table` is a live hash table and the caller holds exclusive access.
-unsafe fn dir_mut<'a>(table: *mut RTL_DYNAMIC_HASH_TABLE) -> &'a mut Directory {
-    // SAFETY: per the contract.
-    unsafe { &mut *(&raw const (*table).Directory).read().cast::<Directory>() }
+unsafe fn with_dir_mut<R>(
+    table: *mut RTL_DYNAMIC_HASH_TABLE,
+    f: impl FnOnce(&mut Directory) -> R,
+) -> R {
+    // SAFETY: per the contract, `Directory` is a live `Box<Directory>` pointer.
+    let dir = unsafe { &mut *(&raw const (*table).Directory).read().cast::<Directory>() };
+    f(dir)
+}
+
+/// Pointer to the `LIST_ENTRY` head of bucket `index` within `dir`.
+///
+/// # Safety
+/// `index < table.TableSize` so `(chunk, slot)` lies within `dir.chunks`.
+unsafe fn bucket_head_in(dir: &Directory, index: u32) -> *mut LIST_ENTRY {
+    let (chunk, slot) = hashtable::chunk_coords(index);
+    // SAFETY: per the contract, `chunk < dir.chunks.len()` and `slot < CHUNK_SIZE`.
+    unsafe { dir.chunks[chunk].add(slot) }
 }
 
 /// Pointer to the `LIST_ENTRY` head of bucket `index`.
 ///
 /// # Safety
-/// `table` is live and `index < table.TableSize`.
+/// `table` is live, `index < table.TableSize`, and no mutable borrow of
+/// `table->Directory` is active.
 unsafe fn bucket_head(table: *const RTL_DYNAMIC_HASH_TABLE, index: u32) -> *mut LIST_ENTRY {
-    let (chunk, slot) = hashtable::chunk_coords(index);
-    // SAFETY: per the contract, `chunk < dir.chunks.len()` and `slot < CHUNK_SIZE`.
-    unsafe { dir_ref(table).chunks[chunk].add(slot) }
+    // SAFETY: per the contract.
+    unsafe { with_dir(table, |dir| bucket_head_in(dir, index)) }
 }
 
 /// Pointer to the bucket head for `signature`.
@@ -317,22 +334,25 @@ pub unsafe extern "C" fn RtlExpandHashTable(hash_table: *mut RTL_DYNAMIC_HASH_TA
         let Some(step) = hashtable::expand_step(table_size, pivot, divisor_mask) else {
             return 0;
         };
-        let dir = dir_mut(hash_table);
-        while dir.chunks.len() < step.chunks_needed {
-            if dir.chunks.try_reserve_exact(1).is_err() {
-                return 0;
+        let Some((old_head, new_head)) = with_dir_mut(hash_table, |dir| {
+            while dir.chunks.len() < step.chunks_needed {
+                if dir.chunks.try_reserve_exact(1).is_err() {
+                    return None;
+                }
+                let chunk = alloc_chunk()?;
+                dir.chunks.push(chunk);
             }
-            let Some(chunk) = alloc_chunk() else {
-                return 0;
-            };
-            dir.chunks.push(chunk);
-        }
+            Some((
+                bucket_head_in(dir, step.old_bucket),
+                bucket_head_in(dir, step.new_bucket),
+            ))
+        }) else {
+            return 0;
+        };
         (&raw mut (*hash_table).TableSize).write(step.next_table_size);
         (&raw mut (*hash_table).Pivot).write(step.next_pivot);
         (&raw mut (*hash_table).DivisorMask).write(step.next_divisor_mask);
 
-        let old_head = bucket_head(hash_table, step.old_bucket);
-        let new_head = bucket_head(hash_table, step.new_bucket);
         let had_old = bucket_has_entries(old_head);
         let mut cur = (&raw const (*old_head).Flink).read();
         while cur != old_head {
@@ -402,12 +422,13 @@ pub unsafe extern "C" fn RtlContractHashTable(hash_table: *mut RTL_DYNAMIC_HASH_
         (&raw mut (*hash_table).Pivot).write(step.next_pivot);
         (&raw mut (*hash_table).DivisorMask).write(step.next_divisor_mask);
 
-        let dir = dir_mut(hash_table);
-        while dir.chunks.len() > step.chunks_needed {
-            if let Some(chunk) = dir.chunks.pop() {
-                free_chunk(chunk);
+        with_dir_mut(hash_table, |dir| {
+            while dir.chunks.len() > step.chunks_needed {
+                if let Some(chunk) = dir.chunks.pop() {
+                    free_chunk(chunk);
+                }
             }
-        }
+        });
     }
     1
 }

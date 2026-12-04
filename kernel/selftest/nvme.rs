@@ -82,7 +82,9 @@ pub(super) fn verify_ancestry() -> Result<(), &'static str> {
 
     let disk = all
         .iter()
-        .find(|n| n.parent == nvme.pdo && n.instance.to_ascii_uppercase().starts_with("SCSI\\DISK"))
+        .find(|n| {
+            n.parent == nvme.pdo() && n.instance.to_ascii_uppercase().starts_with("SCSI\\DISK")
+        })
         .ok_or("no disk child was enumerated below the NVMe controller")?;
     if disk.state != State::Started {
         kprintln!(
@@ -229,8 +231,8 @@ fn verify_bridge_and_msix() -> Result<(), &'static str> {
         return Err("NVMe BAR0 is outside the PCIe root port hardware MMIO window");
     }
 
-    let pnp_bridge_ranges = engine::assigned_ranges(bridge.pdo);
-    let pnp_nvme_ranges = engine::assigned_ranges(nvme.pdo);
+    let pnp_bridge_ranges = engine::assigned_ranges(bridge.pdo());
+    let pnp_nvme_ranges = engine::assigned_ranges(nvme.pdo());
     let nvme_mem = pnp_nvme_ranges
         .iter()
         .find(|r| r.space == Space::Memory)
@@ -279,7 +281,7 @@ fn verify_bridge_and_msix() -> Result<(), &'static str> {
     // 4. Verify live unmodified stornvme.sys multi-queue MSI-X vectors target
     //    >= 2 distinct CPUs, and execute FAT32 I/O pinned across CPUs to prove
     //    live hardware MSI-X delivery across >= 2 distinct processors.
-    let msgs = io_int::device_messages(nvme.pdo as *mut DEVICE_OBJECT);
+    let msgs = io_int::device_messages(nvme.pdo() as *mut DEVICE_OBJECT);
     if msgs.len() < 2 {
         kprintln!(
             "pci-bridge: NVMe only received {} MSI-X message(s)",

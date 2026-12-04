@@ -38,11 +38,11 @@ pub struct Session {
     /// Total live references: `1` owned by [`SESSIONS`] while member processes
     /// exist (permanently for Session 0), plus `1` per active [`SessionRef`].
     /// `Session` and its `pdpt` are freed only when this count reaches `0`.
-    pub reference_count: AtomicU32,
+    reference_count: AtomicU32,
     pub flags: u32,
     /// Exact `_MM_SESSION_SPACE.SessionId` offset (8).
     pub session_id: u32,
-    pub process_refs: AtomicU32,
+    process_refs: AtomicU32,
     /// Physical address of this session's PDPT frame (installed at x86-64
     /// PML4 slot 498 for every process in this session).
     pub pdpt: u64,
@@ -53,9 +53,27 @@ pub struct Session {
     pub shadow_tables: PushLock<[Option<Arc<ShadowTable>>; 2]>,
     /// Per-session registered Win32k callout routine (`PsEstablishWin32Callouts`),
     /// or `0` if none is established for this session.
-    pub win32_callout: AtomicUsize,
+    win32_callout: AtomicUsize,
     /// Per-session region-backed kernel heaps (`(heap_base, KernelHeap meta ptr)`).
     pub region_heaps: PushLock<Vec<(usize, usize)>>,
+}
+
+impl Session {
+    /// Read the registered Win32k callout routine address for this session (`0` if none).
+    #[inline]
+    pub fn win32_callout(&self) -> usize {
+        self.win32_callout.load(Ordering::Acquire)
+    }
+
+    /// Install the Win32k callout routine address for this session.
+    ///
+    /// # Safety
+    /// `addr` must be `0` or a valid `Win32CalloutFn` code address that remains
+    /// mapped for as long as it is registered.
+    #[inline]
+    pub unsafe fn set_win32_callout(&self, addr: usize) {
+        self.win32_callout.store(addr, Ordering::Release);
+    }
 }
 
 const _: () = {

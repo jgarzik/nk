@@ -260,6 +260,7 @@ fn is_passive_held(id: usize) -> bool {
 /// when the outermost guard drops.
 pub struct RankedMutex {
     mutant: UnsafeCell<MaybeUninit<KMUTANT>>,
+    initialized: core::sync::atomic::AtomicBool,
     rank: PassiveRank,
 }
 
@@ -280,6 +281,7 @@ impl RankedMutex {
     pub const fn new_uninit(rank: PassiveRank) -> Self {
         Self {
             mutant: UnsafeCell::new(MaybeUninit::uninit()),
+            initialized: core::sync::atomic::AtomicBool::new(false),
             rank,
         }
     }
@@ -292,11 +294,19 @@ impl RankedMutex {
     pub unsafe fn init(&self) {
         // SAFETY: per caller contract, single initialization before use.
         unsafe { crate::ke::mutex::KeInitializeMutex(self.mutant.get().cast(), 0) };
+        self.initialized.store(true, Ordering::Release);
     }
 
     /// Acquire the mutex (re-entrant for the current owner), checking
     /// [`PassiveRank`] on the outermost acquisition.
     pub fn lock(&self) -> RankedMutexGuard<'_> {
+        if !self.initialized.load(Ordering::Acquire) {
+            crate::kd::bugcheck(format_args!(
+                "RankedMutex {:?} at {:p} locked before init()",
+                self.rank,
+                self.mutant.get()
+            ));
+        }
         let level = crate::ke::irql::current();
         if level >= crate::ke::irql::DISPATCH_LEVEL {
             crate::kd::bugcheck(format_args!(
@@ -362,6 +372,7 @@ impl Drop for RankedMutexGuard<'_> {
 /// `Thread::held_passive_ranks` at a mandatory [`PassiveRank`].
 pub struct RankedGuardedMutex {
     mutex: UnsafeCell<MaybeUninit<FAST_MUTEX>>,
+    initialized: core::sync::atomic::AtomicBool,
     rank: PassiveRank,
 }
 
@@ -387,6 +398,7 @@ impl RankedGuardedMutex {
     pub const fn new_zeroed(rank: PassiveRank) -> Self {
         Self {
             mutex: UnsafeCell::new(MaybeUninit::zeroed()),
+            initialized: core::sync::atomic::AtomicBool::new(false),
             rank,
         }
     }
@@ -398,6 +410,7 @@ impl RankedGuardedMutex {
     pub unsafe fn init(&self) {
         // SAFETY: per caller contract.
         unsafe { crate::ke::mutex::KeInitializeGuardedMutex(self.mutex.get().cast()) };
+        self.initialized.store(true, Ordering::Release);
     }
 
     /// Acquire the guarded mutex (raising to `APC_LEVEL`) after verifying
@@ -405,6 +418,13 @@ impl RankedGuardedMutex {
     /// lowering after leaving the rank ensures no pending kernel APC delivers
     /// while this lock is still on `Thread::held_passive_ranks`.
     pub fn lock(&self) -> RankedGuardedMutexGuard<'_> {
+        if !self.initialized.load(Ordering::Acquire) {
+            crate::kd::bugcheck(format_args!(
+                "RankedGuardedMutex {:?} at {:p} locked before init()",
+                self.rank,
+                self.mutex.get()
+            ));
+        }
         let level = crate::ke::irql::current();
         if level >= crate::ke::irql::DISPATCH_LEVEL {
             crate::kd::bugcheck(format_args!(

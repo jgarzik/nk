@@ -20,38 +20,56 @@ use nk_ntabi::rtl::{
     GENERIC_EQUAL, GENERIC_GREATER_THAN, GENERIC_LESS_THAN, RTL_GENERIC_TABLE, RTL_SPLAY_LINKS,
 };
 use nk_rtl::generic_table::{self as core_gt, Search};
-use nk_rtl::splay::Links;
 
-struct RawSplayLinks;
+mod adapter {
+    use core::ptr::null_mut;
+    use nk_ntabi::rtl::RTL_SPLAY_LINKS;
+    use nk_rtl::splay::Links;
 
-impl Links for RawSplayLinks {
-    type Node = *mut RTL_SPLAY_LINKS;
-    const NULL: Self::Node = null_mut();
-    fn parent(&self, n: Self::Node) -> Self::Node {
-        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
-        unsafe { (*n).Parent }
+    /// Adapter over live `RTL_SPLAY_LINKS` nodes; constructible only via
+    /// `unsafe fn new` (`EXRTL-1`).
+    pub(super) struct RawSplayLinks(());
+
+    impl RawSplayLinks {
+        /// # Safety
+        /// Every non-null `RTL_SPLAY_LINKS` pointer reachable from the tree
+        /// passed alongside this adapter must be live and writable for the call.
+        pub(super) unsafe fn new() -> Self {
+            Self(())
+        }
     }
-    fn left(&self, n: Self::Node) -> Self::Node {
-        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
-        unsafe { (*n).LeftChild }
-    }
-    fn right(&self, n: Self::Node) -> Self::Node {
-        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
-        unsafe { (*n).RightChild }
-    }
-    fn set_parent(&mut self, n: Self::Node, to: Self::Node) {
-        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
-        unsafe { (*n).Parent = to };
-    }
-    fn set_left(&mut self, n: Self::Node, to: Self::Node) {
-        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
-        unsafe { (*n).LeftChild = to };
-    }
-    fn set_right(&mut self, n: Self::Node, to: Self::Node) {
-        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
-        unsafe { (*n).RightChild = to };
+
+    impl Links for RawSplayLinks {
+        type Node = *mut RTL_SPLAY_LINKS;
+        const NULL: Self::Node = null_mut();
+        fn parent(&self, n: Self::Node) -> Self::Node {
+            // SAFETY: `RawSplayLinks::new` guarantees `n` is a live `RTL_SPLAY_LINKS`.
+            unsafe { (*n).Parent }
+        }
+        fn left(&self, n: Self::Node) -> Self::Node {
+            // SAFETY: as above.
+            unsafe { (*n).LeftChild }
+        }
+        fn right(&self, n: Self::Node) -> Self::Node {
+            // SAFETY: as above.
+            unsafe { (*n).RightChild }
+        }
+        fn set_parent(&mut self, n: Self::Node, to: Self::Node) {
+            // SAFETY: as above.
+            unsafe { (*n).Parent = to };
+        }
+        fn set_left(&mut self, n: Self::Node, to: Self::Node) {
+            // SAFETY: as above.
+            unsafe { (*n).LeftChild = to };
+        }
+        fn set_right(&mut self, n: Self::Node, to: Self::Node) {
+            // SAFETY: as above.
+            unsafe { (*n).RightChild = to };
+        }
     }
 }
+
+use adapter::RawSplayLinks;
 
 /// Header preceding the caller's element inside each `RTL_GENERIC_TABLE` node.
 #[repr(C)]
@@ -123,7 +141,8 @@ unsafe fn find_node(
             return Search::Empty;
         }
         let compare = DriverFn::new((*table).CompareRoutine);
-        core_gt::find_node(&RawSplayLinks, root, |node| {
+        let links = RawSplayLinks::new();
+        core_gt::find_node(&links, root, |node| {
             let res = compare
                 .invoke(
                     [
@@ -187,7 +206,7 @@ pub unsafe extern "C" fn RtlInsertElementGenericTable(
                 .cast::<u8>()
                 .copy_from_nonoverlapping(buffer.cast::<u8>(), buffer_size as usize);
         }
-        let mut links = RawSplayLinks;
+        let mut links = RawSplayLinks::new();
         (*table).TableRoot = core_gt::link_and_splay(&mut links, pos, &raw mut (*raw).splay);
         // Append to `InsertOrderList` tail.
         let head = &raw mut (*table).InsertOrderList;
@@ -328,7 +347,8 @@ pub unsafe extern "C" fn RtlEnumerateGenericTable(
             return null_mut();
         }
         let prev = if restart != 0 { null_mut() } else { root };
-        let next = core_gt::next_in_order(&RawSplayLinks, root, prev);
+        let links = RawSplayLinks::new();
+        let next = core_gt::next_in_order(&links, root, prev);
         if next.is_null() {
             return null_mut();
         }
@@ -357,7 +377,8 @@ pub unsafe extern "C" fn RtlEnumerateGenericTableWithoutSplaying(
             return null_mut();
         }
         let prev = restart_key.read().cast::<RTL_SPLAY_LINKS>();
-        let next = core_gt::next_in_order(&RawSplayLinks, root, prev);
+        let links = RawSplayLinks::new();
+        let next = core_gt::next_in_order(&links, root, prev);
         restart_key.write(next.cast());
         if next.is_null() {
             null_mut()
@@ -488,7 +509,7 @@ pub unsafe extern "C" fn RtlInsertElementGenericTableFull(
                 .cast::<u8>()
                 .copy_from_nonoverlapping(buffer.cast::<u8>(), buffer_size as usize);
         }
-        let mut links = RawSplayLinks;
+        let mut links = RawSplayLinks::new();
         (*table).TableRoot = core_gt::link_and_splay(&mut links, pos, &raw mut (*raw).splay);
         let head = &raw mut (*table).InsertOrderList;
         let tail = (*head).Blink;

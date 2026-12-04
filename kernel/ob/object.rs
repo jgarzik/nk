@@ -1999,6 +1999,16 @@ fn allocate(ty: &'static ObjectType, size: usize, name: Option<&[u16]>) -> Optio
     }
 }
 
+/// True if `body` was allocated with [`create_named`] (carries an
+/// `OBJECT_HEADER_NAME_INFO` prefix).
+///
+/// # Safety
+/// `body` is a live OB object body.
+pub unsafe fn has_name_info(body: *mut u8) -> bool {
+    // SAFETY: per the contract.
+    unsafe { !name_info(body).is_null() }
+}
+
 /// Record that a named object is now in `directory` (a directory
 /// object), which it holds a reference to for as long as it is there,
 /// as on Windows: a directory outlives its name while it has entries.

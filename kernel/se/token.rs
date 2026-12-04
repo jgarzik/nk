@@ -370,10 +370,11 @@ unsafe fn filter_token_core(
 }
 
 /// # Safety
-/// `existing_token` is a live referenced token object; `new_token` is writable.
+/// `existing_token` is a live referenced token object (or pseudo-token, which is
+/// rejected with `STATUS_INVALID_PARAMETER`); `new_token` is writable.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn SeFilterToken(
-    existing_token: *mut TokenBody,
+    existing_token: *mut DriverToken,
     flags: u32,
     sids_to_disable: *const c_void,
     privileges_to_delete: *const c_void,
@@ -383,11 +384,15 @@ pub unsafe extern "C" fn SeFilterToken(
     if existing_token.is_null() || new_token.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; `existing_token` is a live `TOKEN_TYPE` object
-    // and `SeFilterToken` is a kernel-mode DDI.
+    // SAFETY: per the contract; classify before forming `&TokenBody` (`PSSE-4`).
+    let Some(TokenKind::Real(existing)) = (unsafe { DriverToken::classify(existing_token) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // SAFETY: `existing` is a verified `TOKEN_TYPE` body and `SeFilterToken`
+    // is a kernel-mode DDI.
     let body = match unsafe {
         filter_token_core(
-            &*existing_token,
+            existing,
             flags,
             sids_to_disable,
             privileges_to_delete,
@@ -1216,7 +1221,7 @@ pub fn anonymous() -> *mut TokenBody {
 ///
 /// # Safety
 /// `context` is readable for a `SECURITY_SUBJECT_CONTEXT`.
-unsafe fn tokens(context: *const SECURITY_SUBJECT_CONTEXT) -> (*mut TokenBody, *mut TokenBody) {
+unsafe fn tokens(context: *const SECURITY_SUBJECT_CONTEXT) -> (*mut DriverToken, *mut DriverToken) {
     // SAFETY: per the contract.
     unsafe {
         (
@@ -1227,7 +1232,8 @@ unsafe fn tokens(context: *const SECURITY_SUBJECT_CONTEXT) -> (*mut TokenBody, *
 }
 
 /// The live token object body a captured subject acts with: the client's if
-/// it has one, else the primary.
+/// it has one, else the primary. Classifies via [`DriverToken::classify`] so
+/// pseudo-tokens or invalid pointers never materialize `&TokenBody` (`PSSE-4`).
 ///
 /// # Safety
 /// `context` is a captured subject context, not released: its tokens are
@@ -1239,7 +1245,10 @@ pub unsafe fn effective_body<'a>(
     unsafe {
         let (client, primary) = tokens(context);
         let ptr = if client.is_null() { primary } else { client };
-        if ptr.is_null() { None } else { Some(&*ptr) }
+        match DriverToken::classify(ptr)? {
+            TokenKind::Real(tb) => Some(tb),
+            TokenKind::AccessInfo(_) => None,
+        }
     }
 }
 
