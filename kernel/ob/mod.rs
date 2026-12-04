@@ -1185,6 +1185,90 @@ pub fn create_directory_with_sd(
 /// Like [`create_directory_with_sd`], enforcing `OBJ_PERMANENT` privilege and
 /// parent `DIRECTORY_CREATE_SUBDIRECTORY` / `DIRECTORY_TRAVERSE` checks for
 /// `UserMode` callers (`SEC-3`).
+/// Create a directory object and return a typed [`ObRef`] (name-pinned when
+/// `open_if` matched an existing entry).
+pub(super) fn create_directory_with_sd_ref(
+    start: Option<*mut u8>,
+    path: &[u16],
+    permanent: bool,
+    open_if: bool,
+    sd: Option<&[u8]>,
+    mode: crate::svc::capture::PreviousMode,
+) -> Result<(ObRef<object::DirectoryBody>, bool), NTSTATUS> {
+    check_namespace_create(start, path, true, permanent, open_if, mode.as_i8())?;
+    let body = if path.is_empty() {
+        object::create(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE)
+    } else {
+        object::create_named(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE, leaf(path))
+    }
+    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    // SAFETY: fresh `DIRECTORY_TYPE` object with one caller reference.
+    let created = unsafe { ObRef::<object::DirectoryBody>::adopt_typed(body.cast()) };
+    if let Some(bytes) = sd {
+        // SAFETY: `created` is a freshly created directory object not yet visible
+        // in the namespace; attach its security descriptor before insertion.
+        if !unsafe { security::set(created.as_ptr().cast(), bytes) } {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+    }
+    let mut ns = NAMESPACE.lock();
+    if path.is_empty() {
+        let dir = ns.tree.new_directory().map_err(status)?;
+        if !record(&mut ns, dir, body) {
+            let _ = ns.tree.release(dir);
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        // SAFETY: the object made above.
+        unsafe { object::set_permanent(body, permanent) };
+        return Ok((created, false));
+    }
+    let start = match start {
+        None => None,
+        Some(object) => Some(dir_of(&ns, object).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
+    };
+    match ns.tree.create_directory(start, path, OPTIONS) {
+        Ok(dir) => {
+            if !record(&mut ns, dir, body) {
+                ns.tree.detach(dir);
+                let _ = ns.tree.release(dir);
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
+            }
+            let parent = ns
+                .tree
+                .parent(dir)
+                .map_or(core::ptr::null_mut(), |parent| directory(&ns, parent));
+            // SAFETY: the object made above, named now: the name holds a
+            // reference to it, and it one to the directory it is in.
+            unsafe {
+                object::set_permanent(body, permanent);
+                object::reference(body);
+                object::entered(body, parent);
+            }
+            Ok((created, false))
+        }
+        Err(Error::Collision) if open_if => {
+            let outcome = ns.tree.lookup(start, path, OPTIONS).map_err(status)?;
+            match outcome.found {
+                Found::Directory(dir) if outcome.remainder.is_empty() => {
+                    let existing = directory(&ns, dir);
+                    // SAFETY: a directory in the namespace is live under
+                    // `NAMESPACE.lock()`; pin its name until the caller opens a
+                    // handle or drops the reference.
+                    let pinned = unsafe { ObRef::new_name_pinned(existing) };
+                    drop(ns);
+                    drop(created);
+                    match pinned.downcast::<object::DirectoryBody>() {
+                        Ok(typed) => Ok((typed, true)),
+                        Err(_) => Err(STATUS_OBJECT_TYPE_MISMATCH),
+                    }
+                }
+                _ => Err(STATUS_OBJECT_TYPE_MISMATCH),
+            }
+        }
+        Err(error) => Err(status(error)),
+    }
+}
+
 pub fn create_directory_with_sd_as(
     start: Option<*mut u8>,
     path: &[u16],
@@ -1193,84 +1277,15 @@ pub fn create_directory_with_sd_as(
     sd: Option<&[u8]>,
     mode: i8,
 ) -> Result<(*mut u8, bool), NTSTATUS> {
-    check_namespace_create(start, path, true, permanent, open_if, mode)?;
-    let body = if path.is_empty() {
-        object::create(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE)
-    } else {
-        object::create_named(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE, leaf(path))
-    }
-    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    if let Some(bytes) = sd {
-        // SAFETY: `body` is a freshly created directory object not yet visible
-        // in the namespace; attach its security descriptor before insertion.
-        if !unsafe { security::set(body, bytes) } {
-            // SAFETY: releasing the only reference to `body`.
-            unsafe { object::dereference(body) };
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
-        }
-    }
-    let made = (|| {
-        let mut ns = NAMESPACE.lock();
-        if path.is_empty() {
-            let dir = ns.tree.new_directory().map_err(status)?;
-            if !record(&mut ns, dir, body) {
-                let _ = ns.tree.release(dir);
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
-            }
-            // SAFETY: the object made above.
-            unsafe { object::set_permanent(body, permanent) };
-            return Ok((body, false));
-        }
-        let start = match start {
-            None => None,
-            Some(object) => Some(dir_of(&ns, object).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
-        };
-        match ns.tree.create_directory(start, path, OPTIONS) {
-            Ok(dir) => {
-                if !record(&mut ns, dir, body) {
-                    ns.tree.detach(dir);
-                    let _ = ns.tree.release(dir);
-                    return Err(STATUS_INSUFFICIENT_RESOURCES);
-                }
-                let parent = ns
-                    .tree
-                    .parent(dir)
-                    .map_or(core::ptr::null_mut(), |parent| directory(&ns, parent));
-                // SAFETY: the object made above, named now: the name
-                // holds a reference to it, and it one to the directory
-                // it is in.
-                unsafe {
-                    object::set_permanent(body, permanent);
-                    object::reference(body);
-                    object::entered(body, parent);
-                }
-                Ok((body, false))
-            }
-            Err(Error::Collision) if open_if => {
-                let outcome = ns.tree.lookup(start, path, OPTIONS).map_err(status)?;
-                match outcome.found {
-                    Found::Directory(dir) if outcome.remainder.is_empty() => {
-                        let existing = directory(&ns, dir);
-                        // SAFETY: a directory that has a name, or is
-                        // the root, is alive under this lock.
-                        unsafe { object::reference(existing) };
-                        Ok((existing, true))
-                    }
-                    _ => Err(STATUS_OBJECT_TYPE_MISMATCH),
-                }
-            }
-            Err(error) => Err(status(error)),
-        }
-    })();
-    match made {
-        Ok((made, false)) => Ok((made, false)),
-        other => {
-            // SAFETY: the new object was not used: its only reference,
-            // given up with the lock released.
-            unsafe { object::dereference(body) };
-            other
-        }
-    }
+    let (held, existed) = create_directory_with_sd_ref(
+        start,
+        path,
+        permanent,
+        open_if,
+        sd,
+        crate::svc::capture::PreviousMode::from_raw(mode),
+    )?;
+    Ok((held.into_typed_raw().cast(), existed))
 }
 
 /// Pre-existing named object returned by [`insert_named_typed`] when
@@ -1361,14 +1376,15 @@ pub fn insert_named_typed<T: object::TypedBody>(
     }
 }
 
-/// Internal helper for [`insert_named_typed`] and [`insert_named_as`]: inserts
-/// `body` or, on `OBJ_OPENIF` collision, returns a name-pinned [`ObRef`] to the
-/// existing entry while `NAMESPACE` is still held.
+/// Insert `body` into the object namespace or, on `OBJ_OPENIF` collision,
+/// return a name-pinned [`ObRef`] to the existing entry while `NAMESPACE` is
+/// still held so a concurrent last-handle close cannot unlink it before the
+/// caller completes access checking and handle insertion.
 ///
 /// # Safety
 /// `body` is a live object of type `ty` allocated via `object::create` or
 /// `object::create_named`.
-unsafe fn insert_named_ref(
+pub(super) unsafe fn insert_named_ref(
     start: Option<*mut u8>,
     path: &[u16],
     body: *mut u8,
@@ -1425,39 +1441,6 @@ unsafe fn insert_named_ref(
     }
 }
 
-/// Like [`insert_named`], enforcing `OBJ_PERMANENT` privilege and parent
-/// `DIRECTORY_CREATE_OBJECT` / `DIRECTORY_TRAVERSE` checks for `UserMode`
-/// callers.
-///
-/// # Safety
-/// `body` is a live object of type `ty` allocated via `object::create` or
-/// `object::create_named`.
-pub unsafe fn insert_named_as(
-    start: Option<*mut u8>,
-    path: &[u16],
-    body: *mut u8,
-    ty: &object::ObjectType,
-    permanent: bool,
-    open_if: bool,
-    mode: i8,
-) -> Result<(*mut u8, bool), NTSTATUS> {
-    // SAFETY: per caller contract.
-    match unsafe {
-        insert_named_ref(
-            start,
-            path,
-            body,
-            ty,
-            permanent,
-            open_if,
-            crate::svc::capture::PreviousMode::from_raw(mode),
-        )
-    }? {
-        Some(existing) => Ok((existing.into_raw(), true)),
-        None => Ok((body, false)),
-    }
-}
-
 /// If the name is taken the creation fails, unless `open_if`
 /// (`OBJ_OPENIF`) and an event has it: that event is then the result.
 /// Returns the event with a reference for the caller, and whether it
@@ -1511,6 +1494,91 @@ pub fn create_event_with_sd(
 
 /// Like [`create_event_with_sd`], enforcing `SeCreatePermanentPrivilege` and
 /// parent directory DACL checks when `mode == UserMode` (`SEC-3`).
+/// Create an event object and return a typed [`ObRef`] (name-pinned when
+/// `open_if` matched an existing entry).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn create_event_with_sd_ref(
+    start: Option<*mut u8>,
+    path: &[u16],
+    permanent: bool,
+    exclusive: bool,
+    open_if: bool,
+    event_type: u32,
+    initial_state: u8,
+    sd: Option<&[u8]>,
+    mode: crate::svc::capture::PreviousMode,
+) -> Result<(ObRef<KEVENT>, bool), NTSTATUS> {
+    check_namespace_create(start, path, false, permanent, open_if, mode.as_i8())?;
+    let body = if path.is_empty() {
+        object::create(&object::EVENT_TYPE, size_of::<KEVENT>())
+    } else {
+        object::create_named(&object::EVENT_TYPE, size_of::<KEVENT>(), leaf(path))
+    }
+    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    // SAFETY: fresh storage of an event's size, initialised before
+    // anything else can see it; adopt creation reference into `ObRef`.
+    let created = unsafe {
+        crate::ke::wait::KeInitializeEvent(body.cast(), event_type, initial_state);
+        if exclusive {
+            object::set_exclusive(body, crate::ps::process::current_process_seq());
+        }
+        ObRef::<KEVENT>::adopt_typed(body.cast())
+    };
+    if let Some(bytes) = sd {
+        // SAFETY: `created` is a freshly created event not yet visible in the
+        // namespace; attach its security descriptor before insertion.
+        if !unsafe { security::set(created.as_ptr().cast(), bytes) } {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+    }
+    if path.is_empty() {
+        return Ok((created, false));
+    }
+    let mut ns = NAMESPACE.lock();
+    let start = match start {
+        None => None,
+        Some(object) => Some(dir_of(&ns, object).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
+    };
+    match ns
+        .tree
+        .insert_object(start, path, OPTIONS, Entry::owned(body))
+    {
+        Ok(dir) => {
+            let parent = directory(&ns, dir);
+            // SAFETY: the object made above, named now: the name holds a
+            // reference to it, and it one to the directory it is in.
+            unsafe {
+                object::set_permanent(body, permanent);
+                object::reference(body);
+                object::entered(body, parent);
+            }
+            Ok((created, false))
+        }
+        Err(Error::Collision) if open_if => {
+            let outcome = ns.tree.lookup(start, path, OPTIONS).map_err(status)?;
+            match outcome.found {
+                Found::Object(&Entry(existing, _)) if outcome.remainder.is_empty() => {
+                    // SAFETY: an object in the namespace is live under
+                    // `NAMESPACE.lock()`; pin its name until the caller opens a
+                    // handle or drops the reference.
+                    let pinned = unsafe {
+                        core::ptr::eq(object::type_of(existing), &raw const object::EVENT_TYPE)
+                            .then(|| ObRef::new_name_pinned(existing))
+                    };
+                    drop(ns);
+                    drop(created);
+                    match pinned.and_then(|r| r.downcast::<KEVENT>().ok()) {
+                        Some(typed) => Ok((typed, true)),
+                        None => Err(STATUS_OBJECT_TYPE_MISMATCH),
+                    }
+                }
+                _ => Err(STATUS_OBJECT_TYPE_MISMATCH),
+            }
+        }
+        Err(error) => Err(status(error)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn create_event_with_sd_as(
     start: Option<*mut u8>,
@@ -1523,86 +1591,18 @@ pub fn create_event_with_sd_as(
     sd: Option<&[u8]>,
     mode: i8,
 ) -> Result<(*mut u8, bool), NTSTATUS> {
-    check_namespace_create(start, path, false, permanent, open_if, mode)?;
-    let body = if path.is_empty() {
-        object::create(&object::EVENT_TYPE, size_of::<KEVENT>())
-    } else {
-        object::create_named(&object::EVENT_TYPE, size_of::<KEVENT>(), leaf(path))
-    }
-    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    // SAFETY: fresh storage of an event's size, initialised before
-    // anything else can see it.
-    unsafe { crate::ke::wait::KeInitializeEvent(body.cast(), event_type, initial_state) };
-    if exclusive {
-        // SAFETY: `body` is a freshly created event not yet visible in the namespace.
-        unsafe { object::set_exclusive(body, crate::ps::process::current_process_seq()) };
-    }
-    if let Some(bytes) = sd {
-        // SAFETY: `body` is a freshly created event not yet visible in the
-        // namespace; attach its security descriptor before insertion.
-        if !unsafe { security::set(body, bytes) } {
-            // SAFETY: releasing the only reference to `body`.
-            unsafe { object::dereference(body) };
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
-        }
-    }
-    if path.is_empty() {
-        return Ok((body, false));
-    }
-    let made = (|| {
-        let mut ns = NAMESPACE.lock();
-        let start = match start {
-            None => None,
-            Some(object) => Some(dir_of(&ns, object).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
-        };
-        match ns
-            .tree
-            .insert_object(start, path, OPTIONS, Entry::owned(body))
-        {
-            Ok(dir) => {
-                let parent = directory(&ns, dir);
-                // SAFETY: the object made above, named now: the name
-                // holds a reference to it, and it one to the directory
-                // it is in.
-                unsafe {
-                    object::set_permanent(body, permanent);
-                    object::reference(body);
-                    object::entered(body, parent);
-                }
-                Ok((body, false))
-            }
-            Err(Error::Collision) if open_if => {
-                let outcome = ns.tree.lookup(start, path, OPTIONS).map_err(status)?;
-                match outcome.found {
-                    Found::Object(&Entry(existing, _)) if outcome.remainder.is_empty() => {
-                        // SAFETY: an object in the namespace is live under
-                        // this lock.
-                        let is_event = unsafe {
-                            core::ptr::eq(object::type_of(existing), &raw const object::EVENT_TYPE)
-                        };
-                        if is_event {
-                            // SAFETY: as above.
-                            unsafe { object::reference(existing) };
-                            Ok((existing, true))
-                        } else {
-                            Err(STATUS_OBJECT_TYPE_MISMATCH)
-                        }
-                    }
-                    _ => Err(STATUS_OBJECT_TYPE_MISMATCH),
-                }
-            }
-            Err(error) => Err(status(error)),
-        }
-    })();
-    match made {
-        Ok((made, false)) => Ok((made, false)),
-        other => {
-            // SAFETY: the new object was not used: its only reference,
-            // given up with the lock released.
-            unsafe { object::dereference(body) };
-            other
-        }
-    }
+    let (held, existed) = create_event_with_sd_ref(
+        start,
+        path,
+        permanent,
+        exclusive,
+        open_if,
+        event_type,
+        initial_state,
+        sd,
+        crate::svc::capture::PreviousMode::from_raw(mode),
+    )?;
+    Ok((held.into_typed_raw().cast(), existed))
 }
 
 /// A temporary directory with no handle open loses its name: no path
@@ -2786,7 +2786,112 @@ mod embedded_tests {
                         }
                         Err("deferred name-cleanup queue dropped pending checks under burst")
                     } else {
-                        Ok(())
+                        // Verify `create_event_with_sd_ref` and `insert_named_ref`
+                        // keep existing temporary objects name-pinned on `OBJ_OPENIF`
+                        // collisions until the returned `ObRef` drops.
+                        let p_ev = wide("\\KernelObjects\\NkOpenIfPinEv");
+                        let Ok((ev1, false)) = create_event_with_sd_ref(
+                            None,
+                            &p_ev,
+                            false,
+                            false,
+                            false,
+                            0,
+                            0,
+                            None,
+                            crate::svc::capture::PreviousMode::Kernel,
+                        ) else {
+                            return Err("openif-pin test: create_event_with_sd_ref failed");
+                        };
+                        let Ok(h_ev) = handle::open(ev1.as_ptr().cast(), 0) else {
+                            remove(ev1.as_ptr().cast());
+                            return Err("openif-pin test: handle::open failed");
+                        };
+                        drop(ev1);
+                        let Ok((ev_pin, true)) = create_event_with_sd_ref(
+                            None,
+                            &p_ev,
+                            false,
+                            false,
+                            true,
+                            0,
+                            0,
+                            None,
+                            crate::svc::capture::PreviousMode::Kernel,
+                        ) else {
+                            let _ = handle::close(h_ev);
+                            return Err("openif-pin test: OBJ_OPENIF event collision failed");
+                        };
+                        let _ = handle::close(h_ev);
+                        let still_ev = NAMESPACE.lock().tree.lookup(None, &p_ev, OPTIONS).is_ok();
+                        drop(ev_pin);
+                        let gone_ev = NAMESPACE.lock().tree.lookup(None, &p_ev, OPTIONS).is_err();
+                        if !still_ev || !gone_ev {
+                            return Err(
+                                "create_event_with_sd_ref OBJ_OPENIF did not pin existing name",
+                            );
+                        }
+
+                        // Same check for `insert_named_ref` (used by Mutant / ObInsertObject).
+                        let p_ins = wide("\\KernelObjects\\NkOpenIfPinIns");
+                        let Some(raw1) = object::create_named(
+                            &object::EVENT_TYPE,
+                            size_of::<KEVENT>(),
+                            leaf(&p_ins),
+                        ) else {
+                            return Err("openif-pin test: create_named 1 failed");
+                        };
+                        crate::ke::wait::KeInitializeEvent(raw1.cast(), 0, 0);
+                        let Ok(None) = insert_named_ref(
+                            None,
+                            &p_ins,
+                            raw1,
+                            &object::EVENT_TYPE,
+                            false,
+                            false,
+                            crate::svc::capture::PreviousMode::Kernel,
+                        ) else {
+                            object::dereference(raw1);
+                            return Err("openif-pin test: initial insert_named_ref failed");
+                        };
+                        let Ok(h_ins) = handle::open(raw1, 0) else {
+                            remove(raw1);
+                            object::dereference(raw1);
+                            return Err("openif-pin test: handle::open 2 failed");
+                        };
+                        object::dereference(raw1);
+                        let Some(raw2) = object::create_named(
+                            &object::EVENT_TYPE,
+                            size_of::<KEVENT>(),
+                            leaf(&p_ins),
+                        ) else {
+                            let _ = handle::close(h_ins);
+                            return Err("openif-pin test: create_named 2 failed");
+                        };
+                        crate::ke::wait::KeInitializeEvent(raw2.cast(), 0, 0);
+                        let Ok(Some(ins_pin)) = insert_named_ref(
+                            None,
+                            &p_ins,
+                            raw2,
+                            &object::EVENT_TYPE,
+                            false,
+                            true,
+                            crate::svc::capture::PreviousMode::Kernel,
+                        ) else {
+                            object::dereference(raw2);
+                            let _ = handle::close(h_ins);
+                            return Err("openif-pin test: OBJ_OPENIF insert_named_ref failed");
+                        };
+                        object::dereference(raw2);
+                        let _ = handle::close(h_ins);
+                        let still_ins = NAMESPACE.lock().tree.lookup(None, &p_ins, OPTIONS).is_ok();
+                        drop(ins_pin);
+                        let gone_ins = NAMESPACE.lock().tree.lookup(None, &p_ins, OPTIONS).is_err();
+                        if !still_ins || !gone_ins {
+                            Err("insert_named_ref OBJ_OPENIF did not pin existing name")
+                        } else {
+                            Ok(())
+                        }
                     }
                 }
             };

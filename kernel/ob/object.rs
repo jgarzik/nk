@@ -2565,25 +2565,27 @@ pub unsafe extern "C" fn ObInsertObject(
         }
     }
 
-    let (target, existed) = if path.is_empty() {
+    let existing_ref: Option<ObRef> = if path.is_empty() {
         drop(start);
-        (body, false)
+        None
     } else {
-        // SAFETY: `body` is a live object of type `ty` created via `create_named`.
+        // SAFETY: `body` is a live object of type `ty` created via `create_named`;
+        // keep any `OBJ_OPENIF` match name-pinned through access checking and
+        // handle insertion.
         let inserted = unsafe {
-            super::insert_named_as(
+            super::insert_named_ref(
                 start.as_ref().map(ObRef::body),
                 &path,
                 body,
                 ty,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
-                probe_mode,
+                crate::svc::capture::PreviousMode::from_raw(probe_mode),
             )
         };
         drop(start);
         match inserted {
-            Ok(pair) => pair,
+            Ok(existing) => existing,
             Err(st) => {
                 if crate::kd::trace_miss() {
                     crate::kd::print(format_args!(
@@ -2598,20 +2600,22 @@ pub unsafe extern "C" fn ObInsertObject(
             }
         }
     };
+    let (target, existed) = match &existing_ref {
+        Some(existing) => (existing.body, true),
+        None => (body, false),
+    };
 
     // Enforce SD / OBJ_EXCLUSIVE access check when `OBJ_OPENIF` opened an
     // existing object, and resolve generic rights for newly created handles (OB-1).
     let granted = if existed {
         let force_check = (attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0;
-        // SAFETY: `target` is live (referenced by `insert_named_as`).
+        // SAFETY: `target` is live and name-pinned by `existing_ref`.
         match unsafe { super::check_access(target, desired_access, probe_mode, force_check) } {
             Ok(g) => g,
             Err(st) => {
-                // SAFETY: drop temporary lookup reference on `existing` and creator ref on `body`.
-                unsafe {
-                    dereference(target);
-                    dereference(body);
-                }
+                drop(existing_ref);
+                // SAFETY: consume creator's reference on `body`.
+                unsafe { dereference(body) };
                 return st;
             }
         }
@@ -2620,7 +2624,7 @@ pub unsafe extern "C" fn ObInsertObject(
     };
 
     for _ in 0..object_pointer_bias {
-        // SAFETY: `target` is live (held by `body` or `insert_named` ref).
+        // SAFETY: `target` is live (held by `body` or `existing_ref`).
         unsafe { reference(target) };
     }
     if !new_object.is_null() {
@@ -2629,7 +2633,7 @@ pub unsafe extern "C" fn ObInsertObject(
     }
     if !handle.is_null() {
         let kernel_handle = super::handle::is_kernel_handle_open(probe_mode, attributes);
-        // SAFETY: `target` is live.
+        // SAFETY: `target` is live (and name-pinned while `existing_ref` is held).
         let opened = unsafe {
             super::handle::open_with(
                 target,
@@ -2656,8 +2660,7 @@ pub unsafe extern "C" fn ObInsertObject(
                     unsafe { new_object.write_unaligned(core::ptr::null_mut()) };
                 }
                 if existed {
-                    // SAFETY: drop temporary lookup reference on `existing`.
-                    unsafe { dereference(target) };
+                    drop(existing_ref);
                 } else if !path.is_empty() {
                     // Undo namespace publication of the newly inserted object;
                     // `ob::remove` releases the directory and namespace-owned
@@ -2674,10 +2677,7 @@ pub unsafe extern "C" fn ObInsertObject(
             }
         }
     }
-    if existed {
-        // SAFETY: drop temporary lookup reference on `existing`.
-        unsafe { dereference(target) };
-    }
+    drop(existing_ref);
     // SAFETY: always consume creator's reference on `object`.
     unsafe { dereference(body) };
     if existed {

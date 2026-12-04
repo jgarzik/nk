@@ -100,43 +100,40 @@ pub(crate) fn create_directory_object(
                     return Err(status);
                 }
             };
-            let made = super::create_directory_with_sd_as(
+            let made = super::create_directory_with_sd_ref(
                 start.as_ref().map(ObRef::body),
                 &name,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
                 sd_bytes.as_deref(),
-                mode,
+                rq.mode(),
             );
             drop(start);
-            let (body, existed) = match made {
+            let (held, existed) = match made {
                 Ok(made) => made,
                 Err(status) => {
                     let _ = directory_handle.write(Handle::NULL);
                     return Err(status);
                 }
             };
-            // SAFETY: `create_directory_with_sd_as` returned one caller reference
-            // to a live `DIRECTORY_TYPE` object.
-            let (held, granted) = unsafe {
-                let held = ObRef::<object::DirectoryBody>::adopt_typed(body.cast());
-                let granted = if existed {
-                    match super::check_access(
+            let granted = if existed {
+                // SAFETY: `held` keeps the directory alive (and name-pinned).
+                match unsafe {
+                    super::check_access(
                         held.as_ptr().cast(),
                         desired_access,
                         mode,
                         attributes & OBJ_FORCE_ACCESS_CHECK != 0,
-                    ) {
-                        Ok(g) => g,
-                        Err(status) => {
-                            let _ = directory_handle.write(Handle::NULL);
-                            return Err(status);
-                        }
+                    )
+                } {
+                    Ok(g) => g,
+                    Err(status) => {
+                        let _ = directory_handle.write(Handle::NULL);
+                        return Err(status);
                     }
-                } else {
-                    object::DIRECTORY_TYPE.resolve_access(desired_access)
-                };
-                (held, granted)
+                }
+            } else {
+                object::DIRECTORY_TYPE.resolve_access(desired_access)
             };
             (held, existed, granted)
         }

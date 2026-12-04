@@ -79,7 +79,7 @@ pub(crate) fn create_event(
     let (held, existed, granted) = match assigned_sd {
         Ok(sd_bytes) => {
             let start = super::resolve_namespace_root(root, name.is_empty(), mode)?;
-            let made = super::create_event_with_sd_as(
+            let made = super::create_event_with_sd_ref(
                 start.as_ref().map(ObRef::body),
                 &name,
                 attributes & OBJ_PERMANENT != 0,
@@ -88,26 +88,23 @@ pub(crate) fn create_event(
                 event_type,
                 initial_state,
                 sd_bytes.as_deref(),
-                mode,
+                rq.mode(),
             );
             drop(start);
-            let (body, existed) = made?;
-            // SAFETY: `create_event_with_sd_as` returned one caller reference
-            // to a live `EVENT_TYPE` (`KEVENT`) object; `check_access` enforces
-            // both `OBJ_EXCLUSIVE` and the object's DACL.
-            let (held, granted) = unsafe {
-                let held = ObRef::<nk_ntabi::ke::KEVENT>::adopt_typed(body.cast());
-                let granted = if existed {
+            let (held, existed) = made?;
+            let granted = if existed {
+                // SAFETY: `held` keeps the event alive (and pinned if `existed`);
+                // `check_access` enforces `OBJ_EXCLUSIVE` and the object's DACL.
+                unsafe {
                     super::check_access(
                         held.as_ptr().cast(),
                         desired_access,
                         mode,
                         attributes & OBJ_FORCE_ACCESS_CHECK != 0,
-                    )?
-                } else {
-                    object::EVENT_TYPE.resolve_access(desired_access)
-                };
-                (held, granted)
+                    )
+                }?
+            } else {
+                object::EVENT_TYPE.resolve_access(desired_access)
             };
             (held, existed, granted)
         }
@@ -515,85 +512,86 @@ pub(crate) fn create_mutant(
         // SAFETY: `body` is a freshly created mutant not yet visible in the namespace (OB-5).
         unsafe { object::set_exclusive(body, crate::ps::process::current_process_seq()) };
     }
-    let (final_body, existed) = if name.is_empty() {
-        (body, false)
+    // SAFETY: `body` is a fresh `MUTANT_TYPE` object with one caller reference.
+    let created = unsafe { ObRef::adopt_typed(body.cast::<nk_ntabi::ke::KMUTANT>()) };
+    let (final_ob, existed) = if name.is_empty() {
+        (created, false)
     } else {
-        // SAFETY: `body` is a fresh named `MUTANT_TYPE` object.
+        // SAFETY: `created` is a fresh named `MUTANT_TYPE` object; keep any
+        // `OBJ_OPENIF` match name-pinned through access check and handle open.
         match unsafe {
-            super::insert_named_as(
+            super::insert_named_ref(
                 start.as_ref().map(ObRef::body),
                 &name,
-                body,
+                created.as_ptr().cast(),
                 &object::MUTANT_TYPE,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
-                mode,
+                rq.mode(),
             )
         } {
-            Ok((b, ex)) => {
-                if ex {
-                    // Existing object returned; release initial ownership if we took it on `body`.
-                    if initial_owner != 0 {
-                        // SAFETY: `body` was initialized above.
-                        let _ = unsafe { crate::ke::mutex::try_release_mutant(body.cast()) };
-                    }
-                    // SAFETY: `body` was not inserted.
-                    unsafe { object::dereference(body) };
+            Ok(None) => (created, false),
+            Ok(Some(existing)) => {
+                // Existing object returned; release initial ownership on our unused mutant before dropping it.
+                if initial_owner != 0 {
+                    // SAFETY: `created` was initialized above.
+                    let _ = unsafe { crate::ke::mutex::try_release_mutant(created.as_ptr()) };
                 }
-                (b, ex)
+                drop(created);
+                match existing.downcast::<nk_ntabi::ke::KMUTANT>() {
+                    Ok(typed) => (typed, true),
+                    Err(_) => return Err(STATUS_OBJECT_TYPE_MISMATCH),
+                }
             }
             Err(st) => {
                 if initial_owner != 0 {
-                    // SAFETY: `body` was initialized above.
-                    let _ = unsafe { crate::ke::mutex::try_release_mutant(body.cast()) };
+                    // SAFETY: `created` was initialized above.
+                    let _ = unsafe { crate::ke::mutex::try_release_mutant(created.as_ptr()) };
                 }
-                // SAFETY: `body` was not inserted.
-                unsafe { object::dereference(body) };
+                drop(created);
                 return Err(st);
             }
         }
     };
     let granted = if existed {
-        // SAFETY: `final_body` is a live referenced mutant.
-        match unsafe {
+        // SAFETY: `final_ob` keeps the mutant alive and name-pinned.
+        unsafe {
             super::check_access(
-                final_body,
+                final_ob.as_ptr().cast(),
                 desired_access,
                 mode,
                 attributes & OBJ_FORCE_ACCESS_CHECK != 0,
             )
-        } {
-            Ok(g) => g,
-            Err(st) => {
-                // SAFETY: releasing our reference.
-                unsafe { object::dereference(final_body) };
-                return Err(st);
-            }
-        }
+        }?
     } else {
         object::MUTANT_TYPE.resolve_access(desired_access)
     };
     drop(start);
     let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
-    // SAFETY: `final_body` carries one caller reference.
-    let h = unsafe {
-        let opened = handle::open_with(
-            final_body,
-            granted,
-            Attributes {
-                inherit: attributes & OBJ_INHERIT != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        );
-        if opened.is_err() && !existed && !name.is_empty() {
-            super::make_temporary(final_body);
+    // Keep `final_ob` (and any lookup `name_pin`) alive across `handle::open_typed`.
+    let h = handle::open_typed(
+        &final_ob,
+        granted,
+        Attributes {
+            inherit: attributes & OBJ_INHERIT != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    );
+    if h.is_err() && !existed {
+        if initial_owner != 0 {
+            // SAFETY: release initial ownership on the unused mutant.
+            let _ = unsafe { crate::ke::mutex::try_release_mutant(final_ob.as_ptr()) };
         }
-        object::dereference(final_body);
-        opened
-    }?;
-    if let Err(st) = mutant_handle.write(Handle::from_u64(h)) {
-        let _ = handle::close_for(h, rq.handle_mode());
+        if !name.is_empty() {
+            // SAFETY: `final_ob` keeps the newly created mutant alive.
+            unsafe { super::make_temporary(final_ob.as_ptr().cast()) };
+        }
+    }
+    drop(final_ob);
+    let h = h?;
+    if let Err(st) = mutant_handle.write(h) {
+        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
         return Err(st);
     }
     Ok(if existed {
@@ -781,76 +779,45 @@ pub(crate) fn create_semaphore(
         // SAFETY: `body` is a freshly created semaphore not yet visible in the namespace (OB-5).
         unsafe { object::set_exclusive(body, crate::ps::process::current_process_seq()) };
     }
-    let (final_body, existed) = if name.is_empty() {
-        (body, false)
+    // SAFETY: `body` is a fresh `SEMAPHORE_TYPE` object with one caller reference.
+    let created = unsafe { ObRef::<nk_ntabi::ke::KSEMAPHORE>::adopt_typed(body.cast()) };
+    let inserted = if name.is_empty() {
+        super::Inserted::Created(created)
     } else {
-        // SAFETY: `body` is a fresh named `SEMAPHORE_TYPE` object.
-        match unsafe {
-            super::insert_named_as(
-                start.as_ref().map(ObRef::body),
-                &name,
-                body,
-                &object::SEMAPHORE_TYPE,
-                attributes & OBJ_PERMANENT != 0,
-                attributes & OBJ_OPENIF != 0,
-                mode,
-            )
-        } {
-            Ok((b, ex)) => {
-                if ex {
-                    // SAFETY: `body` was not inserted.
-                    unsafe { object::dereference(body) };
-                }
-                (b, ex)
-            }
-            Err(st) => {
-                // SAFETY: `body` was not inserted.
-                unsafe { object::dereference(body) };
-                return Err(st);
-            }
-        }
-    };
-    let granted = if existed {
-        // SAFETY: `final_body` is a live referenced semaphore.
-        match unsafe {
-            super::check_access(
-                final_body,
-                desired_access,
-                mode,
-                attributes & OBJ_FORCE_ACCESS_CHECK != 0,
-            )
-        } {
-            Ok(g) => g,
-            Err(st) => {
-                // SAFETY: releasing our reference.
-                unsafe { object::dereference(final_body) };
-                return Err(st);
-            }
-        }
-    } else {
-        object::SEMAPHORE_TYPE.resolve_access(desired_access)
+        super::insert_named_typed(
+            start.as_ref(),
+            &name,
+            created,
+            attributes & OBJ_PERMANENT != 0,
+            attributes & OBJ_OPENIF != 0,
+            mode,
+        )?
     };
     drop(start);
+    let (final_ob, granted, existed) = inserted.authorize_or_resolve(
+        desired_access,
+        rq,
+        attributes & OBJ_FORCE_ACCESS_CHECK != 0,
+    )?;
     let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
-    // SAFETY: `final_body` carries one caller reference.
-    let h = unsafe {
-        let opened = handle::open_with(
-            final_body,
-            granted,
-            Attributes {
-                inherit: attributes & OBJ_INHERIT != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        );
-        if opened.is_err() && !existed && !name.is_empty() {
-            super::make_temporary(final_body);
-        }
-        object::dereference(final_body);
-        opened
-    }?;
-    if let Err(st) = semaphore_handle.write(Handle::from_u64(h)) {
-        let _ = handle::close_for(h, rq.handle_mode());
+    // Keep `final_ob` (and any lookup `name_pin`) alive across `handle::open_typed`.
+    let h = handle::open_typed(
+        &final_ob,
+        granted,
+        Attributes {
+            inherit: attributes & OBJ_INHERIT != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    );
+    if h.is_err() && !existed && !name.is_empty() {
+        // SAFETY: `final_ob` keeps the newly created semaphore alive.
+        unsafe { super::make_temporary(final_ob.as_ptr().cast()) };
+    }
+    drop(final_ob);
+    let h = h?;
+    if let Err(st) = semaphore_handle.write(h) {
+        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
         return Err(st);
     }
     Ok(if existed {
