@@ -845,8 +845,7 @@ struct WorkerMember {
 }
 
 /// Synchronized state machine of a `WorkerFactory`, protected by
-/// `Rank::WorkerFactory (49)` (inner to `WORKER_THREADS` at `TableLeaf (40)`
-/// and outer to `IoCompletion (52)`).
+/// `Rank::WorkerFactory (49)` (outer to `IoCompletion (52)`).
 struct WorkerFactoryState {
     timeout: i64,
     min_threads: u32,

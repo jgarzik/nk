@@ -5924,6 +5924,7 @@ nk_harden_ss_end:
                     stub_base.cast::<u8>(),
                     spin_code.len(),
                 );
+                crate::arch::sync_icache(stub_base.cast::<u8>(), spin_code.len());
                 let mut ustate = crate::testhooks::minimal_user_process_state();
                 ustate.sysdll.ldr_initialize_thunk = stub_base.addr() as u64;
                 ustate.sysdll.rtl_user_thread_start = stub_base.addr() as u64;

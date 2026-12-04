@@ -1232,10 +1232,15 @@ pub(crate) unsafe fn recover_log(tm: *mut TransactionManager) -> NTSTATUS {
     let mut final_offset = replayed.valid_bytes as u64;
     if replayed.pending.is_empty() && replayed.valid_bytes > 0 {
         let eof_bytes = 0i64.to_le_bytes();
-        let _ =
-            crate::io::file::set_information(h, 20 /* FileEndOfFileInformation */, &eof_bytes);
-        let _ = crate::io::file::flush(h);
-        final_offset = 0;
+        let trunc_ok = matches!(
+            crate::io::file::set_information(h, 20 /* FileEndOfFileInformation */, &eof_bytes),
+            Ok(r) if nt_success(r.status)
+        );
+        let flush_ok =
+            trunc_ok && matches!(crate::io::file::flush(h), Ok(r) if nt_success(r.status));
+        if flush_ok {
+            final_offset = 0;
+        }
     }
     // SAFETY: `tm` is live.
     unsafe {
@@ -1284,10 +1289,15 @@ unsafe fn maybe_compact_log(tm: *mut TransactionManager) {
         return;
     }
     let eof_bytes = 0i64.to_le_bytes();
-    let _ = crate::io::file::set_information(h, 20 /* FileEndOfFileInformation */, &eof_bytes);
-    let _ = crate::io::file::flush(h);
-    // SAFETY: `log_lock` serializes `log_offset`.
-    unsafe { (*tm).log_offset.store(0, Ordering::Release) };
+    let trunc_ok = matches!(
+        crate::io::file::set_information(h, 20 /* FileEndOfFileInformation */, &eof_bytes),
+        Ok(r) if nt_success(r.status)
+    );
+    let flush_ok = trunc_ok && matches!(crate::io::file::flush(h), Ok(r) if nt_success(r.status));
+    if flush_ok {
+        // SAFETY: `log_lock` serializes `log_offset`.
+        unsafe { (*tm).log_offset.store(0, Ordering::Release) };
+    }
 }
 
 /// Persist a single `Record::Forget` for `en` if it was previously logged to a

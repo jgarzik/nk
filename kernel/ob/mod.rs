@@ -1249,8 +1249,6 @@ pub fn create_directory_with_sd_as(
     }
 }
 
-/// Make an event object (`event_type` 0 for notification, 1 for
-/// synchronization, initial signal state `initial_state`): called
 /// Pre-existing named object returned by [`insert_named_typed`] when
 /// `OBJ_OPENIF` matches an existing namespace entry.
 ///
