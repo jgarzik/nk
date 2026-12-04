@@ -169,6 +169,34 @@ unsafe fn alertable_wait_over(me: *mut thread::Thread) {
     }
 }
 
+/// Interrupt `target` for a newly queued user-mode APC if and only if it is
+/// currently in an alertable `UserMode` wait.
+///
+/// Acquires `target`'s `ObjectLock` (`Rank::DispatcherObject` = 11) so the
+/// `MISC_FLAG_ALERTABLE` / `WAIT_MODE` check and `WaitRegister::claim` are
+/// serialized with `alertable_wait_begins` and `alertable_wait_over`. Returns
+/// whether `target` was claimed asleep and requires `thread::make_ready`.
+///
+/// # Safety
+/// `target` is a live `Thread`; caller holds no lock of rank `>= 11` (in
+/// particular `Rank::Apc` must already be released).
+pub(super) unsafe fn interrupt_for_user_apc(target: *mut thread::Thread) -> bool {
+    // SAFETY: per the contract.
+    unsafe {
+        let _lock = ObjectLock::take(target.cast());
+        let flags = misc_flags(target).load(Ordering::Acquire);
+        let wait_mode = AtomicU8::from_ptr(thread::object_field::<u8>(target, WAIT_MODE))
+            .load(Ordering::Acquire) as i8;
+        if (flags & MISC_FLAG_ALERTABLE) != 0 && wait_mode == nk_ntabi::io::USER_MODE {
+            super::apc::set_user_pending_on(target);
+            thread::wait_register(target).claim(nk_ntabi::status::STATUS_USER_APC as u32)
+                == Some(Claimed::Asleep)
+        } else {
+            false
+        }
+    }
+}
+
 /// Alert `thread` in `mode`, as Windows' `KeAlertThread` does. If the
 /// thread is in an alertable wait the alert's mode may end (a
 /// kernel-mode alert ends any, a user-mode alert a user-mode wait),
@@ -1399,9 +1427,11 @@ mod embedded_tests {
             ]
         };
         let delayed = time::interrupt_time() - asked;
-        // What is not a thread cannot be alerted.
-        // SAFETY: a fresh event object, which this test gives up.
-        let not_a_thread = unsafe {
+        // What is not a thread cannot be alerted, and user-APC wait interruption
+        // must check ALERTABLE + USER_MODE atomically under the thread's ObjectLock.
+        // SAFETY: fresh event object cleaned up below; running thread testing its
+        // own wait register under DISPATCH_LEVEL.
+        let (not_a_thread, user_apc_ok) = unsafe {
             let body =
                 object::create(&object::EVENT_TYPE, size_of::<KEVENT>()).ok_or("no memory")?;
             KeInitializeEvent(body.cast(), 0, 0);
@@ -1410,7 +1440,30 @@ mod embedded_tests {
             let opened = opened.map_err(|_| "no memory for a handle")?;
             let status = ZwAlertThread(nk_ntabi::ob::Handle::from_u64(opened));
             handle::close(opened);
-            status
+
+            let me = thread::current();
+            let reg = thread::wait_register(me);
+            let old = irql::raise_to(irql::DISPATCH_LEVEL);
+            reg.begin();
+            let _ = alertable_wait_begins(me, KERNEL_MODE);
+            let _ = interrupt_for_user_apc(me);
+            let kern_alert_unclaimed = reg.status().is_none();
+            alertable_wait_over(me);
+
+            let _ = interrupt_for_user_apc(me);
+            let non_alert_unclaimed = reg.status().is_none();
+
+            let _ = alertable_wait_begins(me, nk_ntabi::io::USER_MODE);
+            let _ = interrupt_for_user_apc(me);
+            let user_alert_claimed = reg.status() == Some(nk_ntabi::status::STATUS_USER_APC as u32);
+            alertable_wait_over(me);
+            reg.finish();
+            drop(old);
+            let _ = crate::ke::apc::pop_user_apc();
+            (
+                status,
+                kern_alert_unclaimed && non_alert_unclaimed && user_alert_claimed,
+            )
         };
         let no_handle = ZwAlertThread(nk_ntabi::ob::Handle::NULL);
 
@@ -1450,6 +1503,9 @@ mod embedded_tests {
         }
         if !settled {
             return Err("a thread the test started did not end");
+        }
+        if !user_apc_ok {
+            return Err("interrupt_for_user_apc did not honor ALERTABLE and USER_MODE");
         }
         Ok(19)
     }

@@ -44,9 +44,8 @@ use nk_ntabi::ke::{
 use nk_ntabi::pcr::APC_LEVEL;
 use nk_ntabi::status::*;
 use nk_ntabi::thread::{
-    ALERTED, APC_STATE, APC_STATE_INDEX, KERNEL_APC_DISABLE, MISC_FLAG_ALERTABLE,
-    MISC_FLAG_APC_QUEUEABLE, MISC_FLAGS, SAVED_APC_STATE, SPECIAL_APC_DISABLE, STATE, WAIT_IRQL,
-    WAIT_MODE, state,
+    ALERTED, APC_STATE, APC_STATE_INDEX, KERNEL_APC_DISABLE, MISC_FLAG_APC_QUEUEABLE, MISC_FLAGS,
+    SAVED_APC_STATE, SPECIAL_APC_DISABLE, STATE, WAIT_IRQL, state,
 };
 
 /// Take the APC interrupt. Once, at boot; a processor started later
@@ -117,12 +116,21 @@ pub fn user_queue_empty() -> bool {
     unsafe { empty(user_queue(me)) }
 }
 
+/// Mark user-mode APC delivery pending on `target`.
+///
+/// # Safety
+/// `target` is a live `Thread`.
+pub(super) unsafe fn set_user_pending_on(target: *mut thread::Thread) {
+    // SAFETY: per caller contract.
+    unsafe { user_pending_slot(target) }.fetch_or(1, Ordering::Release);
+}
+
 /// Mark user-mode APC delivery pending on the running thread (`KE-1`).
 pub fn set_user_pending() {
     let me = thread::current();
     if !me.is_null() {
         // SAFETY: `me` is the live running thread.
-        unsafe { user_pending_slot(me) }.fetch_or(1, Ordering::Release);
+        unsafe { set_user_pending_on(me) };
     }
 }
 
@@ -420,6 +428,7 @@ pub unsafe extern "C" fn KeInsertQueueApc(
     // SAFETY: per the contract.
     unsafe {
         let target: *mut thread::Thread = (*apc).Thread.cast();
+        let mut is_user_apc = false;
         let (signal, woken) = {
             let _lock = thread::apc_lock(target).lock();
             if misc_flags(target).load(Ordering::Relaxed) & MISC_FLAG_APC_QUEUEABLE == 0
@@ -437,25 +446,13 @@ pub unsafe extern "C" fn KeInsertQueueApc(
                 return 1;
             }
             if (*apc).ApcMode != KERNEL_MODE {
-                // User-mode APC: wake the target if it is currently in an
-                // alertable `UserMode` wait, marking `UserApcPendingAll`.
-                // Full `SeqCst` fence after linking into the user APC queue
-                // pairs with the `SeqCst` fence in `wait::alertable_wait_begins`.
-                fence(Ordering::SeqCst);
-                let flags = misc_flags(target).load(Ordering::Acquire);
-                let wait_mode = AtomicU8::from_ptr(thread::object_field::<u8>(target, WAIT_MODE))
-                    .load(Ordering::Acquire) as i8;
-                if (flags & MISC_FLAG_ALERTABLE) != 0 && wait_mode == USER_MODE {
-                    user_pending_slot(target).fetch_or(1, Ordering::Release);
-                    if let Some(found) = thread::wait_register(target).claim(STATUS_USER_APC as u32)
-                    {
-                        (Signal::Unwait, found == nk_ke::Claimed::Asleep)
-                    } else {
-                        (Signal::Nothing, false)
-                    }
-                } else {
-                    (Signal::Nothing, false)
-                }
+                // Defer the `ALERTABLE`/`WAIT_MODE` check and `WaitRegister::claim`
+                // until after `apc_lock` (`Rank::Apc` = 217) is released so
+                // `wait::interrupt_for_user_apc` can take `target`'s `ObjectLock`
+                // (`Rank::DispatcherObject` = 11) atomically with
+                // `alertable_wait_begins` / `alertable_wait_over`.
+                is_user_apc = true;
+                (Signal::Nothing, false)
             } else {
                 let special = (*apc).NormalRoutine.is_none();
                 if target == thread::current() {
@@ -486,6 +483,19 @@ pub unsafe extern "C" fn KeInsertQueueApc(
             }
         };
         let boost = increment.clamp(0, i32::from(i8::MAX)) as i8;
+        if is_user_apc {
+            // Full `SeqCst` fence after linking into the user APC queue pairs
+            // with the `SeqCst` fence in `wait::alertable_wait_begins`.
+            fence(Ordering::SeqCst);
+            let user_woken = super::wait::interrupt_for_user_apc(target);
+            if boost > 0 {
+                thread::boost_priority(target, boost);
+            }
+            if user_woken {
+                thread::make_ready(target);
+            }
+            return 1;
+        }
         if boost > 0 {
             thread::boost_priority(target, boost);
         }
