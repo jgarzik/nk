@@ -1717,9 +1717,11 @@ pub unsafe fn try_fast_device_control(
         if !comp_ctx.is_null() {
             // SAFETY: `comp_ctx` is a live `IO_COMPLETION_CONTEXT`.
             let (port, key) = unsafe { ((*comp_ctx).Port, (*comp_ctx).Key) };
-            if !port.is_null() {
-                // SAFETY: `port` is a live `IO_COMPLETION_TYPE` object (`IoCompletion: SafeBody`).
-                let iocp = unsafe { &*port.cast::<completion::IoCompletion>() };
+            // SAFETY: `port` is referenced by `CompletionContext`; `borrow_verified`
+            // validates `IO_COMPLETION_TYPE` (`IO-10`).
+            if let Some(iocp) = unsafe {
+                crate::ob::object::ObRef::<completion::IoCompletion>::borrow_verified(port.cast())
+            } {
                 let _ = iocp.post(key.addr(), apc_context, iosb.Status, iosb.Information);
             }
         }

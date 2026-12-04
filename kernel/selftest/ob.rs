@@ -184,6 +184,7 @@ fn file_ext_test() -> Result<(), &'static str> {
                 if !removed.is_null() {
                     CLOSE_SAW_CTX.store(true, Ordering::Release);
                 }
+                // SAFETY: `fo` is a live `FILE_OBJECT` pinned by the open handle.
                 if file::txn_parameter_block(fo).addr() == FAKE_TXN {
                     CLOSE_SAW_TXN.store(true, Ordering::Release);
                 }

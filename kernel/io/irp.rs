@@ -415,7 +415,7 @@ unsafe fn enroll_file_irp(irp: *mut IRP, file: *mut FILE_OBJECT, caller_iosb: us
         let Some(priv_block) = private(irp) else {
             return;
         };
-        let Some(file_ext) = super::file::ext(file) else {
+        let Some(file_ext) = super::file::ext_raw(file) else {
             return;
         };
         (*priv_block).caller_iosb = caller_iosb;
@@ -468,7 +468,7 @@ unsafe fn untrack_irp_keep_thread(irp: *mut IRP) -> *mut u8 {
             .tracked_file
             .swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !file.is_null() {
-            if let Some(file_ext) = super::file::ext(file) {
+            if let Some(file_ext) = super::file::ext_raw(file) {
                 let _guard = file_ext.irp_lock.lock();
                 list_remove(&raw mut (*priv_block).file_link);
             }
@@ -651,7 +651,8 @@ pub unsafe fn cancel_async_irps(
     thread_filter: Option<usize>,
     iosb_filter: Option<usize>,
 ) -> usize {
-    let Some(file_ext) = super::file::ext(file) else {
+    // SAFETY: per the contract, `file` is a live `FILE_OBJECT` for this call.
+    let Some(file_ext) = (unsafe { super::file::ext_raw(file) }) else {
         return 0;
     };
     let mut batch = CancelBatch::new();
@@ -1476,13 +1477,12 @@ unsafe fn complete_request(irp: *mut IRP) {
         {
             let port = (*comp_ctx).Port;
             let key = (*comp_ctx).Key;
-            if !port.is_null() {
-                let _ = (*port.cast::<super::completion::IoCompletion>()).post(
-                    key.addr(),
-                    apc_context,
-                    result.Status,
-                    result.Information,
-                );
+            if let Some(iocp) =
+                crate::ob::object::ObRef::<super::completion::IoCompletion>::borrow_verified(
+                    port.cast(),
+                )
+            {
+                let _ = iocp.post(key.addr(), apc_context, result.Status, result.Information);
             }
         } else if !sync_error_async
             && apc_routine != 0

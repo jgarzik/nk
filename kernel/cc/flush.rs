@@ -463,7 +463,8 @@ pub unsafe extern "C" fn CcFlushCache(
 ) {
     // SAFETY: per the contract.
     let range = unsafe { offset.as_ref() }.map(|&o| (o as u64, length));
-    let result = flush_sop(sop, range);
+    // SAFETY: per caller contract.
+    let result = unsafe { flush_sop(sop, range) };
     // SAFETY: per the contract.
     if let Some(iosb) = unsafe { iosb.as_mut() } {
         *iosb = result;
@@ -492,7 +493,8 @@ pub unsafe extern "C" fn CcFlushCacheToLsn(
             });
         }
     }
-    let result = flush_sop(sop, None);
+    // SAFETY: per caller contract.
+    let result = unsafe { flush_sop(sop, None) };
     // SAFETY: per caller contract.
     if let Some(iosb) = unsafe { iosb.as_mut() } {
         *iosb = result;
@@ -501,7 +503,13 @@ pub unsafe extern "C" fn CcFlushCacheToLsn(
 
 /// Flush a file by its section object pointers: through its cache map
 /// if it has one, else its section.
-pub fn flush_sop(sop: *mut SECTION_OBJECT_POINTERS, range: Option<(u64, u32)>) -> IO_STATUS_BLOCK {
+///
+/// # Safety
+/// `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
+pub unsafe fn flush_sop(
+    sop: *mut SECTION_OBJECT_POINTERS,
+    range: Option<(u64, u32)>,
+) -> IO_STATUS_BLOCK {
     // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
     match unsafe { super::acquire_map(sop) } {
         Some(scm) => seh::drop_on_unwind(ScmRefGuard(scm), |_| flush_scm(scm, range, None)),

@@ -3052,6 +3052,22 @@ impl<T> Clone for ObRef<T> {
     }
 }
 
+impl<T: SafeBody> ObRef<T> {
+    /// Lock-free verification that `ptr` is a live OB-allocated object of type
+    /// `T::TYPE`, returning `&'a T` (`IO-10`). Returns `None` if null, unaligned,
+    /// freed, or of a different object type.
+    ///
+    /// # Safety
+    /// The caller must hold a reference keeping the object alive for `'a`.
+    pub unsafe fn borrow_verified<'a>(ptr: *const T) -> Option<&'a T> {
+        // SAFETY: per the contract; `verified_block_of_type` checks alignment,
+        // direct-map RAM, and the authenticated OB header tag before dereferencing.
+        unsafe { verified_block_of_type(ptr.cast_mut().cast(), T::TYPE)? };
+        // SAFETY: verified live `T::TYPE` body with `T: SafeBody`, alive for `'a`.
+        Some(unsafe { &*ptr })
+    }
+}
+
 impl<T: SafeBody> core::ops::Deref for ObRef<T> {
     type Target = T;
 

@@ -191,8 +191,12 @@ pub unsafe extern "C" fn FsRtlTeardownPerStreamContexts(header: *mut FSRTL_ADVAN
 
 /// [`FsRtlIsSystemPagingFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlissystempagingfile):
 /// whether `file` is one of the system's active paging files (`1` or `0`).
-pub extern "C" fn FsRtlIsSystemPagingFile(file: *const nk_ntabi::io::FILE_OBJECT) -> u32 {
-    u32::from(crate::mm::pagefile::is_paging_file(file.cast_mut()))
+///
+/// # Safety
+/// `file` is null or a live `FILE_OBJECT`.
+pub unsafe extern "C" fn FsRtlIsSystemPagingFile(file: *const nk_ntabi::io::FILE_OBJECT) -> u32 {
+    // SAFETY: per caller contract.
+    u32::from(unsafe { crate::mm::pagefile::is_paging_file(file.cast_mut()) })
 }
 
 /// The control code `FsRtlGetVirtualDiskNestingLevel` asks a disk with
@@ -354,8 +358,12 @@ pub unsafe extern "C" fn FsRtlCancellableWaitForMultipleObjects(
 
 /// [`FsRtlIsPagingFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlispagingfile):
 /// true (`1`) if `file_object` is an active OS paging file, `0` otherwise.
-pub extern "C" fn FsRtlIsPagingFile(file_object: *mut nk_ntabi::io::FILE_OBJECT) -> u8 {
-    u8::from(crate::mm::pagefile::is_paging_file(file_object))
+///
+/// # Safety
+/// `file_object` is null or a live `FILE_OBJECT`.
+pub unsafe extern "C" fn FsRtlIsPagingFile(file_object: *mut nk_ntabi::io::FILE_OBJECT) -> u8 {
+    // SAFETY: per caller contract.
+    u8::from(unsafe { crate::mm::pagefile::is_paging_file(file_object) })
 }
 
 /// `FsRtlIsMobileOS`: NK is not Windows Mobile / Phone OS.

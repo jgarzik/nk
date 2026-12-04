@@ -175,19 +175,28 @@ pub struct Master {
 impl Master {
     /// Register `waiter` to be woken when the lifecycle transition on its
     /// `sop` settles.
-    pub fn enqueue_waiter(&mut self, waiter: *mut LifecycleWaiter) {
-        // SAFETY: `waiter` lives on the caller's stack until signalled.
+    ///
+    /// # Safety
+    /// `waiter` points to a live `LifecycleWaiter` that stays valid until
+    /// detached and signalled via [`wake_lifecycle_waiters`].
+    pub unsafe fn enqueue_waiter(&mut self, waiter: *mut LifecycleWaiter) {
+        // SAFETY: per caller contract.
         unsafe { (*waiter).next = self.waiters };
         self.waiters = waiter;
     }
 
     /// Detach every waiter waiting on `sop` so the caller can wake them
     /// after dropping [`MASTER`].
-    pub fn take_waiters_for(&mut self, sop: *mut SECTION_OBJECT_POINTERS) -> *mut LifecycleWaiter {
+    ///
+    /// # Safety
+    /// Every waiter currently on `self.waiters` is still live.
+    pub unsafe fn take_waiters_for(
+        &mut self,
+        sop: *mut SECTION_OBJECT_POINTERS,
+    ) -> *mut LifecycleWaiter {
         let mut woken = core::ptr::null_mut();
         let mut cursor = &raw mut self.waiters;
-        // SAFETY: all queued waiters live on their sleepers' stacks until
-        // detached here and signalled.
+        // SAFETY: per caller contract.
         unsafe {
             while !(*cursor).is_null() {
                 let node = *cursor;
@@ -206,10 +215,13 @@ impl Master {
 
 /// Signal every waiter detached by [`Master::take_waiters_for`], with
 /// [`MASTER`] dropped.
-pub fn wake_lifecycle_waiters(mut head: *mut LifecycleWaiter) {
+///
+/// # Safety
+/// Every node reachable from `head` is a live `LifecycleWaiter` exclusively
+/// owned by this wake pass.
+pub unsafe fn wake_lifecycle_waiters(mut head: *mut LifecycleWaiter) {
     while !head.is_null() {
-        // SAFETY: each waiter lives on its sleeper's stack until signalled;
-        // read `next` before waking.
+        // SAFETY: per caller contract; read `next` before waking.
         unsafe {
             let next = (*head).next;
             crate::ke::wait::KeSetEvent((*head).event, 0, 0);
@@ -655,7 +667,8 @@ pub fn wait_lifecycle(
         sop,
         event: event.as_mut_ptr(),
     };
-    m.enqueue_waiter(&raw mut waiter);
+    // SAFETY: `waiter` lives on this stack frame until signalled below.
+    unsafe { m.enqueue_waiter(&raw mut waiter) };
     drop(m);
     // SAFETY: as above.
     unsafe { crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None) };
@@ -724,9 +737,12 @@ impl Scm {
 
     /// The file object's FCB header's `Flags2` and whether it is a
     /// stream file object (`FsContext2` null).
-    fn file_kind(file: *mut FILE_OBJECT) -> (u8, bool) {
-        // SAFETY: the file system's file object and its header, live
-        // while the file system calls the cache manager on it.
+    ///
+    /// # Safety
+    /// `file` is a live `FILE_OBJECT` whose `FsContext` is null or a valid
+    /// `FSRTL_COMMON_FCB_HEADER`.
+    unsafe fn file_kind(file: *mut FILE_OBJECT) -> (u8, bool) {
+        // SAFETY: per caller contract.
         unsafe {
             let header = (*file)
                 .FsContext

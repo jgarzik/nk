@@ -152,7 +152,10 @@ unsafe extern "C" fn nk_cc_set_file_sizes(
 }
 
 /// `CcPurgeCacheSection`'s work: `range` as the memory manager takes it.
-pub fn purge(
+///
+/// # Safety
+/// `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
+pub unsafe fn purge(
     sop: *mut SECTION_OBJECT_POINTERS,
     range: Option<(u64, u32)>,
     uninitialize: bool,
@@ -293,7 +296,8 @@ pub unsafe extern "C" fn CcPurgeCacheSection(
 ) -> u8 {
     // SAFETY: per the contract.
     let range = unsafe { offset.as_ref() }.map(|&o| (o as u64, length));
-    let purged = purge(sop, range, flags & 1 != 0);
+    // SAFETY: per caller contract.
+    let purged = unsafe { purge(sop, range, flags & 1 != 0) };
     trace(format_args!("purge {sop:p} {range:x?}: {purged}"));
     u8::from(purged)
 }
@@ -314,8 +318,10 @@ pub unsafe extern "C" fn CcCoherencyFlushAndPurgeCache(
 ) {
     // SAFETY: per the contract.
     let range = unsafe { offset.as_ref() }.map(|&o| (o as u64, length));
-    let mut result = flush_sop(sop, range);
-    if !nt_error(result.Status) && flags & 1 == 0 && !purge(sop, range, false) {
+    // SAFETY: per caller contract.
+    let mut result = unsafe { flush_sop(sop, range) };
+    // SAFETY: per caller contract.
+    if !nt_error(result.Status) && flags & 1 == 0 && !unsafe { purge(sop, range, false) } {
         result.Status = STATUS_CACHE_PAGE_LOCKED;
     }
     // SAFETY: per the contract.

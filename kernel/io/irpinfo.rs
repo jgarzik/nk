@@ -260,8 +260,14 @@ pub extern "C" fn IoGetSilo(_file_object: *mut FILE_OBJECT) -> *mut c_void {
 /// [`IoGetTransactionParameterBlock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iogettransactionparameterblock):
 /// return the KTM transaction parameter block for `file_object`, or null if
 /// the file was not opened in a transaction.
-pub extern "C" fn IoGetTransactionParameterBlock(file_object: *mut FILE_OBJECT) -> *mut c_void {
-    super::file::txn_parameter_block(file_object)
+///
+/// # Safety
+/// `file_object` must be null or a live `FILE_OBJECT` referenced by the caller.
+pub unsafe extern "C" fn IoGetTransactionParameterBlock(
+    file_object: *mut FILE_OBJECT,
+) -> *mut c_void {
+    // SAFETY: per the contract.
+    unsafe { super::file::txn_parameter_block(file_object) }
 }
 
 /// [`IoSetIoPriorityHint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iosetiopriorityhint):

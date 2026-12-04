@@ -110,8 +110,10 @@ fn hypervisor() -> Result<(), &'static str> {
 }
 
 fn no_paging_file() -> Result<(), &'static str> {
-    let file = 0u64;
-    if crate::fsrtl::FsRtlIsSystemPagingFile((&raw const file).cast()) != 0 {
+    // SAFETY: `FILE_OBJECT` is a plain C ABI struct valid when zero-initialized.
+    let file: nk_ntabi::io::FILE_OBJECT = unsafe { core::mem::zeroed() };
+    // SAFETY: `file` is a valid `FILE_OBJECT`.
+    if unsafe { crate::fsrtl::FsRtlIsSystemPagingFile(&raw const file) } != 0 {
         return Err("a file was taken for a paging file");
     }
     Ok(())

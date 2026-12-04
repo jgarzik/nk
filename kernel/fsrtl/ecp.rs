@@ -60,12 +60,39 @@ const _: () = assert!(offset_of!(EcpHeader, flags) == 0x30);
 const _: () = assert!(offset_of!(EcpHeader, size) == 0x34);
 const _: () = assert!(offset_of!(EcpHeader, list_allocated_from) == 0x38);
 
-/// Convert a driver-visible ECP context pointer back to its [`EcpHeader`].
-fn header_of(ctx: *const c_void) -> *mut EcpHeader {
-    ctx.cast::<u8>()
+/// Convert a driver-visible ECP context pointer back to its [`EcpHeader`],
+/// verifying `ECP_HEADER_SIGNATURE` (`FSCC-7`).
+///
+/// # Safety
+/// `ctx` is a non-null ECP context pointer allocated or initialized by FsRtl.
+unsafe fn header_of(ctx: *const c_void) -> *mut EcpHeader {
+    let hdr = ctx
+        .cast::<u8>()
         .wrapping_sub(size_of::<EcpHeader>())
         .cast::<EcpHeader>()
-        .cast_mut()
+        .cast_mut();
+    // SAFETY: per caller contract, `hdr` points at the preceding `EcpHeader`.
+    let sig = unsafe { (&raw const (*hdr).signature).read() };
+    if sig != ECP_HEADER_SIGNATURE {
+        crate::kd::bugcheck(format_args!(
+            "fsrtl::ecp: invalid EcpHeader signature {sig:#x} for context {ctx:p}"
+        ));
+    }
+    hdr
+}
+
+/// Validate `ECP_LIST_SIGNATURE` on a non-null `ECP_LIST` (`FSCC-7`).
+///
+/// # Safety
+/// `ecp_list` is a non-null readable `ECP_LIST`.
+unsafe fn validate_ecp_list(ecp_list: *const ECP_LIST) {
+    // SAFETY: per caller contract.
+    let sig = unsafe { (&raw const (*ecp_list).Signature).read() };
+    if sig != ECP_LIST_SIGNATURE {
+        crate::kd::bugcheck(format_args!(
+            "fsrtl::ecp: invalid ECP_LIST signature {sig:#x} at {ecp_list:p}"
+        ));
+    }
 }
 
 /// Convert an [`EcpHeader`] to its driver-visible ECP context pointer.
@@ -122,11 +149,16 @@ pub unsafe extern "C" fn FsRtlFreeExtraCreateParameterList(ecp_list: *mut ECP_LI
     if ecp_list.is_null() {
         return;
     }
+    // SAFETY: per caller contract; validate list signature before walking.
+    unsafe { validate_ecp_list(ecp_list) };
     struct EcpListFreeGuard(*mut ECP_LIST);
     impl Drop for EcpListFreeGuard {
         fn drop(&mut self) {
             // SAFETY: `self.0` came from `pool::alloc` and is exclusively owned here.
-            let _ = unsafe { pool::free(self.0.cast()) };
+            unsafe {
+                (&raw mut (*self.0).Signature).write(0);
+                let _ = pool::free(self.0.cast());
+            }
         }
     }
     seh::drop_on_unwind(EcpListFreeGuard(ecp_list), |_| {
@@ -268,13 +300,17 @@ pub unsafe extern "C" fn FsRtlFreeExtraCreateParameter(ecp_context: *mut c_void)
     }
     impl Drop for EcpFreeGuard {
         fn drop(&mut self) {
-            if !self.caller_owned {
-                // SAFETY: `self.hdr` came from `pool::alloc` and is owned here.
-                let _ = unsafe { pool::free(self.hdr.cast()) };
+            // SAFETY: `self.hdr` is owned exclusively here; poison signature before free (`FSCC-7`).
+            unsafe {
+                (&raw mut (*self.hdr).signature).write(0);
+                if !self.caller_owned {
+                    let _ = pool::free(self.hdr.cast());
+                }
             }
         }
     }
-    let hdr = header_of(ecp_context);
+    // SAFETY: per the contract.
+    let hdr = unsafe { header_of(ecp_context) };
     // SAFETY: per the contract.
     let (caller_owned, cleanup, guid) = unsafe {
         (
@@ -308,9 +344,10 @@ pub unsafe extern "C" fn FsRtlInsertExtraCreateParameter(
     if ecp_list.is_null() || ecp_context.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let hdr = header_of(ecp_context);
     // SAFETY: per the contract.
     unsafe {
+        validate_ecp_list(ecp_list);
+        let hdr = header_of(ecp_context);
         if (*hdr).flags & ECP_FLAG_INSERTED != 0 {
             return STATUS_INVALID_PARAMETER;
         }
@@ -351,6 +388,7 @@ pub unsafe extern "C" fn FsRtlFindExtraCreateParameter(
     }
     // SAFETY: per the contract.
     unsafe {
+        validate_ecp_list(ecp_list);
         if !ecp_context.is_null() {
             ecp_context.write_unaligned(core::ptr::null_mut());
         }
@@ -393,6 +431,7 @@ pub unsafe extern "C" fn FsRtlRemoveExtraCreateParameter(
     }
     // SAFETY: per the contract.
     unsafe {
+        validate_ecp_list(ecp_list);
         if !ecp_context.is_null() {
             ecp_context.write_unaligned(core::ptr::null_mut());
         }
@@ -443,6 +482,7 @@ pub unsafe extern "C" fn FsRtlGetNextExtraCreateParameter(
     }
     // SAFETY: per the contract.
     unsafe {
+        validate_ecp_list(ecp_list);
         let head = (&raw const (*ecp_list).EcpList).cast_mut();
         let next = if current.is_null() {
             (*head).Flink

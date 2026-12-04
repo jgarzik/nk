@@ -145,7 +145,10 @@ pub fn verify_fsrtl_recognized() -> bool {
 
 /// True if `file_obj` is one of the active OS paging files (for
 /// `FsRtlIsPagingFile` and `FsRtlIsSystemPagingFile`).
-pub fn is_paging_file(file_obj: *mut FILE_OBJECT) -> bool {
+///
+/// # Safety
+/// `file_obj` is null or a live `FILE_OBJECT`.
+pub unsafe fn is_paging_file(file_obj: *mut FILE_OBJECT) -> bool {
     if file_obj.is_null() || !has_pagefile() {
         return false;
     }

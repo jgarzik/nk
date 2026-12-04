@@ -108,7 +108,8 @@ pub unsafe fn related_device(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJECT {
     // IO-1: Honor `DeviceObjectHint` recorded in `NkFileExt` so creates and
     // subsequent requests route directly to the hinted device (bypassing
     // filters attached above it).
-    if let Some(ext) = ext(file) {
+    // SAFETY: per the contract, `file` is an open `FILE_OBJECT` for this call.
+    if let Some(ext) = unsafe { ext_raw(file) } {
         let hint = ext.device_hint.load(core::sync::atomic::Ordering::Acquire);
         if !hint.is_null() {
             return hint;
@@ -186,15 +187,15 @@ pub struct NkFileExt {
     pub sfio: ke::SpinLock<Vec<(usize, usize)>>,
     /// Target oplock key extracted from `IRP_MJ_CREATE` ECPs; synchronized by
     /// `fsrtl::oplock::OPLOCK_LOCK` and torn down in [`deleted`].
-    pub oplock_key: core::cell::UnsafeCell<Option<[u8; 16]>>,
+    oplock_key: core::cell::UnsafeCell<Option<[u8; 16]>>,
     /// Guards `FILE_OBJECT.IrpList` (intrusive list of in-flight async IRPs on
     /// this file object) at `Rank::FileIrps` (ARCH-5, IO-2).
     pub irp_lock: ke::SpinLock<()>,
 }
 
 // SAFETY: `device_hint` and `txn_parameters` are atomic, `contexts` and `sfio`
-// are guarded by their `SpinLock`s, and `oplock_key` is only accessed under
-// `fsrtl::oplock`'s `OPLOCK_LOCK` or during final `deleted` teardown.
+// are guarded by their `SpinLock`s, and `oplock_key` is private and only
+// accessed via `unsafe fn oplock_key_slot` under `OPLOCK_LOCK` or final teardown.
 unsafe impl Sync for NkFileExt {}
 
 /// Pool-aligned prefix size reserved in front of `FILE_OBJECT`'s `OBJECT_HEADER`.
@@ -211,6 +212,15 @@ impl NkFileExt {
             oplock_key: core::cell::UnsafeCell::new(None),
             irp_lock: ke::SpinLock::new(ke::Rank::FileIrps, ()),
         }
+    }
+
+    /// Raw pointer to the per-file oplock key slot (`IO-1`).
+    ///
+    /// # Safety
+    /// Caller must hold `fsrtl::oplock::OPLOCK_LOCK` (or have exclusive access
+    /// during final `FILE_OBJECT` teardown).
+    pub(crate) unsafe fn oplock_key_slot(&self) -> *mut Option<[u8; 16]> {
+        self.oplock_key.get()
     }
 }
 
@@ -229,21 +239,38 @@ pub(super) fn alloc_file_object() -> Option<*mut u8> {
     Some(body)
 }
 
+/// Return the [`NkFileExt`] prefix of a referenced `FILE_OBJECT`, tied to the
+/// lifetime of the caller's [`ObRef`](object::ObRef) (`IO-1`).
+#[allow(dead_code)]
+pub fn ext(file: &object::ObRef<FILE_OBJECT>) -> Option<&NkFileExt> {
+    // SAFETY: `file` holds a live reference keeping the `FILE_OBJECT` and its
+    // `NkFileExt` prefix alive for the borrow's lifetime.
+    unsafe { ext_raw(file.as_ptr()) }
+}
+
 /// Return the [`NkFileExt`] prefix of an NK-allocated `FILE_OBJECT`, or `None`
 /// if `file` is null or not an OB-managed `FILE_OBJECT` (e.g. a driver's
-/// stack-allocated dummy struct).
-pub fn ext(file: *mut FILE_OBJECT) -> Option<&'static NkFileExt> {
-    // SAFETY: `own_record_if_type` verifies via `pool::info` before dereferencing.
+/// stack-allocated dummy struct) (`IO-1`).
+///
+/// # Safety
+/// The caller must hold a reference keeping `file` alive (and not in final
+/// `deleted` teardown) for the entire lifetime `'a`.
+pub unsafe fn ext_raw<'a>(file: *mut FILE_OBJECT) -> Option<&'a NkFileExt> {
+    // SAFETY: `own_record_if_type` verifies via `pool::info` / header tag before dereferencing.
     let ptr =
         unsafe { object::own_record_if_type(file.cast(), &object::FILE_TYPE)? }.cast::<NkFileExt>();
-    // SAFETY: `ptr` points to the live `NkFileExt` prefix of `file`.
+    // SAFETY: per the contract, `file` stays alive for `'a`.
     let r = unsafe { &*ptr };
     (r.magic == NK_FILE_EXT_MAGIC).then_some(r)
 }
 
 /// Return the KTM `TXN_PARAMETER_BLOCK` pointer associated with `file`, or null.
-pub fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {
-    let Some(ext) = ext(file) else {
+///
+/// # Safety
+/// `file` must be null or a live `FILE_OBJECT` for the duration of this call.
+pub unsafe fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {
+    // SAFETY: per the contract.
+    let Some(ext) = (unsafe { ext_raw(file) }) else {
         return core::ptr::null_mut();
     };
     let addr = ext

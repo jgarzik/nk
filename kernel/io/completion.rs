@@ -597,8 +597,13 @@ pub unsafe extern "C" fn IoSetIoCompletion(
     if io_completion.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; `IoCompletion: SafeBody`.
-    let iocp = unsafe { &*io_completion };
+    // SAFETY: per the contract; `borrow_verified` validates `IO_COMPLETION_TYPE` (`IO-10`).
+    let Some(iocp) = (unsafe { object::ObRef::<IoCompletion>::borrow_verified(io_completion) })
+    else {
+        crate::kd::bugcheck(format_args!(
+            "IoSetIoCompletion: {io_completion:p} is not a live IO_COMPLETION_TYPE object"
+        ));
+    };
     iocp.post(
         key_context.expose_provenance(),
         apc_context.expose_provenance(),
@@ -625,6 +630,13 @@ pub unsafe extern "C" fn IoSetIoCompletionEx(
     if io_completion.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: per the contract; `borrow_verified` validates `IO_COMPLETION_TYPE` (`IO-10`).
+    let Some(iocp) = (unsafe { object::ObRef::<IoCompletion>::borrow_verified(io_completion) })
+    else {
+        crate::kd::bugcheck(format_args!(
+            "IoSetIoCompletionEx: {io_completion:p} is not a live IO_COMPLETION_TYPE object"
+        ));
+    };
     let mp_addr = if mini_packet.is_null() {
         0
     } else {
@@ -637,9 +649,9 @@ pub unsafe extern "C" fn IoSetIoCompletionEx(
         }
         mini_packet.expose_provenance()
     };
-    // SAFETY: per the contract; `IoCompletion: SafeBody` and `mp_addr` is live or 0.
+    // SAFETY: `iocp` is verified `IO_COMPLETION_TYPE` and `mp_addr` is live or 0.
     unsafe {
-        (*io_completion).post_with_mini(
+        iocp.post_with_mini(
             key_context.expose_provenance(),
             apc_context.expose_provenance(),
             io_status,

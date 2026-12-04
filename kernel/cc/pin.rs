@@ -159,14 +159,14 @@ fn pin_multi_view(
             Ok(None) => {
                 for (b, _, _, took_res) in slices {
                     // SAFETY: `b` was just pinned by us.
-                    unpin(unsafe { &*b }, took_res);
+                    unsafe { unpin(b, took_res) };
                 }
                 return Ok(None);
             }
             Err(st) => {
                 for (b, _, _, took_res) in slices {
                     // SAFETY: `b` was just pinned by us.
-                    unpin(unsafe { &*b }, took_res);
+                    unsafe { unpin(b, took_res) };
                 }
                 return Err(st);
             }
@@ -181,7 +181,7 @@ fn pin_multi_view(
     let Some(va_base_u64) = map::alloc_va(total_pages) else {
         for (b, _, _, took_res) in slices {
             // SAFETY: `b` was just pinned by us.
-            unpin(unsafe { &*b }, took_res);
+            unsafe { unpin(b, took_res) };
         }
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
@@ -216,7 +216,7 @@ fn pin_multi_view(
         unsafe { map::free_va(va_base_u64, total_pages) };
         for (b, _, _, took_res) in slices {
             // SAFETY: `b` was just pinned by us.
-            unpin(unsafe { &*b }, took_res);
+            unsafe { unpin(b, took_res) };
         }
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
@@ -246,7 +246,7 @@ fn pin_multi_view(
         }
         for (b, took_res) in bcbs {
             // SAFETY: `b` was just pinned by us.
-            unpin(unsafe { &*b }, took_res.into_inner());
+            unsafe { unpin(b, took_res.into_inner()) };
         }
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
@@ -278,15 +278,22 @@ fn pin_range_any(
 }
 
 /// Read an `Obcb` pointer after `kind(addr) == Handle::Obcb`.
-fn obcb_of<'a>(address: usize) -> &'a Obcb {
-    // SAFETY: `kind` verified `OBCB_NODE` at `address`.
+///
+/// # Safety
+/// `address` points to a live `Obcb` that remains valid for `'a` (`FSCC-2`).
+unsafe fn obcb_of<'a>(address: usize) -> &'a Obcb {
+    // SAFETY: per caller contract; `kind` verified `OBCB_NODE` at `address`.
     unsafe { &*(address as *const Obcb) }
 }
 
 /// Unpin (or decrement repin count on) an `Obcb`.
-fn unpin_obcb(address: usize, release_resources: bool) {
+///
+/// # Safety
+/// `address` points to a live `Obcb` owned by the caller's pin/repin; no
+/// `&Obcb` reference to `address` may remain live across this call (`FSCC-2`).
+unsafe fn unpin_obcb(address: usize, release_resources: bool) {
     let obcb_ptr = address as *mut Obcb;
-    // SAFETY: `address` is a live `Obcb`. Release child resources on every
+    // SAFETY: per caller contract. Release child resources on every
     // `CcUnpinData` call (not on `CcUnpinRepinnedBcb`, which passes
     // `release_resources = false`) so repinned `Obcb`s do not deadlock when
     // `CcUnpinRepinnedBcb(..., write_through=1)` acquires exclusive resources.
@@ -328,9 +335,11 @@ fn unpin_obcb(address: usize, release_resources: bool) {
             map::free_va((*obcb_ptr).va_base as u64, (*obcb_ptr).va_pages);
         }
         let bcbs = core::mem::take(&mut (*obcb_ptr).bcbs);
+        // Poison node_type before free so stale handle reuse fails closed (`FSCC-7`).
+        (*obcb_ptr).node_type = 0;
         free_in_pool(obcb_ptr);
         for (b, _) in bcbs {
-            unpin(&*b, false);
+            unpin(b, false);
         }
         if !parent.is_null() {
             unpin_obcb(parent.addr(), false);
@@ -603,23 +612,26 @@ fn pin_file_data(
             Err(STATUS_INSUFFICIENT_RESOURCES)
         };
     }
-    // SAFETY: pinned, so live.
-    let b = unsafe { &*bcb };
-    if takes_resource {
-        // SAFETY: the BCB's resource, initialised.
-        let got = unsafe {
-            if flags & PIN_EXCLUSIVE != 0 {
-                resource::ExAcquireResourceExclusiveLite(b.resource(), u8::from(wait))
-            } else {
-                resource::ExAcquireSharedStarveExclusive(b.resource(), u8::from(wait))
+    let buffer = {
+        // SAFETY: pinned, so live.
+        let b = unsafe { &*bcb };
+        if takes_resource {
+            // SAFETY: the BCB's resource, initialised.
+            let got = unsafe {
+                if flags & PIN_EXCLUSIVE != 0 {
+                    resource::ExAcquireResourceExclusiveLite(b.resource(), u8::from(wait))
+                } else {
+                    resource::ExAcquireSharedStarveExclusive(b.resource(), u8::from(wait))
+                }
+            };
+            if got == 0 {
+                // SAFETY: `b` borrow ends before `unpin`; we own this pin.
+                unsafe { unpin(bcb, false) };
+                return Ok(None);
             }
-        };
-        if got == 0 {
-            unpin(b, false);
-            return Ok(None);
         }
-    }
-    let buffer = b.base() + (offset - b.file_offset) as usize;
+        b.base() + (offset - b.file_offset) as usize
+    };
     if flags & PIN_NO_READ == 0 {
         let mode = match how {
             Use::WriteOnly => Resident::WillOverwrite,
@@ -629,11 +641,13 @@ fn pin_file_data(
         match cache::make_resident(buffer, length as usize, mode) {
             Ok(true) => {}
             Ok(false) => {
-                unpin(b, takes_resource);
+                // SAFETY: no `&Bcb` reference is alive; we own this pin.
+                unsafe { unpin(bcb, takes_resource) };
                 return Ok(None);
             }
             Err(status) => {
-                unpin(b, takes_resource);
+                // SAFETY: no `&Bcb` reference is alive; we own this pin.
+                unsafe { unpin(bcb, takes_resource) };
                 return Err(status);
             }
         }
@@ -647,45 +661,51 @@ fn pin_file_data(
 
 /// `CcUnpinFileData`: one pin fewer, the resource given back if the pin
 /// took it. A BCB nobody pins gives its view back, and goes if clean.
-fn unpin(b: &Bcb, release_resource: bool) {
-    if release_resource {
-        // SAFETY: the pin took it on this thread.
-        unsafe { resource::ExReleaseResourceLite(b.resource()) };
-    }
-    // SAFETY: a BCB names its live map.
-    let scm = unsafe { &*b.scm };
-    let (view, free) = scm.with_bcbs(|bcbs, _| {
-        let count = b.pin_count.get();
-        if count == 0 {
-            cache_manager_bugcheck(format_args!(
-                "a BCB nobody pins is unpinned ({:p})",
-                core::ptr::from_ref(b)
-            ));
+///
+/// # Safety
+/// `bcb` points to a live `Bcb` owned by the caller's pin; no `&Bcb`
+/// reference to `bcb` may remain live across this call (`FSCC-1`).
+unsafe fn unpin(bcb: *mut Bcb, release_resource: bool) {
+    let (view, free) = {
+        // SAFETY: `bcb` is live until `free_in_pool` after this scope ends.
+        let b = unsafe { &*bcb };
+        if release_resource {
+            // SAFETY: the pin took it on this thread.
+            unsafe { resource::ExReleaseResourceLite(b.resource()) };
         }
-        b.pin_count.set(count - 1);
-        if count > 1 {
-            return (NO_VACB, false);
-        }
-        // Mark dirty pages modified in PfnDb before releasing the VACB so a
-        // subsequent flush never loses writes even after `b.vacb` is cleared.
-        if b.is_dirty() && b.vacb.load(Ordering::Acquire) != NO_VACB {
-            cache::set_range_modified(b.base(), b.byte_length as usize);
-        }
-        let view = b.vacb.swap(NO_VACB, Ordering::AcqRel);
-        b.base_address.store(0, Ordering::Release);
-        let free = !b.is_dirty();
-        if free {
-            bcbs.retain(|&x| !core::ptr::eq(x, b));
-        }
-        (view, free)
-    });
+        // SAFETY: a BCB names its live map.
+        let scm = unsafe { &*b.scm };
+        scm.with_bcbs(|bcbs, _| {
+            let count = b.pin_count.get();
+            if count == 0 {
+                cache_manager_bugcheck(format_args!("a BCB nobody pins is unpinned ({bcb:p})"));
+            }
+            b.pin_count.set(count - 1);
+            if count > 1 {
+                return (NO_VACB, false);
+            }
+            // Mark dirty pages modified in PfnDb before releasing the VACB so a
+            // subsequent flush never loses writes even after `b.vacb` is cleared.
+            if b.is_dirty() && b.vacb.load(Ordering::Acquire) != NO_VACB {
+                cache::set_range_modified(b.base(), b.byte_length as usize);
+            }
+            let view = b.vacb.swap(NO_VACB, Ordering::AcqRel);
+            b.base_address.store(0, Ordering::Release);
+            let free = !b.is_dirty();
+            if free {
+                bcbs.retain(|&x| x != bcb);
+            }
+            (view, free)
+        })
+    };
     if view != NO_VACB {
         vacb::free_va(view);
     }
     if free {
-        let bcb = core::ptr::from_ref(b).cast_mut();
-        // SAFETY: off the list and pinned by nobody: nothing names it.
+        // SAFETY: off the list, pinned by nobody, and all `&Bcb` borrows ended above.
+        // Poison node_type before free so stale handle reuse fails closed (`FSCC-7`).
         unsafe {
+            (*bcb).node_type = 0;
             resource::ExDeleteResourceLite((*bcb).resource());
             free_in_pool(bcb);
         }
@@ -693,16 +713,24 @@ fn unpin(b: &Bcb, release_resource: bool) {
 }
 
 /// The kind of a handle a file system gives back.
-fn kind(handle: usize) -> Handle {
+///
+/// # Safety
+/// If `handle` is non-zero with bit 0 clear, `handle` must be readable as a
+/// `u16` node type (`FSCC-2`).
+unsafe fn kind(handle: usize) -> Handle {
     bcblist::handle_kind(handle, |address| {
-        // SAFETY: a handle with bit 0 clear points at a node type.
+        // SAFETY: per caller contract, a handle with bit 0 clear points at a node type.
         unsafe { (address as *const u16).read() }
     })
 }
 
 /// The BCB a handle is, or stop: `routine` was given something else.
-fn bcb_of(handle: usize, routine: &str) -> &'static Bcb {
-    match kind(handle) {
+///
+/// # Safety
+/// `handle` is a live BCB handle that remains valid for `'a` (`FSCC-2`).
+unsafe fn bcb_of<'a>(handle: usize, routine: &str) -> &'a Bcb {
+    // SAFETY: per caller contract.
+    match unsafe { kind(handle) } {
         // SAFETY: a BCB handle points at a live BCB.
         Handle::Bcb => unsafe { &*(handle as *const Bcb) },
         other => cache_manager_bugcheck(format_args!(
@@ -946,14 +974,13 @@ unsafe extern "C" fn nk_cc_prepare_pin_write(
 
 /// Mark `b` dirty and charge its pages, `lsn` (if given) its newest log
 /// sequence number.
-fn set_dirty(b: &Bcb, lsn: *const i64) {
+fn set_dirty(b: &Bcb, lsn: Option<i64>) {
     // SAFETY: a BCB names its live map.
     let scm = unsafe { &*b.scm };
     let became_dirty = {
         let _m = MASTER.lock();
         let mut d = DIRTY.lock();
-        // SAFETY: the caller's number, if any.
-        if let Some(&lsn) = unsafe { lsn.as_ref() } {
+        if let Some(lsn) = lsn {
             if b.oldest_lsn.load(Ordering::Relaxed) == 0 {
                 b.oldest_lsn.store(lsn, Ordering::Release);
             }
@@ -1028,10 +1055,17 @@ pub fn set_clean(b: &Bcb) -> (bool, i64, i64) {
 /// # Safety
 /// `bcb` is a handle from a pin (`Bcb` or `Obcb`); `lsn` null or readable.
 pub unsafe extern "C" fn CcSetDirtyPinnedData(bcb: *mut c_void, lsn: *const i64) {
-    match kind(bcb.addr()) {
-        Handle::Bcb => set_dirty(bcb_of(bcb.addr(), "CcSetDirtyPinnedData"), lsn),
+    // SAFETY: per caller contract.
+    let lsn = unsafe { lsn.as_ref().copied() };
+    // SAFETY: per caller contract.
+    match unsafe { kind(bcb.addr()) } {
+        Handle::Bcb => {
+            // SAFETY: `bcb` is a live BCB handle.
+            set_dirty(unsafe { bcb_of(bcb.addr(), "CcSetDirtyPinnedData") }, lsn);
+        }
         Handle::Obcb => {
-            let ob = obcb_root(obcb_of(bcb.addr()));
+            // SAFETY: `bcb` is a live OBCB handle.
+            let ob = obcb_root(unsafe { obcb_of(bcb.addr()) });
             for (child, _) in &ob.bcbs {
                 // SAFETY: child BCBs live while `ob` is pinned.
                 set_dirty(unsafe { &**child }, lsn);
@@ -1049,7 +1083,8 @@ pub unsafe extern "C" fn CcSetDirtyPinnedData(bcb: *mut c_void, lsn: *const i64)
 /// # Safety
 /// `bcb` is a handle from `CcMapData` or a pin, not given back yet.
 pub unsafe extern "C" fn CcUnpinData(bcb: *mut c_void) {
-    match kind(bcb.addr()) {
+    // SAFETY: per caller contract.
+    match unsafe { kind(bcb.addr()) } {
         Handle::Mapped(address) => match vacb::with(|p| p.vacb_of_handle(address)) {
             Some(i) => vacb::free_va(i),
             None => cache_manager_bugcheck(format_args!(
@@ -1057,10 +1092,18 @@ pub unsafe extern "C" fn CcUnpinData(bcb: *mut c_void) {
             )),
         },
         Handle::Bcb => {
-            let b = bcb_of(bcb.addr(), "CcUnpinData");
-            unpin(b, b.uses_resource.load(Ordering::Acquire));
+            let release_resource = {
+                // SAFETY: `bcb` is a live BCB handle; borrow ends before `unpin`.
+                let b = unsafe { bcb_of(bcb.addr(), "CcUnpinData") };
+                b.uses_resource.load(Ordering::Acquire)
+            };
+            // SAFETY: `bcb` is a live BCB handle owned by this unpin.
+            unsafe { unpin(bcb.cast::<Bcb>(), release_resource) };
         }
-        Handle::Obcb => unpin_obcb(bcb.addr(), true),
+        Handle::Obcb => {
+            // SAFETY: `bcb` is a live OBCB handle owned by this unpin.
+            unsafe { unpin_obcb(bcb.addr(), true) };
+        }
         other => cache_manager_bugcheck(format_args!(
             "CcUnpinData was given {bcb:p}, which is no handle the cache manager gave ({other:?})"
         )),
@@ -1075,7 +1118,8 @@ pub unsafe extern "C" fn CcUnpinData(bcb: *mut c_void) {
 /// # Safety
 /// `bcb` is a live mapped or pinned BCB handle.
 pub unsafe extern "C" fn CcRemapBcb(bcb: *mut c_void) -> *mut c_void {
-    match kind(bcb.addr()) {
+    // SAFETY: per caller contract.
+    match unsafe { kind(bcb.addr()) } {
         Handle::Mapped(address) => match vacb::with(|p| p.vacb_of_handle(address)) {
             Some(i) => {
                 vacb::add_ref(i);
@@ -1086,7 +1130,8 @@ pub unsafe extern "C" fn CcRemapBcb(bcb: *mut c_void) -> *mut c_void {
             )),
         },
         Handle::Bcb => {
-            let b = bcb_of(bcb.addr(), "CcRemapBcb");
+            // SAFETY: `bcb` is a live BCB handle.
+            let b = unsafe { bcb_of(bcb.addr(), "CcRemapBcb") };
             // SAFETY: a pinned BCB names its live map and holds a live VACB.
             let scm = unsafe { &*b.scm };
             let v = scm.with_bcbs(|_, _| b.vacb.load(Ordering::Acquire));
@@ -1100,17 +1145,21 @@ pub unsafe extern "C" fn CcRemapBcb(bcb: *mut c_void) -> *mut c_void {
         }
         Handle::Obcb => {
             let parent_ptr = bcb.cast::<Obcb>();
-            let ob = obcb_of(bcb.addr());
-            // Hold a reference on the parent `Obcb` so its contiguous `va_base`
-            // mapping and child BCB pins remain valid even if the caller unpins
-            // the original handle before unpinning this remapped handle.
-            ob.ref_count.fetch_add(1, Ordering::AcqRel);
+            let scm = {
+                // SAFETY: `bcb` is a live OBCB handle; borrow ends before any `unpin_obcb`.
+                let ob = unsafe { obcb_of(bcb.addr()) };
+                // Hold a reference on the parent `Obcb` so its contiguous `va_base`
+                // mapping and child BCB pins remain valid even if the caller unpins
+                // the original handle before unpinning this remapped handle.
+                ob.ref_count.fetch_add(1, Ordering::AcqRel);
+                ob.scm
+            };
             let clone = alloc_in_pool(
                 Obcb {
                     node_type: OBCB_NODE,
                     holds_resource: AtomicBool::new(false),
                     ref_count: AtomicU32::new(1),
-                    scm: ob.scm,
+                    scm,
                     parent: parent_ptr,
                     va_base: 0,
                     va_pages: 0,
@@ -1119,7 +1168,8 @@ pub unsafe extern "C" fn CcRemapBcb(bcb: *mut c_void) -> *mut c_void {
                 TAG_BCB,
             );
             if clone.is_null() {
-                unpin_obcb(parent_ptr.addr(), false);
+                // SAFETY: releasing the ref incremented above.
+                unsafe { unpin_obcb(parent_ptr.addr(), false) };
                 cache_manager_bugcheck(format_args!("CcRemapBcb: out of pool for OBCB clone"));
             }
             clone.cast()
@@ -1135,15 +1185,18 @@ pub unsafe extern "C" fn CcRemapBcb(bcb: *mut c_void) -> *mut c_void {
 /// # Safety
 /// `bcb` is a pinned BCB (`Bcb` or `Obcb`).
 pub unsafe extern "C" fn CcRepinBcb(bcb: *mut c_void) {
-    match kind(bcb.addr()) {
+    // SAFETY: per caller contract.
+    match unsafe { kind(bcb.addr()) } {
         Handle::Bcb => {
-            let b = bcb_of(bcb.addr(), "CcRepinBcb (0x2072)");
+            // SAFETY: `bcb` is a live BCB handle.
+            let b = unsafe { bcb_of(bcb.addr(), "CcRepinBcb (0x2072)") };
             // SAFETY: a BCB names its live map.
             let scm = unsafe { &*b.scm };
             scm.with_bcbs(|_, _| b.pin_count.set(b.pin_count.get() + 1));
         }
         Handle::Obcb => {
-            let ob = obcb_of(bcb.addr());
+            // SAFETY: `bcb` is a live OBCB handle.
+            let ob = unsafe { obcb_of(bcb.addr()) };
             ob.ref_count.fetch_add(1, Ordering::AcqRel);
         }
         other => cache_manager_bugcheck(format_args!(
@@ -1212,23 +1265,30 @@ pub unsafe extern "C" fn CcUnpinRepinnedBcb(
 ) {
     // SAFETY: per the contract.
     unsafe { (&raw mut (*iosb).Status).write(STATUS_SUCCESS) };
-    match kind(bcb.addr()) {
+    // SAFETY: per caller contract.
+    match unsafe { kind(bcb.addr()) } {
         Handle::Bcb => {
-            let b = bcb_of(bcb.addr(), "CcUnpinRepinnedBcb");
-            if write_through != 0
-                && let Some(res) = flush_repinned_one(b)
-            {
-                // SAFETY: per the contract.
-                unsafe { (&raw mut (*iosb).Status).write(res.Status) };
+            if write_through != 0 {
+                // SAFETY: `bcb` is a live BCB handle; borrow ends before `unpin`.
+                let b = unsafe { bcb_of(bcb.addr(), "CcUnpinRepinnedBcb") };
+                if let Some(res) = flush_repinned_one(b) {
+                    // SAFETY: per the contract.
+                    unsafe { (&raw mut (*iosb).Status).write(res.Status) };
+                }
+            } else {
+                // SAFETY: `bcb` is a live BCB handle; validate node type before unpinning.
+                let _ = unsafe { bcb_of(bcb.addr(), "CcUnpinRepinnedBcb") };
             }
-            unpin(b, false);
+            // SAFETY: `bcb` is a live BCB handle owned by this unpin.
+            unsafe { unpin(bcb.cast::<Bcb>(), false) };
             if write_through != 0 {
                 super::throttle::post_deferred();
             }
         }
         Handle::Obcb => {
-            let ob = obcb_root(obcb_of(bcb.addr()));
             if write_through != 0 {
+                // SAFETY: `bcb` is a live OBCB handle; borrow ends before `unpin_obcb`.
+                let ob = obcb_root(unsafe { obcb_of(bcb.addr()) });
                 let mut first_error: Option<NTSTATUS> = None;
                 for (child, _) in &ob.bcbs {
                     // SAFETY: child BCBs live while `ob` is pinned.
@@ -1244,7 +1304,8 @@ pub unsafe extern "C" fn CcUnpinRepinnedBcb(
                     unsafe { (&raw mut (*iosb).Status).write(err) };
                 }
             }
-            unpin_obcb(bcb.addr(), false);
+            // SAFETY: `bcb` is a live OBCB handle owned by this unpin.
+            unsafe { unpin_obcb(bcb.addr(), false) };
             if write_through != 0 {
                 super::throttle::post_deferred();
             }
@@ -1262,14 +1323,17 @@ pub unsafe extern "C" fn CcUnpinRepinnedBcb(
 /// # Safety
 /// `bcb` is a pinned BCB (`Bcb` or `Obcb`).
 pub unsafe extern "C" fn CcGetFileObjectFromBcb(bcb: *mut c_void) -> *mut FILE_OBJECT {
-    match kind(bcb.addr()) {
+    // SAFETY: per caller contract.
+    match unsafe { kind(bcb.addr()) } {
         Handle::Bcb => {
-            let b = bcb_of(bcb.addr(), "CcGetFileObjectFromBcb");
+            // SAFETY: `bcb` is a live BCB handle.
+            let b = unsafe { bcb_of(bcb.addr(), "CcGetFileObjectFromBcb") };
             // SAFETY: a BCB names its live map.
             unsafe { (*b.scm).file_object.get() }
         }
         Handle::Obcb => {
-            let ob = obcb_of(bcb.addr());
+            // SAFETY: `bcb` is a live OBCB handle.
+            let ob = unsafe { obcb_of(bcb.addr()) };
             // SAFETY: `ob` names its live map.
             unsafe { (*ob.scm).file_object.get() }
         }
@@ -1290,6 +1354,7 @@ pub fn delete_bcbs(scm: &Scm) {
                     "a map is deleted with BCB {bcb:p} pinned or dirty"
                 ));
             }
+            (*bcb).node_type = 0;
             resource::ExDeleteResourceLite((*bcb).resource());
             free_in_pool(bcb);
         }
@@ -1378,12 +1443,12 @@ pub fn take_dirty_run(
 /// pre-flush LSNs restored.
 pub fn finish_run(run: DirtyRun, redirty: bool) {
     for (ptr, takes, oldest_lsn, newest_lsn) in run.bcbs {
-        // SAFETY: held by the run's pin.
-        let b = unsafe { &*ptr };
         if redirty {
-            restore_dirty_lsns(b, oldest_lsn, newest_lsn);
+            // SAFETY: held by the run's pin; borrow ends before `unpin`.
+            restore_dirty_lsns(unsafe { &*ptr }, oldest_lsn, newest_lsn);
         }
-        unpin(b, takes);
+        // SAFETY: held by the run's pin; no `&Bcb` reference is alive.
+        unsafe { unpin(ptr, takes) };
     }
 }
 
@@ -1419,6 +1484,7 @@ pub fn discard_range(scm: &Scm, from: u64, to: u64) {
     for b in gone {
         // SAFETY: off the list and pinned by nobody.
         unsafe {
+            (*b).node_type = 0;
             resource::ExDeleteResourceLite((*b).resource());
             free_in_pool(b);
         }

@@ -199,7 +199,10 @@ fn write_one_cluster(mdl: *mut MDL) -> ClusterOutcome {
     let frames = &frames_buf[..nframes];
 
     let end_offset = (offset + (frames.len() * PAGE_SIZE) as u64) as i64;
-    let write_status = match crate::fsrtl::acquire::acquire_for_mod_write(file, end_offset) {
+    // SAFETY: `file` is pinned by the control area's `flushes` refcount for this write.
+    let write_status = match unsafe {
+        crate::fsrtl::acquire::acquire_for_mod_write(file, end_offset)
+    } {
         Err(st) => st,
         Ok(resource) => {
             let mut event = MaybeUninit::<KEVENT>::zeroed();
@@ -240,7 +243,8 @@ fn write_one_cluster(mdl: *mut MDL) -> ClusterOutcome {
                 super::fault::unmap_system(mdl);
                 iosb.Status
             };
-            crate::fsrtl::acquire::release_for_mod_write(file, resource);
+            // SAFETY: `file` and `resource` match the preceding `acquire_for_mod_write`.
+            unsafe { crate::fsrtl::acquire::release_for_mod_write(file, resource) };
             st
         }
     };

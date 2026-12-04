@@ -4,7 +4,7 @@
 use super::super::{TAG_FILE_NAME, device, irp, mount};
 use super::{
     IoError, IoResult, NK_FILE_EXT_MAGIC, NkFileExt, alloc_file_object, clear_file_flags, discard,
-    ext, file_of, related_device, request, set_file_flags, start, submit,
+    file_of, related_device, request, set_file_flags, start, submit,
 };
 use crate::mm::pool;
 use crate::ob::object::ObRef;
@@ -71,8 +71,62 @@ impl<'a> OpenRequest<'a> {
     }
 }
 
-/// Magic tag verifying an `OpenPacket` passed as `ParseContext` to
-/// [`parse_device`] / [`parse_file`] (`IopParseDevice`, ARCH-4).
+/// Active in-flight `(thread_addr, open_packet_addr)` pairs created by NK's
+/// `open_object_as` / `parse_file` (`IO-11`). Checked instead of trusting magic
+/// bytes in a foreign driver's `ParseContext`.
+static ACTIVE_OPEN_PACKETS: ke::SpinLock<Vec<(usize, usize)>> =
+    ke::SpinLock::new(ke::Rank::TableLeaf, Vec::new());
+
+/// RAII registration of an in-flight stack [`OpenPacket`] for the current thread.
+struct OpenPacketGuard {
+    thread: usize,
+    pkt: usize,
+}
+
+impl OpenPacketGuard {
+    fn enter(pkt: *mut OpenPacket<'_>) -> Self {
+        let thread = ke::thread::current().addr();
+        let pkt = pkt.addr();
+        ACTIVE_OPEN_PACKETS.lock().push((thread, pkt));
+        Self { thread, pkt }
+    }
+}
+
+impl Drop for OpenPacketGuard {
+    fn drop(&mut self) {
+        let empty = {
+            let mut active = ACTIVE_OPEN_PACKETS.lock();
+            if let Some(pos) = active
+                .iter()
+                .rposition(|&(t, p)| t == self.thread && p == self.pkt)
+            {
+                active.swap_remove(pos);
+            }
+            if active.is_empty() {
+                core::mem::take(&mut *active)
+            } else {
+                Vec::new()
+            }
+        };
+        drop(empty);
+    }
+}
+
+/// True iff `context` is a live [`OpenPacket`] registered by the current thread.
+fn is_active_open_packet(context: *mut c_void) -> bool {
+    if context.is_null() {
+        return false;
+    }
+    let thread = ke::thread::current().addr();
+    let addr = context.addr();
+    ACTIVE_OPEN_PACKETS
+        .lock()
+        .iter()
+        .any(|&(t, p)| t == thread && p == addr)
+}
+
+/// Magic tag still carried on [`OpenPacket`] for diagnostics alongside
+/// [`ACTIVE_OPEN_PACKETS`] membership.
 const OPEN_PACKET_MAGIC: u64 = u64::from_le_bytes(*b"NKOPNPKT");
 
 /// Maximum number of `STATUS_REPARSE` redirections followed during one open
@@ -133,9 +187,9 @@ pub unsafe extern "C" fn parse_device(
             )
         }
     };
-    // SAFETY: `context` is either null or points to an `OpenPacket` created by
-    // `open_object_as` / `parse_file` (external callers pass null per WDK).
-    let is_pkt = !context.is_null() && unsafe { context.cast::<u64>().read() == OPEN_PACKET_MAGIC };
+    // Verify `context` against the current thread's active `OpenPacket` table
+    // rather than trusting magic bytes in foreign memory (`IO-11`).
+    let is_pkt = is_active_open_packet(context);
 
     // Direct `DEVICE_OBJECT` lookup via `ObReferenceObjectByName` /
     // `ObOpenObjectByName` with `IoDeviceObjectType` (ARCH-4).
@@ -381,7 +435,8 @@ pub unsafe extern "C" fn parse_device(
         (*file).IrpList.Blink = &raw mut (*file).IrpList;
         se::token::SeCreateAccessState(state, aux, desired, &FILE_GENERIC_MAPPING);
         let named = set_name(file, remainder);
-        if let Some(file_ext) = ext(file) {
+        // SAFETY: `file` is freshly allocated and owned by this open path.
+        if let Some(file_ext) = super::ext_raw(file) {
             if !hint_dev.is_null() {
                 file_ext
                     .device_hint
@@ -550,7 +605,7 @@ pub unsafe extern "C" fn parse_file(
         {
             return STATUS_OBJECT_PATH_SYNTAX_BAD;
         }
-        let is_pkt = !context.is_null() && context.cast::<u64>().read() == OPEN_PACKET_MAGIC;
+        let is_pkt = is_active_open_packet(context);
         if is_pkt {
             let pkt = &mut *context.cast::<OpenPacket<'_>>();
             pkt.related = Some(ObRef::new(parse_object.cast()));
@@ -608,6 +663,7 @@ pub unsafe extern "C" fn parse_file(
                 granted: 0,
                 reparse_name: None,
             };
+            let _pkt_guard = OpenPacketGuard::enter(&raw mut pkt);
             parse_device(
                 dev.cast(),
                 object_type,
@@ -764,8 +820,10 @@ pub fn open_object_as(
             granted: 0,
             reparse_name: None,
         };
-        // SAFETY: `pkt` is a valid `OpenPacket` for the duration of this call.
-        match unsafe {
+        let _pkt_guard = OpenPacketGuard::enter(&raw mut pkt);
+        // SAFETY: `pkt` is a valid `OpenPacket` registered in `ACTIVE_OPEN_PACKETS`
+        // for the duration of this call.
+        let open_res = unsafe {
             ob::open_by_name_with_state(
                 cur_root,
                 cur_name,
@@ -776,7 +834,9 @@ pub fn open_object_as(
                 core::ptr::null_mut(),
                 (&raw mut pkt).cast(),
             )
-        } {
+        };
+        drop(_pkt_guard);
+        match open_res {
             Ok((ob, granted, _, _)) => {
                 let res = pkt.io_result.unwrap_or(IoResult {
                     status: STATUS_SUCCESS,
@@ -1199,7 +1259,10 @@ pub unsafe extern "C" fn IoCopyDeviceObjectHint(
     source: *mut FILE_OBJECT,
     target: *mut FILE_OBJECT,
 ) -> NTSTATUS {
-    let (Some(src_ext), Some(dst_ext)) = (ext(source), ext(target)) else {
+    // SAFETY: `source` and `target` are live `FILE_OBJECT`s per caller contract.
+    let (Some(src_ext), Some(dst_ext)) = (unsafe { super::ext_raw(source) }, unsafe {
+        super::ext_raw(target)
+    }) else {
         return STATUS_INVALID_PARAMETER;
     };
     if !dst_ext

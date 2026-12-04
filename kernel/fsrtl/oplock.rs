@@ -18,6 +18,7 @@ use crate::ke::{Rank, SpinLock};
 use crate::ob::object;
 use crate::ps::process;
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
@@ -159,15 +160,16 @@ unsafe fn deref_procs(procs: Vec<*mut u8>) {
 
 /// Global oplock subsystem state guarded by [`OPLOCK_LOCK`].
 struct OplockGlobal {
-    /// Live `OplockObject` pointers so IRP cancel routines can safely locate
-    /// the owning oplock without dereferencing a freed `OplockObject`.
-    objects: Vec<usize>,
+    /// Live `OplockObject` pointers so IRP cancel routines and `OPLOCK`
+    /// lookups can validate that a pointer came from `get_or_create_object`
+    /// without dereferencing a freed or foreign `OplockObject` (`FSCC-7`).
+    objects: BTreeSet<usize>,
 }
 
 impl OplockGlobal {
     const fn new() -> Self {
         Self {
-            objects: Vec::new(),
+            objects: BTreeSet::new(),
         }
     }
 }
@@ -255,9 +257,9 @@ impl Drop for SyncWaiterGuard {
         }
         self.armed = false;
         let removed = {
-            let _g = OPLOCK_LOCK.lock();
+            let g = OPLOCK_LOCK.lock();
             // SAFETY: holding `OPLOCK_LOCK`.
-            if let Some(obj) = unsafe { get_object(self.oplock) } {
+            if let Some(obj) = unsafe { get_object(&g, self.oplock) } {
                 let before = obj.waiters.len();
                 obj.waiters
                     .retain(|w| !matches!(w, Waiter::Sync { event } if *event == self.event));
@@ -548,11 +550,12 @@ unsafe fn resolve_oplock_key(
             {
                 // SAFETY: verified size.
                 let dual = unsafe { ctx.cast::<DualOplockKeyEcpContext>().read_unaligned() };
-                if dual.target_key_set != 0
-                    && let Some(ext) = crate::io::file::ext(file_obj)
-                {
-                    // SAFETY: `OPLOCK_LOCK` is held by caller.
-                    unsafe { *ext.oplock_key.get() = Some(dual.target_key) };
+                if dual.target_key_set != 0 {
+                    // SAFETY: `file_obj` is null or live per caller contract; `OPLOCK_LOCK` is held.
+                    if let Some(ext) = unsafe { crate::io::file::ext_raw(file_obj) } {
+                        // SAFETY: `OPLOCK_LOCK` is held by caller.
+                        unsafe { *ext.oplock_key_slot() = Some(dual.target_key) };
+                    }
                 }
                 if is_parent && dual.parent_key_set != 0 {
                     return Some(dual.parent_key);
@@ -576,19 +579,18 @@ unsafe fn resolve_oplock_key(
             if st_single == STATUS_SUCCESS && !ctx.is_null() && (ctx_sz as usize) >= 16 {
                 // SAFETY: verified size >= 16.
                 let key = unsafe { ctx.cast::<OplockKey>().read_unaligned() };
-                if let Some(ext) = crate::io::file::ext(file_obj) {
+                // SAFETY: `file_obj` is null or live per caller contract; `OPLOCK_LOCK` is held.
+                if let Some(ext) = unsafe { crate::io::file::ext_raw(file_obj) } {
                     // SAFETY: `OPLOCK_LOCK` is held by caller.
-                    unsafe { *ext.oplock_key.get() = Some(key) };
+                    unsafe { *ext.oplock_key_slot() = Some(key) };
                 }
                 return Some(key);
             }
         }
     }
     let _ = g;
-    crate::io::file::ext(file_obj).and_then(|ext| {
-        // SAFETY: `OPLOCK_LOCK` is held by caller.
-        unsafe { *ext.oplock_key.get() }
-    })
+    // SAFETY: `file_obj` is null or live per caller contract; `OPLOCK_LOCK` is held.
+    unsafe { crate::io::file::ext_raw(file_obj).and_then(|ext| *ext.oplock_key_slot()) }
 }
 
 /// Ensure `*oplock` points to an allocated `OplockObject` under `OPLOCK_LOCK`.
@@ -602,7 +604,12 @@ unsafe fn get_or_create_object<'a>(
     // SAFETY: per caller contract.
     let existing = unsafe { oplock.read_unaligned() };
     if !existing.is_null() {
-        // SAFETY: `existing` is a live `OplockObject` guarded by `OPLOCK_LOCK`.
+        if !g.objects.contains(&existing.addr()) {
+            crate::kd::bugcheck(format_args!(
+                "fsrtl::oplock: unknown OPLOCK object {existing:p}"
+            ));
+        }
+        // SAFETY: `existing` is registered in `g.objects` and guarded by `OPLOCK_LOCK`.
         return unsafe { &mut *existing.cast::<OplockObject>() };
     }
     let obj = Box::new(OplockObject {
@@ -614,16 +621,20 @@ unsafe fn get_or_create_object<'a>(
     let raw = Box::into_raw(obj);
     // SAFETY: write back opaque pointer to caller's `OPLOCK` field.
     unsafe { oplock.write_unaligned(raw.cast()) };
-    g.objects.push(raw as usize);
+    g.objects.insert(raw.addr());
     // SAFETY: `raw` is live until `FsRtlUninitializeOplock`.
     unsafe { &mut *raw }
 }
 
-/// Read an existing `OplockObject` if `*oplock` is non-null.
+/// Read an existing `OplockObject` if `*oplock` is non-null, validating it is
+/// currently registered in `g.objects` (`FSCC-7`).
 ///
 /// # Safety
 /// Caller holds `OPLOCK_LOCK` and `oplock` points to a valid `OPLOCK` field.
-unsafe fn get_object<'a>(oplock: *const *mut c_void) -> Option<&'a mut OplockObject> {
+unsafe fn get_object<'a>(
+    g: &OplockGlobal,
+    oplock: *const *mut c_void,
+) -> Option<&'a mut OplockObject> {
     if oplock.is_null() {
         return None;
     }
@@ -632,7 +643,10 @@ unsafe fn get_object<'a>(oplock: *const *mut c_void) -> Option<&'a mut OplockObj
     if ptr.is_null() {
         None
     } else {
-        // SAFETY: `ptr` is a live `OplockObject` guarded by `OPLOCK_LOCK`.
+        if !g.objects.contains(&ptr.addr()) {
+            crate::kd::bugcheck(format_args!("fsrtl::oplock: unknown OPLOCK object {ptr:p}"));
+        }
+        // SAFETY: `ptr` is registered in `g.objects` and guarded by `OPLOCK_LOCK`.
         Some(unsafe { &mut *ptr.cast::<OplockObject>() })
     }
 }
@@ -667,14 +681,19 @@ pub unsafe extern "C" fn FsRtlUninitializeOplock(oplock: *mut *mut c_void) {
         }
         // SAFETY: clear caller's `OPLOCK` field under `OPLOCK_LOCK`.
         unsafe { oplock.write_unaligned(core::ptr::null_mut()) };
-        let addr = ptr as usize;
-        g.objects.retain(|&a| a != addr);
+        let addr = ptr.addr();
+        if !g.objects.remove(&addr) {
+            crate::kd::bugcheck(format_args!(
+                "FsRtlUninitializeOplock: unknown OPLOCK object {ptr:p}"
+            ));
+        }
         let empty_objects = if g.objects.is_empty() {
             core::mem::take(&mut g.objects)
         } else {
-            Vec::new()
+            BTreeSet::new()
         };
-        // SAFETY: `ptr` was allocated by `Box::into_raw` in `get_or_create_object`.
+        // SAFETY: `ptr` was allocated by `Box::into_raw` in `get_or_create_object`
+        // and verified present in `g.objects`.
         let obj = unsafe { &mut *ptr.cast::<OplockObject>() };
         let breaks = obj.machine.uninitialize();
         // SAFETY: holding `OPLOCK_LOCK`.
@@ -815,7 +834,7 @@ pub unsafe extern "C" fn FsRtlOplockFsctrlEx(
             let status = {
                 let g = OPLOCK_LOCK.lock();
                 // SAFETY: holding `OPLOCK_LOCK`.
-                let Some(obj) = (unsafe { get_object(oplock) }) else {
+                let Some(obj) = (unsafe { get_object(&g, oplock) }) else {
                     drop(g);
                     return complete_now(STATUS_SUCCESS, 0);
                 };
@@ -841,7 +860,7 @@ pub unsafe extern "C" fn FsRtlOplockFsctrlEx(
             let (status, waiters_to_wake, dropped_procs) = {
                 let g = OPLOCK_LOCK.lock();
                 // SAFETY: holding `OPLOCK_LOCK`.
-                let Some(obj) = (unsafe { get_object(oplock) }) else {
+                let Some(obj) = (unsafe { get_object(&g, oplock) }) else {
                     drop(g);
                     return complete_now(STATUS_INVALID_OPLOCK_PROTOCOL, 0);
                 };
@@ -959,9 +978,9 @@ pub unsafe extern "C" fn FsRtlOplockFsctrlEx(
                     // SAFETY: stack event, waited on before returning.
                     unsafe { wait::KeInitializeEvent(ev.as_mut_ptr(), 0, 0) };
                     let should_wait = {
-                        let _g = OPLOCK_LOCK.lock();
+                        let g = OPLOCK_LOCK.lock();
                         // SAFETY: holding `OPLOCK_LOCK`.
-                        if let Some(obj) = unsafe { get_object(oplock) }
+                        if let Some(obj) = unsafe { get_object(&g, oplock) }
                             && obj.machine.is_breaking()
                         {
                             obj.waiters.push(Waiter::Sync {
@@ -1116,13 +1135,14 @@ unsafe fn check_or_break_impl(
         // SAFETY: holding `OPLOCK_LOCK`.
         let caller_key = unsafe { resolve_oplock_key(&mut g, irp_ptr, file_obj, is_parent) };
         if matches!(op, CheckOp::Cleanup)
-            && let Some(ext) = crate::io::file::ext(file_obj)
+            // SAFETY: `file_obj` is null or live per caller contract; `OPLOCK_LOCK` is held.
+            && let Some(ext) = unsafe { crate::io::file::ext_raw(file_obj) }
         {
             // SAFETY: holding `OPLOCK_LOCK`.
-            unsafe { *ext.oplock_key.get() = None };
+            unsafe { *ext.oplock_key_slot() = None };
         }
         // SAFETY: holding `OPLOCK_LOCK`.
-        let Some(obj) = (unsafe { get_object(oplock) }) else {
+        let Some(obj) = (unsafe { get_object(&g, oplock) }) else {
             return STATUS_SUCCESS;
         };
 
@@ -1221,7 +1241,7 @@ unsafe fn check_or_break_impl(
                     let immediate_complete = {
                         let g = OPLOCK_LOCK.lock();
                         // SAFETY: holding `OPLOCK_LOCK`.
-                        let obj_opt = unsafe { get_object(oplock) };
+                        let obj_opt = unsafe { get_object(&g, oplock) };
                         if let Some(obj) = obj_opt
                             && obj.machine.is_breaking()
                         {
@@ -1536,9 +1556,9 @@ pub unsafe extern "C" fn FsRtlOplockBreakToNoneEx(
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field.
 pub unsafe extern "C" fn FsRtlOplockIsFastIoPossible(oplock: *const *mut c_void) -> u8 {
-    let _g = OPLOCK_LOCK.lock();
+    let g = OPLOCK_LOCK.lock();
     // SAFETY: holding `OPLOCK_LOCK`.
-    match unsafe { get_object(oplock) } {
+    match unsafe { get_object(&g, oplock) } {
         Some(obj) => u8::from(obj.machine.is_fast_io_possible()),
         None => 1,
     }
@@ -1549,9 +1569,9 @@ pub unsafe extern "C" fn FsRtlOplockIsFastIoPossible(oplock: *const *mut c_void)
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field.
 pub unsafe extern "C" fn FsRtlCurrentOplock(oplock: *const *mut c_void) -> u8 {
-    let _g = OPLOCK_LOCK.lock();
+    let g = OPLOCK_LOCK.lock();
     // SAFETY: holding `OPLOCK_LOCK`.
-    match unsafe { get_object(oplock) } {
+    match unsafe { get_object(&g, oplock) } {
         Some(obj) => u8::from(obj.machine.has_any()),
         None => 0,
     }
@@ -1562,9 +1582,9 @@ pub unsafe extern "C" fn FsRtlCurrentOplock(oplock: *const *mut c_void) -> u8 {
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field.
 pub unsafe extern "C" fn FsRtlCurrentBatchOplock(oplock: *const *mut c_void) -> u8 {
-    let _g = OPLOCK_LOCK.lock();
+    let g = OPLOCK_LOCK.lock();
     // SAFETY: holding `OPLOCK_LOCK`.
-    match unsafe { get_object(oplock) } {
+    match unsafe { get_object(&g, oplock) } {
         Some(obj) => u8::from(obj.machine.has_batch()),
         None => 0,
     }
@@ -1575,9 +1595,9 @@ pub unsafe extern "C" fn FsRtlCurrentBatchOplock(oplock: *const *mut c_void) -> 
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field.
 pub unsafe extern "C" fn FsRtlCurrentOplockH(oplock: *const *mut c_void) -> u8 {
-    let _g = OPLOCK_LOCK.lock();
+    let g = OPLOCK_LOCK.lock();
     // SAFETY: holding `OPLOCK_LOCK`.
-    match unsafe { get_object(oplock) } {
+    match unsafe { get_object(&g, oplock) } {
         Some(obj) => u8::from(obj.machine.has_handle()),
         None => 0,
     }
@@ -1592,9 +1612,9 @@ pub unsafe extern "C" fn FsRtlCurrentOplockH(oplock: *const *mut c_void) -> u8 {
 pub unsafe extern "C" fn FsRtlOplockGetAnyBreakOwnerProcess(
     oplock: *const *mut c_void,
 ) -> *mut c_void {
-    let _g = OPLOCK_LOCK.lock();
+    let g = OPLOCK_LOCK.lock();
     // SAFETY: holding `OPLOCK_LOCK`.
-    let Some(obj) = (unsafe { get_object(oplock) }) else {
+    let Some(obj) = (unsafe { get_object(&g, oplock) }) else {
         return core::ptr::null_mut();
     };
     let Some(addr) = obj.machine.any_break_owner_process() else {
@@ -1641,7 +1661,10 @@ pub unsafe extern "C" fn FsRtlOplockIsSharedRequest(irp_ptr: *mut IRP) -> u8 {
 
 /// [`FsRtlOplockKeysEqual`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtloplockkeysequal):
 /// compare the oplock keys associated with two file objects.
-pub extern "C" fn FsRtlOplockKeysEqual(fo1: *mut c_void, fo2: *mut c_void) -> u8 {
+///
+/// # Safety
+/// `fo1` and `fo2` are null or live `FILE_OBJECT` pointers.
+pub unsafe extern "C" fn FsRtlOplockKeysEqual(fo1: *mut c_void, fo2: *mut c_void) -> u8 {
     if fo1.is_null() || fo2.is_null() {
         return 0;
     }
@@ -1649,14 +1672,12 @@ pub extern "C" fn FsRtlOplockKeysEqual(fo1: *mut c_void, fo2: *mut c_void) -> u8
         return 1;
     }
     let _g = OPLOCK_LOCK.lock();
-    let k1 = crate::io::file::ext(fo1.cast()).and_then(|e| {
-        // SAFETY: `OPLOCK_LOCK` is held.
-        unsafe { *e.oplock_key.get() }
-    });
-    let k2 = crate::io::file::ext(fo2.cast()).and_then(|e| {
-        // SAFETY: `OPLOCK_LOCK` is held.
-        unsafe { *e.oplock_key.get() }
-    });
+    // SAFETY: `fo1` and `fo2` are live `FILE_OBJECT`s per caller contract; `OPLOCK_LOCK` is held.
+    let (k1, k2) = unsafe {
+        let k1 = crate::io::file::ext_raw(fo1.cast()).and_then(|e| *e.oplock_key_slot());
+        let k2 = crate::io::file::ext_raw(fo2.cast()).and_then(|e| *e.oplock_key_slot());
+        (k1, k2)
+    };
     match (k1, k2) {
         (Some(a), Some(b)) => u8::from(a == b),
         _ => 0,

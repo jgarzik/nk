@@ -218,7 +218,8 @@ pub unsafe fn copy_read(
                         .load(core::sync::atomic::Ordering::Acquire),
                 )
             };
-            super::lazy::schedule_read_ahead(file, scm, before, offset, length, mask);
+            // SAFETY: `file` is a live `FILE_OBJECT` per caller contract.
+            unsafe { super::lazy::schedule_read_ahead(file, scm, before, offset, length, mask) };
         }
     }
     Ok(done)
