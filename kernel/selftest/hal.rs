@@ -1,6 +1,8 @@
 //! Variables drivers import: the HAL's dispatch tables and the kernel's
 //! start-up state.
 
+#![deny(unsafe_code)]
+
 use crate::hal::dispatch;
 use crate::kd::variables;
 use crate::test::{Group, Report};

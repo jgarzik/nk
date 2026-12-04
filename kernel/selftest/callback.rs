@@ -1,6 +1,8 @@
 //! Callback objects and one-time initialisation, through the routines
 //! drivers call, with routines as a driver has them.
 
+#![deny(unsafe_code)]
+
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 

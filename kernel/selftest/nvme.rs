@@ -3,6 +3,8 @@
 //! discovery (`partmgr`/`volmgr`/`mountmgr`), and FAT32 read + writeback
 //! (`fastfat.sys`) verified offline by the host.
 
+#![deny(unsafe_code)]
+
 use crate::io::service;
 use crate::ldr;
 use crate::pnp::node::{self, State};

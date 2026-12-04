@@ -1,0 +1,206 @@
+# Ratchet ceilings for `tools/unsafe_audit_gate.py` (doc/UNSAFE.md §7).
+# Counts may only stay flat or decrease; regenerate only to tighten ceilings.
+
+s1_allowlist = [
+    "kernel/ex/work.rs::io_test",
+    "kernel/io/driver.rs::unload",
+    "kernel/mm/flush.rs::wake_flush_waiters",
+    "kernel/mm/section.rs::adjust_image_view_counts",
+    "kernel/mm/section.rs::attach_data_section",
+    "kernel/mm/section.rs::control_area",
+    "kernel/mm/section.rs::disable_modified_write",
+    "kernel/mm/section.rs::ensure_dir_capacity",
+    "kernel/mm/section.rs::existing_section",
+    "kernel/mm/section.rs::grow_backing_size",
+    "kernel/mm/section.rs::image_control_area",
+    "kernel/mm/section.rs::purge_backing_control_area",
+]
+
+[total]
+unsafe_blocks = 8590
+per_the_contract = 2258
+provenance = 376
+dot_body = 129
+mode_i8 = 107
+
+[subsystems.alpc]
+unsafe_blocks = 56
+per_the_contract = 2
+provenance = 22
+dot_body = 11
+mode_i8 = 2
+
+[subsystems.arch]
+unsafe_blocks = 314
+per_the_contract = 39
+provenance = 35
+dot_body = 0
+mode_i8 = 0
+
+[subsystems.cc]
+unsafe_blocks = 367
+per_the_contract = 60
+provenance = 0
+dot_body = 1
+mode_i8 = 0
+
+[subsystems.cm]
+unsafe_blocks = 67
+per_the_contract = 36
+provenance = 2
+dot_body = 9
+mode_i8 = 3
+
+[subsystems.etw]
+unsafe_blocks = 26
+per_the_contract = 9
+provenance = 3
+dot_body = 0
+mode_i8 = 0
+
+[subsystems.ex]
+unsafe_blocks = 504
+per_the_contract = 232
+provenance = 24
+dot_body = 6
+mode_i8 = 0
+
+[subsystems.export]
+unsafe_blocks = 2
+per_the_contract = 1
+provenance = 0
+dot_body = 0
+mode_i8 = 0
+
+[subsystems.fsrtl]
+unsafe_blocks = 421
+per_the_contract = 118
+provenance = 8
+dot_body = 0
+mode_i8 = 0
+
+[subsystems.hal]
+unsafe_blocks = 194
+per_the_contract = 48
+provenance = 2
+dot_body = 0
+mode_i8 = 0
+
+[subsystems.io]
+unsafe_blocks = 812
+per_the_contract = 393
+provenance = 37
+dot_body = 14
+mode_i8 = 43
+
+[subsystems.kd]
+unsafe_blocks = 21
+per_the_contract = 2
+provenance = 0
+dot_body = 0
+mode_i8 = 0
+
+[subsystems.ke]
+unsafe_blocks = 694
+per_the_contract = 277
+provenance = 4
+dot_body = 2
+mode_i8 = 7
+
+[subsystems.ldr]
+unsafe_blocks = 42
+per_the_contract = 2
+provenance = 0
+dot_body = 1
+mode_i8 = 0
+
+[subsystems.mm]
+unsafe_blocks = 504
+per_the_contract = 71
+provenance = 16
+dot_body = 1
+mode_i8 = 0
+
+[subsystems.ob]
+unsafe_blocks = 503
+per_the_contract = 141
+provenance = 0
+dot_body = 51
+mode_i8 = 17
+
+[subsystems.pnp]
+unsafe_blocks = 192
+per_the_contract = 54
+provenance = 18
+dot_body = 0
+mode_i8 = 3
+
+[subsystems.po]
+unsafe_blocks = 100
+per_the_contract = 34
+provenance = 3
+dot_body = 0
+mode_i8 = 0
+
+[subsystems.ps]
+unsafe_blocks = 530
+per_the_contract = 131
+provenance = 84
+dot_body = 11
+mode_i8 = 1
+
+[subsystems.root]
+unsafe_blocks = 11
+per_the_contract = 0
+provenance = 0
+dot_body = 0
+mode_i8 = 0
+
+[subsystems.rtl]
+unsafe_blocks = 580
+per_the_contract = 378
+provenance = 31
+dot_body = 0
+mode_i8 = 0
+
+[subsystems.se]
+unsafe_blocks = 231
+per_the_contract = 129
+provenance = 5
+dot_body = 1
+mode_i8 = 8
+
+[subsystems.selftest]
+unsafe_blocks = 2121
+per_the_contract = 70
+provenance = 47
+dot_body = 17
+mode_i8 = 0
+
+[subsystems.svc]
+unsafe_blocks = 127
+per_the_contract = 18
+provenance = 11
+dot_body = 4
+mode_i8 = 18
+
+[subsystems.testhooks]
+unsafe_blocks = 6
+per_the_contract = 0
+provenance = 0
+dot_body = 0
+mode_i8 = 1
+
+[subsystems.tm]
+unsafe_blocks = 138
+per_the_contract = 1
+provenance = 18
+dot_body = 0
+mode_i8 = 4
+
+[subsystems.whea]
+unsafe_blocks = 27
+per_the_contract = 12
+provenance = 6
+dot_body = 0
+mode_i8 = 0

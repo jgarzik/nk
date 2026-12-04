@@ -1,5 +1,7 @@
 //! Tests of deferred procedure calls.
 
+#![deny(unsafe_code)]
+
 use crate::ke::dpc;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;

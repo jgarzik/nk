@@ -1,5 +1,7 @@
 //! Tests of running on every processor.
 
+#![deny(unsafe_code)]
+
 use crate::ke::{ipi, smp, spinlock};
 use crate::test::{Group, Report};
 use core::fmt::Display;

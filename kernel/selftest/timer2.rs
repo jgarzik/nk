@@ -1,6 +1,8 @@
 //! `KTIMER2` through the routines drivers call, in storage of the
 //! caller's.
 
+#![deny(unsafe_code)]
+
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 

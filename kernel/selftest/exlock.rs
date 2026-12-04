@@ -2,6 +2,8 @@
 //! spin lock guards, through the routines drivers call. The words'
 //! rules are tested on the host (`nk_ex::rundown`, `nk_ex::spinlock`).
 
+#![deny(unsafe_code)]
+
 use crate::ex::{rundown, spinlock};
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;

@@ -7,6 +7,8 @@
 //!    committed `svc/services.tsv` (verified against `ntdll.dll` by
 //!    `tools/svctable.py`).
 
+#![deny(unsafe_code)]
+
 use std::fmt::Write as _;
 use std::path::PathBuf;
 

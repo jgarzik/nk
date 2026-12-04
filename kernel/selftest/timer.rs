@@ -1,5 +1,7 @@
 //! Tests of kernel timers.
 
+#![deny(unsafe_code)]
+
 use crate::ke::timer;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
