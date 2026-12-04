@@ -97,10 +97,6 @@ pub struct Thread {
     /// Active `KeUserModeCallback` kernel frame chain head (lives on this
     /// thread's kernel stack while inside a user-mode callback), or null.
     callback_frame: *mut u8,
-    /// Lowered `TSS.RSP0` / `GS_KERNEL_RSP0` while inside a `KeUserModeCallback`
-    /// so interrupts and nested syscalls land below suspended kernel frames
-    /// (`0` when no callback is active -> use `active_stack().top`).
-    callback_rsp0: u64,
     /// Pending `NtCallbackReturn` status to be executed at the assembly boundary
     /// (`nk_syscall_entry` / `nk_trap_common`) once all inner Rust frames have
     /// returned cleanly (`0` = none, `(1 << 32) | (status as u32)` = pending).
@@ -223,7 +219,7 @@ const MAX_STRANDED: usize = MAX_SEGMENTS + 1;
 
 /// The most stack segments a thread runs on at once, beyond its own
 /// stack.
-pub const MAX_SEGMENTS: usize = 6;
+pub const MAX_SEGMENTS: usize = 8;
 
 /// Clock ticks between anti-starvation aging scans (~312 ms at 15.625 ms/tick).
 const AGE_SCAN_TICKS: u32 = 20;
@@ -766,23 +762,6 @@ pub fn segments_in_use() -> usize {
     usize::from(unsafe { (*current()).segments_in_use })
 }
 
-/// Effective Ring-0 entry `RSP0` for `thread` on `stack`: preserves the
-/// lowered `callback_rsp0` whenever it lies within `stack`'s bounds, else
-/// falls back to `stack.top`.
-///
-/// # Safety
-/// `thread` is a live `Thread`.
-#[inline]
-unsafe fn effective_rsp0(thread: *const Thread, stack: Stack) -> u64 {
-    // SAFETY: per the contract.
-    let cb = unsafe { (*thread).callback_rsp0 };
-    if cb >= stack.base && cb <= stack.top {
-        cb
-    } else {
-        stack.top
-    }
-}
-
 /// Say that the running thread `me` now runs on `stack`: in its
 /// `KTHREAD`, as Windows reports a segment, and to this processor's
 /// overflow check.
@@ -791,15 +770,13 @@ unsafe fn effective_rsp0(thread: *const Thread, stack: Stack) -> u64 {
 /// `me` is the running thread, at `DISPATCH_LEVEL`.
 unsafe fn publish_stack(me: *mut Thread, stack: Stack) {
     // SAFETY: per the contract.
-    let eff_top = unsafe { effective_rsp0(me, stack) };
-    // SAFETY: per the contract.
     unsafe {
-        field::<u64>(me, layout::INITIAL_STACK).write(eff_top);
+        field::<u64>(me, layout::INITIAL_STACK).write(stack.top);
         field::<u64>(me, layout::STACK_BASE).write(stack.top);
         field::<u64>(me, layout::STACK_LIMIT).write(stack.base);
     }
     // SAFETY: `stack` is the running thread's live kernel stack.
-    unsafe { arch::set_kernel_stack(stack.base, eff_top) };
+    unsafe { arch::set_kernel_stack(stack.base, stack.top) };
 }
 
 /// # Safety
@@ -849,7 +826,6 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         (&raw mut (*thread).active_ef).write(0);
         (&raw mut (*thread).force_iret).write(false);
         (&raw mut (*thread).callback_frame).write(core::ptr::null_mut());
-        (&raw mut (*thread).callback_rsp0).write(0);
         (&raw mut (*thread).pending_cb_return).write(AtomicU64::new(0));
         (&raw mut (*thread).suspend_count).write(AtomicU32::new(0));
         (&raw mut (*thread).queue).write(AtomicPtr::new(core::ptr::null_mut()));
@@ -1167,33 +1143,6 @@ pub unsafe fn set_callback_frame(frame: *mut u8) {
     let me = current();
     // SAFETY: `me` is the running thread.
     unsafe { (*me).callback_frame = frame };
-}
-
-/// Read the running thread's active `KeUserModeCallback` lowered `RSP0` (`0` = none).
-#[allow(dead_code)]
-pub fn callback_rsp0() -> u64 {
-    let me = current();
-    // SAFETY: `me` is the running thread.
-    unsafe { (*me).callback_rsp0 }
-}
-
-/// Update the running thread's lowered `RSP0` (`0` = restore normal `active_stack().top`)
-/// and immediately reprogram the current CPU's `TSS.RSP0` / `GS_KERNEL_RSP0`.
-///
-/// # Safety
-/// Must be called with interrupts disabled (or before returning to Ring 3)
-/// with `rsp0 == 0` or a 16-byte-aligned address inside the current kernel stack.
-#[allow(dead_code)]
-pub unsafe fn set_callback_rsp0(rsp0: u64) {
-    let me = current();
-    // SAFETY: `me` is the running thread.
-    unsafe {
-        (*me).callback_rsp0 = rsp0;
-        let stack = active_stack(me);
-        let eff = effective_rsp0(me, stack);
-        field::<u64>(me, layout::INITIAL_STACK).write(eff);
-        arch::set_kernel_stack(stack.base, eff);
-    }
 }
 
 /// Active kernel stack bounds `(base, top)` for the running thread.
@@ -2311,8 +2260,7 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
         set_state(next, layout::state::RUNNING);
         set_current(next);
         let next_stack = active_stack(next);
-        let next_top = effective_rsp0(next, next_stack);
-        arch::set_kernel_stack(next_stack.base, next_top);
+        arch::set_kernel_stack(next_stack.base, next_stack.top);
         let old_proc =
             field::<*mut crate::ps::process::Process>(me, layout::APC_STATE_PROCESS).read();
         let new_proc =

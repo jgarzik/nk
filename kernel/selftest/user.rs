@@ -2828,6 +2828,17 @@ nk_user_stub_cb_end:
             }
         }
 
+        static DEPTH1_STACK_BASE: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static DEPTH2_STACK_BASE: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static DEPTH2_SEGMENTS: AtomicU32 = AtomicU32::new(0);
+        static DEPTH1_AFTER_SEGMENTS: AtomicU32 = AtomicU32::new(u32::MAX);
+        DEPTH1_STACK_BASE.store(0, Ordering::SeqCst);
+        DEPTH2_STACK_BASE.store(0, Ordering::SeqCst);
+        DEPTH2_SEGMENTS.store(0, Ordering::SeqCst);
+        DEPTH1_AFTER_SEGMENTS.store(u32::MAX, Ordering::SeqCst);
+
         /// Shadow service 0x1000 (0 stack args): triggers depth-1 KeUserModeCallback.
         ///
         /// # Safety
@@ -2836,6 +2847,7 @@ nk_user_stub_cb_end:
             if a0 != 0xAA || a1 != 0xBB || a2 != 0xCC || a3 != 0xDD {
                 return STATUS_UNSUCCESSFUL as u32 as usize;
             }
+            DEPTH1_STACK_BASE.store(thread::active_stack_bounds().0, Ordering::SeqCst);
             let input: u64 = 0x1122_3344_5566_7788;
             let mut out_buf: *mut c_void = core::ptr::null_mut();
             let mut out_len: u32 = 0;
@@ -2849,6 +2861,7 @@ nk_user_stub_cb_end:
                     &raw mut out_len,
                 )
             };
+            DEPTH1_AFTER_SEGMENTS.store(thread::segments_in_use() as u32, Ordering::SeqCst);
             if st != STATUS_SUCCESS || out_len != 8 || out_buf.is_null() {
                 return STATUS_UNSUCCESSFUL as u32 as usize;
             }
@@ -2888,6 +2901,8 @@ nk_user_stub_cb_end:
                 thread::object_field::<u8>(me, nk_ntabi::thread::CALLBACK_NESTING_LEVEL).read()
             };
             DEPTH2_NESTING.store(u32::from(nest), Ordering::SeqCst);
+            DEPTH2_STACK_BASE.store(thread::active_stack_bounds().0, Ordering::SeqCst);
+            DEPTH2_SEGMENTS.store(thread::segments_in_use() as u32, Ordering::SeqCst);
             let sum = (a0 + a1 + a2 + a3 + a4 + a5) as u64;
             let mut out_buf: *mut c_void = core::ptr::null_mut();
             let mut out_len: u32 = 0;
@@ -3087,6 +3102,17 @@ nk_user_stub_cb_end:
             }
             if DEPTH2_NESTING.load(Ordering::SeqCst) != 1 {
                 return Err("CallbackNestingLevel was not 1 on entry to depth-2 shadow syscall");
+            }
+            if DEPTH2_SEGMENTS.load(Ordering::SeqCst) != 1
+                || DEPTH1_STACK_BASE.load(Ordering::SeqCst)
+                    == DEPTH2_STACK_BASE.load(Ordering::SeqCst)
+            {
+                return Err(
+                    "nested KeUserModeCallback did not run on a fresh kernel stack segment",
+                );
+            }
+            if DEPTH1_AFTER_SEGMENTS.load(Ordering::SeqCst) != 0 {
+                return Err("KeUserModeCallback did not release its kernel stack segment on return");
             }
             if PROC_INIT.load(Ordering::SeqCst) != 1 || THREAD_INIT.load(Ordering::SeqCst) != 1 {
                 return Err("PsConvertToGuiThread did not invoke process+thread init callouts once");

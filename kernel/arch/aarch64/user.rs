@@ -25,10 +25,6 @@ use nk_ntabi::thread as thread_layout;
 /// SPSR_EL1 NZCV condition flags (the only bits user mode may alter via `NtContinue`).
 const SPSR_NZCV: u64 = 0xF000_0000;
 
-/// Minimum remaining kernel stack bytes required before entering a nested
-/// user-mode callback.
-const MIN_CALLBACK_STACK_HEADROOM: u64 = 8192;
-
 /// Maximum nested `KeUserModeCallback` depth (matches Windows 10).
 const MAX_CALLBACK_NESTING: u8 = 32;
 
@@ -118,9 +114,10 @@ nk_enter_user_mode:
     .seh_endproc
 
     .globl nk_call_user_mode
-// x0 = *mut CallbackFrame (field 0 = saved_sp), x1 = user PC, x2 = user SP.
-// Saves callee-saved kernel registers on SP_EL1 (which naturally stays lowered
-// below this frame while EL0 runs) and transitions to EL0t via `eret`. Resumes
+// x0 = *mut CallbackFrame (field 0 = saved_sp), x1 = user PC, x2 = user SP,
+// x3 = fresh callback kernel stack top (SP_EL1 for nested EL0 traps/SVCs).
+// Saves callee-saved kernel registers on the outer SP_EL1, switches SP_EL1 to
+// `x3` (a fresh 32 KiB segment), and transitions to EL0t via `eret`. Resumes
 // when `NtCallbackReturn` invokes `nk_callback_return(saved_sp, status)`.
 nk_call_user_mode:
     .seh_proc nk_call_user_mode
@@ -153,6 +150,7 @@ nk_call_user_mode:
     mov x9, sp
     str x9, [x0]
     msr daifset, #2
+    mov sp, x3
     msr sp_el0, x2
     msr elr_el1, x1
     msr spsr_el1, xzr
@@ -255,7 +253,12 @@ nk_callback_return:
 
 unsafe extern "C" {
     fn nk_enter_user_mode(pc: u64, sp: u64, arg0: u64, arg1: u64, ksp_top: u64) -> !;
-    fn nk_call_user_mode(frame: *mut CallbackFrame, user_pc: u64, user_sp: u64) -> NTSTATUS;
+    fn nk_call_user_mode(
+        frame: *mut CallbackFrame,
+        user_pc: u64,
+        user_sp: u64,
+        cb_sp_top: u64,
+    ) -> NTSTATUS;
 }
 
 /// Whether `va` is a valid EL0 user virtual address below `MmUserProbeAddress`.
@@ -689,13 +692,6 @@ pub unsafe extern "C" fn KeUserModeCallback(
     if nesting >= MAX_CALLBACK_NESTING {
         return STATUS_STACK_OVERFLOW;
     }
-    let (stack_base, _) = thread::active_stack_bounds();
-    let cur_sp: u64;
-    // SAFETY: reading SP has no side effects.
-    unsafe { core::arch::asm!("mov {}, sp", out(reg) cur_sp, options(nomem, nostack)) };
-    if cur_sp < stack_base.saturating_add(MIN_CALLBACK_STACK_HEADROOM) {
-        return STATUS_STACK_OVERFLOW;
-    }
 
     let dispatcher = if let Some(sysdll) = current_sysdll() {
         sysdll.ki_user_callback_dispatcher
@@ -783,6 +779,10 @@ pub unsafe extern "C" fn KeUserModeCallback(
         return STATUS_ACCESS_VIOLATION;
     }
 
+    let Some(cb_stack) = crate::mm::stack::alloc() else {
+        return STATUS_STACK_OVERFLOW;
+    };
+
     let mut kframe = CallbackFrame {
         saved_sp: 0,
         prev: thread::callback_frame().cast::<CallbackFrame>(),
@@ -794,19 +794,26 @@ pub unsafe extern "C" fn KeUserModeCallback(
         _pad2: 0,
     };
 
-    // SAFETY: `me` is the running thread; `frame` is live on our stack and
-    // `kframe` stays pinned on our stack until `NtCallbackReturn` unlinks it.
+    // SAFETY: `cb_stack` is freshly allocated and exclusively owned by `me`;
+    // `frame` and `kframe` stay pinned on this outer stack until `NtCallbackReturn`.
     unsafe {
+        if let Err(seg) = thread::push_segment(cb_stack) {
+            crate::mm::stack::free(seg);
+            return STATUS_STACK_OVERFLOW;
+        }
         (*frame).sp = new_sp;
         thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL).write(nesting + 1);
         thread::set_callback_frame((&raw mut kframe).cast::<u8>());
     }
 
-    // SAFETY: `kframe` is pinned on our stack; `dispatcher` and `new_sp` are validated user VAs.
-    let status = unsafe { nk_call_user_mode(&raw mut kframe, dispatcher, new_sp) };
+    // SAFETY: `kframe` is pinned on our outer stack; `dispatcher` and `new_sp` are
+    // validated EL0 addresses; `cb_stack.top` is the top of our newly pushed segment.
+    let status = unsafe { nk_call_user_mode(&raw mut kframe, dispatcher, new_sp, cb_stack.top) };
 
-    // SAFETY: `frame` is live on our stack; `output_buffer` and `output_length` are writable per contract.
+    // SAFETY: `nk_call_user_mode` switched SP_EL1 back onto our outer stack;
+    // `frame`, `output_buffer`, and `output_length` are live and writable per contract.
     unsafe {
+        thread::pop_segment(false);
         (*frame).sp = old_user_sp;
         output_buffer.write(kframe.out_buffer);
         output_length.write(kframe.out_length);
