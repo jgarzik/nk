@@ -257,28 +257,6 @@ pub unsafe fn write_pod<T: crate::svc::pod::IntoBytes>(
     }
 }
 
-/// Fault-protected read of a [`FromBytes`](crate::svc::pod::FromBytes) value
-/// from user memory (`SVC-1`).
-///
-/// # Safety
-/// `src` must lie in the caller's user address range.
-#[allow(dead_code)]
-pub unsafe fn read_pod<T: crate::svc::pod::FromBytes>(src: *const T) -> Result<T, Fault> {
-    let mut slot = core::mem::MaybeUninit::<T>::uninit();
-    // SAFETY: `slot` is kernel stack storage of `size_of::<T>()` bytes; `src`
-    // is fault-protected by `copy`.
-    unsafe {
-        copy(
-            slot.as_mut_ptr().cast::<u8>(),
-            src.cast::<u8>(),
-            core::mem::size_of::<T>(),
-        )
-    }?;
-    // SAFETY: `copy` initialized all `size_of::<T>()` bytes and `T: FromBytes`
-    // guarantees every bit pattern is valid.
-    Ok(unsafe { slot.assume_init() })
-}
-
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]

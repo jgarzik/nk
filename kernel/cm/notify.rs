@@ -276,7 +276,11 @@ pub(crate) fn notify_change_key(
                 sync: Some(sync.clone()),
             },
         };
-        if WATCHES.lock().add(watch).is_err() {
+        // Bind the result before dropping any rejected `Watch` (`ObRef` + `Arc`)
+        // so object dereferences never run while holding `WATCHES` at `DISPATCH_LEVEL`.
+        let added = WATCHES.lock().add(watch);
+        if added.is_err() {
+            drop(added);
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         // SAFETY: `sync` is heap-allocated and kept alive by `Arc` even if
@@ -329,11 +333,17 @@ pub(crate) fn notify_change_key(
             sync: None,
         },
     };
-    WATCHES
-        .lock()
-        .add(watch)
-        .map(|()| STATUS_PENDING)
-        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)
+    // Drop the `WATCHES` spinlock guard before dropping any rejected `Watch`
+    // (`ObRef<KEVENT>`, `DeferredUserOut`, `Arc`) so object deletion never runs
+    // at `DISPATCH_LEVEL` under `Rank::TableLeaf`.
+    let added = WATCHES.lock().add(watch);
+    match added {
+        Ok(()) => Ok(STATUS_PENDING),
+        Err(rejected) => {
+            drop(rejected);
+            Err(STATUS_INSUFFICIENT_RESOURCES)
+        }
+    }
 }
 
 #[cfg(feature = "selftest")]

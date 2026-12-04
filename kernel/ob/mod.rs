@@ -26,7 +26,6 @@ pub mod object;
 pub mod security;
 
 use crate::ex::pushlock::PushLock;
-use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ke::KEVENT;
@@ -35,9 +34,29 @@ use nk_ntabi::status::*;
 use nk_ob::tree::{DirId, Error, Found, Options, Removed, Tree};
 use object::ObRef;
 
-/// An object as the namespace holds it.
-#[derive(Clone, Copy, PartialEq)]
-struct Entry(*mut u8);
+/// An object as the namespace holds it: `(body, owns_ref)`.
+///
+/// `owns_ref` is `true` for namespace entries that hold a counted reference on
+/// `body` (`insert_named_as`, `create_event_with_sd_as`, `create_link_as`,
+/// `insert_link`), and `false` for borrowed entries (`ob::insert`, `ob::insert_alias`).
+#[derive(Clone, Copy)]
+struct Entry(*mut u8, bool);
+
+impl Entry {
+    const fn borrowed(body: *mut u8) -> Self {
+        Self(body, false)
+    }
+
+    const fn owned(body: *mut u8) -> Self {
+        Self(body, true)
+    }
+}
+
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
 
 // SAFETY: the pointer is an identity here, and is used only under the
 // namespace's lock or with a reference taken there. Shared readers only read
@@ -52,20 +71,14 @@ struct Namespace {
     root: Entry,
     /// Every other directory's object.
     directories: Vec<(DirId, Entry)>,
-    /// Body addresses whose namespace entry owns a counted reference on the
-    /// object (`insert_named_as`, `create_event_with_sd_as`, `create_link`,
-    /// `insert_link`). Entries inserted via `ob::insert` or `ob::insert_alias`
-    /// do not own a reference, so `delete_object_name_check` must not drop one.
-    name_owns_ref: BTreeSet<usize>,
 }
 
 static NAMESPACE: PushLock<Namespace> = PushLock::ranked(
     crate::ex::pushlock::PassiveRank::Namespace,
     Namespace {
         tree: Tree::new(),
-        root: Entry(core::ptr::null_mut()),
+        root: Entry::borrowed(core::ptr::null_mut()),
         directories: Vec::new(),
-        name_owns_ref: BTreeSet::new(),
     },
 );
 
@@ -173,7 +186,7 @@ fn record(ns: &mut Namespace, dir: DirId, body: *mut u8) -> bool {
     if ns.directories.try_reserve_exact(1).is_err() {
         return false;
     }
-    ns.directories.push((dir, Entry(body)));
+    ns.directories.push((dir, Entry::borrowed(body)));
     true
 }
 
@@ -191,7 +204,7 @@ pub fn init() -> Result<(), &'static str> {
             return Err(NO_MEMORY);
         }
     }
-    NAMESPACE.lock().root = Entry(root);
+    NAMESPACE.lock().root = Entry::borrowed(root);
     for dir_name in DIRECTORIES {
         let name = wide(dir_name);
         let path: Vec<u16> = core::iter::once(u16::from(b'\\'))
@@ -288,7 +301,10 @@ pub fn init() -> Result<(), &'static str> {
 /// and calls [`remove`] before giving that reference up.
 pub unsafe fn insert(path: &[u16], body: *mut u8) -> NTSTATUS {
     let mut ns = NAMESPACE.lock();
-    match ns.tree.insert_object(None, path, OPTIONS, Entry(body)) {
+    match ns
+        .tree
+        .insert_object(None, path, OPTIONS, Entry::borrowed(body))
+    {
         Ok(dir) => {
             // SAFETY: per the contract, a named object.
             unsafe { object::entered(body, directory(&ns, dir)) };
@@ -308,10 +324,9 @@ pub unsafe fn insert(path: &[u16], body: *mut u8) -> NTSTATUS {
 pub unsafe fn remove(body: *mut u8) -> bool {
     let directory = {
         let mut ns = NAMESPACE.lock();
-        if ns.tree.remove_object(&Entry(body)) == 0 {
+        if ns.tree.remove_object(&Entry::borrowed(body)) == 0 {
             return false;
         }
-        ns.name_owns_ref.remove(&body.addr());
         // SAFETY: only an object from `create_named` is given a name.
         unsafe { object::left(body) }
     };
@@ -329,19 +344,32 @@ pub unsafe fn remove(body: *mut u8) -> bool {
 /// `body` is a live referenced object kept alive until [`remove_alias`].
 pub unsafe fn insert_alias(path: &[u16], body: *mut u8) -> NTSTATUS {
     let mut ns = NAMESPACE.lock();
-    match ns.tree.insert_object(None, path, OPTIONS, Entry(body)) {
+    match ns
+        .tree
+        .insert_object(None, path, OPTIONS, Entry::borrowed(body))
+    {
         Ok(_) => STATUS_SUCCESS,
         Err(error) => status(error),
     }
 }
 
-/// Remove an alias namespace entry previously installed with [`insert_alias`].
+/// Remove the specific alias namespace entry at `path` previously installed
+/// with [`insert_alias`], without disturbing any primary or ref-owning name of
+/// `body`.
 ///
 /// # Safety
 /// `body` is a live referenced object.
-pub unsafe fn remove_alias(body: *mut u8) {
+pub unsafe fn remove_alias(path: &[u16], body: *mut u8) {
     let mut ns = NAMESPACE.lock();
-    let _ = ns.tree.remove_object(&Entry(body));
+    let is_matching_alias = matches!(
+        ns.tree.lookup(None, path, OPTIONS),
+        Ok(outcome)
+            if outcome.remainder.is_empty()
+                && matches!(outcome.found, Found::Object(e) if e.0 == body && !e.1)
+    );
+    if is_matching_alias {
+        let _ = ns.tree.remove(None, path, OPTIONS);
+    }
 }
 
 /// A symbolic-link object called `name` that leads to `target`: the
@@ -390,9 +418,8 @@ pub fn create_link_as(
     };
     let dir = ns
         .tree
-        .insert_link(start_dir, path, OPTIONS, target, Entry(link.body()))
+        .insert_link(start_dir, path, OPTIONS, target, Entry::owned(link.body()))
         .map_err(status)?;
-    ns.name_owns_ref.insert(link.body().addr());
     // SAFETY: a named object made above; the namespace holds the creation
     // reference and we take a second reference to return to the caller.
     unsafe {
@@ -424,7 +451,7 @@ pub fn list_directory(dir_body: *mut u8) -> Result<Vec<DirectoryEntry>, NTSTATUS
         let type_name: Vec<u16> = match found {
             Found::Directory(_) => object::DIRECTORY_TYPE.name().to_vec(),
             Found::SymbolicLink(_, _) => object::SYMBOLIC_LINK_TYPE.name().to_vec(),
-            Found::Object(Entry(ptr)) => {
+            Found::Object(Entry(ptr, _)) => {
                 // SAFETY: namespace lock keeps the named object alive.
                 unsafe { object::type_of(*ptr).name().to_vec() }
             }
@@ -513,9 +540,8 @@ pub fn insert_link(path: &[u16], target: &[u16]) -> NTSTATUS {
         let mut ns = NAMESPACE.lock();
         let inserted = ns
             .tree
-            .insert_link(None, path, OPTIONS, target, Entry(link));
+            .insert_link(None, path, OPTIONS, target, Entry::owned(link));
         if let Ok(dir) = inserted {
-            ns.name_owns_ref.insert(link.addr());
             // SAFETY: a named object made above; kernel-created symlinks
             // (`IoCreateSymbolicLink`, `\SystemRoot`, `\DosDevices`) are
             // permanent until explicitly removed or made temporary.
@@ -548,8 +574,7 @@ pub fn remove_link(path: &[u16]) -> NTSTATUS {
             Err(error) => return status(error),
         }
         match ns.tree.remove(None, path, OPTIONS) {
-            Ok(Removed::SymbolicLink(_, Entry(link))) => {
-                ns.name_owns_ref.remove(&link.addr());
+            Ok(Removed::SymbolicLink(_, Entry(link, _))) => {
                 // SAFETY: a link object, still held by the reference
                 // its entry had.
                 (link, unsafe { object::left(link) })
@@ -1284,9 +1309,11 @@ pub unsafe fn insert_named_as(
         None => None,
         Some(object) => Some(dir_of(&ns, object).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
     };
-    match ns.tree.insert_object(start, path, OPTIONS, Entry(body)) {
+    match ns
+        .tree
+        .insert_object(start, path, OPTIONS, Entry::owned(body))
+    {
         Ok(dir) => {
-            ns.name_owns_ref.insert(body.addr());
             let parent = directory(&ns, dir);
             // SAFETY: per the contract; the namespace takes its own reference.
             unsafe {
@@ -1299,7 +1326,7 @@ pub unsafe fn insert_named_as(
         Err(Error::Collision) if open_if => {
             let outcome = ns.tree.lookup(start, path, OPTIONS).map_err(status)?;
             match outcome.found {
-                Found::Object(&Entry(existing)) if outcome.remainder.is_empty() => {
+                Found::Object(&Entry(existing, _)) if outcome.remainder.is_empty() => {
                     // SAFETY: live under the namespace lock.
                     let same = unsafe { core::ptr::eq(object::type_of(existing), ty) };
                     if same {
@@ -1414,9 +1441,11 @@ pub fn create_event_with_sd_as(
             None => None,
             Some(object) => Some(dir_of(&ns, object).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
         };
-        match ns.tree.insert_object(start, path, OPTIONS, Entry(body)) {
+        match ns
+            .tree
+            .insert_object(start, path, OPTIONS, Entry::owned(body))
+        {
             Ok(dir) => {
-                ns.name_owns_ref.insert(body.addr());
                 let parent = directory(&ns, dir);
                 // SAFETY: the object made above, named now: the name
                 // holds a reference to it, and it one to the directory
@@ -1431,7 +1460,7 @@ pub fn create_event_with_sd_as(
             Err(Error::Collision) if open_if => {
                 let outcome = ns.tree.lookup(start, path, OPTIONS).map_err(status)?;
                 match outcome.found {
-                    Found::Object(&Entry(existing)) if outcome.remainder.is_empty() => {
+                    Found::Object(&Entry(existing, _)) if outcome.remainder.is_empty() => {
                         // SAFETY: an object in the namespace is live under
                         // this lock.
                         let is_event = unsafe {
@@ -1506,7 +1535,7 @@ unsafe fn delete_name_check(body: *mut u8) {
 /// `body` is a named object made through the namespace (whose name
 /// holds a reference to it), and the caller holds a reference to it.
 unsafe fn delete_object_name_check(body: *mut u8) {
-    let (parent, drop_name_ref) = {
+    let (parent, owned_refs) = {
         let mut ns = NAMESPACE.lock();
         // SAFETY: per the contract.
         let keeps = unsafe {
@@ -1516,30 +1545,47 @@ unsafe fn delete_object_name_check(body: *mut u8) {
         if keeps {
             return;
         }
+        let mut owned_refs = 0usize;
         let removed = if core::ptr::eq(
             // SAFETY: per the contract.
             unsafe { object::type_of(body) },
             &raw const object::SYMBOLIC_LINK_TYPE,
         ) {
-            ns.tree.remove_link_object(&Entry(body))
+            ns.tree.remove_link_matching(|e| {
+                if e.0 == body {
+                    if e.1 {
+                        owned_refs += 1;
+                    }
+                    true
+                } else {
+                    false
+                }
+            })
         } else {
-            ns.tree.remove_object(&Entry(body))
+            ns.tree.remove_object_matching(|e| {
+                if e.0 == body {
+                    if e.1 {
+                        owned_refs += 1;
+                    }
+                    true
+                } else {
+                    false
+                }
+            })
         };
         if removed == 0 {
             // It has no name: never had one, or lost it already.
             return;
         }
-        let drop_name_ref = ns.name_owns_ref.remove(&body.addr());
         // SAFETY: an object that had a name was made with one.
-        (unsafe { object::left(body) }, drop_name_ref)
+        (unsafe { object::left(body) }, owned_refs)
     };
     // SAFETY: the reference the object held on the directory it was in,
-    // and (when the namespace entry owned one) the name's reference on the
-    // object, released outside the lock while the caller's reference keeps
-    // `body` alive.
+    // and any namespace-owned references on the object, released outside the
+    // lock while the caller's reference keeps `body` alive.
     unsafe {
         object::dereference(parent);
-        if drop_name_ref {
+        for _ in 0..owned_refs {
             object::dereference(body);
         }
     }

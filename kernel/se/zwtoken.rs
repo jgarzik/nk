@@ -45,15 +45,8 @@ pub(super) fn lookup_token<R: Right<token::TokenBody>>(
     // `TOKEN_QUERY | TOKEN_QUERY_SOURCE` (`0x0018`), never adjust/duplicate
     // rights (SEC-4).
     const PSEUDO_GRANTED: u32 = 0x0018;
-    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
     let raw = handle.as_usize() as isize;
     if matches!(raw, -6..=-4) {
-        if rq.is_user() {
-            let mapped = object::TOKEN_TYPE.resolve_access(R::MASK & !MAXIMUM_ALLOWED);
-            if (mapped & !PSEUDO_GRANTED) != 0 {
-                return Err(STATUS_ACCESS_DENIED);
-            }
-        }
         let tok = match raw {
             -4 => crate::ps::process::CurrentProcess::get()
                 .and_then(|p| p.primary_token())
@@ -68,13 +61,7 @@ pub(super) fn lookup_token<R: Right<token::TokenBody>>(
                 .ok_or(STATUS_NO_TOKEN)?,
             _ => unreachable!(),
         };
-        return Ok(Granted::from_authorized(
-            tok,
-            handle::Information {
-                granted: PSEUDO_GRANTED,
-                attributes: nk_ob::handles::Attributes::default(),
-            },
-        ));
+        return Granted::from_pseudo(tok, PSEUDO_GRANTED, rq);
     }
     handle::lookup::<token::TokenBody, R>(handle, rq)
 }
@@ -651,7 +638,11 @@ pub fn set_information_token(
                 source.set_linked_token(None);
             } else {
                 let linked = lookup_token::<TokenQuery>(linked_h, rq)?.into_inner();
-                source.set_linked_token(Some(linked));
+                let linked_id = linked.token_id();
+                if linked_id == 0 || linked_id == source.token_id() {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                source.set_linked_token(Some(linked_id));
             }
             Ok(STATUS_SUCCESS)
         }

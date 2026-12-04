@@ -56,7 +56,7 @@ impl Pending {
     /// ONLY to [`super::parse`] so it can immediately bugcheck with the create
     /// routine's name (never returning to a caller with borrowed buffers).
     pub(super) fn wait_for_create(self) -> Result<IoResult, IoError> {
-        self.wait_inner(false)
+        self.wait_inner(true)
     }
 
     /// Wait for the request to complete, and return what it came back
@@ -67,34 +67,30 @@ impl Pending {
     /// could not be copied to a user-mode requestor: the fault is the
     /// final status, and no fault of the driver's.
     ///
-    /// Bugchecks if the driver returned a non-`STATUS_PENDING` status without
-    /// completing the IRP, since returning would leave the driver holding
-    /// pointers into caller-borrowed buffers.
+    /// If a buggy filter driver returns a non-`STATUS_PENDING` status after a
+    /// lower driver pended the IRP (completion event not yet set), we still
+    /// wait on the completion event before freeing the IRP and returning the
+    /// dispatch status, matching Windows I/O Manager behavior without UAF or
+    /// bugchecking the system.
     pub fn wait(self) -> Result<IoResult, IoError> {
-        self.wait_inner(true)
+        self.wait_inner(false)
     }
 
-    fn wait_inner(mut self, bugcheck_not_completed: bool) -> Result<IoResult, IoError> {
+    fn wait_inner(mut self, for_create: bool) -> Result<IoResult, IoError> {
         let done = &raw mut self.waiting.done;
         let completed;
+        let returned_before_complete;
         // SAFETY: the event lives in `self.waiting` until this returns;
         // the IRP is the requestor's to free once it has completed, and
         // the file object's reference the request's to give up then.
         unsafe {
-            if self.dispatch_status != STATUS_PENDING && ke::wait::KeReadStateEvent(done) == 0 {
-                // The driver neither completed the request nor said it
-                // would later. It may still hold the IRP, which points
-                // at this request's results and caller buffers.
-                let dispatch_status = self.dispatch_status;
-                if bugcheck_not_completed {
-                    crate::kd::bugcheck(format_args!(
-                        "a driver's dispatch routine returned {dispatch_status:#x} for an I/O \
-                         request it had not completed"
-                    ));
-                }
+            returned_before_complete =
+                self.dispatch_status != STATUS_PENDING && ke::wait::KeReadStateEvent(done) == 0;
+            if returned_before_complete && for_create {
                 // Only `parse::open` takes this branch and immediately calls
                 // `create_not_completed(..) -> !`, so `self` is never dropped
                 // while live in the driver.
+                let dispatch_status = self.dispatch_status;
                 let _ = core::mem::ManuallyDrop::new(self);
                 return Err(IoError::NotCompleted { dispatch_status });
             }
@@ -128,7 +124,7 @@ impl Pending {
                 information: self.waiting.iosb.Information,
             });
         }
-        if self.dispatch_status != completed {
+        if !returned_before_complete && self.dispatch_status != completed {
             return Err(IoError::StatusMismatch {
                 dispatch_status: self.dispatch_status,
                 completed,

@@ -79,17 +79,20 @@ unsafe impl IntoBytes for nk_ntabi::ob::Handle {}
 /// rather than written back wholesale.
 #[macro_export]
 macro_rules! impl_from_bytes_struct {
-    ($T:ty { $($f:ident : $F:ty),* $(,)? }) => {
+    ($T:path { $($f:ident : $F:ty),* $(,)? }) => {
         const _: () = {
             fn _assert_from_bytes<P: $crate::svc::pod::FromBytes>() {}
             $( let _ = _assert_from_bytes::<$F>; )*
             fn _check_fields(v: &$T) {
+                // Exhaustive destructuring guarantees no unlisted field can be
+                // added to `$T` without also being checked `FromBytes`.
+                let $T { $($f: _),* } = *v;
                 $( let _: &$F = &v.$f; )*
             }
             let _ = _check_fields;
         };
-        // SAFETY: every field is verified `FromBytes` above; all bit patterns
-        // are valid for `#[repr(C)]` `$T`.
+        // SAFETY: every field of `$T` is exhaustively listed and verified
+        // `FromBytes` above; all bit patterns are valid for `#[repr(C)]` `$T`.
         unsafe impl $crate::svc::pod::FromBytes for $T {}
     };
 }
@@ -99,11 +102,12 @@ macro_rules! impl_from_bytes_struct {
 /// the sum of field sizes equals `size_of::<$T>()` (zero implicit padding).
 #[macro_export]
 macro_rules! impl_pod_struct {
-    ($T:ty { $($f:ident : $F:ty),* $(,)? }) => {
+    ($T:path { $($f:ident : $F:ty),* $(,)? }) => {
         const _: () = {
             fn _assert_pod<P: $crate::svc::pod::Pod>() {}
             $( let _ = _assert_pod::<$F>; )*
             fn _check_fields(v: &$T) {
+                let $T { $($f: _),* } = *v;
                 $( let _: &$F = &v.$f; )*
             }
             let _ = _check_fields;
@@ -112,7 +116,8 @@ macro_rules! impl_pod_struct {
                 concat!(stringify!($T), " has implicit padding bytes and cannot implement IntoBytes/Pod")
             );
         };
-        // SAFETY: all fields are `Pod` and sum to `size_of::<$T>()` with zero padding.
+        // SAFETY: all fields are exhaustively verified `Pod` and sum to
+        // `size_of::<$T>()` with zero padding.
         unsafe impl $crate::svc::pod::FromBytes for $T {}
         // SAFETY: verified padding-free above.
         unsafe impl $crate::svc::pod::IntoBytes for $T {}
@@ -178,19 +183,145 @@ impl_from_bytes_struct!(
     }
 );
 
-// `RTL_USER_PROCESS_PARAMETERS` is read-only from caller memory (`FromBytes`);
-// all fields are integers, raw pointers, `UNICODE_STRING`, and `CURDIR`.
-// SAFETY: every field in `RTL_USER_PROCESS_PARAMETERS` is an integer, raw
-// pointer, or `UNICODE_STRING` (all bit patterns valid).
-unsafe impl FromBytes for nk_ntabi::user::RTL_USER_PROCESS_PARAMETERS {}
+impl_from_bytes_struct!(nk_ntabi::user::CURDIR {
+    DosPath: nk_ntabi::io::UNICODE_STRING,
+    Handle: *mut c_void,
+});
 
-// `CONTEXT` (x64 & arm64): all fields are integer/vector/register arrays;
-// read from callers in `NtContinue`/`NtSetContextThread` and written out via
-// zeroed-then-populated `CONTEXT` values.
-// SAFETY: every field of `x64::CONTEXT` is an integer or `M128A` (all bit patterns valid).
-unsafe impl FromBytes for nk_ntabi::seh::x64::CONTEXT {}
-// SAFETY: every field of `arm64::CONTEXT` is an integer or `NEON128` (all bit patterns valid).
-unsafe impl FromBytes for nk_ntabi::seh::arm64::CONTEXT {}
+impl_from_bytes_struct!(nk_ntabi::user::RTL_DRIVE_LETTER_CURDIR {
+    Flags: u16,
+    Length: u16,
+    TimeStamp: u32,
+    DosPath: nk_ntabi::io::UNICODE_STRING,
+});
+
+impl_from_bytes_struct!(nk_ntabi::user::RTL_USER_PROCESS_PARAMETERS {
+    MaximumLength: u32,
+    Length: u32,
+    Flags: u32,
+    DebugFlags: u32,
+    ConsoleHandle: *mut c_void,
+    ConsoleFlags: u32,
+    _pad0: u32,
+    StandardInput: *mut c_void,
+    StandardOutput: *mut c_void,
+    StandardError: *mut c_void,
+    CurrentDirectory: nk_ntabi::user::CURDIR,
+    DllPath: nk_ntabi::io::UNICODE_STRING,
+    ImagePathName: nk_ntabi::io::UNICODE_STRING,
+    CommandLine: nk_ntabi::io::UNICODE_STRING,
+    Environment: *mut c_void,
+    StartingX: u32,
+    StartingY: u32,
+    CountX: u32,
+    CountY: u32,
+    CountCharsX: u32,
+    CountCharsY: u32,
+    FillAttribute: u32,
+    WindowFlags: u32,
+    ShowWindowFlags: u32,
+    _pad1: u32,
+    WindowTitle: nk_ntabi::io::UNICODE_STRING,
+    DesktopInfo: nk_ntabi::io::UNICODE_STRING,
+    ShellInfo: nk_ntabi::io::UNICODE_STRING,
+    RuntimeData: nk_ntabi::io::UNICODE_STRING,
+    CurrentDirectores: [nk_ntabi::user::RTL_DRIVE_LETTER_CURDIR; 32],
+    EnvironmentSize: usize,
+    EnvironmentVersion: usize,
+    PackageDependencyData: *mut c_void,
+    ProcessGroupId: u32,
+    LoaderThreads: u32,
+    RedirectionDllName: nk_ntabi::io::UNICODE_STRING,
+    HeapPartitionName: nk_ntabi::io::UNICODE_STRING,
+    DefaultThreadpoolCpuSetMasks: *mut u64,
+    DefaultThreadpoolCpuSetMaskCount: u32,
+    DefaultThreadpoolThreadMaximum: u32,
+});
+
+impl_from_bytes_struct!(nk_ntabi::seh::x64::XSAVE_FORMAT {
+    ControlWord: u16,
+    StatusWord: u16,
+    TagWord: u8,
+    Reserved1: u8,
+    ErrorOpcode: u16,
+    ErrorOffset: u32,
+    ErrorSelector: u16,
+    Reserved2: u16,
+    DataOffset: u32,
+    DataSelector: u16,
+    Reserved3: u16,
+    MxCsr: u32,
+    MxCsr_Mask: u32,
+    FloatRegisters: [nk_ntabi::seh::M128A; 8],
+    XmmRegisters: [nk_ntabi::seh::M128A; 16],
+    Reserved4: [u8; 96],
+});
+
+impl_from_bytes_struct!(nk_ntabi::seh::x64::CONTEXT {
+    PHome: [u64; 6],
+    ContextFlags: u32,
+    MxCsr: u32,
+    SegCs: u16,
+    SegDs: u16,
+    SegEs: u16,
+    SegFs: u16,
+    SegGs: u16,
+    SegSs: u16,
+    EFlags: u32,
+    Dr0: u64,
+    Dr1: u64,
+    Dr2: u64,
+    Dr3: u64,
+    Dr6: u64,
+    Dr7: u64,
+    Rax: u64,
+    Rcx: u64,
+    Rdx: u64,
+    Rbx: u64,
+    Rsp: u64,
+    Rbp: u64,
+    Rsi: u64,
+    Rdi: u64,
+    R8: u64,
+    R9: u64,
+    R10: u64,
+    R11: u64,
+    R12: u64,
+    R13: u64,
+    R14: u64,
+    R15: u64,
+    Rip: u64,
+    FltSave: nk_ntabi::seh::x64::XSAVE_FORMAT,
+    VectorRegister: [nk_ntabi::seh::M128A; 26],
+    VectorControl: u64,
+    DebugControl: u64,
+    LastBranchToRip: u64,
+    LastBranchFromRip: u64,
+    LastExceptionToRip: u64,
+    LastExceptionFromRip: u64,
+});
+
+impl_pod_struct!(nk_ntabi::seh::arm64::NEON128 {
+    Low: u64,
+    High: i64,
+});
+
+impl_from_bytes_struct!(nk_ntabi::seh::arm64::CONTEXT {
+    ContextFlags: u32,
+    Cpsr: u32,
+    X: [u64; 29],
+    Fp: u64,
+    Lr: u64,
+    Sp: u64,
+    Pc: u64,
+    V: [nk_ntabi::seh::arm64::NEON128; 32],
+    Fpcr: u32,
+    Fpsr: u32,
+    Bcr: [u32; 8],
+    Bvr: [u64; 8],
+    Wcr: [u32; 2],
+    Wvr: [u64; 2],
+});
 
 // Padding-free `Pod` structs (both `FromBytes` and `IntoBytes`):
 impl_pod_struct!(nk_ntabi::interrupt::GROUP_AFFINITY {

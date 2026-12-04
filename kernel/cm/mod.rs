@@ -528,14 +528,14 @@ pub fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
     let path: Vec<u16> = "\\Registry".encode_utf16().collect();
     let body = object::create_named(
         &object::KEY_TYPE,
-        size_of::<usize>(),
+        size_of::<KeyBody>(),
         crate::ob::leaf(&path),
     )
     .ok_or(NO_MEMORY)?;
     // SAFETY: a fresh named key object of that size, made to be called
     // `Registry`; it keeps its name and its reference for ever.
     let named = unsafe {
-        body.cast::<usize>().write(root.index());
+        body.cast::<KeyBody>().write(KeyBody::new(root.index()));
         crate::ob::insert(&path, body)
     };
     match named {
@@ -573,16 +573,29 @@ fn status(error: Error) -> NTSTATUS {
     }
 }
 
-/// Body of a `KEY_TYPE` kernel object: the registry key's index written once at creation.
-#[repr(transparent)]
-pub struct KeyBody(pub usize);
+/// Body of a `KEY_TYPE` kernel object: the registry key's index written once at
+/// creation plus per-object handle tags (`KeySetHandleTagsInformation`).
+#[repr(C)]
+pub struct KeyBody {
+    pub index: usize,
+    pub handle_tags: core::sync::atomic::AtomicU32,
+}
 
-// SAFETY: `KEY_TYPE` bodies are a single `usize` (`KeyBody`) initialized before publication.
+impl KeyBody {
+    const fn new(index: usize) -> Self {
+        Self {
+            index,
+            handle_tags: core::sync::atomic::AtomicU32::new(0),
+        }
+    }
+}
+
+// SAFETY: `KEY_TYPE` bodies are `KeyBody` initialized before publication.
 unsafe impl object::TypedBody for KeyBody {
     const TYPE: &'static object::ObjectType = &object::KEY_TYPE;
 }
 
-// SAFETY: `KeyBody` is NK-private and holds an immutable `usize` written once at creation.
+// SAFETY: `KeyBody` is NK-private with immutable `index` and atomic `handle_tags`.
 unsafe impl object::SafeBody for KeyBody {}
 
 /// A key found through its key object, and the reference to that
@@ -610,6 +623,18 @@ impl Held {
     fn body(&self) -> *mut u8 {
         self.body.as_ptr().cast()
     }
+
+    fn handle_tags(&self) -> u32 {
+        self.body
+            .handle_tags
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    fn set_handle_tags(&self, tags: u32) {
+        self.body
+            .handle_tags
+            .store(tags, core::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Registry key access rights (`winnt.h`).
@@ -624,7 +649,7 @@ const DELETE: u32 = 0x0001_0000;
 /// caller's `PreviousMode`, held open until the call that asked has done with it.
 fn key_of(rq: &Requestor<'_>, handle: Handle, desired_access: u32) -> Result<Held, NTSTATUS> {
     let (body, _) = handle::reference_typed::<KeyBody>(handle, desired_access, rq.handle_mode())?;
-    let key = KeyId::from_index(body.0);
+    let key = KeyId::from_index(body.index);
     Ok(Held { body, key })
 }
 
@@ -635,7 +660,7 @@ fn key_of_kernel(handle: *mut c_void) -> Result<Held, NTSTATUS> {
         0,
         nk_ob::handles::Mode::Kernel,
     )?;
-    let key = KeyId::from_index(body.0);
+    let key = KeyId::from_index(body.index);
     Ok(Held { body, key })
 }
 
@@ -645,7 +670,7 @@ fn key_object(body: ObRef) -> Result<Held, NTSTATUS> {
     let body = body
         .downcast::<KeyBody>()
         .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
-    let key = KeyId::from_index(body.0);
+    let key = KeyId::from_index(body.index);
     Ok(Held { body, key })
 }
 
@@ -810,14 +835,14 @@ pub unsafe extern "C" fn parse_key(
         hive.opened(key);
         (key, existing_sd)
     };
-    let Some(body) = object::create(&object::KEY_TYPE, size_of::<usize>()) else {
+    let Some(body) = object::create(&object::KEY_TYPE, size_of::<KeyBody>()) else {
         HIVE.lock().closed(key);
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     // SAFETY: fresh `KEY_TYPE` object; ownership of its initial reference is
     // handed to the caller via `object`.
     unsafe {
-        body.cast::<usize>().write(key.index());
+        body.cast::<KeyBody>().write(KeyBody::new(key.index()));
     }
     if !ctx.is_new {
         if let Some(sd) = existing_sd {
@@ -1881,7 +1906,7 @@ pub(crate) fn query_key(
             // `KEY_FLAGS_INFORMATION`: three words.
             KEY_FLAGS => nk_cm::fixed_information(&[0, 0, 0], out),
             KEY_VIRTUALIZATION => nk_cm::flag_information(0, VIRTUALIZATION_FLAGS, out),
-            KEY_HANDLE_TAGS => nk_cm::fixed_information(&[0], out),
+            KEY_HANDLE_TAGS => nk_cm::fixed_information(&[held.handle_tags()], out),
             _ => nk_cm::flag_information(TRUSTED_KEY, TRUSTED_KEY, out),
         })
     };
@@ -1981,17 +2006,45 @@ pub(crate) fn set_information_key(
     } else {
         KEY_SET_VALUE
     };
-    let _held = key_of(rq, key_handle, desired)?;
-    let min_len = match key_set_information_class {
-        0 => 8u32, // KeyWriteTimeInformation
-        1 | 2 | 4 | 5 => 4u32,
-        _ => return Err(STATUS_INVALID_INFO_CLASS),
-    };
-    if key_set_information_length < min_len || key_set_information.is_null() {
-        return Err(STATUS_INFO_LENGTH_MISMATCH);
+    let held = key_of(rq, key_handle, desired)?;
+    match key_set_information_class {
+        // `KeyWriteTimeInformation`: update the key's `LastWriteTime` in the hive.
+        0 => {
+            if key_set_information_length != 8 || key_set_information.is_null() {
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
+            }
+            let raw = key_set_information.read::<u64>()?;
+            let res = {
+                let mut hive = HIVE.lock();
+                let res = hive.set_last_write(held.key(), raw);
+                if res.is_ok() {
+                    hive::bump_write_seq();
+                }
+                res
+            };
+            match res {
+                Ok(()) => {
+                    hive::mark_dirty(held.key());
+                    Ok(STATUS_SUCCESS)
+                }
+                Err(err) => Err(status(err)),
+            }
+        }
+        // `KeySetHandleTagsInformation`: record per-key handle tag bits
+        // returned by `NtQueryKey(KeyHandleTagsInformation)`.
+        5 => {
+            if key_set_information_length != 4 || key_set_information.is_null() {
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
+            }
+            let tags = key_set_information.read::<u32>()?;
+            held.set_handle_tags(tags);
+            Ok(STATUS_SUCCESS)
+        }
+        // `KeyWow64FlagsInformation` (1), `KeyControlFlagsInformation` (2),
+        // `KeySetLayerInformation` (4): not implemented on NK.
+        1 | 2 | 4 => Err(STATUS_NOT_IMPLEMENTED),
+        _ => Err(STATUS_INVALID_INFO_CLASS),
     }
-    let _ = key_set_information.capture_bytes(key_set_information_length as usize)?;
-    Ok(STATUS_SUCCESS)
 }
 
 /// `_KEY_VALUE_ENTRY` (24 bytes on 64-bit) used by [`query_multiple_value_key`].

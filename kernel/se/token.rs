@@ -47,6 +47,16 @@ const MAGIC_REAL: u64 = 0x4E4B_544F_4B4E_5245;
 /// [`SeTokenFromAccessInformation`].
 const MAGIC_ACCESS_INFO: u64 = 0x4E4B_544F_4B4E_4149;
 
+/// Weak table of live `TOKEN_TYPE` bodies keyed by their unique `TokenId` LUID
+/// so `TokenLinkedToken` can pair tokens (including mutual UAC pairs) without
+/// creating strong `ObRef` reference cycles. Entries are inserted on creation
+/// and removed in `TokenBody::drop` before the pool block is freed.
+static TOKEN_REGISTRY: crate::ke::SpinLock<alloc::collections::BTreeMap<u64, usize>> =
+    crate::ke::SpinLock::new(
+        crate::ke::Rank::TableLeaf,
+        alloc::collections::BTreeMap::new(),
+    );
+
 /// Mutable default-SD overrides (`TokenOwner`, `TokenPrimaryGroup`,
 /// `TokenDefaultDacl`) stored behind `Arc<Vec<u8>>` so `snapshot()` clones only
 /// reference counts under `Rank::Descriptors` (zero pool allocation under lock)
@@ -55,7 +65,9 @@ struct TokenDefaults {
     owner: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
     primary_group: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
     default_dacl: Option<Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>>,
-    linked_token: Option<object::ObRef<TokenBody>>,
+    /// Weak `TokenId` LUID of the linked token, resolved via `TOKEN_REGISTRY`
+    /// with `ObRef::try_new` so mutual UAC pairs cannot cycle or leak.
+    linked_token_id: Option<u64>,
     audit_policy: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
 }
 
@@ -115,6 +127,17 @@ struct AccessInfoToken {
 #[repr(C)]
 pub struct DriverToken {
     _magic: u64,
+}
+
+impl Drop for TokenBody {
+    fn drop(&mut self) {
+        if self.token.token_id != 0 {
+            let mut reg = TOKEN_REGISTRY.lock();
+            if reg.get(&self.token.token_id).copied() == Some(core::ptr::from_mut(self).addr()) {
+                reg.remove(&self.token.token_id);
+            }
+        }
+    }
 }
 
 // SAFETY: `TOKEN_TYPE` bodies are `TokenBody`.
@@ -228,13 +251,17 @@ pub fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
                 owner: None,
                 primary_group: None,
                 default_dacl: None,
-                linked_token: None,
+                linked_token_id: None,
                 audit_policy: None,
             },
         ),
         group_attrs,
         token,
     })?;
+    let tid = held.token.token_id;
+    if tid != 0 {
+        TOKEN_REGISTRY.lock().insert(tid, held.as_ptr().addr());
+    }
     // SAFETY: `held` owns a live freshly created `TOKEN_TYPE` object.
     unsafe {
         let _ = crate::se::assign_default_sd(held.as_ptr().cast(), false);
@@ -527,16 +554,31 @@ impl TokenBody {
         self.session_reference.store(value, Ordering::Release);
     }
 
-    /// Update the token's UAC linked token (`TokenLinkedToken`), dropping any
-    /// previously linked `ObRef` outside the spinlock.
-    pub fn set_linked_token(&self, linked: Option<object::ObRef<TokenBody>>) {
-        let old = core::mem::replace(&mut self.defaults.lock().linked_token, linked);
-        drop(old);
+    /// This token's unique `TokenId` LUID.
+    pub fn token_id(&self) -> u64 {
+        self.token.token_id
     }
 
-    /// Clone a counted reference to this token's linked token, if any.
+    /// Update the token's UAC linked token (`TokenLinkedToken`) by weak
+    /// `TokenId` LUID so mutual UAC pairs never form strong reference cycles.
+    pub fn set_linked_token(&self, linked_id: Option<u64>) {
+        self.defaults.lock().linked_token_id = linked_id;
+    }
+
+    /// Upgrade and return a counted reference to this token's linked token, if
+    /// it is still live.
     pub fn linked_token(&self) -> Option<object::ObRef<TokenBody>> {
-        self.defaults.lock().linked_token.clone()
+        let id = self.defaults.lock().linked_token_id?;
+        let untyped = {
+            let reg = TOKEN_REGISTRY.lock();
+            let addr = *reg.get(&id)?;
+            // SAFETY: `addr` is registered in `TOKEN_REGISTRY` and removed in
+            // `TokenBody::drop` before its pool memory is freed; `ObRef::try_new`
+            // atomically bumps the refcount only if still > 0 while `TOKEN_REGISTRY`
+            // prevents teardown from freeing the block.
+            unsafe { object::ObRef::try_new(core::ptr::with_exposed_provenance_mut::<u8>(addr)) }?
+        };
+        untyped.downcast::<TokenBody>().ok()
     }
 
     /// Update the token's per-token audit policy blob (`TokenAuditPolicy`),

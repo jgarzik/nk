@@ -741,22 +741,30 @@ pub struct Granted<T: object::TypedBody, R: Right<T>> {
 }
 
 impl<T: object::TypedBody, R: Right<T>> Granted<T, R> {
-    /// Construct a `Granted<T, R>` directly for an already-authorized kernel
-    /// object (e.g. a pseudo-handle or newly created object).
+    /// Construct a `Granted<T, R>` for a pseudo-handle object after checking
+    /// that `pseudo_granted` satisfies `R::MASK` (generic-mapped via `T::TYPE`)
+    /// when `rq.is_user()`.
     #[inline]
-    pub fn from_authorized(obj: ObRef<T>, info: Information) -> Self {
-        Self {
-            obj,
-            info,
-            _right: core::marker::PhantomData,
+    pub fn from_pseudo(
+        obj: ObRef<T>,
+        pseudo_granted: u32,
+        rq: &crate::svc::capture::Requestor<'_>,
+    ) -> Result<Self, NTSTATUS> {
+        const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+        if rq.is_user() {
+            let mapped = T::TYPE.resolve_access(R::MASK & !MAXIMUM_ALLOWED);
+            if (mapped & !pseudo_granted) != 0 {
+                return Err(STATUS_ACCESS_DENIED);
+            }
         }
-    }
-
-    /// Borrow the underlying [`ObRef<T>`].
-    #[inline]
-    #[allow(dead_code)] // Consumed across subsystem handle-lookup migration.
-    pub fn ob_ref(&self) -> &ObRef<T> {
-        &self.obj
+        Ok(Self {
+            obj,
+            info: Information {
+                granted: pseudo_granted,
+                attributes: Attributes::default(),
+            },
+            _right: core::marker::PhantomData,
+        })
     }
 
     /// Consume `self` and return the underlying [`ObRef<T>`].
@@ -769,13 +777,6 @@ impl<T: object::TypedBody, R: Right<T>> Granted<T, R> {
     #[inline]
     pub fn granted_access(&self) -> u32 {
         self.info.granted
-    }
-
-    /// The handle's attributes (`OBJ_INHERIT`, `OBJ_PROTECT_CLOSE`, etc.).
-    #[inline]
-    #[allow(dead_code)] // Consumed across subsystem handle-lookup migration.
-    pub fn attributes(&self) -> Attributes {
-        self.info.attributes
     }
 
     /// Upgrade `self` to a stricter right `R2` requiring ALL bits of `R2::MASK`.

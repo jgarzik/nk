@@ -727,6 +727,11 @@ pub extern "C" fn FsRtlRegisterMupCalls(
 /// Pool tag for UNC provider handles (`FsRtlRegisterUncProviderEx2`).
 const TAG_UNC_REG: u32 = u32::from_le_bytes(*b"FsUn");
 
+struct UncReg {
+    dev_addr: usize,
+    path: alloc::vec::Vec<u16>,
+}
+
 /// [`FsRtlRegisterUncProviderEx2`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlregisteruncproviderex):
 /// register a network redirector (`rdbss.sys` / `mrxsmb.sys`) under
 /// `device_name` (e.g. `\Device\LanmanRedirector`) in the Object Manager
@@ -748,11 +753,8 @@ pub unsafe extern "C" fn FsRtlRegisterUncProviderEx2(
     if mup_handle.is_null() {
         return nk_ntabi::status::STATUS_INVALID_PARAMETER;
     }
-    let token = crate::mm::pool::alloc_zeroed(16, TAG_UNC_REG);
-    if token.is_null() {
-        return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
-    }
     let mut aliased_dev: usize = 0;
+    let mut aliased_path = alloc::vec::Vec::new();
     if !device_name.is_null() && !device_object.is_null() {
         // SAFETY: per caller contract.
         let units = unsafe { crate::rtl::copy_unicode(device_name) };
@@ -763,15 +765,21 @@ pub unsafe extern "C" fn FsRtlRegisterUncProviderEx2(
             let ins = unsafe { crate::ob::insert_alias(&units, device_object.cast()) };
             if ins == nk_ntabi::status::STATUS_SUCCESS {
                 aliased_dev = device_object.addr();
+                aliased_path = units;
             } else {
                 // SAFETY: release reference on collision/failure.
                 unsafe { crate::ob::object::dereference(device_object.cast()) };
             }
         }
     }
-    // SAFETY: `token` is a fresh 16-byte pool allocation; `mup_handle` is writable.
+    let _ = TAG_UNC_REG;
+    let boxed = alloc::boxed::Box::new(UncReg {
+        dev_addr: aliased_dev,
+        path: aliased_path,
+    });
+    let token = alloc::boxed::Box::into_raw(boxed);
+    // SAFETY: `mup_handle` is writable per caller contract.
     unsafe {
-        token.cast::<usize>().write(aliased_dev);
         mup_handle.write_unaligned(token.cast());
     }
     nk_ntabi::status::STATUS_SUCCESS
@@ -786,18 +794,16 @@ pub unsafe extern "C" fn FsRtlRegisterUncProviderEx2(
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn FsRtlDeregisterUncProvider(handle: *mut core::ffi::c_void) {
     if !handle.is_null() {
-        // SAFETY: `handle` came from `FsRtlRegisterUncProviderEx2`'s 16-byte allocation.
-        let dev_addr = unsafe { handle.cast::<usize>().read() };
-        if dev_addr != 0 {
-            let dev = core::ptr::with_exposed_provenance_mut::<u8>(dev_addr);
+        // SAFETY: `handle` came from `Box::into_raw` in `FsRtlRegisterUncProviderEx2`.
+        let reg = unsafe { alloc::boxed::Box::from_raw(handle.cast::<UncReg>()) };
+        if reg.dev_addr != 0 {
+            let dev = core::ptr::with_exposed_provenance_mut::<u8>(reg.dev_addr);
             // SAFETY: we hold the reference taken in `FsRtlRegisterUncProviderEx2`.
             unsafe {
-                crate::ob::remove_alias(dev);
+                crate::ob::remove_alias(&reg.path, dev);
                 crate::ob::object::dereference(dev);
             }
         }
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { crate::mm::pool::free(handle.cast()) };
     }
 }
 

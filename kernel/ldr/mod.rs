@@ -773,7 +773,12 @@ fn refused(name: &str, error: &LoadError) {
 pub fn load(name: &str, file: &[u8]) -> Result<Image, LoadError> {
     let image = serialised(|| load_top(name, file)).inspect_err(|error| refused(name, error))?;
     if crate::ps::notify::has_image_callbacks() {
-        let wide: Vec<u16> = name.encode_utf16().collect();
+        let full = if name.starts_with('\\') {
+            alloc::string::String::from(name)
+        } else {
+            alloc::format!("\\SystemRoot\\System32\\drivers\\{name}")
+        };
+        let wide: Vec<u16> = full.encode_utf16().collect();
         crate::ps::notify::notify_image_load(&wide, 0, image.base, image.size, true);
     }
     Ok(image)
@@ -829,7 +834,12 @@ pub fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
     })
     .inspect_err(|error| refused(name, error))?;
     if !image.shared && crate::ps::notify::has_image_callbacks() {
-        let wide: Vec<u16> = name.encode_utf16().collect();
+        let full = if name.starts_with('\\') {
+            alloc::string::String::from(name)
+        } else {
+            alloc::format!("\\SystemRoot\\System32\\drivers\\{name}")
+        };
+        let wide: Vec<u16> = full.encode_utf16().collect();
         crate::ps::notify::notify_image_load(&wide, 0, image.base, image.size, true);
     }
     Ok(image)

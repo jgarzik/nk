@@ -274,7 +274,7 @@ unsafe fn process_list(buffer: *mut u8, buffer_orig_addr: usize, length: u32) ->
 ///
 /// # Safety
 /// `buffer` is writable for `length` bytes.
-unsafe fn modules(buffer: *mut u8, length: u32) -> Option<(NTSTATUS, u32)> {
+unsafe fn modules(buffer: *mut u8, length: u32) -> Option<(NTSTATUS, u32, usize)> {
     let list = listed()?;
     let plan = rules::module_list(list.len() as u32, length);
     // SAFETY: per the contract and the plan: the count if the header
@@ -298,12 +298,20 @@ unsafe fn modules(buffer: *mut u8, length: u32) -> Option<(NTSTATUS, u32)> {
             write_path((&raw mut (*entry).FullPathName).cast(), &module.path);
         }
     }
+    let written = if plan.entries > 0 {
+        RTL_PROCESS_MODULES_HEADER
+            + (plan.entries as usize) * size_of::<RTL_PROCESS_MODULE_INFORMATION>()
+    } else if plan.count {
+        size_of::<u32>()
+    } else {
+        0
+    };
     let status = if plan.complete {
         STATUS_SUCCESS
     } else {
         STATUS_INFO_LENGTH_MISMATCH
     };
-    Some((status, plan.needed))
+    Some((status, plan.needed, written))
 }
 
 /// Class 77 (`SystemModuleInformationEx`): an array of
@@ -405,11 +413,11 @@ pub(crate) fn query_system_information(
     // dereferences a raw caller pointer (`SVC-11`), preserving caller bytes in
     // padding and in/out request headers (e.g. `SystemBasicInformation`,
     // `SystemFirmwareTableInformation`, `SystemProcessIdInformation`). Cap
-    // staging length so a caller cannot request a multi-gigabyte pool block.
+    // user-mode staging length so Ring 3 cannot request a multi-gigabyte pool block.
     const MAX_SYSINFO_LEN: u32 = 16 * 1024 * 1024;
     let buffer_orig_addr = caller_buffer.addr();
     let (mut staged, mut caller_out) = if length > 0 {
-        if length > MAX_SYSINFO_LEN {
+        if rq.is_user() && length > MAX_SYSINFO_LEN {
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         caller_buffer.capture_for_write(length as usize)?
@@ -546,8 +554,15 @@ pub(crate) fn query_system_information(
         SYSTEM_FIRMWARE_TABLE_INFORMATION_CLASS => {
             // SAFETY: `buffer` is staged kernel storage of `length` bytes.
             let (status, reported) = unsafe { super::firmware::query_table(buffer, length) };
-            if !staged.is_empty() {
-                caller_out.copy_from_slice(&staged)?;
+            let write_len = if nt_success(status) {
+                reported.map_or(staged.len(), |r| (r as usize).min(staged.len()))
+            } else if status == STATUS_BUFFER_TOO_SMALL {
+                16usize.min(staged.len())
+            } else {
+                0
+            };
+            if write_len > 0 {
+                caller_out.copy_from_slice(&staged[..write_len])?;
             }
             if let Some(reported) = reported {
                 return_length.write_opt(reported)?;
@@ -568,7 +583,14 @@ pub(crate) fn query_system_information(
         }
         // SAFETY: per the contract.
         SYSTEM_MODULE_INFORMATION_CLASS => match unsafe { modules(buffer, length) } {
-            Some(answer) => answer,
+            Some((status, reported, written)) => {
+                let copy_len = written.min(staged.len());
+                if copy_len > 0 {
+                    caller_out.copy_from_slice(&staged[..copy_len])?;
+                }
+                return_length.write_opt(reported)?;
+                return Ok(status);
+            }
             None => return Err(STATUS_INSUFFICIENT_RESOURCES),
         },
         // SAFETY: per the contract.
@@ -957,8 +979,17 @@ pub(crate) fn query_system_information(
             "NtQuerySystemInformation: NK does not implement information class {other}"
         )),
     };
-    if !staged.is_empty() {
-        caller_out.copy_from_slice(&staged)?;
+    let write_len = if nt_success(status) {
+        (reported as usize).min(staged.len())
+    } else if class == 88 && status == STATUS_INFO_LENGTH_MISMATCH {
+        // `SystemProcessIdInformation` writes `ImageName.Length`/`MaximumLength`
+        // into the 24-byte input/output struct on `STATUS_INFO_LENGTH_MISMATCH`.
+        24usize.min(staged.len())
+    } else {
+        0
+    };
+    if write_len > 0 {
+        caller_out.copy_from_slice(&staged[..write_len])?;
     }
     return_length.write_opt(reported)?;
     Ok(status)
