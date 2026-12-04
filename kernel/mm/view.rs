@@ -28,7 +28,7 @@ use nk_mm::protect::{
 };
 use nk_mm::pt::Arch;
 use nk_mm::pte::{Access, Proto, UserSwPte};
-use nk_mm::reloc::apply_page_relocs;
+use nk_mm::reloc::{RelocIndex, apply_page_relocs_indexed, validate_reloc_dir};
 use nk_mm::section::SUBSECTION_PAGES;
 use nk_mm::vad::{ALLOC_GRANULARITY, MIN_USER_VA, USER_PROBE_VA, Vad, VadKind};
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
@@ -493,6 +493,8 @@ pub(super) struct ImageBacking {
     source: ImageSource,
     /// `.reloc` directory bytes (copied out of laid-out image range or raw section).
     relocs: Vec<u8>,
+    /// Sorted `(page_rva, byte_offset)` index over `relocs` for O(log N) lookup on fault.
+    reloc_index: RelocIndex,
     /// Per-page descriptors (`image_size / PAGE_SIZE` entries).
     pages: Vec<ImagePageDesc>,
     /// Standalone backing `ControlArea` (`flag::IMAGE | flag::NO_MODIFIED_WRITING`)
@@ -801,12 +803,12 @@ fn parse_image_backing_from_source(
         }
     }
 
-    // Copy out `.reloc` directory bytes if present and within `image_size`.
+    // Copy out `.reloc` directory bytes if present, within `image_size`, and
+    // bounded by both `file_size` and `MAX_RELOC_BYTES`.
     let reloc_dir = h.dir(DIR_BASERELOC);
     let mut relocs = Vec::new();
     if reloc_dir.rva != 0 && reloc_dir.size != 0 {
-        let reloc_end = u64::from(reloc_dir.rva).checked_add(u64::from(reloc_dir.size));
-        if reloc_end.is_none_or(|end| end > image_size) {
+        if !validate_reloc_dir(reloc_dir.rva, reloc_dir.size, image_size, file_size) {
             return Err(STATUS_INVALID_IMAGE_FORMAT);
         }
         let mut buf = Vec::new();
@@ -818,6 +820,7 @@ fn parse_image_backing_from_source(
             relocs = buf;
         }
     }
+    let reloc_index = RelocIndex::build(&relocs).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
 
     let ca = section::create_backing_control_area(image_size, nk_mm::section::flag::IMAGE, false)?;
 
@@ -837,6 +840,7 @@ fn parse_image_backing_from_source(
         file_name,
         source,
         relocs,
+        reloc_index,
         pages,
         ca,
     }))
@@ -2346,9 +2350,14 @@ pub fn fault_mapped_page(
                     return UserFault::InPageError(st);
                 }
                 let page_rva = (idx * PAGE_SIZE) as u32;
-                if apply_page_relocs(&img.relocs, page_rva, delta, page_buf, |rva, dst| {
-                    img.read_unrelocated(rva, dst)
-                })
+                if apply_page_relocs_indexed(
+                    &img.relocs,
+                    &img.reloc_index,
+                    page_rva,
+                    delta,
+                    page_buf,
+                    |rva, dst| img.read_unrelocated(rva, dst),
+                )
                 .is_err()
                 {
                     // SAFETY: physical frames are unmapped and no longer referenced.

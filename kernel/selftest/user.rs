@@ -2324,6 +2324,17 @@ nk_user_stub_cb_end:
                     "\\Device\\Test\\synth.exe".encode_utf16().collect();
                 let img_sec = mm::view::create_image_section_from_bytes(&img_name, &pe_bytes)
                     .map_err(|_| "create_image_section_from_bytes failed")?;
+                // Crafted PE whose `.reloc` directory exceeds file size / cap must be
+                // rejected with `STATUS_INVALID_IMAGE_FORMAT` before allocating pool.
+                let mut reloc_bomb = synthetic_pe_image(pref);
+                reloc_bomb[0x98 + 56..0x98 + 60].copy_from_slice(&0x0200_4000u32.to_le_bytes());
+                reloc_bomb[0x98 + 116 + 5 * 8..0x98 + 120 + 5 * 8]
+                    .copy_from_slice(&0x0200_0000u32.to_le_bytes());
+                if mm::view::create_image_section_from_bytes(&img_name, &reloc_bomb).err()
+                    != Some(nk_ntabi::status::STATUS_INVALID_IMAGE_FORMAT)
+                {
+                    return Err("oversized virtual .reloc directory was not rejected");
+                }
                 let img_info = mm::view::image_info(img_sec.as_ptr())
                     .ok_or("missing SECTION_IMAGE_INFORMATION")?;
                 if img_info.TransferAddress != pref + 0x1000
