@@ -107,12 +107,14 @@ fn link(m: &mut super::Master, scm: &Scm) {
     m.head = ptr;
 }
 
-/// Every shared cache map, under the lock.
+/// Every published (no longer `BEING_CREATED`) shared cache map, under `MASTER`.
 pub fn each(m: &super::Master, mut f: impl FnMut(&Scm)) {
     let mut at = m.head;
     // SAFETY: maps on the list are live under the lock.
     while let Some(scm) = unsafe { at.as_ref() } {
-        f(scm);
+        if scm.flags() & flag::BEING_CREATED == 0 {
+            f(scm);
+        }
         at = scm.next.get();
     }
 }
@@ -392,7 +394,6 @@ fn create(scm: &Scm, file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> Result<()
     vacb::make_index(scm, size)?;
     // SAFETY: the caller's live file object.
     unsafe { object::reference(file.cast()) };
-    scm.file_object.set(file);
     // SAFETY: `file` is the caller's live `FILE_OBJECT`.
     let (flags2, stream) = unsafe { Scm::file_kind(file) };
     let mut flags = 0;
@@ -402,6 +403,7 @@ fn create(scm: &Scm, file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> Result<()
     }
     let waiters = {
         let mut m = MASTER.lock();
+        scm.file_object.set(file);
         scm.section_size
             .store(size, core::sync::atomic::Ordering::Release);
         scm.file_size
