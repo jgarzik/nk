@@ -1251,12 +1251,64 @@ pub fn create_directory_with_sd_as(
 
 /// Make an event object (`event_type` 0 for notification, 1 for
 /// synchronization, initial signal state `initial_state`): called
+/// Pre-existing named object returned by [`insert_named_typed`] when
+/// `OBJ_OPENIF` matches an existing namespace entry.
+///
+/// The inner [`ObRef`] is private so callers cannot open a handle to an
+/// existing object without authorising access via [`Self::authorize`].
+pub struct UncheckedExisting<T: object::TypedBody>(ObRef<T>);
+
+impl<T: object::TypedBody> UncheckedExisting<T> {
+    /// Check caller access against the existing object's security descriptor
+    /// and `OBJ_EXCLUSIVE` state, returning the referenced object and granted
+    /// access mask.
+    pub fn authorize(
+        self,
+        desired: u32,
+        rq: &crate::svc::capture::Requestor<'_>,
+        force_access_check: bool,
+    ) -> Result<(ObRef<T>, u32), NTSTATUS> {
+        let granted = check_access_typed(&self.0, desired, rq.raw_mode(), force_access_check)?;
+        Ok((self.0, granted))
+    }
+}
+
+/// Outcome of [`insert_named_typed`], distinguishing a newly inserted object
+/// from a pre-existing `OBJ_OPENIF` match that still requires an access check.
+pub enum Inserted<T: object::TypedBody> {
+    /// The newly created object was inserted under the requested name.
+    Created(ObRef<T>),
+    /// An object of type `T` already existed under the requested name.
+    Existing(UncheckedExisting<T>),
+}
+
+impl<T: object::TypedBody> Inserted<T> {
+    /// Resolve generic access for a newly created object or authorise access
+    /// against a pre-existing `OBJ_OPENIF` object.
+    ///
+    /// Returns `(object, granted_access, existed)`.
+    pub fn authorize_or_resolve(
+        self,
+        desired: u32,
+        rq: &crate::svc::capture::Requestor<'_>,
+        force_access_check: bool,
+    ) -> Result<(ObRef<T>, u32, bool), NTSTATUS> {
+        match self {
+            Self::Created(obj) => Ok((obj, T::TYPE.resolve_access(desired), false)),
+            Self::Existing(existing) => {
+                let (obj, granted) = existing.authorize(desired, rq, force_access_check)?;
+                Ok((obj, granted, true))
+            }
+        }
+    }
+}
+
 /// Safe typed wrapper around [`insert_named_as`].
 ///
 /// Inserts `obj` into the object namespace (checking `T::TYPE` on `OBJ_OPENIF`
-/// collisions) and returns `(target, existed)`. When `existed` is `true`,
-/// `obj` is dropped and the returned `ObRef<T>` references the pre-existing
-/// object.
+/// collisions) and returns [`Inserted::Created`] or [`Inserted::Existing`].
+/// When an object already exists, `obj` is dropped and callers must authorise
+/// access before opening a handle to the pre-existing object.
 pub fn insert_named_typed<T: object::TypedBody>(
     start: Option<&ObRef>,
     path: &[u16],
@@ -1264,7 +1316,7 @@ pub fn insert_named_typed<T: object::TypedBody>(
     permanent: bool,
     open_if: bool,
     mode: i8,
-) -> Result<(ObRef<T>, bool), NTSTATUS> {
+) -> Result<Inserted<T>, NTSTATUS> {
     // SAFETY: `obj` is a live `T::TYPE` object and `start` (if `Some`) is a live
     // OB object; `insert_named_as` enforces `T::TYPE` on existing entries.
     match unsafe {
@@ -1280,9 +1332,11 @@ pub fn insert_named_typed<T: object::TypedBody>(
     } {
         Ok((found, true)) => {
             // SAFETY: `insert_named_as` returned a new reference to a verified `T::TYPE` object.
-            Ok((unsafe { ObRef::<T>::adopt_typed(found.cast::<T>()) }, true))
+            Ok(Inserted::Existing(UncheckedExisting(unsafe {
+                ObRef::<T>::adopt_typed(found.cast::<T>())
+            })))
         }
-        Ok((_, false)) => Ok((obj, false)),
+        Ok((_, false)) => Ok(Inserted::Created(obj)),
         Err(st) => Err(st),
     }
 }

@@ -2725,7 +2725,7 @@ pub(crate) fn create_section(
     }
 
     // Enter into OB namespace if named.
-    let (final_ob, existed) = if !name.is_empty() {
+    let inserted = if !name.is_empty() {
         ob::insert_named_typed(
             ns_root.as_ref(),
             &name,
@@ -2735,20 +2735,12 @@ pub(crate) fn create_section(
             mode,
         )?
     } else {
-        (sec_ref, false)
+        ob::Inserted::Created(sec_ref)
     };
     drop(ns_root);
 
-    let granted_access = if existed {
-        ob::check_access_typed(
-            &final_ob,
-            desired_access,
-            mode,
-            attrs & OBJ_FORCE_ACCESS_CHECK != 0,
-        )?
-    } else {
-        object::SECTION_TYPE.resolve_access(desired_access)
-    };
+    let (final_ob, granted_access, existed) =
+        inserted.authorize_or_resolve(desired_access, rq, attrs & OBJ_FORCE_ACCESS_CHECK != 0)?;
     let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     let h = handle::open_typed(
         &final_ob,

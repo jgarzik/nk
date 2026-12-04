@@ -4497,6 +4497,79 @@ nk_harden_ss_end:
             test_dup_sd("O:SYG:SYD:P(A;;0x001F0003;;;WD)", true)?;
             test_dup_sd("O:SYG:SYD:P(A;;0x00100000;;;WD)", false)?;
 
+            // 12. `OBJ_OPENIF` on existing named Job, IoCompletion, and Timer
+            //     objects must check caller access against the object's SD.
+            {
+                let sd_bytes = nk_se::sddl::parse("O:SYG:SYD:P(A;;0x00100000;;;WD)")
+                    .map_err(|_| "sddl parse failed")?;
+                let sd_ptr = ubuf.wrapping_add(0x500);
+                let oa_ptr = ubuf.wrapping_add(0x600).cast::<OBJECT_ATTRIBUTES>();
+                let us_ptr = ubuf
+                    .wrapping_add(0x630)
+                    .cast::<nk_ntabi::io::UNICODE_STRING>();
+                let name_ptr = ubuf.wrapping_add(0x660).cast::<u16>();
+                let out1 = ubuf.wrapping_add(0x640).cast::<nk_ntabi::ob::Handle>();
+                let out2 = ubuf.wrapping_add(0x648).cast::<nk_ntabi::ob::Handle>();
+                let check_openif = |path: &str, kind: u8| -> Result<(), &'static str> {
+                    let utf16: alloc::vec::Vec<u16> = path.encode_utf16().collect();
+                    let byte_len = (utf16.len() * 2) as u16;
+                    // SAFETY: `ubuf` is mapped writable user memory; closures run in UserMode
+                    // against the prepared user structs inside `ubuf`.
+                    let (st_create, h1, st_openif, h2) = unsafe {
+                        core::ptr::copy_nonoverlapping(sd_bytes.as_ptr(), sd_ptr, sd_bytes.len());
+                        core::ptr::copy_nonoverlapping(utf16.as_ptr(), name_ptr, utf16.len());
+                        us_ptr.write(nk_ntabi::io::UNICODE_STRING {
+                            Length: byte_len,
+                            MaximumLength: byte_len,
+                            Buffer: name_ptr,
+                        });
+                        oa_ptr.write(OBJECT_ATTRIBUTES {
+                            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                            RootDirectory: core::ptr::null_mut(),
+                            ObjectName: us_ptr,
+                            Attributes: nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
+                            SecurityDescriptor: sd_ptr.cast(),
+                            SecurityQualityOfService: core::ptr::null_mut(),
+                        });
+                        out1.write(nk_ntabi::ob::Handle::NULL);
+                        out2.write(nk_ntabi::ob::Handle::NULL);
+                        let st_c = as_user_mode(|| match kind {
+                            0 => crate::svc::nt::NtCreateJobObject(out1, 0, oa_ptr),
+                            1 => crate::svc::nt::NtCreateIoCompletion(out1, 0x001F_0003, oa_ptr, 0),
+                            _ => crate::svc::nt::NtCreateTimer(out1, 0x001F_0003, oa_ptr, 0),
+                        });
+                        let h1 = out1.read();
+                        (*oa_ptr).Attributes |= nk_ntabi::ob::OBJ_OPENIF;
+                        (*oa_ptr).SecurityDescriptor = core::ptr::null_mut();
+                        let st_o = as_user_mode(|| match kind {
+                            0 => crate::svc::nt::NtCreateJobObject(out2, 0, oa_ptr),
+                            1 => crate::svc::nt::NtCreateIoCompletion(out2, 0x001F_0003, oa_ptr, 0),
+                            _ => crate::svc::nt::NtCreateTimer(out2, 0x001F_0003, oa_ptr, 0),
+                        });
+                        let h2 = out2.read();
+                        (st_c, h1, st_o, h2)
+                    };
+                    if h2 != nk_ntabi::ob::Handle::NULL {
+                        let _ = as_user_mode(|| crate::ps::NtClose(h2));
+                    }
+                    if h1 != nk_ntabi::ob::Handle::NULL {
+                        let _ = as_user_mode(|| crate::ps::NtClose(h1));
+                    }
+                    if st_create != STATUS_SUCCESS {
+                        return Err("OBJ_OPENIF test initial named create failed");
+                    }
+                    if st_openif != STATUS_ACCESS_DENIED {
+                        return Err(
+                            "OBJ_OPENIF granted access to existing object despite restrictive SD",
+                        );
+                    }
+                    Ok(())
+                };
+                check_openif("\\BaseNamedObjects\\nk_openif_job", 0)?;
+                check_openif("\\BaseNamedObjects\\nk_openif_iocp", 1)?;
+                check_openif("\\BaseNamedObjects\\nk_openif_tmr", 2)?;
+            }
+
             // 13. `SEC-4` / `SEC-6` / `SEC-10`: unprivileged RT priority & break-on-termination
             //     denied, sticky mitigation & DEP flags enforced, cross-process `ProcessCookie`
             //     denied, and `SystemBootEntropyInformation` denied from `UserMode`.

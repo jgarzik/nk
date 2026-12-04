@@ -573,7 +573,7 @@ pub(crate) fn open_session(
                 },
             )
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-            let (held, _) = crate::ob::insert_named_typed(
+            let inserted = crate::ob::insert_named_typed(
                 start.as_ref(),
                 &wide,
                 obj,
@@ -582,7 +582,11 @@ pub(crate) fn open_session(
                 nk_ntabi::io::KERNEL_MODE,
             )?;
             drop(start);
-            let granted = crate::ob::object::SESSION_TYPE.resolve_access(desired_access);
+            let (held, granted, _) = inserted.authorize_or_resolve(
+                desired_access,
+                rq,
+                (oa_attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
+            )?;
             (held, granted)
         }
         Err(st) => return Err(st),

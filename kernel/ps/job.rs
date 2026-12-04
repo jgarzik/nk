@@ -560,7 +560,7 @@ pub(crate) fn create_job_object(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
 
-    let (target_ref, existed) = if !name.is_empty() {
+    let inserted = if !name.is_empty() {
         ob::insert_named_typed(
             start.as_ref(),
             &name,
@@ -570,15 +570,20 @@ pub(crate) fn create_job_object(
             mode,
         )?
     } else {
-        (held, false)
+        ob::Inserted::Created(held)
     };
 
     let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
-    let access = if desired_access == 0 {
+    let desired = if desired_access == 0 {
         JOB_OBJECT_ALL_ACCESS
     } else {
         desired_access
     };
+    let (target_ref, access, existed) = inserted.authorize_or_resolve(
+        desired,
+        rq,
+        (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
+    )?;
     let h = handle::open_typed(
         &target_ref,
         access,

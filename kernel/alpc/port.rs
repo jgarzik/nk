@@ -101,7 +101,7 @@ pub(super) fn create_port_with_params(
     }
     bind_port_body(port_id, &obj);
 
-    let (target_ref, existed) = if !name.is_empty() {
+    let inserted = if !name.is_empty() {
         match ob::insert_named_typed(
             start.as_ref(),
             &name,
@@ -123,15 +123,14 @@ pub(super) fn create_port_with_params(
             }
         }
     } else {
-        (obj, false)
+        ob::Inserted::Created(obj)
     };
 
-    let granted = if existed {
-        let force = (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0;
-        ob::check_access_typed(&target_ref, PORT_ALL_ACCESS, mode, force)?
-    } else {
-        PORT_ALL_ACCESS
-    };
+    let (target_ref, granted, existed) = inserted.authorize_or_resolve(
+        PORT_ALL_ACCESS,
+        rq,
+        (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
+    )?;
     let h = open_port_handle(rq, &target_ref, granted, attrs)?;
     if let Err(st) = port_handle.write(h) {
         let _ = handle::close_for(h.as_u64(), rq.handle_mode());

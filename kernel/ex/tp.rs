@@ -629,8 +629,8 @@ pub(crate) fn create_timer(
     {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    let (final_obj, existed) = if name.is_empty() {
-        (obj, false)
+    let inserted = if name.is_empty() {
+        crate::ob::Inserted::Created(obj)
     } else {
         crate::ob::insert_named_typed(
             start.as_ref(),
@@ -642,10 +642,15 @@ pub(crate) fn create_timer(
         )?
     };
     drop(start);
+    let (final_obj, granted, existed) = inserted.authorize_or_resolve(
+        desired_access,
+        rq,
+        (attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
+    )?;
     let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
     let opened = handle::open_typed(
         &final_obj,
-        desired_access,
+        granted,
         Attributes {
             inherit: (attributes & OBJ_INHERIT) != 0,
             protect_from_close: false,
