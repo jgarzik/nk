@@ -156,7 +156,10 @@ fn connect_port_inner(
             conn_cb_id: 0,
             view_tx: None,
             client_section,
-            required_server_sid,
+            server_check: match required_server_sid {
+                Some(sid) => super::port::ServerIdentityCheck::Sid(sid),
+                None => super::port::ServerIdentityCheck::None,
+            },
         },
     ) {
         Ok(c) => c,

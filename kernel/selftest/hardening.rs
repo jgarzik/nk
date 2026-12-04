@@ -5329,8 +5329,11 @@ nk_harden_ss_end:
                 // `ServerSecurityRequirements` are rejected with `STATUS_SERVER_SID_MISMATCH`.
                 {
                     let bad_sid = nk_se::token::Token::anonymous().user.sid;
-                    let bad_sd =
-                        nk_se::sddl::parse("O:AN").map_err(|_| "sddl parse O:AN failed")?;
+                    // `NtAlpcConnectPortEx` evaluates `ServerSecurityRequirements`
+                    // as a DACL access check against the server port's creator token
+                    // (`PORT_CONNECT`): allowing only Anonymous denies our SYSTEM port.
+                    let bad_sd = nk_se::sddl::parse("O:SYG:SYD:(A;;0x1;;;AN)")
+                        .map_err(|_| "sddl parse D:(A;;0x1;;;AN) failed")?;
                     let mut conn_oa = OBJECT_ATTRIBUTES {
                         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
                         RootDirectory: core::ptr::null_mut(),
