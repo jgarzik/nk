@@ -67,44 +67,88 @@ pub struct Raised {
 
 /// Raise IRQL to `level` and return a LIFO-checked [`Raised`] guard.
 pub fn raise_to(level: u8) -> Raised {
+    if level >= DISPATCH_LEVEL {
+        let res = {
+            let _irq = arch::InterruptsOff::new();
+            let old = current();
+            if let Err(v) = nk_ke::check_raise(old, level) {
+                Err(v)
+            } else {
+                // SAFETY: interrupts are masked on this processor across reading
+                // `old`, recording `held_depth`, pushing onto the per-CPU
+                // `IrqlStack`, raising IRQL to `>= DISPATCH_LEVEL`, and
+                // incrementing `spin_guard_enter`, so preemption cannot migrate
+                // this thread off-CPU between `push` and `set_irql`.
+                let held_depth = unsafe { arch::percpu().held() }.depth() as u8;
+                // SAFETY: interrupts are masked on this processor.
+                match unsafe { arch::percpu().irql_stack() }.push(old) {
+                    Ok(token) => {
+                        // SAFETY: `check_raise` verified `level >= old`.
+                        unsafe { arch::set_irql(level) };
+                        arch::percpu().spin_guard_enter();
+                        Ok((token, held_depth))
+                    }
+                    Err(v) => Err(v),
+                }
+            }
+        };
+        let (token, held_depth) = match res {
+            Ok(v) => v,
+            Err(v) => violation(v),
+        };
+        return Raised {
+            token,
+            per_cpu: true,
+            held_depth,
+            _not_send: core::marker::PhantomData,
+        };
+    }
+
     let old = current();
     if let Err(v) = nk_ke::check_raise(old, level) {
         violation(v);
     }
-    let held_depth = super::spinlock::held_depth() as u8;
-    let (token, per_cpu) = if level >= DISPATCH_LEVEL {
-        let tok = match cpu_stack(|s| s.push(old)) {
-            Ok(t) => t,
-            Err(v) => violation(v),
-        };
-        // SAFETY: `check_raise` verified `level >= old`.
-        unsafe { arch::set_irql(level) };
-        arch::percpu().spin_guard_enter();
-        (tok, true)
-    } else {
-        let (tok, used_cpu) = match super::thread::with_apc_irql_stack(|s| s.push(old)) {
-            Some(Ok(t)) => (t, false),
-            Some(Err(v)) => violation(v),
-            // Early boot before threading starts: single-CPU fallback.
-            None => match cpu_stack(|s| s.push(old)) {
-                Ok(t) => (t, true),
-                Err(v) => violation(v),
-            },
-        };
-        // SAFETY: `check_raise` verified `level >= old`.
-        unsafe { arch::set_irql(level) };
-        if used_cpu {
-            arch::percpu().spin_guard_enter();
-        } else {
+    match super::thread::with_apc_irql_stack(|s| s.push(old)) {
+        Some(Ok(token)) => {
+            // SAFETY: `check_raise` verified `level >= old`.
+            unsafe { arch::set_irql(level) };
             super::thread::guard_enter();
+            Raised {
+                token,
+                per_cpu: false,
+                held_depth: 0,
+                _not_send: core::marker::PhantomData,
+            }
         }
-        (tok, used_cpu)
-    };
-    Raised {
-        token,
-        per_cpu,
-        held_depth,
-        _not_send: core::marker::PhantomData,
+        Some(Err(v)) => violation(v),
+        // Early boot before threading starts: single-CPU fallback with interrupts masked.
+        None => {
+            let res = {
+                let _irq = arch::InterruptsOff::new();
+                // SAFETY: interrupts are masked on this processor.
+                let held_depth = unsafe { arch::percpu().held() }.depth() as u8;
+                // SAFETY: interrupts are masked on this processor.
+                match unsafe { arch::percpu().irql_stack() }.push(old) {
+                    Ok(token) => {
+                        // SAFETY: `check_raise` verified `level >= old`.
+                        unsafe { arch::set_irql(level) };
+                        arch::percpu().spin_guard_enter();
+                        Ok((token, held_depth))
+                    }
+                    Err(v) => Err(v),
+                }
+            };
+            let (token, held_depth) = match res {
+                Ok(v) => v,
+                Err(v) => violation(v),
+            };
+            Raised {
+                token,
+                per_cpu: true,
+                held_depth,
+                _not_send: core::marker::PhantomData,
+            }
+        }
     }
 }
 
@@ -118,27 +162,47 @@ pub fn at<R>(level: u8, f: impl FnOnce() -> R) -> R {
 
 impl Drop for Raised {
     fn drop(&mut self) {
-        if super::spinlock::held_depth() as u8 != self.held_depth {
-            violation(Violation::NotInnermost);
-        }
-        let old = if self.per_cpu {
-            arch::percpu().spin_guard_leave();
-            match cpu_stack(|s| s.pop(self.token)) {
-                Ok(old) => old,
-                Err(v) => violation(v),
+        if self.per_cpu {
+            let err = {
+                let _irq = arch::InterruptsOff::new();
+                // SAFETY: interrupts are masked on this processor across the
+                // LIFO check, `IrqlStack::pop`, `spin_guard_leave`, and IRQL
+                // restore so no interrupt or migration can split the teardown.
+                let held = unsafe { arch::percpu().held() }.depth() as u8;
+                if held != self.held_depth {
+                    Some(Violation::NotInnermost)
+                } else {
+                    // SAFETY: interrupts are masked on this processor.
+                    match unsafe { arch::percpu().irql_stack() }.pop(self.token) {
+                        Ok(old) => {
+                            if let Err(v) = nk_ke::check_lower(current(), old) {
+                                Some(v)
+                            } else {
+                                arch::percpu().spin_guard_leave();
+                                // SAFETY: `check_lower` verified `old <= current()`.
+                                unsafe { arch::set_irql(old) };
+                                None
+                            }
+                        }
+                        Err(v) => Some(v),
+                    }
+                }
+            };
+            if let Some(v) = err {
+                violation(v);
             }
         } else {
-            if cpu_stack_depth() != 0 {
+            if super::spinlock::held_depth() as u8 != self.held_depth || cpu_stack_depth() != 0 {
                 violation(Violation::NotInnermost);
             }
             super::thread::guard_leave();
-            match super::thread::with_apc_irql_stack(|s| s.pop(self.token)) {
+            let old = match super::thread::with_apc_irql_stack(|s| s.pop(self.token)) {
                 Some(Ok(old)) => old,
                 Some(Err(v)) => violation(v),
                 None => violation(Violation::NotHeld),
-            }
-        };
-        lower(old);
+            };
+            lower(old);
+        }
     }
 }
 
