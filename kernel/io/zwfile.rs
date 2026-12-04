@@ -13,7 +13,8 @@
 use super::file::{self, Extra, Kind, OpenRequest};
 use crate::ob::handle::OBJ_KERNEL_HANDLE;
 use crate::svc::capture::{
-    Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserSelfDelimited, UserVa,
+    self, PreviousMode, Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserSelfDelimited,
+    UserVa,
 };
 use core::ffi::c_void;
 use nk_ntabi::io::*;
@@ -590,6 +591,7 @@ pub unsafe extern "C" fn IoCreateFileEx(
     const IO_OPEN_PAGING_FILE: u32 = 0x0002;
     const IO_OPEN_TARGET_DIRECTORY: u32 = 0x0004;
     const IO_STOP_ON_SYMLINK: u32 = 0x0008;
+    const IO_NO_PARAMETER_CHECKING: u32 = 0x0100;
     const SL_OPEN_PAGING_FILE: u8 = 0x02;
     const SL_OPEN_TARGET_DIRECTORY: u8 = 0x04;
     const SL_STOP_ON_SYMLINK: u8 = 0x08;
@@ -659,9 +661,16 @@ pub unsafe extern "C" fn IoCreateFileEx(
             txn.expose_provenance(),
         )
     };
-    // SAFETY: per the contract; all pointers satisfy `KERNEL_MODE`.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: per the contract; all pointers satisfy `KERNEL_MODE`.
+    let mode = if options & IO_NO_PARAMETER_CHECKING != 0 {
+        PreviousMode::Kernel
+    } else {
+        PreviousMode::from_raw(capture::mode())
+    };
+    // SAFETY: pointers are validated against `mode` (`KernelMode` when
+    // `IO_NO_PARAMETER_CHECKING` is set, otherwise the thread's real
+    // `PreviousMode`).
+    let rq = unsafe { Requestor::from_mode(mode) };
+    // SAFETY: every wrapper validates/probes its pointer according to `rq`.
     let (fh, oa, iosb, alloc_sz, ea) = unsafe {
         (
             UserOut::new(file_handle, &rq),

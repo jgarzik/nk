@@ -928,9 +928,18 @@ mod x64 {
                     });
                 }
                 let mut created = core::ptr::null_mut();
-                // SAFETY: testing UserMode probe on `SecurityDescriptor` and
-                // `PsCaptureUserProcessParameters` respecting `PreviousMode`.
-                let (st_sd, st_pp_user, out_pp_user, st_pp_kern, out_pp_kern) = unsafe {
+                // SAFETY: testing UserMode probe on `SecurityDescriptor`,
+                // `PsCaptureUserProcessParameters`, and `IoCreateFileEx`
+                // `IO_NO_PARAMETER_CHECKING` previous-mode enforcement.
+                let (
+                    st_sd,
+                    st_pp_user,
+                    out_pp_user,
+                    st_pp_kern,
+                    out_pp_kern,
+                    st_ioc_user,
+                    st_ioc_nocheck,
+                ) = unsafe {
                     let st_sd = crate::ob::object::ObCreateObject(
                         USER_MODE,
                         &raw const crate::ob::object::EVENT_TYPE,
@@ -965,7 +974,87 @@ mod x64 {
                     if !out_k.is_null() {
                         crate::mm::pool::ExFreePoolWithTag(out_k, 0);
                     }
-                    (st_sd, st_u, out_u, st_k, out_k)
+                    let null_utf16: [u16; 12] = [
+                        u16::from(b'\\'),
+                        u16::from(b'D'),
+                        u16::from(b'e'),
+                        u16::from(b'v'),
+                        u16::from(b'i'),
+                        u16::from(b'c'),
+                        u16::from(b'e'),
+                        u16::from(b'\\'),
+                        u16::from(b'N'),
+                        u16::from(b'u'),
+                        u16::from(b'l'),
+                        u16::from(b'l'),
+                    ];
+                    let null_us = UNICODE_STRING {
+                        Length: (null_utf16.len() * 2) as u16,
+                        MaximumLength: (null_utf16.len() * 2) as u16,
+                        Buffer: null_utf16.as_ptr().cast_mut(),
+                    };
+                    let null_oa = OBJECT_ATTRIBUTES {
+                        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                        RootDirectory: core::ptr::null_mut(),
+                        ObjectName: (&raw const null_us).cast_mut(),
+                        Attributes: nk_ntabi::ob::OBJ_CASE_INSENSITIVE
+                            | nk_ntabi::ob::OBJ_KERNEL_HANDLE,
+                        SecurityDescriptor: core::ptr::null_mut(),
+                        SecurityQualityOfService: core::ptr::null_mut(),
+                    };
+                    let mut h_u = nk_ntabi::ob::Handle::NULL;
+                    let mut iosb_u = IO_STATUS_BLOCK {
+                        Status: 0,
+                        Information: 0,
+                    };
+                    let prev2 = crate::ke::thread::set_previous_mode(USER_MODE);
+                    let st_ioc_u = crate::io::zwfile::IoCreateFileEx(
+                        &raw mut h_u,
+                        0x0010_0000, // SYNCHRONIZE
+                        &raw const null_oa,
+                        &raw mut iosb_u,
+                        core::ptr::null(),
+                        0,
+                        0x7,
+                        FILE_OPEN,
+                        0,
+                        core::ptr::null(),
+                        0,
+                        0,
+                        core::ptr::null_mut(),
+                        0, // no IO_NO_PARAMETER_CHECKING
+                        core::ptr::null_mut(),
+                    );
+                    if h_u != nk_ntabi::ob::Handle::NULL {
+                        let _ = crate::svc::zw::ZwClose(h_u);
+                    }
+                    let mut h_nc = nk_ntabi::ob::Handle::NULL;
+                    let mut iosb_nc = IO_STATUS_BLOCK {
+                        Status: 0,
+                        Information: 0,
+                    };
+                    let st_ioc_nc = crate::io::zwfile::IoCreateFileEx(
+                        &raw mut h_nc,
+                        0x0010_0000, // SYNCHRONIZE
+                        &raw const null_oa,
+                        &raw mut iosb_nc,
+                        core::ptr::null(),
+                        0,
+                        0x7,
+                        FILE_OPEN,
+                        0,
+                        core::ptr::null(),
+                        0,
+                        0,
+                        core::ptr::null_mut(),
+                        0x0100, // IO_NO_PARAMETER_CHECKING
+                        core::ptr::null_mut(),
+                    );
+                    crate::ke::thread::set_previous_mode(prev2);
+                    if h_nc != nk_ntabi::ob::Handle::NULL {
+                        let _ = crate::svc::zw::ZwClose(h_nc);
+                    }
+                    (st_sd, st_u, out_u, st_k, out_k, st_ioc_u, st_ioc_nc)
                 };
                 if st_sd != STATUS_ACCESS_VIOLATION || !created.is_null() {
                     return Err("ObCreateObject did not reject kernel-address SD in UserMode");
@@ -978,6 +1067,16 @@ mod x64 {
                 if st_pp_kern != STATUS_SUCCESS || out_pp_kern.is_null() {
                     return Err(
                         "PsCaptureUserProcessParameters rejected kernel pointer while PreviousMode == KernelMode",
+                    );
+                }
+                if st_ioc_user != STATUS_ACCESS_VIOLATION {
+                    return Err(
+                        "IoCreateFileEx without IO_NO_PARAMETER_CHECKING accepted kernel pointers while PreviousMode == UserMode",
+                    );
+                }
+                if st_ioc_nocheck != STATUS_SUCCESS {
+                    return Err(
+                        "IoCreateFileEx with IO_NO_PARAMETER_CHECKING failed on kernel pointers while PreviousMode == UserMode",
                     );
                 }
             }
