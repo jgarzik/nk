@@ -2712,7 +2712,82 @@ mod embedded_tests {
                         "temporary object kept its name after in-flight lookup dropped with zero handles",
                     )
                 } else {
-                    Ok(())
+                    // Dropping >64 lookup-pinned temporary objects while
+                    // `NAMESPACE` is held (preventing passive workers on other
+                    // CPUs from completing `check_deferred_name_delete_inline`)
+                    // must not drop any deferred name-cleanup checks.
+                    const BURST: usize = 96;
+                    let mut paths = Vec::new();
+                    let mut pins = Vec::new();
+                    for i in 0..BURST {
+                        let p = wide(&alloc::format!("\\KernelObjects\\NkDeferPin{i}"));
+                        let Ok((e, ex)) = create_event_with_sd_as(
+                            None,
+                            &p,
+                            false,
+                            false,
+                            false,
+                            0,
+                            0,
+                            None,
+                            nk_ntabi::io::KERNEL_MODE,
+                        ) else {
+                            return Err("deferred-pin burst: create_event_with_sd_as failed");
+                        };
+                        if ex {
+                            object::dereference(e);
+                            return Err("deferred-pin burst: event unexpectedly already existed");
+                        }
+                        let Ok(h) = handle::open(e, 0) else {
+                            remove(e);
+                            object::dereference(e);
+                            return Err("deferred-pin burst: handle::open failed");
+                        };
+                        object::dereference(e);
+                        let Ok((pin, _)) = lookup(None, &p) else {
+                            let _ = handle::close(h);
+                            return Err("deferred-pin burst: lookup failed");
+                        };
+                        let _ = handle::close(h);
+                        paths.push(p);
+                        pins.push(pin);
+                    }
+                    {
+                        let _ns_hold = NAMESPACE.lock();
+                        drop(pins);
+                    }
+                    // Wait for the passive deferred worker to drain all queued checks.
+                    // Inspect `NAMESPACE.tree` directly so checking does not
+                    // take/drop a new lookup pin (which would itself re-trigger
+                    // `check_deferred_name_delete`). Sleep briefly between polls
+                    // rather than spinning on `NAMESPACE.lock()`.
+                    let mut leaked = 0usize;
+                    let delay: i64 = -20_000; // 2 ms relative
+                    for _ in 0..250 {
+                        {
+                            let ns = NAMESPACE.lock();
+                            leaked = paths
+                                .iter()
+                                .filter(|p| ns.tree.lookup(None, p, OPTIONS).is_ok())
+                                .count();
+                        }
+                        if leaked == 0 {
+                            break;
+                        }
+                        let _ = crate::ke::wait::KeDelayExecutionThread(0, 0, &raw const delay);
+                    }
+                    if leaked != 0 {
+                        for p in &paths {
+                            if let Ok((held, _)) = lookup(None, p) {
+                                let raw = held.into_raw();
+                                remove(raw);
+                                object::dereference(raw);
+                            }
+                        }
+                        Err("deferred name-cleanup queue dropped pending checks under burst")
+                    } else {
+                        Ok(())
+                    }
                 }
             };
             race_res?;

@@ -1804,10 +1804,31 @@ pub unsafe fn name_info(body: *mut u8) -> *mut OBJECT_HEADER_NAME_INFO {
     header.cast::<OBJECT_HEADER_NAME_INFO>().wrapping_sub(1)
 }
 
+/// 16-byte-aligned intrusive link placed immediately before
+/// `OBJECT_HEADER_NAME_INFO` on named OB objects so deferred namespace delete
+/// checks can be queued without a fixed-capacity table, pool allocation, or
+/// spinlock. Keeping `OBJECT_HEADER_NAME_INFO` immediately before
+/// `OBJECT_HEADER` preserves the exact Windows layout.
+#[repr(C, align(16))]
+struct NameCheckLink {
+    next: *mut u8,
+    _pad: usize,
+}
+
+const NAMED_PREFIX_SIZE: usize = size_of::<NameCheckLink>() + size_of::<OBJECT_HEADER_NAME_INFO>();
+
 /// Bit 31 of `OBJECT_HEADER_NAME_INFO.Reserved`: set when a last-handle
 /// close (or `ObMakeTemporaryObject`) tried to detach a temporary object's
 /// name while at least one by-name lookup pin was still in flight.
 const NAME_DELETE_PENDING: u32 = 1 << 31;
+
+/// Bit 30 of `OBJECT_HEADER_NAME_INFO.Reserved`: set while this object is
+/// linked on `DEFERRED_NAME_HEAD`, guaranteeing at most one queued entry per
+/// object so `NameCheckLink::next` has a single exclusive writer.
+const NAME_CHECK_QUEUED: u32 = 1 << 30;
+
+/// Bits 0..30 of `OBJECT_HEADER_NAME_INFO.Reserved`: active lookup pin count.
+const NAME_PIN_MASK: u32 = !(NAME_DELETE_PENDING | NAME_CHECK_QUEUED);
 
 /// Operations on a named object's `OBJECT_HEADER_NAME_INFO.Reserved` pin word.
 pub(super) enum NamePinOp {
@@ -1830,7 +1851,7 @@ pub(super) enum NamePinOp {
 /// require `NAMESPACE.lock()`.
 pub(super) unsafe fn name_pin_op(body: *mut u8, op: NamePinOp) -> bool {
     // SAFETY: `body` is a live OB object; `OBJECT_HEADER_NAME_INFO.Reserved`
-    // is reserved for NK's atomic `(NAME_DELETE_PENDING | pin_count)` word.
+    // is reserved for NK's atomic `(NAME_DELETE_PENDING | NAME_CHECK_QUEUED | pin_count)` word.
     unsafe {
         let info = name_info(body);
         if info.is_null() {
@@ -1840,23 +1861,23 @@ pub(super) unsafe fn name_pin_op(body: *mut u8, op: NamePinOp) -> bool {
         match op {
             NamePinOp::Pin => {
                 let prev = word.fetch_add(1, Ordering::AcqRel);
-                debug_assert!((prev & !NAME_DELETE_PENDING) < (NAME_DELETE_PENDING - 1));
+                debug_assert!((prev & NAME_PIN_MASK) < NAME_PIN_MASK);
                 true
             }
             NamePinOp::Unpin => {
                 let prev = word.fetch_sub(1, Ordering::AcqRel);
-                let count_before = prev & !NAME_DELETE_PENDING;
+                let count_before = prev & NAME_PIN_MASK;
                 debug_assert!(count_before > 0);
                 count_before == 1 && (prev & NAME_DELETE_PENDING) != 0
             }
             NamePinOp::TryDeferDelete => {
                 let mut cur = word.load(Ordering::Acquire);
                 loop {
-                    let pins = cur & !NAME_DELETE_PENDING;
+                    let pins = cur & NAME_PIN_MASK;
                     let next = if pins != 0 {
                         cur | NAME_DELETE_PENDING
                     } else {
-                        0
+                        cur & !NAME_DELETE_PENDING
                     };
                     match word.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
                     {
@@ -1902,7 +1923,7 @@ unsafe fn block(body: *mut u8) -> *mut u8 {
         let headers: *mut u8 = if info.is_null() {
             header(body).cast()
         } else {
-            info.cast()
+            info.cast::<u8>().sub(size_of::<NameCheckLink>())
         };
         headers.sub(type_of(body).own_front())
     }
@@ -1966,7 +1987,7 @@ pub(crate) unsafe fn verified_block_of_type(
         return None;
     }
     let extra = if (info_mask & OB_INFOMASK_NAME) != 0 {
-        size_of::<OBJECT_HEADER_NAME_INFO>()
+        NAMED_PREFIX_SIZE
     } else {
         0
     };
@@ -2020,12 +2041,7 @@ pub fn create_named(ty: &'static ObjectType, size: usize, name: &[u16]) -> Optio
 fn allocate(ty: &'static ObjectType, size: usize, name: Option<&[u16]>) -> Option<*mut u8> {
     let own = ty.own_front();
     let named = name.is_some();
-    let front = own
-        + if named {
-            size_of::<OBJECT_HEADER_NAME_INFO>()
-        } else {
-            0
-        };
+    let front = own + if named { NAMED_PREFIX_SIZE } else { 0 };
     let name = name.unwrap_or(&[]);
     // A counted string's length is 16 bits.
     let name_bytes = u16::try_from(name.len() * 2).ok()?;
@@ -2048,7 +2064,9 @@ fn allocate(ty: &'static ObjectType, size: usize, name: Option<&[u16]>) -> Optio
             header as u64,
         ));
         if named {
-            let info = block.add(own).cast::<OBJECT_HEADER_NAME_INFO>();
+            let info = block
+                .add(own + size_of::<NameCheckLink>())
+                .cast::<OBJECT_HEADER_NAME_INFO>();
             let buffer = block.add(characters).cast::<u16>();
             buffer.copy_from_nonoverlapping(name.as_ptr(), name.len());
             (&raw mut (*info).Name).write(UNICODE_STRING {
@@ -2720,18 +2738,30 @@ unsafe impl Sync for DeferredDpc {}
 
 static DEFERRED_DPC: DeferredDpc = DeferredDpc(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
 
-/// Fixed-size lock-free queue for deferred namespace delete checks when a
-/// lookup-pinned [`ObRef`] drops at `>= DISPATCH_LEVEL`, under a spinlock, or
-/// while holding a passive lock at or above `PassiveRank::Namespace`.
-const DEFERRED_NAME_SLOTS: usize = 64;
-static DEFERRED_NAME_CHECKS: [AtomicPtr<u8>; DEFERRED_NAME_SLOTS] =
-    [const { AtomicPtr::new(core::ptr::null_mut()) }; DEFERRED_NAME_SLOTS];
+/// Intrusive lock-free MPSC stack head for deferred namespace delete checks
+/// when a lookup-pinned [`ObRef`] drops at `>= DISPATCH_LEVEL`, under a
+/// spinlock, or while holding a passive lock at or above `PassiveRank::Namespace`.
+///
+/// Each named object carries its own `NameCheckLink` immediately before
+/// `OBJECT_HEADER_NAME_INFO` and is gated by `NAME_CHECK_QUEUED` so at most
+/// one entry per object is linked at a time (unbounded capacity, zero drops,
+/// zero allocation). `DEFERRED_QUEUED` serializes the pop section in
+/// [`delete_deferred`] (single consumer), eliminating pop-side ABA.
+static DEFERRED_NAME_HEAD: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Pointer to a named object's intrusive `NameCheckLink::next` slot.
+///
+/// # Safety
+/// `info` is a non-null `OBJECT_HEADER_NAME_INFO` allocated by `allocate()`.
+#[inline]
+unsafe fn next_name_check(info: *mut OBJECT_HEADER_NAME_INFO) -> *mut *mut u8 {
+    // SAFETY: `NameCheckLink` sits immediately before `OBJECT_HEADER_NAME_INFO`.
+    unsafe { &raw mut (*info.cast::<NameCheckLink>().sub(1)).next }
+}
 
 fn has_deferred_work() -> bool {
     !DEFERRED.load(Ordering::SeqCst).is_null()
-        || DEFERRED_NAME_CHECKS
-            .iter()
-            .any(|slot| !slot.load(Ordering::SeqCst).is_null())
+        || !DEFERRED_NAME_HEAD.load(Ordering::SeqCst).is_null()
 }
 
 /// Schedule `DEFERRED_WORK` (directly if at `<= DISPATCH_LEVEL` with no ranked
@@ -2766,28 +2796,34 @@ unsafe fn schedule_deferred_work() {
 /// `body` is a live referenced OB object; no Band 4 (`HIGH_LEVEL`, rank >=
 /// `DpcQueue`) lock is held.
 pub(super) unsafe fn defer_name_check(body: *mut u8) {
-    // SAFETY: `body` is live and referenced by the caller; take an extra
-    // reference so the worker owns a live pointer until it finishes. No Band 4
-    // spinlock is held per caller contract.
+    // SAFETY: `body` is live and referenced by the caller; `NAME_CHECK_QUEUED`
+    // guarantees exclusive ownership of `NameCheckLink::next` until the worker
+    // pops `body` and clears the bit. No Band 4 spinlock is held per contract.
     unsafe {
+        let info = name_info(body);
+        if info.is_null() {
+            return;
+        }
+        let word = core::sync::atomic::AtomicU32::from_ptr(&raw mut (*info).Reserved);
+        if (word.fetch_or(NAME_CHECK_QUEUED, Ordering::AcqRel) & NAME_CHECK_QUEUED) != 0 {
+            return;
+        }
         reference(body);
-        for slot in &DEFERRED_NAME_CHECKS {
-            if slot
-                .compare_exchange(
-                    core::ptr::null_mut(),
-                    body,
-                    Ordering::SeqCst,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-            {
-                schedule_deferred_work();
-                return;
+        let link = next_name_check(info);
+        let mut head = DEFERRED_NAME_HEAD.load(Ordering::Acquire);
+        loop {
+            link.write(head);
+            match DEFERRED_NAME_HEAD.compare_exchange_weak(
+                head,
+                body,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(now) => head = now,
             }
         }
-        // Queue full: release only the extra reference taken above (caller's
-        // ref remains live, so count stays >= 1).
-        dereference(body);
+        schedule_deferred_work();
     }
 }
 
@@ -2858,16 +2894,22 @@ unsafe extern "C" fn delete_deferred(_: *mut c_void) {
             break head;
         }
     };
-    let mut name_body = core::ptr::null_mut();
-    for slot in &DEFERRED_NAME_CHECKS {
-        if !slot.load(Ordering::Relaxed).is_null() {
-            let candidate = slot.swap(core::ptr::null_mut(), Ordering::SeqCst);
-            if !candidate.is_null() {
-                name_body = candidate;
-                break;
-            }
+    // Pop a single item from the intrusive deferred name-check stack.
+    let name_body = loop {
+        let head = DEFERRED_NAME_HEAD.load(Ordering::SeqCst);
+        if head.is_null() {
+            break core::ptr::null_mut();
         }
-    }
+        // SAFETY: `head` carries a counted reference from `defer_name_check`
+        // and `DEFERRED_QUEUED` serializes consumers while popping.
+        let next = unsafe { next_name_check(name_info(head)).read() };
+        if DEFERRED_NAME_HEAD
+            .compare_exchange_weak(head, next, Ordering::SeqCst, Ordering::Acquire)
+            .is_ok()
+        {
+            break head;
+        }
+    };
     // `ex::work` already unlinked `DEFERRED_WORK` before invoking us; mark it
     // available and re-queue immediately if more deferred items remain.
     DEFERRED_QUEUED.store(false, Ordering::SeqCst);
@@ -2876,9 +2918,17 @@ unsafe extern "C" fn delete_deferred(_: *mut c_void) {
         unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
     }
     if !name_body.is_null() {
+        // Clear `NAME_CHECK_QUEUED` before running the check so a concurrent
+        // unpin can safely re-enqueue `name_body` if needed; we no longer touch
+        // `NameCheckLink::next` after popping above.
         // SAFETY: `name_body` carries a counted reference from `defer_name_check`,
         // and we are at `PASSIVE_LEVEL` with no locks held.
         unsafe {
+            let info = name_info(name_body);
+            if !info.is_null() {
+                core::sync::atomic::AtomicU32::from_ptr(&raw mut (*info).Reserved)
+                    .fetch_and(!NAME_CHECK_QUEUED, Ordering::SeqCst);
+            }
             super::check_deferred_name_delete_inline(name_body);
             dereference(name_body);
         }
