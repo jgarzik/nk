@@ -42,7 +42,7 @@ const SHARE_RW: u32 = 0x3;
 const REG_SZ: u32 = 1;
 const REG_FORCE_UNLOAD: u32 = 1;
 const IO_CHUNK: usize = 64 * 1024;
-const MAX_HIVE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HIVE_BYTES: usize = log::MAX_HIVE_BYTES;
 
 struct MountedHive {
     mount_id: u64,
@@ -496,7 +496,7 @@ fn read_and_recover_hive(
                 }
                 (n, slot)
             }
-            Err(LogError::BadPrimary) | Err(LogError::MissingLog) => {
+            Err(LogError::BadPrimary) | Err(LogError::MissingLog) | Err(LogError::Corrupt) => {
                 return Err(STATUS_REGISTRY_CORRUPT);
             }
             Err(LogError::NoMemory) => return Err(STATUS_INSUFFICIENT_RESOURCES),

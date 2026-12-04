@@ -30,6 +30,15 @@ impl From<Error> for ImportError {
     }
 }
 
+/// Fixed byte cost charged per imported value to cap aliased zero-byte lists.
+const VALUE_OVERHEAD_BYTES: usize = 32;
+
+/// Deduct `cost` bytes from the remaining hive import byte budget.
+fn charge_bytes(byte_budget: &mut usize, cost: usize) -> Result<(), ImportError> {
+    *byte_budget = byte_budget.checked_sub(cost).ok_or(RegfError::BadCell)?;
+    Ok(())
+}
+
 /// Copy what `node` holds itself onto `key`: class, security, last
 /// write time, link flag, values, and the longest lengths it remembers.
 fn copy(
@@ -39,15 +48,24 @@ fn copy(
     node: &KeyNode<'_>,
     name: &mut Vec<u16>,
     data: &mut Vec<u8>,
+    byte_budget: &mut usize,
 ) -> Result<(), ImportError> {
-    hive.set_class(key, regf.class(node)?)?;
-    hive.set_security(key, regf.security(node)?)?;
+    let class = regf.class(node)?;
+    charge_bytes(byte_budget, class.len())?;
+    hive.set_class(key, class)?;
+    let security = regf.security(node)?;
+    charge_bytes(byte_budget, security.len())?;
+    hive.set_security(key, security)?;
     hive.set_last_write(key, node.last_write)?;
     hive.set_link(key, node.flags & KEY_SYM_LINK != 0)?;
     for value in regf.values(node)? {
         let value = value?;
-        unpack(name, value.name.len(), value.name.units())?;
         let pieces = regf.data(&value)?;
+        let cost = VALUE_OVERHEAD_BYTES
+            .saturating_add(value.name.len().saturating_mul(2))
+            .saturating_add(pieces.len());
+        charge_bytes(byte_budget, cost)?;
+        unpack(name, value.name.len(), value.name.units())?;
         // Read through once before room is made for what the value
         // says it holds.
         for piece in pieces.clone() {
@@ -82,8 +100,19 @@ fn unpack<T>(buffer: &mut Vec<T>, len: usize, items: impl Iterator<Item = T>) ->
 /// On an error the keys copied so far remain.
 pub fn import(hive: &mut Hive, under: KeyId, regf: &Regf<'_>) -> Result<(), ImportError> {
     let (mut name, mut data) = (Vec::new(), Vec::new());
+    // Bound total unpacked bytes relative to the backing hive bins so aliased
+    // value/segment lists cannot amplify a small file into unbounded allocation.
+    let mut byte_budget = regf.bins_len().saturating_mul(4).max(16 * 1024);
     let root = regf.root()?;
-    copy(hive, under, regf, &root, &mut name, &mut data)?;
+    copy(
+        hive,
+        under,
+        regf,
+        &root,
+        &mut name,
+        &mut data,
+        &mut byte_budget,
+    )?;
     // A file can hold only so many keys. One whose lists name a key
     // again and again is not copied without end.
     let mut budget = regf.key_limit();
@@ -100,13 +129,22 @@ pub fn import(hive: &mut Hive, under: KeyId, regf: &Regf<'_>) -> Result<(), Impo
         };
         let node = node?;
         budget = budget.checked_sub(1).ok_or(RegfError::BadCell)?;
+        charge_bytes(&mut byte_budget, node.name.len().saturating_mul(2))?;
         unpack(&mut name, node.name.len(), node.name.units())?;
         // Such a name would be no key of its parent's in the tree.
         if name.is_empty() || name.contains(&u16::from(b'\\')) {
             return Err(RegfError::BadCell.into());
         }
         let key = hive.subkey_or_new(parent, &name)?;
-        copy(hive, key, regf, &node, &mut name, &mut data)?;
+        copy(
+            hive,
+            key,
+            regf,
+            &node,
+            &mut name,
+            &mut data,
+            &mut byte_budget,
+        )?;
         if above.len() == MAX_DEPTH {
             return Err(RegfError::TooDeep.into());
         }
@@ -405,5 +443,58 @@ mod tests {
         let (_, kind, data) = live.value(opened, &w("Val")).unwrap();
         assert_eq!(kind, 4);
         assert_eq!(data, &42u32.to_le_bytes());
+    }
+
+    #[test]
+    fn aliased_big_data_exceeding_bins_is_refused() {
+        let mut writer = Writer::new();
+        let root = writer.key(NIL, "R", true);
+        // One 16,344-byte segment cell repeated 8 times -> 130,752 bytes from a ~20 KiB hive.
+        let seg = writer.cell(&vec![0x5Au8; crate::regf::BIG_SEGMENT]);
+        let mut list = Vec::new();
+        for _ in 0..8 {
+            list.extend(seg.to_le_bytes());
+        }
+        let list_cell = writer.cell(&list);
+        let mut db = Vec::new();
+        db.extend(b"db");
+        db.extend(8u16.to_le_bytes());
+        db.extend(list_cell.to_le_bytes());
+        let db_cell = writer.cell(&db);
+        let total = (crate::regf::BIG_SEGMENT * 8) as u32;
+        let mut vk = vec![0u8; 20];
+        vk[..2].copy_from_slice(b"vk");
+        vk[2..4].copy_from_slice(&1u16.to_le_bytes());
+        vk[4..8].copy_from_slice(&total.to_le_bytes());
+        vk[8..12].copy_from_slice(&db_cell.to_le_bytes());
+        vk[12..16].copy_from_slice(&3u32.to_le_bytes());
+        vk[16..18].copy_from_slice(&1u16.to_le_bytes()); // compressed name
+        vk.push(b'B');
+        let vk_cell = writer.cell(&vk);
+        writer.values(root, &[vk_cell]);
+        let file = writer.finish(root);
+
+        let regf = Regf::parse(&file).unwrap();
+        let rk = regf.root().unwrap();
+        let val = regf.values(&rk).unwrap().next().unwrap().unwrap();
+        assert_eq!(regf.data(&val).err(), Some(RegfError::BadCell));
+    }
+
+    #[test]
+    fn aliased_value_list_hits_import_byte_budget() {
+        let mut writer = Writer::new();
+        let root = writer.key(NIL, "R", true);
+        let big = vec![0xA5u8; 8192];
+        let val = writer.value("Big", true, 3, &big);
+        // Repeat the same 8 KiB value 32 times in one value list -> 256 KiB from a ~12 KiB hive.
+        let vals = [val; 32];
+        writer.values(root, &vals);
+        let file = writer.finish(root);
+
+        let (mut hive, system) = tree();
+        assert_eq!(
+            import_file(&mut hive, system, &file),
+            Err(ImportError::File(RegfError::BadCell))
+        );
     }
 }

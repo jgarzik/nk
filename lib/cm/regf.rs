@@ -428,6 +428,11 @@ impl<'a> Regf<'a> {
         })
     }
 
+    /// Total byte length of the hive bins region.
+    pub fn bins_len(&self) -> usize {
+        self.bins.len()
+    }
+
     /// The data of `value`: in the record itself, in a cell, or in the
     /// segments of a big-data record.
     pub fn data(&self, value: &KeyValue<'a>) -> Result<Data<'a>, RegfError> {
@@ -444,6 +449,9 @@ impl<'a> Regf<'a> {
             let field = bytes(value.record, VK_DATA, 4)?;
             data.piece = Some(field.get(..len).ok_or(RegfError::BadCell)?);
         } else if len > BIG_SEGMENT && self.minor > 3 {
+            if len > self.bins.len() {
+                return Err(RegfError::BadCell);
+            }
             let big = self.record(u32_at(value.record, VK_DATA)?, b"db", 8)?;
             let count = usize::from(u16_at(big, 2)?);
             data.segments = Cells {
