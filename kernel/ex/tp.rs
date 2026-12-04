@@ -63,9 +63,6 @@ struct WcpPayload {
     io_info: usize,
 }
 
-// SAFETY: `ObRef` points to kernel objects safe to transfer across threads.
-unsafe impl Send for WcpPayload {}
-
 /// Body of a `WAIT_COMPLETION_PACKET_TYPE` object.
 #[repr(C)]
 pub struct WaitCompletionPacket {
@@ -933,12 +930,6 @@ pub struct WorkerFactory {
     wake: object::Opaque<nk_ntabi::ke::KEVENT>,
     create_work: object::Opaque<nk_ntabi::ex::WORK_QUEUE_ITEM>,
 }
-
-// SAFETY: `WorkerFactory` fields are all atomic, immutable, `Opaque<T>`, or
-// reference-counted kernel `ObRef`s safe to access from any thread.
-unsafe impl Send for WorkerFactory {}
-// SAFETY: all mutable state is synchronized via atomics or internal locks.
-unsafe impl Sync for WorkerFactory {}
 
 // SAFETY: `WORKER_FACTORY_TYPE` bodies are `WorkerFactory` initialized before publication.
 unsafe impl object::TypedBody for WorkerFactory {

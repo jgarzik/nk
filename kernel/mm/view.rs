@@ -358,12 +358,6 @@ enum ImageSource {
     },
 }
 
-// SAFETY: `ImageSource::File` holds an owned `ObRef` to a kernel `FILE_OBJECT`
-// whose paging reads (`io::paging::page_read`) are safe from any thread.
-unsafe impl Send for ImageSource {}
-// SAFETY: as above; `ImageSource` is read-only after creation.
-unsafe impl Sync for ImageSource {}
-
 /// Issue a synchronous 4 KiB-aligned paging read of `[offset, offset + dst.len())`
 /// from `file_obj` into `dst` without buffering the whole image in pool.
 ///

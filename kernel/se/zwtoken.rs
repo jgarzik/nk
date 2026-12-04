@@ -770,10 +770,12 @@ pub fn set_information_token(
             if token_information_length < 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            if let Err(st) = token_information.read::<u32>() {
-                return st;
-            }
-            STATUS_NOT_SUPPORTED
+            let val = match token_information.read::<u32>() {
+                Ok(v) => v,
+                Err(st) => return st,
+            };
+            source.set_session_reference(val);
+            STATUS_SUCCESS
         }
         TOKEN_LINKED_TOKEN => {
             if crate::svc::capture::is_user(mode) {
@@ -801,10 +803,21 @@ pub fn set_information_token(
             if token_information_length < 8 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            if let Err(st) = token_information.read::<u64>() {
-                return st;
+            let raw_handle = match token_information.read::<u64>() {
+                Ok(h) => h,
+                Err(st) => return st,
+            };
+            let linked_h = Handle::from_u64(raw_handle);
+            if linked_h.is_null() {
+                source.set_linked_token(None);
+            } else {
+                let (linked, _) = match referenced_token(linked_h, 0x0008) {
+                    Ok(t) => t,
+                    Err(st) => return st,
+                };
+                source.set_linked_token(Some(linked));
             }
-            STATUS_NOT_SUPPORTED
+            STATUS_SUCCESS
         }
         TOKEN_AUDIT_POLICY => {
             // Windows requires `SeTcbPrivilege` to set `TokenAuditPolicy`
@@ -824,12 +837,20 @@ pub fn set_information_token(
                     return STATUS_PRIVILEGE_NOT_HELD;
                 }
             }
-            if token_information_length > 0
-                && let Err(st) = token_information.probe_read(token_information_length as usize, 1)
-            {
-                return st;
+            if token_information_length == 0 {
+                source.set_audit_policy(None);
+            } else {
+                let len = token_information_length as usize;
+                if len > 64 * 1024 {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                let bytes = match token_information.capture_bytes(len) {
+                    Ok(b) => b,
+                    Err(st) => return st,
+                };
+                source.set_audit_policy(Some(bytes));
             }
-            STATUS_NOT_SUPPORTED
+            STATUS_SUCCESS
         }
         _ => STATUS_INVALID_INFO_CLASS,
     }

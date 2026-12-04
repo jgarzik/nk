@@ -55,6 +55,8 @@ struct TokenDefaults {
     owner: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
     primary_group: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
     default_dacl: Option<Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>>,
+    linked_token: Option<object::ObRef<TokenBody>>,
+    audit_policy: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
 }
 
 /// Body of a kernel `TOKEN_TYPE` object.
@@ -64,6 +66,8 @@ pub struct TokenBody {
     /// Mutable session ID updated by `NtSetInformationToken(TokenSessionId)`
     /// and `ps::session::set_process_session`.
     session_id: AtomicU32,
+    /// Mutable `TokenSessionReference` flag (`NtSetInformationToken`).
+    session_reference: AtomicU32,
     /// Mutable `TOKEN_MANDATORY_POLICY` flags (default `1` = `NO_WRITE_UP`).
     mandatory_policy: AtomicU32,
     /// Mutable `TokenUIAccess` flag (default `1` for system tokens).
@@ -209,6 +213,7 @@ pub fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
     let held = object::create_typed(TokenBody {
         magic: MAGIC_REAL,
         session_id: AtomicU32::new(initial_session),
+        session_reference: AtomicU32::new(1),
         mandatory_policy: AtomicU32::new(initial_mandatory),
         ui_access: AtomicU32::new(initial_ui_access),
         virtualization_allowed: AtomicU32::new(initial_virt_allowed),
@@ -223,6 +228,8 @@ pub fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
                 owner: None,
                 primary_group: None,
                 default_dacl: None,
+                linked_token: None,
+                audit_policy: None,
             },
         ),
         group_attrs,
@@ -512,6 +519,31 @@ impl TokenBody {
     pub fn set_default_dacl(&self, dacl: Option<alloc::vec::Vec<u8>>) {
         let next = dacl.map(alloc::sync::Arc::new);
         let old = self.defaults.lock().default_dacl.replace(next);
+        drop(old);
+    }
+
+    /// Update the token's `TokenSessionReference` flag.
+    pub fn set_session_reference(&self, value: u32) {
+        self.session_reference.store(value, Ordering::Release);
+    }
+
+    /// Update the token's UAC linked token (`TokenLinkedToken`), dropping any
+    /// previously linked `ObRef` outside the spinlock.
+    pub fn set_linked_token(&self, linked: Option<object::ObRef<TokenBody>>) {
+        let old = core::mem::replace(&mut self.defaults.lock().linked_token, linked);
+        drop(old);
+    }
+
+    /// Clone a counted reference to this token's linked token, if any.
+    pub fn linked_token(&self) -> Option<object::ObRef<TokenBody>> {
+        self.defaults.lock().linked_token.clone()
+    }
+
+    /// Update the token's per-token audit policy blob (`TokenAuditPolicy`),
+    /// dropping any replaced buffer outside the spinlock.
+    pub fn set_audit_policy(&self, policy: Option<alloc::vec::Vec<u8>>) {
+        let next = policy.map(alloc::sync::Arc::new);
+        let old = core::mem::replace(&mut self.defaults.lock().audit_policy, next);
         drop(old);
     }
 

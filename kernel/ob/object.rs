@@ -2719,31 +2719,71 @@ pub unsafe fn dereference(body: *mut u8) -> i64 {
 /// Marker for an [`ObRef`] whose body type has not yet been recovered.
 pub enum Untyped {}
 
-/// Wrapper around a driver-visible struct or byte prefix embedded inside a
-/// kernel object body (W-kind bodies such as `Process` and `Thread`).
+/// Marker for driver-visible `#[repr(C)]` Windows ABI structs (and plain byte
+/// arrays) that may be wrapped in [`Opaque<T>`] inside a [`SafeBody`].
 ///
-/// Wrapping the driver-visible prefix in `UnsafeCell` ensures that holding a
-/// shared Rust reference (`&Process`, `&Thread`) to the outer object does not
-/// claim immutability over the prefix bytes that Windows drivers may write
-/// concurrently (`doc/UNSAFE.md` Rule 4). The prefix itself is still accessed
-/// exclusively through raw pointers via [`Opaque::as_ptr`].
-#[repr(transparent)]
-pub struct Opaque<T>(UnsafeCell<T>);
+/// Restricting `Opaque<T>`'s `Send`/`Sync` to `T: ForeignAbi` prevents arbitrary
+/// Rust interior-mutable types (such as `Cell<T>`) from becoming `Sync` via
+/// `Opaque`.
+///
+/// # Safety
+/// `Self` is a foreign-ABI C struct or raw byte prefix whose storage is accessed
+/// solely via raw pointers under driver-ABI / explicit synchronization rules
+/// (never via Rust `&Self` / `&mut Self` references).
+pub unsafe trait ForeignAbi: 'static {}
 
-// SAFETY: `Opaque<T>` never hands out `&T` or `&mut T`; all access goes
-// through raw pointers with explicit synchronization or driver-ABI rules.
-unsafe impl<T> Sync for Opaque<T> {}
+// SAFETY: driver-visible Windows ABI dispatcher, lock, list, and work-item structs.
+unsafe impl ForeignAbi for nk_ntabi::ke::KEVENT {}
+// SAFETY: as above.
+unsafe impl ForeignAbi for nk_ntabi::ke::KWAIT_BLOCK {}
+// SAFETY: as above.
+unsafe impl ForeignAbi for nk_ntabi::ke::KTIMER2 {}
+// SAFETY: as above.
+unsafe impl ForeignAbi for nk_ntabi::ke::LIST_ENTRY {}
+// SAFETY: as above.
+unsafe impl ForeignAbi for nk_ntabi::ex::WORK_QUEUE_ITEM {}
+// SAFETY: as above.
+unsafe impl ForeignAbi for nk_ntabi::ex::ERESOURCE {}
+// SAFETY: plain byte array prefix (e.g. embedded EPROCESS/ETHREAD/KPCR bytes).
+unsafe impl<const N: usize> ForeignAbi for [u8; N] {}
+
+/// Wrapper around a driver-visible struct or byte prefix embedded inside a
+/// kernel object body (such as `KEVENT`, `ERESOURCE`, or an `EPROCESS`/`ETHREAD`
+/// prefix).
+///
+/// Wrapping the driver-visible storage in `UnsafeCell` ensures that holding a
+/// shared Rust reference (`&Body`) to the outer object does not claim
+/// immutability over bytes that Windows drivers may write concurrently
+/// (`doc/UNSAFE.md` Rule 3). The storage itself is accessed exclusively through
+/// raw pointers via [`Opaque::as_ptr`], and [`core::marker::PhantomPinned`] makes
+/// `Opaque<T>` `!Unpin` so pinned values whose addresses escape to drivers
+/// cannot be silently moved.
+#[repr(C)]
+pub struct Opaque<T> {
+    inner: UnsafeCell<T>,
+    _pinned: core::marker::PhantomPinned,
+}
+
+// SAFETY: `Opaque<T>` never hands out `&T` or `&mut T`; `T: ForeignAbi` restricts
+// sharing to foreign-ABI C structs and byte arrays accessed via raw pointers under
+// explicit synchronization or driver-ABI rules.
+unsafe impl<T: ForeignAbi> Send for Opaque<T> {}
+// SAFETY: as above.
+unsafe impl<T: ForeignAbi> Sync for Opaque<T> {}
 
 impl<T> Opaque<T> {
     /// Wrap an initial value.
     pub const fn new(value: T) -> Self {
-        Self(UnsafeCell::new(value))
+        Self {
+            inner: UnsafeCell::new(value),
+            _pinned: core::marker::PhantomPinned,
+        }
     }
 
     /// Raw mutable pointer to the wrapped driver-visible bytes.
     #[inline(always)]
     pub const fn as_ptr(&self) -> *mut T {
-        self.0.get()
+        self.inner.get()
     }
 }
 
@@ -2753,13 +2793,29 @@ impl<T> Opaque<T> {
 /// table that keeps it).
 pub struct ObRef<T = Untyped>(*mut u8, core::marker::PhantomData<*const T>);
 
+// SAFETY: `ObRef<Untyped>` owns an atomic OB reference count; the body is only
+// reachable via `downcast` (which verifies `T::TYPE`) or `unsafe` raw access,
+// and final deletion defers to a PASSIVE_LEVEL worker when needed.
+unsafe impl Send for ObRef<Untyped> {}
+// SAFETY: as above; `&ObRef<Untyped>` exposes only pointer identity and atomic ref ops.
+unsafe impl Sync for ObRef<Untyped> {}
+
+// SAFETY: `ObRef<T>` owns an atomic OB reference count. For `T: SafeBody`,
+// `SafeBody: Send + Sync` guarantees both cross-thread `&T` (`Deref`) and
+// dropping `T` on any thread are sound. For non-`SafeBody` `TypedBody` types
+// (driver-visible C structs), `ObRef<T>` does not implement `Deref` and only
+// exposes raw `*mut T` plus atomic refcount operations.
+unsafe impl<T: TypedBody> Send for ObRef<T> {}
+// SAFETY: as above.
+unsafe impl<T: TypedBody> Sync for ObRef<T> {}
+
 /// Associates a Rust body type `Self` with its single OB [`ObjectType`].
 ///
 /// This trait establishes type identity only (L1): it does **not** grant
 /// `&Self` via `Deref`. Both NK-private bodies (`TokenBody`, `Section`, ...)
 /// and driver-visible bodies (`FILE_OBJECT`, `DEVICE_OBJECT`, `KEVENT`,
 /// `Process`, `Thread`) implement `TypedBody` so `ObRef<T>` and typed handle
-/// lookup can preserve their types without violating `doc/UNSAFE.md` Rule 4.
+/// lookup can preserve their types without violating `doc/UNSAFE.md` Rule 3.
 ///
 /// # Safety
 /// Every live OB object whose header names `Self::TYPE` has a body whose
@@ -2770,18 +2826,18 @@ pub unsafe trait TypedBody {
 }
 
 /// Marks a [`TypedBody`] as sound to borrow through a shared reference `&Self`
-/// (`Deref<Target = Self>` on `ObRef<Self>`).
+/// (`Deref<Target = Self>` on `ObRef<Self>`) and drop on whichever thread
+/// releases the last reference.
 ///
 /// Driver-visible bodies (`FILE_OBJECT`, `DEVICE_OBJECT`, `KEVENT`, ...) must
-/// **never** implement `SafeBody`. W-kind bodies (`Process`, `Thread`) may
-/// implement `SafeBody` only after their driver-visible prefix is wrapped in
-/// [`Opaque`] and every NK-private tail field has been audited for `Sync`.
+/// **never** implement `SafeBody`.
 ///
 /// # Safety
 /// Every live object whose header names `Self::TYPE` holds a valid,
-/// initialized `Self` for the lifetime of any pointer reference, and all
-/// post-creation mutation occurs through interior mutability (`Sync`).
-pub unsafe trait SafeBody: TypedBody + Sync {}
+/// initialized `Self` for the lifetime of any pointer reference, all
+/// post-creation mutation occurs through interior mutability (`Sync`), and
+/// dropping `Self` on any thread is sound (`Send`).
+pub unsafe trait SafeBody: TypedBody + Send + Sync {}
 
 impl ObRef {
     /// Take ownership of a reference the caller holds.
