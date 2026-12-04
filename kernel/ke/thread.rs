@@ -897,10 +897,13 @@ pub unsafe fn publish_cid(thread: *mut Thread) {
 
 /// Register `THREAD_TYPE`'s delete procedure with the object manager.
 pub fn register_object_types() {
-    ob::object::THREAD_TYPE.register_procedures(ob::object::TypeProcedures {
-        delete: Some(deleted),
-        ..Default::default()
-    });
+    // SAFETY: called once during single-threaded early boot before concurrent thread creation.
+    unsafe {
+        ob::object::THREAD_TYPE.register_procedures(ob::object::TypeProcedures {
+            delete: Some(deleted),
+            ..Default::default()
+        });
+    }
 }
 
 /// Make the context this processor is running in its idle thread. Once

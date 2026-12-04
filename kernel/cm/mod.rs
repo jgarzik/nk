@@ -47,12 +47,15 @@ use nk_ntabi::status::*;
 /// Register `KEY_TYPE`'s delete, parse, and security procedures with the object
 /// manager.
 pub fn register_object_types() {
-    object::KEY_TYPE.register_procedures(object::TypeProcedures {
-        delete: Some(closed),
-        parse: Some(parse_key),
-        security: Some(key_security_procedure),
-        ..Default::default()
-    });
+    // SAFETY: called once during single-threaded early boot before concurrent key creation.
+    unsafe {
+        object::Kind::<KeyBody>::new().register(object::TypeProcedures {
+            delete: Some(closed),
+            parse: Some(parse_key),
+            security: Some(key_security_procedure),
+            ..Default::default()
+        });
+    }
 }
 
 /// `KEY_TYPE`'s `OB_SECURITY_METHOD` (`CmpSecurityMethod`): keeps both the

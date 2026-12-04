@@ -77,7 +77,7 @@ pub(crate) fn create_event(
     let assigned_sd = crate::se::assign_created_sd_from_caller(
         sd_buf,
         false,
-        object::EVENT_TYPE.generic_mapping_ref(),
+        &object::EVENT_TYPE.generic_mapping_copy(),
     );
     let (body, existed, granted) = match assigned_sd {
         Ok(sd_bytes) => {
@@ -496,7 +496,7 @@ pub(crate) fn create_mutant(
     let assigned_sd = match crate::se::assign_created_sd_from_caller(
         sd_buf,
         false,
-        object::MUTANT_TYPE.generic_mapping_ref(),
+        &object::MUTANT_TYPE.generic_mapping_copy(),
     ) {
         Ok(sd) => sd,
         Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
@@ -790,7 +790,7 @@ pub(crate) fn create_semaphore(
     let assigned_sd = match crate::se::assign_created_sd_from_caller(
         sd_buf,
         false,
-        object::SEMAPHORE_TYPE.generic_mapping_ref(),
+        &object::SEMAPHORE_TYPE.generic_mapping_copy(),
     ) {
         Ok(sd) => sd,
         Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {

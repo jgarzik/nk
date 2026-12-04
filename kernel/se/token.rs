@@ -35,10 +35,10 @@ use nk_se::token::{
 
 /// Register `TOKEN_TYPE`'s delete procedure with the object manager.
 pub fn register_object_types() {
-    object::TOKEN_TYPE.register_procedures(object::TypeProcedures {
-        delete: Some(object::drop_body::<TokenBody>),
-        ..Default::default()
-    });
+    // SAFETY: called once during single-threaded early boot before concurrent token creation.
+    unsafe {
+        object::Kind::<TokenBody>::new().register(object::TypeProcedures::default());
+    }
 }
 
 /// Magic tag identifying a real kernel `TOKEN_TYPE` object body.

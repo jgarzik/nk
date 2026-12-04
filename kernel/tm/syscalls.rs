@@ -71,7 +71,7 @@ fn finish_ktm_create<T: object::TypedBody>(
     match crate::se::assign_created_sd_from_caller(
         explicit_sd,
         false,
-        T::TYPE.generic_mapping_ref(),
+        &T::TYPE.generic_mapping_copy(),
     ) {
         Ok(Some(sd_bytes)) => {
             if !crate::ob::security::set_typed(&ob, &sd_bytes) {

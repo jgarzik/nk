@@ -48,26 +48,29 @@ pub const TAG_IO_BUFFER: u32 = u32::from_le_bytes(*b"IoSB");
 /// `FILE_TYPE`, `IO_COMPLETION_TYPE`) with the object manager.
 pub fn register_object_types() {
     use crate::ob::object::{self, TypeProcedures};
-    object::DEVICE_TYPE.register_procedures(TypeProcedures {
-        delete: Some(device::deleted),
-        parse: Some(file::parse_device),
-        security: Some(device::security_procedure),
-        ..Default::default()
-    });
-    object::DRIVER_TYPE.register_procedures(TypeProcedures {
-        delete: Some(driver::deleted),
-        own_front: driver::DRIVER_EXT_FRONT,
-        ..Default::default()
-    });
-    object::FILE_TYPE.register_procedures(TypeProcedures {
-        close: Some(file::handle_closed),
-        delete: Some(file::deleted),
-        parse: Some(file::parse_file),
-        own_front: file::FILE_EXT_FRONT,
-        ..Default::default()
-    });
-    object::IO_COMPLETION_TYPE.register_procedures(TypeProcedures {
-        delete: Some(completion::deleted),
-        ..Default::default()
-    });
+    // SAFETY: called once during single-threaded early boot before concurrent I/O object creation.
+    unsafe {
+        object::DEVICE_TYPE.register_procedures(TypeProcedures {
+            delete: Some(device::deleted),
+            parse: Some(file::parse_device),
+            security: Some(device::security_procedure),
+            ..Default::default()
+        });
+        object::DRIVER_TYPE.register_procedures(TypeProcedures {
+            delete: Some(driver::deleted),
+            own_front: driver::DRIVER_EXT_FRONT,
+            ..Default::default()
+        });
+        object::FILE_TYPE.register_procedures(TypeProcedures {
+            close: Some(file::handle_closed),
+            delete: Some(file::deleted),
+            parse: Some(file::parse_file),
+            own_front: file::FILE_EXT_FRONT,
+            ..Default::default()
+        });
+        object::Kind::<completion::IoCompletion>::new().register(TypeProcedures {
+            delete: Some(completion::deleted),
+            ..Default::default()
+        });
+    }
 }

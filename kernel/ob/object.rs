@@ -162,10 +162,12 @@ impl ObjectType {
         unsafe { &raw const (*self.0.get()).TypeInfo.GenericMapping }
     }
 
-    /// Safe shared reference to the type's static [`GENERIC_MAPPING`].
-    pub fn generic_mapping_ref(&'static self) -> &'static GENERIC_MAPPING {
-        // SAFETY: `self` is a `'static` `ObjectType` whose `GenericMapping` is immutable after init.
-        unsafe { &*self.generic_mapping() }
+    /// Copy of the type's [`GENERIC_MAPPING`] read via raw pointer, avoiding
+    /// `&'static GENERIC_MAPPING` references into driver-writable `OBJECT_TYPE`
+    /// storage (`OB-14`).
+    pub fn generic_mapping_copy(&self) -> GENERIC_MAPPING {
+        // SAFETY: `self` points to a live `OBJECT_TYPE`; `GENERIC_MAPPING` is POD.
+        unsafe { (&raw const (*self.raw_ptr()).TypeInfo.GenericMapping).read_unaligned() }
     }
 
     /// What the type does when a handle to one of its objects opens.
@@ -293,19 +295,72 @@ const STATIC_TYPE_COUNT: usize = TYPES.len();
 static OWN_FRONT: [AtomicUsize; STATIC_TYPE_COUNT] =
     [const { AtomicUsize::new(0) }; STATIC_TYPE_COUNT];
 
+/// Per-static-type NK-private marker indexed by `Index - FIRST_TYPE_INDEX`.
+/// Built-in [`SafeBody`] types are marked NK-private so `ObCreateObject` refuses
+/// foreign drivers allocating arbitrary-size zeroed bodies for them (`OB-8`).
+static NK_PRIVATE: [core::sync::atomic::AtomicBool; STATIC_TYPE_COUNT] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; STATIC_TYPE_COUNT];
+
 const _: () = assert!(OWN_FRONT.len() == TYPES.len());
+const _: () = assert!(NK_PRIVATE.len() == TYPES.len());
 
 impl ObjectType {
+    /// Mark this static `ObjectType` as NK-private (its body is an NK-owned
+    /// [`SafeBody`] struct that drivers may not allocate via `ObCreateObject`).
+    pub(crate) fn mark_nk_private(&self) {
+        let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
+        if let Some(slot) = NK_PRIVATE.get(idx) {
+            slot.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether this `ObjectType` owns an NK-private [`SafeBody`] layout that
+    /// `ObCreateObject` must refuse (`OB-8`).
+    pub fn is_nk_private(&self) -> bool {
+        let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
+        if let Some(slot) = NK_PRIVATE.get(idx)
+            && slot.load(Ordering::Acquire)
+        {
+            return true;
+        }
+        // Static SafeBody types whose procedures are installed in `const` or
+        // without calling `Kind::register`.
+        core::ptr::eq(self, &raw const DIRECTORY_TYPE)
+            || core::ptr::eq(self, &raw const PARTITION_TYPE)
+            || core::ptr::eq(self, &raw const CALLBACK_TYPE)
+            || core::ptr::eq(self, &raw const WMI_GUID_TYPE)
+            || core::ptr::eq(self, &raw const SESSION_TYPE)
+            || core::ptr::eq(self, &raw const TOKEN_TYPE)
+            || core::ptr::eq(self, &raw const SECTION_TYPE)
+            || core::ptr::eq(self, &raw const JOB_TYPE)
+            || core::ptr::eq(self, &raw const IO_COMPLETION_TYPE)
+            || core::ptr::eq(self, &raw const KEY_TYPE)
+            || core::ptr::eq(self, &raw const ALPC_PORT_TYPE)
+            || core::ptr::eq(self, &raw const TM_TYPE)
+            || core::ptr::eq(self, &raw const RM_TYPE)
+            || core::ptr::eq(self, &raw const TX_TYPE)
+            || core::ptr::eq(self, &raw const EN_TYPE)
+            || core::ptr::eq(self, &raw const WAIT_COMPLETION_PACKET_TYPE)
+            || core::ptr::eq(self, &raw const TIMER_TYPE)
+            || core::ptr::eq(self, &raw const WORKER_FACTORY_TYPE)
+            || core::ptr::eq(self, &raw const ETW_REG_TYPE)
+            || core::ptr::eq(self, &raw const ETW_CONSUMER_TYPE)
+    }
+
     /// Register subsystem-owned procedures on this static `ObjectType` during
     /// single-threaded early boot, keeping `kernel/ob` decoupled from upper
     /// subsystems while preserving fixed exported `.data` `POBJECT_TYPE` globals.
-    pub fn register_procedures(&self, procs: TypeProcedures) {
+    ///
+    /// # Safety
+    /// Must be called once during single-threaded early boot before any
+    /// concurrent object creation or lookup on this type (`OB-3`).
+    pub unsafe fn register_procedures(&self, procs: TypeProcedures) {
         let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
         if let Some(slot) = OWN_FRONT.get(idx) {
             slot.store(procs.own_front, Ordering::Release);
         }
-        // SAFETY: called once during single-threaded early boot before any
-        // concurrent object creation on this type.
+        // SAFETY: per caller contract, single-threaded early boot before any
+        // concurrent access to `self.0`.
         unsafe {
             let ti = &raw mut (*self.0.get()).TypeInfo;
             if let Some(open) = procs.open {
@@ -2227,6 +2282,12 @@ pub unsafe extern "C" fn ObCreateObject(
     }
     // SAFETY: per the contract.
     let ty = unsafe { &*object_type };
+    // Refuse driver `ObCreateObject` for NK-private `SafeBody` types so a
+    // misbehaving driver cannot mint arbitrary-size zeroed bodies that safe
+    // kernel code later borrows via `ObRef<T>: Deref` (`OB-8`).
+    if ty.is_nk_private() {
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    }
     // SAFETY: per the contract.
     let oa = match unsafe {
         crate::svc::capture::capture_object_attributes(object_attributes, probe_mode)
@@ -2999,11 +3060,133 @@ impl<T> Drop for ObRef<T> {
     }
 }
 
+/// Free an OB allocation whose body initialization failed before publication,
+/// without running `DeleteProcedure` on uninitialized bytes.
+///
+/// # Safety
+/// `body` was freshly returned by [`create`] or [`create_named`] with no
+/// external references, no handle, and no security descriptor attached.
+unsafe fn free_uninitialized(body: *mut u8) {
+    // SAFETY: per the contract; clear header auth tag and return block to pool.
+    unsafe {
+        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*header(body)).Reserved)
+            .store(0, Ordering::Release);
+        let freed = pool::free(block(body));
+        debug_assert!(freed.is_ok());
+    }
+}
+
+/// Typed static descriptor binding an [`ObjectType`] directly to its
+/// [`SafeBody`] type `T` (`OB-11`).
+///
+/// Registering through `Kind<T>::register` automatically installs
+/// [`drop_body::<T>`] when no custom delete procedure is provided and marks the
+/// type NK-private so `ObCreateObject` refuses foreign allocations (`OB-8`).
+pub struct Kind<T: SafeBody> {
+    ty: &'static ObjectType,
+    _body: core::marker::PhantomData<fn() -> T>,
+}
+
+impl<T: SafeBody> Kind<T> {
+    /// Bind the static [`ObjectType`] associated with `T`.
+    pub const fn new() -> Self {
+        Self {
+            ty: T::TYPE,
+            _body: core::marker::PhantomData,
+        }
+    }
+
+    /// Register `T`'s procedures during single-threaded early boot.
+    ///
+    /// Automatically installs [`drop_body::<T>`] when `procs.delete` is `None`
+    /// and marks the type NK-private.
+    ///
+    /// # Safety
+    /// Must be called once during single-threaded early boot before any
+    /// concurrent object creation or lookup on this type.
+    pub unsafe fn register(&self, mut procs: TypeProcedures) {
+        if procs.delete.is_none() {
+            procs.delete = Some(drop_body::<T>);
+        }
+        self.ty.mark_nk_private();
+        // SAFETY: per caller contract.
+        unsafe { self.ty.register_procedures(procs) };
+    }
+}
+
+/// Allocate an unnamed `T::TYPE` object and initialize its body in place via
+/// `init` BEFORE publishing an [`ObRef<T>`] (`OB-7`).
+///
+/// If `init` returns `Err(e)`, the raw OB block is freed without invoking
+/// `DeleteProcedure` on the uninitialized/partially-initialized storage.
+///
+/// # Safety
+/// When `init(slot)` returns `Ok(())`, `slot` must point to a valid, fully
+/// initialized `T`.
+pub unsafe fn create_typed_with<T: SafeBody, E>(
+    init: impl FnOnce(*mut T) -> Result<(), E>,
+) -> Result<Option<ObRef<T>>, E> {
+    const {
+        assert!(
+            core::mem::align_of::<T>() <= 16,
+            "OB pool allocations are 16-byte aligned"
+        );
+    }
+    let Some(body) = create(T::TYPE, size_of::<T>()) else {
+        return Ok(None);
+    };
+    let slot = body.cast::<T>();
+    match init(slot) {
+        Ok(()) => {
+            // SAFETY: caller contract guarantees `slot` holds a valid `T`.
+            Ok(Some(unsafe { ObRef::adopt_typed(slot) }))
+        }
+        Err(err) => {
+            // SAFETY: `body` was never published; free without calling `DeleteProcedure`.
+            unsafe { free_uninitialized(body) };
+            Err(err)
+        }
+    }
+}
+
+/// Like [`create_typed_with`], for a named `T::TYPE` object (`OB-7`).
+///
+/// # Safety
+/// When `init(slot)` returns `Ok(())`, `slot` must point to a valid, fully
+/// initialized `T`.
+pub unsafe fn create_named_typed_with<T: SafeBody, E>(
+    name: &[u16],
+    init: impl FnOnce(*mut T) -> Result<(), E>,
+) -> Result<Option<ObRef<T>>, E> {
+    const {
+        assert!(
+            core::mem::align_of::<T>() <= 16,
+            "OB pool allocations are 16-byte aligned"
+        );
+    }
+    let Some(body) = create_named(T::TYPE, size_of::<T>(), name) else {
+        return Ok(None);
+    };
+    let slot = body.cast::<T>();
+    match init(slot) {
+        Ok(()) => {
+            // SAFETY: caller contract guarantees `slot` holds a valid `T`.
+            Ok(Some(unsafe { ObRef::adopt_typed(slot) }))
+        }
+        Err(err) => {
+            // SAFETY: `body` was never published; free without calling `DeleteProcedure`.
+            unsafe { free_uninitialized(body) };
+            Err(err)
+        }
+    }
+}
+
 /// Allocate and initialize an OB object for a [`SafeBody`] type `T`, returning
 /// an owned [`ObRef<T>`].
 ///
-/// The caller must ensure `T::TYPE` has a delete procedure (e.g.
-/// [`drop_body::<T>`]) if `T` owns heap resources that need dropping.
+/// The caller must ensure `T::TYPE` has a delete procedure (e.g. via
+/// [`Kind<T>::register`] or [`drop_body::<T>`]) if `T` owns heap resources that
+/// need dropping.
 pub fn create_typed<T: SafeBody>(value: T) -> Option<ObRef<T>> {
     const {
         assert!(
@@ -3291,6 +3474,27 @@ mod embedded_tests {
                 // SAFETY: the creating reference of an object made above.
                 unsafe { dereference(body) };
             }
+        }
+        // OB-8: `ObCreateObject` must refuse NK-private `SafeBody` types.
+        let mut rejected: *mut c_void = core::ptr::null_mut();
+        // SAFETY: valid static `TOKEN_TYPE` and stack output pointer.
+        let create_priv = unsafe {
+            ObCreateObject(
+                nk_ntabi::io::KERNEL_MODE,
+                &raw const TOKEN_TYPE,
+                core::ptr::null(),
+                nk_ntabi::io::KERNEL_MODE,
+                core::ptr::null_mut(),
+                8,
+                0,
+                0,
+                &raw mut rejected,
+            )
+        };
+        if create_priv != STATUS_OBJECT_TYPE_MISMATCH || !rejected.is_null() {
+            verdict = verdict.and(Err(
+                "ObCreateObject permitted foreign creation of NK-private SafeBody type",
+            ));
         }
         verdict
     }

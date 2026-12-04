@@ -374,7 +374,7 @@ pub(crate) fn create_io_completion(
     let sd = match crate::se::assign_created_sd_from_caller(
         sd_buf,
         false,
-        object::IO_COMPLETION_TYPE.generic_mapping_ref(),
+        &object::IO_COMPLETION_TYPE.generic_mapping_copy(),
     ) {
         Ok(sd) => sd,
         Err(st) => return st,

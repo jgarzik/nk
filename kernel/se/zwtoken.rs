@@ -185,7 +185,7 @@ pub fn duplicate_token(
     let sd = match crate::se::assign_created_sd_from_caller(
         sd_buf,
         false,
-        object::TOKEN_TYPE.generic_mapping_ref(),
+        &object::TOKEN_TYPE.generic_mapping_copy(),
     ) {
         Ok(sd) => sd,
         Err(status) => return status,
@@ -1319,7 +1319,7 @@ pub fn create_token_ex(
     // was already checked, allowing `lsass.exe` to assign another account's SID
     // as the token object's owner).
     let explicit_parts = captured_sd.as_ref().map(crate::se::Copies::parts);
-    let mapping = super::access::mapping_of_ref(object::TOKEN_TYPE.generic_mapping_ref());
+    let mapping = super::access::mapping_of_ref(&object::TOKEN_TYPE.generic_mapping_copy());
     let sd = if explicit_parts.is_some() {
         match nk_se::assign::assign_security(&nk_se::assign::Creation {
             parent: None,
@@ -1391,7 +1391,7 @@ pub fn create_low_box_token(
     let sd = match crate::se::assign_created_sd_from_caller(
         sd_buf,
         false,
-        object::TOKEN_TYPE.generic_mapping_ref(),
+        &object::TOKEN_TYPE.generic_mapping_copy(),
     ) {
         Ok(sd) => sd,
         Err(st) => return st,

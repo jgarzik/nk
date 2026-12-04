@@ -32,68 +32,71 @@ use nk_ob::handles::Attributes;
 /// with the object manager during early boot.
 pub fn register_object_types() {
     use object::TypeProcedures;
-    object::PROCESS_TYPE.register_procedures(TypeProcedures {
-        delete: Some(process::deleted),
-        ..Default::default()
-    });
-    object::SILO_CONTEXT_PAGED_TYPE.register_procedures(TypeProcedures {
-        delete: Some(silo::context_deleted),
-        own_front: silo::CONTEXT_RECORD,
-        ..Default::default()
-    });
-    object::SILO_CONTEXT_NONPAGED_TYPE.register_procedures(TypeProcedures {
-        delete: Some(silo::context_deleted),
-        own_front: silo::CONTEXT_RECORD,
-        ..Default::default()
-    });
-    object::JOB_TYPE.register_procedures(TypeProcedures {
-        delete: Some(job::deleted),
-        close: Some(job::closing),
-        ..Default::default()
-    });
-    object::WINDOW_STATION_TYPE.register_procedures(TypeProcedures {
-        open: Some(win32::winsta::open),
-        close: Some(win32::winsta::close),
-        delete: Some(win32::winsta::delete),
-        parse: Some(win32::winsta_parse),
-        okay_to_close: Some(win32::winsta::okay_to_close),
-        ..Default::default()
-    });
-    object::DESKTOP_TYPE.register_procedures(TypeProcedures {
-        open: Some(win32::desktop::open),
-        close: Some(win32::desktop::close),
-        delete: Some(win32::desktop::delete),
-        okay_to_close: Some(win32::desktop::okay_to_close),
-        ..Default::default()
-    });
-    object::COMPOSITION_TYPE.register_procedures(TypeProcedures {
-        open: Some(win32::composition::open),
-        close: Some(win32::composition::close),
-        delete: Some(win32::composition::delete),
-        okay_to_close: Some(win32::composition::okay_to_close),
-        ..Default::default()
-    });
-    object::RAW_INPUT_MANAGER_TYPE.register_procedures(TypeProcedures {
-        open: Some(win32::raw_input::open),
-        close: Some(win32::raw_input::close),
-        delete: Some(win32::raw_input::delete),
-        okay_to_close: Some(win32::raw_input::okay_to_close),
-        ..Default::default()
-    });
-    object::CORE_MESSAGING_TYPE.register_procedures(TypeProcedures {
-        open: Some(win32::core_messaging::open),
-        close: Some(win32::core_messaging::close),
-        delete: Some(win32::core_messaging::delete),
-        okay_to_close: Some(win32::core_messaging::okay_to_close),
-        ..Default::default()
-    });
-    object::ACTIVATION_TYPE.register_procedures(TypeProcedures {
-        open: Some(win32::activation::open),
-        close: Some(win32::activation::close),
-        delete: Some(win32::activation::delete),
-        okay_to_close: Some(win32::activation::okay_to_close),
-        ..Default::default()
-    });
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
+        object::PROCESS_TYPE.register_procedures(TypeProcedures {
+            delete: Some(process::deleted),
+            ..Default::default()
+        });
+        object::SILO_CONTEXT_PAGED_TYPE.register_procedures(TypeProcedures {
+            delete: Some(silo::context_deleted),
+            own_front: silo::CONTEXT_RECORD,
+            ..Default::default()
+        });
+        object::SILO_CONTEXT_NONPAGED_TYPE.register_procedures(TypeProcedures {
+            delete: Some(silo::context_deleted),
+            own_front: silo::CONTEXT_RECORD,
+            ..Default::default()
+        });
+        object::Kind::<job::Job>::new().register(TypeProcedures {
+            delete: Some(job::deleted),
+            close: Some(job::closing),
+            ..Default::default()
+        });
+        object::WINDOW_STATION_TYPE.register_procedures(TypeProcedures {
+            open: Some(win32::winsta::open),
+            close: Some(win32::winsta::close),
+            delete: Some(win32::winsta::delete),
+            parse: Some(win32::winsta_parse),
+            okay_to_close: Some(win32::winsta::okay_to_close),
+            ..Default::default()
+        });
+        object::DESKTOP_TYPE.register_procedures(TypeProcedures {
+            open: Some(win32::desktop::open),
+            close: Some(win32::desktop::close),
+            delete: Some(win32::desktop::delete),
+            okay_to_close: Some(win32::desktop::okay_to_close),
+            ..Default::default()
+        });
+        object::COMPOSITION_TYPE.register_procedures(TypeProcedures {
+            open: Some(win32::composition::open),
+            close: Some(win32::composition::close),
+            delete: Some(win32::composition::delete),
+            okay_to_close: Some(win32::composition::okay_to_close),
+            ..Default::default()
+        });
+        object::RAW_INPUT_MANAGER_TYPE.register_procedures(TypeProcedures {
+            open: Some(win32::raw_input::open),
+            close: Some(win32::raw_input::close),
+            delete: Some(win32::raw_input::delete),
+            okay_to_close: Some(win32::raw_input::okay_to_close),
+            ..Default::default()
+        });
+        object::CORE_MESSAGING_TYPE.register_procedures(TypeProcedures {
+            open: Some(win32::core_messaging::open),
+            close: Some(win32::core_messaging::close),
+            delete: Some(win32::core_messaging::delete),
+            okay_to_close: Some(win32::core_messaging::okay_to_close),
+            ..Default::default()
+        });
+        object::ACTIVATION_TYPE.register_procedures(TypeProcedures {
+            open: Some(win32::activation::open),
+            close: Some(win32::activation::close),
+            delete: Some(win32::activation::delete),
+            okay_to_close: Some(win32::activation::okay_to_close),
+            ..Default::default()
+        });
+    }
 }
 
 /// `KSTART_ROUTINE`.

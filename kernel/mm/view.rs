@@ -2594,7 +2594,7 @@ pub fn create_section(
     let assigned_sd = crate::se::assign_created_sd_from_caller(
         sd_buf,
         false,
-        object::SECTION_TYPE.generic_mapping_ref(),
+        &object::SECTION_TYPE.generic_mapping_copy(),
     );
     let assigned_sd = match assigned_sd {
         Ok(sd) => sd,

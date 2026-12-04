@@ -767,24 +767,27 @@ pub fn tx_err_status(err: TxError) -> NTSTATUS {
 /// `EN_TYPE`, `TX_TYPE`) with the object manager.
 pub fn register_object_types() {
     use object::TypeProcedures;
-    object::TM_TYPE.register_procedures(TypeProcedures {
-        delete: Some(tm_deleted),
-        ..Default::default()
-    });
-    object::RM_TYPE.register_procedures(TypeProcedures {
-        close: Some(rm_closed),
-        delete: Some(rm_deleted),
-        ..Default::default()
-    });
-    object::EN_TYPE.register_procedures(TypeProcedures {
-        delete: Some(en_deleted),
-        ..Default::default()
-    });
-    object::TX_TYPE.register_procedures(TypeProcedures {
-        close: Some(tx_closed),
-        delete: Some(tx_deleted),
-        ..Default::default()
-    });
+    // SAFETY: called once during single-threaded early boot before concurrent KTM object creation.
+    unsafe {
+        object::Kind::<TransactionManager>::new().register(TypeProcedures {
+            delete: Some(tm_deleted),
+            ..Default::default()
+        });
+        object::Kind::<ResourceManager>::new().register(TypeProcedures {
+            close: Some(rm_closed),
+            delete: Some(rm_deleted),
+            ..Default::default()
+        });
+        object::Kind::<Enlistment>::new().register(TypeProcedures {
+            delete: Some(en_deleted),
+            ..Default::default()
+        });
+        object::Kind::<Transaction>::new().register(TypeProcedures {
+            close: Some(tx_closed),
+            delete: Some(tx_deleted),
+            ..Default::default()
+        });
+    }
 }
 
 // ---- OB delete callbacks ------------------------------------------------

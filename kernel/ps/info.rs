@@ -1502,7 +1502,7 @@ pub fn create_thread_ex(
         let sd = match crate::se::assign_created_sd_from_caller(
             a.security_descriptor_buf(mode),
             false,
-            object::THREAD_TYPE.generic_mapping_ref(),
+            &object::THREAD_TYPE.generic_mapping_copy(),
         ) {
             Ok(sd) => sd,
             Err(st) => {

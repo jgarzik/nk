@@ -91,7 +91,7 @@ pub(crate) fn create_directory_object(
     let assigned_sd = crate::se::assign_created_sd_from_caller(
         sd_buf,
         true,
-        object::DIRECTORY_TYPE.generic_mapping_ref(),
+        &object::DIRECTORY_TYPE.generic_mapping_copy(),
     );
     let (body, existed, granted) = match assigned_sd {
         Ok(sd_bytes) => {
@@ -641,7 +641,7 @@ pub(crate) fn create_symbolic_link_object(
     let sd = match crate::se::assign_created_sd_from_caller(
         sd_buf,
         false,
-        object::SYMBOLIC_LINK_TYPE.generic_mapping_ref(),
+        &object::SYMBOLIC_LINK_TYPE.generic_mapping_copy(),
     ) {
         Ok(sd) => sd,
         Err(st) => return st,

@@ -883,10 +883,13 @@ pub(super) fn alloc_port_object(
 
 /// Register `ALPC_PORT_TYPE`'s delete procedure with the object manager.
 pub fn register_object_types() {
-    object::ALPC_PORT_TYPE.register_procedures(object::TypeProcedures {
-        delete: Some(deleted),
-        ..Default::default()
-    });
+    // SAFETY: called once during single-threaded early boot before concurrent ALPC port creation.
+    unsafe {
+        object::Kind::<AlpcPort>::new().register(object::TypeProcedures {
+            delete: Some(deleted),
+            ..Default::default()
+        });
+    }
 }
 
 /// `ALPC_PORT_TYPE` delete procedure: disconnect the port, remove it and all

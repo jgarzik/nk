@@ -273,14 +273,17 @@ unsafe extern "C" fn delete_etw_consumer(obj: *mut c_void) {
 
 /// Register `ETW_REG_TYPE` and `ETW_CONSUMER_TYPE` object procedures during boot.
 pub fn init() {
-    object::ETW_REG_TYPE.register_procedures(TypeProcedures {
-        delete: Some(delete_etw_reg),
-        ..TypeProcedures::default()
-    });
-    object::ETW_CONSUMER_TYPE.register_procedures(TypeProcedures {
-        delete: Some(delete_etw_consumer),
-        ..TypeProcedures::default()
-    });
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
+        object::Kind::<EtwRegObject>::new().register(TypeProcedures {
+            delete: Some(delete_etw_reg),
+            ..TypeProcedures::default()
+        });
+        object::Kind::<EtwConsumerObject>::new().register(TypeProcedures {
+            delete: Some(delete_etw_consumer),
+            ..TypeProcedures::default()
+        });
+    }
 }
 
 fn signal_events(events: Vec<ObRef<KEVENT>>) {

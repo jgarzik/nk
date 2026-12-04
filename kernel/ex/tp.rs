@@ -33,18 +33,21 @@ use nk_ob::handles::Attributes;
 /// procedures with the object manager.
 pub fn register_object_types() {
     use object::TypeProcedures;
-    object::WAIT_COMPLETION_PACKET_TYPE.register_procedures(TypeProcedures {
-        delete: Some(wcp_deleted),
-        ..Default::default()
-    });
-    object::TIMER_TYPE.register_procedures(TypeProcedures {
-        delete: Some(timer2_deleted),
-        ..Default::default()
-    });
-    object::WORKER_FACTORY_TYPE.register_procedures(TypeProcedures {
-        delete: Some(wf_deleted),
-        ..Default::default()
-    });
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
+        object::Kind::<WaitCompletionPacket>::new().register(TypeProcedures {
+            delete: Some(wcp_deleted),
+            ..Default::default()
+        });
+        object::Kind::<UserTimer2>::new().register(TypeProcedures {
+            delete: Some(timer2_deleted),
+            ..Default::default()
+        });
+        object::Kind::<WorkerFactory>::new().register(TypeProcedures {
+            delete: Some(wf_deleted),
+            ..Default::default()
+        });
+    }
 }
 
 /// `STATUS_ASSOCIATION_ALREADY_EXISTS` / `STATUS_INVALID_PARAMETER` when WCP already bound.
@@ -500,7 +503,7 @@ pub fn create_timer2(
     let sd = match crate::se::assign_created_sd_from_caller(
         sd_buf,
         false,
-        object::TIMER_TYPE.generic_mapping_ref(),
+        &object::TIMER_TYPE.generic_mapping_copy(),
     ) {
         Ok(sd) => sd,
         Err(st) => return st,
@@ -652,7 +655,7 @@ pub fn create_timer(
     let sd = match crate::se::assign_created_sd_from_caller(
         sd_buf,
         false,
-        object::TIMER_TYPE.generic_mapping_ref(),
+        &object::TIMER_TYPE.generic_mapping_copy(),
     ) {
         Ok(sd) => sd,
         Err(st) => return st,

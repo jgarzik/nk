@@ -544,11 +544,6 @@ pub fn existing_section(file: *mut FILE_OBJECT) -> Option<Result<SectionRef, NTS
     if sop.is_null() {
         return None;
     }
-    let Some(body) = object::create(&SECTION_TYPE, size_of::<Section>()) else {
-        return Some(Err(STATUS_INSUFFICIENT_RESOURCES));
-    };
-    // SAFETY: a fresh object body of that size; the reference is ours.
-    let section = unsafe { ObRef::<Section>::adopt_typed(body.cast()) };
     let (ca, size) = {
         let _g = pfn::lock();
         // SAFETY: the lock guards the pointer; a control area it names
@@ -559,14 +554,20 @@ pub fn existing_section(file: *mut FILE_OBJECT) -> Option<Result<SectionRef, NTS
         live.section_refs.set(live.section_refs.get() + 1);
         (ca, live.size.get())
     };
-    // SAFETY: the body is ours alone until the reference is handed out.
-    unsafe {
-        let s = section.as_ptr();
-        (&raw mut (*s).ca).write(ca);
-        (&raw mut (*s).ica).write(core::ptr::null_mut());
-        (*s).size.store(size, Ordering::Relaxed);
-        (&raw mut (*s).ext).write(None);
-    }
+    let Some(section) = object::create_typed(Section {
+        ca,
+        ica: core::ptr::null_mut(),
+        size: AtomicU64::new(size),
+        ext: None,
+    }) else {
+        let _g = pfn::lock();
+        // SAFETY: `ca` is pinned by the `section_refs` increment taken above.
+        unsafe {
+            let live = &*ca;
+            live.section_refs.set(live.section_refs.get() - 1);
+        }
+        return Some(Err(STATUS_INSUFFICIENT_RESOURCES));
+    };
     Some(Ok(SectionRef(section)))
 }
 
@@ -894,10 +895,13 @@ pub fn control_area(_: &Guard, sop: *mut SECTION_OBJECT_POINTERS) -> Option<&Con
 
 /// Register `SECTION_TYPE`'s delete procedure with the object manager.
 pub fn register_object_types() {
-    SECTION_TYPE.register_procedures(object::TypeProcedures {
-        delete: Some(deleted),
-        ..Default::default()
-    });
+    // SAFETY: called once during single-threaded early boot before concurrent section creation.
+    unsafe {
+        object::Kind::<Section>::new().register(object::TypeProcedures {
+            delete: Some(deleted),
+            ..Default::default()
+        });
+    }
 }
 
 /// The section object's delete procedure.

@@ -499,7 +499,7 @@ pub(crate) fn create_job_object(
     let sd = match crate::se::assign_created_sd_from_caller(
         sd_buf,
         false,
-        object::JOB_TYPE.generic_mapping_ref(),
+        &object::JOB_TYPE.generic_mapping_copy(),
     ) {
         Ok(sd) => sd,
         Err(st) => return st,
