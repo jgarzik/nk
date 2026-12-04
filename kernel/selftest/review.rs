@@ -2975,6 +2975,7 @@ fn etw_trace_control() -> Result<(), &'static str> {
     };
 
     etw_proto_res?;
+    crate::etw::trace::per_consumer_delivery_test()?;
 
     if logger_id == 0 {
         return Err("NtTraceControl(StartLogger) returned zero logger ID");

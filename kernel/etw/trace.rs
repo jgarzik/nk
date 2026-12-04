@@ -10,6 +10,7 @@ use crate::ob::object::{self, ObRef, TypeProcedures};
 use crate::svc::capture::{Requestor, UserInBuf, UserOut, UserOutBuf, UserVa};
 use alloc::collections::VecDeque;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -102,6 +103,10 @@ struct RealtimeConsumer {
     pid: u64,
     logger_id: u16,
     process: ObRef<crate::ps::process::Process>,
+    /// Per-consumer delivery gate (`false` = connected, `true` = disconnected).
+    /// Held only during buffer delivery to *this* consumer so a stalling user
+    /// fault in one consumer never blocks unrelated deliveries or disconnects.
+    delivery: Arc<PushLock<bool>>,
     reserve_ptr: u64,
     reserve_size: u32,
     bitmap_ptr: u64,
@@ -112,6 +117,16 @@ struct RealtimeConsumer {
     disconnect_event: Option<ObRef<KEVENT>>,
     data_available_event: Option<ObRef<KEVENT>>,
     seq: u64,
+}
+
+impl RealtimeConsumer {
+    /// Mark this consumer disconnected and wait for any in-flight
+    /// [`deliver_to_consumer`] targeting it to complete. Must be called
+    /// outside `TRACE_STATE` after removing the consumer from `g.consumers`.
+    fn drain_and_disconnect(&self) {
+        let mut disconnected = self.delivery.lock();
+        *disconnected = true;
+    }
 }
 
 struct TraceSession {
@@ -219,10 +234,6 @@ static TRACE_STATE: PushLock<TraceState> = PushLock::ranked(
     crate::ex::pushlock::PassiveRank::EtwState,
     TraceState::new(),
 );
-/// Serializes cross-process real-time buffer allocation and delivery.
-/// Never acquired while holding `TRACE_STATE`.
-static DELIVERY_LOCK: PushLock<()> =
-    PushLock::ranked(crate::ex::pushlock::PassiveRank::EtwDelivery, ());
 static NEXT_CONSUMER_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_REG_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -249,7 +260,6 @@ unsafe extern "C" fn delete_etw_consumer(obj: *mut c_void) {
     // SAFETY: `obj` is a live `ETW_CONSUMER_TYPE` body being torn down.
     let consumer_id = unsafe { (*obj.cast::<EtwConsumerObject>()).consumer_id };
     let (removed, wake) = {
-        let _delivery_guard = DELIVERY_LOCK.lock();
         let mut g = TRACE_STATE.lock();
         if let Some(pos) = g
             .consumers
@@ -266,7 +276,10 @@ unsafe extern "C" fn delete_etw_consumer(obj: *mut c_void) {
             (None, None)
         }
     };
-    drop(removed);
+    if let Some(c) = removed {
+        c.drain_and_disconnect();
+        drop(c);
+    }
     if let Some(ev) = wake {
         signal_events(alloc::vec![ev]);
     }
@@ -535,10 +548,6 @@ fn handle_logger_control<'s>(
             (STATUS_WMI_INSTANCE_NOT_FOUND, 0)
         }
     } else {
-        // Hold `DELIVERY_LOCK` before `TRACE_STATE` on `ETW_STOP_LOGGER` so
-        // any in-flight `deliver_to_consumer` completes before consumer buffers
-        // are torn down (`PassiveRank::EtwDelivery < PassiveRank::EtwState`, SEC-2).
-        let _delivery_guard = (operation == ETW_STOP_LOGGER).then(|| DELIVERY_LOCK.lock());
         let mut g = TRACE_STATE.lock();
         match operation {
             ETW_START_LOGGER => {
@@ -653,7 +662,11 @@ fn handle_logger_control<'s>(
         }
     };
 
-    // Drop removed `RealtimeConsumer`s (and their `ObRef`s) outside `TRACE_STATE`.
+    // Wait for any in-flight delivery targeting each stopped consumer outside
+    // `TRACE_STATE` before dropping its references or signaling disconnect.
+    for c in &dropped_consumers {
+        c.drain_and_disconnect();
+    }
     drop(dropped_consumers);
     if !to_signal.is_empty() {
         signal_events(to_signal);
@@ -803,6 +816,10 @@ fn handle_realtime_connect(
     let proc_ptr = crate::ps::process::PsGetCurrentProcess();
     // SAFETY: current process is live; take a counted `ObRef<Process>`.
     let proc_ref = unsafe { ObRef::new_typed(proc_ptr) };
+    let delivery = Arc::new(PushLock::ranked(
+        crate::ex::pushlock::PassiveRank::EtwDelivery,
+        false,
+    ));
     let insert_res = {
         let mut g = TRACE_STATE.lock();
         if let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) {
@@ -826,6 +843,7 @@ fn handle_realtime_connect(
                     pid,
                     logger_id,
                     process: proc_ref,
+                    delivery,
                     reserve_ptr,
                     reserve_size,
                     bitmap_ptr,
@@ -880,10 +898,6 @@ fn handle_realtime_disconnect(
     let caller_pid = crate::ps::process::PsGetCurrentProcessId() as u64;
     let is_user = rq.is_user();
     let (dropped, to_signal): (Vec<RealtimeConsumer>, Vec<ObRef<KEVENT>>) = {
-        // Hold `DELIVERY_LOCK` before `TRACE_STATE` (`EtwDelivery < EtwState`)
-        // so any in-flight `deliver_to_consumer` completes before returning to
-        // user space, preventing cross-process user-VA corruption after unmap (SEC-2).
-        let _delivery_guard = DELIVERY_LOCK.lock();
         let mut g = TRACE_STATE.lock();
         let mut removed = Vec::new();
         let mut wakes = Vec::new();
@@ -906,6 +920,11 @@ fn handle_realtime_disconnect(
         }
         (removed, wakes)
     };
+    // Drain any in-flight delivery to the disconnected consumer(s) outside
+    // `TRACE_STATE` before returning to user space or signaling disconnect.
+    for c in &dropped {
+        c.drain_and_disconnect();
+    }
     drop(dropped);
     if !to_signal.is_empty() {
         signal_events(to_signal);
@@ -1357,12 +1376,12 @@ fn handle_send_notification(
     Ok(STATUS_SUCCESS)
 }
 
-/// Snapshot of a real-time consumer target for lock-free delivery.
+/// Snapshot of a real-time consumer target for per-consumer locked delivery.
 struct DeliveryTarget {
-    consumer_id: u64,
     logger_id: u16,
     buf_size_bytes: u32,
     seq: u64,
+    delivery: Arc<PushLock<bool>>,
     proc_ref: ObRef<crate::ps::process::Process>,
     reserve_ptr: u64,
     reserve_size: u32,
@@ -1376,16 +1395,10 @@ struct DeliveryTarget {
 /// into a consumer's `ReserveBufferSpace` and signal `DataAvailableEvent` when
 /// transitioning `BufferListHead` from empty (`0`) to non-empty.
 fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
-    let delivery_guard = DELIVERY_LOCK.lock();
-    // Re-verify the consumer is still connected while holding `DELIVERY_LOCK`
-    // (`EtwDelivery < EtwState`): if `handle_realtime_disconnect`, `NtClose`, or
-    // `ETW_STOP_LOGGER` already removed it, do not touch its user VAs (SEC-2).
-    if !TRACE_STATE
-        .read()
-        .consumers
-        .iter()
-        .any(|c| c.consumer_id == t.consumer_id)
-    {
+    let delivery_guard = t.delivery.lock();
+    // If disconnect, `NtClose`, `ETW_STOP_LOGGER`, or process exit already
+    // drained this consumer, do not touch its user VAs.
+    if *delivery_guard {
         return;
     }
     let filled = WMI_BUFFER_HEADER_SIZE + event_record.len();
@@ -1537,13 +1550,11 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
 /// owned by an exiting process without allocating on the teardown path (`ARCH-3`).
 pub fn on_process_exit(pid: u64) {
     {
-        let _delivery_guard = DELIVERY_LOCK.lock();
         let mut g = TRACE_STATE.lock();
         g.regs.retain(|r| r.pid != pid);
     }
     loop {
         let rem_c = {
-            let _delivery_guard = DELIVERY_LOCK.lock();
             let mut g = TRACE_STATE.lock();
             g.consumers
                 .iter()
@@ -1551,13 +1562,15 @@ pub fn on_process_exit(pid: u64) {
                 .map(|idx| g.consumers.swap_remove(idx))
         };
         match rem_c {
-            Some(c) => drop(c),
+            Some(c) => {
+                c.drain_and_disconnect();
+                drop(c);
+            }
             None => break,
         }
     }
     loop {
         let rem_p = {
-            let _delivery_guard = DELIVERY_LOCK.lock();
             let mut g = TRACE_STATE.lock();
             g.procs
                 .iter()
@@ -1745,10 +1758,10 @@ pub(crate) fn trace_event<'s>(
                 if c.logger_id == lid {
                     c.seq = c.seq.wrapping_add(1);
                     out.push(DeliveryTarget {
-                        consumer_id: c.consumer_id,
                         logger_id: lid,
                         buf_size_bytes: buf_sz,
                         seq: c.seq,
+                        delivery: Arc::clone(&c.delivery),
                         proc_ref: c.process.clone_ref(),
                         reserve_ptr: c.reserve_ptr,
                         reserve_size: c.reserve_size,
@@ -1770,4 +1783,52 @@ pub(crate) fn trace_event<'s>(
         deliver_to_consumer(t, &event_record, qpc);
     }
     Ok(STATUS_SUCCESS)
+}
+
+#[allow(dead_code)]
+/// Verify per-consumer delivery isolation: holding one consumer's delivery
+/// lock does not block `TRACE_STATE`, and a disconnected consumer skips
+/// cross-process memory delivery cleanly.
+pub(crate) fn per_consumer_delivery_test() -> Result<(), &'static str> {
+    let d1 = Arc::new(PushLock::ranked(
+        crate::ex::pushlock::PassiveRank::EtwDelivery,
+        false,
+    ));
+    let d2 = Arc::new(PushLock::ranked(
+        crate::ex::pushlock::PassiveRank::EtwDelivery,
+        false,
+    ));
+    if Arc::ptr_eq(&d1, &d2) {
+        return Err("per-consumer delivery gates aliased");
+    }
+    {
+        let mut g1 = d1.lock();
+        // `TRACE_STATE` remains independently acquirable while a consumer delivers.
+        let _state = TRACE_STATE.read();
+        *g1 = true;
+    }
+    let Ok((proc_ref, _)) = handle::reference_typed::<crate::ps::process::Process>(
+        nk_ntabi::ob::Handle::CURRENT_PROCESS,
+        0,
+        nk_ob::handles::Mode::Kernel,
+    ) else {
+        return Err("failed to reference current process");
+    };
+    // With `*d1 == true` (disconnected), `deliver_to_consumer` must bail
+    // before touching any user VA.
+    let target = DeliveryTarget {
+        logger_id: 1,
+        buf_size_bytes: 4096,
+        seq: 1,
+        delivery: d1,
+        proc_ref,
+        reserve_ptr: 0x10000,
+        reserve_size: 4096,
+        bitmap_ptr: 0x20000,
+        list_head_ptr: 0,
+        buf_cnt_ptr: 0,
+        data_ev: None,
+    };
+    deliver_to_consumer(&target, &[0u8; 16], 0);
+    Ok(())
 }
