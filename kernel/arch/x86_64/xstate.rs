@@ -8,8 +8,10 @@ use nk_ntabi::ke::{
 use nk_ntabi::seh::x64::{XSTATE_CONFIGURATION, XSTATE_FEATURE};
 
 /// Maximum XSAVE area size NK supports (legacy 512 + header 64 + AVX YMMH 256 = 832;
-/// 1024 leaves headroom and stays 64-byte aligned).
-pub const MAX_AREA_SIZE: usize = 1024;
+/// 896 leaves 64 bytes of headroom, stays 64-byte aligned, and keeps
+/// `OBJECT_BODY + size_of::<Thread>()` below `mm::pool::LARGE_MIN` with full
+/// 16-entry lock-tracking stacks).
+pub const MAX_AREA_SIZE: usize = 896;
 /// Inline buffer size in `Thread` so any 16-byte-aligned struct contains a
 /// 64-byte-aligned `MAX_AREA_SIZE`-byte save area.
 pub const AREA_BUF_SIZE: usize = MAX_AREA_SIZE + 64;

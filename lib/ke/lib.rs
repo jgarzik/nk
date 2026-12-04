@@ -278,7 +278,7 @@ impl<const N: usize> IrqlStack<N> {
 }
 
 /// Most ranked passive push locks one thread may hold at once.
-pub const MAX_PASSIVE_HELD: usize = 12;
+pub const MAX_PASSIVE_HELD: usize = 16;
 
 /// A broken passive-lock ordering rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

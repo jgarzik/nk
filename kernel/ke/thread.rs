@@ -178,7 +178,7 @@ pub struct Thread {
     start_claimed: AtomicU8,
     /// Per-thread LIFO stack of `APC_LEVEL` `ke::irql::Raised` guards (such as
     /// `FastMutexGuard`), which remain thread-affine across CPU migration (`KE-9`).
-    apc_irql_stack: core::cell::UnsafeCell<nk_ke::IrqlStack<4>>,
+    apc_irql_stack: core::cell::UnsafeCell<nk_ke::IrqlStack<16>>,
 }
 
 // SAFETY: every `THREAD_TYPE` object is allocated with `size_of::<Thread>()`
@@ -1454,7 +1454,7 @@ pub fn passive_ranks_depth() -> usize {
 
 /// Inspect or update the running thread's `APC_LEVEL` raised-IRQL stack
 /// (`KE-9`). Returns `None` during early boot before threading starts.
-pub(super) fn with_apc_irql_stack<R>(f: impl FnOnce(&mut nk_ke::IrqlStack<4>) -> R) -> Option<R> {
+pub(super) fn with_apc_irql_stack<R>(f: impl FnOnce(&mut nk_ke::IrqlStack<16>) -> R) -> Option<R> {
     let me = current();
     if me.is_null() {
         return None;
