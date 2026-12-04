@@ -509,23 +509,21 @@ pub(crate) unsafe fn cap_impersonation_level(
 /// (`token::anonymous`), at `SecurityImpersonation`, so that opening
 /// its token copies it: so the pinned kernel. Refuses a user-mode
 /// process whose own primary token is restricted (`STATUS_ACCESS_DENIED`, SEC-1).
-pub extern "C" fn NtImpersonateAnonymousToken(thread_handle: nk_ntabi::ob::Handle) -> NTSTATUS {
+pub fn impersonate_anonymous_token(
+    rq: &crate::svc::capture::Requestor<'_>,
+    thread_handle: nk_ntabi::ob::Handle,
+) -> Result<NTSTATUS, NTSTATUS> {
     const THREAD_IMPERSONATE: u32 = 0x0100;
-    let mode = crate::svc::capture::mode();
-    let hmode = crate::svc::capture::handle_mode(mode);
-    if crate::svc::capture::is_user(mode) {
+    if rq.is_user() {
         let restricted = crate::ps::process::CurrentProcess::get()
             .and_then(|p| p.primary_token())
             .is_some_and(|prim| !prim.token().restricted_sids.is_empty());
         if restricted {
-            return STATUS_ACCESS_DENIED;
+            return Err(STATUS_ACCESS_DENIED);
         }
     }
-    let found = handle::reference_typed::<Thread>(thread_handle, THREAD_IMPERSONATE, hmode);
-    let thread = match found {
-        Ok((thread, _)) => thread,
-        Err(status) => return status,
-    };
+    let (thread, _) =
+        handle::reference_typed::<Thread>(thread_handle, THREAD_IMPERSONATE, rq.handle_mode())?;
     // SAFETY: the thread is referenced until the last line; the
     // anonymous token lives for ever.
     unsafe {
@@ -539,7 +537,7 @@ pub extern "C" fn NtImpersonateAnonymousToken(thread_handle: nk_ntabi::ob::Handl
             }),
         );
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `ThreadImpersonationToken` of `ZwSetInformationThread`: make
@@ -601,21 +599,17 @@ pub unsafe fn set_thread_impersonation_token(
 /// made with. An open by kernel mode is not checked, so it changes
 /// nothing here.
 pub fn open_thread_token_ex(
+    rq: &crate::svc::capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
     desired_access: u32,
     open_as_self: u8,
     handle_attributes: u32,
-    token_handle: crate::svc::capture::CallerOut<nk_ntabi::ob::Handle>,
-) -> NTSTATUS {
+    token_handle: crate::svc::capture::UserOut<'_, nk_ntabi::ob::Handle>,
+) -> Result<NTSTATUS, NTSTATUS> {
     const THREAD_QUERY_INFORMATION: u32 = 0x0040;
     const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
-    let mode = token_handle.mode();
-    let hmode = crate::svc::capture::handle_mode(mode);
+    let hmode = rq.handle_mode();
     let me = thread::current();
-    // When `open_as_self != 0`, Windows suspends the calling thread's
-    // impersonation so access checks evaluate against the process primary token
-    // (allowing a server impersonating at `SecurityIdentification` to open the
-    // thread token).
     let saved_imp = if open_as_self != 0 {
         // SAFETY: `me` is the running thread.
         let s = unsafe { reference(me) };
@@ -641,14 +635,14 @@ pub fn open_thread_token_ex(
         Ok(found) => found,
         Err(status) => {
             restore(saved_imp);
-            return status;
+            return Err(status);
         }
     };
-    if crate::svc::capture::is_user(mode)
+    if rq.is_user()
         && (info.granted & (THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION)) == 0
     {
         restore(saved_imp);
-        return STATUS_ACCESS_DENIED;
+        return Err(STATUS_ACCESS_DENIED);
     }
     let target_imp = if open_as_self != 0 && core::ptr::eq(thread.as_ptr(), me) {
         saved_imp.inspect(|imp| {
@@ -660,32 +654,25 @@ pub fn open_thread_token_ex(
         unsafe { reference(thread.as_ptr()) }
     };
     let status = match target_imp {
-        None => STATUS_NO_TOKEN,
+        None => Err(STATUS_NO_TOKEN),
         Some(worn) => {
             // SAFETY: `reference` returned a live `TokenBody` with +1 ref.
             let worn_ref = unsafe { object::ObRef::adopt_typed(worn.token) };
             if worn.level == SECURITY_ANONYMOUS {
-                STATUS_CANT_OPEN_ANONYMOUS
+                Err(STATUS_CANT_OPEN_ANONYMOUS)
             } else if worn.copy_on_open || worn_ref.token().token_type != TokenType::Impersonation {
-                // Mirrors Windows `NtOpenThreadTokenEx` (`CopyOnOpen`):
-                // the caller already passed `THREAD_QUERY_(LIMITED_)INFORMATION`
-                // on `thread_handle`; duplicate into a new impersonation
-                // token owned by the caller (`SeCopyClientToken` +
-                // `ObInsertObject` creation handle), and if `worn.copy_on_open`
-                // was set, replace the thread's impersonation token with
-                // `copy` (`copy_on_open = false`) so subsequent opens go
-                // through `ObOpenObjectByPointer` (`SeAccessCheck`).
                 match worn_ref.duplicate(TokenType::Impersonation, worn.level, worn.effective_only)
                 {
-                    None => STATUS_INSUFFICIENT_RESOURCES,
+                    None => Err(STATUS_INSUFFICIENT_RESOURCES),
                     Some(copy) => {
-                        let status = zwtoken::open_created(
+                        let res = zwtoken::open_created(
+                            rq,
                             &copy,
                             desired_access,
                             handle_attributes,
                             token_handle,
                         );
-                        if status == STATUS_SUCCESS
+                        if res == Ok(STATUS_SUCCESS)
                             && worn.copy_on_open
                             && !(open_as_self != 0 && core::ptr::eq(thread.as_ptr(), me))
                         {
@@ -702,11 +689,17 @@ pub fn open_thread_token_ex(
                                 );
                             }
                         }
-                        status
+                        res
                     }
                 }
             } else {
-                zwtoken::open(&worn_ref, desired_access, handle_attributes, token_handle)
+                zwtoken::open(
+                    rq,
+                    &worn_ref,
+                    desired_access,
+                    handle_attributes,
+                    token_handle,
+                )
             }
         }
     };
@@ -719,37 +712,28 @@ pub fn open_thread_token_ex(
 /// context (effective impersonation token or owning process primary token)
 /// at the level requested in `security_qos`.
 pub fn impersonate_thread(
+    rq: &crate::svc::capture::Requestor<'_>,
     server_thread_handle: nk_ntabi::ob::Handle,
     client_thread_handle: nk_ntabi::ob::Handle,
-    security_qos: crate::svc::capture::CallerIn<SECURITY_QUALITY_OF_SERVICE>,
-) -> NTSTATUS {
+    security_qos: crate::svc::capture::UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
+) -> Result<NTSTATUS, NTSTATUS> {
     const THREAD_IMPERSONATE: u32 = 0x0100;
     const THREAD_DIRECT_IMPERSONATION: u32 = 0x0200;
-    let mode = security_qos.mode();
-    let hmode = crate::svc::capture::handle_mode(mode);
+    let hmode = rq.handle_mode();
     if security_qos.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let qos = match security_qos.read() {
-        Ok(q) => q,
-        Err(st) => return st,
-    };
+    let qos = security_qos.read()?;
     if qos.ImpersonationLevel > SECURITY_DELEGATION {
-        return STATUS_BAD_IMPERSONATION_LEVEL;
+        return Err(STATUS_BAD_IMPERSONATION_LEVEL);
     }
     let (server, _) =
-        match handle::reference_typed::<Thread>(server_thread_handle, THREAD_IMPERSONATE, hmode) {
-            Ok(found) => found,
-            Err(st) => return st,
-        };
-    let (client, _) = match handle::reference_typed::<Thread>(
+        handle::reference_typed::<Thread>(server_thread_handle, THREAD_IMPERSONATE, hmode)?;
+    let (client, _) = handle::reference_typed::<Thread>(
         client_thread_handle,
         THREAD_DIRECT_IMPERSONATION,
         hmode,
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
+    )?;
     // SAFETY: `server` and `client` keep both `ETHREAD` objects alive.
     unsafe {
         let (tok_ptr, level) = if let Some(worn) = reference(client.as_ptr()) {
@@ -759,15 +743,15 @@ pub fn impersonate_thread(
             let proc = crate::ps::process::IoThreadToProcess(client.as_ptr());
             let prim = crate::ps::process::PsReferencePrimaryToken(proc);
             if prim.is_null() {
-                return STATUS_NO_TOKEN;
+                return Err(STATUS_NO_TOKEN);
             }
             (prim, qos.ImpersonationLevel)
         };
-        let level = cap_impersonation_level(server.as_ptr(), tok_ptr, level, mode);
+        let level = cap_impersonation_level(server.as_ptr(), tok_ptr, level, rq.raw_mode());
         let dup = (&*tok_ptr).duplicate(TokenType::Impersonation, level, qos.EffectiveOnly != 0);
         object::dereference(tok_ptr.cast());
         let Some(imp_tok) = dup else {
-            return STATUS_INSUFFICIENT_RESOURCES;
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         };
         set(
             server.as_ptr(),
@@ -779,7 +763,8 @@ pub fn impersonate_thread(
             }),
         );
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
+pub use crate::svc::nt::NtImpersonateAnonymousToken;
 pub use crate::svc::zw::{ZwImpersonateAnonymousToken, ZwOpenThreadTokenEx};

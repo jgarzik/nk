@@ -504,43 +504,36 @@ fn parse_session_id_from_name(wide: &[u16]) -> Option<u32> {
 /// `\KernelObjects\Session0`), lazily publishing the permanent session object
 /// if it matches a valid session name.
 pub(crate) fn open_session(
-    session_handle: crate::svc::capture::CallerOut<nk_ntabi::ob::Handle>,
+    rq: &crate::svc::capture::Requestor<'_>,
+    session_handle: crate::svc::capture::UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: crate::svc::capture::CallerIn<nk_ntabi::ob::OBJECT_ATTRIBUTES>,
-) -> NTSTATUS {
+    object_attributes: crate::svc::capture::UserIn<'_, nk_ntabi::ob::OBJECT_ATTRIBUTES>,
+) -> Result<NTSTATUS, NTSTATUS> {
     use nk_ntabi::ob::OBJ_INHERIT;
 
-    let mode = session_handle.mode();
-    let Some(oa) = (match object_attributes.capture_oa() {
-        Ok(oa) => oa,
-        Err(st) => return st,
-    }) else {
-        return STATUS_INVALID_PARAMETER;
-    };
+    let mode = rq.raw_mode();
+    let oa = object_attributes
+        .capture_oa()?
+        .ok_or(STATUS_INVALID_PARAMETER)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
-    let Some(wide) = oa.into_name() else {
-        return STATUS_OBJECT_NAME_INVALID;
-    };
+    let wide = oa.into_name().ok_or(STATUS_OBJECT_NAME_INVALID)?;
 
     let found =
         crate::ob::open_by_name_typed::<SessionObject>(root, &wide, oa_attrs, desired_access, mode);
     let (held, granted) = match found {
         Ok(ok) => ok,
         Err(STATUS_OBJECT_NAME_NOT_FOUND) => {
-            // Only `KernelMode` or a caller with `SeCreatePermanentPrivilege`
-            // may lazily publish a permanent `\KernelObjects\Session<N>` object.
-            if crate::svc::capture::is_user(mode) {
-                let ok = crate::se::access::SeSinglePrivilegeCheck(
+            if rq.is_user()
+                && crate::se::access::SeSinglePrivilegeCheck(
                     nk_ntabi::se::LUID {
                         LowPart: nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE as u32,
                         HighPart: 0,
                     },
                     mode,
-                );
-                if ok == 0 {
-                    return STATUS_OBJECT_NAME_NOT_FOUND;
-                }
+                ) == 0
+            {
+                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
             }
             const KERNEL_OBJECTS_PREFIX: &str = "\\KernelObjects\\";
             let prefix: Vec<u16> = KERNEL_OBJECTS_PREFIX.encode_utf16().collect();
@@ -549,46 +542,37 @@ pub(crate) fn open_session(
                     .get(..prefix.len())
                     .is_some_and(|head| nk_rtl::names_equal(head, &prefix));
             if !under_kernel_objects {
-                return STATUS_OBJECT_NAME_NOT_FOUND;
+                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
             }
-            let Some(sid) = parse_session_id_from_name(&wide) else {
-                return STATUS_OBJECT_NAME_NOT_FOUND;
-            };
-            let start = match crate::ob::resolve_namespace_root(root, false, mode) {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
+            let sid = parse_session_id_from_name(&wide).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+            let start = crate::ob::resolve_namespace_root(root, false, mode)?;
             let leaf = crate::ob::leaf(&wide);
-            let Some(obj) = crate::ob::object::create_named_typed(
+            let obj = crate::ob::object::create_named_typed(
                 leaf,
                 SessionObject {
                     session_id: sid,
                     state: AtomicU32::new(1),
                     sequence: AtomicU32::new(0),
                 },
-            ) else {
-                return STATUS_INSUFFICIENT_RESOURCES;
-            };
-            let (held, _) = match crate::ob::insert_named_typed(
+            )
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+            let (held, _) = crate::ob::insert_named_typed(
                 start.as_ref(),
                 &wide,
                 obj,
                 true,
                 true,
                 nk_ntabi::io::KERNEL_MODE,
-            ) {
-                Ok(res) => res,
-                Err(st) => return st,
-            };
+            )?;
             drop(start);
             let granted = crate::ob::object::SESSION_TYPE.resolve_access(desired_access);
             (held, granted)
         }
-        Err(st) => return st,
+        Err(st) => return Err(st),
     };
 
     let kernel_handle = crate::ob::handle::is_kernel_handle_open(mode, oa_attrs);
-    let h = match crate::ob::handle::open_typed(
+    let h = crate::ob::handle::open_typed(
         &held,
         granted,
         nk_ob::handles::Attributes {
@@ -596,76 +580,66 @@ pub(crate) fn open_session(
             protect_from_close: false,
         },
         kernel_handle,
-    ) {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
+    )?;
     if let Err(st) = session_handle.write(h) {
-        let _ = crate::ob::handle::close_for(h.as_u64(), crate::svc::capture::handle_mode(mode));
-        return st;
+        let _ = crate::ob::handle::close_for(h.as_u64(), rq.handle_mode());
+        return Err(st);
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtNotifyChangeSession`: update a session object's state and sequence
 /// number in response to `LSM` (`lsm.dll`) session lifecycle notifications.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn notify_change_session(
+    rq: &crate::svc::capture::Requestor<'_>,
     session_handle: nk_ntabi::ob::Handle,
     change_sequence_number: u32,
-    change_time_stamp: crate::svc::capture::CallerIn<i64>,
+    change_time_stamp: crate::svc::capture::UserIn<'_, i64>,
     event: u32,
     new_state: u32,
     _previous_state: u32,
-    payload: crate::svc::capture::CallerInBuf,
+    payload: crate::svc::capture::UserInBuf<'_>,
     payload_size: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     const IO_SESSION_EVENT_CONNECTED: u32 = 3;
     const SESSION_MODIFY_ACCESS: u32 = 0x0002;
 
-    let mode = change_time_stamp.mode();
-    if crate::svc::capture::is_user(mode)
+    if rq.is_user()
         && crate::se::access::SeSinglePrivilegeCheck(
             nk_ntabi::se::LUID {
                 LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
                 HighPart: 0,
             },
-            mode,
+            rq.raw_mode(),
         ) == 0
     {
-        return STATUS_PRIVILEGE_NOT_HELD;
+        return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
-    if let Err(st) = change_time_stamp.read_opt() {
-        return st;
-    }
+    let _ = change_time_stamp.read_opt()?;
     if payload_size > 0 {
         if payload.is_null() || payload_size > 65536 {
-            return STATUS_INVALID_PARAMETER;
+            return Err(STATUS_INVALID_PARAMETER);
         }
-        if crate::svc::capture::is_user(mode)
-            && let Err(st) = payload.probe_read(payload_size as usize, 1)
-        {
-            return st;
+        if rq.is_user() {
+            payload.probe_read(payload_size as usize, 1)?;
         }
     }
-    let req_access = if crate::svc::capture::is_user(mode) {
+    let req_access = if rq.is_user() {
         SESSION_MODIFY_ACCESS
     } else {
         0
     };
-    let (held, _) = match crate::ob::handle::reference_typed::<SessionObject>(
+    let (held, _) = crate::ob::handle::reference_typed::<SessionObject>(
         session_handle,
         req_access,
-        crate::svc::capture::handle_mode(mode),
-    ) {
-        Ok(ok) => ok,
-        Err(st) => return st,
-    };
+        rq.handle_mode(),
+    )?;
     held.state.store(new_state, Ordering::Release);
     held.sequence
         .store(change_sequence_number, Ordering::Release);
     if event == IO_SESSION_EVENT_CONNECTED && held.session_id != 0 {
         set_active_console_id(held.session_id);
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }

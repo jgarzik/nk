@@ -221,8 +221,10 @@ pub unsafe extern "C" fn RtlCheckTokenCapability(
     } else {
         token_handle
     };
-    let (tok_ref, _) = match super::zwtoken::referenced_token(eff, 0) {
-        Ok(pair) => pair,
+    // SAFETY: `RtlCheckTokenCapability` is a kernel-mode export.
+    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let tok_ref = match super::zwtoken::lookup_token::<crate::ob::handle::NoAccess>(eff, &rq) {
+        Ok(g) => g,
         Err(st) => return st,
     };
     let snap = tok_ref.snapshot();

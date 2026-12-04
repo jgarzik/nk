@@ -1881,8 +1881,8 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
 /// `WRITE_RESTRICTED` with restricting SIDs while rejecting it without them,
 /// and `NtSetCachedSigningLevel` must not fake success.
 fn se_filter_token() -> Result<(), &'static str> {
-    use crate::se::zwtoken::NtSetCachedSigningLevel;
     use crate::svc::nt::NtFilterToken;
+    use crate::svc::nt::NtSetCachedSigningLevel;
     use crate::svc::zw::ZwClose;
     use nk_ntabi::status::{STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_SUCCESS};
 
@@ -1989,13 +1989,8 @@ fn se_filter_token() -> Result<(), &'static str> {
         if !priv_ok {
             return Err("NtFilterToken(DISABLE_MAX_PRIVILEGE) did not strip privileges");
         }
-        if NtSetCachedSigningLevel(
-            0,
-            8,
-            crate::svc::capture::Unsupported::absent(),
-            0,
-            nk_ntabi::ob::Handle::NULL,
-        ) != STATUS_NOT_SUPPORTED
+        if NtSetCachedSigningLevel(0, 8, core::ptr::null_mut(), 0, nk_ntabi::ob::Handle::NULL)
+            != STATUS_NOT_SUPPORTED
         {
             return Err("NtSetCachedSigningLevel faked success");
         }
@@ -4375,7 +4370,7 @@ fn ps_audit() -> Result<(), &'static str> {
         crate::svc::nt::NtSetInformationProcess(
             nk_ntabi::ob::Handle::CURRENT_PROCESS,
             PROCESS_TLS_INFORMATION_CLASS,
-            tls_hdr.as_ptr().cast(),
+            tls_hdr.as_mut_ptr().cast(),
             tls_hdr.len() as u32,
         )
     };
@@ -4399,7 +4394,7 @@ fn ps_audit() -> Result<(), &'static str> {
         crate::svc::nt::NtSetInformationProcess(
             nk_ntabi::ob::Handle::from_raw(other_h as *mut c_void),
             PROCESS_TLS_INFORMATION_CLASS,
-            tls_hdr.as_ptr().cast(),
+            tls_hdr.as_mut_ptr().cast(),
             tls_hdr.len() as u32,
         )
     };

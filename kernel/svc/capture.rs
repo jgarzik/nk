@@ -154,6 +154,12 @@ impl<'s> Requestor<'s> {
         self.mode.is_kernel()
     }
 
+    /// Raw NT `KPROCESSOR_MODE` (`KERNEL_MODE` or `USER_MODE`).
+    #[inline]
+    pub const fn raw_mode(&self) -> i8 {
+        self.mode.as_i8()
+    }
+
     /// Handle-table mode matching this requestor.
     #[inline]
     pub const fn handle_mode(&self) -> Mode {
@@ -618,73 +624,6 @@ pub unsafe fn read_len_usize(ptr: *const usize, mode: i8) -> Result<usize, NTSTA
     unsafe { read(ptr, mode) }
 }
 
-/// Read a leading `usize` total-length field from a self-describing caller
-/// structure (such as `PS_ATTRIBUTE_LIST`).
-///
-/// Does not silently cap the length; the service validates the structure's
-/// maximum allowed length and returns the Windows status.
-///
-/// # Safety
-/// For `KernelMode`, `ptr` is null or points to a header starting with `usize`.
-#[inline]
-pub unsafe fn read_header_usize(ptr: *const c_void, mode: i8) -> Result<usize, NTSTATUS> {
-    if ptr.is_null() {
-        return Ok(0);
-    }
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    unsafe { read(ptr.cast::<usize>(), mode) }
-}
-
-/// Read the total byte length of a caller `RTL_USER_PROCESS_PARAMETERS` block
-/// from its leading `MaximumLength: u32`.
-///
-/// Rejects undersized `MaximumLength < size_of::<RTL_USER_PROCESS_PARAMETERS>()`
-/// with `STATUS_INFO_LENGTH_MISMATCH` rather than clamping up past the caller's
-/// allocation, and does not impose an artificial upper cap.
-///
-/// # Safety
-/// For `KernelMode`, `ptr` is null or points to a valid `RTL_USER_PROCESS_PARAMETERS`.
-#[inline]
-pub unsafe fn read_process_params_len(ptr: *const c_void, mode: i8) -> Result<usize, NTSTATUS> {
-    const MIN_LEN: usize = size_of::<nk_ntabi::user::RTL_USER_PROCESS_PARAMETERS>();
-    if ptr.is_null() {
-        return Ok(0);
-    }
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let raw = unsafe { read(ptr.cast::<u32>(), mode) }? as usize;
-    if raw < MIN_LEN {
-        return Err(STATUS_INFO_LENGTH_MISMATCH);
-    }
-    Ok(raw)
-}
-
-/// Read the total byte length of a count-prefixed token/privilege structure
-/// (`TOKEN_GROUPS`, `TOKEN_PRIVILEGES`, `PRIVILEGE_SET`): `hdr_bytes + count * entry_bytes`.
-///
-/// Uses checked arithmetic (returning `STATUS_INVALID_PARAMETER` on overflow)
-/// without an artificial 64 KiB cap; probing and per-service limits enforce
-/// actual bounds.
-///
-/// # Safety
-/// For `KernelMode`, `ptr` is null or points to a count-prefixed structure.
-#[inline]
-pub unsafe fn read_token_array_len(
-    ptr: *const c_void,
-    hdr_bytes: usize,
-    entry_bytes: usize,
-    mode: i8,
-) -> Result<usize, NTSTATUS> {
-    if ptr.is_null() {
-        return Ok(0);
-    }
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let count = unsafe { read(ptr.cast::<u32>(), mode) }? as usize;
-    count
-        .checked_mul(entry_bytes)
-        .and_then(|bytes| hdr_bytes.checked_add(bytes))
-        .ok_or(STATUS_INVALID_PARAMETER)
-}
-
 /// Opaque caller virtual address, key, or context token (`SVC-9`, `SVC-10`).
 ///
 /// Wraps pointer-sized system-call arguments that the kernel treats strictly as
@@ -994,6 +933,81 @@ impl<T> Captured<T> {
         self.val
     }
 
+    /// Project a typed read-only nested pointer field into a scoped [`UserIn<'s, U>`].
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub fn nested_user_in<'s, U>(
+        &self,
+        field: Field<T, U>,
+        rq: &'s Requestor<'s>,
+    ) -> UserIn<'s, U> {
+        UserIn {
+            ptr: (field.extract)(&self.val),
+            rq,
+        }
+    }
+
+    /// Project a typed write-only nested pointer field into a scoped [`UserOut<'s, U>`].
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub fn nested_user_out<'s, U>(
+        &self,
+        field: OutField<T, U>,
+        rq: &'s Requestor<'s>,
+    ) -> UserOut<'s, U> {
+        UserOut {
+            ptr: (field.extract)(&self.val),
+            rq,
+        }
+    }
+
+    /// Project a typed self-delimited security pointer into a scoped [`UserSelfDelimited<'s>`].
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub fn nested_user_self_delimited<'s>(
+        &self,
+        field: SelfDelimitedField<T>,
+        rq: &'s Requestor<'s>,
+    ) -> UserSelfDelimited<'s> {
+        UserSelfDelimited {
+            ptr: (field.extract)(&self.val),
+            rq,
+        }
+    }
+
+    /// Wrap a union-decoded `*mut U` pointer extracted from this snapshot as a scoped [`UserOut<'s, U>`].
+    ///
+    /// # Safety
+    /// `ptr` must originate from a union field of `self` whose tag selects `*mut U`.
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub unsafe fn nested_user_out_union<'s, U>(
+        &self,
+        ptr: *mut U,
+        rq: &'s Requestor<'s>,
+    ) -> UserOut<'s, U> {
+        UserOut { ptr, rq }
+    }
+
+    /// Wrap a tagged/counted nested input buffer pointer extracted from this snapshot as a scoped [`UserInBuf<'s>`].
+    ///
+    /// # Safety
+    /// `ptr` and `len` must originate from fields of `self` per its NT layout contract.
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub unsafe fn nested_user_in_buf<'s>(
+        &self,
+        ptr: *const u8,
+        len: usize,
+        rq: &'s Requestor<'s>,
+    ) -> UserInBuf<'s> {
+        UserInBuf {
+            ptr,
+            len: Ok(len),
+            rq,
+        }
+    }
+
     /// Project a typed read-only nested pointer field from this snapshot into a
     /// [`CallerIn<U>`] without re-reading caller memory (`SVC-2`, `SVC-4`).
     #[inline(always)]
@@ -1033,20 +1047,6 @@ impl<T> Captured<T> {
     #[inline(always)]
     pub unsafe fn nested_in_union<U>(&self, ptr: *const U) -> CallerIn<U> {
         CallerIn {
-            ptr,
-            mode: self.mode.as_i8(),
-        }
-    }
-
-    /// Wrap a union-decoded `*mut U` pointer extracted from this snapshot as
-    /// a [`CallerOut<U>`] (`SVC-2`, `SVC-4`).
-    ///
-    /// # Safety
-    /// `ptr` must come from a matched tagged-union field of `self` whose
-    /// `KernelMode` contract guarantees writability for `U`.
-    #[inline(always)]
-    pub unsafe fn nested_out_union<U>(&self, ptr: *mut U) -> CallerOut<U> {
-        CallerOut {
             ptr,
             mode: self.mode.as_i8(),
         }
@@ -1614,11 +1614,6 @@ impl CallerSelfDelimited {
         self.ptr.is_null()
     }
 
-    #[inline(always)]
-    pub fn mode(self) -> i8 {
-        self.mode
-    }
-
     /// Capture a binary Windows SID from this caller pointer via `se::capture_sid`.
     #[inline]
     pub fn capture_sid(self) -> Result<Vec<u8>, NTSTATUS> {
@@ -1631,13 +1626,6 @@ impl CallerSelfDelimited {
     pub fn capture_acl(self) -> Result<Vec<u8>, NTSTATUS> {
         // SAFETY: `CallerSelfDelimited` invariant for kernel; `se::capture_acl` rejects null and probes/copies/validates for user.
         unsafe { crate::se::capture_acl(self.ptr, self.mode) }
-    }
-
-    /// Capture a self-relative or absolute security descriptor via `se::capture_sd`.
-    #[inline]
-    pub fn capture_sd(self) -> Result<crate::se::Copies, NTSTATUS> {
-        // SAFETY: `CallerSelfDelimited` invariant for kernel; `se::capture_sd` rejects null and probes/copies/validates for user.
-        unsafe { crate::se::capture_sd(self.ptr.cast(), self.mode) }
     }
 }
 
@@ -1762,46 +1750,6 @@ impl CallerInBuf {
             len: Ok(avail - byte_offset),
             mode: self.mode,
         })
-    }
-
-    /// Resolve a `usize` pointer-or-offset already captured from a caller
-    /// struct (such as `RTL_USER_PROCESS_PARAMETERS`): if `absolute` is true,
-    /// treat `raw` as an absolute caller address of `len` bytes; otherwise
-    /// treat `raw` as a byte offset relative to `self` bounded by
-    /// `self.len_checked()` (single fetch, `SVC-4`).
-    ///
-    /// # Safety
-    /// `raw` and `len` must come from a single captured header inside `self`;
-    /// when `absolute` is true in `KernelMode`, `[raw, raw + len)` must be
-    /// readable per the service contract.
-    #[inline]
-    pub unsafe fn rel_or_abs_in_buf(
-        self,
-        raw: usize,
-        absolute: bool,
-        len: usize,
-    ) -> Result<CallerInBuf, NTSTATUS> {
-        if raw == 0 {
-            return Ok(CallerInBuf::null(self.mode));
-        }
-        if absolute {
-            Ok(CallerInBuf {
-                ptr: core::ptr::with_exposed_provenance(raw),
-                len: Ok(len),
-                mode: self.mode,
-            })
-        } else {
-            let sub = self.offset(raw)?;
-            let sub_avail = sub.len?;
-            if len > sub_avail {
-                return Err(STATUS_ACCESS_VIOLATION);
-            }
-            Ok(CallerInBuf {
-                ptr: sub.ptr,
-                len: Ok(len),
-                mode: self.mode,
-            })
-        }
     }
 
     /// Wrap a pointer + length pair extracted from a snapshot of this buffer
@@ -2134,6 +2082,1343 @@ impl CallerInOutBuf {
     }
 }
 
+// ---- Scoped, non-Copy consuming User*<'s> handles (SVC-5, SVC-6, SVC-15) ----
+
+/// Scoped, non-`Copy`, single-fetch read-only caller pointer tied to a syscall
+/// [`Requestor`] lifetime (`SVC-6`, `SVC-15`).
+///
+/// Every read method consumes `self`, preventing double-fetch TOCTOU bugs at
+/// compile time, and the `'s` borrow of [`Requestor`] prevents the handle from
+/// escaping the syscall frame.
+pub struct UserIn<'s, T> {
+    ptr: *const T,
+    rq: &'s Requestor<'s>,
+}
+
+#[allow(dead_code)] // Fully consumed by the end of the Step 3 syscall migration.
+impl<'s, T> UserIn<'s, T> {
+    /// Wrap a raw caller input pointer bound to `rq`.
+    ///
+    /// # Safety
+    /// For `KernelMode`, `ptr` must be null or valid for reading `T` (and any
+    /// nested pointers inside `T` must satisfy their `KernelMode` contracts).
+    #[inline(always)]
+    pub unsafe fn new(ptr: *const T, rq: &'s Requestor<'s>) -> Self {
+        Self { ptr, rq }
+    }
+
+    /// Construct a null `UserIn<'s, T>` bound to `rq`.
+    #[inline(always)]
+    pub const fn null(rq: &'s Requestor<'s>) -> Self {
+        Self {
+            ptr: core::ptr::null(),
+            rq,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_null(&self) -> bool {
+        self.ptr.is_null()
+    }
+
+    #[inline(always)]
+    pub fn addr(&self) -> usize {
+        self.ptr.addr()
+    }
+
+    /// Probe `[self, self + size_of::<T>())` for reading with alignment `align`.
+    #[inline]
+    pub fn probe_read(&self, align: usize) -> Result<(), NTSTATUS> {
+        if self.ptr.is_null() {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        probe_read(self.ptr.addr(), size_of::<T>(), align, self.rq.raw_mode())
+    }
+}
+
+#[allow(dead_code)]
+impl<'s, T: FromBytes> UserIn<'s, T> {
+    /// Consuming single-fetch read of `T` from caller memory.
+    #[inline]
+    pub fn read(self) -> Result<T, NTSTATUS> {
+        // SAFETY: `UserIn` invariant for kernel; rejects null and probes/fault-copies for user.
+        unsafe { read(self.ptr, self.rq.raw_mode()) }
+    }
+
+    /// Consuming single-fetch read of an optional `T` (`Ok(None)` when null).
+    #[inline]
+    pub fn read_opt(self) -> Result<Option<T>, NTSTATUS> {
+        if self.ptr.is_null() {
+            Ok(None)
+        } else {
+            self.read().map(Some)
+        }
+    }
+
+    /// Consuming single-fetch capture of `T` into a [`Captured<T>`] snapshot
+    /// for typed nested-pointer projections (`nested!`).
+    #[inline]
+    pub fn capture(self) -> Result<Captured<T>, NTSTATUS> {
+        let mode = self.rq.mode();
+        let val = self.read()?;
+        Ok(Captured { val, mode })
+    }
+
+    /// Consuming single-fetch optional capture into [`Captured<T>`].
+    #[inline]
+    pub fn capture_opt(self) -> Result<Option<Captured<T>>, NTSTATUS> {
+        if self.ptr.is_null() {
+            Ok(None)
+        } else {
+            self.capture().map(Some)
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl<'s> UserIn<'s, UNICODE_STRING> {
+    /// Consuming capture of a caller `UNICODE_STRING` into owned UTF-16 code units.
+    #[inline]
+    pub fn capture_unicode_string(self) -> Result<Vec<u16>, NTSTATUS> {
+        // SAFETY: `UserIn` invariant for kernel; rejects null and probes/fault-copies for user.
+        unsafe { capture_unicode_string(self.ptr, self.rq.raw_mode()) }
+    }
+
+    /// Consuming capture of an optional `UNICODE_STRING` (`Ok(None)` when null).
+    #[inline]
+    pub fn capture_unicode_string_opt(self) -> Result<Option<Vec<u16>>, NTSTATUS> {
+        if self.ptr.is_null() {
+            Ok(None)
+        } else {
+            self.capture_unicode_string().map(Some)
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl<'s> UserIn<'s, OBJECT_ATTRIBUTES> {
+    /// Consuming capture of an optional `OBJECT_ATTRIBUTES` into owned kernel storage.
+    #[inline]
+    pub fn capture_oa(self) -> Result<Option<CapturedObjectAttributes>, NTSTATUS> {
+        // SAFETY: `UserIn` invariant for kernel; probes/fault-copies for user.
+        unsafe { capture_object_attributes(self.ptr, self.rq.raw_mode()) }
+    }
+}
+
+#[allow(dead_code)]
+impl<'s> UserIn<'s, nk_ntabi::alpc::PORT_MESSAGE> {
+    /// Consuming single-fetch capture of a caller `PORT_MESSAGE` header plus its
+    /// trailing payload bytes (`DataLength` clamped to `max_data`).
+    #[inline]
+    pub fn capture_port_message(
+        self,
+        max_data: usize,
+    ) -> Result<(nk_ntabi::alpc::PORT_MESSAGE, Vec<u8>), NTSTATUS> {
+        let mode = self.rq.raw_mode();
+        let ptr = self.ptr;
+        let hdr = self.read()?;
+        let data_len = usize::from(hdr.DataLength).min(max_data);
+        let payload = if data_len > 0 {
+            let p = ptr
+                .cast::<u8>()
+                .wrapping_add(size_of::<nk_ntabi::alpc::PORT_MESSAGE>());
+            // SAFETY: caller supplied a `PORT_MESSAGE` followed by `DataLength` bytes.
+            unsafe { capture_bytes(p, data_len, mode) }?
+        } else {
+            Vec::new()
+        };
+        Ok((hdr, payload))
+    }
+}
+
+#[allow(dead_code)]
+impl<'s> UserIn<'s, nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES> {
+    /// Consuming single-fetch of an `ALPC_MESSAGE_ATTRIBUTES` header returning a
+    /// length-bounded `UserInBuf<'s>` covering its allocated attributes.
+    #[inline]
+    pub fn open_attr_buf(
+        self,
+    ) -> Result<(nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES, UserInBuf<'s>), NTSTATUS> {
+        let rq = self.rq;
+        let ptr = self.ptr;
+        let hdr = self.read()?;
+        let total = <nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES as CallerLayout>::extent(&hdr);
+        Ok((
+            hdr,
+            UserInBuf {
+                ptr: ptr.cast(),
+                len: Ok(total),
+                rq,
+            },
+        ))
+    }
+}
+
+/// Scoped, non-`Copy` write-only caller pointer tied to a syscall [`Requestor`]
+/// lifetime (`SVC-6`, `SVC-15`).
+pub struct UserOut<'s, T> {
+    ptr: *mut T,
+    rq: &'s Requestor<'s>,
+}
+
+#[allow(dead_code)]
+impl<'s, T> UserOut<'s, T> {
+    /// Wrap a raw caller output pointer bound to `rq`.
+    ///
+    /// # Safety
+    /// For `KernelMode`, `ptr` must be null or valid for writing `T`.
+    #[inline(always)]
+    pub unsafe fn new(ptr: *mut T, rq: &'s Requestor<'s>) -> Self {
+        Self { ptr, rq }
+    }
+
+    /// Construct a null `UserOut<'s, T>` bound to `rq`.
+    #[inline(always)]
+    pub const fn null(rq: &'s Requestor<'s>) -> Self {
+        Self {
+            ptr: core::ptr::null_mut(),
+            rq,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_null(&self) -> bool {
+        self.ptr.is_null()
+    }
+
+    #[inline(always)]
+    pub fn addr(&self) -> usize {
+        self.ptr.addr()
+    }
+
+    /// Probe `[self, self + size_of::<T>())` for writing with alignment `align`.
+    #[inline]
+    pub fn probe_write(&self, align: usize) -> Result<(), NTSTATUS> {
+        if self.ptr.is_null() {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        probe_write(self.ptr.addr(), size_of::<T>(), align, self.rq.raw_mode())
+    }
+
+    /// Probe `[self, self + size_of::<T>())` for reading with alignment `align`.
+    #[inline]
+    pub fn probe_read(&self, align: usize) -> Result<(), NTSTATUS> {
+        if self.ptr.is_null() {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        probe_read(self.ptr.addr(), size_of::<T>(), align, self.rq.raw_mode())
+    }
+
+    /// Convert into a length-bounded [`UserOutBuf<'s>`] covering `size_of::<T>()` bytes.
+    #[inline(always)]
+    pub fn into_out_buf(self) -> UserOutBuf<'s> {
+        UserOutBuf {
+            ptr: self.ptr.cast(),
+            len: Ok(if self.ptr.is_null() {
+                0
+            } else {
+                size_of::<T>()
+            }),
+            rq: self.rq,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl<'s, T: IntoBytes> UserOut<'s, T> {
+    /// Consuming fault-protected write of `value` to caller memory.
+    #[inline]
+    pub fn write(self, value: T) -> Result<(), NTSTATUS> {
+        // SAFETY: `UserOut` invariant for kernel; rejects null and probes/fault-copies for user.
+        unsafe { write(self.ptr, value, self.rq.raw_mode()) }
+    }
+
+    /// Consuming fault-protected write if non-null (`Ok(())` when null).
+    #[inline]
+    pub fn write_opt(self, value: T) -> Result<(), NTSTATUS> {
+        if self.ptr.is_null() {
+            Ok(())
+        } else {
+            self.write(value)
+        }
+    }
+
+    /// Non-consuming write for error-recovery/multi-branch paths where the same
+    /// output slot may be populated on only one path.
+    #[inline]
+    pub fn write_mut(&mut self, value: T) -> Result<(), NTSTATUS> {
+        // SAFETY: `UserOut` invariant for kernel; rejects null and probes/fault-copies for user.
+        unsafe { write(self.ptr, value, self.rq.raw_mode()) }
+    }
+
+    /// Non-consuming optional write (`Ok(())` when null).
+    #[inline]
+    pub fn write_opt_mut(&mut self, value: T) -> Result<(), NTSTATUS> {
+        if self.ptr.is_null() {
+            Ok(())
+        } else {
+            self.write_mut(value)
+        }
+    }
+
+    /// Promote this output slot into a [`DeferredUserOut<T>`] for asynchronous
+    /// completion outside the syscall frame (`None` for kernel mode or null).
+    #[inline]
+    pub fn defer(
+        self,
+        process: crate::ob::object::ObRef<crate::ps::process::Process>,
+    ) -> Option<DeferredUserOut<T>> {
+        if !self.rq.is_user() || self.ptr.is_null() {
+            return None;
+        }
+        Some(DeferredUserOut {
+            va: self.ptr.expose_provenance(),
+            process,
+            _marker: PhantomData,
+        })
+    }
+}
+
+#[allow(dead_code)]
+impl<'s> UserOut<'s, IO_STATUS_BLOCK> {
+    /// Fault-protected write of `IO_STATUS_BLOCK`, zeroing its 4-byte inter-field padding.
+    #[inline]
+    pub fn write_iosb(self, value: IO_STATUS_BLOCK) -> Result<(), NTSTATUS> {
+        // SAFETY: `UserOut` invariant for kernel; rejects null and probes/fault-copies for user.
+        unsafe { write_iosb(self.ptr, value, self.rq.raw_mode()) }
+    }
+
+    /// Non-consuming `IO_STATUS_BLOCK` write (for multi-branch paths).
+    #[inline]
+    pub fn write_iosb_mut(&mut self, value: IO_STATUS_BLOCK) -> Result<(), NTSTATUS> {
+        // SAFETY: `UserOut` invariant for kernel; rejects null and probes/fault-copies for user.
+        unsafe { write_iosb(self.ptr, value, self.rq.raw_mode()) }
+    }
+
+    /// Raw `IO_STATUS_BLOCK` pointer for async IRP completion registration.
+    #[inline(always)]
+    pub(crate) fn as_raw_iosb(&self) -> *mut IO_STATUS_BLOCK {
+        self.ptr
+    }
+}
+
+#[allow(dead_code)]
+impl<'s> UserOut<'s, UNICODE_STRING> {
+    /// Fault-protected write of `UNICODE_STRING`, zeroing its 4-byte inter-field padding.
+    #[inline]
+    pub fn write_unicode_string(self, value: UNICODE_STRING) -> Result<(), NTSTATUS> {
+        // SAFETY: `UserOut` invariant for kernel; rejects null and probes/fault-copies for user.
+        unsafe { write_unicode_string(self.ptr, value, self.rq.raw_mode()) }
+    }
+}
+
+#[allow(dead_code)]
+impl<'s> UserOut<'s, nk_ntabi::alpc::PORT_MESSAGE> {
+    /// Fault-protected write of a `PORT_MESSAGE` header followed by `payload`.
+    #[inline]
+    pub fn write_port_message(
+        self,
+        hdr: nk_ntabi::alpc::PORT_MESSAGE,
+        payload: &[u8],
+    ) -> Result<(), NTSTATUS> {
+        let mode = self.rq.raw_mode();
+        let ptr = self.ptr;
+        // SAFETY: `UserOut` invariant for kernel; probes/fault-copies for user.
+        unsafe { write(ptr, hdr, mode) }?;
+        if !payload.is_empty() {
+            let dst = ptr
+                .cast::<u8>()
+                .wrapping_add(size_of::<nk_ntabi::alpc::PORT_MESSAGE>());
+            // SAFETY: caller's `PORT_MESSAGE` buffer accommodates `payload` per `hdr.DataLength`.
+            unsafe { copy_to_caller(dst, payload, mode) }?;
+        }
+        Ok(())
+    }
+}
+
+/// Scoped, non-`Copy` read-write caller pointer tied to a syscall [`Requestor`]
+/// lifetime (`SVC-6`, `SVC-15`).
+///
+/// Reading consumes `self` and yields `(value, UserOut<'s, T>)` so the caller
+/// slot can be written back without ever being re-read (preventing TOCTOU).
+pub struct UserInOut<'s, T> {
+    ptr: *mut T,
+    rq: &'s Requestor<'s>,
+}
+
+#[allow(dead_code)]
+impl<'s, T> UserInOut<'s, T> {
+    /// Wrap a raw caller in/out pointer bound to `rq`.
+    ///
+    /// # Safety
+    /// For `KernelMode`, `ptr` must be null or valid for reading and writing `T`.
+    #[inline(always)]
+    pub unsafe fn new(ptr: *mut T, rq: &'s Requestor<'s>) -> Self {
+        Self { ptr, rq }
+    }
+
+    /// Construct a null `UserInOut<'s, T>` bound to `rq`.
+    #[inline(always)]
+    pub const fn null(rq: &'s Requestor<'s>) -> Self {
+        Self {
+            ptr: core::ptr::null_mut(),
+            rq,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_null(&self) -> bool {
+        self.ptr.is_null()
+    }
+
+    #[inline(always)]
+    pub fn addr(&self) -> usize {
+        self.ptr.addr()
+    }
+
+    /// Downgrade into a write-only [`UserOut<'s, T>`] without reading.
+    #[inline(always)]
+    pub fn into_out(self) -> UserOut<'s, T> {
+        UserOut {
+            ptr: self.ptr,
+            rq: self.rq,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl<'s, T: FromBytes> UserInOut<'s, T> {
+    /// Consuming single-fetch read returning `(value, write_only_out)`.
+    #[inline]
+    pub fn read_for_write(self) -> Result<(T, UserOut<'s, T>), NTSTATUS> {
+        // SAFETY: `UserInOut` invariant for kernel; rejects null and probes/fault-copies for user.
+        let val = unsafe { read(self.ptr, self.rq.raw_mode()) }?;
+        Ok((
+            val,
+            UserOut {
+                ptr: self.ptr,
+                rq: self.rq,
+            },
+        ))
+    }
+
+    /// Consuming single-fetch optional read returning `(Option<value>, write_only_out)`.
+    #[inline]
+    pub fn read_opt_for_write(self) -> Result<(Option<T>, UserOut<'s, T>), NTSTATUS> {
+        let out = UserOut {
+            ptr: self.ptr,
+            rq: self.rq,
+        };
+        if self.ptr.is_null() {
+            Ok((None, out))
+        } else {
+            // SAFETY: `UserInOut` invariant for kernel; probes/fault-copies for user.
+            let val = unsafe { read(self.ptr, self.rq.raw_mode()) }?;
+            Ok((Some(val), out))
+        }
+    }
+
+    /// Consuming single-fetch capture into [`Captured<T>`] returning `(captured, write_only_out)`.
+    #[inline]
+    pub fn capture_for_write(self) -> Result<(Captured<T>, UserOut<'s, T>), NTSTATUS> {
+        let mode = self.rq.mode();
+        let (val, out) = self.read_for_write()?;
+        Ok((Captured { val, mode }, out))
+    }
+
+    /// Consuming single-fetch read when no write-back is needed.
+    #[inline]
+    pub fn read(self) -> Result<T, NTSTATUS> {
+        self.read_for_write().map(|(v, _)| v)
+    }
+}
+
+#[allow(dead_code)]
+impl<'s, T: IntoBytes> UserInOut<'s, T> {
+    /// Consuming write when the input value is not needed.
+    #[inline]
+    pub fn write(self, value: T) -> Result<(), NTSTATUS> {
+        self.into_out().write(value)
+    }
+
+    /// Consuming optional write (`Ok(())` when null).
+    #[inline]
+    pub fn write_opt(self, value: T) -> Result<(), NTSTATUS> {
+        self.into_out().write_opt(value)
+    }
+}
+
+#[allow(dead_code)]
+impl<'s> UserInOut<'s, UNICODE_STRING> {
+    /// Single-fetch the caller's `UNICODE_STRING` header, returning the header,
+    /// a write-only [`UserOutBuf<'s>`] covering `(Buffer, MaximumLength)`, and
+    /// a write-only [`UserOut<'s, UNICODE_STRING>`] to write back updated `Length`.
+    #[inline]
+    pub fn open_target_buf(
+        self,
+    ) -> Result<(UNICODE_STRING, UserOutBuf<'s>, UserOut<'s, UNICODE_STRING>), NTSTATUS> {
+        let rq = self.rq;
+        let (us, out) = self.read_for_write()?;
+        let buf = UserOutBuf {
+            ptr: us.Buffer.cast::<u8>(),
+            len: Ok(if us.Buffer.is_null() {
+                0
+            } else {
+                usize::from(us.MaximumLength)
+            }),
+            rq,
+        };
+        Ok((us, buf, out))
+    }
+}
+
+#[allow(dead_code)]
+impl<'s> UserInOut<'s, nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES> {
+    /// Single-fetch the `ALPC_MESSAGE_ATTRIBUTES` header and open a length-bounded
+    /// `UserInOutBuf<'s>` covering its allocated attributes.
+    #[inline]
+    pub fn open_attr_buf(
+        self,
+    ) -> Result<(nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES, UserInOutBuf<'s>), NTSTATUS> {
+        let rq = self.rq;
+        let ptr = self.ptr;
+        let hdr = self.read()?;
+        let total = <nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES as CallerLayout>::extent(&hdr);
+        Ok((
+            hdr,
+            UserInOutBuf {
+                ptr: ptr.cast(),
+                len: Ok(total),
+                rq,
+            },
+        ))
+    }
+}
+
+/// Scoped, non-`Copy` pointer to a self-delimiting Windows security structure
+/// (`SID`, `ACL`, or `SECURITY_DESCRIPTOR`), tied to [`Requestor`].
+pub struct UserSelfDelimited<'s> {
+    ptr: *const u8,
+    rq: &'s Requestor<'s>,
+}
+
+#[allow(dead_code)]
+impl<'s> UserSelfDelimited<'s> {
+    /// # Safety
+    /// For `KernelMode`, `ptr` must be null or point to a valid self-delimiting
+    /// security structure (`SID`, `ACL`, or `SECURITY_DESCRIPTOR`).
+    #[inline(always)]
+    pub unsafe fn new(ptr: *const u8, rq: &'s Requestor<'s>) -> Self {
+        Self { ptr, rq }
+    }
+
+    #[inline(always)]
+    pub fn is_null(&self) -> bool {
+        self.ptr.is_null()
+    }
+
+    /// Consuming capture of a binary Windows SID via `se::capture_sid`.
+    #[inline]
+    pub fn capture_sid(self) -> Result<Vec<u8>, NTSTATUS> {
+        // SAFETY: `UserSelfDelimited` invariant for kernel; `se::capture_sid` probes/validates for user.
+        unsafe { crate::se::capture_sid(self.ptr, self.rq.raw_mode()) }
+    }
+
+    /// Consuming capture of an `ACL` via `se::capture_acl`.
+    #[inline]
+    pub fn capture_acl(self) -> Result<Vec<u8>, NTSTATUS> {
+        // SAFETY: `UserSelfDelimited` invariant for kernel; `se::capture_acl` probes/validates for user.
+        unsafe { crate::se::capture_acl(self.ptr, self.rq.raw_mode()) }
+    }
+
+    /// Consuming capture of a security descriptor via `se::capture_sd`.
+    #[inline]
+    pub fn capture_sd(self) -> Result<crate::se::Copies, NTSTATUS> {
+        // SAFETY: `UserSelfDelimited` invariant for kernel; `se::capture_sd` probes/validates for user.
+        unsafe { crate::se::capture_sd(self.ptr.cast(), self.rq.raw_mode()) }
+    }
+}
+
+/// Scoped, non-`Copy`, length-bounded read-only caller byte buffer (`SVC-6`, `SVC-15`).
+///
+/// Every read/capture method consumes `self`, preventing double-fetch TOCTOU.
+pub struct UserInBuf<'s> {
+    ptr: *const u8,
+    len: Result<usize, NTSTATUS>,
+    rq: &'s Requestor<'s>,
+}
+
+#[allow(dead_code)]
+impl<'s> UserInBuf<'s> {
+    /// # Safety
+    /// For `KernelMode`, if `len` is `Ok(n)`, `ptr` must be null or readable
+    /// for `n` bytes, and any nested pointers must satisfy `KernelMode` contracts.
+    #[inline(always)]
+    pub unsafe fn new_result(
+        ptr: *const u8,
+        len: Result<usize, NTSTATUS>,
+        rq: &'s Requestor<'s>,
+    ) -> Self {
+        Self { ptr, len, rq }
+    }
+
+    #[inline(always)]
+    pub const fn null(rq: &'s Requestor<'s>) -> Self {
+        Self {
+            ptr: core::ptr::null(),
+            len: Ok(0),
+            rq,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_null(&self) -> bool {
+        self.ptr.is_null()
+    }
+
+    #[inline(always)]
+    pub fn addr(&self) -> usize {
+        self.ptr.addr()
+    }
+
+    #[inline(always)]
+    pub fn len_checked(&self) -> Result<usize, NTSTATUS> {
+        self.len
+    }
+
+    /// Probe `[self, self + len)` for reading with alignment `align`.
+    #[inline]
+    pub fn probe_read(&self, len: usize, align: usize) -> Result<(), NTSTATUS> {
+        let avail = self.len?;
+        if len == 0 {
+            return Ok(());
+        }
+        if self.ptr.is_null() || len > avail {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        probe_read(self.ptr.addr(), len, align, self.rq.raw_mode())
+    }
+
+    /// Consuming single-shot copy of the entire buffer (`self.len_checked()?` bytes).
+    #[inline]
+    pub fn capture_all(self) -> Result<Vec<u8>, NTSTATUS> {
+        let avail = self.len?;
+        self.capture_bytes(avail)
+    }
+
+    /// Consuming single-shot copy of `len` bytes into a freshly allocated `Vec<u8>`.
+    #[inline]
+    pub fn capture_bytes(self, len: usize) -> Result<Vec<u8>, NTSTATUS> {
+        let avail = self.len?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if self.ptr.is_null() || len > avail {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        // SAFETY: bounds `[ptr, ptr + avail)` checked; probed/fault-copied for user.
+        unsafe { capture_bytes(self.ptr, len, self.rq.raw_mode()) }
+    }
+
+    /// Consuming single-shot copy of `dst.len()` bytes into `dst`.
+    #[inline]
+    pub fn copy_to_slice(self, dst: &mut [u8]) -> Result<(), NTSTATUS> {
+        let avail = self.len?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if self.ptr.is_null() || dst.len() > avail {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        // SAFETY: bounds checked; probed/fault-copied for user.
+        unsafe { copy_from_caller(dst, self.ptr, self.rq.raw_mode()) }
+    }
+
+    /// Consuming single-fetch read of `T` at offset 0.
+    #[inline]
+    pub fn read<T: FromBytes>(self) -> Result<T, NTSTATUS> {
+        let avail = self.len?;
+        if self.ptr.is_null() || size_of::<T>() > avail {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        // SAFETY: bounds checked; probed/fault-copied for user.
+        unsafe { read(self.ptr.cast::<T>(), self.rq.raw_mode()) }
+    }
+
+    /// Consuming single-fetch capture of `T` into [`Captured<T>`].
+    #[inline]
+    pub fn capture<T: FromBytes>(self) -> Result<Captured<T>, NTSTATUS> {
+        let mode = self.rq.mode();
+        let val = self.read()?;
+        Ok(Captured { val, mode })
+    }
+
+    /// Consuming capture of a `UNICODE_STRING` stored at offset 0.
+    #[inline]
+    pub fn capture_unicode_string(self) -> Result<Vec<u16>, NTSTATUS> {
+        let avail = self.len?;
+        if self.ptr.is_null() || avail < size_of::<UNICODE_STRING>() {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        // SAFETY: `avail >= size_of::<UNICODE_STRING>()` verified above.
+        unsafe { capture_unicode_string(self.ptr.cast(), self.rq.raw_mode()) }
+    }
+
+    /// Extract raw pointer and checked length for `io::file::Buffer::from_user_in`.
+    #[inline(always)]
+    pub(crate) fn into_raw_parts(self) -> Result<(*const u8, usize), NTSTATUS> {
+        let len = self.len?;
+        Ok((self.ptr, len))
+    }
+}
+
+/// Scoped, non-`Copy`, length-bounded write-only caller byte buffer (`SVC-6`, `SVC-15`).
+pub struct UserOutBuf<'s> {
+    ptr: *mut u8,
+    len: Result<usize, NTSTATUS>,
+    rq: &'s Requestor<'s>,
+}
+
+#[allow(dead_code)]
+impl<'s> UserOutBuf<'s> {
+    /// # Safety
+    /// For `KernelMode`, if `len` is `Ok(n)`, `ptr` must be null or writable for `n` bytes.
+    #[inline(always)]
+    pub unsafe fn new_result(
+        ptr: *mut u8,
+        len: Result<usize, NTSTATUS>,
+        rq: &'s Requestor<'s>,
+    ) -> Self {
+        Self { ptr, len, rq }
+    }
+
+    #[inline(always)]
+    pub const fn null(rq: &'s Requestor<'s>) -> Self {
+        Self {
+            ptr: core::ptr::null_mut(),
+            len: Ok(0),
+            rq,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_null(&self) -> bool {
+        self.ptr.is_null()
+    }
+
+    #[inline(always)]
+    pub fn addr(&self) -> usize {
+        self.ptr.addr()
+    }
+
+    #[inline(always)]
+    pub fn len_checked(&self) -> Result<usize, NTSTATUS> {
+        self.len
+    }
+
+    /// Fault-protected write of `T` at offset 0 (bounds-checked against `self.len`).
+    #[inline]
+    pub fn write<T: IntoBytes>(&mut self, value: T) -> Result<(), NTSTATUS> {
+        self.write_at(0, value)
+    }
+
+    /// Fault-protected write of `T` at `byte_offset` bytes (bounds-checked).
+    #[inline]
+    pub fn write_at<T: IntoBytes>(&mut self, byte_offset: usize, value: T) -> Result<(), NTSTATUS> {
+        let avail = self.len?;
+        if self.ptr.is_null() {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        let Some(end) = byte_offset.checked_add(size_of::<T>()) else {
+            return Err(STATUS_ACCESS_VIOLATION);
+        };
+        if end > avail {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        let p = self.ptr.wrapping_add(byte_offset).cast::<T>();
+        // SAFETY: `[byte_offset, end)` is within `[0, avail)` and `ptr` is non-null.
+        unsafe { write(p, value, self.rq.raw_mode()) }
+    }
+
+    /// Fault-protected copy of `src` at offset 0 (bounds-checked).
+    #[inline]
+    pub fn copy_from_slice(&mut self, src: &[u8]) -> Result<(), NTSTATUS> {
+        self.write_slice_at(0, src)
+    }
+
+    /// Fault-protected copy of `src` at `byte_offset` bytes (bounds-checked).
+    #[inline]
+    pub fn write_slice_at(&mut self, byte_offset: usize, src: &[u8]) -> Result<(), NTSTATUS> {
+        let avail = self.len?;
+        if src.is_empty() {
+            return Ok(());
+        }
+        let Some(end) = byte_offset.checked_add(src.len()) else {
+            return Err(STATUS_ACCESS_VIOLATION);
+        };
+        if self.ptr.is_null() || end > avail {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        // SAFETY: `[byte_offset, end)` is within `[0, avail)` and `ptr` is non-null.
+        unsafe { copy_to_caller(self.ptr.wrapping_add(byte_offset), src, self.rq.raw_mode()) }
+    }
+
+    /// Write a `UNICODE_STRING` at offset 0 with inter-field padding deterministically zeroed.
+    #[inline]
+    pub fn write_unicode_string(&mut self, value: UNICODE_STRING) -> Result<(), NTSTATUS> {
+        let avail = self.len?;
+        if self.ptr.is_null() || avail < size_of::<UNICODE_STRING>() {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        // SAFETY: `avail >= size_of::<UNICODE_STRING>()` verified above.
+        unsafe { write_unicode_string(self.ptr.cast(), value, self.rq.raw_mode()) }
+    }
+
+    /// Advance this output buffer forward by `byte_offset` bytes, shrinking `len`.
+    #[inline]
+    pub fn offset(self, byte_offset: usize) -> Result<Self, NTSTATUS> {
+        let avail = self.len?;
+        if byte_offset > avail || (byte_offset > 0 && self.ptr.is_null()) {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        Ok(Self {
+            ptr: self.ptr.wrapping_add(byte_offset),
+            len: Ok(avail - byte_offset),
+            rq: self.rq,
+        })
+    }
+
+    /// Extract raw pointer and checked length for `io::file::Buffer::from_user_out`.
+    #[inline(always)]
+    pub(crate) fn into_raw_parts(self) -> Result<(*mut u8, usize), NTSTATUS> {
+        let len = self.len?;
+        Ok((self.ptr, len))
+    }
+}
+
+/// Scoped, non-`Copy`, length-bounded read-write caller byte buffer (`SVC-6`, `SVC-15`).
+///
+/// Every read/capture method consumes `self` and returns a write-only
+/// [`UserOutBuf<'s>`], preventing double-fetch TOCTOU on in/out buffers.
+pub struct UserInOutBuf<'s> {
+    ptr: *mut u8,
+    len: Result<usize, NTSTATUS>,
+    rq: &'s Requestor<'s>,
+}
+
+#[allow(dead_code)]
+impl<'s> UserInOutBuf<'s> {
+    /// # Safety
+    /// For `KernelMode`, if `len` is `Ok(n)`, `ptr` must be null or readable
+    /// and writable for `n` bytes.
+    #[inline(always)]
+    pub unsafe fn new_result(
+        ptr: *mut u8,
+        len: Result<usize, NTSTATUS>,
+        rq: &'s Requestor<'s>,
+    ) -> Self {
+        Self { ptr, len, rq }
+    }
+
+    #[inline(always)]
+    pub fn is_null(&self) -> bool {
+        self.ptr.is_null()
+    }
+
+    #[inline(always)]
+    pub fn addr(&self) -> usize {
+        self.ptr.addr()
+    }
+
+    #[inline(always)]
+    pub fn len_checked(&self) -> Result<usize, NTSTATUS> {
+        self.len
+    }
+
+    /// Probe `[self, self + len)` for reading with alignment `align`.
+    #[inline]
+    pub fn probe_read(&self, len: usize, align: usize) -> Result<(), NTSTATUS> {
+        let avail = self.len?;
+        if len == 0 {
+            return Ok(());
+        }
+        if self.ptr.is_null() || len > avail {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        probe_read(self.ptr.addr(), len, align, self.rq.raw_mode())
+    }
+
+    /// Downgrade into a write-only [`UserOutBuf<'s>`] without reading.
+    #[inline(always)]
+    pub fn into_out(self) -> UserOutBuf<'s> {
+        UserOutBuf {
+            ptr: self.ptr,
+            len: self.len,
+            rq: self.rq,
+        }
+    }
+
+    /// Consuming single-shot copy of `len` input bytes, returning `(bytes, write_only_out)`.
+    #[inline]
+    pub fn capture_for_write(self, len: usize) -> Result<(Vec<u8>, UserOutBuf<'s>), NTSTATUS> {
+        let avail = self.len?;
+        let bytes = if len == 0 {
+            Vec::new()
+        } else {
+            if self.ptr.is_null() || len > avail {
+                return Err(STATUS_ACCESS_VIOLATION);
+            }
+            // SAFETY: bounds checked; probed/fault-copied for user.
+            unsafe { capture_bytes(self.ptr.cast_const(), len, self.rq.raw_mode()) }?
+        };
+        Ok((bytes, self.into_out()))
+    }
+
+    /// Consuming single-shot copy of the entire buffer, returning `(bytes, write_only_out)`.
+    #[inline]
+    pub fn capture_all_for_write(self) -> Result<(Vec<u8>, UserOutBuf<'s>), NTSTATUS> {
+        let avail = self.len?;
+        self.capture_for_write(avail)
+    }
+
+    /// Consuming single-shot copy into `dst`, returning a write-only [`UserOutBuf<'s>`].
+    #[inline]
+    pub fn copy_to_slice_for_write(self, dst: &mut [u8]) -> Result<UserOutBuf<'s>, NTSTATUS> {
+        let avail = self.len?;
+        if !dst.is_empty() {
+            if self.ptr.is_null() || dst.len() > avail {
+                return Err(STATUS_ACCESS_VIOLATION);
+            }
+            // SAFETY: bounds checked; probed/fault-copied for user.
+            unsafe { copy_from_caller(dst, self.ptr.cast_const(), self.rq.raw_mode()) }?;
+        }
+        Ok(self.into_out())
+    }
+
+    /// Consuming single-fetch read of `T` at offset 0, returning `(val, write_only_out)`.
+    #[inline]
+    pub fn read_for_write<T: FromBytes>(self) -> Result<(T, UserOutBuf<'s>), NTSTATUS> {
+        let avail = self.len?;
+        if self.ptr.is_null() || size_of::<T>() > avail {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        // SAFETY: bounds checked; probed/fault-copied for user.
+        let val = unsafe { read(self.ptr.cast::<T>(), self.rq.raw_mode()) }?;
+        Ok((val, self.into_out()))
+    }
+
+    /// Consuming single-fetch read of `T` at offset 0 when no write-back is needed.
+    #[inline]
+    pub fn read<T: FromBytes>(self) -> Result<T, NTSTATUS> {
+        self.read_for_write().map(|(v, _)| v)
+    }
+
+    /// Consuming capture of a `UNICODE_STRING` stored at offset 0.
+    #[inline]
+    pub fn capture_unicode_string(self) -> Result<Vec<u16>, NTSTATUS> {
+        let avail = self.len?;
+        if self.ptr.is_null() || avail < size_of::<UNICODE_STRING>() {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        // SAFETY: `avail >= size_of::<UNICODE_STRING>()` verified above.
+        unsafe { capture_unicode_string(self.ptr.cast(), self.rq.raw_mode()) }
+    }
+}
+
+/// Specification for a header-counted caller buffer whose length is derived
+/// from a single read of `Self::Header` at the syscall boundary (`SVC-5`).
+pub trait CountedSpec {
+    type Header: FromBytes + Copy;
+    /// Byte offset from the structure start to the variable trailing payload.
+    const TAIL_OFFSET: usize;
+    /// Compute the trailing byte count after `TAIL_OFFSET` from the captured header.
+    fn tail_len(hdr: &Self::Header) -> Result<usize, NTSTATUS>;
+}
+
+/// `TOKEN_GROUPS`: `GroupCount: u32`, 4-byte pad, `[SID_AND_ATTRIBUTES; GroupCount]`.
+pub struct TokenGroupsSpec;
+impl CountedSpec for TokenGroupsSpec {
+    type Header = u32;
+    const TAIL_OFFSET: usize = 8;
+    #[inline]
+    fn tail_len(count: &u32) -> Result<usize, NTSTATUS> {
+        (*count as usize)
+            .checked_mul(16)
+            .ok_or(STATUS_INVALID_PARAMETER)
+    }
+}
+
+/// `TOKEN_PRIVILEGES`: `PrivilegeCount: u32`, `[LUID_AND_ATTRIBUTES; PrivilegeCount]`.
+pub struct TokenPrivilegesSpec;
+impl CountedSpec for TokenPrivilegesSpec {
+    type Header = u32;
+    const TAIL_OFFSET: usize = 4;
+    #[inline]
+    fn tail_len(count: &u32) -> Result<usize, NTSTATUS> {
+        (*count as usize)
+            .checked_mul(12)
+            .ok_or(STATUS_INVALID_PARAMETER)
+    }
+}
+
+/// `PRIVILEGE_SET` leading header (`PrivilegeCount: u32`, `Control: u32`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PrivilegeSetHeader {
+    pub privilege_count: u32,
+    pub control: u32,
+}
+
+// SAFETY: two `u32` fields, zero padding, all bit patterns valid.
+unsafe impl FromBytes for PrivilegeSetHeader {}
+
+/// `PRIVILEGE_SET`: `(PrivilegeCount, Control)`, `[LUID_AND_ATTRIBUTES; PrivilegeCount]`.
+pub struct PrivilegeSetSpec;
+impl CountedSpec for PrivilegeSetSpec {
+    type Header = PrivilegeSetHeader;
+    const TAIL_OFFSET: usize = 8;
+    #[inline]
+    fn tail_len(hdr: &PrivilegeSetHeader) -> Result<usize, NTSTATUS> {
+        (hdr.privilege_count as usize)
+            .checked_mul(12)
+            .ok_or(STATUS_INVALID_PARAMETER)
+    }
+}
+
+/// `PS_ATTRIBUTE_LIST`: `TotalLength: usize`, trailing `PS_ATTRIBUTE` entries.
+pub struct PsAttrListSpec;
+impl CountedSpec for PsAttrListSpec {
+    type Header = usize;
+    const TAIL_OFFSET: usize = size_of::<usize>();
+    #[inline]
+    fn tail_len(total: &usize) -> Result<usize, NTSTATUS> {
+        total
+            .checked_sub(Self::TAIL_OFFSET)
+            .ok_or(STATUS_INVALID_PARAMETER)
+    }
+}
+
+/// `RTL_USER_PROCESS_PARAMETERS`: `MaximumLength: u32`, trailing parameter block.
+pub struct ProcessParamsSpec;
+impl CountedSpec for ProcessParamsSpec {
+    type Header = u32;
+    const TAIL_OFFSET: usize = size_of::<u32>();
+    #[inline]
+    fn tail_len(max_len: &u32) -> Result<usize, NTSTATUS> {
+        const MIN_LEN: usize = size_of::<nk_ntabi::user::RTL_USER_PROCESS_PARAMETERS>();
+        let raw = *max_len as usize;
+        if raw < MIN_LEN {
+            return Err(STATUS_INFO_LENGTH_MISMATCH);
+        }
+        Ok(raw - Self::TAIL_OFFSET)
+    }
+}
+
+/// Single-fetch header-counted caller input buffer (`SVC-5`).
+///
+/// The syscall thunk reads `S::Header` ONCE and stores the result inside
+/// `UserCounted`. The service consumes `self` to copy only the trailing payload
+/// bytes, so the leading count/length can never be double-fetched or race
+/// between bounds calculation and payload parsing.
+pub struct UserCounted<'s, S: CountedSpec> {
+    ptr: *const u8,
+    header: Result<Option<(S::Header, usize)>, NTSTATUS>,
+    rq: &'s Requestor<'s>,
+}
+
+#[allow(dead_code)]
+impl<'s, S: CountedSpec> UserCounted<'s, S> {
+    /// Capture `S::Header` once at the syscall thunk and compute `tail_len`.
+    ///
+    /// # Safety
+    /// For `KernelMode`, `ptr` must be null or point to a valid `S` structure.
+    #[inline]
+    pub unsafe fn from_raw(ptr: *const u8, rq: &'s Requestor<'s>) -> Self {
+        let header = if ptr.is_null() {
+            Ok(None)
+        } else {
+            // SAFETY: per the contract; fault-protected for `UserMode`.
+            unsafe { read::<S::Header>(ptr.cast(), rq.raw_mode()) }.and_then(|h| {
+                let tail = S::tail_len(&h)?;
+                Ok(Some((h, tail)))
+            })
+        };
+        Self { ptr, header, rq }
+    }
+
+    #[inline(always)]
+    pub const fn null(rq: &'s Requestor<'s>) -> Self {
+        Self {
+            ptr: core::ptr::null(),
+            header: Ok(None),
+            rq,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_null(&self) -> bool {
+        self.ptr.is_null()
+    }
+
+    #[inline(always)]
+    pub fn addr(&self) -> usize {
+        self.ptr.addr()
+    }
+
+    /// Return the already-captured header without re-reading caller memory.
+    #[inline]
+    pub fn header(&self) -> Result<Option<S::Header>, NTSTATUS> {
+        self.header.map(|opt| opt.map(|(h, _)| h))
+    }
+
+    /// Consume `self` and copy the trailing payload bytes `[TAIL_OFFSET..TAIL_OFFSET+tail_len]`
+    /// once, enforcing `tail_len <= max_tail` (returning `too_big` if exceeded).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn capture_tail_capped(
+        self,
+        max_tail: usize,
+        too_big: NTSTATUS,
+    ) -> Result<Option<(S::Header, Vec<u8>)>, NTSTATUS> {
+        let Some((hdr, tail_len)) = self.header? else {
+            return Ok(None);
+        };
+        if tail_len > max_tail {
+            return Err(too_big);
+        }
+        let tail = if tail_len == 0 {
+            Vec::new()
+        } else {
+            let tail_ptr = self.ptr.wrapping_add(S::TAIL_OFFSET);
+            // SAFETY: `hdr` and `tail_len` were validated above; probed/fault-copied for user.
+            unsafe { capture_bytes(tail_ptr, tail_len, self.rq.raw_mode()) }?
+        };
+        Ok(Some((hdr, tail)))
+    }
+}
+
+/// Single-fetch header-counted caller in/out buffer (e.g. `NtPrivilegeCheck`'s
+/// `PRIVILEGE_SET`, `SVC-5`).
+pub struct UserCountedInOut<'s, S: CountedSpec> {
+    ptr: *mut u8,
+    header: Result<Option<(S::Header, usize)>, NTSTATUS>,
+    rq: &'s Requestor<'s>,
+}
+
+#[allow(dead_code)]
+impl<'s, S: CountedSpec> UserCountedInOut<'s, S> {
+    /// # Safety
+    /// For `KernelMode`, `ptr` must be null or point to a valid mutable `S` structure.
+    #[inline]
+    pub unsafe fn from_raw(ptr: *mut u8, rq: &'s Requestor<'s>) -> Self {
+        let header = if ptr.is_null() {
+            Ok(None)
+        } else {
+            // SAFETY: per the contract; fault-protected for `UserMode`.
+            unsafe { read::<S::Header>(ptr.cast(), rq.raw_mode()) }.and_then(|h| {
+                let tail = S::tail_len(&h)?;
+                Ok(Some((h, tail)))
+            })
+        };
+        Self { ptr, header, rq }
+    }
+
+    /// Consume `self`, copy the trailing payload bytes once, and return a
+    /// write-only [`UserOutBuf<'s>`] covering the trailing payload for write-back.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn capture_tail_for_write(
+        self,
+        max_tail: usize,
+        too_big: NTSTATUS,
+    ) -> Result<Option<(S::Header, Vec<u8>, UserOutBuf<'s>)>, NTSTATUS> {
+        let Some((hdr, tail_len)) = self.header? else {
+            return Ok(None);
+        };
+        if tail_len > max_tail {
+            return Err(too_big);
+        }
+        let tail_ptr = self.ptr.wrapping_add(S::TAIL_OFFSET);
+        let tail = if tail_len == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: `hdr` and `tail_len` validated above; probed/fault-copied for user.
+            unsafe { capture_bytes(tail_ptr.cast_const(), tail_len, self.rq.raw_mode()) }?
+        };
+        let out = UserOutBuf {
+            ptr: tail_ptr,
+            len: Ok(tail_len),
+            rq: self.rq,
+        };
+        Ok(Some((hdr, tail, out)))
+    }
+}
+
+#[allow(dead_code)]
+impl<'s> UserCounted<'s, TokenGroupsSpec> {
+    /// Single-fetch capture of `TOKEN_GROUPS`: reuses the thunk's captured
+    /// `GroupCount`, copies `[8..8 + count * 16]` once, and returns each
+    /// `SID_AND_ATTRIBUTES` wrapped in [`Captured`] for typed `nested!` SID capture.
+    pub fn capture_entries(
+        self,
+        max_count: usize,
+    ) -> Result<Option<Vec<Captured<nk_ntabi::se::SID_AND_ATTRIBUTES>>>, NTSTATUS> {
+        let mode = self.rq.mode();
+        let Some((count, tail)) = self.capture_tail_capped(
+            max_count * size_of::<nk_ntabi::se::SID_AND_ATTRIBUTES>(),
+            STATUS_INVALID_PARAMETER,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Ok(mut out) = crate::rt::try_vec_with_capacity(count as usize) else {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        };
+        for chunk in tail
+            .as_chunks::<{ size_of::<nk_ntabi::se::SID_AND_ATTRIBUTES>() }>()
+            .0
+        {
+            // SAFETY: `SID_AND_ATTRIBUTES: FromBytes`; `chunk` has exact size.
+            let val = unsafe {
+                core::ptr::read_unaligned(chunk.as_ptr().cast::<nk_ntabi::se::SID_AND_ATTRIBUTES>())
+            };
+            out.push(Captured { val, mode });
+        }
+        Ok(Some(out))
+    }
+}
+
+#[allow(dead_code)]
+impl<'s> UserCounted<'s, TokenPrivilegesSpec> {
+    /// Single-fetch capture of `TOKEN_PRIVILEGES`: reuses the thunk's captured
+    /// `PrivilegeCount` and copies `[4..4 + count * 12]` once.
+    pub fn capture_entries(
+        self,
+        max_count: usize,
+    ) -> Result<Option<Vec<nk_ntabi::se::LUID_AND_ATTRIBUTES>>, NTSTATUS> {
+        let Some((count, tail)) = self.capture_tail_capped(
+            max_count * size_of::<nk_ntabi::se::LUID_AND_ATTRIBUTES>(),
+            STATUS_INVALID_PARAMETER,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Ok(mut out) = crate::rt::try_vec_with_capacity(count as usize) else {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        };
+        for chunk in tail
+            .as_chunks::<{ size_of::<nk_ntabi::se::LUID_AND_ATTRIBUTES>() }>()
+            .0
+        {
+            // SAFETY: `LUID_AND_ATTRIBUTES: FromBytes`; `chunk` has exact size.
+            let val = unsafe {
+                core::ptr::read_unaligned(
+                    chunk.as_ptr().cast::<nk_ntabi::se::LUID_AND_ATTRIBUTES>(),
+                )
+            };
+            out.push(val);
+        }
+        Ok(Some(out))
+    }
+}
+
+#[allow(dead_code)]
+impl<'s> UserCountedInOut<'s, PrivilegeSetSpec> {
+    /// Single-fetch capture of `PRIVILEGE_SET`: reuses the thunk's captured
+    /// `(PrivilegeCount, Control)`, copies the trailing `LUID_AND_ATTRIBUTES`
+    /// array once, and returns a write-only [`UserOutBuf`] covering the array.
+    #[allow(clippy::type_complexity)]
+    pub fn capture_entries_for_write(
+        self,
+        max_count: usize,
+    ) -> Result<
+        Option<(
+            PrivilegeSetHeader,
+            Vec<nk_ntabi::se::LUID_AND_ATTRIBUTES>,
+            UserOutBuf<'s>,
+        )>,
+        NTSTATUS,
+    > {
+        let Some((hdr, tail, out_buf)) = self.capture_tail_for_write(
+            max_count * size_of::<nk_ntabi::se::LUID_AND_ATTRIBUTES>(),
+            STATUS_INVALID_PARAMETER,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Ok(mut entries) = crate::rt::try_vec_with_capacity(hdr.privilege_count as usize) else {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        };
+        for chunk in tail
+            .as_chunks::<{ size_of::<nk_ntabi::se::LUID_AND_ATTRIBUTES>() }>()
+            .0
+        {
+            // SAFETY: `LUID_AND_ATTRIBUTES: FromBytes`; `chunk` has exact size.
+            let val = unsafe {
+                core::ptr::read_unaligned(
+                    chunk.as_ptr().cast::<nk_ntabi::se::LUID_AND_ATTRIBUTES>(),
+                )
+            };
+            entries.push(val);
+        }
+        Ok(Some((hdr, entries, out_buf)))
+    }
+}
+
+#[allow(dead_code)]
+impl<'s> UserCounted<'s, PsAttrListSpec> {
+    /// Single-fetch capture of `PS_ATTRIBUTE_LIST`: reuses the thunk's captured
+    /// `TotalLength`, copies the trailing `A` (`PS_ATTRIBUTE`) array once, and
+    /// returns each entry wrapped in [`Captured<A>`].
+    pub fn capture_attributes<A: FromBytes>(
+        self,
+        max_total: usize,
+    ) -> Result<Option<Vec<Captured<A>>>, NTSTATUS> {
+        let mode = self.rq.mode();
+        let Some((_total, tail)) = self.capture_tail_capped(
+            max_total.saturating_sub(PsAttrListSpec::TAIL_OFFSET),
+            STATUS_INVALID_PARAMETER,
+        )?
+        else {
+            return Ok(None);
+        };
+        let count = tail.len() / size_of::<A>();
+        let Ok(mut out) = crate::rt::try_vec_with_capacity(count) else {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        };
+        for i in 0..count {
+            let off = i * size_of::<A>();
+            // SAFETY: `A: FromBytes`; `off + size_of::<A>() <= tail.len()`.
+            let val = unsafe { core::ptr::read_unaligned(tail.as_ptr().add(off).cast::<A>()) };
+            out.push(Captured { val, mode });
+        }
+        Ok(Some(out))
+    }
+}
+
+#[allow(dead_code)]
+impl<'s> UserCounted<'s, ProcessParamsSpec> {
+    /// Single-fetch capture of `RTL_USER_PROCESS_PARAMETERS`: reuses the
+    /// thunk's captured `MaximumLength: u32`, copies `[4..max_len]` once, and
+    /// returns the complete contiguous byte image `[0..max_len]` (with bytes
+    /// `0..4` stamped from the captured `MaximumLength`).
+    pub fn capture_full(self, max_bytes: usize) -> Result<Option<Vec<u8>>, NTSTATUS> {
+        let Some((max_len, tail)) = self.capture_tail_capped(
+            max_bytes.saturating_sub(ProcessParamsSpec::TAIL_OFFSET),
+            STATUS_INVALID_PARAMETER,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Ok(mut full) = crate::rt::try_vec_with_capacity::<u8>(max_len as usize) else {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        };
+        full.extend_from_slice(&max_len.to_le_bytes());
+        full.extend_from_slice(&tail);
+        Ok(Some(full))
+    }
+}
+
 #[cfg(feature = "selftest")]
 /// Exercise `capture` with a mapped user page, invalid/kernel pointers,
 /// misalignment, `UNICODE_STRING`, and `OBJECT_ATTRIBUTES`.
@@ -2330,19 +3615,27 @@ pub fn self_test() -> Result<(), &'static str> {
                 "CallerOut::null(KERNEL_MODE).probe_write() did not return STATUS_ACCESS_VIOLATION",
             );
         }
+        // SAFETY: selftest passes kernel stack locals only.
+        let rq_kernel = unsafe { Requestor::kernel() };
         let tiny_max_len: u32 = 4;
         // SAFETY: `tiny_max_len` is a live readable u32 header.
-        if unsafe { read_process_params_len((&raw const tiny_max_len).cast(), KERNEL_MODE) }
-            != Err(STATUS_INFO_LENGTH_MISMATCH)
-        {
-            return Err("read_process_params_len did not reject undersized MaximumLength");
+        let tiny_pp = unsafe {
+            UserCounted::<ProcessParamsSpec>::from_raw((&raw const tiny_max_len).cast(), &rq_kernel)
+        };
+        if tiny_pp.capture_full(usize::MAX) != Err(STATUS_INFO_LENGTH_MISMATCH) {
+            return Err("UserCounted::<ProcessParamsSpec> did not reject undersized MaximumLength");
         }
-        let big_group_count: u32 = 5000;
-        // SAFETY: `big_group_count` is a live readable u32 header.
-        if unsafe { read_token_array_len((&raw const big_group_count).cast(), 8, 16, KERNEL_MODE) }
-            != Ok(8 + 5000 * 16)
-        {
-            return Err("read_token_array_len silently capped GroupCount=5000 at 64 KiB");
+        let overflow_group_count: u32 = u32::MAX;
+        // SAFETY: `overflow_group_count` is a live readable u32 header; count exceeds max_entries
+        // without reading past the header.
+        let big_tg = unsafe {
+            UserCounted::<TokenGroupsSpec>::from_raw(
+                (&raw const overflow_group_count).cast(),
+                &rq_kernel,
+            )
+        };
+        if big_tg.capture_entries(64).err() != Some(STATUS_INVALID_PARAMETER) {
+            return Err("UserCounted::<TokenGroupsSpec> did not enforce max_entries bound");
         }
         // SAFETY: `unmapped` is a non-null unmapped user pointer; UserMode probe rejects it.
         if unsafe { read_len_u32(unmapped, USER_MODE) } != Err(STATUS_ACCESS_VIOLATION) {
@@ -2374,11 +3667,15 @@ pub fn self_test() -> Result<(), &'static str> {
             ptr: core::ptr::null(),
             mode: KERNEL_MODE,
         };
+        let null_user_sd = UserSelfDelimited {
+            ptr: core::ptr::null(),
+            rq: &rq_kernel,
+        };
         if null_sd.capture_sid().is_ok()
             || null_sd.capture_acl().is_ok()
-            || null_sd.capture_sd().is_ok()
+            || null_user_sd.capture_sd().is_ok()
         {
-            return Err("CallerSelfDelimited::null(KERNEL_MODE) accepted null pointer");
+            return Err("CallerSelfDelimited/UserSelfDelimited::null accepted null pointer");
         }
         Ok(())
     })();

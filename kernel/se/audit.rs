@@ -419,62 +419,71 @@ pub extern "C" fn SeAuditingFileEventsWithContext(
 /// calls these services while impersonating an unprivileged client, so the
 /// kernel checks `SeAuditPrivilege` against the server process's primary token
 /// rather than the client's impersonation token.
-pub(super) fn check_audit_privilege() -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    if crate::svc::capture::is_user(mode) {
+pub(super) fn check_audit_privilege(
+    rq: &crate::svc::capture::Requestor<'_>,
+) -> Result<(), NTSTATUS> {
+    if rq.is_user() {
         let held = crate::ps::process::CurrentProcess::get()
             .and_then(|p| p.primary_token())
             .is_some_and(|tok| tok.privilege_enabled(nk_se::token::SE_AUDIT_PRIVILEGE));
         if !held {
-            return nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD;
+            return Err(nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD);
         }
     }
-    STATUS_SUCCESS
+    Ok(())
 }
 
 /// `NtCloseObjectAuditAlarm`: emit a close-object audit alarm if auditing is
 /// active. Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while
 /// auditing is off.
-pub fn NtCloseObjectAuditAlarm(
+pub fn close_object_audit_alarm(
+    rq: &crate::svc::capture::Requestor<'_>,
     _subsystem_name: crate::svc::capture::Unsupported,
     _handle_id: crate::svc::capture::UserVa,
     _generate_on_close: u8,
-) -> NTSTATUS {
-    check_audit_privilege()
+) -> Result<NTSTATUS, NTSTATUS> {
+    check_audit_privilege(rq)?;
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtDeleteObjectAuditAlarm`: emit a delete-object audit alarm if auditing is
 /// active. Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while
 /// auditing is off.
-pub fn NtDeleteObjectAuditAlarm(
+pub fn delete_object_audit_alarm(
+    rq: &crate::svc::capture::Requestor<'_>,
     _subsystem_name: crate::svc::capture::Unsupported,
     _handle_id: crate::svc::capture::UserVa,
     _generate_on_close: u8,
-) -> NTSTATUS {
-    check_audit_privilege()
+) -> Result<NTSTATUS, NTSTATUS> {
+    check_audit_privilege(rq)?;
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtPrivilegeObjectAuditAlarm`: emit a privilege-use-on-object audit alarm.
 /// Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while auditing is off.
-pub fn NtPrivilegeObjectAuditAlarm(
+pub fn privilege_object_audit_alarm(
+    rq: &crate::svc::capture::Requestor<'_>,
     _subsystem_name: crate::svc::capture::Unsupported,
     _handle_id: crate::svc::capture::UserVa,
     _client_token: nk_ntabi::ob::Handle,
     _desired_access: u32,
     _privileges: crate::svc::capture::Unsupported,
     _access_granted: u8,
-) -> NTSTATUS {
-    check_audit_privilege()
+) -> Result<NTSTATUS, NTSTATUS> {
+    check_audit_privilege(rq)?;
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtPrivilegedServiceAuditAlarm`: emit a privileged-service audit alarm.
 /// Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while auditing is off.
-pub fn NtPrivilegedServiceAuditAlarm(
+pub fn privileged_service_audit_alarm(
+    rq: &crate::svc::capture::Requestor<'_>,
     _subsystem_name: crate::svc::capture::Unsupported,
     _service_name: crate::svc::capture::Unsupported,
     _client_token: nk_ntabi::ob::Handle,
     _privileges: crate::svc::capture::Unsupported,
     _access_granted: u8,
-) -> NTSTATUS {
-    check_audit_privilege()
+) -> Result<NTSTATUS, NTSTATUS> {
+    check_audit_privilege(rq)?;
+    Ok(STATUS_SUCCESS)
 }

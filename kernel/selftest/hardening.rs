@@ -94,7 +94,7 @@ mod x64 {
     use crate::ke::{thread, wait};
     use crate::mm;
     use crate::ob::{handle, object};
-    use crate::ps::{info as ps_info, process, user as ps_user};
+    use crate::ps::{process, user as ps_user};
     use crate::rt;
     use crate::svc::{self, zw};
     use alloc::vec::Vec;
@@ -340,7 +340,7 @@ mod x64 {
             }
             // SAFETY: reading handle written above.
             let th_h = unsafe { th_h_slot.read() };
-            let st_term = as_user_mode(|| crate::ps::NtTerminateThread(th_h, 0));
+            let st_term = as_user_mode(|| crate::svc::nt::NtTerminateThread(th_h, 0));
             let _ = as_user_mode(|| crate::ps::NtClose(th_h));
             if st_term != STATUS_ACCESS_DENIED {
                 return Err(
@@ -2628,7 +2628,7 @@ nk_harden_ss_end:
         // Call `NtTerminateProcess(NULL, 0x1234)` while attached to `child`.
         // SAFETY: attaching to `child`.
         unsafe { process::KeStackAttachProcess(child.cast(), apc.as_mut_ptr()) };
-        let st_null = ps_info::NtTerminateProcess(nk_ntabi::ob::Handle::NULL, 0x1234);
+        let st_null = crate::svc::nt::NtTerminateProcess(nk_ntabi::ob::Handle::NULL, 0x1234);
         // SAFETY: detaching from `child`.
         unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
 
@@ -3652,8 +3652,6 @@ nk_harden_ss_end:
     ///     - `NtCreateUserProcess` enforces `PROCESS_CREATE_PROCESS`,
     ///       `TOKEN_ASSIGN_PRIMARY`, and `JOB_OBJECT_ASSIGN_PROCESS`.
     pub fn check_process_job_session_hardening() -> Result<(), &'static str> {
-        use crate::ps::job;
-
         with_attached_proc(b"pjs-hard", |parent_proc| {
             let ubuf = alloc_user_buf(4096)?;
 
@@ -3688,13 +3686,16 @@ nk_harden_ss_end:
                 return Err("NtQueryInformationJobObject failed on QUERY handle");
             }
             let st_assign_deny = as_user_mode(|| {
-                job::NtAssignProcessToJobObject(job_q_h, nk_ntabi::ob::Handle::CURRENT_PROCESS)
+                crate::svc::nt::NtAssignProcessToJobObject(
+                    job_q_h,
+                    nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                )
             });
             let st_set_deny = as_user_mode(|| {
                 // SAFETY: `acct_buf` is mapped user memory.
                 unsafe { crate::svc::nt::NtSetInformationJobObject(job_q_h, 4, acct_buf, 4) }
             });
-            let st_term_deny = as_user_mode(|| job::NtTerminateJobObject(job_q_h, 0));
+            let st_term_deny = as_user_mode(|| crate::svc::nt::NtTerminateJobObject(job_q_h, 0));
             if st_assign_deny != STATUS_ACCESS_DENIED
                 || st_set_deny != STATUS_ACCESS_DENIED
                 || st_term_deny != STATUS_ACCESS_DENIED
@@ -3735,10 +3736,11 @@ nk_harden_ss_end:
                     return Err("open SYNCHRONIZE process handle failed");
                 }
             };
-            let st_in_job_bad_proc =
-                as_user_mode(|| job::NtIsProcessInJob(sync_proc_h, nk_ntabi::ob::Handle::NULL));
+            let st_in_job_bad_proc = as_user_mode(|| {
+                crate::svc::nt::NtIsProcessInJob(sync_proc_h, nk_ntabi::ob::Handle::NULL)
+            });
             let st_in_job_bad_job = as_user_mode(|| {
-                job::NtIsProcessInJob(nk_ntabi::ob::Handle::CURRENT_PROCESS, sync_job_h)
+                crate::svc::nt::NtIsProcessInJob(nk_ntabi::ob::Handle::CURRENT_PROCESS, sync_job_h)
             });
             let _ = handle::close_for(sync_proc_h.as_u64(), nk_ob::handles::Mode::User);
             let _ = handle::close_for(sync_job_h.as_u64(), nk_ob::handles::Mode::User);
@@ -3795,7 +3797,10 @@ nk_harden_ss_end:
             }
             .map_err(|_| "open query child handle failed")?;
             let st_ch_deny = as_user_mode(|| {
-                job::NtAssignProcessToJobObject(job_a_h, nk_ntabi::ob::Handle::from_u64(ch_q_h))
+                crate::svc::nt::NtAssignProcessToJobObject(
+                    job_a_h,
+                    nk_ntabi::ob::Handle::from_u64(ch_q_h),
+                )
             });
 
             // Open a full handle to `child` and assign to Job A (succeeds), then
@@ -3814,18 +3819,28 @@ nk_harden_ss_end:
             }
             .map_err(|_| "open all child handle failed")?;
             let st_ass_a = as_user_mode(|| {
-                job::NtAssignProcessToJobObject(job_a_h, nk_ntabi::ob::Handle::from_u64(ch_all_h))
+                crate::svc::nt::NtAssignProcessToJobObject(
+                    job_a_h,
+                    nk_ntabi::ob::Handle::from_u64(ch_all_h),
+                )
             });
             let st_ass_b = as_user_mode(|| {
-                job::NtAssignProcessToJobObject(job_b_h, nk_ntabi::ob::Handle::from_u64(ch_all_h))
+                crate::svc::nt::NtAssignProcessToJobObject(
+                    job_b_h,
+                    nk_ntabi::ob::Handle::from_u64(ch_all_h),
+                )
             });
 
             // Terminate Job A via `NtTerminateJobObject` (pins member `ObRef`s under lock),
             // then verify assigning the now-terminated child to Job B fails with
             // `STATUS_PROCESS_IS_TERMINATING`.
-            let st_term_a = as_user_mode(|| job::NtTerminateJobObject(job_a_h, STATUS_SUCCESS));
+            let st_term_a =
+                as_user_mode(|| crate::svc::nt::NtTerminateJobObject(job_a_h, STATUS_SUCCESS));
             let st_ass_dead = as_user_mode(|| {
-                job::NtAssignProcessToJobObject(job_b_h, nk_ntabi::ob::Handle::from_u64(ch_all_h))
+                crate::svc::nt::NtAssignProcessToJobObject(
+                    job_b_h,
+                    nk_ntabi::ob::Handle::from_u64(ch_all_h),
+                )
             });
 
             // 3. Session token isolation: changing child's token session ID to 7
@@ -4407,7 +4422,7 @@ nk_harden_ss_end:
             // SAFETY: mapped user slot.
             let job_h = unsafe { job_slot.read() };
             let st_assign = as_user_mode(|| {
-                crate::ps::job::NtAssignProcessToJobObject(
+                crate::svc::nt::NtAssignProcessToJobObject(
                     job_h,
                     nk_ntabi::ob::Handle::CURRENT_PROCESS,
                 )

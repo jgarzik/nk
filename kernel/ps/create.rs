@@ -129,11 +129,12 @@ pub struct CapturedParams {
     pub show_window_flags: u32,
 }
 
-/// Read a UTF-16 `UNICODE_STRING` embedded inside `params` at `field_off`
-/// (handling both normalized absolute pointers and denormalized offsets relative
-/// to `params`).
+/// Read a UTF-16 `UNICODE_STRING` embedded inside `raw_block` (handling both
+/// normalized absolute pointers and denormalized offsets relative to the
+/// single-fetched `RTL_USER_PROCESS_PARAMETERS` block).
 fn read_param_string(
-    params: capture::CallerInBuf,
+    raw_block: &[u8],
+    rq: &capture::Requestor<'_>,
     normalized: bool,
     us: UNICODE_STRING,
 ) -> Result<Vec<u16>, NTSTATUS> {
@@ -144,36 +145,50 @@ fn read_param_string(
     if units > 32768 {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    // SAFETY: `us.Length` (`units * 2`) and `us.Buffer` come from the single
-    // captured `RTL_USER_PROCESS_PARAMETERS` snapshot (`SVC-4`).
-    let raw = unsafe { params.rel_or_abs_in_buf(us.Buffer.addr(), normalized, units * 2) }?
-        .capture_bytes(units * 2)?;
+    let byte_len = units * 2;
     let mut out = crate::rt::try_vec_with_capacity::<u16>(units + 1)?;
-    for c in raw.as_chunks::<2>().0 {
-        out.push(u16::from_le_bytes(*c));
+    if normalized {
+        // SAFETY: `us.Buffer` and `us.Length` came from the single-fetched
+        // `RTL_USER_PROCESS_PARAMETERS` snapshot; probed/fault-copied for `UserMode`.
+        let raw = unsafe { capture::capture_bytes(us.Buffer.cast(), byte_len, rq.raw_mode()) }?;
+        for c in raw.as_chunks::<2>().0 {
+            out.push(u16::from_le_bytes(*c));
+        }
+    } else {
+        let off = us.Buffer.addr();
+        let end = off.checked_add(byte_len).ok_or(STATUS_ACCESS_VIOLATION)?;
+        let slice = raw_block.get(off..end).ok_or(STATUS_ACCESS_VIOLATION)?;
+        for c in slice.as_chunks::<2>().0 {
+            out.push(u16::from_le_bytes(*c));
+        }
     }
     out.push(0);
     Ok(out)
 }
 
-/// Capture caller's `RTL_USER_PROCESS_PARAMETERS` including strings and environment.
-fn capture_process_params(
-    params: capture::CallerInBuf,
-) -> Result<Option<CapturedParams>, NTSTATUS> {
-    if params.is_null() {
-        return Ok(None);
+/// Parse a single-fetched `RTL_USER_PROCESS_PARAMETERS` byte block into its
+/// header copy and captured strings/environment (`SVC-5`).
+fn capture_process_params_bytes(
+    raw_block: &[u8],
+    rq: &capture::Requestor<'_>,
+) -> Result<(RTL_USER_PROCESS_PARAMETERS, CapturedParams), NTSTATUS> {
+    if raw_block.len() < size_of::<RTL_USER_PROCESS_PARAMETERS>() {
+        return Err(STATUS_INFO_LENGTH_MISMATCH);
     }
-    let pp = params.read::<RTL_USER_PROCESS_PARAMETERS>()?;
+    // SAFETY: `RTL_USER_PROCESS_PARAMETERS: FromBytes` and `raw_block.len() >= size_of`.
+    let pp = unsafe {
+        core::ptr::read_unaligned(raw_block.as_ptr().cast::<RTL_USER_PROCESS_PARAMETERS>())
+    };
     let normalized = (pp.Flags & RTL_USER_PROC_PARAMS_NORMALIZED) != 0;
 
-    let image_path = read_param_string(params, normalized, pp.ImagePathName)?;
-    let command_line = read_param_string(params, normalized, pp.CommandLine)?;
-    let current_dir = read_param_string(params, normalized, pp.CurrentDirectory.DosPath)?;
-    let dll_path = read_param_string(params, normalized, pp.DllPath)?;
-    let window_title = read_param_string(params, normalized, pp.WindowTitle)?;
-    let desktop_info = read_param_string(params, normalized, pp.DesktopInfo)?;
-    let shell_info = read_param_string(params, normalized, pp.ShellInfo)?;
-    let runtime_data = read_param_string(params, normalized, pp.RuntimeData)?;
+    let image_path = read_param_string(raw_block, rq, normalized, pp.ImagePathName)?;
+    let command_line = read_param_string(raw_block, rq, normalized, pp.CommandLine)?;
+    let current_dir = read_param_string(raw_block, rq, normalized, pp.CurrentDirectory.DosPath)?;
+    let dll_path = read_param_string(raw_block, rq, normalized, pp.DllPath)?;
+    let window_title = read_param_string(raw_block, rq, normalized, pp.WindowTitle)?;
+    let desktop_info = read_param_string(raw_block, rq, normalized, pp.DesktopInfo)?;
+    let shell_info = read_param_string(raw_block, rq, normalized, pp.ShellInfo)?;
+    let runtime_data = read_param_string(raw_block, rq, normalized, pp.RuntimeData)?;
 
     // Capture environment block (double-NUL-terminated UTF-16).
     let mut environment = Vec::new();
@@ -182,28 +197,58 @@ fn capture_process_params(
         let env_abs = normalized || env_raw > 0x10000;
         if pp.EnvironmentSize > 0 && pp.EnvironmentSize <= 256 * 1024 {
             let bytes_len = pp.EnvironmentSize & !1;
-            // SAFETY: `pp.Environment` and `pp.EnvironmentSize` come from the
-            // single captured `RTL_USER_PROCESS_PARAMETERS` snapshot (`SVC-4`).
-            let env_buf = unsafe { params.rel_or_abs_in_buf(env_raw, env_abs, bytes_len) }?;
-            let raw = env_buf.capture_bytes(bytes_len)?;
-            environment.reserve(bytes_len / 2 + 2);
-            for c in raw.as_chunks::<2>().0 {
-                environment.push(u16::from_le_bytes(*c));
-            }
-        } else {
-            // Scan until double-NUL (up to 64 KiB).
-            let max_bytes = if env_abs {
-                64 * 1024
+            if env_abs {
+                // SAFETY: `pp.Environment` and `pp.EnvironmentSize` come from the
+                // single-fetched `RTL_USER_PROCESS_PARAMETERS` snapshot (`SVC-4`).
+                let raw = unsafe {
+                    capture::capture_bytes(
+                        core::ptr::with_exposed_provenance(env_raw),
+                        bytes_len,
+                        rq.raw_mode(),
+                    )
+                }?;
+                environment.reserve(bytes_len / 2 + 2);
+                for c in raw.as_chunks::<2>().0 {
+                    environment.push(u16::from_le_bytes(*c));
+                }
             } else {
-                params.len_checked()?.saturating_sub(env_raw).min(64 * 1024)
-            };
-            // SAFETY: when `EnvironmentSize == 0`, NT's `RTL_USER_PROCESS_PARAMETERS`
-            // contract requires a double-NUL-terminated UTF-16 block (stopped at the
-            // terminator below); `UserMode` reads are probed page-by-page.
-            let env_buf = unsafe { params.rel_or_abs_in_buf(env_raw, env_abs, max_bytes) }?;
+                let end = env_raw
+                    .checked_add(bytes_len)
+                    .ok_or(STATUS_ACCESS_VIOLATION)?;
+                let slice = raw_block.get(env_raw..end).ok_or(STATUS_ACCESS_VIOLATION)?;
+                environment.reserve(bytes_len / 2 + 2);
+                for c in slice.as_chunks::<2>().0 {
+                    environment.push(u16::from_le_bytes(*c));
+                }
+            }
+        } else if env_abs {
+            // Scan until double-NUL (up to 64 KiB) from caller memory.
+            let max_units = (64 * 1024) / size_of::<u16>();
             let mut prev_nul = false;
-            for i in 0..(env_buf.len_checked()? / size_of::<u16>()) {
-                let ch = env_buf.read_at::<u16>(i * size_of::<u16>())?;
+            for i in 0..max_units {
+                let addr = env_raw
+                    .checked_add(i * size_of::<u16>())
+                    .ok_or(STATUS_ACCESS_VIOLATION)?;
+                // SAFETY: `UserMode` reads are probed/fault-protected per `u16`;
+                // `KernelMode` contract requires double-NUL termination.
+                let ch = unsafe {
+                    capture::read::<u16>(core::ptr::with_exposed_provenance(addr), rq.raw_mode())
+                }?;
+                environment.push(ch);
+                if ch == 0 {
+                    if prev_nul || i == 0 {
+                        break;
+                    }
+                    prev_nul = true;
+                } else {
+                    prev_nul = false;
+                }
+            }
+        } else if let Some(slice) = raw_block.get(env_raw..) {
+            let max_bytes = slice.len().min(64 * 1024);
+            let mut prev_nul = false;
+            for (i, c) in slice[..max_bytes].as_chunks::<2>().0.iter().enumerate() {
+                let ch = u16::from_le_bytes(*c);
                 environment.push(ch);
                 if ch == 0 {
                     if prev_nul || i == 0 {
@@ -224,24 +269,39 @@ fn capture_process_params(
         }
     }
 
-    Ok(Some(CapturedParams {
-        image_path,
-        command_line,
-        current_dir,
-        dll_path,
-        window_title,
-        desktop_info,
-        shell_info,
-        runtime_data,
-        environment,
-        std_input: pp.StandardInput,
-        std_output: pp.StandardOutput,
-        std_error: pp.StandardError,
-        console_handle: pp.ConsoleHandle,
-        console_flags: pp.ConsoleFlags,
-        window_flags: pp.WindowFlags,
-        show_window_flags: pp.ShowWindowFlags,
-    }))
+    Ok((
+        pp,
+        CapturedParams {
+            image_path,
+            command_line,
+            current_dir,
+            dll_path,
+            window_title,
+            desktop_info,
+            shell_info,
+            runtime_data,
+            environment,
+            std_input: pp.StandardInput,
+            std_output: pp.StandardOutput,
+            std_error: pp.StandardError,
+            console_handle: pp.ConsoleHandle,
+            console_flags: pp.ConsoleFlags,
+            window_flags: pp.WindowFlags,
+            show_window_flags: pp.ShowWindowFlags,
+        },
+    ))
+}
+
+/// Capture caller's `RTL_USER_PROCESS_PARAMETERS` in a single fetch (`SVC-5`).
+fn capture_process_params(
+    params: capture::UserCounted<'_, capture::ProcessParamsSpec>,
+    rq: &capture::Requestor<'_>,
+) -> Result<Option<CapturedParams>, NTSTATUS> {
+    let Some(raw) = params.capture_full(1024 * 1024)? else {
+        return Ok(None);
+    };
+    let (_, cap) = capture_process_params_bytes(&raw, rq)?;
+    Ok(Some(cap))
 }
 
 /// `PsCaptureUserProcessParameters` (exported by `ntoskrnl.exe` as ordinal `#1`;
@@ -265,26 +325,25 @@ pub unsafe extern "C" fn PsCaptureUserProcessParameters(
         return STATUS_INVALID_PARAMETER;
     }
     let mode = if (in_params.addr() as u64) < crate::mm::user::USER_PROBE_ADDRESS {
-        nk_ntabi::io::USER_MODE
+        capture::PreviousMode::User
     } else {
-        nk_ntabi::io::KERNEL_MODE
+        capture::PreviousMode::Kernel
     };
-    // SAFETY: `in_params` is validated against `mode`; length read from header.
-    let in_len = match unsafe { capture::read_process_params_len(in_params, mode) } {
-        Ok(n) => n,
-        Err(st) => return st,
+    // SAFETY: `mode` matches the address half of `in_params` per the contract.
+    let rq = unsafe { capture::Requestor::from_mode(mode) };
+    // SAFETY: `in_params` is validated against `rq`.
+    let counted = unsafe {
+        capture::UserCounted::<capture::ProcessParamsSpec>::from_raw(in_params.cast(), &rq)
     };
-    // SAFETY: `in_params` is validated against `mode` for `in_len` bytes.
-    let in_buf = unsafe { capture::CallerInBuf::new(in_params.cast(), in_len, mode) };
-    let orig = match in_buf.read::<RTL_USER_PROCESS_PARAMETERS>() {
-        Ok(pp) => pp,
-        Err(st) => return st,
-    };
-    let Some(cap) = (match capture_process_params(in_buf) {
-        Ok(c) => c,
+    let Some(raw) = (match counted.capture_full(1024 * 1024) {
+        Ok(r) => r,
         Err(st) => return st,
     }) else {
         return STATUS_INVALID_PARAMETER;
+    };
+    let (orig, cap) = match capture_process_params_bytes(&raw, &rq) {
+        Ok(pair) => pair,
+        Err(st) => return st,
     };
 
     let header_size = size_of::<RTL_USER_PROCESS_PARAMETERS>().next_multiple_of(8);
@@ -385,72 +444,48 @@ pub unsafe extern "C" fn PsCaptureUserProcessParameters(
 
 /// `NtCreateUserProcess` (slot 200, 11 args / 7 stack).
 #[allow(clippy::too_many_arguments)]
-pub fn create_user_process(
-    process_handle: capture::CallerOut<nk_ntabi::ob::Handle>,
-    thread_handle: capture::CallerOut<nk_ntabi::ob::Handle>,
+pub fn create_user_process<'s>(
+    rq: &'s capture::Requestor<'s>,
+    process_handle: capture::UserOut<'s, nk_ntabi::ob::Handle>,
+    thread_handle: capture::UserOut<'s, nk_ntabi::ob::Handle>,
     process_desired_access: u32,
     thread_desired_access: u32,
-    process_object_attributes: capture::CallerIn<OBJECT_ATTRIBUTES>,
-    thread_object_attributes: capture::CallerIn<OBJECT_ATTRIBUTES>,
+    process_object_attributes: capture::UserIn<'s, OBJECT_ATTRIBUTES>,
+    thread_object_attributes: capture::UserIn<'s, OBJECT_ATTRIBUTES>,
     process_flags: u32,
     thread_flags: u32,
-    process_parameters: capture::CallerInBuf,
-    create_info: capture::CallerOut<PsCreateInfo>,
-    attribute_list: capture::CallerInBuf,
-) -> NTSTATUS {
-    let mode = process_handle.mode();
-    let hmode = capture::handle_mode(mode);
+    process_parameters: capture::UserCounted<'s, capture::ProcessParamsSpec>,
+    create_info: capture::UserOut<'s, PsCreateInfo>,
+    attribute_list: capture::UserCounted<'s, capture::PsAttrListSpec>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    let hmode = rq.handle_mode();
 
-    // Capture optional object attributes for handle inheritance / kernel-handle bits
-    // and explicit process/thread security descriptors (`SEC-7`).
-    let proc_oa = match process_object_attributes.capture_oa() {
-        Ok(o) => o,
-        Err(st) => return st,
-    };
-    let thr_oa = match thread_object_attributes.capture_oa() {
-        Ok(o) => o,
-        Err(st) => return st,
-    };
+    let proc_oa = process_object_attributes.capture_oa()?;
+    let thr_oa = thread_object_attributes.capture_oa()?;
     let proc_oa_attrs = proc_oa.as_ref().map_or(0, |o| o.attributes());
     let thr_oa_attrs = thr_oa.as_ref().map_or(0, |o| o.attributes());
-    // Capture and validate any explicit process/thread SDs up front so invalid
-    // caller descriptors fail before creating process/thread objects (`SEC-7`).
     let proc_assigned_sd = match proc_oa.as_ref() {
-        Some(o) if o.has_security_descriptor() => {
-            match crate::se::assign_created_sd_from_oa(
-                Some(o),
-                false,
-                &crate::ob::object::PROCESS_TYPE.generic_mapping_copy(),
-                capture::PreviousMode::from_raw(mode),
-            ) {
-                Ok(sd) => sd,
-                Err(st) => return st,
-            }
-        }
+        Some(o) if o.has_security_descriptor() => crate::se::assign_created_sd_from_oa(
+            Some(o),
+            false,
+            &crate::ob::object::PROCESS_TYPE.generic_mapping_copy(),
+            rq.mode(),
+        )?,
         _ => None,
     };
     let thr_assigned_sd = match thr_oa.as_ref() {
-        Some(o) if o.has_security_descriptor() => {
-            match crate::se::assign_created_sd_from_oa(
-                Some(o),
-                false,
-                &crate::ob::object::THREAD_TYPE.generic_mapping_copy(),
-                capture::PreviousMode::from_raw(mode),
-            ) {
-                Ok(sd) => sd,
-                Err(st) => return st,
-            }
-        }
+        Some(o) if o.has_security_descriptor() => crate::se::assign_created_sd_from_oa(
+            Some(o),
+            false,
+            &crate::ob::object::THREAD_TYPE.generic_mapping_copy(),
+            rq.mode(),
+        )?,
         _ => None,
     };
 
-    // Capture caller's `RTL_USER_PROCESS_PARAMETERS`.
-    let captured_params = match capture_process_params(process_parameters) {
-        Ok(p) => p,
-        Err(st) => return st,
-    };
+    let captured_params = capture_process_params(process_parameters, rq)?;
 
-    // Parse `PS_ATTRIBUTE_LIST`.
     let mut image_name_nt: Option<String> = None;
     let mut parent_handle: Option<u64> = None;
     let mut token_handle: Option<u64> = None;
@@ -458,54 +493,38 @@ pub fn create_user_process(
     let mut explicit_handles: Vec<u64> = Vec::new();
     let mut has_handle_list = false;
     let mut out_client_id: Option<(
-        capture::CallerOut<CLIENT_ID>,
+        capture::UserOut<'s, CLIENT_ID>,
         usize,
-        capture::CallerOut<usize>,
+        capture::UserOut<'s, usize>,
     )> = None;
     let mut out_teb_addr: Option<(
-        capture::CallerOut<*mut c_void>,
+        capture::UserOut<'s, *mut c_void>,
         usize,
-        capture::CallerOut<usize>,
+        capture::UserOut<'s, usize>,
     )> = None;
     let mut out_image_info: Option<(
-        capture::CallerOut<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>,
+        capture::UserOut<'s, nk_ntabi::mm::SECTION_IMAGE_INFORMATION>,
         usize,
-        capture::CallerOut<usize>,
+        capture::UserOut<'s, usize>,
     )> = None;
 
-    if !attribute_list.is_null() {
-        let total_len = match attribute_list.read::<usize>() {
-            Ok(l) => l,
-            Err(st) => return st,
-        };
-        if total_len < size_of::<usize>() || total_len > 64 * 1024 {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let count = (total_len - size_of::<usize>()) / size_of::<PsAttribute>();
+    if let Some(attrs) = attribute_list.capture_attributes::<PsAttribute>(64 * 1024)? {
         let ret_field = crate::nested_out!(PsAttribute, return_length: *mut usize);
-        for i in 0..count {
-            let entry_off = size_of::<usize>() + i * size_of::<PsAttribute>();
-            let attr = match attribute_list.capture_at::<PsAttribute>(entry_off) {
-                Ok(a) => a,
-                Err(st) => return st,
-            };
+        for attr in attrs {
             let num = attr.attribute & 0xFFFF;
             match num {
                 PS_ATTR_IMAGE_NAME => {
                     if attr.size > 0 && attr.size <= 65536 {
                         // SAFETY: `attr.value` and `attr.size` come from the single
-                        // captured `PsAttribute` snapshot `attr` with tag `PS_ATTR_IMAGE_NAME` (`SVC-4`).
-                        let bytes = match unsafe {
-                            attr.nested_in_buf(
+                        // captured `PsAttribute` snapshot `attr` with tag `PS_ATTR_IMAGE_NAME`.
+                        let bytes = unsafe {
+                            attr.nested_user_in_buf(
                                 core::ptr::with_exposed_provenance(attr.value),
                                 attr.size,
+                                rq,
                             )
                         }
-                        .capture_bytes(attr.size)
-                        {
-                            Ok(b) => b,
-                            Err(st) => return st,
-                        };
+                        .capture_bytes(attr.size)?;
                         let units: Vec<u16> = bytes
                             .as_chunks::<2>()
                             .0
@@ -530,19 +549,19 @@ pub fn create_user_process(
                     has_handle_list = true;
                     let n_handles = attr.size / size_of::<usize>();
                     if n_handles > 0 && n_handles <= 256 && attr.value != 0 {
+                        let byte_len = n_handles * size_of::<usize>();
                         // SAFETY: `attr.value` and `attr.size` come from the single
-                        // captured `PsAttribute` snapshot `attr` with tag `PS_ATTR_HANDLE_LIST` (`SVC-4`).
-                        let hbuf = unsafe {
-                            attr.nested_in_buf(
+                        // captured `PsAttribute` snapshot `attr` with tag `PS_ATTR_HANDLE_LIST`.
+                        let raw = unsafe {
+                            attr.nested_user_in_buf(
                                 core::ptr::with_exposed_provenance(attr.value),
-                                n_handles * size_of::<usize>(),
+                                byte_len,
+                                rq,
                             )
-                        };
-                        for j in 0..n_handles {
-                            let h = match hbuf.read_at::<usize>(j * size_of::<usize>()) {
-                                Ok(v) => v,
-                                Err(st) => return st,
-                            };
+                        }
+                        .capture_bytes(byte_len)?;
+                        for c in raw.as_chunks::<{ size_of::<usize>() }>().0 {
+                            let h = usize::from_le_bytes(*c);
                             if h != 0 {
                                 explicit_handles.push(h as u64);
                             }
@@ -552,19 +571,19 @@ pub fn create_user_process(
                 PS_ATTR_JOB_LIST => {
                     let n_jobs = attr.size / size_of::<usize>();
                     if n_jobs > 0 && n_jobs <= 64 && attr.value != 0 {
+                        let byte_len = n_jobs * size_of::<usize>();
                         // SAFETY: `attr.value` and `attr.size` come from the single
-                        // captured `PsAttribute` snapshot `attr` with tag `PS_ATTR_JOB_LIST` (`SVC-4`).
-                        let jbuf = unsafe {
-                            attr.nested_in_buf(
+                        // captured `PsAttribute` snapshot `attr` with tag `PS_ATTR_JOB_LIST`.
+                        let raw = unsafe {
+                            attr.nested_user_in_buf(
                                 core::ptr::with_exposed_provenance(attr.value),
-                                n_jobs * size_of::<usize>(),
+                                byte_len,
+                                rq,
                             )
-                        };
-                        for j in 0..n_jobs {
-                            let h = match jbuf.read_at::<usize>(j * size_of::<usize>()) {
-                                Ok(v) => v,
-                                Err(st) => return st,
-                            };
+                        }
+                        .capture_bytes(byte_len)?;
+                        for c in raw.as_chunks::<{ size_of::<usize>() }>().0 {
+                            let h = usize::from_le_bytes(*c);
                             if h != 0 {
                                 job_handles.push(h as u64);
                             }
@@ -574,31 +593,34 @@ pub fn create_user_process(
                 PS_ATTR_CLIENT_ID => {
                     // SAFETY: tag `PS_ATTR_CLIENT_ID` selects `attr.value` as `*mut CLIENT_ID`.
                     let dst = unsafe {
-                        attr.nested_out_union::<CLIENT_ID>(core::ptr::with_exposed_provenance_mut(
-                            attr.value,
-                        ))
+                        attr.nested_user_out_union::<CLIENT_ID>(
+                            core::ptr::with_exposed_provenance_mut(attr.value),
+                            rq,
+                        )
                     };
-                    let ret = attr.nested_out(ret_field);
+                    let ret = attr.nested_user_out(ret_field, rq);
                     out_client_id = Some((dst, attr.size, ret));
                 }
                 PS_ATTR_TEB_ADDRESS => {
                     // SAFETY: tag `PS_ATTR_TEB_ADDRESS` selects `attr.value` as `*mut *mut c_void`.
                     let dst = unsafe {
-                        attr.nested_out_union::<*mut c_void>(
+                        attr.nested_user_out_union::<*mut c_void>(
                             core::ptr::with_exposed_provenance_mut(attr.value),
+                            rq,
                         )
                     };
-                    let ret = attr.nested_out(ret_field);
+                    let ret = attr.nested_user_out(ret_field, rq);
                     out_teb_addr = Some((dst, attr.size, ret));
                 }
                 PS_ATTR_IMAGE_INFO => {
                     // SAFETY: tag `PS_ATTR_IMAGE_INFO` selects `attr.value` as `*mut SECTION_IMAGE_INFORMATION`.
                     let dst = unsafe {
-                        attr.nested_out_union::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>(
+                        attr.nested_user_out_union::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>(
                             core::ptr::with_exposed_provenance_mut(attr.value),
+                            rq,
                         )
                     };
-                    let ret = attr.nested_out(ret_field);
+                    let ret = attr.nested_user_out(ret_field, rq);
                     out_image_info = Some((dst, attr.size, ret));
                 }
                 _ => {}
@@ -606,7 +628,6 @@ pub fn create_user_process(
         }
     }
 
-    // Determine image path (prefer `PS_ATTRIBUTE_IMAGE_NAME`, fall back to `ImagePathName`).
     let image_path = match image_name_nt {
         Some(p) if !p.is_empty() => p,
         _ => match captured_params
@@ -621,7 +642,7 @@ pub fn create_user_process(
                     .unwrap_or(p.image_path.len());
                 String::from_utf16_lossy(&p.image_path[..len])
             }
-            None => return STATUS_INVALID_PARAMETER,
+            None => return Err(STATUS_INVALID_PARAMETER),
         },
     };
 
@@ -636,16 +657,15 @@ pub fn create_user_process(
         ));
     }
 
-    // Resolve parent process (default: current process).
     let parent_ref: Option<ObRef<process::Process>> = if let Some(ph) = parent_handle {
-        match handle::reference_typed::<process::Process>(
-            nk_ntabi::ob::Handle::from_u64(ph),
-            PROCESS_CREATE_PROCESS,
-            hmode,
-        ) {
-            Ok((r, _)) => Some(r),
-            Err(st) => return st,
-        }
+        Some(
+            handle::reference_typed::<process::Process>(
+                nk_ntabi::ob::Handle::from_u64(ph),
+                PROCESS_CREATE_PROCESS,
+                hmode,
+            )?
+            .0,
+        )
     } else {
         None
     };
@@ -653,19 +673,14 @@ pub fn create_user_process(
         .as_ref()
         .map_or_else(|| process::PsGetCurrentProcess(), ObRef::as_ptr);
 
-    // Resolve optional explicit primary token (requires `TOKEN_ASSIGN_PRIMARY`,
-    // `TokenType::Primary`, and `SeAssignPrimaryTokenPrivilege` in `UserMode`).
     let token_ref: Option<ObRef<crate::se::token::TokenBody>> = if let Some(th) = token_handle {
-        let (r, _) = match handle::reference_typed::<crate::se::token::TokenBody>(
+        let (r, _) = handle::reference_typed::<crate::se::token::TokenBody>(
             nk_ntabi::ob::Handle::from_u64(th),
             TOKEN_ASSIGN_PRIMARY,
             hmode,
-        ) {
-            Ok(found) => found,
-            Err(st) => return st,
-        };
+        )?;
         if r.token().token_type != nk_se::token::TokenType::Primary {
-            return STATUS_BAD_TOKEN_TYPE;
+            return Err(STATUS_BAD_TOKEN_TYPE);
         }
         let priv_ok = crate::se::access::SeSinglePrivilegeCheck(
             nk_ntabi::se::LUID {
@@ -675,9 +690,6 @@ pub fn create_user_process(
             mode,
         );
         if priv_ok == 0 {
-            // Windows `PspAssignPrimaryToken` / `SeIsChildTokenByPointer`:
-            // allow assigning a child or sibling token without requiring
-            // `SeAssignPrimaryTokenPrivilege`.
             let assignable = crate::ke::thread::CurrentThread::get()
                 .and_then(|t| t.effective_token())
                 .is_some_and(|(eff, _)| {
@@ -693,7 +705,7 @@ pub fn create_user_process(
                     ok
                 });
             if !assignable {
-                return STATUS_PRIVILEGE_NOT_HELD;
+                return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
         }
         Some(r)
@@ -701,26 +713,18 @@ pub fn create_user_process(
         None
     };
 
-    // Resolve optional job list before creating the process.
     let mut job_refs: Vec<ObRef<job::Job>> = Vec::new();
     for jh in job_handles {
-        match handle::reference_typed::<job::Job>(
+        let (r, _) = handle::reference_typed::<job::Job>(
             nk_ntabi::ob::Handle::from_u64(jh),
             JOB_OBJECT_ASSIGN_PROCESS,
             hmode,
-        ) {
-            Ok((r, _)) => job_refs.push(r),
-            Err(st) => return st,
-        }
+        )?;
+        job_refs.push(r);
     }
 
-    // Determine initial session ID:
-    // - `PROCESS_CREATE_FLAGS_CREATE_SESSION` (`smss.exe` spawning a session
-    //   leader) requires `SeTcbPrivilege` in `UserMode` (SEC-1) and allocates
-    //   a fresh session ID (`0`, `1`, ...).
-    // - Otherwise, explicit token's session, else parent's session.
     let initial_session_id = if (process_flags & PROCESS_CREATE_FLAGS_CREATE_SESSION) != 0 {
-        if capture::is_user(mode)
+        if rq.is_user()
             && crate::se::access::SeSinglePrivilegeCheck(
                 nk_ntabi::se::LUID {
                     LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
@@ -729,7 +733,7 @@ pub fn create_user_process(
                 mode,
             ) == 0
         {
-            return STATUS_PRIVILEGE_NOT_HELD;
+            return Err(STATUS_PRIVILEGE_NOT_HELD);
         }
         session::alloc_session_id()
     } else if let Some(ref tr) = token_ref {
@@ -739,25 +743,18 @@ pub fn create_user_process(
         unsafe { process::PsGetProcessSessionId(parent_ptr) }
     };
     let inherit_handles = (process_flags & PROCESS_CREATE_FLAGS_INHERIT_HANDLES) != 0;
-    // When `PS_ATTR_HANDLE_LIST` is supplied, suppress bulk handle inheritance
-    // and inherit only the explicitly listed inheritable handles (plus the
-    // caller's own `ConsoleHandle` when `parent == current`).
     let bulk_inherit = inherit_handles && !has_handle_list;
-    // Duplicate any explicit primary token (`PS_ATTRIBUTE_TOKEN`) BEFORE
-    // creating & publishing the process so `EPROCESS.Token` is set before
-    // `publish_cid` and `notify::dispatch_process` (eliminating UAF vs
-    // concurrent `PsReferencePrimaryToken`).
     let explicit_token = if let Some(tr) = token_ref {
-        let Some(dup) = tr.duplicate(nk_se::token::TokenType::Primary, 0, false) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
+        let dup = tr
+            .duplicate(nk_se::token::TokenType::Primary, 0, false)
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         Some(dup.into_untyped())
     } else {
         None
     };
 
     // SAFETY: `parent_ptr` is live; enforce caller `mode` when opening the image (`SEC-7`).
-    let (proc_ref, params_va) = match unsafe {
+    let (proc_ref, params_va) = unsafe {
         user::create_process_with_params_as(
             &image_path,
             captured_params.as_ref(),
@@ -767,28 +764,17 @@ pub fn create_user_process(
             mode,
             explicit_token,
         )
-    } {
-        Ok(r) => r,
-        Err(st) => return st,
-    };
+    }?;
     if let Some(sd) = proc_assigned_sd {
         // SAFETY: `proc_ref` is a live `PROCESS_TYPE` object.
         if !unsafe { crate::ob::security::set(proc_ref.as_ptr().cast(), &sd) } {
-            return STATUS_INSUFFICIENT_RESOURCES;
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
     }
 
     let caller_suspended = (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;
 
-    // Run all post-creation setup with the initial thread suspended so any
-    // failure (job assignment, bad output pointers, handle allocation) can roll
-    // back cleanly without leaving a runnable or job-attached orphan process.
     let setup_res = (|| -> Result<ObRef<crate::ke::thread::Thread>, NTSTATUS> {
-        // Duplicate `ConsoleHandle` (only when spawning from the current process,
-        // matching Windows `PspSetupUserProcessAddressSpace` which shares the
-        // console handle even without `OBJ_INHERIT`), inheritable standard I/O
-        // handles (when not constrained by `PS_ATTR_HANDLE_LIST`), and any
-        // inheritable `PS_ATTR_HANDLE_LIST` handles when `INHERIT_HANDLES` is set.
         let same_parent = core::ptr::eq(parent_ptr, process::PsGetCurrentProcess());
         if let Some(ref cp) = captured_params {
             if same_parent {
@@ -825,7 +811,6 @@ pub fn create_user_process(
             }
         }
 
-        // Bind process to its session record.
         if initial_session_id != 0 {
             // SAFETY: `proc_ref` is live.
             let st = unsafe { session::set_process_session(proc_ref.as_ptr(), initial_session_id) };
@@ -834,7 +819,6 @@ pub fn create_user_process(
             }
         }
 
-        // Assign process to any requested jobs (or inherit parent's job if none listed).
         if let Some(first_job) = job_refs.first() {
             // SAFETY: both `first_job` and `proc_ref` are live.
             let st = unsafe { job::assign_process(first_job.as_ptr(), proc_ref.as_ptr()) };
@@ -852,8 +836,6 @@ pub fn create_user_process(
             }
         }
 
-        // Always create the initial user thread suspended; resume only after
-        // every output buffer and handle has succeeded.
         // SAFETY: `proc_ref` is a live user process.
         let (entry, peb_va, stack_reserve, stack_commit, image_info) =
             match unsafe { process::user_state(proc_ref.as_ptr()) } {
@@ -885,7 +867,6 @@ pub fn create_user_process(
             }
         }
 
-        // Read child PID, TID, and TEB VA for output attributes.
         // SAFETY: `proc_ref` and `th_ref` are live.
         let (child_pid, child_tid, teb_va) = unsafe {
             let pid = process::PsGetProcessId(proc_ref.as_ptr());
@@ -900,7 +881,6 @@ pub fn create_user_process(
             )
         };
 
-        // Populate output attributes, propagating copy-out faults.
         if let Some((dst, size, ret_len)) = out_client_id
             && !dst.is_null()
             && size >= size_of::<CLIENT_ID>()
@@ -927,7 +907,6 @@ pub fn create_user_process(
             ret_len.write_opt(size_of::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>())?;
         }
 
-        // Populate `PS_CREATE_INFO` output fields.
         if !create_info.is_null() {
             let out_ci = PsCreateInfo {
                 size: size_of::<PsCreateInfo>(),
@@ -950,7 +929,6 @@ pub fn create_user_process(
             create_info.write(out_ci)?;
         }
 
-        // Open handles to the new process and thread in the caller's handle table.
         let p_kh = handle::is_kernel_handle_open(mode, proc_oa_attrs);
         let t_kh = handle::is_kernel_handle_open(mode, thr_oa_attrs);
         let p_acc = if process_desired_access == 0 {
@@ -1008,11 +986,9 @@ pub fn create_user_process(
     let th_ref = match setup_res {
         Ok(t) => t,
         Err(st) => {
-            // Roll back the partially created process: terminate/reap the
-            // suspended initial thread, close child handles, and detach jobs.
             // SAFETY: `proc_ref` is a live non-System `EPROCESS`.
             unsafe { user::mark_process_terminated(proc_ref.as_ptr(), STATUS_CANCELLED) };
-            return st;
+            return Err(st);
         }
     };
 
@@ -1020,5 +996,5 @@ pub fn create_user_process(
         // SAFETY: `th_ref` is a live suspended `ETHREAD`.
         unsafe { crate::ke::thread::resume_thread(th_ref.as_ptr()) };
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }

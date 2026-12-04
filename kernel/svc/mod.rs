@@ -28,7 +28,10 @@ use crate::kd;
 use crate::ke::thread::with_kernel_previous_mode;
 use capture::{
     CallerIn, CallerInBuf, CallerInOut, CallerInOutBuf, CallerOut, CallerOutBuf,
-    CallerSelfDelimited, KernelOnlyPtr, Unsupported, UserVa,
+    CallerSelfDelimited, CountedSpec, KernelOnlyPtr, PrivilegeSetSpec, ProcessParamsSpec,
+    PsAttrListSpec, Requestor, TokenGroupsSpec, TokenPrivilegesSpec, Unsupported, UserCounted,
+    UserCountedInOut, UserIn, UserInBuf, UserInOut, UserInOutBuf, UserOut, UserOutBuf,
+    UserSelfDelimited, UserVa,
 };
 use core::ffi::c_void;
 use nk_ntabi::alpc::{
@@ -248,14 +251,11 @@ impl<T> FromRawParam<*mut c_void> for KernelOnlyPtr<T> {
     }
 }
 
-/// Dynamic (pointer-indirected or header-carried) byte length specification
-/// for `Caller*Buf[...]` parameters in `register_services!`.
+/// Dynamic (pointer-indirected) byte length specification for
+/// `Caller*Buf[...]` parameters in `register_services!`.
 enum DynLen {
     U32(*const u32),
     UsizeMul(*const usize, usize),
-    HeaderUsize(*const c_void),
-    ProcessParams(*const c_void),
-    TokenArray(*const c_void, usize, usize),
 }
 
 /// Resolves a `Caller*Buf[len]` expression into a byte length under `mode`.
@@ -287,11 +287,6 @@ impl BufLen for DynLen {
                 Self::UsizeMul(p, stride) => capture::read_len_usize(p, mode)?
                     .checked_mul(stride)
                     .ok_or(STATUS_INVALID_PARAMETER),
-                Self::HeaderUsize(p) => capture::read_header_usize(p, mode),
-                Self::ProcessParams(p) => capture::read_process_params_len(p, mode),
-                Self::TokenArray(p, hdr, stride) => {
-                    capture::read_token_array_len(p, hdr, stride, mode)
-                }
             }
         }
     }
@@ -334,6 +329,156 @@ impl<T> FromRawBuf<*mut T> for CallerInOutBuf {
     unsafe fn from_raw_buf<L: BufLen>(raw: *mut T, len: L, mode: i8) -> Self {
         // SAFETY: per the contract.
         unsafe { CallerInOutBuf::new_result(raw.cast(), len.resolve(mode), mode) }
+    }
+}
+
+/// Converts a raw C ABI pointer parameter into its scoped, non-`Copy` `User*<'s>`
+/// handle bound to `rq: &'s Requestor<'s>` (`SVC-6`, `SVC-15`).
+#[allow(dead_code)]
+trait FromReqParam<'s, Raw>: Sized {
+    /// # Safety
+    /// For `KernelMode`, `raw` satisfies the service's pointer contract.
+    unsafe fn from_req(raw: Raw, rq: &'s Requestor<'s>) -> Self;
+}
+
+impl<'s, T> FromReqParam<'s, *const T> for UserIn<'s, T> {
+    #[inline(always)]
+    unsafe fn from_req(raw: *const T, rq: &'s Requestor<'s>) -> Self {
+        // SAFETY: per the contract.
+        unsafe { UserIn::new(raw, rq) }
+    }
+}
+
+impl<'s, T> FromReqParam<'s, *mut T> for UserOut<'s, T> {
+    #[inline(always)]
+    unsafe fn from_req(raw: *mut T, rq: &'s Requestor<'s>) -> Self {
+        // SAFETY: per the contract.
+        unsafe { UserOut::new(raw, rq) }
+    }
+}
+
+impl<'s, T> FromReqParam<'s, *mut T> for UserInOut<'s, T> {
+    #[inline(always)]
+    unsafe fn from_req(raw: *mut T, rq: &'s Requestor<'s>) -> Self {
+        // SAFETY: per the contract.
+        unsafe { UserInOut::new(raw, rq) }
+    }
+}
+
+impl<'s, T> FromReqParam<'s, *const T> for UserSelfDelimited<'s> {
+    #[inline(always)]
+    unsafe fn from_req(raw: *const T, rq: &'s Requestor<'s>) -> Self {
+        // SAFETY: per the contract.
+        unsafe { UserSelfDelimited::new(raw.cast(), rq) }
+    }
+}
+
+impl<'s, T> FromReqParam<'s, *mut T> for UserSelfDelimited<'s> {
+    #[inline(always)]
+    unsafe fn from_req(raw: *mut T, rq: &'s Requestor<'s>) -> Self {
+        // SAFETY: per the contract.
+        unsafe { UserSelfDelimited::new(raw.cast(), rq) }
+    }
+}
+
+impl<'s, T, S: CountedSpec> FromReqParam<'s, *const T> for UserCounted<'s, S> {
+    #[inline(always)]
+    unsafe fn from_req(raw: *const T, rq: &'s Requestor<'s>) -> Self {
+        // SAFETY: per the contract.
+        unsafe { UserCounted::from_raw(raw.cast(), rq) }
+    }
+}
+
+impl<'s, T, S: CountedSpec> FromReqParam<'s, *mut T> for UserCounted<'s, S> {
+    #[inline(always)]
+    unsafe fn from_req(raw: *mut T, rq: &'s Requestor<'s>) -> Self {
+        // SAFETY: per the contract.
+        unsafe { UserCounted::from_raw(raw.cast(), rq) }
+    }
+}
+
+impl<'s, T, S: CountedSpec> FromReqParam<'s, *mut T> for UserCountedInOut<'s, S> {
+    #[inline(always)]
+    unsafe fn from_req(raw: *mut T, rq: &'s Requestor<'s>) -> Self {
+        // SAFETY: per the contract.
+        unsafe { UserCountedInOut::from_raw(raw.cast(), rq) }
+    }
+}
+
+impl<'s, T> FromReqParam<'s, *const T> for UserVa {
+    #[inline(always)]
+    unsafe fn from_req(raw: *const T, _rq: &'s Requestor<'s>) -> Self {
+        UserVa::from_usize(raw.addr())
+    }
+}
+
+impl<'s, T> FromReqParam<'s, *mut T> for UserVa {
+    #[inline(always)]
+    unsafe fn from_req(raw: *mut T, _rq: &'s Requestor<'s>) -> Self {
+        UserVa::from_usize(raw.addr())
+    }
+}
+
+impl<'s, T> FromReqParam<'s, *const T> for Unsupported {
+    #[inline(always)]
+    unsafe fn from_req(raw: *const T, _rq: &'s Requestor<'s>) -> Self {
+        Unsupported::from_present(!raw.is_null())
+    }
+}
+
+impl<'s, T> FromReqParam<'s, *mut T> for Unsupported {
+    #[inline(always)]
+    unsafe fn from_req(raw: *mut T, _rq: &'s Requestor<'s>) -> Self {
+        Unsupported::from_present(!raw.is_null())
+    }
+}
+
+impl<'s, T> FromReqParam<'s, *mut c_void> for KernelOnlyPtr<T> {
+    #[inline(always)]
+    unsafe fn from_req(raw: *mut c_void, rq: &'s Requestor<'s>) -> Self {
+        // SAFETY: per the contract; cleared to null for `UserMode`.
+        unsafe { KernelOnlyPtr::new(raw.cast(), rq.raw_mode()) }
+    }
+}
+
+/// Converts a raw C ABI buffer pointer + byte length into a scoped, non-`Copy`
+/// `User*Buf<'s>` handle bound to `rq: &'s Requestor<'s>`.
+#[allow(dead_code)]
+trait FromReqBuf<'s, Raw>: Sized {
+    /// # Safety
+    /// For `KernelMode`, `raw` is null or valid for `len` bytes per the service contract.
+    unsafe fn from_req_buf<L: BufLen>(raw: Raw, len: L, rq: &'s Requestor<'s>) -> Self;
+}
+
+impl<'s, T> FromReqBuf<'s, *const T> for UserInBuf<'s> {
+    #[inline(always)]
+    unsafe fn from_req_buf<L: BufLen>(raw: *const T, len: L, rq: &'s Requestor<'s>) -> Self {
+        // SAFETY: per the contract.
+        unsafe { UserInBuf::new_result(raw.cast(), len.resolve(rq.raw_mode()), rq) }
+    }
+}
+
+impl<'s, T> FromReqBuf<'s, *mut T> for UserInBuf<'s> {
+    #[inline(always)]
+    unsafe fn from_req_buf<L: BufLen>(raw: *mut T, len: L, rq: &'s Requestor<'s>) -> Self {
+        // SAFETY: per the contract.
+        unsafe { UserInBuf::new_result(raw.cast(), len.resolve(rq.raw_mode()), rq) }
+    }
+}
+
+impl<'s, T> FromReqBuf<'s, *mut T> for UserOutBuf<'s> {
+    #[inline(always)]
+    unsafe fn from_req_buf<L: BufLen>(raw: *mut T, len: L, rq: &'s Requestor<'s>) -> Self {
+        // SAFETY: per the contract.
+        unsafe { UserOutBuf::new_result(raw.cast(), len.resolve(rq.raw_mode()), rq) }
+    }
+}
+
+impl<'s, T> FromReqBuf<'s, *mut T> for UserInOutBuf<'s> {
+    #[inline(always)]
+    unsafe fn from_req_buf<L: BufLen>(raw: *mut T, len: L, rq: &'s Requestor<'s>) -> Self {
+        // SAFETY: per the contract.
+        unsafe { UserInOutBuf::new_result(raw.cast(), len.resolve(rq.raw_mode()), rq) }
     }
 }
 
@@ -395,12 +540,34 @@ macro_rules! wrap_param {
     };
 }
 
-/// Invoke a `safe`, `typed`, or `usermode_only` `Nt*` handler with sequentially indexed raw args.
+/// Convert a raw C ABI parameter into its scoped `User*<'s>` wrapper bound to
+/// `&$rq` (`Requestor`), or assert scalar/`Handle` pass-through.
+#[allow(unused_macros)]
+macro_rules! wrap_req_param {
+    ($arg:ident, $raw:ty, $rq:ident) => {
+        assert_scalar::<$raw>($arg)
+    };
+    ($arg:ident, $raw:ty => $safe:ty, $rq:ident) => {
+        <$safe as FromReqParam<$raw>>::from_req($arg, &$rq)
+    };
+    ($arg:ident, $raw:ty => $safe:ty [$len:expr], $rq:ident) => {
+        <$safe as FromReqBuf<$raw>>::from_req_buf($arg, $len, &$rq)
+    };
+}
+
+/// Invoke a `safe`, `typed`, `req`, `req_scalar`, or `usermode_only` `Nt*` handler with sequentially indexed raw args.
 macro_rules! call_from_args {
     (@step safe, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
         $func($($acc),*)
     };
+    (@step req_scalar, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
+        super::nt::$nt($($acc),*)
+    };
     (@step typed, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
+        // SAFETY: caller guarantees `args` matches the NT service contract.
+        unsafe { super::nt::$nt($($acc),*) }
+    };
+    (@step req, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
         // SAFETY: caller guarantees `args` matches the NT service contract.
         unsafe { super::nt::$nt($($acc),*) }
     };
@@ -412,6 +579,17 @@ macro_rules! call_from_args {
     (@step safe, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*), $name:ident : $ty:ty $(, $rest_n:ident : $rest_t:ty)*) => {
         call_from_args!(
             @step safe,
+            $nt,
+            $func,
+            $args,
+            $idx + 1usize,
+            ($($acc,)* <$ty as FromSyscallArg>::from_arg($args[$idx]),)
+            $(, $rest_n : $rest_t)*
+        )
+    };
+    (@step req_scalar, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*), $name:ident : $ty:ty $(, $rest_n:ident : $rest_t:ty)*) => {
+        call_from_args!(
+            @step req_scalar,
             $nt,
             $func,
             $args,
@@ -433,10 +611,36 @@ macro_rules! call_from_args {
     };
 }
 
-/// Generate a C ABI `Nt*` boundary thunk inside `svc::nt` for `typed` services.
+/// Generate a C ABI `Nt*` boundary thunk inside `svc::nt` for `typed` / `req` / `req_scalar` services.
 macro_rules! define_nt_fn {
     (safe, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {};
     (usermode_only, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {};
+    (req_scalar, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty),* $(,)?)) => {
+        #[doc = concat!("C ABI `", stringify!($nt), "` boundary thunk: mints a scoped `Requestor` and delegates to the safe `Result` Rust implementation.")]
+        #[allow(clippy::too_many_arguments)]
+        pub extern "C" fn $nt($($arg: $ty),*) -> NTSTATUS {
+            let rq = Requestor::from_current_thread();
+            match $impl_path(&rq, $($arg),*) {
+                Ok(st) | Err(st) => st,
+            }
+        }
+    };
+    (req, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {
+        #[doc = concat!("C ABI `", stringify!($nt), "` boundary thunk: mints a scoped `Requestor`, wraps raw caller pointers into non-`Copy` `User*` handles, and delegates to the safe `Result` Rust implementation.\n\n# Safety\nPointer parameters must satisfy `PreviousMode`.")]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $nt($($arg: $ty),*) -> NTSTATUS {
+            let rq = Requestor::from_current_thread();
+            // SAFETY: caller satisfies the NT system-service contract for `PreviousMode`.
+            let ($($arg,)*) = unsafe {
+                (
+                    $(wrap_req_param!($arg, $ty $(=> $safe_ty $([$len])?)?, rq),)*
+                )
+            };
+            match $impl_path(&rq, $($arg),*) {
+                Ok(st) | Err(st) => st,
+            }
+        }
+    };
     (typed, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {
         #[doc = concat!("C ABI `", stringify!($nt), "` boundary thunk: captures `PreviousMode`, wraps raw caller pointers into `Caller*` handles, and delegates to the safe Rust implementation.\n\n# Safety\nPointer parameters must satisfy `PreviousMode`.")]
         #[allow(clippy::too_many_arguments)]
@@ -453,7 +657,7 @@ macro_rules! define_nt_fn {
     };
 }
 
-/// Generate a `Zw*` thunk for a `safe` or `typed` `Nt*` implementation.
+/// Generate a `Zw*` thunk for a `safe`, `req_scalar`, `req`, or `typed` `Nt*` implementation.
 /// Uses `with_kernel_previous_mode` (`ke::seh::with_undo`) so an SEH unwind
 /// across a `Zw*` call always restores `KTHREAD.PreviousMode` (SEC-2).
 macro_rules! define_zw_fn {
@@ -463,6 +667,21 @@ macro_rules! define_zw_fn {
         #[allow(clippy::too_many_arguments)]
         pub extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
             with_kernel_previous_mode(|| $impl_path($($arg),*))
+        }
+    };
+    (req_scalar, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty),* $(,)?)) => {
+        #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` boundary thunk behind an SEH undo guard, and restores `PreviousMode`.")]
+        #[allow(clippy::too_many_arguments)]
+        pub extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
+            with_kernel_previous_mode(|| super::nt::$nt($($arg),*))
+        }
+    };
+    (req, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {
+        #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` boundary thunk behind an SEH undo guard, and restores `PreviousMode`.\n\n# Safety\nPer the NT system-service contract for `", stringify!($zw), "`.")]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
+            // SAFETY: caller satisfies the NT service contract; `PreviousMode` is `KernelMode`.
+            with_kernel_previous_mode(|| unsafe { super::nt::$nt($($arg),*) })
         }
     };
     (typed, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {
@@ -1396,7 +1615,7 @@ register_services! {
     );
 
     // Process, thread, APC, exception & delay (`kernel/ps`, `kernel/ke`, `kernel/arch`)
-    safe Implemented, NtAlertThread => crate::ps::NtAlertThread, ZwAlertThread(
+    req_scalar Implemented, NtAlertThread => crate::ps::alert_thread, ZwAlertThread(
         thread_handle: nk_ntabi::ob::Handle,
     );
     typed Implemented, NtAlertThreadByThreadId => crate::ke::thread::NtAlertThreadByThreadId, ZwAlertThreadByThreadId(
@@ -1406,7 +1625,7 @@ register_services! {
         address: *const c_void => UserVa,
         timeout: *const i64 => CallerIn<i64>,
     );
-    safe Implemented, NtClose => crate::ps::NtClose, ZwClose(
+    req_scalar Implemented, NtClose => crate::ps::close, ZwClose(
         handle: nk_ntabi::ob::Handle,
     );
     typed Implemented, NtContinue => crate::arch::continue_thread, ZwContinue(
@@ -1417,10 +1636,10 @@ register_services! {
         context_record: *const crate::arch::seh::Context => CallerIn<crate::arch::seh::Context>,
         continue_argument: *const c_void => CallerInBuf[24],
     );
-    typed Partial, NtCreateThreadEx => crate::ps::info::create_thread_ex, ZwCreateThreadEx(
-        thread_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
+    req Partial, NtCreateThreadEx => crate::ps::info::create_thread_ex, ZwCreateThreadEx(
+        thread_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, nk_ntabi::ob::Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         process_handle: nk_ntabi::ob::Handle,
         start_routine: *mut c_void => UserVa,
         argument: *mut c_void => UserVa,
@@ -1428,7 +1647,7 @@ register_services! {
         zero_bits: usize,
         stack_size: usize,
         maximum_stack_size: usize,
-        attribute_list: *mut c_void => CallerInBuf[DynLen::HeaderUsize(attribute_list.cast())],
+        attribute_list: *mut c_void => UserCounted<'_, PsAttrListSpec>,
     );
     typed Implemented, NtDelayExecution => crate::ke::wait::delay_execution, ZwDelayExecution(
         alertable: u8,
@@ -1447,31 +1666,31 @@ register_services! {
     safe Partial, NtShutdownSystem => crate::ex::misc::NtShutdownSystem, ZwShutdownSystem(
         action: u32,
     );
-    typed Implemented, NtOpenProcess => crate::ps::open_process, ZwOpenProcess(
-        process_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
+    req Implemented, NtOpenProcess => crate::ps::open_process, ZwOpenProcess(
+        process_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, nk_ntabi::ob::Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        client_id: *const nk_ntabi::user::CLIENT_ID => CallerIn<nk_ntabi::user::CLIENT_ID>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        client_id: *const nk_ntabi::user::CLIENT_ID => UserIn<'_, nk_ntabi::user::CLIENT_ID>,
     );
-    typed Implemented, NtOpenThread => crate::ps::open_thread, ZwOpenThread(
-        thread_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
+    req Implemented, NtOpenThread => crate::ps::open_thread, ZwOpenThread(
+        thread_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, nk_ntabi::ob::Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        client_id: *const nk_ntabi::user::CLIENT_ID => CallerIn<nk_ntabi::user::CLIENT_ID>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        client_id: *const nk_ntabi::user::CLIENT_ID => UserIn<'_, nk_ntabi::user::CLIENT_ID>,
     );
-    typed Partial, NtQueryInformationProcess => crate::ps::info::query_information_process, ZwQueryInformationProcess(
+    req Partial, NtQueryInformationProcess => crate::ps::info::query_information_process, ZwQueryInformationProcess(
         process_handle: nk_ntabi::ob::Handle,
         class: u32,
-        information: *mut u8 => CallerInOutBuf[length as usize],
+        information: *mut u8 => UserInOutBuf<'_>[length as usize],
         length: u32,
-        return_length: *mut u32 => CallerOut<u32>,
+        return_length: *mut u32 => UserOut<'_, u32>,
     );
-    typed Partial, NtQueryInformationThread => crate::ps::info::query_information_thread, ZwQueryInformationThread(
+    req Partial, NtQueryInformationThread => crate::ps::info::query_information_thread, ZwQueryInformationThread(
         thread_handle: nk_ntabi::ob::Handle,
         class: u32,
-        information: *mut u8 => CallerOutBuf[length as usize],
+        information: *mut u8 => UserOutBuf<'_>[length as usize],
         length: u32,
-        return_length: *mut u32 => CallerOut<u32>,
+        return_length: *mut u32 => UserOut<'_, u32>,
     );
     typed Implemented, NtQueueApcThread => crate::ke::apc::NtQueueApcThread, ZwQueueApcThread(
         thread_handle: nk_ntabi::ob::Handle,
@@ -1498,31 +1717,31 @@ register_services! {
         output_length: u32,
         status: NTSTATUS,
     );
-    typed Implemented, NtResumeThread => crate::ps::info::resume_thread, ZwResumeThread(
+    req Implemented, NtResumeThread => crate::ps::info::resume_thread, ZwResumeThread(
         thread_handle: nk_ntabi::ob::Handle,
-        previous_suspend_count: *mut u32 => CallerOut<u32>,
+        previous_suspend_count: *mut u32 => UserOut<'_, u32>,
     );
-    typed Partial, NtSetInformationProcess => crate::ps::info::set_information_process, ZwSetInformationProcess(
+    req Partial, NtSetInformationProcess => crate::ps::info::set_information_process, ZwSetInformationProcess(
         process_handle: nk_ntabi::ob::Handle,
         class: u32,
-        information: *const c_void => CallerInBuf[length as usize],
+        information: *mut c_void => UserInOutBuf<'_>[length as usize],
         length: u32,
     );
-    typed Partial, NtSetInformationThread => crate::ps::set_information_thread, ZwSetInformationThread(
+    req Partial, NtSetInformationThread => crate::ps::set_information_thread, ZwSetInformationThread(
         thread_handle: nk_ntabi::ob::Handle,
         class: u32,
-        information: *const c_void => CallerInBuf[length as usize],
+        information: *const c_void => UserInBuf<'_>[length as usize],
         length: u32,
     );
-    typed Partial, NtSuspendThread => crate::ps::info::NtSuspendThread, ZwSuspendThread(
+    req Partial, NtSuspendThread => crate::ps::info::suspend_thread, ZwSuspendThread(
         thread_handle: nk_ntabi::ob::Handle,
-        previous_suspend_count: *mut u32 => CallerOut<u32>,
+        previous_suspend_count: *mut u32 => UserOut<'_, u32>,
     );
-    safe Partial, NtTerminateProcess => crate::ps::info::NtTerminateProcess, ZwTerminateProcess(
+    req_scalar Partial, NtTerminateProcess => crate::ps::info::terminate_process, ZwTerminateProcess(
         process_handle: nk_ntabi::ob::Handle,
         exit_status: NTSTATUS,
     );
-    safe Partial, NtTerminateThread => crate::ps::NtTerminateThread, ZwTerminateThread(
+    req_scalar Partial, NtTerminateThread => crate::ps::terminate_thread, ZwTerminateThread(
         thread_handle: nk_ntabi::ob::Handle,
         exit_status: NTSTATUS,
     );
@@ -1814,57 +2033,57 @@ register_services! {
     );
 
     // Job objects (`kernel/ps/job.rs`) and token setters (`kernel/se/zwtoken.rs`)
-    typed Implemented, NtCreateJobObject => crate::ps::job::create_job_object, ZwCreateJobObject(
-        job_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
+    req Implemented, NtCreateJobObject => crate::ps::job::create_job_object, ZwCreateJobObject(
+        job_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, nk_ntabi::ob::Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtOpenJobObject => crate::ps::job::open_job_object, ZwOpenJobObject(
-        job_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
+    req Implemented, NtOpenJobObject => crate::ps::job::open_job_object, ZwOpenJobObject(
+        job_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, nk_ntabi::ob::Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    safe Implemented, NtAssignProcessToJobObject => crate::ps::job::NtAssignProcessToJobObject, ZwAssignProcessToJobObject(
+    req_scalar Implemented, NtAssignProcessToJobObject => crate::ps::job::assign_process_to_job_object, ZwAssignProcessToJobObject(
         job_handle: nk_ntabi::ob::Handle,
         process_handle: nk_ntabi::ob::Handle,
     );
-    typed Implemented, NtQueryInformationJobObject => crate::ps::job::query_information_job_object, ZwQueryInformationJobObject(
+    req Implemented, NtQueryInformationJobObject => crate::ps::job::query_information_job_object, ZwQueryInformationJobObject(
         job_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info: *mut u8 => CallerOutBuf[length as usize],
+        info: *mut u8 => UserOutBuf<'_>[length as usize],
         length: u32,
-        return_length: *mut u32 => CallerOut<u32>,
+        return_length: *mut u32 => UserOut<'_, u32>,
     );
-    typed Implemented, NtSetInformationJobObject => crate::ps::job::set_information_job_object, ZwSetInformationJobObject(
+    req Implemented, NtSetInformationJobObject => crate::ps::job::set_information_job_object, ZwSetInformationJobObject(
         job_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info: *const u8 => CallerInBuf[length as usize],
+        info: *const u8 => UserInBuf<'_>[length as usize],
         length: u32,
     );
-    safe Implemented, NtTerminateJobObject => crate::ps::job::NtTerminateJobObject, ZwTerminateJobObject(
+    req_scalar Implemented, NtTerminateJobObject => crate::ps::job::terminate_job_object, ZwTerminateJobObject(
         job_handle: nk_ntabi::ob::Handle,
         exit_status: NTSTATUS,
     );
-    typed Partial, NtSetInformationToken => crate::se::zwtoken::set_information_token, ZwSetInformationToken(
+    req Partial, NtSetInformationToken => crate::se::zwtoken::set_information_token, ZwSetInformationToken(
         token_handle: Handle,
         token_information_class: u32,
-        token_information: *const u8 => CallerInBuf[token_information_length as usize],
+        token_information: *const u8 => UserInBuf<'_>[token_information_length as usize],
         token_information_length: u32,
     );
 
     // User process creation and session-manager support syscalls
-    typed Implemented, NtCreateUserProcess => crate::ps::create::create_user_process, ZwCreateUserProcess(
-        process_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
-        thread_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
+    req Implemented, NtCreateUserProcess => crate::ps::create::create_user_process, ZwCreateUserProcess(
+        process_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, nk_ntabi::ob::Handle>,
+        thread_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, nk_ntabi::ob::Handle>,
         process_desired_access: u32,
         thread_desired_access: u32,
-        process_object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        thread_object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        process_object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        thread_object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         process_flags: u32,
         thread_flags: u32,
-        process_parameters: *const c_void => CallerInBuf[DynLen::ProcessParams(process_parameters)],
-        create_info: *mut crate::ps::create::PsCreateInfo => CallerOut<crate::ps::create::PsCreateInfo>,
-        attribute_list: *const c_void => CallerInBuf[DynLen::HeaderUsize(attribute_list.cast())],
+        process_parameters: *const c_void => UserCounted<'_, ProcessParamsSpec>,
+        create_info: *mut crate::ps::create::PsCreateInfo => UserOut<'_, crate::ps::create::PsCreateInfo>,
+        attribute_list: *const c_void => UserCounted<'_, PsAttrListSpec>,
     );
     typed Implemented, NtQueryEvent => crate::ob::event::query_event, ZwQueryEvent(
         event_handle: Handle,
@@ -2015,35 +2234,35 @@ register_services! {
         buffer_length: *mut u32 => CallerInOut<u32>,
         required_buffer_length: *mut u32 => CallerOut<u32>,
     );
-    typed Implemented, NtOpenSession => crate::ps::session::open_session, ZwOpenSession(
-        session_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
+    req Implemented, NtOpenSession => crate::ps::session::open_session, ZwOpenSession(
+        session_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, nk_ntabi::ob::Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtNotifyChangeSession => crate::ps::session::notify_change_session, ZwNotifyChangeSession(
+    req Implemented, NtNotifyChangeSession => crate::ps::session::notify_change_session, ZwNotifyChangeSession(
         session_handle: nk_ntabi::ob::Handle,
         change_sequence_number: u32,
-        change_time_stamp: *const i64 => CallerIn<i64>,
+        change_time_stamp: *const i64 => UserIn<'_, i64>,
         event: u32,
         new_state: u32,
         previous_state: u32,
-        payload: *const c_void => CallerInBuf[payload_size as usize],
+        payload: *const c_void => UserInBuf<'_>[payload_size as usize],
         payload_size: u32,
     );
-    typed Implemented, NtGetNextProcess => crate::ps::info::get_next_process, ZwGetNextProcess(
+    req Implemented, NtGetNextProcess => crate::ps::info::get_next_process, ZwGetNextProcess(
         process_handle: nk_ntabi::ob::Handle,
         desired_access: u32,
         handle_attributes: u32,
         flags: u32,
-        new_process_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
+        new_process_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, nk_ntabi::ob::Handle>,
     );
-    typed Implemented, NtGetNextThread => crate::ps::info::get_next_thread, ZwGetNextThread(
+    req Implemented, NtGetNextThread => crate::ps::info::get_next_thread, ZwGetNextThread(
         process_handle: nk_ntabi::ob::Handle,
         thread_handle: nk_ntabi::ob::Handle,
         desired_access: u32,
         handle_attributes: u32,
         flags: u32,
-        new_thread_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
+        new_thread_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, nk_ntabi::ob::Handle>,
     );
     safe Implemented, NtQueryDebugFilterState => crate::kd::NtQueryDebugFilterState, ZwQueryDebugFilterState(
         component_id: u32,
@@ -2072,141 +2291,141 @@ register_services! {
     );
 
     // Security (`kernel/se`)
-    typed Partial, NtQuerySecurityAttributesToken => crate::se::zwtoken::query_security_attributes_token, ZwQuerySecurityAttributesToken(
+    req Partial, NtQuerySecurityAttributesToken => crate::se::zwtoken::query_security_attributes_token, ZwQuerySecurityAttributesToken(
         token_handle: Handle,
-        attributes: *const c_void => CallerInBuf[(number_of_attributes as usize).saturating_mul(core::mem::size_of::<UNICODE_STRING>())],
+        attributes: *const c_void => UserInBuf<'_>[(number_of_attributes as usize).saturating_mul(core::mem::size_of::<UNICODE_STRING>())],
         number_of_attributes: u32,
-        buffer: *mut c_void => CallerOutBuf[length as usize],
+        buffer: *mut c_void => UserOutBuf<'_>[length as usize],
         length: u32,
-        return_length: *mut u32 => CallerOut<u32>,
+        return_length: *mut u32 => UserOut<'_, u32>,
     );
-    typed Implemented, NtDuplicateToken => crate::se::zwtoken::duplicate_token, ZwDuplicateToken(
+    req Implemented, NtDuplicateToken => crate::se::zwtoken::duplicate_token, ZwDuplicateToken(
         existing_handle: Handle,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         effective_only: u8,
         token_type: u32,
-        new_handle: *mut Handle => CallerOut<Handle>,
+        new_handle: *mut Handle => UserOut<'_, Handle>,
     );
-    safe Implemented, NtImpersonateAnonymousToken => crate::se::impersonate::NtImpersonateAnonymousToken, ZwImpersonateAnonymousToken(
+    req_scalar Implemented, NtImpersonateAnonymousToken => crate::se::impersonate::impersonate_anonymous_token, ZwImpersonateAnonymousToken(
         thread_handle: Handle,
     );
-    typed Implemented, NtOpenProcessToken => crate::se::zwtoken::open_process_token, ZwOpenProcessToken(
+    req Implemented, NtOpenProcessToken => crate::se::zwtoken::open_process_token, ZwOpenProcessToken(
         process_handle: Handle,
         desired_access: u32,
-        token_handle: *mut Handle => CallerOut<Handle>,
+        token_handle: *mut Handle => UserOut<'_, Handle>,
     );
-    typed Implemented, NtOpenProcessTokenEx => crate::se::zwtoken::open_process_token_ex, ZwOpenProcessTokenEx(
+    req Implemented, NtOpenProcessTokenEx => crate::se::zwtoken::open_process_token_ex, ZwOpenProcessTokenEx(
         process_handle: Handle,
         desired_access: u32,
         handle_attributes: u32,
-        token_handle: *mut Handle => CallerOut<Handle>,
+        token_handle: *mut Handle => UserOut<'_, Handle>,
     );
-    typed Implemented, NtOpenThreadToken => crate::se::zwtoken::open_thread_token, ZwOpenThreadToken(
+    req Implemented, NtOpenThreadToken => crate::se::zwtoken::open_thread_token, ZwOpenThreadToken(
         thread_handle: Handle,
         desired_access: u32,
         open_as_self: u8,
-        token_handle: *mut Handle => CallerOut<Handle>,
+        token_handle: *mut Handle => UserOut<'_, Handle>,
     );
-    typed Implemented, NtOpenThreadTokenEx => crate::se::impersonate::open_thread_token_ex, ZwOpenThreadTokenEx(
+    req Implemented, NtOpenThreadTokenEx => crate::se::impersonate::open_thread_token_ex, ZwOpenThreadTokenEx(
         thread_handle: Handle,
         desired_access: u32,
         open_as_self: u8,
         handle_attributes: u32,
-        token_handle: *mut Handle => CallerOut<Handle>,
+        token_handle: *mut Handle => UserOut<'_, Handle>,
     );
-    typed Partial, NtAdjustPrivilegesToken => crate::se::zwtoken::adjust_privileges_token, ZwAdjustPrivilegesToken(
+    req Partial, NtAdjustPrivilegesToken => crate::se::zwtoken::adjust_privileges_token, ZwAdjustPrivilegesToken(
         token_handle: Handle,
         disable_all_privileges: u8,
-        new_state: *const c_void => CallerInBuf[DynLen::TokenArray(new_state.cast(), 4, 12)],
+        new_state: *const c_void => UserCounted<'_, TokenPrivilegesSpec>,
         buffer_length: u32,
-        previous_state: *mut c_void => CallerOutBuf[buffer_length as usize],
-        return_length: *mut u32 => CallerOut<u32>,
+        previous_state: *mut c_void => UserOutBuf<'_>[buffer_length as usize],
+        return_length: *mut u32 => UserOut<'_, u32>,
     );
-    typed Implemented, NtQueryInformationToken => crate::se::zwtoken::query_information_token, ZwQueryInformationToken(
+    req Implemented, NtQueryInformationToken => crate::se::zwtoken::query_information_token, ZwQueryInformationToken(
         token_handle: Handle,
         class: u32,
-        buffer: *mut u8 => CallerOutBuf[length as usize],
+        buffer: *mut u8 => UserOutBuf<'_>[length as usize],
         length: u32,
-        return_length: *mut u32 => CallerOut<u32>,
+        return_length: *mut u32 => UserOut<'_, u32>,
     );
-    typed Implemented, NtQuerySecurityObject => crate::se::query_security_object, ZwQuerySecurityObject(
+    req Implemented, NtQuerySecurityObject => crate::se::query_security_object, ZwQuerySecurityObject(
         handle: Handle,
         security_information: u32,
-        security_descriptor: *mut u8 => CallerOutBuf[length as usize],
+        security_descriptor: *mut u8 => UserOutBuf<'_>[length as usize],
         length: u32,
-        length_needed: *mut u32 => CallerOut<u32>,
+        length_needed: *mut u32 => UserOut<'_, u32>,
     );
-    typed Implemented, NtSetSecurityObject => crate::se::set_security_object, ZwSetSecurityObject(
+    req Implemented, NtSetSecurityObject => crate::se::set_security_object, ZwSetSecurityObject(
         handle: Handle,
         information: u32,
-        descriptor: *const c_void => CallerSelfDelimited,
+        descriptor: *const c_void => UserSelfDelimited<'_>,
     );
-    typed Implemented, NtAccessCheck => crate::se::access::nt_access_check, ZwAccessCheck(
-        security_descriptor: *const c_void => CallerSelfDelimited,
+    req Implemented, NtAccessCheck => crate::se::access::nt_access_check, ZwAccessCheck(
+        security_descriptor: *const c_void => UserSelfDelimited<'_>,
         client_token: Handle,
         desired_access: u32,
-        generic_mapping: *const GENERIC_MAPPING => CallerIn<GENERIC_MAPPING>,
-        privilege_set: *mut PRIVILEGE_SET => CallerOutBuf[DynLen::U32(privilege_set_length)],
-        privilege_set_length: *mut u32 => CallerInOut<u32>,
-        granted_access: *mut u32 => CallerOut<u32>,
-        access_status: *mut NTSTATUS => CallerOut<NTSTATUS>,
+        generic_mapping: *const GENERIC_MAPPING => UserIn<'_, GENERIC_MAPPING>,
+        privilege_set: *mut PRIVILEGE_SET => UserOutBuf<'_>[DynLen::U32(privilege_set_length)],
+        privilege_set_length: *mut u32 => UserOut<'_, u32>,
+        granted_access: *mut u32 => UserOut<'_, u32>,
+        access_status: *mut NTSTATUS => UserOut<'_, NTSTATUS>,
     );
-    typed Partial, NtAccessCheckByType => crate::se::access::nt_access_check_by_type, ZwAccessCheckByType(
-        security_descriptor: *const c_void => CallerSelfDelimited,
-        principal_self_sid: *const c_void => CallerSelfDelimited,
+    req Partial, NtAccessCheckByType => crate::se::access::nt_access_check_by_type, ZwAccessCheckByType(
+        security_descriptor: *const c_void => UserSelfDelimited<'_>,
+        principal_self_sid: *const c_void => UserSelfDelimited<'_>,
         client_token: Handle,
         desired_access: u32,
         object_type_list: *const c_void => Unsupported,
         object_type_list_length: u32,
-        generic_mapping: *const GENERIC_MAPPING => CallerIn<GENERIC_MAPPING>,
-        privilege_set: *mut PRIVILEGE_SET => CallerOutBuf[DynLen::U32(privilege_set_length)],
-        privilege_set_length: *mut u32 => CallerInOut<u32>,
-        granted_access: *mut u32 => CallerOut<u32>,
-        access_status: *mut NTSTATUS => CallerOut<NTSTATUS>,
+        generic_mapping: *const GENERIC_MAPPING => UserIn<'_, GENERIC_MAPPING>,
+        privilege_set: *mut PRIVILEGE_SET => UserOutBuf<'_>[DynLen::U32(privilege_set_length)],
+        privilege_set_length: *mut u32 => UserOut<'_, u32>,
+        granted_access: *mut u32 => UserOut<'_, u32>,
+        access_status: *mut NTSTATUS => UserOut<'_, NTSTATUS>,
     );
-    typed Partial, NtAccessCheckAndAuditAlarm => crate::se::access::nt_access_check_and_audit_alarm, ZwAccessCheckAndAuditAlarm(
-        subsystem_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+    req Partial, NtAccessCheckAndAuditAlarm => crate::se::access::nt_access_check_and_audit_alarm, ZwAccessCheckAndAuditAlarm(
+        subsystem_name: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
         handle_id: *mut c_void => UserVa,
-        object_type_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
-        object_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
-        security_descriptor: *const c_void => CallerSelfDelimited,
+        object_type_name: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
+        object_name: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
+        security_descriptor: *const c_void => UserSelfDelimited<'_>,
         desired_access: u32,
-        generic_mapping: *const GENERIC_MAPPING => CallerIn<GENERIC_MAPPING>,
+        generic_mapping: *const GENERIC_MAPPING => UserIn<'_, GENERIC_MAPPING>,
         object_creation: u8,
-        granted_access: *mut u32 => CallerOut<u32>,
-        access_status: *mut NTSTATUS => CallerOut<NTSTATUS>,
-        generate_on_close: *mut u8 => CallerOut<u8>,
+        granted_access: *mut u32 => UserOut<'_, u32>,
+        access_status: *mut NTSTATUS => UserOut<'_, NTSTATUS>,
+        generate_on_close: *mut u8 => UserOut<'_, u8>,
     );
-    typed Partial, NtAccessCheckByTypeAndAuditAlarm => crate::se::access::nt_access_check_by_type_and_audit_alarm, ZwAccessCheckByTypeAndAuditAlarm(
-        subsystem_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+    req Partial, NtAccessCheckByTypeAndAuditAlarm => crate::se::access::nt_access_check_by_type_and_audit_alarm, ZwAccessCheckByTypeAndAuditAlarm(
+        subsystem_name: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
         handle_id: *mut c_void => UserVa,
-        object_type_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
-        object_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
-        security_descriptor: *const c_void => CallerSelfDelimited,
-        principal_self_sid: *const c_void => CallerSelfDelimited,
+        object_type_name: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
+        object_name: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
+        security_descriptor: *const c_void => UserSelfDelimited<'_>,
+        principal_self_sid: *const c_void => UserSelfDelimited<'_>,
         desired_access: u32,
         audit_type: u32,
         flags: u32,
         object_type_list: *const c_void => Unsupported,
         object_type_list_length: u32,
-        generic_mapping: *const GENERIC_MAPPING => CallerIn<GENERIC_MAPPING>,
+        generic_mapping: *const GENERIC_MAPPING => UserIn<'_, GENERIC_MAPPING>,
         object_creation: u8,
-        granted_access: *mut u32 => CallerOut<u32>,
-        access_status: *mut NTSTATUS => CallerOut<NTSTATUS>,
-        generate_on_close: *mut u8 => CallerOut<u8>,
+        granted_access: *mut u32 => UserOut<'_, u32>,
+        access_status: *mut NTSTATUS => UserOut<'_, NTSTATUS>,
+        generate_on_close: *mut u8 => UserOut<'_, u8>,
     );
-    typed Partial, NtCloseObjectAuditAlarm => crate::se::audit::NtCloseObjectAuditAlarm, ZwCloseObjectAuditAlarm(
+    req Partial, NtCloseObjectAuditAlarm => crate::se::audit::close_object_audit_alarm, ZwCloseObjectAuditAlarm(
         subsystem_name: *const UNICODE_STRING => Unsupported,
         handle_id: *mut c_void => UserVa,
         generate_on_close: u8,
     );
-    typed Partial, NtDeleteObjectAuditAlarm => crate::se::audit::NtDeleteObjectAuditAlarm, ZwDeleteObjectAuditAlarm(
+    req Partial, NtDeleteObjectAuditAlarm => crate::se::audit::delete_object_audit_alarm, ZwDeleteObjectAuditAlarm(
         subsystem_name: *const UNICODE_STRING => Unsupported,
         handle_id: *mut c_void => UserVa,
         generate_on_close: u8,
     );
-    typed Partial, NtPrivilegeObjectAuditAlarm => crate::se::audit::NtPrivilegeObjectAuditAlarm, ZwPrivilegeObjectAuditAlarm(
+    req Partial, NtPrivilegeObjectAuditAlarm => crate::se::audit::privilege_object_audit_alarm, ZwPrivilegeObjectAuditAlarm(
         subsystem_name: *const UNICODE_STRING => Unsupported,
         handle_id: *mut c_void => UserVa,
         client_token: nk_ntabi::ob::Handle,
@@ -2214,22 +2433,22 @@ register_services! {
         privileges: *const PRIVILEGE_SET => Unsupported,
         access_granted: u8,
     );
-    typed Partial, NtPrivilegedServiceAuditAlarm => crate::se::audit::NtPrivilegedServiceAuditAlarm, ZwPrivilegedServiceAuditAlarm(
+    req Partial, NtPrivilegedServiceAuditAlarm => crate::se::audit::privileged_service_audit_alarm, ZwPrivilegedServiceAuditAlarm(
         subsystem_name: *const UNICODE_STRING => Unsupported,
         service_name: *const UNICODE_STRING => Unsupported,
         client_token: nk_ntabi::ob::Handle,
         privileges: *const PRIVILEGE_SET => Unsupported,
         access_granted: u8,
     );
-    typed Implemented, NtCompareTokens => crate::se::zwtoken::compare_tokens, ZwCompareTokens(
+    req Implemented, NtCompareTokens => crate::se::zwtoken::compare_tokens, ZwCompareTokens(
         first_token_handle: Handle,
         second_token_handle: Handle,
-        equal: *mut u8 => CallerOut<u8>,
+        equal: *mut u8 => UserOut<'_, u8>,
     );
-    typed Implemented, NtImpersonateThread => crate::se::impersonate::impersonate_thread, ZwImpersonateThread(
+    req Implemented, NtImpersonateThread => crate::se::impersonate::impersonate_thread, ZwImpersonateThread(
         server_thread_handle: Handle,
         client_thread_handle: Handle,
-        security_qos: *const SECURITY_QUALITY_OF_SERVICE => CallerIn<SECURITY_QUALITY_OF_SERVICE>,
+        security_qos: *const SECURITY_QUALITY_OF_SERVICE => UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
     );
     safe Implemented, NtFlushProcessWriteBuffers => crate::ke::NtFlushProcessWriteBuffers, ZwFlushProcessWriteBuffers();
     typed Implemented, NtQueryTimerResolution => crate::ke::time::query_timer_resolution, ZwQueryTimerResolution(
@@ -2259,7 +2478,7 @@ register_services! {
         timer_handle: Handle,
         due_time: *const i64 => CallerIn<i64>,
     );
-    safe Implemented, NtIsProcessInJob => crate::ps::job::NtIsProcessInJob, ZwIsProcessInJob(
+    req_scalar Implemented, NtIsProcessInJob => crate::ps::job::is_process_in_job, ZwIsProcessInJob(
         process_handle: nk_ntabi::ob::Handle,
         job_handle: nk_ntabi::ob::Handle,
     );
@@ -2345,71 +2564,71 @@ register_services! {
         extended_parameters: *mut c_void => CallerInBuf[(extended_parameter_count as usize).saturating_mul(core::mem::size_of::<nk_ntabi::mm::MEM_EXTENDED_PARAMETER>())],
         extended_parameter_count: u32,
     );
-    typed Implemented, NtPrivilegeCheck => crate::se::zwtoken::privilege_check, ZwPrivilegeCheck(
+    req Implemented, NtPrivilegeCheck => crate::se::zwtoken::privilege_check, ZwPrivilegeCheck(
         client_token: Handle,
-        required_privileges: *mut PRIVILEGE_SET => CallerInOutBuf[DynLen::TokenArray(required_privileges.cast(), 8, 12)],
-        result: *mut u8 => CallerOut<u8>,
+        required_privileges: *mut PRIVILEGE_SET => UserCountedInOut<'_, PrivilegeSetSpec>,
+        result: *mut u8 => UserOut<'_, u8>,
     );
-    typed Partial, NtFilterToken => crate::se::zwtoken::filter_token, ZwFilterToken(
+    req Partial, NtFilterToken => crate::se::zwtoken::filter_token, ZwFilterToken(
         existing_token_handle: Handle,
         flags: u32,
-        sids_to_disable: *mut c_void => CallerInBuf[DynLen::TokenArray(sids_to_disable.cast(), 8, 16)],
-        privileges_to_delete: *mut c_void => CallerInBuf[DynLen::TokenArray(privileges_to_delete.cast(), 4, 12)],
-        restricted_sids: *mut c_void => CallerInBuf[DynLen::TokenArray(restricted_sids.cast(), 8, 16)],
-        new_token_handle: *mut Handle => CallerOut<Handle>,
+        sids_to_disable: *mut c_void => UserCounted<'_, TokenGroupsSpec>,
+        privileges_to_delete: *mut c_void => UserCounted<'_, TokenPrivilegesSpec>,
+        restricted_sids: *mut c_void => UserCounted<'_, TokenGroupsSpec>,
+        new_token_handle: *mut Handle => UserOut<'_, Handle>,
     );
-    typed Partial, NtCreateToken => crate::se::zwtoken::create_token, ZwCreateToken(
-        token_handle: *mut Handle => CallerOut<Handle>,
+    req Partial, NtCreateToken => crate::se::zwtoken::create_token, ZwCreateToken(
+        token_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         token_type: u32,
-        authentication_id: *const nk_ntabi::se::LUID => CallerIn<nk_ntabi::se::LUID>,
-        expiration_time: *const i64 => CallerIn<i64>,
-        user: *const c_void => CallerInBuf[16],
-        groups: *const c_void => CallerInBuf[DynLen::TokenArray(groups.cast(), 8, 16)],
-        privileges: *const c_void => CallerInBuf[DynLen::TokenArray(privileges.cast(), 4, 12)],
-        owner: *const c_void => CallerInBuf[8],
-        primary_group: *const c_void => CallerInBuf[8],
-        default_dacl: *const c_void => CallerInBuf[8],
-        source: *const c_void => CallerInBuf[16],
+        authentication_id: *const nk_ntabi::se::LUID => UserIn<'_, nk_ntabi::se::LUID>,
+        expiration_time: *const i64 => UserIn<'_, i64>,
+        user: *const c_void => UserInBuf<'_>[16],
+        groups: *const c_void => UserCounted<'_, TokenGroupsSpec>,
+        privileges: *const c_void => UserCounted<'_, TokenPrivilegesSpec>,
+        owner: *const c_void => UserInBuf<'_>[8],
+        primary_group: *const c_void => UserInBuf<'_>[8],
+        default_dacl: *const c_void => UserInBuf<'_>[8],
+        source: *const c_void => UserInBuf<'_>[16],
     );
-    typed Partial, NtCreateTokenEx => crate::se::zwtoken::create_token_ex, ZwCreateTokenEx(
-        token_handle: *mut Handle => CallerOut<Handle>,
+    req Partial, NtCreateTokenEx => crate::se::zwtoken::create_token_ex, ZwCreateTokenEx(
+        token_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         token_type: u32,
-        authentication_id: *const nk_ntabi::se::LUID => CallerIn<nk_ntabi::se::LUID>,
-        expiration_time: *const i64 => CallerIn<i64>,
-        user: *const c_void => CallerInBuf[16],
-        groups: *const c_void => CallerInBuf[DynLen::TokenArray(groups.cast(), 8, 16)],
-        privileges: *const c_void => CallerInBuf[DynLen::TokenArray(privileges.cast(), 4, 12)],
+        authentication_id: *const nk_ntabi::se::LUID => UserIn<'_, nk_ntabi::se::LUID>,
+        expiration_time: *const i64 => UserIn<'_, i64>,
+        user: *const c_void => UserInBuf<'_>[16],
+        groups: *const c_void => UserCounted<'_, TokenGroupsSpec>,
+        privileges: *const c_void => UserCounted<'_, TokenPrivilegesSpec>,
         user_attributes: *const c_void => Unsupported,
         device_attributes: *const c_void => Unsupported,
         device_groups: *const c_void => Unsupported,
         mandatory_policy: *const c_void => Unsupported,
-        owner: *const c_void => CallerInBuf[8],
-        primary_group: *const c_void => CallerInBuf[8],
-        default_dacl: *const c_void => CallerInBuf[8],
-        source: *const c_void => CallerInBuf[16],
+        owner: *const c_void => UserInBuf<'_>[8],
+        primary_group: *const c_void => UserInBuf<'_>[8],
+        default_dacl: *const c_void => UserInBuf<'_>[8],
+        source: *const c_void => UserInBuf<'_>[16],
     );
-    typed Partial, NtCreateLowBoxToken => crate::se::zwtoken::create_low_box_token, ZwCreateLowBoxToken(
-        token_handle: *mut Handle => CallerOut<Handle>,
+    req Partial, NtCreateLowBoxToken => crate::se::zwtoken::create_low_box_token, ZwCreateLowBoxToken(
+        token_handle: *mut Handle => UserOut<'_, Handle>,
         existing_token_handle: Handle,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        package_sid: *const c_void => CallerSelfDelimited,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        package_sid: *const c_void => UserSelfDelimited<'_>,
         capability_count: u32,
         capabilities: *const c_void => Unsupported,
         handle_count: u32,
-        handles: *const Handle => CallerIn<Handle>,
+        handles: *const Handle => UserIn<'_, Handle>,
     );
-    typed Partial, NtAdjustGroupsToken => crate::se::zwtoken::adjust_groups_token, ZwAdjustGroupsToken(
+    req Partial, NtAdjustGroupsToken => crate::se::zwtoken::adjust_groups_token, ZwAdjustGroupsToken(
         token_handle: Handle,
         reset_to_default: u8,
-        new_state: *const c_void => CallerInBuf[DynLen::TokenArray(new_state.cast(), 8, 16)],
+        new_state: *const c_void => UserCounted<'_, TokenGroupsSpec>,
         buffer_length: u32,
-        previous_state: *mut c_void => CallerOutBuf[buffer_length as usize],
-        return_length: *mut u32 => CallerOut<u32>,
+        previous_state: *mut c_void => UserOutBuf<'_>[buffer_length as usize],
+        return_length: *mut u32 => UserOut<'_, u32>,
     );
     typed Implemented, NtQuerySystemEnvironmentValueEx => crate::hal::variables::query_system_environment_value_ex, ZwQuerySystemEnvironmentValueEx(
         variable_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
@@ -2422,22 +2641,22 @@ register_services! {
         variable_name: *const UNICODE_STRING => Unsupported,
         variable_value: *const UNICODE_STRING => Unsupported,
     );
-    typed Partial, NtGetCachedSigningLevel => crate::se::zwtoken::get_cached_signing_level, ZwGetCachedSigningLevel(
+    req Partial, NtGetCachedSigningLevel => crate::se::zwtoken::get_cached_signing_level, ZwGetCachedSigningLevel(
         file: Handle,
-        flags: *mut u32 => CallerOut<u32>,
-        signing_level: *mut u8 => CallerOut<u8>,
-        thumbprint: *mut u8 => CallerOut<u8>,
-        thumbprint_size: *mut u32 => CallerOut<u32>,
-        thumbprint_algorithm: *mut u32 => CallerOut<u32>,
+        flags: *mut u32 => UserOut<'_, u32>,
+        signing_level: *mut u8 => UserOut<'_, u8>,
+        thumbprint: *mut u8 => UserOut<'_, u8>,
+        thumbprint_size: *mut u32 => UserOut<'_, u32>,
+        thumbprint_algorithm: *mut u32 => UserOut<'_, u32>,
     );
-    typed Partial, NtSetCachedSigningLevel => crate::se::zwtoken::NtSetCachedSigningLevel, ZwSetCachedSigningLevel(
+    req Partial, NtSetCachedSigningLevel => crate::se::zwtoken::set_cached_signing_level, ZwSetCachedSigningLevel(
         flags: u32,
         input_signing_level: u8,
         source_files: *mut Handle => Unsupported,
         source_file_count: u32,
         target_file: Handle,
     );
-    safe Implemented, NtCompareSigningLevels => crate::se::zwtoken::NtCompareSigningLevels, ZwCompareSigningLevels(
+    req_scalar Implemented, NtCompareSigningLevels => crate::se::zwtoken::compare_signing_levels, ZwCompareSigningLevels(
         first: u8,
         second: u8,
     );

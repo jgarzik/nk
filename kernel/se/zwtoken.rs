@@ -11,30 +11,33 @@ use super::token;
 use crate::ob::handle::{self, Granted, NoAccess, Right};
 use crate::ob::object::{self, ObRef};
 use crate::svc::capture::{
-    self, CallerIn, CallerInBuf, CallerInOutBuf, CallerOut, CallerOutBuf, CallerSelfDelimited,
-    Requestor, fields,
+    self, PrivilegeSetSpec, Requestor, TokenGroupsSpec, TokenPrivilegesSpec, UserCounted,
+    UserCountedInOut, UserIn, UserInBuf, UserOut, UserOutBuf, UserSelfDelimited, fields,
 };
-use core::mem::{offset_of, size_of};
+use core::mem::size_of;
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::{
-    LUID, LUID_AND_ATTRIBUTES, PRIVILEGE_SET, SID_AND_ATTRIBUTES, TOKEN_DEFAULT_DACL, TOKEN_GROUPS,
-    TOKEN_OWNER, TOKEN_PRIMARY_GROUP, TOKEN_PRIVILEGES,
+    LUID, LUID_AND_ATTRIBUTES, SID_AND_ATTRIBUTES, TOKEN_DEFAULT_DACL, TOKEN_OWNER,
+    TOKEN_PRIMARY_GROUP,
 };
 use nk_ntabi::status::*;
 use nk_se::information::{class_known, token_information_buffer};
 use nk_se::token::TokenType;
 
 crate::define_right!(token::TokenBody =>
-    struct TokenDuplicate = 0x0002;
-    struct TokenQuery = 0x0008;
-    struct TokenAdjustDefault = 0x0080;
-    struct TokenAdjustSessionId = 0x0100;
+    pub(super) struct TokenDuplicate = 0x0002;
+    pub(super) struct TokenQuery = 0x0008;
+    pub(super) struct TokenQuerySource = 0x0010;
+    pub(super) struct TokenAdjustPrivileges = 0x0020;
+    pub(super) struct TokenAdjustGroups = 0x0040;
+    pub(super) struct TokenAdjustDefault = 0x0080;
+    pub(super) struct TokenAdjustSessionId = 0x0100;
 );
 
 /// Capability-typed token lookup supporting Windows 10 token pseudo-handles
 /// (`-4` = current process token, `-5` = current thread token, `-6` = effective
 /// token) (`OB-15`, `SVC-7`).
-fn lookup_token<R: Right<token::TokenBody>>(
+pub(super) fn lookup_token<R: Right<token::TokenBody>>(
     handle: Handle,
     rq: &Requestor<'_>,
 ) -> Result<Granted<token::TokenBody, R>, NTSTATUS> {
@@ -76,68 +79,20 @@ fn lookup_token<R: Right<token::TokenBody>>(
     handle::lookup::<token::TokenBody, R>(handle, rq)
 }
 
-/// The token object a handle names, with what the handle was granted.
-/// Also resolves Windows 10 token pseudo-handles (`-4` = current process
-/// token, `-5` = current thread token, `-6` = effective token).
-pub(super) fn referenced_token(
-    handle: Handle,
-    desired: u32,
-) -> Result<(ObRef<token::TokenBody>, u32), NTSTATUS> {
-    let mode = crate::svc::capture::mode();
-    // Windows 10 token pseudo-handles (`-4`/`-5`/`-6`) grant ONLY
-    // `TOKEN_QUERY | TOKEN_QUERY_SOURCE` (`0x0018`), never adjust/duplicate
-    // rights (SEC-4).
-    const PSEUDO_GRANTED: u32 = 0x0018;
-    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
-    let raw = handle.as_usize() as isize;
-    if matches!(raw, -6..=-4) {
-        if crate::svc::capture::is_user(mode) {
-            let mapped = object::TOKEN_TYPE.resolve_access(desired & !MAXIMUM_ALLOWED);
-            if (mapped & !PSEUDO_GRANTED) != 0 {
-                return Err(STATUS_ACCESS_DENIED);
-            }
-        }
-        match raw {
-            -4 => {
-                let tok = crate::ps::process::CurrentProcess::get()
-                    .and_then(|p| p.primary_token())
-                    .ok_or(STATUS_NO_TOKEN)?;
-                return Ok((tok, PSEUDO_GRANTED));
-            }
-            -5 => {
-                let (tok, _) = crate::ke::thread::CurrentThread::get()
-                    .and_then(|t| t.impersonation_token())
-                    .ok_or(STATUS_NO_TOKEN)?;
-                return Ok((tok, PSEUDO_GRANTED));
-            }
-            -6 => {
-                let (tok, _) = crate::ke::thread::CurrentThread::get()
-                    .and_then(|t| t.effective_token())
-                    .ok_or(STATUS_NO_TOKEN)?;
-                return Ok((tok, PSEUDO_GRANTED));
-            }
-            _ => unreachable!(),
-        }
-    }
-    let hmode = crate::svc::capture::handle_mode(mode);
-    handle::reference_typed::<token::TokenBody>(handle, desired, hmode)
-        .map(|(body, information)| (body, information.granted))
-}
-
 /// Open a creation handle for a brand-new token object `token`, granting the
 /// caller's requested access (generic-mapped) without re-checking against any
 /// restrictive explicit SD just placed on the new token, matching Windows
 /// `ObInsertObject` creation-handle semantics.
 pub(super) fn open_created(
+    rq: &Requestor<'_>,
     token: &ObRef<token::TokenBody>,
     access: u32,
     attributes: u32,
-    opened: CallerOut<Handle>,
-) -> NTSTATUS {
-    let mode = opened.mode();
+    opened: UserOut<'_, Handle>,
+) -> Result<NTSTATUS, NTSTATUS> {
     let granted = object::TOKEN_TYPE.resolve_access(access);
-    let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
-    let h = match handle::open_typed(
+    let kernel_handle = handle::is_kernel_handle_open(rq.raw_mode(), attributes);
+    let h = handle::open_typed(
         token,
         granted,
         nk_ob::handles::Attributes {
@@ -145,262 +100,209 @@ pub(super) fn open_created(
             protect_from_close: (attributes & nk_ntabi::ob::OBJ_PROTECT_CLOSE) != 0,
         },
         kernel_handle,
-    ) {
-        Ok(h) => h,
-        Err(status) => return status,
-    };
+    )?;
     if let Err(err) = opened.write(h) {
-        let _ = handle::close_for(h.as_u64(), crate::svc::capture::handle_mode(mode));
-        return err;
+        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        return Err(err);
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// A handle to `token` with `access` and the attributes given, written
 /// to `opened`. Enforces `SeAccessCheck` for `UserMode` callers via
 /// `ObOpenObjectByPointer`.
 pub(super) fn open(
+    rq: &Requestor<'_>,
     token: &ObRef<token::TokenBody>,
     access: u32,
     attributes: u32,
-    opened: CallerOut<Handle>,
-) -> NTSTATUS {
-    let mode = opened.mode();
-    let h = match handle::open_object_by_ref(token, attributes, access, mode) {
-        Ok(h) => h,
-        Err(status) => return status,
-    };
+    opened: UserOut<'_, Handle>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let h = handle::open_object_by_ref(token, attributes, access, rq.raw_mode())?;
     if let Err(err) = opened.write(h) {
-        let _ = handle::close_for(h.as_u64(), crate::svc::capture::handle_mode(mode));
-        return err;
+        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        return Err(err);
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// [`ZwOpenProcessTokenEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwopenprocesstokenex):
 /// a handle to the primary token of the process a handle names.
 pub fn open_process_token_ex(
+    rq: &Requestor<'_>,
     process_handle: Handle,
     desired_access: u32,
     handle_attributes: u32,
-    token_handle: CallerOut<Handle>,
-) -> NTSTATUS {
+    token_handle: UserOut<'_, Handle>,
+) -> Result<NTSTATUS, NTSTATUS> {
     const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    let mode = token_handle.mode();
-    let (process, info) = match handle::reference_typed::<crate::ps::process::Process>(
+    let (process, info) = handle::reference_typed::<crate::ps::process::Process>(
         process_handle,
         0,
-        crate::svc::capture::handle_mode(mode),
-    ) {
-        Ok(found) => found,
-        Err(status) => return status,
-    };
-    if crate::svc::capture::is_user(mode)
+        rq.handle_mode(),
+    )?;
+    if rq.is_user()
         && (info.granted & (PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION)) == 0
     {
-        return STATUS_ACCESS_DENIED;
+        return Err(STATUS_ACCESS_DENIED);
     }
-    let Some(primary) = crate::ps::process::primary_token_of(&process) else {
-        return STATUS_NO_TOKEN;
-    };
-    open(&primary, desired_access, handle_attributes, token_handle)
+    let primary = crate::ps::process::primary_token_of(&process).ok_or(STATUS_NO_TOKEN)?;
+    open(
+        rq,
+        &primary,
+        desired_access,
+        handle_attributes,
+        token_handle,
+    )
 }
 
 /// [`ZwDuplicateToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwduplicatetoken):
 /// a new token that is a copy of the one a handle names, of the type
-/// asked, and a handle to it. Its impersonation level is that of the
-/// object attributes' quality of service, or the source token's own
-/// when there is none; `Token::duplicate_level` says which levels a
-/// copy of an impersonation token may have. No access asked for means
-/// the access the source handle has. A type that is neither primary
-/// nor impersonation is `STATUS_INVALID_PARAMETER`.
+/// asked, and a handle to it.
 pub fn duplicate_token(
+    rq: &Requestor<'_>,
     existing_handle: Handle,
     desired_access: u32,
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     effective_only: u8,
     token_type: u32,
-    new_handle: CallerOut<Handle>,
-) -> NTSTATUS {
+    new_handle: UserOut<'_, Handle>,
+) -> Result<NTSTATUS, NTSTATUS> {
     let new_type = match token_type {
         1 => TokenType::Primary,
         2 => TokenType::Impersonation,
-        _ => return STATUS_INVALID_PARAMETER,
+        _ => return Err(STATUS_INVALID_PARAMETER),
     };
-    let mode = object_attributes.mode();
-    let oa = match object_attributes.capture_oa() {
-        Ok(oa) => oa,
-        Err(status) => return status,
-    };
+    let oa = object_attributes.capture_oa()?;
     let (attributes, requested) = match oa.as_ref() {
         Some(oa) => (oa.attributes(), oa.qos().map(|q| q.ImpersonationLevel)),
         None => (0, None),
     };
-    let sd = match crate::se::assign_created_sd_from_oa(
+    let sd = crate::se::assign_created_sd_from_oa(
         oa.as_ref(),
         false,
         &object::TOKEN_TYPE.generic_mapping_copy(),
-        capture::PreviousMode::from_raw(mode),
-    ) {
-        Ok(sd) => sd,
-        Err(status) => return status,
-    };
-    let rq = Requestor::from_current_thread();
-    let source = match lookup_token::<TokenDuplicate>(existing_handle, &rq) {
-        Ok(found) => found,
-        Err(status) => return status,
-    };
+        rq.mode(),
+    )?;
+    let source = lookup_token::<TokenDuplicate>(existing_handle, rq)?;
     let granted = source.granted_access();
-    match source.token().duplicate_level(new_type, requested) {
-        Err(_) => STATUS_BAD_IMPERSONATION_LEVEL,
-        Ok(level) => match source.duplicate(new_type, level, effective_only != 0) {
-            None => STATUS_INSUFFICIENT_RESOURCES,
-            Some(held) => {
-                if let Some(ref sd_bytes) = sd
-                    && !crate::ob::security::set_typed(&held, sd_bytes)
-                {
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                }
-                let access = if desired_access == 0 {
-                    granted
-                } else {
-                    desired_access
-                };
-                open_created(&held, access, attributes, new_handle)
-            }
-        },
+    let level = source
+        .token()
+        .duplicate_level(new_type, requested)
+        .map_err(|_| STATUS_BAD_IMPERSONATION_LEVEL)?;
+    let held = source
+        .duplicate(new_type, level, effective_only != 0)
+        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    if let Some(ref sd_bytes) = sd
+        && !crate::ob::security::set_typed(&held, sd_bytes)
+    {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
+    let access = if desired_access == 0 {
+        granted
+    } else {
+        desired_access
+    };
+    open_created(rq, &held, access, attributes, new_handle)
 }
 
 /// [`ZwQueryInformationToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwqueryinformationtoken):
 /// what the token a handle names answers for `class`, in the caller's
-/// buffer (`nk_se::information::token_information_buffer`). In
-/// Windows' order: a class there is not is refused before the handle
-/// is looked at; a class this token has no answer for
-/// (`STATUS_INVALID_INFO_CLASS`) leaves `*return_length` alone; else
-/// `*return_length` is the length the answer takes, whether or not it
-/// fits (`STATUS_BUFFER_TOO_SMALL`).
+/// buffer (`nk_se::information::token_information_buffer`).
 pub fn query_information_token(
+    rq: &Requestor<'_>,
     token_handle: Handle,
     class: u32,
-    buffer: CallerOutBuf,
+    mut buffer: UserOutBuf<'_>,
     length: u32,
-    return_length: CallerOut<u32>,
-) -> NTSTATUS {
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_QUERY_SOURCE: u32 = 0x0010;
-    let mode = return_length.mode();
+    return_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if !class_known(class) {
-        if crate::kd::trace_miss() && !crate::svc::capture::is_user(mode) {
+        if crate::kd::trace_miss() && rq.is_kernel() {
             kprintln!("se-miss: ZwQueryInformationToken(class={class}) -> InvalidInfoClass");
         }
-        return STATUS_INVALID_INFO_CLASS;
+        return Err(STATUS_INVALID_INFO_CLASS);
     }
-    let req_access = if class == 7 {
-        TOKEN_QUERY_SOURCE
+    let source = if class == 7 {
+        lookup_token::<TokenQuerySource>(token_handle, rq)?.into_inner()
     } else {
-        TOKEN_QUERY
-    };
-    let source = match referenced_token(token_handle, req_access) {
-        Ok((source, _)) => source,
-        Err(status) => return status,
+        lookup_token::<TokenQuery>(token_handle, rq)?.into_inner()
     };
     if class == 12
     /* TokenSessionId */
     {
         let sid = source.session_id().to_le_bytes();
-        if let Err(status) = return_length.write(sid.len() as u32) {
-            return status;
-        }
+        return_length.write(sid.len() as u32)?;
         if sid.len() > length as usize {
-            return STATUS_BUFFER_TOO_SMALL;
+            return Ok(STATUS_BUFFER_TOO_SMALL);
         }
-        return match buffer.copy_from_slice(&sid) {
-            Ok(()) => STATUS_SUCCESS,
-            Err(status) => status,
-        };
+        buffer.copy_from_slice(&sid)?;
+        return Ok(STATUS_SUCCESS);
     }
     let snap = source.snapshot();
     match token_information_buffer(&snap, class, buffer.addr() as u64) {
-        Err(nk_se::information::QueryError::NotFound) => STATUS_NOT_FOUND,
-        Err(nk_se::information::QueryError::InvalidInfoClass) => STATUS_INVALID_INFO_CLASS,
+        Err(nk_se::information::QueryError::NotFound) => Err(STATUS_NOT_FOUND),
+        Err(nk_se::information::QueryError::InvalidInfoClass) => Err(STATUS_INVALID_INFO_CLASS),
         Ok(answer) => {
-            if let Err(status) = return_length.write(answer.len() as u32) {
-                return status;
-            }
+            return_length.write(answer.len() as u32)?;
             if answer.len() > length as usize {
-                STATUS_BUFFER_TOO_SMALL
+                Ok(STATUS_BUFFER_TOO_SMALL)
             } else {
-                match buffer.copy_from_slice(&answer) {
-                    Ok(()) => STATUS_SUCCESS,
-                    Err(status) => status,
-                }
+                buffer.copy_from_slice(&answer)?;
+                Ok(STATUS_SUCCESS)
             }
         }
     }
 }
 
 /// `NtQuerySecurityAttributesToken`: NK does not attach security attributes
-/// to tokens. When querying specific named attributes (`number_of_attributes > 0`),
-/// returns `STATUS_NOT_FOUND` (matching Windows when the named attribute is
-/// absent, as expected by `ntdll!LdrpInitializeProcess`). When enumerating all
-/// attributes (`attributes == NULL && number_of_attributes == 0`), returns an
-/// empty `TOKEN_SECURITY_ATTRIBUTES_INFORMATION` (`Version = 1, AttributeCount = 0`).
+/// to tokens.
 pub fn query_security_attributes_token(
+    rq: &Requestor<'_>,
     token_handle: Handle,
-    attributes: CallerInBuf,
+    attributes: UserInBuf<'_>,
     number_of_attributes: u32,
-    buffer: CallerOutBuf,
+    mut buffer: UserOutBuf<'_>,
     length: u32,
-    return_length: CallerOut<u32>,
-) -> NTSTATUS {
-    const TOKEN_QUERY: u32 = 0x0008;
-    if let Err(st) = referenced_token(token_handle, TOKEN_QUERY) {
-        return st;
-    }
+    return_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let _ = lookup_token::<TokenQuery>(token_handle, rq)?;
     if attributes.is_null() && number_of_attributes == 0 {
         const EMPTY_LEN: u32 = 16;
-        if !return_length.is_null()
-            && let Err(st) = return_length.write(EMPTY_LEN)
-        {
-            return st;
-        }
+        return_length.write_opt(EMPTY_LEN)?;
         if length < EMPTY_LEN {
-            return STATUS_BUFFER_TOO_SMALL;
+            return Ok(STATUS_BUFFER_TOO_SMALL);
         }
         let mut out = [0u8; EMPTY_LEN as usize];
         out[0..2].copy_from_slice(&1u16.to_le_bytes()); // Version = 1
-        return match buffer.copy_from_slice(&out) {
-            Ok(()) => STATUS_SUCCESS,
-            Err(st) => st,
-        };
+        buffer.copy_from_slice(&out)?;
+        return Ok(STATUS_SUCCESS);
     }
-    if !return_length.is_null()
-        && let Err(st) = return_length.write(0u32)
-    {
-        return st;
-    }
-    STATUS_NOT_FOUND
+    return_length.write_opt(0u32)?;
+    Ok(STATUS_NOT_FOUND)
 }
 
 /// `NtOpenProcessToken`: open the primary token of `process_handle`.
 pub fn open_process_token(
+    rq: &Requestor<'_>,
     process_handle: Handle,
     desired_access: u32,
-    token_handle: CallerOut<Handle>,
-) -> NTSTATUS {
-    open_process_token_ex(process_handle, desired_access, 0, token_handle)
+    token_handle: UserOut<'_, Handle>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    open_process_token_ex(rq, process_handle, desired_access, 0, token_handle)
 }
 
 /// `NtOpenThreadToken`: open the impersonation token of `thread_handle`.
 pub fn open_thread_token(
+    rq: &Requestor<'_>,
     thread_handle: Handle,
     desired_access: u32,
     open_as_self: u8,
-    token_handle: CallerOut<Handle>,
-) -> NTSTATUS {
+    token_handle: UserOut<'_, Handle>,
+) -> Result<NTSTATUS, NTSTATUS> {
     super::impersonate::open_thread_token_ex(
+        rq,
         thread_handle,
         desired_access,
         open_as_self,
@@ -411,51 +313,31 @@ pub fn open_thread_token(
 
 /// `NtAdjustPrivilegesToken`: enable or disable privileges held by `token_handle`.
 pub fn adjust_privileges_token(
+    rq: &Requestor<'_>,
     token_handle: Handle,
     disable_all_privileges: u8,
-    new_state: CallerInBuf,
+    new_state: UserCounted<'_, TokenPrivilegesSpec>,
     buffer_length: u32,
-    previous_state: CallerOutBuf,
-    return_length: CallerOut<u32>,
-) -> NTSTATUS {
-    const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
-    const TOKEN_QUERY: u32 = 0x0008;
+    mut previous_state: UserOutBuf<'_>,
+    return_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     const STATUS_NOT_ALL_ASSIGNED: NTSTATUS = 0x0000_0106;
     const MAX_PRIVS: usize = 64;
 
-    let mode = new_state.mode();
-    let (source, granted) = match referenced_token(token_handle, 0) {
-        Ok(s) => s,
-        Err(st) => return st,
+    let base = lookup_token::<NoAccess>(token_handle, rq)?;
+    let source = base.check::<TokenAdjustPrivileges>(rq)?;
+    let source = if !previous_state.is_null() {
+        source.check::<TokenQuery>(rq)?.into_inner()
+    } else {
+        source.into_inner()
     };
-    if crate::svc::capture::is_user(mode) {
-        if (granted & TOKEN_ADJUST_PRIVILEGES) == 0 {
-            return STATUS_ACCESS_DENIED;
-        }
-        if !previous_state.is_null() && (granted & TOKEN_QUERY) == 0 {
-            return STATUS_ACCESS_DENIED;
-        }
-    }
 
     let mut reqs: alloc::vec::Vec<(u64, u32)> = alloc::vec::Vec::new();
     if disable_all_privileges == 0 {
-        if new_state.is_null() {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let count = match new_state.read::<u32>() {
-            Ok(c) => c as usize,
-            Err(st) => return st,
-        };
-        if count > MAX_PRIVS {
-            return STATUS_INVALID_PARAMETER;
-        }
-        for i in 0..count {
-            let la = match new_state
-                .read_at::<LUID_AND_ATTRIBUTES>(4 + i * size_of::<LUID_AND_ATTRIBUTES>())
-            {
-                Ok(v) => v,
-                Err(st) => return st,
-            };
+        let entries = new_state
+            .capture_entries(MAX_PRIVS)?
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+        for la in entries {
             let luid = u64::from(la.Luid.LowPart) | (u64::from(la.Luid.HighPart as u32) << 32);
             reqs.push((luid, la.Attributes));
         }
@@ -466,27 +348,17 @@ pub fn adjust_privileges_token(
         match source.adjust_privileges(disable_all_privileges != 0, &reqs, prev_cap) {
             token::AdjustPrivilegesOutcome::Applied(res, needed) => (res, needed),
             token::AdjustPrivilegesOutcome::BufferTooSmall(needed) => {
-                if !return_length.is_null()
-                    && let Err(st) = return_length.write(needed)
-                {
-                    return st;
-                }
-                return STATUS_BUFFER_TOO_SMALL;
+                return_length.write_opt(needed)?;
+                return Ok(STATUS_BUFFER_TOO_SMALL);
             }
         };
 
-    if !return_length.is_null()
-        && let Err(st) = return_length.write(needed)
-    {
-        return st;
-    }
+    return_length.write_opt(needed)?;
     if !previous_state.is_null() {
         if buffer_length < needed {
-            return STATUS_BUFFER_TOO_SMALL;
+            return Ok(STATUS_BUFFER_TOO_SMALL);
         }
-        if let Err(st) = previous_state.write(prev.len() as u32) {
-            return st;
-        }
+        previous_state.write(prev.len() as u32)?;
         for (i, &(luid, attrs)) in prev.iter().enumerate() {
             let la = LUID_AND_ATTRIBUTES {
                 Luid: LUID {
@@ -495,29 +367,24 @@ pub fn adjust_privileges_token(
                 },
                 Attributes: attrs,
             };
-            if let Err(st) = previous_state.write_at(4 + i * size_of::<LUID_AND_ATTRIBUTES>(), la) {
-                return st;
-            }
+            previous_state.write_at(4 + i * size_of::<LUID_AND_ATTRIBUTES>(), la)?;
         }
     }
-    if all_assigned {
+    Ok(if all_assigned {
         STATUS_SUCCESS
     } else {
         STATUS_NOT_ALL_ASSIGNED
-    }
+    })
 }
 
-/// `NtSetInformationToken`: update mutable token fields (`TokenSessionId` = 12,
-/// `TokenSessionReference` = 14, `TokenDefaultDacl` = 6, `TokenOwner` = 4,
-/// `TokenPrimaryGroup` = 5, `TokenOrigin` = 17, `TokenLinkedToken` = 19,
-/// `TokenVirtualizationAllowed` = 23, `TokenVirtualizationEnabled` = 24,
-/// `TokenIntegrityLevel` = 25, `TokenUIAccess` = 26, `TokenMandatoryPolicy` = 27).
+/// `NtSetInformationToken`: update mutable token fields.
 pub fn set_information_token(
+    rq: &Requestor<'_>,
     token_handle: Handle,
     token_information_class: u32,
-    token_information: CallerInBuf,
+    token_information: UserInBuf<'_>,
     token_information_length: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     const TOKEN_OWNER: u32 = 4;
     const TOKEN_PRIMARY_GROUP: u32 = 5;
     const TOKEN_DEFAULT_DACL: u32 = 6;
@@ -532,64 +399,43 @@ pub fn set_information_token(
     const TOKEN_UI_ACCESS: u32 = 26;
     const TOKEN_MANDATORY_POLICY: u32 = 27;
 
-    let mode = token_information.mode();
-    let rq = Requestor::from_current_thread();
-    let base = match lookup_token::<NoAccess>(token_handle, &rq) {
-        Ok(s) => s,
-        Err(st) => return st,
-    };
+    let mode = rq.raw_mode();
+    let base = lookup_token::<NoAccess>(token_handle, rq)?;
     match token_information_class {
         TOKEN_SESSION_ID => {
-            let source = match base.check::<TokenAdjustSessionId>(&rq) {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
-            if rq.is_user() {
-                let ok = super::access::SeSinglePrivilegeCheck(
+            let source = base.check::<TokenAdjustSessionId>(rq)?;
+            if rq.is_user()
+                && super::access::SeSinglePrivilegeCheck(
                     LUID {
                         LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
                         HighPart: 0,
                     },
                     mode,
-                );
-                if ok == 0 {
-                    return STATUS_PRIVILEGE_NOT_HELD;
-                }
+                ) == 0
+            {
+                return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
             if token_information_length < 4 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let sid = match token_information.read::<u32>() {
-                Ok(v) => v,
-                Err(st) => return st,
-            };
+            let sid = token_information.read::<u32>()?;
             source.set_session_id(sid);
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
         TOKEN_MANDATORY_POLICY => {
-            let source = match base.check::<TokenAdjustDefault>(&rq) {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
+            let source = base.check::<TokenAdjustDefault>(rq)?;
             if token_information_length < 4 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let policy = match token_information.read::<u32>() {
-                Ok(v) => v,
-                Err(st) => return st,
-            };
+            let policy = token_information.read::<u32>()?;
             if (policy & !0x3) != 0 {
-                return STATUS_INVALID_PARAMETER;
+                return Err(STATUS_INVALID_PARAMETER);
             }
             source.set_mandatory_policy(policy);
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
         TOKEN_UI_ACCESS => {
-            let source = match base.check::<TokenAdjustDefault>(&rq) {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
-            // Enabling or modifying UIAccess from user mode requires `SeTcbPrivilege` (SEC-1).
+            let source = base.check::<TokenAdjustDefault>(rq)?;
             if rq.is_user()
                 && super::access::SeSinglePrivilegeCheck(
                     LUID {
@@ -599,65 +445,26 @@ pub fn set_information_token(
                     mode,
                 ) == 0
             {
-                return STATUS_PRIVILEGE_NOT_HELD;
+                return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
             if token_information_length < 4 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let val = match token_information.read::<u32>() {
-                Ok(v) => v,
-                Err(st) => return st,
-            };
+            let val = token_information.read::<u32>()?;
             source.set_ui_access(u32::from(val != 0));
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
         TOKEN_VIRTUALIZATION_ENABLED => {
-            let source = match base.check::<TokenAdjustDefault>(&rq) {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
+            let source = base.check::<TokenAdjustDefault>(rq)?;
             if token_information_length < 4 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let val = match token_information.read::<u32>() {
-                Ok(v) => v,
-                Err(st) => return st,
-            };
+            let val = token_information.read::<u32>()?;
             source.set_virtualization_enabled(u32::from(val != 0));
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
         TOKEN_ORIGIN => {
-            let source = match base.check::<TokenAdjustDefault>(&rq) {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
-            if rq.is_user() {
-                let ok = super::access::SeSinglePrivilegeCheck(
-                    LUID {
-                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                );
-                if ok == 0 {
-                    return STATUS_PRIVILEGE_NOT_HELD;
-                }
-            }
-            if token_information_length < 8 {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
-            let origin = match token_information.read::<u64>() {
-                Ok(v) => v,
-                Err(st) => return st,
-            };
-            source.set_origin(origin);
-            STATUS_SUCCESS
-        }
-        TOKEN_VIRTUALIZATION_ALLOWED => {
-            let source = match base.check::<TokenAdjustDefault>(&rq) {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
+            let source = base.check::<TokenAdjustDefault>(rq)?;
             if rq.is_user()
                 && super::access::SeSinglePrivilegeCheck(
                     LUID {
@@ -667,49 +474,51 @@ pub fn set_information_token(
                     mode,
                 ) == 0
             {
-                return STATUS_PRIVILEGE_NOT_HELD;
+                return Err(STATUS_PRIVILEGE_NOT_HELD);
+            }
+            if token_information_length < 8 {
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
+            }
+            let origin = token_information.read::<u64>()?;
+            source.set_origin(origin);
+            Ok(STATUS_SUCCESS)
+        }
+        TOKEN_VIRTUALIZATION_ALLOWED => {
+            let source = base.check::<TokenAdjustDefault>(rq)?;
+            if rq.is_user()
+                && super::access::SeSinglePrivilegeCheck(
+                    LUID {
+                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    mode,
+                ) == 0
+            {
+                return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
             if token_information_length < 4 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let val = match token_information.read::<u32>() {
-                Ok(v) => v,
-                Err(st) => return st,
-            };
+            let val = token_information.read::<u32>()?;
             source.set_virtualization_allowed(u32::from(val != 0));
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
         TOKEN_INTEGRITY_LEVEL => {
-            let source = match base.check::<TokenAdjustDefault>(&rq) {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
+            let source = base.check::<TokenAdjustDefault>(rq)?;
             if token_information_length < 16 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            // `TOKEN_MANDATORY_LABEL`: `{ Label: SID_AND_ATTRIBUTES }`.
-            let label = match token_information.capture::<SID_AND_ATTRIBUTES>() {
-                Ok(b) => b,
-                Err(st) => return st,
-            };
+            let label = token_information.capture::<SID_AND_ATTRIBUTES>()?;
             let sid_buf = label.nested_self_delimited(fields::SID_AND_ATTRIBUTES_SID);
             if sid_buf.is_null() {
-                return STATUS_INVALID_SID;
+                return Err(STATUS_INVALID_SID);
             }
-            let sid = match sid_buf.capture_sid() {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
-            // Mandatory label SID must be `S-1-16-<rid>` (authority 16, 1 sub-authority).
+            let sid = sid_buf.capture_sid()?;
             if sid.len() != 12 || nk_se::sid::authority(&sid) != [0, 0, 0, 0, 0, 16] || sid[1] != 1
             {
-                return STATUS_INVALID_SID;
+                return Err(STATUS_INVALID_SID);
             }
             let new_rid = u32::from_le_bytes([sid[8], sid[9], sid[10], sid[11]]);
-            // Windows: lowering integrity requires only `TOKEN_ADJUST_DEFAULT`;
-            // raising above the current level requires `SeRelabelPrivilege` or
-            // `SeTcbPrivilege` (used by `lsass.exe`/`services.exe`, where
-            // `SeRelabelPrivilege` is held disabled in the System token).
             let allow_raise = !rq.is_user()
                 || super::access::SeSinglePrivilegeCheck(
                     LUID {
@@ -726,30 +535,21 @@ pub fn set_information_token(
                     mode,
                 ) != 0;
             if !source.try_set_integrity_rid(new_rid, allow_raise) {
-                return STATUS_PRIVILEGE_NOT_HELD;
+                return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
         TOKEN_OWNER => {
-            let source = match base.check::<TokenAdjustDefault>(&rq) {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
+            let source = base.check::<TokenAdjustDefault>(rq)?;
             if token_information_length < size_of::<TOKEN_OWNER>() as u32 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let owner_cap = match token_information.capture::<TOKEN_OWNER>() {
-                Ok(b) => b,
-                Err(st) => return st,
-            };
+            let owner_cap = token_information.capture::<TOKEN_OWNER>()?;
             let sid_buf = owner_cap.nested_self_delimited(fields::TOKEN_OWNER_SID);
             if sid_buf.is_null() {
-                return STATUS_INVALID_OWNER;
+                return Err(STATUS_INVALID_OWNER);
             }
-            let sid = match sid_buf.capture_sid() {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
+            let sid = sid_buf.capture_sid()?;
             let snap = source.snapshot();
             if rq.is_user()
                 && !snap.may_own(&sid)
@@ -768,63 +568,42 @@ pub fn set_information_token(
                     mode,
                 ) == 0
             {
-                return STATUS_INVALID_OWNER;
+                return Err(STATUS_INVALID_OWNER);
             }
             source.set_owner(sid);
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
         TOKEN_PRIMARY_GROUP => {
-            let source = match base.check::<TokenAdjustDefault>(&rq) {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
+            let source = base.check::<TokenAdjustDefault>(rq)?;
             if token_information_length < size_of::<TOKEN_PRIMARY_GROUP>() as u32 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let pg_cap = match token_information.capture::<TOKEN_PRIMARY_GROUP>() {
-                Ok(b) => b,
-                Err(st) => return st,
-            };
+            let pg_cap = token_information.capture::<TOKEN_PRIMARY_GROUP>()?;
             let sid_buf = pg_cap.nested_self_delimited(fields::TOKEN_PRIMARY_GROUP_SID);
             if sid_buf.is_null() {
-                return STATUS_INVALID_PRIMARY_GROUP;
+                return Err(STATUS_INVALID_PRIMARY_GROUP);
             }
-            let sid = match sid_buf.capture_sid() {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
+            let sid = sid_buf.capture_sid()?;
             source.set_primary_group(sid);
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
         TOKEN_DEFAULT_DACL => {
-            let source = match base.check::<TokenAdjustDefault>(&rq) {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
+            let source = base.check::<TokenAdjustDefault>(rq)?;
             if token_information_length < size_of::<TOKEN_DEFAULT_DACL>() as u32 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let dacl_cap = match token_information.capture::<TOKEN_DEFAULT_DACL>() {
-                Ok(b) => b,
-                Err(st) => return st,
-            };
+            let dacl_cap = token_information.capture::<TOKEN_DEFAULT_DACL>()?;
             let acl_buf = dacl_cap.nested_self_delimited(fields::TOKEN_DEFAULT_DACL_ACL);
             let dacl = if acl_buf.is_null() {
                 None
             } else {
-                match acl_buf.capture_acl() {
-                    Ok(a) => Some(a),
-                    Err(st) => return st,
-                }
+                Some(acl_buf.capture_acl()?)
             };
             source.set_default_dacl(dacl);
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
         TOKEN_SESSION_REFERENCE => {
-            let source = match base.check::<TokenAdjustDefault>(&rq) {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
+            let source = base.check::<TokenAdjustDefault>(rq)?;
             if rq.is_user()
                 && super::access::SeSinglePrivilegeCheck(
                     LUID {
@@ -834,23 +613,17 @@ pub fn set_information_token(
                     mode,
                 ) == 0
             {
-                return STATUS_PRIVILEGE_NOT_HELD;
+                return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
             if token_information_length < 4 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let val = match token_information.read::<u32>() {
-                Ok(v) => v,
-                Err(st) => return st,
-            };
+            let val = token_information.read::<u32>()?;
             source.set_session_reference(val);
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
         TOKEN_LINKED_TOKEN => {
-            let source = match base.check::<TokenAdjustDefault>(&rq) {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
+            let source = base.check::<TokenAdjustDefault>(rq)?;
             if rq.is_user()
                 && super::access::SeSinglePrivilegeCheck(
                     LUID {
@@ -867,34 +640,23 @@ pub fn set_information_token(
                     mode,
                 ) == 0
             {
-                return STATUS_PRIVILEGE_NOT_HELD;
+                return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
             if token_information_length < 8 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let raw_handle = match token_information.read::<u64>() {
-                Ok(h) => h,
-                Err(st) => return st,
-            };
+            let raw_handle = token_information.read::<u64>()?;
             let linked_h = Handle::from_u64(raw_handle);
             if linked_h.is_null() {
                 source.set_linked_token(None);
             } else {
-                let linked = match lookup_token::<TokenQuery>(linked_h, &rq) {
-                    Ok(t) => t.into_inner(),
-                    Err(st) => return st,
-                };
+                let linked = lookup_token::<TokenQuery>(linked_h, rq)?.into_inner();
                 source.set_linked_token(Some(linked));
             }
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
         TOKEN_AUDIT_POLICY => {
-            // Windows requires `SeTcbPrivilege` to set `TokenAuditPolicy`
-            // (and permits `token_information_length == 0` to clear policy).
-            let source = match base.check::<TokenAdjustDefault>(&rq) {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
+            let source = base.check::<TokenAdjustDefault>(rq)?;
             if rq.is_user()
                 && super::access::SeSinglePrivilegeCheck(
                     LUID {
@@ -904,46 +666,36 @@ pub fn set_information_token(
                     mode,
                 ) == 0
             {
-                return STATUS_PRIVILEGE_NOT_HELD;
+                return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
             if token_information_length == 0 {
                 source.set_audit_policy(None);
             } else {
                 let len = token_information_length as usize;
                 if len > 64 * 1024 {
-                    return STATUS_INVALID_PARAMETER;
+                    return Err(STATUS_INVALID_PARAMETER);
                 }
-                let bytes = match token_information.capture_bytes(len) {
-                    Ok(b) => b,
-                    Err(st) => return st,
-                };
+                let bytes = token_information.capture_bytes(len)?;
                 source.set_audit_policy(Some(bytes));
             }
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
-        _ => STATUS_INVALID_INFO_CLASS,
+        _ => Err(STATUS_INVALID_INFO_CLASS),
     }
 }
 
-/// `NtCompareTokens`: compare two tokens for security equivalence (user SID,
-/// token type, session, and group/privilege sets).
+/// `NtCompareTokens`: compare two tokens for security equivalence.
 pub fn compare_tokens(
+    rq: &Requestor<'_>,
     first_token_handle: Handle,
     second_token_handle: Handle,
-    equal: CallerOut<u8>,
-) -> NTSTATUS {
-    const TOKEN_QUERY: u32 = 0x0008;
+    equal: UserOut<'_, u8>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if equal.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let (a, _) = match referenced_token(first_token_handle, TOKEN_QUERY) {
-        Ok(s) => s,
-        Err(st) => return st,
-    };
-    let (b, _) = match referenced_token(second_token_handle, TOKEN_QUERY) {
-        Ok(s) => s,
-        Err(st) => return st,
-    };
+    let a = lookup_token::<TokenQuery>(first_token_handle, rq)?;
+    let b = lookup_token::<TokenQuery>(second_token_handle, rq)?;
     let ta = a.snapshot();
     let tb = b.snapshot();
     let same = ta.user == tb.user
@@ -953,51 +705,36 @@ pub fn compare_tokens(
         && ta.is_restricted() == tb.is_restricted()
         && ta.restricted_sids == tb.restricted_sids
         && ta.write_restricted == tb.write_restricted;
-    match equal.write(u8::from(same)) {
-        Ok(()) => STATUS_SUCCESS,
-        Err(st) => st,
-    }
+    equal.write(u8::from(same))?;
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtPrivilegeCheck`: check whether `client_token` holds the privileges
 /// requested in `required_privileges` and write `1`/`0` to `result`.
 pub fn privilege_check(
+    rq: &Requestor<'_>,
     client_token: Handle,
-    required_privileges: CallerInOutBuf,
-    result: CallerOut<u8>,
-) -> NTSTATUS {
-    const TOKEN_QUERY: u32 = 0x0008;
-    if required_privileges.is_null() || result.is_null() {
-        return STATUS_INVALID_PARAMETER;
+    required_privileges: UserCountedInOut<'_, PrivilegeSetSpec>,
+    result: UserOut<'_, u8>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    if result.is_null() {
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let (tok_ref, _) = match referenced_token(client_token, TOKEN_QUERY) {
-        Ok(s) => s,
-        Err(st) => return st,
+    let tok_ref = lookup_token::<TokenQuery>(client_token, rq)?;
+    let Some((hdr, entries, mut out_entries)) =
+        required_privileges.capture_entries_for_write(64)?
+    else {
+        return Err(STATUS_INVALID_PARAMETER);
     };
-    let priv_count =
-        match required_privileges.read_at::<u32>(offset_of!(PRIVILEGE_SET, PrivilegeCount)) {
-            Ok(v) => v,
-            Err(st) => return st,
-        };
-    let control = match required_privileges.read_at::<u32>(offset_of!(PRIVILEGE_SET, Control)) {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
-    let count = (priv_count as usize).min(64);
-    let any_mode = (control & 1) == 0; // PRIVILEGE_SET_ALL_NECESSARY = 1
+    let count = entries.len();
+    let any_mode = (hdr.control & 1) == 0; // PRIVILEGE_SET_ALL_NECESSARY = 1
     let mut matched = 0usize;
-    let base_off = offset_of!(PRIVILEGE_SET, Privilege);
-    for i in 0..count {
-        let off = base_off + i * size_of::<LUID_AND_ATTRIBUTES>();
-        let mut entry = match required_privileges.read_at::<LUID_AND_ATTRIBUTES>(off) {
-            Ok(e) => e,
-            Err(st) => return st,
-        };
+    for (i, mut entry) in entries.into_iter().enumerate() {
         let luid = (u64::from(entry.Luid.HighPart as u32) << 32) | u64::from(entry.Luid.LowPart);
         if tok_ref.privilege_enabled(luid) {
             matched += 1;
             entry.Attributes |= 0x8000_0000; // SE_PRIVILEGE_USED_FOR_ACCESS
-            let _ = required_privileges.write_at(off, entry);
+            let _ = out_entries.write_at(i * size_of::<LUID_AND_ATTRIBUTES>(), entry);
         }
     }
     let ok = if count == 0 {
@@ -1007,145 +744,92 @@ pub fn privilege_check(
     } else {
         matched == count
     };
-    match result.write(u8::from(ok)) {
-        Ok(()) => STATUS_SUCCESS,
-        Err(st) => st,
-    }
+    result.write(u8::from(ok))?;
+    Ok(STATUS_SUCCESS)
 }
 
-/// `NtFilterToken`: create a filtered duplicate of `existing_token_handle`
-/// (imported by `winlogon.exe`, `kernelbase.dll`).
-///
-/// Supports `DISABLE_MAX_PRIVILEGE`, `SANDBOX_INERT`, `LUA_TOKEN`,
-/// `WRITE_RESTRICTED`, `sids_to_disable`, `privileges_to_delete`, and
-/// `restricted_sids` (dual-pass restricted access checks).
+/// `NtFilterToken`: create a filtered duplicate of `existing_token_handle`.
 pub fn filter_token(
+    rq: &Requestor<'_>,
     existing_token_handle: Handle,
     flags: u32,
-    sids_to_disable: CallerInBuf,
-    privileges_to_delete: CallerInBuf,
-    restricted_sids: CallerInBuf,
-    new_token_handle: CallerOut<Handle>,
-) -> NTSTATUS {
-    const TOKEN_DUPLICATE: u32 = 0x0002;
+    sids_to_disable: UserCounted<'_, TokenGroupsSpec>,
+    privileges_to_delete: UserCounted<'_, TokenPrivilegesSpec>,
+    restricted_sids: UserCounted<'_, TokenGroupsSpec>,
+    new_token_handle: UserOut<'_, Handle>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if new_token_handle.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let mode = new_token_handle.mode();
-    let (tok_ref, granted) = match referenced_token(existing_token_handle, TOKEN_DUPLICATE) {
-        Ok(s) => s,
-        Err(st) => return st,
-    };
-    if crate::svc::capture::is_user(mode) && (granted & TOKEN_DUPLICATE) == 0 {
-        return STATUS_ACCESS_DENIED;
-    }
+    let tok_ref = lookup_token::<TokenDuplicate>(existing_token_handle, rq)?;
+    let granted = tok_ref.granted_access();
     if (flags & !token::FILTER_VALID_FLAGS) != 0 {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let mut restricted_list: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
-    if !restricted_sids.is_null() {
-        let count = match restricted_sids.read::<u32>() {
-            Ok(c) if (c as usize) <= 1024 => c as usize,
-            Ok(_) => return STATUS_INVALID_PARAMETER,
-            Err(st) => return st,
-        };
-        let base_off = offset_of!(TOKEN_GROUPS, Groups);
-        for i in 0..count {
-            let entry = match restricted_sids
-                .capture_at::<SID_AND_ATTRIBUTES>(base_off + i * size_of::<SID_AND_ATTRIBUTES>())
-            {
-                Ok(b) => b,
-                Err(st) => return st,
-            };
-            let sid_buf = entry.nested_self_delimited(fields::SID_AND_ATTRIBUTES_SID);
-            let sid = match sid_buf.capture_sid() {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
+    if let Some(entries) = restricted_sids.capture_entries(1024)? {
+        for entry in entries {
+            let sid = entry
+                .nested_self_delimited(fields::SID_AND_ATTRIBUTES_SID)
+                .capture_sid()?;
             if restricted_list.try_reserve(1).is_err() {
-                return STATUS_INSUFFICIENT_RESOURCES;
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
             restricted_list.push(sid);
         }
     }
     if (flags & token::FILTER_WRITE_RESTRICTED) != 0 && restricted_list.is_empty() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let mut disable_list: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
-    if !sids_to_disable.is_null() {
-        let count = match sids_to_disable.read::<u32>() {
-            Ok(c) if (c as usize) <= 1024 => c as usize,
-            Ok(_) => return STATUS_INVALID_PARAMETER,
-            Err(st) => return st,
-        };
-        let base_off = offset_of!(TOKEN_GROUPS, Groups);
-        for i in 0..count {
-            let entry = match sids_to_disable
-                .capture_at::<SID_AND_ATTRIBUTES>(base_off + i * size_of::<SID_AND_ATTRIBUTES>())
-            {
-                Ok(b) => b,
-                Err(st) => return st,
-            };
+    if let Some(entries) = sids_to_disable.capture_entries(1024)? {
+        for entry in entries {
             let sid_buf = entry.nested_self_delimited(fields::SID_AND_ATTRIBUTES_SID);
             if sid_buf.is_null() {
                 continue;
             }
-            let sid = match sid_buf.capture_sid() {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
+            let sid = sid_buf.capture_sid()?;
             if disable_list.try_reserve(1).is_err() {
-                return STATUS_INSUFFICIENT_RESOURCES;
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
             disable_list.push(sid);
         }
     }
     let mut delete_privs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    if !privileges_to_delete.is_null() {
-        let count = match privileges_to_delete.read::<u32>() {
-            Ok(c) if (c as usize) <= 1024 => c as usize,
-            Ok(_) => return STATUS_INVALID_PARAMETER,
-            Err(st) => return st,
-        };
-        for i in 0..count {
-            let luid = match privileges_to_delete.read_at::<u64>(4 + i * 12) {
-                Ok(v) => v,
-                Err(st) => return st,
-            };
+    if let Some(entries) = privileges_to_delete.capture_entries(1024)? {
+        for la in entries {
+            let luid = u64::from(la.Luid.LowPart) | (u64::from(la.Luid.HighPart as u32) << 32);
             if delete_privs.try_reserve(1).is_err() {
-                return STATUS_INSUFFICIENT_RESOURCES;
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
             delete_privs.push(luid);
         }
     }
-    let new_body = match tok_ref.filter(flags, &disable_list, &delete_privs, &restricted_list) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
-    open_created(&new_body, granted, 0, new_token_handle)
+    let new_body = tok_ref.filter(flags, &disable_list, &delete_privs, &restricted_list)?;
+    open_created(rq, &new_body, granted, 0, new_token_handle)
 }
 
-/// `NtCreateToken`: create a new primary or impersonation access token
-/// (`lsasrv.dll`, `samsrv.dll`, `winlogon.exe`). Requires `SeCreateTokenPrivilege`
-/// for user-mode callers.
+/// `NtCreateToken`: create a new primary or impersonation access token.
 #[allow(clippy::too_many_arguments)]
-pub fn create_token(
-    token_handle: CallerOut<Handle>,
+pub fn create_token<'s>(
+    rq: &'s Requestor<'s>,
+    token_handle: UserOut<'s, Handle>,
     desired_access: u32,
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
+    object_attributes: UserIn<'s, OBJECT_ATTRIBUTES>,
     token_type: u32,
-    authentication_id: CallerIn<LUID>,
-    expiration_time: CallerIn<i64>,
-    user: CallerInBuf,
-    groups: CallerInBuf,
-    privileges: CallerInBuf,
-    owner: CallerInBuf,
-    primary_group: CallerInBuf,
-    default_dacl: CallerInBuf,
-    source: CallerInBuf,
-) -> NTSTATUS {
+    authentication_id: UserIn<'s, LUID>,
+    expiration_time: UserIn<'s, i64>,
+    user: UserInBuf<'s>,
+    groups: UserCounted<'s, TokenGroupsSpec>,
+    privileges: UserCounted<'s, TokenPrivilegesSpec>,
+    owner: UserInBuf<'s>,
+    primary_group: UserInBuf<'s>,
+    default_dacl: UserInBuf<'s>,
+    source: UserInBuf<'s>,
+) -> Result<NTSTATUS, NTSTATUS> {
     let absent = capture::Unsupported::absent();
     create_token_ex(
+        rq,
         token_handle,
         desired_access,
         object_attributes,
@@ -1166,37 +850,32 @@ pub fn create_token(
     )
 }
 
-/// `NtCreateTokenEx`: extended token creation (`lsasrv.dll`). Requires
-/// `SeCreateTokenPrivilege` for user-mode callers.
+/// `NtCreateTokenEx`: extended token creation (`lsasrv.dll`).
 #[allow(clippy::too_many_arguments)]
-pub fn create_token_ex(
-    token_handle: CallerOut<Handle>,
+pub fn create_token_ex<'s>(
+    rq: &'s Requestor<'s>,
+    token_handle: UserOut<'s, Handle>,
     desired_access: u32,
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
+    object_attributes: UserIn<'s, OBJECT_ATTRIBUTES>,
     token_type: u32,
-    authentication_id: CallerIn<LUID>,
-    expiration_time: CallerIn<i64>,
-    user: CallerInBuf,
-    groups: CallerInBuf,
-    privileges: CallerInBuf,
+    authentication_id: UserIn<'s, LUID>,
+    expiration_time: UserIn<'s, i64>,
+    user: UserInBuf<'s>,
+    groups: UserCounted<'s, TokenGroupsSpec>,
+    privileges: UserCounted<'s, TokenPrivilegesSpec>,
     user_attributes: capture::Unsupported,
     device_attributes: capture::Unsupported,
     device_groups: capture::Unsupported,
     mandatory_policy: capture::Unsupported,
-    owner: CallerInBuf,
-    primary_group: CallerInBuf,
-    default_dacl: CallerInBuf,
-    _source: CallerInBuf,
-) -> NTSTATUS {
-    if let Err(st) = user_attributes
-        .reject_if_present()
-        .and_then(|()| device_attributes.reject_if_present())
-        .and_then(|()| device_groups.reject_if_present())
-        .and_then(|()| mandatory_policy.reject_if_present())
-    {
-        return st;
-    }
-    let mode = token_handle.mode();
+    owner: UserInBuf<'s>,
+    primary_group: UserInBuf<'s>,
+    default_dacl: UserInBuf<'s>,
+    _source: UserInBuf<'s>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    user_attributes.reject_if_present()?;
+    device_attributes.reject_if_present()?;
+    device_groups.reject_if_present()?;
+    mandatory_policy.reject_if_present()?;
     if token_handle.is_null()
         || authentication_id.is_null()
         || expiration_time.is_null()
@@ -1205,32 +884,25 @@ pub fn create_token_ex(
         || privileges.is_null()
         || primary_group.is_null()
     {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    if crate::svc::capture::is_user(mode)
+    if rq.is_user()
         && super::access::SeSinglePrivilegeCheck(
             LUID {
                 LowPart: nk_se::token::SE_CREATE_TOKEN_PRIVILEGE as u32,
                 HighPart: 0,
             },
-            mode,
+            rq.raw_mode(),
         ) == 0
     {
-        return STATUS_PRIVILEGE_NOT_HELD;
+        return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
     let ttype = match token_type {
         1 => TokenType::Primary,
         2 => TokenType::Impersonation,
-        _ => return STATUS_INVALID_PARAMETER_4,
+        _ => return Err(STATUS_INVALID_PARAMETER_4),
     };
-    let oa = if object_attributes.is_null() {
-        None
-    } else {
-        match object_attributes.capture_oa() {
-            Ok(oa) => oa,
-            Err(st) => return st,
-        }
-    };
+    let oa = object_attributes.capture_oa()?;
     let oa_attrs = oa.as_ref().map_or(0, |a| a.attributes());
     let imp_level = oa
         .as_ref()
@@ -1239,77 +911,39 @@ pub fn create_token_ex(
             q.ImpersonationLevel
         });
     let captured_sd = match oa.as_ref() {
-        Some(a) => match a.security_descriptor() {
-            Ok(sd) => sd,
-            Err(st) => return st,
-        },
+        Some(a) => a.security_descriptor()?,
         None => None,
     };
-    let auth_luid = match authentication_id.read() {
-        Ok(l) => (u64::from(l.HighPart as u32) << 32) | u64::from(l.LowPart),
-        Err(st) => return st,
-    };
-    let exp = match expiration_time.read() {
-        Ok(e) => e,
-        Err(st) => return st,
-    };
+    let l = authentication_id.read()?;
+    let auth_luid = (u64::from(l.HighPart as u32) << 32) | u64::from(l.LowPart);
+    let exp = expiration_time.read()?;
 
-    // Capture `TOKEN_USER`: `SID_AND_ATTRIBUTES { Sid: *mut c_void, Attributes: u32 }`.
-    let user_entry = match user.capture::<SID_AND_ATTRIBUTES>() {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
+    let user_entry = user.capture::<SID_AND_ATTRIBUTES>()?;
     let user_attrs = user_entry.Attributes;
-    let user_sid = match user_entry
+    let user_sid = user_entry
         .nested_self_delimited(fields::SID_AND_ATTRIBUTES_SID)
-        .capture_sid()
-    {
-        Ok(s) => s,
-        Err(st) => return st,
-    };
+        .capture_sid()?;
 
-    // Capture `TOKEN_GROUPS`.
-    let grp_count = match groups.read::<u32>() {
-        Ok(c) if c <= 1024 => c as usize,
-        Ok(_) => return STATUS_INVALID_PARAMETER,
-        Err(st) => return st,
-    };
     let mut cap_groups = alloc::vec::Vec::new();
-    let grp_base = offset_of!(TOKEN_GROUPS, Groups);
-    for i in 0..grp_count {
-        let entry_off = grp_base + i * size_of::<SID_AND_ATTRIBUTES>();
-        let entry = match groups.capture_at::<SID_AND_ATTRIBUTES>(entry_off) {
-            Ok(b) => b,
-            Err(st) => return st,
-        };
+    for entry in groups
+        .capture_entries(1024)?
+        .ok_or(STATUS_INVALID_PARAMETER)?
+    {
         let attrs = entry.Attributes;
-        let sid = match entry
+        let sid = entry
             .nested_self_delimited(fields::SID_AND_ATTRIBUTES_SID)
-            .capture_sid()
-        {
-            Ok(s) => s,
-            Err(st) => return st,
-        };
+            .capture_sid()?;
         cap_groups.push(nk_se::token::SidAndAttributes {
             sid,
             attributes: attrs,
         });
     }
 
-    // Capture `TOKEN_PRIVILEGES`.
-    let priv_count = match privileges.read::<u32>() {
-        Ok(c) if c <= 1024 => c as usize,
-        Ok(_) => return STATUS_INVALID_PARAMETER,
-        Err(st) => return st,
-    };
     let mut cap_privs = alloc::vec::Vec::new();
-    let priv_base = offset_of!(TOKEN_PRIVILEGES, Privileges);
-    for i in 0..priv_count {
-        let entry_off = priv_base + i * size_of::<LUID_AND_ATTRIBUTES>();
-        let entry = match privileges.read_at::<LUID_AND_ATTRIBUTES>(entry_off) {
-            Ok(e) => e,
-            Err(st) => return st,
-        };
+    for entry in privileges
+        .capture_entries(1024)?
+        .ok_or(STATUS_INVALID_PARAMETER)?
+    {
         let luid = (u64::from(entry.Luid.HighPart as u32) << 32) | u64::from(entry.Luid.LowPart);
         cap_privs.push(nk_se::token::Privilege {
             luid,
@@ -1317,54 +951,32 @@ pub fn create_token_ex(
         });
     }
 
-    // Capture `TOKEN_PRIMARY_GROUP` (`PSID` at offset 0).
-    let pg_cap = match primary_group.capture::<TOKEN_PRIMARY_GROUP>() {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
-    let pg_sid = match pg_cap
+    let pg_cap = primary_group.capture::<TOKEN_PRIMARY_GROUP>()?;
+    let pg_sid = pg_cap
         .nested_self_delimited(fields::TOKEN_PRIMARY_GROUP_SID)
-        .capture_sid()
-    {
-        Ok(s) => s,
-        Err(st) => return st,
-    };
+        .capture_sid()?;
 
-    // Capture optional `TOKEN_OWNER` (`PSID` at offset 0; defaults to user SID).
     let owner_sid = if owner.is_null() {
         user_sid.clone()
     } else {
-        let op_cap = match owner.capture::<TOKEN_OWNER>() {
-            Ok(b) => b,
-            Err(st) => return st,
-        };
+        let op_cap = owner.capture::<TOKEN_OWNER>()?;
         let op = op_cap.nested_self_delimited(fields::TOKEN_OWNER_SID);
         if op.is_null() {
             user_sid.clone()
         } else {
-            match op.capture_sid() {
-                Ok(s) => s,
-                Err(st) => return st,
-            }
+            op.capture_sid()?
         }
     };
 
-    // Capture optional `TOKEN_DEFAULT_DACL` (`PACL` at offset 0).
     let dacl = if default_dacl.is_null() {
         None
     } else {
-        let dp_cap = match default_dacl.capture::<TOKEN_DEFAULT_DACL>() {
-            Ok(b) => b,
-            Err(st) => return st,
-        };
+        let dp_cap = default_dacl.capture::<TOKEN_DEFAULT_DACL>()?;
         let dp = dp_cap.nested_self_delimited(fields::TOKEN_DEFAULT_DACL_ACL);
         if dp.is_null() {
             None
         } else {
-            match dp.capture_acl() {
-                Ok(b) => Some(b),
-                Err(st) => return st,
-            }
+            Some(dp.capture_acl()?)
         }
     };
 
@@ -1400,10 +1012,6 @@ pub fn create_token_ex(
         dynamic_charged: nk_se::token::DYNAMIC_CHARGE,
         dynamic_available: 0,
     };
-    // Assign the new token's security descriptor using `new_tok` as the default
-    // owner/group/DACL (with `kernel_mode: true` because `SeCreateTokenPrivilege`
-    // was already checked, allowing `lsass.exe` to assign another account's SID
-    // as the token object's owner).
     let explicit_parts = captured_sd.map(crate::se::Copies::parts);
     let mapping = super::access::mapping_of_ref(&object::TOKEN_TYPE.generic_mapping_copy());
     let sd = if explicit_parts.is_some() {
@@ -1416,100 +1024,73 @@ pub fn create_token_ex(
             kernel_mode: true,
         }) {
             Ok(bytes) => Some(bytes),
-            Err(nk_se::assign::AssignError::InvalidOwner) => return STATUS_INVALID_OWNER,
-            Err(nk_se::assign::AssignError::PrivilegeNotHeld) => return STATUS_PRIVILEGE_NOT_HELD,
-            Err(nk_se::assign::AssignError::InvalidAcl) => return STATUS_INVALID_ACL,
+            Err(nk_se::assign::AssignError::InvalidOwner) => return Err(STATUS_INVALID_OWNER),
+            Err(nk_se::assign::AssignError::PrivilegeNotHeld) => {
+                return Err(STATUS_PRIVILEGE_NOT_HELD);
+            }
+            Err(nk_se::assign::AssignError::InvalidAcl) => return Err(STATUS_INVALID_ACL),
         }
     } else {
         None
     };
-    let Some(new_body) = token::create(new_tok) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
+    let new_body = token::create(new_tok).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     if let Some(ref sd_bytes) = sd
         && !crate::ob::security::set_typed(&new_body, sd_bytes)
     {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     let grant = if desired_access == 0 {
         0x000F_01FF // TOKEN_ALL_ACCESS
     } else {
         desired_access
     };
-    open_created(&new_body, grant, oa_attrs, token_handle)
+    open_created(rq, &new_body, grant, oa_attrs, token_handle)
 }
 
 /// `NtCreateLowBoxToken`: create a LowBox / AppContainer duplicate of
-/// `existing_token_handle` (`wininit.exe`, `winlogon.exe`, `svchost.exe`).
+/// `existing_token_handle`.
 #[allow(clippy::too_many_arguments)]
 pub fn create_low_box_token(
-    token_handle: CallerOut<Handle>,
+    rq: &Requestor<'_>,
+    token_handle: UserOut<'_, Handle>,
     existing_token_handle: Handle,
     desired_access: u32,
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
-    package_sid: CallerSelfDelimited,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    package_sid: UserSelfDelimited<'_>,
     capability_count: u32,
     capabilities: capture::Unsupported,
     _handle_count: u32,
-    _handles: CallerIn<Handle>,
-) -> NTSTATUS {
-    if capability_count != 0
-        && let Err(st) = capabilities.reject_if_present()
-    {
-        return st;
+    _handles: UserIn<'_, Handle>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    if capability_count != 0 {
+        capabilities.reject_if_present()?;
     }
-    const TOKEN_DUPLICATE: u32 = 0x0002;
-    let mode = token_handle.mode();
     if token_handle.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let (tok_ref, granted) = match referenced_token(existing_token_handle, TOKEN_DUPLICATE) {
-        Ok(s) => s,
-        Err(st) => return st,
-    };
-    if crate::svc::capture::is_user(mode) && (granted & TOKEN_DUPLICATE) == 0 {
-        return STATUS_ACCESS_DENIED;
-    }
-    let oa = if object_attributes.is_null() {
-        None
-    } else {
-        match object_attributes.capture_oa() {
-            Ok(oa) => oa,
-            Err(st) => return st,
-        }
-    };
+    let tok_ref = lookup_token::<TokenDuplicate>(existing_token_handle, rq)?;
+    let granted = tok_ref.granted_access();
+    let oa = object_attributes.capture_oa()?;
     let oa_attrs = oa.as_ref().map_or(0, |a| a.attributes());
-    let sd = match crate::se::assign_created_sd_from_oa(
+    let sd = crate::se::assign_created_sd_from_oa(
         oa.as_ref(),
         false,
         &object::TOKEN_TYPE.generic_mapping_copy(),
-        capture::PreviousMode::from_raw(mode),
-    ) {
-        Ok(sd) => sd,
-        Err(st) => return st,
-    };
+        rq.mode(),
+    )?;
     let mut copy = tok_ref.snapshot();
     let parent_id = copy.token_id;
     let orig = tok_ref.origin();
     copy.token_id = token::allocate_luid();
     copy.modified_id = token::allocate_luid();
     if !package_sid.is_null() {
-        let pkg = match package_sid.capture_sid() {
-            Ok(p) => p,
-            Err(st) => return st,
-        };
-        // Validate that `package_sid` is a real AppContainer package SID
-        // (`S-1-15-2-*`, 8 or 12 sub-authorities) and store it separately from
-        // regular enabled groups so an unprivileged caller can never inject
-        // `S-1-5-18` or `S-1-5-32-544` into `copy.groups` (SEC-1).
+        let pkg = package_sid.capture_sid()?;
         match nk_se::sid::app_container_sid_type(&pkg) {
             nk_se::sid::AppContainerSidType::Parent | nk_se::sid::AppContainerSidType::Child => {}
-            _ => return STATUS_INVALID_PARAMETER,
+            _ => return Err(STATUS_INVALID_PARAMETER),
         }
         copy.is_appcontainer = true;
         copy.package_sid = Some(pkg);
-        // Strip elevated privileges and disable administrative/owner groups in
-        // the LowBox token (matching Windows AppContainer derivation).
         for g in &mut copy.groups {
             if g.sid.as_slice() == nk_se::token::ADMINISTRATORS
                 || g.sid.as_slice() == nk_se::token::LOCAL_SYSTEM
@@ -1522,13 +1103,11 @@ pub fn create_low_box_token(
         copy.privileges
             .retain(|p| matches!(p.luid, 19 | 23 | 25 | 33 | 34));
     }
-    let Some(new_body) = token::create(copy) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
+    let new_body = token::create(copy).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     if let Some(ref sd_bytes) = sd
         && !crate::ob::security::set_typed(&new_body, sd_bytes)
     {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     new_body.set_parent(parent_id, orig);
     let grant = if desired_access == 0 {
@@ -1536,63 +1115,40 @@ pub fn create_low_box_token(
     } else {
         object::TOKEN_TYPE.resolve_access(desired_access)
     };
-    open_created(&new_body, grant, oa_attrs, token_handle)
+    open_created(rq, &new_body, grant, oa_attrs, token_handle)
 }
 
-/// `NtAdjustGroupsToken`: enable/disable non-mandatory groups in `token_handle`
-/// (`svchost.exe`).
+/// `NtAdjustGroupsToken`: enable/disable non-mandatory groups in `token_handle`.
 pub fn adjust_groups_token(
+    rq: &Requestor<'_>,
     token_handle: Handle,
     reset_to_default: u8,
-    new_state: CallerInBuf,
+    new_state: UserCounted<'_, TokenGroupsSpec>,
     buffer_length: u32,
-    previous_state: CallerOutBuf,
-    return_length: CallerOut<u32>,
-) -> NTSTATUS {
-    const TOKEN_ADJUST_GROUPS: u32 = 0x0040;
-    const TOKEN_QUERY: u32 = 0x0008;
+    mut previous_state: UserOutBuf<'_>,
+    return_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     const STATUS_NOT_ALL_ASSIGNED: NTSTATUS = 0x0000_0106;
     const MAX_GROUPS: usize = 1024;
 
-    let mode = new_state.mode();
-    let (tok_ref, granted) = match referenced_token(token_handle, 0) {
-        Ok(s) => s,
-        Err(st) => return st,
+    let base = lookup_token::<NoAccess>(token_handle, rq)?;
+    let tok_ref = base.check::<TokenAdjustGroups>(rq)?;
+    let tok_ref = if !previous_state.is_null() {
+        tok_ref.check::<TokenQuery>(rq)?.into_inner()
+    } else {
+        tok_ref.into_inner()
     };
-    if crate::svc::capture::is_user(mode) {
-        if (granted & TOKEN_ADJUST_GROUPS) == 0 {
-            return STATUS_ACCESS_DENIED;
-        }
-        if !previous_state.is_null() && (granted & TOKEN_QUERY) == 0 {
-            return STATUS_ACCESS_DENIED;
-        }
-    }
 
     let mut reqs: alloc::vec::Vec<(alloc::vec::Vec<u8>, u32)> = alloc::vec::Vec::new();
     if reset_to_default == 0 {
-        if new_state.is_null() {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let count = match new_state.read::<u32>() {
-            Ok(c) if (c as usize) <= MAX_GROUPS => c as usize,
-            Ok(_) => return STATUS_INVALID_PARAMETER,
-            Err(st) => return st,
-        };
-        let grp_base = offset_of!(TOKEN_GROUPS, Groups);
-        for i in 0..count {
-            let entry_off = grp_base + i * size_of::<SID_AND_ATTRIBUTES>();
-            let entry = match new_state.capture_at::<SID_AND_ATTRIBUTES>(entry_off) {
-                Ok(b) => b,
-                Err(st) => return st,
-            };
+        for entry in new_state
+            .capture_entries(MAX_GROUPS)?
+            .ok_or(STATUS_INVALID_PARAMETER)?
+        {
             let attrs = entry.Attributes;
-            let sid = match entry
+            let sid = entry
                 .nested_self_delimited(fields::SID_AND_ATTRIBUTES_SID)
-                .capture_sid()
-            {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
+                .capture_sid()?;
             reqs.push((sid, attrs));
         }
     }
@@ -1602,25 +1158,17 @@ pub fn adjust_groups_token(
         match tok_ref.adjust_groups(reset_to_default != 0, &reqs, prev_cap) {
             token::AdjustGroupsOutcome::Applied(res, needed) => (res, needed),
             token::AdjustGroupsOutcome::BufferTooSmall(needed) => {
-                if !return_length.is_null()
-                    && let Err(st) = return_length.write(needed)
-                {
-                    return st;
-                }
-                return STATUS_BUFFER_TOO_SMALL;
+                return_length.write_opt(needed)?;
+                return Ok(STATUS_BUFFER_TOO_SMALL);
             }
-            token::AdjustGroupsOutcome::Error(st) => return st,
+            token::AdjustGroupsOutcome::Error(st) => return Err(st),
         };
 
     let header_bytes = 8 + prev.len() * 16;
-    if !return_length.is_null()
-        && let Err(st) = return_length.write(needed)
-    {
-        return st;
-    }
+    return_length.write_opt(needed)?;
     if !previous_state.is_null() {
         if buffer_length < needed {
-            return STATUS_BUFFER_TOO_SMALL;
+            return Ok(STATUS_BUFFER_TOO_SMALL);
         }
         let mut out = alloc::vec![0u8; needed as usize];
         out[0..4].copy_from_slice(&(prev.len() as u32).to_le_bytes());
@@ -1634,55 +1182,55 @@ pub fn adjust_groups_token(
             out[sid_off..sid_off + sid.len()].copy_from_slice(sid);
             sid_off += (sid.len() + 3) & !3;
         }
-        if let Err(st) = previous_state.copy_from_slice(&out) {
-            return st;
-        }
+        previous_state.copy_from_slice(&out)?;
     }
-    if all_assigned {
+    Ok(if all_assigned {
         STATUS_SUCCESS
     } else {
         STATUS_NOT_ALL_ASSIGNED
-    }
+    })
 }
 
 /// `NtGetCachedSigningLevel`: NK does not maintain a code-integrity signing
-/// level EA cache (and FAT32 does not store EAs); validate the file handle and
-/// report `STATUS_NOT_SUPPORTED` per contract.
+/// level EA cache; validate the file handle and report `STATUS_NOT_SUPPORTED`.
 pub fn get_cached_signing_level(
+    rq: &Requestor<'_>,
     file: Handle,
-    _flags: CallerOut<u32>,
-    _signing_level: CallerOut<u8>,
-    _thumbprint: CallerOut<u8>,
-    _thumbprint_size: CallerOut<u32>,
-    _thumbprint_algorithm: CallerOut<u32>,
-) -> NTSTATUS {
-    let hmode = crate::svc::capture::handle_mode(_flags.mode());
-    if let Err(st) = handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(file, 0, hmode) {
-        return st;
-    }
-    STATUS_NOT_SUPPORTED
+    _flags: UserOut<'_, u32>,
+    _signing_level: UserOut<'_, u8>,
+    _thumbprint: UserOut<'_, u8>,
+    _thumbprint_size: UserOut<'_, u32>,
+    _thumbprint_algorithm: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let _ = handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(file, 0, rq.handle_mode())?;
+    Ok(STATUS_NOT_SUPPORTED)
 }
 
 /// `NtSetCachedSigningLevel`: NK does not maintain a code-integrity signing
 /// level cache; report `STATUS_NOT_SUPPORTED` per contract.
-pub fn NtSetCachedSigningLevel(
+pub fn set_cached_signing_level(
+    _rq: &Requestor<'_>,
     _flags: u32,
     _input_signing_level: u8,
     _source_files: capture::Unsupported,
     _source_file_count: u32,
     _target_file: Handle,
-) -> NTSTATUS {
-    STATUS_NOT_SUPPORTED
+) -> Result<NTSTATUS, NTSTATUS> {
+    Ok(STATUS_NOT_SUPPORTED)
 }
 
 /// `NtCompareSigningLevels`: compare two signing levels (`STATUS_SUCCESS` when
 /// `first >= second`, else `STATUS_INVALID_IMAGE_HASH`).
-pub extern "C" fn NtCompareSigningLevels(first: u8, second: u8) -> NTSTATUS {
-    if first >= second {
+pub fn compare_signing_levels(
+    _rq: &Requestor<'_>,
+    first: u8,
+    second: u8,
+) -> Result<NTSTATUS, NTSTATUS> {
+    Ok(if first >= second {
         STATUS_SUCCESS
     } else {
         0xC000_0428_u32 as i32 // STATUS_INVALID_IMAGE_HASH
-    }
+    })
 }
 
 pub use crate::svc::zw::{ZwDuplicateToken, ZwOpenProcessTokenEx, ZwQueryInformationToken};

@@ -8,7 +8,7 @@ use crate::io::completion;
 use crate::ke::wait;
 use crate::ob::object::ObRef;
 use crate::ob::{self, handle, object};
-use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerOut, CallerOutBuf};
+use crate::svc::capture::{Requestor, UserIn, UserInBuf, UserOut, UserOutBuf};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -528,15 +528,13 @@ pub unsafe fn on_process_exit(proc_body: *mut super::process::Process) {
 
 /// `NtCreateJobObject`: create a named or unnamed `JOB_TYPE` object.
 pub(crate) fn create_job_object(
-    job_handle: CallerOut<nk_ntabi::ob::Handle>,
+    rq: &Requestor<'_>,
+    job_handle: UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
-) -> NTSTATUS {
-    let mode = job_handle.mode();
-    let oa = match object_attributes.capture_oa() {
-        Ok(oa) => oa,
-        Err(st) => return st,
-    };
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    let oa = object_attributes.capture_oa()?;
     let (root, name, attrs) = match oa.as_ref() {
         Some(o) => (
             o.root(),
@@ -545,43 +543,32 @@ pub(crate) fn create_job_object(
         ),
         None => (core::ptr::null_mut(), Vec::new(), 0),
     };
-    let sd = match crate::se::assign_created_sd_from_oa(
+    let sd = crate::se::assign_created_sd_from_oa(
         oa.as_ref(),
         false,
         &object::JOB_TYPE.generic_mapping_copy(),
-        capture::PreviousMode::from_raw(mode),
-    ) {
-        Ok(sd) => sd,
-        Err(st) => return st,
-    };
-    let start = match ob::resolve_namespace_root(root, name.is_empty(), mode) {
-        Ok(s) => s,
-        Err(st) => return st,
-    };
+        rq.mode(),
+    )?;
+    let start = ob::resolve_namespace_root(root, name.is_empty(), mode)?;
     // SAFETY: current process is live.
     let creator_sid =
         unsafe { super::process::PsGetProcessSessionId(super::process::PsGetCurrentProcess()) };
-    let Some(held) = Job::create(&name, creator_sid) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
+    let held = Job::create(&name, creator_sid).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     if let Some(ref sd_bytes) = sd
         && !ob::security::set_typed(&held, sd_bytes)
     {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
 
     let (target_ref, existed) = if !name.is_empty() {
-        match ob::insert_named_typed(
+        ob::insert_named_typed(
             start.as_ref(),
             &name,
             held,
             (attrs & OBJ_PERMANENT) != 0,
             (attrs & OBJ_OPENIF) != 0,
             mode,
-        ) {
-            Ok(res) => res,
-            Err(st) => return st,
-        }
+        )?
     } else {
         (held, false)
     };
@@ -592,7 +579,7 @@ pub(crate) fn create_job_object(
     } else {
         desired_access
     };
-    let h = match handle::open_typed(
+    let h = handle::open_typed(
         &target_ref,
         access,
         Attributes {
@@ -600,47 +587,39 @@ pub(crate) fn create_job_object(
             protect_from_close: false,
         },
         kernel_handle,
-    ) {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
+    )?;
     if let Err(st) = job_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
-        return st;
+        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        return Err(st);
     }
-    if existed {
+    Ok(if existed {
         STATUS_OBJECT_NAME_EXISTS
     } else {
         STATUS_SUCCESS
-    }
+    })
 }
 
 /// `NtOpenJobObject`: open an existing named `JOB_TYPE` object.
 pub(crate) fn open_job_object(
-    job_handle: CallerOut<nk_ntabi::ob::Handle>,
+    rq: &Requestor<'_>,
+    job_handle: UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
-) -> NTSTATUS {
-    let mode = job_handle.mode();
-    let Some(oa) = (match object_attributes.capture_oa() {
-        Ok(o) => o,
-        Err(st) => return st,
-    }) else {
-        return STATUS_INVALID_PARAMETER;
-    };
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    let oa = object_attributes
+        .capture_oa()?
+        .ok_or(STATUS_INVALID_PARAMETER)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
-        return STATUS_OBJECT_NAME_INVALID;
+        return Err(STATUS_OBJECT_NAME_INVALID);
     }
     let (found, granted) =
-        match ob::open_by_name_typed::<Job>(root, &name, oa_attrs, desired_access, mode) {
-            Ok(r) => r,
-            Err(st) => return st,
-        };
+        ob::open_by_name_typed::<Job>(root, &name, oa_attrs, desired_access, mode)?;
     let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
-    let h = match handle::open_typed(
+    let h = handle::open_typed(
         &found,
         granted,
         Attributes {
@@ -648,84 +627,56 @@ pub(crate) fn open_job_object(
             protect_from_close: false,
         },
         kernel_handle,
-    ) {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
+    )?;
     if let Err(st) = job_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
-        return st;
+        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        return Err(st);
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtAssignProcessToJobObject`: assign `process_handle` to `job_handle`.
-pub extern "C" fn NtAssignProcessToJobObject(
+pub(crate) fn assign_process_to_job_object(
+    rq: &Requestor<'_>,
     job_handle: nk_ntabi::ob::Handle,
     process_handle: nk_ntabi::ob::Handle,
-) -> NTSTATUS {
-    let mode = capture::mode();
-    let hmode = capture::handle_mode(mode);
-    let (job_ref, _) =
-        match handle::reference_typed::<Job>(job_handle, JOB_OBJECT_ASSIGN_PROCESS, hmode) {
-            Ok(r) => r,
-            Err(st) => return st,
-        };
-    let (proc_ref, _) = match handle::reference_typed::<super::process::Process>(
-        process_handle,
-        PROCESS_SET_QUOTA | PROCESS_TERMINATE,
-        hmode,
-    ) {
-        Ok(r) => r,
-        Err(st) => return st,
-    };
+) -> Result<NTSTATUS, NTSTATUS> {
+    let job_ref = handle::lookup::<Job, JobAssignProcess>(job_handle, rq)?;
+    let proc_ref = handle::lookup::<super::process::Process, ProcessAssignJob>(process_handle, rq)?;
     // SAFETY: both `job_ref` and `proc_ref` are live referenced objects.
-    unsafe { assign_process(job_ref.as_ptr(), proc_ref.as_ptr()) }
+    Ok(unsafe { assign_process(job_ref.as_ptr(), proc_ref.as_ptr()) })
 }
 
 /// `NtQueryInformationJobObject` (5 args, 1 stack).
 pub(crate) fn query_information_job_object(
+    rq: &Requestor<'_>,
     job_handle: nk_ntabi::ob::Handle,
     info_class: u32,
-    info: CallerOutBuf,
+    mut info: UserOutBuf<'_>,
     length: u32,
-    return_length: CallerOut<u32>,
-) -> NTSTATUS {
-    let mode = info.mode();
-    // Note: Windows allows `job_handle == NULL` to query the current process's job!
+    return_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     let job_ref = if job_handle.is_null() {
         let cur = super::process::PsGetCurrentProcess();
         // SAFETY: current process is live.
-        match unsafe { super::process::reference_job(cur) } {
-            Some(r) => r,
-            None => return STATUS_ACCESS_DENIED,
-        }
+        unsafe { super::process::reference_job(cur) }.ok_or(STATUS_ACCESS_DENIED)?
     } else {
-        match handle::reference_typed::<Job>(
-            job_handle,
-            JOB_OBJECT_QUERY,
-            capture::handle_mode(mode),
-        ) {
-            Ok((r, _)) => r,
-            Err(st) => return st,
-        }
+        handle::lookup::<Job, JobQuery>(job_handle, rq)?.into_inner()
     };
 
-    let write_struct = |bytes: &[u8]| -> NTSTATUS {
+    let write_struct = |bytes: &[u8],
+                        mut info: UserOutBuf<'_>,
+                        return_length: UserOut<'_, u32>|
+     -> Result<NTSTATUS, NTSTATUS> {
         let needed = bytes.len() as u32;
         let _ = return_length.write_opt(needed);
         if length < needed {
-            return STATUS_INFO_LENGTH_MISMATCH;
+            return Ok(STATUS_INFO_LENGTH_MISMATCH);
         }
-        match info.copy_from_slice(bytes) {
-            Ok(()) => STATUS_SUCCESS,
-            Err(st) => st,
-        }
+        info.copy_from_slice(bytes)?;
+        Ok(STATUS_SUCCESS)
     };
 
-    // Snapshot all fields under `job_ref.inner.read()` and drop the `PushLock`
-    // BEFORE calling `info.copy_from_slice` / `return_length.write_opt` so a
-    // user-mode page fault cannot re-enter lower passive ranks while holding `Job (14)`.
     match info_class {
         JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION => {
             let acct = {
@@ -744,7 +695,7 @@ pub(crate) fn query_information_job_object(
                     size_of::<JobBasicAccounting>(),
                 )
             };
-            write_struct(raw)
+            write_struct(raw, info, return_length)
         }
         JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION => {
             let acct = {
@@ -766,7 +717,7 @@ pub(crate) fn query_information_job_object(
                     size_of::<JobBasicAndIoAccounting>(),
                 )
             };
-            write_struct(raw)
+            write_struct(raw, info, return_length)
         }
         JOB_OBJECT_BASIC_LIMIT_INFORMATION => {
             let lim = job_ref.inner.read().extended_limits.basic;
@@ -777,7 +728,7 @@ pub(crate) fn query_information_job_object(
                     size_of::<JobBasicLimits>(),
                 )
             };
-            write_struct(raw)
+            write_struct(raw, info, return_length)
         }
         JOB_OBJECT_EXTENDED_LIMIT_INFORMATION => {
             let lim = job_ref.inner.read().extended_limits;
@@ -788,11 +739,11 @@ pub(crate) fn query_information_job_object(
                     size_of::<JobExtendedLimits>(),
                 )
             };
-            write_struct(raw)
+            write_struct(raw, info, return_length)
         }
         JOB_OBJECT_BASIC_UI_RESTRICTIONS => {
             let ui = job_ref.inner.read().ui_restrictions;
-            write_struct(&ui.to_le_bytes())
+            write_struct(&ui.to_le_bytes(), info, return_length)
         }
         JOB_OBJECT_BASIC_PROCESS_ID_LIST => {
             let (count, needed, out_res) = {
@@ -819,120 +770,95 @@ pub(crate) fn query_information_job_object(
                 (count, needed, out_res)
             };
             let _ = return_length.write_opt(needed);
-            let (out, fit) = match out_res {
-                Ok(v) => v,
-                Err(st) => return st,
-            };
-            if let Err(st) = info.copy_from_slice(&out) {
-                return st;
-            }
-            if fit < count {
+            let (out, fit) = out_res?;
+            info.copy_from_slice(&out)?;
+            Ok(if fit < count {
                 STATUS_MORE_ENTRIES
             } else {
                 STATUS_SUCCESS
-            }
+            })
         }
-        JOB_OBJECT_GROUP_INFORMATION => write_struct(&0u16.to_le_bytes()),
+        JOB_OBJECT_GROUP_INFORMATION => write_struct(&0u16.to_le_bytes(), info, return_length),
         JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION => {
             let zeros = [0u8; 16];
-            write_struct(&zeros)
+            write_struct(&zeros, info, return_length)
         }
-        _ => STATUS_INVALID_INFO_CLASS,
+        _ => Err(STATUS_INVALID_INFO_CLASS),
     }
 }
 
 /// `NtSetInformationJobObject` (4 args).
 pub(crate) fn set_information_job_object(
+    rq: &Requestor<'_>,
     job_handle: nk_ntabi::ob::Handle,
     info_class: u32,
-    info: CallerInBuf,
+    info: UserInBuf<'_>,
     length: u32,
-) -> NTSTATUS {
-    let mode = info.mode();
-    let (job_ref, _) = match handle::reference_typed::<Job>(
-        job_handle,
-        JOB_OBJECT_SET_ATTRIBUTES,
-        capture::handle_mode(mode),
-    ) {
-        Ok(r) => r,
-        Err(st) => return st,
-    };
+) -> Result<NTSTATUS, NTSTATUS> {
+    let job_ref = handle::lookup::<Job, JobSetAttributes>(job_handle, rq)?;
     match info_class {
         JOB_OBJECT_BASIC_LIMIT_INFORMATION => {
             if length as usize != size_of::<JobBasicLimits>() {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let lim = match info.read::<JobBasicLimits>() {
-                Ok(v) => v,
-                Err(st) => return st,
-            };
+            let lim = info.read::<JobBasicLimits>()?;
             job_ref.inner.lock().extended_limits.basic = lim;
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
         JOB_OBJECT_EXTENDED_LIMIT_INFORMATION => {
             if length as usize != size_of::<JobExtendedLimits>() {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let lim = match info.read::<JobExtendedLimits>() {
-                Ok(v) => v,
-                Err(st) => return st,
-            };
+            let lim = info.read::<JobExtendedLimits>()?;
             job_ref.inner.lock().extended_limits = lim;
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
         JOB_OBJECT_BASIC_UI_RESTRICTIONS => {
             if length != 4 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let val = match info.read::<u32>() {
-                Ok(v) => v,
-                Err(st) => return st,
-            };
+            let val = info.read::<u32>()?;
             job_ref.inner.lock().ui_restrictions = val;
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
         JOB_OBJECT_ASSOCIATE_COMPLETION_PORT_INFORMATION => {
             if length as usize != size_of::<JobAssociateCompletionPort>() {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let assoc = match info.read::<JobAssociateCompletionPort>() {
-                Ok(v) => v,
-                Err(st) => return st,
-            };
+            let assoc = info.read::<JobAssociateCompletionPort>()?;
             let binding = if assoc.completion_port.is_null() {
                 None
             } else {
-                let (port_ref, _) = match handle::reference_typed::<completion::IoCompletion>(
+                let (port_ref, _) = handle::reference_typed::<completion::IoCompletion>(
                     nk_ntabi::ob::Handle::from_raw(assoc.completion_port),
                     IO_COMPLETION_MODIFY_STATE,
-                    capture::handle_mode(mode),
-                ) {
-                    Ok(r) => r,
-                    Err(st) => return st,
-                };
+                    rq.handle_mode(),
+                )?;
                 Some(IocpBinding {
                     port: port_ref,
                     key: assoc.completion_key.addr(),
                 })
             };
-            // Drop any replaced `IocpBinding` (`ObRef`) outside `Job::inner.lock()`.
             let old = core::mem::replace(&mut job_ref.inner.lock().iocp, binding);
             drop(old);
-            STATUS_SUCCESS
+            Ok(STATUS_SUCCESS)
         }
         JOB_OBJECT_END_OF_JOB_TIME_INFORMATION
         | JOB_OBJECT_SECURITY_LIMIT_INFORMATION
-        | JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION => STATUS_SUCCESS,
-        _ => STATUS_INVALID_INFO_CLASS,
+        | JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION => Ok(STATUS_SUCCESS),
+        _ => Err(STATUS_INVALID_INFO_CLASS),
     }
 }
 
 crate::define_right!(Job =>
-    struct JobTerminate = JOB_OBJECT_TERMINATE;
+    struct JobAssignProcess = JOB_OBJECT_ASSIGN_PROCESS;
+    struct JobSetAttributes = JOB_OBJECT_SET_ATTRIBUTES;
     struct JobQuery = JOB_OBJECT_QUERY;
+    struct JobTerminate = JOB_OBJECT_TERMINATE;
 );
 
 crate::define_right!(super::process::Process =>
+    struct ProcessAssignJob = PROCESS_SET_QUOTA | PROCESS_TERMINATE;
     struct ProcessQueryAny =
         nk_ntabi::user::PROCESS_QUERY_INFORMATION
         | nk_ntabi::user::PROCESS_QUERY_LIMITED_INFORMATION;
@@ -940,48 +866,39 @@ crate::define_right!(super::process::Process =>
 
 /// `NtTerminateJobObject`: terminate all member processes of `job_handle` with
 /// `exit_status` and signal the job object.
-pub extern "C" fn NtTerminateJobObject(
+pub(crate) fn terminate_job_object(
+    rq: &Requestor<'_>,
     job_handle: nk_ntabi::ob::Handle,
     exit_status: NTSTATUS,
-) -> NTSTATUS {
-    let rq = capture::Requestor::from_current_thread();
-    let job_ref = match handle::lookup::<Job, JobTerminate>(job_handle, &rq) {
-        Ok(r) => r,
-        Err(st) => return st,
-    };
+) -> Result<NTSTATUS, NTSTATUS> {
+    let job_ref = handle::lookup::<Job, JobTerminate>(job_handle, rq)?;
     job_ref.terminate_members(exit_status);
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtIsProcessInJob`: test whether `process_handle` belongs to `job_handle`
 /// (or any job when `job_handle` is null).
-pub extern "C" fn NtIsProcessInJob(
+pub(crate) fn is_process_in_job(
+    rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
     job_handle: nk_ntabi::ob::Handle,
-) -> NTSTATUS {
-    let rq = capture::Requestor::from_current_thread();
+) -> Result<NTSTATUS, NTSTATUS> {
     let proc_ref =
-        match handle::lookup_any::<super::process::Process, ProcessQueryAny>(process_handle, &rq) {
-            Ok(r) => r,
-            Err(st) => return st,
-        };
+        handle::lookup_any::<super::process::Process, ProcessQueryAny>(process_handle, rq)?;
     let job_ref = if job_handle.is_null() {
         None
     } else {
-        match handle::lookup::<Job, JobQuery>(job_handle, &rq) {
-            Ok(r) => Some(r),
-            Err(st) => return st,
-        }
+        Some(handle::lookup::<Job, JobQuery>(job_handle, rq)?)
     };
     const STATUS_PROCESS_NOT_IN_JOB_CODE: NTSTATUS = 0x0000_0123;
     const STATUS_PROCESS_IN_JOB_CODE: NTSTATUS = 0x0000_0124;
     // SAFETY: `proc_ref` is a live `EPROCESS`.
     let Some(assigned) = (unsafe { super::process::reference_job(proc_ref.as_ptr()) }) else {
-        return STATUS_PROCESS_NOT_IN_JOB_CODE;
+        return Ok(STATUS_PROCESS_NOT_IN_JOB_CODE);
     };
-    match job_ref {
+    Ok(match job_ref {
         None => STATUS_PROCESS_IN_JOB_CODE,
         Some(job_ref) if assigned.as_ptr() == job_ref.as_ptr() => STATUS_PROCESS_IN_JOB_CODE,
         Some(_) => STATUS_PROCESS_NOT_IN_JOB_CODE,
-    }
+    })
 }
