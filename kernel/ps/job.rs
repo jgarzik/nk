@@ -537,22 +537,19 @@ pub(crate) fn create_job_object(
         Ok(oa) => oa,
         Err(st) => return st,
     };
-    let (root, name, attrs, sd_buf) = match oa {
-        Some(o) => {
-            let sd = o.security_descriptor_buf(mode);
-            (o.root, o.name.unwrap_or_default(), o.attributes, sd)
-        }
-        None => (
-            core::ptr::null_mut(),
-            Vec::new(),
-            0,
-            capture::CallerSelfDelimited::null(mode),
+    let (root, name, attrs) = match oa.as_ref() {
+        Some(o) => (
+            o.root(),
+            o.name().map(|n| n.to_vec()).unwrap_or_default(),
+            o.attributes(),
         ),
+        None => (core::ptr::null_mut(), Vec::new(), 0),
     };
-    let sd = match crate::se::assign_created_sd_from_caller(
-        sd_buf,
+    let sd = match crate::se::assign_created_sd_from_oa(
+        oa.as_ref(),
         false,
         &object::JOB_TYPE.generic_mapping_copy(),
+        capture::PreviousMode::from_raw(mode),
     ) {
         Ok(sd) => sd,
         Err(st) => return st,
@@ -631,21 +628,23 @@ pub(crate) fn open_job_object(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let name = oa.name.unwrap_or_default();
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
+    let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
         return STATUS_OBJECT_NAME_INVALID;
     }
     let (found, granted) =
-        match ob::open_by_name_typed::<Job>(oa.root, &name, oa.attributes, desired_access, mode) {
+        match ob::open_by_name_typed::<Job>(root, &name, oa_attrs, desired_access, mode) {
             Ok(r) => r,
             Err(st) => return st,
         };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
     let h = match handle::open_typed(
         &found,
         granted,
         Attributes {
-            inherit: (oa.attributes & OBJ_INHERIT) != 0,
+            inherit: (oa_attrs & OBJ_INHERIT) != 0,
             protect_from_close: false,
         },
         kernel_handle,
@@ -928,18 +927,25 @@ pub(crate) fn set_information_job_object(
     }
 }
 
+crate::define_right!(Job =>
+    struct JobTerminate = JOB_OBJECT_TERMINATE;
+    struct JobQuery = JOB_OBJECT_QUERY;
+);
+
+crate::define_right!(super::process::Process =>
+    struct ProcessQueryAny =
+        nk_ntabi::user::PROCESS_QUERY_INFORMATION
+        | nk_ntabi::user::PROCESS_QUERY_LIMITED_INFORMATION;
+);
+
 /// `NtTerminateJobObject`: terminate all member processes of `job_handle` with
 /// `exit_status` and signal the job object.
 pub extern "C" fn NtTerminateJobObject(
     job_handle: nk_ntabi::ob::Handle,
     exit_status: NTSTATUS,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    let (job_ref, _) = match handle::reference_typed::<Job>(
-        job_handle,
-        JOB_OBJECT_TERMINATE,
-        capture::handle_mode(mode),
-    ) {
+    let rq = capture::Requestor::from_current_thread();
+    let job_ref = match handle::lookup::<Job, JobTerminate>(job_handle, &rq) {
         Ok(r) => r,
         Err(st) => return st,
     };
@@ -953,34 +959,17 @@ pub extern "C" fn NtIsProcessInJob(
     process_handle: nk_ntabi::ob::Handle,
     job_handle: nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    let hmode = capture::handle_mode(mode);
-    let proc_ref: ObRef<super::process::Process> =
-        if process_handle == nk_ntabi::ob::Handle::CURRENT_PROCESS {
-            let cur = super::process::PsGetCurrentProcess();
-            // SAFETY: current process is live; take a reference.
-            unsafe { ObRef::new_typed(cur) }
-        } else {
-            match handle::reference_typed::<super::process::Process>(process_handle, 0, hmode) {
-                Ok((r, info)) => {
-                    if capture::is_user(mode)
-                        && (info.granted
-                            & (nk_ntabi::user::PROCESS_QUERY_INFORMATION
-                                | nk_ntabi::user::PROCESS_QUERY_LIMITED_INFORMATION))
-                            == 0
-                    {
-                        return STATUS_ACCESS_DENIED;
-                    }
-                    r
-                }
-                Err(st) => return st,
-            }
+    let rq = capture::Requestor::from_current_thread();
+    let proc_ref =
+        match handle::lookup_any::<super::process::Process, ProcessQueryAny>(process_handle, &rq) {
+            Ok(r) => r,
+            Err(st) => return st,
         };
     let job_ref = if job_handle.is_null() {
         None
     } else {
-        match handle::reference_typed::<Job>(job_handle, JOB_OBJECT_QUERY, hmode) {
-            Ok((r, _)) => Some(r),
+        match handle::lookup::<Job, JobQuery>(job_handle, &rq) {
+            Ok(r) => Some(r),
             Err(st) => return st,
         }
     };

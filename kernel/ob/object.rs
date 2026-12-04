@@ -2296,29 +2296,29 @@ pub unsafe extern "C" fn ObCreateObject(
         Err(st) => return st,
     };
     let (root, path, attributes, sd) = match oa {
-        Some(oa) => {
-            let sd = if oa.security_descriptor.is_null() {
-                None
-            } else {
-                // SAFETY: `capture_sd` probes and copies user-mode SDs safely
-                // before validation (SEC-3).
-                let copies =
-                    match unsafe { crate::se::capture_sd(oa.security_descriptor, probe_mode) } {
-                        Ok(c) => c,
-                        Err(st) => return st,
+        Some(mut oa) => {
+            let sd = match oa.security_descriptor() {
+                Ok(None) => None,
+                Ok(Some(copies)) => {
+                    let parts = copies.parts();
+                    let len = parts.relative_length();
+                    let Ok(mut rel) = crate::rt::try_vec_with_capacity::<u8>(len) else {
+                        return STATUS_INSUFFICIENT_RESOURCES;
                     };
-                let parts = copies.parts();
-                let len = parts.relative_length();
-                let Ok(mut rel) = crate::rt::try_vec_with_capacity::<u8>(len) else {
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                };
-                rel.resize(len, 0);
-                if parts.write_relative(&mut rel).is_err() {
-                    return STATUS_INVALID_SECURITY_DESCR;
+                    rel.resize(len, 0);
+                    if parts.write_relative(&mut rel).is_err() {
+                        return STATUS_INVALID_SECURITY_DESCR;
+                    }
+                    Some(rel)
                 }
-                Some(rel)
+                Err(st) => return st,
             };
-            (oa.root, oa.name.unwrap_or_default(), oa.attributes, sd)
+            (
+                oa.root(),
+                oa.take_name().unwrap_or_default(),
+                oa.attributes(),
+                sd,
+            )
         }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0, None),
     };

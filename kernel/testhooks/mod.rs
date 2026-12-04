@@ -7,6 +7,32 @@
 
 pub use crate::rt::{unwatch, watch};
 
+/// RAII guard that switches `KTHREAD.PreviousMode` for a selftest scope and
+/// restores the prior value on drop (`SVC-6`/`SVC-18`).
+#[must_use = "dropping PreviousModeGuard immediately restores PreviousMode"]
+pub struct PreviousModeGuard {
+    old: i8,
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl PreviousModeGuard {
+    /// Switch `PreviousMode` to `mode` for the duration of a selftest scope.
+    pub fn enter(mode: i8) -> Self {
+        Self {
+            // SAFETY: selftest-only harness switching mode for a scoped test block.
+            old: unsafe { crate::ke::thread::set_previous_mode(mode) },
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for PreviousModeGuard {
+    fn drop(&mut self) {
+        // SAFETY: restoring prior `PreviousMode` saved in `enter`.
+        unsafe { crate::ke::thread::set_previous_mode(self.old) };
+    }
+}
+
 /// Build a minimal `UserProcessState` for selftest processes created via
 /// `ps::process::create_minimal`.
 pub fn minimal_user_process_state() -> alloc::boxed::Box<crate::ps::user::UserProcessState> {

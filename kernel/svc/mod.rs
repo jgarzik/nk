@@ -2721,7 +2721,8 @@ pub unsafe fn dispatch(index: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> NTSTATUS
 /// Exercise `ExGetPreviousMode`, `PreviousModeGuard`, `Zw*` thunk mode
 /// switching, and out-of-range SSDT dispatch.
 pub fn self_test() -> Result<(), &'static str> {
-    use crate::ke::thread::{ExGetPreviousMode, PreviousModeGuard};
+    use crate::ke::thread::ExGetPreviousMode;
+    use crate::testhooks::PreviousModeGuard;
     use nk_ntabi::io::{KERNEL_MODE, USER_MODE};
     use nk_ntabi::status::STATUS_INVALID_HANDLE;
 

@@ -59,25 +59,24 @@ pub(crate) fn create_event(
         Ok(oa) => oa,
         Err(status) => return status,
     };
-    let (root, name, attributes, sd_buf) = match oa {
+    let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
-            if oa.attributes & OBJ_OPENLINK != 0 {
+            if oa.attributes() & OBJ_OPENLINK != 0 {
                 return STATUS_INVALID_PARAMETER;
             }
-            let sd = oa.security_descriptor_buf(mode);
-            (oa.root, oa.name.unwrap_or_default(), oa.attributes, sd)
+            (
+                oa.root(),
+                oa.name().map(|n| n.to_vec()).unwrap_or_default(),
+                oa.attributes(),
+            )
         }
-        None => (
-            core::ptr::null_mut(),
-            alloc::vec::Vec::new(),
-            0,
-            capture::CallerSelfDelimited::null(mode),
-        ),
+        None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let assigned_sd = crate::se::assign_created_sd_from_caller(
-        sd_buf,
+    let assigned_sd = crate::se::assign_created_sd_from_oa(
+        oa.as_ref(),
         false,
         &object::EVENT_TYPE.generic_mapping_copy(),
+        capture::PreviousMode::from_raw(mode),
     );
     let (body, existed, granted) = match assigned_sd {
         Ok(sd_bytes) => {
@@ -200,14 +199,14 @@ pub(crate) fn open_event(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    if oa.attributes & OBJ_OPENLINK != 0 {
+    if oa.attributes() & OBJ_OPENLINK != 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(wide) = oa.name else {
+    let root = oa.root();
+    let given = oa.attributes();
+    let Some(wide) = oa.into_name() else {
         return STATUS_OBJECT_NAME_INVALID;
     };
-    let root = oa.root;
-    let given = oa.attributes;
     // SAFETY: no parse context is needed for opening an event object.
     let (held, granted) = match unsafe {
         super::open_by_name(
@@ -478,25 +477,24 @@ pub(crate) fn create_mutant(
         Ok(oa) => oa,
         Err(st) => return st,
     };
-    let (root, name, attributes, sd_buf) = match oa {
+    let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
-            if oa.attributes & OBJ_OPENLINK != 0 {
+            if oa.attributes() & OBJ_OPENLINK != 0 {
                 return STATUS_INVALID_PARAMETER;
             }
-            let sd = oa.security_descriptor_buf(mode);
-            (oa.root, oa.name.unwrap_or_default(), oa.attributes, sd)
+            (
+                oa.root(),
+                oa.name().map(|n| n.to_vec()).unwrap_or_default(),
+                oa.attributes(),
+            )
         }
-        None => (
-            core::ptr::null_mut(),
-            alloc::vec::Vec::new(),
-            0,
-            capture::CallerSelfDelimited::null(mode),
-        ),
+        None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let assigned_sd = match crate::se::assign_created_sd_from_caller(
-        sd_buf,
+    let assigned_sd = match crate::se::assign_created_sd_from_oa(
+        oa.as_ref(),
         false,
         &object::MUTANT_TYPE.generic_mapping_copy(),
+        capture::PreviousMode::from_raw(mode),
     ) {
         Ok(sd) => sd,
         Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
@@ -684,15 +682,17 @@ pub(crate) fn open_mutant(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let Some(wide) = oa.name else {
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
+    let Some(wide) = oa.into_name() else {
         return STATUS_OBJECT_NAME_INVALID;
     };
     // SAFETY: `parse_context` is null for mutant opens.
     let (held, granted) = match unsafe {
         super::open_by_name(
-            oa.root,
+            root,
             &wide,
-            oa.attributes,
+            oa_attrs,
             Some(&object::MUTANT_TYPE),
             desired_access,
             mode,
@@ -711,14 +711,14 @@ pub(crate) fn open_mutant(
             return st;
         }
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
     // SAFETY: `held` keeps the mutant alive while opening the handle.
     let h = match unsafe {
         handle::open_with(
             held.body(),
             granted,
             Attributes {
-                inherit: oa.attributes & OBJ_INHERIT != 0,
+                inherit: oa_attrs & OBJ_INHERIT != 0,
                 protect_from_close: false,
             },
             kernel_handle,
@@ -772,25 +772,24 @@ pub(crate) fn create_semaphore(
         Ok(oa) => oa,
         Err(st) => return st,
     };
-    let (root, name, attributes, sd_buf) = match oa {
+    let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
-            if oa.attributes & OBJ_OPENLINK != 0 {
+            if oa.attributes() & OBJ_OPENLINK != 0 {
                 return STATUS_INVALID_PARAMETER;
             }
-            let sd = oa.security_descriptor_buf(mode);
-            (oa.root, oa.name.unwrap_or_default(), oa.attributes, sd)
+            (
+                oa.root(),
+                oa.name().map(|n| n.to_vec()).unwrap_or_default(),
+                oa.attributes(),
+            )
         }
-        None => (
-            core::ptr::null_mut(),
-            alloc::vec::Vec::new(),
-            0,
-            capture::CallerSelfDelimited::null(mode),
-        ),
+        None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let assigned_sd = match crate::se::assign_created_sd_from_caller(
-        sd_buf,
+    let assigned_sd = match crate::se::assign_created_sd_from_oa(
+        oa.as_ref(),
         false,
         &object::SEMAPHORE_TYPE.generic_mapping_copy(),
+        capture::PreviousMode::from_raw(mode),
     ) {
         Ok(sd) => sd,
         Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
@@ -968,15 +967,17 @@ pub(crate) fn open_semaphore(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let Some(wide) = oa.name else {
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
+    let Some(wide) = oa.into_name() else {
         return STATUS_OBJECT_NAME_INVALID;
     };
     // SAFETY: `parse_context` is null for semaphore opens.
     let (held, granted) = match unsafe {
         super::open_by_name(
-            oa.root,
+            root,
             &wide,
-            oa.attributes,
+            oa_attrs,
             Some(&object::SEMAPHORE_TYPE),
             desired_access,
             mode,
@@ -995,14 +996,14 @@ pub(crate) fn open_semaphore(
             return st;
         }
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
     // SAFETY: `held` keeps the semaphore alive while opening the handle.
     let h = match unsafe {
         handle::open_with(
             held.body(),
             granted,
             Attributes {
-                inherit: oa.attributes & OBJ_INHERIT != 0,
+                inherit: oa_attrs & OBJ_INHERIT != 0,
                 protect_from_close: false,
             },
             kernel_handle,

@@ -417,12 +417,13 @@ fn resolve_oa_path(oa_in: capture::CallerIn<OBJECT_ATTRIBUTES>) -> Result<String
     let Some(oa) = oa_in.capture_oa()? else {
         return Err(STATUS_INVALID_PARAMETER);
     };
-    let rel = oa.name.unwrap_or_default();
+    let root = oa.root();
+    let rel = oa.into_name().unwrap_or_default();
     let rel_str = String::from_utf16_lossy(&rel);
-    if oa.root.is_null() {
+    if root.is_null() {
         return Ok(rel_str);
     }
-    let (body, _) = handle::reference_for(oa.root as u64, None, 0, capture::handle_mode(mode))?;
+    let (body, _) = handle::reference_for(root as u64, None, 0, capture::handle_mode(mode))?;
     // SAFETY: `body` is a live referenced object.
     let prefix = unsafe { crate::ob::query_name(body.body()) }
         .map(|u| String::from_utf16_lossy(&u))

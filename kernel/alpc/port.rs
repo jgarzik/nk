@@ -46,14 +46,28 @@ pub(super) fn create_port_with_params(
     max_len: usize,
 ) -> NTSTATUS {
     let mode = port_handle.mode();
-    let (root, name, attrs, sd_ptr) = match oa {
-        Some(o) => (
-            o.root,
-            o.name.unwrap_or_default(),
-            o.attributes,
-            o.security_descriptor,
+    let (root, name, attrs, explicit_sd, sd_mode) = match oa {
+        Some(mut o) => {
+            let sd = match o.security_descriptor() {
+                Ok(sd) => sd.map(|_| ()),
+                Err(st) => return st,
+            };
+            let _ = sd;
+            (
+                o.root(),
+                o.take_name().unwrap_or_default(),
+                o.attributes(),
+                Some(o),
+                capture::PreviousMode::from_raw(mode),
+            )
+        }
+        None => (
+            core::ptr::null_mut(),
+            Vec::new(),
+            0,
+            None,
+            capture::PreviousMode::from_raw(mode),
         ),
-        None => (core::ptr::null_mut(), Vec::new(), 0, core::ptr::null_mut()),
     };
     let start = match ob::resolve_namespace_root(root, name.is_empty(), mode) {
         Ok(s) => s,
@@ -61,17 +75,20 @@ pub(super) fn create_port_with_params(
     };
     // SAFETY: `start` (when `Some`) holds a live directory reference.
     let parent_dir = unsafe { ob::resolve_parent_dir(start.as_ref().map(ObRef::body), &name) };
-    // SAFETY: `parent_dir` (when `Some`) holds a live directory reference;
-    // `sd_ptr` satisfies `mode`; `ALPC_PORT_TYPE.generic_mapping()` is static.
-    let sd = match unsafe {
-        crate::se::assign_created_sd_with_parent(
-            parent_dir.as_ref().map(ObRef::body),
-            sd_ptr,
-            false,
-            object::ALPC_PORT_TYPE.generic_mapping(),
-            mode,
-        )
-    } {
+    let explicit_copies = match explicit_sd.as_ref() {
+        Some(o) => match o.security_descriptor() {
+            Ok(sd) => sd,
+            Err(st) => return st,
+        },
+        None => None,
+    };
+    let sd = match crate::se::assign_created_sd_from_copies(
+        parent_dir.as_ref(),
+        explicit_copies,
+        false,
+        &object::ALPC_PORT_TYPE.generic_mapping_copy(),
+        explicit_sd.as_ref().map_or(sd_mode, |o| o.mode()),
+    ) {
         Ok(sd) => sd,
         Err(st) => return st,
     };
@@ -591,7 +608,7 @@ pub(crate) fn alpc_connect_port(
         Err(st) => return st,
     };
     let (root, oa_attrs) = match object_attributes.capture_oa() {
-        Ok(Some(o)) => (o.root, o.attributes),
+        Ok(Some(o)) => (o.root(), o.attributes()),
         Ok(None) => (core::ptr::null_mut(), 0),
         Err(st) => return st,
     };
@@ -632,14 +649,15 @@ pub(crate) fn alpc_connect_port_ex(
         return STATUS_INVALID_PARAMETER;
     };
     let client_attrs = match client_port_oa.capture_oa() {
-        Ok(Some(o)) => o.attributes,
-        Ok(None) => conn_oa.attributes,
+        Ok(Some(o)) => o.attributes(),
+        Ok(None) => conn_oa.attributes(),
         Err(st) => return st,
     };
-    let name = conn_oa.name.unwrap_or_default();
+    let root = conn_oa.root();
+    let name = conn_oa.into_name().unwrap_or_default();
     connect_port_common(
         port_handle,
-        conn_oa.root,
+        root,
         &name,
         client_attrs,
         port_attributes,
@@ -719,7 +737,7 @@ pub(crate) fn alpc_accept_connect_port(
         Err(st) => return st,
     };
     let oa_attrs = match object_attributes.capture_oa() {
-        Ok(Some(o)) => o.attributes,
+        Ok(Some(o)) => o.attributes(),
         Ok(None) => 0,
         Err(st) => return st,
     };

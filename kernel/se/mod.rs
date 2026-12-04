@@ -2014,20 +2014,41 @@ pub(crate) unsafe fn capture_self_relative_bytes(
     Ok(buf)
 }
 
-/// Safe wrapper around [`assign_created_sd`] for a [`crate::svc::capture::CallerSelfDelimited`]
-/// explicit security descriptor and static [`nk_ntabi::ob::GENERIC_MAPPING`].
-pub fn assign_created_sd_from_caller(
-    explicit: crate::svc::capture::CallerSelfDelimited,
+/// Safe wrapper around [`assign_created_sd_from_copies`] for a
+/// [`CapturedObjectAttributes`](crate::svc::capture::CapturedObjectAttributes)
+/// whose `SecurityDescriptor` was eagerly captured at `capture_oa` time (`SVC-3`).
+pub fn assign_created_sd_from_oa(
+    oa: Option<&crate::svc::capture::CapturedObjectAttributes>,
     is_directory: bool,
     mapping: &nk_ntabi::ob::GENERIC_MAPPING,
+    mode: crate::svc::capture::PreviousMode,
 ) -> Result<Option<Vec<u8>>, NTSTATUS> {
-    // SAFETY: `CallerSelfDelimited` satisfies `explicit.mode()`; `mapping` is a live reference.
+    let explicit = match oa {
+        Some(o) => o.security_descriptor()?,
+        None => None,
+    };
+    let eff_mode = oa.map_or(mode, |o| o.mode());
+    assign_created_sd_from_copies(None, explicit, is_directory, mapping, eff_mode)
+}
+
+/// Safe `SeAssignSecurity` over an already-captured explicit security descriptor
+/// ([`Copies`]) and optional parent directory [`ObRef`](crate::ob::object::ObRef) (`SVC-3`).
+pub fn assign_created_sd_from_copies(
+    parent_body: Option<&crate::ob::object::ObRef>,
+    explicit: Option<&Copies>,
+    is_directory: bool,
+    mapping: &nk_ntabi::ob::GENERIC_MAPPING,
+    mode: crate::svc::capture::PreviousMode,
+) -> Result<Option<Vec<u8>>, NTSTATUS> {
+    let parent_ptr = parent_body.map(crate::ob::object::ObRef::body);
+    // SAFETY: `parent_ptr` (if `Some`) is kept live by `parent_body`.
     unsafe {
-        assign_created_sd(
-            explicit.as_raw().cast(),
+        assign_created_sd_inner(
+            parent_ptr,
+            explicit,
             is_directory,
             mapping,
-            explicit.mode(),
+            mode.is_kernel(),
         )
     }
 }
@@ -2068,6 +2089,35 @@ pub unsafe fn assign_created_sd_with_parent(
     mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
     mode: i8,
 ) -> Result<Option<Vec<u8>>, NTSTATUS> {
+    let captured = if explicit.is_null() {
+        None
+    } else {
+        // SAFETY: per the contract; fault-protected for `UserMode`.
+        Some(unsafe { capture_sd(explicit, mode) }?)
+    };
+    // SAFETY: per the contract, `mapping` points to a valid `GENERIC_MAPPING`.
+    let mapping_ref = unsafe { &*mapping };
+    // SAFETY: per the contract, `parent_body` (if `Some`) is a live object body.
+    unsafe {
+        assign_created_sd_inner(
+            parent_body,
+            captured.as_ref(),
+            is_directory,
+            mapping_ref,
+            mode == nk_ntabi::io::KERNEL_MODE,
+        )
+    }
+}
+
+/// # Safety
+/// `parent_body` (if `Some`) is a live object body.
+unsafe fn assign_created_sd_inner(
+    parent_body: Option<*mut u8>,
+    explicit: Option<&Copies>,
+    is_directory: bool,
+    mapping: &nk_ntabi::ob::GENERIC_MAPPING,
+    kernel_mode: bool,
+) -> Result<Option<Vec<u8>>, NTSTATUS> {
     let Some(eff_snap) = token::snapshot_current_effective() else {
         return Ok(None);
     };
@@ -2077,15 +2127,9 @@ pub unsafe fn assign_created_sd_with_parent(
         // SAFETY: `psd` holds a referenced self-relative SD.
         unsafe { Copies::of(psd.as_ptr()) }
     });
-    let captured = if explicit.is_null() {
-        None
-    } else {
-        // SAFETY: per the contract; fault-protected for `UserMode`.
-        Some(unsafe { capture_sd(explicit, mode) }?)
-    };
     let parent_parts = parent_copies.as_ref().map(Copies::parts);
-    let explicit_parts = captured.as_ref().map(Copies::parts);
-    // SAFETY: per the contract, `mapping` points to a valid `GENERIC_MAPPING`.
+    let explicit_parts = explicit.map(Copies::parts);
+    // SAFETY: `mapping` is a valid `&GENERIC_MAPPING`.
     let generic_mapping = unsafe { access::mapping_of(mapping) };
     let assigned = nk_se::assign::assign_security(&nk_se::assign::Creation {
         parent: parent_parts.as_ref(),
@@ -2093,7 +2137,7 @@ pub unsafe fn assign_created_sd_with_parent(
         token: &eff_snap,
         is_directory,
         mapping: generic_mapping,
-        kernel_mode: mode == nk_ntabi::io::KERNEL_MODE,
+        kernel_mode,
     });
     match assigned {
         Ok(bytes) => Ok(Some(bytes)),

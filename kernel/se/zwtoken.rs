@@ -8,10 +8,11 @@
 #![deny(unsafe_code)]
 
 use super::token;
-use crate::ob::handle;
+use crate::ob::handle::{self, Granted, NoAccess, Right};
 use crate::ob::object::{self, ObRef};
 use crate::svc::capture::{
-    CallerIn, CallerInBuf, CallerInOutBuf, CallerOut, CallerOutBuf, CallerSelfDelimited,
+    self, CallerIn, CallerInBuf, CallerInOutBuf, CallerOut, CallerOutBuf, CallerSelfDelimited,
+    Requestor,
 };
 use core::mem::{offset_of, size_of};
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
@@ -19,6 +20,58 @@ use nk_ntabi::se::{LUID, LUID_AND_ATTRIBUTES, PRIVILEGE_SET};
 use nk_ntabi::status::*;
 use nk_se::information::{class_known, token_information_buffer};
 use nk_se::token::TokenType;
+
+crate::define_right!(token::TokenBody =>
+    struct TokenDuplicate = 0x0002;
+    struct TokenQuery = 0x0008;
+    struct TokenAdjustDefault = 0x0080;
+    struct TokenAdjustSessionId = 0x0100;
+);
+
+/// Capability-typed token lookup supporting Windows 10 token pseudo-handles
+/// (`-4` = current process token, `-5` = current thread token, `-6` = effective
+/// token) (`OB-15`, `SVC-7`).
+fn lookup_token<R: Right<token::TokenBody>>(
+    handle: Handle,
+    rq: &Requestor<'_>,
+) -> Result<Granted<token::TokenBody, R>, NTSTATUS> {
+    // Windows 10 token pseudo-handles (`-4`/`-5`/`-6`) grant ONLY
+    // `TOKEN_QUERY | TOKEN_QUERY_SOURCE` (`0x0018`), never adjust/duplicate
+    // rights (SEC-4).
+    const PSEUDO_GRANTED: u32 = 0x0018;
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    let raw = handle.as_usize() as isize;
+    if matches!(raw, -6..=-4) {
+        if rq.is_user() {
+            let mapped = object::TOKEN_TYPE.resolve_access(R::MASK & !MAXIMUM_ALLOWED);
+            if (mapped & !PSEUDO_GRANTED) != 0 {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+        }
+        let tok = match raw {
+            -4 => crate::ps::process::CurrentProcess::get()
+                .and_then(|p| p.primary_token())
+                .ok_or(STATUS_NO_TOKEN)?,
+            -5 => crate::ke::thread::CurrentThread::get()
+                .and_then(|t| t.impersonation_token())
+                .map(|(t, _)| t)
+                .ok_or(STATUS_NO_TOKEN)?,
+            -6 => crate::ke::thread::CurrentThread::get()
+                .and_then(|t| t.effective_token())
+                .map(|(t, _)| t)
+                .ok_or(STATUS_NO_TOKEN)?,
+            _ => unreachable!(),
+        };
+        return Ok(Granted::from_authorized(
+            tok,
+            handle::Information {
+                granted: PSEUDO_GRANTED,
+                attributes: nk_ob::handles::Attributes::default(),
+            },
+        ));
+    }
+    handle::lookup::<token::TokenBody, R>(handle, rq)
+}
 
 /// The token object a handle names, with what the handle was granted.
 /// Also resolves Windows 10 token pseudo-handles (`-4` = current process
@@ -173,28 +226,29 @@ pub fn duplicate_token(
         _ => return STATUS_INVALID_PARAMETER,
     };
     let mode = object_attributes.mode();
-    let (attributes, requested, sd_buf) = match object_attributes.capture_oa() {
-        Ok(Some(oa)) => (
-            oa.attributes,
-            oa.qos.map(|q| q.ImpersonationLevel),
-            oa.security_descriptor_buf(mode),
-        ),
-        Ok(None) => (0, None, CallerSelfDelimited::null(mode)),
+    let oa = match object_attributes.capture_oa() {
+        Ok(oa) => oa,
         Err(status) => return status,
     };
-    let sd = match crate::se::assign_created_sd_from_caller(
-        sd_buf,
+    let (attributes, requested) = match oa.as_ref() {
+        Some(oa) => (oa.attributes(), oa.qos().map(|q| q.ImpersonationLevel)),
+        None => (0, None),
+    };
+    let sd = match crate::se::assign_created_sd_from_oa(
+        oa.as_ref(),
         false,
         &object::TOKEN_TYPE.generic_mapping_copy(),
+        capture::PreviousMode::from_raw(mode),
     ) {
         Ok(sd) => sd,
         Err(status) => return status,
     };
-    const TOKEN_DUPLICATE: u32 = 0x0002;
-    let (source, granted) = match referenced_token(existing_handle, TOKEN_DUPLICATE) {
+    let rq = Requestor::from_current_thread();
+    let source = match lookup_token::<TokenDuplicate>(existing_handle, &rq) {
         Ok(found) => found,
         Err(status) => return status,
     };
+    let granted = source.granted_access();
     match source.token().duplicate_level(new_type, requested) {
         Err(_) => STATUS_BAD_IMPERSONATION_LEVEL,
         Ok(level) => match source.duplicate(new_type, level, effective_only != 0) {
@@ -474,20 +528,20 @@ pub fn set_information_token(
     const TOKEN_INTEGRITY_LEVEL: u32 = 25;
     const TOKEN_UI_ACCESS: u32 = 26;
     const TOKEN_MANDATORY_POLICY: u32 = 27;
-    const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
-    const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
 
     let mode = token_information.mode();
-    let (source, granted) = match referenced_token(token_handle, 0) {
+    let rq = Requestor::from_current_thread();
+    let base = match lookup_token::<NoAccess>(token_handle, &rq) {
         Ok(s) => s,
         Err(st) => return st,
     };
     match token_information_class {
         TOKEN_SESSION_ID => {
-            if crate::svc::capture::is_user(mode) {
-                if (granted & TOKEN_ADJUST_SESSIONID) == 0 {
-                    return STATUS_ACCESS_DENIED;
-                }
+            let source = match base.check::<TokenAdjustSessionId>(&rq) {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
+            if rq.is_user() {
                 let ok = super::access::SeSinglePrivilegeCheck(
                     LUID {
                         LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
@@ -510,9 +564,10 @@ pub fn set_information_token(
             STATUS_SUCCESS
         }
         TOKEN_MANDATORY_POLICY => {
-            if crate::svc::capture::is_user(mode) && (granted & TOKEN_ADJUST_DEFAULT) == 0 {
-                return STATUS_ACCESS_DENIED;
-            }
+            let source = match base.check::<TokenAdjustDefault>(&rq) {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
             if token_information_length < 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
@@ -527,11 +582,12 @@ pub fn set_information_token(
             STATUS_SUCCESS
         }
         TOKEN_UI_ACCESS => {
-            if crate::svc::capture::is_user(mode) && (granted & TOKEN_ADJUST_DEFAULT) == 0 {
-                return STATUS_ACCESS_DENIED;
-            }
+            let source = match base.check::<TokenAdjustDefault>(&rq) {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
             // Enabling or modifying UIAccess from user mode requires `SeTcbPrivilege` (SEC-1).
-            if crate::svc::capture::is_user(mode)
+            if rq.is_user()
                 && super::access::SeSinglePrivilegeCheck(
                     LUID {
                         LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
@@ -553,9 +609,10 @@ pub fn set_information_token(
             STATUS_SUCCESS
         }
         TOKEN_VIRTUALIZATION_ENABLED => {
-            if crate::svc::capture::is_user(mode) && (granted & TOKEN_ADJUST_DEFAULT) == 0 {
-                return STATUS_ACCESS_DENIED;
-            }
+            let source = match base.check::<TokenAdjustDefault>(&rq) {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
             if token_information_length < 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
@@ -567,10 +624,11 @@ pub fn set_information_token(
             STATUS_SUCCESS
         }
         TOKEN_ORIGIN => {
-            if crate::svc::capture::is_user(mode) {
-                if (granted & TOKEN_ADJUST_DEFAULT) == 0 {
-                    return STATUS_ACCESS_DENIED;
-                }
+            let source = match base.check::<TokenAdjustDefault>(&rq) {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
+            if rq.is_user() {
                 let ok = super::access::SeSinglePrivilegeCheck(
                     LUID {
                         LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
@@ -593,20 +651,20 @@ pub fn set_information_token(
             STATUS_SUCCESS
         }
         TOKEN_VIRTUALIZATION_ALLOWED => {
-            if crate::svc::capture::is_user(mode) {
-                if (granted & TOKEN_ADJUST_DEFAULT) == 0 {
-                    return STATUS_ACCESS_DENIED;
-                }
-                if super::access::SeSinglePrivilegeCheck(
+            let source = match base.check::<TokenAdjustDefault>(&rq) {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
+            if rq.is_user()
+                && super::access::SeSinglePrivilegeCheck(
                     LUID {
                         LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
                         HighPart: 0,
                     },
                     mode,
                 ) == 0
-                {
-                    return STATUS_PRIVILEGE_NOT_HELD;
-                }
+            {
+                return STATUS_PRIVILEGE_NOT_HELD;
             }
             if token_information_length < 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
@@ -619,9 +677,10 @@ pub fn set_information_token(
             STATUS_SUCCESS
         }
         TOKEN_INTEGRITY_LEVEL => {
-            if crate::svc::capture::is_user(mode) && (granted & TOKEN_ADJUST_DEFAULT) == 0 {
-                return STATUS_ACCESS_DENIED;
-            }
+            let source = match base.check::<TokenAdjustDefault>(&rq) {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
             if token_information_length < 16 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
@@ -647,7 +706,7 @@ pub fn set_information_token(
             // raising above the current level requires `SeRelabelPrivilege` or
             // `SeTcbPrivilege` (used by `lsass.exe`/`services.exe`, where
             // `SeRelabelPrivilege` is held disabled in the System token).
-            let allow_raise = !crate::svc::capture::is_user(mode)
+            let allow_raise = !rq.is_user()
                 || super::access::SeSinglePrivilegeCheck(
                     LUID {
                         LowPart: nk_se::token::SE_RELABEL_PRIVILEGE as u32,
@@ -668,9 +727,10 @@ pub fn set_information_token(
             STATUS_SUCCESS
         }
         TOKEN_OWNER => {
-            if crate::svc::capture::is_user(mode) && (granted & TOKEN_ADJUST_DEFAULT) == 0 {
-                return STATUS_ACCESS_DENIED;
-            }
+            let source = match base.check::<TokenAdjustDefault>(&rq) {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
             if token_information_length < size_of::<usize>() as u32 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
@@ -686,7 +746,7 @@ pub fn set_information_token(
                 Err(st) => return st,
             };
             let snap = source.snapshot();
-            if crate::svc::capture::is_user(mode)
+            if rq.is_user()
                 && !snap.may_own(&sid)
                 && super::access::SeSinglePrivilegeCheck(
                     LUID {
@@ -709,9 +769,10 @@ pub fn set_information_token(
             STATUS_SUCCESS
         }
         TOKEN_PRIMARY_GROUP => {
-            if crate::svc::capture::is_user(mode) && (granted & TOKEN_ADJUST_DEFAULT) == 0 {
-                return STATUS_ACCESS_DENIED;
-            }
+            let source = match base.check::<TokenAdjustDefault>(&rq) {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
             if token_information_length < size_of::<usize>() as u32 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
@@ -730,9 +791,10 @@ pub fn set_information_token(
             STATUS_SUCCESS
         }
         TOKEN_DEFAULT_DACL => {
-            if crate::svc::capture::is_user(mode) && (granted & TOKEN_ADJUST_DEFAULT) == 0 {
-                return STATUS_ACCESS_DENIED;
-            }
+            let source = match base.check::<TokenAdjustDefault>(&rq) {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
             if token_information_length < size_of::<usize>() as u32 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
@@ -752,20 +814,20 @@ pub fn set_information_token(
             STATUS_SUCCESS
         }
         TOKEN_SESSION_REFERENCE => {
-            if crate::svc::capture::is_user(mode) {
-                if (granted & TOKEN_ADJUST_DEFAULT) == 0 {
-                    return STATUS_ACCESS_DENIED;
-                }
-                if super::access::SeSinglePrivilegeCheck(
+            let source = match base.check::<TokenAdjustDefault>(&rq) {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
+            if rq.is_user()
+                && super::access::SeSinglePrivilegeCheck(
                     LUID {
                         LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
                         HighPart: 0,
                     },
                     mode,
                 ) == 0
-                {
-                    return STATUS_PRIVILEGE_NOT_HELD;
-                }
+            {
+                return STATUS_PRIVILEGE_NOT_HELD;
             }
             if token_information_length < 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
@@ -778,27 +840,27 @@ pub fn set_information_token(
             STATUS_SUCCESS
         }
         TOKEN_LINKED_TOKEN => {
-            if crate::svc::capture::is_user(mode) {
-                if (granted & TOKEN_ADJUST_DEFAULT) == 0 {
-                    return STATUS_ACCESS_DENIED;
-                }
-                if super::access::SeSinglePrivilegeCheck(
+            let source = match base.check::<TokenAdjustDefault>(&rq) {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
+            if rq.is_user()
+                && super::access::SeSinglePrivilegeCheck(
                     LUID {
                         LowPart: nk_se::token::SE_CREATE_TOKEN_PRIVILEGE as u32,
                         HighPart: 0,
                     },
                     mode,
                 ) == 0
-                    && super::access::SeSinglePrivilegeCheck(
-                        LUID {
-                            LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                            HighPart: 0,
-                        },
-                        mode,
-                    ) == 0
-                {
-                    return STATUS_PRIVILEGE_NOT_HELD;
-                }
+                && super::access::SeSinglePrivilegeCheck(
+                    LUID {
+                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    mode,
+                ) == 0
+            {
+                return STATUS_PRIVILEGE_NOT_HELD;
             }
             if token_information_length < 8 {
                 return STATUS_INFO_LENGTH_MISMATCH;
@@ -811,8 +873,8 @@ pub fn set_information_token(
             if linked_h.is_null() {
                 source.set_linked_token(None);
             } else {
-                let (linked, _) = match referenced_token(linked_h, 0x0008) {
-                    Ok(t) => t,
+                let linked = match lookup_token::<TokenQuery>(linked_h, &rq) {
+                    Ok(t) => t.into_inner(),
                     Err(st) => return st,
                 };
                 source.set_linked_token(Some(linked));
@@ -822,20 +884,20 @@ pub fn set_information_token(
         TOKEN_AUDIT_POLICY => {
             // Windows requires `SeTcbPrivilege` to set `TokenAuditPolicy`
             // (and permits `token_information_length == 0` to clear policy).
-            if crate::svc::capture::is_user(mode) {
-                if (granted & TOKEN_ADJUST_DEFAULT) == 0 {
-                    return STATUS_ACCESS_DENIED;
-                }
-                if super::access::SeSinglePrivilegeCheck(
+            let source = match base.check::<TokenAdjustDefault>(&rq) {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
+            if rq.is_user()
+                && super::access::SeSinglePrivilegeCheck(
                     LUID {
                         LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
                         HighPart: 0,
                     },
                     mode,
                 ) == 0
-                {
-                    return STATUS_PRIVILEGE_NOT_HELD;
-                }
+            {
+                return STATUS_PRIVILEGE_NOT_HELD;
             }
             if token_information_length == 0 {
                 source.set_audit_policy(None);
@@ -1139,29 +1201,27 @@ pub fn create_token_ex(
         2 => TokenType::Impersonation,
         _ => return STATUS_INVALID_PARAMETER_4,
     };
-    let mut oa_attrs = 0u32;
-    let mut imp_level = nk_se::token::SECURITY_IMPERSONATION;
-    let mut sd_buf = CallerSelfDelimited::null(mode);
-    if !object_attributes.is_null() {
-        match object_attributes.capture_oa() {
-            Ok(Some(oa)) => {
-                oa_attrs = oa.attributes;
-                sd_buf = oa.security_descriptor_buf(mode);
-                if let Some(qos) = oa.qos {
-                    imp_level = qos.ImpersonationLevel;
-                }
-            }
-            Ok(None) => {}
-            Err(st) => return st,
-        }
-    }
-    let captured_sd = if sd_buf.is_null() {
+    let oa = if object_attributes.is_null() {
         None
     } else {
-        match sd_buf.capture_sd() {
-            Ok(c) => Some(c),
+        match object_attributes.capture_oa() {
+            Ok(oa) => oa,
             Err(st) => return st,
         }
+    };
+    let oa_attrs = oa.as_ref().map_or(0, |a| a.attributes());
+    let imp_level = oa
+        .as_ref()
+        .and_then(|a| a.qos())
+        .map_or(nk_se::token::SECURITY_IMPERSONATION, |q| {
+            q.ImpersonationLevel
+        });
+    let captured_sd = match oa.as_ref() {
+        Some(a) => match a.security_descriptor() {
+            Ok(sd) => sd,
+            Err(st) => return st,
+        },
+        None => None,
     };
     let auth_luid = match authentication_id.read() {
         Ok(l) => (u64::from(l.HighPart as u32) << 32) | u64::from(l.LowPart),
@@ -1318,7 +1378,7 @@ pub fn create_token_ex(
     // owner/group/DACL (with `kernel_mode: true` because `SeCreateTokenPrivilege`
     // was already checked, allowing `lsass.exe` to assign another account's SID
     // as the token object's owner).
-    let explicit_parts = captured_sd.as_ref().map(crate::se::Copies::parts);
+    let explicit_parts = captured_sd.map(crate::se::Copies::parts);
     let mapping = super::access::mapping_of_ref(&object::TOKEN_TYPE.generic_mapping_copy());
     let sd = if explicit_parts.is_some() {
         match nk_se::assign::assign_security(&nk_se::assign::Creation {
@@ -1379,19 +1439,20 @@ pub fn create_low_box_token(
     if crate::svc::capture::is_user(mode) && (granted & TOKEN_DUPLICATE) == 0 {
         return STATUS_ACCESS_DENIED;
     }
-    let (oa_attrs, sd_buf) = if object_attributes.is_null() {
-        (0, CallerSelfDelimited::null(mode))
+    let oa = if object_attributes.is_null() {
+        None
     } else {
         match object_attributes.capture_oa() {
-            Ok(Some(oa)) => (oa.attributes, oa.security_descriptor_buf(mode)),
-            Ok(None) => (0, CallerSelfDelimited::null(mode)),
+            Ok(oa) => oa,
             Err(st) => return st,
         }
     };
-    let sd = match crate::se::assign_created_sd_from_caller(
-        sd_buf,
+    let oa_attrs = oa.as_ref().map_or(0, |a| a.attributes());
+    let sd = match crate::se::assign_created_sd_from_oa(
+        oa.as_ref(),
         false,
         &object::TOKEN_TYPE.generic_mapping_copy(),
+        capture::PreviousMode::from_raw(mode),
     ) {
         Ok(sd) => sd,
         Err(st) => return st,

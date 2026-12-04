@@ -70,28 +70,27 @@ pub(crate) fn create_directory_object(
         Ok(oa) => oa,
         Err(status) => return status,
     };
-    let (root, name, attributes, sd_buf) = match oa {
+    let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
-            if oa.attributes & OBJ_OPENLINK != 0 {
+            if oa.attributes() & OBJ_OPENLINK != 0 {
                 return STATUS_INVALID_PARAMETER;
             }
-            if oa.attributes & OBJ_EXCLUSIVE != 0 {
+            if oa.attributes() & OBJ_EXCLUSIVE != 0 {
                 return STATUS_NOT_IMPLEMENTED;
             }
-            let sd = oa.security_descriptor_buf(mode);
-            (oa.root, oa.name.unwrap_or_default(), oa.attributes, sd)
+            (
+                oa.root(),
+                oa.name().map(|n| n.to_vec()).unwrap_or_default(),
+                oa.attributes(),
+            )
         }
-        None => (
-            core::ptr::null_mut(),
-            alloc::vec::Vec::new(),
-            0,
-            capture::CallerSelfDelimited::null(mode),
-        ),
+        None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let assigned_sd = crate::se::assign_created_sd_from_caller(
-        sd_buf,
+    let assigned_sd = crate::se::assign_created_sd_from_oa(
+        oa.as_ref(),
         true,
         &object::DIRECTORY_TYPE.generic_mapping_copy(),
+        capture::PreviousMode::from_raw(mode),
     );
     let (body, existed, granted) = match assigned_sd {
         Ok(sd_bytes) => {
@@ -337,14 +336,16 @@ pub(crate) fn open_directory_object(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let name = oa.name.unwrap_or_default();
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
+    let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
         return STATUS_OBJECT_NAME_INVALID;
     }
     let (found, granted) = match super::open_by_name_typed::<object::DirectoryBody>(
-        oa.root,
+        root,
         &name,
-        oa.attributes,
+        oa_attrs,
         desired_access,
         mode,
     ) {
@@ -360,12 +361,12 @@ pub(crate) fn open_directory_object(
             return st;
         }
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
     let h = match handle::open_typed(
         &found,
         granted,
         Attributes {
-            inherit: (oa.attributes & OBJ_INHERIT) != 0,
+            inherit: (oa_attrs & OBJ_INHERIT) != 0,
             protect_from_close: false,
         },
         kernel_handle,
@@ -393,15 +394,17 @@ pub(crate) fn open_symbolic_link_object(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let name = oa.name.unwrap_or_default();
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
+    let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
         return STATUS_OBJECT_NAME_INVALID;
     }
     // Opening a symbolic link itself always stops at the final link (`OBJ_OPENLINK`).
     let (found, granted) = match super::open_by_name_typed::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>(
-        oa.root,
+        root,
         &name,
-        oa.attributes | OBJ_OPENLINK,
+        oa_attrs | OBJ_OPENLINK,
         desired_access,
         mode,
     ) {
@@ -417,12 +420,12 @@ pub(crate) fn open_symbolic_link_object(
             return st;
         }
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
     let h = match handle::open_typed(
         &found,
         granted,
         Attributes {
-            inherit: (oa.attributes & OBJ_INHERIT) != 0,
+            inherit: (oa_attrs & OBJ_INHERIT) != 0,
             protect_from_close: false,
         },
         kernel_handle,
@@ -633,20 +636,20 @@ pub(crate) fn create_symbolic_link_object(
         Ok(t) => t,
         Err(st) => return st,
     };
-    let sd_buf = oa.security_descriptor_buf(mode);
-    let name = oa.name.unwrap_or_default();
+    let name = oa.name().map(|n| n.to_vec()).unwrap_or_default();
     if name.is_empty() || target.is_empty() {
         return STATUS_OBJECT_NAME_INVALID;
     }
-    let sd = match crate::se::assign_created_sd_from_caller(
-        sd_buf,
+    let sd = match crate::se::assign_created_sd_from_oa(
+        Some(&oa),
         false,
         &object::SYMBOLIC_LINK_TYPE.generic_mapping_copy(),
+        capture::PreviousMode::from_raw(mode),
     ) {
         Ok(sd) => sd,
         Err(st) => return st,
     };
-    let start = match super::resolve_namespace_root(oa.root, false, mode) {
+    let start = match super::resolve_namespace_root(oa.root(), false, mode) {
         Ok(s) => s,
         Err(st) => return st,
     };
@@ -654,7 +657,7 @@ pub(crate) fn create_symbolic_link_object(
         start.as_ref().map(ObRef::body),
         &name,
         &target,
-        oa.attributes & OBJ_PERMANENT != 0,
+        oa.attributes() & OBJ_PERMANENT != 0,
         mode,
     ) {
         Ok(b) => (
@@ -662,11 +665,11 @@ pub(crate) fn create_symbolic_link_object(
             false,
             object::SYMBOLIC_LINK_TYPE.resolve_access(desired_access),
         ),
-        Err(STATUS_OBJECT_NAME_COLLISION) if oa.attributes & OBJ_OPENIF != 0 => {
+        Err(STATUS_OBJECT_NAME_COLLISION) if oa.attributes() & OBJ_OPENIF != 0 => {
             match super::open_by_name_typed::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>(
-                oa.root,
+                oa.root(),
                 &name,
-                oa.attributes | OBJ_OPENLINK,
+                oa.attributes() | OBJ_OPENLINK,
                 desired_access,
                 mode,
             ) {
@@ -680,7 +683,7 @@ pub(crate) fn create_symbolic_link_object(
                     "ob-miss: NtCreateSymbolicLinkObject(name={:?}, target={:?}, attrs={:#x}) -> {:#x}",
                     alloc::string::String::from_utf16_lossy(&name),
                     alloc::string::String::from_utf16_lossy(&target),
-                    oa.attributes,
+                    oa.attributes(),
                     st as u32
                 );
             }
@@ -692,14 +695,14 @@ pub(crate) fn create_symbolic_link_object(
         // SAFETY: `body` is a live symbolic link object.
         let _ = unsafe { super::security::set(body, sd_bytes) };
     }
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes());
     // SAFETY: `body` carries the caller reference from `create_link` or `open_by_name`.
     let opened = unsafe {
         let opened = handle::open_with(
             body,
             granted,
             Attributes {
-                inherit: oa.attributes & OBJ_INHERIT != 0,
+                inherit: oa.attributes() & OBJ_INHERIT != 0,
                 protect_from_close: false,
             },
             kernel_handle,
@@ -1108,7 +1111,7 @@ pub(crate) fn allocate_reserve_object(
         Ok(oa) => oa,
         Err(st) => return st,
     };
-    let attrs_bits = oa.as_ref().map_or(0, |o| o.attributes);
+    let attrs_bits = oa.as_ref().map_or(0, |o| o.attributes());
     let Some(body) = object::create(&object::RESERVE_OBJECT_TYPE, 16) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };

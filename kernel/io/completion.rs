@@ -367,22 +367,19 @@ pub(crate) fn create_io_completion(
         Ok(oa) => oa,
         Err(st) => return st,
     };
-    let (root, name, attrs, sd_buf) = match oa {
-        Some(a) => {
-            let sd = a.security_descriptor_buf(mode);
-            (a.root, a.name.unwrap_or_default(), a.attributes, sd)
-        }
-        None => (
-            core::ptr::null_mut(),
-            alloc::vec::Vec::new(),
-            0,
-            capture::CallerSelfDelimited::null(mode),
+    let (root, name, attrs) = match oa.as_ref() {
+        Some(a) => (
+            a.root(),
+            a.name().map(|n| n.to_vec()).unwrap_or_default(),
+            a.attributes(),
         ),
+        None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let sd = match crate::se::assign_created_sd_from_caller(
-        sd_buf,
+    let sd = match crate::se::assign_created_sd_from_oa(
+        oa.as_ref(),
         false,
         &object::IO_COMPLETION_TYPE.generic_mapping_copy(),
+        capture::PreviousMode::from_raw(mode),
     ) {
         Ok(sd) => sd,
         Err(st) => return st,
@@ -448,26 +445,23 @@ pub(crate) fn open_io_completion(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let name = oa.name.unwrap_or_default();
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
+    let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
         return STATUS_OBJECT_NAME_INVALID;
     }
-    let (found, granted) = match ob::open_by_name_typed::<IoCompletion>(
-        oa.root,
-        &name,
-        oa.attributes,
-        desired_access,
-        mode,
-    ) {
-        Ok(res) => res,
-        Err(st) => return st,
-    };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
+    let (found, granted) =
+        match ob::open_by_name_typed::<IoCompletion>(root, &name, oa_attrs, desired_access, mode) {
+            Ok(res) => res,
+            Err(st) => return st,
+        };
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
     let h = match handle::open_typed(
         &found,
         granted,
         Attributes {
-            inherit: (oa.attributes & OBJ_INHERIT) != 0,
+            inherit: (oa_attrs & OBJ_INHERIT) != 0,
             protect_from_close: false,
         },
         kernel_handle,

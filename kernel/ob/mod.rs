@@ -1674,7 +1674,9 @@ pub unsafe extern "C" fn ObOpenObjectByName(
         Ok(None) => return STATUS_INVALID_PARAMETER,
         Err(st) => return st,
     };
-    let name = oa.name.unwrap_or_default();
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
+    let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
         return STATUS_OBJECT_NAME_INVALID;
     }
@@ -1689,9 +1691,9 @@ pub unsafe extern "C" fn ObOpenObjectByName(
     // SAFETY: per the contract.
     let result = match unsafe {
         open_by_name_with_state(
-            oa.root,
+            root,
             &name,
-            oa.attributes,
+            oa_attrs,
             expected,
             eff_desired,
             access_mode,
@@ -1708,7 +1710,7 @@ pub unsafe extern "C" fn ObOpenObjectByName(
                     (&raw mut (*as_ptr).RemainingDesiredAccess).write(0);
                 }
             }
-            let kernel_handle = handle::is_kernel_handle_open(access_mode, oa.attributes);
+            let kernel_handle = handle::is_kernel_handle_open(access_mode, oa_attrs);
             // `OB_OPEN_REASON`: `ObCreateHandle (0)` only when a `ParseProcedure`
             // created a brand-new object (zero existing handles and status !=
             // `STATUS_OBJECT_NAME_EXISTS`); opening an existing named namespace
@@ -1728,7 +1730,7 @@ pub unsafe extern "C" fn ObOpenObjectByName(
                     found.body(),
                     granted,
                     nk_ob::handles::Attributes {
-                        inherit: (oa.attributes & 0x2/* OBJ_INHERIT */) != 0,
+                        inherit: (oa_attrs & 0x2/* OBJ_INHERIT */) != 0,
                         protect_from_close: false,
                     },
                     kernel_handle,

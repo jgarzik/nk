@@ -2183,7 +2183,7 @@ pub fn open_partition(
         return STATUS_INVALID_PARAMETER;
     }
     let kernel_h = match object_attributes.capture_oa() {
-        Ok(Some(oa)) => oa.attributes & 0x200 != 0,
+        Ok(Some(oa)) => oa.attributes() & 0x200 != 0,
         Ok(None) => false,
         Err(st) => return st,
     };

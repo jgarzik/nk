@@ -2579,22 +2579,19 @@ pub fn create_section(
         || (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
     let is_partition_owner = (allocation_attributes & SEC_PARTITION_OWNER_HANDLE) != 0;
 
-    let (root, name, attrs, sd_buf) = match oa {
-        Some(oa) => {
-            let sd_buf = oa.security_descriptor_buf(mode);
-            (oa.root, oa.name.unwrap_or_default(), oa.attributes, sd_buf)
-        }
-        None => (
-            core::ptr::null_mut(),
-            Vec::new(),
-            0,
-            capture::CallerSelfDelimited::null(mode),
+    let (root, name, attrs) = match oa.as_ref() {
+        Some(oa) => (
+            oa.root(),
+            oa.name().map(|n| n.to_vec()).unwrap_or_default(),
+            oa.attributes(),
         ),
+        None => (core::ptr::null_mut(), Vec::new(), 0),
     };
-    let assigned_sd = crate::se::assign_created_sd_from_caller(
-        sd_buf,
+    let assigned_sd = crate::se::assign_created_sd_from_oa(
+        oa.as_ref(),
         false,
         &object::SECTION_TYPE.generic_mapping_copy(),
+        capture::PreviousMode::from_raw(mode),
     );
     let assigned_sd = match assigned_sd {
         Ok(sd) => sd,
@@ -2793,26 +2790,28 @@ pub fn open_section(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let name = oa.name.unwrap_or_default();
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
+    let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
         return STATUS_OBJECT_NAME_INVALID;
     }
     let (found, granted) = match ob::open_by_name_typed::<section::Section>(
-        oa.root,
+        root,
         &name,
-        oa.attributes,
+        oa_attrs,
         desired_access,
         mode,
     ) {
         Ok(res) => res,
         Err(st) => return st,
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
     let h = match handle::open_typed(
         &found,
         granted,
         Attributes {
-            inherit: oa.attributes & OBJ_INHERIT != 0,
+            inherit: oa_attrs & OBJ_INHERIT != 0,
             protect_from_close: false,
         },
         kernel_handle,

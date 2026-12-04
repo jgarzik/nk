@@ -1314,7 +1314,9 @@ fn open_key_inner(
         Ok(None) => return STATUS_INVALID_PARAMETER,
         Err(status) => return status,
     };
-    let path = oa.name.unwrap_or_default();
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
+    let path = oa.into_name().unwrap_or_default();
     let mut ctx = KeyParseContext {
         create: false,
         options: open_options,
@@ -1328,18 +1330,18 @@ fn open_key_inner(
     // SAFETY: `ctx` is a valid `KeyParseContext` for the duration of the call.
     let found = unsafe {
         crate::ob::open_by_name(
-            oa.root,
+            root,
             &path,
-            oa.attributes,
+            oa_attrs,
             Some(&object::KEY_TYPE),
             desired_access,
             mode,
             (&raw mut ctx).cast(),
         )
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
     let attrs = nk_ob::handles::Attributes {
-        inherit: oa.attributes & 0x2 != 0,
+        inherit: oa_attrs & 0x2 != 0,
         protect_from_close: false,
     };
     let status = match found.and_then(|(body, granted)| {
@@ -1635,30 +1637,21 @@ pub(crate) fn create_key(
         Ok(c) => c,
         Err(status) => return status,
     };
-    let oa = match attributes.capture_oa() {
+    let mut oa = match attributes.capture_oa() {
         Ok(Some(oa)) => oa,
         Ok(None) => return STATUS_INVALID_PARAMETER,
         Err(status) => return status,
     };
-    let sd_buf = oa.security_descriptor_buf(mode);
-    let path = oa.name.unwrap_or_default();
+    let path = oa.take_name().unwrap_or_default();
     let caller_token = crate::se::token::snapshot_current_effective();
-    // Capture any explicit SecurityDescriptor before taking `HIVE`. Errors are
-    // held and only reported if a brand-new key is actually created, matching
+    // Explicit SecurityDescriptor was captured eagerly in `capture_oa()`; errors
+    // are held and only reported if a brand-new key is actually created, matching
     // Windows' rule that `NtCreateKey` ignores creation SDs on existing keys.
-    let captured_explicit = if sd_buf.is_null() {
-        Ok(None)
-    } else {
-        sd_buf.capture_sd().map(Some)
-    };
     let mut ctx = KeyParseContext {
         create: true,
         options: create_options,
         class: &class,
-        explicit_sd: captured_explicit
-            .as_ref()
-            .map(Option::as_ref)
-            .map_err(|&e| e),
+        explicit_sd: oa.security_descriptor(),
         caller_token: caller_token.as_ref(),
         assigned_sd: None,
         is_new: false,
@@ -1667,9 +1660,9 @@ pub(crate) fn create_key(
     // SAFETY: `ctx` is a valid `KeyParseContext` for the duration of the call.
     let found = unsafe {
         crate::ob::open_by_name(
-            oa.root,
+            oa.root(),
             &path,
-            oa.attributes,
+            oa.attributes(),
             Some(&object::KEY_TYPE),
             desired_access,
             mode,
@@ -1678,9 +1671,9 @@ pub(crate) fn create_key(
     };
     let new = ctx.is_new;
     let sd_for_handle = ctx.assigned_sd;
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes());
     let attrs = nk_ob::handles::Attributes {
-        inherit: oa.attributes & 0x2 != 0,
+        inherit: oa.attributes() & 0x2 != 0,
         protect_from_close: false,
     };
     match found.and_then(|(body, granted)| {

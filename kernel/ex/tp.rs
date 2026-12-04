@@ -189,7 +189,7 @@ pub fn create_wait_completion_packet(
         Ok(oa) => oa,
         Err(st) => return st,
     };
-    let attrs = oa.map_or(0, |a| a.attributes);
+    let attrs = oa.map_or(0, |a| a.attributes());
     // SAFETY: `KWAIT_BLOCK` is a plain C struct; zeroed storage is valid before setting `BlockState`.
     let mut wb: KWAIT_BLOCK = unsafe { core::mem::zeroed() };
     wb.BlockState = WAIT_BLOCK_INACTIVE;
@@ -496,14 +496,12 @@ pub fn create_timer2(
         Ok(oa) => oa,
         Err(st) => return st,
     };
-    let (oa_attrs, sd_buf) = match oa {
-        Some(a) => (a.attributes, a.security_descriptor_buf(mode)),
-        None => (0, capture::CallerSelfDelimited::null(mode)),
-    };
-    let sd = match crate::se::assign_created_sd_from_caller(
-        sd_buf,
+    let oa_attrs = oa.as_ref().map_or(0, |a| a.attributes());
+    let sd = match crate::se::assign_created_sd_from_oa(
+        oa.as_ref(),
         false,
         &object::TIMER_TYPE.generic_mapping_copy(),
+        capture::PreviousMode::from_raw(mode),
     ) {
         Ok(sd) => sd,
         Err(st) => return st,
@@ -634,28 +632,27 @@ pub fn create_timer(
         Ok(oa) => oa,
         Err(st) => return st,
     };
-    let (root, name, attributes, sd_buf) = match oa {
+    let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
-            if oa.attributes & OBJ_OPENLINK != 0 {
+            if oa.attributes() & OBJ_OPENLINK != 0 {
                 return STATUS_INVALID_PARAMETER;
             }
-            if oa.attributes & OBJ_EXCLUSIVE != 0 {
+            if oa.attributes() & OBJ_EXCLUSIVE != 0 {
                 return STATUS_NOT_IMPLEMENTED;
             }
-            let sd_buf = oa.security_descriptor_buf(mode);
-            (oa.root, oa.name.unwrap_or_default(), oa.attributes, sd_buf)
+            (
+                oa.root(),
+                oa.name().map(|n| n.to_vec()).unwrap_or_default(),
+                oa.attributes(),
+            )
         }
-        None => (
-            core::ptr::null_mut(),
-            alloc::vec::Vec::new(),
-            0,
-            capture::CallerSelfDelimited::null(mode),
-        ),
+        None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let sd = match crate::se::assign_created_sd_from_caller(
-        sd_buf,
+    let sd = match crate::se::assign_created_sd_from_oa(
+        oa.as_ref(),
         false,
         &object::TIMER_TYPE.generic_mapping_copy(),
+        capture::PreviousMode::from_raw(mode),
     ) {
         Ok(sd) => sd,
         Err(st) => return st,
@@ -737,25 +734,27 @@ pub fn open_timer(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let Some(wide) = oa.name else {
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
+    let Some(wide) = oa.into_name() else {
         return STATUS_OBJECT_NAME_INVALID;
     };
     let (held, granted) = match crate::ob::open_by_name_typed::<UserTimer2>(
-        oa.root,
+        root,
         &wide,
-        oa.attributes,
+        oa_attrs,
         desired_access,
         mode,
     ) {
         Ok(found) => found,
         Err(st) => return st,
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
     let h = match handle::open_typed(
         &held,
         granted,
         Attributes {
-            inherit: oa.attributes & OBJ_INHERIT != 0,
+            inherit: oa_attrs & OBJ_INHERIT != 0,
             protect_from_close: false,
         },
         kernel_handle,
@@ -1179,7 +1178,7 @@ pub fn create_worker_factory(
             0,
         );
     }
-    let attrs = oa.map_or(0, |a| a.attributes);
+    let attrs = oa.map_or(0, |a| a.attributes());
     let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     let h = match handle::open_typed(
         &held,

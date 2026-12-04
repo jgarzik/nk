@@ -122,10 +122,8 @@ mod x64 {
 
     /// Run `f` with `PreviousMode = USER_MODE` and automatically restore `KERNEL_MODE`.
     fn as_user_mode<R>(f: impl FnOnce() -> R) -> R {
-        let prev = thread::set_previous_mode(USER_MODE);
-        let res = f();
-        thread::set_previous_mode(prev);
-        res
+        let _guard = crate::testhooks::PreviousModeGuard::enter(USER_MODE);
+        f()
     }
 
     /// Run `f` attached to a fresh minimal user process (`KeStackAttachProcess`).

@@ -346,52 +346,37 @@ pub(super) fn create_tx(
     Some(tx)
 }
 
-/// Safe wrapper around [`TmCreateEnlistment`] for `tm::syscalls::create_enlistment`.
+/// Safe helper for `tm::syscalls::create_enlistment` using an already-captured
+/// [`CapturedObjectAttributes`](crate::svc::capture::CapturedObjectAttributes).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn create_enlistment_handle(
     rm: &object::ObRef<ResourceManager>,
     tx: &object::ObRef<Transaction>,
     desired_access: u32,
-    oa_attrs: u32,
-    explicit_sd: crate::svc::capture::CallerSelfDelimited,
+    oa: Option<&crate::svc::capture::CapturedObjectAttributes>,
     create_options: u32,
     notification_mask: u32,
     enlistment_key_addr: usize,
     mode: i8,
 ) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
-    let mut local_oa = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: core::ptr::null_mut(),
-        ObjectName: core::ptr::null_mut(),
-        Attributes: if mode == nk_ntabi::io::KERNEL_MODE {
-            oa_attrs
-        } else {
-            oa_attrs & !nk_ntabi::ob::OBJ_KERNEL_HANDLE
-        },
-        SecurityDescriptor: explicit_sd.as_raw().cast_mut().cast(),
-        SecurityQualityOfService: core::ptr::null_mut(),
-    };
-    let mut k_handle = core::ptr::null_mut();
-    // SAFETY: `rm` and `tx` are live OB references; `local_oa.SecurityDescriptor`
-    // comes from a validated `CallerInBuf` matching `mode`.
-    let st = unsafe {
-        TmCreateEnlistment(
-            &raw mut k_handle,
-            mode,
-            desired_access,
-            &raw mut local_oa,
-            rm.as_ptr(),
-            tx.as_ptr(),
-            create_options,
-            notification_mask,
-            core::ptr::with_exposed_provenance_mut(enlistment_key_addr),
-        )
-    };
-    if nt_success(st) {
-        Ok(nk_ntabi::ob::Handle::from_raw(k_handle))
-    } else {
-        Err(st)
-    }
+    let oa_attrs = oa.map_or(0, |a| a.attributes());
+    let created_sd = crate::se::assign_created_sd_from_oa(
+        oa,
+        false,
+        &object::EN_TYPE.generic_mapping_copy(),
+        crate::svc::capture::PreviousMode::from_raw(mode),
+    )?;
+    create_enlistment_inner(
+        rm,
+        tx,
+        mode,
+        desired_access,
+        oa_attrs,
+        created_sd,
+        create_options,
+        notification_mask,
+        enlistment_key_addr,
+    )
 }
 
 pub(super) fn register_tm(tm: &object::ObRef<TransactionManager>) {
@@ -1667,121 +1652,61 @@ unsafe fn advance_enlistment(
 
 // ---- Kernel-mode `Tm*` exports ------------------------------------------
 
-/// [`TmCreateEnlistment`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmcreateenlistment):
-/// enlist `resource_manager` in `transaction` with `notification_mask` and
-/// `enlistment_key`, returning a handle in `enlistment_handle`.
-///
-/// # Safety
-/// `enlistment_handle` is writable; `resource_manager` and `transaction` are
-/// live `RM_TYPE` and `TX_TYPE` objects.
+/// Internal helper shared by `TmCreateEnlistment` and `create_enlistment_handle`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn TmCreateEnlistment(
-    enlistment_handle: *mut *mut c_void,
+fn create_enlistment_inner(
+    rm: &object::ObRef<ResourceManager>,
+    tx: &object::ObRef<Transaction>,
     access_mode: i8,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
-    resource_manager: *mut ResourceManager,
-    transaction: *mut Transaction,
+    attrs: u32,
+    created_sd: Option<Vec<u8>>,
     create_options: u32,
     notification_mask: u32,
-    enlistment_key: *mut c_void,
-) -> NTSTATUS {
-    if enlistment_handle.is_null() || resource_manager.is_null() || transaction.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let rm = resource_manager;
-    let tx = transaction;
+    enlistment_key_addr: usize,
+) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
     // Persistent TMs must complete `NtRecoverTransactionManager` before accepting
     // enlistments so WAL appends never overwrite unrecovered log records.
-    // SAFETY: `tx` is live per caller contract.
+    // SAFETY: `tx.tm` holds a live `TransactionManager` reference when `Some`.
     if !unsafe {
         is_tm_online(
-            (*tx)
-                .tm
+            tx.tm
                 .as_ref()
                 .map_or(core::ptr::null_mut(), object::ObRef::as_ptr),
         )
     } {
-        return STATUS_TRANSACTIONMANAGER_NOT_ONLINE;
+        return Err(STATUS_TRANSACTIONMANAGER_NOT_ONLINE);
     }
-    let attrs = if object_attributes.is_null() {
-        nk_ntabi::ob::OBJ_KERNEL_HANDLE // default for kernel callers without OA
-    } else {
-        // SAFETY: kernel-mode OA pointer.
-        unsafe { (*object_attributes).Attributes }
-    };
-    // Capture/validate security descriptor BEFORE persisting `Record::Enlist`
-    // or enrolling `en` in `tx.state` so invalid caller descriptors never
-    // leave a WAL record or transient state-machine participant behind.
-    let explicit_sd = if object_attributes.is_null() {
-        core::ptr::null()
-    } else {
-        // SAFETY: `TmCreateEnlistment` receives a kernel `OBJECT_ATTRIBUTES` wrapper
-        // whose `SecurityDescriptor` pointer obeys `access_mode`.
-        unsafe { (&raw const (*object_attributes).SecurityDescriptor).read_unaligned() }
-            .cast_const()
-    };
-    // SAFETY: `explicit_sd` obeys `access_mode`.
-    let created_sd = match unsafe {
-        crate::se::assign_created_sd_with_parent(
-            None,
-            explicit_sd,
-            false,
-            object::EN_TYPE.generic_mapping(),
-            access_mode,
-        )
-    } {
-        Ok(sd) => sd,
-        Err(st) => return st,
-    };
     let guid = new_guid();
-    // Initialize the `Enlistment` object BEFORE enrolling in `tx`'s state
-    // machine so enrollment and object publication happen atomically under a
-    // single `tx.state` lock acquisition (zero gap where a concurrent commit
-    // could observe a state-machine participant without a published object).
-    // SAFETY: `rm` and `tx` are live per caller contract.
-    let (rm_ref, tx_ref, tx_guid) = unsafe {
-        (
-            object::ObRef::new_typed(rm),
-            object::ObRef::new_typed(tx),
-            (*tx).guid,
-        )
-    };
     let Some(en_ref) = object::create_typed(Enlistment {
         guid,
-        tx_guid,
-        rm: rm_ref,
-        tx: Some(tx_ref),
+        tx_guid: tx.guid,
+        rm: rm.clone(),
+        tx: Some(tx.clone()),
         id: AtomicU64::new(0),
         notification_mask,
         create_options,
-        enlistment_key: AtomicUsize::new(enlistment_key.expose_provenance()),
+        enlistment_key: AtomicUsize::new(enlistment_key_addr),
         key_refs: AtomicU32::new(1),
         persisted: AtomicBool::new(false),
         recovered_outcome: Outcome::Undetermined,
         recovered_vclock: 0,
         recovery_info: SpinLock::new(Rank::TmEnlistment, Vec::new()),
     }) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     let en = en_ref.as_ptr();
     let body = en.cast::<u8>();
-    if let Some(ref sd_bytes) = created_sd {
-        // SAFETY: `body` is a newly created live `EN_TYPE` object not yet enrolled in `tx`.
-        if !unsafe { crate::ob::security::set(body, sd_bytes) } {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
+    if let Some(ref sd_bytes) = created_sd
+        && !crate::ob::security::set_typed(&en_ref, sd_bytes)
+    {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    // Persist `Record::Enlist` on non-volatile TMs BEFORE enrolling/publishing
-    // `en` into `tx.state` so a concurrent Commit can never log `Record::Commit`
-    // before `Record::Enlist`. Pin `persisted_pins` BEFORE `persist_record` so
-    // `maybe_compact_log` can never truncate the WAL while this enlistment is
-    // being created or before it reaches `TM_REGISTRY`.
     let tracks_outcome =
         (notification_mask & (TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK)) != 0;
     // SAFETY: `rm` and `tx` are live (held by `en_ref`).
     let persist_st = unsafe {
-        let tm = (*tx)
+        let tm = tx
             .tm
             .as_ref()
             .map_or(core::ptr::null_mut(), object::ObRef::as_ptr);
@@ -1790,8 +1715,8 @@ pub unsafe extern "C" fn TmCreateEnlistment(
             match persist_record(
                 tm,
                 &Record::Enlist {
-                    rm_guid: guid_key(&(*rm).guid),
-                    tx_guid: guid_key(&(*tx).guid),
+                    rm_guid: guid_key(&rm.guid),
+                    tx_guid: guid_key(&tx.guid),
                     en_guid: guid_key(&guid),
                     notification_mask,
                     recovery_info: Vec::new(),
@@ -1816,11 +1741,10 @@ pub unsafe extern "C" fn TmCreateEnlistment(
         }
     };
     if !nt_success(persist_st) {
-        return persist_st;
+        return Err(persist_st);
     }
-    // SAFETY: `tx` and `en_ref` are live; enroll and publish together under one lock.
-    let enroll_res = unsafe {
-        let mut st = (*tx).state.lock();
+    let enroll_res = {
+        let mut st = tx.state.lock();
         match st.machine.enlist(notification_mask) {
             Ok(en_id) => {
                 en_ref.id.store(en_id, Ordering::Release);
@@ -1835,7 +1759,7 @@ pub unsafe extern "C" fn TmCreateEnlistment(
         unsafe {
             let _ = forget_enlistment(en);
         }
-        return tx_err_status(e);
+        return Err(tx_err_status(e));
     }
     TM_REGISTRY.lock().ens.insert(guid_key(&guid), body.addr());
     let kernel_handle = handle::is_kernel_handle_open(access_mode, attrs);
@@ -1844,25 +1768,96 @@ pub unsafe extern "C" fn TmCreateEnlistment(
         protect_from_close: false,
     };
     let access = object::EN_TYPE.resolve_access(desired_access);
-    // SAFETY: `body` is a live `EN_TYPE` object.
-    match unsafe { handle::open_with(body, access, h_attrs, kernel_handle) } {
+    match handle::open_typed(&en_ref, access, h_attrs, kernel_handle) {
         Ok(h) => {
-            // Drop creation reference; handle owns the reference now.
             drop(en_ref);
-            // SAFETY: per caller contract.
-            unsafe {
-                enlistment_handle
-                    .write_unaligned(core::ptr::with_exposed_provenance_mut(h as usize));
-            }
-            STATUS_SUCCESS
+            Ok(h)
         }
         Err(_) => {
-            // Forget any WAL Enlist record before tearing down `en_ref`.
             // SAFETY: `en` is live while `en_ref` is held.
             let _ = unsafe { forget_enlistment(en) };
             drop(en_ref);
-            STATUS_INSUFFICIENT_RESOURCES
+            Err(STATUS_INSUFFICIENT_RESOURCES)
         }
+    }
+}
+
+/// [`TmCreateEnlistment`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmcreateenlistment):
+/// enlist `resource_manager` in `transaction` with `notification_mask` and
+/// `enlistment_key`, returning a handle in `enlistment_handle`.
+///
+/// # Safety
+/// `enlistment_handle` is writable; `resource_manager` and `transaction` are
+/// live `RM_TYPE` and `TX_TYPE` objects.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn TmCreateEnlistment(
+    enlistment_handle: *mut *mut c_void,
+    access_mode: i8,
+    desired_access: u32,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    resource_manager: *mut ResourceManager,
+    transaction: *mut Transaction,
+    create_options: u32,
+    notification_mask: u32,
+    enlistment_key: *mut c_void,
+) -> NTSTATUS {
+    if enlistment_handle.is_null() || resource_manager.is_null() || transaction.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let attrs = if object_attributes.is_null() {
+        nk_ntabi::ob::OBJ_KERNEL_HANDLE // default for kernel callers without OA
+    } else {
+        // SAFETY: kernel-mode OA pointer.
+        unsafe { (*object_attributes).Attributes }
+    };
+    let explicit_sd = if object_attributes.is_null() {
+        core::ptr::null()
+    } else {
+        // SAFETY: `TmCreateEnlistment` receives a kernel `OBJECT_ATTRIBUTES` wrapper
+        // whose `SecurityDescriptor` pointer obeys `access_mode`.
+        unsafe { (&raw const (*object_attributes).SecurityDescriptor).read_unaligned() }
+            .cast_const()
+    };
+    // SAFETY: `explicit_sd` obeys `access_mode`.
+    let created_sd = match unsafe {
+        crate::se::assign_created_sd_with_parent(
+            None,
+            explicit_sd,
+            false,
+            object::EN_TYPE.generic_mapping(),
+            access_mode,
+        )
+    } {
+        Ok(sd) => sd,
+        Err(st) => return st,
+    };
+    // SAFETY: `resource_manager` and `transaction` are live per caller contract.
+    let (rm_ref, tx_ref) = unsafe {
+        (
+            object::ObRef::new_typed(resource_manager),
+            object::ObRef::new_typed(transaction),
+        )
+    };
+    match create_enlistment_inner(
+        &rm_ref,
+        &tx_ref,
+        access_mode,
+        desired_access,
+        attrs,
+        created_sd,
+        create_options,
+        notification_mask,
+        enlistment_key.expose_provenance(),
+    ) {
+        Ok(h) => {
+            // SAFETY: per caller contract.
+            unsafe {
+                enlistment_handle
+                    .write_unaligned(core::ptr::with_exposed_provenance_mut(h.as_usize()));
+            }
+            STATUS_SUCCESS
+        }
+        Err(st) => st,
     }
 }
 

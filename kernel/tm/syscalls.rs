@@ -18,9 +18,7 @@ use super::{
 };
 use crate::ke;
 use crate::ob::{handle, object};
-use crate::svc::capture::{
-    self, CallerIn, CallerInBuf, CallerOut, CallerOutBuf, CallerSelfDelimited,
-};
+use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerOut, CallerOutBuf};
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use nk_ntabi::etw::GUID;
@@ -62,16 +60,17 @@ const ENLISTMENT_SUPERIOR_RIGHTS: u32 = 0x0010;
 fn finish_ktm_create<T: object::TypedBody>(
     ob: object::ObRef<T>,
     desired_access: u32,
-    oa_attrs: u32,
-    explicit_sd: CallerSelfDelimited,
+    oa: Option<&capture::CapturedObjectAttributes>,
     out_handle: CallerOut<Handle>,
     publish: impl FnOnce(&object::ObRef<T>),
 ) -> NTSTATUS {
     let mode = out_handle.mode();
-    match crate::se::assign_created_sd_from_caller(
-        explicit_sd,
+    let oa_attrs = oa.map_or(0, |a| a.attributes());
+    match crate::se::assign_created_sd_from_oa(
+        oa,
         false,
         &T::TYPE.generic_mapping_copy(),
+        capture::PreviousMode::from_raw(mode),
     ) {
         Ok(Some(sd_bytes)) => {
             if !crate::ob::security::set_typed(&ob, &sd_bytes) {
@@ -178,10 +177,8 @@ pub fn create_transaction_manager(
     create_options: u32,
     _commit_strength: u32,
 ) -> NTSTATUS {
-    let mode = tm_handle.mode();
-    let (oa_attrs, explicit_sd) = match object_attributes.capture_oa() {
-        Ok(Some(oa)) => (oa.attributes, oa.security_descriptor_buf(mode)),
-        Ok(None) => (0, CallerSelfDelimited::null(mode)),
+    let oa = match object_attributes.capture_oa() {
+        Ok(oa) => oa,
         Err(st) => return st,
     };
     let log_name = match log_file_name.capture_unicode_string() {
@@ -193,14 +190,7 @@ pub fn create_transaction_manager(
     let Some(tm) = create_tm(guid, log_name, volatile) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    finish_ktm_create(
-        tm,
-        desired_access,
-        oa_attrs,
-        explicit_sd,
-        tm_handle,
-        register_tm,
-    )
+    finish_ktm_create(tm, desired_access, oa.as_ref(), tm_handle, register_tm)
 }
 
 /// `NtOpenTransactionManager` (slot 305).
@@ -218,7 +208,7 @@ pub fn open_transaction_manager(
         Err(st) => return st,
     };
     let oa_attrs = match object_attributes.capture_oa() {
-        Ok(Some(oa)) => oa.attributes,
+        Ok(Some(oa)) => oa.attributes(),
         Ok(None) => 0,
         Err(st) => return st,
     };
@@ -381,9 +371,8 @@ pub fn create_resource_manager(
         Ok(None) => new_guid(),
         Err(st) => return st,
     };
-    let (oa_attrs, explicit_sd) = match object_attributes.capture_oa() {
-        Ok(Some(oa)) => (oa.attributes, oa.security_descriptor_buf(mode)),
-        Ok(None) => (0, CallerSelfDelimited::null(mode)),
+    let oa = match object_attributes.capture_oa() {
+        Ok(oa) => oa,
         Err(st) => return st,
     };
     let desc = match description.capture_unicode_string() {
@@ -393,14 +382,7 @@ pub fn create_resource_manager(
     let Some(rm) = create_rm(guid, tm_body, create_options, desc) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    finish_ktm_create(
-        rm,
-        desired_access,
-        oa_attrs,
-        explicit_sd,
-        rm_handle,
-        register_rm,
-    )
+    finish_ktm_create(rm, desired_access, oa.as_ref(), rm_handle, register_rm)
 }
 
 /// `NtOpenResourceManager` (slot 298).
@@ -422,7 +404,7 @@ pub fn open_resource_manager(
         Err(st) => return st,
     };
     let oa_attrs = match object_attributes.capture_oa() {
-        Ok(Some(oa)) => oa.attributes,
+        Ok(Some(oa)) => oa.attributes(),
         Ok(None) => 0,
         Err(st) => return st,
     };
@@ -658,9 +640,8 @@ pub fn create_transaction(
         Ok(None) => new_guid(),
         Err(st) => return st,
     };
-    let (oa_attrs, explicit_sd) = match object_attributes.capture_oa() {
-        Ok(Some(oa)) => (oa.attributes, oa.security_descriptor_buf(mode)),
-        Ok(None) => (0, CallerSelfDelimited::null(mode)),
+    let oa = match object_attributes.capture_oa() {
+        Ok(oa) => oa,
         Err(st) => return st,
     };
     let to_val = match timeout.read_opt() {
@@ -682,14 +663,7 @@ pub fn create_transaction(
     ) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    finish_ktm_create(
-        tx,
-        desired_access,
-        oa_attrs,
-        explicit_sd,
-        tx_handle,
-        register_tx,
-    )
+    finish_ktm_create(tx, desired_access, oa.as_ref(), tx_handle, register_tx)
 }
 
 /// `NtOpenTransaction` (slot 304).
@@ -706,7 +680,7 @@ pub fn open_transaction(
         Err(st) => return st,
     };
     let oa_attrs = match object_attributes.capture_oa() {
-        Ok(Some(oa)) => oa.attributes,
+        Ok(Some(oa)) => oa.attributes(),
         Ok(None) => 0,
         Err(st) => return st,
     };
@@ -1107,17 +1081,15 @@ pub fn create_enlistment(
         Ok(b) => b,
         Err(st) => return st,
     };
-    let (oa_attrs, explicit_sd) = match object_attributes.capture_oa() {
-        Ok(Some(oa)) => (oa.attributes, oa.security_descriptor_buf(mode)),
-        Ok(None) => (0, CallerSelfDelimited::null(mode)),
+    let oa = match object_attributes.capture_oa() {
+        Ok(oa) => oa,
         Err(st) => return st,
     };
     let h = match create_enlistment_handle(
         &rm_body,
         &tx_body,
         desired_access,
-        oa_attrs,
-        explicit_sd,
+        oa.as_ref(),
         create_options,
         notification_mask,
         enlistment_key.addr(),
@@ -1154,7 +1126,7 @@ pub fn open_enlistment(
         Err(st) => return st,
     };
     let oa_attrs = match object_attributes.capture_oa() {
-        Ok(Some(oa)) => oa.attributes,
+        Ok(Some(oa)) => oa.attributes(),
         Ok(None) => 0,
         Err(st) => return st,
     };

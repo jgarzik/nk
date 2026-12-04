@@ -495,7 +495,13 @@ pub fn previous_mode() -> i8 {
 
 /// Set the current thread's `KTHREAD.PreviousMode`, returning its
 /// previous value.
-pub fn set_previous_mode(mode: i8) -> i8 {
+///
+/// # Safety
+/// Only the syscall/trap boundary (or `with_kernel_previous_mode` / selftest
+/// harnesses) may alter `PreviousMode`. Flipping `PreviousMode` to
+/// `KernelMode` while holding user-supplied pointers or handles bypasses
+/// probe and access checks (`SVC-6`).
+pub(crate) unsafe fn set_previous_mode(mode: i8) -> i8 {
     let me = current();
     if me.is_null() {
         return nk_ntabi::io::KERNEL_MODE;
@@ -517,14 +523,16 @@ pub fn set_previous_mode(mode: i8) -> i8 {
 /// `ctx` encodes the saved `KPROCESSOR_MODE` (`i8`) in its low byte.
 unsafe fn restore_previous_mode_unwind(ctx: *mut core::ffi::c_void) {
     let saved = (ctx.addr() as u8) as i8;
-    set_previous_mode(saved);
+    // SAFETY: restoring the thread's prior `PreviousMode` on SEH unwind.
+    unsafe { set_previous_mode(saved) };
 }
 
 /// Switch `KTHREAD.PreviousMode` to `KernelMode`, execute `work` behind an SEH
 /// [`Guard::Undo`](super::seh::Guard::Undo) frame, and restore the previous mode
 /// on both normal return and SEH unwind (SEC-2).
 pub fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R {
-    let saved = set_previous_mode(nk_ntabi::io::KERNEL_MODE);
+    // SAFETY: paired with restore below and via SEH undo frame.
+    let saved = unsafe { set_previous_mode(nk_ntabi::io::KERNEL_MODE) };
     // SAFETY: `restore_previous_mode_unwind` restores `saved` if SEH unwinds.
     let result = unsafe {
         super::seh::with_undo(
@@ -533,30 +541,9 @@ pub fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R {
             work,
         )
     };
-    set_previous_mode(saved);
+    // SAFETY: restoring the thread's prior `PreviousMode`.
+    unsafe { set_previous_mode(saved) };
     result
-}
-
-/// RAII guard that switches `KTHREAD.PreviousMode` for the current
-/// scope and restores the prior value on drop.
-pub struct PreviousModeGuard {
-    old: i8,
-}
-
-impl PreviousModeGuard {
-    /// Switch `PreviousMode` to `mode`.
-    #[allow(dead_code)]
-    pub fn enter(mode: i8) -> Self {
-        Self {
-            old: set_previous_mode(mode),
-        }
-    }
-}
-
-impl Drop for PreviousModeGuard {
-    fn drop(&mut self) {
-        set_previous_mode(self.old);
-    }
 }
 
 /// [`ExGetPreviousMode`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exgetpreviousmode):

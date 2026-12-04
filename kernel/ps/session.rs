@@ -517,17 +517,14 @@ pub(crate) fn open_session(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let Some(wide) = oa.name else {
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
+    let Some(wide) = oa.into_name() else {
         return STATUS_OBJECT_NAME_INVALID;
     };
 
-    let found = crate::ob::open_by_name_typed::<SessionObject>(
-        oa.root,
-        &wide,
-        oa.attributes,
-        desired_access,
-        mode,
-    );
+    let found =
+        crate::ob::open_by_name_typed::<SessionObject>(root, &wide, oa_attrs, desired_access, mode);
     let (held, granted) = match found {
         Ok(ok) => ok,
         Err(STATUS_OBJECT_NAME_NOT_FOUND) => {
@@ -547,7 +544,7 @@ pub(crate) fn open_session(
             }
             const KERNEL_OBJECTS_PREFIX: &str = "\\KernelObjects\\";
             let prefix: Vec<u16> = KERNEL_OBJECTS_PREFIX.encode_utf16().collect();
-            let under_kernel_objects = oa.root.is_null()
+            let under_kernel_objects = root.is_null()
                 && wide
                     .get(..prefix.len())
                     .is_some_and(|head| nk_rtl::names_equal(head, &prefix));
@@ -557,7 +554,7 @@ pub(crate) fn open_session(
             let Some(sid) = parse_session_id_from_name(&wide) else {
                 return STATUS_OBJECT_NAME_NOT_FOUND;
             };
-            let start = match crate::ob::resolve_namespace_root(oa.root, false, mode) {
+            let start = match crate::ob::resolve_namespace_root(root, false, mode) {
                 Ok(s) => s,
                 Err(st) => return st,
             };
@@ -590,12 +587,12 @@ pub(crate) fn open_session(
         Err(st) => return st,
     };
 
-    let kernel_handle = crate::ob::handle::is_kernel_handle_open(mode, oa.attributes);
+    let kernel_handle = crate::ob::handle::is_kernel_handle_open(mode, oa_attrs);
     let h = match crate::ob::handle::open_typed(
         &held,
         granted,
         nk_ob::handles::Attributes {
-            inherit: (oa.attributes & OBJ_INHERIT) != 0,
+            inherit: (oa_attrs & OBJ_INHERIT) != 0,
             protect_from_close: false,
         },
         kernel_handle,

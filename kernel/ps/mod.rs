@@ -378,7 +378,7 @@ pub fn open_process(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let has_name = oa.name.as_ref().is_some_and(|n| !n.is_empty());
+    let has_name = oa.name().is_some_and(|n| !n.is_empty());
     if has_name && !client_id.is_null() {
         return STATUS_INVALID_PARAMETER_MIX;
     }
@@ -420,14 +420,14 @@ pub fn open_process(
         Ok(g) => g,
         Err(st) => return st,
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes());
     // SAFETY: `target` holds a reference for the duration of `open_with`.
     let h = match unsafe {
         handle::open_with(
             target.as_ptr().cast(),
             granted,
             Attributes {
-                inherit: (oa.attributes & OBJ_INHERIT) != 0,
+                inherit: (oa.attributes() & OBJ_INHERIT) != 0,
                 protect_from_close: false,
             },
             kernel_handle,
@@ -459,7 +459,7 @@ pub fn open_thread(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let has_name = oa.name.as_ref().is_some_and(|n| !n.is_empty());
+    let has_name = oa.name().is_some_and(|n| !n.is_empty());
     if has_name && !client_id.is_null() {
         return STATUS_INVALID_PARAMETER_MIX;
     }
@@ -490,14 +490,14 @@ pub fn open_thread(
         Ok(g) => g,
         Err(st) => return st,
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes());
     // SAFETY: `target` holds a reference for the duration of `open_with`.
     let h = match unsafe {
         handle::open_with(
             target.as_ptr().cast(),
             granted,
             Attributes {
-                inherit: (oa.attributes & OBJ_INHERIT) != 0,
+                inherit: (oa.attributes() & OBJ_INHERIT) != 0,
                 protect_from_close: false,
             },
             kernel_handle,

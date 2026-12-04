@@ -15,13 +15,151 @@ use crate::ke::thread;
 use crate::mm::user::{self, USER_PROBE_ADDRESS};
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::mem::{MaybeUninit, align_of, offset_of, size_of};
+use core::marker::PhantomData;
+use core::mem::{MaybeUninit, offset_of, size_of};
 use nk_mm::probe::{self, ProbeError};
 use nk_ntabi::io::{IO_STATUS_BLOCK, KERNEL_MODE, UNICODE_STRING};
 use nk_ntabi::ob::{OBJ_KERNEL_HANDLE, OBJ_VALID_ATTRIBUTES, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
 use nk_ntabi::status::*;
 use nk_ob::handles::Mode;
+
+/// Typed `KPROCESSOR_MODE` replacing raw `i8` mode flags inside the syscall
+/// boundary (`SVC-6`).
+#[repr(i8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PreviousMode {
+    Kernel = 0,
+    User = 1,
+}
+
+impl PreviousMode {
+    /// Convert a raw NT `KPROCESSOR_MODE` (`0` = Kernel, non-zero = User).
+    #[inline]
+    pub const fn from_raw(raw: i8) -> Self {
+        if raw == KERNEL_MODE {
+            Self::Kernel
+        } else {
+            Self::User
+        }
+    }
+
+    /// Raw NT `KPROCESSOR_MODE` representation (`0` or `1`).
+    #[inline]
+    #[allow(dead_code)] // Consumed by syscall boundary migration (Commit 5b/5c).
+    pub const fn as_i8(self) -> i8 {
+        self as i8
+    }
+
+    /// Whether this mode represents a user-mode caller.
+    #[inline]
+    pub const fn is_user(self) -> bool {
+        matches!(self, Self::User)
+    }
+
+    /// Whether this mode represents a kernel-mode caller.
+    #[inline]
+    pub const fn is_kernel(self) -> bool {
+        matches!(self, Self::Kernel)
+    }
+
+    /// Convert to [`nk_ob::handles::Mode`] for handle-table lookups.
+    #[inline]
+    pub const fn handle_mode(self) -> Mode {
+        match self {
+            Self::Kernel => Mode::Kernel,
+            Self::User => Mode::User,
+        }
+    }
+}
+
+/// Scoped, non-`Send`, non-`Sync` token representing the calling context of a
+/// single system service invocation (`SVC-6`).
+///
+/// Only the syscall boundary (`from_current_thread`) or explicitly `unsafe`
+/// kernel-internal callers (`Requestor::kernel`) may construct a `Requestor`,
+/// so `#![deny(unsafe_code)]` service bodies cannot forge `PreviousMode::Kernel`
+/// to bypass handle-access or pointer-probe checks.
+pub struct Requestor<'s> {
+    mode: PreviousMode,
+    _scope: PhantomData<&'s ()>,
+    _not_send_sync: PhantomData<*const ()>,
+}
+
+impl<'s> Requestor<'s> {
+    /// Capture the current thread's `KTHREAD.PreviousMode` at a syscall boundary.
+    ///
+    /// Safe because `PreviousMode` can only be mutated via `unsafe`
+    /// `ke::thread::set_previous_mode` (or `with_kernel_previous_mode`), so safe
+    /// service code cannot forge `PreviousMode::Kernel` during a `UserMode` call.
+    #[inline]
+    pub fn from_current_thread() -> Self {
+        Self {
+            mode: PreviousMode::from_raw(thread::previous_mode()),
+            _scope: PhantomData,
+            _not_send_sync: PhantomData,
+        }
+    }
+
+    /// Mint a `Requestor` from an explicit `PreviousMode`.
+    ///
+    /// # Safety
+    /// `mode` must accurately reflect the trustworthiness of the caller whose
+    /// handles/pointers will be validated with this `Requestor`. Minting
+    /// `PreviousMode::Kernel` for user-supplied handles or pointers bypasses
+    /// handle access checks and user-range probing.
+    #[inline]
+    #[allow(dead_code)] // Consumed by syscall boundary migration (Commit 5b/5c).
+    pub unsafe fn from_mode(mode: PreviousMode) -> Self {
+        Self {
+            mode,
+            _scope: PhantomData,
+            _not_send_sync: PhantomData,
+        }
+    }
+
+    /// Mint a `PreviousMode::Kernel` requestor for kernel-internal operations.
+    ///
+    /// # Safety
+    /// The caller must be executing a kernel-internal operation whose handles
+    /// and pointers originate from trusted kernel code, not from an untrusted
+    /// user-mode caller.
+    #[inline]
+    #[allow(dead_code)] // Consumed by syscall boundary migration (Commit 5b/5c).
+    pub unsafe fn kernel() -> Self {
+        Self {
+            mode: PreviousMode::Kernel,
+            _scope: PhantomData,
+            _not_send_sync: PhantomData,
+        }
+    }
+
+    /// The caller's `PreviousMode`.
+    #[inline]
+    #[allow(dead_code)] // Consumed by syscall boundary migration (Commit 5b/5c).
+    pub const fn mode(&self) -> PreviousMode {
+        self.mode
+    }
+
+    /// Whether the caller is in `UserMode`.
+    #[inline]
+    pub const fn is_user(&self) -> bool {
+        self.mode.is_user()
+    }
+
+    /// Whether the caller is in `KernelMode`.
+    #[inline]
+    #[allow(dead_code)] // Consumed by syscall boundary migration (Commit 5b/5c).
+    pub const fn is_kernel(&self) -> bool {
+        self.mode.is_kernel()
+    }
+
+    /// Handle-table mode matching this requestor.
+    #[inline]
+    pub const fn handle_mode(&self) -> Mode {
+        self.mode.handle_mode()
+    }
+}
 
 /// Maximum captured byte buffer size for single-shot capture helpers (64 MiB).
 const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
@@ -112,20 +250,7 @@ pub unsafe fn read<T: FromBytes>(ptr: *const T, mode: i8) -> Result<T, NTSTATUS>
     Ok(unsafe { slot.assume_init() })
 }
 
-/// Read an aligned `Copy` value from `ptr` (`align_of::<T>()` checked for `UserMode`).
-///
-/// # Safety
-/// For `KernelMode`, `ptr` must be null or valid for reading `size_of::<T>()` bytes.
-#[allow(dead_code)]
-pub unsafe fn read_aligned<T: FromBytes>(ptr: *const T, mode: i8) -> Result<T, NTSTATUS> {
-    if is_user(mode) {
-        probe_read(ptr.addr(), size_of::<T>(), align_of::<T>(), mode)?;
-    }
-    // SAFETY: caller contract (kernel) or probed above (user).
-    unsafe { read(ptr, mode) }
-}
-
-/// Write a `Copy` value to `ptr` using fault-protected copy for `UserMode`.
+/// Write a `IntoBytes` value to `ptr` using fault-protected copy for `UserMode`.
 ///
 /// Rejects null pointers with `STATUS_ACCESS_VIOLATION` in every mode.
 ///
@@ -150,47 +275,6 @@ pub unsafe fn write<T: IntoBytes>(ptr: *mut T, value: T, mode: i8) -> Result<(),
         )
     }
     .map_err(|_| STATUS_ACCESS_VIOLATION)
-}
-
-/// Write an aligned `Copy` value to `ptr` (`align_of::<T>()` checked for `UserMode`).
-///
-/// # Safety
-/// For `KernelMode`, `ptr` must be valid for writing `size_of::<T>()` bytes.
-#[allow(dead_code)]
-pub unsafe fn write_aligned<T: IntoBytes>(ptr: *mut T, value: T, mode: i8) -> Result<(), NTSTATUS> {
-    if is_user(mode) {
-        probe_read(ptr.addr(), size_of::<T>(), align_of::<T>(), mode)?;
-    }
-    // SAFETY: caller contract (kernel) or probed above (user).
-    unsafe { write(ptr, value, mode) }
-}
-
-/// Zero-initialize a `#[repr(C)]` output struct, populate its fields via
-/// `init`, and copy the full zero-padded byte image to caller memory `ptr`.
-///
-/// Starting from `MaybeUninit::zeroed()` and initializing fields in place
-/// ensures any compiler-inserted padding bytes between struct fields are
-/// deterministically zeroed and never leak kernel stack contents to user mode.
-///
-/// # Safety
-/// - All-zero bytes must be a valid bit pattern for `T`.
-/// - `init` must initialize fields in place rather than overwriting `*slot`
-///   with a fresh struct literal whose padding bytes may be uninitialized.
-/// - For `KernelMode`, `ptr` must be valid for writing `size_of::<T>()` bytes.
-#[allow(dead_code)]
-pub unsafe fn write_zeroed<T: FromBytes>(
-    ptr: *mut T,
-    init: impl FnOnce(&mut T),
-    mode: i8,
-) -> Result<(), NTSTATUS> {
-    let mut slot = MaybeUninit::<T>::zeroed();
-    // SAFETY: caller guarantees all-zero bytes are valid for `T`.
-    init(unsafe { slot.assume_init_mut() });
-    // SAFETY: `slot` was zero-initialized before field writes, so all
-    // `size_of::<T>()` bytes (including padding) are initialized.
-    let bytes = unsafe { core::slice::from_raw_parts(slot.as_ptr().cast::<u8>(), size_of::<T>()) };
-    // SAFETY: `copy_to_caller` probes and fault-copies for `UserMode`.
-    unsafe { copy_to_caller(ptr.cast::<u8>(), bytes, mode) }
 }
 
 /// Write an [`IO_STATUS_BLOCK`] to `ptr` with its 4-byte inter-field padding
@@ -363,20 +447,26 @@ pub unsafe fn capture_unicode_string(
     Ok(out)
 }
 
-/// Kernel copy of a caller's `OBJECT_ATTRIBUTES`.
+/// Kernel-owned copy of a caller's `OBJECT_ATTRIBUTES` (`SVC-3`).
+///
+/// All fields are private and `SecurityDescriptor` is captured eagerly into
+/// kernel-owned [`crate::se::Copies`] at `capture_object_attributes` time so
+/// no raw caller pointer or mismatched `PreviousMode` survives capture.
 pub struct CapturedObjectAttributes {
-    pub root: *mut c_void,
-    pub name: Option<Vec<u16>>,
-    pub attributes: u32,
-    pub security_descriptor: *mut c_void,
-    pub qos: Option<SECURITY_QUALITY_OF_SERVICE>,
+    root: *mut c_void,
+    name: Option<Vec<u16>>,
+    attributes: u32,
+    security_descriptor: Option<Result<crate::se::Copies, NTSTATUS>>,
+    qos: Option<SECURITY_QUALITY_OF_SERVICE>,
+    mode: PreviousMode,
 }
 
 /// Capture an optional `OBJECT_ATTRIBUTES` into kernel memory.
 ///
-/// Validates `Length == size_of::<OBJECT_ATTRIBUTES>()` and
-/// `OBJ_VALID_ATTRIBUTES`. For `UserMode`, strips `OBJ_KERNEL_HANDLE` as
-/// Windows' `ObpCaptureObjectAttributes` does.
+/// Validates `Length == size_of::<OBJECT_ATTRIBUTES>()`, `OBJ_VALID_ATTRIBUTES`,
+/// and eagerly captures any non-null `ObjectName`, `SecurityDescriptor`, and
+/// `SecurityQualityOfService` into kernel-owned memory. For `UserMode`, strips
+/// `OBJ_KERNEL_HANDLE` as Windows' `ObpCaptureObjectAttributes` does.
 ///
 /// # Safety
 /// For `KernelMode`, `ptr` is null or points to a valid `OBJECT_ATTRIBUTES`.
@@ -405,6 +495,15 @@ pub unsafe fn capture_object_attributes(
         // SAFETY: kernel contract or fault-protected user capture.
         Some(unsafe { capture_unicode_string(raw.ObjectName, mode) }?)
     };
+    let security_descriptor = if raw.SecurityDescriptor.is_null() {
+        None
+    } else {
+        // SAFETY: kernel contract or fault-protected user SD capture (`SVC-3`).
+        // Errors are stored rather than returned eagerly so operations that
+        // ignore creation SDs (e.g. `NtCreateKey` opening an existing key)
+        // match Windows error precedence without retaining any raw pointer.
+        Some(unsafe { crate::se::capture_sd(raw.SecurityDescriptor, mode) })
+    };
     let qos = if raw.SecurityQualityOfService.is_null() {
         None
     } else {
@@ -421,21 +520,69 @@ pub unsafe fn capture_object_attributes(
         root: raw.RootDirectory,
         name,
         attributes,
-        security_descriptor: raw.SecurityDescriptor,
+        security_descriptor,
         qos,
+        mode: PreviousMode::from_raw(mode),
     }))
 }
 
 impl CapturedObjectAttributes {
-    /// Wrap the captured security descriptor pointer as a [`CallerSelfDelimited`]
-    /// handle using the same `PreviousMode` that produced this
-    /// `CapturedObjectAttributes`.
+    /// Captured `RootDirectory` handle value (not a dereferenceable pointer).
     #[inline]
-    pub fn security_descriptor_buf(&self, mode: i8) -> CallerSelfDelimited {
-        CallerSelfDelimited {
-            ptr: self.security_descriptor.cast(),
-            mode,
+    pub fn root(&self) -> *mut c_void {
+        self.root
+    }
+
+    /// Borrow the captured `ObjectName` UTF-16 slice, if present.
+    #[inline]
+    pub fn name(&self) -> Option<&[u16]> {
+        self.name.as_deref()
+    }
+
+    /// Take ownership of the captured `ObjectName` buffer, if present.
+    #[inline]
+    pub fn take_name(&mut self) -> Option<Vec<u16>> {
+        self.name.take()
+    }
+
+    /// Consume `self` and return the captured `ObjectName` buffer, if present.
+    #[inline]
+    pub fn into_name(self) -> Option<Vec<u16>> {
+        self.name
+    }
+
+    /// Sanitized `Attributes` bitmask (`OBJ_KERNEL_HANDLE` stripped for `UserMode`).
+    #[inline]
+    pub fn attributes(&self) -> u32 {
+        self.attributes
+    }
+
+    /// Captured `SecurityQualityOfService`, if present.
+    #[inline]
+    pub fn qos(&self) -> Option<SECURITY_QUALITY_OF_SERVICE> {
+        self.qos
+    }
+
+    /// Eagerly captured `SecurityDescriptor`, if present.
+    #[inline]
+    pub fn security_descriptor(&self) -> Result<Option<&crate::se::Copies>, NTSTATUS> {
+        match &self.security_descriptor {
+            None => Ok(None),
+            Some(Ok(sd)) => Ok(Some(sd)),
+            Some(Err(st)) => Err(*st),
         }
+    }
+
+    /// Whether the caller provided an explicit `SecurityDescriptor`.
+    #[inline]
+    pub fn has_security_descriptor(&self) -> bool {
+        self.security_descriptor.is_some()
+    }
+
+    /// `PreviousMode` under which this `OBJECT_ATTRIBUTES` was captured.
+    #[inline]
+    pub fn mode(&self) -> PreviousMode {
+        self.mode
     }
 }
 
@@ -1022,15 +1169,6 @@ impl CallerSelfDelimited {
         Self { ptr, mode }
     }
 
-    /// Construct a null `CallerSelfDelimited` for `mode`.
-    #[inline(always)]
-    pub const fn null(mode: i8) -> Self {
-        Self {
-            ptr: core::ptr::null(),
-            mode,
-        }
-    }
-
     #[inline(always)]
     pub fn is_null(self) -> bool {
         self.ptr.is_null()
@@ -1039,11 +1177,6 @@ impl CallerSelfDelimited {
     #[inline(always)]
     pub fn mode(self) -> i8 {
         self.mode
-    }
-
-    #[inline(always)]
-    pub fn as_raw(self) -> *const u8 {
-        self.ptr
     }
 
     /// Capture a binary Windows SID from this caller pointer via `se::capture_sid`.
@@ -1588,12 +1721,17 @@ pub fn self_test() -> Result<(), &'static str> {
         if unsafe { read(&raw const klocal, USER_MODE) } != Err(STATUS_ACCESS_VIOLATION) {
             return Err("capture::read accepted a kernel pointer from UserMode");
         }
-        // 2. Misaligned aligned-read rejected with STATUS_DATATYPE_MISALIGNMENT.
+        // 2. Misaligned probe rejected with STATUS_DATATYPE_MISALIGNMENT.
         // SAFETY: testing alignment rejection in UserMode.
         let unaligned = unsafe { base.add(1).cast::<u32>() };
-        // SAFETY: probed in UserMode.
-        if unsafe { read_aligned(unaligned, USER_MODE) } != Err(STATUS_DATATYPE_MISALIGNMENT) {
-            return Err("capture::read_aligned did not return STATUS_DATATYPE_MISALIGNMENT");
+        if probe_read(
+            unaligned.addr(),
+            size_of::<u32>(),
+            align_of::<u32>(),
+            USER_MODE,
+        ) != Err(STATUS_DATATYPE_MISALIGNMENT)
+        {
+            return Err("capture::probe_read did not return STATUS_DATATYPE_MISALIGNMENT");
         }
         // 3. Unmapped user page rejected with STATUS_ACCESS_VIOLATION.
         let unmapped =
@@ -1605,11 +1743,11 @@ pub fn self_test() -> Result<(), &'static str> {
         // 4. Write + read round trip on mapped user page.
         let word = base.cast::<u64>();
         // SAFETY: mapped user page.
-        unsafe { write_aligned(word, 0xDEAD_BEEF_CAFE_BABEu64, USER_MODE) }
-            .map_err(|_| "capture::write_aligned failed on mapped user page")?;
+        unsafe { write(word, 0xDEAD_BEEF_CAFE_BABEu64, USER_MODE) }
+            .map_err(|_| "capture::write failed on mapped user page")?;
         // SAFETY: mapped user page.
-        let got = unsafe { read_aligned(word, USER_MODE) }
-            .map_err(|_| "capture::read_aligned failed on mapped user page")?;
+        let got = unsafe { read(word, USER_MODE) }
+            .map_err(|_| "capture::read failed on mapped user page")?;
         if got != 0xDEAD_BEEF_CAFE_BABE {
             return Err("capture write/read round trip mismatch");
         }
@@ -1671,27 +1809,22 @@ pub fn self_test() -> Result<(), &'static str> {
         }
         // SAFETY: mapped user page.
         let oa_ptr = unsafe { base.add(0x140).cast::<OBJECT_ATTRIBUTES>() };
+        let mut oa_bytes = [0u8; size_of::<OBJECT_ATTRIBUTES>()];
+        oa_bytes[0..4].copy_from_slice(&(size_of::<OBJECT_ATTRIBUTES>() as u32).to_le_bytes());
+        oa_bytes[offset_of!(OBJECT_ATTRIBUTES, ObjectName)
+            ..offset_of!(OBJECT_ATTRIBUTES, ObjectName) + 8]
+            .copy_from_slice(&(us_ptr.addr() as u64).to_le_bytes());
+        oa_bytes[offset_of!(OBJECT_ATTRIBUTES, Attributes)
+            ..offset_of!(OBJECT_ATTRIBUTES, Attributes) + 4]
+            .copy_from_slice(&(0x40u32 | OBJ_KERNEL_HANDLE).to_le_bytes());
         // SAFETY: mapped user page.
-        unsafe {
-            write_zeroed(
-                oa_ptr,
-                |oa| {
-                    oa.Length = size_of::<OBJECT_ATTRIBUTES>() as u32;
-                    oa.RootDirectory = core::ptr::null_mut();
-                    oa.ObjectName = us_ptr.cast_const();
-                    oa.Attributes = 0x40 | OBJ_KERNEL_HANDLE;
-                    oa.SecurityDescriptor = core::ptr::null_mut();
-                    oa.SecurityQualityOfService = core::ptr::null_mut();
-                },
-                USER_MODE,
-            )
-        }
-        .map_err(|_| "write OBJECT_ATTRIBUTES failed")?;
+        unsafe { copy_to_caller(oa_ptr.cast::<u8>(), &oa_bytes, USER_MODE) }
+            .map_err(|_| "write OBJECT_ATTRIBUTES failed")?;
         // SAFETY: mapped user page.
         let oa = unsafe { capture_object_attributes(oa_ptr, USER_MODE) }
             .map_err(|_| "capture_object_attributes failed")?
             .ok_or("capture_object_attributes returned None")?;
-        if oa.attributes != 0x40 || oa.name.as_deref() != Some(&chars[..]) {
+        if oa.attributes() != 0x40 || oa.name() != Some(&chars[..]) {
             return Err("capture_object_attributes did not strip OBJ_KERNEL_HANDLE or copy name");
         }
         // 6. Null `Caller*` must be harmless in every mode (including `KERNEL_MODE`).
@@ -1806,7 +1939,10 @@ pub fn self_test() -> Result<(), &'static str> {
         {
             return Err("CallerOutBuf did not propagate deferred length error");
         }
-        let null_sd = CallerSelfDelimited::null(KERNEL_MODE);
+        let null_sd = CallerSelfDelimited {
+            ptr: core::ptr::null(),
+            mode: KERNEL_MODE,
+        };
         if null_sd.capture_sid().is_ok()
             || null_sd.capture_acl().is_ok()
             || null_sd.capture_sd().is_ok()

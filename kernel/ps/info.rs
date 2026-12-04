@@ -1501,14 +1501,15 @@ pub fn create_thread_ex(
         let _ = ret_len.write_opt(size_of::<*mut c_void>());
     }
 
-    let attrs = oa.as_ref().map_or(0, |a| a.attributes);
+    let attrs = oa.as_ref().map_or(0, |a| a.attributes());
     if let Some(ref a) = oa
-        && !a.security_descriptor.is_null()
+        && a.has_security_descriptor()
     {
-        let sd = match crate::se::assign_created_sd_from_caller(
-            a.security_descriptor_buf(mode),
+        let sd = match crate::se::assign_created_sd_from_oa(
+            Some(a),
             false,
             &object::THREAD_TYPE.generic_mapping_copy(),
+            capture::PreviousMode::from_raw(mode),
         ) {
             Ok(sd) => sd,
             Err(st) => {

@@ -4537,12 +4537,13 @@ fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     use crate::arch;
-    use crate::ke::thread::{self, PreviousModeGuard};
+    use crate::ke::thread;
     use crate::ke::wait;
     use crate::mm;
     use crate::ob::object;
     use crate::ps::process;
     use crate::svc::{self, MAX_SYSCALL_ARGS, SERVICE_COUNT};
+    use crate::testhooks::PreviousModeGuard;
     use nk_mm::pt::Prot;
     use nk_ntabi::io::USER_MODE;
     use nk_ntabi::status::{STATUS_INVALID_SYSTEM_SERVICE, STATUS_NOT_IMPLEMENTED};

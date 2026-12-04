@@ -68,9 +68,10 @@ fn create_file_inner(
     } else {
         None
     };
-    let root = oa.root;
-    let name = oa.name.unwrap_or_default();
-    let attributes = oa.attributes;
+    let root = oa.root();
+    let attributes = oa.attributes();
+    let qos = oa.qos();
+    let name = oa.into_name().unwrap_or_default();
     let mut location_flags = extra_location_flags;
     if attributes & OBJ_CASE_INSENSITIVE == 0 && !crate::cm::ob_case_insensitive() {
         location_flags |= SL_CASE_SENSITIVE;
@@ -95,7 +96,7 @@ fn create_file_inner(
         inherit: attributes & OBJ_INHERIT != 0,
         process_handle: attributes & OBJ_KERNEL_HANDLE == 0,
         ea_buffer: ea_data,
-        qos: oa.qos,
+        qos,
         ecp_list,
         device_object_hint,
         txn_parameters,
@@ -421,10 +422,12 @@ pub fn query_attributes_file(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let name = oa.name.unwrap_or_default();
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
+    let name = oa.into_name().unwrap_or_default();
     let req = OpenRequest {
         name: "",
-        root: (!oa.root.is_null()).then_some(oa.root as u64),
+        root: (!root.is_null()).then_some(root as u64),
         desired_access: FILE_READ_ATTRIBUTES,
         share_access: 0x7,
         create_options: FILE_SYNCHRONOUS_IO_NONALERT,
@@ -435,8 +438,7 @@ pub fn query_attributes_file(
     let extra = Extra {
         file_attributes: 0,
         allocation_size: 0,
-        location_flags: if oa.attributes & OBJ_CASE_INSENSITIVE == 0
-            && !crate::cm::ob_case_insensitive()
+        location_flags: if oa_attrs & OBJ_CASE_INSENSITIVE == 0 && !crate::cm::ob_case_insensitive()
         {
             SL_CASE_SENSITIVE
         } else {
@@ -1697,10 +1699,12 @@ pub fn query_full_attributes_file(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let name = oa.name.unwrap_or_default();
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
+    let name = oa.into_name().unwrap_or_default();
     let req = OpenRequest {
         name: "",
-        root: (!oa.root.is_null()).then_some(oa.root as u64),
+        root: (!root.is_null()).then_some(root as u64),
         desired_access: FILE_READ_ATTRIBUTES,
         share_access: 0x7,
         create_options: FILE_SYNCHRONOUS_IO_NONALERT,
@@ -1711,8 +1715,7 @@ pub fn query_full_attributes_file(
     let extra = Extra {
         file_attributes: 0,
         allocation_size: 0,
-        location_flags: if oa.attributes & OBJ_CASE_INSENSITIVE == 0
-            && !crate::cm::ob_case_insensitive()
+        location_flags: if oa_attrs & OBJ_CASE_INSENSITIVE == 0 && !crate::cm::ob_case_insensitive()
         {
             SL_CASE_SENSITIVE
         } else {
@@ -1756,10 +1759,12 @@ pub fn delete_file(object_attributes: CallerIn<OBJECT_ATTRIBUTES>) -> NTSTATUS {
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let name = oa.name.unwrap_or_default();
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
+    let name = oa.into_name().unwrap_or_default();
     let req = OpenRequest {
         name: "",
-        root: (!oa.root.is_null()).then_some(oa.root as u64),
+        root: (!root.is_null()).then_some(root as u64),
         desired_access: DELETE_ACCESS,
         share_access: 0x7,
         create_options: FILE_DELETE_ON_CLOSE | FILE_SYNCHRONOUS_IO_NONALERT,
@@ -1770,8 +1775,7 @@ pub fn delete_file(object_attributes: CallerIn<OBJECT_ATTRIBUTES>) -> NTSTATUS {
     let extra = Extra {
         file_attributes: 0,
         allocation_size: 0,
-        location_flags: if oa.attributes & OBJ_CASE_INSENSITIVE == 0
-            && !crate::cm::ob_case_insensitive()
+        location_flags: if oa_attrs & OBJ_CASE_INSENSITIVE == 0 && !crate::cm::ob_case_insensitive()
         {
             SL_CASE_SENSITIVE
         } else {
@@ -1939,17 +1943,20 @@ pub fn create_named_pipe_file(
         DefaultTimeout: timeout_val,
         TimeoutSpecified: timeout_specified,
     };
-    let name = oa.name.unwrap_or_default();
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
+    let qos = oa.qos();
+    let name = oa.into_name().unwrap_or_default();
     let mut location_flags = 0;
-    if oa.attributes & OBJ_CASE_INSENSITIVE == 0 && !crate::cm::ob_case_insensitive() {
+    if oa_attrs & OBJ_CASE_INSENSITIVE == 0 && !crate::cm::ob_case_insensitive() {
         location_flags |= SL_CASE_SENSITIVE;
     }
-    if oa.attributes & OBJ_FORCE_ACCESS_CHECK != 0 {
+    if oa_attrs & OBJ_FORCE_ACCESS_CHECK != 0 {
         location_flags |= SL_FORCE_ACCESS_CHECK;
     }
     let req = OpenRequest {
         name: "",
-        root: (!oa.root.is_null()).then_some(oa.root as u64),
+        root: (!root.is_null()).then_some(root as u64),
         desired_access,
         share_access,
         create_options,
@@ -1961,10 +1968,10 @@ pub fn create_named_pipe_file(
         file_attributes: 0,
         allocation_size: 0,
         location_flags,
-        inherit: oa.attributes & OBJ_INHERIT != 0,
-        process_handle: oa.attributes & OBJ_KERNEL_HANDLE == 0,
+        inherit: oa_attrs & OBJ_INHERIT != 0,
+        process_handle: oa_attrs & OBJ_KERNEL_HANDLE == 0,
         ea_buffer: None,
-        qos: oa.qos,
+        qos,
         ecp_list: 0,
         device_object_hint: 0,
         txn_parameters: 0,

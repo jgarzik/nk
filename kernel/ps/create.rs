@@ -462,16 +462,17 @@ pub fn create_user_process(
         Ok(o) => o,
         Err(st) => return st,
     };
-    let proc_oa_attrs = proc_oa.as_ref().map_or(0, |o| o.attributes);
-    let thr_oa_attrs = thr_oa.as_ref().map_or(0, |o| o.attributes);
+    let proc_oa_attrs = proc_oa.as_ref().map_or(0, |o| o.attributes());
+    let thr_oa_attrs = thr_oa.as_ref().map_or(0, |o| o.attributes());
     // Capture and validate any explicit process/thread SDs up front so invalid
     // caller descriptors fail before creating process/thread objects (`SEC-7`).
     let proc_assigned_sd = match proc_oa.as_ref() {
-        Some(o) if !o.security_descriptor.is_null() => {
-            match crate::se::assign_created_sd_from_caller(
-                o.security_descriptor_buf(mode),
+        Some(o) if o.has_security_descriptor() => {
+            match crate::se::assign_created_sd_from_oa(
+                Some(o),
                 false,
                 &crate::ob::object::PROCESS_TYPE.generic_mapping_copy(),
+                capture::PreviousMode::from_raw(mode),
             ) {
                 Ok(sd) => sd,
                 Err(st) => return st,
@@ -480,11 +481,12 @@ pub fn create_user_process(
         _ => None,
     };
     let thr_assigned_sd = match thr_oa.as_ref() {
-        Some(o) if !o.security_descriptor.is_null() => {
-            match crate::se::assign_created_sd_from_caller(
-                o.security_descriptor_buf(mode),
+        Some(o) if o.has_security_descriptor() => {
+            match crate::se::assign_created_sd_from_oa(
+                Some(o),
                 false,
                 &crate::ob::object::THREAD_TYPE.generic_mapping_copy(),
+                capture::PreviousMode::from_raw(mode),
             ) {
                 Ok(sd) => sd,
                 Err(st) => return st,
