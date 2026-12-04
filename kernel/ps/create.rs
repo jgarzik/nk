@@ -135,7 +135,6 @@ pub struct CapturedParams {
 fn read_param_string(
     params: capture::CallerInBuf,
     normalized: bool,
-    field_off: usize,
     us: UNICODE_STRING,
 ) -> Result<Vec<u16>, NTSTATUS> {
     if us.Length == 0 || us.Buffer.is_null() {
@@ -145,16 +144,10 @@ fn read_param_string(
     if units > 32768 {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    // SAFETY: `us.Length` (`units * 2`) and `Buffer` come from the same
-    // caller `UNICODE_STRING` at `field_off`; `UserMode` reads are probed.
-    let raw = unsafe {
-        params.read_rel_or_abs_in_buf(
-            field_off + core::mem::offset_of!(UNICODE_STRING, Buffer),
-            normalized,
-            units * 2,
-        )
-    }?
-    .capture_bytes(units * 2)?;
+    // SAFETY: `us.Length` (`units * 2`) and `us.Buffer` come from the single
+    // captured `RTL_USER_PROCESS_PARAMETERS` snapshot (`SVC-4`).
+    let raw = unsafe { params.rel_or_abs_in_buf(us.Buffer.addr(), normalized, units * 2) }?
+        .capture_bytes(units * 2)?;
     let mut out = crate::rt::try_vec_with_capacity::<u16>(units + 1)?;
     for c in raw.as_chunks::<2>().0 {
         out.push(u16::from_le_bytes(*c));
@@ -173,66 +166,25 @@ fn capture_process_params(
     let pp = params.read::<RTL_USER_PROCESS_PARAMETERS>()?;
     let normalized = (pp.Flags & RTL_USER_PROC_PARAMS_NORMALIZED) != 0;
 
-    let image_path = read_param_string(
-        params,
-        normalized,
-        core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, ImagePathName),
-        pp.ImagePathName,
-    )?;
-    let command_line = read_param_string(
-        params,
-        normalized,
-        core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, CommandLine),
-        pp.CommandLine,
-    )?;
-    let current_dir = read_param_string(
-        params,
-        normalized,
-        core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, CurrentDirectory)
-            + core::mem::offset_of!(nk_ntabi::user::CURDIR, DosPath),
-        pp.CurrentDirectory.DosPath,
-    )?;
-    let dll_path = read_param_string(
-        params,
-        normalized,
-        core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, DllPath),
-        pp.DllPath,
-    )?;
-    let window_title = read_param_string(
-        params,
-        normalized,
-        core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, WindowTitle),
-        pp.WindowTitle,
-    )?;
-    let desktop_info = read_param_string(
-        params,
-        normalized,
-        core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, DesktopInfo),
-        pp.DesktopInfo,
-    )?;
-    let shell_info = read_param_string(
-        params,
-        normalized,
-        core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, ShellInfo),
-        pp.ShellInfo,
-    )?;
-    let runtime_data = read_param_string(
-        params,
-        normalized,
-        core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, RuntimeData),
-        pp.RuntimeData,
-    )?;
+    let image_path = read_param_string(params, normalized, pp.ImagePathName)?;
+    let command_line = read_param_string(params, normalized, pp.CommandLine)?;
+    let current_dir = read_param_string(params, normalized, pp.CurrentDirectory.DosPath)?;
+    let dll_path = read_param_string(params, normalized, pp.DllPath)?;
+    let window_title = read_param_string(params, normalized, pp.WindowTitle)?;
+    let desktop_info = read_param_string(params, normalized, pp.DesktopInfo)?;
+    let shell_info = read_param_string(params, normalized, pp.ShellInfo)?;
+    let runtime_data = read_param_string(params, normalized, pp.RuntimeData)?;
 
     // Capture environment block (double-NUL-terminated UTF-16).
     let mut environment = Vec::new();
     if !pp.Environment.is_null() {
-        let env_abs = normalized || pp.Environment.addr() > 0x10000;
-        let env_off = core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, Environment);
+        let env_raw = pp.Environment.addr();
+        let env_abs = normalized || env_raw > 0x10000;
         if pp.EnvironmentSize > 0 && pp.EnvironmentSize <= 256 * 1024 {
             let bytes_len = pp.EnvironmentSize & !1;
-            // SAFETY: `Environment` and `EnvironmentSize` come from the same
-            // caller `RTL_USER_PROCESS_PARAMETERS`; `UserMode` reads are probed.
-            let env_buf = unsafe { params.read_rel_or_abs_in_buf(env_off, env_abs, bytes_len) }?;
+            // SAFETY: `pp.Environment` and `pp.EnvironmentSize` come from the
+            // single captured `RTL_USER_PROCESS_PARAMETERS` snapshot (`SVC-4`).
+            let env_buf = unsafe { params.rel_or_abs_in_buf(env_raw, env_abs, bytes_len) }?;
             let raw = env_buf.capture_bytes(bytes_len)?;
             environment.reserve(bytes_len / 2 + 2);
             for c in raw.as_chunks::<2>().0 {
@@ -243,15 +195,12 @@ fn capture_process_params(
             let max_bytes = if env_abs {
                 64 * 1024
             } else {
-                params
-                    .len_checked()?
-                    .saturating_sub(pp.Environment.addr())
-                    .min(64 * 1024)
+                params.len_checked()?.saturating_sub(env_raw).min(64 * 1024)
             };
             // SAFETY: when `EnvironmentSize == 0`, NT's `RTL_USER_PROCESS_PARAMETERS`
             // contract requires a double-NUL-terminated UTF-16 block (stopped at the
             // terminator below); `UserMode` reads are probed page-by-page.
-            let env_buf = unsafe { params.read_rel_or_abs_in_buf(env_off, env_abs, max_bytes) }?;
+            let env_buf = unsafe { params.rel_or_abs_in_buf(env_raw, env_abs, max_bytes) }?;
             let mut prev_nul = false;
             for i in 0..(env_buf.len_checked()? / size_of::<u16>()) {
                 let ch = env_buf.read_at::<u16>(i * size_of::<u16>())?;
@@ -533,24 +482,26 @@ pub fn create_user_process(
             return STATUS_INVALID_PARAMETER;
         }
         let count = (total_len - size_of::<usize>()) / size_of::<PsAttribute>();
+        let ret_field = crate::nested_out!(PsAttribute, return_length: *mut usize);
         for i in 0..count {
             let entry_off = size_of::<usize>() + i * size_of::<PsAttribute>();
-            let attr = match attribute_list.read_at::<PsAttribute>(entry_off) {
+            let attr = match attribute_list.capture_at::<PsAttribute>(entry_off) {
                 Ok(a) => a,
                 Err(st) => return st,
             };
-            let value_off = entry_off + core::mem::offset_of!(PsAttribute, value);
-            let ret_off = entry_off + core::mem::offset_of!(PsAttribute, return_length);
             let num = attr.attribute & 0xFFFF;
             match num {
                 PS_ATTR_IMAGE_NAME => {
                     if attr.size > 0 && attr.size <= 65536 {
-                        // SAFETY: `attr.value` (`value_off`) and `attr.size` come from
-                        // the same caller `PsAttribute`; `UserMode` reads are probed.
+                        // SAFETY: `attr.value` and `attr.size` come from the single
+                        // captured `PsAttribute` snapshot `attr` with tag `PS_ATTR_IMAGE_NAME` (`SVC-4`).
                         let bytes = match unsafe {
-                            attribute_list.read_nested_in_buf(value_off, attr.size)
+                            attr.nested_in_buf(
+                                core::ptr::with_exposed_provenance(attr.value),
+                                attr.size,
+                            )
                         }
-                        .and_then(|b| b.capture_bytes(attr.size))
+                        .capture_bytes(attr.size)
                         {
                             Ok(b) => b,
                             Err(st) => return st,
@@ -579,14 +530,13 @@ pub fn create_user_process(
                     has_handle_list = true;
                     let n_handles = attr.size / size_of::<usize>();
                     if n_handles > 0 && n_handles <= 256 && attr.value != 0 {
-                        // SAFETY: `attr.value` (`value_off`) and `attr.size` come from
-                        // the same caller `PsAttribute`; `UserMode` reads are probed.
-                        let hbuf = match unsafe {
-                            attribute_list
-                                .read_nested_in_buf(value_off, n_handles * size_of::<usize>())
-                        } {
-                            Ok(b) => b,
-                            Err(st) => return st,
+                        // SAFETY: `attr.value` and `attr.size` come from the single
+                        // captured `PsAttribute` snapshot `attr` with tag `PS_ATTR_HANDLE_LIST` (`SVC-4`).
+                        let hbuf = unsafe {
+                            attr.nested_in_buf(
+                                core::ptr::with_exposed_provenance(attr.value),
+                                n_handles * size_of::<usize>(),
+                            )
                         };
                         for j in 0..n_handles {
                             let h = match hbuf.read_at::<usize>(j * size_of::<usize>()) {
@@ -602,14 +552,13 @@ pub fn create_user_process(
                 PS_ATTR_JOB_LIST => {
                     let n_jobs = attr.size / size_of::<usize>();
                     if n_jobs > 0 && n_jobs <= 64 && attr.value != 0 {
-                        // SAFETY: `attr.value` (`value_off`) and `attr.size` come from
-                        // the same caller `PsAttribute`; `UserMode` reads are probed.
-                        let jbuf = match unsafe {
-                            attribute_list
-                                .read_nested_in_buf(value_off, n_jobs * size_of::<usize>())
-                        } {
-                            Ok(b) => b,
-                            Err(st) => return st,
+                        // SAFETY: `attr.value` and `attr.size` come from the single
+                        // captured `PsAttribute` snapshot `attr` with tag `PS_ATTR_JOB_LIST` (`SVC-4`).
+                        let jbuf = unsafe {
+                            attr.nested_in_buf(
+                                core::ptr::with_exposed_provenance(attr.value),
+                                n_jobs * size_of::<usize>(),
+                            )
                         };
                         for j in 0..n_jobs {
                             let h = match jbuf.read_at::<usize>(j * size_of::<usize>()) {
@@ -623,38 +572,33 @@ pub fn create_user_process(
                     }
                 }
                 PS_ATTR_CLIENT_ID => {
-                    let dst = match attribute_list.read_nested_out::<CLIENT_ID>(value_off) {
-                        Ok(d) => d,
-                        Err(st) => return st,
+                    // SAFETY: tag `PS_ATTR_CLIENT_ID` selects `attr.value` as `*mut CLIENT_ID`.
+                    let dst = unsafe {
+                        attr.nested_out_union::<CLIENT_ID>(core::ptr::with_exposed_provenance_mut(
+                            attr.value,
+                        ))
                     };
-                    let ret = match attribute_list.read_nested_out::<usize>(ret_off) {
-                        Ok(r) => r,
-                        Err(st) => return st,
-                    };
+                    let ret = attr.nested_out(ret_field);
                     out_client_id = Some((dst, attr.size, ret));
                 }
                 PS_ATTR_TEB_ADDRESS => {
-                    let dst = match attribute_list.read_nested_out::<*mut c_void>(value_off) {
-                        Ok(d) => d,
-                        Err(st) => return st,
+                    // SAFETY: tag `PS_ATTR_TEB_ADDRESS` selects `attr.value` as `*mut *mut c_void`.
+                    let dst = unsafe {
+                        attr.nested_out_union::<*mut c_void>(
+                            core::ptr::with_exposed_provenance_mut(attr.value),
+                        )
                     };
-                    let ret = match attribute_list.read_nested_out::<usize>(ret_off) {
-                        Ok(r) => r,
-                        Err(st) => return st,
-                    };
+                    let ret = attr.nested_out(ret_field);
                     out_teb_addr = Some((dst, attr.size, ret));
                 }
                 PS_ATTR_IMAGE_INFO => {
-                    let dst = match attribute_list
-                        .read_nested_out::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>(value_off)
-                    {
-                        Ok(d) => d,
-                        Err(st) => return st,
+                    // SAFETY: tag `PS_ATTR_IMAGE_INFO` selects `attr.value` as `*mut SECTION_IMAGE_INFORMATION`.
+                    let dst = unsafe {
+                        attr.nested_out_union::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>(
+                            core::ptr::with_exposed_provenance_mut(attr.value),
+                        )
                     };
-                    let ret = match attribute_list.read_nested_out::<usize>(ret_off) {
-                        Ok(r) => r,
-                        Err(st) => return st,
-                    };
+                    let ret = attr.nested_out(ret_field);
                     out_image_info = Some((dst, attr.size, ret));
                 }
                 _ => {}

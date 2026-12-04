@@ -1405,35 +1405,32 @@ pub fn create_thread_ex(
             return STATUS_INVALID_PARAMETER;
         }
         let count = (total_len - size_of::<usize>()) / size_of::<PsAttribute>();
+        let ret_field = crate::nested_out!(PsAttribute, return_length: *mut usize);
         for i in 0..count {
             let entry_off = size_of::<usize>() + i * size_of::<PsAttribute>();
-            let attr = match attribute_list.read_at::<PsAttribute>(entry_off) {
+            let attr = match attribute_list.capture_at::<PsAttribute>(entry_off) {
                 Ok(a) => a,
                 Err(st) => return st,
             };
-            let value_off = entry_off + core::mem::offset_of!(PsAttribute, value);
-            let ret_off = entry_off + core::mem::offset_of!(PsAttribute, return_length);
             match attr.attribute & 0xFFFF {
                 PS_ATTR_CLIENT_ID => {
-                    let dst = match attribute_list.read_nested_out::<CLIENT_ID>(value_off) {
-                        Ok(d) => d,
-                        Err(st) => return st,
+                    // SAFETY: tag `PS_ATTR_CLIENT_ID` selects `attr.value` as `*mut CLIENT_ID`.
+                    let dst = unsafe {
+                        attr.nested_out_union::<CLIENT_ID>(core::ptr::with_exposed_provenance_mut(
+                            attr.value,
+                        ))
                     };
-                    let ret = match attribute_list.read_nested_out::<usize>(ret_off) {
-                        Ok(r) => r,
-                        Err(st) => return st,
-                    };
+                    let ret = attr.nested_out(ret_field);
                     out_client_id = Some((dst, attr.size, ret));
                 }
                 PS_ATTR_TEB_ADDRESS => {
-                    let dst = match attribute_list.read_nested_out::<*mut c_void>(value_off) {
-                        Ok(d) => d,
-                        Err(st) => return st,
+                    // SAFETY: tag `PS_ATTR_TEB_ADDRESS` selects `attr.value` as `*mut *mut c_void`.
+                    let dst = unsafe {
+                        attr.nested_out_union::<*mut c_void>(
+                            core::ptr::with_exposed_provenance_mut(attr.value),
+                        )
                     };
-                    let ret = match attribute_list.read_nested_out::<usize>(ret_off) {
-                        Ok(r) => r,
-                        Err(st) => return st,
-                    };
+                    let ret = attr.nested_out(ret_field);
                     out_teb_addr = Some((dst, attr.size, ret));
                 }
                 _ => {}

@@ -917,17 +917,21 @@ pub fn allocate_virtual_memory_ex(
         }
         for i in 0..extended_parameter_count as usize {
             let entry_off = i * size_of::<MEM_EXTENDED_PARAMETER>();
-            let param = match extended_parameters.read_at::<MEM_EXTENDED_PARAMETER>(entry_off) {
+            let param = match extended_parameters.capture_at::<MEM_EXTENDED_PARAMETER>(entry_off) {
                 Ok(p) => p,
                 Err(st) => return st,
             };
             let kind = param.Type & 0xFF;
             if kind == MEM_EXTENDED_PARAMETER_ADDRESS_REQUIREMENTS {
-                let req = match extended_parameters
-                    .read_nested_in::<MEM_ADDRESS_REQUIREMENTS>(
-                        entry_off + core::mem::offset_of!(MEM_EXTENDED_PARAMETER, Value),
+                // SAFETY: `param.Type & 0xFF == MEM_EXTENDED_PARAMETER_ADDRESS_REQUIREMENTS`
+                // selects `param.Value` as `*const MEM_ADDRESS_REQUIREMENTS` from the
+                // single captured `param` snapshot (`SVC-2`, `SVC-4`).
+                let req = match unsafe {
+                    param.nested_in_union::<MEM_ADDRESS_REQUIREMENTS>(
+                        core::ptr::with_exposed_provenance(param.Value as usize),
                     )
-                    .and_then(|c| c.read())
+                }
+                .read()
                 {
                     Ok(r) => r,
                     Err(st) => return st,

@@ -12,11 +12,14 @@ use crate::ob::handle::{self, Granted, NoAccess, Right};
 use crate::ob::object::{self, ObRef};
 use crate::svc::capture::{
     self, CallerIn, CallerInBuf, CallerInOutBuf, CallerOut, CallerOutBuf, CallerSelfDelimited,
-    Requestor,
+    Requestor, fields,
 };
 use core::mem::{offset_of, size_of};
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
-use nk_ntabi::se::{LUID, LUID_AND_ATTRIBUTES, PRIVILEGE_SET};
+use nk_ntabi::se::{
+    LUID, LUID_AND_ATTRIBUTES, PRIVILEGE_SET, SID_AND_ATTRIBUTES, TOKEN_DEFAULT_DACL, TOKEN_GROUPS,
+    TOKEN_OWNER, TOKEN_PRIMARY_GROUP, TOKEN_PRIVILEGES,
+};
 use nk_ntabi::status::*;
 use nk_se::information::{class_known, token_information_buffer};
 use nk_se::token::TokenType;
@@ -684,11 +687,12 @@ pub fn set_information_token(
             if token_information_length < 16 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // `TOKEN_MANDATORY_LABEL`: `{ Label: SID_AND_ATTRIBUTES { Sid: PSID (8B), Attributes: u32 (4B), pad (4B) } }`.
-            let sid_buf = match token_information.read_ptr_at(0) {
+            // `TOKEN_MANDATORY_LABEL`: `{ Label: SID_AND_ATTRIBUTES }`.
+            let label = match token_information.capture::<SID_AND_ATTRIBUTES>() {
                 Ok(b) => b,
                 Err(st) => return st,
             };
+            let sid_buf = label.nested_self_delimited(fields::SID_AND_ATTRIBUTES_SID);
             if sid_buf.is_null() {
                 return STATUS_INVALID_SID;
             }
@@ -731,13 +735,14 @@ pub fn set_information_token(
                 Ok(s) => s,
                 Err(st) => return st,
             };
-            if token_information_length < size_of::<usize>() as u32 {
+            if token_information_length < size_of::<TOKEN_OWNER>() as u32 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            let sid_buf = match token_information.read_ptr_at(0) {
+            let owner_cap = match token_information.capture::<TOKEN_OWNER>() {
                 Ok(b) => b,
                 Err(st) => return st,
             };
+            let sid_buf = owner_cap.nested_self_delimited(fields::TOKEN_OWNER_SID);
             if sid_buf.is_null() {
                 return STATUS_INVALID_OWNER;
             }
@@ -773,13 +778,14 @@ pub fn set_information_token(
                 Ok(s) => s,
                 Err(st) => return st,
             };
-            if token_information_length < size_of::<usize>() as u32 {
+            if token_information_length < size_of::<TOKEN_PRIMARY_GROUP>() as u32 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            let sid_buf = match token_information.read_ptr_at(0) {
+            let pg_cap = match token_information.capture::<TOKEN_PRIMARY_GROUP>() {
                 Ok(b) => b,
                 Err(st) => return st,
             };
+            let sid_buf = pg_cap.nested_self_delimited(fields::TOKEN_PRIMARY_GROUP_SID);
             if sid_buf.is_null() {
                 return STATUS_INVALID_PRIMARY_GROUP;
             }
@@ -795,13 +801,14 @@ pub fn set_information_token(
                 Ok(s) => s,
                 Err(st) => return st,
             };
-            if token_information_length < size_of::<usize>() as u32 {
+            if token_information_length < size_of::<TOKEN_DEFAULT_DACL>() as u32 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            let acl_buf = match token_information.read_ptr_at(0) {
+            let dacl_cap = match token_information.capture::<TOKEN_DEFAULT_DACL>() {
                 Ok(b) => b,
                 Err(st) => return st,
             };
+            let acl_buf = dacl_cap.nested_self_delimited(fields::TOKEN_DEFAULT_DACL_ACL);
             let dacl = if acl_buf.is_null() {
                 None
             } else {
@@ -1042,11 +1049,15 @@ pub fn filter_token(
             Ok(_) => return STATUS_INVALID_PARAMETER,
             Err(st) => return st,
         };
+        let base_off = offset_of!(TOKEN_GROUPS, Groups);
         for i in 0..count {
-            let sid_buf = match restricted_sids.read_ptr_at(8 + i * 16) {
+            let entry = match restricted_sids
+                .capture_at::<SID_AND_ATTRIBUTES>(base_off + i * size_of::<SID_AND_ATTRIBUTES>())
+            {
                 Ok(b) => b,
                 Err(st) => return st,
             };
+            let sid_buf = entry.nested_self_delimited(fields::SID_AND_ATTRIBUTES_SID);
             let sid = match sid_buf.capture_sid() {
                 Ok(s) => s,
                 Err(st) => return st,
@@ -1067,11 +1078,15 @@ pub fn filter_token(
             Ok(_) => return STATUS_INVALID_PARAMETER,
             Err(st) => return st,
         };
+        let base_off = offset_of!(TOKEN_GROUPS, Groups);
         for i in 0..count {
-            let sid_buf = match sids_to_disable.read_ptr_at(8 + i * 16) {
+            let entry = match sids_to_disable
+                .capture_at::<SID_AND_ATTRIBUTES>(base_off + i * size_of::<SID_AND_ATTRIBUTES>())
+            {
                 Ok(b) => b,
                 Err(st) => return st,
             };
+            let sid_buf = entry.nested_self_delimited(fields::SID_AND_ATTRIBUTES_SID);
             if sid_buf.is_null() {
                 continue;
             }
@@ -1233,15 +1248,15 @@ pub fn create_token_ex(
     };
 
     // Capture `TOKEN_USER`: `SID_AND_ATTRIBUTES { Sid: *mut c_void, Attributes: u32 }`.
-    let user_sid_buf = match user.read_ptr_at(0) {
+    let user_entry = match user.capture::<SID_AND_ATTRIBUTES>() {
         Ok(b) => b,
         Err(st) => return st,
     };
-    let user_attrs = match user.read_at::<u32>(8) {
-        Ok(a) => a,
-        Err(st) => return st,
-    };
-    let user_sid = match user_sid_buf.capture_sid() {
+    let user_attrs = user_entry.Attributes;
+    let user_sid = match user_entry
+        .nested_self_delimited(fields::SID_AND_ATTRIBUTES_SID)
+        .capture_sid()
+    {
         Ok(s) => s,
         Err(st) => return st,
     };
@@ -1253,17 +1268,18 @@ pub fn create_token_ex(
         Err(st) => return st,
     };
     let mut cap_groups = alloc::vec::Vec::new();
+    let grp_base = offset_of!(TOKEN_GROUPS, Groups);
     for i in 0..grp_count {
-        let entry_off = 8 + i * 16;
-        let sid_buf = match groups.read_ptr_at(entry_off) {
+        let entry_off = grp_base + i * size_of::<SID_AND_ATTRIBUTES>();
+        let entry = match groups.capture_at::<SID_AND_ATTRIBUTES>(entry_off) {
             Ok(b) => b,
             Err(st) => return st,
         };
-        let attrs = match groups.read_at::<u32>(entry_off + 8) {
-            Ok(a) => a,
-            Err(st) => return st,
-        };
-        let sid = match sid_buf.capture_sid() {
+        let attrs = entry.Attributes;
+        let sid = match entry
+            .nested_self_delimited(fields::SID_AND_ATTRIBUTES_SID)
+            .capture_sid()
+        {
             Ok(s) => s,
             Err(st) => return st,
         };
@@ -1280,28 +1296,29 @@ pub fn create_token_ex(
         Err(st) => return st,
     };
     let mut cap_privs = alloc::vec::Vec::new();
+    let priv_base = offset_of!(TOKEN_PRIVILEGES, Privileges);
     for i in 0..priv_count {
-        let entry_off = 4 + i * 12;
-        let luid = match privileges.read_at::<u64>(entry_off) {
-            Ok(v) => v,
+        let entry_off = priv_base + i * size_of::<LUID_AND_ATTRIBUTES>();
+        let entry = match privileges.read_at::<LUID_AND_ATTRIBUTES>(entry_off) {
+            Ok(e) => e,
             Err(st) => return st,
         };
-        let attrs = match privileges.read_at::<u32>(entry_off + 8) {
-            Ok(a) => a,
-            Err(st) => return st,
-        };
+        let luid = (u64::from(entry.Luid.HighPart as u32) << 32) | u64::from(entry.Luid.LowPart);
         cap_privs.push(nk_se::token::Privilege {
             luid,
-            attributes: attrs,
+            attributes: entry.Attributes,
         });
     }
 
     // Capture `TOKEN_PRIMARY_GROUP` (`PSID` at offset 0).
-    let pg_buf = match primary_group.read_ptr_at(0) {
+    let pg_cap = match primary_group.capture::<TOKEN_PRIMARY_GROUP>() {
         Ok(b) => b,
         Err(st) => return st,
     };
-    let pg_sid = match pg_buf.capture_sid() {
+    let pg_sid = match pg_cap
+        .nested_self_delimited(fields::TOKEN_PRIMARY_GROUP_SID)
+        .capture_sid()
+    {
         Ok(s) => s,
         Err(st) => return st,
     };
@@ -1310,10 +1327,11 @@ pub fn create_token_ex(
     let owner_sid = if owner.is_null() {
         user_sid.clone()
     } else {
-        let op = match owner.read_ptr_at(0) {
+        let op_cap = match owner.capture::<TOKEN_OWNER>() {
             Ok(b) => b,
             Err(st) => return st,
         };
+        let op = op_cap.nested_self_delimited(fields::TOKEN_OWNER_SID);
         if op.is_null() {
             user_sid.clone()
         } else {
@@ -1328,10 +1346,11 @@ pub fn create_token_ex(
     let dacl = if default_dacl.is_null() {
         None
     } else {
-        let dp = match default_dacl.read_ptr_at(0) {
+        let dp_cap = match default_dacl.capture::<TOKEN_DEFAULT_DACL>() {
             Ok(b) => b,
             Err(st) => return st,
         };
+        let dp = dp_cap.nested_self_delimited(fields::TOKEN_DEFAULT_DACL_ACL);
         if dp.is_null() {
             None
         } else {
@@ -1547,17 +1566,18 @@ pub fn adjust_groups_token(
             Ok(_) => return STATUS_INVALID_PARAMETER,
             Err(st) => return st,
         };
+        let grp_base = offset_of!(TOKEN_GROUPS, Groups);
         for i in 0..count {
-            let entry_off = 8 + i * 16;
-            let sid_buf = match new_state.read_ptr_at(entry_off) {
+            let entry_off = grp_base + i * size_of::<SID_AND_ATTRIBUTES>();
+            let entry = match new_state.capture_at::<SID_AND_ATTRIBUTES>(entry_off) {
                 Ok(b) => b,
                 Err(st) => return st,
             };
-            let attrs = match new_state.read_at::<u32>(entry_off + 8) {
-                Ok(a) => a,
-                Err(st) => return st,
-            };
-            let sid = match sid_buf.capture_sid() {
+            let attrs = entry.Attributes;
+            let sid = match entry
+                .nested_self_delimited(fields::SID_AND_ATTRIBUTES_SID)
+                .capture_sid()
+            {
                 Ok(s) => s,
                 Err(st) => return st,
             };

@@ -685,12 +685,327 @@ pub unsafe fn read_token_array_len(
         .ok_or(STATUS_INVALID_PARAMETER)
 }
 
+/// Variable-extent caller header layout (`SVC-14`).
+///
+/// Implemented for self-describing NT header structs (`PORT_MESSAGE`,
+/// `ALPC_MESSAGE_ATTRIBUTES`) whose syscall ABI contract guarantees caller
+/// memory extends to `Self::extent(&hdr)` bytes beyond `size_of::<Self>()`.
+///
+/// # Safety
+/// `extent` must match the Windows NT ABI extent guaranteed by the service
+/// contract for `Self`.
+pub unsafe trait CallerLayout: FromBytes {
+    /// Total readable/writable byte extent described by header `hdr`.
+    fn extent(hdr: &Self) -> usize;
+}
+
+// SAFETY: NT LPC/ALPC service contracts guarantee a `PORT_MESSAGE` buffer
+// spans `TotalLength` bytes (`>= size_of::<PORT_MESSAGE>()`).
+unsafe impl CallerLayout for nk_ntabi::alpc::PORT_MESSAGE {
+    #[inline]
+    fn extent(hdr: &Self) -> usize {
+        usize::from(hdr.TotalLength)
+    }
+}
+
+// SAFETY: NT ALPC service contracts guarantee an `ALPC_MESSAGE_ATTRIBUTES`
+// buffer spans `nk_ntabi::alpc::alpc_header_size(AllocatedAttributes)` bytes.
+unsafe impl CallerLayout for nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES {
+    #[inline]
+    fn extent(hdr: &Self) -> usize {
+        nk_ntabi::alpc::alpc_header_size(hdr.AllocatedAttributes)
+    }
+}
+
+/// Typed read-only nested pointer field `*const U` (or `*mut U`) inside struct
+/// `S`, statically type-checked by [`nested_in!`](crate::nested_in) (`SVC-2`).
+pub struct Field<S, U> {
+    extract: fn(&S) -> *const U,
+}
+
+impl<S, U> Clone for Field<S, U> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<S, U> Copy for Field<S, U> {}
+
+impl<S, U> Field<S, U> {
+    /// Construct a typed read-only field extractor.
+    ///
+    /// # Safety
+    /// `extract` must project an actual pointer field of `S` whose target
+    /// satisfies the caller's `PreviousMode` contract for reading `U`.
+    #[inline(always)]
+    pub const unsafe fn new(extract: fn(&S) -> *const U) -> Self {
+        Self { extract }
+    }
+}
+
+/// Typed write-only nested pointer field `*mut U` inside struct `S`, statically
+/// type-checked by [`nested_out!`](crate::nested_out) (`SVC-2`).
+pub struct OutField<S, U> {
+    extract: fn(&S) -> *mut U,
+}
+
+impl<S, U> Clone for OutField<S, U> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<S, U> Copy for OutField<S, U> {}
+
+impl<S, U> OutField<S, U> {
+    /// Construct a typed write-only field extractor.
+    ///
+    /// # Safety
+    /// `extract` must project an actual `*mut U` field of `S` whose target
+    /// satisfies the caller's `PreviousMode` contract for writing `U`.
+    #[inline(always)]
+    pub const unsafe fn new(extract: fn(&S) -> *mut U) -> Self {
+        Self { extract }
+    }
+}
+
+/// Typed self-delimited security pointer (`PSID` / `PACL` / `PSECURITY_DESCRIPTOR`)
+/// inside struct `S`, statically type-checked by
+/// [`nested_self_delimited!`](crate::nested_self_delimited) (`SVC-2`).
+pub struct SelfDelimitedField<S> {
+    extract: fn(&S) -> *const u8,
+}
+
+impl<S> Clone for SelfDelimitedField<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<S> Copy for SelfDelimitedField<S> {}
+
+impl<S> SelfDelimitedField<S> {
+    /// Construct a typed self-delimited security pointer field extractor.
+    ///
+    /// # Safety
+    /// `extract` must project an actual `PSID`/`PACL`/`PSECURITY_DESCRIPTOR`
+    /// pointer field of `S`.
+    #[inline(always)]
+    pub const unsafe fn new(extract: fn(&S) -> *const u8) -> Self {
+        Self { extract }
+    }
+}
+
+/// Declare a compile-time type-checked [`Field<S, U>`] for a `*const U` or
+/// `*mut U` struct field (`SVC-2`).
+#[macro_export]
+macro_rules! nested_in {
+    ($S:ty, $f:ident : *const $U:ty) => {{
+        const _: fn(&$S) -> *const $U = |s| s.$f;
+        // SAFETY: statically verified to project `S.$f: *const U` above.
+        unsafe { $crate::svc::capture::Field::<$S, $U>::new(|s: &$S| s.$f) }
+    }};
+    ($S:ty, $f:ident : *mut $U:ty) => {{
+        const _: fn(&$S) -> *mut $U = |s| s.$f;
+        // SAFETY: statically verified to project `S.$f: *mut U` above.
+        unsafe { $crate::svc::capture::Field::<$S, $U>::new(|s: &$S| s.$f.cast_const()) }
+    }};
+}
+
+/// Declare a compile-time type-checked [`OutField<S, U>`] for a `*mut U` struct
+/// field (`SVC-2`).
+#[macro_export]
+macro_rules! nested_out {
+    ($S:ty, $f:ident : *mut $U:ty) => {{
+        const _: fn(&$S) -> *mut $U = |s| s.$f;
+        // SAFETY: statically verified to project `S.$f: *mut U` above.
+        unsafe { $crate::svc::capture::OutField::<$S, $U>::new(|s: &$S| s.$f) }
+    }};
+}
+
+/// Declare a compile-time type-checked [`SelfDelimitedField<S>`] for a
+/// `*mut c_void` / `*const u8` security pointer field (`SVC-2`).
+#[macro_export]
+macro_rules! nested_self_delimited {
+    ($S:ty, $f:ident) => {{
+        // SAFETY: statically verified to project security pointer field `S.$f`.
+        unsafe { $crate::svc::capture::SelfDelimitedField::<$S>::new(|s: &$S| s.$f.cast::<u8>()) }
+    }};
+}
+
+/// Pre-declared typed field tokens for standard `nk_ntabi` structures so
+/// `#![deny(unsafe_code)]` service modules can project nested caller pointers
+/// from a [`Captured<T>`] snapshot with zero `unsafe` (`SVC-2`, `SVC-4`).
+pub mod fields {
+    use super::{Field, SelfDelimitedField};
+
+    /// `SID_AND_ATTRIBUTES.Sid` (`PSID`).
+    pub const SID_AND_ATTRIBUTES_SID: SelfDelimitedField<nk_ntabi::se::SID_AND_ATTRIBUTES> =
+        crate::nested_self_delimited!(nk_ntabi::se::SID_AND_ATTRIBUTES, Sid);
+
+    /// `TOKEN_OWNER.Owner` (`PSID`).
+    pub const TOKEN_OWNER_SID: SelfDelimitedField<nk_ntabi::se::TOKEN_OWNER> =
+        crate::nested_self_delimited!(nk_ntabi::se::TOKEN_OWNER, Owner);
+
+    /// `TOKEN_PRIMARY_GROUP.PrimaryGroup` (`PSID`).
+    pub const TOKEN_PRIMARY_GROUP_SID: SelfDelimitedField<nk_ntabi::se::TOKEN_PRIMARY_GROUP> =
+        crate::nested_self_delimited!(nk_ntabi::se::TOKEN_PRIMARY_GROUP, PrimaryGroup);
+
+    /// `TOKEN_DEFAULT_DACL.DefaultDacl` (`PACL`).
+    pub const TOKEN_DEFAULT_DACL_ACL: SelfDelimitedField<nk_ntabi::se::TOKEN_DEFAULT_DACL> =
+        crate::nested_self_delimited!(nk_ntabi::se::TOKEN_DEFAULT_DACL, DefaultDacl);
+
+    /// `ALPC_SECURITY_ATTR.QoS` (`*mut SECURITY_QUALITY_OF_SERVICE`).
+    pub const ALPC_SECURITY_ATTR_QOS: Field<
+        nk_ntabi::alpc::ALPC_SECURITY_ATTR,
+        nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE,
+    > = crate::nested_in!(
+        nk_ntabi::alpc::ALPC_SECURITY_ATTR,
+        QoS: *mut nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE
+    );
+}
+
+/// A value `T` captured ONCE from caller memory, retaining the caller's
+/// [`PreviousMode`] so nested pointers embedded inside `T` are projected
+/// directly from this snapshot without a second fetch (`SVC-2`, `SVC-4`, `SVC-5`).
+pub struct Captured<T> {
+    val: T,
+    mode: PreviousMode,
+}
+
+impl<T> Captured<T> {
+    /// Extract the captured value by move.
+    #[inline(always)]
+    pub fn into_inner(self) -> T {
+        self.val
+    }
+
+    /// Project a typed read-only nested pointer field from this snapshot into a
+    /// [`CallerIn<U>`] without re-reading caller memory (`SVC-2`, `SVC-4`).
+    #[inline(always)]
+    pub fn nested_in<U>(&self, field: Field<T, U>) -> CallerIn<U> {
+        CallerIn {
+            ptr: (field.extract)(&self.val),
+            mode: self.mode.as_i8(),
+        }
+    }
+
+    /// Project a typed write-only nested pointer field from this snapshot into a
+    /// [`CallerOut<U>`] without re-reading caller memory (`SVC-2`, `SVC-4`).
+    #[inline(always)]
+    pub fn nested_out<U>(&self, field: OutField<T, U>) -> CallerOut<U> {
+        CallerOut {
+            ptr: (field.extract)(&self.val),
+            mode: self.mode.as_i8(),
+        }
+    }
+
+    /// Project a typed self-delimited security pointer (`PSID`/`PACL`/`PSD`)
+    /// from this snapshot into a [`CallerSelfDelimited`] (`SVC-2`, `SVC-4`).
+    #[inline(always)]
+    pub fn nested_self_delimited(&self, field: SelfDelimitedField<T>) -> CallerSelfDelimited {
+        CallerSelfDelimited {
+            ptr: (field.extract)(&self.val),
+            mode: self.mode.as_i8(),
+        }
+    }
+
+    /// Wrap a union-decoded `*const U` pointer extracted from this snapshot as
+    /// a [`CallerIn<U>`] (`SVC-2`, `SVC-4`).
+    ///
+    /// # Safety
+    /// `ptr` must come from a matched tagged-union field of `self` whose
+    /// `KernelMode` contract guarantees readability for `U`.
+    #[inline(always)]
+    pub unsafe fn nested_in_union<U>(&self, ptr: *const U) -> CallerIn<U> {
+        CallerIn {
+            ptr,
+            mode: self.mode.as_i8(),
+        }
+    }
+
+    /// Wrap a union-decoded `*mut U` pointer extracted from this snapshot as
+    /// a [`CallerOut<U>`] (`SVC-2`, `SVC-4`).
+    ///
+    /// # Safety
+    /// `ptr` must come from a matched tagged-union field of `self` whose
+    /// `KernelMode` contract guarantees writability for `U`.
+    #[inline(always)]
+    pub unsafe fn nested_out_union<U>(&self, ptr: *mut U) -> CallerOut<U> {
+        CallerOut {
+            ptr,
+            mode: self.mode.as_i8(),
+        }
+    }
+
+    /// Wrap a pointer + length pair extracted from this single snapshot as a
+    /// [`CallerInBuf`] (`SVC-4`).
+    ///
+    /// # Safety
+    /// Both `ptr` and `len` must come from this snapshot `self` (matched union
+    /// tag or counted-buffer fields) so for `KernelMode`, `[ptr, ptr + len)` is
+    /// readable per the service contract.
+    #[inline(always)]
+    pub unsafe fn nested_in_buf(&self, ptr: *const u8, len: usize) -> CallerInBuf {
+        CallerInBuf {
+            ptr,
+            len: Ok(if ptr.is_null() { 0 } else { len }),
+            mode: self.mode.as_i8(),
+        }
+    }
+}
+
+impl<T> core::ops::Deref for Captured<T> {
+    type Target = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.val
+    }
+}
+
+/// A deferred user-mode output pointer bound to its owning process (`SVC-13`).
+///
+/// Created via [`CallerOut::defer`] for asynchronous user-mode completion paths
+/// (such as `NtNotifyChangeKey`); holds an [`ObRef<Process>`] so the target
+/// address space remains valid until completion attaches and fault-copies.
+pub struct DeferredUserOut<T> {
+    va: usize,
+    process: crate::ob::object::ObRef<crate::ps::process::Process>,
+    _marker: PhantomData<T>,
+}
+
+// SAFETY: `va` is a user-mode virtual address in `process`, accessed only via
+// fault-protected `mm::user::copy` after attaching to `process`; `ObRef<Process>`
+// is `Send + Sync`.
+unsafe impl<T> Send for DeferredUserOut<T> {}
+// SAFETY: as above; completion consumes `self` by value.
+unsafe impl<T> Sync for DeferredUserOut<T> {}
+
+impl DeferredUserOut<IO_STATUS_BLOCK> {
+    /// Attach to the owning process (if not already current) and fault-copy
+    /// `iosb` with zeroed inter-field padding to the deferred user address.
+    pub fn complete_iosb(self, iosb: IO_STATUS_BLOCK) -> Result<(), NTSTATUS> {
+        let ptr = core::ptr::with_exposed_provenance_mut::<IO_STATUS_BLOCK>(self.va);
+        let proc_ptr = self.process.as_ptr();
+        if crate::ps::process::PsGetCurrentProcess() == proc_ptr {
+            // SAFETY: `ptr` is a user VA; `write_iosb` probes and fault-copies for `USER_MODE`.
+            unsafe { write_iosb(ptr, iosb, nk_ntabi::io::USER_MODE) }
+        } else {
+            // SAFETY: `self.process` holds a live `ObRef<Process>`.
+            unsafe {
+                crate::ps::process::with_attached_process_ptr(proc_ptr, || {
+                    // SAFETY: attached to owning process; `write_iosb` probes/fault-copies.
+                    write_iosb(ptr, iosb, nk_ntabi::io::USER_MODE)
+                })
+            }
+        }
+    }
+}
+
 /// Typed read-only pointer into caller memory, bound to the `PreviousMode` of
 /// the system service call.
 ///
 /// Constructed at the `register_services!` boundary thunk (`FromRawParam`);
-/// safe service implementations read through [`Self::read`] without repeating
-/// `PreviousMode` checks or raw-pointer safety contracts.
+/// safe service implementations read through [`Self::read`] or [`Self::capture`]
+/// without repeating `PreviousMode` checks or raw-pointer safety contracts.
 pub struct CallerIn<T> {
     ptr: *const T,
     mode: i8,
@@ -709,7 +1024,8 @@ impl<T> CallerIn<T> {
     /// Wrap a raw caller input pointer with its `PreviousMode`.
     ///
     /// # Safety
-    /// For `KernelMode`, `ptr` must be null or valid for reading `T`, and any
+    /// For `KernelMode`, `ptr` must be null or valid for reading `T` (and
+    /// `T::extent(&hdr)` bytes when `T: CallerLayout`, `SVC-14`), and any
     /// nested caller pointers embedded inside `T` must satisfy their
     /// corresponding `KernelMode` contracts.
     #[inline(always)]
@@ -740,24 +1056,20 @@ impl<T> CallerIn<T> {
     pub fn as_raw(self) -> *const T {
         self.ptr
     }
-
-    /// View this input pointer as a length-bounded untyped byte buffer
-    /// (`size_of::<T>()` bytes, or 0 if null) with the same `PreviousMode`.
-    #[inline(always)]
-    pub fn as_in_buf(self) -> CallerInBuf {
-        CallerInBuf {
-            ptr: self.ptr.cast(),
-            len: Ok(if self.ptr.is_null() {
-                0
-            } else {
-                size_of::<T>()
-            }),
-            mode: self.mode,
-        }
-    }
 }
 
 impl<T: FromBytes> CallerIn<T> {
+    /// Fault-protected capture of `T` into a [`Captured<T>`] snapshot carrying
+    /// the caller's `PreviousMode` for single-fetch nested pointer projections.
+    #[inline]
+    pub fn capture(self) -> Result<Captured<T>, NTSTATUS> {
+        let val = self.read()?;
+        Ok(Captured {
+            val,
+            mode: PreviousMode::from_raw(self.mode),
+        })
+    }
+
     /// Fault-protected read of `T` from caller memory.
     #[inline]
     pub fn read(self) -> Result<T, NTSTATUS> {
@@ -804,7 +1116,7 @@ impl CallerIn<nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES> {
         self,
     ) -> Result<(nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES, CallerInBuf), NTSTATUS> {
         let hdr = self.read()?;
-        let total = nk_ntabi::alpc::alpc_header_size(hdr.AllocatedAttributes);
+        let total = <nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES as CallerLayout>::extent(&hdr);
         Ok((
             hdr,
             CallerInBuf {
@@ -918,8 +1230,30 @@ impl<T> CallerOut<T> {
 
     /// Probe `[self, self + size_of::<T>())` for writing with alignment `align`.
     #[inline]
+    pub fn probe_read(self, align: usize) -> Result<(), NTSTATUS> {
+        probe_read(self.ptr.addr(), size_of::<T>(), align, self.mode)
+    }
+
+    #[inline]
     pub fn probe_write(self, align: usize) -> Result<(), NTSTATUS> {
         probe_write(self.ptr.addr(), size_of::<T>(), align, self.mode)
+    }
+
+    /// Defer a non-null `UserMode` output pointer for asynchronous completion
+    /// against `process` (`SVC-13`). Returns `None` for null or `KernelMode`.
+    #[inline]
+    pub fn defer(
+        self,
+        process: crate::ob::object::ObRef<crate::ps::process::Process>,
+    ) -> Option<DeferredUserOut<T>> {
+        if !is_user(self.mode) || self.ptr.is_null() {
+            return None;
+        }
+        Some(DeferredUserOut {
+            va: self.ptr.expose_provenance(),
+            process,
+            _marker: PhantomData,
+        })
     }
 }
 
@@ -1048,28 +1382,6 @@ impl<T> CallerInOut<T> {
         }
     }
 
-    /// View this in/out pointer as a length-bounded read-only byte buffer
-    /// (`size_of::<T>()` bytes, or 0 if null).
-    #[inline(always)]
-    pub fn as_in_buf(self) -> CallerInBuf {
-        CallerInBuf {
-            ptr: self.ptr.cast(),
-            len: Ok(if self.ptr.is_null() {
-                0
-            } else {
-                size_of::<T>()
-            }),
-            mode: self.mode,
-        }
-    }
-
-    /// Read a nested `*const U` pointer field at `ptr_offset` inside `T` and
-    /// wrap it as a `CallerIn<U>` bound to the same `PreviousMode`.
-    #[inline]
-    pub fn read_nested_in<U: 'static>(self, ptr_offset: usize) -> Result<CallerIn<U>, NTSTATUS> {
-        self.as_in_buf().read_nested_in(ptr_offset)
-    }
-
     /// Fault-protected write of `U` at `byte_offset` bytes inside `T`
     /// (bounds-checked against `size_of::<T>()` in every mode).
     #[inline]
@@ -1079,6 +1391,17 @@ impl<T> CallerInOut<T> {
 }
 
 impl<T: FromBytes> CallerInOut<T> {
+    /// Fault-protected capture of `T` into a [`Captured<T>`] snapshot carrying
+    /// the caller's `PreviousMode` for single-fetch nested pointer projections.
+    #[inline]
+    pub fn capture(self) -> Result<Captured<T>, NTSTATUS> {
+        let val = self.read()?;
+        Ok(Captured {
+            val,
+            mode: PreviousMode::from_raw(self.mode),
+        })
+    }
+
     /// Fault-protected read of `T` from caller memory.
     #[inline]
     pub fn read(self) -> Result<T, NTSTATUS> {
@@ -1132,7 +1455,7 @@ impl CallerInOut<nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES> {
         self,
     ) -> Result<(nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES, CallerInOutBuf), NTSTATUS> {
         let hdr = self.read()?;
-        let total = nk_ntabi::alpc::alpc_header_size(hdr.AllocatedAttributes);
+        let total = <nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES as CallerLayout>::extent(&hdr);
         Ok((
             hdr,
             CallerInOutBuf {
@@ -1320,68 +1643,23 @@ impl CallerInBuf {
         })
     }
 
-    /// Read a nested `*const U` pointer stored at `ptr_offset` in this buffer
-    /// and wrap it as a `CallerIn<U>` bound to the same `PreviousMode`.
-    #[inline]
-    pub fn read_nested_in<U: 'static>(self, ptr_offset: usize) -> Result<CallerIn<U>, NTSTATUS> {
-        let raw = self.read_at::<*const U>(ptr_offset)?;
-        Ok(CallerIn {
-            ptr: raw,
-            mode: self.mode,
-        })
-    }
-
-    /// Read a nested `*const u8` pointer stored at `ptr_offset` in this buffer
-    /// and wrap it as a `CallerInBuf` of `len` bytes bound to the same `PreviousMode`.
+    /// Resolve a `usize` pointer-or-offset already captured from a caller
+    /// struct (such as `RTL_USER_PROCESS_PARAMETERS`): if `absolute` is true,
+    /// treat `raw` as an absolute caller address of `len` bytes; otherwise
+    /// treat `raw` as a byte offset relative to `self` bounded by
+    /// `self.len_checked()` (single fetch, `SVC-4`).
     ///
     /// # Safety
-    /// Because `len` is supplied by the caller of this method rather than
-    /// enforced by the type system, for `KernelMode` the caller must ensure
-    /// `ptr_offset` holds a nested pointer field inside this buffer and `len`
-    /// comes from the matching length/count field of the same caller structure
-    /// (so `[target, target + len)` is readable).
+    /// `raw` and `len` must come from a single captured header inside `self`;
+    /// when `absolute` is true in `KernelMode`, `[raw, raw + len)` must be
+    /// readable per the service contract.
     #[inline]
-    pub unsafe fn read_nested_in_buf(
+    pub unsafe fn rel_or_abs_in_buf(
         self,
-        ptr_offset: usize,
-        len: usize,
-    ) -> Result<CallerInBuf, NTSTATUS> {
-        let raw = self.read_at::<*const u8>(ptr_offset)?;
-        Ok(CallerInBuf {
-            ptr: raw,
-            len: Ok(if raw.is_null() { 0 } else { len }),
-            mode: self.mode,
-        })
-    }
-
-    /// Read a nested `*mut U` pointer stored at `ptr_offset` in this buffer
-    /// and wrap it as a `CallerOut<U>` bound to the same `PreviousMode`.
-    #[inline]
-    pub fn read_nested_out<U: 'static>(self, ptr_offset: usize) -> Result<CallerOut<U>, NTSTATUS> {
-        let raw = self.read_at::<*mut U>(ptr_offset)?;
-        Ok(CallerOut {
-            ptr: raw,
-            mode: self.mode,
-        })
-    }
-
-    /// Read a `usize` pointer-or-offset at `ptr_offset` in a caller struct
-    /// (such as `RTL_USER_PROCESS_PARAMETERS`): if `absolute` is true, treat it
-    /// as an absolute caller address of `len` bytes; otherwise treat it as a
-    /// byte offset relative to `self.addr()` bounded by `self.len_checked()`.
-    ///
-    /// # Safety
-    /// When `absolute` is true in `KernelMode`, `len` is supplied by the caller
-    /// of this method, so the caller must ensure `ptr_offset` holds a pointer
-    /// field and `len` does not exceed the readable byte extent of its target.
-    #[inline]
-    pub unsafe fn read_rel_or_abs_in_buf(
-        self,
-        ptr_offset: usize,
+        raw: usize,
         absolute: bool,
         len: usize,
     ) -> Result<CallerInBuf, NTSTATUS> {
-        let raw = self.read_at::<usize>(ptr_offset)?;
         if raw == 0 {
             return Ok(CallerInBuf::null(self.mode));
         }
@@ -1402,6 +1680,22 @@ impl CallerInBuf {
                 len: Ok(len),
                 mode: self.mode,
             })
+        }
+    }
+
+    /// Wrap a pointer + length pair extracted from a snapshot of this buffer
+    /// (e.g. a captured byte slice of `WMI_LOGGER_INFO` or `EVENT_DATA_DESCRIPTOR`)
+    /// as a [`CallerInBuf`] bound to the same `PreviousMode` (`SVC-4`).
+    ///
+    /// # Safety
+    /// Both `ptr` and `len` must come from the same snapshot read out of `self`
+    /// so for `KernelMode`, `[ptr, ptr + len)` is readable per the service contract.
+    #[inline]
+    pub unsafe fn nested_in_buf_from_snapshot(self, ptr: *const u8, len: usize) -> CallerInBuf {
+        CallerInBuf {
+            ptr,
+            len: Ok(if ptr.is_null() { 0 } else { len }),
+            mode: self.mode,
         }
     }
 
@@ -1455,16 +1749,21 @@ impl CallerInBuf {
         unsafe { read(p, self.mode) }
     }
 
-    /// Read a caller pointer field at `byte_offset` (for self-delimiting
-    /// `SID`/`ACL`/`SECURITY_DESCRIPTOR` targets embedded in caller token
-    /// structures) and wrap it as a [`CallerSelfDelimited`] handle bound to
-    /// the same `PreviousMode`.
+    /// Fault-protected capture of `T` at offset 0 into a [`Captured<T>`]
+    /// snapshot (`SVC-2`, `SVC-4`).
     #[inline]
-    pub fn read_ptr_at(self, byte_offset: usize) -> Result<CallerSelfDelimited, NTSTATUS> {
-        let raw = self.read_at::<usize>(byte_offset)?;
-        Ok(CallerSelfDelimited {
-            ptr: core::ptr::with_exposed_provenance(raw),
-            mode: self.mode,
+    pub fn capture<T: FromBytes>(self) -> Result<Captured<T>, NTSTATUS> {
+        self.capture_at(0)
+    }
+
+    /// Fault-protected capture of `T` at `byte_offset` into a [`Captured<T>`]
+    /// snapshot (`SVC-2`, `SVC-4`).
+    #[inline]
+    pub fn capture_at<T: FromBytes>(self, byte_offset: usize) -> Result<Captured<T>, NTSTATUS> {
+        let val = self.read_at::<T>(byte_offset)?;
+        Ok(Captured {
+            val,
+            mode: PreviousMode::from_raw(self.mode),
         })
     }
 }
@@ -1887,9 +2186,7 @@ pub fn self_test() -> Result<(), &'static str> {
         let mut kword = 0u64;
         // SAFETY: `kword` is a live 8-byte kernel local.
         let kinout = unsafe { CallerInOut::new(&raw mut kword, KERNEL_MODE) };
-        if kinout.as_in_buf().read_at::<u32>(8) != Err(STATUS_ACCESS_VIOLATION)
-            || kinout.write_at::<u32>(8, 1) != Err(STATUS_ACCESS_VIOLATION)
-        {
+        if kinout.write_at::<u32>(8, 1) != Err(STATUS_ACCESS_VIOLATION) {
             return Err("CallerInOut<T> kernel-mode bounds check failed");
         }
         // 8. Verify DynLen error propagation, no silent caps, ProcessParams no clamp-up,

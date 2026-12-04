@@ -398,7 +398,7 @@ pub fn query_system_information(
             return status;
         }
         if !return_length.is_null()
-            && let Err(status) = capture::probe_read(return_length.as_raw().addr(), 4, 1, mode)
+            && let Err(status) = return_length.probe_read(1)
         {
             return status;
         }

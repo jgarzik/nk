@@ -851,7 +851,7 @@ pub fn set_timer_ex(
         return STATUS_INFO_LENGTH_MISMATCH;
     }
     let mode = timer_set_information.mode();
-    let info = match timer_set_information.read::<TimerSetCoalescableInfo>() {
+    let info = match timer_set_information.capture::<TimerSetCoalescableInfo>() {
         Ok(v) => v,
         Err(st) => return st,
     };
@@ -883,13 +883,8 @@ pub fn set_timer_ex(
             core::ptr::null_mut(),
         )
     };
-    if let Err(st) = timer_set_information
-        .read_nested_out::<u8>(core::mem::offset_of!(
-            TimerSetCoalescableInfo,
-            previous_state
-        ))
-        .and_then(|out| out.write_opt(u8::from(prev != 0)))
-    {
+    let prev_field = crate::nested_out!(TimerSetCoalescableInfo, previous_state: *mut u8);
+    if let Err(st) = info.nested_out(prev_field).write_opt(u8::from(prev != 0)) {
         return st;
     }
     STATUS_SUCCESS
@@ -1514,7 +1509,7 @@ pub fn wait_for_work_via_worker_factory(
         return STATUS_INVALID_PARAMETER;
     }
     if !deferred_work.is_null() {
-        let dw = match deferred_work.read::<WorkerFactoryDeferredWork>() {
+        let dw = match deferred_work.capture::<WorkerFactoryDeferredWork>() {
             Ok(dw) => dw,
             Err(st) => return st,
         };
@@ -1524,10 +1519,12 @@ pub fn wait_for_work_via_worker_factory(
         if (dw.flags & 1) != 0
             && !dw.alpc_send_message.is_null()
             && !dw.alpc_send_message_port.is_null()
-            && let Ok(msg) = deferred_work.read_nested_in::<nk_ntabi::alpc::PORT_MESSAGE>(
-                core::mem::offset_of!(WorkerFactoryDeferredWork, alpc_send_message),
-            )
         {
+            // SAFETY: `dw.alpc_send_message` comes from the single captured
+            // `WorkerFactoryDeferredWork` snapshot `dw` with `Flags & 1 != 0`.
+            let msg = unsafe {
+                dw.nested_in_union::<nk_ntabi::alpc::PORT_MESSAGE>(dw.alpc_send_message.cast())
+            };
             let _ = crate::alpc::alpc_send_wait_receive_port(
                 Handle::from_raw(dw.alpc_send_message_port),
                 dw.alpc_send_message_flags,

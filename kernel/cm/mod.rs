@@ -2087,22 +2087,20 @@ pub(crate) fn query_multiple_value_key(
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     let stride = size_of::<KeyValueEntry>();
+    let value_name_field = crate::nested_in!(KeyValueEntry, value_name: *mut UNICODE_STRING);
     for i in 0..count {
-        let e = match value_entries.read_at::<KeyValueEntry>(i * stride) {
-            Ok(v) => v,
-            Err(st) => return st,
-        };
-        let n = match value_entries
+        let e = match value_entries
             .as_in_buf()
-            .read_nested_in::<UNICODE_STRING>(
-                i * stride + core::mem::offset_of!(KeyValueEntry, value_name),
-            )
-            .and_then(|c| c.capture_unicode_string())
+            .capture_at::<KeyValueEntry>(i * stride)
         {
             Ok(v) => v,
             Err(st) => return st,
         };
-        entries.push(e);
+        let n = match e.nested_in(value_name_field).capture_unicode_string() {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        entries.push(e.into_inner());
         names.push(n);
     }
 

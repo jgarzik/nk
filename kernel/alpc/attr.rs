@@ -56,7 +56,7 @@ pub(super) fn capture_send_attrs(
         && let Some(off) =
             alpc_attr_offset(hdr.AllocatedAttributes, ALPC_MESSAGE_SECURITY_ATTRIBUTE)
     {
-        let s = base.read_at::<ALPC_SECURITY_ATTR>(off)?;
+        let s = base.capture_at::<ALPC_SECURITY_ATTR>(off)?;
         let found_ctx = if s.ContextHandle != 0 {
             let st = STATE.read();
             st.engine.ports_meta().find_map(|(owner_pid, meta)| {
@@ -77,11 +77,7 @@ pub(super) fn capture_send_attrs(
         if let Some(found) = found_ctx {
             sec_override = Some(found);
         } else if !s.QoS.is_null()
-            && let Ok(qos) = base
-                .read_nested_in::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>(
-                    off + core::mem::offset_of!(ALPC_SECURITY_ATTR, QoS),
-                )
-                .and_then(|c| c.read())
+            && let Ok(qos) = s.nested_in(capture::fields::ALPC_SECURITY_ATTR_QOS).read()
         {
             sec_override = Some((None, qos.ImpersonationLevel.min(3), false));
         }
@@ -143,19 +139,14 @@ pub(super) fn capture_send_attrs(
     if (valid & ALPC_MESSAGE_HANDLE_ATTRIBUTE) != 0
         && let Some(off) = alpc_attr_offset(hdr.AllocatedAttributes, ALPC_MESSAGE_HANDLE_ATTRIBUTE)
     {
-        let h = base.read_at::<ALPC_HANDLE_ATTR>(off)?;
+        let h = base.capture_at::<ALPC_HANDLE_ATTR>(off)?;
         if (h.Flags & ALPC_HANDLEFLG_DUPLICATE_INDIRECT) != 0 {
             let count = (h.ObjectType as usize).min(16);
             if count > 0 && !h.Handle.is_null() {
                 let stride = core::mem::size_of::<ALPC_HANDLE_ATTR32>();
-                // SAFETY: `Handle` and `ObjectType` (count) come from the same
-                // caller `ALPC_HANDLE_ATTR` at `off`; `UserMode` reads are probed.
-                let arr_buf = unsafe {
-                    base.read_nested_in_buf(
-                        off + core::mem::offset_of!(ALPC_HANDLE_ATTR, Handle),
-                        count * stride,
-                    )
-                }?;
+                // SAFETY: `h.Handle` and `h.ObjectType` (count) come from the
+                // single captured `ALPC_HANDLE_ATTR` snapshot `h` (`SVC-4`).
+                let arr_buf = unsafe { h.nested_in_buf(h.Handle.cast(), count * stride) };
                 for i in 0..count {
                     let entry = match arr_buf.read_at::<ALPC_HANDLE_ATTR32>(i * stride) {
                         Ok(e) => e,
@@ -682,24 +673,22 @@ pub(crate) fn alpc_create_security_context(
     if security_attribute.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut attr = match security_attribute.read() {
+    let attr_cap = match security_attribute.capture() {
         Ok(a) => a,
         Err(st) => return st,
     };
-    let req_imp = if attr.QoS.is_null() {
+    let req_imp = if attr_cap.QoS.is_null() {
         nk_alpc::SECURITY_IMPERSONATION
     } else {
-        match security_attribute
-            .read_nested_in::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>(core::mem::offset_of!(
-                ALPC_SECURITY_ATTR,
-                QoS
-            ))
-            .and_then(|c| c.read())
+        match attr_cap
+            .nested_in(capture::fields::ALPC_SECURITY_ATTR_QOS)
+            .read()
         {
             Ok(qos) => qos.ImpersonationLevel.min(3),
             Err(st) => return st,
         }
     };
+    let mut attr = attr_cap.into_inner();
     // Capture caller's effective token and impersonation level ceiling so a
     // thread impersonating at `Anonymous` or `Identification` can never create
     // a security context claiming a higher impersonation level (`SEC-1`).

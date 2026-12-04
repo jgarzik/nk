@@ -149,6 +149,18 @@ impl_from_bytes_struct!(nk_ntabi::se::SID_AND_ATTRIBUTES {
     Attributes: u32,
 });
 
+impl_pod_struct!(nk_ntabi::se::TOKEN_OWNER {
+    Owner: *mut c_void,
+});
+
+impl_pod_struct!(nk_ntabi::se::TOKEN_PRIMARY_GROUP {
+    PrimaryGroup: *mut c_void,
+});
+
+impl_pod_struct!(nk_ntabi::se::TOKEN_DEFAULT_DACL {
+    DefaultDacl: *mut c_void,
+});
+
 impl_from_bytes_struct!(nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE {
     Length: u32,
     ImpersonationLevel: u32,

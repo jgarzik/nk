@@ -359,7 +359,7 @@ pub fn init() -> Result<(), &'static str> {
     };
     let mut port_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: kernel-mode call with valid stack-owned `OBJECT_ATTRIBUTES`.
-    let st = unsafe { crate::svc::nt::NtCreatePort(&raw mut port_h, &raw const oa, 256, 512, 0) };
+    let st = unsafe { crate::svc::zw::ZwCreatePort(&raw mut port_h, &raw const oa, 256, 512, 0) };
     if st != STATUS_SUCCESS {
         return Err("cannot create \\SeRmCommandPort");
     }
@@ -408,7 +408,7 @@ fn try_connect_lsa_port() {
     let mut max_len: u32 = 0;
     // SAFETY: kernel-mode call with valid stack-owned parameters.
     let st = unsafe {
-        crate::svc::nt::NtConnectPort(
+        crate::svc::zw::ZwConnectPort(
             &raw mut client_h,
             &raw const lsa_us,
             &raw mut qos,
@@ -451,7 +451,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
 
         // SAFETY: kernel-mode call with valid stack buffers.
         let st = unsafe {
-            crate::svc::nt::NtReplyWaitReceivePort(
+            crate::svc::zw::ZwReplyWaitReceivePort(
                 port_h,
                 &raw mut port_ctx,
                 reply_ptr,
@@ -492,7 +492,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                 let mut comm_h = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: kernel-mode accept/reject on valid `LPC_CONNECTION_REQUEST`.
                 let acc = unsafe {
-                    crate::svc::nt::NtAcceptConnectPort(
+                    crate::svc::zw::ZwAcceptConnectPort(
                         &raw mut comm_h,
                         core::ptr::null_mut(),
                         &raw const recv.header,

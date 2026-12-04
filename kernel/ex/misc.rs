@@ -197,14 +197,20 @@ pub fn raise_hard_error(
         }
     }
     let msg_str = if (unicode_string_parameter_mask & 1) != 0 && ps[0] != 0 {
-        parameters
-            .read_nested_in::<UNICODE_STRING>(0)
-            .and_then(|c| c.capture_unicode_string())
-            .ok()
-            .map(|u| {
-                let capped = &u[..u.len().min(256)];
-                String::from_utf16_lossy(capped)
-            })
+        // SAFETY: `unicode_string_parameter_mask` bit 0 designates `ps[0]` as a
+        // caller `*const UNICODE_STRING`; `capture_unicode_string` probes/fault-copies.
+        unsafe {
+            capture::CallerIn::<UNICODE_STRING>::new(
+                core::ptr::with_exposed_provenance(ps[0]),
+                parameters.mode(),
+            )
+        }
+        .capture_unicode_string()
+        .ok()
+        .map(|u| {
+            let capped = &u[..u.len().min(256)];
+            String::from_utf16_lossy(capped)
+        })
     } else if ps[0] != 0 && error_status as u32 == 0xC000_021A {
         // `STATUS_SYSTEM_PROCESS_TERMINATED` passes an `ANSI_STRING*` in `p0`.
         #[repr(C)]
@@ -221,23 +227,25 @@ pub fn raise_hard_error(
             _pad: u32,
             buffer: *const u8,
         });
-        parameters
-            .read_nested_in::<AnsiStr>(0)
-            .ok()
-            .and_then(|as_in| {
-                let s = as_in.read().ok()?;
-                let n = usize::from(s.length).min(256);
-                // SAFETY: `s.length` (`n`) and `s.buffer` come from the same
-                // caller `ANSI_STRING`; `UserMode` reads are probed.
-                unsafe {
-                    as_in
-                        .as_in_buf()
-                        .read_nested_in_buf(core::mem::offset_of!(AnsiStr, buffer), n)
-                }
-                .and_then(|b| b.capture_bytes(n))
+        // SAFETY: `STATUS_SYSTEM_PROCESS_TERMINATED` passes `*const ANSI_STRING`
+        // in `ps[0]`; `capture` probes and fault-copies for `UserMode`.
+        unsafe {
+            capture::CallerIn::<AnsiStr>::new(
+                core::ptr::with_exposed_provenance(ps[0]),
+                parameters.mode(),
+            )
+        }
+        .capture()
+        .ok()
+        .and_then(|s| {
+            let n = usize::from(s.length).min(256);
+            // SAFETY: `s.length` (`n`) and `s.buffer` come from the single
+            // captured `AnsiStr` snapshot `s` (`SVC-4`).
+            unsafe { s.nested_in_buf(s.buffer, n) }
+                .capture_bytes(n)
                 .ok()
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
-            })
+        })
     } else {
         None
     };

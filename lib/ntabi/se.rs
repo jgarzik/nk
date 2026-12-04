@@ -383,6 +383,36 @@ pub struct TOKEN_PRIVILEGES {
     pub Privileges: [LUID_AND_ATTRIBUTES; 1],
 }
 
+/// [`TOKEN_GROUPS`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_groups):
+/// count-prefixed array of [`SID_AND_ATTRIBUTES`] entries.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TOKEN_GROUPS {
+    pub GroupCount: u32,
+    pub Groups: [SID_AND_ATTRIBUTES; 1],
+}
+
+/// [`TOKEN_OWNER`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_owner).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TOKEN_OWNER {
+    pub Owner: *mut c_void,
+}
+
+/// [`TOKEN_PRIMARY_GROUP`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_primary_group).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TOKEN_PRIMARY_GROUP {
+    pub PrimaryGroup: *mut c_void,
+}
+
+/// [`TOKEN_DEFAULT_DACL`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_default_dacl).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TOKEN_DEFAULT_DACL {
+    pub DefaultDacl: *mut c_void,
+}
+
 /// [`TOKEN_ACCESS_INFORMATION`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_access_information):
 /// packed security snapshot used by `SeAccessCheckFromState` and
 /// `SeTokenFromAccessInformation`.
