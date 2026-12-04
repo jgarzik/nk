@@ -105,7 +105,7 @@ fn create_file_inner(
                 .write(Handle::from_u64(handle))
                 .and_then(|()| io_status_block.write_iosb(iosb));
             if let Err(status) = write {
-                let _ = crate::ob::handle::close(handle);
+                let _ = crate::ob::handle::close_for(handle, rq.handle_mode());
                 return Err(status);
             }
             Ok(result.status)
@@ -1827,7 +1827,7 @@ pub fn create_named_pipe_file(
         .write(Handle::from_u64(handle))
         .and_then(|()| io_status_block.write_iosb(iosb));
     if let Err(st) = write {
-        let _ = crate::ob::handle::close(handle);
+        let _ = crate::ob::handle::close_for(handle, rq.handle_mode());
         return Err(st);
     }
     Ok(result.status)

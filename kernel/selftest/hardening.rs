@@ -5594,6 +5594,39 @@ nk_harden_ss_end:
             }
             Ok(())
         })??;
+
+        // 5. Kernel-mode close of a protected user-table handle (e.g. a syscall
+        //    rollback raced by Ring 3 setting `ProtectFromClose`) must return
+        //    `STATUS_HANDLE_NOT_CLOSABLE` rather than bugchecking `0x93`.
+        with_attached_proc(b"h-pclose.exe", |_proc| -> Result<(), &'static str> {
+            let mut h = nk_ntabi::ob::Handle::NULL;
+            // SAFETY: local kernel-stack buffers while attached to the test user process.
+            let (st_open, st_protect, st_kclose) = unsafe {
+                let st_o =
+                    crate::svc::nt::NtCreateEvent(&raw mut h, 0x001F_0003, core::ptr::null(), 0, 0);
+                let mut flags = [0u8, 1u8]; // Inherit = 0, ProtectFromClose = 1
+                let st_p = crate::svc::nt::NtSetInformationObject(
+                    h,
+                    4, // ObjectHandleFlagInformation
+                    flags.as_ptr().cast(),
+                    2,
+                );
+                let st_kc = crate::ob::handle::close(h.as_u64());
+                flags[1] = 0;
+                let _ = crate::svc::nt::NtSetInformationObject(h, 4, flags.as_ptr().cast(), 2);
+                let _ = crate::ob::handle::close(h.as_u64());
+                (st_o, st_p, st_kc)
+            };
+            if st_open != STATUS_SUCCESS || st_protect != STATUS_SUCCESS {
+                return Err("failed to create/protect user-table handle for rollback test");
+            }
+            if st_kclose != nk_ntabi::status::STATUS_HANDLE_NOT_CLOSABLE {
+                return Err(
+                    "kernel close of protected user-table handle did not return STATUS_HANDLE_NOT_CLOSABLE",
+                );
+            }
+            Ok(())
+        })??;
         Ok(())
     }
 }

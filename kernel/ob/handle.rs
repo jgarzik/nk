@@ -1061,12 +1061,15 @@ pub unsafe fn close_in(
         }
         table.handles.close(index)
     };
+    let is_kernel_handle = handle & nk_ntabi::ob::KERNEL_HANDLE == nk_ntabi::ob::KERNEL_HANDLE;
     let body = match closed {
         Ok(Entry(body)) => body,
-        Err(HandleError::Protected) if mode == Mode::Kernel => crate::kd::bugcheck(format_args!(
-            "0x00000093 INVALID_KERNEL_HANDLE: kernel mode closed a handle protected \
+        Err(HandleError::Protected) if mode == Mode::Kernel && is_kernel_handle => {
+            crate::kd::bugcheck(format_args!(
+                "0x00000093 INVALID_KERNEL_HANDLE: kernel mode closed a handle protected \
                  from close (parameters {handle:#x}, 0, 0, 0)"
-        )),
+            ))
+        }
         Err(error) => return status(error),
     };
     // SAFETY: the entry held a reference, which this gives up, outside
