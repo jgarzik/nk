@@ -2755,12 +2755,26 @@ pub fn is_registered(index: u32) -> bool {
     HANDLERS.get(index as usize).is_some_and(Option::is_some)
 }
 
+/// Per-service one-shot bitmap so repeated Ring 3 calls to an unimplemented
+/// NT service cannot flood the serial console.
+const UNIMPL_LOG_WORDS: usize = SERVICE_COUNT.div_ceil(64);
+static UNIMPL_LOGGED: [core::sync::atomic::AtomicU64; UNIMPL_LOG_WORDS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; UNIMPL_LOG_WORDS];
+
+/// Record that unimplemented service `index` has been logged; returns `true`
+/// only on the first call for that service index.
+fn claim_unimplemented_log_slot(index: usize) -> bool {
+    let word = index / 64;
+    let bit = 1u64 << (index % 64);
+    (UNIMPL_LOGGED[word].fetch_or(bit, core::sync::atomic::Ordering::Relaxed) & bit) == 0
+}
+
 /// Dispatch NT service `index` with raw 64-bit argument slots.
 ///
 /// - `index >= SERVICE_COUNT` returns `STATUS_INVALID_SYSTEM_SERVICE`.
 /// - For `PreviousMode == UserMode` (unless `strict-svc=on`), an unimplemented
-///   service within range logs the call and returns `STATUS_NOT_IMPLEMENTED`
-///   (mirroring Windows, `SEC-3`).
+///   service within range logs once per service and returns
+///   `STATUS_NOT_IMPLEMENTED`.
 /// - For `PreviousMode == KernelMode` (or `strict-svc=on`), an unimplemented
 ///   service bugchecks naming the service.
 ///
@@ -2773,12 +2787,14 @@ pub unsafe fn dispatch(index: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> NTSTATUS
     };
     let Some(slot) = HANDLERS[index as usize] else {
         if capture::is_user(crate::ke::thread::ExGetPreviousMode()) && !kd::strict_svc() {
-            let pid = crate::ps::process::PsGetCurrentProcessId().addr();
-            kprintln!(
-                "svc: pid={pid} unimplemented user service {} (#{:#x}) -> STATUS_NOT_IMPLEMENTED",
-                entry.name,
-                index
-            );
+            if claim_unimplemented_log_slot(index as usize) {
+                let pid = crate::ps::process::PsGetCurrentProcessId().addr();
+                kprintln!(
+                    "svc: pid={pid} unimplemented user service {} (#{:#x}) -> STATUS_NOT_IMPLEMENTED (further occurrences suppressed)",
+                    entry.name,
+                    index
+                );
+            }
             return nk_ntabi::status::STATUS_NOT_IMPLEMENTED;
         }
         kd::bugcheck(format_args!(
@@ -2844,11 +2860,30 @@ pub fn self_test() -> Result<(), &'static str> {
         return Err("PreviousModeGuard drop did not restore KernelMode");
     }
     let zeros = [0usize; MAX_SYSCALL_ARGS];
-    // SAFETY: out-of-range index returns STATUS_INVALID_SYSTEM_SERVICE without
+    let unimpl_idx = HANDLERS
+        .iter()
+        .position(Option::is_none)
+        .ok_or("expected at least one unimplemented service slot for rate-limit check")?;
+    // SAFETY: out-of-range index returns STATUS_INVALID_SYSTEM_SERVICE and an
+    // unimplemented UserMode index returns STATUS_NOT_IMPLEMENTED without
     // invoking any service handler.
-    let oob = unsafe { dispatch(SERVICE_COUNT as u32, &zeros) };
+    let (oob, unimpl1, unimpl2) = unsafe {
+        let oob = dispatch(SERVICE_COUNT as u32, &zeros);
+        let _u = PreviousModeGuard::enter(USER_MODE);
+        let u1 = dispatch(unimpl_idx as u32, &zeros);
+        let u2 = dispatch(unimpl_idx as u32, &zeros);
+        (oob, u1, u2)
+    };
     if oob != STATUS_INVALID_SYSTEM_SERVICE {
         return Err("out-of-range service index did not return STATUS_INVALID_SYSTEM_SERVICE");
+    }
+    if unimpl1 != nk_ntabi::status::STATUS_NOT_IMPLEMENTED
+        || unimpl2 != nk_ntabi::status::STATUS_NOT_IMPLEMENTED
+    {
+        return Err("unimplemented UserMode service did not return STATUS_NOT_IMPLEMENTED");
+    }
+    if claim_unimplemented_log_slot(unimpl_idx) {
+        return Err("unimplemented UserMode service did not suppress duplicate log lines");
     }
     capture::self_test()?;
     // Unified `ob::open_by_name` + `ob::check_access` on a boot device's default SD
