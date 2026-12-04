@@ -58,10 +58,11 @@ pub struct Bcb {
     pub newest_lsn: AtomicI64,
     // Under the map's BCB mutex.
     pin_count: Cell<u32>,
-    /// Whether active pins on this BCB hold its resource, latched when
-    /// `pin_count` transitions `0 -> 1` so an attribute change while
-    /// pinned cannot unbalance pin and unpin.
-    uses_resource: AtomicBool,
+    /// Whether active single-BCB pins on this BCB hold its resource, latched
+    /// under `Scm.bcb_lock` on the `pin_count` `0 -> 1` transition so a
+    /// concurrent `CcSetAdditionalCacheAttributes` can never unbalance pin and
+    /// unpin.
+    uses_resource: Cell<bool>,
     /// VACB index (`NO_VACB` when unmapped), paired with `base_address` via
     /// Acquire/Release ordering so `take_dirty_run` can read them race-free (`CC-3`).
     vacb: AtomicUsize,
@@ -509,8 +510,6 @@ fn pin_file_data(
         return Ok(None);
     };
     within_view(&v, offset, length, routine);
-    let stream_uses_resource = uses_resource(scm);
-    let want_resource = how != Use::ReadOnly && stream_uses_resource;
     // A new BCB of a pinned metadata stream covers whole pages, within
     // the view.
     let whole_pages = how == Use::ReadWrite
@@ -537,9 +536,7 @@ fn pin_file_data(
             oldest_lsn: AtomicI64::new(0),
             newest_lsn: AtomicI64::new(0),
             pin_count: Cell::new(0),
-            // Stream-level property (never cleared by a `Use::ReadOnly` `Obcb`
-            // reader, which tracks its own `holds_resource = false` flag).
-            uses_resource: AtomicBool::new(stream_uses_resource),
+            uses_resource: Cell::new(false),
             vacb: AtomicUsize::new(NO_VACB),
             base_address: AtomicUsize::new(0),
             scm,
@@ -576,15 +573,13 @@ fn pin_file_data(
         let b = unsafe { &*bcb };
         let prev = b.pin_count.get();
         b.pin_count.set(prev + 1);
-        // Latch `uses_resource` strictly on the `0 -> 1` pin transition so a
-        // concurrent `CcSetAdditionalCacheAttributes` while `pin_count > 0`
-        // cannot flip `uses_resource` under an active pinner and cause
-        // `RESOURCE_NOT_OWNED` in `CcUnpinData`.
+        // Sample `MODIFIED_WRITE_DISABLED` once inside `bcb_lock` and latch
+        // `b.uses_resource` on the `0 -> 1` pin transition so every single-BCB
+        // pin (`how != Use::ReadOnly`) agrees with `CcUnpinData`.
         if prev == 0 {
-            b.uses_resource
-                .store(stream_uses_resource, Ordering::Release);
+            b.uses_resource.set(uses_resource(scm));
         }
-        let takes_resource = want_resource && b.uses_resource.load(Ordering::Acquire);
+        let takes_resource = how != Use::ReadOnly && b.uses_resource.get();
         let extra = if b.vacb.load(Ordering::Relaxed) == NO_VACB {
             b.base_address
                 .store(v.va - (offset - b.file_offset) as usize, Ordering::Relaxed);
@@ -757,12 +752,14 @@ unsafe extern "C" fn nk_cc_pin_read(
         let bcb_out = stack_argument(&*context, 4) as *mut usize;
         let buffer_out = stack_argument(&*context, 5) as *mut usize;
         let scm = cached(file, "CcPinRead");
-        let how = if uses_resource(scm) {
-            Use::ReadWrite
-        } else {
-            Use::ReadOnly
-        };
-        let r = pin_range_any(scm, read_offset(offset), length, flags, how, "CcPinRead");
+        let r = pin_range_any(
+            scm,
+            read_offset(offset),
+            length,
+            flags,
+            Use::ReadWrite,
+            "CcPinRead",
+        );
         match or_raise(context, r) {
             Some((handle, buffer)) => {
                 bcb_out.write(handle);
@@ -855,17 +852,12 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
                 "CcPinMappedData was given {old_handle:#x}, which is not a mapping"
             ));
         }
-        let how = if uses_resource(scm) {
-            Use::ReadWrite
-        } else {
-            Use::ReadOnly
-        };
         let r = pin_range_any(
             scm,
             read_offset(offset),
             length,
             flags,
-            how,
+            Use::ReadWrite,
             "CcPinMappedData",
         );
         match or_raise(context, r) {
@@ -1093,9 +1085,13 @@ pub unsafe extern "C" fn CcUnpinData(bcb: *mut c_void) {
         },
         Handle::Bcb => {
             let release_resource = {
-                // SAFETY: `bcb` is a live BCB handle; borrow ends before `unpin`.
-                let b = unsafe { bcb_of(bcb.addr(), "CcUnpinData") };
-                b.uses_resource.load(Ordering::Acquire)
+                // SAFETY: `bcb` is a live BCB handle naming its live `Scm`;
+                // borrow ends before `unpin`.
+                let (b, scm) = unsafe {
+                    let b = bcb_of(bcb.addr(), "CcUnpinData");
+                    (b, &*b.scm)
+                };
+                scm.with_bcbs(|_, _| b.uses_resource.get())
             };
             // SAFETY: `bcb` is a live BCB handle owned by this unpin.
             unsafe { unpin(bcb.cast::<Bcb>(), release_resource) };
@@ -1385,8 +1381,8 @@ pub fn take_dirty_run(
     most: u64,
     on_take: impl FnOnce(u64, u64),
 ) -> Option<DirtyRun> {
-    let want_resource = uses_resource(scm);
     let run = scm.with_bcbs(|bcbs, _| {
+        let want_resource = uses_resource(scm);
         // SAFETY: BCBs on the list are live under the mutex.
         let entries: alloc::vec::Vec<Entry> =
             bcbs.iter().map(|&b| unsafe { (*b).entry() }).collect();
@@ -1405,7 +1401,10 @@ pub fn take_dirty_run(
             let b = unsafe { &*ptr };
             let prev = b.pin_count.get();
             b.pin_count.set(prev + 1);
-            taken.push((ptr, want_resource, 0, 0));
+            if prev == 0 {
+                b.uses_resource.set(want_resource);
+            }
+            taken.push((ptr, b.uses_resource.get(), 0, 0));
         }
         on_take(start, stop);
         Some(DirtyRun {
