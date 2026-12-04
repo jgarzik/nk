@@ -228,9 +228,55 @@ pub struct Fault {
 /// caller: the ranges are checked to be the requestor's, or are the
 /// kernel's own.
 pub unsafe fn copy(to: *mut u8, from: *const u8, len: usize) -> Result<(), Fault> {
+    debug_assert!(
+        crate::ke::irql::current() <= nk_ntabi::pcr::APC_LEVEL
+            && crate::ke::spinlock::held_depth() == 0,
+        "mm::user::copy called at raised IRQL or while holding a spin lock"
+    );
     // SAFETY: per the contract.
     unsafe { crate::arch::seh::fault_copy(to, from, len) }
         .map_err(|(address, access)| Fault { address, access })
+}
+
+/// Fault-protected write of a padding-free [`IntoBytes`](crate::svc::pod::IntoBytes)
+/// value to user memory (`ARCH-9`, `SVC-1`).
+///
+/// # Safety
+/// `dst` must lie in the caller's user address range.
+pub unsafe fn write_pod<T: crate::svc::pod::IntoBytes>(
+    dst: *mut T,
+    value: &T,
+) -> Result<(), Fault> {
+    // SAFETY: `T: IntoBytes` guarantees zero uninitialized padding bytes in `value`.
+    unsafe {
+        copy(
+            dst.cast::<u8>(),
+            core::ptr::from_ref(value).cast::<u8>(),
+            core::mem::size_of::<T>(),
+        )
+    }
+}
+
+/// Fault-protected read of a [`FromBytes`](crate::svc::pod::FromBytes) value
+/// from user memory (`SVC-1`).
+///
+/// # Safety
+/// `src` must lie in the caller's user address range.
+#[allow(dead_code)]
+pub unsafe fn read_pod<T: crate::svc::pod::FromBytes>(src: *const T) -> Result<T, Fault> {
+    let mut slot = core::mem::MaybeUninit::<T>::uninit();
+    // SAFETY: `slot` is kernel stack storage of `size_of::<T>()` bytes; `src`
+    // is fault-protected by `copy`.
+    unsafe {
+        copy(
+            slot.as_mut_ptr().cast::<u8>(),
+            src.cast::<u8>(),
+            core::mem::size_of::<T>(),
+        )
+    }?;
+    // SAFETY: `copy` initialized all `size_of::<T>()` bytes and `T: FromBytes`
+    // guarantees every bit pattern is valid.
+    Ok(unsafe { slot.assume_init() })
 }
 
 // ---- tests --------------------------------------------------------------

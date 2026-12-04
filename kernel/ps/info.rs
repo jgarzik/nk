@@ -1374,6 +1374,12 @@ pub fn create_thread_ex(
         value: usize,
         return_length: *mut usize,
     }
+    crate::impl_pod_struct!(PsAttribute {
+        attribute: usize,
+        size: usize,
+        value: usize,
+        return_length: *mut usize,
+    });
 
     let mode = thread_handle.mode();
     let oa = match object_attributes.capture_oa() {

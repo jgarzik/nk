@@ -10,6 +10,7 @@
 //! - NK never creates a Rust reference (`&T` / `&mut T`) into user memory and
 //!   never touches user memory while holding a spin lock.
 
+use super::pod::{FromBytes, IntoBytes};
 use crate::ke::thread;
 use crate::mm::user::{self, USER_PROBE_ADDRESS};
 use alloc::vec::Vec;
@@ -88,7 +89,7 @@ pub fn probe_write(addr: usize, len: usize, align: usize, mode: i8) -> Result<()
 ///
 /// # Safety
 /// For `KernelMode`, `ptr` must be null or valid for reading `size_of::<T>()` bytes.
-pub unsafe fn read<T: Copy>(ptr: *const T, mode: i8) -> Result<T, NTSTATUS> {
+pub unsafe fn read<T: FromBytes>(ptr: *const T, mode: i8) -> Result<T, NTSTATUS> {
     if ptr.is_null() {
         return Err(STATUS_ACCESS_VIOLATION);
     }
@@ -116,7 +117,7 @@ pub unsafe fn read<T: Copy>(ptr: *const T, mode: i8) -> Result<T, NTSTATUS> {
 /// # Safety
 /// For `KernelMode`, `ptr` must be null or valid for reading `size_of::<T>()` bytes.
 #[allow(dead_code)]
-pub unsafe fn read_aligned<T: Copy>(ptr: *const T, mode: i8) -> Result<T, NTSTATUS> {
+pub unsafe fn read_aligned<T: FromBytes>(ptr: *const T, mode: i8) -> Result<T, NTSTATUS> {
     if is_user(mode) {
         probe_read(ptr.addr(), size_of::<T>(), align_of::<T>(), mode)?;
     }
@@ -130,7 +131,7 @@ pub unsafe fn read_aligned<T: Copy>(ptr: *const T, mode: i8) -> Result<T, NTSTAT
 ///
 /// # Safety
 /// For `KernelMode`, `ptr` must be null or valid for writing `size_of::<T>()` bytes.
-pub unsafe fn write<T: Copy>(ptr: *mut T, value: T, mode: i8) -> Result<(), NTSTATUS> {
+pub unsafe fn write<T: IntoBytes>(ptr: *mut T, value: T, mode: i8) -> Result<(), NTSTATUS> {
     if ptr.is_null() {
         return Err(STATUS_ACCESS_VIOLATION);
     }
@@ -156,7 +157,7 @@ pub unsafe fn write<T: Copy>(ptr: *mut T, value: T, mode: i8) -> Result<(), NTST
 /// # Safety
 /// For `KernelMode`, `ptr` must be valid for writing `size_of::<T>()` bytes.
 #[allow(dead_code)]
-pub unsafe fn write_aligned<T: Copy>(ptr: *mut T, value: T, mode: i8) -> Result<(), NTSTATUS> {
+pub unsafe fn write_aligned<T: IntoBytes>(ptr: *mut T, value: T, mode: i8) -> Result<(), NTSTATUS> {
     if is_user(mode) {
         probe_read(ptr.addr(), size_of::<T>(), align_of::<T>(), mode)?;
     }
@@ -177,7 +178,7 @@ pub unsafe fn write_aligned<T: Copy>(ptr: *mut T, value: T, mode: i8) -> Result<
 ///   with a fresh struct literal whose padding bytes may be uninitialized.
 /// - For `KernelMode`, `ptr` must be valid for writing `size_of::<T>()` bytes.
 #[allow(dead_code)]
-pub unsafe fn write_zeroed<T: Copy>(
+pub unsafe fn write_zeroed<T: FromBytes>(
     ptr: *mut T,
     init: impl FnOnce(&mut T),
     mode: i8,
@@ -609,7 +610,7 @@ impl<T> CallerIn<T> {
     }
 }
 
-impl<T: Copy> CallerIn<T> {
+impl<T: FromBytes> CallerIn<T> {
     /// Fault-protected read of `T` from caller memory.
     #[inline]
     pub fn read(self) -> Result<T, NTSTATUS> {
@@ -775,7 +776,7 @@ impl<T> CallerOut<T> {
     }
 }
 
-impl<T: Copy> CallerOut<T> {
+impl<T: IntoBytes> CallerOut<T> {
     /// Fault-protected write of `value` to caller memory.
     #[inline]
     pub fn write(self, value: T) -> Result<(), NTSTATUS> {
@@ -918,26 +919,28 @@ impl<T> CallerInOut<T> {
     /// Read a nested `*const U` pointer field at `ptr_offset` inside `T` and
     /// wrap it as a `CallerIn<U>` bound to the same `PreviousMode`.
     #[inline]
-    pub fn read_nested_in<U>(self, ptr_offset: usize) -> Result<CallerIn<U>, NTSTATUS> {
+    pub fn read_nested_in<U: 'static>(self, ptr_offset: usize) -> Result<CallerIn<U>, NTSTATUS> {
         self.as_in_buf().read_nested_in(ptr_offset)
     }
 
     /// Fault-protected write of `U` at `byte_offset` bytes inside `T`
     /// (bounds-checked against `size_of::<T>()` in every mode).
     #[inline]
-    pub fn write_at<U: Copy>(self, byte_offset: usize, value: U) -> Result<(), NTSTATUS> {
+    pub fn write_at<U: IntoBytes>(self, byte_offset: usize, value: U) -> Result<(), NTSTATUS> {
         self.as_out().as_out_buf().write_at(byte_offset, value)
     }
 }
 
-impl<T: Copy> CallerInOut<T> {
+impl<T: FromBytes> CallerInOut<T> {
     /// Fault-protected read of `T` from caller memory.
     #[inline]
     pub fn read(self) -> Result<T, NTSTATUS> {
         // SAFETY: `CallerInOut` invariant for kernel; rejects null and probes/fault-copies for user.
         unsafe { read(self.ptr, self.mode) }
     }
+}
 
+impl<T: IntoBytes> CallerInOut<T> {
     /// Fault-protected write of `value` to caller memory.
     #[inline]
     pub fn write(self, value: T) -> Result<(), NTSTATUS> {
@@ -1187,7 +1190,7 @@ impl CallerInBuf {
     /// Read a nested `*const U` pointer stored at `ptr_offset` in this buffer
     /// and wrap it as a `CallerIn<U>` bound to the same `PreviousMode`.
     #[inline]
-    pub fn read_nested_in<U>(self, ptr_offset: usize) -> Result<CallerIn<U>, NTSTATUS> {
+    pub fn read_nested_in<U: 'static>(self, ptr_offset: usize) -> Result<CallerIn<U>, NTSTATUS> {
         let raw = self.read_at::<*const U>(ptr_offset)?;
         Ok(CallerIn {
             ptr: raw,
@@ -1221,7 +1224,7 @@ impl CallerInBuf {
     /// Read a nested `*mut U` pointer stored at `ptr_offset` in this buffer
     /// and wrap it as a `CallerOut<U>` bound to the same `PreviousMode`.
     #[inline]
-    pub fn read_nested_out<U>(self, ptr_offset: usize) -> Result<CallerOut<U>, NTSTATUS> {
+    pub fn read_nested_out<U: 'static>(self, ptr_offset: usize) -> Result<CallerOut<U>, NTSTATUS> {
         let raw = self.read_at::<*mut U>(ptr_offset)?;
         Ok(CallerOut {
             ptr: raw,
@@ -1296,14 +1299,14 @@ impl CallerInBuf {
 
     /// Fault-protected read of `T` at offset 0 (bounds-checked against `self.len_checked()`).
     #[inline]
-    pub fn read<T: Copy>(self) -> Result<T, NTSTATUS> {
+    pub fn read<T: FromBytes>(self) -> Result<T, NTSTATUS> {
         self.read_at(0)
     }
 
     /// Fault-protected read of `T` at `byte_offset` bytes from the base pointer
     /// (bounds-checked against `self.len_checked()` in every mode).
     #[inline]
-    pub fn read_at<T: Copy>(self, byte_offset: usize) -> Result<T, NTSTATUS> {
+    pub fn read_at<T: FromBytes>(self, byte_offset: usize) -> Result<T, NTSTATUS> {
         let avail = self.len?;
         if self.ptr.is_null() {
             return Err(STATUS_ACCESS_VIOLATION);
@@ -1383,14 +1386,14 @@ impl CallerOutBuf {
 
     /// Fault-protected write of `T` at offset 0 (bounds-checked against `self.len`).
     #[inline]
-    pub fn write<T: Copy>(self, value: T) -> Result<(), NTSTATUS> {
+    pub fn write<T: IntoBytes>(self, value: T) -> Result<(), NTSTATUS> {
         self.write_at(0, value)
     }
 
     /// Fault-protected write of `T` at `byte_offset` bytes from the base pointer
     /// (bounds-checked against `self.len` in every mode).
     #[inline]
-    pub fn write_at<T: Copy>(self, byte_offset: usize, value: T) -> Result<(), NTSTATUS> {
+    pub fn write_at<T: IntoBytes>(self, byte_offset: usize, value: T) -> Result<(), NTSTATUS> {
         let avail = self.len?;
         if self.ptr.is_null() {
             return Err(STATUS_ACCESS_VIOLATION);
@@ -1529,25 +1532,25 @@ impl CallerInOutBuf {
 
     /// Fault-protected read of `T` at offset 0.
     #[inline]
-    pub fn read<T: Copy>(self) -> Result<T, NTSTATUS> {
+    pub fn read<T: FromBytes>(self) -> Result<T, NTSTATUS> {
         self.as_in_buf().read()
     }
 
     /// Fault-protected write of `T` at offset 0.
     #[inline]
-    pub fn write<T: Copy>(self, value: T) -> Result<(), NTSTATUS> {
+    pub fn write<T: IntoBytes>(self, value: T) -> Result<(), NTSTATUS> {
         self.as_out_buf().write(value)
     }
 
     /// Fault-protected read of `T` at `byte_offset` bytes from the base pointer.
     #[inline]
-    pub fn read_at<T: Copy>(self, byte_offset: usize) -> Result<T, NTSTATUS> {
+    pub fn read_at<T: FromBytes>(self, byte_offset: usize) -> Result<T, NTSTATUS> {
         self.as_in_buf().read_at(byte_offset)
     }
 
     /// Fault-protected write of `T` at `byte_offset` bytes from the base pointer.
     #[inline]
-    pub fn write_at<T: Copy>(self, byte_offset: usize, value: T) -> Result<(), NTSTATUS> {
+    pub fn write_at<T: IntoBytes>(self, byte_offset: usize, value: T) -> Result<(), NTSTATUS> {
         self.as_out_buf().write_at(byte_offset, value)
     }
 
@@ -1670,15 +1673,15 @@ pub fn self_test() -> Result<(), &'static str> {
         let oa_ptr = unsafe { base.add(0x140).cast::<OBJECT_ATTRIBUTES>() };
         // SAFETY: mapped user page.
         unsafe {
-            write(
+            write_zeroed(
                 oa_ptr,
-                OBJECT_ATTRIBUTES {
-                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-                    RootDirectory: core::ptr::null_mut(),
-                    ObjectName: us_ptr.cast_const(),
-                    Attributes: 0x40 | OBJ_KERNEL_HANDLE,
-                    SecurityDescriptor: core::ptr::null_mut(),
-                    SecurityQualityOfService: core::ptr::null_mut(),
+                |oa| {
+                    oa.Length = size_of::<OBJECT_ATTRIBUTES>() as u32;
+                    oa.RootDirectory = core::ptr::null_mut();
+                    oa.ObjectName = us_ptr.cast_const();
+                    oa.Attributes = 0x40 | OBJ_KERNEL_HANDLE;
+                    oa.SecurityDescriptor = core::ptr::null_mut();
+                    oa.SecurityQualityOfService = core::ptr::null_mut();
                 },
                 USER_MODE,
             )

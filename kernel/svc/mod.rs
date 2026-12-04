@@ -20,6 +20,7 @@
 #![allow(non_snake_case)]
 
 pub mod capture;
+pub mod pod;
 pub mod shadow;
 
 use crate::export::State;

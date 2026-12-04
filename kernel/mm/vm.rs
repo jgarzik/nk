@@ -1571,6 +1571,10 @@ pub fn query_virtual_memory(
                 va: u64,
                 attrs: u64,
             }
+            crate::impl_pod_struct!(WsExEntry {
+                va: u64,
+                attrs: u64,
+            });
             let entry_sz = size_of::<WsExEntry>();
             if memory_information_length < entry_sz
                 || !memory_information_length.is_multiple_of(entry_sz)

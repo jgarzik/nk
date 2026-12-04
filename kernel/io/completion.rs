@@ -45,6 +45,14 @@ const _: () = {
     assert!(core::mem::offset_of!(FileIoCompletionInformation, information) == 24);
 };
 
+crate::impl_pod_struct!(FileIoCompletionInformation {
+    key_context: *mut c_void,
+    apc_context: *mut c_void,
+    status: NTSTATUS,
+    _pad: u32,
+    information: usize,
+});
+
 impl FileIoCompletionInformation {
     pub const ZERO: Self = Self {
         key_context: core::ptr::null_mut(),

@@ -83,6 +83,32 @@ const _: () = {
     assert!(size_of::<PsAttribute>() == 32);
 };
 
+crate::impl_pod_struct!(PsCreateInfo {
+    size: usize,
+    state: u32,
+    _pad0: u32,
+    output_flags: u32,
+    additional_file_access: u32,
+    file_handle: *mut c_void,
+    section_handle: *mut c_void,
+    user_process_parameters_native: u64,
+    user_process_parameters_wow64: u32,
+    current_parameter_flags: u32,
+    peb_address_native: u64,
+    peb_address_wow64: u32,
+    _pad1: u32,
+    manifest_address: u64,
+    manifest_size: u32,
+    _pad2: u32,
+});
+
+crate::impl_pod_struct!(PsAttribute {
+    attribute: usize,
+    size: usize,
+    value: usize,
+    return_length: *mut usize,
+});
+
 /// Captured `RTL_USER_PROCESS_PARAMETERS` strings and environment from caller.
 pub struct CapturedParams {
     pub image_path: Vec<u16>,

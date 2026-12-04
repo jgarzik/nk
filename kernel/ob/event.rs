@@ -1134,6 +1134,12 @@ pub(crate) fn query_mutant(
         abandoned_state: u8,
         _pad: [u8; 2],
     }
+    crate::impl_pod_struct!(MutantBasicInformation {
+        current_count: i32,
+        owned_by_caller: u8,
+        abandoned_state: u8,
+        _pad: [u8; 2],
+    });
     let needed = size_of::<MutantBasicInformation>() as u32;
     let mode = info.mode();
     if info_len < needed {

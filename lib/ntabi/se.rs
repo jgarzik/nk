@@ -206,6 +206,7 @@ pub struct LUID_AND_ATTRIBUTES {
 /// [`PRIVILEGE_SET`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_privilege_set):
 /// a count, a control word and that many privileges; one is declared.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PRIVILEGE_SET {
     pub PrivilegeCount: u32,
     pub Control: u32,

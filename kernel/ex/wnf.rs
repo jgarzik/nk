@@ -61,6 +61,16 @@ const _: () = {
     assert!(size_of::<WnfDeliveryDescriptor>() == 48);
 };
 
+crate::impl_pod_struct!(WnfDeliveryDescriptor {
+    subscription_id: u64,
+    state_name: u64,
+    change_stamp: u32,
+    state_data_size: u32,
+    event_mask: u32,
+    type_id: [u8; 16],
+    state_data_offset: u32,
+});
+
 struct DynWnfState {
     name: u64,
     owner_pid: u64,

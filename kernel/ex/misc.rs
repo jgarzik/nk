@@ -215,6 +215,12 @@ pub fn raise_hard_error(
             _pad: u32,
             buffer: *const u8,
         }
+        crate::impl_pod_struct!(AnsiStr {
+            length: u16,
+            max_length: u16,
+            _pad: u32,
+            buffer: *const u8,
+        });
         parameters
             .read_nested_in::<AnsiStr>(0)
             .ok()

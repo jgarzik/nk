@@ -482,6 +482,12 @@ struct KContinueArgument {
     reserved: [u64; 2],
 }
 
+crate::impl_pod_struct!(KContinueArgument {
+    continue_type: u32,
+    continue_flags: u32,
+    reserved: [u64; 2],
+});
+
 const KCONTINUE_APC: u32 = 1;
 const KCONTINUE_FLAG_TEST_ALERT: u32 = 0x1;
 
@@ -796,12 +802,11 @@ pub fn raise_exception(
                 size_of::<CONTEXT>(),
             )
             .is_ok()
-            && crate::mm::user::copy(
+            && crate::mm::user::write_pod(
                 core::ptr::with_exposed_provenance_mut(
                     (new_rsp + USER_FRAME_EXTRA_OFFSET) as usize,
                 ),
-                (&raw const exc).cast::<u8>(),
-                size_of::<EXCEPTION_RECORD>(),
+                &exc,
             )
             .is_ok()
     };
@@ -1445,12 +1450,11 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
                 size_of::<CONTEXT>(),
             )
             .is_ok()
-            && crate::mm::user::copy(
+            && crate::mm::user::write_pod(
                 core::ptr::with_exposed_provenance_mut(
                     (new_rsp + USER_FRAME_EXTRA_OFFSET) as usize,
                 ),
-                (&raw const exc).cast::<u8>(),
-                size_of::<EXCEPTION_RECORD>(),
+                &exc,
             )
             .is_ok()
     };

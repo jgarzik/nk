@@ -117,6 +117,59 @@ struct JobAssociateCompletionPort {
     completion_port: *mut c_void,
 }
 
+crate::impl_pod_struct!(JobBasicAccounting {
+    total_user_time: i64,
+    total_kernel_time: i64,
+    this_period_total_user_time: i64,
+    this_period_total_kernel_time: i64,
+    total_page_fault_count: u32,
+    total_processes: u32,
+    active_processes: u32,
+    total_terminated_processes: u32,
+});
+
+crate::impl_pod_struct!(JobBasicLimits {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    _pad0: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    _pad1: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+});
+
+crate::impl_pod_struct!(IoCounters {
+    read_op: u64,
+    write_op: u64,
+    other_op: u64,
+    read_bytes: u64,
+    write_bytes: u64,
+    other_bytes: u64,
+});
+
+crate::impl_pod_struct!(JobBasicAndIoAccounting {
+    basic: JobBasicAccounting,
+    io: IoCounters,
+});
+
+crate::impl_pod_struct!(JobExtendedLimits {
+    basic: JobBasicLimits,
+    io: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+});
+
+crate::impl_pod_struct!(JobAssociateCompletionPort {
+    completion_key: *mut c_void,
+    completion_port: *mut c_void,
+});
+
 const _: () = {
     assert!(size_of::<JobBasicAccounting>() == 48);
     assert!(size_of::<JobBasicLimits>() == 64);

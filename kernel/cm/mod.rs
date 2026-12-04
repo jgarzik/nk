@@ -2056,6 +2056,14 @@ struct KeyValueEntry {
     _pad: u32,
 }
 
+crate::impl_pod_struct!(KeyValueEntry {
+    value_name: *mut UNICODE_STRING,
+    data_length: u32,
+    data_offset: u32,
+    value_type: u32,
+    _pad: u32,
+});
+
 /// [`NtQueryMultipleValueKey`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntquerymultiplevaluekey):
 /// query multiple named values of `key_handle` in a single call, packing data
 /// 4-byte-aligned into `value_buffer`.

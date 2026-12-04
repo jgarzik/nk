@@ -836,6 +836,15 @@ pub fn set_timer_ex(
         tolerable_delay: u32,
         previous_state: *mut u8,
     }
+    crate::impl_pod_struct!(TimerSetCoalescableInfo {
+        due_time: i64,
+        apc_routine: *mut c_void,
+        apc_context: *mut c_void,
+        wake_context: *mut c_void,
+        period: u32,
+        tolerable_delay: u32,
+        previous_state: *mut u8,
+    });
     if timer_set_information_class != 0 {
         return STATUS_INVALID_INFO_CLASS;
     }
@@ -1220,6 +1229,7 @@ struct WorkerFactoryBasicInformation {
     waiting_worker_count: u32,
     total_worker_count: u32,
     release_count: u32,
+    _pad_align: u32,
     infinite_wait_goal: i64,
     start_routine: *mut c_void,
     start_parameter: *mut c_void,
@@ -1229,6 +1239,36 @@ struct WorkerFactoryBasicInformation {
     last_thread_creation_status: NTSTATUS,
     _pad1: u32,
 }
+
+crate::impl_pod_struct!(WorkerFactoryBasicInformation {
+    timeout: i64,
+    retry_timeout: i64,
+    idle_timeout: i64,
+    paused: u8,
+    timer_set: u8,
+    queued_to_ex_worker: u8,
+    may_create: u8,
+    create_in_progress: u8,
+    inserted_into_queue: u8,
+    shutdown: u8,
+    _pad0: u8,
+    binding_count: u32,
+    thread_minimum: u32,
+    thread_maximum: u32,
+    pending_worker_count: u32,
+    waiting_worker_count: u32,
+    total_worker_count: u32,
+    release_count: u32,
+    _pad_align: u32,
+    infinite_wait_goal: i64,
+    start_routine: *mut c_void,
+    start_parameter: *mut c_void,
+    process_id: *mut c_void,
+    stack_reserve: usize,
+    stack_commit: usize,
+    last_thread_creation_status: NTSTATUS,
+    _pad1: u32,
+});
 
 /// `NtQueryInformationWorkerFactory`: supports `WorkerFactoryBasicInformation` (7).
 pub fn query_information_worker_factory(
@@ -1280,6 +1320,7 @@ pub fn query_information_worker_factory(
         waiting_worker_count: wf.waiting_workers.load(Ordering::Acquire),
         total_worker_count: wf.total_workers.load(Ordering::Acquire),
         release_count: wf.release_count.load(Ordering::Acquire),
+        _pad_align: 0,
         infinite_wait_goal: 0,
         start_routine: core::ptr::with_exposed_provenance_mut(wf.start_routine as usize),
         start_parameter: core::ptr::with_exposed_provenance_mut(wf.start_param as usize),
@@ -1451,6 +1492,13 @@ struct WorkerFactoryDeferredWork {
     alpc_send_message_flags: u32,
     flags: u32,
 }
+
+crate::impl_pod_struct!(WorkerFactoryDeferredWork {
+    alpc_send_message: *const nk_ntabi::alpc::PORT_MESSAGE,
+    alpc_send_message_port: *mut c_void,
+    alpc_send_message_flags: u32,
+    flags: u32,
+});
 
 /// `NtWaitForWorkViaWorkerFactory`: block a worker thread until packets arrive
 /// on the worker factory's I/O completion port, a release token is posted via
