@@ -285,6 +285,36 @@ pub unsafe fn wait_objects(
     }
 }
 
+/// Attempt to satisfy a `WaitAll` under the held sorted object locks.
+///
+/// # Safety
+/// Every pointer in `objects` is a live dispatcher header whose `ObjectLock` is
+/// currently held by `me`.
+unsafe fn satisfy_wait_all(
+    register: &nk_ke::WaitRegister,
+    objects: &[*mut DISPATCHER_HEADER],
+    me: *mut thread::Thread,
+) {
+    // SAFETY: per caller contract, every object lock is held.
+    unsafe {
+        let abandoned = objects
+            .iter()
+            .any(|&object| object::is_abandoned_mutant(object));
+        let st = if abandoned {
+            nk_ntabi::status::STATUS_ABANDONED_WAIT_0 as u32
+        } else {
+            STATUS_SUCCESS
+        };
+        // Claim the wait register BEFORE consuming any object so a concurrent
+        // APC, alert, or termination claim never leaves objects silently taken.
+        if register.claim(st).is_some() {
+            for &object in objects {
+                let _ = object::take(object, me);
+            }
+        }
+    }
+}
+
 /// Wait on several objects in explicit `wait_mode` (`KERNEL_MODE` or
 /// `USER_MODE`) and `alertable` flag.
 ///
@@ -381,16 +411,7 @@ pub unsafe fn wait_objects_as(
                     *lock = Some(ObjectLock::take_sorted(objects[index]));
                 }
                 if objects.iter().all(|&object| object::available(object, me)) {
-                    let mut abandoned = false;
-                    for &object in objects {
-                        abandoned |= object::take(object, me);
-                    }
-                    let st = if abandoned {
-                        nk_ntabi::status::STATUS_ABANDONED_WAIT_0 as u32
-                    } else {
-                        STATUS_SUCCESS
-                    };
-                    let _ = register.claim(st);
+                    satisfy_wait_all(register, objects, me);
                 } else if deadline != Some(0) {
                     for (index, &object) in objects.iter().enumerate() {
                         let block = blocks.add(index);
@@ -1709,6 +1730,28 @@ mod embedded_tests {
         };
         if status != nk_ntabi::status::STATUS_INVALID_PARAMETER {
             return Err("a wait for all of the same object twice was not refused");
+        }
+        // If an APC/alert wins the WaitRegister before WaitAll claims it,
+        // WaitAll must not consume any of the waited objects.
+        init_events();
+        set_event(0);
+        set_event(1);
+        let reg = nk_ke::WaitRegister::new();
+        reg.begin();
+        let _ = reg.claim(STATUS_KERNEL_APC);
+        let objs: [*mut DISPATCHER_HEADER; 2] = [EVENTS[0].ptr().cast(), EVENTS[1].ptr().cast()];
+        // SAFETY: static initialized events locked in address order while testing satisfy_wait_all.
+        unsafe {
+            let mut order = [0usize, 1usize];
+            if objs[1].addr() < objs[0].addr() {
+                order.swap(0, 1);
+            }
+            let _l0 = ObjectLock::take_sorted(objs[order[0]]);
+            let _l1 = ObjectLock::take_sorted(objs[order[1]]);
+            satisfy_wait_all(&reg, &objs, thread::current());
+        }
+        if states() != 0b11 {
+            return Err("wait for all consumed objects after losing the wait register");
         }
         Ok(())
     }
