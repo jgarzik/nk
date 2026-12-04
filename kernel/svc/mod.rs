@@ -751,160 +751,160 @@ macro_rules! register_services {
 
 register_services! {
     // Registry (`kernel/cm`)
-    typed Implemented, NtCreateKey => crate::cm::create_key, ZwCreateKey(
-        key_handle: *mut Handle => CallerOut<Handle>,
+    req Implemented, NtCreateKey => crate::cm::create_key, ZwCreateKey(
+        key_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         title_index: u32,
-        class: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        class: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
         create_options: u32,
-        disposition: *mut u32 => CallerOut<u32>,
+        disposition: *mut u32 => UserOut<'_, u32>,
     );
-    safe Implemented, NtDeleteKey => crate::cm::NtDeleteKey, ZwDeleteKey(
+    req_scalar Implemented, NtDeleteKey => crate::cm::delete_key, ZwDeleteKey(
         key_handle: Handle,
     );
-    safe Implemented, NtFlushKey => crate::cm::hive::NtFlushKey, ZwFlushKey(
+    req_scalar Implemented, NtFlushKey => crate::cm::hive::flush_key, ZwFlushKey(
         key_handle: Handle,
     );
-    safe Implemented, NtInitializeRegistry => crate::cm::hive::NtInitializeRegistry, ZwInitializeRegistry(
+    req_scalar Implemented, NtInitializeRegistry => crate::cm::hive::initialize_registry, ZwInitializeRegistry(
         boot_condition: u16,
     );
-    typed Implemented, NtLoadKey => crate::cm::hive::load_key, ZwLoadKey(
-        target_key: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        source_file: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+    req Implemented, NtLoadKey => crate::cm::hive::load_key, ZwLoadKey(
+        target_key: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        source_file: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtLoadKey2 => crate::cm::hive::load_key2, ZwLoadKey2(
-        target_key: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        source_file: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+    req Implemented, NtLoadKey2 => crate::cm::hive::load_key2, ZwLoadKey2(
+        target_key: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        source_file: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         flags: u32,
     );
-    typed Implemented, NtLoadKeyEx => crate::cm::hive::load_key_ex, ZwLoadKeyEx(
-        target_key: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        source_file: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+    req Implemented, NtLoadKeyEx => crate::cm::hive::load_key_ex, ZwLoadKeyEx(
+        target_key: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        source_file: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         flags: u32,
         trust_class_key: Handle,
         event: Handle,
         desired_access: u32,
-        root_handle: *mut Handle => CallerOut<Handle>,
+        root_handle: *mut Handle => UserOut<'_, Handle>,
         io_status: *mut c_void => Unsupported,
     );
-    typed Implemented, NtLoadKey3 => crate::cm::hive::load_key3, ZwLoadKey3(
-        target_key: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        source_file: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+    req Implemented, NtLoadKey3 => crate::cm::hive::load_key3, ZwLoadKey3(
+        target_key: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        source_file: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         flags: u32,
         load_parameters: *const c_void => Unsupported,
         load_parameter_count: u32,
         desired_access: u32,
-        root_handle: *mut Handle => CallerOut<Handle>,
+        root_handle: *mut Handle => UserOut<'_, Handle>,
         reserved: u32,
     );
-    safe Implemented, NtSaveKey => crate::cm::hive::NtSaveKey, ZwSaveKey(
+    req_scalar Implemented, NtSaveKey => crate::cm::hive::save_key, ZwSaveKey(
         key_handle: Handle,
         file_handle: Handle,
     );
-    safe Implemented, NtSaveKeyEx => crate::cm::hive::NtSaveKeyEx, ZwSaveKeyEx(
+    req_scalar Implemented, NtSaveKeyEx => crate::cm::hive::save_key_ex, ZwSaveKeyEx(
         key_handle: Handle,
         file_handle: Handle,
         format: u32,
     );
-    typed Implemented, NtUnloadKey => crate::cm::hive::unload_key, ZwUnloadKey(
-        target_key: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+    req Implemented, NtUnloadKey => crate::cm::hive::unload_key, ZwUnloadKey(
+        target_key: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtUnloadKey2 => crate::cm::hive::unload_key2, ZwUnloadKey2(
-        target_key: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+    req Implemented, NtUnloadKey2 => crate::cm::hive::unload_key2, ZwUnloadKey2(
+        target_key: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         flags: u32,
     );
-    typed Implemented, NtUnloadKeyEx => crate::cm::hive::unload_key_ex, ZwUnloadKeyEx(
-        target_key: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+    req Implemented, NtUnloadKeyEx => crate::cm::hive::unload_key_ex, ZwUnloadKeyEx(
+        target_key: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         event: Handle,
     );
-    typed Implemented, NtDeleteValueKey => crate::cm::delete_value_key, ZwDeleteValueKey(
+    req Implemented, NtDeleteValueKey => crate::cm::delete_value_key, ZwDeleteValueKey(
         key_handle: Handle,
-        value_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        value_name: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
     );
-    typed Partial, NtNotifyChangeKey => crate::cm::notify::notify_change_key, ZwNotifyChangeKey(
+    req Partial, NtNotifyChangeKey => crate::cm::notify::notify_change_key, ZwNotifyChangeKey(
         key_handle: Handle,
         event: Handle,
         work_item: *mut c_void => KernelOnlyPtr<nk_ntabi::ex::WORK_QUEUE_ITEM>,
         queue: *mut c_void => UserVa,
-        status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
         filter: u32,
         watch_tree: u8,
-        buffer: *mut c_void => CallerOutBuf[buffer_size as usize],
+        buffer: *mut c_void => UserOutBuf<'_>[buffer_size as usize],
         buffer_size: u32,
         asynchronous: u8,
     );
-    typed Implemented, NtEnumerateKey => crate::cm::enumerate_key, ZwEnumerateKey(
+    req Implemented, NtEnumerateKey => crate::cm::enumerate_key, ZwEnumerateKey(
         key_handle: Handle,
         index: u32,
         class: u32,
-        information: *mut u8 => CallerInOutBuf[length as usize],
+        information: *mut u8 => UserInOutBuf<'_>[length as usize],
         length: u32,
-        result_length: *mut u32 => CallerOut<u32>,
+        result_length: *mut u32 => UserOut<'_, u32>,
     );
-    typed Implemented, NtEnumerateValueKey => crate::cm::enumerate_value_key, ZwEnumerateValueKey(
+    req Implemented, NtEnumerateValueKey => crate::cm::enumerate_value_key, ZwEnumerateValueKey(
         key_handle: Handle,
         index: u32,
         class: u32,
-        information: *mut u8 => CallerInOutBuf[length as usize],
+        information: *mut u8 => UserInOutBuf<'_>[length as usize],
         length: u32,
-        result_length: *mut u32 => CallerOut<u32>,
+        result_length: *mut u32 => UserOut<'_, u32>,
     );
-    typed Implemented, NtOpenKey => crate::cm::open_key, ZwOpenKey(
-        key_handle: *mut Handle => CallerOut<Handle>,
+    req Implemented, NtOpenKey => crate::cm::open_key, ZwOpenKey(
+        key_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtOpenKeyEx => crate::cm::open_key_ex, ZwOpenKeyEx(
-        key_handle: *mut Handle => CallerOut<Handle>,
+    req Implemented, NtOpenKeyEx => crate::cm::open_key_ex, ZwOpenKeyEx(
+        key_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         open_options: u32,
     );
-    typed Partial, NtOpenKeyTransacted => crate::cm::open_key_transacted, ZwOpenKeyTransacted(
-        key_handle: *mut Handle => CallerOut<Handle>,
+    req Partial, NtOpenKeyTransacted => crate::cm::open_key_transacted, ZwOpenKeyTransacted(
+        key_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         transaction_handle: Handle,
     );
-    typed Partial, NtOpenKeyTransactedEx => crate::cm::open_key_transacted_ex, ZwOpenKeyTransactedEx(
-        key_handle: *mut Handle => CallerOut<Handle>,
+    req Partial, NtOpenKeyTransactedEx => crate::cm::open_key_transacted_ex, ZwOpenKeyTransactedEx(
+        key_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         open_options: u32,
         transaction_handle: Handle,
     );
-    typed Partial, NtCreateKeyTransacted => crate::cm::create_key_transacted, ZwCreateKeyTransacted(
-        key_handle: *mut Handle => CallerOut<Handle>,
+    req Partial, NtCreateKeyTransacted => crate::cm::create_key_transacted, ZwCreateKeyTransacted(
+        key_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         title_index: u32,
-        class: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        class: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
         create_options: u32,
         transaction_handle: Handle,
-        disposition: *mut u32 => CallerOut<u32>,
+        disposition: *mut u32 => UserOut<'_, u32>,
     );
-    typed Implemented, NtQueryKey => crate::cm::query_key, ZwQueryKey(
+    req Implemented, NtQueryKey => crate::cm::query_key, ZwQueryKey(
         key_handle: Handle,
         class: u32,
-        information: *mut u8 => CallerInOutBuf[length as usize],
+        information: *mut u8 => UserInOutBuf<'_>[length as usize],
         length: u32,
-        result_length: *mut u32 => CallerOut<u32>,
+        result_length: *mut u32 => UserOut<'_, u32>,
     );
-    typed Implemented, NtQueryValueKey => crate::cm::query_value_key, ZwQueryValueKey(
+    req Implemented, NtQueryValueKey => crate::cm::query_value_key, ZwQueryValueKey(
         key_handle: Handle,
-        value_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        value_name: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
         class: u32,
-        information: *mut u8 => CallerInOutBuf[length as usize],
+        information: *mut u8 => UserInOutBuf<'_>[length as usize],
         length: u32,
-        result_length: *mut u32 => CallerOut<u32>,
+        result_length: *mut u32 => UserOut<'_, u32>,
     );
-    typed Implemented, NtSetValueKey => crate::cm::set_value_key, ZwSetValueKey(
+    req Implemented, NtSetValueKey => crate::cm::set_value_key, ZwSetValueKey(
         key_handle: Handle,
-        value_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        value_name: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
         title_index: u32,
         kind: u32,
-        data: *const u8 => CallerInBuf[data_size as usize],
+        data: *const u8 => UserInBuf<'_>[data_size as usize],
         data_size: u32,
     );
 
@@ -952,246 +952,246 @@ register_services! {
     );
 
     // I/O (`kernel/io`)
-    typed Partial, NtCreateFile => crate::io::zwfile::create_file, ZwCreateFile(
-        file_handle: *mut Handle => CallerOut<Handle>,
+    req Partial, NtCreateFile => crate::io::zwfile::create_file, ZwCreateFile(
+        file_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        allocation_size: *const i64 => CallerIn<i64>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        allocation_size: *const i64 => UserIn<'_, i64>,
         file_attributes: u32,
         share_access: u32,
         create_disposition: u32,
         create_options: u32,
-        ea_buffer: *const c_void => CallerInBuf[ea_length as usize],
+        ea_buffer: *const c_void => UserInBuf<'_>[ea_length as usize],
         ea_length: u32,
     );
-    typed Partial, NtOpenFile => crate::io::zwfile::open_file, ZwOpenFile(
-        file_handle: *mut Handle => CallerOut<Handle>,
+    req Partial, NtOpenFile => crate::io::zwfile::open_file, ZwOpenFile(
+        file_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
         share_access: u32,
         open_options: u32,
     );
-    typed Partial, NtQueryAttributesFile => crate::io::zwfile::query_attributes_file, ZwQueryAttributesFile(
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        file_information: *mut u8 => CallerOutBuf[40],
+    req Partial, NtQueryAttributesFile => crate::io::zwfile::query_attributes_file, ZwQueryAttributesFile(
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        file_information: *mut u8 => UserOutBuf<'_>[40],
     );
-    typed Partial, NtReadFile => crate::io::zwfile::read_file, ZwReadFile(
+    req Partial, NtReadFile => crate::io::zwfile::read_file, ZwReadFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void => UserVa,
         apc_context: *mut c_void => UserVa,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        buffer: *mut u8 => CallerOutBuf[length as usize],
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        buffer: *mut u8 => UserOutBuf<'_>[length as usize],
         length: u32,
-        byte_offset: *const i64 => CallerIn<i64>,
-        key: *const u32 => CallerIn<u32>,
+        byte_offset: *const i64 => UserIn<'_, i64>,
+        key: *const u32 => UserIn<'_, u32>,
     );
-    typed Partial, NtWriteFile => crate::io::zwfile::write_file, ZwWriteFile(
+    req Partial, NtWriteFile => crate::io::zwfile::write_file, ZwWriteFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void => UserVa,
         apc_context: *mut c_void => UserVa,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        buffer: *const u8 => CallerInBuf[length as usize],
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        buffer: *const u8 => UserInBuf<'_>[length as usize],
         length: u32,
-        byte_offset: *const i64 => CallerIn<i64>,
-        key: *const u32 => CallerIn<u32>,
+        byte_offset: *const i64 => UserIn<'_, i64>,
+        key: *const u32 => UserIn<'_, u32>,
     );
-    typed Implemented, NtQueryVolumeInformationFile => crate::io::zwfile::query_volume_information_file, ZwQueryVolumeInformationFile(
+    req Implemented, NtQueryVolumeInformationFile => crate::io::zwfile::query_volume_information_file, ZwQueryVolumeInformationFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        fs_information: *mut u8 => CallerOutBuf[length as usize],
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        fs_information: *mut u8 => UserOutBuf<'_>[length as usize],
         length: u32,
         fs_information_class: u32,
     );
-    typed Implemented, NtDeviceIoControlFile => crate::io::zwfile::device_io_control_file, ZwDeviceIoControlFile(
+    req Implemented, NtDeviceIoControlFile => crate::io::zwfile::device_io_control_file, ZwDeviceIoControlFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void => UserVa,
         apc_context: *mut c_void => UserVa,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
         io_control_code: u32,
-        input_buffer: *const u8 => CallerInBuf[input_buffer_length as usize],
+        input_buffer: *const u8 => UserInBuf<'_>[input_buffer_length as usize],
         input_buffer_length: u32,
-        output_buffer: *mut u8 => CallerOutBuf[output_buffer_length as usize],
+        output_buffer: *mut u8 => UserOutBuf<'_>[output_buffer_length as usize],
         output_buffer_length: u32,
     );
-    typed Implemented, NtFsControlFile => crate::io::zwfile::fs_control_file, ZwFsControlFile(
+    req Implemented, NtFsControlFile => crate::io::zwfile::fs_control_file, ZwFsControlFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void => UserVa,
         apc_context: *mut c_void => UserVa,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
         fs_control_code: u32,
-        input_buffer: *const u8 => CallerInBuf[input_buffer_length as usize],
+        input_buffer: *const u8 => UserInBuf<'_>[input_buffer_length as usize],
         input_buffer_length: u32,
-        output_buffer: *mut u8 => CallerOutBuf[output_buffer_length as usize],
+        output_buffer: *mut u8 => UserOutBuf<'_>[output_buffer_length as usize],
         output_buffer_length: u32,
     );
-    typed Implemented, NtQueryInformationFile => crate::io::zwfile::query_information_file, ZwQueryInformationFile(
+    req Implemented, NtQueryInformationFile => crate::io::zwfile::query_information_file, ZwQueryInformationFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        file_information: *mut u8 => CallerOutBuf[length as usize],
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        file_information: *mut u8 => UserOutBuf<'_>[length as usize],
         length: u32,
         file_information_class: u32,
     );
-    typed Implemented, NtSetInformationFile => crate::io::zwfile::set_information_file, ZwSetInformationFile(
+    req Implemented, NtSetInformationFile => crate::io::zwfile::set_information_file, ZwSetInformationFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        file_information: *const u8 => CallerInBuf[length as usize],
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        file_information: *const u8 => UserInBuf<'_>[length as usize],
         length: u32,
         file_information_class: u32,
     );
-    typed Implemented, NtQueryDirectoryFile => crate::io::zwfile::query_directory_file, ZwQueryDirectoryFile(
+    req Implemented, NtQueryDirectoryFile => crate::io::zwfile::query_directory_file, ZwQueryDirectoryFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void => UserVa,
         apc_context: *mut c_void => UserVa,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        file_information: *mut u8 => CallerOutBuf[length as usize],
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        file_information: *mut u8 => UserOutBuf<'_>[length as usize],
         length: u32,
         file_information_class: u32,
         return_single_entry: u8,
-        file_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        file_name: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
         restart_scan: u8,
     );
-    typed Implemented, NtQueryDirectoryFileEx => crate::io::zwfile::query_directory_file_ex, ZwQueryDirectoryFileEx(
+    req Implemented, NtQueryDirectoryFileEx => crate::io::zwfile::query_directory_file_ex, ZwQueryDirectoryFileEx(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void => UserVa,
         apc_context: *mut c_void => UserVa,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        file_information: *mut u8 => CallerOutBuf[length as usize],
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        file_information: *mut u8 => UserOutBuf<'_>[length as usize],
         length: u32,
         file_information_class: u32,
         query_flags: u32,
-        file_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        file_name: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
     );
-    typed Implemented, NtNotifyChangeDirectoryFile => crate::io::zwfile::notify_change_directory_file, ZwNotifyChangeDirectoryFile(
+    req Implemented, NtNotifyChangeDirectoryFile => crate::io::zwfile::notify_change_directory_file, ZwNotifyChangeDirectoryFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: *mut c_void => UserVa,
         apc_context: *mut c_void => UserVa,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        buffer: *mut u8 => CallerOutBuf[length as usize],
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        buffer: *mut u8 => UserOutBuf<'_>[length as usize],
         length: u32,
         completion_filter: u32,
         watch_tree: u8,
     );
-    typed Implemented, NtNotifyChangeDirectoryFileEx => crate::io::zwfile::notify_change_directory_file_ex, ZwNotifyChangeDirectoryFileEx(
+    req Implemented, NtNotifyChangeDirectoryFileEx => crate::io::zwfile::notify_change_directory_file_ex, ZwNotifyChangeDirectoryFileEx(
         file_handle: Handle,
         event: Handle,
         apc_routine: *mut c_void => UserVa,
         apc_context: *mut c_void => UserVa,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        buffer: *mut u8 => CallerOutBuf[length as usize],
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        buffer: *mut u8 => UserOutBuf<'_>[length as usize],
         length: u32,
         completion_filter: u32,
         watch_tree: u8,
         directory_notify_information_class: u32,
     );
-    typed Implemented, NtSetVolumeInformationFile => crate::io::zwfile::set_volume_information_file, ZwSetVolumeInformationFile(
+    req Implemented, NtSetVolumeInformationFile => crate::io::zwfile::set_volume_information_file, ZwSetVolumeInformationFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        fs_information: *const u8 => CallerInBuf[length as usize],
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        fs_information: *const u8 => UserInBuf<'_>[length as usize],
         length: u32,
         fs_information_class: u32,
     );
-    typed Implemented, NtQueryEaFile => crate::io::zwfile::query_ea_file, ZwQueryEaFile(
+    req Implemented, NtQueryEaFile => crate::io::zwfile::query_ea_file, ZwQueryEaFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        buffer: *mut u8 => CallerOutBuf[length as usize],
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        buffer: *mut u8 => UserOutBuf<'_>[length as usize],
         length: u32,
         return_single_entry: u8,
-        ea_list: *const u8 => CallerInBuf[ea_list_length as usize],
+        ea_list: *const u8 => UserInBuf<'_>[ea_list_length as usize],
         ea_list_length: u32,
-        ea_index: *const u32 => CallerIn<u32>,
+        ea_index: *const u32 => UserIn<'_, u32>,
         restart_scan: u8,
     );
-    typed Implemented, NtSetEaFile => crate::io::zwfile::set_ea_file, ZwSetEaFile(
+    req Implemented, NtSetEaFile => crate::io::zwfile::set_ea_file, ZwSetEaFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        buffer: *const u8 => CallerInBuf[length as usize],
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        buffer: *const u8 => UserInBuf<'_>[length as usize],
         length: u32,
     );
-    typed Implemented, NtQueryQuotaInformationFile => crate::io::zwfile::query_quota_information_file, ZwQueryQuotaInformationFile(
+    req Implemented, NtQueryQuotaInformationFile => crate::io::zwfile::query_quota_information_file, ZwQueryQuotaInformationFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        buffer: *mut u8 => CallerOutBuf[length as usize],
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        buffer: *mut u8 => UserOutBuf<'_>[length as usize],
         length: u32,
         return_single_entry: u8,
-        sid_list: *const u8 => CallerInBuf[sid_list_length as usize],
+        sid_list: *const u8 => UserInBuf<'_>[sid_list_length as usize],
         sid_list_length: u32,
-        start_sid: *const u8 => CallerSelfDelimited,
+        start_sid: *const u8 => UserSelfDelimited<'_>,
         restart_scan: u8,
     );
-    typed Implemented, NtSetQuotaInformationFile => crate::io::zwfile::set_quota_information_file, ZwSetQuotaInformationFile(
+    req Implemented, NtSetQuotaInformationFile => crate::io::zwfile::set_quota_information_file, ZwSetQuotaInformationFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        buffer: *const u8 => CallerInBuf[length as usize],
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        buffer: *const u8 => UserInBuf<'_>[length as usize],
         length: u32,
     );
-    typed Implemented, NtReadFileScatter => crate::io::zwfile::read_file_scatter, ZwReadFileScatter(
+    req Implemented, NtReadFileScatter => crate::io::zwfile::read_file_scatter, ZwReadFileScatter(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void => UserVa,
         apc_context: *mut c_void => UserVa,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        segment_array: *const u64 => CallerInBuf[((length as usize).div_ceil(4096)).saturating_mul(core::mem::size_of::<u64>())],
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        segment_array: *const u64 => UserInBuf<'_>[((length as usize).div_ceil(4096)).saturating_mul(core::mem::size_of::<u64>())],
         length: u32,
-        byte_offset: *const i64 => CallerIn<i64>,
-        key: *const u32 => CallerIn<u32>,
+        byte_offset: *const i64 => UserIn<'_, i64>,
+        key: *const u32 => UserIn<'_, u32>,
     );
-    typed Implemented, NtWriteFileGather => crate::io::zwfile::write_file_gather, ZwWriteFileGather(
+    req Implemented, NtWriteFileGather => crate::io::zwfile::write_file_gather, ZwWriteFileGather(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void => UserVa,
         apc_context: *mut c_void => UserVa,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        segment_array: *const u64 => CallerInBuf[((length as usize).div_ceil(4096)).saturating_mul(core::mem::size_of::<u64>())],
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        segment_array: *const u64 => UserInBuf<'_>[((length as usize).div_ceil(4096)).saturating_mul(core::mem::size_of::<u64>())],
         length: u32,
-        byte_offset: *const i64 => CallerIn<i64>,
-        key: *const u32 => CallerIn<u32>,
+        byte_offset: *const i64 => UserIn<'_, i64>,
+        key: *const u32 => UserIn<'_, u32>,
     );
-    typed Implemented, NtFlushBuffersFile => crate::io::zwfile::flush_buffers_file, ZwFlushBuffersFile(
+    req Implemented, NtFlushBuffersFile => crate::io::zwfile::flush_buffers_file, ZwFlushBuffersFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
     );
-    typed Partial, NtFlushBuffersFileEx => crate::io::zwfile::flush_buffers_file_ex, ZwFlushBuffersFileEx(
+    req Partial, NtFlushBuffersFileEx => crate::io::zwfile::flush_buffers_file_ex, ZwFlushBuffersFileEx(
         file_handle: Handle,
         flags: u32,
-        parameters: *const c_void => CallerInBuf[parameters_size as usize],
+        parameters: *const c_void => UserInBuf<'_>[parameters_size as usize],
         parameters_size: u32,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
     );
-    typed Implemented, NtQueryFullAttributesFile => crate::io::zwfile::query_full_attributes_file, ZwQueryFullAttributesFile(
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        file_information: *mut u8 => CallerOutBuf[56],
+    req Implemented, NtQueryFullAttributesFile => crate::io::zwfile::query_full_attributes_file, ZwQueryFullAttributesFile(
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        file_information: *mut u8 => UserOutBuf<'_>[56],
     );
-    typed Implemented, NtDeleteFile => crate::io::zwfile::delete_file, ZwDeleteFile(
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+    req Implemented, NtDeleteFile => crate::io::zwfile::delete_file, ZwDeleteFile(
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtCancelIoFile => crate::io::zwfile::cancel_io_file, ZwCancelIoFile(
+    req Implemented, NtCancelIoFile => crate::io::zwfile::cancel_io_file, ZwCancelIoFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
     );
-    typed Implemented, NtCancelIoFileEx => crate::io::zwfile::cancel_io_file_ex, ZwCancelIoFileEx(
+    req Implemented, NtCancelIoFileEx => crate::io::zwfile::cancel_io_file_ex, ZwCancelIoFileEx(
         file_handle: Handle,
         io_request_to_cancel: *mut IO_STATUS_BLOCK => UserVa,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
     );
-    typed Implemented, NtCancelSynchronousIoFile => crate::io::zwfile::cancel_synchronous_io_file, ZwCancelSynchronousIoFile(
+    req Implemented, NtCancelSynchronousIoFile => crate::io::zwfile::cancel_synchronous_io_file, ZwCancelSynchronousIoFile(
         thread_handle: Handle,
         io_request_to_cancel: *mut IO_STATUS_BLOCK => UserVa,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
     );
-    typed Implemented, NtCreateNamedPipeFile => crate::io::zwfile::create_named_pipe_file, ZwCreateNamedPipeFile(
-        file_handle: *mut Handle => CallerOut<Handle>,
+    req Implemented, NtCreateNamedPipeFile => crate::io::zwfile::create_named_pipe_file, ZwCreateNamedPipeFile(
+        file_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
         share_access: u32,
         create_disposition: u32,
         create_options: u32,
@@ -1201,46 +1201,46 @@ register_services! {
         maximum_instances: u32,
         inbound_quota: u32,
         outbound_quota: u32,
-        default_timeout: *const i64 => CallerIn<i64>,
+        default_timeout: *const i64 => UserIn<'_, i64>,
     );
-    typed Implemented, NtLockFile => crate::io::zwfile::lock_file, ZwLockFile(
+    req Implemented, NtLockFile => crate::io::zwfile::lock_file, ZwLockFile(
         file_handle: Handle,
         event: Handle,
         apc_routine: *const c_void => UserVa,
         apc_context: *mut c_void => UserVa,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        byte_offset: *const i64 => CallerIn<i64>,
-        length: *const i64 => CallerIn<i64>,
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        byte_offset: *const i64 => UserIn<'_, i64>,
+        length: *const i64 => UserIn<'_, i64>,
         key: u32,
         fail_immediately: u8,
         exclusive_lock: u8,
     );
-    typed Implemented, NtUnlockFile => crate::io::zwfile::unlock_file, ZwUnlockFile(
+    req Implemented, NtUnlockFile => crate::io::zwfile::unlock_file, ZwUnlockFile(
         file_handle: Handle,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        byte_offset: *const i64 => CallerIn<i64>,
-        length: *const i64 => CallerIn<i64>,
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        byte_offset: *const i64 => UserIn<'_, i64>,
+        length: *const i64 => UserIn<'_, i64>,
         key: u32,
     );
-    typed Implemented, NtCreateIoCompletion => crate::io::completion::create_io_completion, ZwCreateIoCompletion(
-        io_completion_handle: *mut Handle => CallerOut<Handle>,
+    req Implemented, NtCreateIoCompletion => crate::io::completion::create_io_completion, ZwCreateIoCompletion(
+        io_completion_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         number_of_concurrent_threads: u32,
     );
-    typed Implemented, NtOpenIoCompletion => crate::io::completion::open_io_completion, ZwOpenIoCompletion(
-        io_completion_handle: *mut Handle => CallerOut<Handle>,
+    req Implemented, NtOpenIoCompletion => crate::io::completion::open_io_completion, ZwOpenIoCompletion(
+        io_completion_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtSetIoCompletion => crate::io::completion::NtSetIoCompletion, ZwSetIoCompletion(
+    req Implemented, NtSetIoCompletion => crate::io::completion::set_io_completion, ZwSetIoCompletion(
         io_completion_handle: Handle,
         key_context: *mut c_void => UserVa,
         apc_context: *mut c_void => UserVa,
         io_status: NTSTATUS,
         io_status_information: usize,
     );
-    typed Partial, NtSetIoCompletionEx => crate::io::completion::NtSetIoCompletionEx, ZwSetIoCompletionEx(
+    req Partial, NtSetIoCompletionEx => crate::io::completion::set_io_completion_ex, ZwSetIoCompletionEx(
         io_completion_handle: Handle,
         io_completion_packet_handle: Handle,
         key_context: *mut c_void => UserVa,
@@ -1248,26 +1248,26 @@ register_services! {
         io_status: NTSTATUS,
         io_status_information: usize,
     );
-    typed Implemented, NtQueryIoCompletion => crate::io::completion::query_io_completion, ZwQueryIoCompletion(
+    req Implemented, NtQueryIoCompletion => crate::io::completion::query_io_completion, ZwQueryIoCompletion(
         io_completion_handle: Handle,
         class: u32,
-        information: *mut u8 => CallerOutBuf[length as usize],
+        information: *mut u8 => UserOutBuf<'_>[length as usize],
         length: u32,
-        return_length: *mut u32 => CallerOut<u32>,
+        return_length: *mut u32 => UserOut<'_, u32>,
     );
-    typed Implemented, NtRemoveIoCompletion => crate::io::completion::remove_io_completion, ZwRemoveIoCompletion(
+    req Implemented, NtRemoveIoCompletion => crate::io::completion::remove_io_completion, ZwRemoveIoCompletion(
         io_completion_handle: Handle,
-        key_context: *mut *mut c_void => CallerOut<*mut c_void>,
-        apc_context: *mut *mut c_void => CallerOut<*mut c_void>,
-        io_status_block: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
-        timeout: *const i64 => CallerIn<i64>,
+        key_context: *mut *mut c_void => UserOut<'_, *mut c_void>,
+        apc_context: *mut *mut c_void => UserOut<'_, *mut c_void>,
+        io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
+        timeout: *const i64 => UserIn<'_, i64>,
     );
-    typed Implemented, NtRemoveIoCompletionEx => crate::io::completion::remove_io_completion_ex, ZwRemoveIoCompletionEx(
+    req Implemented, NtRemoveIoCompletionEx => crate::io::completion::remove_io_completion_ex, ZwRemoveIoCompletionEx(
         io_completion_handle: Handle,
-        io_completion_information: *mut crate::io::completion::FileIoCompletionInformation => CallerOutBuf[(count as usize).saturating_mul(core::mem::size_of::<crate::io::completion::FileIoCompletionInformation>())],
+        io_completion_information: *mut crate::io::completion::FileIoCompletionInformation => UserOutBuf<'_>[(count as usize).saturating_mul(core::mem::size_of::<crate::io::completion::FileIoCompletionInformation>())],
         count: u32,
-        num_entries_removed: *mut u32 => CallerOut<u32>,
-        timeout: *const i64 => CallerIn<i64>,
+        num_entries_removed: *mut u32 => UserOut<'_, u32>,
+        timeout: *const i64 => UserIn<'_, i64>,
         alertable: u8,
     );
     typed Implemented, NtCreateWaitCompletionPacket => crate::ex::tp::create_wait_completion_packet, ZwCreateWaitCompletionPacket(
@@ -1348,11 +1348,11 @@ register_services! {
         wf_handle: Handle,
         pending_worker_count: *mut u32 => CallerOut<u32>,
     );
-    typed Partial, NtLoadDriver => crate::io::service::load_driver, ZwLoadDriver(
-        driver_service_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+    req Partial, NtLoadDriver => crate::io::service::load_driver, ZwLoadDriver(
+        driver_service_name: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
     );
-    typed Partial, NtUnloadDriver => crate::io::service::unload_driver, ZwUnloadDriver(
-        driver_service_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+    req Partial, NtUnloadDriver => crate::io::service::unload_driver, ZwUnloadDriver(
+        driver_service_name: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
     );
 
     // Memory (`kernel/mm`)
@@ -1474,128 +1474,128 @@ register_services! {
     );
 
     // Object manager (`kernel/ob`)
-    typed Partial, NtCreateEvent => crate::ob::event::create_event, ZwCreateEvent(
-        event_handle: *mut Handle => CallerOut<Handle>,
+    req Partial, NtCreateEvent => crate::ob::event::create_event, ZwCreateEvent(
+        event_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         event_type: u32,
         initial_state: u8,
     );
-    typed Implemented, NtOpenEvent => crate::ob::event::open_event, ZwOpenEvent(
-        event_handle: *mut Handle => CallerOut<Handle>,
+    req Implemented, NtOpenEvent => crate::ob::event::open_event, ZwOpenEvent(
+        event_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtSetEvent => crate::ob::event::set_event, ZwSetEvent(
+    req Implemented, NtSetEvent => crate::ob::event::set_event, ZwSetEvent(
         event_handle: Handle,
-        previous_state: *mut i32 => CallerOut<i32>,
+        previous_state: *mut i32 => UserOut<'_, i32>,
     );
-    safe Implemented, NtSetEventBoostPriority => crate::ob::event::NtSetEventBoostPriority, ZwSetEventBoostPriority(
-        event_handle: Handle,
-    );
-    typed Implemented, NtResetEvent => crate::ob::event::reset_event, ZwResetEvent(
-        event_handle: Handle,
-        previous_state: *mut i32 => CallerOut<i32>,
-    );
-    safe Implemented, NtClearEvent => crate::ob::event::NtClearEvent, ZwClearEvent(
+    req_scalar Implemented, NtSetEventBoostPriority => crate::ob::event::set_event_boost_priority, ZwSetEventBoostPriority(
         event_handle: Handle,
     );
-    typed Partial, NtWaitForSingleObject => crate::ob::event::wait_for_single_object, ZwWaitForSingleObject(
+    req Implemented, NtResetEvent => crate::ob::event::reset_event, ZwResetEvent(
+        event_handle: Handle,
+        previous_state: *mut i32 => UserOut<'_, i32>,
+    );
+    req_scalar Implemented, NtClearEvent => crate::ob::event::clear_event, ZwClearEvent(
+        event_handle: Handle,
+    );
+    req Partial, NtWaitForSingleObject => crate::ob::event::wait_for_single_object, ZwWaitForSingleObject(
         handle: Handle,
         alertable: u8,
-        timeout: *const i64 => CallerIn<i64>,
+        timeout: *const i64 => UserIn<'_, i64>,
     );
-    typed Implemented, NtWaitForMultipleObjects => crate::ob::event::wait_for_multiple_objects, ZwWaitForMultipleObjects(
+    req Implemented, NtWaitForMultipleObjects => crate::ob::event::wait_for_multiple_objects, ZwWaitForMultipleObjects(
         count: u32,
-        handles: *const Handle => CallerInBuf[(count as usize).saturating_mul(core::mem::size_of::<Handle>())],
+        handles: *const Handle => UserInBuf<'_>[(count as usize).saturating_mul(core::mem::size_of::<Handle>())],
         wait_type: u32,
         alertable: u8,
-        timeout: *const i64 => CallerIn<i64>,
+        timeout: *const i64 => UserIn<'_, i64>,
     );
-    typed Implemented, NtCreateMutant => crate::ob::event::create_mutant, ZwCreateMutant(
-        mutant_handle: *mut Handle => CallerOut<Handle>,
+    req Implemented, NtCreateMutant => crate::ob::event::create_mutant, ZwCreateMutant(
+        mutant_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         initial_owner: u8,
     );
-    typed Implemented, NtOpenMutant => crate::ob::event::open_mutant, ZwOpenMutant(
-        mutant_handle: *mut Handle => CallerOut<Handle>,
+    req Implemented, NtOpenMutant => crate::ob::event::open_mutant, ZwOpenMutant(
+        mutant_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtReleaseMutant => crate::ob::event::release_mutant, ZwReleaseMutant(
+    req Implemented, NtReleaseMutant => crate::ob::event::release_mutant, ZwReleaseMutant(
         mutant_handle: Handle,
-        previous_count: *mut i32 => CallerOut<i32>,
+        previous_count: *mut i32 => UserOut<'_, i32>,
     );
-    typed Implemented, NtCreateSemaphore => crate::ob::event::create_semaphore, ZwCreateSemaphore(
-        semaphore_handle: *mut Handle => CallerOut<Handle>,
+    req Implemented, NtCreateSemaphore => crate::ob::event::create_semaphore, ZwCreateSemaphore(
+        semaphore_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         initial_count: i32,
         maximum_count: i32,
     );
-    typed Implemented, NtOpenSemaphore => crate::ob::event::open_semaphore, ZwOpenSemaphore(
-        semaphore_handle: *mut Handle => CallerOut<Handle>,
+    req Implemented, NtOpenSemaphore => crate::ob::event::open_semaphore, ZwOpenSemaphore(
+        semaphore_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtReleaseSemaphore => crate::ob::event::release_semaphore, ZwReleaseSemaphore(
+    req Implemented, NtReleaseSemaphore => crate::ob::event::release_semaphore, ZwReleaseSemaphore(
         semaphore_handle: Handle,
         release_count: i32,
-        previous_count: *mut i32 => CallerOut<i32>,
+        previous_count: *mut i32 => UserOut<'_, i32>,
     );
-    typed Partial, NtCreateDirectoryObject => crate::ob::directory::create_directory_object, ZwCreateDirectoryObject(
-        directory_handle: *mut Handle => CallerOut<Handle>,
+    req Partial, NtCreateDirectoryObject => crate::ob::directory::create_directory_object, ZwCreateDirectoryObject(
+        directory_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtOpenDirectoryObject => crate::ob::directory::open_directory_object, ZwOpenDirectoryObject(
-        directory_handle: *mut Handle => CallerOut<Handle>,
+    req Implemented, NtOpenDirectoryObject => crate::ob::directory::open_directory_object, ZwOpenDirectoryObject(
+        directory_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtQueryDirectoryObject => crate::ob::directory::query_directory_object, ZwQueryDirectoryObject(
+    req Implemented, NtQueryDirectoryObject => crate::ob::directory::query_directory_object, ZwQueryDirectoryObject(
         directory_handle: Handle,
-        buffer: *mut u8 => CallerOutBuf[length as usize],
+        buffer: *mut u8 => UserOutBuf<'_>[length as usize],
         length: u32,
         return_single_entry: u8,
         restart_scan: u8,
-        context: *mut u32 => CallerInOut<u32>,
-        return_length: *mut u32 => CallerOut<u32>,
+        context: *mut u32 => UserInOut<'_, u32>,
+        return_length: *mut u32 => UserOut<'_, u32>,
     );
-    typed Implemented, NtCreateSymbolicLinkObject => crate::ob::directory::create_symbolic_link_object, ZwCreateSymbolicLinkObject(
-        link_handle: *mut Handle => CallerOut<Handle>,
+    req Implemented, NtCreateSymbolicLinkObject => crate::ob::directory::create_symbolic_link_object, ZwCreateSymbolicLinkObject(
+        link_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        link_target: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        link_target: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
     );
-    typed Implemented, NtOpenSymbolicLinkObject => crate::ob::directory::open_symbolic_link_object, ZwOpenSymbolicLinkObject(
-        link_handle: *mut Handle => CallerOut<Handle>,
+    req Implemented, NtOpenSymbolicLinkObject => crate::ob::directory::open_symbolic_link_object, ZwOpenSymbolicLinkObject(
+        link_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtQuerySymbolicLinkObject => crate::ob::directory::query_symbolic_link_object, ZwQuerySymbolicLinkObject(
+    req Implemented, NtQuerySymbolicLinkObject => crate::ob::directory::query_symbolic_link_object, ZwQuerySymbolicLinkObject(
         link_handle: Handle,
-        link_target: *mut UNICODE_STRING => CallerInOut<UNICODE_STRING>,
-        returned_length: *mut u32 => CallerOut<u32>,
+        link_target: *mut UNICODE_STRING => UserInOut<'_, UNICODE_STRING>,
+        returned_length: *mut u32 => UserOut<'_, u32>,
     );
-    typed Partial, NtDuplicateObject => crate::ob::directory::duplicate_object, ZwDuplicateObject(
+    req Partial, NtDuplicateObject => crate::ob::directory::duplicate_object, ZwDuplicateObject(
         source_process_handle: Handle,
         source_handle: Handle,
         target_process_handle: Handle,
-        target_handle: *mut Handle => CallerOut<Handle>,
+        target_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
         handle_attributes: u32,
         options: u32,
     );
-    typed Partial, NtQueryObject => crate::ob::directory::query_object, ZwQueryObject(
+    req Partial, NtQueryObject => crate::ob::directory::query_object, ZwQueryObject(
         object_handle: Handle,
         class: u32,
-        information: *mut u8 => CallerOutBuf[length as usize],
+        information: *mut u8 => UserOutBuf<'_>[length as usize],
         length: u32,
-        return_length: *mut u32 => CallerOut<u32>,
+        return_length: *mut u32 => UserOut<'_, u32>,
     );
-    safe Partial, NtMakeTemporaryObject => crate::ob::directory::NtMakeTemporaryObject, ZwMakeTemporaryObject(
+    req_scalar Partial, NtMakeTemporaryObject => crate::ob::directory::make_temporary_object, ZwMakeTemporaryObject(
         handle: Handle,
     );
 
@@ -1772,9 +1772,9 @@ register_services! {
     safe Implemented, NtSetDefaultUILanguage => crate::ex::misc::NtSetDefaultUILanguage, ZwSetDefaultUILanguage(
         language_id: u16,
     );
-    typed Implemented, NtAllocateReserveObject => crate::ob::directory::allocate_reserve_object, ZwAllocateReserveObject(
-        memory_reserve_handle: *mut Handle => CallerOut<Handle>,
-        object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES => CallerIn<nk_ntabi::ob::OBJECT_ATTRIBUTES>,
+    req Implemented, NtAllocateReserveObject => crate::ob::directory::allocate_reserve_object, ZwAllocateReserveObject(
+        memory_reserve_handle: *mut Handle => UserOut<'_, Handle>,
+        object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES => UserIn<'_, nk_ntabi::ob::OBJECT_ATTRIBUTES>,
         reserve_type: u32,
     );
     typed Implemented, NtSecureConnectPort => crate::alpc::secure_connect_port, ZwSecureConnectPort(
@@ -2085,12 +2085,12 @@ register_services! {
         create_info: *mut crate::ps::create::PsCreateInfo => UserOut<'_, crate::ps::create::PsCreateInfo>,
         attribute_list: *const c_void => UserCounted<'_, PsAttrListSpec>,
     );
-    typed Implemented, NtQueryEvent => crate::ob::event::query_event, ZwQueryEvent(
+    req Implemented, NtQueryEvent => crate::ob::event::query_event, ZwQueryEvent(
         event_handle: Handle,
         event_information_class: u32,
-        event_information: *mut u8 => CallerOutBuf[event_information_length as usize],
+        event_information: *mut u8 => UserOutBuf<'_>[event_information_length as usize],
         event_information_length: u32,
-        return_length: *mut u32 => CallerOut<u32>,
+        return_length: *mut u32 => UserOut<'_, u32>,
     );
     typed Implemented, NtCreatePagingFile => crate::mm::vm::create_paging_file, ZwCreatePagingFile(
         page_file_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
@@ -2164,13 +2164,13 @@ register_services! {
     );
 
     // Phase 9 Win32 / CSRSS subsystem syscalls
-    safe Implemented, NtMakePermanentObject => crate::ob::directory::NtMakePermanentObject, ZwMakePermanentObject(
+    req_scalar Implemented, NtMakePermanentObject => crate::ob::directory::make_permanent_object, ZwMakePermanentObject(
         handle: Handle,
     );
-    typed Implemented, NtSetInformationObject => crate::ob::directory::set_information_object, ZwSetInformationObject(
+    req Implemented, NtSetInformationObject => crate::ob::directory::set_information_object, ZwSetInformationObject(
         handle: Handle,
         object_information_class: u32,
-        object_information: *const c_void => CallerInBuf[object_information_length as usize],
+        object_information: *const c_void => UserInBuf<'_>[object_information_length as usize],
         object_information_length: u32,
     );
     typed Implemented, NtCreatePort => crate::alpc::create_port, ZwCreatePort(
@@ -2220,19 +2220,19 @@ register_services! {
         timer_set_information: *mut c_void => CallerInBuf[timer_set_information_length as usize],
         timer_set_information_length: u32,
     );
-    typed Partial, NtSetInformationKey => crate::cm::set_information_key, ZwSetInformationKey(
+    req Partial, NtSetInformationKey => crate::cm::set_information_key, ZwSetInformationKey(
         key_handle: Handle,
         key_set_information_class: u32,
-        key_set_information: *const c_void => CallerInBuf[key_set_information_length as usize],
+        key_set_information: *const c_void => UserInBuf<'_>[key_set_information_length as usize],
         key_set_information_length: u32,
     );
-    typed Implemented, NtQueryMultipleValueKey => crate::cm::query_multiple_value_key, ZwQueryMultipleValueKey(
+    req Implemented, NtQueryMultipleValueKey => crate::cm::query_multiple_value_key, ZwQueryMultipleValueKey(
         key_handle: Handle,
-        value_entries: *mut c_void => CallerInOutBuf[(entry_count as usize).saturating_mul(24)],
+        value_entries: *mut c_void => UserInOutBuf<'_>[(entry_count as usize).saturating_mul(24)],
         entry_count: u32,
-        value_buffer: *mut u8 => CallerOutBuf[DynLen::U32(buffer_length)],
-        buffer_length: *mut u32 => CallerInOut<u32>,
-        required_buffer_length: *mut u32 => CallerOut<u32>,
+        value_buffer: *mut u8 => UserOutBuf<'_>[DynLen::U32(buffer_length)],
+        buffer_length: *mut u32 => UserOut<'_, u32>,
+        required_buffer_length: *mut u32 => UserOut<'_, u32>,
     );
     req Implemented, NtOpenSession => crate::ps::session::open_session, ZwOpenSession(
         session_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, nk_ntabi::ob::Handle>,
@@ -2482,31 +2482,31 @@ register_services! {
         process_handle: nk_ntabi::ob::Handle,
         job_handle: nk_ntabi::ob::Handle,
     );
-    typed Implemented, NtCreateDirectoryObjectEx => crate::ob::directory::create_directory_object_ex, ZwCreateDirectoryObjectEx(
-        directory_handle: *mut Handle => CallerOut<Handle>,
+    req Implemented, NtCreateDirectoryObjectEx => crate::ob::directory::create_directory_object_ex, ZwCreateDirectoryObjectEx(
+        directory_handle: *mut Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         shadow_directory_handle: Handle,
         flags: u32,
     );
-    typed Implemented, NtPulseEvent => crate::ob::event::pulse_event, ZwPulseEvent(
+    req Implemented, NtPulseEvent => crate::ob::event::pulse_event, ZwPulseEvent(
         event_handle: Handle,
-        previous_state: *mut i32 => CallerOut<i32>,
+        previous_state: *mut i32 => UserOut<'_, i32>,
     );
-    typed Implemented, NtSignalAndWaitForSingleObject => crate::ob::event::signal_and_wait_for_single_object, ZwSignalAndWaitForSingleObject(
+    req Implemented, NtSignalAndWaitForSingleObject => crate::ob::event::signal_and_wait_for_single_object, ZwSignalAndWaitForSingleObject(
         signal_handle: Handle,
         wait_handle: Handle,
         alertable: u8,
-        timeout: *const i64 => CallerIn<i64>,
+        timeout: *const i64 => UserIn<'_, i64>,
     );
-    typed Implemented, NtQueryMutant => crate::ob::event::query_mutant, ZwQueryMutant(
+    req Implemented, NtQueryMutant => crate::ob::event::query_mutant, ZwQueryMutant(
         mutant_handle: Handle,
         info_class: u32,
-        info: *mut c_void => CallerOutBuf[info_len as usize],
+        info: *mut c_void => UserOutBuf<'_>[info_len as usize],
         info_len: u32,
-        return_len: *mut u32 => CallerOut<u32>,
+        return_len: *mut u32 => UserOut<'_, u32>,
     );
-    safe Implemented, NtCompareObjects => crate::ob::object::NtCompareObjects, ZwCompareObjects(
+    req_scalar Implemented, NtCompareObjects => crate::ob::object::compare_objects, ZwCompareObjects(
         first_handle: Handle,
         second_handle: Handle,
     );
@@ -2692,231 +2692,231 @@ register_services! {
         object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
     // ---- Kernel Transaction Manager (KTM) ----
-    typed Implemented, NtCreateTransactionManager => crate::tm::syscalls::create_transaction_manager, ZwCreateTransactionManager(
-        tm_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
+    req Implemented, NtCreateTransactionManager => crate::tm::syscalls::create_transaction_manager, ZwCreateTransactionManager(
+        tm_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        log_file_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        log_file_name: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
         create_options: u32,
         commit_strength: u32,
     );
-    typed Implemented, NtOpenTransactionManager => crate::tm::syscalls::open_transaction_manager, ZwOpenTransactionManager(
-        tm_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
+    req Implemented, NtOpenTransactionManager => crate::tm::syscalls::open_transaction_manager, ZwOpenTransactionManager(
+        tm_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        log_file_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
-        tm_identity: *const nk_ntabi::etw::GUID => CallerIn<nk_ntabi::etw::GUID>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        log_file_name: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
+        tm_identity: *const nk_ntabi::etw::GUID => UserIn<'_, nk_ntabi::etw::GUID>,
         open_options: u32,
     );
-    typed Implemented, NtQueryInformationTransactionManager => crate::tm::syscalls::query_information_transaction_manager, ZwQueryInformationTransactionManager(
+    req Implemented, NtQueryInformationTransactionManager => crate::tm::syscalls::query_information_transaction_manager, ZwQueryInformationTransactionManager(
         tm_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info_buf: *mut u8 => CallerOutBuf[info_len as usize],
+        info_buf: *mut u8 => UserOutBuf<'_>[info_len as usize],
         info_len: u32,
-        return_len: *mut u32 => CallerOut<u32>,
+        return_len: *mut u32 => UserOut<'_, u32>,
     );
-    typed Implemented, NtSetInformationTransactionManager => crate::tm::syscalls::set_information_transaction_manager, ZwSetInformationTransactionManager(
+    req Implemented, NtSetInformationTransactionManager => crate::tm::syscalls::set_information_transaction_manager, ZwSetInformationTransactionManager(
         tm_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info_buf: *const u8 => CallerInBuf[info_len as usize],
+        info_buf: *const u8 => UserInBuf<'_>[info_len as usize],
         info_len: u32,
     );
-    safe Implemented, NtRecoverTransactionManager => crate::tm::syscalls::NtRecoverTransactionManager, ZwRecoverTransactionManager(
+    req_scalar Implemented, NtRecoverTransactionManager => crate::tm::syscalls::recover_transaction_manager, ZwRecoverTransactionManager(
         tm_handle: nk_ntabi::ob::Handle,
     );
-    typed Implemented, NtRollforwardTransactionManager => crate::tm::syscalls::rollforward_transaction_manager, ZwRollforwardTransactionManager(
+    req Implemented, NtRollforwardTransactionManager => crate::tm::syscalls::rollforward_transaction_manager, ZwRollforwardTransactionManager(
         tm_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64 => CallerIn<i64>,
+        tm_virtual_clock: *const i64 => UserIn<'_, i64>,
     );
-    typed Implemented, NtRenameTransactionManager => crate::tm::syscalls::rename_transaction_manager, ZwRenameTransactionManager(
-        log_file_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
-        existing_tm_guid: *const nk_ntabi::etw::GUID => CallerIn<nk_ntabi::etw::GUID>,
+    req Implemented, NtRenameTransactionManager => crate::tm::syscalls::rename_transaction_manager, ZwRenameTransactionManager(
+        log_file_name: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
+        existing_tm_guid: *const nk_ntabi::etw::GUID => UserIn<'_, nk_ntabi::etw::GUID>,
     );
-    typed Implemented, NtCreateResourceManager => crate::tm::syscalls::create_resource_manager, ZwCreateResourceManager(
-        rm_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
+    req Implemented, NtCreateResourceManager => crate::tm::syscalls::create_resource_manager, ZwCreateResourceManager(
+        rm_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, Handle>,
         desired_access: u32,
         tm_handle: nk_ntabi::ob::Handle,
-        rm_guid: *const nk_ntabi::etw::GUID => CallerIn<nk_ntabi::etw::GUID>,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        rm_guid: *const nk_ntabi::etw::GUID => UserIn<'_, nk_ntabi::etw::GUID>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         create_options: u32,
-        description: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        description: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
     );
-    typed Implemented, NtOpenResourceManager => crate::tm::syscalls::open_resource_manager, ZwOpenResourceManager(
-        rm_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
+    req Implemented, NtOpenResourceManager => crate::tm::syscalls::open_resource_manager, ZwOpenResourceManager(
+        rm_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, Handle>,
         desired_access: u32,
         tm_handle: nk_ntabi::ob::Handle,
-        rm_guid: *const nk_ntabi::etw::GUID => CallerIn<nk_ntabi::etw::GUID>,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        rm_guid: *const nk_ntabi::etw::GUID => UserIn<'_, nk_ntabi::etw::GUID>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtQueryInformationResourceManager => crate::tm::syscalls::query_information_resource_manager, ZwQueryInformationResourceManager(
+    req Implemented, NtQueryInformationResourceManager => crate::tm::syscalls::query_information_resource_manager, ZwQueryInformationResourceManager(
         rm_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info_buf: *mut u8 => CallerOutBuf[info_len as usize],
+        info_buf: *mut u8 => UserOutBuf<'_>[info_len as usize],
         info_len: u32,
-        return_len: *mut u32 => CallerOut<u32>,
+        return_len: *mut u32 => UserOut<'_, u32>,
     );
-    typed Implemented, NtSetInformationResourceManager => crate::tm::syscalls::set_information_resource_manager, ZwSetInformationResourceManager(
+    req Implemented, NtSetInformationResourceManager => crate::tm::syscalls::set_information_resource_manager, ZwSetInformationResourceManager(
         rm_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info_buf: *const u8 => CallerInBuf[info_len as usize],
+        info_buf: *const u8 => UserInBuf<'_>[info_len as usize],
         info_len: u32,
     );
-    safe Implemented, NtRecoverResourceManager => crate::tm::syscalls::NtRecoverResourceManager, ZwRecoverResourceManager(
+    req_scalar Implemented, NtRecoverResourceManager => crate::tm::syscalls::recover_resource_manager, ZwRecoverResourceManager(
         rm_handle: nk_ntabi::ob::Handle,
     );
-    typed Implemented, NtGetNotificationResourceManager => crate::tm::syscalls::get_notification_resource_manager, ZwGetNotificationResourceManager(
+    req Implemented, NtGetNotificationResourceManager => crate::tm::syscalls::get_notification_resource_manager, ZwGetNotificationResourceManager(
         rm_handle: nk_ntabi::ob::Handle,
-        transaction_notification: *mut u8 => CallerOutBuf[notification_length as usize],
+        transaction_notification: *mut u8 => UserOutBuf<'_>[notification_length as usize],
         notification_length: u32,
-        timeout: *const i64 => CallerIn<i64>,
-        return_length: *mut u32 => CallerOut<u32>,
+        timeout: *const i64 => UserIn<'_, i64>,
+        return_length: *mut u32 => UserOut<'_, u32>,
         async_flag: u32,
         async_context: usize,
     );
-    typed Implemented, NtCreateTransaction => crate::tm::syscalls::create_transaction, ZwCreateTransaction(
-        tx_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
+    req Implemented, NtCreateTransaction => crate::tm::syscalls::create_transaction, ZwCreateTransaction(
+        tx_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        uow: *const nk_ntabi::etw::GUID => CallerIn<nk_ntabi::etw::GUID>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        uow: *const nk_ntabi::etw::GUID => UserIn<'_, nk_ntabi::etw::GUID>,
         tm_handle: nk_ntabi::ob::Handle,
         create_options: u32,
         isolation_level: u32,
         isolation_flags: u32,
-        timeout: *const i64 => CallerIn<i64>,
-        description: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        timeout: *const i64 => UserIn<'_, i64>,
+        description: *const UNICODE_STRING => UserIn<'_, UNICODE_STRING>,
     );
-    typed Implemented, NtOpenTransaction => crate::tm::syscalls::open_transaction, ZwOpenTransaction(
-        tx_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
+    req Implemented, NtOpenTransaction => crate::tm::syscalls::open_transaction, ZwOpenTransaction(
+        tx_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        uow: *const nk_ntabi::etw::GUID => CallerIn<nk_ntabi::etw::GUID>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
+        uow: *const nk_ntabi::etw::GUID => UserIn<'_, nk_ntabi::etw::GUID>,
         tm_handle: nk_ntabi::ob::Handle,
     );
-    safe Implemented, NtCommitTransaction => crate::tm::syscalls::NtCommitTransaction, ZwCommitTransaction(
+    req_scalar Implemented, NtCommitTransaction => crate::tm::syscalls::commit_transaction, ZwCommitTransaction(
         tx_handle: nk_ntabi::ob::Handle,
         wait: u8,
     );
-    safe Implemented, NtRollbackTransaction => crate::tm::syscalls::NtRollbackTransaction, ZwRollbackTransaction(
+    req_scalar Implemented, NtRollbackTransaction => crate::tm::syscalls::rollback_transaction, ZwRollbackTransaction(
         tx_handle: nk_ntabi::ob::Handle,
         wait: u8,
     );
-    typed Partial, NtCreateRegistryTransaction => crate::tm::syscalls::create_registry_transaction, ZwCreateRegistryTransaction(
-        tx_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
+    req Partial, NtCreateRegistryTransaction => crate::tm::syscalls::create_registry_transaction, ZwCreateRegistryTransaction(
+        tx_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         create_options: u32,
     );
-    typed Partial, NtOpenRegistryTransaction => crate::tm::syscalls::open_registry_transaction, ZwOpenRegistryTransaction(
-        tx_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
+    req Partial, NtOpenRegistryTransaction => crate::tm::syscalls::open_registry_transaction, ZwOpenRegistryTransaction(
+        tx_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    safe Partial, NtCommitRegistryTransaction => crate::tm::syscalls::NtCommitRegistryTransaction, ZwCommitRegistryTransaction(
+    req_scalar Partial, NtCommitRegistryTransaction => crate::tm::syscalls::commit_registry_transaction, ZwCommitRegistryTransaction(
         tx_handle: nk_ntabi::ob::Handle,
         flags: u32,
     );
-    safe Partial, NtRollbackRegistryTransaction => crate::tm::syscalls::NtRollbackRegistryTransaction, ZwRollbackRegistryTransaction(
+    req_scalar Partial, NtRollbackRegistryTransaction => crate::tm::syscalls::rollback_registry_transaction, ZwRollbackRegistryTransaction(
         tx_handle: nk_ntabi::ob::Handle,
         flags: u32,
     );
-    typed Implemented, NtQueryInformationTransaction => crate::tm::syscalls::query_information_transaction, ZwQueryInformationTransaction(
+    req Implemented, NtQueryInformationTransaction => crate::tm::syscalls::query_information_transaction, ZwQueryInformationTransaction(
         tx_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info_buf: *mut u8 => CallerOutBuf[info_len as usize],
+        info_buf: *mut u8 => UserOutBuf<'_>[info_len as usize],
         info_len: u32,
-        return_len: *mut u32 => CallerOut<u32>,
+        return_len: *mut u32 => UserOut<'_, u32>,
     );
-    typed Implemented, NtSetInformationTransaction => crate::tm::syscalls::set_information_transaction, ZwSetInformationTransaction(
+    req Implemented, NtSetInformationTransaction => crate::tm::syscalls::set_information_transaction, ZwSetInformationTransaction(
         tx_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info_buf: *const u8 => CallerInBuf[info_len as usize],
+        info_buf: *const u8 => UserInBuf<'_>[info_len as usize],
         info_len: u32,
     );
-    typed Implemented, NtEnumerateTransactionObject => crate::tm::syscalls::enumerate_transaction_object, ZwEnumerateTransactionObject(
+    req Implemented, NtEnumerateTransactionObject => crate::tm::syscalls::enumerate_transaction_object, ZwEnumerateTransactionObject(
         root_object_handle: nk_ntabi::ob::Handle,
         query_type: u32,
-        object_cursor: *mut u8 => CallerOutBuf[cursor_length as usize],
+        object_cursor: *mut u8 => UserOutBuf<'_>[cursor_length as usize],
         cursor_length: u32,
-        return_length: *mut u32 => CallerOut<u32>,
+        return_length: *mut u32 => UserOut<'_, u32>,
     );
-    typed Implemented, NtFreezeTransactions => crate::tm::syscalls::freeze_transactions_svc, ZwFreezeTransactions(
-        freeze_timeout: *const i64 => CallerIn<i64>,
-        thaw_timeout: *const i64 => CallerIn<i64>,
+    req Implemented, NtFreezeTransactions => crate::tm::syscalls::freeze_transactions_svc, ZwFreezeTransactions(
+        freeze_timeout: *const i64 => UserIn<'_, i64>,
+        thaw_timeout: *const i64 => UserIn<'_, i64>,
     );
-    safe Implemented, NtThawTransactions => crate::tm::syscalls::NtThawTransactions, ZwThawTransactions();
-    typed Implemented, NtCreateEnlistment => crate::tm::syscalls::create_enlistment, ZwCreateEnlistment(
-        en_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
+    req_scalar Implemented, NtThawTransactions => crate::tm::syscalls::thaw_transactions, ZwThawTransactions();
+    req Implemented, NtCreateEnlistment => crate::tm::syscalls::create_enlistment, ZwCreateEnlistment(
+        en_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, Handle>,
         desired_access: u32,
         rm_handle: nk_ntabi::ob::Handle,
         tx_handle: nk_ntabi::ob::Handle,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
         create_options: u32,
         notification_mask: u32,
         enlistment_key: *mut c_void => UserVa,
     );
-    typed Implemented, NtOpenEnlistment => crate::tm::syscalls::open_enlistment, ZwOpenEnlistment(
-        en_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
+    req Implemented, NtOpenEnlistment => crate::tm::syscalls::open_enlistment, ZwOpenEnlistment(
+        en_handle: *mut nk_ntabi::ob::Handle => UserOut<'_, Handle>,
         desired_access: u32,
         rm_handle: nk_ntabi::ob::Handle,
-        en_guid: *const nk_ntabi::etw::GUID => CallerIn<nk_ntabi::etw::GUID>,
-        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        en_guid: *const nk_ntabi::etw::GUID => UserIn<'_, nk_ntabi::etw::GUID>,
+        object_attributes: *const OBJECT_ATTRIBUTES => UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtQueryInformationEnlistment => crate::tm::syscalls::query_information_enlistment, ZwQueryInformationEnlistment(
+    req Implemented, NtQueryInformationEnlistment => crate::tm::syscalls::query_information_enlistment, ZwQueryInformationEnlistment(
         en_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info_buf: *mut u8 => CallerOutBuf[info_len as usize],
+        info_buf: *mut u8 => UserOutBuf<'_>[info_len as usize],
         info_len: u32,
-        return_len: *mut u32 => CallerOut<u32>,
+        return_len: *mut u32 => UserOut<'_, u32>,
     );
-    typed Implemented, NtSetInformationEnlistment => crate::tm::syscalls::set_information_enlistment, ZwSetInformationEnlistment(
+    req Implemented, NtSetInformationEnlistment => crate::tm::syscalls::set_information_enlistment, ZwSetInformationEnlistment(
         en_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info_buf: *const u8 => CallerInBuf[info_len as usize],
+        info_buf: *const u8 => UserInBuf<'_>[info_len as usize],
         info_len: u32,
     );
-    typed Implemented, NtPrePrepareComplete => crate::tm::syscalls::pre_prepare_complete, ZwPrePrepareComplete(
+    req Implemented, NtPrePrepareComplete => crate::tm::syscalls::pre_prepare_complete, ZwPrePrepareComplete(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64 => CallerIn<i64>,
+        tm_virtual_clock: *const i64 => UserIn<'_, i64>,
     );
-    typed Implemented, NtPrepareComplete => crate::tm::syscalls::prepare_complete, ZwPrepareComplete(
+    req Implemented, NtPrepareComplete => crate::tm::syscalls::prepare_complete, ZwPrepareComplete(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64 => CallerIn<i64>,
+        tm_virtual_clock: *const i64 => UserIn<'_, i64>,
     );
-    typed Implemented, NtCommitComplete => crate::tm::syscalls::commit_complete, ZwCommitComplete(
+    req Implemented, NtCommitComplete => crate::tm::syscalls::commit_complete, ZwCommitComplete(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64 => CallerIn<i64>,
+        tm_virtual_clock: *const i64 => UserIn<'_, i64>,
     );
-    typed Implemented, NtRollbackComplete => crate::tm::syscalls::rollback_complete, ZwRollbackComplete(
+    req Implemented, NtRollbackComplete => crate::tm::syscalls::rollback_complete, ZwRollbackComplete(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64 => CallerIn<i64>,
+        tm_virtual_clock: *const i64 => UserIn<'_, i64>,
     );
-    typed Implemented, NtRollbackEnlistment => crate::tm::syscalls::rollback_enlistment, ZwRollbackEnlistment(
+    req Implemented, NtRollbackEnlistment => crate::tm::syscalls::rollback_enlistment, ZwRollbackEnlistment(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64 => CallerIn<i64>,
+        tm_virtual_clock: *const i64 => UserIn<'_, i64>,
     );
-    typed Implemented, NtReadOnlyEnlistment => crate::tm::syscalls::read_only_enlistment, ZwReadOnlyEnlistment(
+    req Implemented, NtReadOnlyEnlistment => crate::tm::syscalls::read_only_enlistment, ZwReadOnlyEnlistment(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64 => CallerIn<i64>,
+        tm_virtual_clock: *const i64 => UserIn<'_, i64>,
     );
-    typed Implemented, NtRecoverEnlistment => crate::tm::syscalls::recover_enlistment, ZwRecoverEnlistment(
+    req Implemented, NtRecoverEnlistment => crate::tm::syscalls::recover_enlistment, ZwRecoverEnlistment(
         en_handle: nk_ntabi::ob::Handle,
         enlistment_key: *mut c_void => UserVa,
     );
-    typed Implemented, NtSinglePhaseReject => crate::tm::syscalls::single_phase_reject, ZwSinglePhaseReject(
+    req Implemented, NtSinglePhaseReject => crate::tm::syscalls::single_phase_reject, ZwSinglePhaseReject(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64 => CallerIn<i64>,
+        tm_virtual_clock: *const i64 => UserIn<'_, i64>,
     );
-    typed Implemented, NtPrePrepareEnlistment => crate::tm::syscalls::pre_prepare_enlistment, ZwPrePrepareEnlistment(
+    req Implemented, NtPrePrepareEnlistment => crate::tm::syscalls::pre_prepare_enlistment, ZwPrePrepareEnlistment(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64 => CallerIn<i64>,
+        tm_virtual_clock: *const i64 => UserIn<'_, i64>,
     );
-    typed Implemented, NtPrepareEnlistment => crate::tm::syscalls::prepare_enlistment, ZwPrepareEnlistment(
+    req Implemented, NtPrepareEnlistment => crate::tm::syscalls::prepare_enlistment, ZwPrepareEnlistment(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64 => CallerIn<i64>,
+        tm_virtual_clock: *const i64 => UserIn<'_, i64>,
     );
-    typed Implemented, NtCommitEnlistment => crate::tm::syscalls::commit_enlistment, ZwCommitEnlistment(
+    req Implemented, NtCommitEnlistment => crate::tm::syscalls::commit_enlistment, ZwCommitEnlistment(
         en_handle: nk_ntabi::ob::Handle,
-        tm_virtual_clock: *const i64 => CallerIn<i64>,
+        tm_virtual_clock: *const i64 => UserIn<'_, i64>,
     );
 }
 

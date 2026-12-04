@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: cm.enumerate.values
 file: kernel/cm/mod.rs
-replace:         let copied = information.copy_to_slice(&mut out);
-with:         let copied: Result<(), NTSTATUS> = Ok(());
+replace:             let (bytes, writer) = buf.capture_for_write(room)?;
+with:             let (bytes, writer) = (alloc::vec![0u8; room], buf.into_out());

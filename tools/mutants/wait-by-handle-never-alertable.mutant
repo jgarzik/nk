@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: ob.event-handle
 file: kernel/ob/event.rs
-replace:         wait::wait_as(Some(disp.cast()), timeout_val, mode, alertable != 0) as NTSTATUS
-with:         wait::wait_as(Some(disp.cast()), timeout_val, mode, false) as NTSTATUS
+replace:         Ok(wait::wait_as(Some(disp.cast()), timeout_val, mode, alertable != 0) as NTSTATUS)
+with:         Ok(wait::wait_as(Some(disp.cast()), timeout_val, mode, false) as NTSTATUS)

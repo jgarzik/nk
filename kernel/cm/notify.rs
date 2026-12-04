@@ -17,6 +17,7 @@ use super::key_of;
 use crate::ex::work;
 use crate::ke::{Rank, SpinLock, wait};
 use crate::ob::{handle, object};
+use crate::svc::capture::{DeferredUserOut, KernelOnlyPtr, Requestor, UserOut, UserOutBuf, UserVa};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -62,7 +63,7 @@ impl SyncNotify {
 /// How a watcher is told: each part may be absent (0 / None).
 struct Telling {
     /// Deferred user-mode `IO_STATUS_BLOCK` bound to the owning process (`SVC-13`).
-    status_block: Option<crate::svc::capture::DeferredUserOut<IO_STATUS_BLOCK>>,
+    status_block: Option<DeferredUserOut<IO_STATUS_BLOCK>>,
     /// The caller's event, an object referenced for the watch.
     event: Option<object::ObRef<KEVENT>>,
     /// The caller's `WORK_QUEUE_ITEM`, and the queue it goes on.
@@ -230,36 +231,30 @@ pub unsafe extern "C" fn CmUnregisterMachineHiveLoadedNotification(handle: *mut 
 /// | no memory | `STATUS_INSUFFICIENT_RESOURCES` |
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn notify_change_key(
+    rq: &Requestor<'_>,
     key_handle: Handle,
     event: Handle,
-    work_item: crate::svc::capture::KernelOnlyPtr<nk_ntabi::ex::WORK_QUEUE_ITEM>,
-    queue: crate::svc::capture::UserVa,
-    status_block: crate::svc::capture::CallerOut<IO_STATUS_BLOCK>,
+    work_item: KernelOnlyPtr<nk_ntabi::ex::WORK_QUEUE_ITEM>,
+    queue: UserVa,
+    status_block: UserOut<'_, IO_STATUS_BLOCK>,
     filter: u32,
     watch_tree: u8,
-    _buffer: crate::svc::capture::CallerOutBuf,
+    _buffer: UserOutBuf<'_>,
     _buffer_size: u32,
     asynchronous: u8,
-) -> NTSTATUS {
-    let mode = status_block.mode();
-    let handle_mode = crate::svc::capture::handle_mode(mode);
+) -> Result<NTSTATUS, NTSTATUS> {
     // Held to the end of the call: longer than any lock.
-    let held = match key_of(key_handle, super::KEY_NOTIFY) {
-        Ok(held) => held,
-        Err(status) => return status,
-    };
+    let held = key_of(rq, key_handle, super::KEY_NOTIFY)?;
     if !notify::filter_is_legal(filter) {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let event = if event.is_null() {
         None
     } else {
-        match handle::reference_typed::<KEVENT>(event, 0x2, handle_mode) {
-            // The watch's reference from here: dropped automatically when
-            // `Telling` completes or fails to register.
-            Ok((ev, _)) => Some(ev),
-            Err(status) => return status,
-        }
+        // The watch's reference from here: dropped automatically when
+        // `Telling` completes or fails to register.
+        let (ev, _) = handle::reference_typed::<KEVENT>(event, 0x2, rq.handle_mode())?;
+        Some(ev)
     };
     if asynchronous == 0 {
         let sync = SyncNotify::new();
@@ -277,11 +272,12 @@ pub(crate) fn notify_change_key(
             },
         };
         if WATCHES.lock().add(watch).is_err() {
-            return STATUS_INSUFFICIENT_RESOURCES;
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         // SAFETY: `sync` is heap-allocated and kept alive by `Arc` even if
         // `wait_as` returns early on thread termination before `tell` fires.
-        let wait_st = unsafe { wait::wait_as(Some(sync.ev.get().cast()), None, mode, false) };
+        let wait_st =
+            unsafe { wait::wait_as(Some(sync.ev.get().cast()), None, rq.raw_mode(), false) };
         let final_status = sync.status.load(Ordering::Acquire);
         let final_status = if final_status == STATUS_PENDING && wait_st != 0 {
             wait_st as NTSTATUS
@@ -293,11 +289,9 @@ pub(crate) fn notify_change_key(
                 Status: final_status,
                 Information: 0,
             };
-            if let Err(fault) = status_block.write_iosb(iosb) {
-                return fault;
-            }
+            status_block.write_iosb(iosb)?;
         }
-        return final_status;
+        return Ok(final_status);
     }
     // On Windows (`CM_ASYNC_KERNEL_POST_BLOCK` / `PostAsyncKernel`),
     // asynchronous kernel-mode `ZwNotifyChangeKey` never stores or
@@ -305,8 +299,7 @@ pub(crate) fn notify_change_key(
     // pass a stack-local `IO_STATUS_BLOCK` and return on `STATUS_PENDING`.
     // Conversely, user-mode async callers pass an APC routine rather than a
     // kernel `WORK_QUEUE_ITEM`.
-    let is_user = crate::svc::capture::is_user(mode);
-    let async_status_block = if is_user && !status_block.is_null() {
+    let async_status_block = if rq.is_user() && !status_block.is_null() {
         let p = crate::ps::process::PsGetCurrentProcess();
         // SAFETY: `p` is the live calling `EPROCESS`.
         let proc_ref = unsafe { object::ObRef::new_typed(p) };
@@ -331,11 +324,11 @@ pub(crate) fn notify_change_key(
             sync: None,
         },
     };
-    let added = WATCHES.lock().add(watch);
-    match added {
-        Ok(()) => STATUS_PENDING,
-        Err(_) => STATUS_INSUFFICIENT_RESOURCES,
-    }
+    WATCHES
+        .lock()
+        .add(watch)
+        .map(|()| STATUS_PENDING)
+        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)
 }
 
 #[cfg(feature = "selftest")]

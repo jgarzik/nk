@@ -13,7 +13,7 @@ use super::{HIVE, key_of, now, status, wide};
 use crate::ex::pushlock::PushLock;
 use crate::io::file::{self, IoError, OpenRequest};
 use crate::ob::{handle, object};
-use crate::svc::capture;
+use crate::svc::capture::{CapturedObjectAttributes, Requestor, Unsupported, UserIn, UserOut};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -410,20 +410,18 @@ fn update_hivelist(reg_path: &str, file_path: Option<&str>) {
     }
 }
 
-/// Resolve an `OBJECT_ATTRIBUTES` into a full NT path string (supporting
-/// `RootDirectory` via `ob::query_name`).
-fn resolve_oa_path(oa_in: capture::CallerIn<OBJECT_ATTRIBUTES>) -> Result<String, NTSTATUS> {
-    let mode = oa_in.mode();
-    let Some(oa) = oa_in.capture_oa()? else {
-        return Err(STATUS_INVALID_PARAMETER);
-    };
+/// Resolve an already-captured `OBJECT_ATTRIBUTES` into a full NT path string
+/// (supporting `RootDirectory` via `ob::query_name`).
+fn resolve_captured_oa_path(
+    rq: &Requestor<'_>,
+    oa: &CapturedObjectAttributes,
+) -> Result<String, NTSTATUS> {
     let root = oa.root();
-    let rel = oa.into_name().unwrap_or_default();
-    let rel_str = String::from_utf16_lossy(&rel);
+    let rel_str = String::from_utf16_lossy(oa.name().unwrap_or(&[]));
     if root.is_null() {
         return Ok(rel_str);
     }
-    let (body, _) = handle::reference_for(root as u64, None, 0, capture::handle_mode(mode))?;
+    let (body, _) = handle::reference_for(root as u64, None, 0, rq.handle_mode())?;
     // SAFETY: `body` is a live referenced object.
     let prefix = unsafe { crate::ob::query_name(body.body()) }
         .map(|u| String::from_utf16_lossy(&u))
@@ -435,6 +433,16 @@ fn resolve_oa_path(oa_in: capture::CallerIn<OBJECT_ATTRIBUTES>) -> Result<String
     } else {
         Ok(format!("{prefix}\\{rel_str}"))
     }
+}
+
+/// Resolve an `OBJECT_ATTRIBUTES` into a full NT path string (supporting
+/// `RootDirectory` via `ob::query_name`).
+fn resolve_oa_path(
+    rq: &Requestor<'_>,
+    oa_in: UserIn<'_, OBJECT_ATTRIBUTES>,
+) -> Result<String, NTSTATUS> {
+    let oa = oa_in.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
+    resolve_captured_oa_path(rq, &oa)
 }
 
 /// Strip `\REGISTRY\` (case-insensitive) prefix from an NT registry key path to
@@ -678,12 +686,9 @@ fn flush_mount_locked(key: KeyId) -> Result<u64, NTSTATUS> {
 }
 
 /// Flush a single mounted hive by its `root` (or any descendant) `KeyId`.
-fn flush_mount_by_key(key: KeyId) -> NTSTATUS {
+fn flush_mount_by_key(key: KeyId) -> Result<(), NTSTATUS> {
     let _guard = FLUSH_LOCK.lock();
-    match flush_mount_locked(key) {
-        Ok(_) => STATUS_SUCCESS,
-        Err(st) => st,
-    }
+    flush_mount_locked(key).map(|_| ())
 }
 
 /// True once `\Registry\Machine\DRIVERS` has been loaded from `\SystemRoot`.
@@ -715,9 +720,12 @@ pub fn load_drivers_hive() {
 /// (`\SystemRoot\System32\Config\SYSTEM`), import crash-recovered `HvLE` state
 /// if replayed, load extra on-disk machine/default hives if present, and
 /// populate `Control\hivelist`.
-pub extern "C" fn NtInitializeRegistry(_boot_condition: u16) -> NTSTATUS {
+pub(crate) fn initialize_registry(
+    _rq: &Requestor<'_>,
+    _boot_condition: u16,
+) -> Result<NTSTATUS, NTSTATUS> {
     if REGISTRY_INITIALIZED.swap(true, Ordering::AcqRel) {
-        return STATUS_SUCCESS;
+        return Ok(STATUS_SUCCESS);
     }
 
     // Bind `\Registry\Machine\SYSTEM` to `\SystemRoot\System32\Config\SYSTEM`
@@ -823,57 +831,52 @@ pub extern "C" fn NtInitializeRegistry(_boot_condition: u16) -> NTSTATUS {
         load_drivers_hive();
     }
 
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// [`NtFlushKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwflushkey):
 /// atomically flush the disk-backed hive containing `key_handle` (writing
 /// `.LOG1`/`.LOG2` `HvLE` first, then updating primary bins and sequence numbers).
-pub extern "C" fn NtFlushKey(key_handle: Handle) -> NTSTATUS {
-    let held = match key_of(key_handle, 0) {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
-    flush_mount_by_key(held.key())
+pub(crate) fn flush_key(rq: &Requestor<'_>, key_handle: Handle) -> Result<NTSTATUS, NTSTATUS> {
+    let held = key_of(rq, key_handle, 0)?;
+    flush_mount_by_key(held.key())?;
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtSaveKey`: serialize the subtree rooted at `key_handle` as a clean REGF
 /// v1.5 file and write it to `file_handle`.
-pub extern "C" fn NtSaveKey(key_handle: Handle, file_handle: Handle) -> NTSTATUS {
-    NtSaveKeyEx(key_handle, file_handle, 0)
+pub(crate) fn save_key(
+    rq: &Requestor<'_>,
+    key_handle: Handle,
+    file_handle: Handle,
+) -> Result<NTSTATUS, NTSTATUS> {
+    save_key_ex(rq, key_handle, file_handle, 0)
 }
 
 /// `NtSaveKeyEx`: serialize the subtree rooted at `key_handle` as a clean REGF
 /// v1.5 file and write it to `file_handle`.
-pub extern "C" fn NtSaveKeyEx(key_handle: Handle, file_handle: Handle, _format: u32) -> NTSTATUS {
-    let mode = capture::mode();
-    if let Err(st) = require_privilege(SE_BACKUP_PRIVILEGE, mode) {
-        return st;
-    }
-    let held = match key_of(key_handle, KEY_READ) {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
-    let (file_obj, _) = match handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
+pub(crate) fn save_key_ex(
+    rq: &Requestor<'_>,
+    key_handle: Handle,
+    file_handle: Handle,
+    _format: u32,
+) -> Result<NTSTATUS, NTSTATUS> {
+    require_privilege(SE_BACKUP_PRIVILEGE, rq.raw_mode())?;
+    let held = key_of(rq, key_handle, KEY_READ)?;
+    let (file_obj, _) = handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
         file_handle,
         FILE_WRITE_DATA,
-        capture::handle_mode(mode),
-    ) {
-        Ok(f) => f,
-        Err(st) => return st,
-    };
+        rq.handle_mode(),
+    )?;
     let bytes = {
         let hive = HIVE.read();
-        match save::save(&hive, held.key(), 1) {
-            Ok(b) => b,
-            Err(e) => return save_err(e),
-        }
+        save::save(&hive, held.key(), 1).map_err(save_err)?
     };
 
     // Open a temporary kernel handle to the validated `FILE_OBJECT` so
     // `file::write_at` can read our kernel `bytes` buffer under `KERNEL_MODE`.
     // SAFETY: `file_obj` is a live referenced `FILE_OBJECT`.
-    let kh = match unsafe {
+    let kh = unsafe {
         handle::open_with(
             file_obj.as_ptr().cast(),
             GENERIC_RW_SYNC,
@@ -883,93 +886,81 @@ pub extern "C" fn NtSaveKeyEx(key_handle: Handle, file_handle: Handle, _format: 
             },
             true,
         )
-    } {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
+    }?;
     let res = write_chunks(kh, 0, &bytes).and_then(|()| flush_checked(kh));
     file::close(kh);
-    match res {
-        Ok(()) => STATUS_SUCCESS,
-        Err(st) => st,
-    }
+    res?;
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtLoadKey`: load a REGF hive from `source_file` onto `target_key`.
 pub(crate) fn load_key(
-    target_key: capture::CallerIn<OBJECT_ATTRIBUTES>,
-    source_file: capture::CallerIn<OBJECT_ATTRIBUTES>,
-) -> NTSTATUS {
-    load_key2(target_key, source_file, 0)
+    rq: &Requestor<'_>,
+    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
+    source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    load_key2(rq, target_key, source_file, 0)
 }
 
 /// `NtLoadKey2`: load a REGF hive from `source_file` onto `target_key`.
 pub(crate) fn load_key2(
-    target_key: capture::CallerIn<OBJECT_ATTRIBUTES>,
-    source_file: capture::CallerIn<OBJECT_ATTRIBUTES>,
+    rq: &Requestor<'_>,
+    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
+    source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
     _flags: u32,
-) -> NTSTATUS {
-    let mode = target_key.mode();
-    if let Err(st) = require_privilege(SE_RESTORE_PRIVILEGE, mode) {
-        return st;
-    }
-    let reg_path = match resolve_oa_path(target_key) {
-        Ok(p) => p,
-        Err(st) => return st,
-    };
-    let file_path = match resolve_oa_path(source_file) {
-        Ok(p) => p,
-        Err(st) => return st,
-    };
-    match load_hive_internal(&reg_path, &file_path, mode) {
-        Ok(_) => STATUS_SUCCESS,
-        Err(st) => st,
-    }
+) -> Result<NTSTATUS, NTSTATUS> {
+    require_privilege(SE_RESTORE_PRIVILEGE, rq.raw_mode())?;
+    let reg_path = resolve_oa_path(rq, target_key)?;
+    let file_path = resolve_oa_path(rq, source_file)?;
+    load_hive_internal(&reg_path, &file_path, rq.raw_mode())?;
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtLoadKeyEx`: load a REGF hive and optionally return a root handle.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_key_ex(
-    target_key: capture::CallerIn<OBJECT_ATTRIBUTES>,
-    source_file: capture::CallerIn<OBJECT_ATTRIBUTES>,
-    flags: u32,
+    rq: &Requestor<'_>,
+    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
+    source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
+    _flags: u32,
     _trust_class_key: Handle,
     _event: Handle,
     desired_access: u32,
-    root_handle: capture::CallerOut<Handle>,
-    io_status: capture::Unsupported,
-) -> NTSTATUS {
-    if let Err(st) = io_status.reject_if_present() {
-        return st;
-    }
-    let st = load_key2(target_key, source_file, flags);
-    if !nt_success(st) {
-        return st;
-    }
+    root_handle: UserOut<'_, Handle>,
+    io_status: Unsupported,
+) -> Result<NTSTATUS, NTSTATUS> {
+    io_status.reject_if_present()?;
+    require_privilege(SE_RESTORE_PRIVILEGE, rq.raw_mode())?;
+    // Capture `target_key` once and reuse the snapshot for both mount resolution
+    // and optional root handle opening (avoiding double-fetch).
+    let target_oa = target_key.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
+    let reg_path = resolve_captured_oa_path(rq, &target_oa)?;
+    let file_path = resolve_oa_path(rq, source_file)?;
+    load_hive_internal(&reg_path, &file_path, rq.raw_mode())?;
     if !root_handle.is_null() {
-        return super::open_key(root_handle, desired_access, target_key);
+        return super::open_key_captured(rq, root_handle, desired_access, target_oa, 0);
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtLoadKey3`: extended `NtLoadKeyEx`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_key3(
-    target_key: capture::CallerIn<OBJECT_ATTRIBUTES>,
-    source_file: capture::CallerIn<OBJECT_ATTRIBUTES>,
+    rq: &Requestor<'_>,
+    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
+    source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
     flags: u32,
-    load_parameters: capture::Unsupported,
+    load_parameters: Unsupported,
     load_parameter_count: u32,
     desired_access: u32,
-    root_handle: capture::CallerOut<Handle>,
+    root_handle: UserOut<'_, Handle>,
     _reserved: u32,
-) -> NTSTATUS {
-    if load_parameter_count != 0
-        && let Err(st) = load_parameters.reject_if_present()
-    {
-        return st;
+) -> Result<NTSTATUS, NTSTATUS> {
+    if load_parameter_count != 0 {
+        load_parameters.reject_if_present()?;
     }
     load_key_ex(
+        rq,
         target_key,
         source_file,
         flags,
@@ -977,47 +968,40 @@ pub(crate) fn load_key3(
         Handle::NULL,
         desired_access,
         root_handle,
-        capture::Unsupported::absent(),
+        Unsupported::absent(),
     )
 }
 
 /// `NtUnloadKey`: flush and unload a mounted hive subtree.
-pub(crate) fn unload_key(target_key: capture::CallerIn<OBJECT_ATTRIBUTES>) -> NTSTATUS {
-    unload_key2(target_key, 0)
+pub(crate) fn unload_key(
+    rq: &Requestor<'_>,
+    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    unload_key2(rq, target_key, 0)
 }
 
 /// `NtUnloadKey2`: flush and unload a mounted hive subtree (`REG_FORCE_UNLOAD`
 /// forces unload even with open handles).
 pub(crate) fn unload_key2(
-    target_key: capture::CallerIn<OBJECT_ATTRIBUTES>,
+    rq: &Requestor<'_>,
+    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
     flags: u32,
-) -> NTSTATUS {
-    let mode = target_key.mode();
-    if let Err(st) = require_privilege(SE_RESTORE_PRIVILEGE, mode) {
-        return st;
-    }
-    let reg_path = match resolve_oa_path(target_key) {
-        Ok(p) => p,
-        Err(st) => return st,
-    };
-    let rel = match strip_registry_root(&reg_path) {
-        Ok(r) => r,
-        Err(st) => return st,
-    };
+) -> Result<NTSTATUS, NTSTATUS> {
+    require_privilege(SE_RESTORE_PRIVILEGE, rq.raw_mode())?;
+    let reg_path = resolve_oa_path(rq, target_key)?;
+    let rel = strip_registry_root(&reg_path)?;
 
     let _flush_guard = FLUSH_LOCK.lock();
     let key = {
         let hive = HIVE.read();
-        match hive.open(KeyId::from_index(0), &wide(&rel)) {
-            Ok(k) => k,
-            Err(e) => return status(e),
-        }
+        hive.open(KeyId::from_index(0), &wide(&rel))
+            .map_err(status)?
     };
 
     // Only an exact mounted hive root may be unloaded (never arbitrary keys).
     let is_mounted_root = MOUNTS.read().iter().any(|m| m.root == key);
     if !is_mounted_root {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
 
     // Flush before unloading; abort if flushing fails so dirty state is not
@@ -1028,23 +1012,18 @@ pub(crate) fn unload_key2(
     const MAX_UNLOAD_RETRIES: usize = 8;
     let mut removed = false;
     for _ in 0..MAX_UNLOAD_RETRIES {
-        let flushed_seq = match flush_mount_locked(key) {
-            Ok(seq) => seq,
-            Err(st) => return st,
-        };
+        let flushed_seq = flush_mount_locked(key)?;
         let mut hive = HIVE.lock();
         if HIVE_WRITE_SEQ.load(Ordering::Acquire) != flushed_seq {
             continue;
         }
-        if let Err(e) = hive.remove_subtree(key, force) {
-            return status(e);
-        }
+        hive.remove_subtree(key, force).map_err(status)?;
         bump_write_seq();
         removed = true;
         break;
     }
     if !removed {
-        return STATUS_CANNOT_DELETE;
+        return Err(STATUS_CANNOT_DELETE);
     }
 
     let removed_reg = {
@@ -1055,28 +1034,28 @@ pub(crate) fn unload_key2(
     if let Some(reg) = removed_reg {
         update_hivelist(&reg, None);
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtUnloadKeyEx`: unload a mounted hive subtree and optionally signal `event`.
 pub(crate) fn unload_key_ex(
-    target_key: capture::CallerIn<OBJECT_ATTRIBUTES>,
+    rq: &Requestor<'_>,
+    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
     event: Handle,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     const EVENT_MODIFY_STATE: u32 = 0x0002;
-    let mode = target_key.mode();
-    let st = unload_key2(target_key, 0);
+    let st = unload_key2(rq, target_key, 0)?;
     if nt_success(st)
         && !event.is_null()
         && let Ok((ev, _)) = handle::reference_for(
             event.as_u64(),
             Some(&raw const object::EVENT_TYPE),
             EVENT_MODIFY_STATE,
-            capture::handle_mode(mode),
+            rq.handle_mode(),
         )
     {
         // SAFETY: `ev` is a live `EVENT_TYPE` object (`KEVENT`).
         unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
     }
-    st
+    Ok(st)
 }

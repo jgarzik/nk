@@ -2577,8 +2577,10 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
 /// `NtCommitRegistryTransaction` / `NtRollbackRegistryTransaction` lifecycle
 /// and leak check.
 fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
-    use crate::svc::nt::{NtCreateRegistryTransaction, NtOpenRegistryTransaction};
-    use crate::tm::syscalls::{NtCommitRegistryTransaction, NtRollbackRegistryTransaction};
+    use crate::svc::nt::{
+        NtCommitRegistryTransaction, NtCreateRegistryTransaction, NtOpenRegistryTransaction,
+        NtRollbackRegistryTransaction,
+    };
     use nk_ntabi::ob::{OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
     use nk_ntabi::status::STATUS_SUCCESS;
 

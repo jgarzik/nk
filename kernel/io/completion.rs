@@ -7,7 +7,7 @@
 use crate::ke::spinlock::{Rank, SpinLock};
 use crate::ke::wait;
 use crate::ob::{self, handle, object};
-use crate::svc::capture::{self, CallerIn, CallerOut, CallerOutBuf};
+use crate::svc::capture::{Requestor, UserIn, UserOut, UserOutBuf, UserVa};
 use alloc::collections::VecDeque;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -357,16 +357,14 @@ impl IoCompletion {
 
 /// [`NtCreateIoCompletion`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntcreateiocompletion).
 pub(crate) fn create_io_completion(
-    io_completion_handle: CallerOut<Handle>,
+    rq: &Requestor<'_>,
+    io_completion_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     number_of_concurrent_threads: u32,
-) -> NTSTATUS {
-    let mode = io_completion_handle.mode();
-    let oa = match object_attributes.capture_oa() {
-        Ok(oa) => oa,
-        Err(st) => return st,
-    };
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    let oa = object_attributes.capture_oa()?;
     let (root, name, attrs) = match oa.as_ref() {
         Some(a) => (
             a.root(),
@@ -375,41 +373,31 @@ pub(crate) fn create_io_completion(
         ),
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let sd = match crate::se::assign_created_sd_from_oa(
+    let sd = crate::se::assign_created_sd_from_oa(
         oa.as_ref(),
         false,
         &object::IO_COMPLETION_TYPE.generic_mapping_copy(),
-        capture::PreviousMode::from_raw(mode),
-    ) {
-        Ok(sd) => sd,
-        Err(st) => return st,
-    };
-    let Some(held) = IoCompletion::create(&name, number_of_concurrent_threads) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
+        rq.mode(),
+    )?;
+    let held = IoCompletion::create(&name, number_of_concurrent_threads)
+        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     if let Some(ref sd_bytes) = sd
         && !ob::security::set_typed(&held, sd_bytes)
     {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
 
     let (target_ref, existed) = if !name.is_empty() {
-        let start = match ob::resolve_namespace_root(root, false, mode) {
-            Ok(d) => d,
-            Err(st) => return st,
-        };
+        let start = ob::resolve_namespace_root(root, false, mode)?;
         let permanent = (attrs & OBJ_PERMANENT) != 0;
         let open_if = (attrs & OBJ_OPENIF) != 0;
-        match ob::insert_named_typed(start.as_ref(), &name, held, permanent, open_if, mode) {
-            Ok(res) => res,
-            Err(st) => return st,
-        }
+        ob::insert_named_typed(start.as_ref(), &name, held, permanent, open_if, mode)?
     } else {
         (held, false)
     };
 
     let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
-    let h = match handle::open_typed(
+    let h = handle::open_typed(
         &target_ref,
         desired_access,
         Attributes {
@@ -417,47 +405,39 @@ pub(crate) fn create_io_completion(
             protect_from_close: false,
         },
         kernel_handle,
-    ) {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
+    )?;
     if let Err(st) = io_completion_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
-        return st;
+        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        return Err(st);
     }
-    if existed {
+    Ok(if existed {
         STATUS_OBJECT_NAME_EXISTS
     } else {
         STATUS_SUCCESS
-    }
+    })
 }
 
 /// `NtOpenIoCompletion`: open an existing named I/O completion port.
 pub(crate) fn open_io_completion(
-    io_completion_handle: CallerOut<Handle>,
+    rq: &Requestor<'_>,
+    io_completion_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
-) -> NTSTATUS {
-    let mode = io_completion_handle.mode();
-    let Some(oa) = (match object_attributes.capture_oa() {
-        Ok(oa) => oa,
-        Err(st) => return st,
-    }) else {
-        return STATUS_INVALID_PARAMETER;
-    };
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    let oa = object_attributes
+        .capture_oa()?
+        .ok_or(STATUS_INVALID_PARAMETER)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
-        return STATUS_OBJECT_NAME_INVALID;
+        return Err(STATUS_OBJECT_NAME_INVALID);
     }
     let (found, granted) =
-        match ob::open_by_name_typed::<IoCompletion>(root, &name, oa_attrs, desired_access, mode) {
-            Ok(res) => res,
-            Err(st) => return st,
-        };
+        ob::open_by_name_typed::<IoCompletion>(root, &name, oa_attrs, desired_access, mode)?;
     let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
-    let h = match handle::open_typed(
+    let h = handle::open_typed(
         &found,
         granted,
         Attributes {
@@ -465,53 +445,49 @@ pub(crate) fn open_io_completion(
             protect_from_close: false,
         },
         kernel_handle,
-    ) {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
+    )?;
     if let Err(st) = io_completion_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
-        return st;
+        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        return Err(st);
     }
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtSetIoCompletion`: post a completion packet to `io_completion_handle`.
-pub fn NtSetIoCompletion(
+pub(crate) fn set_io_completion(
+    rq: &Requestor<'_>,
     io_completion_handle: Handle,
-    key_context: capture::UserVa,
-    apc_context: capture::UserVa,
+    key_context: UserVa,
+    apc_context: UserVa,
     io_status: NTSTATUS,
     io_status_information: usize,
-) -> NTSTATUS {
-    let mode = capture::handle_mode(capture::mode());
-    let (held, _) = match handle::reference_typed::<IoCompletion>(
+) -> Result<NTSTATUS, NTSTATUS> {
+    let (held, _) = handle::reference_typed::<IoCompletion>(
         io_completion_handle,
         IO_COMPLETION_MODIFY_STATE,
-        mode,
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
-    held.post(
+        rq.handle_mode(),
+    )?;
+    Ok(held.post(
         key_context.addr(),
         apc_context.addr(),
         io_status,
         io_status_information,
-    )
+    ))
 }
 
 /// `NtSetIoCompletionEx`: post a completion packet (accepting an optional
 /// reserve packet handle).
-pub fn NtSetIoCompletionEx(
+pub(crate) fn set_io_completion_ex(
+    rq: &Requestor<'_>,
     io_completion_handle: Handle,
     _io_completion_packet_handle: Handle,
-    key_context: capture::UserVa,
-    apc_context: capture::UserVa,
+    key_context: UserVa,
+    apc_context: UserVa,
     io_status: NTSTATUS,
     io_status_information: usize,
-) -> NTSTATUS {
-    NtSetIoCompletion(
+) -> Result<NTSTATUS, NTSTATUS> {
+    set_io_completion(
+        rq,
         io_completion_handle,
         key_context,
         apc_context,
@@ -522,119 +498,87 @@ pub fn NtSetIoCompletionEx(
 
 /// `NtQueryIoCompletion`: query queue depth (`IoCompletionBasicInformation` = class 0, 4 bytes).
 pub(crate) fn query_io_completion(
+    rq: &Requestor<'_>,
     io_completion_handle: Handle,
     class: u32,
-    information: CallerOutBuf,
+    mut information: UserOutBuf<'_>,
     length: u32,
-    return_length: CallerOut<u32>,
-) -> NTSTATUS {
-    let mode = information.mode();
+    return_length: UserOut<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     if class != 0 {
-        return STATUS_INVALID_INFO_CLASS;
+        return Err(STATUS_INVALID_INFO_CLASS);
     }
-    if let Err(st) = return_length.write_opt(4u32) {
-        return st;
-    }
+    return_length.write_opt(4u32)?;
     if length < 4 {
-        return STATUS_INFO_LENGTH_MISMATCH;
+        return Err(STATUS_INFO_LENGTH_MISMATCH);
     }
-    let (held, _) = match handle::reference_typed::<IoCompletion>(
+    let (held, _) = handle::reference_typed::<IoCompletion>(
         io_completion_handle,
         IO_COMPLETION_QUERY_STATE,
-        capture::handle_mode(mode),
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
+        rq.handle_mode(),
+    )?;
     let d = held.depth();
-    match information.write(d) {
-        Ok(()) => STATUS_SUCCESS,
-        Err(st) => st,
-    }
+    information.write(d)?;
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtRemoveIoCompletion`: dequeue one packet from `io_completion_handle`.
 pub(crate) fn remove_io_completion(
+    rq: &Requestor<'_>,
     io_completion_handle: Handle,
-    key_context: CallerOut<*mut c_void>,
-    apc_context: CallerOut<*mut c_void>,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    timeout: CallerIn<i64>,
-) -> NTSTATUS {
-    let mode = key_context.mode();
-    let timeout_val = match timeout.read_opt() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
-    let (held, _) = match handle::reference_typed::<IoCompletion>(
+    key_context: UserOut<'_, *mut c_void>,
+    apc_context: UserOut<'_, *mut c_void>,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    timeout: UserIn<'_, i64>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let timeout_val = timeout.read_opt()?;
+    let (held, _) = handle::reference_typed::<IoCompletion>(
         io_completion_handle,
         IO_COMPLETION_MODIFY_STATE,
-        capture::handle_mode(mode),
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
+        rq.handle_mode(),
+    )?;
     let mut entry = [FileIoCompletionInformation::ZERO];
-    match held.remove_ex(&mut entry, timeout_val, false, mode) {
-        Ok(_) => {
-            if let Err(st) = key_context.write(entry[0].key_context) {
-                return st;
-            }
-            if let Err(st) = apc_context.write(entry[0].apc_context) {
-                return st;
-            }
-            if let Err(st) = io_status_block.write_iosb(IO_STATUS_BLOCK {
-                Status: entry[0].status,
-                Information: entry[0].information,
-            }) {
-                return st;
-            }
-            STATUS_SUCCESS
-        }
-        Err(st) => st,
-    }
+    held.remove_ex(&mut entry, timeout_val, false, rq.raw_mode())?;
+    key_context.write(entry[0].key_context)?;
+    apc_context.write(entry[0].apc_context)?;
+    io_status_block.write_iosb(IO_STATUS_BLOCK {
+        Status: entry[0].status,
+        Information: entry[0].information,
+    })?;
+    Ok(STATUS_SUCCESS)
 }
 
 /// `NtRemoveIoCompletionEx`: batch-dequeue up to `count` packets from `io_completion_handle`.
 pub(crate) fn remove_io_completion_ex(
+    rq: &Requestor<'_>,
     io_completion_handle: Handle,
-    io_completion_information: CallerOutBuf,
+    mut io_completion_information: UserOutBuf<'_>,
     count: u32,
-    num_entries_removed: CallerOut<u32>,
-    timeout: CallerIn<i64>,
+    num_entries_removed: UserOut<'_, u32>,
+    timeout: UserIn<'_, i64>,
     alertable: u8,
-) -> NTSTATUS {
-    let mode = io_completion_information.mode();
+) -> Result<NTSTATUS, NTSTATUS> {
     if count == 0 {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let capped = (count as usize).min(64);
-    let timeout_val = match timeout.read_opt() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
-    let (held, _) = match handle::reference_typed::<IoCompletion>(
+    let timeout_val = timeout.read_opt()?;
+    let (held, _) = handle::reference_typed::<IoCompletion>(
         io_completion_handle,
         IO_COMPLETION_MODIFY_STATE,
-        capture::handle_mode(mode),
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
+        rq.handle_mode(),
+    )?;
     let mut entries = [FileIoCompletionInformation::ZERO; 64];
-    match held.remove_ex(&mut entries[..capped], timeout_val, alertable != 0, mode) {
-        Ok(n) => {
-            let src = FileIoCompletionInformation::as_bytes_slice(&entries[..n]);
-            if let Err(st) = io_completion_information.copy_from_slice(src) {
-                return st;
-            }
-            if let Err(st) = num_entries_removed.write(n as u32) {
-                return st;
-            }
-            STATUS_SUCCESS
-        }
-        Err(st) => st,
-    }
+    let n = held.remove_ex(
+        &mut entries[..capped],
+        timeout_val,
+        alertable != 0,
+        rq.raw_mode(),
+    )?;
+    let src = FileIoCompletionInformation::as_bytes_slice(&entries[..n]);
+    io_completion_information.copy_from_slice(src)?;
+    num_entries_removed.write(n as u32)?;
+    Ok(STATUS_SUCCESS)
 }
 
 /// [`IoSetIoCompletion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/):

@@ -246,7 +246,7 @@ mod x64 {
             }
             // SAFETY: readable user slot.
             let dir_h = unsafe { dir_h_slot.read() };
-            let st_tmp = as_user_mode(|| crate::ob::directory::NtMakeTemporaryObject(dir_h));
+            let st_tmp = as_user_mode(|| crate::svc::nt::NtMakeTemporaryObject(dir_h));
             let _ = as_user_mode(|| crate::ps::NtClose(dir_h));
             if st_tmp != STATUS_ACCESS_DENIED {
                 return Err(
@@ -3260,7 +3260,6 @@ nk_harden_ss_end:
     ///     `SeBackupPrivilege` + `FILE_WRITE_DATA` on `NtSaveKey`, exact mount-root
     ///     check on `NtUnloadKey2`, and live `NtAdjustPrivilegesToken` toggling.
     pub fn check_registry_hardening() -> Result<(), &'static str> {
-        use crate::cm;
         use nk_ntabi::se::{LUID, LUID_AND_ATTRIBUTES};
         use nk_se::token::{SE_BACKUP_PRIVILEGE, SE_PRIVILEGE_ENABLED, SE_RESTORE_PRIVILEGE};
 
@@ -3458,8 +3457,8 @@ nk_harden_ss_end:
                         crate::svc::nt::NtQueryInformationTransaction(tx_h, 0, tx_info, 24, tx_ret)
                     }
                 });
-                let st_commit = as_user_mode(|| crate::tm::syscalls::NtCommitTransaction(tx_h, 0));
-                let st_rb = as_user_mode(|| crate::tm::syscalls::NtRollbackTransaction(tx_h, 0));
+                let st_commit = as_user_mode(|| crate::svc::nt::NtCommitTransaction(tx_h, 0));
+                let st_rb = as_user_mode(|| crate::svc::nt::NtRollbackTransaction(tx_h, 0));
                 let _ = handle::close_for(tx_h.as_u64(), nk_ob::handles::Mode::User);
                 if st_q != STATUS_SUCCESS {
                     return Err(
@@ -3477,7 +3476,7 @@ nk_harden_ss_end:
                         crate::svc::nt::NtFreezeTransactions(core::ptr::null(), core::ptr::null())
                     }
                 });
-                let st_thaw = as_user_mode(|| crate::tm::syscalls::NtThawTransactions());
+                let st_thaw = as_user_mode(|| crate::svc::nt::NtThawTransactions());
                 if st_freeze != STATUS_PRIVILEGE_NOT_HELD || st_thaw != STATUS_PRIVILEGE_NOT_HELD {
                     return Err("UserMode NtFreeze/ThawTransactions bypassed SeBackupPrivilege");
                 }
@@ -3508,7 +3507,7 @@ nk_harden_ss_end:
             // 3. Without `SeBackupPrivilege` enabled, UserMode `NtSaveKey` fails
             //    with `STATUS_PRIVILEGE_NOT_HELD`.
             let st_save_nopriv = as_user_mode(|| {
-                cm::hive::NtSaveKey(
+                crate::svc::nt::NtSaveKey(
                     nk_ntabi::ob::Handle::from_raw(key_h),
                     nk_ntabi::ob::Handle::from_raw(file_h as *mut c_void),
                 )
@@ -3587,7 +3586,7 @@ nk_harden_ss_end:
                 // still be rejected with `STATUS_ACCESS_DENIED`.
                 if file_h != 0 {
                     let st_save_ro = as_user_mode(|| {
-                        cm::hive::NtSaveKey(
+                        crate::svc::nt::NtSaveKey(
                             nk_ntabi::ob::Handle::from_raw(key_h),
                             nk_ntabi::ob::Handle::from_raw(file_h as *mut c_void),
                         )

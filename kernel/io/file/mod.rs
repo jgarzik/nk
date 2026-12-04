@@ -430,22 +430,22 @@ impl Buffer {
         }
     }
 
-    /// Construct from a length-bounded [`CallerInBuf`](crate::svc::capture::CallerInBuf),
+    /// Construct from a length-bounded [`UserInBuf`](crate::svc::capture::UserInBuf),
     /// deriving both pointer and length from the wrapper (`IO-2`).
-    pub(crate) fn from_caller_in(buf: crate::svc::capture::CallerInBuf) -> Result<Self, NTSTATUS> {
-        let len = buf.len_checked()?;
-        // SAFETY: `CallerInBuf` upholds the kernel/user contract for `[ptr, ptr + len)`.
-        Ok(unsafe { Self::from_raw(buf.as_raw().cast_mut(), len) })
+    pub(crate) fn from_user_in(buf: crate::svc::capture::UserInBuf<'_>) -> Result<Self, NTSTATUS> {
+        let (ptr, len) = buf.into_raw_parts()?;
+        // SAFETY: `UserInBuf` upholds the kernel/user contract for `[ptr, ptr + len)`.
+        Ok(unsafe { Self::from_raw(ptr.cast_mut(), len) })
     }
 
-    /// Construct from a length-bounded [`CallerOutBuf`](crate::svc::capture::CallerOutBuf),
+    /// Construct from a length-bounded [`UserOutBuf`](crate::svc::capture::UserOutBuf),
     /// deriving both pointer and length from the wrapper (`IO-2`).
-    pub(crate) fn from_caller_out(
-        buf: crate::svc::capture::CallerOutBuf,
+    pub(crate) fn from_user_out(
+        buf: crate::svc::capture::UserOutBuf<'_>,
     ) -> Result<Self, NTSTATUS> {
-        let len = buf.len_checked()?;
-        // SAFETY: `CallerOutBuf` upholds the kernel/user contract for `[ptr, ptr + len)`.
-        Ok(unsafe { Self::from_raw(buf.as_raw_mut(), len) })
+        let (ptr, len) = buf.into_raw_parts()?;
+        // SAFETY: `UserOutBuf` upholds the kernel/user contract for `[ptr, ptr + len)`.
+        Ok(unsafe { Self::from_raw(ptr, len) })
     }
 
     /// Construct from a raw pointer and byte length (internal kernel/driver paths).

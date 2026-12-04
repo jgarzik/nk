@@ -12,7 +12,9 @@
 
 use super::file::{self, Extra, Kind, OpenRequest};
 use crate::ob::handle::OBJ_KERNEL_HANDLE;
-use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerOut, CallerOutBuf, UserVa};
+use crate::svc::capture::{
+    Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserSelfDelimited, UserVa,
+};
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::ob::{
@@ -24,45 +26,37 @@ use nk_ntabi::status::*;
 /// `IoCreateFileSpecifyDeviceObjectHint`.
 #[allow(clippy::too_many_arguments)]
 fn create_file_inner(
-    file_handle: CallerOut<Handle>,
+    rq: &Requestor<'_>,
+    file_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    allocation_size: CallerIn<i64>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    allocation_size: UserIn<'_, i64>,
     file_attributes: u32,
     share_access: u32,
     create_disposition: u32,
     create_options: u32,
-    ea_buffer: CallerInBuf,
+    ea_buffer: UserInBuf<'_>,
     ea_length: u32,
     kind: Kind,
     extra_location_flags: u8,
     ecp_list: usize,
     device_object_hint: usize,
     txn_parameters: usize,
-) -> NTSTATUS {
-    let mode = file_handle.mode();
-    let Some(oa) = (match object_attributes.capture_oa() {
-        Ok(oa) => oa,
-        Err(status) => return status,
-    }) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let allocation_size = match allocation_size.read_opt() {
-        Ok(v) => v.unwrap_or(0),
-        Err(status) => return status,
-    };
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    let oa = object_attributes
+        .capture_oa()?
+        .ok_or(STATUS_INVALID_PARAMETER)?;
+    let allocation_size = allocation_size.read_opt()?.unwrap_or(0);
     const MAX_EA_LENGTH: u32 = 64 * 1024;
     let ea_data = if !ea_buffer.is_null() && ea_length != 0 {
         if ea_length > MAX_EA_LENGTH {
-            return STATUS_EA_TOO_LARGE;
+            return Err(STATUS_EA_TOO_LARGE);
         }
-        let raw = match ea_buffer.capture_bytes(ea_length as usize) {
-            Ok(b) => b,
-            Err(status) => return status,
-        };
+        let raw = ea_buffer.capture_bytes(ea_length as usize)?;
         if let Err((status, _)) = file::validate_ea_buffer(&raw) {
-            return status;
+            return Err(status);
         }
         Some(raw)
     } else {
@@ -112,16 +106,16 @@ fn create_file_inner(
                 .and_then(|()| io_status_block.write_iosb(iosb));
             if let Err(status) = write {
                 let _ = crate::ob::handle::close(handle);
-                return status;
+                return Err(status);
             }
-            result.status
+            Ok(result.status)
         }
         Err(status) => {
             if crate::kd::trace_miss() {
                 let s = alloc::string::String::from_utf16_lossy(&name);
                 kprintln!("file-miss: NtCreateFile({s:?}) -> {status:#x}");
             }
-            status
+            Err(status)
         }
     }
 }
@@ -147,19 +141,21 @@ fn create_file_inner(
 /// `IRP.AssociatedIrp.SystemBuffer` / `IrpSp.Parameters.Create.EaLength`.
 #[allow(clippy::too_many_arguments)]
 pub fn create_file(
-    file_handle: CallerOut<Handle>,
+    rq: &Requestor<'_>,
+    file_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    allocation_size: CallerIn<i64>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    allocation_size: UserIn<'_, i64>,
     file_attributes: u32,
     share_access: u32,
     create_disposition: u32,
     create_options: u32,
-    ea_buffer: CallerInBuf,
+    ea_buffer: UserInBuf<'_>,
     ea_length: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     create_file_inner(
+        rq,
         file_handle,
         desired_access,
         object_attributes,
@@ -184,25 +180,26 @@ pub fn create_file(
 /// attributes, allocation size or extended attributes, as Windows'
 /// own routine calls the common one.
 pub fn open_file(
-    file_handle: CallerOut<Handle>,
+    rq: &Requestor<'_>,
+    file_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     share_access: u32,
     open_options: u32,
-) -> NTSTATUS {
-    let mode = file_handle.mode();
+) -> Result<NTSTATUS, NTSTATUS> {
     create_file(
+        rq,
         file_handle,
         desired_access,
         object_attributes,
         io_status_block,
-        CallerIn::null(mode),
+        UserIn::null(rq),
         0,
         share_access,
         FILE_OPEN,
         open_options,
-        CallerInBuf::null(mode),
+        UserInBuf::null(rq),
         0,
     )
 }
@@ -210,7 +207,10 @@ pub fn open_file(
 /// Validate and reset an optional caller event handle (`EVENT_MODIFY_STATE`)
 /// before dispatching a file I/O request, returning the held `ObRef` so the
 /// completion path can signal it safely.
-fn prepare_io_event(event: Handle, mode: i8) -> Result<Option<crate::ob::object::ObRef>, NTSTATUS> {
+fn prepare_io_event(
+    rq: &Requestor<'_>,
+    event: Handle,
+) -> Result<Option<crate::ob::object::ObRef>, NTSTATUS> {
     const EVENT_MODIFY_STATE: u32 = 0x0002;
     if event.is_null() {
         return Ok(None);
@@ -220,7 +220,7 @@ fn prepare_io_event(event: Handle, mode: i8) -> Result<Option<crate::ob::object:
         event.as_u64() & !1,
         Some(&raw const crate::ob::object::EVENT_TYPE),
         EVENT_MODIFY_STATE,
-        crate::svc::capture::handle_mode(mode),
+        rq.handle_mode(),
     )?;
     // SAFETY: `ev` holds a live reference to an `EVENT_TYPE` object (`KEVENT`).
     unsafe { crate::ke::wait::KeResetEvent(ev.body().cast()) };
@@ -277,45 +277,35 @@ impl Drop for SyncFileLock {
 /// through either the async or synchronous unified transfer pipeline.
 #[allow(clippy::too_many_arguments)]
 fn nt_transfer_file(
+    rq: &Requestor<'_>,
     major: u8,
     file_handle: Handle,
     event: Handle,
     apc_routine: UserVa,
     apc_context: UserVa,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     buf: file::Buffer,
-    byte_offset: CallerIn<i64>,
-) -> NTSTATUS {
+    byte_offset: UserIn<'_, i64>,
+) -> Result<NTSTATUS, NTSTATUS> {
     const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
     const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
-    let mode = io_status_block.mode();
-    if let Err(st) = io_status_block.probe_write(1) {
-        return st;
-    }
-    let off = match byte_offset.read_opt() {
-        Ok(None) | Ok(Some(FILE_USE_FILE_POINTER_POSITION)) => None,
-        Ok(Some(FILE_WRITE_TO_END_OF_FILE)) if major == IRP_MJ_WRITE => {
-            Some(FILE_WRITE_TO_END_OF_FILE)
-        }
-        Ok(Some(v)) if v < 0 => return STATUS_INVALID_PARAMETER,
-        Ok(Some(v)) => Some(v),
-        Err(st) => return st,
+    let mode = rq.raw_mode();
+    io_status_block.probe_write(1)?;
+    let off = match byte_offset.read_opt()? {
+        None | Some(FILE_USE_FILE_POINTER_POSITION) => None,
+        Some(FILE_WRITE_TO_END_OF_FILE) if major == IRP_MJ_WRITE => Some(FILE_WRITE_TO_END_OF_FILE),
+        Some(v) if v < 0 => return Err(STATUS_INVALID_PARAMETER),
+        Some(v) => Some(v),
     };
-    let (file_ref, granted) = match file::reference_file_for_io(
-        file_handle.as_u64(),
-        mode,
-        file::transfer_needs(major),
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
+    let (file_ref, granted) =
+        file::reference_file_for_io(file_handle.as_u64(), mode, file::transfer_needs(major))?;
     let fo = file_ref.as_ptr();
     // SAFETY: `file_ref` keeps `fo` alive.
     let is_sync = unsafe { (*fo).Flags & FO_SYNCHRONOUS_IO != 0 };
     if !is_sync {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: `io_status_block` and `buf` satisfy `mode`; consumes `file_ref`.
-        return match unsafe {
+        return unsafe {
             file::transfer_referenced_async(
                 file_ref,
                 granted,
@@ -327,24 +317,16 @@ fn nt_transfer_file(
                     event_handle: ev_opt,
                     apc_routine: apc_routine.addr(),
                     apc_context: apc_context.addr(),
-                    iosb: io_status_block.as_raw(),
+                    iosb: io_status_block.as_raw_iosb(),
                 },
             )
-        } {
-            Ok(st) | Err(st) => st,
         };
     }
     // SAFETY: `file_ref` keeps `fo` alive while acquiring its sync lock.
-    let _sync_lock = match unsafe { SyncFileLock::acquire_for(fo, mode) } {
-        Ok(g) => g,
-        Err(st) => return st,
-    };
-    let ev_ref = match prepare_io_event(event, mode) {
-        Ok(e) => e,
-        Err(st) => return st,
-    };
+    let _sync_lock = unsafe { SyncFileLock::acquire_for(fo, mode) }?;
+    let ev_ref = prepare_io_event(rq, event)?;
     // SAFETY: `buf` satisfies `mode`; consumes `file_ref`.
-    let res = unsafe {
+    let r = unsafe {
         file::transfer_referenced_sync(
             file_ref,
             granted,
@@ -352,26 +334,20 @@ fn nt_transfer_file(
             buf,
             off,
             mode,
-            io_status_block.as_raw().addr(),
+            io_status_block.addr(),
         )
-    };
-    match res {
-        Ok(r) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            if let Err(st) = io_status_block.write_iosb(iosb) {
-                return st;
-            }
-            if let Some(ev) = ev_ref {
-                // SAFETY: `ev` holds a live reference to `KEVENT`.
-                unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
-            }
-            r.status
-        }
-        Err(e) => e.status(),
     }
+    .map_err(|e| e.status())?;
+    let iosb = IO_STATUS_BLOCK {
+        Status: r.status,
+        Information: r.information,
+    };
+    io_status_block.write_iosb(iosb)?;
+    if let Some(ev) = ev_ref {
+        // SAFETY: `ev` holds a live reference to `KEVENT`.
+        unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
+    }
+    Ok(r.status)
 }
 
 /// [`NtReadFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwreadfile):
@@ -379,21 +355,20 @@ fn nt_transfer_file(
 /// file's current byte offset if null or `FILE_USE_FILE_POINTER_POSITION`).
 #[allow(clippy::too_many_arguments)]
 pub fn read_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
     apc_routine: UserVa,
     apc_context: UserVa,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    buffer: CallerOutBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    buffer: UserOutBuf<'_>,
     _length: u32,
-    byte_offset: CallerIn<i64>,
-    _key: CallerIn<u32>,
-) -> NTSTATUS {
-    let buf = match file::Buffer::from_caller_out(buffer) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
+    byte_offset: UserIn<'_, i64>,
+    _key: UserIn<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let buf = file::Buffer::from_user_out(buffer)?;
     nt_transfer_file(
+        rq,
         IRP_MJ_READ,
         file_handle,
         event,
@@ -408,18 +383,16 @@ pub fn read_file(
 /// `NtQueryAttributesFile`: query `FILE_BASIC_INFORMATION` (40 bytes) for the
 /// file named by `object_attributes`.
 pub fn query_attributes_file(
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
-    file_information: CallerOutBuf,
-) -> NTSTATUS {
+    rq: &Requestor<'_>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    mut file_information: UserOutBuf<'_>,
+) -> Result<NTSTATUS, NTSTATUS> {
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
-    let mode = object_attributes.mode();
-    let Some(oa) = (match object_attributes.capture_oa() {
-        Ok(oa) => oa,
-        Err(st) => return st,
-    }) else {
-        return STATUS_INVALID_PARAMETER;
-    };
+    let mode = rq.raw_mode();
+    let oa = object_attributes
+        .capture_oa()?
+        .ok_or(STATUS_INVALID_PARAMETER)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
@@ -448,21 +421,17 @@ pub fn query_attributes_file(
     };
     // Open directly as an `ObRef` without inserting a transient handle into the
     // caller's user handle table (IO-2).
-    let (ob, _, _) = match file::open_object_as(&req, &name, &extra) {
-        Ok(res) => res,
-        Err(st) => return st,
-    };
+    let (ob, _, _) = file::open_object_as(&req, &name, &extra)?;
     let mut basic = [0u8; 40];
     // SAFETY: `ob` holds a live reference to the opened `FILE_OBJECT`.
     let q = unsafe { file::query_information_object(ob.cast(), 4, &mut basic) };
     drop(ob);
-    match q {
-        Ok(r) if nt_success(r.status) => match file_information.copy_from_slice(&basic) {
-            Ok(()) => STATUS_SUCCESS,
-            Err(st) => st,
-        },
-        Ok(r) => r.status,
-        Err(e) => e.status(),
+    let r = q.map_err(|e| e.status())?;
+    if nt_success(r.status) {
+        file_information.copy_from_slice(&basic)?;
+        Ok(STATUS_SUCCESS)
+    } else {
+        Ok(r.status)
     }
 }
 
@@ -471,21 +440,20 @@ pub fn query_attributes_file(
 /// the file's current byte offset if null).
 #[allow(clippy::too_many_arguments)]
 pub fn write_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
     apc_routine: UserVa,
     apc_context: UserVa,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    buffer: CallerInBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    buffer: UserInBuf<'_>,
     _length: u32,
-    byte_offset: CallerIn<i64>,
-    _key: CallerIn<u32>,
-) -> NTSTATUS {
-    let buf = match file::Buffer::from_caller_in(buffer) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
+    byte_offset: UserIn<'_, i64>,
+    _key: UserIn<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let buf = file::Buffer::from_user_in(buffer)?;
     nt_transfer_file(
+        rq,
         IRP_MJ_WRITE,
         file_handle,
         event,
@@ -499,65 +467,49 @@ pub fn write_file(
 
 /// [`NtQueryVolumeInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryvolumeinformationfile).
 pub fn query_volume_information_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    fs_information: CallerOutBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    fs_information: UserOutBuf<'_>,
     _length: u32,
     fs_information_class: u32,
-) -> NTSTATUS {
-    let mode = io_status_block.mode();
-    if let Err(st) = io_status_block.probe_write(1) {
-        return st;
-    }
-    let out = match file::Buffer::from_caller_out(fs_information) {
-        Ok(b) => b,
-        Err(st) => return st,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    io_status_block.probe_write(1)?;
+    let out = file::Buffer::from_user_out(fs_information)?;
+    let r =
+        file::query_volume_information_as(file_handle.as_u64(), fs_information_class, out, mode)
+            .map_err(io_error_to_status)?;
+    let iosb = IO_STATUS_BLOCK {
+        Status: r.status,
+        Information: r.information,
     };
-    match file::query_volume_information_as(file_handle.as_u64(), fs_information_class, out, mode) {
-        Ok(r) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            if let Err(st) = io_status_block.write_iosb(iosb) {
-                return st;
-            }
-            r.status
-        }
-        Err(e) => io_error_to_status(e),
-    }
+    io_status_block.write_iosb(iosb)?;
+    Ok(r.status)
 }
 
 /// [`NtSetVolumeInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetvolumeinformationfile):
 /// send `IRP_MJ_SET_VOLUME_INFORMATION` to set volume metadata.
 pub fn set_volume_information_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    fs_information: CallerInBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    fs_information: UserInBuf<'_>,
     _length: u32,
     fs_information_class: u32,
-) -> NTSTATUS {
-    let mode = io_status_block.mode();
-    if let Err(st) = io_status_block.probe_write(1) {
-        return st;
-    }
-    let input = match file::Buffer::from_caller_in(fs_information) {
-        Ok(b) => b,
-        Err(st) => return st,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    io_status_block.probe_write(1)?;
+    let input = file::Buffer::from_user_in(fs_information)?;
+    let r =
+        file::set_volume_information_as(file_handle.as_u64(), fs_information_class, input, mode)
+            .map_err(io_error_to_status)?;
+    let iosb = IO_STATUS_BLOCK {
+        Status: r.status,
+        Information: r.information,
     };
-    match file::set_volume_information_as(file_handle.as_u64(), fs_information_class, input, mode) {
-        Ok(r) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            if let Err(st) = io_status_block.write_iosb(iosb) {
-                return st;
-            }
-            r.status
-        }
-        Err(e) => io_error_to_status(e),
-    }
+    io_status_block.write_iosb(iosb)?;
+    Ok(r.status)
 }
 
 /// [`IoCreateFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iocreatefile):
@@ -705,16 +657,19 @@ pub unsafe extern "C" fn IoCreateFileEx(
         )
     };
     // SAFETY: per the contract; all pointers satisfy `KERNEL_MODE`.
+    let rq = unsafe { Requestor::kernel() };
+    // SAFETY: per the contract; all pointers satisfy `KERNEL_MODE`.
     let (fh, oa, iosb, alloc_sz, ea) = unsafe {
         (
-            CallerOut::new(file_handle, KERNEL_MODE),
-            CallerIn::new(object_attributes, KERNEL_MODE),
-            CallerOut::new(io_status_block, KERNEL_MODE),
-            CallerIn::new(allocation_size, KERNEL_MODE),
-            CallerInBuf::new(ea_buffer, ea_length as usize, KERNEL_MODE),
+            UserOut::new(file_handle, &rq),
+            UserIn::new(object_attributes, &rq),
+            UserOut::new(io_status_block, &rq),
+            UserIn::new(allocation_size, &rq),
+            UserInBuf::new_result(ea_buffer, Ok(ea_length as usize), &rq),
         )
     };
-    create_file_inner(
+    match create_file_inner(
+        &rq,
         fh,
         desired_access,
         oa,
@@ -731,7 +686,9 @@ pub unsafe extern "C" fn IoCreateFileEx(
         ecp_list,
         device_object_hint,
         txn_parameters,
-    )
+    ) {
+        Ok(st) | Err(st) => st,
+    }
 }
 
 /// [`IoCreateFileSpecifyDeviceObjectHint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iocreatefilespecifydeviceobjecthint):
@@ -848,31 +805,24 @@ fn io_error_to_status(e: file::IoError) -> NTSTATUS {
 /// Common implementation of `device_io_control_file` and `fs_control_file`.
 #[allow(clippy::too_many_arguments)]
 fn nt_control_file(
+    rq: &Requestor<'_>,
     is_fsctl: bool,
     file_handle: Handle,
     event: Handle,
     apc_routine: UserVa,
     apc_context: UserVa,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     control_code: u32,
-    input_buffer: CallerInBuf,
+    input_buffer: UserInBuf<'_>,
     input_buffer_length: u32,
-    output_buffer: CallerOutBuf,
+    output_buffer: UserOutBuf<'_>,
     output_buffer_length: u32,
-) -> NTSTATUS {
-    let mode = io_status_block.mode();
-    if let Err(st) = io_status_block.probe_write(1) {
-        return st;
-    }
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    io_status_block.probe_write(1)?;
     let h = file_handle.as_u64();
-    let input = match file::Buffer::from_caller_in(input_buffer) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
-    let output = match file::Buffer::from_caller_out(output_buffer) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
+    let input = file::Buffer::from_user_in(input_buffer)?;
+    let output = file::Buffer::from_user_out(output_buffer)?;
     let major = if is_fsctl {
         IRP_MJ_FILE_SYSTEM_CONTROL
     } else {
@@ -881,14 +831,11 @@ fn nt_control_file(
     // Resolve `file_handle` ONCE before trying Fast I/O or the IRP path to
     // eliminate double-lookup TOCTOU (IO-2).
     let (file_ref, granted) =
-        match file::reference_file_for_io(h, mode, file::control_needs(control_code)) {
-            Ok(found) => found,
-            Err(st) => return st,
-        };
+        file::reference_file_for_io(h, mode, file::control_needs(control_code))?;
     if !is_fsctl {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: `file_ref` holds a live `FILE_OBJECT`; buffers satisfy `mode`.
-        match unsafe {
+        if let Some(r) = unsafe {
             file::try_fast_device_control(
                 &file_ref,
                 control_code,
@@ -900,29 +847,23 @@ fn nt_control_file(
                 apc_context.addr(),
                 mode,
             )
-        } {
-            Ok(Some(r)) => {
-                let iosb = IO_STATUS_BLOCK {
-                    Status: r.status,
-                    Information: r.information,
-                };
-                if let Err(st) = io_status_block.write_iosb(iosb) {
-                    return st;
-                }
-                if crate::kd::trace_miss()
-                    && !nk_ntabi::status::nt_success(r.status)
-                    && r.status != STATUS_PENDING
-                {
-                    let pid = crate::ps::process::PsGetCurrentProcessId().addr();
-                    kprintln!(
-                        "ioctl-miss: pid={pid} fast code={control_code:#x} in={input_buffer_length} out={output_buffer_length} -> {:#x}",
-                        r.status
-                    );
-                }
-                return r.status;
+        }? {
+            let iosb = IO_STATUS_BLOCK {
+                Status: r.status,
+                Information: r.information,
+            };
+            io_status_block.write_iosb(iosb)?;
+            if crate::kd::trace_miss()
+                && !nk_ntabi::status::nt_success(r.status)
+                && r.status != STATUS_PENDING
+            {
+                let pid = crate::ps::process::PsGetCurrentProcessId().addr();
+                kprintln!(
+                    "ioctl-miss: pid={pid} fast code={control_code:#x} in={input_buffer_length} out={output_buffer_length} -> {:#x}",
+                    r.status
+                );
             }
-            Ok(None) => {}
-            Err(st) => return st,
+            return Ok(r.status);
         }
     }
     let fo = file_ref.as_ptr();
@@ -962,40 +903,33 @@ fn nt_control_file(
     if !is_sync {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: `io_status_block` and buffers satisfy `mode`; consumes `file_ref`.
-        return log_ioctl_miss(
-            match unsafe {
-                file::control_referenced_async(
-                    file_ref,
-                    granted,
-                    major,
-                    control_code,
-                    input,
-                    output,
-                    mode,
-                    file::AsyncCompletion {
-                        event_handle: ev_opt,
-                        apc_routine: apc_routine.addr(),
-                        apc_context: apc_context.addr(),
-                        iosb: io_status_block.as_raw(),
-                    },
-                )
-            } {
-                Ok(st) | Err(st) => st,
-            },
-        );
+        return match unsafe {
+            file::control_referenced_async(
+                file_ref,
+                granted,
+                major,
+                control_code,
+                input,
+                output,
+                mode,
+                file::AsyncCompletion {
+                    event_handle: ev_opt,
+                    apc_routine: apc_routine.addr(),
+                    apc_context: apc_context.addr(),
+                    iosb: io_status_block.as_raw_iosb(),
+                },
+            )
+        } {
+            Ok(st) => Ok(log_ioctl_miss(st)),
+            Err(st) => Err(log_ioctl_miss(st)),
+        };
     }
     // Serialize synchronous control I/O on `FileObject->Lock` BEFORE resetting
     // the caller's event (consistent with `nt_transfer_file` and Windows
     // `IopAcquireFileObjectLock`, `ARCH-C1`).
     // SAFETY: `file_ref` keeps `fo` alive while acquiring the lock.
-    let _sync_lock = match unsafe { SyncFileLock::acquire_for(fo, mode) } {
-        Ok(lock) => lock,
-        Err(st) => return st,
-    };
-    let ev_ref = match prepare_io_event(event, mode) {
-        Ok(e) => e,
-        Err(st) => return st,
-    };
+    let _sync_lock = unsafe { SyncFileLock::acquire_for(fo, mode) }?;
+    let ev_ref = prepare_io_event(rq, event)?;
     // SAFETY: buffers satisfy `mode`; consumes `file_ref`.
     let res = unsafe {
         file::control_referenced_sync(
@@ -1006,7 +940,7 @@ fn nt_control_file(
             input,
             output,
             mode,
-            io_status_block.as_raw().addr(),
+            io_status_block.addr(),
         )
     };
     match res {
@@ -1015,34 +949,34 @@ fn nt_control_file(
                 Status: r.status,
                 Information: r.information,
             };
-            if let Err(st) = io_status_block.write_iosb(iosb) {
-                return st;
-            }
+            io_status_block.write_iosb(iosb)?;
             if let Some(ev) = ev_ref {
                 // SAFETY: `ev` holds a live reference to `KEVENT`.
                 unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
             }
-            log_ioctl_miss(r.status)
+            Ok(log_ioctl_miss(r.status))
         }
-        Err(e) => log_ioctl_miss(e.status()),
+        Err(e) => Err(log_ioctl_miss(e.status())),
     }
 }
 
 /// [`NtDeviceIoControlFile`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntdeviceiocontrolfile).
 #[allow(clippy::too_many_arguments)]
 pub fn device_io_control_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
     apc_routine: UserVa,
     apc_context: UserVa,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     io_control_code: u32,
-    input_buffer: CallerInBuf,
+    input_buffer: UserInBuf<'_>,
     input_buffer_length: u32,
-    output_buffer: CallerOutBuf,
+    output_buffer: UserOutBuf<'_>,
     output_buffer_length: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     nt_control_file(
+        rq,
         false,
         file_handle,
         event,
@@ -1060,18 +994,20 @@ pub fn device_io_control_file(
 /// [`NtFsControlFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntfscontrolfile).
 #[allow(clippy::too_many_arguments)]
 pub fn fs_control_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
     apc_routine: UserVa,
     apc_context: UserVa,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     fs_control_code: u32,
-    input_buffer: CallerInBuf,
+    input_buffer: UserInBuf<'_>,
     input_buffer_length: u32,
-    output_buffer: CallerOutBuf,
+    output_buffer: UserOutBuf<'_>,
     output_buffer_length: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     nt_control_file(
+        rq,
         true,
         file_handle,
         event,
@@ -1088,18 +1024,19 @@ pub fn fs_control_file(
 
 /// [`NtQueryInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwqueryinformationfile).
 pub fn query_information_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    file_information: CallerOutBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    mut file_information: UserOutBuf<'_>,
     length: u32,
     file_information_class: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     const FILE_ACCESS_INFORMATION: u32 = 8;
     const FILE_POSITION_INFORMATION: u32 = 14;
     const FILE_MODE_INFORMATION: u32 = 16;
     const FILE_ALIGNMENT_INFORMATION: u32 = 17;
 
-    let mode = io_status_block.mode();
+    let mode = rq.raw_mode();
     let len = length as usize;
 
     // Classes answered directly by the I/O manager from `FILE_OBJECT` / handle
@@ -1111,14 +1048,11 @@ pub fn query_information_file(
             | FILE_MODE_INFORMATION
             | FILE_ALIGNMENT_INFORMATION
     ) {
-        let (held, info) = match crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
+        let (held, info) = crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
             file_handle,
             0,
-            capture::handle_mode(mode),
-        ) {
-            Ok(found) => found,
-            Err(st) => return st,
-        };
+            rq.handle_mode(),
+        )?;
         let fo = held.as_ptr();
         let mut small = [0u8; 8];
         let needed: usize = match file_information_class {
@@ -1174,55 +1108,42 @@ pub fn query_information_file(
             _ => unreachable!(),
         };
         if len < needed {
-            return STATUS_INFO_LENGTH_MISMATCH;
+            return Err(STATUS_INFO_LENGTH_MISMATCH);
         }
-        if let Err(st) = file_information.copy_from_slice(&small[..needed]) {
-            return st;
-        }
+        file_information.copy_from_slice(&small[..needed])?;
         let iosb = IO_STATUS_BLOCK {
             Status: STATUS_SUCCESS,
             Information: needed,
         };
-        if let Err(st) = io_status_block.write_iosb(iosb) {
-            return st;
-        }
-        return STATUS_SUCCESS;
+        io_status_block.write_iosb(iosb)?;
+        return Ok(STATUS_SUCCESS);
     }
 
-    if let Err(st) = io_status_block.probe_write(1) {
-        return st;
-    }
-    let out = match file::Buffer::from_caller_out(file_information) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
+    io_status_block.probe_write(1)?;
+    let out = file::Buffer::from_user_out(file_information)?;
     // SAFETY: `out` satisfies `mode`; `query_information_as` validates handle first,
     // probes user buffer, and enforces bounded system-buffer allocation.
-    match unsafe {
+    let r = unsafe {
         file::query_information_as(file_handle.as_u64(), file_information_class, out, mode)
-    } {
-        Ok(r) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            if let Err(st) = io_status_block.write_iosb(iosb) {
-                return st;
-            }
-            r.status
-        }
-        Err(e) => io_error_to_status(e),
     }
+    .map_err(io_error_to_status)?;
+    let iosb = IO_STATUS_BLOCK {
+        Status: r.status,
+        Information: r.information,
+    };
+    io_status_block.write_iosb(iosb)?;
+    Ok(r.status)
 }
 
 /// [`NtSetInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetinformationfile).
 pub fn set_information_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    file_information: CallerInBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    file_information: UserInBuf<'_>,
     length: u32,
     file_information_class: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     const FILE_POSITION_INFORMATION: u32 = 14;
     const FILE_MODE_INFORMATION: u32 = 16;
     const FILE_COMPLETION_INFORMATION_CLASS: u32 = 30;
@@ -1232,10 +1153,8 @@ pub fn set_information_file(
     const FO_SEQUENTIAL_ONLY: u32 = 0x0000_0020;
     const SYNCHRONIZE: u32 = 0x0010_0000;
 
-    let mode = io_status_block.mode();
-    if let Err(st) = io_status_block.probe_write(1) {
-        return st;
-    }
+    let mode = rq.raw_mode();
+    io_status_block.probe_write(1)?;
     let len = length as usize;
     if matches!(
         file_information_class,
@@ -1244,39 +1163,29 @@ pub fn set_information_file(
             | FILE_COMPLETION_INFORMATION_CLASS
             | FILE_IO_COMPLETION_NOTIFICATION_CLASS
     ) {
-        let (held, info) = match crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
+        let (held, info) = crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
             file_handle,
             0,
-            capture::handle_mode(mode),
-        ) {
-            Ok(found) => found,
-            Err(st) => return st,
-        };
+            rq.handle_mode(),
+        )?;
         let fo = held.as_ptr();
         if file_information_class == FILE_COMPLETION_INFORMATION_CLASS {
             if len < size_of::<FILE_COMPLETION_INFORMATION>() {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let comp = match file_information.read::<FILE_COMPLETION_INFORMATION>() {
-                Ok(v) => v,
-                Err(st) => return st,
-            };
+            let comp = file_information.read::<FILE_COMPLETION_INFORMATION>()?;
             // SAFETY: `held` keeps `FILE_OBJECT` alive.
             let st = unsafe { file::set_completion_context(fo, comp.Port as u64, comp.Key, mode) };
             if st != STATUS_SUCCESS {
-                return st;
+                return Err(st);
             }
         } else if file_information_class == FILE_IO_COMPLETION_NOTIFICATION_CLASS {
             if len < size_of::<FILE_IO_COMPLETION_NOTIFICATION_INFORMATION>() {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let notif = match file_information.read::<FILE_IO_COMPLETION_NOTIFICATION_INFORMATION>()
-            {
-                Ok(v) => v,
-                Err(st) => return st,
-            };
+            let notif = file_information.read::<FILE_IO_COMPLETION_NOTIFICATION_INFORMATION>()?;
             if (notif.Flags & !0x7) != 0 {
-                return STATUS_INVALID_PARAMETER;
+                return Err(STATUS_INVALID_PARAMETER);
             }
             let mut set_flags = 0u32;
             if (notif.Flags & 0x1) != 0 {
@@ -1297,34 +1206,30 @@ pub fn set_information_file(
             }
         } else if file_information_class == FILE_POSITION_INFORMATION {
             if len < 8 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let mut raw = [0u8; 8];
-            if let Err(st) = file_information.copy_to_slice(&mut raw) {
-                return st;
-            }
+            file_information.copy_to_slice(&mut raw)?;
             let pos = i64::from_le_bytes(raw);
             if pos < 0 {
-                return STATUS_INVALID_PARAMETER;
+                return Err(STATUS_INVALID_PARAMETER);
             }
             // SAFETY: `held` keeps `FILE_OBJECT` alive.
             unsafe { (*fo).CurrentByteOffset = pos };
         } else {
             if len < 4 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let mut raw = [0u8; 4];
-            if let Err(st) = file_information.copy_to_slice(&mut raw) {
-                return st;
-            }
+            file_information.copy_to_slice(&mut raw)?;
             let fmode = u32::from_le_bytes(raw);
             // Valid `FileModeInformation` bits: write-through (0x2), sequential (0x4),
             // no-intermediate-buffering (0x8), sync-alert (0x10), sync-nonalert (0x20).
             if (fmode & !0x3E) != 0 || (fmode & 0x30) == 0x30 {
-                return STATUS_INVALID_PARAMETER;
+                return Err(STATUS_INVALID_PARAMETER);
             }
-            if (fmode & 0x30) != 0 && capture::is_user(mode) && (info.granted & SYNCHRONIZE) == 0 {
-                return STATUS_INVALID_PARAMETER;
+            if (fmode & 0x30) != 0 && rq.is_user() && (info.granted & SYNCHRONIZE) == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
             }
             let mode_mask = FO_WRITE_THROUGH
                 | FO_SEQUENTIAL_ONLY
@@ -1356,49 +1261,40 @@ pub fn set_information_file(
             Status: STATUS_SUCCESS,
             Information: 0,
         };
-        if let Err(st) = io_status_block.write_iosb(iosb) {
-            return st;
-        }
-        return STATUS_SUCCESS;
+        io_status_block.write_iosb(iosb)?;
+        return Ok(STATUS_SUCCESS);
     }
-    let input = match file::Buffer::from_caller_in(file_information) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
+    let input = file::Buffer::from_user_in(file_information)?;
     // SAFETY: `input` satisfies `mode`; `set_information_as` validates handle + access first,
     // probes user buffer, and enforces bounded system-buffer allocation.
-    match unsafe {
+    let r = unsafe {
         file::set_information_as(file_handle.as_u64(), file_information_class, input, mode)
-    } {
-        Ok(r) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            if let Err(st) = io_status_block.write_iosb(iosb) {
-                return st;
-            }
-            r.status
-        }
-        Err(e) => io_error_to_status(e),
     }
+    .map_err(io_error_to_status)?;
+    let iosb = IO_STATUS_BLOCK {
+        Status: r.status,
+        Information: r.information,
+    };
+    io_status_block.write_iosb(iosb)?;
+    Ok(r.status)
 }
 
 /// [`NtQueryDirectoryFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile).
 #[allow(clippy::too_many_arguments)]
 pub fn query_directory_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
     _apc_routine: UserVa,
     _apc_context: UserVa,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    file_information: CallerOutBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    file_information: UserOutBuf<'_>,
     length: u32,
     file_information_class: u32,
     return_single_entry: u8,
-    file_name: CallerIn<UNICODE_STRING>,
+    file_name: UserIn<'_, UNICODE_STRING>,
     restart_scan: u8,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     let mut flags = 0u8;
     if restart_scan != 0 {
         flags |= nk_ntabi::io::SL_RESTART_SCAN;
@@ -1407,6 +1303,7 @@ pub fn query_directory_file(
         flags |= nk_ntabi::io::SL_RETURN_SINGLE_ENTRY;
     }
     nt_query_directory_common(
+        rq,
         file_handle,
         event,
         io_status_block,
@@ -1421,17 +1318,18 @@ pub fn query_directory_file(
 /// [`NtQueryDirectoryFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfileex).
 #[allow(clippy::too_many_arguments)]
 pub fn query_directory_file_ex(
+    rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
     _apc_routine: UserVa,
     _apc_context: UserVa,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    file_information: CallerOutBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    file_information: UserOutBuf<'_>,
     length: u32,
     file_information_class: u32,
     query_flags: u32,
-    file_name: CallerIn<UNICODE_STRING>,
-) -> NTSTATUS {
+    file_name: UserIn<'_, UNICODE_STRING>,
+) -> Result<NTSTATUS, NTSTATUS> {
     // `NtQueryDirectoryFileEx` `QueryFlags` match the `SL_*` IRP stack flags
     // directly: `SL_RESTART_SCAN (0x01)`, `SL_RETURN_SINGLE_ENTRY (0x02)`,
     // `SL_INDEX_SPECIFIED (0x04)`.
@@ -1446,6 +1344,7 @@ pub fn query_directory_file_ex(
         flags |= nk_ntabi::io::SL_INDEX_SPECIFIED;
     }
     nt_query_directory_common(
+        rq,
         file_handle,
         event,
         io_status_block,
@@ -1460,38 +1359,24 @@ pub fn query_directory_file_ex(
 /// Shared implementation of `query_directory_file` / `query_directory_file_ex`.
 #[allow(clippy::too_many_arguments)]
 fn nt_query_directory_common(
+    rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    file_information: CallerOutBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    file_information: UserOutBuf<'_>,
     _length: u32,
     file_information_class: u32,
     flags: u8,
-    file_name: CallerIn<UNICODE_STRING>,
-) -> NTSTATUS {
-    let mode = io_status_block.mode();
-    if let Err(st) = io_status_block.probe_write(1) {
-        return st;
-    }
-    let ev_ref = match prepare_io_event(event, mode) {
-        Ok(e) => e,
-        Err(st) => return st,
-    };
-    let pattern = if file_name.is_null() {
-        None
-    } else {
-        match file_name.capture_unicode_string() {
-            Ok(w) => Some(w),
-            Err(st) => return st,
-        }
-    };
-    let out = match file::Buffer::from_caller_out(file_information) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
+    file_name: UserIn<'_, UNICODE_STRING>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    io_status_block.probe_write(1)?;
+    let ev_ref = prepare_io_event(rq, event)?;
+    let pattern = file_name.capture_unicode_string_opt()?;
+    let out = file::Buffer::from_user_out(file_information)?;
     // SAFETY: `out` satisfies `mode`; `query_directory_as` validates handle + access first,
     // probes user buffer, and runs with `RequestorMode = mode`.
-    match unsafe {
+    let r = unsafe {
         file::query_directory_as(
             file_handle.as_u64(),
             file_information_class,
@@ -1501,39 +1386,36 @@ fn nt_query_directory_common(
             out,
             mode,
         )
-    } {
-        Ok(r) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            if let Err(st) = io_status_block.write_iosb(iosb) {
-                return st;
-            }
-            if let Some(ev) = ev_ref {
-                // SAFETY: `ev` holds a live reference to `KEVENT`.
-                unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
-            }
-            r.status
-        }
-        Err(e) => io_error_to_status(e),
     }
+    .map_err(io_error_to_status)?;
+    let iosb = IO_STATUS_BLOCK {
+        Status: r.status,
+        Information: r.information,
+    };
+    io_status_block.write_iosb(iosb)?;
+    if let Some(ev) = ev_ref {
+        // SAFETY: `ev` holds a live reference to `KEVENT`.
+        unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
+    }
+    Ok(r.status)
 }
 
 /// [`NtNotifyChangeDirectoryFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntnotifychangedirectoryfile).
 #[allow(clippy::too_many_arguments)]
 pub fn notify_change_directory_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
     apc_routine: UserVa,
     apc_context: UserVa,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    buffer: CallerOutBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    buffer: UserOutBuf<'_>,
     length: u32,
     completion_filter: u32,
     watch_tree: u8,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     nt_notify_directory_common(
+        rq,
         file_handle,
         event,
         apc_routine,
@@ -1550,18 +1432,20 @@ pub fn notify_change_directory_file(
 /// [`NtNotifyChangeDirectoryFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntnotifychangedirectoryfileex).
 #[allow(clippy::too_many_arguments)]
 pub fn notify_change_directory_file_ex(
+    rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
     apc_routine: UserVa,
     apc_context: UserVa,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    buffer: CallerOutBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    buffer: UserOutBuf<'_>,
     length: u32,
     completion_filter: u32,
     watch_tree: u8,
     directory_notify_information_class: u32,
-) -> NTSTATUS {
+) -> Result<NTSTATUS, NTSTATUS> {
     nt_notify_directory_common(
+        rq,
         file_handle,
         event,
         apc_routine,
@@ -1578,25 +1462,21 @@ pub fn notify_change_directory_file_ex(
 /// Shared implementation of `notify_change_directory_file` / `notify_change_directory_file_ex`.
 #[allow(clippy::too_many_arguments)]
 fn nt_notify_directory_common(
+    rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
     apc_routine: UserVa,
     apc_context: UserVa,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    buffer: CallerOutBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    buffer: UserOutBuf<'_>,
     _length: u32,
     completion_filter: u32,
     watch_tree: u8,
     info_class: u32,
-) -> NTSTATUS {
-    let mode = io_status_block.mode();
-    if let Err(st) = io_status_block.probe_write(1) {
-        return st;
-    }
-    let out = match file::Buffer::from_caller_out(buffer) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    io_status_block.probe_write(1)?;
+    let out = file::Buffer::from_user_out(buffer)?;
     let h = file_handle.as_u64();
     let is_async =
         file::reference_file_for_io(h, mode, file::Needs::All(0)).is_ok_and(|(fo, _)| {
@@ -1606,100 +1486,82 @@ fn nt_notify_directory_common(
     if is_async {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: `io_status_block` and `out` satisfy `mode`; async path probes user pointers.
-        return match unsafe {
+        return unsafe {
             file::notify_directory_async(
                 h,
                 ev_opt,
                 apc_routine.addr(),
                 apc_context.addr(),
-                io_status_block.as_raw(),
+                io_status_block.as_raw_iosb(),
                 out,
                 completion_filter,
                 watch_tree != 0,
                 info_class,
                 mode,
             )
-        } {
-            Ok(st) | Err(st) => st,
         };
     }
-    let ev_ref = match prepare_io_event(event, mode) {
-        Ok(e) => e,
-        Err(st) => return st,
-    };
+    let ev_ref = prepare_io_event(rq, event)?;
     // SAFETY: `out` satisfies `mode`.
-    match unsafe {
+    let r = unsafe {
         file::notify_directory_as(h, completion_filter, watch_tree != 0, info_class, out, mode)
-    } {
-        Ok(r) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            if let Err(st) = io_status_block.write_iosb(iosb) {
-                return st;
-            }
-            if let Some(ev) = ev_ref {
-                // SAFETY: `ev` holds a live reference to `KEVENT`.
-                unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
-            }
-            r.status
-        }
-        Err(e) => io_error_to_status(e),
     }
+    .map_err(io_error_to_status)?;
+    let iosb = IO_STATUS_BLOCK {
+        Status: r.status,
+        Information: r.information,
+    };
+    io_status_block.write_iosb(iosb)?;
+    if let Some(ev) = ev_ref {
+        // SAFETY: `ev` holds a live reference to `KEVENT`.
+        unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
+    }
+    Ok(r.status)
 }
 
 /// [`NtFlushBuffersFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwflushbuffersfile).
 pub fn flush_buffers_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-) -> NTSTATUS {
-    let mode = io_status_block.mode();
-    if let Err(st) = io_status_block.probe_write(1) {
-        return st;
-    }
-    match file::flush_as(file_handle.as_u64(), mode) {
-        Ok(r) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            if let Err(st) = io_status_block.write_iosb(iosb) {
-                return st;
-            }
-            r.status
-        }
-        Err(e) => io_error_to_status(e),
-    }
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    io_status_block.probe_write(1)?;
+    let r = file::flush_as(file_handle.as_u64(), mode).map_err(io_error_to_status)?;
+    let iosb = IO_STATUS_BLOCK {
+        Status: r.status,
+        Information: r.information,
+    };
+    io_status_block.write_iosb(iosb)?;
+    Ok(r.status)
 }
 
 /// [`NtFlushBuffersFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntflushbuffersfileex).
 pub fn flush_buffers_file_ex(
+    rq: &Requestor<'_>,
     file_handle: Handle,
     _flags: u32,
-    _parameters: CallerInBuf,
+    _parameters: UserInBuf<'_>,
     _parameters_size: u32,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-) -> NTSTATUS {
-    flush_buffers_file(file_handle, io_status_block)
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    flush_buffers_file(rq, file_handle, io_status_block)
 }
 
 /// [`NtQueryFullAttributesFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwqueryfullattributesfile):
 /// query `FILE_NETWORK_OPEN_INFORMATION` (56 bytes) for `object_attributes`.
 pub fn query_full_attributes_file(
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
-    file_information: CallerOutBuf,
-) -> NTSTATUS {
+    rq: &Requestor<'_>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    mut file_information: UserOutBuf<'_>,
+) -> Result<NTSTATUS, NTSTATUS> {
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
     const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
-    let mode = object_attributes.mode();
-    let Some(oa) = (match object_attributes.capture_oa() {
-        Ok(oa) => oa,
-        Err(st) => return st,
-    }) else {
-        return STATUS_INVALID_PARAMETER;
-    };
+    let mode = rq.raw_mode();
+    let oa = object_attributes
+        .capture_oa()?
+        .ok_or(STATUS_INVALID_PARAMETER)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
@@ -1728,38 +1590,34 @@ pub fn query_full_attributes_file(
     };
     // Open directly as an `ObRef` without inserting a transient handle into the
     // caller's user handle table (IO-2).
-    let (ob, _, _) = match file::open_object_as(&req, &name, &extra) {
-        Ok(res) => res,
-        Err(st) => return st,
-    };
+    let (ob, _, _) = file::open_object_as(&req, &name, &extra)?;
     let mut net_info = [0u8; 56];
     // SAFETY: `ob` holds a live reference to the opened `FILE_OBJECT`.
     let q = unsafe {
         file::query_information_object(ob.cast(), FILE_NETWORK_OPEN_INFORMATION, &mut net_info)
     };
     drop(ob);
-    match q {
-        Ok(r) if nt_success(r.status) => match file_information.copy_from_slice(&net_info) {
-            Ok(()) => STATUS_SUCCESS,
-            Err(st) => st,
-        },
-        Ok(r) => r.status,
-        Err(e) => io_error_to_status(e),
+    let r = q.map_err(io_error_to_status)?;
+    if nt_success(r.status) {
+        file_information.copy_from_slice(&net_info)?;
+        Ok(STATUS_SUCCESS)
+    } else {
+        Ok(r.status)
     }
 }
 
 /// [`NtDeleteFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntdeletefile).
-pub fn delete_file(object_attributes: CallerIn<OBJECT_ATTRIBUTES>) -> NTSTATUS {
+pub fn delete_file(
+    rq: &Requestor<'_>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+) -> Result<NTSTATUS, NTSTATUS> {
     const DELETE_ACCESS: u32 = 0x0001_0000;
     const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
-    let mode = object_attributes.mode();
-    let Some(oa) = (match object_attributes.capture_oa() {
-        Ok(oa) => oa,
-        Err(st) => return st,
-    }) else {
-        return STATUS_INVALID_PARAMETER;
-    };
+    let mode = rq.raw_mode();
+    let oa = object_attributes
+        .capture_oa()?
+        .ok_or(STATUS_INVALID_PARAMETER)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
@@ -1789,30 +1647,24 @@ pub fn delete_file(object_attributes: CallerIn<OBJECT_ATTRIBUTES>) -> NTSTATUS {
     // Open directly as an `ObRef` with `FILE_DELETE_ON_CLOSE` and drop it:
     // because `FO_HANDLE_CREATED` is never set, `file::deleted` sends
     // `IRP_MJ_CLEANUP` + `IRP_MJ_CLOSE` without exposing a user handle (IO-2).
-    let (ob, _, _) = match file::open_object_as(&req, &name, &extra) {
-        Ok(res) => res,
-        Err(st) => return st,
-    };
+    let (ob, _, _) = file::open_object_as(&req, &name, &extra)?;
     drop(ob);
-    STATUS_SUCCESS
+    Ok(STATUS_SUCCESS)
 }
 
 /// [`NtCancelIoFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcanceliofile):
 /// cancel all in-flight asynchronous I/O requests issued by the calling thread
 /// on `file_handle`.
 pub fn cancel_io_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-) -> NTSTATUS {
-    let mode = io_status_block.mode();
-    let (held, _) = match crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let (held, _) = crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
         file_handle,
         0,
-        capture::handle_mode(mode),
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
+        rq.handle_mode(),
+    )?;
     let cur_thread = crate::ke::pcr::current_thread().addr();
     // SAFETY: `held` keeps `FILE_OBJECT` alive.
     let _ = unsafe { super::irp::cancel_async_irps(held.as_ptr(), Some(cur_thread), None) };
@@ -1820,29 +1672,24 @@ pub fn cancel_io_file(
         Status: STATUS_SUCCESS,
         Information: 0,
     };
-    if let Err(st) = io_status_block.write_iosb(iosb) {
-        return st;
-    }
-    STATUS_SUCCESS
+    io_status_block.write_iosb(iosb)?;
+    Ok(STATUS_SUCCESS)
 }
 
 /// [`NtCancelIoFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcanceliofileex):
 /// cancel in-flight asynchronous I/O requests on `file_handle` across all
 /// threads (or matching `io_request_to_cancel` when non-null).
 pub fn cancel_io_file_ex(
+    rq: &Requestor<'_>,
     file_handle: Handle,
     io_request_to_cancel: UserVa,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-) -> NTSTATUS {
-    let mode = io_status_block.mode();
-    let (held, _) = match crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let (held, _) = crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
         file_handle,
         0,
-        capture::handle_mode(mode),
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
+        rq.handle_mode(),
+    )?;
     let filter = (!io_request_to_cancel.is_null()).then_some(io_request_to_cancel.addr());
     // SAFETY: `held` keeps `FILE_OBJECT` alive.
     let cancelled = unsafe { super::irp::cancel_async_irps(held.as_ptr(), None, filter) };
@@ -1855,31 +1702,26 @@ pub fn cancel_io_file_ex(
         Status: status,
         Information: 0,
     };
-    if let Err(st) = io_status_block.write_iosb(iosb) {
-        return st;
-    }
-    status
+    io_status_block.write_iosb(iosb)?;
+    Ok(status)
 }
 
 /// `NtCancelSynchronousIoFile`: cancel synchronous I/O requests pending on
 /// `thread_handle` (optionally filtered by `io_request_to_cancel`), returning
 /// `STATUS_SUCCESS` if any request was cancelled or `STATUS_NOT_FOUND` (IO-3).
 pub fn cancel_synchronous_io_file(
+    rq: &Requestor<'_>,
     thread_handle: Handle,
     io_request_to_cancel: UserVa,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-) -> NTSTATUS {
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+) -> Result<NTSTATUS, NTSTATUS> {
     const THREAD_TERMINATE: u32 = 0x0001;
-    let mode = io_status_block.mode();
-    let (thread_ref, _) = match crate::ob::handle::reference_for(
+    let (thread_ref, _) = crate::ob::handle::reference_for(
         thread_handle.as_u64(),
         Some(&raw const crate::ob::object::THREAD_TYPE),
         THREAD_TERMINATE,
-        capture::handle_mode(mode),
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
+        rq.handle_mode(),
+    )?;
     let iosb_filter = (!io_request_to_cancel.is_null()).then_some(io_request_to_cancel.addr());
     // SAFETY: `thread_ref` keeps the target `Thread` alive across cancellation.
     let cancelled = unsafe {
@@ -1897,20 +1739,19 @@ pub fn cancel_synchronous_io_file(
         Status: status,
         Information: 0,
     };
-    if let Err(st) = io_status_block.write_iosb(iosb) {
-        return st;
-    }
-    status
+    io_status_block.write_iosb(iosb)?;
+    Ok(status)
 }
 
 /// [`NtCreateNamedPipeFile`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntcreatenamedpipefile):
 /// create a named pipe instance via `IRP_MJ_CREATE_NAMED_PIPE`.
 #[allow(clippy::too_many_arguments)]
 pub fn create_named_pipe_file(
-    file_handle: CallerOut<Handle>,
+    rq: &Requestor<'_>,
+    file_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     share_access: u32,
     create_disposition: u32,
     create_options: u32,
@@ -1920,19 +1761,15 @@ pub fn create_named_pipe_file(
     maximum_instances: u32,
     inbound_quota: u32,
     outbound_quota: u32,
-    default_timeout: CallerIn<i64>,
-) -> NTSTATUS {
-    let mode = file_handle.mode();
-    let Some(oa) = (match object_attributes.capture_oa() {
-        Ok(oa) => oa,
-        Err(st) => return st,
-    }) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let (timeout_specified, timeout_val) = match default_timeout.read_opt() {
-        Ok(Some(v)) => (1u8, v),
-        Ok(None) => (0u8, 0i64),
-        Err(st) => return st,
+    default_timeout: UserIn<'_, i64>,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    let oa = object_attributes
+        .capture_oa()?
+        .ok_or(STATUS_INVALID_PARAMETER)?;
+    let (timeout_specified, timeout_val) = match default_timeout.read_opt()? {
+        Some(v) => (1u8, v),
+        None => (0u8, 0i64),
     };
     let pipe_params = NAMED_PIPE_CREATE_PARAMETERS {
         NamedPipeType: named_pipe_type,
@@ -1977,56 +1814,42 @@ pub fn create_named_pipe_file(
         device_object_hint: 0,
         txn_parameters: 0,
     };
-    match file::open_as(&req, &name, &extra) {
-        Ok((handle, result)) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: result.status,
-                Information: result.information,
-            };
-            let write = file_handle
-                .write(Handle::from_u64(handle))
-                .and_then(|()| io_status_block.write_iosb(iosb));
-            if let Err(st) = write {
-                let _ = crate::ob::handle::close(handle);
-                return st;
-            }
-            result.status
-        }
-        Err(st) => st,
+    let (handle, result) = file::open_as(&req, &name, &extra)?;
+    let iosb = IO_STATUS_BLOCK {
+        Status: result.status,
+        Information: result.information,
+    };
+    let write = file_handle
+        .write(Handle::from_u64(handle))
+        .and_then(|()| io_status_block.write_iosb(iosb));
+    if let Err(st) = write {
+        let _ = crate::ob::handle::close(handle);
+        return Err(st);
     }
+    Ok(result.status)
 }
 
 /// [`NtLockFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntlockfile):
 /// byte-range lock via `IRP_MJ_LOCK_CONTROL` / `IRP_MN_LOCK`.
 #[allow(clippy::too_many_arguments)]
 pub fn lock_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
     _apc_routine: UserVa,
     _apc_context: UserVa,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    byte_offset: CallerIn<i64>,
-    length: CallerIn<i64>,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    byte_offset: UserIn<'_, i64>,
+    length: UserIn<'_, i64>,
     key: u32,
     fail_immediately: u8,
     exclusive_lock: u8,
-) -> NTSTATUS {
-    let mode = io_status_block.mode();
-    if let Err(st) = io_status_block.probe_write(1) {
-        return st;
-    }
-    let off = match byte_offset.read() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
-    let len = match length.read() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
-    let ev_ref = match prepare_io_event(event, mode) {
-        Ok(e) => e,
-        Err(st) => return st,
-    };
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    io_status_block.probe_write(1)?;
+    let off = byte_offset.read()?;
+    let len = length.read()?;
+    let ev_ref = prepare_io_event(rq, event)?;
     let mut flags = 0u8;
     if fail_immediately != 0 {
         flags |= SL_FAIL_IMMEDIATELY;
@@ -2034,7 +1857,7 @@ pub fn lock_file(
     if exclusive_lock != 0 {
         flags |= SL_EXCLUSIVE_LOCK;
     }
-    match file::lock_control_as(
+    let r = file::lock_control_as(
         file_handle.as_u64(),
         IRP_MN_LOCK,
         flags,
@@ -2042,47 +1865,35 @@ pub fn lock_file(
         len,
         key,
         mode,
-    ) {
-        Ok(r) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            if let Err(st) = io_status_block.write_iosb(iosb) {
-                return st;
-            }
-            if let Some(ev) = ev_ref {
-                // SAFETY: `ev` holds a live reference to `KEVENT`.
-                unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
-            }
-            r.status
-        }
-        Err(e) => io_error_to_status(e),
+    )
+    .map_err(io_error_to_status)?;
+    let iosb = IO_STATUS_BLOCK {
+        Status: r.status,
+        Information: r.information,
+    };
+    io_status_block.write_iosb(iosb)?;
+    if let Some(ev) = ev_ref {
+        // SAFETY: `ev` holds a live reference to `KEVENT`.
+        unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
     }
+    Ok(r.status)
 }
 
 /// [`NtUnlockFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntunlockfile):
 /// release a byte-range lock via `IRP_MJ_LOCK_CONTROL` / `IRP_MN_UNLOCK_SINGLE`.
 pub fn unlock_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    byte_offset: CallerIn<i64>,
-    length: CallerIn<i64>,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    byte_offset: UserIn<'_, i64>,
+    length: UserIn<'_, i64>,
     key: u32,
-) -> NTSTATUS {
-    let mode = io_status_block.mode();
-    if let Err(st) = io_status_block.probe_write(1) {
-        return st;
-    }
-    let off = match byte_offset.read() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
-    let len = match length.read() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
-    match file::lock_control_as(
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    io_status_block.probe_write(1)?;
+    let off = byte_offset.read()?;
+    let len = length.read()?;
+    let r = file::lock_control_as(
         file_handle.as_u64(),
         IRP_MN_UNLOCK_SINGLE,
         0,
@@ -2090,59 +1901,44 @@ pub fn unlock_file(
         len,
         key,
         mode,
-    ) {
-        Ok(r) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            if let Err(st) = io_status_block.write_iosb(iosb) {
-                return st;
-            }
-            r.status
-        }
-        Err(e) => io_error_to_status(e),
-    }
+    )
+    .map_err(io_error_to_status)?;
+    let iosb = IO_STATUS_BLOCK {
+        Status: r.status,
+        Information: r.information,
+    };
+    io_status_block.write_iosb(iosb)?;
+    Ok(r.status)
 }
 
 /// [`NtQueryEaFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryeafile):
 /// query extended attributes on `file_handle` (`IRP_MJ_QUERY_EA`).
 #[allow(clippy::too_many_arguments)]
 pub fn query_ea_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    buffer: CallerOutBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    buffer: UserOutBuf<'_>,
     _length: u32,
     return_single_entry: u8,
-    ea_list: CallerInBuf,
+    ea_list: UserInBuf<'_>,
     ea_list_length: u32,
-    ea_index: CallerIn<u32>,
+    ea_index: UserIn<'_, u32>,
     restart_scan: u8,
-) -> NTSTATUS {
-    let mode = io_status_block.mode();
-    if let Err(st) = io_status_block.probe_write(1) {
-        return st;
-    }
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    io_status_block.probe_write(1)?;
     let captured_list = if !ea_list.is_null() && ea_list_length != 0 {
         if ea_list_length > 64 * 1024 {
-            return STATUS_EA_TOO_LARGE;
+            return Err(STATUS_EA_TOO_LARGE);
         }
-        match ea_list.capture_bytes(ea_list_length as usize) {
-            Ok(b) => Some(b),
-            Err(st) => return st,
-        }
+        Some(ea_list.capture_bytes(ea_list_length as usize)?)
     } else {
         None
     };
-    let index = match ea_index.read_opt() {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
-    let out = match file::Buffer::from_caller_out(buffer) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
-    match file::query_ea_as(
+    let index = ea_index.read_opt()?;
+    let out = file::Buffer::from_user_out(buffer)?;
+    let r = file::query_ea_as(
         file_handle.as_u64(),
         out,
         return_single_entry != 0,
@@ -2150,108 +1946,84 @@ pub fn query_ea_file(
         index,
         restart_scan != 0,
         mode,
-    ) {
-        Ok(r) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            if let Err(st) = io_status_block.write_iosb(iosb) {
-                return st;
-            }
-            r.status
-        }
-        Err(e) => io_error_to_status(e),
-    }
+    )
+    .map_err(io_error_to_status)?;
+    let iosb = IO_STATUS_BLOCK {
+        Status: r.status,
+        Information: r.information,
+    };
+    io_status_block.write_iosb(iosb)?;
+    Ok(r.status)
 }
 
 /// [`NtSetEaFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntseteafile):
 /// validate and set extended attributes on `file_handle` (`IRP_MJ_SET_EA`).
 pub fn set_ea_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    buffer: CallerInBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    buffer: UserInBuf<'_>,
     length: u32,
-) -> NTSTATUS {
-    let mode = io_status_block.mode();
-    if let Err(st) = io_status_block.probe_write(1) {
-        return st;
-    }
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    io_status_block.probe_write(1)?;
     if buffer.is_null() || length == 0 {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     if length > 64 * 1024 {
-        return STATUS_EA_TOO_LARGE;
+        return Err(STATUS_EA_TOO_LARGE);
     }
-    let captured = match buffer.capture_bytes(length as usize) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
+    let captured = buffer.capture_bytes(length as usize)?;
     if let Err((status, err_off)) = file::validate_ea_buffer(&captured) {
         let iosb = IO_STATUS_BLOCK {
             Status: status,
             Information: err_off,
         };
         let _ = io_status_block.write_iosb(iosb);
-        return status;
+        return Err(status);
     }
-    match file::set_ea_captured(file_handle.as_u64(), &captured, mode) {
-        Ok(r) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            if let Err(st) = io_status_block.write_iosb(iosb) {
-                return st;
-            }
-            r.status
-        }
-        Err(e) => io_error_to_status(e),
-    }
+    let r =
+        file::set_ea_captured(file_handle.as_u64(), &captured, mode).map_err(io_error_to_status)?;
+    let iosb = IO_STATUS_BLOCK {
+        Status: r.status,
+        Information: r.information,
+    };
+    io_status_block.write_iosb(iosb)?;
+    Ok(r.status)
 }
 
 /// [`NtQueryQuotaInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryquotainformationfile):
 /// query quota entries on `file_handle` (`IRP_MJ_QUERY_QUOTA`).
 #[allow(clippy::too_many_arguments)]
 pub fn query_quota_information_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    buffer: CallerOutBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    buffer: UserOutBuf<'_>,
     _length: u32,
     return_single_entry: u8,
-    sid_list: CallerInBuf,
+    sid_list: UserInBuf<'_>,
     sid_list_length: u32,
-    start_sid: crate::svc::capture::CallerSelfDelimited,
+    start_sid: UserSelfDelimited<'_>,
     restart_scan: u8,
-) -> NTSTATUS {
-    let mode = io_status_block.mode();
-    if let Err(st) = io_status_block.probe_write(1) {
-        return st;
-    }
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    io_status_block.probe_write(1)?;
     let captured_sids = if !sid_list.is_null() && sid_list_length != 0 {
         if sid_list_length > 64 * 1024 {
-            return STATUS_INVALID_PARAMETER;
+            return Err(STATUS_INVALID_PARAMETER);
         }
-        match sid_list.capture_bytes(sid_list_length as usize) {
-            Ok(b) => Some(b),
-            Err(st) => return st,
-        }
+        Some(sid_list.capture_bytes(sid_list_length as usize)?)
     } else {
         None
     };
     let captured_start = if !start_sid.is_null() {
-        match start_sid.capture_sid() {
-            Ok(b) => Some(b),
-            Err(st) => return st,
-        }
+        Some(start_sid.capture_sid()?)
     } else {
         None
     };
-    let out = match file::Buffer::from_caller_out(buffer) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
-    match file::query_quota_as(
+    let out = file::Buffer::from_user_out(buffer)?;
+    let r = file::query_quota_as(
         file_handle.as_u64(),
         out,
         return_single_entry != 0,
@@ -2259,64 +2031,51 @@ pub fn query_quota_information_file(
         captured_start.as_deref(),
         restart_scan != 0,
         mode,
-    ) {
-        Ok(r) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            if let Err(st) = io_status_block.write_iosb(iosb) {
-                return st;
-            }
-            r.status
-        }
-        Err(e) => io_error_to_status(e),
-    }
+    )
+    .map_err(io_error_to_status)?;
+    let iosb = IO_STATUS_BLOCK {
+        Status: r.status,
+        Information: r.information,
+    };
+    io_status_block.write_iosb(iosb)?;
+    Ok(r.status)
 }
 
 /// [`NtSetQuotaInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetquotainformationfile):
 /// validate and apply quota entries on `file_handle` (`IRP_MJ_SET_QUOTA`).
 pub fn set_quota_information_file(
+    rq: &Requestor<'_>,
     file_handle: Handle,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    buffer: CallerInBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    buffer: UserInBuf<'_>,
     length: u32,
-) -> NTSTATUS {
-    let mode = io_status_block.mode();
-    if let Err(st) = io_status_block.probe_write(1) {
-        return st;
-    }
+) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.raw_mode();
+    io_status_block.probe_write(1)?;
     if buffer.is_null() || length == 0 {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     if length > 64 * 1024 {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let captured = match buffer.capture_bytes(length as usize) {
-        Ok(b) => b,
-        Err(st) => return st,
-    };
-    if let Err((status, off)) = file::validate_quota_buffer(&captured, (buffer.addr() & 7) == 0) {
+    let aligned8 = (buffer.addr() & 7) == 0;
+    let captured = buffer.capture_bytes(length as usize)?;
+    if let Err((status, off)) = file::validate_quota_buffer(&captured, aligned8) {
         let iosb = IO_STATUS_BLOCK {
             Status: status,
             Information: off,
         };
         let _ = io_status_block.write_iosb(iosb);
-        return status;
+        return Err(status);
     }
-    match file::set_quota_captured(file_handle.as_u64(), &captured, mode) {
-        Ok(r) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            if let Err(st) = io_status_block.write_iosb(iosb) {
-                return st;
-            }
-            r.status
-        }
-        Err(e) => io_error_to_status(e),
-    }
+    let r = file::set_quota_captured(file_handle.as_u64(), &captured, mode)
+        .map_err(io_error_to_status)?;
+    let iosb = IO_STATUS_BLOCK {
+        Status: r.status,
+        Information: r.information,
+    };
+    io_status_block.write_iosb(iosb)?;
+    Ok(r.status)
 }
 
 /// Shared scatter-read / gather-write implementation for `read_file_scatter`
@@ -2325,59 +2084,53 @@ pub fn set_quota_information_file(
 /// IRP with full event, APC, and IOCP completion semantics.
 #[allow(clippy::too_many_arguments)]
 fn scatter_gather_io(
+    rq: &Requestor<'_>,
     major: u8,
     file_handle: Handle,
     event: Handle,
     apc_routine: UserVa,
     apc_context: UserVa,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    segment_array: CallerInBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    segment_array: UserInBuf<'_>,
     length: u32,
-    byte_offset: CallerIn<i64>,
-) -> NTSTATUS {
+    byte_offset: UserIn<'_, i64>,
+) -> Result<NTSTATUS, NTSTATUS> {
     const PAGE: usize = crate::mm::PAGE_SIZE;
-    let mode = io_status_block.mode();
-    if let Err(st) = io_status_block.probe_write(1) {
-        return st;
-    }
+    let mode = rq.raw_mode();
+    io_status_block.probe_write(1)?;
     if segment_array.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let total_len = length as usize;
-    let base_off = match byte_offset.read_opt() {
-        Ok(None) => None,
-        Ok(Some(v)) if v < 0 => return STATUS_INVALID_PARAMETER,
-        Ok(Some(v)) => {
+    let base_off = match byte_offset.read_opt()? {
+        None => None,
+        Some(v) if v < 0 => return Err(STATUS_INVALID_PARAMETER),
+        Some(v) => {
             if v.checked_add(i64::from(length)).is_none() {
-                return STATUS_INVALID_PARAMETER;
+                return Err(STATUS_INVALID_PARAMETER);
             }
             Some(v)
         }
-        Err(st) => return st,
     };
     let n_segs = total_len.div_ceil(PAGE);
     if n_segs > 4096 {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let Some(array_bytes) = n_segs.checked_mul(size_of::<u64>()) else {
-        return STATUS_INVALID_PARAMETER;
-    };
+    let array_bytes = n_segs
+        .checked_mul(size_of::<u64>())
+        .ok_or(STATUS_INVALID_PARAMETER)?;
     if segment_array.addr().checked_add(array_bytes).is_none() {
-        return STATUS_ACCESS_VIOLATION;
+        return Err(STATUS_ACCESS_VIOLATION);
     }
-    if let Err(st) = segment_array.probe_read(array_bytes, align_of::<u64>()) {
-        return st;
-    }
+    segment_array.probe_read(array_bytes, align_of::<u64>())?;
+    let raw = segment_array.capture_bytes(array_bytes)?;
     let Ok(mut segs) = crate::rt::try_vec_with_capacity::<usize>(n_segs) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
-    for i in 0..n_segs {
-        let seg = match segment_array.read_at::<u64>(i * size_of::<u64>()) {
-            Ok(v) => v as usize,
-            Err(st) => return st,
-        };
+    for &chunk in raw.as_chunks::<8>().0 {
+        let seg = u64::from_le_bytes(chunk) as usize;
         if seg == 0 || (seg & (PAGE - 1)) != 0 {
-            return STATUS_INVALID_PARAMETER;
+            return Err(STATUS_INVALID_PARAMETER);
         }
         segs.push(seg);
     }
@@ -2385,38 +2138,38 @@ fn scatter_gather_io(
     let ev_opt = (!event.is_null()).then_some(event.as_u64());
     // SAFETY: handle access, full-range offset overflow, and segment probes
     // are validated before dispatch; single IRP handles event/APC/IOCP.
-    match unsafe {
+    unsafe {
         file::transfer_scatter_gather_async(
             h,
             major,
             ev_opt,
             apc_routine.addr(),
             apc_context.addr(),
-            io_status_block.as_raw(),
+            io_status_block.as_raw_iosb(),
             &segs,
             total_len,
             base_off,
             mode,
         )
-    } {
-        Ok(st) | Err(st) => st,
     }
 }
 
 /// `NtReadFileScatter`: scatter-read pages from `file_handle` into `segment_array`.
 #[allow(clippy::too_many_arguments)]
 pub fn read_file_scatter(
+    rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
     apc_routine: UserVa,
     apc_context: UserVa,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    segment_array: CallerInBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    segment_array: UserInBuf<'_>,
     length: u32,
-    byte_offset: CallerIn<i64>,
-    _key: CallerIn<u32>,
-) -> NTSTATUS {
+    byte_offset: UserIn<'_, i64>,
+    _key: UserIn<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     scatter_gather_io(
+        rq,
         IRP_MJ_READ,
         file_handle,
         event,
@@ -2432,17 +2185,19 @@ pub fn read_file_scatter(
 /// `NtWriteFileGather`: gather-write pages from `segment_array` into `file_handle`.
 #[allow(clippy::too_many_arguments)]
 pub fn write_file_gather(
+    rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
     apc_routine: UserVa,
     apc_context: UserVa,
-    io_status_block: CallerOut<IO_STATUS_BLOCK>,
-    segment_array: CallerInBuf,
+    io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
+    segment_array: UserInBuf<'_>,
     length: u32,
-    byte_offset: CallerIn<i64>,
-    _key: CallerIn<u32>,
-) -> NTSTATUS {
+    byte_offset: UserIn<'_, i64>,
+    _key: UserIn<'_, u32>,
+) -> Result<NTSTATUS, NTSTATUS> {
     scatter_gather_io(
+        rq,
         IRP_MJ_WRITE,
         file_handle,
         event,

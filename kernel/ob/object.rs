@@ -1718,42 +1718,43 @@ pub unsafe extern "C" fn ObDuplicateObject(
     if source_process.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    let prev = crate::svc::capture::PreviousMode::from_raw(previous_mode);
+    // SAFETY: `previous_mode` is the caller-supplied trustworthiness mode of `ObDuplicateObject`.
+    let rq = unsafe { crate::svc::capture::Requestor::from_mode(prev) };
+    // SAFETY: `target_handle` is null or satisfies `previous_mode` per the contract.
+    let target = unsafe { crate::svc::capture::UserOut::new(target_handle, &rq) };
     // SAFETY: `source_process` and `target_process` are live `EPROCESS` pointers
-    // (or `target_process` is null); `target_handle` satisfies `previous_mode`.
-    unsafe {
+    // (or `target_process` is null).
+    match unsafe {
         super::directory::duplicate_object_in(
             source_process,
             source_handle,
             target_process,
-            target_handle,
+            target,
             desired_access,
             handle_attributes,
             options,
-            previous_mode,
+            &rq,
         )
+    } {
+        Ok(st) | Err(st) => st,
     }
 }
 
 /// `NtCompareObjects`: return `STATUS_SUCCESS` if two handles refer to the
 /// same underlying kernel object, else `STATUS_NOT_SAME_OBJECT`.
-pub extern "C" fn NtCompareObjects(
+pub(crate) fn compare_objects(
+    rq: &crate::svc::capture::Requestor<'_>,
     first_handle: nk_ntabi::ob::Handle,
     second_handle: nk_ntabi::ob::Handle,
-) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
-    let hmode = crate::svc::capture::handle_mode(mode);
-    let (a, _) = match super::handle::reference_for(first_handle.as_u64(), None, 0, hmode) {
-        Ok(r) => r,
-        Err(st) => return st,
-    };
-    let (b, _) = match super::handle::reference_for(second_handle.as_u64(), None, 0, hmode) {
-        Ok(r) => r,
-        Err(st) => return st,
-    };
+) -> Result<NTSTATUS, NTSTATUS> {
+    let hmode = rq.handle_mode();
+    let (a, _) = super::handle::reference_for(first_handle.as_u64(), None, 0, hmode)?;
+    let (b, _) = super::handle::reference_for(second_handle.as_u64(), None, 0, hmode)?;
     if a.body() == b.body() {
-        STATUS_SUCCESS
+        Ok(STATUS_SUCCESS)
     } else {
-        0xC000_01AC_u32 as i32 // STATUS_NOT_SAME_OBJECT
+        Err(0xC000_01AC_u32 as i32) // STATUS_NOT_SAME_OBJECT
     }
 }
 

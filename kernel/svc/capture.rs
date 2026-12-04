@@ -1321,11 +1321,6 @@ impl<T> CallerOut<T> {
     }
 
     #[inline(always)]
-    pub fn as_raw(self) -> *mut T {
-        self.ptr
-    }
-
-    #[inline(always)]
     pub fn mode(self) -> i8 {
         self.mode
     }
@@ -1349,28 +1344,6 @@ impl<T> CallerOut<T> {
     #[inline]
     pub fn probe_read(self, align: usize) -> Result<(), NTSTATUS> {
         probe_read(self.ptr.addr(), size_of::<T>(), align, self.mode)
-    }
-
-    #[inline]
-    pub fn probe_write(self, align: usize) -> Result<(), NTSTATUS> {
-        probe_write(self.ptr.addr(), size_of::<T>(), align, self.mode)
-    }
-
-    /// Defer a non-null `UserMode` output pointer for asynchronous completion
-    /// against `process` (`SVC-13`). Returns `None` for null or `KernelMode`.
-    #[inline]
-    pub fn defer(
-        self,
-        process: crate::ob::object::ObRef<crate::ps::process::Process>,
-    ) -> Option<DeferredUserOut<T>> {
-        if !is_user(self.mode) || self.ptr.is_null() {
-            return None;
-        }
-        Some(DeferredUserOut {
-            va: self.ptr.expose_provenance(),
-            process,
-            _marker: PhantomData,
-        })
     }
 }
 
@@ -1536,34 +1509,6 @@ impl<T: IntoBytes> CallerInOut<T> {
     }
 }
 
-impl CallerInOut<UNICODE_STRING> {
-    /// Read the caller's `UNICODE_STRING` header and open a length-bounded
-    /// [`CallerOutBuf`] covering `(Buffer, MaximumLength)`.
-    #[inline]
-    pub fn open_target_buf(self) -> Result<(UNICODE_STRING, CallerOutBuf), NTSTATUS> {
-        let us = self.read()?;
-        let buf = CallerOutBuf {
-            ptr: us.Buffer.cast::<u8>(),
-            len: Ok(if us.Buffer.is_null() {
-                0
-            } else {
-                usize::from(us.MaximumLength)
-            }),
-            mode: self.mode,
-        };
-        Ok((us, buf))
-    }
-
-    /// Fault-protected write of a `UNICODE_STRING`, zeroing its 4-byte
-    /// inter-field padding so uninitialized stack bytes never reach user mode.
-    #[inline]
-    pub fn write_unicode_string(self, value: UNICODE_STRING) -> Result<(), NTSTATUS> {
-        // SAFETY: `CallerInOut` invariant for kernel; `capture::write_unicode_string`
-        // rejects null and probes/fault-copies for user.
-        unsafe { write_unicode_string(self.ptr, value, self.mode) }
-    }
-}
-
 impl CallerInOut<nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES> {
     /// Read the `ALPC_MESSAGE_ATTRIBUTES` header and open a length-bounded
     /// `CallerInOutBuf` covering its allocated attributes.
@@ -1672,35 +1617,14 @@ impl CallerInBuf {
         }
     }
 
-    /// Construct a null (0-byte) `CallerInBuf` for `mode`.
-    #[inline(always)]
-    pub const fn null(mode: i8) -> Self {
-        Self {
-            ptr: core::ptr::null(),
-            len: Ok(0),
-            mode,
-        }
-    }
-
     #[inline(always)]
     pub fn is_null(self) -> bool {
         self.ptr.is_null()
     }
 
-    /// Resolved byte length of this buffer, or any deferred length-capture fault.
-    #[inline(always)]
-    pub fn len_checked(self) -> Result<usize, NTSTATUS> {
-        self.len
-    }
-
     #[inline(always)]
     pub fn mode(self) -> i8 {
         self.mode
-    }
-
-    #[inline(always)]
-    pub fn as_raw(self) -> *const u8 {
-        self.ptr
     }
 
     #[inline(always)]
@@ -1870,18 +1794,8 @@ impl CallerOutBuf {
     }
 
     #[inline(always)]
-    pub fn len_checked(self) -> Result<usize, NTSTATUS> {
-        self.len
-    }
-
-    #[inline(always)]
     pub fn mode(self) -> i8 {
         self.mode
-    }
-
-    #[inline(always)]
-    pub fn as_raw_mut(self) -> *mut u8 {
-        self.ptr
     }
 
     #[inline(always)]
@@ -2322,6 +2236,23 @@ impl<'s, T> UserOut<'s, T> {
             rq: self.rq,
         }
     }
+
+    /// Promote this output slot into a [`DeferredUserOut<T>`] for asynchronous
+    /// completion outside the syscall frame (`None` for kernel mode or null).
+    #[inline]
+    pub fn defer(
+        self,
+        process: crate::ob::object::ObRef<crate::ps::process::Process>,
+    ) -> Option<DeferredUserOut<T>> {
+        if !self.rq.is_user() || self.ptr.is_null() {
+            return None;
+        }
+        Some(DeferredUserOut {
+            va: self.ptr.expose_provenance(),
+            process,
+            _marker: PhantomData,
+        })
+    }
 }
 
 #[allow(dead_code)]
@@ -2359,23 +2290,6 @@ impl<'s, T: IntoBytes> UserOut<'s, T> {
         } else {
             self.write_mut(value)
         }
-    }
-
-    /// Promote this output slot into a [`DeferredUserOut<T>`] for asynchronous
-    /// completion outside the syscall frame (`None` for kernel mode or null).
-    #[inline]
-    pub fn defer(
-        self,
-        process: crate::ob::object::ObRef<crate::ps::process::Process>,
-    ) -> Option<DeferredUserOut<T>> {
-        if !self.rq.is_user() || self.ptr.is_null() {
-            return None;
-        }
-        Some(DeferredUserOut {
-            va: self.ptr.expose_provenance(),
-            process,
-            _marker: PhantomData,
-        })
     }
 }
 
@@ -2816,6 +2730,19 @@ impl<'s> UserOutBuf<'s> {
         self.len
     }
 
+    /// Probe `[self, self + len)` for writing with alignment `align`.
+    #[inline]
+    pub fn probe_write(&self, len: usize, align: usize) -> Result<(), NTSTATUS> {
+        let avail = self.len?;
+        if len == 0 {
+            return Ok(());
+        }
+        if self.ptr.is_null() || len > avail {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        probe_write(self.ptr.addr(), len, align, self.rq.raw_mode())
+    }
+
     /// Fault-protected write of `T` at offset 0 (bounds-checked against `self.len`).
     #[inline]
     pub fn write<T: IntoBytes>(&mut self, value: T) -> Result<(), NTSTATUS> {
@@ -2946,6 +2873,19 @@ impl<'s> UserInOutBuf<'s> {
             return Err(STATUS_ACCESS_VIOLATION);
         }
         probe_read(self.ptr.addr(), len, align, self.rq.raw_mode())
+    }
+
+    /// Probe `[self, self + len)` for writing with alignment `align`.
+    #[inline]
+    pub fn probe_write(&self, len: usize, align: usize) -> Result<(), NTSTATUS> {
+        let avail = self.len?;
+        if len == 0 {
+            return Ok(());
+        }
+        if self.ptr.is_null() || len > avail {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        probe_write(self.ptr.addr(), len, align, self.rq.raw_mode())
     }
 
     /// Downgrade into a write-only [`UserOutBuf<'s>`] without reading.
@@ -3562,17 +3502,21 @@ pub fn self_test() -> Result<(), &'static str> {
         {
             return Err("CallerInOut::null(KERNEL_MODE) did not return STATUS_ACCESS_VIOLATION");
         }
+        // SAFETY: selftest passes kernel stack locals only.
+        let rq_kernel = unsafe { Requestor::kernel() };
         let null_out_buf = CallerOutBuf {
             ptr: core::ptr::null_mut(),
             len: Ok(0),
             mode: KERNEL_MODE,
         };
-        if CallerInBuf::null(KERNEL_MODE).read::<u64>() != Err(STATUS_ACCESS_VIOLATION)
-            || CallerInBuf::null(KERNEL_MODE).capture_bytes(1) != Err(STATUS_ACCESS_VIOLATION)
+        if UserInBuf::null(&rq_kernel).read::<u64>() != Err(STATUS_ACCESS_VIOLATION)
+            || UserInBuf::null(&rq_kernel).capture_bytes(1) != Err(STATUS_ACCESS_VIOLATION)
             || null_out_buf.write(0u64) != Err(STATUS_ACCESS_VIOLATION)
             || null_out_buf.copy_from_slice(&[1]) != Err(STATUS_ACCESS_VIOLATION)
         {
-            return Err("null Caller*Buf(KERNEL_MODE) did not return STATUS_ACCESS_VIOLATION");
+            return Err(
+                "null User*Buf/Caller*Buf(KERNEL_MODE) did not return STATUS_ACCESS_VIOLATION",
+            );
         }
         // 7. Length bounds are enforced in `KERNEL_MODE` on `Caller*Buf` and `CallerInOut<T>`.
         let mut kbuf = [0u8; 8];
@@ -3609,14 +3553,12 @@ pub fn self_test() -> Result<(), &'static str> {
             return Err("CallerInOut<T> kernel-mode bounds check failed");
         }
         // 8. Verify DynLen error propagation, no silent caps, ProcessParams no clamp-up,
-        //    CallerOut::probe_write null rejection, and CallerSelfDelimited null rejection.
-        if CallerOut::<u32>::null(KERNEL_MODE).probe_write(1) != Err(STATUS_ACCESS_VIOLATION) {
+        //    UserOut::probe_write null rejection, and CallerSelfDelimited null rejection.
+        if UserOut::<u32>::null(&rq_kernel).probe_write(1) != Err(STATUS_ACCESS_VIOLATION) {
             return Err(
-                "CallerOut::null(KERNEL_MODE).probe_write() did not return STATUS_ACCESS_VIOLATION",
+                "UserOut::null(&rq_kernel).probe_write() did not return STATUS_ACCESS_VIOLATION",
             );
         }
-        // SAFETY: selftest passes kernel stack locals only.
-        let rq_kernel = unsafe { Requestor::kernel() };
         let tiny_max_len: u32 = 4;
         // SAFETY: `tiny_max_len` is a live readable u32 header.
         let tiny_pp = unsafe {
