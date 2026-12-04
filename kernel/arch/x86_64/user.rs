@@ -482,23 +482,7 @@ pub unsafe fn enter_user_mode(rip: u64, rsp: u64, arg0: u64, arg1: u64) -> ! {
 /// and `KCONTINUE_ARGUMENT` (in `KiUserApcDispatcher`) on Windows 10 19041 x64.
 const USER_FRAME_EXTRA_OFFSET: u64 = 0x4F0;
 
-/// Windows 10 `KCONTINUE_ARGUMENT` passed to `NtContinueEx` by `KiUserApcDispatcher`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct KContinueArgument {
-    continue_type: u32,
-    continue_flags: u32,
-    reserved: [u64; 2],
-}
-
-crate::impl_pod_struct!(KContinueArgument {
-    continue_type: u32,
-    continue_flags: u32,
-    reserved: [u64; 2],
-});
-
-const KCONTINUE_APC: u32 = 1;
-const KCONTINUE_FLAG_TEST_ALERT: u32 = 0x1;
+use nk_ntabi::user::{KCONTINUE_APC, KCONTINUE_ARGUMENT, KCONTINUE_FLAG_TEST_ALERT};
 
 /// Build a Windows x64 `CONTEXT` from the active syscall trap + exception frames.
 fn context_from_trap(tf: &KTRAP_FRAME, ef: &KEXCEPTION_FRAME) -> CONTEXT {
@@ -649,12 +633,12 @@ fn deliver_user_apc(tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_FRAME) -> bool {
     ctx.PHome[2] = arg2;
     ctx.PHome[3] = normal;
 
-    let frame_bytes = (USER_FRAME_EXTRA_OFFSET + size_of::<KContinueArgument>() as u64 + 15) & !15;
+    let frame_bytes = (USER_FRAME_EXTRA_OFFSET + size_of::<KCONTINUE_ARGUMENT>() as u64 + 15) & !15;
     let new_rsp = tf.Rsp.saturating_sub(frame_bytes) & !15;
-    let cont_arg = KContinueArgument {
-        continue_type: KCONTINUE_APC,
-        continue_flags: KCONTINUE_FLAG_TEST_ALERT,
-        reserved: [0; 2],
+    let cont_arg = KCONTINUE_ARGUMENT {
+        ContinueType: KCONTINUE_APC,
+        ContinueFlags: KCONTINUE_FLAG_TEST_ALERT,
+        Reserved: [0; 2],
     };
     // SAFETY: `mm::user::copy` fault-protects writes to user memory.
     let ok = unsafe {
@@ -670,7 +654,7 @@ fn deliver_user_apc(tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_FRAME) -> bool {
                     (new_rsp + USER_FRAME_EXTRA_OFFSET) as usize,
                 ),
                 (&raw const cont_arg).cast::<u8>(),
-                size_of::<KContinueArgument>(),
+                size_of::<KCONTINUE_ARGUMENT>(),
             )
             .is_ok()
     };
@@ -751,9 +735,9 @@ pub fn continue_ex(
         0 => false,
         1 => true,
         _ => {
-            let arg = continue_argument.read::<KContinueArgument>()?;
-            (arg.continue_flags & KCONTINUE_FLAG_TEST_ALERT) != 0
-                || arg.continue_type == KCONTINUE_APC
+            let arg = continue_argument.read::<KCONTINUE_ARGUMENT>()?;
+            (arg.ContinueFlags & KCONTINUE_FLAG_TEST_ALERT) != 0
+                || arg.ContinueType == KCONTINUE_APC
         }
     };
     continue_with_context(rq, &ctx, test_alert)
@@ -1606,12 +1590,12 @@ pub fn deliver_user_apc_from_trap(frame: &mut Frame) -> bool {
     ctx.PHome[2] = arg2;
     ctx.PHome[3] = normal;
 
-    let frame_bytes = (USER_FRAME_EXTRA_OFFSET + size_of::<KContinueArgument>() as u64 + 15) & !15;
+    let frame_bytes = (USER_FRAME_EXTRA_OFFSET + size_of::<KCONTINUE_ARGUMENT>() as u64 + 15) & !15;
     let new_rsp = frame.rsp.saturating_sub(frame_bytes) & !15;
-    let cont_arg = KContinueArgument {
-        continue_type: KCONTINUE_APC,
-        continue_flags: KCONTINUE_FLAG_TEST_ALERT,
-        reserved: [0; 2],
+    let cont_arg = KCONTINUE_ARGUMENT {
+        ContinueType: KCONTINUE_APC,
+        ContinueFlags: KCONTINUE_FLAG_TEST_ALERT,
+        Reserved: [0; 2],
     };
     // SAFETY: `mm::user::copy` fault-protects writes to user memory.
     let ok = unsafe {
@@ -1627,7 +1611,7 @@ pub fn deliver_user_apc_from_trap(frame: &mut Frame) -> bool {
                     (new_rsp + USER_FRAME_EXTRA_OFFSET) as usize,
                 ),
                 (&raw const cont_arg).cast::<u8>(),
-                size_of::<KContinueArgument>(),
+                size_of::<KCONTINUE_ARGUMENT>(),
             )
             .is_ok()
     };

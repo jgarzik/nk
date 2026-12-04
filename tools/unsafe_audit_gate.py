@@ -34,7 +34,7 @@ METRICS = (
 )
 
 DENY_OR_FORBID_RE = re.compile(
-    r"#!\[(?:cfg_attr\([^)]*,\s*)?(?:deny|forbid)\(unsafe_code\)\]"
+    r"#!\[(?:(?:deny|forbid)\(unsafe_code\)|cfg_attr\((?:[^()]|\([^()]*\))*,\s*(?:deny|forbid)\(unsafe_code\)\))\]"
 )
 UNSAFE_TOKEN_RE = re.compile(r"(?:\bunsafe\b|\b(?:global_asm|asm)!)")
 EXT_SUBMOD_RE = re.compile(
@@ -155,10 +155,10 @@ def parent_covers_deny(repo: pathlib.Path, rel: pathlib.Path) -> bool:
     def _parent_denies(parent_file: pathlib.Path) -> bool:
         if not parent_file.exists() or parent_file == repo / rel:
             return False
-        ptxt = parent_file.read_text(encoding="utf-8")
-        if outer_deny_re.search(ptxt):
+        pcode = strip_comments(parent_file.read_text(encoding="utf-8"))
+        if outer_deny_re.search(pcode):
             return True
-        if DENY_OR_FORBID_RE.search(ptxt) and not allow_re.search(ptxt):
+        if DENY_OR_FORBID_RE.search(pcode) and not allow_re.search(pcode):
             return True
         return False
 
@@ -183,9 +183,9 @@ def check_zero_unsafe_deny(repo: pathlib.Path) -> list[str]:
         for path in sorted(root.rglob("*.rs")):
             rel = path.relative_to(repo)
             txt = path.read_text(encoding="utf-8")
-            if DENY_OR_FORBID_RE.search(txt):
-                continue
             code = strip_comments(txt)
+            if DENY_OR_FORBID_RE.search(code):
+                continue
             if UNSAFE_TOKEN_RE.search(code):
                 continue
             if parent_covers_deny(repo, rel):

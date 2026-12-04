@@ -67,26 +67,43 @@ abstraction in NK.
      invoked through `ke::seh::call`. Direct calls to driver function pointers
      are forbidden outside `kernel/ke/seh.rs`.
    - Every `#[must_use]` kernel guard increments the per-thread live-guard
-     counter on acquisition and decrements it on drop; `seh::call` with
-     `Guard::Nothing` asserts the live-guard counter is zero.
-   - Whenever a `Drop` value (lock guard, `ObRef`, `Vec`, stack `KEVENT`) must
-     stay live across a driver call, wrap it in `ke::seh::drop_on_unwind` so
-     an SEH unwind runs its real `Drop`.
-   - Frame-discarding non-local transfers (`NtCallbackReturn`, `thread::exit`,
-     `terminate_current_process`) happen only in assembly stubs after Rust
-     frames have unwound or returned; `thread::exit` asserts no locks,
-     critical regions, or live guards remain held.
+     counter (or per-CPU spin-guard depth) on acquisition and decrements it on
+     drop; `seh::call` with `Guard::Nothing` asserts `live_guards ==
+     unwind_covered` and `spin_guard_depth == spin_guard_covered` (so every
+     live guard above the driver call is covered by an enclosing `Guard::Base`,
+     `Guard::Undo`, or `drop_on_unwind` frame).
+   - Whenever a `Drop` value (lock guard, `ObRef`, `Vec`, stack `KEVENT`,
+     `OpenPacketGuard`) must stay live across a driver call, wrap it in
+     `ke::seh::drop_on_unwind` so an SEH unwind runs its real `Drop`.
+   - Frame-discarding non-local transfers never abandon live Rust service
+     frames: `NtCallbackReturn` records `pending_cb_return` and returns through
+     Rust to the assembly boundary (`nk_syscall_entry` / `nk_trap_common`
+     disposition 2); `NtTerminateProcess` / `NtTerminateThread` defer via
+     `request_terminate` and exit at `syscall_dispatch` /
+     `finish_user_trap_exit` (while `PsTerminateSystemThread` calls
+     `thread::exit` directly at `PASSIVE_LEVEL` per the WDK contract).
+     `thread::exit` bugchecks `0x139` (`KERNEL_SECURITY_CHECK_FAILURE`) if any
+     live guards, spin guards, passive ranks, APC IRQL guards, or callback
+     frames remain held.
 
 5. **Paired operations are guards.** Prefer scoped guards over manual
    acquire/release pairs.
    - Every guard is `#[must_use]`, `!Send` when CPU- or thread-affine
      (`PhantomData<*mut ()>`), and borrows the protected resource where Rust
      owns it.
-   - Guards that change IRQL or interrupt state (`SpinLock::Guard`,
-     `KSpinLockGuard`, `FastMutexGuard`, `irql::Raised`, `irql::InterruptsOff`)
-     push onto the per-CPU LIFO `IrqlStack` and verify LIFO drop order.
-   - `arch::set_irql` is `unsafe` and confined to `kernel/ke/irql.rs`; all
-     other code raises IRQL through `ke::irql::raise` / `irql::at`.
+   - `ke::irql::Raised` enforces strict LIFO drop order on two fixed 16-entry
+     stacks: per-CPU `IrqlStack<16>` for `>= DISPATCH_LEVEL` raises (which also
+     checks `nk_ke::Held` depth so spin locks and IRQL raises stay properly
+     nested) and per-thread `Thread::apc_irql_stack` (`IrqlStack<16>`) for
+     `APC_LEVEL` raises (such as `FastMutexGuard` / `RankedGuardedMutex`, which
+     may migrate CPUs). `SpinLock::Guard` enforces strict ascending rank via
+     per-CPU `nk_ke::Held` (`MAX_HELD = 16`) and restores IRQL on drop;
+     `InterruptsOff` saves/restores CPU interrupt flags without touching
+     `IrqlStack`.
+   - `arch::set_irql` is `unsafe` and confined to low-level `kernel/ke/`
+     primitives (`irql.rs`, `spinlock.rs`, `kspin.rs`, `mutex.rs`, `thread.rs`,
+     `wait.rs`, `apc.rs`); all other kernel code raises IRQL through
+     `ke::irql::raise_to` / `irql::at`.
 
 6. **Say why.** Every `unsafe` block carries a `// SAFETY:` comment and every
    `unsafe fn` carries a `# Safety` section (enforced by clippy). State the

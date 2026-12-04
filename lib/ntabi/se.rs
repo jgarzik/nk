@@ -442,6 +442,14 @@ const _: () = {
     assert!(offset_of!(SID_AND_ATTRIBUTES_HASH, Hash) == 16);
     assert!(size_of::<TOKEN_PRIVILEGES>() == 16);
     assert!(offset_of!(TOKEN_PRIVILEGES, Privileges) == 4);
+    assert!(size_of::<TOKEN_GROUPS>() == 24);
+    assert!(offset_of!(TOKEN_GROUPS, Groups) == 8);
+    assert!(size_of::<TOKEN_OWNER>() == 8);
+    assert!(offset_of!(TOKEN_OWNER, Owner) == 0);
+    assert!(size_of::<TOKEN_PRIMARY_GROUP>() == 8);
+    assert!(offset_of!(TOKEN_PRIMARY_GROUP, PrimaryGroup) == 0);
+    assert!(size_of::<TOKEN_DEFAULT_DACL>() == 8);
+    assert!(offset_of!(TOKEN_DEFAULT_DACL, DefaultDacl) == 0);
     assert!(size_of::<TOKEN_ACCESS_INFORMATION>() == 88);
     assert!(offset_of!(TOKEN_ACCESS_INFORMATION, RestrictedSidHash) == 8);
     assert!(offset_of!(TOKEN_ACCESS_INFORMATION, Privileges) == 16);

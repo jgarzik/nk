@@ -10,6 +10,13 @@ import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import unsafe_audit_gate as gate
 
+TARGET = pathlib.Path(__file__).resolve().parent.parent / "target"
+
+
+def scratch_dir() -> tempfile.TemporaryDirectory[str]:
+    TARGET.mkdir(exist_ok=True)
+    return tempfile.TemporaryDirectory(dir=TARGET)
+
 
 def make_repo(root: pathlib.Path, files: dict[str, str]) -> pathlib.Path:
     for rel, content in files.items():
@@ -26,7 +33,7 @@ class UnsafeAuditGateTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
     def test_ratchet_blocks_increase_and_notes_decrease(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with scratch_dir() as tmp:
             repo = make_repo(
                 pathlib.Path(tmp),
                 {
@@ -94,23 +101,28 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(len(notes), 1)
 
     def test_zero_unsafe_requires_deny(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with scratch_dir() as tmp:
             repo = make_repo(
                 pathlib.Path(tmp),
                 {
                     "kernel/foo/safe_missing.rs": "pub fn add(a: u32, b: u32) -> u32 { a + b }\n",
+                    "kernel/foo/safe_comment_only.rs": "// #![forbid(unsafe_code)]\npub fn f() {}\n",
                     "kernel/foo/safe_ok.rs": "#![deny(unsafe_code)]\npub fn ok() {}\n",
+                    "kernel/foo/safe_cfg_attr.rs": "#![cfg_attr(not(test), forbid(unsafe_code))]\npub fn cfg_ok() {}\n",
                     "kernel/arch/x86_64/asm_file.rs": 'core::arch::global_asm!("nop");\n',
                     "lib/safe_crate/lib.rs": "#![forbid(unsafe_code)]\npub mod child;\n",
                     "lib/safe_crate/child.rs": "pub fn child_ok() {}\n",
+                    "lib/cfg_crate/lib.rs": "#![cfg_attr(not(test), forbid(unsafe_code))]\npub mod sub;\n",
+                    "lib/cfg_crate/sub.rs": "pub fn sub_ok() {}\n",
                 },
             )
             errors = gate.check_zero_unsafe_deny(repo)
-            self.assertEqual(len(errors), 1)
-            self.assertIn("kernel/foo/safe_missing.rs", errors[0])
+            self.assertEqual(len(errors), 2)
+            self.assertTrue(any("kernel/foo/safe_missing.rs" in e for e in errors))
+            self.assertTrue(any("kernel/foo/safe_comment_only.rs" in e for e in errors))
 
     def test_cfg_target_arch_restricted_to_arch_and_selftest(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with scratch_dir() as tmp:
             repo = make_repo(
                 pathlib.Path(tmp),
                 {
@@ -124,7 +136,7 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertIn("kernel/ke/bad.rs:1", errors[0])
 
     def test_transmute_extern_fn_forbidden_outside_seh_and_selftest(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with scratch_dir() as tmp:
             repo = make_repo(
                 pathlib.Path(tmp),
                 {
@@ -138,7 +150,7 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertIn("kernel/io/bad.rs:1", errors[0])
 
     def test_s1_shape_detects_new_and_stale_entries(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with scratch_dir() as tmp:
             repo = make_repo(
                 pathlib.Path(tmp),
                 {

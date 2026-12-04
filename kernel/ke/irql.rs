@@ -152,8 +152,8 @@ pub fn raise_to(level: u8) -> Raised {
     }
 }
 
-/// Run `f` at `level` (or higher, if already above `level`? No — raises to
-/// `level`, bugchecking if `level < current()`), restoring the prior IRQL on return.
+/// Raise to `level` (bugchecks if `level < current()`), run `f`, and restore
+/// the prior IRQL.
 #[inline]
 pub fn at<R>(level: u8, f: impl FnOnce() -> R) -> R {
     let _guard = raise_to(level);

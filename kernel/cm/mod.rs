@@ -2047,25 +2047,6 @@ pub(crate) fn set_information_key(
     }
 }
 
-/// `_KEY_VALUE_ENTRY` (24 bytes on 64-bit) used by [`query_multiple_value_key`].
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct KeyValueEntry {
-    value_name: *mut UNICODE_STRING,
-    data_length: u32,
-    data_offset: u32,
-    value_type: u32,
-    _pad: u32,
-}
-
-crate::impl_pod_struct!(KeyValueEntry {
-    value_name: *mut UNICODE_STRING,
-    data_length: u32,
-    data_offset: u32,
-    value_type: u32,
-    _pad: u32,
-});
-
 /// [`NtQueryMultipleValueKey`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntquerymultiplevaluekey):
 /// query multiple named values of `key_handle` in a single call, packing data
 /// 4-byte-aligned into `value_buffer`.
@@ -2091,14 +2072,16 @@ pub(crate) fn query_multiple_value_key<'s>(
     let Ok(mut names) = crate::rt::try_vec_with_capacity(count) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
-    const STRIDE: usize = size_of::<KeyValueEntry>();
+    const STRIDE: usize = size_of::<nk_ntabi::cm::KEY_VALUE_ENTRY>();
     let (raw_entries, mut entries_out) = value_entries.capture_for_write(count * STRIDE)?;
     for chunk in raw_entries.as_chunks::<STRIDE>().0 {
-        // SAFETY: `KeyValueEntry: FromBytes`; `chunk` has exact size `STRIDE`.
-        let e = unsafe { core::ptr::read_unaligned(chunk.as_ptr().cast::<KeyValueEntry>()) };
-        // SAFETY: `e.value_name` came from the single captured `KeyValueEntry` snapshot;
+        // SAFETY: `KEY_VALUE_ENTRY: FromBytes`; `chunk` has exact size `STRIDE`.
+        let e = unsafe {
+            core::ptr::read_unaligned(chunk.as_ptr().cast::<nk_ntabi::cm::KEY_VALUE_ENTRY>())
+        };
+        // SAFETY: `e.ValueName` came from the single captured `KEY_VALUE_ENTRY` snapshot;
         // `UserIn::capture_unicode_string` probes and fault-copies for `UserMode`.
-        let n = unsafe { UserIn::new(e.value_name.cast_const(), rq) }.capture_unicode_string()?;
+        let n = unsafe { UserIn::new(e.ValueName.cast_const(), rq) }.capture_unicode_string()?;
         entries.push(e);
         names.push(n);
     }
@@ -2112,9 +2095,9 @@ pub(crate) fn query_multiple_value_key<'s>(
             while !packed.len().is_multiple_of(4) {
                 packed.push(0);
             }
-            entries[i].data_offset = packed.len() as u32;
-            entries[i].data_length = data.len() as u32;
-            entries[i].value_type = kind;
+            entries[i].DataOffset = packed.len() as u32;
+            entries[i].DataLength = data.len() as u32;
+            entries[i].Type = kind;
             packed.extend_from_slice(data);
         }
     }

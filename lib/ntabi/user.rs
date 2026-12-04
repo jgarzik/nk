@@ -378,18 +378,37 @@ pub const THREAD_TEB_INFORMATION_CLASS: u32 = 26;
 pub const THREAD_IDEAL_PROCESSOR_EX_CLASS: u32 = 33;
 pub const THREAD_NAME_INFORMATION_CLASS: u32 = 38;
 
+/// Windows 10 `KCONTINUE_ARGUMENT` passed to `NtContinueEx` by `KiUserApcDispatcher`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KCONTINUE_ARGUMENT {
+    pub ContinueType: u32,
+    pub ContinueFlags: u32,
+    pub Reserved: [u64; 2],
+}
+
+/// `KCONTINUE_TYPE::KContinueApc` (`NtContinueEx`).
+pub const KCONTINUE_APC: u32 = 1;
+/// `KCONTINUE_FLAG_TEST_ALERT` (`NtContinueEx`).
+pub const KCONTINUE_FLAG_TEST_ALERT: u32 = 0x1;
+
 const _: () = {
-    assert!(core::mem::size_of::<NT_TIB>() == 56);
-    assert!(core::mem::size_of::<CLIENT_ID>() == 16);
-    assert!(core::mem::size_of::<CURDIR>() == 24);
-    assert!(core::mem::size_of::<RTL_DRIVE_LETTER_CURDIR>() == 24);
-    assert!(core::mem::size_of::<ACTIVATION_CONTEXT_STACK>() == 40);
-    assert!(core::mem::size_of::<RTL_USER_PROCESS_PARAMETERS>() == 1088);
-    assert!(core::mem::size_of::<PEB>() == 1992);
-    assert!(core::mem::size_of::<TEB>() == 6200);
-    assert!(core::mem::size_of::<PS_SYSTEM_DLL_INIT_BLOCK>() == 0xF0);
-    assert!(core::mem::size_of::<PROCESS_BASIC_INFORMATION>() == 48);
-    assert!(core::mem::size_of::<THREAD_BASIC_INFORMATION>() == 48);
-    assert!(core::mem::size_of::<PS_CREATE_NOTIFY_INFO>() == 72);
-    assert!(core::mem::size_of::<IMAGE_INFO>() == 40);
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<NT_TIB>() == 56);
+    assert!(size_of::<CLIENT_ID>() == 16);
+    assert!(size_of::<CURDIR>() == 24);
+    assert!(size_of::<RTL_DRIVE_LETTER_CURDIR>() == 24);
+    assert!(size_of::<ACTIVATION_CONTEXT_STACK>() == 40);
+    assert!(size_of::<RTL_USER_PROCESS_PARAMETERS>() == 1088);
+    assert!(size_of::<PEB>() == 1992);
+    assert!(size_of::<TEB>() == 6200);
+    assert!(size_of::<PS_SYSTEM_DLL_INIT_BLOCK>() == 0xF0);
+    assert!(size_of::<PROCESS_BASIC_INFORMATION>() == 48);
+    assert!(size_of::<THREAD_BASIC_INFORMATION>() == 48);
+    assert!(size_of::<PS_CREATE_NOTIFY_INFO>() == 72);
+    assert!(size_of::<IMAGE_INFO>() == 40);
+    assert!(size_of::<KCONTINUE_ARGUMENT>() == 24);
+    assert!(offset_of!(KCONTINUE_ARGUMENT, ContinueType) == 0);
+    assert!(offset_of!(KCONTINUE_ARGUMENT, ContinueFlags) == 4);
+    assert!(offset_of!(KCONTINUE_ARGUMENT, Reserved) == 8);
 };

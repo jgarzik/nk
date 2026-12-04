@@ -380,6 +380,20 @@ impl_pod_struct!(nk_ntabi::user::CLIENT_ID {
     UniqueThread: *mut c_void,
 });
 
+impl_pod_struct!(nk_ntabi::user::KCONTINUE_ARGUMENT {
+    ContinueType: u32,
+    ContinueFlags: u32,
+    Reserved: [u64; 2],
+});
+
+impl_pod_struct!(nk_ntabi::cm::KEY_VALUE_ENTRY {
+    ValueName: *mut nk_ntabi::io::UNICODE_STRING,
+    DataLength: u32,
+    DataOffset: u32,
+    Type: u32,
+    _pad: u32,
+});
+
 impl_pod_struct!(nk_ntabi::io::FILE_COMPLETION_INFORMATION {
     Port: *mut c_void,
     Key: *mut c_void,

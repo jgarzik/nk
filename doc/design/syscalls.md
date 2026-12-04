@@ -38,7 +38,7 @@ Each thread stores its caller mode in `KTHREAD.PreviousMode` (offset `0x232`, PD
 
 - **`typed`**: generates an `unsafe extern "C" fn` boundary thunk in `svc::nt::Nt*` (plus `svc::zw::Zw*` and the SSDT trampoline) that mints a call-scoped `Requestor<'s>` (`PreviousMode`) once, wraps every caller pointer into a non-`Copy` `User*<'s>` handle bound to `&'s Requestor<'s>`, and calls a safe Rust inner function returning `Result<NTSTATUS, NTSTATUS>`.
 - **`safe`**: for services that take only scalars/`Handle`s and perform no pointer dereference or non-local control flow; emits `svc::zw::Zw*` and the SSDT trampoline directly over the safe `extern "C" fn`.
-- **`usermode_only`**: reserved for `NtCallbackReturn`, which jumps out via the assembly stub `nk_callback_return` without returning through Rust frames; dispatches only from the Ring 3 / EL0 SSDT trampoline and emits **no** `Zw*` thunk.
+- **`usermode_only`**: reserved for `NtCallbackReturn`, which records the pending callback return (`Thread::pending_cb_return`) and returns normally through `svc::dispatch` and `syscall_dispatch` so all Rust frames unwind cleanly before `nk_syscall_entry` / `nk_trap_common` executes disposition 2 (`nk_callback_return`); dispatches only from the Ring 3 / EL0 SSDT trampoline and emits **no** `Zw*` thunk.
 
 The `User*` wrapper family (`kernel/svc/capture.rs`) enforces POD-only, single-fetch, mode-bound access in both `UserMode` and `KernelMode`:
 
@@ -46,8 +46,8 @@ The `User*` wrapper family (`kernel/svc/capture.rs`) enforces POD-only, single-f
 - **POD-only typed handles (`nk_ntabi::Pod`):** `UserIn<'s, T>`, `UserOut<'s, T>`, `UserInOut<'s, T>` require `T: Pod` (`FromBytes`/`IntoBytes`, no uninitialised padding). `UserIn` and `UserInOut` are non-`Copy` and consume on `capture()` / `read()`, preventing double-fetch bugs by construction. Every required read/write rejects null pointers with `STATUS_ACCESS_VIOLATION` in **every** mode, while `read_opt` / `write_opt` treat null as `Ok(None)` / no-op.
 - **Length-bounded byte and counted buffers:** `UserInBuf<'s>`, `UserOutBuf<'s>`, `UserInOutBuf<'s>`, and `UserCounted<'s, T>` bind the caller's byte/element count at the thunk boundary (either a sibling scalar length or a `DynLen` reader). Every slice, offset, and copy checks bounds in every mode; `UserVa` carries opaque virtual-address arguments that are never dereferenced; `Unsupported` rejects non-null ignored inputs with `STATUS_NOT_SUPPORTED` instead of silently ignoring them.
 - **Self-delimiting security handles & eager capture:** `UserSelfDelimited<'s>` isolates self-delimiting Windows structures (`SID`, `ACL`, `SECURITY_DESCRIPTOR`) from length-bounded byte buffers. `CapturedObjectAttributes` eagerly captures the security descriptor bytes into owned kernel memory during `capture_object_attributes` and keeps its fields private.
-- **Typed nested pointer projection:** `Captured<'s, T>` projects nested pointers (`nested!` / `counted!`) directly from the captured kernel snapshot using compile-time field tokens (`Field<S, U>`, `Counted<S, E>`) rather than re-reading caller memory or accepting caller-chosen byte offsets.
-- **Rights-bearing handle lookups:** `ob::object::Granted<T, R>` binds an `ObRef<T>` to a compile-time `Right<T>` witness verified against the handle table's granted access mask.
+- **Typed nested pointer projection:** `Captured<T>` projects nested pointers (`nested!` / `counted!`) directly from the captured kernel snapshot using compile-time field tokens (`Field<S, U>`, `Counted<S, E>`) rather than re-reading caller memory or accepting caller-chosen byte offsets.
+- **Rights-bearing handle lookups:** `ob::handle::Granted<T, R>` binds an `ObRef<T>` to a compile-time `Right<T>` witness verified against the handle table's granted access mask.
 
 ---
 

@@ -32,23 +32,7 @@ const MIN_CALLBACK_STACK_HEADROOM: u64 = 8192;
 /// Maximum nested `KeUserModeCallback` depth (matches Windows 10).
 const MAX_CALLBACK_NESTING: u8 = 32;
 
-/// Windows 10 `KCONTINUE_ARGUMENT` passed to `NtContinueEx` by `KiUserApcDispatcher`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct KContinueArgument {
-    continue_type: u32,
-    continue_flags: u32,
-    reserved: [u64; 2],
-}
-
-crate::impl_pod_struct!(KContinueArgument {
-    continue_type: u32,
-    continue_flags: u32,
-    reserved: [u64; 2],
-});
-
-const KCONTINUE_APC: u32 = 1;
-const KCONTINUE_FLAG_TEST_ALERT: u32 = 0x1;
+use nk_ntabi::user::{KCONTINUE_APC, KCONTINUE_ARGUMENT, KCONTINUE_FLAG_TEST_ALERT};
 
 global_asm!(
     r#"
@@ -358,12 +342,12 @@ pub(super) fn deliver_user_apc(frame: &mut Frame) -> bool {
         return false;
     };
     let ctx = context_from_frame(frame);
-    let frame_bytes = (USER_FRAME_EXTRA_OFFSET + size_of::<KContinueArgument>() as u64 + 15) & !15;
+    let frame_bytes = (USER_FRAME_EXTRA_OFFSET + size_of::<KCONTINUE_ARGUMENT>() as u64 + 15) & !15;
     let new_sp = frame.sp.saturating_sub(frame_bytes) & !15;
-    let cont_arg = KContinueArgument {
-        continue_type: KCONTINUE_APC,
-        continue_flags: KCONTINUE_FLAG_TEST_ALERT,
-        reserved: [0; 2],
+    let cont_arg = KCONTINUE_ARGUMENT {
+        ContinueType: KCONTINUE_APC,
+        ContinueFlags: KCONTINUE_FLAG_TEST_ALERT,
+        Reserved: [0; 2],
     };
     // SAFETY: `mm::user::copy` fault-protects writes to user memory.
     let ok = unsafe {
@@ -377,7 +361,7 @@ pub(super) fn deliver_user_apc(frame: &mut Frame) -> bool {
             && crate::mm::user::copy(
                 core::ptr::with_exposed_provenance_mut((new_sp + USER_FRAME_EXTRA_OFFSET) as usize),
                 (&raw const cont_arg).cast::<u8>(),
-                size_of::<KContinueArgument>(),
+                size_of::<KCONTINUE_ARGUMENT>(),
             )
             .is_ok()
     };
@@ -541,9 +525,9 @@ pub fn continue_ex(
         0 => false,
         1 => true,
         _ => {
-            let arg = continue_argument.read::<KContinueArgument>()?;
-            (arg.continue_flags & KCONTINUE_FLAG_TEST_ALERT) != 0
-                || arg.continue_type == KCONTINUE_APC
+            let arg = continue_argument.read::<KCONTINUE_ARGUMENT>()?;
+            (arg.ContinueFlags & KCONTINUE_FLAG_TEST_ALERT) != 0
+                || arg.ContinueType == KCONTINUE_APC
         }
     };
     continue_with_context(rq, &ctx, test_alert)
