@@ -1746,6 +1746,26 @@ impl<'s> UserOutBuf<'s> {
         unsafe { copy_to_caller(self.ptr.wrapping_add(byte_offset), src, self.rq.raw_mode()) }
     }
 
+    /// Fault-protected write of a padding-free header struct `T` at offset 0
+    /// followed immediately by `tail` bytes at `size_of::<T>()`, verifying the
+    /// combined length fits before writing anything.
+    #[inline]
+    pub fn write_struct_then_tail<T: IntoBytes>(
+        &mut self,
+        head: T,
+        tail: &[u8],
+    ) -> Result<(), NTSTATUS> {
+        let avail = self.len?;
+        let Some(total) = size_of::<T>().checked_add(tail.len()) else {
+            return Err(STATUS_ACCESS_VIOLATION);
+        };
+        if self.ptr.is_null() || total > avail {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        self.write(head)?;
+        self.write_slice_at(size_of::<T>(), tail)
+    }
+
     /// Write a `UNICODE_STRING` at offset 0 with inter-field padding deterministically zeroed.
     #[inline]
     pub fn write_unicode_string(&mut self, value: UNICODE_STRING) -> Result<(), NTSTATUS> {

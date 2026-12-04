@@ -617,3 +617,31 @@ impl_pod_struct!(nk_ntabi::alpc::REMOTE_PORT_VIEW {
     ViewSize: usize,
     ViewBase: *mut c_void,
 });
+
+impl_pod_struct!(nk_ntabi::io::UNICODE_STRING64 {
+    Length: u16,
+    MaximumLength: u16,
+    _pad0: u32,
+    Buffer: u64,
+});
+
+impl_pod_struct!(nk_ntabi::user::PROCESS_BASIC_INFORMATION {
+    ExitStatus: nk_ntabi::status::NTSTATUS,
+    _pad0: u32,
+    PebBaseAddress: *mut nk_ntabi::user::PEB,
+    AffinityMask: usize,
+    BasePriority: i32,
+    _pad1: u32,
+    UniqueProcessId: usize,
+    InheritedFromUniqueProcessId: usize,
+});
+
+impl_pod_struct!(nk_ntabi::user::THREAD_BASIC_INFORMATION {
+    ExitStatus: nk_ntabi::status::NTSTATUS,
+    _pad0: u32,
+    TebBaseAddress: *mut nk_ntabi::user::TEB,
+    ClientId: nk_ntabi::user::CLIENT_ID,
+    AffinityMask: usize,
+    Priority: i32,
+    BasePriority: i32,
+});

@@ -6377,6 +6377,51 @@ nk_harden_ss_end:
             };
             err
         })??;
+
+        // Verify ProcessImageFileName (27) and ThreadNameInformation (38)
+        // never leak uninitialized stack bytes through UNICODE_STRING padding.
+        {
+            #[inline(never)]
+            fn poison_stack() {
+                let mut stack_junk = [0x55u8; 4096];
+                core::hint::black_box(&mut stack_junk);
+            }
+            let mut proc_buf = [0xAAu8; 512];
+            let mut thread_buf = [0xAAu8; 512];
+            let mut ret_len = 0u32;
+            // SAFETY: valid local output buffers passed to KernelMode Zw* queries.
+            let (st_p, st_t) = unsafe {
+                poison_stack();
+                let st_p = zw::ZwQueryInformationProcess(
+                    nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                    27,
+                    proc_buf.as_mut_ptr().cast(),
+                    proc_buf.len() as u32,
+                    &raw mut ret_len,
+                );
+                poison_stack();
+                let st_t = zw::ZwQueryInformationThread(
+                    nk_ntabi::ob::Handle::CURRENT_THREAD,
+                    38,
+                    thread_buf.as_mut_ptr().cast(),
+                    thread_buf.len() as u32,
+                    &raw mut ret_len,
+                );
+                (st_p, st_t)
+            };
+            if st_p != STATUS_SUCCESS {
+                return Err("ZwQueryInformationProcess(ProcessImageFileName) failed");
+            }
+            if proc_buf[4..8] != [0, 0, 0, 0] {
+                return Err("ProcessImageFileName leaked non-zero UNICODE_STRING padding bytes");
+            }
+            if st_t != STATUS_SUCCESS {
+                return Err("ZwQueryInformationThread(ThreadNameInformation) failed");
+            }
+            if thread_buf[4..8] != [0, 0, 0, 0] {
+                return Err("ThreadNameInformation leaked non-zero UNICODE_STRING padding bytes");
+            }
+        }
         Ok(())
     }
 }
