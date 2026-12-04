@@ -1008,7 +1008,7 @@ mod x64 {
                         Information: 0,
                     };
                     let prev2 = crate::ke::thread::set_previous_mode(USER_MODE);
-                    let st_ioc_u = crate::io::zwfile::IoCreateFileEx(
+                    let st_ioc_u = crate::io::zwfile::IoCreateFile(
                         &raw mut h_u,
                         0x0010_0000, // SYNCHRONIZE
                         &raw const null_oa,
@@ -1023,7 +1023,6 @@ mod x64 {
                         0,
                         core::ptr::null_mut(),
                         0, // no IO_NO_PARAMETER_CHECKING
-                        core::ptr::null_mut(),
                     );
                     if h_u != nk_ntabi::ob::Handle::NULL {
                         let _ = crate::svc::zw::ZwClose(h_u);
@@ -1033,7 +1032,7 @@ mod x64 {
                         Status: 0,
                         Information: 0,
                     };
-                    let st_ioc_nc = crate::io::zwfile::IoCreateFileEx(
+                    let st_ioc_nc = crate::io::zwfile::IoCreateFile(
                         &raw mut h_nc,
                         0x0010_0000, // SYNCHRONIZE
                         &raw const null_oa,
@@ -1048,13 +1047,52 @@ mod x64 {
                         0,
                         core::ptr::null_mut(),
                         0x0100, // IO_NO_PARAMETER_CHECKING
-                        core::ptr::null_mut(),
                     );
-                    crate::ke::thread::set_previous_mode(prev2);
                     if h_nc != nk_ntabi::ob::Handle::NULL {
                         let _ = crate::svc::zw::ZwClose(h_nc);
                     }
-                    (st_sd, st_u, out_u, st_k, out_k, st_ioc_u, st_ioc_nc)
+                    // `IoCreateFileEx` implicitly applies `IO_NO_PARAMETER_CHECKING`
+                    // (matching Windows 10 `fltmgr.sys` calling with `options=0x800`
+                    // in a `UserMode` thread).
+                    let mut h_ex = nk_ntabi::ob::Handle::NULL;
+                    let mut iosb_ex = IO_STATUS_BLOCK {
+                        Status: 0,
+                        Information: 0,
+                    };
+                    let st_ioc_ex = crate::io::zwfile::IoCreateFileEx(
+                        &raw mut h_ex,
+                        0x0010_0000, // SYNCHRONIZE
+                        &raw const null_oa,
+                        &raw mut iosb_ex,
+                        core::ptr::null(),
+                        0,
+                        0x7,
+                        FILE_OPEN,
+                        0,
+                        core::ptr::null(),
+                        0,
+                        0,
+                        core::ptr::null_mut(),
+                        0x0800, // IO_IGNORE_SHARE_ACCESS_CHECK only
+                        core::ptr::null_mut(),
+                    );
+                    crate::ke::thread::set_previous_mode(prev2);
+                    if h_ex != nk_ntabi::ob::Handle::NULL {
+                        let _ = crate::svc::zw::ZwClose(h_ex);
+                    }
+                    (
+                        st_sd,
+                        st_u,
+                        out_u,
+                        st_k,
+                        out_k,
+                        st_ioc_u,
+                        if st_ioc_nc == STATUS_SUCCESS {
+                            st_ioc_ex
+                        } else {
+                            st_ioc_nc
+                        },
+                    )
                 };
                 if st_sd != STATUS_ACCESS_VIOLATION || !created.is_null() {
                     return Err("ObCreateObject did not reject kernel-address SD in UserMode");

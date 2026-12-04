@@ -516,11 +516,22 @@ pub fn set_volume_information_file(
     Ok(r.status)
 }
 
+/// Internal `Options` flag: skip parameter probing and treat pointers as
+/// `KernelMode`. Honored explicitly by `IoCreateFile`, and implicitly set by
+/// `IoCreateFileEx` / `IoCreateFileSpecifyDeviceObjectHint` (matching Windows
+/// 10 `ntoskrnl.exe`, where filter drivers such as `fltmgr.sys` call
+/// `IoCreateFileEx` with kernel-stack pointers in a `UserMode` thread without
+/// passing `0x0100`).
+const IO_NO_PARAMETER_CHECKING: u32 = 0x0100;
+
 /// [`IoCreateFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iocreatefile):
-/// kernel-mode file/device open with optional internal flags.
+/// kernel-mode file/device open with optional internal flags. Without
+/// `IO_NO_PARAMETER_CHECKING`, caller pointers are probed according to the
+/// calling thread's `PreviousMode`.
 ///
 /// # Safety
-/// Pointer parameters must be valid for kernel mode.
+/// Pointer parameters must satisfy `KernelMode` when `IO_NO_PARAMETER_CHECKING`
+/// is set or the thread's `PreviousMode` is `KernelMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn IoCreateFile(
     file_handle: *mut Handle,
@@ -538,9 +549,9 @@ pub unsafe extern "C" fn IoCreateFile(
     internal_parameters: *mut c_void,
     options: u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
+    // SAFETY: parameters satisfy the mode determined by `options` and `PreviousMode`.
     unsafe {
-        IoCreateFileEx(
+        io_create_file_impl(
             file_handle,
             desired_access,
             object_attributes,
@@ -562,12 +573,64 @@ pub unsafe extern "C" fn IoCreateFile(
 
 /// [`IoCreateFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iocreatefileex):
 /// extended [`IoCreateFile`] accepting `CreateFileType`, `InternalParameters`,
-/// `Options`, and an optional `IO_DRIVER_CREATE_CONTEXT` (IO-9).
+/// `Options`, and an optional `IO_DRIVER_CREATE_CONTEXT`. As on Windows 10,
+/// `IoCreateFileEx` implicitly applies `IO_NO_PARAMETER_CHECKING` so kernel
+/// callers (such as `fltmgr.sys`) may pass kernel-stack pointers in a user
+/// thread context; access checks remain enforced when `IO_FORCE_ACCESS_CHECK`
+/// or `OBJ_FORCE_ACCESS_CHECK` is specified.
 ///
 /// # Safety
-/// As [`IoCreateFile`].
+/// Pointer parameters must be valid for kernel mode.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn IoCreateFileEx(
+    file_handle: *mut Handle,
+    desired_access: u32,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    io_status_block: *mut IO_STATUS_BLOCK,
+    allocation_size: *const i64,
+    file_attributes: u32,
+    share_access: u32,
+    disposition: u32,
+    create_options: u32,
+    ea_buffer: *const u8,
+    ea_length: u32,
+    create_file_type: u32,
+    internal_parameters: *mut c_void,
+    options: u32,
+    driver_context: *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: `IoCreateFileEx` is a kernel-mode DDI and implicitly treats
+    // pointer parameters as `KernelMode` (`IO_NO_PARAMETER_CHECKING`).
+    unsafe {
+        io_create_file_impl(
+            file_handle,
+            desired_access,
+            object_attributes,
+            io_status_block,
+            allocation_size,
+            file_attributes,
+            share_access,
+            disposition,
+            create_options,
+            ea_buffer,
+            ea_length,
+            create_file_type,
+            internal_parameters,
+            options | IO_NO_PARAMETER_CHECKING,
+            driver_context,
+        )
+    }
+}
+
+/// Shared implementation of `IoCreateFile` and `IoCreateFileEx`.
+///
+/// # Safety
+/// Pointer parameters must satisfy `KernelMode` when `IO_NO_PARAMETER_CHECKING`
+/// is set in `options` or the thread's `PreviousMode` is `KernelMode`;
+/// `driver_context` and `internal_parameters`, when non-null, must point to
+/// readable kernel structures.
+#[allow(clippy::too_many_arguments)]
+unsafe fn io_create_file_impl(
     file_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
@@ -591,7 +654,6 @@ pub unsafe extern "C" fn IoCreateFileEx(
     const IO_OPEN_PAGING_FILE: u32 = 0x0002;
     const IO_OPEN_TARGET_DIRECTORY: u32 = 0x0004;
     const IO_STOP_ON_SYMLINK: u32 = 0x0008;
-    const IO_NO_PARAMETER_CHECKING: u32 = 0x0100;
     const SL_OPEN_PAGING_FILE: u8 = 0x02;
     const SL_OPEN_TARGET_DIRECTORY: u8 = 0x04;
     const SL_STOP_ON_SYMLINK: u8 = 0x08;
@@ -642,13 +704,12 @@ pub unsafe extern "C" fn IoCreateFileEx(
     } else {
         let ctx_ptr = driver_context.cast::<IO_DRIVER_CREATE_CONTEXT>();
         // SAFETY: driver-writable memory; read each field individually via raw
-        // pointers without creating `&IO_DRIVER_CREATE_CONTEXT` (doc/UNSAFE.md, IO-9).
-        let ctx_size = unsafe { (&raw const (*ctx_ptr).Size).read_unaligned() };
-        if (ctx_size as usize) < size_of::<IO_DRIVER_CREATE_CONTEXT>() {
-            return STATUS_INVALID_PARAMETER;
-        }
-        // SAFETY: `Size` verified above; read fields via raw pointers.
+        // pointers without creating `&IO_DRIVER_CREATE_CONTEXT`.
         let (ecp, hint, txn) = unsafe {
+            let ctx_size = (&raw const (*ctx_ptr).Size).read_unaligned();
+            if (ctx_size as usize) < size_of::<IO_DRIVER_CREATE_CONTEXT>() {
+                return STATUS_INVALID_PARAMETER;
+            }
             (
                 (&raw const (*ctx_ptr).ExtraCreateParameter).read_unaligned(),
                 (&raw const (*ctx_ptr).DeviceObjectHint).read_unaligned(),
