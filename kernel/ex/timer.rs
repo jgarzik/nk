@@ -113,6 +113,12 @@ unsafe extern "C" fn expired(_: *mut KDPC, timer: *mut c_void, _: *mut c_void, _
     // Nothing of a driver's lies beneath a DPC: an exception the
     // callback lets out is unhandled in kernel mode.
     unsafe {
+        // Sample `state` before invoking the callback: if `LAST_EXPIRY` was
+        // already set when this expiry started, `ExSetTimer` cannot re-arm so
+        // this is the promised last expiry. If `LAST_EXPIRY` is set during the
+        // callback after a re-arm, `timer::pending` is true and retirement must
+        // wait for that scheduled expiry to run.
+        let was_last = state(timer).load(Ordering::Acquire) == LAST_EXPIRY;
         if let Some(callback) = (&raw const (*timer).callback).read() {
             seh::call(
                 callback as *const () as usize,
@@ -128,7 +134,10 @@ unsafe extern "C" fn expired(_: *mut KDPC, timer: *mut c_void, _: *mut c_void, _
         // Full fence between clearing `TIMER_PENDING` (in timer expiry) and
         // checking `LAST_EXPIRY`, pairing with `ExDeleteTimer(cancel=0)`.
         core::sync::atomic::fence(Ordering::SeqCst);
-        if state(timer).load(Ordering::Acquire) == LAST_EXPIRY {
+        if was_last
+            || (state(timer).load(Ordering::Acquire) == LAST_EXPIRY
+                && !timer::pending(timer.cast()))
+        {
             retire_later(timer);
         }
     }
@@ -426,6 +435,8 @@ mod embedded_tests {
     static DELETIONS: AtomicU32 = AtomicU32::new(0);
     /// Delete callbacks that found the timer they were for still allocated.
     static TOLD_EARLY: AtomicU32 = AtomicU32::new(0);
+    /// When set, `tick` re-arms `timer` once and deletes it without cancelling.
+    static REARM_AND_DELETE: AtomicBool = AtomicBool::new(false);
 
     /// The context the test timers are allocated with.
     const CONTEXT: usize = 0x7E57_C0DE;
@@ -440,6 +451,11 @@ mod embedded_tests {
             BAD_CALLS.fetch_add(1, Ordering::AcqRel);
         }
         CALLS.fetch_add(1, Ordering::AcqRel);
+        if REARM_AND_DELETE.swap(false, Ordering::AcqRel) {
+            set(timer, in_ms(30), 0);
+            // SAFETY: `timer` is live and deleted once without cancelling.
+            unsafe { ExDeleteTimer(timer, 0, 0, core::ptr::null_mut()) };
+        }
     }
 
     /// # Safety
@@ -647,7 +663,19 @@ mod embedded_tests {
         if calls() != 1 {
             return Err("a deleted timer called back");
         }
-        Ok(4)
+
+        // Callback re-arms the timer and then deletes it without cancelling:
+        // the scheduled last expiry must run before the timer retires.
+        let timer = allocate(0)?;
+        REARM_AND_DELETE.store(true, Ordering::Release);
+        set(timer, in_ms(20), 0);
+        if !freed() {
+            return Err("re-armed timer deleted without cancelling was not freed");
+        }
+        if calls() != 3 {
+            return Err("re-armed timer retired early without running its scheduled last expiry");
+        }
+        Ok(5)
     }
 
     /// A timer's address can be waited on: by default satisfying a wait

@@ -299,27 +299,28 @@ unsafe extern "C" fn expire(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mu
                     }
                 }
             }
-            // Signal it and wake its waiters, under its own lock, unless
-            // it was set again in the meantime: then this expiry is
-            // history. Then its DPC, after which the timer is not
-            // touched again: the DPC may free it.
+            // Signal it, wake its waiters, and queue its DPC under its own
+            // lock (`DispatcherObject` -> `DpcQueue` is strictly rank-ordered),
+            // unless it was set again in the meantime. Queueing the DPC before
+            // dropping `lock(expired)` guarantees that a concurrent
+            // `KeCancelTimer` followed by `KeFlushQueuedDpcs` cannot return
+            // before `timer_dpc` has been enqueued and drained.
             // SAFETY: a timer that has gone off stays valid until its
             // DPC has run (Windows asks the same of drivers); the DPC
             // pointer was read while the timer was listed.
             unsafe {
-                let (woken, still_expired) = {
+                let woken = {
                     let _lock = lock(expired);
                     if finish_in_flight_expiry(misc_flags(expired)) {
                         signal(expired).store(1, Ordering::Release);
-                        (object::satisfy(&raw mut (*expired).Header), true)
+                        let woken = object::satisfy(&raw mut (*expired).Header);
+                        fire(timer_dpc);
+                        woken
                     } else {
-                        (object::Woken::none(), false)
+                        object::Woken::none()
                     }
                 };
                 woken.ready();
-                if still_expired {
-                    fire(timer_dpc);
-                }
             }
         }
     }
