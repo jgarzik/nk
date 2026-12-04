@@ -1098,12 +1098,15 @@ fn map_registers(width: Option<u32>) -> Result<u32, &'static str> {
                     "AllocateAdapterChannel returned success when map-register allocation failed",
                 );
             }
+            // Request 0 map registers so recovery proves the channel is not
+            // wedged even on platforms with no RAM below 16 MiB (e.g. arm64
+            // QEMU virt where physical memory starts at 1 GiB).
             let mut recover = Executed::new(DEALLOCATE_OBJECT);
             let st_ok = at_dispatch(|| {
                 narrow_alloc(
                     narrow.adapter,
                     core::ptr::null_mut(),
-                    1,
+                    0,
                     Some(channel_ready),
                     core::ptr::from_mut(&mut recover).cast(),
                 )
