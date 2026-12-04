@@ -35,7 +35,7 @@ fn each_view(
     wait: bool,
     mut f: impl FnMut(&View, u64, u64) -> Result<bool, NTSTATUS>,
 ) -> Result<bool, NTSTATUS> {
-    let (mut at, end) = (offset, offset + length);
+    let (mut at, end) = (offset, offset.saturating_add(length));
     while at < end {
         let Some(v) = vacb::get_va_wait(scm, at, wait)? else {
             return Ok(false);
@@ -173,9 +173,11 @@ pub unsafe fn copy_read(
 ) -> Result<bool, NTSTATUS> {
     // SAFETY: per the contract.
     let scm = unsafe { cached(file, "CcCopyReadEx") };
-    let end = offset + u64::from(length);
     let file_size = scm.file_size.load(core::sync::atomic::Ordering::Acquire);
-    if end > file_size as u64 {
+    if offset
+        .checked_add(u64::from(length))
+        .is_none_or(|end| end > file_size as u64)
+    {
         cache_manager_bugcheck(format_args!(
             "CcCopyReadEx of {length:#x} bytes at {offset:#x} passes the end of the file \
              ({file_size:#x}) (0x273)"

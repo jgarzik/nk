@@ -33,7 +33,7 @@ use nk_ntabi::thread::CACHE_MANAGER_ACTIVE;
 fn runs(range: Option<(u64, u32)>, size: u64) -> impl Iterator<Item = (usize, usize, usize)> {
     let (start, end) = match range {
         Some((offset, 0)) => (offset, size),
-        Some((offset, len)) => (offset, (offset + u64::from(len)).min(size)),
+        Some((offset, len)) => (offset, offset.saturating_add(u64::from(len)).min(size)),
         None => (0, size),
     };
     let first = start / PAGE_SIZE as u64;

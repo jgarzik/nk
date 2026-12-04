@@ -578,7 +578,11 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
                                 // SAFETY: `ef.file` is live for this test block.
                                 let ef_sop = unsafe { (*ef.file).SectionObjectPointer.cast() };
                                 flush_all(ef_sop);
-                                if ef.data()[0x3F020] != 0x77 || ef.data()[0x40020] != 0x88 {
+                                // Near-u64::MAX offset (negative LARGE_INTEGER) must not overflow.
+                                let ovf_iosb = flush_range(ef_sop, Some(-1i64), 0x1000);
+                                if ovf_iosb.Status != STATUS_SUCCESS {
+                                    Err("CcFlushCache with wrapping offset failed")
+                                } else if ef.data()[0x3F020] != 0x77 || ef.data()[0x40020] != 0x88 {
                                     Err(
                                         "cross-view Obcb dirty writes via CcPinMappedData were lost on flush",
                                     )
@@ -794,15 +798,30 @@ fn copy_write(file: *mut FILE_OBJECT, offset: i64, bytes: &[u8]) -> u8 {
     }
 }
 
-/// `CcFlushCache` of the whole file.
-fn flush_all(sop: *mut SECTION_OBJECT_POINTERS) -> IO_STATUS_BLOCK {
+/// `CcFlushCache` of an explicit range (or whole file when `offset` is `None`).
+fn flush_range(
+    sop: *mut SECTION_OBJECT_POINTERS,
+    offset: Option<i64>,
+    len: u32,
+) -> IO_STATUS_BLOCK {
     let mut iosb = IO_STATUS_BLOCK {
         Status: STATUS_PENDING,
         Information: 0,
     };
+    let off_val = offset.unwrap_or(0);
+    let off_ptr = if offset.is_some() {
+        &raw const off_val
+    } else {
+        core::ptr::null()
+    };
     // SAFETY: nkfs's pointers; a block on this stack.
-    unsafe { cc::flush::CcFlushCache(sop, core::ptr::null(), 0, &raw mut iosb) };
+    unsafe { cc::flush::CcFlushCache(sop, off_ptr, len, &raw mut iosb) };
     iosb
+}
+
+/// `CcFlushCache` of the whole file.
+fn flush_all(sop: *mut SECTION_OBJECT_POINTERS) -> IO_STATUS_BLOCK {
+    flush_range(sop, None, 0)
 }
 
 fn dirty_pages(file: *mut FILE_OBJECT) -> u64 {

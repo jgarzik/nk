@@ -285,7 +285,7 @@ pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> I
         let (start, end) = match range {
             None => (0, u64::MAX),
             Some((offset, 0)) => (offset, u64::MAX),
-            Some((offset, length)) => (offset, offset + u64::from(length)),
+            Some((offset, length)) => (offset, offset.saturating_add(u64::from(length))),
         };
         let page = PAGE_SIZE as u64;
         let mut left = budget.unwrap_or(u64::MAX);

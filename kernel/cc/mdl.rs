@@ -38,7 +38,7 @@ fn lock_range(
 ) -> Result<*mut MDL, NTSTATUS> {
     let mut chain: *mut MDL = core::ptr::null_mut();
     let mut tail: *mut *mut MDL = &raw mut chain;
-    let (mut at, end) = (offset, offset + length);
+    let (mut at, end) = (offset, offset.saturating_add(length));
     let mut failed = None;
     while at < end {
         let v = match vacb::get_va(scm, at) {

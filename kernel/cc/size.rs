@@ -225,9 +225,11 @@ pub unsafe fn purge(
                 let gone = match range {
                     Some((o, len)) if len != 0 => scm.with_bcbs(|_, mbcb| {
                         let mut gone = 0;
-                        while let Some(run) =
-                            mbcb.take_run(first, (o + u64::from(len)).div_ceil(page), u64::MAX)
-                        {
+                        while let Some(run) = mbcb.take_run(
+                            first,
+                            o.saturating_add(u64::from(len)).div_ceil(page),
+                            u64::MAX,
+                        ) {
                             gone += run.pages;
                         }
                         gone

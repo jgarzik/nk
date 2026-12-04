@@ -267,8 +267,8 @@ fn pin_range_any(
     routine: &str,
 ) -> Result<Option<(usize, usize)>, NTSTATUS> {
     let view_bytes = cache::VIEW_BYTES as u64;
-    let crosses =
-        length > 0 && (offset / view_bytes) != ((offset + u64::from(length) - 1) / view_bytes);
+    let crosses = length > 0
+        && (offset / view_bytes) != (offset.saturating_add(u64::from(length) - 1) / view_bytes);
     if crosses {
         pin_multi_view(scm, offset, length, flags, how, routine)
     } else {
@@ -498,13 +498,13 @@ fn pin_file_data(
     routine: &str,
 ) -> Result<Option<(*mut Bcb, usize, bool)>, NTSTATUS> {
     let wait = flags & PIN_WAIT != 0;
-    let end = offset + u64::from(length);
     let section_size = scm.section_size.load(Ordering::Acquire);
-    if end > section_size {
-        cache_manager_bugcheck(format_args!(
+    let end = match offset.checked_add(u64::from(length)) {
+        Some(e) if e <= section_size => e,
+        _ => cache_manager_bugcheck(format_args!(
             "{routine} of {length:#x} bytes at {offset:#x} is beyond the section ({section_size:#x})"
-        ));
-    }
+        )),
+    };
     let Some(v) = vacb::get_va_wait(scm, offset, wait)? else {
         return Ok(None);
     };
