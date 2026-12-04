@@ -2183,35 +2183,62 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
         return STATUS_INVALID_PARAMETER;
     }
     let rm = resource_manager;
+    // SAFETY: `rm` is a live `ResourceManager` per caller contract; take a
+    // counted `ObRef` so `rm_ref.tm` and `rm_ref.state` are accessed safely.
+    let rm_ref = unsafe { object::ObRef::new_typed(rm) };
     // Persistent TMs must recover their log before RMs can recover against them.
-    // SAFETY: `rm` is a live `ResourceManager` holding a reference to `(*rm).tm`.
-    if !unsafe { is_tm_online((*rm).tm.as_ptr()) } {
+    // SAFETY: `rm_ref.tm` is a live `TransactionManager`.
+    if !unsafe { is_tm_online(rm_ref.tm.as_ptr()) } {
         return STATUS_TRANSACTIONMANAGER_NOT_ONLINE;
     }
     // Drain any pending recovered enlistments for this RM from its parent TM's
     // replayed on-disk log before acquiring `rm.state`, pinning `persisted_pins`
     // while still holding `tm.state` so `maybe_compact_log` cannot truncate the
     // WAL between draining and each enlistment's `TmCommitComplete`/`TmRollbackComplete`.
-    // SAFETY: `rm` is a live `ResourceManager` holding a reference to `(*rm).tm`.
-    let recovered: Vec<RecoveredEnlistment> = unsafe {
-        let tm = (*rm).tm.as_ptr();
-        let my_guid = guid_key(&(*rm).guid);
-        let mut tm_st = (*tm).state.lock();
-        let mut mine = Vec::new();
+    let recovered: VecDeque<RecoveredEnlistment> = {
+        let my_guid = guid_key(&rm_ref.guid);
+        let mut tm_st = rm_ref.tm.state.lock();
+        let mut mine = VecDeque::new();
         let mut keep = Vec::new();
         for entry in core::mem::take(&mut tm_st.recovered_enlistments) {
             if entry.rm_guid == my_guid {
-                mine.push(entry);
+                mine.push_back(entry);
             } else {
                 keep.push(entry);
             }
         }
         tm_st.recovered_enlistments = keep;
         if !mine.is_empty() {
-            (*tm).persisted_pins.fetch_add(mine.len(), Ordering::AcqRel);
+            rm_ref
+                .tm
+                .persisted_pins
+                .fetch_add(mine.len(), Ordering::AcqRel);
         }
         mine
     };
+    struct RestorePending {
+        tm: object::ObRef<TransactionManager>,
+        entries: VecDeque<RecoveredEnlistment>,
+    }
+    impl Drop for RestorePending {
+        fn drop(&mut self) {
+            if self.entries.is_empty() {
+                return;
+            }
+            let restored = self.entries.len();
+            let mut tm_st = self.tm.state.lock();
+            tm_st.recovered_enlistments.extend(self.entries.drain(..));
+            // Balance `persisted_pins` while still holding `tm.state` so
+            // `maybe_compact_log` never observes both empty pending records
+            // and zero pins.
+            let _ = self
+                .tm
+                .persisted_pins
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                    Some(c.saturating_sub(restored))
+                });
+        }
+    }
     let guid_from_bytes = |b: &[u8; 16]| GUID {
         Data1: u32::from_le_bytes(b[0..4].try_into().unwrap_or([0; 4])),
         Data2: u16::from_le_bytes(b[4..6].try_into().unwrap_or([0; 2])),
@@ -2222,15 +2249,13 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
     // in `TM_REGISTRY.ens` (for `NtOpenEnlistment` in polling RMs), and record
     // ownership in `rm.recovery_enlistments` until `TmCommitComplete`/
     // `TmRollbackComplete` logs `Record::Forget` or `rm_closed` runs.
-    let materialize = |entry: &RecoveredEnlistment| -> Option<*mut Enlistment> {
+    let materialize = |entry: &RecoveredEnlistment| -> Result<*mut Enlistment, NTSTATUS> {
         let g = guid_from_bytes(&entry.en_guid);
         let txg = guid_from_bytes(&entry.tx_guid);
-        // SAFETY: `rm` is live per caller contract.
-        let rm_ref = unsafe { object::ObRef::new_typed(rm) };
         let en_ref = object::create_typed(Enlistment {
             guid: g,
             tx_guid: txg,
-            rm: rm_ref,
+            rm: rm_ref.clone(),
             tx: None,
             id: AtomicU64::new(0),
             notification_mask: entry.notification_mask,
@@ -2241,12 +2266,13 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
             recovered_outcome: entry.outcome,
             recovered_vclock: entry.virtual_clock,
             recovery_info: SpinLock::new(Rank::TmEnlistment, entry.recovery_info.clone()),
-        })?;
+        })
+        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         // Assign default SD before publishing in `TM_REGISTRY.ens`; fail closed
         // on pool exhaustion instead of exposing an unlabeled enlistment.
         // SAFETY: `en_ref` is a fresh live `EN_TYPE` object.
         if !unsafe { crate::se::assign_default_sd(en_ref.as_ptr().cast(), false) } {
-            return None;
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         let body_addr = en_ref.as_ptr().addr();
         {
@@ -2259,60 +2285,62 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
                 Entry::Occupied(_) => {
                     drop(reg);
                     drop(en_ref);
-                    return None;
+                    return Err(STATUS_OBJECT_NAME_COLLISION);
                 }
             }
         }
         en_ref.rm.state.lock().recovery_enlistments.push(body_addr);
-        Some(en_ref.into_typed_raw())
+        Ok(en_ref.into_typed_raw())
     };
     let (cb, rm_key) = {
-        // SAFETY: per caller contract.
-        let mut st = unsafe { (*rm).state.lock() };
-        st.recovered = true;
+        let st = rm_ref.state.lock();
         if let Some(cb_addr) = st.callback.addr() {
             (Some(cb_addr), st.rm_key)
         } else {
             (None, 0)
         }
     };
+    let pending = RestorePending {
+        tm: rm_ref.tm.clone(),
+        entries: recovered,
+    };
     if let Some(cb_addr) = cb {
-        let pending: VecDeque<RecoveredEnlistment> = recovered.into();
+        let mut first_err: Option<NTSTATUS> = None;
         ke::seh::drop_on_unwind(
             (pending, None::<object::ObRef<Enlistment>>),
             |(pending, active_en)| {
-                loop {
-                    let (mask, mut clk, arg_len, arg_ptr, en_ptr) = {
-                        let Some(entry) = pending.front_mut() else {
+                while let Some(entry) = pending.entries.front() {
+                    let en = match materialize(entry) {
+                        Ok(en) => en,
+                        Err(st) => {
+                            first_err = Some(st);
                             break;
-                        };
-                        let mask = match entry.outcome {
-                            Outcome::Committed => TRANSACTION_NOTIFY_COMMIT,
-                            Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,
-                        };
-                        let clk = entry.virtual_clock;
-                        let arg_len = entry.recovery_info.len() as u32;
-                        let arg_ptr = if arg_len == 0 {
-                            core::ptr::null_mut()
-                        } else {
-                            entry.recovery_info.as_mut_ptr().cast()
-                        };
-                        let en_ptr = match materialize(entry) {
-                            Some(en) => {
-                                // Hold a temporary reference across `cb` inside `drop_on_unwind`
-                                // so synchronous `TmCommitComplete`/`TmRollbackComplete` releasing
-                                // the RM's ownership reference cannot free `en` before `cb`
-                                // returns, and an unwinding callback still releases the ref.
-                                // SAFETY: `en` is live.
-                                let en_ref = unsafe { object::ObRef::new_typed(en) };
-                                let ptr = en_ref.as_ptr();
-                                *active_en = Some(en_ref);
-                                ptr
-                            }
-                            None => core::ptr::null_mut(),
-                        };
-                        (mask, clk, arg_len, arg_ptr, en_ptr)
+                        }
                     };
+                    // Pop immediately once materialized: `en` now owns its
+                    // WAL pin and `rm.recovery_enlistments` entry.
+                    let Some(mut entry) = pending.entries.pop_front() else {
+                        break;
+                    };
+                    let mask = match entry.outcome {
+                        Outcome::Committed => TRANSACTION_NOTIFY_COMMIT,
+                        Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,
+                    };
+                    let mut clk = entry.virtual_clock;
+                    let arg_len = entry.recovery_info.len() as u32;
+                    let arg_ptr = if arg_len == 0 {
+                        core::ptr::null_mut()
+                    } else {
+                        entry.recovery_info.as_mut_ptr().cast()
+                    };
+                    // Hold a temporary reference across `cb` inside `drop_on_unwind`
+                    // so synchronous `TmCommitComplete`/`TmRollbackComplete` releasing
+                    // the RM's ownership reference cannot free `en` before `cb`
+                    // returns, and an unwinding callback still releases the ref.
+                    // SAFETY: `en` is live.
+                    let en_ref = unsafe { object::ObRef::new_typed(en) };
+                    let en_ptr = en_ref.as_ptr();
+                    *active_en = Some(en_ref);
                     // SAFETY: invoke registered RM callback outside all locks via SEH.
                     // Do NOT log `Record::Forget` here: only `TmCommitComplete` /
                     // `TmRollbackComplete` / `TmReadOnlyEnlistment` forgets a recovered
@@ -2331,10 +2359,13 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
                         )
                     };
                     *active_en = None;
-                    let _ = pending.pop_front();
                 }
             },
         );
+        if let Some(err) = first_err {
+            return err;
+        }
+        rm_ref.state.lock().recovered = true;
         let mut clk = 0i64;
         // SAFETY: invoke registered RM callback outside all locks via SEH.
         let _ = unsafe {
@@ -2349,39 +2380,58 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
                 core::ptr::null_mut(),
             )
         };
+        STATUS_SUCCESS
     } else {
         // Polling RM: materialize recovery enlistments so the RM can open them
         // via `NtOpenEnlistment` and complete them via `NtCommitComplete` /
         // `NtRollbackComplete`. Never log `Record::Forget` until completion.
-        for entry in &recovered {
-            let _ = materialize(entry);
+        let mut pending = pending;
+        let mut delivered = Vec::new();
+        let mut first_err: Option<NTSTATUS> = None;
+        while let Some(entry) = pending.entries.front() {
+            match materialize(entry) {
+                Ok(_en) => {
+                    if let Some(entry) = pending.entries.pop_front() {
+                        let mask = match entry.outcome {
+                            Outcome::Committed => TRANSACTION_NOTIFY_COMMIT,
+                            Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,
+                        };
+                        delivered.push(QueuedNotification {
+                            transaction_key: 0,
+                            notification: mask,
+                            virtual_clock: entry.virtual_clock,
+                            argument: entry.recovery_info,
+                        });
+                    }
+                }
+                Err(st) => {
+                    first_err = Some(st);
+                    break;
+                }
+            }
         }
+        // Restore any unmaterialized entries and balance WAL pins before returning.
+        drop(pending);
+        let notify = !delivered.is_empty() || first_err.is_none();
         {
-            // SAFETY: per caller contract.
-            let mut st = unsafe { (*rm).state.lock() };
-            for entry in &recovered {
-                let mask = match entry.outcome {
-                    Outcome::Committed => TRANSACTION_NOTIFY_COMMIT,
-                    Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,
-                };
+            let mut st = rm_ref.state.lock();
+            st.notifications.extend(delivered);
+            if first_err.is_none() {
+                st.recovered = true;
                 st.notifications.push_back(QueuedNotification {
                     transaction_key: 0,
-                    notification: mask,
-                    virtual_clock: entry.virtual_clock,
-                    argument: entry.recovery_info.clone(),
+                    notification: TRANSACTION_NOTIFY_LAST_RECOVER,
+                    virtual_clock: 0,
+                    argument: Vec::new(),
                 });
             }
-            st.notifications.push_back(QueuedNotification {
-                transaction_key: 0,
-                notification: TRANSACTION_NOTIFY_LAST_RECOVER,
-                virtual_clock: 0,
-                argument: Vec::new(),
-            });
         }
-        // SAFETY: signal RM notification event for polling callers.
-        unsafe { ke::wait::KeSetEvent((*rm).notify_event.as_ptr(), 0, 0) };
+        if notify {
+            // SAFETY: signal RM notification event for polling callers.
+            unsafe { ke::wait::KeSetEvent(rm_ref.notify_event.as_ptr(), 0, 0) };
+        }
+        first_err.unwrap_or(STATUS_SUCCESS)
     }
-    STATUS_SUCCESS
 }
 
 /// [`TmReferenceEnlistmentKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmreferenceenlistmentkey).

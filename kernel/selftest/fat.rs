@@ -2970,6 +2970,265 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             );
         }
 
+        // Partial-materialization failure & retry test for `TmRecoverResourceManager`:
+        // Log A has `(RM_A, EN_SHARED)`; Log B has `(RM_B, EN_FIRST)` and `(RM_B, EN_SHARED)`.
+        // While RM_A holds `EN_SHARED` in `TM_REGISTRY.ens`, recovering RM_B must
+        // materialize & deliver `EN_FIRST`, fail on `EN_SHARED` with
+        // `STATUS_OBJECT_NAME_COLLISION` (no null enlistment, no `LAST_RECOVER`),
+        // and preserve `EN_SHARED` in TM_B so a retry after RM_A closes delivers
+        // ONLY `EN_SHARED` + `LAST_RECOVER` and returns `STATUS_SUCCESS`.
+        {
+            static RM_A_GUID: GUID = GUID {
+                Data1: 0xAA01_0001,
+                Data2: 0x1111,
+                Data3: 0x2222,
+                Data4: [1, 2, 3, 4, 5, 6, 7, 8],
+            };
+            static RM_B_GUID: GUID = GUID {
+                Data1: 0xBB02_0002,
+                Data2: 0x3333,
+                Data3: 0x4444,
+                Data4: [9, 10, 11, 12, 13, 14, 15, 16],
+            };
+            let guid_bytes = |g: &GUID| -> [u8; 16] {
+                let mut out = [0u8; 16];
+                out[0..4].copy_from_slice(&g.Data1.to_le_bytes());
+                out[4..6].copy_from_slice(&g.Data2.to_le_bytes());
+                out[6..8].copy_from_slice(&g.Data3.to_le_bytes());
+                out[8..16].copy_from_slice(&g.Data4);
+                out
+            };
+            let en_first = [0xE1u8; 16];
+            let en_shared = [0xE2u8; 16];
+            let tx_a = [0xA1u8; 16];
+            let tx_b1 = [0xB1u8; 16];
+            let tx_b2 = [0xB2u8; 16];
+
+            let mut wal_a = nk_tm::log::encode_record(&nk_tm::log::Record::Enlist {
+                rm_guid: guid_bytes(&RM_A_GUID),
+                tx_guid: tx_a,
+                en_guid: en_shared,
+                notification_mask: TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK,
+                recovery_info: b"A".to_vec(),
+            });
+            wal_a.extend_from_slice(&nk_tm::log::encode_record(&nk_tm::log::Record::Commit {
+                tx_guid: tx_a,
+                virtual_clock: 1,
+            }));
+
+            let mut wal_b = nk_tm::log::encode_record(&nk_tm::log::Record::Enlist {
+                rm_guid: guid_bytes(&RM_B_GUID),
+                tx_guid: tx_b1,
+                en_guid: en_first,
+                notification_mask: TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK,
+                recovery_info: b"B1".to_vec(),
+            });
+            wal_b.extend_from_slice(&nk_tm::log::encode_record(&nk_tm::log::Record::Commit {
+                tx_guid: tx_b1,
+                virtual_clock: 2,
+            }));
+            wal_b.extend_from_slice(&nk_tm::log::encode_record(&nk_tm::log::Record::Enlist {
+                rm_guid: guid_bytes(&RM_B_GUID),
+                tx_guid: tx_b2,
+                en_guid: en_shared,
+                notification_mask: TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK,
+                recovery_info: b"B2".to_vec(),
+            }));
+            wal_b.extend_from_slice(&nk_tm::log::encode_record(&nk_tm::log::Record::Commit {
+                tx_guid: tx_b2,
+                virtual_clock: 3,
+            }));
+
+            let log_a_w: alloc::vec::Vec<u16> = "\\??\\C:\\KTMA.BLF".encode_utf16().collect();
+            let log_b_w: alloc::vec::Vec<u16> = "\\??\\C:\\KTMB.BLF".encode_utf16().collect();
+            let log_a_us = nk_ntabi::io::UNICODE_STRING {
+                Length: (log_a_w.len() * 2) as u16,
+                MaximumLength: (log_a_w.len() * 2) as u16,
+                Buffer: log_a_w.as_ptr().cast_mut(),
+            };
+            let log_b_us = nk_ntabi::io::UNICODE_STRING {
+                Length: (log_b_w.len() * 2) as u16,
+                MaximumLength: (log_b_w.len() * 2) as u16,
+                Buffer: log_b_w.as_ptr().cast_mut(),
+            };
+
+            static CB_GOOD: AtomicU32 = AtomicU32::new(0);
+            static CB_NULL: AtomicU32 = AtomicU32::new(0);
+            static CB_LAST: AtomicU32 = AtomicU32::new(0);
+            CB_GOOD.store(0, Ordering::Release);
+            CB_NULL.store(0, Ordering::Release);
+            CB_LAST.store(0, Ordering::Release);
+            /// # Safety
+            /// Called by `TmRecoverResourceManager`.
+            unsafe extern "C" fn partial_fail_cb(
+                enlistment: *mut tm::Enlistment,
+                _rm_key: *mut core::ffi::c_void,
+                _tx_key: *mut core::ffi::c_void,
+                notification: u32,
+                vclock: *mut i64,
+                _arg_len: u32,
+                _arg: *mut core::ffi::c_void,
+            ) -> NTSTATUS {
+                if notification == TRANSACTION_NOTIFY_LAST_RECOVER {
+                    CB_LAST.fetch_add(1, Ordering::AcqRel);
+                } else if enlistment.is_null() {
+                    CB_NULL.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    CB_GOOD.fetch_add(1, Ordering::AcqRel);
+                    // SAFETY: live recovery enlistment; complete it cleanly.
+                    unsafe {
+                        let _ = tm::TmCommitComplete(enlistment, vclock);
+                    }
+                }
+                STATUS_SUCCESS
+            }
+
+            // SAFETY: valid kernel handles and pointers throughout this test scope.
+            let check_res: Result<(), &'static str> = unsafe {
+                let write_wal =
+                    |us: &nk_ntabi::io::UNICODE_STRING, data: &[u8]| -> Result<(), &'static str> {
+                        let mut h = nk_ntabi::ob::Handle::NULL;
+                        let mut iosb = nk_ntabi::io::IO_STATUS_BLOCK {
+                            Status: 0,
+                            Information: 0,
+                        };
+                        let mut foa = OBJECT_ATTRIBUTES {
+                            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                            RootDirectory: core::ptr::null_mut(),
+                            ObjectName: core::ptr::from_ref(us).cast_mut(),
+                            Attributes: 0x0240, // OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE
+                            SecurityDescriptor: core::ptr::null_mut(),
+                            SecurityQualityOfService: core::ptr::null_mut(),
+                        };
+                        let st = zw::ZwCreateFile(
+                            &raw mut h,
+                            0x4000_0000 | 0x0010_0000, // GENERIC_WRITE | SYNCHRONIZE
+                            &raw mut foa,
+                            &raw mut iosb,
+                            core::ptr::null_mut(),
+                            0x80,
+                            0x7,
+                            5, // FILE_OVERWRITE_IF
+                            0x20,
+                            core::ptr::null_mut(),
+                            0,
+                        );
+                        if !nt_success(st) {
+                            return Err("partial-fail test: ZwCreateFile WAL failed");
+                        }
+                        let wr = crate::io::file::write_at(h.as_u64(), 0, data);
+                        let _ = crate::io::file::flush(h.as_u64());
+                        let _ = zw::ZwClose(h);
+                        match wr {
+                            Ok(r) if nt_success(r.status) && r.information == data.len() => Ok(()),
+                            _ => Err("partial-fail test: write WAL file failed"),
+                        }
+                    };
+                write_wal(&log_a_us, &wal_a)?;
+                write_wal(&log_b_us, &wal_b)?;
+                let mut tma_h = nk_ntabi::ob::Handle::NULL;
+                let mut rma_h = nk_ntabi::ob::Handle::NULL;
+                let mut tmb_h = nk_ntabi::ob::Handle::NULL;
+                let mut rmb_h = nk_ntabi::ob::Handle::NULL;
+                if !nt_success(zw::ZwCreateTransactionManager(
+                    &raw mut tma_h,
+                    ALL_ACCESS,
+                    &raw const oa,
+                    &raw const log_a_us,
+                    0,
+                    0,
+                )) || !nt_success(zw::ZwRecoverTransactionManager(tma_h))
+                    || !nt_success(zw::ZwCreateResourceManager(
+                        &raw mut rma_h,
+                        ALL_ACCESS,
+                        tma_h,
+                        &raw const RM_A_GUID,
+                        &raw const oa,
+                        0,
+                        core::ptr::null(),
+                    ))
+                    || !nt_success(zw::ZwRecoverResourceManager(rma_h))
+                {
+                    if !rma_h.is_null() {
+                        let _ = zw::ZwClose(rma_h);
+                    }
+                    if !tma_h.is_null() {
+                        let _ = zw::ZwClose(tma_h);
+                    }
+                    return Err("partial-fail test: TM_A/RM_A recovery failed");
+                }
+                // `RM_A` (polling) now holds `en_shared` in `TM_REGISTRY.ens`.
+                if !nt_success(zw::ZwCreateTransactionManager(
+                    &raw mut tmb_h,
+                    ALL_ACCESS,
+                    &raw const oa,
+                    &raw const log_b_us,
+                    0,
+                    0,
+                )) || !nt_success(zw::ZwRecoverTransactionManager(tmb_h))
+                    || !nt_success(zw::ZwCreateResourceManager(
+                        &raw mut rmb_h,
+                        ALL_ACCESS,
+                        tmb_h,
+                        &raw const RM_B_GUID,
+                        &raw const oa,
+                        0,
+                        core::ptr::null(),
+                    ))
+                {
+                    if !rmb_h.is_null() {
+                        let _ = zw::ZwClose(rmb_h);
+                    }
+                    if !tmb_h.is_null() {
+                        let _ = zw::ZwClose(tmb_h);
+                    }
+                    let _ = zw::ZwClose(rma_h);
+                    let _ = zw::ZwClose(tma_h);
+                    return Err("partial-fail test: TM_B/RM_B setup failed");
+                }
+                let mut rmb_obj = core::ptr::null_mut();
+                let _ = handle::ObReferenceObjectByHandle(
+                    rmb_h,
+                    0,
+                    &raw const object::RM_TYPE,
+                    0,
+                    &raw mut rmb_obj,
+                    core::ptr::null_mut(),
+                );
+                let _ = tm::TmEnableCallbacks(
+                    rmb_obj.cast(),
+                    Some(partial_fail_cb),
+                    core::ptr::null_mut(),
+                );
+                let st_first = tm::TmRecoverResourceManager(rmb_obj.cast());
+                let good_1 = CB_GOOD.load(Ordering::Acquire);
+                let null_1 = CB_NULL.load(Ordering::Acquire);
+                let last_1 = CB_LAST.load(Ordering::Acquire);
+                // Release RM_A so `en_shared` leaves `TM_REGISTRY.ens`, then retry RM_B.
+                let _ = zw::ZwClose(rma_h);
+                let _ = zw::ZwClose(tma_h);
+                let st_retry = tm::TmRecoverResourceManager(rmb_obj.cast());
+                let good_2 = CB_GOOD.load(Ordering::Acquire);
+                let null_2 = CB_NULL.load(Ordering::Acquire);
+                let last_2 = CB_LAST.load(Ordering::Acquire);
+                object::dereference(rmb_obj.cast());
+                let _ = zw::ZwClose(rmb_h);
+                let _ = zw::ZwClose(tmb_h);
+                if st_first != nk_ntabi::status::STATUS_OBJECT_NAME_COLLISION
+                    || good_1 != 1
+                    || null_1 != 0
+                    || last_1 != 0
+                {
+                    Err("TmRecoverResourceManager reported completion after skipping enlistment")
+                } else if !nt_success(st_retry) || good_2 != 2 || null_2 != 0 || last_2 != 1 {
+                    Err("TmRecoverResourceManager retry did not recover deferred enlistment")
+                } else {
+                    Ok(())
+                }
+            };
+            check_res?;
+        }
+
         // Set/Query TransactionPropertiesInformation and unsupported class rejection.
         let mut tx3_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
