@@ -255,17 +255,17 @@ pub unsafe fn read<T: FromBytes>(ptr: *const T, mode: i8) -> Result<T, NTSTATUS>
     }
     probe_read(ptr.addr(), size_of::<T>(), 1, mode)?;
     let mut slot = MaybeUninit::<T>::uninit();
-    // SAFETY: `slot` is kernel stack memory; `ptr` is probed in user range.
+    // SAFETY: `slot` is kernel stack memory; `ptr` is probed in user range;
+    // `user::copy` initializes all `size_of::<T>()` bytes before `assume_init`.
     unsafe {
         user::copy(
             slot.as_mut_ptr().cast::<u8>(),
             ptr.cast::<u8>(),
             size_of::<T>(),
         )
+        .map_err(|_| STATUS_ACCESS_VIOLATION)?;
+        Ok(slot.assume_init())
     }
-    .map_err(|_| STATUS_ACCESS_VIOLATION)?;
-    // SAFETY: `user::copy` initialized all `size_of::<T>()` bytes.
-    Ok(unsafe { slot.assume_init() })
 }
 
 /// Write a `IntoBytes` value to `ptr` using fault-protected copy for `UserMode`.
@@ -341,6 +341,42 @@ pub unsafe fn write_unicode_string(
     unsafe { copy_to_caller(ptr.cast::<u8>(), &buf, mode) }
 }
 
+/// Copy `len` bytes from caller memory `src` into kernel raw destination `dst`
+/// without forming a Rust slice over `dst` (e.g. a pinned foreign user frame).
+///
+/// Rejects null `src` when `len > 0` in every mode.
+///
+/// # Safety
+/// `dst` must be valid for writing `len` bytes (non-overlapping with `src`).
+/// For `KernelMode`, `src` must be null or readable for `len` bytes.
+pub unsafe fn copy_from_caller_raw(
+    dst: *mut u8,
+    src: *const u8,
+    len: usize,
+    mode: PreviousMode,
+) -> Result<(), NTSTATUS> {
+    if len == 0 {
+        return Ok(());
+    }
+    if src.is_null() {
+        return Err(STATUS_ACCESS_VIOLATION);
+    }
+    let raw = mode.as_i8();
+    if mode.is_user() {
+        probe_read(src.addr(), len, 1, raw)?;
+    }
+    // SAFETY: `dst` is writable kernel memory per caller contract; `src` is
+    // non-null (and probed in user range when `UserMode`).
+    unsafe {
+        if !mode.is_user() {
+            core::ptr::copy_nonoverlapping(src, dst, len);
+            Ok(())
+        } else {
+            user::copy(dst, src, len).map_err(|_| STATUS_ACCESS_VIOLATION)
+        }
+    }
+}
+
 /// Copy `dst.len()` bytes from caller memory `src` into kernel slice `dst`.
 ///
 /// Rejects null `src` when `dst` is non-empty in every mode.
@@ -348,20 +384,51 @@ pub unsafe fn write_unicode_string(
 /// # Safety
 /// For `KernelMode`, `src` must be null or readable for `dst.len()` bytes.
 pub unsafe fn copy_from_caller(dst: &mut [u8], src: *const u8, mode: i8) -> Result<(), NTSTATUS> {
-    if dst.is_empty() {
+    // SAFETY: `dst` is a live mutable kernel slice; `src` satisfies caller contract.
+    unsafe {
+        copy_from_caller_raw(
+            dst.as_mut_ptr(),
+            src,
+            dst.len(),
+            PreviousMode::from_raw(mode),
+        )
+    }
+}
+
+/// Copy `len` bytes from kernel raw source `src` into caller memory `dst`
+/// without forming a Rust slice over `src` (e.g. a pinned foreign user frame).
+///
+/// Rejects null `dst` when `len > 0` in every mode.
+///
+/// # Safety
+/// `src` must be valid for reading `len` bytes (non-overlapping with `dst`).
+/// For `KernelMode`, `dst` must be null or writable for `len` bytes.
+pub unsafe fn copy_to_caller_raw(
+    dst: *mut u8,
+    src: *const u8,
+    len: usize,
+    mode: PreviousMode,
+) -> Result<(), NTSTATUS> {
+    if len == 0 {
         return Ok(());
     }
-    if src.is_null() {
+    if dst.is_null() {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    if !is_user(mode) {
-        // SAFETY: kernel-mode caller contract; non-null checked above.
-        unsafe { core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len()) };
-        return Ok(());
+    let raw = mode.as_i8();
+    if mode.is_user() {
+        probe_read(dst.addr(), len, 1, raw)?;
     }
-    probe_read(src.addr(), dst.len(), 1, mode)?;
-    // SAFETY: `dst` is kernel memory; `src` is probed in user range.
-    unsafe { user::copy(dst.as_mut_ptr(), src, dst.len()) }.map_err(|_| STATUS_ACCESS_VIOLATION)
+    // SAFETY: `src` is readable kernel memory per caller contract; `dst` is
+    // non-null (and probed in user range when `UserMode`).
+    unsafe {
+        if !mode.is_user() {
+            core::ptr::copy_nonoverlapping(src, dst, len);
+            Ok(())
+        } else {
+            user::copy(dst, src, len).map_err(|_| STATUS_ACCESS_VIOLATION)
+        }
+    }
 }
 
 /// Copy `src` from kernel memory into caller memory `dst`.
@@ -371,20 +438,8 @@ pub unsafe fn copy_from_caller(dst: &mut [u8], src: *const u8, mode: i8) -> Resu
 /// # Safety
 /// For `KernelMode`, `dst` must be null or writable for `src.len()` bytes.
 pub unsafe fn copy_to_caller(dst: *mut u8, src: &[u8], mode: i8) -> Result<(), NTSTATUS> {
-    if src.is_empty() {
-        return Ok(());
-    }
-    if dst.is_null() {
-        return Err(STATUS_ACCESS_VIOLATION);
-    }
-    if !is_user(mode) {
-        // SAFETY: kernel-mode caller contract; non-null checked above.
-        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
-        return Ok(());
-    }
-    probe_read(dst.addr(), src.len(), 1, mode)?;
-    // SAFETY: `src` is kernel memory; `dst` is probed in user range.
-    unsafe { user::copy(dst, src.as_ptr(), src.len()) }.map_err(|_| STATUS_ACCESS_VIOLATION)
+    // SAFETY: `src` is a live kernel slice; `dst` satisfies caller contract.
+    unsafe { copy_to_caller_raw(dst, src.as_ptr(), src.len(), PreviousMode::from_raw(mode)) }
 }
 
 /// Copy `len` bytes from caller pointer `ptr` into a freshly allocated `Vec<u8>`.
@@ -1729,21 +1784,39 @@ impl<'s> UserOutBuf<'s> {
         self.write_slice_at(0, src)
     }
 
-    /// Fault-protected copy of `src` at `byte_offset` bytes (bounds-checked).
+    /// Fault-protected copy of `len` bytes from raw kernel source `src` at
+    /// `byte_offset` bytes (bounds-checked) without forming a Rust slice over
+    /// `src` (e.g. a pinned foreign user frame).
+    ///
+    /// # Safety
+    /// `src` must be valid for reading `len` bytes for the duration of the copy.
     #[inline]
-    pub fn write_slice_at(&mut self, byte_offset: usize, src: &[u8]) -> Result<(), NTSTATUS> {
+    pub unsafe fn write_raw_at(
+        &mut self,
+        byte_offset: usize,
+        src: *const u8,
+        len: usize,
+    ) -> Result<(), NTSTATUS> {
         let avail = self.len?;
-        if src.is_empty() {
+        if len == 0 {
             return Ok(());
         }
-        let Some(end) = byte_offset.checked_add(src.len()) else {
+        let Some(end) = byte_offset.checked_add(len) else {
             return Err(STATUS_ACCESS_VIOLATION);
         };
         if self.ptr.is_null() || end > avail {
             return Err(STATUS_ACCESS_VIOLATION);
         }
-        // SAFETY: `[byte_offset, end)` is within `[0, avail)` and `ptr` is non-null.
-        unsafe { copy_to_caller(self.ptr.wrapping_add(byte_offset), src, self.rq.raw_mode()) }
+        // SAFETY: `[byte_offset, end)` is within `[0, avail)` and `ptr` is non-null;
+        // `src` is valid for `len` bytes per caller contract.
+        unsafe { copy_to_caller_raw(self.ptr.wrapping_add(byte_offset), src, len, self.rq.mode()) }
+    }
+
+    /// Fault-protected copy of `src` at `byte_offset` bytes (bounds-checked).
+    #[inline]
+    pub fn write_slice_at(&mut self, byte_offset: usize, src: &[u8]) -> Result<(), NTSTATUS> {
+        // SAFETY: `src` is a live kernel slice of `src.len()` bytes.
+        unsafe { self.write_raw_at(byte_offset, src.as_ptr(), src.len()) }
     }
 
     /// Fault-protected write of a padding-free header struct `T` at offset 0
