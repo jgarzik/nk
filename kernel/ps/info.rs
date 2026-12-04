@@ -54,13 +54,11 @@ pub fn terminate_process(
         return Ok(STATUS_SUCCESS);
     }
     if process_handle == nk_ntabi::ob::Handle::CURRENT_PROCESS {
-        if rq.is_user() || !crate::ke::thread::callback_frame().is_null() {
-            user::request_terminate_current_process(exit_status);
-            return Ok(STATUS_SUCCESS);
-        }
-        // SAFETY: direct kernel-mode `ZwTerminateProcess(-1)` with no active
-        // callback frames or live NK guards.
-        unsafe { user::terminate_current_process(exit_status) };
+        // Defer actual thread exit to the syscall/trap boundary in every mode
+        // so Rust service/Zw frames and any live NK guards unwind cleanly
+        // instead of abandoning frames or tripping `thread::exit`'s 0x139 check.
+        user::request_terminate_current_process(exit_status);
+        return Ok(STATUS_SUCCESS);
     }
     let (target, _) = handle::reference_typed::<process::Process>(
         process_handle,
@@ -70,13 +68,8 @@ pub fn terminate_process(
     let me_proc = process::PsGetCurrentProcess();
     if target.as_ptr() == me_proc {
         drop(target);
-        if rq.is_user() || !crate::ke::thread::callback_frame().is_null() {
-            user::request_terminate_current_process(exit_status);
-            return Ok(STATUS_SUCCESS);
-        }
-        // SAFETY: `target` dropped; direct kernel-mode self-termination with
-        // no active callback frames or live NK guards.
-        unsafe { user::terminate_current_process(exit_status) };
+        user::request_terminate_current_process(exit_status);
+        return Ok(STATUS_SUCCESS);
     }
     // SAFETY: `target` holds a live reference to `EPROCESS`.
     unsafe { user::mark_process_terminated(target.as_ptr(), exit_status) };

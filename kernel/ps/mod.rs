@@ -137,20 +137,12 @@ pub fn terminate_thread(
     const THREAD_TERMINATE: u32 = 0x0001;
     if thread_handle.is_null() || thread_handle == nk_ntabi::ob::Handle::CURRENT_THREAD {
         let me = thread::current();
-        if rq.is_user() || !thread::callback_frame().is_null() {
-            // SAFETY: `me` is the running thread; defer actual exit to the
-            // syscall boundary so `seh::system_service` and any active
-            // `KeUserModeCallback` frames unwind cleanly (`ARCH-7`, `KE-8`).
-            unsafe { thread::request_terminate(me, exit_status) };
-            return Ok(STATUS_SUCCESS);
-        }
-        // SAFETY: `me` is the running thread; kernel-mode `ZwTerminateThread`
-        // with no active callback frames or live NK guards.
-        unsafe {
-            thread::set_exit_status(me, exit_status);
-            user::notify_thread_exit(exit_status);
-            thread::exit();
-        }
+        // SAFETY: `me` is the running thread; defer actual exit to the
+        // syscall/trap boundary in every mode so Rust service/Zw frames,
+        // active `KeUserModeCallback` frames, and any live NK guards unwind
+        // cleanly (`ARCH-7`, `KE-8`).
+        unsafe { thread::request_terminate(me, exit_status) };
+        return Ok(STATUS_SUCCESS);
     }
     let (target, _) = handle::reference_typed::<thread::Thread>(
         thread_handle,
@@ -160,19 +152,10 @@ pub fn terminate_thread(
     let th = target.as_ptr();
     if th == thread::current() {
         drop(target);
-        if rq.is_user() || !thread::callback_frame().is_null() {
-            // SAFETY: `th` is the running thread; defer actual exit to the
-            // syscall boundary (`ARCH-7`, `KE-8`).
-            unsafe { thread::request_terminate(th, exit_status) };
-            return Ok(STATUS_SUCCESS);
-        }
-        // SAFETY: `th` is the running thread, `target` is dropped, and no
-        // callback frames or live NK guards remain.
-        unsafe {
-            thread::set_exit_status(th, exit_status);
-            user::notify_thread_exit(exit_status);
-            thread::exit();
-        }
+        // SAFETY: `th` is the running thread; defer actual exit to the
+        // syscall/trap boundary (`ARCH-7`, `KE-8`).
+        unsafe { thread::request_terminate(th, exit_status) };
+        return Ok(STATUS_SUCCESS);
     }
     // SAFETY: `target` holds a live reference to `th`, and `th != current()`.
     unsafe { thread::request_terminate(th, exit_status) };
@@ -343,10 +326,13 @@ pub unsafe fn create_system_thread(
 
 /// [`PsTerminateSystemThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-psterminatesystemthread):
 /// end the calling thread.
-pub extern "C" fn PsTerminateSystemThread(_exit_status: NTSTATUS) -> NTSTATUS {
+pub extern "C" fn PsTerminateSystemThread(exit_status: NTSTATUS) -> NTSTATUS {
     // SAFETY: WDK contract requires drivers calling `PsTerminateSystemThread`
     // to have released all locks and kernel resources at `PASSIVE_LEVEL`.
-    unsafe { thread::exit() }
+    unsafe {
+        thread::set_exit_status(thread::current(), exit_status);
+        thread::exit()
+    }
 }
 
 /// Access check for opening a process or thread handle, honoring

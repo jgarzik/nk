@@ -1182,21 +1182,6 @@ pub fn request_terminate_current_process(exit_status: NTSTATUS) {
     unsafe { mark_process_terminated(proc_ptr, exit_status) };
 }
 
-/// Terminate the calling thread's owning process with `exit_status` and exit
-/// the current thread immediately.
-///
-/// # Safety
-/// Must satisfy [`thread::exit`]'s preconditions (zero live RAII guards, zero
-/// locks, zero active `KeUserModeCallback` frames). User-mode syscalls and
-/// traps must call [`request_terminate_current_process`] and unwind to the
-/// assembly boundary instead.
-pub unsafe fn terminate_current_process(exit_status: NTSTATUS) -> ! {
-    request_terminate_current_process(exit_status);
-    notify_thread_exit(exit_status);
-    // SAFETY: per caller contract.
-    unsafe { thread::exit() }
-}
-
 /// Called when a user-mode thread is terminating: decrements its owning
 /// process's active thread count, dispatches thread-exit notify, and signals
 /// the `EPROCESS` dispatcher object if it was the last thread.

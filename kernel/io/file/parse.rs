@@ -85,6 +85,7 @@ struct OpenPacketGuard {
 
 impl OpenPacketGuard {
     fn enter(pkt: *mut OpenPacket<'_>) -> Self {
+        ke::thread::guard_enter();
         let thread = ke::thread::current().addr();
         let pkt = pkt.addr();
         ACTIVE_OPEN_PACKETS.lock().push((thread, pkt));
@@ -109,6 +110,7 @@ impl Drop for OpenPacketGuard {
             }
         };
         drop(empty);
+        ke::thread::guard_leave();
     }
 }
 
@@ -663,19 +665,21 @@ pub unsafe extern "C" fn parse_file(
                 granted: 0,
                 reparse_name: None,
             };
-            let _pkt_guard = OpenPacketGuard::enter(&raw mut pkt);
-            parse_device(
-                dev.cast(),
-                object_type,
-                access_state,
-                access_mode,
-                attributes,
-                complete_name,
-                remaining_name,
-                (&raw mut pkt).cast(),
-                security_qos,
-                object,
-            )
+            let pkt_ptr = &raw mut pkt;
+            ke::seh::drop_on_unwind(OpenPacketGuard::enter(pkt_ptr), |_| {
+                parse_device(
+                    dev.cast(),
+                    object_type,
+                    access_state,
+                    access_mode,
+                    attributes,
+                    complete_name,
+                    remaining_name,
+                    pkt_ptr.cast(),
+                    security_qos,
+                    object,
+                )
+            })
         }
     }
 }
@@ -820,22 +824,24 @@ pub fn open_object_as(
             granted: 0,
             reparse_name: None,
         };
-        let _pkt_guard = OpenPacketGuard::enter(&raw mut pkt);
-        // SAFETY: `pkt` is a valid `OpenPacket` registered in `ACTIVE_OPEN_PACKETS`
-        // for the duration of this call.
-        let open_res = unsafe {
-            ob::open_by_name_with_state(
-                cur_root,
-                cur_name,
-                ob_attrs,
-                Some(&object::FILE_TYPE),
-                request.desired_access,
-                request.requestor_mode,
-                core::ptr::null_mut(),
-                (&raw mut pkt).cast(),
-            )
-        };
-        drop(_pkt_guard);
+        let pkt_ptr = &raw mut pkt;
+        let open_res = ke::seh::drop_on_unwind(OpenPacketGuard::enter(pkt_ptr), |_| {
+            // SAFETY: `pkt_ptr` stays live on this stack frame and is registered
+            // in `ACTIVE_OPEN_PACKETS` until `OpenPacketGuard` drops on return or
+            // SEH unwind.
+            unsafe {
+                ob::open_by_name_with_state(
+                    cur_root,
+                    cur_name,
+                    ob_attrs,
+                    Some(&object::FILE_TYPE),
+                    request.desired_access,
+                    request.requestor_mode,
+                    core::ptr::null_mut(),
+                    pkt_ptr.cast(),
+                )
+            }
+        });
         match open_res {
             Ok((ob, granted, _, _)) => {
                 let res = pkt.io_result.unwrap_or(IoResult {
