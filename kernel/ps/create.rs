@@ -324,12 +324,11 @@ pub unsafe extern "C" fn PsCaptureUserProcessParameters(
     if in_params.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mode = if (in_params.addr() as u64) < crate::mm::user::USER_PROBE_ADDRESS {
-        capture::PreviousMode::User
-    } else {
-        capture::PreviousMode::Kernel
-    };
-    // SAFETY: `mode` matches the address half of `in_params` per the contract.
+    // Use the calling thread's real `PreviousMode` rather than inferring mode
+    // from the pointer's address half so a UserMode request cannot read kernel
+    // memory by passing a kernel address.
+    let mode = capture::PreviousMode::from_raw(capture::mode());
+    // SAFETY: `in_params` is validated against the thread's real `PreviousMode`.
     let rq = unsafe { capture::Requestor::from_mode(mode) };
     // SAFETY: `in_params` is validated against `rq`.
     let counted = unsafe {

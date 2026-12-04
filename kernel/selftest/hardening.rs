@@ -928,9 +928,10 @@ mod x64 {
                     });
                 }
                 let mut created = core::ptr::null_mut();
-                // SAFETY: testing UserMode probe on `SecurityDescriptor`.
-                let st_sd = unsafe {
-                    crate::ob::object::ObCreateObject(
+                // SAFETY: testing UserMode probe on `SecurityDescriptor` and
+                // `PsCaptureUserProcessParameters` respecting `PreviousMode`.
+                let (st_sd, st_pp_user, out_pp_user, st_pp_kern, out_pp_kern) = unsafe {
+                    let st_sd = crate::ob::object::ObCreateObject(
                         USER_MODE,
                         &raw const crate::ob::object::EVENT_TYPE,
                         bad_sd_oa,
@@ -940,10 +941,44 @@ mod x64 {
                         0,
                         0,
                         &raw mut created,
-                    )
+                    );
+                    let mut kparams: nk_ntabi::user::RTL_USER_PROCESS_PARAMETERS =
+                        MaybeUninit::zeroed().assume_init();
+                    kparams.MaximumLength =
+                        size_of::<nk_ntabi::user::RTL_USER_PROCESS_PARAMETERS>() as u32;
+                    kparams.Length = kparams.MaximumLength;
+                    let mut out_u: *mut c_void = core::ptr::null_mut();
+                    let prev = crate::ke::thread::set_previous_mode(USER_MODE);
+                    let st_u = crate::ps::create::PsCaptureUserProcessParameters(
+                        &raw mut out_u,
+                        (&raw const kparams).cast(),
+                    );
+                    crate::ke::thread::set_previous_mode(prev);
+                    if !out_u.is_null() {
+                        crate::mm::pool::ExFreePoolWithTag(out_u, 0);
+                    }
+                    let mut out_k: *mut c_void = core::ptr::null_mut();
+                    let st_k = crate::ps::create::PsCaptureUserProcessParameters(
+                        &raw mut out_k,
+                        (&raw const kparams).cast(),
+                    );
+                    if !out_k.is_null() {
+                        crate::mm::pool::ExFreePoolWithTag(out_k, 0);
+                    }
+                    (st_sd, st_u, out_u, st_k, out_k)
                 };
                 if st_sd != STATUS_ACCESS_VIOLATION || !created.is_null() {
                     return Err("ObCreateObject did not reject kernel-address SD in UserMode");
+                }
+                if st_pp_user != STATUS_ACCESS_VIOLATION || !out_pp_user.is_null() {
+                    return Err(
+                        "PsCaptureUserProcessParameters accepted kernel pointer while PreviousMode == UserMode",
+                    );
+                }
+                if st_pp_kern != STATUS_SUCCESS || out_pp_kern.is_null() {
+                    return Err(
+                        "PsCaptureUserProcessParameters rejected kernel pointer while PreviousMode == KernelMode",
+                    );
                 }
             }
             // (d) `IoBuildDeviceIoControlRequest` with `input == null, input_len == 0, output_len == 16`
