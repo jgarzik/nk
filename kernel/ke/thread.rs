@@ -883,8 +883,11 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         set_state(thread, state);
         // Assign default security descriptor before the thread can be published
         // or returned; fail closed on pool exhaustion instead of leaving a null SD.
+        // Mark `idle` so `deleted()` skips `UNCOUNTED_OBJECTS` (counters and
+        // stack ownership are only transferred after `allocate()` succeeds; the
+        // caller frees `stack` on `None`).
         if !crate::se::assign_default_sd(thread.cast(), false) {
-            discard(thread);
+            (&raw mut (*thread).idle).write(true);
             ob::object::dereference(thread.cast());
             return None;
         }
