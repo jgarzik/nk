@@ -327,6 +327,55 @@ nk_user_stub_compat_cs:
 nk_user_stub_compat_cs_end:
 
     .balign 16
+    .globl nk_user_stub_gs_waiter
+nk_user_stub_gs_waiter:
+    mov r12, rcx
+    sub rsp, 0x40
+    mov qword ptr [rsp + 0x28], 0        // InitialState = FALSE
+    lea r10, [r12 + 0x48]
+    mov edx, 0x1F0003
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, 72                          // nr::NtCreateEvent
+    syscall
+    add rsp, 0x40
+    mov r10, qword ptr [r12 + 0x48]
+    xor edx, edx
+    xor r8d, r8d
+    mov eax, 4                           // nr::NtWaitForSingleObject
+    syscall
+    mov rax, gs:[0x30]
+    mov qword ptr [r12 + 0x50], rax
+    mov r10, qword ptr [r12 + 0x48]
+    mov eax, 15                          // nr::NtClose
+    syscall
+    xor r10d, r10d
+    xor edx, edx
+    mov eax, 83                          // nr::NtTerminateThread
+    syscall
+    ud2
+    .globl nk_user_stub_gs_waiter_end
+nk_user_stub_gs_waiter_end:
+
+    .balign 16
+    .globl nk_user_stub_gs_clobber
+nk_user_stub_gs_clobber:
+    mov r12, rcx
+    mov eax, 0x2B
+    mov gs, ax
+    mov r10, qword ptr [r12 + 0x48]
+    xor edx, edx
+    mov eax, 14                          // nr::NtSetEvent
+    syscall
+    xor r10d, r10d
+    xor edx, edx
+    mov eax, 83                          // nr::NtTerminateThread
+    syscall
+    ud2
+    .globl nk_user_stub_gs_clobber_end
+nk_user_stub_gs_clobber_end:
+
+    .balign 16
     .globl nk_user_stub_read_ptr
 nk_user_stub_read_ptr:
     mov rax, qword ptr [rcx]
@@ -645,6 +694,47 @@ nk_user_stub_cli:
 nk_user_stub_cli_end:
 
     .balign 16
+    .globl nk_user_stub_gs_waiter
+nk_user_stub_gs_waiter:
+    mov x19, x0
+    add x0, x19, #0x48
+    movz x1, #0x0003
+    movk x1, #0x001f, lsl #16
+    mov x2, xzr
+    mov x3, xzr
+    mov x4, xzr
+    svc #72                              // nr::NtCreateEvent
+    ldr x0, [x19, #0x48]
+    mov x1, xzr
+    mov x2, xzr
+    svc #4                               // nr::NtWaitForSingleObject
+    mrs x0, tpidr_el0
+    str x0, [x19, #0x50]
+    ldr x0, [x19, #0x48]
+    svc #15                              // nr::NtClose
+    mov x0, xzr
+    mov x1, xzr
+    svc #83                              // nr::NtTerminateThread
+    brk #0
+    .globl nk_user_stub_gs_waiter_end
+nk_user_stub_gs_waiter_end:
+
+    .balign 16
+    .globl nk_user_stub_gs_clobber
+nk_user_stub_gs_clobber:
+    mov x19, x0
+    msr tpidr_el0, xzr
+    ldr x0, [x19, #0x48]
+    mov x1, xzr
+    svc #14                              // nr::NtSetEvent
+    mov x0, xzr
+    mov x1, xzr
+    svc #83                              // nr::NtTerminateThread
+    brk #0
+    .globl nk_user_stub_gs_clobber_end
+nk_user_stub_gs_clobber_end:
+
+    .balign 16
     .globl nk_user_stub_read_ptr
 nk_user_stub_read_ptr:
     ldr x1, [x0]
@@ -830,6 +920,10 @@ nk_user_stub_cb_end:
         static nk_user_stub_compat_cs: u8;
         #[cfg(target_arch = "x86_64")]
         static nk_user_stub_compat_cs_end: u8;
+        static nk_user_stub_gs_waiter: u8;
+        static nk_user_stub_gs_waiter_end: u8;
+        static nk_user_stub_gs_clobber: u8;
+        static nk_user_stub_gs_clobber_end: u8;
         static nk_user_stub_read_ptr: u8;
         static nk_user_stub_read_ptr_end: u8;
         static nk_user_stub_spin: u8;
@@ -837,6 +931,14 @@ nk_user_stub_cb_end:
         static nk_user_stub_cb_main: u8;
         static nk_user_stub_cb_dispatch: u8;
         static nk_user_stub_cb_end: u8;
+    }
+
+    fn enter_user_trampoline(arg: usize) {
+        let off = (arg as u64) & 0xFFFF;
+        let rsp = if off == 0 { STACK_RSP } else { DATA_VA + 0xD00 };
+        // SAFETY: thread belongs to `proc`, which has `CODE_VA` mapped `USER_RX`
+        // and `DATA_VA` mapped `USER_RW`.
+        unsafe { arch::user::enter_user_mode(CODE_VA + off, rsp, DATA_VA, 0) }
     }
 
     fn run_user_snippet(
@@ -857,15 +959,8 @@ nk_user_stub_cb_end:
             arch::sync_icache(dst, mm::PAGE_SIZE);
         }
 
-        fn enter_trampoline(arg: usize) {
-            let _ = arg;
-            // SAFETY: thread belongs to `proc`, which has `CODE_VA` mapped `USER_RX`
-            // and `DATA_VA` mapped `USER_RW`.
-            unsafe { arch::user::enter_user_mode(CODE_VA, STACK_RSP, DATA_VA, 0) }
-        }
-
         let t = thread::create_unstarted(
-            enter_trampoline,
+            enter_user_trampoline,
             0,
             thread::NORMAL_PRIORITY,
             thread::ANYWHERE,
@@ -881,6 +976,14 @@ nk_user_stub_cb_end:
         Ok(())
     }
 
+    struct OwnedTestFrame(u64);
+    impl Drop for OwnedTestFrame {
+        fn drop(&mut self) {
+            // SAFETY: unmapped frame exclusively owned by this test.
+            unsafe { mm::free_frames(self.0, 1) };
+        }
+    }
+
     pub fn run() -> Result<(), &'static str> {
         // SAFETY: `process::system()` is live for the lifetime of the kernel.
         let proc_ref = unsafe { process::create_minimal(b"stub.exe", process::system(), false) }
@@ -890,23 +993,17 @@ nk_user_stub_cb_end:
         let Some(space) = (unsafe { process::address_space(proc) }) else {
             return Err("stub user process has no AddressSpace");
         };
-        let Some(code_pa) = mm::alloc_frames(1) else {
-            return Err("out of memory for user stub code page");
-        };
-        let Some(data_pa) = mm::alloc_frames(1) else {
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(code_pa, 1) };
-            return Err("out of memory for user stub data/stack page");
-        };
+        let code_frame =
+            OwnedTestFrame(mm::alloc_frames(1).ok_or("out of memory for user stub code page")?);
+        let data_frame = OwnedTestFrame(
+            mm::alloc_frames(1).ok_or("out of memory for user stub data/stack page")?,
+        );
+        let (code_pa, data_pa) = (code_frame.0, data_frame.0);
         if space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_err()
             || space.map_page(DATA_VA, data_pa, Prot::USER_RW).is_err()
         {
             let _ = space.unmap_page(CODE_VA);
             let _ = space.unmap_page(DATA_VA);
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(code_pa, 1) };
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(data_pa, 1) };
             return Err("failed to map user stub pages");
         }
 
@@ -1065,6 +1162,71 @@ nk_user_stub_cb_end:
                 }
             }
 
+            // Isolation check 5: a Ring 3 thread zeroing its own user GS/TPIDR base
+            // must not leak base 0 to another thread with the same TEB VA switched
+            // in on the same CPU.
+            {
+                const CLOBBER_OFF: usize = 0x200;
+                // SAFETY: `code_pa` and `data_pa` are our owned pages; both stubs fit
+                // cleanly in `[0, 0x200)` and `[0x200, PAGE_SIZE)`.
+                unsafe {
+                    let w_start = &raw const nk_user_stub_gs_waiter;
+                    let w_len =
+                        (&raw const nk_user_stub_gs_waiter_end).offset_from(w_start) as usize;
+                    let c_start = &raw const nk_user_stub_gs_clobber;
+                    let c_len =
+                        (&raw const nk_user_stub_gs_clobber_end).offset_from(c_start) as usize;
+                    assert!(w_len <= CLOBBER_OFF && CLOBBER_OFF + c_len <= mm::PAGE_SIZE);
+                    let dst = mm::phys_to_virt(code_pa);
+                    core::ptr::write_bytes(dst, 0xCC, mm::PAGE_SIZE);
+                    core::ptr::copy_nonoverlapping(w_start, dst, w_len);
+                    core::ptr::copy_nonoverlapping(c_start, dst.add(CLOBBER_OFF), c_len);
+                    arch::sync_icache(dst, mm::PAGE_SIZE);
+                    let data = mm::phys_to_virt(data_pa);
+                    data.add(0x48).cast::<u64>().write(0);
+                    data.add(0x50).cast::<u64>().write(0);
+                }
+                let waiter = thread::create_unstarted(
+                    enter_user_trampoline,
+                    0,
+                    thread::NORMAL_PRIORITY + 1,
+                    1,
+                )?;
+                let clobber = thread::create_unstarted(
+                    enter_user_trampoline,
+                    CLOBBER_OFF,
+                    thread::NORMAL_PRIORITY,
+                    1,
+                )?;
+                arch::user::set_exception_observer(true);
+                // SAFETY: `waiter` and `clobber` are unstarted and `proc` is live.
+                let seen_teb = unsafe {
+                    thread::assign_process(waiter, proc);
+                    thread::set_teb(waiter, TEB_VA);
+                    thread::assign_process(clobber, proc);
+                    thread::set_teb(clobber, TEB_VA);
+                    thread::begin(waiter);
+                    let ev_slot = mm::phys_to_virt(data_pa)
+                        .add(0x48)
+                        .cast::<core::sync::atomic::AtomicU64>();
+                    while (*ev_slot).load(core::sync::atomic::Ordering::Acquire) == 0 {
+                        thread::yield_now();
+                    }
+                    thread::begin(clobber);
+                    wait::KeWaitForSingleObject(clobber.cast(), 0, 0, 0, core::ptr::null());
+                    wait::KeWaitForSingleObject(waiter.cast(), 0, 0, 0, core::ptr::null());
+                    object::dereference(clobber.cast());
+                    object::dereference(waiter.cast());
+                    mm::phys_to_virt(data_pa).add(0x50).cast::<u64>().read()
+                };
+                arch::user::set_exception_observer(false);
+                if seen_teb != TEB_VA {
+                    return Err(
+                        "user GS/TPIDR base was not reloaded across same-TEB context switch",
+                    );
+                }
+            }
+
             // Arch check: `SystemProcessorInformation` must report native
             // `ProcessorArchitecture` (9 on x86-64, 12 on arm64).
             let mut proc_info = [0u8; 12];
@@ -1159,12 +1321,8 @@ nk_user_stub_cb_end:
                     arch::sync_icache(dst, mm::PAGE_SIZE);
                     mm::phys_to_virt(data_pa).cast::<u32>().write_volatile(0);
                 }
-                fn spin_trampoline(_: usize) {
-                    // SAFETY: `CODE_VA` and `DATA_VA` are mapped in `proc`.
-                    unsafe { arch::user::enter_user_mode(CODE_VA, STACK_RSP, DATA_VA, 0) }
-                }
                 let t = thread::create_unstarted(
-                    spin_trampoline,
+                    enter_user_trampoline,
                     0,
                     thread::NORMAL_PRIORITY,
                     thread::ANYWHERE,
@@ -1194,14 +1352,12 @@ nk_user_stub_cb_end:
             Ok(())
         })();
 
-        // Unmap and free user data/code frames before dropping `proc_ref` so
-        // `AddressSpace::destroy` frees all page tables with zero frame leaks.
+        // Unmap user data/code frames before dropping `OwnedTestFrame` and
+        // `proc_ref` so `AddressSpace::destroy` frees all page tables cleanly.
         let _ = space.unmap_page(CODE_VA);
         let _ = space.unmap_page(DATA_VA);
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(code_pa, 1) };
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(data_pa, 1) };
+        drop(code_frame);
+        drop(data_frame);
         drop(proc_ref);
 
         res

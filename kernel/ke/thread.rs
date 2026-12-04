@@ -2306,7 +2306,10 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
         }
         let old_teb = field::<u64>(me, layout::TEB).read();
         let new_teb = field::<u64>(next, layout::TEB).read();
-        if old_teb != new_teb {
+        // Always reload when switching to (or away from) a user thread: Ring 3
+        // can zero its own GS/TPIDR_EL0 base, so `old_teb == new_teb` does not
+        // guarantee the hardware register still holds `new_teb`.
+        if new_teb != 0 || old_teb != 0 {
             arch::set_user_gs_base(new_teb);
         }
         dispatcher.previous.store(me, Ordering::Release);
