@@ -4678,8 +4678,69 @@ nk_harden_ss_end:
                 let cur_thr = crate::ke::thread::current();
                 let unpriv_tok = crate::se::token::create(nk_se::token::Token::anonymous())
                     .ok_or("failed to create anonymous token for SEC-4 test")?;
-                // SAFETY: `cur_thr` is current thread; `unpriv_tok` is live.
-                unsafe {
+                // Prepare a SYSTEM-only directory + symlink to `\Device\Null` so we
+                // can verify an unprivileged UserMode `NtCreateTransactionManager`
+                // cannot open a privileged log path as KernelMode.
+                let tm_dir_sd = nk_se::sddl::parse("O:SYG:SYD:P(A;;0x000F000F;;;SY)")
+                    .map_err(|_| "sddl parse for TM log ACL test failed")?;
+                let tm_dir_name: alloc::vec::Vec<u16> =
+                    "\\BaseNamedObjects\\nk_tm_priv".encode_utf16().collect();
+                let tm_link_name: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_tm_priv\\log"
+                    .encode_utf16()
+                    .collect();
+                let tm_target_name: alloc::vec::Vec<u16> =
+                    "\\Device\\Null".encode_utf16().collect();
+                // SAFETY: `cur_thr` is current thread, `unpriv_tok` is live, and `ubuf`
+                // is mapped writable user memory.
+                let (st_tm_setup, st_tm_unpriv) = unsafe {
+                    let mut dir_us = nk_ntabi::io::UNICODE_STRING {
+                        Length: (tm_dir_name.len() * 2) as u16,
+                        MaximumLength: (tm_dir_name.len() * 2) as u16,
+                        Buffer: tm_dir_name.as_ptr().cast_mut(),
+                    };
+                    let mut dir_oa = OBJECT_ATTRIBUTES {
+                        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                        RootDirectory: core::ptr::null_mut(),
+                        ObjectName: &raw mut dir_us,
+                        Attributes: nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
+                        SecurityDescriptor: tm_dir_sd.as_ptr().cast_mut().cast(),
+                        SecurityQualityOfService: core::ptr::null_mut(),
+                    };
+                    let mut dir_h = nk_ntabi::ob::Handle::NULL;
+                    let s_dir = crate::svc::nt::NtCreateDirectoryObject(
+                        &raw mut dir_h,
+                        0x000F_000F,
+                        &raw mut dir_oa,
+                    );
+                    let mut link_us = nk_ntabi::io::UNICODE_STRING {
+                        Length: (tm_link_name.len() * 2) as u16,
+                        MaximumLength: (tm_link_name.len() * 2) as u16,
+                        Buffer: tm_link_name.as_ptr().cast_mut(),
+                    };
+                    let mut tgt_us = nk_ntabi::io::UNICODE_STRING {
+                        Length: (tm_target_name.len() * 2) as u16,
+                        MaximumLength: (tm_target_name.len() * 2) as u16,
+                        Buffer: tm_target_name.as_ptr().cast_mut(),
+                    };
+                    let mut link_oa = OBJECT_ATTRIBUTES {
+                        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                        RootDirectory: core::ptr::null_mut(),
+                        ObjectName: &raw mut link_us,
+                        Attributes: nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
+                        SecurityDescriptor: core::ptr::null_mut(),
+                        SecurityQualityOfService: core::ptr::null_mut(),
+                    };
+                    let mut link_h = nk_ntabi::ob::Handle::NULL;
+                    let s_link = if s_dir == STATUS_SUCCESS {
+                        crate::svc::nt::NtCreateSymbolicLinkObject(
+                            &raw mut link_h,
+                            0x000F_0001,
+                            &raw mut link_oa,
+                            &raw mut tgt_us,
+                        )
+                    } else {
+                        s_dir
+                    };
                     crate::se::impersonate::set(
                         cur_thr,
                         Some(crate::se::impersonate::Impersonation {
@@ -4689,7 +4750,51 @@ nk_harden_ss_end:
                             copy_on_open: false,
                         }),
                     );
-                }
+                    let log_us_u = ubuf
+                        .wrapping_add(0x400)
+                        .cast::<nk_ntabi::io::UNICODE_STRING>();
+                    let log_buf_u = ubuf.wrapping_add(0x420).cast::<u16>();
+                    let tm_h_u = ubuf.wrapping_add(0x4E0).cast::<nk_ntabi::ob::Handle>();
+                    core::ptr::copy_nonoverlapping(
+                        tm_link_name.as_ptr(),
+                        log_buf_u,
+                        tm_link_name.len(),
+                    );
+                    log_us_u.write(nk_ntabi::io::UNICODE_STRING {
+                        Length: (tm_link_name.len() * 2) as u16,
+                        MaximumLength: (tm_link_name.len() * 2) as u16,
+                        Buffer: log_buf_u,
+                    });
+                    tm_h_u.write(nk_ntabi::ob::Handle::NULL);
+                    let s_tm = as_user_mode(|| {
+                        crate::svc::nt::NtCreateTransactionManager(
+                            tm_h_u,
+                            0x000F_003F,
+                            core::ptr::null(),
+                            log_us_u,
+                            0,
+                            0,
+                        )
+                    });
+                    let th = tm_h_u.read();
+                    if !th.is_null() {
+                        let _ = as_user_mode(|| crate::ps::NtClose(th));
+                    }
+                    if !link_h.is_null() {
+                        let _ = crate::ps::NtClose(link_h);
+                    }
+                    if !dir_h.is_null() {
+                        let _ = crate::ps::NtClose(dir_h);
+                    }
+                    (
+                        if s_dir == STATUS_SUCCESS {
+                            s_link
+                        } else {
+                            s_dir
+                        },
+                        s_tm,
+                    )
+                };
                 let prio_ptr = ubuf.wrapping_add(0x700).cast::<i32>();
                 let cls_ptr = ubuf.wrapping_add(0x708).cast::<[u8; 2]>();
                 let brk_ptr = ubuf.wrapping_add(0x710).cast::<u32>();
@@ -4737,6 +4842,14 @@ nk_harden_ss_end:
                     crate::se::impersonate::set(cur_thr, None);
                 }
                 drop(unpriv_tok);
+                if st_tm_setup != STATUS_SUCCESS {
+                    return Err("failed to create SYSTEM-only directory/link for TM log test");
+                }
+                if st_tm_unpriv != STATUS_ACCESS_DENIED {
+                    return Err(
+                        "unprivileged NtCreateTransactionManager opened restricted log path",
+                    );
+                }
                 if st_rt_thr != STATUS_PRIVILEGE_NOT_HELD {
                     return Err("SEC-4: unprivileged realtime ThreadPriority was not denied");
                 }

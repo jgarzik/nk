@@ -771,6 +771,10 @@ pub struct Extra {
     /// An open for kernel mode gives the System process's own name for
     /// the handle, not the kernel handle (no `OBJ_KERNEL_HANDLE`).
     pub process_handle: bool,
+    /// Always install the resulting handle in the private kernel handle table
+    /// even when `request.requestor_mode == USER_MODE` (for kernel-owned files
+    /// authorized on behalf of a Ring 3 caller, e.g. KTM log files).
+    pub force_kernel_handle: bool,
     /// Optional validated `FILE_FULL_EA_INFORMATION` buffer for `IRP_MJ_CREATE`
     /// (`Parameters.Create.EaLength` + `Irp->AssociatedIrp.SystemBuffer`).
     pub ea_buffer: Option<Vec<u8>>,
@@ -887,7 +891,8 @@ pub fn open_as(
     // dropping `ob` releases the creator reference. Without a handle that ends
     // the file: its type sends the driver the cleanup and the close.
     unsafe {
-        let kernel = request.requestor_mode == KERNEL_MODE && !extra.process_handle;
+        let kernel = extra.force_kernel_handle
+            || (request.requestor_mode == KERNEL_MODE && !extra.process_handle);
         // Marked as having had a handle before it has one: the handle's number
         // can be guessed, and from the moment it is in the table another thread
         // may close it and write the flags (`cleanup`).

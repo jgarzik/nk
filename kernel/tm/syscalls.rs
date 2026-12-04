@@ -162,7 +162,12 @@ pub fn create_transaction_manager(
     let log_name = log_file_name.capture_unicode_string()?;
     let guid = new_guid();
     let volatile = (create_options & TRANSACTION_MANAGER_VOLATILE) != 0 || log_name.is_empty();
-    let tm = create_tm(guid, log_name, volatile).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let log_file = if volatile {
+        None
+    } else {
+        Some(super::open_log_file(rq, &log_name)?)
+    };
+    let tm = create_tm(guid, log_name, volatile, log_file).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     finish_ktm_create(rq, tm, desired_access, oa.as_ref(), tm_handle, register_tm)
 }
 

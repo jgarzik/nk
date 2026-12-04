@@ -2504,6 +2504,12 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 core::ptr::null_mut(),
             )
         };
+        let close_ptm2 = || {
+            // SAFETY: `prm2_obj` is a live reference acquired above; called once on exit.
+            unsafe { object::dereference(prm2_obj.cast()) };
+            let _ = zw::ZwClose(prm2_h);
+            let _ = zw::ZwClose(ptm2_h);
+        };
         // SAFETY: live RM object.
         let _ = unsafe {
             tm::TmEnableCallbacks(prm2_obj.cast(), Some(persist_rm_cb), core::ptr::null_mut())
@@ -2517,10 +2523,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             || RECOVER_READONLY_LEAK.load(Ordering::Acquire) != 0
             || RECOVER_LAST_SEEN.load(Ordering::Acquire) != 1
         {
-            // SAFETY: release ref.
-            unsafe { object::dereference(prm2_obj.cast()) };
-            let _ = zw::ZwClose(prm2_h);
-            let _ = zw::ZwClose(ptm2_h);
+            close_ptm2();
             return Err("persistent KTM RM recovery notifications mismatch");
         }
 
@@ -2579,19 +2582,17 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             || RECOVER_COMMIT_MATCH.load(Ordering::Acquire) != 1
             || RECOVER_ROLLBACK_MATCH.load(Ordering::Acquire) != 1
         {
-            // SAFETY: release ref.
-            unsafe { object::dereference(prm2_obj.cast()) };
-            let _ = zw::ZwClose(prm2_h);
-            let _ = zw::ZwClose(ptm2_h);
+            close_ptm2();
             return Err(
                 "ZwRollforwardTransactionManager on online TM redelivered or corrupted state",
             );
         }
 
-        // Durability failure check: create & enlist TX_E on `ptm2_h`, then lock
-        // `C:\KTM.BLF` exclusively so the WAL Commit write fails with sharing
-        // violation. KTM must fail the commit without delivering COMMIT to the RM
-        // and without advancing `log_offset`.
+        // Durability failure check: create & enlist TX_E on `ptm2_h`, then
+        // force-dismount `C:` while `ptm2_h` still holds its WAL file handle
+        // open so the WAL Commit write fails with `STATUS_VOLUME_DISMOUNTED`.
+        // KTM must fail the commit without delivering COMMIT to the RM and
+        // without advancing `log_offset`.
         let mut tx_e = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         if !nt_success(unsafe {
@@ -2608,10 +2609,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 core::ptr::null(),
             )
         }) {
-            // SAFETY: release ref.
-            unsafe { object::dereference(prm2_obj.cast()) };
-            let _ = zw::ZwClose(prm2_h);
-            let _ = zw::ZwClose(ptm2_h);
+            close_ptm2();
             return Err("ZwCreateTransaction (TX_E) failed");
         }
         let mut tx_e_obj = core::ptr::null_mut();
@@ -2645,10 +2643,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         unsafe { object::dereference(tx_e_obj.cast()) };
         if !nt_success(st_en_e) {
             let _ = zw::ZwClose(tx_e);
-            // SAFETY: release ref.
-            unsafe { object::dereference(prm2_obj.cast()) };
-            let _ = zw::ZwClose(prm2_h);
-            let _ = zw::ZwClose(ptm2_h);
+            close_ptm2();
             return Err("TmCreateEnlistment (TX_E) failed");
         }
         let mut lsn_before_err = 0u64;
@@ -2662,22 +2657,33 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 &raw mut rec_ret,
             )
         };
-        let excl_req = OpenRequest {
-            desired_access: 0x8000_0000 | 0x0010_0000, // GENERIC_READ | SYNCHRONIZE
-            share_access: 0,                           // exclusive — blocks WAL open for write
-            disposition: 1,                            // FILE_OPEN
-            create_options: 0x40 | 0x20,
-            ..OpenRequest::new("\\??\\C:\\KTM.BLF")
+        let dismount_req = OpenRequest {
+            desired_access: 0x8000_0000 | 0x4000_0000 | 0x0010_0000, // GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE
+            share_access: 0x7,
+            disposition: 1,       // FILE_OPEN
+            create_options: 0x20, // FILE_SYNCHRONOUS_IO_NONALERT
+            ..OpenRequest::new("\\??\\C:")
         };
-        let (excl_h, _) = file::open(&excl_req).map_err(|_| {
+        let (dm_vol_h, _) = file::open(&dismount_req).map_err(|_| {
             let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(en_e));
             let _ = zw::ZwClose(tx_e);
-            // SAFETY: release ref.
-            unsafe { object::dereference(prm2_obj.cast()) };
-            let _ = zw::ZwClose(prm2_h);
-            let _ = zw::ZwClose(ptm2_h);
-            "exclusive open of C:\\KTM.BLF failed"
+            close_ptm2();
+            "open C: for durability-failure dismount failed"
         })?;
+        let _ = file::flush(dm_vol_h);
+        let dm_res = file::fs_control(
+            dm_vol_h,
+            0x0009_0020, /* FSCTL_DISMOUNT_VOLUME */
+            &[],
+            &mut [],
+        );
+        file::close(dm_vol_h);
+        if !matches!(dm_res, Ok(r) if nt_success(r.status)) {
+            let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(en_e));
+            let _ = zw::ZwClose(tx_e);
+            close_ptm2();
+            return Err("C: dismount for durability-failure test failed");
+        }
         COMMIT_DELIVERED.store(0, Ordering::Release);
         let st_commit_err = zw::ZwCommitTransaction(tx_e, 1);
         let commit_delivered = COMMIT_DELIVERED.load(Ordering::Acquire);
@@ -2712,13 +2718,9 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             Data3: u16::from_le_bytes(en_e_basic[6..8].try_into().unwrap_or([0; 2])),
             Data4: en_e_basic[8..16].try_into().unwrap_or([0; 8]),
         };
-        file::close(excl_h);
         let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(en_e));
         let _ = zw::ZwClose(tx_e);
-        // SAFETY: release ref.
-        unsafe { object::dereference(prm2_obj.cast()) };
-        let _ = zw::ZwClose(prm2_h);
-        let _ = zw::ZwClose(ptm2_h);
+        close_ptm2();
         if nt_success(st_commit_err) || commit_delivered != 0 || lsn_after_err != lsn_before_err {
             return Err("KTM delivered commit or advanced LSN despite WAL write failure");
         }
