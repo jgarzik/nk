@@ -385,7 +385,7 @@ pub unsafe extern "C" fn ExDeleteTimer(
             // that sees the mark hands the timer to a worker, whose
             // flush cannot finish, nor the timer go, while this
             // processor's DPCs are held off.
-            let old = irql::raise(irql::DISPATCH_LEVEL);
+            let _irql = irql::raise_to(irql::DISPATCH_LEVEL);
             state(timer).store(LAST_EXPIRY, Ordering::Release);
             // Full fence prevents store-load reordering between publishing
             // `LAST_EXPIRY` and checking `timer::pending`, pairing with `expired`.
@@ -395,7 +395,6 @@ pub unsafe extern "C" fn ExDeleteTimer(
             if !timer::pending(timer.cast()) {
                 retire_later(timer);
             }
-            irql::lower(old);
             return 0;
         }
         state(timer).store(DELETED, Ordering::Release);

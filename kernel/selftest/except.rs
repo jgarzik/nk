@@ -337,7 +337,7 @@ unsafe fn undo_region(_: *mut c_void) {
 /// `old` is the IRQL `through_kernel` raised from.
 unsafe fn undo_irql(old: *mut c_void) {
     note(UNDO | IRQL as u32);
-    arch::set_irql(old.addr() as u8);
+    irql::lower(old.addr() as u8);
 }
 
 /// # Safety
@@ -414,7 +414,7 @@ fn restored() -> Result<(), &'static str> {
     }
     if irql::current() != irql::PASSIVE_LEVEL {
         // Not left raised for the tests after this one.
-        arch::set_irql(irql::PASSIVE_LEVEL);
+        irql::lower(irql::PASSIVE_LEVEL);
         return Err("the IRQL the kernel frame raised was not put back");
     }
     if REFERENCES.swap(0, Ordering::Relaxed) != 0 {

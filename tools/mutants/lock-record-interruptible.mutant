@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: scenario
 file: kernel/ke/spinlock.rs
-replace:     let saved = arch::interrupts_off();
-with:     let saved = arch::interrupts_off(); arch::interrupts_restore(saved);
+replace:     let _irq = arch::InterruptsOff::new();
+with:     let _ = arch::InterruptsOff::new();

@@ -149,7 +149,8 @@ pub fn start_all(info: &BootInfo) -> Result<usize, &'static str> {
 /// up its tables, its PCR and its interrupt controller.
 pub fn ap_main(number: usize) -> ! {
     debug_assert_eq!(super::pcr::current_processor() as usize, number);
-    arch::set_irql(irql::PASSIVE_LEVEL);
+    // SAFETY: AP bootstrap completes at `PASSIVE_LEVEL` before entering idle loop.
+    unsafe { arch::set_irql(irql::PASSIVE_LEVEL) };
     time::start_cpu();
     // The stack this processor was started on becomes its idle thread's.
     if let Err(why) = thread::init_cpu(stack_of(number)) {

@@ -1173,7 +1173,8 @@ mod embedded_tests {
             queue_it(prepare(0, me, true), 0xA);
             let early = TRACE.load(Ordering::Acquire);
             // Lowered as WDK-built code lowers it, without a call.
-            arch::set_irql(old);
+            // SAFETY: selftest restoring saved IRQL after raising to `level`.
+            unsafe { arch::set_irql(old) };
             for _ in 0..20_000 {
                 if TRACE.load(Ordering::Acquire) != 0 {
                     break;

@@ -310,7 +310,8 @@ pub fn bugcheck_with(data: [usize; 5], why: fmt::Arguments<'_>) -> ! {
 /// Windows' screen does: a callback that goes wrong cannot lose it.
 fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
     // From here this processor is where it is, and nothing interrupts.
-    arch::set_irql(crate::ke::irql::HIGH_LEVEL);
+    // SAFETY: fatal bugcheck stop; raising to `HIGH_LEVEL` never returns.
+    unsafe { arch::set_irql(crate::ke::irql::HIGH_LEVEL) };
     let here = crate::ke::pcr::current_processor() + 1;
     match STOPPER.compare_exchange(0, here, Ordering::SeqCst, Ordering::SeqCst) {
         Ok(_) => {}

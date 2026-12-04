@@ -61,7 +61,8 @@ pub(super) fn set_irql(new: KIRQL, raising: bool) -> KIRQL {
     } else if !raising && new > old {
         crate::kd::verify(format_args!("IRQL lowered from {old} up to {new}"));
     }
-    crate::arch::set_irql(new);
+    // SAFETY: driver-facing `KeRaiseIrql`/`KeLowerIrql` already ran verify checks above.
+    unsafe { crate::arch::set_irql(new) };
     old
 }
 
@@ -117,12 +118,12 @@ pub unsafe extern "C" fn KeReleaseSpinLock(lock: *mut KSPIN_LOCK, new_irql: KIRQ
     set_irql(new_irql, false);
 }
 
-/// RAII guard for a Windows [`KSPIN_LOCK`] acquired via
-/// [`KeAcquireSpinLockRaiseToDpc`] and released via [`KeReleaseSpinLock`].
+/// RAII guard for a Windows [`KSPIN_LOCK`] backed by a LIFO-checked
+/// [`irql::Raised`] guard (`KE-9`).
 #[must_use = "dropping the guard immediately releases the spin lock"]
 pub struct KSpinLockGuard {
     lock: *mut KSPIN_LOCK,
-    old_irql: KIRQL,
+    _irql: irql::Raised,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
 
@@ -133,12 +134,12 @@ impl KSpinLockGuard {
     /// `lock` points to an initialized `KSPIN_LOCK` that outlives the guard.
     #[inline]
     pub unsafe fn acquire(lock: *mut KSPIN_LOCK) -> Self {
+        let _irql = irql::raise_to(irql::DISPATCH_LEVEL);
         // SAFETY: per the contract.
-        let old_irql = unsafe { KeAcquireSpinLockRaiseToDpc(lock) };
-        super::thread::guard_enter();
+        unsafe { acquire(lock) };
         Self {
             lock,
-            old_irql,
+            _irql,
             _not_send: core::marker::PhantomData,
         }
     }
@@ -147,9 +148,9 @@ impl KSpinLockGuard {
 impl Drop for KSpinLockGuard {
     #[inline]
     fn drop(&mut self) {
-        super::thread::guard_leave();
         // SAFETY: acquired in `Self::acquire` and outlives this guard.
-        unsafe { KeReleaseSpinLock(self.lock, self.old_irql) };
+        // Release the spinlock word BEFORE `_irql` drops and lowers IRQL.
+        unsafe { word(self.lock) }.store(0, Ordering::Release);
     }
 }
 
@@ -349,7 +350,7 @@ pub unsafe extern "C" fn KeAcquireInStackQueuedSpinLockForDpc(
 ) {
     let old = irql::current();
     if old < irql::DISPATCH_LEVEL {
-        crate::arch::set_irql(irql::DISPATCH_LEVEL);
+        let _ = irql::raise(irql::DISPATCH_LEVEL);
     }
     // SAFETY: per the contract.
     unsafe {
@@ -368,7 +369,7 @@ pub unsafe extern "C" fn KeReleaseInStackQueuedSpinLockForDpc(handle: *mut KLOCK
         let old = (&raw const (*handle).OldIrql).read();
         release_queued(handle);
         if old < irql::DISPATCH_LEVEL {
-            crate::arch::set_irql(old);
+            irql::lower(old);
         }
     }
 }

@@ -157,6 +157,7 @@ unsafe fn serve(interrupt: *mut KINTERRUPT) -> bool {
         let context = (&raw const (*interrupt).ServiceContext).read();
         let old = irql::current();
         if synchronize > old {
+            // SAFETY: raising to `SynchronizeIrql` around ISR dispatch; restored below.
             arch::set_irql(synchronize);
         }
         kspin::acquire(lock);
@@ -185,6 +186,7 @@ unsafe fn serve(interrupt: *mut KINTERRUPT) -> bool {
             != 0;
         kspin::word(lock).store(0, Ordering::Release);
         if synchronize > old {
+            // SAFETY: restoring ISR entry IRQL after releasing interrupt spinlock.
             arch::set_irql(old);
         }
         if claimed {

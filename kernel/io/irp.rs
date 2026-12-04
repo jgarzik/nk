@@ -1945,7 +1945,7 @@ static CANCEL_LOCK: AtomicBool = AtomicBool::new(false);
 pub unsafe extern "C" fn IoAcquireCancelSpinLock(irql: *mut u8) {
     let old = ke::irql::current();
     if old < ke::irql::DISPATCH_LEVEL {
-        crate::arch::set_irql(ke::irql::DISPATCH_LEVEL);
+        let _ = ke::irql::raise(ke::irql::DISPATCH_LEVEL);
     }
     while CANCEL_LOCK
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -1963,7 +1963,7 @@ pub extern "C" fn IoReleaseCancelSpinLock(irql: u8) {
     if !CANCEL_LOCK.swap(false, Ordering::Release) {
         kd::verify(format_args!("the cancel spin lock released while not held"));
     }
-    crate::arch::set_irql(irql);
+    ke::irql::lower(irql);
 }
 
 /// A request's cancel flag (`Irp->Cancel`), for reading and writing

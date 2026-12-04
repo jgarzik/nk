@@ -8,11 +8,14 @@ use super::thread::Dispatcher;
 use super::timer::Table;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use nk_ke::Held;
+use nk_ke::{Held, IrqlStack};
 
 pub struct PerCpu {
     /// The spin locks this processor holds.
     held: UnsafeCell<Held>,
+    /// LIFO stack of `DISPATCH_LEVEL`+ `ke::irql::Raised` guards held on this
+    /// processor (`KE-9`, `ARCH-15`).
+    irql_stack: UnsafeCell<IrqlStack<16>>,
     /// Clock interrupts this processor has taken.
     ticks: AtomicU64,
     /// Deferred procedure calls waiting to run here.
@@ -40,6 +43,7 @@ impl PerCpu {
     pub const fn new() -> Self {
         Self {
             held: UnsafeCell::new(Held::new()),
+            irql_stack: UnsafeCell::new(IrqlStack::new()),
             ticks: AtomicU64::new(0),
             dpcs: Queue::new(),
             timers: Table::new(),
@@ -92,6 +96,17 @@ impl PerCpu {
     pub unsafe fn held(&self) -> &mut Held {
         // SAFETY: per the contract, this is the only live reference.
         unsafe { &mut *self.held.get() }
+    }
+
+    /// This processor's LIFO stack of `DISPATCH_LEVEL`+ raised-IRQL guards.
+    ///
+    /// # Safety
+    /// Caller must run on this processor with interrupts masked (or at
+    /// `HIGH_LEVEL`) and drop the reference before interrupts can arrive.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn irql_stack(&self) -> &mut IrqlStack<16> {
+        // SAFETY: per the contract, this is the only live reference.
+        unsafe { &mut *self.irql_stack.get() }
     }
 
     /// Record entry into an NK Rust RAII spinlock guard on this processor.

@@ -49,7 +49,9 @@ pub fn strays() -> u32 {
 /// controller the interrupt is finished.
 pub fn dispatch(vector: u32, level: u8, eoi: impl FnOnce()) {
     let old = irql::current();
-    arch::set_irql(level);
+    // SAFETY: interrupt dispatch enters at the hardware vector's IRQL and
+    // restores `old` on return after EOI.
+    unsafe { arch::set_irql(level) };
     arch::enable_interrupts();
     let handler = HANDLERS
         .get(vector as usize)
@@ -82,7 +84,8 @@ pub fn dispatch(vector: u32, level: u8, eoi: impl FnOnce()) {
     // thread resumes here, inside the interrupt's frame on its own
     // stack, when it next runs.
     if old < irql::DISPATCH_LEVEL && super::thread::switch_wanted() {
-        arch::set_irql(irql::DISPATCH_LEVEL);
+        // SAFETY: preemption from interrupt return runs at `DISPATCH_LEVEL`.
+        unsafe { arch::set_irql(irql::DISPATCH_LEVEL) };
         arch::enable_interrupts();
         super::thread::preempt();
         arch::disable_interrupts();
@@ -94,7 +97,8 @@ pub fn dispatch(vector: u32, level: u8, eoi: impl FnOnce()) {
         // the moment the IRQL allows, and its end is the place above.
         arch::self_interrupt(arch::DPC.0);
     }
-    arch::set_irql(old);
+    // SAFETY: restoring interrupted context's IRQL with interrupts masked.
+    unsafe { arch::set_irql(old) };
 }
 
 // ---- tests --------------------------------------------------------------

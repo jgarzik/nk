@@ -378,8 +378,8 @@ unsafe impl Sync for RankedGuardedMutex {}
 #[must_use = "dropping the guard immediately releases the guarded mutex"]
 pub struct RankedGuardedMutexGuard<'a> {
     lock: &'a RankedGuardedMutex,
-    old_irql: u8,
     _mutex: core::mem::ManuallyDrop<crate::ke::mutex::FastMutexUnsafeGuard>,
+    _irql: crate::ke::irql::Raised,
 }
 
 impl RankedGuardedMutex {
@@ -414,7 +414,7 @@ impl RankedGuardedMutex {
                 self.mutex.get()
             ));
         }
-        let old_irql = crate::ke::irql::raise(nk_ntabi::pcr::APC_LEVEL);
+        let _irql = crate::ke::irql::raise_to(nk_ntabi::pcr::APC_LEVEL);
         let id = self.mutex.get().addr();
         enter_passive_rank(id, self.rank);
         // SAFETY: `mutex` was initialized by `init` and IRQL is `APC_LEVEL`.
@@ -422,8 +422,8 @@ impl RankedGuardedMutex {
             unsafe { crate::ke::mutex::FastMutexUnsafeGuard::acquire(self.mutex.get().cast()) };
         RankedGuardedMutexGuard {
             lock: self,
-            old_irql,
             _mutex: core::mem::ManuallyDrop::new(guard),
+            _irql,
         }
     }
 }
@@ -431,10 +431,9 @@ impl RankedGuardedMutex {
 impl Drop for RankedGuardedMutexGuard<'_> {
     fn drop(&mut self) {
         // SAFETY: dropped once here so the fast mutex releases BEFORE leaving
-        // the passive rank and lowering IRQL.
+        // the passive rank and dropping `_irql` to lower IRQL.
         unsafe { core::mem::ManuallyDrop::drop(&mut self._mutex) };
         leave_passive_rank(self.lock.mutex.get().addr());
-        crate::ke::irql::lower(self.old_irql);
     }
 }
 

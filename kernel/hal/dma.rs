@@ -829,7 +829,7 @@ unsafe fn build_offset(
 /// # Safety
 /// `old` is the IRQL to go back to, as a pointer-sized value.
 unsafe fn come_down(old: *mut c_void) {
-    crate::arch::set_irql(old as usize as u8);
+    irql::lower(old as usize as u8);
 }
 
 /// Call a driver's execution routine at `DISPATCH_LEVEL`, where the
@@ -840,7 +840,7 @@ unsafe fn come_down(old: *mut c_void) {
 unsafe fn execute(routine: usize, arguments: [usize; 4]) -> usize {
     let old = irql::current();
     if old < irql::DISPATCH_LEVEL {
-        crate::arch::set_irql(irql::DISPATCH_LEVEL);
+        let _ = irql::raise(irql::DISPATCH_LEVEL);
     }
     let guard = seh::Guard::Undo {
         undo: come_down,
@@ -848,7 +848,7 @@ unsafe fn execute(routine: usize, arguments: [usize; 4]) -> usize {
     };
     // SAFETY: per the contract.
     let result = unsafe { seh::call(routine, arguments, &guard) };
-    crate::arch::set_irql(old);
+    irql::lower(old);
     result
 }
 

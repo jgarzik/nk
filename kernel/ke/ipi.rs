@@ -173,18 +173,18 @@ pub unsafe extern "C" fn KeIpiGenericCall(
     }
     // On one processor from here to the end of the call. Snapshot the online
     // mask once so `waiting` and `call`'s target mask agree (KE-7).
-    arch::set_irql(irql::DISPATCH_LEVEL);
-    let mask = smp::online();
-    let packet = Broadcast {
-        function,
-        context,
-        caller: pcr::current_processor(),
-        waiting: AtomicU32::new(mask.count_ones()),
-        result: AtomicUsize::new(0),
-    };
-    call(mask, broadcast, core::ptr::from_ref(&packet) as usize);
-    arch::set_irql(old);
-    packet.result.load(Ordering::Acquire)
+    irql::at(irql::DISPATCH_LEVEL, || {
+        let mask = smp::online();
+        let packet = Broadcast {
+            function,
+            context,
+            caller: pcr::current_processor(),
+            waiting: AtomicU32::new(mask.count_ones()),
+            result: AtomicUsize::new(0),
+        };
+        call(mask, broadcast, core::ptr::from_ref(&packet) as usize);
+        packet.result.load(Ordering::Acquire)
+    })
 }
 
 // ---- tests --------------------------------------------------------------

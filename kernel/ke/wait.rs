@@ -318,7 +318,8 @@ pub unsafe fn wait_objects_as(
     if old > irql::DISPATCH_LEVEL {
         must_be_able_to_block(old);
     }
-    arch::set_irql(irql::DISPATCH_LEVEL);
+    // SAFETY: `wait` checked `old <= DISPATCH_LEVEL`; dispatcher wait loop runs at `DISPATCH_LEVEL`.
+    unsafe { arch::set_irql(irql::DISPATCH_LEVEL) };
     let me = thread::current();
     // SAFETY: the running thread.
     let register = unsafe { thread::wait_register(me) };
@@ -473,6 +474,8 @@ pub unsafe fn wait_objects_as(
                 // was. A wait entered above PASSIVE_LEVEL, ended by an
                 // APC queued as it began, just waits again.
                 if old == irql::PASSIVE_LEVEL {
+                    // Temporarily drop from `DISPATCH_LEVEL` to `APC_LEVEL` to
+                    // deliver a kernel APC inside the wait loop, then raise back.
                     arch::set_irql(nk_ntabi::pcr::APC_LEVEL);
                     super::apc::deliver();
                     arch::set_irql(irql::DISPATCH_LEVEL);
@@ -489,7 +492,8 @@ pub unsafe fn wait_objects_as(
     };
     // SAFETY: `me` is the running thread.
     unsafe { thread::set_wait_status(me, status) };
-    arch::set_irql(old);
+    // SAFETY: restoring IRQL saved on entry to `wait`.
+    unsafe { arch::set_irql(old) };
     status
 }
 
@@ -1556,7 +1560,9 @@ mod embedded_tests {
             _: *mut c_void,
         ) {
             if !lowered.is_null() {
-                arch::set_irql(irql::PASSIVE_LEVEL);
+                // SAFETY: negative test intentionally drops IRQL inside a DPC to
+                // verify the dispatcher still catches blocking in a DPC.
+                unsafe { arch::set_irql(irql::PASSIVE_LEVEL) };
             }
             wait_event(&EVENT, None);
         }

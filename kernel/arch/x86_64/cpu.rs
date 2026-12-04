@@ -464,7 +464,14 @@ pub fn irql() -> u8 {
 /// `nomem`: what is done at a raised IRQL (a lock's record, a
 /// processor's own state) must not be moved across the change by the
 /// compiler.
-pub fn set_irql(level: u8) {
+/// Set the current processor's hardware IRQL (`CR8`) without checking direction
+/// or guard ordering (`ARCH-15`).
+///
+/// # Safety
+/// Direct calls bypass `ke::irql`'s direction and LIFO guard checks; callers
+/// must use `ke::irql::{raise_to, at, raise, lower}` unless implementing the
+/// `ke` IRQL/dispatcher/wait core or fatal bugcheck stop.
+pub unsafe fn set_irql(level: u8) {
     // SAFETY: CR8 only holds the task priority; any value up to 15 is
     // valid.
     unsafe { core::arch::asm!("mov cr8, {}", in(reg) u64::from(level), options(nostack)) };

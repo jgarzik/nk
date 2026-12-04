@@ -411,10 +411,12 @@ impl Drop for CriticalRegionGuard {
     }
 }
 
-/// RAII guard for a `FAST_MUTEX` acquired via [`ExAcquireFastMutex`].
+/// RAII guard for a `FAST_MUTEX` backed by a LIFO-checked [`irql::Raised`]
+/// guard at `APC_LEVEL` (`KE-9`).
 #[must_use = "dropping the guard immediately releases the fast mutex"]
 pub struct FastMutexGuard {
     mutex: *mut FAST_MUTEX,
+    _irql: irql::Raised,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
 
@@ -426,11 +428,12 @@ impl FastMutexGuard {
     /// caller is at or below `APC_LEVEL`.
     #[inline]
     pub unsafe fn acquire(mutex: *mut FAST_MUTEX) -> Self {
-        // SAFETY: per the contract.
-        unsafe { ExAcquireFastMutex(mutex) };
-        thread::guard_enter();
+        let _irql = irql::raise_to(APC_LEVEL);
+        // SAFETY: per the contract; IRQL is now `APC_LEVEL`.
+        unsafe { ExAcquireFastMutexUnsafe(mutex) };
         Self {
             mutex,
+            _irql,
             _not_send: core::marker::PhantomData,
         }
     }
@@ -439,9 +442,9 @@ impl FastMutexGuard {
 impl Drop for FastMutexGuard {
     #[inline]
     fn drop(&mut self) {
-        thread::guard_leave();
-        // SAFETY: acquired in `Self::acquire` and outlives this guard.
-        unsafe { ExReleaseFastMutex(self.mutex) };
+        // SAFETY: acquired in `Self::acquire` and outlives this guard;
+        // releases mutex BEFORE `_irql` drops and restores prior IRQL.
+        unsafe { ExReleaseFastMutexUnsafe(self.mutex) };
     }
 }
 
@@ -571,7 +574,9 @@ pub unsafe extern "C" fn ExAcquireFastMutex(mutex: *mut FAST_MUTEX) {
     if old > APC_LEVEL {
         crate::kd::verify(format_args!("a fast mutex acquired at IRQL {old}"));
     }
-    arch::set_irql(APC_LEVEL.max(old));
+    // SAFETY: driver-facing `ExAcquireFastMutex`/`ExTryToAcquireFastMutex`
+    // raises to `APC_LEVEL` (or keeps higher).
+    unsafe { arch::set_irql(APC_LEVEL.max(old)) };
     // SAFETY: per the contract. The old level is the holder's to keep:
     // written only once the mutex is held.
     unsafe {
@@ -587,7 +592,9 @@ pub unsafe extern "C" fn ExAcquireFastMutex(mutex: *mut FAST_MUTEX) {
 /// As `ExAcquireFastMutex`.
 pub unsafe extern "C" fn ExTryToAcquireFastMutex(mutex: *mut FAST_MUTEX) -> u8 {
     let old = irql::current();
-    arch::set_irql(APC_LEVEL.max(old));
+    // SAFETY: driver-facing `ExAcquireFastMutex`/`ExTryToAcquireFastMutex`
+    // raises to `APC_LEVEL` (or keeps higher).
+    unsafe { arch::set_irql(APC_LEVEL.max(old)) };
     // SAFETY: per the contract.
     unsafe {
         let got = count(mutex)

@@ -329,12 +329,10 @@ pub fn held_depth() -> usize {
 /// not yet whole. Masking interrupts costs less than raising the IRQL to
 /// `HIGH_LEVEL` and back, and keeps them out as surely.
 fn held<R>(update: impl FnOnce(&mut nk_ke::Held) -> R) -> R {
-    let saved = arch::interrupts_off();
+    let _irq = arch::InterruptsOff::new();
     // SAFETY: with interrupts off nothing else runs on this processor,
     // and the reference ends with the closure.
-    let result = update(unsafe { arch::percpu().held() });
-    arch::interrupts_restore(saved);
-    result
+    update(unsafe { arch::percpu().held() })
 }
 
 /// Raise to the level of `rank` and enter the lock `id` in the record:
@@ -459,6 +457,9 @@ pub struct Guard<'a, T> {
     lock: &'a SpinLock<T>,
     /// The IRQL to return to.
     old_irql: u8,
+    /// Per-CPU `ke::irql::Raised` stack depth at acquisition, checked on drop
+    /// to enforce strict LIFO nesting between `SpinLock` and `irql::Raised` (`KE-9`).
+    irql_depth: u8,
     /// `!Send` (`KE-5`): a spinlock guard raises IRQL on the acquiring CPU and
     /// must be dropped on the same CPU.
     _not_send: core::marker::PhantomData<*mut ()>,
@@ -486,10 +487,12 @@ impl<T> SpinLock<T> {
 
     pub fn lock(&self) -> Guard<'_, T> {
         let old_irql = acquire(&self.lock, self.id(), self.rank);
+        let irql_depth = irql::cpu_stack_depth();
         arch::percpu().spin_guard_enter();
         Guard {
             lock: self,
             old_irql,
+            irql_depth,
             _not_send: core::marker::PhantomData,
         }
     }
@@ -497,10 +500,12 @@ impl<T> SpinLock<T> {
     /// Take the lock only if immediately uncontended; never spins.
     pub fn try_lock(&self) -> Option<Guard<'_, T>> {
         try_acquire(&self.lock, self.id(), self.rank).map(|old_irql| {
+            let irql_depth = irql::cpu_stack_depth();
             arch::percpu().spin_guard_enter();
             Guard {
                 lock: self,
                 old_irql,
+                irql_depth,
                 _not_send: core::marker::PhantomData,
             }
         })
@@ -509,7 +514,8 @@ impl<T> SpinLock<T> {
     /// Take the lock even if it is held, checking nothing. For the path
     /// that stops the system only: the holder will never run again.
     pub fn force_lock(&self) -> Forced<'_, T> {
-        arch::set_irql(irql::HIGH_LEVEL);
+        // SAFETY: fatal bugcheck path; the processor will not return.
+        unsafe { arch::set_irql(irql::HIGH_LEVEL) };
         self.lock.force();
         Forced(self)
     }
@@ -550,6 +556,9 @@ impl<T> DerefMut for Guard<'_, T> {
 
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
+        if irql::cpu_stack_depth() != self.irql_depth {
+            irql::violation(nk_ke::Violation::NotInnermost);
+        }
         arch::percpu().spin_guard_leave();
         release(&self.lock.lock, self.lock.id(), self.old_irql);
     }

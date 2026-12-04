@@ -190,7 +190,8 @@ extern "C" fn drain(queue: usize) {
         let level = irql::current();
         if level != irql::DISPATCH_LEVEL {
             crate::kd::verify(format_args!("a DPC routine returned at IRQL {level}"));
-            arch::set_irql(irql::DISPATCH_LEVEL);
+            // SAFETY: DPC runner ensures `DISPATCH_LEVEL` before next DPC.
+            unsafe { arch::set_irql(irql::DISPATCH_LEVEL) };
         }
     }
 }
@@ -629,11 +630,9 @@ pub unsafe extern "C" fn KeInsertQueueDpc(
     system_argument2: *mut c_void,
 ) -> u8 {
     // Stay on one processor from choosing its queue to asking for its
-    // interrupt.
-    let old = irql::current();
-    if old < irql::DISPATCH_LEVEL {
-        arch::set_irql(irql::DISPATCH_LEVEL);
-    }
+    // interrupt (may already be above `DISPATCH_LEVEL` when called from an ISR).
+    let _irql =
+        (irql::current() < irql::DISPATCH_LEVEL).then(|| irql::raise_to(irql::DISPATCH_LEVEL));
     let here = super::pcr::current_processor();
     // SAFETY: per the contract.
     let number = unsafe { AtomicU16::from_ptr(&raw mut (*dpc).Number).load(Ordering::Acquire) };
@@ -685,8 +684,9 @@ pub unsafe extern "C" fn KeInsertQueueDpc(
             arch::interrupt_processor(target as usize, arch::DPC.0);
         }
     }
-    // If this lowers the IRQL below DISPATCH_LEVEL the DPC runs here.
-    arch::set_irql(old);
+    // Dropping `_irql` restores the prior IRQL (if it drops below `DISPATCH_LEVEL`,
+    // the self-interrupt DPC runs here).
+    drop(_irql);
     u8::from(queued)
 }
 
