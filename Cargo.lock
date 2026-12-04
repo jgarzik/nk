@@ -33,6 +33,7 @@ name = "nk-cm"
 version = "0.10.0"
 dependencies = [
  "nk-rtl",
+ "nk-se",
 ]
 
 [[package]]

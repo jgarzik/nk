@@ -54,6 +54,9 @@ fn copy(
     charge_bytes(byte_budget, class.len())?;
     hive.set_class(key, class)?;
     let security = regf.security(node)?;
+    if !security.is_empty() && nk_se::parse_relative(security).is_none() {
+        return Err(RegfError::BadCell.into());
+    }
     charge_bytes(byte_budget, security.len())?;
     hive.set_security(key, security)?;
     hive.set_last_write(key, node.last_write)?;
@@ -210,7 +213,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "System class=[] time=0x0 sd=[1, 0, 4, 128, 9, 9] link=false \
+                "System class=[] time=0x0 sd=[1, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] link=false \
                  =1:[] one=3:[1] two=3:[1, 2] three=3:[1, 2, 3] dword=4:[120, 86, 52, 18] \
                  text=1:[114, 0, 101, 0, 103, 0, 102, 0, 0, 0] big=3:40000 bytes \
                  Знач=3:[1, 2, 3, 4, 5]",
@@ -262,7 +265,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "System class=[] time=0x0 sd=[1, 0, 4, 128, 9, 9] link=false \
+                "System class=[] time=0x0 sd=[1, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] link=false \
                  TWO=3:[1, 2] mine=3:[5] =1:[] one=3:[1] three=3:[1, 2, 3] \
                  dword=4:[120, 86, 52, 18] \
                  text=1:[114, 0, 101, 0, 103, 0, 102, 0, 0, 0] big=3:40000 bytes \
@@ -489,6 +492,20 @@ mod tests {
         // Repeat the same 8 KiB value 32 times in one value list -> 256 KiB from a ~12 KiB hive.
         let vals = [val; 32];
         writer.values(root, &vals);
+        let file = writer.finish(root);
+
+        let (mut hive, system) = tree();
+        assert_eq!(
+            import_file(&mut hive, system, &file),
+            Err(ImportError::File(RegfError::BadCell))
+        );
+    }
+
+    #[test]
+    fn corrupt_sk_security_descriptor_is_refused() {
+        let mut writer = Writer::new();
+        let root = writer.key(NIL, "R", true);
+        writer.security(root, &[1, 0, 4, 0x80, 9, 9]);
         let file = writer.finish(root);
 
         let (mut hive, system) = tree();

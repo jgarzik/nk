@@ -131,7 +131,12 @@ fn a_hive_is_walked_key_by_key() {
         ]
     );
     let root = &found[0];
-    assert_eq!(root.security, [1, 0, 4, 0x80, 9, 9]);
+    assert_eq!(
+        root.security,
+        [
+            1, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]
+    );
     assert_eq!((root.flags, root.time, &root.class[..]), (0x20, 0, &[][..]));
     let values: Vec<(&str, u32, &[u8])> = root
         .values

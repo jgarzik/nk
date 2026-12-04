@@ -1487,7 +1487,26 @@ fn create_below_id(
                 }
                 cur = parent;
             }
-            let parent_parts = parent_sd_slice.and_then(nk_se::parse_relative);
+            let parent_parts = match parent_sd_slice {
+                None => None,
+                Some(raw) => match nk_se::parse_relative(raw) {
+                    Some(parts) => Some(parts),
+                    None => {
+                        // A non-empty ancestor SD that fails parsing must fail
+                        // closed for UserMode callers (unless SeRestorePrivilege
+                        // backup/restore bypass applies).
+                        if crate::svc::capture::is_user(mode)
+                            && (backup_restore_rights(options, KEY_CREATE_SUB_KEY, mode, Some(tok))
+                                & KEY_CREATE_SUB_KEY)
+                                == 0
+                        {
+                            let _ = hive.delete(key);
+                            return Err(STATUS_ACCESS_DENIED);
+                        }
+                        None
+                    }
+                },
+            };
             // SAFETY: `KEY_TYPE.generic_mapping()` is a static `GENERIC_MAPPING`.
             let mapping = unsafe {
                 let gm = object::KEY_TYPE.generic_mapping().read();
@@ -2194,9 +2213,45 @@ mod embedded_tests {
         let root = build(&mut hive, None, &laid, false, None)?;
         let path = wide("Machine\\System\\CurrentControlSet\\NkOverlay");
         match hive.open(root, &path) {
-            Ok(_) => Ok(()),
-            Err(_) => Err("an overlay's control set is not the current one"),
+            Ok(_) => {}
+            Err(_) => return Err("an overlay's control set is not the current one"),
         }
+        // Unparsable ancestor SD must fail closed (STATUS_ACCESS_DENIED) for
+        // UserMode subkey creation rather than skipping the access check.
+        let parent_id = {
+            let mut live = HIVE.lock();
+            let root_id = live.root().map_err(|_| "live hive has no root")?;
+            let (p, _) = live
+                .create(root_id, &wide("NkCorruptParentSdTest"))
+                .map_err(|_| "failed to create corrupt-SD test parent key")?;
+            live.set_security(p, &[1, 0, 4, 0x80, 9, 9])
+                .map_err(|_| "failed to set corrupt SD on test parent key")?;
+            p
+        };
+        let anon_tok = nk_se::token::Token::anonymous();
+        let create_res = create_below_id(
+            parent_id,
+            &wide("Child"),
+            0,
+            &[],
+            Ok(None),
+            Some(&anon_tok),
+            nk_ntabi::io::USER_MODE,
+        );
+        {
+            let mut live = HIVE.lock();
+            if let Ok((child_id, _, _)) = create_res {
+                live.closed(child_id);
+                let _ = live.delete(child_id);
+            }
+            let _ = live.delete(parent_id);
+        }
+        if create_res.err() != Some(STATUS_ACCESS_DENIED) {
+            return Err(
+                "UserMode subkey creation under unparsable ancestor SD did not fail closed",
+            );
+        }
+        Ok(())
     }
 }
 #[cfg(feature = "selftest")]
