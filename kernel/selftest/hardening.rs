@@ -4894,11 +4894,27 @@ nk_harden_ss_end:
                 let prio_ptr = ubuf.wrapping_add(0x700).cast::<i32>();
                 let cls_ptr = ubuf.wrapping_add(0x708).cast::<[u8; 2]>();
                 let brk_ptr = ubuf.wrapping_add(0x710).cast::<u32>();
+                let po_log_ptr = ubuf.wrapping_add(0x718).cast::<[u32; 2]>();
                 // SAFETY: mapped writable user buffer.
-                unsafe {
+                let st_po_log = unsafe {
                     prio_ptr.write(20); // Realtime thread priority
                     cls_ptr.write([0, 4]); // Realtime process priority class
                     brk_ptr.write(1);
+                    po_log_ptr.write([0xDEAD_BEEF, 1]);
+                    as_user_mode(|| {
+                        crate::svc::nt::NtPowerInformation(
+                            24, // SystemPowerLoggingEntry
+                            po_log_ptr.cast(),
+                            8,
+                            core::ptr::null_mut(),
+                            0,
+                        )
+                    })
+                };
+                if st_po_log != STATUS_ACCESS_DENIED {
+                    return Err(
+                        "unprivileged UserMode NtPowerInformation(SystemPowerLoggingEntry) was not denied",
+                    );
                 }
                 let st_rt_thr = as_user_mode(|| {
                     // SAFETY: `prio_ptr` is mapped user memory.
