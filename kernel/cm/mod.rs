@@ -2087,26 +2087,40 @@ pub(crate) fn query_multiple_value_key<'s>(
     }
 
     let key = held.key();
-    let mut packed = Vec::new();
-    {
+    let (needed, packed) = {
         let hive = HIVE.read();
-        for (i, n) in names.iter().enumerate() {
-            let (_, kind, data) = hive.value(key, n).map_err(status)?;
-            while !packed.len().is_multiple_of(4) {
-                packed.push(0);
-            }
-            entries[i].DataOffset = packed.len() as u32;
-            entries[i].DataLength = data.len() as u32;
-            entries[i].Type = kind;
-            packed.extend_from_slice(data);
+        let mut needed: usize = 0;
+        for n in &names {
+            let (_, _, data) = hive.value(key, n).map_err(status)?;
+            let aligned = needed
+                .checked_next_multiple_of(4)
+                .ok_or(STATUS_BUFFER_OVERFLOW)?;
+            needed = aligned
+                .checked_add(data.len())
+                .ok_or(STATUS_BUFFER_OVERFLOW)?;
         }
-    }
+        if needed > buf_cap {
+            (needed, None)
+        } else {
+            let mut packed = crate::rt::try_vec_with_capacity::<u8>(needed)?;
+            for (i, n) in names.iter().enumerate() {
+                let (_, kind, data) = hive.value(key, n).map_err(status)?;
+                while !packed.len().is_multiple_of(4) {
+                    packed.push(0);
+                }
+                entries[i].DataOffset = packed.len() as u32;
+                entries[i].DataLength = data.len() as u32;
+                entries[i].Type = kind;
+                packed.extend_from_slice(data);
+            }
+            (needed, Some(packed))
+        }
+    };
 
-    let needed = packed.len();
-    required_buffer_length.write_opt(needed as u32)?;
-    if needed > buf_cap {
+    required_buffer_length.write_opt(u32::try_from(needed).unwrap_or(u32::MAX))?;
+    let Some(packed) = packed else {
         return Ok(STATUS_BUFFER_OVERFLOW);
-    }
+    };
     if needed != 0 && !value_buffer.is_null() {
         value_buffer.copy_from_slice(&packed)?;
     }

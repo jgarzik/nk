@@ -4951,6 +4951,131 @@ nk_harden_ss_end:
                             "ARCH-3: NtWaitForMultipleObjects under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
                         );
                     }
+
+                    // (e) CM: `NtQueryMultipleValueKey` must size without allocating
+                    //     when the output buffer is too small, and allocate fallibly
+                    //     when packing data.
+                    {
+                        let key_path: alloc::vec::Vec<u16> =
+                            "\\Registry\\Machine\\Software\\NkQmvkOom"
+                                .encode_utf16()
+                                .collect();
+                        let val_name: [u16; 1] = [u16::from(b'V')];
+                        let k_us = ubuf
+                            .wrapping_add(0x400)
+                            .cast::<nk_ntabi::io::UNICODE_STRING>();
+                        let k_buf = ubuf.wrapping_add(0x420).cast::<u16>();
+                        let k_oa = ubuf.wrapping_add(0x4A0).cast::<OBJECT_ATTRIBUTES>();
+                        let k_h = ubuf.wrapping_add(0x4E0).cast::<nk_ntabi::ob::Handle>();
+                        let v_us = ubuf
+                            .wrapping_add(0x500)
+                            .cast::<nk_ntabi::io::UNICODE_STRING>();
+                        let v_buf = ubuf.wrapping_add(0x520).cast::<u16>();
+                        let v_data = ubuf.wrapping_add(0x540);
+                        let entries_ptr = ubuf
+                            .wrapping_add(0x700)
+                            .cast::<nk_ntabi::cm::KEY_VALUE_ENTRY>();
+                        let out_data = ubuf.wrapping_add(0x800);
+                        let len_ptr = ubuf.wrapping_add(0x4E8).cast::<u32>();
+                        let req_ptr = ubuf.wrapping_add(0x4EC).cast::<u32>();
+                        // SAFETY: `ubuf` is mapped writable user memory (4 KiB); every
+                        // sub-range above is disjoint and fits well inside `[0x400..0xB00)`.
+                        let qmvk_res: Result<(), &'static str> = unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                key_path.as_ptr(),
+                                k_buf,
+                                key_path.len(),
+                            );
+                            k_us.write(nk_ntabi::io::UNICODE_STRING {
+                                Length: (key_path.len() * 2) as u16,
+                                MaximumLength: (key_path.len() * 2) as u16,
+                                Buffer: k_buf,
+                            });
+                            k_oa.write(OBJECT_ATTRIBUTES {
+                                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                                RootDirectory: core::ptr::null_mut(),
+                                ObjectName: k_us,
+                                Attributes: nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
+                                SecurityDescriptor: core::ptr::null_mut(),
+                                SecurityQualityOfService: core::ptr::null_mut(),
+                            });
+                            let st_ck = as_user_mode(|| {
+                                crate::svc::nt::NtCreateKey(
+                                    k_h,
+                                    0x000F_003F,
+                                    k_oa,
+                                    0,
+                                    core::ptr::null(),
+                                    0,
+                                    core::ptr::null_mut(),
+                                )
+                            });
+                            if st_ck != STATUS_SUCCESS {
+                                return Err("NtCreateKey for QMVK OOM test failed");
+                            }
+                            let kh = k_h.read();
+                            v_buf.write(val_name[0]);
+                            v_us.write(nk_ntabi::io::UNICODE_STRING {
+                                Length: 2,
+                                MaximumLength: 2,
+                                Buffer: v_buf,
+                            });
+                            core::ptr::write_bytes(v_data, 0x5A, 256);
+                            let st_sv = as_user_mode(|| {
+                                crate::svc::nt::NtSetValueKey(kh, v_us, 0, 3, v_data.cast(), 256)
+                            });
+                            let mut err = (st_sv != STATUS_SUCCESS)
+                                .then_some("NtSetValueKey for QMVK OOM test failed");
+                            for i in 0..2usize {
+                                entries_ptr.add(i).write(nk_ntabi::cm::KEY_VALUE_ENTRY {
+                                    ValueName: v_us.cast(),
+                                    DataLength: 0,
+                                    DataOffset: 0,
+                                    Type: 0,
+                                    _pad: 0,
+                                });
+                            }
+                            if err.is_none() {
+                                for &(cap, ok_status) in &[
+                                    (0u32, nk_ntabi::status::STATUS_BUFFER_OVERFLOW),
+                                    (512u32, STATUS_SUCCESS),
+                                ] {
+                                    for k in 1..=10u32 {
+                                        len_ptr.write(cap);
+                                        req_ptr.write(0);
+                                        crate::testhooks::watch(k);
+                                        let st = as_user_mode(|| {
+                                            crate::svc::nt::NtQueryMultipleValueKey(
+                                                kh,
+                                                entries_ptr.cast(),
+                                                2,
+                                                out_data.cast(),
+                                                len_ptr,
+                                                req_ptr,
+                                            )
+                                        });
+                                        let _ = crate::testhooks::unwatch();
+                                        if st != ok_status && st != STATUS_INSUFFICIENT_RESOURCES {
+                                            err = Some(
+                                                "NtQueryMultipleValueKey OOM returned unexpected status",
+                                            );
+                                            break;
+                                        }
+                                    }
+                                    if err.is_some() {
+                                        break;
+                                    }
+                                }
+                            }
+                            let _ = as_user_mode(|| crate::svc::nt::NtDeleteKey(kh));
+                            let _ = as_user_mode(|| crate::ps::NtClose(kh));
+                            match err {
+                                Some(e) => Err(e),
+                                None => Ok(()),
+                            }
+                        };
+                        qmvk_res?;
+                    }
                 }
             }
 
