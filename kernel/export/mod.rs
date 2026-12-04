@@ -282,11 +282,21 @@ pub fn absent_lookups() -> usize {
 /// plus any kernel exports bound by ordinal (`#<ordinal>`).
 pub fn print_all() {
     for e in all() {
-        kprintln!("NK-EXPORT {} {} {}", e.module, e.name, e.state.name());
+        crate::kd::print_serial(format_args!(
+            "NK-EXPORT {} {} {}\n",
+            e.module,
+            e.name,
+            e.state.name()
+        ));
     }
     for &(ordinal, target) in BY_ORDINAL {
         if let Some(e) = all().find(|e| e.name == target) {
-            kprintln!("NK-EXPORT {} #{} {}", e.module, ordinal, e.state.name());
+            crate::kd::print_serial(format_args!(
+                "NK-EXPORT {} #{} {}\n",
+                e.module,
+                ordinal,
+                e.state.name()
+            ));
         }
     }
 }

@@ -1,15 +1,22 @@
-//! Diagnostics: the serial console and the panic path.
+//! Diagnostics: the multi-sink console hub (UART + GOP framebuffer) and the panic path.
 
+pub mod console;
 pub mod debugger;
+pub mod fbcon;
 pub mod variables;
 
 use crate::arch::{self, Uart};
 use crate::ke::{Rank, SpinLock};
+use alloc::boxed::Box;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
 
-static CONSOLE: SpinLock<Option<Uart>> = SpinLock::new(Rank::Console, None);
+static CONSOLE: SpinLock<console::ConsoleHub> =
+    SpinLock::new(Rank::Console, console::ConsoleHub::new());
+
+/// GOP framebuffer console policy parsed from `fbcon=on|off` (default: auto).
+static FBCON_MODE: AtomicU8 = AtomicU8::new(fbcon::Mode::Auto as u8);
 
 /// When `bugcheck=halt` is passed on the kernel command line (for bare-metal
 /// debugging, BOOT-2), fatal stops halt with the screen/serial preserved
@@ -27,9 +34,15 @@ pub fn strict_svc() -> bool {
 }
 
 pub fn console_init(info: &BootInfo) {
-    *CONSOLE.lock() = Uart::new(info);
+    if let Some(uart) = Uart::new(info) {
+        CONSOLE.lock().set_uart(uart);
+    }
     variables::init(info);
     BUGCHECK_HALT.store(info.option("bugcheck") == Some("halt"), Ordering::Relaxed);
+    FBCON_MODE.store(
+        fbcon::Mode::parse(info.option("fbcon")) as u8,
+        Ordering::Relaxed,
+    );
     STRICT_SVC.store(info.option("strict-svc") == Some("on"), Ordering::Relaxed);
     DEBUGGER.store(info.option("debug") == Some("on"), Ordering::Relaxed);
     let traced = |what| {
@@ -158,18 +171,70 @@ pub fn breakpoint(address: u64) -> bool {
     false
 }
 
-struct Writer<'a>(&'a Uart);
-
-impl fmt::Write for Writer<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        for b in s.bytes() {
-            if b == b'\n' {
-                self.0.put(b'\r');
-            }
-            self.0.put(b);
-        }
-        Ok(())
+/// Attach the early UEFI GOP linear framebuffer sink to [`CONSOLE`] once
+/// `mm::map` is available. Auto-enables when no boot UART is present, or when
+/// `fbcon=on` is requested; also attaches in bugcheck-only mode when
+/// `bugcheck=halt` is set (unless `fbcon=off`).
+pub fn init_framebuffer() {
+    let mode = fbcon::Mode::from_u8(FBCON_MODE.load(Ordering::Relaxed));
+    if mode == fbcon::Mode::Off {
+        CONSOLE.lock().close_early_log();
+        return;
     }
+    let Some(fb) = crate::ex::bootgfx::framebuffer() else {
+        CONSOLE.lock().close_early_log();
+        return;
+    };
+    let has_uart = CONSOLE.lock().has_uart();
+    let normal_enabled = mode == fbcon::Mode::On || !has_uart;
+    let bugcheck_enabled = normal_enabled || BUGCHECK_HALT.load(Ordering::Relaxed);
+    if !normal_enabled && !bugcheck_enabled {
+        CONSOLE.lock().close_early_log();
+        return;
+    }
+    let Some(sink) = fbcon::FbSink::create(fb, normal_enabled, bugcheck_enabled) else {
+        CONSOLE.lock().close_early_log();
+        print(format_args!(
+            "kd: gop fbcon unavailable (map/geometry failed for {}x{} stride={} phys={:#x})\n",
+            fb.width, fb.height, fb.stride, fb.phys
+        ));
+        return;
+    };
+    let (cols, rows) = (sink.cols(), sink.rows());
+    let (base, total_pixels) = sink.mapped_ptr();
+    let boxed: Box<dyn console::ConsoleSink> = Box::new(sink);
+    let attached = CONSOLE.lock().attach_with_early_replay(boxed);
+    match attached {
+        Ok(()) => {
+            fbcon::mark_attached(base, total_pixels);
+            print(format_args!(
+                "kd: gop fbcon attached ({cols}x{rows}, mode={}, uart={})\n",
+                if normal_enabled {
+                    "active"
+                } else {
+                    "bugcheck-only"
+                },
+                if has_uart { "yes" } else { "no" },
+            ));
+        }
+        Err(_unused) => {
+            CONSOLE.lock().close_early_log();
+            print(format_args!(
+                "kd: gop fbcon failed to attach: console hub full\n"
+            ));
+        }
+    }
+}
+
+/// Synchronously notify attached console sinks that a display driver claimed
+/// (`owned == true`) or released (`owned == false`) the boot framebuffer.
+pub fn on_display_ownership_change(owned: bool) {
+    CONSOLE.lock().on_display_ownership_change(owned);
+}
+
+#[allow(dead_code)]
+pub(crate) fn fb_stats() -> Option<(u64, u64)> {
+    CONSOLE.lock().fb_stats()
 }
 
 pub fn print(args: fmt::Arguments<'_>) {
@@ -178,17 +243,22 @@ pub fn print(args: fmt::Arguments<'_>) {
     if stopping_here() {
         return print_forced(args);
     }
-    if let Some(uart) = CONSOLE.lock().as_ref() {
-        let _ = fmt::Write::write_fmt(&mut Writer(uart), args);
+    CONSOLE.lock().write_fmt(args);
+}
+
+/// Emit high-volume machine-parsed lines (`NK-EXPORT` / `NK-SVC`) to the UART
+/// sink only, avoiding flooding the GOP framebuffer at `HIGH_LEVEL`.
+pub fn print_serial(args: fmt::Arguments<'_>) {
+    if stopping_here() {
+        return print_forced(args);
     }
+    CONSOLE.lock().write_fmt_uart_only(args);
 }
 
 /// Print on the way to stopping the system: the error may have struck
 /// while printing, so the console is taken anyway.
 fn print_forced(args: fmt::Arguments<'_>) {
-    if let Some(uart) = CONSOLE.force_lock().as_ref() {
-        let _ = fmt::Write::write_fmt(&mut Writer(uart), args);
-    }
+    CONSOLE.force_lock().write_fmt_forced(args);
 }
 
 /// Print a line on the diagnostic console.
@@ -246,8 +316,11 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
         Ok(_) => {}
         // A second error on the processor that is stopping the system,
         // in a bugcheck callback for one: the first is reported already,
-        // and nothing more is called.
+        // and nothing more is called. Calling `on_bugcheck_forced()` is
+        // idempotent and fault-safe, ensuring a secondary error before reclaim
+        // still reaches GOP while a VRAM fault inside reclaim skips GOP.
         Err(stopper) if stopper == here => {
+            CONSOLE.force_lock().on_bugcheck_forced();
             print_forced(format_args!("\na second error while stopping: {why}\n"));
             if BUGCHECK_HALT.load(Ordering::Relaxed) {
                 halt()
@@ -279,6 +352,7 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
     if let Some(data) = data {
         crate::ke::bugcheck::record(data);
     }
+    CONSOLE.force_lock().on_bugcheck_forced();
     print_forced(format_args!("\nBUGCHECK: {why}\n"));
     dump_fatal_stack();
     // SAFETY: this processor alone runs, at HIGH_LEVEL, and gets here
@@ -379,7 +453,7 @@ pub fn halt() -> ! {
 
 // ---- NT debug / native console system services (`ARCH-C4`) ------------------
 
-/// `NtDisplayString`: print a native user-mode UTF-16 message to the serial console.
+/// `NtDisplayString`: print a native user-mode UTF-16 message to the diagnostic console.
 pub fn display_string(
     string: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
 ) -> nk_ntabi::status::NTSTATUS {
@@ -397,7 +471,7 @@ pub fn display_string(
     nk_ntabi::status::STATUS_SUCCESS
 }
 
-/// `NtDrawText`: draw native boot-time text (routed to serial console via `display_string`).
+/// `NtDrawText`: draw native boot-time text (routed to the diagnostic console via `display_string`).
 pub fn draw_text(
     text: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
 ) -> nk_ntabi::status::NTSTATUS {

@@ -92,6 +92,7 @@ unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
     if let Err(why) = mm::map::init() {
         test::abort("mm.map", format_args!("{why}"));
     }
+    kd::init_framebuffer();
     if let Err(why) = arch::low_half_init() {
         test::abort("mm.low-half", format_args!("{why}"));
     }

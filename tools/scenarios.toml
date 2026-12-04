@@ -2149,3 +2149,23 @@ paths = [
     "kernel/ex/tp.rs",
     "tools/winpe.py",
 ]
+
+# Early UEFI GOP framebuffer text console (`kd::console` + `kd::fbcon` +
+# `nk_bootinfo::fbcon`): driver-free proof of WC framebuffer mapping, glyph
+# rendering, `InbvNotifyDisplayOwnershipChange` ownership pause/resume, and
+# shadow-buffer scrolling on QEMU `-vga std` with `fbcon=on`.
+
+[x86_64-fbcon]
+arch = "x86_64"
+tier = "gate"
+vga = "std"
+cmdline = "test=fbcon.render fbcon=on"
+paths = [
+    "lib/bootinfo/fbcon.rs",
+    "lib/bootinfo/font8x16.rs",
+    "kernel/kd/console.rs",
+    "kernel/kd/fbcon.rs",
+    "kernel/kd/mod.rs",
+    "kernel/ex/bootgfx.rs",
+    "kernel/selftest/fbcon.rs",
+]

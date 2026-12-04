@@ -2634,14 +2634,14 @@ register_services! {
 /// Print the SSDT service table for the ledger: `NK-SVC-TOTAL <count>` and
 /// `NK-SVC <number> <name> <state>` for every registered service.
 pub fn print_all() {
-    kprintln!("NK-SVC-TOTAL {SERVICE_COUNT}");
+    crate::kd::print_serial(format_args!("NK-SVC-TOTAL {SERVICE_COUNT}\n"));
     for (num, slot) in HANDLERS.iter().enumerate() {
         if let Some(slot) = slot {
-            kprintln!(
-                "NK-SVC {num} {} {}",
+            crate::kd::print_serial(format_args!(
+                "NK-SVC {num} {} {}\n",
                 SERVICE_META[num].name,
                 slot.state.name()
-            );
+            ));
         }
     }
 }
