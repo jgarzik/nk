@@ -72,6 +72,10 @@ pub struct UserProcessState {
     pub cmd_line: Vec<u16>,
     pub active_threads: AtomicU32,
     pub terminated: AtomicBool,
+    /// Latched once when final process-exit teardown (`finalize_process_exit`)
+    /// runs in the last exiting thread's context (or the terminator when a
+    /// process has zero threads).
+    pub exit_finalized: AtomicBool,
     /// Synchronizes `create_thread` against `mark_process_terminated`: bit 31
     /// is [`THREAD_GATE_TERMINATED`], bits 0..31 count in-flight `create_thread`
     /// calls so teardown waits until every in-flight thread creation has either
@@ -122,6 +126,7 @@ impl UserProcessState {
             cmd_line: Vec::new(),
             active_threads: AtomicU32::new(0),
             terminated: AtomicBool::new(false),
+            exit_finalized: AtomicBool::new(false),
             thread_gate: AtomicU32::new(0),
             cookie: crate::ex::entropy::random_u32() | 1,
             default_hard_error_mode: AtomicU32::new(0),
@@ -595,6 +600,7 @@ pub unsafe fn create_process_with_params_as(
         cmd_line: cmd_w,
         active_threads: AtomicU32::new(0),
         terminated: AtomicBool::new(false),
+        exit_finalized: AtomicBool::new(false),
         thread_gate: AtomicU32::new(0),
         cookie,
         default_hard_error_mode: AtomicU32::new(0),
@@ -1051,9 +1057,79 @@ pub unsafe fn terminate_other_threads(
     all_exited
 }
 
-/// Mark `proc_ptr` terminated with `exit_status`, terminate all other threads
-/// belonging to it, close its handle table immediately, signal its `EPROCESS`
-/// dispatcher header, and dispatch process-exit notifications once.
+/// Run final process-exit teardown once every thread of `proc_ptr` has exited
+/// (in the last exiting thread's context, or in the terminator's context for
+/// processes with zero threads).
+///
+/// # Safety
+/// `proc_ptr` is a live non-System `EPROCESS` with no remaining active user
+/// threads.
+unsafe fn finalize_process_exit(proc_ptr: *mut super::process::Process) {
+    let proc_raw = proc_ptr.cast::<u8>();
+    // SAFETY: `proc_ptr` is live and has no remaining active user threads.
+    unsafe {
+        if let Some(state) = super::process::user_state(proc_ptr) {
+            if state.exit_finalized.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            // Wait for any in-flight `create_thread` calls that entered before
+            // `THREAD_GATE_TERMINATED` was published.
+            while (state.thread_gate.load(Ordering::Acquire) & !THREAD_GATE_TERMINATED) != 0 {
+                thread::yield_now();
+            }
+        }
+        // Drain any active `PsAcquireProcessExitSynchronization` holders before
+        // closing handles and tearing down user virtual mappings.
+        super::process::wait_exit_rundown(proc_ptr);
+        // Close user handles while `W32PROCESS` and user mappings are still
+        // intact so `DesktopCloseProcedure` / `WindowStationCloseProcedure`
+        // observe a valid Win32 process state.
+        crate::ob::handle::close_all_handles(proc_ptr);
+        // Run Win32 process teardown after every thread has finished
+        // `win32::on_thread_exit` and before `clean_user_mappings` removes the
+        // user address space.
+        super::win32::on_process_exit(proc_ptr);
+        if let Some(space) = super::process::address_space(proc_ptr) {
+            space.clean_user_mappings();
+        }
+        // Release `EPROCESS.SectionObject` at exit time so the executable image
+        // file is unpinned immediately even while a parent still holds a handle
+        // to the terminated process.
+        let sec_slot = proc_raw
+            .add(proc_layout::SECTION_OBJECT)
+            .cast::<core::sync::atomic::AtomicPtr<u8>>();
+        let sec = (*sec_slot).swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !sec.is_null() {
+            object::dereference(sec);
+        }
+        let pid = proc_raw
+            .add(proc_layout::UNIQUE_PROCESS_ID)
+            .cast::<u64>()
+            .read();
+        let parent_pid = proc_raw
+            .add(proc_layout::INHERITED_FROM_UNIQUE_PROCESS_ID)
+            .cast::<u64>()
+            .read();
+        super::notify::dispatch_process(proc_ptr, parent_pid, pid, None);
+        super::job::on_process_exit(proc_ptr);
+        crate::ex::wnf::on_process_exit(pid);
+        crate::etw::trace::on_process_exit(pid);
+        let header = proc_ptr.cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
+        let woken = {
+            let _lock = crate::ke::object::ObjectLock::take(header);
+            crate::ke::object::signal(header).store(1, Ordering::Release);
+            crate::ke::object::satisfy(header)
+        };
+        woken.ready();
+    }
+}
+
+/// Mark `proc_ptr` terminated with `exit_status`, close its thread-creation
+/// gate, and request termination of all sibling threads. Final teardown
+/// (handle-table close, Win32 process exit, mapping teardown, exit notify
+/// callbacks, job/WNF/ETW hooks, and `EPROCESS` signaling) runs in the last
+/// exiting thread's context inside [`notify_thread_exit`], or directly here if
+/// `proc_ptr` has zero threads.
 ///
 /// # Safety
 /// `proc_ptr` is a live non-System `EPROCESS`.
@@ -1098,65 +1174,25 @@ pub unsafe fn mark_process_terminated(
             thread::yield_now();
         }
     }
-    // Terminate sibling threads before closing handles and tearing down user
-    // virtual mappings (`MmCleanProcessAddressSpace`, `M-04`). If any sibling
-    // did not exit within the wait timeout (still executing in the kernel),
-    // defer address-space teardown to `AddressSpace::drop` at final process
-    // deletion so live sibling mappings and page tables are never freed under it.
-    // SAFETY: per the contract.
+    // Terminate sibling threads and wait for them to finish exiting. When
+    // `proc_ptr` has live threads, the last exiting thread runs
+    // `finalize_process_exit` in `proc_ptr`'s own context inside
+    // `notify_thread_exit`. If a sibling failed to exit within the wait
+    // timeout, mark the address space terminating and let that thread run
+    // final teardown when it eventually exits (or `process::deleted` at final
+    // dereference). For zero-thread processes (e.g. suspended/minimal
+    // processes killed before starting any thread), finalize here.
+    // SAFETY: `proc_ptr` is live.
     unsafe {
         let all_exited = terminate_other_threads(proc_ptr, exit_status);
-        // Drain any active `PsAcquireProcessExitSynchronization` holders before
-        // closing handles and tearing down user virtual mappings (`PS-2`).
-        super::process::wait_exit_rundown(proc_ptr);
-        crate::ob::handle::close_all_handles(proc_ptr);
-        // Only tear down `W32PROCESS` here if no threads remain in this process
-        // (e.g. a suspended process killed before its first thread ran). When
-        // any thread is still alive (including the caller of `NtTerminateProcess`
-        // or a sibling unwinding `win32k`), `notify_thread_exit` invokes
-        // `win32::on_process_exit` after the last thread finishes `on_thread_exit`.
         let no_live_threads = all_exited
             && super::process::user_state(proc_ptr)
                 .is_none_or(|s| s.active_threads.load(Ordering::Acquire) == 0);
         if no_live_threads {
-            super::win32::on_process_exit(proc_ptr);
+            finalize_process_exit(proc_ptr);
+        } else if !all_exited && let Some(space) = super::process::address_space(proc_ptr) {
+            space.mark_terminating();
         }
-        if let Some(space) = super::process::address_space(proc_ptr) {
-            if all_exited {
-                space.clean_user_mappings();
-            } else {
-                space.mark_terminating();
-            }
-        }
-        // Release `EPROCESS.SectionObject` at exit time so the executable image
-        // file is unpinned immediately even while a parent still holds a handle
-        // to the terminated process (`M-04`).
-        let sec_slot = proc_raw
-            .add(proc_layout::SECTION_OBJECT)
-            .cast::<core::sync::atomic::AtomicPtr<u8>>();
-        let sec = (*sec_slot).swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !sec.is_null() {
-            object::dereference(sec);
-        }
-        let pid = proc_raw
-            .add(proc_layout::UNIQUE_PROCESS_ID)
-            .cast::<u64>()
-            .read();
-        let parent_pid = proc_raw
-            .add(proc_layout::INHERITED_FROM_UNIQUE_PROCESS_ID)
-            .cast::<u64>()
-            .read();
-        super::notify::dispatch_process(proc_ptr, parent_pid, pid, None);
-        super::job::on_process_exit(proc_ptr);
-        crate::ex::wnf::on_process_exit(pid);
-        crate::etw::trace::on_process_exit(pid);
-        let header = proc_ptr.cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
-        let woken = {
-            let _lock = crate::ke::object::ObjectLock::take(header);
-            crate::ke::object::signal(header).store(1, Ordering::Release);
-            crate::ke::object::satisfy(header)
-        };
-        woken.ready();
     }
 }
 
@@ -1234,19 +1270,28 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
         (*slot).fetch_sub(1, Ordering::AcqRel);
     }
     if prev == 1 {
-        // Last thread of the process exited: run Win32 process teardown callout
-        // now that every thread has completed `on_thread_exit`, and finish
-        // deferred user-mapping cleanup if `mark_process_terminated` ran earlier
-        // while a sibling thread was still unwinding the kernel.
-        // SAFETY: `proc_ptr` is live.
+        // Last thread of the process exited: ensure termination flags/status
+        // are published (for natural last-thread exit without
+        // `NtTerminateProcess`) and run final process-exit teardown right here
+        // in this thread's context (`PsGetCurrentProcess() == proc_ptr`).
+        // SAFETY: `proc_ptr` is kept alive by `me`'s process reference and no
+        // other active user threads remain.
         unsafe {
-            super::win32::on_process_exit(proc_ptr);
-            if state.terminated.load(Ordering::Acquire)
-                && let Some(space) = super::process::address_space(proc_ptr)
-            {
-                space.clean_user_mappings();
-            }
-            mark_process_terminated(proc_ptr, exit_status);
+            let st_ptr = proc_ptr
+                .cast::<u8>()
+                .add(proc_layout::EXIT_STATUS)
+                .cast::<AtomicU32>();
+            let _ = (*st_ptr).compare_exchange(
+                STATUS_PENDING as u32,
+                exit_status as u32,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            state
+                .thread_gate
+                .fetch_or(THREAD_GATE_TERMINATED, Ordering::AcqRel);
+            state.terminated.store(true, Ordering::Release);
+            finalize_process_exit(proc_ptr);
         }
     }
 }

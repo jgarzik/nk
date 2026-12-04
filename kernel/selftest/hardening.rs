@@ -2786,17 +2786,100 @@ nk_harden_ss_end:
 
         // Handle table MUST still be open after `NtTerminateProcess(NULL)` (2 inherited handles),
         // then IMMEDIATELY drop to 0 handles on `mark_process_terminated` while `child_ref` is held!
-        // SAFETY: `child` is live.
-        let before_term_handles = unsafe { handle::process_handle_count(child) };
-        // SAFETY: `child` is live.
-        unsafe { ps_user::mark_process_terminated(child, 0x5678) };
-        // SAFETY: `child` is live.
-        let after_term_handles = unsafe { handle::process_handle_count(child) };
+        // Also verify that when a live child process with a running user thread is terminated
+        // from another process, the process-exit notify callback runs in the child's own thread
+        // context (`PsGetCurrentProcess() == child`), not the terminator's.
+        static EXIT_WATCH_PID: AtomicUsize = AtomicUsize::new(0);
+        static EXIT_CALLER_PROC: AtomicUsize = AtomicUsize::new(0);
+        static EXIT_THREAD_READY: AtomicBool = AtomicBool::new(false);
+        /// # Safety
+        /// Called by `ps::notify::dispatch_process` on process create/exit.
+        unsafe extern "C" fn exit_ctx_notify(
+            _parent_id: *mut c_void,
+            pid: *mut c_void,
+            create: u8,
+        ) {
+            if create == 0 && pid.addr() == EXIT_WATCH_PID.load(Ordering::Acquire) {
+                EXIT_CALLER_PROC.store(process::PsGetCurrentProcess().addr(), Ordering::Release);
+            }
+        }
+        fn exit_ctx_child_thread(_: usize) {
+            EXIT_THREAD_READY.store(true, Ordering::Release);
+            // SAFETY: sleep until `request_terminate` wakes this thread, then run
+            // the standard user-thread exit teardown before `thread::exit()`.
+            unsafe {
+                let _ = wait::wait_as(None, Some(-50_000_000), USER_MODE, true);
+                let st = thread::exit_status(thread::current());
+                ps_user::notify_thread_exit(st);
+                thread::exit();
+            }
+        }
+        let child2_th = thread::create_unstarted(
+            exit_ctx_child_thread,
+            0,
+            thread::NORMAL_PRIORITY,
+            thread::ANYWHERE,
+        )?;
+        // SAFETY: `child`, `child2`, and `child2_th` are live objects owned by this test.
+        let (before_term_handles, after_term_handles, exit_ctx_ok) = unsafe {
+            let Ok(child2_ref) = process::create_minimal(b"exitctx.exe", process::system(), false)
+            else {
+                object::dereference(child2_th.cast());
+                return Err("exit-ctx child create_minimal failed");
+            };
+            let child2 = child2_ref.as_ptr();
+            let before_h = handle::process_handle_count(child);
+            ps_user::mark_process_terminated(child, 0x5678);
+            let after_h = handle::process_handle_count(child);
+
+            let c2_pid = child2
+                .cast::<u8>()
+                .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
+                .cast::<u64>()
+                .read() as usize;
+            process::set_user_state(child2, ps_user::UserProcessState::minimal_for_test());
+            if let Some(st) = process::user_state(child2) {
+                st.active_threads.fetch_add(1, Ordering::AcqRel);
+            }
+            thread::assign_process(child2_th, child2);
+            EXIT_WATCH_PID.store(c2_pid, Ordering::Release);
+            EXIT_CALLER_PROC.store(0, Ordering::Release);
+            EXIT_THREAD_READY.store(false, Ordering::Release);
+            let reg_st = crate::ps::notify::PsSetCreateProcessNotifyRoutine(
+                exit_ctx_notify as *const () as *mut c_void,
+                0,
+            );
+            thread::begin(child2_th);
+            while !EXIT_THREAD_READY.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            let _ = wait::wait(None, Some(-100_000));
+            ps_user::mark_process_terminated(child2, 0x9999);
+            let _ = crate::ps::notify::PsSetCreateProcessNotifyRoutine(
+                exit_ctx_notify as *const () as *mut c_void,
+                1,
+            );
+            EXIT_WATCH_PID.store(0, Ordering::Release);
+            object::dereference(child2_th.cast());
+            let seen_proc = EXIT_CALLER_PROC.load(Ordering::Acquire);
+            let ok = if reg_st != STATUS_SUCCESS {
+                Err("PsSetCreateProcessNotifyRoutine registration failed")
+            } else if seen_proc != child2.addr() {
+                Err(
+                    "process-exit notify callback did not run in the last exiting thread's process context",
+                )
+            } else {
+                Ok(())
+            };
+            drop(child2_ref);
+            (before_h, after_h, ok)
+        };
         drop(child_ref);
         drop(parent_ref);
         if before_term_handles != 2 || after_term_handles != 0 {
             return Err("process termination did not close handle table immediately");
         }
+        exit_ctx_ok?;
 
         // 10c. Cut #8: persisted `NtSetInformationThread` / `NtQueryInformationThread`
         //      (`ThreadHideFromDebugger`, `ThreadIdealProcessor`, `ThreadNameInformation`).
