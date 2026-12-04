@@ -741,7 +741,18 @@ pub unsafe fn call_driver(device: *mut DEVICE_OBJECT, irp: *mut IRP, guard: &Gua
         (*location).DeviceObject = device;
         let driver = (*device).DriverObject;
         let major = usize::from((*location).MajorFunction);
-        match (*driver).MajorFunction.get(major).copied().flatten() {
+        if major > IRP_MJ_MAXIMUM_FUNCTION {
+            kd::bugcheck(format_args!(
+                "IoCallDriver: invalid major function {major:#x}"
+            ));
+        }
+        // Read the slot via raw pointer arithmetic without forming a shared
+        // slice over driver-writable `DRIVER_OBJECT.MajorFunction`.
+        let dispatch = (&raw const (*driver).MajorFunction)
+            .cast::<Option<DRIVER_DISPATCH>>()
+            .add(major)
+            .read();
+        match dispatch {
             Some(dispatch) => seh::call(
                 dispatch as *const () as usize,
                 [device.addr(), irp.addr(), 0, 0],
