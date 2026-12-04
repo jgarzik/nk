@@ -120,6 +120,12 @@ pub struct Thread {
     /// Per-thread stack of ranked passive `PushLock`s currently held by this
     /// thread (unconditionally checked in all builds, KE-1).
     held_passive_ranks: core::cell::UnsafeCell<nk_ke::PassiveHeld>,
+    /// Number of live thread-affine NK Rust RAII guards currently held on this
+    /// thread's stack (`ARCH-16`, `KE-8`).
+    live_guards: AtomicU32,
+    /// Baseline of `live_guards` covered by the innermost enclosing SEH
+    /// `Guard::Base` / `Guard::Undo` / `drop_on_unwind` frame (`ARCH-16`).
+    unwind_covered: AtomicU32,
     /// Guards this thread's intrusive `irp_list` (`IRP.ThreadListEntry`) at
     /// `Rank::ThreadIrps` (ARCH-5, IO-2, IO-3).
     irp_lock: SpinLock<()>,
@@ -833,6 +839,8 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         (&raw mut (*thread).ready_since).write(AtomicU64::new(0));
         (&raw mut (*thread).held_passive_ranks)
             .write(core::cell::UnsafeCell::new(nk_ke::PassiveHeld::new()));
+        (&raw mut (*thread).live_guards).write(AtomicU32::new(0));
+        (&raw mut (*thread).unwind_covered).write(AtomicU32::new(0));
         (&raw mut (*thread).irp_lock).write(SpinLock::new(Rank::ThreadIrps, ()));
         let irp_head = (&raw mut (*thread).irp_list).cast::<nk_ntabi::ke::LIST_ENTRY>();
         (*irp_head).Flink = irp_head;
@@ -1356,6 +1364,63 @@ pub fn with_passive_ranks<R>(f: impl FnOnce(&mut nk_ke::PassiveHeld) -> R) -> Op
     let out = f(unsafe { &mut *(*me).held_passive_ranks.get() });
     arch::interrupts_restore(saved);
     Some(out)
+}
+
+/// Record acquisition of a thread-affine NK Rust RAII guard on the current thread (`ARCH-16`).
+#[inline]
+pub(crate) fn guard_enter() {
+    let me = current();
+    if !me.is_null() {
+        // SAFETY: `me` is the live running `Thread` on this CPU.
+        unsafe { (*me).live_guards.fetch_add(1, Ordering::Relaxed) };
+    }
+}
+
+/// Record drop of a thread-affine NK Rust RAII guard on the current thread (`ARCH-16`).
+#[inline]
+pub(crate) fn guard_leave() {
+    let me = current();
+    if !me.is_null() {
+        // SAFETY: `me` is the live running `Thread` on this CPU.
+        let prev = unsafe { (*me).live_guards.fetch_sub(1, Ordering::Relaxed) };
+        debug_assert!(prev > 0, "Thread::live_guards underflow");
+    }
+}
+
+/// Current number of live thread-affine NK Rust RAII guards on the current thread.
+#[inline]
+pub(crate) fn live_guards() -> u32 {
+    let me = current();
+    if me.is_null() {
+        0
+    } else {
+        // SAFETY: `me` is the live running `Thread`.
+        unsafe { (*me).live_guards.load(Ordering::Relaxed) }
+    }
+}
+
+/// Current SEH-covered RAII guard baseline on the current thread.
+#[inline]
+pub(crate) fn unwind_covered() -> u32 {
+    let me = current();
+    if me.is_null() {
+        0
+    } else {
+        // SAFETY: `me` is the live running `Thread`.
+        unsafe { (*me).unwind_covered.load(Ordering::Relaxed) }
+    }
+}
+
+/// Replace the current thread's SEH-covered RAII guard baseline, returning the previous value.
+#[inline]
+pub(crate) fn swap_unwind_covered(val: u32) -> u32 {
+    let me = current();
+    if me.is_null() {
+        0
+    } else {
+        // SAFETY: `me` is the live running `Thread`.
+        unsafe { (*me).unwind_covered.swap(val, Ordering::Relaxed) }
+    }
 }
 
 /// Current scheduling priority of the running thread (`0` during early boot).

@@ -7,7 +7,7 @@ use super::entropy::Timing;
 use super::thread::Dispatcher;
 use super::timer::Table;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nk_ke::Held;
 
 pub struct PerCpu {
@@ -23,6 +23,12 @@ pub struct PerCpu {
     dispatcher: Dispatcher,
     /// The times of this processor's device interrupts, for entropy.
     entropy: Timing,
+    /// Number of live NK Rust RAII spinlock guards (`SpinLock::Guard` / `Ranked`)
+    /// currently held on this processor (`ARCH-16`).
+    nk_spin_guards: AtomicU32,
+    /// Baseline of `nk_spin_guards` covered by the innermost enclosing SEH
+    /// `Guard::Base` / `Guard::Undo` frame (`ARCH-16`).
+    nk_spin_covered: AtomicU32,
 }
 
 // SAFETY: a processor only touches the non-atomic part of its own
@@ -39,6 +45,8 @@ impl PerCpu {
             timers: Table::new(),
             dispatcher: Dispatcher::new(),
             entropy: Timing::new(),
+            nk_spin_guards: AtomicU32::new(0),
+            nk_spin_covered: AtomicU32::new(0),
         }
     }
 
@@ -84,5 +92,36 @@ impl PerCpu {
     pub unsafe fn held(&self) -> &mut Held {
         // SAFETY: per the contract, this is the only live reference.
         unsafe { &mut *self.held.get() }
+    }
+
+    /// Record entry into an NK Rust RAII spinlock guard on this processor.
+    #[inline]
+    pub fn spin_guard_enter(&self) {
+        self.nk_spin_guards.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record drop of an NK Rust RAII spinlock guard on this processor.
+    #[inline]
+    pub fn spin_guard_leave(&self) {
+        let prev = self.nk_spin_guards.fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(prev > 0, "PerCpu::nk_spin_guards underflow");
+    }
+
+    /// Current count of live NK Rust RAII spinlock guards on this processor.
+    #[inline]
+    pub fn spin_guard_depth(&self) -> u32 {
+        self.nk_spin_guards.load(Ordering::Relaxed)
+    }
+
+    /// Current SEH-covered spinlock guard baseline on this processor.
+    #[inline]
+    pub fn spin_guard_covered(&self) -> u32 {
+        self.nk_spin_covered.load(Ordering::Relaxed)
+    }
+
+    /// Replace the SEH-covered spinlock guard baseline, returning the previous value.
+    #[inline]
+    pub fn swap_spin_guard_covered(&self, val: u32) -> u32 {
+        self.nk_spin_covered.swap(val, Ordering::Relaxed)
     }
 }

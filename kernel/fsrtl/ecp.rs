@@ -7,6 +7,7 @@
 #![allow(non_snake_case)]
 
 use crate::ex::lookaside;
+use crate::ke::seh::{self, Guard};
 use crate::mm::pool;
 use core::ffi::c_void;
 use core::mem::offset_of;
@@ -121,19 +122,27 @@ pub unsafe extern "C" fn FsRtlFreeExtraCreateParameterList(ecp_list: *mut ECP_LI
     if ecp_list.is_null() {
         return;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let head = &raw mut (*ecp_list).EcpList;
-        let mut cur = (*head).Flink;
-        while !cur.is_null() && cur != head {
-            let next = (*cur).Flink;
-            let hdr = header_from_link(cur);
-            (*hdr).flags &= !ECP_FLAG_INSERTED;
-            FsRtlFreeExtraCreateParameter(context_of(hdr));
-            cur = next;
+    struct EcpListFreeGuard(*mut ECP_LIST);
+    impl Drop for EcpListFreeGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` came from `pool::alloc` and is exclusively owned here.
+            let _ = unsafe { pool::free(self.0.cast()) };
         }
-        let _ = pool::free(ecp_list.cast());
     }
+    seh::drop_on_unwind(EcpListFreeGuard(ecp_list), |_| {
+        // SAFETY: per the contract.
+        unsafe {
+            let head = &raw mut (*ecp_list).EcpList;
+            let mut cur = (*head).Flink;
+            while !cur.is_null() && cur != head {
+                let next = (*cur).Flink;
+                let hdr = header_from_link(cur);
+                (*hdr).flags &= !ECP_FLAG_INSERTED;
+                FsRtlFreeExtraCreateParameter(context_of(hdr));
+                cur = next;
+            }
+        }
+    });
 }
 
 /// [`FsRtlAllocateExtraCreateParameter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlallocateextracreateparameter).
@@ -253,18 +262,39 @@ pub unsafe extern "C" fn FsRtlFreeExtraCreateParameter(ecp_context: *mut c_void)
     if ecp_context.is_null() {
         return;
     }
-    let hdr = header_of(ecp_context);
-    // SAFETY: per the contract.
-    unsafe {
-        let caller_owned = ((*hdr).flags & ECP_FLAG_CALLER_OWNED) != 0;
-        if let Some(cb) = (*hdr).cleanup {
-            let guid = (*hdr).ecp_type;
-            cb(ecp_context, &raw const guid);
-        }
-        if !caller_owned {
-            let _ = pool::free(hdr.cast());
+    struct EcpFreeGuard {
+        hdr: *mut EcpHeader,
+        caller_owned: bool,
+    }
+    impl Drop for EcpFreeGuard {
+        fn drop(&mut self) {
+            if !self.caller_owned {
+                // SAFETY: `self.hdr` came from `pool::alloc` and is owned here.
+                let _ = unsafe { pool::free(self.hdr.cast()) };
+            }
         }
     }
+    let hdr = header_of(ecp_context);
+    // SAFETY: per the contract.
+    let (caller_owned, cleanup, guid) = unsafe {
+        (
+            ((*hdr).flags & ECP_FLAG_CALLER_OWNED) != 0,
+            (*hdr).cleanup,
+            (*hdr).ecp_type,
+        )
+    };
+    seh::drop_on_unwind(EcpFreeGuard { hdr, caller_owned }, |_| {
+        if let Some(cb) = cleanup {
+            // SAFETY: driver-supplied ECP cleanup callback routed through SEH (`FSCC-4`).
+            unsafe {
+                seh::call(
+                    cb as usize,
+                    [ecp_context.addr(), (&raw const guid).addr(), 0, 0],
+                    &Guard::Nothing,
+                );
+            }
+        }
+    });
 }
 
 /// [`FsRtlInsertExtraCreateParameter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlinsertextracreateparameter).

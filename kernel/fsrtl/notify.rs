@@ -17,6 +17,7 @@ use crate::io::irp;
 use crate::ke::mutex::{
     ExAcquireFastMutexUnsafe, ExReleaseFastMutexUnsafe, KeInitializeGuardedMutex,
 };
+use crate::ke::seh::{self, Guard};
 use crate::ke::{Rank, SpinLock, thread::Thread};
 use crate::mm::pool;
 use crate::ps::KeGetCurrentThread;
@@ -45,16 +46,6 @@ struct Sync {
 }
 
 const _: () = assert!(size_of::<Sync>() == 0x48);
-
-/// Callback signatures for `FsRtlNotifyFilterChangeDirectory`.
-type TraverseCallbackFn = unsafe extern "C" fn(
-    notify_context: *mut c_void,
-    target_context: *mut c_void,
-    subject_context: *mut c_void,
-) -> u8;
-
-type FilterCallbackFn =
-    unsafe extern "C" fn(notify_context: *mut c_void, filter_context: *mut c_void) -> u8;
 
 /// Heap-allocated watch node linked directly into the file system's `NotifyList`.
 /// `list_entry` MUST remain at offset 0 so `LIST_ENTRY` pointers cast cleanly.
@@ -305,14 +296,16 @@ unsafe fn irp_output_slice<'a>(irp_ptr: *mut IRP) -> Option<&'a mut [u8]> {
 /// # Safety
 /// Every IRP in `items` has been claimed and is exclusively owned by caller.
 unsafe fn complete_all(items: Vec<NotifyCompletion>) {
-    for item in items {
-        // SAFETY: caller owns `item.irp`.
-        unsafe {
-            (*item.irp).IoStatus.Status = item.status;
-            (*item.irp).IoStatus.Information = item.information;
-            irp::IofCompleteRequest(item.irp, 1);
+    seh::drop_on_unwind(items.into_iter(), |iter| {
+        for item in iter {
+            // SAFETY: caller owns `item.irp`.
+            unsafe {
+                (*item.irp).IoStatus.Status = item.status;
+                (*item.irp).IoStatus.Information = item.information;
+                irp::IofCompleteRequest(item.irp, 1);
+            }
         }
-    }
+    });
 }
 
 /// Atomically pop and claim the first still-live pending IRP for `watch_id`
@@ -794,84 +787,128 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
         return;
     }
 
+    /// Releases `REAL_NOTIFY_SYNC` and drops owned buffers if a driver
+    /// traverse/filter callback raises (`FSCC-4`).
+    struct NotifyReportGuard {
+        sync: *mut c_void,
+        completions: Vec<NotifyCompletion>,
+        target: Vec<u16>,
+        stream: Vec<u16>,
+        rel: Option<Vec<u16>>,
+    }
+    impl Drop for NotifyReportGuard {
+        fn drop(&mut self) {
+            // SAFETY: balanced with `acquire_sync`.
+            unsafe { release_sync(self.sync) };
+        }
+    }
+
     // SAFETY: readable caller strings.
     let target = unsafe { read_unicode(full_target_name) };
     // SAFETY: readable caller string.
     let stream = unsafe { read_unicode(stream_name) };
-    let stream_opt = (!stream.is_empty()).then_some(stream.as_slice());
-
-    let mut completions = Vec::new();
 
     // SAFETY: `notify_sync` is initialized.
     unsafe { acquire_sync(notify_sync) };
 
-    // SAFETY: holding `notify_sync`.
-    unsafe {
-        let mut cur = (*notify_list).Flink;
-        while !cur.is_null() && cur != notify_list {
-            let next = (*cur).Flink;
-            let node = &mut *cur.cast::<NotifyChange>();
+    let completions = seh::drop_on_unwind(
+        NotifyReportGuard {
+            sync: notify_sync,
+            completions: Vec::new(),
+            target,
+            stream,
+            rel: None,
+        },
+        |g| {
+            // SAFETY: holding `notify_sync`.
+            unsafe {
+                let mut cur = (*notify_list).Flink;
+                while !cur.is_null() && cur != notify_list {
+                    let next = (*cur).Flink;
+                    let node = &mut *cur.cast::<NotifyChange>();
 
-            if !node.cleanup_seen
-                && (filter_match == 0 || (node.completion_filter & filter_match) != 0)
-            {
-                let rel_opt = if node.full_dir_name.is_empty() && !target.is_empty() {
-                    Some(target.clone())
-                } else {
-                    match_watch_path(&node.full_dir_name, node.watch_tree, &target, stream_opt)
-                };
-                if let Some(rel) = rel_opt {
-                    let mut allow = true;
-                    if !node.traverse_callback.is_null() && !target_context.is_null() {
-                        let cb: TraverseCallbackFn = core::mem::transmute(node.traverse_callback);
-                        allow = cb(node.fs_context, target_context, node.subject_context) != 0;
-                    }
-                    if allow && !node.filter_callback.is_null() && !filter_context.is_null() {
-                        let cb: FilterCallbackFn = core::mem::transmute(node.filter_callback);
-                        allow = cb(node.fs_context, filter_context) != 0;
-                    }
-                    if allow {
-                        if let Some(irp_ptr) = pop_claimable_irp(node.watch_id) {
-                            if node.ignore_buffer {
-                                completions.push(NotifyCompletion {
-                                    irp: irp_ptr,
-                                    status: STATUS_NOTIFY_ENUM_DIR,
-                                    information: 0,
-                                });
-                            } else if let Some(dst) = irp_output_slice(irp_ptr) {
-                                match NotifyBuffer::pack_single(dst, action, &rel) {
-                                    Some(n) => completions.push(NotifyCompletion {
-                                        irp: irp_ptr,
-                                        status: STATUS_SUCCESS,
-                                        information: n,
-                                    }),
-                                    None => completions.push(NotifyCompletion {
-                                        irp: irp_ptr,
-                                        status: STATUS_NOTIFY_ENUM_DIR,
-                                        information: 0,
-                                    }),
-                                }
-                            } else {
-                                completions.push(NotifyCompletion {
-                                    irp: irp_ptr,
-                                    status: STATUS_NOTIFY_ENUM_DIR,
-                                    information: 0,
-                                });
-                            }
-                        } else if node.ignore_buffer {
-                            node.buffer.mark_overflow();
+                    if !node.cleanup_seen
+                        && (filter_match == 0 || (node.completion_filter & filter_match) != 0)
+                    {
+                        g.rel = if node.full_dir_name.is_empty() && !g.target.is_empty() {
+                            Some(g.target.clone())
                         } else {
-                            let _ = node.buffer.push_record(action, &rel);
+                            let stream_opt = (!g.stream.is_empty()).then_some(g.stream.as_slice());
+                            match_watch_path(
+                                &node.full_dir_name,
+                                node.watch_tree,
+                                &g.target,
+                                stream_opt,
+                            )
+                        };
+                        if g.rel.is_some() {
+                            let mut allow = true;
+                            if !node.traverse_callback.is_null() && !target_context.is_null() {
+                                allow = (seh::call(
+                                    node.traverse_callback.addr(),
+                                    [
+                                        node.fs_context.addr(),
+                                        target_context.addr(),
+                                        node.subject_context.addr(),
+                                        0,
+                                    ],
+                                    &Guard::Nothing,
+                                ) as u8)
+                                    != 0;
+                            }
+                            if allow && !node.filter_callback.is_null() && !filter_context.is_null()
+                            {
+                                allow = (seh::call(
+                                    node.filter_callback.addr(),
+                                    [node.fs_context.addr(), filter_context.addr(), 0, 0],
+                                    &Guard::Nothing,
+                                ) as u8)
+                                    != 0;
+                            }
+                            if let Some(rel) = g.rel.take()
+                                && allow
+                            {
+                                if let Some(irp_ptr) = pop_claimable_irp(node.watch_id) {
+                                    if node.ignore_buffer {
+                                        g.completions.push(NotifyCompletion {
+                                            irp: irp_ptr,
+                                            status: STATUS_NOTIFY_ENUM_DIR,
+                                            information: 0,
+                                        });
+                                    } else if let Some(dst) = irp_output_slice(irp_ptr) {
+                                        match NotifyBuffer::pack_single(dst, action, &rel) {
+                                            Some(n) => g.completions.push(NotifyCompletion {
+                                                irp: irp_ptr,
+                                                status: STATUS_SUCCESS,
+                                                information: n,
+                                            }),
+                                            None => g.completions.push(NotifyCompletion {
+                                                irp: irp_ptr,
+                                                status: STATUS_NOTIFY_ENUM_DIR,
+                                                information: 0,
+                                            }),
+                                        }
+                                    } else {
+                                        g.completions.push(NotifyCompletion {
+                                            irp: irp_ptr,
+                                            status: STATUS_NOTIFY_ENUM_DIR,
+                                            information: 0,
+                                        });
+                                    }
+                                } else if node.ignore_buffer {
+                                    node.buffer.mark_overflow();
+                                } else {
+                                    let _ = node.buffer.push_record(action, &rel);
+                                }
+                            }
                         }
                     }
+                    cur = next;
                 }
             }
-            cur = next;
-        }
-    }
-
-    // SAFETY: balanced with `acquire_sync`.
-    unsafe { release_sync(notify_sync) };
+            core::mem::take(&mut g.completions)
+        },
+    );
 
     // SAFETY: claimed IRPs.
     unsafe { complete_all(completions) };

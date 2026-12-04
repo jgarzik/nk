@@ -9,6 +9,7 @@
 
 #![allow(non_snake_case)]
 
+use crate::ke::seh::{self, DriverFn, Guard};
 use core::cmp::Ordering;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -38,12 +39,16 @@ impl Table {
     /// # Safety
     /// The table was initialised with a compare routine; `at` is a node.
     unsafe fn order(&self, buffer: *mut c_void, at: usize) -> Ordering {
-        // SAFETY: per the contract.
+        // SAFETY: per the contract; no NK RAII guards are held.
         unsafe {
-            let compare = (*self.0)
-                .CompareRoutine
-                .expect("an AVL table's compare routine");
-            match compare(self.0, buffer, (at + HEADER) as *mut c_void) {
+            let compare = DriverFn::new((*self.0).CompareRoutine);
+            let res = compare
+                .invoke(
+                    [self.0.addr(), buffer.addr(), at + HEADER, 0],
+                    &Guard::Nothing,
+                )
+                .expect("an AVL table's compare routine") as u32;
+            match res {
                 GENERIC_LESS_THAN => Ordering::Less,
                 GENERIC_GREATER_THAN => Ordering::Greater,
                 _ => Ordering::Equal,
@@ -138,7 +143,7 @@ pub unsafe extern "system" fn RtlInitializeGenericTableAvl(
 ///
 /// # Safety
 /// `table` was initialised; `buffer` holds `size` bytes.
-pub unsafe extern "system" fn RtlInsertElementGenericTableAvl(
+pub unsafe extern "C" fn RtlInsertElementGenericTableAvl(
     table: *mut RTL_AVL_TABLE,
     buffer: *mut c_void,
     size: u32,
@@ -159,10 +164,14 @@ pub unsafe extern "system" fn RtlInsertElementGenericTableAvl(
             }
             Search::Absent { parent, left } => (parent, left),
         };
-        let allocate = (*table)
-            .AllocateRoutine
+        let allocate = DriverFn::new((*table).AllocateRoutine);
+        let node = allocate
+            .invoke(
+                [table.addr(), (size + HEADER as u32) as usize, 0, 0],
+                &Guard::Nothing,
+            )
             .expect("an AVL table's allocate routine");
-        let node = allocate(table, size + HEADER as u32);
+        let node = core::ptr::with_exposed_provenance_mut::<c_void>(node);
         if node.is_null() {
             return null_mut();
         }
@@ -188,7 +197,7 @@ pub unsafe extern "system" fn RtlInsertElementGenericTableAvl(
 /// `table` was initialised; `buffer` holds `size` bytes; `node_or_parent` and
 /// `search_result` came from a matching `RtlLookupElementGenericTableFullAvl`
 /// without intervening tree modifications.
-pub unsafe extern "system" fn RtlInsertElementGenericTableFullAvl(
+pub unsafe extern "C" fn RtlInsertElementGenericTableFullAvl(
     table: *mut RTL_AVL_TABLE,
     buffer: *mut c_void,
     size: u32,
@@ -208,10 +217,14 @@ pub unsafe extern "system" fn RtlInsertElementGenericTableFullAvl(
             say(false);
             return (node_or_parent as usize + HEADER) as *mut c_void;
         }
-        let allocate = (*table)
-            .AllocateRoutine
+        let allocate = DriverFn::new((*table).AllocateRoutine);
+        let node = allocate
+            .invoke(
+                [table.addr(), (size + HEADER as u32) as usize, 0, 0],
+                &Guard::Nothing,
+            )
             .expect("an AVL table's allocate routine");
-        let node = allocate(table, size + HEADER as u32);
+        let node = core::ptr::with_exposed_provenance_mut::<c_void>(node);
         if node.is_null() {
             say(false);
             return null_mut();
@@ -302,7 +315,7 @@ pub unsafe extern "system" fn RtlEnumerateGenericTableWithoutSplayingAvl(
 ///
 /// # Safety
 /// `table` was initialised; `restart_key` is writable.
-pub unsafe extern "system" fn RtlLookupFirstMatchingElementGenericTableAvl(
+pub unsafe extern "C" fn RtlLookupFirstMatchingElementGenericTableAvl(
     table: *mut RTL_AVL_TABLE,
     buffer: *mut c_void,
     restart_key: *mut *mut c_void,
@@ -340,7 +353,7 @@ pub unsafe extern "system" fn RtlLookupFirstMatchingElementGenericTableAvl(
 ///
 /// # Safety
 /// `table` was initialised.
-pub unsafe extern "system" fn RtlLookupElementGenericTableAvl(
+pub unsafe extern "C" fn RtlLookupElementGenericTableAvl(
     table: *mut RTL_AVL_TABLE,
     buffer: *mut c_void,
 ) -> *mut c_void {
@@ -357,7 +370,7 @@ pub unsafe extern "system" fn RtlLookupElementGenericTableAvl(
 ///
 /// # Safety
 /// `table` was initialised.
-pub unsafe extern "system" fn RtlDeleteElementGenericTableAvl(
+pub unsafe extern "C" fn RtlDeleteElementGenericTableAvl(
     table: *mut RTL_AVL_TABLE,
     buffer: *mut c_void,
 ) -> u8 {
@@ -374,8 +387,9 @@ pub unsafe extern "system" fn RtlDeleteElementGenericTableAvl(
         (*table).RestartKey = null_mut();
         (*table).WhichOrderedElement = 0;
         (*table).OrderedPointer = null_mut();
-        let free = (*table).FreeRoutine.expect("an AVL table's free routine");
-        free(table, node as *mut c_void);
+        let free = DriverFn::new((*table).FreeRoutine);
+        free.invoke([table.addr(), node, 0, 0], &Guard::Nothing)
+            .expect("an AVL table's free routine");
         1
     }
 }
@@ -386,7 +400,7 @@ pub unsafe extern "system" fn RtlDeleteElementGenericTableAvl(
 ///
 /// # Safety
 /// `table` was initialised and `node_or_parent` is a live node in `table`.
-pub unsafe extern "system" fn RtlDeleteElementGenericTableAvlEx(
+pub unsafe extern "C" fn RtlDeleteElementGenericTableAvlEx(
     table: *mut RTL_AVL_TABLE,
     node_or_parent: *mut c_void,
 ) {
@@ -404,8 +418,9 @@ pub unsafe extern "system" fn RtlDeleteElementGenericTableAvlEx(
         (*table).RestartKey = null_mut();
         (*table).WhichOrderedElement = 0;
         (*table).OrderedPointer = null_mut();
-        let free = (*table).FreeRoutine.expect("an AVL table's free routine");
-        free(table, node_or_parent);
+        let free = DriverFn::new((*table).FreeRoutine);
+        free.invoke([table.addr(), node_or_parent.addr(), 0, 0], &Guard::Nothing)
+            .expect("an AVL table's free routine");
     }
 }
 
@@ -420,7 +435,7 @@ const TABLE_INSERT_AS_RIGHT: u32 = 3;
 ///
 /// # Safety
 /// `table` was initialised; `node_or_parent` and `search_result` are writable.
-pub unsafe extern "system" fn RtlLookupElementGenericTableFullAvl(
+pub unsafe extern "C" fn RtlLookupElementGenericTableFullAvl(
     table: *mut RTL_AVL_TABLE,
     buffer: *mut c_void,
     node_or_parent: *mut *mut c_void,
@@ -501,7 +516,7 @@ pub unsafe extern "system" fn RtlEnumerateGenericTableAvl(
 /// `buffer` is null or a valid key buffer; `match_function` is null or a valid
 /// `PRTL_AVL_MATCH_FUNCTION`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "system" fn RtlEnumerateGenericTableLikeADirectory(
+pub unsafe extern "C" fn RtlEnumerateGenericTableLikeADirectory(
     table: *mut RTL_AVL_TABLE,
     match_function: *const c_void,
     match_data: *mut c_void,
@@ -512,8 +527,6 @@ pub unsafe extern "system" fn RtlEnumerateGenericTableLikeADirectory(
 ) -> *mut c_void {
     use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
     const STATUS_NO_MATCH: NTSTATUS = 0xC000_0272_u32 as NTSTATUS;
-    type MatchFn =
-        unsafe extern "system" fn(*mut RTL_AVL_TABLE, *mut c_void, *mut c_void) -> NTSTATUS;
 
     let tree = Table(table);
     let head = tree.head();
@@ -561,18 +574,16 @@ pub unsafe extern "system" fn RtlEnumerateGenericTableLikeADirectory(
             avl::first(&tree, head)
         };
 
-        let matcher: Option<MatchFn> = if match_function.is_null() {
-            None
-        } else {
-            Some(core::mem::transmute::<*const c_void, MatchFn>(
-                match_function,
-            ))
-        };
+        let match_addr = (!match_function.is_null()).then(|| match_function.addr());
 
         while node != 0 {
             let elem = (node + HEADER) as *mut c_void;
-            if let Some(m) = matcher {
-                let st = m(table, elem, match_data);
+            if let Some(m) = match_addr {
+                let st = seh::call(
+                    m,
+                    [table.addr(), elem.addr(), match_data.addr(), 0],
+                    &Guard::Nothing,
+                ) as NTSTATUS;
                 if st == STATUS_NO_MATCH {
                     node = avl::next(&tree, head, node);
                     continue;

@@ -268,9 +268,11 @@ pub struct RankedMutex {
 unsafe impl Sync for RankedMutex {}
 
 /// RAII hold on a [`RankedMutex`].
+#[must_use = "dropping the guard immediately releases the mutex"]
 pub struct RankedMutexGuard<'a> {
     lock: &'a RankedMutex,
     entered_rank: bool,
+    _not_send: core::marker::PhantomData<*mut ()>,
 }
 
 impl RankedMutex {
@@ -311,9 +313,11 @@ impl RankedMutex {
         }
         // SAFETY: `mutant` was initialized by `init`.
         unsafe { wait::wait(Some(self.mutant.get().cast()), None) };
+        crate::ke::thread::guard_enter();
         RankedMutexGuard {
             lock: self,
             entered_rank,
+            _not_send: core::marker::PhantomData,
         }
     }
 
@@ -324,6 +328,7 @@ impl RankedMutex {
     /// The calling thread holds this mutex and `entered_rank` matches the
     /// unwound [`RankedMutexGuard`]'s rank-entry flag.
     pub unsafe fn unlock_for_unwind(&self, entered_rank: bool) {
+        crate::ke::thread::guard_leave();
         // SAFETY: per the contract.
         unsafe { crate::ke::mutex::KeReleaseMutex(self.mutant.get().cast(), 0) };
         if entered_rank {
@@ -344,6 +349,7 @@ impl RankedMutexGuard<'_> {
 
 impl Drop for RankedMutexGuard<'_> {
     fn drop(&mut self) {
+        crate::ke::thread::guard_leave();
         // SAFETY: matching acquisition in `RankedMutex::lock`.
         unsafe { crate::ke::mutex::KeReleaseMutex(self.lock.mutant.get().cast(), 0) };
         if self.entered_rank {
@@ -369,6 +375,7 @@ unsafe impl Sync for RankedGuardedMutex {}
 /// `Drop::drop` so the fast mutex is released before `leave_passive_rank` and
 /// `irql::lower` (the release order is controlled by `Drop::drop`, not field
 /// declaration order).
+#[must_use = "dropping the guard immediately releases the guarded mutex"]
 pub struct RankedGuardedMutexGuard<'a> {
     lock: &'a RankedGuardedMutex,
     old_irql: u8,
@@ -447,13 +454,17 @@ pub struct PushLock<T> {
 unsafe impl<T: Send> Sync for PushLock<T> {}
 
 /// Shared (reader) guard for [`PushLock`].
+#[must_use = "dropping the guard immediately releases the push lock"]
 pub struct ReadGuard<'a, T> {
     lock: &'a PushLock<T>,
+    _not_send: core::marker::PhantomData<*mut ()>,
 }
 
 /// Exclusive (writer) guard for [`PushLock`].
+#[must_use = "dropping the guard immediately releases the push lock"]
 pub struct WriteGuard<'a, T> {
     lock: &'a PushLock<T>,
+    _not_send: core::marker::PhantomData<*mut ()>,
 }
 
 impl<T> PushLock<T> {
@@ -501,7 +512,11 @@ impl<T> PushLock<T> {
         self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
         unsafe { acquire(self.lock.get(), Access::Exclusive) };
-        WriteGuard { lock: self }
+        crate::ke::thread::guard_enter();
+        WriteGuard {
+            lock: self,
+            _not_send: core::marker::PhantomData,
+        }
     }
 
     /// Acquire shared access (reader), entering a critical region.
@@ -514,7 +529,11 @@ impl<T> PushLock<T> {
         self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
         unsafe { acquire(self.lock.get(), Access::Shared) };
-        ReadGuard { lock: self }
+        crate::ke::thread::guard_enter();
+        ReadGuard {
+            lock: self,
+            _not_send: core::marker::PhantomData,
+        }
     }
 
     /// Exclusive mutable access when the caller owns `&mut Self` (no lock needed;
@@ -531,6 +550,7 @@ impl<T> PushLock<T> {
     /// The calling thread holds an exclusive `WriteGuard` on `self` whose
     /// `Drop` will not run because SEH is unwinding past its frame.
     pub unsafe fn unlock_for_unwind(&self) {
+        crate::ke::thread::guard_leave();
         // SAFETY: per the contract.
         unsafe { release(self.lock.get(), pushlock::release_exclusive) };
         self.leave_rank();
@@ -548,6 +568,7 @@ impl<T> Deref for ReadGuard<'_, T> {
 
 impl<T> Drop for ReadGuard<'_, T> {
     fn drop(&mut self) {
+        crate::ke::thread::guard_leave();
         // SAFETY: matching shared acquire in `PushLock::read`.
         unsafe { release(self.lock.lock.get(), pushlock::release_shared) };
         self.lock.leave_rank();
@@ -572,6 +593,7 @@ impl<T> DerefMut for WriteGuard<'_, T> {
 
 impl<T> Drop for WriteGuard<'_, T> {
     fn drop(&mut self) {
+        crate::ke::thread::guard_leave();
         // SAFETY: matching exclusive acquire in `PushLock::lock`.
         unsafe { release(self.lock.lock.get(), pushlock::release_exclusive) };
         self.lock.leave_rank();

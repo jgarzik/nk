@@ -97,7 +97,7 @@ unsafe impl object::TypedBody for ResourceManager {
 unsafe impl object::SafeBody for ResourceManager {}
 
 pub(super) struct RmInner {
-    pub(super) callback: Option<TmRmNotification>,
+    pub(super) callback: ke::seh::DriverFn<TmRmNotification>,
     pub(super) rm_key: usize,
     pub(super) recovered: bool,
     pub(super) notifications: VecDeque<QueuedNotification>,
@@ -224,6 +224,17 @@ impl Transaction {
     }
 }
 
+/// Subordinate 2PC completion operation for [`Enlistment::complete`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnlistmentOp {
+    PrePrepare,
+    Prepare,
+    Commit,
+    Rollback,
+    RollbackEnlistment,
+    ReadOnly,
+}
+
 impl Enlistment {
     /// Return the owning `ResourceManager`'s GUID.
     pub fn rm_guid(&self) -> GUID {
@@ -245,14 +256,20 @@ impl Enlistment {
     }
 
     /// Complete a subordinate 2PC transition with optional virtual clock.
-    pub fn complete_op(
-        &self,
-        clk: Option<i64>,
-        op: unsafe extern "C" fn(*mut Enlistment, *const i64) -> NTSTATUS,
-    ) -> NTSTATUS {
+    pub fn complete(&self, op: EnlistmentOp, clk: Option<i64>) -> NTSTATUS {
         let clk_ptr = clk.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
+        let en = core::ptr::from_ref(self).cast_mut();
         // SAFETY: `self` is a live `Enlistment`; `clk_ptr` is null or local stack.
-        unsafe { op(core::ptr::from_ref(self).cast_mut(), clk_ptr) }
+        unsafe {
+            match op {
+                EnlistmentOp::PrePrepare => TmPrePrepareComplete(en, clk_ptr),
+                EnlistmentOp::Prepare => TmPrepareComplete(en, clk_ptr),
+                EnlistmentOp::Commit => TmCommitComplete(en, clk_ptr),
+                EnlistmentOp::Rollback => TmRollbackComplete(en, clk_ptr),
+                EnlistmentOp::RollbackEnlistment => TmRollbackEnlistment(en, clk_ptr),
+                EnlistmentOp::ReadOnly => TmReadOnlyEnlistment(en, clk_ptr),
+            }
+        }
     }
 }
 
@@ -301,7 +318,7 @@ pub(super) fn create_rm(
         state: SpinLock::new(
             Rank::TmResourceManager,
             RmInner {
-                callback: None,
+                callback: ke::seh::DriverFn::new(None),
                 rm_key: 0,
                 recovered: false,
                 notifications: VecDeque::new(),
@@ -910,7 +927,7 @@ pub unsafe extern "C" fn en_deleted(body: *mut c_void) {
     // without a successful `Record::Forget`), release the pin now so the WAL
     // cannot be pinned against compaction forever (`TM-2`).
     // SAFETY: `en`, `en.tx`, and `en.rm` are live until `drop_in_place(en)` below.
-    unsafe {
+    let pending_dispatch = unsafe {
         if (*en).persisted.swap(false, Ordering::AcqRel) {
             let en_ref = &*en;
             let tm = match en_ref.tx.as_ref() {
@@ -929,21 +946,31 @@ pub unsafe extern "C" fn en_deleted(body: *mut c_void) {
             }
         }
         if id != 0
-            && let Some(tx) = (*en).tx.as_ref()
+            && let Some(tx_ref) = (*en).tx.take()
         {
             // Unlink this enlistment and notify the transaction state machine in
             // one lock hold so an active commit/rollback quorum can never stall
             // waiting for a destroyed enlistment.
             let actions = {
-                let mut st = tx.state.lock();
+                let mut st = tx_ref.state.lock();
                 st.enlistments.retain(|&(_, p)| p != body.addr());
                 st.machine.remove_enlistment(id)
             };
-            let _ = dispatch_actions(tx.as_ptr(), actions);
+            Some((tx_ref, actions))
+        } else {
+            None
         }
-    }
-    // SAFETY: exclusive ownership at final reference drop; drops `en.tx` and `en.rm`.
+    };
+    // SAFETY: exclusive ownership at final reference drop; drops `en.rm` and remaining fields
+    // before any RM notification callback runs.
     unsafe { core::ptr::drop_in_place(en) };
+    if let Some((tx_ref, actions)) = pending_dispatch {
+        let tx_ptr = tx_ref.as_ptr();
+        ke::seh::drop_on_unwind(tx_ref, |_| {
+            // SAFETY: `tx_ptr` is pinned by `tx_ref` inside `drop_on_unwind`.
+            let _ = unsafe { dispatch_actions(tx_ptr, actions) };
+        });
+    }
 }
 
 // ---- Notification dispatch ----------------------------------------------
@@ -1410,14 +1437,11 @@ unsafe fn dispatch_actions_inner(
         return STATUS_SUCCESS;
     }
     // Resolve enlistment pointers and take temporary OB references under `tx.state`.
-    let targets: Vec<(*mut Enlistment, u32)> = {
+    let targets: VecDeque<(object::ObRef<Enlistment>, u32)> = {
         // SAFETY: `tx` is live.
         let inner = unsafe { (*tx).state.lock() };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "collects live transaction enlistments on commit/rollback notification"
-        )]
-        let mut out = Vec::with_capacity(actions.len());
+        let mut out = VecDeque::new();
+        let _ = out.try_reserve_exact(actions.len());
         for act in actions {
             if let Some(&(_, addr)) = inner
                 .enlistments
@@ -1426,8 +1450,8 @@ unsafe fn dispatch_actions_inner(
             {
                 let en = core::ptr::with_exposed_provenance_mut::<Enlistment>(addr);
                 // SAFETY: `tx.state` prevents `en_deleted` from freeing `en` until unlinked.
-                if unsafe { object::try_reference(en.cast()) } {
-                    out.push((en, act.mask));
+                if let Some(en_ref) = unsafe { object::ObRef::try_new_typed(en) } {
+                    out.push_back((en_ref, act.mask));
                 }
             }
         }
@@ -1444,7 +1468,7 @@ unsafe fn dispatch_actions_inner(
     // Write durable WAL record for prepare/commit/rollback waves BEFORE
     // notifying resource managers so a crash mid-delivery still recovers and a
     // failed WAL write never delivers a non-durable commit.
-    let wave_mask = targets.iter().fold(0u32, |acc, &(_, m)| acc | m);
+    let wave_mask = targets.iter().fold(0u32, |acc, (_, m)| acc | *m);
     if persist_wave {
         // SAFETY: `tx` and `(*tx).tm` are live.
         let persist_res = unsafe {
@@ -1502,21 +1526,25 @@ unsafe fn dispatch_actions_inner(
             // If WAL `Commit` failed after RMs were already prepared, deliver
             // `TRANSACTION_NOTIFY_ROLLBACK` to every prepared RM subscribed to
             // rollback so they release locks and roll back local state.
-            for (en, _) in targets {
-                if notify_rollback {
-                    // SAFETY: we hold a temporary OB reference to `en`.
-                    let subscribed =
-                        unsafe { ((*en).notification_mask & TRANSACTION_NOTIFY_ROLLBACK) != 0 };
+            ke::seh::drop_on_unwind(targets, |targets| {
+                while let Some((en_ptr, subscribed)) = targets.front().map(|(en, _)| {
+                    let subscribed = notify_rollback
+                        && (en.notification_mask & TRANSACTION_NOTIFY_ROLLBACK) != 0;
+                    (en.as_ptr(), subscribed)
+                }) {
                     if subscribed {
-                        // SAFETY: `en` is live and referenced.
+                        // SAFETY: `en_ptr` is live and pinned by `targets.front()`.
                         unsafe {
-                            deliver_enlistment_notification(en, TRANSACTION_NOTIFY_ROLLBACK, vclock)
+                            deliver_enlistment_notification(
+                                en_ptr,
+                                TRANSACTION_NOTIFY_ROLLBACK,
+                                vclock,
+                            )
                         };
                     }
+                    let _ = targets.pop_front();
                 }
-                // SAFETY: drop temporary OB references taken above.
-                unsafe { object::dereference(en.cast()) };
-            }
+            });
             return st;
         }
         if wave_mask & TRANSACTION_NOTIFY_COMMIT != 0 {
@@ -1544,20 +1572,107 @@ unsafe fn dispatch_actions_inner(
         // SAFETY: `done_event` lives in `tx`.
         unsafe { ke::wait::KeSetEvent((*tx).done_event.as_ptr(), 0, 0) };
     }
-    for (en, mask) in targets {
-        // Skip delivering stale PrePrepare/Prepare notifications if a
-        // concurrent rollback already transitioned `tx` to RollingBack/Aborted (`TM-4`).
-        let stale_prepare = already_aborted
-            && (mask & (nk_tm::state::TRANSACTION_NOTIFY_PREPREPARE | TRANSACTION_NOTIFY_PREPARE))
-                != 0;
-        if !stale_prepare {
-            // SAFETY: we hold a temporary OB reference to `en`.
-            unsafe { deliver_enlistment_notification(en, mask, vclock) };
+    ke::seh::drop_on_unwind(targets, |targets| {
+        while let Some((en_ptr, mask)) = targets.front().map(|(en, mask)| (en.as_ptr(), *mask)) {
+            // Skip delivering stale PrePrepare/Prepare notifications if a
+            // concurrent rollback already transitioned `tx` to RollingBack/Aborted (`TM-4`).
+            let stale_prepare = already_aborted
+                && (mask
+                    & (nk_tm::state::TRANSACTION_NOTIFY_PREPREPARE | TRANSACTION_NOTIFY_PREPARE))
+                    != 0;
+            if !stale_prepare {
+                // SAFETY: `en_ptr` is live and pinned by `targets.front()`.
+                unsafe { deliver_enlistment_notification(en_ptr, mask, vclock) };
+            }
+            let _ = targets.pop_front();
         }
-        // SAFETY: drop temporary OB reference taken above.
-        unsafe { object::dereference(en.cast()) };
-    }
+    });
     STATUS_SUCCESS
+}
+
+/// Unwinding signature of `PTM_RM_NOTIFICATION` used inside [`rm_notify_trampoline`].
+type TmRmNotificationUnwind = unsafe extern "C" fn(
+    enlistment_object: *mut Enlistment,
+    rm_context: *mut c_void,
+    transaction_context: *mut c_void,
+    transaction_notification: u32,
+    tm_virtual_clock: *mut i64,
+    argument_length: u32,
+    argument: *mut c_void,
+) -> NTSTATUS;
+
+struct RmNotifyArgs {
+    callback: usize,
+    enlistment: *mut Enlistment,
+    rm_context: *mut c_void,
+    transaction_context: *mut c_void,
+    notification: u32,
+    virtual_clock: *mut i64,
+    argument_length: u32,
+    argument: *mut c_void,
+}
+
+/// Trampoline invoked under [`ke::seh::call`] to forward all seven
+/// `PTM_RM_NOTIFICATION` arguments (more than `seh::call`'s four register args).
+///
+/// # Safety
+/// `args` points to a live `RmNotifyArgs` whose `callback` is a valid RM
+/// notification routine callable with the packaged arguments.
+unsafe extern "C" fn rm_notify_trampoline(args: *mut RmNotifyArgs) -> usize {
+    // SAFETY: per caller contract; `args` lives on the caller's stack frame
+    // across `ke::seh::call` and contains no `Drop` fields.
+    unsafe {
+        let a = &*args;
+        let cb = core::mem::transmute::<usize, TmRmNotificationUnwind>(a.callback);
+        cb(
+            a.enlistment,
+            a.rm_context,
+            a.transaction_context,
+            a.notification,
+            a.virtual_clock,
+            a.argument_length,
+            a.argument,
+        ) as usize
+    }
+}
+
+/// Invoke a registered RM notification callback through [`ke::seh::call`] so
+/// driver SEH exceptions unwind cleanly without skipping NK cleanup (`TM-3`).
+///
+/// # Safety
+/// `callback` is a registered `TmRmNotification` address and all pointer
+/// arguments are valid for the duration of the callback; no uncovered NK RAII
+/// guards or unguarded `Drop` locals may live above the caller's SEH frame.
+#[allow(clippy::too_many_arguments)]
+unsafe fn invoke_rm_callback(
+    callback: usize,
+    enlistment: *mut Enlistment,
+    rm_context: *mut c_void,
+    transaction_context: *mut c_void,
+    notification: u32,
+    virtual_clock: *mut i64,
+    argument_length: u32,
+    argument: *mut c_void,
+) -> NTSTATUS {
+    let mut args = RmNotifyArgs {
+        callback,
+        enlistment,
+        rm_context,
+        transaction_context,
+        notification,
+        virtual_clock,
+        argument_length,
+        argument,
+    };
+    // SAFETY: `rm_notify_trampoline` forwards all 7 args to `callback` under
+    // `Guard::Nothing`; callers wrap any live `Drop` locals in `drop_on_unwind`.
+    unsafe {
+        ke::seh::call(
+            rm_notify_trampoline as *const () as usize,
+            [(&raw mut args).addr(), 0, 0, 0],
+            &ke::seh::Guard::Nothing,
+        ) as NTSTATUS
+    }
 }
 
 /// Deliver a single 2PC notification (`mask`) to `en`'s resource manager
@@ -1576,8 +1691,8 @@ unsafe fn deliver_enlistment_notification(en: *mut Enlistment, mask: u32, vclock
     let (cb, rm_key) = {
         // SAFETY: `rm` is live.
         let mut rm_st = unsafe { (*rm).state.lock() };
-        if let Some(cb) = rm_st.callback {
-            (Some(cb), rm_st.rm_key)
+        if let Some(cb_addr) = rm_st.callback.addr() {
+            (Some(cb_addr), rm_st.rm_key)
         } else {
             rm_st.notifications.push_back(QueuedNotification {
                 transaction_key: en_key,
@@ -1588,11 +1703,12 @@ unsafe fn deliver_enlistment_notification(en: *mut Enlistment, mask: u32, vclock
             (None, 0)
         }
     };
-    if let Some(cb) = cb {
+    if let Some(cb_addr) = cb {
         let mut clk = vclock;
-        // SAFETY: RM callback registered via `TmEnableCallbacks`, invoked outside all locks.
+        // SAFETY: RM callback registered via `TmEnableCallbacks`, invoked outside all locks via SEH.
         let _ = unsafe {
-            cb(
+            invoke_rm_callback(
+                cb_addr,
                 en,
                 core::ptr::with_exposed_provenance_mut(rm_key),
                 core::ptr::with_exposed_provenance_mut(en_key),
@@ -1644,7 +1760,10 @@ unsafe fn advance_enlistment(
             f(&mut st.machine, id)
         };
         match res {
-            Ok(actions) => dispatch_actions(tx_ref.as_ptr(), actions),
+            Ok(actions) => {
+                let tx_ptr = tx_ref.as_ptr();
+                ke::seh::drop_on_unwind(tx_ref, |_| dispatch_actions(tx_ptr, actions))
+            }
             Err(e) => tx_err_status(e),
         }
     }
@@ -1877,7 +1996,7 @@ pub unsafe extern "C" fn TmEnableCallbacks(
     let rm = resource_manager;
     // SAFETY: per caller contract.
     let mut st = unsafe { (*rm).state.lock() };
-    st.callback = callback_routine;
+    st.callback = ke::seh::DriverFn::new(callback_routine);
     st.rm_key = rm_key.expose_provenance();
     STATUS_SUCCESS
 }
@@ -2076,61 +2195,76 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
         // SAFETY: per caller contract.
         let mut st = unsafe { (*rm).state.lock() };
         st.recovered = true;
-        if let Some(cb) = st.callback {
-            (Some(cb), st.rm_key)
+        if let Some(cb_addr) = st.callback.addr() {
+            (Some(cb_addr), st.rm_key)
         } else {
             (None, 0)
         }
     };
-    if let Some(cb) = cb {
-        for mut entry in recovered {
-            let mask = match entry.outcome {
-                Outcome::Committed => TRANSACTION_NOTIFY_COMMIT,
-                Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,
-            };
-            let mut clk = entry.virtual_clock;
-            let arg_len = entry.recovery_info.len() as u32;
-            let arg_ptr = if arg_len == 0 {
-                core::ptr::null_mut()
-            } else {
-                entry.recovery_info.as_mut_ptr().cast()
-            };
-            let en_ptr = match materialize(&entry) {
-                Some(en) => {
-                    // Hold a temporary reference across `cb` so synchronous
-                    // `TmCommitComplete`/`TmRollbackComplete` releasing the RM's
-                    // ownership reference cannot free `en` before `cb` returns.
-                    // SAFETY: `en` is live.
-                    unsafe { object::reference(en.cast()) };
-                    en
+    if let Some(cb_addr) = cb {
+        let pending: VecDeque<RecoveredEnlistment> = recovered.into();
+        ke::seh::drop_on_unwind(
+            (pending, None::<object::ObRef<Enlistment>>),
+            |(pending, active_en)| {
+                loop {
+                    let (mask, mut clk, arg_len, arg_ptr, en_ptr) = {
+                        let Some(entry) = pending.front_mut() else {
+                            break;
+                        };
+                        let mask = match entry.outcome {
+                            Outcome::Committed => TRANSACTION_NOTIFY_COMMIT,
+                            Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,
+                        };
+                        let clk = entry.virtual_clock;
+                        let arg_len = entry.recovery_info.len() as u32;
+                        let arg_ptr = if arg_len == 0 {
+                            core::ptr::null_mut()
+                        } else {
+                            entry.recovery_info.as_mut_ptr().cast()
+                        };
+                        let en_ptr = match materialize(entry) {
+                            Some(en) => {
+                                // Hold a temporary reference across `cb` inside `drop_on_unwind`
+                                // so synchronous `TmCommitComplete`/`TmRollbackComplete` releasing
+                                // the RM's ownership reference cannot free `en` before `cb`
+                                // returns, and an unwinding callback still releases the ref.
+                                // SAFETY: `en` is live.
+                                let en_ref = unsafe { object::ObRef::new_typed(en) };
+                                let ptr = en_ref.as_ptr();
+                                *active_en = Some(en_ref);
+                                ptr
+                            }
+                            None => core::ptr::null_mut(),
+                        };
+                        (mask, clk, arg_len, arg_ptr, en_ptr)
+                    };
+                    // SAFETY: invoke registered RM callback outside all locks via SEH.
+                    // Do NOT log `Record::Forget` here: only `TmCommitComplete` /
+                    // `TmRollbackComplete` / `TmReadOnlyEnlistment` forgets a recovered
+                    // enlistment, preserving durability if the RM completes asynchronously
+                    // (`STATUS_PENDING`) or crashes before finishing recovery.
+                    let _ = unsafe {
+                        invoke_rm_callback(
+                            cb_addr,
+                            en_ptr,
+                            core::ptr::with_exposed_provenance_mut(rm_key),
+                            core::ptr::null_mut(),
+                            mask,
+                            &raw mut clk,
+                            arg_len,
+                            arg_ptr,
+                        )
+                    };
+                    *active_en = None;
+                    let _ = pending.pop_front();
                 }
-                None => core::ptr::null_mut(),
-            };
-            // SAFETY: invoke registered RM callback outside all locks.
-            // Do NOT log `Record::Forget` here: only `TmCommitComplete` /
-            // `TmRollbackComplete` / `TmReadOnlyEnlistment` forgets a recovered
-            // enlistment, preserving durability if the RM completes asynchronously
-            // (`STATUS_PENDING`) or crashes before finishing recovery.
-            let _ = unsafe {
-                cb(
-                    en_ptr,
-                    core::ptr::with_exposed_provenance_mut(rm_key),
-                    core::ptr::null_mut(),
-                    mask,
-                    &raw mut clk,
-                    arg_len,
-                    arg_ptr,
-                )
-            };
-            if !en_ptr.is_null() {
-                // SAFETY: drop temporary callback-duration reference.
-                unsafe { object::dereference(en_ptr.cast()) };
-            }
-        }
+            },
+        );
         let mut clk = 0i64;
-        // SAFETY: invoke registered RM callback outside all locks.
+        // SAFETY: invoke registered RM callback outside all locks via SEH.
         let _ = unsafe {
-            cb(
+            invoke_rm_callback(
+                cb_addr,
                 core::ptr::null_mut(),
                 core::ptr::with_exposed_provenance_mut(rm_key),
                 core::ptr::null_mut(),

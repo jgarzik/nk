@@ -141,15 +141,6 @@ impl Pending {
     }
 }
 
-/// What [`start`] owes if the dispatch routine is unwound: the critical
-/// region it called the routine in.
-///
-/// # Safety
-/// The thread is in that critical region.
-unsafe fn leave_critical_region(_: *mut c_void) {
-    ke::mutex::KeLeaveCriticalRegion();
-}
-
 /// Fill in the common requestor fields and send the IRP on behalf of
 /// `mode`.
 ///
@@ -206,12 +197,10 @@ unsafe fn start_with_iosb(
         // nkc-mutex does (oracle/nkc-mutex.txt). The request goes to
         // the device it was sized for (`request`).
         let device_object = (*irp::next_location(irp)).DeviceObject;
-        let guard = Guard::Undo {
-            undo: leave_critical_region,
-            context: core::ptr::null_mut(),
-        };
         let dispatch_status =
-            ke::mutex::in_critical_region(|| irp::call_driver(device_object, irp, &guard));
+            ke::seh::drop_on_unwind(ke::mutex::CriticalRegionGuard::enter(), |_| {
+                irp::call_driver(device_object, irp, &Guard::Nothing)
+            });
         Pending {
             irp,
             waiting,
@@ -481,11 +470,9 @@ unsafe fn send_async_referenced_ex(
             event_raw,
         );
         let device_object = (*irp::next_location(irp)).DeviceObject;
-        let guard = Guard::Undo {
-            undo: leave_critical_region,
-            context: core::ptr::null_mut(),
-        };
-        let status = ke::mutex::in_critical_region(|| irp::call_driver(device_object, irp, &guard));
+        let status = ke::seh::drop_on_unwind(ke::mutex::CriticalRegionGuard::enter(), |_| {
+            irp::call_driver(device_object, irp, &Guard::Nothing)
+        });
         if sync_wait {
             if status == STATUS_PENDING {
                 let ev_ptr = if !held_event.is_null() {

@@ -323,31 +323,33 @@ fn nt_transfer_file(
         };
     }
     // SAFETY: `file_ref` keeps `fo` alive while acquiring its sync lock.
-    let _sync_lock = unsafe { SyncFileLock::acquire_for(fo, mode) }?;
+    let sync_lock = unsafe { SyncFileLock::acquire_for(fo, mode) }?;
     let ev_ref = prepare_io_event(rq, event)?;
-    // SAFETY: `buf` satisfies `mode`; consumes `file_ref`.
-    let r = unsafe {
-        file::transfer_referenced_sync(
-            file_ref,
-            granted,
-            major,
-            buf,
-            off,
-            mode,
-            io_status_block.addr(),
-        )
-    }
-    .map_err(|e| e.status())?;
-    let iosb = IO_STATUS_BLOCK {
-        Status: r.status,
-        Information: r.information,
-    };
-    io_status_block.write_iosb(iosb)?;
-    if let Some(ev) = ev_ref {
-        // SAFETY: `ev` holds a live reference to `KEVENT`.
-        unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
-    }
-    Ok(r.status)
+    crate::ke::seh::drop_on_unwind((ev_ref, sync_lock), |(ev_ref, _)| {
+        // SAFETY: `buf` satisfies `mode`; consumes `file_ref`.
+        let r = unsafe {
+            file::transfer_referenced_sync(
+                file_ref,
+                granted,
+                major,
+                buf,
+                off,
+                mode,
+                io_status_block.addr(),
+            )
+        }
+        .map_err(|e| e.status())?;
+        let iosb = IO_STATUS_BLOCK {
+            Status: r.status,
+            Information: r.information,
+        };
+        io_status_block.write_iosb(iosb)?;
+        if let Some(ev) = ev_ref.as_ref() {
+            // SAFETY: `ev` holds a live reference to `KEVENT`.
+            unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
+        }
+        Ok(r.status)
+    })
 }
 
 /// [`NtReadFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwreadfile):
@@ -928,36 +930,38 @@ fn nt_control_file(
     // the caller's event (consistent with `nt_transfer_file` and Windows
     // `IopAcquireFileObjectLock`, `ARCH-C1`).
     // SAFETY: `file_ref` keeps `fo` alive while acquiring the lock.
-    let _sync_lock = unsafe { SyncFileLock::acquire_for(fo, mode) }?;
+    let sync_lock = unsafe { SyncFileLock::acquire_for(fo, mode) }?;
     let ev_ref = prepare_io_event(rq, event)?;
-    // SAFETY: buffers satisfy `mode`; consumes `file_ref`.
-    let res = unsafe {
-        file::control_referenced_sync(
-            file_ref,
-            granted,
-            major,
-            control_code,
-            input,
-            output,
-            mode,
-            io_status_block.addr(),
-        )
-    };
-    match res {
-        Ok(r) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            io_status_block.write_iosb(iosb)?;
-            if let Some(ev) = ev_ref {
-                // SAFETY: `ev` holds a live reference to `KEVENT`.
-                unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
+    crate::ke::seh::drop_on_unwind((ev_ref, sync_lock), |(ev_ref, _)| {
+        // SAFETY: buffers satisfy `mode`; consumes `file_ref`.
+        let res = unsafe {
+            file::control_referenced_sync(
+                file_ref,
+                granted,
+                major,
+                control_code,
+                input,
+                output,
+                mode,
+                io_status_block.addr(),
+            )
+        };
+        match res {
+            Ok(r) => {
+                let iosb = IO_STATUS_BLOCK {
+                    Status: r.status,
+                    Information: r.information,
+                };
+                io_status_block.write_iosb(iosb)?;
+                if let Some(ev) = ev_ref.as_ref() {
+                    // SAFETY: `ev` holds a live reference to `KEVENT`.
+                    unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
+                }
+                Ok(log_ioctl_miss(r.status))
             }
-            Ok(log_ioctl_miss(r.status))
+            Err(e) => Err(log_ioctl_miss(e.status())),
         }
-        Err(e) => Err(log_ioctl_miss(e.status())),
-    }
+    })
 }
 
 /// [`NtDeviceIoControlFile`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntdeviceiocontrolfile).

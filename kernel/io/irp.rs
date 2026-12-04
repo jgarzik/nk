@@ -837,30 +837,48 @@ unsafe extern "C" fn completion_ex_trampoline(
     let saved = unsafe { raw.read() };
     // SAFETY: pool block is uniquely owned and no longer referenced.
     let _ = unsafe { pool::free(raw.cast()) };
-    // SAFETY: `irp` is live during completion; `saved.device` and `saved.driver`
-    // were pinned by `IoSetCompletionRoutineEx`.
-    let status = unsafe {
-        let wanted =
-            completion_routine_wanted(saved.control, (*irp).IoStatus.Status, (*irp).Cancel != 0);
-        if wanted {
-            seh::call(
-                saved.routine as usize,
-                [device.addr(), irp.addr(), saved.context.addr(), 0],
-                &Guard::Nothing,
-            ) as u32 as NTSTATUS
-        } else {
-            if (*irp).PendingReturned != 0 && (*irp).CurrentLocation <= (*irp).StackCount {
-                (*(*irp).CurrentStackLocation).Control |= SL_PENDING_RETURNED;
-            }
-            STATUS_SUCCESS
-        }
-    };
-    // SAFETY: releases the reference taken in `IoSetCompletionRoutineEx`.
-    unsafe { crate::ob::object::dereference(saved.device.cast()) };
-    if saved.pinned {
-        super::driver::unpin_completion(saved.driver);
+    struct CompletionExGuard {
+        device: *mut DEVICE_OBJECT,
+        driver: *mut DRIVER_OBJECT,
+        pinned: bool,
     }
-    status
+    impl Drop for CompletionExGuard {
+        fn drop(&mut self) {
+            // SAFETY: releases the reference and driver pin taken in `IoSetCompletionRoutineEx`.
+            unsafe { crate::ob::object::dereference(self.device.cast()) };
+            if self.pinned {
+                super::driver::unpin_completion(self.driver);
+            }
+        }
+    }
+    let guard = CompletionExGuard {
+        device: saved.device,
+        driver: saved.driver,
+        pinned: saved.pinned,
+    };
+    seh::drop_on_unwind(guard, |_| {
+        // SAFETY: `irp` is live during completion; `saved.device` and `saved.driver`
+        // were pinned by `IoSetCompletionRoutineEx`.
+        unsafe {
+            let wanted = completion_routine_wanted(
+                saved.control,
+                (*irp).IoStatus.Status,
+                (*irp).Cancel != 0,
+            );
+            if wanted {
+                seh::call(
+                    saved.routine as usize,
+                    [device.addr(), irp.addr(), saved.context.addr(), 0],
+                    &Guard::Nothing,
+                ) as u32 as NTSTATUS
+            } else {
+                if (*irp).PendingReturned != 0 && (*irp).CurrentLocation <= (*irp).StackCount {
+                    (*(*irp).CurrentStackLocation).Control |= SL_PENDING_RETURNED;
+                }
+                STATUS_SUCCESS
+            }
+        }
+    })
 }
 
 /// Release any [`CompletionEx`] wrapper, device reference, and driver unload

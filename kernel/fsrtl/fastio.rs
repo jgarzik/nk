@@ -22,6 +22,7 @@
 
 use crate::cc;
 use crate::io::fs::{IoGetTopLevelIrp, IoSetTopLevelIrp};
+use crate::ke::seh;
 use core::ffi::c_void;
 use nk_ntabi::cc::*;
 use nk_ntabi::ex::ERESOURCE;
@@ -106,14 +107,19 @@ unsafe fn take(
     Some((res, crit))
 }
 
-/// Run `f` with the top-level IRP set to the fast-I/O value.
+/// Run `f` with the top-level IRP set to the fast-I/O value, restoring it even
+/// on SEH unwind (`FSCC-4`).
 fn as_fast_io<R>(f: impl FnOnce() -> R) -> R {
+    struct TopLevelIrpGuard;
+    impl Drop for TopLevelIrpGuard {
+        fn drop(&mut self) {
+            // SAFETY: balanced with `IoSetTopLevelIrp(FAST_IO_TOP_LEVEL_IRP)` below.
+            unsafe { IoSetTopLevelIrp(core::ptr::null_mut()) };
+        }
+    }
     // SAFETY: the slot is the file system's to read; reset after.
     unsafe { IoSetTopLevelIrp(FAST_IO_TOP_LEVEL_IRP as *mut _) };
-    let r = f();
-    // SAFETY: as above.
-    unsafe { IoSetTopLevelIrp(core::ptr::null_mut()) };
-    r
+    seh::drop_on_unwind(TopLevelIrpGuard, |_| f())
 }
 
 /// The read paths' common shape: `read` runs with the header's resource
@@ -147,17 +153,17 @@ unsafe fn read_path(
         }
         let h = header(file);
         let resource = (*h).Resource;
-        let Some(_held) = take(resource, false, wait) else {
+        let Some(held) = take(resource, false, wait) else {
             return 0;
         };
-        let done = 'body: {
+        let done = seh::drop_on_unwind(held, |_| {
             if !possible(file) {
-                break 'body false;
+                return false;
             }
             let size = (&raw const (*h).FileSize).read();
             if start >= size {
                 report(iosb, STATUS_END_OF_FILE, 0);
-                break 'body true;
+                return true;
             }
             let length = (i64::from(length)).min(size - start) as u32;
             match as_fast_io(|| read(start as u64, length)) {
@@ -169,7 +175,7 @@ unsafe fn read_path(
                 }
                 Ok(false) | Err(_) => false,
             }
-        };
+        });
         u8::from(done)
     }
 }
@@ -313,25 +319,25 @@ unsafe fn write_path(
                 Some(end) => end > valid,
                 None => return 0,
             };
-        let Some(_held) = take(resource, exclusive, wait) else {
+        let Some(held) = take(resource, exclusive, wait) else {
             return 0;
         };
-        let done = 'body: {
+        let done = seh::drop_on_unwind(held, |_| {
             if !possible(file) {
-                break 'body false;
+                return false;
             }
             let size = (&raw const (*h).FileSize).read();
             let valid = (&raw const (*h).ValidDataLength).read();
             let start = if append { size } else { requested };
             let Some(end) = start.checked_add(i64::from(length)) else {
-                break 'body false;
+                return false;
             };
             if start < 0
                 || start >= valid + ZERO_GAP
                 || end > (&raw const (*h).AllocationSize).read()
                 || (!exclusive && end > valid)
             {
-                break 'body false;
+                return false;
             }
             let grows = end > size;
             let set = |field: *mut i64, value: i64| {
@@ -339,23 +345,54 @@ unsafe fn write_path(
                     .then(|| crate::ex::resource::ResourceGuard::acquire_exclusive(paging, true));
                 field.write(value);
             };
+            struct FileSizeGuard {
+                field: *mut i64,
+                paging: *mut ERESOURCE,
+                restore: Option<i64>,
+            }
+            impl Drop for FileSizeGuard {
+                fn drop(&mut self) {
+                    if let Some(old_size) = self.restore.take() {
+                        // SAFETY: FCB header and paging resource remain live under `held`.
+                        unsafe {
+                            let _pg = (!self.paging.is_null()).then(|| {
+                                crate::ex::resource::ResourceGuard::acquire_exclusive(
+                                    self.paging,
+                                    true,
+                                )
+                            });
+                            self.field.write(old_size);
+                        }
+                    }
+                }
+            }
             if grows {
                 set(&raw mut (*h).FileSize, end);
             }
-            let r = as_fast_io(|| {
-                if start > valid {
-                    let (from, to) = (valid, start);
-                    if !cc::size::zero_data(file, from as u64, to as u64, wait)? {
-                        return Ok(false);
+            let r = seh::drop_on_unwind(
+                FileSizeGuard {
+                    field: &raw mut (*h).FileSize,
+                    paging,
+                    restore: grows.then_some(size),
+                },
+                |fs_guard| {
+                    let r = as_fast_io(|| {
+                        if start > valid {
+                            let (from, to) = (valid, start);
+                            if !cc::size::zero_data(file, from as u64, to as u64, wait)? {
+                                return Ok(false);
+                            }
+                        }
+                        write(start as u64, length)
+                    });
+                    if matches!(r, Ok(true)) {
+                        fs_guard.restore = None;
                     }
-                }
-                write(start as u64, length)
-            });
+                    r
+                },
+            );
             if !matches!(r, Ok(true)) {
-                if grows {
-                    set(&raw mut (*h).FileSize, size);
-                }
-                break 'body false;
+                return false;
             }
             if end > valid {
                 set(&raw mut (*h).ValidDataLength, end);
@@ -372,7 +409,7 @@ unsafe fn write_path(
             (*file).CurrentByteOffset = end;
             report(iosb, STATUS_SUCCESS, length as usize);
             true
-        };
+        });
         u8::from(done)
     }
 }

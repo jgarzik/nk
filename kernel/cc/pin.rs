@@ -1155,29 +1155,46 @@ pub unsafe extern "C" fn CcRepinBcb(bcb: *mut c_void) {
 /// Flush one BCB synchronously during `CcUnpinRepinnedBcb(..., write_through=1)`.
 /// Returns `Some(result)` when the BCB was dirty and flushed, or `None` if clean.
 fn flush_repinned_one(b: &Bcb) -> Option<IO_STATUS_BLOCK> {
+    struct DirtyGuard<'a> {
+        b: &'a Bcb,
+        restore: Option<(i64, i64)>,
+    }
+    impl Drop for DirtyGuard<'_> {
+        fn drop(&mut self) {
+            if let Some((oldest, lsn)) = self.restore.take() {
+                restore_dirty_lsns(self.b, oldest, lsn);
+            }
+        }
+    }
     // SAFETY: a BCB names its live map.
     let scm = unsafe { &*b.scm };
     // SAFETY: a BCB names its live map and resource.
-    let _res = uses_resource(scm)
+    let res = uses_resource(scm)
         .then(|| unsafe { resource::ResourceGuard::acquire_exclusive(b.resource(), true) });
-    let (was_dirty, oldest, lsn) = set_clean(b);
-    was_dirty.then(|| {
-        if lsn != 0 {
-            scm.flush_log_to_lsn(lsn);
-        }
-        cache::set_range_modified(b.base(), b.byte_length as usize);
-        let result = flush::flush_section(
-            scm.sop,
-            Some((b.file_offset, b.byte_length)),
-            Some(crate::fsrtl::acquire::CC_FLUSH),
-        );
-        if nt_error(result.Status)
-            && !nk_mm::section::is_write_error_fatal(true, false, result.Status)
-        {
-            restore_dirty_lsns(b, oldest, lsn);
-        }
-        result
-    })
+    crate::ke::seh::drop_on_unwind(
+        (DirtyGuard { b, restore: None }, res),
+        |(dirty_guard, _res)| {
+            let (was_dirty, oldest, lsn) = set_clean(b);
+            was_dirty.then(|| {
+                dirty_guard.restore = Some((oldest, lsn));
+                if lsn != 0 {
+                    scm.flush_log_to_lsn(lsn);
+                }
+                cache::set_range_modified(b.base(), b.byte_length as usize);
+                let result = flush::flush_section(
+                    scm.sop,
+                    Some((b.file_offset, b.byte_length)),
+                    Some(crate::fsrtl::acquire::CC_FLUSH),
+                );
+                if !(nt_error(result.Status)
+                    && !nk_mm::section::is_write_error_fatal(true, false, result.Status))
+                {
+                    dirty_guard.restore = None;
+                }
+                result
+            })
+        },
+    )
 }
 
 /// [`CcUnpinRepinnedBcb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccunpinrepinnedbcb):

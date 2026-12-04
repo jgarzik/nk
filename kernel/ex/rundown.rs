@@ -173,6 +173,7 @@ pub unsafe extern "C" fn ExReleaseRundownProtection(reference: *mut EX_RUNDOWN_R
 #[must_use = "dropping the guard immediately releases rundown protection"]
 pub struct RundownGuard {
     reference: *mut EX_RUNDOWN_REF,
+    _not_send: core::marker::PhantomData<*mut ()>,
 }
 
 impl RundownGuard {
@@ -186,13 +187,20 @@ impl RundownGuard {
     pub unsafe fn acquire(reference: *mut EX_RUNDOWN_REF) -> Option<Self> {
         // SAFETY: per the contract.
         let got = unsafe { ExAcquireRundownProtection(reference) };
-        (got != 0).then(|| Self { reference })
+        (got != 0).then(|| {
+            crate::ke::thread::guard_enter();
+            Self {
+                reference,
+                _not_send: core::marker::PhantomData,
+            }
+        })
     }
 }
 
 impl Drop for RundownGuard {
     #[inline]
     fn drop(&mut self) {
+        crate::ke::thread::guard_leave();
         // SAFETY: acquired in `Self::acquire` and still valid.
         unsafe { ExReleaseRundownProtection(self.reference) };
     }

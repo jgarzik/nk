@@ -135,6 +135,7 @@ impl KSpinLockGuard {
     pub unsafe fn acquire(lock: *mut KSPIN_LOCK) -> Self {
         // SAFETY: per the contract.
         let old_irql = unsafe { KeAcquireSpinLockRaiseToDpc(lock) };
+        super::thread::guard_enter();
         Self {
             lock,
             old_irql,
@@ -146,6 +147,7 @@ impl KSpinLockGuard {
 impl Drop for KSpinLockGuard {
     #[inline]
     fn drop(&mut self) {
+        super::thread::guard_leave();
         // SAFETY: acquired in `Self::acquire` and outlives this guard.
         unsafe { KeReleaseSpinLock(self.lock, self.old_irql) };
     }

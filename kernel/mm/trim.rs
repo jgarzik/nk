@@ -253,166 +253,168 @@ pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool
     if target_pages == 0 || !pagefile::has_pagefile() {
         return 0;
     }
-    let _swap_guard = space.lock_swap();
-    let arch_pt = arch::pt_arch();
-    let mut swapped_total = 0usize;
-    let mut cursor_va = 0u64;
+    crate::ke::seh::drop_on_unwind(space.lock_swap(), |_| {
+        let arch_pt = arch::pt_arch();
+        let mut swapped_total = 0usize;
+        let mut cursor_va = 0u64;
 
-    while swapped_total < target_pages {
-        let want = (target_pages - swapped_total).min(pagefile::SWAP_WRITE_CLUSTER);
-        let mut cands = [SwapCandidate {
-            va: 0,
-            pfn: 0,
-            mm_prot: 0,
-            trans_raw: 0,
-            slot: None,
-        }; pagefile::SWAP_WRITE_CLUSTER];
-        let mut ncands = 0usize;
+        while swapped_total < target_pages {
+            let want = (target_pages - swapped_total).min(pagefile::SWAP_WRITE_CLUSTER);
+            let mut cands = [SwapCandidate {
+                va: 0,
+                pfn: 0,
+                mm_prot: 0,
+                trans_raw: 0,
+                slot: None,
+            }; pagefile::SWAP_WRITE_CLUSTER];
+            let mut ncands = 0usize;
 
-        // Phase 1: gather candidates under `space.lock()`.
-        {
-            let mut inner = space.lock();
-            if inner.torn_down {
-                break;
-            }
-            let mut flush_lo = u64::MAX;
-            let mut flush_hi = 0u64;
-            let mut dirty_ww = [(0u64, 0u64); pagefile::SWAP_WRITE_CLUSTER];
-            let mut n_dirty_ww = 0usize;
-
-            for vad in inner.vads.iter() {
-                if ncands >= want {
+            // Phase 1: gather candidates under `space.lock()`.
+            {
+                let mut inner = space.lock();
+                if inner.torn_down {
                     break;
                 }
-                if !matches!(vad.kind, VadKind::Private) || vad.end <= cursor_va {
-                    continue;
-                }
-                let scan_start = vad.start.max(cursor_va);
-                let vad_start = vad.start;
-                let vad_ww = vad.write_watch;
-                let vad_end = vad.end;
-                space.walk_ptes(scan_start, vad_end, |va, slot| {
+                let mut flush_lo = u64::MAX;
+                let mut flush_hi = 0u64;
+                let mut dirty_ww = [(0u64, 0u64); pagefile::SWAP_WRITE_CLUSTER];
+                let mut n_dirty_ww = 0usize;
+
+                for vad in inner.vads.iter() {
                     if ncands >= want {
-                        return false;
+                        break;
                     }
-                    cursor_va = va + PAGE_SIZE as u64;
-                    let pte = slot.load(Ordering::Relaxed);
-                    if arch_pt.present(pte) && !inner.is_page_locked(va) {
-                        if !force_hot && try_age_pte(space, va, pte) {
-                            flush_lo = flush_lo.min(va);
-                            flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
-                        } else {
-                            let pa = arch_pt.addr(pte);
-                            let pfn = pa / PAGE_SIZE as u64;
-                            if pfn::try_pin_if_unpinned(pfn, false) {
-                                let mm_prot = user_hw_to_mm(
-                                    arch_pt.logical_writable(pte),
-                                    arch_pt.executable(pte),
-                                    (pte & arch_pt.cow_bit()) != 0,
-                                );
-                                let trans_raw = UserSwPte::Transition { pfn, mm_prot }.encode();
-                                let old = slot.swap(trans_raw, Ordering::AcqRel);
-                                if vad_ww && arch_pt.dirty(old) {
-                                    dirty_ww[n_dirty_ww] = (vad_start, va);
-                                    n_dirty_ww += 1;
-                                }
-                                flush_lo = flush_lo.min(va);
-                                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
-                                cands[ncands] = SwapCandidate {
-                                    va,
-                                    pfn,
-                                    mm_prot,
-                                    trans_raw,
-                                    slot: None,
-                                };
-                                ncands += 1;
-                            }
-                        }
-                    }
-                    ncands < want
-                });
-                if ncands < want {
-                    cursor_va = cursor_va.max(vad_end);
-                }
-            }
-            for &(vad_start, va) in &dirty_ww[..n_dirty_ww] {
-                inner.record_write_watch(vad_start, va);
-            }
-            if flush_hi > flush_lo {
-                arch::flush_tlb_range(
-                    flush_lo,
-                    ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
-                );
-            }
-        }
-
-        if ncands == 0 {
-            break;
-        }
-
-        // Phase 2: write candidate clusters to disk without holding `space.lock()`.
-        let mut written_any = false;
-        let mut off = 0usize;
-        while off < ncands {
-            let Some((pf_idx, first_page, run_len)) = pagefile::alloc_cluster(ncands - off) else {
-                break;
-            };
-            let mut pfns = [0u64; pagefile::SWAP_WRITE_CLUSTER];
-            for k in 0..run_len {
-                pfns[k] = cands[off + k].pfn;
-            }
-            let st = pagefile::write_cluster(pf_idx, first_page, &pfns[..run_len]);
-            if !nt_error(st) {
-                for k in 0..run_len {
-                    cands[off + k].slot = Some((pf_idx, first_page + k as u32));
-                }
-                written_any = true;
-            } else {
-                for k in 0..run_len {
-                    pagefile::free_slot(pf_idx, first_page + k as u32);
-                }
-            }
-            off += run_len;
-        }
-
-        // Phase 3: install `UserSwPte::Pagefile` PTEs and reclaim frames.
-        let mut round_swapped = 0usize;
-        {
-            let _inner = space.lock();
-            for c in &cands[..ncands] {
-                if let Some((pf_idx, pg_off)) = c.slot
-                    && space.read_pte(c.va) == c.trans_raw
-                {
-                    let pf_pte = UserSwPte::Pagefile {
-                        pf_index: pf_idx,
-                        page_offset: pg_off,
-                        mm_prot: c.mm_prot,
-                    }
-                    .encode();
-                    if space.write_pte(c.va, pf_pte).is_ok() {
-                        pfn::unpin_frame(c.pfn);
-                        // SAFETY: physical frames are unmapped and no longer referenced.
-                        unsafe { free_frames(c.pfn * PAGE_SIZE as u64, 1) };
-                        round_swapped += 1;
+                    if !matches!(vad.kind, VadKind::Private) || vad.end <= cursor_va {
                         continue;
                     }
+                    let scan_start = vad.start.max(cursor_va);
+                    let vad_start = vad.start;
+                    let vad_ww = vad.write_watch;
+                    let vad_end = vad.end;
+                    space.walk_ptes(scan_start, vad_end, |va, slot| {
+                        if ncands >= want {
+                            return false;
+                        }
+                        cursor_va = va + PAGE_SIZE as u64;
+                        let pte = slot.load(Ordering::Relaxed);
+                        if arch_pt.present(pte) && !inner.is_page_locked(va) {
+                            if !force_hot && try_age_pte(space, va, pte) {
+                                flush_lo = flush_lo.min(va);
+                                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                            } else {
+                                let pa = arch_pt.addr(pte);
+                                let pfn = pa / PAGE_SIZE as u64;
+                                if pfn::try_pin_if_unpinned(pfn, false) {
+                                    let mm_prot = user_hw_to_mm(
+                                        arch_pt.logical_writable(pte),
+                                        arch_pt.executable(pte),
+                                        (pte & arch_pt.cow_bit()) != 0,
+                                    );
+                                    let trans_raw = UserSwPte::Transition { pfn, mm_prot }.encode();
+                                    let old = slot.swap(trans_raw, Ordering::AcqRel);
+                                    if vad_ww && arch_pt.dirty(old) {
+                                        dirty_ww[n_dirty_ww] = (vad_start, va);
+                                        n_dirty_ww += 1;
+                                    }
+                                    flush_lo = flush_lo.min(va);
+                                    flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                                    cands[ncands] = SwapCandidate {
+                                        va,
+                                        pfn,
+                                        mm_prot,
+                                        trans_raw,
+                                        slot: None,
+                                    };
+                                    ncands += 1;
+                                }
+                            }
+                        }
+                        ncands < want
+                    });
+                    if ncands < want {
+                        cursor_va = cursor_va.max(vad_end);
+                    }
                 }
-                if let Some((pf_idx, pg_off)) = c.slot {
-                    pagefile::free_slot(pf_idx, pg_off);
+                for &(vad_start, va) in &dirty_ww[..n_dirty_ww] {
+                    inner.record_write_watch(vad_start, va);
                 }
-                pfn::unpin_frame(c.pfn);
+                if flush_hi > flush_lo {
+                    arch::flush_tlb_range(
+                        flush_lo,
+                        ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
+                    );
+                }
+            }
+
+            if ncands == 0 {
+                break;
+            }
+
+            // Phase 2: write candidate clusters to disk without holding `space.lock()`.
+            let mut written_any = false;
+            let mut off = 0usize;
+            while off < ncands {
+                let Some((pf_idx, first_page, run_len)) = pagefile::alloc_cluster(ncands - off)
+                else {
+                    break;
+                };
+                let mut pfns = [0u64; pagefile::SWAP_WRITE_CLUSTER];
+                for k in 0..run_len {
+                    pfns[k] = cands[off + k].pfn;
+                }
+                let st = pagefile::write_cluster(pf_idx, first_page, &pfns[..run_len]);
+                if !nt_error(st) {
+                    for k in 0..run_len {
+                        cands[off + k].slot = Some((pf_idx, first_page + k as u32));
+                    }
+                    written_any = true;
+                } else {
+                    for k in 0..run_len {
+                        pagefile::free_slot(pf_idx, first_page + k as u32);
+                    }
+                }
+                off += run_len;
+            }
+
+            // Phase 3: install `UserSwPte::Pagefile` PTEs and reclaim frames.
+            let mut round_swapped = 0usize;
+            {
+                let _inner = space.lock();
+                for c in &cands[..ncands] {
+                    if let Some((pf_idx, pg_off)) = c.slot
+                        && space.read_pte(c.va) == c.trans_raw
+                    {
+                        let pf_pte = UserSwPte::Pagefile {
+                            pf_index: pf_idx,
+                            page_offset: pg_off,
+                            mm_prot: c.mm_prot,
+                        }
+                        .encode();
+                        if space.write_pte(c.va, pf_pte).is_ok() {
+                            pfn::unpin_frame(c.pfn);
+                            // SAFETY: physical frames are unmapped and no longer referenced.
+                            unsafe { free_frames(c.pfn * PAGE_SIZE as u64, 1) };
+                            round_swapped += 1;
+                            continue;
+                        }
+                    }
+                    if let Some((pf_idx, pg_off)) = c.slot {
+                        pagefile::free_slot(pf_idx, pg_off);
+                    }
+                    pfn::unpin_frame(c.pfn);
+                }
+            }
+            swapped_total += round_swapped;
+            if !written_any && round_swapped == 0 {
+                break;
             }
         }
-        swapped_total += round_swapped;
-        if !written_any && round_swapped == 0 {
-            break;
-        }
-    }
 
-    if swapped_total > 0 {
-        TRIMMED_PAGES.fetch_add(swapped_total as u64, Ordering::Relaxed);
-    }
-    swapped_total
+        if swapped_total > 0 {
+            TRIMMED_PAGES.fetch_add(swapped_total as u64, Ordering::Relaxed);
+        }
+        swapped_total
+    })
 }
 
 /// Swap out up to `target_pages` unmapped `PagefileBacking` prototype frames

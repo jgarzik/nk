@@ -9,11 +9,11 @@
 #![deny(unsafe_code)]
 
 use super::{
-    Enlistment, ResourceManager, Transaction, TransactionManager, create_enlistment_handle,
-    create_rm, create_tm, create_tx, enumerate_en_guids, enumerate_rm_guids, enumerate_tm_guids,
-    enumerate_tx_guids, find_en_by_guid, find_rm_by_guid, find_tm_by_guid, find_tx_by_guid,
-    freeze_transactions, guid_key, new_guid, register_rm, register_tm, register_tx, tx_err_status,
-    wait_until_thawed,
+    Enlistment, EnlistmentOp, ResourceManager, Transaction, TransactionManager,
+    create_enlistment_handle, create_rm, create_tm, create_tx, enumerate_en_guids,
+    enumerate_rm_guids, enumerate_tm_guids, enumerate_tx_guids, find_en_by_guid, find_rm_by_guid,
+    find_tm_by_guid, find_tx_by_guid, freeze_transactions, guid_key, new_guid, register_rm,
+    register_tm, register_tx, tx_err_status, wait_until_thawed,
 };
 use crate::ke;
 use crate::ob::{handle, object};
@@ -381,7 +381,7 @@ pub(crate) fn recover_resource_manager(
     rm_handle: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let body = ref_handle::<ResourceManager>(rq, rm_handle, RESOURCEMANAGER_RECOVER)?;
-    Ok(body.recover())
+    Ok(ke::seh::drop_on_unwind(body, |body| body.recover()))
 }
 
 /// `NtGetNotificationResourceManager` (slot 250).
@@ -562,7 +562,7 @@ pub(crate) fn commit_transaction(
     }
     let res = tx.state.lock().machine.begin_commit();
     match res {
-        Ok(actions) => {
+        Ok(actions) => ke::seh::drop_on_unwind(tx, |tx| {
             let dst = tx.dispatch_actions(actions);
             if !nt_success(dst) {
                 Err(dst)
@@ -581,7 +581,7 @@ pub(crate) fn commit_transaction(
             } else {
                 Ok(STATUS_SUCCESS)
             }
-        }
+        }),
         Err(e) => Err(tx_err_status(e)),
     }
 }
@@ -595,7 +595,7 @@ pub(crate) fn rollback_transaction(
     let tx = ref_handle::<Transaction>(rq, tx_handle, TRANSACTION_ROLLBACK)?;
     let res = tx.state.lock().machine.begin_rollback();
     match res {
-        Ok(actions) => {
+        Ok(actions) => ke::seh::drop_on_unwind(tx, |tx| {
             let dst = tx.dispatch_actions(actions);
             if !nt_success(dst) {
                 Err(dst)
@@ -609,7 +609,7 @@ pub(crate) fn rollback_transaction(
             } else {
                 Ok(STATUS_SUCCESS)
             }
-        }
+        }),
         Err(e) => Err(tx_err_status(e)),
     }
 }
@@ -1009,11 +1009,13 @@ fn enlistment_handle_op(
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
     desired_access: u32,
-    op: unsafe extern "C" fn(*mut Enlistment, *const i64) -> NTSTATUS,
+    op: EnlistmentOp,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let clk_opt = tm_virtual_clock.read_opt()?;
     let body = ref_handle::<Enlistment>(rq, en_handle, desired_access)?;
-    Ok(body.complete_op(clk_opt, op))
+    Ok(ke::seh::drop_on_unwind(body, |body| {
+        body.complete(op, clk_opt)
+    }))
 }
 
 /// `NtPrePrepareComplete` (slot 307).
@@ -1027,7 +1029,7 @@ pub fn pre_prepare_complete(
         en_handle,
         tm_virtual_clock,
         ENLISTMENT_SUBORDINATE_RIGHTS,
-        super::TmPrePrepareComplete,
+        EnlistmentOp::PrePrepare,
     )
 }
 
@@ -1042,7 +1044,7 @@ pub fn prepare_complete(
         en_handle,
         tm_virtual_clock,
         ENLISTMENT_SUBORDINATE_RIGHTS,
-        super::TmPrepareComplete,
+        EnlistmentOp::Prepare,
     )
 }
 
@@ -1057,7 +1059,7 @@ pub fn commit_complete(
         en_handle,
         tm_virtual_clock,
         ENLISTMENT_SUBORDINATE_RIGHTS,
-        super::TmCommitComplete,
+        EnlistmentOp::Commit,
     )
 }
 
@@ -1072,7 +1074,7 @@ pub fn rollback_complete(
         en_handle,
         tm_virtual_clock,
         ENLISTMENT_SUBORDINATE_RIGHTS,
-        super::TmRollbackComplete,
+        EnlistmentOp::Rollback,
     )
 }
 
@@ -1087,7 +1089,7 @@ pub fn rollback_enlistment(
         en_handle,
         tm_virtual_clock,
         ENLISTMENT_SUBORDINATE_RIGHTS,
-        super::TmRollbackEnlistment,
+        EnlistmentOp::RollbackEnlistment,
     )
 }
 
@@ -1102,7 +1104,7 @@ pub fn read_only_enlistment(
         en_handle,
         tm_virtual_clock,
         ENLISTMENT_SUBORDINATE_RIGHTS,
-        super::TmReadOnlyEnlistment,
+        EnlistmentOp::ReadOnly,
     )
 }
 
@@ -1124,7 +1126,7 @@ pub fn recover_enlistment(
     _enlistment_key: UserVa,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let body = ref_handle::<Enlistment>(rq, en_handle, ENLISTMENT_RECOVER)?;
-    Ok(body.request_outcome())
+    Ok(ke::seh::drop_on_unwind(body, |body| body.request_outcome()))
 }
 
 /// `NtPrePrepareEnlistment` (slot 308): superior-TM pre-prepare initiation is

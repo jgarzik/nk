@@ -184,8 +184,7 @@ fn thread(_: usize) {
 /// mutex may be taken again by the thread that holds it.
 fn serialised<R>(f: impl FnOnce() -> R) -> R {
     crate::ke::irql::expect_passive("Plug and Play work");
-    let _guard = ENGINE.mutex.lock();
-    f()
+    seh::drop_on_unwind(ENGINE.mutex.lock(), |_| f())
 }
 
 /// Run `f` on the table of claims. For the thread that holds the

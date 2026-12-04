@@ -10,6 +10,7 @@
 #![allow(non_snake_case)]
 
 use super::splay::{RtlDelete, RtlSplay};
+use crate::ke::seh::{DriverFn, Guard};
 use core::cmp::Ordering;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
@@ -121,11 +122,20 @@ unsafe fn find_node(
         if root.is_null() {
             return Search::Empty;
         }
-        let compare = (*table)
-            .CompareRoutine
-            .expect("RTL_GENERIC_TABLE CompareRoutine");
+        let compare = DriverFn::new((*table).CompareRoutine);
         core_gt::find_node(&RawSplayLinks, root, |node| {
-            match compare(table, buffer, elem_ptr(node.cast::<EntryHeader>())) {
+            let res = compare
+                .invoke(
+                    [
+                        table.addr(),
+                        buffer.addr(),
+                        elem_ptr(node.cast::<EntryHeader>()).addr(),
+                        0,
+                    ],
+                    &Guard::Nothing,
+                )
+                .expect("RTL_GENERIC_TABLE CompareRoutine") as u32;
+            match res {
                 GENERIC_LESS_THAN => Ordering::Less,
                 GENERIC_GREATER_THAN => Ordering::Greater,
                 _ => Ordering::Equal,
@@ -157,14 +167,15 @@ pub unsafe extern "C" fn RtlInsertElementGenericTable(
             }
             return elem_ptr(existing.cast::<EntryHeader>());
         }
-        let alloc_fn = (*table)
-            .AllocateRoutine
-            .expect("RTL_GENERIC_TABLE AllocateRoutine");
+        let alloc_fn = DriverFn::new((*table).AllocateRoutine);
         let total = HEADER_SIZE.saturating_add(buffer_size as usize);
         let Ok(total_u32) = u32::try_from(total) else {
             return null_mut();
         };
-        let raw = alloc_fn(table, total_u32).cast::<EntryHeader>();
+        let raw_addr = alloc_fn
+            .invoke([table.addr(), total_u32 as usize, 0, 0], &Guard::Nothing)
+            .expect("RTL_GENERIC_TABLE AllocateRoutine");
+        let raw = core::ptr::with_exposed_provenance_mut::<EntryHeader>(raw_addr);
         if raw.is_null() {
             if !new_element.is_null() {
                 new_element.write(0);
@@ -244,8 +255,10 @@ pub unsafe extern "C" fn RtlDeleteElementGenericTable(
         (*table).OrderedPointer = head;
         (*table).WhichOrderedElement = 0;
         (*table).NumberGenericTableElements = (*table).NumberGenericTableElements.saturating_sub(1);
-        let free_fn = (*table).FreeRoutine.expect("RTL_GENERIC_TABLE FreeRoutine");
-        free_fn(table, node.cast());
+        let free_fn = DriverFn::new((*table).FreeRoutine);
+        free_fn
+            .invoke([table.addr(), node.addr(), 0, 0], &Guard::Nothing)
+            .expect("RTL_GENERIC_TABLE FreeRoutine");
         1
     }
 }
@@ -452,9 +465,7 @@ pub unsafe extern "C" fn RtlInsertElementGenericTableFull(
             TABLE_INSERT_AS_RIGHT => Search::InsertRight(node_or_parent.cast::<RTL_SPLAY_LINKS>()),
             _ => return null_mut(),
         };
-        let alloc_fn = (*table)
-            .AllocateRoutine
-            .expect("RTL_GENERIC_TABLE AllocateRoutine");
+        let alloc_fn = DriverFn::new((*table).AllocateRoutine);
         let Some(total) = buffer_size.checked_add(core::mem::size_of::<EntryHeader>() as u32)
         else {
             if !new_element.is_null() {
@@ -462,7 +473,10 @@ pub unsafe extern "C" fn RtlInsertElementGenericTableFull(
             }
             return null_mut();
         };
-        let raw = alloc_fn(table, total).cast::<EntryHeader>();
+        let raw_addr = alloc_fn
+            .invoke([table.addr(), total as usize, 0, 0], &Guard::Nothing)
+            .expect("RTL_GENERIC_TABLE AllocateRoutine");
+        let raw = core::ptr::with_exposed_provenance_mut::<EntryHeader>(raw_addr);
         if raw.is_null() {
             if !new_element.is_null() {
                 new_element.write(0);

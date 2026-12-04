@@ -35,7 +35,7 @@ pub mod throttle;
 pub mod vacb;
 
 use crate::arch::seh::Context;
-use crate::ke::seh::{EXCEPTION_NONCONTINUABLE, raise};
+use crate::ke::seh::{self, EXCEPTION_NONCONTINUABLE, Guard, raise};
 use crate::ke::spinlock::{Rank, SpinLock};
 use crate::mm::pool;
 use crate::mm::section::SectionRef;
@@ -323,8 +323,10 @@ impl Scm {
         };
         if let Some(f) = cb {
             // SAFETY: file system registered `FlushToLsn` via `CcSetLogHandleForFileEx`;
-            // invoked outside all Cc spinlocks at `PASSIVE_LEVEL`.
-            unsafe { f(lh, lsn) };
+            // invoked outside all Cc spinlocks at `PASSIVE_LEVEL` through SEH (`FSCC-4`).
+            unsafe {
+                seh::call(f as usize, [lh.addr(), lsn as usize, 0, 0], &Guard::Nothing);
+            }
         }
     }
 }
@@ -406,48 +408,112 @@ pub unsafe extern "C" fn CcGetDirtyPages(
         matching.reserve(needed - matching.len());
     }
 
-    let mut oldest_overall: i64 = 0;
-    for scm_ptr in matching {
-        // SAFETY: we hold an extra `refs` count on `scm_ptr`.
-        let scm = unsafe { &*scm_ptr };
-        let fo = scm.file_object.get();
-        let dirty_entries: alloc::vec::Vec<(i64, u32, i64, i64)> = scm.with_bcbs(|bcbs, _| {
-            let mut items = alloc::vec::Vec::new();
-            for &bptr in bcbs.iter() {
-                // SAFETY: BCBs on list are live under `bcb_lock`.
-                let b = unsafe { &*bptr };
-                let _d = DIRTY.lock();
-                if b.is_dirty() {
-                    let old = b.oldest_lsn.load(Ordering::Acquire);
-                    let new = b.newest_lsn.load(Ordering::Acquire);
-                    drop(_d);
-                    items.push((b.file_offset as i64, b.byte_length, old, new));
-                }
-            }
-            items
-        });
-        for (off, len, old_lsn, new_lsn) in dirty_entries {
-            if old_lsn != 0 && (oldest_overall == 0 || old_lsn < oldest_overall) {
-                oldest_overall = old_lsn;
-            }
-            if let Some(cb) = callback {
-                // SAFETY: caller-supplied `PDIRTY_PAGE_ROUTINE` invoked outside locks.
-                unsafe {
-                    cb(
-                        fo,
-                        &raw const off,
-                        len,
-                        &raw const old_lsn,
-                        &raw const new_lsn,
-                        context1,
-                        context2,
-                    )
-                };
+    /// Releases remaining `Scm` references if `PDIRTY_PAGE_ROUTINE` raises (`FSCC-4`).
+    struct DirtyRefsGuard {
+        list: alloc::vec::Vec<*const Scm>,
+        next: usize,
+        entries: alloc::vec::Vec<(i64, u32, i64, i64)>,
+    }
+    impl Drop for DirtyRefsGuard {
+        fn drop(&mut self) {
+            for &scm_ptr in &self.list[self.next..] {
+                // SAFETY: each remaining entry holds an extra `refs` count from the snapshot above.
+                unsafe { dereference(&*scm_ptr) };
             }
         }
-        dereference(scm);
     }
-    oldest_overall
+
+    struct DirtyPageCall {
+        cb: DirtyPageRoutine,
+        fo: *mut FILE_OBJECT,
+        off: i64,
+        len: u32,
+        old_lsn: i64,
+        new_lsn: i64,
+        context1: *mut core::ffi::c_void,
+        context2: *mut core::ffi::c_void,
+    }
+
+    /// # Safety
+    /// `call` points to a live `DirtyPageCall` on `CcGetDirtyPages`'s stack.
+    unsafe extern "C" fn invoke_dirty_page(call: *const DirtyPageCall) {
+        // SAFETY: `call` points to a live `DirtyPageCall` on `CcGetDirtyPages`'s stack.
+        let c = unsafe { &*call };
+        // SAFETY: caller-supplied 7-argument `PDIRTY_PAGE_ROUTINE` invoked under `seh::call`.
+        unsafe {
+            (c.cb)(
+                c.fo,
+                &raw const c.off,
+                c.len,
+                &raw const c.old_lsn,
+                &raw const c.new_lsn,
+                c.context1,
+                c.context2,
+            );
+        }
+    }
+
+    seh::drop_on_unwind(
+        DirtyRefsGuard {
+            list: matching,
+            next: 0,
+            entries: alloc::vec::Vec::new(),
+        },
+        |state| {
+            let mut oldest_overall: i64 = 0;
+            while state.next < state.list.len() {
+                let scm_ptr = state.list[state.next];
+                // SAFETY: we hold an extra `refs` count on `scm_ptr`.
+                let scm = unsafe { &*scm_ptr };
+                let fo = scm.file_object.get();
+                state.entries.clear();
+                scm.with_bcbs(|bcbs, _| {
+                    for &bptr in bcbs.iter() {
+                        // SAFETY: BCBs on list are live under `bcb_lock`.
+                        let b = unsafe { &*bptr };
+                        let _d = DIRTY.lock();
+                        if b.is_dirty() {
+                            let old = b.oldest_lsn.load(Ordering::Acquire);
+                            let new = b.newest_lsn.load(Ordering::Acquire);
+                            drop(_d);
+                            state
+                                .entries
+                                .push((b.file_offset as i64, b.byte_length, old, new));
+                        }
+                    }
+                });
+                for &(off, len, old_lsn, new_lsn) in &state.entries {
+                    if old_lsn != 0 && (oldest_overall == 0 || old_lsn < oldest_overall) {
+                        oldest_overall = old_lsn;
+                    }
+                    if let Some(cb) = callback {
+                        let call = DirtyPageCall {
+                            cb,
+                            fo,
+                            off,
+                            len,
+                            old_lsn,
+                            new_lsn,
+                            context1,
+                            context2,
+                        };
+                        // SAFETY: `invoke_dirty_page` calls the 7-arg `PDIRTY_PAGE_ROUTINE`
+                        // outside locks through `seh::call`.
+                        unsafe {
+                            seh::call(
+                                invoke_dirty_page as *const () as usize,
+                                [(&raw const call).addr(), 0, 0, 0],
+                                &Guard::Nothing,
+                            );
+                        }
+                    }
+                }
+                state.next += 1;
+                dereference(scm);
+            }
+            oldest_overall
+        },
+    )
 }
 
 /// [`CcIsThereDirtyLoggedPages`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccistheredirtyloggedpages):

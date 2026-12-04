@@ -17,6 +17,7 @@ use super::vacb::{self, View};
 use super::{MASTER, STATUS_INVALID_USER_BUFFER, Scm, cache_manager_bugcheck, cached, io_status};
 use super::{or_raise, pcm_of};
 use crate::arch::seh::{Context, fourth_argument, stack_argument};
+use crate::ke::seh::{self, Guard};
 use crate::mm::cache::{self, Resident};
 use crate::mm::{PAGE_SIZE, user};
 use nk_ntabi::cc::FO_WRITE_THROUGH;
@@ -123,8 +124,14 @@ pub unsafe extern "C" fn CcAsyncCopyRead(
     // SAFETY: `iosb` is writable per contract.
     unsafe { iosb.write_unaligned(out) };
     if let Some(cb) = completion_routine {
-        // SAFETY: driver-supplied completion callback.
-        unsafe { cb(context, iosb) };
+        // SAFETY: driver-supplied completion callback routed through SEH (`FSCC-4`).
+        unsafe {
+            seh::call(
+                cb as usize,
+                [context.addr(), iosb.addr(), 0, 0],
+                &Guard::Nothing,
+            );
+        }
     }
     status
 }

@@ -5,6 +5,7 @@
 
 use super::{lock_contexts, unlock_contexts};
 use crate::ex::pushlock::{PassiveRank, PushLock};
+use crate::ke::seh::{self, Guard};
 use crate::mm::pool;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -351,12 +352,16 @@ pub unsafe extern "C" fn FsRtlTeardownPerFileContexts(per_file_ptr: *mut *mut c_
         }
         let _ = pool::free(ctrl.cast());
     }
-    for (ctx, cb) in to_free {
-        if let Some(free_fn) = cb {
-            // SAFETY: driver-supplied `FreeCallback` invoked outside lock.
-            unsafe { free_fn(ctx.cast()) };
+    seh::drop_on_unwind(to_free.into_iter(), |iter| {
+        for (ctx, cb) in iter {
+            if let Some(free_fn) = cb {
+                // SAFETY: driver-supplied `FreeCallback` invoked outside lock through SEH (`FSCC-4`).
+                unsafe {
+                    seh::call(free_fn as usize, [ctx.addr(), 0, 0, 0], &Guard::Nothing);
+                }
+            }
         }
-    }
+    });
 }
 
 /// [`FsRtlInsertPerFileObjectContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlinsertperfileobjectcontext).

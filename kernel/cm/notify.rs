@@ -186,10 +186,15 @@ pub unsafe extern "C" fn CmRegisterMachineHiveLoadedNotification(
         return STATUS_INVALID_PARAMETER;
     }
     let cookie = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(0u64));
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; driver callback runs under `seh::call` with no
+    // live NK RAII guards or `Drop` locals (`cookie` is already owned by caller).
     unsafe {
         handle_out.write_unaligned(cookie.cast());
-        callback(context);
+        crate::ke::seh::call(
+            callback as usize,
+            [context.addr(), 0, 0, 0],
+            &crate::ke::seh::Guard::Nothing,
+        );
     }
     nk_ntabi::status::STATUS_SUCCESS
 }

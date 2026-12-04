@@ -419,22 +419,28 @@ fn release(lock: &TicketLock, id: usize, old_irql: u8) {
 /// the lock, known by the address `id`, in the processor's record, so
 /// the rules of rank apply to it as to any other. Dropping it does the
 /// reverse; the word is to be free again by then.
+#[must_use = "dropping the guard immediately releases the ranked lock"]
 pub struct Ranked {
     id: usize,
     old_irql: u8,
+    _not_send: core::marker::PhantomData<*mut ()>,
 }
 
 impl Ranked {
     pub fn enter(id: usize, rank: Rank) -> Self {
+        let old_irql = enter(id, rank);
+        arch::percpu().spin_guard_enter();
         Self {
             id,
-            old_irql: enter(id, rank),
+            old_irql,
+            _not_send: core::marker::PhantomData,
         }
     }
 }
 
 impl Drop for Ranked {
     fn drop(&mut self) {
+        arch::percpu().spin_guard_leave();
         leave(self.id, self.old_irql);
     }
 }
@@ -448,11 +454,18 @@ pub struct SpinLock<T> {
 // SAFETY: the lock gives one holder at a time exclusive access to `T`.
 unsafe impl<T: Send> Sync for SpinLock<T> {}
 
+#[must_use = "dropping the guard immediately releases the spin lock"]
 pub struct Guard<'a, T> {
     lock: &'a SpinLock<T>,
     /// The IRQL to return to.
     old_irql: u8,
+    /// `!Send` (`KE-5`): a spinlock guard raises IRQL on the acquiring CPU and
+    /// must be dropped on the same CPU.
+    _not_send: core::marker::PhantomData<*mut ()>,
 }
+
+// SAFETY: sharing `&Guard<'_, T>` only exposes `&T`, which is safe when `T: Sync`.
+unsafe impl<T: Sync> Sync for Guard<'_, T> {}
 
 /// The lock taken by force on the way to stopping the system. It is never
 /// released: nothing runs afterwards.
@@ -472,17 +485,24 @@ impl<T> SpinLock<T> {
     }
 
     pub fn lock(&self) -> Guard<'_, T> {
+        let old_irql = acquire(&self.lock, self.id(), self.rank);
+        arch::percpu().spin_guard_enter();
         Guard {
             lock: self,
-            old_irql: acquire(&self.lock, self.id(), self.rank),
+            old_irql,
+            _not_send: core::marker::PhantomData,
         }
     }
 
     /// Take the lock only if immediately uncontended; never spins.
     pub fn try_lock(&self) -> Option<Guard<'_, T>> {
-        try_acquire(&self.lock, self.id(), self.rank).map(|old_irql| Guard {
-            lock: self,
-            old_irql,
+        try_acquire(&self.lock, self.id(), self.rank).map(|old_irql| {
+            arch::percpu().spin_guard_enter();
+            Guard {
+                lock: self,
+                old_irql,
+                _not_send: core::marker::PhantomData,
+            }
         })
     }
 
@@ -530,6 +550,7 @@ impl<T> DerefMut for Guard<'_, T> {
 
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
+        arch::percpu().spin_guard_leave();
         release(&self.lock.lock, self.lock.id(), self.old_irql);
     }
 }

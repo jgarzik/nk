@@ -12,6 +12,7 @@
 #![allow(non_snake_case)]
 
 use crate::io::irp;
+use crate::ke::seh::{self, Guard};
 use crate::ke::wait;
 use crate::ke::{Rank, SpinLock};
 use crate::ob::object;
@@ -94,10 +95,8 @@ struct DualOplockKeyEcpContext {
     target_key_set: u8,
 }
 
-/// Callback signatures for `FsRtlCheckOplock*` and `FsRtlOplockBreak*`.
+/// Callback signature for `FsRtlCheckOplock*` and `FsRtlOplockBreak*` async wait completion.
 type WaitCompleteFn = unsafe extern "C" fn(context: *mut c_void, irp: *mut IRP);
-type PrePostIrpFn = unsafe extern "C" fn(context: *mut c_void, irp: *mut IRP);
-type AsyncNotifyFn = unsafe extern "C" fn(context: *mut c_void, status: NTSTATUS) -> NTSTATUS;
 
 struct PendingIrp {
     irp: *mut IRP,
@@ -227,57 +226,114 @@ unsafe fn mark_pending_and_arm_cancel(irp: *mut IRP) -> bool {
 /// # Safety
 /// Every IRP in `completions` has already had its cancel routine cleared and is
 /// exclusively owned by the caller.
-unsafe fn finish_break_completions(completions: Vec<(*mut IRP, BreakCompletion)>) {
-    for (irp_ptr, bc) in completions {
-        // SAFETY: we own `irp_ptr` exclusively.
-        unsafe {
-            let loc = (*irp_ptr).CurrentStackLocation;
-            if bc.handle_closed {
-                (*irp_ptr).IoStatus.Status = STATUS_OPLOCK_HANDLE_CLOSED;
-                (*irp_ptr).IoStatus.Information = 0;
-            } else if bc.granular {
-                let out_len = if loc.is_null() {
-                    0
-                } else {
-                    (*loc).Parameters[0] as usize
-                };
-                if !(*irp_ptr).SystemBuffer.is_null()
-                    && out_len >= size_of::<RequestOplockOutputBuffer>()
-                {
-                    let out = RequestOplockOutputBuffer {
-                        structure_version: REQUEST_OPLOCK_CURRENT_VERSION,
-                        structure_length: size_of::<RequestOplockOutputBuffer>() as u16,
-                        original_oplock_level: bc.original_level,
-                        new_oplock_level: bc.new_level,
-                        flags: if bc.ack_required {
-                            OUTPUT_FLAG_ACK_REQUIRED
-                        } else {
-                            0
-                        },
-                        access_mode: 0,
-                        share_mode: 0,
-                        _pad: 0,
-                    };
-                    (*irp_ptr)
-                        .SystemBuffer
-                        .cast::<RequestOplockOutputBuffer>()
-                        .write_unaligned(out);
-                    (*irp_ptr).IoStatus.Information = size_of::<RequestOplockOutputBuffer>();
-                } else {
-                    (*irp_ptr).IoStatus.Information = 0;
-                }
-                (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
-            } else {
-                (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
-                (*irp_ptr).IoStatus.Information = if (bc.new_level & LEVEL_R) != 0 {
-                    FILE_OPLOCK_BROKEN_TO_LEVEL_2
-                } else {
-                    FILE_OPLOCK_BROKEN_TO_NONE
-                };
-            }
-            irp::IofCompleteRequest(irp_ptr, 1);
+/// Dereferences pruned holder `EPROCESS` pointers on normal return or SEH unwind (`FSCC-4`).
+struct ProcDerefGuard(Vec<*mut u8>);
+
+impl Drop for ProcDerefGuard {
+    fn drop(&mut self) {
+        let procs = core::mem::take(&mut self.0);
+        if !procs.is_empty() {
+            // SAFETY: pruned under `OPLOCK_LOCK`.
+            unsafe { deref_procs(procs) };
         }
     }
+}
+
+/// Unlinks a stack `Waiter::Sync` entry from `obj.waiters` (or waits if another
+/// thread already drained it) so an SEH unwind never leaves a dangling stack
+/// `KEVENT` pointer on `obj.waiters` (`FSCC-4`).
+struct SyncWaiterGuard {
+    oplock: *mut *mut c_void,
+    event: *mut KEVENT,
+    armed: bool,
+}
+
+impl Drop for SyncWaiterGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let removed = {
+            let _g = OPLOCK_LOCK.lock();
+            // SAFETY: holding `OPLOCK_LOCK`.
+            if let Some(obj) = unsafe { get_object(self.oplock) } {
+                let before = obj.waiters.len();
+                obj.waiters
+                    .retain(|w| !matches!(w, Waiter::Sync { event } if *event == self.event));
+                obj.waiters.len() != before
+            } else {
+                false
+            }
+        };
+        if !removed {
+            // Another thread already drained our `Waiter::Sync` and will signal
+            // `self.event`; wait so the stack `KEVENT` stays live until signalled.
+            // SAFETY: stack `KEVENT` initialized before arming.
+            unsafe {
+                wait::KeWaitForSingleObject(self.event.cast(), 0, 0, 0, core::ptr::null());
+            }
+        }
+    }
+}
+
+/// Complete drained oplock-break IRPs outside `OPLOCK_LOCK`.
+///
+/// # Safety
+/// Every IRP in `completions` is live and exclusively owned by the caller.
+unsafe fn finish_break_completions(completions: Vec<(*mut IRP, BreakCompletion)>) {
+    seh::drop_on_unwind(completions.into_iter(), |iter| {
+        for (irp_ptr, bc) in iter {
+            // SAFETY: we own `irp_ptr` exclusively.
+            unsafe {
+                let loc = (*irp_ptr).CurrentStackLocation;
+                if bc.handle_closed {
+                    (*irp_ptr).IoStatus.Status = STATUS_OPLOCK_HANDLE_CLOSED;
+                    (*irp_ptr).IoStatus.Information = 0;
+                } else if bc.granular {
+                    let out_len = if loc.is_null() {
+                        0
+                    } else {
+                        (*loc).Parameters[0] as usize
+                    };
+                    if !(*irp_ptr).SystemBuffer.is_null()
+                        && out_len >= size_of::<RequestOplockOutputBuffer>()
+                    {
+                        let out = RequestOplockOutputBuffer {
+                            structure_version: REQUEST_OPLOCK_CURRENT_VERSION,
+                            structure_length: size_of::<RequestOplockOutputBuffer>() as u16,
+                            original_oplock_level: bc.original_level,
+                            new_oplock_level: bc.new_level,
+                            flags: if bc.ack_required {
+                                OUTPUT_FLAG_ACK_REQUIRED
+                            } else {
+                                0
+                            },
+                            access_mode: 0,
+                            share_mode: 0,
+                            _pad: 0,
+                        };
+                        (*irp_ptr)
+                            .SystemBuffer
+                            .cast::<RequestOplockOutputBuffer>()
+                            .write_unaligned(out);
+                        (*irp_ptr).IoStatus.Information = size_of::<RequestOplockOutputBuffer>();
+                    } else {
+                        (*irp_ptr).IoStatus.Information = 0;
+                    }
+                    (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
+                } else {
+                    (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
+                    (*irp_ptr).IoStatus.Information = if (bc.new_level & LEVEL_R) != 0 {
+                        FILE_OPLOCK_BROKEN_TO_LEVEL_2
+                    } else {
+                        FILE_OPLOCK_BROKEN_TO_NONE
+                    };
+                }
+                irp::IofCompleteRequest(irp_ptr, 1);
+            }
+        }
+    });
 }
 
 /// Wake a drained list of oplock break waiters outside `OPLOCK_LOCK`.
@@ -285,32 +341,40 @@ unsafe fn finish_break_completions(completions: Vec<(*mut IRP, BreakCompletion)>
 /// # Safety
 /// Every waiter in `waiters` is live and exclusively owned by the caller.
 unsafe fn wake_waiters(waiters: Vec<Waiter>) {
-    for w in waiters {
-        match w {
-            Waiter::Async {
-                irp: irp_ptr,
-                context,
-                completion,
-            } => {
-                // SAFETY: `completion` is a valid driver callback and `irp_ptr` is owned.
-                unsafe { completion(context, irp_ptr) };
-            }
-            Waiter::Notify { irp: irp_ptr } => {
-                // SAFETY: `irp_ptr` is exclusively owned.
-                unsafe {
-                    (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
-                    (*irp_ptr).IoStatus.Information = 0;
-                    irp::IofCompleteRequest(irp_ptr, 1);
+    seh::drop_on_unwind(waiters.into_iter(), |iter| {
+        for w in iter {
+            match w {
+                Waiter::Async {
+                    irp: irp_ptr,
+                    context,
+                    completion,
+                } => {
+                    // SAFETY: `completion` is a valid driver callback and `irp_ptr` is owned.
+                    unsafe {
+                        seh::call(
+                            completion as usize,
+                            [context.addr(), irp_ptr.addr(), 0, 0],
+                            &Guard::Nothing,
+                        );
+                    }
                 }
-            }
-            Waiter::Sync { event } => {
-                // SAFETY: synchronous waiter keeps stack `KEVENT` live until signalled.
-                unsafe {
-                    wait::KeSetEvent(event, 1, 0);
+                Waiter::Notify { irp: irp_ptr } => {
+                    // SAFETY: `irp_ptr` is exclusively owned.
+                    unsafe {
+                        (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
+                        (*irp_ptr).IoStatus.Information = 0;
+                        irp::IofCompleteRequest(irp_ptr, 1);
+                    }
+                }
+                Waiter::Sync { event } => {
+                    // SAFETY: synchronous waiter keeps stack `KEVENT` live until signalled.
+                    unsafe {
+                        wait::KeSetEvent(event, 1, 0);
+                    }
                 }
             }
         }
-    }
+    });
 }
 
 /// Pop all claimed IRPs matching `breaks` from `obj.pending_irps`.
@@ -420,26 +484,32 @@ unsafe extern "C" fn cancel_oplock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
     // `IoCancelIrp` atomically cleared `CancelRoutine` to null before calling us,
     // transferring exclusive completion ownership even if `FsRtlUninitializeOplock`
     // concurrently unlinked `obj` from `g.objects`.
-    // SAFETY: cancel routine claimed exclusive ownership of `irp_ptr`.
-    unsafe {
-        (*irp_ptr).IoStatus.Status = STATUS_CANCELLED;
-        (*irp_ptr).IoStatus.Information = 0;
-        if let Some((context, completion)) = cancelled_async {
-            // Invoke the filesystem's `OplockWaitCompleteRoutine` so it cleans
-            // up its `IRP_CONTEXT` allocated in `PostIrpRoutine` (`FSRTL-1`).
-            completion(context, irp_ptr);
-        } else {
-            irp::IofCompleteRequest(irp_ptr, 1);
-        }
-    }
-    if !waiters_to_wake.is_empty() {
-        // SAFETY: drained under `OPLOCK_LOCK`.
-        unsafe { wake_waiters(waiters_to_wake) };
-    }
-    if !dropped_procs.is_empty() {
-        // SAFETY: pruned under `OPLOCK_LOCK`.
-        unsafe { deref_procs(dropped_procs) };
-    }
+    seh::drop_on_unwind(
+        (waiters_to_wake, ProcDerefGuard(dropped_procs)),
+        |(waiters, _procs)| {
+            // SAFETY: cancel routine claimed exclusive ownership of `irp_ptr`.
+            unsafe {
+                (*irp_ptr).IoStatus.Status = STATUS_CANCELLED;
+                (*irp_ptr).IoStatus.Information = 0;
+                if let Some((context, completion)) = cancelled_async {
+                    // Invoke the filesystem's `OplockWaitCompleteRoutine` so it cleans
+                    // up its `IRP_CONTEXT` allocated in `PostIrpRoutine` (`FSRTL-1`).
+                    seh::call(
+                        completion as usize,
+                        [context.addr(), irp_ptr.addr(), 0, 0],
+                        &Guard::Nothing,
+                    );
+                } else {
+                    irp::IofCompleteRequest(irp_ptr, 1);
+                }
+            }
+            let to_wake = core::mem::take(waiters);
+            if !to_wake.is_empty() {
+                // SAFETY: drained under `OPLOCK_LOCK`.
+                unsafe { wake_waiters(to_wake) };
+            }
+        },
+    );
 }
 
 /// Extract an oplock key from an IRP's ECP list (if any) and record it for
@@ -622,12 +692,17 @@ pub unsafe extern "C" fn FsRtlUninitializeOplock(oplock: *mut *mut c_void) {
     };
     drop(empty_objects);
     // SAFETY: `boxed_ptr` is unlinked from `g.objects` and `*oplock`.
-    unsafe {
-        finish_break_completions(to_complete);
-        wake_waiters(to_wake);
-        deref_procs(to_deref);
-        drop(Box::from_raw(boxed_ptr));
-    }
+    let boxed = unsafe { Box::from_raw(boxed_ptr) };
+    seh::drop_on_unwind(
+        (to_complete, to_wake, ProcDerefGuard(to_deref), boxed),
+        |(completions, waiters, _procs, _boxed)| {
+            // SAFETY: claimed/drained under `OPLOCK_LOCK`.
+            unsafe {
+                finish_break_completions(core::mem::take(completions));
+                wake_waiters(core::mem::take(waiters));
+            }
+        },
+    );
 }
 
 /// [`FsRtlOplockFsctrl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtloplockfsctrl).
@@ -1101,104 +1176,141 @@ unsafe fn check_or_break_impl(
         }
     };
 
-    if !break_irps.is_empty() {
-        // SAFETY: claimed under `OPLOCK_LOCK`.
-        unsafe { finish_break_completions(break_irps) };
-    }
-    if !waiters_to_wake.is_empty() {
-        // SAFETY: drained under `OPLOCK_LOCK`.
-        unsafe { wake_waiters(waiters_to_wake) };
-    }
-    if !dropped_procs.is_empty() {
-        // SAFETY: pruned under `OPLOCK_LOCK`.
-        unsafe { deref_procs(dropped_procs) };
-    }
-
-    match wait_action {
-        WaitAction::Return(st) => st,
-        WaitAction::WaitAsync => {
-            // Invoke caller's `PostIrpRoutine` before pending (WDK contract).
-            if !post_irp_routine.is_null() {
-                // SAFETY: caller supplied a valid `POPLOCK_FS_PREPOST_IRP`.
-                let post_fn: PrePostIrpFn = unsafe { core::mem::transmute(post_irp_routine) };
-                // SAFETY: invoking caller's pre-post callback before pending `irp_ptr`.
-                unsafe { post_fn(context, irp_ptr) };
+    let sync_armed = matches!(wait_action, WaitAction::WaitSync);
+    let sync_event_ptr = sync_event.as_mut_ptr();
+    seh::drop_on_unwind(
+        (
+            break_irps,
+            waiters_to_wake,
+            ProcDerefGuard(dropped_procs),
+            SyncWaiterGuard {
+                oplock,
+                event: sync_event_ptr,
+                armed: sync_armed,
+            },
+        ),
+        |(break_irps, waiters_to_wake, _procs, sync_guard)| {
+            let to_complete = core::mem::take(break_irps);
+            if !to_complete.is_empty() {
+                // SAFETY: claimed under `OPLOCK_LOCK`.
+                unsafe { finish_break_completions(to_complete) };
             }
-            // SAFETY: caller supplied a valid `POPLOCK_WAIT_COMPLETE_ROUTINE`.
-            let comp_fn: WaitCompleteFn = unsafe { core::mem::transmute(completion_routine) };
-            let immediate_complete = {
-                let g = OPLOCK_LOCK.lock();
-                // SAFETY: holding `OPLOCK_LOCK`.
-                let obj_opt = unsafe { get_object(oplock) };
-                if let Some(obj) = obj_opt
-                    && obj.machine.is_breaking()
-                {
-                    // SAFETY: `irp_ptr` is owned by caller.
-                    if unsafe { mark_pending_and_arm_cancel(irp_ptr) } {
-                        obj.waiters.push(Waiter::Async {
-                            irp: irp_ptr,
-                            context,
-                            completion: comp_fn,
-                        });
-                        false
-                    } else {
-                        // Already cancelled after `post_fn` ran; invoke `comp_fn`
-                        // with `STATUS_CANCELLED` so the caller frees its context (`FSRTL-1`).
-                        drop(g);
-                        // SAFETY: `irp_ptr` was cancelled before being armed; mark pending
-                        // and invoke `comp_fn` per WDK `STATUS_PENDING` contract.
+            let to_wake = core::mem::take(waiters_to_wake);
+            if !to_wake.is_empty() {
+                // SAFETY: drained under `OPLOCK_LOCK`.
+                unsafe { wake_waiters(to_wake) };
+            }
+
+            match wait_action {
+                WaitAction::Return(st) => st,
+                WaitAction::WaitAsync => {
+                    // Invoke caller's `PostIrpRoutine` before pending (WDK contract).
+                    if !post_irp_routine.is_null() {
+                        // SAFETY: invoking caller's `POPLOCK_FS_PREPOST_IRP` through SEH (`FSCC-4`).
+                        unsafe {
+                            seh::call(
+                                post_irp_routine.addr(),
+                                [context.addr(), irp_ptr.addr(), 0, 0],
+                                &Guard::Nothing,
+                            );
+                        }
+                    }
+                    // SAFETY: caller supplied a valid `POPLOCK_WAIT_COMPLETE_ROUTINE`.
+                    let comp_fn: WaitCompleteFn =
+                        unsafe { core::mem::transmute(completion_routine) };
+                    let immediate_complete = {
+                        let g = OPLOCK_LOCK.lock();
+                        // SAFETY: holding `OPLOCK_LOCK`.
+                        let obj_opt = unsafe { get_object(oplock) };
+                        if let Some(obj) = obj_opt
+                            && obj.machine.is_breaking()
+                        {
+                            // SAFETY: `irp_ptr` is owned by caller.
+                            if unsafe { mark_pending_and_arm_cancel(irp_ptr) } {
+                                obj.waiters.push(Waiter::Async {
+                                    irp: irp_ptr,
+                                    context,
+                                    completion: comp_fn,
+                                });
+                                false
+                            } else {
+                                // Already cancelled after `post_fn` ran; invoke `comp_fn`
+                                // with `STATUS_CANCELLED` so the caller frees its context (`FSRTL-1`).
+                                drop(g);
+                                // SAFETY: `irp_ptr` was cancelled before being armed; mark pending
+                                // and invoke `comp_fn` per WDK `STATUS_PENDING` contract.
+                                unsafe {
+                                    let loc = (*irp_ptr).CurrentStackLocation;
+                                    if !loc.is_null() {
+                                        (*loc).Control |= SL_PENDING_RETURNED;
+                                    }
+                                    (*irp_ptr).IoStatus.Status = STATUS_CANCELLED;
+                                    (*irp_ptr).IoStatus.Information = 0;
+                                    seh::call(
+                                        comp_fn as usize,
+                                        [context.addr(), irp_ptr.addr(), 0, 0],
+                                        &Guard::Nothing,
+                                    );
+                                }
+                                return STATUS_PENDING;
+                            }
+                        } else {
+                            true
+                        }
+                    };
+                    if immediate_complete {
+                        // SAFETY: mark pending so caller's `STATUS_PENDING` contract holds,
+                        // then invoke `comp_fn` through SEH (`FSCC-4`).
                         unsafe {
                             let loc = (*irp_ptr).CurrentStackLocation;
                             if !loc.is_null() {
                                 (*loc).Control |= SL_PENDING_RETURNED;
                             }
-                            (*irp_ptr).IoStatus.Status = STATUS_CANCELLED;
-                            (*irp_ptr).IoStatus.Information = 0;
-                            comp_fn(context, irp_ptr);
+                            seh::call(
+                                comp_fn as usize,
+                                [context.addr(), irp_ptr.addr(), 0, 0],
+                                &Guard::Nothing,
+                            );
                         }
-                        return STATUS_PENDING;
                     }
-                } else {
-                    true
+                    STATUS_PENDING
                 }
-            };
-            if immediate_complete {
-                // SAFETY: mark pending so caller's `STATUS_PENDING` contract holds,
-                // then invoke `comp_fn` directly.
-                unsafe {
-                    let loc = (*irp_ptr).CurrentStackLocation;
-                    if !loc.is_null() {
-                        (*loc).Control |= SL_PENDING_RETURNED;
+                WaitAction::WaitSync => {
+                    loop {
+                        let to_ptr = if timeout != 0 && !notify_routine.is_null() {
+                            &raw const timeout
+                        } else {
+                            core::ptr::null()
+                        };
+                        // SAFETY: stack `KEVENT` registered in `obj.waiters`.
+                        let st = unsafe {
+                            wait::KeWaitForSingleObject(sync_event_ptr.cast(), 0, 0, 0, to_ptr)
+                        };
+                        if st == STATUS_TIMEOUT && !notify_routine.is_null() {
+                            // SAFETY: invoking caller's interim-timeout notification callback
+                            // through SEH (`FSCC-4`); `sync_guard` unlinks `sync_event` on unwind.
+                            let _ = unsafe {
+                                seh::call(
+                                    notify_routine.addr(),
+                                    [
+                                        notify_context.addr(),
+                                        OPLOCK_NOTIFY_BREAK_WAIT_INTERIM_TIMEOUT as usize,
+                                        0,
+                                        0,
+                                    ],
+                                    &Guard::Nothing,
+                                )
+                            };
+                            continue;
+                        }
+                        sync_guard.armed = false;
+                        break;
                     }
-                    comp_fn(context, irp_ptr);
+                    STATUS_SUCCESS
                 }
             }
-            STATUS_PENDING
-        }
-        WaitAction::WaitSync => {
-            loop {
-                let to_ptr = if timeout != 0 && !notify_routine.is_null() {
-                    &raw const timeout
-                } else {
-                    core::ptr::null()
-                };
-                // SAFETY: stack `KEVENT` registered in `obj.waiters`.
-                let st = unsafe {
-                    wait::KeWaitForSingleObject(sync_event.as_mut_ptr().cast(), 0, 0, 0, to_ptr)
-                };
-                if st == STATUS_TIMEOUT && !notify_routine.is_null() {
-                    // SAFETY: caller supplied a valid `POPLOCK_ASYNC_NOTIFY`.
-                    let nfn: AsyncNotifyFn = unsafe { core::mem::transmute(notify_routine) };
-                    // SAFETY: invoking caller's interim-timeout notification callback.
-                    let _ =
-                        unsafe { nfn(notify_context, OPLOCK_NOTIFY_BREAK_WAIT_INTERIM_TIMEOUT) };
-                    continue;
-                }
-                break;
-            }
-            STATUS_SUCCESS
-        }
-    }
+        },
+    )
 }
 
 /// [`FsRtlCheckOplock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlcheckoplock).

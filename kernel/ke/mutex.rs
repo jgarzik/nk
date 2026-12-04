@@ -398,6 +398,7 @@ impl CriticalRegionGuard {
     #[inline]
     pub fn enter() -> Self {
         KeEnterCriticalRegion();
+        thread::guard_enter();
         Self(core::marker::PhantomData)
     }
 }
@@ -405,14 +406,9 @@ impl CriticalRegionGuard {
 impl Drop for CriticalRegionGuard {
     #[inline]
     fn drop(&mut self) {
+        thread::guard_leave();
         KeLeaveCriticalRegion();
     }
-}
-
-/// Run `f` inside a critical region.
-pub fn in_critical_region<R>(f: impl FnOnce() -> R) -> R {
-    let _guard = CriticalRegionGuard::enter();
-    f()
 }
 
 /// RAII guard for a `FAST_MUTEX` acquired via [`ExAcquireFastMutex`].
@@ -432,6 +428,7 @@ impl FastMutexGuard {
     pub unsafe fn acquire(mutex: *mut FAST_MUTEX) -> Self {
         // SAFETY: per the contract.
         unsafe { ExAcquireFastMutex(mutex) };
+        thread::guard_enter();
         Self {
             mutex,
             _not_send: core::marker::PhantomData,
@@ -442,6 +439,7 @@ impl FastMutexGuard {
 impl Drop for FastMutexGuard {
     #[inline]
     fn drop(&mut self) {
+        thread::guard_leave();
         // SAFETY: acquired in `Self::acquire` and outlives this guard.
         unsafe { ExReleaseFastMutex(self.mutex) };
     }
@@ -464,6 +462,7 @@ impl FastMutexUnsafeGuard {
     pub unsafe fn acquire(mutex: *mut FAST_MUTEX) -> Self {
         // SAFETY: per the contract.
         unsafe { ExAcquireFastMutexUnsafe(mutex) };
+        thread::guard_enter();
         Self {
             mutex,
             _not_send: core::marker::PhantomData,
@@ -474,6 +473,7 @@ impl FastMutexUnsafeGuard {
 impl Drop for FastMutexUnsafeGuard {
     #[inline]
     fn drop(&mut self) {
+        thread::guard_leave();
         // SAFETY: acquired in `Self::acquire` and outlives this guard.
         unsafe { ExReleaseFastMutexUnsafe(self.mutex) };
     }
