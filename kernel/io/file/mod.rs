@@ -283,14 +283,6 @@ pub unsafe fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {
     }
 }
 
-/// The open file `handle` names, with a reference for a request to
-/// hold.
-pub(super) fn file_of(handle: u64) -> Result<*mut FILE_OBJECT, IoError> {
-    // SAFETY: kernel-internal helper resolving a kernel file handle.
-    let rq = unsafe { Requestor::kernel() };
-    file_for(handle, &rq, Needs::All(0)).map(|(file, _)| file)
-}
-
 /// What a request made for user mode needs its handle to have been
 /// granted, as the system service that makes the request on Windows
 /// asks. Kernel mode's handle is asked for nothing.
@@ -649,7 +641,7 @@ unsafe fn create_stream_file_object(
                             handle as usize,
                         ));
                     } else {
-                        close(handle);
+                        close_kernel_handle(handle);
                     }
                 }
                 Err(_) => {
@@ -720,14 +712,6 @@ pub unsafe extern "C" fn IoCreateStreamFileObjectLite(
     unsafe { create_stream_file_object(file, device, true, core::ptr::null_mut()) }
 }
 
-/// Read an entire file from the NT namespace (e.g. `\SystemRoot\System32\ntdll.dll`),
-/// bounded to 64 MiB, using `KernelMode` access checks.
-pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, NTSTATUS> {
-    // SAFETY: kernel-internal read of a system file path.
-    let rq = unsafe { Requestor::kernel() };
-    read_file_bytes_as(path, &rq)
-}
-
 /// Read an entire file from the NT namespace using `rq` for object
 /// namespace and file-system/device DACL enforcement, keeping the
 /// internal handle strictly kernel-only so user mode cannot close or hijack it.
@@ -737,73 +721,31 @@ pub fn read_file_bytes_as(path: &str, rq: &Requestor<'_>) -> Result<Vec<u8>, NTS
     let req = OpenRequest {
         desired_access: GENERIC_READ_SYNC,
         share_access: SHARE_READ_WRITE,
-        requestor_mode: rq.mode(),
         ..OpenRequest::new(path)
     };
-    let wide: Vec<u16> = path.encode_utf16().collect();
-    let (ob, granted, _) = parse::open_object_as(&req, &wide, &Extra::default())?;
-    // SAFETY: `ob` owns a live `FILE_OBJECT`; open a kernel-only handle so the
-    // read/query helpers run without exposing a transient user handle.
-    let handle = unsafe {
-        let file = ob.body().cast::<FILE_OBJECT>();
-        set_file_flags(file, FO_HANDLE_CREATED);
-        let res = handle::open_with(
-            ob.body(),
-            granted,
-            nk_ob::handles::Attributes::default(),
-            true,
-        );
-        if res.is_err() {
-            clear_file_flags(file, FO_HANDLE_CREATED);
-        }
-        drop(ob);
-        res
-    }?;
+    let (kf, _) = KernelFile::open(&req, rq)?;
     let mut std_info = [0u8; 24];
-    let q = query_information(handle, 5, &mut std_info);
-    if let Err(e) = q {
-        close(handle);
-        return Err(match e {
-            IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-            IoError::Handle(s) | IoError::Refused(s) => s,
-            IoError::NotCompleted { dispatch_status: s }
-            | IoError::StatusMismatch {
-                dispatch_status: s, ..
-            } => s,
-        });
-    }
+    kf.query_information(5, &mut std_info)
+        .map_err(IoError::status)?;
     let eof = i64::from_le_bytes(std_info[8..16].try_into().unwrap_or([0; 8]));
     if eof <= 0 || eof > 64 * 1024 * 1024 {
-        close(handle);
         return Err(STATUS_INVALID_IMAGE_FORMAT);
     }
     let total = eof as usize;
     let mut buf = Vec::new();
     if buf.try_reserve_exact(total).is_err() {
-        close(handle);
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     buf.resize(total, 0);
     let mut off = 0usize;
     while off < total {
         let chunk = (total - off).min(64 * 1024);
-        match read_at(handle, off as i64, &mut buf[off..off + chunk]) {
+        match kf.read_at(off as i64, &mut buf[off..off + chunk]) {
             Ok(r) if r.information > 0 => off += r.information,
             Ok(_) => break,
-            Err(e) => {
-                close(handle);
-                return Err(match e {
-                    IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-                    IoError::Handle(s) | IoError::Refused(s) => s,
-                    IoError::NotCompleted { dispatch_status: s }
-                    | IoError::StatusMismatch {
-                        dispatch_status: s, ..
-                    } => s,
-                });
-            }
+            Err(e) => return Err(e.status()),
         }
     }
-    close(handle);
     buf.truncate(off);
     Ok(buf)
 }

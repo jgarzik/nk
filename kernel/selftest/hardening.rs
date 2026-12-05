@@ -3774,11 +3774,13 @@ nk_harden_ss_end:
 
             // Create a dummy FILE_OBJECT handle with FILE_READ_DATA only (no FILE_WRITE_DATA).
             let mut file_h: u64 = 0;
-            if let Ok((fh, _)) = crate::io::file::open(&crate::io::file::OpenRequest {
-                desired_access: 0x0001, // FILE_READ_DATA only
-                requestor_mode: crate::svc::capture::PreviousMode::User,
-                ..crate::io::file::OpenRequest::new("\\Device\\Null")
-            }) {
+            if let Ok((fh, _)) = crate::io::file::open_for(
+                &crate::io::file::OpenRequest {
+                    desired_access: 0x0001, // FILE_READ_DATA only
+                    ..crate::io::file::OpenRequest::new("\\Device\\Null")
+                },
+                &crate::svc::capture::Requestor::user(),
+            ) {
                 file_h = fh;
             }
 

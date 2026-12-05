@@ -4096,11 +4096,9 @@ fn run_nkt(r: &mut Report, info: &BootInfo) {
     // so `nkt.exe`'s `ob.dir` test matches a booted Windows system.
     crate::test::keeps_what_it_started();
     let kd_dir: alloc::vec::Vec<u16> = "\\KnownDlls".encode_utf16().collect();
-    if let Ok((dir_body, _)) = crate::ob::create_directory_with_sd(None, &kd_dir, true, true, None)
-    {
-        // SAFETY: release our extra ref; `OBJ_PERMANENT` keeps `\KnownDlls` alive.
-        unsafe { crate::ob::object::dereference(dir_body) };
-    }
+    let _ = super::with_kernel_rq(|krq| {
+        crate::ob::create_directory_with_sd_ref(None, &kd_dir, true, true, None, krq)
+    });
     let kd_link: alloc::vec::Vec<u16> = "\\KnownDlls\\KnownDllPath".encode_utf16().collect();
     let kd_target: alloc::vec::Vec<u16> = "C:\\Windows\\System32".encode_utf16().collect();
     let _ = crate::ob::insert_link(&kd_link, &kd_target);
@@ -4119,7 +4117,7 @@ fn run_nkt(r: &mut Report, info: &BootInfo) {
         );
         return;
     }
-    let got = match crate::ps::sysdll::read_file_bytes(OUT_PATH) {
+    let got = match read_test_file_bytes(OUT_PATH) {
         Ok(bytes) => bytes,
         Err(st) => {
             r.fail(
@@ -4168,7 +4166,7 @@ fn run_syscall_storm(r: &mut Report, info: &BootInfo) {
         );
         return;
     }
-    let witness = match crate::ps::sysdll::read_file_bytes(WITNESS_PATH) {
+    let witness = match read_test_file_bytes(WITNESS_PATH) {
         Ok(bytes) => bytes,
         Err(st) => {
             r.fail(
@@ -4268,6 +4266,24 @@ fn run_autochk_dirty(r: &mut Report, info: &BootInfo) {
     run_autochk_common(r, info, "user.autochk.dirty", true);
 }
 
+/// Read a fixed system/test file under `KernelMode` for WinPE user-mode scenarios.
+#[cfg(target_arch = "x86_64")]
+fn read_test_file_bytes(path: &str) -> Result<alloc::vec::Vec<u8>, nk_ntabi::status::NTSTATUS> {
+    super::with_kernel_rq(|krq| crate::io::file::read_file_bytes_as(path, krq))
+}
+
+/// Create a permanent named kernel event for WinPE user-mode scenarios.
+#[cfg(target_arch = "x86_64")]
+fn create_test_event(
+    path: &[u16],
+    open_if: bool,
+) -> Result<(*mut u8, bool), nk_ntabi::status::NTSTATUS> {
+    super::with_kernel_rq(|krq| {
+        crate::ob::create_event_with_sd_ref(None, path, true, false, open_if, 0, 0, None, krq)
+            .map(|(ev, existed)| (ev.into_typed_raw().cast(), existed))
+    })
+}
+
 #[cfg(target_arch = "x86_64")]
 fn run_smss(r: &mut Report, info: &BootInfo) {
     use crate::ke::wait;
@@ -4283,7 +4299,7 @@ fn run_smss(r: &mut Report, info: &BootInfo) {
     let ev_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\NkSmssSubsysDone"
         .encode_utf16()
         .collect();
-    let (done_ev, _) = match ob::create_event(None, &ev_path, true, false, 0, 0) {
+    let (done_ev, _) = match create_test_event(&ev_path, false) {
         Ok(pair) => pair,
         Err(st) => {
             r.fail(
@@ -4377,7 +4393,7 @@ fn run_win32_cmd(r: &mut Report, info: &BootInfo) {
         );
         return;
     }
-    if crate::ps::sysdll::read_file_bytes("\\SystemRoot\\System32\\en-US\\cmd.exe.mui").is_err() {
+    if read_test_file_bytes("\\SystemRoot\\System32\\en-US\\cmd.exe.mui").is_err() {
         r.skip(
             "user.win32.cmd",
             format_args!("en-US\\cmd.exe.mui not staged (run tools/extract_winvm_data.py)"),
@@ -4388,7 +4404,7 @@ fn run_win32_cmd(r: &mut Report, info: &BootInfo) {
     let done_path: alloc::vec::Vec<u16> =
         "\\BaseNamedObjects\\NkWin32Done".encode_utf16().collect();
     let ok_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\NkWin32Ok".encode_utf16().collect();
-    let (done_ev, _) = match ob::create_event(None, &done_path, true, false, 0, 0) {
+    let (done_ev, _) = match create_test_event(&done_path, false) {
         Ok(pair) => pair,
         Err(st) => {
             r.fail(
@@ -4398,7 +4414,7 @@ fn run_win32_cmd(r: &mut Report, info: &BootInfo) {
             return;
         }
     };
-    let (ok_ev, _) = match ob::create_event(None, &ok_path, true, false, 0, 0) {
+    let (ok_ev, _) = match create_test_event(&ok_path, false) {
         Ok(pair) => pair,
         Err(st) => {
             // SAFETY: release `done_ev`.
@@ -4519,9 +4535,8 @@ fn run_win32_gui(r: &mut Report, info: &BootInfo) {
         );
         return;
     }
-    if crate::ps::sysdll::read_file_bytes("\\SystemRoot\\Fonts\\consola.ttf").is_err()
-        || crate::ps::sysdll::read_file_bytes("\\SystemRoot\\System32\\en-US\\winlogon.exe.mui")
-            .is_err()
+    if read_test_file_bytes("\\SystemRoot\\Fonts\\consola.ttf").is_err()
+        || read_test_file_bytes("\\SystemRoot\\System32\\en-US\\winlogon.exe.mui").is_err()
     {
         r.skip(
             "user.win32.gui",
@@ -4532,7 +4547,7 @@ fn run_win32_gui(r: &mut Report, info: &BootInfo) {
 
     let done_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\NkGuiDone".encode_utf16().collect();
     let ok_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\NkGuiOk".encode_utf16().collect();
-    let (done_ev, _) = match ob::create_event(None, &done_path, true, false, 0, 0) {
+    let (done_ev, _) = match create_test_event(&done_path, false) {
         Ok(pair) => pair,
         Err(st) => {
             r.fail(
@@ -4542,7 +4557,7 @@ fn run_win32_gui(r: &mut Report, info: &BootInfo) {
             return;
         }
     };
-    let (ok_ev, _) = match ob::create_event(None, &ok_path, true, false, 0, 0) {
+    let (ok_ev, _) = match create_test_event(&ok_path, false) {
         Ok(pair) => pair,
         Err(st) => {
             // SAFETY: release `done_ev`.
@@ -4689,10 +4704,9 @@ fn run_win32_console(r: &mut Report, info: &BootInfo) {
         );
         return;
     }
-    if crate::ps::sysdll::read_file_bytes("\\SystemRoot\\Fonts\\consola.ttf").is_err()
-        || crate::ps::sysdll::read_file_bytes("\\SystemRoot\\System32\\en-US\\winlogon.exe.mui")
-            .is_err()
-        || crate::ps::sysdll::read_file_bytes("\\SystemRoot\\System32\\en-US\\cmd.exe.mui").is_err()
+    if read_test_file_bytes("\\SystemRoot\\Fonts\\consola.ttf").is_err()
+        || read_test_file_bytes("\\SystemRoot\\System32\\en-US\\winlogon.exe.mui").is_err()
+        || read_test_file_bytes("\\SystemRoot\\System32\\en-US\\cmd.exe.mui").is_err()
     {
         r.skip(
             "user.win32.console",
@@ -4705,7 +4719,7 @@ fn run_win32_console(r: &mut Report, info: &BootInfo) {
 
     let done_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\NkConDone".encode_utf16().collect();
     let ok_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\NkConOk".encode_utf16().collect();
-    let (done_ev, _) = match ob::create_event(None, &done_path, true, false, 0, 0) {
+    let (done_ev, _) = match create_test_event(&done_path, false) {
         Ok(pair) => pair,
         Err(st) => {
             r.fail(
@@ -4715,7 +4729,7 @@ fn run_win32_console(r: &mut Report, info: &BootInfo) {
             return;
         }
     };
-    let (ok_ev, _) = match ob::create_event(None, &ok_path, true, false, 0, 0) {
+    let (ok_ev, _) = match create_test_event(&ok_path, false) {
         Ok(pair) => pair,
         Err(st) => {
             // SAFETY: release `done_ev`.
@@ -4851,14 +4865,14 @@ fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
         );
         return;
     }
-    if crate::ps::sysdll::read_file_bytes("\\SystemRoot\\System32\\ws2_32.dll").is_err() {
+    if read_test_file_bytes("\\SystemRoot\\System32\\ws2_32.dll").is_err() {
         r.skip(
             test_name,
             format_args!("ws2_32.dll not staged on system volume"),
         );
         return;
     }
-    if crate::ps::sysdll::read_file_bytes("\\SystemRoot\\System32\\locale.nls").is_err() {
+    if read_test_file_bytes("\\SystemRoot\\System32\\locale.nls").is_err() {
         r.skip(
             test_name,
             format_args!("locale.nls not staged (run tools/extract_winvm_data.py)"),
@@ -4869,7 +4883,7 @@ fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
     let done_path: alloc::vec::Vec<u16> =
         "\\BaseNamedObjects\\NkWinsockDone".encode_utf16().collect();
     let ok_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\NkWinsockOk".encode_utf16().collect();
-    let (done_ev, _) = match ob::create_event(None, &done_path, true, false, 0, 0) {
+    let (done_ev, _) = match create_test_event(&done_path, false) {
         Ok(pair) => pair,
         Err(st) => {
             r.fail(
@@ -4879,7 +4893,7 @@ fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
             return;
         }
     };
-    let (ok_ev, _) = match ob::create_event(None, &ok_path, true, false, 0, 0) {
+    let (ok_ev, _) = match create_test_event(&ok_path, false) {
         Ok(pair) => pair,
         Err(st) => {
             // SAFETY: release `done_ev`.
@@ -4894,7 +4908,7 @@ fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
     let mode_ev = if stage4 {
         let mode_path: alloc::vec::Vec<u16> =
             "\\BaseNamedObjects\\NkStage4Mode".encode_utf16().collect();
-        match ob::create_event(None, &mode_path, true, true, 0, 0) {
+        match create_test_event(&mode_path, true) {
             Ok((ev, _)) => Some(ev),
             Err(st) => {
                 // SAFETY: release both events.

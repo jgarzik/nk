@@ -46,37 +46,19 @@ pub struct QueuedNotification {
     pub argument: Vec<u8>,
 }
 
-/// Owned kernel-table handle to a persistent `TransactionManager`'s WAL file,
-/// opened once under the creator's `Requestor` at `NtCreateTransactionManager`
-/// time and closed automatically when the TM object is deleted.
-pub(super) struct LogFileHandle(u64);
-
-impl LogFileHandle {
-    pub(super) fn raw(&self) -> u64 {
-        self.0
-    }
-}
-
-impl Drop for LogFileHandle {
-    fn drop(&mut self) {
-        crate::io::file::close(self.0);
-    }
-}
-
 /// Open a persistent TM's backing WAL file once using the caller's `Requestor`
-/// (preserving `requestor_mode` and forcing access checks for `UserMode`) and
-/// bind the resulting `FILE_OBJECT` to a private kernel-table handle so Ring 3
+/// (enforcing `rq`'s mode and forcing access checks for `UserMode`) and
+/// bind the resulting `FILE_OBJECT` to a private [`KernelFile`] so Ring 3
 /// cannot close or tamper with it while later WAL I/O never re-opens by name.
 pub(super) fn open_log_file(
     rq: &crate::svc::capture::Requestor<'_>,
     log_name: &[u16],
-) -> Result<LogFileHandle, NTSTATUS> {
+) -> Result<crate::io::file::KernelFile, NTSTATUS> {
     let req = crate::io::file::OpenRequest {
         desired_access: 0x8000_0000 | 0x4000_0000 | 0x0010_0000, // GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE
         share_access: 0x7,
         disposition: 3,              // FILE_OPEN_IF
         create_options: 0x40 | 0x20, // FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
-        requestor_mode: rq.mode(),
         ..crate::io::file::OpenRequest::new("")
     };
     let extra = crate::io::file::Extra {
@@ -88,8 +70,8 @@ pub(super) fn open_log_file(
         force_kernel_handle: true,
         ..Default::default()
     };
-    let (h, _) = crate::io::file::open_as(&req, log_name, &extra)?;
-    Ok(LogFileHandle(h))
+    let (kf, _) = crate::io::file::KernelFile::open_wide(&req, log_name, &extra, rq)?;
+    Ok(kf)
 }
 
 /// Body of a `TM_TYPE` (`\ObjectTypes\TmTm`) object.
@@ -105,7 +87,7 @@ pub struct TransactionManager {
     pub persisted_pins: AtomicUsize,
     pub log_file_name: Vec<u16>,
     /// Private kernel-table handle to the WAL file, authorized at TM creation.
-    pub(super) log_file: Option<LogFileHandle>,
+    pub(super) log_file: Option<crate::io::file::KernelFile>,
     pub log_lock: crate::ex::pushlock::PushLock<()>,
     pub state: SpinLock<TmInner>,
 }
@@ -330,7 +312,7 @@ pub(super) fn create_tm(
     guid: GUID,
     log_file_name: Vec<u16>,
     volatile: bool,
-    log_file: Option<LogFileHandle>,
+    log_file: Option<crate::io::file::KernelFile>,
 ) -> Option<object::ObRef<TransactionManager>> {
     object::create_typed(TransactionManager {
         guid,
@@ -1066,7 +1048,7 @@ pub(crate) unsafe fn is_tm_online(tm: *mut TransactionManager) -> bool {
 /// IRQL is `PASSIVE_LEVEL`, and the caller holds `(*tm).log_lock`.
 unsafe fn persist_record_locked(
     tm: *mut TransactionManager,
-    h: u64,
+    file: &crate::io::file::KernelFile,
     record: &Record,
 ) -> Result<(), NTSTATUS> {
     // SAFETY: `tm` is live per caller contract.
@@ -1082,14 +1064,14 @@ unsafe fn persist_record_locked(
     if end > MAX_LOG_BYTES as u64 {
         return Err(STATUS_LOG_FULL);
     }
-    let write_res = match crate::io::file::write_at(h, off as i64, &frame) {
+    let write_res = match file.write_at(off as i64, &frame) {
         Ok(res) if res.status == STATUS_SUCCESS && res.information == frame.len() => Ok(()),
         Ok(res) if res.status != STATUS_SUCCESS => Err(res.status),
         Ok(_) => Err(STATUS_IO_DEVICE_ERROR),
         Err(_) => Err(STATUS_IO_DEVICE_ERROR),
     };
     write_res?;
-    let flush_res = match crate::io::file::flush(h) {
+    let flush_res = match file.flush() {
         Ok(res) if res.status == STATUS_SUCCESS => Ok(()),
         Ok(res) => Err(res.status),
         Err(_) => Err(STATUS_IO_DEVICE_ERROR),
@@ -1118,11 +1100,11 @@ pub(crate) unsafe fn persist_record(
         return Ok(());
     }
     // SAFETY: `tm` is live per caller contract.
-    let Some(h) = (unsafe {
+    let Some(file) = (unsafe {
         if (*tm).volatile {
             None
         } else {
-            (*tm).log_file.as_ref().map(LogFileHandle::raw)
+            (*tm).log_file.as_ref()
         }
     }) else {
         return Ok(());
@@ -1133,8 +1115,8 @@ pub(crate) unsafe fn persist_record(
     // Serialize WAL appends against concurrent appends and recovery.
     // SAFETY: `tm` is live and IRQL is `PASSIVE_LEVEL`.
     let _log_guard = unsafe { (*tm).log_lock.lock() };
-    // SAFETY: `log_lock` is held and `h` is owned by `tm` for its lifetime.
-    unsafe { persist_record_locked(tm, h, record) }
+    // SAFETY: `log_lock` is held and `file` is owned by `tm` for its lifetime.
+    unsafe { persist_record_locked(tm, file, record) }
 }
 
 /// Persist and update an enlistment's recovery information while holding
@@ -1157,14 +1139,14 @@ pub(crate) unsafe fn set_recovery_info(en: *mut Enlistment, bytes: Vec<u8>) -> N
     };
     if !tm.is_null() {
         // SAFETY: `tm` is live (pinned by `tx`/`rm` reference held by `en`).
-        let log_h = unsafe {
+        let log_file = unsafe {
             if (*tm).volatile {
                 None
             } else {
-                (*tm).log_file.as_ref().map(LogFileHandle::raw)
+                (*tm).log_file.as_ref()
             }
         };
-        if let Some(h) = log_h {
+        if let Some(h) = log_file {
             if ke::irql::current() > ke::irql::PASSIVE_LEVEL {
                 return STATUS_UNSUCCESSFUL;
             }
@@ -1205,12 +1187,12 @@ pub(crate) unsafe fn set_recovery_info(en: *mut Enlistment, bytes: Vec<u8>) -> N
 /// `tm` is a live `TransactionManager`. Called at `PASSIVE_LEVEL`.
 pub(crate) unsafe fn recover_log(tm: *mut TransactionManager) -> NTSTATUS {
     // SAFETY: `tm` is live per caller contract.
-    let Some(h) = (unsafe {
+    let Some(file) = (unsafe {
         if (*tm).volatile || (*tm).log_file.is_none() {
             (*tm).state.lock().recovered = true;
             return STATUS_SUCCESS;
         }
-        (*tm).log_file.as_ref().map(LogFileHandle::raw)
+        (*tm).log_file.as_ref()
     }) else {
         return STATUS_SUCCESS;
     };
@@ -1228,7 +1210,7 @@ pub(crate) unsafe fn recover_log(tm: *mut TransactionManager) -> NTSTATUS {
     let mut chunk = alloc::vec![0u8; 4096];
     let mut off = 0i64;
     loop {
-        match crate::io::file::read_at(h, off, &mut chunk) {
+        match file.read_at(off, &mut chunk) {
             Ok(res) if res.status == STATUS_SUCCESS && res.information > 0 => {
                 let n = res.information.min(chunk.len());
                 if data.len().saturating_add(n) > MAX_LOG_BYTES {
@@ -1255,15 +1237,11 @@ pub(crate) unsafe fn recover_log(tm: *mut TransactionManager) -> NTSTATUS {
             final_offset,
             || {
                 matches!(
-                    crate::io::file::set_information(
-                        h,
-                        20, /* FileEndOfFileInformation */
-                        &eof_bytes,
-                    ),
+                    file.set_information(20 /* FileEndOfFileInformation */, &eof_bytes),
                     Ok(r) if nt_success(r.status)
                 )
             },
-            || matches!(crate::io::file::flush(h), Ok(r) if nt_success(r.status)),
+            || matches!(file.flush(), Ok(r) if nt_success(r.status)),
         );
         final_offset = outcome.next_offset;
     }
@@ -1295,7 +1273,7 @@ unsafe fn maybe_compact_log(tm: *mut TransactionManager) {
         if (*tm).volatile || cur < (MAX_LOG_BYTES / 2) as u64 {
             return;
         }
-        (*tm).log_file.as_ref().map(|f| (f.raw(), cur))
+        (*tm).log_file.as_ref().map(|f| (f, cur))
     }) else {
         return;
     };
@@ -1319,11 +1297,11 @@ unsafe fn maybe_compact_log(tm: *mut TransactionManager) {
         cur_offset,
         || {
             matches!(
-                crate::io::file::set_information(h, 20 /* FileEndOfFileInformation */, &eof_bytes),
+                h.set_information(20 /* FileEndOfFileInformation */, &eof_bytes),
                 Ok(r) if nt_success(r.status)
             )
         },
-        || matches!(crate::io::file::flush(h), Ok(r) if nt_success(r.status)),
+        || matches!(h.flush(), Ok(r) if nt_success(r.status)),
     );
     if outcome.truncated {
         // SAFETY: `log_lock` serializes `log_offset`; truncation already
@@ -1358,7 +1336,7 @@ unsafe fn forget_enlistment(en: *mut Enlistment) -> NTSTATUS {
         let Some(h) = (if tm.is_null() || (*tm).volatile {
             None
         } else {
-            (*tm).log_file.as_ref().map(LogFileHandle::raw)
+            (*tm).log_file.as_ref()
         }) else {
             (*en).persisted.store(false, Ordering::Release);
             return STATUS_SUCCESS;

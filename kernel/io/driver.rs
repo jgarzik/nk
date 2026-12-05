@@ -178,7 +178,11 @@ pub fn running(name: &str) -> Option<*mut DRIVER_OBJECT> {
 
 /// Load a demand-started driver service (e.g. `condrv.sys` via
 /// `NtSetSystemInformation(132 /* SystemConsoleInformation */)`).
-pub fn load_demand_service(service_name: &str, path: &str) -> NTSTATUS {
+pub fn load_demand_service(
+    service_name: &str,
+    path: &str,
+    rq: &crate::svc::capture::Requestor<'_>,
+) -> NTSTATUS {
     if running(service_name).is_some() {
         return STATUS_SUCCESS;
     }
@@ -189,7 +193,7 @@ pub fn load_demand_service(service_name: &str, path: &str) -> NTSTATUS {
     let bytes = if let Some(boot_data) = ldr::boot_file(leaf) {
         alloc::borrow::Cow::Borrowed(boot_data)
     } else {
-        match crate::io::file::read_file_bytes(path) {
+        match crate::io::file::read_file_bytes_as(path, rq) {
             Ok(data) => alloc::borrow::Cow::Owned(data),
             Err(st) => return st,
         }
@@ -1070,7 +1074,9 @@ pub unsafe extern "C" fn IoOpenDriverRegistryKey(
         path.pop();
     }
     path.extend(suffix.encode_utf16());
-    match crate::cm::open_or_create_key_kernel(true, &path, desired_access) {
+    // SAFETY: `IoOpenDriverRegistryKey` is a kernel-mode driver export.
+    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    match crate::cm::open_or_create_key_for(true, &path, desired_access, &rq) {
         Ok(h) => {
             // SAFETY: `driver_reg_key` is writable per contract.
             unsafe { driver_reg_key.write(h) };

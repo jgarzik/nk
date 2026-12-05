@@ -653,17 +653,12 @@ pub unsafe fn transfer_referenced_async(
     }
 }
 
-#[cfg(feature = "selftest")]
-/// Read up to `buffer.len()` bytes.
-pub fn read(handle: u64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
-    // SAFETY: the buffer is borrowed until the request has been waited
-    // for, here.
-    unsafe { read_start(handle, buffer) }?.wait()
-}
-
-/// Read up to `buffer.len()` bytes at byte `offset` of the file, as
-/// `NtReadFile` does when it is given a `ByteOffset`.
-pub fn read_at(handle: u64, offset: i64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
+/// Read up to `buffer.len()` bytes at byte `offset` of a kernel-owned file.
+pub(super) fn read_at_kernel(
+    handle: u64,
+    offset: i64,
+    buffer: &mut [u8],
+) -> Result<IoResult, IoError> {
     let buffer = Buffer::of_mut(buffer);
     // SAFETY: a valid writable slice, borrowed until the request has
     // been waited for, here.
@@ -679,9 +674,12 @@ pub fn read_at(handle: u64, offset: i64, buffer: &mut [u8]) -> Result<IoResult, 
     .wait()
 }
 
-/// Write `buffer` at byte `offset` of the file, as `NtWriteFile` does
-/// when it is given a `ByteOffset`.
-pub fn write_at(handle: u64, offset: i64, buffer: &[u8]) -> Result<IoResult, IoError> {
+/// Write `buffer` at byte `offset` of a kernel-owned file.
+pub(super) fn write_at_kernel(
+    handle: u64,
+    offset: i64,
+    buffer: &[u8],
+) -> Result<IoResult, IoError> {
     let buffer = Buffer::of(buffer);
     // SAFETY: a write only reads the buffer, which is borrowed until
     // the request has been waited for, here.
@@ -697,18 +695,14 @@ pub fn write_at(handle: u64, offset: i64, buffer: &[u8]) -> Result<IoResult, IoE
     .wait()
 }
 
-/// Have the file's device write out what it holds back
-/// (`IRP_MJ_FLUSH_BUFFERS`, what `NtFlushBuffersFile` sends): a request
-/// with no buffer and no parameters. User mode's handle must have been
-/// granted the access to write or append; kernel mode's is asked for
-/// nothing.
-pub fn flush(handle: u64) -> Result<IoResult, IoError> {
+/// Flush buffered writes on a kernel-owned file (`IRP_MJ_FLUSH_BUFFERS`).
+pub(super) fn flush_kernel(handle: u64) -> Result<IoResult, IoError> {
     // SAFETY: kernel-internal flush on a kernel handle.
     let rq = unsafe { Requestor::kernel() };
     flush_as(handle, &rq)
 }
 
-/// Mode-aware [`flush`] on behalf of `rq`.
+/// Mode-aware `IRP_MJ_FLUSH_BUFFERS` on behalf of `rq`.
 pub fn flush_as(handle: u64, rq: &Requestor<'_>) -> Result<IoResult, IoError> {
     // SAFETY: the request names no buffer.
     unsafe {
@@ -1473,9 +1467,8 @@ pub fn user_transfer(handle: u64, major: u8, buffer: Buffer) -> Result<IoResult,
     refused(pending.and_then(Pending::wait))
 }
 
-/// Send a device control request (`IRP_MJ_DEVICE_CONTROL`) and wait for
-/// it. The control code's low two bits say how the buffers travel.
-pub fn device_control(
+/// Send a synchronous `IRP_MJ_DEVICE_CONTROL` request to a kernel-owned file.
+pub(super) fn device_control_kernel(
     handle: u64,
     code: u32,
     input: &[u8],
@@ -1483,15 +1476,15 @@ pub fn device_control(
 ) -> Result<IoResult, IoError> {
     // SAFETY: the slices are borrowed until the request has been waited
     // for, here.
-    unsafe { device_control_start(handle, code, input, output) }?.wait()
+    unsafe { device_control_start_kernel(handle, code, input, output) }?.wait()
 }
 
-/// Send a device control request without waiting for it.
+/// Send a device control request without waiting for it on a kernel-owned file.
 ///
 /// # Safety
 /// `output` must stay valid and unused until the returned request has
 /// been waited for.
-pub unsafe fn device_control_start(
+unsafe fn device_control_start_kernel(
     handle: u64,
     code: u32,
     input: &[u8],
@@ -1509,32 +1502,6 @@ pub unsafe fn device_control_start(
             &Requestor::kernel(),
         )
     }
-}
-
-#[cfg(feature = "selftest")]
-/// Send a file-system control request (`IRP_MJ_FILE_SYSTEM_CONTROL`,
-/// what `NtFsControlFile` sends) and wait for it. Buffers travel as for
-/// a device control request.
-pub fn fs_control(
-    handle: u64,
-    code: u32,
-    input: &[u8],
-    output: &mut [u8],
-) -> Result<IoResult, IoError> {
-    let (input, output) = (Buffer::of(input), Buffer::of_mut(output));
-    // SAFETY: the slices are borrowed until the request has been waited
-    // for, here.
-    unsafe {
-        control(
-            handle,
-            IRP_MJ_FILE_SYSTEM_CONTROL,
-            code,
-            input,
-            output,
-            &Requestor::kernel(),
-        )
-    }?
-    .wait()
 }
 
 /// Attempt `DRIVER_OBJECT.FastIoDispatch->FastIoDeviceControl` for an
@@ -1750,27 +1717,6 @@ pub unsafe fn try_fast_device_control(
     }))
 }
 
-#[cfg(feature = "selftest")]
-/// Send a control request (`major`: device or file-system control) on
-/// behalf of user mode, as `NtDeviceIoControlFile` and
-/// `NtFsControlFile` do, and wait for it. The buffers are wherever the
-/// requestor says. For the buffered and direct methods the I/O manager
-/// probes and copies them, and one it cannot use fails the request with
-/// the access violation; for `METHOD_NEITHER` the driver is handed the
-/// addresses as they are. The handle must have been granted the access
-/// the control code names.
-pub fn user_control(
-    handle: u64,
-    major: u8,
-    code: u32,
-    input: Buffer,
-    output: Buffer,
-) -> Result<IoResult, IoError> {
-    // SAFETY: user-mode buffers are only used through checks.
-    let pending = unsafe { control(handle, major, code, input, output, &Requestor::user()) };
-    refused(pending.and_then(Pending::wait))
-}
-
 /// Send a control request of either kind. Their parameters have one
 /// layout, and the minor function of a file-system control request
 /// from a requestor is zero (`IRP_MN_USER_FS_REQUEST`).
@@ -1795,3 +1741,172 @@ unsafe fn control(
     // SAFETY: per the contract.
     unsafe { send(handle, major, |_| params, rq, control_needs(code), build) }
 }
+
+/// Raw-handle kernel-mode convenience wrappers for selftests only.
+/// Excluded from production (`--no-default-features`) builds so production
+/// service code cannot forge `KernelMode` opens or pass raw Ring 3 handles
+/// to kernel-mode file helpers; production kernel I/O uses [`super::KernelFile`]
+/// or explicit `&Requestor<'_>` APIs.
+#[cfg(feature = "selftest")]
+mod selftest_ops {
+    use super::*;
+    use crate::svc::capture::UserOutBuf;
+
+    /// Open `request` under `KernelMode` for selftests.
+    pub fn open(request: &super::super::OpenRequest<'_>) -> Result<(u64, usize), NTSTATUS> {
+        // SAFETY: selftest kernel-mode open helper.
+        let rq = unsafe { Requestor::kernel() };
+        open_for(request, &rq)
+    }
+
+    /// Open `request` under explicit `rq` for selftests.
+    pub fn open_for(
+        request: &super::super::OpenRequest<'_>,
+        rq: &Requestor<'_>,
+    ) -> Result<(u64, usize), NTSTATUS> {
+        let name: alloc::vec::Vec<u16> = request.name.encode_utf16().collect();
+        super::super::open_as(request, &name, &super::super::Extra::default(), rq)
+            .map(|(handle, result)| (handle, result.information))
+    }
+
+    /// Close a file handle opened by selftests.
+    pub fn close(handle: u64) -> NTSTATUS {
+        super::super::close_kernel_handle(handle)
+    }
+
+    /// Read up to `buffer.len()` bytes (selftest helper).
+    pub fn read(handle: u64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
+        // SAFETY: the buffer is borrowed until the request has been waited for, here.
+        unsafe { read_start(handle, buffer) }?.wait()
+    }
+
+    /// Read up to `buffer.len()` bytes at byte `offset` (selftest helper).
+    pub fn read_at(handle: u64, offset: i64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
+        read_at_kernel(handle, offset, buffer)
+    }
+
+    /// Write `buffer` at byte `offset` (selftest helper).
+    pub fn write_at(handle: u64, offset: i64, buffer: &[u8]) -> Result<IoResult, IoError> {
+        write_at_kernel(handle, offset, buffer)
+    }
+
+    /// Flush buffered writes (selftest helper).
+    pub fn flush(handle: u64) -> Result<IoResult, IoError> {
+        flush_kernel(handle)
+    }
+
+    /// Set file information `class` from `input` (selftest helper).
+    pub fn set_information(handle: u64, class: u32, input: &[u8]) -> Result<IoResult, IoError> {
+        super::super::set_information_kernel(handle, class, input)
+    }
+
+    /// Query file information `class` into `output` (selftest helper).
+    pub fn query_information(
+        handle: u64,
+        class: u32,
+        output: &mut [u8],
+    ) -> Result<IoResult, IoError> {
+        super::super::query_information_kernel(handle, class, output)
+    }
+
+    /// Query volume information `class` into `output` (selftest helper).
+    pub fn query_volume_information(
+        handle: u64,
+        class: u32,
+        output: &mut [u8],
+    ) -> Result<IoResult, IoError> {
+        // SAFETY: selftest kernel-mode query into a live mutable kernel slice.
+        let rq = unsafe { Requestor::kernel() };
+        super::super::query_volume_information_as(
+            handle,
+            class,
+            UserOutBuf::from_mut_slice(output, &rq),
+        )
+    }
+
+    /// Query directory entries into `output` (selftest helper).
+    pub fn query_directory(
+        handle: u64,
+        class: u32,
+        file_name: Option<&[u16]>,
+        flags: u8,
+        file_index: u32,
+        output: &mut [u8],
+    ) -> Result<IoResult, IoError> {
+        // SAFETY: `output` is a valid kernel slice borrowed until return.
+        unsafe {
+            super::super::query_directory_as(
+                handle,
+                class,
+                file_name,
+                flags,
+                file_index,
+                Buffer::of_mut(output),
+                &Requestor::kernel(),
+            )
+        }
+    }
+
+    /// Send a device control request and wait for it (selftest helper).
+    pub fn device_control(
+        handle: u64,
+        code: u32,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<IoResult, IoError> {
+        device_control_kernel(handle, code, input, output)
+    }
+
+    /// Send a device control request without waiting for it (selftest helper).
+    ///
+    /// # Safety
+    /// `output` must stay valid and unused until the returned request has
+    /// been waited for.
+    pub unsafe fn device_control_start(
+        handle: u64,
+        code: u32,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<Pending, IoError> {
+        // SAFETY: per the contract.
+        unsafe { device_control_start_kernel(handle, code, input, output) }
+    }
+
+    /// Send a file-system control request and wait for it (selftest helper).
+    pub fn fs_control(
+        handle: u64,
+        code: u32,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<IoResult, IoError> {
+        let (input, output) = (Buffer::of(input), Buffer::of_mut(output));
+        // SAFETY: the slices are borrowed until the request has been waited for, here.
+        unsafe {
+            control(
+                handle,
+                IRP_MJ_FILE_SYSTEM_CONTROL,
+                code,
+                input,
+                output,
+                &Requestor::kernel(),
+            )
+        }?
+        .wait()
+    }
+
+    /// Send a control request on behalf of user mode and wait for it (selftest helper).
+    pub fn user_control(
+        handle: u64,
+        major: u8,
+        code: u32,
+        input: Buffer,
+        output: Buffer,
+    ) -> Result<IoResult, IoError> {
+        // SAFETY: user-mode buffers are only used through checks.
+        let pending = unsafe { control(handle, major, code, input, output, &Requestor::user()) };
+        refused(pending.and_then(Pending::wait))
+    }
+}
+
+#[cfg(feature = "selftest")]
+pub use selftest_ops::*;

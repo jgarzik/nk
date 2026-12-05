@@ -108,12 +108,16 @@ fn open(name: &str) -> Result<u64, NTSTATUS> {
 
 /// Open `name` as [`open`] does, on behalf of user mode: the handle is
 /// one that requests made as user mode may go by.
+/// Run a selftest closure with a `KernelMode` [`Requestor`].
+pub(super) fn with_kernel_rq<R>(f: impl FnOnce(&crate::svc::capture::Requestor<'_>) -> R) -> R {
+    // SAFETY: selftest harness running in kernel mode.
+    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    f(&rq)
+}
+
 fn open_as_user(name: &str) -> Result<u64, NTSTATUS> {
-    let request = OpenRequest {
-        requestor_mode: crate::svc::capture::PreviousMode::User,
-        ..OpenRequest::new(name)
-    };
-    file::open(&request).map(|(handle, _)| handle)
+    let request = OpenRequest::new(name);
+    file::open_for(&request, &crate::svc::capture::Requestor::user()).map(|(handle, _)| handle)
 }
 
 /// Where the tests that make requests as user mode keep the two

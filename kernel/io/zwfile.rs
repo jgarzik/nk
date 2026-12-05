@@ -44,7 +44,6 @@ fn create_file_inner(
     device_object_hint: usize,
     txn_parameters: usize,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -81,7 +80,6 @@ fn create_file_inner(
         create_options,
         disposition: create_disposition,
         kind,
-        requestor_mode: mode,
     };
     let extra = Extra {
         file_attributes: file_attributes as u16,
@@ -96,7 +94,7 @@ fn create_file_inner(
         device_object_hint,
         txn_parameters,
     };
-    match file::open_as(&request, &name, &extra) {
+    match file::open_as(&request, &name, &extra, rq) {
         Ok((handle, result)) => {
             let iosb = IO_STATUS_BLOCK {
                 Status: result.status,
@@ -392,7 +390,6 @@ pub fn query_attributes_file(
 ) -> Result<NTSTATUS, NTSTATUS> {
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
-    let mode = rq.mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -407,7 +404,6 @@ pub fn query_attributes_file(
         create_options: FILE_SYNCHRONOUS_IO_NONALERT,
         disposition: FILE_OPEN,
         kind: Kind::File,
-        requestor_mode: mode,
     };
     let extra = Extra {
         file_attributes: 0,
@@ -424,7 +420,7 @@ pub fn query_attributes_file(
     };
     // Open directly as an `ObRef` without inserting a transient handle into the
     // caller's user handle table.
-    let (ob, _, _) = file::open_object_as(&req, &name, &extra)?;
+    let (ob, _, _) = file::open_object_as(&req, &name, &extra, rq)?;
     let mut basic = [0u8; 40];
     // SAFETY: `ob` holds a live reference to the opened `FILE_OBJECT`.
     let q = unsafe { file::query_information_object(ob.cast(), 4, &mut basic) };
@@ -1643,7 +1639,6 @@ pub fn query_full_attributes_file(
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
     const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
-    let mode = rq.mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -1658,7 +1653,6 @@ pub fn query_full_attributes_file(
         create_options: FILE_SYNCHRONOUS_IO_NONALERT,
         disposition: FILE_OPEN,
         kind: Kind::File,
-        requestor_mode: mode,
     };
     let extra = Extra {
         file_attributes: 0,
@@ -1675,7 +1669,7 @@ pub fn query_full_attributes_file(
     };
     // Open directly as an `ObRef` without inserting a transient handle into the
     // caller's user handle table.
-    let (ob, _, _) = file::open_object_as(&req, &name, &extra)?;
+    let (ob, _, _) = file::open_object_as(&req, &name, &extra, rq)?;
     let mut net_info = [0u8; 56];
     // SAFETY: `ob` holds a live reference to the opened `FILE_OBJECT`.
     let q = unsafe {
@@ -1699,7 +1693,6 @@ pub fn delete_file(
     const DELETE_ACCESS: u32 = 0x0001_0000;
     const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
-    let mode = rq.mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -1714,7 +1707,6 @@ pub fn delete_file(
         create_options: FILE_DELETE_ON_CLOSE | FILE_SYNCHRONOUS_IO_NONALERT,
         disposition: FILE_OPEN,
         kind: Kind::File,
-        requestor_mode: mode,
     };
     let extra = Extra {
         file_attributes: 0,
@@ -1732,7 +1724,7 @@ pub fn delete_file(
     // Open directly as an `ObRef` with `FILE_DELETE_ON_CLOSE` and drop it:
     // because `FO_HANDLE_CREATED` is never set, `file::deleted` sends
     // `IRP_MJ_CLEANUP` + `IRP_MJ_CLOSE` without exposing a user handle.
-    let (ob, _, _) = file::open_object_as(&req, &name, &extra)?;
+    let (ob, _, _) = file::open_object_as(&req, &name, &extra, rq)?;
     drop(ob);
     Ok(STATUS_SUCCESS)
 }
@@ -1842,7 +1834,6 @@ pub fn create_named_pipe_file(
     outbound_quota: u32,
     default_timeout: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -1879,7 +1870,6 @@ pub fn create_named_pipe_file(
         create_options,
         disposition: create_disposition,
         kind: Kind::NamedPipe(pipe_params),
-        requestor_mode: mode,
     };
     let extra = Extra {
         file_attributes: 0,
@@ -1894,7 +1884,7 @@ pub fn create_named_pipe_file(
         device_object_hint: 0,
         txn_parameters: 0,
     };
-    let (handle, result) = file::open_as(&req, &name, &extra)?;
+    let (handle, result) = file::open_as(&req, &name, &extra, rq)?;
     let iosb = IO_STATUS_BLOCK {
         Status: result.status,
         Information: result.information,

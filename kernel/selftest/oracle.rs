@@ -138,9 +138,10 @@ impl<'a> Replay<'a> {
                     create_options: args.options,
                     disposition: FILE_OPEN,
                     kind: Kind::File,
-                    requestor_mode: crate::svc::capture::PreviousMode::User,
                 };
-                let opened = system_service(|| file::open(&request));
+                let opened = system_service(|| {
+                    file::open_for(&request, &crate::svc::capture::Requestor::user())
+                });
                 match opened {
                     Ok((file, _)) => {
                         self.files.push((handle, file));
@@ -168,9 +169,10 @@ impl<'a> Replay<'a> {
                         DefaultTimeout: -10_000 * i64::from(args.timeout),
                         TimeoutSpecified: 1,
                     }),
-                    requestor_mode: crate::svc::capture::PreviousMode::User,
                 };
-                let opened = system_service(|| file::open(&request));
+                let opened = system_service(|| {
+                    file::open_for(&request, &crate::svc::capture::Requestor::user())
+                });
                 let (status, information) = match opened {
                     Ok((file, information)) => {
                         self.files.push((handle, file));
@@ -204,9 +206,10 @@ impl<'a> Replay<'a> {
                         ReadTimeout: args.timeout.unwrap_or(0),
                         TimeoutSpecified: u8::from(args.timeout.is_some()),
                     }),
-                    requestor_mode: crate::svc::capture::PreviousMode::User,
                 };
-                let opened = system_service(|| file::open(&request));
+                let opened = system_service(|| {
+                    file::open_for(&request, &crate::svc::capture::Requestor::user())
+                });
                 let (status, information) = match opened {
                     Ok((file, information)) => {
                         self.files.push((handle, file));

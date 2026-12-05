@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: io.open.user-root
 file: kernel/ob/mod.rs
-replace:                     crate::svc::capture::PreviousMode::from_raw(mode),
-with:                     crate::svc::capture::PreviousMode::Kernel,
+replace:                 &crate::svc::capture::Requestor::from_mode(prev_mode),
+with:                 &crate::svc::capture::Requestor::kernel(),

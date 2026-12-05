@@ -246,10 +246,9 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
 fn open_for(access: u32, pipe: bool) -> Result<u64, &'static str> {
     let request = OpenRequest {
         desired_access: access,
-        requestor_mode: crate::svc::capture::PreviousMode::User,
         ..OpenRequest::new(if pipe { PIPE } else { DEVICE })
     };
-    file::open(&request)
+    file::open_for(&request, &crate::svc::capture::Requestor::user())
         .map(|(handle, _)| handle)
         .map_err(|_| "the device did not open")
 }
@@ -503,22 +502,26 @@ fn user_root() -> Result<u32, &'static str> {
     let kernel = file::open(&request)
         .map(|(handle, _)| handle)
         .map_err(|_| "the device did not open")?;
-    let relative = |root, mode| {
+    let relative = |root, as_user: bool| {
         CREATES.store(0, Ordering::Release);
         let request = OpenRequest {
             root: Some(root),
-            requestor_mode: mode,
             ..OpenRequest::new("below")
         };
-        let opened = file::open(&request).map(|(handle, _)| file::close(handle));
+        let opened = if as_user {
+            file::open_for(&request, &crate::svc::capture::Requestor::user())
+        } else {
+            file::open(&request)
+        }
+        .map(|(handle, _)| file::close(handle));
         (opened, CREATES.load(Ordering::Acquire))
     };
     let own = kernel & !nk_ntabi::ob::KERNEL_HANDLE;
     let opens = [
-        relative(kernel, crate::svc::capture::PreviousMode::User),
-        relative(own, crate::svc::capture::PreviousMode::User),
-        relative(kernel, crate::svc::capture::PreviousMode::Kernel),
-        relative(own, crate::svc::capture::PreviousMode::Kernel),
+        relative(kernel, true),
+        relative(own, true),
+        relative(kernel, false),
+        relative(own, false),
     ];
     file::close(kernel);
     if opens[0].0.is_ok() {

@@ -1279,21 +1279,20 @@ fn open_key_inner(
     open_key_captured(rq, key_handle, desired_access, oa, open_options)
 }
 
-/// Kernel-internal open or create of a registry key by UTF-16 path, returning a
+/// Open or create a registry key by UTF-16 path on behalf of `rq`, returning a
 /// kernel handle (`OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE`).
-pub(crate) fn open_or_create_key_kernel(
+pub(crate) fn open_or_create_key_for(
     create: bool,
     path: &[u16],
     desired_access: u32,
+    rq: &Requestor<'_>,
 ) -> Result<Handle, NTSTATUS> {
     const ATTRS: u32 = nk_ntabi::ob::OBJ_CASE_INSENSITIVE | nk_ntabi::ob::OBJ_KERNEL_HANDLE;
-    // SAFETY: kernel-internal registry key lookup/creation.
-    let rq = unsafe { Requestor::kernel() };
     let oa = CapturedObjectAttributes::for_kernel_name(path.to_vec(), ATTRS);
     if create {
-        create_key_core(&rq, oa, desired_access, &[], 0).map(|(h, _)| h)
+        create_key_core(rq, oa, desired_access, &[], 0).map(|(h, _)| h)
     } else {
-        open_key_core(&rq, oa, desired_access, 0)
+        open_key_core(rq, oa, desired_access, 0)
     }
 }
 

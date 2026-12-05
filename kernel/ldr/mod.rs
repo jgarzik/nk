@@ -437,6 +437,13 @@ pub fn read_driver_image_bytes(name: &str) -> Option<alloc::borrow::Cow<'static,
     read_service_image_bytes(None, name)
 }
 
+/// Read an image file from `\SystemRoot` / kernel driver path under `KernelMode`.
+fn read_image_file(path: &str) -> Result<Vec<u8>, NTSTATUS> {
+    // SAFETY: kernel image / driver loader reading a system image path.
+    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    crate::io::file::read_file_bytes_as(path, &rq)
+}
+
 /// Read a service driver image, honoring an explicit `ImagePath` (such as
 /// `\SystemRoot\System32\DriverStore\FileRepository\...\BasicDisplay.sys`)
 /// before falling back to standard `System32\drivers` / `System32` lookup.
@@ -453,7 +460,7 @@ pub fn read_service_image_bytes(
         return None;
     }
     if let Some(path) = full_nt_path
-        && let Ok(bytes) = crate::io::file::read_file_bytes(path)
+        && let Ok(bytes) = read_image_file(path)
     {
         return Some(alloc::borrow::Cow::Owned(bytes));
     }
@@ -462,7 +469,7 @@ pub fn read_service_image_bytes(
         "\\SystemRoot\\System32\\",
     ] {
         let path = alloc::format!("{prefix}{name}");
-        if let Ok(bytes) = crate::io::file::read_file_bytes(&path) {
+        if let Ok(bytes) = read_image_file(&path) {
             return Some(alloc::borrow::Cow::Owned(bytes));
         }
     }
@@ -528,7 +535,7 @@ pub fn read_system_image_bytes(full_path: &str) -> Option<alloc::borrow::Cow<'st
         return None;
     }
     if full_path.contains('\\')
-        && let Ok(bytes) = crate::io::file::read_file_bytes(full_path)
+        && let Ok(bytes) = read_image_file(full_path)
     {
         return Some(alloc::borrow::Cow::Owned(bytes));
     }
@@ -1256,26 +1263,25 @@ fn load_session_inner(
                 return Ok((img, true));
             }
             let mut allocated_priv: Vec<u64> = Vec::new();
+            let rollback_priv = |mapped: usize, frames: Vec<u64>| {
+                mm::session::unmap_session_image_range(pdpt, rec.base, mapped);
+                for pa in frames {
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { mm::free_frames(pa, 1) };
+                }
+            };
             for (i, page) in rec.template.iter().enumerate() {
                 let va = rec.base + (i * PAGE_SIZE) as u64;
                 match page {
                     SessionPage::Shared { pa, prot } => {
                         if mm::session::map_session_image_page(pdpt, va, *pa, *prot).is_err() {
-                            mm::session::unmap_session_image_range(pdpt, rec.base, i);
-                            for pa in allocated_priv {
-                                // SAFETY: physical frames are unmapped and no longer referenced.
-                                unsafe { mm::free_frames(pa, 1) };
-                            }
+                            rollback_priv(i, allocated_priv);
                             return Err(LoadError::NoMemory);
                         }
                     }
                     SessionPage::Private { init, prot } => {
                         let Some(new_pa) = mm::alloc_frames(1) else {
-                            mm::session::unmap_session_image_range(pdpt, rec.base, i);
-                            for pa in allocated_priv {
-                                // SAFETY: physical frames are unmapped and no longer referenced.
-                                unsafe { mm::free_frames(pa, 1) };
-                            }
+                            rollback_priv(i, allocated_priv);
                             return Err(LoadError::NoMemory);
                         };
                         // SAFETY: `new_pa` is a freshly allocated 4 KiB frame.
@@ -1287,13 +1293,8 @@ fn load_session_inner(
                             );
                         }
                         if mm::session::map_session_image_page(pdpt, va, new_pa, *prot).is_err() {
-                            // SAFETY: physical frames are unmapped and no longer referenced.
-                            unsafe { mm::free_frames(new_pa, 1) };
-                            mm::session::unmap_session_image_range(pdpt, rec.base, i);
-                            for pa in allocated_priv {
-                                // SAFETY: physical frames are unmapped and no longer referenced.
-                                unsafe { mm::free_frames(pa, 1) };
-                            }
+                            allocated_priv.push(new_pa);
+                            rollback_priv(i, allocated_priv);
                             return Err(LoadError::NoMemory);
                         }
                         allocated_priv.push(new_pa);

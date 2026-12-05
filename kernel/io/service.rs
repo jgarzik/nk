@@ -301,7 +301,7 @@ pub fn start_boot_services(info: &nk_bootinfo::BootInfo) -> Result<(), &'static 
 /// backed by the physical `$SDI0001` + `boot.wim` buffer in `BootInfo::ramdisk`,
 /// matching Windows `IopStartRamdiskBootstrap`.
 fn start_boot_ramdisk(info: &nk_bootinfo::BootInfo) {
-    use crate::io::file::{self, OpenRequest};
+    use crate::io::file::{KernelFile, OpenRequest};
 
     const FSCTL_CREATE_RAM_DISK: u32 = 0x0024_0000;
     const RAMDISK_TYPE_BOOT_DISK: u32 = 3;
@@ -312,7 +312,9 @@ fn start_boot_ramdisk(info: &nk_bootinfo::BootInfo) {
     ];
 
     let rd = info.ramdisk;
-    let Ok((ram_h, _)) = file::open(&OpenRequest::new("\\Device\\Ramdisk")) else {
+    // SAFETY: boot-time kernel open of `\Device\Ramdisk`.
+    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let Ok((ram, _)) = KernelFile::open(&OpenRequest::new("\\Device\\Ramdisk"), &rq) else {
         kprintln!("io: start_boot_ramdisk: cannot open \\Device\\Ramdisk");
         return;
     };
@@ -337,8 +339,8 @@ fn start_boot_ramdisk(info: &nk_bootinfo::BootInfo) {
     input[0x38..0x3A].copy_from_slice(&(u16::from(b'X')).to_le_bytes());
 
     let mut out = [0u8; 64];
-    let res = file::device_control(ram_h, FSCTL_CREATE_RAM_DISK, &input, &mut out);
-    file::close(ram_h);
+    let res = ram.device_control(FSCTL_CREATE_RAM_DISK, &input, &mut out);
+    drop(ram);
     match res {
         Ok(r) if r.status == STATUS_SUCCESS => {
             kprintln!(

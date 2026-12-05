@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use crate::ex::pushlock::PushLock;
-use crate::io::file::{self, OpenRequest};
+use crate::io::file::{self, KernelFile, OpenRequest};
 use crate::mm::{self, PAGE_SIZE};
 use crate::ob::{self, object::ObRef};
 use alloc::collections::BTreeMap;
@@ -80,13 +80,21 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-fn guid_bytes(g: &nk_ntabi::ex::GUID) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    out[..4].copy_from_slice(&g.Data1.to_le_bytes());
-    out[4..6].copy_from_slice(&g.Data2.to_le_bytes());
-    out[6..8].copy_from_slice(&g.Data3.to_le_bytes());
-    out[8..16].copy_from_slice(&g.Data4);
-    out
+/// Run a boot/sysdll file operation under a kernel [`Requestor`].
+fn with_kernel_rq<R>(f: impl FnOnce(&crate::svc::capture::Requestor<'_>) -> R) -> R {
+    // SAFETY: `sysdll` accesses fixed boot/system volumes and `\SystemRoot\System32` files.
+    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    f(&rq)
+}
+
+/// Open a kernel-owned system file during boot / sysdll initialization.
+fn open_system_file(req: &OpenRequest<'_>) -> Result<KernelFile, NTSTATUS> {
+    with_kernel_rq(|rq| KernelFile::open(req, rq).map(|(kf, _)| kf))
+}
+
+/// Read an entire fixed system file (`ntdll.dll`, NLS tables) under `KernelMode`.
+fn read_system_file(path: &str) -> Result<Vec<u8>, NTSTATUS> {
+    with_kernel_rq(|rq| file::read_file_bytes_as(path, rq))
 }
 
 /// Check whether `vol_name` (e.g. `\Device\HarddiskVolume1`) matches `part`.
@@ -95,40 +103,35 @@ fn volume_matches(vol_name: &str, part: &SystemPartition) -> bool {
         share_access: 0x3,
         ..OpenRequest::new(vol_name)
     };
-    let Ok((handle, _)) = file::open(&req) else {
+    let Ok(kf) = open_system_file(&req) else {
         return false;
     };
     let mut buf = [0u8; size_of::<PARTITION_INFORMATION_EX>()];
-    let res = file::device_control(handle, IOCTL_DISK_GET_PARTITION_INFO_EX, &[], &mut buf);
-    file::close(handle);
+    let res = kf.device_control(IOCTL_DISK_GET_PARTITION_INFO_EX, &[], &mut buf);
+    drop(kf);
     let Ok(r) = res else {
         return false;
     };
     if r.status != STATUS_SUCCESS || r.information < size_of::<PARTITION_INFORMATION_EX>() {
         return false;
     }
-    // SAFETY: `buf` is at least `size_of::<PARTITION_INFORMATION_EX>()` bytes.
-    let info = unsafe {
-        buf.as_ptr()
-            .cast::<PARTITION_INFORMATION_EX>()
-            .read_unaligned()
-    };
-    match (part.sig_type, info.PartitionStyle) {
+    const OFF_STYLE: usize = core::mem::offset_of!(PARTITION_INFORMATION_EX, PartitionStyle);
+    const OFF_START: usize = core::mem::offset_of!(PARTITION_INFORMATION_EX, StartingOffset);
+    const OFF_GPT_ID: usize = core::mem::offset_of!(PARTITION_INFORMATION_EX, Info)
+        + core::mem::offset_of!(nk_ntabi::disk::PARTITION_INFORMATION_GPT, PartitionId);
+    let style = u32::from_le_bytes(buf[OFF_STYLE..OFF_STYLE + 4].try_into().unwrap_or([0; 4]));
+    match (part.sig_type, style) {
         (SystemPartition::SIG_GPT, PARTITION_STYLE_GPT) => {
-            // SAFETY: `PartitionStyle == PARTITION_STYLE_GPT` selects the `Gpt` variant.
-            let gpt = unsafe { info.Info.Gpt };
-            guid_bytes(&gpt.PartitionId) == part.sig
+            buf[OFF_GPT_ID..OFF_GPT_ID + 16] == part.sig
         }
         (SystemPartition::SIG_MBR, PARTITION_STYLE_MBR) => {
-            info.StartingOffset == (part.start_lba as i64) * 512
+            let start =
+                i64::from_le_bytes(buf[OFF_START..OFF_START + 8].try_into().unwrap_or([0; 8]));
+            start == (part.start_lba as i64) * 512
         }
         _ => false,
     }
 }
-
-/// Re-export [`crate::io::file::read_file_bytes`] so existing callers keep working
-/// while `ldr` and `io` depend only on `io::file` (no upward cycle into `ps`).
-pub use crate::io::file::read_file_bytes;
 
 /// `GUID_DEVINTERFACE_VOLUME` (`{53F5630D-B6BF-11D0-94F2-00A0C91EFB8B}`).
 const GUID_DEVINTERFACE_VOLUME: [u8; 16] = [
@@ -227,8 +230,7 @@ pub fn ensure_system_root(info: &BootInfo) -> Result<(), NTSTATUS> {
                     share_access: 0x3,
                     ..OpenRequest::new(&probe)
                 };
-                if let Ok((h, _)) = file::open(&req) {
-                    file::close(h);
+                if open_system_file(&req).is_ok() {
                     if info.is_ramdisk() && is_ramdisk_vol {
                         chosen = Some(name.clone());
                         break;
@@ -324,7 +326,7 @@ pub fn ensure_loaded() -> Result<(), NTSTATUS> {
     if SYSDLL.read().is_some() {
         return Ok(());
     }
-    let ntdll_bytes = read_file_bytes("\\SystemRoot\\System32\\ntdll.dll")?;
+    let ntdll_bytes = read_system_file("\\SystemRoot\\System32\\ntdll.dll")?;
     let exports = parse_ntdll_exports(&ntdll_bytes)?;
     let ntdll_name = wide("\\Windows\\System32\\ntdll.dll");
     let ntdll_section = mm::view::create_image_section_from_bytes(&ntdll_name, &ntdll_bytes)?;
@@ -356,13 +358,7 @@ pub fn ensure_loaded() -> Result<(), NTSTATUS> {
             share_access: 0x3,
             ..OpenRequest::new(&probe)
         };
-        let present = match file::open(&req) {
-            Ok((h, _)) => {
-                file::close(h);
-                true
-            }
-            Err(_) => false,
-        };
+        let present = open_system_file(&req).is_ok();
         host_cache.insert(key, present);
         present
     });
@@ -512,7 +508,7 @@ unsafe fn map_cached_nls_file(
     if cache.read().is_none() {
         let mut loaded: Option<Vec<u8>> = None;
         for path in paths {
-            if let Ok(bytes) = read_file_bytes(path)
+            if let Ok(bytes) = read_system_file(path)
                 && !bytes.is_empty()
             {
                 loaded = Some(bytes);
@@ -590,7 +586,7 @@ pub unsafe fn map_nls_section_into(
                 }
             }
             let path = format!("\\SystemRoot\\System32\\C_{code_page}.NLS");
-            let bytes = read_file_bytes(&path).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
+            let bytes = read_system_file(&path).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
             if bytes.is_empty() {
                 return Err(STATUS_OBJECT_NAME_NOT_FOUND);
             }

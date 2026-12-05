@@ -1895,6 +1895,7 @@ impl<'s> UserOutBuf<'s> {
     }
 
     /// Safely wrap a uniquely borrowed writable kernel slice bound to `rq`.
+    #[cfg(feature = "selftest")]
     #[inline(always)]
     pub(crate) fn from_mut_slice(dst: &'s mut [u8], rq: &'s Requestor<'s>) -> Self {
         Self {

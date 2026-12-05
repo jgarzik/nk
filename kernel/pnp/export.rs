@@ -231,13 +231,12 @@ pub unsafe extern "C" fn IoOpenDeviceRegistryKey(
     handle: *mut nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe {
-        handle.write_unaligned(nk_ntabi::ob::Handle::NULL);
-        if device.is_null() {
-            return STATUS_INVALID_DEVICE_REQUEST;
-        }
-        crate::io::device::check(device, "IoOpenDeviceRegistryKey");
+    unsafe { handle.write_unaligned(nk_ntabi::ob::Handle::NULL) };
+    if device.is_null() {
+        return STATUS_INVALID_DEVICE_REQUEST;
     }
+    // SAFETY: per the contract.
+    unsafe { crate::io::device::check(device, "IoOpenDeviceRegistryKey") };
     let found = match node_of(device) {
         Ok(found) => found,
         Err(status) => return status,
@@ -259,7 +258,9 @@ pub unsafe extern "C" fn IoOpenDeviceRegistryKey(
         _ => return STATUS_INVALID_PARAMETER,
     };
     let name: Vec<u16> = path.encode_utf16().collect();
-    match crate::cm::open_or_create_key_kernel(key_type == REGKEY_DEVICE, &name, desired_access) {
+    // SAFETY: `IoOpenDeviceRegistryKey` is a kernel-mode driver export.
+    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    match crate::cm::open_or_create_key_for(key_type == REGKEY_DEVICE, &name, desired_access, &rq) {
         Ok(h) => {
             // SAFETY: `handle` is the caller's writable output pointer.
             unsafe { handle.write(h) };
@@ -287,20 +288,19 @@ pub unsafe extern "C" fn IoOpenDeviceRegistryKey(
 /// `device` is a live device object.
 pub unsafe extern "C" fn IoInvalidateDeviceState(device: *mut DEVICE_OBJECT) {
     // SAFETY: per the contract.
-    unsafe {
-        crate::io::device::check(device, "IoInvalidateDeviceState");
-        if node::get(device as usize).is_none() {
-            crate::kd::bugcheck(format_args!(
-                "0x000000CA PNP_DETECTED_FATAL_ERROR: IoInvalidateDeviceState for {device:p}, \
-                 which is not a physical device object"
-            ));
-        }
-        if crate::kd::trace_miss() {
-            kprintln!("pnp-miss: IoInvalidateDeviceState({device:p})");
-            crate::kd::dump_stack_trace("pnp-miss");
-        }
-        engine::requery_later(device);
+    unsafe { crate::io::device::check(device, "IoInvalidateDeviceState") };
+    if node::get(device as usize).is_none() {
+        crate::kd::bugcheck(format_args!(
+            "0x000000CA PNP_DETECTED_FATAL_ERROR: IoInvalidateDeviceState for {device:p}, \
+             which is not a physical device object"
+        ));
     }
+    if crate::kd::trace_miss() {
+        kprintln!("pnp-miss: IoInvalidateDeviceState({device:p})");
+        crate::kd::dump_stack_trace("pnp-miss");
+    }
+    // SAFETY: `device` is a live physical device object validated above.
+    unsafe { engine::requery_later(device) };
 }
 
 /// [`IoGetDeviceNumaNode`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetdevicenumanode):

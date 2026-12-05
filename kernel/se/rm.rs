@@ -321,12 +321,11 @@ pub fn init() -> Result<(), &'static str> {
     // 1. Create permanent `\SECURITY` object directory.
     let sec_dir_name: Vec<u16> = "\\SECURITY".encode_utf16().collect();
     let dir_sd = nk_se::sddl::parse("O:SYG:SYD:(A;;0x000F000F;;;SY)(A;;0x00020003;;;WD)").ok();
-    let (dir_body, _) =
-        ob::create_directory_with_sd(None, &sec_dir_name, true, true, dir_sd.as_deref())
+    // SAFETY: boot-time kernel creation of permanent `\SECURITY` directory.
+    let krq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let _ =
+        ob::create_directory_with_sd_ref(None, &sec_dir_name, true, true, dir_sd.as_deref(), &krq)
             .map_err(|_| "cannot create \\SECURITY directory")?;
-    // Release the returned reference; the permanent namespace entry holds one.
-    // SAFETY: `dir_body` is a live referenced permanent directory object.
-    unsafe { object::dereference(dir_body) };
 
     // 2. Create permanent notification event `\SECURITY\LSA_AUTHENTICATION_INITIALIZED`.
     let ev_name: Vec<u16> = "\\SECURITY\\LSA_AUTHENTICATION_INITIALIZED"

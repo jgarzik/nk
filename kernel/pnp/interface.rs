@@ -481,7 +481,9 @@ pub unsafe extern "C" fn IoOpenDeviceInterfaceRegistryKey(
     let (_, instance_key) = keys(&class, &canonical_link);
     let full = format!("\\Registry\\{instance_key}\\Device Parameters");
     let wide: Vec<u16> = full.encode_utf16().collect();
-    match cm::open_or_create_key_kernel(true, &wide, desired_access) {
+    // SAFETY: `IoOpenDeviceInterfaceRegistryKey` is a kernel-mode driver export.
+    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    match cm::open_or_create_key_for(true, &wide, desired_access, &rq) {
         Ok(h) => {
             // SAFETY: `device_interface_key` is the caller's writable output pointer.
             unsafe { device_interface_key.write(h) };

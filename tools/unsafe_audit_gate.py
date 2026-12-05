@@ -92,7 +92,7 @@ CFG_TARGET_ARCH_RE = re.compile(
 )
 INTERIOR_SVC_THUNK_RE = re.compile(
     r"(?:\bsvc::(?:zw|nt|zw_export|nt_export)\b"
-    r"|\bsvc::\{[^}]*\b(?:zw|nt|zw_export|nt_export)\b)"
+    r"|\bsvc::\{(?:\{[^{}]*\}|[^{}])*\b(?:zw|nt|zw_export|nt_export)\b)"
 )
 MODE_ESCAPE_RE = re.compile(
     r"(?:\.(?:raw_mode|handle_mode)\s*\("
@@ -100,7 +100,7 @@ MODE_ESCAPE_RE = re.compile(
     r"|\bcapture::(?:mode|is_user|handle_mode)\s*\()"
 )
 HANDLE_MODE_TYPE_RE = re.compile(
-    r"(?:\bnk_ob::handles::(?:Mode\b|\{[^}]*\bMode\b)"
+    r"(?:\bnk_ob::handles::(?:Mode\b|\{(?:\{[^{}]*\}|[^{}])*\bMode\b)"
     r"|\bMode::(?:Kernel|User)\b)"
 )
 TRANSMUTE_RE = re.compile(r"\btransmute(?:_copy)?\b")

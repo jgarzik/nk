@@ -1433,6 +1433,7 @@ pub(crate) fn set_system_information(
             Err(crate::io::service::ServiceError::NoKey) => crate::io::driver::load_demand_service(
                 "ConDrv",
                 "\\SystemRoot\\System32\\drivers\\condrv.sys",
+                rq,
             ),
             Err(e) => e.status(),
         });

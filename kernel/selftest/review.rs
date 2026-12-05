@@ -2255,19 +2255,21 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
             }
             (*device).Flags &= !DO_DEVICE_INITIALIZING;
         }
-        let (fh, _) = file::open(&file::OpenRequest {
-            name: "\\Device\\NkReviewFastIoctl",
-            root: None,
-            desired_access: 0x0012_019F,
-            share_access: 7,
-            create_options: 0,
-            disposition: 1,
-            kind: file::Kind::File,
-            requestor_mode: crate::svc::capture::PreviousMode::User,
-        })
-        .map_err(|_| "file::open failed")?;
-
         let user_rq = crate::svc::capture::Requestor::user();
+        let (fh, _) = file::open_for(
+            &file::OpenRequest {
+                name: "\\Device\\NkReviewFastIoctl",
+                root: None,
+                desired_access: 0x0012_019F,
+                share_access: 7,
+                create_options: 0,
+                disposition: 1,
+                kind: file::Kind::File,
+            },
+            &user_rq,
+        )
+        .map_err(|_| "file::open_for failed")?;
+
         let (fref, _) =
             file::reference_file_for_io(fh, &user_rq, file::control_needs(METHOD_BUFFERED_IOCTL))
                 .map_err(|_| "reference_file_for_io failed")?;
@@ -3482,17 +3484,20 @@ fn ob_audit() -> Result<(), &'static str> {
         .collect();
     let sys_only_sd = nk_se::sddl::parse("O:SYG:SYD:P(A;;0x001F0003;;;SY)")
         .map_err(|_| "parse sys_only_sd failed")?;
-    let (sys_evt, _) = crate::ob::create_event_with_sd(
-        None,
-        &openif_path,
-        false,
-        false,
-        false,
-        0,
-        0,
-        Some(&sys_only_sd),
-    )
-    .map_err(|_| "create_event_with_sd failed")?;
+    let (sys_evt, _) = super::with_kernel_rq(|kern_rq| {
+        crate::ob::create_event_with_sd_ref(
+            None,
+            &openif_path,
+            false,
+            false,
+            false,
+            0,
+            0,
+            Some(&sys_only_sd),
+            kern_rq,
+        )
+    })
+    .map_err(|_| "create_event_with_sd_ref failed")?;
 
     // Impersonate the LowBox token (lacks SeCreatePermanentPrivilege and Administrators).
     let res_impersonated: Result<(), &'static str> = (|| {
@@ -3612,10 +3617,8 @@ fn ob_audit() -> Result<(), &'static str> {
     })();
 
     // SAFETY: `sys_evt` is a live named event created above.
-    unsafe {
-        crate::ob::remove(sys_evt);
-        object::dereference(sys_evt);
-    }
+    unsafe { crate::ob::remove(sys_evt.as_ptr().cast()) };
+    drop(sys_evt);
     drop(low_ref);
     res_impersonated?;
 

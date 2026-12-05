@@ -309,7 +309,8 @@ fn file_ext_test() -> Result<(), &'static str> {
             device_object_hint: stray_dev.addr(),
             ..Default::default()
         };
-        let bad = file::open_as(&req, &name_u16, &bad_extra);
+        let krq = crate::svc::capture::Requestor::kernel();
+        let bad = file::open_as(&req, &name_u16, &bad_extra, &krq);
 
         // 2. Valid lower-device hint bypasses upper filter AND preserves
         //    per-file context + txn block through IRP_MJ_CLOSE.
@@ -318,7 +319,7 @@ fn file_ext_test() -> Result<(), &'static str> {
             txn_parameters: FAKE_TXN,
             ..Default::default()
         };
-        let good = file::open_as(&req, &name_u16, &good_extra);
+        let good = file::open_as(&req, &name_u16, &good_extra, &krq);
         if let Ok((h, _)) = good {
             let _ = file::close(h);
         }

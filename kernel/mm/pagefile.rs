@@ -6,7 +6,7 @@
 use super::PAGE_SIZE;
 use crate::ex::pushlock::PushLock;
 use crate::io::{file, paging};
-use crate::ob::{handle, object};
+use crate::ob::object;
 use crate::svc::capture::Requestor;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -42,7 +42,7 @@ struct SwapMdl {
 
 struct ActivePagefile {
     /// Kernel handle keeping `ShareAccess = 0` and EOF live until closed.
-    handle: u64,
+    _handle: file::KernelFile,
     /// Referenced `FILE_OBJECT` for direct paging-I/O IRPs.
     file: *mut FILE_OBJECT,
     /// NT path passed to `NtCreatePagingFile` (for `SystemPageFileInformation`).
@@ -192,7 +192,6 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
             | FILE_SYNCHRONOUS_IO_NONALERT
             | FILE_NON_DIRECTORY_FILE,
         disposition: FILE_OVERWRITE_IF,
-        requestor_mode: crate::svc::capture::PreviousMode::Kernel,
         kind: file::Kind::File,
     };
     let extra = file::Extra {
@@ -202,23 +201,20 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
         ..file::Extra::default()
     };
 
-    let (h, _res) = match file::open_as(&req, name, &extra) {
+    // SAFETY: `create_paging_file` opens the kernel-owned system pagefile after
+    // `SeCreatePagefilePrivilege` has been verified.
+    let rq = unsafe { Requestor::kernel() };
+    let (kf, _res) = match file::KernelFile::open_wide(&req, name, &extra, &rq) {
         Ok(pair) => pair,
         Err(st) => return st,
     };
 
-    // SAFETY: `h` is a kernel handle opened above with `KERNEL_MODE`.
-    let rq = unsafe { Requestor::kernel() };
     // Set explicit EndOfFile so paging writes across [0, min_aligned) succeed.
     let eof_bytes = (min_aligned as i64).to_le_bytes();
-    match file::set_information(h, FILE_END_OF_FILE_INFORMATION, &eof_bytes) {
+    match kf.set_information(FILE_END_OF_FILE_INFORMATION, &eof_bytes) {
         Ok(res) if !nt_error(res.status) => {}
-        Ok(res) => {
-            let _ = handle::close_for(h, &rq);
-            return res.status;
-        }
+        Ok(res) => return res.status,
         Err(err) => {
-            let _ = handle::close_for(h, &rq);
             return match err {
                 file::IoError::Refused(st) | file::IoError::Handle(st) => st,
                 file::IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
@@ -227,21 +223,16 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
         }
     }
 
-    let (file_ob, _) =
-        match handle::reference_typed::<FILE_OBJECT>(nk_ntabi::ob::Handle::from_u64(h), 0, &rq) {
-            Ok(v) => v,
-            Err(st) => {
-                let _ = handle::close_for(h, &rq);
-                return st;
-            }
-        };
+    let file_ob = match kf.reference_file_object() {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
     let mut state = PAGEFILES.lock();
     let pf_index = match state.pool.add_pagefile(min_pages, max_pages, priority) {
         Ok(idx) => idx,
         Err(e) => {
             drop(state);
             drop(file_ob);
-            let _ = handle::close_for(h, &rq);
             return match e {
                 PagefileError::TooManyFiles => STATUS_TOO_MANY_PAGING_FILES,
                 _ => STATUS_INVALID_PARAMETER,
@@ -250,7 +241,7 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
     };
     let file_ptr = file_ob.into_typed_raw();
     state.files[pf_index as usize] = Some(ActivePagefile {
-        handle: h,
+        _handle: kf,
         file: file_ptr,
         name: name.to_vec(),
     });
@@ -440,12 +431,8 @@ pub fn close_idle_pagefiles() {
         HAS_PAGEFILE.store(state.pool.has_pagefile(), Ordering::Release);
     }
     for pf in to_close {
-        // SAFETY: `pf.file` and `pf.handle` are kernel-owned after removal.
-        unsafe {
-            let _ = (
-                object::dereference(pf.file.cast()),
-                handle::close_for(pf.handle, &Requestor::kernel()),
-            );
-        }
+        // SAFETY: `pf.file` is kernel-owned after removal; dropping `pf` then
+        // closes its private `KernelFile` handle.
+        unsafe { object::dereference(pf.file.cast()) };
     }
 }

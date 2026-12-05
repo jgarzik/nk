@@ -841,10 +841,10 @@ fn create_request(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     // On behalf of user mode, and without the synchronous options.
     let request = OpenRequest {
         create_options: FILE_NON_DIRECTORY_FILE,
-        requestor_mode: crate::svc::capture::PreviousMode::User,
         ..OpenRequest::new("\\Device\\NkOpen\\file")
     };
-    let (handle, _) = file::open(&request).map_err(|_| "the open failed")?;
+    let (handle, _) = file::open_for(&request, &crate::svc::capture::Requestor::user())
+        .map_err(|_| "the open failed")?;
     let seen = last();
     file::close(handle);
     if seen.requestor_mode != USER_MODE || seen.file_flags != 0 {

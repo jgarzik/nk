@@ -371,6 +371,7 @@ class UnsafeAuditGateTests(unittest.TestCase):
                         "fn prod() { let _ = crate::svc::zw::ZwClose; }\n"
                         "use crate::svc::zw;\n"
                         "use crate::svc::{capture, nt};\n"
+                        "use crate::svc::{capture::{Requestor}, zw};\n"
                         "use crate::svc::{zw_export, nt_export};\n"
                         "#[cfg(feature = \"selftest\")]\n"
                         "pub use crate::svc::zw::ZwClose;\n"
@@ -384,7 +385,7 @@ class UnsafeAuditGateTests(unittest.TestCase):
                 },
             )
             errors = gate.check_no_interior_svc_thunks(repo)
-            self.assertEqual(len(errors), 4)
+            self.assertEqual(len(errors), 5)
             self.assertTrue(all("kernel/ps/bad.rs:" in e for e in errors))
 
     def test_no_mode_escape_hatches(self) -> None:

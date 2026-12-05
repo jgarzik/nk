@@ -78,17 +78,18 @@ pub unsafe fn set_information_object(
     .wait()
 }
 
-/// Set information `class` of the file to `input`
-/// (`IRP_MJ_SET_INFORMATION`, what `NtSetInformationFile` sends for the
-/// kernel), through a system buffer holding a copy of it. A rename gets
-/// no target file object: the new name is in the same directory, as
-/// Windows sends a rename whose name names no other directory.
-pub fn set_information(handle: u64, class: u32, input: &[u8]) -> Result<IoResult, IoError> {
+/// Set information `class` of a kernel-owned file to `input`
+/// (`IRP_MJ_SET_INFORMATION`), through a system buffer holding a copy of it.
+pub(super) fn set_information_kernel(
+    handle: u64,
+    class: u32,
+    input: &[u8],
+) -> Result<IoResult, IoError> {
     // SAFETY: `input` is a valid kernel slice borrowed until return.
     unsafe { set_information_as(handle, class, Buffer::of(input), &Requestor::kernel()) }
 }
 
-/// Mode-aware [`set_information`] on behalf of `rq`.
+/// Mode-aware `IRP_MJ_SET_INFORMATION` on behalf of `rq`.
 ///
 /// # Safety
 /// For `KernelMode`, `input` must be valid for its length until return.
@@ -163,13 +164,13 @@ pub unsafe fn set_information_as(
                 create_options: 0,
                 disposition: 1, // FILE_OPEN
                 kind: Kind::File,
-                requestor_mode: mode,
             };
             let extra = Extra {
                 location_flags: SL_OPEN_TARGET_DIRECTORY,
                 ..Extra::default()
             };
-            let (ob, _, _) = open_object_as(&req, &fname_u16, &extra).map_err(IoError::Refused)?;
+            let (ob, _, _) =
+                open_object_as(&req, &fname_u16, &extra, rq).map_err(IoError::Refused)?;
             // Reject cross-device/cross-volume rename or hard-link targets
             // before sending `IRP_MJ_SET_INFORMATION` to the source filesystem.
             // SAFETY: `src_ob` and `ob` are live referenced `FILE_OBJECT`s.
@@ -224,18 +225,7 @@ pub unsafe fn set_information_as(
 #[allow(dead_code)]
 /// Query volume information `class` of the file into `output`
 /// (`IRP_MJ_QUERY_VOLUME_INFORMATION`, what `NtQueryVolumeInformationFile`
-/// sends): the driver writes a system buffer, copied back on completion.
-pub fn query_volume_information(
-    handle: u64,
-    class: u32,
-    output: &mut [u8],
-) -> Result<IoResult, IoError> {
-    // SAFETY: kernel-internal query into a live mutable kernel slice.
-    let rq = unsafe { Requestor::kernel() };
-    query_volume_information_as(handle, class, UserOutBuf::from_mut_slice(output, &rq))
-}
-
-/// As [`query_volume_information`], using the caller's scoped [`UserOutBuf`].
+/// sends), using the caller's scoped [`UserOutBuf`].
 pub fn query_volume_information_as(
     handle: u64,
     class: u32,
@@ -673,33 +663,7 @@ pub fn set_quota_captured(
     refused(pending.and_then(Pending::wait))
 }
 
-/// Query directory entries (`IRP_MJ_DIRECTORY_CONTROL` / `IRP_MN_QUERY_DIRECTORY`).
-/// `file_name` is an optional UTF-16 wildcard pattern (e.g. `*` or `*.LOG`);
-/// `flags` is a bitmask of `SL_RESTART_SCAN`, `SL_RETURN_SINGLE_ENTRY`, `SL_INDEX_SPECIFIED`.
-#[allow(dead_code)]
-pub fn query_directory(
-    handle: u64,
-    class: u32,
-    file_name: Option<&[u16]>,
-    flags: u8,
-    file_index: u32,
-    output: &mut [u8],
-) -> Result<IoResult, IoError> {
-    // SAFETY: `output` is a valid kernel slice borrowed until return.
-    unsafe {
-        query_directory_as(
-            handle,
-            class,
-            file_name,
-            flags,
-            file_index,
-            Buffer::of_mut(output),
-            &Requestor::kernel(),
-        )
-    }
-}
-
-/// Mode-aware [`query_directory`] on behalf of `rq`.
+/// Mode-aware `IRP_MJ_DIRECTORY_CONTROL` / `IRP_MN_QUERY_DIRECTORY` on behalf of `rq`.
 ///
 /// # Safety
 /// For `KernelMode`, `output` must be valid for its length until return.
@@ -763,16 +727,18 @@ pub unsafe fn query_directory_as(
     .wait()
 }
 
-/// Query information `class` of the file into `output`
-/// (`IRP_MJ_QUERY_INFORMATION`, what `NtQueryInformationFile` sends for
-/// the kernel): the driver writes a system buffer, copied back on
-/// completion.
-pub fn query_information(handle: u64, class: u32, output: &mut [u8]) -> Result<IoResult, IoError> {
+/// Query information `class` of a kernel-owned file into `output`
+/// (`IRP_MJ_QUERY_INFORMATION`).
+pub(super) fn query_information_kernel(
+    handle: u64,
+    class: u32,
+    output: &mut [u8],
+) -> Result<IoResult, IoError> {
     // SAFETY: `output` is a valid kernel slice borrowed until return.
     unsafe { query_information_as(handle, class, Buffer::of_mut(output), &Requestor::kernel()) }
 }
 
-/// Mode-aware [`query_information`] on behalf of `rq`.
+/// Mode-aware `IRP_MJ_QUERY_INFORMATION` on behalf of `rq`.
 ///
 /// # Safety
 /// For `KernelMode`, `output` must be valid for its length until return.
