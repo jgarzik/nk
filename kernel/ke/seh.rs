@@ -321,11 +321,26 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
             (core::ptr::from_ref(cpu).addr(), cpu.spin_guard_covered())
         }),
     };
+    let slot_ptr = &raw mut slot;
     let guard = Guard::Undo {
         undo: undo::<G, F, R>,
-        context: (&raw mut slot).cast(),
+        context: slot_ptr.cast(),
     };
-    call_nk_thunk(run::<G, F, R>, &mut slot, &guard);
+    let routine = (run::<G, F, R> as *const ()).addr();
+    with_guard_accounting(routine, &guard, || {
+        // SAFETY: `run` receives `slot_ptr` (the same raw pointer stored in
+        // `guard.context`, with no intervening `&mut slot` reborrow), `slot`
+        // and `guard` outlive the call, and `allow_user = false` keeps
+        // SMAP/PAN armed.
+        unsafe {
+            cpu::guarded_call(
+                routine,
+                [slot_ptr.addr(), 0, 0, 0],
+                core::ptr::from_ref(&guard).cast(),
+                false,
+            )
+        }
+    });
     // SAFETY: `call` returned normally so `undo` did not run.
     unsafe { core::mem::ManuallyDrop::drop(&mut slot.guards) };
     match slot.result {

@@ -1970,6 +1970,7 @@ pub unsafe extern "C" fn IoInitializeIrp(irp: *mut IRP, packet_size: u16, stack_
                 .cast::<u8>()
                 .write_bytes(0, core::mem::offset_of!(Private, live_refs));
             (*priv_block).priority_boost = 0;
+            (*priv_block).clear_targets();
             (*priv_block).irp_self = irp;
             let fl = &raw mut (*priv_block).file_link;
             (*fl).Flink = fl;
@@ -2006,9 +2007,6 @@ pub unsafe extern "C" fn IoReuseIrp(irp: *mut IRP, status: NTSTATUS) {
         let extension = super::irpext::before_reuse(irp);
         IoInitializeIrp(irp, (*irp).Size, (*irp).StackCount);
         (*irp).AllocationFlags = kept;
-        if let Some(p) = private(irp) {
-            (*p).clear_targets();
-        }
         super::irpext::after_reuse(irp, extension);
         (*irp).IoStatus.Status = status;
     }

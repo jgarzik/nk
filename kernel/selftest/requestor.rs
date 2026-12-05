@@ -706,40 +706,51 @@ fn copy_out_fault() -> Result<u32, &'static str> {
             return Err("non-input or null-IOSB user IRP fell back to driver-forged targets");
         }
 
-        // 4. `IoReuseIrp` must clear captured private user targets and `target_process`.
-        let _ = user::copy_to_user(out_r, &zeros);
-        let _ = user::copy_to_user(decoy_r, &zeros);
+        // 4. `IoReuseIrp` and `IoInitializeIrp` must clear captured private user
+        // targets and `target_process`.
         let mut sys_buf = [0x3Cu8; 8];
-        let t_irp = irp::alloc(1);
-        if t_irp.is_null() {
-            return Err("irp::alloc failed in IoReuseIrp test");
-        }
-        let mut run_once = |buf: *mut c_void, info: usize, enroll: bool| {
-            // SAFETY: `t_irp` is a live NK-allocated IRP kept by `requestor_keeps`.
-            unsafe {
-                irp::requestor_keeps(t_irp);
-                irp::set_requestor_room(t_irp, 8);
-                (*t_irp).RequestorMode = USER_MODE;
-                (*t_irp).Flags = IRP_BUFFERED_IO | IRP_INPUT_OPERATION;
-                (*t_irp).SystemBuffer = sys_buf.as_mut_ptr().cast();
-                (*t_irp).UserBuffer = buf;
-                irp::bind_current_thread(t_irp);
-                if enroll {
-                    irp::enroll_sync_irp(t_irp, 0, true);
-                }
-                complete_with(t_irp, STATUS_SUCCESS, info);
+        let mut reuse_ok = true;
+        for direct_init in [false, true] {
+            let t_irp = irp::alloc(1);
+            if t_irp.is_null() {
+                return Err("irp::alloc failed in IoReuseIrp test");
             }
-        };
-        run_once(out_ptr.cast(), 0, true);
-        // SAFETY: `t_irp` was just completed and kept for reuse, then freed below.
-        unsafe { irp::IoReuseIrp(t_irp, STATUS_SUCCESS) };
-        run_once(out_ptr.wrapping_add(0x1000).cast(), 8, false);
-        // SAFETY: `t_irp` was just completed and kept for this free.
-        unsafe { irp::free(t_irp) };
-        let _ = user::copy_from_user(&mut got_out, out_r);
-        let _ = user::copy_from_user(&mut got_decoy, decoy_r);
-        if got_out != [0u8; 8] || got_decoy != [0x3C; 8] {
-            return Err("IoReuseIrp retained stale private user completion targets");
+            let mut run_once = |buf: *mut c_void, info: usize, enroll: bool| {
+                // SAFETY: `t_irp` is a live NK-allocated IRP kept by `requestor_keeps`.
+                unsafe {
+                    irp::requestor_keeps(t_irp);
+                    irp::set_requestor_room(t_irp, 8);
+                    (*t_irp).RequestorMode = USER_MODE;
+                    (*t_irp).Flags = IRP_BUFFERED_IO | IRP_INPUT_OPERATION;
+                    (*t_irp).SystemBuffer = sys_buf.as_mut_ptr().cast();
+                    (*t_irp).UserBuffer = buf;
+                    irp::bind_current_thread(t_irp);
+                    if enroll {
+                        irp::enroll_sync_irp(t_irp, 0, true);
+                    }
+                    complete_with(t_irp, STATUS_SUCCESS, info);
+                }
+            };
+            let _ = user::copy_to_user(out_r, &zeros);
+            let _ = user::copy_to_user(decoy_r, &zeros);
+            run_once(out_ptr.cast(), 0, true);
+            // SAFETY: `t_irp` was just completed and kept for reuse/reinit.
+            unsafe {
+                if direct_init {
+                    irp::IoInitializeIrp(t_irp, (*t_irp).Size, (*t_irp).StackCount)
+                } else {
+                    irp::IoReuseIrp(t_irp, STATUS_SUCCESS)
+                }
+            }
+            run_once(out_ptr.wrapping_add(0x1000).cast(), 8, false);
+            // SAFETY: `t_irp` was just completed and kept for this free.
+            unsafe { irp::free(t_irp) };
+            let _ = user::copy_from_user(&mut got_out, out_r);
+            let _ = user::copy_from_user(&mut got_decoy, decoy_r);
+            reuse_ok &= got_out == [0u8; 8] && got_decoy == [0x3C; 8];
+        }
+        if !reuse_ok {
+            return Err("IoReuseIrp/IoInitializeIrp retained stale private user targets");
         }
         Ok(())
     })();
