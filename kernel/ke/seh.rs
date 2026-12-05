@@ -130,15 +130,23 @@ pub unsafe fn call(routine: usize, args: [usize; 4], guard: &Guard) -> usize {
         }
         Guard::Base(_) | Guard::Undo { .. } => {
             let prev_thread = super::thread::swap_unwind_covered(live);
-            let prev_spin =
-                pinned.then(|| crate::arch::percpu().swap_spin_guard_covered(spin_live));
+            let prev_spin = pinned.then(|| {
+                let cpu = crate::arch::percpu();
+                (
+                    core::ptr::from_ref(cpu).addr(),
+                    cpu.swap_spin_guard_covered(spin_live),
+                )
+            });
             // SAFETY: per the contract; the guard outlives the call.
             let r = unsafe { cpu::guarded_call(routine, args, core::ptr::from_ref(guard).cast()) };
             super::thread::swap_unwind_covered(prev_thread);
-            if let Some(prev) = prev_spin
+            if let Some((enter_cpu, prev)) = prev_spin
                 && super::irql::current() >= super::irql::DISPATCH_LEVEL
             {
-                crate::arch::percpu().swap_spin_guard_covered(prev);
+                let cpu = crate::arch::percpu();
+                if core::ptr::from_ref(cpu).addr() == enter_cpu {
+                    cpu.swap_spin_guard_covered(prev.min(cpu.spin_guard_depth()));
+                }
             }
             r
         }
@@ -149,9 +157,10 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// Sealed trait implemented exclusively for C-ABI function pointers
-/// (`extern "C" fn(...) -> R` and `unsafe extern "C" fn(...) -> R`), so
-/// [`DriverFn`] cannot be instantiated with non-function types.
+/// Sealed trait implemented exclusively for C/system-ABI function pointers
+/// (`extern "C" fn(...) -> R`, `unsafe extern "C" fn(...) -> R`,
+/// `extern "system" fn(...) -> R`, and `unsafe extern "system" fn(...) -> R`),
+/// so [`DriverFn`] cannot be instantiated with non-function types.
 pub trait DriverSig: sealed::Sealed + Copy {
     /// Convert this non-null function pointer into its raw code address.
     fn into_addr(self) -> usize;
@@ -247,7 +256,7 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         work: Option<F>,
         result: Option<R>,
         prev_thread_covered: u32,
-        prev_spin_covered: Option<u32>,
+        prev_spin_covered: Option<(usize, u32)>,
     }
     /// # Safety
     /// `ctx` points to `slot` on `drop_on_unwind`'s stack frame during SEH unwind.
@@ -256,11 +265,15 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         // SEH is unwinding past it so normal-return drop will never run.
         let slot = unsafe { &mut *ctx.cast::<Slot<G, F, R>>() };
         // Restore per-CPU `nk_spin_covered` BEFORE dropping `guards` so it runs
-        // while still pinned at `>= DISPATCH_LEVEL` on the original CPU.
-        if let Some(prev) = slot.prev_spin_covered
+        // while still pinned at `>= DISPATCH_LEVEL` on the entering CPU, clamped
+        // to the live spin-guard depth.
+        if let Some((enter_cpu, prev)) = slot.prev_spin_covered
             && super::irql::current() >= super::irql::DISPATCH_LEVEL
         {
-            crate::arch::percpu().swap_spin_guard_covered(prev);
+            let cpu = crate::arch::percpu();
+            if core::ptr::from_ref(cpu).addr() == enter_cpu {
+                cpu.swap_spin_guard_covered(prev.min(cpu.spin_guard_depth()));
+            }
         }
         // SAFETY: `guards` is initialized and dropped at most once.
         unsafe { core::mem::ManuallyDrop::drop(&mut slot.guards) };
@@ -278,8 +291,10 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         work: Some(work),
         result: None,
         prev_thread_covered: super::thread::unwind_covered(),
-        prev_spin_covered: (super::irql::current() >= super::irql::DISPATCH_LEVEL)
-            .then(|| crate::arch::percpu().spin_guard_covered()),
+        prev_spin_covered: (super::irql::current() >= super::irql::DISPATCH_LEVEL).then(|| {
+            let cpu = crate::arch::percpu();
+            (core::ptr::from_ref(cpu).addr(), cpu.spin_guard_covered())
+        }),
     };
     let guard = Guard::Undo {
         undo: undo::<G, F, R>,

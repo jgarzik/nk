@@ -465,6 +465,25 @@ fn cross_test(kind: usize) -> Result<(), &'static str> {
             return Err("seh::call touched per-CPU spin_guard_covered below DISPATCH_LEVEL");
         }
     }
+    // Verify `seh::call` clamps `nk_spin_covered` to `spin_guard_depth()` on
+    // normal return when an inner callee releases an outer spin guard (`2 -> 1`).
+    {
+        let old = irql::raise(irql::DISPATCH_LEVEL);
+        let cpu = crate::arch::percpu();
+        cpu.spin_guard_enter();
+        cpu.spin_guard_enter();
+        let covered_after = seh::drop_on_unwind((), |()| {
+            seh::drop_on_unwind((), |()| {
+                crate::arch::percpu().spin_guard_leave();
+            });
+            crate::arch::percpu().spin_guard_covered()
+        });
+        cpu.spin_guard_leave();
+        irql::lower(old);
+        if covered_after > 1 {
+            return Err("seh::call restored unclamped nk_spin_covered > spin_guard_depth");
+        }
+    }
     Ok(())
 }
 
