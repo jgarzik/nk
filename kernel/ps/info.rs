@@ -79,8 +79,7 @@ pub fn terminate_process(
         user::request_terminate_current_process(exit_status);
         return Ok(STATUS_SUCCESS);
     }
-    let (target, _) =
-        handle::reference_typed::<process::Process>(process_handle, PROCESS_TERMINATE, rq)?;
+    let target = handle::lookup::<process::Process, process::ProcessTerminate>(process_handle, rq)?;
     let me_proc = process::PsGetCurrentProcess();
     if target.as_ptr() == me_proc {
         drop(target);
@@ -104,7 +103,7 @@ pub fn get_next_process(
     let after_pid: u64 = if process_handle.is_null() {
         0
     } else {
-        let (prev, _) = handle::reference_typed::<process::Process>(process_handle, 0, rq)?;
+        let prev = handle::lookup::<process::Process, handle::NoAccess>(process_handle, rq)?;
         // SAFETY: `prev` holds a live `EPROCESS`.
         unsafe {
             prev.as_ptr()
@@ -159,14 +158,8 @@ pub fn get_next_thread(
     _flags: u32,
     new_thread_handle: capture::UserOut<'_, nk_ntabi::ob::Handle>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
-    let req_access = if rq.is_user() {
-        PROCESS_QUERY_INFORMATION
-    } else {
-        0
-    };
-    let (proc_ref, _) =
-        handle::reference_typed::<process::Process>(process_handle, req_access, rq)?;
+    let proc_ref =
+        handle::lookup::<process::Process, process::ProcessQueryInformation>(process_handle, rq)?;
     // SAFETY: `proc_ref` holds a live `EPROCESS`.
     let target_pid = unsafe {
         proc_ref
@@ -179,7 +172,7 @@ pub fn get_next_thread(
     let after_tid: u64 = if thread_handle.is_null() {
         0
     } else {
-        let (prev, _) = handle::reference_typed::<thread::Thread>(thread_handle, 0, rq)?;
+        let prev = handle::lookup::<thread::Thread, handle::NoAccess>(thread_handle, rq)?;
         // SAFETY: `prev` holds a live `ETHREAD`.
         let cid = unsafe {
             prev.as_ptr()
@@ -226,12 +219,8 @@ pub fn query_information_process(
     length: u32,
     return_length: capture::UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (target, info) = handle::reference_typed::<process::Process>(process_handle, 0, rq)?;
-    if rq.is_user()
-        && (info.granted & (PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION)) == 0
-    {
-        return Err(STATUS_ACCESS_DENIED);
-    }
+    let target =
+        handle::lookup_any::<process::Process, process::ProcessQueryAny>(process_handle, rq)?;
     let proc_body = target.as_ptr();
     let proc_raw = proc_body.cast::<u8>();
     match class {
@@ -524,8 +513,8 @@ pub fn set_information_process(
     information: capture::UserInOutBuf<'_>,
     length: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (target, _) =
-        handle::reference_typed::<process::Process>(process_handle, PROCESS_SET_INFORMATION, rq)?;
+    let target =
+        handle::lookup::<process::Process, process::ProcessSetInformation>(process_handle, rq)?;
     if information.is_null() && length != 0 {
         return Err(STATUS_ACCESS_VIOLATION);
     }
@@ -963,12 +952,7 @@ pub fn query_information_thread(
     length: u32,
     return_length: capture::UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (target, info) = handle::reference_typed::<thread::Thread>(thread_handle, 0, rq)?;
-    if rq.is_user()
-        && (info.granted & (THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION)) == 0
-    {
-        return Err(STATUS_ACCESS_DENIED);
-    }
+    let target = handle::lookup_any::<thread::Thread, thread::ThreadQueryAny>(thread_handle, rq)?;
     let th = target.as_ptr();
     match class {
         THREAD_BASIC_INFORMATION_CLASS => {
@@ -1162,8 +1146,8 @@ pub fn create_thread_ex<'s>(
             }
         }
     }
-    let (target_proc, _) =
-        handle::reference_typed::<process::Process>(process_handle, PROCESS_CREATE_THREAD, rq)?;
+    let target_proc =
+        handle::lookup::<process::Process, process::ProcessCreateThread>(process_handle, rq)?;
     let caller_suspended = (create_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;
     let attrs = oa.as_ref().map_or(0, |a| a.attributes());
     let assigned_sd = if let Some(ref a) = oa
@@ -1261,8 +1245,7 @@ pub fn resume_thread(
     thread_handle: nk_ntabi::ob::Handle,
     previous_suspend_count: capture::UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (target, _) =
-        handle::reference_typed::<thread::Thread>(thread_handle, THREAD_SUSPEND_RESUME, rq)?;
+    let target = handle::lookup::<thread::Thread, thread::ThreadSuspendResume>(thread_handle, rq)?;
     // SAFETY: `target` holds a live `ETHREAD`.
     let prev = unsafe { thread::resume_thread(target.as_ptr()) };
     previous_suspend_count.write_opt(prev)?;

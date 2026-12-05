@@ -147,6 +147,18 @@ unsafe impl object::TypedBody for TokenBody {
     const TYPE: &'static object::ObjectType = &object::TOKEN_TYPE;
 }
 
+crate::define_right!(TokenBody =>
+    pub struct TokenAssignPrimary = 0x0001;
+    pub struct TokenDuplicate = 0x0002;
+    pub struct TokenImpersonate = 0x0004;
+    pub struct TokenQuery = 0x0008;
+    pub struct TokenQuerySource = 0x0010;
+    pub struct TokenAdjustPrivileges = 0x0020;
+    pub struct TokenAdjustGroups = 0x0040;
+    pub struct TokenAdjustDefault = 0x0080;
+    pub struct TokenAdjustSessionId = 0x0100;
+);
+
 // SAFETY: `TokenBody` is `Sync` and never mutated without interior synchronization:
 // `magic` and `token` are immutable after `create_typed`; mutable scalar fields
 // use atomics; `defaults` (including `group_attrs`) is guarded by a `SpinLock`;

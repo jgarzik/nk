@@ -24,45 +24,17 @@ use nk_ntabi::status::*;
 use nk_se::information::{class_known, token_information_buffer};
 use nk_se::token::TokenType;
 
-crate::define_right!(token::TokenBody =>
-    pub(super) struct TokenDuplicate = 0x0002;
-    pub(super) struct TokenQuery = 0x0008;
-    pub(super) struct TokenQuerySource = 0x0010;
-    pub(super) struct TokenAdjustPrivileges = 0x0020;
-    pub(super) struct TokenAdjustGroups = 0x0040;
-    pub(super) struct TokenAdjustDefault = 0x0080;
-    pub(super) struct TokenAdjustSessionId = 0x0100;
-);
+use super::token::{
+    TokenAdjustDefault, TokenAdjustGroups, TokenAdjustPrivileges, TokenAdjustSessionId,
+    TokenDuplicate, TokenQuery, TokenQuerySource,
+};
 
-/// Capability-typed token lookup supporting Windows 10 token pseudo-handles
-/// (`-4` = current process token, `-5` = current thread token, `-6` = effective
-/// token).
+/// Capability-typed token lookup (token pseudo-handles `-4`/`-5`/`-6` are
+/// resolved inside [`handle::lookup`]).
 pub(super) fn lookup_token<R: Right<token::TokenBody>>(
     handle: Handle,
     rq: &Requestor<'_>,
 ) -> Result<Granted<token::TokenBody, R>, NTSTATUS> {
-    // Windows 10 token pseudo-handles (`-4`/`-5`/`-6`) grant ONLY
-    // `TOKEN_QUERY | TOKEN_QUERY_SOURCE` (`0x0018`), never adjust/duplicate
-    // rights.
-    const PSEUDO_GRANTED: u32 = 0x0018;
-    let raw = handle.as_usize() as isize;
-    if matches!(raw, -6..=-4) {
-        let tok = match raw {
-            -4 => crate::ps::process::CurrentProcess::get()
-                .and_then(|p| p.primary_token())
-                .ok_or(STATUS_NO_TOKEN)?,
-            -5 => crate::ke::thread::CurrentThread::get()
-                .and_then(|t| t.impersonation_token())
-                .map(|(t, _)| t)
-                .ok_or(STATUS_NO_TOKEN)?,
-            -6 => crate::ke::thread::CurrentThread::get()
-                .and_then(|t| t.effective_token())
-                .map(|(t, _)| t)
-                .ok_or(STATUS_NO_TOKEN)?,
-            _ => unreachable!(),
-        };
-        return Granted::from_pseudo(tok, PSEUDO_GRANTED, rq);
-    }
     handle::lookup::<token::TokenBody, R>(handle, rq)
 }
 
@@ -116,15 +88,10 @@ pub fn open_process_token_ex(
     handle_attributes: u32,
     token_handle: UserOut<'_, Handle>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    let (process, info) =
-        handle::reference_typed::<crate::ps::process::Process>(process_handle, 0, rq)?;
-    if rq.is_user()
-        && (info.granted & (PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION)) == 0
-    {
-        return Err(STATUS_ACCESS_DENIED);
-    }
+    let process = handle::lookup_any::<
+        crate::ps::process::Process,
+        crate::ps::process::ProcessQueryAny,
+    >(process_handle, rq)?;
     let primary = crate::ps::process::primary_token_of(&process).ok_or(STATUS_NO_TOKEN)?;
     open(
         rq,
@@ -1098,7 +1065,7 @@ pub fn get_cached_signing_level(
     _thumbprint_size: UserOut<'_, u32>,
     _thumbprint_algorithm: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let _ = handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(file, 0, rq)?;
+    let _ = handle::lookup::<nk_ntabi::io::FILE_OBJECT, handle::NoAccess>(file, rq)?;
     Ok(STATUS_NOT_SUPPORTED)
 }
 

@@ -107,6 +107,17 @@ unsafe impl object::TypedBody for Process {
     const TYPE: &'static object::ObjectType = &object::PROCESS_TYPE;
 }
 
+crate::define_right!(Process =>
+    pub struct ProcessTerminate = 0x0001;
+    pub struct ProcessCreateThread = 0x0002;
+    pub struct ProcessDupHandle = 0x0040;
+    pub struct ProcessCreateProcess = 0x0080;
+    pub struct ProcessSetInformation = 0x0200;
+    pub struct ProcessQueryInformation = 0x0400;
+    pub struct ProcessAssignJob = 0x0100 | 0x0001;
+    pub struct ProcessQueryAny = 0x0400 | 0x1000;
+);
+
 /// Monotonic generator for `Process::seq` (1 = System process).
 static NEXT_PROCESS_SEQ: AtomicU64 = AtomicU64::new(1);
 

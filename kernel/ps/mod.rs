@@ -134,7 +134,6 @@ pub fn terminate_thread(
     thread_handle: nk_ntabi::ob::Handle,
     exit_status: NTSTATUS,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const THREAD_TERMINATE: u32 = 0x0001;
     if thread_handle.is_null() || thread_handle == nk_ntabi::ob::Handle::CURRENT_THREAD {
         let me = thread::current();
         // SAFETY: `me` is the running thread; defer actual exit to the
@@ -144,8 +143,7 @@ pub fn terminate_thread(
         unsafe { thread::request_terminate(me, exit_status) };
         return Ok(STATUS_SUCCESS);
     }
-    let (target, _) =
-        handle::reference_typed::<thread::Thread>(thread_handle, THREAD_TERMINATE, rq)?;
+    let target = handle::lookup::<thread::Thread, thread::ThreadTerminate>(thread_handle, rq)?;
     let th = target.as_ptr();
     if th == thread::current() {
         drop(target);
@@ -192,12 +190,11 @@ pub unsafe extern "C" fn PsCreateSystemThread(
         )
     };
     let target_proc = if !process_handle.is_null() {
-        match handle::reference_typed::<process::Process>(
+        match handle::lookup::<process::Process, handle::NoAccess>(
             nk_ntabi::ob::Handle::from_raw(process_handle),
-            0,
             &rq,
         ) {
-            Ok((p, _)) => Some(p),
+            Ok(p) => Some(p.into_inner()),
             Err(st) => return st,
         }
     } else {
@@ -477,37 +474,26 @@ pub fn close(
     Ok(handle::close_for(handle.as_u64(), rq))
 }
 
-/// `THREAD_ALERT`: the right to alert a thread.
-const THREAD_ALERT: u32 = 0x4;
-
 /// `ZwAlertThread` (`ntifs.h`):
 /// alert the thread a handle names.
 pub fn alert_thread(
     rq: &capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (thread, _) = handle::reference_typed::<thread::Thread>(thread_handle, THREAD_ALERT, rq)?;
+    let thread = handle::lookup::<thread::Thread, thread::ThreadAlert>(thread_handle, rq)?;
     // SAFETY: a thread, referenced by the look-up until the alert is made.
     unsafe { crate::ke::wait::alert(thread.as_ptr(), rq.mode()) };
     Ok(STATUS_SUCCESS)
 }
 
-/// `THREAD_SET_LIMITED_INFORMATION`: the right the priority classes
-/// ask of the handle.
-const THREAD_SET_LIMITED_INFORMATION: u32 = 0x400;
-/// `THREAD_SET_THREAD_TOKEN`: the right the impersonation token class
-/// asks of the thread's handle.
-const THREAD_SET_THREAD_TOKEN: u32 = 0x80;
-
 /// Run `set` on the thread `thread_handle` names, referenced meanwhile,
 /// or say why the handle gave no thread.
-fn with_thread(
+fn with_thread<R: handle::Right<thread::Thread>>(
     rq: &capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
-    access: u32,
     set: impl FnOnce(*mut thread::Thread) -> NTSTATUS,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (body, _) = handle::reference_typed::<thread::Thread>(thread_handle, access, rq)?;
+    let body = handle::lookup::<thread::Thread, R>(thread_handle, rq)?;
     Ok(set(body.as_ptr()))
 }
 
@@ -537,53 +523,42 @@ pub fn set_information_thread(
             {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
-            with_thread(
-                rq,
-                thread_handle,
-                THREAD_SET_LIMITED_INFORMATION,
-                |thread| {
-                    // SAFETY: a thread, referenced by the look-up.
-                    unsafe { thread::set_priority(thread, priority as u8) };
-                    STATUS_SUCCESS
-                },
-            )
+            with_thread::<thread::ThreadSetLimitedInformation>(rq, thread_handle, |thread| {
+                // SAFETY: a thread, referenced by the look-up.
+                unsafe { thread::set_priority(thread, priority as u8) };
+                STATUS_SUCCESS
+            })
         }
         info::THREAD_BASE_PRIORITY => {
             if length != 4 {
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let increment = information.read::<i32>()?;
-            with_thread(
-                rq,
-                thread_handle,
-                THREAD_SET_LIMITED_INFORMATION,
-                |thread| {
-                    if !info::base_increment_allowed(increment) {
-                        return STATUS_INVALID_PARAMETER;
-                    }
-                    // SAFETY: a thread, referenced by the look-up; its
-                    // process is the System process, whose base is 8.
-                    unsafe { thread::set_base_priority(thread, increment) };
-                    STATUS_SUCCESS
-                },
-            )
+            with_thread::<thread::ThreadSetLimitedInformation>(rq, thread_handle, |thread| {
+                if !info::base_increment_allowed(increment) {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                // SAFETY: a thread, referenced by the look-up; its
+                // process is the System process, whose base is 8.
+                unsafe { thread::set_base_priority(thread, increment) };
+                STATUS_SUCCESS
+            })
         }
         info::THREAD_IMPERSONATION_TOKEN => {
             if length as usize != size_of::<*mut c_void>() {
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let token = information.read::<nk_ntabi::ob::Handle>()?;
-            with_thread(rq, thread_handle, THREAD_SET_THREAD_TOKEN, |thread| {
+            with_thread::<thread::ThreadSetThreadToken>(rq, thread_handle, |thread| {
                 // SAFETY: a thread, referenced by the look-up.
                 unsafe { crate::se::impersonate::set_thread_impersonation_token(rq, thread, token) }
             })
         }
         nk_ntabi::user::THREAD_HIDE_FROM_DEBUGGER_CLASS => {
-            const THREAD_SET_INFORMATION: u32 = 0x0020;
             if length != 0 {
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            with_thread(rq, thread_handle, THREAD_SET_INFORMATION, |thread| {
+            with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |thread| {
                 // SAFETY: `thread` is referenced by the lookup.
                 unsafe { thread::set_hide_from_debugger(thread, true) };
                 STATUS_SUCCESS
@@ -592,7 +567,6 @@ pub fn set_information_thread(
         10 => {
             // `ThreadZeroTlsCell` (class 10): zero a TLS slot index across
             // every live thread of the target thread's owning process.
-            const THREAD_SET_INFORMATION: u32 = 0x0020;
             const TLS_MINIMUM_AVAILABLE: u32 = 64;
             const TLS_EXPANSION_SLOTS: u32 = 1024;
             if length != 4 {
@@ -602,7 +576,7 @@ pub fn set_information_thread(
             if slot >= TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            with_thread(rq, thread_handle, THREAD_SET_INFORMATION, |target| {
+            with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |target| {
                 // SAFETY: `target` is referenced by the handle lookup.
                 let proc_body = unsafe {
                     thread::object_field::<*mut u8>(target, nk_ntabi::thread::PROCESS).read()
@@ -662,7 +636,6 @@ pub fn set_information_thread(
             })
         }
         nk_ntabi::user::THREAD_IDEAL_PROCESSOR_CLASS => {
-            const THREAD_SET_INFORMATION: u32 = 0x0020;
             if length != 4 {
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
@@ -671,7 +644,7 @@ pub fn set_information_thread(
             if cpu >= online && cpu != 64 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            with_thread(rq, thread_handle, THREAD_SET_INFORMATION, |thread| {
+            with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |thread| {
                 if cpu < online {
                     // SAFETY: `thread` is referenced by the lookup.
                     unsafe {
@@ -682,7 +655,6 @@ pub fn set_information_thread(
             })
         }
         nk_ntabi::user::THREAD_IDEAL_PROCESSOR_EX_CLASS => {
-            const THREAD_SET_INFORMATION: u32 = 0x0020;
             if length != 4 {
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
@@ -693,7 +665,7 @@ pub fn set_information_thread(
             if group != 0 || cpu >= online {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            with_thread(rq, thread_handle, THREAD_SET_INFORMATION, |thread| {
+            with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |thread| {
                 // SAFETY: `thread` is referenced by the lookup.
                 unsafe {
                     let _ = thread::set_ideal_processor(thread, cpu);
@@ -709,16 +681,11 @@ pub fn set_information_thread(
             if name.len() > 4096 {
                 return Err(STATUS_NAME_TOO_LONG);
             }
-            with_thread(
-                rq,
-                thread_handle,
-                THREAD_SET_LIMITED_INFORMATION,
-                |thread| {
-                    // SAFETY: `thread` is referenced by the lookup.
-                    unsafe { thread::set_name(thread, name) };
-                    STATUS_SUCCESS
-                },
-            )
+            with_thread::<thread::ThreadSetLimitedInformation>(rq, thread_handle, |thread| {
+                // SAFETY: `thread` is referenced by the lookup.
+                unsafe { thread::set_name(thread, name) };
+                STATUS_SUCCESS
+            })
         }
         class if !info::can_be_set(class) => Err(STATUS_INVALID_INFO_CLASS),
         _ => Err(STATUS_NOT_IMPLEMENTED),

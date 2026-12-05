@@ -202,6 +202,8 @@ class LockHierarchyFitnessTests(unittest.TestCase):
             "offset_of!(",
             "fn ",
             "reference_typed::<",
+            "lookup::<",
+            "define_right!(",
             "impl TypedBody for ",
         )
         offenders: list[str] = []

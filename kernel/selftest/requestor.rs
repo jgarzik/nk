@@ -372,35 +372,35 @@ fn access() -> Result<u32, &'static str> {
     }
     drop(kf_from);
     drop(ro_granted);
-    file::close(ro_h);
-    // Wrapping a handle-less `ObRef<FILE_OBJECT>` via `from_granted` must set
-    // `FO_HANDLE_CREATED` so teardown sends `IRP_MJ_CLEANUP` once, not twice.
+    // Wrapping a capability-checked `Granted<FILE_OBJECT, NoAccess>` via
+    // `KernelFile::from_granted` must preserve `UserMode` access enforcement
+    // and send `IRP_MJ_CLEANUP` + `IRP_MJ_CLOSE` cleanly once on teardown.
     CLEANUPS.store(0, Ordering::Release);
     CLOSES.store(0, Ordering::Release);
-    let dev_w: alloc::vec::Vec<u16> = DEVICE.encode_utf16().collect();
-    let (ob_untyped, granted_mask, _) =
-        file::open_object_as(&ro_req, &dev_w, &file::Extra::default(), &user_rq)
-            .map_err(|_| "open_object_as failed")?;
-    let ob_typed = ob_untyped
-        .downcast::<FILE_OBJECT>()
-        .map_err(|_| "open_object_as did not return FILE_OBJECT")?;
-    let pseudo_granted =
-        crate::ob::handle::Granted::<FILE_OBJECT, crate::ob::handle::NoAccess>::from_pseudo(
-            ob_typed,
-            granted_mask,
-            &user_rq,
-        )
-        .map_err(|_| "Granted::from_pseudo failed")?;
-    let kf_once = file::KernelFile::from_granted(&pseudo_granted, &user_rq)
-        .map_err(|_| "KernelFile::from_granted(handle-less) failed")?;
+    let ro_h2 = open_for(FILE_READ_DATA, false)?;
+    let granted_ro = crate::ob::handle::lookup::<FILE_OBJECT, crate::ob::handle::NoAccess>(
+        nk_ntabi::ob::Handle::from_u64(ro_h2),
+        &user_rq,
+    )
+    .map_err(|_| "handle::lookup for KernelFile::from_granted failed")?;
+    let kf_once = file::KernelFile::from_granted(&granted_ro, &user_rq)
+        .map_err(|_| "KernelFile::from_granted failed")?;
+    if kf_once.write_at(0, &[0u8; 4]).is_ok() {
+        drop(kf_once);
+        drop(granted_ro);
+        file::close(ro_h2);
+        return Err("KernelFile::from_granted bypassed UserMode write check");
+    }
     drop(kf_once);
-    drop(pseudo_granted);
+    drop(granted_ro);
+    file::close(ro_h2);
     if CLEANUPS.load(Ordering::Acquire) != 1 || CLOSES.load(Ordering::Acquire) != 1 {
-        return Err("KernelFile::from_granted on handle-less ObRef sent duplicate IRP_MJ_CLEANUP");
+        return Err("KernelFile::from_granted sent duplicate IRP_MJ_CLEANUP");
     }
     if SERVED.swap(0, Ordering::AcqRel) != 0 {
         return Err("driver received IRP for a KernelFile operation that lacked access");
     }
+    file::close(ro_h);
     Ok(made + 9)
 }
 

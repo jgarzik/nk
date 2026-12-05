@@ -501,7 +501,6 @@ pub fn impersonate_anonymous_token(
     rq: &crate::svc::capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const THREAD_IMPERSONATE: u32 = 0x0100;
     if rq.is_user() {
         let restricted = crate::ps::process::CurrentProcess::get()
             .and_then(|p| p.primary_token())
@@ -510,7 +509,7 @@ pub fn impersonate_anonymous_token(
             return Err(STATUS_ACCESS_DENIED);
         }
     }
-    let (thread, _) = handle::reference_typed::<Thread>(thread_handle, THREAD_IMPERSONATE, rq)?;
+    let thread = handle::lookup::<Thread, crate::ke::thread::ThreadImpersonate>(thread_handle, rq)?;
     // SAFETY: the thread is referenced until the last line; the
     // anonymous token lives for ever.
     unsafe {
@@ -548,10 +547,8 @@ pub unsafe fn set_thread_impersonation_token(
             set(thread, None);
             return STATUS_SUCCESS;
         }
-        const TOKEN_IMPERSONATE: u32 = 0x0004;
-        let found =
-            handle::reference_typed::<token::TokenBody>(token_handle, TOKEN_IMPERSONATE, rq);
-        let (held, _) = match found {
+        let found = handle::lookup::<token::TokenBody, token::TokenImpersonate>(token_handle, rq);
+        let held = match found {
             Ok(found) => found,
             Err(status) => return status,
         };
@@ -591,8 +588,6 @@ pub fn open_thread_token_ex(
     handle_attributes: u32,
     token_handle: crate::svc::capture::UserOut<'_, nk_ntabi::ob::Handle>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const THREAD_QUERY_INFORMATION: u32 = 0x0040;
-    const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
     let me = thread::current();
     let saved_imp = if open_as_self != 0 {
         // SAFETY: `me` is the running thread.
@@ -614,20 +609,14 @@ pub fn open_thread_token_ex(
             }
         }
     };
-    let found = handle::reference_typed::<Thread>(thread_handle, 0, rq);
-    let (thread, info) = match found {
+    let found = handle::lookup_any::<Thread, crate::ke::thread::ThreadQueryAny>(thread_handle, rq);
+    let thread = match found {
         Ok(found) => found,
         Err(status) => {
             restore(saved_imp);
             return Err(status);
         }
     };
-    if rq.is_user()
-        && (info.granted & (THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION)) == 0
-    {
-        restore(saved_imp);
-        return Err(STATUS_ACCESS_DENIED);
-    }
     let target_imp = if open_as_self != 0 && core::ptr::eq(thread.as_ptr(), me) {
         saved_imp.inspect(|imp| {
             // SAFETY: `saved_imp` holds a live reference to `imp.token`.
@@ -701,8 +690,6 @@ pub fn impersonate_thread(
     client_thread_handle: nk_ntabi::ob::Handle,
     security_qos: crate::svc::capture::UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const THREAD_IMPERSONATE: u32 = 0x0100;
-    const THREAD_DIRECT_IMPERSONATION: u32 = 0x0200;
     if security_qos.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
     }
@@ -710,10 +697,12 @@ pub fn impersonate_thread(
     if qos.ImpersonationLevel > SECURITY_DELEGATION {
         return Err(STATUS_BAD_IMPERSONATION_LEVEL);
     }
-    let (server, _) =
-        handle::reference_typed::<Thread>(server_thread_handle, THREAD_IMPERSONATE, rq)?;
-    let (client, _) =
-        handle::reference_typed::<Thread>(client_thread_handle, THREAD_DIRECT_IMPERSONATION, rq)?;
+    let server =
+        handle::lookup::<Thread, crate::ke::thread::ThreadImpersonate>(server_thread_handle, rq)?;
+    let client = handle::lookup::<Thread, crate::ke::thread::ThreadDirectImpersonation>(
+        client_thread_handle,
+        rq,
+    )?;
     // SAFETY: `server` and `client` keep both `ETHREAD` objects alive.
     unsafe {
         let (tok_ptr, level) = if let Some(worn) = reference(client.as_ptr()) {

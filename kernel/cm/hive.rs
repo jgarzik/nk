@@ -31,7 +31,6 @@ const FILE_OPEN_IF: u32 = 3;
 const FILE_OVERWRITE_IF: u32 = 5;
 const FILE_END_OF_FILE_INFORMATION: u32 = 20;
 const FILE_STANDARD_INFORMATION: u32 = 5;
-const KEY_READ: u32 = 0x0002_0019;
 const GENERIC_READ_SYNC: u32 = 0x8010_0000;
 const GENERIC_RW_SYNC: u32 = 0xC010_0000;
 const SHARE_RWD: u32 = 0x7;
@@ -802,7 +801,7 @@ pub(crate) fn initialize_registry(
 /// atomically flush the disk-backed hive containing `key_handle` (writing
 /// `.LOG1`/`.LOG2` `HvLE` first, then updating primary bins and sequence numbers).
 pub(crate) fn flush_key(rq: &Requestor<'_>, key_handle: Handle) -> Result<NTSTATUS, NTSTATUS> {
-    let held = key_of(rq, key_handle, 0)?;
+    let held = key_of::<handle::NoAccess>(rq, key_handle)?;
     flush_mount_by_key(held.key())?;
     Ok(STATUS_SUCCESS)
 }
@@ -826,7 +825,7 @@ pub(crate) fn save_key_ex(
     _format: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
     require_privilege(SE_BACKUP_PRIVILEGE, rq)?;
-    let held = key_of(rq, key_handle, KEY_READ)?;
+    let held = key_of::<super::KeyRead>(rq, key_handle)?;
     let file_granted = handle::lookup::<nk_ntabi::io::FILE_OBJECT, crate::io::file::FileWriteData>(
         file_handle,
         rq,

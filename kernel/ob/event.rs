@@ -296,8 +296,7 @@ pub(crate) fn set_event(
     event_handle: Handle,
     previous_state: UserOut<'_, i32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (held, _) =
-        handle::reference_typed::<nk_ntabi::ke::KEVENT>(event_handle, EVENT_MODIFY_STATE, rq)?;
+    let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event_handle, rq)?;
     // SAFETY: `held` keeps the `KEVENT` alive.
     let prev = unsafe { wait::KeSetEvent(held.as_ptr(), 0, 0) };
     previous_state.write_opt(prev)?;
@@ -310,8 +309,7 @@ pub(crate) fn reset_event(
     event_handle: Handle,
     previous_state: UserOut<'_, i32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (held, _) =
-        handle::reference_typed::<nk_ntabi::ke::KEVENT>(event_handle, EVENT_MODIFY_STATE, rq)?;
+    let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event_handle, rq)?;
     // SAFETY: `held` keeps the `KEVENT` alive.
     let prev = unsafe { wait::KeResetEvent(held.as_ptr()) };
     previous_state.write_opt(prev)?;
@@ -328,8 +326,7 @@ pub(crate) fn set_event_boost_priority<'s>(
 
 /// `NtClearEvent`: reset an event without returning its previous state.
 pub(crate) fn clear_event(rq: &Requestor<'_>, event_handle: Handle) -> Result<NTSTATUS, NTSTATUS> {
-    let (held, _) =
-        handle::reference_typed::<nk_ntabi::ke::KEVENT>(event_handle, EVENT_MODIFY_STATE, rq)?;
+    let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event_handle, rq)?;
     // SAFETY: `held` keeps the `KEVENT` alive.
     unsafe { wait::KeClearEvent(held.as_ptr()) };
     Ok(STATUS_SUCCESS)
@@ -643,7 +640,7 @@ pub(crate) fn release_mutant(
     mutant_handle: Handle,
     previous_count: UserOut<'_, i32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (held, _) = handle::reference_typed::<nk_ntabi::ke::KMUTANT>(mutant_handle, 0, rq)?;
+    let held = handle::lookup::<nk_ntabi::ke::KMUTANT, handle::NoAccess>(mutant_handle, rq)?;
     // SAFETY: `held` is a live `KMUTANT`.
     let prev = unsafe { crate::ke::mutex::try_release_mutant(held.as_ptr()) }?;
     previous_count.write_opt(prev)?;
@@ -857,10 +854,8 @@ pub(crate) fn release_semaphore(
     release_count: i32,
     previous_count: UserOut<'_, i32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const SEMAPHORE_MODIFY_STATE: u32 = 0x0002;
-    let (held, _) = handle::reference_typed::<nk_ntabi::ke::KSEMAPHORE>(
+    let held = handle::lookup::<nk_ntabi::ke::KSEMAPHORE, object::SemaphoreModifyState>(
         semaphore_handle,
-        SEMAPHORE_MODIFY_STATE,
         rq,
     )?;
     // SAFETY: `held` is a live `KSEMAPHORE`.
@@ -876,8 +871,7 @@ pub(crate) fn pulse_event(
     event_handle: Handle,
     previous_state: UserOut<'_, i32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (held, _) =
-        handle::reference_typed::<nk_ntabi::ke::KEVENT>(event_handle, EVENT_MODIFY_STATE, rq)?;
+    let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event_handle, rq)?;
     // SAFETY: `held` is a live `KEVENT`.
     let prev = unsafe {
         let p = crate::ke::wait::KeSetEvent(held.as_ptr(), 0, 0);
@@ -934,7 +928,6 @@ pub(crate) fn query_mutant(
     info_len: u32,
     return_len: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const MUTANT_QUERY_STATE: u32 = 0x0001;
     if info_class != 0 {
         return Err(STATUS_INVALID_INFO_CLASS);
     }
@@ -957,8 +950,8 @@ pub(crate) fn query_mutant(
         let _ = return_len.write_opt(needed);
         return Err(STATUS_INFO_LENGTH_MISMATCH);
     }
-    let (held, _) =
-        handle::reference_typed::<nk_ntabi::ke::KMUTANT>(mutant_handle, MUTANT_QUERY_STATE, rq)?;
+    let held =
+        handle::lookup::<nk_ntabi::ke::KMUTANT, object::MutantQueryState>(mutant_handle, rq)?;
     // SAFETY: `held` is a live `KMUTANT`.
     let (count, owned, abandoned) = unsafe {
         let m = held.as_ptr();
@@ -992,12 +985,10 @@ pub(crate) fn query_event(
     event_information_length: u32,
     return_length: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const EVENT_QUERY_STATE: u32 = 0x0001;
     if event_information_class != 0 {
         return Err(STATUS_INVALID_INFO_CLASS);
     }
-    let (held, _) =
-        handle::reference_typed::<nk_ntabi::ke::KEVENT>(event_handle, EVENT_QUERY_STATE, rq)?;
+    let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventQueryState>(event_handle, rq)?;
     let _ = return_length.write_opt(8u32);
     if event_information_length < 8 {
         return Err(STATUS_INFO_LENGTH_MISMATCH);

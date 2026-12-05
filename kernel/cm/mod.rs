@@ -645,10 +645,19 @@ const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
 const KEY_NOTIFY: u32 = 0x0010;
 const DELETE: u32 = 0x0001_0000;
 
-/// The key a key handle names, checked against `desired_access` for the
+crate::define_right!(KeyBody =>
+    struct KeyQueryValue = KEY_QUERY_VALUE;
+    struct KeySetValue = KEY_SET_VALUE;
+    struct KeyEnumerateSubKeys = KEY_ENUMERATE_SUB_KEYS;
+    pub(super) struct KeyNotify = KEY_NOTIFY;
+    struct KeyDelete = DELETE;
+    pub(super) struct KeyRead = 0x0002_0019;
+);
+
+/// The key a key handle names, checked against right `R` for the
 /// caller's `PreviousMode`, held open until the call that asked has done with it.
-fn key_of(rq: &Requestor<'_>, handle: Handle, desired_access: u32) -> Result<Held, NTSTATUS> {
-    let (body, _) = handle::reference_typed::<KeyBody>(handle, desired_access, rq)?;
+fn key_of<R: handle::Right<KeyBody>>(rq: &Requestor<'_>, handle: Handle) -> Result<Held, NTSTATUS> {
+    let body = handle::lookup::<KeyBody, R>(handle, rq)?.into_inner();
     let key = KeyId::from_index(body.index);
     Ok(Held { body, key })
 }
@@ -1162,7 +1171,7 @@ pub fn delete_value(path: &str, name: &str) {
 /// closing.
 pub(crate) fn delete_key(rq: &Requestor<'_>, key_handle: Handle) -> Result<NTSTATUS, NTSTATUS> {
     // Held to the end of the call: longer than the registry's lock.
-    let held = key_of(rq, key_handle, DELETE)?;
+    let held = key_of::<KeyDelete>(rq, key_handle)?;
     let key = held.key();
     let now = now();
     let mut hive = HIVE.lock();
@@ -1208,7 +1217,7 @@ pub(crate) fn open_key_transacted(
     attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     transaction_handle: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    handle::reference_typed::<crate::tm::Transaction>(transaction_handle, 0, rq)?;
+    handle::lookup::<crate::tm::Transaction, handle::NoAccess>(transaction_handle, rq)?;
     open_key(rq, key_handle, desired_access, attributes)
 }
 
@@ -1222,7 +1231,7 @@ pub(crate) fn open_key_transacted_ex(
     open_options: u32,
     transaction_handle: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    handle::reference_typed::<crate::tm::Transaction>(transaction_handle, 0, rq)?;
+    handle::lookup::<crate::tm::Transaction, handle::NoAccess>(transaction_handle, rq)?;
     open_key_ex(rq, key_handle, desired_access, attributes, open_options)
 }
 
@@ -1240,7 +1249,7 @@ pub(crate) fn create_key_transacted(
     transaction_handle: Handle,
     disposition: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    handle::reference_typed::<crate::tm::Transaction>(transaction_handle, 0, rq)?;
+    handle::lookup::<crate::tm::Transaction, handle::NoAccess>(transaction_handle, rq)?;
     create_key(
         rq,
         key_handle,
@@ -1726,7 +1735,7 @@ pub(crate) fn set_value_key(
     data_size: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
     // Held to the end of the call: longer than the registry's lock.
-    let held = key_of(rq, key_handle, KEY_SET_VALUE)?;
+    let held = key_of::<KeySetValue>(rq, key_handle)?;
     let key = held.key();
     let name = value_name.capture_unicode_string()?;
     let data = data.capture_bytes(data_size as usize)?;
@@ -1743,7 +1752,7 @@ pub(crate) fn delete_value_key(
     value_name: UserIn<'_, UNICODE_STRING>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     // Held to the end of the call: longer than the registry's lock.
-    let held = key_of(rq, key_handle, KEY_SET_VALUE)?;
+    let held = key_of::<KeySetValue>(rq, key_handle)?;
     let key = held.key();
     let name = value_name.capture_unicode_string()?;
     Ok(delete_value_of(key, &name))
@@ -1846,7 +1855,7 @@ pub(crate) fn enumerate_key(
         return Err(STATUS_INVALID_PARAMETER);
     }
     // Held to the end of the call: longer than the registry's lock.
-    let held = key_of(rq, key_handle, KEY_ENUMERATE_SUB_KEYS)?;
+    let held = key_of::<KeyEnumerateSubKeys>(rq, key_handle)?;
     let key = held.key();
     let format = |out: &mut [u8]| {
         let hive = HIVE.read();
@@ -1896,12 +1905,13 @@ pub(crate) fn query_key(
     // `KEY_QUERY_VALUE` on the handle (e.g., `KernelBase` queries
     // `KeyHandleTagsInformation` on handles opened with only
     // `KEY_CREATE_SUB_KEY` or `KEY_SET_VALUE`).
-    let required_access = match class {
-        KEY_NAME | KEY_FLAGS | KEY_VIRTUALIZATION | KEY_HANDLE_TAGS | KEY_TRUST => 0,
-        _ => KEY_QUERY_VALUE,
-    };
     // Held to the end of the call: longer than the registry's lock.
-    let held = key_of(rq, key_handle, required_access)?;
+    let held = match class {
+        KEY_NAME | KEY_FLAGS | KEY_VIRTUALIZATION | KEY_HANDLE_TAGS | KEY_TRUST => {
+            key_of::<handle::NoAccess>(rq, key_handle)?
+        }
+        _ => key_of::<KeyQueryValue>(rq, key_handle)?,
+    };
     let key = held.key();
     let format = |out: &mut [u8]| {
         let hive = HIVE.read();
@@ -1939,7 +1949,7 @@ pub(crate) fn enumerate_value_key(
         return Err(STATUS_INVALID_PARAMETER);
     }
     // Held to the end of the call: longer than the registry's lock.
-    let held = key_of(rq, key_handle, KEY_QUERY_VALUE)?;
+    let held = key_of::<KeyQueryValue>(rq, key_handle)?;
     let key = held.key();
     let format = |out: &mut [u8]| {
         let hive = HIVE.read();
@@ -1971,7 +1981,7 @@ pub(crate) fn query_value_key(
         return Err(STATUS_INVALID_PARAMETER);
     }
     // Held to the end of the call: longer than the registry's lock.
-    let held = key_of(rq, key_handle, KEY_QUERY_VALUE)?;
+    let held = key_of::<KeyQueryValue>(rq, key_handle)?;
     let key = held.key();
     let name = value_name.capture_unicode_string()?;
     let format = |out: &mut [u8]| {
@@ -2004,16 +2014,14 @@ pub(crate) fn set_information_key(
     key_set_information: UserInBuf<'_>,
     key_set_information_length: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const KEY_SET_VALUE: u32 = 0x0002;
     // `KeySetHandleTagsInformation` (class 5) tags a caller's key handle and
     // works on read-only (`KEY_READ`) handles on Windows (used by `sxs.dll` and
     // `combase.dll`/`ole32.dll`).
-    let desired = if key_set_information_class == 5 {
-        0
+    let held = if key_set_information_class == 5 {
+        key_of::<handle::NoAccess>(rq, key_handle)?
     } else {
-        KEY_SET_VALUE
+        key_of::<KeySetValue>(rq, key_handle)?
     };
-    let held = key_of(rq, key_handle, desired)?;
     match key_set_information_class {
         // `KeyWriteTimeInformation`: update the key's `LastWriteTime` in the hive.
         0 => {
@@ -2066,7 +2074,7 @@ pub(crate) fn query_multiple_value_key<'s>(
     buffer_length: UserOut<'s, u32>,
     required_buffer_length: UserOut<'s, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let held = key_of(rq, key_handle, KEY_QUERY_VALUE)?;
+    let held = key_of::<KeyQueryValue>(rq, key_handle)?;
     if buffer_length.is_null() || (entry_count != 0 && value_entries.is_null()) {
         return Err(STATUS_INVALID_PARAMETER);
     }

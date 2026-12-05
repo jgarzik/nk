@@ -623,10 +623,18 @@ unsafe impl TypedBody for DirectoryBody {
 // so the body bytes are immutable after allocation.
 unsafe impl SafeBody for DirectoryBody {}
 
+crate::define_right!(DirectoryBody =>
+    pub struct DirectoryQuery = 0x0001;
+);
+
 // SAFETY: `SYMBOLIC_LINK_TYPE` bodies are `nk_ntabi::ob::OBJECT_SYMBOLIC_LINK` (F-kind: never `SafeBody`).
 unsafe impl TypedBody for nk_ntabi::ob::OBJECT_SYMBOLIC_LINK {
     const TYPE: &'static ObjectType = &SYMBOLIC_LINK_TYPE;
 }
+
+crate::define_right!(nk_ntabi::ob::OBJECT_SYMBOLIC_LINK =>
+    pub struct SymbolicLinkQuery = 0x0001;
+);
 
 /// Body of a `PARTITION_TYPE` memory-partition object (16 bytes).
 #[repr(C)]
@@ -771,15 +779,28 @@ unsafe impl TypedBody for nk_ntabi::ke::KEVENT {
     const TYPE: &'static ObjectType = &EVENT_TYPE;
 }
 
+crate::define_right!(nk_ntabi::ke::KEVENT =>
+    pub struct EventQueryState = 0x0001;
+    pub struct EventModifyState = 0x0002;
+);
+
 // SAFETY: `MUTANT_TYPE` bodies are `nk_ntabi::ke::KMUTANT` (F-kind: driver-visible, never `SafeBody`).
 unsafe impl TypedBody for nk_ntabi::ke::KMUTANT {
     const TYPE: &'static ObjectType = &MUTANT_TYPE;
 }
 
+crate::define_right!(nk_ntabi::ke::KMUTANT =>
+    pub struct MutantQueryState = 0x0001;
+);
+
 // SAFETY: `SEMAPHORE_TYPE` bodies are `nk_ntabi::ke::KSEMAPHORE` (F-kind: driver-visible, never `SafeBody`).
 unsafe impl TypedBody for nk_ntabi::ke::KSEMAPHORE {
     const TYPE: &'static ObjectType = &SEMAPHORE_TYPE;
 }
+
+crate::define_right!(nk_ntabi::ke::KSEMAPHORE =>
+    pub struct SemaphoreModifyState = 0x0002;
+);
 
 /// ALPC ports (`kernel/alpc`): `AlpcPortObjectType` generic rights.
 pub static ALPC_PORT_TYPE: ObjectType =

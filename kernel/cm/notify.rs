@@ -249,7 +249,7 @@ pub(crate) fn notify_change_key(
     asynchronous: u8,
 ) -> Result<NTSTATUS, NTSTATUS> {
     // Held to the end of the call: longer than any lock.
-    let held = key_of(rq, key_handle, super::KEY_NOTIFY)?;
+    let held = key_of::<super::KeyNotify>(rq, key_handle)?;
     if !notify::filter_is_legal(filter) {
         return Err(STATUS_INVALID_PARAMETER);
     }
@@ -258,7 +258,8 @@ pub(crate) fn notify_change_key(
     } else {
         // The watch's reference from here: dropped automatically when
         // `Telling` completes or fails to register.
-        let (ev, _) = handle::reference_typed::<KEVENT>(event, 0x2, rq)?;
+        let ev =
+            handle::lookup::<KEVENT, crate::ob::object::EventModifyState>(event, rq)?.into_inner();
         Some(ev)
     };
     if asynchronous == 0 {

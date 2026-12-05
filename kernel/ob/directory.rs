@@ -407,10 +407,8 @@ pub(crate) fn query_symbolic_link_object(
     link_target: UserInOut<'_, UNICODE_STRING>,
     returned_length: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const SYMBOLIC_LINK_QUERY: u32 = 0x1;
-    let (held, _) = handle::reference_typed::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>(
+    let held = handle::lookup::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK, object::SymbolicLinkQuery>(
         link_handle,
-        SYMBOLIC_LINK_QUERY,
         rq,
     )?;
     let (mut out_us, mut buf_out, link_target_out) = link_target.open_target_buf()?;
@@ -458,9 +456,8 @@ pub(crate) fn query_directory_object(
     context: UserInOut<'_, u32>,
     return_length: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const DIRECTORY_QUERY: u32 = 0x0001;
-    let (held, _) =
-        handle::reference_typed::<object::DirectoryBody>(directory_handle, DIRECTORY_QUERY, rq)?;
+    let held =
+        handle::lookup::<object::DirectoryBody, object::DirectoryQuery>(directory_handle, rq)?;
     let (start_idx, context_out) = if restart_scan != 0 {
         (0usize, context.into_out())
     } else {
@@ -758,23 +755,19 @@ pub(crate) fn duplicate_object(
     handle_attributes: u32,
     options: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const PROCESS_DUP_HANDLE: u32 = 0x0040;
-
-    let (src_proc, _) = handle::reference_typed::<crate::ps::process::Process>(
-        source_process_handle,
-        PROCESS_DUP_HANDLE,
-        rq,
-    )?;
+    let src_proc = handle::lookup::<
+        crate::ps::process::Process,
+        crate::ps::process::ProcessDupHandle,
+    >(source_process_handle, rq)?;
     let dst_proc = if target_process_handle.is_null() {
         None
     } else {
         Some(
-            handle::reference_typed::<crate::ps::process::Process>(
+            handle::lookup::<crate::ps::process::Process, crate::ps::process::ProcessDupHandle>(
                 target_process_handle,
-                PROCESS_DUP_HANDLE,
                 rq,
             )?
-            .0,
+            .into_inner(),
         )
     };
     // SAFETY: `src_proc` and `dst_proc` are pinned by `ObRef` for this call.

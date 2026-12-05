@@ -25,8 +25,6 @@ const JOB_OBJECT_QUERY: u32 = 0x0004;
 const JOB_OBJECT_TERMINATE: u32 = 0x0008;
 const JOB_OBJECT_ALL_ACCESS: u32 = 0x001F_001F;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-const PROCESS_TERMINATE: u32 = 0x0001;
-const PROCESS_SET_QUOTA: u32 = 0x0100;
 const IO_COMPLETION_MODIFY_STATE: u32 = 0x0002;
 
 // `JOBOBJECTINFOCLASS` values (`winnt.h`).
@@ -640,7 +638,10 @@ pub(crate) fn assign_process_to_job_object(
     process_handle: nk_ntabi::ob::Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let job_ref = handle::lookup::<Job, JobAssignProcess>(job_handle, rq)?;
-    let proc_ref = handle::lookup::<super::process::Process, ProcessAssignJob>(process_handle, rq)?;
+    let proc_ref = handle::lookup::<super::process::Process, super::process::ProcessAssignJob>(
+        process_handle,
+        rq,
+    )?;
     // SAFETY: both `job_ref` and `proc_ref` are live referenced objects.
     Ok(unsafe { assign_process(job_ref.as_ptr(), proc_ref.as_ptr()) })
 }
@@ -822,17 +823,10 @@ pub(crate) fn set_information_job_object(
 }
 
 crate::define_right!(Job =>
-    struct JobAssignProcess = JOB_OBJECT_ASSIGN_PROCESS;
+    pub(crate) struct JobAssignProcess = JOB_OBJECT_ASSIGN_PROCESS;
     struct JobSetAttributes = JOB_OBJECT_SET_ATTRIBUTES;
     struct JobQuery = JOB_OBJECT_QUERY;
     struct JobTerminate = JOB_OBJECT_TERMINATE;
-);
-
-crate::define_right!(super::process::Process =>
-    struct ProcessAssignJob = PROCESS_SET_QUOTA | PROCESS_TERMINATE;
-    struct ProcessQueryAny =
-        nk_ntabi::user::PROCESS_QUERY_INFORMATION
-        | nk_ntabi::user::PROCESS_QUERY_LIMITED_INFORMATION;
 );
 
 /// `NtTerminateJobObject`: terminate all member processes of `job_handle` with
@@ -854,8 +848,10 @@ pub(crate) fn is_process_in_job(
     process_handle: nk_ntabi::ob::Handle,
     job_handle: nk_ntabi::ob::Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let proc_ref =
-        handle::lookup_any::<super::process::Process, ProcessQueryAny>(process_handle, rq)?;
+    let proc_ref = handle::lookup_any::<super::process::Process, super::process::ProcessQueryAny>(
+        process_handle,
+        rq,
+    )?;
     let job_ref = if job_handle.is_null() {
         None
     } else {

@@ -1016,12 +1016,10 @@ pub(crate) fn queue_apc_thread_ex(
     apc_arg3: crate::svc::capture::UserVa,
 ) -> Result<NTSTATUS, NTSTATUS> {
     use crate::ob::handle;
-    const THREAD_SET_CONTEXT: u32 = 0x0010;
     if apc_routine.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let (target, _) =
-        handle::reference_typed::<thread::Thread>(thread_handle, THREAD_SET_CONTEXT, rq)?;
+    let target = handle::lookup::<thread::Thread, thread::ThreadSetContext>(thread_handle, rq)?;
     // SAFETY: `target` holds a live `ETHREAD` reference; `apc_routine` checked non-null.
     Ok(unsafe {
         queue_user_apc_to_thread(

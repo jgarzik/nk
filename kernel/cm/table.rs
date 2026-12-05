@@ -600,10 +600,9 @@ pub(super) unsafe fn relative(
         // SAFETY: `Rtl*RegistryValue*` is a kernel-mode DDI.
         let rq = unsafe { crate::svc::capture::Requestor::kernel() };
         return Ok((
-            super::key_of(
+            super::key_of::<crate::ob::handle::NoAccess>(
                 &rq,
                 nk_ntabi::ob::Handle::from_raw(path.cast_mut().cast()),
-                0,
             )?,
             Vec::new(),
         ));

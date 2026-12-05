@@ -984,13 +984,17 @@ pub fn reference_typed<T: object::TypedBody>(
     }
 }
 
-/// Access-right capability marker for an object type `T`.
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Sealed access-right capability marker for an object type `T`.
 ///
-/// Subsystems define zero-sized right marker types implementing `Right<T>`
-/// (using [`define_right!`](crate::define_right)) so handle lookups return a
-/// phantom-typed [`Granted<T, R>`] proving that `R::MASK` was checked against
-/// the caller's handle (or bypassed because the caller is `PreviousMode::Kernel`).
-pub trait Right<T: object::TypedBody> {
+/// Only [`NoAccess`] and [`AccessRight`] (declared via
+/// [`define_right!`](crate::define_right) beside each `TypedBody` impl)
+/// implement `Right<T>`, so external modules cannot forge custom `Right`
+/// implementations.
+pub trait Right<T: object::TypedBody>: sealed::Sealed {
     /// Required access-right bitmask (`ACCESS_MASK`).
     const MASK: u32;
 }
@@ -1002,20 +1006,29 @@ pub trait Right<T: object::TypedBody> {
 /// information class is matched.
 pub struct NoAccess;
 
+impl sealed::Sealed for NoAccess {}
+
 impl<T: object::TypedBody> Right<T> for NoAccess {
     const MASK: u32 = 0;
 }
 
-/// Declare one or more zero-sized [`Right`] marker types for an object body `T`.
+/// Sealed zero-sized access-right token for object type `T` and bitmask `BITS`.
+pub struct AccessRight<T: object::TypedBody, const BITS: u32>(core::marker::PhantomData<T>);
+
+impl<T: object::TypedBody, const BITS: u32> sealed::Sealed for AccessRight<T, BITS> {}
+
+impl<T: object::TypedBody, const BITS: u32> Right<T> for AccessRight<T, BITS> {
+    const MASK: u32 = BITS;
+}
+
+/// Declare one or more zero-sized sealed [`Right`] capability aliases for an
+/// object body `T`.
 #[macro_export]
 macro_rules! define_right {
     ($body:ty => $( $(#[$meta:meta])* $vis:vis struct $name:ident = $mask:expr; )+) => {
         $(
             $(#[$meta])*
-            $vis struct $name;
-            impl $crate::ob::handle::Right<$body> for $name {
-                const MASK: u32 = $mask;
-            }
+            $vis type $name = $crate::ob::handle::AccessRight<$body, { $mask }>;
         )+
     };
 }
@@ -1029,32 +1042,6 @@ pub struct Granted<T: object::TypedBody, R: Right<T>> {
 }
 
 impl<T: object::TypedBody, R: Right<T>> Granted<T, R> {
-    /// Construct a `Granted<T, R>` for a pseudo-handle object after checking
-    /// that `pseudo_granted` satisfies `R::MASK` (generic-mapped via `T::TYPE`)
-    /// when `rq.is_user()`.
-    #[inline]
-    pub fn from_pseudo(
-        obj: ObRef<T>,
-        pseudo_granted: u32,
-        rq: &crate::svc::capture::Requestor<'_>,
-    ) -> Result<Self, NTSTATUS> {
-        const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
-        if rq.is_user() {
-            let mapped = T::TYPE.resolve_access(R::MASK & !MAXIMUM_ALLOWED);
-            if (mapped & !pseudo_granted) != 0 {
-                return Err(STATUS_ACCESS_DENIED);
-            }
-        }
-        Ok(Self {
-            obj,
-            info: Information {
-                granted: pseudo_granted,
-                attributes: Attributes::default(),
-            },
-            _right: core::marker::PhantomData,
-        })
-    }
-
     /// Consume `self` and return the underlying [`ObRef<T>`].
     #[inline]
     pub fn into_inner(self) -> ObRef<T> {
@@ -1139,26 +1126,6 @@ pub fn lookup_any<T: object::TypedBody, R: Right<T>>(
     base.check_any::<R>(rq)
 }
 
-/// As [`reference_in`], returning a typed [`ObRef<T>`] after checking `T::TYPE`.
-///
-/// # Safety
-/// `process` is null or a live `EPROCESS`.
-#[allow(dead_code)] // Consumed incrementally across L1/L2 migration.
-pub unsafe fn reference_typed_in<T: object::TypedBody>(
-    process: *mut crate::ps::process::Process,
-    handle: nk_ntabi::ob::Handle,
-    desired: u32,
-    rq: &Requestor<'_>,
-) -> Result<(ObRef<T>, Information), NTSTATUS> {
-    // SAFETY: per the contract.
-    let (obj, info) =
-        unsafe { reference_in(process, handle.as_u64(), Some(T::TYPE), desired, rq) }?;
-    match obj.downcast::<T>() {
-        Ok(typed) => Ok((typed, info)),
-        Err(_) => Err(STATUS_OBJECT_TYPE_MISMATCH),
-    }
-}
-
 /// As [`reference_for`], resolving non-kernel handles against `process`'s
 /// handle table.
 ///
@@ -1199,6 +1166,50 @@ pub unsafe fn reference_in(
             attributes: Attributes::default(),
         };
         return Ok((body, information));
+    }
+    // Windows 10 token pseudo-handles (`-4` = current process token, `-5` =
+    // current thread token, `-6` = effective token) grant ONLY
+    // `TOKEN_QUERY | TOKEN_QUERY_SOURCE` (`0x0018`) in the current process.
+    const CURRENT_PROCESS_TOKEN: u64 = (-4isize) as u64;
+    const CURRENT_THREAD_TOKEN: u64 = (-5isize) as u64;
+    const CURRENT_THREAD_EFFECTIVE_TOKEN: u64 = (-6isize) as u64;
+    const TOKEN_PSEUDO_GRANTED: u32 = 0x0018;
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    if matches!(
+        handle,
+        CURRENT_PROCESS_TOKEN | CURRENT_THREAD_TOKEN | CURRENT_THREAD_EFFECTIVE_TOKEN
+    ) && (process.is_null() || process == current_process())
+    {
+        if ty.is_some_and(|ty| !core::ptr::eq(ty, &raw const object::TOKEN_TYPE)) {
+            return Err(STATUS_OBJECT_TYPE_MISMATCH);
+        }
+        let tok = match handle {
+            CURRENT_PROCESS_TOKEN => crate::ps::process::CurrentProcess::get()
+                .and_then(|p| p.primary_token())
+                .ok_or(STATUS_NO_TOKEN)?,
+            CURRENT_THREAD_TOKEN => crate::ke::thread::CurrentThread::get()
+                .and_then(|t| t.impersonation_token())
+                .map(|(t, _)| t)
+                .ok_or(STATUS_NO_TOKEN)?,
+            CURRENT_THREAD_EFFECTIVE_TOKEN => crate::ke::thread::CurrentThread::get()
+                .and_then(|t| t.effective_token())
+                .map(|(t, _)| t)
+                .ok_or(STATUS_NO_TOKEN)?,
+            _ => unreachable!(),
+        };
+        if rq.is_user() {
+            let mapped = object::TOKEN_TYPE.resolve_access(desired & !MAXIMUM_ALLOWED);
+            if (mapped & !TOKEN_PSEUDO_GRANTED) != 0 {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+        }
+        return Ok((
+            tok.into_untyped(),
+            Information {
+                granted: TOKEN_PSEUDO_GRANTED,
+                attributes: Attributes::default(),
+            },
+        ));
     }
     let index = handle_index(handle, mode == Mode::Kernel).ok_or(STATUS_INVALID_HANDLE)?;
     // SAFETY: per the contract.

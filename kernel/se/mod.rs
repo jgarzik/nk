@@ -947,9 +947,8 @@ pub unsafe extern "C" fn RtlCheckTokenMembership(
     // SAFETY: `sid` has `sid_len` readable bytes.
     let sid_slice = unsafe { core::slice::from_raw_parts(sid.cast::<u8>(), sid_len) };
     let member = if !token_handle.is_null() {
-        let (tok_ref, _) = match crate::ob::handle::reference_typed::<token::TokenBody>(
+        let tok_ref = match crate::ob::handle::lookup::<token::TokenBody, crate::ob::handle::NoAccess>(
             nk_ntabi::ob::Handle::from_raw(token_handle),
-            0,
             &rq,
         ) {
             Ok(r) => r,

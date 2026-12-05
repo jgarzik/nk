@@ -26,11 +26,8 @@ const PROCESS_CREATE_FLAGS_CREATE_SESSION: u32 = 0x0000_0080;
 const THREAD_CREATE_FLAGS_CREATE_SUSPENDED: u32 = 0x0000_0001;
 const RTL_USER_PROC_PARAMS_NORMALIZED: u32 = 0x0000_0001;
 
-const PROCESS_CREATE_PROCESS: u32 = 0x0080;
 const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFF;
 const THREAD_ALL_ACCESS: u32 = 0x001F_FFFF;
-const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
-const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
 const STATUS_BAD_TOKEN_TYPE: NTSTATUS = 0xC000_00A8u32 as i32;
 
 // `PS_CREATE_STATE`.
@@ -647,12 +644,11 @@ pub fn create_user_process<'s>(
 
     let parent_ref: Option<ObRef<process::Process>> = if let Some(ph) = parent_handle {
         Some(
-            handle::reference_typed::<process::Process>(
+            handle::lookup::<process::Process, process::ProcessCreateProcess>(
                 nk_ntabi::ob::Handle::from_u64(ph),
-                PROCESS_CREATE_PROCESS,
                 rq,
             )?
-            .0,
+            .into_inner(),
         )
     } else {
         None
@@ -662,11 +658,12 @@ pub fn create_user_process<'s>(
         .map_or_else(|| process::PsGetCurrentProcess(), ObRef::as_ptr);
 
     let token_ref: Option<ObRef<crate::se::token::TokenBody>> = if let Some(th) = token_handle {
-        let (r, _) = handle::reference_typed::<crate::se::token::TokenBody>(
-            nk_ntabi::ob::Handle::from_u64(th),
-            TOKEN_ASSIGN_PRIMARY,
-            rq,
-        )?;
+        let r =
+            handle::lookup::<crate::se::token::TokenBody, crate::se::token::TokenAssignPrimary>(
+                nk_ntabi::ob::Handle::from_u64(th),
+                rq,
+            )?
+            .into_inner();
         if r.token().token_type != nk_se::token::TokenType::Primary {
             return Err(STATUS_BAD_TOKEN_TYPE);
         }
@@ -698,11 +695,11 @@ pub fn create_user_process<'s>(
 
     let mut job_refs: Vec<ObRef<job::Job>> = Vec::new();
     for jh in job_handles {
-        let (r, _) = handle::reference_typed::<job::Job>(
+        let r = handle::lookup::<job::Job, job::JobAssignProcess>(
             nk_ntabi::ob::Handle::from_u64(jh),
-            JOB_OBJECT_ASSIGN_PROCESS,
             rq,
-        )?;
+        )?
+        .into_inner();
         job_refs.push(r);
     }
 

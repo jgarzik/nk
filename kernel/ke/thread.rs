@@ -187,6 +187,19 @@ unsafe impl ob::object::TypedBody for Thread {
     const TYPE: &'static ob::object::ObjectType = &ob::object::THREAD_TYPE;
 }
 
+crate::define_right!(Thread =>
+    pub struct ThreadTerminate = 0x0001;
+    pub struct ThreadSuspendResume = 0x0002;
+    pub struct ThreadAlert = 0x0004;
+    pub struct ThreadSetContext = 0x0010;
+    pub struct ThreadSetInformation = 0x0020;
+    pub struct ThreadSetThreadToken = 0x0080;
+    pub struct ThreadImpersonate = 0x0100;
+    pub struct ThreadDirectImpersonation = 0x0200;
+    pub struct ThreadSetLimitedInformation = 0x0400;
+    pub struct ThreadQueryAny = 0x0040 | 0x0800;
+);
+
 impl Thread {
     /// Atomic `WorkerFactory` back-reference slot cleared on user thread exit.
     #[inline]

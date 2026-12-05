@@ -771,7 +771,7 @@ pub fn nt_access_check<'s>(
     access_status: crate::svc::capture::UserOut<'s, NTSTATUS>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let is_pseudo_token = matches!(client_token.as_usize() as isize, -6..=-4);
-    let tok_ref = super::zwtoken::lookup_token::<super::zwtoken::TokenQuery>(client_token, rq)?;
+    let tok_ref = super::zwtoken::lookup_token::<super::token::TokenQuery>(client_token, rq)?;
     let tok = tok_ref.snapshot();
     if tok.token_type != nk_se::token::TokenType::Impersonation && !is_pseudo_token {
         return Err(STATUS_NO_IMPERSONATION_TOKEN);

@@ -498,6 +498,10 @@ unsafe impl crate::ob::object::TypedBody for SessionObject {
     const TYPE: &'static crate::ob::object::ObjectType = &crate::ob::object::SESSION_TYPE;
 }
 
+crate::define_right!(SessionObject =>
+    struct SessionModifyAccess = 0x0002;
+);
+
 // SAFETY: `SessionObject` is NK-private with immutable `session_id` and atomic
 // `state`/`sequence`.
 unsafe impl crate::ob::object::SafeBody for SessionObject {}
@@ -614,7 +618,6 @@ pub(crate) fn notify_change_session(
     payload_size: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
     const IO_SESSION_EVENT_CONNECTED: u32 = 3;
-    const SESSION_MODIFY_ACCESS: u32 = 0x0002;
 
     if rq.is_user() && !crate::se::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq) {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
@@ -628,13 +631,7 @@ pub(crate) fn notify_change_session(
             payload.probe_read(payload_size as usize, 1)?;
         }
     }
-    let req_access = if rq.is_user() {
-        SESSION_MODIFY_ACCESS
-    } else {
-        0
-    };
-    let (held, _) =
-        crate::ob::handle::reference_typed::<SessionObject>(session_handle, req_access, rq)?;
+    let held = crate::ob::handle::lookup::<SessionObject, SessionModifyAccess>(session_handle, rq)?;
     held.state.store(new_state, Ordering::Release);
     held.sequence
         .store(change_sequence_number, Ordering::Release);

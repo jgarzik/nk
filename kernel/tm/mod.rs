@@ -97,6 +97,14 @@ unsafe impl object::TypedBody for TransactionManager {
     const TYPE: &'static object::ObjectType = &object::TM_TYPE;
 }
 
+crate::define_right!(TransactionManager =>
+    pub(super) struct TmQueryInfo = 0x0001;
+    pub(super) struct TmSetInfo = 0x0002;
+    pub(super) struct TmRecover = 0x0004;
+    pub(super) struct TmCreateRm = 0x0010;
+    pub(super) struct TmBindTransaction = 0x0020;
+);
+
 // SAFETY: `TransactionManager` fields are immutable post-init, atomic, or behind
 // `PushLock`/`SpinLock`; drivers never dereference `TransactionManager` directly.
 unsafe impl object::SafeBody for TransactionManager {}
@@ -122,6 +130,14 @@ pub struct ResourceManager {
 unsafe impl object::TypedBody for ResourceManager {
     const TYPE: &'static object::ObjectType = &object::RM_TYPE;
 }
+
+crate::define_right!(ResourceManager =>
+    pub(super) struct RmQueryInfo = 0x0001;
+    pub(super) struct RmSetInfo = 0x0002;
+    pub(super) struct RmRecover = 0x0004;
+    pub(super) struct RmEnlist = 0x0008;
+    pub(super) struct RmGetNotification = 0x0010;
+);
 
 // SAFETY: `ResourceManager` is `Send + Sync` (auto-checked by the compiler) and NK-private.
 unsafe impl object::SafeBody for ResourceManager {}
@@ -152,6 +168,14 @@ pub struct Transaction {
 unsafe impl object::TypedBody for Transaction {
     const TYPE: &'static object::ObjectType = &object::TX_TYPE;
 }
+
+crate::define_right!(Transaction =>
+    pub(super) struct TxQueryInfo = 0x0001;
+    pub(super) struct TxSetInfo = 0x0002;
+    pub(super) struct TxEnlist = 0x0004;
+    pub(super) struct TxCommit = 0x0008;
+    pub(super) struct TxRollback = 0x0010;
+);
 
 // SAFETY: `Transaction` is `Send + Sync` (auto-checked by the compiler) and NK-private.
 unsafe impl object::SafeBody for Transaction {}
@@ -190,6 +214,14 @@ pub struct Enlistment {
 unsafe impl object::TypedBody for Enlistment {
     const TYPE: &'static object::ObjectType = &object::EN_TYPE;
 }
+
+crate::define_right!(Enlistment =>
+    pub(super) struct EnQueryInfo = 0x0001;
+    pub(super) struct EnSetInfo = 0x0002;
+    pub(super) struct EnRecover = 0x0004;
+    pub(super) struct EnSubordinateRights = 0x0008;
+    pub(super) struct EnSuperiorRights = 0x0010;
+);
 
 // SAFETY: `Enlistment` is `Send + Sync` (auto-checked by the compiler) and NK-private.
 unsafe impl object::SafeBody for Enlistment {}
