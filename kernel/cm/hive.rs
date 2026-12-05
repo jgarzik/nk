@@ -11,7 +11,7 @@
 
 use super::{HIVE, key_of, now, status, wide};
 use crate::ex::pushlock::PushLock;
-use crate::io::file::{self, IoError, OpenRequest};
+use crate::io::file::{IoError, KernelFile, OpenRequest};
 use crate::ob::{handle, object};
 use crate::svc::capture::{CapturedObjectAttributes, Requestor, Unsupported, UserIn, UserOut};
 use alloc::format;
@@ -22,9 +22,7 @@ use nk_cm::log::{self, LogError};
 use nk_cm::regf::{BASE_BLOCK, Regf, checksum};
 use nk_cm::save::{self, SaveError};
 use nk_cm::{ImportError, KeyId};
-use nk_ntabi::io::KERNEL_MODE;
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
-use nk_ntabi::se::LUID;
 use nk_ntabi::status::*;
 use nk_se::token::{SE_BACKUP_PRIVILEGE, SE_RESTORE_PRIVILEGE};
 
@@ -33,8 +31,6 @@ const FILE_OPEN_IF: u32 = 3;
 const FILE_OVERWRITE_IF: u32 = 5;
 const FILE_END_OF_FILE_INFORMATION: u32 = 20;
 const FILE_STANDARD_INFORMATION: u32 = 5;
-const FILE_WRITE_DATA: u32 = 0x0002;
-const KEY_READ: u32 = 0x0002_0019;
 const GENERIC_READ_SYNC: u32 = 0x8010_0000;
 const GENERIC_RW_SYNC: u32 = 0xC010_0000;
 const SHARE_RWD: u32 = 0x7;
@@ -67,6 +63,13 @@ struct MountedHive {
 /// strictly before [`MOUNTS`] and [`super::HIVE`] (see `doc/LOCKING.md`).
 static FLUSH_LOCK: PushLock<()> = PushLock::ranked(crate::ex::pushlock::PassiveRank::CmFlush, ());
 
+/// Run `f` while holding `FLUSH_LOCK`, covered by `seh::drop_on_unwind` so an
+/// SEH exception from the underlying filesystem driver cannot unwind past and
+/// leak `FLUSH_LOCK`.
+fn with_flush_lock<R>(f: impl FnOnce() -> R) -> R {
+    crate::ke::seh::drop_on_unwind(FLUSH_LOCK.lock(), |_| f())
+}
+
 /// Mounted disk-backed hives. Always acquired outside [`super::HIVE`] and never
 /// held across filesystem I/O or hive serialization (see `doc/LOCKING.md`).
 static MOUNTS: PushLock<Vec<MountedHive>> =
@@ -84,15 +87,8 @@ pub(super) fn bump_write_seq() {
     HIVE_WRITE_SEQ.fetch_add(1, Ordering::Release);
 }
 
-fn require_privilege(luid: u64, mode: i8) -> Result<(), NTSTATUS> {
-    let ok = crate::se::access::SeSinglePrivilegeCheck(
-        LUID {
-            LowPart: luid as u32,
-            HighPart: (luid >> 32) as i32,
-        },
-        mode,
-    );
-    if ok != 0 {
+fn require_privilege(luid: u64, rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
+    if crate::se::access::has_privilege_id(luid, rq) {
         Ok(())
     } else {
         Err(STATUS_PRIVILEGE_NOT_HELD)
@@ -130,90 +126,60 @@ fn next_seq(cur: u32) -> u32 {
     if n == 0 { 1 } else { n }
 }
 
-/// Read an entire NT file path into memory using `requestor_mode` for access
+/// Read an entire NT file path into memory using `rq` for access
 /// validation on the open.
-fn read_nt_file_as(path: &str, requestor_mode: i8) -> Result<Vec<u8>, NTSTATUS> {
-    let wide: Vec<u16> = path.encode_utf16().collect();
+fn read_nt_file_as(path: &str, rq: &Requestor<'_>) -> Result<Vec<u8>, NTSTATUS> {
     let req = OpenRequest {
         desired_access: GENERIC_READ_SYNC,
         share_access: SHARE_RWD,
         disposition: FILE_OPEN,
-        requestor_mode,
         ..OpenRequest::new(path)
     };
-    // Open directly as an `ObRef` (enforcing `requestor_mode` access checks)
-    // and wrap in a private kernel handle so no transient handle ever appears
-    // in the caller's user handle table.
-    let (ob, granted, _) = file::open_object_as(&req, &wide, &file::Extra::default())?;
-    let fo = ob.cast::<nk_ntabi::io::FILE_OBJECT>();
-    // SAFETY: `ob` holds a live `FILE_OBJECT`; mark `FO_HANDLE_CREATED` before
-    // inserting the kernel handle so `handle_closed` sends `IRP_MJ_CLEANUP`.
-    let kh = unsafe {
-        file::set_file_flags(fo, nk_ntabi::io::FO_HANDLE_CREATED);
-        let kh_res = handle::open_with(
-            ob.body(),
-            granted,
-            nk_ob::handles::Attributes {
-                inherit: false,
-                protect_from_close: false,
-            },
-            true,
-        );
-        if kh_res.is_err() {
-            file::clear_file_flags(fo, nk_ntabi::io::FO_HANDLE_CREATED);
-        }
-        drop(ob);
-        kh_res?
-    };
+    // Open under `rq` into a private kernel handle so no transient handle ever
+    // appears in the caller's user handle table.
+    let (kf, _) = KernelFile::open(&req, rq)?;
     let mut std_info = [0u8; 24];
-    if let Err(e) = file::query_information(kh, FILE_STANDARD_INFORMATION, &mut std_info) {
-        file::close(kh);
-        return Err(io_err(e));
-    }
+    kf.query_information(FILE_STANDARD_INFORMATION, &mut std_info)
+        .map_err(io_err)?;
     let eof = i64::from_le_bytes(std_info[8..16].try_into().unwrap_or([0; 8]));
     if eof < 0 || eof as usize > MAX_HIVE_BYTES {
-        file::close(kh);
         return Err(STATUS_REGISTRY_CORRUPT);
     }
     let total = eof as usize;
     let mut buf = Vec::new();
     if buf.try_reserve_exact(total).is_err() {
-        file::close(kh);
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     buf.resize(total, 0);
     let mut off = 0usize;
     while off < total {
         let chunk = (total - off).min(IO_CHUNK);
-        match file::read_at(kh, off as i64, &mut buf[off..off + chunk]) {
+        match kf.read_at(off as i64, &mut buf[off..off + chunk]) {
             Ok(r) if nt_success(r.status) && r.information > 0 => {
                 off += r.information.min(chunk);
             }
             Ok(r) if !nt_success(r.status) => {
-                file::close(kh);
                 return Err(r.status);
             }
             Ok(_) => {
-                file::close(kh);
                 return Err(STATUS_REGISTRY_IO_FAILED);
             }
             Err(e) => {
-                file::close(kh);
                 return Err(io_err(e));
             }
         }
     }
-    file::close(kh);
     Ok(buf)
 }
 
-/// Write `data` at offset `start` on an open kernel file handle in chunks,
+/// Write `data` at offset `start` on an open kernel file in chunks,
 /// verifying completion status and exact byte counts.
-fn write_chunks(handle: u64, start: usize, data: &[u8]) -> Result<(), NTSTATUS> {
+fn write_chunks(file: &KernelFile, start: usize, data: &[u8]) -> Result<(), NTSTATUS> {
     let mut off = 0usize;
     while off < data.len() {
         let chunk = (data.len() - off).min(IO_CHUNK);
-        let r = file::write_at(handle, (start + off) as i64, &data[off..off + chunk])
+        let r = file
+            .write_at((start + off) as i64, &data[off..off + chunk])
             .map_err(io_err)?;
         if !nt_success(r.status) {
             return Err(r.status);
@@ -226,8 +192,8 @@ fn write_chunks(handle: u64, start: usize, data: &[u8]) -> Result<(), NTSTATUS> 
     Ok(())
 }
 
-fn flush_checked(handle: u64) -> Result<(), NTSTATUS> {
-    let r = file::flush(handle).map_err(io_err)?;
+fn flush_checked(file: &KernelFile) -> Result<(), NTSTATUS> {
+    let r = file.flush().map_err(io_err)?;
     if nt_success(r.status) {
         Ok(())
     } else {
@@ -243,10 +209,10 @@ fn write_new_file(path: &str, data: &[u8]) -> Result<(), NTSTATUS> {
         disposition: FILE_OVERWRITE_IF,
         ..OpenRequest::new(path)
     };
-    let (h, _) = file::open(&req)?;
-    let res = write_chunks(h, 0, data).and_then(|()| flush_checked(h));
-    file::close(h);
-    res
+    // SAFETY: kernel-internal hive log write on a mounted system hive path.
+    let rq = unsafe { Requestor::kernel() };
+    let (kf, _) = KernelFile::open(&req, &rq)?;
+    write_chunks(&kf, 0, data).and_then(|()| flush_checked(&kf))
 }
 
 /// Windows 10 four-step atomic hive flush:
@@ -303,7 +269,9 @@ fn atomic_flush_hive(
         disposition,
         ..OpenRequest::new(file_path)
     };
-    let (h, _) = file::open(&req).map_err(|st| (st, true))?;
+    // SAFETY: kernel-internal atomic hive flush on a mounted hive path.
+    let rq = unsafe { Requestor::kernel() };
+    let (kf, _) = KernelFile::open(&req, &rq).map_err(|st| (st, true))?;
 
     let result = (|| -> Result<(), NTSTATUS> {
         // Step 2: Mark primary dirty (`PrimarySequence = new_seq`, `SecondarySequence = prev_seq`).
@@ -313,38 +281,39 @@ fn atomic_flush_hive(
         dirty_base[0x08..0x0C].copy_from_slice(&prev_seq.to_le_bytes());
         let sum = checksum(&dirty_base);
         dirty_base[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
-        write_chunks(h, 0, &dirty_base)?;
-        flush_checked(h)?;
+        write_chunks(&kf, 0, &dirty_base)?;
+        flush_checked(&kf)?;
 
         // Step 3: Write dirty bin pages and adjust EOF if shrunk.
         if prev_image.is_none() {
-            write_chunks(h, BASE_BLOCK, &new_image[BASE_BLOCK..])?;
+            write_chunks(&kf, BASE_BLOCK, &new_image[BASE_BLOCK..])?;
         } else {
             for r in &dirty {
                 let start = BASE_BLOCK + r.offset as usize;
                 let end = start + r.size as usize;
-                write_chunks(h, start, &new_image[start..end])?;
+                write_chunks(&kf, start, &new_image[start..end])?;
             }
             if let Some(prev) = prev_image
                 && prev.len() > new_image.len()
             {
                 let eof = (new_image.len() as i64).to_le_bytes();
-                let r =
-                    file::set_information(h, FILE_END_OF_FILE_INFORMATION, &eof).map_err(io_err)?;
+                let r = kf
+                    .set_information(FILE_END_OF_FILE_INFORMATION, &eof)
+                    .map_err(io_err)?;
                 if !nt_success(r.status) {
                     return Err(r.status);
                 }
             }
         }
-        flush_checked(h)?;
+        flush_checked(&kf)?;
 
         // Step 4: Seal clean primary base block (`PrimarySequence == SecondarySequence == new_seq`).
-        write_chunks(h, 0, &new_image[..BASE_BLOCK])?;
-        flush_checked(h)?;
+        write_chunks(&kf, 0, &new_image[..BASE_BLOCK])?;
+        flush_checked(&kf)?;
         Ok(())
     })();
 
-    file::close(h);
+    drop(kf);
     result.map_err(|st| (st, true))
 }
 
@@ -421,7 +390,7 @@ fn resolve_captured_oa_path(
     if root.is_null() {
         return Ok(rel_str);
     }
-    let (body, _) = handle::reference_for(root as u64, None, 0, rq.handle_mode())?;
+    let (body, _) = handle::reference_for(root as u64, None, 0, rq)?;
     // SAFETY: `body` is a live referenced object.
     let prefix = unsafe { crate::ob::query_name(body.body()) }
         .map(|u| String::from_utf16_lossy(&u))
@@ -478,16 +447,16 @@ fn create_path_under_root(rel_path: &str) -> Result<KeyId, NTSTATUS> {
     Ok(cur)
 }
 
-/// Read a hive file from disk (validating access under `requestor_mode`),
-/// Read and recover a hive from `file_path` (plus optional `.LOG1`/`.LOG2`),
-/// replaying `.LOG1`/`.LOG2` if dirty. Returns `(image, sequence, replayed_count, active_log_slot)`.
+/// Read a hive file from disk (validating access under `rq`),
+/// plus optional `.LOG1`/`.LOG2`, replaying `.LOG1`/`.LOG2` if dirty.
+/// Returns `(image, sequence, replayed_count, active_log_slot)`.
 fn read_and_recover_hive(
     file_path: &str,
-    requestor_mode: i8,
+    rq: &Requestor<'_>,
 ) -> Result<(Vec<u8>, u32, usize, Option<u8>), NTSTATUS> {
-    let mut primary = read_nt_file_as(file_path, requestor_mode)?;
-    let log1 = read_nt_file_as(&format!("{file_path}.LOG1"), requestor_mode).ok();
-    let log2 = read_nt_file_as(&format!("{file_path}.LOG2"), requestor_mode).ok();
+    let mut primary = read_nt_file_as(file_path, rq)?;
+    let log1 = read_nt_file_as(&format!("{file_path}.LOG1"), rq).ok();
+    let log2 = read_nt_file_as(&format!("{file_path}.LOG2"), rq).ok();
     let (replayed, active_slot) =
         match log::replay_with_slot(&mut primary, log1.as_deref(), log2.as_deref()) {
             Ok((n, slot)) => {
@@ -526,61 +495,62 @@ fn stage_regf_image(primary: &[u8]) -> Result<(nk_cm::Hive, KeyId), NTSTATUS> {
 fn load_hive_internal(
     reg_full: &str,
     file_path: &str,
-    requestor_mode: i8,
+    rq: &Requestor<'_>,
 ) -> Result<KeyId, NTSTATUS> {
     let rel = strip_registry_root(reg_full)?;
-    let _flush_guard = FLUSH_LOCK.lock();
-    let (primary, seq, replayed, active_slot) = read_and_recover_hive(file_path, requestor_mode)?;
-    let (staged, staged_root) = stage_regf_image(&primary)?;
+    with_flush_lock(|| {
+        let (primary, seq, replayed, active_slot) = read_and_recover_hive(file_path, rq)?;
+        let (staged, staged_root) = stage_regf_image(&primary)?;
 
-    let target = create_path_under_root(&rel)?;
-    let graft_write_seq = {
-        let mut hive = HIVE.lock();
-        hive.graft(target, &staged, staged_root).map_err(status)?;
-        HIVE_WRITE_SEQ.fetch_add(1, Ordering::AcqRel) + 1
-    };
-    let canonical_reg = format!("\\REGISTRY\\{}", rel.to_ascii_uppercase());
-    // When crash recovery replayed `.LOG1`/`.LOG2` in memory, the on-disk primary
-    // file is still dirty: leave `last_flushed = None`, mark `dirty = true`, and
-    // select the INACTIVE log slot for the next flush so we never overwrite the
-    // sole valid recovery log before the primary is sealed.
-    let next_log = match active_slot {
-        Some(0) => 1,
-        _ => 0,
-    };
-    let (dirty, last_flushed) = if replayed > 0 {
-        (true, None)
-    } else {
-        (false, Some(primary))
-    };
-    {
-        let mut mounts = MOUNTS.lock();
-        if let Some(existing) = mounts.iter_mut().find(|m| m.root == target) {
-            existing.mount_id = NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed);
-            existing.file_path = String::from(file_path);
-            existing.sequence = seq;
-            existing.next_log = next_log;
-            existing.dirty = dirty;
-            existing.generation = u64::from(dirty);
-            existing.flushed_write_seq = if dirty { 0 } else { graft_write_seq };
-            existing.last_flushed = last_flushed;
+        let target = create_path_under_root(&rel)?;
+        let graft_write_seq = {
+            let mut hive = HIVE.lock();
+            hive.graft(target, &staged, staged_root).map_err(status)?;
+            HIVE_WRITE_SEQ.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        let canonical_reg = format!("\\REGISTRY\\{}", rel.to_ascii_uppercase());
+        // When crash recovery replayed `.LOG1`/`.LOG2` in memory, the on-disk primary
+        // file is still dirty: leave `last_flushed = None`, mark `dirty = true`, and
+        // select the INACTIVE log slot for the next flush so we never overwrite the
+        // sole valid recovery log before the primary is sealed.
+        let next_log = match active_slot {
+            Some(0) => 1,
+            _ => 0,
+        };
+        let (dirty, last_flushed) = if replayed > 0 {
+            (true, None)
         } else {
-            mounts.push(MountedHive {
-                mount_id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
-                root: target,
-                reg_path: canonical_reg.clone(),
-                file_path: String::from(file_path),
-                sequence: seq,
-                next_log,
-                dirty,
-                generation: u64::from(dirty),
-                flushed_write_seq: if dirty { 0 } else { graft_write_seq },
-                last_flushed,
-            });
+            (false, Some(primary))
+        };
+        {
+            let mut mounts = MOUNTS.lock();
+            if let Some(existing) = mounts.iter_mut().find(|m| m.root == target) {
+                existing.mount_id = NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed);
+                existing.file_path = String::from(file_path);
+                existing.sequence = seq;
+                existing.next_log = next_log;
+                existing.dirty = dirty;
+                existing.generation = u64::from(dirty);
+                existing.flushed_write_seq = if dirty { 0 } else { graft_write_seq };
+                existing.last_flushed = last_flushed;
+            } else {
+                mounts.push(MountedHive {
+                    mount_id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
+                    root: target,
+                    reg_path: canonical_reg.clone(),
+                    file_path: String::from(file_path),
+                    sequence: seq,
+                    next_log,
+                    dirty,
+                    generation: u64::from(dirty),
+                    flushed_write_seq: if dirty { 0 } else { graft_write_seq },
+                    last_flushed,
+                });
+            }
         }
-    }
-    update_hivelist(&canonical_reg, Some(file_path));
-    Ok(target)
+        update_hivelist(&canonical_reg, Some(file_path));
+        Ok(target)
+    })
 }
 
 /// Flush a single mounted hive containing `key`. Caller must hold `FLUSH_LOCK`.
@@ -687,8 +657,7 @@ fn flush_mount_locked(key: KeyId) -> Result<u64, NTSTATUS> {
 
 /// Flush a single mounted hive by its `root` (or any descendant) `KeyId`.
 fn flush_mount_by_key(key: KeyId) -> Result<(), NTSTATUS> {
-    let _guard = FLUSH_LOCK.lock();
-    flush_mount_locked(key).map(|_| ())
+    with_flush_lock(|| flush_mount_locked(key).map(|_| ()))
 }
 
 /// True once `\Registry\Machine\DRIVERS` has been loaded from `\SystemRoot`.
@@ -705,10 +674,12 @@ pub fn load_drivers_hive() {
         DRIVERS_HIVE_LOADED.store(false, Ordering::Release);
         return;
     }
+    // SAFETY: boot-time kernel load of `\SystemRoot\System32\Config\DRIVERS`.
+    let rq = unsafe { Requestor::kernel() };
     match load_hive_internal(
         "\\Registry\\Machine\\DRIVERS",
         "\\SystemRoot\\System32\\Config\\DRIVERS",
-        KERNEL_MODE,
+        &rq,
     ) {
         Ok(_) => kprintln!("cm: loaded \\SystemRoot\\System32\\Config\\DRIVERS"),
         Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {}
@@ -733,18 +704,20 @@ pub(crate) fn initialize_registry(
     // mode Windows keeps `SYSTEM` in-memory only (not backed in `hivelist`).
     let has_sysroot = crate::ob::lookup(None, &wide("\\SystemRoot")).is_ok();
     if has_sysroot {
+        // SAFETY: `NtInitializeRegistry` mounts the fixed system hives under `\SystemRoot`.
+        let krq = unsafe { Requestor::kernel() };
         update_hivelist("\\REGISTRY\\MACHINE\\HARDWARE", Some(""));
         if !super::is_winpe() {
             let sys_path = "\\SystemRoot\\System32\\Config\\SYSTEM";
-            let _flush_guard = FLUSH_LOCK.lock();
-            let sys_key = {
-                let hive = HIVE.read();
-                hive.open(KeyId::from_index(0), &wide("MACHINE\\SYSTEM"))
-                    .ok()
-            };
-            if let Some(root) = sys_key {
-                let (seq, next_log, last_flushed) =
-                    match read_and_recover_hive(sys_path, KERNEL_MODE) {
+            with_flush_lock(|| {
+                let sys_key = {
+                    let hive = HIVE.read();
+                    hive.open(KeyId::from_index(0), &wide("MACHINE\\SYSTEM"))
+                        .ok()
+                };
+                if let Some(root) = sys_key {
+                    let (seq, next_log, last_flushed) = match read_and_recover_hive(sys_path, &krq)
+                    {
                         Ok((img, seq, replayed, active_slot)) => {
                             if replayed > 0 {
                                 // Crash recovery replayed `.LOG1`/`.LOG2` onto the
@@ -777,29 +750,30 @@ pub(crate) fn initialize_registry(
                         }
                         Err(_) => (1, 0, None),
                     };
-                {
-                    let mut mounts = MOUNTS.lock();
-                    if !mounts.iter().any(|m| m.root == root) {
-                        mounts.push(MountedHive {
-                            mount_id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
-                            root,
-                            reg_path: String::from("\\REGISTRY\\MACHINE\\SYSTEM"),
-                            file_path: String::from(sys_path),
-                            sequence: seq,
-                            next_log,
-                            // Mark dirty so the first NtFlushKey persists boot/overlay state.
-                            dirty: true,
-                            generation: 1,
-                            flushed_write_seq: 0,
-                            last_flushed,
-                        });
+                    {
+                        let mut mounts = MOUNTS.lock();
+                        if !mounts.iter().any(|m| m.root == root) {
+                            mounts.push(MountedHive {
+                                mount_id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
+                                root,
+                                reg_path: String::from("\\REGISTRY\\MACHINE\\SYSTEM"),
+                                file_path: String::from(sys_path),
+                                sequence: seq,
+                                next_log,
+                                // Mark dirty so the first NtFlushKey persists boot/overlay state.
+                                dirty: true,
+                                generation: 1,
+                                flushed_write_seq: 0,
+                                last_flushed,
+                            });
+                        }
                     }
+                    update_hivelist("\\REGISTRY\\MACHINE\\SYSTEM", Some(sys_path));
+                    // Flush SYSTEM immediately once writable so boot/BootExecute
+                    // mutations and `hivelist` updates reach disk + `.LOG1`.
+                    let _ = flush_mount_locked(root);
                 }
-                update_hivelist("\\REGISTRY\\MACHINE\\SYSTEM", Some(sys_path));
-                // Flush SYSTEM immediately once writable so boot/BootExecute
-                // mutations and `hivelist` updates reach disk + `.LOG1`.
-                let _ = flush_mount_locked(root);
-            }
+            });
         }
 
         // Load additional standard hives if present on the boot volume.
@@ -821,7 +795,7 @@ pub(crate) fn initialize_registry(
                 "\\SystemRoot\\System32\\Config\\SECURITY",
             ),
         ] {
-            if let Err(st) = load_hive_internal(reg, file, KERNEL_MODE) {
+            if let Err(st) = load_hive_internal(reg, file, &krq) {
                 // Missing optional hives are normal in minimal images.
                 if st != STATUS_OBJECT_NAME_NOT_FOUND && st != STATUS_OBJECT_PATH_NOT_FOUND {
                     kprintln!("cm: NtInitializeRegistry could not load {file}: {st:#x}");
@@ -838,7 +812,7 @@ pub(crate) fn initialize_registry(
 /// atomically flush the disk-backed hive containing `key_handle` (writing
 /// `.LOG1`/`.LOG2` `HvLE` first, then updating primary bins and sequence numbers).
 pub(crate) fn flush_key(rq: &Requestor<'_>, key_handle: Handle) -> Result<NTSTATUS, NTSTATUS> {
-    let held = key_of(rq, key_handle, 0)?;
+    let held = key_of::<handle::NoAccess>(rq, key_handle)?;
     flush_mount_by_key(held.key())?;
     Ok(STATUS_SUCCESS)
 }
@@ -861,35 +835,22 @@ pub(crate) fn save_key_ex(
     file_handle: Handle,
     _format: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    require_privilege(SE_BACKUP_PRIVILEGE, rq.raw_mode())?;
-    let held = key_of(rq, key_handle, KEY_READ)?;
-    let (file_obj, _) = handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
+    require_privilege(SE_BACKUP_PRIVILEGE, rq)?;
+    let held = key_of::<super::KeyRead>(rq, key_handle)?;
+    let file_granted = handle::lookup::<nk_ntabi::io::FILE_OBJECT, crate::io::file::FileWriteData>(
         file_handle,
-        FILE_WRITE_DATA,
-        rq.handle_mode(),
+        rq,
     )?;
     let bytes = {
         let hive = HIVE.read();
         save::save(&hive, held.key(), 1).map_err(save_err)?
     };
 
-    // Open a temporary kernel handle to the validated `FILE_OBJECT` so
-    // `file::write_at` can read our kernel `bytes` buffer under `KERNEL_MODE`.
-    // SAFETY: `file_obj` is a live referenced `FILE_OBJECT`.
-    let kh = unsafe {
-        handle::open_with(
-            file_obj.as_ptr().cast(),
-            GENERIC_RW_SYNC,
-            nk_ob::handles::Attributes {
-                inherit: false,
-                protect_from_close: false,
-            },
-            true,
-        )
-    }?;
-    let res = write_chunks(kh, 0, &bytes).and_then(|()| flush_checked(kh));
-    file::close(kh);
-    res?;
+    // Wrap the validated `Granted<FILE_OBJECT, FileWriteData>` in a temporary
+    // private kernel handle so `write_chunks` / `flush_checked` can write our
+    // kernel `bytes` buffer while honoring `rq`'s granted access rights.
+    let kf = KernelFile::from_granted(&file_granted, rq)?;
+    write_chunks(&kf, 0, &bytes).and_then(|()| flush_checked(&kf))?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -909,10 +870,10 @@ pub(crate) fn load_key2(
     source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
     _flags: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    require_privilege(SE_RESTORE_PRIVILEGE, rq.raw_mode())?;
+    require_privilege(SE_RESTORE_PRIVILEGE, rq)?;
     let reg_path = resolve_oa_path(rq, target_key)?;
     let file_path = resolve_oa_path(rq, source_file)?;
-    load_hive_internal(&reg_path, &file_path, rq.raw_mode())?;
+    load_hive_internal(&reg_path, &file_path, rq)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -930,13 +891,13 @@ pub(crate) fn load_key_ex(
     io_status: Unsupported,
 ) -> Result<NTSTATUS, NTSTATUS> {
     io_status.reject_if_present()?;
-    require_privilege(SE_RESTORE_PRIVILEGE, rq.raw_mode())?;
+    require_privilege(SE_RESTORE_PRIVILEGE, rq)?;
     // Capture `target_key` once and reuse the snapshot for both mount resolution
     // and optional root handle opening (avoiding double-fetch).
     let target_oa = target_key.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
     let reg_path = resolve_captured_oa_path(rq, &target_oa)?;
     let file_path = resolve_oa_path(rq, source_file)?;
-    load_hive_internal(&reg_path, &file_path, rq.raw_mode())?;
+    load_hive_internal(&reg_path, &file_path, rq)?;
     if !root_handle.is_null() {
         return super::open_key_captured(rq, root_handle, desired_access, target_oa, 0);
     }
@@ -987,54 +948,55 @@ pub(crate) fn unload_key2(
     target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
     flags: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    require_privilege(SE_RESTORE_PRIVILEGE, rq.raw_mode())?;
+    require_privilege(SE_RESTORE_PRIVILEGE, rq)?;
     let reg_path = resolve_oa_path(rq, target_key)?;
     let rel = strip_registry_root(&reg_path)?;
 
-    let _flush_guard = FLUSH_LOCK.lock();
-    let key = {
-        let hive = HIVE.read();
-        hive.open(KeyId::from_index(0), &wide(&rel))
-            .map_err(status)?
-    };
+    with_flush_lock(|| {
+        let key = {
+            let hive = HIVE.read();
+            hive.open(KeyId::from_index(0), &wide(&rel))
+                .map_err(status)?
+        };
 
-    // Only an exact mounted hive root may be unloaded (never arbitrary keys).
-    let is_mounted_root = MOUNTS.read().iter().any(|m| m.root == key);
-    if !is_mounted_root {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-
-    // Flush before unloading; abort if flushing fails so dirty state is not
-    // lost. Re-check `HIVE_WRITE_SEQ` under `HIVE.lock()` before removing the
-    // subtree so a concurrent mutation in the flush-to-unload window cannot be
-    // silently dropped without reaching disk.
-    let force = (flags & REG_FORCE_UNLOAD) != 0;
-    const MAX_UNLOAD_RETRIES: usize = 8;
-    let mut removed = false;
-    for _ in 0..MAX_UNLOAD_RETRIES {
-        let flushed_seq = flush_mount_locked(key)?;
-        let mut hive = HIVE.lock();
-        if HIVE_WRITE_SEQ.load(Ordering::Acquire) != flushed_seq {
-            continue;
+        // Only an exact mounted hive root may be unloaded (never arbitrary keys).
+        let is_mounted_root = MOUNTS.read().iter().any(|m| m.root == key);
+        if !is_mounted_root {
+            return Err(STATUS_INVALID_PARAMETER);
         }
-        hive.remove_subtree(key, force).map_err(status)?;
-        bump_write_seq();
-        removed = true;
-        break;
-    }
-    if !removed {
-        return Err(STATUS_CANNOT_DELETE);
-    }
 
-    let removed_reg = {
-        let mut mounts = MOUNTS.lock();
-        let pos = mounts.iter().position(|m| m.root == key);
-        pos.map(|i| mounts.remove(i).reg_path)
-    };
-    if let Some(reg) = removed_reg {
-        update_hivelist(&reg, None);
-    }
-    Ok(STATUS_SUCCESS)
+        // Flush before unloading; abort if flushing fails so dirty state is not
+        // lost. Re-check `HIVE_WRITE_SEQ` under `HIVE.lock()` before removing the
+        // subtree so a concurrent mutation in the flush-to-unload window cannot be
+        // silently dropped without reaching disk.
+        let force = (flags & REG_FORCE_UNLOAD) != 0;
+        const MAX_UNLOAD_RETRIES: usize = 8;
+        let mut removed = false;
+        for _ in 0..MAX_UNLOAD_RETRIES {
+            let flushed_seq = flush_mount_locked(key)?;
+            let mut hive = HIVE.lock();
+            if HIVE_WRITE_SEQ.load(Ordering::Acquire) != flushed_seq {
+                continue;
+            }
+            hive.remove_subtree(key, force).map_err(status)?;
+            bump_write_seq();
+            removed = true;
+            break;
+        }
+        if !removed {
+            return Err(STATUS_CANNOT_DELETE);
+        }
+
+        let removed_reg = {
+            let mut mounts = MOUNTS.lock();
+            let pos = mounts.iter().position(|m| m.root == key);
+            pos.map(|i| mounts.remove(i).reg_path)
+        };
+        if let Some(reg) = removed_reg {
+            update_hivelist(&reg, None);
+        }
+        Ok(STATUS_SUCCESS)
+    })
 }
 
 /// `NtUnloadKeyEx`: unload a mounted hive subtree and optionally signal `event`.
@@ -1051,7 +1013,7 @@ pub(crate) fn unload_key_ex(
             event.as_u64(),
             Some(&raw const object::EVENT_TYPE),
             EVENT_MODIFY_STATE,
-            rq.handle_mode(),
+            rq,
         )
     {
         // SAFETY: `ev` is a live `EVENT_TYPE` object (`KEVENT`).

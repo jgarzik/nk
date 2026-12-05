@@ -3,5 +3,5 @@
 scenario: aarch64
 fails: seh.probe
 file: kernel/mm/user.rs
-replace:         unsafe { copy(byte, byte, 1) }?;
-with:         let _ = byte;
+replace:         probe_one_byte(UserRange { addr: at, len: 1 })?;
+with:         let _ = at;

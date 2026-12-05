@@ -433,7 +433,8 @@ unsafe extern "C" fn passed_back(
             // returned so.
             TAKEN.store(irp, Ordering::Release);
             (&raw mut (*WORK.ptr()).List.Flink).write(core::ptr::null_mut());
-            (&raw mut (*WORK.ptr()).WorkerRoutine).write(Some(recomplete));
+            (&raw mut (*WORK.ptr()).WorkerRoutine)
+                .write(crate::ke::seh::DriverFn::some(recomplete));
             (&raw mut (*WORK.ptr()).Parameter).write(core::ptr::null_mut());
             work::ExQueueWorkItem(WORK.ptr(), 1);
             return STATUS_MORE_PROCESSING_REQUIRED;
@@ -471,7 +472,7 @@ unsafe extern "C" fn pass_down(device: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTS
             core::mem::offset_of!(IO_STACK_LOCATION, CompletionRoutine),
         );
         // `IoSetCompletionRoutine(Irp, PassedBack, Layer, TRUE, TRUE, TRUE)`.
-        (*next).CompletionRoutine = Some(passed_back);
+        (*next).CompletionRoutine = crate::ke::seh::DriverFn::some(passed_back);
         (*next).Context = own.cast();
         (*next).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
         let held =
@@ -501,7 +502,8 @@ pub(super) fn make_driver(dispatch: DRIVER_DISPATCH) -> Result<*mut DRIVER_OBJEC
         (*driver).Type = IO_TYPE_DRIVER;
         (*driver).Size = size_of::<DRIVER_OBJECT>() as i16;
         (*driver).DriverExtension = extension;
-        (*driver).MajorFunction = [Some(dispatch); IRP_MJ_MAXIMUM_FUNCTION + 1];
+        (*driver).MajorFunction =
+            [crate::ke::seh::DriverFn::some(dispatch); IRP_MJ_MAXIMUM_FUNCTION + 1];
     }
     Ok(driver)
 }
@@ -781,13 +783,8 @@ fn open_goes_to_the_top() -> Result<u32, &'static str> {
         }
         // SAFETY: the file is open: its object names its device.
         unsafe {
-            let (file, _) = crate::ob::handle::reference_for(
-                opened,
-                Some(&raw const object::FILE_TYPE),
-                0,
-                nk_ob::handles::Mode::Kernel,
-            )
-            .map_err(|_| "the handle names no file")?;
+            let file = crate::ob::handle::reference(opened, Some(&raw const object::FILE_TYPE))
+                .map_err(|_| "the handle names no file")?;
             let named = (*file.cast::<FILE_OBJECT>()).DeviceObject;
             drop(file);
             if named != stack.pdo() || (*stack.pdo()).ReferenceCount != 1 {

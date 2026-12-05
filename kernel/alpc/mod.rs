@@ -21,7 +21,6 @@ mod lpc;
 mod msg;
 mod port;
 
-pub use crate::svc::nt::NtCompleteConnectPort;
 pub use attr::{AlpcGetMessageAttribute, AlpcInitializeMessageAttribute};
 pub(crate) use attr::{
     alpc_create_port_section, alpc_create_resource_reserve, alpc_create_section_view,
@@ -37,13 +36,14 @@ pub(crate) use lpc::{
 pub(crate) use msg::{
     alpc_cancel_message, alpc_impersonate_client_container_of_port,
     alpc_impersonate_client_of_port, alpc_open_sender_process, alpc_open_sender_thread,
-    alpc_query_information_message, alpc_send_wait_receive_port,
+    alpc_query_information_message, alpc_send_wait_receive_port, send_wait_receive_kernel,
 };
 pub use port::notify_thread_terminated;
 pub(crate) use port::{
-    alpc_accept_connect_port, alpc_connect_port, alpc_connect_port_ex, alpc_create_port,
-    alpc_disconnect_port, alpc_query_information, alpc_set_information,
-    register_thread_terminate_port, set_default_hard_error_port,
+    accept_kernel_connect, alpc_accept_connect_port, alpc_connect_port, alpc_connect_port_ex,
+    alpc_create_port, alpc_disconnect_port, alpc_query_information, alpc_set_information,
+    connect_kernel_port, create_kernel_port, register_thread_terminate_port,
+    set_default_hard_error_port,
 };
 
 use crate::ex::pushlock::PushLock;
@@ -66,7 +66,6 @@ use nk_ob::handles::Attributes;
 
 pub(super) const PAGE_READWRITE: u32 = 0x04;
 pub(super) const SECTION_MAP_WRITE: u32 = 0x0002;
-pub(super) const SECTION_MAP_READ: u32 = 0x0004;
 pub(super) const MAX_ALPC_SECTION_SIZE: usize = 64 * 1024 * 1024;
 pub(super) const MAX_INLINE_MSG: usize = 65536;
 /// Maximum port sections allowed per port.
@@ -122,7 +121,12 @@ impl WaiterEvent {
         unsafe { wait::KeSetEvent(self.ev.get(), 0, 0) };
     }
 
-    pub(super) fn wait_until(&self, timeout: Option<i64>, alertable: bool, mode: i8) -> NTSTATUS {
+    pub(super) fn wait_until(
+        &self,
+        timeout: Option<i64>,
+        alertable: bool,
+        mode: crate::svc::capture::PreviousMode,
+    ) -> NTSTATUS {
         let deadline = timeout.map(|due| {
             if due == 0 {
                 0
@@ -195,6 +199,10 @@ unsafe impl object::TypedBody for AlpcPort {
     const TYPE: &'static object::ObjectType = &object::ALPC_PORT_TYPE;
 }
 
+crate::define_right!(AlpcPort =>
+    struct AlpcPortConnect = PORT_CONNECT;
+);
+
 // SAFETY: `AlpcPort` is NK-private; `ready` is wrapped in `Opaque<KEVENT>`
 // (mutated exclusively via dispatcher raw pointers), and `id`/`owner_pid` are
 // immutable after initialization.
@@ -214,7 +222,12 @@ impl AlpcPort {
     }
 
     /// Wait on this port's readiness event with optional deadline and alertability.
-    pub(super) fn wait_ready(&self, deadline: Option<i64>, alertable: bool, mode: i8) -> NTSTATUS {
+    pub(super) fn wait_ready(
+        &self,
+        deadline: Option<i64>,
+        alertable: bool,
+        mode: crate::svc::capture::PreviousMode,
+    ) -> NTSTATUS {
         // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
         unsafe {
             wait::wait_as(
@@ -997,8 +1010,7 @@ pub(super) fn ref_port(
     rq: &Requestor<'_>,
     port_handle: Handle,
 ) -> Result<(ObRef<AlpcPort>, PortId), NTSTATUS> {
-    let (held, _) =
-        handle::reference_typed::<AlpcPort>(port_handle, PORT_CONNECT, rq.handle_mode())?;
+    let held = handle::lookup::<AlpcPort, AlpcPortConnect>(port_handle, rq)?.into_inner();
     let id = held.id;
     Ok((held, id))
 }
@@ -1016,14 +1028,14 @@ pub(super) fn port_max_message_total(port_id: PortId) -> usize {
         .map_or(0, |(_, _, _, max_total)| max_total)
 }
 
-pub(super) fn open_port_handle(
+pub(super) fn reserve_port_handle(
     rq: &Requestor<'_>,
     port: &ObRef<AlpcPort>,
     granted: u32,
     attrs: u32,
-) -> Result<Handle, NTSTATUS> {
-    let kernel_handle = handle::is_kernel_handle_open(rq.raw_mode(), attrs);
-    handle::open_typed(
+) -> Result<handle::PendingHandle, NTSTATUS> {
+    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
+    handle::PendingHandle::reserve_typed(
         port,
         granted,
         Attributes {

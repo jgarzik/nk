@@ -449,7 +449,7 @@ pub unsafe fn ioctl(
                 return Some((STATUS_BUFFER_TOO_SMALL, 0));
             }
             // SAFETY: `req` is a live IRP.
-            let mode = unsafe { (*req).RequestorMode };
+            let mode = unsafe { crate::io::irp::requestor_mode(req) };
             let max_out = out_len as usize;
             let (batch, more_len, update_results) = {
                 let mut sessions = SESSIONS.lock();
@@ -509,8 +509,16 @@ pub unsafe fn ioctl(
                     serialize_event(ev, &mut out);
                 }
             }
-            // SAFETY: fault-protected copy to caller `UserBuffer`.
-            if unsafe { capture::copy_to_caller(user_out, &out, mode) }.is_err() {
+            // SAFETY: fault-protected copy to caller `UserBuffer` under authoritative IRP mode.
+            let copy_res = unsafe {
+                capture::UserOutBuf::new_result(
+                    user_out,
+                    Ok(max_out),
+                    &capture::Requestor::from_mode(mode),
+                )
+                .copy_from_slice(&out)
+            };
+            if copy_res.is_err() {
                 // Restore dequeued events on copy-out fault so none are lost.
                 if !batch.is_empty() {
                     let mut sessions = SESSIONS.lock();

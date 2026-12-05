@@ -1,5 +1,5 @@
 //! `ZwCreateFile` and `ZwOpenFile`: a driver opens a name. The open
-//! itself is the requestor's ([`file::open_as`]); here the driver's
+//! itself is the requestor's ([`file::open_pending_as`]); here the driver's
 //! arguments are read and its results written.
 //!
 //! Windows checks the parameters of a create only for a user-mode
@@ -13,8 +13,7 @@
 use super::file::{self, Extra, Kind, OpenRequest};
 use crate::ob::handle::OBJ_KERNEL_HANDLE;
 use crate::svc::capture::{
-    self, PreviousMode, Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserSelfDelimited,
-    UserVa,
+    PreviousMode, Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserSelfDelimited, UserVa,
 };
 use core::ffi::c_void;
 use nk_ntabi::io::*;
@@ -45,7 +44,6 @@ fn create_file_inner(
     device_object_hint: usize,
     txn_parameters: usize,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -82,7 +80,6 @@ fn create_file_inner(
         create_options,
         disposition: create_disposition,
         kind,
-        requestor_mode: mode,
     };
     let extra = Extra {
         file_attributes: file_attributes as u16,
@@ -97,19 +94,16 @@ fn create_file_inner(
         device_object_hint,
         txn_parameters,
     };
-    match file::open_as(&request, &name, &extra) {
-        Ok((handle, result)) => {
+    match file::open_pending_as(&request, &name, &extra, rq) {
+        Ok((pending, result)) => {
             let iosb = IO_STATUS_BLOCK {
                 Status: result.status,
                 Information: result.information,
             };
-            let write = file_handle
-                .write(Handle::from_u64(handle))
-                .and_then(|()| io_status_block.write_iosb(iosb));
-            if let Err(status) = write {
-                let _ = crate::ob::handle::close_for(handle, rq.handle_mode());
-                return Err(status);
-            }
+            file_handle
+                .write(pending.handle())
+                .and_then(|()| io_status_block.write_iosb(iosb))?;
+            pending.publish()?;
             Ok(result.status)
         }
         Err(status) => {
@@ -222,7 +216,7 @@ fn prepare_io_event(
         event.as_u64() & !1,
         Some(&raw const crate::ob::object::EVENT_TYPE),
         EVENT_MODIFY_STATE,
-        rq.handle_mode(),
+        rq,
     )?;
     // SAFETY: `ev` holds a live reference to an `EVENT_TYPE` object (`KEVENT`).
     unsafe { crate::ke::wait::KeResetEvent(ev.body().cast()) };
@@ -244,7 +238,7 @@ impl SyncFileLock {
     /// `file` is a live referenced `FILE_OBJECT`.
     unsafe fn acquire_for(
         file: *mut nk_ntabi::io::FILE_OBJECT,
-        mode: i8,
+        mode: PreviousMode,
     ) -> Result<Option<Self>, NTSTATUS> {
         // SAFETY: per the contract.
         let sync = unsafe { (*file).Flags & FO_SYNCHRONOUS_IO != 0 };
@@ -291,7 +285,7 @@ fn nt_transfer_file(
 ) -> Result<NTSTATUS, NTSTATUS> {
     const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
     const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let off = match byte_offset.read_opt()? {
         None | Some(FILE_USE_FILE_POINTER_POSITION) => None,
@@ -300,13 +294,13 @@ fn nt_transfer_file(
         Some(v) => Some(v),
     };
     let (file_ref, granted) =
-        file::reference_file_for_io(file_handle.as_u64(), mode, file::transfer_needs(major))?;
+        file::reference_file_for_io(file_handle.as_u64(), rq, file::transfer_needs(major))?;
     let fo = file_ref.as_ptr();
     // SAFETY: `file_ref` keeps `fo` alive.
     let is_sync = unsafe { (*fo).Flags & FO_SYNCHRONOUS_IO != 0 };
     if !is_sync {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
-        // SAFETY: `io_status_block` and `buf` satisfy `mode`; consumes `file_ref`.
+        // SAFETY: `io_status_block` and `buf` satisfy `rq`; consumes `file_ref`.
         return unsafe {
             file::transfer_referenced_async(
                 file_ref,
@@ -314,7 +308,7 @@ fn nt_transfer_file(
                 major,
                 buf,
                 off,
-                mode,
+                rq,
                 file::AsyncCompletion {
                     event_handle: ev_opt,
                     apc_routine: apc_routine.addr(),
@@ -328,7 +322,7 @@ fn nt_transfer_file(
     let sync_lock = unsafe { SyncFileLock::acquire_for(fo, mode) }?;
     let ev_ref = prepare_io_event(rq, event)?;
     crate::ke::seh::drop_on_unwind((ev_ref, sync_lock), |(ev_ref, _)| {
-        // SAFETY: `buf` satisfies `mode`; consumes `file_ref`.
+        // SAFETY: `buf` satisfies `rq`; consumes `file_ref`.
         let r = unsafe {
             file::transfer_referenced_sync(
                 file_ref,
@@ -336,7 +330,7 @@ fn nt_transfer_file(
                 major,
                 buf,
                 off,
-                mode,
+                rq,
                 io_status_block.addr(),
             )
         }
@@ -393,7 +387,6 @@ pub fn query_attributes_file(
 ) -> Result<NTSTATUS, NTSTATUS> {
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -408,7 +401,6 @@ pub fn query_attributes_file(
         create_options: FILE_SYNCHRONOUS_IO_NONALERT,
         disposition: FILE_OPEN,
         kind: Kind::File,
-        requestor_mode: mode,
     };
     let extra = Extra {
         file_attributes: 0,
@@ -425,7 +417,7 @@ pub fn query_attributes_file(
     };
     // Open directly as an `ObRef` without inserting a transient handle into the
     // caller's user handle table.
-    let (ob, _, _) = file::open_object_as(&req, &name, &extra)?;
+    let (ob, _, _) = file::open_object_as(&req, &name, &extra, rq)?;
     let mut basic = [0u8; 40];
     // SAFETY: `ob` holds a live reference to the opened `FILE_OBJECT`.
     let q = unsafe { file::query_information_object(ob.cast(), 4, &mut basic) };
@@ -471,19 +463,20 @@ pub fn write_file(
 
 /// [`NtQueryVolumeInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryvolumeinformationfile).
 pub fn query_volume_information_file(
-    rq: &Requestor<'_>,
+    _rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     fs_information: UserOutBuf<'_>,
     _length: u32,
     fs_information_class: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     io_status_block.probe_write(1)?;
-    let out = file::Buffer::from_user_out(fs_information)?;
-    let r =
-        file::query_volume_information_as(file_handle.as_u64(), fs_information_class, out, mode)
-            .map_err(io_error_to_status)?;
+    let r = file::query_volume_information_as(
+        file_handle.as_u64(),
+        fs_information_class,
+        fs_information,
+    )
+    .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
         Status: r.status,
         Information: r.information,
@@ -495,18 +488,16 @@ pub fn query_volume_information_file(
 /// [`NtSetVolumeInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetvolumeinformationfile):
 /// send `IRP_MJ_SET_VOLUME_INFORMATION` to set volume metadata.
 pub fn set_volume_information_file(
-    rq: &Requestor<'_>,
+    _rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     fs_information: UserInBuf<'_>,
     _length: u32,
     fs_information_class: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     io_status_block.probe_write(1)?;
-    let input = file::Buffer::from_user_in(fs_information)?;
     let r =
-        file::set_volume_information_as(file_handle.as_u64(), fs_information_class, input, mode)
+        file::set_volume_information_as(file_handle.as_u64(), fs_information_class, fs_information)
             .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
         Status: r.status,
@@ -725,7 +716,7 @@ unsafe fn io_create_file_impl(
     let mode = if options & IO_NO_PARAMETER_CHECKING != 0 {
         PreviousMode::Kernel
     } else {
-        PreviousMode::from_raw(capture::mode())
+        PreviousMode::current()
     };
     // SAFETY: pointers are validated against `mode` (`KernelMode` when
     // `IO_NO_PARAMETER_CHECKING` is set, otherwise the thread's real
@@ -834,41 +825,65 @@ pub unsafe extern "C" fn IoQueryInformationByName(
 ) -> NTSTATUS {
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SHARE_VALID_FLAGS: u32 = 0x7;
-    let mut handle = Handle::NULL;
-    let mut iosb = IO_STATUS_BLOCK {
-        Status: 0,
-        Information: 0,
-    };
-    // SAFETY: per the contract.
-    let open_st = unsafe {
-        ZwOpenFile(
-            &raw mut handle,
+    fn query_by_name_inner<'s>(
+        rq: &'s Requestor<'s>,
+        oa_in: UserIn<'s, OBJECT_ATTRIBUTES>,
+        caller_iosb: UserOut<'s, IO_STATUS_BLOCK>,
+        info_out: UserOutBuf<'s>,
+        length: u32,
+        file_information_class: u32,
+    ) -> NTSTATUS {
+        let mut handle = Handle::NULL;
+        let mut iosb = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        let open_st = match open_file(
+            rq,
+            UserOut::from_local(&mut handle, rq),
             FILE_READ_ATTRIBUTES,
-            object_attributes,
-            &raw mut iosb,
+            oa_in,
+            UserOut::from_local_iosb(&mut iosb, rq),
             FILE_SHARE_VALID_FLAGS,
             0,
-        )
-    };
-    if !nt_success(open_st) {
-        if !io_status_block.is_null() {
-            // SAFETY: per the contract.
-            unsafe { io_status_block.write_unaligned(iosb) };
+        ) {
+            Ok(s) | Err(s) => s,
+        };
+        if !nt_success(open_st) {
+            if !caller_iosb.is_null() {
+                let _ = caller_iosb.write_iosb(iosb);
+            }
+            return open_st;
         }
-        return open_st;
-    }
-    // SAFETY: `handle` is an open kernel handle; per contract for caller pointers.
-    let query_st = unsafe {
-        crate::svc::zw::ZwQueryInformationFile(
+        let query_st = match query_information_file(
+            rq,
             handle,
-            io_status_block,
-            file_information,
+            caller_iosb,
+            info_out,
             length,
             file_information_class,
-        )
-    };
-    let _ = crate::ob::handle::close(handle.as_u64());
-    query_st
+        ) {
+            Ok(s) | Err(s) => s,
+        };
+        let _ = crate::ob::handle::close_for(handle.as_u64(), rq);
+        query_st
+    }
+    // SAFETY: kernel-mode export with valid caller pointers per contract;
+    // switch `PreviousMode` to `KernelMode` across IRP dispatch so external
+    // filesystem/filter drivers calling `ExGetPreviousMode()` observe `KernelMode`.
+    unsafe {
+        crate::ke::thread::with_kernel_previous_mode(|| {
+            let rq = Requestor::kernel();
+            query_by_name_inner(
+                &rq,
+                UserIn::new(object_attributes, &rq),
+                UserOut::new(io_status_block, &rq),
+                UserOutBuf::new_result(file_information, Ok(length as usize), &rq),
+                length,
+                file_information_class,
+            )
+        })
+    }
 }
 
 fn io_error_to_status(e: file::IoError) -> NTSTATUS {
@@ -891,7 +906,7 @@ fn nt_control_file(
     output_buffer: UserOutBuf<'_>,
     output_buffer_length: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let h = file_handle.as_u64();
     let input = file::Buffer::from_user_in(input_buffer)?;
@@ -904,10 +919,10 @@ fn nt_control_file(
     // Resolve `file_handle` ONCE before trying Fast I/O or the IRP path to
     // eliminate double-lookup TOCTOU.
     let (file_ref, granted) =
-        file::reference_file_for_io(h, mode, file::control_needs(control_code))?;
+        file::reference_file_for_io(h, rq, file::control_needs(control_code))?;
     if !is_fsctl {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
-        // SAFETY: `file_ref` holds a live `FILE_OBJECT`; buffers satisfy `mode`.
+        // SAFETY: `file_ref` holds a live `FILE_OBJECT`; buffers satisfy `rq`.
         if let Some(r) = unsafe {
             file::try_fast_device_control(
                 &file_ref,
@@ -918,7 +933,7 @@ fn nt_control_file(
                 event.as_raw().expose_provenance(),
                 apc_routine.addr(),
                 apc_context.addr(),
-                mode,
+                rq,
             )
         }? {
             let iosb = IO_STATUS_BLOCK {
@@ -975,7 +990,7 @@ fn nt_control_file(
     };
     if !is_sync {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
-        // SAFETY: `io_status_block` and buffers satisfy `mode`; consumes `file_ref`.
+        // SAFETY: `io_status_block` and buffers satisfy `rq`; consumes `file_ref`.
         return match unsafe {
             file::control_referenced_async(
                 file_ref,
@@ -984,7 +999,7 @@ fn nt_control_file(
                 control_code,
                 input,
                 output,
-                mode,
+                rq,
                 file::AsyncCompletion {
                     event_handle: ev_opt,
                     apc_routine: apc_routine.addr(),
@@ -1004,7 +1019,7 @@ fn nt_control_file(
     let sync_lock = unsafe { SyncFileLock::acquire_for(fo, mode) }?;
     let ev_ref = prepare_io_event(rq, event)?;
     crate::ke::seh::drop_on_unwind((ev_ref, sync_lock), |(ev_ref, _)| {
-        // SAFETY: buffers satisfy `mode`; consumes `file_ref`.
+        // SAFETY: buffers satisfy `rq`; consumes `file_ref`.
         let res = unsafe {
             file::control_referenced_sync(
                 file_ref,
@@ -1013,7 +1028,7 @@ fn nt_control_file(
                 control_code,
                 input,
                 output,
-                mode,
+                rq,
                 io_status_block.addr(),
             )
         };
@@ -1111,7 +1126,6 @@ pub fn query_information_file(
     const FILE_MODE_INFORMATION: u32 = 16;
     const FILE_ALIGNMENT_INFORMATION: u32 = 17;
 
-    let mode = rq.raw_mode();
     let len = length as usize;
 
     // Classes answered directly by the I/O manager from `FILE_OBJECT` / handle
@@ -1123,16 +1137,15 @@ pub fn query_information_file(
             | FILE_MODE_INFORMATION
             | FILE_ALIGNMENT_INFORMATION
     ) {
-        let (held, info) = crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
-            file_handle,
-            0,
-            rq.handle_mode(),
-        )?;
+        let held = crate::ob::handle::lookup::<
+            nk_ntabi::io::FILE_OBJECT,
+            crate::ob::handle::NoAccess,
+        >(file_handle, rq)?;
         let fo = held.as_ptr();
         let mut small = [0u8; 8];
         let needed: usize = match file_information_class {
             FILE_ACCESS_INFORMATION => {
-                small[..4].copy_from_slice(&info.granted.to_le_bytes());
+                small[..4].copy_from_slice(&held.granted_access().to_le_bytes());
                 4
             }
             FILE_POSITION_INFORMATION => {
@@ -1196,10 +1209,10 @@ pub fn query_information_file(
 
     io_status_block.probe_write(1)?;
     let out = file::Buffer::from_user_out(file_information)?;
-    // SAFETY: `out` satisfies `mode`; `query_information_as` validates handle first,
+    // SAFETY: `out` satisfies `rq`; `query_information_as` validates handle first,
     // probes user buffer, and enforces bounded system-buffer allocation.
     let r = unsafe {
-        file::query_information_as(file_handle.as_u64(), file_information_class, out, mode)
+        file::query_information_as(file_handle.as_u64(), file_information_class, out, rq)
     }
     .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
@@ -1228,7 +1241,6 @@ pub fn set_information_file(
     const FO_SEQUENTIAL_ONLY: u32 = 0x0000_0020;
     const SYNCHRONIZE: u32 = 0x0010_0000;
 
-    let mode = rq.raw_mode();
     io_status_block.probe_write(1)?;
     let len = length as usize;
     if matches!(
@@ -1238,11 +1250,10 @@ pub fn set_information_file(
             | FILE_COMPLETION_INFORMATION_CLASS
             | FILE_IO_COMPLETION_NOTIFICATION_CLASS
     ) {
-        let (held, info) = crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
-            file_handle,
-            0,
-            rq.handle_mode(),
-        )?;
+        let held = crate::ob::handle::lookup::<
+            nk_ntabi::io::FILE_OBJECT,
+            crate::ob::handle::NoAccess,
+        >(file_handle, rq)?;
         let fo = held.as_ptr();
         if file_information_class == FILE_COMPLETION_INFORMATION_CLASS {
             if len < size_of::<FILE_COMPLETION_INFORMATION>() {
@@ -1250,7 +1261,7 @@ pub fn set_information_file(
             }
             let comp = file_information.read::<FILE_COMPLETION_INFORMATION>()?;
             // SAFETY: `held` keeps `FILE_OBJECT` alive.
-            let st = unsafe { file::set_completion_context(fo, comp.Port as u64, comp.Key, mode) };
+            let st = unsafe { file::set_completion_context(rq, fo, comp.Port as u64, comp.Key) };
             if st != STATUS_SUCCESS {
                 return Err(st);
             }
@@ -1303,7 +1314,7 @@ pub fn set_information_file(
             if (fmode & !0x3E) != 0 || (fmode & 0x30) == 0x30 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            if (fmode & 0x30) != 0 && rq.is_user() && (info.granted & SYNCHRONIZE) == 0 {
+            if (fmode & 0x30) != 0 && rq.is_user() && (held.granted_access() & SYNCHRONIZE) == 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let mode_mask = FO_WRITE_THROUGH
@@ -1340,10 +1351,10 @@ pub fn set_information_file(
         return Ok(STATUS_SUCCESS);
     }
     let input = file::Buffer::from_user_in(file_information)?;
-    // SAFETY: `input` satisfies `mode`; `set_information_as` validates handle + access first,
+    // SAFETY: `input` satisfies `rq`; `set_information_as` validates handle + access first,
     // probes user buffer, and enforces bounded system-buffer allocation.
     let r = unsafe {
-        file::set_information_as(file_handle.as_u64(), file_information_class, input, mode)
+        file::set_information_as(file_handle.as_u64(), file_information_class, input, rq)
     }
     .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
@@ -1444,13 +1455,12 @@ fn nt_query_directory_common(
     flags: u8,
     file_name: UserIn<'_, UNICODE_STRING>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     io_status_block.probe_write(1)?;
     let ev_ref = prepare_io_event(rq, event)?;
     let pattern = file_name.capture_unicode_string_opt()?;
     let out = file::Buffer::from_user_out(file_information)?;
-    // SAFETY: `out` satisfies `mode`; `query_directory_as` validates handle + access first,
-    // probes user buffer, and runs with `RequestorMode = mode`.
+    // SAFETY: `out` satisfies `rq`; `query_directory_as` validates handle + access first,
+    // probes user buffer, and runs with `RequestorMode = rq.mode()`.
     let r = unsafe {
         file::query_directory_as(
             file_handle.as_u64(),
@@ -1459,7 +1469,7 @@ fn nt_query_directory_common(
             flags,
             0,
             out,
-            mode,
+            rq,
         )
     }
     .map_err(io_error_to_status)?;
@@ -1549,18 +1559,16 @@ fn nt_notify_directory_common(
     watch_tree: u8,
     info_class: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     io_status_block.probe_write(1)?;
     let out = file::Buffer::from_user_out(buffer)?;
     let h = file_handle.as_u64();
-    let is_async =
-        file::reference_file_for_io(h, mode, file::Needs::All(0)).is_ok_and(|(fo, _)| {
-            // SAFETY: `fo` keeps `FILE_OBJECT` alive.
-            unsafe { ((*fo.as_ptr()).Flags & FO_SYNCHRONOUS_IO) == 0 }
-        });
+    let is_async = file::reference_file_for_io(h, rq, file::Needs::All(0)).is_ok_and(|(fo, _)| {
+        // SAFETY: `fo` keeps `FILE_OBJECT` alive.
+        unsafe { ((*fo.as_ptr()).Flags & FO_SYNCHRONOUS_IO) == 0 }
+    });
     if is_async {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
-        // SAFETY: `io_status_block` and `out` satisfy `mode`; async path probes user pointers.
+        // SAFETY: `io_status_block` and `out` satisfy `rq`; async path probes user pointers.
         return unsafe {
             file::notify_directory_async(
                 h,
@@ -1572,14 +1580,14 @@ fn nt_notify_directory_common(
                 completion_filter,
                 watch_tree != 0,
                 info_class,
-                mode,
+                rq,
             )
         };
     }
     let ev_ref = prepare_io_event(rq, event)?;
-    // SAFETY: `out` satisfies `mode`.
+    // SAFETY: `out` satisfies `rq`.
     let r = unsafe {
-        file::notify_directory_as(h, completion_filter, watch_tree != 0, info_class, out, mode)
+        file::notify_directory_as(h, completion_filter, watch_tree != 0, info_class, out, rq)
     }
     .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
@@ -1600,9 +1608,8 @@ pub fn flush_buffers_file(
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     io_status_block.probe_write(1)?;
-    let r = file::flush_as(file_handle.as_u64(), mode).map_err(io_error_to_status)?;
+    let r = file::flush_as(file_handle.as_u64(), rq).map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
         Status: r.status,
         Information: r.information,
@@ -1633,7 +1640,6 @@ pub fn query_full_attributes_file(
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
     const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -1648,7 +1654,6 @@ pub fn query_full_attributes_file(
         create_options: FILE_SYNCHRONOUS_IO_NONALERT,
         disposition: FILE_OPEN,
         kind: Kind::File,
-        requestor_mode: mode,
     };
     let extra = Extra {
         file_attributes: 0,
@@ -1665,7 +1670,7 @@ pub fn query_full_attributes_file(
     };
     // Open directly as an `ObRef` without inserting a transient handle into the
     // caller's user handle table.
-    let (ob, _, _) = file::open_object_as(&req, &name, &extra)?;
+    let (ob, _, _) = file::open_object_as(&req, &name, &extra, rq)?;
     let mut net_info = [0u8; 56];
     // SAFETY: `ob` holds a live reference to the opened `FILE_OBJECT`.
     let q = unsafe {
@@ -1689,7 +1694,6 @@ pub fn delete_file(
     const DELETE_ACCESS: u32 = 0x0001_0000;
     const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -1704,7 +1708,6 @@ pub fn delete_file(
         create_options: FILE_DELETE_ON_CLOSE | FILE_SYNCHRONOUS_IO_NONALERT,
         disposition: FILE_OPEN,
         kind: Kind::File,
-        requestor_mode: mode,
     };
     let extra = Extra {
         file_attributes: 0,
@@ -1722,7 +1725,7 @@ pub fn delete_file(
     // Open directly as an `ObRef` with `FILE_DELETE_ON_CLOSE` and drop it:
     // because `FO_HANDLE_CREATED` is never set, `file::deleted` sends
     // `IRP_MJ_CLEANUP` + `IRP_MJ_CLOSE` without exposing a user handle.
-    let (ob, _, _) = file::open_object_as(&req, &name, &extra)?;
+    let (ob, _, _) = file::open_object_as(&req, &name, &extra, rq)?;
     drop(ob);
     Ok(STATUS_SUCCESS)
 }
@@ -1735,10 +1738,9 @@ pub fn cancel_io_file(
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (held, _) = crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
+    let held = crate::ob::handle::lookup::<nk_ntabi::io::FILE_OBJECT, crate::ob::handle::NoAccess>(
         file_handle,
-        0,
-        rq.handle_mode(),
+        rq,
     )?;
     let cur_thread = crate::ke::pcr::current_thread().addr();
     // SAFETY: `held` keeps `FILE_OBJECT` alive.
@@ -1760,10 +1762,9 @@ pub fn cancel_io_file_ex(
     io_request_to_cancel: UserVa,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (held, _) = crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
+    let held = crate::ob::handle::lookup::<nk_ntabi::io::FILE_OBJECT, crate::ob::handle::NoAccess>(
         file_handle,
-        0,
-        rq.handle_mode(),
+        rq,
     )?;
     let filter = (!io_request_to_cancel.is_null()).then_some(io_request_to_cancel.addr());
     // SAFETY: `held` keeps `FILE_OBJECT` alive.
@@ -1795,7 +1796,7 @@ pub fn cancel_synchronous_io_file(
         thread_handle.as_u64(),
         Some(&raw const crate::ob::object::THREAD_TYPE),
         THREAD_TERMINATE,
-        rq.handle_mode(),
+        rq,
     )?;
     let iosb_filter = (!io_request_to_cancel.is_null()).then_some(io_request_to_cancel.addr());
     // SAFETY: `thread_ref` keeps the target `Thread` alive across cancellation.
@@ -1838,7 +1839,6 @@ pub fn create_named_pipe_file(
     outbound_quota: u32,
     default_timeout: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -1875,7 +1875,6 @@ pub fn create_named_pipe_file(
         create_options,
         disposition: create_disposition,
         kind: Kind::NamedPipe(pipe_params),
-        requestor_mode: mode,
     };
     let extra = Extra {
         file_attributes: 0,
@@ -1890,18 +1889,15 @@ pub fn create_named_pipe_file(
         device_object_hint: 0,
         txn_parameters: 0,
     };
-    let (handle, result) = file::open_as(&req, &name, &extra)?;
+    let (pending, result) = file::open_pending_as(&req, &name, &extra, rq)?;
     let iosb = IO_STATUS_BLOCK {
         Status: result.status,
         Information: result.information,
     };
-    let write = file_handle
-        .write(Handle::from_u64(handle))
-        .and_then(|()| io_status_block.write_iosb(iosb));
-    if let Err(st) = write {
-        let _ = crate::ob::handle::close_for(handle, rq.handle_mode());
-        return Err(st);
-    }
+    file_handle
+        .write(pending.handle())
+        .and_then(|()| io_status_block.write_iosb(iosb))?;
+    pending.publish()?;
     Ok(result.status)
 }
 
@@ -1921,7 +1917,6 @@ pub fn lock_file(
     fail_immediately: u8,
     exclusive_lock: u8,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     io_status_block.probe_write(1)?;
     let off = byte_offset.read()?;
     let len = length.read()?;
@@ -1933,16 +1928,8 @@ pub fn lock_file(
     if exclusive_lock != 0 {
         flags |= SL_EXCLUSIVE_LOCK;
     }
-    let r = file::lock_control_as(
-        file_handle.as_u64(),
-        IRP_MN_LOCK,
-        flags,
-        off,
-        len,
-        key,
-        mode,
-    )
-    .map_err(io_error_to_status)?;
+    let r = file::lock_control_as(file_handle.as_u64(), IRP_MN_LOCK, flags, off, len, key, rq)
+        .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
         Status: r.status,
         Information: r.information,
@@ -1965,7 +1952,6 @@ pub fn unlock_file(
     length: UserIn<'_, i64>,
     key: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     io_status_block.probe_write(1)?;
     let off = byte_offset.read()?;
     let len = length.read()?;
@@ -1976,7 +1962,7 @@ pub fn unlock_file(
         off,
         len,
         key,
-        mode,
+        rq,
     )
     .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
@@ -1991,7 +1977,7 @@ pub fn unlock_file(
 /// query extended attributes on `file_handle` (`IRP_MJ_QUERY_EA`).
 #[allow(clippy::too_many_arguments)]
 pub fn query_ea_file(
-    rq: &Requestor<'_>,
+    _rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     buffer: UserOutBuf<'_>,
@@ -2002,7 +1988,6 @@ pub fn query_ea_file(
     ea_index: UserIn<'_, u32>,
     restart_scan: u8,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     io_status_block.probe_write(1)?;
     let captured_list = if !ea_list.is_null() && ea_list_length != 0 {
         if ea_list_length > 64 * 1024 {
@@ -2013,15 +1998,13 @@ pub fn query_ea_file(
         None
     };
     let index = ea_index.read_opt()?;
-    let out = file::Buffer::from_user_out(buffer)?;
     let r = file::query_ea_as(
         file_handle.as_u64(),
-        out,
+        buffer,
         return_single_entry != 0,
         captured_list.as_deref(),
         index,
         restart_scan != 0,
-        mode,
     )
     .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
@@ -2041,7 +2024,6 @@ pub fn set_ea_file(
     buffer: UserInBuf<'_>,
     length: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     io_status_block.probe_write(1)?;
     if buffer.is_null() || length == 0 {
         return Err(STATUS_INVALID_PARAMETER);
@@ -2059,7 +2041,7 @@ pub fn set_ea_file(
         return Err(status);
     }
     let r =
-        file::set_ea_captured(file_handle.as_u64(), &captured, mode).map_err(io_error_to_status)?;
+        file::set_ea_captured(file_handle.as_u64(), &captured, rq).map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
         Status: r.status,
         Information: r.information,
@@ -2072,7 +2054,7 @@ pub fn set_ea_file(
 /// query quota entries on `file_handle` (`IRP_MJ_QUERY_QUOTA`).
 #[allow(clippy::too_many_arguments)]
 pub fn query_quota_information_file(
-    rq: &Requestor<'_>,
+    _rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     buffer: UserOutBuf<'_>,
@@ -2083,7 +2065,6 @@ pub fn query_quota_information_file(
     start_sid: UserSelfDelimited<'_>,
     restart_scan: u8,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     io_status_block.probe_write(1)?;
     let captured_sids = if !sid_list.is_null() && sid_list_length != 0 {
         if sid_list_length > 64 * 1024 {
@@ -2098,15 +2079,13 @@ pub fn query_quota_information_file(
     } else {
         None
     };
-    let out = file::Buffer::from_user_out(buffer)?;
     let r = file::query_quota_as(
         file_handle.as_u64(),
-        out,
+        buffer,
         return_single_entry != 0,
         captured_sids.as_deref(),
         captured_start.as_deref(),
         restart_scan != 0,
-        mode,
     )
     .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
@@ -2126,7 +2105,6 @@ pub fn set_quota_information_file(
     buffer: UserInBuf<'_>,
     length: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     io_status_block.probe_write(1)?;
     if buffer.is_null() || length == 0 {
         return Err(STATUS_INVALID_PARAMETER);
@@ -2144,7 +2122,7 @@ pub fn set_quota_information_file(
         let _ = io_status_block.write_iosb(iosb);
         return Err(status);
     }
-    let r = file::set_quota_captured(file_handle.as_u64(), &captured, mode)
+    let r = file::set_quota_captured(file_handle.as_u64(), &captured, rq)
         .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
         Status: r.status,
@@ -2172,7 +2150,6 @@ fn scatter_gather_io(
     byte_offset: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     const PAGE: usize = crate::mm::PAGE_SIZE;
-    let mode = rq.raw_mode();
     io_status_block.probe_write(1)?;
     if segment_array.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
@@ -2225,7 +2202,7 @@ fn scatter_gather_io(
             &segs,
             total_len,
             base_off,
-            mode,
+            rq,
         )
     }
 }
@@ -2285,5 +2262,3 @@ pub fn write_file_gather(
         byte_offset,
     )
 }
-
-pub use crate::svc::zw::{ZwCreateFile, ZwOpenFile};

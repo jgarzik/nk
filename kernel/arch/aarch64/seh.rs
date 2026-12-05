@@ -77,6 +77,12 @@ nk_with_caller_context:
     mrs x10, CurrentEL
     orr x9, x9, x10
     orr x9, x9, #1
+    adrp x10, NK_PAN_ENABLED
+    ldrb w10, [x10, :lo12:NK_PAN_ENABLED]
+    cbz w10, 3f
+    mrs x10, s3_0_c4_c2_3
+    orr x9, x9, x10
+3:
     str w9, [x17, #4]
     stp x0, x1, [x17, #0x08]
     stp x2, x3, [x17, #0x18]
@@ -170,43 +176,91 @@ nk_with_caller_context:
 
     .globl nk_guarded_call
 // x0: a routine. x1-x4: its arguments. x5: the caller's guard record,
-// kept in the frame for this routine's handler.
+// kept at `frame - 16` (`[sp, #32]`) for this routine's handler.
+// x6: non-zero when calling an external driver (disarm PAN), zero for NK
+// thunks (re-arm PAN even when entered from driver context).
 nk_guarded_call:
     .seh_proc nk_guarded_call
     .seh_handler {guard_handler}, @unwind, @except
-    stp x29, x30, [sp, #-32]!
-    .seh_save_fplr_x 32
+    stp x29, x30, [sp, #-48]!
+    .seh_save_fplr_x 48
     .seh_endprologue
-    str x5, [sp, #16]
+    str x5, [sp, #32]
+    mov x11, #0
+    adrp x12, NK_PAN_ENABLED
+    ldrb w12, [x12, :lo12:NK_PAN_ENABLED]
+    cbz w12, 1f
+    mrs x11, s3_0_c4_c2_3
+    cbz x6, 0f
+    .inst 0xd500409f
+    b 1f
+0:
+    .inst 0xd500419f
+1:
+    str x11, [sp, #24]
     mov x9, x0
     mov x0, x1
     mov x1, x2
     mov x2, x3
     mov x3, x4
     blr x9
+    adrp x12, NK_PAN_ENABLED
+    ldrb w12, [x12, :lo12:NK_PAN_ENABLED]
+    cbz w12, 2f
+    ldr x11, [sp, #24]
+    tbz x11, #22, 3f
+    .inst 0xd500419f
+    b 2f
+3:
+    .inst 0xd500409f
+2:
     .seh_startepilogue
-    ldp x29, x30, [sp], #32
-    .seh_save_fplr_x 32
+    ldp x29, x30, [sp], #48
+    .seh_save_fplr_x 48
     .seh_endepilogue
     ret
     .seh_endproc
 
 // x0: the exception record. x1: the frame. x2: the context record.
-// x3: the dispatcher context, kept in the frame for this routine's
-// handler. x4: the language handler to call with the first four.
+// x3: the dispatcher context, kept at `frame - 16` (`[sp, #32]`).
+// x4: the language handler to call with the first four.
+// x5: non-zero when invoking an external handler (disarm PAN), zero for
+// internal NK handlers (re-arm PAN even when entered from driver context).
     .macro nk_call_handler name, handler
     .globl \name
 \name:
     .seh_proc \name
     .seh_handler \handler, @unwind, @except
-    stp x29, x30, [sp, #-32]!
-    .seh_save_fplr_x 32
+    stp x29, x30, [sp, #-48]!
+    .seh_save_fplr_x 48
     .seh_endprologue
-    str x3, [sp, #16]
+    str x3, [sp, #32]
+    mov x11, #0
+    adrp x12, NK_PAN_ENABLED
+    ldrb w12, [x12, :lo12:NK_PAN_ENABLED]
+    cbz w12, 1f
+    mrs x11, s3_0_c4_c2_3
+    cbz x5, 0f
+    .inst 0xd500409f
+    b 1f
+0:
+    .inst 0xd500419f
+1:
+    str x11, [sp, #24]
     blr x4
+    adrp x12, NK_PAN_ENABLED
+    ldrb w12, [x12, :lo12:NK_PAN_ENABLED]
+    cbz w12, 2f
+    ldr x11, [sp, #24]
+    tbz x11, #22, 3f
+    .inst 0xd500419f
+    b 2f
+3:
+    .inst 0xd500409f
+2:
     .seh_startepilogue
-    ldp x29, x30, [sp], #32
-    .seh_save_fplr_x 32
+    ldp x29, x30, [sp], #48
+    .seh_save_fplr_x 48
     .seh_endepilogue
     ret
     .seh_endproc
@@ -229,16 +283,26 @@ nk_fault_copy:
     .seh_proc nk_fault_copy
     .seh_endprologue
     cbz x2, 3f
+    mov x11, #0
+    adrp x12, NK_PAN_ENABLED
+    ldrb w12, [x12, :lo12:NK_PAN_ENABLED]
+    cbz w12, 2f
+    mrs x11, s3_0_c4_c2_3
+    .inst 0xd500409f
 nk_fault_copy_access:
 2:  ldrb w9, [x1], #1
     strb w9, [x0], #1
 nk_fault_copy_access_end:
     subs x2, x2, #1
     b.ne 2b
+    tbz x11, #22, 3f
+    .inst 0xd500419f
 3:  mov x0, #0
     ret
 nk_fault_copy_fixup:
-    stp x9, x10, [x3]
+    tbz x11, #22, 4f
+    .inst 0xd500419f
+4:  stp x9, x10, [x3]
     mov x0, #1
     ret
     .seh_endproc
@@ -263,6 +327,16 @@ nk_restore_context:
     ldp q12, q13, [x16, #0x1D0]
     ldp q14, q15, [x16, #0x1F0]
     ldr x0, [x16, #0x08]
+    adrp x9, NK_PAN_ENABLED
+    ldrb w9, [x9, :lo12:NK_PAN_ENABLED]
+    cbz w9, 1f
+    ldr w9, [x16, #4]
+    tbz w9, #22, 2f
+    .inst 0xd500419f
+    b 1f
+2:
+    .inst 0xd500409f
+1:
     ldr x17, [x16, #0x108]
     ldr x16, [x16, #0x100]
     mov sp, x16
@@ -276,6 +350,7 @@ nk_restore_context:
     collided_handler = sym crate::ke::seh::collided_handler,
 );
 
+#[cfg(not(feature = "unwind_audit"))]
 unsafe extern "C" {
     fn nk_guarded_call(
         routine: usize,
@@ -284,13 +359,31 @@ unsafe extern "C" {
         a2: usize,
         a3: usize,
         guard: *const c_void,
+        allow_user: u64,
     ) -> usize;
+}
+
+#[cfg(feature = "unwind_audit")]
+unsafe extern "C-unwind" {
+    fn nk_guarded_call(
+        routine: usize,
+        a0: usize,
+        a1: usize,
+        a2: usize,
+        a3: usize,
+        guard: *const c_void,
+        allow_user: u64,
+    ) -> usize;
+}
+
+unsafe extern "C" {
     fn nk_call_handler_search(
         record: *mut EXCEPTION_RECORD,
         frame: u64,
         context: *mut Context,
         dispatcher: *mut DispatcherContext,
         handler: Handler,
+        allow_user: u64,
     ) -> u32;
     fn nk_call_handler_unwind(
         record: *mut EXCEPTION_RECORD,
@@ -298,6 +391,7 @@ unsafe extern "C" {
         context: *mut Context,
         dispatcher: *mut DispatcherContext,
         handler: Handler,
+        allow_user: u64,
     ) -> u32;
     fn nk_restore_context(context: *const Context) -> !;
     fn nk_fault_copy(to: *mut u8, from: *const u8, len: usize, fault: *mut [u64; 2]) -> u64;
@@ -457,9 +551,15 @@ pub unsafe fn stack_argument(context: &Context, n: usize) -> u64 {
 /// `routine` is the address of an `extern "C"` function that may be
 /// called with these arguments; `guard` is null or stays valid until
 /// the call returns or is unwound.
-pub unsafe fn guarded_call(routine: usize, args: [usize; 4], guard: *const c_void) -> usize {
+pub unsafe fn guarded_call(
+    routine: usize,
+    args: [usize; 4],
+    guard: *const c_void,
+    allow_user: bool,
+) -> usize {
+    let allow = u64::from(allow_user);
     // SAFETY: per the contract.
-    unsafe { nk_guarded_call(routine, args[0], args[1], args[2], args[3], guard) }
+    unsafe { nk_guarded_call(routine, args[0], args[1], args[2], args[3], guard, allow) }
 }
 
 /// The guard of the `nk_guarded_call` frame at `frame`.
@@ -494,9 +594,11 @@ pub unsafe fn call_handler_search(
     context: *mut Context,
     dispatcher: *mut DispatcherContext,
     handler: Handler,
+    allow_user: bool,
 ) -> u32 {
+    let allow = u64::from(allow_user);
     // SAFETY: per the contract.
-    unsafe { nk_call_handler_search(record, frame, context, dispatcher, handler) }
+    unsafe { nk_call_handler_search(record, frame, context, dispatcher, handler, allow) }
 }
 
 /// Call a language handler while unwinding.
@@ -509,9 +611,11 @@ pub unsafe fn call_handler_unwind(
     context: *mut Context,
     dispatcher: *mut DispatcherContext,
     handler: Handler,
+    allow_user: bool,
 ) -> u32 {
+    let allow = u64::from(allow_user);
     // SAFETY: per the contract.
-    unsafe { nk_call_handler_unwind(record, frame, context, dispatcher, handler) }
+    unsafe { nk_call_handler_unwind(record, frame, context, dispatcher, handler, allow) }
 }
 
 /// Continue at `context`: its program counter and stack pointer, the
@@ -623,9 +727,15 @@ pub fn sp(c: &Context) -> u64 {
 }
 
 /// Make `context` resume at `pc` with `value` as a call's return value.
-pub fn set_resume(c: &mut Context, pc: u64, value: u64) {
+pub fn set_resume(c: &mut Context, pc: u64, value: u64, allow_uaccess: bool) {
+    const CPSR_PAN: u32 = 1 << 22;
     c.Pc = pc;
     c.X[0] = value;
+    if allow_uaccess {
+        c.Cpsr &= !CPSR_PAN;
+    } else {
+        c.Cpsr |= CPSR_PAN;
+    }
 }
 
 /// What a dispatcher context points to besides the context record: the

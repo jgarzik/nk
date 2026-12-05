@@ -3,4 +3,5 @@
 scenario: x86_64
 fails: scenario
 file: kernel/ob/handle.rs
-remove:                 unsafe { object::reference(body) };
+replace:         let obj = ObRef::new(body);
+with:         let obj = ObRef::adopt(body);

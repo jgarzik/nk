@@ -93,21 +93,29 @@ pub unsafe extern "C" fn PoDeleteThermalRequest(thermal_request: *mut c_void) {
         return;
     }
     // SAFETY: allocated by `Box::into_raw` in `PoCreateThermalRequest`.
-    let req = unsafe { Box::from_raw(thermal_request.cast::<ThermalRequest>()) };
-    if let Some(iface) = req.iface
+    // Unpack and free the `Box` before the SEH-guarded driver call so an
+    // unwinding `InterfaceDereference` cannot leak it, and cover the target
+    // device reference with `seh::drop_on_unwind`.
+    let ThermalRequest { target, iface } =
+        *unsafe { Box::from_raw(thermal_request.cast::<ThermalRequest>()) };
+    // SAFETY: balanced against `ObfReferenceObject` in `PoCreateThermalRequest`.
+    let target_ref = unsafe { object::ObRef::<DEVICE_OBJECT>::adopt_typed(target) };
+    if let Some(iface) = iface
         && !iface.InterfaceDereference.is_null()
     {
-        // SAFETY: `InterfaceDereference(Context)` per WDM interface contract.
-        unsafe {
-            seh::call(
-                iface.InterfaceDereference.addr(),
-                [iface.Context.addr(), 0, 0, 0],
-                &Guard::Nothing,
-            );
-        }
+        seh::drop_on_unwind(target_ref, |_| {
+            // SAFETY: `InterfaceDereference(Context)` per WDM interface contract.
+            unsafe {
+                seh::call(
+                    iface.InterfaceDereference.addr(),
+                    [iface.Context.addr(), 0, 0, 0],
+                    &Guard::Nothing,
+                );
+            }
+        });
+    } else {
+        drop(target_ref);
     }
-    // SAFETY: balanced against `ObfReferenceObject` in `PoCreateThermalRequest`.
-    unsafe { object::ObfDereferenceObject(req.target.cast()) };
 }
 
 /// [`PoGetThermalRequestSupport`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pogetthermalrequestsupport):

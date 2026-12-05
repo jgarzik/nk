@@ -1,5 +1,6 @@
 //! Runtime-library structures a driver can see.
 
+use crate::DriverFn;
 use core::mem::{offset_of, size_of};
 
 /// [`STRING`](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/ns-ntdef-string),
@@ -151,9 +152,9 @@ pub struct RTL_AVL_TABLE {
     pub DepthOfTree: u32,
     pub RestartKey: *mut RTL_BALANCED_LINKS,
     pub DeleteCount: u32,
-    pub CompareRoutine: Option<AvlCompare>,
-    pub AllocateRoutine: Option<AvlAllocate>,
-    pub FreeRoutine: Option<AvlFree>,
+    pub CompareRoutine: DriverFn<AvlCompare>,
+    pub AllocateRoutine: DriverFn<AvlAllocate>,
+    pub FreeRoutine: DriverFn<AvlFree>,
     pub TableContext: *mut core::ffi::c_void,
 }
 
@@ -378,7 +379,7 @@ pub struct RTL_GENERIC_TABLE {
     pub OrderedPointer: *mut crate::ke::LIST_ENTRY,
     pub WhichOrderedElement: u32,
     pub NumberGenericTableElements: u32,
-    pub CompareRoutine: Option<
+    pub CompareRoutine: DriverFn<
         unsafe extern "C" fn(
             *mut RTL_GENERIC_TABLE,
             *mut core::ffi::c_void,
@@ -386,8 +387,8 @@ pub struct RTL_GENERIC_TABLE {
         ) -> u32,
     >,
     pub AllocateRoutine:
-        Option<unsafe extern "C" fn(*mut RTL_GENERIC_TABLE, u32) -> *mut core::ffi::c_void>,
-    pub FreeRoutine: Option<unsafe extern "C" fn(*mut RTL_GENERIC_TABLE, *mut core::ffi::c_void)>,
+        DriverFn<unsafe extern "C" fn(*mut RTL_GENERIC_TABLE, u32) -> *mut core::ffi::c_void>,
+    pub FreeRoutine: DriverFn<unsafe extern "C" fn(*mut RTL_GENERIC_TABLE, *mut core::ffi::c_void)>,
     pub TableContext: *mut core::ffi::c_void,
 }
 

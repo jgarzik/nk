@@ -6,17 +6,15 @@
 use super::PAGE_SIZE;
 use crate::ex::pushlock::PushLock;
 use crate::io::{file, paging};
-use crate::ob::{handle, object};
+use crate::ob::object;
+use crate::svc::capture::Requestor;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nk_mm::pagefile::{MAX_PAGEFILES, PagefileError, PagefilePool, PagefileStats};
 use nk_ntabi::fsrtl::FSRTL_COMMON_FCB_HEADER;
-use nk_ntabi::io::{
-    FILE_OBJECT, IO_STATUS_BLOCK, KERNEL_MODE, MDL, MDL_IO_PAGE_READ, MDL_PAGES_LOCKED,
-};
+use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK, MDL, MDL_IO_PAGE_READ, MDL_PAGES_LOCKED};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
-use nk_ob::handles::Mode;
 
 /// `SL_OPEN_PAGING_FILE`: stack-location flag telling file systems (`fastfat`,
 /// `ntfs`) that this `IRP_MJ_CREATE` opens an OS paging file.
@@ -44,7 +42,7 @@ struct SwapMdl {
 
 struct ActivePagefile {
     /// Kernel handle keeping `ShareAccess = 0` and EOF live until closed.
-    handle: u64,
+    _handle: file::KernelFile,
     /// Referenced `FILE_OBJECT` for direct paging-I/O IRPs.
     file: *mut FILE_OBJECT,
     /// NT path passed to `NtCreatePagingFile` (for `SystemPageFileInformation`).
@@ -194,7 +192,6 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
             | FILE_SYNCHRONOUS_IO_NONALERT
             | FILE_NON_DIRECTORY_FILE,
         disposition: FILE_OVERWRITE_IF,
-        requestor_mode: KERNEL_MODE,
         kind: file::Kind::File,
     };
     let extra = file::Extra {
@@ -204,21 +201,20 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
         ..file::Extra::default()
     };
 
-    let (h, _res) = match file::open_as(&req, name, &extra) {
+    // SAFETY: `create_paging_file` opens the kernel-owned system pagefile after
+    // `SeCreatePagefilePrivilege` has been verified.
+    let rq = unsafe { Requestor::kernel() };
+    let (kf, _res) = match file::KernelFile::open_wide(&req, name, &extra, &rq) {
         Ok(pair) => pair,
         Err(st) => return st,
     };
 
     // Set explicit EndOfFile so paging writes across [0, min_aligned) succeed.
     let eof_bytes = (min_aligned as i64).to_le_bytes();
-    match file::set_information(h, FILE_END_OF_FILE_INFORMATION, &eof_bytes) {
+    match kf.set_information(FILE_END_OF_FILE_INFORMATION, &eof_bytes) {
         Ok(res) if !nt_error(res.status) => {}
-        Ok(res) => {
-            let _ = handle::close_for(h, Mode::Kernel);
-            return res.status;
-        }
+        Ok(res) => return res.status,
         Err(err) => {
-            let _ = handle::close_for(h, Mode::Kernel);
             return match err {
                 file::IoError::Refused(st) | file::IoError::Handle(st) => st,
                 file::IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
@@ -227,35 +223,25 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
         }
     }
 
-    let (file_ob, _) = match handle::reference_typed::<FILE_OBJECT>(
-        nk_ntabi::ob::Handle::from_u64(h),
-        0,
-        Mode::Kernel,
-    ) {
+    let file_ob = match kf.reference_file_object() {
         Ok(v) => v,
-        Err(st) => {
-            let _ = handle::close_for(h, Mode::Kernel);
-            return st;
-        }
+        Err(st) => return st,
     };
-    let file_ptr = file_ob.into_typed_raw();
-
     let mut state = PAGEFILES.lock();
     let pf_index = match state.pool.add_pagefile(min_pages, max_pages, priority) {
         Ok(idx) => idx,
         Err(e) => {
             drop(state);
-            // SAFETY: release our reference and close kernel handle on error.
-            unsafe { object::dereference(file_ptr.cast()) };
-            let _ = handle::close_for(h, Mode::Kernel);
+            drop(file_ob);
             return match e {
                 PagefileError::TooManyFiles => STATUS_TOO_MANY_PAGING_FILES,
                 _ => STATUS_INVALID_PARAMETER,
             };
         }
     };
+    let file_ptr = file_ob.into_typed_raw();
     state.files[pf_index as usize] = Some(ActivePagefile {
-        handle: h,
+        _handle: kf,
         file: file_ptr,
         name: name.to_vec(),
     });
@@ -445,8 +431,8 @@ pub fn close_idle_pagefiles() {
         HAS_PAGEFILE.store(state.pool.has_pagefile(), Ordering::Release);
     }
     for pf in to_close {
-        // SAFETY: `pf.file` and `pf.handle` are exclusively owned after removal.
+        // SAFETY: `pf.file` is kernel-owned after removal; dropping `pf` then
+        // closes its private `KernelFile` handle.
         unsafe { object::dereference(pf.file.cast()) };
-        let _ = handle::close_for(pf.handle, Mode::Kernel);
     }
 }

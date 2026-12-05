@@ -257,15 +257,17 @@ impl AddressSpaceInner {
         self.mapped_sections.get(&vad_start).cloned()
     }
 
-    /// Insert a `VadKind::Mapped` VAD together with its owned section reference.
+    /// Insert a `VadKind::Mapped` VAD together with its owned section reference,
+    /// returning the unique monotonic [`nk_mm::vad::Vad::generation`] assigned
+    /// to the VAD.
     pub fn insert_mapped_vad(
         &mut self,
         vad: nk_mm::vad::Vad,
         section: crate::ob::object::ObRef<super::section::Section>,
-    ) -> Result<(), nk_mm::vad::VadError> {
-        self.vads.insert(vad)?;
+    ) -> Result<u64, nk_mm::vad::VadError> {
+        let generation = self.vads.insert_with_gen(vad)?;
         self.mapped_sections.insert(vad.start, section);
-        Ok(())
+        Ok(generation)
     }
 
     /// Remove the VAD starting at `start` along with its owned section
@@ -732,6 +734,7 @@ impl AddressSpace {
                 committed_pages: 0,
                 write_watch: false,
                 default_committed: false,
+                generation: 0,
             });
             let _ = inner.add_secure(start, end, PAGE_NOACCESS);
         }

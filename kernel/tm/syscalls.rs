@@ -9,7 +9,10 @@
 #![deny(unsafe_code)]
 
 use super::{
-    Enlistment, EnlistmentOp, ResourceManager, Transaction, TransactionManager,
+    EnQueryInfo, EnRecover, EnSetInfo, EnSubordinateRights, EnSuperiorRights, Enlistment,
+    EnlistmentOp, ResourceManager, RmEnlist, RmGetNotification, RmQueryInfo, RmRecover, RmSetInfo,
+    TmBindTransaction, TmCreateRm, TmQueryInfo, TmRecover, TmSetInfo, Transaction,
+    TransactionManager, TxCommit, TxEnlist, TxQueryInfo, TxRollback, TxSetInfo,
     create_enlistment_handle, create_rm, create_tm, create_tx, enumerate_en_guids,
     enumerate_rm_guids, enumerate_tm_guids, enumerate_tx_guids, find_en_by_guid, find_rm_by_guid,
     find_tm_by_guid, find_tx_by_guid, freeze_transactions, guid_key, new_guid, register_rm,
@@ -29,31 +32,6 @@ use nk_ntabi::status::*;
 
 const TRANSACTION_MANAGER_VOLATILE: u32 = 0x0000_0001;
 
-// Windows KTM access right masks (`wdm.h` / `ktmtypes.h`).
-const TRANSACTIONMANAGER_QUERY_INFORMATION: u32 = 0x0001;
-const TRANSACTIONMANAGER_SET_INFORMATION: u32 = 0x0002;
-const TRANSACTIONMANAGER_RECOVER: u32 = 0x0004;
-const TRANSACTIONMANAGER_CREATE_RM: u32 = 0x0010;
-const TRANSACTIONMANAGER_BIND_TRANSACTION: u32 = 0x0020;
-
-const RESOURCEMANAGER_QUERY_INFORMATION: u32 = 0x0001;
-const RESOURCEMANAGER_SET_INFORMATION: u32 = 0x0002;
-const RESOURCEMANAGER_RECOVER: u32 = 0x0004;
-const RESOURCEMANAGER_ENLIST: u32 = 0x0008;
-const RESOURCEMANAGER_GET_NOTIFICATION: u32 = 0x0010;
-
-const TRANSACTION_QUERY_INFORMATION: u32 = 0x0001;
-const TRANSACTION_SET_INFORMATION: u32 = 0x0002;
-const TRANSACTION_ENLIST: u32 = 0x0004;
-const TRANSACTION_COMMIT: u32 = 0x0008;
-const TRANSACTION_ROLLBACK: u32 = 0x0010;
-
-const ENLISTMENT_QUERY_INFORMATION: u32 = 0x0001;
-const ENLISTMENT_SET_INFORMATION: u32 = 0x0002;
-const ENLISTMENT_RECOVER: u32 = 0x0004;
-const ENLISTMENT_SUBORDINATE_RIGHTS: u32 = 0x0008;
-const ENLISTMENT_SUPERIOR_RIGHTS: u32 = 0x0010;
-
 /// Attach the explicit or creator-default security descriptor to a newly created
 /// KTM object `ob`, open its creation handle, and write the handle to
 /// `out_handle` (closing in the caller's handle table on copy fault).
@@ -68,24 +46,21 @@ fn finish_ktm_create<T: object::TypedBody>(
 ) -> Result<NTSTATUS, NTSTATUS> {
     let oa_attrs = oa.map_or(0, |a| a.attributes());
     if let Some(sd_bytes) =
-        crate::se::assign_created_sd_from_oa(oa, false, &T::TYPE.generic_mapping_copy(), rq.mode())?
+        crate::se::assign_created_sd_from_oa(oa, false, &T::TYPE.generic_mapping_copy(), rq)?
         && !crate::ob::security::set_typed(&ob, &sd_bytes)
     {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     // Publish into `TM_REGISTRY` only AFTER `ob::security::set_typed` succeeds.
     publish(&ob)?;
-    let h = open_ktm_handle(rq, &ob, desired_access, oa_attrs)?;
+    let pending = reserve_ktm_handle(rq, &ob, desired_access, oa_attrs)?;
     drop(ob);
-    if let Err(st) = out_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-        return Err(st);
-    }
+    pending.publish_to(out_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
-/// Enforce `ob::check_access_typed` on an existing KTM object `ob`, open a
-/// handle with the granted access mask, and write it to `out_handle`.
+/// Enforce `ob::check_access_typed` on an existing KTM object `ob`, reserve a
+/// handle with the granted access mask, and publish it after copy-out.
 fn finish_ktm_open<T: object::TypedBody>(
     rq: &Requestor<'_>,
     ob: object::ObRef<T>,
@@ -94,41 +69,37 @@ fn finish_ktm_open<T: object::TypedBody>(
     out_handle: UserOut<'_, Handle>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let force_check = (oa_attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0;
-    let granted = crate::ob::check_access_typed(&ob, desired_access, rq.raw_mode(), force_check)?;
-    let h = open_ktm_handle(rq, &ob, granted, oa_attrs)?;
+    let granted = crate::ob::check_access_typed(&ob, desired_access, rq, force_check)?;
+    let pending = reserve_ktm_handle(rq, &ob, granted, oa_attrs)?;
     drop(ob);
-    if let Err(st) = out_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-        return Err(st);
-    }
+    pending.publish_to(out_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
-/// Open a handle for `ob` respecting `rq` and `OBJECT_ATTRIBUTES.Attributes`.
-fn open_ktm_handle<T: object::TypedBody>(
+/// Reserve a handle for `ob` respecting `rq` and `OBJECT_ATTRIBUTES.Attributes`.
+fn reserve_ktm_handle<T: object::TypedBody>(
     rq: &Requestor<'_>,
     ob: &object::ObRef<T>,
     desired_access: u32,
     oa_attrs: u32,
-) -> Result<Handle, NTSTATUS> {
-    let kernel_handle = handle::is_kernel_handle_open(rq.raw_mode(), oa_attrs);
+) -> Result<handle::PendingHandle, NTSTATUS> {
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let h_attrs = nk_ob::handles::Attributes {
         inherit: (oa_attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
         protect_from_close: false,
     };
     let access = T::TYPE.resolve_access(desired_access);
-    handle::open_typed(ob, access, h_attrs, kernel_handle)
+    handle::PendingHandle::reserve_typed(ob, access, h_attrs, kernel_handle)
         .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)
 }
 
 /// Reference a KTM object from a handle, verifying its expected `ObjectType`
-/// and operation-specific `desired_access` mask.
-fn ref_handle<T: object::TypedBody>(
+/// and operation-specific capability right `R`.
+fn ref_handle<T: object::TypedBody, R: handle::Right<T>>(
     rq: &Requestor<'_>,
     h: Handle,
-    desired_access: u32,
 ) -> Result<object::ObRef<T>, NTSTATUS> {
-    handle::reference_typed::<T>(h, desired_access, rq.handle_mode()).map(|(r, _)| r)
+    handle::lookup::<T, R>(h, rq).map(handle::Granted::into_inner)
 }
 
 /// Write a query-information payload back to the caller, updating `return_len`.
@@ -204,7 +175,7 @@ pub fn query_information_transaction_manager(
     const TM_LOG_INFO: u32 = 1;
     const TM_LOGPATH_INFO: u32 = 2;
     const TM_RECOVERY_INFO: u32 = 4;
-    let tm = ref_handle::<TransactionManager>(rq, tm_handle, TRANSACTIONMANAGER_QUERY_INFORMATION)?;
+    let tm = ref_handle::<TransactionManager, TmQueryInfo>(rq, tm_handle)?;
     let mut payload = Vec::new();
     match info_class {
         TM_BASIC_INFO => {
@@ -243,8 +214,7 @@ pub fn set_information_transaction_manager(
     _info_buf: UserInBuf<'_>,
     _info_len: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let _body =
-        ref_handle::<TransactionManager>(rq, tm_handle, TRANSACTIONMANAGER_SET_INFORMATION)?;
+    let _body = ref_handle::<TransactionManager, TmSetInfo>(rq, tm_handle)?;
     match info_class {
         0..=4 => Err(STATUS_NOT_IMPLEMENTED),
         _ => Err(STATUS_INVALID_INFO_CLASS),
@@ -260,7 +230,7 @@ pub(crate) fn recover_transaction_manager(
     rq: &Requestor<'_>,
     tm_handle: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let body = ref_handle::<TransactionManager>(rq, tm_handle, TRANSACTIONMANAGER_RECOVER)?;
+    let body = ref_handle::<TransactionManager, TmRecover>(rq, tm_handle)?;
     Ok(body.recover_log())
 }
 
@@ -270,7 +240,7 @@ pub fn rollforward_transaction_manager(
     tm_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let body = ref_handle::<TransactionManager>(rq, tm_handle, TRANSACTIONMANAGER_RECOVER)?;
+    let body = ref_handle::<TransactionManager, TmRecover>(rq, tm_handle)?;
     let st = body.recover_log();
     if !nt_success(st) {
         return Err(st);
@@ -305,7 +275,7 @@ pub fn create_resource_manager(
     create_options: u32,
     description: UserIn<'_, UNICODE_STRING>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let tm_body = ref_handle::<TransactionManager>(rq, tm_handle, TRANSACTIONMANAGER_CREATE_RM)?;
+    let tm_body = ref_handle::<TransactionManager, TmCreateRm>(rq, tm_handle)?;
     let guid = rm_guid.read_opt()?.unwrap_or_else(new_guid);
     let oa = object_attributes.capture_oa()?;
     let desc = description.capture_unicode_string()?;
@@ -322,7 +292,7 @@ pub fn open_resource_manager(
     rm_guid: UserIn<'_, GUID>,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let tm_body = ref_handle::<TransactionManager>(rq, tm_handle, 0)?;
+    let tm_body = ref_handle::<TransactionManager, handle::NoAccess>(rq, tm_handle)?;
     let guid = rm_guid.read_opt()?.ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
     let oa_attrs = object_attributes
         .capture_oa()?
@@ -344,7 +314,7 @@ pub fn query_information_resource_manager(
 ) -> Result<NTSTATUS, NTSTATUS> {
     const RM_BASIC_INFO: u32 = 0;
     const RM_COMPLETION_INFO: u32 = 1;
-    let rm = ref_handle::<ResourceManager>(rq, rm_handle, RESOURCEMANAGER_QUERY_INFORMATION)?;
+    let rm = ref_handle::<ResourceManager, RmQueryInfo>(rq, rm_handle)?;
     let mut payload = Vec::new();
     match info_class {
         RM_BASIC_INFO => {
@@ -373,7 +343,7 @@ pub fn set_information_resource_manager(
     _info_buf: UserInBuf<'_>,
     _info_len: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let _body = ref_handle::<ResourceManager>(rq, rm_handle, RESOURCEMANAGER_SET_INFORMATION)?;
+    let _body = ref_handle::<ResourceManager, RmSetInfo>(rq, rm_handle)?;
     match info_class {
         0 | 1 => Err(STATUS_NOT_IMPLEMENTED),
         _ => Err(STATUS_INVALID_INFO_CLASS),
@@ -385,7 +355,7 @@ pub(crate) fn recover_resource_manager(
     rq: &Requestor<'_>,
     rm_handle: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let body = ref_handle::<ResourceManager>(rq, rm_handle, RESOURCEMANAGER_RECOVER)?;
+    let body = ref_handle::<ResourceManager, RmRecover>(rq, rm_handle)?;
     Ok(ke::seh::drop_on_unwind(body, |body| body.recover()))
 }
 
@@ -410,7 +380,7 @@ pub fn get_notification_resource_manager(
     // +28: pad (4)
     const HDR_SIZE: usize = 32;
     let to = timeout.read_opt()?;
-    let rm = ref_handle::<ResourceManager>(rq, rm_handle, RESOURCEMANAGER_GET_NOTIFICATION)?;
+    let rm = ref_handle::<ResourceManager, RmGetNotification>(rq, rm_handle)?;
     let abs_deadline_interrupt: Option<u64> = match to {
         None => None,
         Some(0) => Some(0),
@@ -449,7 +419,7 @@ pub fn get_notification_resource_manager(
                 Some(-((due - now) as i64))
             }
         };
-        let wst = rm.wait_notify(step_to, rq.raw_mode());
+        let wst = rm.wait_notify(step_to, rq.mode());
         if wst == ke::wait::STATUS_TIMEOUT {
             return Err(STATUS_TIMEOUT);
         }
@@ -512,8 +482,7 @@ pub fn create_transaction(
     let tm_body = if tm_handle.is_null() {
         None
     } else {
-        let b =
-            ref_handle::<TransactionManager>(rq, tm_handle, TRANSACTIONMANAGER_BIND_TRANSACTION)?;
+        let b = ref_handle::<TransactionManager, TmBindTransaction>(rq, tm_handle)?;
         // Reject new transactions on a persistent TM until initial
         // log recovery (`NtRecoverTransactionManager`) brings it online.
         if !b.is_online() {
@@ -560,8 +529,8 @@ pub(crate) fn commit_transaction(
     tx_handle: Handle,
     wait: u8,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let tx = ref_handle::<Transaction>(rq, tx_handle, TRANSACTION_COMMIT)?;
-    let freeze_st = wait_until_thawed(rq.raw_mode());
+    let tx = ref_handle::<Transaction, TxCommit>(rq, tx_handle)?;
+    let freeze_st = wait_until_thawed(rq.mode());
     if freeze_st != STATUS_SUCCESS {
         return Err(freeze_st);
     }
@@ -572,7 +541,7 @@ pub(crate) fn commit_transaction(
             if !nt_success(dst) {
                 Err(dst)
             } else if wait != 0 {
-                let wst = tx.wait_done(rq.raw_mode());
+                let wst = tx.wait_done(rq.mode());
                 if wst != 0 {
                     Err(wst as NTSTATUS)
                 } else {
@@ -597,7 +566,7 @@ pub(crate) fn rollback_transaction(
     tx_handle: Handle,
     wait: u8,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let tx = ref_handle::<Transaction>(rq, tx_handle, TRANSACTION_ROLLBACK)?;
+    let tx = ref_handle::<Transaction, TxRollback>(rq, tx_handle)?;
     let res = tx.state.lock().machine.begin_rollback();
     match res {
         Ok(actions) => ke::seh::drop_on_unwind(tx, |tx| {
@@ -605,7 +574,7 @@ pub(crate) fn rollback_transaction(
             if !nt_success(dst) {
                 Err(dst)
             } else if wait != 0 {
-                let wst = tx.wait_done(rq.raw_mode());
+                let wst = tx.wait_done(rq.mode());
                 if wst != 0 {
                     Err(wst as NTSTATUS)
                 } else {
@@ -629,7 +598,8 @@ pub fn create_registry_transaction<'s>(
     create_options: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let eff_access = if desired_access == 0 {
-        TRANSACTION_COMMIT | TRANSACTION_ROLLBACK | TRANSACTION_QUERY_INFORMATION
+        use crate::ob::handle::Right;
+        TxCommit::MASK | TxRollback::MASK | TxQueryInfo::MASK
     } else {
         desired_access
     };
@@ -697,7 +667,7 @@ pub fn query_information_transaction(
 ) -> Result<NTSTATUS, NTSTATUS> {
     const TX_BASIC_INFO: u32 = 0;
     const TX_PROPERTIES_INFO: u32 = 1;
-    let tx = ref_handle::<Transaction>(rq, tx_handle, TRANSACTION_QUERY_INFORMATION)?;
+    let tx = ref_handle::<Transaction, TxQueryInfo>(rq, tx_handle)?;
     let mut payload = Vec::new();
     {
         let s = tx.state.lock();
@@ -744,7 +714,7 @@ pub fn set_information_transaction(
 ) -> Result<NTSTATUS, NTSTATUS> {
     const TX_PROPERTIES_INFO: u32 = 1;
     const TX_PROPS_HEADER: usize = 24;
-    let tx = ref_handle::<Transaction>(rq, tx_handle, TRANSACTION_SET_INFORMATION)?;
+    let tx = ref_handle::<Transaction, TxSetInfo>(rq, tx_handle)?;
     match info_class {
         TX_PROPERTIES_INFO => {
             if info_buf.is_null() || (info_len as usize) < TX_PROPS_HEADER || info_len > 64 * 1024 {
@@ -790,16 +760,12 @@ pub fn enumerate_transaction_object(
         0 => {
             // Enumerate transactions (optionally scoped to a TM handle).
             let tm_filter = if !root_object_handle.is_null() {
-                Some(ref_handle::<TransactionManager>(
+                Some(ref_handle::<TransactionManager, TmQueryInfo>(
                     rq,
                     root_object_handle,
-                    TRANSACTIONMANAGER_QUERY_INFORMATION,
                 )?)
             } else {
-                if rq.is_user()
-                    && crate::se::access::SeSinglePrivilegeCheck(SE_BACKUP_PRIVILEGE, rq.raw_mode())
-                        == 0
-                {
+                if rq.is_user() && !crate::se::access::has_privilege(SE_BACKUP_PRIVILEGE, rq) {
                     return Err(STATUS_PRIVILEGE_NOT_HELD);
                 }
                 None
@@ -812,30 +778,19 @@ pub fn enumerate_transaction_object(
             if !root_object_handle.is_null() {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            if rq.is_user()
-                && crate::se::access::SeSinglePrivilegeCheck(SE_BACKUP_PRIVILEGE, rq.raw_mode())
-                    == 0
-            {
+            if rq.is_user() && !crate::se::access::has_privilege(SE_BACKUP_PRIVILEGE, rq) {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
             enumerate_tm_guids()
         }
         2 => {
             // Enumerate resource managers scoped to a TM handle.
-            let tm_body = ref_handle::<TransactionManager>(
-                rq,
-                root_object_handle,
-                TRANSACTIONMANAGER_QUERY_INFORMATION,
-            )?;
+            let tm_body = ref_handle::<TransactionManager, TmQueryInfo>(rq, root_object_handle)?;
             enumerate_rm_guids(&tm_body)
         }
         3 => {
             // Enumerate enlistments scoped to an RM handle.
-            let rm_body = ref_handle::<ResourceManager>(
-                rq,
-                root_object_handle,
-                RESOURCEMANAGER_QUERY_INFORMATION,
-            )?;
+            let rm_body = ref_handle::<ResourceManager, RmQueryInfo>(rq, root_object_handle)?;
             enumerate_en_guids(&rm_body)
         }
         _ => return Err(STATUS_INVALID_PARAMETER),
@@ -873,9 +828,7 @@ pub fn freeze_transactions_svc(
         LowPart: 17,
         HighPart: 0,
     };
-    if rq.is_user()
-        && crate::se::access::SeSinglePrivilegeCheck(SE_BACKUP_PRIVILEGE, rq.raw_mode()) == 0
-    {
+    if rq.is_user() && !crate::se::access::has_privilege(SE_BACKUP_PRIVILEGE, rq) {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
     let thaw_opt = thaw_timeout.read_opt()?;
@@ -889,9 +842,7 @@ pub(crate) fn thaw_transactions(rq: &Requestor<'_>) -> Result<NTSTATUS, NTSTATUS
         LowPart: 17,
         HighPart: 0,
     };
-    if rq.is_user()
-        && crate::se::access::SeSinglePrivilegeCheck(SE_BACKUP_PRIVILEGE, rq.raw_mode()) == 0
-    {
+    if rq.is_user() && !crate::se::access::has_privilege(SE_BACKUP_PRIVILEGE, rq) {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
     Ok(super::thaw_transactions())
@@ -912,10 +863,10 @@ pub fn create_enlistment(
     notification_mask: u32,
     enlistment_key: UserVa,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let rm_body = ref_handle::<ResourceManager>(rq, rm_handle, RESOURCEMANAGER_ENLIST)?;
-    let tx_body = ref_handle::<Transaction>(rq, tx_handle, TRANSACTION_ENLIST)?;
+    let rm_body = ref_handle::<ResourceManager, RmEnlist>(rq, rm_handle)?;
+    let tx_body = ref_handle::<Transaction, TxEnlist>(rq, tx_handle)?;
     let oa = object_attributes.capture_oa()?;
-    let h = create_enlistment_handle(
+    let pending = create_enlistment_handle(
         &rm_body,
         &tx_body,
         desired_access,
@@ -923,14 +874,11 @@ pub fn create_enlistment(
         create_options,
         notification_mask,
         enlistment_key.addr(),
-        rq.raw_mode(),
+        rq,
     )?;
     drop(tx_body);
     drop(rm_body);
-    if let Err(wst) = en_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-        return Err(wst);
-    }
+    pending.publish_to(en_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -943,7 +891,7 @@ pub fn open_enlistment(
     en_guid: UserIn<'_, GUID>,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let rm_body = ref_handle::<ResourceManager>(rq, rm_handle, 0)?;
+    let rm_body = ref_handle::<ResourceManager, handle::NoAccess>(rq, rm_handle)?;
     let guid = en_guid.read_opt()?.ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
     let oa_attrs = object_attributes
         .capture_oa()?
@@ -965,7 +913,7 @@ pub fn query_information_enlistment(
 ) -> Result<NTSTATUS, NTSTATUS> {
     const EN_BASIC_INFO: u32 = 0;
     const EN_RECOVERY_INFO: u32 = 1;
-    let en = ref_handle::<Enlistment>(rq, en_handle, ENLISTMENT_QUERY_INFORMATION)?;
+    let en = ref_handle::<Enlistment, EnQueryInfo>(rq, en_handle)?;
     let mut payload = Vec::new();
     match info_class {
         EN_BASIC_INFO => {
@@ -993,7 +941,7 @@ pub fn set_information_enlistment(
     info_len: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
     const EN_RECOVERY_INFO: u32 = 1;
-    let body = ref_handle::<Enlistment>(rq, en_handle, ENLISTMENT_SET_INFORMATION)?;
+    let body = ref_handle::<Enlistment, EnSetInfo>(rq, en_handle)?;
     match info_class {
         EN_RECOVERY_INFO => {
             if info_buf.is_null() || info_len > 64 * 1024 {
@@ -1009,15 +957,14 @@ pub fn set_information_enlistment(
 
 /// Shared helper for `Nt{PrePrepare,Prepare,Commit,Rollback}Complete`,
 /// `NtRollbackEnlistment`, and `NtReadOnlyEnlistment`.
-fn enlistment_handle_op(
+fn enlistment_handle_op<R: handle::Right<Enlistment>>(
     rq: &Requestor<'_>,
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
-    desired_access: u32,
     op: EnlistmentOp,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let clk_opt = tm_virtual_clock.read_opt()?;
-    let body = ref_handle::<Enlistment>(rq, en_handle, desired_access)?;
+    let body = ref_handle::<Enlistment, R>(rq, en_handle)?;
     Ok(ke::seh::drop_on_unwind(body, |body| {
         body.complete(op, clk_opt)
     }))
@@ -1029,11 +976,10 @@ pub fn pre_prepare_complete(
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    enlistment_handle_op(
+    enlistment_handle_op::<EnSubordinateRights>(
         rq,
         en_handle,
         tm_virtual_clock,
-        ENLISTMENT_SUBORDINATE_RIGHTS,
         EnlistmentOp::PrePrepare,
     )
 }
@@ -1044,11 +990,10 @@ pub fn prepare_complete(
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    enlistment_handle_op(
+    enlistment_handle_op::<EnSubordinateRights>(
         rq,
         en_handle,
         tm_virtual_clock,
-        ENLISTMENT_SUBORDINATE_RIGHTS,
         EnlistmentOp::Prepare,
     )
 }
@@ -1059,11 +1004,10 @@ pub fn commit_complete(
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    enlistment_handle_op(
+    enlistment_handle_op::<EnSubordinateRights>(
         rq,
         en_handle,
         tm_virtual_clock,
-        ENLISTMENT_SUBORDINATE_RIGHTS,
         EnlistmentOp::Commit,
     )
 }
@@ -1074,11 +1018,10 @@ pub fn rollback_complete(
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    enlistment_handle_op(
+    enlistment_handle_op::<EnSubordinateRights>(
         rq,
         en_handle,
         tm_virtual_clock,
-        ENLISTMENT_SUBORDINATE_RIGHTS,
         EnlistmentOp::Rollback,
     )
 }
@@ -1089,11 +1032,10 @@ pub fn rollback_enlistment(
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    enlistment_handle_op(
+    enlistment_handle_op::<EnSubordinateRights>(
         rq,
         en_handle,
         tm_virtual_clock,
-        ENLISTMENT_SUBORDINATE_RIGHTS,
         EnlistmentOp::RollbackEnlistment,
     )
 }
@@ -1104,11 +1046,10 @@ pub fn read_only_enlistment(
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    enlistment_handle_op(
+    enlistment_handle_op::<EnSubordinateRights>(
         rq,
         en_handle,
         tm_virtual_clock,
-        ENLISTMENT_SUBORDINATE_RIGHTS,
         EnlistmentOp::ReadOnly,
     )
 }
@@ -1120,7 +1061,7 @@ pub fn single_phase_reject(
     en_handle: Handle,
     _tm_virtual_clock: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let _body = ref_handle::<Enlistment>(rq, en_handle, ENLISTMENT_SUBORDINATE_RIGHTS)?;
+    let _body = ref_handle::<Enlistment, EnSubordinateRights>(rq, en_handle)?;
     Err(STATUS_NOT_IMPLEMENTED)
 }
 
@@ -1130,7 +1071,7 @@ pub fn recover_enlistment(
     en_handle: Handle,
     _enlistment_key: UserVa,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let body = ref_handle::<Enlistment>(rq, en_handle, ENLISTMENT_RECOVER)?;
+    let body = ref_handle::<Enlistment, EnRecover>(rq, en_handle)?;
     Ok(ke::seh::drop_on_unwind(body, |body| body.request_outcome()))
 }
 
@@ -1141,7 +1082,7 @@ pub fn pre_prepare_enlistment(
     en_handle: Handle,
     _tm_virtual_clock: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let _body = ref_handle::<Enlistment>(rq, en_handle, ENLISTMENT_SUPERIOR_RIGHTS)?;
+    let _body = ref_handle::<Enlistment, EnSuperiorRights>(rq, en_handle)?;
     Err(STATUS_NOT_IMPLEMENTED)
 }
 
@@ -1152,7 +1093,7 @@ pub fn prepare_enlistment(
     en_handle: Handle,
     _tm_virtual_clock: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let _body = ref_handle::<Enlistment>(rq, en_handle, ENLISTMENT_SUPERIOR_RIGHTS)?;
+    let _body = ref_handle::<Enlistment, EnSuperiorRights>(rq, en_handle)?;
     Err(STATUS_NOT_IMPLEMENTED)
 }
 
@@ -1163,6 +1104,6 @@ pub fn commit_enlistment(
     en_handle: Handle,
     _tm_virtual_clock: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let _body = ref_handle::<Enlistment>(rq, en_handle, ENLISTMENT_SUPERIOR_RIGHTS)?;
+    let _body = ref_handle::<Enlistment, EnSuperiorRights>(rq, en_handle)?;
     Err(STATUS_NOT_IMPLEMENTED)
 }

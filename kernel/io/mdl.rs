@@ -1106,23 +1106,36 @@ pub unsafe extern "C" fn MmProbeAndLockSelectedPages(
     }
     // SAFETY: `mdl` checked non-null.
     let count = unsafe { pages(mdl) };
+    let seg_bytes = match count.checked_mul(core::mem::size_of::<u64>()) {
+        Some(n) => {
+            // SAFETY: `segment_array` has at least `count` entries; `UserInBuf`
+            // probes and fault-copies when `access_mode != KERNEL_MODE`.
+            match unsafe {
+                crate::svc::capture::UserInBuf::new_result(
+                    segment_array.cast::<u8>(),
+                    Ok(n),
+                    &crate::svc::capture::Requestor::from_mode(
+                        crate::svc::capture::PreviousMode::from_raw(access_mode),
+                    ),
+                )
+                .capture_all()
+            } {
+                Ok(b) => b,
+                Err(st) => raise_status(st),
+            }
+        }
+        None => raise_status(STATUS_INSUFFICIENT_RESOURCES),
+    };
     let mut segs = alloc::vec::Vec::new();
     if segs.try_reserve_exact(count).is_err() {
+        drop(seg_bytes);
         drop(segs);
         raise_status(STATUS_INSUFFICIENT_RESOURCES);
     }
-    for i in 0..count {
-        // SAFETY: `segment_array` has at least `count` entries; `capture::read`
-        // probes user pointers when `access_mode != KERNEL_MODE`.
-        let va = match unsafe { crate::svc::capture::read(segment_array.add(i), access_mode) } {
-            Ok(v) => v as usize,
-            Err(st) => {
-                drop(segs);
-                raise_status(st);
-            }
-        };
-        segs.push(va);
+    for chunk in seg_bytes.as_chunks::<8>().0 {
+        segs.push(u64::from_le_bytes(*chunk) as usize);
     }
+    drop(seg_bytes);
     // SAFETY: per caller contract; delegates to `probe_and_lock_scatter`.
     let res = unsafe { probe_and_lock_scatter(mdl, &segs, access_mode, operation) };
     // Drop `segs` before raising SEH so the `Vec` buffer never leaks on unwind.
@@ -1150,50 +1163,76 @@ pub unsafe extern "C" fn MmMapMdl(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per caller contract; `mdl` is a live built/locked MDL.
-    unsafe {
-        if (*mdl).MdlFlags & (MDL_PAGES_LOCKED | MDL_PARTIAL | MDL_SOURCE_IS_NONPAGED_POOL) == 0 {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let count = pages(mdl);
-        if count == 0 {
-            if let Some(cb) = callback {
-                cb(context, (*mdl).MappedSystemVa);
-            }
-            return STATUS_SUCCESS;
-        }
-        let cache_type = if protect & 0x200 != 0 {
-            0 // MmNonCached
-        } else if protect & 0x400 != 0 {
-            2 // MmWriteCombined
-        } else {
-            1 // MmCached
-        };
-        let cache = protect::cache_type(cache_type).unwrap_or(nk_mm::pt::Cache::Cached);
-        let write = protect & (0x04 | 0x08 | 0x40 | 0x80) != 0;
-        let prot = Prot {
-            write,
-            exec: false,
-            user: false,
-            cache,
-        };
-        let Some(va) = map::alloc_va(count) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
-        for i in 0..count {
+    let (flags, count, mapped_sys, byte_offset) = unsafe {
+        (
+            (*mdl).MdlFlags,
+            pages(mdl),
+            (*mdl).MappedSystemVa,
+            (*mdl).ByteOffset,
+        )
+    };
+    if flags & (MDL_PAGES_LOCKED | MDL_PARTIAL | MDL_SOURCE_IS_NONPAGED_POOL) == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let callback = crate::ke::seh::DriverFn::new(callback);
+    if count == 0 {
+        use crate::ke::seh::{DriverCall, Guard};
+        // SAFETY: per caller contract.
+        let _ = unsafe { callback.call((context, mapped_sys), &Guard::Nothing) };
+        return STATUS_SUCCESS;
+    }
+    let cache_type = if protect & 0x200 != 0 {
+        0 // MmNonCached
+    } else if protect & 0x400 != 0 {
+        2 // MmWriteCombined
+    } else {
+        1 // MmCached
+    };
+    let cache = protect::cache_type(cache_type).unwrap_or(nk_mm::pt::Cache::Cached);
+    let write = protect & (0x04 | 0x08 | 0x40 | 0x80) != 0;
+    let prot = Prot {
+        write,
+        exec: false,
+        user: false,
+        cache,
+    };
+    let Some(va) = map::alloc_va(count) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    for i in 0..count {
+        // SAFETY: `mdl` has `count` locked PFNs; `va + i*PAGE_SIZE` is freshly allocated.
+        let ok = unsafe {
             let pa = pfns(mdl).add(i).read() * PAGE_SIZE as u64;
-            if map::map(va + (i * PAGE_SIZE) as u64, pa, 1, prot).is_err() {
+            map::map(va + (i * PAGE_SIZE) as u64, pa, 1, prot).is_ok()
+        };
+        if !ok {
+            // SAFETY: unmap the `i` pages mapped above and release `va`.
+            unsafe {
                 map::unmap(va, i);
                 map::free_va(va, count);
-                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    let mapped_va = (va + u64::from(byte_offset)) as *mut c_void;
+    struct TempMapGuard {
+        va: u64,
+        count: usize,
+    }
+    impl Drop for TempMapGuard {
+        fn drop(&mut self) {
+            // SAFETY: `va` and `count` were allocated and mapped by `MmMapMdl` above.
+            unsafe {
+                map::unmap(self.va, self.count);
+                map::free_va(self.va, self.count);
             }
         }
-        let mapped_va = (va + u64::from((*mdl).ByteOffset)) as *mut c_void;
-        if let Some(cb) = callback {
-            cb(context, mapped_va);
-        }
-        map::unmap(va, count);
-        map::free_va(va, count);
     }
+    crate::ke::seh::drop_on_unwind(TempMapGuard { va, count }, |_| {
+        use crate::ke::seh::{DriverCall, Guard};
+        // SAFETY: `mapped_va` stays mapped until `TempMapGuard::drop`.
+        let _ = unsafe { callback.call((context, mapped_va), &Guard::Nothing) };
+    });
     STATUS_SUCCESS
 }
 

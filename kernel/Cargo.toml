@@ -8,15 +8,23 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[lib]
+name = "nkkernel"
+path = "main.rs"
+test = false
+bench = false
+doctest = false
+
 [[bin]]
 name = "nkkrnl"
-path = "main.rs"
+path = "bin.rs"
 test = false
 bench = false
 
 [features]
 default = ["selftest"]
 selftest = ["dep:nk-selftest", "dep:nk-oracle", "nk-disk/selftest"]
+unwind_audit = []
 
 [dependencies]
 nk-acpi = { path = "../lib/acpi" }

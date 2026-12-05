@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Host unit tests for `tools/unwind_audit.py`."""
+
+import pathlib
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import unwind_audit as ua
+
+
+class UnwindAuditTests(unittest.TestCase):
+    def test_state_for_picks_last_entry_at_or_below_pc(self):
+        fi = {"ip2state": [(0x100, -1), (0x120, 0), (0x140, 1), (0x160, -1)]}
+        self.assertEqual(ua.state_for(fi, 0x0F0), -1)
+        self.assertEqual(ua.state_for(fi, 0x100), -1)
+        self.assertEqual(ua.state_for(fi, 0x120), 0)
+        self.assertEqual(ua.state_for(fi, 0x138), 0)
+        self.assertEqual(ua.state_for(fi, 0x140), 1)
+        self.assertEqual(ua.state_for(fi, 0x15F), 1)
+        self.assertEqual(ua.state_for(fi, 0x160), -1)
+
+    def test_normalize_symbol_is_invariant_across_crate_hashes(self):
+        s1 = "_RNvNtNtCs4li8ZmIzc22_8nkkernel2po7thermal22PoDeleteThermalRequest"
+        s2 = "_RNvNtNtCs7bCdEfGhIjK_8nkkernel2po7thermal22PoDeleteThermalRequest"
+        self.assertEqual(ua.normalize_symbol(s1), "po::thermal::PoDeleteThermalRequest")
+        self.assertEqual(ua.normalize_symbol(s1), ua.normalize_symbol(s2))
+        self.assertEqual(ua.normalize_symbol("nk_guarded_call"), "nk_guarded_call")
+
+        # Generic `drop_on_unwind::run` instantiation with differing crate hashes
+        # for `nkkernel`, `alloc`, and `nk_ntabi` must produce identical output
+        # containing zero crate-hash fragments.
+        g1 = (
+            "_RINvNvNtNtCs4li8ZmIzc22_8nkkernel2ke3seh14drop_on_unwind3run"
+            "TNtNtCseRnkzYwpB8X_5alloc3vec3VecPtNtNtCs11111111111_8nk_ntabi2io3IRP"
+            "ENCNvNtNtB8_5fsrtl6oplock19check_or_break_impls_0lEB8_"
+        )
+        g2 = (
+            "_RINvNvNtNtCs9z8y7x6w5v4_8nkkernel2ke3seh14drop_on_unwind3run"
+            "TNtNtCs5aBbCcDdEeF_5alloc3vec3VecPtNtNtCs22222222222_8nk_ntabi2io3IRP"
+            "ENCNvNtNtB8_5fsrtl6oplock19check_or_break_impls_0lEB8_"
+        )
+        norm1 = ua.normalize_symbol(g1)
+        norm2 = ua.normalize_symbol(g2)
+        self.assertEqual(norm1, norm2)
+        self.assertEqual(
+            norm1,
+            "ke::seh::drop_on_unwind::run::<(alloc::vec::Vec, *const u16, nk_ntabi::io::IRP), fsrtl::oplock::check_or_break_impl::{closure#1}, i32>",
+        )
+        # Inherent impl methods preserve their full receiver type path.
+        m = "_RNvMsr_NtNtCs4li8ZmIzc22_8nkkernel2ob6handleNtB5_13PendingHandle10reserve_in"
+        self.assertEqual(ua.normalize_symbol(m), "<ob::handle::PendingHandle>::reserve_in")
+        # GNU `c++filt` disambiguators/const types and `llvm-cxxfilt` clone
+        # suffixes normalize identically.
+        self.assertEqual(
+            ua.normalize_demangled(
+                "<nkkernel[3297329a3bd8a7d8]::foo::Bar<[u8; 16: usize]>>::baz (.llvm.42)"
+            ),
+            "<foo::Bar<[u8; 16]>>::baz",
+        )
+        # If both `llvm-cxxfilt` and `c++filt` are installed, verify parity.
+        if shutil.which("llvm-cxxfilt") and shutil.which("c++filt"):
+            for sym in (s1, s2, g1, g2, m):
+                d_llvm = ua.demangle_batch([sym], demangler="llvm-cxxfilt")
+                d_gnu = ua.demangle_batch([sym], demangler="c++filt")
+                self.assertEqual(
+                    ua.normalize_symbol(sym, d_llvm),
+                    ua.normalize_symbol(sym, d_gnu),
+                )
+
+    def test_judge_allowlist_reports_unexpected_and_stale(self):
+        found = {"a::foo", "b::bar"}
+        allowed = {"b::bar", "c::stale"}
+        unexpected, stale = ua.judge_allowlist(found, allowed)
+        self.assertEqual(unexpected, ["a::foo"])
+        self.assertEqual(stale, ["c::stale"])
+
+    def test_allowlist_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "allow.toml"
+            ua.write_allowlist(path, ["z::last", "a::first"])
+            self.assertEqual(ua.load_allowlist(path), {"a::first", "z::last"})
+
+    def test_wrapper_regex_excludes_outer_wrapper_but_not_run_or_undo(self):
+        self.assertIsNotNone(ua.WRAPPER_RE.search("ke::seh::drop_on_unwind"))
+        self.assertIsNotNone(ua.WRAPPER_RE.search("ke::seh::drop_on_unwind::<Foo, Bar>"))
+        self.assertIsNotNone(ua.WRAPPER_RE.search("ke::seh::with_undo::<Foo>"))
+        self.assertIsNotNone(ua.WRAPPER_RE.search("ke::seh::system_service::<Foo>"))
+        self.assertIsNone(
+            ua.WRAPPER_RE.search(
+                "ke::seh::drop_on_unwind::run::<Foo, fsrtl::oplock::check_or_break_impl::{closure#0}>"
+            )
+        )
+        self.assertIsNone(
+            ua.WRAPPER_RE.search("ke::seh::drop_on_unwind::undo::<ob::handle::DrainedEntries>")
+        )
+        self.assertIsNone(ua.WRAPPER_RE.search("ke::seh::with_undo::run::<io::driver>"))
+        self.assertIsNone(ua.WRAPPER_RE.search("ke::seh::system_service::run::<svc>"))
+        self.assertIsNone(ua.WRAPPER_RE.search("ke::seh::drop_on_unwind_helper"))
+
+    def test_funcinfo_and_abort_pad_validation(self):
+        pcu = {0x1000, 0x1020}
+        self.assertTrue(ua.is_abort_pad_targets({0x1000}, pcu, 0x20))
+        # A catch funclet calling anything outside `panic_*unwind` is rejected.
+        self.assertFalse(ua.is_abort_pad_targets({0x1000, 0x2000}, pcu, 0x20))
+        self.assertFalse(ua.is_abort_pad_targets(set(), pcu, 0x10))
+        self.assertFalse(ua.is_abort_pad_targets({0x1000}, pcu, 0x40))
+        self.assertTrue(
+            ua.validate_funcinfo_header({"magic": ua.FH3_MAGIC, "es_types": 0})
+        )
+        self.assertFalse(
+            ua.validate_funcinfo_header({"magic": 0x19930521, "es_types": 0})
+        )
+        self.assertFalse(
+            ua.validate_funcinfo_header({"magic": ua.FH3_MAGIC, "es_types": 0x40})
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

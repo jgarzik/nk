@@ -20,10 +20,9 @@ use core::ffi::c_void;
 use nk_cm::query::{self, Action, Entry, Query, QueryError, Reader, Table, Value};
 use nk_cm::{Error, Hive, KeyId};
 use nk_ntabi::cm::{
-    REG_EXPAND_SZ, REG_MULTI_SZ, REG_NONE, REG_SZ, RTL_QUERY_REGISTRY_ROUTINE,
-    RTL_QUERY_REGISTRY_TABLE, RTL_REGISTRY_ABSOLUTE, RTL_REGISTRY_CONTROL, RTL_REGISTRY_DEVICEMAP,
-    RTL_REGISTRY_HANDLE, RTL_REGISTRY_OPTIONAL, RTL_REGISTRY_SERVICES, RTL_REGISTRY_USER,
-    RTL_REGISTRY_WINDOWS_NT,
+    REG_EXPAND_SZ, REG_MULTI_SZ, REG_NONE, REG_SZ, RTL_QUERY_REGISTRY_TABLE, RTL_REGISTRY_ABSOLUTE,
+    RTL_REGISTRY_CONTROL, RTL_REGISTRY_DEVICEMAP, RTL_REGISTRY_HANDLE, RTL_REGISTRY_OPTIONAL,
+    RTL_REGISTRY_SERVICES, RTL_REGISTRY_USER, RTL_REGISTRY_WINDOWS_NT,
 };
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
@@ -311,31 +310,6 @@ struct RoutineCall {
     entry_context: *mut c_void,
 }
 
-/// Call a query routine. It takes six arguments and the guarded call
-/// passes four, so this is the function the guarded call calls: one
-/// frame of NK's own between the guard and the routine, which holds
-/// nothing and has an unwind entry like any other.
-///
-/// # Safety
-/// `call` is a `RoutineCall` of `work`'s, naming a table entry's
-/// routine and what it takes.
-unsafe extern "C" fn pass_on(call: *const RoutineCall) -> NTSTATUS {
-    // SAFETY: `work` passes a `RoutineCall` of its own, which names a
-    // table entry's routine and what such a routine takes.
-    unsafe {
-        let call = call.read();
-        let routine: RTL_QUERY_REGISTRY_ROUTINE = core::mem::transmute(call.routine);
-        routine(
-            call.name,
-            call.kind,
-            call.data,
-            call.length,
-            call.context,
-            call.entry_context,
-        )
-    }
-}
-
 /// A pool block for a routine to be lent a value in: the data, two
 /// zero bytes (a string stored without its terminator is terminated
 /// all the same), then the name and its terminator. Returns the block,
@@ -545,14 +519,21 @@ unsafe fn work(run: *mut Run, context: *mut c_void) -> NTSTATUS {
                     undo: release,
                     context: run.cast(),
                 };
-                // SAFETY: per the contract, the routine may be called;
-                // `pass_on` takes the one pointer. If the call is
-                // unwound the guard releases the run, and this frame
-                // and those above it in this file hold nothing else.
+                // SAFETY: per the contract, the routine may be called with its
+                // six arguments. If the call is unwound the guard releases the
+                // run, and this frame and those above it in this file hold
+                // nothing else.
                 let status = unsafe {
                     seh::call(
-                        pass_on as *const () as usize,
-                        [(&raw const call).addr(), 0, 0, 0],
+                        call.routine,
+                        &[
+                            call.name.addr(),
+                            call.kind as usize,
+                            call.data.addr(),
+                            call.length as usize,
+                            call.context.addr(),
+                            call.entry_context.addr(),
+                        ],
                         &guard,
                     )
                 } as NTSTATUS;
@@ -597,7 +578,15 @@ pub(super) unsafe fn relative(
     // A key that is called optional is opened like any other.
     let relative_to = relative_to & !RTL_REGISTRY_OPTIONAL;
     if by_handle(relative_to) {
-        return Ok((super::key_of_kernel(path.cast_mut().cast())?, Vec::new()));
+        // SAFETY: `Rtl*RegistryValue*` is a kernel-mode DDI.
+        let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+        return Ok((
+            super::key_of::<crate::ob::handle::NoAccess>(
+                &rq,
+                nk_ntabi::ob::Handle::from_raw(path.cast_mut().cast()),
+            )?,
+            Vec::new(),
+        ));
     }
     let prefix = match relative_to {
         RTL_REGISTRY_ABSOLUTE => "",

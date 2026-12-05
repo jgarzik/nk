@@ -1,7 +1,7 @@
 //! Services of Windows that NK does not have, where the routine's own
 //! contract has an answer for "not here": the answer is that one.
 
-use crate::ex::{license, shim};
+use crate::ex::shim;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::io::UNICODE_STRING;
@@ -25,13 +25,14 @@ fn licence_values() -> Result<(), &'static str> {
     let none = core::ptr::null_mut();
     // SAFETY: a counted string over a local; nothing is written.
     let status =
-        unsafe { license::ZwQueryLicenseValue(&raw const name, none, none.cast(), 0, none) };
+        unsafe { crate::svc::zw::ZwQueryLicenseValue(&raw const name, none, none.cast(), 0, none) };
     if status != STATUS_OBJECT_NAME_NOT_FOUND {
         return Err("a licence value NK does not hold was not reported as unknown");
     }
     // SAFETY: no string at all.
-    let status =
-        unsafe { license::ZwQueryLicenseValue(core::ptr::null(), none, none.cast(), 0, none) };
+    let status = unsafe {
+        crate::svc::zw::ZwQueryLicenseValue(core::ptr::null(), none, none.cast(), 0, none)
+    };
     if status != STATUS_INVALID_PARAMETER {
         return Err("a licence value without a name was not refused");
     }

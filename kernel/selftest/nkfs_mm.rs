@@ -216,6 +216,25 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
     // it starts zeroed.
     let overwrite = (|| {
         let src = [0xC3u8; 0x20];
+        // Guard-page and non-canonical addresses below kernel space must be
+        // rejected with `STATUS_ACCESS_VIOLATION`, not passed to kernel copy.
+        for bad in [
+            crate::mm::user::USER_PROBE_ADDRESS as usize,
+            0x0000_8000_0000_0000usize,
+        ] {
+            // SAFETY: negative test with non-user/non-kernel source address.
+            if unsafe {
+                cache::copy_to_cached_page(
+                    v + 0x30000,
+                    core::ptr::null::<u8>().wrapping_add(bad),
+                    0,
+                    8,
+                )
+            } != Err(nk_ntabi::status::STATUS_ACCESS_VIOLATION)
+            {
+                return Err("copy_to_cached_page accepted guard or non-canonical address");
+            }
+        }
         // SAFETY: a kernel buffer of that length.
         unsafe { cache::copy_to_cached_page(v + 0x30000, src.as_ptr(), 0x10, 0x20) }
             .map_err(|_| "copying to a cached page failed")?;
@@ -288,21 +307,21 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
     let touched = (|| {
         let mut bytes = [0u8; 8];
         let at = slot2.0 + 0x5000;
-        // SAFETY: a kernel buffer and a page of a mapped view; the copy
-        // turns a fault it cannot resolve into an error.
-        unsafe { crate::mm::user::copy(bytes.as_mut_ptr(), at as *const u8, 8) }
-            .map_err(|_| "touching a page of a view faulted")?;
+        // SAFETY: `at` is a mapped cache view page; touching it faults it in
+        // via `mm::fault::page_fault`.
+        unsafe { core::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), 8) };
         if bytes != core::array::from_fn::<u8, 8, _>(|i| nkfs::pattern(VIEW + 0x5000 + i)) {
             return Err("a touched page does not hold the file's bytes");
         }
         one_read(&nkfs::take_log(), (VIEW + 0x5000) as u64, 16)?;
         nkfs::fail_read_at(Some((VIEW + 0x30000) as u64));
-        // SAFETY: as above.
-        let failed = unsafe {
-            crate::mm::user::copy(bytes.as_mut_ptr(), (slot2.0 + 0x30000) as *const u8, 8)
-        };
+        let failed = super::except::raises(
+            crate::arch::seh_test::nk_seh_read,
+            slot2.0 + 0x30000,
+            crate::ke::seh::STATUS_IN_PAGE_ERROR,
+        );
         nkfs::fail_read_at(None);
-        if failed.is_ok() || nkfs::take_log().len() != 1 {
+        if failed.is_err() || nkfs::take_log().len() != 1 {
             return Err("a touch whose read failed did not fault");
         }
         // SAFETY: an MDL over two resident pages of the view, locked

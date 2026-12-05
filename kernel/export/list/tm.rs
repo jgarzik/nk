@@ -2,7 +2,7 @@
 
 use super::super::{Export, NT, State};
 use crate::ob::object;
-use crate::svc::zw;
+use crate::svc::zw_export as zw;
 use crate::tm;
 
 pub(in crate::export) static EXPORTS: &[Export] = &[

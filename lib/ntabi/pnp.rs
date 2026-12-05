@@ -14,6 +14,7 @@
 //! the kernel's symbols, so their offsets are the header's, stated in
 //! the tests below.
 
+use crate::DriverFn;
 use crate::io::{DEVICE_OBJECT, PVOID, UNICODE_STRING};
 use core::ffi::c_void;
 
@@ -315,8 +316,8 @@ pub struct INTERFACE {
     pub Size: u16,
     pub Version: u16,
     pub Context: PVOID,
-    pub InterfaceReference: Option<unsafe extern "C" fn(*mut c_void)>,
-    pub InterfaceDereference: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub InterfaceReference: DriverFn<unsafe extern "C" fn(*mut c_void)>,
+    pub InterfaceDereference: DriverFn<unsafe extern "C" fn(*mut c_void)>,
 }
 
 /// [`BUS_INTERFACE_STANDARD`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_bus_interface_standard):

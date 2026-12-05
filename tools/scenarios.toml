@@ -760,6 +760,37 @@ cmdline = "test=neg.create-not-completed"
 expect = "bugcheck"
 match = "BUGCHECK: a driver's dispatch routine at ntoskrnl.exe\\+0x[0-9a-f]+ returned 0x0 for a create request it had not completed"
 
+[x86_64-neg-smap-violation]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/arch/x86_64/", "kernel/mm/user.rs", "kernel/selftest/neg.rs"]
+cmdline = "test=neg.smap-violation"
+expect = "bugcheck"
+match = "BUGCHECK: SMAP violation: kernel access to user address 0x00007ffffffec000"
+
+[aarch64-neg-smap-violation]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.smap-violation"
+expect = "bugcheck"
+match = "BUGCHECK: PAN violation: kernel access to user address 0x00007ffffffec000"
+
+[x86_64-neg-seh-undo-blessing]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/ke/seh.rs", "kernel/selftest/neg.rs"]
+cmdline = "test=neg.seh-undo-blessing"
+expect = "bugcheck"
+match = "BUGCHECK: seh::drop_on_unwind"
+
+[x86_64-neg-seh-raise-guard]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/ke/seh.rs", "kernel/selftest/neg.rs"]
+cmdline = "test=neg.seh-raise-guard"
+expect = "bugcheck"
+match = "BUGCHECK: seh::raise"
+
 [x86_64-neg-breakpoint]
 arch = "x86_64"
 tier = "gate"
@@ -1517,6 +1548,7 @@ serial2 = true
 [x86_64-user-nkt]
 arch = "x86_64"
 tier = "gate"
+tcg_no_smap = true
 paths = ["kernel/arch/x86_64/", "kernel/mm/", "kernel/ps/", "kernel/ke/", "kernel/ex/tp.rs", "kernel/io/completion.rs", "kernel/svc/", "kernel/selftest/user.rs", "user/"]
 cmdline = "test=user.nkt"
 registry = ["storage", "volumes", "mount", "fat"]
@@ -1732,6 +1764,7 @@ disk_expect = "smss-hive"
 arch = "x86_64"
 tier = "gate"
 kernel = "os"
+tcg_no_smap = true
 expect = "os-boot"
 paths = [
     "kernel/main.rs",
@@ -1759,6 +1792,7 @@ disk_expect = "sys-clean"
 [x86_64-win32-cmd]
 arch = "x86_64"
 tier = "gate"
+tcg_no_smap = true
 paths = [
     "kernel/",
     "lib/",
@@ -1873,6 +1907,7 @@ disk_expect = "sys-clean"
 [x86_64-win32-gui]
 arch = "x86_64"
 tier = "gate"
+tcg_no_smap = true
 paths = [
     "kernel/",
     "lib/",
@@ -1904,6 +1939,7 @@ memory = "1536M"
 [x86_64-win32-console]
 arch = "x86_64"
 tier = "gate"
+tcg_no_smap = true
 paths = [
     "kernel/",
     "lib/",
@@ -2167,6 +2203,7 @@ disk_expect = "fat-written"
 arch = "x86_64"
 tier = "gate"
 kernel = "os"
+tcg_no_smap = true
 expect = "winpe-flat"
 allow_skip = "winpe"
 cmdline = "winpe=1"
@@ -2197,6 +2234,7 @@ paths = [
 arch = "x86_64"
 tier = "gate"
 kernel = "os"
+tcg_no_smap = true
 expect = "winpe-wim"
 allow_skip = "winpe"
 cmdline = "winpe=1"

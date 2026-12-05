@@ -460,10 +460,22 @@ pub unsafe fn copy_to_cached_page(
     }
     resolve(page as u64, Mode::NoRead)?;
     let dst = (page + offset_in_page as usize) as *mut u8;
-    // SAFETY: the page was just made valid in a view the caller holds;
-    // per the contract for `src`, whose faults the copy turns into an
-    // error.
-    unsafe { super::user::copy(dst, src, len as usize) }.map_err(|_| STATUS_ACCESS_VIOLATION)
+    let count = len as usize;
+    if (src.addr() as u64) < super::user::SYSTEM_RANGE_START {
+        let range =
+            super::user::UserRange::new(src.addr(), count).ok_or(STATUS_ACCESS_VIOLATION)?;
+        // SAFETY: the page was just made valid in a view the caller holds;
+        // `range` is a validated user range.
+        unsafe { super::user::copy_from_user_raw(dst, range) }.map_err(|_| STATUS_ACCESS_VIOLATION)
+    } else {
+        src.addr()
+            .checked_add(count)
+            .ok_or(STATUS_ACCESS_VIOLATION)?;
+        // SAFETY: the page was just made valid in a view the caller holds;
+        // `src` is a non-wrapping readable kernel range per caller contract.
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, count) };
+        Ok(())
+    }
 }
 
 #[cfg(feature = "selftest")]
@@ -736,32 +748,34 @@ struct ReadList {
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn MmPrefetchPages(count: u32, lists: *const *const u8) -> NTSTATUS {
     for i in 0..count as usize {
-        // SAFETY: per the contract; each list is read field by field, its
-        // elements after the header.
-        unsafe {
-            let list = lists.add(i).read();
-            let header = list.cast::<ReadList>().read_unaligned();
-            let elements = list.add(size_of::<ReadList>()).cast::<u64>();
-            if header.is_image != 0 {
-                let Some(img) = section::clone_image_backing(header.file) else {
-                    return STATUS_INVALID_PARAMETER_2;
-                };
-                for e in 0..header.entries as usize {
-                    let offset = elements.add(e).read_unaligned();
-                    img.prefetch_page((offset / PAGE_SIZE as u64) as usize);
-                }
-                continue;
-            }
-            let s = match section::existing_section(header.file) {
-                Some(Ok(s)) => s,
-                Some(Err(status)) => return status,
-                None => return STATUS_INVALID_PARAMETER_2,
+        // SAFETY: `lists` holds `count` valid read-list pointers per caller contract.
+        let list = unsafe { lists.add(i).read() };
+        // SAFETY: each read list begins with a `ReadList` header.
+        let header = unsafe { list.cast::<ReadList>().read_unaligned() };
+        // SAFETY: elements immediately follow the `ReadList` header.
+        let elements = unsafe { list.add(size_of::<ReadList>()) }.cast::<u64>();
+        if header.is_image != 0 {
+            // SAFETY: `header.file` is a live file object per caller contract.
+            let Some(img) = (unsafe { section::clone_image_backing(header.file) }) else {
+                return STATUS_INVALID_PARAMETER_2;
             };
             for e in 0..header.entries as usize {
-                let offset = elements.add(e).read_unaligned();
-                if let Ok(p) = prefetch_for_cc(&s, offset, PAGE_SIZE as u32, 0) {
-                    let _ = wait_prefetch(p);
-                }
+                // SAFETY: `elements` holds `header.entries` valid `u64` offsets.
+                let offset = unsafe { elements.add(e).read_unaligned() };
+                img.prefetch_page((offset / PAGE_SIZE as u64) as usize);
+            }
+            continue;
+        }
+        let s = match section::existing_section(header.file) {
+            Some(Ok(s)) => s,
+            Some(Err(status)) => return status,
+            None => return STATUS_INVALID_PARAMETER_2,
+        };
+        for e in 0..header.entries as usize {
+            // SAFETY: `elements` holds `header.entries` valid `u64` offsets.
+            let offset = unsafe { elements.add(e).read_unaligned() };
+            if let Ok(p) = prefetch_for_cc(&s, offset, PAGE_SIZE as u32, 0) {
+                let _ = wait_prefetch(p);
             }
         }
     }

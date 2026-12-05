@@ -64,7 +64,7 @@ pub fn init() -> Result<(), &'static str> {
         unsafe {
             let table = &raw mut (*object).MajorFunction;
             let set = |major: u8, routine: DRIVER_DISPATCH| {
-                (*table)[usize::from(major)] = Some(routine);
+                (*table)[usize::from(major)] = crate::ke::seh::DriverFn::some(routine);
             };
             set(IRP_MJ_CREATE, create);
             set(IRP_MJ_CLEANUP, cleanup);
@@ -587,7 +587,7 @@ unsafe extern "C" fn pass_down(volume: *mut DEVICE_OBJECT, request: *mut IRP) ->
         (*next).Control = 0;
         (*next).Parameters = (*current).Parameters;
         (*next).FileObject = (*current).FileObject;
-        (*next).CompletionRoutine = None;
+        (*next).CompletionRoutine = crate::ke::seh::DriverFn::NULL;
         (*next).Context = core::ptr::null_mut();
         irp::IofCallDriver((*vcb).target, request)
     }

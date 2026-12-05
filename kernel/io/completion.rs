@@ -4,6 +4,7 @@
 
 #![allow(non_snake_case)]
 
+use crate::ke::seh::{self, DriverCall, DriverFn, Guard};
 use crate::ke::spinlock::{Rank, SpinLock};
 use crate::ke::wait;
 use crate::ob::{self, handle, object};
@@ -107,8 +108,8 @@ unsafe fn finish_mini_packet(mini_packet: usize) {
         let cb = (*mp).MiniPacketCallback;
         let ctx = (*mp).Context;
         let alloc = (*mp).Allocated;
-        if let Some(callback) = cb {
-            callback(mp, ctx);
+        if cb.is_some() {
+            let _ = cb.call((mp, ctx), &Guard::Nothing);
         } else if alloc != 0 {
             let _ = crate::mm::pool::free(mp.cast());
         }
@@ -143,6 +144,11 @@ unsafe impl object::TypedBody for IoCompletion {
 // `SpinLock`, and `concurrency` is immutable after initialization.
 unsafe impl object::SafeBody for IoCompletion {}
 
+crate::define_right!(IoCompletion =>
+    pub struct IoCompletionQueryState = IO_COMPLETION_QUERY_STATE;
+    pub struct IoCompletionModifyState = IO_COMPLETION_MODIFY_STATE;
+);
+
 /// `IO_COMPLETION_TYPE`'s delete procedure.
 ///
 /// # Safety
@@ -152,9 +158,11 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
     // SAFETY: per the contract; exclusive access during deletion.
     unsafe {
         let drained: alloc::vec::Vec<Packet> = (*iocp).queue.lock().packets.drain(..).collect();
-        for pkt in drained {
-            finish_mini_packet(pkt.mini_packet);
-        }
+        seh::drop_on_unwind(drained.into_iter(), |iter| {
+            for pkt in iter {
+                finish_mini_packet(pkt.mini_packet);
+            }
+        });
         core::ptr::drop_in_place(iocp);
     }
 }
@@ -309,10 +317,12 @@ impl IoCompletion {
                 unsafe { wait::KeSetEvent(self.ready.as_ptr(), 0, 0) };
             }
         }
-        for mp in minis {
-            // SAFETY: `mp` came from `post_with_mini` and is finished outside the queue lock.
-            unsafe { finish_mini_packet(mp) };
-        }
+        seh::drop_on_unwind(minis.into_iter(), |iter| {
+            for mp in iter {
+                // SAFETY: `mp` came from `post_with_mini` and is finished outside the queue lock.
+                unsafe { finish_mini_packet(mp) };
+            }
+        });
         n
     }
 
@@ -324,7 +334,7 @@ impl IoCompletion {
         out: &mut [FileIoCompletionInformation],
         timeout: Option<i64>,
         alertable: bool,
-        mode: i8,
+        mode: crate::svc::capture::PreviousMode,
     ) -> Result<usize, NTSTATUS> {
         if out.is_empty() {
             return Err(STATUS_INVALID_PARAMETER);
@@ -363,7 +373,6 @@ pub(crate) fn create_io_completion(
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     number_of_concurrent_threads: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes.capture_oa()?;
     let (root, name, attrs) = match oa.as_ref() {
         Some(a) => (
@@ -377,7 +386,7 @@ pub(crate) fn create_io_completion(
         oa.as_ref(),
         false,
         &object::IO_COMPLETION_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     )?;
     let held = IoCompletion::create(&name, number_of_concurrent_threads)
         .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
@@ -388,10 +397,10 @@ pub(crate) fn create_io_completion(
     }
 
     let inserted = if !name.is_empty() {
-        let start = ob::resolve_namespace_root(root, false, mode)?;
+        let start = ob::resolve_namespace_root(root, false, rq)?;
         let permanent = (attrs & OBJ_PERMANENT) != 0;
         let open_if = (attrs & OBJ_OPENIF) != 0;
-        ob::insert_named_typed(start.as_ref(), &name, held, permanent, open_if, mode)?
+        ob::insert_named_typed(start.as_ref(), &name, held, permanent, open_if, rq)?
     } else {
         ob::Inserted::Created(held)
     };
@@ -401,8 +410,8 @@ pub(crate) fn create_io_completion(
         rq,
         (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
     )?;
-    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
-    let h = handle::open_typed(
+    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
+    let pending = handle::PendingHandle::reserve_typed(
         &target_ref,
         granted,
         Attributes {
@@ -411,10 +420,7 @@ pub(crate) fn create_io_completion(
         },
         kernel_handle,
     )?;
-    if let Err(st) = io_completion_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-        return Err(st);
-    }
+    pending.publish_to(io_completion_handle)?;
     Ok(if existed {
         STATUS_OBJECT_NAME_EXISTS
     } else {
@@ -429,7 +435,6 @@ pub(crate) fn open_io_completion(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -440,9 +445,9 @@ pub(crate) fn open_io_completion(
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
     let (found, granted) =
-        ob::open_by_name_typed::<IoCompletion>(root, &name, oa_attrs, desired_access, mode)?;
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
-    let h = handle::open_typed(
+        ob::open_by_name_typed::<IoCompletion>(root, &name, oa_attrs, desired_access, rq)?;
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
+    let pending = handle::PendingHandle::reserve_typed(
         &found,
         granted,
         Attributes {
@@ -451,10 +456,7 @@ pub(crate) fn open_io_completion(
         },
         kernel_handle,
     )?;
-    if let Err(st) = io_completion_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-        return Err(st);
-    }
+    pending.publish_to(io_completion_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -467,11 +469,7 @@ pub(crate) fn set_io_completion(
     io_status: NTSTATUS,
     io_status_information: usize,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (held, _) = handle::reference_typed::<IoCompletion>(
-        io_completion_handle,
-        IO_COMPLETION_MODIFY_STATE,
-        rq.handle_mode(),
-    )?;
+    let held = handle::lookup::<IoCompletion, IoCompletionModifyState>(io_completion_handle, rq)?;
     Ok(held.post(
         key_context.addr(),
         apc_context.addr(),
@@ -517,11 +515,7 @@ pub(crate) fn query_io_completion(
     if length < 4 {
         return Err(STATUS_INFO_LENGTH_MISMATCH);
     }
-    let (held, _) = handle::reference_typed::<IoCompletion>(
-        io_completion_handle,
-        IO_COMPLETION_QUERY_STATE,
-        rq.handle_mode(),
-    )?;
+    let held = handle::lookup::<IoCompletion, IoCompletionQueryState>(io_completion_handle, rq)?;
     let d = held.depth();
     information.write(d)?;
     Ok(STATUS_SUCCESS)
@@ -537,13 +531,9 @@ pub(crate) fn remove_io_completion(
     timeout: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let timeout_val = timeout.read_opt()?;
-    let (held, _) = handle::reference_typed::<IoCompletion>(
-        io_completion_handle,
-        IO_COMPLETION_MODIFY_STATE,
-        rq.handle_mode(),
-    )?;
+    let held = handle::lookup::<IoCompletion, IoCompletionModifyState>(io_completion_handle, rq)?;
     let mut entry = [FileIoCompletionInformation::ZERO];
-    held.remove_ex(&mut entry, timeout_val, false, rq.raw_mode())?;
+    held.remove_ex(&mut entry, timeout_val, false, rq.mode())?;
     key_context.write(entry[0].key_context)?;
     apc_context.write(entry[0].apc_context)?;
     io_status_block.write_iosb(IO_STATUS_BLOCK {
@@ -568,17 +558,13 @@ pub(crate) fn remove_io_completion_ex(
     }
     let capped = (count as usize).min(64);
     let timeout_val = timeout.read_opt()?;
-    let (held, _) = handle::reference_typed::<IoCompletion>(
-        io_completion_handle,
-        IO_COMPLETION_MODIFY_STATE,
-        rq.handle_mode(),
-    )?;
+    let held = handle::lookup::<IoCompletion, IoCompletionModifyState>(io_completion_handle, rq)?;
     let mut entries = [FileIoCompletionInformation::ZERO; 64];
     let n = held.remove_ex(
         &mut entries[..capped],
         timeout_val,
         alertable != 0,
-        rq.raw_mode(),
+        rq.mode(),
     )?;
     let src = FileIoCompletionInformation::as_bytes_slice(&entries[..n]);
     io_completion_information.copy_from_slice(src)?;
@@ -683,7 +669,7 @@ pub extern "C" fn IoAllocateMiniCompletionPacket(
     // SAFETY: `mp` is fresh zeroed pool storage of exact `IO_MINI_COMPLETION_PACKET_USER` size.
     unsafe {
         (*mp).PacketType = IO_MINI_COMPLETION_PACKET_TYPE;
-        (*mp).MiniPacketCallback = callback;
+        (*mp).MiniPacketCallback = DriverFn::new(callback);
         (*mp).Context = context;
         (*mp).Allocated = 1;
     }
@@ -706,7 +692,7 @@ pub unsafe extern "C" fn IoInitializeMiniCompletionPacket(
     // SAFETY: per the contract.
     unsafe {
         (*mini_packet).PacketType = IO_MINI_COMPLETION_PACKET_TYPE;
-        (*mini_packet).MiniPacketCallback = callback;
+        (*mini_packet).MiniPacketCallback = DriverFn::new(callback);
         (*mini_packet).Context = context;
         (*mini_packet).Allocated = 0;
     }
@@ -725,7 +711,7 @@ pub unsafe extern "C" fn IoFreeMiniCompletionPacket(
     }
     // SAFETY: per the contract.
     unsafe {
-        (*mini_packet).MiniPacketCallback = None;
+        (*mini_packet).MiniPacketCallback = DriverFn::NULL;
         if (*mini_packet).Allocated != 0 {
             let _ = crate::mm::pool::free(mini_packet.cast());
         }

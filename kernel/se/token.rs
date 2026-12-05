@@ -147,6 +147,18 @@ unsafe impl object::TypedBody for TokenBody {
     const TYPE: &'static object::ObjectType = &object::TOKEN_TYPE;
 }
 
+crate::define_right!(TokenBody =>
+    pub struct TokenAssignPrimary = 0x0001;
+    pub struct TokenDuplicate = 0x0002;
+    pub struct TokenImpersonate = 0x0004;
+    pub struct TokenQuery = 0x0008;
+    pub struct TokenQuerySource = 0x0010;
+    pub struct TokenAdjustPrivileges = 0x0020;
+    pub struct TokenAdjustGroups = 0x0040;
+    pub struct TokenAdjustDefault = 0x0080;
+    pub struct TokenAdjustSessionId = 0x0100;
+);
+
 // SAFETY: `TokenBody` is `Sync` and never mutated without interior synchronization:
 // `magic` and `token` are immutable after `create_typed`; mutable scalar fields
 // use atomics; `defaults` (including `group_attrs`) is guarded by a `SpinLock`;
@@ -280,39 +292,25 @@ pub(super) const FILTER_VALID_FLAGS: u32 = FILTER_DISABLE_MAX_PRIVILEGE
 /// [`SeFilterToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sefiltertoken):
 /// create a restricted copy of `existing_token` (disabling requested SIDs when
 /// `sids_to_disable` is provided) and return a referenced pointer in `*new_token`.
-///
-/// Shared capture+filter helper for [`SeFilterToken`] (`KernelMode`) and
-/// `NtFilterToken` (`PreviousMode`), eliminating policy drift and TOCTOU
-/// double-fetches via `se::capture_sid`.
-///
-/// # Safety
-/// Optional list pointers satisfy `mode`.
-unsafe fn filter_token_core(
+fn filter_token_core(
     existing_token: &TokenBody,
     flags: u32,
-    sids_to_disable: *const c_void,
-    privileges_to_delete: *const c_void,
-    restricted_sids: *const c_void,
-    mode: i8,
+    sids_to_disable: crate::svc::capture::UserCounted<'_, crate::svc::capture::TokenGroupsSpec>,
+    privileges_to_delete: crate::svc::capture::UserCounted<
+        '_,
+        crate::svc::capture::TokenPrivilegesSpec,
+    >,
+    restricted_sids: crate::svc::capture::UserCounted<'_, crate::svc::capture::TokenGroupsSpec>,
 ) -> Result<object::ObRef<TokenBody>, NTSTATUS> {
     if (flags & !FILTER_VALID_FLAGS) != 0 {
         return Err(STATUS_INVALID_PARAMETER);
     }
     let mut restricted_list: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
-    if !restricted_sids.is_null() {
-        // SAFETY: fault-protected read of `TOKEN_GROUPS.GroupCount`.
-        let count =
-            unsafe { crate::svc::capture::read(restricted_sids.cast::<u32>(), mode) }? as usize;
-        if count > 1024 {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        for i in 0..count {
-            let entry_ptr = restricted_sids.cast::<u8>().wrapping_add(8 + i * 16);
-            // SAFETY: fault-protected read of `SID_AND_ATTRIBUTES.Sid`.
-            let sid_raw = unsafe { crate::svc::capture::read(entry_ptr.cast::<usize>(), mode) }?;
-            let sid_ptr = core::ptr::with_exposed_provenance::<u8>(sid_raw);
-            // SAFETY: `se::capture_sid` probes, fallibly copies, and post-validates.
-            let sid = unsafe { super::capture_sid(sid_ptr, mode) }?;
+    if let Some(entries) = restricted_sids.capture_entries(1024)? {
+        for entry in entries {
+            let sid = entry
+                .nested_user_self_delimited(crate::svc::capture::fields::SID_AND_ATTRIBUTES_SID)
+                .capture_sid()?;
             if restricted_list.try_reserve(1).is_err() {
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
@@ -323,23 +321,14 @@ unsafe fn filter_token_core(
         return Err(STATUS_INVALID_PARAMETER);
     }
     let mut disable_list: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
-    if !sids_to_disable.is_null() {
-        // SAFETY: fault-protected read of `TOKEN_GROUPS.GroupCount`.
-        let count =
-            unsafe { crate::svc::capture::read(sids_to_disable.cast::<u32>(), mode) }? as usize;
-        if count > 1024 {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        for i in 0..count {
-            let entry_ptr = sids_to_disable.cast::<u8>().wrapping_add(8 + i * 16);
-            // SAFETY: fault-protected read of `SID_AND_ATTRIBUTES.Sid`.
-            let sid_raw = unsafe { crate::svc::capture::read(entry_ptr.cast::<usize>(), mode) }?;
-            let sid_ptr = core::ptr::with_exposed_provenance::<u8>(sid_raw);
-            if sid_ptr.is_null() {
+    if let Some(entries) = sids_to_disable.capture_entries(1024)? {
+        for entry in entries {
+            let sid_sd = entry
+                .nested_user_self_delimited(crate::svc::capture::fields::SID_AND_ATTRIBUTES_SID);
+            if sid_sd.is_null() {
                 continue;
             }
-            // SAFETY: `se::capture_sid` probes, fallibly copies, and post-validates.
-            let sid_bytes = unsafe { super::capture_sid(sid_ptr, mode) }?;
+            let sid_bytes = sid_sd.capture_sid()?;
             if disable_list.try_reserve(1).is_err() {
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
@@ -347,17 +336,10 @@ unsafe fn filter_token_core(
         }
     }
     let mut delete_privs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    if !privileges_to_delete.is_null() {
-        // SAFETY: fault-protected read of `TOKEN_PRIVILEGES.PrivilegeCount`.
-        let count = unsafe { crate::svc::capture::read(privileges_to_delete.cast::<u32>(), mode) }?
-            as usize;
-        if count > 1024 {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        for i in 0..count {
-            let entry_ptr = privileges_to_delete.cast::<u8>().wrapping_add(4 + i * 12);
-            // SAFETY: fault-protected read of `LUID` (`LowPart: u32, HighPart: i32`).
-            let luid = unsafe { crate::svc::capture::read(entry_ptr.cast::<u64>(), mode) }?;
+    if let Some(entries) = privileges_to_delete.capture_entries(1024)? {
+        for entry in entries {
+            let luid =
+                u64::from(entry.Luid.LowPart) | (u64::from(entry.Luid.HighPart as u32) << 32);
             if delete_privs.try_reserve(1).is_err() {
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
@@ -387,15 +369,15 @@ pub unsafe extern "C" fn SeFilterToken(
         return STATUS_INVALID_PARAMETER;
     };
     // SAFETY: `existing` is a verified `TOKEN_TYPE` body and `SeFilterToken`
-    // is a kernel-mode DDI.
+    // is a kernel-mode DDI whose optional list pointers satisfy `KernelMode`.
     let body = match unsafe {
+        let rq = crate::svc::capture::Requestor::kernel();
         filter_token_core(
             existing,
             flags,
-            sids_to_disable,
-            privileges_to_delete,
-            restricted_sids,
-            nk_ntabi::io::KERNEL_MODE,
+            crate::svc::capture::UserCounted::from_raw(sids_to_disable.cast(), &rq),
+            crate::svc::capture::UserCounted::from_raw(privileges_to_delete.cast(), &rq),
+            crate::svc::capture::UserCounted::from_raw(restricted_sids.cast(), &rq),
         )
     } {
         Ok(b) => b,

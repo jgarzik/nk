@@ -4,11 +4,12 @@
 use super::super::{TAG_FILE_NAME, device, irp, mount};
 use super::{
     IoError, IoResult, NK_FILE_EXT_MAGIC, NkFileExt, alloc_file_object, clear_file_flags, discard,
-    file_of, related_device, request, set_file_flags, start, submit,
+    related_device, request, set_file_flags, start, submit,
 };
 use crate::mm::pool;
 use crate::ob::object::ObRef;
 use crate::ob::{handle, object};
+use crate::svc::capture::{PreviousMode, Requestor};
 use crate::{ke, ob, se};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -47,9 +48,6 @@ pub struct OpenRequest<'a> {
     pub create_options: u32,
     pub disposition: u32,
     pub kind: Kind,
-    /// `KERNEL_MODE` or `USER_MODE`: on whose behalf the request is
-    /// made (`Irp->RequestorMode`).
-    pub requestor_mode: i8,
 }
 
 impl<'a> OpenRequest<'a> {
@@ -66,7 +64,6 @@ impl<'a> OpenRequest<'a> {
             create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
             disposition: FILE_OPEN,
             kind: Kind::File,
-            requestor_mode: KERNEL_MODE,
         }
     }
 }
@@ -142,6 +139,7 @@ struct OpenPacket<'a> {
     magic: u64,
     request: &'a OpenRequest<'a>,
     extra: &'a Extra,
+    requestor_mode: PreviousMode,
     related: Option<ObRef>,
     io_result: Option<IoResult>,
     granted: u32,
@@ -241,7 +239,6 @@ pub unsafe extern "C" fn parse_device(
         create_options: 0,
         disposition: FILE_OPEN,
         kind: Kind::File,
-        requestor_mode: access_mode,
     };
     let mut default_loc_flags = 0u8;
     if attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE == 0 && !crate::cm::ob_case_insensitive() {
@@ -255,19 +252,32 @@ pub unsafe extern "C" fn parse_device(
         ..Extra::default()
     };
 
-    // Extract `(req, extra, related)` and optional output packet reference.
-    let (request, extra, related, pkt_ptr): (
+    // Extract `(req, extra, requestor_mode, related)` and optional output packet reference.
+    let (request, extra, req_mode, related, pkt_ptr): (
         &OpenRequest<'_>,
         &Extra,
+        PreviousMode,
         Option<ObRef>,
         *mut OpenPacket<'_>,
     ) = if is_pkt {
         // SAFETY: `is_pkt` verified `context` points to a live `OpenPacket`.
         let pkt = unsafe { &mut *context.cast::<OpenPacket<'_>>() };
         let rel = pkt.related.take();
-        (pkt.request, pkt.extra, rel, core::ptr::from_mut(pkt))
+        (
+            pkt.request,
+            pkt.extra,
+            pkt.requestor_mode,
+            rel,
+            core::ptr::from_mut(pkt),
+        )
     } else {
-        (&default_req, &default_extra, None, core::ptr::null_mut())
+        (
+            &default_req,
+            &default_extra,
+            PreviousMode::from_raw(access_mode),
+            None,
+            core::ptr::null_mut(),
+        )
     };
 
     let device = parse_object.cast::<DEVICE_OBJECT>();
@@ -304,7 +314,7 @@ pub unsafe extern "C" fn parse_device(
             ob::check_access(
                 device.cast(),
                 request.desired_access,
-                request.requestor_mode,
+                req_mode.as_i8(),
                 force_check,
             )
         } {
@@ -471,7 +481,7 @@ pub unsafe extern "C" fn parse_device(
                     (*irp).SystemBuffer = system.cast();
                     (*irp).Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
                 }
-                match start(file, irp, request.requestor_mode).wait_for_create() {
+                match start(file, irp, req_mode).wait_for_create() {
                     Err(IoError::NotCompleted { dispatch_status }) => {
                         create_not_completed(related_device(file), major, dispatch_status)
                     }
@@ -641,7 +651,6 @@ pub unsafe extern "C" fn parse_file(
                 create_options: 0,
                 disposition: FILE_OPEN,
                 kind: Kind::File,
-                requestor_mode: access_mode,
             };
             let mut loc_flags = 0u8;
             if attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE == 0
@@ -660,6 +669,7 @@ pub unsafe extern "C" fn parse_file(
                 magic: OPEN_PACKET_MAGIC,
                 request: &req,
                 extra: &extra,
+                requestor_mode: PreviousMode::from_raw(access_mode),
                 related: Some(ObRef::new(parse_object.cast())),
                 io_result: None,
                 granted: 0,
@@ -729,7 +739,8 @@ unsafe fn set_name(file: *mut FILE_OBJECT, name: &[u16]) -> bool {
 unsafe fn create_not_completed(device: *mut DEVICE_OBJECT, major: u8, status: NTSTATUS) -> ! {
     // SAFETY: per the contract; a device's driver object outlives it.
     let routine = unsafe { (*(*device).DriverObject).MajorFunction[usize::from(major)] }
-        .map_or(0, |routine| routine as *const () as usize as u64);
+        .addr()
+        .unwrap_or(0) as u64;
     match crate::ldr::module_containing(routine) {
         Some(module) => crate::kd::bugcheck(format_args!(
             "a driver's dispatch routine at {}+{:#x} returned {status:#x} for a create request \
@@ -744,15 +755,145 @@ unsafe fn create_not_completed(device: *mut DEVICE_OBJECT, major: u8, status: NT
     }
 }
 
-/// Open a name: find the device it leads to, make a file object, and
-/// send the device's driver the create request. The open waits for a
-/// create the driver pends, as `IoCreateFile` does. Returns a handle to the
-/// file object and what the driver reported as the result of the create
-/// (`IoStatus.Information`: `FILE_OPENED`, `FILE_CREATED`, ...), or the
-/// status the open failed with.
-pub fn open(request: &OpenRequest<'_>) -> Result<(u64, usize), NTSTATUS> {
-    let name: Vec<u16> = request.name.encode_utf16().collect();
-    open_as(request, &name, &Extra::default()).map(|(handle, result)| (handle, result.information))
+/// An open file handle owned exclusively by the kernel in NK's private kernel
+/// handle table.
+///
+/// A `KernelFile` can only be created through [`KernelFile::open`],
+/// [`KernelFile::open_wide`], or [`KernelFile::from_granted`], which always
+/// enforce the caller's [`Requestor`] mode on the open/lookup and never accept
+/// a raw `u64` handle or caller-chosen access mask. When created on behalf of
+/// `UserMode`, every I/O method also checks the required access right against
+/// the handle's granted access mask before dispatching an IRP.
+pub struct KernelFile {
+    handle: u64,
+    /// When `Some(granted)`, every I/O method enforces `granted` against the
+    /// operation's required access mask (`None` only for `KernelMode` callers).
+    enforced_granted: Option<u32>,
+    /// `FILE_OBJECT.Flags` snapshot from handle installation (carries immutable
+    /// `FO_NAMED_PIPE` for `may_write` checks).
+    file_flags: u32,
+}
+
+impl KernelFile {
+    /// Open `request` under `rq` (enforcing `rq`'s mode for access checks) and
+    /// install the resulting `FILE_OBJECT` in the private kernel handle table.
+    pub fn open(request: &OpenRequest<'_>, rq: &Requestor<'_>) -> Result<(Self, usize), NTSTATUS> {
+        let name: Vec<u16> = request.name.encode_utf16().collect();
+        Self::open_wide(request, &name, &Extra::default(), rq)
+            .map(|(kf, result)| (kf, result.information))
+    }
+
+    /// As [`KernelFile::open`], using the explicit UTF-16 `name` and `extra`
+    /// parameters while forcing installation into the private kernel handle table.
+    pub fn open_wide(
+        request: &OpenRequest<'_>,
+        name: &[u16],
+        extra: &Extra,
+        rq: &Requestor<'_>,
+    ) -> Result<(Self, IoResult), NTSTATUS> {
+        open_as_inner(request, name, extra, rq, true).map(|(handle, granted, file_flags, r)| {
+            (
+                Self {
+                    handle,
+                    enforced_granted: rq.is_user().then_some(granted),
+                    file_flags,
+                },
+                r,
+            )
+        })
+    }
+
+    fn check_needs(&self, needs: super::Needs) -> Result<(), IoError> {
+        let Some(granted) = self.enforced_granted else {
+            return Ok(());
+        };
+        let ok = match needs {
+            super::Needs::All(mask) => (granted & mask) == mask,
+            super::Needs::Any(mask) => mask == 0 || (granted & mask) != 0,
+            super::Needs::Write => may_write(granted, self.file_flags),
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(IoError::Handle(STATUS_ACCESS_DENIED))
+        }
+    }
+
+    /// Read up to `buffer.len()` bytes at byte `offset` of this kernel-owned file.
+    pub fn read_at(&self, offset: i64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
+        self.check_needs(super::Needs::All(FILE_READ_DATA))?;
+        super::read_at_kernel(self.handle, offset, buffer)
+    }
+
+    /// Write `buffer` at byte `offset` of this kernel-owned file.
+    pub fn write_at(&self, offset: i64, buffer: &[u8]) -> Result<IoResult, IoError> {
+        self.check_needs(super::Needs::Write)?;
+        super::write_at_kernel(self.handle, offset, buffer)
+    }
+
+    /// Flush buffered writes on this kernel-owned file.
+    pub fn flush(&self) -> Result<IoResult, IoError> {
+        self.check_needs(super::Needs::Write)?;
+        super::flush_kernel(self.handle)
+    }
+
+    /// Set file information `class` from `input` on this kernel-owned file.
+    pub fn set_information(&self, class: u32, input: &[u8]) -> Result<IoResult, IoError> {
+        self.check_needs(super::Needs::All(super::set_file_info_access(class)))?;
+        super::set_information_kernel(self.handle, class, input)
+    }
+
+    /// Query file information `class` into `output` on this kernel-owned file.
+    pub fn query_information(&self, class: u32, output: &mut [u8]) -> Result<IoResult, IoError> {
+        self.check_needs(super::Needs::All(super::query_file_info_access(class)))?;
+        super::query_information_kernel(self.handle, class, output)
+    }
+
+    /// Send a synchronous `IRP_MJ_DEVICE_CONTROL` request to this kernel-owned file.
+    pub fn device_control(
+        &self,
+        code: u32,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<IoResult, IoError> {
+        self.check_needs(super::control_needs(code))?;
+        super::device_control_kernel(self.handle, code, input, output)
+    }
+
+    /// Take an owned [`ObRef<FILE_OBJECT>`] to this kernel-owned file.
+    pub fn reference_file_object(&self) -> Result<ObRef<FILE_OBJECT>, NTSTATUS> {
+        // SAFETY: `self.handle` is a private kernel handle owned by `KernelFile`.
+        let rq = unsafe { Requestor::kernel() };
+        handle::lookup::<FILE_OBJECT, handle::NoAccess>(
+            nk_ntabi::ob::Handle::from_u64(self.handle),
+            &rq,
+        )
+        .map(handle::Granted::into_inner)
+    }
+
+    /// Wrap an already-validated [`handle::Granted<FILE_OBJECT, R>`] in a
+    /// private kernel handle, preserving its handle-table-minted granted mask
+    /// for `UserMode` access enforcement and setting `FO_HANDLE_CREATED` so
+    /// teardown cannot issue a duplicate `IRP_MJ_CLEANUP`.
+    pub fn from_granted<R: handle::Right<FILE_OBJECT>>(
+        granted: &handle::Granted<FILE_OBJECT, R>,
+        rq: &Requestor<'_>,
+    ) -> Result<Self, NTSTATUS> {
+        let access = granted.granted_access();
+        let (handle, prev_flags) =
+            install_file_handle(granted, access, nk_ob::handles::Attributes::default(), true)?;
+        Ok(Self {
+            handle,
+            enforced_granted: rq.is_user().then_some(access),
+            file_flags: prev_flags,
+        })
+    }
+}
+
+impl Drop for KernelFile {
+    fn drop(&mut self) {
+        let _ = close_kernel_handle(self.handle);
+    }
 }
 
 /// Extra create parameters carried by `NtCreateFile` / `IoCreateFileEx`
@@ -772,8 +913,8 @@ pub struct Extra {
     /// the handle, not the kernel handle (no `OBJ_KERNEL_HANDLE`).
     pub process_handle: bool,
     /// Always install the resulting handle in the private kernel handle table
-    /// even when `request.requestor_mode == USER_MODE` (for kernel-owned files
-    /// authorized on behalf of a Ring 3 caller, e.g. KTM log files).
+    /// even when `rq.is_user()` (for kernel-owned files authorized on behalf
+    /// of a Ring 3 caller, e.g. KTM log files).
     pub force_kernel_handle: bool,
     /// Optional validated `FILE_FULL_EA_INFORMATION` buffer for `IRP_MJ_CREATE`
     /// (`Parameters.Create.EaLength` + `Irp->AssociatedIrp.SystemBuffer`).
@@ -799,6 +940,7 @@ pub fn open_object_as(
     request: &OpenRequest<'_>,
     name: &[u16],
     extra: &Extra,
+    rq: &Requestor<'_>,
 ) -> Result<(ObRef, u32, IoResult), NTSTATUS> {
     // A pipe or a mailslot is created with few options
     // (`FILE_VALID_PIPE_OPTION_FLAGS`, `FILE_VALID_MAILSLOT_OPTION_FLAGS`
@@ -823,6 +965,7 @@ pub fn open_object_as(
             magic: OPEN_PACKET_MAGIC,
             request,
             extra,
+            requestor_mode: rq.mode(),
             related: None,
             io_result: None,
             granted: 0,
@@ -840,7 +983,7 @@ pub fn open_object_as(
                     ob_attrs,
                     Some(&object::FILE_TYPE),
                     request.desired_access,
-                    request.requestor_mode,
+                    rq.mode().as_i8(),
                     core::ptr::null_mut(),
                     pkt_ptr.cast(),
                 )
@@ -875,46 +1018,125 @@ pub fn open_object_as(
     Err(STATUS_REPARSE_POINT_NOT_RESOLVED)
 }
 
-/// As [`open`], with the name as the counted string it was given in
-/// (`request.name` is not looked at) and with `extra`. Returns the
-/// handle and what the create completed with: a success status and
-/// the driver's `IoStatus.Information`.
-pub fn open_as(
-    request: &OpenRequest<'_>,
-    name: &[u16],
-    extra: &Extra,
-) -> Result<(u64, IoResult), NTSTATUS> {
-    let (ob, granted, r) = open_object_as(request, name, extra)?;
-    let body = ob.body();
-    let file = body.cast::<FILE_OBJECT>();
-    // SAFETY: `file` is the open file; the handle takes its own reference and
-    // dropping `ob` releases the creator reference. Without a handle that ends
-    // the file: its type sends the driver the cleanup and the close.
-    unsafe {
-        let kernel = extra.force_kernel_handle
-            || (request.requestor_mode == KERNEL_MODE && !extra.process_handle);
-        // Marked as having had a handle before it has one: the handle's number
-        // can be guessed, and from the moment it is in the table another thread
-        // may close it and write the flags (`cleanup`).
-        set_file_flags(file, FO_HANDLE_CREATED);
-        let attributes = nk_ob::handles::Attributes {
-            inherit: extra.inherit,
-            protect_from_close: false,
-        };
-        let handle = handle::open_with(body, granted, attributes, kernel);
-        if handle.is_err() {
-            clear_file_flags(file, FO_HANDLE_CREATED);
+/// A reserved handle to an open [`FILE_OBJECT`] whose `FO_HANDLE_CREATED` flag
+/// is set only when [`Self::publish`] commits the slot into the handle table.
+///
+/// Dropping an unpublished `PendingFileHandle` (e.g. when copy-out of the
+/// handle or `IO_STATUS_BLOCK` faults) cancels the reservation and lets
+/// `FILE_OBJECT` drop with `FO_HANDLE_CREATED` unset so `file::deleted` issues
+/// `IRP_MJ_CLEANUP` and `IRP_MJ_CLOSE` cleanly once.
+#[must_use = "publish a PendingFileHandle or drop it explicitly to cancel"]
+pub struct PendingFileHandle {
+    pending: handle::PendingHandle,
+    file_ob: ObRef<FILE_OBJECT>,
+}
+
+impl PendingFileHandle {
+    /// Reserve a handle slot for `file_ob` without setting `FO_HANDLE_CREATED`
+    /// or making the handle visible in the table.
+    fn reserve(
+        file_ob: ObRef<FILE_OBJECT>,
+        granted: u32,
+        attributes: nk_ob::handles::Attributes,
+        kernel: bool,
+    ) -> Result<Self, NTSTATUS> {
+        let pending = handle::PendingHandle::reserve_typed(&file_ob, granted, attributes, kernel)?;
+        Ok(Self { pending, file_ob })
+    }
+
+    /// Numeric handle value that will become live when [`Self::publish`] runs.
+    #[inline]
+    pub fn handle(&self) -> nk_ntabi::ob::Handle {
+        self.pending.handle()
+    }
+
+    /// Mark `FO_HANDLE_CREATED` and atomically publish the reserved handle.
+    pub fn publish(self) -> Result<(u64, u32), NTSTATUS> {
+        let file = self.file_ob.as_ptr();
+        let mut prev_flags = 0u32;
+        let mut marked = false;
+        let res = self.pending.publish_after(|| {
+            // SAFETY: `self.file_ob` keeps `file` live; mark `FO_HANDLE_CREATED`
+            // right before the handle enters the table so teardown stays
+            // balanced and never issues a duplicate `IRP_MJ_CLEANUP`.
+            let prev = unsafe { set_file_flags(file, FO_HANDLE_CREATED) };
+            prev_flags = prev;
+            marked = true;
+        });
+        match res {
+            Ok(h) => Ok((h.as_u64(), prev_flags)),
+            Err(st) => {
+                if marked && prev_flags & FO_HANDLE_CREATED == 0 {
+                    // SAFETY: `self.file_ob` is live; restore flag after failed commit.
+                    unsafe { clear_file_flags(file, FO_HANDLE_CREATED) };
+                }
+                Err(st)
+            }
         }
-        drop(ob);
-        handle.map(|handle| (handle, r))
     }
 }
 
-/// Close a handle from [`open`]: what `NtClose` returns. The file
-/// object's type sends the driver its cleanup and close requests when
-/// the last handle and the last reference go.
-pub fn close(handle: u64) -> NTSTATUS {
-    handle::close(handle)
+/// Reserve a handle to a file opened with `name` and `extra` without
+/// publishing it yet so callers can copy out both the handle and
+/// `IO_STATUS_BLOCK` before committing.
+pub fn open_pending_as(
+    request: &OpenRequest<'_>,
+    name: &[u16],
+    extra: &Extra,
+    rq: &Requestor<'_>,
+) -> Result<(PendingFileHandle, IoResult), NTSTATUS> {
+    open_pending_inner(request, name, extra, rq, false).map(|(p, _, r)| (p, r))
+}
+
+/// Atomically mark `FO_HANDLE_CREATED` and install a handle to `file_ob`,
+/// restoring `FO_HANDLE_CREATED` on failure only if it was previously unset.
+fn install_file_handle(
+    file_ob: &ObRef<FILE_OBJECT>,
+    granted: u32,
+    attributes: nk_ob::handles::Attributes,
+    kernel: bool,
+) -> Result<(u64, u32), NTSTATUS> {
+    PendingFileHandle::reserve(file_ob.clone(), granted, attributes, kernel)?.publish()
+}
+
+fn open_pending_inner(
+    request: &OpenRequest<'_>,
+    name: &[u16],
+    extra: &Extra,
+    rq: &Requestor<'_>,
+    force_kernel: bool,
+) -> Result<(PendingFileHandle, u32, IoResult), NTSTATUS> {
+    let (ob, granted, r) = open_object_as(request, name, extra, rq)?;
+    let file_ob = ob
+        .downcast::<FILE_OBJECT>()
+        .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
+    let kernel =
+        force_kernel || extra.force_kernel_handle || (rq.is_kernel() && !extra.process_handle);
+    let attributes = nk_ob::handles::Attributes {
+        inherit: extra.inherit,
+        protect_from_close: false,
+    };
+    let pending = PendingFileHandle::reserve(file_ob, granted, attributes, kernel)?;
+    Ok((pending, granted, r))
+}
+
+fn open_as_inner(
+    request: &OpenRequest<'_>,
+    name: &[u16],
+    extra: &Extra,
+    rq: &Requestor<'_>,
+    force_kernel: bool,
+) -> Result<(u64, u32, u32, IoResult), NTSTATUS> {
+    let (pending, granted, r) = open_pending_inner(request, name, extra, rq, force_kernel)?;
+    let (handle, prev_flags) = pending.publish()?;
+    Ok((handle, granted, prev_flags, r))
+}
+
+/// Close a handle owned in NK's private kernel handle table.
+pub(super) fn close_kernel_handle(handle: u64) -> NTSTATUS {
+    // SAFETY: closes a handle in NK's private kernel handle table.
+    let rq = unsafe { Requestor::kernel() };
+    handle::close_for(handle, &rq)
 }
 
 /// Allocate an IRP for `IRP_MJ_CLEANUP` or `IRP_MJ_CLOSE`, which must not be
@@ -963,16 +1185,23 @@ unsafe fn cleanup(file: *mut FILE_OBJECT) {
 pub unsafe extern "C" fn handle_closed(
     _process: *mut c_void,
     object: *mut c_void,
-    _process_handle_count: usize,
+    process_handle_count: usize,
     system_handle_count: usize,
 ) {
     if system_handle_count != 1 {
         return;
     }
-    // SAFETY: per the contract: a handle was open, so the create
-    // succeeded and the file has its device.
+    let file = object.cast::<FILE_OBJECT>();
+    // When `process_handle_count == 0`, an unpublished `PendingHandle` is
+    // rolling back its reservation. Only issue `IRP_MJ_CLEANUP` here if a real
+    // handle had already been published (`FO_HANDLE_CREATED` set); otherwise
+    // `file::deleted` will issue the single `IRP_MJ_CLEANUP` on teardown.
+    // SAFETY: per the contract: `object` is a live `FILE_OBJECT` whose create
+    // succeeded (so it has its device).
     unsafe {
-        cleanup(object.cast());
+        if process_handle_count != 0 || (*file).Flags & FO_HANDLE_CREATED != 0 {
+            cleanup(object.cast());
+        }
     }
 }
 
@@ -1135,7 +1364,7 @@ unsafe fn send_direct_close_irp(
         let next = irp::next_location(req);
         (*next).MajorFunction = major;
         (*next).FileObject = file_object;
-        (*next).CompletionRoutine = Some(cancel_open_complete);
+        (*next).CompletionRoutine = crate::ke::seh::DriverFn::some(cancel_open_complete);
         (*next).Context = (&raw mut done).cast();
         (*next).Control = 0xE0; // SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL
         let st = irp::IofCallDriver(device_object, req);
@@ -1209,10 +1438,11 @@ pub unsafe extern "C" fn IoGetDeviceObjectPointer(
         create_options: FILE_NON_DIRECTORY_FILE,
         disposition: FILE_OPEN,
         kind: Kind::File,
-        requestor_mode: KERNEL_MODE,
     };
-    let handle = match open(&request) {
-        Ok((handle, _)) => handle,
+    // SAFETY: `IoGetDeviceObjectPointer` is a kernel-mode driver export.
+    let rq = unsafe { Requestor::kernel() };
+    let kf = match KernelFile::open(&request, &rq) {
+        Ok((kf, _)) => kf,
         Err(status) => {
             if crate::kd::trace_miss() {
                 crate::kd::print(format_args!(
@@ -1222,12 +1452,13 @@ pub unsafe extern "C" fn IoGetDeviceObjectPointer(
             return status;
         }
     };
-    let Ok(file) = file_of(handle) else {
+    let Ok(ob) = kf.reference_file_object() else {
         crate::kd::bugcheck(format_args!(
             "IoGetDeviceObjectPointer: a handle just opened names no file"
         ))
     };
-    close(handle);
+    drop(kf);
+    let file = ob.into_typed_raw();
     // SAFETY: per the contract; the reference just taken keeps the file
     // object, whose device is set for as long as it is open.
     unsafe {

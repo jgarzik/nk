@@ -346,7 +346,7 @@ pub unsafe extern "C" fn KeRemoveQueue(
             wait::wait_as(
                 Some(&raw mut (*queue).Header),
                 step_timeout,
-                wait_mode,
+                crate::svc::capture::PreviousMode::from_raw(wait_mode),
                 wait_mode != KERNEL_MODE,
             )
         };

@@ -3,4 +3,4 @@
 scenario: x86_64-clfs-ktm
 fails: fat.clfs_ktm
 file: kernel/tm/mod.rs
-remove:         st.recovered_enlistments = replayed.pending;
+remove:                 st.recovered_enlistments = replayed.pending;

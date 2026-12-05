@@ -198,19 +198,19 @@ enum DynLen {
 trait BufLen {
     /// # Safety
     /// Any pointer carried by `self` satisfies the `mode` capture contract.
-    unsafe fn resolve(self, mode: i8) -> Result<usize, NTSTATUS>;
+    unsafe fn resolve(self, mode: capture::PreviousMode) -> Result<usize, NTSTATUS>;
 }
 
 impl BufLen for usize {
     #[inline(always)]
-    unsafe fn resolve(self, _mode: i8) -> Result<usize, NTSTATUS> {
+    unsafe fn resolve(self, _mode: capture::PreviousMode) -> Result<usize, NTSTATUS> {
         Ok(self)
     }
 }
 
 impl BufLen for DynLen {
     #[inline(always)]
-    unsafe fn resolve(self, mode: i8) -> Result<usize, NTSTATUS> {
+    unsafe fn resolve(self, mode: capture::PreviousMode) -> Result<usize, NTSTATUS> {
         match self {
             Self::U32(p) => {
                 if p.is_null() {
@@ -348,7 +348,7 @@ impl<'s, T> FromReqParam<'s, *mut c_void> for KernelOnlyPtr<T> {
     #[inline(always)]
     unsafe fn from_req(raw: *mut c_void, rq: &'s Requestor<'s>) -> Self {
         // SAFETY: per the contract; cleared to null for `UserMode`.
-        unsafe { KernelOnlyPtr::new(raw.cast(), rq.raw_mode()) }
+        unsafe { KernelOnlyPtr::new(raw.cast(), rq.mode()) }
     }
 }
 
@@ -364,7 +364,7 @@ impl<'s, T> FromReqBuf<'s, *const T> for UserInBuf<'s> {
     #[inline(always)]
     unsafe fn from_req_buf<L: BufLen>(raw: *const T, len: L, rq: &'s Requestor<'s>) -> Self {
         // SAFETY: per the contract.
-        unsafe { UserInBuf::new_result(raw.cast(), len.resolve(rq.raw_mode()), rq) }
+        unsafe { UserInBuf::new_result(raw.cast(), len.resolve(rq.mode()), rq) }
     }
 }
 
@@ -372,7 +372,7 @@ impl<'s, T> FromReqBuf<'s, *mut T> for UserInBuf<'s> {
     #[inline(always)]
     unsafe fn from_req_buf<L: BufLen>(raw: *mut T, len: L, rq: &'s Requestor<'s>) -> Self {
         // SAFETY: per the contract.
-        unsafe { UserInBuf::new_result(raw.cast(), len.resolve(rq.raw_mode()), rq) }
+        unsafe { UserInBuf::new_result(raw.cast(), len.resolve(rq.mode()), rq) }
     }
 }
 
@@ -380,7 +380,7 @@ impl<'s, T> FromReqBuf<'s, *mut T> for UserOutBuf<'s> {
     #[inline(always)]
     unsafe fn from_req_buf<L: BufLen>(raw: *mut T, len: L, rq: &'s Requestor<'s>) -> Self {
         // SAFETY: per the contract.
-        unsafe { UserOutBuf::new_result(raw.cast(), len.resolve(rq.raw_mode()), rq) }
+        unsafe { UserOutBuf::new_result(raw.cast(), len.resolve(rq.mode()), rq) }
     }
 }
 
@@ -388,7 +388,7 @@ impl<'s, T> FromReqBuf<'s, *mut T> for UserInOutBuf<'s> {
     #[inline(always)]
     unsafe fn from_req_buf<L: BufLen>(raw: *mut T, len: L, rq: &'s Requestor<'s>) -> Self {
         // SAFETY: per the contract.
-        unsafe { UserInOutBuf::new_result(raw.cast(), len.resolve(rq.raw_mode()), rq) }
+        unsafe { UserInOutBuf::new_result(raw.cast(), len.resolve(rq.mode()), rq) }
     }
 }
 
@@ -452,11 +452,11 @@ macro_rules! wrap_req_param {
 /// Invoke a `safe`, `typed`, or `usermode_only` `Nt*` handler with sequentially indexed raw args.
 macro_rules! call_from_args {
     (@step safe, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
-        super::nt::$nt($($acc),*)
+        super::nt_raw::$nt($($acc),*)
     };
     (@step typed, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
         // SAFETY: caller guarantees `args` matches the NT service contract.
-        unsafe { super::nt::$nt($($acc),*) }
+        unsafe { super::nt_raw::$nt($($acc),*) }
     };
     (@step usermode_only, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
         // SAFETY: reached only via the Ring 3 / EL0 SSDT dispatch path with no
@@ -519,7 +519,7 @@ macro_rules! define_nt_fn {
 }
 
 /// Generate a `Zw*` thunk for a `safe` or `typed` `Nt*` implementation.
-/// Uses `with_kernel_previous_mode` (`ke::seh::with_undo`) so an SEH unwind
+/// Uses `with_kernel_previous_mode` (`ke::seh::drop_on_unwind`) so an SEH unwind
 /// across a `Zw*` call always restores `KTHREAD.PreviousMode`.
 macro_rules! define_zw_fn {
     (usermode_only, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {};
@@ -527,7 +527,8 @@ macro_rules! define_zw_fn {
         #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` boundary thunk behind an SEH undo guard, and restores `PreviousMode`.")]
         #[allow(clippy::too_many_arguments)]
         pub extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
-            with_kernel_previous_mode(|| super::nt::$nt($($arg),*))
+            // SAFETY: `Zw*` thunks are exported to drivers via PE EAT (or selftest harnesses).
+            unsafe { with_kernel_previous_mode(|| super::nt_raw::$nt($($arg),*)) }
         }
     };
     (typed, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {
@@ -535,8 +536,16 @@ macro_rules! define_zw_fn {
         #[allow(clippy::too_many_arguments)]
         pub unsafe extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
             // SAFETY: caller satisfies the NT service contract; `PreviousMode` is `KernelMode`.
-            with_kernel_previous_mode(|| unsafe { super::nt::$nt($($arg),*) })
+            unsafe { with_kernel_previous_mode(|| super::nt_raw::$nt($($arg),*)) }
         }
+    };
+}
+
+/// Emit a non-callable `*const ()` export-table constant for a generated thunk.
+macro_rules! define_export_const {
+    (usermode_only, $name:ident, $target:path) => {};
+    ($safety:ident, $name:ident, $target:path) => {
+        pub const $name: *const () = $target as *const ();
     };
 }
 
@@ -547,25 +556,55 @@ macro_rules! register_services {
             $safety:ident $state:ident, $nt:ident => $impl_path:path, $zw:ident($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?);
         )*
     ) => {
-        /// Generated C ABI `Nt*` boundary thunks for `typed` services whose
-        /// implementations are written in 100% safe Rust using `Caller*`.
+        /// Generated C ABI `Nt*` boundary thunks (private to `svc`; exported via
+        /// non-callable [`nt_export`] pointers in production).
         #[allow(dead_code)]
-        pub mod nt {
+        mod nt_raw {
             use super::*;
             $(
                 define_nt_fn!($safety, $nt, $impl_path, ($($arg : $ty $(=> $safe_ty $([$len])?)?),*));
             )*
         }
 
-        /// Generated `Zw*` thunks: each sets `KTHREAD.PreviousMode` to
-        /// `KernelMode`, delegates to the `Nt*` implementation, and restores
-        /// the caller's `PreviousMode`.
+        /// Generated `Zw*` thunks (private to `svc`; exported via non-callable
+        /// [`zw_export`] pointers in production so interior Rust code cannot
+        /// call `Zw*` to forge `PreviousMode::Kernel`).
         #[allow(dead_code)]
-        pub mod zw {
+        mod zw_raw {
             use super::*;
             $(
                 define_zw_fn!($safety, $nt, $zw, $impl_path, ($($arg : $ty $(=> $safe_ty $([$len])?)?),*));
             )*
+        }
+
+        /// Non-callable `*const ()` export-table addresses for generated `Nt*` thunks.
+        #[allow(dead_code, non_upper_case_globals)]
+        pub mod nt_export {
+            $(
+                define_export_const!($safety, $nt, super::nt_raw::$nt);
+            )*
+        }
+
+        /// Non-callable `*const ()` export-table addresses for generated `Zw*` thunks.
+        #[allow(dead_code, non_upper_case_globals)]
+        pub mod zw_export {
+            $(
+                define_export_const!($safety, $zw, super::zw_raw::$zw);
+            )*
+        }
+
+        /// Callable `Nt*` boundary thunks for selftest harnesses only.
+        #[cfg(feature = "selftest")]
+        #[allow(dead_code)]
+        pub mod nt {
+            pub use super::nt_raw::*;
+        }
+
+        /// Callable `Zw*` driver-role thunks for selftest harnesses only.
+        #[cfg(feature = "selftest")]
+        #[allow(dead_code)]
+        pub mod zw {
+            pub use super::zw_raw::*;
         }
 
         mod trampolines {
@@ -2782,7 +2821,6 @@ pub fn print_all() {
 }
 
 /// Metadata for NT service `index` (`0..SERVICE_COUNT`), if in range.
-#[allow(dead_code)]
 pub fn meta(index: u32) -> Option<&'static ServiceMeta> {
     SERVICE_META.get(index as usize)
 }
@@ -2824,7 +2862,7 @@ pub unsafe fn dispatch(index: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> NTSTATUS
         return STATUS_INVALID_SYSTEM_SERVICE;
     };
     let Some(slot) = HANDLERS[index as usize] else {
-        if capture::is_user(crate::ke::thread::ExGetPreviousMode()) && !kd::strict_svc() {
+        if capture::PreviousMode::current().is_user() && !kd::strict_svc() {
             if claim_unimplemented_log_slot(index as usize) {
                 let pid = crate::ps::process::PsGetCurrentProcessId().addr();
                 kprintln!(
@@ -2868,21 +2906,20 @@ pub unsafe fn dispatch(index: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> NTSTATUS
 }
 
 #[cfg(feature = "selftest")]
-/// Exercise `ExGetPreviousMode`, `PreviousModeGuard`, `Zw*` thunk mode
+/// Exercise `ExGetPreviousMode`, `with_user_previous_mode`, `Zw*` thunk mode
 /// switching, and out-of-range SSDT dispatch.
 pub fn self_test() -> Result<(), &'static str> {
     use crate::ke::thread::ExGetPreviousMode;
-    use crate::testhooks::PreviousModeGuard;
+    use crate::testhooks::with_user_previous_mode;
     use nk_ntabi::io::{KERNEL_MODE, USER_MODE};
     use nk_ntabi::status::STATUS_INVALID_HANDLE;
 
     if ExGetPreviousMode() != KERNEL_MODE {
         return Err("kernel thread PreviousMode did not start as KernelMode");
     }
-    {
-        let _u = PreviousModeGuard::enter(USER_MODE);
+    with_user_previous_mode(|| {
         if ExGetPreviousMode() != USER_MODE {
-            return Err("PreviousModeGuard::enter(UserMode) did not switch mode");
+            return Err("with_user_previous_mode did not switch mode");
         }
         // Calling a Zw* thunk from UserMode must enter Nt* with KernelMode and
         // restore UserMode on return.
@@ -2893,9 +2930,10 @@ pub fn self_test() -> Result<(), &'static str> {
         if ExGetPreviousMode() != USER_MODE {
             return Err("ZwClose did not restore PreviousMode on return");
         }
-    }
+        Ok(())
+    })?;
     if ExGetPreviousMode() != KERNEL_MODE {
-        return Err("PreviousModeGuard drop did not restore KernelMode");
+        return Err("with_user_previous_mode did not restore KernelMode");
     }
     let zeros = [0usize; MAX_SYSCALL_ARGS];
     let unimpl_idx = HANDLERS
@@ -2907,9 +2945,12 @@ pub fn self_test() -> Result<(), &'static str> {
     // invoking any service handler.
     let (oob, unimpl1, unimpl2) = unsafe {
         let oob = dispatch(SERVICE_COUNT as u32, &zeros);
-        let _u = PreviousModeGuard::enter(USER_MODE);
-        let u1 = dispatch(unimpl_idx as u32, &zeros);
-        let u2 = dispatch(unimpl_idx as u32, &zeros);
+        let (u1, u2) = with_user_previous_mode(|| {
+            (
+                dispatch(unimpl_idx as u32, &zeros),
+                dispatch(unimpl_idx as u32, &zeros),
+            )
+        });
         (oob, u1, u2)
     };
     if oob != STATUS_INVALID_SYSTEM_SERVICE {
@@ -2937,7 +2978,7 @@ pub fn self_test() -> Result<(), &'static str> {
         }
         // Impersonate anonymous token: not in SYSTEM/Admins/World, so denied.
         let current = nk_ntabi::ob::Handle::CURRENT_THREAD;
-        if crate::se::impersonate::ZwImpersonateAnonymousToken(current) != 0 {
+        if zw::ZwImpersonateAnonymousToken(current) != 0 {
             return Err("ZwImpersonateAnonymousToken failed");
         }
         // SAFETY: `dev` holds a reference to `\Device\RawDisk`.
@@ -2945,7 +2986,7 @@ pub fn self_test() -> Result<(), &'static str> {
         let null_tok = nk_ntabi::ob::Handle::NULL;
         // SAFETY: clearing impersonation token on current thread.
         let _ = unsafe {
-            crate::ps::ZwSetInformationThread(
+            zw::ZwSetInformationThread(
                 current,
                 5, // ThreadImpersonationToken
                 (&raw const null_tok).cast(),

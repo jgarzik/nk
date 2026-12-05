@@ -41,17 +41,28 @@ const SYNCHRONIZE: u32 = 0x0010_0000;
 /// Requests the driver was sent, creates, cleanups and closes aside.
 static SERVED: AtomicU32 = AtomicU32::new(0);
 
+/// Complete `irp` with `status` and `information`.
+///
+/// # Safety
+/// Called from a dispatch routine or test with a live IRP.
+unsafe fn complete_with(irp: *mut IRP, status: NTSTATUS, information: usize) {
+    // SAFETY: caller holds a live IRP until `IofCompleteRequest` consumes it.
+    unsafe {
+        (*irp).IoStatus = IO_STATUS_BLOCK {
+            Status: status,
+            Information: information,
+        };
+        irp::IofCompleteRequest(irp, 0);
+    }
+}
+
 /// Complete `irp` with success and nothing returned.
 ///
 /// # Safety
 /// Called from a dispatch routine with its IRP.
 unsafe fn succeed(irp: *mut IRP) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        (*irp).IoStatus.Status = STATUS_SUCCESS;
-        (*irp).IoStatus.Information = 0;
-        irp::IofCompleteRequest(irp, 0);
-    }
+    // SAFETY: caller holds a live IRP until `IofCompleteRequest` consumes it.
+    unsafe { complete_with(irp, STATUS_SUCCESS, 0) };
     STATUS_SUCCESS
 }
 
@@ -88,25 +99,25 @@ unsafe extern "C" fn complete_held(_: *mut KDPC, _: *mut c_void, _: *mut c_void,
     }
     // SAFETY: the driver's own pended create request: what it points to
     // is the I/O manager's and stays until the request is completed.
-    unsafe {
+    let (desired, orig_desired, last) = unsafe {
         let location = (*irp).CurrentStackLocation;
         let context = (*location).Parameters[0] as *const IO_SECURITY_CONTEXT;
-        ASKED_AT_COMPLETION[0].store((*context).DesiredAccess, Ordering::Release);
-        ASKED_AT_COMPLETION[1].store(
-            (*(*context).AccessState).OriginalDesiredAccess,
-            Ordering::Release,
-        );
         let name = (*(*location).FileObject).FileName;
-        let last = name.Buffer.add(usize::from(name.Length) / 2 - 1).read();
-        let (status, information) = if last == LATER {
-            (STATUS_SUCCESS, OPENED_LATER)
-        } else {
-            (STATUS_ACCESS_DENIED, 0)
-        };
-        (*irp).IoStatus.Status = status;
-        (*irp).IoStatus.Information = information;
-        irp::IofCompleteRequest(irp, 0);
-    }
+        (
+            (*context).DesiredAccess,
+            (*(*context).AccessState).OriginalDesiredAccess,
+            name.Buffer.add(usize::from(name.Length) / 2 - 1).read(),
+        )
+    };
+    ASKED_AT_COMPLETION[0].store(desired, Ordering::Release);
+    ASKED_AT_COMPLETION[1].store(orig_desired, Ordering::Release);
+    let (status, information) = if last == LATER {
+        (STATUS_SUCCESS, OPENED_LATER)
+    } else {
+        (STATUS_ACCESS_DENIED, 0)
+    };
+    // SAFETY: `irp` is live and owned by this DPC until `IofCompleteRequest`.
+    unsafe { complete_with(irp, status, information) };
 }
 
 /// A file opened by a name below the device is a named pipe, marked as
@@ -115,34 +126,42 @@ unsafe extern "C" fn complete_held(_: *mut KDPC, _: *mut c_void, _: *mut c_void,
 /// # Safety
 /// Called as a dispatch routine for a create, cleanup or close request.
 unsafe extern "C" fn open_or_close(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
-    // SAFETY: a live IRP being dispatched, and its file object; the
-    // statics are the driver's.
-    unsafe {
-        let location = (*irp).CurrentStackLocation;
-        let file = (*location).FileObject;
-        match (*location).MajorFunction {
-            IRP_MJ_CREATE => drop(CREATES.fetch_add(1, Ordering::AcqRel)),
-            IRP_MJ_CLEANUP => drop(CLEANUPS.fetch_add(1, Ordering::AcqRel)),
-            IRP_MJ_CLOSE => drop(CLOSES.fetch_add(1, Ordering::AcqRel)),
-            _ => {}
-        }
-        let name = (*file).FileName;
-        if (*location).MajorFunction == IRP_MJ_CREATE && name.Length != 0 {
+    // SAFETY: a live IRP being dispatched, and its file object.
+    let (location, major, file, name) = unsafe {
+        (
+            (*irp).CurrentStackLocation,
+            (*(*irp).CurrentStackLocation).MajorFunction,
+            (*(*irp).CurrentStackLocation).FileObject,
+            (*(*(*irp).CurrentStackLocation).FileObject).FileName,
+        )
+    };
+    match major {
+        IRP_MJ_CREATE => drop(CREATES.fetch_add(1, Ordering::AcqRel)),
+        IRP_MJ_CLEANUP => drop(CLEANUPS.fetch_add(1, Ordering::AcqRel)),
+        IRP_MJ_CLOSE => drop(CLOSES.fetch_add(1, Ordering::AcqRel)),
+        _ => {}
+    }
+    if major == IRP_MJ_CREATE && name.Length != 0 {
+        // SAFETY: `file` and `name.Buffer` are live per `IRP_MJ_CREATE` contract.
+        let last = unsafe {
             (*file).Flags |= FO_NAMED_PIPE;
-            let last = name.Buffer.add(usize::from(name.Length) / 2 - 1).read();
-            if last == NEVER {
-                return STATUS_SUCCESS;
-            }
-            if last == LATER || last == LATER_REFUSED {
-                // `IoMarkIrpPending`.
+            name.Buffer.add(usize::from(name.Length) / 2 - 1).read()
+        };
+        if last == NEVER {
+            return STATUS_SUCCESS;
+        }
+        if last == LATER || last == LATER_REFUSED {
+            // SAFETY: `location` is live; pend the IRP and arm the static timer.
+            unsafe {
                 (*location).Control |= SL_PENDING_RETURNED;
                 HELD.store(irp, Ordering::Release);
                 timer::KeSetTimer(TIMER.ptr(), -20 * 10_000, DPC.ptr());
-                return STATUS_PENDING;
             }
+            return STATUS_PENDING;
         }
-        succeed(irp)
     }
+    // SAFETY: `irp` is live.
+    unsafe { succeed(irp) }
 }
 
 /// Buffered control requests during which the requestor's output
@@ -150,6 +169,8 @@ unsafe extern "C" fn open_or_close(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTST
 /// once, or marked pending first.
 const GONE: u32 = ctl_code(0x22, 0x810, METHOD_BUFFERED, 0);
 const GONE_PENDED: u32 = ctl_code(0x22, 0x811, METHOD_BUFFERED, 0);
+const REWRITE_TARGET: u32 = ctl_code(0x22, 0x812, METHOD_BUFFERED, 0);
+static DECOY_BASE: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
 
 /// # Safety
 /// Called as a dispatch routine for a read, write or control request.
@@ -157,29 +178,56 @@ unsafe extern "C" fn serve(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
     SERVED.fetch_add(1, Ordering::AcqRel);
     // SAFETY: a live IRP being dispatched; a buffered request's system
     // buffer is as long as the output asked for.
-    unsafe {
-        let location = (*irp).CurrentStackLocation;
-        let code = match (*location).MajorFunction {
-            IRP_MJ_DEVICE_CONTROL => (*location).Parameters[2] as u32,
-            _ => 0,
-        };
-        if code != GONE && code != GONE_PENDED {
-            return succeed(irp);
+    let (location, code, wanted) = unsafe {
+        (
+            (*irp).CurrentStackLocation,
+            match (*(*irp).CurrentStackLocation).MajorFunction {
+                IRP_MJ_DEVICE_CONTROL => (*(*irp).CurrentStackLocation).Parameters[2] as u32,
+                _ => 0,
+            },
+            (*(*irp).CurrentStackLocation).Parameters[0] as usize,
+        )
+    };
+    if code == REWRITE_TARGET {
+        let n = if wanted > 0 { wanted } else { 8 };
+        let decoy = DECOY_BASE.load(Ordering::Acquire);
+        // SAFETY: `irp` is a live buffered IRP; overwrite `UserBuffer` and
+        // `UserIosb` to decoy addresses before completion.
+        unsafe {
+            if wanted == 0 {
+                (*irp).Flags |= IRP_INPUT_OPERATION;
+            }
+            (*irp).UserBuffer = decoy.cast();
+            if (!(*irp).UserIosb.is_null()
+                && ((*irp).UserIosb.addr() as u64) < user::USER_PROBE_ADDRESS)
+                || (wanted == 0 && (*irp).UserIosb.is_null())
+            {
+                (*irp).UserIosb = decoy.wrapping_add(0x0080).cast();
+            }
+            (*irp).SystemBuffer.cast::<u8>().write_bytes(0xA5, n);
+            complete_with(irp, STATUS_SUCCESS, n);
         }
-        // What another thread of the requestor's process may do while
-        // its request is served.
-        user::unmap_pages(USER_OUTPUT, 1);
-        let wanted = (*location).Parameters[0] as usize;
+        return STATUS_SUCCESS;
+    }
+    if code != GONE && code != GONE_PENDED {
+        // SAFETY: `irp` is live.
+        return unsafe { succeed(irp) };
+    }
+    // What another thread of the requestor's process may do while
+    // its request is served.
+    user::unmap_pages(USER_OUTPUT, 1);
+    // SAFETY: `irp` is a live buffered IRP.
+    unsafe {
         (*irp).SystemBuffer.cast::<u8>().write_bytes(0x5A, wanted);
-        (*irp).IoStatus.Status = STATUS_SUCCESS;
-        (*irp).IoStatus.Information = wanted;
         if code == GONE_PENDED {
             // `IoMarkIrpPending`.
             (*location).Control |= SL_PENDING_RETURNED;
-            irp::IofCompleteRequest(irp, 0);
-            return STATUS_PENDING;
         }
-        irp::IofCompleteRequest(irp, 0);
+        complete_with(irp, STATUS_SUCCESS, wanted);
+    }
+    if code == GONE_PENDED {
+        STATUS_PENDING
+    } else {
         STATUS_SUCCESS
     }
 }
@@ -197,25 +245,26 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
         MaximumLength: (name.len() * 2) as u16,
         Buffer: name.as_mut_ptr(),
     };
+    let mut majors: [crate::ke::seh::DriverFn<DRIVER_DISPATCH>; IRP_MJ_MAXIMUM_FUNCTION + 1] =
+        [crate::ke::seh::DriverFn::some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
+    for major in [IRP_MJ_CREATE, IRP_MJ_CLEANUP, IRP_MJ_CLOSE] {
+        majors[usize::from(major)] = crate::ke::seh::DriverFn::some(open_or_close);
+    }
+    for major in [
+        IRP_MJ_READ,
+        IRP_MJ_WRITE,
+        IRP_MJ_DEVICE_CONTROL,
+        IRP_MJ_FILE_SYSTEM_CONTROL,
+    ] {
+        majors[usize::from(major)] = crate::ke::seh::DriverFn::some(serve);
+    }
     let mut device_object = core::ptr::null_mut();
-    // SAFETY: the test's own driver object, set up as `driver::load`
-    // sets one up.
-    let result = unsafe {
-        (*driver).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
-        for major in [IRP_MJ_CREATE, IRP_MJ_CLEANUP, IRP_MJ_CLOSE] {
-            (*driver).MajorFunction[usize::from(major)] = Some(open_or_close);
-        }
-        for major in [
-            IRP_MJ_READ,
-            IRP_MJ_WRITE,
-            IRP_MJ_DEVICE_CONTROL,
-            IRP_MJ_FILE_SYSTEM_CONTROL,
-        ] {
-            (*driver).MajorFunction[usize::from(major)] = Some(serve);
-        }
+    // SAFETY: the test's own driver object, set up as `driver::load` sets one up.
+    let created = unsafe {
+        (*driver).MajorFunction = majors;
         dpc::KeInitializeDpc(DPC.ptr(), Some(complete_held), core::ptr::null_mut());
         timer::KeInitializeTimer(TIMER.ptr());
-        if device::IoCreateDevice(
+        device::IoCreateDevice(
             driver,
             0,
             &raw const name,
@@ -223,33 +272,37 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
             0,
             0,
             &raw mut device_object,
-        ) != 0
-        {
-            let _ = pool::free(driver.cast());
-            return Err("could not create the test device");
-        }
-        (*device_object).Flags &= !DO_DEVICE_INITIALIZING;
-        let result = test();
-        let open = (*device_object).ReferenceCount;
+        )
+    };
+    if created != 0 {
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver.cast()) };
+        return Err("could not create the test device");
+    }
+    // SAFETY: `device_object` was just created above.
+    unsafe { (*device_object).Flags &= !DO_DEVICE_INITIALIZING };
+    let result = test();
+    // SAFETY: `device_object` is live until `IoDeleteDevice` below.
+    let open = unsafe {
+        let count = (*device_object).ReferenceCount;
         device::IoDeleteDevice(device_object);
-        result.and_then(|n| match open {
-            0 => Ok(n),
-            _ => Err("a file closed for good still holds its device"),
-        })
+        count
     };
     // SAFETY: pool block is uniquely owned and no longer referenced.
     let _ = unsafe { pool::free(driver.cast()) };
-    result
+    result.and_then(|n| match open {
+        0 => Ok(n),
+        _ => Err("a file closed for good still holds its device"),
+    })
 }
 
 /// Open the device, or the pipe below it, for exactly `access`.
 fn open_for(access: u32, pipe: bool) -> Result<u64, &'static str> {
     let request = OpenRequest {
         desired_access: access,
-        requestor_mode: USER_MODE,
         ..OpenRequest::new(if pipe { PIPE } else { DEVICE })
     };
-    file::open(&request)
+    file::open_for(&request, &crate::svc::capture::Requestor::user())
         .map(|(handle, _)| handle)
         .map_err(|_| "the device did not open")
 }
@@ -328,7 +381,116 @@ fn access() -> Result<u32, &'static str> {
     if SERVED.swap(0, Ordering::AcqRel) != allowed + 3 * handles.len() as u32 {
         return Err("the driver was sent a request the I/O manager refused");
     }
-    Ok(made)
+    // `KernelFile` opened under `UserMode` with only `FILE_READ_ATTRIBUTES`
+    // must enforce its granted access mask on every I/O method rather than
+    // escalating to unrestricted `KernelMode` I/O.
+    let user_rq = crate::svc::capture::Requestor::user();
+    let ro_req = OpenRequest {
+        desired_access: 0x0080 | SYNCHRONIZE, // FILE_READ_ATTRIBUTES | SYNCHRONIZE
+        ..OpenRequest::new(DEVICE)
+    };
+    let (kf, _) = file::KernelFile::open(&ro_req, &user_rq)
+        .map_err(|_| "KernelFile::open(UserMode) failed")?;
+    let mut rbuf = [0u8; 4];
+    let denied = |r: Result<file::IoResult, file::IoError>| {
+        matches!(r, Err(file::IoError::Handle(STATUS_ACCESS_DENIED)))
+    };
+    if !denied(kf.read_at(0, &mut rbuf))
+        || !denied(kf.write_at(0, &[1]))
+        || !denied(kf.flush())
+        || !denied(kf.set_information(20, &[0; 8]))
+        || !denied(kf.device_control(control(2), &[], &mut []))
+    {
+        return Err("KernelFile opened under UserMode bypassed granted access checks");
+    }
+    drop(kf);
+    // `KernelFile::from_granted` on a read-only user handle must also refuse
+    // write/flush/IOCTL escalation AND keep `IRP_MJ_CLEANUP` balanced.
+    let ro_h = open_for(READ | SYNCHRONIZE, false)?;
+    let ro_granted = crate::ob::handle::lookup::<FILE_OBJECT, crate::ob::handle::NoAccess>(
+        nk_ntabi::ob::Handle::from_u64(ro_h),
+        &user_rq,
+    )
+    .map_err(|_| "handle::lookup on read-only user handle failed")?;
+    let kf_from = file::KernelFile::from_granted(&ro_granted, &user_rq)
+        .map_err(|_| "KernelFile::from_granted(UserMode) failed")?;
+    if !denied(kf_from.write_at(0, &[1]))
+        || !denied(kf_from.flush())
+        || !denied(kf_from.set_information(20, &[0; 8]))
+        || !denied(kf_from.device_control(control(2), &[], &mut []))
+    {
+        drop(kf_from);
+        drop(ro_granted);
+        file::close(ro_h);
+        return Err("KernelFile::from_granted bypassed read-only granted access");
+    }
+    drop(kf_from);
+    drop(ro_granted);
+    // Wrapping a capability-checked `Granted<FILE_OBJECT, NoAccess>` via
+    // `KernelFile::from_granted` must preserve `UserMode` access enforcement
+    // and send `IRP_MJ_CLEANUP` + `IRP_MJ_CLOSE` cleanly once on teardown.
+    CLEANUPS.store(0, Ordering::Release);
+    CLOSES.store(0, Ordering::Release);
+    let ro_h2 = open_for(FILE_READ_DATA, false)?;
+    let granted_ro = crate::ob::handle::lookup::<FILE_OBJECT, crate::ob::handle::NoAccess>(
+        nk_ntabi::ob::Handle::from_u64(ro_h2),
+        &user_rq,
+    )
+    .map_err(|_| "handle::lookup for KernelFile::from_granted failed")?;
+    let kf_once = file::KernelFile::from_granted(&granted_ro, &user_rq)
+        .map_err(|_| "KernelFile::from_granted failed")?;
+    if kf_once.write_at(0, &[0u8; 4]).is_ok() {
+        drop(kf_once);
+        drop(granted_ro);
+        file::close(ro_h2);
+        return Err("KernelFile::from_granted bypassed UserMode write check");
+    }
+    drop(kf_once);
+    drop(granted_ro);
+    file::close(ro_h2);
+    if CLEANUPS.load(Ordering::Acquire) != 1 || CLOSES.load(Ordering::Acquire) != 1 {
+        return Err("KernelFile::from_granted sent duplicate IRP_MJ_CLEANUP");
+    }
+    if SERVED.swap(0, Ordering::AcqRel) != 0 {
+        return Err("driver received IRP for a KernelFile operation that lacked access");
+    }
+    // Concurrent last-handle close while a second `PendingHandle` is reserved
+    // and then dropped unpublished: `undo_handle_claim` drops `HandleCount`
+    // from 1 -> 0 and must run `FILE_TYPE`'s `CloseProcedure` (`IRP_MJ_CLEANUP`)
+    // once (without double-cleanup in `file::deleted`).
+    CLEANUPS.store(0, Ordering::Release);
+    CLOSES.store(0, Ordering::Release);
+    let close_race = (|| -> Result<(), &'static str> {
+        let h_live = open_for(FILE_READ_DATA, false)?;
+        let granted_live = crate::ob::handle::lookup::<FILE_OBJECT, crate::ob::handle::NoAccess>(
+            nk_ntabi::ob::Handle::from_u64(h_live),
+            &user_rq,
+        )
+        .map_err(|_| {
+            file::close(h_live);
+            "handle::lookup for PendingHandle close-race test failed"
+        })?;
+        let pending_dup = crate::ob::handle::PendingHandle::reserve_typed(
+            &granted_live,
+            FILE_READ_DATA,
+            nk_ob::handles::Attributes::default(),
+            false,
+        )
+        .map_err(|_| {
+            file::close(h_live);
+            "PendingHandle::reserve_typed for close-race test failed"
+        })?;
+        drop(granted_live);
+        file::close(h_live);
+        drop(pending_dup);
+        if CLEANUPS.load(Ordering::Acquire) != 1 || CLOSES.load(Ordering::Acquire) != 1 {
+            return Err("PendingHandle drop at HandleCount 1->0 lost or duplicated IRP_MJ_CLEANUP");
+        }
+        Ok(())
+    })();
+    file::close(ro_h);
+    close_race?;
+    Ok(made + 9)
 }
 
 /// The low half of the address space holds firmware's runtime memory
@@ -372,7 +534,9 @@ fn firmware_buffer() -> Result<u32, &'static str> {
         return Err("the driver was sent a request whose buffer is firmware's memory");
     }
     // The last byte of a range is firmware's, or the first.
-    if user::in_range(region.phys as usize - 1, 2) || user::in_range(region.end() as usize - 1, 2) {
+    if user::UserRange::new(region.phys as usize - 1, 2).is_some()
+        || user::UserRange::new(region.end() as usize - 1, 2).is_some()
+    {
         return Err("a range that runs into or out of firmware's memory passed as user memory");
     }
     if user::frame_of(region.phys).is_some() {
@@ -391,13 +555,9 @@ fn firmware_buffer() -> Result<u32, &'static str> {
 /// requests made.
 fn copy_out_fault() -> Result<u32, &'static str> {
     let handle = open_for(0x1F_01FF, false)?;
+    let out_ptr: *mut u8 = core::ptr::with_exposed_provenance_mut(USER_OUTPUT as usize);
     // SAFETY: user-mode VA mapped below per iteration.
-    let output = unsafe {
-        file::Buffer::from_raw(
-            core::ptr::with_exposed_provenance_mut(USER_OUTPUT as usize),
-            8,
-        )
-    };
+    let output = unsafe { file::Buffer::from_raw(out_ptr, 8) };
     let mut results = [Err(IoError::NoMemory); 2];
     for (result, code) in results.iter_mut().zip([GONE, GONE_PENDED]) {
         if user::map_pages(USER_OUTPUT, 1).is_err() {
@@ -434,7 +594,170 @@ fn copy_out_fault() -> Result<u32, &'static str> {
     if results[1] != came_back(STATUS_ACCESS_VIOLATION) {
         return Err("a pended request whose results could not be copied did not end as the fault");
     }
-    Ok(2)
+
+    // Driver tampering with `IRP.UserBuffer` or `IRP.UserIosb` during dispatch
+    // must not redirect NK's completion copy-out away from the probed caller targets.
+    if user::map_pages(USER_OUTPUT, 2).is_err() {
+        return Err("cannot map two user pages for tamper check");
+    }
+    let tamper_res = (|| -> Result<(), &'static str> {
+        DECOY_BASE.store(out_ptr.wrapping_add(0x1000), Ordering::Release);
+        let h = open_for(0x1F_01FF, false)?;
+        let out_r = user::UserRange::from_allocation(USER_OUTPUT, 8).ok_or("out_r invalid")?;
+        let decoy_r =
+            user::UserRange::from_allocation(USER_OUTPUT + 0x1000, 8).ok_or("decoy_r invalid")?;
+        let iosb_r = user::UserRange::from_allocation(
+            USER_OUTPUT + 0x0080,
+            size_of::<nk_ntabi::io::IO_STATUS_BLOCK>(),
+        )
+        .ok_or("iosb_r invalid")?;
+        let decoy_iosb_r = user::UserRange::from_allocation(
+            USER_OUTPUT + 0x1080,
+            size_of::<nk_ntabi::io::IO_STATUS_BLOCK>(),
+        )
+        .ok_or("decoy_iosb_r invalid")?;
+        let zeros = [0u8; 8];
+        let _ = user::copy_to_user(out_r, &zeros);
+        let _ = user::copy_to_user(decoy_r, &zeros);
+
+        // 1. Synchronous buffered IOCTL where driver overwrites `UserBuffer`.
+        let r_sync = file::user_control(
+            h,
+            IRP_MJ_DEVICE_CONTROL,
+            REWRITE_TARGET,
+            file::Buffer::NONE,
+            output,
+        );
+        let mut got_out = [0u8; 8];
+        let mut got_decoy = [0u8; 8];
+        let _ = user::copy_from_user(&mut got_out, out_r);
+        let _ = user::copy_from_user(&mut got_decoy, decoy_r);
+        if r_sync != came_back(STATUS_SUCCESS) || got_out != [0xA5; 8] || got_decoy != [0u8; 8] {
+            file::close(h);
+            return Err("sync completion followed driver-rewritten IRP.UserBuffer");
+        }
+
+        // 2. Asynchronous buffered IOCTL where driver overwrites both `UserBuffer` and `UserIosb`.
+        let _ = user::copy_to_user(out_r, &zeros);
+        let _ = user::copy_to_user(decoy_r, &zeros);
+        let pending_iosb = [0xFFu8; size_of::<nk_ntabi::io::IO_STATUS_BLOCK>()];
+        let _ = user::copy_to_user(iosb_r, &pending_iosb);
+        let _ = user::copy_to_user(decoy_iosb_r, &pending_iosb);
+        let user_rq = crate::svc::capture::Requestor::user();
+        let run_async =
+            |in_buf, out_buf, iosb: *mut IO_STATUS_BLOCK| -> Result<NTSTATUS, &'static str> {
+                let ah = open_for(0x1F_01FF, false)?;
+                let (fref, granted) =
+                    file::reference_file_for_io(ah, &user_rq, file::control_needs(REWRITE_TARGET))
+                        .map_err(|_| {
+                            file::close(ah);
+                            "reference_file_for_io failed"
+                        })?;
+                // SAFETY: caller buffers/IOSB are mapped user pages or empty/null.
+                let r = unsafe {
+                    file::control_referenced_async(
+                        fref,
+                        granted,
+                        IRP_MJ_DEVICE_CONTROL,
+                        REWRITE_TARGET,
+                        in_buf,
+                        out_buf,
+                        &user_rq,
+                        file::AsyncCompletion {
+                            event_handle: None,
+                            apc_routine: 0,
+                            apc_context: 0,
+                            iosb,
+                        },
+                    )
+                };
+                file::close(ah);
+                r.map_err(|_| "control_referenced_async failed")
+            };
+        file::close(h);
+        let r_async = run_async(
+            file::Buffer::NONE,
+            output,
+            out_ptr.wrapping_add(0x0080).cast(),
+        );
+        let _ = user::copy_from_user(&mut got_out, out_r);
+        let _ = user::copy_from_user(&mut got_decoy, decoy_r);
+        let mut got_iosb = [0u8; size_of::<nk_ntabi::io::IO_STATUS_BLOCK>()];
+        let mut got_decoy_iosb = [0u8; size_of::<nk_ntabi::io::IO_STATUS_BLOCK>()];
+        let _ = user::copy_from_user(&mut got_iosb, iosb_r);
+        let _ = user::copy_from_user(&mut got_decoy_iosb, decoy_iosb_r);
+        if r_async != Ok(STATUS_SUCCESS)
+            || got_out != [0xA5; 8]
+            || got_decoy != [0u8; 8]
+            || got_iosb == pending_iosb
+            || got_decoy_iosb != pending_iosb
+        {
+            return Err("async completion followed driver-rewritten UserBuffer or UserIosb");
+        }
+
+        // 3. Non-input user IRP + null-IOSB async IRP: driver forging
+        // `IRP_INPUT_OPERATION`, `UserBuffer`, or `UserIosb` must not redirect copy-out.
+        let _ = user::copy_to_user(decoy_r, &zeros);
+        let _ = user::copy_to_user(decoy_iosb_r, &pending_iosb);
+        let _ = run_async(output, file::Buffer::NONE, core::ptr::null_mut());
+        let _ = user::copy_from_user(&mut got_decoy, decoy_r);
+        let _ = user::copy_from_user(&mut got_decoy_iosb, decoy_iosb_r);
+        if got_decoy != [0u8; 8] || got_decoy_iosb != pending_iosb {
+            return Err("non-input or null-IOSB user IRP fell back to driver-forged targets");
+        }
+
+        // 4. `IoReuseIrp` and `IoInitializeIrp` must clear captured private user
+        // targets and `target_process`.
+        let mut sys_buf = [0x3Cu8; 8];
+        let mut reuse_ok = true;
+        for direct_init in [false, true] {
+            let t_irp = irp::alloc(1);
+            if t_irp.is_null() {
+                return Err("irp::alloc failed in IoReuseIrp test");
+            }
+            let mut run_once = |buf: *mut c_void, info: usize, enroll: bool| {
+                // SAFETY: `t_irp` is a live NK-allocated IRP kept by `requestor_keeps`.
+                unsafe {
+                    irp::requestor_keeps(t_irp);
+                    irp::set_requestor_room(t_irp, 8);
+                    (*t_irp).RequestorMode = USER_MODE;
+                    (*t_irp).Flags = IRP_BUFFERED_IO | IRP_INPUT_OPERATION;
+                    (*t_irp).SystemBuffer = sys_buf.as_mut_ptr().cast();
+                    (*t_irp).UserBuffer = buf;
+                    irp::bind_current_thread(t_irp);
+                    if enroll {
+                        irp::enroll_sync_irp(t_irp, 0, true);
+                    }
+                    complete_with(t_irp, STATUS_SUCCESS, info);
+                }
+            };
+            let _ = user::copy_to_user(out_r, &zeros);
+            let _ = user::copy_to_user(decoy_r, &zeros);
+            run_once(out_ptr.cast(), 0, true);
+            // SAFETY: `t_irp` was just completed and kept for reuse/reinit.
+            unsafe {
+                if direct_init {
+                    irp::IoInitializeIrp(t_irp, (*t_irp).Size, (*t_irp).StackCount)
+                } else {
+                    irp::IoReuseIrp(t_irp, STATUS_SUCCESS)
+                }
+            }
+            run_once(out_ptr.wrapping_add(0x1000).cast(), 8, false);
+            // SAFETY: `t_irp` was just completed and kept for this free.
+            unsafe { irp::free(t_irp) };
+            let _ = user::copy_from_user(&mut got_out, out_r);
+            let _ = user::copy_from_user(&mut got_decoy, decoy_r);
+            reuse_ok &= got_out == [0u8; 8] && got_decoy == [0x3C; 8];
+        }
+        if !reuse_ok {
+            return Err("IoReuseIrp/IoInitializeIrp retained stale private user targets");
+        }
+        Ok(())
+    })();
+    user::unmap_pages(USER_OUTPUT, 2);
+    SERVED.store(0, Ordering::Release);
+    tamper_res?;
+    Ok(4)
 }
 
 /// A driver may pend a create request and complete it later. The open
@@ -503,22 +826,26 @@ fn user_root() -> Result<u32, &'static str> {
     let kernel = file::open(&request)
         .map(|(handle, _)| handle)
         .map_err(|_| "the device did not open")?;
-    let relative = |root, mode| {
+    let relative = |root, as_user: bool| {
         CREATES.store(0, Ordering::Release);
         let request = OpenRequest {
             root: Some(root),
-            requestor_mode: mode,
             ..OpenRequest::new("below")
         };
-        let opened = file::open(&request).map(|(handle, _)| file::close(handle));
+        let opened = if as_user {
+            file::open_for(&request, &crate::svc::capture::Requestor::user())
+        } else {
+            file::open(&request)
+        }
+        .map(|(handle, _)| file::close(handle));
         (opened, CREATES.load(Ordering::Acquire))
     };
     let own = kernel & !nk_ntabi::ob::KERNEL_HANDLE;
     let opens = [
-        relative(kernel, USER_MODE),
-        relative(own, USER_MODE),
-        relative(kernel, KERNEL_MODE),
-        relative(own, KERNEL_MODE),
+        relative(kernel, true),
+        relative(own, true),
+        relative(kernel, false),
+        relative(own, false),
     ];
     file::close(kernel);
     if opens[0].0.is_ok() {

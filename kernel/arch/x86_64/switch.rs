@@ -65,9 +65,22 @@ nk_context_switch:
     .seh_savexmm xmm15, 0x90
     .seh_endprologue
     stmxcsr [rsp + 0xA0]
+    pushfq
+    pop rax
+    and eax, 0x40000
+    mov [rsp + 0xA4], eax
     mov [rcx], rsp
     mov rsp, rdx
     ldmxcsr [rsp + 0xA0]
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 1f
+    test dword ptr [rsp + 0xA4], 0x40000
+    jz 2f
+    stac
+    jmp 1f
+2:
+    clac
+1:
     movaps xmm6, [rsp + 0x00]
     movaps xmm7, [rsp + 0x10]
     movaps xmm8, [rsp + 0x20]

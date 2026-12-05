@@ -135,10 +135,15 @@ pub fn init(info: &'static BootInfo) -> Result<(), &'static str> {
 /// The command-line word `without=<file>[,<file>...]` takes files out
 /// of that directory for the boot: a scenario that shares its image
 /// with others boots as if they had not been provided.
-pub fn boot_file(name: &str) -> Option<&'static [u8]> {
+/// Return the immutable hand-off [`BootInfo`] recorded by [`init`], if any.
+fn boot_info() -> Option<&'static BootInfo> {
     // SAFETY: null, or the hand-off block `init` was given, which lives
     // for ever and is never written.
-    let info = unsafe { BOOT.load(Ordering::Acquire).as_ref() }?;
+    unsafe { BOOT.load(Ordering::Acquire).as_ref() }
+}
+
+pub fn boot_file(name: &str) -> Option<&'static [u8]> {
+    let info = boot_info()?;
     if info.option("without").is_some_and(|without| {
         without
             .split(',')
@@ -232,10 +237,11 @@ static LOADER: Loader = Loader {
 
 /// Run `f` as the one load or unload in progress. The mutex is taken
 /// again by the same thread without waiting: a library is loaded from
-/// inside the load of the image that imports from it.
+/// inside the load of the image that imports from it. Covered by
+/// `seh::drop_on_unwind` so a filesystem driver exception while reading an
+/// imported image cannot unwind past and leak `LOADER.mutex`.
 fn serialised<R>(f: impl FnOnce() -> R) -> R {
-    let _guard = LOADER.mutex.lock();
-    f()
+    crate::ke::seh::drop_on_unwind(LOADER.mutex.lock(), |_| f())
 }
 
 /// Run `f` on the list of libraries. For the thread that holds the
@@ -437,6 +443,13 @@ pub fn read_driver_image_bytes(name: &str) -> Option<alloc::borrow::Cow<'static,
     read_service_image_bytes(None, name)
 }
 
+/// Read an image file from `\SystemRoot` / kernel driver path under `KernelMode`.
+fn read_image_file(path: &str) -> Result<Vec<u8>, NTSTATUS> {
+    // SAFETY: kernel image / driver loader reading a system image path.
+    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    crate::io::file::read_file_bytes_as(path, &rq)
+}
+
 /// Read a service driver image, honoring an explicit `ImagePath` (such as
 /// `\SystemRoot\System32\DriverStore\FileRepository\...\BasicDisplay.sys`)
 /// before falling back to standard `System32\drivers` / `System32` lookup.
@@ -453,7 +466,7 @@ pub fn read_service_image_bytes(
         return None;
     }
     if let Some(path) = full_nt_path
-        && let Ok(bytes) = crate::io::file::read_file_bytes(path)
+        && let Ok(bytes) = read_image_file(path)
     {
         return Some(alloc::borrow::Cow::Owned(bytes));
     }
@@ -462,7 +475,7 @@ pub fn read_service_image_bytes(
         "\\SystemRoot\\System32\\",
     ] {
         let path = alloc::format!("{prefix}{name}");
-        if let Ok(bytes) = crate::io::file::read_file_bytes(&path) {
+        if let Ok(bytes) = read_image_file(&path) {
             return Some(alloc::borrow::Cow::Owned(bytes));
         }
     }
@@ -528,7 +541,7 @@ pub fn read_system_image_bytes(full_path: &str) -> Option<alloc::borrow::Cow<'st
         return None;
     }
     if full_path.contains('\\')
-        && let Ok(bytes) = crate::io::file::read_file_bytes(full_path)
+        && let Ok(bytes) = read_image_file(full_path)
     {
         return Some(alloc::borrow::Cow::Owned(bytes));
     }
@@ -1256,26 +1269,25 @@ fn load_session_inner(
                 return Ok((img, true));
             }
             let mut allocated_priv: Vec<u64> = Vec::new();
+            let rollback_priv = |mapped: usize, frames: Vec<u64>| {
+                mm::session::unmap_session_image_range(pdpt, rec.base, mapped);
+                for pa in frames {
+                    // SAFETY: physical frames are unmapped and no longer referenced.
+                    unsafe { mm::free_frames(pa, 1) };
+                }
+            };
             for (i, page) in rec.template.iter().enumerate() {
                 let va = rec.base + (i * PAGE_SIZE) as u64;
                 match page {
                     SessionPage::Shared { pa, prot } => {
                         if mm::session::map_session_image_page(pdpt, va, *pa, *prot).is_err() {
-                            mm::session::unmap_session_image_range(pdpt, rec.base, i);
-                            for pa in allocated_priv {
-                                // SAFETY: physical frames are unmapped and no longer referenced.
-                                unsafe { mm::free_frames(pa, 1) };
-                            }
+                            rollback_priv(i, allocated_priv);
                             return Err(LoadError::NoMemory);
                         }
                     }
                     SessionPage::Private { init, prot } => {
                         let Some(new_pa) = mm::alloc_frames(1) else {
-                            mm::session::unmap_session_image_range(pdpt, rec.base, i);
-                            for pa in allocated_priv {
-                                // SAFETY: physical frames are unmapped and no longer referenced.
-                                unsafe { mm::free_frames(pa, 1) };
-                            }
+                            rollback_priv(i, allocated_priv);
                             return Err(LoadError::NoMemory);
                         };
                         // SAFETY: `new_pa` is a freshly allocated 4 KiB frame.
@@ -1287,13 +1299,8 @@ fn load_session_inner(
                             );
                         }
                         if mm::session::map_session_image_page(pdpt, va, new_pa, *prot).is_err() {
-                            // SAFETY: physical frames are unmapped and no longer referenced.
-                            unsafe { mm::free_frames(new_pa, 1) };
-                            mm::session::unmap_session_image_range(pdpt, rec.base, i);
-                            for pa in allocated_priv {
-                                // SAFETY: physical frames are unmapped and no longer referenced.
-                                unsafe { mm::free_frames(pa, 1) };
-                            }
+                            allocated_priv.push(new_pa);
+                            rollback_priv(i, allocated_priv);
                             return Err(LoadError::NoMemory);
                         }
                         allocated_priv.push(new_pa);
@@ -1757,6 +1764,18 @@ pub fn module_export(module_name: &str, name: &[u8]) -> Option<u64> {
         let module = MODULES.lock().named(module_name.as_bytes())?;
         walk(&module, Symbol::Name(name), 0)
     })
+}
+
+/// Whether `address` lies outside `ntoskrnl.exe`'s own image range once the
+/// loader has been initialized (returns `false` during early boot before
+/// [`init`], when no external drivers are loaded). Lock-free and safe at any
+/// IRQL.
+pub fn is_external_address(address: u64) -> bool {
+    let Some(info) = boot_info() else {
+        return false;
+    };
+    let base = nk_bootinfo::KERNEL_BASE;
+    address < base || address >= base.saturating_add(info.kernel_size)
 }
 
 /// The image `address` is in: the kernel's own or a loaded driver's.

@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: io.open.user-root
 file: kernel/ob/mod.rs
-replace:         let (root_ref, _) = handle::reference_for(root as u64, None, 0, handle_mode)?;
-with:         let (root_ref, _) = handle::reference_for(root as u64, None, 0, nk_ob::handles::Mode::Kernel)?;
+replace:                 &crate::svc::capture::Requestor::from_mode(prev_mode),
+with:                 &crate::svc::capture::Requestor::kernel(),

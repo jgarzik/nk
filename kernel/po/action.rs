@@ -73,15 +73,16 @@ pub fn test() -> Result<(), &'static str> {
         (6, 4, 0x4100_0044),
         (2, 5, 0),
     ] {
-        if ZwInitiatePowerAction(action, state, flags, 0) != STATUS_INVALID_PARAMETER {
+        if crate::svc::zw::ZwInitiatePowerAction(action, state, flags, 0)
+            != STATUS_INVALID_PARAMETER
+        {
             return Err("a power action Windows refuses outright was not refused");
         }
     }
     // User-mode callers without `SeShutdownPrivilege` enabled must get
     // `STATUS_PRIVILEGE_NOT_HELD` (never a bugcheck or power-off), and invalid
     // actions still return `STATUS_INVALID_PARAMETER`.
-    {
-        let _um = crate::testhooks::PreviousModeGuard::enter(nk_ntabi::io::USER_MODE);
+    crate::testhooks::with_user_previous_mode(|| {
         if crate::svc::nt::NtInitiatePowerAction(8, 4, 0x4100_0004, 0) != STATUS_INVALID_PARAMETER {
             return Err(
                 "user-mode NtInitiatePowerAction(invalid) did not return STATUS_INVALID_PARAMETER",
@@ -98,8 +99,7 @@ pub fn test() -> Result<(), &'static str> {
                 "unprivileged user-mode NtInitiatePowerAction(PowerOff) did not return STATUS_PRIVILEGE_NOT_HELD",
             );
         }
-    }
+        Ok(())
+    })?;
     Ok(())
 }
-
-pub use crate::svc::zw::ZwInitiatePowerAction;

@@ -17,10 +17,6 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_ntabi::status::*;
 
-/// Unified Win32k callout routine signature (Windows 10 19045).
-pub type Win32CalloutFn =
-    unsafe extern "C" fn(context: *mut c_void, callout_type: u32, params: *mut c_void) -> NTSTATUS;
-
 /// Callout 0 (`PsW32CalloutProcess`): process creation / GUI conversion / exit.
 pub const CALLOUT_PROCESS: u32 = 0;
 /// Callout 1 (`PsW32CalloutThread`): thread GUI conversion / exit.
@@ -91,7 +87,8 @@ fn current_callout_ptr() -> *mut c_void {
 /// register `win32k.sys`'s unified callout dispatcher for the calling session.
 ///
 /// # Safety
-/// `routine` must be null (to clear in tests) or a valid [`Win32CalloutFn`]
+/// `routine` must be null (to clear in tests) or a valid Win32k callout
+/// (`unsafe extern "C" fn(*mut c_void, u32, *mut c_void) -> NTSTATUS`)
 /// code pointer that remains live for as long as it is registered.
 pub unsafe extern "C" fn PsEstablishWin32Callouts(routine: *const c_void) {
     let addr = if routine.is_null() {
@@ -137,8 +134,6 @@ pub unsafe fn invoke_callout(callout_type: u32, params: *mut c_void) -> NTSTATUS
         } else {
             None
         };
-    // SAFETY: `raw` was registered via `PsEstablishWin32Callouts` as a valid `Win32CalloutFn`.
-    let func: Win32CalloutFn = unsafe { core::mem::transmute(raw) };
     if sess_slot.is_some() {
         /// # Safety
         /// `ctx` points to `sess_slot` on `invoke_callout`'s live stack frame.
@@ -147,17 +142,30 @@ pub unsafe fn invoke_callout(callout_type: u32, params: *mut c_void) -> NTSTATUS
             let slot = unsafe { &mut *ctx.cast::<Option<super::session::SessionRef>>() };
             drop(slot.take());
         }
-        // SAFETY: `sess_slot` outlives `with_undo`; `drop_session_ref` runs only on SEH unwind.
+        let guard = crate::ke::seh::Guard::Undo {
+            undo: drop_session_ref,
+            context: (&raw mut sess_slot).cast(),
+        };
+        // SAFETY: `raw` is a registered `Win32CalloutFn`; `sess_slot` outlives
+        // `seh::call` and `drop_session_ref` runs on SEH unwind.
         let st = unsafe {
-            crate::ke::seh::with_undo(drop_session_ref, (&raw mut sess_slot).cast(), || {
-                func(core::ptr::null_mut(), callout_type, params)
-            })
+            crate::ke::seh::call(
+                raw as usize,
+                [0, callout_type as usize, params as usize, 0],
+                &guard,
+            ) as NTSTATUS
         };
         drop(sess_slot.take());
         st
     } else {
-        // SAFETY: per caller contract.
-        unsafe { func(core::ptr::null_mut(), callout_type, params) }
+        // SAFETY: `raw` is a registered `Win32CalloutFn` per caller contract.
+        unsafe {
+            crate::ke::seh::call(
+                raw as usize,
+                [0, callout_type as usize, params as usize, 0],
+                &crate::ke::seh::Guard::Nothing,
+            ) as NTSTATUS
+        }
     }
 }
 

@@ -879,16 +879,9 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                 super::enable_interrupts();
                 // Distinguish privileged EL1 system instructions (MSR/MRS, 0xD5xx_xxxx)
                 // from genuinely undefined opcodes.
-                let mut insn = 0u32;
-                // SAFETY: `mm::user::copy` fault-protects the read from user PC.
-                let code = if unsafe {
-                    crate::mm::user::copy(
-                        (&raw mut insn).cast::<u8>(),
-                        core::ptr::with_exposed_provenance(frame.elr as usize),
-                        4,
-                    )
-                    .is_ok()
-                } && (insn & 0xFFC0_0000) == 0xD500_0000
+                let code = if crate::mm::user::UserPtr::<u32>::from_u64(frame.elr)
+                    .and_then(|p| crate::mm::user::read_pod_user(p).ok())
+                    .is_some_and(|insn| (insn & 0xFFC0_0000) == 0xD500_0000)
                 {
                     STATUS_PRIVILEGED_INSTRUCTION as u32
                 } else {
@@ -941,6 +934,22 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
         Some(abort @ (EC_DATA_ABORT | EC_INSTRUCTION_ABORT))
             if frame.esr & ABORT_STATUS < ABORT_BY_TABLES =>
         {
+            // An EL1 permission fault (`DFSC` 0b001100..=0b001111) on a user-half
+            // VA with `PSTATE.PAN == 1` outside the user-copy leaf is a PAN
+            // violation: fail immediately with an attributable bugcheck.
+            const SPSR_PAN: u64 = 1 << 22;
+            if abort == EC_DATA_ABORT
+                && (frame.esr & 0x3C) == 0x0C
+                && frame.far < crate::mm::user::USER_PROBE_ADDRESS
+                && (frame.spsr & SPSR_PAN) != 0
+                && super::cpu::has_pan()
+                && seh::fixup(frame.elr).is_none()
+            {
+                crate::kd::bugcheck(format_args!(
+                    "PAN violation: kernel access to user address {:#018x} at pc={:#018x} (esr={:#x})",
+                    frame.far, frame.elr, frame.esr
+                ));
+            }
             let access = match abort {
                 EC_INSTRUCTION_ABORT => ACCESS_EXECUTE,
                 _ if frame.esr & ABORT_WRITE != 0 => ACCESS_WRITE,
@@ -957,9 +966,15 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                 Some(Err(status)) => Some(status),
                 None => None,
             };
-            // The kernel's own access to memory that may not be there:
-            // the routine returns an error instead.
+            // The kernel's own access to user memory that may not be there:
+            // return an error for a user VA, and bugcheck on a kernel VA.
             if let Some(resume) = seh::fixup(frame.elr) {
+                if frame.far >= crate::mm::user::USER_PROBE_ADDRESS {
+                    crate::kd::bugcheck(format_args!(
+                        "user-copy fixup faulted on kernel address {:#018x} at pc={:#018x}",
+                        frame.far, frame.elr
+                    ));
+                }
                 (frame.elr, frame.x[9], frame.x[10]) = (resume, frame.far, access);
                 return 0;
             }

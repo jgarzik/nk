@@ -8,6 +8,7 @@
 //! Fields NK never reads are still present and named, so a driver that
 //! does read them finds the right bytes (zero) at the right place.
 
+use crate::DriverFn;
 use crate::status::{NTSTATUS, nt_success};
 use core::ffi::c_void;
 
@@ -84,11 +85,11 @@ pub struct IO_CSQ {
     /// A [`CSQ_INSERT`], or a [`CSQ_INSERT_EX`] when `Type` is
     /// [`IO_TYPE_CSQ_EX`].
     pub CsqInsertIrp: PVOID,
-    pub CsqRemoveIrp: Option<CSQ_REMOVE>,
-    pub CsqPeekNextIrp: Option<CSQ_PEEK>,
-    pub CsqAcquireLock: Option<CSQ_ACQUIRE>,
-    pub CsqReleaseLock: Option<CSQ_RELEASE>,
-    pub CsqCompleteCanceledIrp: Option<CSQ_COMPLETE>,
+    pub CsqRemoveIrp: DriverFn<CSQ_REMOVE>,
+    pub CsqPeekNextIrp: DriverFn<CSQ_PEEK>,
+    pub CsqAcquireLock: DriverFn<CSQ_ACQUIRE>,
+    pub CsqReleaseLock: DriverFn<CSQ_RELEASE>,
+    pub CsqCompleteCanceledIrp: DriverFn<CSQ_COMPLETE>,
     pub ReservePointer: PVOID,
 }
 
@@ -440,10 +441,10 @@ pub struct DRIVER_OBJECT {
     pub DriverName: UNICODE_STRING,
     pub HardwareDatabase: *mut UNICODE_STRING,
     pub FastIoDispatch: PVOID,
-    pub DriverInit: Option<DRIVER_INITIALIZE>,
+    pub DriverInit: DriverFn<DRIVER_INITIALIZE>,
     pub DriverStartIo: PVOID,
-    pub DriverUnload: Option<DRIVER_UNLOAD>,
-    pub MajorFunction: [Option<DRIVER_DISPATCH>; IRP_MJ_MAXIMUM_FUNCTION + 1],
+    pub DriverUnload: DriverFn<DRIVER_UNLOAD>,
+    pub MajorFunction: [DriverFn<DRIVER_DISPATCH>; IRP_MJ_MAXIMUM_FUNCTION + 1],
 }
 
 /// `DEVICE_OBJECT.Flags`
@@ -653,7 +654,7 @@ pub struct IO_MINI_COMPLETION_PACKET_USER {
     pub IoStatus: NTSTATUS,
     pub _pad1: u32,
     pub IoStatusInformation: usize,
-    pub MiniPacketCallback: Option<PIO_MINI_COMPLETION_PACKET_CALLBACK>,
+    pub MiniPacketCallback: DriverFn<PIO_MINI_COMPLETION_PACKET_CALLBACK>,
     pub Context: PVOID,
     pub Allocated: u8,
     pub _pad2: [u8; 7],
@@ -1144,7 +1145,7 @@ pub struct IO_STACK_LOCATION {
     pub Parameters: [u64; 4],
     pub DeviceObject: *mut DEVICE_OBJECT,
     pub FileObject: *mut FILE_OBJECT,
-    pub CompletionRoutine: Option<IO_COMPLETION_ROUTINE>,
+    pub CompletionRoutine: DriverFn<IO_COMPLETION_ROUTINE>,
     pub Context: PVOID,
 }
 

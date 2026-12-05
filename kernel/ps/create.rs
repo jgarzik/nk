@@ -26,11 +26,8 @@ const PROCESS_CREATE_FLAGS_CREATE_SESSION: u32 = 0x0000_0080;
 const THREAD_CREATE_FLAGS_CREATE_SUSPENDED: u32 = 0x0000_0001;
 const RTL_USER_PROC_PARAMS_NORMALIZED: u32 = 0x0000_0001;
 
-const PROCESS_CREATE_PROCESS: u32 = 0x0080;
 const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFF;
 const THREAD_ALL_ACCESS: u32 = 0x001F_FFFF;
-const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
-const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
 const STATUS_BAD_TOKEN_TYPE: NTSTATUS = 0xC000_00A8u32 as i32;
 
 // `PS_CREATE_STATE`.
@@ -150,7 +147,7 @@ fn read_param_string(
     if normalized {
         // SAFETY: `us.Buffer` and `us.Length` came from the single-fetched
         // `RTL_USER_PROCESS_PARAMETERS` snapshot; probed/fault-copied for `UserMode`.
-        let raw = unsafe { capture::capture_bytes(us.Buffer.cast(), byte_len, rq.raw_mode()) }?;
+        let raw = unsafe { rq.nested_in_buf(us.Buffer.cast(), byte_len) }.capture_all()?;
         for c in raw.as_chunks::<2>().0 {
             out.push(u16::from_le_bytes(*c));
         }
@@ -201,12 +198,9 @@ fn capture_process_params_bytes(
                 // SAFETY: `pp.Environment` and `pp.EnvironmentSize` come from the
                 // single-fetched `RTL_USER_PROCESS_PARAMETERS` snapshot.
                 let raw = unsafe {
-                    capture::capture_bytes(
-                        core::ptr::with_exposed_provenance(env_raw),
-                        bytes_len,
-                        rq.raw_mode(),
-                    )
-                }?;
+                    rq.nested_in_buf(core::ptr::with_exposed_provenance(env_raw), bytes_len)
+                }
+                .capture_all()?;
                 environment.reserve(bytes_len / 2 + 2);
                 for c in raw.as_chunks::<2>().0 {
                     environment.push(u16::from_le_bytes(*c));
@@ -232,8 +226,9 @@ fn capture_process_params_bytes(
                 // SAFETY: `UserMode` reads are probed/fault-protected per `u16`;
                 // `KernelMode` contract requires double-NUL termination.
                 let ch = unsafe {
-                    capture::read::<u16>(core::ptr::with_exposed_provenance(addr), rq.raw_mode())
-                }?;
+                    rq.nested_in_buf(core::ptr::with_exposed_provenance(addr), size_of::<u16>())
+                }
+                .read::<u16>()?;
                 environment.push(ch);
                 if ch == 0 {
                     if prev_nul || i == 0 {
@@ -327,7 +322,7 @@ pub unsafe extern "C" fn PsCaptureUserProcessParameters(
     // Use the calling thread's real `PreviousMode` rather than inferring mode
     // from the pointer's address half so a UserMode request cannot read kernel
     // memory by passing a kernel address.
-    let mode = capture::PreviousMode::from_raw(capture::mode());
+    let mode = capture::PreviousMode::current();
     // SAFETY: `in_params` is validated against the thread's real `PreviousMode`.
     let rq = unsafe { capture::Requestor::from_mode(mode) };
     // SAFETY: `in_params` is validated against `rq`.
@@ -457,9 +452,6 @@ pub fn create_user_process<'s>(
     create_info: capture::UserOut<'s, PsCreateInfo>,
     attribute_list: capture::UserCounted<'s, capture::PsAttrListSpec>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
-    let hmode = rq.handle_mode();
-
     let proc_oa = process_object_attributes.capture_oa()?;
     let thr_oa = thread_object_attributes.capture_oa()?;
     let proc_oa_attrs = proc_oa.as_ref().map_or(0, |o| o.attributes());
@@ -469,7 +461,7 @@ pub fn create_user_process<'s>(
             Some(o),
             false,
             &crate::ob::object::PROCESS_TYPE.generic_mapping_copy(),
-            rq.mode(),
+            rq,
         )?,
         _ => None,
     };
@@ -478,7 +470,7 @@ pub fn create_user_process<'s>(
             Some(o),
             false,
             &crate::ob::object::THREAD_TYPE.generic_mapping_copy(),
-            rq.mode(),
+            rq,
         )?,
         _ => None,
     };
@@ -652,12 +644,11 @@ pub fn create_user_process<'s>(
 
     let parent_ref: Option<ObRef<process::Process>> = if let Some(ph) = parent_handle {
         Some(
-            handle::reference_typed::<process::Process>(
+            handle::lookup::<process::Process, process::ProcessCreateProcess>(
                 nk_ntabi::ob::Handle::from_u64(ph),
-                PROCESS_CREATE_PROCESS,
-                hmode,
+                rq,
             )?
-            .0,
+            .into_inner(),
         )
     } else {
         None
@@ -667,22 +658,18 @@ pub fn create_user_process<'s>(
         .map_or_else(|| process::PsGetCurrentProcess(), ObRef::as_ptr);
 
     let token_ref: Option<ObRef<crate::se::token::TokenBody>> = if let Some(th) = token_handle {
-        let (r, _) = handle::reference_typed::<crate::se::token::TokenBody>(
-            nk_ntabi::ob::Handle::from_u64(th),
-            TOKEN_ASSIGN_PRIMARY,
-            hmode,
-        )?;
+        let r =
+            handle::lookup::<crate::se::token::TokenBody, crate::se::token::TokenAssignPrimary>(
+                nk_ntabi::ob::Handle::from_u64(th),
+                rq,
+            )?
+            .into_inner();
         if r.token().token_type != nk_se::token::TokenType::Primary {
             return Err(STATUS_BAD_TOKEN_TYPE);
         }
-        let priv_ok = crate::se::access::SeSinglePrivilegeCheck(
-            nk_ntabi::se::LUID {
-                LowPart: nk_se::token::SE_ASSIGNPRIMARYTOKEN_PRIVILEGE as u32,
-                HighPart: 0,
-            },
-            mode,
-        );
-        if priv_ok == 0 {
+        let priv_ok =
+            crate::se::access::has_privilege_id(nk_se::token::SE_ASSIGNPRIMARYTOKEN_PRIVILEGE, rq);
+        if !priv_ok {
             let assignable = crate::ke::thread::CurrentThread::get()
                 .and_then(|t| t.effective_token())
                 .is_some_and(|(eff, _)| {
@@ -708,23 +695,16 @@ pub fn create_user_process<'s>(
 
     let mut job_refs: Vec<ObRef<job::Job>> = Vec::new();
     for jh in job_handles {
-        let (r, _) = handle::reference_typed::<job::Job>(
+        let r = handle::lookup::<job::Job, job::JobAssignProcess>(
             nk_ntabi::ob::Handle::from_u64(jh),
-            JOB_OBJECT_ASSIGN_PROCESS,
-            hmode,
-        )?;
+            rq,
+        )?
+        .into_inner();
         job_refs.push(r);
     }
 
     let initial_session_id = if (process_flags & PROCESS_CREATE_FLAGS_CREATE_SESSION) != 0 {
-        if rq.is_user()
-            && crate::se::access::SeSinglePrivilegeCheck(
-                nk_ntabi::se::LUID {
-                    LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                    HighPart: 0,
-                },
-                mode,
-            ) == 0
+        if rq.is_user() && !crate::se::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
         {
             return Err(STATUS_PRIVILEGE_NOT_HELD);
         }
@@ -755,7 +735,7 @@ pub fn create_user_process<'s>(
             parent_ptr,
             bulk_inherit,
             initial_session_id,
-            mode,
+            rq,
             explicit_token,
             proc_assigned_sd.as_deref(),
         )
@@ -914,8 +894,8 @@ pub fn create_user_process<'s>(
             create_info.write(out_ci)?;
         }
 
-        let p_kh = handle::is_kernel_handle_open(mode, proc_oa_attrs);
-        let t_kh = handle::is_kernel_handle_open(mode, thr_oa_attrs);
+        let p_kh = handle::is_kernel_handle_open(rq, proc_oa_attrs);
+        let t_kh = handle::is_kernel_handle_open(rq, thr_oa_attrs);
         let p_acc = if process_desired_access == 0 {
             PROCESS_ALL_ACCESS
         } else {
@@ -926,44 +906,28 @@ pub fn create_user_process<'s>(
         } else {
             thread_desired_access
         };
-        // SAFETY: `proc_ref` keeps the process alive.
-        let ph = unsafe {
-            handle::open_with(
-                proc_ref.as_ptr().cast(),
-                p_acc,
-                Attributes {
-                    inherit: (proc_oa_attrs & OBJ_INHERIT) != 0,
-                    protect_from_close: false,
-                },
-                p_kh,
-            )
-        }?;
-        // SAFETY: `th_ref` keeps the thread alive.
-        let th = match unsafe {
-            handle::open_with(
-                th_ref.as_ptr().cast(),
-                t_acc,
-                Attributes {
-                    inherit: (thr_oa_attrs & OBJ_INHERIT) != 0,
-                    protect_from_close: false,
-                },
-                t_kh,
-            )
-        } {
-            Ok(h) => h,
-            Err(st) => {
-                let _ = handle::close_for(ph, hmode);
-                return Err(st);
-            }
-        };
-
-        let wr_p = process_handle.write(nk_ntabi::ob::Handle::from_u64(ph));
-        let wr_t = thread_handle.write(nk_ntabi::ob::Handle::from_u64(th));
-        if let Err(st) = wr_p.and(wr_t) {
-            let _ = handle::close_for(ph, hmode);
-            let _ = handle::close_for(th, hmode);
-            return Err(st);
-        }
+        let ph = handle::PendingHandle::reserve_typed(
+            &proc_ref,
+            p_acc,
+            Attributes {
+                inherit: (proc_oa_attrs & OBJ_INHERIT) != 0,
+                protect_from_close: false,
+            },
+            p_kh,
+        )?;
+        let th = handle::PendingHandle::reserve_typed(
+            &th_ref,
+            t_acc,
+            Attributes {
+                inherit: (thr_oa_attrs & OBJ_INHERIT) != 0,
+                protect_from_close: false,
+            },
+            t_kh,
+        )?;
+        process_handle
+            .write(ph.handle())
+            .and_then(|()| thread_handle.write(th.handle()))?;
+        handle::PendingHandle::publish_pair(ph, th)?;
 
         Ok(th_ref)
     })();

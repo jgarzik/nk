@@ -11,7 +11,7 @@ use core::arch::global_asm;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use nk_ntabi::io::{KERNEL_MODE, USER_MODE};
+use nk_ntabi::io::USER_MODE;
 use nk_ntabi::seh::EXCEPTION_RECORD;
 use nk_ntabi::seh::arm64::{
     CONTEXT, CONTEXT_CONTROL, CONTEXT_FLOATING_POINT, CONTEXT_FULL, CONTEXT_INTEGER,
@@ -147,6 +147,15 @@ nk_call_user_mode:
     mrs x9, fpcr
     mrs x10, fpsr
     stp x9, x10, [sp, #160]
+    mov x10, #0
+    adrp x11, NK_PAN_ENABLED
+    ldrb w11, [x11, :lo12:NK_PAN_ENABLED]
+    cbz w11, 1f
+    mrs x9, s3_0_c4_c2_3
+    tbnz x9, #22, 1f
+    mov x10, #1
+1:
+    str x10, [sp, #176]
     mov x9, sp
     str x9, [x0]
     msr daifset, #2
@@ -234,6 +243,16 @@ nk_callback_return:
     ldp x9, x10, [sp, #160]
     msr fpcr, x9
     msr fpsr, x10
+    adrp x11, NK_PAN_ENABLED
+    ldrb w11, [x11, :lo12:NK_PAN_ENABLED]
+    cbz w11, 3f
+    ldr x10, [sp, #176]
+    cbnz x10, 2f
+    .inst 0xd500419f
+    b 3f
+2:
+    .inst 0xd500409f
+3:
     ldp d8, d9, [sp, #96]
     ldp d10, d11, [sp, #112]
     ldp d12, d13, [sp, #128]
@@ -299,27 +318,86 @@ fn context_from_frame(frame: &Frame) -> CONTEXT {
     c
 }
 
-/// Apply a user-supplied ARM64 `CONTEXT` to the active EL0 trap `Frame`.
-fn apply_context_to_frame(c: &CONTEXT, frame: &mut Frame) {
-    let flags = c.ContextFlags;
-    if (flags & (CONTEXT_CONTROL & 0xFF)) != 0 {
-        frame.elr = if is_valid_user_va(c.Pc) { c.Pc } else { 0 };
-        frame.sp = if is_valid_user_va(c.Sp) { c.Sp } else { 0 };
-        frame.x[29] = c.Fp;
-        frame.x[30] = c.Lr;
-        // Keep EL0t mode and interrupts unmasked; allow only NZCV flags from user context.
-        frame.spsr = u64::from(c.Cpsr) & SPSR_NZCV;
+/// Sanitizing view over an EL0 trap `Frame` returning via `eret`.
+///
+/// Construction masks `SPSR_EL1` to `SPSR_NZCV` (enforcing EL0t mode and
+/// unmasked interrupts), and every `Pc`/`Sp` mutation checks [`is_valid_user_va`].
+struct UserFrame<'a>(&'a mut Frame);
+
+impl<'a> UserFrame<'a> {
+    fn new(frame: &'a mut Frame) -> Self {
+        frame.spsr &= SPSR_NZCV;
+        Self(frame)
     }
-    if (flags & (CONTEXT_INTEGER & 0xFF)) != 0 {
-        frame.x[..29].copy_from_slice(&c.X);
+
+    fn set_pc(&mut self, pc: u64) {
+        self.0.elr = if is_valid_user_va(pc) { pc } else { 0 };
     }
-    if (flags & (CONTEXT_FLOATING_POINT & 0xFF)) != 0 {
-        for (slot, v) in frame.q.iter_mut().zip(&c.V) {
-            *slot = [v.Low, v.High as u64];
+
+    fn set_sp(&mut self, sp: u64) {
+        self.0.sp = if is_valid_user_va(sp) { sp } else { 0 };
+    }
+
+    fn set_cpsr(&mut self, cpsr: u32) {
+        self.0.spsr = u64::from(cpsr) & SPSR_NZCV;
+    }
+
+    fn redirect_to(&mut self, dispatcher: u64, new_sp: u64) {
+        self.set_pc(dispatcher);
+        self.set_sp(new_sp);
+        self.0.spsr &= SPSR_NZCV;
+    }
+
+    /// Apply a user-supplied ARM64 `CONTEXT` to the EL0 trap `Frame`.
+    fn apply_context(&mut self, c: &CONTEXT) {
+        let flags = c.ContextFlags;
+        if (flags & (CONTEXT_CONTROL & 0xFF)) != 0 {
+            self.set_pc(c.Pc);
+            self.set_sp(c.Sp);
+            self.0.x[29] = c.Fp;
+            self.0.x[30] = c.Lr;
+            self.set_cpsr(c.Cpsr);
         }
-        frame.fpcr = u64::from(c.Fpcr);
-        frame.fpsr = u64::from(c.Fpsr);
+        if (flags & (CONTEXT_INTEGER & 0xFF)) != 0 {
+            self.0.x[..29].copy_from_slice(&c.X);
+        }
+        if (flags & (CONTEXT_FLOATING_POINT & 0xFF)) != 0 {
+            for (slot, v) in self.0.q.iter_mut().zip(&c.V) {
+                *slot = [v.Low, v.High as u64];
+            }
+            self.0.fpcr = u64::from(c.Fpcr);
+            self.0.fpsr = u64::from(c.Fpsr);
+        }
     }
+}
+
+/// Push a `KiUserApcDispatcher` frame (`CONTEXT` + `KCONTINUE_ARGUMENT`) onto
+/// the EL0 stack below `sp`, returning the new aligned `SP_EL0`.
+fn push_apc_frame(sp: u64, ctx: &CONTEXT) -> Option<u64> {
+    let frame_bytes = USER_FRAME_EXTRA_OFFSET as usize + size_of::<KCONTINUE_ARGUMENT>();
+    let writer = crate::mm::user::UserStackWriter::reserve(sp, frame_bytes)?;
+    let cont_arg = KCONTINUE_ARGUMENT {
+        ContinueType: KCONTINUE_APC,
+        ContinueFlags: KCONTINUE_FLAG_TEST_ALERT,
+        Reserved: [0; 2],
+    };
+    writer.write_pod(0, ctx).ok()?;
+    writer
+        .write_pod(USER_FRAME_EXTRA_OFFSET as usize, &cont_arg)
+        .ok()?;
+    Some(writer.new_sp())
+}
+
+/// Push a `KiUserExceptionDispatcher` frame (`CONTEXT` + `EXCEPTION_RECORD`)
+/// onto the EL0 stack below `sp`, returning the new aligned `SP_EL0`.
+fn push_exception_frame(sp: u64, ctx: &CONTEXT, exc: &EXCEPTION_RECORD) -> Option<u64> {
+    let frame_bytes = USER_FRAME_EXTRA_OFFSET as usize + size_of::<EXCEPTION_RECORD>();
+    let writer = crate::mm::user::UserStackWriter::reserve(sp, frame_bytes)?;
+    writer.write_pod(0, ctx).ok()?;
+    writer
+        .write_pod(USER_FRAME_EXTRA_OFFSET as usize, exc)
+        .ok()?;
+    Some(writer.new_sp())
 }
 
 /// Look up the current user process's `MappedSysDll`, if it is a user process.
@@ -345,40 +423,16 @@ pub(super) fn deliver_user_apc(frame: &mut Frame) -> bool {
         return false;
     };
     let ctx = context_from_frame(frame);
-    let frame_bytes = (USER_FRAME_EXTRA_OFFSET + size_of::<KCONTINUE_ARGUMENT>() as u64 + 15) & !15;
-    let new_sp = frame.sp.saturating_sub(frame_bytes) & !15;
-    let cont_arg = KCONTINUE_ARGUMENT {
-        ContinueType: KCONTINUE_APC,
-        ContinueFlags: KCONTINUE_FLAG_TEST_ALERT,
-        Reserved: [0; 2],
-    };
-    // SAFETY: `mm::user::copy` fault-protects writes to user memory.
-    let ok = unsafe {
-        crate::mm::user::in_range(new_sp as usize, frame_bytes as usize)
-            && crate::mm::user::copy(
-                core::ptr::with_exposed_provenance_mut(new_sp as usize),
-                (&raw const ctx).cast::<u8>(),
-                size_of::<CONTEXT>(),
-            )
-            .is_ok()
-            && crate::mm::user::copy(
-                core::ptr::with_exposed_provenance_mut((new_sp + USER_FRAME_EXTRA_OFFSET) as usize),
-                (&raw const cont_arg).cast::<u8>(),
-                size_of::<KCONTINUE_ARGUMENT>(),
-            )
-            .is_ok()
-    };
-    if !ok {
+    let Some(new_sp) = push_apc_frame(frame.sp, &ctx) else {
         crate::ps::user::request_terminate_current_process(STATUS_ACCESS_VIOLATION);
         return false;
-    }
-    frame.sp = new_sp;
-    frame.elr = sysdll.ki_user_apc_dispatcher;
-    frame.x[0] = ctx_arg;
-    frame.x[1] = arg1;
-    frame.x[2] = arg2;
-    frame.x[3] = normal;
-    frame.spsr &= SPSR_NZCV;
+    };
+    let mut uf = UserFrame::new(frame);
+    uf.redirect_to(sysdll.ki_user_apc_dispatcher, new_sp);
+    uf.0.x[0] = ctx_arg;
+    uf.0.x[1] = arg1;
+    uf.0.x[2] = arg2;
+    uf.0.x[3] = normal;
     true
 }
 
@@ -443,31 +497,13 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, params: &[u64]) -> u8
     for (slot, &val) in exc.ExceptionInformation.iter_mut().zip(params) {
         *slot = val;
     }
-    let frame_bytes = (USER_FRAME_EXTRA_OFFSET + size_of::<EXCEPTION_RECORD>() as u64 + 15) & !15;
-    let new_sp = frame.sp.saturating_sub(frame_bytes) & !15;
-    // SAFETY: `mm::user::copy` fault-protects writes to user memory.
-    let ok = unsafe {
-        crate::mm::user::in_range(new_sp as usize, frame_bytes as usize)
-            && crate::mm::user::copy(
-                core::ptr::with_exposed_provenance_mut(new_sp as usize),
-                (&raw const ctx).cast::<u8>(),
-                size_of::<CONTEXT>(),
-            )
-            .is_ok()
-            && crate::mm::user::write_pod(
-                core::ptr::with_exposed_provenance_mut((new_sp + USER_FRAME_EXTRA_OFFSET) as usize),
-                &exc,
-            )
-            .is_ok()
-    };
-    if !ok {
+    let Some(new_sp) = push_exception_frame(frame.sp, &ctx, &exc) else {
         return terminate_user_trap(frame, code as NTSTATUS);
-    }
-    frame.sp = new_sp;
-    frame.elr = sysdll.ki_user_exception_dispatcher;
-    frame.x[0] = new_sp + USER_FRAME_EXTRA_OFFSET;
-    frame.x[1] = new_sp;
-    frame.spsr &= SPSR_NZCV;
+    };
+    let mut uf = UserFrame::new(frame);
+    uf.redirect_to(sysdll.ki_user_exception_dispatcher, new_sp);
+    uf.0.x[0] = new_sp + USER_FRAME_EXTRA_OFFSET;
+    uf.0.x[1] = new_sp;
     0
 }
 
@@ -490,7 +526,7 @@ fn continue_with_context(
     // SAFETY: `tf_ptr` is the live mutable `Frame` belonging to this `svc` syscall.
     unsafe {
         let frame = &mut *core::ptr::with_exposed_provenance_mut::<Frame>(tf_ptr as usize);
-        apply_context_to_frame(ctx, frame);
+        UserFrame::new(frame).apply_context(ctx);
     }
     if test_alert {
         let _ = crate::ke::apc::test_alert(rq);
@@ -569,36 +605,18 @@ pub fn raise_exception(
     if tf_ptr == 0 {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let frame_bytes = (USER_FRAME_EXTRA_OFFSET + size_of::<EXCEPTION_RECORD>() as u64 + 15) & !15;
-    let new_sp = ctx.Sp.saturating_sub(frame_bytes) & !15;
-    // SAFETY: `mm::user::copy` fault-protects writes to user memory.
-    let ok = unsafe {
-        crate::mm::user::in_range(new_sp as usize, frame_bytes as usize)
-            && crate::mm::user::copy(
-                core::ptr::with_exposed_provenance_mut(new_sp as usize),
-                (&raw const ctx).cast::<u8>(),
-                size_of::<CONTEXT>(),
-            )
-            .is_ok()
-            && crate::mm::user::write_pod(
-                core::ptr::with_exposed_provenance_mut((new_sp + USER_FRAME_EXTRA_OFFSET) as usize),
-                &exc,
-            )
-            .is_ok()
-    };
-    if !ok {
+    let Some(new_sp) = push_exception_frame(ctx.Sp, &ctx, &exc) else {
         crate::ps::user::request_terminate_current_process(exc.ExceptionCode as NTSTATUS);
         return Ok(STATUS_SUCCESS);
-    }
+    };
     // SAFETY: `tf_ptr` is the live mutable `Frame` belonging to this `svc` syscall.
     unsafe {
         let frame = &mut *core::ptr::with_exposed_provenance_mut::<Frame>(tf_ptr as usize);
-        apply_context_to_frame(&ctx, frame);
-        frame.elr = sysdll.ki_user_exception_dispatcher;
-        frame.sp = new_sp;
-        frame.x[0] = new_sp + USER_FRAME_EXTRA_OFFSET;
-        frame.x[1] = new_sp;
-        frame.spsr &= SPSR_NZCV;
+        let mut uf = UserFrame::new(frame);
+        uf.apply_context(&ctx);
+        uf.redirect_to(sysdll.ki_user_exception_dispatcher, new_sp);
+        uf.0.x[0] = new_sp + USER_FRAME_EXTRA_OFFSET;
+        uf.0.x[1] = new_sp;
     }
     thread::set_force_iret(true);
     Ok(STATUS_SUCCESS)
@@ -637,6 +655,7 @@ struct CallbackFrame {
 /// Windows 10 ARM64 `UCALLOUT_FRAME` pushed on the EL0 stack for
 /// `KiUserCallbackDispatcher`.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct UCalloutFrame {
     buffer: u64,
     length: u32,
@@ -644,6 +663,14 @@ struct UCalloutFrame {
     machine_sp: u64,
     machine_pc: u64,
 }
+
+nk_pod::impl_pod_struct!(UCalloutFrame {
+    buffer: u64,
+    length: u32,
+    api_number: u32,
+    machine_sp: u64,
+    machine_pc: u64,
+});
 
 const _: () = {
     assert!(size_of::<UCalloutFrame>() == 0x20);
@@ -708,47 +735,25 @@ pub unsafe extern "C" fn KeUserModeCallback(
     let frame: *mut Frame = core::ptr::with_exposed_provenance_mut(tf_ptr as usize);
     // SAFETY: `frame` points to the live `Frame` on this thread's kernel stack.
     let (old_user_sp, frame_elr) = unsafe { ((*frame).sp, (*frame).elr) };
-    let aligned_in = (u64::from(input_length) + 15) & !15;
-    let frame_bytes = aligned_in + size_of::<UCalloutFrame>() as u64;
-    let Some(raw_sp) = old_user_sp.checked_sub(frame_bytes) else {
+    let Some(aligned_in) = (input_length as usize).checked_add(15).map(|n| n & !15) else {
         return STATUS_ACCESS_VIOLATION;
     };
-    let new_sp = raw_sp & !15;
-    if !crate::mm::user::in_range(new_sp as usize, frame_bytes as usize) {
+    let Some(frame_bytes) = aligned_in.checked_add(size_of::<UCalloutFrame>()) else {
+        return STATUS_ACCESS_VIOLATION;
+    };
+    let Some(writer) = crate::mm::user::UserStackWriter::reserve(old_user_sp, frame_bytes) else {
+        return STATUS_ACCESS_VIOLATION;
+    };
+    if writer.probe_top_down().is_err() {
         return STATUS_ACCESS_VIOLATION;
     }
-
-    // Touch user stack pages top-down across `[new_sp, new_sp + frame_bytes)`
-    // so any `PAGE_GUARD` stack expansion fires in descending order.
-    let top_page = (new_sp + frame_bytes - 1) & !0xFFF;
-    let bot_page = new_sp & !0xFFF;
-    let mut page = top_page;
-    loop {
-        let mut probe_byte = 0u8;
-        let probe_addr = page.max(new_sp);
-        // SAFETY: `probe_addr` lies within `[new_sp, new_sp + frame_bytes)`.
-        let ok = unsafe {
-            crate::mm::user::copy(
-                &raw mut probe_byte,
-                core::ptr::with_exposed_provenance(probe_addr as usize),
-                1,
-            )
-        };
-        if ok.is_err() {
-            return STATUS_ACCESS_VIOLATION;
-        }
-        if page == bot_page {
-            break;
-        }
-        page -= 0x1000;
-    }
-
+    let new_sp = writer.new_sp();
     let user_buf = new_sp + size_of::<UCalloutFrame>() as u64;
     if input_length > 0 {
         // SAFETY: `input_buffer` is readable for `input_length` bytes per contract.
         if unsafe {
-            crate::mm::user::copy(
-                core::ptr::with_exposed_provenance_mut(user_buf as usize),
+            writer.write_raw(
+                size_of::<UCalloutFrame>(),
                 input_buffer.cast::<u8>(),
                 input_length as usize,
             )
@@ -766,16 +771,7 @@ pub unsafe extern "C" fn KeUserModeCallback(
         machine_sp: old_user_sp,
         machine_pc: frame_elr,
     };
-    // SAFETY: `new_sp` is in user range and fault-protected by `mm::user::copy`.
-    if unsafe {
-        crate::mm::user::copy(
-            core::ptr::with_exposed_provenance_mut(new_sp as usize),
-            (&raw const uframe).cast::<u8>(),
-            size_of::<UCalloutFrame>(),
-        )
-    }
-    .is_err()
-    {
+    if writer.write_pod(0, &uframe).is_err() {
         return STATUS_ACCESS_VIOLATION;
     }
 
@@ -998,21 +994,13 @@ pub unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
             let extra = total - 8;
             let bytes = extra * 8;
             let user_src = user_sp;
-            if !crate::mm::user::in_range(user_src as usize, bytes) {
+            let Some(range) = crate::mm::user::UserRange::new(user_src as usize, bytes) else {
                 return false;
-            }
-            // SAFETY: `user_src` is verified inside the user range, `mm::user::copy`
-            // fault-protects the read, and `total <= MAX_SYSCALL_ARGS` guarantees
-            // `args[8..]` has room for `extra` slots (also const-asserted over
-            // `SERVICE_META`).
-            unsafe {
-                crate::mm::user::copy(
-                    (&raw mut args[8]).cast::<u8>(),
-                    core::ptr::with_exposed_provenance(user_src as usize),
-                    bytes,
-                )
+            };
+            // SAFETY: `total <= MAX_SYSCALL_ARGS` guarantees `args[8..]` has room
+            // for `bytes` bytes; `range` is validated.
+            unsafe { crate::mm::user::copy_from_user_raw((&raw mut args[8]).cast::<u8>(), range) }
                 .is_ok()
-            }
         };
 
     let table_id = (nr >> 12) & 0x3;
@@ -1114,13 +1102,9 @@ pub unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
             }
             return 2;
         }
-        // SAFETY: restore saved trap frame pointer and `PreviousMode` BEFORE exiting.
+        // SAFETY: restore saved trap frame pointer and `PreviousMode` verbatim BEFORE exiting.
         unsafe {
-            thread::set_previous_mode(if old_mode == USER_MODE {
-                KERNEL_MODE
-            } else {
-                old_mode
-            });
+            thread::set_previous_mode(old_mode);
             thread::object_field::<u64>(me, thread_layout::TRAP_FRAME).write(old_tf);
         }
         // SAFETY: `me` is the running thread with zero live guards or callbacks.
@@ -1130,13 +1114,9 @@ pub unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
         unsafe { thread::exit() };
     }
 
-    // SAFETY: restore saved trap frame pointer and `PreviousMode`.
+    // SAFETY: restore saved trap frame pointer and `PreviousMode` verbatim.
     unsafe {
-        thread::set_previous_mode(if old_mode == USER_MODE {
-            KERNEL_MODE
-        } else {
-            old_mode
-        });
+        thread::set_previous_mode(old_mode);
         thread::object_field::<u64>(me, thread_layout::TRAP_FRAME).write(old_tf);
     }
     0

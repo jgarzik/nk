@@ -14,7 +14,7 @@
 #![allow(non_snake_case)]
 
 use super::irp::IoReleaseCancelSpinLock;
-use crate::ke::seh::{self, Guard};
+use crate::ke::seh::{self, DriverCall, DriverFn, Guard};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, Ordering};
 use nk_ntabi::io::*;
@@ -66,11 +66,11 @@ pub unsafe extern "C" fn IoCsqInitialize(
         csq.write_unaligned(IO_CSQ {
             Type: IO_TYPE_CSQ,
             CsqInsertIrp: insert as *mut c_void,
-            CsqRemoveIrp: Some(remove),
-            CsqPeekNextIrp: Some(peek),
-            CsqAcquireLock: Some(acquire),
-            CsqReleaseLock: Some(release),
-            CsqCompleteCanceledIrp: Some(complete),
+            CsqRemoveIrp: DriverFn::some(remove),
+            CsqPeekNextIrp: DriverFn::some(peek),
+            CsqAcquireLock: DriverFn::some(acquire),
+            CsqReleaseLock: DriverFn::some(release),
+            CsqCompleteCanceledIrp: DriverFn::some(complete),
             ReservePointer: core::ptr::null_mut(),
         });
     }
@@ -97,11 +97,11 @@ pub unsafe extern "C" fn IoCsqInitializeEx(
         csq.write_unaligned(IO_CSQ {
             Type: IO_TYPE_CSQ_EX,
             CsqInsertIrp: insert as *mut c_void,
-            CsqRemoveIrp: Some(remove),
-            CsqPeekNextIrp: Some(peek),
-            CsqAcquireLock: Some(acquire),
-            CsqReleaseLock: Some(release),
-            CsqCompleteCanceledIrp: Some(complete),
+            CsqRemoveIrp: DriverFn::some(remove),
+            CsqPeekNextIrp: DriverFn::some(peek),
+            CsqAcquireLock: DriverFn::some(acquire),
+            CsqReleaseLock: DriverFn::some(release),
+            CsqCompleteCanceledIrp: DriverFn::some(complete),
             ReservePointer: core::ptr::null_mut(),
         });
     }
@@ -113,11 +113,11 @@ struct Callbacks {
     /// The insert routine, which returns a status if `ex`.
     insert: usize,
     ex: bool,
-    remove: CSQ_REMOVE,
-    peek: CSQ_PEEK,
-    acquire: CSQ_ACQUIRE,
-    release: CSQ_RELEASE,
-    complete: CSQ_COMPLETE,
+    remove: DriverFn<CSQ_REMOVE>,
+    peek: DriverFn<CSQ_PEEK>,
+    acquire: DriverFn<CSQ_ACQUIRE>,
+    release: DriverFn<CSQ_RELEASE>,
+    complete: DriverFn<CSQ_COMPLETE>,
 }
 
 /// Each calls the driver's callback. The I/O manager holds nothing of
@@ -152,61 +152,36 @@ impl Callbacks {
     /// As the driver's `CsqRemoveIrp`.
     unsafe fn remove(&self, csq: *mut IO_CSQ, irp: *mut IRP) {
         // SAFETY: per the contract.
-        unsafe {
-            Self::call(
-                self.remove as *const () as usize,
-                [csq.addr(), irp.addr(), 0, 0],
-            )
-        };
+        let _ = unsafe { self.remove.call((csq, irp), &Guard::Nothing) };
     }
 
     /// # Safety
     /// As the driver's `CsqPeekNextIrp`.
     unsafe fn peek(&self, csq: *mut IO_CSQ, irp: *mut IRP, context: *mut c_void) -> *mut IRP {
         // SAFETY: per the contract.
-        let next = unsafe {
-            Self::call(
-                self.peek as *const () as usize,
-                [csq.addr(), irp.addr(), context.addr(), 0],
-            )
-        };
-        next as *mut IRP
+        unsafe { self.peek.call((csq, irp, context), &Guard::Nothing) }
+            .unwrap_or(core::ptr::null_mut())
     }
 
     /// # Safety
     /// As the driver's `CsqAcquireLock`.
     unsafe fn acquire(&self, csq: *mut IO_CSQ, irql: *mut u8) {
         // SAFETY: per the contract.
-        unsafe {
-            Self::call(
-                self.acquire as *const () as usize,
-                [csq.addr(), irql.addr(), 0, 0],
-            )
-        };
+        let _ = unsafe { self.acquire.call((csq, irql), &Guard::Nothing) };
     }
 
     /// # Safety
     /// As the driver's `CsqReleaseLock`.
     unsafe fn release(&self, csq: *mut IO_CSQ, irql: u8) {
         // SAFETY: per the contract.
-        unsafe {
-            Self::call(
-                self.release as *const () as usize,
-                [csq.addr(), usize::from(irql), 0, 0],
-            )
-        };
+        let _ = unsafe { self.release.call((csq, irql), &Guard::Nothing) };
     }
 
     /// # Safety
     /// As the driver's `CsqCompleteCanceledIrp`.
     unsafe fn complete(&self, csq: *mut IO_CSQ, irp: *mut IRP) {
         // SAFETY: per the contract.
-        unsafe {
-            Self::call(
-                self.complete as *const () as usize,
-                [csq.addr(), irp.addr(), 0, 0],
-            )
-        };
+        let _ = unsafe { self.complete.call((csq, irp), &Guard::Nothing) };
     }
 }
 
@@ -216,26 +191,25 @@ unsafe fn callbacks(csq: *mut IO_CSQ) -> Callbacks {
     // SAFETY: per the contract.
     let queue = unsafe { csq.read_unaligned() };
     let insert = queue.CsqInsertIrp.addr();
-    let (true, Some(remove), Some(peek), Some(acquire), Some(release), Some(complete)) = (
-        insert != 0,
-        queue.CsqRemoveIrp,
-        queue.CsqPeekNextIrp,
-        queue.CsqAcquireLock,
-        queue.CsqReleaseLock,
-        queue.CsqCompleteCanceledIrp,
-    ) else {
+    if insert == 0
+        || queue.CsqRemoveIrp.is_none()
+        || queue.CsqPeekNextIrp.is_none()
+        || queue.CsqAcquireLock.is_none()
+        || queue.CsqReleaseLock.is_none()
+        || queue.CsqCompleteCanceledIrp.is_none()
+    {
         crate::kd::bugcheck(format_args!(
             "IoCsq: {csq:p} is not an initialized cancel-safe queue"
         ));
-    };
+    }
     Callbacks {
         insert,
         ex: queue.Type == IO_TYPE_CSQ_EX,
-        remove,
-        peek,
-        acquire,
-        release,
-        complete,
+        remove: queue.CsqRemoveIrp,
+        peek: queue.CsqPeekNextIrp,
+        acquire: queue.CsqAcquireLock,
+        release: queue.CsqReleaseLock,
+        complete: queue.CsqCompleteCanceledIrp,
     }
 }
 

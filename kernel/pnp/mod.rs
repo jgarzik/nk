@@ -59,7 +59,12 @@ pub(crate) fn plug_play_control(
         return Err(nk_ntabi::status::STATUS_INVALID_PARAMETER);
     }
     if !pnp_control_data.is_null() && pnp_control_data_length > 0 && rq.is_user() {
-        if !crate::mm::user::in_range(pnp_control_data.addr(), pnp_control_data_length as usize) {
+        if crate::mm::user::UserRange::new(
+            pnp_control_data.addr(),
+            pnp_control_data_length as usize,
+        )
+        .is_none()
+        {
             return Err(nk_ntabi::status::STATUS_ACCESS_VIOLATION);
         }
         // Fault-probe first byte so unmapped user pointers fail cleanly.

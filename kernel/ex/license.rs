@@ -36,8 +36,6 @@ pub(crate) fn query_license_value(
     Err(STATUS_OBJECT_NAME_NOT_FOUND)
 }
 
-pub use crate::svc::zw::ZwQueryLicenseValue;
-
 /// `ExQueryFastCacheDevLicense`: whether a developer-mode sideload license is
 /// cached (`FALSE` on NK).
 pub extern "C" fn ExQueryFastCacheDevLicense() -> u8 {

@@ -118,7 +118,7 @@ impl Table {
                     Next: core::ptr::null_mut(),
                 },
                 ProcessorHistory: 0,
-                DeferredRoutine: Some(expire),
+                DeferredRoutine: super::seh::DriverFn::some(expire),
                 DeferredContext: core::ptr::null_mut(),
                 SystemArgument1: core::ptr::null_mut(),
                 SystemArgument2: core::ptr::null_mut(),
@@ -493,9 +493,9 @@ pub fn check_range_unused(base: u64, end: u64) -> usize {
                 let timer = timer_of(link);
                 let timer_dpc = (&raw const (*timer).Dpc).read();
                 if !timer_dpc.is_null()
-                    && let Some(routine) = (&raw const (*timer_dpc).DeferredRoutine).read()
+                    && let Some(addr) = (&raw const (*timer_dpc).DeferredRoutine).read().addr()
                 {
-                    let addr = routine as *const () as usize as u64;
+                    let addr = addr as u64;
                     if addr >= base && addr < end {
                         hits += 1;
                     }

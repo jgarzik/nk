@@ -19,7 +19,7 @@
 #![allow(non_snake_case)]
 
 use super::slist;
-use crate::ke::seh::{self, Guard};
+use crate::ke::seh::{self, DriverCall, DriverFn, Guard};
 use crate::mm::pool;
 use core::ffi::c_void;
 use nk_ex::lookaside::{self, Fields};
@@ -51,8 +51,10 @@ unsafe fn initialize_pool(
         (&raw mut (*list).Type).write(fields.pool_type);
         (&raw mut (*list).Tag).write(fields.tag);
         (&raw mut (*list).Size).write(fields.size);
-        (&raw mut (*list).Allocate).write(Some(allocate.unwrap_or(pool::ExAllocatePoolWithTag)));
-        (&raw mut (*list).Free).write(Some(free.unwrap_or(pool::ExFreePool)));
+        (&raw mut (*list).Allocate).write(DriverFn::some(
+            allocate.unwrap_or(pool::ExAllocatePoolWithTag),
+        ));
+        (&raw mut (*list).Free).write(DriverFn::some(free.unwrap_or(pool::ExFreePool)));
         let entry = &raw mut (*list).ListEntry;
         entry.write(LIST_ENTRY {
             Flink: entry,
@@ -96,20 +98,20 @@ unsafe fn delete(list: *mut GENERAL_LOOKASIDE) {
     // SAFETY: per the contract. The blocks on the list are the list's
     // to free; each one's link is read before the block goes.
     unsafe {
-        let Some(free) = (&raw const (*list).Free).read() else {
+        let free = (&raw const (*list).Free).read();
+        if free.is_none() {
             crate::kd::bugcheck(format_args!(
                 "a lookaside list at {list:p} was deleted with no Free routine: \
                  it was never initialised"
             ));
-        };
+        }
         let mut entry = slist::ExpInterlockedFlushSList(&raw mut (*list).ListHead);
         // A routine of the driver's that raises is unwound through this
         // frame, which then owes nothing: the blocks not yet handed
         // over stay with nobody, as the driver chose.
         while !entry.is_null() {
             let next = (&raw const (*entry).Next).read();
-            let free_addr = free as *const () as usize;
-            seh::call(free_addr, [entry.addr(), 0, 0, 0], &Guard::Nothing);
+            let _ = free.call((entry.cast(),), &Guard::Nothing);
             entry = next;
         }
     }
@@ -285,17 +287,21 @@ mod embedded_tests {
             }
             let misses = &raw mut (*list).AllocateMisses;
             misses.write(misses.read() + 1);
-            let allocate = seh::DriverFn::new((&raw const (*list).Allocate).read());
-            match allocate.invoke(
-                [
-                    (&raw const (*list).Type).read() as usize,
-                    (&raw const (*list).Size).read() as usize,
-                    (&raw const (*list).Tag).read() as usize,
-                    list.addr(),
-                ],
-                &Guard::Nothing,
-            ) {
-                Some(ptr) => core::ptr::with_exposed_provenance_mut(ptr),
+            let allocate = (&raw const (*list).Allocate).read();
+            match allocate.addr() {
+                Some(addr) => {
+                    let ptr = seh::call(
+                        addr,
+                        [
+                            (&raw const (*list).Type).read() as usize,
+                            (&raw const (*list).Size).read() as usize,
+                            (&raw const (*list).Tag).read() as usize,
+                            list.addr(),
+                        ],
+                        &Guard::Nothing,
+                    );
+                    core::ptr::with_exposed_provenance_mut(ptr)
+                }
                 None => core::ptr::null_mut(),
             }
         }
@@ -314,8 +320,10 @@ mod embedded_tests {
             if slist::ExQueryDepthSList(head) >= (&raw const (*list).Depth).read() {
                 let misses = &raw mut (*list).FreeMisses;
                 misses.write(misses.read() + 1);
-                let free = seh::DriverFn::new((&raw const (*list).Free).read());
-                let _ = free.invoke([block.addr(), list.addr(), 0, 0], &Guard::Nothing);
+                let free = (&raw const (*list).Free).read();
+                if let Some(addr) = free.addr() {
+                    seh::call(addr, [block.addr(), list.addr(), 0, 0], &Guard::Nothing);
+                }
             } else {
                 slist::ExpInterlockedPushEntrySList(head, block.cast());
             }

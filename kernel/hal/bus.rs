@@ -340,8 +340,10 @@ pub fn init() -> Result<(), &'static str> {
     let driver = driver::builtin(SERVICE, |object| {
         // SAFETY: the driver object being set up.
         unsafe {
-            (*object).MajorFunction[usize::from(IRP_MJ_PNP)] = Some(dispatch_pnp);
-            (*object).MajorFunction[usize::from(IRP_MJ_POWER)] = Some(dispatch_power);
+            (*object).MajorFunction[usize::from(IRP_MJ_PNP)] =
+                crate::ke::seh::DriverFn::some(dispatch_pnp);
+            (*object).MajorFunction[usize::from(IRP_MJ_POWER)] =
+                crate::ke::seh::DriverFn::some(dispatch_power);
         }
     })
     .map_err(|_| "the HAL's driver object could not be made")?;

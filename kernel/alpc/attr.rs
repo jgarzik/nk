@@ -3,14 +3,13 @@
 
 use super::{
     AlpcSection, DeliveredHandle, KernelMessage, MAX_ALPC_RESERVES, MAX_ALPC_SECTION_SIZE,
-    MAX_PORT_SEC_CTXS, MAX_PORT_SECTIONS, PAGE_READWRITE, SECTION_MAP_READ, SECTION_MAP_WRITE,
-    STATE, SecCtx, alpc_object_type_code, attach_delivered_handles, capture_current_sender,
-    ref_port, release_handle_transfer, release_handle_transfers,
+    MAX_PORT_SEC_CTXS, MAX_PORT_SECTIONS, PAGE_READWRITE, SECTION_MAP_WRITE, STATE, SecCtx,
+    alpc_object_type_code, attach_delivered_handles, capture_current_sender, ref_port,
+    release_handle_transfer, release_handle_transfers,
 };
 use crate::mm::view;
 use crate::ob::object::ObRef;
 use crate::ob::{handle, object};
-use crate::ps;
 use crate::svc::capture::{self, Requestor, UserIn, UserInOut, UserOut, UserVa};
 use crate::svc::pod::FromBytes;
 use alloc::vec::Vec;
@@ -122,7 +121,7 @@ pub(super) fn capture_send_attrs<'s>(
     let mut extra_handles_tx = Vec::new();
     let capture_one_handle =
         |raw_handle: u64, hflags: u32, desired: u32| -> Result<HandleTransfer, NTSTATUS> {
-            let (obj, info) = handle::reference_for(raw_handle, None, 0, rq.handle_mode())?;
+            let (obj, info) = handle::reference_for(raw_handle, None, 0, rq)?;
             // SAFETY: `obj` is a live referenced object.
             let ty = unsafe { object::type_of(obj.body()) };
             let same_access = (hflags & ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS) != 0;
@@ -241,8 +240,8 @@ pub(super) fn write_recv_attrs(
         pending_handles.push(ht);
     }
     pending_handles.extend_from_slice(&msg.extra_handles);
-    let mut mapped_view: Option<*mut c_void> = None;
-    let mut opened_handles: Vec<DeliveredHandle> = Vec::new();
+    let mut mapped_view: Option<AlpcPendingView> = None;
+    let mut pending_delivered: Vec<(handle::PendingHandle, u32, u32)> = Vec::new();
     let res = (|| -> Result<(), NTSTATUS> {
         if attr.is_null() {
             return Ok(());
@@ -267,17 +266,17 @@ pub(super) fn write_recv_attrs(
 
         if let Some(v) = msg.view
             && let Some(off) = alpc_attr_offset(alloc, ALPC_MESSAGE_VIEW_ATTRIBUTE)
-            && let Ok((vbase, vsize)) =
+            && let Ok(pending_view) =
                 map_alpc_section_into_current(receiving_port, v.section_id, v.view_size, true)
         {
-            mapped_view = Some(vbase);
             let dv = ALPC_DATA_VIEW_ATTR {
                 Flags: 0,
                 _pad: 0,
                 SectionHandle: v.section_id as *mut c_void,
-                ViewBase: vbase,
-                ViewSize: vsize,
+                ViewBase: pending_view.view_ptr(),
+                ViewSize: pending_view.size(),
             };
+            mapped_view = Some(pending_view);
             out.write_at(off, dv)?;
             valid |= ALPC_MESSAGE_VIEW_ATTRIBUTE;
         }
@@ -287,35 +286,31 @@ pub(super) fn write_recv_attrs(
             if let Some(off) = alpc_attr_offset(alloc, ALPC_MESSAGE_HANDLE_ATTRIBUTE) {
                 let kernel_handle = !rq.is_user();
                 for ht in to_open {
+                    if ht.object_body == 0 {
+                        continue;
+                    }
                     let body = core::ptr::with_exposed_provenance_mut::<u8>(ht.object_body);
                     let access = ht.granted_access;
-                    // SAFETY: `body` carries one reference transferred from sender.
-                    let opened = unsafe {
-                        handle::open_with(
-                            body,
-                            access,
-                            Attributes {
-                                inherit: false,
-                                protect_from_close: false,
-                            },
-                            kernel_handle,
-                        )
-                    };
-                    release_handle_transfer(ht);
-                    if let Ok(h) = opened {
-                        opened_handles.push(DeliveredHandle {
-                            handle: h,
-                            object_type: ht.object_type,
-                            granted_access: access,
-                        });
+                    // SAFETY: `ht.object_body` carries one reference transferred from sender.
+                    let obj = unsafe { object::ObRef::adopt(body) };
+                    if let Ok(pending) = handle::PendingHandle::reserve_untyped(
+                        &obj,
+                        access,
+                        Attributes {
+                            inherit: false,
+                            protect_from_close: false,
+                        },
+                        kernel_handle,
+                    ) {
+                        pending_delivered.push((pending, ht.object_type, access));
                     }
                 }
-                if !opened_handles.is_empty() {
+                if !pending_delivered.is_empty() {
                     let ha = ALPC_HANDLE_ATTR {
                         Flags: ALPC_HANDLEFLG_DUPLICATE_INDIRECT,
                         _pad: 0,
                         Handle: core::ptr::null_mut(),
-                        ObjectType: u32::try_from(opened_handles.len()).unwrap_or(u32::MAX),
+                        ObjectType: u32::try_from(pending_delivered.len()).unwrap_or(u32::MAX),
                         DesiredAccess: 0,
                     };
                     out.write_at(off, ha)?;
@@ -332,33 +327,81 @@ pub(super) fn write_recv_attrs(
     })();
     release_handle_transfers(pending_handles);
     if res.is_err() {
-        for dh in opened_handles {
-            let _ = handle::close_for(dh.handle, rq.handle_mode());
+        drop(pending_delivered);
+        drop(mapped_view);
+    } else {
+        if let Some(v) = mapped_view {
+            let _ = v.commit();
         }
-        if let Some(vbase) = mapped_view {
-            let _ = crate::mm::view::unmap_view_of_section(
-                rq,
-                nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                UserVa::from_usize(vbase.addr()),
-            );
+        if !pending_delivered.is_empty() {
+            let mut opened_handles = Vec::new();
+            let _ = opened_handles.try_reserve(pending_delivered.len());
+            for (pending, object_type, granted_access) in pending_delivered {
+                if let Ok(h) = pending.publish() {
+                    opened_handles.push(DeliveredHandle {
+                        handle: h.as_u64(),
+                        object_type,
+                        granted_access,
+                    });
+                }
+            }
+            if !opened_handles.is_empty() {
+                attach_delivered_handles(msg.id.0, opened_handles);
+            }
         }
-    } else if !opened_handles.is_empty() {
-        attach_delivered_handles(msg.id.0, opened_handles);
     }
     res
 }
 
+/// Convert a [`view::PendingProcessView`]'s base address into a user-space
+/// pointer for ALPC/LPC view attribute copy-out.
+pub(super) fn pending_view_ptr(v: &view::PendingProcessView) -> *mut c_void {
+    core::ptr::with_exposed_provenance_mut(v.base_usize())
+}
+
+/// A pending ALPC port-section view whose `AlpcSection.remote_view_base`
+/// metadata is written only when [`Self::commit`] publishes the view after
+/// user copy-out succeeds.
+pub(super) struct AlpcPendingView {
+    view: view::PendingProcessView,
+    owner_port: PortId,
+    section_id: u64,
+}
+
+impl AlpcPendingView {
+    #[inline]
+    pub(super) fn view_ptr(&self) -> *mut c_void {
+        pending_view_ptr(&self.view)
+    }
+
+    #[inline]
+    pub(super) fn size(&self) -> usize {
+        self.view.size()
+    }
+
+    pub(super) fn commit(self) -> (u64, u64) {
+        let (base, size) = self.view.commit();
+        let mut st = STATE.lock();
+        if let Some(meta) = st.engine.port_meta_mut(self.owner_port)
+            && let Some(sec) = meta.sections.iter_mut().find(|s| s.id == self.section_id)
+        {
+            sec.remote_view_base = base;
+        }
+        (base, size)
+    }
+}
+
 /// Map an ALPC port section (`section_id`) authorized for `caller_port` into
-/// the current process directly via `mm::view::map_view_in_space`. When
-/// `allow_peer` is `false` (`NtAlpcCreateSectionView`), the section must belong
-/// to `caller_port` or its server group; when `true` (receiving a sender-transferred
-/// `ViewTransfer`), connected peers are also authorized.
+/// the current process directly via `mm::view::map_view_in_current_pending`.
+/// When `allow_peer` is `false` (`NtAlpcCreateSectionView`), the section must
+/// belong to `caller_port` or its server group; when `true` (receiving a
+/// sender-transferred `ViewTransfer`), connected peers are also authorized.
 pub(super) fn map_alpc_section_into_current(
     caller_port: PortId,
     section_id: u64,
     req_size: usize,
     allow_peer: bool,
-) -> Result<(*mut c_void, usize), NTSTATUS> {
+) -> Result<AlpcPendingView, NTSTATUS> {
     let (owner_port, sec_ref, sec_offset, sec_size, writable) = {
         let st = STATE.read();
         let found = st.engine.ports_meta().find_map(|(owner_pid, meta)| {
@@ -396,43 +439,21 @@ pub(super) fn map_alpc_section_into_current(
     } else {
         req_size.min(sec_size)
     };
-    let proc = ps::process::PsGetCurrentProcess();
-    // SAFETY: current process is live.
-    let Some(space) = (unsafe { ps::process::address_space(proc) }) else {
-        return Err(STATUS_INVALID_HANDLE);
-    };
     let protect = if writable {
         PAGE_READWRITE
     } else {
         nk_mm::protect::PAGE_READONLY
     };
-    // SAFETY: `sec_ref` is a live `SECTION_TYPE` object and `space` is current process's space.
-    let (base, size, _) = unsafe {
-        view::map_view_in_space(
-            sec_ref.body().cast(),
-            space,
-            0,
-            sec_offset,
-            map_size as u64,
-            0,
-            protect,
-            nk_mm::vad::USER_PROBE_VA,
-        )
-    }?;
-    {
-        let mut st = STATE.lock();
-        if let Some(meta) = st.engine.port_meta_mut(owner_port)
-            && let Some(sec) = meta.sections.iter_mut().find(|s| s.id == section_id)
-        {
-            sec.remote_view_base = base;
-        }
-    }
-    let base_usize = usize::try_from(base).map_err(|_| STATUS_INVALID_PARAMETER)?;
-    let size_usize = usize::try_from(size).map_err(|_| STATUS_INVALID_PARAMETER)?;
-    Ok((
-        core::ptr::with_exposed_provenance_mut(base_usize),
-        size_usize,
-    ))
+    let sec_typed = sec_ref
+        .downcast::<crate::mm::section::Section>()
+        .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
+    let pending_view =
+        view::map_view_in_current_pending(&sec_typed, sec_offset, map_size as u64, protect)?;
+    Ok(AlpcPendingView {
+        view: pending_view,
+        owner_port,
+        section_id,
+    })
 }
 
 /// Remove a section from `port_id`'s `PortMeta` and drop its `SendRef` outside
@@ -471,12 +492,12 @@ pub(crate) fn alpc_create_port_section(
         return Err(STATUS_INVALID_PARAMETER);
     };
     let (sec_ref, writable) = if !section_handle.is_null() {
-        let (r, info) = handle::reference_typed::<crate::mm::section::Section>(
+        let r = handle::lookup::<crate::mm::section::Section, crate::mm::section::SectionMapRead>(
             section_handle,
-            SECTION_MAP_READ,
-            rq.handle_mode(),
+            rq,
         )?;
-        (r, (info.granted & SECTION_MAP_WRITE) != 0)
+        let writable = (r.granted_access() & SECTION_MAP_WRITE) != 0;
+        (r.into_inner(), writable)
     } else {
         (
             view::create_pagefile_section(size as u64, PAGE_READWRITE, true)?,
@@ -559,18 +580,12 @@ pub(crate) fn alpc_create_section_view(
         return Err(STATUS_INVALID_PARAMETER);
     }
     let (mut attr, attr_out) = view_attributes.read_for_write()?;
-    let (base, size) =
+    let pending_view =
         map_alpc_section_into_current(port_id, attr.SectionHandle as u64, attr.ViewSize, false)?;
-    attr.ViewBase = base;
-    attr.ViewSize = size;
-    if let Err(st) = attr_out.write(attr) {
-        let _ = crate::mm::view::unmap_view_of_section(
-            rq,
-            nk_ntabi::ob::Handle::CURRENT_PROCESS,
-            UserVa::from_usize(base.addr()),
-        );
-        return Err(st);
-    }
+    attr.ViewBase = pending_view.view_ptr();
+    attr.ViewSize = pending_view.size();
+    attr_out.write(attr)?;
+    let _ = pending_view.commit();
     Ok(STATUS_SUCCESS)
 }
 

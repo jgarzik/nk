@@ -9,7 +9,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::seh::{self, DriverFn, Guard};
+use crate::ke::seh::{self, DriverCall, DriverFn, Guard};
 use core::cmp::Ordering;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -26,7 +26,7 @@ mod adapter {
     use core::ffi::c_void;
     use core::ptr::addr_of_mut;
 
-    use crate::ke::seh::{DriverFn, Guard};
+    use crate::ke::seh::{DriverCall, Guard};
     use nk_ntabi::rtl::{
         GENERIC_GREATER_THAN, GENERIC_LESS_THAN, RTL_AVL_TABLE, RTL_AVL_TREE, RTL_BALANCED_LINKS,
         RTL_BALANCED_NODE,
@@ -63,13 +63,13 @@ mod adapter {
         pub(super) unsafe fn order(&self, buffer: *mut c_void, at: usize) -> Ordering {
             // SAFETY: per the contract; no NK RAII guards are held.
             unsafe {
-                let compare = DriverFn::new((*self.0).CompareRoutine);
+                let compare = (*self.0).CompareRoutine;
                 let res = compare
-                    .invoke(
-                        [self.0.addr(), buffer.addr(), at + HEADER, 0],
+                    .call(
+                        (self.0, buffer, (at + HEADER) as *mut c_void),
                         &Guard::Nothing,
                     )
-                    .expect("an AVL table's compare routine") as u32;
+                    .expect("an AVL table's compare routine");
                 match res {
                     GENERIC_LESS_THAN => Ordering::Less,
                     GENERIC_GREATER_THAN => Ordering::Greater,
@@ -252,9 +252,9 @@ pub unsafe extern "system" fn RtlInitializeGenericTableAvl(
         (*table).DepthOfTree = 0;
         (*table).RestartKey = null_mut();
         (*table).DeleteCount = 0;
-        (*table).CompareRoutine = compare;
-        (*table).AllocateRoutine = allocate;
-        (*table).FreeRoutine = free;
+        (*table).CompareRoutine = DriverFn::new(compare);
+        (*table).AllocateRoutine = DriverFn::new(allocate);
+        (*table).FreeRoutine = DriverFn::new(free);
         (*table).TableContext = context;
     }
 }
@@ -288,13 +288,11 @@ pub unsafe extern "C" fn RtlInsertElementGenericTableAvl(
             }
             Search::Absent { parent, left } => (parent, left),
         };
-        let allocate = DriverFn::new((*table).AllocateRoutine);
+        let allocate = (*table).AllocateRoutine;
         let node = allocate
-            .invoke(
-                [table.addr(), (size + HEADER as u32) as usize, 0, 0],
-                &Guard::Nothing,
-            )
-            .expect("an AVL table's allocate routine");
+            .call((table, size + HEADER as u32), &Guard::Nothing)
+            .expect("an AVL table's allocate routine")
+            .addr();
         let node = core::ptr::with_exposed_provenance_mut::<c_void>(node);
         if node.is_null() {
             return null_mut();
@@ -342,13 +340,11 @@ pub unsafe extern "C" fn RtlInsertElementGenericTableFullAvl(
             say(false);
             return (node_or_parent as usize + HEADER) as *mut c_void;
         }
-        let allocate = DriverFn::new((*table).AllocateRoutine);
+        let allocate = (*table).AllocateRoutine;
         let node = allocate
-            .invoke(
-                [table.addr(), (size + HEADER as u32) as usize, 0, 0],
-                &Guard::Nothing,
-            )
-            .expect("an AVL table's allocate routine");
+            .call((table, size + HEADER as u32), &Guard::Nothing)
+            .expect("an AVL table's allocate routine")
+            .addr();
         let node = core::ptr::with_exposed_provenance_mut::<c_void>(node);
         if node.is_null() {
             say(false);
@@ -515,8 +511,8 @@ pub unsafe extern "C" fn RtlDeleteElementGenericTableAvl(
         (*table).RestartKey = null_mut();
         (*table).WhichOrderedElement = 0;
         (*table).OrderedPointer = null_mut();
-        let free = DriverFn::new((*table).FreeRoutine);
-        free.invoke([table.addr(), node, 0, 0], &Guard::Nothing)
+        let free = (*table).FreeRoutine;
+        free.call((table, node as *mut c_void), &Guard::Nothing)
             .expect("an AVL table's free routine");
         1
     }
@@ -547,8 +543,8 @@ pub unsafe extern "C" fn RtlDeleteElementGenericTableAvlEx(
         (*table).RestartKey = null_mut();
         (*table).WhichOrderedElement = 0;
         (*table).OrderedPointer = null_mut();
-        let free = DriverFn::new((*table).FreeRoutine);
-        free.invoke([table.addr(), node_or_parent.addr(), 0, 0], &Guard::Nothing)
+        let free = (*table).FreeRoutine;
+        free.call((table, node_or_parent), &Guard::Nothing)
             .expect("an AVL table's free routine");
     }
 }

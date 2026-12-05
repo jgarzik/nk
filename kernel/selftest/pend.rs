@@ -199,7 +199,8 @@ unsafe extern "C" fn control(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
             timer::KeSetTimer(TIMER.ptr(), -delay * 10_000, DPC.ptr());
         } else if how == code(BY_WORKER) {
             (&raw mut (*WORK.ptr()).List.Flink).write(core::ptr::null_mut());
-            (&raw mut (*WORK.ptr()).WorkerRoutine).write(Some(work_routine));
+            (&raw mut (*WORK.ptr()).WorkerRoutine)
+                .write(crate::ke::seh::DriverFn::some(work_routine));
             work::ExQueueWorkItem(WORK.ptr(), 1);
         } else if how != code(HOLD) {
             HELD.store(core::ptr::null_mut(), Ordering::Release);
@@ -230,11 +231,16 @@ fn with_driver(test: impl FnOnce(u64) -> Result<u32, &'static str>) -> Result<u3
     // SAFETY: the test's own driver object, set up as `driver::load`
     // sets one up; static storage for the driver's DPC and timer.
     let result = unsafe {
-        (*driver).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
-        (*driver).MajorFunction[usize::from(IRP_MJ_CREATE)] = Some(create_close);
-        (*driver).MajorFunction[usize::from(IRP_MJ_CLOSE)] = Some(create_close);
-        (*driver).MajorFunction[usize::from(IRP_MJ_CLEANUP)] = Some(create_close);
-        (*driver).MajorFunction[usize::from(IRP_MJ_DEVICE_CONTROL)] = Some(control);
+        (*driver).MajorFunction = [crate::ke::seh::DriverFn::some(irp::invalid_device_request);
+            IRP_MJ_MAXIMUM_FUNCTION + 1];
+        (*driver).MajorFunction[usize::from(IRP_MJ_CREATE)] =
+            crate::ke::seh::DriverFn::some(create_close);
+        (*driver).MajorFunction[usize::from(IRP_MJ_CLOSE)] =
+            crate::ke::seh::DriverFn::some(create_close);
+        (*driver).MajorFunction[usize::from(IRP_MJ_CLEANUP)] =
+            crate::ke::seh::DriverFn::some(create_close);
+        (*driver).MajorFunction[usize::from(IRP_MJ_DEVICE_CONTROL)] =
+            crate::ke::seh::DriverFn::some(control);
         dpc::KeInitializeDpc(DPC.ptr(), Some(dpc_routine), core::ptr::null_mut());
         timer::KeInitializeTimer(TIMER.ptr());
         if device::IoCreateDevice(
@@ -419,7 +425,7 @@ fn cancel_async_on_exit(_opened: u64) -> Result<u32, &'static str> {
                 &raw mut (*ctx).iosb,
                 file::Buffer::NONE,
                 file::Buffer::NONE,
-                KERNEL_MODE,
+                &crate::svc::capture::Requestor::kernel(),
             ) {
                 Ok(s) | Err(s) => s,
             };
@@ -590,7 +596,9 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
         // SAFETY: `ctx` and `(*ctx).file` outlive all worker threads.
         unsafe {
             for _ in 0..(*ctx).rounds {
-                if file::acquire_file_lock((*ctx).file, KERNEL_MODE) == STATUS_SUCCESS {
+                if file::acquire_file_lock((*ctx).file, crate::svc::capture::PreviousMode::Kernel)
+                    == STATUS_SUCCESS
+                {
                     time::stall(20);
                     file::release_file_lock((*ctx).file);
                     (*ctx).completed.fetch_add(1, Ordering::AcqRel);
@@ -605,7 +613,8 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
             (*ctx)
                 .alert_thread
                 .store(thread::current().addr(), Ordering::Release);
-            let st = file::acquire_file_lock((*ctx).file, KERNEL_MODE);
+            let st =
+                file::acquire_file_lock((*ctx).file, crate::svc::capture::PreviousMode::Kernel);
             (*ctx).alert_status.store(st, Ordering::Release);
             if st == STATUS_SUCCESS {
                 file::release_file_lock((*ctx).file);
@@ -618,8 +627,13 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
         ..OpenRequest::new("\\Device\\NkPend")
     };
     let (h, _) = file::open(&req).map_err(|_| "could not open alertable sync file")?;
-    let (fo_ref, _) =
-        file::reference_file_for_io(h, KERNEL_MODE, file::Needs::All(0)).map_err(|_| "file ref")?;
+    // SAFETY: kernel-mode selftest inspecting the file object created above.
+    let (fo_ref, _) = file::reference_file_for_io(
+        h,
+        &unsafe { crate::svc::capture::Requestor::kernel() },
+        file::Needs::All(0),
+    )
+    .map_err(|_| "file ref")?;
     let fo = fo_ref.as_ptr();
 
     let mut ctx = LockCtx {
@@ -632,7 +646,9 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
 
     // Part 1: Alertable waiter returns STATUS_ALERTED while lock is held.
     // SAFETY: `fo_ref` keeps `fo` live.
-    if unsafe { file::acquire_file_lock(fo, KERNEL_MODE) } != STATUS_SUCCESS {
+    if unsafe { file::acquire_file_lock(fo, crate::svc::capture::PreviousMode::Kernel) }
+        != STATUS_SUCCESS
+    {
         let _ = file::close(h);
         return Err("initial acquire_file_lock failed");
     }
@@ -649,7 +665,12 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
         // SAFETY: `fo` is live; wait until waiter increments `Waiters`.
         if t != 0 && unsafe { (&raw const (*fo).Waiters).read_volatile() } > 0 {
             // SAFETY: `t` is the live waiter thread.
-            unsafe { wait::alert(t as *mut thread::Thread, KERNEL_MODE) };
+            unsafe {
+                wait::alert(
+                    t as *mut thread::Thread,
+                    crate::svc::capture::PreviousMode::Kernel,
+                )
+            };
             break;
         }
         // SAFETY: 1 ms delay.

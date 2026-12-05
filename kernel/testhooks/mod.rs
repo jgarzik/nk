@@ -7,30 +7,24 @@
 
 pub use crate::rt::{unwatch, watch};
 
-/// RAII guard that switches `KTHREAD.PreviousMode` for a selftest scope and
-/// restores the prior value on drop.
-#[must_use = "dropping PreviousModeGuard immediately restores PreviousMode"]
-pub struct PreviousModeGuard {
-    old: i8,
-    _not_send: core::marker::PhantomData<*const ()>,
-}
-
-impl PreviousModeGuard {
-    /// Switch `PreviousMode` to `mode` for the duration of a selftest scope.
-    pub fn enter(mode: i8) -> Self {
-        Self {
-            // SAFETY: selftest-only harness switching mode for a scoped test block.
-            old: unsafe { crate::ke::thread::set_previous_mode(mode) },
-            _not_send: core::marker::PhantomData,
+/// Run `f` with `KTHREAD.PreviousMode` lowered to `USER_MODE`, unconditionally
+/// restoring the prior mode on return or SEH unwind via `ke::seh::drop_on_unwind`.
+///
+/// Safe because this helper can only *lower* privilege to `USER_MODE` (if the
+/// caller was already in `USER_MODE`, restoring `old` leaves it in `USER_MODE`)
+/// and the internal guard cannot be leaked via `core::mem::forget`.
+pub fn with_user_previous_mode<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(i8);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: restoring prior `PreviousMode` saved in `with_user_previous_mode`.
+            unsafe { crate::ke::thread::set_previous_mode(self.0) };
         }
     }
-}
-
-impl Drop for PreviousModeGuard {
-    fn drop(&mut self) {
-        // SAFETY: restoring prior `PreviousMode` saved in `enter`.
-        unsafe { crate::ke::thread::set_previous_mode(self.old) };
-    }
+    // SAFETY: lowering `PreviousMode` to `USER_MODE` for the duration of `f`;
+    // `drop_on_unwind` restores `old` on both normal return and SEH unwind.
+    let guard = Restore(unsafe { crate::ke::thread::set_previous_mode(nk_ntabi::io::USER_MODE) });
+    crate::ke::seh::drop_on_unwind(guard, |_| f())
 }
 
 /// Build a minimal `UserProcessState` for selftest processes created via

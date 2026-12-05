@@ -631,9 +631,10 @@ unsafe fn call_monitor(
     routine: usize,
     guard: &crate::ex::pushlock::RankedMutexGuard<'_>,
 ) -> NTSTATUS {
-    let guard = Guard::Undo {
+    let guard = Guard::UndoGuards {
         undo: unlock_monitors_unwind,
         context: core::ptr::without_provenance_mut(usize::from(guard.entered_rank())),
+        thread_guards: 1,
     };
     // SAFETY: per the contract; the host silo is the null argument.
     unsafe { seh::call(routine, [0, 0, 0, 0], &guard) as NTSTATUS }
@@ -947,14 +948,9 @@ mod embedded_tests {
         if jst != STATUS_SUCCESS {
             return Err("NtCreateJobObject failed in PsGetJobSilo test");
         }
-        let jref = crate::ob::handle::reference_for(
-            job_h.as_u64(),
-            Some(&raw const object::JOB_TYPE),
-            0,
-            nk_ob::handles::Mode::Kernel,
-        );
-        let _ = crate::ob::handle::close_for(job_h.as_u64(), nk_ob::handles::Mode::Kernel);
-        let (job_ob, _) = jref.map_err(|_| "PsGetJobSilo test failed to ref job")?;
+        let jref = crate::ob::handle::reference(job_h.as_u64(), Some(&raw const object::JOB_TYPE));
+        let _ = crate::ob::handle::close(job_h.as_u64());
+        let job_ob = jref.map_err(|_| "PsGetJobSilo test failed to ref job")?;
         // SAFETY: `job_ob` keeps the live `JOB_TYPE` object alive.
         if unsafe { PsGetJobSilo(job_ob.body().cast(), &raw mut silo) } != STATUS_SUCCESS
             || !silo.is_null()

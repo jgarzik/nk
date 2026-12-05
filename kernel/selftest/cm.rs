@@ -1,12 +1,13 @@
 //! Tests of the registry, through the routines drivers call.
 
 use super::{except, resources};
-use crate::cm::{
-    RtlQueryRegistryValues, RtlQueryRegistryValuesEx, ZwCreateKey, ZwDeleteKey, ZwDeleteValueKey,
-    ZwEnumerateKey, ZwEnumerateValueKey, ZwOpenKey, ZwQueryKey, ZwQueryValueKey, ZwSetValueKey,
-};
+use crate::cm::{RtlQueryRegistryValues, RtlQueryRegistryValuesEx};
 use crate::ke::thread;
-use crate::ps::ZwClose;
+use crate::svc::zw::ZwClose;
+use crate::svc::zw::{
+    ZwCreateKey, ZwDeleteKey, ZwDeleteValueKey, ZwEnumerateKey, ZwEnumerateValueKey, ZwOpenKey,
+    ZwQueryKey, ZwQueryValueKey, ZwSetValueKey,
+};
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -1226,7 +1227,7 @@ fn z(text: &str) -> Vec<u16> {
 
 /// The entry that ends a table.
 const END: RTL_QUERY_REGISTRY_TABLE = RTL_QUERY_REGISTRY_TABLE {
-    QueryRoutine: None,
+    QueryRoutine: crate::ke::seh::DriverFn::NULL,
     Flags: 0,
     Name: core::ptr::null_mut(),
     EntryContext: core::ptr::null_mut(),
@@ -1251,7 +1252,7 @@ fn direct<T>(flags: u32, name: &[u16], target: *mut T, expect: u32) -> RTL_QUERY
 /// if there is none), with `tag` as the entry's context.
 fn calling(flags: u32, name: Option<&[u16]>, tag: usize) -> RTL_QUERY_REGISTRY_TABLE {
     RTL_QUERY_REGISTRY_TABLE {
-        QueryRoutine: Some(routine),
+        QueryRoutine: crate::ke::seh::DriverFn::some(routine),
         Flags: flags,
         Name: name.map_or(core::ptr::null_mut(), |name| name.as_ptr().cast_mut()),
         EntryContext: core::ptr::without_provenance_mut(tag),
@@ -2005,13 +2006,13 @@ extern "C" fn query_and_raise(_: usize) {
             ..END
         },
         RTL_QUERY_REGISTRY_TABLE {
-            QueryRoutine: Some(raising),
+            QueryRoutine: crate::ke::seh::DriverFn::some(raising),
             Flags: TOPKEY,
             Name: MULTI.as_ptr().cast_mut(),
             ..END
         },
         RTL_QUERY_REGISTRY_TABLE {
-            QueryRoutine: Some(raising),
+            QueryRoutine: crate::ke::seh::DriverFn::some(raising),
             Name: ABSENT.as_ptr().cast_mut(),
             DefaultType: REG_SZ,
             DefaultData: DEFAULT_TEXT.as_ptr().cast_mut().cast(),

@@ -35,9 +35,8 @@ use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
 use nk_ntabi::mm::{
     SEC_BASED, SEC_COMMIT, SEC_FILE, SEC_IMAGE, SEC_IMAGE_NO_EXECUTE, SEC_LARGE_PAGES,
     SEC_NO_CHANGE, SEC_NOCACHE, SEC_PROTECTED_IMAGE, SEC_RESERVE, SEC_WRITECOMBINE,
-    SECTION_BASIC_INFORMATION, SECTION_BASIC_INFORMATION_CLASS, SECTION_EXTEND_SIZE,
-    SECTION_IMAGE_INFORMATION, SECTION_IMAGE_INFORMATION_CLASS, SECTION_MAP_EXECUTE,
-    SECTION_MAP_READ, SECTION_MAP_WRITE, SECTION_QUERY, VIEW_SHARE, VIEW_UNMAP,
+    SECTION_BASIC_INFORMATION, SECTION_BASIC_INFORMATION_CLASS, SECTION_IMAGE_INFORMATION,
+    SECTION_IMAGE_INFORMATION_CLASS, VIEW_SHARE, VIEW_UNMAP,
 };
 use nk_ntabi::ob::{
     OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES,
@@ -47,7 +46,6 @@ use nk_ob::handles::Attributes;
 use nk_pe::{DIR_BASERELOC, MACHINE_NATIVE, Pe, SCN_MEM_EXECUTE, SCN_MEM_READ, SCN_MEM_WRITE};
 
 const PAGE_MASK: u64 = PAGE_SIZE as u64 - 1;
-const PROCESS_VM_OPERATION: u32 = 0x0008;
 const SUBSECTION_BYTES: u64 = (SUBSECTION_PAGES * PAGE_SIZE) as u64;
 
 /// Backing storage for an anonymous pagefile-backed section (`M-10`).
@@ -1473,6 +1471,147 @@ pub unsafe fn map_view_in_space(
     }
 }
 
+/// A mapped section view in a borrowed [`AddressSpace`] guarded by its
+/// [`Vad::generation`] for safe copy-out rollback.
+///
+/// Dropping an uncommitted `PendingView` unmaps the view ONLY if the VAD at
+/// `base` still carries the exact `generation` minted when this mapping was
+/// inserted, so a concurrent unmap + remap at the same VA can never lose its
+/// replacement view.
+#[must_use = "commit a PendingView once copy-out succeeds or drop it to roll back"]
+pub struct PendingView<'a> {
+    space: &'a AddressSpace,
+    base: u64,
+    size: u64,
+    generation: u64,
+    committed: bool,
+}
+
+impl PendingView<'_> {
+    /// Page-aligned base virtual address of the mapped view.
+    #[inline]
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Byte size of the mapped view.
+    #[inline]
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Monotonic [`Vad::generation`] stamped when this view was inserted.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Disarm rollback once output parameters have been copied out.
+    #[inline]
+    pub fn commit(mut self) -> (u64, u64) {
+        self.committed = true;
+        (self.base, self.size)
+    }
+}
+
+impl Drop for PendingView<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = unmap_view_if_generation(self.space, self.base, self.generation);
+        }
+    }
+}
+
+/// Owned counterpart of [`PendingView`] holding a counted `ObRef<Process>` so
+/// helpers like ALPC/LPC can return a rollback-guarded view across function
+/// boundaries without borrowing an [`AddressSpace`].
+#[must_use = "commit a PendingProcessView once copy-out succeeds or drop it to roll back"]
+pub struct PendingProcessView {
+    process: object::ObRef<crate::ps::process::Process>,
+    base: u64,
+    size: u64,
+    generation: u64,
+    committed: bool,
+}
+
+impl PendingProcessView {
+    /// Base virtual address as `usize`.
+    #[inline]
+    pub fn base_usize(&self) -> usize {
+        self.base as usize
+    }
+
+    /// Byte size of the mapped view.
+    #[inline]
+    pub fn size(&self) -> usize {
+        self.size as usize
+    }
+
+    /// Disarm rollback once output parameters have been copied out.
+    #[inline]
+    pub fn commit(mut self) -> (u64, u64) {
+        self.committed = true;
+        (self.base, self.size)
+    }
+}
+
+impl Drop for PendingProcessView {
+    fn drop(&mut self) {
+        if !self.committed {
+            // SAFETY: `self.process` keeps the target `EPROCESS` and its `AddressSpace` alive.
+            if let Some(space) = unsafe { crate::ps::process::address_space(self.process.as_ptr()) }
+            {
+                let _ = unmap_view_if_generation(space, self.base, self.generation);
+            }
+        }
+    }
+}
+
+/// Map a view of `section` into the current process's address space, returning
+/// an owned [`PendingProcessView`] whose [`Drop`] performs a generation-checked
+/// rollback unless [`PendingProcessView::commit`] is called.
+pub fn map_view_in_current_pending(
+    section: &object::ObRef<section::Section>,
+    section_offset: u64,
+    req_view_size: u64,
+    win32_protect: u32,
+) -> Result<PendingProcessView, NTSTATUS> {
+    let proc_ptr = crate::ps::process::PsGetCurrentProcess();
+    if proc_ptr.is_null() {
+        return Err(STATUS_INVALID_HANDLE);
+    }
+    // SAFETY: current process is live; take a counted `ObRef<Process>` keeping
+    // its `AddressSpace` alive.
+    let (proc_ref, space) = unsafe {
+        let r = object::ObRef::new_typed(proc_ptr);
+        let s = crate::ps::process::address_space(r.as_ptr());
+        (r, s)
+    };
+    let Some(space) = space else {
+        return Err(STATUS_INVALID_HANDLE);
+    };
+    let (pending, _) = map_view_in_space_pending(
+        section,
+        space,
+        0,
+        section_offset,
+        req_view_size,
+        0,
+        0,
+        win32_protect,
+        USER_PROBE_VA,
+    )?;
+    let generation = pending.generation();
+    let (base, size) = pending.commit();
+    Ok(PendingProcessView {
+        process: proc_ref,
+        base,
+        size,
+        generation,
+        committed: false,
+    })
+}
+
 /// As [`map_view_in_space`], additionally pre-committing `commit_size` bytes
 /// from `section_offset` when mapping a `SEC_RESERVE` pagefile section.
 ///
@@ -1491,11 +1630,40 @@ pub unsafe fn map_view_in_space_commit(
     max_va: u64,
 ) -> Result<(u64, u64, NTSTATUS), NTSTATUS> {
     // SAFETY: per the contract.
-    let Some(user_sec) = (unsafe { section::user_section(section_body) }) else {
+    let sec_ref = unsafe { object::ObRef::new_typed(section_body) };
+    let (pending, status) = map_view_in_space_pending(
+        &sec_ref,
+        space,
+        req_base,
+        section_offset,
+        req_view_size,
+        commit_size,
+        alloc_type,
+        win32_protect,
+        max_va,
+    )?;
+    let (base, size) = pending.commit();
+    Ok((base, size, status))
+}
+
+/// Core view mapping returning a generation-guarded [`PendingView`].
+#[allow(clippy::too_many_arguments)]
+pub fn map_view_in_space_pending<'a>(
+    section: &object::ObRef<section::Section>,
+    space: &'a AddressSpace,
+    req_base: u64,
+    section_offset: u64,
+    req_view_size: u64,
+    commit_size: u64,
+    alloc_type: u32,
+    win32_protect: u32,
+    max_va: u64,
+) -> Result<(PendingView<'a>, NTSTATUS), NTSTATUS> {
+    let section_body = section.as_ptr();
+    let Some(user_sec) = section.user_section() else {
         return Err(STATUS_INVALID_HANDLE);
     };
-    // SAFETY: per the contract.
-    let sec_size = unsafe { section::section_size(section_body) };
+    let sec_size = section.size();
     let is_image = user_sec.is_image();
 
     let (section_offset, req_view_size) = if !is_image {
@@ -1655,8 +1823,7 @@ pub unsafe fn map_view_in_space_commit(
     // Take a counted `ObRef<Section>` owned by this VAD (stored in
     // `AddressSpaceInner::mapped_sections` and released when `DetachedVad` is
     // consumed by `unmap_vad_finish`).
-    // SAFETY: `section_body` is a live `SECTION_TYPE` object.
-    let sec_ref = unsafe { object::ObRef::new_typed(section_body) };
+    let sec_ref = section.clone();
 
     // Increment `ControlArea` / `ImageControlArea` view counts BEFORE inserting
     // the VAD into `inner.vads` so a concurrent `MmPurgeSection` cannot observe
@@ -1702,8 +1869,9 @@ pub unsafe fn map_view_in_space_commit(
         },
         write_watch: false,
         default_committed: !is_reserve_pf,
+        generation: 0,
     };
-    if inner.insert_mapped_vad(vad, sec_ref).is_err() {
+    let Ok(generation) = inner.insert_mapped_vad(vad, sec_ref) else {
         drop(inner);
         if !ca.is_null() {
             let _ = adjust_data_view_counts(ca, section_offset, view_size, share_write, false);
@@ -1712,10 +1880,19 @@ pub unsafe fn map_view_in_space_commit(
             section::adjust_image_view_counts(ica, false);
         }
         return Err(STATUS_CONFLICTING_ADDRESSES);
-    }
+    };
     drop(inner);
 
-    Ok((base, view_size, status))
+    Ok((
+        PendingView {
+            space,
+            base,
+            size: view_size,
+            generation,
+            committed: false,
+        },
+        status,
+    ))
 }
 
 /// Return the `ControlArea` owning PFN prototype subsections for `sec`
@@ -2576,7 +2753,6 @@ pub(crate) fn create_section(
     allocation_attributes: u32,
     file_handle: nk_ntabi::ob::Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let max_size_opt = match maximum_size.read_opt()? {
         Some(v) if v < 0 => return Err(STATUS_INVALID_PARAMETER_4),
         Some(v) => Some(v as u64),
@@ -2618,21 +2794,16 @@ pub(crate) fn create_section(
         oa.as_ref(),
         false,
         &object::SECTION_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     );
     let assigned_sd = match assigned_sd {
         Ok(sd) => sd,
         Err(sd_err) if attrs & OBJ_OPENIF != 0 && !name.is_empty() => {
-            match ob::open_by_name_typed::<section::Section>(
-                root,
-                &name,
-                attrs,
-                desired_access,
-                mode,
-            ) {
+            match ob::open_by_name_typed::<section::Section>(root, &name, attrs, desired_access, rq)
+            {
                 Ok((found, granted)) => {
-                    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
-                    let h = handle::open_typed(
+                    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
+                    let pending = handle::PendingHandle::reserve_typed(
                         &found,
                         granted,
                         Attributes {
@@ -2641,10 +2812,7 @@ pub(crate) fn create_section(
                         },
                         kernel_handle,
                     )?;
-                    if let Err(st) = section_handle.write(h) {
-                        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-                        return Err(st);
-                    }
+                    pending.publish_to(section_handle)?;
                     return Ok(STATUS_OBJECT_NAME_EXISTS);
                 }
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
@@ -2658,7 +2826,7 @@ pub(crate) fn create_section(
 
     // Resolve optional namespace root directory before allocating the section.
     let ns_root = if !name.is_empty() {
-        ob::resolve_namespace_root(root, false, mode)?
+        ob::resolve_namespace_root(root, false, rq)?
     } else {
         None
     };
@@ -2674,44 +2842,47 @@ pub(crate) fn create_section(
         let committed = (allocation_attributes & SEC_RESERVE) == 0;
         create_pagefile_section_named(sz, section_page_protection, committed, leaf_name)?
     } else {
-        const FILE_READ_DATA: u32 = 0x0001;
-        const FILE_WRITE_DATA: u32 = 0x0002;
-        const FILE_EXECUTE: u32 = 0x0020;
         let is_image_no_execute =
             (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
         // Per Windows `NtCreateSection` contract: `SEC_IMAGE` requires only
         // `FILE_EXECUTE` on `FileHandle` (e.g. `smss.exe` opens KnownDLLs with
         // `FILE_EXECUTE | SYNCHRONIZE` without `FILE_READ_DATA`);
         // `SEC_IMAGE_NO_EXECUTE` requires `FILE_READ_DATA`.
-        let mut req_file_access = if is_image {
+        let file_base = handle::lookup::<FILE_OBJECT, handle::NoAccess>(file_handle, rq)?;
+        let file_checked = if is_image {
             if is_image_no_execute {
-                FILE_READ_DATA
+                file_base
+                    .check::<crate::io::file::FileReadData>(rq)?
+                    .into_inner()
             } else {
-                FILE_EXECUTE
+                file_base
+                    .check::<crate::io::file::FileExecute>(rq)?
+                    .into_inner()
             }
         } else {
-            FILE_READ_DATA
-        };
-        if !is_image
-            && matches!(
+            let need_exec = matches!(
                 section_page_protection & 0xFF,
                 PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
-            )
-        {
-            req_file_access |= FILE_EXECUTE;
-        }
-        if !is_image
-            && matches!(
+            );
+            let need_write = matches!(
                 section_page_protection & 0xFF,
                 PAGE_READWRITE | PAGE_EXECUTE_READWRITE
-            )
-        {
-            req_file_access |= FILE_WRITE_DATA;
-        }
-        let (file_ob, _) =
-            handle::reference_typed::<FILE_OBJECT>(file_handle, req_file_access, rq.handle_mode())?;
-        let file_obj = file_ob.as_ptr();
-        // SAFETY: `file_ob` keeps `file_obj` alive across section creation.
+            );
+            let f = file_base.check::<crate::io::file::FileReadData>(rq)?;
+            let f = if need_exec {
+                f.check::<crate::io::file::FileExecute>(rq)?
+                    .check::<handle::NoAccess>(rq)?
+            } else {
+                f.check::<handle::NoAccess>(rq)?
+            };
+            if need_write {
+                f.check::<crate::io::file::FileWriteData>(rq)?.into_inner()
+            } else {
+                f.into_inner()
+            }
+        };
+        let file_obj = file_checked.as_ptr();
+        // SAFETY: `file_checked` keeps `file_obj` alive across section creation.
         unsafe {
             create_file_section_from_object(
                 file_obj,
@@ -2741,7 +2912,7 @@ pub(crate) fn create_section(
             sec_ref,
             attrs & OBJ_PERMANENT != 0,
             attrs & OBJ_OPENIF != 0,
-            mode,
+            rq,
         )?
     } else {
         ob::Inserted::Created(sec_ref)
@@ -2750,8 +2921,8 @@ pub(crate) fn create_section(
 
     let (final_ob, granted_access, existed) =
         inserted.authorize_or_resolve(desired_access, rq, attrs & OBJ_FORCE_ACCESS_CHECK != 0)?;
-    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
-    let h = handle::open_typed(
+    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
+    let pending = handle::PendingHandle::reserve_typed(
         &final_ob,
         granted_access,
         Attributes {
@@ -2760,10 +2931,7 @@ pub(crate) fn create_section(
         },
         kernel_handle,
     )?;
-    if let Err(st) = section_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-        return Err(st);
-    }
+    pending.publish_to(section_handle)?;
     Ok(if existed {
         STATUS_OBJECT_NAME_EXISTS
     } else {
@@ -2778,7 +2946,6 @@ pub(crate) fn open_section(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let Some(oa) = object_attributes.capture_oa()? else {
         return Err(STATUS_INVALID_PARAMETER);
     };
@@ -2789,9 +2956,9 @@ pub(crate) fn open_section(
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
     let (found, granted) =
-        ob::open_by_name_typed::<section::Section>(root, &name, oa_attrs, desired_access, mode)?;
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
-    let h = handle::open_typed(
+        ob::open_by_name_typed::<section::Section>(root, &name, oa_attrs, desired_access, rq)?;
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
+    let pending = handle::PendingHandle::reserve_typed(
         &found,
         granted,
         Attributes {
@@ -2800,10 +2967,7 @@ pub(crate) fn open_section(
         },
         kernel_handle,
     )?;
-    if let Err(st) = section_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-        return Err(st);
-    }
+    pending.publish_to(section_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -2816,11 +2980,7 @@ pub(crate) fn query_section(
     section_information_length: usize,
     return_length: UserOut<'_, usize>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (sec_ob, _) = handle::reference_typed::<section::Section>(
-        section_handle,
-        SECTION_QUERY,
-        rq.handle_mode(),
-    )?;
+    let sec_ob = handle::lookup::<section::Section, section::SectionQuery>(section_handle, rq)?;
     let Some(user_sec) = sec_ob.user_section() else {
         return Err(STATUS_INVALID_HANDLE);
     };
@@ -2863,22 +3023,24 @@ pub(crate) fn query_section(
     }
 }
 
-/// Shared pointer-level view mapping core used by both [`map_view_of_section`]
-/// (after handle resolution) and [`MmMapViewOfSection`] (directly on live
-/// `SECTION_TYPE` / `PROCESS_TYPE` object bodies without temporary handles).
-///
-/// # Safety
-/// `section_body` is a live `SECTION_TYPE` object.
+/// Caller I/O parameters for [`map_view_objects`].
+struct MapViewIo<'s> {
+    base_address: UserInOut<'s, *mut c_void>,
+    section_offset: UserInOut<'s, i64>,
+    view_size: UserInOut<'s, usize>,
+}
+
+/// Shared view mapping core used by both [`map_view_of_section`] (after handle
+/// resolution) and [`MmMapViewOfSection`] (directly on live `SECTION_TYPE` /
+/// `PROCESS_TYPE` object bodies without temporary handles).
 #[allow(clippy::too_many_arguments)]
-unsafe fn map_view_objects(
-    section_body: *mut section::Section,
+fn map_view_objects(
+    section: &object::ObRef<section::Section>,
     space: &AddressSpace,
     target_pid: u64,
-    base_address: UserInOut<'_, *mut c_void>,
+    io: MapViewIo<'_>,
     zero_bits: usize,
     commit_size: usize,
-    section_offset: UserInOut<'_, i64>,
-    view_size: UserInOut<'_, usize>,
     inherit_disposition: u32,
     allocation_type: u32,
     win32_protect: u32,
@@ -2886,11 +3048,11 @@ unsafe fn map_view_objects(
     if inherit_disposition != VIEW_SHARE && inherit_disposition != VIEW_UNMAP {
         return Err(STATUS_INVALID_PARAMETER_8);
     }
-    let (req_base_ptr, base_out) = base_address.read_for_write()?;
+    let (req_base_ptr, base_out) = io.base_address.read_for_write()?;
     let req_base = req_base_ptr.addr() as u64;
-    let (req_view_size, size_out) = view_size.read_for_write()?;
+    let (req_view_size, size_out) = io.view_size.read_for_write()?;
     let req_view_size = req_view_size as u64;
-    let (req_offset_opt, offset_out) = section_offset.read_opt_for_write()?;
+    let (req_offset_opt, offset_out) = io.section_offset.read_opt_for_write()?;
     let req_offset = match req_offset_opt {
         None => 0u64,
         Some(v) if v < 0 => return Err(STATUS_INVALID_PARAMETER_6),
@@ -2898,47 +3060,36 @@ unsafe fn map_view_objects(
     };
     let max_va = super::vm::zero_bits_ceiling(zero_bits)?;
 
-    // SAFETY: caller guarantees `section_body` is a live `SECTION_TYPE`.
-    let (out_base, out_size, status) = unsafe {
-        map_view_in_space_commit(
-            section_body,
-            space,
-            req_base,
-            req_offset,
-            req_view_size,
-            commit_size as u64,
-            allocation_type,
-            win32_protect,
-            max_va,
-        )
-    }?;
-
-    if let Err(st) = base_out.write(core::ptr::with_exposed_provenance_mut(out_base as usize)) {
-        let _ = unmap_view_in_space(space, out_base);
-        return Err(st);
-    }
-    if let Err(st) = size_out.write(out_size as usize) {
-        let _ = unmap_view_in_space(space, out_base);
-        return Err(st);
-    }
+    let (pending, status) = map_view_in_space_pending(
+        section,
+        space,
+        req_base,
+        req_offset,
+        req_view_size,
+        commit_size as u64,
+        allocation_type,
+        win32_protect,
+        max_va,
+    )?;
+    let out_base = pending.base();
+    let out_size = pending.size();
+    base_out.write(core::ptr::with_exposed_provenance_mut(out_base as usize))?;
+    size_out.write(out_size as usize)?;
     if req_offset_opt.is_some() {
         let aligned_off = req_offset & !(ALLOC_GRANULARITY - 1);
-        if let Err(st) = offset_out.write(aligned_off as i64) {
-            let _ = unmap_view_in_space(space, out_base);
-            return Err(st);
-        }
+        offset_out.write(aligned_off as i64)?;
     }
-    if crate::ps::notify::has_image_callbacks() {
-        // SAFETY: `section_body` is a live `SECTION_TYPE` kept alive by the caller.
-        if let Some(UserSection::Image(img, _)) = unsafe { section::user_section(section_body) } {
-            crate::ps::notify::notify_image_load(
-                &img.file_name,
-                target_pid,
-                out_base,
-                out_size as usize,
-                false,
-            );
-        }
+    let _ = pending.commit();
+    if crate::ps::notify::has_image_callbacks()
+        && let Some(UserSection::Image(img, _)) = section.user_section()
+    {
+        crate::ps::notify::notify_image_load(
+            &img.file_name,
+            target_pid,
+            out_base,
+            out_size as usize,
+            false,
+        );
     }
     Ok(status)
 }
@@ -2962,39 +3113,55 @@ pub(crate) fn map_view_of_section(
     if inherit_disposition != VIEW_SHARE && inherit_disposition != VIEW_UNMAP {
         return Err(STATUS_INVALID_PARAMETER_8);
     }
-    let req_access = match win32_protect & 0xFF {
-        PAGE_READWRITE => SECTION_MAP_READ | SECTION_MAP_WRITE,
-        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_WRITECOPY => {
-            SECTION_MAP_READ | SECTION_MAP_EXECUTE
-        }
-        PAGE_EXECUTE_READWRITE => SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_MAP_EXECUTE,
-        _ => SECTION_MAP_READ,
+    let sec_base = handle::lookup::<section::Section, section::SectionMapRead>(section_handle, rq)?;
+    let sec_ob = match win32_protect & 0xFF {
+        PAGE_READWRITE => sec_base.check::<section::SectionMapWrite>(rq)?.into_inner(),
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_WRITECOPY => sec_base
+            .check::<section::SectionMapExecute>(rq)?
+            .into_inner(),
+        PAGE_EXECUTE_READWRITE => sec_base
+            .check::<section::SectionMapWrite>(rq)?
+            .check::<section::SectionMapExecute>(rq)?
+            .into_inner(),
+        _ => sec_base.into_inner(),
     };
-    let (sec_ob, _) =
-        handle::reference_typed::<section::Section>(section_handle, req_access, rq.handle_mode())?;
-    let target = resolve_target_process(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let target =
+        resolve_target_process::<crate::ps::process::ProcessVmOperation>(rq, process_handle)?;
     let space = target.space()?;
     let target_pid = target.pid();
-    // SAFETY: `sec_ob` keeps the section alive and `target` keeps `space` alive.
-    unsafe {
-        map_view_objects(
-            sec_ob.as_ptr(),
-            space,
-            target_pid,
+    map_view_objects(
+        &sec_ob,
+        space,
+        target_pid,
+        MapViewIo {
             base_address,
-            zero_bits,
-            commit_size,
             section_offset,
             view_size,
-            inherit_disposition,
-            allocation_type,
-            win32_protect,
-        )
-    }
+        },
+        zero_bits,
+        commit_size,
+        inherit_disposition,
+        allocation_type,
+        win32_protect,
+    )
 }
 
 /// Unmap the mapped view containing `base_va` from `space`.
 pub fn unmap_view_in_space(space: &AddressSpace, base_va: u64) -> NTSTATUS {
+    unmap_view_in_space_checked(space, base_va, None)
+}
+
+/// Unmap the mapped view starting at `base_va` from `space` ONLY if its
+/// [`Vad::generation`] matches `expected_gen`.
+pub fn unmap_view_if_generation(space: &AddressSpace, base_va: u64, expected_gen: u64) -> NTSTATUS {
+    unmap_view_in_space_checked(space, base_va, Some(expected_gen))
+}
+
+fn unmap_view_in_space_checked(
+    space: &AddressSpace,
+    base_va: u64,
+    expected_gen: Option<u64>,
+) -> NTSTATUS {
     let va = base_va & !PAGE_MASK;
     let vad = {
         let mut inner = space.lock();
@@ -3005,6 +3172,11 @@ pub fn unmap_view_in_space(space: &AddressSpace, base_va: u64) -> NTSTATUS {
             return STATUS_NOT_MAPPED_VIEW;
         };
         if !matches!(found.kind, VadKind::Mapped { .. }) {
+            return STATUS_NOT_MAPPED_VIEW;
+        }
+        if let Some(gen_id) = expected_gen
+            && (found.start != va || found.generation != gen_id)
+        {
             return STATUS_NOT_MAPPED_VIEW;
         }
         if inner.is_secured(found.start, found.end) {
@@ -3044,7 +3216,8 @@ pub(crate) fn unmap_view_of_section_ex(
     base_address: UserVa,
     _flags: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let target = resolve_target_process(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let target =
+        resolve_target_process::<crate::ps::process::ProcessVmOperation>(rq, process_handle)?;
     let space = target.space()?;
     let st = unmap_view_in_space(space, base_address.addr() as u64);
     if nt_error(st) { Err(st) } else { Ok(st) }
@@ -3149,7 +3322,8 @@ pub(crate) fn flush_virtual_memory(
     let req_base = req_base_ptr.addr() as u64;
     let (req_size, size_out) = region_size.read_for_write()?;
     let req_size = req_size as u64;
-    let target = resolve_target_process(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let target =
+        resolve_target_process::<crate::ps::process::ProcessVmOperation>(rq, process_handle)?;
     let space = target.space()?;
     let start = req_base & !PAGE_MASK;
     let (flush_start, flush_len, ca_and_off) = {
@@ -3279,11 +3453,8 @@ pub(crate) fn extend_section(
         return Err(STATUS_INVALID_PARAMETER_2);
     }
     let req = req_raw as u64;
-    let (sec_ob, _) = handle::reference_typed::<section::Section>(
-        section_handle,
-        SECTION_EXTEND_SIZE,
-        rq.handle_mode(),
-    )?;
+    let sec_ob =
+        handle::lookup::<section::Section, section::SectionExtendSize>(section_handle, rq)?;
     let Some(user_sec) = sec_ob.user_section() else {
         return Err(STATUS_INVALID_HANDLE);
     };
@@ -3567,7 +3738,7 @@ pub unsafe extern "C" fn MmCreateSection(
     if section_object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    if !file_object.is_null() && file_handle.is_null() {
+    let obj = if !file_object.is_null() && file_handle.is_null() {
         let max_size_opt = if maximum_size.is_null() {
             None
         } else {
@@ -3580,60 +3751,74 @@ pub unsafe extern "C" fn MmCreateSection(
         };
         let is_image = (allocation_attributes & SEC_IMAGE) != 0
             || (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
-        // SAFETY: `file_object` is a live kernel `FILE_OBJECT` per contract.
-        let sec_ref = match unsafe {
-            create_file_section_from_object(
-                file_object,
-                max_size_opt,
-                section_page_protection,
-                allocation_attributes,
-                is_image,
-                None,
-            )
+        // SAFETY: `file_object` is a live kernel `FILE_OBJECT` per contract;
+        // run with `PreviousMode = KernelMode` so filesystem/filter acquire
+        // callbacks calling `ExGetPreviousMode()` observe `KernelMode`.
+        match unsafe {
+            crate::ke::thread::with_kernel_previous_mode(|| {
+                create_file_section_from_object(
+                    file_object,
+                    max_size_opt,
+                    section_page_protection,
+                    allocation_attributes,
+                    is_image,
+                    None,
+                )
+            })
         } {
             Ok(r) => r,
             Err(st) => return st,
-        };
-        let raw = sec_ref.into_typed_raw();
-        // SAFETY: per the contract.
-        unsafe { section_object.write(raw) };
-        return STATUS_SUCCESS;
-    }
-    let mut handle_out = nk_ntabi::ob::Handle::NULL;
-    let st = crate::ke::thread::with_kernel_previous_mode(|| {
-        // SAFETY: kernel-mode call with valid pointers per contract.
-        unsafe {
-            crate::svc::nt::NtCreateSection(
-                &raw mut handle_out,
-                desired_access,
-                object_attributes,
-                maximum_size,
-                section_page_protection,
-                allocation_attributes,
-                file_handle,
+        }
+    } else {
+        let mut handle_out = nk_ntabi::ob::Handle::NULL;
+        // SAFETY: kernel-mode export with valid pointers per caller contract.
+        let rq = unsafe { Requestor::kernel() };
+        // SAFETY: kernel-mode pointers live for the duration of `create_section`.
+        let (h_out, oa_in, max_in) = unsafe {
+            (
+                UserOut::new(&raw mut handle_out, &rq),
+                UserIn::new(object_attributes, &rq),
+                UserIn::new(maximum_size, &rq),
             )
+        };
+        // SAFETY: `MmCreateSection` is a kernel-mode export; switch
+        // `PreviousMode` to `KernelMode` around `create_section` so
+        // filesystem/filter acquire callbacks and `SeAssignSecurity` observe
+        // `KernelMode`, matching Windows `Zw` semantics.
+        let st = match unsafe {
+            crate::ke::thread::with_kernel_previous_mode(|| {
+                create_section(
+                    &rq,
+                    h_out,
+                    desired_access,
+                    oa_in,
+                    max_in,
+                    section_page_protection,
+                    allocation_attributes,
+                    file_handle,
+                )
+            })
+        } {
+            Ok(s) | Err(s) => s,
+        };
+        if !nt_success(st) {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "mm-miss: MmCreateSection(prot={section_page_protection:#x} attr={allocation_attributes:#x}) -> {st:#x}"
+                );
+            }
+            return st;
         }
-    });
-    if !nt_success(st) {
-        if crate::kd::trace_miss() {
-            kprintln!(
-                "mm-miss: MmCreateSection(prot={section_page_protection:#x} attr={allocation_attributes:#x}) -> {st:#x}"
-            );
-        }
-        return st;
-    }
-    let obj = match handle::reference_typed::<section::Section>(
-        handle_out,
-        0,
-        nk_ob::handles::Mode::Kernel,
-    ) {
-        Ok((r, _)) => r,
-        Err(e) => {
-            let _ = handle::close_for(handle_out.as_u64(), nk_ob::handles::Mode::Kernel);
-            return e;
-        }
+        let obj = match handle::lookup::<section::Section, handle::NoAccess>(handle_out, &rq) {
+            Ok(r) => r.into_inner(),
+            Err(e) => {
+                let _ = handle::close_for(handle_out.as_u64(), &rq);
+                return e;
+            }
+        };
+        let _ = handle::close_for(handle_out.as_u64(), &rq);
+        obj
     };
-    let _ = handle::close_for(handle_out.as_u64(), nk_ob::handles::Mode::Kernel);
     // Transfer the single ObRef ownership to the caller (released via ObDereferenceObject).
     let raw = obj.into_typed_raw();
     // SAFETY: per the contract.
@@ -3693,23 +3878,35 @@ pub unsafe extern "C" fn MmMapViewOfSection(
             .read_unaligned()
     };
     // SAFETY: live section & process objects with kernel-mode pointer parameters.
-    let rq = unsafe { Requestor::kernel() };
+    let (sec_ref, rq) = unsafe {
+        (
+            object::ObRef::new_typed(section_object),
+            Requestor::kernel(),
+        )
+    };
     // SAFETY: kernel-mode `MmMapViewOfSection` caller guarantees live pointer parameters.
-    let st = match unsafe {
-        map_view_objects(
-            section_object,
-            space,
-            target_pid,
+    let (base_io, off_io, size_io) = unsafe {
+        (
             UserInOut::new(base_address, &rq),
-            zero_bits,
-            commit_size,
             UserInOut::new(section_offset, &rq),
             UserInOut::new(view_size, &rq),
-            inherit_disposition,
-            allocation_type,
-            win32_protect,
         )
-    } {
+    };
+    let st = match map_view_objects(
+        &sec_ref,
+        space,
+        target_pid,
+        MapViewIo {
+            base_address: base_io,
+            section_offset: off_io,
+            view_size: size_io,
+        },
+        zero_bits,
+        commit_size,
+        inherit_disposition,
+        allocation_type,
+        win32_protect,
+    ) {
         Ok(s) | Err(s) => s,
     };
     if !nt_success(st) && crate::kd::trace_miss() {

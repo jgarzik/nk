@@ -79,11 +79,7 @@ pub fn terminate_process(
         user::request_terminate_current_process(exit_status);
         return Ok(STATUS_SUCCESS);
     }
-    let (target, _) = handle::reference_typed::<process::Process>(
-        process_handle,
-        PROCESS_TERMINATE,
-        rq.handle_mode(),
-    )?;
+    let target = handle::lookup::<process::Process, process::ProcessTerminate>(process_handle, rq)?;
     let me_proc = process::PsGetCurrentProcess();
     if target.as_ptr() == me_proc {
         drop(target);
@@ -104,12 +100,10 @@ pub fn get_next_process(
     _flags: u32,
     new_process_handle: capture::UserOut<'_, nk_ntabi::ob::Handle>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
-    let hmode = rq.handle_mode();
     let after_pid: u64 = if process_handle.is_null() {
         0
     } else {
-        let (prev, _) = handle::reference_typed::<process::Process>(process_handle, 0, hmode)?;
+        let prev = handle::lookup::<process::Process, handle::NoAccess>(process_handle, rq)?;
         // SAFETY: `prev` holds a live `EPROCESS`.
         unsafe {
             prev.as_ptr()
@@ -138,29 +132,17 @@ pub fn get_next_process(
     candidates.sort_unstable_by_key(|&(pid, _)| pid);
     for (_, idx) in candidates {
         let next = &procs[idx];
-        let mut h_out = nk_ntabi::ob::Handle::NULL;
-        // SAFETY: `next` holds a live `EPROCESS`; enforces `SeAccessCheck` for `UserMode`.
-        let st = unsafe {
-            crate::ob::handle::ObOpenObjectByPointer(
-                next.as_ptr().cast(),
-                handle_attributes,
-                core::ptr::null_mut(),
-                desired_access,
-                &raw const object::PROCESS_TYPE,
-                mode,
-                &raw mut h_out,
-            )
+        let pending = match handle::PendingHandle::reserve_by_ref(
+            next,
+            handle_attributes,
+            desired_access,
+            rq,
+        ) {
+            Ok(p) => p,
+            Err(STATUS_ACCESS_DENIED) => continue,
+            Err(st) => return Err(st),
         };
-        if st == STATUS_ACCESS_DENIED {
-            continue;
-        }
-        if st != STATUS_SUCCESS {
-            return Err(st);
-        }
-        if let Err(err) = new_process_handle.write(h_out) {
-            let _ = handle::close_for(h_out.as_u64(), hmode);
-            return Err(err);
-        }
+        pending.publish_to(new_process_handle)?;
         return Ok(STATUS_SUCCESS);
     }
     Err(STATUS_NO_MORE_ENTRIES)
@@ -176,16 +158,8 @@ pub fn get_next_thread(
     _flags: u32,
     new_thread_handle: capture::UserOut<'_, nk_ntabi::ob::Handle>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
-    let mode = rq.raw_mode();
-    let hmode = rq.handle_mode();
-    let req_access = if rq.is_user() {
-        PROCESS_QUERY_INFORMATION
-    } else {
-        0
-    };
-    let (proc_ref, _) =
-        handle::reference_typed::<process::Process>(process_handle, req_access, hmode)?;
+    let proc_ref =
+        handle::lookup::<process::Process, process::ProcessQueryInformation>(process_handle, rq)?;
     // SAFETY: `proc_ref` holds a live `EPROCESS`.
     let target_pid = unsafe {
         proc_ref
@@ -198,7 +172,7 @@ pub fn get_next_thread(
     let after_tid: u64 = if thread_handle.is_null() {
         0
     } else {
-        let (prev, _) = handle::reference_typed::<thread::Thread>(thread_handle, 0, hmode)?;
+        let prev = handle::lookup::<thread::Thread, handle::NoAccess>(thread_handle, rq)?;
         // SAFETY: `prev` holds a live `ETHREAD`.
         let cid = unsafe {
             prev.as_ptr()
@@ -230,26 +204,9 @@ pub fn get_next_thread(
     }
     let (_, idx) = best.ok_or(STATUS_NO_MORE_ENTRIES)?;
     let next = &threads[idx];
-    let mut h_out = nk_ntabi::ob::Handle::NULL;
-    // SAFETY: `next` holds a live `ETHREAD`; enforces `SeAccessCheck` for `UserMode`.
-    let st = unsafe {
-        crate::ob::handle::ObOpenObjectByPointer(
-            next.as_ptr().cast(),
-            handle_attributes,
-            core::ptr::null_mut(),
-            desired_access,
-            &raw const object::THREAD_TYPE,
-            mode,
-            &raw mut h_out,
-        )
-    };
-    if st != STATUS_SUCCESS {
-        return Err(st);
-    }
-    if let Err(err) = new_thread_handle.write(h_out) {
-        let _ = handle::close_for(h_out.as_u64(), hmode);
-        return Err(err);
-    }
+    let pending =
+        handle::PendingHandle::reserve_by_ref(next, handle_attributes, desired_access, rq)?;
+    pending.publish_to(new_thread_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -262,13 +219,8 @@ pub fn query_information_process(
     length: u32,
     return_length: capture::UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (target, info) =
-        handle::reference_typed::<process::Process>(process_handle, 0, rq.handle_mode())?;
-    if rq.is_user()
-        && (info.granted & (PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION)) == 0
-    {
-        return Err(STATUS_ACCESS_DENIED);
-    }
+    let target =
+        handle::lookup_any::<process::Process, process::ProcessQueryAny>(process_handle, rq)?;
     let proc_body = target.as_ptr();
     let proc_raw = proc_body.cast::<u8>();
     match class {
@@ -500,7 +452,7 @@ pub fn query_information_process(
                 return Ok(STATUS_INFO_LENGTH_MISMATCH);
             }
             let info_addr = information.addr();
-            if rq.is_user() && !crate::mm::user::in_range(info_addr, total) {
+            if rq.is_user() && crate::mm::user::UserRange::new(info_addr, total).is_none() {
                 return Err(STATUS_ACCESS_VIOLATION);
             }
             let buf_va = info_addr
@@ -561,12 +513,8 @@ pub fn set_information_process(
     information: capture::UserInOutBuf<'_>,
     length: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
-    let (target, _) = handle::reference_typed::<process::Process>(
-        process_handle,
-        PROCESS_SET_INFORMATION,
-        rq.handle_mode(),
-    )?;
+    let target =
+        handle::lookup::<process::Process, process::ProcessSetInformation>(process_handle, rq)?;
     if information.is_null() && length != 0 {
         return Err(STATUS_ACCESS_VIOLATION);
     }
@@ -595,13 +543,10 @@ pub fn set_information_process(
             }
             if bytes[1] == 4
                 && rq.is_user()
-                && crate::se::access::SeSinglePrivilegeCheck(
-                    nk_ntabi::se::LUID {
-                        LowPart: nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
+                && !crate::se::access::has_privilege_id(
+                    nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE,
+                    rq,
+                )
             {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
@@ -617,13 +562,7 @@ pub fn set_information_process(
         }
         PROCESS_BREAK_ON_TERMINATION_CLASS => {
             if rq.is_user()
-                && crate::se::access::SeSinglePrivilegeCheck(
-                    nk_ntabi::se::LUID {
-                        LowPart: nk_se::token::SE_DEBUG_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
+                && !crate::se::access::has_privilege_id(nk_se::token::SE_DEBUG_PRIVILEGE, rq)
             {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
@@ -639,13 +578,7 @@ pub fn set_information_process(
         }
         PROCESS_SESSION_INFORMATION_CLASS => {
             if rq.is_user()
-                && crate::se::access::SeSinglePrivilegeCheck(
-                    nk_ntabi::se::LUID {
-                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
+                && !crate::se::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
@@ -719,13 +652,10 @@ pub fn set_information_process(
             let prio = information.read::<i32>()?;
             let clamped = prio.clamp(1, 31) as u8;
             let allow_raise = !rq.is_user()
-                || crate::se::access::SeSinglePrivilegeCheck(
-                    nk_ntabi::se::LUID {
-                        LowPart: nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) != 0;
+                || crate::se::access::has_privilege_id(
+                    nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE,
+                    rq,
+                );
             // SAFETY: `target` keeps `proc_body` alive.
             let atom = unsafe {
                 core::sync::atomic::AtomicU8::from_ptr(
@@ -765,7 +695,7 @@ pub fn set_information_process(
                     port_h as u64,
                     Some(&raw const object::ALPC_PORT_TYPE),
                     0,
-                    rq.handle_mode(),
+                    rq,
                 )?;
             }
             Ok(STATUS_SUCCESS)
@@ -912,6 +842,7 @@ unsafe fn set_process_tls_information(
             tid: u64,
             off: usize,
         }
+        let user = capture::UserHalf::new();
         let tls_off = core::mem::offset_of!(TEB, ThreadLocalStoragePointer);
         let mut planned: Vec<PlannedUpdate> = Vec::new();
         let mut status = STATUS_SUCCESS;
@@ -921,13 +852,7 @@ unsafe fn set_process_tls_information(
                 status = STATUS_ACCESS_VIOLATION;
                 break;
             };
-            // SAFETY: target process is attached; `capture::read` probes user VA.
-            let old_vec = match unsafe {
-                capture::read::<u64>(
-                    core::ptr::with_exposed_provenance(teb_tls_va),
-                    nk_ntabi::io::USER_MODE,
-                )
-            } {
+            let old_vec = match user.user_in::<u64>(teb_tls_va).read() {
                 Ok(v) => v,
                 Err(st) => {
                     status = st;
@@ -947,25 +872,17 @@ unsafe fn set_process_tls_information(
 
             let (target_va, old_out) = if operation == OP_REPLACE_VECTOR {
                 if !is_sentinel && !copy_tmp.is_empty() {
-                    // SAFETY: attached to target process; `capture` probes user VAs.
-                    if let Err(st) = unsafe {
-                        capture::copy_from_caller(
-                            &mut copy_tmp,
-                            core::ptr::with_exposed_provenance(old_vec as usize),
-                            nk_ntabi::io::USER_MODE,
-                        )
-                    } {
+                    if let Err(st) = user
+                        .user_in_buf(old_vec as usize, copy_tmp.len())
+                        .copy_to_slice(&mut copy_tmp)
+                    {
                         status = st;
                         break;
                     }
-                    // SAFETY: attached to target process; `capture` probes user VAs.
-                    if let Err(st) = unsafe {
-                        capture::copy_to_caller(
-                            core::ptr::with_exposed_provenance_mut(new_ptr as usize),
-                            &copy_tmp,
-                            nk_ntabi::io::USER_MODE,
-                        )
-                    } {
+                    if let Err(st) = user
+                        .user_out_buf(new_ptr as usize, copy_tmp.len())
+                        .copy_from_slice(&copy_tmp)
+                    {
                         status = st;
                         break;
                     }
@@ -981,13 +898,7 @@ unsafe fn set_process_tls_information(
                     status = STATUS_ACCESS_VIOLATION;
                     break;
                 };
-                // SAFETY: attached to target process; `capture::read` probes user VA.
-                let old_slot = match unsafe {
-                    capture::read::<u64>(
-                        core::ptr::with_exposed_provenance(slot_va),
-                        nk_ntabi::io::USER_MODE,
-                    )
-                } {
+                let old_slot = match user.user_in::<u64>(slot_va).read() {
                     Ok(v) => v,
                     Err(st) => {
                         status = st;
@@ -1012,14 +923,7 @@ unsafe fn set_process_tls_information(
 
         if status == STATUS_SUCCESS {
             for u in &planned {
-                // SAFETY: attached to target process; `capture::write` probes user VA.
-                if let Err(st) = unsafe {
-                    capture::write::<u64>(
-                        core::ptr::with_exposed_provenance_mut(u.target_va),
-                        u.new_ptr,
-                        nk_ntabi::io::USER_MODE,
-                    )
-                } {
+                if let Err(st) = user.user_out::<u64>(u.target_va).write(u.new_ptr) {
                     status = st;
                     break;
                 }
@@ -1048,13 +952,7 @@ pub fn query_information_thread(
     length: u32,
     return_length: capture::UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (target, info) =
-        handle::reference_typed::<thread::Thread>(thread_handle, 0, rq.handle_mode())?;
-    if rq.is_user()
-        && (info.granted & (THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION)) == 0
-    {
-        return Err(STATUS_ACCESS_DENIED);
-    }
+    let target = handle::lookup_any::<thread::Thread, thread::ThreadQueryAny>(thread_handle, rq)?;
     let th = target.as_ptr();
     match class {
         THREAD_BASIC_INFORMATION_CLASS => {
@@ -1151,7 +1049,8 @@ pub fn query_information_thread(
             if (length as usize) < total {
                 return Ok(STATUS_BUFFER_TOO_SMALL);
             }
-            if rq.is_user() && !crate::mm::user::in_range(information.addr(), total) {
+            if rq.is_user() && crate::mm::user::UserRange::new(information.addr(), total).is_none()
+            {
                 return Err(STATUS_ACCESS_VIOLATION);
             }
             let buf_va = information
@@ -1209,7 +1108,6 @@ pub fn create_thread_ex<'s>(
         return_length: *mut usize,
     });
 
-    let mode = rq.raw_mode();
     let oa = object_attributes.capture_oa()?;
     let mut out_client_id: Option<(
         capture::UserOut<'s, CLIENT_ID>,
@@ -1249,11 +1147,8 @@ pub fn create_thread_ex<'s>(
             }
         }
     }
-    let (target_proc, _) = handle::reference_typed::<process::Process>(
-        process_handle,
-        PROCESS_CREATE_THREAD,
-        rq.handle_mode(),
-    )?;
+    let target_proc =
+        handle::lookup::<process::Process, process::ProcessCreateThread>(process_handle, rq)?;
     let caller_suspended = (create_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;
     let attrs = oa.as_ref().map_or(0, |a| a.attributes());
     let assigned_sd = if let Some(ref a) = oa
@@ -1263,7 +1158,7 @@ pub fn create_thread_ex<'s>(
             Some(a),
             false,
             &object::THREAD_TYPE.generic_mapping_copy(),
-            rq.mode(),
+            rq,
         )?
     } else {
         None
@@ -1316,28 +1211,24 @@ pub fn create_thread_ex<'s>(
         let _ = ret_len.write_opt(size_of::<*mut c_void>());
     }
 
-    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
-    // SAFETY: `th_ref` keeps the thread alive while opening the handle.
-    let h = match unsafe {
-        handle::open_with(
-            th_ref.as_ptr().cast(),
-            desired_access,
-            Attributes {
-                inherit: (attrs & OBJ_INHERIT) != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    } {
-        Ok(h) => h,
+    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
+    let pending = match handle::PendingHandle::reserve_typed(
+        &th_ref,
+        desired_access,
+        Attributes {
+            inherit: (attrs & OBJ_INHERIT) != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    ) {
+        Ok(p) => p,
         Err(st) => {
             // SAFETY: `th_ref` is a live suspended thread.
             unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
             return Err(st);
         }
     };
-    if let Err(st) = thread_handle.write(nk_ntabi::ob::Handle::from_u64(h)) {
-        let _ = handle::close_for(h, rq.handle_mode());
+    if let Err(st) = pending.publish_to(thread_handle) {
         // SAFETY: `th_ref` is a live suspended thread.
         unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
         return Err(st);
@@ -1355,11 +1246,7 @@ pub fn resume_thread(
     thread_handle: nk_ntabi::ob::Handle,
     previous_suspend_count: capture::UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (target, _) = handle::reference_typed::<thread::Thread>(
-        thread_handle,
-        THREAD_SUSPEND_RESUME,
-        rq.handle_mode(),
-    )?;
+    let target = handle::lookup::<thread::Thread, thread::ThreadSuspendResume>(thread_handle, rq)?;
     // SAFETY: `target` holds a live `ETHREAD`.
     let prev = unsafe { thread::resume_thread(target.as_ptr()) };
     previous_suspend_count.write_opt(prev)?;

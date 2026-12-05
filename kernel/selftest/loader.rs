@@ -150,11 +150,11 @@ fn unload_reentered() -> Result<(), &'static str> {
     // SAFETY: a running driver's object; the field is the driver's to
     // set, and it set it in its entry point.
     unsafe {
-        let Some(unload) = (&raw const (*second).DriverUnload).read() else {
+        let Some(unload) = (&raw const (*second).DriverUnload).read().addr() else {
             return Err("the driver has no unload routine");
         };
         ITS_UNLOAD.store(unload as *mut (), Ordering::Release);
-        (&raw mut (*second).DriverUnload).write(Some(unload_meanwhile));
+        (&raw mut (*second).DriverUnload).write(crate::ke::seh::DriverFn::some(unload_meanwhile));
     }
     let stopped = service::stop("cancel");
     if !RESTARTED.load(Ordering::Acquire) {

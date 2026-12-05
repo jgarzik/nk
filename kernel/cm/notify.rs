@@ -249,7 +249,7 @@ pub(crate) fn notify_change_key(
     asynchronous: u8,
 ) -> Result<NTSTATUS, NTSTATUS> {
     // Held to the end of the call: longer than any lock.
-    let held = key_of(rq, key_handle, super::KEY_NOTIFY)?;
+    let held = key_of::<super::KeyNotify>(rq, key_handle)?;
     if !notify::filter_is_legal(filter) {
         return Err(STATUS_INVALID_PARAMETER);
     }
@@ -258,7 +258,8 @@ pub(crate) fn notify_change_key(
     } else {
         // The watch's reference from here: dropped automatically when
         // `Telling` completes or fails to register.
-        let (ev, _) = handle::reference_typed::<KEVENT>(event, 0x2, rq.handle_mode())?;
+        let ev =
+            handle::lookup::<KEVENT, crate::ob::object::EventModifyState>(event, rq)?.into_inner();
         Some(ev)
     };
     if asynchronous == 0 {
@@ -285,8 +286,7 @@ pub(crate) fn notify_change_key(
         }
         // SAFETY: `sync` is heap-allocated and kept alive by `Arc` even if
         // `wait_as` returns early on thread termination before `tell` fires.
-        let wait_st =
-            unsafe { wait::wait_as(Some(sync.ev.get().cast()), None, rq.raw_mode(), false) };
+        let wait_st = unsafe { wait::wait_as(Some(sync.ev.get().cast()), None, rq.mode(), false) };
         let final_status = sync.status.load(Ordering::Acquire);
         let final_status = if final_status == STATUS_PENDING && wait_st != 0 {
             wait_st as NTSTATUS
@@ -351,5 +351,3 @@ pub(crate) fn notify_change_key(
 pub fn watches() -> usize {
     WATCHES.lock().count()
 }
-
-pub use crate::svc::zw::ZwNotifyChangeKey;

@@ -6,6 +6,7 @@
 //! `KINTERRUPT` is private to the kernel, and its layout is the pinned
 //! build's: Microsoft's own drivers read its lock and IRQL fields.
 
+use crate::DriverFn;
 use crate::io::{DEVICE_OBJECT, PVOID};
 use crate::ke::{KIRQL, KSPIN_LOCK, LIST_ENTRY};
 
@@ -28,8 +29,8 @@ pub struct KINTERRUPT {
     pub Size: i16,
     /// The interrupt objects connected to one vector.
     pub InterruptListEntry: LIST_ENTRY,
-    pub ServiceRoutine: Option<KSERVICE_ROUTINE>,
-    pub MessageServiceRoutine: Option<KMESSAGE_SERVICE_ROUTINE>,
+    pub ServiceRoutine: DriverFn<KSERVICE_ROUTINE>,
+    pub MessageServiceRoutine: DriverFn<KMESSAGE_SERVICE_ROUTINE>,
     pub MessageIndex: u32,
     pub ServiceContext: PVOID,
     /// The lock the service routine runs under, unless the driver gave
@@ -81,7 +82,7 @@ pub const CONNECT_MESSAGE_BASED_PASSIVE: u32 = 5;
 pub struct IO_CONNECT_INTERRUPT_FULLY_SPECIFIED_PARAMETERS {
     pub PhysicalDeviceObject: *mut DEVICE_OBJECT,
     pub InterruptObject: *mut *mut KINTERRUPT,
-    pub ServiceRoutine: Option<KSERVICE_ROUTINE>,
+    pub ServiceRoutine: DriverFn<KSERVICE_ROUTINE>,
     pub ServiceContext: PVOID,
     pub SpinLock: *mut KSPIN_LOCK,
     pub SynchronizeIrql: KIRQL,
@@ -101,7 +102,7 @@ pub struct IO_CONNECT_INTERRUPT_FULLY_SPECIFIED_PARAMETERS {
 pub struct IO_CONNECT_INTERRUPT_LINE_BASED_PARAMETERS {
     pub PhysicalDeviceObject: *mut DEVICE_OBJECT,
     pub InterruptObject: *mut *mut KINTERRUPT,
-    pub ServiceRoutine: Option<KSERVICE_ROUTINE>,
+    pub ServiceRoutine: DriverFn<KSERVICE_ROUTINE>,
     pub ServiceContext: PVOID,
     pub SpinLock: *mut KSPIN_LOCK,
     pub SynchronizeIrql: KIRQL,
@@ -116,12 +117,12 @@ pub struct IO_CONNECT_INTERRUPT_LINE_BASED_PARAMETERS {
 pub struct IO_CONNECT_INTERRUPT_MESSAGE_BASED_PARAMETERS {
     pub PhysicalDeviceObject: *mut DEVICE_OBJECT,
     pub ConnectionContext: *mut PVOID,
-    pub MessageServiceRoutine: Option<KMESSAGE_SERVICE_ROUTINE>,
+    pub MessageServiceRoutine: DriverFn<KMESSAGE_SERVICE_ROUTINE>,
     pub ServiceContext: PVOID,
     pub SpinLock: *mut KSPIN_LOCK,
     pub SynchronizeIrql: KIRQL,
     pub FloatingSave: u8,
-    pub FallBackServiceRoutine: Option<KSERVICE_ROUTINE>,
+    pub FallBackServiceRoutine: DriverFn<KSERVICE_ROUTINE>,
 }
 
 /// `IO_CONNECT_INTERRUPT_PARAMETERS`: a version, then the member of the

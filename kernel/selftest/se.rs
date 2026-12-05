@@ -403,7 +403,7 @@ fn device() -> Result<(), &'static str> {
     use crate::io::device::{IoCreateDevice, IoDeleteDevice};
     use crate::ob::handle::{ObOpenObjectByPointer, ObReferenceObjectByHandle};
     use crate::ob::object::{ExEventObjectType, IoDeviceObjectType, ObfDereferenceObject};
-    use crate::ps::ZwClose;
+    use crate::svc::zw::{ZwClose, ZwSetSecurityObject};
     use nk_ntabi::io::{DEVICE_OBJECT, DRIVER_EXTENSION, DRIVER_OBJECT};
 
     // Pool blocks in use, the handle table's own storage aside.
@@ -562,8 +562,7 @@ fn device() -> Result<(), &'static str> {
             // (e.g. `ndis.sys` sets a DACL on its directory/section handles)
             // and free it when the object goes.
             let mut ev = nk_ntabi::ob::Handle::NULL;
-            if crate::ob::event::ZwCreateEvent(&raw mut ev, 0x001F_0003, core::ptr::null(), 0, 0)
-                != 0
+            if crate::svc::zw::ZwCreateEvent(&raw mut ev, 0x001F_0003, core::ptr::null(), 0, 0) != 0
             {
                 return Err("a temporary event for security testing could not be created");
             }

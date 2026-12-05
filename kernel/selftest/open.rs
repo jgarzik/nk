@@ -73,6 +73,7 @@ struct Seen {
     allocation: u64,
     irp_flags: u32,
     requestor_mode: i8,
+    previous_mode: i8,
     /// The `IO_SECURITY_CONTEXT`: desired access, full create options,
     /// and whether it has a quality of service.
     desired: u32,
@@ -157,6 +158,7 @@ unsafe extern "C" fn create(device: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTAT
             allocation: (*irp).Overlay[0],
             irp_flags: (*irp).Flags,
             requestor_mode: (*irp).RequestorMode,
+            previous_mode: crate::ke::thread::ExGetPreviousMode(),
             desired: (*context).DesiredAccess,
             full_options: (*context).FullCreateOptions,
             qos: !(*context).SecurityQos.is_null(),
@@ -217,7 +219,7 @@ unsafe extern "C" fn cleanup_or_close(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> N
 /// that lead nowhere, and what is written back and when. Returns the
 /// opens asked for.
 fn zw_file(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
-    use crate::io::zwfile::{ZwCreateFile, ZwOpenFile};
+    use crate::svc::zw::{ZwCreateFile, ZwOpenFile};
     use nk_ntabi::ob::OBJECT_ATTRIBUTES;
     const UNTOUCHED: usize = 0x5A5A;
     // OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, as acpi.sys asks.
@@ -505,19 +507,21 @@ fn with_driver(
     // SAFETY: the test's own driver object, set up as `driver::load`
     // sets one up.
     let result = unsafe {
-        (*driver).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
+        (*driver).MajorFunction = [crate::ke::seh::DriverFn::some(irp::invalid_device_request);
+            IRP_MJ_MAXIMUM_FUNCTION + 1];
         for major in [
             IRP_MJ_CREATE,
             IRP_MJ_CREATE_NAMED_PIPE,
             IRP_MJ_CREATE_MAILSLOT,
         ] {
-            (*driver).MajorFunction[usize::from(major)] = Some(create);
+            (*driver).MajorFunction[usize::from(major)] = crate::ke::seh::DriverFn::some(create);
         }
         for major in [IRP_MJ_CLEANUP, IRP_MJ_CLOSE] {
-            (*driver).MajorFunction[usize::from(major)] = Some(cleanup_or_close);
+            (*driver).MajorFunction[usize::from(major)] =
+                crate::ke::seh::DriverFn::some(cleanup_or_close);
         }
         for major in [IRP_MJ_DEVICE_CONTROL, IRP_MJ_FILE_SYSTEM_CONTROL] {
-            (*driver).MajorFunction[usize::from(major)] = Some(control);
+            (*driver).MajorFunction[usize::from(major)] = crate::ke::seh::DriverFn::some(control);
         }
         if device::IoCreateDevice(
             driver,
@@ -817,13 +821,15 @@ fn create_request(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     if (seen.original, seen.remaining, seen.granted) != (MAPPED, MAPPED, 0) {
         return Err("the access state does not hold the access asked for, nothing granted yet");
     }
-    let token = crate::ps::process::reference_primary_token();
-    // SAFETY: the reference just taken.
-    unsafe { object::dereference(token.cast()) };
-    if seen.token != token.cast() || seen.state_flags != nk_ntabi::se::TOKEN_HAS_TRAVERSE_PRIVILEGE
+    let token = crate::ps::process::CurrentProcess::get()
+        .and_then(|p| p.primary_token())
+        .ok_or("current process has no primary token")?;
+    if seen.token != token.as_ptr().cast()
+        || seen.state_flags != nk_ntabi::se::TOKEN_HAS_TRAVERSE_PRIVILEGE
     {
         return Err("the access state's subject is not the System process");
     }
+    drop(token);
     if seen.requestor_mode != KERNEL_MODE
         || seen.irp_flags != IRP_CREATE_OPERATION | IRP_SYNCHRONOUS_API | IRP_DEFER_IO_COMPLETION
     {
@@ -837,15 +843,54 @@ fn create_request(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     // On behalf of user mode, and without the synchronous options.
     let request = OpenRequest {
         create_options: FILE_NON_DIRECTORY_FILE,
-        requestor_mode: USER_MODE,
         ..OpenRequest::new("\\Device\\NkOpen\\file")
     };
-    let (handle, _) = file::open(&request).map_err(|_| "the open failed")?;
+    let (handle, _) = file::open_for(&request, &crate::svc::capture::Requestor::user())
+        .map_err(|_| "the open failed")?;
     let seen = last();
     file::close(handle);
     if seen.requestor_mode != USER_MODE || seen.file_flags != 0 {
         return Err("the requestor's mode or the options did not reach the driver");
     }
+    // `IoQueryInformationByName` called from a `UserMode` thread must switch
+    // `KTHREAD.PreviousMode` to `KernelMode` before dispatching IRPs so
+    // drivers calling `ExGetPreviousMode()` observe `KernelMode`.
+    crate::testhooks::with_user_previous_mode(|| {
+        let mut wide: Vec<u16> = "\\Device\\NkOpen\\file".encode_utf16().collect();
+        let mut us = UNICODE_STRING {
+            Length: (wide.len() * 2) as u16,
+            MaximumLength: (wide.len() * 2) as u16,
+            Buffer: wide.as_mut_ptr(),
+        };
+        let oa = nk_ntabi::ob::OBJECT_ATTRIBUTES {
+            Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw mut us,
+            Attributes: nk_ntabi::ob::OBJ_CASE_INSENSITIVE,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut iosb = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        let mut info = [0u8; 40];
+        // SAFETY: local kernel buffers for `IoQueryInformationByName` probe.
+        let _ = unsafe {
+            crate::io::zwfile::IoQueryInformationByName(
+                &raw const oa,
+                &raw mut iosb,
+                info.as_mut_ptr().cast(),
+                info.len() as u32,
+                4, // FileBasicInformation
+                core::ptr::null_mut(),
+            )
+        };
+        if last().previous_mode != KERNEL_MODE {
+            return Err("IoQueryInformationByName dispatched IRP with UserMode PreviousMode");
+        }
+        Ok(())
+    })?;
     if (seen.desired, seen.parameters[1], seen.parameters[2]) != (0x0012_019F, 0x0100_0040, 0) {
         return Err("the default access, disposition and share access did not reach the driver");
     }

@@ -25,7 +25,7 @@
 
 #![allow(non_snake_case)]
 
-use super::seh::{self, Guard, Unhandled};
+use super::seh::{self, DriverCall, DriverFn, Guard, Unhandled};
 use super::{Rank, SpinLock, interrupt, irql, time};
 use crate::arch;
 use crate::hal::platform::MAX_CPUS;
@@ -162,10 +162,10 @@ extern "C" fn drain(queue: usize) {
                 queue_word(dpc).store(core::ptr::null_mut(), Ordering::Release);
             }
         }
-        let Some(routine) = routine else {
+        if routine.is_none() {
             crate::kd::verify(format_args!("a DPC with no routine was queued"));
             continue;
-        };
+        }
         queue
             .running_since
             .store(time::interrupt_time().max(1), Ordering::Relaxed);
@@ -174,15 +174,9 @@ extern "C" fn drain(queue: usize) {
         // it lets out is unhandled: the search for a handler ends
         // here, and does not go on into whatever this processor was
         // doing when the queue was run.
-        unsafe {
-            seh::call(
-                routine as *const () as usize,
-                [
-                    dpc.addr(),
-                    context.addr(),
-                    argument1.addr(),
-                    argument2.addr(),
-                ],
+        let _ = unsafe {
+            routine.call(
+                (dpc, context, argument1, argument2),
                 &Guard::Base(Unhandled::KernelMode),
             )
         };
@@ -248,7 +242,7 @@ pub unsafe extern "C" fn KeInitializeDpc(
                 Next: core::ptr::null_mut(),
             },
             ProcessorHistory: 0,
-            DeferredRoutine: deferred_routine,
+            DeferredRoutine: DriverFn::new(deferred_routine),
             DeferredContext: deferred_context,
             SystemArgument1: core::ptr::null_mut(),
             SystemArgument2: core::ptr::null_mut(),
@@ -336,7 +330,7 @@ struct CallDpcSync {
 /// processors. Lives on the initiator's stack until every CPU has signaled
 /// done AND returned from the driver routine.
 struct GenericCallState {
-    routine: KDEFERRED_ROUTINE,
+    routine: DriverFn<KDEFERRED_ROUTINE>,
     context: *mut c_void,
     done: core::sync::atomic::AtomicUsize,
     exited: core::sync::atomic::AtomicUsize,
@@ -385,13 +379,16 @@ unsafe extern "C" fn generic_call_trampoline(
 ) {
     // SAFETY: per the contract.
     let state = unsafe { &*context.cast::<GenericCallState>() };
-    // SAFETY: calling the driver's DPC routine at DISPATCH_LEVEL.
+    // SAFETY: calling the driver's DPC routine at DISPATCH_LEVEL through SEH.
     unsafe {
-        (state.routine)(
-            dpc,
-            state.context,
-            (&raw const state.done).cast_mut().cast(),
-            (&raw const state.sync).cast_mut().cast(),
+        let _ = state.routine.call(
+            (
+                dpc,
+                state.context,
+                (&raw const state.done).cast_mut().cast(),
+                (&raw const state.sync).cast_mut().cast(),
+            ),
+            &Guard::Nothing,
         );
     }
     state.exited.fetch_sub(1, Ordering::AcqRel);
@@ -419,7 +416,7 @@ pub unsafe extern "C" fn KeGenericCallDpc(
     }
     let active = super::smp::online_count();
     let state = GenericCallState {
-        routine,
+        routine: DriverFn::some(routine),
         context,
         done: core::sync::atomic::AtomicUsize::new(active),
         exited: core::sync::atomic::AtomicUsize::new(active),
@@ -458,9 +455,11 @@ pub unsafe extern "C" fn KeGenericCallDpc(
             }
         }
     }
-    // Run on the current processor under `seh::call` with `Guard::Undo` so an
-    // exception cannot unwind `dpcs`/`state` out from under remote CPUs or leak
-    // `DISPATCH_LEVEL`.
+    // Run on the current processor under `seh::call` with `Guard::UndoGuards`
+    // covering `u32::from(locked)` thread guard (`GENERIC_CALL_LOCK`'s
+    // `WriteGuard` when acquired below `DISPATCH_LEVEL`) so an exception cannot
+    // unwind `dpcs`/`state` out from under remote CPUs or leak `DISPATCH_LEVEL`
+    // or `GENERIC_CALL_LOCK`.
     let my_dpc = dpcs[me].as_mut_ptr();
     let unwind_ctx = GenericCallUnwind {
         state: &raw const state,
@@ -477,9 +476,10 @@ pub unsafe extern "C" fn KeGenericCallDpc(
                 (&raw const state.done).addr(),
                 (&raw const state.sync).addr(),
             ],
-            &Guard::Undo {
+            &Guard::UndoGuards {
                 undo: generic_call_unwind,
                 context: (&raw const unwind_ctx).cast_mut().cast(),
+                thread_guards: u32::from(locked),
             },
         );
     }

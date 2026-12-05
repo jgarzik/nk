@@ -143,52 +143,23 @@ pub unsafe extern "C" fn PcwCreateInstance(
         return disabled_status();
     };
     seh::drop_on_unwind(table, |table| {
-        let mut call = AddInstance {
-            // SAFETY: the registered table holds the host's five routines.
-            routine: unsafe { table.ptr().add(CREATE_INSTANCE).read_unaligned() } as usize,
-            args: [
-                instance.addr(),
-                registration.addr(),
-                name.addr(),
-                count as usize,
-                data.addr(),
-            ],
-            status: STATUS_SUCCESS,
-        };
-        // SAFETY: `add_instance` invokes a 5-argument PCW host routine;
+        // SAFETY: the registered table holds the host's five routines;
         // `drop_on_unwind` releases `table` on both normal return and unwind.
         unsafe {
+            let routine = table.ptr().add(CREATE_INSTANCE).read_unaligned() as usize;
             seh::call(
-                add_instance as *const () as usize,
-                [(&raw mut call).addr(), 0, 0, 0],
+                routine,
+                &[
+                    instance.addr(),
+                    registration.addr(),
+                    name.addr(),
+                    count as usize,
+                    data.addr(),
+                ],
                 &Guard::Nothing,
-            )
-        };
-        call.status
+            ) as NTSTATUS
+        }
     })
-}
-
-/// `pcw.sys`'s `PcwAddInstance`, called with its five arguments.
-struct AddInstance {
-    routine: usize,
-    args: [usize; 5],
-    status: NTSTATUS,
-}
-
-/// Call the routine of an [`AddInstance`], from inside the guarded call
-/// that carries it.
-///
-/// # Safety
-/// `call` is the record [`PcwAddInstance`] passes.
-unsafe extern "C" fn add_instance(call: *mut AddInstance) {
-    type Routine = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> NTSTATUS;
-    // SAFETY: the record of the call below; its routine is `pcw.sys`'s
-    // `PcwAddInstance`, which takes five arguments of these widths.
-    unsafe {
-        let routine: Routine = core::mem::transmute((*call).routine);
-        let [a, b, c, d, e] = (*call).args;
-        (*call).status = routine(a, b, c, d, e);
-    }
 }
 
 /// [`PcwAddInstance`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pcwaddinstance):
@@ -207,27 +178,21 @@ pub unsafe extern "C" fn PcwAddInstance(
         return disabled_status();
     };
     seh::drop_on_unwind(table, |table| {
-        let mut call = AddInstance {
-            // SAFETY: the registered table holds the host's five routines.
-            routine: unsafe { table.ptr().add(ADD_INSTANCE).read_unaligned() } as usize,
-            args: [
-                buffer.addr(),
-                name.addr(),
-                id as usize,
-                count as usize,
-                data.addr(),
-            ],
-            status: STATUS_SUCCESS,
-        };
-        // SAFETY: `add_instance` takes the record, which lives until the
-        // call is over; `drop_on_unwind` releases `table` on unwind.
+        // SAFETY: the registered table holds the host's five routines;
+        // `drop_on_unwind` releases `table` on unwind.
         unsafe {
+            let routine = table.ptr().add(ADD_INSTANCE).read_unaligned() as usize;
             seh::call(
-                add_instance as *const () as usize,
-                [(&raw mut call).addr(), 0, 0, 0],
+                routine,
+                &[
+                    buffer.addr(),
+                    name.addr(),
+                    id as usize,
+                    count as usize,
+                    data.addr(),
+                ],
                 &Guard::Nothing,
-            )
-        };
-        call.status
+            ) as NTSTATUS
+        }
     })
 }

@@ -61,15 +61,21 @@ points to the design document that holds the mechanism.
    - *Enforcer:* non-callable `DriverFn` callback handles and statement-scoped
      transmute check in `tools/unsafe_audit_gate.py`; `doc/design/exceptions.md`.
 
-7. **Cleanup survives a discarded frame.** A Windows driver may raise a
+7. **Crossed frames own no uncovered destructor.** A Windows driver may raise a
    structured exception that unwinds across NK frames without running Rust
-   destructors in those frames. Every frame an exception can cross owns no
-   uncovered `Drop` resource across a driver call; live guards and owners must
-   be covered by `ke::seh::drop_on_unwind` or `Guard::Undo` / `Guard::Base`.
-   Non-local transfers (`NtCallbackReturn`, thread termination) defer until
-   Rust service frames return.
-   - *Enforcer:* runtime guard-counter and `thread::exit` bugcheck assertions in
-     `kernel/ke/seh.rs` and `kernel/ke/thread.rs`; `doc/design/exceptions.md`.
+   destructors in those frames (violating Rust Reference `[undefined.runtime]`
+   if any crossed frame owns a live destructor). Rust *can* emit `"C-unwind"`
+   tables on UEFI targets, but NK ships with `panic = "abort"` because linking
+   an unwinding crate against abort-built `core`, `alloc`, `compiler_builtins`,
+   and the kernel binary is prohibited by `[link.unwinding.prohibited]`. Every
+   frame an exception can cross therefore owns no uncovered `Drop` resource
+   across a driver call; live guards and owners must be covered by
+   `ke::seh::drop_on_unwind` or `Guard::Undo` / `Guard::UndoGuards` /
+   `Guard::Base`. Non-local transfers (`NtCallbackReturn`, thread termination)
+   defer until Rust service frames return.
+   - *Enforcer:* runtime guard-counter assertions in `kernel/ke/seh.rs` (`call`,
+     `drop_on_unwind`, `raise`, `fault`) and `kernel/ke/thread.rs` (`exit`),
+     plus `doc/design/exceptions.md`.
 
 8. **Paired operations are scoped.** Prefer locks that own their data,
    `#[must_use]` `Drop` guards (`!Send` when CPU- or thread-affine), closure

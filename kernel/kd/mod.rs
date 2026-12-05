@@ -522,17 +522,8 @@ pub(crate) fn set_debug_filter_state(
     level: u32,
     state: u8,
 ) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
-    if rq.is_user() {
-        let ok = crate::se::access::SeSinglePrivilegeCheck(
-            nk_ntabi::se::LUID {
-                LowPart: nk_se::token::SE_DEBUG_PRIVILEGE as u32,
-                HighPart: 0,
-            },
-            rq.raw_mode(),
-        );
-        if ok == 0 {
-            return Err(nk_ntabi::status::STATUS_ACCESS_DENIED);
-        }
+    if rq.is_user() && !crate::se::access::has_privilege_id(nk_se::token::SE_DEBUG_PRIVILEGE, rq) {
+        return Err(nk_ntabi::status::STATUS_ACCESS_DENIED);
     }
     Ok(crate::rtl::print::DbgSetDebugFilterState(
         component_id,

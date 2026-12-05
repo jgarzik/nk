@@ -1,7 +1,7 @@
 //! Extended processor state (x87, SSE, AVX via XSAVE/XRSTOR with FXSAVE fallback)
 //! and CPUID feature discovery for `KUSER_SHARED_DATA`.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use nk_ntabi::ke::{
     SHARED_PROCESSOR_FEATURES, SHARED_XSTATE, XSTATE_MASK_AVX, XSTATE_MASK_LEGACY, pf,
 };
@@ -20,14 +20,21 @@ const INITIAL_FPCSR: u16 = 0x027F;
 const INITIAL_MXCSR: u32 = 0x1F80;
 const CR4_OSXSAVE: u64 = 1 << 18;
 
-static USE_XSAVE: AtomicBool = AtomicBool::new(false);
-static USE_XSAVEOPT: AtomicBool = AtomicBool::new(false);
+const FEAT_SMAP: u8 = 1 << 0;
+const FEAT_SMEP: u8 = 1 << 1;
+const FEAT_XSAVE: u8 = 1 << 2;
+const FEAT_XSAVEOPT: u8 = 1 << 3;
+
 static ENABLED_MASK: AtomicU64 = AtomicU64::new(XSTATE_MASK_LEGACY);
 static AREA_SIZE: AtomicUsize = AtomicUsize::new(512);
 static AVX_OFFSET: AtomicU32 = AtomicU32::new(0);
 static AVX_SIZE: AtomicU32 = AtomicU32::new(0);
 static MXCSR_MASK: AtomicU32 = AtomicU32::new(0xFFBF);
-static HAS_SMEP: AtomicBool = AtomicBool::new(false);
+/// Packed CPU feature flags: bit 0 (`FEAT_SMAP`) is tested directly from
+/// assembly entry stubs and user-copy leaves before executing `stac`/`clac`
+/// so CPUs without SMAP never `#UD`.
+#[unsafe(no_mangle)]
+pub static NK_SMAP_ENABLED: AtomicU8 = AtomicU8::new(0);
 /// Bitmask of `PF_*` indices supported on this processor (all indices < 64).
 static PF_MASK: AtomicU64 = AtomicU64::new(0);
 
@@ -100,7 +107,7 @@ fn probe_mxcsr_mask() -> u32 {
 /// Called during `cpu::init` on the BSP (`is_bsp == true`) and each AP.
 pub fn detect_and_enable(is_bsp: bool) {
     if !is_bsp {
-        if USE_XSAVE.load(Ordering::Acquire) {
+        if use_xsave() {
             enable_cr4_osxsave();
             write_xcr0(ENABLED_MASK.load(Ordering::Acquire));
         }
@@ -119,7 +126,8 @@ pub fn detect_and_enable(is_bsp: bool) {
     };
     let ebx7 = if max_leaf >= 7 { cpuid(7, 0).1 } else { 0 };
 
-    HAS_SMEP.store((ebx7 & (1 << 7)) != 0, Ordering::Release);
+    let smep = (ebx7 & (1 << 7)) != 0;
+    let smap = (ebx7 & (1 << 20)) != 0;
 
     let has_xsave = (ecx1 & (1 << 26)) != 0;
     let cpu_avx = (ecx1 & (1 << 28)) != 0;
@@ -169,14 +177,26 @@ pub fn detect_and_enable(is_bsp: bool) {
         }
     }
 
-    // Publish feature parameters before `USE_XSAVE` (`Release`) so APs loading
-    // `USE_XSAVE` (`Acquire`) always observe initialized mask/size/offset.
+    // Publish feature parameters before `NK_SMAP_ENABLED` (`Release`) so APs
+    // loading `NK_SMAP_ENABLED` (`Acquire`) observe initialized mask/size/offset.
     ENABLED_MASK.store(enabled_mask, Ordering::Relaxed);
     AREA_SIZE.store(area_size, Ordering::Relaxed);
     AVX_OFFSET.store(avx_offset, Ordering::Relaxed);
     AVX_SIZE.store(avx_size, Ordering::Relaxed);
-    USE_XSAVEOPT.store(use_xsaveopt, Ordering::Relaxed);
-    USE_XSAVE.store(use_xsave, Ordering::Release);
+    let mut feat = 0u8;
+    if smap {
+        feat |= FEAT_SMAP;
+    }
+    if smep {
+        feat |= FEAT_SMEP;
+    }
+    if use_xsave {
+        feat |= FEAT_XSAVE;
+    }
+    if use_xsaveopt {
+        feat |= FEAT_XSAVEOPT;
+    }
+    NK_SMAP_ENABLED.store(feat, Ordering::Release);
 
     let mut pf_mask = 0u64;
     let mut set_pf = |idx: usize, cond: bool| {
@@ -203,9 +223,13 @@ pub fn detect_and_enable(is_bsp: bool) {
 }
 
 /// Whether the CPU supports Supervisor Mode Execution Prevention (`CR4.SMEP`).
-#[allow(dead_code)]
 pub fn has_smep() -> bool {
-    HAS_SMEP.load(Ordering::Acquire)
+    (NK_SMAP_ENABLED.load(Ordering::Acquire) & FEAT_SMEP) != 0
+}
+
+/// Whether the CPU supports Supervisor Mode Access Prevention (`CR4.SMAP`).
+pub fn has_smap() -> bool {
+    (NK_SMAP_ENABLED.load(Ordering::Acquire) & FEAT_SMAP) != 0
 }
 
 /// Bitmask of enabled XState features (`0x3` legacy, `0x7` with AVX).
@@ -220,7 +244,7 @@ pub fn area_size() -> usize {
 
 /// Whether hardware `XSAVE`/`XRSTOR` is active (else `FXSAVE`/`FXRSTOR`).
 pub fn use_xsave() -> bool {
-    USE_XSAVE.load(Ordering::Acquire)
+    (NK_SMAP_ENABLED.load(Ordering::Acquire) & FEAT_XSAVE) != 0
 }
 
 /// Align a buffer pointer of length [`AREA_BUF_SIZE`] up to a 64-byte boundary.
@@ -347,7 +371,7 @@ pub unsafe fn write_kusd_xstate(page: *mut u8) {
         EnabledFeatures: enabled,
         EnabledVolatileFeatures: enabled,
         Size: size,
-        ControlFlags: u32::from(USE_XSAVEOPT.load(Ordering::Acquire)),
+        ControlFlags: u32::from((NK_SMAP_ENABLED.load(Ordering::Acquire) & FEAT_XSAVEOPT) != 0),
         Features: [XSTATE_FEATURE { Offset: 0, Size: 0 }; 64],
         EnabledSupervisorFeatures: 0,
         AlignedFeatures: 0,

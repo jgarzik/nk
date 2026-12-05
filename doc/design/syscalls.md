@@ -30,14 +30,14 @@ flowchart TD
 
 Each thread stores its caller mode in `KTHREAD.PreviousMode` (offset `0x232`, PDB-checked):
 - **`Nt*`** is the single real implementation. It honors `PreviousMode`: probing/copying pointers, enforcing handle access rights, and propagating `RequestorMode` into IRPs when `UserMode`.
-- **`Zw*`** is a generated kernel thunk (`kernel/svc/mod.rs`) that saves `PreviousMode`, sets it to `KernelMode` inside `with_kernel_previous_mode` (`ke::seh::with_undo` so SEH unwind always restores `PreviousMode`), calls `Nt*`, and restores the previous value on return.
+- **`Zw*`** is a generated kernel thunk (`kernel/svc/mod.rs`) that saves `PreviousMode`, sets it to `KernelMode` inside `unsafe { ke::thread::with_kernel_previous_mode(...) }` (using `ke::seh::drop_on_unwind` so SEH unwind always restores `PreviousMode`), calls `Nt*`, and restores the previous value on return. Production PE exports reference `svc::nt_export::Nt*` / `svc::zw_export::Zw*`; interior kernel code is forbidden from calling `Zw*`/`Nt*` thunks directly (enforced by `tools/unsafe_audit_gate.py`) and calls the typed `&Requestor` interior entry points instead.
 
 ### Typed Service Thunks & `Requestor` / `User*` Handles
 
 `register_services!` in `kernel/svc/mod.rs` is the single boundary where raw C ABI pointers become typed, call-scoped handles. There is no generic `unsafe` service arm, and raw pointers (`*const T` / `*mut T`) are forbidden in `register_services!` signatures (`FromSyscallArg` is not implemented for raw pointers); every entry uses one of three arms:
 
-- **`typed`**: generates an `unsafe extern "C" fn` boundary thunk in `svc::nt::Nt*` (plus `svc::zw::Zw*` and the SSDT trampoline) that mints a call-scoped `Requestor<'s>` (`PreviousMode`) once, wraps every caller pointer into a non-`Copy` `User*<'s>` handle bound to `&'s Requestor<'s>`, and calls a safe Rust inner function returning `Result<NTSTATUS, NTSTATUS>`.
-- **`safe`**: for services that take only scalars/`Handle`s and perform no pointer dereference or non-local control flow; emits `svc::nt::Nt*` (minting `Requestor` and calling the safe `Result` inner function), `svc::zw::Zw*`, and the SSDT trampoline.
+- **`typed`**: generates an `unsafe extern "C" fn` boundary thunk in `svc::nt_export::Nt*` / `svc::zw_export::Zw*` (re-exported under `#[cfg(feature = "selftest")]` as `svc::nt::Nt*` / `svc::zw::Zw*`) plus the SSDT trampoline that mints a call-scoped `Requestor<'s>` (`PreviousMode`) once, wraps every caller pointer into a non-`Copy` `User*<'s>` handle bound to `&'s Requestor<'s>`, and calls a safe Rust inner function returning `Result<NTSTATUS, NTSTATUS>`.
+- **`safe`**: for services that take only scalars/`Handle`s and perform no pointer dereference or non-local control flow; emits `svc::nt_export::Nt*` (minting `Requestor` and calling the safe `Result` inner function), `svc::zw_export::Zw*`, and the SSDT trampoline.
 - **`usermode_only`**: reserved for `NtCallbackReturn`, which records the pending callback return (`Thread::pending_cb_return`) and returns normally through `svc::dispatch` and `syscall_dispatch` so all Rust frames unwind cleanly before `nk_syscall_entry` / `nk_trap_common` executes disposition 2 (`nk_callback_return`); dispatches only from the Ring 3 / EL0 SSDT trampoline and emits **no** `Zw*` thunk.
 
 The `User*` wrapper family (`kernel/svc/capture.rs`) enforces POD-only, single-fetch, mode-bound access in both `UserMode` and `KernelMode`:

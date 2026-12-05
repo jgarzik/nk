@@ -101,7 +101,7 @@ fn zw_load(path: &str) -> NTSTATUS {
         Buffer: text.as_mut_ptr(),
     };
     // SAFETY: a counted string over a local.
-    unsafe { service::ZwLoadDriver(&raw const name) }
+    unsafe { crate::svc::zw::ZwLoadDriver(&raw const name) }
 }
 
 /// A service key that is not there, as `acpi.sys` asks for `acpiex`:
@@ -218,7 +218,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
                 Buffer: text.as_mut_ptr(),
             };
             // SAFETY: counted string over local buffer.
-            let st = unsafe { service::ZwUnloadDriver(&raw const name) };
+            let st = unsafe { crate::svc::zw::ZwUnloadDriver(&raw const name) };
             FIRST_STATUS.store(st, Ordering::Release);
             FIRST_DONE.store(true, Ordering::Release);
         }
@@ -229,15 +229,17 @@ fn zw_load_starts() -> Result<(), &'static str> {
         }
         let drv = driver::running(PLAIN).ok_or("loaded driver not found for unload-race test")?;
         // SAFETY: `drv` is a live driver object owned by this test.
-        let orig = unsafe { (*drv).DriverUnload }.ok_or("nkc-irql has no DriverUnload")?;
-        REAL_UNLOAD.store(orig as *const () as usize, Ordering::Release);
+        let orig = unsafe { (*drv).DriverUnload }
+            .addr()
+            .ok_or("nkc-irql has no DriverUnload")?;
+        REAL_UNLOAD.store(orig, Ordering::Release);
         IN_UNLOAD.store(false, Ordering::Release);
         RELEASE_UNLOAD.store(false, Ordering::Release);
         UNLOAD_CALLS.store(0, Ordering::Release);
         FIRST_DONE.store(false, Ordering::Release);
         FIRST_STATUS.store(-1, Ordering::Release);
         // SAFETY: temporarily wrap `DriverUnload` to hold the unload window open.
-        unsafe { (*drv).DriverUnload = Some(paused_unload) };
+        unsafe { (*drv).DriverUnload = crate::ke::seh::DriverFn::some(paused_unload) };
 
         let threads_before = thread::count();
         thread::create(unload_worker, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)
@@ -254,7 +256,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
                 Buffer: text.as_mut_ptr(),
             };
             // SAFETY: counted string over local buffer.
-            unsafe { service::ZwUnloadDriver(&raw const name) }
+            unsafe { crate::svc::zw::ZwUnloadDriver(&raw const name) }
         };
         // Concurrent importer binding must be refused while unloading is claimed.
         let bind_refused = ldr::TestImporter::of("nkc-irql.sys").is_err();
@@ -340,8 +342,10 @@ fn zw_load_starts() -> Result<(), &'static str> {
         let drv =
             driver::running(PLAIN).ok_or("loaded driver not found for completion-pin test")?;
         // SAFETY: live driver object.
-        let orig = unsafe { (*drv).DriverUnload }.ok_or("nkc-irql has no DriverUnload")?;
-        EX_REAL_UNLOAD.store(orig as *const () as usize, Ordering::Release);
+        let orig = unsafe { (*drv).DriverUnload }
+            .addr()
+            .ok_or("nkc-irql has no DriverUnload")?;
+        EX_REAL_UNLOAD.store(orig, Ordering::Release);
         EX_UNLOAD_RETURNED.store(false, Ordering::Release);
         EX_STOP_DONE.store(false, Ordering::Release);
         EX_STOP_OK.store(false, Ordering::Release);
@@ -349,7 +353,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
         EX_CB_SUPPRESSED.store(0, Ordering::Release);
         EX_IMAGE_LIVE_IN_CB.store(false, Ordering::Release);
         // SAFETY: wrap `DriverUnload` to observe when it returns.
-        unsafe { (*drv).DriverUnload = Some(track_unload) };
+        unsafe { (*drv).DriverUnload = crate::ke::seh::DriverFn::some(track_unload) };
 
         let mut dev: *mut DEVICE_OBJECT = core::ptr::null_mut();
         // SAFETY: live driver object, output pointer writable.

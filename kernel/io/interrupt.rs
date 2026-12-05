@@ -23,6 +23,7 @@
 
 use crate::hal::interrupt::{self as routing, Polarity, Translated, Trigger};
 use crate::ke::kinterrupt::{self, Connection, Routine};
+use crate::ke::seh::DriverFn;
 use crate::ke::{Rank, SpinLock, irql};
 use crate::mm::pool;
 use alloc::vec::Vec;
@@ -119,13 +120,15 @@ unsafe fn connect_line(
     synchronize_irql: KIRQL,
     trigger: Option<Trigger>,
     share: bool,
-    routine: Option<KSERVICE_ROUTINE>,
+    routine: DriverFn<KSERVICE_ROUTINE>,
     context: *mut c_void,
     lock: *mut KSPIN_LOCK,
     floating_save: u8,
 ) -> Result<*mut KINTERRUPT, NTSTATUS> {
     let info = routing::info(vector).ok_or(STATUS_INVALID_PARAMETER)?;
-    let routine = routine.ok_or(STATUS_INVALID_PARAMETER)?;
+    if routine.is_none() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
     let line = info.line;
     // A message is edge triggered; a line is as its resource says.
     let (trigger_of_vector, polarity) =
@@ -162,9 +165,10 @@ unsafe fn connect_messages(
 ) -> Result<*mut IO_INTERRUPT_MESSAGE_INFO, NTSTATUS> {
     // SAFETY: per the contract; the parameters are the caller's.
     unsafe {
-        let routine = (*parameters)
-            .MessageServiceRoutine
-            .ok_or(STATUS_INVALID_PARAMETER)?;
+        let routine = (*parameters).MessageServiceRoutine;
+        if routine.is_none() {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
         let unified = messages
             .iter()
             .map(|m| m.translated.level)
@@ -338,7 +342,7 @@ pub fn stated_line_in(data: &[u8]) -> Option<(u32, KIRQL)> {
 /// As [`kinterrupt::connect`].
 unsafe fn connect_first_line(
     device: *mut DEVICE_OBJECT,
-    routine: Option<KSERVICE_ROUTINE>,
+    routine: DriverFn<KSERVICE_ROUTINE>,
     context: *mut c_void,
     lock: *mut KSPIN_LOCK,
     synchronize_irql: KIRQL,
@@ -416,7 +420,7 @@ pub unsafe extern "C" fn IoConnectInterrupt(
             synchronize_irql,
             Some(trigger),
             share_vector != 0,
-            service_routine,
+            DriverFn::new(service_routine),
             service_context,
             spin_lock,
             floating_save,

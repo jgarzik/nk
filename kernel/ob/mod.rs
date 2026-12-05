@@ -37,7 +37,7 @@ use object::ObRef;
 /// An object as the namespace holds it: `(body, owns_ref)`.
 ///
 /// `owns_ref` is `true` for namespace entries that hold a counted reference on
-/// `body` (`insert_named_ref`, `create_event_with_sd_as`, `create_link_as`,
+/// `body` (`insert_named_ref`, `create_event_with_sd_ref`, `create_link_as`,
 /// `insert_link`), and `false` for borrowed entries (`ob::insert`, `ob::insert_alias`).
 #[derive(Clone, Copy)]
 struct Entry(*mut u8, bool);
@@ -280,11 +280,18 @@ pub fn init() -> Result<(), &'static str> {
         ("\\KernelObjects\\LowNonPagedPoolCondition", 0u8),
         ("\\KernelObjects\\HighNonPagedPoolCondition", 1u8),
     ] {
-        let (body, _) =
-            create_event(None, &wide(path), true, false, 0, signaled).map_err(|_| NO_MEMORY)?;
-        // SAFETY: release the creating reference; the permanent namespace entry
-        // holds the event alive.
-        unsafe { object::dereference(body) };
+        let _ = create_event_with_sd_inner(
+            None,
+            &wide(path),
+            true,
+            false,
+            false,
+            0,
+            signaled,
+            None,
+            crate::svc::capture::PreviousMode::Kernel,
+        )
+        .map_err(|_| NO_MEMORY)?;
     }
     match insert_link(&wide("\\DosDevices"), &wide("\\??")) {
         STATUS_SUCCESS => Ok(()),
@@ -417,14 +424,14 @@ fn new_link(name: &[u16], target: &[u16]) -> Option<*mut u8> {
 /// `target`. Enforces `OBJ_PERMANENT` privilege and parent directory
 /// `DIRECTORY_CREATE_OBJECT` / `DIRECTORY_TRAVERSE` checks for `UserMode`
 /// callers. Returns the referenced `SYMBOLIC_LINK_TYPE` body on success.
-pub fn create_link_as(
+pub(super) fn create_link_as(
     start: Option<*mut u8>,
     path: &[u16],
     target: &[u16],
     permanent: bool,
-    mode: i8,
+    rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<*mut u8, NTSTATUS> {
-    check_namespace_create(start, path, false, permanent, false, mode)?;
+    check_namespace_create(start, path, false, permanent, false, rq.mode())?;
     let Some(raw) = new_link(leaf(path), target) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
@@ -658,16 +665,16 @@ pub fn lookup_with(
 /// `SeChangeNotifyPrivilege`. Checked before surfacing
 /// `STATUS_OBJECT_NAME_NOT_FOUND` so a traverse-denied directory hides whether
 /// its children exist.
-pub fn lookup_with_access(
+fn lookup_with_access(
     start: Option<*mut u8>,
     path: &[u16],
     open_link: bool,
-    mode: i8,
+    mode: crate::svc::capture::PreviousMode,
     force_access_check: bool,
 ) -> Result<(ObRef, Vec<u16>), NTSTATUS> {
     const DIRECTORY_TRAVERSE: u32 = 0x0002;
-    let need_traverse = (mode != nk_ntabi::io::KERNEL_MODE || force_access_check)
-        && !crate::se::subject_has_traverse_privilege();
+    let need_traverse =
+        (mode.is_user() || force_access_check) && !crate::se::subject_has_traverse_privilege();
     if !need_traverse {
         return lookup_with(start, path, open_link);
     }
@@ -707,7 +714,14 @@ pub fn lookup_with_access(
     };
     for dir_ref in &visited_dirs {
         // SAFETY: `dir_ref` keeps the intermediate directory alive outside `NAMESPACE`.
-        unsafe { check_access(dir_ref.body(), DIRECTORY_TRAVERSE, mode, force_access_check) }?;
+        unsafe {
+            check_access(
+                dir_ref.body(),
+                DIRECTORY_TRAVERSE,
+                mode.as_i8(),
+                force_access_check,
+            )
+        }?;
     }
     lookup_res
 }
@@ -720,13 +734,12 @@ pub fn lookup_with_access(
 pub fn resolve_namespace_root(
     root: *mut core::ffi::c_void,
     name_empty: bool,
-    mode: i8,
+    rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<Option<ObRef>, NTSTATUS> {
     if root.is_null() || name_empty {
         return Ok(None);
     }
-    let handle_mode = crate::svc::capture::handle_mode(mode);
-    let (start, _) = handle::reference_for(root as u64, None, 0, handle_mode)?;
+    let (start, _) = handle::reference_for(root as u64, None, 0, rq)?;
     let body = start.body();
     // SAFETY: the reference just taken.
     let ty = unsafe { object::type_of(body) };
@@ -760,11 +773,18 @@ pub unsafe fn check_access(
 pub fn check_access_typed<T: object::TypedBody>(
     obj: &object::ObRef<T>,
     desired: u32,
-    mode: i8,
+    rq: &crate::svc::capture::Requestor<'_>,
     force_access_check: bool,
 ) -> Result<u32, NTSTATUS> {
     // SAFETY: `obj` owns a live OB reference to a `T::TYPE` object.
-    unsafe { check_access(obj.as_ptr().cast(), desired, mode, force_access_check) }
+    unsafe {
+        check_access(
+            obj.as_ptr().cast(),
+            desired,
+            rq.mode().as_i8(),
+            force_access_check,
+        )
+    }
 }
 
 /// Like [`check_access`], carrying `previously_granted` rights forward from a
@@ -819,7 +839,7 @@ pub unsafe fn open_by_name(
     attributes: u32,
     expected_type: Option<&'static object::ObjectType>,
     desired_access: u32,
-    mode: i8,
+    rq: &crate::svc::capture::Requestor<'_>,
     parse_context: *mut core::ffi::c_void,
 ) -> Result<(ObRef, u32), NTSTATUS> {
     // SAFETY: per the contract; null `access_state` creates a local `ACCESS_STATE`
@@ -831,7 +851,7 @@ pub unsafe fn open_by_name(
             attributes,
             expected_type,
             desired_access,
-            mode,
+            rq.mode().as_i8(),
             core::ptr::null_mut(),
             parse_context,
         )
@@ -846,7 +866,7 @@ pub fn open_by_name_typed<T: object::TypedBody>(
     path: &[u16],
     attributes: u32,
     desired_access: u32,
-    mode: i8,
+    rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<(ObRef<T>, u32), NTSTATUS> {
     // SAFETY: `parse_context` is null; `open_by_name` validates `root`, `path`,
     // and that the opened object has type `T::TYPE`.
@@ -857,7 +877,7 @@ pub fn open_by_name_typed<T: object::TypedBody>(
             attributes,
             Some(T::TYPE),
             desired_access,
-            mode,
+            rq,
             core::ptr::null_mut(),
         )
     }?;
@@ -890,13 +910,13 @@ pub unsafe fn open_by_name_with_state(
 ) -> Result<(ObRef, u32, NTSTATUS, bool), NTSTATUS> {
     let open_link = attributes & OBJ_OPENLINK != 0;
     let force_access_check = attributes & OBJ_FORCE_ACCESS_CHECK != 0;
-    let handle_mode = crate::svc::capture::handle_mode(mode);
 
+    let prev_mode = crate::svc::capture::PreviousMode::from_raw(mode);
     let (found, rest) = if root.is_null() {
-        match lookup_with_access(None, path, open_link, mode, force_access_check) {
+        match lookup_with_access(None, path, open_link, prev_mode, force_access_check) {
             Ok(v) => v,
             Err(st) => {
-                if crate::kd::trace_miss() && !crate::svc::capture::is_user(mode) {
+                if crate::kd::trace_miss() && prev_mode.is_kernel() {
                     kprintln!(
                         "ob-miss: open_by_name({:?}) -> {:#x}",
                         alloc::string::String::from_utf16_lossy(path),
@@ -907,15 +927,22 @@ pub unsafe fn open_by_name_with_state(
             }
         }
     } else {
-        let (root_ref, _) = handle::reference_for(root as u64, None, 0, handle_mode)?;
-        // SAFETY: `root_ref` holds a reference.
-        let root_ty = unsafe { object::type_of(root_ref.body()) };
+        // SAFETY: `mode` is the caller's validated `PreviousMode`; `r` holds a reference.
+        let (root_ty, root_ref) = unsafe {
+            handle::reference_for(
+                root as u64,
+                None,
+                0,
+                &crate::svc::capture::Requestor::from_mode(prev_mode),
+            )
+            .map(|(r, _)| (object::type_of(r.body()), r))
+        }?;
         if core::ptr::eq(root_ty, &raw const object::DIRECTORY_TYPE) {
             lookup_with_access(
                 Some(root_ref.body()),
                 path,
                 open_link,
-                mode,
+                prev_mode,
                 force_access_check,
             )?
         } else if root_ty.parse_procedure().is_some() {
@@ -934,23 +961,14 @@ pub unsafe fn open_by_name_with_state(
 
     // SAFETY: `found` holds a reference.
     let found_ty = unsafe { object::type_of(found.body()) };
-    if let Some(parse) = found_ty.parse_procedure() {
-        let mut complete_buf = path.to_vec();
-        let mut remaining_buf = rest;
+    let parse = found_ty.parse_procedure();
+    if parse.is_some() {
+        let complete_buf = path.to_vec();
+        let remaining_buf = rest;
         let complete_len =
             u16::try_from(complete_buf.len() * 2).map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
         let remaining_len =
             u16::try_from(remaining_buf.len() * 2).map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
-        let mut complete_us = UNICODE_STRING {
-            Length: complete_len,
-            MaximumLength: complete_len,
-            Buffer: complete_buf.as_mut_ptr(),
-        };
-        let mut remaining_us = UNICODE_STRING {
-            Length: remaining_len,
-            MaximumLength: remaining_len,
-            Buffer: remaining_buf.as_mut_ptr(),
-        };
         let expected_ptr = expected_type.map_or(core::ptr::null_mut(), |t| {
             core::ptr::from_ref(t).cast_mut().cast()
         });
@@ -981,36 +999,68 @@ pub unsafe fn open_by_name_with_state(
         } else {
             access_state
         };
-        let mut out_obj = core::ptr::null_mut();
-        // SAFETY: `found` is live, counted strings point to live local buffers,
-        // `state_ptr` is a valid `ACCESS_STATE`, and `parse_context` is valid per contract.
-        let st = unsafe {
-            parse(
-                found.body().cast(),
-                expected_ptr,
-                state_ptr,
-                mode,
-                attributes,
-                &raw mut complete_us,
-                &raw mut remaining_us,
-                parse_context,
-                core::ptr::null_mut(),
-                &raw mut out_obj,
-            )
-        };
-        // SAFETY: `state_ptr` is a live `ACCESS_STATE`; read fields via raw
-        // pointers to avoid creating a shared reference over driver memory.
-        let (parsed_remaining, parsed_prev) = unsafe {
-            let as_ptr = state_ptr.cast::<nk_ntabi::se::ACCESS_STATE>();
-            (
-                (&raw const (*as_ptr).RemainingDesiredAccess).read_unaligned(),
-                (&raw const (*as_ptr).PreviouslyGrantedAccess).read_unaligned(),
-            )
-        };
-        if created_local {
-            // SAFETY: initialized by `SeCreateAccessState` above.
-            unsafe { crate::se::token::SeDeleteAccessState(&raw mut local_state) };
+        struct LocalAccessState(Option<*mut nk_ntabi::se::ACCESS_STATE>);
+        impl Drop for LocalAccessState {
+            fn drop(&mut self) {
+                if let Some(ptr) = self.0.take() {
+                    // SAFETY: initialized by `SeCreateAccessState` above.
+                    unsafe { crate::se::token::SeDeleteAccessState(ptr) };
+                }
+            }
         }
+        let local_guard = LocalAccessState(created_local.then_some(&raw mut local_state));
+        // Order pure-kernel cleanups before `found` so `Vec` buffers and
+        // `LocalAccessState` drop before `ObRef::drop(found)` (which may
+        // dispatch `IRP_MJ_CLOSE` into a filesystem driver).
+        let (st, out_obj, parsed_remaining, parsed_prev) = crate::ke::seh::drop_on_unwind(
+            (complete_buf, remaining_buf, local_guard, found),
+            |(complete_buf, remaining_buf, _, found)| {
+                let mut complete_us = UNICODE_STRING {
+                    Length: complete_len,
+                    MaximumLength: complete_len,
+                    Buffer: complete_buf.as_mut_ptr(),
+                };
+                let mut remaining_us = UNICODE_STRING {
+                    Length: remaining_len,
+                    MaximumLength: remaining_len,
+                    Buffer: remaining_buf.as_mut_ptr(),
+                };
+                let mut out_obj = core::ptr::null_mut();
+                // SAFETY: `found` is live, counted strings point to live buffers
+                // owned by `drop_on_unwind`, `state_ptr` is a valid `ACCESS_STATE`,
+                // and `parse_context` is valid per contract.
+                let st = unsafe {
+                    use crate::ke::seh::{DriverCall, Guard};
+                    parse
+                        .call(
+                            (
+                                found.body().cast(),
+                                expected_ptr,
+                                state_ptr,
+                                mode,
+                                attributes,
+                                &raw mut complete_us,
+                                &raw mut remaining_us,
+                                parse_context,
+                                core::ptr::null_mut(),
+                                &raw mut out_obj,
+                            ),
+                            found_ty.procedure_guard(parse, &Guard::Nothing),
+                        )
+                        .unwrap_or(STATUS_OBJECT_NAME_NOT_FOUND)
+                };
+                // SAFETY: `state_ptr` is a live `ACCESS_STATE`; read fields via raw
+                // pointers to avoid creating a shared reference over driver memory.
+                let (parsed_remaining, parsed_prev) = unsafe {
+                    let as_ptr = state_ptr.cast::<nk_ntabi::se::ACCESS_STATE>();
+                    (
+                        (&raw const (*as_ptr).RemainingDesiredAccess).read_unaligned(),
+                        (&raw const (*as_ptr).PreviouslyGrantedAccess).read_unaligned(),
+                    )
+                };
+                (st, out_obj, parsed_remaining, parsed_prev)
+            },
+        );
         // `STATUS_REPARSE` (`0x104`) is numerically non-negative (`nt_success`),
         // so check it before `nt_success(st)` and propagate it to the caller's
         // reparse loop.
@@ -1094,21 +1144,22 @@ fn check_namespace_create(
     is_directory: bool,
     permanent: bool,
     open_if: bool,
-    mode: i8,
+    mode: crate::svc::capture::PreviousMode,
 ) -> Result<(), NTSTATUS> {
     const DIRECTORY_TRAVERSE: u32 = 0x0002;
     const DIRECTORY_CREATE_OBJECT: u32 = 0x0004;
     const DIRECTORY_CREATE_SUBDIRECTORY: u32 = 0x0008;
-    if !crate::svc::capture::is_user(mode) {
+    if !mode.is_user() {
         return Ok(());
     }
+    let raw_mode = mode.as_i8();
     if permanent
         && crate::se::access::SeSinglePrivilegeCheck(
             nk_ntabi::se::LUID {
                 LowPart: nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE as u32,
                 HighPart: 0,
             },
-            mode,
+            raw_mode,
         ) == 0
     {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
@@ -1150,7 +1201,7 @@ fn check_namespace_create(
     };
     for dir_ref in &visited_refs {
         // SAFETY: `dir_ref` keeps directory alive outside `NAMESPACE`.
-        unsafe { check_access(dir_ref.body(), DIRECTORY_TRAVERSE, mode, false) }?;
+        unsafe { check_access(dir_ref.body(), DIRECTORY_TRAVERSE, raw_mode, false) }?;
     }
     if !(open_if && already_exists) {
         let create_right = if is_directory {
@@ -1159,33 +1210,27 @@ fn check_namespace_create(
             DIRECTORY_CREATE_OBJECT
         };
         // SAFETY: `parent_ref` keeps parent directory alive outside `NAMESPACE`.
-        unsafe { check_access(parent_ref.body(), create_right, mode, false) }?;
+        unsafe { check_access(parent_ref.body(), create_right, raw_mode, false) }?;
     }
     Ok(())
-}
-
-pub fn create_directory_with_sd(
-    start: Option<*mut u8>,
-    path: &[u16],
-    permanent: bool,
-    open_if: bool,
-    sd: Option<&[u8]>,
-) -> Result<(*mut u8, bool), NTSTATUS> {
-    create_directory_with_sd_as(
-        start,
-        path,
-        permanent,
-        open_if,
-        sd,
-        nk_ntabi::io::KERNEL_MODE,
-    )
 }
 
 /// Create a directory object and return a typed [`ObRef`] (name-pinned when
 /// `open_if` matched an existing entry), enforcing `OBJ_PERMANENT` privilege
 /// and parent `DIRECTORY_CREATE_SUBDIRECTORY` / `DIRECTORY_TRAVERSE` checks for
 /// `UserMode` callers.
-pub(super) fn create_directory_with_sd_ref(
+pub(crate) fn create_directory_with_sd_ref(
+    start: Option<*mut u8>,
+    path: &[u16],
+    permanent: bool,
+    open_if: bool,
+    sd: Option<&[u8]>,
+    rq: &crate::svc::capture::Requestor<'_>,
+) -> Result<(ObRef<object::DirectoryBody>, bool), NTSTATUS> {
+    create_directory_with_sd_inner(start, path, permanent, open_if, sd, rq.mode())
+}
+
+fn create_directory_with_sd_inner(
     start: Option<*mut u8>,
     path: &[u16],
     permanent: bool,
@@ -1193,7 +1238,7 @@ pub(super) fn create_directory_with_sd_ref(
     sd: Option<&[u8]>,
     mode: crate::svc::capture::PreviousMode,
 ) -> Result<(ObRef<object::DirectoryBody>, bool), NTSTATUS> {
-    check_namespace_create(start, path, true, permanent, open_if, mode.as_i8())?;
+    check_namespace_create(start, path, true, permanent, open_if, mode)?;
     let body = if path.is_empty() {
         object::create(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE)
     } else {
@@ -1267,28 +1312,6 @@ pub(super) fn create_directory_with_sd_ref(
     }
 }
 
-/// Like [`create_directory_with_sd`], enforcing `OBJ_PERMANENT` privilege and
-/// parent `DIRECTORY_CREATE_SUBDIRECTORY` / `DIRECTORY_TRAVERSE` checks for
-/// `UserMode` callers.
-pub fn create_directory_with_sd_as(
-    start: Option<*mut u8>,
-    path: &[u16],
-    permanent: bool,
-    open_if: bool,
-    sd: Option<&[u8]>,
-    mode: i8,
-) -> Result<(*mut u8, bool), NTSTATUS> {
-    let (held, existed) = create_directory_with_sd_ref(
-        start,
-        path,
-        permanent,
-        open_if,
-        sd,
-        crate::svc::capture::PreviousMode::from_raw(mode),
-    )?;
-    Ok((held.into_typed_raw().cast(), existed))
-}
-
 /// Pre-existing named object returned by [`insert_named_typed`] when
 /// `OBJ_OPENIF` matches an existing namespace entry.
 ///
@@ -1306,7 +1329,7 @@ impl<T: object::TypedBody> UncheckedExisting<T> {
         rq: &crate::svc::capture::Requestor<'_>,
         force_access_check: bool,
     ) -> Result<(ObRef<T>, u32), NTSTATUS> {
-        let granted = check_access_typed(&self.0, desired, rq.raw_mode(), force_access_check)?;
+        let granted = check_access_typed(&self.0, desired, rq, force_access_check)?;
         Ok((self.0, granted))
     }
 }
@@ -1353,7 +1376,7 @@ pub fn insert_named_typed<T: object::TypedBody>(
     obj: ObRef<T>,
     permanent: bool,
     open_if: bool,
-    mode: i8,
+    rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<Inserted<T>, NTSTATUS> {
     // SAFETY: `obj` is a live `T::TYPE` object and `start` (if `Some`) is a live
     // OB object; `insert_named_ref` enforces `T::TYPE` and pins existing entries.
@@ -1365,7 +1388,7 @@ pub fn insert_named_typed<T: object::TypedBody>(
             T::TYPE,
             permanent,
             open_if,
-            crate::svc::capture::PreviousMode::from_raw(mode),
+            rq.mode(),
         )
     } {
         Ok(Some(found)) => match found.downcast::<T>() {
@@ -1400,7 +1423,7 @@ pub(super) unsafe fn insert_named_ref(
     if !unsafe { object::has_name_info(body) } {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    check_namespace_create(start, path, false, permanent, open_if, mode.as_i8())?;
+    check_namespace_create(start, path, false, permanent, open_if, mode)?;
     let mut ns = NAMESPACE.lock();
     let start = match start {
         None => None,
@@ -1446,31 +1469,11 @@ pub(super) unsafe fn insert_named_ref(
 /// (`OBJ_OPENIF`) and an event has it: that event is then the result.
 /// Returns the event with a reference for the caller, and whether it
 /// existed already.
-pub fn create_event(
-    start: Option<*mut u8>,
-    path: &[u16],
-    permanent: bool,
-    open_if: bool,
-    event_type: u32,
-    initial_state: u8,
-) -> Result<(*mut u8, bool), NTSTATUS> {
-    create_event_with_sd(
-        start,
-        path,
-        permanent,
-        false,
-        open_if,
-        event_type,
-        initial_state,
-        None,
-    )
-}
-
-/// Like [`create_event`], attaching an optional self-relative security
-/// descriptor `sd` and `OBJ_EXCLUSIVE` owner before inserting the new event
-/// into the namespace.
+/// Create an event object and return a typed [`ObRef`] (name-pinned when
+/// `open_if` matched an existing entry), enforcing `SeCreatePermanentPrivilege`
+/// and parent directory DACL checks when `rq.is_user()`.
 #[allow(clippy::too_many_arguments)]
-pub fn create_event_with_sd(
+pub(crate) fn create_event_with_sd_ref(
     start: Option<*mut u8>,
     path: &[u16],
     permanent: bool,
@@ -1479,8 +1482,9 @@ pub fn create_event_with_sd(
     event_type: u32,
     initial_state: u8,
     sd: Option<&[u8]>,
-) -> Result<(*mut u8, bool), NTSTATUS> {
-    create_event_with_sd_as(
+    rq: &crate::svc::capture::Requestor<'_>,
+) -> Result<(ObRef<KEVENT>, bool), NTSTATUS> {
+    create_event_with_sd_inner(
         start,
         path,
         permanent,
@@ -1489,15 +1493,12 @@ pub fn create_event_with_sd(
         event_type,
         initial_state,
         sd,
-        nk_ntabi::io::KERNEL_MODE,
+        rq.mode(),
     )
 }
 
-/// Create an event object and return a typed [`ObRef`] (name-pinned when
-/// `open_if` matched an existing entry), enforcing `SeCreatePermanentPrivilege`
-/// and parent directory DACL checks when `mode == UserMode`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn create_event_with_sd_ref(
+fn create_event_with_sd_inner(
     start: Option<*mut u8>,
     path: &[u16],
     permanent: bool,
@@ -1508,7 +1509,7 @@ pub(super) fn create_event_with_sd_ref(
     sd: Option<&[u8]>,
     mode: crate::svc::capture::PreviousMode,
 ) -> Result<(ObRef<KEVENT>, bool), NTSTATUS> {
-    check_namespace_create(start, path, false, permanent, open_if, mode.as_i8())?;
+    check_namespace_create(start, path, false, permanent, open_if, mode)?;
     let body = if path.is_empty() {
         object::create(&object::EVENT_TYPE, size_of::<KEVENT>())
     } else {
@@ -1577,34 +1578,6 @@ pub(super) fn create_event_with_sd_ref(
         }
         Err(error) => Err(status(error)),
     }
-}
-
-/// Like [`create_event_with_sd`], enforcing `SeCreatePermanentPrivilege` and
-/// parent directory DACL checks when `mode == UserMode`.
-#[allow(clippy::too_many_arguments)]
-pub fn create_event_with_sd_as(
-    start: Option<*mut u8>,
-    path: &[u16],
-    permanent: bool,
-    exclusive: bool,
-    open_if: bool,
-    event_type: u32,
-    initial_state: u8,
-    sd: Option<&[u8]>,
-    mode: i8,
-) -> Result<(*mut u8, bool), NTSTATUS> {
-    let (held, existed) = create_event_with_sd_ref(
-        start,
-        path,
-        permanent,
-        exclusive,
-        open_if,
-        event_type,
-        initial_state,
-        sd,
-        crate::svc::capture::PreviousMode::from_raw(mode),
-    )?;
-    Ok((held.into_typed_raw().cast(), existed))
 }
 
 /// A temporary directory with no handle open loses its name: no path
@@ -1781,6 +1754,12 @@ pub unsafe fn make_temporary(body: *mut u8) {
     unsafe { check_deferred_name_delete(body) };
 }
 
+/// Safe wrapper over [`make_temporary`] for callers holding a typed [`ObRef`].
+pub(super) fn make_temporary_ref<T: object::TypedBody>(obj: &ObRef<T>) {
+    // SAFETY: `obj` keeps the object alive and referenced.
+    unsafe { make_temporary(obj.as_ptr().cast()) };
+}
+
 /// Mark a named object permanent under `NAMESPACE.lock()`.
 ///
 /// # Safety
@@ -1847,7 +1826,9 @@ pub unsafe extern "C" fn ObReferenceObjectByName(
             attributes,
             expected,
             desired_access,
-            access_mode,
+            &crate::svc::capture::Requestor::from_mode(
+                crate::svc::capture::PreviousMode::from_raw(access_mode),
+            ),
             parse_context,
         )
     } {
@@ -1881,7 +1862,13 @@ pub unsafe extern "C" fn ObOpenObjectByName(
     }
     // SAFETY: per the contract.
     let oa = match unsafe {
-        crate::svc::capture::capture_object_attributes(object_attributes, access_mode)
+        crate::svc::capture::UserIn::new(
+            object_attributes,
+            &crate::svc::capture::Requestor::from_mode(
+                crate::svc::capture::PreviousMode::from_raw(access_mode),
+            ),
+        )
+        .capture_oa()
     } {
         Ok(Some(oa)) => oa,
         Ok(None) => return STATUS_INVALID_PARAMETER,
@@ -1923,7 +1910,10 @@ pub unsafe extern "C" fn ObOpenObjectByName(
                     (&raw mut (*as_ptr).RemainingDesiredAccess).write(0);
                 }
             }
-            let kernel_handle = handle::is_kernel_handle_open(access_mode, oa_attrs);
+            let kernel_handle = handle::is_kernel_handle_open_raw(
+                access_mode == nk_ntabi::io::KERNEL_MODE,
+                oa_attrs,
+            );
             // `OB_OPEN_REASON`: `ObCreateHandle (0)` only when a `ParseProcedure`
             // created a brand-new object (zero existing handles and status !=
             // `STATUS_OBJECT_NAME_EXISTS`); opening an existing named namespace
@@ -2059,20 +2049,28 @@ pub unsafe extern "C" fn ObQueryNameString(
     }
     let body = object.cast::<u8>();
     // SAFETY: per the contract.
-    if let Some(query_proc) = unsafe { object::type_of(body).query_name_procedure() } {
+    let ty = unsafe { object::type_of(body) };
+    let query_proc = ty.query_name_procedure();
+    if query_proc.is_some() {
         // SAFETY: per the contract; `has_object_name` indicates whether the
         // object carries a namespace name.
         let has_name = u8::from(unsafe { object::has_name(body) });
+        use crate::ke::seh::{DriverCall, Guard};
         // SAFETY: type's `QueryNameProcedure`.
         return unsafe {
-            query_proc(
-                object,
-                has_name,
-                object_name_info,
-                length,
-                return_length,
-                nk_ntabi::io::KERNEL_MODE,
-            )
+            query_proc
+                .call(
+                    (
+                        object,
+                        has_name,
+                        object_name_info,
+                        length,
+                        return_length,
+                        nk_ntabi::io::KERNEL_MODE,
+                    ),
+                    ty.procedure_guard(query_proc, &Guard::Nothing),
+                )
+                .unwrap_or(STATUS_NOT_SUPPORTED)
         };
     }
     // SAFETY: per the contract.
@@ -2578,7 +2576,7 @@ mod embedded_tests {
             };
             res?;
 
-            let (owned, existed) = create_event_with_sd_as(
+            let (owned_ref, existed) = create_event_with_sd_inner(
                 None,
                 &wide(OWNED_AT),
                 false,
@@ -2587,23 +2585,22 @@ mod embedded_tests {
                 0,
                 0,
                 None,
-                nk_ntabi::io::KERNEL_MODE,
+                crate::svc::capture::PreviousMode::Kernel,
             )
-            .map_err(|_| "owned remove test: create_event_with_sd_as failed")?;
+            .map_err(|_| "owned remove test: create_event_with_sd_inner failed")?;
             if existed {
-                // SAFETY: releasing unexpected existing event ref.
-                unsafe { object::dereference(owned) };
                 return Err("owned remove test: event unexpectedly existed");
             }
-            // SAFETY: `owned` holds caller ref + 1 namespace-owned ref.
+            let owned = owned_ref.as_ptr().cast();
+            // SAFETY: `owned_ref` holds caller ref + 1 namespace-owned ref.
             let owned_ok = unsafe {
                 let st = insert_alias(&wide(OWNED_ALIAS_AT), owned);
                 let removed = remove(owned);
                 let refs_after =
                     object::pointer_count(owned).load(core::sync::atomic::Ordering::Acquire);
-                object::dereference(owned);
                 st == STATUS_SUCCESS && removed && refs_after == 1
             };
+            drop(owned_ref);
             if !owned_ok {
                 return Err("remove did not release namespace-owned reference cleanly");
             }
@@ -2648,12 +2645,14 @@ mod embedded_tests {
                     unsafe { object::dereference(host) };
                     return Err("ob-1 setup: insert failed");
                 }
+                // SAFETY: kernel selftest opening a test directory in `KernelMode`.
+                let kern_rq = unsafe { crate::svc::capture::Requestor::kernel() };
                 let open_res = open_by_name_typed::<object::DirectoryBody>(
                     core::ptr::null_mut(),
                     &wide("\\KernelObjects\\NkOb1Parser\\child"),
                     0,
                     0,
-                    nk_ntabi::io::KERNEL_MODE,
+                    &kern_rq,
                 );
                 // SAFETY: clean up namespace entry and creation reference.
                 unsafe {
@@ -2674,7 +2673,7 @@ mod embedded_tests {
         // once the lookup drops without opening a handle, the name is removed.
         {
             const RACE_AT: &str = "\\KernelObjects\\NkLookupPinRace";
-            let (ev, existed) = create_event_with_sd_as(
+            let (ev_ref, existed) = create_event_with_sd_inner(
                 None,
                 &wide(RACE_AT),
                 false,
@@ -2683,15 +2682,15 @@ mod embedded_tests {
                 0,
                 0,
                 None,
-                nk_ntabi::io::KERNEL_MODE,
+                crate::svc::capture::PreviousMode::Kernel,
             )
-            .map_err(|_| "lookup-pin test: create_event_with_sd_as failed")?;
+            .map_err(|_| "lookup-pin test: create_event_with_sd_inner failed")?;
+            if existed {
+                return Err("lookup-pin test: event unexpectedly already existed");
+            }
+            let ev = ev_ref.into_typed_raw().cast();
             // SAFETY: `ev` is a live event owned by this test until dereferenced.
             let race_res = unsafe {
-                if existed {
-                    object::dereference(ev);
-                    return Err("lookup-pin test: event unexpectedly already existed");
-                }
                 let Ok(h1) = handle::open(ev, 0) else {
                     remove(ev);
                     object::dereference(ev);
@@ -2723,7 +2722,7 @@ mod embedded_tests {
                     let mut pins = Vec::new();
                     for i in 0..BURST {
                         let p = wide(&alloc::format!("\\KernelObjects\\NkDeferPin{i}"));
-                        let Ok((e, ex)) = create_event_with_sd_as(
+                        let Ok((e_ref, ex)) = create_event_with_sd_inner(
                             None,
                             &p,
                             false,
@@ -2732,14 +2731,14 @@ mod embedded_tests {
                             0,
                             0,
                             None,
-                            nk_ntabi::io::KERNEL_MODE,
+                            crate::svc::capture::PreviousMode::Kernel,
                         ) else {
-                            return Err("deferred-pin burst: create_event_with_sd_as failed");
+                            return Err("deferred-pin burst: create_event_with_sd_inner failed");
                         };
                         if ex {
-                            object::dereference(e);
                             return Err("deferred-pin burst: event unexpectedly already existed");
                         }
+                        let e = e_ref.into_typed_raw().cast();
                         let Ok(h) = handle::open(e, 0) else {
                             remove(e);
                             object::dereference(e);
@@ -2792,16 +2791,9 @@ mod embedded_tests {
                         // keep existing temporary objects name-pinned on `OBJ_OPENIF`
                         // collisions until the returned `ObRef` drops.
                         let p_ev = wide("\\KernelObjects\\NkOpenIfPinEv");
+                        let kern_rq = crate::svc::capture::Requestor::kernel();
                         let Ok((ev1, false)) = create_event_with_sd_ref(
-                            None,
-                            &p_ev,
-                            false,
-                            false,
-                            false,
-                            0,
-                            0,
-                            None,
-                            crate::svc::capture::PreviousMode::Kernel,
+                            None, &p_ev, false, false, false, 0, 0, None, &kern_rq,
                         ) else {
                             return Err("openif-pin test: create_event_with_sd_ref failed");
                         };
@@ -2811,15 +2803,7 @@ mod embedded_tests {
                         };
                         drop(ev1);
                         let Ok((ev_pin, true)) = create_event_with_sd_ref(
-                            None,
-                            &p_ev,
-                            false,
-                            false,
-                            true,
-                            0,
-                            0,
-                            None,
-                            crate::svc::capture::PreviousMode::Kernel,
+                            None, &p_ev, false, false, true, 0, 0, None, &kern_rq,
                         ) else {
                             let _ = handle::close(h_ev);
                             return Err("openif-pin test: OBJ_OPENIF event collision failed");

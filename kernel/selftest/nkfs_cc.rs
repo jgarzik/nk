@@ -123,10 +123,10 @@ unsafe extern "C" fn posted(context: *mut c_void, _: *mut c_void) {
 }
 
 static CALLBACKS: CACHE_MANAGER_CALLBACKS = CACHE_MANAGER_CALLBACKS {
-    AcquireForLazyWrite: Some(acquire_lazy),
-    ReleaseFromLazyWrite: Some(release),
-    AcquireForReadAhead: Some(acquire),
-    ReleaseFromReadAhead: Some(release),
+    AcquireForLazyWrite: crate::ke::seh::DriverFn::some(acquire_lazy),
+    ReleaseFromLazyWrite: crate::ke::seh::DriverFn::some(release),
+    AcquireForReadAhead: crate::ke::seh::DriverFn::some(acquire),
+    ReleaseFromReadAhead: crate::ke::seh::DriverFn::some(release),
 };
 
 /// `CcInitializeCacheMap` on `file`.

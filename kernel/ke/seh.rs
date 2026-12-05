@@ -71,21 +71,159 @@ pub enum Unhandled {
 pub enum Guard {
     /// The call may be unwound, and NK owes nothing then.
     Nothing,
-    /// The call may be unwound; `undo(context)` is then called, once,
-    /// when the unwind passes.
+    /// The call may be unwound; `undo(context)` is then called, once, when the
+    /// unwind passes. Covers 0 counted NK RAII guards (verifies no uncovered
+    /// thread or spin RAII guard is live on entry).
     Undo {
         undo: unsafe fn(*mut c_void),
         context: *mut c_void,
+    },
+    /// The call may be unwound; `undo(context)` is then called, once, when the
+    /// unwind passes and releases exactly `thread_guards` counted thread RAII
+    /// guard(s) (verifies `live - thread_guards == prev_covered` on entry and
+    /// `live == prev_covered` after `undo` on unwind).
+    UndoGuards {
+        undo: unsafe fn(*mut c_void),
+        context: *mut c_void,
+        thread_guards: u32,
     },
     /// No driver's frame lies beneath this call, so no handler can: an
     /// exception that reaches it is unhandled, and the system stops as
     /// Windows does for where the call is made. Nothing is ever unwound
     /// through such a call.
     Base(Unhandled),
+    /// Built-in NK procedure inside `ntoskrnl.exe` (such as a static
+    /// `ObjectType` procedure): skips the driver SEH frame and keeps hardware
+    /// SMAP/PAN armed. Bugchecks immediately if the target lies outside
+    /// `ntoskrnl.exe`.
+    Builtin,
 }
 
-/// Call `routine`, a driver's, with up to four arguments. Every call NK
-/// makes into a driver goes through here: the frame between is one the
+/// Argument list accepted by [`call`]: either `[usize; 4]` (0..=4 register
+/// arguments) or a slice `&[usize]` / `&[usize; N]` (0..=10 register arguments).
+pub trait CallArgs: sealed::Sealed {
+    fn as_args(&self) -> &[usize];
+}
+
+impl sealed::Sealed for [usize; 4] {}
+impl CallArgs for [usize; 4] {
+    #[inline(always)]
+    fn as_args(&self) -> &[usize] {
+        self
+    }
+}
+
+impl sealed::Sealed for &[usize] {}
+impl CallArgs for &[usize] {
+    #[inline(always)]
+    fn as_args(&self) -> &[usize] {
+        self
+    }
+}
+
+impl<const N: usize> sealed::Sealed for &[usize; N] {}
+impl<const N: usize> CallArgs for &[usize; N] {
+    #[inline(always)]
+    fn as_args(&self) -> &[usize] {
+        self.as_slice()
+    }
+}
+
+/// Stack packet forwarded through `cpu::guarded_call` to [`dispatch_many`].
+#[repr(C)]
+struct ManyArgs {
+    routine: usize,
+    len: usize,
+    args: [usize; 10],
+}
+
+/// Trampoline invoking `pkt.routine` with `pkt.len` (0..=10) register-sized
+/// arguments using the platform C calling convention.
+///
+/// # Safety
+/// `pkt.routine` is a valid C/system-ABI function pointer accepting `pkt.len`
+/// register-sized arguments and returning a register-sized value (or `()`).
+#[inline(never)]
+unsafe extern "C" fn dispatch_many(pkt: &ManyArgs) -> usize {
+    let routine = pkt.routine;
+    let a = &pkt.args;
+    // SAFETY: per caller contract; every scalar/pointer parameter up to 8 bytes
+    // occupies one 64-bit register or 8-byte stack slot on Windows x64 and ARM64.
+    unsafe {
+        match pkt.len {
+            0 => core::mem::transmute::<usize, unsafe extern "C" fn() -> usize>(routine)(),
+            1 => core::mem::transmute::<usize, unsafe extern "C" fn(usize) -> usize>(routine)(a[0]),
+            2 => core::mem::transmute::<usize, unsafe extern "C" fn(usize, usize) -> usize>(
+                routine,
+            )(a[0], a[1]),
+            3 => core::mem::transmute::<usize, unsafe extern "C" fn(usize, usize, usize) -> usize>(
+                routine,
+            )(a[0], a[1], a[2]),
+            4 => core::mem::transmute::<
+                usize,
+                unsafe extern "C" fn(usize, usize, usize, usize) -> usize,
+            >(routine)(a[0], a[1], a[2], a[3]),
+            5 => core::mem::transmute::<
+                usize,
+                unsafe extern "C" fn(usize, usize, usize, usize, usize) -> usize,
+            >(routine)(a[0], a[1], a[2], a[3], a[4]),
+            6 => core::mem::transmute::<
+                usize,
+                unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> usize,
+            >(routine)(a[0], a[1], a[2], a[3], a[4], a[5]),
+            7 => core::mem::transmute::<
+                usize,
+                unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize) -> usize,
+            >(routine)(a[0], a[1], a[2], a[3], a[4], a[5], a[6]),
+            8 => core::mem::transmute::<
+                usize,
+                unsafe extern "C" fn(
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                ) -> usize,
+            >(routine)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]),
+            9 => core::mem::transmute::<
+                usize,
+                unsafe extern "C" fn(
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                ) -> usize,
+            >(routine)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]),
+            10 => core::mem::transmute::<
+                usize,
+                unsafe extern "C" fn(
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                ) -> usize,
+            >(routine)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]),
+            n => kd::bugcheck(format_args!("seh::dispatch_many unsupported arity {n}")),
+        }
+    }
+}
+
+/// Call `routine`, a driver's, with up to ten register-sized arguments. Every
+/// call NK makes into a driver goes through here: the frame between is one the
 /// dispatcher knows, and `guard` says what it is to do there.
 ///
 /// For [`Guard::Nothing`], verifies at runtime that no uncovered
@@ -96,7 +234,93 @@ pub enum Guard {
 /// # Safety
 /// `routine` is the address of a function of the Windows calling
 /// convention that may be called with these arguments now.
-pub unsafe fn call(routine: usize, args: [usize; 4], guard: &Guard) -> usize {
+#[cfg_attr(feature = "unwind_audit", inline(never))]
+pub unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) -> usize {
+    let slice = args.as_args();
+    if matches!(guard, Guard::Builtin) {
+        if ldr::is_external_address(routine as u64) {
+            kd::bugcheck(format_args!(
+                "seh::call(Guard::Builtin) target {routine:#x} lies outside ntoskrnl.exe"
+            ));
+        }
+        assert!(slice.len() <= 10, "seh::call supports at most 10 arguments");
+        let mut padded = [0usize; 10];
+        padded[..slice.len()].copy_from_slice(slice);
+        let pkt = ManyArgs {
+            routine,
+            len: slice.len(),
+            args: padded,
+        };
+        // Route through `cpu::guarded_call(..., allow_user = false)` with
+        // `Guard::Builtin` (ignored by `guard_handler`) so SMAP/PAN is
+        // re-armed when entered from driver context and restored on return.
+        // SAFETY: verified inside `ntoskrnl.exe`; `pkt` and `guard` outlive the call.
+        return unsafe {
+            cpu::guarded_call(
+                (dispatch_many as *const ()).addr(),
+                [core::ptr::from_ref(&pkt).addr(), 0, 0, 0],
+                core::ptr::from_ref(guard).cast(),
+                false,
+            )
+        };
+    }
+    if slice.len() <= 4 {
+        let mut buf = [0usize; 4];
+        buf[..slice.len()].copy_from_slice(slice);
+        return with_guard_accounting(routine, guard, || {
+            // SAFETY: per caller contract; the guard outlives the call and
+            // external driver calls disarm SMAP/PAN below `DISPATCH_LEVEL`.
+            unsafe { cpu::guarded_call(routine, buf, core::ptr::from_ref(guard).cast(), true) }
+        });
+    }
+    assert!(slice.len() <= 10, "seh::call supports at most 10 arguments");
+    let mut padded = [0usize; 10];
+    padded[..slice.len()].copy_from_slice(slice);
+    let pkt = ManyArgs {
+        routine,
+        len: slice.len(),
+        args: padded,
+    };
+    with_guard_accounting(routine, guard, || {
+        // SAFETY: `pkt` and `guard` outlive the call; `dispatch_many` holds no
+        // Rust destructors and `allow_user = true` disarms SMAP/PAN across the
+        // driver callback.
+        unsafe {
+            cpu::guarded_call(
+                (dispatch_many as *const ()).addr(),
+                [core::ptr::from_ref(&pkt).addr(), 0, 0, 0],
+                core::ptr::from_ref(guard).cast(),
+                true,
+            )
+        }
+    })
+}
+
+/// Verify that no uncovered thread or per-CPU spin RAII guard is live.
+fn assert_no_uncovered_guards(where_: &str, addr: u64) {
+    let live = super::thread::live_guards();
+    let covered = super::thread::unwind_covered();
+    if live != covered {
+        kd::bugcheck(format_args!(
+            "{where_} at {addr:#x} with {} uncovered thread RAII guard(s) (live={live}, covered={covered})",
+            live.saturating_sub(covered),
+        ));
+    }
+    if super::irql::current() >= super::irql::DISPATCH_LEVEL {
+        let cpu = crate::arch::percpu();
+        let spin_live = cpu.spin_guard_depth();
+        let spin_covered = cpu.spin_guard_covered();
+        if spin_live != spin_covered {
+            kd::bugcheck(format_args!(
+                "{where_} at {addr:#x} with {} uncovered SpinLock guard(s) (live={spin_live}, covered={spin_covered})",
+                spin_live.saturating_sub(spin_covered),
+            ));
+        }
+    }
+}
+
+/// Check or update SEH unwind-coverage accounting around `invoke`.
+fn with_guard_accounting(routine: usize, guard: &Guard, invoke: impl FnOnce() -> usize) -> usize {
     let live = super::thread::live_guards();
     // Below `DISPATCH_LEVEL` a thread can migrate CPUs and owns zero spin-lock
     // or `>= DISPATCH_LEVEL` IRQL guards, so never read or mutate per-CPU
@@ -109,26 +333,36 @@ pub unsafe fn call(routine: usize, args: [usize; 4], guard: &Guard) -> usize {
     };
     match guard {
         Guard::Nothing => {
-            let covered = super::thread::unwind_covered();
-            if live != covered {
+            assert_no_uncovered_guards("seh::call(Guard::Nothing)", routine as u64);
+            invoke()
+        }
+        Guard::Undo { .. } => {
+            assert_no_uncovered_guards("seh::call(Guard::Undo)", routine as u64);
+            invoke()
+        }
+        Guard::UndoGuards { thread_guards, .. } => {
+            let prev_thread = super::thread::unwind_covered();
+            let owned = *thread_guards;
+            if live < owned || live - owned != prev_thread {
                 kd::bugcheck(format_args!(
-                    "seh::call(Guard::Nothing) to {routine:#x} with {} uncovered thread RAII guard(s) (live={live}, covered={covered})",
-                    live.saturating_sub(covered),
+                    "seh::call(Guard::UndoGuards(thread_guards={owned})) to {routine:#x} with uncovered thread RAII guard(s) (live={live}, covered={prev_thread})",
                 ));
             }
             if pinned {
                 let spin_covered = crate::arch::percpu().spin_guard_covered();
                 if spin_live != spin_covered {
                     kd::bugcheck(format_args!(
-                        "seh::call(Guard::Nothing) to {routine:#x} with {} uncovered SpinLock guard(s) (live={spin_live}, covered={spin_covered})",
+                        "seh::call(Guard::UndoGuards) to {routine:#x} with {} uncovered SpinLock guard(s) (live={spin_live}, covered={spin_covered})",
                         spin_live.saturating_sub(spin_covered),
                     ));
                 }
             }
-            // SAFETY: per the contract; the guard outlives the call.
-            unsafe { cpu::guarded_call(routine, args, core::ptr::from_ref(guard).cast()) }
+            let _ = super::thread::swap_unwind_covered(live);
+            let r = invoke();
+            super::thread::swap_unwind_covered(prev_thread.min(super::thread::live_guards()));
+            r
         }
-        Guard::Base(_) | Guard::Undo { .. } => {
+        Guard::Base(_) => {
             let prev_thread = super::thread::swap_unwind_covered(live);
             let prev_spin = pinned.then(|| {
                 let cpu = crate::arch::percpu();
@@ -137,9 +371,8 @@ pub unsafe fn call(routine: usize, args: [usize; 4], guard: &Guard) -> usize {
                     cpu.swap_spin_guard_covered(spin_live),
                 )
             });
-            // SAFETY: per the contract; the guard outlives the call.
-            let r = unsafe { cpu::guarded_call(routine, args, core::ptr::from_ref(guard).cast()) };
-            super::thread::swap_unwind_covered(prev_thread);
+            let r = invoke();
+            super::thread::swap_unwind_covered(prev_thread.min(super::thread::live_guards()));
             if let Some((enter_cpu, prev)) = prev_spin
                 && super::irql::current() >= super::irql::DISPATCH_LEVEL
             {
@@ -150,97 +383,227 @@ pub unsafe fn call(routine: usize, args: [usize; 4], guard: &Guard) -> usize {
             }
             r
         }
+        Guard::Builtin => invoke(),
     }
 }
+
+/// Run an NK-internal `extern "C"` thunk behind `guard` without disarming
+/// hardware SMAP/PAN.
+fn call_nk_thunk<T>(thunk: extern "C" fn(&mut T), slot: &mut T, guard: &Guard) {
+    let routine = (thunk as *const ()).addr();
+    let slot_addr = core::ptr::from_mut(slot).addr();
+    with_guard_accounting(routine, guard, || {
+        // SAFETY: `thunk` is a safe `extern "C" fn(&mut T)` and `slot` stays
+        // live on this stack frame for the duration of the call; `guard`
+        // outlives the call and `allow_user = false` preserves SMAP/PAN.
+        unsafe {
+            cpu::guarded_call(
+                routine,
+                [slot_addr, 0, 0, 0],
+                core::ptr::from_ref(guard).cast(),
+                false,
+            )
+        }
+    });
+}
+
+pub use nk_ntabi::{DriverFn, DriverSig};
 
 mod sealed {
     pub trait Sealed {}
 }
 
-/// Sealed trait implemented exclusively for C/system-ABI function pointers
-/// (`extern "C" fn(...) -> R`, `unsafe extern "C" fn(...) -> R`,
-/// `extern "system" fn(...) -> R`, and `unsafe extern "system" fn(...) -> R`),
-/// so [`DriverFn`] cannot be instantiated with non-function types.
-pub trait DriverSig: sealed::Sealed + Copy {
-    /// Convert this non-null function pointer into its raw code address.
-    fn into_addr(self) -> usize;
+/// Register-sized argument value marshaled across the C ABI to a driver callback.
+pub trait Reg: sealed::Sealed + Copy {
+    fn to_reg(self) -> usize;
 }
 
-macro_rules! impl_driver_sig {
-    ($($A:ident),*) => {
-        impl<R, $($A),*> sealed::Sealed for extern "C" fn($($A),*) -> R {}
-        impl<R, $($A),*> DriverSig for extern "C" fn($($A),*) -> R {
+/// Register-sized return value unmarshaled from a driver callback.
+pub trait Ret: sealed::Sealed + Copy {
+    fn from_reg(raw: usize) -> Self;
+}
+
+impl sealed::Sealed for () {}
+impl Ret for () {
+    #[inline(always)]
+    fn from_reg(_raw: usize) {}
+}
+
+macro_rules! impl_reg_ret_unsigned {
+    ($($T:ty),*) => {
+        $(
+            impl sealed::Sealed for $T {}
+            impl Reg for $T {
+                #[inline(always)]
+                fn to_reg(self) -> usize {
+                    self as usize
+                }
+            }
+            impl Ret for $T {
+                #[inline(always)]
+                fn from_reg(raw: usize) -> Self {
+                    raw as $T
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! impl_reg_ret_signed {
+    ($($T:ty),*) => {
+        $(
+            impl sealed::Sealed for $T {}
+            impl Reg for $T {
+                #[inline(always)]
+                fn to_reg(self) -> usize {
+                    (self as isize) as usize
+                }
+            }
+            impl Ret for $T {
+                #[inline(always)]
+                fn from_reg(raw: usize) -> Self {
+                    raw as $T
+                }
+            }
+        )*
+    };
+}
+
+impl_reg_ret_unsigned!(u8, u16, u32, u64, usize);
+impl_reg_ret_signed!(i8, i16, i32, i64, isize);
+
+impl<T> sealed::Sealed for *mut T {}
+impl<T> Reg for *mut T {
+    #[inline(always)]
+    fn to_reg(self) -> usize {
+        self.addr()
+    }
+}
+impl<T> Ret for *mut T {
+    #[inline(always)]
+    fn from_reg(raw: usize) -> Self {
+        raw as *mut T
+    }
+}
+
+impl<T> sealed::Sealed for *const T {}
+impl<T> Reg for *const T {
+    #[inline(always)]
+    fn to_reg(self) -> usize {
+        self.addr()
+    }
+}
+impl<T> Ret for *const T {
+    #[inline(always)]
+    fn from_reg(raw: usize) -> Self {
+        raw as *const T
+    }
+}
+
+/// Sealed ABI descriptor mapping a C/system-ABI function pointer type to its
+/// statically typed argument tuple and return type.
+pub trait DriverAbi: DriverSig {
+    type Args;
+    type Out: Ret;
+    const ARITY: usize;
+    fn pack(args: Self::Args) -> [usize; 10];
+}
+
+macro_rules! impl_driver_abi {
+    ($arity:expr; $($A:ident : $idx:tt),*) => {
+        impl<R: Ret, $($A: Reg),*> DriverAbi for extern "C" fn($($A),*) -> R {
+            type Args = ($($A,)*);
+            type Out = R;
+            const ARITY: usize = $arity;
             #[inline(always)]
-            fn into_addr(self) -> usize {
-                (self as *const ()).addr()
+            fn pack(args: Self::Args) -> [usize; 10] {
+                #[allow(unused_mut)]
+                let mut out = [0usize; 10];
+                $(out[$idx] = args.$idx.to_reg();)*
+                let _ = args;
+                out
             }
         }
-        impl<R, $($A),*> sealed::Sealed for unsafe extern "C" fn($($A),*) -> R {}
-        impl<R, $($A),*> DriverSig for unsafe extern "C" fn($($A),*) -> R {
+        impl<R: Ret, $($A: Reg),*> DriverAbi for unsafe extern "C" fn($($A),*) -> R {
+            type Args = ($($A,)*);
+            type Out = R;
+            const ARITY: usize = $arity;
             #[inline(always)]
-            fn into_addr(self) -> usize {
-                (self as *const ()).addr()
+            fn pack(args: Self::Args) -> [usize; 10] {
+                #[allow(unused_mut)]
+                let mut out = [0usize; 10];
+                $(out[$idx] = args.$idx.to_reg();)*
+                let _ = args;
+                out
             }
         }
-        impl<R, $($A),*> sealed::Sealed for extern "system" fn($($A),*) -> R {}
-        impl<R, $($A),*> DriverSig for extern "system" fn($($A),*) -> R {
+        impl<R: Ret, $($A: Reg),*> DriverAbi for extern "system" fn($($A),*) -> R {
+            type Args = ($($A,)*);
+            type Out = R;
+            const ARITY: usize = $arity;
             #[inline(always)]
-            fn into_addr(self) -> usize {
-                (self as *const ()).addr()
+            fn pack(args: Self::Args) -> [usize; 10] {
+                #[allow(unused_mut)]
+                let mut out = [0usize; 10];
+                $(out[$idx] = args.$idx.to_reg();)*
+                let _ = args;
+                out
             }
         }
-        impl<R, $($A),*> sealed::Sealed for unsafe extern "system" fn($($A),*) -> R {}
-        impl<R, $($A),*> DriverSig for unsafe extern "system" fn($($A),*) -> R {
+        impl<R: Ret, $($A: Reg),*> DriverAbi for unsafe extern "system" fn($($A),*) -> R {
+            type Args = ($($A,)*);
+            type Out = R;
+            const ARITY: usize = $arity;
             #[inline(always)]
-            fn into_addr(self) -> usize {
-                (self as *const ()).addr()
+            fn pack(args: Self::Args) -> [usize; 10] {
+                #[allow(unused_mut)]
+                let mut out = [0usize; 10];
+                $(out[$idx] = args.$idx.to_reg();)*
+                let _ = args;
+                out
             }
         }
     };
 }
 
-impl_driver_sig!();
-impl_driver_sig!(A0);
-impl_driver_sig!(A0, A1);
-impl_driver_sig!(A0, A1, A2);
-impl_driver_sig!(A0, A1, A2, A3);
-impl_driver_sig!(A0, A1, A2, A3, A4);
-impl_driver_sig!(A0, A1, A2, A3, A4, A5);
-impl_driver_sig!(A0, A1, A2, A3, A4, A5, A6);
-impl_driver_sig!(A0, A1, A2, A3, A4, A5, A6, A7);
+impl_driver_abi!(0;);
+impl_driver_abi!(1; A0: 0);
+impl_driver_abi!(2; A0: 0, A1: 1);
+impl_driver_abi!(3; A0: 0, A1: 1, A2: 2);
+impl_driver_abi!(4; A0: 0, A1: 1, A2: 2, A3: 3);
+impl_driver_abi!(5; A0: 0, A1: 1, A2: 2, A3: 3, A4: 4);
+impl_driver_abi!(6; A0: 0, A1: 1, A2: 2, A3: 3, A4: 4, A5: 5);
+impl_driver_abi!(7; A0: 0, A1: 1, A2: 2, A3: 3, A4: 4, A5: 5, A6: 6);
+impl_driver_abi!(8; A0: 0, A1: 1, A2: 2, A3: 3, A4: 4, A5: 5, A6: 6, A7: 7);
+impl_driver_abi!(9; A0: 0, A1: 1, A2: 2, A3: 3, A4: 4, A5: 5, A6: 6, A7: 7, A8: 8);
+impl_driver_abi!(10; A0: 0, A1: 1, A2: 2, A3: 3, A4: 4, A5: 5, A6: 6, A7: 7, A8: 8, A9: 9);
 
-/// Opaque wrapper around an optional driver-supplied C-ABI function pointer (`F`)
-/// that cannot be called directly — only routed through [`call`].
-///
-/// ABI-identical (`#[repr(transparent)]`) to `Option<F>` (a nullable C function
-/// pointer in WDK structs).
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub struct DriverFn<F: DriverSig>(Option<F>);
+/// Typed calling surface for [`DriverFn<F>`], routing every external callback
+/// through [`call`].
+pub trait DriverCall: Copy {
+    type Args;
+    type Out: Ret;
 
-impl<F: DriverSig> DriverFn<F> {
-    /// Wrap an optional driver function pointer.
-    #[inline(always)]
-    pub const fn new(f: Option<F>) -> Self {
-        Self(f)
-    }
-
-    /// Extract the raw function address, or `None` if null.
-    #[inline(always)]
-    pub fn addr(self) -> Option<usize> {
-        self.0.map(DriverSig::into_addr)
-    }
-
-    /// Invoke this driver function through [`call`] with up to four arguments.
-    /// Returns `None` if the function pointer is null.
+    /// Invoke this driver function through [`call`] with statically checked
+    /// argument and return types. Returns `None` if null.
     ///
     /// # Safety
     /// The underlying driver function is valid to call with `args` under `guard`.
-    #[inline]
-    pub unsafe fn invoke(self, args: [usize; 4], guard: &Guard) -> Option<usize> {
+    unsafe fn call(self, args: Self::Args, guard: &Guard) -> Option<Self::Out>;
+}
+
+impl<F: DriverAbi> DriverCall for DriverFn<F> {
+    type Args = F::Args;
+    type Out = F::Out;
+
+    #[cfg_attr(not(feature = "unwind_audit"), inline)]
+    #[cfg_attr(feature = "unwind_audit", inline(always))]
+    unsafe fn call(self, args: Self::Args, guard: &Guard) -> Option<Self::Out> {
         let addr = self.addr()?;
+        let packed = F::pack(args);
         // SAFETY: per caller contract.
-        Some(unsafe { call(addr, args, guard) })
+        let raw = unsafe { call(addr, &packed[..F::ARITY], guard) };
+        Some(F::Out::from_reg(raw))
     }
 }
 
@@ -250,12 +613,15 @@ impl<F: DriverSig> DriverFn<F> {
 ///
 /// On normal return, `guards` is dropped cleanly after `work` finishes. Any NK
 /// RAII guards inside `guards` are marked SEH-covered for the duration of `work`.
+#[cfg_attr(feature = "unwind_audit", inline(never))]
 pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
     struct Slot<G, F, R> {
         guards: core::mem::ManuallyDrop<G>,
         work: Option<F>,
         result: Option<R>,
+        entry_live: u32,
         prev_thread_covered: u32,
+        entry_spin_live: u32,
         prev_spin_covered: Option<(usize, u32)>,
     }
     /// # Safety
@@ -264,9 +630,10 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         // SAFETY: `ctx` points to `slot` on `drop_on_unwind`'s stack frame and
         // SEH is unwinding past it so normal-return drop will never run.
         let slot = unsafe { &mut *ctx.cast::<Slot<G, F, R>>() };
-        // Restore per-CPU `nk_spin_covered` BEFORE dropping `guards` so it runs
-        // while still pinned at `>= DISPATCH_LEVEL` on the entering CPU, clamped
-        // to the live spin-guard depth.
+        // Restore both `nk_spin_covered` (while still pinned at `>= DISPATCH_LEVEL`
+        // on the entering CPU) and `Thread::unwind_covered` BEFORE dropping
+        // `guards`, so a `Drop` impl invoking a driver cannot run with an
+        // elevated coverage baseline covering un-dropped sibling guards.
         if let Some((enter_cpu, prev)) = slot.prev_spin_covered
             && super::irql::current() >= super::irql::DISPATCH_LEVEL
         {
@@ -275,41 +642,125 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
                 cpu.swap_spin_guard_covered(prev.min(cpu.spin_guard_depth()));
             }
         }
+        super::thread::swap_unwind_covered(
+            slot.prev_thread_covered.min(super::thread::live_guards()),
+        );
         // SAFETY: `guards` is initialized and dropped at most once.
         unsafe { core::mem::ManuallyDrop::drop(&mut slot.guards) };
-        super::thread::swap_unwind_covered(slot.prev_thread_covered);
+        let after_thread = super::thread::live_guards();
+        if after_thread != slot.prev_thread_covered {
+            kd::bugcheck(format_args!(
+                "seh::drop_on_unwind unwind left uncovered thread RAII guard(s) (live={after_thread}, expected={})",
+                slot.prev_thread_covered,
+            ));
+        }
+        if let Some((enter_cpu, prev_spin)) = slot.prev_spin_covered
+            && super::irql::current() >= super::irql::DISPATCH_LEVEL
+        {
+            let cpu = crate::arch::percpu();
+            if core::ptr::from_ref(cpu).addr() == enter_cpu {
+                let after_spin = cpu.spin_guard_depth();
+                if after_spin != prev_spin {
+                    kd::bugcheck(format_args!(
+                        "seh::drop_on_unwind unwind left uncovered SpinLock guard(s) (live={after_spin}, expected={prev_spin})",
+                    ));
+                }
+            }
+        }
     }
-    extern "C" fn run<G, F: FnOnce(&mut G) -> R, R>(ctx: *mut Slot<G, F, R>) {
-        // SAFETY: `ctx` lives on `drop_on_unwind`'s stack frame for the duration of `call`.
-        let slot = unsafe { &mut *ctx };
+    extern "C" fn run<G, F: FnOnce(&mut G) -> R, R>(slot: &mut Slot<G, F, R>) {
         if let Some(work) = slot.work.take() {
             slot.result = Some(work(&mut slot.guards));
         }
     }
+    let entry_live = super::thread::live_guards();
+    let prev_thread_covered = super::thread::unwind_covered();
+    let pinned = super::irql::current() >= super::irql::DISPATCH_LEVEL;
+    let (entry_spin_live, prev_spin_covered) = if pinned {
+        let cpu = crate::arch::percpu();
+        let depth = cpu.spin_guard_depth();
+        let prev = cpu.swap_spin_guard_covered(depth);
+        (depth, Some((core::ptr::from_ref(cpu).addr(), prev)))
+    } else {
+        (0, None)
+    };
+    let _ = super::thread::swap_unwind_covered(entry_live);
     let mut slot = Slot {
         guards: core::mem::ManuallyDrop::new(guards),
         work: Some(work),
         result: None,
-        prev_thread_covered: super::thread::unwind_covered(),
-        prev_spin_covered: (super::irql::current() >= super::irql::DISPATCH_LEVEL).then(|| {
-            let cpu = crate::arch::percpu();
-            (core::ptr::from_ref(cpu).addr(), cpu.spin_guard_covered())
-        }),
+        entry_live,
+        prev_thread_covered,
+        entry_spin_live,
+        prev_spin_covered,
     };
+    let slot_ptr = &raw mut slot;
     let guard = Guard::Undo {
         undo: undo::<G, F, R>,
-        context: (&raw mut slot).cast(),
+        context: slot_ptr.cast(),
     };
-    // SAFETY: `run` takes one pointer to `slot`; `guard` outlives `call`.
+    let routine = (run::<G, F, R> as *const ()).addr();
+    // SAFETY: `run` receives `slot_ptr` (the same raw pointer stored in
+    // `guard.context`, with no intervening `&mut slot` reborrow), `slot`
+    // and `guard` outlive the call, and `allow_user = false` keeps
+    // SMAP/PAN armed.
     unsafe {
-        call(
-            run::<G, F, R> as *const () as usize,
-            [(&raw mut slot).addr(), 0, 0, 0],
-            &guard,
-        )
+        cpu::guarded_call(
+            routine,
+            [slot_ptr.addr(), 0, 0, 0],
+            core::ptr::from_ref(&guard).cast(),
+            false,
+        );
+    }
+    let before_thread = super::thread::live_guards();
+    let before_spin = if super::irql::current() >= super::irql::DISPATCH_LEVEL {
+        crate::arch::percpu().spin_guard_depth()
+    } else {
+        0
     };
+    // Restore both coverage baselines BEFORE dropping `slot.guards` (the
+    // `Guard::Undo` frame has already popped on normal return) so a `Drop`
+    // impl that calls into a driver cannot observe stale coverage for
+    // un-dropped sibling guards.
+    super::thread::swap_unwind_covered(slot.prev_thread_covered.min(before_thread));
+    if let Some((enter_cpu, prev_spin)) = slot.prev_spin_covered
+        && super::irql::current() >= super::irql::DISPATCH_LEVEL
+    {
+        let cpu = crate::arch::percpu();
+        if core::ptr::from_ref(cpu).addr() == enter_cpu {
+            cpu.swap_spin_guard_covered(prev_spin.min(before_spin));
+        }
+    }
     // SAFETY: `call` returned normally so `undo` did not run.
     unsafe { core::mem::ManuallyDrop::drop(&mut slot.guards) };
+    let after_thread = super::thread::live_guards();
+    let uncovered_thread = slot.entry_live.saturating_sub(slot.prev_thread_covered);
+    let dropped_thread = before_thread.saturating_sub(after_thread);
+    if uncovered_thread > 0
+        && dropped_thread < uncovered_thread
+        && after_thread > slot.prev_thread_covered
+    {
+        kd::bugcheck(format_args!(
+            "seh::drop_on_unwind did not own/drop outer uncovered thread RAII guard(s) (entry_live={}, prev_covered={}, dropped={dropped_thread}, after_live={after_thread})",
+            slot.entry_live, slot.prev_thread_covered,
+        ));
+    }
+    if let Some((enter_cpu, prev_spin)) = slot.prev_spin_covered
+        && super::irql::current() >= super::irql::DISPATCH_LEVEL
+    {
+        let cpu = crate::arch::percpu();
+        if core::ptr::from_ref(cpu).addr() == enter_cpu {
+            let after_spin = cpu.spin_guard_depth();
+            let uncovered_spin = slot.entry_spin_live.saturating_sub(prev_spin);
+            let dropped_spin = before_spin.saturating_sub(after_spin);
+            if uncovered_spin > 0 && dropped_spin < uncovered_spin && after_spin > prev_spin {
+                kd::bugcheck(format_args!(
+                    "seh::drop_on_unwind did not own/drop outer uncovered SpinLock guard(s) (entry_live={}, prev_covered={prev_spin}, dropped={dropped_spin}, after_live={after_spin})",
+                    slot.entry_spin_live,
+                ));
+            }
+        }
+    }
     match slot.result {
         Some(result) => result,
         None => kd::bugcheck(format_args!("seh::drop_on_unwind closure did not run")),
@@ -323,26 +774,18 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
 ///
 /// # Safety
 /// `undo` must be safe to call once with `context` during SEH unwind.
+#[cfg_attr(feature = "unwind_audit", inline(never))]
 pub unsafe fn with_undo<R, F: FnOnce() -> R>(
     undo: unsafe fn(*mut c_void),
     context: *mut c_void,
     work: F,
 ) -> R {
-    extern "C" fn run<R, F: FnOnce() -> R>(slot: *mut (Option<F>, Option<R>)) {
-        // SAFETY: `slot` lives on `with_undo`'s stack frame for the duration of `call`.
-        let slot = unsafe { &mut *slot };
+    extern "C" fn run<R, F: FnOnce() -> R>(slot: &mut (Option<F>, Option<R>)) {
         slot.1 = slot.0.take().map(|work| work());
     }
     let mut slot = (Some(work), None);
     let guard = Guard::Undo { undo, context };
-    // SAFETY: `run` takes one pointer to `slot`; `guard` outlives `call`.
-    unsafe {
-        call(
-            run::<R, F> as *const () as usize,
-            [(&raw mut slot).addr(), 0, 0, 0],
-            &guard,
-        )
-    };
+    call_nk_thunk(run::<R, F>, &mut slot, &guard);
     match slot.1 {
         Some(result) => result,
         None => kd::bugcheck(format_args!("seh::with_undo closure did not run")),
@@ -352,26 +795,27 @@ pub unsafe fn with_undo<R, F: FnOnce() -> R>(
 /// Run `service` as a system service made on behalf of user mode: an
 /// exception nothing inside it handles stops the system with
 /// `SYSTEM_SERVICE_EXCEPTION`, as on Windows.
+#[cfg_attr(feature = "unwind_audit", inline(never))]
 pub fn system_service<R, F: FnOnce() -> R>(service: F) -> R {
-    extern "C" fn run<R, F: FnOnce() -> R>(slot: *mut (Option<F>, Option<R>)) {
-        // SAFETY: the slot below, which nothing else touches meanwhile.
-        let slot = unsafe { &mut *slot };
+    extern "C" fn run<R, F: FnOnce() -> R>(slot: &mut (Option<F>, Option<R>)) {
         slot.1 = slot.0.take().map(|service| service());
     }
     let mut slot = (Some(service), None);
     let guard = Guard::Base(Unhandled::SystemService);
-    // SAFETY: `run` takes one pointer, to the slot it is given.
-    unsafe {
-        call(
-            run::<R, F> as *const () as usize,
-            [(&raw mut slot).addr(), 0, 0, 0],
-            &guard,
-        )
-    };
+    call_nk_thunk(run::<R, F>, &mut slot, &guard);
     match slot.1 {
         Some(result) => result,
         None => kd::bugcheck(format_args!("a system service did not run")),
     }
+}
+
+/// Whether `handler` is one of NK's own internal SEH handlers (which run only
+/// NK Rust code and must never disarm hardware SMAP/PAN).
+fn is_internal_handler(handler: cpu::Handler) -> bool {
+    let addr = (handler as *const ()).addr();
+    addr == (guard_handler as *const ()).addr()
+        || addr == (nested_handler as *const ()).addr()
+        || addr == (collided_handler as *const ()).addr()
 }
 
 /// The language handler of the frame [`call`] makes.
@@ -393,18 +837,19 @@ pub unsafe extern "C" fn guard_handler(
         Some(Guard::Undo { undo, context }) if unwinding => {
             // SAFETY: what the caller asked to have done in this case.
             unsafe { undo(*context) };
-            // Clamp SEH-covered baselines so legacy `Guard::Undo` handlers that
-            // release a guard never leave `covered > live`.
-            let live = super::thread::live_guards();
-            if super::thread::unwind_covered() > live {
-                super::thread::swap_unwind_covered(live);
-            }
-            if super::irql::current() >= super::irql::DISPATCH_LEVEL {
-                let spin_live = crate::arch::percpu().spin_guard_depth();
-                if crate::arch::percpu().spin_guard_covered() > spin_live {
-                    crate::arch::percpu().swap_spin_guard_covered(spin_live);
-                }
-            }
+            assert_no_uncovered_guards("seh::guard_handler(Guard::Undo)", frame);
+        }
+        Some(Guard::UndoGuards {
+            undo,
+            context,
+            thread_guards,
+        }) if unwinding => {
+            let prev = super::thread::unwind_covered();
+            let expected = prev.saturating_sub(*thread_guards);
+            super::thread::swap_unwind_covered(expected.min(super::thread::live_guards()));
+            // SAFETY: what the caller asked to have done in this case.
+            unsafe { undo(*context) };
+            assert_no_uncovered_guards("seh::guard_handler(Guard::UndoGuards)", frame);
         }
         Some(Guard::Base(how)) if !unwinding => {
             // SAFETY: the exception being dispatched.
@@ -677,6 +1122,7 @@ pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, int
                 interrupted,
                 &mut nonvolatile,
             );
+            let allow_user = !is_internal_handler(handler.routine);
             // SAFETY: per the contract, and the handler is the frame's
             // own; nothing of this function's needs a destructor if the
             // handler unwinds past it.
@@ -688,6 +1134,7 @@ pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, int
                     context,
                     &raw mut dispatcher,
                     handler.routine,
+                    allow_user,
                 );
                 flags |= (*record).ExceptionFlags & EXCEPTION_NONCONTINUABLE;
                 disposition
@@ -786,6 +1233,7 @@ pub unsafe fn unwind(
                 interrupted,
                 &mut nonvolatile,
             );
+            let allow_user = !is_internal_handler(handler.routine);
             // SAFETY: per the contract, and the handler is the frame's
             // own.
             let disposition = unsafe {
@@ -797,6 +1245,7 @@ pub unsafe fn unwind(
                     &raw mut original,
                     &raw mut dispatcher,
                     handler.routine,
+                    allow_user,
                 )
             };
             match after_unwind_handler(disposition) {
@@ -824,7 +1273,8 @@ pub unsafe fn unwind(
         current = caller;
         interrupted = frame.caller_interrupted;
     }
-    cpu::set_resume(&mut current, target_pc, value);
+    let resume_driver_uaccess = ldr::is_external_address(target_pc);
+    cpu::set_resume(&mut current, target_pc, value, resume_driver_uaccess);
     // SAFETY: `current` is the target frame as the walk found it, and
     // per the contract it can be continued at `target_pc`.
     unsafe { cpu::restore_context(&current) }
@@ -987,6 +1437,7 @@ fn new_record(code: u32, flags: u32, address: u64, parameters: &[u64]) -> EXCEPT
 pub unsafe fn raise(context: *mut Context, code: u32, flags: u32, parameters: &[u64]) -> ! {
     // SAFETY: per the contract.
     let address = cpu::pc(unsafe { &*context });
+    assert_no_uncovered_guards("seh::raise", address);
     loop {
         let mut record = new_record(code, flags, address, parameters);
         // SAFETY: per the contract.
@@ -1005,7 +1456,11 @@ pub unsafe fn raise(context: *mut Context, code: u32, flags: u32, parameters: &[
 /// back.
 pub unsafe fn fault(context: *mut Context, code: u32, parameters: &[u64]) {
     // SAFETY: per the contract.
-    let mut record = new_record(code, 0, cpu::pc(unsafe { &*context }), parameters);
+    let pc = cpu::pc(unsafe { &*context });
+    if !ldr::is_external_address(pc) {
+        assert_no_uncovered_guards("seh::fault", pc);
+    }
+    let mut record = new_record(code, 0, pc, parameters);
     // SAFETY: per the contract.
     unsafe { dispatch(&raw mut record, context, true) };
 }
@@ -1224,9 +1679,14 @@ const USER_PROBE_ADDRESS: usize = crate::mm::user::USER_PROBE_ADDRESS as usize;
 ///
 /// # Safety
 /// `context` is the caller's, from `nk_with_caller_context`.
-unsafe fn probe(address: usize, length: usize, alignment: u32, context: *mut Context) -> bool {
+unsafe fn probe(
+    address: usize,
+    length: usize,
+    alignment: u32,
+    context: *mut Context,
+) -> Option<crate::mm::user::UserRange> {
     if length == 0 {
-        return true;
+        return crate::mm::user::UserRange::new(0, 0);
     }
     if alignment > 1 && address & (alignment as usize - 1) != 0 {
         // SAFETY: per the contract.
@@ -1239,7 +1699,7 @@ unsafe fn probe(address: usize, length: usize, alignment: u32, context: *mut Con
             )
         }
     }
-    crate::mm::user::in_range(address, length)
+    crate::mm::user::UserRange::new(address, length)
 }
 
 /// What [`ProbeForRead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-probeforread)
@@ -1259,7 +1719,7 @@ unsafe extern "C" fn nk_probe_for_read(
 ) {
     // SAFETY: per the contract, the caller's context.
     unsafe {
-        if !probe(address, length, alignment, context) {
+        if probe(address, length, alignment, context).is_none() {
             raise(
                 context,
                 STATUS_ACCESS_VIOLATION,
@@ -1286,16 +1746,20 @@ unsafe extern "C" fn nk_probe_for_write(
     context: *mut Context,
 ) {
     // SAFETY: per the contract, the caller's context.
-    unsafe {
-        if !probe(address, length, alignment, context) {
-            raise(
+    let range = unsafe {
+        match probe(address, length, alignment, context) {
+            Some(r) => r,
+            None => raise(
                 context,
                 STATUS_ACCESS_VIOLATION,
                 EXCEPTION_NONCONTINUABLE,
                 &[],
-            );
+            ),
         }
-        if let Err(fault) = crate::mm::user::probe_pages(address, length) {
+    };
+    if let Err(fault) = crate::mm::user::probe_range(range) {
+        // SAFETY: per the contract, the caller's context.
+        unsafe {
             raise(
                 context,
                 STATUS_ACCESS_VIOLATION,
@@ -1304,4 +1768,18 @@ unsafe extern "C" fn nk_probe_for_write(
             );
         }
     }
+}
+
+/// Analysis-only personality stub for `make unwind-audit` builds
+/// (`-C panic=unwind` on `nkkernel` to emit LLVM `__CxxFrameHandler3` FuncInfo
+/// tables). Never enabled in booted or shipped kernel images.
+#[cfg(feature = "unwind_audit")]
+#[unsafe(no_mangle)]
+pub extern "C" fn __CxxFrameHandler3(
+    _record: usize,
+    _frame: u64,
+    _context: usize,
+    _dispatcher: usize,
+) -> u32 {
+    EXCEPTION_CONTINUE_SEARCH
 }

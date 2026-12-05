@@ -335,7 +335,7 @@ pub unsafe extern "C" fn IoSynchronousCallDriver(
         let done = &raw mut done;
         ke::wait::KeInitializeEvent(done, 0, 0);
         let location = irp::next_location(request);
-        (*location).CompletionRoutine = Some(sent);
+        (*location).CompletionRoutine = crate::ke::seh::DriverFn::some(sent);
         (*location).Context = done.cast();
         (*location).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
         // An exception out of the dispatch routine passes through to

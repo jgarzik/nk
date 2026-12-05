@@ -488,7 +488,7 @@ fn queue_types() -> Result<(), &'static str> {
         // one before has run.
         unsafe {
             let item = ITEM.ptr();
-            (&raw mut (*item).WorkerRoutine).write(Some(count_run));
+            (&raw mut (*item).WorkerRoutine).write(crate::ke::seh::DriverFn::some(count_run));
             (&raw mut (*item).Parameter).write(core::ptr::null_mut());
             (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
             crate::ex::work::ExQueueWorkItem(item, queue_type);
@@ -611,7 +611,7 @@ fn thread_without_handle() -> Result<(), &'static str> {
     while STARTED.load(Ordering::Acquire) != 1 || thread::count() != threads {
         thread::yield_now();
     }
-    if crate::ps::ZwClose(nk_ntabi::ob::Handle::from_raw(handle)) != 0 {
+    if crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(handle)) != 0 {
         return Err("the new thread's handle did not close");
     }
     if handle.is_null() || HANDLE_SEEN.load(Ordering::Acquire) != handle {
@@ -1443,10 +1443,14 @@ fn cancel_file_open() -> Result<(), &'static str> {
     let mut upper = core::ptr::null_mut();
     // SAFETY: stack-owned `FILE_OBJECT` and kernel-created devices cleaned up below.
     unsafe {
-        (*lower_drv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] = Some(lower_dispatch);
-        (*lower_drv).MajorFunction[usize::from(IRP_MJ_CLOSE)] = Some(lower_dispatch);
-        (*upper_drv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] = Some(upper_dispatch);
-        (*upper_drv).MajorFunction[usize::from(IRP_MJ_CLOSE)] = Some(upper_dispatch);
+        (*lower_drv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] =
+            crate::ke::seh::DriverFn::some(lower_dispatch);
+        (*lower_drv).MajorFunction[usize::from(IRP_MJ_CLOSE)] =
+            crate::ke::seh::DriverFn::some(lower_dispatch);
+        (*upper_drv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] =
+            crate::ke::seh::DriverFn::some(upper_dispatch);
+        (*upper_drv).MajorFunction[usize::from(IRP_MJ_CLOSE)] =
+            crate::ke::seh::DriverFn::some(upper_dispatch);
 
         if IoCreateDevice(
             lower_drv,
@@ -2025,7 +2029,7 @@ static TEST_ATOM_TABLE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut()
 /// Test Win32 callout returning `TEST_ATOM_TABLE` for callout 2.
 ///
 /// # Safety
-/// Matches [`crate::ps::win32::Win32CalloutFn`].
+/// Matches the Win32k callout signature registered with `PsEstablishWin32Callouts`.
 unsafe extern "C" fn test_atom_callout(
     _ctx: *mut c_void,
     callout_type: u32,
@@ -2167,10 +2171,69 @@ fn ob_wait_multiple_abi() -> Result<(), &'static str> {
     if st != STATUS_SUCCESS {
         return Err("ObWaitForMultipleObjects(6-arg ABI) failed on signaled event");
     }
+
+    // Kernel handle passed to `ObWaitForMultipleObjects` while `PreviousMode == USER_MODE`
+    // must succeed, matching `ObWaitForSingleObject` (`Requestor::kernel()`).
+    let ev2 = crate::ob::object::create(&EVENT_TYPE, size_of::<KEVENT>())
+        .ok_or("create event2 failed")?;
+    // SAFETY: `ev2` is a newly created `KEVENT`; initialize it signaled.
+    unsafe { wait::KeInitializeEvent(ev2.cast(), 0, 1) };
+    // SAFETY: `ev2` is a live `KEVENT` object.
+    let kh = unsafe {
+        handle::open_with(
+            ev2,
+            0x001F_0003,
+            nk_ob::handles::Attributes::default(),
+            true,
+        )
+    }
+    .map_err(|_| {
+        // SAFETY: release creator reference on error.
+        unsafe { crate::ob::object::dereference(ev2) };
+        "open kernel handle failed"
+    })?;
+    // SAFETY: handle now owns the reference.
+    unsafe { crate::ob::object::dereference(ev2) };
+    let khandles = [nk_ntabi::ob::Handle::from_u64(kh)];
+    // SAFETY: temporarily flip `PreviousMode` to `USER_MODE` and restore unconditionally.
+    let st_kern_in_user = unsafe {
+        let prev = crate::ke::thread::set_previous_mode(USER_MODE);
+        let r = ObWaitForMultipleObjects(
+            1,
+            khandles.as_ptr(),
+            1,
+            USER_MODE,
+            0,
+            &raw const zero_timeout,
+        );
+        crate::ke::thread::set_previous_mode(prev);
+        r
+    };
+    let _ = handle::close(kh);
+    if st_kern_in_user != STATUS_SUCCESS {
+        return Err("ObWaitForMultipleObjects rejected kernel handle under UserMode");
+    }
     Ok(())
 }
 
 static FAST_IOCTL_CALLED: AtomicBool = AtomicBool::new(false);
+static MM_CREATE_SECTION_MODE: core::sync::atomic::AtomicI8 = core::sync::atomic::AtomicI8::new(-1);
+
+/// # Safety
+/// Matches `PDRIVER_DISPATCH`.
+unsafe extern "C" fn review_query_info_mode(
+    _dev: *mut DEVICE_OBJECT,
+    irp: *mut nk_ntabi::io::IRP,
+) -> nk_ntabi::status::NTSTATUS {
+    MM_CREATE_SECTION_MODE.store(crate::ke::thread::ExGetPreviousMode(), Ordering::Release);
+    // SAFETY: `irp` is a live IRP dispatched to this test driver.
+    unsafe {
+        (*irp).IoStatus.Status = nk_ntabi::status::STATUS_ACCESS_DENIED;
+        (*irp).IoStatus.Information = 0;
+        crate::io::irp::IofCompleteRequest(irp, 0);
+    }
+    nk_ntabi::status::STATUS_ACCESS_DENIED
+}
 
 /// # Safety
 /// Matches `FAST_IO_DEVICE_CONTROL_ROUTINE`.
@@ -2218,7 +2281,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
     use crate::io::file::{self, Buffer};
     use nk_ntabi::io::{
         DO_DEVICE_INITIALIZING, FAST_IO_DEVICE_CONTROL, FAST_IO_DISPATCH, IRP_MJ_CLEANUP,
-        IRP_MJ_CLOSE, IRP_MJ_CREATE, USER_MODE,
+        IRP_MJ_CLOSE, IRP_MJ_CREATE,
     };
     use nk_ntabi::status::STATUS_SUCCESS;
 
@@ -2244,9 +2307,14 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
     let verdict = (|| -> Result<(), &'static str> {
         // SAFETY: `driver` and `fast` live for the duration of this test.
         unsafe {
-            (*driver).MajorFunction[IRP_MJ_CREATE as usize] = Some(review_create_close);
-            (*driver).MajorFunction[IRP_MJ_CLEANUP as usize] = Some(review_create_close);
-            (*driver).MajorFunction[IRP_MJ_CLOSE as usize] = Some(review_create_close);
+            (*driver).MajorFunction[IRP_MJ_CREATE as usize] =
+                crate::ke::seh::DriverFn::some(review_create_close);
+            (*driver).MajorFunction[IRP_MJ_CLEANUP as usize] =
+                crate::ke::seh::DriverFn::some(review_create_close);
+            (*driver).MajorFunction[IRP_MJ_CLOSE as usize] =
+                crate::ke::seh::DriverFn::some(review_create_close);
+            (*driver).MajorFunction[nk_ntabi::io::IRP_MJ_QUERY_INFORMATION as usize] =
+                crate::ke::seh::DriverFn::some(review_query_info_mode);
             (*driver).FastIoDispatch = (&raw mut fast).cast();
             if IoCreateDevice(driver, 0, &raw const name, 0x22, 0, 0, &raw mut device)
                 != STATUS_SUCCESS
@@ -2255,24 +2323,26 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
             }
             (*device).Flags &= !DO_DEVICE_INITIALIZING;
         }
-        let (fh, _) = file::open(&file::OpenRequest {
-            name: "\\Device\\NkReviewFastIoctl",
-            root: None,
-            desired_access: 0x0012_019F,
-            share_access: 7,
-            create_options: 0,
-            disposition: 1,
-            kind: file::Kind::File,
-            requestor_mode: USER_MODE,
-        })
-        .map_err(|_| "file::open failed")?;
+        let user_rq = crate::svc::capture::Requestor::user();
+        let (fh, _) = file::open_for(
+            &file::OpenRequest {
+                name: "\\Device\\NkReviewFastIoctl",
+                root: None,
+                desired_access: 0x0012_019F,
+                share_access: 7,
+                create_options: 0,
+                disposition: 1,
+                kind: file::Kind::File,
+            },
+            &user_rq,
+        )
+        .map_err(|_| "file::open_for failed")?;
 
         let (fref, _) =
-            file::reference_file_for_io(fh, USER_MODE, file::control_needs(METHOD_BUFFERED_IOCTL))
+            file::reference_file_for_io(fh, &user_rq, file::control_needs(METHOD_BUFFERED_IOCTL))
                 .map_err(|_| "reference_file_for_io failed")?;
         let before_fast = pool::usage().blocks;
         let mut kbuf = [0u8; 16];
-        let k_out = Buffer::of_mut(&mut kbuf);
         FAST_IOCTL_CALLED.store(false, Ordering::Release);
         // SAFETY: probing user-mode rejection of a kernel buffer address.
         let user_res = unsafe {
@@ -2280,12 +2350,12 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
                 &fref,
                 METHOD_BUFFERED_IOCTL,
                 Buffer::NONE,
-                k_out,
+                Buffer::from_raw(kbuf.as_mut_ptr(), kbuf.len()),
                 None,
                 0,
                 0,
                 0,
-                USER_MODE,
+                &user_rq,
             )
         };
         let called_on_user_err = FAST_IOCTL_CALLED.load(Ordering::Acquire);
@@ -2297,18 +2367,51 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
                 &fref,
                 METHOD_BUFFERED_IOCTL,
                 Buffer::NONE,
-                k_out,
+                Buffer::from_raw(kbuf.as_mut_ptr(), kbuf.len()),
                 None,
                 0,
                 0,
                 0,
-                KERNEL_MODE,
+                &crate::svc::capture::Requestor::kernel(),
             )
         };
+        // Verify `MmCreateSection` switches `KTHREAD.PreviousMode` to `KernelMode`
+        // before calling down into filesystem/filter callbacks (both handle and object paths).
+        let check_sec_mode =
+            |fh_arg: nk_ntabi::ob::Handle, fo_arg: *mut nk_ntabi::io::FILE_OBJECT| -> i8 {
+                let mut sec_obj: *mut crate::mm::section::Section = core::ptr::null_mut();
+                MM_CREATE_SECTION_MODE.store(-1, Ordering::Release);
+                // SAFETY: temporarily flip `PreviousMode` to `USER_MODE` around `MmCreateSection`.
+                unsafe {
+                    let prev = crate::ke::thread::set_previous_mode(nk_ntabi::io::USER_MODE);
+                    let _ = crate::mm::view::MmCreateSection(
+                        &raw mut sec_obj,
+                        0x000F_001F,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        0x02,        // PAGE_READONLY
+                        0x0800_0000, // SEC_COMMIT
+                        fh_arg,
+                        fo_arg,
+                    );
+                    crate::ke::thread::set_previous_mode(prev);
+                }
+                MM_CREATE_SECTION_MODE.load(Ordering::Acquire)
+            };
+        let mode_by_handle =
+            check_sec_mode(nk_ntabi::ob::Handle::from_u64(fh), core::ptr::null_mut());
+        let mode_by_obj = check_sec_mode(nk_ntabi::ob::Handle::NULL, fref.as_ptr());
         drop(fref);
         let called_on_kern = FAST_IOCTL_CALLED.load(Ordering::Acquire);
         let fast_leaked = pool::usage().blocks != before_fast;
-        let _ = handle::close_for(fh, nk_ob::handles::Mode::User);
+        let _ = handle::close_for(fh, &crate::svc::capture::Requestor::user());
+
+        if mode_by_handle != nk_ntabi::io::KERNEL_MODE {
+            return Err("MmCreateSection(file_handle) did not switch PreviousMode to KernelMode");
+        }
+        if mode_by_obj != nk_ntabi::io::KERNEL_MODE {
+            return Err("MmCreateSection(file_object) did not switch PreviousMode to KernelMode");
+        }
 
         if user_res != Err(STATUS_ACCESS_VIOLATION as i32) || called_on_user_err {
             return Err(
@@ -2490,7 +2593,8 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
     let verdict = (|| -> Result<(), &'static str> {
         // SAFETY: `driver` lives until cleanup below.
         unsafe {
-            (*driver).MajorFunction[IRP_MJ_SYSTEM_CONTROL as usize] = Some(review_wmi_sysctrl);
+            (*driver).MajorFunction[IRP_MJ_SYSTEM_CONTROL as usize] =
+                crate::ke::seh::DriverFn::some(review_wmi_sysctrl);
             if IoCreateDevice(driver, 0, core::ptr::null(), 0x22, 0, 0, &raw mut device)
                 != STATUS_SUCCESS
             {
@@ -2919,11 +3023,9 @@ fn etw_trace_control() -> Result<(), &'static str> {
         let mut disc_signaled_before = 0i32;
         let mut disc_signaled_after = 0i32;
         if st_conn == STATUS_SUCCESS && connect_h != 0 {
-            if let Ok((ev_obj, _)) = handle::reference_for(
+            if let Ok(ev_obj) = handle::reference(
                 disc_h.as_u64(),
                 Some(&raw const crate::ob::object::EVENT_TYPE),
-                0,
-                nk_ob::handles::Mode::Kernel,
             ) {
                 // SAFETY: `ev_obj` is a live `EVENT_TYPE` body (`KEVENT`).
                 disc_signaled_before =
@@ -3170,7 +3272,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         NtAccessCheck, NtCreateLowBoxToken, NtOpenProcessTokenEx, NtQueryInformationToken,
         NtSetInformationToken,
     };
-    use crate::testhooks::PreviousModeGuard;
+    use crate::testhooks::with_user_previous_mode;
     use nk_ntabi::io::USER_MODE;
     use nk_ntabi::ob::GENERIC_MAPPING;
     use nk_ntabi::se::PRIVILEGE_SET;
@@ -3365,14 +3467,11 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     }
 
     // Read-only non-kernel handle must fail TOKEN_INTEGRITY_LEVEL under UserMode.
-    let low_ref = handle::reference_for(
+    let low_ref = handle::reference(
         h_low.as_u64(),
         Some(&raw const crate::ob::object::TOKEN_TYPE),
-        0,
-        nk_ob::handles::Mode::Kernel,
     )
-    .map_err(|_| "failed to reference LowBox token")?
-    .0;
+    .map_err(|_| "failed to reference LowBox token")?;
     // SAFETY: `low_ref` is a live token; open non-kernel handle with TOKEN_QUERY only.
     if let Ok(h_ro) = unsafe {
         handle::open_with(
@@ -3385,8 +3484,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
             false,
         )
     } {
-        let st_denied = {
-            let _um = PreviousModeGuard::enter(USER_MODE);
+        let st_denied = with_user_previous_mode(|| {
             // SAFETY: access check runs before probing pointer.
             unsafe {
                 NtSetInformationToken(
@@ -3396,8 +3494,8 @@ fn se_hardening_audit() -> Result<(), &'static str> {
                     size_of::<MandatoryLabel>() as u32,
                 )
             }
-        };
-        let _ = handle::close_for(h_ro, nk_ob::handles::Mode::User);
+        });
+        let _ = handle::close_for(h_ro, &crate::svc::capture::Requestor::user());
         if st_denied != STATUS_ACCESS_DENIED {
             let _ = handle::close(h_low.as_u64());
             let _ = handle::close(h_tok.as_u64());
@@ -3408,12 +3506,12 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     }
 
     // 4. verify `with_kernel_previous_mode` switches to KernelMode and restores UserMode.
-    let (seen_inside, restored) = {
-        let _um = PreviousModeGuard::enter(USER_MODE);
-        let inside = with_kernel_previous_mode(previous_mode);
+    let (seen_inside, restored) = with_user_previous_mode(|| {
+        // SAFETY: selftest verifying `with_kernel_previous_mode` switches and restores mode.
+        let inside = unsafe { with_kernel_previous_mode(previous_mode) };
         let after = previous_mode();
         (inside, after)
-    };
+    });
     let _ = handle::close(h_low.as_u64());
     let _ = handle::close(h_tok.as_u64());
     if seen_inside != KERNEL_MODE || restored != USER_MODE {
@@ -3436,7 +3534,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
 fn ob_audit() -> Result<(), &'static str> {
     use crate::ob::{object, security};
     use crate::se::impersonate::{PsImpersonateClient, PsRevertToSelf};
-    use crate::testhooks::PreviousModeGuard;
+    use crate::testhooks::with_user_previous_mode;
     use nk_ntabi::io::{FILE_OBJECT, USER_MODE};
     use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_PRIVILEGE_NOT_HELD, STATUS_SUCCESS};
 
@@ -3488,17 +3586,20 @@ fn ob_audit() -> Result<(), &'static str> {
         .collect();
     let sys_only_sd = nk_se::sddl::parse("O:SYG:SYD:P(A;;0x001F0003;;;SY)")
         .map_err(|_| "parse sys_only_sd failed")?;
-    let (sys_evt, _) = crate::ob::create_event_with_sd(
-        None,
-        &openif_path,
-        false,
-        false,
-        false,
-        0,
-        0,
-        Some(&sys_only_sd),
-    )
-    .map_err(|_| "create_event_with_sd failed")?;
+    let (sys_evt, _) = super::with_kernel_rq(|kern_rq| {
+        crate::ob::create_event_with_sd_ref(
+            None,
+            &openif_path,
+            false,
+            false,
+            false,
+            0,
+            0,
+            Some(&sys_only_sd),
+            kern_rq,
+        )
+    })
+    .map_err(|_| "create_event_with_sd_ref failed")?;
 
     // Impersonate the LowBox token (lacks SeCreatePermanentPrivilege and Administrators).
     let res_impersonated: Result<(), &'static str> = (|| {
@@ -3521,16 +3622,14 @@ fn ob_audit() -> Result<(), &'static str> {
         let perm_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_ob_audit_perm"
             .encode_utf16()
             .collect();
-        match crate::ob::create_event_with_sd_as(
-            None, &perm_path, true, false, false, 0, 0, None, USER_MODE,
+        let user_rq = crate::svc::capture::Requestor::user();
+        match crate::ob::create_event_with_sd_ref(
+            None, &perm_path, true, false, false, 0, 0, None, &user_rq,
         ) {
             Err(STATUS_PRIVILEGE_NOT_HELD) => {}
             Ok((b, _)) => {
                 // SAFETY: `b` is a live referenced event created above.
-                unsafe {
-                    crate::ob::remove(b);
-                    object::dereference(b);
-                }
+                unsafe { crate::ob::remove(b.as_ptr().cast()) };
                 return Err("UserMode OBJ_PERMANENT succeeded without privilege");
             }
             Err(_) => return Err("UserMode OBJ_PERMANENT returned unexpected status"),
@@ -3538,16 +3637,13 @@ fn ob_audit() -> Result<(), &'static str> {
 
         // 2b. UserMode creation directly under `\` must fail STATUS_ACCESS_DENIED.
         let root_path: alloc::vec::Vec<u16> = "\\nk_ob_audit_root_denied".encode_utf16().collect();
-        match crate::ob::create_event_with_sd_as(
-            None, &root_path, false, false, false, 0, 0, None, USER_MODE,
+        match crate::ob::create_event_with_sd_ref(
+            None, &root_path, false, false, false, 0, 0, None, &user_rq,
         ) {
             Err(STATUS_ACCESS_DENIED) => {}
             Ok((b, _)) => {
                 // SAFETY: `b` is a live referenced event created above.
-                unsafe {
-                    crate::ob::remove(b);
-                    object::dereference(b);
-                }
+                unsafe { crate::ob::remove(b.as_ptr().cast()) };
                 return Err("UserMode object creation under \\ succeeded");
             }
             Err(_) => return Err("UserMode creation under \\ returned unexpected status"),
@@ -3557,15 +3653,12 @@ fn ob_audit() -> Result<(), &'static str> {
         let bno_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_ob_audit_ok"
             .encode_utf16()
             .collect();
-        match crate::ob::create_event_with_sd_as(
-            None, &bno_path, false, false, false, 0, 0, None, USER_MODE,
+        match crate::ob::create_event_with_sd_ref(
+            None, &bno_path, false, false, false, 0, 0, None, &user_rq,
         ) {
             Ok((b, false)) => {
                 // SAFETY: `b` is a live referenced event created above.
-                unsafe {
-                    crate::ob::remove(b);
-                    object::dereference(b);
-                }
+                unsafe { crate::ob::remove(b.as_ptr().cast()) };
             }
             _ => return Err("UserMode creation under \\BaseNamedObjects failed"),
         }
@@ -3603,8 +3696,7 @@ fn ob_audit() -> Result<(), &'static str> {
             return Err("ObCreateObject failed for OBJ_OPENIF check");
         }
         let mut h_out = nk_ntabi::ob::Handle::NULL;
-        let st_ins = {
-            let _um = PreviousModeGuard::enter(USER_MODE);
+        let st_ins = with_user_previous_mode(|| {
             // SAFETY: `obj` is a freshly created event from `ObCreateObject`; `ObInsertObject` consumes its reference.
             unsafe {
                 object::ObInsertObject(
@@ -3616,10 +3708,10 @@ fn ob_audit() -> Result<(), &'static str> {
                     &raw mut h_out,
                 )
             }
-        };
+        });
         if st_ins != STATUS_ACCESS_DENIED {
             if !h_out.is_null() {
-                let _ = handle::close_for(h_out.as_u64(), nk_ob::handles::Mode::User);
+                let _ = handle::close_for(h_out.as_u64(), &crate::svc::capture::Requestor::user());
             }
             return Err("ObInsertObject(OBJ_OPENIF) bypassed target SD access check");
         }
@@ -3627,10 +3719,8 @@ fn ob_audit() -> Result<(), &'static str> {
     })();
 
     // SAFETY: `sys_evt` is a live named event created above.
-    unsafe {
-        crate::ob::remove(sys_evt);
-        object::dereference(sys_evt);
-    }
+    unsafe { crate::ob::remove(sys_evt.as_ptr().cast()) };
+    drop(sys_evt);
     drop(low_ref);
     res_impersonated?;
 
@@ -3688,8 +3778,7 @@ fn ob_audit() -> Result<(), &'static str> {
     // SAFETY: handle now owns a reference; drop creation reference.
     unsafe { object::dereference(null_sd_evt) };
     let mut h_dup = nk_ntabi::ob::Handle::NULL;
-    let st_dup = {
-        let _um = PreviousModeGuard::enter(USER_MODE);
+    let st_dup = with_user_previous_mode(|| {
         // SAFETY: NtDuplicateObject checks access expansion before copying handle.
         unsafe {
             crate::svc::nt::NtDuplicateObject(
@@ -3702,10 +3791,10 @@ fn ob_audit() -> Result<(), &'static str> {
                 0,
             )
         }
-    };
-    let _ = handle::close_for(h_ro, nk_ob::handles::Mode::User);
+    });
+    let _ = handle::close_for(h_ro, &crate::svc::capture::Requestor::user());
     if !h_dup.is_null() {
-        let _ = handle::close_for(h_dup.as_u64(), nk_ob::handles::Mode::User);
+        let _ = handle::close_for(h_dup.as_u64(), &crate::svc::capture::Requestor::user());
     }
     if st_dup != STATUS_ACCESS_DENIED {
         return Err("NtDuplicateObject allowed UserMode access expansion on null-SD object");
@@ -3726,7 +3815,7 @@ fn ob_audit() -> Result<(), &'static str> {
 fn io_audit() -> Result<(), &'static str> {
     use crate::io::{file, irp, mdl};
     use crate::ob::object;
-    use nk_ntabi::io::{FILE_OBJECT, FILE_WRITE_DATA, MDL_MAPPED_TO_SYSTEM_VA, USER_MODE};
+    use nk_ntabi::io::{FILE_OBJECT, FILE_WRITE_DATA, MDL_MAPPED_TO_SYSTEM_VA};
     use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_SUCCESS};
 
     // 1. IoAllocateIrp(i8::MAX, 0) must return null rather than overflowing CurrentLocation.
@@ -3827,7 +3916,9 @@ fn io_audit() -> Result<(), &'static str> {
     let mut drv = core::mem::MaybeUninit::<DRIVER_OBJECT>::zeroed();
     // SAFETY: local `DRIVER_OBJECT` initialized before `IoCreateDevice`.
     unsafe {
-        (*drv.as_mut_ptr()).MajorFunction.fill(Some(audit_dispatch));
+        (*drv.as_mut_ptr())
+            .MajorFunction
+            .fill(crate::ke::seh::DriverFn::some(audit_dispatch));
     }
     let mut dev: *mut DEVICE_OBJECT = core::ptr::null_mut();
     // SAFETY: `drv` stays live until after `IoDeleteDevice(dev)` below.
@@ -3891,30 +3982,29 @@ fn io_audit() -> Result<(), &'static str> {
             }) | Err(file::IoError::Handle(STATUS_ACCESS_DENIED))
         )
     };
+    let user_rq = crate::svc::capture::Requestor::user();
+    let uh = crate::svc::capture::UserHalf::new();
     let ok_sec5 = check_denied(file::set_volume_information_as(
         h_sync_only,
         2, // FileFsLabelInformation
-        dummy_buf,
-        USER_MODE,
+        uh.user_in_buf(0x1000, 16),
     )) && check_denied(file::query_ea_as(
         h_sync_only,
-        dummy_buf,
+        uh.user_out_buf(0x1000, 16),
         false,
         None,
         None,
         false,
-        USER_MODE,
-    )) && check_denied(file::set_ea_captured(h_sync_only, &dummy, USER_MODE))
+    )) && check_denied(file::set_ea_captured(h_sync_only, &dummy, &user_rq))
         && check_denied(file::query_quota_as(
             h_sync_only,
-            dummy_buf,
+            uh.user_out_buf(0x1000, 16),
             false,
             None,
             None,
             false,
-            USER_MODE,
         ))
-        && check_denied(file::set_quota_captured(h_sync_only, &dummy, USER_MODE))
+        && check_denied(file::set_quota_captured(h_sync_only, &dummy, &user_rq))
         && check_denied(
             // SAFETY: user-mode access check runs before probing buffer.
             unsafe {
@@ -3922,7 +4012,7 @@ fn io_audit() -> Result<(), &'static str> {
                     h_sync_only,
                     4, // FileBasicInformation (requires FILE_READ_ATTRIBUTES)
                     dummy_buf,
-                    USER_MODE,
+                    &user_rq,
                 )
             },
         )
@@ -3933,12 +4023,12 @@ fn io_audit() -> Result<(), &'static str> {
             0,
             16,
             0,
-            USER_MODE,
+            &user_rq,
         ));
 
     // set_volume_information_as with FILE_WRITE_DATA + unmapped user address 0x1000
     // must fault-protect via `system_buffer_as` and return STATUS_ACCESS_VIOLATION (not crash!).
-    let res_probe = file::set_volume_information_as(h_write, 2, dummy_buf, USER_MODE);
+    let res_probe = file::set_volume_information_as(h_write, 2, uh.user_in_buf(0x1000, 16));
     let ok_probe = matches!(
         res_probe,
         Ok(file::IoResult {
@@ -3949,8 +4039,8 @@ fn io_audit() -> Result<(), &'static str> {
         ))
     );
 
-    let _ = handle::close_for(h_sync_only, nk_ob::handles::Mode::User);
-    let _ = handle::close_for(h_write, nk_ob::handles::Mode::User);
+    let _ = handle::close_for(h_sync_only, &crate::svc::capture::Requestor::user());
+    let _ = handle::close_for(h_write, &crate::svc::capture::Requestor::user());
 
     // 4. Synchronous kernel-mode IRP completed at `DISPATCH_LEVEL` inside a guarded
     //    region must complete inline (setting `UserEvent` and `UserIosb` before
@@ -3974,7 +4064,7 @@ fn io_audit() -> Result<(), &'static str> {
     // SAFETY: `drv` and `dev` are still live here.
     unsafe {
         (*drv.as_mut_ptr()).MajorFunction[nk_ntabi::io::IRP_MJ_DEVICE_CONTROL as usize] =
-            Some(dispatch_level_complete);
+            crate::ke::seh::DriverFn::some(dispatch_level_complete);
     }
     let mut sync_ev = core::mem::MaybeUninit::<KEVENT>::zeroed();
     let mut sync_iosb = nk_ntabi::io::IO_STATUS_BLOCK {
@@ -4163,7 +4253,7 @@ fn ps_audit() -> Result<(), &'static str> {
     use crate::ps::{cid, process};
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicBool, Ordering};
-    use nk_ntabi::io::{KERNEL_MODE, USER_MODE};
+    use nk_ntabi::io::KERNEL_MODE;
     use nk_ntabi::status::*;
 
     // 1. `create_unstarted` must NOT publish into `PspCidTable` until `begin`,
@@ -4313,43 +4403,40 @@ fn ps_audit() -> Result<(), &'static str> {
     let unpriv_tok = crate::se::token::create(nk_se::token::Token::anonymous())
         .ok_or("failed to create anonymous token in ps.audit")?;
     let cur_thread = thread::current();
-    let sec10_res: Result<(), &'static str> = {
-        let _guard = crate::testhooks::PreviousModeGuard::enter(USER_MODE);
-        (|| {
-            // SAFETY: `cur_thread` and `unpriv_tok` are live.
-            let imp_st = unsafe {
-                crate::se::impersonate::PsImpersonateClient(
-                    cur_thread.cast(),
-                    unpriv_tok.as_ptr(),
-                    0,
-                    0,
-                    2, /* SecurityImpersonation */
-                )
-            };
-            if imp_st != STATUS_SUCCESS {
-                return Err("PsImpersonateClient failed in ps.audit");
-            }
-            // SAFETY: testing UserMode privilege check (null/0 skips staging copy).
-            let st_bg = unsafe {
-                crate::svc::nt::NtQuerySystemInformation(
-                    nk_ntabi::sysinfo::SYSTEM_BOOT_GRAPHICS_INFORMATION_CLASS,
-                    core::ptr::null_mut(),
-                    0,
-                    core::ptr::null_mut(),
-                )
-            };
-            if st_bg != STATUS_PRIVILEGE_NOT_HELD {
-                return Err("SystemBootGraphicsInformation allowed unprivileged UserMode");
-            }
-            // SAFETY: testing UserMode privilege check on class 132.
-            let st_con =
-                unsafe { crate::svc::nt::NtSetSystemInformation(132, core::ptr::null_mut(), 0) };
-            if st_con != STATUS_PRIVILEGE_NOT_HELD {
-                return Err("SystemConsoleInformation allowed unprivileged UserMode");
-            }
-            Ok(())
-        })()
-    };
+    let sec10_res: Result<(), &'static str> = crate::testhooks::with_user_previous_mode(|| {
+        // SAFETY: `cur_thread` and `unpriv_tok` are live.
+        let imp_st = unsafe {
+            crate::se::impersonate::PsImpersonateClient(
+                cur_thread.cast(),
+                unpriv_tok.as_ptr(),
+                0,
+                0,
+                2, /* SecurityImpersonation */
+            )
+        };
+        if imp_st != STATUS_SUCCESS {
+            return Err("PsImpersonateClient failed in ps.audit");
+        }
+        // SAFETY: testing UserMode privilege check (null/0 skips staging copy).
+        let st_bg = unsafe {
+            crate::svc::nt::NtQuerySystemInformation(
+                nk_ntabi::sysinfo::SYSTEM_BOOT_GRAPHICS_INFORMATION_CLASS,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        if st_bg != STATUS_PRIVILEGE_NOT_HELD {
+            return Err("SystemBootGraphicsInformation allowed unprivileged UserMode");
+        }
+        // SAFETY: testing UserMode privilege check on class 132.
+        let st_con =
+            unsafe { crate::svc::nt::NtSetSystemInformation(132, core::ptr::null_mut(), 0) };
+        if st_con != STATUS_PRIVILEGE_NOT_HELD {
+            return Err("SystemConsoleInformation allowed unprivileged UserMode");
+        }
+        Ok(())
+    });
     crate::se::impersonate::PsRevertToSelf();
     sec10_res?;
 

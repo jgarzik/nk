@@ -86,9 +86,10 @@ fn with_driver<T>(test: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &
     // SAFETY: the test's own driver object, set up as `driver::load`
     // sets one up.
     let result = unsafe {
-        (*driver).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
+        (*driver).MajorFunction = [crate::ke::seh::DriverFn::some(irp::invalid_device_request);
+            IRP_MJ_MAXIMUM_FUNCTION + 1];
         for major in [IRP_MJ_CREATE, IRP_MJ_CLEANUP, IRP_MJ_CLOSE] {
-            (*driver).MajorFunction[usize::from(major)] = Some(dispatch);
+            (*driver).MajorFunction[usize::from(major)] = crate::ke::seh::DriverFn::some(dispatch);
         }
         if device::IoCreateDevice(
             driver,
@@ -331,7 +332,7 @@ unsafe fn attach(stream: *mut FSRTL_ADVANCED_FCB_HEADER, id: u32) -> Result<(), 
     unsafe {
         (*context).header.OwnerId = (&raw const FREED).cast_mut().cast::<c_void>();
         (*context).header.InstanceId = stream.cast();
-        (*context).header.FreeCallback = Some(free_context);
+        (*context).header.FreeCallback = crate::ke::seh::DriverFn::some(free_context);
         (*context).stream = stream;
         (*context).id = id;
         let head = &raw mut (*stream).FilterContexts;

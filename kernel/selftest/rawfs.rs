@@ -168,7 +168,9 @@ fn mount() -> Result<(), &'static str> {
                 .map_err(|_| "could not reference file object for lock test")?;
         // SAFETY: `fo` holds a live `FILE_OBJECT`.
         unsafe {
-            if file::acquire_file_lock(fo.cast(), KERNEL_MODE) != STATUS_SUCCESS {
+            if file::acquire_file_lock(fo.cast(), crate::svc::capture::PreviousMode::Kernel)
+                != STATUS_SUCCESS
+            {
                 return Err("acquire_file_lock failed on uncontended file");
             }
             file::release_file_lock(fo.cast());
@@ -187,9 +189,8 @@ fn mount() -> Result<(), &'static str> {
     let (ah, _) = file::open(&async_req).map_err(|_| "async open on RAW disk failed")?;
     let mut ev = nk_ntabi::ob::Handle::NULL;
     // SAFETY: local handle pointer.
-    let ev_st = unsafe {
-        crate::ob::event::ZwCreateEvent(&raw mut ev, 0x001F_0003, core::ptr::null(), 0, 0)
-    };
+    let ev_st =
+        unsafe { crate::svc::zw::ZwCreateEvent(&raw mut ev, 0x001F_0003, core::ptr::null(), 0, 0) };
     if ev_st != STATUS_SUCCESS {
         file::close(ah);
         return Err("could not create event for async read test");
@@ -199,21 +200,20 @@ fn mount() -> Result<(), &'static str> {
         Status: STATUS_PENDING,
         Information: 0,
     };
-    let buf = file::Buffer::of_mut(&mut async_buf);
     // SAFETY: `async_buf` and `async_iosb` stay alive until the event signals below.
     let st = unsafe {
         file::read_async(
             ah,
             Some(ev.as_u64()),
             &raw mut async_iosb,
-            buf,
+            file::Buffer::from_raw(async_buf.as_mut_ptr(), async_buf.len()),
             Some(0),
-            KERNEL_MODE,
+            &crate::svc::capture::Requestor::kernel(),
         )
     };
     let waited = if st == Ok(STATUS_PENDING) {
         // SAFETY: `ev` is a valid event handle.
-        unsafe { crate::ob::event::ZwWaitForSingleObject(ev, 0, core::ptr::null()) }
+        unsafe { crate::svc::zw::ZwWaitForSingleObject(ev, 0, core::ptr::null()) }
     } else {
         STATUS_SUCCESS
     };

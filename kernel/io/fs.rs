@@ -103,27 +103,19 @@ pub unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT) {
     trace(format_args!("registered {device:p}"));
 }
 
-/// Release `FsNotification::active` on all remaining entries if a driver's
-/// `PDRIVER_FS_NOTIFICATION` callback unwinds via SEH.
-///
-/// # Safety
-/// `ctx` points to a live `FsNotifyCursor` on the unwinding stack frame.
-unsafe fn release_fs_notify_unwind(ctx: *mut core::ffi::c_void) {
-    // SAFETY: per the contract.
-    let cursor = unsafe { &mut *ctx.cast::<FsNotifyCursor>() };
-    // SAFETY: `cursor.entries` points to the caller's live `Vec`.
-    let entries = unsafe { &mut *cursor.entries };
-    for entry_opt in entries.iter_mut().skip(cursor.index) {
-        if let Some(entry) = entry_opt.take() {
-            entry.active.fetch_sub(1, Ordering::Release);
-            drop(entry);
+/// RAII holder for snapshotted FS-change notification entries so every
+/// `FsNotification::active` count and the snapshot `Vec` are released on both
+/// normal return and SEH unwind.
+struct ActiveFsNotifies(Vec<Option<Arc<FsNotification>>>);
+
+impl Drop for ActiveFsNotifies {
+    fn drop(&mut self) {
+        for entry_opt in &mut self.0 {
+            if let Some(entry) = entry_opt.take() {
+                entry.active.fetch_sub(1, Ordering::Release);
+            }
         }
     }
-}
-
-struct FsNotifyCursor {
-    entries: *mut Vec<Option<Arc<FsNotification>>>,
-    index: usize,
 }
 
 /// Notify all registered FS-change callbacks outside [`DATABASE`], pinning
@@ -133,7 +125,7 @@ struct FsNotifyCursor {
 /// # Safety
 /// `device` is a live control device object.
 unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
-    let mut entries: Vec<Option<Arc<FsNotification>>> = {
+    let entries: Vec<Option<Arc<FsNotification>>> = {
         let database = DATABASE.lock();
         let mut out = Vec::new();
         if out.try_reserve_exact(database.notifications.len()).is_err() {
@@ -145,28 +137,29 @@ unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
         }
         out
     };
-    let count = entries.len();
-    for i in 0..count {
-        let Some(cb) = entries[i].as_ref().map(|e| e.callback) else {
-            continue;
-        };
-        let mut cursor = FsNotifyCursor {
-            entries: &raw mut entries,
-            index: i,
-        };
-        let guard = crate::ke::seh::Guard::Undo {
-            undo: release_fs_notify_unwind,
-            context: (&raw mut cursor).cast(),
-        };
-        // SAFETY: registered `PDRIVER_FS_NOTIFICATION` callback kept alive by `entry.active`.
-        unsafe {
-            crate::ke::seh::call(cb, [device.addr(), usize::from(active), 0, 0], &guard);
-        }
-        if let Some(entry) = entries[i].take() {
-            entry.active.fetch_sub(1, Ordering::Release);
-            drop(entry);
-        }
+    if entries.is_empty() {
+        return;
     }
+    crate::ke::seh::drop_on_unwind(ActiveFsNotifies(entries), |active_entries| {
+        for entry_opt in &mut active_entries.0 {
+            let Some(cb) = entry_opt.as_ref().map(|e| e.callback) else {
+                continue;
+            };
+            // SAFETY: registered `PDRIVER_FS_NOTIFICATION` callback kept alive
+            // by `entry.active`; `ActiveFsNotifies` drops remaining counts and
+            // frees the snapshot `Vec` on normal return or SEH unwind.
+            unsafe {
+                crate::ke::seh::call(
+                    cb,
+                    [device.addr(), usize::from(active), 0, 0],
+                    &crate::ke::seh::Guard::Nothing,
+                );
+            }
+            if let Some(entry) = entry_opt.take() {
+                entry.active.fetch_sub(1, Ordering::Release);
+            }
+        }
+    });
 }
 
 /// [`IoRegisterFsRegistrationChangeMountAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioregisterfsregistrationchangemountaware):
@@ -192,7 +185,7 @@ pub unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
         callback: routine as *const () as usize,
         active: AtomicU32::new(0),
     });
-    let existing: Vec<*mut DEVICE_OBJECT> = {
+    let mut existing: Vec<*mut DEVICE_OBJECT> = {
         let mut database = DATABASE.lock();
         if database.notifications.try_reserve(1).is_err() {
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -212,15 +205,31 @@ pub unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
                 devs.push(dev);
             }
         }
+        devs.reverse();
         devs
     };
-    for dev in existing {
-        // SAFETY: per the contract; `dev` is referenced.
-        unsafe {
-            routine(dev, 1);
-            device::dereference(dev);
+    struct DevRefs(Vec<*mut DEVICE_OBJECT>);
+    impl Drop for DevRefs {
+        fn drop(&mut self) {
+            for dev in self.0.drain(..) {
+                // SAFETY: each remaining pointer holds a device reference from above.
+                unsafe { device::dereference(dev) };
+            }
         }
     }
+    let routine = crate::ke::seh::DriverFn::some(routine);
+    crate::ke::seh::drop_on_unwind(DevRefs(core::mem::take(&mut existing)), |refs| {
+        use crate::ke::seh::{DriverCall, Guard};
+        while let Some(&dev) = refs.0.last() {
+            // SAFETY: per caller contract; `dev` remains in `refs.0` across
+            // `routine.call` so `DevRefs::drop` releases it if `routine` unwinds.
+            unsafe {
+                let _ = routine.call((dev, 1), &Guard::Nothing);
+                refs.0.pop();
+                device::dereference(dev);
+            }
+        }
+    });
     STATUS_SUCCESS
 }
 

@@ -2,6 +2,9 @@
 //! object the object manager allocates, and what a kernel handle looks
 //! like.
 
+use crate::DriverFn;
+use crate::io::UNICODE_STRING;
+use crate::status::NTSTATUS;
 use core::ffi::c_void;
 
 /// `OBJECT_HEADER`, up to where the object itself (`Body`) begins. The
@@ -200,6 +203,19 @@ pub struct GENERIC_MAPPING {
     pub GenericAll: u32,
 }
 
+/// `OB_DUMP_METHOD` (`ntifs.h`).
+pub type OB_DUMP_METHOD = unsafe extern "C" fn(object: *mut c_void, control: *mut c_void);
+
+/// `OB_OPEN_METHOD` (`ntifs.h`).
+pub type OB_OPEN_METHOD = unsafe extern "C" fn(
+    open_reason: u32,
+    access_mode: i8,
+    process: *mut c_void,
+    object: *mut c_void,
+    granted_access: *mut u32,
+    handle_count: u32,
+) -> NTSTATUS;
+
 /// What an object's type does with a body nothing refers to any more.
 pub type OB_DELETE_METHOD = unsafe extern "C" fn(object: *mut c_void);
 
@@ -212,6 +228,51 @@ pub type OB_CLOSE_METHOD = unsafe extern "C" fn(
     process_handle_count: usize,
     system_handle_count: usize,
 );
+
+/// `OB_PARSE_METHOD` (`ntifs.h`).
+pub type OB_PARSE_METHOD = unsafe extern "C" fn(
+    parse_object: *mut c_void,
+    object_type: *mut c_void,
+    access_state: *mut c_void,
+    access_mode: i8,
+    attributes: u32,
+    complete_name: *mut UNICODE_STRING,
+    remaining_name: *mut UNICODE_STRING,
+    context: *mut c_void,
+    security_qos: *mut c_void,
+    object: *mut *mut c_void,
+) -> NTSTATUS;
+
+/// `OB_SECURITY_METHOD` (`ntifs.h`).
+pub type OB_SECURITY_METHOD = unsafe extern "C" fn(
+    object: *mut c_void,
+    operation: u32,
+    security_information: *mut u32,
+    security_descriptor: *mut c_void,
+    captured_length: *mut u32,
+    objects_security_descriptor: *mut *mut c_void,
+    pool_type: u32,
+    generic_mapping: *const GENERIC_MAPPING,
+    access_mode: i8,
+) -> NTSTATUS;
+
+/// `OB_QUERYNAME_METHOD` (`ntifs.h`).
+pub type OB_QUERYNAME_METHOD = unsafe extern "C" fn(
+    object: *mut c_void,
+    has_object_name: u8,
+    object_name_info: *mut c_void,
+    length: u32,
+    return_length: *mut u32,
+    access_mode: i8,
+) -> NTSTATUS;
+
+/// `OB_OKAYTOCLOSE_METHOD` (`ntifs.h`).
+pub type OB_OKAYTOCLOSE_METHOD = unsafe extern "C" fn(
+    process: *mut c_void,
+    object: *mut c_void,
+    handle: *mut c_void,
+    previous_mode: i8,
+) -> u8;
 
 /// `OBJECT_TYPE_INITIALIZER`: what a type is made from, kept inside it.
 /// Private to Windows, but handed to `ObCreateObjectType` and read back
@@ -229,14 +290,14 @@ pub struct OBJECT_TYPE_INITIALIZER {
     pub PoolType: i32,
     pub DefaultPagedPoolCharge: u32,
     pub DefaultNonPagedPoolCharge: u32,
-    pub DumpProcedure: *mut c_void,
-    pub OpenProcedure: *mut c_void,
-    pub CloseProcedure: Option<OB_CLOSE_METHOD>,
-    pub DeleteProcedure: Option<OB_DELETE_METHOD>,
-    pub ParseProcedure: *mut c_void,
-    pub SecurityProcedure: *mut c_void,
-    pub QueryNameProcedure: *mut c_void,
-    pub OkayToCloseProcedure: *mut c_void,
+    pub DumpProcedure: DriverFn<OB_DUMP_METHOD>,
+    pub OpenProcedure: DriverFn<OB_OPEN_METHOD>,
+    pub CloseProcedure: DriverFn<OB_CLOSE_METHOD>,
+    pub DeleteProcedure: DriverFn<OB_DELETE_METHOD>,
+    pub ParseProcedure: DriverFn<OB_PARSE_METHOD>,
+    pub SecurityProcedure: DriverFn<OB_SECURITY_METHOD>,
+    pub QueryNameProcedure: DriverFn<OB_QUERYNAME_METHOD>,
+    pub OkayToCloseProcedure: DriverFn<OB_OKAYTOCLOSE_METHOD>,
     pub WaitObjectFlagMask: u32,
     pub WaitObjectFlagOffset: u16,
     pub WaitObjectPointerOffset: u16,

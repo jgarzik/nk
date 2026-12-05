@@ -159,9 +159,12 @@ nk_with_caller_context:
     .globl nk_guarded_call
 // rcx: a routine. rdx, r8, r9 and the fifth argument: its arguments.
 // The sixth argument: the caller's guard record, kept in the frame for
-// this routine's handler. The `nop` keeps the return address in the
-// body: an unwinder takes one that is followed by `add rsp; ret` to be
-// in the epilogue, where no handler is called.
+// this routine's handler. The seventh argument: non-zero when calling an
+// external driver (disarm SMAP for the call), zero for NK thunks (re-arm
+// SMAP even when entered from driver context).
+// The `nop` keeps the return address in the body: an unwinder takes one
+// that is followed by `add rsp; ret` to be in the epilogue, where no
+// handler is called.
 nk_guarded_call:
     .seh_proc nk_guarded_call
     .seh_handler {guard_handler}, @unwind, @except
@@ -170,6 +173,18 @@ nk_guarded_call:
     .seh_endprologue
     mov rax, [rsp + 0x68]
     mov [rsp + 0x20], rax
+    pushfq
+    pop rax
+    mov [rsp + 0x28], rax
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 1f
+    cmp qword ptr [rsp + 0x70], 0
+    jz 0f
+    stac
+    jmp 1f
+0:
+    clac
+1:
     mov rax, rcx
     mov rcx, rdx
     mov rdx, r8
@@ -177,6 +192,15 @@ nk_guarded_call:
     mov r9, [rsp + 0x60]
     call rax
     nop
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 2f
+    test dword ptr [rsp + 0x28], 0x40000
+    jnz 3f
+    clac
+    jmp 2f
+3:
+    stac
+2:
     add rsp, 0x38
     ret
     .seh_endproc
@@ -184,7 +208,9 @@ nk_guarded_call:
 // rcx: the exception record. rdx: the frame. r8: the context record.
 // r9: the dispatcher context, kept in the frame for this routine's
 // handler. The fifth argument: the language handler to call with the
-// first four.
+// first four. The sixth argument: non-zero when invoking an external
+// handler (disarm SMAP for the call), zero for internal NK handlers
+// (re-arm SMAP even when entered from driver context).
     .macro nk_call_handler name, handler
     .globl \name
 \name:
@@ -194,9 +220,30 @@ nk_guarded_call:
     .seh_stackalloc 0x38
     .seh_endprologue
     mov [rsp + 0x20], r9
+    pushfq
+    pop rax
+    mov [rsp + 0x28], rax
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 1f
+    cmp qword ptr [rsp + 0x68], 0
+    jz 0f
+    stac
+    jmp 1f
+0:
+    clac
+1:
     mov rax, [rsp + 0x60]
     call rax
     nop
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 2f
+    test dword ptr [rsp + 0x28], 0x40000
+    jnz 3f
+    clac
+    jmp 2f
+3:
+    stac
+2:
     add rsp, 0x38
     ret
     .seh_endproc
@@ -225,11 +272,22 @@ nk_fault_copy:
     mov rdi, rcx
     mov rsi, rdx
     mov rcx, r8
+    pushfq
+    pop r10
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 1f
+    stac
+1:
 nk_fault_copy_access:
     rep movsb
 nk_fault_copy_access_end:
     xor eax, eax
-2:  pop rdi
+2:  test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 3f
+    test r10d, 0x40000
+    jnz 3f
+    clac
+3:  pop rdi
     pop rsi
     ret
 nk_fault_copy_fixup:
@@ -286,6 +344,15 @@ nk_restore_context:
     mov r15, [rcx + 0xF0]
     mov rax, [rcx + 0x78]
     mov rdx, [rcx + 0xF8]
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 1f
+    test dword ptr [rcx + 0x44], 0x40000
+    jz 2f
+    stac
+    jmp 1f
+2:
+    clac
+1:
     mov rsp, [rcx + 0x98]
     jmp rdx
     .seh_endproc
@@ -296,6 +363,7 @@ nk_restore_context:
     collided_handler = sym crate::ke::seh::collided_handler,
 );
 
+#[cfg(not(feature = "unwind_audit"))]
 unsafe extern "C" {
     fn nk_guarded_call(
         routine: usize,
@@ -304,13 +372,31 @@ unsafe extern "C" {
         a2: usize,
         a3: usize,
         guard: *const c_void,
+        allow_user: u64,
     ) -> usize;
+}
+
+#[cfg(feature = "unwind_audit")]
+unsafe extern "C-unwind" {
+    fn nk_guarded_call(
+        routine: usize,
+        a0: usize,
+        a1: usize,
+        a2: usize,
+        a3: usize,
+        guard: *const c_void,
+        allow_user: u64,
+    ) -> usize;
+}
+
+unsafe extern "C" {
     fn nk_call_handler_search(
         record: *mut EXCEPTION_RECORD,
         frame: u64,
         context: *mut Context,
         dispatcher: *mut DispatcherContext,
         handler: Handler,
+        allow_user: u64,
     ) -> u32;
     fn nk_call_handler_unwind(
         record: *mut EXCEPTION_RECORD,
@@ -318,6 +404,7 @@ unsafe extern "C" {
         context: *mut Context,
         dispatcher: *mut DispatcherContext,
         handler: Handler,
+        allow_user: u64,
     ) -> u32;
     fn nk_restore_context(context: *const Context) -> !;
     fn nk_fault_copy(to: *mut u8, from: *const u8, len: usize, fault: *mut [u64; 2]) -> u64;
@@ -480,9 +567,15 @@ pub unsafe fn stack_argument(context: &Context, n: usize) -> u64 {
 /// `routine` is the address of an `extern "C"` function that may be
 /// called with these arguments; `guard` is null or stays valid until
 /// the call returns or is unwound.
-pub unsafe fn guarded_call(routine: usize, args: [usize; 4], guard: *const c_void) -> usize {
+pub unsafe fn guarded_call(
+    routine: usize,
+    args: [usize; 4],
+    guard: *const c_void,
+    allow_user: bool,
+) -> usize {
+    let allow = u64::from(allow_user);
     // SAFETY: per the contract.
-    unsafe { nk_guarded_call(routine, args[0], args[1], args[2], args[3], guard) }
+    unsafe { nk_guarded_call(routine, args[0], args[1], args[2], args[3], guard, allow) }
 }
 
 /// The guard of the `nk_guarded_call` frame at `frame`.
@@ -517,9 +610,11 @@ pub unsafe fn call_handler_search(
     context: *mut Context,
     dispatcher: *mut DispatcherContext,
     handler: Handler,
+    allow_user: bool,
 ) -> u32 {
+    let allow = u64::from(allow_user);
     // SAFETY: per the contract.
-    unsafe { nk_call_handler_search(record, frame, context, dispatcher, handler) }
+    unsafe { nk_call_handler_search(record, frame, context, dispatcher, handler, allow) }
 }
 
 /// Call a language handler while unwinding.
@@ -532,9 +627,11 @@ pub unsafe fn call_handler_unwind(
     context: *mut Context,
     dispatcher: *mut DispatcherContext,
     handler: Handler,
+    allow_user: bool,
 ) -> u32 {
+    let allow = u64::from(allow_user);
     // SAFETY: per the contract.
-    unsafe { nk_call_handler_unwind(record, frame, context, dispatcher, handler) }
+    unsafe { nk_call_handler_unwind(record, frame, context, dispatcher, handler, allow) }
 }
 
 /// Continue at `context`: its program counter and stack pointer, the
@@ -650,9 +747,15 @@ pub fn sp(c: &Context) -> u64 {
 }
 
 /// Make `context` resume at `pc` with `value` as a call's return value.
-pub fn set_resume(c: &mut Context, pc: u64, value: u64) {
+pub fn set_resume(c: &mut Context, pc: u64, value: u64, allow_uaccess: bool) {
+    const FLAG_AC: u32 = 1 << 18;
     c.Rip = pc;
     c.Rax = value;
+    if allow_uaccess {
+        c.EFlags |= FLAG_AC;
+    } else {
+        c.EFlags &= !FLAG_AC;
+    }
 }
 
 /// What a dispatcher context points to besides the context record.

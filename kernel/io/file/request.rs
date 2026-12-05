@@ -12,11 +12,11 @@ use crate::ke::seh::Guard;
 use crate::mm::pool;
 use crate::ob::object::ObRef;
 use crate::ob::{handle, object};
+use crate::svc::capture::{PreviousMode, Requestor};
 use alloc::boxed::Box;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
-use nk_ob::handles::Mode;
 
 /// What the requestor keeps while its request is on its way: where the
 /// results go, and what is signalled when they are there.
@@ -33,11 +33,26 @@ pub struct Pending {
     /// The file object, if the request holds a reference to it: one
     /// made through a handle does, until it has been waited for.
     held: *mut FILE_OBJECT,
+    /// NK's minted requestor mode at send time (immune to driver mutation of
+    /// `IRP.RequestorMode`).
+    user_mode: bool,
 }
 
+#[cfg(feature = "selftest")]
+impl Buffer {
+    /// Construct from a raw pointer and byte length for selftests exercising
+    /// raw/negative user-mode buffer probes.
+    ///
+    /// # Safety
+    /// For `KernelMode`, `ptr` must be null or valid for `len` bytes.
+    pub(crate) unsafe fn from_raw(ptr: *mut u8, len: usize) -> Self {
+        Self { ptr, len }
+    }
+}
+
+#[cfg(feature = "selftest")]
 impl Pending {
     /// Whether the driver returned `STATUS_PENDING` for this request.
-    #[cfg(feature = "selftest")]
     pub fn is_pending(&self) -> bool {
         self.dispatch_status == STATUS_PENDING
     }
@@ -46,12 +61,13 @@ impl Pending {
     /// ([`irp::IoCancelIrp`]). `false` if the driver had no cancel
     /// routine set: the request is past cancelling, or was never
     /// cancellable.
-    #[cfg(feature = "selftest")]
     pub fn cancel(&self) -> bool {
         // SAFETY: the requestor owns the IRP until `wait` frees it.
         unsafe { irp::IoCancelIrp(self.irp) != 0 }
     }
+}
 
+impl Pending {
     /// Wait for the request to complete, returning `Err(IoError::NotCompleted)`
     /// ONLY to [`super::parse`] so it can immediately bugcheck with the create
     /// routine's name (never returning to a caller with borrowed buffers).
@@ -94,15 +110,19 @@ impl Pending {
                 let _ = core::mem::ManuallyDrop::new(self);
                 return Err(IoError::NotCompleted { dispatch_status });
             }
-            if (*self.irp).RequestorMode != KERNEL_MODE {
+            if self.user_mode {
                 // Allow process/thread termination (and alerts when opened with
                 // `FILE_SYNCHRONOUS_IO_ALERT`) to wake a user-mode thread
                 // blocked in synchronous I/O, cancel the pended IRP cleanly,
                 // and then wait uninterruptibly until the driver actually
                 // finishes completing it so `self.waiting.done` stays valid.
                 let alertable = !self.held.is_null() && (*self.held).Flags & FO_ALERTABLE_IO != 0;
-                let wst =
-                    ke::wait::wait_as(Some(done.cast()), None, nk_ntabi::io::USER_MODE, alertable);
+                let wst = ke::wait::wait_as(
+                    Some(done.cast()),
+                    None,
+                    crate::svc::capture::PreviousMode::User,
+                    alertable,
+                );
                 if wst != 0 {
                     let _ = irp::IoCancelIrp(self.irp);
                     ke::wait::wait(Some(done.cast()), None);
@@ -148,7 +168,7 @@ impl Pending {
 /// `irp` must be a fresh IRP from [`request`] whose next stack location
 /// is set up. Whatever buffers it names stay valid until the returned
 /// request has been waited for.
-pub(super) unsafe fn start(file: *mut FILE_OBJECT, irp: *mut IRP, mode: i8) -> Pending {
+pub(super) unsafe fn start(file: *mut FILE_OBJECT, irp: *mut IRP, mode: PreviousMode) -> Pending {
     // SAFETY: per the contract.
     unsafe { start_with_iosb(file, irp, mode, 0) }
 }
@@ -161,7 +181,7 @@ pub(super) unsafe fn start(file: *mut FILE_OBJECT, irp: *mut IRP, mode: i8) -> P
 unsafe fn start_with_iosb(
     file: *mut FILE_OBJECT,
     irp: *mut IRP,
-    mode: i8,
+    mode: PreviousMode,
     caller_iosb: usize,
 ) -> Pending {
     // SAFETY: an all-zero event is a valid value (integers and null
@@ -181,13 +201,13 @@ unsafe fn start_with_iosb(
         (*irp).UserIosb = &raw mut waiting.iosb;
         (*irp).UserEvent = &raw mut waiting.done;
         irp::requestor_keeps(irp);
-        (*irp).RequestorMode = mode;
+        (*irp).RequestorMode = mode.as_i8();
         let cur_thread = ke::pcr::current_thread();
         super::irp::bind_current_thread(irp);
         (*irp).ApcEnvironment = cur_thread.add(nk_ntabi::thread::APC_STATE_INDEX).read() as i8;
         (*irp).OriginalFileObject = file;
         (*irp::next_location(irp)).FileObject = file;
-        irp::enroll_sync_irp(irp, caller_iosb);
+        irp::enroll_sync_irp(irp, caller_iosb, mode.is_user());
         // Windows calls the driver for a synchronous request with kernel
         // APCs off, in a critical region; a driver can ask, and
         // nkc-mutex does (oracle/nkc-mutex.txt). The request goes to
@@ -202,6 +222,7 @@ unsafe fn start_with_iosb(
             waiting,
             dispatch_status,
             held: core::ptr::null_mut(),
+            user_mode: mode.is_user(),
         }
     }
 }
@@ -212,7 +233,7 @@ unsafe fn start_with_iosb(
 /// As [`start`].
 pub(super) unsafe fn submit(file: *mut FILE_OBJECT, irp: *mut IRP) -> Result<IoResult, IoError> {
     // SAFETY: per the contract.
-    unsafe { start(file, irp, KERNEL_MODE) }.wait()
+    unsafe { start(file, irp, PreviousMode::Kernel) }.wait()
 }
 
 /// A new IRP for a request on `file`, with its next location's function
@@ -273,13 +294,13 @@ pub(super) unsafe fn send(
     handle: u64,
     major: u8,
     parameters: impl FnOnce(*mut FILE_OBJECT) -> [u64; 4],
-    mode: i8,
+    rq: &Requestor<'_>,
     needs: Needs,
     build: impl FnOnce(*mut FILE_OBJECT, *mut IRP, u32) -> Result<(), IoError>,
 ) -> Result<Pending, IoError> {
-    let (file, granted) = file_for(handle, mode, needs)?;
+    let (file, granted) = file_for(handle, rq, needs)?;
     // SAFETY: `file` is referenced by `file_for` and consumed by `send_referenced`.
-    unsafe { send_referenced(file, granted, major, parameters, mode, build) }
+    unsafe { send_referenced(file, granted, major, parameters, rq, build) }
 }
 
 /// Core IRP builder/dispatcher consuming one caller-held reference on `file`.
@@ -291,11 +312,11 @@ pub(super) unsafe fn send_referenced(
     granted: u32,
     major: u8,
     parameters: impl FnOnce(*mut FILE_OBJECT) -> [u64; 4],
-    mode: i8,
+    rq: &Requestor<'_>,
     build: impl FnOnce(*mut FILE_OBJECT, *mut IRP, u32) -> Result<(), IoError>,
 ) -> Result<Pending, IoError> {
     // SAFETY: per the contract.
-    unsafe { send_referenced_with_iosb(file, granted, major, parameters, mode, 0, build) }
+    unsafe { send_referenced_with_iosb(file, granted, major, parameters, rq, 0, build) }
 }
 
 /// Core synchronous IRP builder/dispatcher consuming one caller-held reference
@@ -308,7 +329,7 @@ unsafe fn send_referenced_with_iosb(
     granted: u32,
     major: u8,
     parameters: impl FnOnce(*mut FILE_OBJECT) -> [u64; 4],
-    mode: i8,
+    rq: &Requestor<'_>,
     caller_iosb: usize,
     build: impl FnOnce(*mut FILE_OBJECT, *mut IRP, u32) -> Result<(), IoError>,
 ) -> Result<Pending, IoError> {
@@ -322,7 +343,7 @@ unsafe fn send_referenced_with_iosb(
     match built {
         Ok(irp) => {
             // SAFETY: per the contract.
-            let mut pending = unsafe { start_with_iosb(file, irp, mode, caller_iosb) };
+            let mut pending = unsafe { start_with_iosb(file, irp, rq.mode(), caller_iosb) };
             pending.held = file;
             Ok(pending)
         }
@@ -344,61 +365,30 @@ pub struct AsyncCompletion {
 }
 
 /// Core asynchronous IRP builder/dispatcher consuming one caller-held reference
-/// on `file`.
+/// on `file`, optionally waiting synchronously on the completion event when
+/// `sync_wait` is true (used by scatter/gather I/O on synchronous file objects).
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT` with one caller-owned reference consumed here;
 /// `async_comp.iosb` and caller buffers stay valid until the request completes.
-unsafe fn send_async_referenced(
-    file: *mut FILE_OBJECT,
-    granted: u32,
-    major: u8,
-    parameters: impl FnOnce(*mut FILE_OBJECT) -> [u64; 4],
-    mode: i8,
-    async_comp: AsyncCompletion,
-    build: impl FnOnce(*mut FILE_OBJECT, *mut IRP, u32) -> Result<(), IoError>,
-) -> Result<NTSTATUS, NTSTATUS> {
-    // SAFETY: per the contract.
-    unsafe {
-        send_async_referenced_ex(
-            file, granted, major, parameters, mode, async_comp, false, build,
-        )
-    }
-}
-
-/// As [`send_async_referenced`], optionally waiting synchronously on the
-/// completion event when `sync_wait` is true (used by scatter/gather I/O on
-/// synchronous file objects).
-///
-/// # Safety
-/// As [`send_async_referenced`].
 #[allow(clippy::too_many_arguments)]
 unsafe fn send_async_referenced_ex(
     file: *mut FILE_OBJECT,
     granted: u32,
     major: u8,
     parameters: impl FnOnce(*mut FILE_OBJECT) -> [u64; 4],
-    mode: i8,
+    rq: &Requestor<'_>,
     async_comp: AsyncCompletion,
     sync_wait: bool,
     build: impl FnOnce(*mut FILE_OBJECT, *mut IRP, u32) -> Result<(), IoError>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let handle_mode = if mode == KERNEL_MODE {
-        Mode::Kernel
-    } else {
-        Mode::User
-    };
+    let mode = rq.mode();
     let event_raw = async_comp.event_handle.unwrap_or(0) as usize;
     let event_ref = match async_comp.event_handle {
         Some(eh) => {
             // Strip bit 0 when referencing the event handle (Windows allows low
             // bit to suppress IOCP posting while still naming the same event).
-            match handle::reference_for(
-                eh & !1,
-                Some(&raw const object::EVENT_TYPE),
-                0x2,
-                handle_mode,
-            ) {
+            match handle::reference_for(eh & !1, Some(&raw const object::EVENT_TYPE), 0x2, rq) {
                 Ok((ev, _)) => Some(ev),
                 Err(st) => {
                     // SAFETY: consumed reference on `file`.
@@ -449,7 +439,7 @@ unsafe fn send_async_referenced_ex(
             object::reference(file.cast());
         }
         (*irp).UserIosb = async_comp.iosb;
-        (*irp).RequestorMode = mode;
+        (*irp).RequestorMode = mode.as_i8();
         let cur_thread = ke::pcr::current_thread();
         super::irp::bind_current_thread(irp);
         (*irp).ApcEnvironment = cur_thread.add(nk_ntabi::thread::APC_STATE_INDEX).read() as i8;
@@ -460,7 +450,7 @@ unsafe fn send_async_referenced_ex(
             file,
             held_event,
             true,
-            mode != KERNEL_MODE,
+            mode.is_user(),
             async_comp.apc_routine,
             async_comp.apc_context,
             event_raw,
@@ -476,8 +466,7 @@ unsafe fn send_async_referenced_ex(
                 } else {
                     (&raw mut (*file).Event).cast()
                 };
-                let wst = ke::wait::wait_as(Some(ev_ptr), None, mode, false);
-                if wst != 0 {
+                if ke::wait::wait_as(Some(ev_ptr), None, mode, false) != 0 {
                     let _ = irp::cancel_async_irps(
                         file,
                         Some(cur_thread.addr()),
@@ -486,16 +475,15 @@ unsafe fn send_async_referenced_ex(
                     ke::wait::wait(Some(ev_ptr), None);
                 }
             }
-            if !held_event.is_null() {
-                object::dereference(held_event);
+            object::dereference(if !held_event.is_null() {
+                held_event
             } else {
-                object::dereference(file.cast());
-            }
+                file.cast()
+            });
             if status == STATUS_PENDING {
-                return match crate::svc::capture::read(async_comp.iosb, mode) {
-                    Ok(completed) => Ok(completed.Status),
-                    Err(st) => Err(st),
-                };
+                return crate::svc::capture::UserIn::new(async_comp.iosb, rq)
+                    .read()
+                    .map(|completed| completed.Status);
             }
         }
         Ok(status)
@@ -525,12 +513,12 @@ unsafe fn setup_transfer_buffers(
     irp: *mut IRP,
     major: u8,
     buffer: Buffer,
-    mode: i8,
+    mode: PreviousMode,
 ) -> Result<(), IoError> {
     let len = buffer.len;
     // SAFETY: per the contract; `irp` is fresh.
     unsafe {
-        if mode != KERNEL_MODE {
+        if mode.is_user() {
             if major == IRP_MJ_READ {
                 probe_write(buffer)?;
             } else {
@@ -565,10 +553,14 @@ unsafe fn setup_transfer_buffers(
                 } else {
                     IO_READ_ACCESS
                 };
-                mdl::probe_and_lock(described, mode, operation).map_err(IoError::Refused)?;
+                mdl::probe_and_lock(described, mode.as_i8(), operation)
+                    .map_err(IoError::Refused)?;
             }
         } else {
             (*irp).UserBuffer = buffer.ptr().cast();
+            if major == IRP_MJ_READ && len != 0 {
+                irp::set_requestor_room(irp, len);
+            }
         }
         Ok(())
     }
@@ -586,7 +578,7 @@ unsafe fn transfer(
     major: u8,
     buffer: Buffer,
     offset: Option<i64>,
-    mode: i8,
+    rq: &Requestor<'_>,
 ) -> Result<Pending, IoError> {
     let len = buffer.len;
     // SAFETY: `file` is an open file, referenced.
@@ -595,19 +587,10 @@ unsafe fn transfer(
     };
     let build = |_, irp: *mut IRP, _| {
         // SAFETY: per the contract.
-        unsafe { setup_transfer_buffers(irp, major, buffer, mode) }
+        unsafe { setup_transfer_buffers(irp, major, buffer, rq.mode()) }
     };
     // SAFETY: per the contract.
-    unsafe {
-        send(
-            handle,
-            major,
-            parameters,
-            mode,
-            transfer_needs(major),
-            build,
-        )
-    }
+    unsafe { send(handle, major, parameters, rq, transfer_needs(major), build) }
 }
 
 /// Synchronous read/write on a pre-referenced `FILE_OBJECT` (single handle
@@ -615,14 +598,14 @@ unsafe fn transfer(
 /// `NtCancelSynchronousIoFile`. Consumes `file_ref`.
 ///
 /// # Safety
-/// For `KERNEL_MODE`, `buffer` must stay valid until return.
+/// For `KernelMode`, `buffer` must stay valid until return.
 pub unsafe fn transfer_referenced_sync(
     file_ref: ObRef<FILE_OBJECT>,
     granted: u32,
     major: u8,
     buffer: Buffer,
     offset: Option<i64>,
-    mode: i8,
+    rq: &Requestor<'_>,
     caller_iosb: usize,
 ) -> Result<IoResult, IoError> {
     let file = file_ref.into_typed_raw();
@@ -633,13 +616,11 @@ pub unsafe fn transfer_referenced_sync(
     };
     let build = |_, irp: *mut IRP, _| {
         // SAFETY: per the contract.
-        unsafe { setup_transfer_buffers(irp, major, buffer, mode) }
+        unsafe { setup_transfer_buffers(irp, major, buffer, rq.mode()) }
     };
     // SAFETY: consumes `file` reference.
-    unsafe {
-        send_referenced_with_iosb(file, granted, major, parameters, mode, caller_iosb, build)
-    }?
-    .wait()
+    unsafe { send_referenced_with_iosb(file, granted, major, parameters, rq, caller_iosb, build) }?
+        .wait()
 }
 
 /// Asynchronous read/write on a pre-referenced `FILE_OBJECT` (single handle
@@ -654,7 +635,7 @@ pub unsafe fn transfer_referenced_async(
     major: u8,
     buffer: Buffer,
     offset: Option<i64>,
-    mode: i8,
+    rq: &Requestor<'_>,
     async_comp: AsyncCompletion,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let file = file_ref.into_typed_raw();
@@ -665,56 +646,74 @@ pub unsafe fn transfer_referenced_async(
     };
     let build = |_, irp: *mut IRP, _| {
         // SAFETY: per the contract.
-        unsafe { setup_transfer_buffers(irp, major, buffer, mode) }
+        unsafe { setup_transfer_buffers(irp, major, buffer, rq.mode()) }
     };
     // SAFETY: consumes `file` reference.
-    unsafe { send_async_referenced(file, granted, major, parameters, mode, async_comp, build) }
+    unsafe {
+        send_async_referenced_ex(
+            file, granted, major, parameters, rq, async_comp, false, build,
+        )
+    }
 }
 
-#[cfg(feature = "selftest")]
-/// Read up to `buffer.len()` bytes.
-pub fn read(handle: u64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
-    // SAFETY: the buffer is borrowed until the request has been waited
-    // for, here.
-    unsafe { read_start(handle, buffer) }?.wait()
-}
-
-/// Read up to `buffer.len()` bytes at byte `offset` of the file, as
-/// `NtReadFile` does when it is given a `ByteOffset`.
-pub fn read_at(handle: u64, offset: i64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
+/// Read up to `buffer.len()` bytes at byte `offset` of a kernel-owned file.
+pub(super) fn read_at_kernel(
+    handle: u64,
+    offset: i64,
+    buffer: &mut [u8],
+) -> Result<IoResult, IoError> {
     let buffer = Buffer::of_mut(buffer);
     // SAFETY: a valid writable slice, borrowed until the request has
     // been waited for, here.
-    unsafe { transfer(handle, IRP_MJ_READ, buffer, Some(offset), KERNEL_MODE) }?.wait()
+    unsafe {
+        transfer(
+            handle,
+            IRP_MJ_READ,
+            buffer,
+            Some(offset),
+            &Requestor::kernel(),
+        )
+    }?
+    .wait()
 }
 
-/// Write `buffer` at byte `offset` of the file, as `NtWriteFile` does
-/// when it is given a `ByteOffset`.
-pub fn write_at(handle: u64, offset: i64, buffer: &[u8]) -> Result<IoResult, IoError> {
+/// Write `buffer` at byte `offset` of a kernel-owned file.
+pub(super) fn write_at_kernel(
+    handle: u64,
+    offset: i64,
+    buffer: &[u8],
+) -> Result<IoResult, IoError> {
     let buffer = Buffer::of(buffer);
     // SAFETY: a write only reads the buffer, which is borrowed until
     // the request has been waited for, here.
-    unsafe { transfer(handle, IRP_MJ_WRITE, buffer, Some(offset), KERNEL_MODE) }?.wait()
+    unsafe {
+        transfer(
+            handle,
+            IRP_MJ_WRITE,
+            buffer,
+            Some(offset),
+            &Requestor::kernel(),
+        )
+    }?
+    .wait()
 }
 
-/// Have the file's device write out what it holds back
-/// (`IRP_MJ_FLUSH_BUFFERS`, what `NtFlushBuffersFile` sends): a request
-/// with no buffer and no parameters. User mode's handle must have been
-/// granted the access to write or append; kernel mode's is asked for
-/// nothing.
-pub fn flush(handle: u64) -> Result<IoResult, IoError> {
-    flush_as(handle, KERNEL_MODE)
+/// Flush buffered writes on a kernel-owned file (`IRP_MJ_FLUSH_BUFFERS`).
+pub(super) fn flush_kernel(handle: u64) -> Result<IoResult, IoError> {
+    // SAFETY: kernel-internal flush on a kernel handle.
+    let rq = unsafe { Requestor::kernel() };
+    flush_as(handle, &rq)
 }
 
-/// Mode-aware [`flush`] on behalf of `mode`.
-pub fn flush_as(handle: u64, mode: i8) -> Result<IoResult, IoError> {
+/// Mode-aware `IRP_MJ_FLUSH_BUFFERS` on behalf of `rq`.
+pub fn flush_as(handle: u64, rq: &Requestor<'_>) -> Result<IoResult, IoError> {
     // SAFETY: the request names no buffer.
     unsafe {
         send(
             handle,
             IRP_MJ_FLUSH_BUFFERS,
             |_| [0; 4],
-            mode,
+            rq,
             Needs::Write,
             |_, _, _| Ok(()),
         )
@@ -730,22 +729,17 @@ const TAG_COMPLETION_CTX: u32 = u32::from_le_bytes(*b"IoCc");
 /// # Safety
 /// `file` is a live `FILE_OBJECT`.
 pub unsafe fn set_completion_context(
+    rq: &Requestor<'_>,
     file: *mut FILE_OBJECT,
     port_handle: u64,
     key: *mut c_void,
-    mode: i8,
 ) -> NTSTATUS {
     const IO_COMPLETION_MODIFY_STATE: u32 = 0x0002;
-    let handle_mode = if mode == KERNEL_MODE {
-        Mode::Kernel
-    } else {
-        Mode::User
-    };
     let (port_ref, _) = match handle::reference_for(
         port_handle,
         Some(&raw const object::IO_COMPLETION_TYPE),
         IO_COMPLETION_MODIFY_STATE,
-        handle_mode,
+        rq,
     ) {
         Ok(found) => found,
         Err(st) => return st,
@@ -792,7 +786,7 @@ pub unsafe fn read_async(
     iosb: *mut IO_STATUS_BLOCK,
     buffer: Buffer,
     offset: Option<i64>,
-    mode: i8,
+    rq: &Requestor<'_>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     // SAFETY: per the contract.
     unsafe {
@@ -805,7 +799,7 @@ pub unsafe fn read_async(
             iosb,
             buffer,
             offset,
-            mode,
+            rq,
         )
     }
 }
@@ -829,9 +823,9 @@ pub unsafe fn transfer_async(
     iosb: *mut IO_STATUS_BLOCK,
     buffer: Buffer,
     offset: Option<i64>,
-    mode: i8,
+    rq: &Requestor<'_>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (file_ref, granted) = reference_file_for_io(handle, mode, transfer_needs(major))?;
+    let (file_ref, granted) = reference_file_for_io(handle, rq, transfer_needs(major))?;
     // SAFETY: per the contract.
     unsafe {
         transfer_referenced_async(
@@ -840,7 +834,7 @@ pub unsafe fn transfer_async(
             major,
             buffer,
             offset,
-            mode,
+            rq,
             AsyncCompletion {
                 event_handle,
                 apc_routine,
@@ -857,7 +851,7 @@ pub unsafe fn transfer_async(
 /// and handle validation even when `total_len == 0`).
 ///
 /// # Safety
-/// `iosb` and all `segs` must satisfy `mode` until the request completes.
+/// `iosb` and all `segs` must satisfy `rq` until the request completes.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn transfer_scatter_gather_async(
     handle: u64,
@@ -869,14 +863,15 @@ pub unsafe fn transfer_scatter_gather_async(
     segs: &[usize],
     total_len: usize,
     offset: Option<i64>,
-    mode: i8,
+    rq: &Requestor<'_>,
 ) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.mode();
     let needs = if major == IRP_MJ_READ {
         Needs::All(FILE_READ_DATA)
     } else {
         Needs::Write
     };
-    let (file_ref, granted) = reference_file_for_io(handle, mode, needs)?;
+    let (file_ref, granted) = reference_file_for_io(handle, rq, needs)?;
     let file = file_ref.as_ptr();
     // Validate the entire transfer byte range up front with checked arithmetic.
     // SAFETY: `file_ref` keeps `file` live.
@@ -905,7 +900,7 @@ pub unsafe fn transfer_scatter_gather_async(
             granted,
             major,
             |_| rw_parameters(total_len as u32, off),
-            mode,
+            rq,
             async_comp,
             sync,
             |_, irp, _| {
@@ -926,7 +921,7 @@ pub unsafe fn transfer_scatter_gather_async(
                     } else {
                         IO_READ_ACCESS
                     };
-                    mdl::probe_and_lock_scatter(described, segs, mode, operation)
+                    mdl::probe_and_lock_scatter(described, segs, mode.as_i8(), operation)
                         .map_err(IoError::Refused)?;
                     (*irp).UserBuffer = core::ptr::with_exposed_provenance_mut(first_va);
                     let dev_flags = (*(*irp::next_location(irp)).DeviceObject).Flags;
@@ -960,10 +955,10 @@ fn prepare_control_params(
     code: u32,
     input: Buffer,
     output: Buffer,
-    mode: i8,
+    mode: PreviousMode,
 ) -> (Buffer, Buffer, [u64; 4]) {
     let method = code & 3;
-    let user = mode != KERNEL_MODE;
+    let user = mode.is_user();
     let (input, output) = match method {
         METHOD_BUFFERED if user => (input.if_present(), output.if_present()),
         METHOD_IN_DIRECT | METHOD_OUT_DIRECT if user => (input.if_present(), output),
@@ -989,10 +984,10 @@ unsafe fn setup_control_buffers(
     granted: u32,
     input: Buffer,
     output: Buffer,
-    mode: i8,
+    mode: PreviousMode,
 ) -> Result<(), IoError> {
     let method = code & 3;
-    let user = mode != KERNEL_MODE;
+    let user = mode.is_user();
     // SAFETY: per the contract; `irp` is fresh.
     unsafe {
         let next = irp::next_location(irp);
@@ -1048,11 +1043,15 @@ unsafe fn setup_control_buffers(
                     if described.is_null() {
                         return Err(IoError::NoMemory);
                     }
-                    mdl::probe_and_lock(described, mode, operation).map_err(IoError::Refused)?;
+                    mdl::probe_and_lock(described, mode.as_i8(), operation)
+                        .map_err(IoError::Refused)?;
                 }
             }
             _ => {
                 (*irp).UserBuffer = output.ptr().cast();
+                if output.len != 0 {
+                    irp::set_requestor_room(irp, output.len);
+                }
             }
         }
         Ok(())
@@ -1073,9 +1072,10 @@ pub unsafe fn control_referenced_sync(
     code: u32,
     input: Buffer,
     output: Buffer,
-    mode: i8,
+    rq: &Requestor<'_>,
     caller_iosb: usize,
 ) -> Result<IoResult, IoError> {
+    let mode = rq.mode();
     let file = file_ref.into_typed_raw();
     let (input, output, params) = prepare_control_params(code, input, output, mode);
     let build = |_, irp: *mut IRP, g: u32| {
@@ -1083,10 +1083,8 @@ pub unsafe fn control_referenced_sync(
         unsafe { setup_control_buffers(irp, code, g, input, output, mode) }
     };
     // SAFETY: consumes `file` reference.
-    unsafe {
-        send_referenced_with_iosb(file, granted, major, |_| params, mode, caller_iosb, build)
-    }?
-    .wait()
+    unsafe { send_referenced_with_iosb(file, granted, major, |_| params, rq, caller_iosb, build) }?
+        .wait()
 }
 
 /// Asynchronous IOCTL/FSCTL on a pre-referenced `FILE_OBJECT` (single handle
@@ -1102,9 +1100,10 @@ pub unsafe fn control_referenced_async(
     code: u32,
     input: Buffer,
     output: Buffer,
-    mode: i8,
+    rq: &Requestor<'_>,
     async_comp: AsyncCompletion,
 ) -> Result<NTSTATUS, NTSTATUS> {
+    let mode = rq.mode();
     let file = file_ref.into_typed_raw();
     let (input, output, params) = prepare_control_params(code, input, output, mode);
     let build = |_, irp: *mut IRP, g: u32| {
@@ -1112,7 +1111,18 @@ pub unsafe fn control_referenced_async(
         unsafe { setup_control_buffers(irp, code, g, input, output, mode) }
     };
     // SAFETY: consumes `file` reference.
-    unsafe { send_async_referenced(file, granted, major, |_| params, mode, async_comp, build) }
+    unsafe {
+        send_async_referenced_ex(
+            file,
+            granted,
+            major,
+            |_| params,
+            rq,
+            async_comp,
+            false,
+            build,
+        )
+    }
 }
 
 /// Start an asynchronous device or file-system control request on a file
@@ -1132,9 +1142,9 @@ pub unsafe fn control_async(
     iosb: *mut IO_STATUS_BLOCK,
     input: Buffer,
     output: Buffer,
-    mode: i8,
+    rq: &Requestor<'_>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (file_ref, granted) = reference_file_for_io(handle, mode, control_needs(code))?;
+    let (file_ref, granted) = reference_file_for_io(handle, rq, control_needs(code))?;
     // SAFETY: per the contract.
     unsafe {
         control_referenced_async(
@@ -1144,7 +1154,7 @@ pub unsafe fn control_async(
             code,
             input,
             output,
-            mode,
+            rq,
             AsyncCompletion {
                 event_handle,
                 apc_routine,
@@ -1158,19 +1168,20 @@ pub unsafe fn control_async(
 /// Send `IRP_MJ_DIRECTORY_CONTROL` / `IRP_MN_NOTIFY_CHANGE_DIRECTORY` synchronously.
 ///
 /// # Safety
-/// If `mode == KERNEL_MODE`, `out_buf` must be a valid writable kernel buffer of
-/// `out_buf.len` bytes; if `mode == USER_MODE`, `out_buf` is probed.
+/// If `rq.is_kernel()`, `out_buf` must be a valid writable kernel buffer of
+/// `out_buf.len` bytes; if `rq.is_user()`, `out_buf` is probed.
 pub unsafe fn notify_directory_as(
     handle: u64,
     completion_filter: u32,
     watch_tree: bool,
     info_class: u32,
     out_buf: Buffer,
-    mode: i8,
+    rq: &Requestor<'_>,
 ) -> Result<IoResult, IoError> {
     const IRP_MN_NOTIFY_CHANGE_DIRECTORY: u8 = 0x02;
     const IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX: u8 = 0x03;
     const SL_WATCH_TREE: u8 = 0x01;
+    let mode = rq.mode();
     let len = out_buf.len;
     let minor = if info_class > 1 {
         IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX
@@ -1190,10 +1201,10 @@ pub unsafe fn notify_directory_as(
                     0,
                 ]
             },
-            mode,
+            rq,
             Needs::All(FILE_READ_DATA),
             |_, irp, _| {
-                if mode != KERNEL_MODE {
+                if mode.is_user() {
                     probe_write(out_buf)?;
                 }
                 let next = irp::next_location(irp);
@@ -1219,7 +1230,7 @@ pub unsafe fn notify_directory_as(
 /// Send `IRP_MJ_DIRECTORY_CONTROL` / `IRP_MN_NOTIFY_CHANGE_DIRECTORY` asynchronously.
 ///
 /// # Safety
-/// `iosb` and `out_buf` must remain valid until completion (probed when `mode != KERNEL_MODE`).
+/// `iosb` and `out_buf` must remain valid until completion (probed when `rq.is_user()`).
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn notify_directory_async(
     handle: u64,
@@ -1231,12 +1242,13 @@ pub unsafe fn notify_directory_async(
     completion_filter: u32,
     watch_tree: bool,
     info_class: u32,
-    mode: i8,
+    rq: &Requestor<'_>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     const IRP_MN_NOTIFY_CHANGE_DIRECTORY: u8 = 0x02;
     const IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX: u8 = 0x03;
     const SL_WATCH_TREE: u8 = 0x01;
-    let (file_ref, granted) = reference_file_for_io(handle, mode, Needs::All(FILE_READ_DATA))?;
+    let mode = rq.mode();
+    let (file_ref, granted) = reference_file_for_io(handle, rq, Needs::All(FILE_READ_DATA))?;
     let len = out_buf.len;
     let params = [
         u64::from(len as u32),
@@ -1255,17 +1267,18 @@ pub unsafe fn notify_directory_async(
         apc_context,
         iosb,
     };
-    // SAFETY: `file_ref.into_typed_raw()` transfers one reference to `send_async_referenced`.
+    // SAFETY: `file_ref.into_typed_raw()` transfers one reference to `send_async_referenced_ex`.
     unsafe {
-        send_async_referenced(
+        send_async_referenced_ex(
             file_ref.into_typed_raw(),
             granted,
             IRP_MJ_DIRECTORY_CONTROL,
             |_| params,
-            mode,
+            rq,
             async_comp,
+            false,
             |_, irp, _| {
-                if mode != KERNEL_MODE {
+                if mode.is_user() {
                     probe_write(out_buf)?;
                 }
                 let next = irp::next_location(irp);
@@ -1290,7 +1303,7 @@ pub unsafe fn notify_directory_async(
 }
 
 /// Send `IRP_MJ_LOCK_CONTROL` (`IRP_MN_LOCK` or `IRP_MN_UNLOCK_SINGLE`) on
-/// behalf of `mode`.
+/// behalf of `rq`.
 pub fn lock_control_as(
     handle: u64,
     minor: u8,
@@ -1298,7 +1311,7 @@ pub fn lock_control_as(
     byte_offset: i64,
     length: i64,
     key: u32,
-    mode: i8,
+    rq: &Requestor<'_>,
 ) -> Result<IoResult, IoError> {
     let mut len_box = Box::new(length);
     let len_ptr = (&raw mut *len_box) as u64;
@@ -1308,7 +1321,7 @@ pub fn lock_control_as(
             handle,
             IRP_MJ_LOCK_CONTROL,
             |_| [len_ptr, u64::from(key), byte_offset as u64, 0],
-            mode,
+            rq,
             Needs::Any(FILE_READ_DATA | FILE_WRITE_DATA),
             |_, irp, _| {
                 let next = irp::next_location(irp);
@@ -1331,7 +1344,7 @@ pub(super) unsafe fn system_buffer_as(
     irp: *mut IRP,
     input: Buffer,
     room: usize,
-    mode: i8,
+    mode: PreviousMode,
 ) -> Result<(), IoError> {
     let len = input.len.max(room);
     if len == 0 {
@@ -1369,9 +1382,9 @@ pub(super) unsafe fn setup_device_buffer(
     dev_flags: u32,
     buf: Buffer,
     is_output: bool,
-    mode: i8,
+    mode: PreviousMode,
 ) -> Result<(), IoError> {
-    if mode != KERNEL_MODE {
+    if mode.is_user() {
         if is_output {
             probe_write(buf)?;
         } else {
@@ -1402,10 +1415,13 @@ pub(super) unsafe fn setup_device_buffer(
                 } else {
                     IO_READ_ACCESS
                 };
-                mdl::probe_and_lock(described, mode, access).map_err(IoError::Refused)?;
+                mdl::probe_and_lock(described, mode.as_i8(), access).map_err(IoError::Refused)?;
             }
         } else {
             (*irp).UserBuffer = buf.ptr().cast();
+            if is_output && buf.len != 0 {
+                irp::set_requestor_room(irp, buf.len);
+            }
         }
     }
     Ok(())
@@ -1426,7 +1442,7 @@ pub unsafe fn read_start(handle: u64, buffer: &mut [u8]) -> Result<Pending, IoEr
             IRP_MJ_READ,
             Buffer::of_mut(buffer),
             None,
-            KERNEL_MODE,
+            &Requestor::kernel(),
         )
     }
 }
@@ -1436,7 +1452,16 @@ pub unsafe fn read_start(handle: u64, buffer: &mut [u8]) -> Result<Pending, IoEr
 pub fn write(handle: u64, buffer: &[u8]) -> Result<IoResult, IoError> {
     // SAFETY: a write only reads the buffer, which is borrowed until
     // the request has been waited for, here.
-    unsafe { transfer(handle, IRP_MJ_WRITE, Buffer::of(buffer), None, KERNEL_MODE) }?.wait()
+    unsafe {
+        transfer(
+            handle,
+            IRP_MJ_WRITE,
+            Buffer::of(buffer),
+            None,
+            &Requestor::kernel(),
+        )
+    }?
+    .wait()
 }
 
 #[cfg(feature = "selftest")]
@@ -1447,13 +1472,12 @@ pub fn write(handle: u64, buffer: &[u8]) -> Result<IoResult, IoError> {
 /// append.
 pub fn user_transfer(handle: u64, major: u8, buffer: Buffer) -> Result<IoResult, IoError> {
     // SAFETY: a user-mode buffer is only used through checks.
-    let pending = unsafe { transfer(handle, major, buffer, None, USER_MODE) };
+    let pending = unsafe { transfer(handle, major, buffer, None, &Requestor::user()) };
     refused(pending.and_then(Pending::wait))
 }
 
-/// Send a device control request (`IRP_MJ_DEVICE_CONTROL`) and wait for
-/// it. The control code's low two bits say how the buffers travel.
-pub fn device_control(
+/// Send a synchronous `IRP_MJ_DEVICE_CONTROL` request to a kernel-owned file.
+pub(super) fn device_control_kernel(
     handle: u64,
     code: u32,
     input: &[u8],
@@ -1461,15 +1485,15 @@ pub fn device_control(
 ) -> Result<IoResult, IoError> {
     // SAFETY: the slices are borrowed until the request has been waited
     // for, here.
-    unsafe { device_control_start(handle, code, input, output) }?.wait()
+    unsafe { device_control_start_kernel(handle, code, input, output) }?.wait()
 }
 
-/// Send a device control request without waiting for it.
+/// Send a device control request without waiting for it on a kernel-owned file.
 ///
 /// # Safety
 /// `output` must stay valid and unused until the returned request has
 /// been waited for.
-pub unsafe fn device_control_start(
+unsafe fn device_control_start_kernel(
     handle: u64,
     code: u32,
     input: &[u8],
@@ -1484,35 +1508,9 @@ pub unsafe fn device_control_start(
             code,
             input,
             output,
-            KERNEL_MODE,
+            &Requestor::kernel(),
         )
     }
-}
-
-#[cfg(feature = "selftest")]
-/// Send a file-system control request (`IRP_MJ_FILE_SYSTEM_CONTROL`,
-/// what `NtFsControlFile` sends) and wait for it. Buffers travel as for
-/// a device control request.
-pub fn fs_control(
-    handle: u64,
-    code: u32,
-    input: &[u8],
-    output: &mut [u8],
-) -> Result<IoResult, IoError> {
-    let (input, output) = (Buffer::of(input), Buffer::of_mut(output));
-    // SAFETY: the slices are borrowed until the request has been waited
-    // for, here.
-    unsafe {
-        control(
-            handle,
-            IRP_MJ_FILE_SYSTEM_CONTROL,
-            code,
-            input,
-            output,
-            KERNEL_MODE,
-        )
-    }?
-    .wait()
 }
 
 /// Attempt `DRIVER_OBJECT.FastIoDispatch->FastIoDeviceControl` for an
@@ -1524,43 +1522,6 @@ pub fn fs_control(
 /// # Safety
 /// For `KERNEL_MODE`, `input` and `output` must be readable/writable as
 /// expected by the driver.
-#[allow(clippy::too_many_arguments)]
-/// Stack-local invocation context for [`fast_ioctl_trampoline`] so
-/// `FastIoDeviceControl` runs under `ke::seh::call`.
-struct FastIoctlCall {
-    fast_fn: FAST_IO_DEVICE_CONTROL_ROUTINE,
-    file: *mut FILE_OBJECT,
-    input: *mut c_void,
-    input_len: u32,
-    output: *mut c_void,
-    output_len: u32,
-    code: u32,
-    iosb: *mut IO_STATUS_BLOCK,
-    device: *mut DEVICE_OBJECT,
-}
-
-/// SEH-guarded trampoline invoking a driver's 9-argument `FastIoDeviceControl`.
-///
-/// # Safety
-/// `ctx` points to a live [`FastIoctlCall`].
-unsafe extern "C" fn fast_ioctl_trampoline(ctx: *mut FastIoctlCall) -> usize {
-    // SAFETY: per the contract.
-    unsafe {
-        let c = &*ctx;
-        usize::from((c.fast_fn)(
-            c.file,
-            1,
-            c.input,
-            c.input_len,
-            c.output,
-            c.output_len,
-            c.code,
-            c.iosb,
-            c.device,
-        ))
-    }
-}
-
 /// Try `DRIVER_OBJECT.FastIoDispatch->FastIoDeviceControl` on an already-
 /// referenced `FILE_OBJECT` (eliminating double handle lookup TOCTOU,
 /// and wrapping the driver callback in SEH).
@@ -1582,7 +1543,7 @@ pub unsafe fn try_fast_device_control(
     user_event_raw: usize,
     apc_routine: usize,
     apc_context: usize,
-    mode: i8,
+    rq: &Requestor<'_>,
 ) -> Result<Option<IoResult>, NTSTATUS> {
     let file = file_ref.as_ptr();
     // SAFETY: `file_ref` keeps `file` live for the duration of this call.
@@ -1614,7 +1575,7 @@ pub unsafe fn try_fast_device_control(
     // buffers for non-`METHOD_NEITHER` control codes before calling
     // `FastIoDeviceControl` (buffered/direct fast handlers rely on the
     // I/O Manager having already validated the user address range).
-    if mode != KERNEL_MODE {
+    if rq.is_user() {
         let method = code & 3;
         let probe_res = match method {
             METHOD_BUFFERED => {
@@ -1628,21 +1589,14 @@ pub unsafe fn try_fast_device_control(
             return Err(st);
         }
     }
-    // SAFETY: `FastIoDeviceControl` slot has type `FAST_IO_DEVICE_CONTROL_ROUTINE`.
-    let fast_fn: FAST_IO_DEVICE_CONTROL_ROUTINE = unsafe { core::mem::transmute(raw) };
     let event_ref = match event {
         Some(eh) => {
-            let hmode = if mode == KERNEL_MODE {
-                Mode::Kernel
-            } else {
-                Mode::User
-            };
             // Strip bit 0 (suppress-IOCP flag) before resolving the event handle.
             match handle::reference_for(
                 eh & !1,
                 Some(&raw const object::EVENT_TYPE),
                 0x2, // EVENT_MODIFY_STATE
-                hmode,
+                rq,
             ) {
                 Ok((ev, _)) => {
                     // SAFETY: `ev` is a live `KEVENT`.
@@ -1657,17 +1611,6 @@ pub unsafe fn try_fast_device_control(
     let mut iosb = IO_STATUS_BLOCK {
         Status: STATUS_SUCCESS,
         Information: 0,
-    };
-    let mut call_ctx = FastIoctlCall {
-        fast_fn,
-        file,
-        input: input.ptr().cast(),
-        input_len: input.len as u32,
-        output: output.ptr().cast(),
-        output_len: output.len as u32,
-        code,
-        iosb: &raw mut iosb,
-        device,
     };
     /// Unwind handler releasing a raw `OB` reference if `FastIoDeviceControl`
     /// is unwound by an enclosing SEH handler.
@@ -1689,12 +1632,22 @@ pub unsafe fn try_fast_device_control(
             context: ev_raw.cast(),
         }
     };
-    // SAFETY: `call_ctx` lives on this stack frame; `ke::seh::call` establishes
-    // the SEH guard frame around the driver's `FastIoDeviceControl` callback.
+    // SAFETY: `ke::seh::call_many` establishes the SEH guard frame around the
+    // driver's 9-argument `FastIoDeviceControl` callback.
     let handled = unsafe {
         ke::seh::call(
-            fast_ioctl_trampoline as *const () as usize,
-            [(&raw mut call_ctx).addr(), 0, 0, 0],
+            raw.addr(),
+            &[
+                file.addr(),
+                1,
+                input.ptr().addr(),
+                input.len as u32 as usize,
+                output.ptr().addr(),
+                output.len as u32 as usize,
+                code as usize,
+                (&raw mut iosb).addr(),
+                device.addr(),
+            ],
             &guard,
         )
     } as u8;
@@ -1732,27 +1685,6 @@ pub unsafe fn try_fast_device_control(
     }))
 }
 
-#[cfg(feature = "selftest")]
-/// Send a control request (`major`: device or file-system control) on
-/// behalf of user mode, as `NtDeviceIoControlFile` and
-/// `NtFsControlFile` do, and wait for it. The buffers are wherever the
-/// requestor says. For the buffered and direct methods the I/O manager
-/// probes and copies them, and one it cannot use fails the request with
-/// the access violation; for `METHOD_NEITHER` the driver is handed the
-/// addresses as they are. The handle must have been granted the access
-/// the control code names.
-pub fn user_control(
-    handle: u64,
-    major: u8,
-    code: u32,
-    input: Buffer,
-    output: Buffer,
-) -> Result<IoResult, IoError> {
-    // SAFETY: user-mode buffers are only used through checks.
-    let pending = unsafe { control(handle, major, code, input, output, USER_MODE) };
-    refused(pending.and_then(Pending::wait))
-}
-
 /// Send a control request of either kind. Their parameters have one
 /// layout, and the minor function of a file-system control request
 /// from a requestor is zero (`IRP_MN_USER_FS_REQUEST`).
@@ -1766,13 +1698,185 @@ unsafe fn control(
     code: u32,
     input: Buffer,
     output: Buffer,
-    mode: i8,
+    rq: &Requestor<'_>,
 ) -> Result<Pending, IoError> {
+    let mode = rq.mode();
     let (input, output, params) = prepare_control_params(code, input, output, mode);
     let build = |_, irp: *mut IRP, granted: u32| {
         // SAFETY: per the contract.
         unsafe { setup_control_buffers(irp, code, granted, input, output, mode) }
     };
     // SAFETY: per the contract.
-    unsafe { send(handle, major, |_| params, mode, control_needs(code), build) }
+    unsafe { send(handle, major, |_| params, rq, control_needs(code), build) }
 }
+
+/// Raw-handle kernel-mode convenience wrappers for selftests only.
+/// Excluded from production (`--no-default-features`) builds so production
+/// service code cannot forge `KernelMode` opens or pass raw Ring 3 handles
+/// to kernel-mode file helpers; production kernel I/O uses [`super::KernelFile`]
+/// or explicit `&Requestor<'_>` APIs.
+#[cfg(feature = "selftest")]
+mod selftest_ops {
+    use super::*;
+    use crate::svc::capture::UserOutBuf;
+
+    /// Open `request` under `KernelMode` for selftests.
+    pub fn open(request: &super::super::OpenRequest<'_>) -> Result<(u64, usize), NTSTATUS> {
+        // SAFETY: selftest kernel-mode open helper.
+        let rq = unsafe { Requestor::kernel() };
+        open_for(request, &rq)
+    }
+
+    /// Open `request` under explicit `rq` for selftests.
+    pub fn open_for(
+        request: &super::super::OpenRequest<'_>,
+        rq: &Requestor<'_>,
+    ) -> Result<(u64, usize), NTSTATUS> {
+        let name: alloc::vec::Vec<u16> = request.name.encode_utf16().collect();
+        let (pending, result) =
+            super::super::open_pending_as(request, &name, &super::super::Extra::default(), rq)?;
+        let (handle, _) = pending.publish()?;
+        Ok((handle, result.information))
+    }
+
+    /// Close a file handle opened by selftests.
+    pub fn close(handle: u64) -> NTSTATUS {
+        super::super::close_kernel_handle(handle)
+    }
+
+    /// Read up to `buffer.len()` bytes (selftest helper).
+    pub fn read(handle: u64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
+        // SAFETY: the buffer is borrowed until the request has been waited for, here.
+        unsafe { read_start(handle, buffer) }?.wait()
+    }
+
+    /// Read up to `buffer.len()` bytes at byte `offset` (selftest helper).
+    pub fn read_at(handle: u64, offset: i64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
+        read_at_kernel(handle, offset, buffer)
+    }
+
+    /// Write `buffer` at byte `offset` (selftest helper).
+    pub fn write_at(handle: u64, offset: i64, buffer: &[u8]) -> Result<IoResult, IoError> {
+        write_at_kernel(handle, offset, buffer)
+    }
+
+    /// Flush buffered writes (selftest helper).
+    pub fn flush(handle: u64) -> Result<IoResult, IoError> {
+        flush_kernel(handle)
+    }
+
+    /// Set file information `class` from `input` (selftest helper).
+    pub fn set_information(handle: u64, class: u32, input: &[u8]) -> Result<IoResult, IoError> {
+        super::super::set_information_kernel(handle, class, input)
+    }
+
+    /// Query file information `class` into `output` (selftest helper).
+    pub fn query_information(
+        handle: u64,
+        class: u32,
+        output: &mut [u8],
+    ) -> Result<IoResult, IoError> {
+        super::super::query_information_kernel(handle, class, output)
+    }
+
+    /// Query volume information `class` into `output` (selftest helper).
+    pub fn query_volume_information(
+        handle: u64,
+        class: u32,
+        output: &mut [u8],
+    ) -> Result<IoResult, IoError> {
+        // SAFETY: selftest kernel-mode query into a live mutable kernel slice.
+        let rq = unsafe { Requestor::kernel() };
+        super::super::query_volume_information_as(
+            handle,
+            class,
+            UserOutBuf::from_mut_slice(output, &rq),
+        )
+    }
+
+    /// Query directory entries into `output` (selftest helper).
+    pub fn query_directory(
+        handle: u64,
+        class: u32,
+        file_name: Option<&[u16]>,
+        flags: u8,
+        file_index: u32,
+        output: &mut [u8],
+    ) -> Result<IoResult, IoError> {
+        // SAFETY: `output` is a valid kernel slice borrowed until return.
+        unsafe {
+            super::super::query_directory_as(
+                handle,
+                class,
+                file_name,
+                flags,
+                file_index,
+                Buffer::of_mut(output),
+                &Requestor::kernel(),
+            )
+        }
+    }
+
+    /// Send a device control request and wait for it (selftest helper).
+    pub fn device_control(
+        handle: u64,
+        code: u32,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<IoResult, IoError> {
+        device_control_kernel(handle, code, input, output)
+    }
+
+    /// Send a device control request without waiting for it (selftest helper).
+    ///
+    /// # Safety
+    /// `output` must stay valid and unused until the returned request has
+    /// been waited for.
+    pub unsafe fn device_control_start(
+        handle: u64,
+        code: u32,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<Pending, IoError> {
+        // SAFETY: per the contract.
+        unsafe { device_control_start_kernel(handle, code, input, output) }
+    }
+
+    /// Send a file-system control request and wait for it (selftest helper).
+    pub fn fs_control(
+        handle: u64,
+        code: u32,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<IoResult, IoError> {
+        let (input, output) = (Buffer::of(input), Buffer::of_mut(output));
+        // SAFETY: the slices are borrowed until the request has been waited for, here.
+        unsafe {
+            control(
+                handle,
+                IRP_MJ_FILE_SYSTEM_CONTROL,
+                code,
+                input,
+                output,
+                &Requestor::kernel(),
+            )
+        }?
+        .wait()
+    }
+
+    /// Send a control request on behalf of user mode and wait for it (selftest helper).
+    pub fn user_control(
+        handle: u64,
+        major: u8,
+        code: u32,
+        input: Buffer,
+        output: Buffer,
+    ) -> Result<IoResult, IoError> {
+        // SAFETY: user-mode buffers are only used through checks.
+        let pending = unsafe { control(handle, major, code, input, output, &Requestor::user()) };
+        refused(pending.and_then(Pending::wait))
+    }
+}
+
+#[cfg(feature = "selftest")]
+pub use selftest_ops::*;

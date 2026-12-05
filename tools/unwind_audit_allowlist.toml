@@ -1,0 +1,30 @@
+# Exact-equality allowlist for `tools/unwind_audit.py` (`make unwind-audit`).
+# Every non-wrapper direct caller of `ke::seh::call` / `nk_guarded_call`
+# that holds a real Rust destructor across the call must be listed here.
+# New entries fail the audit; fixed entries must be removed so this list
+# only shrinks.
+
+direct_callers = [
+    "<ob::handle::PendingHandle>::reserve_in",
+    "cm::table::query_table",
+    "core::ptr::drop_glue::<ob::handle::PendingHandle>",
+    "io::device::complete_delete",
+    "io::driver::load",
+    "io::driver::load_or_reinit_extended_service",
+    "io::zwfile::nt_control_file",
+    "ke::dpc::KeGenericCallDpc",
+    "ke::seh::drop_on_unwind::run::<(alloc::vec::Vec<(*mut nk_ntabi::io::IRP, nk_fsrtl::oplock::BreakCompletion)>, alloc::vec::Vec<fsrtl::oplock::Waiter>, fsrtl::oplock::ProcDerefGuard, fsrtl::oplock::SyncWaiterGuard), fsrtl::oplock::check_or_break_impl::{closure#0}, i32>",
+    "ldr::commit_pending",
+    "ldr::rollback_transaction::<alloc::vec::into_iter::IntoIter<ldr::PendingInit>>",
+    "ob::handle::open_in_at",
+    "pnp::engine::add_drivers",
+    "pnp::notify::deliver",
+    "ps::notify::dispatch_process",
+    "ps::notify::dispatch_thread",
+    "ps::notify::notify_image_load",
+    "ps::silo::PsStartSiloMonitor",
+    "ps::silo::PsUnregisterSiloMonitor",
+    "ps::win32::invoke_callout",
+    "rtl::heap::RtlAllocateHeap",
+    "svc::nt_raw::NtUnloadDriver",
+]

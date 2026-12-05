@@ -7,9 +7,9 @@ use super::msg::{capture_port_message, capture_port_message_for_write, write_por
 use super::{
     AlpcPort, AlpcSection, KernelMessage, KernelReplyOutcome, MAX_PORT_SECTIONS, PORT_ALL_ACCESS,
     PORT_CONNECT, ReadyWake, STATE, WaiterEvent, alloc_port_object, alpc_err,
-    capture_current_sender, current_ids, open_port_handle, port_max_message_total, ref_port,
-    release_handle_transfer, release_handle_transfers, remove_delivered_sender,
-    remove_delivered_sender_if_owned, rollback_port,
+    capture_current_sender, current_ids, port_max_message_total, ref_port, release_handle_transfer,
+    release_handle_transfers, remove_delivered_sender, remove_delivered_sender_if_owned,
+    reserve_port_handle, rollback_port,
 };
 use crate::io::completion;
 use crate::ob::object::ObRef;
@@ -49,8 +49,117 @@ pub(super) fn create_port_with_params(
     flags: u32,
     max_len: usize,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
-    let (root, name, attrs, explicit_sd, sd_mode) = match oa {
+    let (pending, existed) = create_port_core(rq, oa, flags, max_len)?;
+    pending.publish_to(port_handle)?;
+    Ok(if existed {
+        STATUS_OBJECT_NAME_EXISTS
+    } else {
+        STATUS_SUCCESS
+    })
+}
+
+/// Kernel-internal named port creation (used by `\PowerPort` and `\SeRmCommandPort`).
+pub(crate) fn create_kernel_port(
+    rq: &Requestor<'_>,
+    name: &[u16],
+    oa_attrs: u32,
+    flags: u32,
+    max_len: usize,
+) -> Result<Handle, NTSTATUS> {
+    let oa = CapturedObjectAttributes::for_kernel_name(name.to_vec(), oa_attrs);
+    let (pending, _) = create_port_core(rq, Some(oa), flags, max_len)?;
+    pending.publish()
+}
+
+/// Kernel-internal synchronous connection to a named ALPC/LPC port.
+pub(crate) fn connect_kernel_port(
+    rq: &Requestor<'_>,
+    name: &[u16],
+    qos_imp: u32,
+) -> Result<Handle, NTSTATUS> {
+    let connected = connect_core(
+        rq,
+        ConnectRequest {
+            root: core::ptr::null_mut(),
+            name,
+            oa_attrs: 0,
+            port_flags: 0,
+            max_len: super::MAX_INLINE_MSG,
+            qos_imp,
+            is_async: false,
+            alertable: false,
+            timeout: None,
+            payload: Vec::new(),
+            msg_ctx: 0,
+            conn_cb_id: 0,
+            view_tx: None,
+            client_section: None,
+            server_check: ServerIdentityCheck::None,
+        },
+    )?;
+    if let Some(outcome) = connected.outcome
+        && let KernelReplyOutcome::Disconnected | KernelReplyOutcome::Canceled = outcome
+    {
+        return Err(STATUS_PORT_CONNECTION_REFUSED);
+    }
+    reserve_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, 0)?.publish()
+}
+
+/// Kernel-internal server connection acceptance for `\PowerPort` (explicit
+/// `connection_port`) and `\SeRmCommandPort` (legacy `connection_port == None`).
+pub(crate) fn accept_kernel_connect(
+    rq: &Requestor<'_>,
+    connection_port: Option<Handle>,
+    hdr: &PORT_MESSAGE,
+    reply_payload: Vec<u8>,
+    accept: bool,
+) -> Result<Option<Handle>, NTSTATUS> {
+    let conn_id = match connection_port {
+        Some(h) => ref_port(rq, h)?.1,
+        None => {
+            let (caller_pid, _) = current_ids();
+            super::lookup_delivered_connect_port(hdr.MessageId, caller_pid)
+                .ok_or(STATUS_REPLY_MESSAGE_MISMATCH)?
+        }
+    };
+    let accept_res = {
+        let mut st = STATE.lock();
+        match st.engine.accept_connect(
+            conn_id,
+            MessageId(hdr.MessageId),
+            accept,
+            0,
+            reply_payload,
+            None,
+            0,
+            0,
+        ) {
+            Ok((sid, wake)) => Ok((sid, ReadyWake::prepare(&st, wake))),
+            Err(e) => Err(e),
+        }
+    };
+    let (srv_id_opt, ready_wake) = match accept_res {
+        Ok(r) => {
+            remove_delivered_sender(hdr.MessageId);
+            r
+        }
+        Err(e) => {
+            remove_delivered_sender_if_owned(conn_id, hdr.MessageId);
+            return Err(alpc_err(e));
+        }
+    };
+    finish_accept_server_port_handle(rq, srv_id_opt, 0, ready_wake)?
+        .map(handle::PendingHandle::publish)
+        .transpose()
+}
+
+fn create_port_core(
+    rq: &Requestor<'_>,
+    oa: Option<CapturedObjectAttributes>,
+    flags: u32,
+    max_len: usize,
+) -> Result<(handle::PendingHandle, bool), NTSTATUS> {
+    let (root, name, attrs, explicit_sd) = match oa {
         Some(mut o) => {
             let sd = o.security_descriptor()?.map(|_| ());
             let _ = sd;
@@ -59,12 +168,11 @@ pub(super) fn create_port_with_params(
                 o.take_name().unwrap_or_default(),
                 o.attributes(),
                 Some(o),
-                rq.mode(),
             )
         }
-        None => (core::ptr::null_mut(), Vec::new(), 0, None, rq.mode()),
+        None => (core::ptr::null_mut(), Vec::new(), 0, None),
     };
-    let start = ob::resolve_namespace_root(root, name.is_empty(), mode)?;
+    let start = ob::resolve_namespace_root(root, name.is_empty(), rq)?;
     // SAFETY: `start` (when `Some`) holds a live directory reference.
     let parent_dir = unsafe { ob::resolve_parent_dir(start.as_ref().map(ObRef::body), &name) };
     let explicit_copies = match explicit_sd.as_ref() {
@@ -76,7 +184,7 @@ pub(super) fn create_port_with_params(
         explicit_copies,
         false,
         &object::ALPC_PORT_TYPE.generic_mapping_copy(),
-        explicit_sd.as_ref().map_or(sd_mode, |o| o.mode()),
+        rq,
     )?;
 
     let port_id = {
@@ -108,7 +216,7 @@ pub(super) fn create_port_with_params(
             obj,
             (attrs & OBJ_PERMANENT) != 0,
             (attrs & OBJ_OPENIF) != 0,
-            mode,
+            rq,
         ) {
             Ok(res) => res,
             Err(st) => {
@@ -131,16 +239,8 @@ pub(super) fn create_port_with_params(
         rq,
         (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
     )?;
-    let h = open_port_handle(rq, &target_ref, granted, attrs)?;
-    if let Err(st) = port_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-        return Err(st);
-    }
-    Ok(if existed {
-        STATUS_OBJECT_NAME_EXISTS
-    } else {
-        STATUS_SUCCESS
-    })
+    let pending = reserve_port_handle(rq, &target_ref, granted, attrs)?;
+    Ok((pending, existed))
 }
 
 /// `NtAlpcCreatePort`: create a listening ALPC connection port (named or unnamed).
@@ -215,7 +315,6 @@ pub(super) fn connect_core(
     rq: &Requestor<'_>,
     req: ConnectRequest<'_>,
 ) -> Result<ConnectedPort, NTSTATUS> {
-    let mode = rq.raw_mode();
     let ConnectRequest {
         root,
         name,
@@ -238,7 +337,7 @@ pub(super) fn connect_core(
     }
     // Connecting requires `PORT_CONNECT`.
     let (conn_obj, _) =
-        match ob::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, mode) {
+        match ob::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, rq) {
             Ok(found) => found,
             Err(st) => {
                 if crate::kd::trace_miss() {
@@ -366,7 +465,7 @@ pub(super) fn connect_core(
     let wst = waiter
         .as_ref()
         .expect("sync connect has waiter")
-        .wait_until(timeout, alertable, mode);
+        .wait_until(timeout, alertable, rq.mode());
     let (outcome, abandoned, abandoned_waiter) = {
         let mut st = STATE.lock();
         if wst == STATUS_SUCCESS {
@@ -450,7 +549,7 @@ fn connect_port_common<'s>(
         (None, 0usize)
     } else {
         let (conn_obj, _) =
-            ob::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, rq.raw_mode())?;
+            ob::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, rq)?;
         let conn_id = conn_obj.id;
         let CapturedSendAttrs {
             view,
@@ -490,15 +589,16 @@ fn connect_port_common<'s>(
     )?;
 
     if is_async {
-        let h = match open_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, oa_attrs) {
-            Ok(h) => h,
-            Err(st) => {
-                rollback_port(connected.client_id, Some(connected.msg_id));
-                return Err(st);
-            }
-        };
-        if let Err(st) = port_handle.write(h) {
-            let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let pending =
+            match reserve_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, oa_attrs) {
+                Ok(p) => p,
+                Err(st) => {
+                    rollback_port(connected.client_id, Some(connected.msg_id));
+                    return Err(st);
+                }
+            };
+        if let Err(st) = pending.publish_to(port_handle) {
+            rollback_port(connected.client_id, Some(connected.msg_id));
             return Err(st);
         }
         if let Some(mut out_buf) = conn_out_buf {
@@ -537,11 +637,9 @@ fn connect_port_common<'s>(
                 write_port_message(conn_out, buffer_length, fallback_cap, &reply_msg)?;
             }
             write_recv_attrs(rq, connected.client_id, in_message_attributes, &reply_msg)?;
-            let h = open_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, oa_attrs)?;
-            if let Err(st) = port_handle.write(h) {
-                let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-                return Err(st);
-            }
+            let pending =
+                reserve_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, oa_attrs)?;
+            pending.publish_to(port_handle)?;
             Ok(STATUS_SUCCESS)
         }
         Some(KernelReplyOutcome::Refused { payload }) => {
@@ -676,6 +774,19 @@ pub(super) fn finish_accept_server_port(
     oa_attrs: u32,
     ready_wake: ReadyWake,
 ) -> Result<NTSTATUS, NTSTATUS> {
+    if let Some(pending) = finish_accept_server_port_handle(rq, srv_id_opt, oa_attrs, ready_wake)? {
+        pending.publish_to(port_handle)?;
+    }
+    Ok(STATUS_SUCCESS)
+}
+
+fn finish_accept_server_port_handle(
+    rq: &Requestor<'_>,
+    srv_id_opt: Option<PortId>,
+    oa_attrs: u32,
+    ready_wake: ReadyWake,
+) -> Result<Option<handle::PendingHandle>, NTSTATUS> {
+    let mut out = None;
     if let Some(srv_id) = srv_id_opt {
         let srv_obj = match alloc_port_object(srv_id, None) {
             Ok(o) => o,
@@ -686,21 +797,17 @@ pub(super) fn finish_accept_server_port(
             }
         };
         bind_port_body(srv_id, &srv_obj);
-        let h = match open_port_handle(rq, &srv_obj, PORT_ALL_ACCESS, oa_attrs) {
-            Ok(h) => h,
+        let pending = match reserve_port_handle(rq, &srv_obj, PORT_ALL_ACCESS, oa_attrs) {
+            Ok(p) => p,
             Err(st) => {
                 ready_wake.fire();
                 return Err(st);
             }
         };
-        if let Err(st) = port_handle.write(h) {
-            let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-            ready_wake.fire();
-            return Err(st);
-        }
+        out = Some(pending);
     }
     ready_wake.fire();
-    Ok(STATUS_SUCCESS)
+    Ok(out)
 }
 
 /// `NtAlpcAcceptConnectPort` (9 args, 5 stack).
@@ -813,11 +920,13 @@ pub(crate) fn alpc_set_information(
                 (None, None)
             } else {
                 // Associating an IOCP posts completions into it.
-                let (iocp_ref, _) = handle::reference_typed::<completion::IoCompletion>(
-                    nk_ntabi::ob::Handle::from_raw(info.CompletionPort),
-                    completion::IO_COMPLETION_MODIFY_STATE,
-                    rq.handle_mode(),
-                )?;
+                let iocp_ref = handle::lookup::<
+                    completion::IoCompletion,
+                    completion::IoCompletionModifyState,
+                >(
+                    nk_ntabi::ob::Handle::from_raw(info.CompletionPort), rq
+                )?
+                .into_inner();
                 let sr = iocp_ref.into_untyped();
                 let addr = sr.body().expose_provenance();
                 (Some((addr, info.CompletionKey.addr())), Some(sr))

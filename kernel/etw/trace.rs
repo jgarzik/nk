@@ -477,21 +477,8 @@ fn caller_can_control_etw(rq: &Requestor<'_>) -> bool {
     if !rq.is_user() {
         return true;
     }
-    let mode = rq.raw_mode();
-    if crate::se::access::SeSinglePrivilegeCheck(
-        nk_ntabi::se::LUID {
-            LowPart: u32::try_from(nk_se::token::SE_SYSTEM_PROFILE_PRIVILEGE).unwrap_or(u32::MAX),
-            HighPart: 0,
-        },
-        mode,
-    ) != 0
-        || crate::se::access::SeSinglePrivilegeCheck(
-            nk_ntabi::se::LUID {
-                LowPart: u32::try_from(nk_se::token::SE_TCB_PRIVILEGE).unwrap_or(u32::MAX),
-                HighPart: 0,
-            },
-            mode,
-        ) != 0
+    if crate::se::access::has_privilege_id(nk_se::token::SE_SYSTEM_PROFILE_PRIVILEGE, rq)
+        || crate::se::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
     {
         return true;
     }
@@ -755,14 +742,16 @@ fn handle_realtime_connect(
     {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let hmode = rq.handle_mode();
 
     let ref_event = |h: u64| -> Result<Option<ObRef<KEVENT>>, NTSTATUS> {
         if h == 0 {
             return Ok(None);
         }
-        let (obj, _) =
-            handle::reference_typed::<KEVENT>(nk_ntabi::ob::Handle::from_u64(h), 0x2, hmode)?;
+        let obj = handle::lookup::<KEVENT, object::EventModifyState>(
+            nk_ntabi::ob::Handle::from_u64(h),
+            rq,
+        )?
+        .into_inner();
         Ok(Some(obj))
     };
     let disconnect_event = ref_event(disc_h)?;
@@ -805,8 +794,8 @@ fn handle_realtime_connect(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
 
-    let kernel_handle = handle::is_kernel_handle_open(rq.raw_mode(), 0);
-    let connect_handle = match handle::open_typed(
+    let kernel_handle = handle::is_kernel_handle_open(rq, 0);
+    let pending = match handle::PendingHandle::reserve_typed(
         &obj_ref,
         object::ETW_CONSUMER_TYPE.generic_all(),
         nk_ob::handles::Attributes {
@@ -815,12 +804,13 @@ fn handle_realtime_connect(
         },
         kernel_handle,
     ) {
-        Ok(h) => h.as_u64(),
+        Ok(p) => p,
         Err(st) => {
             drop((obj_ref, disconnect_event, data_available_event));
             return Err(st);
         }
     };
+    let connect_handle = pending.handle().as_u64();
 
     let sys_time = crate::ke::time::system_time();
     // SAFETY: null frequency pointer is permitted by `KeQueryPerformanceCounter`.
@@ -828,14 +818,11 @@ fn handle_realtime_connect(
     write_u64_le(&mut ctx, 0x48, connect_handle);
     write_u64_le(&mut ctx, 0x50, sys_time);
     write_u64_le(&mut ctx, 0x58, perf);
-    // Copy the connection context out to the caller BEFORE publishing the
-    // consumer so no event can be delivered into its buffers before
-    // `NtTraceControl` populates `RealTimeConnectHandle`. Keep `obj_ref` alive
-    // until after insertion so a concurrent `NtClose(connect_handle)` cannot
-    // run `delete_etw_consumer` before `consumer_id` is in `g.consumers`.
+    // Copy the connection context out to the caller BEFORE inserting the
+    // consumer or publishing the reserved handle so a copy-out fault leaves
+    // neither a live handle nor a consumer entry.
     if let Err(st) = out_buf.copy_from_slice(&ctx) {
-        let _ = handle::close_for(connect_handle, hmode);
-        drop((obj_ref, disconnect_event, data_available_event));
+        drop((pending, obj_ref, disconnect_event, data_available_event));
         return Err(st);
     }
 
@@ -889,8 +876,18 @@ fn handle_realtime_connect(
         }
     };
     if let Err((st, p, d, a)) = insert_res {
-        let _ = handle::close_for(connect_handle, hmode);
-        drop((obj_ref, p, d, a));
+        drop((pending, obj_ref, p, d, a));
+        return Err(st);
+    }
+    if let Err(st) = pending.publish() {
+        let removed = {
+            let mut g = TRACE_STATE.lock();
+            g.consumers
+                .iter()
+                .position(|c| c.consumer_id == consumer_id)
+                .map(|i| g.consumers.swap_remove(i))
+        };
+        drop((removed, obj_ref));
         return Err(st);
     }
     drop(obj_ref);
@@ -909,10 +906,9 @@ fn handle_realtime_disconnect(
         return Err(STATUS_INVALID_PARAMETER);
     }
     let ch = in_buf.read::<u64>()?;
-    let (obj, _) = handle::reference_typed::<EtwConsumerObject>(
+    let obj = handle::lookup::<EtwConsumerObject, handle::NoAccess>(
         nk_ntabi::ob::Handle::from_u64(ch),
-        0,
-        rq.handle_mode(),
+        rq,
     )?;
     let consumer_id = obj.consumer_id;
     let owner_pid = obj.owner_pid;
@@ -981,11 +977,11 @@ fn handle_register_proc_event(
     } else {
         u64::from(in_buf.read::<u32>()?)
     };
-    let (ev_obj, _) = handle::reference_typed::<KEVENT>(
+    let ev_obj = handle::lookup::<KEVENT, object::EventModifyState>(
         nk_ntabi::ob::Handle::from_u64(ev_h),
-        0x2,
-        rq.handle_mode(),
-    )?;
+        rq,
+    )?
+    .into_inner();
     let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
     let reg_res = {
         let mut g = TRACE_STATE.lock();
@@ -1044,8 +1040,8 @@ fn handle_register_um_guid(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
 
-    let kernel_handle = handle::is_kernel_handle_open(rq.raw_mode(), 0);
-    let h = handle::open_typed(
+    let kernel_handle = handle::is_kernel_handle_open(rq, 0);
+    let pending = handle::PendingHandle::reserve_typed(
         &obj_ref,
         object::ETW_REG_TYPE.generic_all(),
         nk_ob::handles::Attributes {
@@ -1053,14 +1049,12 @@ fn handle_register_um_guid(
             protect_from_close: false,
         },
         kernel_handle,
-    )?
-    .as_u64();
+    )?;
+    let h = pending.handle().as_u64();
 
     let existing_enable = {
         let g = TRACE_STATE.read();
         if g.regs.len() >= MAX_REGS {
-            drop(g);
-            let _ = handle::close_for(h, rq.handle_mode());
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         g.enables
@@ -1093,19 +1087,14 @@ fn handle_register_um_guid(
         write_u32_le(&mut out, 0x98, en.is_enabled);
     }
 
-    // Copy registration output BEFORE publishing to `g.regs` or signaling the
-    // process notification thread, so a fault never leaves queued packets or a
-    // half-initialized registration.
-    if let Err(st) = out_buf.copy_from_slice(&out) {
-        let _ = handle::close_for(h, rq.handle_mode());
-        return Err(st);
-    }
+    // Copy registration output BEFORE publishing to `g.regs` or committing the
+    // reserved handle, so a fault never leaves queued packets, a registration
+    // entry, or a live handle behind.
+    out_buf.copy_from_slice(&out)?;
 
     let wake_ev = {
         let mut g = TRACE_STATE.lock();
         if g.regs.len() >= MAX_REGS || g.regs.try_reserve(1).is_err() {
-            drop(g);
-            let _ = handle::close_for(h, rq.handle_mode());
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         g.regs.push(UserRegEntry {
@@ -1167,6 +1156,13 @@ fn handle_register_um_guid(
         }
     };
 
+    if let Err(st) = pending.publish() {
+        let mut g = TRACE_STATE.lock();
+        if let Some(i) = g.regs.iter().position(|r| r.reg_id == reg_id) {
+            g.regs.swap_remove(i);
+        }
+        return Err(st);
+    }
     if let Some(ev) = wake_ev {
         signal_events(alloc::vec![ev]);
     }
@@ -1688,10 +1684,9 @@ pub(crate) fn trace_event<'s>(
     // Resolve provider GUID from `ETW_REG_TYPE` handle (fallback to header at +0x18).
     let mut guid_from_reg = None;
     if !trace_handle.is_null()
-        && let Ok((obj, _)) = handle::reference_typed::<EtwRegObject>(
+        && let Ok(obj) = handle::lookup::<EtwRegObject, handle::NoAccess>(
             nk_ntabi::ob::Handle::from_u64(trace_handle.as_u64()),
-            0,
-            rq.handle_mode(),
+            rq,
         )
     {
         let reg_id = obj.reg_id;
@@ -1839,11 +1834,11 @@ pub(crate) fn per_consumer_delivery_test() -> Result<(), &'static str> {
         let _state = TRACE_STATE.read();
         *g1 = true;
     }
-    let Ok((proc_ref, _)) = handle::reference_typed::<crate::ps::process::Process>(
+    let Ok(proc_ref) = handle::lookup::<crate::ps::process::Process, handle::NoAccess>(
         nk_ntabi::ob::Handle::CURRENT_PROCESS,
-        0,
-        nk_ob::handles::Mode::Kernel,
-    ) else {
+        &Requestor::user(),
+    )
+    .map(handle::Granted::into_inner) else {
         return Err("failed to reference current process");
     };
     // With `*d1 == true` (disconnected), `deliver_to_consumer` must bail

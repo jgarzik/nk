@@ -458,9 +458,13 @@ impl Drop for RankedGuardedMutexGuard<'_> {
 
 /// A passive reader/writer lock built on [`EX_PUSH_LOCK`].
 ///
-/// Acquiring enters a kernel critical region (`KeEnterCriticalRegion`) and
-/// sleeps on contention, so it may only be taken at `<= APC_LEVEL` with no
-/// spin lock held. Releasing leaves the critical region.
+/// Acquiring enters a kernel critical region (`KeEnterCriticalRegion`) for
+/// ranks below [`PassiveRank::AddressSpace`] or a guarded region
+/// (`KeEnterGuardedRegion`, deferring special kernel APCs such as
+/// `IopCompleteRequest`) for ranks `>= PassiveRank::AddressSpace`, and sleeps
+/// on contention, so it may only be taken at `<= APC_LEVEL` with no spin lock
+/// held. Releasing leaves the matching region. Callers holding a
+/// guarded-region `PushLock` must not wait on APC-completed I/O.
 pub struct PushLock<T> {
     lock: UnsafeCell<EX_PUSH_LOCK>,
     rank: PassiveRank,
@@ -523,10 +527,37 @@ impl<T> PushLock<T> {
         crate::ke::thread::passive_ranks_leave(id);
     }
 
-    /// Acquire exclusive access (writer), entering a critical region.
+    /// Whether this lock's rank is at or above [`PassiveRank::AddressSpace`],
+    /// requiring a guarded region (`KeEnterGuardedRegion`) so special kernel
+    /// APCs (such as `IopCompleteRequest`, which copies to user memory and may
+    /// fault into `AddressSpace`) cannot preempt a holder and invert ranks.
+    #[inline]
+    const fn is_guarded(&self) -> bool {
+        self.rank as u8 >= PassiveRank::AddressSpace as u8
+    }
+
+    #[inline]
+    fn enter_region(&self) {
+        if self.is_guarded() {
+            crate::ke::apc::KeEnterGuardedRegion();
+        } else {
+            crate::ke::mutex::KeEnterCriticalRegion();
+        }
+    }
+
+    #[inline]
+    fn leave_region(&self) {
+        if self.is_guarded() {
+            crate::ke::apc::KeLeaveGuardedRegion();
+        } else {
+            crate::ke::mutex::KeLeaveCriticalRegion();
+        }
+    }
+
+    /// Acquire exclusive access (writer), entering a critical or guarded region.
     pub fn lock(&self) -> WriteGuard<'_, T> {
         self.check_irql();
-        crate::ke::mutex::KeEnterCriticalRegion();
+        self.enter_region();
         self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
         unsafe { acquire(self.lock.get(), Access::Exclusive) };
@@ -537,13 +568,13 @@ impl<T> PushLock<T> {
         }
     }
 
-    /// Acquire shared access (reader), entering a critical region.
+    /// Acquire shared access (reader), entering a critical or guarded region.
     pub fn read(&self) -> ReadGuard<'_, T>
     where
         T: Sync,
     {
         self.check_irql();
-        crate::ke::mutex::KeEnterCriticalRegion();
+        self.enter_region();
         self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
         unsafe { acquire(self.lock.get(), Access::Shared) };
@@ -556,7 +587,6 @@ impl<T> PushLock<T> {
 
     /// Exclusive mutable access when the caller owns `&mut Self` (no lock needed;
     /// safe at any IRQL, e.g., inside `Drop`).
-    #[allow(dead_code)]
     pub fn get_mut(&mut self) -> &mut T {
         self.value.get_mut()
     }
@@ -572,7 +602,7 @@ impl<T> PushLock<T> {
         // SAFETY: per the contract.
         unsafe { release(self.lock.get(), pushlock::release_exclusive) };
         self.leave_rank();
-        crate::ke::mutex::KeLeaveCriticalRegion();
+        self.leave_region();
     }
 }
 
@@ -590,7 +620,7 @@ impl<T> Drop for ReadGuard<'_, T> {
         // SAFETY: matching shared acquire in `PushLock::read`.
         unsafe { release(self.lock.lock.get(), pushlock::release_shared) };
         self.lock.leave_rank();
-        crate::ke::mutex::KeLeaveCriticalRegion();
+        self.lock.leave_region();
     }
 }
 
@@ -615,7 +645,7 @@ impl<T> Drop for WriteGuard<'_, T> {
         // SAFETY: matching exclusive acquire in `PushLock::lock`.
         unsafe { release(self.lock.lock.get(), pushlock::release_exclusive) };
         self.lock.leave_rank();
-        crate::ke::mutex::KeLeaveCriticalRegion();
+        self.lock.leave_region();
     }
 }
 

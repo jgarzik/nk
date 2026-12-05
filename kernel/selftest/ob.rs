@@ -244,13 +244,11 @@ fn file_ext_test() -> Result<(), &'static str> {
     };
 
     // SAFETY: local driver objects and device pointers live for the entire test.
-    let res = unsafe {
-        (*lower_drv).MajorFunction[IRP_MJ_CREATE as usize] = Some(lower_dispatch);
-        (*lower_drv).MajorFunction[IRP_MJ_CLEANUP as usize] = Some(lower_dispatch);
-        (*lower_drv).MajorFunction[IRP_MJ_CLOSE as usize] = Some(lower_dispatch);
-        (*upper_drv).MajorFunction[IRP_MJ_CREATE as usize] = Some(upper_dispatch);
-        (*upper_drv).MajorFunction[IRP_MJ_CLEANUP as usize] = Some(upper_dispatch);
-        (*upper_drv).MajorFunction[IRP_MJ_CLOSE as usize] = Some(upper_dispatch);
+    unsafe {
+        for m in [IRP_MJ_CREATE, IRP_MJ_CLEANUP, IRP_MJ_CLOSE] {
+            (*lower_drv).MajorFunction[m as usize] = crate::ke::seh::DriverFn::some(lower_dispatch);
+            (*upper_drv).MajorFunction[m as usize] = crate::ke::seh::DriverFn::some(upper_dispatch);
+        }
 
         if device::IoCreateDevice(
             lower_drv,
@@ -302,14 +300,18 @@ fn file_ext_test() -> Result<(), &'static str> {
             return Err("IoCreateDevice(stray) failed");
         }
         (*stray_dev).Flags &= !DO_DEVICE_INITIALIZING;
-
+    };
+    let res = {
         let req = file::OpenRequest::new("\\Device\\NkFileExtTest");
         // 1. Invalid off-stack DeviceObjectHint must be rejected.
         let bad_extra = file::Extra {
             device_object_hint: stray_dev.addr(),
             ..Default::default()
         };
-        let bad = file::open_as(&req, &name_u16, &bad_extra);
+        // SAFETY: kernel-mode test request.
+        let krq = unsafe { crate::svc::capture::Requestor::kernel() };
+        let bad = file::open_pending_as(&req, &name_u16, &bad_extra, &krq)
+            .and_then(|(p, r)| p.publish().map(|(h, _)| (h, r)));
 
         // 2. Valid lower-device hint bypasses upper filter AND preserves
         //    per-file context + txn block through IRP_MJ_CLOSE.
@@ -318,15 +320,19 @@ fn file_ext_test() -> Result<(), &'static str> {
             txn_parameters: FAKE_TXN,
             ..Default::default()
         };
-        let good = file::open_as(&req, &name_u16, &good_extra);
+        let good = file::open_pending_as(&req, &name_u16, &good_extra, &krq)
+            .and_then(|(p, r)| p.publish().map(|(h, _)| (h, r)));
         if let Ok((h, _)) = good {
             let _ = file::close(h);
         }
 
-        device::IoDetachDevice(lower_dev);
-        device::IoDeleteDevice(upper_dev);
-        device::IoDeleteDevice(stray_dev);
-        device::IoDeleteDevice(lower_dev);
+        // SAFETY: devices created above have no open files remaining.
+        unsafe {
+            device::IoDetachDevice(lower_dev);
+            device::IoDeleteDevice(upper_dev);
+            device::IoDeleteDevice(stray_dev);
+            device::IoDeleteDevice(lower_dev);
+        }
 
         if bad != Err(STATUS_INVALID_DEVICE_OBJECT_PARAMETER) {
             Err("off-stack DeviceObjectHint was not rejected")
@@ -341,16 +347,124 @@ fn file_ext_test() -> Result<(), &'static str> {
         } else if !CLOSE_SAW_TXN.load(Ordering::Acquire) {
             Err("txn parameter block was missing during IRP_MJ_CLOSE")
         } else {
-            Ok(())
+            open_proc_failure_does_not_call_close()
         }
     };
     MUT_CTX.store(0, Ordering::Release);
-    // SAFETY: local driver objects created above with no remaining devices.
-    unsafe {
-        object::dereference(upper_drv.cast());
-        object::dereference(lower_drv.cast());
+    for drv in [upper_drv, lower_drv] {
+        // SAFETY: local driver objects created above with no remaining devices.
+        unsafe { object::dereference(drv.cast()) };
     }
     res
+}
+
+/// When `OpenProcedure` refuses the first open (`HandleCount` `0 -> 1`),
+/// `CloseProcedure` must not be invoked.
+fn open_proc_failure_does_not_call_close() -> Result<(), &'static str> {
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use nk_ntabi::status::{NTSTATUS, STATUS_ACCESS_DENIED, STATUS_SUCCESS};
+
+    static OPENS: AtomicU32 = AtomicU32::new(0);
+    static CLOSES: AtomicU32 = AtomicU32::new(0);
+
+    /// # Safety
+    /// Invoked by `win32::invoke_callout`; ignores pointer parameters.
+    unsafe extern "C" fn test_win32_callout(
+        _context: *mut c_void,
+        callout_type: u32,
+        _params: *mut c_void,
+    ) -> NTSTATUS {
+        match callout_type {
+            0x10 => {
+                OPENS.fetch_add(1, Ordering::AcqRel);
+                STATUS_ACCESS_DENIED
+            }
+            0x0D => {
+                CLOSES.fetch_add(1, Ordering::AcqRel);
+                STATUS_SUCCESS
+            }
+            _ => STATUS_SUCCESS,
+        }
+    }
+
+    let Some(raw) = object::create(&object::WINDOW_STATION_TYPE, 16) else {
+        return Err("object::create for OpenProcedure refusal test failed");
+    };
+    OPENS.store(0, Ordering::Release);
+    CLOSES.store(0, Ordering::Release);
+    // SAFETY: `raw` is a newly created `WINDOW_STATION_TYPE` object with 1 ref
+    // and `test_win32_callout` is a static `Win32CalloutFn` cleared below.
+    let obj = unsafe {
+        crate::ps::win32::PsEstablishWin32Callouts(test_win32_callout as *const c_void);
+        object::ObRef::adopt(raw)
+    };
+    let res = handle::PendingHandle::reserve_untyped(
+        &obj,
+        0,
+        nk_ob::handles::Attributes::default(),
+        true,
+    );
+    drop(obj);
+    crate::ps::win32::clear_for_test();
+    if !matches!(res, Err(STATUS_ACCESS_DENIED)) {
+        return Err("PendingHandle::reserve_untyped did not propagate OpenProcedure error");
+    }
+    if OPENS.load(Ordering::Acquire) != 1 || CLOSES.load(Ordering::Acquire) != 0 {
+        return Err("failed first OpenProcedure unexpectedly invoked CloseProcedure");
+    }
+    token_pseudo_handle_type_gating()
+}
+
+/// Token pseudo-handles (`-4`/`-5`/`-6`) must only resolve when the caller
+/// asks for `TOKEN_TYPE`; untyped (`NULL`) and non-token lookups must fail
+/// with `STATUS_INVALID_HANDLE`.
+fn token_pseudo_handle_type_gating() -> Result<(), &'static str> {
+    use core::ffi::c_void;
+    use nk_ntabi::io::KERNEL_MODE;
+    use nk_ntabi::ob::Handle;
+    use nk_ntabi::status::{STATUS_INVALID_HANDLE, STATUS_SUCCESS};
+
+    let try_ref =
+        |h: Handle, access: u32, ty: *const object::ObjectType| -> nk_ntabi::status::NTSTATUS {
+            let mut obj: *mut c_void = core::ptr::null_mut();
+            // SAFETY: kernel-mode lookup with valid output pointer; release any returned ref.
+            unsafe {
+                let st = handle::ObReferenceObjectByHandle(
+                    h,
+                    access,
+                    ty,
+                    KERNEL_MODE,
+                    &raw mut obj,
+                    core::ptr::null_mut(),
+                );
+                if !obj.is_null() {
+                    object::dereference(obj.cast());
+                }
+                st
+            }
+        };
+    for h in [
+        Handle::CURRENT_PROCESS_TOKEN,
+        Handle::CURRENT_THREAD_TOKEN,
+        Handle::CURRENT_EFFECTIVE_TOKEN,
+    ] {
+        if try_ref(h, 0, core::ptr::null()) != STATUS_INVALID_HANDLE {
+            return Err("untyped ObReferenceObjectByHandle accepted token pseudo-handle");
+        }
+        if try_ref(h, 0, &raw const object::EVENT_TYPE) != STATUS_INVALID_HANDLE {
+            return Err("non-token ObReferenceObjectByHandle did not return INVALID_HANDLE");
+        }
+    }
+    if try_ref(
+        Handle::CURRENT_PROCESS_TOKEN,
+        0x0008, // TOKEN_QUERY
+        &raw const object::TOKEN_TYPE,
+    ) != STATUS_SUCCESS
+    {
+        return Err("TOKEN_TYPE ObReferenceObjectByHandle rejected CURRENT_PROCESS_TOKEN");
+    }
+    Ok(())
 }
 
 /// This file's test groups, in the order they run.

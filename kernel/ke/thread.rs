@@ -187,6 +187,19 @@ unsafe impl ob::object::TypedBody for Thread {
     const TYPE: &'static ob::object::ObjectType = &ob::object::THREAD_TYPE;
 }
 
+crate::define_right!(Thread =>
+    pub struct ThreadTerminate = 0x0001;
+    pub struct ThreadSuspendResume = 0x0002;
+    pub struct ThreadAlert = 0x0004;
+    pub struct ThreadSetContext = 0x0010;
+    pub struct ThreadSetInformation = 0x0020;
+    pub struct ThreadSetThreadToken = 0x0080;
+    pub struct ThreadImpersonate = 0x0100;
+    pub struct ThreadDirectImpersonation = 0x0200;
+    pub struct ThreadSetLimitedInformation = 0x0400;
+    pub struct ThreadQueryAny = 0x0040 | 0x0800;
+);
+
 impl Thread {
     /// Atomic `WorkerFactory` back-reference slot cleared on user thread exit.
     #[inline]
@@ -537,34 +550,25 @@ pub(crate) unsafe fn set_previous_mode(mode: i8) -> i8 {
     }
 }
 
-/// SEH unwind callback that restores `KTHREAD.PreviousMode` if an exception
-/// unwinds past a [`with_kernel_previous_mode`] frame.
+/// Switch `KTHREAD.PreviousMode` to `KernelMode`, execute `work` behind an SEH
+/// [`drop_on_unwind`](super::seh::drop_on_unwind) frame, and restore the
+/// previous mode on both normal return and SEH unwind.
 ///
 /// # Safety
-/// `ctx` encodes the saved `KPROCESSOR_MODE` (`i8`) in its low byte.
-unsafe fn restore_previous_mode_unwind(ctx: *mut core::ffi::c_void) {
-    let saved = (ctx.addr() as u8) as i8;
-    // SAFETY: restoring the thread's prior `PreviousMode` on SEH unwind.
-    unsafe { set_previous_mode(saved) };
-}
-
-/// Switch `KTHREAD.PreviousMode` to `KernelMode`, execute `work` behind an SEH
-/// [`Guard::Undo`](super::seh::Guard::Undo) frame, and restore the previous mode
-/// on both normal return and SEH unwind.
-pub fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R {
-    // SAFETY: paired with restore below and via SEH undo frame.
+/// Caller must only execute trusted kernel-mode operations inside `work`;
+/// running untrusted user-supplied pointers or handles under `KernelMode`
+/// bypasses probe and handle-access checks.
+pub unsafe fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R {
+    struct RestoreMode(i8);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            // SAFETY: restoring the thread's prior `PreviousMode` on exit or unwind.
+            unsafe { set_previous_mode(self.0) };
+        }
+    }
+    // SAFETY: paired with `RestoreMode` drop on both normal return and SEH unwind.
     let saved = unsafe { set_previous_mode(nk_ntabi::io::KERNEL_MODE) };
-    // SAFETY: `restore_previous_mode_unwind` restores `saved` if SEH unwinds.
-    let result = unsafe {
-        super::seh::with_undo(
-            restore_previous_mode_unwind,
-            core::ptr::without_provenance_mut(usize::from(saved as u8)),
-            work,
-        )
-    };
-    // SAFETY: restoring the thread's prior `PreviousMode`.
-    unsafe { set_previous_mode(saved) };
-    result
+    super::seh::drop_on_unwind(RestoreMode(saved), |_| work())
 }
 
 /// [`ExGetPreviousMode`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exgetpreviousmode):
@@ -1451,6 +1455,13 @@ pub(crate) fn guard_leave() {
         // SAFETY: `me` is the live running `Thread` on this CPU.
         let prev = unsafe { (*me).live_guards.fetch_sub(1, Ordering::Relaxed) };
         debug_assert!(prev > 0, "Thread::live_guards underflow");
+        let new_depth = prev.saturating_sub(1);
+        // Clamp `unwind_covered` down to `new_depth` (mirroring
+        // `PerCpu::spin_guard_leave`), so dropping a covered guard early
+        // neither leaves `live < covered` nor lets a subsequent uncovered
+        // guard inherit the old baseline.
+        // SAFETY: `me` is the live running `Thread` on this CPU.
+        unsafe { (*me).unwind_covered.fetch_min(new_depth, Ordering::Relaxed) };
     }
 }
 
@@ -1617,7 +1628,7 @@ pub(crate) fn wait_for_alert_by_thread_id(
         super::wait::wait_as(
             Some((&raw mut (*me).tid_alert_event).cast()),
             due,
-            nk_ntabi::io::USER_MODE,
+            crate::svc::capture::PreviousMode::User,
             false,
         )
     };

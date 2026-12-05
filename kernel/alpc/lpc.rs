@@ -3,7 +3,7 @@
 //! `create_port_with_params`, `finish_accept_server_port`).
 
 use super::msg::{
-    SendMsg, capture_port_message, send_wait_receive_core, wait_for_inbox_message,
+    RecvTarget, SendMsg, capture_port_message, send_wait_receive_core, wait_for_inbox_message,
     write_port_message,
 };
 use super::port::{
@@ -11,15 +11,13 @@ use super::port::{
 };
 use super::{
     AlpcPort, KernelReplyOutcome, MAX_INLINE_MSG, PAGE_READWRITE, PORT_ALL_ACCESS, ReadyWake,
-    SECTION_MAP_READ, SECTION_MAP_WRITE, STATE, alpc_err, current_ids,
-    lookup_delivered_connect_port, open_port_handle, port_max_message_total,
+    STATE, alpc_err, current_ids, lookup_delivered_connect_port, port_max_message_total,
     record_delivered_sender, ref_port, release_handle_transfer, release_handle_transfers,
-    remove_delivered_sender,
+    remove_delivered_sender, reserve_port_handle,
 };
 use crate::mm::view;
 use crate::ob::object::ObRef;
 use crate::ob::{handle, object};
-use crate::ps;
 use crate::svc::capture::{
     Requestor, UserIn, UserInOut, UserInOutBuf, UserMsgOut, UserOut, UserSelfDelimited, UserVa,
 };
@@ -92,55 +90,32 @@ fn connect_port_inner(
     // caller's address space and hand the referenced section to `connect_core`
     // so it is owned directly by the new client communication port.
     let (pv_opt, client_view_out) = client_view.read_opt_for_write()?;
-    let mut mapped_view: Option<(PORT_VIEW, usize)> = None;
+    let mut mapped_view: Option<(PORT_VIEW, view::PendingProcessView)> = None;
     let mut client_section: Option<(ObRef, u64, usize)> = None;
     if let Some(mut pv) = pv_opt
         && !pv.SectionHandle.is_null()
         && pv.ViewSize > 0
     {
-        let (sec_ref, _) = handle::reference_typed::<crate::mm::section::Section>(
-            nk_ntabi::ob::Handle::from_raw(pv.SectionHandle),
-            SECTION_MAP_READ | SECTION_MAP_WRITE,
-            rq.handle_mode(),
-        )?;
-        let cur_proc = ps::process::PsGetCurrentProcess();
-        // SAFETY: current process is live.
-        let Some(space) = (unsafe { ps::process::address_space(cur_proc) }) else {
-            return Err(STATUS_INVALID_HANDLE);
-        };
+        let sec_ref = handle::lookup::<
+            crate::mm::section::Section,
+            crate::mm::section::SectionMapReadWrite,
+        >(nk_ntabi::ob::Handle::from_raw(pv.SectionHandle), rq)?
+        .into_inner();
         let sec_offset = u64::from(pv.SectionOffset);
-        // SAFETY: `sec_ref` is a live `SECTION_TYPE` object.
-        let (cbase, csize, _) = unsafe {
-            view::map_view_in_space(
-                sec_ref.as_ptr(),
-                space,
-                0,
-                sec_offset,
-                pv.ViewSize as u64,
-                0,
-                PAGE_READWRITE,
-                nk_mm::vad::USER_PROBE_VA,
-            )
-        }?;
-        let cbase_usize = usize::try_from(cbase).map_err(|_| STATUS_INVALID_PARAMETER)?;
-        let csize_usize = usize::try_from(csize).map_err(|_| STATUS_INVALID_PARAMETER)?;
-        pv.ViewBase = core::ptr::with_exposed_provenance_mut(cbase_usize);
-        pv.ViewSize = csize_usize;
-        mapped_view = Some((pv, cbase_usize));
+        let pending_view = view::map_view_in_current_pending(
+            &sec_ref,
+            sec_offset,
+            pv.ViewSize as u64,
+            PAGE_READWRITE,
+        )?;
+        pv.ViewBase = super::attr::pending_view_ptr(&pending_view);
+        pv.ViewSize = pending_view.size();
+        let csize_usize = pending_view.size();
+        mapped_view = Some((pv, pending_view));
         client_section = Some((sec_ref.into_untyped(), sec_offset, csize_usize));
     }
 
-    let unmap_client_view = |mapped: Option<(PORT_VIEW, usize)>| {
-        if let Some((_, cbase)) = mapped {
-            let _ = crate::mm::view::unmap_view_of_section(
-                rq,
-                nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                UserVa::from_usize(cbase),
-            );
-        }
-    };
-
-    let connected = match connect_core(
+    let connected = connect_core(
         rq,
         ConnectRequest {
             root: core::ptr::null_mut(),
@@ -162,17 +137,11 @@ fn connect_port_inner(
                 None => super::port::ServerIdentityCheck::None,
             },
         },
-    ) {
-        Ok(c) => c,
-        Err(st) => {
-            unmap_client_view(mapped_view);
-            return Err(st);
-        }
-    };
+    )?;
 
     match connected.outcome {
         Some(KernelReplyOutcome::Accepted { payload, .. }) => {
-            if let (Some((mut pv, _)), Some(sec_id)) = (mapped_view, connected.client_sec_id) {
+            if let (Some((pv, _)), Some(sec_id)) = (mapped_view.as_mut(), connected.client_sec_id) {
                 let remote_base = STATE
                     .read()
                     .engine
@@ -181,7 +150,7 @@ fn connect_port_inner(
                     .map_or(0u64, |s| s.remote_view_base);
                 let remote_usize = usize::try_from(remote_base).unwrap_or(0);
                 pv.ViewRemoteBase = core::ptr::with_exposed_provenance_mut(remote_usize);
-                let _ = client_view_out.write(pv);
+                let _ = client_view_out.write(*pv);
             }
             if let Some(ref mut out) = conn_info_out {
                 let copy = payload.len().min(conn_len);
@@ -200,32 +169,16 @@ fn connect_port_inner(
                     .unwrap_or(4096);
                 let _ = max_message_length.write(max_l);
             }
-            let h = match open_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, 0) {
-                Ok(h) => h,
-                Err(st) => {
-                    unmap_client_view(mapped_view);
-                    return Err(st);
-                }
-            };
-            if let Err(st) = port_handle.write(h) {
-                let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-                unmap_client_view(mapped_view);
-                return Err(st);
+            let pending = reserve_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, 0)?;
+            pending.publish_to(port_handle)?;
+            if let Some((_, pending_view)) = mapped_view {
+                let _ = pending_view.commit();
             }
             Ok(STATUS_SUCCESS)
         }
-        Some(KernelReplyOutcome::Refused { .. }) => {
-            unmap_client_view(mapped_view);
-            Err(STATUS_PORT_CONNECTION_REFUSED)
-        }
-        Some(KernelReplyOutcome::Canceled) => {
-            unmap_client_view(mapped_view);
-            Err(STATUS_CANCELLED)
-        }
-        _ => {
-            unmap_client_view(mapped_view);
-            Err(STATUS_PORT_DISCONNECTED)
-        }
+        Some(KernelReplyOutcome::Refused { .. }) => Err(STATUS_PORT_CONNECTION_REFUSED),
+        Some(KernelReplyOutcome::Canceled) => Err(STATUS_CANCELLED),
+        _ => Err(STATUS_PORT_DISCONNECTED),
     }
 }
 
@@ -261,8 +214,7 @@ pub(crate) fn request_wait_reply_port<'s>(
         ALPC_MSGFLG_SYNC_REQUEST | ALPC_MSGFLG_LPC_MODE,
         SendMsg::In(request_message),
         UserInOut::null(rq),
-        reply_message,
-        UserInOut::null(rq),
+        RecvTarget::User(reply_message, UserInOut::null(rq)),
         UserInOut::null(rq),
         UserIn::null(rq),
         UserOut::null(rq),
@@ -310,8 +262,7 @@ pub(crate) fn reply_wait_receive_port_ex<'s>(
         flags,
         SendMsg::In(reply_message),
         UserInOut::null(rq),
-        receive_message,
-        UserInOut::null(rq),
+        RecvTarget::User(receive_message, UserInOut::null(rq)),
         UserInOut::null(rq),
         timeout,
         port_context,
@@ -480,8 +431,7 @@ pub unsafe extern "C" fn LpcRequestPort(
         ALPC_MSGFLG_LPC_MODE,
         SendMsg::In(req),
         UserInOut::null(&rq),
-        UserMsgOut::null(&rq),
-        UserInOut::null(&rq),
+        RecvTarget::User(UserMsgOut::null(&rq), UserInOut::null(&rq)),
         UserInOut::null(&rq),
         UserIn::null(&rq),
         UserOut::null(&rq),
@@ -533,8 +483,7 @@ pub unsafe extern "C" fn LpcSendWaitReceivePort(
         flags | ALPC_MSGFLG_LPC_MODE,
         SendMsg::In(send),
         UserInOut::null(&rq),
-        recv,
-        blen,
+        RecvTarget::User(recv, blen),
         UserInOut::null(&rq),
         to,
         UserOut::null(&rq),
@@ -578,8 +527,7 @@ pub(crate) fn reply_port<'s>(
         ALPC_MSGFLG_LPC_MODE,
         SendMsg::In(reply_message),
         UserInOut::null(rq),
-        UserMsgOut::null(rq),
-        UserInOut::null(rq),
+        RecvTarget::User(UserMsgOut::null(rq), UserInOut::null(rq)),
         UserInOut::null(rq),
         UserIn::null(rq),
         UserOut::null(rq),

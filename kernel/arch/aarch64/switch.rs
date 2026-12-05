@@ -44,11 +44,30 @@ nk_context_switch:
     .seh_endprologue
     mrs x9, fpcr
     str x9, [sp, #160]
+    // Store `1` in [sp, #168] iff PAN is enabled in hardware and currently clear
+    // (driver-role call); `0` (including on fresh threads) restores `PAN = 1`.
+    mov x10, #0
+    adrp x11, NK_PAN_ENABLED
+    ldrb w11, [x11, :lo12:NK_PAN_ENABLED]
+    cbz w11, 1f
+    mrs x9, s3_0_c4_c2_3
+    tbnz x9, #22, 1f
+    mov x10, #1
+1:
+    str x10, [sp, #168]
     mov x9, sp
     str x9, [x0]
     mov sp, x1
     ldr x9, [sp, #160]
     msr fpcr, x9
+    cbz w11, 3f
+    ldr x10, [sp, #168]
+    cbnz x10, 2f
+    .inst 0xd500419f
+    b 3f
+2:
+    .inst 0xd500409f
+3:
     .seh_startepilogue
     ldp x19, x20, [sp, #0]
     .seh_save_regp x19, 0

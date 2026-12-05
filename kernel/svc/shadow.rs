@@ -174,18 +174,40 @@ impl ShadowCall {
             node: &raw mut node,
         });
         // Wrap both GUI-thread conversion and Win32k dispatch in
-        // `seh::system_service` so an unhandled kernel exception stops at the
-        // syscall boundary with `SYSTEM_SERVICE_EXCEPTION` instead of walking past
-        // `nk_syscall_entry` into the user `KTRAP_FRAME`.
+        // `seh::system_service` + `seh::call` so an unhandled kernel exception
+        // stops at the syscall boundary with `SYSTEM_SERVICE_EXCEPTION` and
+        // `win32k.sys` runs with driver-boundary SMAP/PAN (`AC=1` / `PAN=0`).
+        /// # Safety
+        /// `args` must point to a live `[usize; MAX_SYSCALL_ARGS]` array and
+        /// `handler` must be a valid Win32k service entry with `stack_args <= MAX_STACK_ARGS`.
+        unsafe extern "C" fn shadow_trampoline(
+            handler: usize,
+            stack_args: usize,
+            args: *const [usize; MAX_SYSCALL_ARGS],
+        ) -> usize {
+            // SAFETY: per caller contract above.
+            unsafe { call_win32_service(handler, stack_args as u8, &*args) }
+        }
         let ret = crate::ke::seh::system_service(|| {
             let conv = crate::ps::win32::ensure_gui_thread();
             if !nt_success(conv) {
                 return conv as u32 as usize;
             }
-            // SAFETY: `entry.handler` is a registered C-ABI Win32k service function
-            // expecting `4 + entry.stack_args` pointer-sized arguments; the table
+            // SAFETY: `shadow_trampoline` runs inside `nk_guarded_call` so
+            // `win32k.sys` executes at the driver SEH/SMAP boundary; the table
             // remains pinned until this call returns or the thread exits.
-            unsafe { call_win32_service(entry.handler, entry.stack_args, args) }
+            unsafe {
+                crate::ke::seh::call(
+                    shadow_trampoline as *const () as usize,
+                    [
+                        entry.handler,
+                        usize::from(entry.stack_args),
+                        core::ptr::from_ref(args) as usize,
+                        0,
+                    ],
+                    &crate::ke::seh::Guard::Nothing,
+                )
+            }
         });
         let _ = nr;
         ret

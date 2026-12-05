@@ -174,8 +174,6 @@ pub(crate) fn shutdown_system(rq: &Requestor<'_>, action: u32) -> Result<NTSTATU
     Ok(STATUS_SUCCESS)
 }
 
-pub use crate::svc::nt::NtShutdownSystem;
-
 /// `NtRaiseHardError`: native-subsystem hard-error notification (no CSRSS
 /// hard-error port exists, so returns `ResponseNotHandled = 6`).
 #[allow(clippy::too_many_arguments)]

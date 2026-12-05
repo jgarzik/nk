@@ -64,21 +64,29 @@ unsafe extern "C" fn nk_cc_copy_read_ex(
     length: u32,
     context: *mut Context,
 ) -> u8 {
-    // SAFETY: per the contract.
-    unsafe {
-        let wait = fourth_argument(&*context) as u8 != 0;
-        let buffer = stack_argument(&*context, 4) as *mut u8;
-        let iosb = stack_argument(&*context, 5) as *mut IO_STATUS_BLOCK;
-        let r = copy_read(file, offset.read_unaligned() as u64, length, wait, buffer);
-        let done = or_raise(context, r);
-        if done {
+    // SAFETY: `context` and `offset` are valid per `nk_with_caller_context` / `CcCopyReadEx`.
+    let (wait, buffer, iosb, off) = unsafe {
+        (
+            fourth_argument(&*context) as u8 != 0,
+            stack_argument(&*context, 4) as *mut u8,
+            stack_argument(&*context, 5) as *mut IO_STATUS_BLOCK,
+            offset.read_unaligned() as u64,
+        )
+    };
+    // SAFETY: per `CcCopyReadEx` caller contract.
+    let r = unsafe { copy_read(file, off, length, wait, buffer) };
+    // SAFETY: `context` is the caller's live frame from `nk_with_caller_context`.
+    let done = unsafe { or_raise(context, r) };
+    if done {
+        // SAFETY: `iosb` is writable per `CcCopyReadEx` caller contract.
+        unsafe {
             iosb.write(IO_STATUS_BLOCK {
                 Status: STATUS_SUCCESS,
                 Information: length as usize,
             });
         }
-        u8::from(done)
     }
+    u8::from(done)
 }
 
 /// `PCC_ASYNC_COPY_READ_COMPLETION_CALLBACK`.
@@ -159,6 +167,25 @@ pub unsafe extern "C" fn CcCopyWriteWontFlush(
     unsafe { super::throttle::CcCanIWrite(file, length, 0, 0) }
 }
 
+/// Validated caller buffer for a cache copy operation: either a full
+/// [`user::UserRange`] validated up front (so multi-chunk copies cannot cross
+/// `USER_PROBE_ADDRESS` into the kernel path) or a non-wrapping kernel range.
+#[derive(Clone, Copy)]
+enum CopyBuf {
+    User(user::UserRange),
+    Kernel,
+}
+
+impl CopyBuf {
+    fn validate(addr: usize, len: usize) -> Option<Self> {
+        if (addr as u64) < user::SYSTEM_RANGE_START {
+            user::UserRange::new(addr, len).map(Self::User)
+        } else {
+            addr.checked_add(len).map(|_| Self::Kernel)
+        }
+    }
+}
+
 /// `CcCopyReadEx`'s work.
 ///
 /// # Safety
@@ -186,6 +213,8 @@ pub unsafe fn copy_read(
     if buffer.is_null() {
         return Err(STATUS_INVALID_USER_BUFFER);
     }
+    let copy_buf =
+        CopyBuf::validate(buffer.addr(), length as usize).ok_or(STATUS_INVALID_USER_BUFFER)?;
     let done = each_view(scm, offset, u64::from(length), wait, |v, at, part| {
         let mode = if wait {
             Resident::FaultIn
@@ -195,16 +224,28 @@ pub unsafe fn copy_read(
         if !cache::make_resident(v.va, part as usize, mode).map_err(io_status)? {
             return Ok(false);
         }
-        // SAFETY: the view's bytes are resident; the caller's buffer is
-        // checked by the copy, whose faults are an error.
-        unsafe {
-            user::copy(
-                buffer.add((at - offset) as usize),
-                v.va as *const u8,
-                part as usize,
-            )
+        let chunk_off = (at - offset) as usize;
+        let len = part as usize;
+        match copy_buf {
+            CopyBuf::User(full) => {
+                let range = full
+                    .subrange(chunk_off, len)
+                    .ok_or(STATUS_INVALID_USER_BUFFER)?;
+                // SAFETY: the cache view's bytes are resident; `range` is validated.
+                unsafe { user::copy_to_user_raw(range, v.va as *const u8) }
+                    .map_err(|_| STATUS_INVALID_USER_BUFFER)?;
+            }
+            CopyBuf::Kernel => {
+                // SAFETY: validated non-wrapping kernel-mode caller buffer and resident cache view.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        v.va as *const u8,
+                        buffer.wrapping_add(chunk_off),
+                        len,
+                    )
+                };
+            }
         }
-        .map_err(|_| STATUS_INVALID_USER_BUFFER)?;
         Ok(true)
     })?;
     if done {
@@ -293,13 +334,19 @@ pub unsafe fn copy_write(
             return Ok(false);
         }
     }
+    let copy_buf = if length == 0 {
+        None
+    } else {
+        Some(CopyBuf::validate(buffer.addr(), length as usize).ok_or(STATUS_INVALID_USER_BUFFER)?)
+    };
     let done = each_view(scm, offset, u64::from(length), wait, |v, at, part| {
         let mut p = at;
         while p < at + part {
             let page_start = p & !(page - 1);
             let stop = (page_start + page).min(at + part);
             let va = v.va + (p - at) as usize;
-            let src = buffer.wrapping_add((p - offset) as usize);
+            let chunk_off = (p - offset) as usize;
+            let src = buffer.wrapping_add(chunk_off);
             let whole = p == page_start && stop == page_start + page;
             if whole || page_start >= vdl {
                 // Record dirty before mutating the page so a source-buffer
@@ -328,9 +375,22 @@ pub unsafe fn copy_write(
                     return Ok(false);
                 }
                 set_dirty_in_mask(scm, p, stop - p)?;
-                // SAFETY: as above.
-                unsafe { user::copy(va as *mut u8, src, (stop - p) as usize) }
-                    .map_err(|_| STATUS_INVALID_USER_BUFFER)?;
+                let len = (stop - p) as usize;
+                match copy_buf {
+                    Some(CopyBuf::User(full)) => {
+                        let range = full
+                            .subrange(chunk_off, len)
+                            .ok_or(STATUS_INVALID_USER_BUFFER)?;
+                        // SAFETY: cache view is resident; `range` is validated.
+                        unsafe { user::copy_from_user_raw(va as *mut u8, range) }
+                            .map_err(|_| STATUS_INVALID_USER_BUFFER)?;
+                    }
+                    Some(CopyBuf::Kernel) => {
+                        // SAFETY: validated non-wrapping kernel-mode source buffer and resident cache view.
+                        unsafe { core::ptr::copy_nonoverlapping(src, va as *mut u8, len) };
+                    }
+                    None => {}
+                }
             }
             p = stop;
         }

@@ -1210,13 +1210,13 @@ unsafe fn check_or_break_impl(
             },
         ),
         |(break_irps, waiters_to_wake, _procs, sync_guard)| {
-            let to_complete = core::mem::take(break_irps);
-            if !to_complete.is_empty() {
+            if !break_irps.is_empty() {
+                let to_complete = core::mem::take(break_irps);
                 // SAFETY: claimed under `OPLOCK_LOCK`.
                 unsafe { finish_break_completions(to_complete) };
             }
-            let to_wake = core::mem::take(waiters_to_wake);
-            if !to_wake.is_empty() {
+            if !waiters_to_wake.is_empty() {
+                let to_wake = core::mem::take(waiters_to_wake);
                 // SAFETY: drained under `OPLOCK_LOCK`.
                 unsafe { wake_waiters(to_wake) };
             }

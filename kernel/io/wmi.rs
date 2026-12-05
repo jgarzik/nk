@@ -42,7 +42,7 @@ static WORKER: WorkItem = WorkItem(UnsafeCell::new(WORK_QUEUE_ITEM {
         Flink: core::ptr::null_mut(),
         Blink: core::ptr::null_mut(),
     },
-    WorkerRoutine: Some(send_registrations),
+    WorkerRoutine: crate::ke::seh::DriverFn::some(send_registrations),
     Parameter: core::ptr::null_mut(),
 }));
 
@@ -229,7 +229,7 @@ unsafe fn send(
             size as u64,
             buffer.addr() as u64,
         ];
-        (*location).CompletionRoutine = Some(completed);
+        (*location).CompletionRoutine = crate::ke::seh::DriverFn::some(completed);
         (*location).Context = done.cast();
         (*location).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
         // Nothing is owed if the routine does not return: beneath it is
@@ -489,7 +489,7 @@ unsafe fn send_query(
             size as u64,
             buffer.addr() as u64,
         ];
-        (*location).CompletionRoutine = Some(completed);
+        (*location).CompletionRoutine = crate::ke::seh::DriverFn::some(completed);
         (*location).Context = done.cast();
         (*location).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
         let returned = irp::call_driver(top, request, &Guard::Nothing);
@@ -551,14 +551,18 @@ pub unsafe extern "C" fn IoWMIHandleToInstanceName(
     if instance_name.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let Some(guid) = (unsafe { block_guid(data_block_object) }) else {
+    // SAFETY: per the contract; `IoWMIHandleToInstanceName` is a kernel DDI.
+    let (Some(guid), rq) = (unsafe {
+        (
+            block_guid(data_block_object),
+            crate::svc::capture::Requestor::kernel(),
+        )
+    }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let (file_ref, _) = match ob::handle::reference_typed::<FILE_OBJECT>(
+    let file_ref = match ob::handle::lookup::<FILE_OBJECT, ob::handle::NoAccess>(
         nk_ntabi::ob::Handle::from_u64(device_handle as u64),
-        0,
-        nk_ob::handles::Mode::Kernel,
+        &rq,
     ) {
         Ok(found) => found,
         Err(st) => return st,

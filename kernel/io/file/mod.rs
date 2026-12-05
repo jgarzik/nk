@@ -40,11 +40,11 @@ use crate::ke;
 use crate::mm::user;
 use crate::ob::object::ObRef;
 use crate::ob::{handle, object};
+use crate::svc::capture::{PreviousMode, Requestor};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
-use nk_ob::handles::Mode;
 
 /// What a request came back with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,16 +126,16 @@ pub unsafe fn related_device(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJECT {
     }
 }
 
-/// Atomically set `bits` in `(*file).Flags`.
+/// Atomically set `bits` in `(*file).Flags`, returning the previous flags value.
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT`.
 #[inline]
-pub unsafe fn set_file_flags(file: *mut FILE_OBJECT, bits: u32) {
+pub unsafe fn set_file_flags(file: *mut FILE_OBJECT, bits: u32) -> u32 {
     // SAFETY: per the contract; `Flags` is a 4-byte aligned `u32` field.
     unsafe {
         core::sync::atomic::AtomicU32::from_ptr(&raw mut (*file).Flags)
-            .fetch_or(bits, core::sync::atomic::Ordering::AcqRel);
+            .fetch_or(bits, core::sync::atomic::Ordering::AcqRel)
     }
 }
 
@@ -283,11 +283,14 @@ pub unsafe fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {
     }
 }
 
-/// The open file `handle` names, with a reference for a request to
-/// hold.
-pub(super) fn file_of(handle: u64) -> Result<*mut FILE_OBJECT, IoError> {
-    file_for(handle, KERNEL_MODE, Needs::All(0)).map(|(file, _)| file)
-}
+crate::define_right!(FILE_OBJECT =>
+    /// `FILE_READ_DATA` access right for [`crate::ob::handle::lookup`].
+    pub struct FileReadData = FILE_READ_DATA;
+    /// `FILE_WRITE_DATA` access right for [`crate::ob::handle::lookup`].
+    pub struct FileWriteData = FILE_WRITE_DATA;
+    /// `FILE_EXECUTE` access right for [`crate::ob::handle::lookup`].
+    pub struct FileExecute = 0x0020;
+);
 
 /// What a request made for user mode needs its handle to have been
 /// granted, as the system service that makes the request on Windows
@@ -378,41 +381,42 @@ pub fn control_needs(code: u32) -> Needs {
 /// granted access mask, checking `needs` for `UserMode` callers.
 pub fn reference_file_for_io(
     handle: u64,
-    mode: i8,
+    rq: &Requestor<'_>,
     needs: Needs,
 ) -> Result<(ObRef<FILE_OBJECT>, u32), NTSTATUS> {
-    let (hmode, all) = match (mode, needs) {
-        (KERNEL_MODE, _) => (Mode::Kernel, 0),
-        (_, Needs::All(mask)) => (Mode::User, mask),
-        (_, Needs::Any(_) | Needs::Write) => (Mode::User, 0),
-    };
-    let (body, information) =
-        handle::reference_typed::<FILE_OBJECT>(nk_ntabi::ob::Handle::from_u64(handle), all, hmode)?;
-    // SAFETY: an open file, referenced just above.
-    let flags = unsafe { (*body.as_ptr()).Flags };
-    if hmode == Mode::User {
+    let granted = handle::lookup::<FILE_OBJECT, handle::NoAccess>(
+        nk_ntabi::ob::Handle::from_u64(handle),
+        rq,
+    )?;
+    let mask = granted.granted_access();
+    // SAFETY: `granted` holds a live OB reference to `FILE_OBJECT`.
+    let flags = unsafe { (*granted.as_ptr()).Flags };
+    if rq.is_user() {
         match needs {
-            Needs::Write if !may_write(information.granted, flags) => {
+            Needs::All(req) if (mask & req) != req => {
                 return Err(STATUS_ACCESS_DENIED);
             }
-            Needs::Any(mask) if mask != 0 && (information.granted & mask) == 0 => {
+            Needs::Write if !may_write(mask, flags) => {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+            Needs::Any(req) if req != 0 && (mask & req) == 0 => {
                 return Err(STATUS_ACCESS_DENIED);
             }
             _ => {}
         }
     }
-    Ok((body, information.granted))
+    Ok((granted.into_inner(), mask))
 }
 
 /// The open file `handle` names, with a reference and its granted access
-/// mask, for a request made on behalf of `mode` that needs `needs` of the
+/// mask, for a request made on behalf of `rq` that needs `needs` of the
 /// handle. User mode's handle without it is refused: `STATUS_ACCESS_DENIED`.
 pub(super) fn file_for(
     handle: u64,
-    mode: i8,
+    rq: &Requestor<'_>,
     needs: Needs,
 ) -> Result<(*mut FILE_OBJECT, u32), IoError> {
-    let (body, granted) = reference_file_for_io(handle, mode, needs).map_err(IoError::Handle)?;
+    let (body, granted) = reference_file_for_io(handle, rq, needs).map_err(IoError::Handle)?;
     Ok((body.into_typed_raw(), granted))
 }
 
@@ -422,8 +426,8 @@ pub(super) fn file_for(
 /// `mm::user::copy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Buffer {
-    ptr: *mut u8,
-    len: usize,
+    pub(super) ptr: *mut u8,
+    pub(super) len: usize,
 }
 
 impl Buffer {
@@ -434,7 +438,7 @@ impl Buffer {
     };
 
     /// Construct from a read-only kernel slice. An empty slice is no buffer.
-    pub(crate) fn of(bytes: &[u8]) -> Self {
+    pub(in crate::io) fn of(bytes: &[u8]) -> Self {
         if bytes.is_empty() {
             Self::NONE
         } else {
@@ -446,7 +450,7 @@ impl Buffer {
     }
 
     /// Construct from a writable kernel slice, preserving mutable provenance.
-    pub(crate) fn of_mut(bytes: &mut [u8]) -> Self {
+    pub(in crate::io) fn of_mut(bytes: &mut [u8]) -> Self {
         if bytes.is_empty() {
             Self::NONE
         } else {
@@ -459,28 +463,23 @@ impl Buffer {
 
     /// Construct from a length-bounded [`UserInBuf`](crate::svc::capture::UserInBuf),
     /// deriving both pointer and length from the wrapper.
-    pub(crate) fn from_user_in(buf: crate::svc::capture::UserInBuf<'_>) -> Result<Self, NTSTATUS> {
+    pub(in crate::io) fn from_user_in(
+        buf: crate::svc::capture::UserInBuf<'_>,
+    ) -> Result<Self, NTSTATUS> {
         let (ptr, len) = buf.into_raw_parts()?;
-        // SAFETY: `UserInBuf` upholds the kernel/user contract for `[ptr, ptr + len)`.
-        Ok(unsafe { Self::from_raw(ptr.cast_mut(), len) })
+        Ok(Self {
+            ptr: ptr.cast_mut(),
+            len,
+        })
     }
 
     /// Construct from a length-bounded [`UserOutBuf`](crate::svc::capture::UserOutBuf),
     /// deriving both pointer and length from the wrapper.
-    pub(crate) fn from_user_out(
+    pub(in crate::io) fn from_user_out(
         buf: crate::svc::capture::UserOutBuf<'_>,
     ) -> Result<Self, NTSTATUS> {
         let (ptr, len) = buf.into_raw_parts()?;
-        // SAFETY: `UserOutBuf` upholds the kernel/user contract for `[ptr, ptr + len)`.
-        Ok(unsafe { Self::from_raw(ptr, len) })
-    }
-
-    /// Construct from a raw pointer and byte length (internal kernel/driver paths).
-    ///
-    /// # Safety
-    /// For `KernelMode`, `ptr` must be null or valid for `len` bytes.
-    pub(crate) unsafe fn from_raw(ptr: *mut u8, len: usize) -> Self {
-        Self { ptr, len }
+        Ok(Self { ptr, len })
     }
 
     /// Numeric address of the buffer (`0` when absent).
@@ -509,18 +508,16 @@ pub(super) const REFUSED: IoError = IoError::Refused(STATUS_ACCESS_VIOLATION);
 /// Probe a user-mode requestor's buffer for reading: it lies in the
 /// user range. Nothing is touched (`ProbeForRead`).
 pub(super) fn probe_read(buffer: Buffer) -> Result<(), IoError> {
-    if user::in_range(buffer.addr(), buffer.len) {
-        Ok(())
-    } else {
-        Err(REFUSED)
-    }
+    user::UserRange::new(buffer.addr(), buffer.len)
+        .map(|_| ())
+        .ok_or(REFUSED)
 }
 
 /// Probe a user-mode requestor's buffer for writing: it lies in the
 /// user range and every page of it can be written (`ProbeForWrite`).
 pub(super) fn probe_write(buffer: Buffer) -> Result<(), IoError> {
-    probe_read(buffer)?;
-    user::probe_pages(buffer.addr(), buffer.len).map_err(|_| REFUSED)
+    let range = user::UserRange::new(buffer.addr(), buffer.len).ok_or(REFUSED)?;
+    user::probe_range(range).map_err(|_| REFUSED)
 }
 
 /// Copy a requestor's bytes into a system buffer: plainly from kernel
@@ -528,15 +525,19 @@ pub(super) fn probe_write(buffer: Buffer) -> Result<(), IoError> {
 ///
 /// # Safety
 /// `system` has room for the buffer; a kernel-mode buffer is valid.
-pub(super) unsafe fn copy_in(system: *mut u8, buffer: Buffer, mode: i8) -> Result<(), IoError> {
-    // SAFETY: per the contract; a user buffer has been probed.
-    unsafe {
-        if mode == KERNEL_MODE {
-            core::ptr::copy_nonoverlapping(buffer.ptr(), system, buffer.len);
-            Ok(())
-        } else {
-            user::copy(system, buffer.ptr(), buffer.len).map_err(|_| REFUSED)
-        }
+pub(super) unsafe fn copy_in(
+    system: *mut u8,
+    buffer: Buffer,
+    mode: PreviousMode,
+) -> Result<(), IoError> {
+    if mode.is_kernel() {
+        // SAFETY: `system` and kernel `buffer` are valid for `buffer.len` bytes.
+        unsafe { core::ptr::copy_nonoverlapping(buffer.ptr(), system, buffer.len) };
+        Ok(())
+    } else {
+        let range = user::UserRange::new(buffer.addr(), buffer.len).ok_or(REFUSED)?;
+        // SAFETY: `system` has room for `buffer.len` bytes and `range` is validated.
+        unsafe { user::copy_from_user_raw(system, range) }.map_err(|_| REFUSED)
     }
 }
 
@@ -550,7 +551,7 @@ pub(super) unsafe fn copy_in(system: *mut u8, buffer: Buffer, mode: i8) -> Resul
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT` the caller holds a reference to.
-pub unsafe fn acquire_file_lock(file: *mut FILE_OBJECT, mode: i8) -> NTSTATUS {
+pub unsafe fn acquire_file_lock(file: *mut FILE_OBJECT, mode: PreviousMode) -> NTSTATUS {
     use core::sync::atomic::{AtomicU32, Ordering};
     // SAFETY: per the contract; `Busy`, `Waiters`, and `Lock` are fields of `FILE_OBJECT`.
     unsafe {
@@ -648,7 +649,7 @@ unsafe fn create_stream_file_object(
                             handle as usize,
                         ));
                     } else {
-                        close(handle);
+                        close_kernel_handle(handle);
                     }
                 }
                 Err(_) => {
@@ -719,88 +720,40 @@ pub unsafe extern "C" fn IoCreateStreamFileObjectLite(
     unsafe { create_stream_file_object(file, device, true, core::ptr::null_mut()) }
 }
 
-/// Read an entire file from the NT namespace (e.g. `\SystemRoot\System32\ntdll.dll`),
-/// bounded to 64 MiB, using `KernelMode` access checks.
-pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, NTSTATUS> {
-    read_file_bytes_as(path, KERNEL_MODE)
-}
-
-/// Read an entire file from the NT namespace using `requestor_mode` for object
+/// Read an entire file from the NT namespace using `rq` for object
 /// namespace and file-system/device DACL enforcement, keeping the
 /// internal handle strictly kernel-only so user mode cannot close or hijack it.
-pub fn read_file_bytes_as(path: &str, requestor_mode: i8) -> Result<Vec<u8>, NTSTATUS> {
+pub fn read_file_bytes_as(path: &str, rq: &Requestor<'_>) -> Result<Vec<u8>, NTSTATUS> {
     const GENERIC_READ_SYNC: u32 = 0x8010_0000;
     const SHARE_READ_WRITE: u32 = 0x3;
     let req = OpenRequest {
         desired_access: GENERIC_READ_SYNC,
         share_access: SHARE_READ_WRITE,
-        requestor_mode,
         ..OpenRequest::new(path)
     };
-    let wide: Vec<u16> = path.encode_utf16().collect();
-    let (ob, granted, _) = parse::open_object_as(&req, &wide, &Extra::default())?;
-    // SAFETY: `ob` owns a live `FILE_OBJECT`; open a kernel-only handle so the
-    // read/query helpers run without exposing a transient user handle.
-    let handle = unsafe {
-        let file = ob.body().cast::<FILE_OBJECT>();
-        set_file_flags(file, FO_HANDLE_CREATED);
-        let res = handle::open_with(
-            ob.body(),
-            granted,
-            nk_ob::handles::Attributes::default(),
-            true,
-        );
-        if res.is_err() {
-            clear_file_flags(file, FO_HANDLE_CREATED);
-        }
-        drop(ob);
-        res
-    }?;
+    let (kf, _) = KernelFile::open(&req, rq)?;
     let mut std_info = [0u8; 24];
-    let q = query_information(handle, 5, &mut std_info);
-    if let Err(e) = q {
-        close(handle);
-        return Err(match e {
-            IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-            IoError::Handle(s) | IoError::Refused(s) => s,
-            IoError::NotCompleted { dispatch_status: s }
-            | IoError::StatusMismatch {
-                dispatch_status: s, ..
-            } => s,
-        });
-    }
+    kf.query_information(5, &mut std_info)
+        .map_err(IoError::status)?;
     let eof = i64::from_le_bytes(std_info[8..16].try_into().unwrap_or([0; 8]));
     if eof <= 0 || eof > 64 * 1024 * 1024 {
-        close(handle);
         return Err(STATUS_INVALID_IMAGE_FORMAT);
     }
     let total = eof as usize;
     let mut buf = Vec::new();
     if buf.try_reserve_exact(total).is_err() {
-        close(handle);
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     buf.resize(total, 0);
     let mut off = 0usize;
     while off < total {
         let chunk = (total - off).min(64 * 1024);
-        match read_at(handle, off as i64, &mut buf[off..off + chunk]) {
+        match kf.read_at(off as i64, &mut buf[off..off + chunk]) {
             Ok(r) if r.information > 0 => off += r.information,
             Ok(_) => break,
-            Err(e) => {
-                close(handle);
-                return Err(match e {
-                    IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-                    IoError::Handle(s) | IoError::Refused(s) => s,
-                    IoError::NotCompleted { dispatch_status: s }
-                    | IoError::StatusMismatch {
-                        dispatch_status: s, ..
-                    } => s,
-                });
-            }
+            Err(e) => return Err(e.status()),
         }
     }
-    close(handle);
     buf.truncate(off);
     Ok(buf)
 }

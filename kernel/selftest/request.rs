@@ -637,7 +637,7 @@ fn power() -> Result<u32, &'static str> {
         (*location).MajorFunction = IRP_MJ_POWER;
         (*location).MinorFunction = IRP_MN_SET_POWER;
         (*location).Parameters = parameters;
-        (*location).CompletionRoutine = Some(keep);
+        (*location).CompletionRoutine = crate::ke::seh::DriverFn::some(keep);
         (*location).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
         stack::clear_log();
         let status = irp::PoCallDriver(top.device(), request);

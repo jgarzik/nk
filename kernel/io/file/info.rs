@@ -12,6 +12,7 @@ use super::{
     setup_device_buffer, submit, system_buffer_as,
 };
 use crate::ob::object::{self, ObRef};
+use crate::svc::capture::{PreviousMode, Requestor, UserInBuf, UserOutBuf};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
@@ -36,9 +37,9 @@ pub unsafe fn query_information_object(
             0,
             IRP_MJ_QUERY_INFORMATION,
             |_| [u64::from(out.len as u32), u64::from(class), 0, 0],
-            KERNEL_MODE,
+            &Requestor::kernel(),
             |_, irp, _| {
-                system_buffer_as(irp, Buffer::NONE, out.len, KERNEL_MODE).map(|()| {
+                system_buffer_as(irp, Buffer::NONE, out.len, PreviousMode::Kernel).map(|()| {
                     if out.len != 0 {
                         (*irp).Flags |= IRP_INPUT_OPERATION;
                         (*irp).UserBuffer = out.ptr().cast();
@@ -70,41 +71,43 @@ pub unsafe fn set_information_object(
             0,
             IRP_MJ_SET_INFORMATION,
             |_| [u64::from(buf.len as u32), u64::from(class), 0, 0],
-            KERNEL_MODE,
-            |_, irp, _| system_buffer_as(irp, buf, 0, KERNEL_MODE),
+            &Requestor::kernel(),
+            |_, irp, _| system_buffer_as(irp, buf, 0, PreviousMode::Kernel),
         )
     }?
     .wait()
 }
 
-/// Set information `class` of the file to `input`
-/// (`IRP_MJ_SET_INFORMATION`, what `NtSetInformationFile` sends for the
-/// kernel), through a system buffer holding a copy of it. A rename gets
-/// no target file object: the new name is in the same directory, as
-/// Windows sends a rename whose name names no other directory.
-pub fn set_information(handle: u64, class: u32, input: &[u8]) -> Result<IoResult, IoError> {
+/// Set information `class` of a kernel-owned file to `input`
+/// (`IRP_MJ_SET_INFORMATION`), through a system buffer holding a copy of it.
+pub(super) fn set_information_kernel(
+    handle: u64,
+    class: u32,
+    input: &[u8],
+) -> Result<IoResult, IoError> {
     // SAFETY: `input` is a valid kernel slice borrowed until return.
-    unsafe { set_information_as(handle, class, Buffer::of(input), KERNEL_MODE) }
+    unsafe { set_information_as(handle, class, Buffer::of(input), &Requestor::kernel()) }
 }
 
-/// Mode-aware [`set_information`] on behalf of `mode`.
+/// Mode-aware `IRP_MJ_SET_INFORMATION` on behalf of `rq`.
 ///
 /// # Safety
-/// For `KERNEL_MODE`, `input` must be valid for its length until return.
+/// For `KernelMode`, `input` must be valid for its length until return.
 pub unsafe fn set_information_as(
     handle: u64,
     class: u32,
     input: Buffer,
-    mode: i8,
+    rq: &Requestor<'_>,
 ) -> Result<IoResult, IoError> {
     const FILE_SHARE_ALL: u32 = 0x0000_0007;
     const SL_OPEN_TARGET_DIRECTORY: u8 = 0x04;
+    let mode = rq.mode();
     let needed_access = set_file_info_access(class);
 
     // Resolve `handle` ONCE up front: both the cross-volume rename/link
     // validation and the final `IRP_MJ_SET_INFORMATION` dispatch operate on the
     // exact same referenced `FILE_OBJECT`, eliminating double-lookup TOCTOU.
-    let (src_file, granted) = file_for(handle, mode, Needs::All(needed_access))?;
+    let (src_file, granted) = file_for(handle, rq, Needs::All(needed_access))?;
     // SAFETY: `file_for` returned one live OB reference on `src_file`.
     let src_ob = unsafe { ObRef::adopt(src_file.cast()) };
 
@@ -125,8 +128,10 @@ pub unsafe fn set_information_as(
             return Err(IoError::Refused(STATUS_INFO_LENGTH_MISMATCH));
         }
         // SAFETY: fault-protected capture of `FILE_RENAME_INFORMATION`.
-        let cap = unsafe { crate::svc::capture::capture_bytes(input.ptr(), input.len, mode) }
-            .map_err(IoError::Refused)?;
+        let cap = unsafe {
+            crate::svc::capture::UserInBuf::new_result(input.ptr(), Ok(input.len), rq).capture_all()
+        }
+        .map_err(IoError::Refused)?;
         let replace = if matches!(class, 10 | 11) {
             cap[0] != 0
         } else {
@@ -159,13 +164,13 @@ pub unsafe fn set_information_as(
                 create_options: 0,
                 disposition: 1, // FILE_OPEN
                 kind: Kind::File,
-                requestor_mode: mode,
             };
             let extra = Extra {
                 location_flags: SL_OPEN_TARGET_DIRECTORY,
                 ..Extra::default()
             };
-            let (ob, _, _) = open_object_as(&req, &fname_u16, &extra).map_err(IoError::Refused)?;
+            let (ob, _, _) =
+                open_object_as(&req, &fname_u16, &extra, rq).map_err(IoError::Refused)?;
             // Reject cross-device/cross-volume rename or hard-link targets
             // before sending `IRP_MJ_SET_INFORMATION` to the source filesystem.
             // SAFETY: `src_ob` and `ob` are live referenced `FILE_OBJECT`s.
@@ -184,7 +189,7 @@ pub unsafe fn set_information_as(
     }
 
     let (eff_buf, eff_mode) = match captured_rename.as_deref() {
-        Some(slice) => (Buffer::of(slice), KERNEL_MODE),
+        Some(slice) => (Buffer::of(slice), PreviousMode::Kernel),
         None => (input, mode),
     };
     // SAFETY: `src_ob.into_raw()` transfers our single reference to `send_referenced`;
@@ -203,9 +208,9 @@ pub unsafe fn set_information_as(
                     param3,
                 ]
             },
-            mode,
+            rq,
             |_, irp, _| {
-                if eff_mode != KERNEL_MODE {
+                if eff_mode.is_user() {
                     probe_read(eff_buf)?;
                 }
                 system_buffer_as(irp, eff_buf, 0, eff_mode)
@@ -220,35 +225,28 @@ pub unsafe fn set_information_as(
 #[allow(dead_code)]
 /// Query volume information `class` of the file into `output`
 /// (`IRP_MJ_QUERY_VOLUME_INFORMATION`, what `NtQueryVolumeInformationFile`
-/// sends): the driver writes a system buffer, copied back on completion.
-pub fn query_volume_information(
-    handle: u64,
-    class: u32,
-    output: &mut [u8],
-) -> Result<IoResult, IoError> {
-    query_volume_information_as(handle, class, Buffer::of_mut(output), KERNEL_MODE)
-}
-
-/// As [`query_volume_information`], on behalf of `mode`.
+/// sends), using the caller's scoped [`UserOutBuf`].
 pub fn query_volume_information_as(
     handle: u64,
     class: u32,
-    output: Buffer,
-    mode: i8,
+    mut output: UserOutBuf<'_>,
 ) -> Result<IoResult, IoError> {
+    let rq = output.requestor();
+    let mode = rq.mode();
     // `FileFsDeviceInformation` (class 4) is answered directly by the I/O
     // Manager from `FileObject->DeviceObject` without sending an IRP (e.g.
     // `conhost.exe` queries `FileFsDeviceInformation` on its inherited
     // `\Device\ConDrv\Server` handle to verify `FILE_DEVICE_CONSOLE = 0x50`).
     const FILE_FS_DEVICE_INFORMATION: u32 = 4;
     if class == FILE_FS_DEVICE_INFORMATION {
-        if output.len < 8 {
+        let len = output.len_checked().map_err(IoError::Refused)?;
+        if len < 8 {
             return Ok(IoResult {
                 status: STATUS_INFO_LENGTH_MISMATCH,
                 information: 0,
             });
         }
-        let (file, _) = file_for(handle, mode, Needs::All(0))?;
+        let (file, _) = file_for(handle, rq, Needs::All(0))?;
         // SAFETY: `file` is live and referenced by `file_for`; its
         // `DeviceObject` stays live while `file` is open.
         let (dev_type, chars) = unsafe {
@@ -262,10 +260,7 @@ pub fn query_volume_information_as(
             info
         };
         let payload = [dev_type, chars];
-        // SAFETY: `capture::write` probes and writes `output` per `mode`.
-        let wres =
-            unsafe { crate::svc::capture::write(output.ptr().cast::<[u32; 2]>(), payload, mode) };
-        if let Err(st) = wres {
+        if let Err(st) = output.write(payload) {
             return Err(IoError::Refused(st));
         }
         return Ok(IoResult {
@@ -273,24 +268,25 @@ pub fn query_volume_information_as(
             information: 8,
         });
     }
-    // SAFETY: user-mode buffer is probed before sending; kernel-mode buffer
-    // stays live until waited for here.
+    let out_buf = Buffer::from_user_out(output).map_err(IoError::Refused)?;
+    // SAFETY: `output` is a valid scoped `UserOutBuf` bound to `rq`; user-mode
+    // buffers are probed before sending and kernel buffers live until waited here.
     let pending = unsafe {
         send(
             handle,
             IRP_MJ_QUERY_VOLUME_INFORMATION,
-            |_| [u64::from(output.len as u32), u64::from(class), 0, 0],
-            mode,
+            |_| [u64::from(out_buf.len as u32), u64::from(class), 0, 0],
+            rq,
             Needs::All(query_volume_info_access(class)),
             |_, irp, _| {
-                if mode != KERNEL_MODE {
-                    probe_write(output)?;
+                if mode.is_user() {
+                    probe_write(out_buf)?;
                 }
-                system_buffer_as(irp, Buffer::NONE, output.len, mode).map(|()| {
-                    if output.len != 0 {
+                system_buffer_as(irp, Buffer::NONE, out_buf.len, mode).map(|()| {
+                    if out_buf.len != 0 {
                         (*irp).Flags |= IRP_INPUT_OPERATION;
-                        (*irp).UserBuffer = output.ptr().cast();
-                        irp::set_requestor_room(irp, output.len);
+                        (*irp).UserBuffer = out_buf.ptr().cast();
+                        irp::set_requestor_room(irp, out_buf.len);
                     }
                 })
             },
@@ -492,22 +488,25 @@ pub unsafe extern "C" fn IoCheckQuotaBufferValidity(
 pub fn set_volume_information_as(
     handle: u64,
     class: u32,
-    input: Buffer,
-    mode: i8,
+    input: UserInBuf<'_>,
 ) -> Result<IoResult, IoError> {
-    // SAFETY: user-mode buffer is probed and fault-safely copied via `system_buffer_as`.
+    let rq = input.requestor();
+    let mode = rq.mode();
+    let in_buf = Buffer::from_user_in(input).map_err(IoError::Refused)?;
+    // SAFETY: `input` is a valid scoped `UserInBuf` bound to `rq`; user-mode
+    // buffers are probed and fault-safely copied via `system_buffer_as`.
     let pending = unsafe {
         send(
             handle,
             IRP_MJ_SET_VOLUME_INFORMATION,
-            |_| [u64::from(input.len as u32), u64::from(class), 0, 0],
-            mode,
+            |_| [u64::from(in_buf.len as u32), u64::from(class), 0, 0],
+            rq,
             Needs::All(set_volume_info_access(class)),
             |_, irp, _| {
-                if mode != KERNEL_MODE {
-                    probe_read(input)?;
+                if mode.is_user() {
+                    probe_read(in_buf)?;
                 }
-                system_buffer_as(irp, input, input.len, mode)
+                system_buffer_as(irp, in_buf, in_buf.len, mode)
             },
         )
     };
@@ -518,14 +517,16 @@ pub fn set_volume_information_as(
 #[allow(clippy::too_many_arguments)]
 pub fn query_ea_as(
     handle: u64,
-    output: Buffer,
+    output: UserOutBuf<'_>,
     return_single_entry: bool,
     ea_list: Option<&[u8]>,
     ea_index: Option<u32>,
     restart_scan: bool,
-    mode: i8,
 ) -> Result<IoResult, IoError> {
     const FILE_READ_EA: u32 = 0x0008;
+    let rq = output.requestor();
+    let mode = rq.mode();
+    let out_buf = Buffer::from_user_out(output).map_err(IoError::Refused)?;
     let mut sl_flags = 0u8;
     if restart_scan {
         sl_flags |= SL_RESTART_SCAN;
@@ -538,26 +539,26 @@ pub fn query_ea_as(
     }
     let ea_list_ptr = ea_list.map_or(0usize, |s| s.as_ptr().addr());
     let ea_list_len = ea_list.map_or(0u32, |s| s.len() as u32);
-    // SAFETY: `ea_list` slice stays alive until `Pending::wait` completes.
+    // SAFETY: `ea_list` and `output` stay alive until `Pending::wait` completes.
     let pending = unsafe {
         send(
             handle,
             IRP_MJ_QUERY_EA,
             |_| {
                 [
-                    u64::from(output.len as u32),
+                    u64::from(out_buf.len as u32),
                     ea_list_ptr as u64,
                     u64::from(ea_list_len),
                     u64::from(ea_index.unwrap_or(0)),
                 ]
             },
-            mode,
+            rq,
             Needs::All(FILE_READ_EA),
             |_, irp, _| {
                 let next = irp::next_location(irp);
                 (*next).Flags = sl_flags;
                 let dev_flags = (*(*next).DeviceObject).Flags;
-                setup_device_buffer(irp, dev_flags, output, true, mode)
+                setup_device_buffer(irp, dev_flags, out_buf, true, mode)
             },
         )
     };
@@ -566,7 +567,7 @@ pub fn query_ea_as(
 
 /// Set extended attributes (`IRP_MJ_SET_EA`) using an already-captured and
 /// validated EA buffer (avoiding user-mode TOCTOU).
-pub fn set_ea_captured(handle: u64, data: &[u8], mode: i8) -> Result<IoResult, IoError> {
+pub fn set_ea_captured(handle: u64, data: &[u8], rq: &Requestor<'_>) -> Result<IoResult, IoError> {
     const FILE_WRITE_EA: u32 = 0x0010;
     let input = Buffer::of(data);
     // SAFETY: `data` is a live kernel slice owned by the caller across `wait`.
@@ -575,12 +576,12 @@ pub fn set_ea_captured(handle: u64, data: &[u8], mode: i8) -> Result<IoResult, I
             handle,
             IRP_MJ_SET_EA,
             |_| [u64::from(input.len as u32), 0, 0, 0],
-            mode,
+            rq,
             Needs::All(FILE_WRITE_EA),
             |_, irp, _| {
                 let next = irp::next_location(irp);
                 let dev_flags = (*(*next).DeviceObject).Flags;
-                setup_device_buffer(irp, dev_flags, input, false, KERNEL_MODE)
+                setup_device_buffer(irp, dev_flags, input, false, PreviousMode::Kernel)
             },
         )
     };
@@ -591,13 +592,15 @@ pub fn set_ea_captured(handle: u64, data: &[u8], mode: i8) -> Result<IoResult, I
 #[allow(clippy::too_many_arguments)]
 pub fn query_quota_as(
     handle: u64,
-    output: Buffer,
+    output: UserOutBuf<'_>,
     return_single_entry: bool,
     sid_list: Option<&[u8]>,
     start_sid: Option<&[u8]>,
     restart_scan: bool,
-    mode: i8,
 ) -> Result<IoResult, IoError> {
+    let rq = output.requestor();
+    let mode = rq.mode();
+    let out_buf = Buffer::from_user_out(output).map_err(IoError::Refused)?;
     let mut sl_flags = 0u8;
     if restart_scan {
         sl_flags |= SL_RESTART_SCAN;
@@ -608,26 +611,26 @@ pub fn query_quota_as(
     let sid_list_ptr = sid_list.map_or(0usize, |s| s.as_ptr().addr());
     let sid_list_len = sid_list.map_or(0u32, |s| s.len() as u32);
     let start_sid_ptr = start_sid.map_or(0usize, |s| s.as_ptr().addr());
-    // SAFETY: `sid_list` and `start_sid` stay live until `Pending::wait` completes.
+    // SAFETY: `sid_list`, `start_sid`, and `output` stay live until `Pending::wait` completes.
     let pending = unsafe {
         send(
             handle,
             IRP_MJ_QUERY_QUOTA,
             |_| {
                 [
-                    u64::from(output.len as u32),
+                    u64::from(out_buf.len as u32),
                     start_sid_ptr as u64,
                     sid_list_ptr as u64,
                     u64::from(sid_list_len),
                 ]
             },
-            mode,
+            rq,
             Needs::All(FILE_READ_DATA),
             |_, irp, _| {
                 let next = irp::next_location(irp);
                 (*next).Flags = sl_flags;
                 let dev_flags = (*(*next).DeviceObject).Flags;
-                setup_device_buffer(irp, dev_flags, output, true, mode)
+                setup_device_buffer(irp, dev_flags, out_buf, true, mode)
             },
         )
     };
@@ -636,7 +639,11 @@ pub fn query_quota_as(
 
 /// Set quota information (`IRP_MJ_SET_QUOTA`) using an already-captured and
 /// validated quota buffer (avoiding user-mode TOCTOU).
-pub fn set_quota_captured(handle: u64, data: &[u8], mode: i8) -> Result<IoResult, IoError> {
+pub fn set_quota_captured(
+    handle: u64,
+    data: &[u8],
+    rq: &Requestor<'_>,
+) -> Result<IoResult, IoError> {
     let input = Buffer::of(data);
     // SAFETY: `data` is a live kernel slice owned by the caller across `wait`.
     let pending = unsafe {
@@ -644,48 +651,22 @@ pub fn set_quota_captured(handle: u64, data: &[u8], mode: i8) -> Result<IoResult
             handle,
             IRP_MJ_SET_QUOTA,
             |_| [u64::from(input.len as u32), 0, 0, 0],
-            mode,
+            rq,
             Needs::All(FILE_WRITE_DATA),
             |_, irp, _| {
                 let next = irp::next_location(irp);
                 let dev_flags = (*(*next).DeviceObject).Flags;
-                setup_device_buffer(irp, dev_flags, input, false, KERNEL_MODE)
+                setup_device_buffer(irp, dev_flags, input, false, PreviousMode::Kernel)
             },
         )
     };
     refused(pending.and_then(Pending::wait))
 }
 
-/// Query directory entries (`IRP_MJ_DIRECTORY_CONTROL` / `IRP_MN_QUERY_DIRECTORY`).
-/// `file_name` is an optional UTF-16 wildcard pattern (e.g. `*` or `*.LOG`);
-/// `flags` is a bitmask of `SL_RESTART_SCAN`, `SL_RETURN_SINGLE_ENTRY`, `SL_INDEX_SPECIFIED`.
-#[allow(dead_code)]
-pub fn query_directory(
-    handle: u64,
-    class: u32,
-    file_name: Option<&[u16]>,
-    flags: u8,
-    file_index: u32,
-    output: &mut [u8],
-) -> Result<IoResult, IoError> {
-    // SAFETY: `output` is a valid kernel slice borrowed until return.
-    unsafe {
-        query_directory_as(
-            handle,
-            class,
-            file_name,
-            flags,
-            file_index,
-            Buffer::of_mut(output),
-            KERNEL_MODE,
-        )
-    }
-}
-
-/// Mode-aware [`query_directory`] on behalf of `mode`.
+/// Mode-aware `IRP_MJ_DIRECTORY_CONTROL` / `IRP_MN_QUERY_DIRECTORY` on behalf of `rq`.
 ///
 /// # Safety
-/// For `KERNEL_MODE`, `output` must be valid for its length until return.
+/// For `KernelMode`, `output` must be valid for its length until return.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn query_directory_as(
     handle: u64,
@@ -694,8 +675,9 @@ pub unsafe fn query_directory_as(
     flags: u8,
     file_index: u32,
     out_buf: Buffer,
-    mode: i8,
+    rq: &Requestor<'_>,
 ) -> Result<IoResult, IoError> {
+    let mode = rq.mode();
     let mut name_buf: Vec<u16> = match file_name {
         Some(s) => {
             let mut v = Vec::new();
@@ -731,7 +713,7 @@ pub unsafe fn query_directory_as(
                     u64::from(file_index),
                 ]
             },
-            mode,
+            rq,
             Needs::All(FILE_READ_DATA),
             |_, irp, _| {
                 let next = irp::next_location(irp);
@@ -745,35 +727,38 @@ pub unsafe fn query_directory_as(
     .wait()
 }
 
-/// Query information `class` of the file into `output`
-/// (`IRP_MJ_QUERY_INFORMATION`, what `NtQueryInformationFile` sends for
-/// the kernel): the driver writes a system buffer, copied back on
-/// completion.
-pub fn query_information(handle: u64, class: u32, output: &mut [u8]) -> Result<IoResult, IoError> {
+/// Query information `class` of a kernel-owned file into `output`
+/// (`IRP_MJ_QUERY_INFORMATION`).
+pub(super) fn query_information_kernel(
+    handle: u64,
+    class: u32,
+    output: &mut [u8],
+) -> Result<IoResult, IoError> {
     // SAFETY: `output` is a valid kernel slice borrowed until return.
-    unsafe { query_information_as(handle, class, Buffer::of_mut(output), KERNEL_MODE) }
+    unsafe { query_information_as(handle, class, Buffer::of_mut(output), &Requestor::kernel()) }
 }
 
-/// Mode-aware [`query_information`] on behalf of `mode`.
+/// Mode-aware `IRP_MJ_QUERY_INFORMATION` on behalf of `rq`.
 ///
 /// # Safety
-/// For `KERNEL_MODE`, `output` must be valid for its length until return.
+/// For `KernelMode`, `output` must be valid for its length until return.
 pub unsafe fn query_information_as(
     handle: u64,
     class: u32,
     output: Buffer,
-    mode: i8,
+    rq: &Requestor<'_>,
 ) -> Result<IoResult, IoError> {
+    let mode = rq.mode();
     // SAFETY: user-mode buffers are probed before sending; kernel buffers live until wait.
     unsafe {
         send(
             handle,
             IRP_MJ_QUERY_INFORMATION,
             |_| [u64::from(output.len as u32), u64::from(class), 0, 0],
-            mode,
+            rq,
             Needs::All(query_file_info_access(class)),
             |_, irp, _| {
-                if mode != KERNEL_MODE {
+                if mode.is_user() {
                     probe_write(output)?;
                 }
                 system_buffer_as(irp, Buffer::NONE, output.len, mode).map(|()| {

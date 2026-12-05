@@ -864,86 +864,77 @@ fn verify_eject_sequence() -> Result<(), &'static str> {
     }
 
     let drv = super::stack::make_driver(eject_dispatch)?;
-    // SAFETY: `drv` and `pdo` are created by the test helpers and cleaned up
-    // before return once all callbacks have completed.
-    unsafe {
-        let pdo = match super::stack::make_device(drv, super::stack::PDO, None) {
-            Ok(d) => d,
-            Err(e) => {
-                crate::ob::object::dereference(drv.cast());
-                return Err(e);
-            }
-        };
+    // SAFETY: balances `make_driver` via `ObRef` RAII.
+    let _drv_ref = unsafe { crate::ob::object::ObRef::adopt(drv.cast()) };
+    let pdo = super::stack::make_device(drv, super::stack::PDO, None)?;
 
-        let wait_cb = || -> bool {
-            let deadline = crate::ke::time::interrupt_time() + 20_000_000; // 2 s
-            while CB_DONE.load(Ordering::Acquire) == 0
-                && crate::ke::time::interrupt_time() < deadline
-            {
-                crate::ke::thread::yield_now();
-                crate::ke::time::stall(2_000);
-            }
-            CB_DONE.load(Ordering::Acquire) != 0
-        };
+    let wait_cb = || -> bool {
+        let deadline = crate::ke::time::interrupt_time() + 20_000_000; // 2 s
+        while CB_DONE.load(Ordering::Acquire) == 0 && crate::ke::time::interrupt_time() < deadline {
+            crate::ke::thread::yield_now();
+            crate::ke::time::stall(2_000);
+        }
+        CB_DONE.load(Ordering::Acquire) != 0
+    };
 
-        let run_case = |veto: bool, ctx_val: usize| -> Result<(), &'static str> {
-            VETO.store(u32::from(veto), Ordering::Release);
-            MINOR_N.store(0, Ordering::Release);
-            for m in &MINORS {
-                m.store(0xFF, Ordering::Release);
-            }
-            CB_DONE.store(0, Ordering::Release);
-            CB_STATUS.store(0xFFFF_FFFF, Ordering::Release);
-            CB_CTX.store(0, Ordering::Release);
+    let run_case = |veto: bool, ctx_val: usize| -> Result<(), &'static str> {
+        VETO.store(u32::from(veto), Ordering::Release);
+        MINOR_N.store(0, Ordering::Release);
+        for m in &MINORS {
+            m.store(0xFF, Ordering::Release);
+        }
+        CB_DONE.store(0, Ordering::Release);
+        CB_STATUS.store(0xFFFF_FFFF, Ordering::Release);
+        CB_CTX.store(0, Ordering::Release);
 
-            let st = crate::pnp::export::IoRequestDeviceEjectEx(
+        // SAFETY: `pdo` is live and `eject_cb` matches `PIO_DEVICE_EJECT_CALLBACK`.
+        let st = unsafe {
+            crate::pnp::export::IoRequestDeviceEjectEx(
                 pdo,
                 eject_cb as *const () as *mut c_void,
                 core::ptr::without_provenance_mut(ctx_val),
                 core::ptr::null_mut(),
-            );
-            if st != STATUS_SUCCESS {
-                return Err("IoRequestDeviceEjectEx failed to queue work");
-            }
-            if !wait_cb() {
-                return Err("IoRequestDeviceEjectEx callback did not run");
-            }
-            if CB_CTX.load(Ordering::Acquire) != ctx_val {
-                return Err("IoRequestDeviceEjectEx callback received wrong context");
-            }
-            if veto {
-                if CB_STATUS.load(Ordering::Acquire) != STATUS_UNSUCCESSFUL as u32 {
-                    return Err(
-                        "IoRequestDeviceEjectEx veto did not pass veto NTSTATUS to callback",
-                    );
-                }
-                if MINOR_N.load(Ordering::Acquire) != 2
-                    || MINORS[0].load(Ordering::Acquire) != u32::from(IRP_MN_QUERY_REMOVE_DEVICE)
-                    || MINORS[1].load(Ordering::Acquire) != u32::from(IRP_MN_CANCEL_REMOVE_DEVICE)
-                {
-                    return Err(
-                        "IoRequestDeviceEjectEx veto did not send query-remove then cancel-remove",
-                    );
-                }
-            } else {
-                if CB_STATUS.load(Ordering::Acquire) != STATUS_SUCCESS as u32 {
-                    return Err(
-                        "IoRequestDeviceEjectEx success did not pass STATUS_SUCCESS to callback",
-                    );
-                }
-                if MINOR_N.load(Ordering::Acquire) != 2
-                    || MINORS[0].load(Ordering::Acquire) != u32::from(IRP_MN_QUERY_REMOVE_DEVICE)
-                    || MINORS[1].load(Ordering::Acquire) != u32::from(IRP_MN_EJECT)
-                {
-                    return Err("IoRequestDeviceEjectEx did not send query-remove before eject");
-                }
-            }
-            Ok(())
+            )
         };
+        if st != STATUS_SUCCESS {
+            return Err("IoRequestDeviceEjectEx failed to queue work");
+        }
+        if !wait_cb() {
+            return Err("IoRequestDeviceEjectEx callback did not run");
+        }
+        if CB_CTX.load(Ordering::Acquire) != ctx_val {
+            return Err("IoRequestDeviceEjectEx callback received wrong context");
+        }
+        if veto {
+            if CB_STATUS.load(Ordering::Acquire) != STATUS_UNSUCCESSFUL as u32 {
+                return Err("IoRequestDeviceEjectEx veto did not pass veto NTSTATUS to callback");
+            }
+            if MINOR_N.load(Ordering::Acquire) != 2
+                || MINORS[0].load(Ordering::Acquire) != u32::from(IRP_MN_QUERY_REMOVE_DEVICE)
+                || MINORS[1].load(Ordering::Acquire) != u32::from(IRP_MN_CANCEL_REMOVE_DEVICE)
+            {
+                return Err(
+                    "IoRequestDeviceEjectEx veto did not send query-remove then cancel-remove",
+                );
+            }
+        } else {
+            if CB_STATUS.load(Ordering::Acquire) != STATUS_SUCCESS as u32 {
+                return Err(
+                    "IoRequestDeviceEjectEx success did not pass STATUS_SUCCESS to callback",
+                );
+            }
+            if MINOR_N.load(Ordering::Acquire) != 2
+                || MINORS[0].load(Ordering::Acquire) != u32::from(IRP_MN_QUERY_REMOVE_DEVICE)
+                || MINORS[1].load(Ordering::Acquire) != u32::from(IRP_MN_EJECT)
+            {
+                return Err("IoRequestDeviceEjectEx did not send query-remove before eject");
+            }
+        }
+        Ok(())
+    };
 
-        let res = run_case(true, 0x1111_2222).and_then(|()| run_case(false, 0x3333_4444));
-        crate::io::device::IoDeleteDevice(pdo);
-        crate::ob::object::dereference(drv.cast());
-        res
-    }
+    let res = run_case(true, 0x1111_2222).and_then(|()| run_case(false, 0x3333_4444));
+    // SAFETY: `pdo` is our temporary test device; `_drv_ref` releases `drv`.
+    unsafe { crate::io::device::IoDeleteDevice(pdo) };
+    res
 }

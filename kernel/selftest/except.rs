@@ -282,7 +282,7 @@ fn edge_test() -> Result<(), &'static str> {
     if !happened(&[FILTER | 1]) {
         return Err("a scope was asked about a call outside its range");
     }
-    Ok(())
+    driver_fn_and_edge_test()
 }
 
 /// A `__finally` between the raise and the handler runs after every
@@ -442,8 +442,7 @@ fn restored() -> Result<(), &'static str> {
 /// the frame found it. A call that returns runs no undo.
 fn cross_test(kind: usize) -> Result<(), &'static str> {
     arm([ACCEPT, DECLINE]);
-    // SAFETY: `through_kernel` takes any argument.
-    if unsafe { nk_seh_try(through_kernel, kind | QUIET, 2) } != 0 || !happened(&[]) {
+    if try_body(through_kernel, kind | QUIET, 2) != 0 || !happened(&[]) {
         return Err("a call that returned did not simply return");
     }
     restored()?;
@@ -477,23 +476,31 @@ fn cross_test(kind: usize) -> Result<(), &'static str> {
             return Err("seh::call touched per-CPU spin_guard_covered below DISPATCH_LEVEL");
         }
     }
-    // Verify `seh::call` clamps `nk_spin_covered` to `spin_guard_depth()` on
-    // normal return when an inner callee releases an outer spin guard (`2 -> 1`).
+    // Verify `drop_on_unwind` clamps `nk_spin_covered` to `spin_guard_depth()`
+    // on normal return when an inner `drop_on_unwind` owns and drops one of two
+    // spin guards (`2 -> 1`).
     {
+        struct TestSpinGuard;
+        impl Drop for TestSpinGuard {
+            fn drop(&mut self) {
+                crate::arch::percpu().spin_guard_leave();
+            }
+        }
         let old = irql::raise(irql::DISPATCH_LEVEL);
         let cpu = crate::arch::percpu();
         cpu.spin_guard_enter();
-        cpu.spin_guard_enter();
-        let covered_after = seh::drop_on_unwind((), |()| {
-            seh::drop_on_unwind((), |()| {
-                crate::arch::percpu().spin_guard_leave();
-            });
+        let outer = TestSpinGuard;
+        let covered_after = seh::drop_on_unwind(outer, |_| {
+            crate::arch::percpu().spin_guard_enter();
+            let inner = TestSpinGuard;
+            seh::drop_on_unwind(inner, |_| {});
             crate::arch::percpu().spin_guard_covered()
         });
-        cpu.spin_guard_leave();
         irql::lower(old);
         if covered_after > 1 {
-            return Err("seh::call restored unclamped nk_spin_covered > spin_guard_depth");
+            return Err(
+                "seh::drop_on_unwind restored unclamped nk_spin_covered > spin_guard_depth",
+            );
         }
     }
     Ok(())
@@ -701,7 +708,203 @@ fn probe_test() -> Result<usize, &'static str> {
         nk_ntabi::status::STATUS_NOT_SUPPORTED as u32,
     )
     .map_err(|_| "MmMapLockedPagesSpecifyCache(UserMode) on nonpaged-pool MDL did not raise")?;
-    Ok(cases + 1)
+    smap_context_switch_test()?;
+    Ok(cases + 2)
+}
+
+/// Whether hardware SMAP (x86-64) or PAN (arm64) is active on this CPU.
+fn has_smap_or_pan() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::arch::xstate::has_smap()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::arch::cpu::has_pan()
+    }
+}
+
+/// Whether supervisor user-page access is currently permitted (`RFLAGS.AC == 1`
+/// on x86-64 when SMAP is active, or `PSTATE.PAN == 0` on arm64 when PAN is active).
+fn user_access_enabled() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !crate::arch::xstate::has_smap() {
+            return false;
+        }
+        let rflags: u64;
+        // SAFETY: reading `RFLAGS` has no side effects.
+        unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) rflags, options(nomem)) };
+        (rflags & (1 << 18)) != 0
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if !crate::arch::cpu::has_pan() {
+            return false;
+        }
+        let pan: u64;
+        // SAFETY: reading `PAN` (`s3_0_c4_c2_3`) when FEAT_PAN is present has no side effects.
+        unsafe { core::arch::asm!("mrs {}, s3_0_c4_c2_3", out(reg) pan, options(nomem, nostack)) };
+        (pan & (1 << 22)) == 0
+    }
+}
+
+/// Verify SMAP/PAN across `seh::call` and thread context switch: a driver-role
+/// callback blocks with user access enabled (`AC=1` / `PAN=0`), a peer thread
+/// observes user access disabled (`AC=0` / `PAN=1`), the callback resumes with
+/// user access still enabled, and NK observes it disabled after return.
+fn smap_context_switch_test() -> Result<(), &'static str> {
+    use crate::ke::thread;
+    use core::sync::atomic::AtomicBool;
+
+    const VA: u64 = crate::mm::user::USER_PROBE_ADDRESS - 4 * crate::mm::PAGE_SIZE as u64;
+    const MAGIC: u64 = 0x1122_3344_5566_7788;
+    static ENTERED: AtomicBool = AtomicBool::new(false);
+    static RESUME: AtomicBool = AtomicBool::new(false);
+    static PEER_SAW_UACCESS: AtomicBool = AtomicBool::new(true);
+    static MAPPED_PTR: core::sync::atomic::AtomicPtr<u64> =
+        core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+    fn peer(_: usize) {
+        while !ENTERED.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        PEER_SAW_UACCESS.store(user_access_enabled(), Ordering::Release);
+        RESUME.store(true, Ordering::Release);
+    }
+
+    extern "C" fn builtin_check_uaccess(_: usize) -> usize {
+        usize::from(user_access_enabled())
+    }
+
+    extern "C" fn driver_cb(va: usize) -> usize {
+        let p = core::ptr::with_exposed_provenance::<u64>(va);
+        MAPPED_PTR.store(p.cast_mut(), Ordering::Release);
+        // SAFETY: running inside `seh::call` at `PASSIVE_LEVEL` with `AC=1` / `PAN=0`;
+        // `VA` is a mapped `Prot::USER_RW` page holding `MAGIC`.
+        let before = unsafe { p.read_volatile() };
+        ENTERED.store(true, Ordering::Release);
+        while !RESUME.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        // Re-entering NK thunks from driver context (AC=1 / PAN=0) must re-arm
+        // SMAP/PAN for the NK thunk and restore driver AC/PAN on return.
+        let nested_svc = crate::ke::seh::system_service(user_access_enabled);
+        let after_svc_still_open = !has_smap_or_pan() || user_access_enabled();
+        let nested_drop = crate::ke::seh::drop_on_unwind((), |()| user_access_enabled());
+        let after_drop_still_open = !has_smap_or_pan() || user_access_enabled();
+        // SAFETY: `builtin_check_uaccess` is an internal NK function.
+        let nested_builtin = unsafe {
+            crate::ke::seh::call(
+                builtin_check_uaccess as *const () as usize,
+                [0; 4],
+                &crate::ke::seh::Guard::Builtin,
+            ) != 0
+        };
+        let after_builtin_still_open = !has_smap_or_pan() || user_access_enabled();
+        // SAFETY: SMAP/PAN state survived context switch and nested NK thunks.
+        let after = unsafe { p.read_volatile() };
+        usize::from(
+            before == MAGIC
+                && after == MAGIC
+                && !nested_svc
+                && !nested_drop
+                && !nested_builtin
+                && after_svc_still_open
+                && after_drop_still_open
+                && after_builtin_still_open,
+        )
+    }
+
+    extern "C" fn driver_dispatch_cb(_: usize) -> usize {
+        let p = MAPPED_PTR.load(Ordering::Acquire);
+        // SAFETY: driver callback at `DISPATCH_LEVEL` touching resident `VA`.
+        let val = unsafe { p.read_volatile() };
+        usize::from(val == MAGIC)
+    }
+
+    if user_access_enabled() {
+        return Err("NK kernel code ran with SMAP/PAN user access enabled");
+    }
+    let Some(frame) = crate::mm::alloc_frames(1) else {
+        return Err("smap_context_switch_test: alloc_frames failed");
+    };
+    if crate::mm::map::map(VA, frame, 1, nk_mm::pt::Prot::USER_RW).is_err() {
+        // SAFETY: unmapped frame.
+        unsafe { crate::mm::free_frames(frame, 1) };
+        return Err("smap_context_switch_test: map USER_RW failed");
+    }
+    let res = (|| -> Result<(), &'static str> {
+        let ptr =
+            crate::mm::user::UserPtr::<u64>::from_u64(VA).ok_or("smap test UserPtr invalid")?;
+        crate::mm::user::write_pod_user(ptr, &MAGIC)
+            .map_err(|_| "smap test write_pod_user failed")?;
+        ENTERED.store(false, Ordering::Release);
+        RESUME.store(false, Ordering::Release);
+        PEER_SAW_UACCESS.store(true, Ordering::Release);
+        let threads = thread::count();
+        // Pin peer to the same CPU so `thread::yield_now()` guarantees a
+        // same-CPU `nk_context_switch` between the driver callback and peer.
+        let cur_cpu_mask = 1u64 << crate::ke::pcr::current_processor();
+        thread::create(peer, 0, thread::NORMAL_PRIORITY, cur_cpu_mask)?;
+        // SAFETY: `driver_cb` is a valid `extern "C"` test callback; no guards held.
+        let ok = unsafe {
+            crate::ke::seh::call(
+                driver_cb as *const () as usize,
+                [VA as usize, 0, 0, 0],
+                &crate::ke::seh::Guard::Nothing,
+            )
+        };
+        thread::settle(threads);
+        if ok != 1 {
+            return Err("driver callback failed SMAP/PAN context-switch or nested NK thunk check");
+        }
+        // Driver callbacks entered at `DISPATCH_LEVEL` (StartIo, completion,
+        // DPC) must also disarm SMAP/PAN so resident locked user VAs work as on
+        // Windows, re-arming SMAP/PAN when returning to NK.
+        let old_irql = irql::raise(irql::DISPATCH_LEVEL);
+        // SAFETY: `driver_dispatch_cb` reads resident `VA` at `DISPATCH_LEVEL`.
+        let dispatch_ok = unsafe {
+            crate::ke::seh::call(
+                driver_dispatch_cb as *const () as usize,
+                [VA as usize, 0, 0, 0],
+                &crate::ke::seh::Guard::Nothing,
+            )
+        };
+        let after_dispatch_uaccess = user_access_enabled();
+        irql::lower(old_irql);
+        if dispatch_ok != 1 || after_dispatch_uaccess {
+            return Err("driver callback at DISPATCH_LEVEL failed SMAP/PAN check");
+        }
+        if PEER_SAW_UACCESS.load(Ordering::Acquire) {
+            return Err("peer thread observed SMAP/PAN user access enabled");
+        }
+        if user_access_enabled() {
+            return Err("SMAP/PAN user access stayed enabled after seh::call returned");
+        }
+        if crate::ke::seh::system_service(user_access_enabled) {
+            return Err("seh::system_service ran with SMAP/PAN user access enabled");
+        }
+        if crate::ke::seh::drop_on_unwind((), |()| user_access_enabled()) {
+            return Err("seh::drop_on_unwind ran with SMAP/PAN user access enabled");
+        }
+        /// # Safety
+        /// No-op test unwind callback.
+        unsafe fn noop_undo(_: *mut core::ffi::c_void) {}
+        // SAFETY: `noop_undo` is a valid no-op unwind callback.
+        if unsafe {
+            crate::ke::seh::with_undo(noop_undo, core::ptr::null_mut(), user_access_enabled)
+        } {
+            return Err("seh::with_undo ran with SMAP/PAN user access enabled");
+        }
+        Ok(())
+    })();
+    // SAFETY: test page is no longer accessed.
+    unsafe {
+        crate::mm::map::unmap(VA, 1);
+        crate::mm::free_frames(frame, 1);
+    }
+    res
 }
 
 /// Calling `MmMapLockedPagesSpecifyCache(..., UserMode, ...)` on an MDL built
@@ -732,6 +935,279 @@ extern "C" fn mdl_nonpaged_user_map(_: usize) {
             0,
         )
     };
+}
+
+/// Raise [`CODE`] directly via `ExRaiseStatus` (used by `neg.seh-raise-guard`).
+pub(super) fn raise_test_code() {
+    clobber_and_raise(CODE as usize);
+}
+
+/// Verify typed `DriverFn::call` for 5..=10 arguments (`dispatch_many` ABI on
+/// both x86-64 and aarch64), `MmMapMdl` SEH-guarded unwind cleanup, and
+/// driver-created `ObjectType` procedure dispatch through `seh::call`.
+fn driver_fn_and_edge_test() -> Result<(), &'static str> {
+    use crate::ke::seh::{DriverCall, DriverFn, Guard};
+    use core::ffi::c_void;
+    use nk_ntabi::io::UNICODE_STRING;
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    type TenArgFn =
+        unsafe extern "C" fn(usize, i8, u32, *mut c_void, u8, i32, usize, u16, i8, usize) -> usize;
+
+    /// # Safety
+    /// Test callback; does not dereference any pointer.
+    unsafe extern "C" fn ten_args(
+        a0: usize,
+        a1: i8,
+        a2: u32,
+        a3: *mut c_void,
+        a4: u8,
+        a5: i32,
+        a6: usize,
+        a7: u16,
+        a8: i8,
+        a9: usize,
+    ) -> usize {
+        a0.wrapping_add((a1 as isize) as usize)
+            .wrapping_add(a2 as usize)
+            .wrapping_add(a3.addr())
+            .wrapping_add(usize::from(a4))
+            .wrapping_add((a5 as isize) as usize)
+            .wrapping_add(a6)
+            .wrapping_add(usize::from(a7))
+            .wrapping_add((a8 as isize) as usize)
+            .wrapping_add(a9)
+    }
+
+    let cb: DriverFn<TenArgFn> = DriverFn::some(ten_args);
+    let mut marker = 0u64;
+    let p = (&raw mut marker).cast::<c_void>();
+    // SAFETY: `ten_args` is a pure test function taking 10 register-sized args.
+    let got = unsafe {
+        cb.call(
+            (1, -2i8, 30, p, 4, -5i32, 600, 7000, -8i8, 90_000),
+            &Guard::Nothing,
+        )
+    };
+    let expected = 1usize
+        .wrapping_add((-2isize) as usize)
+        .wrapping_add(30)
+        .wrapping_add(p.addr())
+        .wrapping_add(4)
+        .wrapping_add((-5isize) as usize)
+        .wrapping_add(600)
+        .wrapping_add(7000)
+        .wrapping_add((-8isize) as usize)
+        .wrapping_add(90_000);
+    if got != Some(expected) {
+        return Err("DriverFn::call 10-arg dispatch_many returned wrong value");
+    }
+
+    // `MmMapMdl` callback raising an exception must unwind cleanly and unmap
+    // its temporary VA mapping via `drop_on_unwind`.
+    /// # Safety
+    /// Test callback invoked inside an SEH `__try` frame.
+    unsafe extern "C" fn raising_mdl_cb(_ctx: *mut c_void, _va: *mut c_void) {
+        clobber_and_raise(CODE as usize);
+    }
+    extern "C" fn run_mm_map_mdl(_: usize) {
+        let mut buf = [0u8; 64];
+        // Use a stack MDL built over nonpaged memory so unwind leaves zero
+        // pool allocations behind.
+        let mut mdl = nk_ntabi::io::MDL {
+            Next: core::ptr::null_mut(),
+            Size: core::mem::size_of::<nk_ntabi::io::MDL>() as i16,
+            MdlFlags: nk_ntabi::io::MDL_SOURCE_IS_NONPAGED_POOL,
+            AllocationProcessorNumber: 0,
+            Reserved: 0,
+            Process: core::ptr::null_mut(),
+            MappedSystemVa: buf.as_mut_ptr().cast(),
+            StartVa: buf.as_mut_ptr().cast(),
+            ByteCount: 0,
+            ByteOffset: 0,
+        };
+        let mdl_ptr = &raw mut mdl;
+        let null_ctx = core::ptr::null_mut();
+        // SAFETY: `mdl` is a live stack MDL; `raising_mdl_cb` raises `CODE`.
+        let _ = unsafe { crate::io::mdl::MmMapMdl(mdl_ptr, 0x04, Some(raising_mdl_cb), null_ctx) };
+    }
+    raises(run_mm_map_mdl, 0, CODE)
+        .map_err(|_| "MmMapMdl callback exception did not unwind through SEH")?;
+
+    // Driver-created `ObjectType` procedures must route through `seh::call`
+    // (tested via a 10-arg `ParseProcedure` on a driver-indexed test type so
+    // zero permanent pool blocks are leaked).
+    /// # Safety
+    /// Test callback invoked inside an SEH `__try` frame.
+    unsafe extern "C" fn raising_parse(
+        _parse_object: *mut c_void,
+        _object_type: *mut c_void,
+        _access_state: *mut c_void,
+        _access_mode: i8,
+        _attributes: u32,
+        _complete_name: *mut UNICODE_STRING,
+        _remaining_name: *mut UNICODE_STRING,
+        _context: *mut c_void,
+        _security_qos: *mut c_void,
+        _object: *mut *mut c_void,
+    ) -> nk_ntabi::status::NTSTATUS {
+        clobber_and_raise(CODE as usize);
+        STATUS_SUCCESS
+    }
+    crate::ob::object::with_test_parse_type(raising_parse, |drv_ty| {
+        if !drv_ty.is_driver_type() {
+            return Err("with_test_parse_type did not assign a driver type index");
+        }
+        let body = crate::ob::object::create(drv_ty, 16)
+            .ok_or("object::create failed for driver-created type")?;
+        // SAFETY: balances `object::create` above via `ObRef` RAII.
+        let _body_ref = unsafe { crate::ob::object::ObRef::adopt(body) };
+        let proc = drv_ty.parse_procedure();
+        let guard = drv_ty.procedure_guard(proc, &Guard::Nothing);
+        if matches!(guard, Guard::Builtin) {
+            return Err("driver-created ObjectType selected Guard::Builtin");
+        }
+        extern "C" fn run_ob_parse(ty_addr: usize) {
+            // SAFETY: `ty_addr` is the live static `TEST_TYPE` from `with_test_parse_type`.
+            let ty = unsafe { &*(ty_addr as *const crate::ob::object::ObjectType) };
+            let proc = ty.parse_procedure();
+            let mut out = core::ptr::null_mut();
+            let args = (
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                0,
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut out,
+            );
+            let g = ty.procedure_guard(proc, &Guard::Nothing);
+            // SAFETY: `raising_parse` raises `CODE` immediately without touching pointers.
+            let _ = unsafe { proc.call(args, g) };
+        }
+        raises(run_ob_parse, core::ptr::from_ref(drv_ty).addr(), CODE)
+            .map_err(|_| "driver-created ObjectType ParseProcedure did not unwind through SEH")
+    })?;
+
+    // `IoCreateDriver` must use `Guard::Nothing` + unwind cleanup (not
+    // `Guard::Base`) so a driver wrapping `IoCreateDriver` in `__try` catches
+    // an exception raised by its init routine with zero `DRIVERS`/object leak.
+    /// # Safety
+    /// Test `DRIVER_INITIALIZE` callback raising `CODE` inside `__try`.
+    unsafe extern "C" fn raising_driver_init(
+        _driver: *mut nk_ntabi::io::DRIVER_OBJECT,
+        _registry_path: *mut UNICODE_STRING,
+    ) -> nk_ntabi::status::NTSTATUS {
+        clobber_and_raise(CODE as usize);
+        STATUS_SUCCESS
+    }
+    extern "C" fn run_io_create_driver(_: usize) {
+        // SAFETY: null name + valid test init function.
+        let _ = unsafe {
+            crate::io::driver::IoCreateDriver(core::ptr::null(), Some(raising_driver_init))
+        };
+    }
+    raises(run_io_create_driver, 0, CODE)
+        .map_err(|_| "IoCreateDriver init exception did not unwind cleanly to caller __try")?;
+
+    // `PoDeleteThermalRequest` must free `Box<ThermalRequest>` and release its
+    // `DEVICE_OBJECT` reference even when `InterfaceDereference` raises SEH.
+    static THERMAL_REQ: core::sync::atomic::AtomicPtr<c_void> =
+        core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+    /// # Safety
+    /// Test `InterfaceDereference` callback raising `CODE` inside `__try`.
+    unsafe extern "C" fn raising_thermal_deref(_ctx: *mut c_void) {
+        clobber_and_raise(CODE as usize);
+    }
+    /// # Safety
+    /// Test `IRP_MJ_PNP` handler returning a `THERMAL_COOLING_INTERFACE`.
+    unsafe extern "C" fn thermal_pnp_dispatch(
+        _dev: *mut nk_ntabi::io::DEVICE_OBJECT,
+        irp: *mut nk_ntabi::io::IRP,
+    ) -> nk_ntabi::status::NTSTATUS {
+        let cb = (raising_thermal_deref as *const ()).cast_mut().cast();
+        // SAFETY: `irp` is a live kernel IRP created by `PoCreateThermalRequest`.
+        let sp = unsafe { &*(*irp).CurrentStackLocation };
+        let iface = sp.Parameters[2] as *mut nk_ntabi::po::THERMAL_COOLING_INTERFACE;
+        let status =
+            if sp.MinorFunction == nk_ntabi::pnp::IRP_MN_QUERY_INTERFACE && !iface.is_null() {
+                // SAFETY: `PoCreateThermalRequest` passes a writable `THERMAL_COOLING_INTERFACE`.
+                unsafe { (*iface).InterfaceDereference = cb };
+                STATUS_SUCCESS
+            } else {
+                nk_ntabi::status::STATUS_NOT_SUPPORTED
+            };
+        // SAFETY: completing our test IRP synchronously.
+        unsafe {
+            (*irp).IoStatus.Status = status;
+            crate::io::irp::IofCompleteRequest(irp, 0);
+        }
+        status
+    }
+    extern "C" fn run_delete_thermal(_: usize) {
+        let treq = THERMAL_REQ.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: `treq` came from `PoCreateThermalRequest` above.
+        unsafe { crate::po::thermal::PoDeleteThermalRequest(treq) };
+    }
+    let tdrv = super::stack::make_driver(thermal_pnp_dispatch)?;
+    // SAFETY: balances `make_driver` via `ObRef` RAII.
+    let _tdrv_ref = unsafe { crate::ob::object::ObRef::adopt(tdrv.cast()) };
+    let tdev = super::stack::make_device(tdrv, super::stack::PDO, None)?;
+    let mut treq = core::ptr::null_mut();
+    let (null_dev, null_ctx, req_out) =
+        (core::ptr::null_mut(), core::ptr::null_mut(), &raw mut treq);
+    // SAFETY: `tdev` is live; `treq` is writable.
+    let tr_st =
+        unsafe { crate::po::thermal::PoCreateThermalRequest(req_out, tdev, null_dev, null_ctx, 0) };
+    let unwind_res = if nk_ntabi::status::nt_success(tr_st) && !treq.is_null() {
+        THERMAL_REQ.store(treq, Ordering::Release);
+        raises(run_delete_thermal, 0, CODE)
+    } else {
+        Err("PoCreateThermalRequest failed")
+    };
+    // SAFETY: tear down the temporary test device (`_tdrv_ref` releases `tdrv`).
+    unsafe { crate::io::device::IoDeleteDevice(tdev) };
+    unwind_res.map_err(|_| "PoDeleteThermalRequest did not unwind cleanly to caller __try")?;
+
+    // Dropping one of multiple covered thread RAII guards inside `drop_on_unwind`
+    // (as `se::rm::delete_logon_session` does between callbacks) must clamp
+    // `Thread::unwind_covered` rather than leaving `live < covered`.
+    static RM_HITS: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn rm_noop(
+        _ctx: *mut c_void,
+        _luid: *mut nk_ntabi::se::LUID,
+    ) -> nk_ntabi::status::NTSTATUS {
+        RM_HITS.fetch_add(1, Ordering::Relaxed);
+        STATUS_SUCCESS
+    }
+    RM_HITS.store(0, Ordering::Relaxed);
+    let cb_ptr = (rm_noop as *const ()).cast_mut().cast();
+    let (mut tag1, mut tag2) = (1u8, 2u8);
+    let ctx1 = (&raw mut tag1).cast();
+    let ctx2 = (&raw mut tag2).cast();
+    let luid = nk_ntabi::se::LUID {
+        LowPart: 0x4E4B_524D,
+        HighPart: 0,
+    };
+    let _ = crate::se::rm::create_logon_session(luid);
+    // SAFETY: `rm_noop` is a valid callback; unregistered immediately below.
+    let reg_ok = unsafe {
+        crate::se::rm::SeRegisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx1) == STATUS_SUCCESS
+            && crate::se::rm::SeRegisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx2)
+                == STATUS_SUCCESS
+            && crate::se::rm::SeMarkLogonSessionForTerminationNotification(&raw const luid)
+                == STATUS_SUCCESS
+    };
+    let del_st = crate::se::rm::delete_logon_session(luid);
+    let _ = crate::se::rm::SeUnregisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx1);
+    let _ = crate::se::rm::SeUnregisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx2);
+    if !reg_ok || del_st != STATUS_SUCCESS || RM_HITS.load(Ordering::Relaxed) != 2 {
+        return Err("delete_logon_session with 2 callbacks did not invoke both cleanly");
+    }
+    Ok(())
 }
 
 fn run(r: &mut Report, _: &BootInfo) {

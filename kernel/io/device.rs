@@ -1092,7 +1092,7 @@ pub type IoTimerRoutine = unsafe extern "C" fn(*mut DEVICE_OBJECT, *mut core::ff
 /// so concurrent `IoInitializeTimer`/`IoStartTimer`/`IoStopTimer`/`io_timer_dpc`
 /// calls never race.
 struct IoTimerState {
-    routine: IoTimerRoutine,
+    routine: crate::ke::seh::DriverFn<IoTimerRoutine>,
     context: *mut core::ffi::c_void,
     active: bool,
 }
@@ -1129,8 +1129,10 @@ unsafe extern "C" fn io_timer_dpc(
         (st.active, (*block).device, st.routine, st.context)
     };
     if active {
-        // SAFETY: invoking driver's registered `IO_TIMER_ROUTINE` at DISPATCH_LEVEL.
-        unsafe { routine(device, context) };
+        use crate::ke::seh::{DriverCall, Guard};
+        // SAFETY: invoking driver's registered `IO_TIMER_ROUTINE` at DISPATCH_LEVEL
+        // behind an SEH guard frame (DPC root beneath is `Guard::Base`).
+        let _ = unsafe { routine.call((device, context), &Guard::Nothing) };
     }
 }
 
@@ -1175,7 +1177,7 @@ pub unsafe extern "C" fn IoInitializeTimer(
         let existing = (*device).Timer.cast::<IoTimerBlock>();
         if !existing.is_null() {
             let mut st = (*existing).state.lock();
-            st.routine = routine;
+            st.routine = crate::ke::seh::DriverFn::some(routine);
             st.context = context;
             return STATUS_SUCCESS;
         }
@@ -1192,7 +1194,7 @@ pub unsafe extern "C" fn IoInitializeTimer(
         (&raw mut (*raw).state).write(SpinLock::new(
             Rank::TableLeaf,
             IoTimerState {
-                routine,
+                routine: crate::ke::seh::DriverFn::some(routine),
                 context,
                 active: false,
             },

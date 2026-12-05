@@ -67,7 +67,6 @@ pub(crate) fn create_directory_object(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes.capture_oa()?;
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
@@ -89,11 +88,11 @@ pub(crate) fn create_directory_object(
         oa.as_ref(),
         true,
         &object::DIRECTORY_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     );
     let (held, existed, granted) = match assigned_sd {
         Ok(sd_bytes) => {
-            let start = match super::resolve_namespace_root(root, name.is_empty(), mode) {
+            let start = match super::resolve_namespace_root(root, name.is_empty(), rq) {
                 Ok(start) => start,
                 Err(status) => {
                     let _ = directory_handle.write(Handle::NULL);
@@ -106,7 +105,7 @@ pub(crate) fn create_directory_object(
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
                 sd_bytes.as_deref(),
-                rq.mode(),
+                rq,
             );
             drop(start);
             let (held, existed) = match made {
@@ -117,15 +116,12 @@ pub(crate) fn create_directory_object(
                 }
             };
             let granted = if existed {
-                // SAFETY: `held` keeps the directory alive (and name-pinned).
-                match unsafe {
-                    super::check_access(
-                        held.as_ptr().cast(),
-                        desired_access,
-                        mode,
-                        attributes & OBJ_FORCE_ACCESS_CHECK != 0,
-                    )
-                } {
+                match super::check_access_typed(
+                    &held,
+                    desired_access,
+                    rq,
+                    attributes & OBJ_FORCE_ACCESS_CHECK != 0,
+                ) {
                     Ok(g) => g,
                     Err(status) => {
                         let _ = directory_handle.write(Handle::NULL);
@@ -143,7 +139,7 @@ pub(crate) fn create_directory_object(
                 &name,
                 attributes,
                 desired_access,
-                mode,
+                rq,
             ) {
                 Ok((held, granted)) => (held, true, granted),
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
@@ -161,8 +157,8 @@ pub(crate) fn create_directory_object(
             return Err(status);
         }
     };
-    // Keep `held` (and any lookup `name_pin`) alive across `handle::open_typed`.
-    let opened = handle::open_typed(
+    // Keep `held` (and any lookup `name_pin`) alive across reservation.
+    let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
         Attributes {
@@ -171,19 +167,14 @@ pub(crate) fn create_directory_object(
         },
         attributes & OBJ_KERNEL_HANDLE != 0,
     );
-    if opened.is_err() && !existed {
-        // No handle was ever open: a temporary directory's name
-        // goes, as when its last handle closes.
-        // SAFETY: `held` keeps the newly created directory alive.
-        unsafe {
-            super::directory_handle_closed(core::ptr::null_mut(), held.as_ptr().cast(), 1, 1)
-        };
-    }
-    drop(held);
-    match opened {
-        Ok(opened) => {
-            if let Err(status) = directory_handle.write(opened) {
-                let _ = handle::close_for(opened.as_u64(), rq.handle_mode());
+    match pending {
+        Ok(pending) => {
+            if let Err(status) = pending.publish_to(directory_handle) {
+                if !existed && !name.is_empty() {
+                    // No handle was ever published: undo the namespace entry
+                    // (including `OBJ_PERMANENT`).
+                    super::make_temporary_ref(&held);
+                }
                 return Err(status);
             }
             Ok(if existed {
@@ -193,6 +184,10 @@ pub(crate) fn create_directory_object(
             })
         }
         Err(status) => {
+            if !existed && !name.is_empty() {
+                super::make_temporary_ref(&held);
+            }
+            drop(held);
             let _ = directory_handle.write(Handle::NULL);
             Err(status)
         }
@@ -223,7 +218,7 @@ pub(crate) fn make_temporary_object(
     handle: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
     const DELETE: u32 = 0x0001_0000;
-    let (held, _) = handle::reference_for(handle.as_u64(), None, DELETE, rq.handle_mode())?;
+    let (held, _) = handle::reference_for(handle.as_u64(), None, DELETE, rq)?;
     let body = held.body();
     // SAFETY: the reference just taken, given up at the end.
     unsafe {
@@ -260,16 +255,12 @@ pub(crate) fn make_permanent_object(
     rq: &Requestor<'_>,
     handle: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    if rq.is_user() {
-        let luid = nk_ntabi::se::LUID {
-            LowPart: nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE as u32,
-            HighPart: 0,
-        };
-        if crate::se::access::SeSinglePrivilegeCheck(luid, rq.raw_mode()) == 0 {
-            return Err(nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD);
-        }
+    if rq.is_user()
+        && !crate::se::access::has_privilege_id(nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE, rq)
+    {
+        return Err(nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD);
     }
-    let (held, _) = handle::reference_for(handle.as_u64(), None, 0, rq.handle_mode())?;
+    let (held, _) = handle::reference_for(handle.as_u64(), None, 0, rq)?;
     // SAFETY: `held` keeps `body` alive.
     unsafe { super::make_permanent(held.body()) };
     Ok(STATUS_SUCCESS)
@@ -287,7 +278,6 @@ pub(crate) fn set_information_object(
     const OBJECT_HANDLE_FLAG_INFORMATION: u32 = 4;
     const OBJECT_SESSION_INFORMATION: u32 = 5;
     const OBJECT_SESSION_OBJECT_INFORMATION: u32 = 6;
-    let hmode = rq.handle_mode();
     match object_information_class {
         OBJECT_HANDLE_FLAG_INFORMATION => {
             if object_information_length < 2 || object_information.is_null() {
@@ -301,12 +291,12 @@ pub(crate) fn set_information_object(
                     inherit: flags[0] != 0,
                     protect_from_close: flags[1] != 0,
                 },
-                hmode,
+                rq,
             );
             if nt_success(st) { Ok(st) } else { Err(st) }
         }
         OBJECT_SESSION_INFORMATION | OBJECT_SESSION_OBJECT_INFORMATION => {
-            handle::reference_for(handle.as_u64(), None, 0, hmode)?;
+            handle::reference_for(handle.as_u64(), None, 0, rq)?;
             Ok(STATUS_SUCCESS)
         }
         _ => Err(STATUS_INVALID_INFO_CLASS),
@@ -320,7 +310,6 @@ pub(crate) fn open_directory_object(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -335,7 +324,7 @@ pub(crate) fn open_directory_object(
         &name,
         oa_attrs,
         desired_access,
-        mode,
+        rq,
     ) {
         Ok(res) => res,
         Err(st) => {
@@ -349,8 +338,8 @@ pub(crate) fn open_directory_object(
             return Err(st);
         }
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
-    let h = handle::open_typed(
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
+    let pending = handle::PendingHandle::reserve_typed(
         &found,
         granted,
         Attributes {
@@ -359,10 +348,7 @@ pub(crate) fn open_directory_object(
         },
         kernel_handle,
     )?;
-    if let Err(st) = directory_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-        return Err(st);
-    }
+    pending.publish_to(directory_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -373,7 +359,6 @@ pub(crate) fn open_symbolic_link_object(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -389,7 +374,7 @@ pub(crate) fn open_symbolic_link_object(
         &name,
         oa_attrs | OBJ_OPENLINK,
         desired_access,
-        mode,
+        rq,
     ) {
         Ok(res) => res,
         Err(st) => {
@@ -403,8 +388,8 @@ pub(crate) fn open_symbolic_link_object(
             return Err(st);
         }
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
-    let h = handle::open_typed(
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
+    let pending = handle::PendingHandle::reserve_typed(
         &found,
         granted,
         Attributes {
@@ -413,10 +398,7 @@ pub(crate) fn open_symbolic_link_object(
         },
         kernel_handle,
     )?;
-    if let Err(st) = link_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-        return Err(st);
-    }
+    pending.publish_to(link_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -427,11 +409,9 @@ pub(crate) fn query_symbolic_link_object(
     link_target: UserInOut<'_, UNICODE_STRING>,
     returned_length: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const SYMBOLIC_LINK_QUERY: u32 = 0x1;
-    let (held, _) = handle::reference_typed::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>(
+    let held = handle::lookup::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK, object::SymbolicLinkQuery>(
         link_handle,
-        SYMBOLIC_LINK_QUERY,
-        rq.handle_mode(),
+        rq,
     )?;
     let (mut out_us, mut buf_out, link_target_out) = link_target.open_target_buf()?;
     // SAFETY: `held` is a live `OBJECT_SYMBOLIC_LINK`.
@@ -478,12 +458,8 @@ pub(crate) fn query_directory_object(
     context: UserInOut<'_, u32>,
     return_length: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const DIRECTORY_QUERY: u32 = 0x0001;
-    let (held, _) = handle::reference_typed::<object::DirectoryBody>(
-        directory_handle,
-        DIRECTORY_QUERY,
-        rq.handle_mode(),
-    )?;
+    let held =
+        handle::lookup::<object::DirectoryBody, object::DirectoryQuery>(directory_handle, rq)?;
     let (start_idx, context_out) = if restart_scan != 0 {
         (0usize, context.into_out())
     } else {
@@ -576,7 +552,6 @@ pub(crate) fn create_symbolic_link_object(
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     link_target: UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -589,15 +564,15 @@ pub(crate) fn create_symbolic_link_object(
         Some(&oa),
         false,
         &object::SYMBOLIC_LINK_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     )?;
-    let start = super::resolve_namespace_root(oa.root(), false, mode)?;
+    let start = super::resolve_namespace_root(oa.root(), false, rq)?;
     let (held, existed, granted) = match super::create_link_as(
         start.as_ref().map(ObRef::body),
         &name,
         &target,
         oa.attributes() & OBJ_PERMANENT != 0,
-        mode,
+        rq,
     ) {
         Ok(b) => (
             // SAFETY: `create_link_as` returned one caller reference to a
@@ -613,7 +588,7 @@ pub(crate) fn create_symbolic_link_object(
                     &name,
                     oa.attributes() | OBJ_OPENLINK,
                     desired_access,
-                    mode,
+                    rq,
                 )?;
             (existing, true, granted)
         }
@@ -635,9 +610,9 @@ pub(crate) fn create_symbolic_link_object(
         // SAFETY: `held` keeps the symbolic link object alive.
         let _ = unsafe { super::security::set(held.as_ptr().cast(), sd_bytes) };
     }
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes());
-    // Keep `held` (and any lookup `name_pin`) alive across `handle::open_typed`.
-    let h = handle::open_typed(
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa.attributes());
+    // Keep `held` (and any lookup `name_pin`) alive across reservation.
+    let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
         Attributes {
@@ -646,10 +621,19 @@ pub(crate) fn create_symbolic_link_object(
         },
         kernel_handle,
     );
-    drop(held);
-    let h = h?;
-    if let Err(st) = link_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+    let pending = match pending {
+        Ok(p) => p,
+        Err(st) => {
+            if !existed {
+                super::make_temporary_ref(&held);
+            }
+            return Err(st);
+        }
+    };
+    if let Err(st) = pending.publish_to(link_handle) {
+        if !existed {
+            super::make_temporary_ref(&held);
+        }
         return Err(st);
     }
     Ok(if existed {
@@ -679,18 +663,16 @@ pub(super) unsafe fn duplicate_object_in(
     const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
     const DUPLICATE_SAME_ACCESS: u32 = 0x2;
     const DUPLICATE_SAME_ATTRIBUTES: u32 = 0x4;
-    let mode = rq.raw_mode();
-    let hmode = rq.handle_mode();
 
     // SAFETY: `src_proc` is a live `EPROCESS`.
     let (obj, info) =
-        unsafe { handle::reference_in(src_proc, source_handle.as_u64(), None, 0, hmode) }?;
+        unsafe { handle::reference_in(src_proc, source_handle.as_u64(), None, 0, rq) }?;
 
     let close_source = (options & DUPLICATE_CLOSE_SOURCE) != 0;
     if dst_proc.is_null() {
         if close_source {
             // SAFETY: `src_proc` is a live `EPROCESS`.
-            let _ = unsafe { handle::close_in(src_proc, source_handle.as_u64(), hmode) };
+            let _ = unsafe { handle::close_in(src_proc, source_handle.as_u64(), rq) };
         }
         return Ok(STATUS_SUCCESS);
     }
@@ -724,7 +706,7 @@ pub(super) unsafe fn duplicate_object_in(
                 unsafe { super::security::SdRef::get(obj.body()) }.ok_or(STATUS_ACCESS_DENIED)?;
             drop(_sd_ref);
             // SAFETY: `obj` is a live referenced object.
-            unsafe { super::check_access(obj.body(), requested, mode, false) }
+            unsafe { super::check_access(obj.body(), requested, rq.mode().as_i8(), false) }
         };
         if desired_access == nk_se::access::MAXIMUM_ALLOWED {
             match check_object_sd(nk_se::access::MAXIMUM_ALLOWED) {
@@ -754,26 +736,24 @@ pub(super) unsafe fn duplicate_object_in(
     let kernel_handle = !rq.is_user()
         && ((handle_attributes & OBJ_KERNEL_HANDLE) != 0
             || dst_proc == crate::ps::process::system());
-    // SAFETY: `dst_proc` and `obj` are live references.
-    let new_h = unsafe {
-        handle::open_in_reason(
-            dst_proc,
-            obj.body(),
-            access,
-            attrs,
-            kernel_handle,
-            2, /* ObDuplicateHandle */
-        )
-    }?;
-    if let Err(st) = target_handle.write_opt(Handle::from_u64(new_h)) {
-        // SAFETY: roll back the newly created handle (even if
-        // `DUPLICATE_SAME_ATTRIBUTES` copied `OBJ_PROTECT_CLOSE`).
-        unsafe { handle::force_close_in(dst_proc, new_h) };
-        return Err(st);
-    }
+    let dst_target = if kernel_handle || dst_proc == crate::ps::process::system() {
+        None
+    } else {
+        // SAFETY: `dst_proc` is a live non-null `EPROCESS` per caller contract.
+        Some(unsafe { ObRef::<crate::ps::process::Process>::new_typed(dst_proc) })
+    };
+    let pending = handle::PendingHandle::reserve_in_process(
+        dst_target.as_ref(),
+        &obj,
+        access,
+        attrs,
+        kernel_handle,
+        2, /* ObDuplicateHandle */
+    )?;
+    pending.publish_to_opt(target_handle)?;
     if close_source {
         // SAFETY: `src_proc` is a live `EPROCESS`.
-        let _ = unsafe { handle::close_in(src_proc, source_handle.as_u64(), hmode) };
+        let _ = unsafe { handle::close_in(src_proc, source_handle.as_u64(), rq) };
     }
     Ok(STATUS_SUCCESS)
 }
@@ -790,24 +770,19 @@ pub(crate) fn duplicate_object(
     handle_attributes: u32,
     options: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const PROCESS_DUP_HANDLE: u32 = 0x0040;
-    let hmode = rq.handle_mode();
-
-    let (src_proc, _) = handle::reference_typed::<crate::ps::process::Process>(
-        source_process_handle,
-        PROCESS_DUP_HANDLE,
-        hmode,
-    )?;
+    let src_proc = handle::lookup::<
+        crate::ps::process::Process,
+        crate::ps::process::ProcessDupHandle,
+    >(source_process_handle, rq)?;
     let dst_proc = if target_process_handle.is_null() {
         None
     } else {
         Some(
-            handle::reference_typed::<crate::ps::process::Process>(
+            handle::lookup::<crate::ps::process::Process, crate::ps::process::ProcessDupHandle>(
                 target_process_handle,
-                PROCESS_DUP_HANDLE,
-                hmode,
+                rq,
             )?
-            .0,
+            .into_inner(),
         )
     };
     // SAFETY: `src_proc` and `dst_proc` are pinned by `ObRef` for this call.
@@ -840,7 +815,7 @@ pub(crate) fn query_object(
     const OBJECT_NAME_INFORMATION: u32 = 1;
     const OBJECT_TYPE_INFORMATION: u32 = 2;
     const OBJECT_HANDLE_FLAG_INFORMATION: u32 = 4;
-    let (held, info) = handle::reference_for(object_handle.as_u64(), None, 0, rq.handle_mode())?;
+    let (held, info) = handle::reference_for(object_handle.as_u64(), None, 0, rq)?;
     match class {
         OBJECT_BASIC_INFORMATION => {
             // `PUBLIC_OBJECT_BASIC_INFORMATION`: 56 bytes.
@@ -996,7 +971,6 @@ pub(crate) fn allocate_reserve_object(
     if reserve_type > 1 || memory_reserve_handle.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let mode = rq.raw_mode();
     let oa = object_attributes.capture_oa()?;
     let attrs_bits = oa.as_ref().map_or(0, |o| o.attributes());
     let Some(body) = object::create(&object::RESERVE_OBJECT_TYPE, 16) else {
@@ -1006,28 +980,23 @@ pub(crate) fn allocate_reserve_object(
     unsafe { body.cast::<u32>().write_unaligned(reserve_type) };
     // SAFETY: `body` carries the creator's reference.
     let held = unsafe { object::ObRef::adopt(body) };
-    let hmode = rq.handle_mode();
     let handle_attrs = Attributes {
         inherit: (attrs_bits & OBJ_INHERIT) != 0,
         protect_from_close: false,
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, attrs_bits);
-    // SAFETY: `held` owns a live `RESERVE_OBJECT_TYPE` body.
-    let h = unsafe { handle::open_with(held.body(), 0x001F_0003, handle_attrs, kernel_handle) }?;
-    if let Err(st) = memory_reserve_handle.write(Handle::from_u64(h)) {
-        let _ = handle::close_for(h, hmode);
-        return Err(st);
-    }
+    let kernel_handle = handle::is_kernel_handle_open(rq, attrs_bits);
+    let pending =
+        handle::PendingHandle::reserve_untyped(&held, 0x001F_0003, handle_attrs, kernel_handle)?;
+    pending.publish_to(memory_reserve_handle)?;
     Ok(STATUS_SUCCESS)
 }
-
-pub use crate::svc::zw::{ZwCreateDirectoryObject, ZwMakeTemporaryObject};
 
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
 mod embedded_tests {
     use super::*;
+    use crate::svc::zw::{ZwCreateDirectoryObject, ZwMakeTemporaryObject};
 
     use nk_ntabi::io::UNICODE_STRING;
 

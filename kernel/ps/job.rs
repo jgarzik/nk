@@ -25,9 +25,6 @@ const JOB_OBJECT_QUERY: u32 = 0x0004;
 const JOB_OBJECT_TERMINATE: u32 = 0x0008;
 const JOB_OBJECT_ALL_ACCESS: u32 = 0x001F_001F;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-const PROCESS_TERMINATE: u32 = 0x0001;
-const PROCESS_SET_QUOTA: u32 = 0x0100;
-const IO_COMPLETION_MODIFY_STATE: u32 = 0x0002;
 
 // `JOBOBJECTINFOCLASS` values (`winnt.h`).
 const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: u32 = 1;
@@ -534,7 +531,6 @@ pub(crate) fn create_job_object(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes.capture_oa()?;
     let (root, name, attrs) = match oa.as_ref() {
         Some(o) => (
@@ -548,9 +544,9 @@ pub(crate) fn create_job_object(
         oa.as_ref(),
         false,
         &object::JOB_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     )?;
-    let start = ob::resolve_namespace_root(root, name.is_empty(), mode)?;
+    let start = ob::resolve_namespace_root(root, name.is_empty(), rq)?;
     // SAFETY: current process is live.
     let creator_sid =
         unsafe { super::process::PsGetProcessSessionId(super::process::PsGetCurrentProcess()) };
@@ -568,13 +564,13 @@ pub(crate) fn create_job_object(
             held,
             (attrs & OBJ_PERMANENT) != 0,
             (attrs & OBJ_OPENIF) != 0,
-            mode,
+            rq,
         )?
     } else {
         ob::Inserted::Created(held)
     };
 
-    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
+    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
     let desired = if desired_access == 0 {
         JOB_OBJECT_ALL_ACCESS
     } else {
@@ -585,7 +581,7 @@ pub(crate) fn create_job_object(
         rq,
         (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
     )?;
-    let h = handle::open_typed(
+    let pending = handle::PendingHandle::reserve_typed(
         &target_ref,
         access,
         Attributes {
@@ -594,10 +590,7 @@ pub(crate) fn create_job_object(
         },
         kernel_handle,
     )?;
-    if let Err(st) = job_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-        return Err(st);
-    }
+    pending.publish_to(job_handle)?;
     Ok(if existed {
         STATUS_OBJECT_NAME_EXISTS
     } else {
@@ -612,7 +605,6 @@ pub(crate) fn open_job_object(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -623,9 +615,9 @@ pub(crate) fn open_job_object(
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
     let (found, granted) =
-        ob::open_by_name_typed::<Job>(root, &name, oa_attrs, desired_access, mode)?;
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
-    let h = handle::open_typed(
+        ob::open_by_name_typed::<Job>(root, &name, oa_attrs, desired_access, rq)?;
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
+    let pending = handle::PendingHandle::reserve_typed(
         &found,
         granted,
         Attributes {
@@ -634,10 +626,7 @@ pub(crate) fn open_job_object(
         },
         kernel_handle,
     )?;
-    if let Err(st) = job_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-        return Err(st);
-    }
+    pending.publish_to(job_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -648,7 +637,10 @@ pub(crate) fn assign_process_to_job_object(
     process_handle: nk_ntabi::ob::Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let job_ref = handle::lookup::<Job, JobAssignProcess>(job_handle, rq)?;
-    let proc_ref = handle::lookup::<super::process::Process, ProcessAssignJob>(process_handle, rq)?;
+    let proc_ref = handle::lookup::<super::process::Process, super::process::ProcessAssignJob>(
+        process_handle,
+        rq,
+    )?;
     // SAFETY: both `job_ref` and `proc_ref` are live referenced objects.
     Ok(unsafe { assign_process(job_ref.as_ptr(), proc_ref.as_ptr()) })
 }
@@ -808,11 +800,13 @@ pub(crate) fn set_information_job_object(
             let binding = if assoc.completion_port.is_null() {
                 None
             } else {
-                let (port_ref, _) = handle::reference_typed::<completion::IoCompletion>(
-                    nk_ntabi::ob::Handle::from_raw(assoc.completion_port),
-                    IO_COMPLETION_MODIFY_STATE,
-                    rq.handle_mode(),
-                )?;
+                let port_ref = handle::lookup::<
+                    completion::IoCompletion,
+                    completion::IoCompletionModifyState,
+                >(
+                    nk_ntabi::ob::Handle::from_raw(assoc.completion_port), rq
+                )?
+                .into_inner();
                 Some(IocpBinding {
                     port: port_ref,
                     key: assoc.completion_key.addr(),
@@ -830,17 +824,10 @@ pub(crate) fn set_information_job_object(
 }
 
 crate::define_right!(Job =>
-    struct JobAssignProcess = JOB_OBJECT_ASSIGN_PROCESS;
+    pub(crate) struct JobAssignProcess = JOB_OBJECT_ASSIGN_PROCESS;
     struct JobSetAttributes = JOB_OBJECT_SET_ATTRIBUTES;
     struct JobQuery = JOB_OBJECT_QUERY;
     struct JobTerminate = JOB_OBJECT_TERMINATE;
-);
-
-crate::define_right!(super::process::Process =>
-    struct ProcessAssignJob = PROCESS_SET_QUOTA | PROCESS_TERMINATE;
-    struct ProcessQueryAny =
-        nk_ntabi::user::PROCESS_QUERY_INFORMATION
-        | nk_ntabi::user::PROCESS_QUERY_LIMITED_INFORMATION;
 );
 
 /// `NtTerminateJobObject`: terminate all member processes of `job_handle` with
@@ -862,8 +849,10 @@ pub(crate) fn is_process_in_job(
     process_handle: nk_ntabi::ob::Handle,
     job_handle: nk_ntabi::ob::Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let proc_ref =
-        handle::lookup_any::<super::process::Process, ProcessQueryAny>(process_handle, rq)?;
+    let proc_ref = handle::lookup_any::<super::process::Process, super::process::ProcessQueryAny>(
+        process_handle,
+        rq,
+    )?;
     let job_ref = if job_handle.is_null() {
         None
     } else {
