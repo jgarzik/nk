@@ -344,16 +344,73 @@ fn file_ext_test() -> Result<(), &'static str> {
         } else if !CLOSE_SAW_TXN.load(Ordering::Acquire) {
             Err("txn parameter block was missing during IRP_MJ_CLOSE")
         } else {
-            Ok(())
+            open_proc_failure_does_not_call_close()
         }
     };
     MUT_CTX.store(0, Ordering::Release);
-    // SAFETY: local driver objects created above with no remaining devices.
-    unsafe {
-        object::dereference(upper_drv.cast());
-        object::dereference(lower_drv.cast());
+    for drv in [upper_drv, lower_drv] {
+        // SAFETY: local driver objects created above with no remaining devices.
+        unsafe { object::dereference(drv.cast()) };
     }
     res
+}
+
+/// When `OpenProcedure` refuses the first open (`HandleCount` `0 -> 1`),
+/// `CloseProcedure` must not be invoked.
+fn open_proc_failure_does_not_call_close() -> Result<(), &'static str> {
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use nk_ntabi::status::{NTSTATUS, STATUS_ACCESS_DENIED, STATUS_SUCCESS};
+
+    static OPENS: AtomicU32 = AtomicU32::new(0);
+    static CLOSES: AtomicU32 = AtomicU32::new(0);
+
+    /// # Safety
+    /// Invoked by `win32::invoke_callout`; ignores pointer parameters.
+    unsafe extern "C" fn test_win32_callout(
+        _context: *mut c_void,
+        callout_type: u32,
+        _params: *mut c_void,
+    ) -> NTSTATUS {
+        match callout_type {
+            0x10 => {
+                OPENS.fetch_add(1, Ordering::AcqRel);
+                STATUS_ACCESS_DENIED
+            }
+            0x0D => {
+                CLOSES.fetch_add(1, Ordering::AcqRel);
+                STATUS_SUCCESS
+            }
+            _ => STATUS_SUCCESS,
+        }
+    }
+
+    let Some(raw) = object::create(&object::WINDOW_STATION_TYPE, 16) else {
+        return Err("object::create for OpenProcedure refusal test failed");
+    };
+    OPENS.store(0, Ordering::Release);
+    CLOSES.store(0, Ordering::Release);
+    // SAFETY: `raw` is a newly created `WINDOW_STATION_TYPE` object with 1 ref
+    // and `test_win32_callout` is a static `Win32CalloutFn` cleared below.
+    let obj = unsafe {
+        crate::ps::win32::PsEstablishWin32Callouts(test_win32_callout as *const c_void);
+        object::ObRef::adopt(raw)
+    };
+    let res = handle::PendingHandle::reserve_untyped(
+        &obj,
+        0,
+        nk_ob::handles::Attributes::default(),
+        true,
+    );
+    drop(obj);
+    crate::ps::win32::clear_for_test();
+    if !matches!(res, Err(STATUS_ACCESS_DENIED)) {
+        return Err("PendingHandle::reserve_untyped did not propagate OpenProcedure error");
+    }
+    if OPENS.load(Ordering::Acquire) != 1 || CLOSES.load(Ordering::Acquire) != 0 {
+        return Err("failed first OpenProcedure unexpectedly invoked CloseProcedure");
+    }
+    Ok(())
 }
 
 /// This file's test groups, in the order they run.

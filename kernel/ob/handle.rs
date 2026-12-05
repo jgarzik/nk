@@ -476,11 +476,18 @@ pub unsafe fn open_with_reason(
 
 /// Undo a pre-incremented handle count (and optional `OpenProcedure`) when
 /// handle insertion fails.
+///
+/// `close_on_last` controls whether dropping `HandleCount` from `1 -> 0`
+/// invokes `CloseProcedure` when `open_called` is false: `true` for cancelling
+/// an already-admitted `PendingHandle` (whose live peer handle may have closed
+/// concurrently), and `false` when `OpenProcedure` itself refused the first
+/// open (`post_count == 1`).
 fn undo_handle_claim(
     obj: &ObRef,
     target: Option<&ObRef<crate::ps::process::Process>>,
     ty: &object::ObjectType,
     open_called: bool,
+    close_on_last: bool,
 ) {
     let body = obj.cast::<u8>();
     let owner = target.map_or_else(crate::ps::process::system, ObRef::as_ptr);
@@ -488,7 +495,7 @@ fn undo_handle_claim(
     // `owner` alive.
     unsafe {
         let was = object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize;
-        if (open_called || was == 1)
+        if (open_called || (close_on_last && was == 1))
             && let Some(close_proc) = ty.close_procedure()
         {
             close_proc(owner.cast(), body.cast(), 0, was);
@@ -513,29 +520,32 @@ fn claim_handle_open(
     let owner = target.map_or_else(crate::ps::process::system, ObRef::as_ptr);
     // SAFETY: `obj` keeps `body` alive and `target` (or `system()`) keeps
     // `owner` alive.
-    let open_result = unsafe {
+    let (post_count, open_result) = unsafe {
         let post_count = object::handle_count(body)
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1) as u32;
-        ty.open_procedure().map(|open_proc| {
-            let mode = if kernel {
-                nk_ntabi::io::KERNEL_MODE
-            } else {
-                nk_ntabi::io::USER_MODE
-            };
-            open_proc(
-                open_reason,
-                mode,
-                owner.cast(),
-                body.cast(),
-                core::ptr::from_mut(granted),
-                post_count,
-            )
-        })
+        (
+            post_count,
+            ty.open_procedure().map(|open_proc| {
+                let mode = if kernel {
+                    nk_ntabi::io::KERNEL_MODE
+                } else {
+                    nk_ntabi::io::USER_MODE
+                };
+                open_proc(
+                    open_reason,
+                    mode,
+                    owner.cast(),
+                    body.cast(),
+                    core::ptr::from_mut(granted),
+                    post_count,
+                )
+            }),
+        )
     };
     match open_result {
         Some(status) if !nt_success(status) => {
-            undo_handle_claim(obj, target, ty, false);
+            undo_handle_claim(obj, target, ty, false, post_count > 1);
             Err(status)
         }
         Some(_) => Ok(true),
@@ -606,14 +616,14 @@ impl PendingHandle {
             let mut table = handle_table.0.lock();
             if table.closed {
                 drop(table);
-                undo_handle_claim(&obj, target.as_ref(), ty, open_called);
+                undo_handle_claim(&obj, target.as_ref(), ty, open_called, true);
                 return Err(STATUS_PROCESS_IS_TERMINATING);
             }
             match table.handles.reserve() {
                 Ok(idx) => idx,
                 Err(err) => {
                     drop(table);
-                    undo_handle_claim(&obj, target.as_ref(), ty, open_called);
+                    undo_handle_claim(&obj, target.as_ref(), ty, open_called, true);
                     return Err(status(err));
                 }
             }
@@ -863,7 +873,7 @@ impl Drop for PendingHandle {
         if let Some(handle_table) = Self::resolve_table(&self.target, self.kernel) {
             let _ = handle_table.0.lock().handles.cancel(self.index);
             let ty = obj.object_type();
-            undo_handle_claim(&obj, self.target.as_ref(), ty, self.open_called);
+            undo_handle_claim(&obj, self.target.as_ref(), ty, self.open_called, true);
         }
     }
 }
@@ -937,7 +947,7 @@ unsafe fn open_in_at(
     let mut table = handle_table.0.lock();
     if table.closed {
         drop(table);
-        undo_handle_claim(&owned_obj, Some(&target), ty, open_called);
+        undo_handle_claim(&owned_obj, Some(&target), ty, open_called, true);
         return Err(STATUS_PROCESS_IS_TERMINATING);
     }
     if let Err(err) =
@@ -946,7 +956,7 @@ unsafe fn open_in_at(
             .insert_at(index, Entry(owned_obj.cast::<u8>()), granted, attributes)
     {
         drop(table);
-        undo_handle_claim(&owned_obj, Some(&target), ty, open_called);
+        undo_handle_claim(&owned_obj, Some(&target), ty, open_called, true);
         return Err(status(err));
     }
     let _ = owned_obj.into_raw();
