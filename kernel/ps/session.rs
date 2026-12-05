@@ -27,7 +27,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::offset_of;
 use core::ops::Deref;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use nk_ntabi::status::*;
 
 /// Minimal `_MM_SESSION_SPACE`-compatible header stored at `EPROCESS.Session`,
@@ -166,8 +166,6 @@ static SESSIONS: PushLock<Vec<(u32, usize)>> =
 /// initially; updated to Session 1 when interactive session boots or via
 /// `RtlSetActiveConsoleId`).
 static ACTIVE_CONSOLE_ID: AtomicU32 = AtomicU32::new(0);
-/// Foreground process ID of the active console session.
-static CONSOLE_FOREGROUND_PID: AtomicU64 = AtomicU64::new(0);
 
 /// Return the active local console session ID.
 pub fn active_console_id() -> u32 {
@@ -180,9 +178,8 @@ pub fn set_active_console_id(session_id: u32) {
     crate::ke::time::set_shared_active_console_id(session_id);
 }
 
-/// Set the active console session's foreground PID and mirror it to `KUSER_SHARED_DATA`.
+/// Set the active console session's foreground PID in `KUSER_SHARED_DATA`.
 pub fn set_console_foreground_pid(pid: u64) {
-    CONSOLE_FOREGROUND_PID.store(pid, Ordering::Release);
     crate::ke::time::set_shared_console_foreground_pid(pid);
 }
 
@@ -489,8 +486,6 @@ pub unsafe fn leave_process_session(proc_body: *mut super::process::Process) {
 #[repr(C)]
 struct SessionObject {
     session_id: u32,
-    state: AtomicU32,
-    sequence: AtomicU32,
 }
 
 // SAFETY: `SESSION_TYPE` bodies are `SessionObject` initialized before publication.
@@ -564,15 +559,9 @@ pub(crate) fn open_session(
             let sid = parse_session_id_from_name(&wide).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
             let start = crate::ob::resolve_namespace_root(root, false, rq)?;
             let leaf = crate::ob::leaf(&wide);
-            let obj = crate::ob::object::create_named_typed(
-                leaf,
-                SessionObject {
-                    session_id: sid,
-                    state: AtomicU32::new(1),
-                    sequence: AtomicU32::new(0),
-                },
-            )
-            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+            let obj =
+                crate::ob::object::create_named_typed(leaf, SessionObject { session_id: sid })
+                    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
             // SAFETY: caller passed `SeCreatePermanentPrivilege` above; kernel
             // creates the `\KernelObjects\Session*` entry on demand.
             let kern_rq = unsafe { crate::svc::capture::Requestor::kernel() };
@@ -632,9 +621,7 @@ pub(crate) fn notify_change_session(
         }
     }
     let held = crate::ob::handle::lookup::<SessionObject, SessionModifyAccess>(session_handle, rq)?;
-    held.state.store(new_state, Ordering::Release);
-    held.sequence
-        .store(change_sequence_number, Ordering::Release);
+    let _ = (new_state, change_sequence_number);
     if event == IO_SESSION_EVENT_CONNECTED && held.session_id != 0 {
         set_active_console_id(held.session_id);
     }

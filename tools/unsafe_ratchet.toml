@@ -112,7 +112,7 @@ transmute_allowlist = [
 
 [production]
 interior_unsafe_fn = 1105
-unsafe_stmts = 13882
+unsafe_stmts = 13879
 safe_fn_raw_ptr = 322
 unsafe_impl_send_sync = 94
 missing_invariants = 20
@@ -122,7 +122,7 @@ mode_lowering = 82
 dot_body = 77
 provenance = 292
 ignored_user_params = 56
-atomics = 475
+atomics = 443
 
 [selftest]
 unsafe_stmts = 6315
@@ -156,11 +156,11 @@ mode_lowering = 4
 dot_body = 0
 provenance = 10
 ignored_user_params = 0
-atomics = 55
+atomics = 43
 
 [subsystems.cc]
 interior_unsafe_fn = 44
-unsafe_stmts = 567
+unsafe_stmts = 566
 safe_fn_raw_ptr = 15
 unsafe_impl_send_sync = 5
 missing_invariants = 0
@@ -170,7 +170,7 @@ mode_lowering = 0
 dot_body = 1
 provenance = 0
 ignored_user_params = 0
-atomics = 37
+atomics = 34
 
 [subsystems.cm]
 interior_unsafe_fn = 17
@@ -212,7 +212,7 @@ mode_lowering = 0
 dot_body = 5
 provenance = 23
 ignored_user_params = 18
-atomics = 30
+atomics = 29
 
 [subsystems.export]
 interior_unsafe_fn = 0
@@ -240,7 +240,7 @@ mode_lowering = 0
 dot_body = 0
 provenance = 8
 ignored_user_params = 0
-atomics = 15
+atomics = 14
 
 [subsystems.hal]
 interior_unsafe_fn = 32
@@ -254,11 +254,11 @@ mode_lowering = 0
 dot_body = 0
 provenance = 2
 ignored_user_params = 0
-atomics = 21
+atomics = 20
 
 [subsystems.io]
 interior_unsafe_fn = 199
-unsafe_stmts = 2939
+unsafe_stmts = 2937
 safe_fn_raw_ptr = 38
 unsafe_impl_send_sync = 9
 missing_invariants = 0
@@ -268,7 +268,7 @@ mode_lowering = 12
 dot_body = 11
 provenance = 39
 ignored_user_params = 11
-atomics = 23
+atomics = 19
 
 [subsystems.kd]
 interior_unsafe_fn = 2
@@ -352,7 +352,7 @@ mode_lowering = 0
 dot_body = 0
 provenance = 18
 ignored_user_params = 0
-atomics = 10
+atomics = 9
 
 [subsystems.po]
 interior_unsafe_fn = 14
@@ -380,7 +380,7 @@ mode_lowering = 6
 dot_body = 2
 provenance = 62
 ignored_user_params = 0
-atomics = 44
+atomics = 37
 
 [subsystems.root]
 interior_unsafe_fn = 2
@@ -422,7 +422,7 @@ mode_lowering = 20
 dot_body = 1
 provenance = 3
 ignored_user_params = 7
-atomics = 24
+atomics = 22
 
 [subsystems.svc]
 interior_unsafe_fn = 54

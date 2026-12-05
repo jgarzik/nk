@@ -41,7 +41,7 @@ use crate::mm::pool;
 use crate::mm::section::SectionRef;
 use core::cell::{Cell, UnsafeCell};
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use nk_cc::mbcb::Mbcb;
 use nk_cc::vacbidx::VacbIndex;
 use nk_ntabi::cc::CACHE_UNINITIALIZE_EVENT;
@@ -129,8 +129,6 @@ pub struct Scm {
     pub log_handle: Cell<*mut core::ffi::c_void>,
     pub flush_to_lsn: Cell<Option<FlushToLsnCallback>>,
     pub query_log_flags: Cell<u32>,
-    /// Parallel flush opt-in (`CcSetParallelFlushFile`).
-    pub parallel_flush: AtomicBool,
     // Set while the map is being created, then fixed until it is
     // deleted.
     pub sop: *mut SECTION_OBJECT_POINTERS,
@@ -263,8 +261,6 @@ pub static DIRTY: SpinLock<Dirty> = SpinLock::new(
     },
 );
 
-static STARTED: AtomicBool = AtomicBool::new(false);
-
 /// How many views the cache manager maps at once: NK's choice, 64 MiB
 /// of the system cache.
 const VIEWS: usize = 256;
@@ -274,7 +270,6 @@ const VIEWS: usize = 256;
 pub fn init() -> Result<(), &'static str> {
     vacb::init(VIEWS)?;
     lazy::init()?;
-    STARTED.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -606,18 +601,11 @@ pub unsafe extern "C" fn CcGetCachedDirtyPageCountForFile(
 }
 
 /// `CcSetParallelFlushFile`: opt a cached stream in or out of parallel flushing.
+/// NK flushes streams serially.
 ///
 /// # Safety
-/// `file` is a live `FILE_OBJECT`.
-pub unsafe extern "C" fn CcSetParallelFlushFile(file: *mut FILE_OBJECT, enable: u8) {
-    if file.is_null() {
-        return;
-    }
-    // SAFETY: per caller contract.
-    if let Some(scm) = unsafe { scm_of(file).as_ref() } {
-        scm.parallel_flush.store(enable != 0, Ordering::Release);
-    }
-}
+/// `file` is null or a live `FILE_OBJECT`.
+pub unsafe extern "C" fn CcSetParallelFlushFile(_file: *mut FILE_OBJECT, _enable: u8) {}
 
 /// `CcIsCacheManagerCallbackNeeded`: true iff `status == STATUS_CACHE_MANAGER_CALLBACK_NEEDED`
 /// (`0xC000A008`), matching Win10 `ntoskrnl.exe`.

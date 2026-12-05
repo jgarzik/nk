@@ -39,6 +39,31 @@ mod test;
 #[cfg(feature = "selftest")]
 pub mod testhooks;
 #[cfg(not(feature = "selftest"))]
+pub mod testhooks {
+    //! Zero-cost no-op stubs when built without `selftest`.
+
+    #[inline(always)]
+    pub fn note_mount() {}
+
+    #[inline(always)]
+    pub fn take_paging_fail() -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub fn record_acpi_driver_table(_addr: usize) {}
+
+    #[inline(always)]
+    pub fn test_callback_dispatcher() -> u64 {
+        0
+    }
+
+    #[inline(always)]
+    pub fn capture_user_observer(_code: u32, _pc: u64, _info0: u64, _info1: u64) -> bool {
+        false
+    }
+}
+#[cfg(not(feature = "selftest"))]
 mod test {
     //! Minimal boot-abort helper when built without `selftest`.
     use core::fmt;

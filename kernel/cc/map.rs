@@ -64,7 +64,6 @@ fn new_scm(
             log_handle: Cell::new(core::ptr::null_mut()),
             flush_to_lsn: Cell::new(None),
             query_log_flags: Cell::new(0),
-            parallel_flush: core::sync::atomic::AtomicBool::new(false),
             sop,
             file_object: Cell::new(core::ptr::null_mut()),
             callbacks,

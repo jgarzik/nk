@@ -13,7 +13,6 @@ use crate::svc::pod::IntoBytes;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU32, Ordering};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
@@ -203,8 +202,8 @@ pub struct Job {
     ready: object::Opaque<KEVENT>,
     /// `EJOB.JobLock` (`ERESOURCE`) exposed via `PsGetJobLock`.
     job_lock: object::Opaque<nk_ntabi::ex::ERESOURCE>,
-    /// Session ID associated with this job (`EJOB.SessionId`).
-    session_id: AtomicU32,
+    /// Session ID associated with this job (`EJOB.SessionId`), immutable after creation.
+    session_id: u32,
     inner: PushLock<JobInner>,
 }
 
@@ -226,7 +225,7 @@ impl Job {
             ready: object::Opaque::new(unsafe { core::mem::zeroed() }),
             // SAFETY: `ERESOURCE` is POD and initialized immediately below.
             job_lock: object::Opaque::new(unsafe { core::mem::zeroed() }),
-            session_id: AtomicU32::new(creator_sid),
+            session_id: creator_sid,
             inner: PushLock::ranked(
                 crate::ex::pushlock::PassiveRank::Job,
                 JobInner {
@@ -388,7 +387,7 @@ pub unsafe extern "C" fn PsGetJobSessionId(job: *mut Job) -> u32 {
         return u32::MAX;
     }
     // SAFETY: per the contract.
-    unsafe { (*job).session_id.load(Ordering::Acquire) }
+    unsafe { (*job).session_id }
 }
 
 /// `PsGetProcessCommonJob`: return the common job shared by two processes, or null.

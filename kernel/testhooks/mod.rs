@@ -120,3 +120,110 @@ pub fn fbcon_top_row_checksum() -> Option<u64> {
     }
     Some(hash)
 }
+
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+/// Monotonic count of successful non-RAW volume mounts completed via
+/// `io::mount::mounted_by`, used by tests to confirm a fresh remount.
+static MOUNT_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Record a successful non-RAW filesystem mount.
+pub fn note_mount() {
+    MOUNT_COUNT.fetch_add(1, Ordering::Release);
+}
+
+/// Number of successful non-RAW filesystem mounts since boot.
+pub fn mount_count() -> u64 {
+    MOUNT_COUNT.load(Ordering::Acquire)
+}
+
+/// Fault-injection flag for `io::paging::send`: forces the next paging IRP
+/// allocation to fail as if pool were exhausted.
+static PAGING_FAIL_NEXT: AtomicBool = AtomicBool::new(false);
+
+/// Have the next paging request fail for want of an IRP.
+pub fn fail_next_allocation() {
+    PAGING_FAIL_NEXT.store(true, Ordering::Release);
+}
+
+/// Consume the paging fault-injection flag.
+pub fn take_paging_fail() -> bool {
+    PAGING_FAIL_NEXT.swap(false, Ordering::AcqRel)
+}
+
+/// Last ACPI driver dispatch table address passed to `HalInitPowerManagement`
+/// (observed by `hal::acpi::test`).
+static ACPI_DRIVER_TABLE: AtomicUsize = AtomicUsize::new(0);
+
+/// Record the driver table address passed to `HalInitPowerManagement`.
+pub fn record_acpi_driver_table(addr: usize) {
+    ACPI_DRIVER_TABLE.store(addr, Ordering::Release);
+}
+
+/// Read the last recorded ACPI driver table address.
+pub fn acpi_driver_table() -> usize {
+    ACPI_DRIVER_TABLE.load(Ordering::Acquire)
+}
+
+/// Swap the recorded ACPI driver table address, returning the previous value.
+pub fn swap_acpi_driver_table(addr: usize) -> usize {
+    ACPI_DRIVER_TABLE.swap(addr, Ordering::AcqRel)
+}
+
+/// Optional synthetic `KiUserCallbackDispatcher` address used ONLY by
+/// `process::create_minimal` kernel self-tests that have no mapped `ntdll.dll`.
+static TEST_CALLBACK_DISPATCHER: AtomicU64 = AtomicU64::new(0);
+
+/// Set or clear the fallback callback dispatcher VA for minimal self-test processes.
+pub fn set_test_callback_dispatcher(va: u64) {
+    TEST_CALLBACK_DISPATCHER.store(va, Ordering::Release);
+}
+
+/// Read the synthetic callback dispatcher VA (or `0` when none is installed).
+pub fn test_callback_dispatcher() -> u64 {
+    TEST_CALLBACK_DISPATCHER.load(Ordering::Acquire)
+}
+
+/// Exception observer for Ring 3 / EL0 isolation self-tests (`selftest::user`).
+static OBSERVER_ARMED: AtomicBool = AtomicBool::new(false);
+static OBSERVER_CODE: AtomicU32 = AtomicU32::new(0);
+static OBSERVER_PC: AtomicU64 = AtomicU64::new(0);
+static OBSERVER_INFO0: AtomicU64 = AtomicU64::new(0);
+static OBSERVER_INFO1: AtomicU64 = AtomicU64::new(0);
+
+/// Arm or disarm the user-mode exception observer used by `user.stub`.
+pub fn set_exception_observer(armed: bool) {
+    if armed {
+        OBSERVER_CODE.store(0, Ordering::Relaxed);
+        OBSERVER_PC.store(0, Ordering::Relaxed);
+        OBSERVER_INFO0.store(0, Ordering::Relaxed);
+        OBSERVER_INFO1.store(0, Ordering::Relaxed);
+    }
+    OBSERVER_ARMED.store(armed, Ordering::Release);
+}
+
+/// Last user-mode exception recorded while the observer was armed:
+/// `(code, pc, info0, info1)`.
+pub fn observed_exception() -> (u32, u64, u64, u64) {
+    (
+        OBSERVER_CODE.load(Ordering::Acquire),
+        OBSERVER_PC.load(Ordering::Acquire),
+        OBSERVER_INFO0.load(Ordering::Acquire),
+        OBSERVER_INFO1.load(Ordering::Acquire),
+    )
+}
+
+/// If the selftest exception observer is armed, record `(code, pc, info0, info1)`,
+/// disarm the observer, and return `true` so the caller terminates the thread.
+pub fn capture_user_observer(code: u32, pc: u64, info0: u64, info1: u64) -> bool {
+    if OBSERVER_ARMED.load(Ordering::Acquire) {
+        OBSERVER_CODE.store(code, Ordering::Relaxed);
+        OBSERVER_PC.store(pc, Ordering::Relaxed);
+        OBSERVER_INFO0.store(info0, Ordering::Relaxed);
+        OBSERVER_INFO1.store(info1, Ordering::Relaxed);
+        OBSERVER_ARMED.store(false, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}

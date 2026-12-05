@@ -23,8 +23,6 @@ static FB_FORMAT: AtomicU32 = AtomicU32::new(0);
 /// Whether the display driver (`dxgkrnl` / `BasicDisplay`) has claimed
 /// ownership of the boot framebuffer.
 static DISPLAY_OWNED_BY_DRIVER: AtomicBool = AtomicBool::new(false);
-/// Virtual address registered by `InbvSetVirtualFrameBuffer`.
-static VIRTUAL_FB: AtomicU64 = AtomicU64::new(0);
 
 /// Record the UEFI GOP framebuffer descriptor handed over by `nkload`.
 pub fn init(info: &BootInfo) {
@@ -105,11 +103,10 @@ pub extern "C" fn InbvNotifyDisplayOwnershipChange(flags: u32, _callback: *mut c
 
 /// `InbvSetVirtualFrameBuffer`: called by `dxgkrnl.sys` to publish the kernel
 /// virtual mapping of the linear framebuffer.
-pub extern "C" fn InbvSetVirtualFrameBuffer(virtual_fb: *mut c_void) -> NTSTATUS {
+pub extern "C" fn InbvSetVirtualFrameBuffer(_virtual_fb: *mut c_void) -> NTSTATUS {
     if framebuffer().is_none() {
         return STATUS_NOT_IMPLEMENTED;
     }
-    VIRTUAL_FB.store(virtual_fb.addr() as u64, Ordering::Release);
     STATUS_SUCCESS
 }
 

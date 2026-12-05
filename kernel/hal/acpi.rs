@@ -15,10 +15,6 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, Ordering};
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
-/// The table of its routines the ACPI driver gave the HAL, or null
-/// before it has.
-static DRIVER_TABLE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
-
 /// `HalDispatchTable.HalInitPowerManagement`: take the ACPI driver's
 /// table of routines and give it the HAL's.
 ///
@@ -31,7 +27,7 @@ pub unsafe extern "C" fn HalInitPowerManagement(
     if driver_table.is_null() || hal_table.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    DRIVER_TABLE.store(driver_table, Ordering::Release);
+    crate::testhooks::record_acpi_driver_table(driver_table.addr());
     // SAFETY: the caller's.
     unsafe { hal_table.write_unaligned(HalAcpiDispatchTable.address().cast()) };
     STATUS_SUCCESS
@@ -182,7 +178,7 @@ pub fn init() {
 pub fn test() -> Result<(), &'static str> {
     type Exchange = unsafe extern "C" fn(*mut c_void, *mut *const c_void) -> NTSTATUS;
     type GetTable = unsafe extern "C" fn(u32, *const [u8; 6], *const [u8; 8]) -> *mut c_void;
-    let before = DRIVER_TABLE.load(Ordering::Acquire);
+    let before = crate::testhooks::acpi_driver_table();
     let mut drivers = [0u64; 2];
     let mut hal: *const c_void = core::ptr::null();
     // SAFETY: the slot holds `HalInitPowerManagement`, of this type.
@@ -191,10 +187,10 @@ pub fn test() -> Result<(), &'static str> {
     };
     // SAFETY: locals for both tables.
     let status = unsafe { exchange(drivers.as_mut_ptr().cast(), &raw mut hal) };
-    let taken = DRIVER_TABLE.swap(before, Ordering::AcqRel);
+    let taken = crate::testhooks::swap_acpi_driver_table(before);
     if status != STATUS_SUCCESS
         || hal != HalAcpiDispatchTable.address().cast()
-        || taken != drivers.as_mut_ptr().cast()
+        || taken != drivers.as_mut_ptr().addr()
     {
         return Err("the tables were not exchanged");
     }

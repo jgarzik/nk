@@ -8,7 +8,7 @@
 
 #![allow(non_snake_case)]
 
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, Ordering};
 use nk_ntabi::io::DRIVER_OBJECT;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
@@ -22,17 +22,14 @@ const DRVO_PRIORITY_CALLBACK: u32 = 0x200;
 /// How many routines there can be, as on Windows.
 const ROUTINES: usize = 8;
 
-/// A registered routine: its driver, null for a free place, and the
-/// routine.
+/// A registered routine slot: its driver, or null when free.
 struct Routine {
     driver: AtomicPtr<DRIVER_OBJECT>,
-    routine: AtomicUsize,
 }
 
 static REGISTERED: [Routine; ROUTINES] = [const {
     Routine {
         driver: AtomicPtr::new(core::ptr::null_mut()),
-        routine: AtomicUsize::new(0),
     }
 }; ROUTINES];
 
@@ -45,7 +42,7 @@ static REGISTERED: [Routine; ROUTINES] = [const {
 /// `driver` is a live driver object.
 pub unsafe extern "C" fn IoRegisterPriorityCallback(
     driver: *mut DRIVER_OBJECT,
-    routine: usize,
+    _routine: usize,
 ) -> NTSTATUS {
     // SAFETY: per the contract; a driver registers from its own entry
     // point or unload path, one at a time.
@@ -60,7 +57,6 @@ pub unsafe extern "C" fn IoRegisterPriorityCallback(
                 .compare_exchange(free, driver, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                place.routine.store(routine, Ordering::Release);
                 super::driver::set_driver_flags(driver, DRVO_PRIORITY_CALLBACK);
                 return STATUS_SUCCESS;
             }
@@ -82,7 +78,6 @@ pub unsafe extern "C" fn IoUnregisterPriorityCallback(driver: *mut DRIVER_OBJECT
         }
         for place in &REGISTERED {
             if place.driver.load(Ordering::Acquire) == driver {
-                place.routine.store(0, Ordering::Release);
                 place.driver.store(core::ptr::null_mut(), Ordering::Release);
             }
         }

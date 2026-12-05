@@ -82,8 +82,6 @@ pub struct TokenBody {
     /// Mutable session ID updated by `NtSetInformationToken(TokenSessionId)`
     /// and `ps::session::set_process_session`.
     session_id: AtomicU32,
-    /// Mutable `TokenSessionReference` flag (`NtSetInformationToken`).
-    session_reference: AtomicU32,
     /// Mutable `TOKEN_MANDATORY_POLICY` flags (default `1` = `NO_WRITE_UP`).
     mandatory_policy: AtomicU32,
     /// Mutable `TokenUIAccess` flag (default `1` for system tokens).
@@ -246,7 +244,6 @@ pub fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
     let held = object::create_typed(TokenBody {
         magic: MAGIC_REAL,
         session_id: AtomicU32::new(initial_session),
-        session_reference: AtomicU32::new(1),
         mandatory_policy: AtomicU32::new(initial_mandatory),
         ui_access: AtomicU32::new(initial_ui_access),
         virtualization_allowed: AtomicU32::new(initial_virt_allowed),
@@ -532,11 +529,6 @@ impl TokenBody {
         let next = dacl.map(alloc::sync::Arc::new);
         let old = self.defaults.lock().default_dacl.replace(next);
         drop(old);
-    }
-
-    /// Update the token's `TokenSessionReference` flag.
-    pub fn set_session_reference(&self, value: u32) {
-        self.session_reference.store(value, Ordering::Release);
     }
 
     /// This token's unique `TokenId` LUID.
