@@ -3171,7 +3171,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         NtAccessCheck, NtCreateLowBoxToken, NtOpenProcessTokenEx, NtQueryInformationToken,
         NtSetInformationToken,
     };
-    use crate::testhooks::PreviousModeGuard;
+    use crate::testhooks::with_user_previous_mode;
     use nk_ntabi::io::USER_MODE;
     use nk_ntabi::ob::GENERIC_MAPPING;
     use nk_ntabi::se::PRIVILEGE_SET;
@@ -3383,8 +3383,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
             false,
         )
     } {
-        let st_denied = {
-            let _um = PreviousModeGuard::enter(USER_MODE);
+        let st_denied = with_user_previous_mode(|| {
             // SAFETY: access check runs before probing pointer.
             unsafe {
                 NtSetInformationToken(
@@ -3394,7 +3393,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
                     size_of::<MandatoryLabel>() as u32,
                 )
             }
-        };
+        });
         let _ = handle::close_for(h_ro, &crate::svc::capture::Requestor::user());
         if st_denied != STATUS_ACCESS_DENIED {
             let _ = handle::close(h_low.as_u64());
@@ -3406,13 +3405,12 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     }
 
     // 4. verify `with_kernel_previous_mode` switches to KernelMode and restores UserMode.
-    let (seen_inside, restored) = {
-        let _um = PreviousModeGuard::enter(USER_MODE);
+    let (seen_inside, restored) = with_user_previous_mode(|| {
         // SAFETY: selftest verifying `with_kernel_previous_mode` switches and restores mode.
         let inside = unsafe { with_kernel_previous_mode(previous_mode) };
         let after = previous_mode();
         (inside, after)
-    };
+    });
     let _ = handle::close(h_low.as_u64());
     let _ = handle::close(h_tok.as_u64());
     if seen_inside != KERNEL_MODE || restored != USER_MODE {
@@ -3435,7 +3433,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
 fn ob_audit() -> Result<(), &'static str> {
     use crate::ob::{object, security};
     use crate::se::impersonate::{PsImpersonateClient, PsRevertToSelf};
-    use crate::testhooks::PreviousModeGuard;
+    use crate::testhooks::with_user_previous_mode;
     use nk_ntabi::io::{FILE_OBJECT, USER_MODE};
     use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_PRIVILEGE_NOT_HELD, STATUS_SUCCESS};
 
@@ -3602,8 +3600,7 @@ fn ob_audit() -> Result<(), &'static str> {
             return Err("ObCreateObject failed for OBJ_OPENIF check");
         }
         let mut h_out = nk_ntabi::ob::Handle::NULL;
-        let st_ins = {
-            let _um = PreviousModeGuard::enter(USER_MODE);
+        let st_ins = with_user_previous_mode(|| {
             // SAFETY: `obj` is a freshly created event from `ObCreateObject`; `ObInsertObject` consumes its reference.
             unsafe {
                 object::ObInsertObject(
@@ -3615,7 +3612,7 @@ fn ob_audit() -> Result<(), &'static str> {
                     &raw mut h_out,
                 )
             }
-        };
+        });
         if st_ins != STATUS_ACCESS_DENIED {
             if !h_out.is_null() {
                 let _ = handle::close_for(h_out.as_u64(), &crate::svc::capture::Requestor::user());
@@ -3687,8 +3684,7 @@ fn ob_audit() -> Result<(), &'static str> {
     // SAFETY: handle now owns a reference; drop creation reference.
     unsafe { object::dereference(null_sd_evt) };
     let mut h_dup = nk_ntabi::ob::Handle::NULL;
-    let st_dup = {
-        let _um = PreviousModeGuard::enter(USER_MODE);
+    let st_dup = with_user_previous_mode(|| {
         // SAFETY: NtDuplicateObject checks access expansion before copying handle.
         unsafe {
             crate::svc::nt::NtDuplicateObject(
@@ -3701,7 +3697,7 @@ fn ob_audit() -> Result<(), &'static str> {
                 0,
             )
         }
-    };
+    });
     let _ = handle::close_for(h_ro, &crate::svc::capture::Requestor::user());
     if !h_dup.is_null() {
         let _ = handle::close_for(h_dup.as_u64(), &crate::svc::capture::Requestor::user());
@@ -4171,7 +4167,7 @@ fn ps_audit() -> Result<(), &'static str> {
     use crate::ps::{cid, process};
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicBool, Ordering};
-    use nk_ntabi::io::{KERNEL_MODE, USER_MODE};
+    use nk_ntabi::io::KERNEL_MODE;
     use nk_ntabi::status::*;
 
     // 1. `create_unstarted` must NOT publish into `PspCidTable` until `begin`,
@@ -4321,43 +4317,40 @@ fn ps_audit() -> Result<(), &'static str> {
     let unpriv_tok = crate::se::token::create(nk_se::token::Token::anonymous())
         .ok_or("failed to create anonymous token in ps.audit")?;
     let cur_thread = thread::current();
-    let sec10_res: Result<(), &'static str> = {
-        let _guard = crate::testhooks::PreviousModeGuard::enter(USER_MODE);
-        (|| {
-            // SAFETY: `cur_thread` and `unpriv_tok` are live.
-            let imp_st = unsafe {
-                crate::se::impersonate::PsImpersonateClient(
-                    cur_thread.cast(),
-                    unpriv_tok.as_ptr(),
-                    0,
-                    0,
-                    2, /* SecurityImpersonation */
-                )
-            };
-            if imp_st != STATUS_SUCCESS {
-                return Err("PsImpersonateClient failed in ps.audit");
-            }
-            // SAFETY: testing UserMode privilege check (null/0 skips staging copy).
-            let st_bg = unsafe {
-                crate::svc::nt::NtQuerySystemInformation(
-                    nk_ntabi::sysinfo::SYSTEM_BOOT_GRAPHICS_INFORMATION_CLASS,
-                    core::ptr::null_mut(),
-                    0,
-                    core::ptr::null_mut(),
-                )
-            };
-            if st_bg != STATUS_PRIVILEGE_NOT_HELD {
-                return Err("SystemBootGraphicsInformation allowed unprivileged UserMode");
-            }
-            // SAFETY: testing UserMode privilege check on class 132.
-            let st_con =
-                unsafe { crate::svc::nt::NtSetSystemInformation(132, core::ptr::null_mut(), 0) };
-            if st_con != STATUS_PRIVILEGE_NOT_HELD {
-                return Err("SystemConsoleInformation allowed unprivileged UserMode");
-            }
-            Ok(())
-        })()
-    };
+    let sec10_res: Result<(), &'static str> = crate::testhooks::with_user_previous_mode(|| {
+        // SAFETY: `cur_thread` and `unpriv_tok` are live.
+        let imp_st = unsafe {
+            crate::se::impersonate::PsImpersonateClient(
+                cur_thread.cast(),
+                unpriv_tok.as_ptr(),
+                0,
+                0,
+                2, /* SecurityImpersonation */
+            )
+        };
+        if imp_st != STATUS_SUCCESS {
+            return Err("PsImpersonateClient failed in ps.audit");
+        }
+        // SAFETY: testing UserMode privilege check (null/0 skips staging copy).
+        let st_bg = unsafe {
+            crate::svc::nt::NtQuerySystemInformation(
+                nk_ntabi::sysinfo::SYSTEM_BOOT_GRAPHICS_INFORMATION_CLASS,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        if st_bg != STATUS_PRIVILEGE_NOT_HELD {
+            return Err("SystemBootGraphicsInformation allowed unprivileged UserMode");
+        }
+        // SAFETY: testing UserMode privilege check on class 132.
+        let st_con =
+            unsafe { crate::svc::nt::NtSetSystemInformation(132, core::ptr::null_mut(), 0) };
+        if st_con != STATUS_PRIVILEGE_NOT_HELD {
+            return Err("SystemConsoleInformation allowed unprivileged UserMode");
+        }
+        Ok(())
+    });
     crate::se::impersonate::PsRevertToSelf();
     sec10_res?;
 

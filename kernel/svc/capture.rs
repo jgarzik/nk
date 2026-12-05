@@ -1340,6 +1340,19 @@ impl<'s, T> UserOut<'s, T> {
 }
 
 impl<'s, T: IntoBytes> UserOut<'s, T> {
+    /// Safely wrap a uniquely borrowed kernel output slot bound to `rq`.
+    ///
+    /// Safe because `dst` is valid and uniquely borrowed for `'s` (and
+    /// `UserOut::write` only writes `size_of::<T>()` initialized bytes to it,
+    /// or rejects the kernel address if `rq.is_user()`).
+    #[inline(always)]
+    pub fn from_local(dst: &'s mut T, rq: &'s Requestor<'s>) -> Self {
+        Self {
+            ptr: core::ptr::from_mut(dst),
+            rq,
+        }
+    }
+
     /// Consuming fault-protected write of `value` to caller memory.
     #[inline]
     pub fn write(self, value: T) -> Result<(), NTSTATUS> {
@@ -1359,6 +1372,15 @@ impl<'s, T: IntoBytes> UserOut<'s, T> {
 }
 
 impl<'s> UserOut<'s, IO_STATUS_BLOCK> {
+    /// Safely wrap a uniquely borrowed local `IO_STATUS_BLOCK` slot bound to `rq`.
+    #[inline(always)]
+    pub fn from_local_iosb(dst: &'s mut IO_STATUS_BLOCK, rq: &'s Requestor<'s>) -> Self {
+        Self {
+            ptr: core::ptr::from_mut(dst),
+            rq,
+        }
+    }
+
     /// Fault-protected write of `IO_STATUS_BLOCK`, zeroing its 4-byte inter-field padding.
     #[inline]
     pub fn write_iosb(self, value: IO_STATUS_BLOCK) -> Result<(), NTSTATUS> {

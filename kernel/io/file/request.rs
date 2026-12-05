@@ -352,34 +352,12 @@ pub struct AsyncCompletion {
 }
 
 /// Core asynchronous IRP builder/dispatcher consuming one caller-held reference
-/// on `file`.
+/// on `file`, optionally waiting synchronously on the completion event when
+/// `sync_wait` is true (used by scatter/gather I/O on synchronous file objects).
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT` with one caller-owned reference consumed here;
 /// `async_comp.iosb` and caller buffers stay valid until the request completes.
-unsafe fn send_async_referenced(
-    file: *mut FILE_OBJECT,
-    granted: u32,
-    major: u8,
-    parameters: impl FnOnce(*mut FILE_OBJECT) -> [u64; 4],
-    mode: PreviousMode,
-    async_comp: AsyncCompletion,
-    build: impl FnOnce(*mut FILE_OBJECT, *mut IRP, u32) -> Result<(), IoError>,
-) -> Result<NTSTATUS, NTSTATUS> {
-    // SAFETY: per the contract.
-    unsafe {
-        send_async_referenced_ex(
-            file, granted, major, parameters, mode, async_comp, false, build,
-        )
-    }
-}
-
-/// As [`send_async_referenced`], optionally waiting synchronously on the
-/// completion event when `sync_wait` is true (used by scatter/gather I/O on
-/// synchronous file objects).
-///
-/// # Safety
-/// As [`send_async_referenced`].
 #[allow(clippy::too_many_arguments)]
 unsafe fn send_async_referenced_ex(
     file: *mut FILE_OBJECT,
@@ -670,7 +648,11 @@ pub unsafe fn transfer_referenced_async(
         unsafe { setup_transfer_buffers(irp, major, buffer, mode) }
     };
     // SAFETY: consumes `file` reference.
-    unsafe { send_async_referenced(file, granted, major, parameters, mode, async_comp, build) }
+    unsafe {
+        send_async_referenced_ex(
+            file, granted, major, parameters, mode, async_comp, false, build,
+        )
+    }
 }
 
 #[cfg(feature = "selftest")]
@@ -1128,7 +1110,18 @@ pub unsafe fn control_referenced_async(
         unsafe { setup_control_buffers(irp, code, g, input, output, mode) }
     };
     // SAFETY: consumes `file` reference.
-    unsafe { send_async_referenced(file, granted, major, |_| params, mode, async_comp, build) }
+    unsafe {
+        send_async_referenced_ex(
+            file,
+            granted,
+            major,
+            |_| params,
+            mode,
+            async_comp,
+            false,
+            build,
+        )
+    }
 }
 
 /// Start an asynchronous device or file-system control request on a file
@@ -1271,15 +1264,16 @@ pub unsafe fn notify_directory_async(
         apc_context,
         iosb,
     };
-    // SAFETY: `file_ref.into_typed_raw()` transfers one reference to `send_async_referenced`.
+    // SAFETY: `file_ref.into_typed_raw()` transfers one reference to `send_async_referenced_ex`.
     unsafe {
-        send_async_referenced(
+        send_async_referenced_ex(
             file_ref.into_typed_raw(),
             granted,
             IRP_MJ_DIRECTORY_CONTROL,
             |_| params,
             mode,
             async_comp,
+            false,
             |_, irp, _| {
                 if mode.is_user() {
                     probe_write(out_buf)?;

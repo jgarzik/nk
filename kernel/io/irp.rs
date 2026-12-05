@@ -227,6 +227,31 @@ unsafe fn list_remove(entry: *mut LIST_ENTRY) {
     }
 }
 
+/// Read the authoritative requestor mode of `irp`: consults `Private.flags`
+/// when NK recorded the mode at send time (ignoring any filter-driver mutation
+/// of `IRP.RequestorMode`), falling back to `(*irp).RequestorMode` only for
+/// foreign driver-allocated IRPs without a `Private` block.
+///
+/// # Safety
+/// `irp` must point to a live `IRP`.
+pub unsafe fn requestor_mode(irp: *const IRP) -> crate::svc::capture::PreviousMode {
+    // SAFETY: caller guarantees `irp` points to a live `IRP`.
+    unsafe {
+        match private(irp.cast_mut()) {
+            Some(p) if (*p).flags & REQUESTOR_MODE_SET != 0 => {
+                if (*p).flags & REQUESTOR_IS_USER != 0 {
+                    crate::svc::capture::PreviousMode::User
+                } else {
+                    crate::svc::capture::PreviousMode::Kernel
+                }
+            }
+            _ => crate::svc::capture::PreviousMode::from_raw(
+                (&raw const (*irp).RequestorMode).read(),
+            ),
+        }
+    }
+}
+
 /// Container-of for `IRP.ThreadListEntry`.
 fn irp_from_thread_link(entry: *mut LIST_ENTRY) -> *mut IRP {
     entry
@@ -1177,13 +1202,7 @@ unsafe fn finish(irp: *mut IRP, priority_boost: i8) {
         // from popping stack-resident `KEVENT` / `IO_STATUS_BLOCK` before a
         // deferred `IopCompleteRequest` APC runs.
         let kernel_sync_inline = (*irp).PendingReturned == 0
-            && !priv_opt.map_or((*irp).RequestorMode != KERNEL_MODE, |p| {
-                if (*p).flags & REQUESTOR_MODE_SET != 0 {
-                    (*p).flags & REQUESTOR_IS_USER != 0
-                } else {
-                    (*irp).RequestorMode != KERNEL_MODE
-                }
-            })
+            && requestor_mode(irp).is_kernel()
             && priv_opt.is_none_or(|p| {
                 ((*p).flags & (USER_IOSB_IS_USER | ASYNC_COMPLETION)) == 0 && (*p).apc_routine == 0
             });
@@ -1334,11 +1353,7 @@ unsafe fn complete_request(irp: *mut IRP) {
                 ((*private).flags & ROOM_KNOWN != 0).then_some((*private).room),
                 (*private).flags & REQUESTOR_KEEPS != 0,
                 (*private).flags & USER_IOSB_IS_USER != 0,
-                if (*private).flags & REQUESTOR_MODE_SET != 0 {
-                    (*private).flags & REQUESTOR_IS_USER != 0
-                } else {
-                    (*irp).RequestorMode != KERNEL_MODE
-                },
+                requestor_mode(irp).is_user(),
                 (*private).flags & SIGNAL_FILE_EVENT != 0,
                 (*private).flags & ASYNC_COMPLETION != 0,
                 (*private).held_file,
@@ -1352,7 +1367,7 @@ unsafe fn complete_request(irp: *mut IRP) {
                 None,
                 false,
                 false,
-                (*irp).RequestorMode != KERNEL_MODE,
+                requestor_mode(irp).is_user(),
                 false,
                 false,
                 core::ptr::null_mut(),

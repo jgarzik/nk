@@ -1332,7 +1332,7 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
         let sys_buf = (*req).SystemBuffer;
         let user_out = (*req).UserBuffer.cast::<u8>();
         let file_obj = (*loc).FileObject as usize;
-        let mode = (*req).RequestorMode;
+        let mode = crate::io::irp::requestor_mode(req);
         (
             code, in_len, out_len, sys_buf, type3_in, user_out, file_obj, mode,
         )
@@ -1396,9 +1396,8 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
         | IOCTL_CM_OPEN_CLASS_KEY
         | IOCTL_CM_OPEN_OBJECT_KEY
         | IOCTL_CM_GET_OBJECT_LIST => {
-            // SAFETY: `mode` comes from `IRP.RequestorMode`.
-            let rq =
-                unsafe { capture::Requestor::from_mode(capture::PreviousMode::from_raw(mode)) };
+            // SAFETY: `mode` is the IRP's authoritative requestor mode.
+            let rq = unsafe { capture::Requestor::from_mode(mode) };
             // SAFETY: `user_out` / `out_len` satisfy the IOCTL `METHOD_NEITHER`
             // output buffer contract for `rq`.
             let out_buf =

@@ -422,7 +422,7 @@ pub unsafe extern "C" fn IoValidateDeviceIoControlAccess(
         ) {
             return STATUS_INVALID_PARAMETER;
         }
-        if (&raw const (*irp).RequestorMode).read() == KERNEL_MODE || required_access == 0 {
+        if irp::requestor_mode(irp).is_kernel() || required_access == 0 {
             return STATUS_SUCCESS;
         }
         let flags = (&raw const (*location).Flags).read();
@@ -714,6 +714,17 @@ mod embedded_tests {
                 (*t_irp).IoStatus.Information = sys_buf.len();
                 // Simulate a filter driver downgrading RequestorMode to KernelMode.
                 (*t_irp).RequestorMode = KERNEL_MODE;
+                let t_loc = irp::next_location(t_irp);
+                (*t_irp).CurrentStackLocation = t_loc;
+                (*t_loc).MajorFunction = IRP_MJ_DEVICE_CONTROL;
+                (*t_loc).Flags = 0;
+                if IoValidateDeviceIoControlAccess(t_irp, 1) != STATUS_ACCESS_DENIED {
+                    irp::free(t_irp);
+                    return Err(
+                        "IoValidateDeviceIoControlAccess bypassed after RequestorMode tamper",
+                    );
+                }
+                (*t_irp).CurrentStackLocation = t_loc.add(1);
                 irp::IofCompleteRequest(t_irp, 0);
                 irp::free(t_irp);
                 if iosb.Status != STATUS_ACCESS_VIOLATION {

@@ -2907,21 +2907,20 @@ pub unsafe fn dispatch(index: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> NTSTATUS
 }
 
 #[cfg(feature = "selftest")]
-/// Exercise `ExGetPreviousMode`, `PreviousModeGuard`, `Zw*` thunk mode
+/// Exercise `ExGetPreviousMode`, `with_user_previous_mode`, `Zw*` thunk mode
 /// switching, and out-of-range SSDT dispatch.
 pub fn self_test() -> Result<(), &'static str> {
     use crate::ke::thread::ExGetPreviousMode;
-    use crate::testhooks::PreviousModeGuard;
+    use crate::testhooks::with_user_previous_mode;
     use nk_ntabi::io::{KERNEL_MODE, USER_MODE};
     use nk_ntabi::status::STATUS_INVALID_HANDLE;
 
     if ExGetPreviousMode() != KERNEL_MODE {
         return Err("kernel thread PreviousMode did not start as KernelMode");
     }
-    {
-        let _u = PreviousModeGuard::enter(USER_MODE);
+    with_user_previous_mode(|| {
         if ExGetPreviousMode() != USER_MODE {
-            return Err("PreviousModeGuard::enter(UserMode) did not switch mode");
+            return Err("with_user_previous_mode did not switch mode");
         }
         // Calling a Zw* thunk from UserMode must enter Nt* with KernelMode and
         // restore UserMode on return.
@@ -2932,9 +2931,10 @@ pub fn self_test() -> Result<(), &'static str> {
         if ExGetPreviousMode() != USER_MODE {
             return Err("ZwClose did not restore PreviousMode on return");
         }
-    }
+        Ok(())
+    })?;
     if ExGetPreviousMode() != KERNEL_MODE {
-        return Err("PreviousModeGuard drop did not restore KernelMode");
+        return Err("with_user_previous_mode did not restore KernelMode");
     }
     let zeros = [0usize; MAX_SYSCALL_ARGS];
     let unimpl_idx = HANDLERS
@@ -2946,9 +2946,12 @@ pub fn self_test() -> Result<(), &'static str> {
     // invoking any service handler.
     let (oob, unimpl1, unimpl2) = unsafe {
         let oob = dispatch(SERVICE_COUNT as u32, &zeros);
-        let _u = PreviousModeGuard::enter(USER_MODE);
-        let u1 = dispatch(unimpl_idx as u32, &zeros);
-        let u2 = dispatch(unimpl_idx as u32, &zeros);
+        let (u1, u2) = with_user_previous_mode(|| {
+            (
+                dispatch(unimpl_idx as u32, &zeros),
+                dispatch(unimpl_idx as u32, &zeros),
+            )
+        });
         (oob, u1, u2)
     };
     if oob != STATUS_INVALID_SYSTEM_SERVICE {

@@ -5007,9 +5007,8 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     use crate::ob::object;
     use crate::ps::process;
     use crate::svc::{self, MAX_SYSCALL_ARGS, SERVICE_COUNT};
-    use crate::testhooks::PreviousModeGuard;
+    use crate::testhooks::with_user_previous_mode;
     use nk_mm::pt::Prot;
-    use nk_ntabi::io::USER_MODE;
     use nk_ntabi::status::{STATUS_INVALID_SYSTEM_SERVICE, STATUS_NOT_IMPLEMENTED};
 
     // Assemble a minimal Ring 3 stub that invokes SSDT slot #0x47 (`NtAddAtom`,
@@ -5134,8 +5133,7 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     // return `STATUS_INVALID_SYSTEM_SERVICE`.
     let zero_args = [0usize; MAX_SYSCALL_ARGS];
     let mut swept = 0u32;
-    {
-        let _u = PreviousModeGuard::enter(USER_MODE);
+    let sweep_err: Result<(), (u32, i32, bool)> = with_user_previous_mode(|| {
         for idx in 0..(SERVICE_COUNT as u32) {
             if svc::is_registered(idx) {
                 continue;
@@ -5143,23 +5141,30 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
             // SAFETY: `PreviousMode == UserMode` and `idx` is unregistered.
             let st = unsafe { svc::dispatch(idx, &zero_args) };
             if st != STATUS_NOT_IMPLEMENTED {
-                r.fail(
-                    "user.svc_trap",
-                    format_args!("unregistered SSDT slot #{idx:#x} returned {st:#010x}"),
-                );
-                return;
+                return Err((idx, st, false));
             }
             swept += 1;
         }
         // SAFETY: out-of-range SSDT index returns `STATUS_INVALID_SYSTEM_SERVICE`.
         let st_oor = unsafe { svc::dispatch(SERVICE_COUNT as u32, &zero_args) };
         if st_oor != STATUS_INVALID_SYSTEM_SERVICE {
+            return Err((SERVICE_COUNT as u32, st_oor, true));
+        }
+        Ok(())
+    });
+    if let Err((idx, st, is_oor)) = sweep_err {
+        if is_oor {
             r.fail(
                 "user.svc_trap",
-                format_args!("out-of-range SSDT slot returned {st_oor:#010x}"),
+                format_args!("out-of-range SSDT slot returned {st:#010x}"),
             );
-            return;
+        } else {
+            r.fail(
+                "user.svc_trap",
+                format_args!("unregistered SSDT slot #{idx:#x} returned {st:#010x}"),
+            );
         }
+        return;
     }
     r.ok_with(
         "user.svc_trap",

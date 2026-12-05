@@ -369,6 +369,9 @@ class UnsafeAuditGateTests(unittest.TestCase):
                 {
                     "kernel/ps/bad.rs": (
                         "fn prod() { let _ = crate::svc::zw::ZwClose; }\n"
+                        "use crate::svc::zw;\n"
+                        "use crate::svc::{capture, nt};\n"
+                        "use crate::svc::{zw_export, nt_export};\n"
                         "#[cfg(feature = \"selftest\")]\n"
                         "pub use crate::svc::zw::ZwClose;\n"
                     ),
@@ -381,8 +384,8 @@ class UnsafeAuditGateTests(unittest.TestCase):
                 },
             )
             errors = gate.check_no_interior_svc_thunks(repo)
-            self.assertEqual(len(errors), 1)
-            self.assertIn("kernel/ps/bad.rs:1", errors[0])
+            self.assertEqual(len(errors), 4)
+            self.assertTrue(all("kernel/ps/bad.rs:" in e for e in errors))
 
     def test_no_mode_escape_hatches(self) -> None:
         with scratch_dir() as tmp:
@@ -396,6 +399,7 @@ class UnsafeAuditGateTests(unittest.TestCase):
                         "fn d(m: i8) { let _ = capture::is_user(m); }\n"
                         "fn e() { let _ = nk_ob::handles::Mode::Kernel; }\n"
                         "fn f() { let _ = Mode::User; }\n"
+                        "use nk_ob::handles::{Attributes, Mode as HMode};\n"
                     ),
                     "kernel/ob/handle.rs": (
                         "use nk_ob::handles::Mode;\n"
@@ -404,7 +408,7 @@ class UnsafeAuditGateTests(unittest.TestCase):
                 },
             )
             errors = gate.check_no_mode_escape_hatches(repo)
-            self.assertEqual(len(errors), 6)
+            self.assertEqual(len(errors), 7)
             self.assertTrue(all("kernel/ps/bad.rs" in e for e in errors))
 
 

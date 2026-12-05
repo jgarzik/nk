@@ -833,52 +833,65 @@ pub unsafe extern "C" fn IoQueryInformationByName(
 ) -> NTSTATUS {
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SHARE_VALID_FLAGS: u32 = 0x7;
-    let mut handle = Handle::NULL;
-    let mut iosb = IO_STATUS_BLOCK {
-        Status: 0,
-        Information: 0,
-    };
-    // SAFETY: kernel-mode export with valid caller pointers per contract.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: local `handle`/`iosb` and caller pointers live through the calls below.
-    let (h_out, oa_in, iosb_out, caller_iosb_out, info_out) = unsafe {
-        (
-            UserOut::new(&raw mut handle, &rq),
-            UserIn::new(object_attributes, &rq),
-            UserOut::new(&raw mut iosb, &rq),
-            UserOut::new(io_status_block, &rq),
-            UserOutBuf::new_result(file_information, Ok(length as usize), &rq),
-        )
-    };
-    let open_st = match open_file(
-        &rq,
-        h_out,
-        FILE_READ_ATTRIBUTES,
-        oa_in,
-        iosb_out,
-        FILE_SHARE_VALID_FLAGS,
-        0,
-    ) {
-        Ok(s) | Err(s) => s,
-    };
-    if !nt_success(open_st) {
-        if !caller_iosb_out.is_null() {
-            let _ = caller_iosb_out.write_iosb(iosb);
+    fn query_by_name_inner<'s>(
+        rq: &'s Requestor<'s>,
+        oa_in: UserIn<'s, OBJECT_ATTRIBUTES>,
+        caller_iosb: UserOut<'s, IO_STATUS_BLOCK>,
+        info_out: UserOutBuf<'s>,
+        length: u32,
+        file_information_class: u32,
+    ) -> NTSTATUS {
+        let mut handle = Handle::NULL;
+        let mut iosb = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        let open_st = match open_file(
+            rq,
+            UserOut::from_local(&mut handle, rq),
+            FILE_READ_ATTRIBUTES,
+            oa_in,
+            UserOut::from_local_iosb(&mut iosb, rq),
+            FILE_SHARE_VALID_FLAGS,
+            0,
+        ) {
+            Ok(s) | Err(s) => s,
+        };
+        if !nt_success(open_st) {
+            if !caller_iosb.is_null() {
+                let _ = caller_iosb.write_iosb(iosb);
+            }
+            return open_st;
         }
-        return open_st;
+        let query_st = match query_information_file(
+            rq,
+            handle,
+            caller_iosb,
+            info_out,
+            length,
+            file_information_class,
+        ) {
+            Ok(s) | Err(s) => s,
+        };
+        let _ = crate::ob::handle::close_for(handle.as_u64(), rq);
+        query_st
     }
-    let query_st = match query_information_file(
-        &rq,
-        handle,
-        caller_iosb_out,
-        info_out,
-        length,
-        file_information_class,
-    ) {
-        Ok(s) | Err(s) => s,
-    };
-    let _ = crate::ob::handle::close_for(handle.as_u64(), &rq);
-    query_st
+    // SAFETY: kernel-mode export with valid caller pointers per contract;
+    // switch `PreviousMode` to `KernelMode` across IRP dispatch so external
+    // filesystem/filter drivers calling `ExGetPreviousMode()` observe `KernelMode`.
+    unsafe {
+        crate::ke::thread::with_kernel_previous_mode(|| {
+            let rq = Requestor::kernel();
+            query_by_name_inner(
+                &rq,
+                UserIn::new(object_attributes, &rq),
+                UserOut::new(io_status_block, &rq),
+                UserOutBuf::new_result(file_information, Ok(length as usize), &rq),
+                length,
+                file_information_class,
+            )
+        })
+    }
 }
 
 fn io_error_to_status(e: file::IoError) -> NTSTATUS {

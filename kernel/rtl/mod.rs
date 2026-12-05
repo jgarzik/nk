@@ -1340,34 +1340,53 @@ pub unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
         Information: 0,
     };
     let mut handle = nk_ntabi::ob::Handle::NULL;
-    // SAFETY: kernel-mode call creating System Volume Information directory.
-    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
-    // SAFETY: all pointers refer to local stack structures valid for the call.
-    let (h_out, oa_in, iosb_out) = unsafe {
-        (
-            crate::svc::capture::UserOut::new(&raw mut handle, &rq),
-            crate::svc::capture::UserIn::new(&raw const oa, &rq),
-            crate::svc::capture::UserOut::new(&raw mut iosb, &rq),
-        )
-    };
-    let status = match crate::io::zwfile::create_file(
-        &rq,
-        h_out,
-        0x0010_0001, // SYNCHRONIZE | FILE_LIST_DIRECTORY
-        oa_in,
-        iosb_out,
-        crate::svc::capture::UserIn::null(&rq),
-        FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
-        0x0000_0007, // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-        FILE_OPEN_IF,
-        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-        crate::svc::capture::UserInBuf::null(&rq),
-        0,
-    ) {
-        Ok(s) | Err(s) => s,
-    };
-    if status == STATUS_SUCCESS && !handle.is_null() {
-        crate::ob::handle::close_for(handle.as_u64(), &rq);
+    fn create_svi_inner(
+        rq: &crate::svc::capture::Requestor<'_>,
+        handle_ptr: &mut nk_ntabi::ob::Handle,
+        oa_ref: &OBJECT_ATTRIBUTES,
+        iosb_ref: &mut IO_STATUS_BLOCK,
+    ) -> NTSTATUS {
+        // SAFETY: local stack structures valid for the duration of `create_file`.
+        let (h_out, oa_in, iosb_out) = unsafe {
+            (
+                crate::svc::capture::UserOut::new(core::ptr::from_mut(handle_ptr), rq),
+                crate::svc::capture::UserIn::new(core::ptr::from_ref(oa_ref), rq),
+                crate::svc::capture::UserOut::new(core::ptr::from_mut(iosb_ref), rq),
+            )
+        };
+        let status = match crate::io::zwfile::create_file(
+            rq,
+            h_out,
+            0x0010_0001, // SYNCHRONIZE | FILE_LIST_DIRECTORY
+            oa_in,
+            iosb_out,
+            crate::svc::capture::UserIn::null(rq),
+            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
+            0x0000_0007, // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+            FILE_OPEN_IF,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            crate::svc::capture::UserInBuf::null(rq),
+            0,
+        ) {
+            Ok(s) | Err(s) => s,
+        };
+        if status == STATUS_SUCCESS && !handle_ptr.is_null() {
+            crate::ob::handle::close_for(handle_ptr.as_u64(), rq);
+        }
+        status
     }
-    status
+    // SAFETY: kernel-mode export creating System Volume Information directory;
+    // switch `PreviousMode` to `KernelMode` across IRP dispatch so external
+    // filesystem/filter drivers calling `ExGetPreviousMode()` or
+    // `SeAssignSecurity` observe `KernelMode`.
+    unsafe {
+        crate::ke::thread::with_kernel_previous_mode(|| {
+            create_svi_inner(
+                &crate::svc::capture::Requestor::kernel(),
+                &mut handle,
+                &oa,
+                &mut iosb,
+            )
+        })
+    }
 }

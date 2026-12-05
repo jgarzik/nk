@@ -278,7 +278,9 @@ unsafe fn irp_output_slice<'a>(irp_ptr: *mut IRP) -> Option<&'a mut [u8]> {
                 16, // NormalPagePriority
             )
             .cast::<u8>()
-        } else if (*irp_ptr).RequestorMode == 0 && !(*irp_ptr).UserBuffer.is_null() {
+        } else if crate::io::irp::requestor_mode(irp_ptr).is_kernel()
+            && !(*irp_ptr).UserBuffer.is_null()
+        {
             (*irp_ptr).UserBuffer.cast::<u8>()
         } else {
             core::ptr::null_mut()
