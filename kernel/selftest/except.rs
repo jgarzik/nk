@@ -466,10 +466,10 @@ fn cross_test(kind: usize) -> Result<(), &'static str> {
         // `irql == PASSIVE_LEVEL`.
         let covered_inside = {
             let _irq = crate::arch::InterruptsOff::new();
-            let cpu = crate::arch::percpu();
-            cpu.spin_guard_enter();
-            let seen = seh::drop_on_unwind((), |()| crate::arch::percpu().spin_guard_covered());
-            cpu.spin_guard_leave();
+            crate::ke::percpu::PerCpu::spin_guard_enter();
+            let seen =
+                seh::drop_on_unwind((), |()| crate::ke::percpu::PerCpu::spin_guard_covered());
+            crate::ke::percpu::PerCpu::spin_guard_leave();
             seen
         };
         if covered_inside != 0 {
@@ -483,18 +483,17 @@ fn cross_test(kind: usize) -> Result<(), &'static str> {
         struct TestSpinGuard;
         impl Drop for TestSpinGuard {
             fn drop(&mut self) {
-                crate::arch::percpu().spin_guard_leave();
+                crate::ke::percpu::PerCpu::spin_guard_leave();
             }
         }
         let old = irql::raise(irql::DISPATCH_LEVEL);
-        let cpu = crate::arch::percpu();
-        cpu.spin_guard_enter();
+        crate::ke::percpu::PerCpu::spin_guard_enter();
         let outer = TestSpinGuard;
         let covered_after = seh::drop_on_unwind(outer, |_| {
-            crate::arch::percpu().spin_guard_enter();
+            crate::ke::percpu::PerCpu::spin_guard_enter();
             let inner = TestSpinGuard;
             seh::drop_on_unwind(inner, |_| {});
-            crate::arch::percpu().spin_guard_covered()
+            crate::ke::percpu::PerCpu::spin_guard_covered()
         });
         irql::lower(old);
         if covered_after > 1 {

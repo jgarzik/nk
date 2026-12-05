@@ -22,6 +22,7 @@ use nk_ntabi::thread as thread_layout;
 
 /// A variable a driver imports that holds a process: the import is
 /// bound to its address, and the driver reads the pointer.
+// ATOMIC(protocol(Lock-Free Publication and Claims)): exported PsInitialSystemProcess pointer published once at boot
 #[repr(transparent)]
 pub struct ProcessVariable(AtomicPtr<Process>);
 

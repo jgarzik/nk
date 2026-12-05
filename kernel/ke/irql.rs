@@ -85,7 +85,7 @@ pub fn raise_to(level: u8) -> Raised {
                     Ok(token) => {
                         // SAFETY: `check_raise` verified `level >= old`.
                         unsafe { arch::set_irql(level) };
-                        arch::percpu().spin_guard_enter();
+                        super::percpu::PerCpu::spin_guard_enter();
                         Ok((token, held_depth))
                     }
                     Err(v) => Err(v),
@@ -132,7 +132,7 @@ pub fn raise_to(level: u8) -> Raised {
                     Ok(token) => {
                         // SAFETY: `check_raise` verified `level >= old`.
                         unsafe { arch::set_irql(level) };
-                        arch::percpu().spin_guard_enter();
+                        super::percpu::PerCpu::spin_guard_enter();
                         Ok((token, held_depth))
                     }
                     Err(v) => Err(v),
@@ -178,7 +178,7 @@ impl Drop for Raised {
                             if let Err(v) = nk_ke::check_lower(current(), old) {
                                 Some(v)
                             } else {
-                                arch::percpu().spin_guard_leave();
+                                super::percpu::PerCpu::spin_guard_leave();
                                 // SAFETY: `check_lower` verified `old <= current()`.
                                 unsafe { arch::set_irql(old) };
                                 None

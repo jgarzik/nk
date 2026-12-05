@@ -25,23 +25,43 @@ pub struct Frames {
 
 /// Guards every PFN entry, the page lists, the frame bitmap, and what
 /// `lib/mm` and `doc/LOCKING.md` say `Rank::Pfn` guards.
-pub static PFN: SpinLock<Option<Frames>> = SpinLock::new(Rank::Pfn, None);
+static PFN: SpinLock<Option<Frames>> = SpinLock::new(Rank::Pfn, None);
 
 /// Lock witness tag for [`PFN`] (`Rank::Pfn`).
 pub struct PfnLock;
 
 /// The lock held: the allocator and the database.
-pub type Guard = LockGuard<'static, Option<Frames>>;
+///
+/// Private newtype over `LockGuard` so safe code cannot forge a `PfnLock`
+/// witness by locking a separate `SpinLock<Option<Frames>>`.
+#[must_use = "dropping the guard immediately releases the PFN lock"]
+pub struct Guard(LockGuard<'static, Option<Frames>>);
 
-// SAFETY: `PFN` is a singleton `SpinLock<Option<Frames>>`; holding `Guard`
-// proves exclusive ownership of `PfnLock`.
+impl core::ops::Deref for Guard {
+    type Target = Option<Frames>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Guard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+// SAFETY: `Guard` can only be constructed by [`lock`], which exclusively locks
+// the private singleton `PFN`.
 unsafe impl nk_ke::LockRead<PfnLock> for Guard {}
 // SAFETY: as above.
 unsafe impl nk_ke::LockWrite<PfnLock> for Guard {}
 
 /// Take the PFN lock. Stops the system if called before [`init`].
 pub fn lock() -> Guard {
-    PFN.lock()
+    Guard(PFN.lock())
 }
 
 /// What the lock guards, once [`init`] has run.

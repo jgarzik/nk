@@ -1802,14 +1802,18 @@ pub fn create_referenced(
     create_thread(entry, argument, thread_priority, affinity, true)
 }
 
-/// Whether processor `number` is running its idle thread.
-fn idling(number: usize) -> bool {
-    arch::percpu_of(number).is_some_and(|p| p.dispatcher().ready.lock().idling)
+/// Atomically snapshot `(idling, running_priority)` for processor `number`
+/// under a single `Rank::Ready` lock acquisition.
+fn cpu_ready_state(number: usize) -> (bool, u8) {
+    arch::percpu_of(number).map_or((false, u8::MAX), |p| {
+        let ready = p.dispatcher().ready.lock();
+        (ready.idling, ready.running_priority)
+    })
 }
 
-/// Priority of the thread currently running on processor `number` (`0` if idle).
-fn running_priority_of(number: usize) -> u8 {
-    arch::percpu_of(number).map_or(u8::MAX, |p| p.dispatcher().ready.lock().running_priority)
+/// Whether processor `number` is running its idle thread.
+fn idling(number: usize) -> bool {
+    cpu_ready_state(number).0
 }
 
 /// Wake one idle processor among `allowed`, other than this one, so
@@ -1960,8 +1964,7 @@ pub unsafe fn make_ready(thread: *mut Thread) {
             AtomicU32::from_ptr(field(thread, layout::IDEAL_PROCESSOR)).load(Ordering::Acquire)
                 as usize,
             prio,
-            idling,
-            running_priority_of,
+            cpu_ready_state,
         );
         next_processor(thread).store(processor as u32, Ordering::Release);
         processor
@@ -2704,7 +2707,7 @@ pub unsafe fn exit() -> ! {
     let live = live_guards();
     let spin = {
         let _irq = arch::InterruptsOff::new();
-        arch::percpu().spin_guard_depth()
+        super::percpu::PerCpu::spin_guard_depth()
     };
     let passive = passive_ranks_depth();
     let apc_irql = with_apc_irql_stack(|s| s.depth()).unwrap_or(0);

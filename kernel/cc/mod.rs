@@ -267,6 +267,8 @@ pub struct Dirty {
     pub pages: u64,
     pub queue: lazy::Queue,
     pub deferred: throttle::Queue,
+    /// Private seal preventing external construction of a forged `SpinLock<Dirty>`.
+    _sealed: (),
 }
 
 /// Dirty-page counts, the BCBs' dirty marks, the work queue and the
@@ -277,6 +279,7 @@ pub static DIRTY: SpinLock<Dirty> = SpinLock::new(
         pages: 0,
         queue: lazy::Queue::new(),
         deferred: throttle::Queue::new(),
+        _sealed: (),
     },
 );
 

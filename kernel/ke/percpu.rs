@@ -119,52 +119,49 @@ impl PerCpu {
         unsafe { &mut *self.irql_stack.get() }
     }
 
-    /// Record entry into an NK Rust RAII spinlock guard on this processor.
+    /// Record entry into an NK Rust RAII spinlock guard on the current processor.
     #[inline]
-    pub fn spin_guard_enter(&self) {
+    pub fn spin_guard_enter() {
         let irq = arch::InterruptsOff::new();
-        debug_assert!(core::ptr::eq(self, arch::percpu()));
-        self.nk_spin_guards.update(&irq, |n| n + 1);
+        arch::percpu().nk_spin_guards.update(&irq, |n| n + 1);
     }
 
-    /// Record drop of an NK Rust RAII spinlock guard on this processor.
+    /// Record drop of an NK Rust RAII spinlock guard on the current processor.
     ///
     /// Must run while IRQL is still `>= DISPATCH_LEVEL` (pinned to this CPU).
     /// Clamps `nk_spin_covered` to the new depth so `nk_spin_covered <=
     /// nk_spin_guards` holds on this CPU even when an SEH unwind drops the
     /// guard and lowers IRQL below `DISPATCH_LEVEL`.
     #[inline]
-    pub fn spin_guard_leave(&self) {
+    pub fn spin_guard_leave() {
         let irq = arch::InterruptsOff::new();
-        debug_assert!(core::ptr::eq(self, arch::percpu()));
-        let prev = self.nk_spin_guards.get(&irq);
+        let cpu = arch::percpu();
+        let prev = cpu.nk_spin_guards.get(&irq);
         debug_assert!(prev > 0, "PerCpu::nk_spin_guards underflow");
         let new_depth = prev.saturating_sub(1);
-        self.nk_spin_guards.set(&irq, new_depth);
-        self.nk_spin_covered.update(&irq, |c| c.min(new_depth));
+        cpu.nk_spin_guards.set(&irq, new_depth);
+        cpu.nk_spin_covered.update(&irq, |c| c.min(new_depth));
     }
 
-    /// Current count of live NK Rust RAII spinlock guards on this processor.
+    /// Current count of live NK Rust RAII spinlock guards on the current processor.
     #[inline]
-    pub fn spin_guard_depth(&self) -> u32 {
+    pub fn spin_guard_depth() -> u32 {
         let irq = arch::InterruptsOff::new();
-        debug_assert!(core::ptr::eq(self, arch::percpu()));
-        self.nk_spin_guards.get(&irq)
+        arch::percpu().nk_spin_guards.get(&irq)
     }
 
-    /// Current SEH-covered spinlock guard baseline on this processor.
+    /// Current SEH-covered spinlock guard baseline on the current processor.
     #[inline]
-    pub fn spin_guard_covered(&self) -> u32 {
+    pub fn spin_guard_covered() -> u32 {
         let irq = arch::InterruptsOff::new();
-        debug_assert!(core::ptr::eq(self, arch::percpu()));
-        self.nk_spin_covered.get(&irq)
+        arch::percpu().nk_spin_covered.get(&irq)
     }
 
-    /// Replace the SEH-covered spinlock guard baseline, returning the previous value.
+    /// Replace the SEH-covered spinlock guard baseline on the current processor,
+    /// returning the previous value.
     #[inline]
-    pub fn swap_spin_guard_covered(&self, val: u32) -> u32 {
+    pub fn swap_spin_guard_covered(val: u32) -> u32 {
         let irq = arch::InterruptsOff::new();
-        debug_assert!(core::ptr::eq(self, arch::percpu()));
-        self.nk_spin_covered.replace(&irq, val)
+        arch::percpu().nk_spin_covered.replace(&irq, val)
     }
 }

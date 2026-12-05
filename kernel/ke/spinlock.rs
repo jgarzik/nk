@@ -432,7 +432,7 @@ pub struct Ranked {
 impl Ranked {
     pub fn enter(id: usize, rank: Rank) -> Self {
         let old_irql = enter(id, rank);
-        arch::percpu().spin_guard_enter();
+        super::percpu::PerCpu::spin_guard_enter();
         Self {
             id,
             old_irql,
@@ -443,7 +443,7 @@ impl Ranked {
 
 impl Drop for Ranked {
     fn drop(&mut self) {
-        arch::percpu().spin_guard_leave();
+        super::percpu::PerCpu::spin_guard_leave();
         leave(self.id, self.old_irql);
     }
 }
@@ -493,7 +493,7 @@ impl<T> SpinLock<T> {
     pub fn lock(&self) -> Guard<'_, T> {
         let old_irql = acquire(&self.lock, self.id(), self.rank);
         let irql_depth = irql::cpu_stack_depth();
-        arch::percpu().spin_guard_enter();
+        super::percpu::PerCpu::spin_guard_enter();
         Guard {
             lock: self,
             old_irql,
@@ -506,7 +506,7 @@ impl<T> SpinLock<T> {
     pub fn try_lock(&self) -> Option<Guard<'_, T>> {
         try_acquire(&self.lock, self.id(), self.rank).map(|old_irql| {
             let irql_depth = irql::cpu_stack_depth();
-            arch::percpu().spin_guard_enter();
+            super::percpu::PerCpu::spin_guard_enter();
             Guard {
                 lock: self,
                 old_irql,
@@ -569,7 +569,7 @@ impl<T> Drop for Guard<'_, T> {
         if irql::cpu_stack_depth() != self.irql_depth {
             irql::violation(nk_ke::Violation::NotInnermost);
         }
-        arch::percpu().spin_guard_leave();
+        super::percpu::PerCpu::spin_guard_leave();
         release(&self.lock.lock, self.lock.id(), self.old_irql);
     }
 }

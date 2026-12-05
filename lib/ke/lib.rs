@@ -1159,7 +1159,17 @@ impl<T> BootOnce<T> {
             )
             .is_ok()
         {
+            struct ResetOnDrop<'a>(Option<&'a AtomicU8>);
+            impl Drop for ResetOnDrop<'_> {
+                fn drop(&mut self) {
+                    if let Some(state) = self.0 {
+                        state.store(BootOnce::<()>::UNINIT, Ordering::Release);
+                    }
+                }
+            }
+            let mut reset = ResetOnDrop(Some(&self.state));
             let val = init();
+            reset.0 = None;
             // SAFETY: this thread exclusively won `UNINIT -> INITING`; no reader
             // accesses `value` until `state` becomes `READY`.
             unsafe { (*self.value.get()).write(val) };
@@ -1205,7 +1215,10 @@ impl<T> Drop for BootOnce<T> {
 /// # Safety
 /// Implementors must guarantee that while `&Self` exists, no other CPU,
 /// thread, or re-entrant interrupt/DPC handler can concurrently access the
-/// [`OwnerCell<T, W>`] belonging to this owner.
+/// [`OwnerCell<T, W>`] belonging to this owner. Because [`OwnerCell`] is
+/// `Sync`, any safe API that applies an `OwnerWitness<W>` to a shared
+/// `&OwnerCell<T, W>` must also prove that the cell belongs to the current
+/// CPU or thread (never to a remote peer's structure).
 pub unsafe trait OwnerWitness<W> {}
 
 /// Interior-mutable cell owned exclusively by one CPU or one thread, accessed
@@ -1285,19 +1298,6 @@ impl<T, W> OwnerCell<T, W> {
         let next = f(self.get(witness));
         self.set(witness, next);
         next
-    }
-
-    /// Mutably access the inner value across a closure; requires `&mut`
-    /// witness so the closure cannot re-enter this cell through the witness.
-    #[inline]
-    pub fn with_mut<R>(
-        &self,
-        _witness: &mut impl OwnerWitness<W>,
-        f: impl FnOnce(&mut T) -> R,
-    ) -> R {
-        // SAFETY: `&mut _witness` guarantees single-owner non-reentrant access
-        // and prevents aliasing re-entry through `_witness` for the duration of `f`.
-        f(unsafe { &mut *self.value.get() })
     }
 }
 
@@ -1928,10 +1928,10 @@ mod tests {
         unsafe impl OwnerWitness<TestOwner> for TestWitness {}
 
         let oc: OwnerCell<u32, TestOwner> = OwnerCell::new(5);
-        let mut tw = TestWitness;
+        let tw = TestWitness;
         assert_eq!(oc.get(&tw), 5);
         assert_eq!(oc.update(&tw, |v| v * 3), 15);
-        oc.with_mut(&mut tw, |v| *v += 1);
+        assert_eq!(oc.replace(&tw, 16), 15);
         assert_eq!(oc.replace(&tw, 0), 16);
         assert_eq!(oc.get(&tw), 0);
     }
@@ -1949,6 +1949,18 @@ mod tests {
     fn boot_once_uninit_get_panics() {
         let bo: BootOnce<u32> = BootOnce::new();
         let _ = bo.get();
+    }
+
+    #[test]
+    fn boot_once_get_or_init_recovers_after_panic() {
+        let bo: BootOnce<u32> = BootOnce::new();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = bo.get_or_init(|| panic!("init failed"));
+        }));
+        assert!(res.is_err());
+        assert!(!bo.is_initialized());
+        assert_eq!(bo.try_init(42), Ok(&42));
+        assert_eq!(bo.get(), &42);
     }
 
     fn entries(n: usize) -> Vec<ListEntry> {

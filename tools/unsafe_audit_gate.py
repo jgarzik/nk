@@ -140,11 +140,15 @@ MODE_LOWERING_RE = re.compile(
 IGNORED_USER_PARAM_RE = re.compile(
     r"\b_[a-zA-Z0-9_]+\s*:\s*(?:User[A-Za-z0-9_]*|Unsupported)\b"
 )
-ATOMIC_DECL_RE = re.compile(
-    r"(?m)^[ \t]*(?:(?P<vis>pub(?:\([^)]*\))?)\s+)?(?:(?P<static>static)\s+)?"
-    r"(?P<name>[a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*"
-    r"(?:\[\s*)?(?:(?:core::sync::atomic|atomic)::)?Atomic"
+_ATOMIC_TYPE_PAT = (
+    r"(?:\[\s*)*(?:(?:core::sync::atomic|atomic)::)?Atomic"
     r"(?:Bool|U8|I8|U16|I16|U32|I32|U64|I64|Usize|Isize|Ptr)\b(?!\s*::)"
+)
+ATOMIC_DECL_RE = re.compile(
+    rf"(?m)^[ \t]*(?:(?P<vis>pub(?:\([^)]*\))?)\s+)?"
+    rf"(?:(?P<static>static)\s+(?P<sname>[a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*{_ATOMIC_TYPE_PAT}"
+    rf"|(?P<fname>[a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*{_ATOMIC_TYPE_PAT}"
+    rf"|struct\s+(?P<tname>[A-Z][a-zA-Z0-9_]*)\s*\(\s*(?:pub(?:\([^)]*\))?\s+)?{_ATOMIC_TYPE_PAT})"
 )
 ATOMIC_TAG_RE = re.compile(
     r"//\s*ATOMIC\("
@@ -158,7 +162,8 @@ ATOMIC_ABI_ALLOWED_FILES = frozenset(
         "kernel/po/mod.rs",
     }
 )
-SEQCST_RE = re.compile(r"\bOrdering::SeqCst\b")
+USE_STMT_RE = re.compile(r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?use\b[^;]*;")
+SEQCST_RE = re.compile(r"\bSeqCst\b")
 SEQCST_PARTNER_RE = re.compile(
     r"//.*\b(?:pairs with|full-barrier ABI|Dekker|barrier contract)\b",
     re.IGNORECASE,
@@ -614,7 +619,7 @@ def measure_metrics(
             tag = _find_atomic_tag(raw_lines, ln0)
             if tag is not None and tag.group("debt") is not None:
                 c["atomics_debt"] += 1
-        c["seq_cst"] += len(SEQCST_RE.findall(code))
+        c["seq_cst"] += len(SEQCST_RE.findall(_mask_use_stmts(code)))
 
         fn_defs = list(iter_fn_defs(code))
         for idx_fn, (m, args, brace, body_end) in enumerate(fn_defs):
@@ -1182,27 +1187,62 @@ def _locking_headings(repo: pathlib.Path) -> set[str] | None:
     return {m.group(1).strip() for m in MD_HEADING_RE.finditer(locking_md.read_text(encoding="utf-8"))}
 
 
+def _mask_use_stmts(code: str) -> str:
+    """Replace `use ...;` statements with spaces while preserving line numbers."""
+    spans = [(m.start(), m.end()) for m in USE_STMT_RE.finditer(code)]
+    return mask_spans(code, spans)
+
+
 def _is_write_only_static(code: str, name: str, decl_pos: int) -> bool:
     """Return True if every non-declaration use of `name` in `code` is a write-only statement."""
-    write_stmt_re = re.compile(
+    store_re = re.compile(
+        rf"^(?:let\s+_\s*=\s*)?{re.escape(name)}\s*(?:\[[^\]]*\]\s*)?\.\s*store\s*\(.*\)\s*[;,]?\s*$",
+        re.DOTALL,
+    )
+    discarded_rmw_re = re.compile(
         rf"^(?:let\s+_\s*=\s*)?{re.escape(name)}\s*(?:\[[^\]]*\]\s*)?\.\s*"
-        r"(?:store|fetch_add|fetch_sub|fetch_or|fetch_and|fetch_xor|fetch_max|fetch_min)\s*\(.*\)\s*;\s*$",
+        r"(?:swap|fetch_add|fetch_sub|fetch_or|fetch_and|fetch_xor|fetch_max|fetch_min)\s*\(.*\)\s*;\s*$",
         re.DOTALL,
     )
     name_re = re.compile(rf"\b{re.escape(name)}\b")
+    n = len(code)
     for u in name_re.finditer(code):
         if u.start() == decl_pos:
             continue
+        # Scan backward to statement/arm start, respecting balanced delimiters.
         start = u.start()
-        while start > 0 and code[start - 1] not in ";{}":
+        depth = 0
+        while start > 0:
+            ch = code[start - 1]
+            if ch in ")]}":
+                depth += 1
+            elif ch in "([{":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0:
+                if ch in ";,":
+                    break
+                if ch == ">" and start >= 2 and code[start - 2] == "=":
+                    break
             start -= 1
+        # Scan forward to statement/arm end, respecting balanced delimiters.
         end = u.end()
-        while end < len(code) and code[end] not in ";}":
-            end += 1
-        if end < len(code) and code[end] == ";":
+        depth = 0
+        while end < n:
+            ch = code[end]
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0 and ch in ";,":
+                end += 1
+                break
             end += 1
         stmt = code[start:end].strip()
-        if not write_stmt_re.match(stmt):
+        if not (store_re.match(stmt) or discarded_rmw_re.match(stmt)):
             return False
     return True
 
@@ -1230,9 +1270,9 @@ def check_atomics(repo: pathlib.Path) -> list[str]:
         for m in ATOMIC_DECL_RE.finditer(code):
             ln0 = code[: m.start()].count("\n")
             lineno = ln0 + 1
-            name = m.group("name")
+            name = m.group("sname") or m.group("fname") or m.group("tname")
             is_static = bool(m.group("static"))
-            is_pub = bool(m.group("vis"))
+            is_pub = m.group("vis") == "pub"
             header = _leading_header_lines(raw_lines, ln0)
             tag = _find_atomic_tag(raw_lines, ln0)
             if tag is None:
@@ -1243,7 +1283,10 @@ def check_atomics(repo: pathlib.Path) -> list[str]:
             else:
                 cls = tag.group("cls")
                 if cls == "abi":
-                    is_no_mangle = any("no_mangle" in h for h in header)
+                    is_no_mangle = any(
+                        h.startswith("#[") and re.search(r"\bno_mangle\b", h)
+                        for h in header
+                    )
                     if not (
                         rel_str.startswith("kernel/arch/")
                         or rel_str in ATOMIC_ABI_ALLOWED_FILES
@@ -1265,20 +1308,21 @@ def check_atomics(repo: pathlib.Path) -> list[str]:
                             f"atomic-protocol: `{rel_str}:{lineno}` `{name}` references unknown "
                             f"`doc/LOCKING.md` heading `{proto_heading}`"
                         )
-            if is_static and not is_pub:
-                if _is_write_only_static(code, name, m.start("name")):
+            if is_static and not bool(m.group("vis")):
+                if _is_write_only_static(code, name, m.start("sname")):
                     errors.append(
                         f"atomic-write-only: `{rel_str}:{lineno}` private static `{name}` "
                         "is never read in production code (delete or gate behind selftest)"
                     )
 
-        for sm in SEQCST_RE.finditer(code):
-            ln0 = code[: sm.start()].count("\n")
+        code_no_use = _mask_use_stmts(code)
+        for sm in SEQCST_RE.finditer(code_no_use):
+            ln0 = code_no_use[: sm.start()].count("\n")
             lo = max(0, ln0 - 6)
             window = raw_lines[lo : ln0 + 1]
             if not any(SEQCST_PARTNER_RE.search(line) for line in window):
                 errors.append(
-                    f"atomic-seqcst: `{rel_str}:{ln0 + 1}` `Ordering::SeqCst` lacks a nearby "
+                    f"atomic-seqcst: `{rel_str}:{ln0 + 1}` `SeqCst` lacks a nearby "
                     "comment naming its partner (`pairs with ...` or `full-barrier ABI`)"
                 )
 

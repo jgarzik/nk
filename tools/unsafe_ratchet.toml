@@ -122,7 +122,7 @@ mode_lowering = 82
 dot_body = 77
 provenance = 292
 ignored_user_params = 56
-atomics = 243
+atomics = 246
 atomics_debt = 77
 seq_cst = 90
 
@@ -224,7 +224,7 @@ mode_lowering = 0
 dot_body = 5
 provenance = 23
 ignored_user_params = 18
-atomics = 14
+atomics = 15
 atomics_debt = 1
 seq_cst = 6
 
@@ -320,7 +320,7 @@ mode_lowering = 10
 dot_body = 2
 provenance = 10
 ignored_user_params = 0
-atomics = 49
+atomics = 50
 atomics_debt = 11
 seq_cst = 20
 
@@ -416,7 +416,7 @@ mode_lowering = 6
 dot_body = 2
 provenance = 62
 ignored_user_params = 0
-atomics = 21
+atomics = 22
 atomics_debt = 3
 seq_cst = 3
 

@@ -237,6 +237,7 @@ pub unsafe extern "C" fn ExRundownCompleted(reference: *mut EX_RUNDOWN_REF) {
 
 /// Owned kernel-internal run-down protection backed by one `AtomicUsize`
 /// using the exact [`nk_ex::rundown`] encoding.
+// ATOMIC(lock): owned kernel-internal rundown refcount and wait-block pointer
 pub struct Rundown(AtomicUsize);
 
 /// Lifetime-bound RAII guard holding one run-down protection reference on a
@@ -328,8 +329,11 @@ impl Rundown {
     /// has been dropped.
     ///
     /// Returns `true` to the single caller that transitioned the word into
-    /// rundown (and drained all holders), or `false` if another caller had
-    /// already initiated rundown.
+    /// rundown and drained all holders, or `false` immediately if another
+    /// caller had already initiated rundown (which may **still** be draining
+    /// holders — callers that may race must wait on a companion completion
+    /// event before tearing down protected state).
+    #[must_use = "returning `false` means another caller may still be draining holders"]
     pub fn wait_for_release(&self) -> bool {
         wait_word(&self.0)
     }
