@@ -517,3 +517,72 @@ fn boot_start_drivers_enumerated_from_regf() {
         ]
     );
 }
+
+#[test]
+fn regf_parser_and_import_survive_truncation_corruption_and_prng_sweep() {
+    let (hive, cells) = sample();
+    let good = hive.finish(cells.root);
+
+    let exercise = |bytes: &[u8]| {
+        if let Ok(regf) = Regf::parse(bytes) {
+            let mut dst = crate::Hive::new();
+            let root_id = dst.root().expect("fresh hive root");
+            let _ = crate::import::import(&mut dst, root_id, &regf);
+            let mut out = [0u8; 64];
+            let _ = regf.read_value(&["sub"], "val", &mut out);
+            let _ = regf.for_each_boot_start_driver(|_, _| {});
+        }
+    };
+
+    // 1. Every truncation length (step 1 around headers/bin boundaries, step 17 through body).
+    for len in 0..=good.len() {
+        if len <= 0x240
+            || (len >= BASE_BLOCK.saturating_sub(32) && len <= BASE_BLOCK + 256)
+            || len % 17 == 0
+        {
+            exercise(&good[..len]);
+        }
+    }
+
+    // 2. Every single-byte corruption across the base-block header (`0..0x200`,
+    //    re-sealing the checksum so mutations reach deeper checks) and the first
+    //    hive bin (`BASE_BLOCK..BASE_BLOCK + 0x1000`, which holds all key/value/
+    //    subkey/sk headers), plus strided coverage across the big-data bins.
+    let mut bad = good.clone();
+    for i in 0..good.len() {
+        let in_header = i < 0x200;
+        let in_first_bin = (BASE_BLOCK..BASE_BLOCK + 0x1000).contains(&i);
+        if !in_header && !in_first_bin && (i % 64) != 0 {
+            continue;
+        }
+        let orig = good[i];
+        bad[i] = orig ^ 0xFF;
+        if i < 0x1FC {
+            seal(&mut bad);
+        }
+        exercise(&bad);
+        bad[i] = orig;
+        if i < 0x1FC {
+            seal(&mut bad);
+        }
+    }
+
+    // 3. Seeded PRNG multi-byte corruption and splice sweep with valid checksums.
+    let mut rng = 0xC0DE_5EED_9876_5432u64;
+    let mut next = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    for _ in 0..400 {
+        bad.clone_from(&good);
+        let flips = 1 + ((next() as usize) % 8);
+        for _ in 0..flips {
+            let idx = (next() as usize) % bad.len();
+            bad[idx] ^= (next() as u8) | 1;
+        }
+        seal(&mut bad);
+        exercise(&bad);
+    }
+}

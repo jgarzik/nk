@@ -2999,4 +2999,184 @@ mod tests {
         let _ = eng.try_receive(conn).unwrap().unwrap();
         assert_eq!(eng.inbox_len(conn), 2);
     }
+
+    #[test]
+    fn engine_survives_adversarial_prng_operation_sweep() {
+        let mut eng: Engine<u64, u64, u64> = Engine::new();
+        let mut rng = 0xA1FC_5EED_1357_2468u64;
+        let mut next = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut ports: Vec<PortId> = Vec::new();
+        let mut msg_ids: Vec<MessageId> = Vec::new();
+
+        for step in 0..8_000usize {
+            let op = (next() as usize) % 12;
+            let pick_port = |ports: &[PortId], v: u64| -> PortId {
+                if !ports.is_empty() && (v & 7) != 0 {
+                    ports[(v as usize) % ports.len()]
+                } else {
+                    PortId(v % 64)
+                }
+            };
+            let pick_msg = |msgs: &[MessageId], v: u64| -> MessageId {
+                if !msgs.is_empty() && (v & 7) != 0 {
+                    msgs[(v as usize) % msgs.len()]
+                } else {
+                    MessageId((v as u32) % 128)
+                }
+            };
+            match op {
+                0 => {
+                    if ports.len() < 24 {
+                        let max_len = match (next() as usize) % 4 {
+                            0 => 0,
+                            1 => 64,
+                            2 => 256,
+                            _ => 1024,
+                        };
+                        let q_msgs = 1 + ((next() as usize) % 8);
+                        let q_bytes = 64 + ((next() as usize) % 512);
+                        if let Ok(p) =
+                            eng.create_connection_port_with_limits(0, max_len, q_msgs, q_bytes)
+                        {
+                            ports.push(p);
+                        }
+                    }
+                }
+                1 => {
+                    let conn = pick_port(&ports, next());
+                    let plen = (next() as usize) % 160;
+                    let mut w = Some(step as u64);
+                    let mut sender = step as u64;
+                    if let Ok((cli, mid, _)) = eng.begin_connect(
+                        conn,
+                        1,
+                        2,
+                        vec![0xAB; plen],
+                        None,
+                        &mut w,
+                        0,
+                        (next() as usize) % 512,
+                        (next() as u32) % 4,
+                        &mut sender,
+                    ) {
+                        ports.push(cli);
+                        msg_ids.push(mid);
+                    }
+                }
+                2 => {
+                    let conn = pick_port(&ports, next());
+                    let mid = pick_msg(&msg_ids, next());
+                    let accept = (next() & 1) != 0;
+                    let plen = (next() as usize) % 160;
+                    if let Ok((Some(srv), _)) = eng.accept_connect(
+                        conn,
+                        mid,
+                        accept,
+                        step,
+                        vec![0xCD; plen],
+                        None,
+                        0,
+                        (next() as usize) % 512,
+                    ) {
+                        ports.push(srv);
+                    }
+                }
+                3 => {
+                    let p = pick_port(&ports, next());
+                    let plen = (next() as usize) % 300;
+                    let expects = (next() & 1) != 0;
+                    let mut w = expects.then_some(step as u64);
+                    let mut sender = step as u64;
+                    if let Ok((mid, _)) = eng.send_message(
+                        p,
+                        LPC_REQUEST,
+                        0,
+                        1,
+                        2,
+                        step,
+                        vec![0xEF; plen],
+                        None,
+                        None,
+                        expects,
+                        &mut w,
+                        (next() as u32) % 4,
+                        &mut sender,
+                    ) {
+                        msg_ids.push(mid);
+                    }
+                }
+                4 => {
+                    let p = pick_port(&ports, next());
+                    let mid = pick_msg(&msg_ids, next());
+                    let plen = (next() as usize) % 300;
+                    let mut sender = step as u64;
+                    let _ = eng.send_reply(
+                        p,
+                        mid,
+                        1,
+                        2,
+                        vec![0x55; plen],
+                        None,
+                        None,
+                        (next() as u32) % 4,
+                        &mut sender,
+                    );
+                }
+                5 => {
+                    let p = pick_port(&ports, next());
+                    if let Ok(Some(m)) = eng.try_receive(p) {
+                        msg_ids.push(m.id);
+                        if (next() & 3) == 0 {
+                            let _ = eng.requeue_front(p, m);
+                        }
+                    }
+                }
+                6 => {
+                    let p = pick_port(&ports, next());
+                    let mid = pick_msg(&msg_ids, next());
+                    let _ = eng.cancel_message(p, mid);
+                }
+                7 => {
+                    let mid = pick_msg(&msg_ids, next());
+                    let _ = eng.abandon_pending(mid);
+                }
+                8 => {
+                    let mid = pick_msg(&msg_ids, next());
+                    let _ = eng.take_reply(mid);
+                }
+                9 => {
+                    let p = pick_port(&ports, next());
+                    let _ = eng.disconnect(p);
+                }
+                10 => {
+                    if ports.len() > 4 {
+                        let idx = (next() as usize) % ports.len();
+                        let p = ports.swap_remove(idx);
+                        let _ = eng.remove_port(p);
+                    }
+                }
+                _ => {
+                    let p = pick_port(&ports, next());
+                    let _ = eng.basic_info(p);
+                    let _ = eng.has_messages(p);
+                    let _ = eng.inbox_len(p);
+                    let _ = eng.is_disconnected(p);
+                    eng.set_impersonation_level(p, (next() as u32) % 8);
+                }
+            }
+            if msg_ids.len() > 64 {
+                msg_ids.drain(..32);
+            }
+        }
+        // Clean teardown of all remaining ports must never panic.
+        for p in ports {
+            let _ = eng.remove_port(p);
+        }
+    }
 }

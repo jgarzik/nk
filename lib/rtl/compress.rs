@@ -2196,4 +2196,105 @@ mod tests {
             Err(CompressError::BadBuffer)
         );
     }
+
+    #[test]
+    fn decoders_survive_truncation_single_byte_corruption_and_prng_sweep() {
+        let mut plain_rep = Vec::with_capacity(512);
+        for i in 0..512usize {
+            plain_rep.push(if i % 5 == 0 {
+                (i as u8).wrapping_mul(31)
+            } else {
+                b"ABCDabcd01234567"[i & 15]
+            });
+        }
+        let plain_samples: [&[u8]; 3] = [
+            b"The quick brown fox jumps over the lazy dog. The quick brown fox!",
+            &plain_rep,
+            &[
+                0xAA, 0xBB, 0xCC, 0xDD, 0xAA, 0xBB, 0xCC, 0xDD, 0x00, 0xFF, 0x01, 0xFE,
+            ],
+        ];
+        let formats = [
+            COMPRESSION_FORMAT_LZNT1,
+            COMPRESSION_FORMAT_XPRESS,
+            COMPRESSION_FORMAT_XPRESS_HUFF,
+        ];
+        let mut fixtures: Vec<(u16, Vec<u8>, usize)> = Vec::new();
+        for &fmt in &formats {
+            for &plain in &plain_samples {
+                let mut comp = vec![0u8; plain.len() * 2 + 512];
+                if let Ok(outcome) = compress_buffer(fmt, plain, &mut comp, 4096) {
+                    comp.truncate(outcome.written);
+                    fixtures.push((fmt, comp, plain.len()));
+                }
+            }
+        }
+        assert!(
+            fixtures.len() == formats.len() * plain_samples.len(),
+            "all format fixtures must compress"
+        );
+
+        let mut out = vec![0u8; 1024];
+        for (fmt, good, plain_len) in &fixtures {
+            // 1. Every truncation length across several output capacities.
+            for len in 0..=good.len() {
+                for &cap in &[0usize, 1, 16, plain_len.saturating_sub(1), *plain_len, 1024] {
+                    let _ = decompress_buffer(*fmt, &good[..len], &mut out[..cap], 4096);
+                    let _ = decompress_fragment(*fmt, &good[..len], &mut out[..cap], 0, 4096);
+                }
+            }
+            // 2. Every single-byte corruption (complement, zero, high-bit flip).
+            let mut bad = good.clone();
+            for i in 0..good.len() {
+                let orig = good[i];
+                for mutated in [orig ^ 0xFF, 0x00, orig ^ 0x80] {
+                    bad[i] = mutated;
+                    let _ = decompress_buffer(*fmt, &bad, &mut out[..*plain_len + 64], 4096);
+                    let _ = decompress_fragment(*fmt, &bad, &mut out[..*plain_len + 64], 0, 4096);
+                }
+                bad[i] = orig;
+            }
+        }
+
+        // 3. Seeded PRNG random & spliced-fixture sweep across all three decoders
+        //    and both fragment/buffer entry points (plus tiny-buffer compression).
+        let mut rng = 0x5EED_C0DE_1234_5678u64;
+        let mut next = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut buf = Vec::with_capacity(512);
+        for iter in 0..12_000usize {
+            let fmt = formats[iter % formats.len()];
+            let chunk = if (iter & 1) == 0 { 4096 } else { 512 };
+            buf.clear();
+            if (iter % 3) == 0 {
+                // Splice and mutate a valid fixture for that format.
+                let base = &fixtures[iter % fixtures.len()].1;
+                let cut = (next() as usize) % (base.len() + 1);
+                buf.extend_from_slice(&base[..cut]);
+                let flips = 1 + ((next() as usize) % 4);
+                for _ in 0..flips {
+                    if !buf.is_empty() {
+                        let idx = (next() as usize) % buf.len();
+                        buf[idx] ^= (next() as u8) | 1;
+                    }
+                }
+            } else {
+                let n = (next() as usize) % 320;
+                for _ in 0..n {
+                    buf.push(next() as u8);
+                }
+            }
+            let out_len = (next() as usize) % 513;
+            let frag_off = (next() as u32) % 32;
+            let _ = decompress_buffer(fmt, &buf, &mut out[..out_len], chunk);
+            let _ = decompress_fragment(fmt, &buf, &mut out[..out_len], frag_off, chunk);
+            if iter < 500 {
+                let _ = compress_buffer(fmt, &buf, &mut out[..out_len], chunk);
+            }
+        }
+    }
 }

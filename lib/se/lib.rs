@@ -897,4 +897,141 @@ mod tests {
             Err(AclError::InvalidSid)
         );
     }
+
+    #[test]
+    fn security_parsers_survive_truncation_corruption_and_prng_sweep() {
+        let base_sd = crate::sddl::parse("O:SYG:BAD:(D;;GA;;;AN)(A;OICI;GA;;;SY)(A;;GRGX;;;WD)")
+            .expect("sample SDDL parses");
+        let base_parts = parse_relative(&base_sd).expect("parsed SDDL parts");
+        let mut sacl = empty_acl(64);
+        add_process_trust_label_ace(&mut sacl, u32::from(ACL_REVISION), 0, &system(), 0x0001)
+            .expect("trust label ACE");
+        let full_parts = Parts {
+            control: base_parts.control | SE_SACL_PRESENT,
+            owner: base_parts.owner,
+            group: base_parts.group,
+            dacl: base_parts.dacl,
+            sacl: Some(&sacl),
+        };
+        let mut sd = vec![0u8; full_parts.relative_length()];
+        full_parts
+            .write_relative(&mut sd)
+            .expect("write relative SD");
+        let tok = crate::token::Token::system();
+        let gm = crate::access::GenericMapping {
+            read: 0x0002_0001,
+            write: 0x0002_0002,
+            execute: 0x0002_0004,
+            all: 0x001F_0007,
+        };
+
+        let exercise_sd = |bytes: &[u8]| {
+            let _ = valid_relative_sd(bytes, 0);
+            let _ = valid_relative_sd(
+                bytes,
+                OWNER_SECURITY_INFORMATION
+                    | GROUP_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | SACL_SECURITY_INFORMATION,
+            );
+            let mut qbuf = [0u8; 256];
+            if let Some(parts) = parse_relative(bytes) {
+                if let Some(dacl) = parts.dacl {
+                    let _ = acl_used(dacl);
+                    for (i, ace) in crate::acl::aces(dacl).enumerate() {
+                        let _ = ace.basic();
+                        let _ = crate::acl::ace_offset(dacl, i);
+                    }
+                    let _ = crate::acl::applied(dacl, &gm);
+                }
+                if let Some(owner) = parts.owner {
+                    let _ = valid_sid(owner);
+                    let _ = crate::sid::app_container_sid_type(owner);
+                    let _ = crate::sid::app_container_parent(owner);
+                }
+                let _ = crate::descriptor::query_security(
+                    Some(&parts),
+                    OWNER_SECURITY_INFORMATION
+                        | GROUP_SECURITY_INFORMATION
+                        | DACL_SECURITY_INFORMATION
+                        | SACL_SECURITY_INFORMATION,
+                    &mut qbuf,
+                );
+                let _ = crate::access::access_check(&crate::access::Request {
+                    descriptor: &parts,
+                    token: &tok,
+                    impersonation_level: None,
+                    desired: 0x0001_0001,
+                    previously_granted: 0,
+                    mapping: gm,
+                    kernel_mode: false,
+                });
+            }
+        };
+
+        // 1. Every truncation and every single-byte corruption of the sample SD.
+        for len in 0..=sd.len() {
+            exercise_sd(&sd[..len]);
+        }
+        let mut bad = sd.clone();
+        for i in 0..sd.len() {
+            let orig = sd[i];
+            for mutated in [orig ^ 0xFF, 0x00, orig ^ 0x55] {
+                bad[i] = mutated;
+                exercise_sd(&bad);
+            }
+            bad[i] = orig;
+        }
+
+        // 2. Truncation + corruption of SIDs and ACLs directly.
+        let sample_sid = system();
+        for len in 0..=sample_sid.len() {
+            let _ = valid_sid(&sample_sid[..len]);
+            let _ = crate::sid::app_container_sid_type(&sample_sid[..len]);
+            let _ = crate::sid::app_container_parent(&sample_sid[..len]);
+        }
+
+        // 3. Seeded PRNG sweep over SD, SID, ACL, and SDDL parsers.
+        let mut rng = 0x5E5E_C0DE_CAFE_BABEu64;
+        let mut next = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut buf = Vec::with_capacity(256);
+        for iter in 0..5_000usize {
+            buf.clear();
+            if (iter & 1) == 0 {
+                let cut = (next() as usize) % (sd.len() + 1);
+                buf.extend_from_slice(&sd[..cut]);
+                for _ in 0..1 + ((next() as usize) % 4) {
+                    if !buf.is_empty() {
+                        let idx = (next() as usize) % buf.len();
+                        buf[idx] ^= (next() as u8) | 1;
+                    }
+                }
+            } else {
+                let n = (next() as usize) % 192;
+                for _ in 0..n {
+                    buf.push(next() as u8);
+                }
+            }
+            exercise_sd(&buf);
+            let _ = valid_sid(&buf);
+            let _ = acl_used(&buf);
+            let _ = crate::sid::app_container_sid_type(&buf);
+            let _ = crate::sid::app_container_parent(&buf);
+            if iter < 1_000 {
+                // Build printable ASCII strings for SDDL parser fuzzing.
+                let s: String = buf
+                    .iter()
+                    .take(96)
+                    .map(|&b| char::from(0x20 + (b % 95)))
+                    .collect();
+                let _ = crate::sddl::parse(&s);
+                let _ = crate::sddl::parse_sid(&s);
+            }
+        }
+    }
 }
