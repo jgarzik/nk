@@ -47,6 +47,23 @@ include!(concat!(env!("OUT_DIR"), "/svc_table.rs"));
 /// (4 register arguments + up to 13 stack arguments).
 pub const MAX_SYSCALL_ARGS: usize = 17;
 
+// Compile-time proof that every `services.tsv` row's `stack_args` fits inside
+// the `[usize; MAX_SYSCALL_ARGS]` argument array copied at syscall entry.
+const _: () = {
+    assert!(
+        4 + MAX_SERVICE_STACK_ARGS <= MAX_SYSCALL_ARGS,
+        "services.tsv MAX_SERVICE_STACK_ARGS exceeds MAX_SYSCALL_ARGS - 4"
+    );
+    let mut i = 0;
+    while i < SERVICE_COUNT {
+        assert!(
+            4 + (SERVICE_META[i].stack_args as usize) <= MAX_SYSCALL_ARGS,
+            "services.tsv stack_args exceeds MAX_SYSCALL_ARGS - 4"
+        );
+        i += 1;
+    }
+};
+
 /// Converts a raw 64-bit system-call argument slot into a scalar or [`Handle`]
 /// parameter (`SVC-9`: raw pointers are intentionally NOT `FromSyscallArg` so
 /// neither `safe` nor unwrapped `typed` services can receive a raw pointer).

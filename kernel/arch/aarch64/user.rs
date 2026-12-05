@@ -945,6 +945,11 @@ pub fn handle_user_fast_fail(frame: &mut Frame) -> u8 {
     terminate_user_trap(frame, STATUS_STACK_BUFFER_OVERRUN as NTSTATUS)
 }
 
+const _: () = assert!(
+    4 + crate::svc::MAX_SERVICE_STACK_ARGS <= MAX_SYSCALL_ARGS,
+    "NT service stack_args exceeds MAX_SYSCALL_ARGS - 4"
+);
+
 /// Dispatch an EL0 `svc #<nr>` system call using the Windows ARM64 ABI:
 /// `nr = ESR_EL1[15:0]`, `args[0..8] = x0..x7`, `args[8..] = [SP_EL0 + (i-8)*8]`,
 /// return value written to `x0`.
@@ -987,14 +992,19 @@ pub unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
             if total <= 8 {
                 return true;
             }
+            if total > MAX_SYSCALL_ARGS {
+                return false;
+            }
             let extra = total - 8;
             let bytes = extra * 8;
             let user_src = user_sp;
             if !crate::mm::user::in_range(user_src as usize, bytes) {
                 return false;
             }
-            // SAFETY: `user_src` is verified inside the user range and `mm::user::copy`
-            // fault-protects the read; `args[8..]` has room for at least `extra` slots.
+            // SAFETY: `user_src` is verified inside the user range, `mm::user::copy`
+            // fault-protects the read, and `total <= MAX_SYSCALL_ARGS` guarantees
+            // `args[8..]` has room for `extra` slots (also const-asserted over
+            // `SERVICE_META`).
             unsafe {
                 crate::mm::user::copy(
                     (&raw mut args[8]).cast::<u8>(),

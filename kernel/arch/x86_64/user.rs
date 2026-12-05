@@ -1186,6 +1186,11 @@ pub unsafe extern "C" fn NtCallbackReturn(
     status
 }
 
+const _: () = assert!(
+    4 + crate::svc::MAX_SERVICE_STACK_ARGS <= MAX_SYSCALL_ARGS,
+    "NT service stack_args exceeds MAX_SYSCALL_ARGS - 4"
+);
+
 /// C-ABI system-call dispatcher invoked from `nk_syscall_entry`.
 /// Returns `0` for fast `sysretq`, or `1` to return via full `iretq`.
 ///
@@ -1233,12 +1238,15 @@ extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) 
                     let count = usize::from(meta.stack_args);
                     let bytes = count * 8;
                     let user_src = user_rsp.wrapping_add(0x28);
-                    if !crate::mm::user::in_range(user_src as usize, bytes) {
+                    if count > MAX_SYSCALL_ARGS - 4
+                        || !crate::mm::user::in_range(user_src as usize, bytes)
+                    {
                         copy_ok = false;
                     } else {
-                        // SAFETY: `user_src` is verified inside the user range and
-                        // `mm::user::copy` fault-protects the read; `args[4..]` has
-                        // room for at least `count` slots (checked at compile time).
+                        // SAFETY: `user_src` is verified inside the user range,
+                        // `mm::user::copy` fault-protects the read, and `count <=
+                        // MAX_SYSCALL_ARGS - 4` is both const-asserted over
+                        // `SERVICE_META` and bounds-checked above.
                         let copied = unsafe {
                             crate::mm::user::copy(
                                 (&raw mut args[4]).cast::<u8>(),
@@ -1289,11 +1297,14 @@ extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) 
                     let count = usize::from(stack_args);
                     let bytes = count * 8;
                     let user_src = user_rsp.wrapping_add(0x28);
-                    if !crate::mm::user::in_range(user_src as usize, bytes) {
+                    if count > MAX_SYSCALL_ARGS - 4
+                        || !crate::mm::user::in_range(user_src as usize, bytes)
+                    {
                         copy_ok = false;
                     } else {
-                        // SAFETY: `user_src` is verified inside the user range and
-                        // `mm::user::copy` fault-protects the read.
+                        // SAFETY: `user_src` is verified inside the user range,
+                        // `mm::user::copy` fault-protects the read, and `count <=
+                        // MAX_SYSCALL_ARGS - 4` is bounds-checked above.
                         let copied = unsafe {
                             crate::mm::user::copy(
                                 (&raw mut args[4]).cast::<u8>(),
