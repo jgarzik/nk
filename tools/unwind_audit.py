@@ -7,12 +7,15 @@ so LLVM emits `__CxxFrameHandler3` FuncInfo tables for every Rust destructor
 live across an `extern "C-unwind"` call to `nk_guarded_call`).
 
 Verifies:
-  1. Every emitted `__CxxFrameHandler3` FuncInfo matches LLVM's cleanup-only
-     format (`magic == 0x19930522`, `n_try == 0`, `es_types == 0`).
-  2. Every non-wrapper direct caller of `nk_guarded_call` / `ke::seh::call`
-     that holds a real Rust destructor (excluding `extern "C"` abort-only
-     `panic_cannot_unwind` pads) across the call is listed in
-     `tools/unwind_audit_allowlist.toml`, with no stale entries.
+  1. Every emitted `__CxxFrameHandler3` FuncInfo matches LLVM's expected
+     format (`magic == 0x19930522`, `es_types == 0`), and every `?catch$`
+     funclet (emitted by Rust 2024 for `extern "C"` nounwind barriers) is a
+     verified abort-only pad calling exclusively `panic_cannot_unwind` /
+     `panic_nounwind` (no arbitrary catch handlers).
+  2. Every non-wrapper direct caller of `nk_guarded_call` / `ke::seh::call` /
+     `DriverCall::call` that holds a real Rust destructor (excluding verified
+     abort-only `panic_cannot_unwind` / `panic_nounwind` pads) across the call
+     is listed in `tools/unwind_audit_allowlist.toml`, with no stale entries.
 """
 
 from __future__ import annotations
@@ -33,10 +36,12 @@ DEFAULT_ALLOWLIST = ROOT / "tools" / "unwind_audit_allowlist.toml"
 MACHINE_AMD64 = 0x8664
 MACHINE_ARM64 = 0xAA64
 FH3_MAGIC = 0x19930522
+MAX_ABORT_PAD_BYTES = 0x28
 
 WRAPPER_RE = re.compile(
-    r"^ke::seh::(?:drop_on_unwind|with_undo|system_service)(?!::(?:run|undo)(?:$|::))(?:$|::)"
+    r"^ke::seh::(?:drop_on_unwind|with_undo|system_service)(?!::(?:run|undo)(?:$|::|<))(?:$|::|<)"
 )
+LEGACY_HASH_RE = re.compile(r"::h[0-9a-f]{16}$")
 SINK_RE = re.compile(r"bugcheck|panic|5abort|9unhandled|12unsearchable|fatal")
 DISASM_LINE_RE = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$")
 
@@ -170,6 +175,18 @@ def parse_funcinfo(pe: PE, rva: int) -> dict:
         (pe.i32(fi["unwind_map"] + 8 * i), pe.u32(fi["unwind_map"] + 8 * i + 4))
         for i in range(fi["max_state"])
     ]
+    catch_handlers: list[int] = []
+    for i in range(fi["n_try"]):
+        entry = fi["try_map"] + 20 * i
+        n_catches = pe.i32(entry + 12)
+        handler_array = pe.u32(entry + 16)
+        for j in range(n_catches):
+            # MSVC FH3 HandlerType (x64/arm64, 20 bytes):
+            # adjectives(u32), pType(u32), dispCatchObj(i32), addressOfHandler(u32), dispFrame(u32)
+            addr = pe.u32(handler_array + 20 * j + 12)
+            if addr:
+                catch_handlers.append(addr)
+    fi["catch_handlers"] = catch_handlers
     fi["ip2state"] = [
         (pe.u32(fi["ip_map"] + 8 * i), pe.i32(fi["ip_map"] + 8 * i + 4))
         for i in range(fi["n_ip"])
@@ -188,49 +205,52 @@ def state_for(fi: dict, pc_rva: int) -> int:
     return st
 
 
-def v0_idents(mangled: str) -> list[str]:
-    """Extract ordered identifier runs from a Rust v0-mangled symbol."""
-    out: list[str] = []
-    i = 0
-    n_total = len(mangled)
-    while i < n_total:
-        j = i
-        while j < n_total and mangled[j].isdigit():
-            j += 1
-        if j > i and j < n_total:
-            length = int(mangled[i:j])
-            if mangled[j] == "_":
-                j += 1
-            seg = mangled[j : j + length]
-            if (
-                length
-                and len(seg) == length
-                and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", seg)
-            ):
-                out.append(seg)
-                i = j + length
-                continue
-        i += 1
-    return out
+def demangle_batch(symbols: list[str]) -> dict[str, str]:
+    """Demangle Rust v0/legacy symbols in one batch via `llvm-cxxfilt`."""
+    mangled = sorted({s for s in symbols if s.startswith(("_R", "_ZN"))})
+    if not mangled:
+        return {}
+    proc = subprocess.run(
+        ["llvm-cxxfilt"],
+        input="\n".join(mangled) + "\n",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out_lines = proc.stdout.splitlines()
+    if len(out_lines) != len(mangled):
+        raise RuntimeError(
+            f"llvm-cxxfilt line count mismatch: expected {len(mangled)}, got {len(out_lines)}"
+        )
+    return dict(zip(mangled, out_lines))
 
 
-def normalize_symbol(mangled: str) -> str:
+def normalize_demangled(demangled: str) -> str:
+    """Normalize a demangled Rust symbol to a crate-hash-free path."""
+    # `llvm-cxxfilt` strips Rust v0 crate disambiguators; also strip any legacy
+    # `::h<16hex>` suffix and the local `nkkernel::` crate prefix.
+    return LEGACY_HASH_RE.sub("", demangled).replace("nkkernel::", "")
+
+
+def normalize_symbol(mangled: str, demangled_map: dict[str, str] | None = None) -> str:
     """Normalize a mangled Rust symbol to a crate-hash-free readable path."""
     if not mangled.startswith(("_R", "_ZN")):
         return mangled
-    ids = v0_idents(mangled)
-    if not ids:
-        return mangled
-    # Drop crate disambiguator tokens (e.g., `Cs<hash>` -> `nkkernel`) and keep
-    # the module/item path starting right after `nkkernel` when present.
-    if "nkkernel" in ids:
-        idx = ids.index("nkkernel")
-        path = ids[idx + 1 :]
+    if demangled_map is not None and mangled in demangled_map:
+        dem = demangled_map[mangled]
     else:
-        path = [tok for tok in ids if not re.fullmatch(r"Cs[A-Za-z0-9]{8,}", tok)]
-    # Drop v0 generic-instantiation trailing crate/hash artifacts (`nkkernel`, `core`, ...).
-    cleaned = [tok for tok in path if tok != "nkkernel"]
-    return "::".join(cleaned) if cleaned else mangled
+        dem = demangle_batch([mangled]).get(mangled, mangled)
+    return normalize_demangled(dem)
+
+
+def is_abort_pad_targets(call_targets: set[int], pcu_targets: set[int], func_size: int) -> bool:
+    """True iff a funclet is a small abort-only pad calling exclusively `panic_*unwind`."""
+    return bool(call_targets) and call_targets <= pcu_targets and func_size <= MAX_ABORT_PAD_BYTES
+
+
+def validate_funcinfo_header(fi: dict) -> bool:
+    """True iff FuncInfo carries LLVM's expected FH3 magic and empty exception-spec list."""
+    return fi["magic"] == FH3_MAGIC and fi["es_types"] == 0
 
 
 def parse_map(map_text: str, image_base: int) -> dict[int, str]:
@@ -282,6 +302,7 @@ def judge_allowlist(found: set[str], allowed: set[str]) -> tuple[list[str], list
 def analyze_image(image_path: pathlib.Path, map_path: pathlib.Path) -> dict:
     pe = PE(image_path.read_bytes())
     names = parse_map(map_path.read_text(encoding="utf-8", errors="replace"), pe.base)
+    demangled_map = demangle_batch(list(names.values()))
     if pe.machine == MACHINE_AMD64:
         funcs = x64_functions(pe)
     elif pe.machine == MACHINE_ARM64:
@@ -298,21 +319,26 @@ def analyze_image(image_path: pathlib.Path, map_path: pathlib.Path) -> dict:
 
     finfo: dict[int, dict] = {}
     funclets: set[int] = set()
+    catch_funclets: set[int] = set()
     bad_funcinfo: list[str] = []
     for f in funcs:
         if f["handler"] and names.get(f["handler"], "") == "__CxxFrameHandler3":
             sym_raw = names.get(f["begin"], "")
             if sym_raw.startswith("?"):
                 funclets.add(f["begin"])
+                if sym_raw.startswith("?catch$"):
+                    catch_funclets.add(f["begin"])
                 continue
             fi = parse_funcinfo(pe, pe.u32(f["data"]))
-            if fi["magic"] != FH3_MAGIC or fi["es_types"] != 0:
+            if not validate_funcinfo_header(fi):
                 bad_funcinfo.append(
-                    f"{normalize_symbol(sym_raw or hex(f['begin']))}: "
+                    f"{normalize_symbol(sym_raw or hex(f['begin']), demangled_map)}: "
                     f"magic={fi['magic']:#x} n_try={fi['n_try']} es_types={fi['es_types']:#x}"
                 )
             finfo[f["begin"]] = fi
             funclets.update(act for _, act in fi["unwind"] if act)
+            funclets.update(fi["catch_handlers"])
+            catch_funclets.update(fi["catch_handlers"])
 
     dis = subprocess.run(
         ["llvm-objdump", "-d", "--no-show-raw-insn", str(image_path)],
@@ -382,10 +408,18 @@ def analyze_image(image_path: pathlib.Path, map_path: pathlib.Path) -> dict:
     fsize = {f["begin"]: f["end"] - f["begin"] for f in funcs}
 
     def is_abort_pad(fl: int) -> bool:
-        if names.get(fl, "").startswith("?catch$"):
-            return True
-        tgts = {t for _, t in calls.get(fl, ())}
-        return bool(tgts) and tgts <= pcu and fsize.get(fl, 999) <= 0x28
+        # Include tail-call `jmp` edges (present in `edges[fl]`) as well as `call`
+        # targets so every `?dtor$` and `?catch$` pad is verified by actual target.
+        tgts = {t for _, t in calls.get(fl, ())} | edges.get(fl, set())
+        return is_abort_pad_targets(tgts, pcu, fsize.get(fl, 999))
+
+    # Every `?catch$` funclet must be a verified `extern "C"` nounwind abort pad;
+    # any real catch handler fails the audit.
+    for fl in sorted(catch_funclets):
+        if not is_abort_pad(fl):
+            bad_funcinfo.append(
+                f"non-abort catch funclet {names.get(fl, hex(fl))} (size={fsize.get(fl, -1)})"
+            )
 
     def real_actions(fi: dict, ret_rva: int) -> list[int]:
         st = state_for(fi, ret_rva)
@@ -403,7 +437,7 @@ def analyze_image(image_path: pathlib.Path, map_path: pathlib.Path) -> dict:
     for fb, fi in finfo.items():
         if fb in funclets:
             continue
-        sym = normalize_symbol(names.get(fb, hex(fb)))
+        sym = normalize_symbol(names.get(fb, hex(fb)), demangled_map)
         for ret, tgt in calls.get(fb, ()):
             if tgt in reach and real_actions(fi, ret):
                 transitive_real.add(sym)
