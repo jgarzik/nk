@@ -552,6 +552,16 @@ pub unsafe extern "C" fn IoBuildPartialMdl(
 static MDL_MAP_LOCK: crate::ke::SpinLock<()> =
     crate::ke::SpinLock::new(crate::ke::Rank::TableLeaf, ());
 
+/// Raise an SEH status into the caller's exception handler (never returns).
+///
+/// Caller must hold no Rust RAII locks or heap allocations across this call.
+#[inline(never)]
+fn raise_status(status: NTSTATUS) -> ! {
+    // SAFETY: raises an SEH exception into the caller's handler.
+    unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(status) };
+    kd::bugcheck(format_args!("ExRaiseStatus({status:#x}) returned"))
+}
+
 /// `MmMapLockedPagesSpecifyCache`: map the MDL's pages into system space
 /// and return the address of the buffer's first byte there, or null. An
 /// MDL built over non-paged memory (`MmBuildMdlForNonPagedPool`) is in
@@ -579,9 +589,7 @@ pub unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
             ));
         }
         if access_mode != KERNEL_MODE {
-            kd::bugcheck(format_args!(
-                "MmMapLockedPagesSpecifyCache: user-mode mappings are not implemented"
-            ));
+            raise_status(nk_ntabi::status::STATUS_NOT_SUPPORTED);
         }
         {
             let _guard = MDL_MAP_LOCK.lock();
@@ -1053,8 +1061,7 @@ pub unsafe extern "C" fn MmProbeAndLockProcessPages(
         })
     };
     if let Err(status) = result {
-        // SAFETY: raises an SEH exception into the caller's handler.
-        unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(status) };
+        raise_status(status);
     }
 }
 
@@ -1095,15 +1102,14 @@ pub unsafe extern "C" fn MmProbeAndLockSelectedPages(
     operation: u32,
 ) {
     if mdl.is_null() || segment_array.is_null() {
-        // SAFETY: raises SEH status into caller's handler.
-        unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(STATUS_INVALID_PARAMETER) };
+        raise_status(STATUS_INVALID_PARAMETER);
     }
     // SAFETY: `mdl` checked non-null.
     let count = unsafe { pages(mdl) };
     let mut segs = alloc::vec::Vec::new();
     if segs.try_reserve_exact(count).is_err() {
-        // SAFETY: raises SEH status into caller's handler.
-        unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(STATUS_INSUFFICIENT_RESOURCES) };
+        drop(segs);
+        raise_status(STATUS_INSUFFICIENT_RESOURCES);
     }
     for i in 0..count {
         // SAFETY: `segment_array` has at least `count` entries; `capture::read`
@@ -1112,9 +1118,7 @@ pub unsafe extern "C" fn MmProbeAndLockSelectedPages(
             Ok(v) => v as usize,
             Err(st) => {
                 drop(segs);
-                // SAFETY: raises SEH status into caller's handler.
-                unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(st) };
-                return;
+                raise_status(st);
             }
         };
         segs.push(va);
@@ -1124,8 +1128,7 @@ pub unsafe extern "C" fn MmProbeAndLockSelectedPages(
     // Drop `segs` before raising SEH so the `Vec` buffer never leaks on unwind.
     drop(segs);
     if let Err(st) = res {
-        // SAFETY: raises SEH status into caller's handler.
-        unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(st) };
+        raise_status(st);
     }
 }
 

@@ -545,6 +545,20 @@ pub unsafe extern "C" fn SePrivilegeCheck(
     }
 }
 
+/// Check whether `rq` holds privilege `luid` (always `true` for `KernelMode`).
+pub(crate) fn check_privilege(rq: &crate::svc::capture::Requestor<'_>, luid: u64) -> bool {
+    if !rq.is_user() {
+        return true;
+    }
+    let Some((tok, imp_level)) =
+        crate::ke::thread::CurrentThread::get().and_then(|t| t.effective_token())
+    else {
+        return false;
+    };
+    let imp_ok = imp_level.is_none_or(|lvl| lvl >= nk_se::token::SECURITY_IMPERSONATION);
+    imp_ok && tok.privilege_enabled(luid)
+}
+
 /// [`SeSinglePrivilegeCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-sesingleprivilegecheck):
 /// whether the calling thread's subject holds one privilege, enabled.
 pub extern "C" fn SeSinglePrivilegeCheck(privilege: LUID, access_mode: i8) -> u8 {

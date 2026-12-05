@@ -3,7 +3,10 @@
 
 #![deny(unsafe_code)]
 
-use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER};
+use nk_ntabi::status::{
+    NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_PRIVILEGE_NOT_HELD,
+    STATUS_SUCCESS,
+};
 use nk_po::action::{Outcome, outcome};
 
 /// `ZwInitiatePowerAction` (exported; documented for user mode as
@@ -22,7 +25,7 @@ use nk_po::action::{Outcome, outcome};
 /// goes to Windows' policy manager, which NK lacks, and stops the
 /// system naming the action.
 pub(crate) fn initiate_power_action(
-    _rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::svc::capture::Requestor<'_>,
     action: i32,
     lightest_state: i32,
     flags: u32,
@@ -31,9 +34,21 @@ pub(crate) fn initiate_power_action(
     match outcome(action, lightest_state, flags) {
         Outcome::Invalid => Err(STATUS_INVALID_PARAMETER),
         Outcome::PowerOff => {
+            if !crate::se::access::check_privilege(rq, nk_se::token::SE_SHUTDOWN_PRIVILEGE) {
+                return Err(STATUS_PRIVILEGE_NOT_HELD);
+            }
+            if !crate::os_boot_active() && rq.is_user() {
+                return Ok(STATUS_SUCCESS);
+            }
             kprintln!("po: a driver asked for a shutdown (flags {flags:#x}): powering off");
             crate::io::shutdown::shutdown_system();
             crate::hal::power_off_or_halt()
+        }
+        Outcome::NotImplemented if rq.is_user() => {
+            if !crate::se::access::check_privilege(rq, nk_se::token::SE_SHUTDOWN_PRIVILEGE) {
+                return Err(STATUS_PRIVILEGE_NOT_HELD);
+            }
+            Err(STATUS_NOT_IMPLEMENTED)
         }
         Outcome::NotImplemented => crate::kd::bugcheck(format_args!(
             "ZwInitiatePowerAction: NK does not implement power action {action} (lightest \
@@ -55,6 +70,28 @@ pub fn test() -> Result<(), &'static str> {
     ] {
         if ZwInitiatePowerAction(action, state, flags, 0) != STATUS_INVALID_PARAMETER {
             return Err("a power action Windows refuses outright was not refused");
+        }
+    }
+    // User-mode callers without `SeShutdownPrivilege` enabled must get
+    // `STATUS_PRIVILEGE_NOT_HELD` (never a bugcheck or power-off), and invalid
+    // actions still return `STATUS_INVALID_PARAMETER`.
+    {
+        let _um = crate::testhooks::PreviousModeGuard::enter(nk_ntabi::io::USER_MODE);
+        if crate::svc::nt::NtInitiatePowerAction(8, 4, 0x4100_0004, 0) != STATUS_INVALID_PARAMETER {
+            return Err(
+                "user-mode NtInitiatePowerAction(invalid) did not return STATUS_INVALID_PARAMETER",
+            );
+        }
+        if crate::svc::nt::NtInitiatePowerAction(2, 2, 0, 0) != STATUS_PRIVILEGE_NOT_HELD {
+            return Err(
+                "unprivileged user-mode NtInitiatePowerAction(Sleep) did not return STATUS_PRIVILEGE_NOT_HELD",
+            );
+        }
+        if crate::svc::nt::NtInitiatePowerAction(6, 4, 0x4100_0004, 0) != STATUS_PRIVILEGE_NOT_HELD
+        {
+            return Err(
+                "unprivileged user-mode NtInitiatePowerAction(PowerOff) did not return STATUS_PRIVILEGE_NOT_HELD",
+            );
         }
     }
     Ok(())

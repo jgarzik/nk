@@ -158,14 +158,8 @@ pub(crate) fn shutdown_system(rq: &Requestor<'_>, action: u32) -> Result<NTSTATU
     if action > 2 {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    if rq.is_user() {
-        let priv_luid = nk_ntabi::se::LUID {
-            LowPart: nk_se::token::SE_SHUTDOWN_PRIVILEGE as u32,
-            HighPart: 0,
-        };
-        if crate::se::access::SeSinglePrivilegeCheck(priv_luid, rq.raw_mode()) == 0 {
-            return Err(STATUS_PRIVILEGE_NOT_HELD);
-        }
+    if !crate::se::access::check_privilege(rq, nk_se::token::SE_SHUTDOWN_PRIVILEGE) {
+        return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
     crate::cc::lazy::shutdown_flush();
     if crate::os_boot_active() {
