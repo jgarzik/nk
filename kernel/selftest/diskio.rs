@@ -807,7 +807,7 @@ fn requestor() -> Result<u32, &'static str> {
     // User mode: its buffer, a kilobyte 0x100 bytes into its pages.
     let user_req = OpenRequest {
         share_access: 0x3,
-        requestor_mode: USER_MODE,
+        requestor_mode: crate::svc::capture::PreviousMode::User,
         ..OpenRequest::new(testdisk::NAME)
     };
     let (user, _) = file::open(&user_req).map_err(|_| "user mode could not open the disk")?;

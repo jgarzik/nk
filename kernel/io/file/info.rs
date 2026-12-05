@@ -12,6 +12,7 @@ use super::{
     setup_device_buffer, submit, system_buffer_as,
 };
 use crate::ob::object::{self, ObRef};
+use crate::svc::capture::PreviousMode;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
@@ -36,9 +37,9 @@ pub unsafe fn query_information_object(
             0,
             IRP_MJ_QUERY_INFORMATION,
             |_| [u64::from(out.len as u32), u64::from(class), 0, 0],
-            KERNEL_MODE,
+            PreviousMode::Kernel,
             |_, irp, _| {
-                system_buffer_as(irp, Buffer::NONE, out.len, KERNEL_MODE).map(|()| {
+                system_buffer_as(irp, Buffer::NONE, out.len, PreviousMode::Kernel).map(|()| {
                     if out.len != 0 {
                         (*irp).Flags |= IRP_INPUT_OPERATION;
                         (*irp).UserBuffer = out.ptr().cast();
@@ -70,8 +71,8 @@ pub unsafe fn set_information_object(
             0,
             IRP_MJ_SET_INFORMATION,
             |_| [u64::from(buf.len as u32), u64::from(class), 0, 0],
-            KERNEL_MODE,
-            |_, irp, _| system_buffer_as(irp, buf, 0, KERNEL_MODE),
+            PreviousMode::Kernel,
+            |_, irp, _| system_buffer_as(irp, buf, 0, PreviousMode::Kernel),
         )
     }?
     .wait()
@@ -84,18 +85,18 @@ pub unsafe fn set_information_object(
 /// Windows sends a rename whose name names no other directory.
 pub fn set_information(handle: u64, class: u32, input: &[u8]) -> Result<IoResult, IoError> {
     // SAFETY: `input` is a valid kernel slice borrowed until return.
-    unsafe { set_information_as(handle, class, Buffer::of(input), KERNEL_MODE) }
+    unsafe { set_information_as(handle, class, Buffer::of(input), PreviousMode::Kernel) }
 }
 
 /// Mode-aware [`set_information`] on behalf of `mode`.
 ///
 /// # Safety
-/// For `KERNEL_MODE`, `input` must be valid for its length until return.
+/// For `PreviousMode::Kernel`, `input` must be valid for its length until return.
 pub unsafe fn set_information_as(
     handle: u64,
     class: u32,
     input: Buffer,
-    mode: i8,
+    mode: PreviousMode,
 ) -> Result<IoResult, IoError> {
     const FILE_SHARE_ALL: u32 = 0x0000_0007;
     const SL_OPEN_TARGET_DIRECTORY: u8 = 0x04;
@@ -129,9 +130,7 @@ pub unsafe fn set_information_as(
             crate::svc::capture::UserInBuf::new_result(
                 input.ptr(),
                 Ok(input.len),
-                &crate::svc::capture::Requestor::from_mode(
-                    crate::svc::capture::PreviousMode::from_raw(mode),
-                ),
+                &crate::svc::capture::Requestor::from_mode(mode),
             )
             .capture_all()
         }
@@ -193,7 +192,7 @@ pub unsafe fn set_information_as(
     }
 
     let (eff_buf, eff_mode) = match captured_rename.as_deref() {
-        Some(slice) => (Buffer::of(slice), KERNEL_MODE),
+        Some(slice) => (Buffer::of(slice), PreviousMode::Kernel),
         None => (input, mode),
     };
     // SAFETY: `src_ob.into_raw()` transfers our single reference to `send_referenced`;
@@ -214,7 +213,7 @@ pub unsafe fn set_information_as(
             },
             mode,
             |_, irp, _| {
-                if eff_mode != KERNEL_MODE {
+                if eff_mode.is_user() {
                     probe_read(eff_buf)?;
                 }
                 system_buffer_as(irp, eff_buf, 0, eff_mode)
@@ -235,7 +234,7 @@ pub fn query_volume_information(
     class: u32,
     output: &mut [u8],
 ) -> Result<IoResult, IoError> {
-    query_volume_information_as(handle, class, Buffer::of_mut(output), KERNEL_MODE)
+    query_volume_information_as(handle, class, Buffer::of_mut(output), PreviousMode::Kernel)
 }
 
 /// As [`query_volume_information`], on behalf of `mode`.
@@ -243,7 +242,7 @@ pub fn query_volume_information_as(
     handle: u64,
     class: u32,
     output: Buffer,
-    mode: i8,
+    mode: PreviousMode,
 ) -> Result<IoResult, IoError> {
     // `FileFsDeviceInformation` (class 4) is answered directly by the I/O
     // Manager from `FileObject->DeviceObject` without sending an IRP (e.g.
@@ -275,9 +274,7 @@ pub fn query_volume_information_as(
         let wres = unsafe {
             crate::svc::capture::UserOut::new(
                 output.ptr().cast::<[u32; 2]>(),
-                &crate::svc::capture::Requestor::from_mode(
-                    crate::svc::capture::PreviousMode::from_raw(mode),
-                ),
+                &crate::svc::capture::Requestor::from_mode(mode),
             )
             .write(payload)
         };
@@ -299,7 +296,7 @@ pub fn query_volume_information_as(
             mode,
             Needs::All(query_volume_info_access(class)),
             |_, irp, _| {
-                if mode != KERNEL_MODE {
+                if mode.is_user() {
                     probe_write(output)?;
                 }
                 system_buffer_as(irp, Buffer::NONE, output.len, mode).map(|()| {
@@ -509,7 +506,7 @@ pub fn set_volume_information_as(
     handle: u64,
     class: u32,
     input: Buffer,
-    mode: i8,
+    mode: PreviousMode,
 ) -> Result<IoResult, IoError> {
     // SAFETY: user-mode buffer is probed and fault-safely copied via `system_buffer_as`.
     let pending = unsafe {
@@ -520,7 +517,7 @@ pub fn set_volume_information_as(
             mode,
             Needs::All(set_volume_info_access(class)),
             |_, irp, _| {
-                if mode != KERNEL_MODE {
+                if mode.is_user() {
                     probe_read(input)?;
                 }
                 system_buffer_as(irp, input, input.len, mode)
@@ -539,7 +536,7 @@ pub fn query_ea_as(
     ea_list: Option<&[u8]>,
     ea_index: Option<u32>,
     restart_scan: bool,
-    mode: i8,
+    mode: PreviousMode,
 ) -> Result<IoResult, IoError> {
     const FILE_READ_EA: u32 = 0x0008;
     let mut sl_flags = 0u8;
@@ -582,7 +579,7 @@ pub fn query_ea_as(
 
 /// Set extended attributes (`IRP_MJ_SET_EA`) using an already-captured and
 /// validated EA buffer (avoiding user-mode TOCTOU).
-pub fn set_ea_captured(handle: u64, data: &[u8], mode: i8) -> Result<IoResult, IoError> {
+pub fn set_ea_captured(handle: u64, data: &[u8], mode: PreviousMode) -> Result<IoResult, IoError> {
     const FILE_WRITE_EA: u32 = 0x0010;
     let input = Buffer::of(data);
     // SAFETY: `data` is a live kernel slice owned by the caller across `wait`.
@@ -596,7 +593,7 @@ pub fn set_ea_captured(handle: u64, data: &[u8], mode: i8) -> Result<IoResult, I
             |_, irp, _| {
                 let next = irp::next_location(irp);
                 let dev_flags = (*(*next).DeviceObject).Flags;
-                setup_device_buffer(irp, dev_flags, input, false, KERNEL_MODE)
+                setup_device_buffer(irp, dev_flags, input, false, PreviousMode::Kernel)
             },
         )
     };
@@ -612,7 +609,7 @@ pub fn query_quota_as(
     sid_list: Option<&[u8]>,
     start_sid: Option<&[u8]>,
     restart_scan: bool,
-    mode: i8,
+    mode: PreviousMode,
 ) -> Result<IoResult, IoError> {
     let mut sl_flags = 0u8;
     if restart_scan {
@@ -652,7 +649,11 @@ pub fn query_quota_as(
 
 /// Set quota information (`IRP_MJ_SET_QUOTA`) using an already-captured and
 /// validated quota buffer (avoiding user-mode TOCTOU).
-pub fn set_quota_captured(handle: u64, data: &[u8], mode: i8) -> Result<IoResult, IoError> {
+pub fn set_quota_captured(
+    handle: u64,
+    data: &[u8],
+    mode: PreviousMode,
+) -> Result<IoResult, IoError> {
     let input = Buffer::of(data);
     // SAFETY: `data` is a live kernel slice owned by the caller across `wait`.
     let pending = unsafe {
@@ -665,7 +666,7 @@ pub fn set_quota_captured(handle: u64, data: &[u8], mode: i8) -> Result<IoResult
             |_, irp, _| {
                 let next = irp::next_location(irp);
                 let dev_flags = (*(*next).DeviceObject).Flags;
-                setup_device_buffer(irp, dev_flags, input, false, KERNEL_MODE)
+                setup_device_buffer(irp, dev_flags, input, false, PreviousMode::Kernel)
             },
         )
     };
@@ -693,7 +694,7 @@ pub fn query_directory(
             flags,
             file_index,
             Buffer::of_mut(output),
-            KERNEL_MODE,
+            PreviousMode::Kernel,
         )
     }
 }
@@ -701,7 +702,7 @@ pub fn query_directory(
 /// Mode-aware [`query_directory`] on behalf of `mode`.
 ///
 /// # Safety
-/// For `KERNEL_MODE`, `output` must be valid for its length until return.
+/// For `PreviousMode::Kernel`, `output` must be valid for its length until return.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn query_directory_as(
     handle: u64,
@@ -710,7 +711,7 @@ pub unsafe fn query_directory_as(
     flags: u8,
     file_index: u32,
     out_buf: Buffer,
-    mode: i8,
+    mode: PreviousMode,
 ) -> Result<IoResult, IoError> {
     let mut name_buf: Vec<u16> = match file_name {
         Some(s) => {
@@ -767,18 +768,18 @@ pub unsafe fn query_directory_as(
 /// completion.
 pub fn query_information(handle: u64, class: u32, output: &mut [u8]) -> Result<IoResult, IoError> {
     // SAFETY: `output` is a valid kernel slice borrowed until return.
-    unsafe { query_information_as(handle, class, Buffer::of_mut(output), KERNEL_MODE) }
+    unsafe { query_information_as(handle, class, Buffer::of_mut(output), PreviousMode::Kernel) }
 }
 
 /// Mode-aware [`query_information`] on behalf of `mode`.
 ///
 /// # Safety
-/// For `KERNEL_MODE`, `output` must be valid for its length until return.
+/// For `PreviousMode::Kernel`, `output` must be valid for its length until return.
 pub unsafe fn query_information_as(
     handle: u64,
     class: u32,
     output: Buffer,
-    mode: i8,
+    mode: PreviousMode,
 ) -> Result<IoResult, IoError> {
     // SAFETY: user-mode buffers are probed before sending; kernel buffers live until wait.
     unsafe {
@@ -789,7 +790,7 @@ pub unsafe fn query_information_as(
             mode,
             Needs::All(query_file_info_access(class)),
             |_, irp, _| {
-                if mode != KERNEL_MODE {
+                if mode.is_user() {
                     probe_write(output)?;
                 }
                 system_buffer_as(irp, Buffer::NONE, output.len, mode).map(|()| {

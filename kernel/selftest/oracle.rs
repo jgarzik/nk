@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use nk_bootinfo::BootInfo;
 use nk_ntabi::io::{
     FILE_OPEN, IRP_MJ_DEVICE_CONTROL, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MJ_READ, IRP_MJ_WRITE,
-    MAILSLOT_CREATE_PARAMETERS, NAMED_PIPE_CREATE_PARAMETERS, USER_MODE,
+    MAILSLOT_CREATE_PARAMETERS, NAMED_PIPE_CREATE_PARAMETERS,
 };
 use nk_oracle::{Checker, Dump, FILL, Input, Mismatch, Outcome, Output, Step};
 
@@ -138,7 +138,7 @@ impl<'a> Replay<'a> {
                     create_options: args.options,
                     disposition: FILE_OPEN,
                     kind: Kind::File,
-                    requestor_mode: USER_MODE,
+                    requestor_mode: crate::svc::capture::PreviousMode::User,
                 };
                 let opened = system_service(|| file::open(&request));
                 match opened {
@@ -168,7 +168,7 @@ impl<'a> Replay<'a> {
                         DefaultTimeout: -10_000 * i64::from(args.timeout),
                         TimeoutSpecified: 1,
                     }),
-                    requestor_mode: USER_MODE,
+                    requestor_mode: crate::svc::capture::PreviousMode::User,
                 };
                 let opened = system_service(|| file::open(&request));
                 let (status, information) = match opened {
@@ -204,7 +204,7 @@ impl<'a> Replay<'a> {
                         ReadTimeout: args.timeout.unwrap_or(0),
                         TimeoutSpecified: u8::from(args.timeout.is_some()),
                     }),
-                    requestor_mode: USER_MODE,
+                    requestor_mode: crate::svc::capture::PreviousMode::User,
                 };
                 let opened = system_service(|| file::open(&request));
                 let (status, information) = match opened {

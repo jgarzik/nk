@@ -168,7 +168,9 @@ fn mount() -> Result<(), &'static str> {
                 .map_err(|_| "could not reference file object for lock test")?;
         // SAFETY: `fo` holds a live `FILE_OBJECT`.
         unsafe {
-            if file::acquire_file_lock(fo.cast(), KERNEL_MODE) != STATUS_SUCCESS {
+            if file::acquire_file_lock(fo.cast(), crate::svc::capture::PreviousMode::Kernel)
+                != STATUS_SUCCESS
+            {
                 return Err("acquire_file_lock failed on uncontended file");
             }
             file::release_file_lock(fo.cast());
@@ -207,7 +209,7 @@ fn mount() -> Result<(), &'static str> {
             &raw mut async_iosb,
             buf,
             Some(0),
-            KERNEL_MODE,
+            crate::svc::capture::PreviousMode::Kernel,
         )
     };
     let waited = if st == Ok(STATUS_PENDING) {

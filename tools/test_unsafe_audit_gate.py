@@ -384,6 +384,29 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(len(errors), 1)
             self.assertIn("kernel/ps/bad.rs:1", errors[0])
 
+    def test_no_mode_escape_hatches(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/ps/bad.rs": (
+                        "fn a(rq: &R) { let _ = rq.raw_mode(); }\n"
+                        "fn b(rq: &R) { let _ = rq.handle_mode(); }\n"
+                        "fn c() { let _ = capture::mode(); }\n"
+                        "fn d(m: i8) { let _ = capture::is_user(m); }\n"
+                        "fn e() { let _ = nk_ob::handles::Mode::Kernel; }\n"
+                        "fn f() { let _ = Mode::User; }\n"
+                    ),
+                    "kernel/ob/handle.rs": (
+                        "use nk_ob::handles::Mode;\n"
+                        "fn ok() -> Mode { Mode::Kernel }\n"
+                    ),
+                },
+            )
+            errors = gate.check_no_mode_escape_hatches(repo)
+            self.assertEqual(len(errors), 6)
+            self.assertTrue(all("kernel/ps/bad.rs" in e for e in errors))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3777,7 +3777,7 @@ nk_harden_ss_end:
             let mut file_h: u64 = 0;
             if let Ok((fh, _)) = crate::io::file::open(&crate::io::file::OpenRequest {
                 desired_access: 0x0001, // FILE_READ_DATA only
-                requestor_mode: USER_MODE,
+                requestor_mode: crate::svc::capture::PreviousMode::User,
                 ..crate::io::file::OpenRequest::new("\\Device\\Null")
             }) {
                 file_h = fh;

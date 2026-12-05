@@ -286,7 +286,7 @@ pub unsafe fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {
 /// The open file `handle` names, with a reference for a request to
 /// hold.
 pub(super) fn file_of(handle: u64) -> Result<*mut FILE_OBJECT, IoError> {
-    file_for(handle, KERNEL_MODE, Needs::All(0)).map(|(file, _)| file)
+    file_for(handle, PreviousMode::Kernel, Needs::All(0)).map(|(file, _)| file)
 }
 
 /// What a request made for user mode needs its handle to have been
@@ -378,11 +378,11 @@ pub fn control_needs(code: u32) -> Needs {
 /// granted access mask, checking `needs` for `UserMode` callers.
 pub fn reference_file_for_io(
     handle: u64,
-    mode: i8,
+    mode: PreviousMode,
     needs: Needs,
 ) -> Result<(ObRef<FILE_OBJECT>, u32), NTSTATUS> {
     let all = match (mode, needs) {
-        (KERNEL_MODE, _) => 0,
+        (PreviousMode::Kernel, _) => 0,
         (_, Needs::All(mask)) => mask,
         (_, Needs::Any(_) | Needs::Write) => 0,
     };
@@ -392,11 +392,11 @@ pub fn reference_file_for_io(
         handle::reference_typed::<FILE_OBJECT>(
             nk_ntabi::ob::Handle::from_u64(handle),
             all,
-            &Requestor::from_mode(PreviousMode::from_raw(mode)),
+            &Requestor::from_mode(mode),
         )
         .map(|(body, info)| (info, (*body.as_ptr()).Flags, body))
     }?;
-    if mode != KERNEL_MODE {
+    if mode.is_user() {
         match needs {
             Needs::Write if !may_write(information.granted, flags) => {
                 return Err(STATUS_ACCESS_DENIED);
@@ -415,7 +415,7 @@ pub fn reference_file_for_io(
 /// handle. User mode's handle without it is refused: `STATUS_ACCESS_DENIED`.
 pub(super) fn file_for(
     handle: u64,
-    mode: i8,
+    mode: PreviousMode,
     needs: Needs,
 ) -> Result<(*mut FILE_OBJECT, u32), IoError> {
     let (body, granted) = reference_file_for_io(handle, mode, needs).map_err(IoError::Handle)?;
@@ -534,10 +534,14 @@ pub(super) fn probe_write(buffer: Buffer) -> Result<(), IoError> {
 ///
 /// # Safety
 /// `system` has room for the buffer; a kernel-mode buffer is valid.
-pub(super) unsafe fn copy_in(system: *mut u8, buffer: Buffer, mode: i8) -> Result<(), IoError> {
+pub(super) unsafe fn copy_in(
+    system: *mut u8,
+    buffer: Buffer,
+    mode: PreviousMode,
+) -> Result<(), IoError> {
     // SAFETY: per the contract; a user buffer has been probed.
     unsafe {
-        if mode == KERNEL_MODE {
+        if mode.is_kernel() {
             core::ptr::copy_nonoverlapping(buffer.ptr(), system, buffer.len);
             Ok(())
         } else {
@@ -556,7 +560,7 @@ pub(super) unsafe fn copy_in(system: *mut u8, buffer: Buffer, mode: i8) -> Resul
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT` the caller holds a reference to.
-pub unsafe fn acquire_file_lock(file: *mut FILE_OBJECT, mode: i8) -> NTSTATUS {
+pub unsafe fn acquire_file_lock(file: *mut FILE_OBJECT, mode: PreviousMode) -> NTSTATUS {
     use core::sync::atomic::{AtomicU32, Ordering};
     // SAFETY: per the contract; `Busy`, `Waiters`, and `Lock` are fields of `FILE_OBJECT`.
     unsafe {
@@ -578,12 +582,8 @@ pub unsafe fn acquire_file_lock(file: *mut FILE_OBJECT, mode: i8) -> NTSTATUS {
                 waiters.fetch_sub(1, Ordering::SeqCst);
                 return STATUS_SUCCESS;
             }
-            let st = ke::wait::wait_as(
-                Some((&raw mut (*file).Lock).cast()),
-                None,
-                crate::svc::capture::PreviousMode::from_raw(mode),
-                alertable,
-            ) as NTSTATUS;
+            let st = ke::wait::wait_as(Some((&raw mut (*file).Lock).cast()), None, mode, alertable)
+                as NTSTATUS;
             waiters.fetch_sub(1, Ordering::SeqCst);
             if st != STATUS_SUCCESS {
                 return st;
@@ -732,13 +732,13 @@ pub unsafe extern "C" fn IoCreateStreamFileObjectLite(
 /// Read an entire file from the NT namespace (e.g. `\SystemRoot\System32\ntdll.dll`),
 /// bounded to 64 MiB, using `KernelMode` access checks.
 pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, NTSTATUS> {
-    read_file_bytes_as(path, KERNEL_MODE)
+    read_file_bytes_as(path, PreviousMode::Kernel)
 }
 
 /// Read an entire file from the NT namespace using `requestor_mode` for object
 /// namespace and file-system/device DACL enforcement, keeping the
 /// internal handle strictly kernel-only so user mode cannot close or hijack it.
-pub fn read_file_bytes_as(path: &str, requestor_mode: i8) -> Result<Vec<u8>, NTSTATUS> {
+pub fn read_file_bytes_as(path: &str, requestor_mode: PreviousMode) -> Result<Vec<u8>, NTSTATUS> {
     const GENERIC_READ_SYNC: u32 = 0x8010_0000;
     const SHARE_READ_WRITE: u32 = 0x3;
     let req = OpenRequest {

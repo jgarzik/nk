@@ -383,7 +383,7 @@ fn write_proof() -> Result<(), &'static str> {
     ea_in.push(5); // EaNameLength ("NKTAG")
     ea_in.extend_from_slice(&2u16.to_le_bytes()); // EaValueLength ("ok")
     ea_in.extend_from_slice(b"NKTAG\0ok");
-    let ea_set = file::set_ea_captured(wh, &ea_in, nk_ntabi::io::KERNEL_MODE)
+    let ea_set = file::set_ea_captured(wh, &ea_in, crate::svc::capture::PreviousMode::Kernel)
         .map_err(|_| "set_ea on NTFS failed")?;
     if ea_set.status != STATUS_SUCCESS {
         kprintln!("ntfs: set_ea status {:#x}", ea_set.status);
@@ -398,7 +398,7 @@ fn write_proof() -> Result<(), &'static str> {
         None,
         None,
         true,
-        nk_ntabi::io::KERNEL_MODE,
+        crate::svc::capture::PreviousMode::Kernel,
     )
     .map_err(|_| "query_ea on NTFS failed")?;
     if ea_get.status != STATUS_SUCCESS

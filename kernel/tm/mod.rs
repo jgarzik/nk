@@ -76,7 +76,7 @@ pub(super) fn open_log_file(
         share_access: 0x7,
         disposition: 3,              // FILE_OPEN_IF
         create_options: 0x40 | 0x20, // FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
-        requestor_mode: rq.raw_mode(),
+        requestor_mode: rq.mode(),
         ..crate::io::file::OpenRequest::new("")
     };
     let extra = crate::io::file::Extra {

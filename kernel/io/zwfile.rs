@@ -13,8 +13,7 @@
 use super::file::{self, Extra, Kind, OpenRequest};
 use crate::ob::handle::OBJ_KERNEL_HANDLE;
 use crate::svc::capture::{
-    self, PreviousMode, Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserSelfDelimited,
-    UserVa,
+    PreviousMode, Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserSelfDelimited, UserVa,
 };
 use core::ffi::c_void;
 use nk_ntabi::io::*;
@@ -45,7 +44,7 @@ fn create_file_inner(
     device_object_hint: usize,
     txn_parameters: usize,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -244,7 +243,7 @@ impl SyncFileLock {
     /// `file` is a live referenced `FILE_OBJECT`.
     unsafe fn acquire_for(
         file: *mut nk_ntabi::io::FILE_OBJECT,
-        mode: i8,
+        mode: PreviousMode,
     ) -> Result<Option<Self>, NTSTATUS> {
         // SAFETY: per the contract.
         let sync = unsafe { (*file).Flags & FO_SYNCHRONOUS_IO != 0 };
@@ -291,7 +290,7 @@ fn nt_transfer_file(
 ) -> Result<NTSTATUS, NTSTATUS> {
     const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
     const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let off = match byte_offset.read_opt()? {
         None | Some(FILE_USE_FILE_POINTER_POSITION) => None,
@@ -393,7 +392,7 @@ pub fn query_attributes_file(
 ) -> Result<NTSTATUS, NTSTATUS> {
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -478,7 +477,7 @@ pub fn query_volume_information_file(
     _length: u32,
     fs_information_class: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let out = file::Buffer::from_user_out(fs_information)?;
     let r =
@@ -502,7 +501,7 @@ pub fn set_volume_information_file(
     _length: u32,
     fs_information_class: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let input = file::Buffer::from_user_in(fs_information)?;
     let r =
@@ -725,7 +724,7 @@ unsafe fn io_create_file_impl(
     let mode = if options & IO_NO_PARAMETER_CHECKING != 0 {
         PreviousMode::Kernel
     } else {
-        PreviousMode::from_raw(capture::mode())
+        PreviousMode::current()
     };
     // SAFETY: pointers are validated against `mode` (`KernelMode` when
     // `IO_NO_PARAMETER_CHECKING` is set, otherwise the thread's real
@@ -902,7 +901,7 @@ fn nt_control_file(
     output_buffer: UserOutBuf<'_>,
     output_buffer_length: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let h = file_handle.as_u64();
     let input = file::Buffer::from_user_in(input_buffer)?;
@@ -1122,7 +1121,7 @@ pub fn query_information_file(
     const FILE_MODE_INFORMATION: u32 = 16;
     const FILE_ALIGNMENT_INFORMATION: u32 = 17;
 
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     let len = length as usize;
 
     // Classes answered directly by the I/O manager from `FILE_OBJECT` / handle
@@ -1236,7 +1235,7 @@ pub fn set_information_file(
     const FO_SEQUENTIAL_ONLY: u32 = 0x0000_0020;
     const SYNCHRONIZE: u32 = 0x0010_0000;
 
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let len = length as usize;
     if matches!(
@@ -1449,7 +1448,7 @@ fn nt_query_directory_common(
     flags: u8,
     file_name: UserIn<'_, UNICODE_STRING>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let ev_ref = prepare_io_event(rq, event)?;
     let pattern = file_name.capture_unicode_string_opt()?;
@@ -1554,7 +1553,7 @@ fn nt_notify_directory_common(
     watch_tree: u8,
     info_class: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let out = file::Buffer::from_user_out(buffer)?;
     let h = file_handle.as_u64();
@@ -1605,7 +1604,7 @@ pub fn flush_buffers_file(
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let r = file::flush_as(file_handle.as_u64(), mode).map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
@@ -1638,7 +1637,7 @@ pub fn query_full_attributes_file(
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
     const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -1694,7 +1693,7 @@ pub fn delete_file(
     const DELETE_ACCESS: u32 = 0x0001_0000;
     const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -1837,7 +1836,7 @@ pub fn create_named_pipe_file(
     outbound_quota: u32,
     default_timeout: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -1920,7 +1919,7 @@ pub fn lock_file(
     fail_immediately: u8,
     exclusive_lock: u8,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let off = byte_offset.read()?;
     let len = length.read()?;
@@ -1964,7 +1963,7 @@ pub fn unlock_file(
     length: UserIn<'_, i64>,
     key: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let off = byte_offset.read()?;
     let len = length.read()?;
@@ -2001,7 +2000,7 @@ pub fn query_ea_file(
     ea_index: UserIn<'_, u32>,
     restart_scan: u8,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let captured_list = if !ea_list.is_null() && ea_list_length != 0 {
         if ea_list_length > 64 * 1024 {
@@ -2040,7 +2039,7 @@ pub fn set_ea_file(
     buffer: UserInBuf<'_>,
     length: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     if buffer.is_null() || length == 0 {
         return Err(STATUS_INVALID_PARAMETER);
@@ -2082,7 +2081,7 @@ pub fn query_quota_information_file(
     start_sid: UserSelfDelimited<'_>,
     restart_scan: u8,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let captured_sids = if !sid_list.is_null() && sid_list_length != 0 {
         if sid_list_length > 64 * 1024 {
@@ -2125,7 +2124,7 @@ pub fn set_quota_information_file(
     buffer: UserInBuf<'_>,
     length: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     if buffer.is_null() || length == 0 {
         return Err(STATUS_INVALID_PARAMETER);
@@ -2171,7 +2170,7 @@ fn scatter_gather_io(
     byte_offset: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     const PAGE: usize = crate::mm::PAGE_SIZE;
-    let mode = rq.raw_mode();
+    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     if segment_array.is_null() {
         return Err(STATUS_INVALID_PARAMETER);

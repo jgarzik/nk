@@ -9,6 +9,7 @@ use super::{
 use crate::mm::pool;
 use crate::ob::object::ObRef;
 use crate::ob::{handle, object};
+use crate::svc::capture::PreviousMode;
 use crate::{ke, ob, se};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -47,9 +48,9 @@ pub struct OpenRequest<'a> {
     pub create_options: u32,
     pub disposition: u32,
     pub kind: Kind,
-    /// `KERNEL_MODE` or `USER_MODE`: on whose behalf the request is
-    /// made (`Irp->RequestorMode`).
-    pub requestor_mode: i8,
+    /// `PreviousMode::Kernel` or `PreviousMode::User`: on whose behalf the
+    /// request is made (`Irp->RequestorMode`).
+    pub requestor_mode: PreviousMode,
 }
 
 impl<'a> OpenRequest<'a> {
@@ -66,7 +67,7 @@ impl<'a> OpenRequest<'a> {
             create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
             disposition: FILE_OPEN,
             kind: Kind::File,
-            requestor_mode: KERNEL_MODE,
+            requestor_mode: PreviousMode::Kernel,
         }
     }
 }
@@ -241,7 +242,7 @@ pub unsafe extern "C" fn parse_device(
         create_options: 0,
         disposition: FILE_OPEN,
         kind: Kind::File,
-        requestor_mode: access_mode,
+        requestor_mode: PreviousMode::from_raw(access_mode),
     };
     let mut default_loc_flags = 0u8;
     if attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE == 0 && !crate::cm::ob_case_insensitive() {
@@ -304,7 +305,7 @@ pub unsafe extern "C" fn parse_device(
             ob::check_access(
                 device.cast(),
                 request.desired_access,
-                request.requestor_mode,
+                request.requestor_mode.as_i8(),
                 force_check,
             )
         } {
@@ -641,7 +642,7 @@ pub unsafe extern "C" fn parse_file(
                 create_options: 0,
                 disposition: FILE_OPEN,
                 kind: Kind::File,
-                requestor_mode: access_mode,
+                requestor_mode: PreviousMode::from_raw(access_mode),
             };
             let mut loc_flags = 0u8;
             if attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE == 0
@@ -840,7 +841,7 @@ pub fn open_object_as(
                     ob_attrs,
                     Some(&object::FILE_TYPE),
                     request.desired_access,
-                    request.requestor_mode,
+                    request.requestor_mode.as_i8(),
                     core::ptr::null_mut(),
                     pkt_ptr.cast(),
                 )
@@ -892,7 +893,7 @@ pub fn open_as(
     // the file: its type sends the driver the cleanup and the close.
     unsafe {
         let kernel = extra.force_kernel_handle
-            || (request.requestor_mode == KERNEL_MODE && !extra.process_handle);
+            || (request.requestor_mode.is_kernel() && !extra.process_handle);
         // Marked as having had a handle before it has one: the handle's number
         // can be guessed, and from the moment it is in the table another thread
         // may close it and write the flags (`cleanup`).
@@ -1212,7 +1213,7 @@ pub unsafe extern "C" fn IoGetDeviceObjectPointer(
         create_options: FILE_NON_DIRECTORY_FILE,
         disposition: FILE_OPEN,
         kind: Kind::File,
-        requestor_mode: KERNEL_MODE,
+        requestor_mode: PreviousMode::Kernel,
     };
     let handle = match open(&request) {
         Ok((handle, _)) => handle,

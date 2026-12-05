@@ -198,19 +198,19 @@ enum DynLen {
 trait BufLen {
     /// # Safety
     /// Any pointer carried by `self` satisfies the `mode` capture contract.
-    unsafe fn resolve(self, mode: i8) -> Result<usize, NTSTATUS>;
+    unsafe fn resolve(self, mode: capture::PreviousMode) -> Result<usize, NTSTATUS>;
 }
 
 impl BufLen for usize {
     #[inline(always)]
-    unsafe fn resolve(self, _mode: i8) -> Result<usize, NTSTATUS> {
+    unsafe fn resolve(self, _mode: capture::PreviousMode) -> Result<usize, NTSTATUS> {
         Ok(self)
     }
 }
 
 impl BufLen for DynLen {
     #[inline(always)]
-    unsafe fn resolve(self, mode: i8) -> Result<usize, NTSTATUS> {
+    unsafe fn resolve(self, mode: capture::PreviousMode) -> Result<usize, NTSTATUS> {
         match self {
             Self::U32(p) => {
                 if p.is_null() {
@@ -348,7 +348,7 @@ impl<'s, T> FromReqParam<'s, *mut c_void> for KernelOnlyPtr<T> {
     #[inline(always)]
     unsafe fn from_req(raw: *mut c_void, rq: &'s Requestor<'s>) -> Self {
         // SAFETY: per the contract; cleared to null for `UserMode`.
-        unsafe { KernelOnlyPtr::new(raw.cast(), rq.raw_mode()) }
+        unsafe { KernelOnlyPtr::new(raw.cast(), rq.mode()) }
     }
 }
 
@@ -364,7 +364,7 @@ impl<'s, T> FromReqBuf<'s, *const T> for UserInBuf<'s> {
     #[inline(always)]
     unsafe fn from_req_buf<L: BufLen>(raw: *const T, len: L, rq: &'s Requestor<'s>) -> Self {
         // SAFETY: per the contract.
-        unsafe { UserInBuf::new_result(raw.cast(), len.resolve(rq.raw_mode()), rq) }
+        unsafe { UserInBuf::new_result(raw.cast(), len.resolve(rq.mode()), rq) }
     }
 }
 
@@ -372,7 +372,7 @@ impl<'s, T> FromReqBuf<'s, *mut T> for UserInBuf<'s> {
     #[inline(always)]
     unsafe fn from_req_buf<L: BufLen>(raw: *mut T, len: L, rq: &'s Requestor<'s>) -> Self {
         // SAFETY: per the contract.
-        unsafe { UserInBuf::new_result(raw.cast(), len.resolve(rq.raw_mode()), rq) }
+        unsafe { UserInBuf::new_result(raw.cast(), len.resolve(rq.mode()), rq) }
     }
 }
 
@@ -380,7 +380,7 @@ impl<'s, T> FromReqBuf<'s, *mut T> for UserOutBuf<'s> {
     #[inline(always)]
     unsafe fn from_req_buf<L: BufLen>(raw: *mut T, len: L, rq: &'s Requestor<'s>) -> Self {
         // SAFETY: per the contract.
-        unsafe { UserOutBuf::new_result(raw.cast(), len.resolve(rq.raw_mode()), rq) }
+        unsafe { UserOutBuf::new_result(raw.cast(), len.resolve(rq.mode()), rq) }
     }
 }
 
@@ -388,7 +388,7 @@ impl<'s, T> FromReqBuf<'s, *mut T> for UserInOutBuf<'s> {
     #[inline(always)]
     unsafe fn from_req_buf<L: BufLen>(raw: *mut T, len: L, rq: &'s Requestor<'s>) -> Self {
         // SAFETY: per the contract.
-        unsafe { UserInOutBuf::new_result(raw.cast(), len.resolve(rq.raw_mode()), rq) }
+        unsafe { UserInOutBuf::new_result(raw.cast(), len.resolve(rq.mode()), rq) }
     }
 }
 
@@ -2863,7 +2863,7 @@ pub unsafe fn dispatch(index: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> NTSTATUS
         return STATUS_INVALID_SYSTEM_SERVICE;
     };
     let Some(slot) = HANDLERS[index as usize] else {
-        if capture::is_user(crate::ke::thread::ExGetPreviousMode()) && !kd::strict_svc() {
+        if capture::PreviousMode::current().is_user() && !kd::strict_svc() {
             if claim_unimplemented_log_slot(index as usize) {
                 let pid = crate::ps::process::PsGetCurrentProcessId().addr();
                 kprintln!(

@@ -2218,7 +2218,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
     use crate::io::file::{self, Buffer};
     use nk_ntabi::io::{
         DO_DEVICE_INITIALIZING, FAST_IO_DEVICE_CONTROL, FAST_IO_DISPATCH, IRP_MJ_CLEANUP,
-        IRP_MJ_CLOSE, IRP_MJ_CREATE, USER_MODE,
+        IRP_MJ_CLOSE, IRP_MJ_CREATE,
     };
     use nk_ntabi::status::STATUS_SUCCESS;
 
@@ -2263,13 +2263,16 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
             create_options: 0,
             disposition: 1,
             kind: file::Kind::File,
-            requestor_mode: USER_MODE,
+            requestor_mode: crate::svc::capture::PreviousMode::User,
         })
         .map_err(|_| "file::open failed")?;
 
-        let (fref, _) =
-            file::reference_file_for_io(fh, USER_MODE, file::control_needs(METHOD_BUFFERED_IOCTL))
-                .map_err(|_| "reference_file_for_io failed")?;
+        let (fref, _) = file::reference_file_for_io(
+            fh,
+            crate::svc::capture::PreviousMode::User,
+            file::control_needs(METHOD_BUFFERED_IOCTL),
+        )
+        .map_err(|_| "reference_file_for_io failed")?;
         let before_fast = pool::usage().blocks;
         let mut kbuf = [0u8; 16];
         let k_out = Buffer::of_mut(&mut kbuf);
@@ -2285,7 +2288,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
                 0,
                 0,
                 0,
-                USER_MODE,
+                crate::svc::capture::PreviousMode::User,
             )
         };
         let called_on_user_err = FAST_IOCTL_CALLED.load(Ordering::Acquire);
@@ -2302,7 +2305,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
                 0,
                 0,
                 0,
-                KERNEL_MODE,
+                crate::svc::capture::PreviousMode::Kernel,
             )
         };
         drop(fref);
@@ -3722,7 +3725,7 @@ fn ob_audit() -> Result<(), &'static str> {
 fn io_audit() -> Result<(), &'static str> {
     use crate::io::{file, irp, mdl};
     use crate::ob::object;
-    use nk_ntabi::io::{FILE_OBJECT, FILE_WRITE_DATA, MDL_MAPPED_TO_SYSTEM_VA, USER_MODE};
+    use nk_ntabi::io::{FILE_OBJECT, FILE_WRITE_DATA, MDL_MAPPED_TO_SYSTEM_VA};
     use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_SUCCESS};
 
     // 1. IoAllocateIrp(i8::MAX, 0) must return null rather than overflowing CurrentLocation.
@@ -3891,7 +3894,7 @@ fn io_audit() -> Result<(), &'static str> {
         h_sync_only,
         2, // FileFsLabelInformation
         dummy_buf,
-        USER_MODE,
+        crate::svc::capture::PreviousMode::User,
     )) && check_denied(file::query_ea_as(
         h_sync_only,
         dummy_buf,
@@ -3899,42 +3902,51 @@ fn io_audit() -> Result<(), &'static str> {
         None,
         None,
         false,
-        USER_MODE,
-    )) && check_denied(file::set_ea_captured(h_sync_only, &dummy, USER_MODE))
-        && check_denied(file::query_quota_as(
-            h_sync_only,
-            dummy_buf,
-            false,
-            None,
-            None,
-            false,
-            USER_MODE,
-        ))
-        && check_denied(file::set_quota_captured(h_sync_only, &dummy, USER_MODE))
-        && check_denied(
-            // SAFETY: user-mode access check runs before probing buffer.
-            unsafe {
-                file::query_information_as(
-                    h_sync_only,
-                    4, // FileBasicInformation (requires FILE_READ_ATTRIBUTES)
-                    dummy_buf,
-                    USER_MODE,
-                )
-            },
-        )
-        && check_denied(file::lock_control_as(
-            h_sync_only,
-            0x01,
-            0,
-            0,
-            16,
-            0,
-            USER_MODE,
-        ));
+        crate::svc::capture::PreviousMode::User,
+    )) && check_denied(file::set_ea_captured(
+        h_sync_only,
+        &dummy,
+        crate::svc::capture::PreviousMode::User,
+    )) && check_denied(file::query_quota_as(
+        h_sync_only,
+        dummy_buf,
+        false,
+        None,
+        None,
+        false,
+        crate::svc::capture::PreviousMode::User,
+    )) && check_denied(file::set_quota_captured(
+        h_sync_only,
+        &dummy,
+        crate::svc::capture::PreviousMode::User,
+    )) && check_denied(
+        // SAFETY: user-mode access check runs before probing buffer.
+        unsafe {
+            file::query_information_as(
+                h_sync_only,
+                4, // FileBasicInformation (requires FILE_READ_ATTRIBUTES)
+                dummy_buf,
+                crate::svc::capture::PreviousMode::User,
+            )
+        },
+    ) && check_denied(file::lock_control_as(
+        h_sync_only,
+        0x01,
+        0,
+        0,
+        16,
+        0,
+        crate::svc::capture::PreviousMode::User,
+    ));
 
     // set_volume_information_as with FILE_WRITE_DATA + unmapped user address 0x1000
     // must fault-protect via `system_buffer_as` and return STATUS_ACCESS_VIOLATION (not crash!).
-    let res_probe = file::set_volume_information_as(h_write, 2, dummy_buf, USER_MODE);
+    let res_probe = file::set_volume_information_as(
+        h_write,
+        2,
+        dummy_buf,
+        crate::svc::capture::PreviousMode::User,
+    );
     let ok_probe = matches!(
         res_probe,
         Ok(file::IoResult {

@@ -22,7 +22,6 @@ use nk_cm::log::{self, LogError};
 use nk_cm::regf::{BASE_BLOCK, Regf, checksum};
 use nk_cm::save::{self, SaveError};
 use nk_cm::{ImportError, KeyId};
-use nk_ntabi::io::KERNEL_MODE;
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
 use nk_se::token::{SE_BACKUP_PRIVILEGE, SE_RESTORE_PRIVILEGE};
@@ -124,7 +123,10 @@ fn next_seq(cur: u32) -> u32 {
 
 /// Read an entire NT file path into memory using `requestor_mode` for access
 /// validation on the open.
-fn read_nt_file_as(path: &str, requestor_mode: i8) -> Result<Vec<u8>, NTSTATUS> {
+fn read_nt_file_as(
+    path: &str,
+    requestor_mode: crate::svc::capture::PreviousMode,
+) -> Result<Vec<u8>, NTSTATUS> {
     let wide: Vec<u16> = path.encode_utf16().collect();
     let req = OpenRequest {
         desired_access: GENERIC_READ_SYNC,
@@ -475,7 +477,7 @@ fn create_path_under_root(rel_path: &str) -> Result<KeyId, NTSTATUS> {
 /// replaying `.LOG1`/`.LOG2` if dirty. Returns `(image, sequence, replayed_count, active_log_slot)`.
 fn read_and_recover_hive(
     file_path: &str,
-    requestor_mode: i8,
+    requestor_mode: crate::svc::capture::PreviousMode,
 ) -> Result<(Vec<u8>, u32, usize, Option<u8>), NTSTATUS> {
     let mut primary = read_nt_file_as(file_path, requestor_mode)?;
     let log1 = read_nt_file_as(&format!("{file_path}.LOG1"), requestor_mode).ok();
@@ -522,7 +524,7 @@ fn load_hive_internal(
 ) -> Result<KeyId, NTSTATUS> {
     let rel = strip_registry_root(reg_full)?;
     let _flush_guard = FLUSH_LOCK.lock();
-    let (primary, seq, replayed, active_slot) = read_and_recover_hive(file_path, mode.as_i8())?;
+    let (primary, seq, replayed, active_slot) = read_and_recover_hive(file_path, mode)?;
     let (staged, staged_root) = stage_regf_image(&primary)?;
 
     let target = create_path_under_root(&rel)?;
@@ -735,40 +737,40 @@ pub(crate) fn initialize_registry(
                     .ok()
             };
             if let Some(root) = sys_key {
-                let (seq, next_log, last_flushed) =
-                    match read_and_recover_hive(sys_path, KERNEL_MODE) {
-                        Ok((img, seq, replayed, active_slot)) => {
-                            if replayed > 0 {
-                                // Crash recovery replayed `.LOG1`/`.LOG2` onto the
-                                // on-disk SYSTEM hive: stage-validate and import the
-                                // recovered state into the live SYSTEM key.
-                                match stage_regf_image(&img) {
-                                    Ok((staged, staged_root)) => {
-                                        let mut hive = HIVE.lock();
-                                        if let Err(e) = hive.graft(root, &staged, staged_root) {
-                                            kprintln!(
-                                                "cm: failed to graft recovered SYSTEM hive: {e:?}"
-                                            );
-                                        } else {
-                                            bump_write_seq();
-                                        }
-                                    }
-                                    Err(st) => {
+                let (seq, next_log, last_flushed) = match read_and_recover_hive(
+                    sys_path,
+                    crate::svc::capture::PreviousMode::Kernel,
+                ) {
+                    Ok((img, seq, replayed, active_slot)) => {
+                        if replayed > 0 {
+                            // Crash recovery replayed `.LOG1`/`.LOG2` onto the
+                            // on-disk SYSTEM hive: stage-validate and import the
+                            // recovered state into the live SYSTEM key.
+                            match stage_regf_image(&img) {
+                                Ok((staged, staged_root)) => {
+                                    let mut hive = HIVE.lock();
+                                    if let Err(e) = hive.graft(root, &staged, staged_root) {
                                         kprintln!(
-                                            "cm: failed to stage recovered SYSTEM hive: {st:#x}"
+                                            "cm: failed to graft recovered SYSTEM hive: {e:?}"
                                         );
+                                    } else {
+                                        bump_write_seq();
                                     }
                                 }
+                                Err(st) => {
+                                    kprintln!("cm: failed to stage recovered SYSTEM hive: {st:#x}");
+                                }
                             }
-                            let nl = match active_slot {
-                                Some(0) => 1,
-                                _ => 0,
-                            };
-                            let lf = if replayed > 0 { None } else { Some(img) };
-                            (seq, nl, lf)
                         }
-                        Err(_) => (1, 0, None),
-                    };
+                        let nl = match active_slot {
+                            Some(0) => 1,
+                            _ => 0,
+                        };
+                        let lf = if replayed > 0 { None } else { Some(img) };
+                        (seq, nl, lf)
+                    }
+                    Err(_) => (1, 0, None),
+                };
                 {
                     let mut mounts = MOUNTS.lock();
                     if !mounts.iter().any(|m| m.root == root) {

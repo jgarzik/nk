@@ -110,7 +110,7 @@ fn open(name: &str) -> Result<u64, NTSTATUS> {
 /// one that requests made as user mode may go by.
 fn open_as_user(name: &str) -> Result<u64, NTSTATUS> {
     let request = OpenRequest {
-        requestor_mode: nk_ntabi::io::USER_MODE,
+        requestor_mode: crate::svc::capture::PreviousMode::User,
         ..OpenRequest::new(name)
     };
     file::open(&request).map(|(handle, _)| handle)

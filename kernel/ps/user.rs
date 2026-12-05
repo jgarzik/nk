@@ -467,7 +467,7 @@ pub unsafe fn create_process_with_params_as(
     explicit_sd: Option<&[u8]>,
 ) -> Result<(ObRef<super::process::Process>, u64), NTSTATUS> {
     sysdll::ensure_loaded()?;
-    let exe_bytes = crate::io::file::read_file_bytes_as(image_path, requestor_mode.as_i8())?;
+    let exe_bytes = crate::io::file::read_file_bytes_as(image_path, requestor_mode)?;
     let entry_rva = nk_pe::Pe::parse(&exe_bytes)
         .map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?
         .headers()

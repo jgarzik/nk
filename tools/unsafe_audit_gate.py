@@ -91,6 +91,14 @@ CFG_TARGET_ARCH_RE = re.compile(
     re.DOTALL,
 )
 INTERIOR_SVC_THUNK_RE = re.compile(r"\bsvc::(?:zw|nt|zw_export|nt_export)::")
+MODE_ESCAPE_RE = re.compile(
+    r"(?:\.(?:raw_mode|handle_mode)\s*\("
+    r"|\bfn\s+(?:raw_mode|handle_mode)\b"
+    r"|\bcapture::(?:mode|is_user|handle_mode)\s*\()"
+)
+HANDLE_MODE_TYPE_RE = re.compile(
+    r"(?:\bnk_ob::handles::Mode\b|\bMode::(?:Kernel|User)\b)"
+)
 TRANSMUTE_RE = re.compile(r"\btransmute(?:_copy)?\b")
 NON_FN_TRANSMUTE_RE = re.compile(
     r"\btransmute\s*::\s*<\s*(?:GUID\s*,\s*\[\s*u8\s*;\s*16\s*\]"
@@ -904,6 +912,31 @@ def check_no_interior_svc_thunks(repo: pathlib.Path) -> list[str]:
     return errors
 
 
+def check_no_mode_escape_hatches(repo: pathlib.Path) -> list[str]:
+    """Forbid deleted mode-lowering escape hatches and `nk_ob::handles::Mode` outside `ob/handle.rs`."""
+    errors: list[str] = []
+    kernel_dir = repo / "kernel"
+    if not kernel_dir.exists():
+        return errors
+    for path in sorted(kernel_dir.rglob("*.rs")):
+        rel_str = path.relative_to(repo).as_posix()
+        code = strip_comments_and_strings(path.read_text(encoding="utf-8"))
+        for m in MODE_ESCAPE_RE.finditer(code):
+            lineno = code[: m.start()].count("\n") + 1
+            errors.append(
+                f"mode-escape: `{rel_str}:{lineno}` uses forbidden mode escape `{m.group(0)}` "
+                "(pass `&Requestor<'_>` or `PreviousMode` directly)"
+            )
+        if rel_str != "kernel/ob/handle.rs":
+            for m in HANDLE_MODE_TYPE_RE.finditer(code):
+                lineno = code[: m.start()].count("\n") + 1
+                errors.append(
+                    f"mode-escape: `{rel_str}:{lineno}` references `{m.group(0)}` outside "
+                    "`kernel/ob/handle.rs` (pass `&Requestor<'_>` instead)"
+                )
+    return errors
+
+
 def check_cfg_target_arch(repo: pathlib.Path) -> list[str]:
     """Forbid `cfg(target_arch)` / `cfg_attr` / `cfg!` in `kernel/` outside `arch/` and `selftest/`."""
     errors: list[str] = []
@@ -1154,6 +1187,7 @@ def run_all_checks(
     errors.extend(check_zero_unsafe_deny(repo))
     errors.extend(check_cfg_target_arch(repo))
     errors.extend(check_no_interior_svc_thunks(repo))
+    errors.extend(check_no_mode_escape_hatches(repo))
     errors.extend(check_review_id_tags(repo))
     errors.extend(check_transmute_extern_fn(repo, ratchet))
     errors.extend(check_s1_shape(repo, ratchet))

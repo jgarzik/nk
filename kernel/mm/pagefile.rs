@@ -12,9 +12,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nk_mm::pagefile::{MAX_PAGEFILES, PagefileError, PagefilePool, PagefileStats};
 use nk_ntabi::fsrtl::FSRTL_COMMON_FCB_HEADER;
-use nk_ntabi::io::{
-    FILE_OBJECT, IO_STATUS_BLOCK, KERNEL_MODE, MDL, MDL_IO_PAGE_READ, MDL_PAGES_LOCKED,
-};
+use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK, MDL, MDL_IO_PAGE_READ, MDL_PAGES_LOCKED};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
 
@@ -194,7 +192,7 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
             | FILE_SYNCHRONOUS_IO_NONALERT
             | FILE_NON_DIRECTORY_FILE,
         disposition: FILE_OVERWRITE_IF,
-        requestor_mode: KERNEL_MODE,
+        requestor_mode: crate::svc::capture::PreviousMode::Kernel,
         kind: file::Kind::File,
     };
     let extra = file::Extra {

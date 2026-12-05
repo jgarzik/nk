@@ -246,7 +246,7 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
 fn open_for(access: u32, pipe: bool) -> Result<u64, &'static str> {
     let request = OpenRequest {
         desired_access: access,
-        requestor_mode: USER_MODE,
+        requestor_mode: crate::svc::capture::PreviousMode::User,
         ..OpenRequest::new(if pipe { PIPE } else { DEVICE })
     };
     file::open(&request)
@@ -515,10 +515,10 @@ fn user_root() -> Result<u32, &'static str> {
     };
     let own = kernel & !nk_ntabi::ob::KERNEL_HANDLE;
     let opens = [
-        relative(kernel, USER_MODE),
-        relative(own, USER_MODE),
-        relative(kernel, KERNEL_MODE),
-        relative(own, KERNEL_MODE),
+        relative(kernel, crate::svc::capture::PreviousMode::User),
+        relative(own, crate::svc::capture::PreviousMode::User),
+        relative(kernel, crate::svc::capture::PreviousMode::Kernel),
+        relative(own, crate::svc::capture::PreviousMode::Kernel),
     ];
     file::close(kernel);
     if opens[0].0.is_ok() {

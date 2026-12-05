@@ -419,7 +419,7 @@ fn cancel_async_on_exit(_opened: u64) -> Result<u32, &'static str> {
                 &raw mut (*ctx).iosb,
                 file::Buffer::NONE,
                 file::Buffer::NONE,
-                KERNEL_MODE,
+                crate::svc::capture::PreviousMode::Kernel,
             ) {
                 Ok(s) | Err(s) => s,
             };
@@ -590,7 +590,9 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
         // SAFETY: `ctx` and `(*ctx).file` outlive all worker threads.
         unsafe {
             for _ in 0..(*ctx).rounds {
-                if file::acquire_file_lock((*ctx).file, KERNEL_MODE) == STATUS_SUCCESS {
+                if file::acquire_file_lock((*ctx).file, crate::svc::capture::PreviousMode::Kernel)
+                    == STATUS_SUCCESS
+                {
                     time::stall(20);
                     file::release_file_lock((*ctx).file);
                     (*ctx).completed.fetch_add(1, Ordering::AcqRel);
@@ -605,7 +607,8 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
             (*ctx)
                 .alert_thread
                 .store(thread::current().addr(), Ordering::Release);
-            let st = file::acquire_file_lock((*ctx).file, KERNEL_MODE);
+            let st =
+                file::acquire_file_lock((*ctx).file, crate::svc::capture::PreviousMode::Kernel);
             (*ctx).alert_status.store(st, Ordering::Release);
             if st == STATUS_SUCCESS {
                 file::release_file_lock((*ctx).file);
@@ -618,8 +621,12 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
         ..OpenRequest::new("\\Device\\NkPend")
     };
     let (h, _) = file::open(&req).map_err(|_| "could not open alertable sync file")?;
-    let (fo_ref, _) =
-        file::reference_file_for_io(h, KERNEL_MODE, file::Needs::All(0)).map_err(|_| "file ref")?;
+    let (fo_ref, _) = file::reference_file_for_io(
+        h,
+        crate::svc::capture::PreviousMode::Kernel,
+        file::Needs::All(0),
+    )
+    .map_err(|_| "file ref")?;
     let fo = fo_ref.as_ptr();
 
     let mut ctx = LockCtx {
@@ -632,7 +639,9 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
 
     // Part 1: Alertable waiter returns STATUS_ALERTED while lock is held.
     // SAFETY: `fo_ref` keeps `fo` live.
-    if unsafe { file::acquire_file_lock(fo, KERNEL_MODE) } != STATUS_SUCCESS {
+    if unsafe { file::acquire_file_lock(fo, crate::svc::capture::PreviousMode::Kernel) }
+        != STATUS_SUCCESS
+    {
         let _ = file::close(h);
         return Err("initial acquire_file_lock failed");
     }
