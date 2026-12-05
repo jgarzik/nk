@@ -59,7 +59,9 @@ GATE_BASE (above).
 
 import concurrent.futures
 import ctypes
+import functools
 import json
+import re
 import os
 import platform
 import secrets
@@ -222,15 +224,41 @@ def extra_devices(arch, usb=None, usb_kbd=False, serial2=False, nic=None):
     return args
 
 
+@functools.lru_cache(maxsize=1)
+def _qemu_x86_version():
+    """Return `(major, minor)` of `qemu-system-x86_64`, or `(0, 0)` if unknown."""
+    try:
+        out = subprocess.check_output(
+            ["qemu-system-x86_64", "--version"], text=True, stderr=subprocess.DEVNULL
+        )
+    except (OSError, subprocess.SubprocessError):
+        return (0, 0)
+    m = re.search(r"QEMU emulator version (\d+)\.(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def _x86_cpu_args(tcg_no_smap=False):
+    if kvm_usable("x86_64"):
+        return ["-enable-kvm", "-cpu", "host"]
+    # QEMU TCG < 9.1 has a `seg_helper.c` bug where Ring-3 `IRETQ` (used by
+    # Windows `ntdll!RtlRestoreContext` for VEH/SEH recovery) pops the user
+    # stack using `MMU_KSMAP_IDX` instead of `MMU_USER_IDX`, causing an
+    # infinite `#PF(err=0x1)` loop when `CR4.SMAP` is set. Disable SMAP only
+    # on affected QEMU TCG versions for scenarios that run `ntdll.dll` user
+    # exception recovery; KVM and all kernel/SMAP scenarios keep SMAP armed.
+    if tcg_no_smap and _qemu_x86_version() < (9, 1):
+        return ["-cpu", "max,-smap"]
+    return ["-cpu", "max"]
+
+
 def qemu_command(arch, smp, interactive, disk=None, usb=None, usb_kbd=False, serial2=False,
-                 nic=None, memory=None, no_i8042=False, vga=None):
+                 nic=None, memory=None, no_i8042=False, vga=None, tcg_no_smap=False):
     """The command line. Paths are relative to the scenario directory, where
     QEMU is started, so the QMP socket path stays short."""
     code, _ = FIRMWARE[arch]
     if arch == "x86_64":
         machine = "q35,i8042=off" if no_i8042 else "q35"
-        cmd = ["qemu-system-x86_64", "-machine", machine]
-        cmd += ["-enable-kvm", "-cpu", "host"] if kvm_usable("x86_64") else ["-cpu", "max"]
+        cmd = ["qemu-system-x86_64", "-machine", machine] + _x86_cpu_args(tcg_no_smap)
     else:
         if no_i8042:
             raise ValueError("no_i8042 is supported on x86_64 only")
@@ -1430,7 +1458,7 @@ def handle_qmp_marker(session, line, errors, actions, directory=None, console_no
 
 def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
          serial2=False, hotplug=False, nic=None, net_peer=None, memory=None,
-         no_i8042=False, vga=None, console_nonce=None):
+         no_i8042=False, vga=None, console_nonce=None, tcg_no_smap=False):
     """Run QEMU in `directory` (which holds esp.img, vars.fd and, for a
     scenario with a disk, data.img). Returns
     (timed_out, marks, host_errors)."""
@@ -1445,7 +1473,7 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
     qmp_actions = []
     cmd = qemu_command(arch, smp, interactive, disk=disk, usb=usb,
                        usb_kbd=usb_kbd, serial2=serial2, nic=nic, memory=memory,
-                       no_i8042=no_i8042, vga=vga)
+                       no_i8042=no_i8042, vga=vga, tcg_no_smap=tcg_no_smap)
     try:
         if interactive:
             proc = subprocess.Popen(cmd, cwd=directory)
@@ -1618,8 +1646,9 @@ def _read_winpe_fat_file(image_path, fat_name):
 def _winpe_flat_qemu_command(sc, interactive):
     """Build QEMU q35 command for flat-boot Microsoft WinPE on a single AHCI disk."""
     code, _ = FIRMWARE["x86_64"]
-    cmd = ["qemu-system-x86_64", "-machine", "q35"]
-    cmd += ["-enable-kvm", "-cpu", "host"] if kvm_usable("x86_64") else ["-cpu", "max"]
+    cmd = ["qemu-system-x86_64", "-machine", "q35"] + _x86_cpu_args(
+        bool(sc.get("tcg_no_smap", False))
+    )
     cmd += [
         "-m", sc.get("memory", "1536M"),
         "-smp", str(smp_of(sc)),
@@ -2099,12 +2128,14 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
         memory = sc.get("memory")
         no_i8042 = bool(sc.get("no_i8042", False))
         vga = sc.get("vga")
+        tcg_no_smap = bool(sc.get("tcg_no_smap", False))
         console_nonce = secrets.token_hex(3).upper() if sc.get("disk_expect") == "win32-console" else None
         timed_out, marks, host_errors = boot(
             arch, smp_of(sc), directory, interactive, disk=disk,
             usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
             nic=nic, net_peer=net_peer, memory=memory,
             no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
+            tcg_no_smap=tcg_no_smap,
         )
         if interactive:
             passed = True
@@ -2127,6 +2158,7 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
                 usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
                 nic=nic, net_peer=net_peer, memory=memory,
                 no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
+                tcg_no_smap=tcg_no_smap,
             )
             text = (directory / "serial.log").read_text(errors="replace")
         if "cmdline2" in sc and not image:
@@ -2169,6 +2201,7 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
                 usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
                 nic=nic, net_peer=net_peer, memory=memory,
                 no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
+                tcg_no_smap=tcg_no_smap,
             )
             text = (directory / "serial.log").read_text(errors="replace")
             if judge.firmware_hung(text, timed_out):
@@ -2182,6 +2215,7 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
                     usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
                     nic=nic, net_peer=net_peer, memory=memory,
                     no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
+                    tcg_no_smap=tcg_no_smap,
                 )
                 text = (directory / "serial.log").read_text(errors="replace")
         log = judge.Log(text)
