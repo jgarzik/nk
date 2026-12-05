@@ -16,7 +16,8 @@ use crate::{
     CURRENT_PROCESS, CURRENT_THREAD, EVENT_ALL_ACCESS, Handle, Log, MEM_COMMIT, MEM_RELEASE,
     MEM_RESERVE, NOTIFICATION_EVENT, NtAllocateVirtualMemory, NtClose, NtCreateEvent,
     NtCreateThreadEx, NtFreeVirtualMemory, NtStatus, NtTerminateThread, NtWaitForSingleObject,
-    PAGE_READWRITE, STATUS_SUCCESS, THREAD_ALL_ACCESS, display_ascii,
+    PAGE_READWRITE, STATUS_SUCCESS, THREAD_ALL_ACCESS, display_ascii, wide_buf,
+    write_transcript_file,
 };
 
 include!(concat!(env!("OUT_DIR"), "/svc_storm_table.rs"));
@@ -27,10 +28,13 @@ const KERNEL_VA: usize = 0xFFFF_F800_0000_1000;
 const USER_PROBE_ADDR: usize = 0x0000_7FFF_FFFF_0000;
 /// Unmapped low user address (guard null page + 4 KiB).
 const UNMAPPED_LOW: usize = 0x0000_0000_0000_1000;
-/// Kernel-handle tag bit (`OBJ_KERNEL_HANDLE` / `0x8000_0000`).
-const KERNEL_HANDLE_TAG: usize = 0x8000_0004;
-/// Bogus handle value.
+/// Sign-extended 64-bit kernel-handle tag (`KERNEL_HANDLE` `0xFFFF_FFFF_8000_0000 | 4`).
+const KERNEL_HANDLE_TAG: usize = 0xFFFF_FFFF_8000_0004;
+/// Bogus user handle value.
 const BOGUS_HANDLE: usize = 0x0000_0000_DEAD_BEE0;
+const STATUS_INVALID_HANDLE: NtStatus = 0xC000_0008u32 as NtStatus;
+const STATUS_INVALID_SYSTEM_SERVICE: NtStatus = 0xC000_001Cu32 as NtStatus;
+const STATUS_UNSUCCESSFUL: NtStatus = 0xC000_0001u32 as NtStatus;
 
 global_asm!(
     ".global nkt_raw_syscall",
@@ -43,10 +47,11 @@ global_asm!(
     "and rsp, -16",
     "sub rsp, 0xA0",
     // Copy stack args[4..18] (14 qwords) into [rsp + 0x28 .. rsp + 0x98].
-    "mov rax, rcx",
+    "mov eax, ecx",
     "mov rsi, rdx",
     "lea rdi, [rsp + 0x28]",
     "add rsi, 32",
+    "cld",
     "mov ecx, 14",
     "rep movsq",
     // Load register args: r10 = args[0], rdx = args[1], r8 = args[2], r9 = args[3].
@@ -91,7 +96,7 @@ static MUTATOR_FLIPS: AtomicU32 = AtomicU32::new(0);
 unsafe extern "system" fn mutator_thread(param: *mut c_void) -> u32 {
     let base = param.cast::<u64>();
     let mut step = 0u64;
-    while !STORM_STOP.load(Ordering::Relaxed) {
+    while !STORM_STOP.load(Ordering::Acquire) {
         let phase = step & 3;
         // Write shifting adversarial patterns across the first 512 bytes (64 qwords).
         for i in 0..64usize {
@@ -400,6 +405,33 @@ pub fn run_syscall_storm() -> NtStatus {
     let mut svcs_tested: u32 = 0;
     let mut total_stack_args: u32 = 0;
 
+    // Trampoline sanity check: verify raw `syscall` dispatch returns the exact
+    // expected NTSTATUS on a bogus user handle and on a 64-bit kernel handle.
+    let Some(close_nr) = STORM_SERVICES
+        .iter()
+        .find(|s| s.name == "NtClose")
+        .map(|s| s.nr)
+    else {
+        let _ = writeln!(log, "NKT storm FAIL: NtClose missing from STORM_SERVICES");
+        display_ascii(log.as_bytes());
+        return STATUS_UNSUCCESSFUL;
+    };
+    let mut probe_args = [0usize; 18];
+    probe_args[0] = BOGUS_HANDLE;
+    let st_bogus = raw_syscall(close_nr, &probe_args);
+    probe_args[0] = KERNEL_HANDLE_TAG;
+    let st_khandle = raw_syscall(close_nr, &probe_args);
+    if st_bogus != STATUS_INVALID_HANDLE || st_khandle != STATUS_INVALID_HANDLE {
+        let _ = writeln!(
+            log,
+            "NKT storm FAIL: NtClose sanity probe failed (bogus={:#x}, khandle={:#x})",
+            st_bogus as u32, st_khandle as u32
+        );
+        display_ascii(log.as_bytes());
+        STORM_STOP.store(true, Ordering::Release);
+        return STATUS_UNSUCCESSFUL;
+    }
+
     for svc in STORM_SERVICES {
         svcs_tested += 1;
         total_stack_args += u32::from(svc.stack_args);
@@ -431,7 +463,9 @@ pub fn run_syscall_storm() -> NtStatus {
         }
     }
 
-    // Out-of-range SSDT and shadow-SSDT service numbers.
+    // Out-of-range SSDT and unregistered shadow-SSDT boundary probes must all
+    // fail with STATUS_INVALID_SYSTEM_SERVICE.
+    let mut bad_extra_status: Option<(u32, NtStatus)> = None;
     for &extra_nr in &[
         471u32,
         472,
@@ -443,16 +477,31 @@ pub fn run_syscall_storm() -> NtStatus {
         0xFFFF,
         u32::MAX,
     ] {
-        let _ = raw_syscall(extra_nr, &vec_kernel);
-        let _ = raw_syscall(extra_nr, &vec_straddle);
+        let s1 = raw_syscall(extra_nr, &vec_kernel);
+        let s2 = raw_syscall(extra_nr, &vec_straddle);
+        if s1 != STATUS_INVALID_SYSTEM_SERVICE && bad_extra_status.is_none() {
+            bad_extra_status = Some((extra_nr, s1));
+        }
+        if s2 != STATUS_INVALID_SYSTEM_SERVICE && bad_extra_status.is_none() {
+            bad_extra_status = Some((extra_nr, s2));
+        }
         total_calls += 2;
     }
 
     // Stop and join the mutator thread before freeing `race_base`.
     STORM_STOP.store(true, Ordering::Release);
     // SAFETY: `mutator_h` is a live thread handle.
-    let _ = unsafe { NtWaitForSingleObject(mutator_h, 0, ptr::null()) };
-    // SAFETY: closing our own handles and freeing `race_base` after mutator exit.
+    let join_st = unsafe { NtWaitForSingleObject(mutator_h, 0, ptr::null()) };
+    if join_st != STATUS_SUCCESS {
+        let _ = writeln!(
+            log,
+            "NKT storm FAIL: mutator join returned {:#x}",
+            join_st as u32
+        );
+        display_ascii(log.as_bytes());
+        return STATUS_UNSUCCESSFUL;
+    }
+    // SAFETY: closing our own handles and freeing `race_base` after verified mutator exit.
     unsafe {
         let _ = NtClose(mutator_h);
         let _ = NtClose(valid_event);
@@ -465,16 +514,36 @@ pub fn run_syscall_storm() -> NtStatus {
         );
     }
 
+    if let Some((nr, st)) = bad_extra_status {
+        let _ = writeln!(
+            log,
+            "NKT storm FAIL: invalid service {nr:#x} returned {:#x} instead of STATUS_INVALID_SYSTEM_SERVICE",
+            st as u32
+        );
+        display_ascii(log.as_bytes());
+        return STATUS_UNSUCCESSFUL;
+    }
+    if svcs_tested < 471 || svcs_tested as usize != STORM_SERVICES.len() {
+        let _ = writeln!(
+            log,
+            "NKT storm FAIL: tested {svcs_tested} services (expected >= 471 and == {})",
+            STORM_SERVICES.len()
+        );
+        display_ascii(log.as_bytes());
+        return STATUS_UNSUCCESSFUL;
+    }
     let flips = MUTATOR_FLIPS.load(Ordering::Relaxed);
     if flips == 0 {
         let _ = writeln!(log, "NKT storm FAIL: mutator thread performed 0 flips");
         display_ascii(log.as_bytes());
-        return 0xC000_0001u32 as NtStatus;
+        return STATUS_UNSUCCESSFUL;
     }
     let _ = writeln!(
         log,
         "NKT storm OK: {svcs_tested} services ({total_stack_args} stack args), {total_calls} hostile calls, mutator_flips={flips}"
     );
     display_ascii(log.as_bytes());
+    let (wbuf, wlen) = wide_buf::<64>("\\Device\\BootDevice\\storm.txt");
+    write_transcript_file(&wbuf[..wlen], log.as_bytes());
     STATUS_SUCCESS
 }

@@ -1590,6 +1590,16 @@ pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
             core::hint::spin_loop();
         }
     }
+    if arg.len() >= 2 && arg[0] == u16::from(b'-') && arg[1] == u16::from(b'-') {
+        // Reject unrecognized `--*` flags instead of silently falling back to the default suite.
+        // SAFETY: terminates this process cleanly with STATUS_INVALID_PARAMETER.
+        unsafe {
+            let _ = NtTerminateProcess(CURRENT_PROCESS, 0xC000_000Du32 as NtStatus);
+        }
+        loop {
+            core::hint::spin_loop();
+        }
+    }
 
     let mut log = Log::new();
     let _ = writeln!(log, "NKT start");

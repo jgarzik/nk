@@ -4151,6 +4151,7 @@ fn run_nkt(r: &mut Report, info: &BootInfo) {
 
 #[cfg(target_arch = "x86_64")]
 fn run_syscall_storm(r: &mut Report, info: &BootInfo) {
+    const WITNESS_PATH: &str = "\\Device\\BootDevice\\storm.txt";
     crate::test::keeps_what_it_started();
     let Some(exit_status) = run_nkt_process(
         r,
@@ -4167,9 +4168,27 @@ fn run_syscall_storm(r: &mut Report, info: &BootInfo) {
         );
         return;
     }
+    let witness = match crate::ps::sysdll::read_file_bytes(WITNESS_PATH) {
+        Ok(bytes) => bytes,
+        Err(st) => {
+            r.fail(
+                "user.syscall-storm",
+                format_args!("reading storm witness {WITNESS_PATH} failed: {st:#010x}"),
+            );
+            return;
+        }
+    };
+    let text = core::str::from_utf8(&witness).unwrap_or("").trim();
+    if !text.starts_with("NKT storm OK:") || text.contains("FAIL") {
+        r.fail(
+            "user.syscall-storm",
+            format_args!("unexpected storm witness: {text:?}"),
+        );
+        return;
+    }
     r.ok_with(
         "user.syscall-storm",
-        format_args!("all 471 NT services + shadow/invalid slots survived hostile Ring 3 storm"),
+        format_args!("{text} (all 471 NT services + unregistered shadow/invalid boundary probes)"),
     );
 }
 
