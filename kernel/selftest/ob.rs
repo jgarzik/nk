@@ -410,6 +410,57 @@ fn open_proc_failure_does_not_call_close() -> Result<(), &'static str> {
     if OPENS.load(Ordering::Acquire) != 1 || CLOSES.load(Ordering::Acquire) != 0 {
         return Err("failed first OpenProcedure unexpectedly invoked CloseProcedure");
     }
+    token_pseudo_handle_type_gating()
+}
+
+/// Token pseudo-handles (`-4`/`-5`/`-6`) must only resolve when the caller
+/// asks for `TOKEN_TYPE`; untyped (`NULL`) and non-token lookups must fail
+/// with `STATUS_INVALID_HANDLE`.
+fn token_pseudo_handle_type_gating() -> Result<(), &'static str> {
+    use core::ffi::c_void;
+    use nk_ntabi::io::KERNEL_MODE;
+    use nk_ntabi::ob::Handle;
+    use nk_ntabi::status::{STATUS_INVALID_HANDLE, STATUS_SUCCESS};
+
+    let try_ref =
+        |h: Handle, access: u32, ty: *const object::ObjectType| -> nk_ntabi::status::NTSTATUS {
+            let mut obj: *mut c_void = core::ptr::null_mut();
+            // SAFETY: kernel-mode lookup with valid output pointer; release any returned ref.
+            unsafe {
+                let st = handle::ObReferenceObjectByHandle(
+                    h,
+                    access,
+                    ty,
+                    KERNEL_MODE,
+                    &raw mut obj,
+                    core::ptr::null_mut(),
+                );
+                if !obj.is_null() {
+                    object::dereference(obj.cast());
+                }
+                st
+            }
+        };
+    for h in [
+        Handle::CURRENT_PROCESS_TOKEN,
+        Handle::CURRENT_THREAD_TOKEN,
+        Handle::CURRENT_EFFECTIVE_TOKEN,
+    ] {
+        if try_ref(h, 0, core::ptr::null()) != STATUS_INVALID_HANDLE {
+            return Err("untyped ObReferenceObjectByHandle accepted token pseudo-handle");
+        }
+        if try_ref(h, 0, &raw const object::EVENT_TYPE) != STATUS_INVALID_HANDLE {
+            return Err("non-token ObReferenceObjectByHandle did not return INVALID_HANDLE");
+        }
+    }
+    if try_ref(
+        Handle::CURRENT_PROCESS_TOKEN,
+        0x0008, // TOKEN_QUERY
+        &raw const object::TOKEN_TYPE,
+    ) != STATUS_SUCCESS
+    {
+        return Err("TOKEN_TYPE ObReferenceObjectByHandle rejected CURRENT_PROCESS_TOKEN");
+    }
     Ok(())
 }
 

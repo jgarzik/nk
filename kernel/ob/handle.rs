@@ -1209,10 +1209,8 @@ pub unsafe fn reference_in(
         handle,
         CURRENT_PROCESS_TOKEN | CURRENT_THREAD_TOKEN | CURRENT_THREAD_EFFECTIVE_TOKEN
     ) && eff_process == current_process()
+        && ty.is_some_and(|t| core::ptr::eq(t, &raw const object::TOKEN_TYPE))
     {
-        if ty.is_some_and(|ty| !core::ptr::eq(ty, &raw const object::TOKEN_TYPE)) {
-            return Err(STATUS_OBJECT_TYPE_MISMATCH);
-        }
         let tok = match handle {
             CURRENT_PROCESS_TOKEN => crate::ps::process::CurrentProcess::get()
                 .and_then(|p| p.primary_token())

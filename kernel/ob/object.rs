@@ -1671,18 +1671,13 @@ pub unsafe extern "C" fn ObWaitForMultipleObjects(
     let Ok(mut ptrs) = crate::rt::try_vec_with_capacity::<*mut c_void>(n) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
+    // SAFETY: `ObWaitForMultipleObjects` is a kernel-mode export, matching
+    // `ObWaitForSingleObject` (`Requestor::kernel()`).
+    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
     for i in 0..n {
-        // SAFETY: `ObWaitForMultipleObjects` is a kernel DDI; `handles` points
-        // to `count` kernel-accessible handle values per the contract, and
-        // `PreviousMode` reflects the calling thread's access mode.
-        let (h, rq) = unsafe {
-            (
-                handles.add(i).read_unaligned(),
-                crate::svc::capture::Requestor::from_mode(
-                    crate::svc::capture::PreviousMode::current(),
-                ),
-            )
-        };
+        // SAFETY: `handles` points to `count` kernel-accessible handle values
+        // per the contract.
+        let h = unsafe { handles.add(i).read_unaligned() };
         let (obj, _) = match super::handle::reference_for(h.as_u64(), None, SYNCHRONIZE, &rq) {
             Ok(found) => found,
             Err(st) => return st,

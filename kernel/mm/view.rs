@@ -3751,16 +3751,20 @@ pub unsafe extern "C" fn MmCreateSection(
         };
         let is_image = (allocation_attributes & SEC_IMAGE) != 0
             || (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
-        // SAFETY: `file_object` is a live kernel `FILE_OBJECT` per contract.
+        // SAFETY: `file_object` is a live kernel `FILE_OBJECT` per contract;
+        // run with `PreviousMode = KernelMode` so filesystem/filter acquire
+        // callbacks calling `ExGetPreviousMode()` observe `KernelMode`.
         match unsafe {
-            create_file_section_from_object(
-                file_object,
-                max_size_opt,
-                section_page_protection,
-                allocation_attributes,
-                is_image,
-                None,
-            )
+            crate::ke::thread::with_kernel_previous_mode(|| {
+                create_file_section_from_object(
+                    file_object,
+                    max_size_opt,
+                    section_page_protection,
+                    allocation_attributes,
+                    is_image,
+                    None,
+                )
+            })
         } {
             Ok(r) => r,
             Err(st) => return st,
@@ -3777,16 +3781,24 @@ pub unsafe extern "C" fn MmCreateSection(
                 UserIn::new(maximum_size, &rq),
             )
         };
-        let st = match create_section(
-            &rq,
-            h_out,
-            desired_access,
-            oa_in,
-            max_in,
-            section_page_protection,
-            allocation_attributes,
-            file_handle,
-        ) {
+        // SAFETY: `MmCreateSection` is a kernel-mode export; switch
+        // `PreviousMode` to `KernelMode` around `create_section` so
+        // filesystem/filter acquire callbacks and `SeAssignSecurity` observe
+        // `KernelMode`, matching Windows `Zw` semantics.
+        let st = match unsafe {
+            crate::ke::thread::with_kernel_previous_mode(|| {
+                create_section(
+                    &rq,
+                    h_out,
+                    desired_access,
+                    oa_in,
+                    max_in,
+                    section_page_protection,
+                    allocation_attributes,
+                    file_handle,
+                )
+            })
+        } {
             Ok(s) | Err(s) => s,
         };
         if !nt_success(st) {

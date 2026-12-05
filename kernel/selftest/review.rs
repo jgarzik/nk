@@ -2167,10 +2167,69 @@ fn ob_wait_multiple_abi() -> Result<(), &'static str> {
     if st != STATUS_SUCCESS {
         return Err("ObWaitForMultipleObjects(6-arg ABI) failed on signaled event");
     }
+
+    // Kernel handle passed to `ObWaitForMultipleObjects` while `PreviousMode == USER_MODE`
+    // must succeed, matching `ObWaitForSingleObject` (`Requestor::kernel()`).
+    let ev2 = crate::ob::object::create(&EVENT_TYPE, size_of::<KEVENT>())
+        .ok_or("create event2 failed")?;
+    // SAFETY: `ev2` is a newly created `KEVENT`; initialize it signaled.
+    unsafe { wait::KeInitializeEvent(ev2.cast(), 0, 1) };
+    // SAFETY: `ev2` is a live `KEVENT` object.
+    let kh = unsafe {
+        handle::open_with(
+            ev2,
+            0x001F_0003,
+            nk_ob::handles::Attributes::default(),
+            true,
+        )
+    }
+    .map_err(|_| {
+        // SAFETY: release creator reference on error.
+        unsafe { crate::ob::object::dereference(ev2) };
+        "open kernel handle failed"
+    })?;
+    // SAFETY: handle now owns the reference.
+    unsafe { crate::ob::object::dereference(ev2) };
+    let khandles = [nk_ntabi::ob::Handle::from_u64(kh)];
+    // SAFETY: temporarily flip `PreviousMode` to `USER_MODE` and restore unconditionally.
+    let st_kern_in_user = unsafe {
+        let prev = crate::ke::thread::set_previous_mode(USER_MODE);
+        let r = ObWaitForMultipleObjects(
+            1,
+            khandles.as_ptr(),
+            1,
+            USER_MODE,
+            0,
+            &raw const zero_timeout,
+        );
+        crate::ke::thread::set_previous_mode(prev);
+        r
+    };
+    let _ = handle::close(kh);
+    if st_kern_in_user != STATUS_SUCCESS {
+        return Err("ObWaitForMultipleObjects rejected kernel handle under UserMode");
+    }
     Ok(())
 }
 
 static FAST_IOCTL_CALLED: AtomicBool = AtomicBool::new(false);
+static MM_CREATE_SECTION_MODE: core::sync::atomic::AtomicI8 = core::sync::atomic::AtomicI8::new(-1);
+
+/// # Safety
+/// Matches `PDRIVER_DISPATCH`.
+unsafe extern "C" fn review_query_info_mode(
+    _dev: *mut DEVICE_OBJECT,
+    irp: *mut nk_ntabi::io::IRP,
+) -> nk_ntabi::status::NTSTATUS {
+    MM_CREATE_SECTION_MODE.store(crate::ke::thread::ExGetPreviousMode(), Ordering::Release);
+    // SAFETY: `irp` is a live IRP dispatched to this test driver.
+    unsafe {
+        (*irp).IoStatus.Status = nk_ntabi::status::STATUS_ACCESS_DENIED;
+        (*irp).IoStatus.Information = 0;
+        crate::io::irp::IofCompleteRequest(irp, 0);
+    }
+    nk_ntabi::status::STATUS_ACCESS_DENIED
+}
 
 /// # Safety
 /// Matches `FAST_IO_DEVICE_CONTROL_ROUTINE`.
@@ -2247,6 +2306,8 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
             (*driver).MajorFunction[IRP_MJ_CREATE as usize] = Some(review_create_close);
             (*driver).MajorFunction[IRP_MJ_CLEANUP as usize] = Some(review_create_close);
             (*driver).MajorFunction[IRP_MJ_CLOSE as usize] = Some(review_create_close);
+            (*driver).MajorFunction[nk_ntabi::io::IRP_MJ_QUERY_INFORMATION as usize] =
+                Some(review_query_info_mode);
             (*driver).FastIoDispatch = (&raw mut fast).cast();
             if IoCreateDevice(driver, 0, &raw const name, 0x22, 0, 0, &raw mut device)
                 != STATUS_SUCCESS
@@ -2307,10 +2368,43 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
                 &crate::svc::capture::Requestor::kernel(),
             )
         };
+        // Verify `MmCreateSection` switches `KTHREAD.PreviousMode` to `KernelMode`
+        // before calling down into filesystem/filter callbacks (both handle and object paths).
+        let check_sec_mode =
+            |fh_arg: nk_ntabi::ob::Handle, fo_arg: *mut nk_ntabi::io::FILE_OBJECT| -> i8 {
+                let mut sec_obj: *mut crate::mm::section::Section = core::ptr::null_mut();
+                MM_CREATE_SECTION_MODE.store(-1, Ordering::Release);
+                // SAFETY: temporarily flip `PreviousMode` to `USER_MODE` around `MmCreateSection`.
+                unsafe {
+                    let prev = crate::ke::thread::set_previous_mode(nk_ntabi::io::USER_MODE);
+                    let _ = crate::mm::view::MmCreateSection(
+                        &raw mut sec_obj,
+                        0x000F_001F,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        0x02,        // PAGE_READONLY
+                        0x0800_0000, // SEC_COMMIT
+                        fh_arg,
+                        fo_arg,
+                    );
+                    crate::ke::thread::set_previous_mode(prev);
+                }
+                MM_CREATE_SECTION_MODE.load(Ordering::Acquire)
+            };
+        let mode_by_handle =
+            check_sec_mode(nk_ntabi::ob::Handle::from_u64(fh), core::ptr::null_mut());
+        let mode_by_obj = check_sec_mode(nk_ntabi::ob::Handle::NULL, fref.as_ptr());
         drop(fref);
         let called_on_kern = FAST_IOCTL_CALLED.load(Ordering::Acquire);
         let fast_leaked = pool::usage().blocks != before_fast;
         let _ = handle::close_for(fh, &crate::svc::capture::Requestor::user());
+
+        if mode_by_handle != nk_ntabi::io::KERNEL_MODE {
+            return Err("MmCreateSection(file_handle) did not switch PreviousMode to KernelMode");
+        }
+        if mode_by_obj != nk_ntabi::io::KERNEL_MODE {
+            return Err("MmCreateSection(file_object) did not switch PreviousMode to KernelMode");
+        }
 
         if user_res != Err(STATUS_ACCESS_VIOLATION as i32) || called_on_user_err {
             return Err(

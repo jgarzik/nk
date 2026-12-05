@@ -663,17 +663,6 @@ pub(super) unsafe fn duplicate_object_in(
     const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
     const DUPLICATE_SAME_ACCESS: u32 = 0x2;
     const DUPLICATE_SAME_ATTRIBUTES: u32 = 0x4;
-    // Windows rejects token pseudo-handles (`-4`, `-5`, `-6`) in
-    // `NtDuplicateObject` with `STATUS_INVALID_HANDLE`.
-    const CURRENT_PROCESS_TOKEN: u64 = (-4isize) as u64;
-    const CURRENT_THREAD_TOKEN: u64 = (-5isize) as u64;
-    const CURRENT_THREAD_EFFECTIVE_TOKEN: u64 = (-6isize) as u64;
-    if matches!(
-        source_handle.as_u64(),
-        CURRENT_PROCESS_TOKEN | CURRENT_THREAD_TOKEN | CURRENT_THREAD_EFFECTIVE_TOKEN
-    ) {
-        return Err(STATUS_INVALID_HANDLE);
-    }
 
     // SAFETY: `src_proc` is a live `EPROCESS`.
     let (obj, info) =

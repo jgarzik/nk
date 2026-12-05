@@ -242,10 +242,6 @@ pub(super) fn wait_for_inbox_message(
     }
 }
 
-/// Shared send/wait/receive core operating directly on a live referenced port
-/// (`port_obj`, `port_id`). Used by `NtAlpcSendWaitReceivePort`, legacy
-/// `NtReplyWaitReceivePortEx`, `LpcRequestPort`, and `LpcSendWaitReceivePort`
-/// (without temporary kernel handle round-trips).
 /// Kernel-internal send/reply + receive on a kernel-owned ALPC/LPC server port
 /// (used by `\PowerPort` and `\SeRmCommandPort`).
 pub(crate) fn send_wait_receive_kernel(
@@ -290,6 +286,10 @@ pub(crate) fn send_wait_receive_kernel(
     Ok(recv_out)
 }
 
+/// Shared send/wait/receive core operating directly on a live referenced port
+/// (`port_obj`, `port_id`). Used by `NtAlpcSendWaitReceivePort`, legacy
+/// `NtReplyWaitReceivePortEx`, `LpcRequestPort`, and `LpcSendWaitReceivePort`
+/// (without temporary kernel handle round-trips).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn send_wait_receive_core<'s>(
     rq: &'s Requestor<'s>,
