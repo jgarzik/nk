@@ -570,29 +570,6 @@ pub unsafe extern "C" fn KeRemoveQueueApc(apc: *mut KAPC) -> u8 {
     }
 }
 
-/// Unwind context for [`deliver`] so an SEH exception inside a driver's
-/// `KernelRoutine` or `NormalRoutine` never leaks `KERNEL_APC_IN_PROGRESS` /
-/// `SPECIAL_APC_IN_PROGRESS` or leaves IRQL below `APC_LEVEL`.
-struct ApcDeliverUndo {
-    thread: *mut thread::Thread,
-    flag: u8,
-    raise_to_apc: bool,
-}
-
-/// # Safety
-/// `ctx` points to a live [`ApcDeliverUndo`] on the unwinding stack frame of
-/// [`deliver`].
-unsafe fn apc_deliver_unwind(ctx: *mut c_void) {
-    // SAFETY: per the contract.
-    unsafe {
-        let u = &*ctx.cast::<ApcDeliverUndo>();
-        if u.raise_to_apc && irql::current() < APC_LEVEL {
-            irql::raise(APC_LEVEL);
-        }
-        in_progress(u.thread).fetch_and(!u.flag, Ordering::Relaxed);
-    }
-}
-
 /// `KiDeliverApc` for kernel mode: run the running thread's kernel APCs
 /// that the rules allow now, special before normal. Called at
 /// `APC_LEVEL`, and returns there.
@@ -639,15 +616,10 @@ pub fn deliver() {
                 KERNEL_APC_IN_PROGRESS
             };
             in_progress(me).fetch_or(flag, Ordering::Relaxed);
-            let mut undo_kernel = ApcDeliverUndo {
-                thread: me,
-                flag,
-                raise_to_apc: false,
-            };
-            let guard_kernel = super::seh::Guard::Undo {
-                undo: apc_deliver_unwind,
-                context: (&raw mut undo_kernel).cast(),
-            };
+            // APC delivery is an asynchronous interrupt-like boundary: no
+            // driver frame beneath it may unwind across the interrupted code's
+            // held locks or IRQL, so unhandled APC exceptions bugcheck cleanly.
+            let apc_guard = Guard::Base(Unhandled::KernelMode);
             let _ = kernel.call(
                 (
                     apc,
@@ -656,20 +628,11 @@ pub fn deliver() {
                     &raw mut argument1,
                     &raw mut argument2,
                 ),
-                &guard_kernel,
+                &apc_guard,
             );
             if step == Step::Normal && normal.is_some() {
-                let mut undo_normal = ApcDeliverUndo {
-                    thread: me,
-                    flag,
-                    raise_to_apc: true,
-                };
-                let guard_normal = super::seh::Guard::Undo {
-                    undo: apc_deliver_unwind,
-                    context: (&raw mut undo_normal).cast(),
-                };
                 irql::lower(irql::PASSIVE_LEVEL);
-                let _ = normal.call((context, argument1, argument2), &guard_normal);
+                let _ = normal.call((context, argument1, argument2), &apc_guard);
                 irql::raise(APC_LEVEL);
             }
             in_progress(me).fetch_and(!flag, Ordering::Relaxed);

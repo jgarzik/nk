@@ -538,94 +538,109 @@ fn has_failed(name: &str) -> bool {
 /// whatever any device is waiting for that can now be done, until
 /// nothing moves.
 pub fn settle() {
-    serialised(|| {
-        loop {
-            let next = {
-                let mut requests = REQUESTS.lock();
-                if requests.actions.is_empty() {
-                    requests.actions = Vec::new();
-                    None
-                } else {
-                    Some(requests.actions.remove(0))
-                }
-            };
-            match next {
-                Some(Action::Enumerate(pdo)) => {
-                    if node::with(pdo, |node| node.state == State::Started) == Some(true) {
-                        enumerate(pdo);
-                    }
-                    // SAFETY: the action's reference.
-                    unsafe { object::dereference(pdo as *mut u8) };
-                }
-                Some(Action::Requery(pdo)) => {
-                    if node::with(pdo, |node| node.state == State::Started) == Some(true) {
-                        requery(pdo);
-                    }
-                    // SAFETY: the action's reference.
-                    unsafe { object::dereference(pdo as *mut u8) };
-                }
-                Some(Action::Eject {
-                    pdo,
-                    eject,
-                    callback,
-                    context,
-                }) => {
-                    use nk_ntabi::pnp::{
-                        IRP_MN_CANCEL_REMOVE_DEVICE, IRP_MN_EJECT, IRP_MN_QUERY_REMOVE_DEVICE,
-                    };
-                    let pdo_ptr = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(pdo);
-                    let eject_status = if eject {
-                        // SAFETY: `pdo_ptr` is pinned by the action's reference,
-                        // executing on the PnP engine thread under `ENGINE.mutex`.
-                        let (qr_st, _) =
-                            unsafe { query::pnp(pdo_ptr, IRP_MN_QUERY_REMOVE_DEVICE, [0; 4]) };
-                        if !nt_success(qr_st) && qr_st != STATUS_NOT_SUPPORTED {
-                            // SAFETY: `pdo_ptr` is still live.
-                            let _ =
-                                unsafe { query::pnp(pdo_ptr, IRP_MN_CANCEL_REMOVE_DEVICE, [0; 4]) };
-                            qr_st
-                        } else {
-                            remove(pdo, false);
-                            // SAFETY: `pdo_ptr` stays alive until `object::dereference` below.
-                            let (ej_st, _) = unsafe { query::pnp(pdo_ptr, IRP_MN_EJECT, [0; 4]) };
-                            if ej_st == STATUS_NOT_SUPPORTED {
-                                STATUS_SUCCESS
-                            } else {
-                                ej_st
-                            }
-                        }
+    loop {
+        let pending_callback = serialised(|| {
+            loop {
+                let next = {
+                    let mut requests = REQUESTS.lock();
+                    if requests.actions.is_empty() {
+                        requests.actions = Vec::new();
+                        None
                     } else {
-                        remove(pdo, true);
-                        STATUS_SUCCESS
-                    };
-                    if callback != 0 {
-                        // SAFETY: caller-supplied `PIO_DEVICE_EJECT_CALLBACK(NTSTATUS, PVOID)`.
-                        // Use `Guard::Base(Unhandled::SystemThread)` so an exception in the
-                        // callback cannot unwind past `serialised()` and leak `ENGINE.mutex`.
-                        unsafe {
-                            crate::ke::seh::call(
-                                callback,
-                                [eject_status as u32 as usize, context, 0, 0],
-                                &Guard::Base(Unhandled::SystemThread),
-                            );
+                        Some(requests.actions.remove(0))
+                    }
+                };
+                match next {
+                    Some(Action::Enumerate(pdo)) => {
+                        if node::with(pdo, |node| node.state == State::Started) == Some(true) {
+                            enumerate(pdo);
                         }
+                        // SAFETY: the action's reference.
+                        unsafe { object::dereference(pdo as *mut u8) };
                     }
-                    // SAFETY: balances `object::reference` in `eject_later`.
-                    unsafe { object::dereference(pdo_ptr.cast()) };
-                }
-                Some(Action::Look) => {}
-                None => {
-                    let mut moved = false;
-                    for pdo in node::all() {
-                        moved |= advance(pdo);
+                    Some(Action::Requery(pdo)) => {
+                        if node::with(pdo, |node| node.state == State::Started) == Some(true) {
+                            requery(pdo);
+                        }
+                        // SAFETY: the action's reference.
+                        unsafe { object::dereference(pdo as *mut u8) };
                     }
-                    if !moved {
-                        break;
+                    Some(Action::Eject {
+                        pdo,
+                        eject,
+                        callback,
+                        context,
+                    }) => {
+                        use nk_ntabi::pnp::{
+                            IRP_MN_CANCEL_REMOVE_DEVICE, IRP_MN_EJECT, IRP_MN_QUERY_REMOVE_DEVICE,
+                        };
+                        let pdo_ptr = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(pdo);
+                        let eject_status = if eject {
+                            // SAFETY: `pdo_ptr` is pinned by the action's reference,
+                            // executing on the PnP engine thread under `ENGINE.mutex`.
+                            let (qr_st, _) =
+                                unsafe { query::pnp(pdo_ptr, IRP_MN_QUERY_REMOVE_DEVICE, [0; 4]) };
+                            if !nt_success(qr_st) && qr_st != STATUS_NOT_SUPPORTED {
+                                // SAFETY: `pdo_ptr` is still live.
+                                let _ = unsafe {
+                                    query::pnp(pdo_ptr, IRP_MN_CANCEL_REMOVE_DEVICE, [0; 4])
+                                };
+                                qr_st
+                            } else {
+                                remove(pdo, false);
+                                // SAFETY: `pdo_ptr` stays alive until `object::dereference` below.
+                                let (ej_st, _) =
+                                    unsafe { query::pnp(pdo_ptr, IRP_MN_EJECT, [0; 4]) };
+                                if ej_st == STATUS_NOT_SUPPORTED {
+                                    STATUS_SUCCESS
+                                } else {
+                                    ej_st
+                                }
+                            }
+                        } else {
+                            remove(pdo, true);
+                            STATUS_SUCCESS
+                        };
+                        if callback != 0 {
+                            // Invoke the driver's eject callback outside `ENGINE.mutex`
+                            // with `Guard::Nothing` (and `pdo_ptr` covered by
+                            // `drop_on_unwind`), so an exception can unwind cleanly
+                            // without leaking `ENGINE.mutex` or `pdo_ptr`.
+                            return Some((pdo_ptr, callback, eject_status, context));
+                        }
+                        // SAFETY: balances `object::reference` in `eject_later`.
+                        unsafe { object::dereference(pdo_ptr.cast()) };
+                    }
+                    Some(Action::Look) => {}
+                    None => {
+                        let mut moved = false;
+                        for pdo in node::all() {
+                            moved |= advance(pdo);
+                        }
+                        if !moved {
+                            return None;
+                        }
                     }
                 }
             }
-        }
-    });
+        });
+        let Some((pdo_ptr, callback, eject_status, context)) = pending_callback else {
+            break;
+        };
+        // SAFETY: balances `object::reference` in `eject_later`.
+        let held = unsafe { object::ObRef::<DEVICE_OBJECT>::adopt_typed(pdo_ptr) };
+        crate::ke::seh::drop_on_unwind(held, |_| {
+            // SAFETY: caller-supplied `PIO_DEVICE_EJECT_CALLBACK(NTSTATUS, PVOID)`
+            // invoked outside `ENGINE.mutex` with `pdo_ptr` covered by `drop_on_unwind`.
+            unsafe {
+                crate::ke::seh::call(
+                    callback,
+                    [eject_status as u32 as usize, context, 0, 0],
+                    &Guard::Nothing,
+                );
+            }
+        });
+    }
     super::notify::wait_idle();
 }
 

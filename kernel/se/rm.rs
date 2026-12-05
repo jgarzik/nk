@@ -113,31 +113,6 @@ impl RmCallbackSlot {
     }
 }
 
-/// Cursor passed to SEH `Guard::Undo` so an unhandled exception inside a
-/// termination callback releases rundown on BOTH the active slot and all
-/// remaining snapshotted slots.
-///
-/// Tuple order `(RundownGuard, Arc<RmCallbackSlot>)` ensures `RundownGuard`
-/// drops before `Arc<RmCallbackSlot>`.
-struct RmDispatchCursor {
-    slots: *mut Vec<Option<(rundown::RundownGuard, Arc<RmCallbackSlot>)>>,
-    index: usize,
-}
-
-/// Release rundown on all remaining snapshotted slots if a callback unwinds.
-///
-/// # Safety
-/// `ctx` points to a live [`RmDispatchCursor`] on the unwinding stack frame.
-unsafe fn release_rm_slots_unwind(ctx: *mut c_void) {
-    // SAFETY: per the contract.
-    let cursor = unsafe { &mut *ctx.cast::<RmDispatchCursor>() };
-    // SAFETY: `cursor.slots` points to the caller's live `Vec`.
-    let slots = unsafe { &mut *cursor.slots };
-    for slot_opt in slots.iter_mut().skip(cursor.index) {
-        drop(slot_opt.take());
-    }
-}
-
 /// Logon-session state and termination callbacks guarded by `LOGON_SESSIONS`.
 struct LogonTable {
     sessions: BTreeMap<LuidKey, LogonSession>,
@@ -188,7 +163,7 @@ pub fn create_logon_session(luid: LUID) -> NTSTATUS {
 /// drops and the session was marked for notification.
 pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
     let key = LuidKey(luid_key(luid));
-    let mut callbacks: Vec<Option<(rundown::RundownGuard, Arc<RmCallbackSlot>)>> = {
+    let callbacks: Vec<Option<(rundown::RundownGuard, Arc<RmCallbackSlot>)>> = {
         let mut table = LOGON_SESSIONS.lock();
         let notify = {
             let Some(sess) = table.sessions.get_mut(&key) else {
@@ -213,27 +188,28 @@ pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
             Vec::new()
         }
     };
-    let count = callbacks.len();
-    for i in 0..count {
-        let Some((cb_addr, ctx_addr)) = callbacks[i].as_ref().map(|(_, s)| (s.callback, s.context))
-        else {
-            continue;
-        };
-        let mut cursor = RmDispatchCursor {
-            slots: &raw mut callbacks,
-            index: i,
-        };
-        let guard = Guard::Undo {
-            undo: release_rm_slots_unwind,
-            context: (&raw mut cursor).cast(),
-        };
-        // SAFETY: `cb_addr` was registered via
-        // `SeRegisterLogonSessionTerminatedRoutineEx` and rundown keeps the
-        // registering driver image alive through the call with no lock held.
-        unsafe {
-            seh::call(cb_addr, [ctx_addr, (&raw mut luid).addr(), 0, 0], &guard);
-        }
-        drop(callbacks[i].take());
+    if !callbacks.is_empty() {
+        seh::drop_on_unwind(callbacks, |callbacks| {
+            for slot_opt in callbacks.iter_mut() {
+                let Some((cb_addr, ctx_addr)) =
+                    slot_opt.as_ref().map(|(_, s)| (s.callback, s.context))
+                else {
+                    continue;
+                };
+                // SAFETY: `cb_addr` was registered via
+                // `SeRegisterLogonSessionTerminatedRoutineEx` and rundown keeps
+                // the registering driver image alive through the call; all
+                // remaining `RundownGuard`s are owned by `drop_on_unwind`.
+                unsafe {
+                    seh::call(
+                        cb_addr,
+                        [ctx_addr, (&raw mut luid).addr(), 0, 0],
+                        &Guard::Nothing,
+                    );
+                }
+                drop(slot_opt.take());
+            }
+        });
     }
     STATUS_SUCCESS
 }

@@ -775,6 +775,22 @@ cmdline = "test=neg.smap-violation"
 expect = "bugcheck"
 match = "BUGCHECK: PAN violation: kernel access to user address 0x00007ffffffec000"
 
+[x86_64-neg-seh-undo-blessing]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/ke/seh.rs", "kernel/selftest/neg.rs"]
+cmdline = "test=neg.seh-undo-blessing"
+expect = "bugcheck"
+match = "BUGCHECK: seh::drop_on_unwind"
+
+[x86_64-neg-seh-raise-guard]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/ke/seh.rs", "kernel/selftest/neg.rs"]
+cmdline = "test=neg.seh-raise-guard"
+expect = "bugcheck"
+match = "BUGCHECK: seh::raise"
+
 [x86_64-neg-breakpoint]
 arch = "x86_64"
 tier = "gate"

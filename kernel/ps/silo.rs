@@ -631,9 +631,10 @@ unsafe fn call_monitor(
     routine: usize,
     guard: &crate::ex::pushlock::RankedMutexGuard<'_>,
 ) -> NTSTATUS {
-    let guard = Guard::Undo {
+    let guard = Guard::UndoGuards {
         undo: unlock_monitors_unwind,
         context: core::ptr::without_provenance_mut(usize::from(guard.entered_rank())),
+        thread_guards: 1,
     };
     // SAFETY: per the contract; the host silo is the null argument.
     unsafe { seh::call(routine, [0, 0, 0, 0], &guard) as NTSTATUS }

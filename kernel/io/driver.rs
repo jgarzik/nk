@@ -699,15 +699,19 @@ pub unsafe extern "C" fn IoCreateDriver(
         let id = ANON_DRIVER_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         alloc::format!("\\Driver\\{id:08X}")
     };
-    let (prefix, leaf) = if let Some(rest) = name_str.strip_prefix("\\Driver\\") {
-        ("\\Driver\\", rest)
-    } else if let Some(pos) = name_str.rfind('\\') {
-        (&name_str[..=pos], &name_str[pos + 1..])
-    } else {
-        ("\\Driver\\", name_str.as_str())
+    let (wide_name, service_off) = {
+        let (prefix, leaf) = if let Some(rest) = name_str.strip_prefix("\\Driver\\") {
+            ("\\Driver\\", rest)
+        } else if let Some(pos) = name_str.rfind('\\') {
+            (&name_str[..=pos], &name_str[pos + 1..])
+        } else {
+            ("\\Driver\\", name_str.as_str())
+        };
+        (wide(prefix, leaf), prefix.encode_utf16().count())
     };
-    let wide_name = wide(prefix, leaf);
-    let service_off = prefix.encode_utf16().count();
+    // Drop `name_str` before the SEH-guarded init call so an unwinding
+    // `initialization_function` cannot leak its heap buffer.
+    drop(name_str);
     let Some((driver_us, service_us)) = alloc_driver_name_strings(&wide_name, service_off) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
@@ -744,6 +748,7 @@ pub unsafe extern "C" fn IoCreateDriver(
     }
     {
         let mut drivers = DRIVERS.lock();
+        drivers.reserve_exact(1);
         drivers.push(Record {
             object,
             has_image: false,
@@ -756,47 +761,71 @@ pub unsafe extern "C" fn IoCreateDriver(
             active_completions: 0,
         });
     }
-    // SAFETY: SEH-guarded invocation of caller-provided
-    // `InitializationFunction(object, null)`.
-    let status = unsafe {
-        seh::call(
-            init_fn as *const () as usize,
-            [object.addr(), 0, 0, 0],
-            &Guard::Base(Unhandled::SystemThread),
-        ) as u32 as NTSTATUS
-    };
-    if nt_success(status) {
-        let mut drivers = DRIVERS.lock();
-        if let Some(rec) = drivers.iter_mut().find(|r| r.object == object) {
-            rec.ready = true;
-        }
-    } else {
-        let removed = {
-            let mut drivers = DRIVERS.lock();
-            drivers
-                .iter()
-                .position(|r| r.object == object)
-                .map(|pos| drivers.swap_remove(pos))
-        };
-        drop(removed);
-        // SAFETY: `object` is live; drain any queued reinit entries and check
-        // for lingering device objects before dropping the creator reference.
-        let leftover = unsafe {
-            drain_reinitialize(object);
-            !(*object).DeviceObject.is_null()
-        };
-        if leftover {
-            crate::kd::verify(format_args!(
-                "IoCreateDriver: init failed ({:#010x}) and left device objects behind",
-                status as u32
-            ));
-        }
-        // SAFETY: `body` was inserted into the namespace above.
-        unsafe { ob::remove(body) };
-        // SAFETY: balances creator's reference.
-        unsafe { ob::object::dereference(body) };
+    struct CreateDriverCleanup {
+        object: *mut DRIVER_OBJECT,
+        body: *mut u8,
+        committed: bool,
     }
-    status
+    impl Drop for CreateDriverCleanup {
+        fn drop(&mut self) {
+            if self.committed {
+                return;
+            }
+            let removed = {
+                let mut drivers = DRIVERS.lock();
+                drivers
+                    .iter()
+                    .position(|r| r.object == self.object)
+                    .map(|pos| {
+                        let rec = drivers.swap_remove(pos);
+                        drivers.shrink_to_fit();
+                        rec
+                    })
+            };
+            drop(removed);
+            // SAFETY: `self.object` is live; drain any queued reinit entries
+            // and check for lingering devices before dropping the creator ref.
+            let leftover = unsafe {
+                drain_reinitialize(self.object);
+                !(*self.object).DeviceObject.is_null()
+            };
+            if leftover {
+                crate::kd::verify(format_args!(
+                    "IoCreateDriver: init failed or unwound and left device objects behind"
+                ));
+            }
+            // SAFETY: `self.body` was inserted into the namespace above and
+            // holds the creator's reference.
+            unsafe {
+                ob::remove(self.body);
+                ob::object::dereference(self.body);
+            }
+        }
+    }
+    let init = DriverFn::some(init_fn);
+    seh::drop_on_unwind(
+        CreateDriverCleanup {
+            object,
+            body,
+            committed: false,
+        },
+        |cleanup| {
+            // SAFETY: SEH-guarded invocation of caller-provided
+            // `InitializationFunction(object, null)`; `CreateDriverCleanup`
+            // removes the `DRIVERS` record and object reference on failure or
+            // SEH unwind.
+            let status = unsafe { init.call((object, core::ptr::null_mut()), &Guard::Nothing) }
+                .unwrap_or(STATUS_INVALID_PARAMETER);
+            if nt_success(status) {
+                let mut drivers = DRIVERS.lock();
+                if let Some(rec) = drivers.iter_mut().find(|r| r.object == object) {
+                    rec.ready = true;
+                }
+                cleanup.committed = true;
+            }
+            status
+        },
+    )
 }
 
 /// `IoDeleteDriver` (undocumented WDM counterpart of [`IoCreateDriver`]):
@@ -814,7 +843,11 @@ pub unsafe extern "C" fn IoDeleteDriver(driver_object: *mut DRIVER_OBJECT) {
         drivers
             .iter()
             .position(|r| r.object == driver_object && !r.has_image)
-            .map(|i| drivers.swap_remove(i))
+            .map(|i| {
+                let rec = drivers.swap_remove(i);
+                drivers.shrink_to_fit();
+                rec
+            })
     };
     if let Some(rec) = removed {
         // SAFETY: driver record removed; releasing creator's reference.

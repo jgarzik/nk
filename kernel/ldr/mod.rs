@@ -237,10 +237,11 @@ static LOADER: Loader = Loader {
 
 /// Run `f` as the one load or unload in progress. The mutex is taken
 /// again by the same thread without waiting: a library is loaded from
-/// inside the load of the image that imports from it.
+/// inside the load of the image that imports from it. Covered by
+/// `seh::drop_on_unwind` so a filesystem driver exception while reading an
+/// imported image cannot unwind past and leak `LOADER.mutex`.
 fn serialised<R>(f: impl FnOnce() -> R) -> R {
-    let _guard = LOADER.mutex.lock();
-    f()
+    crate::ke::seh::drop_on_unwind(LOADER.mutex.lock(), |_| f())
 }
 
 /// Run `f` on the list of libraries. For the thread that holds the

@@ -471,9 +471,10 @@ pub unsafe extern "C" fn KeGenericCallDpc(
                 (&raw const state.done).addr(),
                 (&raw const state.sync).addr(),
             ],
-            &Guard::Undo {
+            &Guard::UndoGuards {
                 undo: generic_call_unwind,
                 context: (&raw const unwind_ctx).cast_mut().cast(),
+                thread_guards: u32::from(locked),
             },
         );
     }

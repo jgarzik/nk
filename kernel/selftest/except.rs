@@ -476,23 +476,31 @@ fn cross_test(kind: usize) -> Result<(), &'static str> {
             return Err("seh::call touched per-CPU spin_guard_covered below DISPATCH_LEVEL");
         }
     }
-    // Verify `seh::call` clamps `nk_spin_covered` to `spin_guard_depth()` on
-    // normal return when an inner callee releases an outer spin guard (`2 -> 1`).
+    // Verify `drop_on_unwind` clamps `nk_spin_covered` to `spin_guard_depth()`
+    // on normal return when an inner `drop_on_unwind` owns and drops one of two
+    // spin guards (`2 -> 1`).
     {
+        struct TestSpinGuard;
+        impl Drop for TestSpinGuard {
+            fn drop(&mut self) {
+                crate::arch::percpu().spin_guard_leave();
+            }
+        }
         let old = irql::raise(irql::DISPATCH_LEVEL);
         let cpu = crate::arch::percpu();
         cpu.spin_guard_enter();
-        cpu.spin_guard_enter();
-        let covered_after = seh::drop_on_unwind((), |()| {
-            seh::drop_on_unwind((), |()| {
-                crate::arch::percpu().spin_guard_leave();
-            });
+        let outer = TestSpinGuard;
+        let covered_after = seh::drop_on_unwind(outer, |_| {
+            crate::arch::percpu().spin_guard_enter();
+            let inner = TestSpinGuard;
+            seh::drop_on_unwind(inner, |_| {});
             crate::arch::percpu().spin_guard_covered()
         });
-        cpu.spin_guard_leave();
         irql::lower(old);
         if covered_after > 1 {
-            return Err("seh::call restored unclamped nk_spin_covered > spin_guard_depth");
+            return Err(
+                "seh::drop_on_unwind restored unclamped nk_spin_covered > spin_guard_depth",
+            );
         }
     }
     Ok(())
@@ -862,6 +870,11 @@ extern "C" fn mdl_nonpaged_user_map(_: usize) {
     };
 }
 
+/// Raise [`CODE`] directly via `ExRaiseStatus` (used by `neg.seh-raise-guard`).
+pub(super) fn raise_test_code() {
+    clobber_and_raise(CODE as usize);
+}
+
 /// Verify typed `DriverFn::call` for 5..=10 arguments (`dispatch_many` ABI on
 /// both x86-64 and aarch64), `MmMapMdl` SEH-guarded unwind cleanup, and
 /// driver-created `ObjectType` procedure dispatch through `seh::call`.
@@ -1020,7 +1033,28 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
         // SAFETY: balances `object::create` above.
         unsafe { crate::ob::object::dereference(body) };
         res.map_err(|_| "driver-created ObjectType ParseProcedure did not unwind through SEH")
-    })
+    })?;
+
+    // `IoCreateDriver` must use `Guard::Nothing` + unwind cleanup (not
+    // `Guard::Base`) so a driver wrapping `IoCreateDriver` in `__try` catches
+    // an exception raised by its init routine with zero `DRIVERS`/object leak.
+    /// # Safety
+    /// Test `DRIVER_INITIALIZE` callback raising `CODE` inside `__try`.
+    unsafe extern "C" fn raising_driver_init(
+        _driver: *mut nk_ntabi::io::DRIVER_OBJECT,
+        _registry_path: *mut UNICODE_STRING,
+    ) -> nk_ntabi::status::NTSTATUS {
+        clobber_and_raise(CODE as usize);
+        STATUS_SUCCESS
+    }
+    extern "C" fn run_io_create_driver(_: usize) {
+        // SAFETY: null name + valid test init function.
+        let _ = unsafe {
+            crate::io::driver::IoCreateDriver(core::ptr::null(), Some(raising_driver_init))
+        };
+    }
+    raises(run_io_create_driver, 0, CODE)
+        .map_err(|_| "IoCreateDriver init exception did not unwind cleanly to caller __try")
 }
 
 fn run(r: &mut Report, _: &BootInfo) {

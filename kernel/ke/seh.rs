@@ -71,11 +71,21 @@ pub enum Unhandled {
 pub enum Guard {
     /// The call may be unwound, and NK owes nothing then.
     Nothing,
-    /// The call may be unwound; `undo(context)` is then called, once,
-    /// when the unwind passes.
+    /// The call may be unwound; `undo(context)` is then called, once, when the
+    /// unwind passes. Covers 0 counted NK RAII guards (verifies no uncovered
+    /// thread or spin RAII guard is live on entry).
     Undo {
         undo: unsafe fn(*mut c_void),
         context: *mut c_void,
+    },
+    /// The call may be unwound; `undo(context)` is then called, once, when the
+    /// unwind passes and releases exactly `thread_guards` counted thread RAII
+    /// guard(s) (verifies `live - thread_guards == prev_covered` on entry and
+    /// `live == prev_covered` after `undo` on unwind).
+    UndoGuards {
+        undo: unsafe fn(*mut c_void),
+        context: *mut c_void,
+        thread_guards: u32,
     },
     /// No driver's frame lies beneath this call, so no handler can: an
     /// exception that reaches it is unhandled, and the system stops as
@@ -275,6 +285,29 @@ pub unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) -> usize 
     })
 }
 
+/// Verify that no uncovered thread or per-CPU spin RAII guard is live.
+fn assert_no_uncovered_guards(where_: &str, addr: u64) {
+    let live = super::thread::live_guards();
+    let covered = super::thread::unwind_covered();
+    if live != covered {
+        kd::bugcheck(format_args!(
+            "{where_} at {addr:#x} with {} uncovered thread RAII guard(s) (live={live}, covered={covered})",
+            live.saturating_sub(covered),
+        ));
+    }
+    if super::irql::current() >= super::irql::DISPATCH_LEVEL {
+        let cpu = crate::arch::percpu();
+        let spin_live = cpu.spin_guard_depth();
+        let spin_covered = cpu.spin_guard_covered();
+        if spin_live != spin_covered {
+            kd::bugcheck(format_args!(
+                "{where_} at {addr:#x} with {} uncovered SpinLock guard(s) (live={spin_live}, covered={spin_covered})",
+                spin_live.saturating_sub(spin_covered),
+            ));
+        }
+    }
+}
+
 /// Check or update SEH unwind-coverage accounting around `invoke`.
 fn with_guard_accounting(routine: usize, guard: &Guard, invoke: impl FnOnce() -> usize) -> usize {
     let live = super::thread::live_guards();
@@ -289,25 +322,36 @@ fn with_guard_accounting(routine: usize, guard: &Guard, invoke: impl FnOnce() ->
     };
     match guard {
         Guard::Nothing => {
-            let covered = super::thread::unwind_covered();
-            if live != covered {
+            assert_no_uncovered_guards("seh::call(Guard::Nothing)", routine as u64);
+            invoke()
+        }
+        Guard::Undo { .. } => {
+            assert_no_uncovered_guards("seh::call(Guard::Undo)", routine as u64);
+            invoke()
+        }
+        Guard::UndoGuards { thread_guards, .. } => {
+            let prev_thread = super::thread::unwind_covered();
+            let owned = *thread_guards;
+            if live < owned || live - owned != prev_thread {
                 kd::bugcheck(format_args!(
-                    "seh::call(Guard::Nothing) to {routine:#x} with {} uncovered thread RAII guard(s) (live={live}, covered={covered})",
-                    live.saturating_sub(covered),
+                    "seh::call(Guard::UndoGuards(thread_guards={owned})) to {routine:#x} with uncovered thread RAII guard(s) (live={live}, covered={prev_thread})",
                 ));
             }
             if pinned {
                 let spin_covered = crate::arch::percpu().spin_guard_covered();
                 if spin_live != spin_covered {
                     kd::bugcheck(format_args!(
-                        "seh::call(Guard::Nothing) to {routine:#x} with {} uncovered SpinLock guard(s) (live={spin_live}, covered={spin_covered})",
+                        "seh::call(Guard::UndoGuards) to {routine:#x} with {} uncovered SpinLock guard(s) (live={spin_live}, covered={spin_covered})",
                         spin_live.saturating_sub(spin_covered),
                     ));
                 }
             }
-            invoke()
+            let _ = super::thread::swap_unwind_covered(live);
+            let r = invoke();
+            super::thread::swap_unwind_covered(prev_thread);
+            r
         }
-        Guard::Base(_) | Guard::Undo { .. } => {
+        Guard::Base(_) => {
             let prev_thread = super::thread::swap_unwind_covered(live);
             let prev_spin = pinned.then(|| {
                 let cpu = crate::arch::percpu();
@@ -562,7 +606,9 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         guards: core::mem::ManuallyDrop<G>,
         work: Option<F>,
         result: Option<R>,
+        entry_live: u32,
         prev_thread_covered: u32,
+        entry_spin_live: u32,
         prev_spin_covered: Option<(usize, u32)>,
     }
     /// # Safety
@@ -572,8 +618,7 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         // SEH is unwinding past it so normal-return drop will never run.
         let slot = unsafe { &mut *ctx.cast::<Slot<G, F, R>>() };
         // Restore per-CPU `nk_spin_covered` BEFORE dropping `guards` so it runs
-        // while still pinned at `>= DISPATCH_LEVEL` on the entering CPU, clamped
-        // to the live spin-guard depth.
+        // while still pinned at `>= DISPATCH_LEVEL` on the entering CPU.
         if let Some((enter_cpu, prev)) = slot.prev_spin_covered
             && super::irql::current() >= super::irql::DISPATCH_LEVEL
         {
@@ -584,6 +629,26 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         }
         // SAFETY: `guards` is initialized and dropped at most once.
         unsafe { core::mem::ManuallyDrop::drop(&mut slot.guards) };
+        let after_thread = super::thread::live_guards();
+        if after_thread != slot.prev_thread_covered {
+            kd::bugcheck(format_args!(
+                "seh::drop_on_unwind unwind left uncovered thread RAII guard(s) (live={after_thread}, expected={})",
+                slot.prev_thread_covered,
+            ));
+        }
+        if let Some((enter_cpu, prev_spin)) = slot.prev_spin_covered
+            && super::irql::current() >= super::irql::DISPATCH_LEVEL
+        {
+            let cpu = crate::arch::percpu();
+            if core::ptr::from_ref(cpu).addr() == enter_cpu {
+                let after_spin = cpu.spin_guard_depth();
+                if after_spin != prev_spin {
+                    kd::bugcheck(format_args!(
+                        "seh::drop_on_unwind unwind left uncovered SpinLock guard(s) (live={after_spin}, expected={prev_spin})",
+                    ));
+                }
+            }
+        }
         super::thread::swap_unwind_covered(slot.prev_thread_covered);
     }
     extern "C" fn run<G, F: FnOnce(&mut G) -> R, R>(slot: &mut Slot<G, F, R>) {
@@ -591,15 +656,26 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
             slot.result = Some(work(&mut slot.guards));
         }
     }
+    let entry_live = super::thread::live_guards();
+    let prev_thread_covered = super::thread::unwind_covered();
+    let pinned = super::irql::current() >= super::irql::DISPATCH_LEVEL;
+    let (entry_spin_live, prev_spin_covered) = if pinned {
+        let cpu = crate::arch::percpu();
+        let depth = cpu.spin_guard_depth();
+        let prev = cpu.swap_spin_guard_covered(depth);
+        (depth, Some((core::ptr::from_ref(cpu).addr(), prev)))
+    } else {
+        (0, None)
+    };
+    let _ = super::thread::swap_unwind_covered(entry_live);
     let mut slot = Slot {
         guards: core::mem::ManuallyDrop::new(guards),
         work: Some(work),
         result: None,
-        prev_thread_covered: super::thread::unwind_covered(),
-        prev_spin_covered: (super::irql::current() >= super::irql::DISPATCH_LEVEL).then(|| {
-            let cpu = crate::arch::percpu();
-            (core::ptr::from_ref(cpu).addr(), cpu.spin_guard_covered())
-        }),
+        entry_live,
+        prev_thread_covered,
+        entry_spin_live,
+        prev_spin_covered,
     };
     let slot_ptr = &raw mut slot;
     let guard = Guard::Undo {
@@ -607,22 +683,56 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         context: slot_ptr.cast(),
     };
     let routine = (run::<G, F, R> as *const ()).addr();
-    with_guard_accounting(routine, &guard, || {
-        // SAFETY: `run` receives `slot_ptr` (the same raw pointer stored in
-        // `guard.context`, with no intervening `&mut slot` reborrow), `slot`
-        // and `guard` outlive the call, and `allow_user = false` keeps
-        // SMAP/PAN armed.
-        unsafe {
-            cpu::guarded_call(
-                routine,
-                [slot_ptr.addr(), 0, 0, 0],
-                core::ptr::from_ref(&guard).cast(),
-                false,
-            )
-        }
-    });
+    // SAFETY: `run` receives `slot_ptr` (the same raw pointer stored in
+    // `guard.context`, with no intervening `&mut slot` reborrow), `slot`
+    // and `guard` outlive the call, and `allow_user = false` keeps
+    // SMAP/PAN armed.
+    unsafe {
+        cpu::guarded_call(
+            routine,
+            [slot_ptr.addr(), 0, 0, 0],
+            core::ptr::from_ref(&guard).cast(),
+            false,
+        );
+    }
+    let before_thread = super::thread::live_guards();
+    let before_spin = if super::irql::current() >= super::irql::DISPATCH_LEVEL {
+        crate::arch::percpu().spin_guard_depth()
+    } else {
+        0
+    };
     // SAFETY: `call` returned normally so `undo` did not run.
     unsafe { core::mem::ManuallyDrop::drop(&mut slot.guards) };
+    let after_thread = super::thread::live_guards();
+    super::thread::swap_unwind_covered(slot.prev_thread_covered);
+    let uncovered_thread = slot.entry_live.saturating_sub(slot.prev_thread_covered);
+    let dropped_thread = before_thread.saturating_sub(after_thread);
+    if uncovered_thread > 0
+        && dropped_thread < uncovered_thread
+        && after_thread > slot.prev_thread_covered
+    {
+        kd::bugcheck(format_args!(
+            "seh::drop_on_unwind did not own/drop outer uncovered thread RAII guard(s) (entry_live={}, prev_covered={}, dropped={dropped_thread}, after_live={after_thread})",
+            slot.entry_live, slot.prev_thread_covered,
+        ));
+    }
+    if let Some((enter_cpu, prev_spin)) = slot.prev_spin_covered
+        && super::irql::current() >= super::irql::DISPATCH_LEVEL
+    {
+        let cpu = crate::arch::percpu();
+        if core::ptr::from_ref(cpu).addr() == enter_cpu {
+            let after_spin = cpu.spin_guard_depth();
+            cpu.swap_spin_guard_covered(prev_spin.min(after_spin));
+            let uncovered_spin = slot.entry_spin_live.saturating_sub(prev_spin);
+            let dropped_spin = before_spin.saturating_sub(after_spin);
+            if uncovered_spin > 0 && dropped_spin < uncovered_spin && after_spin > prev_spin {
+                kd::bugcheck(format_args!(
+                    "seh::drop_on_unwind did not own/drop outer uncovered SpinLock guard(s) (entry_live={}, prev_covered={prev_spin}, dropped={dropped_spin}, after_live={after_spin})",
+                    slot.entry_spin_live,
+                ));
+            }
+        }
+    }
     match slot.result {
         Some(result) => result,
         None => kd::bugcheck(format_args!("seh::drop_on_unwind closure did not run")),
@@ -697,18 +807,19 @@ pub unsafe extern "C" fn guard_handler(
         Some(Guard::Undo { undo, context }) if unwinding => {
             // SAFETY: what the caller asked to have done in this case.
             unsafe { undo(*context) };
-            // Clamp SEH-covered baselines so legacy `Guard::Undo` handlers that
-            // release a guard never leave `covered > live`.
-            let live = super::thread::live_guards();
-            if super::thread::unwind_covered() > live {
-                super::thread::swap_unwind_covered(live);
-            }
-            if super::irql::current() >= super::irql::DISPATCH_LEVEL {
-                let spin_live = crate::arch::percpu().spin_guard_depth();
-                if crate::arch::percpu().spin_guard_covered() > spin_live {
-                    crate::arch::percpu().swap_spin_guard_covered(spin_live);
-                }
-            }
+            assert_no_uncovered_guards("seh::guard_handler(Guard::Undo)", frame);
+        }
+        Some(Guard::UndoGuards {
+            undo,
+            context,
+            thread_guards,
+        }) if unwinding => {
+            let prev = super::thread::unwind_covered();
+            // SAFETY: what the caller asked to have done in this case.
+            unsafe { undo(*context) };
+            let expected = prev.saturating_sub(*thread_guards);
+            super::thread::swap_unwind_covered(expected);
+            assert_no_uncovered_guards("seh::guard_handler(Guard::UndoGuards)", frame);
         }
         Some(Guard::Base(how)) if !unwinding => {
             // SAFETY: the exception being dispatched.
@@ -1297,6 +1408,7 @@ fn new_record(code: u32, flags: u32, address: u64, parameters: &[u64]) -> EXCEPT
 pub unsafe fn raise(context: *mut Context, code: u32, flags: u32, parameters: &[u64]) -> ! {
     // SAFETY: per the contract.
     let address = cpu::pc(unsafe { &*context });
+    assert_no_uncovered_guards("seh::raise", address);
     loop {
         let mut record = new_record(code, flags, address, parameters);
         // SAFETY: per the contract.
@@ -1315,7 +1427,11 @@ pub unsafe fn raise(context: *mut Context, code: u32, flags: u32, parameters: &[
 /// back.
 pub unsafe fn fault(context: *mut Context, code: u32, parameters: &[u64]) {
     // SAFETY: per the contract.
-    let mut record = new_record(code, 0, cpu::pc(unsafe { &*context }), parameters);
+    let pc = cpu::pc(unsafe { &*context });
+    if !ldr::is_external_address(pc) {
+        assert_no_uncovered_guards("seh::fault", pc);
+    }
+    let mut record = new_record(code, 0, pc, parameters);
     // SAFETY: per the contract.
     unsafe { dispatch(&raw mut record, context, true) };
 }

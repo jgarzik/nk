@@ -409,6 +409,48 @@ fn smap_violation(r: &mut Report, _: &BootInfo) {
     );
 }
 
+/// Holding an uncovered thread RAII guard and entering `seh::drop_on_unwind`
+/// with a non-guard owner (`()`) must bugcheck rather than silently blessing
+/// the outer uncovered guard.
+pub static SEH_UNDO_BLESSING: Group = Group {
+    names: &["neg.seh-undo-blessing"],
+    run: seh_undo_blessing,
+    manual: true,
+};
+
+fn seh_undo_blessing(r: &mut Report, _: &BootInfo) {
+    let _raised = irql::raise_to(nk_ntabi::pcr::APC_LEVEL);
+    kprintln!("NK-NEG-ARMED neg.seh-undo-blessing");
+    crate::ke::seh::drop_on_unwind((), |()| {
+        super::except::call_noop_nothing();
+    });
+    r.fail(
+        "neg.seh-undo-blessing",
+        format_args!("seh::drop_on_unwind(()) silently blessed an outer uncovered RAII guard"),
+    );
+}
+
+/// Raising an SEH exception from NK while holding an uncovered thread RAII
+/// guard must bugcheck in `seh::raise` rather than unwinding past the guard.
+pub static SEH_RAISE_GUARD: Group = Group {
+    names: &["neg.seh-raise-guard"],
+    run: seh_raise_guard,
+    manual: true,
+};
+
+fn seh_raise_guard(r: &mut Report, _: &BootInfo) {
+    extern "C" fn raise_under_guard(_: usize) {
+        let _raised = irql::raise_to(nk_ntabi::pcr::APC_LEVEL);
+        super::except::raise_test_code();
+    }
+    kprintln!("NK-NEG-ARMED neg.seh-raise-guard");
+    let _ = super::except::raises(raise_under_guard, 0, super::except::CODE);
+    r.fail(
+        "neg.seh-raise-guard",
+        format_args!("seh::raise unwound past an uncovered thread RAII guard"),
+    );
+}
+
 pub static GROUPS: &[&Group] = &[
     &PANIC,
     &UNMAP_IO_SPACE,
@@ -424,6 +466,8 @@ pub static GROUPS: &[&Group] = &[
     &IRQL_LOWER,
     &IRQL_LIFO,
     &SEH_LIVE_GUARD,
+    &SEH_UNDO_BLESSING,
+    &SEH_RAISE_GUARD,
     &META_FAIL,
     &BREAKPOINT,
     &PROTECTED_CLOSE,

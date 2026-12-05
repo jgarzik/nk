@@ -3,5 +3,5 @@
 scenario: x86_64-neg-seh-live-guard
 fails: scenario
 file: kernel/ke/seh.rs
-replace:             if live != covered {
-with:             if false && live != covered {
+replace:     if live != covered {
+with:     if false && live != covered {

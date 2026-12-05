@@ -63,6 +63,13 @@ struct MountedHive {
 /// strictly before [`MOUNTS`] and [`super::HIVE`] (see `doc/LOCKING.md`).
 static FLUSH_LOCK: PushLock<()> = PushLock::ranked(crate::ex::pushlock::PassiveRank::CmFlush, ());
 
+/// Run `f` while holding `FLUSH_LOCK`, covered by `seh::drop_on_unwind` so an
+/// SEH exception from the underlying filesystem driver cannot unwind past and
+/// leak `FLUSH_LOCK`.
+fn with_flush_lock<R>(f: impl FnOnce() -> R) -> R {
+    crate::ke::seh::drop_on_unwind(FLUSH_LOCK.lock(), |_| f())
+}
+
 /// Mounted disk-backed hives. Always acquired outside [`super::HIVE`] and never
 /// held across filesystem I/O or hive serialization (see `doc/LOCKING.md`).
 static MOUNTS: PushLock<Vec<MountedHive>> =
@@ -491,58 +498,59 @@ fn load_hive_internal(
     rq: &Requestor<'_>,
 ) -> Result<KeyId, NTSTATUS> {
     let rel = strip_registry_root(reg_full)?;
-    let _flush_guard = FLUSH_LOCK.lock();
-    let (primary, seq, replayed, active_slot) = read_and_recover_hive(file_path, rq)?;
-    let (staged, staged_root) = stage_regf_image(&primary)?;
+    with_flush_lock(|| {
+        let (primary, seq, replayed, active_slot) = read_and_recover_hive(file_path, rq)?;
+        let (staged, staged_root) = stage_regf_image(&primary)?;
 
-    let target = create_path_under_root(&rel)?;
-    let graft_write_seq = {
-        let mut hive = HIVE.lock();
-        hive.graft(target, &staged, staged_root).map_err(status)?;
-        HIVE_WRITE_SEQ.fetch_add(1, Ordering::AcqRel) + 1
-    };
-    let canonical_reg = format!("\\REGISTRY\\{}", rel.to_ascii_uppercase());
-    // When crash recovery replayed `.LOG1`/`.LOG2` in memory, the on-disk primary
-    // file is still dirty: leave `last_flushed = None`, mark `dirty = true`, and
-    // select the INACTIVE log slot for the next flush so we never overwrite the
-    // sole valid recovery log before the primary is sealed.
-    let next_log = match active_slot {
-        Some(0) => 1,
-        _ => 0,
-    };
-    let (dirty, last_flushed) = if replayed > 0 {
-        (true, None)
-    } else {
-        (false, Some(primary))
-    };
-    {
-        let mut mounts = MOUNTS.lock();
-        if let Some(existing) = mounts.iter_mut().find(|m| m.root == target) {
-            existing.mount_id = NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed);
-            existing.file_path = String::from(file_path);
-            existing.sequence = seq;
-            existing.next_log = next_log;
-            existing.dirty = dirty;
-            existing.generation = u64::from(dirty);
-            existing.flushed_write_seq = if dirty { 0 } else { graft_write_seq };
-            existing.last_flushed = last_flushed;
+        let target = create_path_under_root(&rel)?;
+        let graft_write_seq = {
+            let mut hive = HIVE.lock();
+            hive.graft(target, &staged, staged_root).map_err(status)?;
+            HIVE_WRITE_SEQ.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        let canonical_reg = format!("\\REGISTRY\\{}", rel.to_ascii_uppercase());
+        // When crash recovery replayed `.LOG1`/`.LOG2` in memory, the on-disk primary
+        // file is still dirty: leave `last_flushed = None`, mark `dirty = true`, and
+        // select the INACTIVE log slot for the next flush so we never overwrite the
+        // sole valid recovery log before the primary is sealed.
+        let next_log = match active_slot {
+            Some(0) => 1,
+            _ => 0,
+        };
+        let (dirty, last_flushed) = if replayed > 0 {
+            (true, None)
         } else {
-            mounts.push(MountedHive {
-                mount_id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
-                root: target,
-                reg_path: canonical_reg.clone(),
-                file_path: String::from(file_path),
-                sequence: seq,
-                next_log,
-                dirty,
-                generation: u64::from(dirty),
-                flushed_write_seq: if dirty { 0 } else { graft_write_seq },
-                last_flushed,
-            });
+            (false, Some(primary))
+        };
+        {
+            let mut mounts = MOUNTS.lock();
+            if let Some(existing) = mounts.iter_mut().find(|m| m.root == target) {
+                existing.mount_id = NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed);
+                existing.file_path = String::from(file_path);
+                existing.sequence = seq;
+                existing.next_log = next_log;
+                existing.dirty = dirty;
+                existing.generation = u64::from(dirty);
+                existing.flushed_write_seq = if dirty { 0 } else { graft_write_seq };
+                existing.last_flushed = last_flushed;
+            } else {
+                mounts.push(MountedHive {
+                    mount_id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
+                    root: target,
+                    reg_path: canonical_reg.clone(),
+                    file_path: String::from(file_path),
+                    sequence: seq,
+                    next_log,
+                    dirty,
+                    generation: u64::from(dirty),
+                    flushed_write_seq: if dirty { 0 } else { graft_write_seq },
+                    last_flushed,
+                });
+            }
         }
-    }
-    update_hivelist(&canonical_reg, Some(file_path));
-    Ok(target)
+        update_hivelist(&canonical_reg, Some(file_path));
+        Ok(target)
+    })
 }
 
 /// Flush a single mounted hive containing `key`. Caller must hold `FLUSH_LOCK`.
@@ -649,8 +657,7 @@ fn flush_mount_locked(key: KeyId) -> Result<u64, NTSTATUS> {
 
 /// Flush a single mounted hive by its `root` (or any descendant) `KeyId`.
 fn flush_mount_by_key(key: KeyId) -> Result<(), NTSTATUS> {
-    let _guard = FLUSH_LOCK.lock();
-    flush_mount_locked(key).map(|_| ())
+    with_flush_lock(|| flush_mount_locked(key).map(|_| ()))
 }
 
 /// True once `\Registry\Machine\DRIVERS` has been loaded from `\SystemRoot`.
@@ -702,67 +709,71 @@ pub(crate) fn initialize_registry(
         update_hivelist("\\REGISTRY\\MACHINE\\HARDWARE", Some(""));
         if !super::is_winpe() {
             let sys_path = "\\SystemRoot\\System32\\Config\\SYSTEM";
-            let _flush_guard = FLUSH_LOCK.lock();
-            let sys_key = {
-                let hive = HIVE.read();
-                hive.open(KeyId::from_index(0), &wide("MACHINE\\SYSTEM"))
-                    .ok()
-            };
-            if let Some(root) = sys_key {
-                let (seq, next_log, last_flushed) = match read_and_recover_hive(sys_path, &krq) {
-                    Ok((img, seq, replayed, active_slot)) => {
-                        if replayed > 0 {
-                            // Crash recovery replayed `.LOG1`/`.LOG2` onto the
-                            // on-disk SYSTEM hive: stage-validate and import the
-                            // recovered state into the live SYSTEM key.
-                            match stage_regf_image(&img) {
-                                Ok((staged, staged_root)) => {
-                                    let mut hive = HIVE.lock();
-                                    if let Err(e) = hive.graft(root, &staged, staged_root) {
+            with_flush_lock(|| {
+                let sys_key = {
+                    let hive = HIVE.read();
+                    hive.open(KeyId::from_index(0), &wide("MACHINE\\SYSTEM"))
+                        .ok()
+                };
+                if let Some(root) = sys_key {
+                    let (seq, next_log, last_flushed) = match read_and_recover_hive(sys_path, &krq)
+                    {
+                        Ok((img, seq, replayed, active_slot)) => {
+                            if replayed > 0 {
+                                // Crash recovery replayed `.LOG1`/`.LOG2` onto the
+                                // on-disk SYSTEM hive: stage-validate and import the
+                                // recovered state into the live SYSTEM key.
+                                match stage_regf_image(&img) {
+                                    Ok((staged, staged_root)) => {
+                                        let mut hive = HIVE.lock();
+                                        if let Err(e) = hive.graft(root, &staged, staged_root) {
+                                            kprintln!(
+                                                "cm: failed to graft recovered SYSTEM hive: {e:?}"
+                                            );
+                                        } else {
+                                            bump_write_seq();
+                                        }
+                                    }
+                                    Err(st) => {
                                         kprintln!(
-                                            "cm: failed to graft recovered SYSTEM hive: {e:?}"
+                                            "cm: failed to stage recovered SYSTEM hive: {st:#x}"
                                         );
-                                    } else {
-                                        bump_write_seq();
                                     }
                                 }
-                                Err(st) => {
-                                    kprintln!("cm: failed to stage recovered SYSTEM hive: {st:#x}");
-                                }
                             }
+                            let nl = match active_slot {
+                                Some(0) => 1,
+                                _ => 0,
+                            };
+                            let lf = if replayed > 0 { None } else { Some(img) };
+                            (seq, nl, lf)
                         }
-                        let nl = match active_slot {
-                            Some(0) => 1,
-                            _ => 0,
-                        };
-                        let lf = if replayed > 0 { None } else { Some(img) };
-                        (seq, nl, lf)
+                        Err(_) => (1, 0, None),
+                    };
+                    {
+                        let mut mounts = MOUNTS.lock();
+                        if !mounts.iter().any(|m| m.root == root) {
+                            mounts.push(MountedHive {
+                                mount_id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
+                                root,
+                                reg_path: String::from("\\REGISTRY\\MACHINE\\SYSTEM"),
+                                file_path: String::from(sys_path),
+                                sequence: seq,
+                                next_log,
+                                // Mark dirty so the first NtFlushKey persists boot/overlay state.
+                                dirty: true,
+                                generation: 1,
+                                flushed_write_seq: 0,
+                                last_flushed,
+                            });
+                        }
                     }
-                    Err(_) => (1, 0, None),
-                };
-                {
-                    let mut mounts = MOUNTS.lock();
-                    if !mounts.iter().any(|m| m.root == root) {
-                        mounts.push(MountedHive {
-                            mount_id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
-                            root,
-                            reg_path: String::from("\\REGISTRY\\MACHINE\\SYSTEM"),
-                            file_path: String::from(sys_path),
-                            sequence: seq,
-                            next_log,
-                            // Mark dirty so the first NtFlushKey persists boot/overlay state.
-                            dirty: true,
-                            generation: 1,
-                            flushed_write_seq: 0,
-                            last_flushed,
-                        });
-                    }
+                    update_hivelist("\\REGISTRY\\MACHINE\\SYSTEM", Some(sys_path));
+                    // Flush SYSTEM immediately once writable so boot/BootExecute
+                    // mutations and `hivelist` updates reach disk + `.LOG1`.
+                    let _ = flush_mount_locked(root);
                 }
-                update_hivelist("\\REGISTRY\\MACHINE\\SYSTEM", Some(sys_path));
-                // Flush SYSTEM immediately once writable so boot/BootExecute
-                // mutations and `hivelist` updates reach disk + `.LOG1`.
-                let _ = flush_mount_locked(root);
-            }
+            });
         }
 
         // Load additional standard hives if present on the boot volume.
@@ -941,50 +952,51 @@ pub(crate) fn unload_key2(
     let reg_path = resolve_oa_path(rq, target_key)?;
     let rel = strip_registry_root(&reg_path)?;
 
-    let _flush_guard = FLUSH_LOCK.lock();
-    let key = {
-        let hive = HIVE.read();
-        hive.open(KeyId::from_index(0), &wide(&rel))
-            .map_err(status)?
-    };
+    with_flush_lock(|| {
+        let key = {
+            let hive = HIVE.read();
+            hive.open(KeyId::from_index(0), &wide(&rel))
+                .map_err(status)?
+        };
 
-    // Only an exact mounted hive root may be unloaded (never arbitrary keys).
-    let is_mounted_root = MOUNTS.read().iter().any(|m| m.root == key);
-    if !is_mounted_root {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-
-    // Flush before unloading; abort if flushing fails so dirty state is not
-    // lost. Re-check `HIVE_WRITE_SEQ` under `HIVE.lock()` before removing the
-    // subtree so a concurrent mutation in the flush-to-unload window cannot be
-    // silently dropped without reaching disk.
-    let force = (flags & REG_FORCE_UNLOAD) != 0;
-    const MAX_UNLOAD_RETRIES: usize = 8;
-    let mut removed = false;
-    for _ in 0..MAX_UNLOAD_RETRIES {
-        let flushed_seq = flush_mount_locked(key)?;
-        let mut hive = HIVE.lock();
-        if HIVE_WRITE_SEQ.load(Ordering::Acquire) != flushed_seq {
-            continue;
+        // Only an exact mounted hive root may be unloaded (never arbitrary keys).
+        let is_mounted_root = MOUNTS.read().iter().any(|m| m.root == key);
+        if !is_mounted_root {
+            return Err(STATUS_INVALID_PARAMETER);
         }
-        hive.remove_subtree(key, force).map_err(status)?;
-        bump_write_seq();
-        removed = true;
-        break;
-    }
-    if !removed {
-        return Err(STATUS_CANNOT_DELETE);
-    }
 
-    let removed_reg = {
-        let mut mounts = MOUNTS.lock();
-        let pos = mounts.iter().position(|m| m.root == key);
-        pos.map(|i| mounts.remove(i).reg_path)
-    };
-    if let Some(reg) = removed_reg {
-        update_hivelist(&reg, None);
-    }
-    Ok(STATUS_SUCCESS)
+        // Flush before unloading; abort if flushing fails so dirty state is not
+        // lost. Re-check `HIVE_WRITE_SEQ` under `HIVE.lock()` before removing the
+        // subtree so a concurrent mutation in the flush-to-unload window cannot be
+        // silently dropped without reaching disk.
+        let force = (flags & REG_FORCE_UNLOAD) != 0;
+        const MAX_UNLOAD_RETRIES: usize = 8;
+        let mut removed = false;
+        for _ in 0..MAX_UNLOAD_RETRIES {
+            let flushed_seq = flush_mount_locked(key)?;
+            let mut hive = HIVE.lock();
+            if HIVE_WRITE_SEQ.load(Ordering::Acquire) != flushed_seq {
+                continue;
+            }
+            hive.remove_subtree(key, force).map_err(status)?;
+            bump_write_seq();
+            removed = true;
+            break;
+        }
+        if !removed {
+            return Err(STATUS_CANNOT_DELETE);
+        }
+
+        let removed_reg = {
+            let mut mounts = MOUNTS.lock();
+            let pos = mounts.iter().position(|m| m.root == key);
+            pos.map(|i| mounts.remove(i).reg_path)
+        };
+        if let Some(reg) = removed_reg {
+            update_hivelist(&reg, None);
+        }
+        Ok(STATUS_SUCCESS)
+    })
 }
 
 /// `NtUnloadKeyEx`: unload a mounted hive subtree and optionally signal `event`.
