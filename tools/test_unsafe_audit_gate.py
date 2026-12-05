@@ -120,6 +120,121 @@ class UnsafeAuditGateTests(unittest.TestCase):
         self.assertTrue(any("kernel/foo/b.rs::g" in e for e in errors))
         self.assertTrue(any("kernel/foo/new.rs" in e for e in errors))
 
+        # New subsystem with non-zero ceiling over base must also fail.
+        head_new_sub = {
+            **base,
+            "subsystems": {**base["subsystems"], "bar": {"unsafe_stmts": 1}},
+        }
+        errors_new = gate.check_ratchet_vs_base(head_new_sub, base)
+        self.assertTrue(any("subsystems.bar.unsafe_stmts" in e for e in errors_new))
+
+        # Missing `[production]` or `[selftest]` sections fail closed.
+        missing_sec_errs, _ = gate.check_ratchet({}, {}, {"subsystems": {}})
+        self.assertTrue(any("[production]" in e for e in missing_sec_errs))
+        self.assertTrue(any("[selftest]" in e for e in missing_sec_errs))
+
+        # Unresolvable `--base` ref fails closed instead of silently passing.
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "tools/unsafe_tcb.txt": "",
+                    "tools/unsafe_ratchet.toml": (
+                        "s1_allowlist = []\ntransmute_allowlist = []\n"
+                        "[production]\n"
+                        + "".join(f"{k} = 0\n" for k in gate.PROD_METRICS)
+                        + "[selftest]\n"
+                        + "".join(f"{k} = 0\n" for k in gate.SELFTEST_METRICS)
+                    ),
+                },
+            )
+            bad_base_errs, _ = gate.run_all_checks(
+                repo,
+                repo / "tools" / "unsafe_ratchet.toml",
+                repo / "tools" / "unsafe_tcb.txt",
+                base_ref="nonexistent-ref-xyz",
+            )
+            self.assertTrue(any("ratchet-base" in e for e in bad_base_errs))
+
+    def test_lexer_handles_char_quote_raw_strings_and_unicode_escapes(self) -> None:
+        src = (
+            "const Q: char = '\"';\n"
+            "// unsafe { comment after char quote }\n"
+            'const R1: &str = r#"has " unsafe quote"#;\n'
+            'const R2: &str = r"\\";\n'
+            "const U: char = '\\u{FFFD}';\n"
+            "pub fn ok() -> &'static str { \"unsafe\" }\n"
+        )
+        no_comments = gate.strip_comments(src)
+        self.assertNotIn("comment after char quote", no_comments)
+        self.assertIn("pub fn ok", no_comments)
+        stripped = gate.strip_comments_and_strings(src)
+        self.assertNotIn("unsafe", stripped)
+        self.assertIn("pub fn ok", stripped)
+
+    def test_parser_edge_cases_generics_arrays_nested_fns_and_invariants(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/foo/edge.rs": (
+                        # Generic with `->` and callback param with `->` before raw ptr param
+                        'pub fn with_arrow<F: FnOnce() -> u32>(_cb: Option<extern "C" fn(usize) -> usize>, _p: *mut u32) -> [u8; 16] {\n'
+                        "    unsafe { *_p = 1; }\n"
+                        "    [0; 16]\n"
+                        "}\n"
+                        # Multi-line provenance cast in safe fn
+                        "fn multiline_prov(addr: usize) {\n"
+                        "    unsafe {\n"
+                        "        let p = core::ptr::with_exposed_provenance_mut::<u32>(\n"
+                        "            addr,\n"
+                        "        );\n"
+                        "        *p = 1;\n"
+                        "    }\n"
+                        "}\n"
+                        # Nested extern fn's `per the contract` must not be charged to outer interior fn
+                        "pub unsafe fn outer_fn() {\n"
+                        '    unsafe extern "C" fn inner_ext() {\n'
+                        "        // SAFETY: per the contract.\n"
+                        "        unsafe { let _ = 1; }\n"
+                        "    }\n"
+                        "    let _ = inner_ext;\n"
+                        "}\n"
+                        # Selftest fn with `[u8; 64]` return type and `[AtomicU32; 3]` static must be masked
+                        '#[cfg(feature = "selftest")]\n'
+                        "pub fn st_arr() -> Option<([u8; 64], [u8; 64])> {\n"
+                        "    unsafe { let _ = 1; let _ = 2; }\n"
+                        "    None\n"
+                        "}\n"
+                        '#[cfg(feature = "selftest")]\n'
+                        "static ST_ATOMS: [AtomicU32; 3] = [];\n"
+                        # Production array atomic must be counted
+                        "static PROD_ATOMS: [AtomicU32; 4] = [];\n"
+                        # Invariants: single-line pub field fails even with `# Invariants`
+                        "/// # Invariants\n"
+                        "pub struct PubField { pub x: usize }\n"
+                        "impl PubField { pub const unsafe fn new(x: usize) -> Self { Self { x } } }\n"
+                        # Invariants: `# Invariants` above multi-line derive + private fields passes
+                        "/// # Invariants\n"
+                        "#[derive(\n"
+                        "    Clone,\n"
+                        "    Copy,\n"
+                        ")]\n"
+                        "pub struct GoodInv<F: Fn()> { f: F }\n"
+                        "impl<F: Fn()> GoodInv<F> { pub unsafe fn new(f: F) -> Self { Self { f } } }\n"
+                    ),
+                },
+            )
+            prod, _ = gate.measure_metrics(repo)
+            m = prod["foo"]
+            self.assertEqual(m["interior_unsafe_fn"], 1)
+            self.assertEqual(m["per_the_contract_interior"], 0)
+            self.assertEqual(m["atomics"], 1)
+            self.assertEqual(m["missing_invariants"], 1)
+            s1 = gate.find_s1_candidates(repo)
+            self.assertIn("kernel/foo/edge.rs::with_arrow", s1)
+            self.assertIn("kernel/foo/edge.rs::multiline_prov", s1)
+
     def test_zero_unsafe_requires_deny(self) -> None:
         with scratch_dir() as tmp:
             repo = make_repo(
@@ -148,12 +263,17 @@ class UnsafeAuditGateTests(unittest.TestCase):
                 {
                     "kernel/arch/mod.rs": '#[cfg(target_arch = "x86_64")]\nmod x;\n',
                     "kernel/selftest/x.rs": '#[cfg(target_arch = "aarch64")]\nfn t() {}\n',
-                    "kernel/ke/bad.rs": '#[cfg(target_arch = "x86_64")]\nfn bad() {}\n',
+                    "kernel/ke/ok.rs": '// #[cfg(target_arch = "x86_64")] comment only\n',
+                    "kernel/ke/bad.rs": (
+                        '#[cfg(\n    target_arch = "x86_64"\n)]\nfn bad1() {}\n'
+                        'fn bad2() { let _ = cfg!(target_arch = "aarch64"); }\n'
+                    ),
                 },
             )
             errors = gate.check_cfg_target_arch(repo)
-            self.assertEqual(len(errors), 1)
-            self.assertIn("kernel/ke/bad.rs:1", errors[0])
+            self.assertEqual(len(errors), 2)
+            self.assertTrue(any("kernel/ke/bad.rs:1" in e for e in errors))
+            self.assertTrue(any("kernel/ke/bad.rs:5" in e for e in errors))
 
     def test_review_id_tags_forbidden(self) -> None:
         with scratch_dir() as tmp:

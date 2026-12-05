@@ -4,19 +4,21 @@
 Enforces mechanical invariants in `make gate-fast`:
   1. Exact-equality per-subsystem ratchet ceilings (`tools/unsafe_ratchet.toml`),
      separating production (`[production]` + `[subsystems.*]`) from selftest
-     (`[selftest]`), with optional base-branch monotonicity checking (`--base`).
+     (`[selftest]`), with fail-closed base-branch monotonicity checking (`--base`).
   2. Trusted-base file manifest (`tools/unsafe_tcb.txt`): every production file
-     in `kernel/` (excluding `kernel/selftest/`) and `lib/` containing `unsafe`
+     in `kernel/` (excluding selftest/testhooks) and `lib/` containing `unsafe`
      or inline assembly must be listed; stale entries fail.
   3. Every zero-unsafe leaf `.rs` file in `kernel/` and `lib/` carries
      `#![deny(unsafe_code)]` or `#![forbid(unsafe_code)]` (directly or
      inherited from a crate root / parent module without `allow(unsafe_code)`).
-  4. Zero `cfg(target_arch)` outside `kernel/arch/` and `kernel/selftest/`.
-  5. Statement-scoped `transmute` check: `transmute` / `transmute_copy` into
+  4. Zero `cfg(target_arch)` / `cfg_attr(...target_arch...)` / `cfg!(target_arch...)`
+     outside `kernel/arch/` and `kernel/selftest/`.
+  5. Zero transient review/audit ID tags in `kernel/`, `lib/`, and `tools/`.
+  6. Statement-scoped `transmute` check: `transmute` / `transmute_copy` into
      function pointers (including multi-line rustfmt breaks and type aliases)
      is forbidden outside `kernel/ke/seh.rs`, selftest, and the shrinking
      `transmute_allowlist`.
-  6. Widened S1-shape check: non-`unsafe` functions of any visibility (including
+  7. Widened S1-shape check: non-`unsafe` functions of any visibility (including
      safe `extern "C"` functions) taking raw-pointer parameters used inside
      `unsafe` blocks (direct deref or forwarding), or casting `usize`/`u64`
      parameters to pointers, must appear in the shrinking `s1_allowlist`.
@@ -54,6 +56,16 @@ SELFTEST_METRICS = (
     "dot_body",
 )
 
+# Files gated behind `#[cfg(feature = "selftest")]` at their `mod` declaration.
+SELFTEST_ONLY_FILES = frozenset(
+    {
+        "kernel/test.rs",
+        "kernel/arch/x86_64/seh_test.rs",
+        "kernel/arch/aarch64/seh_test.rs",
+    }
+)
+SELFTEST_ONLY_PREFIXES = ("kernel/selftest/", "kernel/testhooks/")
+
 DENY_OR_FORBID_RE = re.compile(
     r"#!\[(?:(?:deny|forbid)\(unsafe_code\)|cfg_attr\((?:[^()]|\([^()]*\))*,\s*(?:deny|forbid)\(unsafe_code\)\))\]"
 )
@@ -74,7 +86,10 @@ FN_HEAD_RE = re.compile(
     r"fn\s+(?P<name>[a-zA-Z0-9_]+)"
 )
 RAW_PTR_TYPE_RE = re.compile(r"\*(?:const|mut)\b|\bNonNull\b|\bPVOID\b")
-CFG_TARGET_ARCH_RE = re.compile(r"#\[cfg\([^]]*target_arch\b")
+CFG_TARGET_ARCH_RE = re.compile(
+    r"#\[cfg(?:_attr)?\([^]]*\btarget_arch\b|\bcfg!\s*\([^)]*\btarget_arch\b",
+    re.DOTALL,
+)
 TRANSMUTE_RE = re.compile(r"\btransmute(?:_copy)?\b")
 NON_FN_TRANSMUTE_RE = re.compile(
     r"\btransmute\s*::\s*<\s*(?:GUID\s*,\s*\[\s*u8\s*;\s*16\s*\]"
@@ -87,12 +102,14 @@ IMPL_FOR_TYPE_RE = re.compile(
     r"(?m)^[ \t]*impl(?:<[^>{]*>)?\s+(?P<ty>[A-Z][A-Za-z0-9_]*)\b"
 )
 UNSAFE_CTOR_RE = re.compile(
-    r"\bunsafe\s+(?:const\s+)?fn\s+(?:new|from_raw[a-zA-Z0-9_]*)\b"
+    r"\b(?:const\s+)?unsafe\s+fn\s+(?:new|from_raw[a-zA-Z0-9_]*)\b"
 )
 TYPE_DEF_RE = re.compile(
     r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum)\s+(?P<name>[A-Z][A-Za-z0-9_]*)\b"
 )
-PUB_FIELD_RE = re.compile(r"(?m)^\s*pub(?:\([^)]*\))?\s+[a-zA-Z_][a-zA-Z0-9_]*\s*:")
+PUB_NAMED_FIELD_RE = re.compile(
+    r"(?:^|[,;\n])\s*pub(?:\([^)]*\))?\s+[a-zA-Z_][a-zA-Z0-9_]*\s*:"
+)
 PUB_TUPLE_FIELD_RE = re.compile(r"\bpub(?:\([^)]*\))?\s+(?!struct\b|enum\b|fn\b)")
 MODE_LOWERING_RE = re.compile(
     r"(?:\.(?:raw_mode|handle_mode)\s*\(\s*\)"
@@ -104,7 +121,7 @@ IGNORED_USER_PARAM_RE = re.compile(
 )
 ATOMIC_DECL_RE = re.compile(
     r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:static\s+)?[a-zA-Z_][a-zA-Z0-9_]*\s*:\s*"
-    r"(?:(?:core::sync::atomic|atomic)::)?Atomic(?:Bool|U8|I8|U16|I16|U32|I32|U64|I64|Usize|Isize|Ptr)\b"
+    r"(?:\[\s*)?(?:(?:core::sync::atomic|atomic)::)?Atomic(?:Bool|U8|I8|U16|I16|U32|I32|U64|I64|Usize|Isize|Ptr)\b"
 )
 PER_CONTRACT_RE = re.compile(r"per the contract", re.IGNORECASE)
 PROVENANCE_RE = re.compile(r"\b(?:expose|with_exposed|without)_provenance(?:_mut)?\b")
@@ -114,14 +131,15 @@ REVIEW_ID_TAG_RE = re.compile(
     r"HAL|LDR|MEM|SYNC|TEST)-[0-9]+\b"
 )
 
-_COMMENT_OR_STRING_RE = re.compile(
-    r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\[^'\n]{1,6}|[^'\\\n])'",
-    re.DOTALL,
+# Lexer regex finding the start of any Rust comment, raw/normal string, or char literal.
+_LEX_START_RE = re.compile(
+    r"//|/\*|(?:b|c)?r(#*)\"|(?:b|c)?\"|b?'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'"
 )
-_COMMENT_KEEP_STR_RE = re.compile(
-    r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\])*\"",
-    re.DOTALL,
-)
+
+
+def is_selftest_file(rel_str: str) -> bool:
+    """Return True if `rel_str` is compiled only under `feature = \"selftest\"`."""
+    return rel_str in SELFTEST_ONLY_FILES or rel_str.startswith(SELFTEST_ONLY_PREFIXES)
 
 
 def _blank_keep_newlines(s: str) -> str:
@@ -130,86 +148,104 @@ def _blank_keep_newlines(s: str) -> str:
     return "".join("\n" if ch == "\n" else " " for ch in s)
 
 
-def _strip_nested_block_comments(src: str) -> str:
-    """Fallback for rare files containing nested `/* /* */ */` comments."""
+def _scan_rust(src: str, *, blank_strings: bool) -> str:
+    """Linear-time Rust lexer handling `//`, nested `/* */`, raw strings, strings, and char literals."""
     out: list[str] = []
-    i = 0
+    pos = 0
     n = len(src)
-    while i < n:
-        c = src[i]
-        if c == "/" and i + 1 < n and src[i + 1] == "/":
-            end = src.find("\n", i)
+    while pos < n:
+        m = _LEX_START_RE.search(src, pos)
+        if m is None:
+            out.append(src[pos:])
+            break
+        start = m.start()
+        if start > pos:
+            out.append(src[pos:start])
+        tok = m.group(0)
+        if tok == "//":
+            end = src.find("\n", m.end())
             if end == -1:
-                out.append(" " * (n - i))
-                break
-            out.append(" " * (end - i))
-            i = end
-        elif c == "/" and i + 1 < n and src[i + 1] == "*":
+                out.append(" " * (n - start))
+                pos = n
+            else:
+                out.append(" " * (end - start))
+                pos = end
+        elif tok == "/*":
             depth = 1
-            out.append("  ")
-            i += 2
+            i = m.end()
             while i < n and depth > 0:
                 if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
                     depth += 1
-                    out.append("  ")
                     i += 2
                 elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
                     depth -= 1
-                    out.append("  ")
                     i += 2
                 else:
-                    out.append("\n" if src[i] == "\n" else " ")
                     i += 1
-        elif c == '"':
-            j = i + 1
-            while j < n:
-                if src[j] == "\\" and j + 1 < n:
-                    j += 2
-                elif src[j] == '"':
-                    j += 1
+            out.append(_blank_keep_newlines(src[start:i]))
+            pos = i
+        elif tok.endswith("'"):
+            # Char or byte literal (`'"'`, `'\u{FFFD}'`, `b'x'`).
+            out.append(_blank_keep_newlines(tok) if blank_strings else tok)
+            pos = m.end()
+        elif m.group(1) is not None:
+            # Raw string: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
+            hashes = m.group(1)
+            closing = '"' + hashes
+            end_idx = src.find(closing, m.end())
+            end = n if end_idx == -1 else end_idx + len(closing)
+            seg = src[start:end]
+            if blank_strings:
+                # Preserve outer quotes as empty `""` so `extern "C"` still matches `extern ""`?
+                # No — `extern "C"` is not a raw string; blank interior while keeping newlines.
+                out.append(_blank_keep_newlines(seg))
+            else:
+                out.append(seg)
+            pos = end
+        else:
+            # Normal / byte / C string literal (`"..."`).
+            i = m.end()
+            while i < n:
+                ch = src[i]
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                elif ch == '"':
+                    i += 1
                     break
                 else:
-                    j += 1
-            out.append(src[i:j])
-            i = j
-        else:
-            out.append(c)
-            i += 1
+                    i += 1
+            seg = src[start:i]
+            if blank_strings:
+                # Keep `extern "C"` / `extern "system"` ABI quotes recognizable as `""`.
+                prefix_len = m.end() - start - 1
+                inner = seg[prefix_len + 1 : -1] if seg.endswith('"') else seg[prefix_len + 1 :]
+                out.append(" " * prefix_len + '"' + _blank_keep_newlines(inner) + '"')
+            else:
+                out.append(seg)
+            pos = i
     return "".join(out)
 
 
 def strip_comments(src: str) -> str:
-    """Remove Rust line and block comments while preserving strings and newlines."""
-    if "/*" in src and src.count("/*") > 1:
-        src = _strip_nested_block_comments(src)
-
-    def _rep(m: re.Match[str]) -> str:
-        tok = m.group(0)
-        if tok.startswith('"'):
-            return tok
-        return _blank_keep_newlines(tok)
-
-    return _COMMENT_KEEP_STR_RE.sub(_rep, src)
+    """Remove Rust line and nested block comments while preserving strings, char literals, and newlines."""
+    return _scan_rust(src, blank_strings=False)
 
 
 def strip_comments_and_strings(src: str) -> str:
-    """Replace Rust comments, strings, and char literals with spaces (keeping newlines)."""
-    if "/*" in src and src.count("/*") > 1:
-        src = _strip_nested_block_comments(src)
-
-    def _rep(m: re.Match[str]) -> str:
-        tok = m.group(0)
-        if tok.startswith('"'):
-            return '"' + _blank_keep_newlines(tok[1:-1]) + '"'
-        return _blank_keep_newlines(tok)
-
-    return _COMMENT_OR_STRING_RE.sub(_rep, src)
+    """Replace Rust comments, strings, raw strings, and char literals with spaces (keeping newlines)."""
+    return _scan_rust(src, blank_strings=True)
 
 
 def match_delim(s: str, pos: int, open_c: str, close_c: str) -> int:
     """Return index of matching closing delimiter for `s[pos] == open_c`, or -1."""
     depth = 0
-    for i in range(pos, len(s)):
+    i = pos
+    n = len(s)
+    skip_arrow = open_c == "<" and close_c == ">"
+    while i < n:
+        if skip_arrow and s[i] == "-" and i + 1 < n and s[i + 1] == ">":
+            i += 2
+            continue
         ch = s[i]
         if ch == open_c:
             depth += 1
@@ -217,11 +253,45 @@ def match_delim(s: str, pos: int, open_c: str, close_c: str) -> int:
             depth -= 1
             if depth == 0:
                 return i
+        i += 1
     return -1
 
 
+def _scan_to_item_end(code: str, start: int) -> tuple[int, int]:
+    """Scan from `start` to the first top-level `{` or `;`, ignoring `()[]<>` and `->`."""
+    paren = 0
+    bracket = 0
+    angle = 0
+    i = start
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch == "-" and i + 1 < n and code[i + 1] == ">":
+            i += 2
+            continue
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "<":
+            angle += 1
+        elif ch == ">":
+            angle = max(0, angle - 1)
+        elif paren == 0 and bracket == 0 and angle == 0:
+            if ch == "{":
+                return i, -1
+            if ch == ";":
+                return -1, i
+        i += 1
+    return -1, -1
+
+
 def find_cfg_test_spans(raw: str, code: str) -> list[tuple[int, int]]:
-    """Return `(start, end)` spans of `#[cfg(feature = "selftest")]` / `#[cfg(test)]` items."""
+    """Return `(start, end)` spans of `#[cfg(feature = \"selftest\")]` / `#[cfg(test)]` items."""
     no_comments = strip_comments(raw)
     cfg_re = re.compile(r'#\[cfg\(\s*(?:feature\s*=\s*"selftest"|test)\s*\)\]')
     spans: list[tuple[int, int]] = []
@@ -237,18 +307,7 @@ def find_cfg_test_spans(raw: str, code: str) -> list[tuple[int, int]]:
                 i = end_attr + 1
             else:
                 break
-        brace = -1
-        semi = -1
-        j = i
-        while j < len(code):
-            ch = code[j]
-            if ch == "{":
-                brace = j
-                break
-            if ch == ";":
-                semi = j
-                break
-            j += 1
+        brace, semi = _scan_to_item_end(code, i)
         if brace != -1:
             end = match_delim(code, brace, "{", "}")
             if end == -1:
@@ -274,7 +333,7 @@ def mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
 
 
 def mask_cfg_test_items(raw: str, code: str) -> str:
-    """Replace `#[cfg(feature = "selftest")]` / `#[cfg(test)]` items with spaces."""
+    """Replace `#[cfg(feature = \"selftest\")]` / `#[cfg(test)]` items with spaces."""
     return mask_spans(code, find_cfg_test_spans(raw, code))
 
 
@@ -283,11 +342,18 @@ def split_params(args: str) -> list[tuple[str, str]]:
     res: list[tuple[str, str]] = []
     cur: list[str] = []
     depth = 0
-    for ch in args:
+    i = 0
+    n = len(args)
+    while i < n:
+        ch = args[i]
+        if ch == "-" and i + 1 < n and args[i + 1] == ">":
+            cur.append("->")
+            i += 2
+            continue
         if ch in "(<[{":
             depth += 1
         elif ch in ")>]}":
-            depth -= 1
+            depth = max(0, depth - 1)
         elif ch == "," and depth == 0:
             part = "".join(cur).strip()
             cur = []
@@ -298,8 +364,10 @@ def split_params(args: str) -> list[tuple[str, str]]:
                     name = toks[-1].lstrip("&")
                     if re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", name):
                         res.append((name, ty.strip()))
+            i += 1
             continue
         cur.append(ch)
+        i += 1
     part = "".join(cur).strip()
     if ":" in part:
         lhs, ty = part.split(":", 1)
@@ -334,7 +402,6 @@ def count_unsafe_stmts(code: str) -> int:
         if not inner:
             continue
         semis = inner.count(";")
-        # A block ending with a tail expression (not ending in `;` or `}`) adds one statement.
         tail = 0 if inner.endswith((";", "}")) else 1
         total += max(1, semis + tail)
     return total
@@ -359,14 +426,7 @@ def iter_fn_defs(code: str):
         if arg_end == -1:
             continue
         args = code[idx + 1 : arg_end]
-        brace = -1
-        for j in range(arg_end + 1, len(code)):
-            ch = code[j]
-            if ch == ";":
-                break
-            if ch == "{":
-                brace = j
-                break
+        brace, _semi = _scan_to_item_end(code, arg_end + 1)
         if brace == -1:
             continue
         body_end = match_delim(code, brace, "{", "}")
@@ -375,11 +435,43 @@ def iter_fn_defs(code: str):
         yield m, args, brace, body_end
 
 
+def _leading_doc_lines(raw_lines: list[str], def_lineno: int) -> list[str]:
+    """Collect `///` doc lines directly above `def_lineno`, skipping multi-line `#[...]` attributes."""
+    doc_lines: list[str] = []
+    k = def_lineno - 1
+    attr_depth = 0
+    while k >= 0:
+        s = raw_lines[k].strip()
+        if attr_depth > 0:
+            attr_depth += s.count("]") - s.count("[")
+            if attr_depth <= 0:
+                attr_depth = 0
+            k -= 1
+            continue
+        if s == "":
+            k -= 1
+            continue
+        if s.startswith("///"):
+            doc_lines.append(s)
+            k -= 1
+            continue
+        if s.startswith("#["):
+            k -= 1
+            continue
+        if s.endswith("]"):
+            # End of a multi-line attribute (e.g. `#[derive(\n...\n)]`).
+            attr_depth = s.count("]") - s.count("[")
+            k -= 1
+            continue
+        break
+    return doc_lines
+
+
 def count_missing_invariants(raw: str, code: str) -> int:
-    """Count types with `unsafe fn new`/`from_raw*` lacking `# Invariants` or with `pub` fields."""
+    """Count types with `(const) unsafe fn new`/`from_raw*` lacking `# Invariants` or with `pub` fields."""
     unsafe_ctor_types: set[str] = set()
     for m in IMPL_FOR_TYPE_RE.finditer(code):
-        brace = code.find("{", m.end())
+        brace, _ = _scan_to_item_end(code, m.end())
         if brace == -1:
             continue
         end = match_delim(code, brace, "{", "}")
@@ -396,32 +488,32 @@ def count_missing_invariants(raw: str, code: str) -> int:
         name = m.group("name")
         if name not in unsafe_ctor_types:
             continue
-        # Inspect doc comments immediately above the type definition.
         lineno = code[: m.start()].count("\n")
-        doc_lines: list[str] = []
-        k = lineno - 1
-        while k >= 0:
-            s = raw_lines[k].strip()
-            if s.startswith("///") or s.startswith("#[") or s == "":
-                if s.startswith("///"):
-                    doc_lines.append(s)
-                k -= 1
-            else:
-                break
+        doc_lines = _leading_doc_lines(raw_lines, lineno)
         has_invariants = any("# Invariants" in d for d in doc_lines)
-        # Check for `pub` fields inside the type definition.
-        has_pub_field = False
+
+        # Skip generics `<...>` before locating struct/enum body (`{` or `(`).
         idx = m.end()
-        while idx < len(code) and code[idx] not in "{(;":
+        while idx < len(code) and code[idx].isspace():
             idx += 1
-        if idx < len(code) and code[idx] == "{":
-            end = match_delim(code, idx, "{", "}")
-            if end != -1 and PUB_FIELD_RE.search(code[idx : end + 1]):
-                has_pub_field = True
-        elif idx < len(code) and code[idx] == "(":
+        if idx < len(code) and code[idx] == "<":
+            g_end = match_delim(code, idx, "<", ">")
+            if g_end != -1:
+                idx = g_end + 1
+        has_pub_field = False
+        while idx < len(code) and code[idx].isspace():
+            idx += 1
+        if idx < len(code) and code[idx] == "(":
+            # Tuple struct: `struct Foo<T>(pub T) where ...;`
             end = match_delim(code, idx, "(", ")")
             if end != -1 and PUB_TUPLE_FIELD_RE.search(code[idx + 1 : end]):
                 has_pub_field = True
+        else:
+            brace, _semi = _scan_to_item_end(code, idx)
+            if brace != -1:
+                end = match_delim(code, brace, "{", "}")
+                if end != -1 and PUB_NAMED_FIELD_RE.search(code[brace + 1 : end]):
+                    has_pub_field = True
         if not has_invariants or has_pub_field:
             missing += 1
     return missing
@@ -449,11 +541,12 @@ def measure_metrics(
 
     for path in sorted(kernel_dir.rglob("*.rs")):
         rel = path.relative_to(repo)
+        rel_str = rel.as_posix()
         sub = subsystem_of(rel)
         raw = path.read_text(encoding="utf-8")
         full_code = strip_comments_and_strings(raw)
 
-        if sub == "selftest":
+        if is_selftest_file(rel_str):
             selftest_counts["unsafe_stmts"] += count_unsafe_stmts(full_code)
             selftest_counts["per_the_contract"] += len(PER_CONTRACT_RE.findall(raw))
             selftest_counts["provenance"] += len(PROVENANCE_RE.findall(full_code))
@@ -474,8 +567,8 @@ def measure_metrics(
         c["ignored_user_params"] += len(IGNORED_USER_PARAM_RE.findall(code))
         c["atomics"] += len(ATOMIC_DECL_RE.findall(code))
 
-        # Per-function metrics (interior_unsafe_fn, safe_fn_raw_ptr, per_the_contract_*).
-        for m, args, brace, body_end in iter_fn_defs(code):
+        fn_defs = list(iter_fn_defs(code))
+        for idx_fn, (m, args, brace, body_end) in enumerate(fn_defs):
             is_unsafe = bool(m.group("unsafe"))
             is_extern = bool(m.group("extern"))
             if is_unsafe and not is_extern:
@@ -485,7 +578,14 @@ def measure_metrics(
                     if RAW_PTR_TYPE_RE.search(ty):
                         c["safe_fn_raw_ptr"] += 1
                         break
-            raw_body = prod_raw[brace : body_end + 1]
+            # Mask strictly nested inner functions so each `per the contract`
+            # is attributed once, to its innermost enclosing function.
+            nested = [
+                (im.start() - brace, ib_end + 1 - brace)
+                for j, (im, _ia, _ib, ib_end) in enumerate(fn_defs)
+                if j != idx_fn and brace < im.start() and ib_end < body_end
+            ]
+            raw_body = mask_spans(prod_raw[brace : body_end + 1], nested)
             ptc = len(PER_CONTRACT_RE.findall(raw_body))
             if ptc:
                 if not is_unsafe:
@@ -538,8 +638,10 @@ def check_ratchet(
             f"ratchet: stale subsystem `{sub}` in tools/unsafe_ratchet.toml"
         )
 
-    prod_ceil = ratchet.get("production", {})
-    if prod_ceil:
+    if "production" not in ratchet:
+        errors.append("ratchet: missing `[production]` section in tools/unsafe_ratchet.toml")
+    else:
+        prod_ceil = ratchet["production"]
         for k in PROD_METRICS:
             cur = sum(m[k] for m in prod_measured.values())
             limit = int(prod_ceil.get(k, 0))
@@ -553,8 +655,10 @@ def check_ratchet(
                     "tighten tools/unsafe_ratchet.toml (`python3 tools/unsafe_audit_gate.py --write-ratchet`)"
                 )
 
-    st_ceil = ratchet.get("selftest", {})
-    if st_ceil:
+    if "selftest" not in ratchet:
+        errors.append("ratchet: missing `[selftest]` section in tools/unsafe_ratchet.toml")
+    else:
+        st_ceil = ratchet["selftest"]
         for k in SELFTEST_METRICS:
             cur = selftest_measured.get(k, 0)
             limit = int(st_ceil.get(k, 0))
@@ -577,9 +681,8 @@ def check_ratchet_vs_base(
     head_tcb: set[str] | None = None,
     base_tcb: set[str] | None = None,
 ) -> list[str]:
-    """Ensure no ceiling or allowlist grew relative to `base`."""
+    """Ensure no ceiling, new subsystem, or allowlist grew relative to `base`."""
     errors: list[str] = []
-    # Production & selftest totals (only compare keys present in both schemas).
     for section in ("production", "selftest"):
         hc = head_ratchet.get(section, {})
         bc = base_ratchet.get(section, {})
@@ -596,6 +699,12 @@ def check_ratchet_vs_base(
                 errors.append(
                     f"ratchet-base: `subsystems.{sub}.{k}` ceiling raised from "
                     f"{b_subs[sub][k]} to {h_subs[sub][k]}"
+                )
+    for sub in sorted(set(h_subs) - set(b_subs)):
+        for k, v in sorted(h_subs[sub].items()):
+            if int(v) > 0:
+                errors.append(
+                    f"ratchet-base: new subsystem `subsystems.{sub}.{k}` has non-zero ceiling {v}"
                 )
     for list_key in ("s1_allowlist", "transmute_allowlist"):
         if list_key in head_ratchet and list_key in base_ratchet:
@@ -624,20 +733,21 @@ def parent_covers_deny(repo: pathlib.Path, rel: pathlib.Path) -> bool:
     """Return True if an enclosing crate root or parent module denies unsafe_code."""
     parts = rel.parts
     mod_name = rel.stem
-    outer_deny_re = re.compile(
-        rf"#\[(?:deny|forbid)\(unsafe_code\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+{re.escape(mod_name)}\s*;"
-    )
-    allow_re = re.compile(
-        rf"#\[allow\(unsafe_code\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+{re.escape(mod_name)}\s*;"
+    mod_decl_re = re.compile(
+        rf"(?P<attrs>(?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod\s+{re.escape(mod_name)}\s*;"
     )
 
     def _parent_denies(parent_file: pathlib.Path) -> bool:
         if not parent_file.exists() or parent_file == repo / rel:
             return False
         pcode = strip_comments(parent_file.read_text(encoding="utf-8"))
-        if outer_deny_re.search(pcode):
+        m = mod_decl_re.search(pcode)
+        attrs = m.group("attrs") if m else ""
+        if re.search(r"#\[(?:deny|forbid)\(unsafe_code\)\]", attrs):
             return True
-        if DENY_OR_FORBID_RE.search(pcode) and not allow_re.search(pcode):
+        if DENY_OR_FORBID_RE.search(pcode) and not re.search(
+            r"#\[allow\(unsafe_code\)\]", attrs
+        ):
             return True
         return False
 
@@ -671,13 +781,13 @@ def find_tcb_files(repo: pathlib.Path) -> set[str]:
         for path in sorted(root.rglob("*.rs")):
             rel = path.relative_to(repo)
             rel_str = rel.as_posix()
-            if rel_str.startswith("kernel/selftest/"):
+            if is_selftest_file(rel_str):
                 continue
             raw = path.read_text(encoding="utf-8")
             no_comments = strip_comments(raw)
             if file_forbids_unsafe(repo, rel, no_comments):
                 continue
-            code = strip_comments_and_strings(raw)
+            code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
             if UNSAFE_CODE_RE.search(code):
                 found.add(rel_str)
     return found
@@ -726,9 +836,10 @@ def check_zero_unsafe_deny(repo: pathlib.Path) -> list[str]:
         for path in sorted(root.rglob("*.rs")):
             rel = path.relative_to(repo)
             txt = path.read_text(encoding="utf-8")
-            code = strip_comments(txt)
-            if DENY_OR_FORBID_RE.search(code):
+            no_comments = strip_comments(txt)
+            if DENY_OR_FORBID_RE.search(no_comments):
                 continue
+            code = strip_comments_and_strings(txt)
             if UNSAFE_TOKEN_RE.search(code):
                 continue
             if parent_covers_deny(repo, rel):
@@ -768,7 +879,7 @@ def check_review_id_tags(repo: pathlib.Path) -> list[str]:
 
 
 def check_cfg_target_arch(repo: pathlib.Path) -> list[str]:
-    """Forbid `#[cfg(...target_arch...)]` in `kernel/` outside `arch/` and `selftest/`."""
+    """Forbid `cfg(target_arch)` / `cfg_attr` / `cfg!` in `kernel/` outside `arch/` and `selftest/`."""
     errors: list[str] = []
     kernel_dir = repo / "kernel"
     if not kernel_dir.exists():
@@ -777,13 +888,13 @@ def check_cfg_target_arch(repo: pathlib.Path) -> list[str]:
         rel = path.relative_to(repo)
         if len(rel.parts) >= 2 and rel.parts[1] in ("arch", "selftest"):
             continue
-        txt = path.read_text(encoding="utf-8")
-        for lineno, line in enumerate(txt.splitlines(), 1):
-            if CFG_TARGET_ARCH_RE.search(line):
-                errors.append(
-                    f"arch-cfg: `{rel.as_posix()}:{lineno}` uses `cfg(target_arch)` "
-                    "outside `kernel/arch/`"
-                )
+        no_comments = strip_comments(path.read_text(encoding="utf-8"))
+        for m in CFG_TARGET_ARCH_RE.finditer(no_comments):
+            lineno = no_comments[: m.start()].count("\n") + 1
+            errors.append(
+                f"arch-cfg: `{rel.as_posix()}:{lineno}` uses `cfg(target_arch)` "
+                "outside `kernel/arch/`"
+            )
     return errors
 
 
@@ -796,12 +907,14 @@ def find_transmute_fn_sites(repo: pathlib.Path) -> set[str]:
     for path in sorted(kernel_dir.rglob("*.rs")):
         rel = path.relative_to(repo)
         rel_str = rel.as_posix()
-        if rel_str == "kernel/ke/seh.rs" or (
-            len(rel.parts) >= 2 and rel.parts[1] == "selftest"
-        ):
+        if rel_str == "kernel/ke/seh.rs" or is_selftest_file(rel_str):
             continue
         raw = path.read_text(encoding="utf-8")
         code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+        fn_spans = [
+            (m.group("name"), brace, body_end)
+            for m, _args, brace, body_end in iter_fn_defs(code)
+        ]
         for m in TRANSMUTE_RE.finditer(code):
             start = m.start()
             bdepth = 0
@@ -828,9 +941,13 @@ def find_transmute_fn_sites(repo: pathlib.Path) -> set[str]:
             stmt = code[start:end]
             if NON_FN_TRANSMUTE_RE.search(stmt):
                 continue
-            fn_name = "<module>"
-            for fm in FN_HEAD_RE.finditer(code, 0, m.start()):
-                fn_name = fm.group("name")
+            # Attribute to the innermost enclosing function span.
+            enclosing = [
+                (body_end - brace, name)
+                for name, brace, body_end in fn_spans
+                if brace <= m.start() <= body_end
+            ]
+            fn_name = min(enclosing)[1] if enclosing else "<module>"
             found.add(f"{rel_str}::{fn_name}")
     return found
 
@@ -861,7 +978,8 @@ def find_s1_candidates(repo: pathlib.Path) -> set[str]:
         return found
     for path in sorted(kernel_dir.rglob("*.rs")):
         rel = path.relative_to(repo)
-        if len(rel.parts) >= 2 and rel.parts[1] == "selftest":
+        rel_str = rel.as_posix()
+        if is_selftest_file(rel_str):
             continue
         raw = path.read_text(encoding="utf-8")
         code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
@@ -875,7 +993,7 @@ def find_s1_candidates(repo: pathlib.Path) -> set[str]:
                 continue
             ubody = "\n".join(ublocks)
             for name, ty in split_params(args):
-                if name.startswith("_"):
+                if name == "_":
                     continue
                 if RAW_PTR_TYPE_RE.search(ty):
                     cleaned = re.sub(
@@ -885,15 +1003,16 @@ def find_s1_candidates(repo: pathlib.Path) -> set[str]:
                     )
                     cleaned = re.sub(rf"\b{re.escape(name)}\s+as\s+usize\b", "", cleaned)
                     if re.search(rf"\b{re.escape(name)}\b", cleaned):
-                        found.add(f"{rel.as_posix()}::{fn_name}")
+                        found.add(f"{rel_str}::{fn_name}")
                         break
                 elif re.match(r"^(?:usize|u64)$", ty):
                     if re.search(
-                        rf"(?:with_exposed_provenance|without_provenance)[^\n;]*\b{re.escape(name)}\b"
+                        rf"(?:with_exposed_provenance|without_provenance)[^;]*\b{re.escape(name)}\b"
                         rf"|\b{re.escape(name)}\s+as\s+\*(?:const|mut)\b",
                         body,
+                        re.DOTALL,
                     ):
-                        found.add(f"{rel.as_posix()}::{fn_name}")
+                        found.add(f"{rel_str}::{fn_name}")
                         break
     return found
 
@@ -991,9 +1110,13 @@ def run_all_checks(
         errors.append(f"tcb-manifest: missing `{tcb_file.as_posix()}`")
     if base_ref:
         base_toml_txt = _git_show(repo, base_ref, "tools/unsafe_ratchet.toml")
-        base_tcb_txt = _git_show(repo, base_ref, "tools/unsafe_tcb.txt")
-        if base_toml_txt is not None:
+        if base_toml_txt is None:
+            errors.append(
+                f"ratchet-base: could not read `tools/unsafe_ratchet.toml` at `{base_ref}`"
+            )
+        else:
             base_ratchet = tomllib.loads(base_toml_txt)
+            base_tcb_txt = _git_show(repo, base_ref, "tools/unsafe_tcb.txt")
             base_tcb = (
                 load_tcb_manifest_text(base_tcb_txt)
                 if base_tcb_txt is not None

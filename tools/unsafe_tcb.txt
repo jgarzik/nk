@@ -17,7 +17,6 @@ kernel/arch/aarch64/mod.rs
 kernel/arch/aarch64/pci.rs
 kernel/arch/aarch64/platform.rs
 kernel/arch/aarch64/seh.rs
-kernel/arch/aarch64/seh_test.rs
 kernel/arch/aarch64/smp.rs
 kernel/arch/aarch64/switch.rs
 kernel/arch/aarch64/trap.rs
@@ -33,7 +32,6 @@ kernel/arch/x86_64/ioapic.rs
 kernel/arch/x86_64/mod.rs
 kernel/arch/x86_64/pci.rs
 kernel/arch/x86_64/seh.rs
-kernel/arch/x86_64/seh_test.rs
 kernel/arch/x86_64/smp.rs
 kernel/arch/x86_64/switch.rs
 kernel/arch/x86_64/trap.rs
@@ -103,7 +101,6 @@ kernel/fsrtl/volume.rs
 kernel/hal/acpi.rs
 kernel/hal/bus.rs
 kernel/hal/description.rs
-kernel/hal/dispatch.rs
 kernel/hal/dma.rs
 kernel/hal/fatal.rs
 kernel/hal/interrupt.rs
@@ -152,7 +149,6 @@ kernel/io/zwfile.rs
 kernel/kd/debugger.rs
 kernel/kd/fbcon.rs
 kernel/kd/mod.rs
-kernel/kd/variables.rs
 kernel/ke/apc.rs
 kernel/ke/bugcheck.rs
 kernel/ke/dpc.rs
@@ -272,11 +268,8 @@ kernel/svc/capture.rs
 kernel/svc/mod.rs
 kernel/svc/pod.rs
 kernel/svc/shadow.rs
-kernel/test.rs
-kernel/testhooks/mod.rs
 kernel/tm/mod.rs
 kernel/whea/mod.rs
 lib/ke/lib.rs
-lib/ke/sched.rs
 lib/mm/heap.rs
 lib/ob/descriptors.rs
