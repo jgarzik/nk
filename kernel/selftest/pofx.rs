@@ -572,6 +572,16 @@ fn active_idle() -> Result<u32, &'static str> {
                 if device.parts() != [(1, true), (1, true)] {
                     return Err("concurrent async/sync transitions did not settle both components");
                 }
+                // Wait for the async worker from the previous subtest to drop
+                // its own `ServingPin` before the synchronous SEH-unwind check
+                // inspects `fx.serving == 0`.
+                let delay: i64 = -10_000; // 1 ms relative
+                for _ in 0..500 {
+                    if fx::test_state(handle).serving == 0 {
+                        break;
+                    }
+                    let _ = crate::ke::wait::KeDelayExecutionThread(0, 0, &raw const delay);
+                }
             }
             // Raising out of `ComponentActiveConditionCallback` must still drop
             // `ServingPin` on SEH unwind so `fx.serving` returns to 0 and
