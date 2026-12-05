@@ -150,6 +150,7 @@ unsafe extern "C" fn open_or_close(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTST
 /// once, or marked pending first.
 const GONE: u32 = ctl_code(0x22, 0x810, METHOD_BUFFERED, 0);
 const GONE_PENDED: u32 = ctl_code(0x22, 0x811, METHOD_BUFFERED, 0);
+const REWRITE_TARGET: u32 = ctl_code(0x22, 0x812, METHOD_BUFFERED, 0);
 
 /// # Safety
 /// Called as a dispatch routine for a read, write or control request.
@@ -157,19 +158,40 @@ unsafe extern "C" fn serve(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
     SERVED.fetch_add(1, Ordering::AcqRel);
     // SAFETY: a live IRP being dispatched; a buffered request's system
     // buffer is as long as the output asked for.
-    unsafe {
-        let location = (*irp).CurrentStackLocation;
-        let code = match (*location).MajorFunction {
-            IRP_MJ_DEVICE_CONTROL => (*location).Parameters[2] as u32,
+    let (location, code, wanted) = unsafe {
+        let loc = (*irp).CurrentStackLocation;
+        let c = match (*loc).MajorFunction {
+            IRP_MJ_DEVICE_CONTROL => (*loc).Parameters[2] as u32,
             _ => 0,
         };
-        if code != GONE && code != GONE_PENDED {
-            return succeed(irp);
+        (loc, c, (*loc).Parameters[0] as usize)
+    };
+    if code == REWRITE_TARGET {
+        // SAFETY: `irp` is a live buffered IRP; overwrite `UserBuffer` and
+        // `UserIosb` to decoy addresses before completion.
+        unsafe {
+            (*irp).SystemBuffer.cast::<u8>().write_bytes(0xA5, wanted);
+            (*irp).UserBuffer = (*irp).UserBuffer.cast::<u8>().wrapping_add(0x1000).cast();
+            if !(*irp).UserIosb.is_null()
+                && ((*irp).UserIosb.addr() as u64) < user::USER_PROBE_ADDRESS
+            {
+                (*irp).UserIosb = (*irp).UserIosb.cast::<u8>().wrapping_add(0x1000).cast();
+            }
+            (*irp).IoStatus.Status = STATUS_SUCCESS;
+            (*irp).IoStatus.Information = wanted;
+            irp::IofCompleteRequest(irp, 0);
         }
-        // What another thread of the requestor's process may do while
-        // its request is served.
-        user::unmap_pages(USER_OUTPUT, 1);
-        let wanted = (*location).Parameters[0] as usize;
+        return STATUS_SUCCESS;
+    }
+    if code != GONE && code != GONE_PENDED {
+        // SAFETY: `irp` is live.
+        return unsafe { succeed(irp) };
+    }
+    // What another thread of the requestor's process may do while
+    // its request is served.
+    user::unmap_pages(USER_OUTPUT, 1);
+    // SAFETY: `irp` is a live buffered IRP.
+    unsafe {
         (*irp).SystemBuffer.cast::<u8>().write_bytes(0x5A, wanted);
         (*irp).IoStatus.Status = STATUS_SUCCESS;
         (*irp).IoStatus.Information = wanted;
@@ -180,8 +202,8 @@ unsafe extern "C" fn serve(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
             return STATUS_PENDING;
         }
         irp::IofCompleteRequest(irp, 0);
-        STATUS_SUCCESS
     }
+    STATUS_SUCCESS
 }
 
 /// Make the driver and its device, run `test`, and take both down.
@@ -501,13 +523,9 @@ fn firmware_buffer() -> Result<u32, &'static str> {
 /// requests made.
 fn copy_out_fault() -> Result<u32, &'static str> {
     let handle = open_for(0x1F_01FF, false)?;
+    let out_ptr: *mut u8 = core::ptr::with_exposed_provenance_mut(USER_OUTPUT as usize);
     // SAFETY: user-mode VA mapped below per iteration.
-    let output = unsafe {
-        file::Buffer::from_raw(
-            core::ptr::with_exposed_provenance_mut(USER_OUTPUT as usize),
-            8,
-        )
-    };
+    let output = unsafe { file::Buffer::from_raw(out_ptr, 8) };
     let mut results = [Err(IoError::NoMemory); 2];
     for (result, code) in results.iter_mut().zip([GONE, GONE_PENDED]) {
         if user::map_pages(USER_OUTPUT, 1).is_err() {
@@ -544,7 +562,101 @@ fn copy_out_fault() -> Result<u32, &'static str> {
     if results[1] != came_back(STATUS_ACCESS_VIOLATION) {
         return Err("a pended request whose results could not be copied did not end as the fault");
     }
-    Ok(2)
+
+    // Driver tampering with `IRP.UserBuffer` or `IRP.UserIosb` during dispatch
+    // must not redirect NK's completion copy-out away from the probed caller targets.
+    if user::map_pages(USER_OUTPUT, 2).is_err() {
+        return Err("cannot map two user pages for tamper check");
+    }
+    let tamper_res = (|| -> Result<(), &'static str> {
+        let h = open_for(0x1F_01FF, false)?;
+        let out_r = user::UserRange::from_allocation(USER_OUTPUT, 8).ok_or("out_r invalid")?;
+        let decoy_r =
+            user::UserRange::from_allocation(USER_OUTPUT + 0x1000, 8).ok_or("decoy_r invalid")?;
+        let iosb_r = user::UserRange::from_allocation(
+            USER_OUTPUT + 0x0080,
+            size_of::<nk_ntabi::io::IO_STATUS_BLOCK>(),
+        )
+        .ok_or("iosb_r invalid")?;
+        let decoy_iosb_r = user::UserRange::from_allocation(
+            USER_OUTPUT + 0x1080,
+            size_of::<nk_ntabi::io::IO_STATUS_BLOCK>(),
+        )
+        .ok_or("decoy_iosb_r invalid")?;
+        let zeros = [0u8; 8];
+        let _ = user::copy_to_user(out_r, &zeros);
+        let _ = user::copy_to_user(decoy_r, &zeros);
+
+        // 1. Synchronous buffered IOCTL where driver overwrites `UserBuffer`.
+        let r_sync = file::user_control(
+            h,
+            IRP_MJ_DEVICE_CONTROL,
+            REWRITE_TARGET,
+            file::Buffer::NONE,
+            output,
+        );
+        let mut got_out = [0u8; 8];
+        let mut got_decoy = [0u8; 8];
+        let _ = user::copy_from_user(&mut got_out, out_r);
+        let _ = user::copy_from_user(&mut got_decoy, decoy_r);
+        if r_sync != came_back(STATUS_SUCCESS) || got_out != [0xA5; 8] || got_decoy != [0u8; 8] {
+            file::close(h);
+            return Err("sync completion followed driver-rewritten IRP.UserBuffer");
+        }
+
+        // 2. Asynchronous buffered IOCTL where driver overwrites both `UserBuffer` and `UserIosb`.
+        let _ = user::copy_to_user(out_r, &zeros);
+        let _ = user::copy_to_user(decoy_r, &zeros);
+        let pending_iosb = [0xFFu8; size_of::<nk_ntabi::io::IO_STATUS_BLOCK>()];
+        let _ = user::copy_to_user(iosb_r, &pending_iosb);
+        let _ = user::copy_to_user(decoy_iosb_r, &pending_iosb);
+        let user_rq = crate::svc::capture::Requestor::user();
+        let (fref, granted) =
+            file::reference_file_for_io(h, &user_rq, file::control_needs(REWRITE_TARGET)).map_err(
+                |_| {
+                    file::close(h);
+                    "reference_file_for_io failed"
+                },
+            )?;
+        // SAFETY: `USER_OUTPUT` and `USER_OUTPUT + 0x80` are mapped user pages.
+        let r_async = unsafe {
+            file::control_referenced_async(
+                fref,
+                granted,
+                IRP_MJ_DEVICE_CONTROL,
+                REWRITE_TARGET,
+                file::Buffer::NONE,
+                output,
+                &user_rq,
+                file::AsyncCompletion {
+                    event_handle: None,
+                    apc_routine: 0,
+                    apc_context: 0,
+                    iosb: out_ptr.wrapping_add(0x0080).cast(),
+                },
+            )
+        };
+        file::close(h);
+        let _ = user::copy_from_user(&mut got_out, out_r);
+        let _ = user::copy_from_user(&mut got_decoy, decoy_r);
+        let mut got_iosb = [0u8; size_of::<nk_ntabi::io::IO_STATUS_BLOCK>()];
+        let mut got_decoy_iosb = [0u8; size_of::<nk_ntabi::io::IO_STATUS_BLOCK>()];
+        let _ = user::copy_from_user(&mut got_iosb, iosb_r);
+        let _ = user::copy_from_user(&mut got_decoy_iosb, decoy_iosb_r);
+        if r_async != Ok(STATUS_SUCCESS)
+            || got_out != [0xA5; 8]
+            || got_decoy != [0u8; 8]
+            || got_iosb == pending_iosb
+            || got_decoy_iosb != pending_iosb
+        {
+            return Err("async completion followed driver-rewritten UserBuffer or UserIosb");
+        }
+        Ok(())
+    })();
+    user::unmap_pages(USER_OUTPUT, 2);
+    SERVED.store(0, Ordering::Release);
+    tamper_res?;
+    Ok(4)
 }
 
 /// A driver may pend a create request and complete it later. The open

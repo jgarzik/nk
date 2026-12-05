@@ -704,12 +704,12 @@ mod embedded_tests {
                 irp::requestor_keeps(t_irp);
                 irp::set_requestor_room(t_irp, sys_buf.len());
                 (*t_irp).RequestorMode = USER_MODE;
-                irp::bind_current_thread(t_irp);
-                irp::enroll_sync_irp(t_irp, 0, true);
                 (*t_irp).Flags = nk_ntabi::io::IRP_BUFFERED_IO | nk_ntabi::io::IRP_INPUT_OPERATION;
                 (*t_irp).SystemBuffer = sys_buf.as_mut_ptr().cast();
                 (*t_irp).UserBuffer = core::ptr::with_exposed_provenance_mut(0x1_0000);
                 (*t_irp).UserIosb = &raw mut iosb;
+                irp::bind_current_thread(t_irp);
+                irp::enroll_sync_irp(t_irp, 0, true);
                 (*t_irp).IoStatus.Status = STATUS_SUCCESS;
                 (*t_irp).IoStatus.Information = sys_buf.len();
                 // Simulate a filter driver setting RequestorMode to KernelMode:
