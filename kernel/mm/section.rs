@@ -21,12 +21,12 @@
 //! dropped; what becomes unused under the lock is put on a list and
 //! freed by [`reap`].
 
-use super::pfn::{self, Guard};
+use super::pfn::{self, Guard, PfnLock};
 use super::{PAGE_SIZE, pool};
 use crate::ob::object::{self, ObRef, SECTION_TYPE};
-use core::cell::Cell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
+use nk_ke::{LockedCell, PeekPtr};
 use nk_mm::pte::Proto;
 use nk_mm::section::{self as rule, SUBSECTION_PAGES, flag};
 use nk_ntabi::io::{FILE_OBJECT, SECTION_OBJECT_POINTERS};
@@ -46,15 +46,15 @@ pub struct Subsection {
     /// The file page its first prototype PTE describes.
     pub first_page: u64,
     /// Views mapping it, and read-aheads using it.
-    pub views: Cell<u32>,
+    pub views: LockedCell<u32, PfnLock>,
     /// Its pages that are in memory.
-    pub resident: Cell<u32>,
+    pub resident: LockedCell<u32, PfnLock>,
     /// Its pages currently swapped out to a disk paging file (`Proto::Pagefile`).
-    pub swapped: Cell<u32>,
+    pub swapped: LockedCell<u32, PfnLock>,
     /// The system-cache view that maps it, or 0.
-    pub view_va: Cell<u64>,
-    next: AtomicPtr<Subsection>,
-    pub protos: [AtomicU64; SUBSECTION_PAGES],
+    pub view_va: LockedCell<u64, PfnLock>,
+    next: LockedCell<*mut Subsection, PfnLock>,
+    pub protos: [LockedCell<u64, PfnLock>; SUBSECTION_PAGES],
 }
 
 /// A file's data control area.
@@ -64,22 +64,22 @@ pub struct ControlArea {
     /// Referenced while the control area lives.
     pub file: *mut FILE_OBJECT,
     /// Bytes the section covers.
-    pub size: Cell<u64>,
+    pub size: LockedCell<u64, PfnLock>,
     /// One subsection pointer per 256 KiB, null where none is made.
-    dir: Cell<*mut *mut Subsection>,
-    dir_len: Cell<usize>,
-    pub section_refs: Cell<u64>,
+    dir: LockedCell<*mut *mut Subsection, PfnLock>,
+    dir_len: LockedCell<usize, PfnLock>,
+    pub section_refs: LockedCell<u64, PfnLock>,
     /// Frames holding the file's pages.
-    pub pfn_refs: Cell<u64>,
-    pub mapped_views: Cell<u64>,
-    pub user_refs: Cell<u64>,
-    pub cache_views: Cell<u64>,
-    pub writable_user_refs: Cell<u64>,
+    pub pfn_refs: LockedCell<u64, PfnLock>,
+    pub mapped_views: LockedCell<u64, PfnLock>,
+    pub user_refs: LockedCell<u64, PfnLock>,
+    pub cache_views: LockedCell<u64, PfnLock>,
+    pub writable_user_refs: LockedCell<u64, PfnLock>,
     /// Starts at 1, as Windows' does; one more per locked page.
-    pub locked_pages: Cell<u64>,
-    pub flushes: Cell<u64>,
-    pub flags: Cell<u32>,
-    next: AtomicPtr<ControlArea>,
+    pub locked_pages: LockedCell<u64, PfnLock>,
+    pub flushes: LockedCell<u64, PfnLock>,
+    pub flags: LockedCell<u32, PfnLock>,
+    next: LockedCell<*mut ControlArea, PfnLock>,
 }
 
 /// A file's image control area (`SECTION_OBJECT_POINTERS->ImageSectionObject`),
@@ -92,13 +92,13 @@ pub struct ImageControlArea {
     /// Referenced while the image control area lives (dereferenced in [`reap`]).
     pub file: *mut FILE_OBJECT,
     /// Live `SECTION_TYPE` objects referencing this image control area.
-    pub section_refs: Cell<u64>,
+    pub section_refs: LockedCell<u64, PfnLock>,
     /// Active mapped user views of this image section.
-    pub mapped_views: Cell<u64>,
+    pub mapped_views: LockedCell<u64, PfnLock>,
     /// Shared `ImageBacking` pointer from `Arc::into_raw` (owned by this block).
     backing: *const super::view::ImageBacking,
-    pub flags: Cell<u32>,
-    next: AtomicPtr<ImageControlArea>,
+    pub flags: LockedCell<u32, PfnLock>,
+    next: LockedCell<*mut ImageControlArea, PfnLock>,
 }
 
 /// The body of a section object (`_SECTION`'s place).
@@ -106,6 +106,7 @@ pub struct ImageControlArea {
 pub struct Section {
     ca: *mut ControlArea,
     ica: *mut ImageControlArea,
+    // ATOMIC(debt(Rank::Pfn)): section byte size duplicated beside ControlArea/Section
     size: AtomicU64,
     ext: Option<alloc::boxed::Box<super::view::UserSection>>,
 }
@@ -187,39 +188,39 @@ impl Clone for SectionRef {
 
 impl ControlArea {
     /// The subsection for 256 KiB index `index`, if made.
-    pub fn subsection(&self, _: &Guard, index: usize) -> *mut Subsection {
-        if index >= self.dir_len.get() {
+    pub fn subsection(&self, g: &Guard, index: usize) -> *mut Subsection {
+        if index >= self.dir_len.read(g) {
             return core::ptr::null_mut();
         }
         // SAFETY: the directory holds `dir_len` entries; the lock guards
         // them.
-        unsafe { self.dir.get().add(index).read() }
+        unsafe { self.dir.read(g).add(index).read() }
     }
 
-    fn set_subsection(&self, _: &Guard, index: usize, ss: *mut Subsection) {
+    fn set_subsection(&self, g: &mut Guard, index: usize, ss: *mut Subsection) {
         // SAFETY: as in `subsection`; callers pass an index below the length.
-        unsafe { self.dir.get().add(index).write(ss) };
+        unsafe { self.dir.read(g).add(index).write(ss) };
     }
 
     /// Whether the cache manager alone writes its pages.
-    pub fn no_write(&self) -> bool {
-        self.flags.get() & flag::NO_MODIFIED_WRITING != 0
+    pub fn no_write(&self, g: &Guard) -> bool {
+        self.flags.read(g) & flag::NO_MODIFIED_WRITING != 0
     }
 
     /// True if this control area backs an anonymous pagefile section
     /// (neither a data-file nor an image section).
-    pub fn is_pagefile(&self) -> bool {
-        (self.flags.get() & (flag::FILE | flag::IMAGE)) == 0
+    pub fn is_pagefile(&self, g: &Guard) -> bool {
+        (self.flags.read(g) & (flag::FILE | flag::IMAGE)) == 0
     }
 
     /// The counts the truncate and purge rules read.
-    pub fn counts(&self) -> rule::Counts {
+    pub fn counts(&self, g: &Guard) -> rule::Counts {
         rule::Counts {
-            flags: self.flags.get(),
-            locked_pages: self.locked_pages.get(),
-            user_references: self.user_refs.get(),
-            mapped_views: self.mapped_views.get(),
-            size: self.size.get(),
+            flags: self.flags.read(g),
+            locked_pages: self.locked_pages.read(g),
+            user_references: self.user_refs.read(g),
+            mapped_views: self.mapped_views.read(g),
+            size: self.size.read(g),
         }
     }
 }
@@ -242,23 +243,30 @@ fn free(block: *mut u8) {
 
 /// Grow `ca` to `size` bytes with the directory `dir` (of `len`
 /// entries) made beforehand. Returns the directory now unused, to free.
-fn grow(g: &Guard, ca: &ControlArea, size: u64, dir: *mut *mut Subsection, len: usize) -> *mut u8 {
-    if size <= ca.size.get() {
+fn grow(
+    g: &mut Guard,
+    ca: &ControlArea,
+    size: u64,
+    dir: *mut *mut Subsection,
+    len: usize,
+) -> *mut u8 {
+    if size <= ca.size.read(g) {
         return dir.cast();
     }
-    let old = ca.dir.get();
-    if len > ca.dir_len.get() {
-        for i in 0..ca.dir_len.get() {
+    let old = ca.dir.read(g);
+    let old_len = ca.dir_len.read(g);
+    if len > old_len {
+        for i in 0..old_len {
             // SAFETY: both directories hold the entries indexed; the new
             // one is the caller's, not yet shared.
             unsafe { dir.add(i).write(ca.subsection(g, i)) };
         }
-        ca.dir.set(dir);
-        ca.dir_len.set(len);
-        ca.size.set(size);
+        ca.dir.set(g, dir);
+        ca.dir_len.set(g, len);
+        ca.size.set(g, size);
         return old.cast();
     }
-    ca.size.set(size);
+    ca.size.set(g, size);
     dir.cast()
 }
 
@@ -295,13 +303,13 @@ pub(super) fn create_backing_control_area(
     unsafe {
         (&raw mut (*fresh).sop).write(core::ptr::null_mut());
         (&raw mut (*fresh).file).write(core::ptr::null_mut());
-        let ca = &*fresh;
-        ca.size.set(size);
-        ca.dir.set(dir);
-        ca.dir_len.set(len);
-        ca.section_refs.set(1);
-        ca.locked_pages.set(1);
-        ca.flags.set(flags | flag::NO_MODIFIED_WRITING);
+        let ca = &mut *fresh;
+        *ca.size.get_mut_unshared() = size;
+        *ca.dir.get_mut_unshared() = dir;
+        *ca.dir_len.get_mut_unshared() = len;
+        *ca.section_refs.get_mut_unshared() = 1;
+        *ca.locked_pages.get_mut_unshared() = 1;
+        *ca.flags.get_mut_unshared() = flags | flag::NO_MODIFIED_WRITING;
     }
     Ok(fresh)
 }
@@ -310,10 +318,10 @@ pub(super) fn create_backing_control_area(
 /// entries, allocating outside `pfn::lock()` and swapping atomically under it.
 pub(super) fn ensure_dir_capacity(ca_ptr: *mut ControlArea, needed: usize) -> Result<(), NTSTATUS> {
     {
-        let _g = pfn::lock();
+        let g = pfn::lock();
         // SAFETY: caller owns a live reference to `ca_ptr`.
         let ca = unsafe { &*ca_ptr };
-        if ca.dir_len.get() >= needed {
+        if ca.dir_len.read(&g) >= needed {
             return Ok(());
         }
     }
@@ -326,17 +334,18 @@ pub(super) fn ensure_dir_capacity(ca_ptr: *mut ControlArea, needed: usize) -> Re
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     let unused = {
-        let g = pfn::lock();
+        let mut g = pfn::lock();
         // SAFETY: caller owns a live reference to `ca_ptr`.
         let ca = unsafe { &*ca_ptr };
-        if new_len > ca.dir_len.get() {
-            let old = ca.dir.get();
-            for i in 0..ca.dir_len.get() {
+        let old_len = ca.dir_len.read(&g);
+        if new_len > old_len {
+            let old = ca.dir.read(&g);
+            for i in 0..old_len {
                 // SAFETY: both directories cover `0..ca.dir_len`.
                 unsafe { new_dir.add(i).write(ca.subsection(&g, i)) };
             }
-            ca.dir.set(new_dir);
-            ca.dir_len.set(new_len);
+            ca.dir.set(&mut g, new_dir);
+            ca.dir_len.set(&mut g, new_len);
             old.cast::<u8>()
         } else {
             new_dir.cast::<u8>()
@@ -349,11 +358,11 @@ pub(super) fn ensure_dir_capacity(ca_ptr: *mut ControlArea, needed: usize) -> Re
 /// Record a larger logical byte size on a backing `ControlArea` in O(1)
 /// (subsection directory slots grow lazily on fault via [`ensure_dir_capacity`]).
 pub(super) fn grow_backing_size(ca_ptr: *mut ControlArea, new_size: u64) {
-    let _g = pfn::lock();
+    let mut g = pfn::lock();
     // SAFETY: caller owns a live reference to `ca_ptr`.
     let ca = unsafe { &*ca_ptr };
-    if new_size > ca.size.get() {
-        ca.size.set(new_size);
+    if new_size > ca.size.read(&g) {
+        ca.size.set(&mut g, new_size);
     }
 }
 
@@ -374,7 +383,7 @@ pub(super) fn purge_backing_control_area(ca_ptr: *mut ControlArea) {
             let mut g = pfn::lock();
             // SAFETY: caller owns the final backing reference to `ca_ptr`.
             let ca = unsafe { &*ca_ptr };
-            let dir_len = ca.dir_len.get();
+            let dir_len = ca.dir_len.read(&g);
             let start_ss = resume_ss;
             let mut finished = true;
             'outer: for idx in start_ss..dir_len {
@@ -386,11 +395,11 @@ pub(super) fn purge_backing_control_area(ca_ptr: *mut ControlArea) {
                 let ss = unsafe { &*ss_ptr };
                 // Pin `ss` across the `protos` scan so `page_left` cannot
                 // unlink or enqueue `ss` for reaping while we still iterate it.
-                ss.views.set(ss.views.get() + 1);
+                ss.views.update(&mut g, |v| v + 1);
                 let ss_original = Proto::Subsection(ss_ptr.addr() as u64).encode();
                 let mut hit_batch_limit = false;
                 for proto in &ss.protos {
-                    match Proto::decode(proto.load(Ordering::Relaxed)) {
+                    match Proto::decode(proto.read(&g)) {
                         Proto::Transition(frame) => {
                             let loc = pfn::frames(&mut g).db.get(frame).location();
                             let listed = matches!(
@@ -402,8 +411,8 @@ pub(super) fn purge_backing_control_area(ca_ptr: *mut ControlArea) {
                             );
                             if listed && let Ok((_, orig)) = pfn::frames(&mut g).db.release(frame) {
                                 pfn::give_back_released(&mut g, frame);
-                                proto.store(orig, Ordering::Relaxed);
-                                page_left(&g, ss);
+                                proto.set(&mut g, orig);
+                                page_left(&mut g, ss);
                             }
                         }
                         Proto::Pagefile {
@@ -416,23 +425,23 @@ pub(super) fn purge_backing_control_area(ca_ptr: *mut ControlArea) {
                                 hit_batch_limit = true;
                                 break;
                             }
-                            proto.store(ss_original, Ordering::Relaxed);
-                            ss.swapped.set(ss.swapped.get().saturating_sub(1));
+                            proto.set(&mut g, ss_original);
+                            ss.swapped.update(&mut g, |s| s.saturating_sub(1));
                             batch[nbatch] = (pf_index, page_offset);
                             nbatch += 1;
                         }
                         _ => {}
                     }
                 }
-                ss.views.set(ss.views.get() - 1);
-                unused_subsection(&g, ss);
+                ss.views.update(&mut g, |v| v - 1);
+                unused_subsection(&mut g, ss);
                 if hit_batch_limit {
                     break 'outer;
                 }
             }
             if finished {
-                ca.section_refs.set(ca.section_refs.get().saturating_sub(1));
-                check(&g, ca);
+                ca.section_refs.update(&mut g, |r| r.saturating_sub(1));
+                check(&mut g, ca);
             }
             finished
         };
@@ -481,33 +490,34 @@ pub fn attach_data_section(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     let (ca, unused) = {
-        let g = pfn::lock();
+        let mut g = pfn::lock();
         // SAFETY: the lock guards the pointer; the file system's block
         // lives as long as the file object.
         let existing = unsafe { (*sop).DataSectionObject }.cast::<ControlArea>();
         if existing.is_null() {
             // SAFETY: the fresh block is ours, zeroed, of the right size;
             // every field is valid zeroed.
-            unsafe {
+            let ca = unsafe {
                 (&raw mut (*fresh).sop).write(sop);
                 (&raw mut (*fresh).file).write(file);
                 object::reference(file.cast());
-                let ca = &*fresh;
-                ca.size.set(size);
-                ca.dir.set(dir);
-                ca.dir_len.set(len);
-                ca.section_refs.set(1);
-                ca.locked_pages.set(1);
-                ca.flags.set(flag::FILE);
-                (*sop).DataSectionObject = fresh.cast();
-            }
+                &*fresh
+            };
+            ca.size.set(&mut g, size);
+            ca.dir.set(&mut g, dir);
+            ca.dir_len.set(&mut g, len);
+            ca.section_refs.set(&mut g, 1);
+            ca.locked_pages.set(&mut g, 1);
+            ca.flags.set(&mut g, flag::FILE);
+            // SAFETY: `sop` is live and `DataSectionObject` is guarded by `pfn::PFN`.
+            unsafe { (*sop).DataSectionObject = fresh.cast() };
             (fresh, [core::ptr::null_mut(), core::ptr::null_mut()])
         } else {
             // SAFETY: a live control area: the pointer is cleared under
             // this lock before one is freed.
             let ca = unsafe { &*existing };
-            ca.section_refs.set(ca.section_refs.get() + 1);
-            let dir = grow(&g, ca, size, dir, len);
+            ca.section_refs.update(&mut g, |r| r + 1);
+            let dir = grow(&mut g, ca, size, dir, len);
             (existing, [fresh.cast(), dir])
         }
     };
@@ -532,13 +542,11 @@ pub fn create_cache_manager_section(
         ext: None,
     }) else {
         {
-            let g = pfn::lock();
+            let mut g = pfn::lock();
             // SAFETY: `ca.section_refs` was incremented by `attach_data_section`.
             let ca_ref = unsafe { &*ca };
-            ca_ref
-                .section_refs
-                .set(ca_ref.section_refs.get().saturating_sub(1));
-            let _ = check(&g, ca_ref);
+            ca_ref.section_refs.update(&mut g, |r| r.saturating_sub(1));
+            let _ = check(&mut g, ca_ref);
         }
         reap();
         return Err(STATUS_INSUFFICIENT_RESOURCES);
@@ -559,14 +567,14 @@ pub fn existing_section(file: *mut FILE_OBJECT) -> Option<Result<SectionRef, NTS
         return None;
     }
     let (ca, size) = {
-        let _g = pfn::lock();
+        let mut g = pfn::lock();
         // SAFETY: the lock guards the pointer; a control area it names
         // is live under the lock.
         let ca = unsafe { (*sop).DataSectionObject }.cast::<ControlArea>();
         // SAFETY: as above.
         let live = unsafe { ca.as_ref() }?;
-        live.section_refs.set(live.section_refs.get() + 1);
-        (ca, live.size.get())
+        live.section_refs.update(&mut g, |r| r + 1);
+        (ca, live.size.read(&g))
     };
     let Some(section) = object::create_typed(Section {
         ca,
@@ -574,11 +582,11 @@ pub fn existing_section(file: *mut FILE_OBJECT) -> Option<Result<SectionRef, NTS
         size: AtomicU64::new(size),
         ext: None,
     }) else {
-        let _g = pfn::lock();
+        let mut g = pfn::lock();
         // SAFETY: `ca` is pinned by the `section_refs` increment taken above.
         unsafe {
             let live = &*ca;
-            live.section_refs.set(live.section_refs.get() - 1);
+            live.section_refs.update(&mut g, |r| r - 1);
         }
         return Some(Err(STATUS_INSUFFICIENT_RESOURCES));
     };
@@ -648,7 +656,7 @@ pub(super) unsafe fn reuse_image_section(
     if sop.is_null() {
         return None;
     }
-    let _g = pfn::lock();
+    let mut g = pfn::lock();
     // SAFETY: guarded by `pfn::PFN`.
     let existing = unsafe { (*sop).ImageSectionObject }.cast::<ImageControlArea>();
     if existing.is_null() {
@@ -656,10 +664,10 @@ pub(super) unsafe fn reuse_image_section(
     }
     // SAFETY: live under `pfn::PFN`.
     let ica = unsafe { &*existing };
-    if ica.flags.get() & flag::BEING_DELETED != 0 {
+    if ica.flags.read(&g) & flag::BEING_DELETED != 0 {
         return None;
     }
-    ica.section_refs.set(ica.section_refs.get() + 1);
+    ica.section_refs.update(&mut g, |r| r + 1);
     // SAFETY: `ica.backing` holds a live `Arc` count while `ica` is live.
     let arc = unsafe {
         alloc::sync::Arc::increment_strong_count(ica.backing);
@@ -696,29 +704,30 @@ pub(super) unsafe fn attach_image_section(
     }
     let mut unused_block: *mut u8 = core::ptr::null_mut();
     let result = {
-        let _g = pfn::lock();
+        let mut g = pfn::lock();
         // SAFETY: guarded by `pfn::PFN`.
         let existing = unsafe { (*sop).ImageSectionObject }.cast::<ImageControlArea>();
         if existing.is_null() {
             let raw_backing = alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&backing));
             // SAFETY: `fresh` is exclusively ours until published in `sop`.
-            unsafe {
+            let ica = unsafe {
                 (&raw mut (*fresh).sop).write(sop);
                 (&raw mut (*fresh).file).write(file);
                 object::reference(file.cast());
-                let ica = &*fresh;
-                ica.section_refs.set(1);
-                ica.mapped_views.set(0);
                 (&raw mut (*fresh).backing).write(raw_backing);
-                ica.flags.set(flag::IMAGE);
-                (*sop).ImageSectionObject = fresh.cast();
-            }
+                &*fresh
+            };
+            ica.section_refs.set(&mut g, 1);
+            ica.mapped_views.set(&mut g, 0);
+            ica.flags.set(&mut g, flag::IMAGE);
+            // SAFETY: `sop` is live and `ImageSectionObject` is guarded by `pfn::PFN`.
+            unsafe { (*sop).ImageSectionObject = fresh.cast() };
             (fresh, backing)
         } else {
             unused_block = fresh.cast();
             // SAFETY: live under `pfn::PFN`.
             let ica = unsafe { &*existing };
-            ica.section_refs.set(ica.section_refs.get() + 1);
+            ica.section_refs.update(&mut g, |r| r + 1);
             // SAFETY: `ica.backing` holds an `Arc` count while `ica` is live.
             let arc = unsafe {
                 alloc::sync::Arc::increment_strong_count(ica.backing);
@@ -746,7 +755,7 @@ pub(super) unsafe fn clone_image_backing(
     if sop.is_null() {
         return None;
     }
-    let _g = pfn::lock();
+    let g = pfn::lock();
     // SAFETY: guarded by `pfn::PFN`.
     let ica = unsafe {
         (*sop)
@@ -754,7 +763,7 @@ pub(super) unsafe fn clone_image_backing(
             .cast::<ImageControlArea>()
             .as_ref()
     }?;
-    if ica.flags.get() & flag::BEING_DELETED != 0 {
+    if ica.flags.read(&g) & flag::BEING_DELETED != 0 {
         return None;
     }
     // SAFETY: `ica.backing` holds an `Arc` count while `ica` is live.
@@ -770,16 +779,14 @@ pub(super) fn adjust_image_view_counts(ica: *mut ImageControlArea, mapping: bool
         return;
     }
     {
-        let g = pfn::lock();
+        let mut g = pfn::lock();
         // SAFETY: the VAD's section reference keeps `ica` alive until unmap finishes.
         let ica_ref = unsafe { &*ica };
         if mapping {
-            ica_ref.mapped_views.set(ica_ref.mapped_views.get() + 1);
+            ica_ref.mapped_views.update(&mut g, |v| v + 1);
         } else {
-            ica_ref
-                .mapped_views
-                .set(ica_ref.mapped_views.get().saturating_sub(1));
-            check_image(&g, ica_ref);
+            ica_ref.mapped_views.update(&mut g, |v| v.saturating_sub(1));
+            check_image(&mut g, ica_ref);
         }
     }
     if !mapping {
@@ -806,15 +813,15 @@ pub fn image_control_area(
 
 /// Check if an `ImageControlArea` is idle (`section_refs == 0 && mapped_views == 0`)
 /// and schedule it for reaping. Returns `true` if `BEING_DELETED` is set.
-pub fn check_image(_: &Guard, ica: &ImageControlArea) -> bool {
-    let idle = ica.section_refs.get() == 0 && ica.mapped_views.get() == 0;
-    if ica.flags.get() & flag::BEING_DELETED != 0 {
+pub fn check_image(g: &mut Guard, ica: &ImageControlArea) -> bool {
+    let idle = ica.section_refs.read(g) == 0 && ica.mapped_views.read(g) == 0;
+    if ica.flags.read(g) & flag::BEING_DELETED != 0 {
         return true;
     }
     if !idle {
         return false;
     }
-    ica.flags.set(ica.flags.get() | flag::BEING_DELETED);
+    ica.flags.update(g, |f| f | flag::BEING_DELETED);
     let me = core::ptr::from_ref(ica).cast_mut();
     // SAFETY: `ica.sop` lives as long as the referenced `ica.file`.
     unsafe {
@@ -822,7 +829,7 @@ pub fn check_image(_: &Guard, ica: &ImageControlArea) -> bool {
             (*ica.sop).ImageSectionObject = core::ptr::null_mut();
         }
     }
-    push(&REAP_IMAGE_CONTROL_AREAS, me, |c| &c.next);
+    push(g, &REAP_IMAGE_CONTROL_AREAS, me, |c| &c.next);
     true
 }
 
@@ -850,11 +857,11 @@ pub unsafe fn extend_control_area(ca: *mut ControlArea, new_size: u64) -> Result
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     let (final_size, unused) = {
-        let g = pfn::lock();
+        let mut g = pfn::lock();
         // SAFETY: per the contract.
         let ca_ref = unsafe { &*ca };
-        let unused = grow(&g, ca_ref, size, dir, len);
-        (ca_ref.size.get(), unused)
+        let unused = grow(&mut g, ca_ref, size, dir, len);
+        (ca_ref.size.read(&g), unused)
     };
     free(unused);
     trace(format_args!(
@@ -879,7 +886,7 @@ pub fn extend_section(s: &SectionRef, new_size: u64) -> Result<u64, NTSTATUS> {
 /// data section's pages; only the cache manager's flushes do. False if
 /// the file has no data section.
 pub fn disable_modified_write(sop: *mut SECTION_OBJECT_POINTERS) -> bool {
-    let _g = pfn::lock();
+    let mut g = pfn::lock();
     // SAFETY: the file system's block; the lock guards the pointer.
     let ca = unsafe { (*sop).DataSectionObject }.cast::<ControlArea>();
     if ca.is_null() {
@@ -887,7 +894,7 @@ pub fn disable_modified_write(sop: *mut SECTION_OBJECT_POINTERS) -> bool {
     }
     // SAFETY: live while the pointer names it, under the lock.
     let ca = unsafe { &*ca };
-    ca.flags.set(ca.flags.get() | flag::NO_MODIFIED_WRITING);
+    ca.flags.update(&mut g, |f| f | flag::NO_MODIFIED_WRITING);
     true
 }
 
@@ -924,18 +931,18 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
         return; // creation failed or anonymous/in-memory section
     }
     {
-        let g = pfn::lock();
+        let mut g = pfn::lock();
         if !ca.is_null() {
             // SAFETY: the section's count kept the control area alive.
             let ca = unsafe { &*ca };
-            ca.section_refs.set(ca.section_refs.get() - 1);
-            check(&g, ca);
+            ca.section_refs.update(&mut g, |r| r - 1);
+            check(&mut g, ca);
         }
         if !ica.is_null() {
             // SAFETY: the section's count kept the image control area alive.
             let ica = unsafe { &*ica };
-            ica.section_refs.set(ica.section_refs.get() - 1);
-            check_image(&g, ica);
+            ica.section_refs.update(&mut g, |r| r - 1);
+            check_image(&mut g, ica);
         }
     }
     reap();
@@ -945,7 +952,7 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
 /// if there is none (the caller allocated `spare` before taking the
 /// lock, and frees it if it is still there afterwards).
 pub fn subsection_or(
-    g: &Guard,
+    g: &mut Guard,
     ca: &ControlArea,
     index: usize,
     spare: &mut *mut Subsection,
@@ -954,7 +961,7 @@ pub fn subsection_or(
     if !ss.is_null() {
         return Some(ss);
     }
-    if spare.is_null() || index >= ca.dir_len.get() {
+    if spare.is_null() || index >= ca.dir_len.read(g) {
         return None;
     }
     let ss = core::mem::replace(spare, core::ptr::null_mut());
@@ -964,11 +971,9 @@ pub fn subsection_or(
     unsafe {
         (&raw mut (*ss).ca).write(core::ptr::from_ref(ca).cast_mut());
         (&raw mut (*ss).first_page).write(first_page);
-        for proto in &(*ss).protos {
-            proto.store(
-                Proto::Subsection(ss.addr() as u64).encode(),
-                Ordering::Relaxed,
-            );
+        let raw_proto = Proto::Subsection(ss.addr() as u64).encode();
+        for proto in &mut (*ss).protos {
+            *proto.get_mut_unshared() = raw_proto;
         }
     }
     ca.set_subsection(g, index, ss);
@@ -1002,19 +1007,19 @@ pub fn locate_proto(original: u64, proto: u64) -> (*mut Subsection, usize) {
 
 /// Note that a page of `ss` left memory, and free what that leaves
 /// unused.
-pub fn page_left(g: &Guard, ss: &Subsection) {
-    ss.resident.set(ss.resident.get() - 1);
+pub fn page_left(g: &mut Guard, ss: &Subsection) {
+    ss.resident.update(g, |r| r - 1);
     // SAFETY: a subsection's control area outlives it.
     let ca = unsafe { &*ss.ca };
-    ca.pfn_refs.set(ca.pfn_refs.get() - 1);
+    ca.pfn_refs.update(g, |r| r - 1);
     unused_subsection(g, ss);
     check(g, ca);
 }
 
 /// Put `ss` on the list to free if nothing maps it, none of its pages is in
 /// memory, and none of its pages is swapped out to a paging file.
-pub fn unused_subsection(g: &Guard, ss: &Subsection) {
-    if ss.views.get() != 0 || ss.resident.get() != 0 || ss.swapped.get() != 0 {
+pub fn unused_subsection(g: &mut Guard, ss: &Subsection) {
+    if ss.views.read(g) != 0 || ss.resident.read(g) != 0 || ss.swapped.read(g) != 0 {
         return;
     }
     // SAFETY: a subsection's control area outlives it.
@@ -1023,7 +1028,7 @@ pub fn unused_subsection(g: &Guard, ss: &Subsection) {
     let me = core::ptr::from_ref(ss).cast_mut();
     if ca.subsection(g, index) == me {
         ca.set_subsection(g, index, core::ptr::null_mut());
-        push(&REAP_SUBSECTIONS, me, |s| &s.next);
+        push(g, &REAP_SUBSECTIONS, me, |s| &s.next);
     }
 }
 
@@ -1032,18 +1037,18 @@ pub fn unused_subsection(g: &Guard, ss: &Subsection) {
 /// area goes on the list to free, which drops its reference to the
 /// file (and may so send the file system its close request). Returns `true`
 /// if `BEING_DELETED` is set.
-pub fn check(_: &Guard, ca: &ControlArea) -> bool {
-    let idle = ca.section_refs.get() == 0
-        && ca.mapped_views.get() == 0
-        && ca.pfn_refs.get() == 0
-        && ca.flushes.get() == 0;
-    if ca.flags.get() & flag::BEING_DELETED != 0 {
+pub fn check(g: &mut Guard, ca: &ControlArea) -> bool {
+    let idle = ca.section_refs.read(g) == 0
+        && ca.mapped_views.read(g) == 0
+        && ca.pfn_refs.read(g) == 0
+        && ca.flushes.read(g) == 0;
+    if ca.flags.read(g) & flag::BEING_DELETED != 0 {
         return true;
     }
     if !idle {
         return false;
     }
-    ca.flags.set(ca.flags.get() | flag::BEING_DELETED);
+    ca.flags.update(g, |f| f | flag::BEING_DELETED);
     let me = core::ptr::from_ref(ca).cast_mut();
     if !ca.sop.is_null() {
         // SAFETY: the file system's block lives as long as the file object
@@ -1054,27 +1059,27 @@ pub fn check(_: &Guard, ca: &ControlArea) -> bool {
             }
         }
     }
-    push(&REAP_CONTROL_AREAS, me, |c| &c.next);
+    push(g, &REAP_CONTROL_AREAS, me, |c| &c.next);
     true
 }
 
-static REAP_SUBSECTIONS: AtomicPtr<Subsection> = AtomicPtr::new(core::ptr::null_mut());
-static REAP_CONTROL_AREAS: AtomicPtr<ControlArea> = AtomicPtr::new(core::ptr::null_mut());
-static REAP_IMAGE_CONTROL_AREAS: AtomicPtr<ImageControlArea> =
-    AtomicPtr::new(core::ptr::null_mut());
+static REAP_SUBSECTIONS: PeekPtr<Subsection, PfnLock> = PeekPtr::new(core::ptr::null_mut());
+static REAP_CONTROL_AREAS: PeekPtr<ControlArea, PfnLock> = PeekPtr::new(core::ptr::null_mut());
+static REAP_IMAGE_CONTROL_AREAS: PeekPtr<ImageControlArea, PfnLock> =
+    PeekPtr::new(core::ptr::null_mut());
 
-fn push<T>(list: &AtomicPtr<T>, item: *mut T, link: impl Fn(&T) -> &AtomicPtr<T>) {
+fn push<T>(
+    g: &mut Guard,
+    list: &PeekPtr<T, PfnLock>,
+    item: *mut T,
+    link: impl Fn(&T) -> &LockedCell<*mut T, PfnLock>,
+) {
     // SAFETY: the item is unreachable from anything else now; its link
-    // is its own.
+    // is its own under `PfnLock`.
     let next = unsafe { link(&*item) };
-    let mut head = list.load(Ordering::Acquire);
-    loop {
-        next.store(head, Ordering::Relaxed);
-        match list.compare_exchange_weak(head, item, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return,
-            Err(now) => head = now,
-        }
-    }
+    let head = list.get(g);
+    next.set(g, head);
+    list.set(g, item);
 }
 
 /// Free the subsections and control areas that became unused under the
@@ -1085,23 +1090,23 @@ fn push<T>(list: &AtomicPtr<T>, item: *mut T, link: impl Fn(&T) -> &AtomicPtr<T>
 /// critical section is still borrowing it, then frees everything outside the
 /// PFN lock.
 pub fn reap() {
-    if REAP_SUBSECTIONS.load(Ordering::Relaxed).is_null()
-        && REAP_CONTROL_AREAS.load(Ordering::Relaxed).is_null()
-        && REAP_IMAGE_CONTROL_AREAS.load(Ordering::Relaxed).is_null()
+    if REAP_SUBSECTIONS.peek().is_null()
+        && REAP_CONTROL_AREAS.peek().is_null()
+        && REAP_IMAGE_CONTROL_AREAS.peek().is_null()
     {
         return;
     }
     let (mut ss, mut ca, mut ica) = {
-        let _g = pfn::lock();
+        let mut g = pfn::lock();
         (
-            REAP_SUBSECTIONS.swap(core::ptr::null_mut(), Ordering::AcqRel),
-            REAP_CONTROL_AREAS.swap(core::ptr::null_mut(), Ordering::AcqRel),
-            REAP_IMAGE_CONTROL_AREAS.swap(core::ptr::null_mut(), Ordering::AcqRel),
+            REAP_SUBSECTIONS.replace(&mut g, core::ptr::null_mut()),
+            REAP_CONTROL_AREAS.replace(&mut g, core::ptr::null_mut()),
+            REAP_IMAGE_CONTROL_AREAS.replace(&mut g, core::ptr::null_mut()),
         )
     };
     while !ss.is_null() {
         // SAFETY: an unused subsection off every list but this one.
-        let next = unsafe { (*ss).next.load(Ordering::Relaxed) };
+        let next = unsafe { *(*ss).next.get_mut_unshared() };
         free(ss.cast());
         ss = next;
     }
@@ -1109,12 +1114,12 @@ pub fn reap() {
         // SAFETY: a control area nothing names any more: every page and
         // view is gone, so every subsection was reaped above or earlier.
         unsafe {
-            let next = (*ca).next.load(Ordering::Relaxed);
+            let next = *(*ca).next.get_mut_unshared();
             trace(format_args!(
                 "delete control area {ca:p} of {:p}",
                 (*ca).file
             ));
-            free((*ca).dir.get().cast());
+            free((*(*ca).dir.get_mut_unshared()).cast());
             if !(*ca).file.is_null() {
                 object::dereference((*ca).file.cast());
             }
@@ -1125,7 +1130,7 @@ pub fn reap() {
     while !ica.is_null() {
         // SAFETY: an idle image control area nothing names anymore.
         unsafe {
-            let next = (*ica).next.load(Ordering::Relaxed);
+            let next = *(*ica).next.get_mut_unshared();
             trace(format_args!(
                 "delete image control area {ica:p} of {:p}",
                 (*ica).file
@@ -1150,7 +1155,7 @@ pub fn reclaim_one(g: &mut Guard) -> Option<u64> {
     let (ss, index) = locate_proto(original, pte);
     // SAFETY: a page in memory keeps its subsection alive.
     let ss = unsafe { &*ss };
-    ss.protos[index].store(original, Ordering::Relaxed);
+    ss.protos[index].set(g, original);
     page_left(g, ss);
     Some(frame)
 }

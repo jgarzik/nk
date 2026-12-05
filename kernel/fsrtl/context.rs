@@ -20,13 +20,8 @@ use nk_ntabi::status::*;
 
 const TAG_PFCTX: u32 = u32::from_le_bytes(*b"FsFc");
 
-/// Filter Manager callback dispatch table registered by `fltmgr.sys`.
-static FLTMGR_CALLS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
-
-/// `FsRtlRegisterFltMgrCalls`: record `fltmgr.sys`'s kernel callback table.
-pub extern "C" fn FsRtlRegisterFltMgrCalls(calls: *const c_void) {
-    FLTMGR_CALLS.swap(calls.cast_mut(), Ordering::AcqRel);
-}
+/// `FsRtlRegisterFltMgrCalls`: accept `fltmgr.sys`'s kernel callback table.
+pub extern "C" fn FsRtlRegisterFltMgrCalls(_calls: *const c_void) {}
 
 /// True when `header` is an advanced FCB header that supports filter contexts.
 ///

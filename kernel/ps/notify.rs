@@ -236,6 +236,7 @@ pub extern "C" fn PsRemoveCreateThreadNotifyRoutine(routine: *mut c_void) -> NTS
     }
 }
 
+// ATOMIC(stat): count of registered image-load notification callbacks
 static IMAGE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Fast lock-free check for whether any `PsSetLoadImageNotifyRoutine` callback

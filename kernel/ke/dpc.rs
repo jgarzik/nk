@@ -46,9 +46,11 @@ use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 pub struct Queue {
     list: SpinLock<Fifo>,
     /// When the DPC now running began, in interrupt time; 0 when none is.
+    // ATOMIC(debt(OwnerCell)): per-CPU active DPC start timestamp read on clock tick
     running_since: AtomicU64,
     /// Lowest address of the stack the routines run on. Set once, before
     /// the processor can take the DPC interrupt, and kept for good.
+    // ATOMIC(debt(BootOnce)): per-CPU DPC stack base set once before CPU bring-up
     stack: AtomicU64,
 }
 
@@ -83,6 +85,7 @@ pub fn prepare_cpu(number: usize) -> Result<(), &'static str> {
 }
 
 /// How long one DPC may run, in 100 ns units.
+// ATOMIC(stat): configurable DPC watchdog time limit
 static TIME_LIMIT: AtomicU64 = AtomicU64::new(DPC_TIME_LIMIT_TICKS * TIME_INCREMENT);
 
 /// The link inside a driver's DPC.
@@ -303,6 +306,7 @@ static GENERIC_CALL_LOCK: crate::ex::pushlock::PushLock<()> =
 /// `KeGenericCallDpc` broadcasts without running callbacks at `IPI_LEVEL`
 /// under `Rank::Ipi`. While waiting for this flag at `DISPATCH_LEVEL`,
 /// the CPU drains its own DPC queue so another CPU's broadcast completes.
+// ATOMIC(protocol(IPI and Cross-CPU Barriers)): active flag serializing KeGenericCallDpc across CPUs
 static GENERIC_CALL_ACTIVE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -321,8 +325,11 @@ fn drain_local_at_dispatch() {
 /// [`KeGenericCallDpc`] routines.
 struct CallDpcSync {
     total: usize,
+    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KeGenericCallDpc barrier arrival counter
     arrived: core::sync::atomic::AtomicUsize,
+    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KeGenericCallDpc barrier generation counter
     generation: core::sync::atomic::AtomicUsize,
+    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KeGenericCallDpc abort flag
     aborted: core::sync::atomic::AtomicBool,
 }
 
@@ -332,7 +339,9 @@ struct CallDpcSync {
 struct GenericCallState {
     routine: DriverFn<KDEFERRED_ROUTINE>,
     context: *mut c_void,
+    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KeGenericCallDpc completion countdown
     done: core::sync::atomic::AtomicUsize,
+    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KeGenericCallDpc exit countdown
     exited: core::sync::atomic::AtomicUsize,
     sync: CallDpcSync,
 }
@@ -723,6 +732,7 @@ pub unsafe extern "C" fn KeRemoveQueueDpc(dpc: *mut KDPC) -> u8 {
 /// of those that have yet to run.
 struct Barrier {
     dpcs: [UnsafeCell<MaybeUninit<KDPC>>; MAX_CPUS],
+    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KeFlushQueuedDpcs per-CPU flush barrier countdown
     left: AtomicU32,
 }
 

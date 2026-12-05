@@ -97,8 +97,10 @@ pub struct Table {
     buckets: SpinLock<TimerBuckets>,
     /// The earliest due time in each bucket, `u64::MAX` when empty: what
     /// the clock tick reads.
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): per-bucket earliest expiry deadline read lock-free in clock tick
     earliest: [AtomicU64; TIMER_BUCKETS],
     /// The clock tick up to which expiry has looked.
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): clock-tick high-water mark checked by timer expiry
     checked: AtomicU64,
     /// The DPC that expires this processor's timers.
     expiry: UnsafeCell<KDPC>,

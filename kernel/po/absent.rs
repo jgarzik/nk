@@ -165,6 +165,7 @@ const MAX_POWER_REQUEST_TYPES: usize = 6;
 /// `POWER_REQUEST_TYPE`. NK stays in S0/D0, so requests never block sleep.
 #[repr(C)]
 struct PowerRequestObj {
+    // ATOMIC(stat): per-type active power-request counters
     counts: [core::sync::atomic::AtomicU32; MAX_POWER_REQUEST_TYPES],
 }
 
@@ -250,6 +251,7 @@ pub unsafe extern "C" fn PoDeletePowerRequest(power_request: *mut c_void) {
 
 /// Shared idle counter returned by [`PoRegisterDeviceForIdleDetection`].
 /// NK keeps devices in D0 without idle power-down (`doc/design/absent.md`).
+// ATOMIC(stat): shared idle counter returned by PoRegisterDeviceForIdleDetection
 static IDLE_COUNTER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// [`PoRegisterDeviceForIdleDetection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-poregisterdeviceforidledetection):

@@ -10,7 +10,6 @@ use crate::svc::{self, MAX_SYSCALL_ARGS, capture};
 use core::arch::global_asm;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nk_ntabi::io::USER_MODE;
 use nk_ntabi::seh::EXCEPTION_RECORD;
 use nk_ntabi::seh::arm64::{
@@ -436,48 +435,22 @@ pub(super) fn deliver_user_apc(frame: &mut Frame) -> bool {
     true
 }
 
-/// Test observer for EL0 isolation self-tests (`selftest::user`).
-static OBSERVER_ARMED: AtomicBool = AtomicBool::new(false);
-static OBSERVER_CODE: AtomicU32 = AtomicU32::new(0);
-static OBSERVER_PC: AtomicU64 = AtomicU64::new(0);
-static OBSERVER_INFO0: AtomicU64 = AtomicU64::new(0);
-static OBSERVER_INFO1: AtomicU64 = AtomicU64::new(0);
-
 #[cfg(feature = "selftest")]
-/// Arm or disarm the EL0 exception observer used by `user.stub`.
-pub fn set_exception_observer(armed: bool) {
-    if armed {
-        OBSERVER_CODE.store(0, Ordering::Relaxed);
-        OBSERVER_PC.store(0, Ordering::Relaxed);
-        OBSERVER_INFO0.store(0, Ordering::Relaxed);
-        OBSERVER_INFO1.store(0, Ordering::Relaxed);
-    }
-    OBSERVER_ARMED.store(armed, Ordering::Release);
-}
-
-#[cfg(feature = "selftest")]
-/// Last user-mode exception recorded while the observer was armed:
-/// `(code, pc, info0, info1)`.
-pub fn observed_exception() -> (u32, u64, u64, u64) {
-    (
-        OBSERVER_CODE.load(Ordering::Acquire),
-        OBSERVER_PC.load(Ordering::Acquire),
-        OBSERVER_INFO0.load(Ordering::Acquire),
-        OBSERVER_INFO1.load(Ordering::Acquire),
-    )
-}
+pub use crate::testhooks::{
+    observed_exception, set_exception_observer, set_test_callback_dispatcher,
+};
 
 /// Dispatch an EL0 hardware exception (`STATUS_ACCESS_VIOLATION`,
 /// `STATUS_PRIVILEGED_INSTRUCTION`, `STATUS_BREAKPOINT`, etc.) either to the
 /// `user.stub` observer when armed, to `KiUserExceptionDispatcher`, or by
 /// terminating the process when no user dispatcher is mapped.
 pub fn handle_user_exception(frame: &mut Frame, code: u32, params: &[u64]) -> u8 {
-    if OBSERVER_ARMED.load(Ordering::Acquire) {
-        OBSERVER_CODE.store(code, Ordering::Relaxed);
-        OBSERVER_PC.store(frame.elr, Ordering::Relaxed);
-        OBSERVER_INFO0.store(params.first().copied().unwrap_or(0), Ordering::Relaxed);
-        OBSERVER_INFO1.store(params.get(1).copied().unwrap_or(0), Ordering::Relaxed);
-        OBSERVER_ARMED.store(false, Ordering::Release);
+    if crate::testhooks::capture_user_observer(
+        code,
+        frame.elr,
+        params.first().copied().unwrap_or(0),
+        params.get(1).copied().unwrap_or(0),
+    ) {
         // SAFETY: selftest observer thread holds no NK guards or callbacks.
         unsafe { thread::exit() };
     }
@@ -622,16 +595,6 @@ pub fn raise_exception(
     Ok(STATUS_SUCCESS)
 }
 
-/// Optional synthetic `KiUserCallbackDispatcher` address used ONLY by
-/// `process::create_minimal` kernel self-tests that have no mapped `ntdll.dll`.
-static TEST_CALLBACK_DISPATCHER: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(feature = "selftest")]
-/// Set or clear the fallback callback dispatcher VA for minimal self-test processes.
-pub fn set_test_callback_dispatcher(va: u64) {
-    TEST_CALLBACK_DISPATCHER.store(va, Ordering::Release);
-}
-
 /// Chained kernel callback frame living on the thread's kernel stack during an
 /// active `KeUserModeCallback`.
 #[repr(C)]
@@ -723,7 +686,7 @@ pub unsafe extern "C" fn KeUserModeCallback(
     let dispatcher = if let Some(sysdll) = current_sysdll() {
         sysdll.ki_user_callback_dispatcher
     } else {
-        TEST_CALLBACK_DISPATCHER.load(Ordering::Acquire)
+        crate::testhooks::test_callback_dispatcher()
     };
     if dispatcher == 0 || !is_valid_user_va(dispatcher) {
         return STATUS_INVALID_PARAMETER;
@@ -921,12 +884,12 @@ pub unsafe extern "C" fn NtCallbackReturn(
 /// immediately terminating the faulting process with `STATUS_STACK_BUFFER_OVERRUN`.
 pub fn handle_user_fast_fail(frame: &mut Frame) -> u8 {
     const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
-    if OBSERVER_ARMED.load(Ordering::Acquire) {
-        OBSERVER_CODE.store(STATUS_STACK_BUFFER_OVERRUN, Ordering::Relaxed);
-        OBSERVER_PC.store(frame.elr, Ordering::Relaxed);
-        OBSERVER_INFO0.store(frame.x[0], Ordering::Relaxed);
-        OBSERVER_INFO1.store(0, Ordering::Relaxed);
-        OBSERVER_ARMED.store(false, Ordering::Release);
+    if crate::testhooks::capture_user_observer(
+        STATUS_STACK_BUFFER_OVERRUN,
+        frame.elr,
+        frame.x[0],
+        0,
+    ) {
         super::enable_interrupts();
         // SAFETY: selftest observer thread holds no NK guards or callbacks.
         unsafe { thread::exit() };

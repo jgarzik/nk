@@ -169,14 +169,11 @@ pub unsafe fn mdl_read(
     // SAFETY: as above.
     if let Some(pcm) = unsafe { pcm_of(file) } {
         let (before, mask) = {
-            let _m = MASTER.lock();
-            let before = pcm.history.get();
-            pcm.history.set(before.after(offset, u64::from(length)));
-            (
-                before,
-                pcm.read_ahead_mask
-                    .load(core::sync::atomic::Ordering::Acquire),
-            )
+            let mut m = MASTER.lock();
+            let before = pcm.history.read(&m);
+            pcm.history
+                .set(&mut m, before.after(offset, u64::from(length)));
+            (before, pcm.read_ahead_mask.read(&m))
         };
         // SAFETY: `file` is a live `FILE_OBJECT` per caller contract.
         unsafe { super::lazy::schedule_read_ahead(file, scm, before, offset, length, mask) };
@@ -281,8 +278,8 @@ pub unsafe fn prepare_mdl_write(
         |va, len| cache::make_resident(va, len, Resident::WillOverwrite).map_err(io_status),
     )?;
     {
-        let _m = MASTER.lock();
-        scm.open_count.set(scm.open_count.get() + 1);
+        let mut m = MASTER.lock();
+        scm.open_count.update(&mut m, |c| c + 1);
     }
     // SAFETY: per the contract.
     unsafe { append(out, chain) };
@@ -310,8 +307,8 @@ fn mark_modified(scm: &Scm, offset: u64, length: u32) {
 
 /// One open count fewer, for a write completed or aborted.
 fn close_write(scm: &Scm) {
-    let _m = MASTER.lock();
-    scm.open_count.set(scm.open_count.get() - 1);
+    let mut m = MASTER.lock();
+    scm.open_count.update(&mut m, |c| c - 1);
 }
 
 /// `CcMdlWriteComplete2`: the caller wrote into the pages of `chain`,

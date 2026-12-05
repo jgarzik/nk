@@ -12,7 +12,7 @@ use crate::ex::bootgfx;
 use crate::mm;
 use alloc::boxed::Box;
 use alloc::vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use nk_bootinfo::Framebuffer;
 use nk_bootinfo::fbcon::{
     BUGCHECK_BG, FbConsole, PixelSink, fill_screen, pack_pixel, write_bugcheck_text,
@@ -59,11 +59,6 @@ const PANIC_NORMAL: u8 = 0;
 const PANIC_BUSY_OR_FAULTED: u8 = 1;
 const PANIC_RECLAIMED: u8 = 2;
 
-/// Permanent mapping metadata published only after `FbSink` attaches cleanly.
-static ATTACHED: AtomicBool = AtomicBool::new(false);
-static MAPPED_BASE: AtomicU64 = AtomicU64::new(0);
-static MAPPED_PIXELS: AtomicU64 = AtomicU64::new(0);
-
 /// Write-only volatile MMIO pixel destination over the WC-mapped framebuffer.
 struct VramSink {
     base: *mut u32,
@@ -99,8 +94,11 @@ pub struct FbSink {
     /// Tri-state bugcheck guard (`PANIC_*`) + cursor used exclusively on the
     /// forced `kd::stop` path (single stopping CPU, zero aliasing with
     /// `con`/`cells`).
+    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): tri-state transition to lock-free bugcheck console after kd::stop
     panic_state: AtomicU8,
+    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): bugcheck console column owned exclusively by stopping CPU
     panic_col: AtomicUsize,
+    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): bugcheck console row owned exclusively by stopping CPU
     panic_row: AtomicUsize,
 }
 
@@ -268,29 +266,4 @@ impl ConsoleSink for FbSink {
         self.panic_row.store(row, Ordering::Relaxed);
         self.panic_state.store(PANIC_RECLAIMED, Ordering::Release);
     }
-}
-
-/// Record that the GOP framebuffer console sink was attached to `kd::CONSOLE`.
-pub fn mark_attached(base: *const u32, total_pixels: usize) {
-    MAPPED_BASE.store(base.addr() as u64, Ordering::Relaxed);
-    MAPPED_PIXELS.store(total_pixels as u64, Ordering::Relaxed);
-    ATTACHED.store(true, Ordering::Release);
-}
-
-#[allow(dead_code)]
-pub(crate) fn is_attached() -> bool {
-    ATTACHED.load(Ordering::Acquire)
-}
-
-#[allow(dead_code)]
-pub(crate) fn mapped_vram() -> Option<(*mut u32, usize)> {
-    if !is_attached() {
-        return None;
-    }
-    let base = MAPPED_BASE.load(Ordering::Relaxed) as *mut u32;
-    let total = MAPPED_PIXELS.load(Ordering::Relaxed) as usize;
-    if base.is_null() || total == 0 {
-        return None;
-    }
-    Some((base, total))
 }

@@ -44,6 +44,12 @@ Where Windows itself has a defined answer for a service that is absent, disabled
 | **TPM & arm64 HW RNG** | Reported absent/unsupported in `BootInfo::entropy` per `winload` status codes. | [BOOT.md](../BOOT.md) |
 | **ARC disk names** | `IoCreateArcName` returns `STATUS_NOT_SUPPORTED` (UEFI provides no ARC table). | `kernel/io/` |
 | **Missing PnP filter images** | Filters without a boot image (`EhStorClass`, `volsnap`) are logged and omitted from the device stack rather than failing device start. | [pnp.md](pnp.md) |
+| **I/O priority callbacks (`IoRegisterPriorityCallback`)** | Claims a slot and sets `DRVO_PRIORITY_CALLBACK` (matching duplicate-registration errors); NK does not adjust I/O priorities, so callbacks never fire. | `kernel/io/priority.rs` |
+| **Boot video virtual framebuffer (`InbvSetVirtualFrameBuffer`)** | Accepts and ignores; `bootgfx` uses the permanent GOP mapping directly. | `kernel/ex/bootgfx.rs` |
+| **Filter Manager / MUP kernel-internal callback tables (`FsRtlRegisterFltMgrCalls`, `FsRtlRegisterMupCalls`)** | Accepts registration (`fltmgr.sys`, `mup.sys`); NK does not invoke undocumented internal callbacks from those tables. | `kernel/fsrtl/context.rs`, `kernel/fsrtl/mod.rs` |
+| **ACPI HAL power-management dispatch (`HalInitPowerManagement`)** | Accepts `acpi.sys`'s table; NK stays in S0/D0 (`power.md`), so sleep/idle power-management hooks are never invoked. | `kernel/hal/acpi.rs` |
+| **Parallel cache flush hint (`CcSetParallelFlushFile`)** | Accepts and ignores; NK flushes files sequentially. | `kernel/cc/mod.rs` |
+| **Token session reference (`TokenSessionReference`) & session notification state/seq (`NtNotifyChangeSession`)** | Validates caller privilege, buffers, and handles and updates `active_console_id` on `IO_SESSION_EVENT_CONNECTED`; unqueried state/sequence values are not stored. | `kernel/se/zwtoken.rs`, `kernel/ps/session.rs` |
 
 ---
 

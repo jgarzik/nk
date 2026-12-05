@@ -10,7 +10,6 @@
 
 use super::seh::{self, Context};
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nk_ntabi::seh::arm64::CONTEXT_FULL;
 
 /// Registers saved by the entry stub, lowest address first.
@@ -75,12 +74,10 @@ const BRK_DIVIDE_BY_ZERO: u64 = 0xF004;
 /// stack-cookie check, for one). The reason code is in x0.
 const BRK_FAST_FAIL: u64 = 0xF003;
 
-static BREAKPOINTS: AtomicU32 = AtomicU32::new(0);
-
 #[cfg(feature = "selftest")]
 /// How many breakpoint exceptions have been taken and resumed.
 pub fn breakpoints() -> u32 {
-    BREAKPOINTS.load(Ordering::Relaxed)
+    crate::testhooks::breakpoints()
 }
 
 // Sixteen vectors of 0x80 bytes each: {current EL with SP0, current EL
@@ -680,12 +677,6 @@ struct FpBlock {
     fpcr: u64,
 }
 
-/// Set while `fp_trap_test` wants the breakpoint handler to overwrite the
-/// vector registers.
-static FP_CLOBBER: AtomicBool = AtomicBool::new(false);
-/// The FPCR the handler ran with during that breakpoint.
-static HANDLER_FPCR: AtomicU64 = AtomicU64::new(u64::MAX);
-
 #[cfg(feature = "selftest")]
 /// An exception must not disturb the vector registers or FPCR of the
 /// code it interrupts, even when the handler (as a driver's code may)
@@ -705,14 +696,14 @@ pub fn fp_trap_test() -> Result<(), &'static str> {
         q: [[0; 2]; 32],
         fpcr: 0,
     };
-    FP_CLOBBER.store(true, Ordering::Relaxed);
+    crate::testhooks::set_fp_clobber(true);
     crate::kd::expect_breakpoint(true);
     // SAFETY: both blocks are live and of the size the probe reads and
     // writes; it preserves what the calling convention says it must.
     unsafe { nk_fp_trap_probe(&raw const load, &raw mut store) };
     crate::kd::expect_breakpoint(false);
-    FP_CLOBBER.store(false, Ordering::Relaxed);
-    if HANDLER_FPCR.load(Ordering::Relaxed) != 0 {
+    crate::testhooks::set_fp_clobber(false);
+    if crate::testhooks::handler_fp_state() != 0 {
         return Err("the handler ran with the interrupted code's FPCR");
     }
     if store.fpcr != load.fpcr {
@@ -912,14 +903,13 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
     let brk = (class == Some(EC_BRK)).then_some(frame.esr & 0xFFFF);
     if brk == Some(BRK_BREAKPOINT) {
         if crate::kd::breakpoint(frame.elr) {
-            BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
             // `brk` is a fault: going on means stepping past the 4-byte
             // instruction.
             frame.elr += 4;
-            if FP_CLOBBER.load(Ordering::Relaxed) {
+            if crate::testhooks::on_resumed_breakpoint() {
                 // SAFETY: the routine only writes registers, as any
                 // function may.
-                HANDLER_FPCR.store(unsafe { nk_fp_clobber() }, Ordering::Relaxed);
+                crate::testhooks::record_handler_fp_state(unsafe { nk_fp_clobber() });
             }
             return 0;
         }

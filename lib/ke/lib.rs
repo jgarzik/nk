@@ -22,7 +22,13 @@ pub mod topology;
 #[deny(unsafe_code)]
 pub mod wait;
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::cell::UnsafeCell;
+use core::marker::PhantomData;
+use core::mem::MaybeUninit;
+use core::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64,
+    AtomicUsize, Ordering,
+};
 
 /// A rule broken. Each is a kernel bug; the kernel stops on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -601,6 +607,31 @@ pub enum Claimed {
     Asleep,
 }
 
+/// Must-use proof that a waker won the single claim on a thread's
+/// [`WaitRegister`].
+///
+/// Non-`Copy` and `#[must_use]` so wakers must inspect whether the thread
+/// had committed to sleep (`is_asleep()`) and can present `&WaitClaim` when
+/// consuming a dispatcher object on the waiter's behalf, making "claim, then
+/// take" the only order that compiles.
+#[must_use = "a WaitClaim must be checked (enqueue thread if Claimed::Asleep)"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct WaitClaim {
+    found: Claimed,
+}
+
+impl WaitClaim {
+    /// Whether the thread was still running (`BeforeSleep`) or committed (`Asleep`).
+    pub fn kind(&self) -> Claimed {
+        self.found
+    }
+
+    /// `true` if the thread had committed to sleep and must be made ready.
+    pub fn is_asleep(&self) -> bool {
+        self.found == Claimed::Asleep
+    }
+}
+
 impl WaitRegister {
     const IDLE: u32 = 0;
     const IN_PROGRESS: u32 = 1;
@@ -631,7 +662,7 @@ impl WaitRegister {
 
     /// End this thread's wait with `status`, if nothing else has. `None`
     /// if another waker won, or the thread is not waiting.
-    pub fn claim(&self, status: u32) -> Option<Claimed> {
+    pub fn claim(&self, status: u32) -> Option<WaitClaim> {
         debug_assert!(status < 1 << 30);
         let woken = Self::WOKEN | status << 2;
         for (from, found) in [
@@ -645,10 +676,26 @@ impl WaitRegister {
                 .compare_exchange(from, woken, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                return Some(found);
+                return Some(WaitClaim { found });
             }
         }
         None
+    }
+
+    /// Self-claim by the waiting thread itself before calling [`commit`](Self::commit)
+    /// (for early exit on pending APC, alert, termination, or immediate timeout).
+    /// Returns `true` if this call won the claim.
+    pub fn claim_self(&self, status: u32) -> bool {
+        debug_assert!(status < 1 << 30);
+        let woken = Self::WOKEN | status << 2;
+        self.0
+            .compare_exchange(
+                Self::IN_PROGRESS,
+                woken,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
     /// The status the wait was ended with, once it has been.
@@ -660,6 +707,618 @@ impl WaitRegister {
     /// The wait is over and cleaned up: wakers will find nothing.
     pub fn finish(&self) {
         self.0.store(Self::IDLE, Ordering::Release);
+    }
+}
+
+/// Witness that singleton lock `L` is currently held in at least shared (read)
+/// mode.
+///
+/// # Safety
+/// Implementors must guarantee that `L` names a single lock instance and that
+/// while `&Self` exists, no concurrent holder possesses a [`LockWrite<L>`].
+pub unsafe trait LockRead<L> {}
+
+/// Witness that singleton lock `L` is currently held exclusively (write mode).
+///
+/// # Safety
+/// Implementors must guarantee that `L` names a single lock instance and that
+/// while `&Self` exists, no other [`LockRead<L>`] or [`LockWrite<L>`] exists
+/// for `L`.
+pub unsafe trait LockWrite<L>: LockRead<L> {}
+
+/// Data guarded by a singleton lock `L` that lives outside the lock's own
+/// payload (for example, fields inside a shared object guarded by a subsystem
+/// global lock such as `PFN_LOCK` or `cc::MASTER`).
+///
+/// Replaces comment-guarded `Cell<T>` and lock-avoiding `Atomic*` fields:
+/// accessing the value without presenting a live lock guard for `L` does not
+/// compile.
+///
+/// ```compile_fail
+/// use nk_ke::{LockRead, LockWrite, LockedCell};
+///
+/// struct LockA;
+/// struct LockB;
+/// struct GuardB;
+/// unsafe impl LockRead<LockB> for GuardB {}
+/// unsafe impl LockWrite<LockB> for GuardB {}
+///
+/// let cell: LockedCell<u32, LockA> = LockedCell::new(0);
+/// let mut gb = GuardB;
+/// // Wrong lock guard must be rejected at compile time:
+/// cell.set(&mut gb, 1);
+/// ```
+///
+/// ```compile_fail
+/// use nk_ke::{LockRead, LockedCell};
+///
+/// struct LockA;
+/// struct ReadGuardA;
+/// unsafe impl LockRead<LockA> for ReadGuardA {}
+///
+/// let cell: LockedCell<u32, LockA> = LockedCell::new(0);
+/// let mut r = ReadGuardA;
+/// // Shared read guard must not allow mutation:
+/// cell.set(&mut r, 1);
+/// ```
+///
+/// # Invariants
+/// - Every read holds `&impl LockRead<L>` and every write holds
+///   `&mut impl LockWrite<L>` for the singleton lock `L`.
+/// - References returned by [`get`](Self::get) and [`get_mut`](Self::get_mut)
+///   borrow the guard for their entire lifetime, preventing aliasing.
+#[repr(transparent)]
+pub struct LockedCell<T, L> {
+    value: UnsafeCell<T>,
+    _lock: PhantomData<fn() -> L>,
+}
+
+// SAFETY: `LockedCell<T, L>` only allows access when the caller holds a live
+// `LockRead<L>` / `LockWrite<L>` witness for singleton lock `L`.
+unsafe impl<T: Send + Sync, L> Sync for LockedCell<T, L> {}
+
+impl<T, L> LockedCell<T, L> {
+    /// Create a new cell guarded by singleton lock `L`.
+    pub const fn new(value: T) -> Self {
+        Self {
+            value: UnsafeCell::new(value),
+            _lock: PhantomData,
+        }
+    }
+
+    /// Borrow the inner value while holding `L` (shared or exclusive).
+    #[inline]
+    pub fn get<'g>(&'g self, _guard: &'g impl LockRead<L>) -> &'g T {
+        // SAFETY: `_guard` proves no `LockWrite<L>` exists for `'g`.
+        unsafe { &*self.value.get() }
+    }
+
+    /// Mutably borrow the inner value while holding `L` exclusively.
+    #[inline]
+    pub fn get_mut<'g>(&'g self, _guard: &'g mut impl LockWrite<L>) -> &'g mut T {
+        // SAFETY: `&mut _guard` proves unique, exclusive ownership of singleton
+        // lock `L` for `'g`, preventing any concurrent or aliased access.
+        unsafe { &mut *self.value.get() }
+    }
+
+    /// Copy the inner value while holding `L`.
+    #[inline]
+    pub fn read(&self, guard: &impl LockRead<L>) -> T
+    where
+        T: Copy,
+    {
+        *self.get(guard)
+    }
+
+    /// Overwrite the inner value while holding `L` exclusively.
+    #[inline]
+    pub fn set(&self, guard: &mut impl LockWrite<L>, value: T) {
+        *self.get_mut(guard) = value;
+    }
+
+    /// Replace the inner value while holding `L` exclusively, returning the old value.
+    #[inline]
+    pub fn replace(&self, guard: &mut impl LockWrite<L>, value: T) -> T {
+        core::mem::replace(self.get_mut(guard), value)
+    }
+
+    /// Read-modify-write a `Copy` value while holding `L` exclusively, returning
+    /// the new value.
+    #[inline]
+    pub fn update(&self, guard: &mut impl LockWrite<L>, f: impl FnOnce(T) -> T) -> T
+    where
+        T: Copy,
+    {
+        let slot = self.get_mut(guard);
+        let next = f(*slot);
+        *slot = next;
+        next
+    }
+
+    /// Mutably borrow the inner value when the caller has exclusive `&mut self`
+    /// ownership (e.g., during teardown after detaching from shared lists).
+    #[inline]
+    pub fn get_mut_unshared(&mut self) -> &mut T {
+        self.value.get_mut()
+    }
+
+    /// Consume the cell and return the inner value.
+    #[inline]
+    pub fn into_inner(self) -> T {
+        self.value.into_inner()
+    }
+}
+
+impl<T: Default, L> Default for LockedCell<T, L> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Scalar atomic backing storage for [`PeekCell`].
+pub trait AtomicScalar: sealed::Sealed {
+    type Value: Copy;
+
+    fn load_relaxed(&self) -> Self::Value;
+    fn load_acquire(&self) -> Self::Value;
+    fn store_relaxed(&self, value: Self::Value);
+    fn store_release(&self, value: Self::Value);
+}
+
+macro_rules! impl_atomic_scalar {
+    ($atom:ty, $val:ty) => {
+        impl sealed::Sealed for $atom {}
+        impl AtomicScalar for $atom {
+            type Value = $val;
+            #[inline]
+            fn load_relaxed(&self) -> $val {
+                self.load(Ordering::Relaxed)
+            }
+            #[inline]
+            fn load_acquire(&self) -> $val {
+                self.load(Ordering::Acquire)
+            }
+            #[inline]
+            fn store_relaxed(&self, value: $val) {
+                self.store(value, Ordering::Relaxed);
+            }
+            #[inline]
+            fn store_release(&self, value: $val) {
+                self.store(value, Ordering::Release);
+            }
+        }
+        impl<L> PeekCell<$atom, L> {
+            /// Create a new lock-written, lock-free-peekable cell.
+            pub const fn new(value: $val) -> Self {
+                Self {
+                    inner: <$atom>::new(value),
+                    _lock: PhantomData,
+                }
+            }
+        }
+    };
+}
+
+impl_atomic_scalar!(AtomicBool, bool);
+impl_atomic_scalar!(AtomicU8, u8);
+impl_atomic_scalar!(AtomicU16, u16);
+impl_atomic_scalar!(AtomicU32, u32);
+impl_atomic_scalar!(AtomicU64, u64);
+impl_atomic_scalar!(AtomicUsize, usize);
+impl_atomic_scalar!(AtomicI32, i32);
+impl_atomic_scalar!(AtomicI64, i64);
+
+impl<T> sealed::Sealed for AtomicPtr<T> {}
+impl<T> AtomicScalar for AtomicPtr<T> {
+    type Value = *mut T;
+
+    #[inline]
+    fn load_relaxed(&self) -> *mut T {
+        self.load(Ordering::Relaxed)
+    }
+    #[inline]
+    fn load_acquire(&self) -> *mut T {
+        self.load(Ordering::Acquire)
+    }
+    #[inline]
+    fn store_relaxed(&self, value: *mut T) {
+        self.store(value, Ordering::Relaxed);
+    }
+    #[inline]
+    fn store_release(&self, value: *mut T) {
+        self.store(value, Ordering::Release);
+    }
+}
+
+impl<T, L> PeekCell<AtomicPtr<T>, L> {
+    /// Create a new lock-written, lock-free-peekable pointer cell.
+    pub const fn new(value: *mut T) -> Self {
+        Self {
+            inner: AtomicPtr::new(value),
+            _lock: PhantomData,
+        }
+    }
+}
+
+/// Scalar field written exclusively under singleton lock `L`, while permitting
+/// explicit, deliberately stale lock-free reads via [`peek`](Self::peek) (or
+/// paired [`set_release`](Self::set_release) / [`peek_acquire`](Self::peek_acquire))
+/// without data-race UB.
+///
+/// Updates under `L` use plain `Relaxed` load+store instead of locked RMW
+/// instructions because `L` serializes all writers.
+///
+/// ```compile_fail
+/// use nk_ke::{LockRead, LockWrite, PeekU32};
+///
+/// struct LockA;
+/// struct LockB;
+/// struct GuardB;
+/// unsafe impl LockRead<LockB> for GuardB {}
+/// unsafe impl LockWrite<LockB> for GuardB {}
+///
+/// let cell: PeekU32<LockA> = PeekU32::new(0);
+/// let mut gb = GuardB;
+/// // Writing with the wrong lock guard must fail to compile:
+/// cell.set(&mut gb, 42);
+/// ```
+#[repr(transparent)]
+pub struct PeekCell<A, L> {
+    inner: A,
+    _lock: PhantomData<fn() -> L>,
+}
+
+pub type PeekBool<L> = PeekCell<AtomicBool, L>;
+pub type PeekU8<L> = PeekCell<AtomicU8, L>;
+pub type PeekU16<L> = PeekCell<AtomicU16, L>;
+pub type PeekU32<L> = PeekCell<AtomicU32, L>;
+pub type PeekU64<L> = PeekCell<AtomicU64, L>;
+pub type PeekUsize<L> = PeekCell<AtomicUsize, L>;
+pub type PeekI32<L> = PeekCell<AtomicI32, L>;
+pub type PeekI64<L> = PeekCell<AtomicI64, L>;
+pub type PeekPtr<T, L> = PeekCell<AtomicPtr<T>, L>;
+
+impl<A: AtomicScalar, L> PeekCell<A, L> {
+    /// Read the authoritative value while holding lock `L`.
+    #[inline]
+    pub fn get(&self, _guard: &impl LockRead<L>) -> A::Value {
+        self.inner.load_relaxed()
+    }
+
+    /// Write a new value while holding lock `L` exclusively (`Relaxed`: lock
+    /// provides mutual exclusion and release-on-unlock ordering).
+    #[inline]
+    pub fn set(&self, _guard: &mut impl LockWrite<L>, value: A::Value) {
+        self.inner.store_relaxed(value);
+    }
+
+    /// Write a new value with `Release` ordering under lock `L` exclusively,
+    /// pairing with lock-free [`peek_acquire`](Self::peek_acquire) readers.
+    #[inline]
+    pub fn set_release(&self, _guard: &mut impl LockWrite<L>, value: A::Value) {
+        self.inner.store_release(value);
+    }
+
+    /// Replace the value while holding lock `L` exclusively (`Relaxed`),
+    /// returning the previous value.
+    #[inline]
+    pub fn replace(&self, _guard: &mut impl LockWrite<L>, value: A::Value) -> A::Value {
+        let prev = self.inner.load_relaxed();
+        self.inner.store_relaxed(value);
+        prev
+    }
+
+    /// Replace the value while holding lock `L` exclusively (`Release`),
+    /// returning the previous value.
+    #[inline]
+    pub fn replace_release(&self, _guard: &mut impl LockWrite<L>, value: A::Value) -> A::Value {
+        let prev = self.inner.load_relaxed();
+        self.inner.store_release(value);
+        prev
+    }
+
+    /// Read-modify-write under lock `L` using plain `Relaxed` load + store
+    /// (no locked RMW instruction needed since `L` serializes writers).
+    /// Returns the new value.
+    #[inline]
+    pub fn update(
+        &self,
+        _guard: &mut impl LockWrite<L>,
+        f: impl FnOnce(A::Value) -> A::Value,
+    ) -> A::Value {
+        let next = f(self.inner.load_relaxed());
+        self.inner.store_relaxed(next);
+        next
+    }
+
+    /// Read-modify-write under lock `L` with a `Release` store, pairing with
+    /// lock-free [`peek_acquire`](Self::peek_acquire) readers. Returns the new value.
+    #[inline]
+    pub fn update_release(
+        &self,
+        _guard: &mut impl LockWrite<L>,
+        f: impl FnOnce(A::Value) -> A::Value,
+    ) -> A::Value {
+        let next = f(self.inner.load_relaxed());
+        self.inner.store_release(next);
+        next
+    }
+
+    /// Lock-free, deliberately stale read (`Relaxed`). Callers must tolerate
+    /// observing an older value or re-check under lock `L` before acting.
+    #[inline]
+    pub fn peek(&self) -> A::Value {
+        self.inner.load_relaxed()
+    }
+
+    /// Lock-free `Acquire` read pairing with [`set_release`](Self::set_release).
+    #[inline]
+    pub fn peek_acquire(&self) -> A::Value {
+        self.inner.load_acquire()
+    }
+}
+
+/// Write-once cell initialized during boot or subsystem registration and read
+/// lock-free (`&T`) for the remainder of the kernel's lifetime.
+///
+/// Collapses multi-word boot/registration records into one published struct
+/// with a single `Release`/`Acquire` hand-off.
+///
+/// # Invariants
+/// - `state` transitions strictly `UNINIT (0) -> INITING (1) -> READY (2)`.
+/// - `value` is written exclusively by the caller that wins `UNINIT -> INITING`,
+///   before publishing `READY` with `Ordering::Release`.
+/// - Readers observe `READY` with `Ordering::Acquire` before forming `&T`.
+pub struct BootOnce<T> {
+    state: AtomicU8,
+    value: UnsafeCell<MaybeUninit<T>>,
+}
+
+// SAFETY: `value` is written once before `state` becomes `READY` (`Release`),
+// and readers only obtain `&T` after observing `READY` (`Acquire`).
+unsafe impl<T: Send + Sync> Sync for BootOnce<T> {}
+
+impl<T> BootOnce<T> {
+    const UNINIT: u8 = 0;
+    const INITING: u8 = 1;
+    const READY: u8 = 2;
+
+    /// Create an uninitialized `BootOnce<T>`.
+    pub const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(Self::UNINIT),
+            value: UnsafeCell::new(MaybeUninit::uninit()),
+        }
+    }
+
+    /// Initialize the cell once, returning `Ok(&T)` on success or `Err(value)`
+    /// if initialization has already started or completed.
+    pub fn try_init(&self, value: T) -> Result<&T, T> {
+        if self
+            .state
+            .compare_exchange(
+                Self::UNINIT,
+                Self::INITING,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return Err(value);
+        }
+        // SAFETY: this thread exclusively won `UNINIT -> INITING`; no reader
+        // accesses `value` until `state` becomes `READY`.
+        unsafe { (*self.value.get()).write(value) };
+        self.state.store(Self::READY, Ordering::Release);
+        // SAFETY: `value` was just initialized and is immutable for `&self`.
+        Ok(unsafe { (*self.value.get()).assume_init_ref() })
+    }
+
+    /// Initialize the cell once, panicking (bugchecking in kernel) if already
+    /// initialized.
+    pub fn init(&self, value: T) -> &T {
+        match self.try_init(value) {
+            Ok(r) => r,
+            Err(_) => panic!("BootOnce initialized more than once"),
+        }
+    }
+
+    /// Return `Some(&T)` if initialized, or `None` before initialization completes.
+    #[inline]
+    pub fn try_get(&self) -> Option<&T> {
+        (self.state.load(Ordering::Acquire) == Self::READY).then(|| {
+            // SAFETY: `Acquire` load of `READY` synchronizes with the `Release`
+            // store in `try_init` after initializing `value`.
+            unsafe { (*self.value.get()).assume_init_ref() }
+        })
+    }
+
+    /// Return `&T`, panicking (bugchecking in kernel) if not yet initialized.
+    #[inline]
+    pub fn get(&self) -> &T {
+        self.try_get().expect("BootOnce read before initialization")
+    }
+
+    /// Return `&T`, initializing once with `init` on first call (spinning if
+    /// another caller is concurrently initializing). If an initializing closure
+    /// unwinds, state resets to uninitialized and any concurrent or subsequent
+    /// caller retries initialization with its own `init`.
+    ///
+    /// `init` must be fast and **must not block or sleep** (e.g., no I/O or
+    /// passive-lock waits), because concurrent callers busy-wait with
+    /// `core::hint::spin_loop()`. For blocking initializers, compute outside
+    /// and publish with [`try_init`](Self::try_init).
+    pub fn get_or_init(&self, init: impl FnOnce() -> T) -> &T {
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                Self::READY => {
+                    // SAFETY: `READY` was stored with `Release` after writing `value`.
+                    return unsafe { (*self.value.get()).assume_init_ref() };
+                }
+                Self::UNINIT => {
+                    if self
+                        .state
+                        .compare_exchange(
+                            Self::UNINIT,
+                            Self::INITING,
+                            Ordering::Acquire,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
+                    {
+                        struct ResetOnDrop<'a>(Option<&'a AtomicU8>);
+                        impl Drop for ResetOnDrop<'_> {
+                            fn drop(&mut self) {
+                                if let Some(state) = self.0 {
+                                    state.store(BootOnce::<()>::UNINIT, Ordering::Release);
+                                }
+                            }
+                        }
+                        let mut reset = ResetOnDrop(Some(&self.state));
+                        let val = init();
+                        reset.0 = None;
+                        // SAFETY: this thread exclusively won `UNINIT -> INITING`; no reader
+                        // accesses `value` until `state` becomes `READY`.
+                        unsafe { (*self.value.get()).write(val) };
+                        self.state.store(Self::READY, Ordering::Release);
+                        // SAFETY: `value` was just initialized and is immutable for `&self`.
+                        return unsafe { (*self.value.get()).assume_init_ref() };
+                    }
+                }
+                _ => core::hint::spin_loop(),
+            }
+        }
+    }
+
+    /// `true` once initialization has completed and been published.
+    #[inline]
+    pub fn is_initialized(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::READY
+    }
+}
+
+impl<T> Default for BootOnce<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Drop for BootOnce<T> {
+    fn drop(&mut self) {
+        if *self.state.get_mut() == Self::READY {
+            // SAFETY: `&mut self` guarantees exclusive access and `READY`
+            // proves `value` was initialized.
+            unsafe { self.value.get_mut().assume_init_drop() };
+        }
+    }
+}
+
+/// Witness proving exclusive ownership of a single-CPU or single-thread
+/// context `W` (for example, current CPU with interrupts disabled, or the
+/// currently executing thread accessing its own private fields).
+///
+/// # Safety
+/// Implementors must guarantee that while `&Self` exists, no other CPU,
+/// thread, or re-entrant interrupt/DPC handler can concurrently access the
+/// [`OwnerCell<T, W>`] belonging to this owner. Because [`OwnerCell`] is
+/// `Sync`, any safe API that applies an `OwnerWitness<W>` to a shared
+/// `&OwnerCell<T, W>` must also prove that the cell belongs to the current
+/// CPU or thread (never to a remote peer's structure).
+pub unsafe trait OwnerWitness<W> {}
+
+/// Interior-mutable cell owned exclusively by one CPU or one thread, accessed
+/// without atomic RMW instructions by presenting an [`OwnerWitness<W>`].
+///
+/// ```compile_fail
+/// use nk_ke::{OwnerCell, OwnerWitness};
+///
+/// struct ThisCpu;
+/// struct OtherOwner;
+/// struct OtherWitness;
+/// unsafe impl OwnerWitness<OtherOwner> for OtherWitness {}
+///
+/// let cell: OwnerCell<u32, ThisCpu> = OwnerCell::new(0);
+/// let w = OtherWitness;
+/// // Wrong owner witness must fail to compile:
+/// cell.set(&w, 1);
+/// ```
+///
+/// ```compile_fail
+/// use nk_ke::OwnerCell;
+///
+/// struct ThisCpu;
+/// // `OwnerCell` is `!Sync` so safe code cannot share a standalone cell across CPUs:
+/// static SHARED: OwnerCell<u32, ThisCpu> = OwnerCell::new(0);
+/// ```
+///
+/// # Invariants
+/// - Every read and write requires a live `OwnerWitness<W>`, ensuring
+///   single-owner non-reentrant access.
+/// - `!Sync` (inherited from `UnsafeCell<T>`): enclosing per-CPU/per-thread
+///   structures that implement `Sync` are responsible for proving current-CPU /
+///   current-thread identity before handing out `&OwnerCell<T, W>`.
+/// - Shared-witness methods (`get`, `set`, `replace`, `update`) never expose
+///   references to the interior value across user closures or `Drop`, matching
+///   `core::cell::Cell`'s aliasing discipline.
+#[repr(transparent)]
+pub struct OwnerCell<T, W> {
+    value: UnsafeCell<T>,
+    _witness: PhantomData<fn() -> W>,
+}
+
+impl<T, W> OwnerCell<T, W> {
+    /// Create a new owner-scoped cell.
+    pub const fn new(value: T) -> Self {
+        Self {
+            value: UnsafeCell::new(value),
+            _witness: PhantomData,
+        }
+    }
+
+    /// Copy the inner value using a live owner witness.
+    #[inline]
+    pub fn get(&self, _witness: &impl OwnerWitness<W>) -> T
+    where
+        T: Copy,
+    {
+        // SAFETY: `_witness` guarantees single-owner non-reentrant access and
+        // no mutable reference into `self.value` is live.
+        unsafe { *self.value.get() }
+    }
+
+    /// Replace the inner value, returning the previous value.
+    #[inline]
+    pub fn replace(&self, _witness: &impl OwnerWitness<W>, value: T) -> T {
+        // SAFETY: `_witness` guarantees single-owner non-reentrant access;
+        // `ptr::replace` finishes before any `Drop` runs.
+        unsafe { core::ptr::replace(self.value.get(), value) }
+    }
+
+    /// Overwrite the inner value (dropping any previous value after the swap).
+    #[inline]
+    pub fn set(&self, witness: &impl OwnerWitness<W>, value: T) {
+        let _old = self.replace(witness, value);
+    }
+
+    /// Read-modify-write a `Copy` value without atomic RMW instructions.
+    #[inline]
+    pub fn update(&self, witness: &impl OwnerWitness<W>, f: impl FnOnce(T) -> T) -> T
+    where
+        T: Copy,
+    {
+        let next = f(self.get(witness));
+        self.set(witness, next);
+        next
+    }
+}
+
+impl<T: Default, W> Default for OwnerCell<T, W> {
+    fn default() -> Self {
+        Self::new(T::default())
     }
 }
 
@@ -1082,7 +1741,7 @@ mod tests {
                     }
                 }
                 Step::Wake(status) => match self.register.claim(status) {
-                    Some(Claimed::Asleep) => {
+                    Some(claim) if claim.is_asleep() => {
                         self.won += 1;
                         self.readied += 1;
                         if !*committed {
@@ -1092,7 +1751,7 @@ mod tests {
                             self.woke = true;
                         }
                     }
-                    Some(Claimed::BeforeSleep) => self.won += 1,
+                    Some(_) => self.won += 1,
                     None => {}
                 },
             }
@@ -1196,15 +1855,175 @@ mod tests {
         assert!(!r.commit(), "nothing to commit before a wait begins");
         r.begin();
         assert_eq!(r.status(), None);
-        assert_eq!(r.claim(0x102), Some(Claimed::BeforeSleep));
+        assert_eq!(r.claim(0x102).map(|c| c.kind()), Some(Claimed::BeforeSleep));
         assert_eq!(r.status(), Some(0x102));
         assert!(!r.commit());
         r.finish();
         r.begin();
         assert!(r.commit());
-        assert_eq!(r.claim(0), Some(Claimed::Asleep));
+        assert_eq!(r.claim(0).map(|c| c.kind()), Some(Claimed::Asleep));
         assert_eq!(r.status(), Some(0));
         assert_eq!(r.claim(0xC0), None);
+        r.finish();
+        r.begin();
+        assert!(r.claim_self(0x102));
+        assert_eq!(r.status(), Some(0x102));
+        assert!(!r.claim_self(0x103));
+    }
+
+    #[test]
+    fn locked_peek_boot_once_and_owner_cells_enforce_contracts() {
+        struct TestLock;
+        struct TestReadGuard;
+        struct TestWriteGuard;
+        // SAFETY: single-threaded host test witness for `TestLock`.
+        unsafe impl LockRead<TestLock> for TestReadGuard {}
+        // SAFETY: single-threaded host test witness for `TestLock`.
+        unsafe impl LockRead<TestLock> for TestWriteGuard {}
+        // SAFETY: single-threaded host test witness for `TestLock`.
+        unsafe impl LockWrite<TestLock> for TestWriteGuard {}
+
+        let mut lc: LockedCell<u32, TestLock> = LockedCell::new(7);
+        let r = TestReadGuard;
+        let mut w = TestWriteGuard;
+        assert_eq!(lc.read(&r), 7);
+        lc.set(&mut w, 11);
+        assert_eq!(lc.update(&mut w, |v| v + 2), 13);
+        assert_eq!(*lc.get(&w), 13);
+        assert_eq!(lc.replace(&mut w, 19), 13);
+        *lc.get_mut_unshared() = 23;
+        assert_eq!(lc.into_inner(), 23);
+
+        let pc: PeekU32<TestLock> = PeekU32::new(3);
+        assert_eq!(pc.peek(), 3);
+        assert_eq!(pc.update(&mut w, |v| v + 4), 7);
+        assert_eq!(pc.get(&r), 7);
+        assert_eq!(pc.replace(&mut w, 12), 7);
+        assert_eq!(pc.update_release(&mut w, |v| v + 8), 20);
+        assert_eq!(pc.replace_release(&mut w, 99), 20);
+        assert_eq!(pc.peek_acquire(), 99);
+
+        let mut target = 5u32;
+        let pp: PeekPtr<u32, TestLock> = PeekPtr::new(core::ptr::null_mut());
+        assert!(pp.peek().is_null());
+        assert!(pp.replace_release(&mut w, &raw mut target).is_null());
+        assert_eq!(pp.peek_acquire(), &raw mut target);
+        assert_eq!(size_of::<LockedCell<u64, TestLock>>(), size_of::<u64>());
+        assert_eq!(size_of::<PeekU64<TestLock>>(), size_of::<u64>());
+
+        let bo: BootOnce<(u32, u64)> = BootOnce::new();
+        assert!(!bo.is_initialized());
+        assert_eq!(bo.try_get(), None);
+        assert_eq!(bo.init((1, 2)), &(1, 2));
+        assert!(bo.is_initialized());
+        assert_eq!(bo.get(), &(1, 2));
+        assert_eq!(bo.try_init((3, 4)), Err((3, 4)));
+
+        let lazy_bo: BootOnce<u64> = BootOnce::new();
+        let mut runs = 0u32;
+        assert_eq!(
+            *lazy_bo.get_or_init(|| {
+                runs += 1;
+                42
+            }),
+            42
+        );
+        assert_eq!(
+            *lazy_bo.get_or_init(|| {
+                runs += 1;
+                99
+            }),
+            42
+        );
+        assert_eq!(runs, 1);
+
+        struct TestOwner;
+        struct TestWitness;
+        // SAFETY: single-threaded host test witness for `TestOwner`.
+        unsafe impl OwnerWitness<TestOwner> for TestWitness {}
+
+        let oc: OwnerCell<u32, TestOwner> = OwnerCell::new(5);
+        let tw = TestWitness;
+        assert_eq!(oc.get(&tw), 5);
+        assert_eq!(oc.update(&tw, |v| v * 3), 15);
+        assert_eq!(oc.replace(&tw, 16), 15);
+        assert_eq!(oc.replace(&tw, 0), 16);
+        assert_eq!(oc.get(&tw), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "BootOnce initialized more than once")]
+    fn boot_once_double_init_panics() {
+        let bo: BootOnce<u32> = BootOnce::new();
+        bo.init(1);
+        bo.init(2);
+    }
+
+    #[test]
+    #[should_panic(expected = "BootOnce read before initialization")]
+    fn boot_once_uninit_get_panics() {
+        let bo: BootOnce<u32> = BootOnce::new();
+        let _ = bo.get();
+    }
+
+    #[test]
+    fn boot_once_get_or_init_recovers_after_panic() {
+        let bo: BootOnce<u32> = BootOnce::new();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = bo.get_or_init(|| panic!("init failed"));
+        }));
+        assert!(res.is_err());
+        assert!(!bo.is_initialized());
+        assert_eq!(bo.try_init(42), Ok(&42));
+        assert_eq!(bo.get(), &42);
+    }
+
+    #[test]
+    fn boot_once_get_or_init_unblocks_concurrent_waiter_after_panic() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let bo = Arc::new(BootOnce::<u32>::new());
+        let entered = Arc::new(AtomicBool::new(false));
+        let proceed = Arc::new(AtomicBool::new(false));
+
+        let bo1 = Arc::clone(&bo);
+        let entered1 = Arc::clone(&entered);
+        let proceed1 = Arc::clone(&proceed);
+        let t1 = std::thread::spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = bo1.get_or_init(|| {
+                    entered1.store(true, Ordering::Release);
+                    while !proceed1.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    panic!("concurrent init failed");
+                });
+            }));
+        });
+
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let bo2 = Arc::clone(&bo);
+        let t2 = std::thread::spawn(move || {
+            let v = *bo2.get_or_init(|| 99);
+            let _ = tx.send(v);
+        });
+
+        // Give `t2` time to enter `get_or_init` and observe `INITING`.
+        std::thread::sleep(Duration::from_millis(20));
+        proceed.store(true, Ordering::Release);
+        t1.join().unwrap();
+
+        let got = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("concurrent waiter deadlocked after initializer panicked");
+        assert_eq!(got, 99);
+        assert_eq!(bo.get(), &99);
+        t2.join().unwrap();
     }
 
     fn entries(n: usize) -> Vec<ListEntry> {

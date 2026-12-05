@@ -464,11 +464,13 @@ fn overlay(text: &[u8]) -> Result<Vec<Op>, &'static str> {
 
 /// True when booted in WinPE (`MININT`) mode: `Control\MiniNT` exists and
 /// `SYSTEM` stays in memory rather than flushing back to disk.
+// ATOMIC(debt(BootOnce)): WinPE MiniNT mode flag set once at boot
 static WINPE_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Windows' `ObCaseInsensitive` policy (`Control\Session Manager\kernel\ObCaseInsensitive`):
 /// forces case-insensitive file opens (clearing `SL_CASE_SENSITIVE`) when enabled,
 /// matching Windows 10's default (`1`) on real Windows/WinPE hives.
+// ATOMIC(debt(BootOnce)): ObCaseInsensitive policy loaded once from registry at boot
 static OB_CASE_INSENSITIVE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -578,6 +580,7 @@ fn status(error: Error) -> NTSTATUS {
 #[repr(C)]
 pub struct KeyBody {
     pub index: usize,
+    // ATOMIC(debt(cm::HIVE)): mutable per-key handle tag bitmask state
     pub handle_tags: core::sync::atomic::AtomicU32,
 }
 

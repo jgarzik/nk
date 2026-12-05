@@ -21,19 +21,19 @@ use crate::ke::{self, Rank, SpinLock};
 use crate::ob::object::{self, ObRef};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
 use nk_io::mount::{self as rules, Next, Offer, Queue};
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 use nk_ntabi::thread::{DEVICE_TO_VERIFY, MISC_FLAG_SYSTEM_THREAD, MISC_FLAGS, TOP_LEVEL_IRP};
 
-/// Registered file-system registration-change callback entry with active-call
-/// rundown so `IoUnregisterFsRegistrationChange` waits for in-flight
-/// `notify_fs_change` invocations before dropping the driver reference.
+/// Registered file-system registration-change callback entry with
+/// `ex::rundown::Rundown` protection so `IoUnregisterFsRegistrationChange`
+/// waits on an event for in-flight `notify_fs_change` invocations before
+/// dropping the driver reference.
 struct FsNotification {
     driver: usize,
     callback: usize,
-    active: AtomicU32,
+    rundown: crate::ex::rundown::Rundown,
 }
 
 /// The registered file systems' control devices, each queue in the
@@ -104,36 +104,35 @@ pub unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT) {
 }
 
 /// RAII holder for snapshotted FS-change notification entries so every
-/// `FsNotification::active` count and the snapshot `Vec` are released on both
-/// normal return and SEH unwind.
-struct ActiveFsNotifies(Vec<Option<Arc<FsNotification>>>);
+/// `RundownGuard` (dropped before its `Arc<FsNotification>`) and the snapshot
+/// `Vec` are released on both normal return and SEH unwind.
+struct ActiveFsNotifies(Vec<Option<crate::ex::rundown::ArcRundownGuard<FsNotification>>>);
 
 impl Drop for ActiveFsNotifies {
     fn drop(&mut self) {
-        for entry_opt in &mut self.0 {
-            if let Some(entry) = entry_opt.take() {
-                entry.active.fetch_sub(1, Ordering::Release);
-            }
-        }
+        self.0.clear();
     }
 }
 
 /// Notify all registered FS-change callbacks outside [`DATABASE`], pinning
-/// each entry's active rundown count under [`DATABASE`] so concurrent
+/// each entry's rundown protection under [`DATABASE`] so concurrent
 /// unregistration waits until every in-flight callback returns.
 ///
 /// # Safety
 /// `device` is a live control device object.
 unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
-    let entries: Vec<Option<Arc<FsNotification>>> = {
+    let entries: Vec<Option<crate::ex::rundown::ArcRundownGuard<FsNotification>>> = {
         let database = DATABASE.lock();
         let mut out = Vec::new();
         if out.try_reserve_exact(database.notifications.len()).is_err() {
             return;
         }
         for entry in &database.notifications {
-            entry.active.fetch_add(1, Ordering::AcqRel);
-            out.push(Some(Arc::clone(entry)));
+            if let Some(guard) =
+                crate::ex::rundown::ArcRundownGuard::try_acquire(Arc::clone(entry), |e| &e.rundown)
+            {
+                out.push(Some(guard));
+            }
         }
         out
     };
@@ -142,12 +141,12 @@ unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
     }
     crate::ke::seh::drop_on_unwind(ActiveFsNotifies(entries), |active_entries| {
         for entry_opt in &mut active_entries.0 {
-            let Some(cb) = entry_opt.as_ref().map(|e| e.callback) else {
+            let Some(cb) = entry_opt.as_ref().map(|g| g.callback) else {
                 continue;
             };
             // SAFETY: registered `PDRIVER_FS_NOTIFICATION` callback kept alive
-            // by `entry.active`; `ActiveFsNotifies` drops remaining counts and
-            // frees the snapshot `Vec` on normal return or SEH unwind.
+            // by the entry's `ArcRundownGuard`; `ActiveFsNotifies` drops remaining
+            // guards and frees the snapshot `Vec` on normal return or SEH unwind.
             unsafe {
                 crate::ke::seh::call(
                     cb,
@@ -155,9 +154,7 @@ unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
                     &crate::ke::seh::Guard::Nothing,
                 );
             }
-            if let Some(entry) = entry_opt.take() {
-                entry.active.fetch_sub(1, Ordering::Release);
-            }
+            drop(entry_opt.take());
         }
     });
 }
@@ -183,7 +180,7 @@ pub unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
     let entry = Arc::new(FsNotification {
         driver: driver.addr(),
         callback: routine as *const () as usize,
-        active: AtomicU32::new(0),
+        rundown: crate::ex::rundown::Rundown::new(),
     });
     let mut existing: Vec<*mut DEVICE_OBJECT> = {
         let mut database = DATABASE.lock();
@@ -267,13 +264,7 @@ pub unsafe extern "C" fn IoUnregisterFsRegistrationChange(
             }
         };
     if let Some(entry) = removed {
-        while entry.active.load(Ordering::Acquire) != 0 {
-            if ke::irql::current() < nk_ntabi::pcr::DISPATCH_LEVEL {
-                ke::thread::yield_now();
-            } else {
-                core::hint::spin_loop();
-            }
-        }
+        let _ = entry.rundown.wait_for_release();
         // SAFETY: matches `object::reference` taken in `IoRegisterFsRegistrationChangeMountAware`.
         unsafe { object::dereference(driver.cast()) };
     }

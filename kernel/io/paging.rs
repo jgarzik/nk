@@ -20,20 +20,12 @@
 
 use super::irp;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, Ordering};
 use nk_ntabi::io::*;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::{NTSTATUS, STATUS_INSUFFICIENT_RESOURCES};
 
-/// The next request finds no IRP, as when the pool has none: for the
-/// tests of what the memory manager does then.
-static FAIL_NEXT: AtomicBool = AtomicBool::new(false);
-
 #[cfg(feature = "selftest")]
-/// Have the next paging request fail for want of an IRP.
-pub fn fail_next_allocation() {
-    FAIL_NEXT.store(true, Ordering::Release);
-}
+pub use crate::testhooks::fail_next_allocation;
 
 /// Build and send one synchronous paging request.
 ///
@@ -53,7 +45,7 @@ unsafe fn send(
     // SAFETY: per the contract.
     unsafe {
         let device = super::file::related_device(file);
-        let irp = if FAIL_NEXT.swap(false, Ordering::AcqRel) {
+        let irp = if crate::testhooks::take_paging_fail() {
             core::ptr::null_mut()
         } else {
             irp::alloc((*device).StackSize)

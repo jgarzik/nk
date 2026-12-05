@@ -229,26 +229,29 @@ pub fn place_preemptive(
     allowed: u64,
     ideal: usize,
     priority: u8,
-    idling: impl Fn(usize) -> bool,
-    running_priority: impl Fn(usize) -> u8,
+    cpu_state: impl Fn(usize) -> (bool, u8),
 ) -> usize {
-    if idling(ideal) {
+    let (ideal_idle, ideal_prio) = cpu_state(ideal);
+    if ideal_idle {
         return ideal;
     }
-    if let Some(cpu) = processors(allowed).find(|&n| idling(n)) {
-        return cpu;
-    }
-    if running_priority(ideal) < priority {
-        return ideal;
-    }
-    let mut best: Option<(usize, u8)> = None;
+    let mut best_busy: Option<(usize, u8)> = None;
     for n in processors(allowed) {
-        let p = running_priority(n);
-        if p < priority && best.is_none_or(|(_, bp)| p < bp) {
-            best = Some((n, p));
+        if n == ideal {
+            continue;
+        }
+        let (idle, p) = cpu_state(n);
+        if idle {
+            return n;
+        }
+        if p < priority && best_busy.is_none_or(|(_, bp)| p < bp) {
+            best_busy = Some((n, p));
         }
     }
-    best.map_or(ideal, |(cpu, _)| cpu)
+    if ideal_prio < priority {
+        return ideal;
+    }
+    best_busy.map_or(ideal, |(cpu, _)| cpu)
 }
 
 /// The processor to wake so that it looks for work to take: the lowest
@@ -557,12 +560,12 @@ mod tests {
         // All 4 CPUs busy: CPU 0 (ideal) runs prio 12, CPU 1 runs 10, CPU 2 runs 3, CPU 3 runs 8.
         let prios = [12u8, 10, 3, 8];
         // A prio-8 thread cannot preempt ideal (12), so it preempts CPU 2 (3).
-        assert_eq!(place_preemptive(0b1111, 0, 8, |_| false, |c| prios[c]), 2);
+        assert_eq!(place_preemptive(0b1111, 0, 8, |c| (false, prios[c])), 2);
         // A prio-15 thread can preempt ideal (12) directly for cache affinity.
-        assert_eq!(place_preemptive(0b1111, 0, 15, |_| false, |c| prios[c]), 0);
+        assert_eq!(place_preemptive(0b1111, 0, 15, |c| (false, prios[c])), 0);
         // A prio-2 thread cannot preempt anyone -> falls back to ideal.
-        assert_eq!(place_preemptive(0b1111, 0, 2, |_| false, |c| prios[c]), 0);
+        assert_eq!(place_preemptive(0b1111, 0, 2, |c| (false, prios[c])), 0);
         // Idle CPU still beats busy lower-priority CPUs.
-        assert_eq!(place_preemptive(0b1111, 0, 15, |c| c == 3, |c| prios[c]), 3);
+        assert_eq!(place_preemptive(0b1111, 0, 15, |c| (c == 3, prios[c])), 3);
     }
 }

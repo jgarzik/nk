@@ -10,7 +10,6 @@ use crate::svc::{self, MAX_SYSCALL_ARGS, capture};
 use core::arch::global_asm;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nk_ntabi::io::USER_MODE;
 use nk_ntabi::seh::EXCEPTION_RECORD;
 use nk_ntabi::seh::x64::{
@@ -909,16 +908,6 @@ pub fn raise_exception(
     Ok(STATUS_SUCCESS)
 }
 
-/// Optional synthetic `KiUserCallbackDispatcher` address used ONLY by
-/// `process::create_minimal` kernel self-tests that have no mapped `ntdll.dll`.
-static TEST_CALLBACK_DISPATCHER: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(feature = "selftest")]
-/// Set or clear the fallback callback dispatcher VA for minimal self-test processes.
-pub fn set_test_callback_dispatcher(va: u64) {
-    TEST_CALLBACK_DISPATCHER.store(va, Ordering::Release);
-}
-
 /// Maximum nested `KeUserModeCallback` depth (matches Windows 10's `cmp al, 0x1f; ja`).
 const MAX_CALLBACK_NESTING: u8 = 32;
 
@@ -1022,7 +1011,7 @@ pub unsafe extern "C" fn KeUserModeCallback(
     let dispatcher = if let Some(sysdll) = current_sysdll() {
         sysdll.ki_user_callback_dispatcher
     } else {
-        TEST_CALLBACK_DISPATCHER.load(Ordering::Acquire)
+        crate::testhooks::test_callback_dispatcher()
     };
     if dispatcher == 0 || !is_valid_user_va(dispatcher) {
         return STATUS_INVALID_PARAMETER;
@@ -1487,44 +1476,13 @@ pub fn gp_exception_code(rip: u64) -> u32 {
     }
 }
 
-/// Test observer for Ring 3 isolation self-tests (`selftest::user`).
-static OBSERVER_ARMED: AtomicBool = AtomicBool::new(false);
-static OBSERVER_CODE: AtomicU32 = AtomicU32::new(0);
-static OBSERVER_RIP: AtomicU64 = AtomicU64::new(0);
-static OBSERVER_INFO0: AtomicU64 = AtomicU64::new(0);
-static OBSERVER_INFO1: AtomicU64 = AtomicU64::new(0);
-
 #[cfg(feature = "selftest")]
-/// Arm or disarm the Ring 3 exception observer used by `user.stub`.
-pub fn set_exception_observer(armed: bool) {
-    if armed {
-        OBSERVER_CODE.store(0, Ordering::Relaxed);
-        OBSERVER_RIP.store(0, Ordering::Relaxed);
-        OBSERVER_INFO0.store(0, Ordering::Relaxed);
-        OBSERVER_INFO1.store(0, Ordering::Relaxed);
-    }
-    OBSERVER_ARMED.store(armed, Ordering::Release);
-}
+pub use crate::testhooks::{
+    observed_exception, set_exception_observer, set_test_callback_dispatcher,
+};
 
-#[cfg(feature = "selftest")]
-/// Last user-mode exception recorded while the observer was armed:
-/// `(code, rip, info0, info1)`.
-pub fn observed_exception() -> (u32, u64, u64, u64) {
-    (
-        OBSERVER_CODE.load(Ordering::Acquire),
-        OBSERVER_RIP.load(Ordering::Acquire),
-        OBSERVER_INFO0.load(Ordering::Acquire),
-        OBSERVER_INFO1.load(Ordering::Acquire),
-    )
-}
-
-/// Record a Ring 3 exception for the `user.stub` selftest observer and exit the thread.
-fn exit_observer(code: u32, rip: u64, info0: u64, info1: u64) -> ! {
-    OBSERVER_CODE.store(code, Ordering::Relaxed);
-    OBSERVER_RIP.store(rip, Ordering::Relaxed);
-    OBSERVER_INFO0.store(info0, Ordering::Relaxed);
-    OBSERVER_INFO1.store(info1, Ordering::Relaxed);
-    OBSERVER_ARMED.store(false, Ordering::Release);
+/// Terminate a selftest observer thread after recording an exception.
+fn exit_observer() -> ! {
     super::enable_interrupts();
     // SAFETY: selftest observer thread holds no NK guards or callbacks.
     unsafe { thread::exit() }
@@ -1535,13 +1493,13 @@ fn exit_observer(code: u32, rip: u64, info0: u64, info1: u64) -> ! {
 /// Returns `0` for normal `iretq` return, or `2` to unwind an active
 /// `KeUserModeCallback` via `nk_callback_return`.
 pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -> u8 {
-    if OBSERVER_ARMED.load(Ordering::Acquire) {
-        exit_observer(
-            code,
-            frame.rip,
-            parameters.first().copied().unwrap_or(0),
-            parameters.get(1).copied().unwrap_or(0),
-        );
+    if crate::testhooks::capture_user_observer(
+        code,
+        frame.rip,
+        parameters.first().copied().unwrap_or(0),
+        parameters.get(1).copied().unwrap_or(0),
+    ) {
+        exit_observer();
     }
     let Some(sysdll) = current_sysdll() else {
         return terminate_user_trap(frame, code as NTSTATUS);
@@ -1643,8 +1601,9 @@ pub fn deliver_user_apc_from_trap(frame: &mut Frame) -> bool {
 /// Windows treats `__fastfail` as non-continuable and bypasses user-mode SEH,
 /// immediately terminating the faulting process with `STATUS_STACK_BUFFER_OVERRUN`.
 pub fn handle_user_fast_fail(frame: &mut Frame) -> u8 {
-    if OBSERVER_ARMED.load(Ordering::Acquire) {
-        exit_observer(STATUS_STACK_BUFFER_OVERRUN, frame.rip, frame.rcx, 0);
+    if crate::testhooks::capture_user_observer(STATUS_STACK_BUFFER_OVERRUN, frame.rip, frame.rcx, 0)
+    {
+        exit_observer();
     }
     super::enable_interrupts();
     kprintln!(

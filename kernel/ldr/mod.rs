@@ -36,6 +36,7 @@ use nk_pe::{Bind, Pe, PeError, Symbol};
 
 /// The loader's hand-off block, for the files it read from the boot
 /// volume.
+// ATOMIC(debt(BootOnce)): loader BootInfo pointer set once at init
 static BOOT: AtomicPtr<BootInfo> = AtomicPtr::new(core::ptr::null_mut());
 
 /// The name Windows' own module list gives the kernel image.
@@ -43,6 +44,7 @@ const KERNEL_NAME: &[u8] = b"ntoskrnl.exe";
 
 /// A frame of zeros, mapped wherever an image's view has nothing to
 /// show. Never written.
+// ATOMIC(debt(BootOnce)): shared zero-filled physical frame allocated once at init
 static ZERO_FRAME: AtomicU64 = AtomicU64::new(0);
 
 /// Map the view of an image of `pages` pages laid out in the frames at

@@ -168,6 +168,7 @@ pub unsafe extern "C" fn _strupr(string: *mut u8) -> *mut u8 {
 
 /// The seed of [`rand`]: one for the whole system, as the kernel's C
 /// runtime has no thread to keep one for.
+// ATOMIC(debt(CrtRandLock)): shared mutable kernel CRT rand() PRNG state
 static SEED: AtomicU32 = AtomicU32::new(1);
 
 /// [`rand`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/rand).

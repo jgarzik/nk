@@ -18,8 +18,8 @@ use crate::{arch, mm};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_ke::{
-    TICK_MULTIPLIER, TIME_INCREMENT, counter_to_time, micros_to_counter, plausible_frequency,
-    ticks_in,
+    BootOnce, TICK_MULTIPLIER, TIME_INCREMENT, counter_to_time, micros_to_counter,
+    plausible_frequency, ticks_in,
 };
 use nk_mm::pt::Prot;
 use nk_ntabi::ke::{
@@ -39,14 +39,25 @@ use nk_ntabi::status::{
     STATUS_SUCCESS,
 };
 
-/// Physical frame backing `KUSER_SHARED_DATA`, shared read-only into every
-/// user process at `USER_SHARED_DATA`.
-static SHARED_DATA_FRAME: AtomicU64 = AtomicU64::new(0);
+/// Immutable boot-calibrated clock and `KUSER_SHARED_DATA` configuration,
+/// published once by [`init`].
+struct ClockConfig {
+    /// Physical frame backing `KUSER_SHARED_DATA`, shared read-only into every
+    /// user process at `USER_SHARED_DATA`.
+    shared_data_frame: u64,
+    /// The counter's ticks per second.
+    frequency: u64,
+    /// The counter's value when time began (kernel start).
+    epoch: u64,
+    /// Counter ticks between clock interrupts.
+    period: u64,
+}
+
+static CLOCK: BootOnce<ClockConfig> = BootOnce::new();
 
 /// Physical address of the `KUSER_SHARED_DATA` frame.
-#[allow(dead_code)]
 pub fn shared_data_frame() -> u64 {
-    SHARED_DATA_FRAME.load(Ordering::Acquire)
+    CLOCK.try_get().map_or(0, |c| c.shared_data_frame)
 }
 
 /// Publish `KUSER_SHARED_DATA.TimeZoneBias` (100 ns units).
@@ -58,7 +69,7 @@ pub fn set_time_zone_bias(bias_100ns: i64) {
 /// Windows 10 19045.2006 `ntkrnlmp.pdb`).
 pub fn set_shared_active_console_id(session_id: u32) {
     const ACTIVE_CONSOLE_ID_OFFSET: usize = 0x2D8;
-    let frame = SHARED_DATA_FRAME.load(Ordering::Acquire);
+    let frame = shared_data_frame();
     if frame != 0 {
         // SAFETY: `frame` is the permanently mapped `KUSER_SHARED_DATA` page.
         unsafe {
@@ -74,7 +85,7 @@ pub fn set_shared_active_console_id(session_id: u32) {
 /// verified against Windows 10 19045.2006 `ntkrnlmp.pdb`).
 pub fn set_shared_console_foreground_pid(pid: u64) {
     const FOREGROUND_PID_OFFSET: usize = 0x338;
-    let frame = SHARED_DATA_FRAME.load(Ordering::Acquire);
+    let frame = shared_data_frame();
     if frame != 0 {
         // SAFETY: `frame` is the permanently mapped `KUSER_SHARED_DATA` page.
         unsafe {
@@ -86,24 +97,22 @@ pub fn set_shared_console_foreground_pid(pid: u64) {
     }
 }
 
-/// The counter's ticks per second.
-static FREQUENCY: AtomicU64 = AtomicU64::new(0);
-/// The counter's value when time began (kernel start).
-static EPOCH: AtomicU64 = AtomicU64::new(0);
-/// Wall-clock time at the epoch, 100 ns units since 1601.
+/// Wall-clock time at the epoch, 100 ns units since 1601 (mutable via `NtSetSystemTime`).
+// ATOMIC(debt(TimeLock)): wall-clock boot epoch mutated by NtSetSystemTime
 static BOOT_TIME: AtomicU64 = AtomicU64::new(0);
-/// Counter ticks between clock interrupts.
-static PERIOD: AtomicU64 = AtomicU64::new(0);
 
 /// The counter's ticks per second.
 pub fn frequency() -> u64 {
-    FREQUENCY.load(Ordering::Relaxed)
+    CLOCK.try_get().map_or(0, |c| c.frequency)
 }
 
 /// Time since the kernel started, in 100 ns units, from the counter now.
 pub fn interrupt_time() -> u64 {
-    let count = arch::counter().wrapping_sub(EPOCH.load(Ordering::Relaxed));
-    counter_to_time(count, frequency())
+    let Some(c) = CLOCK.try_get() else {
+        return 0;
+    };
+    let count = arch::counter().wrapping_sub(c.epoch);
+    counter_to_time(count, c.frequency)
 }
 
 /// The wall clock now: 100 ns units since 1601, UTC.
@@ -181,7 +190,7 @@ fn tick(_: u32) {
 
 /// Start the clock interrupt on the processor running this code.
 pub fn start_cpu() {
-    arch::clock_start(PERIOD.load(Ordering::Relaxed));
+    arch::clock_start(CLOCK.get().period);
 }
 
 /// Calibrate the counter, map the shared page and start the clock
@@ -191,13 +200,18 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
     if !plausible_frequency(frequency) {
         return Err("the time counter's frequency is implausible");
     }
-    FREQUENCY.store(frequency, Ordering::Relaxed);
-    EPOCH.store(arch::counter(), Ordering::Relaxed);
+    let epoch = arch::counter();
+    let period = micros_to_counter(TIME_INCREMENT / 10, frequency);
     BOOT_TIME.store(info.boot_time, Ordering::Relaxed);
 
     let frame = mm::alloc_frames(1).ok_or("no memory for the shared data page")?;
-    SHARED_DATA_FRAME.store(frame, Ordering::Release);
     mm::map::map(SHARED_DATA, frame, 1, Prot::RW).map_err(|_| "cannot map the shared data page")?;
+    CLOCK.init(ClockConfig {
+        shared_data_frame: frame,
+        frequency,
+        epoch,
+        period,
+    });
     let page = SHARED_DATA as *mut u8;
     // SAFETY: the page was just mapped and zeroed; all offsets are checked
     // against `ntkrnlmp.x64.pdb` in `nk_ntabi::pdb`.
@@ -292,10 +306,6 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
 
     let (vector, level) = arch::CLOCK;
     interrupt::register(vector, level, tick);
-    PERIOD.store(
-        micros_to_counter(TIME_INCREMENT / 10, frequency),
-        Ordering::Relaxed,
-    );
     start_cpu();
     kprintln!(
         "ke: time counter at {frequency} Hz, clock at 64 Hz (xstate mask={:#x}, area={}B)",
@@ -437,7 +447,7 @@ pub extern "C" fn KeQueryUnbiasedInterruptTime() -> u64 {
 /// `qpc_time_stamp` is writable.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn KeQueryInterruptTimePrecise(qpc_time_stamp: *mut u64) -> u64 {
-    let count = arch::counter().wrapping_sub(EPOCH.load(Ordering::Relaxed));
+    let count = arch::counter().wrapping_sub(CLOCK.try_get().map_or(0, |c| c.epoch));
     // SAFETY: per the contract.
     unsafe { qpc_time_stamp.write_unaligned(count) };
     counter_to_time(count, frequency())
@@ -450,7 +460,7 @@ pub(crate) fn query_performance_counter(
     counter: crate::svc::capture::UserOut<'_, i64>,
     frequency_out: crate::svc::capture::UserOut<'_, i64>,
 ) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
-    let count = arch::counter().wrapping_sub(EPOCH.load(Ordering::Relaxed)) as i64;
+    let count = arch::counter().wrapping_sub(CLOCK.try_get().map_or(0, |c| c.epoch)) as i64;
     counter.write(count)?;
     frequency_out.write_opt(frequency() as i64)?;
     Ok(nk_ntabi::status::STATUS_SUCCESS)
@@ -532,7 +542,7 @@ pub unsafe extern "C" fn KeQueryPerformanceCounter(performance_frequency: *mut i
         // SAFETY: per the contract.
         unsafe { performance_frequency.write_unaligned(frequency() as i64) };
     }
-    arch::counter().wrapping_sub(EPOCH.load(Ordering::Relaxed)) as i64
+    arch::counter().wrapping_sub(CLOCK.try_get().map_or(0, |c| c.epoch)) as i64
 }
 
 /// [`KeStallExecutionProcessor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kestallexecutionprocessor).

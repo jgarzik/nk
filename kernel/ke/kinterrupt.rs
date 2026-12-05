@@ -52,14 +52,18 @@ const CHANGING: u32 = 1 << 31;
 /// The interrupt objects connected to one vector.
 struct Chain {
     /// The processors walking the chain, and [`CHANGING`].
+    // ATOMIC(lock): ISR vector-chain reader-count / writer-bit lock gate
     gate: AtomicU32,
     /// The first object; the rest are linked to it in a ring through
     /// `InterruptListEntry`. Written only through the gate.
+    // ATOMIC(protocol(Lock-Free Interrupt Chain Gate)): head of interrupt ring read under chain gate
     first: AtomicPtr<KINTERRUPT>,
     /// Interrupts no service routine claimed.
+    // ATOMIC(stat): unclaimed vector interrupt diagnostic counter
     unclaimed: AtomicU32,
     /// Bitmask of logical CPUs (bit `1 << cpu`) on which this vector has been
     /// serviced by hardware interrupt delivery.
+    // ATOMIC(stat): diagnostic bitmask of CPUs that serviced this vector
     delivered_cpus: AtomicU64,
 }
 

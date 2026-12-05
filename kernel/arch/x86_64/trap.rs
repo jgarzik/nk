@@ -12,7 +12,6 @@ use super::seh::{self, Context};
 use super::unwind::Regs;
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use nk_ntabi::seh::x64::{CONTEXT_FULL, CONTEXT_SEGMENTS};
 
 /// Registers saved by the entry stub, lowest address first.
@@ -80,12 +79,10 @@ const FAST_FAIL: u64 = 0x29;
 /// (`BREAKPOINT_PRINT = 1`) and symbol notifications.
 const DEBUG_SERVICE: u64 = 0x2d;
 
-static BREAKPOINTS: AtomicU32 = AtomicU32::new(0);
-
 #[cfg(feature = "selftest")]
 /// How many breakpoint exceptions have been taken and resumed.
 pub fn breakpoints() -> u32 {
-    BREAKPOINTS.load(Ordering::Relaxed)
+    crate::testhooks::breakpoints()
 }
 
 // Every vector has an eight-byte stub that pushes a zero error code where
@@ -395,11 +392,6 @@ struct FpBlock {
 #[cfg(feature = "selftest")]
 /// MXCSR as the kernel runs: every exception masked, round to nearest.
 const KERNEL_MXCSR: u32 = 0x1F80;
-/// Set while `fp_trap_test` wants the breakpoint handler to overwrite the
-/// volatile vector registers.
-static FP_CLOBBER: AtomicBool = AtomicBool::new(false);
-/// The MXCSR the handler ran with during that breakpoint.
-static HANDLER_MXCSR: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(feature = "selftest")]
 /// An exception must not disturb the vector registers or MXCSR of the
@@ -420,14 +412,14 @@ pub fn fp_trap_test() -> Result<(), &'static str> {
         xmm: [[0; 2]; 6],
         mxcsr: 0,
     };
-    FP_CLOBBER.store(true, Ordering::Relaxed);
+    crate::testhooks::set_fp_clobber(true);
     crate::kd::expect_breakpoint(true);
     // SAFETY: both blocks are live and of the size the probe reads and
     // writes; it restores the caller's MXCSR, and XMM0-XMM5 are volatile.
     unsafe { nk_fp_trap_probe(&raw const load, &raw mut store) };
     crate::kd::expect_breakpoint(false);
-    FP_CLOBBER.store(false, Ordering::Relaxed);
-    if HANDLER_MXCSR.load(Ordering::Relaxed) != KERNEL_MXCSR {
+    crate::testhooks::set_fp_clobber(false);
+    if crate::testhooks::handler_fp_state() != u64::from(KERNEL_MXCSR) {
         return Err("the handler ran with the interrupted code's MXCSR");
     }
     if store.mxcsr != load.mxcsr {
@@ -619,12 +611,11 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
         } else {
             // `int3` is a trap: rip already points past it.
             if crate::kd::breakpoint(frame.rip - 1) {
-                BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
-                if FP_CLOBBER.load(Ordering::Relaxed) {
+                if crate::testhooks::on_resumed_breakpoint() {
                     let mut mxcsr = 0;
                     // SAFETY: the routine writes one `u32` and volatile registers.
                     unsafe { nk_fp_clobber(&raw mut mxcsr) };
-                    HANDLER_MXCSR.store(mxcsr, Ordering::Relaxed);
+                    crate::testhooks::record_handler_fp_state(u64::from(mxcsr));
                 }
                 return 0;
             }

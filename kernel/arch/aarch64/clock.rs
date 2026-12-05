@@ -15,6 +15,7 @@ const VIRTUAL_TIMER_PPI: u32 = 27;
 pub const CLOCK: (u32, u8) = (VIRTUAL_TIMER_PPI, CLOCK_LEVEL);
 
 /// Counter ticks between clock interrupts.
+// ATOMIC(debt(BootOnce)): boot-calibrated timer period set once in clock::init
 static PERIOD: AtomicU64 = AtomicU64::new(0);
 
 /// The counter's frequency, as the processor reports it.

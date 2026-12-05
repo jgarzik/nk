@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: thread.set-priority-other
 file: kernel/ke/thread.rs
-replace:         if on != 0 {
-with:         if false {
+replace:     if on != 0 {
+with:     if false {

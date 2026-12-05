@@ -22,6 +22,7 @@ use nk_ntabi::thread as thread_layout;
 
 /// A variable a driver imports that holds a process: the import is
 /// bound to its address, and the driver reads the pointer.
+// ATOMIC(protocol(Lock-Free Publication and Claims)): exported PsInitialSystemProcess pointer published once at boot
 #[repr(transparent)]
 pub struct ProcessVariable(AtomicPtr<Process>);
 
@@ -41,6 +42,7 @@ pub static PsInitialSystemProcess: ProcessVariable =
 /// The next thread id. Process and thread ids come from one sequence
 /// of multiples of four, as on Windows; the System process has the
 /// first.
+// ATOMIC(stat): monotonic PID/TID generator (multiples of 4)
 static NEXT_ID: AtomicU64 = AtomicU64::new(layout::SYSTEM_PROCESS_ID + 4);
 
 /// Make the System process, created at `time` (system time).
@@ -84,6 +86,7 @@ pub struct Process {
     /// `2` = initialized). Distinct from `EPROCESS.Win32Process`, which
     /// `win32kfull!NtUserNotifyProcessCreate` may pre-populate with a skeleton
     /// `W32PROCESS` before `CALLOUT_PROCESS(initialize = 1)` runs in-process.
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): monotonic Win32k process callout initialization state
     win32_callout_state: core::sync::atomic::AtomicU8,
     /// Monotonic, never-reused process creation sequence number (used by
     /// `OBJ_EXCLUSIVE` ownership checks so PID reuse cannot spoof ownership).
@@ -91,6 +94,7 @@ pub struct Process {
     /// Atomic `session_id + 1` (`0` = no session, `1` = Session 0, `2` = Session 1, ...),
     /// kept in sync with `EPROCESS.Session` so `PsGetProcessSessionId{,Ex}` are
     /// wait-free, callable at any IRQL, and immune to `Session` reclamation races.
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): wait-free mirror of EPROCESS.Session ID
     session_id_plus_one: core::sync::atomic::AtomicU32,
     /// Process exit rundown protection (`PsAcquireProcessExitSynchronization` /
     /// `PsReleaseProcessExitSynchronization`), drained during `mark_process_terminated`
@@ -98,6 +102,7 @@ pub struct Process {
     exit_rundown: nk_ntabi::ex::EX_RUNDOWN_REF,
     /// Process priority class (`PROCESS_PRIORITY_CLASS_*`; default `2` = Normal),
     /// kept in sync with `UserProcessState.priority_class`.
+    // ATOMIC(debt(UserProcess)): process priority class duplicated beside UserProcess
     priority_class: core::sync::atomic::AtomicU8,
 }
 
@@ -122,6 +127,7 @@ crate::define_right!(Process =>
 );
 
 /// Monotonic generator for `Process::seq` (1 = System process).
+// ATOMIC(stat): monotonic process creation sequence generator
 static NEXT_PROCESS_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Monotonic sequence number of the current thread's owning process (never

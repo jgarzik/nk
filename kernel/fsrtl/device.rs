@@ -9,7 +9,6 @@
 use crate::kd;
 use crate::mm::pool;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::io::{DEVICE_OBJECT, IO_STATUS_BLOCK, IRP, KEVENT};
 use nk_ntabi::status::*;
 
@@ -162,21 +161,10 @@ pub extern "C" fn FsRtlAreVolumeStartupApplicationsComplete() -> u8 {
     0
 }
 
-/// The bytes file systems read from and wrote to disks: Windows keeps
-/// them per processor, and nothing reads them back.
-static DISK_READ: AtomicU64 = AtomicU64::new(0);
-static DISK_WRITTEN: AtomicU64 = AtomicU64::new(0);
-
 /// [`FsRtlUpdateDiskCounters`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlupdatediskcounters):
-/// add to the bytes read from and written to disks.
-pub extern "C" fn FsRtlUpdateDiskCounters(read: u64, written: u64) {
-    if read != 0 {
-        DISK_READ.fetch_add(read, Ordering::Relaxed);
-    }
-    if written != 0 {
-        DISK_WRITTEN.fetch_add(written, Ordering::Relaxed);
-    }
-}
+/// per-processor disk I/O byte accounting (no-op in NK; Windows exposes no
+/// reader for these counters).
+pub extern "C" fn FsRtlUpdateDiskCounters(_read: u64, _written: u64) {}
 
 /// `FT_BALANCED_READ_MODE`: a mirrored volume reads from all its members.
 const FT_BALANCED_READ_MODE: u32 = 0x0066_001B;

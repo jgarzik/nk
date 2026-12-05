@@ -11,13 +11,13 @@
 //! pages modified, and a write that failed for want of memory or over a
 //! bad sector is tried again page by page (`MiIsRetryIoStatus`).
 
-use super::pfn::{self, Guard};
+use super::pfn::{self, Guard, PfnLock};
 use super::section::{self, ControlArea, Subsection};
 use super::{PAGE_SIZE, pool};
 use crate::arch;
-use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::Ordering;
+use nk_ke::PeekPtr;
 use nk_mm::pfn::{Location, flag};
 use nk_mm::pt::Arch;
 use nk_mm::pte::{self, Proto};
@@ -63,7 +63,7 @@ pub fn purge_section(
         let mut g = pfn::lock();
         let ca_ptr = section::control_area(&g, sop).map(|ca| {
             let offset = range.map_or(0, |(offset, _)| offset);
-            let ok = rule::can_truncate(&ca.counts(), Some(offset), true, !require_no_views);
+            let ok = rule::can_truncate(&ca.counts(&g), Some(offset), true, !require_no_views);
             (ok, core::ptr::from_ref(ca).cast_mut())
         });
         match ca_ptr {
@@ -87,7 +87,7 @@ pub fn purge_section(
 unsafe fn purge(g: &mut Guard, ca_ptr: *mut ControlArea, range: Option<(u64, u32)>) -> bool {
     // SAFETY: per the contract; `g` holds `pfn::lock()`.
     let ca = unsafe { &*ca_ptr };
-    let size = ca.size.get();
+    let size = ca.size.read(g);
     // Refuse before anything changes: a page under I/O or locked.
     for (i, lo, hi) in runs(range, size) {
         let ss = ca.subsection(g, i);
@@ -96,8 +96,7 @@ unsafe fn purge(g: &mut Guard, ca_ptr: *mut ControlArea, range: Option<(u64, u32
             continue;
         };
         for proto in &ss.protos[lo..hi] {
-            let (Proto::Valid(frame) | Proto::Transition(frame)) =
-                Proto::decode(proto.load(Ordering::Relaxed))
+            let (Proto::Valid(frame) | Proto::Transition(frame)) = Proto::decode(proto.read(g))
             else {
                 continue;
             };
@@ -110,10 +109,10 @@ unsafe fn purge(g: &mut Guard, ca_ptr: *mut ControlArea, range: Option<(u64, u32
         }
     }
     let a = arch::pt_arch();
-    let no_write = ca.no_write();
+    let no_write = ca.no_write(g);
     // Pin `ca` across the purge loop so `page_left` cannot mark `ca` for
     // reaping before `WAS_PURGED` is recorded below.
-    ca.flushes.set(ca.flushes.get() + 1);
+    ca.flushes.update(g, |f| f + 1);
     for (i, lo, hi) in runs(range, size) {
         let ss = ca.subsection(g, i);
         // SAFETY: as above.
@@ -122,10 +121,10 @@ unsafe fn purge(g: &mut Guard, ca_ptr: *mut ControlArea, range: Option<(u64, u32
         };
         // Pin `ss` across its `protos` loop so `page_left` cannot unlink or
         // enqueue `ss` while we are still iterating it.
-        ss.views.set(ss.views.get() + 1);
-        let view = ss.view_va.get();
+        ss.views.update(g, |v| v + 1);
+        let view = ss.view_va.read(g);
         for (j, proto) in ss.protos.iter().enumerate().take(hi).skip(lo) {
-            let frame = match Proto::decode(proto.load(Ordering::Relaxed)) {
+            let frame = match Proto::decode(proto.read(g)) {
                 Proto::Valid(frame) => {
                     // Mapped by its cache view only: clear the view PTE when a
                     // view VA is still assigned.
@@ -154,18 +153,19 @@ unsafe fn purge(g: &mut Guard, ca_ptr: *mut ControlArea, range: Option<(u64, u32
                 pfn::frames(g).db.get(frame).location(),
                 Location::Standby | Location::Modified | Location::ModifiedNoWrite
             ));
-            match pfn::frames(g).db.release(frame) {
-                Ok((_, original)) => proto.store(original, Ordering::Relaxed),
+            let original = match pfn::frames(g).db.release(frame) {
+                Ok((_, original)) => original,
                 Err(e) => crate::kd::bugcheck(format_args!("mm: purging a page: {}", e.0)),
-            }
+            };
+            proto.set(g, original);
             pfn::give_back_released(g, frame);
             section::page_left(g, ss);
         }
-        ss.views.set(ss.views.get() - 1);
+        ss.views.update(g, |v| v - 1);
         section::unused_subsection(g, ss);
     }
-    ca.flags.set(ca.flags.get() | rule::flag::WAS_PURGED);
-    ca.flushes.set(ca.flushes.get() - 1);
+    ca.flags.update(g, |f| f | rule::flag::WAS_PURGED);
+    ca.flushes.update(g, |f| f - 1);
     let _ = section::check(g, ca);
     true
 }
@@ -199,13 +199,17 @@ pub fn flush_section(
         Information: 0,
     };
     let (ca_ptr, file, size) = {
-        let g = pfn::lock();
-        let Some(ca) = section::control_area(&g, sop) else {
+        let mut g = pfn::lock();
+        let Some(ca_ptr) =
+            section::control_area(&g, sop).map(|ca| core::ptr::from_ref(ca).cast_mut())
+        else {
             return result;
         };
+        // SAFETY: `ca_ptr` is live under `pfn::lock()`.
+        let ca = unsafe { &*ca_ptr };
         // The flush holds the control area, and with it the file.
-        ca.flushes.set(ca.flushes.get() + 1);
-        (core::ptr::from_ref(ca).cast_mut(), ca.file, ca.size.get())
+        ca.flushes.update(&mut g, |f| f + 1);
+        (ca_ptr, ca.file, ca.size.read(&g))
     };
     let thread = crate::ke::pcr::current_thread();
     // SAFETY: the current thread's own ETHREAD byte.
@@ -234,11 +238,11 @@ pub fn flush_section(
     // SAFETY: as above.
     unsafe { thread.add(CACHE_MANAGER_ACTIVE).write(was) };
     {
-        let g = pfn::lock();
+        let mut g = pfn::lock();
         // SAFETY: `ca_ptr` stayed pinned by `ca.flushes` until here.
         let ca = unsafe { &*ca_ptr };
-        ca.flushes.set(ca.flushes.get() - 1);
-        let _ = section::check(&g, ca);
+        ca.flushes.update(&mut g, |f| f - 1);
+        let _ = section::check(&mut g, ca);
     }
     section::reap();
     section::trace(format_args!(
@@ -255,31 +259,23 @@ pub(super) struct FlushWaiter {
     event: *mut KEVENT,
 }
 
-struct FlushWaiters(UnsafeCell<*mut FlushWaiter>);
-
-// SAFETY: accessed only while holding the PFN lock (`pfn::Guard`).
-unsafe impl Sync for FlushWaiters {}
-
-static FLUSH_WAITERS: FlushWaiters = FlushWaiters(UnsafeCell::new(core::ptr::null_mut()));
+static FLUSH_WAITERS: PeekPtr<FlushWaiter, PfnLock> = PeekPtr::new(core::ptr::null_mut());
 
 /// Link `waiter` onto [`FLUSH_WAITERS`] under the PFN lock.
 ///
 /// # Safety
 /// `waiter` lives on the caller's stack until detached and signalled.
-unsafe fn enqueue_flush_waiter(_: &mut Guard, waiter: *mut FlushWaiter) {
-    // SAFETY: guarded by the PFN lock; per the contract for `waiter`.
-    unsafe {
-        let head = FLUSH_WAITERS.0.get();
-        (*waiter).next = *head;
-        *head = waiter;
-    }
+unsafe fn enqueue_flush_waiter(g: &mut Guard, waiter: *mut FlushWaiter) {
+    let prev = FLUSH_WAITERS.get(g);
+    // SAFETY: per the contract for `waiter`; guarded by `PfnLock`.
+    unsafe { (*waiter).next = prev };
+    FLUSH_WAITERS.set(g, waiter);
 }
 
 /// Detach every queued flush waiter under the PFN lock so the caller can
 /// signal them after dropping the lock.
-pub(super) fn take_flush_waiters(_: &mut Guard) -> *mut FlushWaiter {
-    // SAFETY: guarded by the PFN lock.
-    unsafe { core::mem::replace(&mut *FLUSH_WAITERS.0.get(), core::ptr::null_mut()) }
+pub(super) fn take_flush_waiters(g: &mut Guard) -> *mut FlushWaiter {
+    FLUSH_WAITERS.replace(g, core::ptr::null_mut())
 }
 
 /// Signal every waiter detached by [`take_flush_waiters`], outside the PFN lock.
@@ -306,7 +302,7 @@ fn flush_subsection(
     result: &mut IO_STATUS_BLOCK,
 ) {
     let (ss_ptr, first_page) = {
-        let g = pfn::lock();
+        let mut g = pfn::lock();
         // SAFETY: `ca_ptr` is pinned by `ca.flushes`.
         let ca = unsafe { &*ca_ptr };
         let ss = ca.subsection(&g, i);
@@ -315,7 +311,7 @@ fn flush_subsection(
             return;
         };
         // Held like a view while the lock is dropped.
-        ss.views.set(ss.views.get() + 1);
+        ss.views.update(&mut g, |v| v + 1);
         (core::ptr::from_ref(ss).cast_mut(), ss.first_page)
     };
     let (mut j, mut alone_until) = (lo, lo);
@@ -359,11 +355,11 @@ fn flush_subsection(
         }
         j = start + frames.len();
     }
-    let g = pfn::lock();
+    let mut g = pfn::lock();
     // SAFETY: `ss_ptr` stayed pinned by `ss.views` until here.
     let ss = unsafe { &*ss_ptr };
-    ss.views.set(ss.views.get() - 1);
-    section::unused_subsection(&g, ss);
+    ss.views.update(&mut g, |v| v - 1);
+    section::unused_subsection(&mut g, ss);
 }
 
 enum Gathered {
@@ -400,10 +396,10 @@ fn gather(
     let mut g = pfn::lock();
     // SAFETY: `ss_ptr` is pinned by `ss.views` and accessed under `pfn::lock()`.
     let ss = unsafe { &*ss_ptr };
-    let view = ss.view_va.get();
+    let view = ss.view_va.read(&g);
     let mut start = j;
     while j < hi && nframes < most {
-        let frame = match Proto::decode(ss.protos[j].load(Ordering::Relaxed)) {
+        let frame = match Proto::decode(ss.protos[j].read(&g)) {
             Proto::Valid(frame) => {
                 if view != 0 {
                     // The view's record of writes goes to the PFN entry.
@@ -541,7 +537,7 @@ fn write(
     let waiters = {
         let mut g = pfn::lock();
         // SAFETY: `ca_ptr` is pinned by `ca.flushes` and accessed under `pfn::lock()`.
-        let no_write = unsafe { (*ca_ptr).no_write() };
+        let no_write = unsafe { (*ca_ptr).no_write(&g) };
         for &frame in frames {
             let db = &mut pfn::frames(&mut g).db;
             let e = db.get_mut(frame);
@@ -568,12 +564,12 @@ fn write(
 pub fn can_file_be_truncated(sop: *mut SECTION_OBJECT_POINTERS, new_size: Option<u64>) -> bool {
     let g = pfn::lock();
     if let Some(ica) = section::image_control_area(&g, sop)
-        && (ica.mapped_views.get() != 0 || ica.section_refs.get() != 0)
+        && (ica.mapped_views.read(&g) != 0 || ica.section_refs.read(&g) != 0)
     {
         return false;
     }
     section::control_area(&g, sop)
-        .is_none_or(|ca| rule::can_truncate(&ca.counts(), new_size, false, false))
+        .is_none_or(|ca| rule::can_truncate(&ca.counts(&g), new_size, false, false))
 }
 
 /// [`MmCanFileBeTruncated`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmcanfilebetruncated).
@@ -608,20 +604,24 @@ pub unsafe extern "C" fn MmFlushImageSection(
     const MM_FLUSH_FOR_DELETE: u32 = 0;
     let mut reap_needed = false;
     let allowed = {
-        let g = pfn::lock();
+        let mut g = pfn::lock();
         if flush_type == MM_FLUSH_FOR_DELETE
             && let Some(ca) = section::control_area(&g, sop)
-            && (ca.user_refs.get() != 0
-                || ca.flags.get() & rule::flag::BEING_CREATED != 0
-                || ca.locked_pages.get() > 1)
+            && (ca.user_refs.read(&g) != 0
+                || ca.flags.read(&g) & rule::flag::BEING_CREATED != 0
+                || ca.locked_pages.read(&g) > 1)
         {
             return 0;
         }
-        if let Some(ica) = section::image_control_area(&g, sop) {
-            if ica.mapped_views.get() != 0 || ica.section_refs.get() != 0 {
+        let ica_ptr =
+            section::image_control_area(&g, sop).map(|ica| core::ptr::from_ref(ica).cast_mut());
+        if let Some(ica_ptr) = ica_ptr {
+            // SAFETY: `ica_ptr` is live under `pfn::lock()`.
+            let ica = unsafe { &*ica_ptr };
+            if ica.mapped_views.read(&g) != 0 || ica.section_refs.read(&g) != 0 {
                 false
             } else {
-                section::check_image(&g, ica);
+                section::check_image(&mut g, ica);
                 reap_needed = true;
                 true
             }
@@ -657,25 +657,30 @@ pub unsafe extern "C" fn MmForceSectionClosed(
     let can_try_data_purge = {
         let g = pfn::lock();
         section::control_area(&g, sop).is_some_and(|ca| {
-            ca.section_refs.get() == 0
-                && ca.mapped_views.get() == 0
-                && ca.user_refs.get() == 0
-                && ca.flushes.get() == 0
-                && ca.locked_pages.get() <= 1
+            ca.section_refs.read(&g) == 0
+                && ca.mapped_views.read(&g) == 0
+                && ca.user_refs.read(&g) == 0
+                && ca.flushes.read(&g) == 0
+                && ca.locked_pages.read(&g) <= 1
         })
     };
     if can_try_data_purge {
         let _ = purge_section(sop, None, false);
     }
     let closed = {
-        let g = pfn::lock();
-        let data_gone = match section::control_area(&g, sop) {
+        let mut g = pfn::lock();
+        let ca_ptr = section::control_area(&g, sop).map(|ca| core::ptr::from_ref(ca).cast_mut());
+        let data_gone = match ca_ptr {
             None => true,
-            Some(ca) => section::check(&g, ca),
+            // SAFETY: `ca_ptr` is live under `pfn::lock()`.
+            Some(ca) => section::check(&mut g, unsafe { &*ca }),
         };
-        let image_gone = match section::image_control_area(&g, sop) {
+        let ica_ptr =
+            section::image_control_area(&g, sop).map(|ica| core::ptr::from_ref(ica).cast_mut());
+        let image_gone = match ica_ptr {
             None => true,
-            Some(ica) => section::check_image(&g, ica),
+            // SAFETY: `ica_ptr` is live under `pfn::lock()`.
+            Some(ica) => section::check_image(&mut g, unsafe { &*ica }),
         };
         data_gone && image_gone
     };
@@ -709,7 +714,7 @@ pub unsafe extern "C" fn MmDoesFileHaveUserWritableReferences(
     sop: *mut SECTION_OBJECT_POINTERS,
 ) -> u32 {
     let g = pfn::lock();
-    u32::from(section::control_area(&g, sop).is_some_and(|ca| ca.writable_user_refs.get() != 0))
+    u32::from(section::control_area(&g, sop).is_some_and(|ca| ca.writable_user_refs.read(&g) != 0))
 }
 
 #[cfg(feature = "selftest")]
@@ -717,7 +722,8 @@ pub unsafe extern "C" fn MmDoesFileHaveUserWritableReferences(
 /// section is the system cache's.
 pub fn only_system_cache_views(sop: *mut SECTION_OBJECT_POINTERS) -> bool {
     let g = pfn::lock();
-    section::control_area(&g, sop).is_none_or(|ca| ca.mapped_views.get() == ca.cache_views.get())
+    section::control_area(&g, sop)
+        .is_none_or(|ca| ca.mapped_views.read(&g) == ca.cache_views.read(&g))
 }
 
 /// Frames the allocator can hand out now: free, or on standby.
@@ -747,15 +753,18 @@ pub enum FilePage {
 /// traces.
 pub fn page_of_file(sop: *mut SECTION_OBJECT_POINTERS, offset: u64) -> FilePage {
     let mut g = pfn::lock();
-    let Some(ca) = section::control_area(&g, sop) else {
-        return FilePage::Absent;
+    let proto_raw = {
+        let Some(ca) = section::control_area(&g, sop) else {
+            return FilePage::Absent;
+        };
+        let (index, page) = rule::locate(offset);
+        // SAFETY: live in the directory, under the lock.
+        let Some(ss) = (unsafe { ca.subsection(&g, index).as_ref() }) else {
+            return FilePage::Absent;
+        };
+        ss.protos[page].read(&g)
     };
-    let (index, page) = rule::locate(offset);
-    // SAFETY: live in the directory, under the lock.
-    let Some(ss) = (unsafe { ca.subsection(&g, index).as_ref() }) else {
-        return FilePage::Absent;
-    };
-    match Proto::decode(ss.protos[page].load(Ordering::Relaxed)) {
+    match Proto::decode(proto_raw) {
         Proto::Valid(frame) | Proto::Transition(frame) => {
             let e = *pfn::frames(&mut g).db.get(frame);
             FilePage::Resident {

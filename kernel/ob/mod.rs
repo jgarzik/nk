@@ -1497,6 +1497,24 @@ pub(crate) fn create_event_with_sd_ref(
     )
 }
 
+/// Create an unnamed kernel `NotificationEvent` (initially unsignaled) owned
+/// by an [`ObRef`].
+pub(crate) fn create_notification_event_ref() -> Option<ObRef<KEVENT>> {
+    create_event_with_sd_inner(
+        None,
+        &[],
+        false,
+        false,
+        false,
+        0,
+        0,
+        None,
+        crate::svc::capture::PreviousMode::Kernel,
+    )
+    .ok()
+    .map(|(ev, _)| ev)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_event_with_sd_inner(
     start: Option<*mut u8>,

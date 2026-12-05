@@ -26,6 +26,7 @@ use nk_ntabi::io::*;
 const TAG: u32 = u32::from_le_bytes(*b"IoEr");
 
 /// The bytes of the packets allocated and not yet written.
+// ATOMIC(stat): outstanding error-log packet byte count
 static OUTSTANDING: AtomicU32 = AtomicU32::new(0);
 
 /// [`IoAllocateErrorLogEntry`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioallocateerrorlogentry):

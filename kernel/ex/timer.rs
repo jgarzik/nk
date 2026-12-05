@@ -77,8 +77,10 @@ pub struct ExTimer {
     context: *mut c_void,
     kind: Kind,
     /// [`LIVE`], [`DELETED`] or [`LAST_EXPIRY`].
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): ExTimer lifecycle state paired with SeqCst fence on expiry
     state: AtomicU8,
     /// Set by whoever retires the timer: one does.
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): one-shot retirement claim ensuring single delete callback
     retiring: AtomicBool,
     /// What `ExDeleteTimer` was asked to call when the timer is gone.
     delete_callback: DriverFn<EXT_DELETE_CALLBACK>,
@@ -124,8 +126,8 @@ unsafe extern "C" fn expired(_: *mut KDPC, timer: *mut c_void, _: *mut c_void, _
             (timer, (&raw const (*timer).context).read()),
             &Guard::Base(Unhandled::KernelMode),
         );
-        // Full fence between clearing `TIMER_PENDING` (in timer expiry) and
-        // checking `LAST_EXPIRY`, pairing with `ExDeleteTimer(cancel=0)`.
+        // SeqCst: pairs with `ExDeleteTimer(cancel=0)` fence between publishing
+        // `LAST_EXPIRY` and checking `timer::pending`.
         core::sync::atomic::fence(Ordering::SeqCst);
         if was_last
             || (state(timer).load(Ordering::Acquire) == LAST_EXPIRY
@@ -383,8 +385,8 @@ pub unsafe extern "C" fn ExDeleteTimer(
             // processor's DPCs are held off.
             let _irql = irql::raise_to(irql::DISPATCH_LEVEL);
             state(timer).store(LAST_EXPIRY, Ordering::Release);
-            // Full fence prevents store-load reordering between publishing
-            // `LAST_EXPIRY` and checking `timer::pending`, pairing with `expired`.
+            // SeqCst: pairs with `expired`'s fence between clearing
+            // `TIMER_PENDING` and checking `LAST_EXPIRY`.
             core::sync::atomic::fence(Ordering::SeqCst);
             // Not set: there is no expiry to keep it for. An expiry
             // that is just finishing sees the mark, or this does.

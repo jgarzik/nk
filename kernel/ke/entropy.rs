@@ -38,7 +38,9 @@ const GATE_INITIALIZING: u8 = 2;
 /// One registration slot: claimed once before any per-processor state is
 /// touched, then published after every processor's state is initialised.
 struct Registry {
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): one-shot CAS claim for entropy timing callback slot
     claimed: AtomicBool,
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): published entropy timing callback address read at any IRQL
     routine: AtomicUsize,
 }
 
@@ -119,6 +121,7 @@ static SYSTEM: Registry = Registry::new();
 
 /// One processor's timing state.
 pub struct Timing {
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): per-CPU tri-state entropy DPC gate callable at any IRQL
     gate: AtomicU8,
     state: UnsafeCell<KENTROPY_TIMING_STATE>,
 }

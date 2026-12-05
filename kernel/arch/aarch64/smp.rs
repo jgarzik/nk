@@ -82,8 +82,10 @@ unsafe extern "C" {
 }
 
 /// Physical address of the stub.
+// ATOMIC(debt(BootOnce)): AP bootstrap stub physical address set once in prepare
 static STUB: AtomicU64 = AtomicU64::new(0);
 /// Physical address of the parameter frame.
+// ATOMIC(debt(BootOnce)): AP bootstrap parameter frame physical address set once
 static PARAMETERS: AtomicU64 = AtomicU64::new(0);
 
 /// The physical address behind kernel address `va`, as the processor

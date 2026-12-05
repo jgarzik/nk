@@ -17,12 +17,13 @@
 //! of a file; [`OWNER`] is the way back from a slot to its subsection.
 
 use super::fault::{self, Got, Mode};
-use super::pfn::{self, Guard};
+use super::pfn::{self, Guard, PfnLock};
 use super::section::{self, SectionRef, Subsection};
 use super::{PAGE_SIZE, map};
 use crate::arch;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use nk_ke::PeekPtr;
 use nk_mm::pt::{Arch, Prot};
 use nk_mm::pte::{self, Proto};
 use nk_mm::section::{SUBSECTION_BYTES, SUBSECTION_PAGES};
@@ -55,13 +56,15 @@ pub enum Resident {
     NoIo = 2,
 }
 
+// ATOMIC(protocol(Lock-Free Publication and Claims)): monotonic cache-slot allocator cursor
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// The physical address of each table of entries made for the region.
+// ATOMIC(protocol(Lock-Free Publication and Claims)): cache page-table physical addresses published via CAS
 static TABLES: [AtomicU64; MAX_SLOTS / SLOTS_PER_TABLE] =
     [const { AtomicU64::new(0) }; MAX_SLOTS / SLOTS_PER_TABLE];
 /// The subsection each slot maps, or null.
-static OWNER: [AtomicPtr<Subsection>; MAX_SLOTS] =
-    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_SLOTS];
+static OWNER: [PeekPtr<Subsection, PfnLock>; MAX_SLOTS] =
+    [const { PeekPtr::new(core::ptr::null_mut()) }; MAX_SLOTS];
 
 /// Whether `va` is in a reserved slot.
 pub fn is_cache_va(va: u64) -> bool {
@@ -91,7 +94,7 @@ pub(super) fn entry_of(va: u64) -> &'static AtomicU64 {
 /// The subsection a slot maps, and the index of `va`'s page in it.
 fn owner(va: u64) -> (*mut Subsection, usize) {
     (
-        OWNER[slot_index(va)].load(Ordering::Acquire),
+        OWNER[slot_index(va)].peek_acquire(),
         (va as usize % VIEW_BYTES) / PAGE_SIZE,
     )
 }
@@ -148,13 +151,13 @@ pub fn map_cache_view(
     let index = (offset / SUBSECTION_BYTES) as usize;
     let mut spare = core::ptr::null_mut();
     let ss = loop {
-        let g = pfn::lock();
+        let mut g = pfn::lock();
         // SAFETY: the section's reference keeps its control area.
         let ca = unsafe { &*s.ca() };
-        if let Some(ss) = section::subsection_or(&g, ca, index, &mut spare) {
-            map_entries(&g, ss, va, pages);
-            ca.mapped_views.set(ca.mapped_views.get() + 1);
-            ca.cache_views.set(ca.cache_views.get() + 1);
+        if let Some(ss) = section::subsection_or(&mut g, ca, index, &mut spare) {
+            map_entries(&mut g, ss, va, pages);
+            ca.mapped_views.update(&mut g, |v| v + 1);
+            ca.cache_views.update(&mut g, |v| v + 1);
             break ss;
         }
         drop(g);
@@ -176,16 +179,16 @@ pub fn map_cache_view(
 }
 
 /// Point the `pages` entries at `va` at the prototype PTEs of `ss`.
-fn map_entries(_: &Guard, ss: *mut Subsection, va: u64, pages: usize) {
+fn map_entries(g: &mut Guard, ss: *mut Subsection, va: u64, pages: usize) {
     // SAFETY: a live subsection, under the lock.
     let ss_ref = unsafe { &*ss };
-    if !OWNER[slot_index(va)].swap(ss, Ordering::AcqRel).is_null() || ss_ref.view_va.get() != 0 {
+    if !OWNER[slot_index(va)].replace_release(g, ss).is_null() || ss_ref.view_va.read(g) != 0 {
         crate::kd::bugcheck(format_args!(
             "mm: a system-cache slot or subsection is mapped twice"
         ));
     }
-    ss_ref.views.set(ss_ref.views.get() + 1);
-    ss_ref.view_va.set(va);
+    ss_ref.views.update(g, |v| v + 1);
+    ss_ref.view_va.set(g, va);
     for (i, proto) in ss_ref.protos.iter().enumerate().take(pages) {
         let e = entry(va + (i * PAGE_SIZE) as u64);
         if e.swap(
@@ -209,7 +212,7 @@ pub fn unmap_cache_view(s: &SectionRef, slot: CacheSlot, front_of_list: bool) {
     let mut dirty = 0usize;
     let (ss_ptr, ca_ptr) = {
         let mut g = pfn::lock();
-        let ss = OWNER[slot_index(va)].swap(core::ptr::null_mut(), Ordering::AcqRel);
+        let ss = OWNER[slot_index(va)].replace_release(&mut g, core::ptr::null_mut());
         // SAFETY: a mapped view keeps its subsection; null is a slot never
         // mapped, a caller's bug.
         let Some(ss_ref) = (unsafe { ss.as_ref() }) else {
@@ -226,7 +229,7 @@ pub fn unmap_cache_view(s: &SectionRef, slot: CacheSlot, front_of_list: bool) {
         // concurrent `flush::gather` sees every dirty bit without
         // touching the vacated slot, and concurrent `purge_section` sees
         // `ref_count > 1` so it cannot free/unshare frames mid-shootdown.
-        ss_ref.view_va.set(0);
+        ss_ref.view_va.set(&mut g, 0);
         let db = &mut pfn::frames(&mut g).db;
         for (i, slot_entry) in old.iter_mut().enumerate() {
             let e = entry(va + (i * PAGE_SIZE) as u64).swap(0, Ordering::AcqRel);
@@ -257,34 +260,39 @@ pub fn unmap_cache_view(s: &SectionRef, slot: CacheSlot, front_of_list: bool) {
         let ss = unsafe { &*ss_ptr };
         // SAFETY: as above.
         let ca = unsafe { &*ca_ptr };
-        let no_write = ca.no_write();
+        let no_write = ca.no_write(&g);
         for (i, &e) in old.iter().enumerate() {
             if !a.present(e) {
                 continue;
             }
             let frame = a.addr(e) / PAGE_SIZE as u64;
-            let db = &mut pfn::frames(&mut g).db;
-            match db.unshare(frame, no_write, front_of_list) {
+            let unshared = pfn::frames(&mut g)
+                .db
+                .unshare(frame, no_write, front_of_list);
+            match unshared {
                 Ok(nk_mm::pfn::Unshared::Transition | nk_mm::pfn::Unshared::Listed(_)) => {
-                    ss.protos[i].store(Proto::Transition(frame).encode(), Ordering::Relaxed);
+                    ss.protos[i].set(&mut g, Proto::Transition(frame).encode());
                 }
                 Ok(nk_mm::pfn::Unshared::StillMapped) => {}
                 Err(e) => crate::kd::bugcheck(format_args!("mm: unmapping a view: {}", e.0)),
             }
             // Drop the Phase-1 shootdown pin, moving unmapped frames to their
             // standby/modified list once all references reach zero.
-            if let Err(err) = db.dereference(frame, no_write, front_of_list) {
+            if let Err(err) = pfn::frames(&mut g)
+                .db
+                .dereference(frame, no_write, front_of_list)
+            {
                 crate::kd::bugcheck(format_args!(
                     "mm: unpinning cache frame {frame:#x} after unmap: {}",
                     err.0
                 ));
             }
         }
-        ss.views.set(ss.views.get() - 1);
-        ca.mapped_views.set(ca.mapped_views.get() - 1);
-        ca.cache_views.set(ca.cache_views.get() - 1);
-        section::unused_subsection(&g, ss);
-        section::check(&g, ca);
+        ss.views.update(&mut g, |v| v - 1);
+        ca.mapped_views.update(&mut g, |v| v - 1);
+        ca.cache_views.update(&mut g, |v| v - 1);
+        section::unused_subsection(&mut g, ss);
+        section::check(&mut g, ca);
     }
     section::reap();
     section::trace(format_args!(
@@ -376,7 +384,7 @@ pub fn lock_page(va: u64) -> Result<u64, NTSTATUS> {
         let (ss, _) = owner(va);
         // SAFETY: a mapped view keeps its subsection and control area.
         let ca = unsafe { &*(*ss).ca };
-        ca.locked_pages.set(ca.locked_pages.get() + 1);
+        ca.locked_pages.update(&mut g, |n| n + 1);
         return Ok(frame);
     }
 }
@@ -392,24 +400,27 @@ pub fn lock_page(va: u64) -> Result<u64, NTSTATUS> {
 /// frame must be paired with [`unlock_page`].
 pub unsafe fn lock_if_prototype(frame: u64) {
     let mut g = pfn::lock();
-    let db = &mut pfn::frames(&mut g).db;
-    if frame >= db.len() {
-        return;
-    }
-    let e = *db.get(frame);
-    if !e.has(nk_mm::pfn::flag::PROTOTYPE) {
-        return;
-    }
-    if let Err(err) = db.reference(frame) {
-        crate::kd::bugcheck(format_args!(
-            "mm: locking a prototype section page: {}",
-            err.0
-        ));
-    }
+    let e = {
+        let db = &mut pfn::frames(&mut g).db;
+        if frame >= db.len() {
+            return;
+        }
+        let e = *db.get(frame);
+        if !e.has(nk_mm::pfn::flag::PROTOTYPE) {
+            return;
+        }
+        if let Err(err) = db.reference(frame) {
+            crate::kd::bugcheck(format_args!(
+                "mm: locking a prototype section page: {}",
+                err.0
+            ));
+        }
+        e
+    };
     let (ss, _) = section::locate_proto(e.original_pte, e.pte);
     // SAFETY: a resident prototype page keeps its subsection and control area.
     let ca = unsafe { &*(*ss).ca };
-    ca.locked_pages.set(ca.locked_pages.get() + 1);
+    ca.locked_pages.update(&mut g, |n| n + 1);
 }
 
 /// Undo [`lock_page`] or [`lock_if_prototype`] for frame `frame`. False,
@@ -421,19 +432,23 @@ pub unsafe fn lock_if_prototype(frame: u64) {
 /// the same pin twice.
 pub unsafe fn unlock_page(frame: u64) -> bool {
     let mut g = pfn::lock();
-    let db = &mut pfn::frames(&mut g).db;
-    if frame >= db.len() {
-        return false;
-    }
-    let e = *db.get(frame);
-    if !e.has(nk_mm::pfn::flag::PROTOTYPE) {
-        return false;
-    }
+    let e = {
+        let db = &pfn::frames(&mut g).db;
+        if frame >= db.len() {
+            return false;
+        }
+        let e = *db.get(frame);
+        if !e.has(nk_mm::pfn::flag::PROTOTYPE) {
+            return false;
+        }
+        e
+    };
     let (ss, _) = section::locate_proto(e.original_pte, e.pte);
     // SAFETY: a page in memory keeps its subsection and control area.
     let ca = unsafe { &*(*ss).ca };
-    ca.locked_pages.set(ca.locked_pages.get() - 1);
-    if let Err(e) = db.dereference(frame, ca.no_write(), false) {
+    ca.locked_pages.update(&mut g, |n| n - 1);
+    let no_write = ca.no_write(&g);
+    if let Err(e) = pfn::frames(&mut g).db.dereference(frame, no_write, false) {
         crate::kd::bugcheck(format_args!("mm: unlocking a cache page: {}", e.0));
     }
     true
@@ -486,7 +501,7 @@ pub fn hard_fault_bytes(va: usize, len: usize) -> usize {
         va & !(PAGE_SIZE - 1),
         (va + len).next_multiple_of(PAGE_SIZE),
     );
-    let _g = pfn::lock();
+    let g = pfn::lock();
     (start..end)
         .step_by(PAGE_SIZE)
         .filter(|&page| {
@@ -495,7 +510,7 @@ pub fn hard_fault_bytes(va: usize, len: usize) -> usize {
             // the prototype PTEs.
             !ss.is_null()
                 && matches!(
-                    Proto::decode(unsafe { (*ss).protos[index].load(Ordering::Relaxed) }),
+                    Proto::decode(unsafe { (*ss).protos[index].read(&g) }),
                     Proto::Subsection(_)
                 )
         })
@@ -561,7 +576,7 @@ pub fn set_section_range_modified(
             return false;
         };
         // SAFETY: `ca_ptr` is live under `pfn::lock()`.
-        let (size, no_write) = unsafe { ((*ca_ptr).size.get(), (*ca_ptr).no_write()) };
+        let (size, no_write) = unsafe { ((*ca_ptr).size.read(&g), (*ca_ptr).no_write(&g)) };
         let stop = end.min(size);
         if stop <= offset {
             return false;
@@ -580,7 +595,7 @@ pub fn set_section_range_modified(
             let lo = (first_page.max(ss_idx * per) - ss_idx * per) as usize;
             let hi = (last_page.min((ss_idx + 1) * per) - ss_idx * per) as usize;
             for proto in &ss.protos[lo..hi] {
-                match Proto::decode(proto.load(Ordering::Relaxed)) {
+                match Proto::decode(proto.read(&g)) {
                     Proto::Valid(frame) => {
                         pfn::frames(&mut g).db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
                         marked = true;
@@ -683,15 +698,16 @@ pub fn prefetch_for_cc(
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         let ss = {
-            let g = pfn::lock();
+            let mut g = pfn::lock();
             // SAFETY: the section's reference keeps its control area.
-            let ss = section::subsection_or(&g, unsafe { &*s.ca() }, index, &mut spare);
+            let ss = section::subsection_or(&mut g, unsafe { &*s.ca() }, index, &mut spare);
             // The read-ahead holds the subsection like a view.
-            ss.inspect(|&ss| {
+            if let Some(ss) = ss {
                 // SAFETY: live under the lock.
-                let ss = unsafe { &*ss };
-                ss.views.set(ss.views.get() + 1);
-            })
+                let ss_ref = unsafe { &*ss };
+                ss_ref.views.update(&mut g, |v| v + 1);
+            }
+            ss
         };
         section::drop_spare(spare);
         let Some(ss) = ss else {
@@ -705,11 +721,11 @@ pub fn prefetch_for_cc(
             at += PAGE_SIZE as u64;
         }
         {
-            let g = pfn::lock();
+            let mut g = pfn::lock();
             // SAFETY: held like a view until here.
             let ss = unsafe { &*ss };
-            ss.views.set(ss.views.get() - 1);
-            section::unused_subsection(&g, ss);
+            ss.views.update(&mut g, |v| v - 1);
+            section::unused_subsection(&mut g, ss);
         }
         section::reap();
         if let Err(status) = result {

@@ -23,12 +23,13 @@
 //! read and every wait.
 
 use super::cache::valid_entry;
-use super::pfn::{self, Guard};
+use super::pfn::{self, Guard, PfnLock};
 use super::section::{self, Subsection};
 use super::{PAGE_SIZE, phys_to_virt, pool};
 use crate::io::paging;
 use crate::ke::wait;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use nk_ke::LockedCell;
 use nk_mm::pfn::flag;
 use nk_mm::pte::Proto;
 use nk_mm::section::SUBSECTION_PAGES;
@@ -131,7 +132,9 @@ struct InPage {
     io_event: KEVENT,
     iosb: IO_STATUS_BLOCK,
     /// The reader's reference and each waiter's.
+    // ATOMIC(lock): ReadInFlight shared reader and waiter reference count
     refs: AtomicU32,
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): ReadInFlight completion status published before waking waiters
     status: AtomicI32,
     mdl: MDL,
     pages: [u64; CLUSTER],
@@ -228,7 +231,7 @@ fn resolve_inner(
         // SAFETY: kept alive by the caller; the lock guards the PTEs.
         let ss_ref = unsafe { &*ss };
         let proto = &ss_ref.protos[index];
-        match Proto::decode(proto.load(Ordering::Relaxed)) {
+        match Proto::decode(proto.read(&g)) {
             Proto::Valid(frame) => {
                 match &mut target {
                     ResolveTarget::CacheView(v) => map(&mut g, frame, proto, v),
@@ -304,7 +307,7 @@ fn resolve_inner(
 
 /// Take a PFN share count on `frame` and mark `proto` valid without writing a
 /// system-cache PTE (used by user data-file faults).
-fn share_only(g: &mut Guard, frame: u64, proto: &AtomicU64) {
+fn share_only(g: &mut Guard, frame: u64, proto: &LockedCell<u64, PfnLock>) {
     match pfn::frames(g).db.share(frame) {
         Ok(soft) => {
             if soft {
@@ -313,12 +316,12 @@ fn share_only(g: &mut Guard, frame: u64, proto: &AtomicU64) {
         }
         Err(e) => crate::kd::bugcheck(format_args!("mm: sharing a section's page: {}", e.0)),
     }
-    proto.store(Proto::Valid(frame).encode(), Ordering::Relaxed);
+    proto.set(g, Proto::Valid(frame).encode());
 }
 
 /// Map `frame`, which `proto` owns, at the view entry `v`: one more
 /// valid mapping, a soft fault if it was on a list.
-fn map(g: &mut Guard, frame: u64, proto: &AtomicU64, v: &AtomicU64) {
+fn map(g: &mut Guard, frame: u64, proto: &LockedCell<u64, PfnLock>, v: &AtomicU64) {
     share_only(g, frame, proto);
     v.store(valid_entry(frame), Ordering::Release);
     crate::arch::mapping_sync();
@@ -379,26 +382,26 @@ fn zero_fill(
     // SAFETY: the frame is ours; the direct map covers it.
     unsafe { core::ptr::write_bytes(phys_to_virt(frame * PAGE_SIZE as u64), 0, PAGE_SIZE) };
     let proto = &ss.protos[index];
-    let original = proto.load(Ordering::Relaxed);
+    let original = proto.read(g);
     pfn::frames(g).db.allocate(
         frame,
         core::ptr::from_ref(proto).addr() as u64,
         original,
         false,
     );
-    proto.store(Proto::Valid(frame).encode(), Ordering::Relaxed);
+    proto.set(g, Proto::Valid(frame).encode());
     view.store(valid_entry(frame), Ordering::Release);
     crate::arch::mapping_sync();
-    page_entered(ss, 1);
+    page_entered(g, ss, 1);
     Ok(Got::Resident)
 }
 
 /// `pages` frames now hold pages of `ss`.
-fn page_entered(ss: &Subsection, pages: u32) {
-    ss.resident.set(ss.resident.get() + pages);
+fn page_entered(g: &mut Guard, ss: &Subsection, pages: u32) {
+    ss.resident.update(g, |r| r + pages);
     // SAFETY: a subsection's control area outlives it.
     let ca = unsafe { &*ss.ca };
-    ca.pfn_refs.set(ca.pfn_refs.get() + u64::from(pages));
+    ca.pfn_refs.update(g, |r| r + u64::from(pages));
 }
 
 /// Read page `index` of `ss`, and a cluster after it, with `block`;
@@ -412,7 +415,7 @@ fn hard_fault(
 ) -> Result<Got, NTSTATUS> {
     // SAFETY: a subsection's control area outlives it.
     let ca = unsafe { &*ss.ca };
-    let in_section = ((ca.size.get() / PAGE_SIZE as u64).saturating_sub(ss.first_page) as usize)
+    let in_section = ((ca.size.read(&g) / PAGE_SIZE as u64).saturating_sub(ss.first_page) as usize)
         .min(SUBSECTION_PAGES);
     let most = if section::is_recursive_io_fault() {
         1
@@ -422,22 +425,24 @@ fn hard_fault(
     let mut count = 0;
     while count < most && index + count < in_section {
         let proto = &ss.protos[index + count];
-        let original = proto.load(Ordering::Relaxed);
+        let original = proto.read(&g);
         if !matches!(Proto::decode(original), Proto::Subsection(_)) {
             break;
         }
         let Some(frame) = take_frame(&mut g) else {
             break;
         };
-        let db = &mut pfn::frames(&mut g).db;
-        db.allocate(
-            frame,
-            core::ptr::from_ref(proto).addr() as u64,
-            original,
-            true,
-        );
-        db.get_mut(frame).io = block.addr() as u64;
-        proto.store(Proto::Transition(frame).encode(), Ordering::Relaxed);
+        {
+            let db = &mut pfn::frames(&mut g).db;
+            db.allocate(
+                frame,
+                core::ptr::from_ref(proto).addr() as u64,
+                original,
+                true,
+            );
+            db.get_mut(frame).io = block.addr() as u64;
+        }
+        proto.set(&mut g, Proto::Transition(frame).encode());
         // SAFETY: the block is this read's alone until the lock drops.
         unsafe { (*block).pages[count] = frame };
         count += 1;
@@ -451,10 +456,11 @@ fn hard_fault(
         }
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    page_entered(ss, count as u32);
+    page_entered(&mut g, ss, count as u32);
     let file = ca.file;
     let offset = (ss.first_page + index as u64) * PAGE_SIZE as u64;
     let bytes = count * PAGE_SIZE;
+    let view_va = ss.view_va.read(&g);
     // SAFETY: the block is ours; its MDL describes the frames just
     // taken, which the read's reference keeps.
     unsafe {
@@ -462,7 +468,7 @@ fn hard_fault(
         let mdl = &raw mut (*block).mdl;
         (*mdl).Size = (size_of::<MDL>() + count * 8) as i16;
         (*mdl).MdlFlags = MDL_PAGES_LOCKED | MDL_IO_PAGE_READ;
-        (*mdl).StartVa = (ss.view_va.get() + (index * PAGE_SIZE) as u64) as *mut _;
+        (*mdl).StartVa = (view_va + (index * PAGE_SIZE) as u64) as *mut _;
         (*mdl).ByteCount = bytes as u32;
     }
     drop(g);
@@ -499,23 +505,26 @@ fn hard_fault(
         iosb.Status
     };
     let mut g = pfn::lock();
-    let no_write = ca.no_write();
+    let no_write = ca.no_write(&g);
     for k in 0..count {
         // SAFETY: the block is ours again: no read is in flight.
         let frame = unsafe { (*block).pages[k] };
         let proto = &ss.protos[index + k];
-        let db = &mut pfn::frames(&mut g).db;
         if nt_error(status) {
-            db.get_mut(frame).flags |= flag::IN_PAGE_ERROR;
-            match db.release(frame) {
-                Ok((_, original)) => proto.store(original, Ordering::Relaxed),
-                Err(e) => crate::kd::bugcheck(format_args!("mm: a failed read: {}", e.0)),
-            }
+            let original = {
+                let db = &mut pfn::frames(&mut g).db;
+                db.get_mut(frame).flags |= flag::IN_PAGE_ERROR;
+                match db.release(frame) {
+                    Ok((_, original)) => original,
+                    Err(e) => crate::kd::bugcheck(format_args!("mm: a failed read: {}", e.0)),
+                }
+            };
+            proto.set(&mut g, original);
             pfn::give_back_released(&mut g, frame);
-            section::page_left(&g, ss);
+            section::page_left(&mut g, ss);
             continue;
         }
-        db.read_done(frame);
+        pfn::frames(&mut g).db.read_done(frame);
         if k == 0 {
             match &mut target {
                 ResolveTarget::CacheView(v) => map(&mut g, frame, proto, v),

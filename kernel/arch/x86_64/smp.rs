@@ -23,9 +23,11 @@ use nk_mm::pt::Prot;
 /// the UEFI memory map, `find_trampoline_page` selects any free page below 1 MiB.
 const PREFERRED_TRAMPOLINE: u64 = 0x8000;
 /// Chosen physical address of the start-up trampoline page (set in `prepare`).
+// ATOMIC(debt(BootOnce)): AP startup trampoline physical address set once in prepare
 static TRAMPOLINE_PA: AtomicU64 = AtomicU64::new(0);
 /// BSP TSC snapshot recorded right before each AP start for cross-CPU TSC skew
 /// diagnostics.
+// ATOMIC(stat): diagnostic BSP TSC snapshot for AP skew reporting
 static BSP_START_TSC: AtomicU64 = AtomicU64::new(0);
 
 global_asm!(

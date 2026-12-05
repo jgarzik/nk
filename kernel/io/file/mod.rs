@@ -177,8 +177,10 @@ pub struct NkFileExt {
     magic: u64,
     /// Counted OB reference to `DeviceObjectHint` (`IoCreateFileEx` /
     /// `IoCreateFileSpecifyDeviceObjectHint` / `IoCopyDeviceObjectHint`).
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): counted OB DeviceObjectHint pointer exchanged atomically
     pub device_hint: core::sync::atomic::AtomicPtr<DEVICE_OBJECT>,
     /// KTM `TXN_PARAMETER_BLOCK` pointer (`IoGetTransactionParameterBlock`).
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): KTM TXN_PARAMETER_BLOCK pointer published atomically
     pub txn_parameters: core::sync::atomic::AtomicUsize,
     /// Per-file-object filter contexts (`FsRtl{Insert,Lookup,Remove}PerFileObjectContext`).
     pub contexts: ke::SpinLock<Vec<usize>>,
@@ -559,12 +561,14 @@ pub unsafe fn acquire_file_lock(file: *mut FILE_OBJECT, mode: PreviousMode) -> N
         let waiters = AtomicU32::from_ptr(&raw mut (*file).Waiters);
         let alertable = (*file).Flags & FO_ALERTABLE_IO != 0;
         loop {
+            // SeqCst: pairs with `release_file_lock`'s store(Busy)/load(Waiters) Dekker.
             if busy
                 .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
                 return STATUS_SUCCESS;
             }
+            // SeqCst: pairs with `release_file_lock`'s store(Busy)/load(Waiters) Dekker.
             waiters.fetch_add(1, Ordering::SeqCst);
             if busy
                 .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
@@ -575,6 +579,7 @@ pub unsafe fn acquire_file_lock(file: *mut FILE_OBJECT, mode: PreviousMode) -> N
             }
             let st = ke::wait::wait_as(Some((&raw mut (*file).Lock).cast()), None, mode, alertable)
                 as NTSTATUS;
+            // SeqCst: pairs with `release_file_lock`'s load(Waiters) Dekker.
             waiters.fetch_sub(1, Ordering::SeqCst);
             if st != STATUS_SUCCESS {
                 return st;
@@ -595,6 +600,7 @@ pub unsafe fn release_file_lock(file: *mut FILE_OBJECT) {
     unsafe {
         let busy = AtomicU32::from_ptr(&raw mut (*file).Busy);
         let waiters = AtomicU32::from_ptr(&raw mut (*file).Waiters);
+        // SeqCst: pairs with `acquire_file_lock`'s fetch_add(Waiters)/CAS(Busy) Dekker.
         busy.store(0, Ordering::SeqCst);
         if waiters.load(Ordering::SeqCst) > 0 {
             ke::wait::KeSetEvent(&raw mut (*file).Lock, 0, 0);

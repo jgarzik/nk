@@ -307,9 +307,8 @@ fn assert_no_uncovered_guards(where_: &str, addr: u64) {
         ));
     }
     if super::irql::current() >= super::irql::DISPATCH_LEVEL {
-        let cpu = crate::arch::percpu();
-        let spin_live = cpu.spin_guard_depth();
-        let spin_covered = cpu.spin_guard_covered();
+        let spin_live = super::percpu::PerCpu::spin_guard_depth();
+        let spin_covered = super::percpu::PerCpu::spin_guard_covered();
         if spin_live != spin_covered {
             kd::bugcheck(format_args!(
                 "{where_} at {addr:#x} with {} uncovered SpinLock guard(s) (live={spin_live}, covered={spin_covered})",
@@ -327,7 +326,7 @@ fn with_guard_accounting(routine: usize, guard: &Guard, invoke: impl FnOnce() ->
     // spin-guard counters unless already pinned at `>= DISPATCH_LEVEL`.
     let pinned = super::irql::current() >= super::irql::DISPATCH_LEVEL;
     let spin_live = if pinned {
-        crate::arch::percpu().spin_guard_depth()
+        super::percpu::PerCpu::spin_guard_depth()
     } else {
         0
     };
@@ -349,7 +348,7 @@ fn with_guard_accounting(routine: usize, guard: &Guard, invoke: impl FnOnce() ->
                 ));
             }
             if pinned {
-                let spin_covered = crate::arch::percpu().spin_guard_covered();
+                let spin_covered = super::percpu::PerCpu::spin_guard_covered();
                 if spin_live != spin_covered {
                     kd::bugcheck(format_args!(
                         "seh::call(Guard::UndoGuards) to {routine:#x} with {} uncovered SpinLock guard(s) (live={spin_live}, covered={spin_covered})",
@@ -368,7 +367,7 @@ fn with_guard_accounting(routine: usize, guard: &Guard, invoke: impl FnOnce() ->
                 let cpu = crate::arch::percpu();
                 (
                     core::ptr::from_ref(cpu).addr(),
-                    cpu.swap_spin_guard_covered(spin_live),
+                    super::percpu::PerCpu::swap_spin_guard_covered(spin_live),
                 )
             });
             let r = invoke();
@@ -378,7 +377,9 @@ fn with_guard_accounting(routine: usize, guard: &Guard, invoke: impl FnOnce() ->
             {
                 let cpu = crate::arch::percpu();
                 if core::ptr::from_ref(cpu).addr() == enter_cpu {
-                    cpu.swap_spin_guard_covered(prev.min(cpu.spin_guard_depth()));
+                    super::percpu::PerCpu::swap_spin_guard_covered(
+                        prev.min(super::percpu::PerCpu::spin_guard_depth()),
+                    );
                 }
             }
             r
@@ -639,7 +640,9 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         {
             let cpu = crate::arch::percpu();
             if core::ptr::from_ref(cpu).addr() == enter_cpu {
-                cpu.swap_spin_guard_covered(prev.min(cpu.spin_guard_depth()));
+                super::percpu::PerCpu::swap_spin_guard_covered(
+                    prev.min(super::percpu::PerCpu::spin_guard_depth()),
+                );
             }
         }
         super::thread::swap_unwind_covered(
@@ -659,7 +662,7 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         {
             let cpu = crate::arch::percpu();
             if core::ptr::from_ref(cpu).addr() == enter_cpu {
-                let after_spin = cpu.spin_guard_depth();
+                let after_spin = super::percpu::PerCpu::spin_guard_depth();
                 if after_spin != prev_spin {
                     kd::bugcheck(format_args!(
                         "seh::drop_on_unwind unwind left uncovered SpinLock guard(s) (live={after_spin}, expected={prev_spin})",
@@ -678,8 +681,8 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
     let pinned = super::irql::current() >= super::irql::DISPATCH_LEVEL;
     let (entry_spin_live, prev_spin_covered) = if pinned {
         let cpu = crate::arch::percpu();
-        let depth = cpu.spin_guard_depth();
-        let prev = cpu.swap_spin_guard_covered(depth);
+        let depth = super::percpu::PerCpu::spin_guard_depth();
+        let prev = super::percpu::PerCpu::swap_spin_guard_covered(depth);
         (depth, Some((core::ptr::from_ref(cpu).addr(), prev)))
     } else {
         (0, None)
@@ -714,7 +717,7 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
     }
     let before_thread = super::thread::live_guards();
     let before_spin = if super::irql::current() >= super::irql::DISPATCH_LEVEL {
-        crate::arch::percpu().spin_guard_depth()
+        super::percpu::PerCpu::spin_guard_depth()
     } else {
         0
     };
@@ -728,7 +731,7 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
     {
         let cpu = crate::arch::percpu();
         if core::ptr::from_ref(cpu).addr() == enter_cpu {
-            cpu.swap_spin_guard_covered(prev_spin.min(before_spin));
+            super::percpu::PerCpu::swap_spin_guard_covered(prev_spin.min(before_spin));
         }
     }
     // SAFETY: `call` returned normally so `undo` did not run.
@@ -750,7 +753,7 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
     {
         let cpu = crate::arch::percpu();
         if core::ptr::from_ref(cpu).addr() == enter_cpu {
-            let after_spin = cpu.spin_guard_depth();
+            let after_spin = super::percpu::PerCpu::spin_guard_depth();
             let uncovered_spin = slot.entry_spin_live.saturating_sub(prev_spin);
             let dropped_spin = before_spin.saturating_sub(after_spin);
             if uncovered_spin > 0 && dropped_spin < uncovered_spin && after_spin > prev_spin {

@@ -1358,6 +1358,7 @@ pub struct TestState {
     pub watchdog: Option<(usize, bool, usize)>,
     pub reported_on: bool,
     pub serving: u32,
+    pub queued: bool,
     pub other_callbacks: [usize; 4],
 }
 
@@ -1387,6 +1388,7 @@ pub fn test_state(handle: *mut c_void) -> TestState {
             watchdog: fx.watchdog,
             reported_on: fx.reported_on,
             serving: fx.serving,
+            queued: fx.queued,
             other_callbacks: [
                 fx.callbacks.ComponentIdleStateCallback.addr(),
                 fx.callbacks.DevicePowerRequiredCallback.addr(),

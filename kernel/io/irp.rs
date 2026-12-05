@@ -34,6 +34,7 @@ pub fn max_aggregate_system_buffers() -> usize {
     nk_io::budget::system_buffer_limits(total_bytes).1
 }
 
+// ATOMIC(stat): diagnostic counter of allocated IRP SystemBuffer bytes
 static SYSTEM_BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// Current aggregate bytes charged to in-flight buffered I/O system buffers.
@@ -132,10 +133,12 @@ struct Private {
     /// Thread whose intrusive `irp_list` (`IRP.ThreadListEntry`) currently
     /// contains this IRP, or null. Holds one OB reference on the thread until
     /// unlinked in [`untrack_irp`].
+    // ATOMIC(debt(OwnerCell)): owning thread pointer for IRP list tracking
     tracked_thread: AtomicPtr<ke::thread::Thread>,
     /// `FILE_OBJECT` whose intrusive `IrpList` (`file_link`) currently
     /// contains this IRP, or null. Holds one OB reference on the file object
     /// until unlinked in [`untrack_irp`].
+    // ATOMIC(debt(OwnerCell)): owning FILE_OBJECT pointer for IRP list tracking
     tracked_file: AtomicPtr<FILE_OBJECT>,
     /// Caller's `IO_STATUS_BLOCK` address (for `NtCancelIoFileEx` and
     /// `NtCancelSynchronousIoFile` filtering).
@@ -164,6 +167,7 @@ struct Private {
     user_event_raw: usize,
     /// Lifetime references held by final completion (1) plus any concurrent
     /// cancellers; `free_now` runs when this hits 0.
+    // ATOMIC(lock): IRP lifetime reference count shared by completion and cancellation
     live_refs: AtomicU32,
     /// Dynamic priority boost passed to `IofCompleteRequest`, forwarded to
     /// event signaling in `complete_request`.
@@ -2150,6 +2154,7 @@ pub extern "C" fn PoStartNextPowerIrp(_irp: *mut IRP) {}
 /// cancel routine is entered holding and must release. It is a driver's
 /// kind of lock (taken here, released there), so it is not one of NK's
 /// ranked locks.
+// ATOMIC(lock): global driver-visible IRP cancel spin lock (IoAcquireCancelSpinLock)
 static CANCEL_LOCK: AtomicBool = AtomicBool::new(false);
 
 /// [`IoAcquireCancelSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioacquirecancelspinlock):
@@ -2208,6 +2213,7 @@ pub unsafe extern "C" fn IoCancelIrp(irp: *mut IRP) -> u8 {
         // cancellable installs the routine, then reads the flag. Both
         // orders must be seen by both sides: sequentially consistent
         // operations (`doc/design/io.md`).
+        // SeqCst: pairs with cancel-routine installers' swap(CancelRoutine)/load(Cancel) Dekker.
         cancel_flag(irp).store(1, Ordering::SeqCst);
         // Taken out in one step: the driver takes it out the same way
         // when it means to complete the request itself.

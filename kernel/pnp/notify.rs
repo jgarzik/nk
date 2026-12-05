@@ -31,7 +31,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::io::{DRIVER_OBJECT, UNICODE_STRING};
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
@@ -39,6 +39,7 @@ use nk_ntabi::status::*;
 /// Monotonic identifier for registrations and unregister claims so queued
 /// worker deliveries never match a replacement registration that reused an
 /// address (ABA).
+// ATOMIC(stat): monotonic PnP notification registration ID generator
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// One registration. Its address is the opaque handle handed to the driver;
@@ -211,9 +212,6 @@ fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
     let _ = unsafe { pool::free(block) };
 }
 
-/// Number of async PnP notification events queued or currently delivering.
-static PENDING_EVENTS: AtomicUsize = AtomicUsize::new(0);
-
 /// One queued asynchronous PnP notification delivered in strict FIFO order.
 enum NotifyEvent {
     Interface {
@@ -230,6 +228,9 @@ enum NotifyEvent {
 struct DispatchQueue {
     events: VecDeque<NotifyEvent>,
     running: bool,
+    /// Waiter events parked in [`wait_idle`] until `events` is empty and
+    /// `running` transitions back to `false`.
+    waiters: Vec<object::ObRef<nk_ntabi::ke::KEVENT>>,
 }
 
 /// Serialized FIFO queue for async PnP notifications so arrival/removal
@@ -240,6 +241,7 @@ static DISPATCH_QUEUE: SpinLock<DispatchQueue> = SpinLock::new(
     DispatchQueue {
         events: VecDeque::new(),
         running: false,
+        waiters: Vec::new(),
     },
 );
 
@@ -251,18 +253,23 @@ unsafe extern "C" fn drain_queue(parameter: *mut c_void) {
     // SAFETY: created with `Box::into_raw` in `enqueue_event`.
     drop(unsafe { alloc::boxed::Box::from_raw(parameter.cast::<nk_ntabi::ex::WORK_QUEUE_ITEM>()) });
     loop {
-        let next = {
+        let (next, wake_waiters) = {
             let mut queue = DISPATCH_QUEUE.lock();
             match queue.events.pop_front() {
-                Some(event) => Some(event),
+                Some(event) => (Some(event), Vec::new()),
                 None => {
                     // Release backing capacity when empty so leak checks see none.
                     queue.events = VecDeque::new();
                     queue.running = false;
-                    None
+                    (None, core::mem::take(&mut queue.waiters))
                 }
             }
         };
+        if !wake_waiters.is_empty() {
+            for ev in wake_waiters {
+                crate::ob::event::signal_event_ref(&ev);
+            }
+        }
         let Some(event) = next else {
             return;
         };
@@ -297,14 +304,12 @@ unsafe extern "C" fn drain_queue(parameter: *mut c_void) {
                 }
             }
         }
-        PENDING_EVENTS.fetch_sub(1, Ordering::Release);
     }
 }
 
 /// Push `event` onto the serialized FIFO notification queue and kick the
 /// single worker drainer if none is active.
 fn enqueue_event(event: NotifyEvent) {
-    PENDING_EVENTS.fetch_add(1, Ordering::AcqRel);
     let start_worker = {
         let mut queue = DISPATCH_QUEUE.lock();
         queue.events.push_back(event);
@@ -332,11 +337,31 @@ fn enqueue_event(event: NotifyEvent) {
 /// Wait until all queued async PnP notifications have been delivered.
 /// Called at `PASSIVE_LEVEL` with no PnP lock held.
 pub fn wait_idle() {
-    while PENDING_EVENTS.load(Ordering::Acquire) != 0 {
-        // Sleep briefly rather than spinning on `yield_now` so a higher-priority
-        // caller cannot starve `DELAYED_WORK_QUEUE` (`drain_queue`).
-        // SAFETY: relative delay wait at PASSIVE_LEVEL with no object.
-        unsafe { crate::ke::wait::wait(None, Some(-10_000)) };
+    loop {
+        {
+            let queue = DISPATCH_QUEUE.lock();
+            if !queue.running && queue.events.is_empty() {
+                return;
+            }
+        }
+        let Some(ev) = crate::ob::create_notification_event_ref() else {
+            // SAFETY: relative fallback delay if event allocation fails.
+            unsafe { crate::ke::wait::wait(None, Some(-10_000)) };
+            continue;
+        };
+        let parked = {
+            let mut queue = DISPATCH_QUEUE.lock();
+            if !queue.running && queue.events.is_empty() {
+                false
+            } else {
+                queue.waiters.push(ev.clone());
+                true
+            }
+        };
+        if !parked {
+            return;
+        }
+        crate::ob::event::wait_event_ref(&ev);
     }
 }
 
