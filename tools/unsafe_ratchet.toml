@@ -60,7 +60,6 @@ s1_allowlist = [
     "kernel/mm/section.rs::set_subsection",
     "kernel/mm/view.rs::adjust_data_view_counts",
     "kernel/mm/view.rs::hold_subsection",
-    "kernel/mm/view.rs::map_view_of_section",
     "kernel/mm/view.rs::release_subsection_hold",
     "kernel/mm/writer.rs::write_one_cluster",
     "kernel/ob/handle.rs::reference_for",
@@ -124,16 +123,16 @@ transmute_allowlist = [
 ]
 
 [production]
-interior_unsafe_fn = 1107
-unsafe_stmts = 13957
+interior_unsafe_fn = 1106
+unsafe_stmts = 13952
 safe_fn_raw_ptr = 327
 unsafe_impl_send_sync = 94
 missing_invariants = 20
 per_the_contract_safe = 33
-per_the_contract_interior = 844
+per_the_contract_interior = 843
 mode_lowering = 87
-dot_body = 78
-provenance = 328
+dot_body = 77
+provenance = 327
 ignored_user_params = 56
 atomics = 476
 
@@ -145,15 +144,15 @@ dot_body = 17
 
 [subsystems.alpc]
 interior_unsafe_fn = 0
-unsafe_stmts = 57
+unsafe_stmts = 53
 safe_fn_raw_ptr = 8
 unsafe_impl_send_sync = 2
 missing_invariants = 0
 per_the_contract_safe = 0
 per_the_contract_interior = 0
 mode_lowering = 0
-dot_body = 9
-provenance = 22
+dot_body = 8
+provenance = 21
 ignored_user_params = 5
 atomics = 0
 
@@ -326,13 +325,13 @@ ignored_user_params = 0
 atomics = 2
 
 [subsystems.mm]
-interior_unsafe_fn = 57
-unsafe_stmts = 627
+interior_unsafe_fn = 56
+unsafe_stmts = 626
 safe_fn_raw_ptr = 56
 unsafe_impl_send_sync = 13
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 42
+per_the_contract_interior = 41
 mode_lowering = 1
 dot_body = 1
 provenance = 16

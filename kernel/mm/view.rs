@@ -1473,6 +1473,153 @@ pub unsafe fn map_view_in_space(
     }
 }
 
+/// A mapped section view in a borrowed [`AddressSpace`] guarded by its
+/// [`Vad::generation`] for safe copy-out rollback.
+///
+/// Dropping an uncommitted `PendingView` unmaps the view ONLY if the VAD at
+/// `base` still carries the exact `generation` minted when this mapping was
+/// inserted, so a concurrent unmap + remap at the same VA can never lose its
+/// replacement view.
+#[must_use = "commit a PendingView once copy-out succeeds or drop it to roll back"]
+pub struct PendingView<'a> {
+    space: &'a AddressSpace,
+    base: u64,
+    size: u64,
+    generation: u64,
+    committed: bool,
+}
+
+impl PendingView<'_> {
+    /// Page-aligned base virtual address of the mapped view.
+    #[inline]
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Byte size of the mapped view.
+    #[inline]
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Monotonic [`Vad::generation`] stamped when this view was inserted.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Disarm rollback once output parameters have been copied out.
+    #[inline]
+    pub fn commit(mut self) -> (u64, u64) {
+        self.committed = true;
+        (self.base, self.size)
+    }
+}
+
+impl Drop for PendingView<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = unmap_view_if_generation(self.space, self.base, self.generation);
+        }
+    }
+}
+
+/// Owned counterpart of [`PendingView`] holding a counted `ObRef<Process>` so
+/// helpers like ALPC/LPC can return a rollback-guarded view across function
+/// boundaries without borrowing an [`AddressSpace`].
+#[must_use = "commit a PendingProcessView once copy-out succeeds or drop it to roll back"]
+pub struct PendingProcessView {
+    process: object::ObRef<crate::ps::process::Process>,
+    base: u64,
+    size: u64,
+    generation: u64,
+    committed: bool,
+}
+
+impl PendingProcessView {
+    /// Base virtual address as `u64`.
+    #[inline]
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Base virtual address as `usize`.
+    #[inline]
+    pub fn base_usize(&self) -> usize {
+        self.base as usize
+    }
+
+    /// Byte size of the mapped view.
+    #[inline]
+    pub fn size(&self) -> usize {
+        self.size as usize
+    }
+
+    /// Disarm rollback once output parameters have been copied out.
+    #[inline]
+    pub fn commit(mut self) -> (u64, u64) {
+        self.committed = true;
+        (self.base, self.size)
+    }
+}
+
+impl Drop for PendingProcessView {
+    fn drop(&mut self) {
+        if !self.committed {
+            // SAFETY: `self.process` keeps the target `EPROCESS` and its `AddressSpace` alive.
+            if let Some(space) = unsafe { crate::ps::process::address_space(self.process.as_ptr()) }
+            {
+                let _ = unmap_view_if_generation(space, self.base, self.generation);
+            }
+        }
+    }
+}
+
+/// Map a view of `section` into the current process's address space, returning
+/// an owned [`PendingProcessView`] whose [`Drop`] performs a generation-checked
+/// rollback unless [`PendingProcessView::commit`] is called.
+pub fn map_view_in_current_pending(
+    section: &object::ObRef<section::Section>,
+    section_offset: u64,
+    req_view_size: u64,
+    win32_protect: u32,
+) -> Result<PendingProcessView, NTSTATUS> {
+    let proc_ptr = crate::ps::process::PsGetCurrentProcess();
+    if proc_ptr.is_null() {
+        return Err(STATUS_INVALID_HANDLE);
+    }
+    // SAFETY: current process is live; take a counted `ObRef<Process>` keeping
+    // its `AddressSpace` alive.
+    let (proc_ref, space) = unsafe {
+        let r = object::ObRef::new_typed(proc_ptr);
+        let s = crate::ps::process::address_space(r.as_ptr());
+        (r, s)
+    };
+    let Some(space) = space else {
+        return Err(STATUS_INVALID_HANDLE);
+    };
+    let (pending, _) = map_view_in_space_pending(
+        section,
+        space,
+        0,
+        section_offset,
+        req_view_size,
+        0,
+        0,
+        win32_protect,
+        USER_PROBE_VA,
+    )?;
+    let generation = pending.generation();
+    let (base, size) = pending.commit();
+    Ok(PendingProcessView {
+        process: proc_ref,
+        base,
+        size,
+        generation,
+        committed: false,
+    })
+}
+
 /// As [`map_view_in_space`], additionally pre-committing `commit_size` bytes
 /// from `section_offset` when mapping a `SEC_RESERVE` pagefile section.
 ///
@@ -1491,11 +1638,40 @@ pub unsafe fn map_view_in_space_commit(
     max_va: u64,
 ) -> Result<(u64, u64, NTSTATUS), NTSTATUS> {
     // SAFETY: per the contract.
-    let Some(user_sec) = (unsafe { section::user_section(section_body) }) else {
+    let sec_ref = unsafe { object::ObRef::new_typed(section_body) };
+    let (pending, status) = map_view_in_space_pending(
+        &sec_ref,
+        space,
+        req_base,
+        section_offset,
+        req_view_size,
+        commit_size,
+        alloc_type,
+        win32_protect,
+        max_va,
+    )?;
+    let (base, size) = pending.commit();
+    Ok((base, size, status))
+}
+
+/// Core view mapping returning a generation-guarded [`PendingView`].
+#[allow(clippy::too_many_arguments)]
+pub fn map_view_in_space_pending<'a>(
+    section: &object::ObRef<section::Section>,
+    space: &'a AddressSpace,
+    req_base: u64,
+    section_offset: u64,
+    req_view_size: u64,
+    commit_size: u64,
+    alloc_type: u32,
+    win32_protect: u32,
+    max_va: u64,
+) -> Result<(PendingView<'a>, NTSTATUS), NTSTATUS> {
+    let section_body = section.as_ptr();
+    let Some(user_sec) = section.user_section() else {
         return Err(STATUS_INVALID_HANDLE);
     };
-    // SAFETY: per the contract.
-    let sec_size = unsafe { section::section_size(section_body) };
+    let sec_size = section.size();
     let is_image = user_sec.is_image();
 
     let (section_offset, req_view_size) = if !is_image {
@@ -1655,8 +1831,7 @@ pub unsafe fn map_view_in_space_commit(
     // Take a counted `ObRef<Section>` owned by this VAD (stored in
     // `AddressSpaceInner::mapped_sections` and released when `DetachedVad` is
     // consumed by `unmap_vad_finish`).
-    // SAFETY: `section_body` is a live `SECTION_TYPE` object.
-    let sec_ref = unsafe { object::ObRef::new_typed(section_body) };
+    let sec_ref = section.clone();
 
     // Increment `ControlArea` / `ImageControlArea` view counts BEFORE inserting
     // the VAD into `inner.vads` so a concurrent `MmPurgeSection` cannot observe
@@ -1702,8 +1877,9 @@ pub unsafe fn map_view_in_space_commit(
         },
         write_watch: false,
         default_committed: !is_reserve_pf,
+        generation: 0,
     };
-    if inner.insert_mapped_vad(vad, sec_ref).is_err() {
+    let Ok(generation) = inner.insert_mapped_vad(vad, sec_ref) else {
         drop(inner);
         if !ca.is_null() {
             let _ = adjust_data_view_counts(ca, section_offset, view_size, share_write, false);
@@ -1712,10 +1888,19 @@ pub unsafe fn map_view_in_space_commit(
             section::adjust_image_view_counts(ica, false);
         }
         return Err(STATUS_CONFLICTING_ADDRESSES);
-    }
+    };
     drop(inner);
 
-    Ok((base, view_size, status))
+    Ok((
+        PendingView {
+            space,
+            base,
+            size: view_size,
+            generation,
+            committed: false,
+        },
+        status,
+    ))
 }
 
 /// Return the `ControlArea` owning PFN prototype subsections for `sec`
@@ -2844,22 +3029,24 @@ pub(crate) fn query_section(
     }
 }
 
-/// Shared pointer-level view mapping core used by both [`map_view_of_section`]
-/// (after handle resolution) and [`MmMapViewOfSection`] (directly on live
-/// `SECTION_TYPE` / `PROCESS_TYPE` object bodies without temporary handles).
-///
-/// # Safety
-/// `section_body` is a live `SECTION_TYPE` object.
+/// Caller I/O parameters for [`map_view_objects`].
+struct MapViewIo<'s> {
+    base_address: UserInOut<'s, *mut c_void>,
+    section_offset: UserInOut<'s, i64>,
+    view_size: UserInOut<'s, usize>,
+}
+
+/// Shared view mapping core used by both [`map_view_of_section`] (after handle
+/// resolution) and [`MmMapViewOfSection`] (directly on live `SECTION_TYPE` /
+/// `PROCESS_TYPE` object bodies without temporary handles).
 #[allow(clippy::too_many_arguments)]
-unsafe fn map_view_objects(
-    section_body: *mut section::Section,
+fn map_view_objects(
+    section: &object::ObRef<section::Section>,
     space: &AddressSpace,
     target_pid: u64,
-    base_address: UserInOut<'_, *mut c_void>,
+    io: MapViewIo<'_>,
     zero_bits: usize,
     commit_size: usize,
-    section_offset: UserInOut<'_, i64>,
-    view_size: UserInOut<'_, usize>,
     inherit_disposition: u32,
     allocation_type: u32,
     win32_protect: u32,
@@ -2867,11 +3054,11 @@ unsafe fn map_view_objects(
     if inherit_disposition != VIEW_SHARE && inherit_disposition != VIEW_UNMAP {
         return Err(STATUS_INVALID_PARAMETER_8);
     }
-    let (req_base_ptr, base_out) = base_address.read_for_write()?;
+    let (req_base_ptr, base_out) = io.base_address.read_for_write()?;
     let req_base = req_base_ptr.addr() as u64;
-    let (req_view_size, size_out) = view_size.read_for_write()?;
+    let (req_view_size, size_out) = io.view_size.read_for_write()?;
     let req_view_size = req_view_size as u64;
-    let (req_offset_opt, offset_out) = section_offset.read_opt_for_write()?;
+    let (req_offset_opt, offset_out) = io.section_offset.read_opt_for_write()?;
     let req_offset = match req_offset_opt {
         None => 0u64,
         Some(v) if v < 0 => return Err(STATUS_INVALID_PARAMETER_6),
@@ -2879,47 +3066,36 @@ unsafe fn map_view_objects(
     };
     let max_va = super::vm::zero_bits_ceiling(zero_bits)?;
 
-    // SAFETY: caller guarantees `section_body` is a live `SECTION_TYPE`.
-    let (out_base, out_size, status) = unsafe {
-        map_view_in_space_commit(
-            section_body,
-            space,
-            req_base,
-            req_offset,
-            req_view_size,
-            commit_size as u64,
-            allocation_type,
-            win32_protect,
-            max_va,
-        )
-    }?;
-
-    if let Err(st) = base_out.write(core::ptr::with_exposed_provenance_mut(out_base as usize)) {
-        let _ = unmap_view_in_space(space, out_base);
-        return Err(st);
-    }
-    if let Err(st) = size_out.write(out_size as usize) {
-        let _ = unmap_view_in_space(space, out_base);
-        return Err(st);
-    }
+    let (pending, status) = map_view_in_space_pending(
+        section,
+        space,
+        req_base,
+        req_offset,
+        req_view_size,
+        commit_size as u64,
+        allocation_type,
+        win32_protect,
+        max_va,
+    )?;
+    let out_base = pending.base();
+    let out_size = pending.size();
+    base_out.write(core::ptr::with_exposed_provenance_mut(out_base as usize))?;
+    size_out.write(out_size as usize)?;
     if req_offset_opt.is_some() {
         let aligned_off = req_offset & !(ALLOC_GRANULARITY - 1);
-        if let Err(st) = offset_out.write(aligned_off as i64) {
-            let _ = unmap_view_in_space(space, out_base);
-            return Err(st);
-        }
+        offset_out.write(aligned_off as i64)?;
     }
-    if crate::ps::notify::has_image_callbacks() {
-        // SAFETY: `section_body` is a live `SECTION_TYPE` kept alive by the caller.
-        if let Some(UserSection::Image(img, _)) = unsafe { section::user_section(section_body) } {
-            crate::ps::notify::notify_image_load(
-                &img.file_name,
-                target_pid,
-                out_base,
-                out_size as usize,
-                false,
-            );
-        }
+    let _ = pending.commit();
+    if crate::ps::notify::has_image_callbacks()
+        && let Some(UserSection::Image(img, _)) = section.user_section()
+    {
+        crate::ps::notify::notify_image_load(
+            &img.file_name,
+            target_pid,
+            out_base,
+            out_size as usize,
+            false,
+        );
     }
     Ok(status)
 }
@@ -2955,26 +3131,39 @@ pub(crate) fn map_view_of_section(
     let target = resolve_target_process(rq, process_handle, PROCESS_VM_OPERATION)?;
     let space = target.space()?;
     let target_pid = target.pid();
-    // SAFETY: `sec_ob` keeps the section alive and `target` keeps `space` alive.
-    unsafe {
-        map_view_objects(
-            sec_ob.as_ptr(),
-            space,
-            target_pid,
+    map_view_objects(
+        &sec_ob,
+        space,
+        target_pid,
+        MapViewIo {
             base_address,
-            zero_bits,
-            commit_size,
             section_offset,
             view_size,
-            inherit_disposition,
-            allocation_type,
-            win32_protect,
-        )
-    }
+        },
+        zero_bits,
+        commit_size,
+        inherit_disposition,
+        allocation_type,
+        win32_protect,
+    )
 }
 
 /// Unmap the mapped view containing `base_va` from `space`.
 pub fn unmap_view_in_space(space: &AddressSpace, base_va: u64) -> NTSTATUS {
+    unmap_view_in_space_checked(space, base_va, None)
+}
+
+/// Unmap the mapped view starting at `base_va` from `space` ONLY if its
+/// [`Vad::generation`] matches `expected_gen`.
+pub fn unmap_view_if_generation(space: &AddressSpace, base_va: u64, expected_gen: u64) -> NTSTATUS {
+    unmap_view_in_space_checked(space, base_va, Some(expected_gen))
+}
+
+fn unmap_view_in_space_checked(
+    space: &AddressSpace,
+    base_va: u64,
+    expected_gen: Option<u64>,
+) -> NTSTATUS {
     let va = base_va & !PAGE_MASK;
     let vad = {
         let mut inner = space.lock();
@@ -2985,6 +3174,11 @@ pub fn unmap_view_in_space(space: &AddressSpace, base_va: u64) -> NTSTATUS {
             return STATUS_NOT_MAPPED_VIEW;
         };
         if !matches!(found.kind, VadKind::Mapped { .. }) {
+            return STATUS_NOT_MAPPED_VIEW;
+        }
+        if let Some(gen_id) = expected_gen
+            && (found.start != va || found.generation != gen_id)
+        {
             return STATUS_NOT_MAPPED_VIEW;
         }
         if inner.is_secured(found.start, found.end) {
@@ -3672,23 +3866,35 @@ pub unsafe extern "C" fn MmMapViewOfSection(
             .read_unaligned()
     };
     // SAFETY: live section & process objects with kernel-mode pointer parameters.
-    let rq = unsafe { Requestor::kernel() };
+    let (sec_ref, rq) = unsafe {
+        (
+            object::ObRef::new_typed(section_object),
+            Requestor::kernel(),
+        )
+    };
     // SAFETY: kernel-mode `MmMapViewOfSection` caller guarantees live pointer parameters.
-    let st = match unsafe {
-        map_view_objects(
-            section_object,
-            space,
-            target_pid,
+    let (base_io, off_io, size_io) = unsafe {
+        (
             UserInOut::new(base_address, &rq),
-            zero_bits,
-            commit_size,
             UserInOut::new(section_offset, &rq),
             UserInOut::new(view_size, &rq),
-            inherit_disposition,
-            allocation_type,
-            win32_protect,
         )
-    } {
+    };
+    let st = match map_view_objects(
+        &sec_ref,
+        space,
+        target_pid,
+        MapViewIo {
+            base_address: base_io,
+            section_offset: off_io,
+            view_size: size_io,
+        },
+        zero_bits,
+        commit_size,
+        inherit_disposition,
+        allocation_type,
+        win32_protect,
+    ) {
         Ok(s) | Err(s) => s,
     };
     if !nt_success(st) && crate::kd::trace_miss() {

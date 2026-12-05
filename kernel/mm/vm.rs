@@ -815,6 +815,7 @@ fn allocate_vm(
         committed_pages: if do_commit { pages } else { 0 },
         write_watch: do_write_watch,
         default_committed: do_commit,
+        generation: 0,
     };
     let ww_bitmap = if do_write_watch {
         match super::space::WriteWatchBitmap::try_new(start, end) {
@@ -1223,6 +1224,7 @@ fn free_vm(
                     committed_pages: prefix_committed,
                     write_watch: vad.write_watch,
                     default_committed: vad.default_committed,
+                    generation: 0,
                 });
                 debug_assert!(inserted.is_ok(), "prefix VAD re-insert after split failed");
                 if let Some(bm) = prefix_ww {
@@ -1239,6 +1241,7 @@ fn free_vm(
                     committed_pages: suffix_committed,
                     write_watch: vad.write_watch,
                     default_committed: vad.default_committed,
+                    generation: 0,
                 });
                 debug_assert!(inserted.is_ok(), "suffix VAD re-insert after split failed");
                 if let Some(bm) = suffix_ww {

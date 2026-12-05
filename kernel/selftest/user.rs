@@ -2459,7 +2459,89 @@ nk_user_stub_cb_end:
             process::KeUnstackDetachProcess(&raw mut apc_state);
             drop(proc_ref);
             res
+        }?;
+        check_pending_view_generation()
+    }
+
+    /// Verify that dropping an uncommitted `PendingView` rolls back an
+    /// uncontested view, AND does not unmap a replacement view mapped at the
+    /// same VA after a concurrent unmap + remap.
+    fn check_pending_view_generation() -> Result<(), &'static str> {
+        use nk_mm::protect::PAGE_READWRITE;
+
+        let mut space = mm::space::AddressSpace::new()
+            .ok_or("AddressSpace::new failed for PendingView test")?;
+        let sec_a = mm::view::create_pagefile_section(mm::PAGE_SIZE as u64, PAGE_READWRITE, true)
+            .map_err(|_| "PendingView test create_pagefile_section A failed")?;
+        let sec_b = mm::view::create_pagefile_section(mm::PAGE_SIZE as u64, PAGE_READWRITE, true)
+            .map_err(|_| "PendingView test create_pagefile_section B failed")?;
+        const TARGET_VA: u64 = 0x1000_0000;
+
+        // 1. Uncontested rollback: dropping `pending_uncontested` unmaps `TARGET_VA`.
+        let (pending_uncontested, _) = mm::view::map_view_in_space_pending(
+            &sec_a,
+            &space,
+            TARGET_VA,
+            0,
+            mm::PAGE_SIZE as u64,
+            0,
+            0,
+            PAGE_READWRITE,
+            nk_mm::vad::USER_PROBE_VA,
+        )
+        .map_err(|_| "PendingView uncontested map failed")?;
+        drop(pending_uncontested);
+        if space.lock().vads.get(TARGET_VA).is_some() {
+            space.destroy();
+            return Err("dropping uncommitted PendingView did not roll back uncontested view");
         }
+
+        // 2. Concurrent unmap + remap at the exact same VA before rollback:
+        //    dropping `pending_a` must leave `sec_b` mapped intact.
+        let (pending_a, _) = mm::view::map_view_in_space_pending(
+            &sec_a,
+            &space,
+            TARGET_VA,
+            0,
+            mm::PAGE_SIZE as u64,
+            0,
+            0,
+            PAGE_READWRITE,
+            nk_mm::vad::USER_PROBE_VA,
+        )
+        .map_err(|_| "PendingView map A failed")?;
+        if mm::view::unmap_view_in_space(&space, TARGET_VA) != STATUS_SUCCESS {
+            drop(pending_a);
+            space.destroy();
+            return Err("simulated concurrent unmap of view A failed");
+        }
+        let (pending_b, _) = mm::view::map_view_in_space_pending(
+            &sec_b,
+            &space,
+            TARGET_VA,
+            0,
+            mm::PAGE_SIZE as u64,
+            0,
+            0,
+            PAGE_READWRITE,
+            nk_mm::vad::USER_PROBE_VA,
+        )
+        .map_err(|_| "PendingView map B at same VA failed")?;
+        let gen_b = pending_b.generation();
+        let _ = pending_b.commit();
+
+        // Roll back A: must NOT disturb B!
+        drop(pending_a);
+        let survived = space
+            .lock()
+            .vads
+            .get(TARGET_VA)
+            .is_some_and(|v| v.generation == gen_b);
+        space.destroy();
+        if !survived {
+            return Err("PendingView rollback unmapped replacement view at same VA");
+        }
+        Ok(())
     }
 
     #[cfg(target_arch = "x86_64")]

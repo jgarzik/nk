@@ -68,6 +68,9 @@ pub struct Vad {
     /// True when untouched (`0`) leaf PTEs inside this VAD are lazily committed
     /// (demand-zero with `protect` for `Private`, or default prototype for `Mapped`).
     pub default_committed: bool,
+    /// Monotonic generation stamped by [`VadTree::insert`] so view rollbacks
+    /// can verify the VAD at a VA is still the exact view they created.
+    pub generation: u64,
 }
 
 /// A range pinned in a user address space via `MmSecureVirtualMemory`.
@@ -156,6 +159,7 @@ pub enum VadError {
 #[derive(Debug, Default)]
 pub struct VadTree {
     nodes: BTreeMap<u64, Vad>,
+    next_generation: u64,
 }
 
 const fn align_up(value: u64, align: u64) -> Option<u64> {
@@ -179,6 +183,7 @@ impl VadTree {
     pub const fn new() -> Self {
         Self {
             nodes: BTreeMap::new(),
+            next_generation: 0,
         }
     }
 
@@ -234,8 +239,9 @@ impl VadTree {
         false
     }
 
-    /// Insert a validated non-overlapping VAD.
-    pub fn insert(&mut self, vad: Vad) -> Result<(), VadError> {
+    /// Insert a validated non-overlapping VAD, stamping a unique monotonic
+    /// [`Vad::generation`] and returning it.
+    pub fn insert_with_gen(&mut self, mut vad: Vad) -> Result<u64, VadError> {
         if vad.start < MIN_USER_VA
             || vad.end > USER_PROBE_VA
             || vad.start >= vad.end
@@ -247,8 +253,19 @@ impl VadTree {
         if self.overlaps(vad.start, vad.end) {
             return Err(VadError::Overlap);
         }
+        self.next_generation = self.next_generation.wrapping_add(1);
+        if self.next_generation == 0 {
+            self.next_generation = 1;
+        }
+        let generation = self.next_generation;
+        vad.generation = generation;
         self.nodes.insert(vad.start, vad);
-        Ok(())
+        Ok(generation)
+    }
+
+    /// Insert a validated non-overlapping VAD.
+    pub fn insert(&mut self, vad: Vad) -> Result<(), VadError> {
+        self.insert_with_gen(vad).map(|_| ())
     }
 
     /// Remove and return the VAD starting at `start`.
@@ -391,6 +408,7 @@ mod tests {
             committed_pages: 0,
             write_watch: false,
             default_committed: false,
+            generation: 0,
         }
     }
 
@@ -613,7 +631,7 @@ mod tests {
         assert!(tree.overlaps(0x20_0000, 0x20_0000));
         tree.insert(v).unwrap();
         assert!(!tree.is_empty());
-        assert_eq!(tree.get(0x10_0000), Some(&v));
+        assert_eq!(tree.get(0x10_0000), Some(&Vad { generation: 1, ..v }));
         assert_eq!(tree.get(0x10_1000), None);
         tree.find_containing_mut(0x10_2000).unwrap().committed_pages = 2;
         assert_eq!(tree.get(0x10_0000).unwrap().committed_pages, 2);
@@ -741,5 +759,24 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn vad_generations_increase_across_reinsert_at_same_va() {
+        let mut tree = VadTree::new();
+        let g1 = tree
+            .insert_with_gen(priv_vad(0x10_0000, 0x11_0000))
+            .unwrap();
+        assert_ne!(g1, 0);
+        assert_eq!(tree.get(0x10_0000).unwrap().generation, g1);
+
+        let removed = tree.remove(0x10_0000).unwrap();
+        assert_eq!(removed.generation, g1);
+
+        let g2 = tree
+            .insert_with_gen(priv_vad(0x10_0000, 0x11_0000))
+            .unwrap();
+        assert!(g2 > g1);
+        assert_eq!(tree.get(0x10_0000).unwrap().generation, g2);
     }
 }
