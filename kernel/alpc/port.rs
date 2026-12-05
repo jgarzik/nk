@@ -432,11 +432,16 @@ fn connect_port_common<'s>(
         None => (0u32, 0usize, nk_alpc::SECURITY_IMPERSONATION),
     };
     let timeout_val = timeout.read_opt()?;
-    let (conn_cb_id, conn_payload, conn_out_buf) = if connection_message.is_null() {
-        (0usize, Vec::new(), None)
+    let (conn_cb_id, conn_payload, conn_out_buf, conn_total_len) = if connection_message.is_null() {
+        (0usize, Vec::new(), None, 0usize)
     } else {
         let (h, p, out_buf) = capture_port_message_for_write(connection_message)?;
-        (h.ClientViewSizeOrCallbackId, p, Some(out_buf))
+        (
+            h.ClientViewSizeOrCallbackId,
+            p,
+            Some(out_buf),
+            usize::from(h.TotalLength),
+        )
     };
 
     // Resolve `conn_id` only if `out_message_attributes` is present so view
@@ -528,8 +533,8 @@ fn connect_port_common<'s>(
                 sender: None,
             };
             if let Some(conn_out) = conn_out_buf {
-                let port_max_total = port_max_message_total(connected.client_id);
-                write_port_message(conn_out, buffer_length, port_max_total, &reply_msg)?;
+                let fallback_cap = port_max_message_total(connected.client_id).min(conn_total_len);
+                write_port_message(conn_out, buffer_length, fallback_cap, &reply_msg)?;
             }
             write_recv_attrs(rq, connected.client_id, in_message_attributes, &reply_msg)?;
             let h = open_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, oa_attrs)?;
@@ -562,8 +567,8 @@ fn connect_port_common<'s>(
                     extra_handles: Vec::new(),
                     sender: None,
                 };
-                let port_max_total = port_max_message_total(connected.client_id);
-                let _ = write_port_message(conn_out, buffer_length, port_max_total, &msg);
+                let fallback_cap = port_max_message_total(connected.client_id).min(conn_total_len);
+                let _ = write_port_message(conn_out, buffer_length, fallback_cap, &msg);
             }
             Err(STATUS_PORT_CONNECTION_REFUSED)
         }

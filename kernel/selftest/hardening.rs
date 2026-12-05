@@ -3128,9 +3128,10 @@ nk_harden_ss_end:
             }
 
             // 4. Forged `MessageId` / `ClientId` must be rejected by all sender queries.
-            let mut forged: PORT_MESSAGE =
-                // SAFETY: `PORT_MESSAGE` is POD.
-                unsafe { core::mem::zeroed() };
+            let mut forged: PORT_MESSAGE = <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
+                &[0u8; size_of::<PORT_MESSAGE>()],
+            )
+            .ok_or("zero PORT_MESSAGE")?;
             forged.MessageId = 0xDEAD_BEEF;
             forged.ClientId.UniqueProcess = core::ptr::with_exposed_provenance_mut(4);
             forged.ClientId.UniqueThread = core::ptr::with_exposed_provenance_mut(8);
@@ -3198,9 +3199,10 @@ nk_harden_ss_end:
             if crate::svc::nt::NtAlpcDisconnectPort(port_b, 0) != STATUS_SUCCESS {
                 return Err("NtAlpcDisconnectPort failed");
             }
-            let mut rmsg: PORT_MESSAGE =
-                // SAFETY: `PORT_MESSAGE` is POD.
-                unsafe { core::mem::zeroed() };
+            let mut rmsg: PORT_MESSAGE = <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
+                &[0u8; size_of::<PORT_MESSAGE>()],
+            )
+            .ok_or("zero PORT_MESSAGE")?;
             let mut rlen = size_of::<PORT_MESSAGE>();
             // SAFETY: valid kernel pointers.
             let st_disc = unsafe {
@@ -3434,8 +3436,11 @@ nk_harden_ss_end:
                     return Err("PsImpersonateClient(Identification) failed");
                 }
                 // Request `SecurityImpersonation` (2) in `ALPC_PORT_ATTRIBUTES.SecurityQos`.
-                // SAFETY: POD struct.
-                let mut pa: ALPC_PORT_ATTRIBUTES = unsafe { core::mem::zeroed() };
+                let mut pa: ALPC_PORT_ATTRIBUTES =
+                    <ALPC_PORT_ATTRIBUTES as crate::svc::pod::FromBytes>::read_from(
+                        &[0u8; size_of::<ALPC_PORT_ATTRIBUTES>()],
+                    )
+                    .ok_or("zero ALPC_PORT_ATTRIBUTES")?;
                 pa.SecurityQos.Length =
                     size_of::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>() as u32;
                 pa.SecurityQos.ImpersonationLevel = nk_alpc::SECURITY_IMPERSONATION;
@@ -3459,8 +3464,11 @@ nk_harden_ss_end:
                 crate::se::impersonate::PsRevertToSelf();
                 let mut imp_ok = false;
                 if st_conn == STATUS_SUCCESS {
-                    // SAFETY: POD struct.
-                    let mut req_msg: PORT_MESSAGE = unsafe { core::mem::zeroed() };
+                    let mut req_msg: PORT_MESSAGE =
+                        <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
+                            &[0u8; size_of::<PORT_MESSAGE>()],
+                        )
+                        .ok_or("zero PORT_MESSAGE")?;
                     let mut rlen = size_of::<PORT_MESSAGE>();
                     let zero_to = 0i64;
                     // SAFETY: kernel-mode receive + impersonate.
@@ -5625,8 +5633,10 @@ nk_harden_ss_end:
                     SecurityQualityOfService: core::ptr::null_mut(),
                 };
                 let mut pattr: ALPC_PORT_ATTRIBUTES =
-                    // SAFETY: POD.
-                    unsafe { core::mem::zeroed() };
+                    <ALPC_PORT_ATTRIBUTES as crate::svc::pod::FromBytes>::read_from(
+                        &[0u8; size_of::<ALPC_PORT_ATTRIBUTES>()],
+                    )
+                    .ok_or("zero ALPC_PORT_ATTRIBUTES")?;
                 pattr.MaxMessageLength = 256;
                 let mut srv_port = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: kernel pointers.
@@ -5646,9 +5656,13 @@ nk_harden_ss_end:
                 ACCEPT_DONE.store(0, Ordering::Release);
                 fn accept_worker(srv_addr: usize) {
                     let srv = nk_ntabi::ob::Handle::from_usize(srv_addr);
-                    let mut conn_msg: PORT_MESSAGE =
-                        // SAFETY: POD.
-                        unsafe { core::mem::zeroed() };
+                    let Some(mut conn_msg) =
+                        <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
+                            &[0u8; size_of::<PORT_MESSAGE>()],
+                        )
+                    else {
+                        return;
+                    };
                     let mut rlen = size_of::<PORT_MESSAGE>();
                     // SAFETY: kernel pointers.
                     let st = unsafe {
@@ -5884,8 +5898,10 @@ nk_harden_ss_end:
                 }
                 // Client sends a sync request with a 1ms timeout and abandons it.
                 let mut req: PORT_MESSAGE =
-                    // SAFETY: POD.
-                    unsafe { core::mem::zeroed() };
+                    <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
+                        &[0u8; size_of::<PORT_MESSAGE>()],
+                    )
+                    .ok_or("zero PORT_MESSAGE")?;
                 let mut reply_buf = req;
                 req.TotalLength = size_of::<PORT_MESSAGE>() as u16;
                 let mut reply_len = size_of::<PORT_MESSAGE>();
@@ -5905,8 +5921,10 @@ nk_harden_ss_end:
                 };
                 // Server receives the now-abandoned request and tries to reply.
                 let mut srv_msg: PORT_MESSAGE =
-                    // SAFETY: POD.
-                    unsafe { core::mem::zeroed() };
+                    <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
+                        &[0u8; size_of::<PORT_MESSAGE>()],
+                    )
+                    .ok_or("zero PORT_MESSAGE")?;
                 let mut srv_len = size_of::<PORT_MESSAGE>();
                 // SAFETY: kernel pointers.
                 let st_recv = unsafe {
@@ -5939,14 +5957,200 @@ nk_harden_ss_end:
                     };
                 }
                 let after_senders = crate::alpc::delivered_sender_count();
+                // Verify `MaxMessageLength` (256 total bytes) is not double-counted:
+                // a 240-byte payload has TotalLength = 280 > 256 and must be rejected.
+                #[repr(C)]
+                struct OversizedMsg {
+                    hdr: PORT_MESSAGE,
+                    payload: [u8; 240],
+                }
+                let mut big_msg = OversizedMsg {
+                    hdr: <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
+                        &[0u8; size_of::<PORT_MESSAGE>()],
+                    )
+                    .ok_or("zero PORT_MESSAGE")?,
+                    payload: [0x5Au8; 240],
+                };
+                big_msg.hdr.DataLength = 240;
+                big_msg.hdr.TotalLength = (size_of::<PORT_MESSAGE>() + 240) as u16;
+                // SAFETY: kernel stack buffer matching `TotalLength`.
+                let st_big = unsafe {
+                    crate::svc::nt::NtAlpcSendWaitReceivePort(
+                        cli_port,
+                        0,
+                        &raw mut big_msg.hdr,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
                 let _ = crate::ps::NtClose(cli_port);
                 let _ = crate::ps::NtClose(comm_port);
                 let _ = crate::ps::NtClose(srv_port);
+                if st_big != nk_ntabi::status::STATUS_PORT_MESSAGE_TOO_LONG {
+                    return Err(
+                        "ALPC accepted TotalLength > MaxMessageLength (double-counted header)",
+                    );
+                }
                 if st_req != STATUS_TIMEOUT
                     || st_recv != STATUS_SUCCESS
                     || after_senders > before_senders
                 {
                     return Err("ALPC abandoned sync request leaked DELIVERED_SENDERS record");
+                }
+                // Verify `NtAlpcConnectPort` with `BufferLength == NULL` bounds the
+                // connect reply to `connection_message.TotalLength` rather than the
+                // server's default `MaxMessageLength` (65536).
+                {
+                    let mut cap_name: Vec<u16> = "\\NkAlpcConnCapTest".encode_utf16().collect();
+                    let mut cap_us = nk_ntabi::io::UNICODE_STRING {
+                        Length: (cap_name.len() * 2) as u16,
+                        MaximumLength: (cap_name.len() * 2) as u16,
+                        Buffer: cap_name.as_mut_ptr(),
+                    };
+                    let cap_oa = OBJECT_ATTRIBUTES {
+                        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                        RootDirectory: core::ptr::null_mut(),
+                        ObjectName: &raw mut cap_us,
+                        Attributes: 0x40 | 0x200,
+                        SecurityDescriptor: core::ptr::null_mut(),
+                        SecurityQualityOfService: core::ptr::null_mut(),
+                    };
+                    let mut cap_srv = nk_ntabi::ob::Handle::NULL;
+                    // SAFETY: kernel pointers; null `PortAttributes` gives default 65536 max.
+                    if unsafe {
+                        crate::svc::nt::NtAlpcCreatePort(
+                            &raw mut cap_srv,
+                            &raw const cap_oa,
+                            core::ptr::null(),
+                        )
+                    } != STATUS_SUCCESS
+                    {
+                        return Err("ALPC connect cap test: NtAlpcCreatePort failed");
+                    }
+                    static CAP_COMM: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                    CAP_COMM.store(0, Ordering::Release);
+                    fn cap_accept_worker(srv_addr: usize) {
+                        #[repr(C)]
+                        struct ReplyMsg {
+                            hdr: PORT_MESSAGE,
+                            data: [u8; 32],
+                        }
+                        let srv = nk_ntabi::ob::Handle::from_usize(srv_addr);
+                        let Some(hdr) = <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
+                            &[0u8; size_of::<PORT_MESSAGE>()],
+                        ) else {
+                            return;
+                        };
+                        let mut msg = ReplyMsg {
+                            hdr,
+                            data: [0x77; 32],
+                        };
+                        let mut rlen = size_of::<ReplyMsg>();
+                        // SAFETY: kernel pointers.
+                        let st = unsafe {
+                            crate::svc::nt::NtAlpcSendWaitReceivePort(
+                                srv,
+                                0,
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                                &raw mut msg.hdr,
+                                &raw mut rlen,
+                                core::ptr::null_mut(),
+                                core::ptr::null(),
+                            )
+                        };
+                        if st == STATUS_SUCCESS {
+                            msg.hdr.DataLength = 32;
+                            msg.hdr.TotalLength = (size_of::<PORT_MESSAGE>() + 32) as u16;
+                            msg.data = [0x77; 32];
+                            let oa_comm = OBJECT_ATTRIBUTES {
+                                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                                RootDirectory: core::ptr::null_mut(),
+                                ObjectName: core::ptr::null_mut(),
+                                Attributes: 0x200,
+                                SecurityDescriptor: core::ptr::null_mut(),
+                                SecurityQualityOfService: core::ptr::null_mut(),
+                            };
+                            let mut comm = nk_ntabi::ob::Handle::NULL;
+                            // SAFETY: kernel pointers.
+                            let _ = unsafe {
+                                crate::svc::nt::NtAlpcAcceptConnectPort(
+                                    &raw mut comm,
+                                    srv,
+                                    0,
+                                    &raw const oa_comm,
+                                    core::ptr::null(),
+                                    core::ptr::null_mut(),
+                                    &raw mut msg.hdr,
+                                    core::ptr::null_mut(),
+                                    1,
+                                )
+                            };
+                            CAP_COMM.store(comm.as_usize(), Ordering::Release);
+                        }
+                    }
+                    let before_cap_t = crate::ke::thread::count();
+                    let _ = crate::ke::thread::create(
+                        cap_accept_worker,
+                        cap_srv.as_usize(),
+                        crate::ke::thread::NORMAL_PRIORITY,
+                        crate::ke::thread::ANYWHERE,
+                    )
+                    .map_err(|_| "ALPC connect cap test: thread create failed")?;
+                    #[repr(C)]
+                    struct GuardedSmallConn {
+                        hdr: PORT_MESSAGE,
+                        data: [u8; 8],
+                        sentinel: [u8; 32],
+                    }
+                    let mut small_conn = GuardedSmallConn {
+                        hdr: <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
+                            &[0u8; size_of::<PORT_MESSAGE>()],
+                        )
+                        .ok_or("zero PORT_MESSAGE")?,
+                        data: [0x11; 8],
+                        sentinel: [0xCC; 32],
+                    };
+                    small_conn.hdr.DataLength = 8;
+                    small_conn.hdr.TotalLength = (size_of::<PORT_MESSAGE>() + 8) as u16;
+                    let mut cap_cli = nk_ntabi::ob::Handle::NULL;
+                    // SAFETY: kernel pointers; null `BufferLength` must fall back to `TotalLength`.
+                    let st_cap = unsafe {
+                        crate::svc::nt::NtAlpcConnectPort(
+                            &raw mut cap_cli,
+                            &raw const cap_us,
+                            core::ptr::null(),
+                            core::ptr::null(),
+                            ALPC_MSGFLG_SYNC_REQUEST,
+                            core::ptr::null(),
+                            &raw mut small_conn.hdr,
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null(),
+                        )
+                    };
+                    crate::ke::thread::settle(before_cap_t);
+                    let cap_comm =
+                        nk_ntabi::ob::Handle::from_usize(CAP_COMM.load(Ordering::Acquire));
+                    if !cap_cli.is_null() {
+                        let _ = crate::ps::NtClose(cap_cli);
+                    }
+                    if !cap_comm.is_null() {
+                        let _ = crate::ps::NtClose(cap_comm);
+                    }
+                    let _ = crate::ps::NtClose(cap_srv);
+                    if st_cap != nk_ntabi::status::STATUS_BUFFER_TOO_SMALL
+                        || small_conn.sentinel != [0xCC; 32]
+                    {
+                        return Err(
+                            "NtAlpcConnectPort(BufferLength=NULL) overran connection_message.TotalLength",
+                        );
+                    }
                 }
                 // Verify UserMode ALPC handle transfer always reports the real
                 // kernel object type even when the sender writes a forged

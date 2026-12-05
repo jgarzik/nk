@@ -139,7 +139,7 @@ ignored_user_params = 56
 atomics = 476
 
 [selftest]
-unsafe_stmts = 6327
+unsafe_stmts = 6324
 per_the_contract = 70
 provenance = 99
 dot_body = 17

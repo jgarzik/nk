@@ -373,7 +373,7 @@ pub fn init() -> Result<(), &'static str> {
             &raw mut port_h,
             &raw const oa,
             256,
-            RM_BUF_PAYLOAD as u32,
+            size_of::<RmMessage>() as u32,
             0,
         )
     };

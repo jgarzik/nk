@@ -1005,14 +1005,15 @@ pub(super) fn ref_port(
 
 /// Maximum total `PORT_MESSAGE` + payload bytes for `port_id` (used as the
 /// capacity bound when a legacy LPC receive omits an explicit `BufferLength`).
+///
+/// `Engine::basic_info`'s `max_message_len` stores the NT ABI `MaxMessageLength`
+/// (total bytes including `size_of::<PORT_MESSAGE>()`).
 pub(super) fn port_max_message_total(port_id: PortId) -> usize {
     STATE
         .read()
         .engine
         .basic_info(port_id)
-        .map_or(0, |(_, _, _, max_payload)| {
-            size_of::<nk_ntabi::alpc::PORT_MESSAGE>().saturating_add(max_payload)
-        })
+        .map_or(0, |(_, _, _, max_total)| max_total)
 }
 
 pub(super) fn open_port_handle(

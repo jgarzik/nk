@@ -220,6 +220,12 @@ pub(super) fn send_wait_receive_core<'s>(
 
     if !send_message.is_null() {
         let (hdr, payload, mut send_out) = send_message.capture()?;
+        let send_total = size_of::<PORT_MESSAGE>()
+            .checked_add(payload.len())
+            .ok_or(STATUS_PORT_MESSAGE_TOO_LONG)?;
+        if send_total > port_max_message_total(port_id) {
+            return Err(STATUS_PORT_MESSAGE_TOO_LONG);
+        }
         let CapturedSendAttrs {
             view: view_tx,
             handle: handle_tx,
