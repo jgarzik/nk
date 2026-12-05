@@ -659,38 +659,6 @@ impl CapturedObjectAttributes {
     }
 }
 
-/// Read an optional caller `u32` length pointer at a syscall boundary thunk.
-///
-/// Returns `Ok(0)` when `ptr` is null, or propagates the exact capture fault
-/// `NTSTATUS` when `ptr` is non-null and unreadable.
-///
-/// # Safety
-/// For `KernelMode`, `ptr` is null or readable as `u32`.
-#[inline]
-pub unsafe fn read_len_u32(ptr: *const u32, mode: i8) -> Result<usize, NTSTATUS> {
-    if ptr.is_null() {
-        return Ok(0);
-    }
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    unsafe { read(ptr, mode) }.map(|v| v as usize)
-}
-
-/// Read an optional caller `usize` length pointer at a syscall boundary thunk.
-///
-/// Returns `Ok(0)` when `ptr` is null, or propagates the exact capture fault
-/// `NTSTATUS` when `ptr` is non-null and unreadable.
-///
-/// # Safety
-/// For `KernelMode`, `ptr` is null or readable as `usize`.
-#[inline]
-pub unsafe fn read_len_usize(ptr: *const usize, mode: i8) -> Result<usize, NTSTATUS> {
-    if ptr.is_null() {
-        return Ok(0);
-    }
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    unsafe { read(ptr, mode) }
-}
-
 /// Opaque caller virtual address, key, or context token.
 ///
 /// Wraps pointer-sized system-call arguments that the kernel treats strictly as
@@ -1203,7 +1171,8 @@ impl<'s> UserIn<'s, OBJECT_ATTRIBUTES> {
 
 impl<'s> UserIn<'s, nk_ntabi::alpc::PORT_MESSAGE> {
     /// Consuming single-fetch capture of a caller `PORT_MESSAGE` header plus its
-    /// trailing payload bytes (`DataLength` clamped to `max_data`).
+    /// trailing payload bytes (`DataLength` clamped to both `CallerLayout::extent`
+    /// and `max_data`).
     #[inline]
     pub fn capture_port_message(
         self,
@@ -1212,12 +1181,15 @@ impl<'s> UserIn<'s, nk_ntabi::alpc::PORT_MESSAGE> {
         let mode = self.rq.raw_mode();
         let ptr = self.ptr;
         let hdr = self.read()?;
-        let data_len = usize::from(hdr.DataLength).min(max_data);
+        let avail_data = <nk_ntabi::alpc::PORT_MESSAGE as CallerLayout>::extent(&hdr)
+            .saturating_sub(size_of::<nk_ntabi::alpc::PORT_MESSAGE>());
+        let data_len = usize::from(hdr.DataLength).min(avail_data).min(max_data);
         let payload = if data_len > 0 {
             let p = ptr
                 .cast::<u8>()
                 .wrapping_add(size_of::<nk_ntabi::alpc::PORT_MESSAGE>());
-            // SAFETY: caller supplied a `PORT_MESSAGE` followed by `DataLength` bytes.
+            // SAFETY: caller supplied a `PORT_MESSAGE` whose `CallerLayout::extent`
+            // covers `size_of::<PORT_MESSAGE>() + data_len` bytes.
             unsafe { capture_bytes(p, data_len, mode) }?
         } else {
             Vec::new()
@@ -1278,20 +1250,6 @@ impl<'s, T> UserOut<'s, T> {
             return Err(STATUS_ACCESS_VIOLATION);
         }
         probe_read(self.ptr.addr(), size_of::<T>(), align, self.rq.raw_mode())
-    }
-
-    /// Convert into a length-bounded [`UserOutBuf<'s>`] covering `size_of::<T>()` bytes.
-    #[inline(always)]
-    pub fn into_out_buf(self) -> UserOutBuf<'s> {
-        UserOutBuf {
-            ptr: self.ptr.cast(),
-            len: Ok(if self.ptr.is_null() {
-                0
-            } else {
-                size_of::<T>()
-            }),
-            rq: self.rq,
-        }
     }
 
     /// Promote this output slot into a [`DeferredUserOut<T>`] for asynchronous
@@ -1355,26 +1313,93 @@ impl<'s> UserOut<'s, UNICODE_STRING> {
     }
 }
 
-impl<'s> UserOut<'s, nk_ntabi::alpc::PORT_MESSAGE> {
-    /// Fault-protected write of a `PORT_MESSAGE` header followed by `payload`.
+/// Scoped, non-`Copy` write-only caller `PORT_MESSAGE` receive buffer tied to a
+/// syscall [`Requestor`] lifetime.
+///
+/// Unlike [`UserOut<'s, T>`] (whose contract only covers `size_of::<T>()`),
+/// `UserMsgOut<'s>` models a variable-length NT LPC/ALPC receive buffer whose
+/// capacity is bounded by the caller's `BufferLength` (when supplied) or the
+/// port's `MaxMessageLength` (when omitted). Full-message writes build a
+/// capacity-bounded [`UserOutBuf<'s>`] and fail with `STATUS_BUFFER_TOO_SMALL`
+/// before touching caller memory if the message does not fit.
+///
+/// # Invariants
+/// For `KernelMode`, `ptr` is null or points to a caller-allocated
+/// `PORT_MESSAGE` receive buffer writable up to the caller's `BufferLength`
+/// (or the port's `MaxMessageLength` when `BufferLength` is omitted). For
+/// `UserMode`, every write is probed and fault-copied through [`UserOutBuf<'s>`].
+pub struct UserMsgOut<'s> {
+    ptr: *mut nk_ntabi::alpc::PORT_MESSAGE,
+    rq: &'s Requestor<'s>,
+}
+
+impl<'s> UserMsgOut<'s> {
+    /// Wrap a raw caller `PORT_MESSAGE` receive pointer bound to `rq`.
+    ///
+    /// # Safety
+    /// For `KernelMode`, `ptr` must be null or point to a writable
+    /// `PORT_MESSAGE` receive buffer satisfying the NT LPC/ALPC service
+    /// contract (writable up to `BufferLength` if supplied, or the port's
+    /// `MaxMessageLength`).
+    #[inline(always)]
+    pub unsafe fn new(ptr: *mut nk_ntabi::alpc::PORT_MESSAGE, rq: &'s Requestor<'s>) -> Self {
+        Self { ptr, rq }
+    }
+
+    /// Construct a null `UserMsgOut<'s>` bound to `rq`.
+    #[inline(always)]
+    pub const fn null(rq: &'s Requestor<'s>) -> Self {
+        Self {
+            ptr: core::ptr::null_mut(),
+            rq,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_null(&self) -> bool {
+        self.ptr.is_null()
+    }
+
+    /// Fault-protected echo of `PORT_MESSAGE.MessageId` within the fixed header
+    /// (`size_of::<PORT_MESSAGE>()` bytes).
     #[inline]
-    pub fn write_port_message(
+    pub fn write_message_id(&mut self, msg_id: u32) -> Result<(), NTSTATUS> {
+        let mut hdr_buf = UserOutBuf {
+            ptr: self.ptr.cast::<u8>(),
+            len: Ok(size_of::<nk_ntabi::alpc::PORT_MESSAGE>()),
+            rq: self.rq,
+        };
+        hdr_buf.write_at(
+            core::mem::offset_of!(nk_ntabi::alpc::PORT_MESSAGE, MessageId),
+            msg_id,
+        )
+    }
+
+    /// Consuming, capacity-bounded fault-protected write of a `PORT_MESSAGE`
+    /// header followed immediately by `payload`.
+    ///
+    /// Returns `STATUS_BUFFER_TOO_SMALL` without writing if
+    /// `size_of::<PORT_MESSAGE>() + payload.len() > capacity`.
+    #[inline]
+    pub fn write_message(
         self,
+        capacity: usize,
         hdr: nk_ntabi::alpc::PORT_MESSAGE,
         payload: &[u8],
     ) -> Result<(), NTSTATUS> {
-        let mode = self.rq.raw_mode();
-        let ptr = self.ptr;
-        // SAFETY: `UserOut` invariant for kernel; probes/fault-copies for user.
-        unsafe { write(ptr, hdr, mode) }?;
-        if !payload.is_empty() {
-            let dst = ptr
-                .cast::<u8>()
-                .wrapping_add(size_of::<nk_ntabi::alpc::PORT_MESSAGE>());
-            // SAFETY: caller's `PORT_MESSAGE` buffer accommodates `payload` per `hdr.DataLength`.
-            unsafe { copy_to_caller(dst, payload, mode) }?;
+        let Some(needed) = size_of::<nk_ntabi::alpc::PORT_MESSAGE>().checked_add(payload.len())
+        else {
+            return Err(STATUS_PORT_MESSAGE_TOO_LONG);
+        };
+        if needed > capacity {
+            return Err(STATUS_BUFFER_TOO_SMALL);
         }
-        Ok(())
+        let mut out_buf = UserOutBuf {
+            ptr: self.ptr.cast::<u8>(),
+            len: Ok(capacity),
+            rq: self.rq,
+        };
+        out_buf.write_struct_then_tail(hdr, payload)
     }
 }
 
@@ -1493,29 +1518,40 @@ impl<'s> UserInOut<'s, UNICODE_STRING> {
 
 impl<'s> UserInOut<'s, nk_ntabi::alpc::PORT_MESSAGE> {
     /// Consuming single-fetch capture of a caller `PORT_MESSAGE` header plus its
-    /// trailing payload bytes (`DataLength` clamped to `max_data`), returning a
-    /// write-only [`UserOutBuf<'s>`] over the header so callers can echo back
-    /// `MessageId` without re-reading or exposing raw pointers.
+    /// trailing payload bytes (`DataLength` clamped to both `CallerLayout::extent`
+    /// and `max_data`), returning a write-only [`UserMsgOut<'s>`] so callers can
+    /// echo `MessageId` or write a bounded reply without re-reading or exposing
+    /// raw pointers.
     #[inline]
     pub fn capture_port_message_for_write(
         self,
         max_data: usize,
-    ) -> Result<(nk_ntabi::alpc::PORT_MESSAGE, Vec<u8>, UserOutBuf<'s>), NTSTATUS> {
+    ) -> Result<(nk_ntabi::alpc::PORT_MESSAGE, Vec<u8>, UserMsgOut<'s>), NTSTATUS> {
         let rq = self.rq;
         let ptr = self.ptr;
         let mode = rq.raw_mode();
         let (hdr, out) = self.read_for_write()?;
-        let data_len = usize::from(hdr.DataLength).min(max_data);
+        let avail_data = <nk_ntabi::alpc::PORT_MESSAGE as CallerLayout>::extent(&hdr)
+            .saturating_sub(size_of::<nk_ntabi::alpc::PORT_MESSAGE>());
+        let data_len = usize::from(hdr.DataLength).min(avail_data).min(max_data);
         let payload = if data_len > 0 {
             let p = ptr
                 .cast::<u8>()
                 .wrapping_add(size_of::<nk_ntabi::alpc::PORT_MESSAGE>());
-            // SAFETY: caller supplied a `PORT_MESSAGE` followed by `DataLength` bytes.
+            // SAFETY: caller supplied a `PORT_MESSAGE` whose `CallerLayout::extent`
+            // covers `size_of::<PORT_MESSAGE>() + data_len` bytes.
             unsafe { capture_bytes(p, data_len, mode) }?
         } else {
             Vec::new()
         };
-        Ok((hdr, payload, out.into_out_buf()))
+        Ok((
+            hdr,
+            payload,
+            UserMsgOut {
+                ptr: out.ptr,
+                rq: out.rq,
+            },
+        ))
     }
 }
 
@@ -2566,8 +2602,10 @@ pub fn self_test() -> Result<(), &'static str> {
             return Err("UserCounted::<TokenGroupsSpec> did not enforce max_entries bound");
         }
         // SAFETY: `unmapped` is a non-null unmapped user pointer; UserMode probe rejects it.
-        if unsafe { read_len_u32(unmapped, USER_MODE) } != Err(STATUS_ACCESS_VIOLATION) {
-            return Err("read_len_u32 did not propagate STATUS_ACCESS_VIOLATION");
+        if unsafe { read::<u32>(unmapped, USER_MODE) } != Err(STATUS_ACCESS_VIOLATION) {
+            return Err(
+                "read::<u32>(unmapped, USER_MODE) did not propagate STATUS_ACCESS_VIOLATION",
+            );
         }
         // SAFETY: `kbuf` is non-null; deferred error is returned before any dereference.
         let deferred_in = unsafe {
@@ -2609,6 +2647,85 @@ pub fn self_test() -> Result<(), &'static str> {
             .is_ok()
         {
             return Err("UserSelfDelimited(null) accepted null pointer");
+        }
+        // 9. Verify `UserMsgOut` enforces capacity bounds in `KernelMode`, rejects null,
+        //    and `capture_port_message` clamps reads to `CallerLayout::extent`.
+        #[repr(C)]
+        struct GuardedPortMsg {
+            hdr: nk_ntabi::alpc::PORT_MESSAGE,
+            payload: [u8; 8],
+            sentinel: [u8; 8],
+        }
+        let pm_size = size_of::<nk_ntabi::alpc::PORT_MESSAGE>();
+        let hdr = nk_ntabi::alpc::PORT_MESSAGE {
+            DataLength: 8,
+            TotalLength: u16::try_from(pm_size + 8).map_err(|_| "pm_size + 8 overflow")?,
+            Type: 0,
+            DataInfoOffset: 0,
+            ClientId: nk_ntabi::user::CLIENT_ID {
+                UniqueProcess: core::ptr::null_mut(),
+                UniqueThread: core::ptr::null_mut(),
+            },
+            MessageId: 0x1234_5678,
+            _pad: 0,
+            ClientViewSizeOrCallbackId: 0,
+        };
+        if UserMsgOut::null(&rq_kernel).write_message(pm_size + 8, hdr, &[0x55; 8])
+            != Err(STATUS_ACCESS_VIOLATION)
+        {
+            return Err("UserMsgOut::null did not return STATUS_ACCESS_VIOLATION");
+        }
+        let mut msg_slot = GuardedPortMsg {
+            hdr: nk_ntabi::alpc::PORT_MESSAGE {
+                DataLength: 0,
+                TotalLength: 0,
+                Type: 0,
+                DataInfoOffset: 0,
+                ClientId: nk_ntabi::user::CLIENT_ID {
+                    UniqueProcess: core::ptr::null_mut(),
+                    UniqueThread: core::ptr::null_mut(),
+                },
+                MessageId: 0xAAAA_AAAA,
+                _pad: 0,
+                ClientViewSizeOrCallbackId: 0,
+            },
+            payload: [0xAA; 8],
+            sentinel: [0xCC; 8],
+        };
+        // SAFETY: `msg_slot.hdr` + `msg_slot.payload` is a live kernel buffer of `pm_size + 8` bytes.
+        let too_small = unsafe { UserMsgOut::new(&raw mut msg_slot.hdr, &rq_kernel) };
+        if too_small.write_message(pm_size + 4, hdr, &[0x55; 8]) != Err(STATUS_BUFFER_TOO_SMALL) {
+            return Err("UserMsgOut::write_message did not reject oversized payload");
+        }
+        if msg_slot.hdr.MessageId != 0xAAAA_AAAA
+            || msg_slot.payload != [0xAA; 8]
+            || msg_slot.sentinel != [0xCC; 8]
+        {
+            return Err("UserMsgOut::write_message modified memory on STATUS_BUFFER_TOO_SMALL");
+        }
+        // SAFETY: `msg_slot.hdr` + `msg_slot.payload` is a live kernel buffer of `pm_size + 8` bytes.
+        let fits = unsafe { UserMsgOut::new(&raw mut msg_slot.hdr, &rq_kernel) };
+        fits.write_message(pm_size + 8, hdr, &[0x55; 8])
+            .map_err(|_| "UserMsgOut::write_message failed for exact-capacity buffer")?;
+        if msg_slot.hdr.MessageId != 0x1234_5678
+            || msg_slot.payload != [0x55; 8]
+            || msg_slot.sentinel != [0xCC; 8]
+        {
+            return Err("UserMsgOut::write_message wrote wrong bytes or corrupted sentinel");
+        }
+        let bad_extent_hdr = nk_ntabi::alpc::PORT_MESSAGE {
+            DataLength: 100,
+            TotalLength: u16::try_from(pm_size).map_err(|_| "pm_size overflow")?,
+            ..hdr
+        };
+        // SAFETY: `bad_extent_hdr` is a live stack `PORT_MESSAGE`; `extent` equals `pm_size` so no
+        // trailing bytes may be read.
+        let bad_in = unsafe { UserIn::new(&raw const bad_extent_hdr, &rq_kernel) };
+        let (cap_hdr, cap_payload) = bad_in
+            .capture_port_message(512)
+            .map_err(|_| "capture_port_message failed on header-only extent")?;
+        if cap_hdr.DataLength != 100 || !cap_payload.is_empty() {
+            return Err("capture_port_message did not clamp payload read to CallerLayout::extent");
         }
         Ok(())
     })();

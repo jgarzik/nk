@@ -12,15 +12,16 @@ use super::port::{
 use super::{
     AlpcPort, KernelReplyOutcome, MAX_INLINE_MSG, PAGE_READWRITE, PORT_ALL_ACCESS, ReadyWake,
     SECTION_MAP_READ, SECTION_MAP_WRITE, STATE, alpc_err, current_ids,
-    lookup_delivered_connect_port, open_port_handle, record_delivered_sender, ref_port,
-    release_handle_transfer, release_handle_transfers, remove_delivered_sender,
+    lookup_delivered_connect_port, open_port_handle, port_max_message_total,
+    record_delivered_sender, ref_port, release_handle_transfer, release_handle_transfers,
+    remove_delivered_sender,
 };
 use crate::mm::view;
 use crate::ob::object::ObRef;
 use crate::ob::{handle, object};
 use crate::ps;
 use crate::svc::capture::{
-    Requestor, UserIn, UserInOut, UserInOutBuf, UserOut, UserSelfDelimited, UserVa,
+    Requestor, UserIn, UserInOut, UserInOutBuf, UserMsgOut, UserOut, UserSelfDelimited, UserVa,
 };
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -250,7 +251,7 @@ pub(crate) fn request_wait_reply_port<'s>(
     rq: &'s Requestor<'s>,
     port_handle: Handle,
     request_message: UserIn<'s, PORT_MESSAGE>,
-    reply_message: UserOut<'s, PORT_MESSAGE>,
+    reply_message: UserMsgOut<'s>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
     send_wait_receive_core(
@@ -274,7 +275,7 @@ pub(crate) fn reply_wait_receive_port<'s>(
     port_handle: Handle,
     port_context: UserOut<'s, *mut c_void>,
     reply_message: UserIn<'s, PORT_MESSAGE>,
-    receive_message: UserOut<'s, PORT_MESSAGE>,
+    receive_message: UserMsgOut<'s>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     reply_wait_receive_port_ex(
         rq,
@@ -293,7 +294,7 @@ pub(crate) fn reply_wait_receive_port_ex<'s>(
     port_handle: Handle,
     port_context: UserOut<'s, *mut c_void>,
     reply_message: UserIn<'s, PORT_MESSAGE>,
-    receive_message: UserOut<'s, PORT_MESSAGE>,
+    receive_message: UserMsgOut<'s>,
     timeout: UserIn<'s, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
@@ -323,7 +324,7 @@ pub(crate) fn reply_wait_receive_port_ex<'s>(
 pub(crate) fn listen_port<'s>(
     rq: &'s Requestor<'s>,
     port_handle: Handle,
-    connection_request: UserOut<'s, PORT_MESSAGE>,
+    connection_request: UserMsgOut<'s>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     if connection_request.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
@@ -336,7 +337,13 @@ pub(crate) fn listen_port<'s>(
         }
         release_handle_transfers(core::mem::take(&mut msg.extra_handles));
         if msg.msg_type == nk_ntabi::alpc::LPC_CONNECTION_REQUEST {
-            write_port_message(connection_request, UserInOut::null(rq), &msg)?;
+            let port_max_total = port_max_message_total(port_id);
+            write_port_message(
+                connection_request,
+                UserInOut::null(rq),
+                port_max_total,
+                &msg,
+            )?;
             record_delivered_sender(
                 port_id,
                 msg.id.0,
@@ -473,7 +480,7 @@ pub unsafe extern "C" fn LpcRequestPort(
         ALPC_MSGFLG_LPC_MODE,
         SendMsg::In(req),
         UserInOut::null(&rq),
-        UserOut::null(&rq),
+        UserMsgOut::null(&rq),
         UserInOut::null(&rq),
         UserInOut::null(&rq),
         UserIn::null(&rq),
@@ -514,7 +521,7 @@ pub unsafe extern "C" fn LpcSendWaitReceivePort(
     let (send, recv, blen, to) = unsafe {
         (
             UserIn::new(send_message, &rq),
-            UserOut::new(receive_message, &rq),
+            UserMsgOut::new(receive_message, &rq),
             UserInOut::new(buffer_length, &rq),
             UserIn::new(timeout, &rq),
         )
@@ -571,7 +578,7 @@ pub(crate) fn reply_port<'s>(
         ALPC_MSGFLG_LPC_MODE,
         SendMsg::In(reply_message),
         UserInOut::null(rq),
-        UserOut::null(rq),
+        UserMsgOut::null(rq),
         UserInOut::null(rq),
         UserInOut::null(rq),
         UserIn::null(rq),

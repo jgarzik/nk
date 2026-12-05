@@ -37,6 +37,11 @@ struct RmMessage {
     payload: [u8; RM_BUF_PAYLOAD],
 }
 
+const _: () = assert!(
+    size_of::<RmMessage>() == size_of::<PORT_MESSAGE>() + RM_BUF_PAYLOAD,
+    "RmMessage must match PORT_MESSAGE + RM_BUF_PAYLOAD passed to ZwCreatePort"
+);
+
 impl RmMessage {
     const fn zeroed() -> Self {
         Self {
@@ -363,7 +368,15 @@ pub fn init() -> Result<(), &'static str> {
     };
     let mut port_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: kernel-mode call with valid stack-owned `OBJECT_ATTRIBUTES`.
-    let st = unsafe { crate::svc::zw::ZwCreatePort(&raw mut port_h, &raw const oa, 256, 512, 0) };
+    let st = unsafe {
+        crate::svc::zw::ZwCreatePort(
+            &raw mut port_h,
+            &raw const oa,
+            256,
+            RM_BUF_PAYLOAD as u32,
+            0,
+        )
+    };
     if st != STATUS_SUCCESS {
         return Err("cannot create \\SeRmCommandPort");
     }

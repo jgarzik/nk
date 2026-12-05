@@ -7,9 +7,9 @@ use super::msg::{capture_port_message, capture_port_message_for_write, write_por
 use super::{
     AlpcPort, AlpcSection, KernelMessage, KernelReplyOutcome, MAX_PORT_SECTIONS, PORT_ALL_ACCESS,
     PORT_CONNECT, ReadyWake, STATE, WaiterEvent, alloc_port_object, alpc_err,
-    capture_current_sender, current_ids, open_port_handle, ref_port, release_handle_transfer,
-    release_handle_transfers, remove_delivered_sender, remove_delivered_sender_if_owned,
-    rollback_port,
+    capture_current_sender, current_ids, open_port_handle, port_max_message_total, ref_port,
+    release_handle_transfer, release_handle_transfers, remove_delivered_sender,
+    remove_delivered_sender_if_owned, rollback_port,
 };
 use crate::io::completion;
 use crate::ob::object::ObRef;
@@ -497,10 +497,7 @@ fn connect_port_common<'s>(
             return Err(st);
         }
         if let Some(mut out_buf) = conn_out_buf {
-            let _ = out_buf.write_at(
-                core::mem::offset_of!(PORT_MESSAGE, MessageId),
-                connected.msg_id.0,
-            );
+            let _ = out_buf.write_message_id(connected.msg_id.0);
         }
         if let Some(rw) = connected.async_wake {
             rw.fire();
@@ -530,12 +527,9 @@ fn connect_port_common<'s>(
                 extra_handles: Vec::new(),
                 sender: None,
             };
-            if let Some(out_buf) = conn_out_buf {
-                let (ptr, _) = out_buf.into_raw_parts()?;
-                // SAFETY: `out_buf` originated from `connection_message: UserInOut<'s, PORT_MESSAGE>`;
-                // `write_port_message` validates `buffer_length` before writing header + payload.
-                let conn_out = unsafe { UserOut::<PORT_MESSAGE>::new(ptr.cast(), rq) };
-                write_port_message(conn_out, buffer_length, &reply_msg)?;
+            if let Some(conn_out) = conn_out_buf {
+                let port_max_total = port_max_message_total(connected.client_id);
+                write_port_message(conn_out, buffer_length, port_max_total, &reply_msg)?;
             }
             write_recv_attrs(rq, connected.client_id, in_message_attributes, &reply_msg)?;
             let h = open_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, oa_attrs)?;
@@ -546,9 +540,8 @@ fn connect_port_common<'s>(
             Ok(STATUS_SUCCESS)
         }
         Some(KernelReplyOutcome::Refused { payload }) => {
-            if let Some(out_buf) = conn_out_buf
+            if let Some(conn_out) = conn_out_buf
                 && !payload.is_empty()
-                && let Ok((ptr, _)) = out_buf.into_raw_parts()
             {
                 let msg = KernelMessage {
                     id: connected.msg_id,
@@ -569,9 +562,8 @@ fn connect_port_common<'s>(
                     extra_handles: Vec::new(),
                     sender: None,
                 };
-                // SAFETY: `out_buf` originated from `connection_message: UserInOut<'s, PORT_MESSAGE>`.
-                let conn_out = unsafe { UserOut::<PORT_MESSAGE>::new(ptr.cast(), rq) };
-                let _ = write_port_message(conn_out, buffer_length, &msg);
+                let port_max_total = port_max_message_total(connected.client_id);
+                let _ = write_port_message(conn_out, buffer_length, port_max_total, &msg);
             }
             Err(STATUS_PORT_CONNECTION_REFUSED)
         }

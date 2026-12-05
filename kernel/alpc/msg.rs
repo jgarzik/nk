@@ -4,14 +4,14 @@
 use super::attr::{CapturedSendAttrs, capture_send_attrs, write_recv_attrs};
 use super::{
     AlpcPort, KernelMessage, KernelReplyOutcome, MAX_INLINE_MSG, ReadyWake, STATE, WaiterEvent,
-    alpc_err, capture_current_sender, current_ids, lookup_delivered_sender,
+    alpc_err, capture_current_sender, current_ids, lookup_delivered_sender, port_max_message_total,
     record_delivered_sender, ref_port, release_delivered_reply, release_handle_transfer,
     release_handle_transfers, remove_delivered_sender, remove_delivered_sender_if_owned,
 };
 use crate::ob::handle;
 use crate::ob::object::ObRef;
 use crate::ps;
-use crate::svc::capture::{Requestor, UserIn, UserInOut, UserInOutBuf, UserOut, UserOutBuf};
+use crate::svc::capture::{Requestor, UserIn, UserInOut, UserInOutBuf, UserMsgOut, UserOut};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -51,11 +51,11 @@ pub(super) fn capture_port_message(
 }
 
 /// Capture an incoming read-write `PORT_MESSAGE` + payload bytes from caller
-/// memory, returning a write-only [`UserOutBuf`] over the header for echoing
-/// back `MessageId`.
+/// memory, returning a write-only [`UserMsgOut`] for echoing back `MessageId`
+/// or writing a capacity-bounded reply.
 pub(super) fn capture_port_message_for_write<'s>(
     msg: UserInOut<'s, PORT_MESSAGE>,
-) -> Result<(PORT_MESSAGE, Vec<u8>, UserOutBuf<'s>), NTSTATUS> {
+) -> Result<(PORT_MESSAGE, Vec<u8>, UserMsgOut<'s>), NTSTATUS> {
     let (hdr, payload, out) = msg.capture_port_message_for_write(MAX_INLINE_MSG)?;
     validate_port_message_header(&hdr)?;
     Ok((hdr, payload, out))
@@ -79,7 +79,7 @@ impl<'s> SendMsg<'s> {
     }
 
     #[inline]
-    fn capture(self) -> Result<(PORT_MESSAGE, Vec<u8>, Option<UserOutBuf<'s>>), NTSTATUS> {
+    fn capture(self) -> Result<(PORT_MESSAGE, Vec<u8>, Option<UserMsgOut<'s>>), NTSTATUS> {
         match self {
             Self::In(m) => {
                 let (hdr, payload) = capture_port_message(m)?;
@@ -93,19 +93,23 @@ impl<'s> SendMsg<'s> {
     }
 }
 
-/// Write a `PORT_MESSAGE` + payload into caller memory (checking optional
-/// `buffer_length` in/out parameter).
+/// Write a `PORT_MESSAGE` + payload into caller memory, bounded by optional
+/// `buf_len` when supplied or `port_max_total` when omitted.
 pub(super) fn write_port_message(
-    dst: UserOut<'_, PORT_MESSAGE>,
+    dst: UserMsgOut<'_>,
     buf_len: UserInOut<'_, usize>,
+    port_max_total: usize,
     msg: &KernelMessage,
 ) -> Result<(), NTSTATUS> {
-    let needed = size_of::<PORT_MESSAGE>() + msg.payload.len();
+    let needed = size_of::<PORT_MESSAGE>()
+        .checked_add(msg.payload.len())
+        .ok_or(STATUS_PORT_MESSAGE_TOO_LONG)?;
     let (avail_opt, buf_len_out) = buf_len.read_opt_for_write()?;
-    if let Some(avail) = avail_opt
-        && avail < needed
-    {
-        let _ = buf_len_out.write(needed);
+    let capacity = avail_opt.unwrap_or(port_max_total);
+    if capacity < needed {
+        if avail_opt.is_some() {
+            let _ = buf_len_out.write(needed);
+        }
         return Err(STATUS_BUFFER_TOO_SMALL);
     }
     let hdr = PORT_MESSAGE {
@@ -121,7 +125,7 @@ pub(super) fn write_port_message(
         _pad: 0,
         ClientViewSizeOrCallbackId: msg.callback_id,
     };
-    dst.write_port_message(hdr, &msg.payload)?;
+    dst.write_message(capacity, hdr, &msg.payload)?;
     if avail_opt.is_some() {
         buf_len_out.write(needed)?;
     }
@@ -201,7 +205,7 @@ pub(super) fn send_wait_receive_core<'s>(
     flags: u32,
     send_message: SendMsg<'s>,
     send_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
-    receive_message: UserOut<'s, PORT_MESSAGE>,
+    receive_message: UserMsgOut<'s>,
     buffer_length: UserInOut<'s, usize>,
     receive_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
     timeout: UserIn<'s, i64>,
@@ -391,7 +395,7 @@ pub(super) fn send_wait_receive_core<'s>(
             // Echo the kernel-assigned `MessageId` back into `send_message`
             // (matching Windows `AlpcpSendMessage`, needed for async RPC tracking).
             if expects_reply && let Some(ref mut out_buf) = send_out {
-                let _ = out_buf.write_at(core::mem::offset_of!(PORT_MESSAGE, MessageId), msg_id.0);
+                let _ = out_buf.write_message_id(msg_id.0);
             }
             ready_wake.fire();
             if let Some(w) = waiter {
@@ -454,7 +458,9 @@ pub(super) fn send_wait_receive_core<'s>(
         )
     };
 
-    if let Err(st) = write_port_message(receive_message, buffer_length, &delivered) {
+    let port_max_total = port_max_message_total(port_id);
+    if let Err(st) = write_port_message(receive_message, buffer_length, port_max_total, &delivered)
+    {
         if st == STATUS_BUFFER_TOO_SMALL && from_inbox {
             // Preserve the inbox message intact so the caller can retry with
             // the required `*buffer_length`.
@@ -507,7 +513,7 @@ pub(crate) fn alpc_send_wait_receive_port<'s>(
     flags: u32,
     send_message: UserInOut<'s, PORT_MESSAGE>,
     send_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
-    receive_message: UserOut<'s, PORT_MESSAGE>,
+    receive_message: UserMsgOut<'s>,
     buffer_length: UserInOut<'s, usize>,
     receive_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
     timeout: UserIn<'s, i64>,

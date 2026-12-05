@@ -29,7 +29,7 @@ use crate::ke::thread::with_kernel_previous_mode;
 use capture::{
     CountedSpec, KernelOnlyPtr, PrivilegeSetSpec, ProcessParamsSpec, PsAttrListSpec, Requestor,
     TokenGroupsSpec, TokenPrivilegesSpec, Unsupported, UserCounted, UserCountedInOut, UserIn,
-    UserInBuf, UserInOut, UserInOutBuf, UserOut, UserOutBuf, UserSelfDelimited, UserVa,
+    UserInBuf, UserInOut, UserInOutBuf, UserMsgOut, UserOut, UserOutBuf, UserSelfDelimited, UserVa,
 };
 use core::ffi::c_void;
 use nk_ntabi::alpc::{
@@ -211,13 +211,24 @@ impl BufLen for usize {
 impl BufLen for DynLen {
     #[inline(always)]
     unsafe fn resolve(self, mode: i8) -> Result<usize, NTSTATUS> {
-        // SAFETY: per the contract.
-        unsafe {
-            match self {
-                Self::U32(p) => capture::read_len_u32(p, mode),
-                Self::UsizeMul(p, stride) => capture::read_len_usize(p, mode)?
-                    .checked_mul(stride)
-                    .ok_or(STATUS_INVALID_PARAMETER),
+        match self {
+            Self::U32(p) => {
+                if p.is_null() {
+                    Ok(0)
+                } else {
+                    // SAFETY: caller length pointer satisfies the `mode` capture contract.
+                    unsafe { capture::read(p, mode) }.map(|v| v as usize)
+                }
+            }
+            Self::UsizeMul(p, stride) => {
+                if p.is_null() {
+                    Ok(0)
+                } else {
+                    // SAFETY: caller length pointer satisfies the `mode` capture contract.
+                    unsafe { capture::read(p, mode) }?
+                        .checked_mul(stride)
+                        .ok_or(STATUS_INVALID_PARAMETER)
+                }
             }
         }
     }
@@ -244,6 +255,16 @@ impl<'s, T> FromReqParam<'s, *mut T> for UserOut<'s, T> {
     unsafe fn from_req(raw: *mut T, rq: &'s Requestor<'s>) -> Self {
         // SAFETY: per the contract.
         unsafe { UserOut::new(raw, rq) }
+    }
+}
+
+impl<'s> FromReqParam<'s, *mut PORT_MESSAGE> for UserMsgOut<'s> {
+    #[inline(always)]
+    unsafe fn from_req(raw: *mut PORT_MESSAGE, rq: &'s Requestor<'s>) -> Self {
+        // SAFETY: caller's LPC/ALPC receive buffer satisfies the NT service contract
+        // for variable-length `PORT_MESSAGE` output bounded by `BufferLength` or the
+        // port's `MaxMessageLength`.
+        unsafe { UserMsgOut::new(raw, rq) }
     }
 }
 
@@ -1707,7 +1728,7 @@ register_services! {
         flags: u32,
         send_message: *mut PORT_MESSAGE => UserInOut<'_, PORT_MESSAGE>,
         send_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES => UserInOut<'_, ALPC_MESSAGE_ATTRIBUTES>,
-        receive_message: *mut PORT_MESSAGE => UserOut<'_, PORT_MESSAGE>,
+        receive_message: *mut PORT_MESSAGE => UserMsgOut<'_>,
         buffer_length: *mut usize => UserInOut<'_, usize>,
         receive_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES => UserInOut<'_, ALPC_MESSAGE_ATTRIBUTES>,
         timeout: *const i64 => UserIn<'_, i64>,
@@ -1830,19 +1851,19 @@ register_services! {
     typed Implemented, NtRequestWaitReplyPort => crate::alpc::request_wait_reply_port, ZwRequestWaitReplyPort(
         port_handle: Handle,
         request_message: *const PORT_MESSAGE => UserIn<'_, PORT_MESSAGE>,
-        reply_message: *mut PORT_MESSAGE => UserOut<'_, PORT_MESSAGE>,
+        reply_message: *mut PORT_MESSAGE => UserMsgOut<'_>,
     );
     typed Implemented, NtReplyWaitReceivePort => crate::alpc::reply_wait_receive_port, ZwReplyWaitReceivePort(
         port_handle: Handle,
         port_context: *mut *mut c_void => UserOut<'_, *mut c_void>,
         reply_message: *const PORT_MESSAGE => UserIn<'_, PORT_MESSAGE>,
-        receive_message: *mut PORT_MESSAGE => UserOut<'_, PORT_MESSAGE>,
+        receive_message: *mut PORT_MESSAGE => UserMsgOut<'_>,
     );
     typed Implemented, NtReplyWaitReceivePortEx => crate::alpc::reply_wait_receive_port_ex, ZwReplyWaitReceivePortEx(
         port_handle: Handle,
         port_context: *mut *mut c_void => UserOut<'_, *mut c_void>,
         reply_message: *const PORT_MESSAGE => UserIn<'_, PORT_MESSAGE>,
-        receive_message: *mut PORT_MESSAGE => UserOut<'_, PORT_MESSAGE>,
+        receive_message: *mut PORT_MESSAGE => UserMsgOut<'_>,
         timeout: *const i64 => UserIn<'_, i64>,
     );
     typed Implemented, NtAcceptConnectPort => crate::alpc::accept_connect_port, ZwAcceptConnectPort(
@@ -2007,7 +2028,7 @@ register_services! {
     );
     typed Implemented, NtListenPort => crate::alpc::listen_port, ZwListenPort(
         port_handle: Handle,
-        connection_request: *mut nk_ntabi::alpc::PORT_MESSAGE => UserOut<'_, nk_ntabi::alpc::PORT_MESSAGE>,
+        connection_request: *mut nk_ntabi::alpc::PORT_MESSAGE => UserMsgOut<'_>,
     );
     safe Partial, NtRegisterThreadTerminatePort => crate::alpc::register_thread_terminate_port, ZwRegisterThreadTerminatePort(
         port_handle: Handle,

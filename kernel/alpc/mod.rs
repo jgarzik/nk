@@ -1003,6 +1003,18 @@ pub(super) fn ref_port(
     Ok((held, id))
 }
 
+/// Maximum total `PORT_MESSAGE` + payload bytes for `port_id` (used as the
+/// capacity bound when a legacy LPC receive omits an explicit `BufferLength`).
+pub(super) fn port_max_message_total(port_id: PortId) -> usize {
+    STATE
+        .read()
+        .engine
+        .basic_info(port_id)
+        .map_or(0, |(_, _, _, max_payload)| {
+            size_of::<nk_ntabi::alpc::PORT_MESSAGE>().saturating_add(max_payload)
+        })
+}
+
 pub(super) fn open_port_handle(
     rq: &Requestor<'_>,
     port: &ObRef<AlpcPort>,
