@@ -1485,6 +1485,36 @@ disk = "ahci"
 disk_image = "fat32-sys-gpt"
 disk_expect = "sys-clean"
 
+# Table-driven hostile Ring 3 system-call storm: invokes all 471 NT services
+# (plus shadow and out-of-range numbers) with adversarial pointers, lengths,
+# handles, and a concurrent Ring 3 mutator thread flipping shared input buffers.
+[x86_64-syscall-storm]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/arch/x86_64/",
+    "kernel/svc/",
+    "kernel/mm/",
+    "kernel/ob/",
+    "kernel/ps/",
+    "kernel/se/",
+    "kernel/cm/",
+    "kernel/io/",
+    "kernel/ex/",
+    "kernel/alpc/",
+    "kernel/etw/",
+    "kernel/po/",
+    "kernel/tm/",
+    "kernel/pnp/",
+    "kernel/selftest/user.rs",
+    "user/nkt/",
+]
+cmdline = "test=user.syscall-storm"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-sys-gpt"
+disk_expect = "sys-clean"
+
 # Phase 6 user-mode proof: unmodified Microsoft autochk.exe (10.0.19041.1266)
 # runs against a clean FAT32 GPT system partition and reports clean.
 

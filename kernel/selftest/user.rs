@@ -23,6 +23,12 @@ pub static NKT: Group = Group {
     manual: true,
 };
 
+pub static SYSCALL_STORM: Group = Group {
+    names: &["user.syscall-storm"],
+    run: run_syscall_storm,
+    manual: true,
+};
+
 pub static AUTOCHK_CLEAN: Group = Group {
     names: &["user.autochk.clean"],
     run: run_autochk_clean,
@@ -86,6 +92,7 @@ pub static WIN32_CONSOLE: Group = Group {
 pub static GROUPS: &[&Group] = &[
     &GROUP,
     &NKT,
+    &SYSCALL_STORM,
     &AUTOCHK_CLEAN,
     &AUTOCHK_DIRTY,
     &SVC_TRAP,
@@ -111,6 +118,11 @@ fn run(r: &mut Report, _info: &BootInfo) {
 #[cfg(not(target_arch = "x86_64"))]
 fn run_nkt(r: &mut Report, _info: &BootInfo) {
     r.skip("user.nkt", format_args!("x86-64 only"));
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn run_syscall_storm(r: &mut Report, _info: &BootInfo) {
+    r.skip("user.syscall-storm", format_args!("x86-64 only"));
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -4032,11 +4044,49 @@ fn run(r: &mut Report, _info: &BootInfo) {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn run_nkt(r: &mut Report, info: &BootInfo) {
+fn run_nkt_process(
+    r: &mut Report,
+    info: &BootInfo,
+    test_name: &str,
+    cmdline: &str,
+) -> Option<nk_ntabi::status::NTSTATUS> {
     use crate::ke::wait;
     use nk_ntabi::process as proc_layout;
     use nk_ntabi::status::NTSTATUS;
 
+    let (proc_ref, _th_ref) =
+        match crate::ps::user::start_first(info, "\\SystemRoot\\System32\\nkt.exe", cmdline) {
+            Ok(pair) => pair,
+            Err(st) => {
+                r.fail(test_name, format_args!("start_first failed: {st:#010x}"));
+                return None;
+            }
+        };
+    // Wait up to 30 seconds for `nkt.exe` to complete.
+    // SAFETY: `proc_ref` holds a live `EPROCESS` dispatcher object.
+    let wait_st = unsafe { wait::wait(Some(proc_ref.as_ptr().cast()), Some(-300_000_000)) };
+    if wait_st != 0 {
+        r.fail(
+            test_name,
+            format_args!("timed out waiting for nkt.exe (wait={wait_st:#x})"),
+        );
+        return None;
+    }
+    // SAFETY: `proc_ref` is live and terminated.
+    let exit_status = unsafe {
+        proc_ref
+            .as_ptr()
+            .cast::<u8>()
+            .add(proc_layout::EXIT_STATUS)
+            .cast::<NTSTATUS>()
+            .read()
+    };
+    kprintln!("");
+    Some(exit_status)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run_nkt(r: &mut Report, info: &BootInfo) {
     const EXPECTED: &[u8] = include_str!("../../oracle/user/nkt.txt").as_bytes();
     const OUT_PATH: &str = "\\Device\\BootDevice\\nkt.txt";
 
@@ -4054,39 +4104,14 @@ fn run_nkt(r: &mut Report, info: &BootInfo) {
     let kd_link: alloc::vec::Vec<u16> = "\\KnownDlls\\KnownDllPath".encode_utf16().collect();
     let kd_target: alloc::vec::Vec<u16> = "C:\\Windows\\System32".encode_utf16().collect();
     let _ = crate::ob::insert_link(&kd_link, &kd_target);
-    let (proc_ref, _th_ref) = match crate::ps::user::start_first(
+    let Some(exit_status) = run_nkt_process(
+        r,
         info,
-        "\\SystemRoot\\System32\\nkt.exe",
+        "user.nkt",
         "\\SystemRoot\\System32\\nkt.exe \\Device\\BootDevice\\nkt.txt",
-    ) {
-        Ok(pair) => pair,
-        Err(st) => {
-            r.fail("user.nkt", format_args!("start_first failed: {st:#010x}"));
-            return;
-        }
-    };
-    // Wait up to 30 seconds for `nkt.exe` to complete.
-    // SAFETY: `proc_ref` holds a live `EPROCESS` dispatcher object.
-    let wait_st = unsafe { wait::wait(Some(proc_ref.as_ptr().cast()), Some(-300_000_000)) };
-    if wait_st != 0 {
-        r.fail(
-            "user.nkt",
-            format_args!("timed out waiting for nkt.exe (wait={wait_st:#x})"),
-        );
+    ) else {
         return;
-    }
-    // SAFETY: `proc_ref` is live and terminated.
-    let exit_status = unsafe {
-        proc_ref
-            .as_ptr()
-            .cast::<u8>()
-            .add(proc_layout::EXIT_STATUS)
-            .cast::<NTSTATUS>()
-            .read()
     };
-    // Ensure any partial line from `autochk.exe`'s `NtDisplayString` is
-    // terminated before emitting the structured `NK-TEST` verdict line.
-    kprintln!("");
     if exit_status != 0 {
         r.fail(
             "user.nkt",
@@ -4121,6 +4146,30 @@ fn run_nkt(r: &mut Report, info: &BootInfo) {
             "ntdll.dll + nkt.exe exited 0 and matched oracle/user/nkt.txt ({} bytes)",
             got.len()
         ),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run_syscall_storm(r: &mut Report, info: &BootInfo) {
+    crate::test::keeps_what_it_started();
+    let Some(exit_status) = run_nkt_process(
+        r,
+        info,
+        "user.syscall-storm",
+        "\\SystemRoot\\System32\\nkt.exe --syscall-storm",
+    ) else {
+        return;
+    };
+    if exit_status != 0 {
+        r.fail(
+            "user.syscall-storm",
+            format_args!("nkt.exe --syscall-storm exited with status {exit_status:#010x}"),
+        );
+        return;
+    }
+    r.ok_with(
+        "user.syscall-storm",
+        format_args!("all 471 NT services + shadow/invalid slots survived hostile Ring 3 storm"),
     );
 }
 

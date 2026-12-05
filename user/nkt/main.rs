@@ -9,6 +9,8 @@
 #![no_std]
 #![no_main]
 
+mod storm;
+
 use core::ffi::c_void;
 use core::fmt::{self, Write as _};
 use core::panic::PanicInfo;
@@ -1557,6 +1559,16 @@ pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
     let arg_len = unsafe { output_path_from_peb(peb, &mut arg_buf) };
     let arg = &arg_buf[..arg_len];
 
+    if eq_wide_ascii(arg, "--syscall-storm") {
+        let st = storm::run_syscall_storm();
+        // SAFETY: terminates this process cleanly.
+        unsafe {
+            let _ = NtTerminateProcess(CURRENT_PROCESS, st);
+        }
+        loop {
+            core::hint::spin_loop();
+        }
+    }
     if eq_wide_ascii(arg, "--boot-exec") {
         let st = run_smss_boot_exec();
         // SAFETY: terminates this process cleanly.
