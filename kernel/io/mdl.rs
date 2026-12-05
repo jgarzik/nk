@@ -580,6 +580,9 @@ pub unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
 ) -> *mut c_void {
     // SAFETY: per the contract.
     unsafe {
+        if access_mode != KERNEL_MODE {
+            raise_status(nk_ntabi::status::STATUS_NOT_SUPPORTED);
+        }
         if (*mdl).MdlFlags & MDL_SOURCE_IS_NONPAGED_POOL != 0 {
             return (*mdl).MappedSystemVa;
         }
@@ -587,9 +590,6 @@ pub unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
             kd::bugcheck(format_args!(
                 "MmMapLockedPagesSpecifyCache: MDL {mdl:p} is not locked"
             ));
-        }
-        if access_mode != KERNEL_MODE {
-            raise_status(nk_ntabi::status::STATUS_NOT_SUPPORTED);
         }
         {
             let _guard = MDL_MAP_LOCK.lock();

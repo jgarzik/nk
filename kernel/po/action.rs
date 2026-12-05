@@ -40,7 +40,12 @@ pub(crate) fn initiate_power_action(
             if !crate::os_boot_active() && rq.is_user() {
                 return Ok(STATUS_SUCCESS);
             }
-            kprintln!("po: a driver asked for a shutdown (flags {flags:#x}): powering off");
+            let who = if rq.is_user() {
+                "user mode"
+            } else {
+                "a driver"
+            };
+            kprintln!("po: {who} asked for a shutdown (flags {flags:#x}): powering off");
             crate::io::shutdown::shutdown_system();
             crate::hal::power_off_or_halt()
         }

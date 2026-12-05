@@ -2267,12 +2267,12 @@ mod tests {
         };
         let mut buf = Vec::with_capacity(512);
         for iter in 0..12_000usize {
-            let fmt = formats[iter % formats.len()];
             let chunk = if (iter & 1) == 0 { 4096 } else { 512 };
             buf.clear();
-            if (iter % 3) == 0 {
-                // Splice and mutate a valid fixture for that format.
-                let base = &fixtures[iter % fixtures.len()].1;
+            let fmt = if (iter & 1) == 0 {
+                // Splice and mutate a valid fixture matched to its own format
+                // across all three decoders (LZNT1, XPRESS-LZ, XPRESS-Huffman).
+                let (fix_fmt, base, _) = &fixtures[(iter / 2) % fixtures.len()];
                 let cut = (next() as usize) % (base.len() + 1);
                 buf.extend_from_slice(&base[..cut]);
                 let flips = 1 + ((next() as usize) % 4);
@@ -2282,12 +2282,14 @@ mod tests {
                         buf[idx] ^= (next() as u8) | 1;
                     }
                 }
+                *fix_fmt
             } else {
                 let n = (next() as usize) % 320;
                 for _ in 0..n {
                     buf.push(next() as u8);
                 }
-            }
+                formats[(iter / 2) % formats.len()]
+            };
             let out_len = (next() as usize) % 513;
             let frag_off = (next() as u32) % 32;
             let _ = decompress_buffer(fmt, &buf, &mut out[..out_len], chunk);
