@@ -1230,10 +1230,9 @@ pub fn create_thread_ex<'s>(
                     let dst = unsafe {
                         attr.nested_user_out_union::<CLIENT_ID>(
                             core::ptr::with_exposed_provenance_mut(attr.value),
-                            rq,
                         )
                     };
-                    let ret = attr.nested_user_out(ret_field, rq);
+                    let ret = attr.nested_user_out(ret_field);
                     out_client_id = Some((dst, attr.size, ret));
                 }
                 PS_ATTR_TEB_ADDRESS => {
@@ -1241,10 +1240,9 @@ pub fn create_thread_ex<'s>(
                     let dst = unsafe {
                         attr.nested_user_out_union::<*mut c_void>(
                             core::ptr::with_exposed_provenance_mut(attr.value),
-                            rq,
                         )
                     };
-                    let ret = attr.nested_user_out(ret_field, rq);
+                    let ret = attr.nested_user_out(ret_field);
                     out_teb_addr = Some((dst, attr.size, ret));
                 }
                 _ => {}

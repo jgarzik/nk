@@ -660,7 +660,7 @@ pub(crate) fn alpc_create_security_context<'s>(
         nk_alpc::SECURITY_IMPERSONATION
     } else {
         attr_cap
-            .nested_user_in(capture::fields::ALPC_SECURITY_ATTR_QOS, rq)
+            .nested_user_in(capture::fields::ALPC_SECURITY_ATTR_QOS)
             .read()?
             .ImpersonationLevel
             .min(3)

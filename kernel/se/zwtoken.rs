@@ -496,7 +496,7 @@ pub fn set_information_token(
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let label = token_information.capture::<SID_AND_ATTRIBUTES>()?;
-            let sid_buf = label.nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID, rq);
+            let sid_buf = label.nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID);
             if sid_buf.is_null() {
                 return Err(STATUS_INVALID_SID);
             }
@@ -532,7 +532,7 @@ pub fn set_information_token(
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let owner_cap = token_information.capture::<TOKEN_OWNER>()?;
-            let sid_buf = owner_cap.nested_user_self_delimited(fields::TOKEN_OWNER_SID, rq);
+            let sid_buf = owner_cap.nested_user_self_delimited(fields::TOKEN_OWNER_SID);
             if sid_buf.is_null() {
                 return Err(STATUS_INVALID_OWNER);
             }
@@ -566,7 +566,7 @@ pub fn set_information_token(
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let pg_cap = token_information.capture::<TOKEN_PRIMARY_GROUP>()?;
-            let sid_buf = pg_cap.nested_user_self_delimited(fields::TOKEN_PRIMARY_GROUP_SID, rq);
+            let sid_buf = pg_cap.nested_user_self_delimited(fields::TOKEN_PRIMARY_GROUP_SID);
             if sid_buf.is_null() {
                 return Err(STATUS_INVALID_PRIMARY_GROUP);
             }
@@ -580,7 +580,7 @@ pub fn set_information_token(
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let dacl_cap = token_information.capture::<TOKEN_DEFAULT_DACL>()?;
-            let acl_buf = dacl_cap.nested_user_self_delimited(fields::TOKEN_DEFAULT_DACL_ACL, rq);
+            let acl_buf = dacl_cap.nested_user_self_delimited(fields::TOKEN_DEFAULT_DACL_ACL);
             let dacl = if acl_buf.is_null() {
                 None
             } else {
@@ -761,7 +761,7 @@ pub fn filter_token(
     if let Some(entries) = restricted_sids.capture_entries(1024)? {
         for entry in entries {
             let sid = entry
-                .nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID, rq)
+                .nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID)
                 .capture_sid()?;
             if restricted_list.try_reserve(1).is_err() {
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
@@ -775,7 +775,7 @@ pub fn filter_token(
     let mut disable_list: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
     if let Some(entries) = sids_to_disable.capture_entries(1024)? {
         for entry in entries {
-            let sid_buf = entry.nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID, rq);
+            let sid_buf = entry.nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID);
             if sid_buf.is_null() {
                 continue;
             }
@@ -912,7 +912,7 @@ pub fn create_token_ex<'s>(
     let user_entry = user.capture::<SID_AND_ATTRIBUTES>()?;
     let user_attrs = user_entry.Attributes;
     let user_sid = user_entry
-        .nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID, rq)
+        .nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID)
         .capture_sid()?;
 
     let mut cap_groups = alloc::vec::Vec::new();
@@ -922,7 +922,7 @@ pub fn create_token_ex<'s>(
     {
         let attrs = entry.Attributes;
         let sid = entry
-            .nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID, rq)
+            .nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID)
             .capture_sid()?;
         cap_groups.push(nk_se::token::SidAndAttributes {
             sid,
@@ -944,14 +944,14 @@ pub fn create_token_ex<'s>(
 
     let pg_cap = primary_group.capture::<TOKEN_PRIMARY_GROUP>()?;
     let pg_sid = pg_cap
-        .nested_user_self_delimited(fields::TOKEN_PRIMARY_GROUP_SID, rq)
+        .nested_user_self_delimited(fields::TOKEN_PRIMARY_GROUP_SID)
         .capture_sid()?;
 
     let owner_sid = if owner.is_null() {
         user_sid.clone()
     } else {
         let op_cap = owner.capture::<TOKEN_OWNER>()?;
-        let op = op_cap.nested_user_self_delimited(fields::TOKEN_OWNER_SID, rq);
+        let op = op_cap.nested_user_self_delimited(fields::TOKEN_OWNER_SID);
         if op.is_null() {
             user_sid.clone()
         } else {
@@ -963,7 +963,7 @@ pub fn create_token_ex<'s>(
         None
     } else {
         let dp_cap = default_dacl.capture::<TOKEN_DEFAULT_DACL>()?;
-        let dp = dp_cap.nested_user_self_delimited(fields::TOKEN_DEFAULT_DACL_ACL, rq);
+        let dp = dp_cap.nested_user_self_delimited(fields::TOKEN_DEFAULT_DACL_ACL);
         if dp.is_null() {
             None
         } else {
@@ -1138,7 +1138,7 @@ pub fn adjust_groups_token(
         {
             let attrs = entry.Attributes;
             let sid = entry
-                .nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID, rq)
+                .nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID)
                 .capture_sid()?;
             reqs.push((sid, attrs));
         }

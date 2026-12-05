@@ -804,7 +804,7 @@ pub(crate) fn set_timer_ex<'s>(
         )
     };
     let prev_field = crate::nested_out!(TimerSetCoalescableInfo, previous_state: *mut u8);
-    info.nested_user_out(prev_field, rq)
+    info.nested_user_out(prev_field)
         .write_opt(u8::from(prev != 0))?;
     Ok(STATUS_SUCCESS)
 }

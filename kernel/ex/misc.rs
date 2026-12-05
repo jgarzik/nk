@@ -246,7 +246,7 @@ pub(crate) fn raise_hard_error<'s>(
                 let n = usize::from(s.length).min(256);
                 // SAFETY: `s.length` (`n`) and `s.buffer` come from the single
                 // captured `AnsiStr` snapshot `s`.
-                unsafe { s.nested_user_in_buf(s.buffer, n, rq) }
+                unsafe { s.nested_user_in_buf(s.buffer, n) }
                     .capture_all()
                     .ok()
                     .map(|b| String::from_utf8_lossy(&b).into_owned())

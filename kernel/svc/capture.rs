@@ -985,14 +985,20 @@ pub mod fields {
     );
 }
 
-/// A value `T` captured ONCE from caller memory, retaining the caller's
-/// [`PreviousMode`] so nested pointers embedded inside `T` are projected
-/// directly from this snapshot without a second fetch.
-pub struct Captured<T> {
+/// A value `T` captured ONCE from caller memory, bound to the [`Requestor<'s>`]
+/// it was captured under so nested pointers embedded inside `T` are projected
+/// directly from this snapshot under the original caller's `PreviousMode`
+/// without a second fetch or mode confusion.
+///
+/// # Invariants
+/// `val` was captured once under `rq`; every nested handle projected from
+/// `self` inherits `self.rq` rather than accepting an arbitrary requestor.
+pub struct Captured<'s, T> {
     val: T,
+    rq: &'s Requestor<'s>,
 }
 
-impl<T> Captured<T> {
+impl<'s, T> Captured<'s, T> {
     /// Extract the captured value by move.
     #[inline(always)]
     pub fn into_inner(self) -> T {
@@ -1001,40 +1007,31 @@ impl<T> Captured<T> {
 
     /// Project a typed read-only nested pointer field into a scoped [`UserIn<'s, U>`].
     #[inline(always)]
-    pub fn nested_user_in<'s, U>(
-        &self,
-        field: Field<T, U>,
-        rq: &'s Requestor<'s>,
-    ) -> UserIn<'s, U> {
+    pub fn nested_user_in<U>(&self, field: Field<T, U>) -> UserIn<'s, U> {
         UserIn {
             ptr: (field.extract)(&self.val),
-            rq,
+            rq: self.rq,
         }
     }
 
     /// Project a typed write-only nested pointer field into a scoped [`UserOut<'s, U>`].
     #[inline(always)]
-    pub fn nested_user_out<'s, U>(
-        &self,
-        field: OutField<T, U>,
-        rq: &'s Requestor<'s>,
-    ) -> UserOut<'s, U> {
+    pub fn nested_user_out<U>(&self, field: OutField<T, U>) -> UserOut<'s, U> {
         UserOut {
             ptr: (field.extract)(&self.val),
-            rq,
+            rq: self.rq,
         }
     }
 
     /// Project a typed self-delimited security pointer into a scoped [`UserSelfDelimited<'s>`].
     #[inline(always)]
-    pub fn nested_user_self_delimited<'s>(
+    pub fn nested_user_self_delimited(
         &self,
         field: SelfDelimitedField<T>,
-        rq: &'s Requestor<'s>,
     ) -> UserSelfDelimited<'s> {
         UserSelfDelimited {
             ptr: (field.extract)(&self.val),
-            rq,
+            rq: self.rq,
         }
     }
 
@@ -1043,12 +1040,8 @@ impl<T> Captured<T> {
     /// # Safety
     /// `ptr` must originate from a union field of `self` whose tag selects `*mut U`.
     #[inline(always)]
-    pub unsafe fn nested_user_out_union<'s, U>(
-        &self,
-        ptr: *mut U,
-        rq: &'s Requestor<'s>,
-    ) -> UserOut<'s, U> {
-        UserOut { ptr, rq }
+    pub unsafe fn nested_user_out_union<U>(&self, ptr: *mut U) -> UserOut<'s, U> {
+        UserOut { ptr, rq: self.rq }
     }
 
     /// Wrap a tagged/counted nested input buffer pointer extracted from this snapshot as a scoped [`UserInBuf<'s>`].
@@ -1056,21 +1049,16 @@ impl<T> Captured<T> {
     /// # Safety
     /// `ptr` and `len` must originate from fields of `self` per its NT layout contract.
     #[inline(always)]
-    pub unsafe fn nested_user_in_buf<'s>(
-        &self,
-        ptr: *const u8,
-        len: usize,
-        rq: &'s Requestor<'s>,
-    ) -> UserInBuf<'s> {
+    pub unsafe fn nested_user_in_buf(&self, ptr: *const u8, len: usize) -> UserInBuf<'s> {
         UserInBuf {
             ptr,
             len: Ok(len),
-            rq,
+            rq: self.rq,
         }
     }
 }
 
-impl<T> core::ops::Deref for Captured<T> {
+impl<T> core::ops::Deref for Captured<'_, T> {
     type Target = T;
 
     #[inline(always)]
@@ -1175,12 +1163,13 @@ impl<'s, T: FromBytes> UserIn<'s, T> {
         }
     }
 
-    /// Consuming single-fetch capture of `T` into a [`Captured<T>`] snapshot
+    /// Consuming single-fetch capture of `T` into a [`Captured<'s, T>`] snapshot
     /// for typed nested-pointer projections (`nested!`).
     #[inline]
-    pub fn capture(self) -> Result<Captured<T>, NTSTATUS> {
+    pub fn capture(self) -> Result<Captured<'s, T>, NTSTATUS> {
+        let rq = self.rq;
         let val = self.read()?;
-        Ok(Captured { val })
+        Ok(Captured { val, rq })
     }
 }
 
@@ -1464,11 +1453,12 @@ impl<'s, T: FromBytes> UserInOut<'s, T> {
         }
     }
 
-    /// Consuming single-fetch capture into [`Captured<T>`] returning `(captured, write_only_out)`.
+    /// Consuming single-fetch capture into [`Captured<'s, T>`] returning `(captured, write_only_out)`.
     #[inline]
-    pub fn capture_for_write(self) -> Result<(Captured<T>, UserOut<'s, T>), NTSTATUS> {
+    pub fn capture_for_write(self) -> Result<(Captured<'s, T>, UserOut<'s, T>), NTSTATUS> {
+        let rq = self.rq;
         let (val, out) = self.read_for_write()?;
-        Ok((Captured { val }, out))
+        Ok((Captured { val, rq }, out))
     }
 
     /// Consuming single-fetch read when no write-back is needed.
@@ -1694,11 +1684,12 @@ impl<'s> UserInBuf<'s> {
         unsafe { read(self.ptr.cast::<T>(), self.rq.raw_mode()) }
     }
 
-    /// Consuming single-fetch capture of `T` into [`Captured<T>`].
+    /// Consuming single-fetch capture of `T` into [`Captured<'s, T>`].
     #[inline]
-    pub fn capture<T: FromBytes>(self) -> Result<Captured<T>, NTSTATUS> {
+    pub fn capture<T: FromBytes>(self) -> Result<Captured<'s, T>, NTSTATUS> {
+        let rq = self.rq;
         let val = self.read()?;
-        Ok(Captured { val })
+        Ok(Captured { val, rq })
     }
 
     /// Consuming capture of a `UNICODE_STRING` stored at offset 0.
@@ -2211,7 +2202,8 @@ impl<'s> UserCounted<'s, TokenGroupsSpec> {
     pub fn capture_entries(
         self,
         max_count: usize,
-    ) -> Result<Option<Vec<Captured<nk_ntabi::se::SID_AND_ATTRIBUTES>>>, NTSTATUS> {
+    ) -> Result<Option<Vec<Captured<'s, nk_ntabi::se::SID_AND_ATTRIBUTES>>>, NTSTATUS> {
+        let rq = self.rq;
         let Some((count, tail)) = self.capture_tail_capped(
             max_count * size_of::<nk_ntabi::se::SID_AND_ATTRIBUTES>(),
             STATUS_INVALID_PARAMETER,
@@ -2230,7 +2222,7 @@ impl<'s> UserCounted<'s, TokenGroupsSpec> {
             let val = unsafe {
                 core::ptr::read_unaligned(chunk.as_ptr().cast::<nk_ntabi::se::SID_AND_ATTRIBUTES>())
             };
-            out.push(Captured { val });
+            out.push(Captured { val, rq });
         }
         Ok(Some(out))
     }
@@ -2318,7 +2310,8 @@ impl<'s> UserCounted<'s, PsAttrListSpec> {
     pub fn capture_attributes<A: FromBytes>(
         self,
         max_total: usize,
-    ) -> Result<Option<Vec<Captured<A>>>, NTSTATUS> {
+    ) -> Result<Option<Vec<Captured<'s, A>>>, NTSTATUS> {
+        let rq = self.rq;
         let Some((_total, tail)) = self.capture_tail_capped(
             max_total.saturating_sub(PsAttrListSpec::TAIL_OFFSET),
             STATUS_INVALID_PARAMETER,
@@ -2334,7 +2327,7 @@ impl<'s> UserCounted<'s, PsAttrListSpec> {
             let off = i * size_of::<A>();
             // SAFETY: `A: FromBytes`; `off + size_of::<A>() <= tail.len()`.
             let val = unsafe { core::ptr::read_unaligned(tail.as_ptr().add(off).cast::<A>()) };
-            out.push(Captured { val });
+            out.push(Captured { val, rq });
         }
         Ok(Some(out))
     }
