@@ -458,9 +458,13 @@ impl Drop for RankedGuardedMutexGuard<'_> {
 
 /// A passive reader/writer lock built on [`EX_PUSH_LOCK`].
 ///
-/// Acquiring enters a kernel critical region (`KeEnterCriticalRegion`) and
-/// sleeps on contention, so it may only be taken at `<= APC_LEVEL` with no
-/// spin lock held. Releasing leaves the critical region.
+/// Acquiring enters a kernel critical region (`KeEnterCriticalRegion`) for
+/// ranks below [`PassiveRank::AddressSpace`] or a guarded region
+/// (`KeEnterGuardedRegion`, deferring special kernel APCs such as
+/// `IopCompleteRequest`) for ranks `>= PassiveRank::AddressSpace`, and sleeps
+/// on contention, so it may only be taken at `<= APC_LEVEL` with no spin lock
+/// held. Releasing leaves the matching region. Callers holding a
+/// guarded-region `PushLock` must not wait on APC-completed I/O.
 pub struct PushLock<T> {
     lock: UnsafeCell<EX_PUSH_LOCK>,
     rank: PassiveRank,

@@ -177,7 +177,8 @@ nk_with_caller_context:
     .globl nk_guarded_call
 // x0: a routine. x1-x4: its arguments. x5: the caller's guard record,
 // kept at `frame - 16` (`[sp, #32]`) for this routine's handler.
-// x6: non-zero when IRQL < DISPATCH_LEVEL (allow user access during driver call).
+// x6: non-zero when calling an external driver (disarm PAN), zero for NK
+// thunks (re-arm PAN even when entered from driver context).
 nk_guarded_call:
     .seh_proc nk_guarded_call
     .seh_handler {guard_handler}, @unwind, @except
@@ -190,8 +191,11 @@ nk_guarded_call:
     ldrb w12, [x12, :lo12:NK_PAN_ENABLED]
     cbz w12, 1f
     mrs x11, s3_0_c4_c2_3
-    cbz x6, 1f
+    cbz x6, 0f
     .inst 0xd500409f
+    b 1f
+0:
+    .inst 0xd500419f
 1:
     str x11, [sp, #24]
     mov x9, x0
@@ -200,9 +204,15 @@ nk_guarded_call:
     mov x2, x3
     mov x3, x4
     blr x9
+    adrp x12, NK_PAN_ENABLED
+    ldrb w12, [x12, :lo12:NK_PAN_ENABLED]
+    cbz w12, 2f
     ldr x11, [sp, #24]
-    tbz x11, #22, 2f
+    tbz x11, #22, 3f
     .inst 0xd500419f
+    b 2f
+3:
+    .inst 0xd500409f
 2:
     .seh_startepilogue
     ldp x29, x30, [sp], #48
@@ -214,7 +224,8 @@ nk_guarded_call:
 // x0: the exception record. x1: the frame. x2: the context record.
 // x3: the dispatcher context, kept at `frame - 16` (`[sp, #32]`).
 // x4: the language handler to call with the first four.
-// x5: non-zero when IRQL < DISPATCH_LEVEL.
+// x5: non-zero when invoking an external handler (disarm PAN), zero for
+// internal NK handlers (re-arm PAN even when entered from driver context).
     .macro nk_call_handler name, handler
     .globl \name
 \name:
@@ -229,14 +240,23 @@ nk_guarded_call:
     ldrb w12, [x12, :lo12:NK_PAN_ENABLED]
     cbz w12, 1f
     mrs x11, s3_0_c4_c2_3
-    cbz x5, 1f
+    cbz x5, 0f
     .inst 0xd500409f
+    b 1f
+0:
+    .inst 0xd500419f
 1:
     str x11, [sp, #24]
     blr x4
+    adrp x12, NK_PAN_ENABLED
+    ldrb w12, [x12, :lo12:NK_PAN_ENABLED]
+    cbz w12, 2f
     ldr x11, [sp, #24]
-    tbz x11, #22, 2f
+    tbz x11, #22, 3f
     .inst 0xd500419f
+    b 2f
+3:
+    .inst 0xd500409f
 2:
     .seh_startepilogue
     ldp x29, x30, [sp], #48
@@ -537,7 +557,7 @@ pub unsafe fn guarded_call(
     guard: *const c_void,
     allow_user: bool,
 ) -> usize {
-    let allow = u64::from(allow_user && crate::ke::irql::current() < nk_ntabi::pcr::DISPATCH_LEVEL);
+    let allow = u64::from(allow_user);
     // SAFETY: per the contract.
     unsafe { nk_guarded_call(routine, args[0], args[1], args[2], args[3], guard, allow) }
 }
@@ -576,7 +596,7 @@ pub unsafe fn call_handler_search(
     handler: Handler,
     allow_user: bool,
 ) -> u32 {
-    let allow = u64::from(allow_user && crate::ke::irql::current() < nk_ntabi::pcr::DISPATCH_LEVEL);
+    let allow = u64::from(allow_user);
     // SAFETY: per the contract.
     unsafe { nk_call_handler_search(record, frame, context, dispatcher, handler, allow) }
 }
@@ -593,7 +613,7 @@ pub unsafe fn call_handler_unwind(
     handler: Handler,
     allow_user: bool,
 ) -> u32 {
-    let allow = u64::from(allow_user && crate::ke::irql::current() < nk_ntabi::pcr::DISPATCH_LEVEL);
+    let allow = u64::from(allow_user);
     // SAFETY: per the contract.
     unsafe { nk_call_handler_unwind(record, frame, context, dispatcher, handler, allow) }
 }

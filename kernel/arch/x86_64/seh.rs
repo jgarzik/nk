@@ -160,7 +160,8 @@ nk_with_caller_context:
 // rcx: a routine. rdx, r8, r9 and the fifth argument: its arguments.
 // The sixth argument: the caller's guard record, kept in the frame for
 // this routine's handler. The seventh argument: non-zero when calling an
-// external driver below `DISPATCH_LEVEL` (disarm SMAP for the call).
+// external driver (disarm SMAP for the call), zero for NK thunks (re-arm
+// SMAP even when entered from driver context).
 // The `nop` keeps the return address in the body: an unwinder takes one
 // that is followed by `add rsp; ret` to be in the epilogue, where no
 // handler is called.
@@ -175,11 +176,14 @@ nk_guarded_call:
     pushfq
     pop rax
     mov [rsp + 0x28], rax
-    cmp qword ptr [rsp + 0x70], 0
-    jz 1f
     test byte ptr [rip + NK_SMAP_ENABLED], 1
     jz 1f
+    cmp qword ptr [rsp + 0x70], 0
+    jz 0f
     stac
+    jmp 1f
+0:
+    clac
 1:
     mov rax, rcx
     mov rcx, rdx
@@ -191,8 +195,11 @@ nk_guarded_call:
     test byte ptr [rip + NK_SMAP_ENABLED], 1
     jz 2f
     test dword ptr [rsp + 0x28], 0x40000
-    jnz 2f
+    jnz 3f
     clac
+    jmp 2f
+3:
+    stac
 2:
     add rsp, 0x38
     ret
@@ -202,7 +209,8 @@ nk_guarded_call:
 // r9: the dispatcher context, kept in the frame for this routine's
 // handler. The fifth argument: the language handler to call with the
 // first four. The sixth argument: non-zero when invoking an external
-// handler below `DISPATCH_LEVEL` (disarm SMAP for the call).
+// handler (disarm SMAP for the call), zero for internal NK handlers
+// (re-arm SMAP even when entered from driver context).
     .macro nk_call_handler name, handler
     .globl \name
 \name:
@@ -215,11 +223,14 @@ nk_guarded_call:
     pushfq
     pop rax
     mov [rsp + 0x28], rax
-    cmp qword ptr [rsp + 0x68], 0
-    jz 1f
     test byte ptr [rip + NK_SMAP_ENABLED], 1
     jz 1f
+    cmp qword ptr [rsp + 0x68], 0
+    jz 0f
     stac
+    jmp 1f
+0:
+    clac
 1:
     mov rax, [rsp + 0x60]
     call rax
@@ -227,8 +238,11 @@ nk_guarded_call:
     test byte ptr [rip + NK_SMAP_ENABLED], 1
     jz 2f
     test dword ptr [rsp + 0x28], 0x40000
-    jnz 2f
+    jnz 3f
     clac
+    jmp 2f
+3:
+    stac
 2:
     add rsp, 0x38
     ret
@@ -559,7 +573,7 @@ pub unsafe fn guarded_call(
     guard: *const c_void,
     allow_user: bool,
 ) -> usize {
-    let allow = u64::from(allow_user && crate::ke::irql::current() < nk_ntabi::pcr::DISPATCH_LEVEL);
+    let allow = u64::from(allow_user);
     // SAFETY: per the contract.
     unsafe { nk_guarded_call(routine, args[0], args[1], args[2], args[3], guard, allow) }
 }
@@ -598,7 +612,7 @@ pub unsafe fn call_handler_search(
     handler: Handler,
     allow_user: bool,
 ) -> u32 {
-    let allow = u64::from(allow_user && crate::ke::irql::current() < nk_ntabi::pcr::DISPATCH_LEVEL);
+    let allow = u64::from(allow_user);
     // SAFETY: per the contract.
     unsafe { nk_call_handler_search(record, frame, context, dispatcher, handler, allow) }
 }
@@ -615,7 +629,7 @@ pub unsafe fn call_handler_unwind(
     handler: Handler,
     allow_user: bool,
 ) -> u32 {
-    let allow = u64::from(allow_user && crate::ke::irql::current() < nk_ntabi::pcr::DISPATCH_LEVEL);
+    let allow = u64::from(allow_user);
     // SAFETY: per the contract.
     unsafe { nk_call_handler_unwind(record, frame, context, dispatcher, handler, allow) }
 }

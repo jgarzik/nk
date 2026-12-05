@@ -251,8 +251,18 @@ pub unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) -> usize 
             len: slice.len(),
             args: padded,
         };
-        // SAFETY: verified inside `ntoskrnl.exe` and per caller contract.
-        return unsafe { dispatch_many(&pkt) };
+        // Route through `cpu::guarded_call(..., allow_user = false)` with
+        // `Guard::Builtin` (ignored by `guard_handler`) so SMAP/PAN is
+        // re-armed when entered from driver context and restored on return.
+        // SAFETY: verified inside `ntoskrnl.exe`; `pkt` and `guard` outlive the call.
+        return unsafe {
+            cpu::guarded_call(
+                (dispatch_many as *const ()).addr(),
+                [core::ptr::from_ref(&pkt).addr(), 0, 0, 0],
+                core::ptr::from_ref(guard).cast(),
+                false,
+            )
+        };
     }
     if slice.len() <= 4 {
         let mut buf = [0usize; 4];
@@ -1263,8 +1273,7 @@ pub unsafe fn unwind(
         current = caller;
         interrupted = frame.caller_interrupted;
     }
-    let resume_driver_uaccess = super::irql::current() < super::irql::DISPATCH_LEVEL
-        && ldr::module_containing(target_pc).is_some_and(|m| m.name() != b"ntoskrnl.exe");
+    let resume_driver_uaccess = ldr::is_external_address(target_pc);
     cpu::set_resume(&mut current, target_pc, value, resume_driver_uaccess);
     // SAFETY: `current` is the target frame as the walk found it, and
     // per the contract it can be continued at `target_pc`.

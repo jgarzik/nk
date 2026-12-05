@@ -712,6 +712,18 @@ fn probe_test() -> Result<usize, &'static str> {
     Ok(cases + 2)
 }
 
+/// Whether hardware SMAP (x86-64) or PAN (arm64) is active on this CPU.
+fn has_smap_or_pan() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::arch::xstate::has_smap()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::arch::cpu::has_pan()
+    }
+}
+
 /// Whether supervisor user-page access is currently permitted (`RFLAGS.AC == 1`
 /// on x86-64 when SMAP is active, or `PSTATE.PAN == 0` on arm64 when PAN is active).
 fn user_access_enabled() -> bool {
@@ -750,6 +762,8 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
     static ENTERED: AtomicBool = AtomicBool::new(false);
     static RESUME: AtomicBool = AtomicBool::new(false);
     static PEER_SAW_UACCESS: AtomicBool = AtomicBool::new(true);
+    static MAPPED_PTR: core::sync::atomic::AtomicPtr<u64> =
+        core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
     fn peer(_: usize) {
         while !ENTERED.load(Ordering::Acquire) {
@@ -759,8 +773,13 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         RESUME.store(true, Ordering::Release);
     }
 
+    extern "C" fn builtin_check_uaccess(_: usize) -> usize {
+        usize::from(user_access_enabled())
+    }
+
     extern "C" fn driver_cb(va: usize) -> usize {
         let p = core::ptr::with_exposed_provenance::<u64>(va);
+        MAPPED_PTR.store(p.cast_mut(), Ordering::Release);
         // SAFETY: running inside `seh::call` at `PASSIVE_LEVEL` with `AC=1` / `PAN=0`;
         // `VA` is a mapped `Prot::USER_RW` page holding `MAGIC`.
         let before = unsafe { p.read_volatile() };
@@ -768,9 +787,40 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         while !RESUME.load(Ordering::Acquire) {
             thread::yield_now();
         }
-        // SAFETY: SMAP/PAN state survived context switch; `VA` is still mapped.
+        // Re-entering NK thunks from driver context (AC=1 / PAN=0) must re-arm
+        // SMAP/PAN for the NK thunk and restore driver AC/PAN on return.
+        let nested_svc = crate::ke::seh::system_service(user_access_enabled);
+        let after_svc_still_open = !has_smap_or_pan() || user_access_enabled();
+        let nested_drop = crate::ke::seh::drop_on_unwind((), |()| user_access_enabled());
+        let after_drop_still_open = !has_smap_or_pan() || user_access_enabled();
+        // SAFETY: `builtin_check_uaccess` is an internal NK function.
+        let nested_builtin = unsafe {
+            crate::ke::seh::call(
+                builtin_check_uaccess as *const () as usize,
+                [0; 4],
+                &crate::ke::seh::Guard::Builtin,
+            ) != 0
+        };
+        let after_builtin_still_open = !has_smap_or_pan() || user_access_enabled();
+        // SAFETY: SMAP/PAN state survived context switch and nested NK thunks.
         let after = unsafe { p.read_volatile() };
-        usize::from(before == MAGIC && after == MAGIC)
+        usize::from(
+            before == MAGIC
+                && after == MAGIC
+                && !nested_svc
+                && !nested_drop
+                && !nested_builtin
+                && after_svc_still_open
+                && after_drop_still_open
+                && after_builtin_still_open,
+        )
+    }
+
+    extern "C" fn driver_dispatch_cb(_: usize) -> usize {
+        let p = MAPPED_PTR.load(Ordering::Acquire);
+        // SAFETY: driver callback at `DISPATCH_LEVEL` touching resident `VA`.
+        let val = unsafe { p.read_volatile() };
+        usize::from(val == MAGIC)
     }
 
     if user_access_enabled() {
@@ -807,7 +857,24 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         };
         thread::settle(threads);
         if ok != 1 {
-            return Err("driver callback could not read USER_RW page across context switch");
+            return Err("driver callback failed SMAP/PAN context-switch or nested NK thunk check");
+        }
+        // Driver callbacks entered at `DISPATCH_LEVEL` (StartIo, completion,
+        // DPC) must also disarm SMAP/PAN so resident locked user VAs work as on
+        // Windows, re-arming SMAP/PAN when returning to NK.
+        let old_irql = irql::raise(irql::DISPATCH_LEVEL);
+        // SAFETY: `driver_dispatch_cb` reads resident `VA` at `DISPATCH_LEVEL`.
+        let dispatch_ok = unsafe {
+            crate::ke::seh::call(
+                driver_dispatch_cb as *const () as usize,
+                [VA as usize, 0, 0, 0],
+                &crate::ke::seh::Guard::Nothing,
+            )
+        };
+        let after_dispatch_uaccess = user_access_enabled();
+        irql::lower(old_irql);
+        if dispatch_ok != 1 || after_dispatch_uaccess {
+            return Err("driver callback at DISPATCH_LEVEL failed SMAP/PAN check");
         }
         if PEER_SAW_UACCESS.load(Ordering::Acquire) {
             return Err("peer thread observed SMAP/PAN user access enabled");

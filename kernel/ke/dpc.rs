@@ -455,9 +455,11 @@ pub unsafe extern "C" fn KeGenericCallDpc(
             }
         }
     }
-    // Run on the current processor under `seh::call` with `Guard::Undo` so an
-    // exception cannot unwind `dpcs`/`state` out from under remote CPUs or leak
-    // `DISPATCH_LEVEL`.
+    // Run on the current processor under `seh::call` with `Guard::UndoGuards`
+    // covering `u32::from(locked)` thread guard (`GENERIC_CALL_LOCK`'s
+    // `WriteGuard` when acquired below `DISPATCH_LEVEL`) so an exception cannot
+    // unwind `dpcs`/`state` out from under remote CPUs or leak `DISPATCH_LEVEL`
+    // or `GENERIC_CALL_LOCK`.
     let my_dpc = dpcs[me].as_mut_ptr();
     let unwind_ctx = GenericCallUnwind {
         state: &raw const state,
