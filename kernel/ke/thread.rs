@@ -2679,7 +2679,10 @@ pub unsafe fn clear_queue_from_link(link: *mut nk_ntabi::ke::LIST_ENTRY) {
 pub unsafe fn exit() -> ! {
     irql::expect_passive("thread exit");
     let live = live_guards();
-    let spin = arch::percpu().spin_guard_depth();
+    let spin = {
+        let _irq = arch::InterruptsOff::new();
+        arch::percpu().spin_guard_depth()
+    };
     let passive = passive_ranks_depth();
     let apc_irql = with_apc_irql_stack(|s| s.depth()).unwrap_or(0);
     let cb_active = !callback_frame().is_null();

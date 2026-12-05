@@ -448,6 +448,23 @@ fn cross_test(kind: usize) -> Result<(), &'static str> {
     if !happened(expected) {
         return Err("not the filter, the raiser's __finally, then each kernel frame's undo once");
     }
+    if kind == OUTER {
+        // Below `DISPATCH_LEVEL`, `seh::call` / `drop_on_unwind` must not read
+        // or mutate per-CPU spin-guard counters (the thread can migrate between
+        // CPUs). Mask interrupts only to keep this simulation on one CPU while
+        // `irql == PASSIVE_LEVEL`.
+        let covered_inside = {
+            let _irq = crate::arch::InterruptsOff::new();
+            let cpu = crate::arch::percpu();
+            cpu.spin_guard_enter();
+            let seen = seh::drop_on_unwind((), |()| crate::arch::percpu().spin_guard_covered());
+            cpu.spin_guard_leave();
+            seen
+        };
+        if covered_inside != 0 {
+            return Err("seh::call touched per-CPU spin_guard_covered below DISPATCH_LEVEL");
+        }
+    }
     Ok(())
 }
 

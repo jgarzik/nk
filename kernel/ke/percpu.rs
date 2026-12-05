@@ -116,10 +116,17 @@ impl PerCpu {
     }
 
     /// Record drop of an NK Rust RAII spinlock guard on this processor.
+    ///
+    /// Must run while IRQL is still `>= DISPATCH_LEVEL` (pinned to this CPU).
+    /// Clamps `nk_spin_covered` to the new depth so `nk_spin_covered <=
+    /// nk_spin_guards` holds on this CPU even when an SEH unwind drops the
+    /// guard and lowers IRQL below `DISPATCH_LEVEL`.
     #[inline]
     pub fn spin_guard_leave(&self) {
         let prev = self.nk_spin_guards.fetch_sub(1, Ordering::Relaxed);
         debug_assert!(prev > 0, "PerCpu::nk_spin_guards underflow");
+        let new_depth = prev.saturating_sub(1);
+        self.nk_spin_covered.fetch_min(new_depth, Ordering::Relaxed);
     }
 
     /// Current count of live NK Rust RAII spinlock guards on this processor.
