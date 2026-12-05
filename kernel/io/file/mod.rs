@@ -578,8 +578,12 @@ pub unsafe fn acquire_file_lock(file: *mut FILE_OBJECT, mode: i8) -> NTSTATUS {
                 waiters.fetch_sub(1, Ordering::SeqCst);
                 return STATUS_SUCCESS;
             }
-            let st = ke::wait::wait_as(Some((&raw mut (*file).Lock).cast()), None, mode, alertable)
-                as NTSTATUS;
+            let st = ke::wait::wait_as(
+                Some((&raw mut (*file).Lock).cast()),
+                None,
+                crate::svc::capture::PreviousMode::from_raw(mode),
+                alertable,
+            ) as NTSTATUS;
             waiters.fetch_sub(1, Ordering::SeqCst);
             if st != STATUS_SUCCESS {
                 return st;

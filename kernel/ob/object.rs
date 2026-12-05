@@ -1653,7 +1653,7 @@ pub unsafe extern "C" fn ObWaitForMultipleObjects(
             (
                 handles.add(i).read_unaligned(),
                 crate::svc::capture::Requestor::from_mode(
-                    crate::svc::capture::PreviousMode::from_raw(crate::svc::capture::mode()),
+                    crate::svc::capture::PreviousMode::current(),
                 ),
             )
         };
@@ -2664,7 +2664,10 @@ pub unsafe extern "C" fn ObInsertObject(
         unsafe { new_object.write_unaligned(target.cast()) };
     }
     if !handle.is_null() {
-        let kernel_handle = super::handle::is_kernel_handle_open(probe_mode, attributes);
+        let kernel_handle = super::handle::is_kernel_handle_open_raw(
+            probe_mode == nk_ntabi::io::KERNEL_MODE,
+            attributes,
+        );
         // SAFETY: `target` is live (and name-pinned while `existing_ref` is held).
         let opened = unsafe {
             super::handle::open_with(

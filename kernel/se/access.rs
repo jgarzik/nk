@@ -574,6 +574,26 @@ pub extern "C" fn SeSinglePrivilegeCheck(privilege: LUID, access_mode: i8) -> u8
     u8::from(imp_ok && tok.privilege_enabled(luid_of(privilege)))
 }
 
+/// Requestor-scoped privilege check matching [`SeSinglePrivilegeCheck`].
+pub fn has_privilege(privilege: LUID, rq: &crate::svc::capture::Requestor<'_>) -> bool {
+    if rq.is_kernel() {
+        return true;
+    }
+    SeSinglePrivilegeCheck(privilege, nk_ntabi::io::USER_MODE) != 0
+}
+
+/// Convenience wrapper around [`has_privilege`] for a `nk_se::token::SE_*_PRIVILEGE`
+/// LUID number.
+pub fn has_privilege_id(luid: u64, rq: &crate::svc::capture::Requestor<'_>) -> bool {
+    has_privilege(
+        LUID {
+            LowPart: luid as u32,
+            HighPart: (luid >> 32) as i32,
+        },
+        rq,
+    )
+}
+
 /// The bytes a privilege set of `count` privileges takes.
 const fn set_size(count: u32) -> usize {
     core::mem::offset_of!(PRIVILEGE_SET, Privilege)

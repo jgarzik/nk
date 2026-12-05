@@ -419,14 +419,7 @@ fn require_load_driver_privilege(rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
     if !rq.is_user() {
         return Ok(());
     }
-    let ok = crate::se::access::SeSinglePrivilegeCheck(
-        nk_ntabi::se::LUID {
-            LowPart: nk_se::token::SE_LOAD_DRIVER_PRIVILEGE as u32,
-            HighPart: 0,
-        },
-        rq.raw_mode(),
-    );
-    if ok == 0 {
+    if !crate::se::access::has_privilege_id(nk_se::token::SE_LOAD_DRIVER_PRIVILEGE, rq) {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
     Ok(())

@@ -186,7 +186,6 @@ pub(crate) fn create_wait_completion_packet(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes.capture_oa()?;
     let attrs = oa.map_or(0, |a| a.attributes());
     // SAFETY: `KWAIT_BLOCK` is a plain C struct; zeroed storage is valid before setting `BlockState`.
@@ -213,7 +212,7 @@ pub(crate) fn create_wait_completion_packet(
     }) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
+    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
     let h = handle::open_typed(
         &held,
         desired_access,
@@ -470,7 +469,6 @@ pub(crate) fn create_timer2(
     attributes: u32,
     desired_access: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes.capture_oa()?;
     let oa_attrs = oa.as_ref().map_or(0, |a| a.attributes());
     let sd = crate::se::assign_created_sd_from_oa(
@@ -487,7 +485,7 @@ pub(crate) fn create_timer2(
     {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let h = handle::open_typed(
         &held,
         desired_access,
@@ -587,7 +585,6 @@ pub(crate) fn create_timer(
     if timer_type > 1 {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let mode = rq.raw_mode();
     let oa = object_attributes.capture_oa()?;
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
@@ -635,7 +632,7 @@ pub(crate) fn create_timer(
             obj,
             attributes & OBJ_PERMANENT != 0,
             attributes & OBJ_OPENIF != 0,
-            mode,
+            rq,
         )?
     };
     drop(start);
@@ -644,7 +641,7 @@ pub(crate) fn create_timer(
         rq,
         (attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
     )?;
-    let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
+    let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
     let opened = handle::open_typed(
         &final_obj,
         granted,
@@ -677,7 +674,6 @@ pub(crate) fn open_timer(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let Some(oa) = object_attributes.capture_oa()? else {
         return Err(STATUS_INVALID_PARAMETER);
     };
@@ -687,8 +683,8 @@ pub(crate) fn open_timer(
         return Err(STATUS_OBJECT_NAME_INVALID);
     };
     let (held, granted) =
-        crate::ob::open_by_name_typed::<UserTimer2>(root, &wide, oa_attrs, desired_access, mode)?;
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
+        crate::ob::open_by_name_typed::<UserTimer2>(root, &wide, oa_attrs, desired_access, rq)?;
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let h = handle::open_typed(
         &held,
         granted,
@@ -1207,7 +1203,6 @@ pub(crate) fn create_worker_factory(
     stack_reserve: usize,
     stack_commit: usize,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes.capture_oa()?;
     let (iocp, _) = handle::reference_typed::<completion::IoCompletion>(
         iocp_handle,
@@ -1264,7 +1259,7 @@ pub(crate) fn create_worker_factory(
         );
     }
     let attrs = oa.map_or(0, |a| a.attributes());
-    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
+    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
     let h = handle::open_typed(
         &held,
         desired_access,
@@ -1569,7 +1564,6 @@ pub(crate) fn wait_for_work_via_worker_factory(
     packets_returned: UserOut<'_, u32>,
     deferred_work: UserInBuf<'_>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     if count == 0 {
         return Err(STATUS_INVALID_PARAMETER);
     }
@@ -1689,7 +1683,7 @@ pub(crate) fn wait_for_work_via_worker_factory(
                 false,
                 deadline,
                 blocks.as_mut_ptr().cast(),
-                Some(mode),
+                Some(rq.mode()),
             )
         };
 

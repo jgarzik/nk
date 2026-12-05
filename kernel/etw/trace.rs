@@ -477,21 +477,8 @@ fn caller_can_control_etw(rq: &Requestor<'_>) -> bool {
     if !rq.is_user() {
         return true;
     }
-    let mode = rq.raw_mode();
-    if crate::se::access::SeSinglePrivilegeCheck(
-        nk_ntabi::se::LUID {
-            LowPart: u32::try_from(nk_se::token::SE_SYSTEM_PROFILE_PRIVILEGE).unwrap_or(u32::MAX),
-            HighPart: 0,
-        },
-        mode,
-    ) != 0
-        || crate::se::access::SeSinglePrivilegeCheck(
-            nk_ntabi::se::LUID {
-                LowPart: u32::try_from(nk_se::token::SE_TCB_PRIVILEGE).unwrap_or(u32::MAX),
-                HighPart: 0,
-            },
-            mode,
-        ) != 0
+    if crate::se::access::has_privilege_id(nk_se::token::SE_SYSTEM_PROFILE_PRIVILEGE, rq)
+        || crate::se::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
     {
         return true;
     }
@@ -804,7 +791,7 @@ fn handle_realtime_connect(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
 
-    let kernel_handle = handle::is_kernel_handle_open(rq.raw_mode(), 0);
+    let kernel_handle = handle::is_kernel_handle_open(rq, 0);
     let connect_handle = match handle::open_typed(
         &obj_ref,
         object::ETW_CONSUMER_TYPE.generic_all(),
@@ -1037,7 +1024,7 @@ fn handle_register_um_guid(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
 
-    let kernel_handle = handle::is_kernel_handle_open(rq.raw_mode(), 0);
+    let kernel_handle = handle::is_kernel_handle_open(rq, 0);
     let h = handle::open_typed(
         &obj_ref,
         object::ETW_REG_TYPE.generic_all(),

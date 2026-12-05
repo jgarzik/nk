@@ -324,7 +324,7 @@ impl IoCompletion {
         out: &mut [FileIoCompletionInformation],
         timeout: Option<i64>,
         alertable: bool,
-        mode: i8,
+        mode: crate::svc::capture::PreviousMode,
     ) -> Result<usize, NTSTATUS> {
         if out.is_empty() {
             return Err(STATUS_INVALID_PARAMETER);
@@ -363,7 +363,6 @@ pub(crate) fn create_io_completion(
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     number_of_concurrent_threads: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes.capture_oa()?;
     let (root, name, attrs) = match oa.as_ref() {
         Some(a) => (
@@ -391,7 +390,7 @@ pub(crate) fn create_io_completion(
         let start = ob::resolve_namespace_root(root, false, rq)?;
         let permanent = (attrs & OBJ_PERMANENT) != 0;
         let open_if = (attrs & OBJ_OPENIF) != 0;
-        ob::insert_named_typed(start.as_ref(), &name, held, permanent, open_if, mode)?
+        ob::insert_named_typed(start.as_ref(), &name, held, permanent, open_if, rq)?
     } else {
         ob::Inserted::Created(held)
     };
@@ -401,7 +400,7 @@ pub(crate) fn create_io_completion(
         rq,
         (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
     )?;
-    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
+    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
     let h = handle::open_typed(
         &target_ref,
         granted,
@@ -429,7 +428,6 @@ pub(crate) fn open_io_completion(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -440,8 +438,8 @@ pub(crate) fn open_io_completion(
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
     let (found, granted) =
-        ob::open_by_name_typed::<IoCompletion>(root, &name, oa_attrs, desired_access, mode)?;
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
+        ob::open_by_name_typed::<IoCompletion>(root, &name, oa_attrs, desired_access, rq)?;
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let h = handle::open_typed(
         &found,
         granted,
@@ -543,7 +541,7 @@ pub(crate) fn remove_io_completion(
         rq,
     )?;
     let mut entry = [FileIoCompletionInformation::ZERO];
-    held.remove_ex(&mut entry, timeout_val, false, rq.raw_mode())?;
+    held.remove_ex(&mut entry, timeout_val, false, rq.mode())?;
     key_context.write(entry[0].key_context)?;
     apc_context.write(entry[0].apc_context)?;
     io_status_block.write_iosb(IO_STATUS_BLOCK {
@@ -578,7 +576,7 @@ pub(crate) fn remove_io_completion_ex(
         &mut entries[..capped],
         timeout_val,
         alertable != 0,
-        rq.raw_mode(),
+        rq.mode(),
     )?;
     let src = FileIoCompletionInformation::as_bytes_slice(&entries[..n]);
     io_completion_information.copy_from_slice(src)?;

@@ -1608,7 +1608,7 @@ pub(crate) fn wait_for_alert_by_thread_id(
         super::wait::wait_as(
             Some((&raw mut (*me).tid_alert_event).cast()),
             due,
-            nk_ntabi::io::USER_MODE,
+            crate::svc::capture::PreviousMode::User,
             false,
         )
     };

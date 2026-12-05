@@ -94,7 +94,7 @@ fn finish_ktm_open<T: object::TypedBody>(
     out_handle: UserOut<'_, Handle>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let force_check = (oa_attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0;
-    let granted = crate::ob::check_access_typed(&ob, desired_access, rq.raw_mode(), force_check)?;
+    let granted = crate::ob::check_access_typed(&ob, desired_access, rq, force_check)?;
     let h = open_ktm_handle(rq, &ob, granted, oa_attrs)?;
     drop(ob);
     if let Err(st) = out_handle.write(h) {
@@ -111,7 +111,7 @@ fn open_ktm_handle<T: object::TypedBody>(
     desired_access: u32,
     oa_attrs: u32,
 ) -> Result<Handle, NTSTATUS> {
-    let kernel_handle = handle::is_kernel_handle_open(rq.raw_mode(), oa_attrs);
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let h_attrs = nk_ob::handles::Attributes {
         inherit: (oa_attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
         protect_from_close: false,
@@ -449,7 +449,7 @@ pub fn get_notification_resource_manager(
                 Some(-((due - now) as i64))
             }
         };
-        let wst = rm.wait_notify(step_to, rq.raw_mode());
+        let wst = rm.wait_notify(step_to, rq.mode());
         if wst == ke::wait::STATUS_TIMEOUT {
             return Err(STATUS_TIMEOUT);
         }
@@ -561,7 +561,7 @@ pub(crate) fn commit_transaction(
     wait: u8,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let tx = ref_handle::<Transaction>(rq, tx_handle, TRANSACTION_COMMIT)?;
-    let freeze_st = wait_until_thawed(rq.raw_mode());
+    let freeze_st = wait_until_thawed(rq.mode());
     if freeze_st != STATUS_SUCCESS {
         return Err(freeze_st);
     }
@@ -572,7 +572,7 @@ pub(crate) fn commit_transaction(
             if !nt_success(dst) {
                 Err(dst)
             } else if wait != 0 {
-                let wst = tx.wait_done(rq.raw_mode());
+                let wst = tx.wait_done(rq.mode());
                 if wst != 0 {
                     Err(wst as NTSTATUS)
                 } else {
@@ -605,7 +605,7 @@ pub(crate) fn rollback_transaction(
             if !nt_success(dst) {
                 Err(dst)
             } else if wait != 0 {
-                let wst = tx.wait_done(rq.raw_mode());
+                let wst = tx.wait_done(rq.mode());
                 if wst != 0 {
                     Err(wst as NTSTATUS)
                 } else {
@@ -796,10 +796,7 @@ pub fn enumerate_transaction_object(
                     TRANSACTIONMANAGER_QUERY_INFORMATION,
                 )?)
             } else {
-                if rq.is_user()
-                    && crate::se::access::SeSinglePrivilegeCheck(SE_BACKUP_PRIVILEGE, rq.raw_mode())
-                        == 0
-                {
+                if rq.is_user() && !crate::se::access::has_privilege(SE_BACKUP_PRIVILEGE, rq) {
                     return Err(STATUS_PRIVILEGE_NOT_HELD);
                 }
                 None
@@ -812,10 +809,7 @@ pub fn enumerate_transaction_object(
             if !root_object_handle.is_null() {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            if rq.is_user()
-                && crate::se::access::SeSinglePrivilegeCheck(SE_BACKUP_PRIVILEGE, rq.raw_mode())
-                    == 0
-            {
+            if rq.is_user() && !crate::se::access::has_privilege(SE_BACKUP_PRIVILEGE, rq) {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
             enumerate_tm_guids()
@@ -873,9 +867,7 @@ pub fn freeze_transactions_svc(
         LowPart: 17,
         HighPart: 0,
     };
-    if rq.is_user()
-        && crate::se::access::SeSinglePrivilegeCheck(SE_BACKUP_PRIVILEGE, rq.raw_mode()) == 0
-    {
+    if rq.is_user() && !crate::se::access::has_privilege(SE_BACKUP_PRIVILEGE, rq) {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
     let thaw_opt = thaw_timeout.read_opt()?;
@@ -889,9 +881,7 @@ pub(crate) fn thaw_transactions(rq: &Requestor<'_>) -> Result<NTSTATUS, NTSTATUS
         LowPart: 17,
         HighPart: 0,
     };
-    if rq.is_user()
-        && crate::se::access::SeSinglePrivilegeCheck(SE_BACKUP_PRIVILEGE, rq.raw_mode()) == 0
-    {
+    if rq.is_user() && !crate::se::access::has_privilege(SE_BACKUP_PRIVILEGE, rq) {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
     Ok(super::thaw_transactions())
@@ -923,7 +913,7 @@ pub fn create_enlistment(
         create_options,
         notification_mask,
         enlistment_key.addr(),
-        rq.raw_mode(),
+        rq,
     )?;
     drop(tx_body);
     drop(rm_body);

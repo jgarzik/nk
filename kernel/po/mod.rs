@@ -305,15 +305,7 @@ pub(crate) fn power_information(
             Ok(STATUS_SUCCESS)
         }
         SYSTEM_POWER_LOGGING_ENTRY => {
-            if is_user
-                && crate::se::access::SeSinglePrivilegeCheck(
-                    nk_ntabi::se::LUID {
-                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    rq.raw_mode(),
-                ) == 0
-            {
+            if is_user && !crate::se::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq) {
                 return Err(STATUS_ACCESS_DENIED);
             }
             if input_length == 0 || output_length != 0 {

@@ -528,7 +528,6 @@ pub(crate) fn open_session(
 ) -> Result<NTSTATUS, NTSTATUS> {
     use nk_ntabi::ob::OBJ_INHERIT;
 
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -537,18 +536,15 @@ pub(crate) fn open_session(
     let wide = oa.into_name().ok_or(STATUS_OBJECT_NAME_INVALID)?;
 
     let found =
-        crate::ob::open_by_name_typed::<SessionObject>(root, &wide, oa_attrs, desired_access, mode);
+        crate::ob::open_by_name_typed::<SessionObject>(root, &wide, oa_attrs, desired_access, rq);
     let (held, granted) = match found {
         Ok(ok) => ok,
         Err(STATUS_OBJECT_NAME_NOT_FOUND) => {
             if rq.is_user()
-                && crate::se::access::SeSinglePrivilegeCheck(
-                    nk_ntabi::se::LUID {
-                        LowPart: nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
+                && !crate::se::access::has_privilege_id(
+                    nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE,
+                    rq,
+                )
             {
                 return Err(STATUS_OBJECT_NAME_NOT_FOUND);
             }
@@ -573,14 +569,11 @@ pub(crate) fn open_session(
                 },
             )
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-            let inserted = crate::ob::insert_named_typed(
-                start.as_ref(),
-                &wide,
-                obj,
-                true,
-                true,
-                nk_ntabi::io::KERNEL_MODE,
-            )?;
+            // SAFETY: caller passed `SeCreatePermanentPrivilege` above; kernel
+            // creates the `\KernelObjects\Session*` entry on demand.
+            let kern_rq = unsafe { crate::svc::capture::Requestor::kernel() };
+            let inserted =
+                crate::ob::insert_named_typed(start.as_ref(), &wide, obj, true, true, &kern_rq)?;
             drop(start);
             let (held, granted, _) = inserted.authorize_or_resolve(
                 desired_access,
@@ -592,7 +585,7 @@ pub(crate) fn open_session(
         Err(st) => return Err(st),
     };
 
-    let kernel_handle = crate::ob::handle::is_kernel_handle_open(mode, oa_attrs);
+    let kernel_handle = crate::ob::handle::is_kernel_handle_open(rq, oa_attrs);
     let h = crate::ob::handle::open_typed(
         &held,
         granted,
@@ -626,15 +619,7 @@ pub(crate) fn notify_change_session(
     const IO_SESSION_EVENT_CONNECTED: u32 = 3;
     const SESSION_MODIFY_ACCESS: u32 = 0x0002;
 
-    if rq.is_user()
-        && crate::se::access::SeSinglePrivilegeCheck(
-            nk_ntabi::se::LUID {
-                LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                HighPart: 0,
-            },
-            rq.raw_mode(),
-        ) == 0
-    {
+    if rq.is_user() && !crate::se::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq) {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
     let _ = change_time_stamp.read_opt()?;

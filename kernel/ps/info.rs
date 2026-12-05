@@ -101,7 +101,6 @@ pub fn get_next_process(
     _flags: u32,
     new_process_handle: capture::UserOut<'_, nk_ntabi::ob::Handle>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let after_pid: u64 = if process_handle.is_null() {
         0
     } else {
@@ -134,25 +133,11 @@ pub fn get_next_process(
     candidates.sort_unstable_by_key(|&(pid, _)| pid);
     for (_, idx) in candidates {
         let next = &procs[idx];
-        let mut h_out = nk_ntabi::ob::Handle::NULL;
-        // SAFETY: `next` holds a live `EPROCESS`; enforces `SeAccessCheck` for `UserMode`.
-        let st = unsafe {
-            crate::ob::handle::ObOpenObjectByPointer(
-                next.as_ptr().cast(),
-                handle_attributes,
-                core::ptr::null_mut(),
-                desired_access,
-                &raw const object::PROCESS_TYPE,
-                mode,
-                &raw mut h_out,
-            )
+        let h_out = match handle::open_object_by_ref(next, handle_attributes, desired_access, rq) {
+            Ok(h) => h,
+            Err(STATUS_ACCESS_DENIED) => continue,
+            Err(st) => return Err(st),
         };
-        if st == STATUS_ACCESS_DENIED {
-            continue;
-        }
-        if st != STATUS_SUCCESS {
-            return Err(st);
-        }
         if let Err(err) = new_process_handle.write(h_out) {
             let _ = handle::close_for(h_out.as_u64(), rq);
             return Err(err);
@@ -173,7 +158,6 @@ pub fn get_next_thread(
     new_thread_handle: capture::UserOut<'_, nk_ntabi::ob::Handle>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
-    let mode = rq.raw_mode();
     let req_access = if rq.is_user() {
         PROCESS_QUERY_INFORMATION
     } else {
@@ -225,22 +209,7 @@ pub fn get_next_thread(
     }
     let (_, idx) = best.ok_or(STATUS_NO_MORE_ENTRIES)?;
     let next = &threads[idx];
-    let mut h_out = nk_ntabi::ob::Handle::NULL;
-    // SAFETY: `next` holds a live `ETHREAD`; enforces `SeAccessCheck` for `UserMode`.
-    let st = unsafe {
-        crate::ob::handle::ObOpenObjectByPointer(
-            next.as_ptr().cast(),
-            handle_attributes,
-            core::ptr::null_mut(),
-            desired_access,
-            &raw const object::THREAD_TYPE,
-            mode,
-            &raw mut h_out,
-        )
-    };
-    if st != STATUS_SUCCESS {
-        return Err(st);
-    }
+    let h_out = handle::open_object_by_ref(next, handle_attributes, desired_access, rq)?;
     if let Err(err) = new_thread_handle.write(h_out) {
         let _ = handle::close_for(h_out.as_u64(), rq);
         return Err(err);
@@ -555,7 +524,6 @@ pub fn set_information_process(
     information: capture::UserInOutBuf<'_>,
     length: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let (target, _) =
         handle::reference_typed::<process::Process>(process_handle, PROCESS_SET_INFORMATION, rq)?;
     if information.is_null() && length != 0 {
@@ -586,13 +554,10 @@ pub fn set_information_process(
             }
             if bytes[1] == 4
                 && rq.is_user()
-                && crate::se::access::SeSinglePrivilegeCheck(
-                    nk_ntabi::se::LUID {
-                        LowPart: nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
+                && !crate::se::access::has_privilege_id(
+                    nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE,
+                    rq,
+                )
             {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
@@ -608,13 +573,7 @@ pub fn set_information_process(
         }
         PROCESS_BREAK_ON_TERMINATION_CLASS => {
             if rq.is_user()
-                && crate::se::access::SeSinglePrivilegeCheck(
-                    nk_ntabi::se::LUID {
-                        LowPart: nk_se::token::SE_DEBUG_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
+                && !crate::se::access::has_privilege_id(nk_se::token::SE_DEBUG_PRIVILEGE, rq)
             {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
@@ -630,13 +589,7 @@ pub fn set_information_process(
         }
         PROCESS_SESSION_INFORMATION_CLASS => {
             if rq.is_user()
-                && crate::se::access::SeSinglePrivilegeCheck(
-                    nk_ntabi::se::LUID {
-                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
+                && !crate::se::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
@@ -710,13 +663,10 @@ pub fn set_information_process(
             let prio = information.read::<i32>()?;
             let clamped = prio.clamp(1, 31) as u8;
             let allow_raise = !rq.is_user()
-                || crate::se::access::SeSinglePrivilegeCheck(
-                    nk_ntabi::se::LUID {
-                        LowPart: nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) != 0;
+                || crate::se::access::has_privilege_id(
+                    nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE,
+                    rq,
+                );
             // SAFETY: `target` keeps `proc_body` alive.
             let atom = unsafe {
                 core::sync::atomic::AtomicU8::from_ptr(
@@ -1173,7 +1123,6 @@ pub fn create_thread_ex<'s>(
         return_length: *mut usize,
     });
 
-    let mode = rq.raw_mode();
     let oa = object_attributes.capture_oa()?;
     let mut out_client_id: Option<(
         capture::UserOut<'s, CLIENT_ID>,
@@ -1277,7 +1226,7 @@ pub fn create_thread_ex<'s>(
         let _ = ret_len.write_opt(size_of::<*mut c_void>());
     }
 
-    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
+    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
     // SAFETY: `th_ref` keeps the thread alive while opening the handle.
     let h = match unsafe {
         handle::open_with(

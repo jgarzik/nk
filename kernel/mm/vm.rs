@@ -1703,14 +1703,8 @@ fn lock_or_unlock_range(
     if base_address.is_null() || region_size.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    if (map_type & MAP_SYSTEM) != 0 {
-        let luid = nk_ntabi::se::LUID {
-            LowPart: 4, // SeLockMemoryPrivilege
-            HighPart: 0,
-        };
-        if crate::se::access::SeSinglePrivilegeCheck(luid, rq.raw_mode()) == 0 {
-            return Err(STATUS_PRIVILEGE_NOT_HELD);
-        }
+    if (map_type & MAP_SYSTEM) != 0 && !crate::se::access::has_privilege_id(4, rq) {
+        return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
     let target = TargetProcess::resolve(rq, process_handle, PROCESS_VM_OPERATION)?;
     let (raw_base_ptr, base_out) = base_address.read_for_write()?;
@@ -2134,7 +2128,7 @@ pub(crate) fn open_partition(
             protect_from_close: false,
         },
         crate::ob::handle::is_kernel_handle_open(
-            rq.raw_mode(),
+            rq,
             if kernel_h {
                 crate::ob::handle::OBJ_KERNEL_HANDLE
             } else {
@@ -2969,11 +2963,8 @@ pub(crate) fn create_paging_file(
     if page_file_name.is_null() || minimum_size.is_null() || maximum_size.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let priv_luid = nk_ntabi::se::LUID {
-        LowPart: 15, // SeCreatePagefilePrivilege
-        HighPart: 0,
-    };
-    if crate::se::access::SeSinglePrivilegeCheck(priv_luid, rq.raw_mode()) == 0 {
+    // SeCreatePagefilePrivilege (15)
+    if !crate::se::access::has_privilege_id(15, rq) {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
     let name = page_file_name.capture_unicode_string()?;

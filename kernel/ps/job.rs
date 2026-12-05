@@ -534,7 +534,6 @@ pub(crate) fn create_job_object(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes.capture_oa()?;
     let (root, name, attrs) = match oa.as_ref() {
         Some(o) => (
@@ -568,13 +567,13 @@ pub(crate) fn create_job_object(
             held,
             (attrs & OBJ_PERMANENT) != 0,
             (attrs & OBJ_OPENIF) != 0,
-            mode,
+            rq,
         )?
     } else {
         ob::Inserted::Created(held)
     };
 
-    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
+    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
     let desired = if desired_access == 0 {
         JOB_OBJECT_ALL_ACCESS
     } else {
@@ -612,7 +611,6 @@ pub(crate) fn open_job_object(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -623,8 +621,8 @@ pub(crate) fn open_job_object(
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
     let (found, granted) =
-        ob::open_by_name_typed::<Job>(root, &name, oa_attrs, desired_access, mode)?;
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
+        ob::open_by_name_typed::<Job>(root, &name, oa_attrs, desired_access, rq)?;
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let h = handle::open_typed(
         &found,
         granted,

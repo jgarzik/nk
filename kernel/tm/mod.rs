@@ -245,7 +245,11 @@ impl ResourceManager {
     }
 
     /// Wait on this RM's notification event with optional timeout and mode.
-    pub fn wait_notify(&self, timeout: Option<i64>, mode: i8) -> u32 {
+    pub fn wait_notify(
+        &self,
+        timeout: Option<i64>,
+        mode: crate::svc::capture::PreviousMode,
+    ) -> u32 {
         // SAFETY: `notify_event` lives inside `self`.
         unsafe {
             ke::wait::wait_as(
@@ -266,7 +270,7 @@ impl Transaction {
     }
 
     /// Wait until this transaction reaches a terminal 2PC state.
-    pub fn wait_done(&self, mode: i8) -> u32 {
+    pub fn wait_done(&self, mode: crate::svc::capture::PreviousMode) -> u32 {
         // SAFETY: `done_event` lives inside `self`.
         unsafe { ke::wait::wait_as(Some(self.done_event.as_ptr().cast()), None, mode, false) }
     }
@@ -424,19 +428,19 @@ pub(super) fn create_enlistment_handle(
     create_options: u32,
     notification_mask: u32,
     enlistment_key_addr: usize,
-    mode: i8,
+    rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
     let oa_attrs = oa.map_or(0, |a| a.attributes());
     let created_sd = crate::se::assign_created_sd_from_oa(
         oa,
         false,
         &object::EN_TYPE.generic_mapping_copy(),
-        crate::svc::capture::PreviousMode::from_raw(mode),
+        rq.mode(),
     )?;
     create_enlistment_inner(
         rm,
         tx,
-        mode,
+        rq,
         desired_access,
         oa_attrs,
         created_sd,
@@ -790,7 +794,7 @@ pub fn on_process_exit(pid: usize) {
 
 /// Block until all active `NtFreezeTransactions` holds have been thawed or
 /// expire, returning early if a `UserMode` wait is interrupted.
-pub fn wait_until_thawed(mode: i8) -> NTSTATUS {
+pub fn wait_until_thawed(mode: crate::svc::capture::PreviousMode) -> NTSTATUS {
     loop {
         let now = ke::time::system_time();
         let next_expiry = {
@@ -1824,7 +1828,7 @@ unsafe fn advance_enlistment(
 fn create_enlistment_inner(
     rm: &object::ObRef<ResourceManager>,
     tx: &object::ObRef<Transaction>,
-    access_mode: i8,
+    rq: &crate::svc::capture::Requestor<'_>,
     desired_access: u32,
     attrs: u32,
     created_sd: Option<Vec<u8>>,
@@ -1939,7 +1943,7 @@ fn create_enlistment_inner(
                 Entry::Occupied(_) => return Err(STATUS_OBJECT_NAME_COLLISION),
             }
         }
-        let kernel_handle = handle::is_kernel_handle_open(access_mode, attrs);
+        let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
         let h_attrs = nk_ob::handles::Attributes {
             inherit: (attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
             protect_from_close: false,
@@ -2011,17 +2015,21 @@ pub unsafe extern "C" fn TmCreateEnlistment(
         Ok(sd) => sd,
         Err(st) => return st,
     };
-    // SAFETY: `resource_manager` and `transaction` are live per caller contract.
-    let (rm_ref, tx_ref) = unsafe {
+    // SAFETY: `resource_manager` and `transaction` are live per caller contract,
+    // and `access_mode` is the caller-supplied `KPROCESSOR_MODE`.
+    let (rm_ref, tx_ref, rq) = unsafe {
         (
             object::ObRef::new_typed(resource_manager),
             object::ObRef::new_typed(transaction),
+            crate::svc::capture::Requestor::from_mode(crate::svc::capture::PreviousMode::from_raw(
+                access_mode,
+            )),
         )
     };
     match create_enlistment_inner(
         &rm_ref,
         &tx_ref,
-        access_mode,
+        &rq,
         desired_access,
         attrs,
         created_sd,

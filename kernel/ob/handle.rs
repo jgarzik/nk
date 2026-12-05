@@ -406,7 +406,18 @@ fn status(error: HandleError) -> NTSTATUS {
     }
 }
 
-/// Whether a handle opened with `attributes` under `previous_mode` belongs in
+pub(super) fn is_kernel_handle_open_raw(is_kernel: bool, attributes: u32) -> bool {
+    if !is_kernel {
+        return false;
+    }
+    if (attributes & OBJ_KERNEL_HANDLE) != 0 {
+        return true;
+    }
+    let proc = current_process();
+    proc.is_null() || proc == crate::ps::process::system()
+}
+
+/// Whether a handle opened with `attributes` under `rq` belongs in
 /// the kernel/System handle table (with the `KERNEL_HANDLE` bit set).
 ///
 /// Matches Windows `ObpCreateHandle`:
@@ -416,15 +427,8 @@ fn status(error: HandleError) -> NTSTATUS {
 ///   the `System` process; process handle when executing in a user process
 ///   (e.g. `win32k*.sys` calling `ZwCreateEvent` inside `csrss.exe` without
 ///   `OBJ_KERNEL_HANDLE` and then passing the handle to `ObReferenceObjectByHandle(..., UserMode)`).
-pub fn is_kernel_handle_open(mode: i8, attributes: u32) -> bool {
-    if mode != nk_ntabi::io::KERNEL_MODE {
-        return false;
-    }
-    if (attributes & OBJ_KERNEL_HANDLE) != 0 {
-        return true;
-    }
-    let proc = current_process();
-    proc.is_null() || proc == crate::ps::process::system()
+pub fn is_kernel_handle_open(rq: &Requestor<'_>, attributes: u32) -> bool {
+    is_kernel_handle_open_raw(rq.is_kernel(), attributes)
 }
 
 /// As `open`, with the handle's attributes; `kernel` says whether to open
@@ -462,7 +466,7 @@ pub fn open_object_by_ref<T: object::TypedBody>(
     obj: &object::ObRef<T>,
     handle_attributes: u32,
     desired_access: u32,
-    access_mode: i8,
+    rq: &Requestor<'_>,
 ) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
     let mut handle = nk_ntabi::ob::Handle::NULL;
     // SAFETY: `obj` owns a live OB reference of `T::TYPE`; `&raw mut handle` is a kernel local.
@@ -473,7 +477,7 @@ pub fn open_object_by_ref<T: object::TypedBody>(
             core::ptr::null_mut(),
             desired_access,
             T::TYPE,
-            access_mode,
+            rq.mode().as_i8(),
             &raw mut handle,
         )
     };
@@ -1313,7 +1317,8 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
                 return status;
             }
         };
-        let kernel = is_kernel_handle_open(access_mode, handle_attributes);
+        let kernel =
+            is_kernel_handle_open_raw(access_mode == nk_ntabi::io::KERNEL_MODE, handle_attributes);
         match open_with_reason(
             object.cast(),
             granted,

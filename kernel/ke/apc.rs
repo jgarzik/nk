@@ -872,12 +872,12 @@ unsafe extern "C" fn free_queued_user_apc_rundown(apc: *mut KAPC) {
 /// `PreviousMode`, clearing the alert flag, and mark user APC delivery pending
 /// if the caller is in `UserMode` and has queued user APCs.
 pub(crate) fn test_alert(rq: &crate::svc::capture::Requestor<'_>) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
+    let mode_idx = usize::from(rq.is_user());
     let me = thread::current();
     // SAFETY: `me` is the running thread; lock its header for `Alerted`.
     let was_alerted = unsafe {
         let _lock = super::object::ObjectLock::take(me.cast());
-        let a_mode = AtomicU8::from_ptr(thread::object_field(me, ALERTED + (mode as usize & 1)));
+        let a_mode = AtomicU8::from_ptr(thread::object_field(me, ALERTED + mode_idx));
         let a_kern = AtomicU8::from_ptr(thread::object_field(me, ALERTED));
         a_mode.swap(0, Ordering::AcqRel) != 0
             || (rq.is_user() && a_kern.swap(0, Ordering::AcqRel) != 0)

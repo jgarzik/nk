@@ -210,20 +210,21 @@ pub(super) unsafe fn interrupt_for_user_apc(target: *mut thread::Thread) -> bool
 /// # Safety
 /// `thread` is a live thread the caller holds a reference to; `mode`
 /// is a processor mode, 0 or 1.
-pub unsafe fn alert(thread: *mut thread::Thread, mode: i8) -> bool {
+pub unsafe fn alert(thread: *mut thread::Thread, mode: crate::svc::capture::PreviousMode) -> bool {
+    let raw = mode.as_i8();
     // SAFETY: per the contract. The thread's lock covers its alert
     // state; a thread claimed asleep is made ready after the lock is
     // dropped, like any waiter.
     unsafe {
         let (was, asleep) = {
             let _lock = ObjectLock::take(thread.cast());
-            let waiting = alerted(thread, mode);
+            let waiting = alerted(thread, raw);
             if waiting.load(Ordering::Relaxed) != 0 {
                 (true, false)
             } else {
                 let alertable = misc_flags(thread).load(Ordering::Acquire) & MISC_FLAG_ALERTABLE
                     != 0
-                    && mode
+                    && raw
                         <= AtomicU8::from_ptr(thread::object_field::<u8>(thread, WAIT_MODE))
                             .load(Ordering::Acquire) as i8;
                 let claimed = if alertable {
@@ -267,7 +268,7 @@ pub unsafe fn wait(object: Option<*mut DISPATCHER_HEADER>, timeout: Option<i64>)
 pub unsafe fn wait_as(
     object: Option<*mut DISPATCHER_HEADER>,
     timeout: Option<i64>,
-    wait_mode: i8,
+    wait_mode: crate::svc::capture::PreviousMode,
     alertable: bool,
 ) -> u32 {
     let blocks = thread::wait_block(thread::current(), 0);
@@ -278,7 +279,7 @@ pub unsafe fn wait_as(
             false,
             timeout,
             blocks,
-            wait_mode,
+            wait_mode.as_i8(),
             alertable,
         )
     }
@@ -300,7 +301,7 @@ pub unsafe fn wait_objects(
     all: bool,
     timeout: Option<i64>,
     blocks: *mut KWAIT_BLOCK,
-    alert: Option<i8>,
+    alert: Option<crate::svc::capture::PreviousMode>,
 ) -> u32 {
     // SAFETY: per the contract.
     unsafe {
@@ -309,7 +310,7 @@ pub unsafe fn wait_objects(
             all,
             timeout,
             blocks,
-            alert.unwrap_or(KERNEL_MODE),
+            alert.map_or(KERNEL_MODE, crate::svc::capture::PreviousMode::as_i8),
             alert.is_some(),
         )
     }
@@ -591,7 +592,7 @@ pub(crate) fn delay_execution(
         return Ok(0);
     }
     // SAFETY: no dispatcher object waited on; `interval` is a valid timeout.
-    let status = unsafe { wait_as(None, Some(interval), rq.raw_mode(), alertable != 0) };
+    let status = unsafe { wait_as(None, Some(interval), rq.mode(), alertable != 0) };
     Ok(if status == STATUS_TIMEOUT {
         0
     } else {
@@ -819,7 +820,7 @@ pub unsafe extern "C" fn KeWaitForSingleObject(
         wait_as(
             Some(object.cast()),
             timeout,
-            i8::from(wait_mode != KERNEL_MODE),
+            crate::svc::capture::PreviousMode::from_raw(wait_mode),
             alertable != 0,
         ) as i32
     }
@@ -889,7 +890,7 @@ pub unsafe extern "C" fn KeDelayExecutionThread(
         wait_as(
             None,
             Some(interval.read_unaligned()),
-            i8::from(wait_mode != KERNEL_MODE),
+            crate::svc::capture::PreviousMode::from_raw(wait_mode),
             alertable != 0,
         )
     };
@@ -1639,7 +1640,7 @@ mod embedded_tests {
         while time::interrupt_time() < until {
             for _ in 0..50 {
                 // SAFETY: a thread this test holds a reference to.
-                if !unsafe { alert(target, 0) } {
+                if !unsafe { alert(target, crate::svc::capture::PreviousMode::Kernel) } {
                     took += 1;
                 }
                 core::hint::spin_loop();

@@ -104,8 +104,12 @@ impl Pending {
                 // and then wait uninterruptibly until the driver actually
                 // finishes completing it so `self.waiting.done` stays valid.
                 let alertable = !self.held.is_null() && (*self.held).Flags & FO_ALERTABLE_IO != 0;
-                let wst =
-                    ke::wait::wait_as(Some(done.cast()), None, nk_ntabi::io::USER_MODE, alertable);
+                let wst = ke::wait::wait_as(
+                    Some(done.cast()),
+                    None,
+                    crate::svc::capture::PreviousMode::User,
+                    alertable,
+                );
                 if wst != 0 {
                     let _ = irp::IoCancelIrp(self.irp);
                     ke::wait::wait(Some(done.cast()), None);
@@ -472,7 +476,13 @@ unsafe fn send_async_referenced_ex(
                 } else {
                     (&raw mut (*file).Event).cast()
                 };
-                if ke::wait::wait_as(Some(ev_ptr), None, mode, false) != 0 {
+                if ke::wait::wait_as(
+                    Some(ev_ptr),
+                    None,
+                    crate::svc::capture::PreviousMode::from_raw(mode),
+                    false,
+                ) != 0
+                {
                     let _ = irp::cancel_async_irps(
                         file,
                         Some(cur_thread.addr()),

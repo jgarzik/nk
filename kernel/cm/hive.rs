@@ -24,7 +24,6 @@ use nk_cm::save::{self, SaveError};
 use nk_cm::{ImportError, KeyId};
 use nk_ntabi::io::KERNEL_MODE;
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
-use nk_ntabi::se::LUID;
 use nk_ntabi::status::*;
 use nk_se::token::{SE_BACKUP_PRIVILEGE, SE_RESTORE_PRIVILEGE};
 
@@ -84,15 +83,8 @@ pub(super) fn bump_write_seq() {
     HIVE_WRITE_SEQ.fetch_add(1, Ordering::Release);
 }
 
-fn require_privilege(luid: u64, mode: i8) -> Result<(), NTSTATUS> {
-    let ok = crate::se::access::SeSinglePrivilegeCheck(
-        LUID {
-            LowPart: luid as u32,
-            HighPart: (luid >> 32) as i32,
-        },
-        mode,
-    );
-    if ok != 0 {
+fn require_privilege(luid: u64, rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
+    if crate::se::access::has_privilege_id(luid, rq) {
         Ok(())
     } else {
         Err(STATUS_PRIVILEGE_NOT_HELD)
@@ -526,11 +518,11 @@ fn stage_regf_image(primary: &[u8]) -> Result<(nk_cm::Hive, KeyId), NTSTATUS> {
 fn load_hive_internal(
     reg_full: &str,
     file_path: &str,
-    requestor_mode: i8,
+    mode: crate::svc::capture::PreviousMode,
 ) -> Result<KeyId, NTSTATUS> {
     let rel = strip_registry_root(reg_full)?;
     let _flush_guard = FLUSH_LOCK.lock();
-    let (primary, seq, replayed, active_slot) = read_and_recover_hive(file_path, requestor_mode)?;
+    let (primary, seq, replayed, active_slot) = read_and_recover_hive(file_path, mode.as_i8())?;
     let (staged, staged_root) = stage_regf_image(&primary)?;
 
     let target = create_path_under_root(&rel)?;
@@ -708,7 +700,7 @@ pub fn load_drivers_hive() {
     match load_hive_internal(
         "\\Registry\\Machine\\DRIVERS",
         "\\SystemRoot\\System32\\Config\\DRIVERS",
-        KERNEL_MODE,
+        crate::svc::capture::PreviousMode::Kernel,
     ) {
         Ok(_) => kprintln!("cm: loaded \\SystemRoot\\System32\\Config\\DRIVERS"),
         Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {}
@@ -821,7 +813,9 @@ pub(crate) fn initialize_registry(
                 "\\SystemRoot\\System32\\Config\\SECURITY",
             ),
         ] {
-            if let Err(st) = load_hive_internal(reg, file, KERNEL_MODE) {
+            if let Err(st) =
+                load_hive_internal(reg, file, crate::svc::capture::PreviousMode::Kernel)
+            {
                 // Missing optional hives are normal in minimal images.
                 if st != STATUS_OBJECT_NAME_NOT_FOUND && st != STATUS_OBJECT_PATH_NOT_FOUND {
                     kprintln!("cm: NtInitializeRegistry could not load {file}: {st:#x}");
@@ -861,7 +855,7 @@ pub(crate) fn save_key_ex(
     file_handle: Handle,
     _format: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    require_privilege(SE_BACKUP_PRIVILEGE, rq.raw_mode())?;
+    require_privilege(SE_BACKUP_PRIVILEGE, rq)?;
     let held = key_of(rq, key_handle, KEY_READ)?;
     let (file_obj, _) =
         handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(file_handle, FILE_WRITE_DATA, rq)?;
@@ -906,10 +900,10 @@ pub(crate) fn load_key2(
     source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
     _flags: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    require_privilege(SE_RESTORE_PRIVILEGE, rq.raw_mode())?;
+    require_privilege(SE_RESTORE_PRIVILEGE, rq)?;
     let reg_path = resolve_oa_path(rq, target_key)?;
     let file_path = resolve_oa_path(rq, source_file)?;
-    load_hive_internal(&reg_path, &file_path, rq.raw_mode())?;
+    load_hive_internal(&reg_path, &file_path, rq.mode())?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -927,13 +921,13 @@ pub(crate) fn load_key_ex(
     io_status: Unsupported,
 ) -> Result<NTSTATUS, NTSTATUS> {
     io_status.reject_if_present()?;
-    require_privilege(SE_RESTORE_PRIVILEGE, rq.raw_mode())?;
+    require_privilege(SE_RESTORE_PRIVILEGE, rq)?;
     // Capture `target_key` once and reuse the snapshot for both mount resolution
     // and optional root handle opening (avoiding double-fetch).
     let target_oa = target_key.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
     let reg_path = resolve_captured_oa_path(rq, &target_oa)?;
     let file_path = resolve_oa_path(rq, source_file)?;
-    load_hive_internal(&reg_path, &file_path, rq.raw_mode())?;
+    load_hive_internal(&reg_path, &file_path, rq.mode())?;
     if !root_handle.is_null() {
         return super::open_key_captured(rq, root_handle, desired_access, target_oa, 0);
     }
@@ -984,7 +978,7 @@ pub(crate) fn unload_key2(
     target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
     flags: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    require_privilege(SE_RESTORE_PRIVILEGE, rq.raw_mode())?;
+    require_privilege(SE_RESTORE_PRIVILEGE, rq)?;
     let reg_path = resolve_oa_path(rq, target_key)?;
     let rel = strip_registry_root(&reg_path)?;
 

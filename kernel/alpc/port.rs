@@ -160,7 +160,6 @@ fn create_port_core(
     flags: u32,
     max_len: usize,
 ) -> Result<(Handle, bool), NTSTATUS> {
-    let mode = rq.raw_mode();
     let (root, name, attrs, explicit_sd, sd_mode) = match oa {
         Some(mut o) => {
             let sd = o.security_descriptor()?.map(|_| ());
@@ -219,7 +218,7 @@ fn create_port_core(
             obj,
             (attrs & OBJ_PERMANENT) != 0,
             (attrs & OBJ_OPENIF) != 0,
-            mode,
+            rq,
         ) {
             Ok(res) => res,
             Err(st) => {
@@ -318,7 +317,6 @@ pub(super) fn connect_core(
     rq: &Requestor<'_>,
     req: ConnectRequest<'_>,
 ) -> Result<ConnectedPort, NTSTATUS> {
-    let mode = rq.raw_mode();
     let ConnectRequest {
         root,
         name,
@@ -341,7 +339,7 @@ pub(super) fn connect_core(
     }
     // Connecting requires `PORT_CONNECT`.
     let (conn_obj, _) =
-        match ob::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, mode) {
+        match ob::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, rq) {
             Ok(found) => found,
             Err(st) => {
                 if crate::kd::trace_miss() {
@@ -469,7 +467,7 @@ pub(super) fn connect_core(
     let wst = waiter
         .as_ref()
         .expect("sync connect has waiter")
-        .wait_until(timeout, alertable, mode);
+        .wait_until(timeout, alertable, rq.mode());
     let (outcome, abandoned, abandoned_waiter) = {
         let mut st = STATE.lock();
         if wst == STATUS_SUCCESS {
@@ -553,7 +551,7 @@ fn connect_port_common<'s>(
         (None, 0usize)
     } else {
         let (conn_obj, _) =
-            ob::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, rq.raw_mode())?;
+            ob::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, rq)?;
         let conn_id = conn_obj.id;
         let CapturedSendAttrs {
             view,

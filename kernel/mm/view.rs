@@ -2576,7 +2576,6 @@ pub(crate) fn create_section(
     allocation_attributes: u32,
     file_handle: nk_ntabi::ob::Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let max_size_opt = match maximum_size.read_opt()? {
         Some(v) if v < 0 => return Err(STATUS_INVALID_PARAMETER_4),
         Some(v) => Some(v as u64),
@@ -2623,15 +2622,10 @@ pub(crate) fn create_section(
     let assigned_sd = match assigned_sd {
         Ok(sd) => sd,
         Err(sd_err) if attrs & OBJ_OPENIF != 0 && !name.is_empty() => {
-            match ob::open_by_name_typed::<section::Section>(
-                root,
-                &name,
-                attrs,
-                desired_access,
-                mode,
-            ) {
+            match ob::open_by_name_typed::<section::Section>(root, &name, attrs, desired_access, rq)
+            {
                 Ok((found, granted)) => {
-                    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
+                    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
                     let h = handle::open_typed(
                         &found,
                         granted,
@@ -2741,7 +2735,7 @@ pub(crate) fn create_section(
             sec_ref,
             attrs & OBJ_PERMANENT != 0,
             attrs & OBJ_OPENIF != 0,
-            mode,
+            rq,
         )?
     } else {
         ob::Inserted::Created(sec_ref)
@@ -2750,7 +2744,7 @@ pub(crate) fn create_section(
 
     let (final_ob, granted_access, existed) =
         inserted.authorize_or_resolve(desired_access, rq, attrs & OBJ_FORCE_ACCESS_CHECK != 0)?;
-    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
+    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
     let h = handle::open_typed(
         &final_ob,
         granted_access,
@@ -2778,7 +2772,6 @@ pub(crate) fn open_section(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let Some(oa) = object_attributes.capture_oa()? else {
         return Err(STATUS_INVALID_PARAMETER);
     };
@@ -2789,8 +2782,8 @@ pub(crate) fn open_section(
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
     let (found, granted) =
-        ob::open_by_name_typed::<section::Section>(root, &name, oa_attrs, desired_access, mode)?;
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
+        ob::open_by_name_typed::<section::Section>(root, &name, oa_attrs, desired_access, rq)?;
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let h = handle::open_typed(
         &found,
         granted,

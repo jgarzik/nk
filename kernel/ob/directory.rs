@@ -67,7 +67,6 @@ pub(crate) fn create_directory_object(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes.capture_oa()?;
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
@@ -117,15 +116,12 @@ pub(crate) fn create_directory_object(
                 }
             };
             let granted = if existed {
-                // SAFETY: `held` keeps the directory alive (and name-pinned).
-                match unsafe {
-                    super::check_access(
-                        held.as_ptr().cast(),
-                        desired_access,
-                        mode,
-                        attributes & OBJ_FORCE_ACCESS_CHECK != 0,
-                    )
-                } {
+                match super::check_access_typed(
+                    &held,
+                    desired_access,
+                    rq,
+                    attributes & OBJ_FORCE_ACCESS_CHECK != 0,
+                ) {
                     Ok(g) => g,
                     Err(status) => {
                         let _ = directory_handle.write(Handle::NULL);
@@ -143,7 +139,7 @@ pub(crate) fn create_directory_object(
                 &name,
                 attributes,
                 desired_access,
-                mode,
+                rq,
             ) {
                 Ok((held, granted)) => (held, true, granted),
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
@@ -260,14 +256,10 @@ pub(crate) fn make_permanent_object(
     rq: &Requestor<'_>,
     handle: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    if rq.is_user() {
-        let luid = nk_ntabi::se::LUID {
-            LowPart: nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE as u32,
-            HighPart: 0,
-        };
-        if crate::se::access::SeSinglePrivilegeCheck(luid, rq.raw_mode()) == 0 {
-            return Err(nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD);
-        }
+    if rq.is_user()
+        && !crate::se::access::has_privilege_id(nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE, rq)
+    {
+        return Err(nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD);
     }
     let (held, _) = handle::reference_for(handle.as_u64(), None, 0, rq)?;
     // SAFETY: `held` keeps `body` alive.
@@ -319,7 +311,6 @@ pub(crate) fn open_directory_object(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -334,7 +325,7 @@ pub(crate) fn open_directory_object(
         &name,
         oa_attrs,
         desired_access,
-        mode,
+        rq,
     ) {
         Ok(res) => res,
         Err(st) => {
@@ -348,7 +339,7 @@ pub(crate) fn open_directory_object(
             return Err(st);
         }
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let h = handle::open_typed(
         &found,
         granted,
@@ -372,7 +363,6 @@ pub(crate) fn open_symbolic_link_object(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -388,7 +378,7 @@ pub(crate) fn open_symbolic_link_object(
         &name,
         oa_attrs | OBJ_OPENLINK,
         desired_access,
-        mode,
+        rq,
     ) {
         Ok(res) => res,
         Err(st) => {
@@ -402,7 +392,7 @@ pub(crate) fn open_symbolic_link_object(
             return Err(st);
         }
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let h = handle::open_typed(
         &found,
         granted,
@@ -572,7 +562,6 @@ pub(crate) fn create_symbolic_link_object(
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     link_target: UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -593,7 +582,7 @@ pub(crate) fn create_symbolic_link_object(
         &name,
         &target,
         oa.attributes() & OBJ_PERMANENT != 0,
-        mode,
+        rq.mode(),
     ) {
         Ok(b) => (
             // SAFETY: `create_link_as` returned one caller reference to a
@@ -609,7 +598,7 @@ pub(crate) fn create_symbolic_link_object(
                     &name,
                     oa.attributes() | OBJ_OPENLINK,
                     desired_access,
-                    mode,
+                    rq,
                 )?;
             (existing, true, granted)
         }
@@ -631,7 +620,7 @@ pub(crate) fn create_symbolic_link_object(
         // SAFETY: `held` keeps the symbolic link object alive.
         let _ = unsafe { super::security::set(held.as_ptr().cast(), sd_bytes) };
     }
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes());
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa.attributes());
     // Keep `held` (and any lookup `name_pin`) alive across `handle::open_typed`.
     let h = handle::open_typed(
         &held,
@@ -675,7 +664,6 @@ pub(super) unsafe fn duplicate_object_in(
     const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
     const DUPLICATE_SAME_ACCESS: u32 = 0x2;
     const DUPLICATE_SAME_ATTRIBUTES: u32 = 0x4;
-    let mode = rq.raw_mode();
 
     // SAFETY: `src_proc` is a live `EPROCESS`.
     let (obj, info) =
@@ -719,7 +707,7 @@ pub(super) unsafe fn duplicate_object_in(
                 unsafe { super::security::SdRef::get(obj.body()) }.ok_or(STATUS_ACCESS_DENIED)?;
             drop(_sd_ref);
             // SAFETY: `obj` is a live referenced object.
-            unsafe { super::check_access(obj.body(), requested, mode, false) }
+            unsafe { super::check_access(obj.body(), requested, rq.mode().as_i8(), false) }
         };
         if desired_access == nk_se::access::MAXIMUM_ALLOWED {
             match check_object_sd(nk_se::access::MAXIMUM_ALLOWED) {
@@ -990,7 +978,6 @@ pub(crate) fn allocate_reserve_object(
     if reserve_type > 1 || memory_reserve_handle.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let mode = rq.raw_mode();
     let oa = object_attributes.capture_oa()?;
     let attrs_bits = oa.as_ref().map_or(0, |o| o.attributes());
     let Some(body) = object::create(&object::RESERVE_OBJECT_TYPE, 16) else {
@@ -1004,7 +991,7 @@ pub(crate) fn allocate_reserve_object(
         inherit: (attrs_bits & OBJ_INHERIT) != 0,
         protect_from_close: false,
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, attrs_bits);
+    let kernel_handle = handle::is_kernel_handle_open(rq, attrs_bits);
     // SAFETY: `held` owns a live `RESERVE_OBJECT_TYPE` body.
     let h = unsafe { handle::open_with(held.body(), 0x001F_0003, handle_attrs, kernel_handle) }?;
     if let Err(st) = memory_reserve_handle.write(Handle::from_u64(h)) {

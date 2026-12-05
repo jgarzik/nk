@@ -230,7 +230,7 @@ pub unsafe extern "C" fn ExCreateCallback(
                 attributes,
                 Some(&object::CALLBACK_TYPE),
                 0,
-                nk_ntabi::io::KERNEL_MODE,
+                &crate::svc::capture::Requestor::kernel(),
                 core::ptr::null_mut(),
             )
         } {

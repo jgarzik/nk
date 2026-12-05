@@ -76,7 +76,6 @@ fn create_event_core(
     event_type: u32,
     initial_state: u8,
 ) -> Result<(Handle, bool), NTSTATUS> {
-    let mode = rq.raw_mode();
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
             if oa.attributes() & OBJ_OPENLINK != 0 {
@@ -113,16 +112,12 @@ fn create_event_core(
             drop(start);
             let (held, existed) = made?;
             let granted = if existed {
-                // SAFETY: `held` keeps the event alive (and pinned if `existed`);
-                // `check_access` enforces `OBJ_EXCLUSIVE` and the object's DACL.
-                unsafe {
-                    super::check_access(
-                        held.as_ptr().cast(),
-                        desired_access,
-                        mode,
-                        attributes & OBJ_FORCE_ACCESS_CHECK != 0,
-                    )
-                }?
+                super::check_access_typed(
+                    &held,
+                    desired_access,
+                    rq,
+                    attributes & OBJ_FORCE_ACCESS_CHECK != 0,
+                )?
             } else {
                 object::EVENT_TYPE.resolve_access(desired_access)
             };
@@ -134,7 +129,7 @@ fn create_event_core(
                 &name,
                 attributes,
                 desired_access,
-                mode,
+                rq,
             ) {
                 Ok((held, granted)) => (held, true, granted),
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
@@ -145,7 +140,7 @@ fn create_event_core(
         }
         Err(status) => return Err(status),
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
+    let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
     // Keep `held` (and any lookup `name_pin`) alive across `handle::open_typed`.
     let opened = handle::open_typed(
         &held,
@@ -179,7 +174,6 @@ pub(crate) fn open_event(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -197,7 +191,7 @@ pub(crate) fn open_event(
             given,
             Some(&object::EVENT_TYPE),
             desired_access,
-            mode,
+            rq,
             core::ptr::null_mut(),
         )
     } {
@@ -214,7 +208,7 @@ pub(crate) fn open_event(
         }
     };
     let body = held.body();
-    let kernel_handle = handle::is_kernel_handle_open(mode, given);
+    let kernel_handle = handle::is_kernel_handle_open(rq, given);
     // SAFETY: the look-up's reference, given up once the handle, if
     // there is one, holds the event.
     let opened = unsafe {
@@ -302,7 +296,7 @@ pub(super) fn wait_for_single_object_inner(
         let Some(disp) = waitable_dispatcher(body, ty) else {
             return Err(STATUS_INVALID_HANDLE);
         };
-        let mode = rq.raw_mode();
+        let mode = rq.mode();
         Ok(wait::wait_as(Some(disp.cast()), timeout_val, mode, alertable != 0) as NTSTATUS)
     }
 }
@@ -411,7 +405,7 @@ pub(crate) fn wait_for_multiple_objects(
             ptrs.as_ptr(),
             wait_type,
             0,
-            rq.raw_mode(),
+            rq.mode().as_i8(),
             alertable,
             due_ptr,
             blocks.as_mut_ptr(),
@@ -429,7 +423,6 @@ pub(crate) fn create_mutant(
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     initial_owner: u8,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes.capture_oa()?;
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
@@ -460,12 +453,12 @@ pub(crate) fn create_mutant(
                     attributes,
                     Some(&object::MUTANT_TYPE),
                     desired_access,
-                    mode,
+                    rq,
                     core::ptr::null_mut(),
                 )
             } {
                 Ok((held, granted)) => {
-                    let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
+                    let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
                     // SAFETY: `held` keeps the mutant alive while opening the handle.
                     let h = unsafe {
                         handle::open_with(
@@ -566,20 +559,17 @@ pub(crate) fn create_mutant(
         }
     };
     let granted = if existed {
-        // SAFETY: `final_ob` keeps the mutant alive and name-pinned.
-        unsafe {
-            super::check_access(
-                final_ob.as_ptr().cast(),
-                desired_access,
-                mode,
-                attributes & OBJ_FORCE_ACCESS_CHECK != 0,
-            )
-        }?
+        super::check_access_typed(
+            &final_ob,
+            desired_access,
+            rq,
+            attributes & OBJ_FORCE_ACCESS_CHECK != 0,
+        )?
     } else {
         object::MUTANT_TYPE.resolve_access(desired_access)
     };
     drop(start);
-    let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
+    let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
     // Keep `final_ob` (and any lookup `name_pin`) alive across `handle::open_typed`.
     let h = handle::open_typed(
         &final_ob,
@@ -620,7 +610,6 @@ pub(crate) fn open_mutant(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -635,7 +624,7 @@ pub(crate) fn open_mutant(
             oa_attrs,
             Some(&object::MUTANT_TYPE),
             desired_access,
-            mode,
+            rq,
             core::ptr::null_mut(),
         )
     } {
@@ -651,7 +640,7 @@ pub(crate) fn open_mutant(
             return Err(st);
         }
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     // SAFETY: `held` keeps the mutant alive while opening the handle.
     let h = unsafe {
         handle::open_with(
@@ -696,7 +685,6 @@ pub(crate) fn create_semaphore(
     if maximum_count <= 0 || initial_count < 0 || initial_count > maximum_count {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let mode = rq.raw_mode();
     let oa = object_attributes.capture_oa()?;
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
@@ -727,12 +715,12 @@ pub(crate) fn create_semaphore(
                     attributes,
                     Some(&object::SEMAPHORE_TYPE),
                     desired_access,
-                    mode,
+                    rq,
                     core::ptr::null_mut(),
                 )
             } {
                 Ok((held, granted)) => {
-                    let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
+                    let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
                     // SAFETY: `held` keeps the semaphore alive while opening the handle.
                     let h = unsafe {
                         handle::open_with(
@@ -801,7 +789,7 @@ pub(crate) fn create_semaphore(
             created,
             attributes & OBJ_PERMANENT != 0,
             attributes & OBJ_OPENIF != 0,
-            mode,
+            rq,
         )?
     };
     drop(start);
@@ -810,7 +798,7 @@ pub(crate) fn create_semaphore(
         rq,
         attributes & OBJ_FORCE_ACCESS_CHECK != 0,
     )?;
-    let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
+    let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
     // Keep `final_ob` (and any lookup `name_pin`) alive across `handle::open_typed`.
     let h = handle::open_typed(
         &final_ob,
@@ -845,7 +833,6 @@ pub(crate) fn open_semaphore(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -860,7 +847,7 @@ pub(crate) fn open_semaphore(
             oa_attrs,
             Some(&object::SEMAPHORE_TYPE),
             desired_access,
-            mode,
+            rq,
             core::ptr::null_mut(),
         )
     } {
@@ -876,7 +863,7 @@ pub(crate) fn open_semaphore(
             return Err(st);
         }
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     // SAFETY: `held` keeps the semaphore alive while opening the handle.
     let h = unsafe {
         handle::open_with(

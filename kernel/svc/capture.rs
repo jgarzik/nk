@@ -45,6 +45,12 @@ impl PreviousMode {
         }
     }
 
+    /// Current thread's authoritative `KTHREAD.PreviousMode`.
+    #[inline]
+    pub fn current() -> Self {
+        Self::from_raw(thread::previous_mode())
+    }
+
     /// Raw NT `KPROCESSOR_MODE` representation (`0` or `1`).
     #[inline]
     pub const fn as_i8(self) -> i8 {

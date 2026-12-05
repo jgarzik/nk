@@ -206,7 +206,7 @@ pub unsafe extern "C" fn PsCreateSystemThread(
     let kernel_handle = if target_proc.is_none() {
         true
     } else {
-        handle::is_kernel_handle_open(nk_ntabi::io::KERNEL_MODE, oa_attrs)
+        handle::is_kernel_handle_open(&rq, oa_attrs)
     };
     // SAFETY: per the contract.
     unsafe {
@@ -347,20 +347,13 @@ pub extern "C" fn PsTerminateSystemThread(exit_status: NTSTATUS) -> NTSTATUS {
 pub unsafe fn check_process_or_thread_access(
     body: *mut u8,
     desired_access: u32,
-    mode: i8,
+    rq: &capture::Requestor<'_>,
 ) -> Result<u32, NTSTATUS> {
     // SAFETY: per the contract.
-    match unsafe { crate::ob::check_access(body, desired_access, mode, false) } {
+    match unsafe { crate::ob::check_access(body, desired_access, rq.mode().as_i8(), false) } {
         Ok(g) => Ok(g),
         Err(STATUS_ACCESS_DENIED) => {
-            let has_debug = crate::se::access::SeSinglePrivilegeCheck(
-                nk_ntabi::se::LUID {
-                    LowPart: nk_se::token::SE_DEBUG_PRIVILEGE as u32,
-                    HighPart: 0,
-                },
-                mode,
-            ) != 0;
-            if has_debug {
+            if crate::se::access::has_privilege_id(nk_se::token::SE_DEBUG_PRIVILEGE, rq) {
                 // SAFETY: per the contract.
                 let ty = unsafe { object::type_of(body) };
                 Ok(ty.resolve_access(desired_access))
@@ -382,7 +375,6 @@ pub fn open_process(
     client_id: capture::UserIn<'_, CLIENT_ID>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     use nk_ntabi::ob::OBJ_INHERIT;
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -414,8 +406,8 @@ pub fn open_process(
     };
     // SAFETY: `target` holds a live reference to the target `EPROCESS`.
     let granted =
-        unsafe { check_process_or_thread_access(target.as_ptr().cast(), desired_access, mode) }?;
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes());
+        unsafe { check_process_or_thread_access(target.as_ptr().cast(), desired_access, rq) }?;
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa.attributes());
     // SAFETY: `target` holds a reference for the duration of `open_with`.
     let h = unsafe {
         handle::open_with(
@@ -445,7 +437,6 @@ pub fn open_thread(
     client_id: capture::UserIn<'_, CLIENT_ID>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     use nk_ntabi::ob::OBJ_INHERIT;
-    let mode = rq.raw_mode();
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -469,8 +460,8 @@ pub fn open_thread(
     }
     // SAFETY: `target` holds a live reference to the target `ETHREAD`.
     let granted =
-        unsafe { check_process_or_thread_access(target.as_ptr().cast(), desired_access, mode) }?;
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes());
+        unsafe { check_process_or_thread_access(target.as_ptr().cast(), desired_access, rq) }?;
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa.attributes());
     // SAFETY: `target` holds a reference for the duration of `open_with`.
     let h = unsafe {
         handle::open_with(
@@ -509,7 +500,7 @@ pub fn alert_thread(
 ) -> Result<NTSTATUS, NTSTATUS> {
     let (thread, _) = handle::reference_typed::<thread::Thread>(thread_handle, THREAD_ALERT, rq)?;
     // SAFETY: a thread, referenced by the look-up until the alert is made.
-    unsafe { crate::ke::wait::alert(thread.as_ptr(), rq.raw_mode()) };
+    unsafe { crate::ke::wait::alert(thread.as_ptr(), rq.mode()) };
     Ok(STATUS_SUCCESS)
 }
 
@@ -540,7 +531,6 @@ pub fn set_information_thread(
     length: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
     use nk_ps::info;
-    let mode = rq.raw_mode();
     match class {
         info::THREAD_PRIORITY => {
             if length != 4 {
@@ -552,13 +542,10 @@ pub fn set_information_thread(
             }
             if priority >= 16
                 && rq.is_user()
-                && crate::se::access::SeSinglePrivilegeCheck(
-                    nk_ntabi::se::LUID {
-                        LowPart: nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
+                && !crate::se::access::has_privilege_id(
+                    nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE,
+                    rq,
+                )
             {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }

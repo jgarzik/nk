@@ -78,7 +78,7 @@ pub(super) fn open_created(
     opened: UserOut<'_, Handle>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let granted = object::TOKEN_TYPE.resolve_access(access);
-    let kernel_handle = handle::is_kernel_handle_open(rq.raw_mode(), attributes);
+    let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
     let h = handle::open_typed(
         token,
         granted,
@@ -105,7 +105,7 @@ pub(super) fn open(
     attributes: u32,
     opened: UserOut<'_, Handle>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let h = handle::open_object_by_ref(token, attributes, access, rq.raw_mode())?;
+    let h = handle::open_object_by_ref(token, attributes, access, rq)?;
     if let Err(err) = opened.write(h) {
         let _ = handle::close_for(h.as_u64(), rq);
         return Err(err);
@@ -383,19 +383,11 @@ pub fn set_information_token(
     const TOKEN_UI_ACCESS: u32 = 26;
     const TOKEN_MANDATORY_POLICY: u32 = 27;
 
-    let mode = rq.raw_mode();
     let base = lookup_token::<NoAccess>(token_handle, rq)?;
     match token_information_class {
         TOKEN_SESSION_ID => {
             let source = base.check::<TokenAdjustSessionId>(rq)?;
-            if rq.is_user()
-                && super::access::SeSinglePrivilegeCheck(
-                    LUID {
-                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
+            if rq.is_user() && !super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
@@ -420,14 +412,7 @@ pub fn set_information_token(
         }
         TOKEN_UI_ACCESS => {
             let source = base.check::<TokenAdjustDefault>(rq)?;
-            if rq.is_user()
-                && super::access::SeSinglePrivilegeCheck(
-                    LUID {
-                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
+            if rq.is_user() && !super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
@@ -449,14 +434,7 @@ pub fn set_information_token(
         }
         TOKEN_ORIGIN => {
             let source = base.check::<TokenAdjustDefault>(rq)?;
-            if rq.is_user()
-                && super::access::SeSinglePrivilegeCheck(
-                    LUID {
-                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
+            if rq.is_user() && !super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
@@ -469,14 +447,7 @@ pub fn set_information_token(
         }
         TOKEN_VIRTUALIZATION_ALLOWED => {
             let source = base.check::<TokenAdjustDefault>(rq)?;
-            if rq.is_user()
-                && super::access::SeSinglePrivilegeCheck(
-                    LUID {
-                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
+            if rq.is_user() && !super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
@@ -504,20 +475,8 @@ pub fn set_information_token(
             }
             let new_rid = u32::from_le_bytes([sid[8], sid[9], sid[10], sid[11]]);
             let allow_raise = !rq.is_user()
-                || super::access::SeSinglePrivilegeCheck(
-                    LUID {
-                        LowPart: nk_se::token::SE_RELABEL_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) != 0
-                || super::access::SeSinglePrivilegeCheck(
-                    LUID {
-                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) != 0;
+                || super::access::has_privilege_id(nk_se::token::SE_RELABEL_PRIVILEGE, rq)
+                || super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq);
             if !source.try_set_integrity_rid(new_rid, allow_raise) {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
@@ -537,20 +496,8 @@ pub fn set_information_token(
             let snap = source.snapshot();
             if rq.is_user()
                 && !snap.may_own(&sid)
-                && super::access::SeSinglePrivilegeCheck(
-                    LUID {
-                        LowPart: nk_se::token::SE_RESTORE_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
-                && super::access::SeSinglePrivilegeCheck(
-                    LUID {
-                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
+                && !super::access::has_privilege_id(nk_se::token::SE_RESTORE_PRIVILEGE, rq)
+                && !super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
                 return Err(STATUS_INVALID_OWNER);
             }
@@ -588,14 +535,7 @@ pub fn set_information_token(
         }
         TOKEN_SESSION_REFERENCE => {
             let source = base.check::<TokenAdjustDefault>(rq)?;
-            if rq.is_user()
-                && super::access::SeSinglePrivilegeCheck(
-                    LUID {
-                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
+            if rq.is_user() && !super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
@@ -609,20 +549,8 @@ pub fn set_information_token(
         TOKEN_LINKED_TOKEN => {
             let source = base.check::<TokenAdjustDefault>(rq)?;
             if rq.is_user()
-                && super::access::SeSinglePrivilegeCheck(
-                    LUID {
-                        LowPart: nk_se::token::SE_CREATE_TOKEN_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
-                && super::access::SeSinglePrivilegeCheck(
-                    LUID {
-                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
+                && !super::access::has_privilege_id(nk_se::token::SE_CREATE_TOKEN_PRIVILEGE, rq)
+                && !super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
@@ -645,14 +573,7 @@ pub fn set_information_token(
         }
         TOKEN_AUDIT_POLICY => {
             let source = base.check::<TokenAdjustDefault>(rq)?;
-            if rq.is_user()
-                && super::access::SeSinglePrivilegeCheck(
-                    LUID {
-                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                        HighPart: 0,
-                    },
-                    mode,
-                ) == 0
+            if rq.is_user() && !super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
@@ -874,14 +795,7 @@ pub fn create_token_ex<'s>(
     {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    if rq.is_user()
-        && super::access::SeSinglePrivilegeCheck(
-            LUID {
-                LowPart: nk_se::token::SE_CREATE_TOKEN_PRIVILEGE as u32,
-                HighPart: 0,
-            },
-            rq.raw_mode(),
-        ) == 0
+    if rq.is_user() && !super::access::has_privilege_id(nk_se::token::SE_CREATE_TOKEN_PRIVILEGE, rq)
     {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
     }

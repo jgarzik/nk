@@ -285,8 +285,7 @@ pub(crate) fn notify_change_key(
         }
         // SAFETY: `sync` is heap-allocated and kept alive by `Arc` even if
         // `wait_as` returns early on thread termination before `tell` fires.
-        let wait_st =
-            unsafe { wait::wait_as(Some(sync.ev.get().cast()), None, rq.raw_mode(), false) };
+        let wait_st = unsafe { wait::wait_as(Some(sync.ev.get().cast()), None, rq.mode(), false) };
         let final_status = sync.status.load(Ordering::Acquire);
         let final_status = if final_status == STATUS_PENDING && wait_st != 0 {
             wait_st as NTSTATUS

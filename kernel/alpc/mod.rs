@@ -122,7 +122,12 @@ impl WaiterEvent {
         unsafe { wait::KeSetEvent(self.ev.get(), 0, 0) };
     }
 
-    pub(super) fn wait_until(&self, timeout: Option<i64>, alertable: bool, mode: i8) -> NTSTATUS {
+    pub(super) fn wait_until(
+        &self,
+        timeout: Option<i64>,
+        alertable: bool,
+        mode: crate::svc::capture::PreviousMode,
+    ) -> NTSTATUS {
         let deadline = timeout.map(|due| {
             if due == 0 {
                 0
@@ -214,7 +219,12 @@ impl AlpcPort {
     }
 
     /// Wait on this port's readiness event with optional deadline and alertability.
-    pub(super) fn wait_ready(&self, deadline: Option<i64>, alertable: bool, mode: i8) -> NTSTATUS {
+    pub(super) fn wait_ready(
+        &self,
+        deadline: Option<i64>,
+        alertable: bool,
+        mode: crate::svc::capture::PreviousMode,
+    ) -> NTSTATUS {
         // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
         unsafe {
             wait::wait_as(
@@ -1021,7 +1031,7 @@ pub(super) fn open_port_handle(
     granted: u32,
     attrs: u32,
 ) -> Result<Handle, NTSTATUS> {
-    let kernel_handle = handle::is_kernel_handle_open(rq.raw_mode(), attrs);
+    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
     handle::open_typed(
         port,
         granted,

@@ -188,8 +188,7 @@ pub unsafe extern "C" fn NtGetEnvironmentVariableEx(
     value_length: *mut u32,
     attributes: *mut u32,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    if capture::is_user(mode) {
+    if crate::ke::thread::previous_mode() != nk_ntabi::io::KERNEL_MODE {
         return STATUS_PRIVILEGE_NOT_HELD;
     }
     if !has_firmware() {
@@ -246,13 +245,7 @@ pub(crate) fn query_system_environment_value_ex(
     attributes: capture::UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     if rq.is_user()
-        && crate::se::access::SeSinglePrivilegeCheck(
-            nk_ntabi::se::LUID {
-                LowPart: nk_se::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE as u32,
-                HighPart: 0,
-            },
-            rq.raw_mode(),
-        ) == 0
+        && !crate::se::access::has_privilege_id(nk_se::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE, rq)
     {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
@@ -306,13 +299,7 @@ pub(crate) fn set_system_environment_value(
     _variable_value: capture::Unsupported,
 ) -> Result<NTSTATUS, NTSTATUS> {
     if rq.is_user()
-        && crate::se::access::SeSinglePrivilegeCheck(
-            nk_ntabi::se::LUID {
-                LowPart: nk_se::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE as u32,
-                HighPart: 0,
-            },
-            rq.raw_mode(),
-        ) == 0
+        && !crate::se::access::has_privilege_id(nk_se::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE, rq)
     {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
@@ -334,8 +321,7 @@ pub unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
     remaining_storage: *mut u64,
     maximum_variable_size: *mut u64,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    if capture::is_user(mode) {
+    if crate::ke::thread::previous_mode() != nk_ntabi::io::KERNEL_MODE {
         return STATUS_PRIVILEGE_NOT_HELD;
     }
     if !has_firmware() {

@@ -452,25 +452,13 @@ pub(crate) unsafe fn cap_impersonation_level(
     target_thread: *mut Thread,
     imp_token: *mut token::TokenBody,
     requested_level: u32,
-    mode: i8,
+    rq: &crate::svc::capture::Requestor<'_>,
 ) -> u32 {
-    if requested_level < SECURITY_IMPERSONATION || !crate::svc::capture::is_user(mode) {
+    if requested_level < SECURITY_IMPERSONATION || !rq.is_user() {
         return requested_level;
     }
-    if super::access::SeSinglePrivilegeCheck(
-        nk_ntabi::se::LUID {
-            LowPart: nk_se::token::SE_IMPERSONATE_PRIVILEGE as u32,
-            HighPart: 0,
-        },
-        mode,
-    ) != 0
-        || super::access::SeSinglePrivilegeCheck(
-            nk_ntabi::se::LUID {
-                LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                HighPart: 0,
-            },
-            mode,
-        ) != 0
+    if super::access::has_privilege_id(nk_se::token::SE_IMPERSONATE_PRIVILEGE, rq)
+        || super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
     {
         return requested_level;
     }
@@ -570,8 +558,7 @@ pub unsafe fn set_thread_impersonation_token(
         let its = held.token();
         if its.token_type == TokenType::Impersonation {
             let body = held.as_ptr();
-            let eff_level =
-                cap_impersonation_level(thread, body, its.impersonation_level, rq.raw_mode());
+            let eff_level = cap_impersonation_level(thread, body, its.impersonation_level, rq);
             let new = Impersonation {
                 token: body,
                 level: eff_level,
@@ -740,7 +727,7 @@ pub fn impersonate_thread(
             }
             (prim, qos.ImpersonationLevel)
         };
-        let level = cap_impersonation_level(server.as_ptr(), tok_ptr, level, rq.raw_mode());
+        let level = cap_impersonation_level(server.as_ptr(), tok_ptr, level, rq);
         let dup = (&*tok_ptr).duplicate(TokenType::Impersonation, level, qos.EffectiveOnly != 0);
         object::dereference(tok_ptr.cast());
         let Some(imp_tok) = dup else {

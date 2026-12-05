@@ -422,7 +422,7 @@ pub fn create_link_as(
     path: &[u16],
     target: &[u16],
     permanent: bool,
-    mode: i8,
+    mode: crate::svc::capture::PreviousMode,
 ) -> Result<*mut u8, NTSTATUS> {
     check_namespace_create(start, path, false, permanent, false, mode)?;
     let Some(raw) = new_link(leaf(path), target) else {
@@ -759,11 +759,18 @@ pub unsafe fn check_access(
 pub fn check_access_typed<T: object::TypedBody>(
     obj: &object::ObRef<T>,
     desired: u32,
-    mode: i8,
+    rq: &crate::svc::capture::Requestor<'_>,
     force_access_check: bool,
 ) -> Result<u32, NTSTATUS> {
     // SAFETY: `obj` owns a live OB reference to a `T::TYPE` object.
-    unsafe { check_access(obj.as_ptr().cast(), desired, mode, force_access_check) }
+    unsafe {
+        check_access(
+            obj.as_ptr().cast(),
+            desired,
+            rq.mode().as_i8(),
+            force_access_check,
+        )
+    }
 }
 
 /// Like [`check_access`], carrying `previously_granted` rights forward from a
@@ -818,7 +825,7 @@ pub unsafe fn open_by_name(
     attributes: u32,
     expected_type: Option<&'static object::ObjectType>,
     desired_access: u32,
-    mode: i8,
+    rq: &crate::svc::capture::Requestor<'_>,
     parse_context: *mut core::ffi::c_void,
 ) -> Result<(ObRef, u32), NTSTATUS> {
     // SAFETY: per the contract; null `access_state` creates a local `ACCESS_STATE`
@@ -830,7 +837,7 @@ pub unsafe fn open_by_name(
             attributes,
             expected_type,
             desired_access,
-            mode,
+            rq.mode().as_i8(),
             core::ptr::null_mut(),
             parse_context,
         )
@@ -845,7 +852,7 @@ pub fn open_by_name_typed<T: object::TypedBody>(
     path: &[u16],
     attributes: u32,
     desired_access: u32,
-    mode: i8,
+    rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<(ObRef<T>, u32), NTSTATUS> {
     // SAFETY: `parse_context` is null; `open_by_name` validates `root`, `path`,
     // and that the opened object has type `T::TYPE`.
@@ -856,7 +863,7 @@ pub fn open_by_name_typed<T: object::TypedBody>(
             attributes,
             Some(T::TYPE),
             desired_access,
-            mode,
+            rq,
             core::ptr::null_mut(),
         )
     }?;
@@ -894,7 +901,7 @@ pub unsafe fn open_by_name_with_state(
         match lookup_with_access(None, path, open_link, mode, force_access_check) {
             Ok(v) => v,
             Err(st) => {
-                if crate::kd::trace_miss() && !crate::svc::capture::is_user(mode) {
+                if crate::kd::trace_miss() && mode == nk_ntabi::io::KERNEL_MODE {
                     kprintln!(
                         "ob-miss: open_by_name({:?}) -> {:#x}",
                         alloc::string::String::from_utf16_lossy(path),
@@ -1101,21 +1108,22 @@ fn check_namespace_create(
     is_directory: bool,
     permanent: bool,
     open_if: bool,
-    mode: i8,
+    mode: crate::svc::capture::PreviousMode,
 ) -> Result<(), NTSTATUS> {
     const DIRECTORY_TRAVERSE: u32 = 0x0002;
     const DIRECTORY_CREATE_OBJECT: u32 = 0x0004;
     const DIRECTORY_CREATE_SUBDIRECTORY: u32 = 0x0008;
-    if !crate::svc::capture::is_user(mode) {
+    if !mode.is_user() {
         return Ok(());
     }
+    let raw_mode = mode.as_i8();
     if permanent
         && crate::se::access::SeSinglePrivilegeCheck(
             nk_ntabi::se::LUID {
                 LowPart: nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE as u32,
                 HighPart: 0,
             },
-            mode,
+            raw_mode,
         ) == 0
     {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
@@ -1157,7 +1165,7 @@ fn check_namespace_create(
     };
     for dir_ref in &visited_refs {
         // SAFETY: `dir_ref` keeps directory alive outside `NAMESPACE`.
-        unsafe { check_access(dir_ref.body(), DIRECTORY_TRAVERSE, mode, false) }?;
+        unsafe { check_access(dir_ref.body(), DIRECTORY_TRAVERSE, raw_mode, false) }?;
     }
     if !(open_if && already_exists) {
         let create_right = if is_directory {
@@ -1166,7 +1174,7 @@ fn check_namespace_create(
             DIRECTORY_CREATE_OBJECT
         };
         // SAFETY: `parent_ref` keeps parent directory alive outside `NAMESPACE`.
-        unsafe { check_access(parent_ref.body(), create_right, mode, false) }?;
+        unsafe { check_access(parent_ref.body(), create_right, raw_mode, false) }?;
     }
     Ok(())
 }
@@ -1200,7 +1208,7 @@ pub(super) fn create_directory_with_sd_ref(
     sd: Option<&[u8]>,
     mode: crate::svc::capture::PreviousMode,
 ) -> Result<(ObRef<object::DirectoryBody>, bool), NTSTATUS> {
-    check_namespace_create(start, path, true, permanent, open_if, mode.as_i8())?;
+    check_namespace_create(start, path, true, permanent, open_if, mode)?;
     let body = if path.is_empty() {
         object::create(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE)
     } else {
@@ -1313,7 +1321,7 @@ impl<T: object::TypedBody> UncheckedExisting<T> {
         rq: &crate::svc::capture::Requestor<'_>,
         force_access_check: bool,
     ) -> Result<(ObRef<T>, u32), NTSTATUS> {
-        let granted = check_access_typed(&self.0, desired, rq.raw_mode(), force_access_check)?;
+        let granted = check_access_typed(&self.0, desired, rq, force_access_check)?;
         Ok((self.0, granted))
     }
 }
@@ -1360,7 +1368,7 @@ pub fn insert_named_typed<T: object::TypedBody>(
     obj: ObRef<T>,
     permanent: bool,
     open_if: bool,
-    mode: i8,
+    rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<Inserted<T>, NTSTATUS> {
     // SAFETY: `obj` is a live `T::TYPE` object and `start` (if `Some`) is a live
     // OB object; `insert_named_ref` enforces `T::TYPE` and pins existing entries.
@@ -1372,7 +1380,7 @@ pub fn insert_named_typed<T: object::TypedBody>(
             T::TYPE,
             permanent,
             open_if,
-            crate::svc::capture::PreviousMode::from_raw(mode),
+            rq.mode(),
         )
     } {
         Ok(Some(found)) => match found.downcast::<T>() {
@@ -1407,7 +1415,7 @@ pub(super) unsafe fn insert_named_ref(
     if !unsafe { object::has_name_info(body) } {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    check_namespace_create(start, path, false, permanent, open_if, mode.as_i8())?;
+    check_namespace_create(start, path, false, permanent, open_if, mode)?;
     let mut ns = NAMESPACE.lock();
     let start = match start {
         None => None,
@@ -1515,7 +1523,7 @@ pub(super) fn create_event_with_sd_ref(
     sd: Option<&[u8]>,
     mode: crate::svc::capture::PreviousMode,
 ) -> Result<(ObRef<KEVENT>, bool), NTSTATUS> {
-    check_namespace_create(start, path, false, permanent, open_if, mode.as_i8())?;
+    check_namespace_create(start, path, false, permanent, open_if, mode)?;
     let body = if path.is_empty() {
         object::create(&object::EVENT_TYPE, size_of::<KEVENT>())
     } else {
@@ -1854,7 +1862,9 @@ pub unsafe extern "C" fn ObReferenceObjectByName(
             attributes,
             expected,
             desired_access,
-            access_mode,
+            &crate::svc::capture::Requestor::from_mode(
+                crate::svc::capture::PreviousMode::from_raw(access_mode),
+            ),
             parse_context,
         )
     } {
@@ -1936,7 +1946,10 @@ pub unsafe extern "C" fn ObOpenObjectByName(
                     (&raw mut (*as_ptr).RemainingDesiredAccess).write(0);
                 }
             }
-            let kernel_handle = handle::is_kernel_handle_open(access_mode, oa_attrs);
+            let kernel_handle = handle::is_kernel_handle_open_raw(
+                access_mode == nk_ntabi::io::KERNEL_MODE,
+                oa_attrs,
+            );
             // `OB_OPEN_REASON`: `ObCreateHandle (0)` only when a `ParseProcedure`
             // created a brand-new object (zero existing handles and status !=
             // `STATUS_OBJECT_NAME_EXISTS`); opening an existing named namespace
@@ -2661,12 +2674,14 @@ mod embedded_tests {
                     unsafe { object::dereference(host) };
                     return Err("ob-1 setup: insert failed");
                 }
+                // SAFETY: kernel selftest opening a test directory in `KernelMode`.
+                let kern_rq = unsafe { crate::svc::capture::Requestor::kernel() };
                 let open_res = open_by_name_typed::<object::DirectoryBody>(
                     core::ptr::null_mut(),
                     &wide("\\KernelObjects\\NkOb1Parser\\child"),
                     0,
                     0,
-                    nk_ntabi::io::KERNEL_MODE,
+                    &kern_rq,
                 );
                 // SAFETY: clean up namespace entry and creation reference.
                 unsafe {

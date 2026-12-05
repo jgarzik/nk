@@ -235,7 +235,7 @@ pub(super) fn wait_for_inbox_message(
                 Err(e) => return Err(alpc_err(e)),
             }
         }
-        let wst = port_obj.wait_ready(deadline, alertable, rq.raw_mode());
+        let wst = port_obj.wait_ready(deadline, alertable, rq.mode());
         if wst != STATUS_SUCCESS {
             return Err(wst);
         }
@@ -509,7 +509,7 @@ pub(super) fn send_wait_receive_core<'s>(
     // Receive path: either wait for our synchronous reply, or dequeue the next
     // message from `port_id`'s inbox.
     let (mut delivered, from_inbox) = if let Some((msg_id, waiter)) = sync_wait {
-        let wst = waiter.wait_until(timeout_val, alertable, rq.raw_mode());
+        let wst = waiter.wait_until(timeout_val, alertable, rq.mode());
         let (outcome, abandoned, abandoned_waiter) = {
             let mut st = STATE.lock();
             if wst == STATUS_SUCCESS {
@@ -771,7 +771,7 @@ pub(crate) fn alpc_impersonate_client_of_port(
             cur_thread,
             tok_ref.body().cast(),
             requested,
-            rq.raw_mode(),
+            rq,
         )
     };
     // SAFETY: current thread and send-time snapshotted `tok_ref` are live;
@@ -830,8 +830,7 @@ pub(crate) fn alpc_open_sender_process(
         return Err(STATUS_INVALID_CID);
     };
     // SAFETY: `held` keeps the send-time snapshotted `EPROCESS` alive.
-    let granted =
-        unsafe { ps::check_process_or_thread_access(held.body(), desired_access, rq.raw_mode()) }?;
+    let granted = unsafe { ps::check_process_or_thread_access(held.body(), desired_access, rq) }?;
     let kernel_handle = !rq.is_user();
     // SAFETY: `held` keeps `EPROCESS` alive.
     let h = unsafe {
@@ -878,8 +877,7 @@ pub(crate) fn alpc_open_sender_thread(
     };
     // SAFETY: `held` keeps the send-time snapshotted `ETHREAD` alive; includes
     // `SeDebugPrivilege` bypass matching `NtAlpcOpenSenderProcess`.
-    let granted =
-        unsafe { ps::check_process_or_thread_access(held.body(), desired_access, rq.raw_mode()) }?;
+    let granted = unsafe { ps::check_process_or_thread_access(held.body(), desired_access, rq) }?;
     let kernel_handle = !rq.is_user();
     // SAFETY: `held` keeps `ETHREAD` alive.
     let h = unsafe {

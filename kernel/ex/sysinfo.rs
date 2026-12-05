@@ -1235,14 +1235,7 @@ fn require_set_privilege(luid: u64, rq: &Requestor<'_>) -> Result<(), NTSTATUS> 
     if !rq.is_user() {
         return Ok(());
     }
-    let ok = crate::se::access::SeSinglePrivilegeCheck(
-        nk_ntabi::se::LUID {
-            LowPart: luid as u32,
-            HighPart: (luid >> 32) as i32,
-        },
-        rq.raw_mode(),
-    );
-    if ok == 0 {
+    if !crate::se::access::has_privilege_id(luid, rq) {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
     Ok(())

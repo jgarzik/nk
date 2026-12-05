@@ -649,7 +649,12 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
         // SAFETY: `fo` is live; wait until waiter increments `Waiters`.
         if t != 0 && unsafe { (&raw const (*fo).Waiters).read_volatile() } > 0 {
             // SAFETY: `t` is the live waiter thread.
-            unsafe { wait::alert(t as *mut thread::Thread, KERNEL_MODE) };
+            unsafe {
+                wait::alert(
+                    t as *mut thread::Thread,
+                    crate::svc::capture::PreviousMode::Kernel,
+                )
+            };
             break;
         }
         // SAFETY: 1 ms delay.

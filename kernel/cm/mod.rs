@@ -696,7 +696,7 @@ fn backup_restore_rights(
     mode: i8,
     token: Option<&nk_se::token::Token>,
 ) -> u32 {
-    if (options & REG_OPTION_BACKUP_RESTORE) == 0 || !crate::svc::capture::is_user(mode) {
+    if (options & REG_OPTION_BACKUP_RESTORE) == 0 || mode == nk_ntabi::io::KERNEL_MODE {
         return 0;
     }
     let owned_tok;
@@ -1321,7 +1321,6 @@ fn open_key_core(
     open_options: u32,
 ) -> Result<Handle, NTSTATUS> {
     let desired_access = desired_access & !KEY_WOW64_RES;
-    let mode = rq.raw_mode();
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let path = oa.into_name().unwrap_or_default();
@@ -1344,11 +1343,11 @@ fn open_key_core(
             oa_attrs,
             Some(&object::KEY_TYPE),
             desired_access,
-            mode,
+            rq,
             (&raw mut ctx).cast(),
         )
     };
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let attrs = nk_ob::handles::Attributes {
         inherit: oa_attrs & 0x2 != 0,
         protect_from_close: false,
@@ -1482,7 +1481,7 @@ fn create_below_id(
                         // A non-empty ancestor SD that fails parsing must fail
                         // closed for UserMode callers (unless SeRestorePrivilege
                         // backup/restore bypass applies).
-                        if crate::svc::capture::is_user(mode)
+                        if mode != nk_ntabi::io::KERNEL_MODE
                             && (backup_restore_rights(options, KEY_CREATE_SUB_KEY, mode, Some(tok))
                                 & KEY_CREATE_SUB_KEY)
                                 == 0
@@ -1507,7 +1506,7 @@ fn create_below_id(
             // User-mode subkey creation requires `KEY_CREATE_SUB_KEY` on the
             // parent key's SD (unless bypassed by `REG_OPTION_BACKUP_RESTORE`
             // with `SeRestorePrivilege`).
-            if crate::svc::capture::is_user(mode)
+            if mode != nk_ntabi::io::KERNEL_MODE
                 && let Some(ref pparts) = parent_parts
                 && (backup_restore_rights(options, KEY_CREATE_SUB_KEY, mode, Some(tok))
                     & KEY_CREATE_SUB_KEY)
@@ -1542,7 +1541,7 @@ fn create_below_id(
                 token: tok,
                 is_directory: true,
                 mapping,
-                kernel_mode: !crate::svc::capture::is_user(mode),
+                kernel_mode: mode == nk_ntabi::io::KERNEL_MODE,
             }) {
                 Ok(bytes) => Some(bytes),
                 Err(assign_err) => {
@@ -1678,7 +1677,6 @@ fn create_key_core(
     create_options: u32,
 ) -> Result<(Handle, u32), NTSTATUS> {
     let desired_access = desired_access & !KEY_WOW64_RES;
-    let mode = rq.raw_mode();
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let path = oa.take_name().unwrap_or_default();
@@ -1704,13 +1702,13 @@ fn create_key_core(
             oa_attrs,
             Some(&object::KEY_TYPE),
             desired_access,
-            mode,
+            rq,
             (&raw mut ctx).cast(),
         )
     }?;
     let new = ctx.is_new;
     let sd_for_handle = ctx.assigned_sd;
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let attrs = nk_ob::handles::Attributes {
         inherit: oa_attrs & 0x2 != 0,
         protect_from_close: false,

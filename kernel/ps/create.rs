@@ -325,7 +325,7 @@ pub unsafe extern "C" fn PsCaptureUserProcessParameters(
     // Use the calling thread's real `PreviousMode` rather than inferring mode
     // from the pointer's address half so a UserMode request cannot read kernel
     // memory by passing a kernel address.
-    let mode = capture::PreviousMode::from_raw(capture::mode());
+    let mode = capture::PreviousMode::current();
     // SAFETY: `in_params` is validated against the thread's real `PreviousMode`.
     let rq = unsafe { capture::Requestor::from_mode(mode) };
     // SAFETY: `in_params` is validated against `rq`.
@@ -455,8 +455,6 @@ pub fn create_user_process<'s>(
     create_info: capture::UserOut<'s, PsCreateInfo>,
     attribute_list: capture::UserCounted<'s, capture::PsAttrListSpec>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.raw_mode();
-
     let proc_oa = process_object_attributes.capture_oa()?;
     let thr_oa = thread_object_attributes.capture_oa()?;
     let proc_oa_attrs = proc_oa.as_ref().map_or(0, |o| o.attributes());
@@ -672,14 +670,9 @@ pub fn create_user_process<'s>(
         if r.token().token_type != nk_se::token::TokenType::Primary {
             return Err(STATUS_BAD_TOKEN_TYPE);
         }
-        let priv_ok = crate::se::access::SeSinglePrivilegeCheck(
-            nk_ntabi::se::LUID {
-                LowPart: nk_se::token::SE_ASSIGNPRIMARYTOKEN_PRIVILEGE as u32,
-                HighPart: 0,
-            },
-            mode,
-        );
-        if priv_ok == 0 {
+        let priv_ok =
+            crate::se::access::has_privilege_id(nk_se::token::SE_ASSIGNPRIMARYTOKEN_PRIVILEGE, rq);
+        if !priv_ok {
             let assignable = crate::ke::thread::CurrentThread::get()
                 .and_then(|t| t.effective_token())
                 .is_some_and(|(eff, _)| {
@@ -714,14 +707,7 @@ pub fn create_user_process<'s>(
     }
 
     let initial_session_id = if (process_flags & PROCESS_CREATE_FLAGS_CREATE_SESSION) != 0 {
-        if rq.is_user()
-            && crate::se::access::SeSinglePrivilegeCheck(
-                nk_ntabi::se::LUID {
-                    LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
-                    HighPart: 0,
-                },
-                mode,
-            ) == 0
+        if rq.is_user() && !crate::se::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
         {
             return Err(STATUS_PRIVILEGE_NOT_HELD);
         }
@@ -752,7 +738,7 @@ pub fn create_user_process<'s>(
             parent_ptr,
             bulk_inherit,
             initial_session_id,
-            mode,
+            rq.mode(),
             explicit_token,
             proc_assigned_sd.as_deref(),
         )
@@ -911,8 +897,8 @@ pub fn create_user_process<'s>(
             create_info.write(out_ci)?;
         }
 
-        let p_kh = handle::is_kernel_handle_open(mode, proc_oa_attrs);
-        let t_kh = handle::is_kernel_handle_open(mode, thr_oa_attrs);
+        let p_kh = handle::is_kernel_handle_open(rq, proc_oa_attrs);
+        let t_kh = handle::is_kernel_handle_open(rq, thr_oa_attrs);
         let p_acc = if process_desired_access == 0 {
             PROCESS_ALL_ACCESS
         } else {

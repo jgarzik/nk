@@ -2855,7 +2855,12 @@ nk_harden_ss_end:
             // SAFETY: sleep until `request_terminate` wakes this thread, then run
             // the standard user-thread exit teardown before `thread::exit()`.
             unsafe {
-                let _ = wait::wait_as(None, Some(-50_000_000), USER_MODE, true);
+                let _ = wait::wait_as(
+                    None,
+                    Some(-50_000_000),
+                    crate::svc::capture::PreviousMode::User,
+                    true,
+                );
                 let st = thread::exit_status(thread::current());
                 ps_user::notify_thread_exit(st);
                 thread::exit();
