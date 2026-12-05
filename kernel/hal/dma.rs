@@ -1451,10 +1451,9 @@ unsafe extern "C" fn AllocateAdapterChannel(
             if !st.queue.is_busy() && st.queue.is_empty() {
                 st.queue.claim_lease()
             } else {
-                if st.queue.waiters_mut().try_reserve(1).is_err() {
+                if st.queue.try_push_waiter(waiter).is_err() {
                     return STATUS_INSUFFICIENT_RESOURCES;
                 }
-                st.queue.waiters_mut().push_back(waiter);
                 if !st.queue.is_busy() {
                     // Drain any previously deferred waiter head now.
                     let head = st.queue.waiters_mut().pop_front();

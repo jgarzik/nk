@@ -238,6 +238,22 @@ impl<W> ChannelQueue<W> {
         &mut self.waiters
     }
 
+    /// Fallibly enqueue `waiter` at the back of the queue.
+    ///
+    /// While `self.busy` is true, reserves an extra spare slot so that if the
+    /// active lease holder's out-of-lock map-register allocation fails and
+    /// [`Self::on_alloc_failed`] re-queues it at the front under the channel
+    /// spinlock, `push_front` never allocates.
+    pub fn try_push_waiter(
+        &mut self,
+        waiter: W,
+    ) -> Result<(), alloc::collections::TryReserveError> {
+        let need = if self.busy { 2 } else { 1 };
+        self.waiters.try_reserve(need)?;
+        self.waiters.push_back(waiter);
+        Ok(())
+    }
+
     /// True if no waiters are queued.
     pub fn is_empty(&self) -> bool {
         self.waiters.is_empty()
@@ -590,5 +606,36 @@ mod tests {
                 panic!("waiter was parked on an idle channel after concurrent FreeMapRegisters");
             }
         }
+    }
+
+    #[test]
+    fn on_alloc_failed_never_reallocates_when_waiters_fill_queue() {
+        let mut q: ChannelQueue<u32> = ChannelQueue::new();
+        let lease1 = q.claim_lease();
+        q.try_push_waiter(2).unwrap();
+        let (req2, lease2) = q.release_lease(lease1.id).expect("req2 popped");
+        assert!(q.is_busy());
+        // Push enough new waiters while `req2` is running outside the lock to
+        // hit the VecDeque's current capacity boundary.
+        let initial_cap = q.waiters_mut().capacity().max(4);
+        for id in 3..(3 + initial_cap as u32) {
+            q.try_push_waiter(id).unwrap();
+            assert!(
+                q.waiters_mut().capacity() > q.waiters_mut().len(),
+                "queue left no spare slot for active lease holder's on_alloc_failed (len={}, cap={})",
+                q.waiters_mut().len(),
+                q.waiters_mut().capacity(),
+            );
+        }
+        let cap_before = q.waiters_mut().capacity();
+        assert_eq!(
+            q.on_alloc_failed(lease2, req2, false),
+            AllocFailDisposition::Parked
+        );
+        assert_eq!(
+            q.waiters_mut().capacity(),
+            cap_before,
+            "on_alloc_failed allocated under channel lock"
+        );
     }
 }
