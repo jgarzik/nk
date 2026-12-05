@@ -98,9 +98,8 @@ fn link_of(dpc: *mut KDPC) -> *mut Link {
 /// # Safety
 /// `dpc` points to a live `KDPC`.
 unsafe fn queue_word<'a>(dpc: *mut KDPC) -> &'a AtomicPtr<c_void> {
-    // SAFETY: per the contract; the field is an aligned pointer that
-    // other processors read and write, hence the atomic view.
-    unsafe { AtomicPtr::from_ptr(&raw mut (*dpc).DpcData) }
+    // SAFETY: per the contract; `KDPC.DpcData` is `AtomicPtr<c_void>`.
+    unsafe { &(*dpc).DpcData }
 }
 
 /// Take the DPC interrupt, on the boot processor's DPC stack; read the
@@ -240,7 +239,7 @@ pub unsafe extern "C" fn KeInitializeDpc(
         dpc.write(KDPC {
             Type: DPC_OBJECT,
             Importance: MEDIUM_IMPORTANCE,
-            Number: 0,
+            Number: AtomicU16::new(0),
             DpcListEntry: nk_ntabi::ke::SINGLE_LIST_ENTRY {
                 Next: core::ptr::null_mut(),
             },
@@ -249,7 +248,7 @@ pub unsafe extern "C" fn KeInitializeDpc(
             DeferredContext: deferred_context,
             SystemArgument1: core::ptr::null_mut(),
             SystemArgument2: core::ptr::null_mut(),
-            DpcData: core::ptr::null_mut(),
+            DpcData: AtomicPtr::new(core::ptr::null_mut()),
         });
     }
 }
@@ -619,7 +618,7 @@ pub unsafe extern "C" fn KeSetTargetProcessorDpcEx(
             return STATUS_INVALID_PARAMETER;
         };
         if queue_word(dpc).load(Ordering::Acquire).is_null() {
-            AtomicU16::from_ptr(&raw mut (*dpc).Number).store(target, Ordering::Release);
+            (*dpc).Number.store(target, Ordering::Release);
         }
     }
     STATUS_SUCCESS
@@ -644,7 +643,7 @@ pub unsafe extern "C" fn KeInsertQueueDpc(
         (irql::current() < irql::DISPATCH_LEVEL).then(|| irql::raise_to(irql::DISPATCH_LEVEL));
     let here = super::pcr::current_processor();
     // SAFETY: per the contract.
-    let number = unsafe { AtomicU16::from_ptr(&raw mut (*dpc).Number).load(Ordering::Acquire) };
+    let number = unsafe { (*dpc).Number.load(Ordering::Acquire) };
     let target = topology::dpc_target(number).unwrap_or(here);
     let Some(queue) = arch::percpu_of(target as usize).map(|p| p.dpcs()) else {
         crate::kd::bugcheck(format_args!(
@@ -670,8 +669,7 @@ pub unsafe extern "C" fn KeInsertQueueDpc(
                 (&raw mut (*dpc).SystemArgument2).write(system_argument2);
                 if topology::dpc_target(number).is_none() {
                     // Where Windows notes the processor that queued it.
-                    AtomicU16::from_ptr(&raw mut (*dpc).Number)
-                        .store(here as u16, Ordering::Release);
+                    (*dpc).Number.store(here as u16, Ordering::Release);
                 }
                 let history = &raw mut (*dpc).ProcessorHistory;
                 history.write(history.read() | 1 << target);
@@ -1053,7 +1051,7 @@ mod embedded_tests {
 
     fn number_of(n: usize) -> u16 {
         // SAFETY: the test DPCs are static and initialised.
-        unsafe { (&raw const (*DPCS[n].ptr()).Number).read() }
+        unsafe { (*DPCS[n].ptr()).Number.load(Ordering::Acquire) }
     }
 
     /// Set while the DPC that holds a processor is to go on holding it.

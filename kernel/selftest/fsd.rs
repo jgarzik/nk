@@ -444,7 +444,7 @@ impl Stream {
             let head = &raw mut (*header).FilterContexts;
             (*head).Flink = head;
             (*head).Blink = head;
-            (*fast_mutex).Count = 1;
+            (*fast_mutex).Count.store(1, Ordering::Relaxed);
             crate::ke::wait::KeInitializeEvent(&raw mut (*fast_mutex).Event, 1, 0);
             (*header).FastMutex = fast_mutex;
         }
@@ -493,7 +493,7 @@ impl Stream {
             (*head).Flink == head
                 && (*head).Blink == head
                 && (*self.header).PushLock.load(Ordering::Acquire) == 0
-                && (*(*self.header).FastMutex).Count == 1
+                && (*(*self.header).FastMutex).Count.load(Ordering::Acquire) == 1
         }
     }
 }

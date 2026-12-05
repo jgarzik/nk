@@ -314,8 +314,8 @@ pub fn buried_test() -> Result<u32, &'static str> {
                 let seen = {
                     // SAFETY: a thread this test holds a reference to.
                     let ended = unsafe {
-                        let _lock = crate::ke::object::ObjectLock::take(thread.cast());
-                        crate::ke::object::signal(thread.cast()).load(Ordering::Acquire)
+                        let lock = crate::ke::object::ObjectLock::take(thread.cast());
+                        lock.signal_state()
                     };
                     (ended > 0).then(count)
                 };

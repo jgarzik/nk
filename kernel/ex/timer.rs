@@ -229,7 +229,11 @@ pub unsafe extern "C" fn ExAllocateTimer(
     unsafe {
         timer::KeInitializeTimer(&raw mut (*timer).timer);
         if !kind.notification {
-            (&raw mut (*timer).timer.Header.Type).write(TIMER_SYNCHRONIZATION_OBJECT);
+            (*timer)
+                .timer
+                .Header
+                .Type
+                .store(TIMER_SYNCHRONIZATION_OBJECT, Ordering::Relaxed);
         }
         dpc::KeInitializeDpc(&raw mut (*timer).dpc, Some(expired), timer.cast());
         (&raw mut (*timer).callback).write(DriverFn::new(callback));

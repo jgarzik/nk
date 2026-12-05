@@ -9,6 +9,7 @@
 use crate::DriverFn;
 use crate::io::{DEVICE_OBJECT, PVOID};
 use crate::ke::{KIRQL, KSPIN_LOCK, LIST_ENTRY};
+use core::sync::atomic::AtomicU32;
 
 /// `KSERVICE_ROUTINE`: an interrupt service routine. Returns nonzero
 /// (a `BOOLEAN`) if the interrupt was its device's.
@@ -55,8 +56,10 @@ pub struct KINTERRUPT {
     pub Mode: u32,
     /// `KINTERRUPT_POLARITY`.
     pub Polarity: u32,
-    pub ServiceCount: u32,
-    pub DispatchCount: u32,
+    /// Atomic counter incremented when the ISR claims the interrupt.
+    pub ServiceCount: AtomicU32,
+    /// Atomic counter incremented on each interrupt dispatch.
+    pub DispatchCount: AtomicU32,
     pub PassiveEvent: PVOID,
     pub TrapFrame: PVOID,
     pub DisconnectData: PVOID,

@@ -491,8 +491,8 @@ pub unsafe fn wait_objects_as(
                 // the wait here instead.
                 timer::KeSetTimer(my_timer, due, core::ptr::null_mut());
                 let header = &raw mut (*my_timer).Header;
-                let _lock = ObjectLock::take(header);
-                if object::signal(header).load(Ordering::Relaxed) > 0 {
+                let lock = ObjectLock::take(header);
+                if lock.signal_state() > 0 {
                     let _ = register.claim_self(STATUS_TIMEOUT);
                 } else {
                     prepare(timer_block, header, STATUS_TIMEOUT, WAIT_ANY);
@@ -618,12 +618,17 @@ pub unsafe extern "C" fn KeInitializeEvent(event: *mut KEVENT, kind: u32, state:
         header
             .cast::<u8>()
             .write_bytes(0, size_of::<DISPATCHER_HEADER>());
-        (&raw mut (*header).Type).write(if kind == 0 {
-            EVENT_NOTIFICATION_OBJECT
-        } else {
-            EVENT_SYNCHRONIZATION_OBJECT
-        });
-        (&raw mut (*header).SignalState).write(i32::from(state != 0));
+        (*header).Type.store(
+            if kind == 0 {
+                EVENT_NOTIFICATION_OBJECT
+            } else {
+                EVENT_SYNCHRONIZATION_OBJECT
+            },
+            Ordering::Relaxed,
+        );
+        (*header)
+            .SignalState
+            .store(i32::from(state != 0), Ordering::Relaxed);
         object::init_wait_list(header);
     }
 }
@@ -639,8 +644,8 @@ pub unsafe extern "C" fn KeSetEvent(event: *mut KEVENT, increment: i32, _wait: u
     unsafe {
         let header = &raw mut (*event).Header;
         let (previous, woken) = {
-            let _lock = ObjectLock::take(header);
-            let previous = object::signal(header).swap(1, Ordering::Relaxed);
+            let lock = ObjectLock::take(header);
+            let previous = lock.set_signal_state(1);
             (previous, object::satisfy(header))
         };
         let boost = increment.clamp(0, i32::from(i8::MAX)) as i8;
@@ -660,10 +665,10 @@ pub unsafe extern "C" fn KePulseEvent(event: *mut KEVENT, _increment: i32, _wait
     unsafe {
         let header = &raw mut (*event).Header;
         let (previous, woken) = {
-            let _lock = ObjectLock::take(header);
-            let previous = object::signal(header).swap(1, Ordering::Relaxed);
+            let lock = ObjectLock::take(header);
+            let previous = lock.set_signal_state(1);
             let woken = object::satisfy(header);
-            object::signal(header).store(0, Ordering::Relaxed);
+            lock.set_signal_state(0);
             (previous, woken)
         };
         woken.ready();
@@ -680,8 +685,8 @@ pub unsafe extern "C" fn KeResetEvent(event: *mut KEVENT) -> i32 {
     // SAFETY: per the contract.
     unsafe {
         let header = &raw mut (*event).Header;
-        let _lock = ObjectLock::take(header);
-        object::signal(header).swap(0, Ordering::Relaxed)
+        let lock = ObjectLock::take(header);
+        lock.set_signal_state(0)
     }
 }
 
@@ -701,7 +706,7 @@ pub unsafe extern "C" fn KeClearEvent(event: *mut KEVENT) {
 /// `event` is a live, initialised `KEVENT`.
 pub unsafe extern "C" fn KeReadStateEvent(event: *mut KEVENT) -> i32 {
     // SAFETY: per the contract.
-    unsafe { object::signal(&raw mut (*event).Header).load(Ordering::Acquire) }
+    unsafe { object::read_signal(&raw const (*event).Header) }
 }
 
 /// [`KeInitializeSemaphore`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializesemaphore).
@@ -715,8 +720,8 @@ pub unsafe extern "C" fn KeInitializeSemaphore(semaphore: *mut KSEMAPHORE, count
         header
             .cast::<u8>()
             .write_bytes(0, size_of::<DISPATCHER_HEADER>());
-        (&raw mut (*header).Type).write(SEMAPHORE_OBJECT);
-        (&raw mut (*header).SignalState).write(count);
+        (*header).Type.store(SEMAPHORE_OBJECT, Ordering::Relaxed);
+        (*header).SignalState.store(count, Ordering::Relaxed);
         object::init_wait_list(header);
         (&raw mut (*semaphore).Limit).write(limit);
     }
@@ -739,12 +744,13 @@ pub unsafe extern "C" fn KeReleaseSemaphore(
     unsafe {
         let header = &raw mut (*semaphore).Header;
         let (previous, woken) = {
-            let _lock = ObjectLock::take(header);
-            let state = object::signal(header);
-            let previous = state.load(Ordering::Relaxed);
+            let lock = ObjectLock::take(header);
+            let previous = lock.signal_state();
             let limit = (&raw const (*semaphore).Limit).read();
             match nk_ke::wait::semaphore_release(previous, adjustment, limit) {
-                Some(count) => state.store(count, Ordering::Relaxed),
+                Some(count) => {
+                    lock.set_signal_state(count);
+                }
                 None => crate::kd::bugcheck(format_args!(
                     "0x0000001E KMODE_EXCEPTION_NOT_HANDLED: STATUS_SEMAPHORE_LIMIT_EXCEEDED \
                      (count {previous}, release {adjustment}, limit {limit})"
@@ -773,14 +779,13 @@ pub unsafe fn try_release_semaphore(
     unsafe {
         let header = &raw mut (*semaphore).Header;
         let (previous, woken) = {
-            let _lock = ObjectLock::take(header);
-            let state = object::signal(header);
-            let previous = state.load(Ordering::Relaxed);
+            let lock = ObjectLock::take(header);
+            let previous = lock.signal_state();
             let limit = (&raw const (*semaphore).Limit).read();
             let Some(count) = nk_ke::wait::semaphore_release(previous, adjustment, limit) else {
                 return Err(nk_ntabi::status::STATUS_SEMAPHORE_LIMIT_EXCEEDED);
             };
-            state.store(count, Ordering::Relaxed);
+            lock.set_signal_state(count);
             (previous, object::satisfy(header))
         };
         woken.ready();
@@ -794,7 +799,7 @@ pub unsafe fn try_release_semaphore(
 /// `semaphore` is a live, initialised `KSEMAPHORE`.
 pub unsafe extern "C" fn KeReadStateSemaphore(semaphore: *mut KSEMAPHORE) -> i32 {
     // SAFETY: per the contract.
-    unsafe { object::signal(&raw mut (*semaphore).Header).load(Ordering::Acquire) }
+    unsafe { object::read_signal(&raw const (*semaphore).Header) }
 }
 
 /// [`KeWaitForSingleObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kewaitforsingleobject).

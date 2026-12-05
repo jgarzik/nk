@@ -15,7 +15,7 @@ use super::seh::{self, Guard, Unhandled};
 use crate::arch;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use nk_ntabi::ke::KENTROPY_TIMING_STATE;
 use nk_ntabi::status::*;
 
@@ -166,7 +166,7 @@ impl Timing {
             // SAFETY: exclusive ownership while `gate == GATE_RECORDING`
             // with interrupts masked on this processor.
             let full = unsafe {
-                let count_atom = AtomicU32::from_ptr(&raw mut (*state).EntropyCount);
+                let count_atom = &(*state).EntropyCount;
                 let count = count_atom.load(Ordering::Relaxed);
                 let word = (count % (WORDS << PER_WORD_SHIFT)) >> PER_WORD_SHIFT;
                 let slot = (&raw mut (*state).Buffer).cast::<u32>().add(word as usize);
@@ -222,7 +222,7 @@ unsafe extern "C" fn deliver(
     unsafe {
         let mut snapshot = [0u8; HALF_BYTES];
         let saved = arch::interrupts_off();
-        let count = AtomicU32::from_ptr(&raw mut (*state).EntropyCount).load(Ordering::Acquire);
+        let count = (*state).EntropyCount.load(Ordering::Acquire);
         let half = ((count >> HALF_SHIFT).wrapping_sub(1)) & 1;
         let last = (&raw const (*state).LastDeliveredBuffer).read();
         if half != last {
@@ -300,12 +300,12 @@ mod embedded_tests {
             // Hold ownership across yields so both a racing `register` and a
             // racing `record_sample` collide with initialisation.
             // SAFETY: exclusive ownership while `gate == GATE_INITIALIZING`.
-            let before = unsafe { (&raw const (*state).EntropyCount).read() };
+            let before = unsafe { (*state).EntropyCount.load(Ordering::Acquire) };
             for _ in 0..8 {
                 thread::yield_now();
             }
             // SAFETY: as above.
-            let after = unsafe { (&raw const (*state).EntropyCount).read() };
+            let after = unsafe { (*state).EntropyCount.load(Ordering::Acquire) };
             if before != after {
                 fx.init_saw_record_race.store(true, Ordering::Release);
             }

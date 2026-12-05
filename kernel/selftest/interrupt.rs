@@ -97,9 +97,8 @@ impl<'a> Served<'a> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         self.irql
             .store(u32::from(KeGetCurrentIrql()), Ordering::Relaxed);
-        // SAFETY: per the contract; the lock word is read atomically.
-        let lock = unsafe { AtomicUsize::from_ptr((*interrupt).ActualLock) };
-        if lock.load(Ordering::Relaxed) == 0 {
+        // SAFETY: per the contract; `KSPIN_LOCK` is `AtomicUsize`.
+        if unsafe { (*(*interrupt).ActualLock).load(Ordering::Relaxed) } == 0 {
             self.unlocked.fetch_add(1, Ordering::Relaxed);
         }
         self.processor
@@ -406,9 +405,8 @@ unsafe extern "C" fn synchronized(context: *mut c_void) -> u8 {
     s.irql
         .store(u32::from(KeGetCurrentIrql()), Ordering::Relaxed);
     // SAFETY: the driver's lock, read atomically.
-    let lock = unsafe { AtomicUsize::from_ptr(s.lock.cast_mut()) };
     s.locked.store(
-        u32::from(lock.load(Ordering::Relaxed) != 0),
+        u32::from(unsafe { (*s.lock).load(Ordering::Relaxed) } != 0),
         Ordering::Relaxed,
     );
     let before = s.served.calls();
@@ -428,7 +426,7 @@ fn synchronize(source: &InterruptTestSource) -> Result<u8, &'static str> {
         .map_err(|_| "the line was not translated")?;
     let synchronize_irql = translated.level + 1;
     let served = Served::new(Some(source), true);
-    let mut lock: KSPIN_LOCK = 0;
+    let mut lock: KSPIN_LOCK = KSPIN_LOCK::new(0);
     let lock = &raw mut lock;
     let check = || {
         let interrupt = connect_fully(translated, synchronize_irql, true, &served, lock)

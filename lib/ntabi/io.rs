@@ -146,8 +146,10 @@ pub const OSVERSIONINFO_SIZE: u32 = 276;
 pub struct KDEVICE_QUEUE {
     pub Type: i16,
     pub Size: i16,
+    /// Plain under `Lock`.
     pub DeviceListHead: LIST_ENTRY,
-    pub Lock: usize,
+    pub Lock: crate::ke::KSPIN_LOCK,
+    /// Plain under `Lock`.
     pub Busy: u64,
 }
 

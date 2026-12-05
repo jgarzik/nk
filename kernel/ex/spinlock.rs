@@ -424,7 +424,7 @@ pub fn self_test() -> Result<(), &'static str> {
         }
 
         // A doubly linked list under a spin lock.
-        let mut guard: KSPIN_LOCK = 0;
+        let mut guard: KSPIN_LOCK = KSPIN_LOCK::new(0);
         let guard = &raw mut guard;
         let mut head = core::mem::zeroed::<LIST_ENTRY>();
         let mut entries = core::mem::zeroed::<[LIST_ENTRY; 3]>();
@@ -453,7 +453,7 @@ pub fn self_test() -> Result<(), &'static str> {
         if !empty.is_null() || ExInterlockedRemoveHeadList(head, guard) != a {
             return Err("an insert at the tail of an empty list did not return null");
         }
-        if guard.read() != 0 || irql::current() != level {
+        if (*guard).load(Ordering::Relaxed) != 0 || irql::current() != level {
             return Err("an interlocked list routine left its lock held or the IRQL raised");
         }
 

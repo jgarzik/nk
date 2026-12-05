@@ -115,7 +115,7 @@ impl Table {
             expiry: UnsafeCell::new(KDPC {
                 Type: nk_ntabi::ke::DPC_OBJECT,
                 Importance: nk_ntabi::ke::MEDIUM_IMPORTANCE,
-                Number: 0,
+                Number: core::sync::atomic::AtomicU16::new(0),
                 DpcListEntry: nk_ntabi::ke::SINGLE_LIST_ENTRY {
                     Next: core::ptr::null_mut(),
                 },
@@ -124,7 +124,7 @@ impl Table {
                 DeferredContext: core::ptr::null_mut(),
                 SystemArgument1: core::ptr::null_mut(),
                 SystemArgument2: core::ptr::null_mut(),
-                DpcData: core::ptr::null_mut(),
+                DpcData: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             }),
         }
     }
@@ -155,15 +155,8 @@ unsafe fn due_of(link: *mut ListEntry) -> u64 {
 /// # Safety
 /// `timer` points to a live `KTIMER`.
 unsafe fn misc_flags<'a>(timer: *mut KTIMER) -> &'a AtomicU8 {
-    // SAFETY: per the contract.
-    unsafe { AtomicU8::from_ptr(&raw mut (*timer).Header.TimerMiscFlags) }
-}
-
-/// # Safety
-/// `timer` points to a live `KTIMER`.
-unsafe fn signal<'a>(timer: *mut KTIMER) -> &'a AtomicI32 {
-    // SAFETY: per the contract.
-    unsafe { AtomicI32::from_ptr(&raw mut (*timer).Header.SignalState) }
+    // SAFETY: per the contract; `TimerMiscFlags` is `AtomicU8`.
+    unsafe { &(*timer).Header.TimerMiscFlags }
 }
 
 /// Take a timer's own lock.
@@ -312,9 +305,9 @@ unsafe extern "C" fn expire(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mu
             // pointer was read while the timer was listed.
             unsafe {
                 let woken = {
-                    let _lock = lock(expired);
+                    let timer_lock = lock(expired);
                     if finish_in_flight_expiry(misc_flags(expired)) {
-                        signal(expired).store(1, Ordering::Release);
+                        timer_lock.set_signal_state(1);
                         let woken = object::satisfy(&raw mut (*expired).Header);
                         fire(timer_dpc);
                         woken
@@ -384,11 +377,11 @@ pub unsafe extern "C" fn KeInitializeTimerEx(timer: *mut KTIMER, timer_type: u32
         object::init_wait_list(&raw mut (*timer).Header);
         timer.write(KTIMER {
             Header: DISPATCHER_HEADER {
-                Type: kind,
+                Type: AtomicU8::new(kind),
                 TimerControlFlags: 0,
                 Hand: 0,
-                TimerMiscFlags: 0,
-                SignalState: 0,
+                TimerMiscFlags: AtomicU8::new(0),
+                SignalState: AtomicI32::new(0),
                 WaitListHead: LIST_ENTRY {
                     Flink: waiters,
                     Blink: waiters,
@@ -452,7 +445,7 @@ pub unsafe extern "C" fn KeSetTimerEx(
         // to write.
         (&raw mut (*timer).Dpc).write(timer_dpc);
         (&raw mut (*timer).Period).write(nk_ke::wait::period_ms(period));
-        signal(timer).store(0, Ordering::Release);
+        timer_lock.set_signal_state(0);
 
         let now = time::interrupt_time();
         let due = nk_ke::wait::timer_due(due_time, now, time::boot_time());
@@ -461,7 +454,7 @@ pub unsafe extern "C" fn KeSetTimerEx(
             insert(table, &mut table.buckets.lock(), timer, due);
         } else {
             // Already due: it fires here and now.
-            signal(timer).store(1, Ordering::Release);
+            timer_lock.set_signal_state(1);
             let woken = object::satisfy(&raw mut (*timer).Header);
             if period > 0 {
                 let next = now + period as u64 * 10_000;
@@ -577,7 +570,7 @@ pub unsafe extern "C" fn KeCancelTimer(timer: *mut KTIMER) -> u8 {
 /// `timer` is a live `KTIMER`.
 pub unsafe extern "C" fn KeReadStateTimer(timer: *mut KTIMER) -> u8 {
     // SAFETY: per the contract.
-    u8::from(unsafe { signal(timer) }.load(Ordering::Acquire) != 0)
+    u8::from(unsafe { object::read_signal(&raw const (*timer).Header) } != 0)
 }
 
 // ---- tests --------------------------------------------------------------

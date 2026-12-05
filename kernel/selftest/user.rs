@@ -4457,9 +4457,7 @@ fn run_win32_cmd(r: &mut Report, info: &BootInfo) {
     };
     // SAFETY: `ok_ev` is a live `KEVENT`.
     let all_ok = unsafe {
-        crate::ke::object::signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>())
-            .load(core::sync::atomic::Ordering::Acquire)
-            > 0
+        crate::ke::object::read_signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>()) > 0
     };
     // SAFETY: release our references to both events.
     unsafe {
@@ -4596,9 +4594,7 @@ fn run_win32_gui(r: &mut Report, info: &BootInfo) {
     };
     // SAFETY: `ok_ev` is a live `KEVENT`.
     let all_ok = unsafe {
-        crate::ke::object::signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>())
-            .load(core::sync::atomic::Ordering::Acquire)
-            > 0
+        crate::ke::object::read_signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>()) > 0
     };
     // SAFETY: release our references to both events.
     unsafe {
@@ -4768,9 +4764,7 @@ fn run_win32_console(r: &mut Report, info: &BootInfo) {
     };
     // SAFETY: `ok_ev` is a live `KEVENT`.
     let all_ok = unsafe {
-        crate::ke::object::signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>())
-            .load(core::sync::atomic::Ordering::Acquire)
-            > 0
+        crate::ke::object::read_signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>()) > 0
     };
     // SAFETY: release our references to both events.
     unsafe {
@@ -4959,9 +4953,7 @@ fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
     };
     // SAFETY: `ok_ev` is a live `KEVENT`.
     let all_ok = unsafe {
-        crate::ke::object::signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>())
-            .load(core::sync::atomic::Ordering::Acquire)
-            > 0
+        crate::ke::object::read_signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>()) > 0
     };
     // SAFETY: release our references to created events.
     unsafe {

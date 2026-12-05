@@ -23,17 +23,31 @@ use nk_ntabi::ke::{
 /// # Safety
 /// `object` points to a live dispatcher object.
 unsafe fn type_byte<'a>(object: *mut DISPATCHER_HEADER) -> &'a AtomicU8 {
-    // SAFETY: per the contract.
-    unsafe { AtomicU8::from_ptr(&raw mut (*object).Type) }
+    // SAFETY: per the contract; `DISPATCHER_HEADER.Type` is `AtomicU8`.
+    unsafe { &(*object).Type }
 }
 
-/// The object's signal state.
+/// The object's signal state (internal to `ke::object`; external writers must
+/// go through [`ObjectLock`] methods and lockless readers through
+/// [`read_signal`]).
 ///
 /// # Safety
 /// `object` points to a live dispatcher object.
-pub unsafe fn signal<'a>(object: *mut DISPATCHER_HEADER) -> &'a AtomicI32 {
-    // SAFETY: per the contract.
-    unsafe { AtomicI32::from_ptr(&raw mut (*object).SignalState) }
+unsafe fn signal<'a>(object: *mut DISPATCHER_HEADER) -> &'a AtomicI32 {
+    // SAFETY: per the contract; `DISPATCHER_HEADER.SignalState` is `AtomicI32`.
+    unsafe { &(*object).SignalState }
+}
+
+/// Lockless foreign-reader peek of a dispatcher object's `SignalState`
+/// (`KeReadStateEvent`, `KeReadStateMutant`, `KeReadStateSemaphore`, etc.).
+///
+/// # Safety
+/// `object` points to a live dispatcher object.
+#[inline]
+pub unsafe fn read_signal(object: *const DISPATCHER_HEADER) -> i32 {
+    // SAFETY: per the contract; `SignalState` is `AtomicI32`, pairing with
+    // `Ordering::Release` updates under `ObjectLock`.
+    unsafe { (*object).SignalState.load(Ordering::Acquire) }
 }
 
 /// `KWAIT_BLOCK.WaitType`: the block is part of a wait for all.
@@ -89,6 +103,50 @@ impl ObjectLock {
             sorted_prev: Some(prev_id),
         }
     }
+
+    /// Read this locked object's `SignalState`.
+    #[inline]
+    pub fn signal_state(&self) -> i32 {
+        // SAFETY: `self.object` stays live for the duration of `self`, and
+        // `self` holds `OBJECT_LOCK`.
+        unsafe { (*self.object).SignalState.load(Ordering::Relaxed) }
+    }
+
+    /// Replace this locked object's `SignalState` with `value`, returning the
+    /// previous state. Uses `Ordering::Release` so lockless readers via
+    /// [`read_signal`] observe prior writes.
+    #[inline]
+    pub fn set_signal_state(&self, value: i32) -> i32 {
+        // SAFETY: `self.object` stays live for the duration of `self`, and
+        // `self` holds `OBJECT_LOCK`.
+        unsafe { (*self.object).SignalState.swap(value, Ordering::Release) }
+    }
+
+    /// Add `delta` to this locked object's `SignalState`, returning the
+    /// previous state.
+    #[inline]
+    pub fn add_signal_state(&self, delta: i32) -> i32 {
+        // SAFETY: `self.object` stays live for the duration of `self`, and
+        // `self` holds `OBJECT_LOCK`.
+        unsafe {
+            (*self.object)
+                .SignalState
+                .fetch_add(delta, Ordering::Release)
+        }
+    }
+
+    /// Subtract `delta` from this locked object's `SignalState`, returning the
+    /// previous state.
+    #[inline]
+    pub fn sub_signal_state(&self, delta: i32) -> i32 {
+        // SAFETY: `self.object` stays live for the duration of `self`, and
+        // `self` holds `OBJECT_LOCK`.
+        unsafe {
+            (*self.object)
+                .SignalState
+                .fetch_sub(delta, Ordering::Release)
+        }
+    }
 }
 
 impl Drop for ObjectLock {
@@ -125,7 +183,9 @@ pub unsafe fn available(object: *mut DISPATCHER_HEADER, thread: *mut thread::Thr
         let k = kind(object);
         if k == nk_ntabi::ke::QUEUE_OBJECT {
             let q = object.cast::<nk_ntabi::ke::KQUEUE>();
-            let rundown = ((*q).Header.TimerMiscFlags & super::queue::QUEUE_RUNDOWN) != 0;
+            let rundown = ((*q).Header.TimerMiscFlags.load(Ordering::Relaxed)
+                & super::queue::QUEUE_RUNDOWN)
+                != 0;
             return rundown
                 || (signal(object).load(Ordering::Relaxed) > 0
                     && (*q).CurrentCount < (*q).MaximumCount);

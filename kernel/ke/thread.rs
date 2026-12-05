@@ -2421,8 +2421,8 @@ fn after_switch() {
             // `deleted` waits for the lock, so the block outlives this
             // hold of it.
             let (woken, buried) = {
-                let _lock = super::object::ObjectLock::take(header);
-                super::object::signal(header).store(1, Ordering::Release);
+                let lock = super::object::ObjectLock::take(header);
+                lock.set_signal_state(1);
                 let woken = super::object::satisfy(header);
                 let buried = ob::object::dereference_unless_last(previous.cast());
                 if buried && counted {

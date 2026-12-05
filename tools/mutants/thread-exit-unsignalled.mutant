@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: scenario
 file: kernel/ke/thread.rs
-remove:                 super::object::signal(header).store(1, Ordering::Release);
+remove:                 lock.set_signal_state(1);

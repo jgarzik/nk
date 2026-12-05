@@ -4,4 +4,5 @@
 scenario: aarch64
 fails: ex.timer.wait
 file: kernel/ex/timer.rs
-remove:             (&raw mut (*timer).timer.Header.Type).write(TIMER_SYNCHRONIZATION_OBJECT);
+replace:         if !kind.notification {
+with:         if false {

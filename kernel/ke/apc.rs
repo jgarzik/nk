@@ -92,8 +92,8 @@ fn user_queue(thread: *mut thread::Thread) -> *mut LIST_ENTRY {
 /// # Safety
 /// `thread` is a live thread.
 unsafe fn user_pending_slot<'a>(thread: *mut thread::Thread) -> &'a AtomicU8 {
-    // SAFETY: per the contract: a byte of the thread's block.
-    unsafe { AtomicU8::from_ptr(&raw mut (*apc_state(thread, 0)).UserApcPendingAll) }
+    // SAFETY: per the contract: `UserApcPendingAll` is `AtomicU8`.
+    unsafe { &(*apc_state(thread, 0)).UserApcPendingAll }
 }
 
 /// Whether the running thread has a user-mode APC marked pending for delivery
@@ -215,16 +215,15 @@ pub fn pop_user_apc() -> Option<(u64, u64, u64, u64)> {
 /// # Safety
 /// `thread` is a live thread.
 unsafe fn pending<'a>(thread: *mut thread::Thread) -> &'a AtomicU8 {
-    // SAFETY: per the contract: a byte of the thread's block that other
-    // processors set.
-    unsafe { AtomicU8::from_ptr(&raw mut (*apc_state(thread, 0)).KernelApcPending) }
+    // SAFETY: per the contract: `KernelApcPending` is `AtomicU8`.
+    unsafe { &(*apc_state(thread, 0)).KernelApcPending }
 }
 
 /// # Safety
 /// `thread` is a live thread.
 unsafe fn in_progress<'a>(thread: *mut thread::Thread) -> &'a AtomicU8 {
-    // SAFETY: as in `pending`.
-    unsafe { AtomicU8::from_ptr(&raw mut (*apc_state(thread, 0)).InProgressFlags) }
+    // SAFETY: as in `pending`; `InProgressFlags` is `AtomicU8`.
+    unsafe { &(*apc_state(thread, 0)).InProgressFlags }
 }
 
 /// `KernelApcDisable`.
