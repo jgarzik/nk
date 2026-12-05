@@ -1494,9 +1494,21 @@ mod embedded_tests {
             let _ = interrupt_for_user_apc(me);
             let non_alert_unclaimed = reg.status().is_none();
 
+            // If another waker already claimed the wait register before
+            // `alertable_wait_over`, `interrupt_for_user_apc` loses the claim
+            // race and must NOT spuriously set `UserApcPendingAll`.
+            let _ = alertable_wait_begins(me, nk_ntabi::io::USER_MODE);
+            let _ = reg.claim(0);
+            let _ = interrupt_for_user_apc(me);
+            let lost_race_not_pending = !crate::ke::apc::user_pending();
+            alertable_wait_over(me);
+            reg.finish();
+
+            reg.begin();
             let _ = alertable_wait_begins(me, nk_ntabi::io::USER_MODE);
             let _ = interrupt_for_user_apc(me);
-            let user_alert_claimed = reg.status() == Some(nk_ntabi::status::STATUS_USER_APC as u32);
+            let user_alert_claimed = reg.status() == Some(nk_ntabi::status::STATUS_USER_APC as u32)
+                && crate::ke::apc::user_pending();
             alertable_wait_over(me);
             reg.finish();
 
@@ -1523,6 +1535,7 @@ mod embedded_tests {
                     && empty_unclaimed
                     && kern_alert_unclaimed
                     && non_alert_unclaimed
+                    && lost_race_not_pending
                     && user_alert_claimed
                     && removed_unclaimed,
             )

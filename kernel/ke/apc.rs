@@ -117,8 +117,9 @@ pub fn user_queue_empty() -> bool {
 }
 
 /// Under `target`'s `apc_lock` (`Rank::Apc`), verify that `target`'s active
-/// user-mode APC queue is non-empty; if so, mark `UserApcPendingAll` and claim
-/// `target`'s wait register with `STATUS_USER_APC` before releasing `apc_lock`.
+/// user-mode APC queue is non-empty; if so, try to claim `target`'s wait
+/// register with `STATUS_USER_APC` and mark `UserApcPendingAll` only if the
+/// claim wins before releasing `apc_lock`.
 ///
 /// # Safety
 /// `target` is a live `Thread`; caller holds `target`'s `ObjectLock`
@@ -132,8 +133,11 @@ pub(super) unsafe fn claim_user_apc_wait(target: *mut thread::Thread) -> Option<
         if empty(user_queue(target)) {
             return None;
         }
-        user_pending_slot(target).fetch_or(1, Ordering::Release);
-        thread::wait_register(target).claim(nk_ntabi::status::STATUS_USER_APC as u32)
+        let claimed = thread::wait_register(target).claim(nk_ntabi::status::STATUS_USER_APC as u32);
+        if claimed.is_some() {
+            user_pending_slot(target).fetch_or(1, Ordering::Release);
+        }
+        claimed
     }
 }
 
