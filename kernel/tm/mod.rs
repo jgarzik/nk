@@ -11,11 +11,8 @@ use crate::ke::{self, Rank, SpinLock};
 use crate::ob::{handle, object};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::sync::atomic::{
-    AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
-};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use nk_ntabi::etw::GUID;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
@@ -658,39 +655,22 @@ const DEFAULT_USER_FREEZE_TICKS: u64 = 60 * 10_000_000;
 /// Active KTM freeze holds.
 static FREEZERS: SpinLock<Vec<FreezeHold>> = SpinLock::new(Rank::TmFreeze, Vec::new());
 
-/// Static `NotificationEvent` woken when `FREEZERS` becomes empty (zero pool
-/// allocation on first freeze).
-struct FreezeEventCell(UnsafeCell<KEVENT>);
-// SAFETY: initialized once under `FREEZE_EVENT_STATE` before any waiter or
-// signaler touches it; dispatcher header operations synchronize internally.
-unsafe impl Sync for FreezeEventCell {}
+/// Global `NotificationEvent` woken when `FREEZERS` becomes empty, initialized
+/// once during boot by [`init`] so freezing never allocates from the pool.
+static FREEZE_EVENT: nk_ke::BootOnce<object::ObRef<KEVENT>> = nk_ke::BootOnce::new();
 
-static FREEZE_EVENT_CELL: FreezeEventCell = FreezeEventCell(UnsafeCell::new(
-    // SAFETY: `KEVENT` is a `#[repr(C)]` POD struct initialized via `KeInitializeEvent` before use.
-    unsafe { core::mem::zeroed() },
-));
-/// 0 = uninitialized, 1 = initializing, 2 = initialized.
-static FREEZE_EVENT_STATE: AtomicU8 = AtomicU8::new(0);
+/// Initialize KTM's global freeze notification event (initially signaled).
+pub fn init() -> Result<(), &'static str> {
+    let ev = crate::ob::create_notification_event_ref()
+        .ok_or("cannot allocate KTM freeze notification event")?;
+    crate::ob::event::signal_event_ref(&ev);
+    let _ = FREEZE_EVENT.try_init(ev);
+    Ok(())
+}
 
-/// Return the global KTM freeze notification event, initializing it once.
+/// Return the global KTM freeze notification event.
 fn freeze_event() -> *mut KEVENT {
-    if FREEZE_EVENT_STATE.load(Ordering::Acquire) == 2 {
-        return FREEZE_EVENT_CELL.0.get();
-    }
-    if FREEZE_EVENT_STATE
-        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        let ev = FREEZE_EVENT_CELL.0.get();
-        // SAFETY: exclusive initializer; `NotificationEvent` (0), initially signaled (1).
-        unsafe { ke::wait::KeInitializeEvent(ev, 0, 1) };
-        FREEZE_EVENT_STATE.store(2, Ordering::Release);
-        return ev;
-    }
-    while FREEZE_EVENT_STATE.load(Ordering::Acquire) != 2 {
-        core::hint::spin_loop();
-    }
-    FREEZE_EVENT_CELL.0.get()
+    FREEZE_EVENT.get().as_ptr()
 }
 
 /// Prune expired freeze holds and return the earliest remaining expiry deadline
@@ -799,10 +779,8 @@ pub fn on_process_exit(pid: usize) {
         }
         had && empty
     };
-    if became_empty && FREEZE_EVENT_STATE.load(Ordering::Acquire) == 2 {
-        let ev = FREEZE_EVENT_CELL.0.get();
-        // SAFETY: `ev` is initialized and permanently live `NotificationEvent`.
-        unsafe { ke::wait::KeSetEvent(ev, 0, 0) };
+    if became_empty && let Some(ev) = FREEZE_EVENT.try_get() {
+        crate::ob::event::signal_event_ref(ev);
     }
 }
 

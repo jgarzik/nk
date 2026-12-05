@@ -1,7 +1,8 @@
 //! Extended processor state (x87, SSE, AVX via XSAVE/XRSTOR with FXSAVE fallback)
 //! and CPUID feature discovery for `KUSER_SHARED_DATA`.
 
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
+use nk_ke::BootOnce;
 use nk_ntabi::ke::{
     SHARED_PROCESSOR_FEATURES, SHARED_XSTATE, XSTATE_MASK_AVX, XSTATE_MASK_LEGACY, pf,
 };
@@ -25,18 +26,39 @@ const FEAT_SMEP: u8 = 1 << 1;
 const FEAT_XSAVE: u8 = 1 << 2;
 const FEAT_XSAVEOPT: u8 = 1 << 3;
 
-static ENABLED_MASK: AtomicU64 = AtomicU64::new(XSTATE_MASK_LEGACY);
-static AREA_SIZE: AtomicUsize = AtomicUsize::new(512);
-static AVX_OFFSET: AtomicU32 = AtomicU32::new(0);
-static AVX_SIZE: AtomicU32 = AtomicU32::new(0);
-static MXCSR_MASK: AtomicU32 = AtomicU32::new(0xFFBF);
+/// Immutable CPU XSAVE/CPUID capability record discovered once on the BSP
+/// during `detect_and_enable(true)`.
+#[derive(Clone, Copy)]
+struct XStateCaps {
+    enabled_mask: u64,
+    area_size: usize,
+    avx_offset: u32,
+    avx_size: u32,
+    mxcsr_mask: u32,
+    pf_mask: u64,
+}
+
+const DEFAULT_CAPS: XStateCaps = XStateCaps {
+    enabled_mask: XSTATE_MASK_LEGACY,
+    area_size: 512,
+    avx_offset: 0,
+    avx_size: 0,
+    mxcsr_mask: 0xFFBF,
+    pf_mask: 0,
+};
+
+static XSTATE_CAPS: BootOnce<XStateCaps> = BootOnce::new();
+
+#[inline]
+fn caps() -> &'static XStateCaps {
+    XSTATE_CAPS.try_get().unwrap_or(&DEFAULT_CAPS)
+}
+
 /// Packed CPU feature flags: bit 0 (`FEAT_SMAP`) is tested directly from
 /// assembly entry stubs and user-copy leaves before executing `stac`/`clac`
 /// so CPUs without SMAP never `#UD`.
 #[unsafe(no_mangle)]
 pub static NK_SMAP_ENABLED: AtomicU8 = AtomicU8::new(0);
-/// Bitmask of `PF_*` indices supported on this processor (all indices < 64).
-static PF_MASK: AtomicU64 = AtomicU64::new(0);
 
 fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     let (eax, ecx, edx): (u32, u32, u32);
@@ -109,12 +131,12 @@ pub fn detect_and_enable(is_bsp: bool) {
     if !is_bsp {
         if use_xsave() {
             enable_cr4_osxsave();
-            write_xcr0(ENABLED_MASK.load(Ordering::Acquire));
+            write_xcr0(enabled_mask());
         }
         return;
     }
 
-    MXCSR_MASK.store(probe_mxcsr_mask(), Ordering::Release);
+    let mxcsr_mask = probe_mxcsr_mask();
 
     let (max_leaf, _, _, _) = cpuid(0, 0);
     let (_, _, ecx1, edx1) = cpuid(1, 0);
@@ -177,27 +199,6 @@ pub fn detect_and_enable(is_bsp: bool) {
         }
     }
 
-    // Publish feature parameters before `NK_SMAP_ENABLED` (`Release`) so APs
-    // loading `NK_SMAP_ENABLED` (`Acquire`) observe initialized mask/size/offset.
-    ENABLED_MASK.store(enabled_mask, Ordering::Relaxed);
-    AREA_SIZE.store(area_size, Ordering::Relaxed);
-    AVX_OFFSET.store(avx_offset, Ordering::Relaxed);
-    AVX_SIZE.store(avx_size, Ordering::Relaxed);
-    let mut feat = 0u8;
-    if smap {
-        feat |= FEAT_SMAP;
-    }
-    if smep {
-        feat |= FEAT_SMEP;
-    }
-    if use_xsave {
-        feat |= FEAT_XSAVE;
-    }
-    if use_xsaveopt {
-        feat |= FEAT_XSAVEOPT;
-    }
-    NK_SMAP_ENABLED.store(feat, Ordering::Release);
-
     let mut pf_mask = 0u64;
     let mut set_pf = |idx: usize, cond: bool| {
         if cond {
@@ -219,7 +220,31 @@ pub fn detect_and_enable(is_bsp: bool) {
     let avx_active = (enabled_mask & XSTATE_MASK_AVX) != 0;
     set_pf(pf::AVX_INSTRUCTIONS_AVAILABLE, avx_active);
     set_pf(pf::AVX2_INSTRUCTIONS_AVAILABLE, avx_active && cpu_avx2);
-    PF_MASK.store(pf_mask, Ordering::Release);
+
+    // Publish full capability record before `NK_SMAP_ENABLED` (`Release`) so
+    // APs and assembly stubs observe consistent capabilities.
+    XSTATE_CAPS.init(XStateCaps {
+        enabled_mask,
+        area_size,
+        avx_offset,
+        avx_size,
+        mxcsr_mask,
+        pf_mask,
+    });
+    let mut feat = 0u8;
+    if smap {
+        feat |= FEAT_SMAP;
+    }
+    if smep {
+        feat |= FEAT_SMEP;
+    }
+    if use_xsave {
+        feat |= FEAT_XSAVE;
+    }
+    if use_xsaveopt {
+        feat |= FEAT_XSAVEOPT;
+    }
+    NK_SMAP_ENABLED.store(feat, Ordering::Release);
 }
 
 /// Whether the CPU supports Supervisor Mode Execution Prevention (`CR4.SMEP`).
@@ -234,12 +259,12 @@ pub fn has_smap() -> bool {
 
 /// Bitmask of enabled XState features (`0x3` legacy, `0x7` with AVX).
 pub fn enabled_mask() -> u64 {
-    ENABLED_MASK.load(Ordering::Acquire)
+    caps().enabled_mask
 }
 
 /// Byte size of the active XSAVE/FXSAVE save area.
 pub fn area_size() -> usize {
-    AREA_SIZE.load(Ordering::Acquire)
+    caps().area_size
 }
 
 /// Whether hardware `XSAVE`/`XRSTOR` is active (else `FXSAVE`/`FXRSTOR`).
@@ -263,9 +288,7 @@ pub unsafe fn init_area(area: *mut u8) {
         core::ptr::write_bytes(area, 0, MAX_AREA_SIZE);
         area.cast::<u16>().write(INITIAL_FPCSR);
         area.add(0x18).cast::<u32>().write(INITIAL_MXCSR);
-        area.add(0x1C)
-            .cast::<u32>()
-            .write(MXCSR_MASK.load(Ordering::Acquire));
+        area.add(0x1C).cast::<u32>().write(caps().mxcsr_mask);
         if use_xsave() {
             // Mark legacy x87 + SSE present so XRSTOR loads our FCW/MXCSR and
             // zeroes any enabled extended components (e.g. AVX YMMH).
@@ -349,7 +372,7 @@ pub unsafe fn restore_mask(area: *mut u8, mask: u64) {
 /// # Safety
 /// `page` points to the mapped `KUSER_SHARED_DATA` page.
 pub unsafe fn write_kusd_features(page: *mut u8) {
-    let mask = PF_MASK.load(Ordering::Acquire);
+    let mask = caps().pf_mask;
     // SAFETY: per the contract; `SHARED_PROCESSOR_FEATURES + 64 <= 4096`.
     unsafe {
         let base = page.add(SHARED_PROCESSOR_FEATURES);
@@ -390,8 +413,8 @@ pub unsafe fn write_kusd_xstate(page: *mut u8) {
     };
     cfg.AllFeatures[1] = 256;
     if (enabled & XSTATE_MASK_AVX) != 0 {
-        let off = AVX_OFFSET.load(Ordering::Acquire);
-        let sz = AVX_SIZE.load(Ordering::Acquire);
+        let off = caps().avx_offset;
+        let sz = caps().avx_size;
         cfg.Features[2] = XSTATE_FEATURE {
             Offset: off,
             Size: sz,

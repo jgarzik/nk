@@ -206,7 +206,7 @@ pub fn init_framebuffer() {
     let attached = CONSOLE.lock().attach_with_early_replay(boxed);
     match attached {
         Ok(()) => {
-            fbcon::mark_attached(base, total_pixels);
+            crate::testhooks::record_fbcon_attached(base.addr(), total_pixels);
             print(format_args!(
                 "kd: gop fbcon attached ({cols}x{rows}, mode={}, uart={})\n",
                 if normal_enabled {

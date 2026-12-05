@@ -9,16 +9,12 @@
 #![allow(non_snake_case)]
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use nk_bootinfo::{BootInfo, Framebuffer};
+use nk_ke::BootOnce;
 use nk_ntabi::status::*;
 
-static FB_PHYS: AtomicU64 = AtomicU64::new(0);
-static FB_SIZE: AtomicU64 = AtomicU64::new(0);
-static FB_WIDTH: AtomicU32 = AtomicU32::new(0);
-static FB_HEIGHT: AtomicU32 = AtomicU32::new(0);
-static FB_STRIDE: AtomicU32 = AtomicU32::new(0);
-static FB_FORMAT: AtomicU32 = AtomicU32::new(0);
+static BOOT_FB: BootOnce<Framebuffer> = BootOnce::new();
 
 /// Whether the display driver (`dxgkrnl` / `BasicDisplay`) has claimed
 /// ownership of the boot framebuffer.
@@ -30,12 +26,7 @@ pub fn init(info: &BootInfo) {
     if let Some(valid) =
         Framebuffer::validate(fb.phys, fb.size, fb.width, fb.height, fb.stride, fb.format)
     {
-        FB_PHYS.store(valid.phys, Ordering::Relaxed);
-        FB_SIZE.store(valid.size, Ordering::Relaxed);
-        FB_WIDTH.store(valid.width, Ordering::Relaxed);
-        FB_HEIGHT.store(valid.height, Ordering::Relaxed);
-        FB_STRIDE.store(valid.stride, Ordering::Relaxed);
-        FB_FORMAT.store(valid.format, Ordering::Release);
+        let _ = BOOT_FB.try_init(valid);
         kprintln!(
             "bootgfx: GOP {}x{} stride={} fmt={} phys={:#x} size={:#x}",
             valid.width,
@@ -50,19 +41,7 @@ pub fn init(info: &BootInfo) {
 
 /// Active linear boot framebuffer, or `None` on headless boots.
 pub fn framebuffer() -> Option<Framebuffer> {
-    let format = FB_FORMAT.load(Ordering::Acquire);
-    if format == Framebuffer::PIXEL_FORMAT_UNKNOWN {
-        return None;
-    }
-    let fb = Framebuffer {
-        phys: FB_PHYS.load(Ordering::Relaxed),
-        size: FB_SIZE.load(Ordering::Relaxed),
-        width: FB_WIDTH.load(Ordering::Relaxed),
-        height: FB_HEIGHT.load(Ordering::Relaxed),
-        stride: FB_STRIDE.load(Ordering::Relaxed),
-        format,
-    };
-    fb.is_present().then_some(fb)
+    BOOT_FB.try_get().copied().filter(Framebuffer::is_present)
 }
 
 /// True once a display driver (`dxgkrnl.sys`) has claimed ownership of the

@@ -9,7 +9,6 @@
 
 use crate::ex::bootgfx;
 use crate::kd;
-use crate::kd::fbcon;
 use crate::test::{Group, Report};
 use crate::testhooks;
 use nk_bootinfo::BootInfo;
@@ -40,7 +39,7 @@ fn run(r: &mut Report, _info: &BootInfo) {
     let bg = pack_pixel(fb.format, NORMAL_BG.0, NORMAL_BG.1, NORMAL_BG.2);
 
     // 1. Verify GOP sink attached and rendered real foreground + background pixels.
-    if !fbcon::is_attached() {
+    if !crate::testhooks::fbcon_is_attached() {
         r.fail(
             "fbcon.render",
             format_args!("GOP framebuffer console sink was not attached"),

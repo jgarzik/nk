@@ -1143,6 +1143,38 @@ impl<T> BootOnce<T> {
         self.try_get().expect("BootOnce read before initialization")
     }
 
+    /// Return `&T`, initializing once with `init` on first call (spinning if
+    /// another caller is concurrently initializing).
+    pub fn get_or_init(&self, init: impl FnOnce() -> T) -> &T {
+        if let Some(v) = self.try_get() {
+            return v;
+        }
+        if self
+            .state
+            .compare_exchange(
+                Self::UNINIT,
+                Self::INITING,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            let val = init();
+            // SAFETY: this thread exclusively won `UNINIT -> INITING`; no reader
+            // accesses `value` until `state` becomes `READY`.
+            unsafe { (*self.value.get()).write(val) };
+            self.state.store(Self::READY, Ordering::Release);
+            // SAFETY: `value` was just initialized and is immutable for `&self`.
+            return unsafe { (*self.value.get()).assume_init_ref() };
+        }
+        loop {
+            if let Some(v) = self.try_get() {
+                return v;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
     /// `true` once initialization has completed and been published.
     #[inline]
     pub fn is_initialized(&self) -> bool {
@@ -1871,6 +1903,24 @@ mod tests {
         assert!(bo.is_initialized());
         assert_eq!(bo.get(), &(1, 2));
         assert_eq!(bo.try_init((3, 4)), Err((3, 4)));
+
+        let lazy_bo: BootOnce<u64> = BootOnce::new();
+        let mut runs = 0u32;
+        assert_eq!(
+            *lazy_bo.get_or_init(|| {
+                runs += 1;
+                42
+            }),
+            42
+        );
+        assert_eq!(
+            *lazy_bo.get_or_init(|| {
+                runs += 1;
+                99
+            }),
+            42
+        );
+        assert_eq!(runs, 1);
 
         struct TestOwner;
         struct TestWitness;

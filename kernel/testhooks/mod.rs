@@ -33,6 +33,28 @@ pub fn minimal_user_process_state() -> alloc::boxed::Box<crate::ps::user::UserPr
     crate::ps::user::UserProcessState::minimal_for_test()
 }
 
+/// Permanent GOP framebuffer console VRAM mapping metadata recorded once when
+/// `FbSink` attaches (`(base_addr, total_pixels)`).
+static FBCON_MAPPED_VRAM: nk_ke::BootOnce<(usize, usize)> = nk_ke::BootOnce::new();
+
+/// Record that the GOP framebuffer console sink attached to `kd::CONSOLE`.
+pub fn record_fbcon_attached(base_addr: usize, total_pixels: usize) {
+    let _ = FBCON_MAPPED_VRAM.try_init((base_addr, total_pixels));
+}
+
+/// Whether the GOP framebuffer console sink is currently attached.
+pub fn fbcon_is_attached() -> bool {
+    FBCON_MAPPED_VRAM.is_initialized()
+}
+
+fn fbcon_mapped_vram() -> Option<(*mut u32, usize)> {
+    let &(base, total) = FBCON_MAPPED_VRAM.try_get()?;
+    if base == 0 || total == 0 {
+        return None;
+    }
+    Some((base as *mut u32, total))
+}
+
 /// Single-pass count of pixels within the top `scanlines` rows of the
 /// WC-mapped GOP framebuffer matching `pixel_a` and `pixel_b` (`selftest::fbcon`).
 pub fn fbcon_count_two_pixels(
@@ -41,7 +63,7 @@ pub fn fbcon_count_two_pixels(
     pixel_b: u32,
 ) -> Option<(usize, usize)> {
     let fb = crate::ex::bootgfx::framebuffer()?;
-    let (base, total) = crate::kd::fbcon::mapped_vram()?;
+    let (base, total) = fbcon_mapped_vram()?;
     let rows = scanlines.min(fb.height as usize);
     let width = fb.width as usize;
     let stride = fb.stride as usize;
@@ -72,7 +94,7 @@ pub fn fbcon_write_corner_sentinel(pixel: u32) -> bool {
     let Some(fb) = crate::ex::bootgfx::framebuffer() else {
         return false;
     };
-    let Some((base, total)) = crate::kd::fbcon::mapped_vram() else {
+    let Some((base, total)) = fbcon_mapped_vram() else {
         return false;
     };
     let idx = (fb.height as usize - 1) * (fb.stride as usize) + (fb.width as usize - 1);
@@ -88,7 +110,7 @@ pub fn fbcon_write_corner_sentinel(pixel: u32) -> bool {
 /// Read the bottom-right corner pixel of the mapped GOP framebuffer.
 pub fn fbcon_read_corner_pixel() -> Option<u32> {
     let fb = crate::ex::bootgfx::framebuffer()?;
-    let (base, total) = crate::kd::fbcon::mapped_vram()?;
+    let (base, total) = fbcon_mapped_vram()?;
     let idx = (fb.height as usize - 1) * (fb.stride as usize) + (fb.width as usize - 1);
     if idx >= total {
         return None;
@@ -101,7 +123,7 @@ pub fn fbcon_read_corner_pixel() -> Option<u32> {
 /// `selftest::fbcon` can verify scrolling actually updated VRAM pixels.
 pub fn fbcon_top_row_checksum() -> Option<u64> {
     let fb = crate::ex::bootgfx::framebuffer()?;
-    let (base, total) = crate::kd::fbcon::mapped_vram()?;
+    let (base, total) = fbcon_mapped_vram()?;
     let rows = nk_bootinfo::font8x16::GLYPH_HEIGHT.min(fb.height as usize);
     let width = fb.width as usize;
     let stride = fb.stride as usize;

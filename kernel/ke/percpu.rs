@@ -6,9 +6,18 @@ use super::dpc::Queue;
 use super::entropy::Timing;
 use super::thread::Dispatcher;
 use super::timer::Table;
+use crate::arch;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use nk_ke::{Held, IrqlStack};
+use core::sync::atomic::{AtomicU64, Ordering};
+use nk_ke::{Held, IrqlStack, OwnerCell, OwnerWitness};
+
+/// Owner witness tag for cells touched exclusively on the currently executing
+/// processor with local interrupts masked.
+pub struct ThisCpu;
+
+// SAFETY: `arch::InterruptsOff` masks local interrupts on the current CPU and
+// is `!Send`, preventing preemption, migration, and re-entrant ISR/DPC access.
+unsafe impl OwnerWitness<ThisCpu> for arch::InterruptsOff {}
 
 pub struct PerCpu {
     /// The spin locks this processor holds.
@@ -28,10 +37,10 @@ pub struct PerCpu {
     entropy: Timing,
     /// Number of live NK Rust RAII spinlock guards (`SpinLock::Guard` / `Ranked`)
     /// currently held on this processor.
-    nk_spin_guards: AtomicU32,
+    nk_spin_guards: OwnerCell<u32, ThisCpu>,
     /// Baseline of `nk_spin_guards` covered by the innermost enclosing SEH
     /// `Guard::Base` / `Guard::Undo` frame.
-    nk_spin_covered: AtomicU32,
+    nk_spin_covered: OwnerCell<u32, ThisCpu>,
 }
 
 // SAFETY: a processor only touches the non-atomic part of its own
@@ -49,8 +58,8 @@ impl PerCpu {
             timers: Table::new(),
             dispatcher: Dispatcher::new(),
             entropy: Timing::new(),
-            nk_spin_guards: AtomicU32::new(0),
-            nk_spin_covered: AtomicU32::new(0),
+            nk_spin_guards: OwnerCell::new(0),
+            nk_spin_covered: OwnerCell::new(0),
         }
     }
 
@@ -112,7 +121,9 @@ impl PerCpu {
     /// Record entry into an NK Rust RAII spinlock guard on this processor.
     #[inline]
     pub fn spin_guard_enter(&self) {
-        self.nk_spin_guards.fetch_add(1, Ordering::Relaxed);
+        let irq = arch::InterruptsOff::new();
+        debug_assert!(core::ptr::eq(self, arch::percpu()));
+        self.nk_spin_guards.update(&irq, |n| n + 1);
     }
 
     /// Record drop of an NK Rust RAII spinlock guard on this processor.
@@ -123,27 +134,36 @@ impl PerCpu {
     /// guard and lowers IRQL below `DISPATCH_LEVEL`.
     #[inline]
     pub fn spin_guard_leave(&self) {
-        let prev = self.nk_spin_guards.fetch_sub(1, Ordering::Relaxed);
+        let irq = arch::InterruptsOff::new();
+        debug_assert!(core::ptr::eq(self, arch::percpu()));
+        let prev = self.nk_spin_guards.get(&irq);
         debug_assert!(prev > 0, "PerCpu::nk_spin_guards underflow");
         let new_depth = prev.saturating_sub(1);
-        self.nk_spin_covered.fetch_min(new_depth, Ordering::Relaxed);
+        self.nk_spin_guards.set(&irq, new_depth);
+        self.nk_spin_covered.update(&irq, |c| c.min(new_depth));
     }
 
     /// Current count of live NK Rust RAII spinlock guards on this processor.
     #[inline]
     pub fn spin_guard_depth(&self) -> u32 {
-        self.nk_spin_guards.load(Ordering::Relaxed)
+        let irq = arch::InterruptsOff::new();
+        debug_assert!(core::ptr::eq(self, arch::percpu()));
+        self.nk_spin_guards.get(&irq)
     }
 
     /// Current SEH-covered spinlock guard baseline on this processor.
     #[inline]
     pub fn spin_guard_covered(&self) -> u32 {
-        self.nk_spin_covered.load(Ordering::Relaxed)
+        let irq = arch::InterruptsOff::new();
+        debug_assert!(core::ptr::eq(self, arch::percpu()));
+        self.nk_spin_covered.get(&irq)
     }
 
     /// Replace the SEH-covered spinlock guard baseline, returning the previous value.
     #[inline]
     pub fn swap_spin_guard_covered(&self, val: u32) -> u32 {
-        self.nk_spin_covered.swap(val, Ordering::Relaxed)
+        let irq = arch::InterruptsOff::new();
+        debug_assert!(core::ptr::eq(self, arch::percpu()));
+        self.nk_spin_covered.replace(&irq, val)
     }
 }

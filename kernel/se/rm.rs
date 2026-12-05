@@ -19,7 +19,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use nk_ke::BootOnce;
 use nk_ntabi::alpc::PORT_MESSAGE;
 use nk_ntabi::ex::EX_RUNDOWN_REF;
 use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJ_PERMANENT};
@@ -132,10 +132,10 @@ static LOGON_SESSIONS: SpinLock<LogonTable> = SpinLock::new(
 const MAX_RM_CLIENTS: usize = 64;
 
 /// Kernel handle to the permanent `\SeRmCommandPort` connection port.
-static RM_PORT_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static RM_PORT_HANDLE: BootOnce<usize> = BootOnce::new();
 
 /// Kernel handle to our client connection to `\SeLsaCommandPort` once open.
-static LSA_CLIENT_PORT: AtomicUsize = AtomicUsize::new(0);
+static LSA_CLIENT_PORT: BootOnce<usize> = BootOnce::new();
 
 /// Convert a [`LUID`] to its packed 64-bit key.
 #[inline]
@@ -346,7 +346,7 @@ pub fn init() -> Result<(), &'static str> {
     ) else {
         return Err("cannot create \\SeRmCommandPort");
     };
-    RM_PORT_HANDLE.store(port_h.as_usize(), Ordering::Release);
+    RM_PORT_HANDLE.init(port_h.as_usize());
 
     // 4. Spawn the kernel RM command server thread.
     let mut th_handle: *mut c_void = core::ptr::null_mut();
@@ -372,7 +372,7 @@ pub fn init() -> Result<(), &'static str> {
 /// Attempt to connect to `lsass.exe`'s `\SeLsaCommandPort` if it has been
 /// created and we have not yet connected.
 fn try_connect_lsa_port(rq: &crate::svc::capture::Requestor<'_>) {
-    if LSA_CLIENT_PORT.load(Ordering::Acquire) != 0 {
+    if LSA_CLIENT_PORT.is_initialized() {
         return;
     }
     let lsa_name_buf: Vec<u16> = "\\SeLsaCommandPort".encode_utf16().collect();
@@ -381,7 +381,7 @@ fn try_connect_lsa_port(rq: &crate::svc::capture::Requestor<'_>) {
             if crate::kd::trace_miss() {
                 kprintln!("se-rm: connect \\SeLsaCommandPort -> 0x0 h={client_h:?}");
             }
-            LSA_CLIENT_PORT.store(client_h.as_usize(), Ordering::Release);
+            let _ = LSA_CLIENT_PORT.try_init(client_h.as_usize());
         }
         Err(st) => {
             if crate::kd::trace_miss() {
@@ -397,7 +397,7 @@ fn try_connect_lsa_port(rq: &crate::svc::capture::Requestor<'_>) {
 /// # Safety
 /// Must be spawned by `se::rm::init` after `RM_PORT_HANDLE` is initialized.
 unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
-    let port_h = nk_ntabi::ob::Handle::from_usize(RM_PORT_HANDLE.load(Ordering::Acquire));
+    let port_h = nk_ntabi::ob::Handle::from_usize(*RM_PORT_HANDLE.get());
     // SAFETY: dedicated kernel-mode system thread servicing `\SeRmCommandPort`.
     let rq = unsafe { crate::svc::capture::Requestor::kernel() };
     let mut pending_reply: Option<(PORT_MESSAGE, Vec<u8>)> = None;

@@ -62,6 +62,9 @@ pub mod testhooks {
     pub fn capture_user_observer(_code: u32, _pc: u64, _info0: u64, _info1: u64) -> bool {
         false
     }
+
+    #[inline(always)]
+    pub fn record_fbcon_attached(_base_addr: usize, _total_pixels: usize) {}
 }
 #[cfg(not(feature = "selftest"))]
 mod test {
@@ -216,6 +219,9 @@ fn system_thread(info: usize) {
     }
     if let Err(why) = ob::init() {
         test::abort("ob", format_args!("{why}"));
+    }
+    if let Err(why) = tm::init() {
+        test::abort("tm", format_args!("{why}"));
     }
     etw::trace::init();
     mm::view::init_physical_memory_section();

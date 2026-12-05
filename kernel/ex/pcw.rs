@@ -16,12 +16,12 @@
 use super::extension::{self, PCW};
 use crate::ke::seh::{self, Guard};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU8, Ordering};
+use nk_ke::BootOnce;
 use nk_ntabi::status::*;
 
-/// What the registry said, once read: 0 not yet, 1 `pcw` not to start,
-/// 2 to start. Windows reads it once (`ExpPcwEnableState`).
-static STATE: AtomicU8 = AtomicU8::new(0);
+/// Cached status for disabled/unregistered `pcw` (`ExpPcwEnableState`):
+/// `STATUS_SUCCESS` when `Start != 0`, `STATUS_NOT_IMPLEMENTED` otherwise.
+static DISABLED_STATUS: BootOnce<NTSTATUS> = BootOnce::new();
 
 /// The routines of `pcw.sys`'s table, by place (`PCW_EXTENSION_DISPATCH`).
 const REGISTER: usize = 0;
@@ -36,8 +36,7 @@ pub fn host_notification(_event: u32) {}
 
 /// `ExpPcwDisabledStatus`.
 fn disabled_status() -> NTSTATUS {
-    let mut state = STATE.load(Ordering::Relaxed);
-    if state == 0 {
+    *DISABLED_STATUS.get_or_init(|| {
         let start =
             match crate::cm::read("Machine\\System\\CurrentControlSet\\Services\\pcw", "Start") {
                 Ok((_, data)) => data
@@ -45,14 +44,12 @@ fn disabled_status() -> NTSTATUS {
                     .map_or(0, |b| u32::from_le_bytes(*b)),
                 Err(_) => 0,
             };
-        state = if start != 0 { 1 } else { 2 };
-        STATE.store(state, Ordering::Relaxed);
-    }
-    if state == 2 {
-        STATUS_NOT_IMPLEMENTED
-    } else {
-        STATUS_SUCCESS
-    }
+        if start != 0 {
+            STATUS_SUCCESS
+        } else {
+            STATUS_NOT_IMPLEMENTED
+        }
+    })
 }
 
 /// Call routine `index` of `pcw.sys`'s table with `args`, under the
