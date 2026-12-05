@@ -234,23 +234,117 @@ pub unsafe extern "C" fn ExRundownCompleted(reference: *mut EX_RUNDOWN_REF) {
     unsafe { word(reference) }.store(rundown::ACTIVE, Ordering::Release);
 }
 
-/// [`ExWaitForRundownProtectionRelease`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exwaitforrundownprotectionrelease):
-/// let nobody new in, and wait for the holders there are. For
-/// `PASSIVE_LEVEL` and `APC_LEVEL`.
+/// Owned kernel-internal run-down protection backed by one `AtomicUsize`
+/// using the exact [`nk_ex::rundown`] encoding.
+pub struct Rundown(AtomicUsize);
+
+/// Lifetime-bound RAII guard holding one run-down protection reference on a
+/// [`Rundown`].
+#[must_use = "dropping the guard immediately releases rundown protection"]
+pub struct RundownRef<'a> {
+    rundown: &'a Rundown,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl Drop for RundownRef<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        crate::ke::thread::guard_leave();
+        release(&self.rundown.0);
+    }
+}
+
+/// Owned RAII guard holding both an [`alloc::sync::Arc`] reference to `T` and
+/// one run-down protection reference on a [`Rundown`] field inside `T`.
 ///
-/// # Safety
-/// `reference` points to initialised run-down protection that stays
-/// valid until this returns.
-pub unsafe extern "C" fn ExWaitForRundownProtectionRelease(reference: *mut EX_RUNDOWN_REF) {
-    // SAFETY: per the contract.
-    let word = unsafe { word(reference) };
+/// The rundown reference is always released before the `Arc<T>` is dropped.
+#[must_use = "dropping the guard immediately releases rundown protection"]
+pub struct ArcRundownGuard<T> {
+    owner: alloc::sync::Arc<T>,
+    field: fn(&T) -> &Rundown,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl<T> ArcRundownGuard<T> {
+    /// Try to acquire run-down protection on `field(&owner)`. Returns `None`
+    /// once rundown has begun.
+    #[inline]
+    pub fn try_acquire(owner: alloc::sync::Arc<T>, field: fn(&T) -> &Rundown) -> Option<Self> {
+        (acquire(&field(&owner).0) != 0).then(|| {
+            crate::ke::thread::guard_enter();
+            Self {
+                owner,
+                field,
+                _not_send: core::marker::PhantomData,
+            }
+        })
+    }
+}
+
+impl<T> core::ops::Deref for ArcRundownGuard<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.owner
+    }
+}
+
+impl<T> Drop for ArcRundownGuard<T> {
+    #[inline]
+    fn drop(&mut self) {
+        crate::ke::thread::guard_leave();
+        release(&(self.field)(&self.owner).0);
+    }
+}
+
+impl Rundown {
+    /// Create a live, un-drained run-down protection word with zero holders.
+    pub const fn new() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+
+    /// Try to acquire a lifetime-bound [`RundownRef`]; returns `None` once
+    /// rundown has begun.
+    #[inline]
+    pub fn try_acquire(&self) -> Option<RundownRef<'_>> {
+        (acquire(&self.0) != 0).then(|| {
+            crate::ke::thread::guard_enter();
+            RundownRef {
+                rundown: self,
+                _not_send: core::marker::PhantomData,
+            }
+        })
+    }
+
+    /// `true` once rundown has been initiated (`SeqCst` load for Dekker pairs).
+    #[inline]
+    pub fn is_running_down_seqcst(&self) -> bool {
+        (self.0.load(Ordering::SeqCst) & rundown::ACTIVE) != 0
+    }
+
+    /// Initiate rundown and wait at `<= APC_LEVEL` until every active holder
+    /// has been dropped.
+    ///
+    /// Returns `true` to the single caller that transitioned the word into
+    /// rundown (and drained all holders), or `false` if another caller had
+    /// already initiated rundown.
+    pub fn wait_for_release(&self) -> bool {
+        wait_word(&self.0)
+    }
+}
+
+/// Transition `word` into rundown (`ACTIVE`) and sleep until all holders
+/// release. Returns `true` to the single caller that initiated rundown, or
+/// `false` if `ACTIVE` was already set.
+fn wait_word(word: &AtomicUsize) -> bool {
     let mut storage = MaybeUninit::uninit();
     let mut mine = core::ptr::null_mut::<Block>();
     let mut old = word.load(Ordering::Relaxed);
     loop {
         if old & rundown::ACTIVE != 0 {
             // Run down already.
-            return;
+            return false;
         }
         let new = if old == 0 {
             rundown::ACTIVE
@@ -266,19 +360,33 @@ pub unsafe extern "C" fn ExWaitForRundownProtectionRelease(reference: *mut EX_RU
             };
             rundown::waited_for(mine.addr())
         };
-        match word.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) if old == 0 => return,
+        // `SeqCst` pairs with callers that update an accompanying counter and
+        // check `is_running_down_seqcst()` before publishing new work.
+        match word.compare_exchange_weak(old, new, Ordering::SeqCst, Ordering::Relaxed) {
+            Ok(_) if old == 0 => return true,
             Ok(_) => {
                 // SAFETY: the block is this frame's, and now the word's.
                 unsafe { sleep(mine) };
                 // Clear the stack block pointer before `storage` goes out of
                 // scope so the run-down word holds plain `rundown::ACTIVE`.
                 word.store(rundown::ACTIVE, Ordering::Release);
-                return;
+                return true;
             }
             Err(now) => old = now,
         }
     }
+}
+
+/// [`ExWaitForRundownProtectionRelease`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exwaitforrundownprotectionrelease):
+/// let nobody new in, and wait for the holders there are. For
+/// `PASSIVE_LEVEL` and `APC_LEVEL`.
+///
+/// # Safety
+/// `reference` points to initialised run-down protection that stays
+/// valid until this returns.
+pub unsafe extern "C" fn ExWaitForRundownProtectionRelease(reference: *mut EX_RUNDOWN_REF) {
+    // SAFETY: per the contract.
+    let _ = wait_word(unsafe { word(reference) });
 }
 
 /// The word, of a cache-aware block, of the processor at `index`.

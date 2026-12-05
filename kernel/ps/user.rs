@@ -34,31 +34,8 @@ const MIN_STACK_COMMIT: u64 = 16 * 1024;
 /// Maximum `PROCESS_MITIGATION_POLICY` enum index persisted per process.
 pub const MAX_MITIGATION_POLICIES: usize = 24;
 
-/// Bit 31 of [`UserProcessState::thread_gate`]: set when `mark_process_terminated`
-/// starts tearing down the process so no new `create_thread` can begin.
-const THREAD_GATE_TERMINATED: u32 = 1 << 31;
-
-/// RAII guard decrementing [`UserProcessState::thread_gate`]'s in-flight
-/// `create_thread` counter on drop.
-#[must_use]
-struct ThreadCreateGate<'a>(&'a AtomicU32);
-
-impl<'a> ThreadCreateGate<'a> {
-    /// Enter the thread-creation gate unless termination has already closed it.
-    fn enter(gate: &'a AtomicU32) -> Option<Self> {
-        gate.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-            ((v & THREAD_GATE_TERMINATED) == 0 && (v & !THREAD_GATE_TERMINATED) < u32::MAX / 2)
-                .then_some(v + 1)
-        })
-        .ok()
-        .map(|_| Self(gate))
-    }
-}
-
-impl Drop for ThreadCreateGate<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
+fn new_unsignaled_notification_event() -> Option<ObRef<nk_ntabi::ke::KEVENT>> {
+    crate::ob::create_notification_event_ref()
 }
 
 /// NK's per-process user-mode state stored inside [`super::process::Process`].
@@ -71,16 +48,18 @@ pub struct UserProcessState {
     pub image_path: Vec<u16>,
     pub cmd_line: Vec<u16>,
     pub active_threads: AtomicU32,
-    pub terminated: AtomicBool,
     /// Latched once when final process-exit teardown (`finalize_process_exit`)
     /// runs in the last exiting thread's context (or the terminator when a
     /// process has zero threads).
     pub exit_finalized: AtomicBool,
-    /// Synchronizes `create_thread` against `mark_process_terminated`: bit 31
-    /// is [`THREAD_GATE_TERMINATED`], bits 0..31 count in-flight `create_thread`
-    /// calls so teardown waits until every in-flight thread creation has either
-    /// rolled back or published into `PspCidTable`.
-    pub thread_gate: AtomicU32,
+    /// Authoritative thread-creation rundown gate: `create_thread` holds a
+    /// [`crate::ex::rundown::RundownGuard`] while setting up and publishing a
+    /// new thread, and termination drains all in-flight holders via
+    /// [`Self::drain_thread_creation`] before enumerating siblings.
+    pub thread_rundown: crate::ex::rundown::Rundown,
+    /// Notification event signaled once [`Self::thread_rundown`] has finished
+    /// draining so concurrent terminators wait without polling.
+    thread_rundown_done: ObRef<nk_ntabi::ke::KEVENT>,
     pub cookie: u32,
     /// `ProcessDefaultHardErrorMode` (class 12).
     pub default_hard_error_mode: AtomicU32,
@@ -99,10 +78,26 @@ pub struct UserProcessState {
 }
 
 impl UserProcessState {
+    /// Close the thread-creation gate and block until every in-flight
+    /// [`create_thread`] call has finished. Returns `true` to the single
+    /// caller that initiated rundown, or `false` if another caller already
+    /// started (and once that caller finishes draining).
+    pub(crate) fn drain_thread_creation(&self) -> bool {
+        if self.thread_rundown.wait_for_release() {
+            crate::ob::event::signal_event_ref(&self.thread_rundown_done);
+            true
+        } else {
+            crate::ob::event::wait_event_ref(&self.thread_rundown_done);
+            false
+        }
+    }
+
     /// Minimal `UserProcessState` for selftest processes created via
     /// `process::create_minimal` (dropped automatically in `process::deleted`).
     #[cfg(feature = "selftest")]
     pub fn minimal_for_test() -> Box<Self> {
+        let thread_rundown_done =
+            new_unsignaled_notification_event().expect("selftest thread_rundown_done event");
         Box::new(Self {
             sysdll: MappedSysDll {
                 ntdll_base: 0,
@@ -125,9 +120,9 @@ impl UserProcessState {
             image_path: Vec::new(),
             cmd_line: Vec::new(),
             active_threads: AtomicU32::new(0),
-            terminated: AtomicBool::new(false),
             exit_finalized: AtomicBool::new(false),
-            thread_gate: AtomicU32::new(0),
+            thread_rundown: crate::ex::rundown::Rundown::new(),
+            thread_rundown_done,
             cookie: crate::ex::entropy::random_u32() | 1,
             default_hard_error_mode: AtomicU32::new(0),
             priority_class: AtomicU16::new(2u16 << 8),
@@ -575,6 +570,8 @@ pub unsafe fn create_process_with_params_as(
             .cast::<u64>()
             .read()
     };
+    let thread_rundown_done =
+        new_unsignaled_notification_event().ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     let state = Box::new(UserProcessState {
         sysdll: mapped_sysdll,
         peb_va,
@@ -584,9 +581,9 @@ pub unsafe fn create_process_with_params_as(
         image_path: image_path_w,
         cmd_line: cmd_w,
         active_threads: AtomicU32::new(0),
-        terminated: AtomicBool::new(false),
         exit_finalized: AtomicBool::new(false),
-        thread_gate: AtomicU32::new(0),
+        thread_rundown: crate::ex::rundown::Rundown::new(),
+        thread_rundown_done,
         cookie,
         default_hard_error_mode: AtomicU32::new(0),
         priority_class: AtomicU16::new(2u16 << 8), // Foreground=0, PriorityClass=NORMAL(2)
@@ -720,253 +717,261 @@ pub unsafe fn create_thread(
 ) -> Result<ObRef<thread::Thread>, NTSTATUS> {
     // SAFETY: per the contract.
     let state = unsafe { super::process::user_state(process) }.ok_or(STATUS_INVALID_PARAMETER)?;
-    let _create_gate =
-        ThreadCreateGate::enter(&state.thread_gate).ok_or(STATUS_PROCESS_IS_TERMINATING)?;
-    if state.terminated.load(Ordering::Acquire) {
-        return Err(STATUS_PROCESS_IS_TERMINATING);
-    }
-    let sysdll = state.sysdll;
-    let peb_va = state.peb_va;
-    const MAX_STACK_RESERVE: u64 = 1024 * 1024 * 1024; // 1 GiB
-    let reserve = stack_reserve
-        .max(MIN_STACK_RESERVE)
-        .checked_next_multiple_of(ALLOC_GRANULARITY)
-        .filter(|&r| r <= MAX_STACK_RESERVE)
-        .ok_or(STATUS_INVALID_PARAMETER)?;
-    let commit = stack_commit
-        .max(MIN_STACK_COMMIT)
-        .min(reserve - 2 * PAGE_SIZE as u64)
-        .checked_next_multiple_of(PAGE_SIZE as u64)
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+    let create_guard = state
+        .thread_rundown
+        .try_acquire()
+        .ok_or(STATUS_PROCESS_IS_TERMINATING)?;
+    crate::ke::seh::drop_on_unwind(create_guard, |_| {
+        let sysdll = state.sysdll;
+        let peb_va = state.peb_va;
+        const MAX_STACK_RESERVE: u64 = 1024 * 1024 * 1024; // 1 GiB
+        let reserve = stack_reserve
+            .max(MIN_STACK_RESERVE)
+            .checked_next_multiple_of(ALLOC_GRANULARITY)
+            .filter(|&r| r <= MAX_STACK_RESERVE)
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+        let commit = stack_commit
+            .max(MIN_STACK_COMMIT)
+            .min(reserve - 2 * PAGE_SIZE as u64)
+            .checked_next_multiple_of(PAGE_SIZE as u64)
+            .ok_or(STATUS_INVALID_PARAMETER)?;
 
-    // Create the kernel thread first (unstarted) so we know its TID for `TEB.ClientId`.
-    let start_box = Box::into_raw(Box::new(UserThreadStart {
-        teb_va: 0,
-        ldr_init_rip: sysdll.ldr_initialize_thunk,
-        init_rsp: 0,
-        ctx_va: 0,
-        ntdll_base: sysdll.ntdll_base,
-    }));
-    let Ok(th) = thread::create_unstarted_unpublished(
-        user_thread_trampoline,
-        start_box.addr(),
-        thread::NORMAL_PRIORITY,
-        thread::ANYWHERE,
-    ) else {
-        // SAFETY: thread creation failed, so `start_box` is still ours.
-        drop(unsafe { Box::from_raw(start_box) });
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    };
-    // SAFETY: `th` is unstarted and unpublished; install any caller-supplied SD
-    // before `publish_cid` and create-notify dispatch so the thread is never
-    // globally visible with a less-restrictive default SD.
-    let (pid, tid) = unsafe {
-        if let Some(sd_bytes) = explicit_sd
-            && !crate::ob::security::set(th.cast(), sd_bytes)
-        {
-            thread::discard(th);
-            object::dereference(th.cast());
-            drop(Box::from_raw(start_box));
+        // Create the kernel thread first (unstarted) so we know its TID for `TEB.ClientId`.
+        let start_box = Box::into_raw(Box::new(UserThreadStart {
+            teb_va: 0,
+            ldr_init_rip: sysdll.ldr_initialize_thunk,
+            init_rsp: 0,
+            ctx_va: 0,
+            ntdll_base: sysdll.ntdll_base,
+        }));
+        let Ok(th) = thread::create_unstarted_unpublished(
+            user_thread_trampoline,
+            start_box.addr(),
+            thread::NORMAL_PRIORITY,
+            thread::ANYWHERE,
+        ) else {
+            // SAFETY: thread creation failed, so `start_box` is still ours.
+            drop(unsafe { Box::from_raw(start_box) });
             return Err(STATUS_INSUFFICIENT_RESOURCES);
-        }
-        thread::assign_process(th, process);
-        let cid = thread::object_field::<[u64; 2]>(th, thread_layout::CID).read();
-        (cid[0], cid[1])
-    };
-
-    // Attach to `process` to allocate user stack + guard + TEB + initial CONTEXT.
-    // SAFETY: `process` is live.
-    let setup: Result<(u64, u64, u64), NTSTATUS> = unsafe {
-        super::process::with_attached_process_ptr(process, || {
-            let mut stack_alloc_va: Option<u64> = None;
-            let mut teb_alloc_va: Option<u64> = None;
-            let r = (|| -> Result<(u64, u64, u64), NTSTATUS> {
-                // 1. Reserve full stack region.
-                let (stack_reserve_lo, res_sz) = crate::mm::vm::allocate_in_current_process(
-                    0,
-                    reserve,
-                    MEM_RESERVE,
-                    PAGE_READWRITE,
-                )?;
-                stack_alloc_va = Some(stack_reserve_lo);
-                let stack_top = stack_reserve_lo + res_sz;
-                let commit_lo = stack_top - commit;
-                let guard_va = commit_lo - PAGE_SIZE as u64;
-
-                // 2. Commit top `commit` bytes RW.
-                let _ = crate::mm::vm::allocate_in_current_process(
-                    commit_lo,
-                    commit,
-                    MEM_COMMIT,
-                    PAGE_READWRITE,
-                )?;
-
-                // 3. Commit 1 guard page directly below `commit_lo`.
-                let _ = crate::mm::vm::allocate_in_current_process(
-                    guard_va,
-                    PAGE_SIZE as u64,
-                    MEM_COMMIT,
-                    PAGE_READWRITE | PAGE_GUARD,
-                )?;
-
-                // 4. Allocate 2-page TEB (6200 bytes -> 8 KiB).
-                let teb_va = alloc_in_attached(2 * PAGE_SIZE, PAGE_READWRITE)?;
-                teb_alloc_va = Some(teb_va);
-                let mut teb: TEB = core::mem::zeroed();
-                teb.NtTib.ExceptionList = core::ptr::null_mut();
-                teb.NtTib.StackBase = core::ptr::with_exposed_provenance_mut(stack_top as usize);
-                teb.NtTib.StackLimit = core::ptr::with_exposed_provenance_mut(commit_lo as usize);
-                teb.NtTib.SelfPtr = core::ptr::with_exposed_provenance_mut(teb_va as usize);
-                let cid = CLIENT_ID {
-                    UniqueProcess: core::ptr::with_exposed_provenance_mut(pid as usize),
-                    UniqueThread: core::ptr::with_exposed_provenance_mut(tid as usize),
-                };
-                teb.ClientId = cid;
-                teb.RealClientId = cid;
-                teb.ProcessEnvironmentBlock =
-                    core::ptr::with_exposed_provenance_mut(peb_va as usize);
-                teb.CurrentLocale = 0x0409; // en-US
-                let act_va = teb_va + core::mem::offset_of!(TEB, ActivationStack) as u64;
-                let flc_va = act_va
-                    + core::mem::offset_of!(
-                        nk_ntabi::user::ACTIVATION_CONTEXT_STACK,
-                        FrameListCache
-                    ) as u64;
-                teb.ActivationStack.FrameListCache = nk_ntabi::ke::LIST_ENTRY {
-                    Flink: core::ptr::with_exposed_provenance_mut(flc_va as usize),
-                    Blink: core::ptr::with_exposed_provenance_mut(flc_va as usize),
-                };
-                // `ACTIVATION_CONTEXT_STACK_FLAG_STATIC` (2): embedded inside TEB,
-                // so `RtlFreeActivationContextStack` must not pass it to `RtlFreeHeap`.
-                teb.ActivationStack.Flags = 2;
-                teb.ActivationStack.NextCookieSequenceNumber = 1;
-                teb.ActivationContextStackPointer =
-                    core::ptr::with_exposed_provenance_mut(act_va as usize);
-                let static_buf_va = teb_va + core::mem::offset_of!(TEB, StaticUnicodeBuffer) as u64;
-                teb.StaticUnicodeString.Length = 0;
-                teb.StaticUnicodeString.MaximumLength = 522;
-                teb.StaticUnicodeString.Buffer =
-                    core::ptr::with_exposed_provenance_mut(static_buf_va as usize);
-                teb.DeallocationStack =
-                    core::ptr::with_exposed_provenance_mut(stack_reserve_lo as usize);
-                if initial_thread {
-                    teb.SameTebFlags = TEB_SAME_INITIAL_THREAD;
-                }
-                mm::user::copy_to_user_raw(
-                    mm::user::UserRange::from_allocation(teb_va, size_of::<TEB>())
-                        .ok_or(STATUS_ACCESS_VIOLATION)?,
-                    (&raw const teb).cast::<u8>(),
-                )
-                .map_err(|_| STATUS_ACCESS_VIOLATION)?;
-
-                // 5. Place initial `CONTEXT` on the user stack for `LdrInitializeThunk`
-                //    to resume via `NtContinue(ctx_va, TRUE)` -> `RtlUserThreadStart(start, param)`.
-                let ctx_va = (stack_top - 0x40 - size_of::<CONTEXT>() as u64) & !0xFu64;
-                let target_rsp = stack_top - 0x28; // 16n + 8 at function entry
-                let mut ctx: CONTEXT = core::mem::zeroed();
-                ctx.ContextFlags = CONTEXT_FULL | CONTEXT_CONTROL | CONTEXT_SEGMENTS;
-                ctx.MxCsr = 0x1F80;
-                ctx.SegCs = 0x33;
-                ctx.SegDs = 0x2B;
-                ctx.SegEs = 0x2B;
-                ctx.SegFs = 0;
-                ctx.SegGs = 0x2B;
-                ctx.SegSs = 0x2B;
-                ctx.EFlags = 0x202;
-                ctx.Rip = sysdll.rtl_user_thread_start;
-                ctx.Rsp = target_rsp;
-                ctx.Rcx = start_address;
-                ctx.Rdx = start_param;
-                ctx.FltSave.ControlWord = 0x027F;
-                ctx.FltSave.MxCsr = 0x1F80;
-                ctx.FltSave.MxCsr_Mask = 0xFFFF;
-                mm::user::write_pod_user(
-                    mm::user::UserPtr::<CONTEXT>::from_u64(ctx_va)
-                        .ok_or(STATUS_ACCESS_VIOLATION)?,
-                    &ctx,
-                )
-                .map_err(|_| STATUS_ACCESS_VIOLATION)?;
-
-                // Stack pointer when entering `LdrInitializeThunk(ctx_va, ntdll_base)`:
-                // 32 bytes shadow space + 8-byte fake return address slot below `ctx_va`.
-                let init_rsp = ((ctx_va - 0x30) & !0xFu64) + 8;
-                Ok((teb_va, ctx_va, init_rsp))
-            })();
-            if r.is_err() {
-                if let Some(va) = teb_alloc_va {
-                    let _ =
-                        crate::mm::vm::free_in_current_process(va, 0, nk_mm::protect::MEM_RELEASE);
-                }
-                if let Some(va) = stack_alloc_va {
-                    let _ =
-                        crate::mm::vm::free_in_current_process(va, 0, nk_mm::protect::MEM_RELEASE);
-                }
+        };
+        // SAFETY: `th` is unstarted and unpublished; install any caller-supplied SD
+        // before `publish_cid` and create-notify dispatch so the thread is never
+        // globally visible with a less-restrictive default SD.
+        let (pid, tid) = unsafe {
+            if let Some(sd_bytes) = explicit_sd
+                && !crate::ob::security::set(th.cast(), sd_bytes)
+            {
+                thread::discard(th);
+                object::dereference(th.cast());
+                drop(Box::from_raw(start_box));
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
-            r
-        })
-    };
+            thread::assign_process(th, process);
+            let cid = thread::object_field::<[u64; 2]>(th, thread_layout::CID).read();
+            (cid[0], cid[1])
+        };
 
-    let (teb_va, ctx_va, init_rsp) = match setup {
-        Ok(v) => v,
-        Err(st) => {
-            // SAFETY: `th` was never started; discard it and free `start_box`.
+        // Attach to `process` to allocate user stack + guard + TEB + initial CONTEXT.
+        // SAFETY: `process` is live.
+        let setup: Result<(u64, u64, u64), NTSTATUS> = unsafe {
+            super::process::with_attached_process_ptr(process, || {
+                let mut stack_alloc_va: Option<u64> = None;
+                let mut teb_alloc_va: Option<u64> = None;
+                let r = (|| -> Result<(u64, u64, u64), NTSTATUS> {
+                    // 1. Reserve full stack region.
+                    let (stack_reserve_lo, res_sz) = crate::mm::vm::allocate_in_current_process(
+                        0,
+                        reserve,
+                        MEM_RESERVE,
+                        PAGE_READWRITE,
+                    )?;
+                    stack_alloc_va = Some(stack_reserve_lo);
+                    let stack_top = stack_reserve_lo + res_sz;
+                    let commit_lo = stack_top - commit;
+                    let guard_va = commit_lo - PAGE_SIZE as u64;
+
+                    // 2. Commit top `commit` bytes RW.
+                    let _ = crate::mm::vm::allocate_in_current_process(
+                        commit_lo,
+                        commit,
+                        MEM_COMMIT,
+                        PAGE_READWRITE,
+                    )?;
+
+                    // 3. Commit 1 guard page directly below `commit_lo`.
+                    let _ = crate::mm::vm::allocate_in_current_process(
+                        guard_va,
+                        PAGE_SIZE as u64,
+                        MEM_COMMIT,
+                        PAGE_READWRITE | PAGE_GUARD,
+                    )?;
+
+                    // 4. Allocate 2-page TEB (6200 bytes -> 8 KiB).
+                    let teb_va = alloc_in_attached(2 * PAGE_SIZE, PAGE_READWRITE)?;
+                    teb_alloc_va = Some(teb_va);
+                    let mut teb: TEB = core::mem::zeroed();
+                    teb.NtTib.ExceptionList = core::ptr::null_mut();
+                    teb.NtTib.StackBase =
+                        core::ptr::with_exposed_provenance_mut(stack_top as usize);
+                    teb.NtTib.StackLimit =
+                        core::ptr::with_exposed_provenance_mut(commit_lo as usize);
+                    teb.NtTib.SelfPtr = core::ptr::with_exposed_provenance_mut(teb_va as usize);
+                    let cid = CLIENT_ID {
+                        UniqueProcess: core::ptr::with_exposed_provenance_mut(pid as usize),
+                        UniqueThread: core::ptr::with_exposed_provenance_mut(tid as usize),
+                    };
+                    teb.ClientId = cid;
+                    teb.RealClientId = cid;
+                    teb.ProcessEnvironmentBlock =
+                        core::ptr::with_exposed_provenance_mut(peb_va as usize);
+                    teb.CurrentLocale = 0x0409; // en-US
+                    let act_va = teb_va + core::mem::offset_of!(TEB, ActivationStack) as u64;
+                    let flc_va = act_va
+                        + core::mem::offset_of!(
+                            nk_ntabi::user::ACTIVATION_CONTEXT_STACK,
+                            FrameListCache
+                        ) as u64;
+                    teb.ActivationStack.FrameListCache = nk_ntabi::ke::LIST_ENTRY {
+                        Flink: core::ptr::with_exposed_provenance_mut(flc_va as usize),
+                        Blink: core::ptr::with_exposed_provenance_mut(flc_va as usize),
+                    };
+                    // `ACTIVATION_CONTEXT_STACK_FLAG_STATIC` (2): embedded inside TEB,
+                    // so `RtlFreeActivationContextStack` must not pass it to `RtlFreeHeap`.
+                    teb.ActivationStack.Flags = 2;
+                    teb.ActivationStack.NextCookieSequenceNumber = 1;
+                    teb.ActivationContextStackPointer =
+                        core::ptr::with_exposed_provenance_mut(act_va as usize);
+                    let static_buf_va =
+                        teb_va + core::mem::offset_of!(TEB, StaticUnicodeBuffer) as u64;
+                    teb.StaticUnicodeString.Length = 0;
+                    teb.StaticUnicodeString.MaximumLength = 522;
+                    teb.StaticUnicodeString.Buffer =
+                        core::ptr::with_exposed_provenance_mut(static_buf_va as usize);
+                    teb.DeallocationStack =
+                        core::ptr::with_exposed_provenance_mut(stack_reserve_lo as usize);
+                    if initial_thread {
+                        teb.SameTebFlags = TEB_SAME_INITIAL_THREAD;
+                    }
+                    mm::user::copy_to_user_raw(
+                        mm::user::UserRange::from_allocation(teb_va, size_of::<TEB>())
+                            .ok_or(STATUS_ACCESS_VIOLATION)?,
+                        (&raw const teb).cast::<u8>(),
+                    )
+                    .map_err(|_| STATUS_ACCESS_VIOLATION)?;
+
+                    // 5. Place initial `CONTEXT` on the user stack for `LdrInitializeThunk`
+                    //    to resume via `NtContinue(ctx_va, TRUE)` -> `RtlUserThreadStart(start, param)`.
+                    let ctx_va = (stack_top - 0x40 - size_of::<CONTEXT>() as u64) & !0xFu64;
+                    let target_rsp = stack_top - 0x28; // 16n + 8 at function entry
+                    let mut ctx: CONTEXT = core::mem::zeroed();
+                    ctx.ContextFlags = CONTEXT_FULL | CONTEXT_CONTROL | CONTEXT_SEGMENTS;
+                    ctx.MxCsr = 0x1F80;
+                    ctx.SegCs = 0x33;
+                    ctx.SegDs = 0x2B;
+                    ctx.SegEs = 0x2B;
+                    ctx.SegFs = 0;
+                    ctx.SegGs = 0x2B;
+                    ctx.SegSs = 0x2B;
+                    ctx.EFlags = 0x202;
+                    ctx.Rip = sysdll.rtl_user_thread_start;
+                    ctx.Rsp = target_rsp;
+                    ctx.Rcx = start_address;
+                    ctx.Rdx = start_param;
+                    ctx.FltSave.ControlWord = 0x027F;
+                    ctx.FltSave.MxCsr = 0x1F80;
+                    ctx.FltSave.MxCsr_Mask = 0xFFFF;
+                    mm::user::write_pod_user(
+                        mm::user::UserPtr::<CONTEXT>::from_u64(ctx_va)
+                            .ok_or(STATUS_ACCESS_VIOLATION)?,
+                        &ctx,
+                    )
+                    .map_err(|_| STATUS_ACCESS_VIOLATION)?;
+
+                    // Stack pointer when entering `LdrInitializeThunk(ctx_va, ntdll_base)`:
+                    // 32 bytes shadow space + 8-byte fake return address slot below `ctx_va`.
+                    let init_rsp = ((ctx_va - 0x30) & !0xFu64) + 8;
+                    Ok((teb_va, ctx_va, init_rsp))
+                })();
+                if r.is_err() {
+                    if let Some(va) = teb_alloc_va {
+                        let _ = crate::mm::vm::free_in_current_process(
+                            va,
+                            0,
+                            nk_mm::protect::MEM_RELEASE,
+                        );
+                    }
+                    if let Some(va) = stack_alloc_va {
+                        let _ = crate::mm::vm::free_in_current_process(
+                            va,
+                            0,
+                            nk_mm::protect::MEM_RELEASE,
+                        );
+                    }
+                }
+                r
+            })
+        };
+
+        let (teb_va, ctx_va, init_rsp) = match setup {
+            Ok(v) => v,
+            Err(st) => {
+                // SAFETY: `th` was never started; discard it and free `start_box`.
+                unsafe {
+                    thread::discard(th);
+                    object::dereference(th.cast());
+                    drop(Box::from_raw(start_box));
+                }
+                return Err(st);
+            }
+        };
+
+        // Reserve our active-thread slot before re-checking process rundown
+        // (`SeqCst` pairs with `notify_thread_exit`'s `active_threads.fetch_sub(1)`
+        // followed by `thread_rundown.wait_for_release()`). If the process started
+        // terminating while `setup` ran, roll back and fail instead of publishing
+        // or starting a thread into a tearing-down process.
+        state.active_threads.fetch_add(1, Ordering::SeqCst);
+        if state.thread_rundown.is_running_down_seqcst() {
+            state.active_threads.fetch_sub(1, Ordering::SeqCst);
+            // SAFETY: `th` was never published or started; discard it and free `start_box`.
             unsafe {
                 thread::discard(th);
                 object::dereference(th.cast());
                 drop(Box::from_raw(start_box));
             }
-            return Err(st);
+            return Err(STATUS_PROCESS_IS_TERMINATING);
         }
-    };
 
-    // Reserve our active-thread slot before re-checking process termination
-    // (`SeqCst` pairs with `notify_thread_exit`'s `active_threads.fetch_sub(1)`
-    // followed by `thread_gate.fetch_or(THREAD_GATE_TERMINATED)`). If the
-    // process started terminating while `setup` ran, roll back and fail
-    // instead of publishing or starting a thread into a tearing-down process.
-    state.active_threads.fetch_add(1, Ordering::SeqCst);
-    if (state.thread_gate.load(Ordering::SeqCst) & THREAD_GATE_TERMINATED) != 0
-        || state.terminated.load(Ordering::SeqCst)
-    {
-        state.active_threads.fetch_sub(1, Ordering::SeqCst);
-        // SAFETY: `th` was never published or started; discard it and free `start_box`.
+        // SAFETY: `th` is still unstarted and `process` is live; fill in
+        // `start_box`, `KTHREAD.Teb`, start address, `EPROCESS.ActiveThreads`, and
+        // publish into `PspCidTable` only after all fields are populated.
         unsafe {
-            thread::discard(th);
-            object::dereference(th.cast());
-            drop(Box::from_raw(start_box));
+            (*start_box).teb_va = teb_va;
+            (*start_box).ctx_va = ctx_va;
+            (*start_box).init_rsp = init_rsp;
+            thread::set_teb(th, teb_va);
+            thread::object_field::<u64>(th, thread_layout::START_ADDRESS).write(start_address);
+            let slot = process
+                .cast::<u8>()
+                .add(proc_layout::ACTIVE_THREADS)
+                .cast::<AtomicU32>();
+            (*slot).fetch_add(1, Ordering::AcqRel);
+            thread::publish_cid(th);
         }
-        return Err(STATUS_PROCESS_IS_TERMINATING);
-    }
 
-    // SAFETY: `th` is still unstarted and `process` is live; fill in
-    // `start_box`, `KTHREAD.Teb`, start address, `EPROCESS.ActiveThreads`, and
-    // publish into `PspCidTable` only after all fields are populated.
-    unsafe {
-        (*start_box).teb_va = teb_va;
-        (*start_box).ctx_va = ctx_va;
-        (*start_box).init_rsp = init_rsp;
-        thread::set_teb(th, teb_va);
-        thread::object_field::<u64>(th, thread_layout::START_ADDRESS).write(start_address);
-        let slot = process
-            .cast::<u8>()
-            .add(proc_layout::ACTIVE_THREADS)
-            .cast::<AtomicU32>();
-        (*slot).fetch_add(1, Ordering::AcqRel);
-        thread::publish_cid(th);
-    }
+        super::notify::dispatch_thread(pid, tid, true);
 
-    super::notify::dispatch_thread(pid, tid, true);
-
-    // SAFETY: `th` has one caller reference from `create_unstarted`; wrap in `ObRef<Thread>`.
-    let th_ref = unsafe { ObRef::adopt_typed(th) };
-    if suspended {
-        // SAFETY: `th` is unstarted.
-        unsafe { thread::mark_suspended(th) };
-    } else {
-        // SAFETY: `th` is fully initialized and unstarted.
-        unsafe { thread::begin(th) };
-    }
-    Ok(th_ref)
+        // SAFETY: `th` has one caller reference from `create_unstarted`; wrap in `ObRef<Thread>`.
+        let th_ref = unsafe { ObRef::adopt_typed(th) };
+        if suspended {
+            // SAFETY: `th` is unstarted.
+            unsafe { thread::mark_suspended(th) };
+        } else {
+            // SAFETY: `th` is fully initialized and unstarted.
+            unsafe { thread::begin(th) };
+        }
+        Ok(th_ref)
+    })
 }
 
 /// Terminate all live threads belonging to `proc_ptr` OTHER than the calling
@@ -1034,10 +1039,8 @@ unsafe fn finalize_process_exit(proc_ptr: *mut super::process::Process) {
                 return;
             }
             // Wait for any in-flight `create_thread` calls that entered before
-            // `THREAD_GATE_TERMINATED` was published.
-            while (state.thread_gate.load(Ordering::Acquire) & !THREAD_GATE_TERMINATED) != 0 {
-                thread::yield_now();
-            }
+            // termination began.
+            let _ = state.drain_thread_creation();
         }
         // Drain any active `PsAcquireProcessExitSynchronization` holders before
         // closing handles and tearing down user virtual mappings.
@@ -1114,26 +1117,15 @@ pub unsafe fn mark_process_terminated(
             )
             .is_ok();
         if let Some(state) = super::process::user_state(proc_ptr) {
-            state
-                .thread_gate
-                .fetch_or(THREAD_GATE_TERMINATED, Ordering::AcqRel);
-            !state.terminated.swap(true, Ordering::AcqRel)
+            // Closes thread creation and drains every in-flight `create_thread`
+            // holder before sibling enumeration below.
+            state.drain_thread_creation()
         } else {
             was_pending
         }
     };
     if !first_to_terminate {
         return;
-    }
-    // Wait for any in-flight `create_thread` calls that entered before
-    // `THREAD_GATE_TERMINATED` was set so every thread belonging to `proc_ptr`
-    // is either rolled back or published in `PspCidTable` before we enumerate
-    // and terminate siblings.
-    // SAFETY: `proc_ptr` is live.
-    if let Some(state) = unsafe { super::process::user_state(proc_ptr) } {
-        while (state.thread_gate.load(Ordering::Acquire) & !THREAD_GATE_TERMINATED) != 0 {
-            thread::yield_now();
-        }
     }
     // Terminate sibling threads and wait for them to finish exiting. When
     // `proc_ptr` has live threads, the last exiting thread runs
@@ -1250,13 +1242,7 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
-            state
-                .thread_gate
-                .fetch_or(THREAD_GATE_TERMINATED, Ordering::SeqCst);
-            state.terminated.store(true, Ordering::SeqCst);
-            while (state.thread_gate.load(Ordering::Acquire) & !THREAD_GATE_TERMINATED) != 0 {
-                thread::yield_now();
-            }
+            let _ = state.drain_thread_creation();
             let mut no_live_threads = state.active_threads.load(Ordering::Acquire) == 0;
             if !no_live_threads {
                 let all_exited = terminate_other_threads(proc_ptr, exit_status);
