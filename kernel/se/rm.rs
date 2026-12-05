@@ -27,8 +27,12 @@ use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJ_PERMANENT, OBJEC
 use nk_ntabi::se::LUID;
 use nk_ntabi::status::*;
 
+/// Maximum total `PORT_MESSAGE` + payload bytes for `\SeRmCommandPort`
+/// (`PORT_MAXIMUM_MESSAGE_LENGTH` on 64-bit Windows).
+const RM_MAX_MESSAGE_LENGTH: usize = 512;
+
 /// Size of the inline payload buffer following [`PORT_MESSAGE`] on RM ports.
-const RM_BUF_PAYLOAD: usize = 512;
+const RM_BUF_PAYLOAD: usize = RM_MAX_MESSAGE_LENGTH - size_of::<PORT_MESSAGE>();
 
 /// Stack-allocated LPC message buffer (`PORT_MESSAGE` header + payload).
 #[repr(C)]
@@ -38,8 +42,8 @@ struct RmMessage {
 }
 
 const _: () = assert!(
-    size_of::<RmMessage>() == size_of::<PORT_MESSAGE>() + RM_BUF_PAYLOAD,
-    "RmMessage must match PORT_MESSAGE + RM_BUF_PAYLOAD passed to ZwCreatePort"
+    size_of::<RmMessage>() == RM_MAX_MESSAGE_LENGTH,
+    "RmMessage must match RM_MAX_MESSAGE_LENGTH passed to ZwCreatePort"
 );
 
 impl RmMessage {
@@ -373,7 +377,7 @@ pub fn init() -> Result<(), &'static str> {
             &raw mut port_h,
             &raw const oa,
             256,
-            size_of::<RmMessage>() as u32,
+            RM_MAX_MESSAGE_LENGTH as u32,
             0,
         )
     };
