@@ -288,7 +288,7 @@ pub(crate) fn associate_wait_completion_packet(
         let signaled_now = unsafe {
             let _lock = ObjectLock::take(target_hdr);
             if ke_obj::signal(target_hdr).load(Ordering::Relaxed) > 0 {
-                ke_obj::take(target_hdr, core::ptr::null_mut());
+                ke_obj::take(target_hdr, ke_obj::TakeReason::Wcp);
                 true
             } else {
                 let block = wcp_ref.wait_block.as_ptr();

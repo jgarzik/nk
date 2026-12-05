@@ -38,7 +38,6 @@ use super::{dpc, irql, thread, time, timer};
 use crate::arch;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
-use nk_ke::Claimed;
 use nk_ke::wait::MAXIMUM_WAIT_OBJECTS;
 use nk_ntabi::io::KERNEL_MODE;
 use nk_ntabi::ke::{
@@ -192,7 +191,7 @@ pub(super) unsafe fn interrupt_for_user_apc(target: *mut thread::Thread) -> bool
         let wait_mode = AtomicU8::from_ptr(thread::object_field::<u8>(target, WAIT_MODE))
             .load(Ordering::Acquire) as i8;
         if (flags & MISC_FLAG_ALERTABLE) != 0 && wait_mode == nk_ntabi::io::USER_MODE {
-            super::apc::claim_user_apc_wait(target) == Some(Claimed::Asleep)
+            super::apc::claim_user_apc_wait(target).is_some_and(|c| c.is_asleep())
         } else {
             false
         }
@@ -235,7 +234,7 @@ pub unsafe fn alert(thread: *mut thread::Thread, mode: crate::svc::capture::Prev
                 if claimed.is_none() {
                     waiting.store(1, Ordering::Relaxed);
                 }
-                (false, claimed == Some(Claimed::Asleep))
+                (false, claimed.is_some_and(|c| c.is_asleep()))
             }
         };
         if asleep {
@@ -338,9 +337,9 @@ unsafe fn satisfy_wait_all(
         };
         // Claim the wait register BEFORE consuming any object so a concurrent
         // APC, alert, or termination claim never leaves objects silently taken.
-        if register.claim(st).is_some() {
+        if let Some(claim) = register.claim(st) {
             for &object in objects {
-                let _ = object::take(object, me);
+                let _ = object::take(object, object::TakeReason::Waiter(me, &claim));
             }
         }
     }
@@ -409,7 +408,7 @@ pub unsafe fn wait_objects_as(
             // Kernel APCs queued before the wait began, which no waker
             // will now interrupt it for, are delivered first.
             if old == irql::PASSIVE_LEVEL && super::apc::interrupts_wait() {
-                let _ = register.claim(STATUS_KERNEL_APC);
+                let _ = register.claim_self(STATUS_KERNEL_APC);
             } else if user_interruptible {
                 // Ensure `SeqCst` ordering between `register.begin()` and
                 // `is_terminating(me)` even if `old != PASSIVE_LEVEL` skipped
@@ -417,7 +416,7 @@ pub unsafe fn wait_objects_as(
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             }
             if user_interruptible && thread::is_terminating(me) {
-                let _ = register.claim(nk_ntabi::status::STATUS_USER_APC as u32);
+                let _ = register.claim_self(nk_ntabi::status::STATUS_USER_APC as u32);
             }
             let mut linked = 0;
             // An alert left for the thread comes before everything
@@ -427,10 +426,10 @@ pub unsafe fn wait_objects_as(
                 && register.status().is_none()
             {
                 if alertable_wait_begins(me, mode) {
-                    let _ = register.claim(STATUS_ALERTED);
+                    let _ = register.claim_self(STATUS_ALERTED);
                 } else if mode == nk_ntabi::io::USER_MODE && !super::apc::user_queue_empty() {
                     super::apc::set_user_pending();
-                    let _ = register.claim(nk_ntabi::status::STATUS_USER_APC as u32);
+                    let _ = register.claim_self(nk_ntabi::status::STATUS_USER_APC as u32);
                 }
             }
             if register.status().is_some() {
@@ -467,8 +466,8 @@ pub unsafe fn wait_objects_as(
                         };
                         // Unless an object earlier in the list was
                         // signalled meanwhile and got in first.
-                        if register.claim(st).is_some() {
-                            let _ = object::take(object, me);
+                        if let Some(claim) = register.claim(st) {
+                            let _ = object::take(object, object::TakeReason::Waiter(me, &claim));
                         }
                         break;
                     }
@@ -480,7 +479,7 @@ pub unsafe fn wait_objects_as(
             }
             if register.status().is_none() {
                 if deadline == Some(0) {
-                    let _ = register.claim(STATUS_TIMEOUT);
+                    let _ = register.claim_self(STATUS_TIMEOUT);
                 } else {
                     must_be_able_to_block(old);
                 }
@@ -495,7 +494,7 @@ pub unsafe fn wait_objects_as(
                 let header = &raw mut (*my_timer).Header;
                 let _lock = ObjectLock::take(header);
                 if object::signal(header).load(Ordering::Relaxed) > 0 {
-                    let _ = register.claim(STATUS_TIMEOUT);
+                    let _ = register.claim_self(STATUS_TIMEOUT);
                 } else {
                     prepare(timer_block, header, STATUS_TIMEOUT, WAIT_ANY);
                     object::link(header, timer_block);
@@ -1499,7 +1498,7 @@ mod embedded_tests {
             // `alertable_wait_over`, `interrupt_for_user_apc` loses the claim
             // race and must NOT spuriously set `UserApcPendingAll`.
             let _ = alertable_wait_begins(me, nk_ntabi::io::USER_MODE);
-            let _ = reg.claim(0);
+            let _ = reg.claim_self(0);
             let _ = interrupt_for_user_apc(me);
             let lost_race_not_pending = !crate::ke::apc::user_pending();
             alertable_wait_over(me);
@@ -1870,7 +1869,7 @@ mod embedded_tests {
         set_event(1);
         let reg = nk_ke::WaitRegister::new();
         reg.begin();
-        let _ = reg.claim(STATUS_KERNEL_APC);
+        let _ = reg.claim_self(STATUS_KERNEL_APC);
         let objs: [*mut DISPATCHER_HEADER; 2] = [EVENTS[0].ptr().cast(), EVENTS[1].ptr().cast()];
         // SAFETY: static initialized events locked in address order while testing satisfy_wait_all.
         unsafe {

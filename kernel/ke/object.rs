@@ -14,7 +14,6 @@
 
 use super::{mutex, spinlock, thread};
 use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
-use nk_ke::Claimed;
 use nk_ntabi::ke::{
     DISPATCHER_HEADER, EVENT_SYNCHRONIZATION_OBJECT, KWAIT_BLOCK, LIST_ENTRY, MUTANT_OBJECT,
     OBJECT_LOCK, SEMAPHORE_OBJECT, TIMER_SYNCHRONIZATION_OBJECT, WAIT_BLOCK_ACTIVE,
@@ -145,23 +144,37 @@ pub unsafe fn is_abandoned_mutant(object: *mut DISPATCHER_HEADER) -> bool {
     unsafe { kind(object) == MUTANT_OBJECT && mutex::is_abandoned(object.cast()) }
 }
 
-/// `thread` takes the object: use up what taking this kind of object
-/// uses up. An event or timer that lets one waiter through and a
-/// semaphore's count go down by one; a mutex gets its owner. Returns `true`
-/// if an abandoned mutant was acquired (clearing its abandoned bit).
+/// Why a caller is consuming a dispatcher object in [`take`].
+///
+/// Consuming on behalf of a waiting thread requires presenting `&WaitClaim`,
+/// making "claim the wait register, then take the object" the only order that
+/// compiles.
+pub enum TakeReason<'a> {
+    /// A waiting thread whose [`nk_ke::WaitRegister`] was just claimed.
+    Waiter(*mut thread::Thread, &'a nk_ke::WaitClaim),
+    /// A wait completion packet (`WAIT_WCP`), which has no waiting thread and
+    /// never acquires mutants.
+    Wcp,
+}
+
+/// Consume a dispatcher object on behalf of `reason`: decrement a
+/// synchronization event/timer/semaphore signal or assign mutant ownership.
+/// Returns `true` if an abandoned mutant was acquired (clearing its abandoned
+/// bit).
 ///
 /// # Safety
-/// `object` is live, its lock is held, and it is `available` to
-/// `thread`, which is the running thread or one the caller has claimed.
-pub unsafe fn take(object: *mut DISPATCHER_HEADER, thread: *mut thread::Thread) -> bool {
+/// `object` is live, its lock is held, and it is `available` for `reason`.
+pub unsafe fn take(object: *mut DISPATCHER_HEADER, reason: TakeReason<'_>) -> bool {
     // SAFETY: per the contract.
     unsafe {
-        match kind(object) {
-            EVENT_SYNCHRONIZATION_OBJECT | SEMAPHORE_OBJECT | TIMER_SYNCHRONIZATION_OBJECT => {
+        match (kind(object), reason) {
+            (EVENT_SYNCHRONIZATION_OBJECT | SEMAPHORE_OBJECT | TIMER_SYNCHRONIZATION_OBJECT, _) => {
                 signal(object).fetch_sub(1, Ordering::Relaxed);
                 false
             }
-            MUTANT_OBJECT => mutex::taken(object.cast(), thread),
+            (MUTANT_OBJECT, TakeReason::Waiter(thread, _claim)) => {
+                mutex::taken(object.cast(), thread)
+            }
             _ => false,
         }
     }
@@ -309,7 +322,7 @@ pub unsafe fn satisfy(object: *mut DISPATCHER_HEADER) -> Woken {
                     .cast::<crate::ex::tp::WaitCompletionPacket>();
                 unlink(block);
                 if kind(object) != MUTANT_OBJECT {
-                    take(object, core::ptr::null_mut());
+                    take(object, TakeReason::Wcp);
                 }
                 crate::ex::tp::set_wcp_wake_link(wcp, woken.wcps);
                 woken.wcps = wcp;
@@ -324,16 +337,16 @@ pub unsafe fn satisfy(object: *mut DISPATCHER_HEADER) -> Woken {
             };
             // A thread already woken by something else keeps its block
             // here until it gets round to unlinking it: pass over it.
-            let Some(found) = thread::wait_register(waiter).claim(claim_status) else {
+            let Some(claim) = thread::wait_register(waiter).claim(claim_status) else {
                 continue;
             };
             unlink(block);
             // A thread waiting for all of several objects takes them
             // itself, all or none, when it has looked: it is only woken.
             if (&raw const (*block).WaitType).read() != WAIT_ALL {
-                let _ = take(object, waiter);
+                let _ = take(object, TakeReason::Waiter(waiter, &claim));
             }
-            if found == Claimed::Asleep {
+            if claim.is_asleep() {
                 thread::set_wake_link(waiter, woken.threads);
                 woken.threads = waiter;
             }
@@ -361,11 +374,11 @@ pub unsafe fn satisfy_one(object: *mut DISPATCHER_HEADER) -> Woken {
             }
             let waiter = (&raw const (*block).Thread).read().cast::<thread::Thread>();
             let key = u32::from((&raw const (*block).WaitKey).read());
-            let Some(found) = thread::wait_register(waiter).claim(key) else {
+            let Some(claim) = thread::wait_register(waiter).claim(key) else {
                 continue;
             };
             unlink(block);
-            if found == Claimed::Asleep {
+            if claim.is_asleep() {
                 thread::set_wake_link(waiter, woken.threads);
                 woken.threads = waiter;
             }
@@ -393,11 +406,11 @@ pub unsafe fn abandon_all(object: *mut DISPATCHER_HEADER, status: u32) -> Woken 
                 continue;
             }
             let waiter = (&raw const (*block).Thread).read().cast::<thread::Thread>();
-            let Some(found) = thread::wait_register(waiter).claim(status) else {
+            let Some(claim) = thread::wait_register(waiter).claim(status) else {
                 continue;
             };
             unlink(block);
-            if found == Claimed::Asleep {
+            if claim.is_asleep() {
                 thread::set_wake_link(waiter, woken.threads);
                 woken.threads = waiter;
             }

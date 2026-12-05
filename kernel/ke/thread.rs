@@ -1262,8 +1262,8 @@ pub unsafe fn request_terminate(target: *mut Thread, status: nk_ntabi::status::N
             return;
         }
         // Wake if sleeping in `wait_objects` (even non-alertable).
-        if let Some(claimed) = (*target).wait.claim(super::wait::STATUS_KERNEL_APC) {
-            if claimed == nk_ke::Claimed::Asleep {
+        if let Some(claim) = (*target).wait.claim(super::wait::STATUS_KERNEL_APC) {
+            if claim.is_asleep() {
                 make_ready(target);
             }
             return;

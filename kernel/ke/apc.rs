@@ -126,7 +126,7 @@ pub fn user_queue_empty() -> bool {
 /// `target` is a live `Thread`; caller holds `target`'s `ObjectLock`
 /// (`Rank::DispatcherObject` < `Rank::Apc`) and has verified `target` is in an
 /// alertable `UserMode` wait.
-pub(super) unsafe fn claim_user_apc_wait(target: *mut thread::Thread) -> Option<nk_ke::Claimed> {
+pub(super) unsafe fn claim_user_apc_wait(target: *mut thread::Thread) -> Option<nk_ke::WaitClaim> {
     // SAFETY: per caller contract; `apc_lock` serializes `user_queue(target)`
     // with `KeInsertQueueApc`, `KeRemoveQueueApc`, and `pop_user_apc`.
     unsafe {
@@ -500,7 +500,7 @@ pub unsafe extern "C" fn KeInsertQueueApc(
                         None
                     };
                     match claimed {
-                        Some(found) => (Signal::Unwait, found == nk_ke::Claimed::Asleep),
+                        Some(claim) => (Signal::Unwait, claim.is_asleep()),
                         None if byte(target, STATE) == state::RUNNING => {
                             (rules::signal(d, special, Place::Running), false)
                         }
