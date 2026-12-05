@@ -74,7 +74,7 @@ unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
     let info: &'static BootInfo = unsafe { &*info };
     // First of all: the processor block is where locks and IRQL keep
     // their state, and the console takes a lock. Validate BootInfo before
-    // trusting any field (BOOT-6).
+    // trusting any field.
     // SAFETY: single-threaded early boot on CPU 0.
     unsafe { arch::cpu_init() };
     if !info.is_valid() {
@@ -163,7 +163,7 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
             kprintln!("ke: {running} processors running");
         }
         Err(why) => {
-            // Non-fatal BSP-only fallback (BOOT-1): keep booting on processor 0
+            // Non-fatal BSP-only fallback: keep booting on processor 0
             // if secondary processor bring-up fails on unusual hardware.
             ke::time::update_processor_count(1);
             kprintln!("ke: SMP bring-up failed ({why}); continuing BSP-only");

@@ -442,8 +442,7 @@ pub unsafe fn set_kernel_stack(base: u64, top: u64) {
 /// via inlined `NtCurrentTeb()`.
 pub fn set_user_gs_base(base: u64) {
     // Disable interrupts so the thread cannot migrate between writing
-    // `IA32_KERNEL_GS_BASE` and updating this processor's `KPCR.Used_Self`
-    //.
+    // `IA32_KERNEL_GS_BASE` and updating this processor's `KPCR.Used_Self`.
     let saved = super::interrupts_off();
     // SAFETY: writing `IA32_KERNEL_GS_BASE` only affects the swapped-out GS
     // base visible after `swapgs`; with interrupts off, `pcr()` stays on this

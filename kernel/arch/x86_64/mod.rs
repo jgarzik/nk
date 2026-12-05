@@ -92,7 +92,7 @@ fn inb(port: u16) -> u8 {
 
 /// The diagnostic UART: a 16550 on I/O ports, probed via its scratch register
 /// and initialized to 115200 8N1 so bare-metal machines without a COM port
-/// return `None` instead of hanging on `TX_EMPTY` (`PORT-2`).
+/// return `None` instead of hanging on `TX_EMPTY`.
 pub struct Uart {
     port: u16,
 }
@@ -248,7 +248,7 @@ static SYSTEM_CR3: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 
 /// Record the System PML4, rebuild its low half (`0..256`) from the final
 /// post-`ExitBootServices` firmware runtime regions (removing the loader's
-/// `LoaderCode` mapping and mapping runtime MMIO uncached, `PORT-1`), and
+/// `LoaderCode` mapping and mapping runtime MMIO uncached), and
 /// pre-allocate an empty PDPT for every unused high-half slot (`256..512`),
 /// so every user process PML4 that copies the high half shares all future
 /// kernel mappings without PML4 synchronization.

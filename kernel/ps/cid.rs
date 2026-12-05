@@ -103,7 +103,7 @@ impl CidTable {
     }
 
     /// Delete `id` using in-place backward-shift compaction (Knuth Algorithm R):
-    /// zero tombstones and zero heap allocation on process/thread teardown (`RUST-3`).
+    /// zero tombstones and zero heap allocation on process/thread teardown.
     fn remove(&mut self, id: u64) {
         if id == 0 {
             return;
@@ -150,7 +150,7 @@ impl CidTable {
 
 #[cfg(feature = "selftest")]
 /// Verify that heavy PID/TID churn compacts inline slots in place without
-/// tombstones or heap allocation (`RUST-3`).
+/// tombstones or heap allocation.
 pub fn verify_tombstone_rehash() -> Result<(), &'static str> {
     let mut tbl = crate::rt::try_box(CidTable::new()).map_err(|_| "cid table alloc failed")?;
     tbl.insert(4, 0x1000, true);
@@ -190,7 +190,7 @@ pub fn remove(id: u64) {
 
 /// Visit every live non-System `EPROCESS` in ascending PID order using a fixed
 /// stack-buffered chunk so OOM working-set trimming (`mm::trim`) performs zero
-/// heap allocation (`RUST-3`). Stops early when `f` returns `false`.
+/// heap allocation. Stops early when `f` returns `false`.
 pub fn for_each_user_process(mut f: impl FnMut(&ObRef<super::process::Process>) -> bool) {
     const CHUNK: usize = 16;
     let sys = super::process::system();

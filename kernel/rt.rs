@@ -126,7 +126,7 @@ pub fn try_push<T>(
 
 /// Fallibly allocate `value` on the kernel heap (`Box<T>`), returning
 /// `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion instead of calling the
-/// Rust allocation error handler (`RUST-3`).
+/// Rust allocation error handler.
 pub fn try_box<T>(value: T) -> Result<alloc::boxed::Box<T>, nk_ntabi::status::NTSTATUS> {
     let layout = Layout::new::<T>();
     if layout.size() == 0 {

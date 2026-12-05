@@ -225,7 +225,7 @@ pub unsafe extern "C" fn parse_device(
     // / `ObReferenceObjectByName` without an `OpenPacket`.
     let default_desired = if !access_state.is_null() {
         let as_ptr = access_state.cast::<ACCESS_STATE>();
-        // SAFETY: `access_state` is a live `ACCESS_STATE` (raw-pointer read, `RUST-1`).
+        // SAFETY: `access_state` is a live `ACCESS_STATE` (raw-pointer read).
         unsafe {
             (&raw const (*as_ptr).RemainingDesiredAccess).read()
                 | (&raw const (*as_ptr).PreviouslyGrantedAccess).read()
@@ -512,7 +512,7 @@ pub unsafe extern "C" fn parse_device(
             }
             if !access_state.is_null() {
                 let as_ptr = access_state.cast::<ACCESS_STATE>();
-                // SAFETY: `access_state` is a live `ACCESS_STATE` (raw-pointer write, `RUST-1`).
+                // SAFETY: `access_state` is a live `ACCESS_STATE` (raw-pointer write).
                 unsafe {
                     (&raw mut (*as_ptr).PreviouslyGrantedAccess).write(granted);
                     (&raw mut (*as_ptr).RemainingDesiredAccess).write(0);

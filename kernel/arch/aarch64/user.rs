@@ -1101,7 +1101,7 @@ pub unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
 
     // If this syscall requested self-termination or another thread marked us
     // terminating while it ran, unwind any active `KeUserModeCallback` first
-    //so suspended outer kernel frames run all their destructors,
+    // so suspended outer kernel frames run all their destructors,
     // then exit cleanly once `callback_frame()` is null.
     // SAFETY: `me` is the live current `Thread` at `PASSIVE_LEVEL`.
     if unsafe { thread::is_terminating(me) } {

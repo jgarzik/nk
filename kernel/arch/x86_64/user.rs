@@ -1373,7 +1373,7 @@ extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) 
 
     // If this syscall requested self-termination or another thread marked us
     // terminating while it ran, unwind any active `KeUserModeCallback` first
-    //so suspended outer kernel frames run all their destructors,
+    // so suspended outer kernel frames run all their destructors,
     // then exit cleanly once `callback_frame()` is null.
     // SAFETY: `me` is the running thread at `PASSIVE_LEVEL` with no locks held.
     if unsafe { thread::is_terminating(me) } {

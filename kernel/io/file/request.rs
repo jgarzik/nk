@@ -154,7 +154,7 @@ pub(super) unsafe fn start(file: *mut FILE_OBJECT, irp: *mut IRP, mode: i8) -> P
 }
 
 /// As [`start`], recording `caller_iosb` on the IRP's intrusive thread entry so
-/// `NtCancelSynchronousIoFile`can match an explicit `IoRequestToCancel`.
+/// `NtCancelSynchronousIoFile` can match an explicit `IoRequestToCancel`.
 ///
 /// # Safety
 /// As [`start`].

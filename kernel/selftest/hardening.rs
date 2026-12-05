@@ -4932,7 +4932,7 @@ nk_harden_ss_end:
                 }
                 let cur_thr = crate::ke::thread::current();
                 let unpriv_tok = crate::se::token::create(nk_se::token::Token::anonymous())
-                    .ok_or("failed to create anonymous token test")?;
+                    .ok_or("failed to create anonymous token for hardening test")?;
                 // Prepare a SYSTEM-only directory + symlink to `\Device\Null` so we
                 // can verify an unprivileged UserMode `NtCreateTransactionManager`
                 // cannot open a privileged log path as KernelMode.

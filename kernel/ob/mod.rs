@@ -1087,8 +1087,7 @@ pub unsafe fn open_by_name_with_state(
 /// and whether it existed already.
 /// Enforce `OBJ_PERMANENT` (`SeCreatePermanentPrivilege`), intermediate
 /// `DIRECTORY_TRAVERSE`, and parent `DIRECTORY_CREATE_OBJECT` /
-/// `DIRECTORY_CREATE_SUBDIRECTORY` checks for `UserMode` namespace insertions
-///.
+/// `DIRECTORY_CREATE_SUBDIRECTORY` checks for `UserMode` namespace insertions.
 fn check_namespace_create(
     start: Option<*mut u8>,
     path: &[u16],
@@ -1918,7 +1917,7 @@ pub unsafe extern "C" fn ObOpenObjectByName(
         Ok((found, granted, parse_st, parsed)) => {
             if !access_state.is_null() {
                 let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
-                // SAFETY: caller supplied a live `ACCESS_STATE` (raw-pointer write, `RUST-1`).
+                // SAFETY: caller supplied a live `ACCESS_STATE` (raw-pointer write).
                 unsafe {
                     (&raw mut (*as_ptr).PreviouslyGrantedAccess).write(granted);
                     (&raw mut (*as_ptr).RemainingDesiredAccess).write(0);

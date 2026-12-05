@@ -257,7 +257,7 @@ impl Job {
     }
 
     /// Terminate every still-live member `EPROCESS` in `self` using fixed
-    /// stack-buffered chunks (zero heap allocation on teardown, `RUST-3`), then
+    /// stack-buffered chunks (zero heap allocation on teardown), then
     /// signal the job's notification event.
     fn terminate_members(&self, exit_status: NTSTATUS) {
         const CHUNK: usize = 16;

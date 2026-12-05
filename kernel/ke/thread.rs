@@ -1421,8 +1421,8 @@ pub fn passive_ranks_depth() -> usize {
     with_passive_ranks_inner(|h| h.depth()).unwrap_or(0)
 }
 
-/// Inspect or update the running thread's `APC_LEVEL` raised-IRQL stack
-///. Returns `None` during early boot before threading starts.
+/// Inspect or update the running thread's `APC_LEVEL` raised-IRQL stack.
+/// Returns `None` during early boot before threading starts.
 pub(super) fn with_apc_irql_stack<R>(f: impl FnOnce(&mut nk_ke::IrqlStack<16>) -> R) -> Option<R> {
     let me = current();
     if me.is_null() {

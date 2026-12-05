@@ -416,8 +416,7 @@ unsafe fn paging_io_sync(
 
 /// Zero `[start, end)` directly on disk via synchronous paging writes when
 /// `file` has no cache map (`CcZeroDataOnDisk`). Partial head/tail sectors are
-/// read-modify-written so adjacent bytes outside `[start, end)` are preserved
-///.
+/// read-modify-written so adjacent bytes outside `[start, end)` are preserved.
 ///
 /// # Safety
 /// `file` is a live file object of a file system.

@@ -71,7 +71,7 @@ fn parse_rsdp(mem: &impl PhysMem, rsdp: u64) -> Option<(u64, u64)> {
 }
 
 /// The root table the RSDP at `rsdp` names, and the width of its
-/// entries: the XSDT when valid, falling back to the RSDT (BOOT-7).
+/// entries: the XSDT when valid, falling back to the RSDT.
 fn root(mem: &impl PhysMem, rsdp: u64) -> Option<(&[u8], usize)> {
     let (xsdt, rsdt) = parse_rsdp(mem, rsdp)?;
     if xsdt != 0
@@ -99,7 +99,7 @@ pub fn root_address(mem: &impl PhysMem, rsdp: u64) -> Option<u64> {
 }
 
 /// Parse the `_S5_` sleep-type package `(SLP_TYPa, SLP_TYPb)` from a DSDT/SSDT
-/// AML byte stream per ACPI §20.2.5 (BOOT-7 PM1 power-off fallback).
+/// AML byte stream per ACPI §20.2.5 (PM1 power-off fallback).
 ///
 /// Looks for `NameOp(0x08) ['\\'] "_S5_" PackageOp(0x12) PkgLength NumElements`
 /// followed by two integer elements (`ZeroOp`, `OneOp`, `BytePrefix`, `WordPrefix`,
@@ -540,8 +540,7 @@ pub struct PmTimer {
 pub const PM_TIMER_HZ: u64 = 3_579_545;
 
 /// The power-management timer described by a FADT (`FACP`) table, via
-/// ACPI 2.0+ `X_PM_TMR_BLK` (I/O port or MMIO) or legacy `PM_TMR_BLK`
-/// (`PORT-4`).
+/// ACPI 2.0+ `X_PM_TMR_BLK` (I/O port or MMIO) or legacy `PM_TMR_BLK`.
 pub fn pm_timer(fadt: &[u8]) -> Option<PmTimer> {
     let length = *fadt.get(91)?;
     let flags = u32_at(fadt, 112)?;

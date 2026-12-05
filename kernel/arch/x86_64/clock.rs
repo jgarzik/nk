@@ -3,7 +3,7 @@
 //!
 //! Neither says how fast it runs, so both are measured against the ACPI
 //! power-management timer (with HPET fallback when no PM timer exists),
-//! taking the median of three 20 ms windows to reject SMI/VM jitter (BOOT-4).
+//! taking the median of three 20 ms windows to reject SMI/VM jitter.
 
 use super::apic;
 use crate::hal::platform;
@@ -62,7 +62,7 @@ fn median3(mut v: [u64; SAMPLES]) -> u64 {
 }
 
 /// Spin bounds so a stuck or unimplemented PM timer / HPET cannot hang boot
-/// indefinitely (`PORT-4`).
+/// indefinitely.
 const MAX_EDGE_SPINS: u32 = 10_000_000;
 const MAX_WINDOW_SPINS: u64 = 200_000_000;
 
@@ -143,7 +143,7 @@ fn calibrate_via_pm_timer(timer: PmTimer) -> Result<u64, &'static str> {
 }
 
 /// Calibrate TSC and APIC timer against the HPET main counter when no ACPI
-/// PM timer is available or the PM timer fails to advance (BOOT-4, PORT-4).
+/// PM timer is available or the PM timer fails to advance.
 fn calibrate_via_hpet(hpet_pa: u64) -> Result<u64, &'static str> {
     let prot =
         nk_mm::protect::protection(nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_NOCACHE)

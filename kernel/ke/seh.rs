@@ -88,7 +88,7 @@ pub enum Guard {
 /// makes into a driver goes through here: the frame between is one the
 /// dispatcher knows, and `guard` says what it is to do there.
 ///
-/// For [`Guard::Nothing`], verifies at runtimethat no uncovered
+/// For [`Guard::Nothing`], verifies at runtime that no uncovered
 /// NK Rust RAII guard (`Thread::live_guards` or `PerCpu::nk_spin_guards`) is
 /// live above the innermost `Guard::Base` / `Guard::Undo` / [`drop_on_unwind`]
 /// frame.

@@ -119,7 +119,7 @@ fn unmap_and_unshare_session_view(pdpt: u64, entry: &SessionView) {
 
 /// Tear down any remaining session-space mapped views on session exit,
 /// dropping `SessionViews` lock BEFORE unmapping or dropping section
-/// references (— section teardown may invoke `IRP_MJ_CLOSE`).
+/// references (section teardown may invoke `IRP_MJ_CLOSE`).
 pub fn tear_down_views(pdpt: u64, views_lock: &PushLock<SessionViews>) {
     let drained: Vec<SessionView> = {
         let mut views = views_lock.lock();

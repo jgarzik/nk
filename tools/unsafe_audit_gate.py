@@ -128,7 +128,7 @@ PROVENANCE_RE = re.compile(r"\b(?:expose|with_exposed|without)_provenance(?:_mut
 REVIEW_ID_TAG_RE = re.compile(
     r"\b(?:ARCH|SEC|IO|SVC|KE|OB|MM|PS|PSSE|TM|CM|ETW|ALPC|FSCC|FSRTL|EXRTL|"
     r"PNP|PO|UB|ATOM|SEH|WHEA|PROTO|TOOL|ABI|PROC|SELFTEST|SYS|LIB|EXP|CC|"
-    r"HAL|LDR|MEM|SYNC|TEST)-[0-9]+\b"
+    r"HAL|LDR|MEM|SYNC|TEST|BOOT|RUST|PORT)-[0-9]+\b"
 )
 
 # Lexer regex finding the start of any Rust comment, raw/normal string, or char literal.

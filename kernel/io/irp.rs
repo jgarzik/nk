@@ -393,7 +393,7 @@ unsafe fn enroll_thread_irp(irp: *mut IRP, sync_iosb: Option<usize>) {
 }
 
 /// Enroll a synchronous NK-allocated `irp` onto the current thread's intrusive
-/// `irp_list` so `NtCancelSynchronousIoFile`and thread exit can cancel
+/// `irp_list` so `NtCancelSynchronousIoFile` and thread exit can cancel
 /// it safely.
 ///
 /// # Safety

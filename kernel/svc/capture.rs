@@ -1118,7 +1118,7 @@ impl DeferredUserOut<IO_STATUS_BLOCK> {
     }
 }
 
-// ---- Scoped, non-Copy consuming User*<'s> handles----
+// ---- Scoped, non-Copy consuming User*<'s> handles ----
 
 /// Scoped, non-`Copy`, single-fetch read-only caller pointer tied to a syscall
 /// [`Requestor`] lifetime.

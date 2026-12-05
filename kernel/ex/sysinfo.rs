@@ -1318,7 +1318,7 @@ pub(crate) fn set_system_information(
         // class 54 (`SystemLoadGdiDriverInSystemSpace`) loads into system space.
         let load_flags = if class == 26 { 1 } else { 0 };
         // SAFETY: `info_ptr` is a valid kernel `SYSTEM_GDI_DRIVER_INFORMATION`
-        // accessed strictly via raw pointers (`RUST-1`).
+        // accessed strictly via raw pointers.
         let driver_name_ptr = unsafe { &raw const (*info_ptr).DriverName };
         // SAFETY: `driver_name_ptr` points to a valid kernel `UNICODE_STRING`.
         let st = unsafe {

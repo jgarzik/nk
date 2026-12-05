@@ -443,8 +443,8 @@ nk_trap_common:
     mov x0, sp
     bl {handler}
     msr daifset, #2
-    // Disposition 2: `NtCallbackReturn` or terminating callback unwind
-    //. All Rust frames have returned cleanly; hand
+    // Disposition 2: `NtCallbackReturn` or terminating callback unwind.
+    // All Rust frames have returned cleanly; hand
     // `(saved_sp, status)` from `frame.x[0..2]` directly to `nk_callback_return`.
     cmp w0, #2
     b.ne 3f

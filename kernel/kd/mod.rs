@@ -19,7 +19,7 @@ static CONSOLE: SpinLock<console::ConsoleHub> =
 static FBCON_MODE: AtomicU8 = AtomicU8::new(fbcon::Mode::Auto as u8);
 
 /// When `bugcheck=halt` is passed on the kernel command line (for bare-metal
-/// debugging, BOOT-2), fatal stops halt with the screen/serial preserved
+/// debugging), fatal stops halt with the screen/serial preserved
 /// instead of powering off immediately.
 static BUGCHECK_HALT: AtomicBool = AtomicBool::new(false);
 

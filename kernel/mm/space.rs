@@ -72,8 +72,8 @@ impl PageLockState {
 /// Maximum secured ranges (`MmSecureVirtualMemory`) per process.
 const MAX_SECURED_RANGES: usize = 4096;
 
-/// Pre-allocated per-VAD bitmap for `MEM_WRITE_WATCH` dirty-page tracking
-/// (`RUST-3`). Allocated once when the VAD is created so page faults and
+/// Pre-allocated per-VAD bitmap for `MEM_WRITE_WATCH` dirty-page tracking.
+/// Allocated once when the VAD is created so page faults and
 /// working-set trims record dirty pages in O(1) with zero heap allocation.
 pub struct WriteWatchBitmap {
     base: u64,
@@ -505,7 +505,7 @@ impl AddressSpaceInner {
     }
 
     /// Record a write to `page` inside a `MEM_WRITE_WATCH` VAD rooted at
-    /// `vad_start` (O(1), zero heap allocation on page fault / trim, `RUST-3`).
+    /// `vad_start` (O(1), zero heap allocation on page fault / trim).
     pub fn record_write_watch(&mut self, vad_start: u64, page: u64) {
         if let Some(bm) = self.write_watch.get_mut(&vad_start) {
             bm.mark(page);

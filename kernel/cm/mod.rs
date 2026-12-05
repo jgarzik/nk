@@ -864,7 +864,7 @@ pub unsafe extern "C" fn parse_key(
                 backup_restore_rights(ctx.options, remaining, access_mode, ctx.caller_token);
             if priv_rights != 0 {
                 // SAFETY: `access_state` is a valid `ACCESS_STATE`; update via raw pointers
-                // rather than creating `&mut ACCESS_STATE` over a caller-owned struct (`RUST-1`).
+                // rather than creating `&mut ACCESS_STATE` over a caller-owned struct.
                 unsafe {
                     let prev = (&raw const (*as_ptr).PreviouslyGrantedAccess).read();
                     (&raw mut (*as_ptr).PreviouslyGrantedAccess).write(prev | priv_rights);

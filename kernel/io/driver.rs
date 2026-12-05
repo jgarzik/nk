@@ -578,7 +578,7 @@ pub(super) fn load(
     }
     // SAFETY: the driver object and its device list are live; devices made
     // during entry become usable now (walked under `device::DATABASE`).
-    // Discard `INIT` pagesright after `DriverEntry` succeeds so no
+    // Discard `INIT` pages right after `DriverEntry` succeeds so no
     // writable+executable `INIT` pages survive.
     unsafe {
         super::device::mark_driver_devices_initialized(object);
@@ -1472,8 +1472,8 @@ unsafe fn call_reinitialize(entry: Reinitialize, flag: u32) {
 }
 
 /// Remove and drop all pending reinitialization registrations belonging to
-/// `driver` from both `boot` and `later` queues, balancing their OB references
-///. Performs no heap allocation.
+/// `driver` from both `boot` and `later` queues, balancing their OB references.
+/// Performs no heap allocation.
 ///
 /// # Safety
 /// `driver` is a live `DRIVER_OBJECT` that the caller holds a reference to.

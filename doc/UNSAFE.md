@@ -47,11 +47,11 @@ points to the design document that holds the mechanism.
 
 5. **Foreign memory has no references.** Memory a driver, Ring 3, another
    process, or firmware can mutate concurrently is never accessed through `&T`,
-   `&mut T`, or Rust slices (`&[T]` / `&mut [T]`). Access takes one of four
-   forms only: (a) owned copy via `Pod` / fallible capture, (b) index-based raw
-   view (`ForeignSlice`), (c) assembly byte leaves (`arch::bytes`), or (d)
-   typed raw / `NonNull` / `Opaque<T>` intrusive pointers. Single shared words
-   follow the shared-word access policy (atomic vs lock-guarded, never mixed).
+   `&mut T`, or Rust slices (`&[T]` / `&mut [T]`). Access uses owned copies via
+   `Pod` / fallible capture, fault-protected copy leaves (`mm::user::copy`),
+   field-by-field raw-pointer access (`&raw const` / `&raw mut` / `Opaque<T>`),
+   or typed raw / `NonNull` intrusive pointers. Single shared words follow the
+   shared-word access policy (atomic vs lock-guarded, never mixed).
    - *Enforcer:* `lib/ntabi` field types and `tools/unsafe_audit_gate.py`;
      `doc/LOCKING.md`.
 
@@ -102,11 +102,12 @@ points to the design document that holds the mechanism.
 12. **`unsafe` lives in listed files.** Never use `static mut`. Hardware and
     MMIO access lives in `kernel/arch/` and `kernel/hal/` using volatile raw
     operations; `#[cfg(target_arch)]` is confined to `kernel/arch/` and
-    `kernel/selftest/`. Pure `lib/` crates use `#![forbid(unsafe_code)]` (where
-    a `lib/` crate requires `unsafe`, confine it to one `#[allow(unsafe_code)]`
-    module under crate-level `#![deny(unsafe_code)]`). Every zero-unsafe leaf
-    file carries `#![deny(unsafe_code)]` or `#![forbid(unsafe_code)]`; every
-    production file containing `unsafe` is listed in the shrinking manifest
+    `kernel/selftest/`. Pure `lib/` crates use `#![forbid(unsafe_code)]`; where
+    a `lib/` crate requires `unsafe` (such as intrusive queues or the arena
+    heap), confine it to the minimum required modules with `#[deny(unsafe_code)]`
+    on the rest of the crate. Every zero-unsafe leaf file carries
+    `#![deny(unsafe_code)]` or `#![forbid(unsafe_code)]`; every production file
+    containing `unsafe` is listed in the shrinking manifest
     `tools/unsafe_tcb.txt`.
     - *Enforcer:* rustc `static_mut_refs` / `unsafe_code` lints and
       `tools/unsafe_audit_gate.py` (`make unsafe-check`).
