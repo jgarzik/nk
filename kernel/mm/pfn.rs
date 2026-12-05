@@ -27,8 +27,17 @@ pub struct Frames {
 /// `lib/mm` and `doc/LOCKING.md` say `Rank::Pfn` guards.
 pub static PFN: SpinLock<Option<Frames>> = SpinLock::new(Rank::Pfn, None);
 
+/// Lock witness tag for [`PFN`] (`Rank::Pfn`).
+pub struct PfnLock;
+
 /// The lock held: the allocator and the database.
 pub type Guard = LockGuard<'static, Option<Frames>>;
+
+// SAFETY: `PFN` is a singleton `SpinLock<Option<Frames>>`; holding `Guard`
+// proves exclusive ownership of `PfnLock`.
+unsafe impl nk_ke::LockRead<PfnLock> for Guard {}
+// SAFETY: as above.
+unsafe impl nk_ke::LockWrite<PfnLock> for Guard {}
 
 /// Take the PFN lock. Stops the system if called before [`init`].
 pub fn lock() -> Guard {
@@ -185,7 +194,7 @@ pub fn pin_frame(pfn: u64, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::st
         let (ss, _) = super::section::locate_proto(e.original_pte, e.pte);
         // SAFETY: a resident prototype frame keeps its subsection and control area live.
         let ca = unsafe { &*(*ss).ca };
-        ca.locked_pages.set(ca.locked_pages.get() + 1);
+        ca.locked_pages.update(&mut guard, |n| n + 1);
         Ok(())
     } else {
         db.pin_kernel(pfn)
@@ -212,7 +221,7 @@ pub fn try_pin_if_unpinned(pfn: u64, mark_dirty_if_proto: bool) -> bool {
         let (ss, _) = super::section::locate_proto(e.original_pte, e.pte);
         // SAFETY: a resident prototype frame keeps its subsection and control area live.
         let ca = unsafe { &*(*ss).ca };
-        ca.locked_pages.set(ca.locked_pages.get() + 1);
+        ca.locked_pages.update(&mut guard, |n| n + 1);
         true
     } else {
         db.pin_kernel(pfn).is_ok()
@@ -278,17 +287,20 @@ pub unsafe fn unpin_frame(pfn: u64) {
     let mut kick_writer = false;
     {
         let mut guard = lock();
-        let f = frames(&mut guard);
-        if pfn >= f.db.len() {
-            return;
-        }
-        let e = *f.db.get(pfn);
+        let e = {
+            let f = frames(&mut guard);
+            if pfn >= f.db.len() {
+                return;
+            }
+            *f.db.get(pfn)
+        };
         if e.has(nk_mm::pfn::flag::PROTOTYPE) {
             let (ss, _) = super::section::locate_proto(e.original_pte, e.pte);
             // SAFETY: a pinned prototype frame keeps its subsection and control area live.
             let ca = unsafe { &*(*ss).ca };
-            ca.locked_pages.set(ca.locked_pages.get().saturating_sub(1));
-            match f.db.dereference(pfn, ca.no_write(), false) {
+            ca.locked_pages.update(&mut guard, |n| n.saturating_sub(1));
+            let no_write = ca.no_write(&guard);
+            match frames(&mut guard).db.dereference(pfn, no_write, false) {
                 Ok(Some(Location::Modified)) => kick_writer = true,
                 Ok(_) => {}
                 Err(err) => {
@@ -296,6 +308,7 @@ pub unsafe fn unpin_frame(pfn: u64) {
                 }
             }
         } else {
+            let f = frames(&mut guard);
             match f.db.unpin_kernel(pfn) {
                 Ok(true) => {
                     let ok = f.bitmap.dealloc(pfn, 1);

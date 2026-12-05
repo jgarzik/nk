@@ -468,11 +468,11 @@ pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                 // SAFETY: as above.
                 let ca = unsafe { &*ca_ptr };
                 let e = *pfn::frames(&mut g).db.get(head_pfn);
-                if !ca.is_pagefile()
+                if !ca.is_pagefile(&g)
                     || e.has(flag::WRITE_IN_PROGRESS)
                     || e.has(flag::READ_IN_PROGRESS)
                     || !matches!(
-                        Proto::decode(ss.protos[pg_idx].load(Ordering::Relaxed)),
+                        Proto::decode(ss.protos[pg_idx].read(&g)),
                         Proto::Transition(f) if f == head_pfn
                     )
                 {
@@ -484,8 +484,8 @@ pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                     continue;
                 }
                 pfn::frames(&mut g).db.get_mut(head_pfn).flags |= flag::WRITE_IN_PROGRESS;
-                ca.flushes.set(ca.flushes.get() + 1);
-                ss.views.set(ss.views.get() + 1);
+                ca.flushes.update(&mut g, |f| f + 1);
+                ss.views.update(&mut g, |v| v + 1);
                 cands[ncands] = PfSwapCand {
                     ca: ca_ptr,
                     ss: ss_ptr,
@@ -547,23 +547,23 @@ pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                     && e_now.share_count == 0
                     && e_now.ref_count == 1
                     && matches!(
-                        Proto::decode(proto.load(Ordering::Relaxed)),
+                        Proto::decode(proto.read(&g)),
                         Proto::Transition(f) if f == c.pfn
                     );
                 let _ = pfn::frames(&mut g).db.dereference(c.pfn, true, false);
                 if can_evict && let Some((pf_idx, pg_off)) = c.slot {
                     if pfn::frames(&mut g).db.release(c.pfn).is_ok() {
                         pfn::give_back_released(&mut g, c.pfn);
-                        proto.store(
+                        proto.set(
+                            &mut g,
                             Proto::Pagefile {
                                 pf_index: pf_idx,
                                 page_offset: pg_off,
                             }
                             .encode(),
-                            Ordering::Relaxed,
                         );
-                        ss.swapped.set(ss.swapped.get() + 1);
-                        section::page_left(&g, ss);
+                        ss.swapped.update(&mut g, |s| s + 1);
+                        section::page_left(&mut g, ss);
                         round_swapped += 1;
                     } else {
                         unused_slots[n_unused] = (pf_idx, pg_off);
@@ -573,10 +573,10 @@ pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                     unused_slots[n_unused] = slot;
                     n_unused += 1;
                 }
-                ss.views.set(ss.views.get().saturating_sub(1));
-                ca.flushes.set(ca.flushes.get().saturating_sub(1));
-                section::unused_subsection(&g, ss);
-                section::check(&g, ca);
+                ss.views.update(&mut g, |v| v.saturating_sub(1));
+                ca.flushes.update(&mut g, |f| f.saturating_sub(1));
+                section::unused_subsection(&mut g, ss);
+                section::check(&mut g, ca);
             }
         }
         for &(pf_idx, pg_off) in &unused_slots[..n_unused] {

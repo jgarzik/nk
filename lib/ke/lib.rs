@@ -26,8 +26,8 @@ use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
-    Ordering,
+    AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64,
+    AtomicUsize, Ordering,
 };
 
 /// A rule broken. Each is a kernel bug; the kernel stops on it.
@@ -767,6 +767,7 @@ pub unsafe trait LockWrite<L>: LockRead<L> {}
 ///   `&mut impl LockWrite<L>` for the singleton lock `L`.
 /// - References returned by [`get`](Self::get) and [`get_mut`](Self::get_mut)
 ///   borrow the guard for their entire lifetime, preventing aliasing.
+#[repr(transparent)]
 pub struct LockedCell<T, L> {
     value: UnsafeCell<T>,
     _lock: PhantomData<fn() -> L>,
@@ -819,6 +820,26 @@ impl<T, L> LockedCell<T, L> {
     #[inline]
     pub fn replace(&self, guard: &mut impl LockWrite<L>, value: T) -> T {
         core::mem::replace(self.get_mut(guard), value)
+    }
+
+    /// Read-modify-write a `Copy` value while holding `L` exclusively, returning
+    /// the new value.
+    #[inline]
+    pub fn update(&self, guard: &mut impl LockWrite<L>, f: impl FnOnce(T) -> T) -> T
+    where
+        T: Copy,
+    {
+        let slot = self.get_mut(guard);
+        let next = f(*slot);
+        *slot = next;
+        next
+    }
+
+    /// Mutably borrow the inner value when the caller has exclusive `&mut self`
+    /// ownership (e.g., during teardown after detaching from shared lists).
+    #[inline]
+    pub fn get_mut_unshared(&mut self) -> &mut T {
+        self.value.get_mut()
     }
 
     /// Consume the cell and return the inner value.
@@ -891,6 +912,38 @@ impl_atomic_scalar!(AtomicUsize, usize);
 impl_atomic_scalar!(AtomicI32, i32);
 impl_atomic_scalar!(AtomicI64, i64);
 
+impl<T> sealed::Sealed for AtomicPtr<T> {}
+impl<T> AtomicScalar for AtomicPtr<T> {
+    type Value = *mut T;
+
+    #[inline]
+    fn load_relaxed(&self) -> *mut T {
+        self.load(Ordering::Relaxed)
+    }
+    #[inline]
+    fn load_acquire(&self) -> *mut T {
+        self.load(Ordering::Acquire)
+    }
+    #[inline]
+    fn store_relaxed(&self, value: *mut T) {
+        self.store(value, Ordering::Relaxed);
+    }
+    #[inline]
+    fn store_release(&self, value: *mut T) {
+        self.store(value, Ordering::Release);
+    }
+}
+
+impl<T, L> PeekCell<AtomicPtr<T>, L> {
+    /// Create a new lock-written, lock-free-peekable pointer cell.
+    pub const fn new(value: *mut T) -> Self {
+        Self {
+            inner: AtomicPtr::new(value),
+            _lock: PhantomData,
+        }
+    }
+}
+
 /// Scalar field written exclusively under singleton lock `L`, while permitting
 /// explicit, deliberately stale lock-free reads via [`peek`](Self::peek) (or
 /// paired [`set_release`](Self::set_release) / [`peek_acquire`](Self::peek_acquire))
@@ -913,6 +966,7 @@ impl_atomic_scalar!(AtomicI64, i64);
 /// // Writing with the wrong lock guard must fail to compile:
 /// cell.set(&mut gb, 42);
 /// ```
+#[repr(transparent)]
 pub struct PeekCell<A, L> {
     inner: A,
     _lock: PhantomData<fn() -> L>,
@@ -926,6 +980,7 @@ pub type PeekU64<L> = PeekCell<AtomicU64, L>;
 pub type PeekUsize<L> = PeekCell<AtomicUsize, L>;
 pub type PeekI32<L> = PeekCell<AtomicI32, L>;
 pub type PeekI64<L> = PeekCell<AtomicI64, L>;
+pub type PeekPtr<T, L> = PeekCell<AtomicPtr<T>, L>;
 
 impl<A: AtomicScalar, L> PeekCell<A, L> {
     /// Read the authoritative value while holding lock `L`.
@@ -948,6 +1003,24 @@ impl<A: AtomicScalar, L> PeekCell<A, L> {
         self.inner.store_release(value);
     }
 
+    /// Replace the value while holding lock `L` exclusively (`Relaxed`),
+    /// returning the previous value.
+    #[inline]
+    pub fn replace(&self, _guard: &mut impl LockWrite<L>, value: A::Value) -> A::Value {
+        let prev = self.inner.load_relaxed();
+        self.inner.store_relaxed(value);
+        prev
+    }
+
+    /// Replace the value while holding lock `L` exclusively (`Release`),
+    /// returning the previous value.
+    #[inline]
+    pub fn replace_release(&self, _guard: &mut impl LockWrite<L>, value: A::Value) -> A::Value {
+        let prev = self.inner.load_relaxed();
+        self.inner.store_release(value);
+        prev
+    }
+
     /// Read-modify-write under lock `L` using plain `Relaxed` load + store
     /// (no locked RMW instruction needed since `L` serializes writers).
     /// Returns the new value.
@@ -959,6 +1032,19 @@ impl<A: AtomicScalar, L> PeekCell<A, L> {
     ) -> A::Value {
         let next = f(self.inner.load_relaxed());
         self.inner.store_relaxed(next);
+        next
+    }
+
+    /// Read-modify-write under lock `L` with a `Release` store, pairing with
+    /// lock-free [`peek_acquire`](Self::peek_acquire) readers. Returns the new value.
+    #[inline]
+    pub fn update_release(
+        &self,
+        _guard: &mut impl LockWrite<L>,
+        f: impl FnOnce(A::Value) -> A::Value,
+    ) -> A::Value {
+        let next = f(self.inner.load_relaxed());
+        self.inner.store_release(next);
         next
     }
 
@@ -1113,6 +1199,7 @@ pub unsafe trait OwnerWitness<W> {}
 /// - Shared-witness methods (`get`, `set`, `replace`, `update`) never expose
 ///   references to the interior value across user closures or `Drop`, matching
 ///   `core::cell::Cell`'s aliasing discipline.
+#[repr(transparent)]
 pub struct OwnerCell<T, W> {
     value: UnsafeCell<T>,
     _witness: PhantomData<fn() -> W>,
@@ -1749,21 +1836,33 @@ mod tests {
         // SAFETY: single-threaded host test witness for `TestLock`.
         unsafe impl LockWrite<TestLock> for TestWriteGuard {}
 
-        let lc: LockedCell<u32, TestLock> = LockedCell::new(7);
+        let mut lc: LockedCell<u32, TestLock> = LockedCell::new(7);
         let r = TestReadGuard;
         let mut w = TestWriteGuard;
         assert_eq!(lc.read(&r), 7);
         lc.set(&mut w, 11);
-        assert_eq!(*lc.get(&w), 11);
-        assert_eq!(lc.replace(&mut w, 19), 11);
-        assert_eq!(lc.into_inner(), 19);
+        assert_eq!(lc.update(&mut w, |v| v + 2), 13);
+        assert_eq!(*lc.get(&w), 13);
+        assert_eq!(lc.replace(&mut w, 19), 13);
+        *lc.get_mut_unshared() = 23;
+        assert_eq!(lc.into_inner(), 23);
 
         let pc: PeekU32<TestLock> = PeekU32::new(3);
         assert_eq!(pc.peek(), 3);
         assert_eq!(pc.update(&mut w, |v| v + 4), 7);
         assert_eq!(pc.get(&r), 7);
-        pc.set_release(&mut w, 99);
+        assert_eq!(pc.replace(&mut w, 12), 7);
+        assert_eq!(pc.update_release(&mut w, |v| v + 8), 20);
+        assert_eq!(pc.replace_release(&mut w, 99), 20);
         assert_eq!(pc.peek_acquire(), 99);
+
+        let mut target = 5u32;
+        let pp: PeekPtr<u32, TestLock> = PeekPtr::new(core::ptr::null_mut());
+        assert!(pp.peek().is_null());
+        assert!(pp.replace_release(&mut w, &raw mut target).is_null());
+        assert_eq!(pp.peek_acquire(), &raw mut target);
+        assert_eq!(size_of::<LockedCell<u64, TestLock>>(), size_of::<u64>());
+        assert_eq!(size_of::<PeekU64<TestLock>>(), size_of::<u64>());
 
         let bo: BootOnce<(u32, u64)> = BootOnce::new();
         assert!(!bo.is_initialized());

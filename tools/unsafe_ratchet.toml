@@ -112,9 +112,9 @@ transmute_allowlist = [
 
 [production]
 interior_unsafe_fn = 1105
-unsafe_stmts = 13873
+unsafe_stmts = 13862
 safe_fn_raw_ptr = 322
-unsafe_impl_send_sync = 94
+unsafe_impl_send_sync = 93
 missing_invariants = 20
 per_the_contract_safe = 33
 per_the_contract_interior = 834
@@ -122,7 +122,7 @@ mode_lowering = 82
 dot_body = 77
 provenance = 292
 ignored_user_params = 56
-atomics = 436
+atomics = 405
 
 [selftest]
 unsafe_stmts = 6315
@@ -160,7 +160,7 @@ atomics = 43
 
 [subsystems.cc]
 interior_unsafe_fn = 44
-unsafe_stmts = 566
+unsafe_stmts = 562
 safe_fn_raw_ptr = 15
 unsafe_impl_send_sync = 5
 missing_invariants = 0
@@ -170,7 +170,7 @@ mode_lowering = 0
 dot_body = 1
 provenance = 0
 ignored_user_params = 0
-atomics = 34
+atomics = 12
 
 [subsystems.cm]
 interior_unsafe_fn = 17
@@ -314,9 +314,9 @@ atomics = 2
 
 [subsystems.mm]
 interior_unsafe_fn = 57
-unsafe_stmts = 626
+unsafe_stmts = 619
 safe_fn_raw_ptr = 56
-unsafe_impl_send_sync = 13
+unsafe_impl_send_sync = 12
 missing_invariants = 0
 per_the_contract_safe = 0
 per_the_contract_interior = 39
@@ -324,7 +324,7 @@ mode_lowering = 1
 dot_body = 1
 provenance = 16
 ignored_user_params = 3
-atomics = 40
+atomics = 31
 
 [subsystems.ob]
 interior_unsafe_fn = 85

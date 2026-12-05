@@ -93,10 +93,10 @@ impl PagefileBacking {
             }
             // SAFETY: valid under `pfn::lock()`.
             let proto = unsafe { &(*ss_ptr).protos[pg_idx] };
-            match Proto::decode(proto.load(Ordering::Relaxed)) {
+            match Proto::decode(proto.read(&g)) {
                 Proto::Valid(frame) | Proto::Transition(frame) => {
                     if pfn::frames(&mut g).db.share(frame).is_ok() {
-                        proto.store(Proto::Valid(frame).encode(), Ordering::Relaxed);
+                        proto.set(&mut g, Proto::Valid(frame).encode());
                         return Ok(Some(frame * PAGE_SIZE as u64));
                     }
                     return Err(STATUS_INSUFFICIENT_RESOURCES);
@@ -126,11 +126,11 @@ impl PagefileBacking {
                     let mut g = pfn::lock();
                     // SAFETY: `ss_ptr` is pinned by `hold_subsection`.
                     let proto = unsafe { &(*ss_ptr).protos[pg_idx] };
-                    let raw = proto.load(Ordering::Relaxed);
+                    let raw = proto.read(&g);
                     match Proto::decode(raw) {
                         Proto::Valid(frame) | Proto::Transition(frame) => {
                             if pfn::frames(&mut g).db.share(frame).is_ok() {
-                                proto.store(Proto::Valid(frame).encode(), Ordering::Relaxed);
+                                proto.set(&mut g, Proto::Valid(frame).encode());
                                 Action::Shared(frame * PAGE_SIZE as u64)
                             } else {
                                 return Err(STATUS_INSUFFICIENT_RESOURCES);
@@ -175,16 +175,18 @@ impl PagefileBacking {
                             // SAFETY: as above.
                             let ca = unsafe { &*self.ca };
                             let proto = &ss.protos[pg_idx];
-                            let cur = proto.load(Ordering::Relaxed);
+                            let cur = proto.read(&g);
                             if matches!(Proto::decode(cur), Proto::Subsection(_) | Proto::Zero) {
                                 let proto_addr = core::ptr::from_ref(proto).addr() as u64;
                                 let original = Proto::Subsection(ss_ptr.addr() as u64).encode();
-                                let db = &mut pfn::frames(&mut g).db;
-                                db.allocate(frame, proto_addr, original, false);
-                                db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
-                                proto.store(Proto::Valid(frame).encode(), Ordering::Relaxed);
-                                ss.resident.set(ss.resident.get() + 1);
-                                ca.pfn_refs.set(ca.pfn_refs.get() + 1);
+                                {
+                                    let db = &mut pfn::frames(&mut g).db;
+                                    db.allocate(frame, proto_addr, original, false);
+                                    db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
+                                }
+                                proto.set(&mut g, Proto::Valid(frame).encode());
+                                ss.resident.update(&mut g, |r| r + 1);
+                                ca.pfn_refs.update(&mut g, |r| r + 1);
                                 true
                             } else {
                                 false
@@ -219,9 +221,9 @@ impl PagefileBacking {
                         let _pin = SlotPin(pf_index, page_offset);
                         // Re-verify `proto == raw` after pinning to prevent ABA.
                         let still_same = {
-                            let _g = pfn::lock();
+                            let g = pfn::lock();
                             // SAFETY: `ss_ptr` is pinned by `hold_subsection`.
-                            unsafe { (*ss_ptr).protos[pg_idx].load(Ordering::Relaxed) == raw }
+                            unsafe { (*ss_ptr).protos[pg_idx].read(&g) == raw }
                         };
                         if !still_same {
                             continue;
@@ -243,16 +245,18 @@ impl PagefileBacking {
                             // SAFETY: as above.
                             let ca = unsafe { &*self.ca };
                             let proto = &ss.protos[pg_idx];
-                            if proto.load(Ordering::Relaxed) == raw {
+                            if proto.read(&g) == raw {
                                 let proto_addr = core::ptr::from_ref(proto).addr() as u64;
                                 let original = Proto::Subsection(ss_ptr.addr() as u64).encode();
-                                let db = &mut pfn::frames(&mut g).db;
-                                db.allocate(frame, proto_addr, original, false);
-                                db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
-                                proto.store(Proto::Valid(frame).encode(), Ordering::Relaxed);
-                                ss.resident.set(ss.resident.get() + 1);
-                                ss.swapped.set(ss.swapped.get().saturating_sub(1));
-                                ca.pfn_refs.set(ca.pfn_refs.get() + 1);
+                                {
+                                    let db = &mut pfn::frames(&mut g).db;
+                                    db.allocate(frame, proto_addr, original, false);
+                                    db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
+                                }
+                                proto.set(&mut g, Proto::Valid(frame).encode());
+                                ss.resident.update(&mut g, |r| r + 1);
+                                ss.swapped.update(&mut g, |s| s.saturating_sub(1));
+                                ca.pfn_refs.update(&mut g, |r| r + 1);
                                 true
                             } else {
                                 false
@@ -289,13 +293,13 @@ fn hold_subsection(
 ) -> Result<*mut section::Subsection, NTSTATUS> {
     let mut spare = section::spare_subsection();
     let found = {
-        let g = pfn::lock();
+        let mut g = pfn::lock();
         // SAFETY: caller guarantees `ca` is live.
-        let found = section::subsection_or(&g, unsafe { &*ca }, ss_idx, &mut spare);
+        let found = section::subsection_or(&mut g, unsafe { &*ca }, ss_idx, &mut spare);
         if let Some(ss) = found {
             // SAFETY: valid under `pfn::lock()`.
             let ss_ref = unsafe { &*ss };
-            ss_ref.views.set(ss_ref.views.get() + 1);
+            ss_ref.views.update(&mut g, |v| v + 1);
         }
         found
     };
@@ -306,11 +310,11 @@ fn hold_subsection(
 /// Release a temporary `ss.views` reference taken by [`hold_subsection`].
 fn release_subsection_hold(ss: *mut section::Subsection) {
     {
-        let g = pfn::lock();
+        let mut g = pfn::lock();
         // SAFETY: held by our temporary view reference until here.
         let ss_ref = unsafe { &*ss };
-        ss_ref.views.set(ss_ref.views.get().saturating_sub(1));
-        section::unused_subsection(&g, ss_ref);
+        ss_ref.views.update(&mut g, |v| v.saturating_sub(1));
+        section::unused_subsection(&mut g, ss_ref);
     }
     section::reap();
 }
@@ -532,10 +536,10 @@ impl ImageBacking {
                     let mut g = pfn::lock();
                     // SAFETY: `ss_ptr` is pinned by `hold_subsection`.
                     let proto = unsafe { &(*ss_ptr).protos[pg_idx] };
-                    match Proto::decode(proto.load(Ordering::Relaxed)) {
+                    match Proto::decode(proto.read(&g)) {
                         Proto::Valid(frame) | Proto::Transition(frame) => {
                             if pfn::frames(&mut g).db.share(frame).is_ok() {
-                                proto.store(Proto::Valid(frame).encode(), Ordering::Relaxed);
+                                proto.set(&mut g, Proto::Valid(frame).encode());
                                 return Ok(frame * PAGE_SIZE as u64);
                             }
                             return Err(STATUS_INSUFFICIENT_RESOURCES);
@@ -563,7 +567,7 @@ impl ImageBacking {
                     let ca = unsafe { &*self.ca };
                     let proto = &ss.protos[pg_idx];
                     if matches!(
-                        Proto::decode(proto.load(Ordering::Relaxed)),
+                        Proto::decode(proto.read(&g)),
                         Proto::Subsection(_) | Proto::Zero
                     ) {
                         let proto_addr = core::ptr::from_ref(proto).addr() as u64;
@@ -571,9 +575,9 @@ impl ImageBacking {
                         pfn::frames(&mut g)
                             .db
                             .allocate(frame, proto_addr, original, false);
-                        proto.store(Proto::Valid(frame).encode(), Ordering::Relaxed);
-                        ss.resident.set(ss.resident.get() + 1);
-                        ca.pfn_refs.set(ca.pfn_refs.get() + 1);
+                        proto.set(&mut g, Proto::Valid(frame).encode());
+                        ss.resident.update(&mut g, |r| r + 1);
+                        ca.pfn_refs.update(&mut g, |r| r + 1);
                         true
                     } else {
                         false
@@ -1172,13 +1176,11 @@ unsafe fn create_file_section_from_object(
             };
             if res.is_err() {
                 {
-                    let g = pfn::lock();
+                    let mut g = pfn::lock();
                     // SAFETY: `ica.section_refs` was incremented for us above.
                     let ica_ref = unsafe { &*ica };
-                    ica_ref
-                        .section_refs
-                        .set(ica_ref.section_refs.get().saturating_sub(1));
-                    let _ = section::check_image(&g, ica_ref);
+                    ica_ref.section_refs.update(&mut g, |r| r.saturating_sub(1));
+                    let _ = section::check_image(&mut g, ica_ref);
                 }
                 section::reap();
             }
@@ -1233,13 +1235,11 @@ unsafe fn create_file_section_from_object(
         };
         if res.is_err() && !ica.is_null() {
             {
-                let g = pfn::lock();
+                let mut g = pfn::lock();
                 // SAFETY: `ica.section_refs` was incremented for us above.
                 let ica_ref = unsafe { &*ica };
-                ica_ref
-                    .section_refs
-                    .set(ica_ref.section_refs.get().saturating_sub(1));
-                let _ = section::check_image(&g, ica_ref);
+                ica_ref.section_refs.update(&mut g, |r| r.saturating_sub(1));
+                let _ = section::check_image(&mut g, ica_ref);
             }
             section::reap();
         }
@@ -1309,13 +1309,11 @@ unsafe fn create_file_section_from_object(
         };
         if res.is_err() {
             {
-                let g = pfn::lock();
+                let mut g = pfn::lock();
                 // SAFETY: `ca.section_refs` was incremented for us above.
                 let ca_ref = unsafe { &*ca };
-                ca_ref
-                    .section_refs
-                    .set(ca_ref.section_refs.get().saturating_sub(1));
-                let _ = section::check(&g, ca_ref);
+                ca_ref.section_refs.update(&mut g, |r| r.saturating_sub(1));
+                let _ = section::check(&mut g, ca_ref);
             }
             section::reap();
         }
@@ -1342,13 +1340,13 @@ fn adjust_data_view_counts(
         for idx in first_ss..=last_ss {
             let mut spare = section::spare_subsection();
             let attached = {
-                let g = pfn::lock();
+                let mut g = pfn::lock();
                 // SAFETY: `ca` is kept alive by the section object.
                 let ca_ref = unsafe { &*ca };
-                if let Some(ss) = section::subsection_or(&g, ca_ref, idx, &mut spare) {
+                if let Some(ss) = section::subsection_or(&mut g, ca_ref, idx, &mut spare) {
                     // SAFETY: `ss` is valid under the PFN lock.
                     let ss_ref = unsafe { &*ss };
-                    ss_ref.views.set(ss_ref.views.get() + 1);
+                    ss_ref.views.update(&mut g, |v| v + 1);
                     true
                 } else {
                     false
@@ -1358,7 +1356,7 @@ fn adjust_data_view_counts(
             if !attached {
                 // Roll back subsections already incremented in `first_ss..idx`.
                 {
-                    let g = pfn::lock();
+                    let mut g = pfn::lock();
                     // SAFETY: `ca` is kept alive by the section object.
                     let ca_ref = unsafe { &*ca };
                     for rb in first_ss..idx {
@@ -1366,29 +1364,27 @@ fn adjust_data_view_counts(
                         if !ss.is_null() {
                             // SAFETY: valid under PFN lock.
                             let ss_ref = unsafe { &*ss };
-                            ss_ref.views.set(ss_ref.views.get().saturating_sub(1));
-                            section::unused_subsection(&g, ss_ref);
+                            ss_ref.views.update(&mut g, |v| v.saturating_sub(1));
+                            section::unused_subsection(&mut g, ss_ref);
                         }
                     }
-                    section::check(&g, ca_ref);
+                    section::check(&mut g, ca_ref);
                 }
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
         }
-        let _g = pfn::lock();
+        let mut g = pfn::lock();
         // SAFETY: `ca` is alive via the section object.
         let ca_ref = unsafe { &*ca };
-        ca_ref.mapped_views.set(ca_ref.mapped_views.get() + 1);
-        ca_ref.user_refs.set(ca_ref.user_refs.get() + 1);
+        ca_ref.mapped_views.update(&mut g, |v| v + 1);
+        ca_ref.user_refs.update(&mut g, |v| v + 1);
         if writable {
-            ca_ref
-                .writable_user_refs
-                .set(ca_ref.writable_user_refs.get() + 1);
+            ca_ref.writable_user_refs.update(&mut g, |v| v + 1);
         }
         Ok(())
     } else {
         {
-            let g = pfn::lock();
+            let mut g = pfn::lock();
             // SAFETY: `ca` is kept alive by the view's reference to the section.
             let ca_ref = unsafe { &*ca };
             for idx in first_ss..=last_ss {
@@ -1396,22 +1392,18 @@ fn adjust_data_view_counts(
                 if !ss.is_null() {
                     // SAFETY: valid under PFN lock.
                     let ss_ref = unsafe { &*ss };
-                    ss_ref.views.set(ss_ref.views.get().saturating_sub(1));
-                    section::unused_subsection(&g, ss_ref);
+                    ss_ref.views.update(&mut g, |v| v.saturating_sub(1));
+                    section::unused_subsection(&mut g, ss_ref);
                 }
             }
-            ca_ref
-                .mapped_views
-                .set(ca_ref.mapped_views.get().saturating_sub(1));
-            ca_ref
-                .user_refs
-                .set(ca_ref.user_refs.get().saturating_sub(1));
+            ca_ref.mapped_views.update(&mut g, |v| v.saturating_sub(1));
+            ca_ref.user_refs.update(&mut g, |v| v.saturating_sub(1));
             if writable {
                 ca_ref
                     .writable_user_refs
-                    .set(ca_ref.writable_user_refs.get().saturating_sub(1));
+                    .update(&mut g, |v| v.saturating_sub(1));
             }
-            section::check(&g, ca_ref);
+            section::check(&mut g, ca_ref);
         }
         section::reap();
         Ok(())
@@ -2067,21 +2059,24 @@ pub(super) unsafe fn trim_proto_page(
     }
     // SAFETY: valid under PFN lock.
     let proto_slot = unsafe { &(*ss).protos[pg_idx] };
-    if !matches!(Proto::decode(proto_slot.load(Ordering::Relaxed)), Proto::Valid(f) if f == frame) {
+    if !matches!(Proto::decode(proto_slot.read(&g)), Proto::Valid(f) if f == frame) {
         return false;
     }
-    let db = &mut pfn::frames(&mut g).db;
-    if dirty {
-        db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
-    }
-    let no_write = ca_ref.no_write();
-    match db.unshare(frame, no_write, false) {
+    let no_write = ca_ref.no_write(&g);
+    let unshared = {
+        let db = &mut pfn::frames(&mut g).db;
+        if dirty {
+            db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
+        }
+        db.unshare(frame, no_write, false)
+    };
+    match unshared {
         Ok(nk_mm::pfn::Unshared::Listed(loc)) => {
-            proto_slot.store(Proto::Transition(frame).encode(), Ordering::Relaxed);
+            proto_slot.set(&mut g, Proto::Transition(frame).encode());
             loc == nk_mm::pfn::Location::Modified
         }
         Ok(nk_mm::pfn::Unshared::Transition) => {
-            proto_slot.store(Proto::Transition(frame).encode(), Ordering::Relaxed);
+            proto_slot.set(&mut g, Proto::Transition(frame).encode());
             false
         }
         Ok(nk_mm::pfn::Unshared::StillMapped) => false,
@@ -2114,32 +2109,33 @@ unsafe fn release_proto_page(ca: *mut ControlArea, page_idx: u64, pa: u64, dirty
         let ss = ca_ref.subsection(&g, ss_idx);
         let shared = if !ss.is_null() {
             // SAFETY: valid under PFN lock.
-            let proto = unsafe { (*ss).protos[pg_idx].load(Ordering::Relaxed) };
+            let proto = unsafe { (*ss).protos[pg_idx].read(&g) };
             matches!(Proto::decode(proto), Proto::Valid(f) if f == frame)
         } else {
             false
         };
         let mut kick = false;
         if shared {
-            let db = &mut pfn::frames(&mut g).db;
-            if dirty {
-                db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
-            }
-            let no_write = ca_ref.no_write();
-            match db.unshare(frame, no_write, false) {
+            let no_write = ca_ref.no_write(&g);
+            let unshared = {
+                let db = &mut pfn::frames(&mut g).db;
+                if dirty {
+                    db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
+                }
+                db.unshare(frame, no_write, false)
+            };
+            match unshared {
                 Ok(nk_mm::pfn::Unshared::Listed(loc)) => {
                     // SAFETY: `ss` is non-null and valid under PFN lock.
                     unsafe {
-                        (*ss).protos[pg_idx]
-                            .store(Proto::Transition(frame).encode(), Ordering::Relaxed);
+                        (*ss).protos[pg_idx].set(&mut g, Proto::Transition(frame).encode());
                     }
                     kick = loc == nk_mm::pfn::Location::Modified;
                 }
                 Ok(nk_mm::pfn::Unshared::Transition) => {
                     // SAFETY: `ss` is non-null and valid under PFN lock.
                     unsafe {
-                        (*ss).protos[pg_idx]
-                            .store(Proto::Transition(frame).encode(), Ordering::Relaxed);
+                        (*ss).protos[pg_idx].set(&mut g, Proto::Transition(frame).encode());
                     }
                 }
                 Ok(nk_mm::pfn::Unshared::StillMapped) => {}
@@ -2228,7 +2224,7 @@ pub fn is_shared_frame(
         return false;
     }
     // SAFETY: valid under PFN lock.
-    let proto = unsafe { (*ss).protos[pg_idx].load(Ordering::Relaxed) };
+    let proto = unsafe { (*ss).protos[pg_idx].read(&g) };
     matches!(Proto::decode(proto), Proto::Valid(f) if f == frame)
 }
 
@@ -2638,13 +2634,13 @@ pub fn fault_mapped_page(
             let ss = {
                 let mut spare = section::spare_subsection();
                 let found = {
-                    let g = pfn::lock();
+                    let mut g = pfn::lock();
                     // SAFETY: `ca` is live via `section_ref`.
-                    let found = section::subsection_or(&g, unsafe { &*ca }, ss_idx, &mut spare);
+                    let found = section::subsection_or(&mut g, unsafe { &*ca }, ss_idx, &mut spare);
                     if let Some(ss) = found {
                         // SAFETY: `ss` is valid under PFN lock.
                         let ss_ref = unsafe { &*ss };
-                        ss_ref.views.set(ss_ref.views.get() + 1);
+                        ss_ref.views.update(&mut g, |v| v + 1);
                     }
                     found
                 };
@@ -2656,11 +2652,11 @@ pub fn fault_mapped_page(
             };
             let release_ss_hold = || {
                 {
-                    let g = pfn::lock();
+                    let mut g = pfn::lock();
                     // SAFETY: held by our temporary view ref until here.
                     let ss_ref = unsafe { &*ss };
-                    ss_ref.views.set(ss_ref.views.get().saturating_sub(1));
-                    section::unused_subsection(&g, ss_ref);
+                    ss_ref.views.update(&mut g, |v| v.saturating_sub(1));
+                    section::unused_subsection(&mut g, ss_ref);
                 }
                 section::reap();
             };
@@ -3627,7 +3623,7 @@ pub(super) unsafe fn section_is_page_committed(
         return false;
     }
     // SAFETY: valid under `pfn::lock()`.
-    let raw = unsafe { (*ss_ptr).protos[pg_idx].load(Ordering::Relaxed) };
+    let raw = unsafe { (*ss_ptr).protos[pg_idx].read(&g) };
     !matches!(Proto::decode(raw), Proto::Subsection(_) | Proto::Zero)
 }
 

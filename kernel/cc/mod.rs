@@ -36,14 +36,14 @@ pub mod vacb;
 
 use crate::arch::seh::Context;
 use crate::ke::seh::{self, EXCEPTION_NONCONTINUABLE, Guard, raise};
-use crate::ke::spinlock::{Rank, SpinLock};
+use crate::ke::spinlock::{Guard as SpinGuard, Rank, SpinLock};
 use crate::mm::pool;
 use crate::mm::section::SectionRef;
-use core::cell::{Cell, UnsafeCell};
+use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use nk_cc::mbcb::Mbcb;
 use nk_cc::vacbidx::VacbIndex;
+use nk_ke::{LockRead, LockWrite, LockedCell, PeekI64, PeekPtr, PeekU32, PeekU64};
 use nk_ntabi::cc::CACHE_UNINITIALIZE_EVENT;
 use nk_ntabi::io::{FILE_OBJECT, SECTION_OBJECT_POINTERS};
 use nk_ntabi::ke::KEVENT;
@@ -72,16 +72,37 @@ pub mod flag {
     pub const BEING_DELETED: u32 = 0x8000_0000;
 }
 
+/// Lock witness tag for [`MASTER`] (`Rank::CcMaster`).
+pub struct CcMasterLock;
+
+/// Lock witness tag for [`DIRTY`] (`Rank::CcDirty`).
+pub struct CcDirtyLock;
+
+/// Guard proving [`MASTER`] is held.
+pub type MasterGuard = SpinGuard<'static, Master>;
+
+// SAFETY: `MASTER` is a singleton `SpinLock<Master>`; holding `SpinGuard<'_, Master>`
+// proves exclusive ownership of `CcMasterLock`.
+unsafe impl LockRead<CcMasterLock> for SpinGuard<'_, Master> {}
+// SAFETY: as above.
+unsafe impl LockWrite<CcMasterLock> for SpinGuard<'_, Master> {}
+
+// SAFETY: `DIRTY` is a singleton `SpinLock<Dirty>`; holding `SpinGuard<'_, Dirty>`
+// proves exclusive ownership of `CcDirtyLock`.
+unsafe impl LockRead<CcDirtyLock> for SpinGuard<'_, Dirty> {}
+// SAFETY: as above.
+unsafe impl LockWrite<CcDirtyLock> for SpinGuard<'_, Dirty> {}
+
 /// A private cache map: one per file object caching a file.
 pub struct Pcm {
-    pub file_object: Cell<*mut FILE_OBJECT>,
-    pub scm: Cell<*mut Scm>,
+    pub file_object: LockedCell<*mut FILE_OBJECT, CcMasterLock>,
+    pub scm: LockedCell<*mut Scm, CcMasterLock>,
     /// The next on the shared cache map's list, under [`MASTER`].
-    next: Cell<*mut Pcm>,
+    next: LockedCell<*mut Pcm, CcMasterLock>,
     /// The last two reads, under [`MASTER`].
-    pub history: Cell<nk_cc::readahead::History>,
-    /// The read-ahead granularity minus one.
-    pub read_ahead_mask: AtomicU32,
+    pub history: LockedCell<nk_cc::readahead::History, CcMasterLock>,
+    /// The read-ahead granularity minus one, under [`MASTER`].
+    pub read_ahead_mask: LockedCell<u32, CcMasterLock>,
 }
 
 /// `PFLUSH_TO_LSN` callback registered via [`CcSetLogHandleForFileEx`].
@@ -100,57 +121,55 @@ pub type DirtyPageRoutine = unsafe extern "C" fn(
 
 /// A shared cache map: one per cached file.
 pub struct Scm {
-    // Under MASTER.
-    pub open_count: Cell<u32>,
+    pub open_count: LockedCell<u32, CcMasterLock>,
     /// References the cache manager's own work holds: a flush, a
     /// creation or deletion in progress. The map is not deleted while
     /// one is held.
-    pub refs: Cell<u32>,
-    /// Written under [`MASTER`]; atomic so pin/read-ahead/copy paths can read
-    /// flags and sizes without holding [`MASTER`].
-    pub flags: AtomicU32,
-    pub file_size: AtomicI64,
-    pub valid_data_length: AtomicI64,
-    pub valid_data_goal: AtomicI64,
-    pub section_size: AtomicU64,
-    next: Cell<*mut Scm>,
-    prev: Cell<*mut Scm>,
-    privates: Cell<*mut Pcm>,
-    uninit_events: Cell<*mut CACHE_UNINITIALIZE_EVENT>,
+    pub refs: LockedCell<u32, CcMasterLock>,
+    /// Written under [`MASTER`]; lock-free peekable for pin/read-ahead/copy paths.
+    pub flags: PeekU32<CcMasterLock>,
+    pub file_size: PeekI64<CcMasterLock>,
+    pub valid_data_length: LockedCell<i64, CcMasterLock>,
+    pub valid_data_goal: LockedCell<i64, CcMasterLock>,
+    pub section_size: PeekU64<CcMasterLock>,
+    next: LockedCell<*mut Scm, CcMasterLock>,
+    prev: LockedCell<*mut Scm, CcMasterLock>,
+    privates: LockedCell<*mut Pcm, CcMasterLock>,
+    uninit_events: LockedCell<*mut CACHE_UNINITIALIZE_EVENT, CcMasterLock>,
     /// Paging writes taken out of the dirty bitmap/BCBs and currently in
     /// flight, and synchronous flushes waiting on them; under [`MASTER`].
-    pub(super) inflight: Cell<*mut flush::InFlight>,
-    pub(super) flush_waiters: Cell<*mut flush::FlushWaiter>,
+    pub(super) inflight: LockedCell<*mut flush::InFlight, CcMasterLock>,
+    pub(super) flush_waiters: LockedCell<*mut flush::FlushWaiter, CcMasterLock>,
     /// Per-map shutdown drain retry/terminal state, independent of dirty
     /// bits; under [`MASTER`].
-    pub(super) drain: Cell<nk_cc::drain::MapDrainState>,
+    pub(super) drain: LockedCell<nk_cc::drain::MapDrainState, CcMasterLock>,
     /// Optional volume log handle + WAL flush-to-LSN callback (`CcSetLogHandleForFileEx`),
     /// guarded by [`MASTER`].
-    pub log_handle: Cell<*mut core::ffi::c_void>,
-    pub flush_to_lsn: Cell<Option<FlushToLsnCallback>>,
-    pub query_log_flags: Cell<u32>,
+    pub log_handle: LockedCell<*mut core::ffi::c_void, CcMasterLock>,
+    pub flush_to_lsn: LockedCell<Option<FlushToLsnCallback>, CcMasterLock>,
+    pub query_log_flags: LockedCell<u32, CcMasterLock>,
     // Set while the map is being created, then fixed until it is
     // deleted.
     pub sop: *mut SECTION_OBJECT_POINTERS,
     /// The file object the cache manager holds a reference on: the
-    /// first that cached the file.
-    pub file_object: Cell<*mut FILE_OBJECT>,
+    /// first that cached the file; published under [`MASTER`].
+    pub file_object: PeekPtr<FILE_OBJECT, CcMasterLock>,
     pub callbacks: *const nk_ntabi::cc::CACHE_MANAGER_CALLBACKS,
     pub lazy_write_context: *mut core::ffi::c_void,
     /// The pages a queued write-behind writes, updated under [`MASTER`].
-    pub pages_to_write: AtomicU64,
+    pub pages_to_write: PeekU64<CcMasterLock>,
     section: UnsafeCell<Option<SectionRef>>,
     /// Under `vacb::VACBS`.
     index: UnsafeCell<Option<VacbIndex>>,
-    /// Updated under [`DIRTY`]; atomic so lock-free readers do not race.
-    pub dirty_pages: AtomicU64,
+    /// Updated under [`DIRTY`]; lock-free peekable for query paths.
+    pub dirty_pages: PeekU64<CcDirtyLock>,
     /// Guards `bcbs` and `mbcb` (`PassiveRank::CcBcb`).
     bcb_lock: crate::ex::pushlock::RankedGuardedMutex,
     bcbs: UnsafeCell<alloc::vec::Vec<*mut pin::Bcb>>,
     mbcb: UnsafeCell<Mbcb>,
     /// The first file object's private map lives here.
     pcm: Pcm,
-    pcm_used: Cell<bool>,
+    pcm_used: LockedCell<bool, CcMasterLock>,
 }
 
 /// A thread waiting for a shared cache map's creation or deletion on
@@ -325,8 +344,8 @@ impl Scm {
             return;
         }
         let (lh, cb) = {
-            let _m = MASTER.lock();
-            (self.log_handle.get(), self.flush_to_lsn.get())
+            let m = MASTER.lock();
+            (self.log_handle.read(&m), self.flush_to_lsn.read(&m))
         };
         if let Some(f) = cb {
             // SAFETY: file system registered `FlushToLsn` via `CcSetLogHandleForFileEx`;
@@ -361,10 +380,10 @@ pub unsafe extern "C" fn CcSetLogHandleForFileEx(
     let Some(scm) = (unsafe { scm_of(file).as_ref() }) else {
         return;
     };
-    let _m = MASTER.lock();
-    scm.log_handle.set(log_handle);
-    scm.flush_to_lsn.set(flush_to_lsn);
-    scm.query_log_flags.set(query_log_flags);
+    let mut m = MASTER.lock();
+    scm.log_handle.set(&mut m, log_handle);
+    scm.flush_to_lsn.set(&mut m, flush_to_lsn);
+    scm.query_log_flags.set(&mut m, query_log_flags);
 }
 
 /// [`CcGetDirtyPages`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccgetdirtypages):
@@ -384,29 +403,31 @@ pub unsafe extern "C" fn CcGetDirtyPages(
     let mut matching: alloc::vec::Vec<*const Scm> = alloc::vec::Vec::new();
     loop {
         let needed = {
-            let m = MASTER.lock();
+            let mut m = MASTER.lock();
             let mut count = 0usize;
             let mut cur = m.head;
             while !cur.is_null() {
                 // SAFETY: all maps on `MASTER`'s list are live under `MASTER`.
                 let scm = unsafe { &*cur };
-                if (scm.flags() & flag::BEING_DELETED) == 0 && scm.log_handle.get() == log_handle {
+                if (scm.flags.get(&m) & flag::BEING_DELETED) == 0
+                    && scm.log_handle.read(&m) == log_handle
+                {
                     count += 1;
                 }
-                cur = scm.next.get();
+                cur = scm.next.read(&m);
             }
             if count <= matching.capacity() {
                 let mut cur = m.head;
                 while !cur.is_null() {
                     // SAFETY: all maps on `MASTER`'s list are live under `MASTER`.
                     let scm = unsafe { &*cur };
-                    if (scm.flags() & flag::BEING_DELETED) == 0
-                        && scm.log_handle.get() == log_handle
+                    if (scm.flags.get(&m) & flag::BEING_DELETED) == 0
+                        && scm.log_handle.read(&m) == log_handle
                     {
-                        scm.refs.set(scm.refs.get() + 1);
+                        scm.refs.update(&mut m, |r| r + 1);
                         matching.push(cur.cast_const());
                     }
-                    cur = scm.next.get();
+                    cur = scm.next.read(&m);
                 }
                 0
             } else {
@@ -476,17 +497,17 @@ pub unsafe extern "C" fn CcGetDirtyPages(
                 let scm_ptr = state.list[state.next];
                 // SAFETY: we hold an extra `refs` count on `scm_ptr`.
                 let scm = unsafe { &*scm_ptr };
-                let fo = scm.file_object.get();
+                let fo = scm.file_object.peek_acquire();
                 state.entries.clear();
                 scm.with_bcbs(|bcbs, _| {
                     for &bptr in bcbs.iter() {
                         // SAFETY: BCBs on list are live under `bcb_lock`.
                         let b = unsafe { &*bptr };
-                        let _d = DIRTY.lock();
-                        if b.is_dirty() {
-                            let old = b.oldest_lsn.load(Ordering::Acquire);
-                            let new = b.newest_lsn.load(Ordering::Acquire);
-                            drop(_d);
+                        let d = DIRTY.lock();
+                        if b.dirty.get(&d) {
+                            let old = b.oldest_lsn.read(&d);
+                            let new = b.newest_lsn.read(&d);
+                            drop(d);
                             state
                                 .entries
                                 .push((b.file_offset as i64, b.byte_length, old, new));
@@ -539,16 +560,18 @@ pub unsafe extern "C" fn CcIsThereDirtyLoggedPages(
 ) -> u8 {
     let total: u64 = {
         let m = MASTER.lock();
-        let _d = DIRTY.lock();
+        let d = DIRTY.lock();
         let mut sum = 0u64;
         let mut cur = m.head;
         while !cur.is_null() {
             // SAFETY: live under `MASTER`.
             let scm = unsafe { &*cur };
-            if (scm.flags() & flag::BEING_DELETED) == 0 && scm.log_handle.get() == log_handle {
-                sum = sum.saturating_add(scm.dirty_pages.load(Ordering::Acquire));
+            if (scm.flags.get(&m) & flag::BEING_DELETED) == 0
+                && scm.log_handle.read(&m) == log_handle
+            {
+                sum = sum.saturating_add(scm.dirty_pages.get(&d));
             }
-            cur = scm.next.get();
+            cur = scm.next.read(&m);
         }
         sum
     };
@@ -590,14 +613,9 @@ pub unsafe extern "C" fn CcGetCachedDirtyPageCountForFile(
     if scm_ptr.is_null() {
         return u32::MAX;
     }
-    let _d = DIRTY.lock();
+    let d = DIRTY.lock();
     // SAFETY: `SharedCacheMap` is live under `MASTER`.
-    unsafe {
-        (*scm_ptr)
-            .dirty_pages
-            .load(Ordering::Acquire)
-            .min(u64::from(u32::MAX)) as u32
-    }
+    unsafe { (*scm_ptr).dirty_pages.get(&d).min(u64::from(u32::MAX)) as u32 }
 }
 
 /// `CcSetParallelFlushFile`: opt a cached stream in or out of parallel flushing.
@@ -635,14 +653,14 @@ pub unsafe fn pcm_of(file: *mut FILE_OBJECT) -> Option<&'static Pcm> {
 
 /// Take a reference on `scm` for the cache manager's own work.
 pub fn reference(scm: &Scm) {
-    let _m = MASTER.lock();
-    scm.refs.set(scm.refs.get() + 1);
+    let mut m = MASTER.lock();
+    scm.refs.update(&mut m, |r| r + 1);
 }
 
 /// Give back a [`reference`].
 pub fn dereference(scm: &Scm) {
-    let _m = MASTER.lock();
-    scm.refs.set(scm.refs.get() - 1);
+    let mut m = MASTER.lock();
+    scm.refs.update(&mut m, |r| r - 1);
 }
 
 /// Wait on [`MASTER`] for a `BEING_CREATED` or `BEING_DELETED` map on
@@ -676,17 +694,17 @@ pub fn wait_lifecycle(
 /// `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
 pub unsafe fn acquire_map(sop: *mut SECTION_OBJECT_POINTERS) -> Option<&'static Scm> {
     loop {
-        let m = MASTER.lock();
+        let mut m = MASTER.lock();
         // SAFETY: per the contract; the field is the cache manager's under `MASTER`.
         let scm = unsafe { (*sop).SharedCacheMap }.cast::<Scm>();
         // SAFETY: a map the field names is live under `MASTER`.
         match unsafe { scm.as_ref() } {
             None => return None,
-            Some(s) if s.flags() & (flag::BEING_CREATED | flag::BEING_DELETED) != 0 => {
+            Some(s) if s.flags.get(&m) & (flag::BEING_CREATED | flag::BEING_DELETED) != 0 => {
                 wait_lifecycle(m, sop);
             }
             Some(s) => {
-                s.refs.set(s.refs.get() + 1);
+                s.refs.update(&mut m, |r| r + 1);
                 return Some(s);
             }
         }
@@ -694,14 +712,14 @@ pub unsafe fn acquire_map(sop: *mut SECTION_OBJECT_POINTERS) -> Option<&'static 
 }
 
 impl Scm {
-    /// Current lifecycle and attribute flags.
+    /// Lock-free acquire peek of the lifecycle and attribute flags.
     pub fn flags(&self) -> u32 {
-        self.flags.load(Ordering::Acquire)
+        self.flags.peek_acquire()
     }
 
-    /// Replace the flag word (caller holds [`MASTER`]).
-    pub fn set_flags(&self, value: u32) {
-        self.flags.store(value, Ordering::Release);
+    /// Replace the flag word while holding [`MASTER`].
+    pub fn set_flags(&self, m: &mut MasterGuard, value: u32) {
+        self.flags.set_release(m, value);
     }
 
     /// The file's section.
@@ -723,8 +741,8 @@ impl Scm {
     }
 
     /// The first private map on the list, or null. Under [`MASTER`].
-    pub fn first_private(&self) -> *mut Pcm {
-        self.privates.get()
+    pub fn first_private(&self, m: &MasterGuard) -> *mut Pcm {
+        self.privates.read(m)
     }
 
     /// The file object's FCB header's `Flags2` and whether it is a

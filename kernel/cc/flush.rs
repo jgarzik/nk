@@ -51,14 +51,15 @@ fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
 /// # Safety
 /// `node` lives on the caller's stack until [`finish_inflight`] unlinks it.
 unsafe fn register_inflight(scm: &Scm, node: *mut InFlight, start: u64, end: u64) {
-    let _m = MASTER.lock();
+    let mut m = MASTER.lock();
+    let head = scm.inflight.read(&m);
     // SAFETY: per the contract; guarded by `MASTER`.
     unsafe {
         (*node).start = start;
         (*node).end = end;
-        (*node).next = scm.inflight.get();
+        (*node).next = head;
     }
-    scm.inflight.set(node);
+    scm.inflight.set(&mut m, node);
 }
 
 /// Remove `node` from `scm.inflight` and wake any synchronous flushes
@@ -66,17 +67,17 @@ unsafe fn register_inflight(scm: &Scm, node: *mut InFlight, start: u64, end: u64
 /// failed fatally without redirtying.
 fn finish_inflight(scm: &Scm, node: *mut InFlight, fatal: Option<NTSTATUS>) {
     let woken = {
-        let _m = MASTER.lock();
+        let mut m = MASTER.lock();
         // SAFETY: `node` is on `scm.inflight`, guarded by `MASTER`.
         let (start, end) = unsafe { ((*node).start, (*node).end) };
-        let mut cursor = scm.inflight.get();
+        let mut cursor = scm.inflight.read(&m);
         let mut prev: *mut InFlight = core::ptr::null_mut();
         while !cursor.is_null() {
             // SAFETY: nodes live on their writers' stacks until unlinked here.
             let next = unsafe { (*cursor).next };
             if cursor == node {
                 if prev.is_null() {
-                    scm.inflight.set(next);
+                    scm.inflight.set(&mut m, next);
                 } else {
                     // SAFETY: as above.
                     unsafe { (*prev).next = next };
@@ -87,7 +88,7 @@ fn finish_inflight(scm: &Scm, node: *mut InFlight, fatal: Option<NTSTATUS>) {
             cursor = next;
         }
         let mut woken: *mut FlushWaiter = core::ptr::null_mut();
-        let mut w = scm.flush_waiters.get();
+        let mut w = scm.flush_waiters.read(&m);
         let mut w_prev: *mut FlushWaiter = core::ptr::null_mut();
         while !w.is_null() {
             // SAFETY: waiters live on their sleepers' stacks until detached
@@ -101,7 +102,7 @@ fn finish_inflight(scm: &Scm, node: *mut InFlight, fatal: Option<NTSTATUS>) {
                         (*w).fatal.set(status);
                     }
                     if w_prev.is_null() {
-                        scm.flush_waiters.set(next);
+                        scm.flush_waiters.set(&mut m, next);
                     } else {
                         (*w_prev).next = next;
                     }
@@ -140,8 +141,8 @@ pub(super) fn wait_overlapping_inflight(scm: &Scm, start: u64, end: u64) -> Opti
         event: event.as_mut_ptr(),
     };
     let must_wait = {
-        let _m = MASTER.lock();
-        let mut at = scm.inflight.get();
+        let mut m = MASTER.lock();
+        let mut at = scm.inflight.read(&m);
         let mut hit = false;
         while !at.is_null() {
             // SAFETY: nodes on `scm.inflight` live on their writers' stacks
@@ -155,12 +156,13 @@ pub(super) fn wait_overlapping_inflight(scm: &Scm, start: u64, end: u64) -> Opti
             }
         }
         if hit {
+            let next_waiter = scm.flush_waiters.read(&m);
             // SAFETY: stack event and waiter, signalled before we return.
             unsafe {
                 crate::ke::wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0);
-                waiter.next = scm.flush_waiters.get();
+                waiter.next = next_waiter;
             }
-            scm.flush_waiters.set(&raw mut waiter);
+            scm.flush_waiters.set(&mut m, &raw mut waiter);
         }
         hit
     };
@@ -194,11 +196,8 @@ pub fn charge(scm: &Scm, pages: i64) {
     {
         let _m = MASTER.lock();
         let mut d = DIRTY.lock();
-        let cur = scm.dirty_pages.load(core::sync::atomic::Ordering::Acquire);
-        scm.dirty_pages.store(
-            cur.wrapping_add_signed(pages),
-            core::sync::atomic::Ordering::Release,
-        );
+        scm.dirty_pages
+            .update_release(&mut d, |cur| cur.wrapping_add_signed(pages));
         d.pages = d.pages.wrapping_add_signed(pages);
     }
     if pages > 0 {
@@ -525,12 +524,12 @@ pub unsafe fn flush_sop(
 pub unsafe extern "C" fn CcIsThereDirtyData(vpb: *mut core::ffi::c_void) -> u8 {
     let m = MASTER.lock();
     let mut dirty = false;
-    super::map::each(&m, |scm| {
-        let file = scm.file_object.get();
+    super::map::each(&m, |m, scm| {
+        let file = scm.file_object.get(m);
         // SAFETY: a map's file object lives as long as the map.
         let on_volume = !file.is_null() && unsafe { (*file).Vpb } == vpb;
-        let _d = DIRTY.lock();
-        dirty |= on_volume && scm.dirty_pages.load(core::sync::atomic::Ordering::Acquire) != 0;
+        let d = DIRTY.lock();
+        dirty |= on_volume && scm.dirty_pages.get(&d) != 0;
     });
     u8::from(dirty)
 }

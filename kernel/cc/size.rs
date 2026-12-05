@@ -67,7 +67,7 @@ fn resize(scm: &Scm, sizes: &CC_FILE_SIZES) -> NTSTATUS {
         return status;
     }
     let new_size = sizes.FileSize as u64;
-    let old_size = scm.file_size.load(core::sync::atomic::Ordering::Acquire) as u64;
+    let old_size = scm.file_size.peek_acquire() as u64;
     if new_size < old_size && scm.flags() & flag::PIN_ACCESS == 0 {
         let trunc_from = page_up(new_size);
         // Wait for any in-flight flush covering the truncated tail before
@@ -89,25 +89,14 @@ fn resize(scm: &Scm, sizes: &CC_FILE_SIZES) -> NTSTATUS {
         charge(scm, -(gone as i64));
         super::pin::discard_from(scm, trunc_from);
     }
-    let _m = MASTER.lock();
-    scm.file_size
-        .store(sizes.FileSize, core::sync::atomic::Ordering::Release);
+    let mut m = MASTER.lock();
+    scm.file_size.set_release(&mut m, sizes.FileSize);
     let valid = sizes.ValidDataLength;
-    if valid
-        < scm
-            .valid_data_length
-            .load(core::sync::atomic::Ordering::Acquire)
-    {
-        scm.valid_data_length
-            .store(valid, core::sync::atomic::Ordering::Release);
+    if valid < scm.valid_data_length.read(&m) {
+        scm.valid_data_length.set(&mut m, valid);
     }
-    if valid
-        < scm
-            .valid_data_goal
-            .load(core::sync::atomic::Ordering::Acquire)
-    {
-        scm.valid_data_goal
-            .store(valid, core::sync::atomic::Ordering::Release);
+    if valid < scm.valid_data_goal.read(&m) {
+        scm.valid_data_goal.set(&mut m, valid);
     }
     STATUS_SUCCESS
 }
@@ -170,20 +159,20 @@ pub unsafe fn purge(
         // close cannot free the `FILE_OBJECT` before `CcUninitializeCacheMap`.
         loop {
             let file_ref = {
-                let _m = MASTER.lock();
-                let mut cur = scm.first_private();
+                let m = MASTER.lock();
+                let mut cur = scm.first_private(&m);
                 let mut found = None;
                 while !cur.is_null() {
                     // SAFETY: private maps on the list are live under `MASTER`.
                     let p = unsafe { &*cur };
-                    let fo = p.file_object.get();
+                    let fo = p.file_object.read(&m);
                     // SAFETY: `fo` is on the active private cache map list;
                     // `try_new` safely rejects objects whose refcount hit 0.
                     if let Some(r) = unsafe { crate::ob::object::ObRef::try_new(fo.cast()) } {
                         found = Some(r);
                         break;
                     }
-                    cur = p.next.get();
+                    cur = p.next.read(&m);
                 }
                 found
             };
@@ -617,10 +606,8 @@ pub unsafe fn zero_data(
 pub unsafe extern "C" fn CcSetReadAheadGranularity(file: *mut FILE_OBJECT, granularity: u32) {
     // SAFETY: per the contract.
     if let Some(pcm) = unsafe { pcm_of(file) } {
-        pcm.read_ahead_mask.store(
-            granularity.wrapping_sub(1),
-            core::sync::atomic::Ordering::Release,
-        );
+        let mut m = MASTER.lock();
+        pcm.read_ahead_mask.set(&mut m, granularity.wrapping_sub(1));
     }
 }
 
@@ -655,8 +642,8 @@ pub unsafe extern "C" fn CcSetReadAheadGranularityEx(
 }
 
 /// Verify `scm` has at least one open file object caching it while `MASTER` is held.
-fn check_open_locked(scm: &Scm, routine: &str) {
-    if scm.open_count.get() == 0 {
+fn check_open_locked(m: &super::MasterGuard, scm: &Scm, routine: &str) {
+    if scm.open_count.read(m) == 0 {
         cache_manager_bugcheck(format_args!("{routine} on a map no file object has open"));
     }
 }
@@ -675,9 +662,9 @@ pub unsafe extern "C" fn CcSetAdditionalCacheAttributes(
 ) {
     // SAFETY: per the contract.
     let scm = unsafe { cached(file, "CcSetAdditionalCacheAttributes") };
-    let _m = MASTER.lock();
-    check_open_locked(scm, "CcSetAdditionalCacheAttributes");
-    let mut f = scm.flags();
+    let mut m = MASTER.lock();
+    check_open_locked(&m, scm, "CcSetAdditionalCacheAttributes");
+    let mut f = scm.flags.get(&m);
     f = if disable_read_ahead != 0 {
         f | flag::DISABLE_READ_AHEAD
     } else {
@@ -688,7 +675,7 @@ pub unsafe extern "C" fn CcSetAdditionalCacheAttributes(
     } else {
         f & !flag::DISABLE_WRITE_BEHIND
     };
-    scm.set_flags(f);
+    scm.set_flags(&mut m, f);
 }
 
 /// [`CcSetAdditionalCacheAttributesEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccsetadditionalcacheattributesex):
@@ -706,9 +693,9 @@ pub unsafe extern "C" fn CcSetAdditionalCacheAttributesEx(file: *mut FILE_OBJECT
     unsafe {
         CcSetAdditionalCacheAttributes(file, u8::from(flags & 2 != 0), u8::from(flags & 4 != 0))
     };
-    let _m = MASTER.lock();
-    check_open_locked(scm, "CcSetAdditionalCacheAttributesEx");
-    let mut f = scm.flags();
+    let mut m = MASTER.lock();
+    check_open_locked(&m, scm, "CcSetAdditionalCacheAttributesEx");
+    let mut f = scm.flags.get(&m);
     let set = |f: u32, bit: u32, on: bool| if on { f | 1 << bit } else { f & !(1 << bit) };
     f = set(f, 23, flags & 0x1 != 0);
     if flags & 0x8 == 0 && f & 1 << 26 != 0 {
@@ -718,5 +705,5 @@ pub unsafe extern "C" fn CcSetAdditionalCacheAttributesEx(file: *mut FILE_OBJECT
     f = set(f, 28, flags & 0x10 != 0);
     f = set(f, 27, flags & 0x20 != 0);
     f = set(f, 12, flags & 0x1000_0000 != 0);
-    scm.set_flags(f);
+    scm.set_flags(&mut m, f);
 }

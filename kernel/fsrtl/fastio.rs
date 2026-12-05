@@ -394,9 +394,8 @@ unsafe fn write_path(
             crate::io::file::set_file_flags(file, FO_FILE_MODIFIED);
             if grows {
                 if let Some(scm) = cc::scm_of(file).as_ref() {
-                    let _m = cc::MASTER.lock();
-                    scm.file_size
-                        .store(end, core::sync::atomic::Ordering::Release);
+                    let mut m = cc::MASTER.lock();
+                    scm.file_size.set_release(&mut m, end);
                 }
                 crate::io::file::set_file_flags(file, FO_FILE_SIZE_CHANGED);
             }

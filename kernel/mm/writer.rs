@@ -4,11 +4,12 @@
 //! cleaned frame onto `Location::Standby` for immediate reclaim.
 
 use super::PAGE_SIZE;
-use super::pfn;
+use super::pfn::{self, PfnLock};
 use super::section;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use nk_ke::PeekU64;
 use nk_mm::pfn::{Location, flag};
 use nk_mm::pte::Proto;
 use nk_mm::section::SUBSECTION_PAGES;
@@ -44,7 +45,7 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
 static CLUSTERS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static PAGES_WRITTEN: AtomicU64 = AtomicU64::new(0);
-static IN_FLIGHT_CLUSTERS: AtomicU64 = AtomicU64::new(0);
+static IN_FLIGHT_CLUSTERS: PeekU64<PfnLock> = PeekU64::new(0);
 
 /// Start the mapped-page writer system thread. Called once during boot after `cc::init`.
 pub fn init() -> Result<(), &'static str> {
@@ -102,7 +103,11 @@ pub fn flush_all() {
         return;
     }
     for _ in 0..256 {
-        if pfn::modified_count() == 0 && IN_FLIGHT_CLUSTERS.load(Ordering::Acquire) == 0 {
+        let done = {
+            let mut g = pfn::lock();
+            pfn::frames(&mut g).db.count(Location::Modified) == 0 && IN_FLIGHT_CLUSTERS.get(&g) == 0
+        };
+        if done {
             break;
         }
         kick();
@@ -141,19 +146,19 @@ fn write_one_cluster(mdl: *mut MDL) -> ClusterOutcome {
             let ca_ptr = ss.ca;
             // SAFETY: `ss` belongs to live `ca_ptr`.
             let ca = unsafe { &*ca_ptr };
-            if ca.file.is_null() || ca.no_write() {
+            if ca.file.is_null() || ca.no_write(&g) {
                 pfn::frames(&mut g).db.rotate_modified(head_pfn);
                 continue;
             }
             // Hold both `ControlArea` and `Subsection` alive across the I/O.
-            ca.flushes.set(ca.flushes.get() + 1);
-            ss.views.set(ss.views.get() + 1);
+            ca.flushes.update(&mut g, |f| f + 1);
+            ss.views.update(&mut g, |v| v + 1);
 
             let hi = (first_idx + WRITE_CLUSTER).min(SUBSECTION_PAGES);
             let mut frames = [0u64; WRITE_CLUSTER];
             let mut nframes = 0usize;
             for proto in ss.protos.iter().take(hi).skip(first_idx) {
-                let decoded = Proto::decode(proto.load(Ordering::Relaxed));
+                let decoded = Proto::decode(proto.read(&g));
                 let (Proto::Transition(frame) | Proto::Valid(frame)) = decoded else {
                     break;
                 };
@@ -175,17 +180,17 @@ fn write_one_cluster(mdl: *mut MDL) -> ClusterOutcome {
             }
 
             if nframes == 0 {
-                ss.views.set(ss.views.get() - 1);
-                ca.flushes.set(ca.flushes.get() - 1);
-                section::unused_subsection(&g, ss);
-                section::check(&g, ca);
+                ss.views.update(&mut g, |v| v - 1);
+                ca.flushes.update(&mut g, |f| f - 1);
+                section::unused_subsection(&mut g, ss);
+                section::check(&mut g, ca);
                 pfn::frames(&mut g).db.rotate_modified(head_pfn);
                 continue;
             }
-            IN_FLIGHT_CLUSTERS.fetch_add(1, Ordering::AcqRel);
+            IN_FLIGHT_CLUSTERS.update(&mut g, |n| n + 1);
             let file = ca.file;
             let offset = (ss.first_page + first_idx as u64) * PAGE_SIZE as u64;
-            let no_write = ca.no_write();
+            let no_write = ca.no_write(&g);
             chosen = Some((ca_ptr, ss_ptr, file, offset, no_write, frames, nframes));
             break;
         }
@@ -271,14 +276,14 @@ fn write_one_cluster(mdl: *mut MDL) -> ClusterOutcome {
         unsafe {
             let ss = &*ss_ptr;
             let ca = &*ca_ptr;
-            ss.views.set(ss.views.get() - 1);
-            ca.flushes.set(ca.flushes.get() - 1);
-            section::unused_subsection(&g, ss);
-            section::check(&g, ca);
+            ss.views.update(&mut g, |v| v - 1);
+            ca.flushes.update(&mut g, |f| f - 1);
+            section::unused_subsection(&mut g, ss);
+            section::check(&mut g, ca);
         }
+        IN_FLIGHT_CLUSTERS.update(&mut g, |n| n - 1);
         super::flush::take_flush_waiters(&mut g)
     };
-    IN_FLIGHT_CLUSTERS.fetch_sub(1, Ordering::AcqRel);
     super::flush::wake_flush_waiters(waiters);
     section::reap();
     // SAFETY: initialized in `init()`.

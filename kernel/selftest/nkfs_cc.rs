@@ -357,11 +357,7 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
         }
         unpin(bcb);
         // SAFETY: nkfs's map, live while cached.
-        let dirty = unsafe {
-            (*cc::scm_of(file))
-                .dirty_pages
-                .load(core::sync::atomic::Ordering::Acquire)
-        };
+        let dirty = unsafe { (*cc::scm_of(file)).dirty_pages.peek_acquire() };
         nkfs::take_log();
         let mut iosb = IO_STATUS_BLOCK {
             Status: STATUS_PENDING,
@@ -372,11 +368,7 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
         let log = nkfs::take_log();
         let held = nkfs::held_at_write();
         // SAFETY: as above.
-        let after = unsafe {
-            (*cc::scm_of(file))
-                .dirty_pages
-                .load(core::sync::atomic::Ordering::Acquire)
-        };
+        let after = unsafe { (*cc::scm_of(file)).dirty_pages.peek_acquire() };
         let written = log
             .iter()
             .any(|r| r.major == IRP_MJ_WRITE && r.offset == 0x6000 && r.cache_manager_active);
@@ -664,11 +656,7 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
         // SAFETY: the pinned page.
         let zeroed = (0..0x1000).all(|i| unsafe { ((buffer + i) as *const u8).read() } == 0);
         // SAFETY: nkfs's map.
-        let dirty = unsafe {
-            (*cc::scm_of(file))
-                .dirty_pages
-                .load(core::sync::atomic::Ordering::Acquire)
-        };
+        let dirty = unsafe { (*cc::scm_of(file)).dirty_pages.peek_acquire() };
         // SAFETY: a pinned BCB; write it out to leave the map clean.
         unsafe { cc::pin::CcRepinBcb(bcb as *mut c_void) };
         unpin(bcb);
@@ -826,11 +814,7 @@ fn flush_all(sop: *mut SECTION_OBJECT_POINTERS) -> IO_STATUS_BLOCK {
 
 fn dirty_pages(file: *mut FILE_OBJECT) -> u64 {
     // SAFETY: nkfs's cached file's map.
-    unsafe {
-        (*cc::scm_of(file))
-            .dirty_pages
-            .load(core::sync::atomic::Ordering::Acquire)
-    }
+    unsafe { (*cc::scm_of(file)).dirty_pages.peek_acquire() }
 }
 
 /// The copy, flush, size and MDL interfaces on a file cached for copying.
@@ -971,8 +955,11 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
             )
         };
         let read = reads(&nkfs::take_log()).next().is_some();
-        // SAFETY: nkfs's map.
-        let open = unsafe { (*cc::scm_of(file)).open_count.get() };
+        let open = {
+            let m = cc::MASTER.lock();
+            // SAFETY: nkfs's map.
+            unsafe { (*cc::scm_of(file)).open_count.read(&m) }
+        };
         // SAFETY: the locked MDL; written through a system mapping.
         unsafe {
             let va = crate::io::mdl::MmMapLockedPagesSpecifyCache(
@@ -992,8 +979,11 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         let dirty = dirty_pages(file);
         flush_all(sop);
         nkfs::take_log();
-        // SAFETY: as above.
-        let after = unsafe { (*cc::scm_of(file)).open_count.get() };
+        let after = {
+            let m = cc::MASTER.lock();
+            // SAFETY: as above.
+            unsafe { (*cc::scm_of(file)).open_count.read(&m) }
+        };
         if read {
             Err("CcPrepareMdlWrite of a whole page read it")
         } else if open != 2 || after != 1 {
@@ -1110,11 +1100,7 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
             let st = unsafe { cc::size::CcSetFileSizesEx(file, &raw const small) };
             let dirty_still = dirty_pages(file);
             // SAFETY: nkfs's map is live.
-            let size_still = unsafe {
-                (*cc::scm_of(file))
-                    .file_size
-                    .load(core::sync::atomic::Ordering::Acquire)
-            };
+            let size_still = unsafe { (*cc::scm_of(file)).file_size.peek_acquire() };
             // SAFETY: `frame` was locked by `cache::lock_page` above.
             let unlocked = unsafe { crate::mm::cache::unlock_page(frame) };
             st == STATUS_USER_MAPPED_FILE
@@ -1138,8 +1124,8 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         let (section, size) = unsafe {
             let scm = &*cc::scm_of(file);
             (
-                scm.section_size.load(core::sync::atomic::Ordering::Acquire),
-                scm.file_size.load(core::sync::atomic::Ordering::Acquire),
+                scm.section_size.peek_acquire(),
+                scm.file_size.peek_acquire(),
             )
         };
         if !shrink_blocked {

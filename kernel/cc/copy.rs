@@ -200,7 +200,7 @@ pub unsafe fn copy_read(
 ) -> Result<bool, NTSTATUS> {
     // SAFETY: per the contract.
     let scm = unsafe { cached(file, "CcCopyReadEx") };
-    let file_size = scm.file_size.load(core::sync::atomic::Ordering::Acquire);
+    let file_size = scm.file_size.peek_acquire();
     if offset
         .checked_add(u64::from(length))
         .is_none_or(|end| end > file_size as u64)
@@ -252,14 +252,11 @@ pub unsafe fn copy_read(
         // SAFETY: per the contract.
         if let Some(pcm) = unsafe { pcm_of(file) } {
             let (before, mask) = {
-                let _m = MASTER.lock();
-                let before = pcm.history.get();
-                pcm.history.set(before.after(offset, u64::from(length)));
-                (
-                    before,
-                    pcm.read_ahead_mask
-                        .load(core::sync::atomic::Ordering::Acquire),
-                )
+                let mut m = MASTER.lock();
+                let before = pcm.history.read(&m);
+                pcm.history
+                    .set(&mut m, before.after(offset, u64::from(length)));
+                (before, pcm.read_ahead_mask.read(&m))
             };
             // SAFETY: `file` is a live `FILE_OBJECT` per caller contract.
             unsafe { super::lazy::schedule_read_ahead(file, scm, before, offset, length, mask) };
