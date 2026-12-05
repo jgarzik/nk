@@ -792,7 +792,7 @@ fn handle_realtime_connect(
     };
 
     let kernel_handle = handle::is_kernel_handle_open(rq, 0);
-    let connect_handle = match handle::open_typed(
+    let pending = match handle::PendingHandle::reserve_typed(
         &obj_ref,
         object::ETW_CONSUMER_TYPE.generic_all(),
         nk_ob::handles::Attributes {
@@ -801,12 +801,13 @@ fn handle_realtime_connect(
         },
         kernel_handle,
     ) {
-        Ok(h) => h.as_u64(),
+        Ok(p) => p,
         Err(st) => {
             drop((obj_ref, disconnect_event, data_available_event));
             return Err(st);
         }
     };
+    let connect_handle = pending.handle().as_u64();
 
     let sys_time = crate::ke::time::system_time();
     // SAFETY: null frequency pointer is permitted by `KeQueryPerformanceCounter`.
@@ -814,14 +815,11 @@ fn handle_realtime_connect(
     write_u64_le(&mut ctx, 0x48, connect_handle);
     write_u64_le(&mut ctx, 0x50, sys_time);
     write_u64_le(&mut ctx, 0x58, perf);
-    // Copy the connection context out to the caller BEFORE publishing the
-    // consumer so no event can be delivered into its buffers before
-    // `NtTraceControl` populates `RealTimeConnectHandle`. Keep `obj_ref` alive
-    // until after insertion so a concurrent `NtClose(connect_handle)` cannot
-    // run `delete_etw_consumer` before `consumer_id` is in `g.consumers`.
+    // Copy the connection context out to the caller BEFORE inserting the
+    // consumer or publishing the reserved handle so a copy-out fault leaves
+    // neither a live handle nor a consumer entry.
     if let Err(st) = out_buf.copy_from_slice(&ctx) {
-        let _ = handle::close_for(connect_handle, rq);
-        drop((obj_ref, disconnect_event, data_available_event));
+        drop((pending, obj_ref, disconnect_event, data_available_event));
         return Err(st);
     }
 
@@ -875,8 +873,18 @@ fn handle_realtime_connect(
         }
     };
     if let Err((st, p, d, a)) = insert_res {
-        let _ = handle::close_for(connect_handle, rq);
-        drop((obj_ref, p, d, a));
+        drop((pending, obj_ref, p, d, a));
+        return Err(st);
+    }
+    if let Err(st) = pending.publish() {
+        let removed = {
+            let mut g = TRACE_STATE.lock();
+            g.consumers
+                .iter()
+                .position(|c| c.consumer_id == consumer_id)
+                .map(|i| g.consumers.swap_remove(i))
+        };
+        drop((removed, obj_ref));
         return Err(st);
     }
     drop(obj_ref);
@@ -1025,7 +1033,7 @@ fn handle_register_um_guid(
     };
 
     let kernel_handle = handle::is_kernel_handle_open(rq, 0);
-    let h = handle::open_typed(
+    let pending = handle::PendingHandle::reserve_typed(
         &obj_ref,
         object::ETW_REG_TYPE.generic_all(),
         nk_ob::handles::Attributes {
@@ -1033,14 +1041,12 @@ fn handle_register_um_guid(
             protect_from_close: false,
         },
         kernel_handle,
-    )?
-    .as_u64();
+    )?;
+    let h = pending.handle().as_u64();
 
     let existing_enable = {
         let g = TRACE_STATE.read();
         if g.regs.len() >= MAX_REGS {
-            drop(g);
-            let _ = handle::close_for(h, rq);
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         g.enables
@@ -1073,19 +1079,14 @@ fn handle_register_um_guid(
         write_u32_le(&mut out, 0x98, en.is_enabled);
     }
 
-    // Copy registration output BEFORE publishing to `g.regs` or signaling the
-    // process notification thread, so a fault never leaves queued packets or a
-    // half-initialized registration.
-    if let Err(st) = out_buf.copy_from_slice(&out) {
-        let _ = handle::close_for(h, rq);
-        return Err(st);
-    }
+    // Copy registration output BEFORE publishing to `g.regs` or committing the
+    // reserved handle, so a fault never leaves queued packets, a registration
+    // entry, or a live handle behind.
+    out_buf.copy_from_slice(&out)?;
 
     let wake_ev = {
         let mut g = TRACE_STATE.lock();
         if g.regs.len() >= MAX_REGS || g.regs.try_reserve(1).is_err() {
-            drop(g);
-            let _ = handle::close_for(h, rq);
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         g.regs.push(UserRegEntry {
@@ -1147,6 +1148,13 @@ fn handle_register_um_guid(
         }
     };
 
+    if let Err(st) = pending.publish() {
+        let mut g = TRACE_STATE.lock();
+        if let Some(i) = g.regs.iter().position(|r| r.reg_id == reg_id) {
+            g.regs.swap_remove(i);
+        }
+        return Err(st);
+    }
     if let Some(ev) = wake_ev {
         signal_events(alloc::vec![ev]);
     }

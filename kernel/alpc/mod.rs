@@ -1025,14 +1025,14 @@ pub(super) fn port_max_message_total(port_id: PortId) -> usize {
         .map_or(0, |(_, _, _, max_total)| max_total)
 }
 
-pub(super) fn open_port_handle(
+pub(super) fn reserve_port_handle(
     rq: &Requestor<'_>,
     port: &ObRef<AlpcPort>,
     granted: u32,
     attrs: u32,
-) -> Result<Handle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NTSTATUS> {
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
-    handle::open_typed(
+    handle::PendingHandle::reserve_typed(
         port,
         granted,
         Attributes {

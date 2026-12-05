@@ -832,22 +832,16 @@ pub(crate) fn alpc_open_sender_process(
     // SAFETY: `held` keeps the send-time snapshotted `EPROCESS` alive.
     let granted = unsafe { ps::check_process_or_thread_access(held.body(), desired_access, rq) }?;
     let kernel_handle = !rq.is_user();
-    // SAFETY: `held` keeps `EPROCESS` alive.
-    let h = unsafe {
-        handle::open_with(
-            held.body(),
-            granted,
-            Attributes {
-                inherit: false,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    }?;
-    if let Err(st) = process_handle.write(Handle::from_u64(h)) {
-        let _ = handle::close_for(h, rq);
-        return Err(st);
-    }
+    let pending = handle::PendingHandle::reserve_untyped(
+        &held,
+        granted,
+        Attributes {
+            inherit: false,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    )?;
+    pending.publish_to(process_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -879,21 +873,15 @@ pub(crate) fn alpc_open_sender_thread(
     // `SeDebugPrivilege` bypass matching `NtAlpcOpenSenderProcess`.
     let granted = unsafe { ps::check_process_or_thread_access(held.body(), desired_access, rq) }?;
     let kernel_handle = !rq.is_user();
-    // SAFETY: `held` keeps `ETHREAD` alive.
-    let h = unsafe {
-        handle::open_with(
-            held.body(),
-            granted,
-            Attributes {
-                inherit: false,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    }?;
-    if let Err(st) = thread_handle.write(Handle::from_u64(h)) {
-        let _ = handle::close_for(h, rq);
-        return Err(st);
-    }
+    let pending = handle::PendingHandle::reserve_untyped(
+        &held,
+        granted,
+        Attributes {
+            inherit: false,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    )?;
+    pending.publish_to(thread_handle)?;
     Ok(STATUS_SUCCESS)
 }

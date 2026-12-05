@@ -2626,7 +2626,7 @@ pub(crate) fn create_section(
             {
                 Ok((found, granted)) => {
                     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
-                    let h = handle::open_typed(
+                    let pending = handle::PendingHandle::reserve_typed(
                         &found,
                         granted,
                         Attributes {
@@ -2635,10 +2635,7 @@ pub(crate) fn create_section(
                         },
                         kernel_handle,
                     )?;
-                    if let Err(st) = section_handle.write(h) {
-                        let _ = handle::close_for(h.as_u64(), rq);
-                        return Err(st);
-                    }
+                    pending.publish_to(section_handle)?;
                     return Ok(STATUS_OBJECT_NAME_EXISTS);
                 }
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
@@ -2745,7 +2742,7 @@ pub(crate) fn create_section(
     let (final_ob, granted_access, existed) =
         inserted.authorize_or_resolve(desired_access, rq, attrs & OBJ_FORCE_ACCESS_CHECK != 0)?;
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
-    let h = handle::open_typed(
+    let pending = handle::PendingHandle::reserve_typed(
         &final_ob,
         granted_access,
         Attributes {
@@ -2754,10 +2751,7 @@ pub(crate) fn create_section(
         },
         kernel_handle,
     )?;
-    if let Err(st) = section_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    pending.publish_to(section_handle)?;
     Ok(if existed {
         STATUS_OBJECT_NAME_EXISTS
     } else {
@@ -2784,7 +2778,7 @@ pub(crate) fn open_section(
     let (found, granted) =
         ob::open_by_name_typed::<section::Section>(root, &name, oa_attrs, desired_access, rq)?;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let h = handle::open_typed(
+    let pending = handle::PendingHandle::reserve_typed(
         &found,
         granted,
         Attributes {
@@ -2793,10 +2787,7 @@ pub(crate) fn open_section(
         },
         kernel_handle,
     )?;
-    if let Err(st) = section_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    pending.publish_to(section_handle)?;
     Ok(STATUS_SUCCESS)
 }
 

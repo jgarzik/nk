@@ -133,15 +133,17 @@ pub fn get_next_process(
     candidates.sort_unstable_by_key(|&(pid, _)| pid);
     for (_, idx) in candidates {
         let next = &procs[idx];
-        let h_out = match handle::open_object_by_ref(next, handle_attributes, desired_access, rq) {
-            Ok(h) => h,
+        let pending = match handle::PendingHandle::reserve_by_ref(
+            next,
+            handle_attributes,
+            desired_access,
+            rq,
+        ) {
+            Ok(p) => p,
             Err(STATUS_ACCESS_DENIED) => continue,
             Err(st) => return Err(st),
         };
-        if let Err(err) = new_process_handle.write(h_out) {
-            let _ = handle::close_for(h_out.as_u64(), rq);
-            return Err(err);
-        }
+        pending.publish_to(new_process_handle)?;
         return Ok(STATUS_SUCCESS);
     }
     Err(STATUS_NO_MORE_ENTRIES)
@@ -209,11 +211,9 @@ pub fn get_next_thread(
     }
     let (_, idx) = best.ok_or(STATUS_NO_MORE_ENTRIES)?;
     let next = &threads[idx];
-    let h_out = handle::open_object_by_ref(next, handle_attributes, desired_access, rq)?;
-    if let Err(err) = new_thread_handle.write(h_out) {
-        let _ = handle::close_for(h_out.as_u64(), rq);
-        return Err(err);
-    }
+    let pending =
+        handle::PendingHandle::reserve_by_ref(next, handle_attributes, desired_access, rq)?;
+    pending.publish_to(new_thread_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -1227,27 +1227,23 @@ pub fn create_thread_ex<'s>(
     }
 
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
-    // SAFETY: `th_ref` keeps the thread alive while opening the handle.
-    let h = match unsafe {
-        handle::open_with(
-            th_ref.as_ptr().cast(),
-            desired_access,
-            Attributes {
-                inherit: (attrs & OBJ_INHERIT) != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    } {
-        Ok(h) => h,
+    let pending = match handle::PendingHandle::reserve_typed(
+        &th_ref,
+        desired_access,
+        Attributes {
+            inherit: (attrs & OBJ_INHERIT) != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    ) {
+        Ok(p) => p,
         Err(st) => {
             // SAFETY: `th_ref` is a live suspended thread.
             unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
             return Err(st);
         }
     };
-    if let Err(st) = thread_handle.write(nk_ntabi::ob::Handle::from_u64(h)) {
-        let _ = handle::close_for(h, rq);
+    if let Err(st) = pending.publish_to(thread_handle) {
         // SAFETY: `th_ref` is a live suspended thread.
         unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
         return Err(st);

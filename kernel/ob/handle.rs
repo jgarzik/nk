@@ -448,29 +448,6 @@ pub unsafe fn open_with(
     unsafe { open_in_reason(current_process(), body, access, attributes, kernel, 0) }
 }
 
-/// Safe typed wrapper around [`open_with`] for an owned [`object::ObRef<T>`].
-pub fn open_typed<T: object::TypedBody>(
-    obj: &object::ObRef<T>,
-    access: u32,
-    attributes: Attributes,
-    kernel: bool,
-) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
-    // SAFETY: `obj` owns a live OB reference to a `T::TYPE` object.
-    unsafe { open_with(obj.as_ptr().cast(), access, attributes, kernel) }
-        .map(nk_ntabi::ob::Handle::from_u64)
-}
-
-/// Safe typed wrapper around [`ObOpenObjectByPointer`] for an owned
-/// [`object::ObRef<T>`], enforcing `SeAccessCheck` for `UserMode`.
-pub fn open_object_by_ref<T: object::TypedBody>(
-    obj: &object::ObRef<T>,
-    handle_attributes: u32,
-    desired_access: u32,
-    rq: &Requestor<'_>,
-) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
-    PendingHandle::reserve_by_ref(obj, handle_attributes, desired_access, rq)?.publish()
-}
-
 /// As [`open_with`], supplying an explicit `OB_OPEN_REASON` (`0 = ObCreateHandle`,
 /// `1 = ObOpenHandle`, `2 = ObDuplicateHandle`, `3 = ObInheritHandle`) to the
 /// object type's `OpenProcedure`.
@@ -808,6 +785,69 @@ impl PendingHandle {
         let handle = self.handle();
         out.write_opt(handle)
             .and_then(|()| self.publish().map(|_| ()))
+    }
+
+    /// Atomically publish a pair of reserved handles belonging to the current
+    /// process and/or the kernel table so either both become live or neither
+    /// does (dropping both cancels any unpublished slots cleanly).
+    pub fn publish_pair(
+        mut first: Self,
+        mut second: Self,
+    ) -> Result<(nk_ntabi::ob::Handle, nk_ntabi::ob::Handle), NTSTATUS> {
+        let h1 = first.handle();
+        let h2 = second.handle();
+        let Some(ht1) = Self::resolve_table(&first.target, first.kernel) else {
+            return Err(STATUS_INVALID_HANDLE);
+        };
+        let Some(ht2) = Self::resolve_table(&second.target, second.kernel) else {
+            return Err(STATUS_INVALID_HANDLE);
+        };
+        if core::ptr::eq(ht1, ht2) {
+            let (Some(obj1), Some(obj2)) = (first.obj.as_ref(), second.obj.as_ref()) else {
+                return Err(STATUS_INVALID_HANDLE);
+            };
+            let mut table = ht1.0.lock();
+            if table.closed {
+                return Err(STATUS_PROCESS_IS_TERMINATING);
+            }
+            table
+                .handles
+                .commit(
+                    first.index,
+                    Entry(obj1.cast::<u8>()),
+                    first.granted,
+                    first.attributes,
+                )
+                .map_err(status)?;
+            if let Err(err) = table.handles.commit(
+                second.index,
+                Entry(obj2.cast::<u8>()),
+                second.granted,
+                second.attributes,
+            ) {
+                // Unreachable for valid reserved slots; roll back `first` cleanly.
+                let _ = table.handles.close(first.index);
+                return Err(status(err));
+            }
+            if let Some(owned) = first.obj.take() {
+                let _ = owned.into_raw();
+            }
+            if let Some(owned) = second.obj.take() {
+                let _ = owned.into_raw();
+            }
+            return Ok((h1, h2));
+        }
+        // Different tables: publish the process table (which can close) before
+        // the global kernel `&TABLE` (which never closes).
+        if core::ptr::eq(ht1, &raw const TABLE) {
+            let h2 = second.publish()?;
+            let h1 = first.publish()?;
+            Ok((h1, h2))
+        } else {
+            let h1 = first.publish()?;
+            let h2 = second.publish()?;
+            Ok((h1, h2))
+        }
     }
 }
 

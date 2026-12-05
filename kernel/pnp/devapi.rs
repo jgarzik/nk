@@ -301,10 +301,12 @@ fn open_and_write_handle(
     }
     let rq = caller.rq;
     match crate::cm::open_for_caller(rq, full_path, desired_access, create) {
-        Ok(h) => {
-            let res = caller.write_handle(STATUS_SUCCESS, h);
-            if !nt_success(res.0) {
-                let _ = crate::ob::handle::close_for(h, rq);
+        Ok(pending) => {
+            let res = caller.write_handle(STATUS_SUCCESS, pending.handle().as_u64());
+            if nt_success(res.0)
+                && let Err(st) = pending.publish()
+            {
+                return (st, 0);
             }
             res
         }

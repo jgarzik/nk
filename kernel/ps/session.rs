@@ -586,7 +586,7 @@ pub(crate) fn open_session(
     };
 
     let kernel_handle = crate::ob::handle::is_kernel_handle_open(rq, oa_attrs);
-    let h = crate::ob::handle::open_typed(
+    let pending = crate::ob::handle::PendingHandle::reserve_typed(
         &held,
         granted,
         nk_ob::handles::Attributes {
@@ -595,10 +595,7 @@ pub(crate) fn open_session(
         },
         kernel_handle,
     )?;
-    if let Err(st) = session_handle.write(h) {
-        let _ = crate::ob::handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    pending.publish_to(session_handle)?;
     Ok(STATUS_SUCCESS)
 }
 

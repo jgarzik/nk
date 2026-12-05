@@ -7,9 +7,9 @@ use super::msg::{capture_port_message, capture_port_message_for_write, write_por
 use super::{
     AlpcPort, AlpcSection, KernelMessage, KernelReplyOutcome, MAX_PORT_SECTIONS, PORT_ALL_ACCESS,
     PORT_CONNECT, ReadyWake, STATE, WaiterEvent, alloc_port_object, alpc_err,
-    capture_current_sender, current_ids, open_port_handle, port_max_message_total, ref_port,
-    release_handle_transfer, release_handle_transfers, remove_delivered_sender,
-    remove_delivered_sender_if_owned, rollback_port,
+    capture_current_sender, current_ids, port_max_message_total, ref_port, release_handle_transfer,
+    release_handle_transfers, remove_delivered_sender, remove_delivered_sender_if_owned,
+    reserve_port_handle, rollback_port,
 };
 use crate::io::completion;
 use crate::ob::object::ObRef;
@@ -49,11 +49,8 @@ pub(super) fn create_port_with_params(
     flags: u32,
     max_len: usize,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (h, existed) = create_port_core(rq, oa, flags, max_len)?;
-    if let Err(st) = port_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    let (pending, existed) = create_port_core(rq, oa, flags, max_len)?;
+    pending.publish_to(port_handle)?;
     Ok(if existed {
         STATUS_OBJECT_NAME_EXISTS
     } else {
@@ -70,8 +67,8 @@ pub(crate) fn create_kernel_port(
     max_len: usize,
 ) -> Result<Handle, NTSTATUS> {
     let oa = CapturedObjectAttributes::for_kernel_name(name.to_vec(), oa_attrs);
-    let (h, _) = create_port_core(rq, Some(oa), flags, max_len)?;
-    Ok(h)
+    let (pending, _) = create_port_core(rq, Some(oa), flags, max_len)?;
+    pending.publish()
 }
 
 /// Kernel-internal synchronous connection to a named ALPC/LPC port.
@@ -105,7 +102,7 @@ pub(crate) fn connect_kernel_port(
     {
         return Err(STATUS_PORT_CONNECTION_REFUSED);
     }
-    open_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, 0)
+    reserve_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, 0)?.publish()
 }
 
 /// Kernel-internal server connection acceptance for `\PowerPort` (explicit
@@ -151,7 +148,9 @@ pub(crate) fn accept_kernel_connect(
             return Err(alpc_err(e));
         }
     };
-    finish_accept_server_port_handle(rq, srv_id_opt, 0, ready_wake)
+    finish_accept_server_port_handle(rq, srv_id_opt, 0, ready_wake)?
+        .map(handle::PendingHandle::publish)
+        .transpose()
 }
 
 fn create_port_core(
@@ -159,7 +158,7 @@ fn create_port_core(
     oa: Option<CapturedObjectAttributes>,
     flags: u32,
     max_len: usize,
-) -> Result<(Handle, bool), NTSTATUS> {
+) -> Result<(handle::PendingHandle, bool), NTSTATUS> {
     let (root, name, attrs, explicit_sd) = match oa {
         Some(mut o) => {
             let sd = o.security_descriptor()?.map(|_| ());
@@ -240,8 +239,8 @@ fn create_port_core(
         rq,
         (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
     )?;
-    let h = open_port_handle(rq, &target_ref, granted, attrs)?;
-    Ok((h, existed))
+    let pending = reserve_port_handle(rq, &target_ref, granted, attrs)?;
+    Ok((pending, existed))
 }
 
 /// `NtAlpcCreatePort`: create a listening ALPC connection port (named or unnamed).
@@ -590,17 +589,15 @@ fn connect_port_common<'s>(
     )?;
 
     if is_async {
-        let h = match open_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, oa_attrs) {
-            Ok(h) => h,
-            Err(st) => {
-                rollback_port(connected.client_id, Some(connected.msg_id));
-                return Err(st);
-            }
-        };
-        if let Err(st) = port_handle.write(h) {
-            let _ = handle::close_for(h.as_u64(), rq);
-            return Err(st);
-        }
+        let pending =
+            match reserve_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, oa_attrs) {
+                Ok(p) => p,
+                Err(st) => {
+                    rollback_port(connected.client_id, Some(connected.msg_id));
+                    return Err(st);
+                }
+            };
+        pending.publish_to(port_handle)?;
         if let Some(mut out_buf) = conn_out_buf {
             let _ = out_buf.write_message_id(connected.msg_id.0);
         }
@@ -637,11 +634,9 @@ fn connect_port_common<'s>(
                 write_port_message(conn_out, buffer_length, fallback_cap, &reply_msg)?;
             }
             write_recv_attrs(rq, connected.client_id, in_message_attributes, &reply_msg)?;
-            let h = open_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, oa_attrs)?;
-            if let Err(st) = port_handle.write(h) {
-                let _ = handle::close_for(h.as_u64(), rq);
-                return Err(st);
-            }
+            let pending =
+                reserve_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, oa_attrs)?;
+            pending.publish_to(port_handle)?;
             Ok(STATUS_SUCCESS)
         }
         Some(KernelReplyOutcome::Refused { payload }) => {
@@ -776,11 +771,8 @@ pub(super) fn finish_accept_server_port(
     oa_attrs: u32,
     ready_wake: ReadyWake,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    if let Some(h) = finish_accept_server_port_handle(rq, srv_id_opt, oa_attrs, ready_wake)?
-        && let Err(st) = port_handle.write(h)
-    {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(st);
+    if let Some(pending) = finish_accept_server_port_handle(rq, srv_id_opt, oa_attrs, ready_wake)? {
+        pending.publish_to(port_handle)?;
     }
     Ok(STATUS_SUCCESS)
 }
@@ -790,7 +782,7 @@ fn finish_accept_server_port_handle(
     srv_id_opt: Option<PortId>,
     oa_attrs: u32,
     ready_wake: ReadyWake,
-) -> Result<Option<Handle>, NTSTATUS> {
+) -> Result<Option<handle::PendingHandle>, NTSTATUS> {
     let mut out = None;
     if let Some(srv_id) = srv_id_opt {
         let srv_obj = match alloc_port_object(srv_id, None) {
@@ -802,14 +794,14 @@ fn finish_accept_server_port_handle(
             }
         };
         bind_port_body(srv_id, &srv_obj);
-        let h = match open_port_handle(rq, &srv_obj, PORT_ALL_ACCESS, oa_attrs) {
-            Ok(h) => h,
+        let pending = match reserve_port_handle(rq, &srv_obj, PORT_ALL_ACCESS, oa_attrs) {
+            Ok(p) => p,
             Err(st) => {
                 ready_wake.fire();
                 return Err(st);
             }
         };
-        out = Some(h);
+        out = Some(pending);
     }
     ready_wake.fire();
     Ok(out)

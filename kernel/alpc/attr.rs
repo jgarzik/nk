@@ -242,7 +242,7 @@ pub(super) fn write_recv_attrs(
     }
     pending_handles.extend_from_slice(&msg.extra_handles);
     let mut mapped_view: Option<*mut c_void> = None;
-    let mut opened_handles: Vec<DeliveredHandle> = Vec::new();
+    let mut pending_delivered: Vec<(handle::PendingHandle, u32, u32)> = Vec::new();
     let res = (|| -> Result<(), NTSTATUS> {
         if attr.is_null() {
             return Ok(());
@@ -287,35 +287,31 @@ pub(super) fn write_recv_attrs(
             if let Some(off) = alpc_attr_offset(alloc, ALPC_MESSAGE_HANDLE_ATTRIBUTE) {
                 let kernel_handle = !rq.is_user();
                 for ht in to_open {
+                    if ht.object_body == 0 {
+                        continue;
+                    }
                     let body = core::ptr::with_exposed_provenance_mut::<u8>(ht.object_body);
                     let access = ht.granted_access;
-                    // SAFETY: `body` carries one reference transferred from sender.
-                    let opened = unsafe {
-                        handle::open_with(
-                            body,
-                            access,
-                            Attributes {
-                                inherit: false,
-                                protect_from_close: false,
-                            },
-                            kernel_handle,
-                        )
-                    };
-                    release_handle_transfer(ht);
-                    if let Ok(h) = opened {
-                        opened_handles.push(DeliveredHandle {
-                            handle: h,
-                            object_type: ht.object_type,
-                            granted_access: access,
-                        });
+                    // SAFETY: `ht.object_body` carries one reference transferred from sender.
+                    let obj = unsafe { object::ObRef::adopt(body) };
+                    if let Ok(pending) = handle::PendingHandle::reserve_untyped(
+                        &obj,
+                        access,
+                        Attributes {
+                            inherit: false,
+                            protect_from_close: false,
+                        },
+                        kernel_handle,
+                    ) {
+                        pending_delivered.push((pending, ht.object_type, access));
                     }
                 }
-                if !opened_handles.is_empty() {
+                if !pending_delivered.is_empty() {
                     let ha = ALPC_HANDLE_ATTR {
                         Flags: ALPC_HANDLEFLG_DUPLICATE_INDIRECT,
                         _pad: 0,
                         Handle: core::ptr::null_mut(),
-                        ObjectType: u32::try_from(opened_handles.len()).unwrap_or(u32::MAX),
+                        ObjectType: u32::try_from(pending_delivered.len()).unwrap_or(u32::MAX),
                         DesiredAccess: 0,
                     };
                     out.write_at(off, ha)?;
@@ -332,9 +328,7 @@ pub(super) fn write_recv_attrs(
     })();
     release_handle_transfers(pending_handles);
     if res.is_err() {
-        for dh in opened_handles {
-            let _ = handle::close_for(dh.handle, rq);
-        }
+        drop(pending_delivered);
         if let Some(vbase) = mapped_view {
             let _ = crate::mm::view::unmap_view_of_section(
                 rq,
@@ -342,8 +336,21 @@ pub(super) fn write_recv_attrs(
                 UserVa::from_usize(vbase.addr()),
             );
         }
-    } else if !opened_handles.is_empty() {
-        attach_delivered_handles(msg.id.0, opened_handles);
+    } else if !pending_delivered.is_empty() {
+        let mut opened_handles = Vec::new();
+        let _ = opened_handles.try_reserve(pending_delivered.len());
+        for (pending, object_type, granted_access) in pending_delivered {
+            if let Ok(h) = pending.publish() {
+                opened_handles.push(DeliveredHandle {
+                    handle: h.as_u64(),
+                    object_type,
+                    granted_access,
+                });
+            }
+        }
+        if !opened_handles.is_empty() {
+            attach_delivered_handles(msg.id.0, opened_handles);
+        }
     }
     res
 }

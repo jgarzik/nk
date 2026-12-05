@@ -909,44 +909,28 @@ pub fn create_user_process<'s>(
         } else {
             thread_desired_access
         };
-        // SAFETY: `proc_ref` keeps the process alive.
-        let ph = unsafe {
-            handle::open_with(
-                proc_ref.as_ptr().cast(),
-                p_acc,
-                Attributes {
-                    inherit: (proc_oa_attrs & OBJ_INHERIT) != 0,
-                    protect_from_close: false,
-                },
-                p_kh,
-            )
-        }?;
-        // SAFETY: `th_ref` keeps the thread alive.
-        let th = match unsafe {
-            handle::open_with(
-                th_ref.as_ptr().cast(),
-                t_acc,
-                Attributes {
-                    inherit: (thr_oa_attrs & OBJ_INHERIT) != 0,
-                    protect_from_close: false,
-                },
-                t_kh,
-            )
-        } {
-            Ok(h) => h,
-            Err(st) => {
-                let _ = handle::close_for(ph, rq);
-                return Err(st);
-            }
-        };
-
-        let wr_p = process_handle.write(nk_ntabi::ob::Handle::from_u64(ph));
-        let wr_t = thread_handle.write(nk_ntabi::ob::Handle::from_u64(th));
-        if let Err(st) = wr_p.and(wr_t) {
-            let _ = handle::close_for(ph, rq);
-            let _ = handle::close_for(th, rq);
-            return Err(st);
-        }
+        let ph = handle::PendingHandle::reserve_typed(
+            &proc_ref,
+            p_acc,
+            Attributes {
+                inherit: (proc_oa_attrs & OBJ_INHERIT) != 0,
+                protect_from_close: false,
+            },
+            p_kh,
+        )?;
+        let th = handle::PendingHandle::reserve_typed(
+            &th_ref,
+            t_acc,
+            Attributes {
+                inherit: (thr_oa_attrs & OBJ_INHERIT) != 0,
+                protect_from_close: false,
+            },
+            t_kh,
+        )?;
+        process_handle
+            .write(ph.handle())
+            .and_then(|()| thread_handle.write(th.handle()))?;
+        handle::PendingHandle::publish_pair(ph, th)?;
 
         Ok(th_ref)
     })();

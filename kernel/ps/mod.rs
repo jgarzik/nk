@@ -408,22 +408,16 @@ pub fn open_process(
     let granted =
         unsafe { check_process_or_thread_access(target.as_ptr().cast(), desired_access, rq) }?;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa.attributes());
-    // SAFETY: `target` holds a reference for the duration of `open_with`.
-    let h = unsafe {
-        handle::open_with(
-            target.as_ptr().cast(),
-            granted,
-            Attributes {
-                inherit: (oa.attributes() & OBJ_INHERIT) != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    }?;
-    if let Err(st) = process_handle.write(nk_ntabi::ob::Handle::from_u64(h)) {
-        let _ = handle::close_for(h, rq);
-        return Err(st);
-    }
+    let pending = handle::PendingHandle::reserve_typed(
+        &target,
+        granted,
+        Attributes {
+            inherit: (oa.attributes() & OBJ_INHERIT) != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    )?;
+    pending.publish_to(process_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -462,22 +456,16 @@ pub fn open_thread(
     let granted =
         unsafe { check_process_or_thread_access(target.as_ptr().cast(), desired_access, rq) }?;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa.attributes());
-    // SAFETY: `target` holds a reference for the duration of `open_with`.
-    let h = unsafe {
-        handle::open_with(
-            target.as_ptr().cast(),
-            granted,
-            Attributes {
-                inherit: (oa.attributes() & OBJ_INHERIT) != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    }?;
-    if let Err(st) = thread_handle.write(nk_ntabi::ob::Handle::from_u64(h)) {
-        let _ = handle::close_for(h, rq);
-        return Err(st);
-    }
+    let pending = handle::PendingHandle::reserve_typed(
+        &target,
+        granted,
+        Attributes {
+            inherit: (oa.attributes() & OBJ_INHERIT) != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    )?;
+    pending.publish_to(thread_handle)?;
     Ok(STATUS_SUCCESS)
 }
 

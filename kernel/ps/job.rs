@@ -584,7 +584,7 @@ pub(crate) fn create_job_object(
         rq,
         (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
     )?;
-    let h = handle::open_typed(
+    let pending = handle::PendingHandle::reserve_typed(
         &target_ref,
         access,
         Attributes {
@@ -593,10 +593,7 @@ pub(crate) fn create_job_object(
         },
         kernel_handle,
     )?;
-    if let Err(st) = job_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    pending.publish_to(job_handle)?;
     Ok(if existed {
         STATUS_OBJECT_NAME_EXISTS
     } else {
@@ -623,7 +620,7 @@ pub(crate) fn open_job_object(
     let (found, granted) =
         ob::open_by_name_typed::<Job>(root, &name, oa_attrs, desired_access, rq)?;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let h = handle::open_typed(
+    let pending = handle::PendingHandle::reserve_typed(
         &found,
         granted,
         Attributes {
@@ -632,10 +629,7 @@ pub(crate) fn open_job_object(
         },
         kernel_handle,
     )?;
-    if let Err(st) = job_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    pending.publish_to(job_handle)?;
     Ok(STATUS_SUCCESS)
 }
 

@@ -956,19 +956,15 @@ pub fn open_for_caller(
     full_path: &str,
     desired_access: u32,
     create: bool,
-) -> Result<u64, NTSTATUS> {
+) -> Result<handle::PendingHandle, NTSTATUS> {
     let oa = CapturedObjectAttributes::for_kernel_name(
         full_path.encode_utf16().collect(),
         0x40, // OBJ_CASE_INSENSITIVE
     );
     if create {
-        create_key_core(rq, oa, desired_access, &[], 0)
-            .and_then(|(p, _)| p.publish())
-            .map(Handle::as_u64)
+        create_key_core(rq, oa, desired_access, &[], 0).map(|(p, _)| p)
     } else {
         open_key_core(rq, oa, desired_access, 0)
-            .and_then(handle::PendingHandle::publish)
-            .map(Handle::as_u64)
     }
 }
 

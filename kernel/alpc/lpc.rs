@@ -12,9 +12,9 @@ use super::port::{
 use super::{
     AlpcPort, KernelReplyOutcome, MAX_INLINE_MSG, PAGE_READWRITE, PORT_ALL_ACCESS, ReadyWake,
     SECTION_MAP_READ, SECTION_MAP_WRITE, STATE, alpc_err, current_ids,
-    lookup_delivered_connect_port, open_port_handle, port_max_message_total,
-    record_delivered_sender, ref_port, release_handle_transfer, release_handle_transfers,
-    remove_delivered_sender,
+    lookup_delivered_connect_port, port_max_message_total, record_delivered_sender, ref_port,
+    release_handle_transfer, release_handle_transfers, remove_delivered_sender,
+    reserve_port_handle,
 };
 use crate::mm::view;
 use crate::ob::object::ObRef;
@@ -200,15 +200,14 @@ fn connect_port_inner(
                     .unwrap_or(4096);
                 let _ = max_message_length.write(max_l);
             }
-            let h = match open_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, 0) {
-                Ok(h) => h,
+            let pending = match reserve_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, 0) {
+                Ok(p) => p,
                 Err(st) => {
                     unmap_client_view(mapped_view);
                     return Err(st);
                 }
             };
-            if let Err(st) = port_handle.write(h) {
-                let _ = handle::close_for(h.as_u64(), rq);
+            if let Err(st) = pending.publish_to(port_handle) {
                 unmap_client_view(mapped_view);
                 return Err(st);
             }

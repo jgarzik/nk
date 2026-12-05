@@ -2120,7 +2120,7 @@ pub(crate) fn open_partition(
     else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
-    let h = crate::ob::handle::open_typed(
+    let pending = crate::ob::handle::PendingHandle::reserve_typed(
         &part,
         desired_access,
         nk_ob::handles::Attributes {
@@ -2136,10 +2136,7 @@ pub(crate) fn open_partition(
             },
         ),
     )?;
-    if let Err(st) = partition_handle.write(h) {
-        let _ = crate::ob::handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    pending.publish_to(partition_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
