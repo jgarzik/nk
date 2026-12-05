@@ -2249,7 +2249,9 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
     // in `TM_REGISTRY.ens` (for `NtOpenEnlistment` in polling RMs), and record
     // ownership in `rm.recovery_enlistments` until `TmCommitComplete`/
     // `TmRollbackComplete` logs `Record::Forget` or `rm_closed` runs.
-    let materialize = |entry: &RecoveredEnlistment| -> Result<*mut Enlistment, NTSTATUS> {
+    let materialize = |rm_ref: &object::ObRef<ResourceManager>,
+                       entry: &RecoveredEnlistment|
+     -> Result<*mut Enlistment, NTSTATUS> {
         let g = guid_from_bytes(&entry.en_guid);
         let txg = guid_from_bytes(&entry.tx_guid);
         let en_ref = object::create_typed(Enlistment {
@@ -2262,7 +2264,7 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
             create_options: 0,
             enlistment_key: AtomicUsize::new(0),
             key_refs: AtomicU32::new(1),
-            persisted: AtomicBool::new(true),
+            persisted: AtomicBool::new(false),
             recovered_outcome: entry.outcome,
             recovered_vclock: entry.virtual_clock,
             recovery_info: SpinLock::new(Rank::TmEnlistment, entry.recovery_info.clone()),
@@ -2289,6 +2291,10 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
                 }
             }
         }
+        // Only transfer the WAL `persisted_pins` ownership onto `en_ref` once
+        // publication has succeeded; earlier failures leave the entry in
+        // `RestorePending` so its drop releases the pin exactly once.
+        en_ref.persisted.store(true, Ordering::Release);
         en_ref.rm.state.lock().recovery_enlistments.push(body_addr);
         Ok(en_ref.into_typed_raw())
     };
@@ -2305,21 +2311,22 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
         entries: recovered,
     };
     if let Some(cb_addr) = cb {
-        let mut first_err: Option<NTSTATUS> = None;
         ke::seh::drop_on_unwind(
-            (pending, None::<object::ObRef<Enlistment>>),
-            |(pending, active_en)| {
+            (
+                rm_ref,
+                pending,
+                None::<object::ObRef<Enlistment>>,
+                None::<Vec<u8>>,
+            ),
+            |(rm_ref, pending, active_en, active_arg)| {
                 while let Some(entry) = pending.entries.front() {
-                    let en = match materialize(entry) {
+                    let en = match materialize(rm_ref, entry) {
                         Ok(en) => en,
-                        Err(st) => {
-                            first_err = Some(st);
-                            break;
-                        }
+                        Err(st) => return st,
                     };
                     // Pop immediately once materialized: `en` now owns its
                     // WAL pin and `rm.recovery_enlistments` entry.
-                    let Some(mut entry) = pending.entries.pop_front() else {
+                    let Some(entry) = pending.entries.pop_front() else {
                         break;
                     };
                     let mask = match entry.outcome {
@@ -2327,11 +2334,10 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
                         Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,
                     };
                     let mut clk = entry.virtual_clock;
-                    let arg_len = entry.recovery_info.len() as u32;
-                    let arg_ptr = if arg_len == 0 {
-                        core::ptr::null_mut()
-                    } else {
-                        entry.recovery_info.as_mut_ptr().cast()
+                    *active_arg = Some(entry.recovery_info);
+                    let (arg_len, arg_ptr) = match active_arg.as_mut() {
+                        Some(buf) if !buf.is_empty() => (buf.len() as u32, buf.as_mut_ptr().cast()),
+                        _ => (0, core::ptr::null_mut()),
                     };
                     // Hold a temporary reference across `cb` inside `drop_on_unwind`
                     // so synchronous `TmCommitComplete`/`TmRollbackComplete` releasing
@@ -2359,28 +2365,26 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
                         )
                     };
                     *active_en = None;
+                    *active_arg = None;
                 }
+                rm_ref.state.lock().recovered = true;
+                let mut clk = 0i64;
+                // SAFETY: invoke registered RM callback outside all locks via SEH.
+                let _ = unsafe {
+                    invoke_rm_callback(
+                        cb_addr,
+                        core::ptr::null_mut(),
+                        core::ptr::with_exposed_provenance_mut(rm_key),
+                        core::ptr::null_mut(),
+                        TRANSACTION_NOTIFY_LAST_RECOVER,
+                        &raw mut clk,
+                        0,
+                        core::ptr::null_mut(),
+                    )
+                };
+                STATUS_SUCCESS
             },
-        );
-        if let Some(err) = first_err {
-            return err;
-        }
-        rm_ref.state.lock().recovered = true;
-        let mut clk = 0i64;
-        // SAFETY: invoke registered RM callback outside all locks via SEH.
-        let _ = unsafe {
-            invoke_rm_callback(
-                cb_addr,
-                core::ptr::null_mut(),
-                core::ptr::with_exposed_provenance_mut(rm_key),
-                core::ptr::null_mut(),
-                TRANSACTION_NOTIFY_LAST_RECOVER,
-                &raw mut clk,
-                0,
-                core::ptr::null_mut(),
-            )
-        };
-        STATUS_SUCCESS
+        )
     } else {
         // Polling RM: materialize recovery enlistments so the RM can open them
         // via `NtOpenEnlistment` and complete them via `NtCommitComplete` /
@@ -2389,7 +2393,7 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
         let mut delivered = Vec::new();
         let mut first_err: Option<NTSTATUS> = None;
         while let Some(entry) = pending.entries.front() {
-            match materialize(entry) {
+            match materialize(&rm_ref, entry) {
                 Ok(_en) => {
                     if let Some(entry) = pending.entries.pop_front() {
                         let mask = match entry.outcome {

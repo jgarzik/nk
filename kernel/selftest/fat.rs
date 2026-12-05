@@ -3055,9 +3055,17 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             static CB_GOOD: AtomicU32 = AtomicU32::new(0);
             static CB_NULL: AtomicU32 = AtomicU32::new(0);
             static CB_LAST: AtomicU32 = AtomicU32::new(0);
+            static DEFERRED_EN: core::sync::atomic::AtomicPtr<tm::Enlistment> =
+                core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+            static UNWIND_RM: core::sync::atomic::AtomicPtr<tm::ResourceManager> =
+                core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+            static RAISE_ON_LAST: AtomicU32 = AtomicU32::new(0);
             CB_GOOD.store(0, Ordering::Release);
             CB_NULL.store(0, Ordering::Release);
             CB_LAST.store(0, Ordering::Release);
+            DEFERRED_EN.store(core::ptr::null_mut(), Ordering::Release);
+            UNWIND_RM.store(core::ptr::null_mut(), Ordering::Release);
+            RAISE_ON_LAST.store(0, Ordering::Release);
             /// # Safety
             /// Called by `TmRecoverResourceManager`.
             unsafe extern "C" fn partial_fail_cb(
@@ -3071,16 +3079,32 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             ) -> NTSTATUS {
                 if notification == TRANSACTION_NOTIFY_LAST_RECOVER {
                     CB_LAST.fetch_add(1, Ordering::AcqRel);
+                    if RAISE_ON_LAST.load(Ordering::Acquire) != 0 {
+                        super::except::raise(super::except::CODE as usize);
+                    }
                 } else if enlistment.is_null() {
                     CB_NULL.fetch_add(1, Ordering::AcqRel);
                 } else {
-                    CB_GOOD.fetch_add(1, Ordering::AcqRel);
-                    // SAFETY: live recovery enlistment; complete it cleanly.
+                    let prev = CB_GOOD.fetch_add(1, Ordering::AcqRel);
+                    // SAFETY: `enlistment` is a live recovery enlistment.
                     unsafe {
+                        if prev == 0 {
+                            // Keep the first recovered enlistment pending across the
+                            // colliding second entry and the retry so `persisted_pins`
+                            // must remain >= 1 until this enlistment is completed.
+                            object::reference(enlistment.cast());
+                            DEFERRED_EN.store(enlistment, Ordering::Release);
+                            return nk_ntabi::status::STATUS_PENDING;
+                        }
                         let _ = tm::TmCommitComplete(enlistment, vclock);
                     }
                 }
                 STATUS_SUCCESS
+            }
+            extern "C" fn recover_rm_trampoline(_: usize) {
+                let rm = UNWIND_RM.load(Ordering::Acquire);
+                // SAFETY: `rm` is a live `ResourceManager` pointer from the test.
+                let _ = unsafe { tm::TmRecoverResourceManager(rm) };
             }
 
             // SAFETY: valid kernel handles and pointers throughout this test scope.
@@ -3186,6 +3210,15 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                     let _ = zw::ZwClose(tma_h);
                     return Err("partial-fail test: TM_B/RM_B setup failed");
                 }
+                let mut tmb_obj = core::ptr::null_mut();
+                let _ = handle::ObReferenceObjectByHandle(
+                    tmb_h,
+                    0,
+                    &raw const object::TM_TYPE,
+                    0,
+                    &raw mut tmb_obj,
+                    core::ptr::null_mut(),
+                );
                 let mut rmb_obj = core::ptr::null_mut();
                 let _ = handle::ObReferenceObjectByHandle(
                     rmb_h,
@@ -3204,6 +3237,9 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 let good_1 = CB_GOOD.load(Ordering::Acquire);
                 let null_1 = CB_NULL.load(Ordering::Acquire);
                 let last_1 = CB_LAST.load(Ordering::Acquire);
+                let pins_after_first = (*tmb_obj.cast::<tm::TransactionManager>())
+                    .persisted_pins
+                    .load(Ordering::Acquire);
                 // Release RM_A so `en_shared` leaves `TM_REGISTRY.ens`, then retry RM_B.
                 let _ = zw::ZwClose(rma_h);
                 let _ = zw::ZwClose(tma_h);
@@ -3211,7 +3247,32 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 let good_2 = CB_GOOD.load(Ordering::Acquire);
                 let null_2 = CB_NULL.load(Ordering::Acquire);
                 let last_2 = CB_LAST.load(Ordering::Acquire);
+                // `en_b1` is still pending (unforgotten), so `persisted_pins`
+                // must still be 1 (not double-decremented to 0 on failed materialize).
+                let pins_after_retry = (*tmb_obj.cast::<tm::TransactionManager>())
+                    .persisted_pins
+                    .load(Ordering::Acquire);
+                // Now complete `en_b1` and confirm `persisted_pins` drops to 0.
+                let en_ptr = DEFERRED_EN.swap(core::ptr::null_mut(), Ordering::AcqRel);
+                if !en_ptr.is_null() {
+                    let mut clk = 2i64;
+                    let _ = tm::TmCommitComplete(en_ptr, &raw mut clk);
+                    object::dereference(en_ptr.cast());
+                }
+                let pins_after_complete = (*tmb_obj.cast::<tm::TransactionManager>())
+                    .persisted_pins
+                    .load(Ordering::Acquire);
+                // An SEH unwind out of `invoke_rm_callback` in `TmRecoverResourceManager`
+                // must not leak `rm_ref`.
+                let ptr_before = object::pointer_count(rmb_obj.cast()).load(Ordering::Acquire);
+                UNWIND_RM.store(rmb_obj.cast(), Ordering::Release);
+                RAISE_ON_LAST.store(1, Ordering::Release);
+                let raised = super::except::raises(recover_rm_trampoline, 0, super::except::CODE);
+                RAISE_ON_LAST.store(0, Ordering::Release);
+                UNWIND_RM.store(core::ptr::null_mut(), Ordering::Release);
+                let ptr_after = object::pointer_count(rmb_obj.cast()).load(Ordering::Acquire);
                 object::dereference(rmb_obj.cast());
+                object::dereference(tmb_obj.cast());
                 let _ = zw::ZwClose(rmb_h);
                 let _ = zw::ZwClose(tmb_h);
                 if st_first != nk_ntabi::status::STATUS_OBJECT_NAME_COLLISION
@@ -3222,6 +3283,18 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                     Err("TmRecoverResourceManager reported completion after skipping enlistment")
                 } else if !nt_success(st_retry) || good_2 != 2 || null_2 != 0 || last_2 != 1 {
                     Err("TmRecoverResourceManager retry did not recover deferred enlistment")
+                } else if pins_after_first != 1 || pins_after_retry != 1 {
+                    Err(
+                        "TmRecoverResourceManager double-decremented persisted_pins on materialize failure",
+                    )
+                } else if pins_after_complete != 0 {
+                    Err(
+                        "persisted_pins did not drop to 0 after final recovered enlistment completed",
+                    )
+                } else if raised.is_err() {
+                    Err("TmRecoverResourceManager callback raise did not unwind")
+                } else if ptr_after != ptr_before {
+                    Err("TmRecoverResourceManager leaked rm_ref across callback SEH unwind")
                 } else {
                     Ok(())
                 }
@@ -3231,9 +3304,16 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
 
         // Set/Query TransactionPropertiesInformation and unsupported class rejection.
         let mut tx3_h = nk_ntabi::ob::Handle::NULL;
-        // SAFETY: valid kernel pointers.
-        if !nt_success(unsafe {
-            zw::ZwCreateTransaction(
+        let desc_u16: alloc::vec::Vec<u16> = "NkTx".encode_utf16().collect();
+        let mut props_in = vec![0u8; 24 + desc_u16.len() * 2];
+        props_in[8..16].copy_from_slice(&42_000i64.to_le_bytes());
+        props_in[20..24].copy_from_slice(&((desc_u16.len() * 2) as u32).to_le_bytes());
+        for (i, &ch) in desc_u16.iter().enumerate() {
+            props_in[24 + i * 2..24 + i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        // SAFETY: valid kernel pointers, handle, and properties payload.
+        let st_set_ok = unsafe {
+            if !nt_success(zw::ZwCreateTransaction(
                 &raw mut tx3_h,
                 ALL_ACCESS,
                 &raw const oa,
@@ -3244,19 +3324,9 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 0,
                 core::ptr::null(),
                 core::ptr::null(),
-            )
-        }) {
-            return Err("ZwCreateTransaction #3 failed");
-        }
-        let desc_u16: alloc::vec::Vec<u16> = "NkTx".encode_utf16().collect();
-        let mut props_in = vec![0u8; 24 + desc_u16.len() * 2];
-        props_in[8..16].copy_from_slice(&42_000i64.to_le_bytes());
-        props_in[20..24].copy_from_slice(&((desc_u16.len() * 2) as u32).to_le_bytes());
-        for (i, &ch) in desc_u16.iter().enumerate() {
-            props_in[24 + i * 2..24 + i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
-        }
-        // SAFETY: valid handle and properties payload.
-        let st_set_ok = unsafe {
+            )) {
+                return Err("ZwCreateTransaction #3 failed");
+            }
             zw::ZwSetInformationTransaction(
                 tx3_h,
                 1, // TransactionPropertiesInformation
