@@ -452,7 +452,7 @@ pub fn query_information_process(
                 return Ok(STATUS_INFO_LENGTH_MISMATCH);
             }
             let info_addr = information.addr();
-            if rq.is_user() && !crate::mm::user::in_range(info_addr, total) {
+            if rq.is_user() && crate::mm::user::UserRange::new(info_addr, total).is_none() {
                 return Err(STATUS_ACCESS_VIOLATION);
             }
             let buf_va = info_addr
@@ -1049,7 +1049,8 @@ pub fn query_information_thread(
             if (length as usize) < total {
                 return Ok(STATUS_BUFFER_TOO_SMALL);
             }
-            if rq.is_user() && !crate::mm::user::in_range(information.addr(), total) {
+            if rq.is_user() && crate::mm::user::UserRange::new(information.addr(), total).is_none()
+            {
                 return Err(STATUS_ACCESS_VIOLATION);
             }
             let buf_va = information

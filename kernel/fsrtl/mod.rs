@@ -677,18 +677,14 @@ pub extern "C" fn FsRtlGetCurrentProcessLoaderList() -> *mut nk_ntabi::ke::LIST_
         return core::ptr::null_mut();
     }
     // `PEB.Ldr` is at offset +0x18; `PEB_LDR_DATA.InLoadOrderModuleList` is at +0x10.
-    let mut ldr: usize = 0;
-    // SAFETY: `mm::user::copy` safely catches faults reading user `PEB`.
-    if unsafe {
-        crate::mm::user::copy(
-            (&raw mut ldr).cast::<u8>(),
-            peb.wrapping_add(0x18),
-            size_of::<usize>(),
-        )
-    }
-    .is_err()
-        || ldr == 0
-    {
+    let Some(ldr_ptr) = crate::mm::user::UserPtr::<usize>::new(peb.addr().wrapping_add(0x18))
+    else {
+        return core::ptr::null_mut();
+    };
+    let Ok(ldr) = crate::mm::user::read_pod_user(ldr_ptr) else {
+        return core::ptr::null_mut();
+    };
+    if ldr == 0 {
         return core::ptr::null_mut();
     }
     core::ptr::with_exposed_provenance_mut::<nk_ntabi::ke::LIST_ENTRY>(ldr.wrapping_add(0x10))

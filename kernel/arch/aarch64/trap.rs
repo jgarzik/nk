@@ -879,16 +879,9 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                 super::enable_interrupts();
                 // Distinguish privileged EL1 system instructions (MSR/MRS, 0xD5xx_xxxx)
                 // from genuinely undefined opcodes.
-                let mut insn = 0u32;
-                // SAFETY: `mm::user::copy` fault-protects the read from user PC.
-                let code = if unsafe {
-                    crate::mm::user::copy(
-                        (&raw mut insn).cast::<u8>(),
-                        core::ptr::with_exposed_provenance(frame.elr as usize),
-                        4,
-                    )
-                    .is_ok()
-                } && (insn & 0xFFC0_0000) == 0xD500_0000
+                let code = if crate::mm::user::UserPtr::<u32>::from_u64(frame.elr)
+                    .and_then(|p| crate::mm::user::read_pod_user(p).ok())
+                    .is_some_and(|insn| (insn & 0xFFC0_0000) == 0xD500_0000)
                 {
                     STATUS_PRIVILEGED_INSTRUCTION as u32
                 } else {
@@ -957,9 +950,15 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                 Some(Err(status)) => Some(status),
                 None => None,
             };
-            // The kernel's own access to memory that may not be there:
-            // the routine returns an error instead.
+            // The kernel's own access to user memory that may not be there:
+            // return an error for a user VA, and bugcheck on a kernel VA.
             if let Some(resume) = seh::fixup(frame.elr) {
+                if frame.far >= crate::mm::user::USER_PROBE_ADDRESS {
+                    crate::kd::bugcheck(format_args!(
+                        "user-copy fixup faulted on kernel address {:#018x} at pc={:#018x}",
+                        frame.far, frame.elr
+                    ));
+                }
                 (frame.elr, frame.x[9], frame.x[10]) = (resume, frame.far, access);
                 return 0;
             }

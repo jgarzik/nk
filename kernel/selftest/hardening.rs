@@ -2339,16 +2339,12 @@ nk_harden_ss_end:
             // Write distinct sentinels to page 0 and page 1 through the user PTEs.
             let s0: u64 = 0x1122_3344_5566_7788;
             let s1: u64 = 0x8877_6655_4433_2211;
-            // SAFETY: `mm::user::copy` faults in and writes user pages, setting hardware Dirty bit.
-            let write_ok = unsafe {
-                mm::user::copy(base.cast(), (&raw const s0).cast(), 8).is_ok()
-                    && mm::user::copy(
-                        base.cast::<u8>().add(mm::PAGE_SIZE),
-                        (&raw const s1).cast(),
-                        8,
-                    )
-                    .is_ok()
-            };
+            let write_ok = mm::user::UserPtr::<u64>::new(base.addr())
+                .and_then(|p| mm::user::write_pod_user(p, &s0).ok())
+                .is_some()
+                && mm::user::UserPtr::<u64>::new(base.addr() + mm::PAGE_SIZE)
+                    .and_then(|p| mm::user::write_pod_user(p, &s1).ok())
+                    .is_some();
             if !write_ok {
                 // SAFETY: valid mapped view VA in current process.
                 let _ =
@@ -2437,16 +2433,15 @@ nk_harden_ss_end:
             let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
             // SAFETY: `p` is kept alive by parent until we exit.
             unsafe { process::KeStackAttachProcess(p.cast(), apc.as_mut_ptr()) };
-            let mut byte = 0u8;
+            let mut byte = [0u8; 1];
             while !RACE_DONE.load(Ordering::Acquire) {
                 let b = RACE_BASE.load(Ordering::Acquire);
                 if b != 0 {
                     for pg in 0..8usize {
                         let va = b + pg * mm::PAGE_SIZE;
-                        // SAFETY: `mm::user::copy` handles concurrent unmap faults safely.
-                        let _ = unsafe {
-                            mm::user::copy(&raw mut byte, core::ptr::with_exposed_provenance(va), 1)
-                        };
+                        if let Some(r) = mm::user::UserRange::new(va, 1) {
+                            let _ = mm::user::copy_from_user(&mut byte, r);
+                        }
                     }
                 }
                 thread::yield_now();
@@ -2650,15 +2645,10 @@ nk_harden_ss_end:
                 prev
             };
             let payload: u64 = 0x55AA_1234_5678_9ABC;
-            // Touch the guard page from KERNEL mode via `mm::user::copy`!
-            // SAFETY: `mm::user::copy` fault-protects the access and triggers `handle_fault`.
-            let copy_ok = unsafe {
-                mm::user::copy(
-                    core::ptr::with_exposed_provenance_mut(guard_va as usize),
-                    (&raw const payload).cast(),
-                    8,
-                )
-            };
+            // Touch the guard page from KERNEL mode via `mm::user::write_pod_user`!
+            let copy_ok = mm::user::UserPtr::<u64>::from_u64(guard_va)
+                .ok_or(())
+                .and_then(|p| mm::user::write_pod_user(p, &payload).map_err(|_| ()));
             // SAFETY: restoring previous TEB.
             unsafe { thread::set_teb(me, old_teb) };
 

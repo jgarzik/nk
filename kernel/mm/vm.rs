@@ -1617,7 +1617,9 @@ pub(crate) fn query_virtual_memory(
             if memory_information_length < needed {
                 return Err(STATUS_BUFFER_OVERFLOW);
             }
-            if rq.is_user() && !crate::mm::user::in_range(memory_information.addr(), needed) {
+            if rq.is_user()
+                && crate::mm::user::UserRange::new(memory_information.addr(), needed).is_none()
+            {
                 return Err(STATUS_ACCESS_VIOLATION);
             }
             let Some(buf_va) = memory_information
@@ -2151,7 +2153,9 @@ pub(crate) fn read_virtual_memory(
     {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    if rq.is_user() && !crate::mm::user::in_range(buffer.addr(), number_of_bytes_to_read) {
+    if rq.is_user()
+        && crate::mm::user::UserRange::new(buffer.addr(), number_of_bytes_to_read).is_none()
+    {
         return Err(STATUS_ACCESS_VIOLATION);
     }
 
@@ -2207,7 +2211,9 @@ pub(crate) fn write_virtual_memory(
     {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    if rq.is_user() && !crate::mm::user::in_range(buffer.addr(), number_of_bytes_to_write) {
+    if rq.is_user()
+        && crate::mm::user::UserRange::new(buffer.addr(), number_of_bytes_to_write).is_none()
+    {
         return Err(STATUS_ACCESS_VIOLATION);
     }
 
@@ -2989,7 +2995,8 @@ pub extern "C" fn MmSecureVirtualMemory(
     size: usize,
     probe_mode: u32,
 ) -> *mut c_void {
-    if address.is_null() || size == 0 || !super::user::in_range(address.addr(), size) {
+    if address.is_null() || size == 0 || super::user::UserRange::new(address.addr(), size).is_none()
+    {
         return core::ptr::null_mut();
     }
     let start = page_down(address.addr() as u64);
@@ -3338,7 +3345,7 @@ pub(crate) fn flush_instruction_cache(
     let Some(end) = start.checked_add(length as u64) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
-    if !crate::mm::user::in_range(start as usize, length) {
+    if crate::mm::user::UserRange::new(start as usize, length).is_none() {
         return Err(STATUS_ACCESS_VIOLATION);
     }
     if let Ok(space) = target.space() {

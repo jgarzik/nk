@@ -658,24 +658,29 @@ fn deliver_user_apc(tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_FRAME) -> bool {
         ContinueFlags: KCONTINUE_FLAG_TEST_ALERT,
         Reserved: [0; 2],
     };
-    // SAFETY: `mm::user::copy` fault-protects writes to user memory.
-    let ok = unsafe {
-        crate::mm::user::in_range(new_rsp as usize, frame_bytes as usize)
-            && crate::mm::user::copy(
-                core::ptr::with_exposed_provenance_mut(new_rsp as usize),
-                (&raw const ctx).cast::<u8>(),
-                size_of::<CONTEXT>(),
-            )
-            .is_ok()
-            && crate::mm::user::copy(
-                core::ptr::with_exposed_provenance_mut(
-                    (new_rsp + USER_FRAME_EXTRA_OFFSET) as usize,
-                ),
-                (&raw const cont_arg).cast::<u8>(),
+    let ok = crate::mm::user::UserRange::new(new_rsp as usize, frame_bytes as usize).is_some_and(
+        |frame_range| {
+            let Some(ctx_dst) = frame_range.subrange(0, size_of::<CONTEXT>()) else {
+                return false;
+            };
+            let Some(arg_dst) = frame_range.subrange(
+                USER_FRAME_EXTRA_OFFSET as usize,
                 size_of::<KCONTINUE_ARGUMENT>(),
-            )
-            .is_ok()
-    };
+            ) else {
+                return false;
+            };
+            // SAFETY: `ctx` and `cont_arg` are fully initialized kernel stack values;
+            // `ctx_dst` and `arg_dst` are validated user sub-ranges.
+            unsafe {
+                crate::mm::user::copy_to_user_raw(ctx_dst, (&raw const ctx).cast::<u8>()).is_ok()
+                    && crate::mm::user::copy_to_user_raw(
+                        arg_dst,
+                        (&raw const cont_arg).cast::<u8>(),
+                    )
+                    .is_ok()
+            }
+        },
+    );
     if !ok {
         crate::ps::user::request_terminate_current_process(STATUS_ACCESS_VIOLATION);
         return false;
@@ -810,23 +815,22 @@ pub fn raise_exception(
     }
     let frame_bytes = (USER_FRAME_EXTRA_OFFSET + size_of::<EXCEPTION_RECORD>() as u64 + 15) & !15;
     let new_rsp = ctx.Rsp.saturating_sub(frame_bytes) & !15;
-    // SAFETY: `mm::user::copy` fault-protects writes to user memory.
-    let ok = unsafe {
-        crate::mm::user::in_range(new_rsp as usize, frame_bytes as usize)
-            && crate::mm::user::copy(
-                core::ptr::with_exposed_provenance_mut(new_rsp as usize),
-                (&raw const ctx).cast::<u8>(),
-                size_of::<CONTEXT>(),
-            )
-            .is_ok()
-            && crate::mm::user::write_pod(
-                core::ptr::with_exposed_provenance_mut(
-                    (new_rsp + USER_FRAME_EXTRA_OFFSET) as usize,
-                ),
-                &exc,
-            )
-            .is_ok()
-    };
+    let ok = crate::mm::user::UserRange::new(new_rsp as usize, frame_bytes as usize).is_some_and(
+        |frame_range| {
+            let Some(ctx_dst) = frame_range.subrange(0, size_of::<CONTEXT>()) else {
+                return false;
+            };
+            let Some(exc_dst) = crate::mm::user::UserPtr::<EXCEPTION_RECORD>::from_u64(
+                new_rsp + USER_FRAME_EXTRA_OFFSET,
+            ) else {
+                return false;
+            };
+            // SAFETY: `ctx` is a fully initialized kernel `CONTEXT`; `ctx_dst` is validated.
+            unsafe { crate::mm::user::copy_to_user_raw(ctx_dst, (&raw const ctx).cast::<u8>()) }
+                .is_ok()
+                && crate::mm::user::write_pod_user(exc_dst, &exc).is_ok()
+        },
+    );
     if !ok {
         crate::ps::user::request_terminate_current_process(exc.ExceptionCode as NTSTATUS);
         return Ok(STATUS_SUCCESS);
@@ -964,9 +968,10 @@ pub unsafe extern "C" fn KeUserModeCallback(
         return STATUS_ACCESS_VIOLATION;
     };
     let new_rsp = raw_rsp & !15;
-    if !crate::mm::user::in_range(new_rsp as usize, frame_bytes as usize) {
+    let Some(frame_range) = crate::mm::user::UserRange::new(new_rsp as usize, frame_bytes as usize)
+    else {
         return STATUS_ACCESS_VIOLATION;
-    }
+    };
 
     // Touch user stack pages top-down across `[new_rsp, new_rsp + frame_bytes)`
     // so any `PAGE_GUARD` stack expansion fires in strict descending order
@@ -975,17 +980,12 @@ pub unsafe extern "C" fn KeUserModeCallback(
     let bot_page = new_rsp & !0xFFF;
     let mut page = top_page;
     loop {
-        let mut probe_byte = 0u8;
+        let mut probe_byte = [0u8; 1];
         let probe_addr = page.max(new_rsp);
-        // SAFETY: `probe_addr` lies within `[new_rsp, new_rsp + frame_bytes)`; `mm::user::copy` fault-protects.
-        let ok = unsafe {
-            crate::mm::user::copy(
-                &raw mut probe_byte,
-                core::ptr::with_exposed_provenance(probe_addr as usize),
-                1,
-            )
+        let Some(probe_range) = frame_range.subrange((probe_addr - new_rsp) as usize, 1) else {
+            return STATUS_ACCESS_VIOLATION;
         };
-        if ok.is_err() {
+        if crate::mm::user::copy_from_user(&mut probe_byte, probe_range).is_err() {
             return STATUS_ACCESS_VIOLATION;
         }
         if page == bot_page {
@@ -996,16 +996,13 @@ pub unsafe extern "C" fn KeUserModeCallback(
 
     let user_buf = new_rsp + size_of::<UCalloutFrame>() as u64;
     if input_length > 0 {
+        let Some(buf_dst) = frame_range.subrange(size_of::<UCalloutFrame>(), input_length as usize)
+        else {
+            return STATUS_ACCESS_VIOLATION;
+        };
         // SAFETY: `input_buffer` is readable for `input_length` bytes per contract;
-        // `user_buf` is verified in user range and fault-protected by `mm::user::copy`.
-        if unsafe {
-            crate::mm::user::copy(
-                core::ptr::with_exposed_provenance_mut(user_buf as usize),
-                input_buffer.cast::<u8>(),
-                input_length as usize,
-            )
-        }
-        .is_err()
+        // `buf_dst` is a validated user sub-range.
+        if unsafe { crate::mm::user::copy_to_user_raw(buf_dst, input_buffer.cast::<u8>()) }.is_err()
         {
             return STATUS_ACCESS_VIOLATION;
         }
@@ -1022,15 +1019,12 @@ pub unsafe extern "C" fn KeUserModeCallback(
         rsp: old_user_rsp,
         ss: u64::from(USER_DATA),
     };
-    // SAFETY: `new_rsp` is in user range and fault-protected by `mm::user::copy`.
-    if unsafe {
-        crate::mm::user::copy(
-            core::ptr::with_exposed_provenance_mut(new_rsp as usize),
-            (&raw const uframe).cast::<u8>(),
-            size_of::<UCalloutFrame>(),
-        )
-    }
-    .is_err()
+    let Some(uframe_dst) = frame_range.subrange(0, size_of::<UCalloutFrame>()) else {
+        return STATUS_ACCESS_VIOLATION;
+    };
+    // SAFETY: `uframe` is fully initialized with no padding; `uframe_dst` is validated.
+    if unsafe { crate::mm::user::copy_to_user_raw(uframe_dst, (&raw const uframe).cast::<u8>()) }
+        .is_err()
     {
         return STATUS_ACCESS_VIOLATION;
     }
@@ -1238,24 +1232,24 @@ extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) 
                     let count = usize::from(meta.stack_args);
                     let bytes = count * 8;
                     let user_src = user_rsp.wrapping_add(0x28);
-                    if count > MAX_SYSCALL_ARGS - 4
-                        || !crate::mm::user::in_range(user_src as usize, bytes)
-                    {
-                        copy_ok = false;
-                    } else {
-                        // SAFETY: `user_src` is verified inside the user range,
-                        // `mm::user::copy` fault-protects the read, and `count <=
-                        // MAX_SYSCALL_ARGS - 4` is both const-asserted over
-                        // `SERVICE_META` and bounds-checked above.
-                        let copied = unsafe {
-                            crate::mm::user::copy(
-                                (&raw mut args[4]).cast::<u8>(),
-                                core::ptr::with_exposed_provenance(user_src as usize),
-                                bytes,
-                            )
-                        };
-                        if copied.is_err() {
-                            copy_ok = false;
+                    let src_range = (count <= MAX_SYSCALL_ARGS - 4)
+                        .then(|| crate::mm::user::UserRange::new(user_src as usize, bytes))
+                        .flatten();
+                    match src_range {
+                        None => copy_ok = false,
+                        Some(range) => {
+                            // SAFETY: `count <= MAX_SYSCALL_ARGS - 4` guarantees `args[4..]`
+                            // has room for `bytes` bytes; `range` is validated.
+                            if unsafe {
+                                crate::mm::user::copy_from_user_raw(
+                                    (&raw mut args[4]).cast::<u8>(),
+                                    range,
+                                )
+                            }
+                            .is_err()
+                            {
+                                copy_ok = false;
+                            }
                         }
                     }
                 }
@@ -1297,23 +1291,24 @@ extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) 
                     let count = usize::from(stack_args);
                     let bytes = count * 8;
                     let user_src = user_rsp.wrapping_add(0x28);
-                    if count > MAX_SYSCALL_ARGS - 4
-                        || !crate::mm::user::in_range(user_src as usize, bytes)
-                    {
-                        copy_ok = false;
-                    } else {
-                        // SAFETY: `user_src` is verified inside the user range,
-                        // `mm::user::copy` fault-protects the read, and `count <=
-                        // MAX_SYSCALL_ARGS - 4` is bounds-checked above.
-                        let copied = unsafe {
-                            crate::mm::user::copy(
-                                (&raw mut args[4]).cast::<u8>(),
-                                core::ptr::with_exposed_provenance(user_src as usize),
-                                bytes,
-                            )
-                        };
-                        if copied.is_err() {
-                            copy_ok = false;
+                    let src_range = (count <= MAX_SYSCALL_ARGS - 4)
+                        .then(|| crate::mm::user::UserRange::new(user_src as usize, bytes))
+                        .flatten();
+                    match src_range {
+                        None => copy_ok = false,
+                        Some(range) => {
+                            // SAFETY: `count <= MAX_SYSCALL_ARGS - 4` guarantees `args[4..]`
+                            // has room for `bytes` bytes; `range` is validated.
+                            if unsafe {
+                                crate::mm::user::copy_from_user_raw(
+                                    (&raw mut args[4]).cast::<u8>(),
+                                    range,
+                                )
+                            }
+                            .is_err()
+                            {
+                                copy_ok = false;
+                            }
                         }
                     }
                 }
@@ -1420,19 +1415,10 @@ extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) 
 /// opcode is a privileged instruction, else `STATUS_ACCESS_VIOLATION`.
 pub fn gp_exception_code(rip: u64) -> u32 {
     let mut bytes = [0u8; 2];
-    if !crate::mm::user::in_range(rip as usize, bytes.len()) {
+    let Some(range) = crate::mm::user::UserRange::new(rip as usize, bytes.len()) else {
         return STATUS_ACCESS_VIOLATION as u32;
-    }
-    // SAFETY: `rip` is inside the user range and `mm::user::copy` is fault-safe.
-    if unsafe {
-        crate::mm::user::copy(
-            bytes.as_mut_ptr(),
-            core::ptr::with_exposed_provenance(rip as usize),
-            bytes.len(),
-        )
-    }
-    .is_err()
-    {
+    };
+    if crate::mm::user::copy_from_user(&mut bytes, range).is_err() {
         return STATUS_ACCESS_VIOLATION as u32;
     }
     let privileged = matches!(
@@ -1578,23 +1564,22 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
     }
     let frame_bytes = (USER_FRAME_EXTRA_OFFSET + size_of::<EXCEPTION_RECORD>() as u64 + 15) & !15;
     let new_rsp = frame.rsp.saturating_sub(frame_bytes) & !15;
-    // SAFETY: `mm::user::copy` fault-protects writes to user memory.
-    let ok = unsafe {
-        crate::mm::user::in_range(new_rsp as usize, frame_bytes as usize)
-            && crate::mm::user::copy(
-                core::ptr::with_exposed_provenance_mut(new_rsp as usize),
-                (&raw const ctx).cast::<u8>(),
-                size_of::<CONTEXT>(),
-            )
-            .is_ok()
-            && crate::mm::user::write_pod(
-                core::ptr::with_exposed_provenance_mut(
-                    (new_rsp + USER_FRAME_EXTRA_OFFSET) as usize,
-                ),
-                &exc,
-            )
-            .is_ok()
-    };
+    let ok = crate::mm::user::UserRange::new(new_rsp as usize, frame_bytes as usize).is_some_and(
+        |frame_range| {
+            let Some(ctx_dst) = frame_range.subrange(0, size_of::<CONTEXT>()) else {
+                return false;
+            };
+            let Some(exc_dst) = crate::mm::user::UserPtr::<EXCEPTION_RECORD>::from_u64(
+                new_rsp + USER_FRAME_EXTRA_OFFSET,
+            ) else {
+                return false;
+            };
+            // SAFETY: `ctx` is a fully initialized kernel `CONTEXT`; `ctx_dst` is validated.
+            unsafe { crate::mm::user::copy_to_user_raw(ctx_dst, (&raw const ctx).cast::<u8>()) }
+                .is_ok()
+                && crate::mm::user::write_pod_user(exc_dst, &exc).is_ok()
+        },
+    );
     if !ok {
         kprintln!(
             "user: exception {code:#010x} at {:#x} could not push user stack frame",
@@ -1634,24 +1619,29 @@ pub fn deliver_user_apc_from_trap(frame: &mut Frame) -> bool {
         ContinueFlags: KCONTINUE_FLAG_TEST_ALERT,
         Reserved: [0; 2],
     };
-    // SAFETY: `mm::user::copy` fault-protects writes to user memory.
-    let ok = unsafe {
-        crate::mm::user::in_range(new_rsp as usize, frame_bytes as usize)
-            && crate::mm::user::copy(
-                core::ptr::with_exposed_provenance_mut(new_rsp as usize),
-                (&raw const ctx).cast::<u8>(),
-                size_of::<CONTEXT>(),
-            )
-            .is_ok()
-            && crate::mm::user::copy(
-                core::ptr::with_exposed_provenance_mut(
-                    (new_rsp + USER_FRAME_EXTRA_OFFSET) as usize,
-                ),
-                (&raw const cont_arg).cast::<u8>(),
+    let ok = crate::mm::user::UserRange::new(new_rsp as usize, frame_bytes as usize).is_some_and(
+        |frame_range| {
+            let Some(ctx_dst) = frame_range.subrange(0, size_of::<CONTEXT>()) else {
+                return false;
+            };
+            let Some(arg_dst) = frame_range.subrange(
+                USER_FRAME_EXTRA_OFFSET as usize,
                 size_of::<KCONTINUE_ARGUMENT>(),
-            )
-            .is_ok()
-    };
+            ) else {
+                return false;
+            };
+            // SAFETY: `ctx` and `cont_arg` are fully initialized kernel stack values;
+            // `ctx_dst` and `arg_dst` are validated user sub-ranges.
+            unsafe {
+                crate::mm::user::copy_to_user_raw(ctx_dst, (&raw const ctx).cast::<u8>()).is_ok()
+                    && crate::mm::user::copy_to_user_raw(
+                        arg_dst,
+                        (&raw const cont_arg).cast::<u8>(),
+                    )
+                    .is_ok()
+            }
+        },
+    );
     if !ok {
         crate::ps::user::request_terminate_current_process(STATUS_ACCESS_VIOLATION);
         return false;

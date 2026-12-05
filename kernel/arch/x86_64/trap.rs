@@ -637,12 +637,9 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
         // (`0xCC`) padding instruction; skip it when present.
         let mut next = [0u8; 1];
         let next_ok = if from_user {
-            crate::mm::user::in_range(frame.rip as usize, 1)
-                // SAFETY: range checked above; `mm::user::copy` is fault-protected.
-                && unsafe {
-                    crate::mm::user::copy(next.as_mut_ptr(), frame.rip as *const u8, 1)
-                }
-                .is_ok()
+            crate::mm::user::UserRange::new(frame.rip as usize, 1)
+                .and_then(|r| crate::mm::user::copy_from_user(&mut next, r).ok())
+                .is_some()
         } else {
             // SAFETY: kernel `rip` points to executable code.
             next[0] = unsafe { (frame.rip as *const u8).read() };
@@ -662,12 +659,9 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
             if len > 0 && allow {
                 let mut buf = [0u8; 512];
                 let copied = if from_user {
-                    crate::mm::user::in_range(ptr, len)
-                        // SAFETY: range checked above; `mm::user::copy` is fault-protected.
-                        && unsafe {
-                            crate::mm::user::copy(buf.as_mut_ptr(), ptr as *const u8, len)
-                        }
-                        .is_ok()
+                    crate::mm::user::UserRange::new(ptr, len)
+                        .and_then(|r| crate::mm::user::copy_from_user(&mut buf[..len], r).ok())
+                        .is_some()
                 } else if ptr != 0 {
                     // SAFETY: non-null kernel `BREAKPOINT_PRINT` caller buffer.
                     unsafe {
@@ -815,9 +809,15 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
             };
             return super::user::handle_user_exception(frame, code, params);
         } else {
-            // The kernel's own access to memory that may not be there: the
-            // routine returns an error instead.
+            // The kernel's own access to user memory that may not be there:
+            // return an error for a user VA, and bugcheck on a kernel VA.
             if let Some(resume) = seh::fixup(frame.rip) {
+                if address >= crate::mm::user::USER_PROBE_ADDRESS {
+                    crate::kd::bugcheck(format_args!(
+                        "user-copy fixup faulted on kernel address {address:#018x} at rip={:#018x}",
+                        frame.rip
+                    ));
+                }
                 (frame.rip, frame.rax, frame.rdx) = (resume, address, access);
                 return 0;
             }

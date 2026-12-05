@@ -64,21 +64,29 @@ unsafe extern "C" fn nk_cc_copy_read_ex(
     length: u32,
     context: *mut Context,
 ) -> u8 {
-    // SAFETY: per the contract.
-    unsafe {
-        let wait = fourth_argument(&*context) as u8 != 0;
-        let buffer = stack_argument(&*context, 4) as *mut u8;
-        let iosb = stack_argument(&*context, 5) as *mut IO_STATUS_BLOCK;
-        let r = copy_read(file, offset.read_unaligned() as u64, length, wait, buffer);
-        let done = or_raise(context, r);
-        if done {
+    // SAFETY: `context` and `offset` are valid per `nk_with_caller_context` / `CcCopyReadEx`.
+    let (wait, buffer, iosb, off) = unsafe {
+        (
+            fourth_argument(&*context) as u8 != 0,
+            stack_argument(&*context, 4) as *mut u8,
+            stack_argument(&*context, 5) as *mut IO_STATUS_BLOCK,
+            offset.read_unaligned() as u64,
+        )
+    };
+    // SAFETY: per `CcCopyReadEx` caller contract.
+    let r = unsafe { copy_read(file, off, length, wait, buffer) };
+    // SAFETY: `context` is the caller's live frame from `nk_with_caller_context`.
+    let done = unsafe { or_raise(context, r) };
+    if done {
+        // SAFETY: `iosb` is writable per `CcCopyReadEx` caller contract.
+        unsafe {
             iosb.write(IO_STATUS_BLOCK {
                 Status: STATUS_SUCCESS,
                 Information: length as usize,
             });
         }
-        u8::from(done)
     }
+    u8::from(done)
 }
 
 /// `PCC_ASYNC_COPY_READ_COMPLETION_CALLBACK`.
@@ -195,16 +203,17 @@ pub unsafe fn copy_read(
         if !cache::make_resident(v.va, part as usize, mode).map_err(io_status)? {
             return Ok(false);
         }
-        // SAFETY: the view's bytes are resident; the caller's buffer is
-        // checked by the copy, whose faults are an error.
-        unsafe {
-            user::copy(
-                buffer.add((at - offset) as usize),
-                v.va as *const u8,
-                part as usize,
-            )
+        let dst = buffer.wrapping_add((at - offset) as usize);
+        let len = part as usize;
+        if (dst.addr() as u64) < user::USER_PROBE_ADDRESS {
+            let range = user::UserRange::new(dst.addr(), len).ok_or(STATUS_INVALID_USER_BUFFER)?;
+            // SAFETY: the cache view's bytes are resident; `range` is validated.
+            unsafe { user::copy_to_user_raw(range, v.va as *const u8) }
+                .map_err(|_| STATUS_INVALID_USER_BUFFER)?;
+        } else {
+            // SAFETY: kernel-mode caller buffer and resident cache view.
+            unsafe { core::ptr::copy_nonoverlapping(v.va as *const u8, dst, len) };
         }
-        .map_err(|_| STATUS_INVALID_USER_BUFFER)?;
         Ok(true)
     })?;
     if done {
@@ -328,9 +337,17 @@ pub unsafe fn copy_write(
                     return Ok(false);
                 }
                 set_dirty_in_mask(scm, p, stop - p)?;
-                // SAFETY: as above.
-                unsafe { user::copy(va as *mut u8, src, (stop - p) as usize) }
-                    .map_err(|_| STATUS_INVALID_USER_BUFFER)?;
+                let len = (stop - p) as usize;
+                if (src.addr() as u64) < user::USER_PROBE_ADDRESS {
+                    let range =
+                        user::UserRange::new(src.addr(), len).ok_or(STATUS_INVALID_USER_BUFFER)?;
+                    // SAFETY: cache view is resident; `range` is validated.
+                    unsafe { user::copy_from_user_raw(va as *mut u8, range) }
+                        .map_err(|_| STATUS_INVALID_USER_BUFFER)?;
+                } else {
+                    // SAFETY: kernel-mode source buffer and resident cache view.
+                    unsafe { core::ptr::copy_nonoverlapping(src, va as *mut u8, len) };
+                }
             }
             p = stop;
         }

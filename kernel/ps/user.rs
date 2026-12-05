@@ -171,15 +171,11 @@ unsafe fn write_user_unicode(cursor: &mut u64, units: &[u16]) -> Result<UNICODE_
     let byte_len = units.len().saturating_sub(1) * 2;
     let total_bytes = units.len() * 2;
     let addr = *cursor;
-    // SAFETY: per the contract; `mm::user::copy` fault-protects the write.
-    unsafe {
-        mm::user::copy(
-            core::ptr::with_exposed_provenance_mut(addr as usize),
-            units.as_ptr().cast::<u8>(),
-            total_bytes,
-        )
-    }
-    .map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    let dst =
+        mm::user::UserRange::from_allocation(addr, total_bytes).ok_or(STATUS_ACCESS_VIOLATION)?;
+    // SAFETY: `units` is a live UTF-16 slice of `total_bytes` bytes; `dst` is validated.
+    unsafe { mm::user::copy_to_user_raw(dst, units.as_ptr().cast::<u8>()) }
+        .map_err(|_| STATUS_ACCESS_VIOLATION)?;
     *cursor = (addr + total_bytes as u64).next_multiple_of(8);
     Ok(UNICODE_STRING {
         Length: byte_len as u16,
@@ -294,10 +290,10 @@ unsafe fn create_peb_in_attached(
         };
         let env_va = cursor;
         let env_bytes = env_w.len() * 2;
-        mm::user::copy(
-            core::ptr::with_exposed_provenance_mut(env_va as usize),
+        mm::user::copy_to_user_raw(
+            mm::user::UserRange::from_allocation(env_va, env_bytes)
+                .ok_or(STATUS_ACCESS_VIOLATION)?,
             env_w.as_ptr().cast::<u8>(),
-            env_bytes,
         )
         .map_err(|_| STATUS_ACCESS_VIOLATION)?;
         cursor = (env_va + env_bytes as u64).next_multiple_of(8);
@@ -332,15 +328,12 @@ unsafe fn create_peb_in_attached(
         params.ShowWindowFlags = cp.show_window_flags;
     }
 
-    // SAFETY: `params_va` is writable user memory in the attached process.
-    unsafe {
-        mm::user::copy(
-            core::ptr::with_exposed_provenance_mut(params_va as usize),
-            (&raw const params).cast::<u8>(),
-            size_of::<RTL_USER_PROCESS_PARAMETERS>(),
-        )
-    }
-    .map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    let params_dst =
+        mm::user::UserRange::from_allocation(params_va, size_of::<RTL_USER_PROCESS_PARAMETERS>())
+            .ok_or(STATUS_ACCESS_VIOLATION)?;
+    // SAFETY: `params` is a fully zero-initialized kernel struct; `params_dst` is validated.
+    unsafe { mm::user::copy_to_user_raw(params_dst, (&raw const params).cast::<u8>()) }
+        .map_err(|_| STATUS_ACCESS_VIOLATION)?;
 
     // SAFETY: `PEB` is all-zero valid.
     let mut peb: PEB = unsafe { core::mem::zeroed() };
@@ -370,15 +363,11 @@ unsafe fn create_peb_in_attached(
     peb.SessionId = session_id;
     peb.MinimumStackCommit = 0;
 
-    // SAFETY: `peb_va` is writable user memory in the attached process.
-    unsafe {
-        mm::user::copy(
-            core::ptr::with_exposed_provenance_mut(peb_va as usize),
-            (&raw const peb).cast::<u8>(),
-            size_of::<PEB>(),
-        )
-    }
-    .map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    let peb_dst = mm::user::UserRange::from_allocation(peb_va, size_of::<PEB>())
+        .ok_or(STATUS_ACCESS_VIOLATION)?;
+    // SAFETY: `peb` is a fully zero-initialized kernel struct; `peb_dst` is validated.
+    unsafe { mm::user::copy_to_user_raw(peb_dst, (&raw const peb).cast::<u8>()) }
+        .map_err(|_| STATUS_ACCESS_VIOLATION)?;
 
     Ok((peb_va, params_va))
 }
@@ -857,10 +846,10 @@ pub unsafe fn create_thread(
                 if initial_thread {
                     teb.SameTebFlags = TEB_SAME_INITIAL_THREAD;
                 }
-                mm::user::copy(
-                    core::ptr::with_exposed_provenance_mut(teb_va as usize),
+                mm::user::copy_to_user_raw(
+                    mm::user::UserRange::from_allocation(teb_va, size_of::<TEB>())
+                        .ok_or(STATUS_ACCESS_VIOLATION)?,
                     (&raw const teb).cast::<u8>(),
-                    size_of::<TEB>(),
                 )
                 .map_err(|_| STATUS_ACCESS_VIOLATION)?;
 
@@ -885,10 +874,10 @@ pub unsafe fn create_thread(
                 ctx.FltSave.ControlWord = 0x027F;
                 ctx.FltSave.MxCsr = 0x1F80;
                 ctx.FltSave.MxCsr_Mask = 0xFFFF;
-                mm::user::copy(
-                    core::ptr::with_exposed_provenance_mut(ctx_va as usize),
+                mm::user::copy_to_user_raw(
+                    mm::user::UserRange::from_allocation(ctx_va, size_of::<CONTEXT>())
+                        .ok_or(STATUS_ACCESS_VIOLATION)?,
                     (&raw const ctx).cast::<u8>(),
-                    size_of::<CONTEXT>(),
                 )
                 .map_err(|_| STATUS_ACCESS_VIOLATION)?;
 
@@ -1344,7 +1333,9 @@ pub unsafe fn update_peb_session_id(proc_ptr: *mut super::process::Process, sess
         super::process::with_attached_process_ptr(proc_ptr, || {
             let field_va = peb_va + core::mem::offset_of!(PEB, SessionId) as u64;
             let bytes = session_id.to_le_bytes();
-            let _ = crate::mm::user::copy(field_va as *mut u8, bytes.as_ptr(), bytes.len());
+            if let Some(dst) = crate::mm::user::UserRange::from_allocation(field_va, bytes.len()) {
+                let _ = crate::mm::user::copy_to_user(dst, &bytes);
+            }
         });
     }
 }

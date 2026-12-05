@@ -4,6 +4,25 @@
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 
+fn user_read_pod<T: crate::svc::pod::FromBytes>(addr: usize) -> Result<T, crate::mm::user::Fault> {
+    let ptr = crate::mm::user::UserPtr::<T>::new(addr).ok_or(crate::mm::user::Fault {
+        address: addr as u64,
+        access: crate::ke::seh::ACCESS_READ,
+    })?;
+    crate::mm::user::read_pod_user(ptr)
+}
+
+fn user_write_pod<T: crate::svc::pod::IntoBytes>(
+    addr: usize,
+    val: &T,
+) -> Result<(), crate::mm::user::Fault> {
+    let ptr = crate::mm::user::UserPtr::<T>::new(addr).ok_or(crate::mm::user::Fault {
+        address: addr as u64,
+        access: crate::ke::seh::ACCESS_WRITE,
+    })?;
+    crate::mm::user::write_pod_user(ptr, val)
+}
+
 pub static GROUP: Group = Group {
     names: &[
         "user.stub",
@@ -177,6 +196,7 @@ fn run_win32_console(r: &mut Report, _info: &BootInfo) {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod x64 {
+    use super::{user_read_pod, user_write_pod};
     use crate::arch;
     use crate::ke::{thread, wait};
     use crate::mm;
@@ -1507,25 +1527,12 @@ nk_user_stub_cb_end:
                 }
 
                 // 3. Demand-zero fault via copy: read must yield 0, write persists.
-                let mut read_val = 0xDEAD_BEEFu64;
-                if mm::user::copy(
-                    (&raw mut read_val).cast(),
-                    cbase.cast::<u8>(),
-                    size_of::<u64>(),
-                )
-                .is_err()
-                    || read_val != 0
-                {
-                    return Err("demand-zero read fault did not yield zero");
-                }
+                let mut read_val = match user_read_pod::<u64>(cbase.addr()) {
+                    Ok(0) => 0u64,
+                    _ => return Err("demand-zero read fault did not yield zero"),
+                };
                 let magic = 0x1122_3344_5566_7788u64;
-                if mm::user::copy(
-                    cbase.cast::<u8>(),
-                    (&raw const magic).cast(),
-                    size_of::<u64>(),
-                )
-                .is_err()
-                {
+                if user_write_pod(cbase.addr(), &magic).is_err() {
                     return Err("demand-zero write failed");
                 }
                 let pa_before = space
@@ -1547,13 +1554,7 @@ nk_user_stub_cb_end:
                     return Err("ZwProtectVirtualMemory(PAGE_WRITECOPY) failed");
                 }
                 let magic2 = 0xAABB_CCDD_EEFF_0011u64;
-                if mm::user::copy(
-                    cbase.cast::<u8>(),
-                    (&raw const magic2).cast(),
-                    size_of::<u64>(),
-                )
-                .is_err()
-                {
+                if user_write_pod(cbase.addr(), &magic2).is_err() {
                     return Err("CoW write fault failed");
                 }
                 let pa_after = space
@@ -1586,13 +1587,7 @@ nk_user_stub_cb_end:
                 if st != STATUS_SUCCESS || old_prot != PAGE_READWRITE {
                     return Err("ZwProtectVirtualMemory(PAGE_NOACCESS) failed");
                 }
-                if mm::user::copy(
-                    (&raw mut read_val).cast(),
-                    cbase.cast::<u8>(),
-                    size_of::<u64>(),
-                )
-                .is_ok()
-                {
+                if user_read_pod::<u64>(cbase.addr()).is_ok() {
                     return Err("PAGE_NOACCESS read did not fault");
                 }
                 let st = zw::ZwProtectVirtualMemory(
@@ -1605,12 +1600,9 @@ nk_user_stub_cb_end:
                 if st != STATUS_SUCCESS || old_prot != PAGE_NOACCESS {
                     return Err("ZwProtectVirtualMemory(restore RW) failed");
                 }
-                if mm::user::copy(
-                    (&raw mut read_val).cast(),
-                    cbase.cast::<u8>(),
-                    size_of::<u64>(),
-                )
-                .is_err()
+                if user_read_pod::<u64>(cbase.addr())
+                    .map(|v| read_val = v)
+                    .is_err()
                     || read_val != magic2
                 {
                     return Err("PAGE_NOACCESS transition did not preserve frame contents");
@@ -1635,12 +1627,9 @@ nk_user_stub_cb_end:
                 }
                 let _ = STATUS_GUARD_PAGE_VIOLATION;
                 // Second access succeeds and preserves `magic2`.
-                if mm::user::copy(
-                    (&raw mut read_val).cast(),
-                    cbase.cast::<u8>(),
-                    size_of::<u64>(),
-                )
-                .is_err()
+                if user_read_pod::<u64>(cbase.addr())
+                    .map(|v| read_val = v)
+                    .is_err()
                     || read_val != magic2
                 {
                     return Err("PAGE_GUARD did not clear after first touch");
@@ -1944,12 +1933,7 @@ nk_user_stub_cb_end:
                 // still reports `PAGE_READWRITE` on both clean page 0 (post-reset)
                 // and read-faulted page 1, and that `VirtualProtect` preserves
                 // both the reported `old_protect` and write-watch tracking.
-                let mut ww_read = 0u32;
-                let _ = crate::mm::user::copy(
-                    (&raw mut ww_read).cast::<u8>(),
-                    ww_base.cast::<u8>().wrapping_add(mm::PAGE_SIZE),
-                    4,
-                );
+                let _ = user_read_pod::<u32>(ww_base.addr() + mm::PAGE_SIZE);
                 let mut ww_mbi = core::mem::zeroed::<MEMORY_BASIC_INFORMATION>();
                 let mut ww_ret = 0usize;
                 let st_q0 = zw::ZwQueryVirtualMemory(
@@ -1985,11 +1969,7 @@ nk_user_stub_cb_end:
                 // AP_RO write-watch fault on arm64) and verify NtGetWriteWatch +
                 // NtResetWriteWatch track and clear it.
                 let ww_val2 = 0xDEAD_BEEFu32;
-                let _ = crate::mm::user::copy(
-                    ww_base.cast::<u8>(),
-                    (&raw const ww_val2).cast::<u8>(),
-                    4,
-                );
+                let _ = user_write_pod(ww_base.addr(), &ww_val2);
                 let mut count3 = addrs.len();
                 let st_gw3 = zw::ZwGetWriteWatch(
                     nk_ntabi::ob::Handle::from_raw(cur),
@@ -2322,26 +2302,18 @@ nk_user_stub_cb_end:
 
                 // Write through view A -> must appear in view B AND view C (before CoW).
                 let val1 = 0x1122_3344_5566_7788u64;
-                let mut seen_b = 0u64;
-                let mut seen_c = 0u64;
-                if mm::user::copy(va_a.cast(), (&raw const val1).cast(), 8).is_err()
-                    || mm::user::copy((&raw mut seen_b).cast(), va_b.cast(), 8).is_err()
-                    || mm::user::copy((&raw mut seen_c).cast(), va_c.cast(), 8).is_err()
-                    || seen_b != val1
-                    || seen_c != val1
+                if user_write_pod(va_a.addr(), &val1).is_err()
+                    || user_read_pod::<u64>(va_b.addr()).ok() != Some(val1)
+                    || user_read_pod::<u64>(va_c.addr()).ok() != Some(val1)
                 {
                     return Err("shared pagefile views did not observe shared write");
                 }
 
                 // Write through view C (WRITECOPY) -> view A/B stay `val1`, view C gets `val2`!
                 let val2 = 0xDEAD_BEEF_CAFE_BABEu64;
-                let mut seen_a_after = 0u64;
-                let mut seen_c_after = 0u64;
-                if mm::user::copy(va_c.cast(), (&raw const val2).cast(), 8).is_err()
-                    || mm::user::copy((&raw mut seen_a_after).cast(), va_a.cast(), 8).is_err()
-                    || mm::user::copy((&raw mut seen_c_after).cast(), va_c.cast(), 8).is_err()
-                    || seen_a_after != val1
-                    || seen_c_after != val2
+                if user_write_pod(va_c.addr(), &val2).is_err()
+                    || user_read_pod::<u64>(va_a.addr()).ok() != Some(val1)
+                    || user_read_pod::<u64>(va_c.addr()).ok() != Some(val2)
                 {
                     return Err("WRITECOPY section view broke shared isolation");
                 }
@@ -2426,26 +2398,20 @@ nk_user_stub_cb_end:
                 }
 
                 // Read relocated pointer at RVA 0x2000 in both views!
-                let mut ptr1 = 0u64;
-                let mut ptr2 = 0u64;
-                if mm::user::copy((&raw mut ptr1).cast(), (base1 + 0x2000) as *const u8, 8).is_err()
-                    || mm::user::copy((&raw mut ptr2).cast(), (base2 + 0x2000) as *const u8, 8)
-                        .is_err()
-                {
+                let (Ok(ptr1), Ok(ptr2)) = (
+                    user_read_pod::<u64>((base1 + 0x2000) as usize),
+                    user_read_pod::<u64>((base2 + 0x2000) as usize),
+                ) else {
                     return Err("reading .data of image views failed");
-                }
+                };
                 if ptr1 != base1 + 0x1000 || ptr2 != base2 + 0x1000 {
                     return Err("image base relocation fixup mismatch");
                 }
 
                 // Write to `.data` in view #1 (WRITECOPY) -> view #2 remains untouched.
                 let new_val = 0x55AA_55AA_1234_5678u64;
-                let mut check2 = 0u64;
-                if mm::user::copy((base1 + 0x2000) as *mut u8, (&raw const new_val).cast(), 8)
-                    .is_err()
-                    || mm::user::copy((&raw mut check2).cast(), (base2 + 0x2000) as *const u8, 8)
-                        .is_err()
-                    || check2 != base2 + 0x1000
+                if user_write_pod((base1 + 0x2000) as usize, &new_val).is_err()
+                    || user_read_pod::<u64>((base2 + 0x2000) as usize).ok() != Some(base2 + 0x1000)
                 {
                     return Err("image .data WRITECOPY leaked across views");
                 }
@@ -2959,18 +2925,7 @@ nk_user_stub_cb_end:
             if st != STATUS_SUCCESS || out_len != 8 || out_buf.is_null() {
                 return STATUS_UNSUCCESSFUL as u32 as usize;
             }
-            let mut got = 0u64;
-            // SAFETY: `out_buf` is a Ring 3 buffer; `mm::user::copy` fault-protects.
-            if unsafe {
-                mm::user::copy(
-                    (&raw mut got).cast::<u8>(),
-                    out_buf.cast::<u8>(),
-                    size_of::<u64>(),
-                )
-            }
-            .is_err()
-                || got != 0xAABB_CCDD_EEFF_0011
-            {
+            if user_read_pod::<u64>(out_buf.addr()).ok() != Some(0xAABB_CCDD_EEFF_0011) {
                 return STATUS_UNSUCCESSFUL as u32 as usize;
             }
             // Return full 64-bit value (upper 32 bits non-zero) to prove no truncation.
@@ -3013,19 +2968,9 @@ nk_user_stub_cb_end:
             if st != STATUS_SUCCESS || out_len != 8 || out_buf.is_null() {
                 return STATUS_UNSUCCESSFUL as u32 as usize;
             }
-            let mut got = 0u64;
-            // SAFETY: `out_buf` is a Ring 3 buffer; `mm::user::copy` fault-protects.
-            if unsafe {
-                mm::user::copy(
-                    (&raw mut got).cast::<u8>(),
-                    out_buf.cast::<u8>(),
-                    size_of::<u64>(),
-                )
-            }
-            .is_err()
-            {
+            let Ok(got) = user_read_pod::<u64>(out_buf.addr()) else {
                 return STATUS_UNSUCCESSFUL as u32 as usize;
-            }
+            };
             0x2200_0000_0000_0000usize | (got as usize)
         }
 
@@ -3452,8 +3397,7 @@ nk_user_stub_cb_end:
                 return Err("1-page commit inside 2 TiB VAD failed");
             }
             let val: u64 = 0xCAFE_BABE_1234_5678;
-            // SAFETY: `one_va` is committed RW; `mm::user::copy` fault-protects it.
-            if unsafe { mm::user::copy(one_va.cast(), (&raw const val).cast(), 8) }.is_err() {
+            if user_write_pod(one_va.addr(), &val).is_err() {
                 let mut fsz = 0usize;
                 // SAFETY: releasing `tb_base`.
                 let _ = unsafe {
@@ -3528,9 +3472,7 @@ nk_user_stub_cb_end:
             {
                 return Err("KUSD+0x1000 did not report 60 KiB RESERVE/NOACCESS");
             }
-            let mut kusd_word = 0u64;
-            // SAFETY: `mm::user::copy` fault-protects the read; +0x1000 must AV.
-            if unsafe { mm::user::copy((&raw mut kusd_word).cast(), kusd_p1.cast(), 8) }.is_ok() {
+            if user_read_pod::<u64>(kusd_p1.addr()).is_ok() {
                 return Err("reading KUSD+0x1000 succeeded instead of raising AV");
             }
 
@@ -3698,10 +3640,7 @@ nk_user_stub_cb_end:
                     return Err("MmMapViewOfSection(NkFs) failed");
                 }
                 let sentinel: u64 = 0x5452_494D_5052_4F54;
-                // SAFETY: `df_view` is mapped RW.
-                if unsafe { mm::user::copy(df_view.cast(), (&raw const sentinel).cast(), 8) }
-                    .is_err()
-                {
+                if user_write_pod(df_view.addr(), &sentinel).is_err() {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
                         zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view)
@@ -3731,8 +3670,7 @@ nk_user_stub_cb_end:
                 // Force working-set trim to demote the resident PTE back to `Prototype`.
                 let _ = mm::trim::trim_pass(64, true);
                 let bad: u64 = 0xDEAD_BEEF_DEAD_BEEF;
-                // SAFETY: `mm::user::copy` fault-protects the write; must AV after trim!
-                if unsafe { mm::user::copy(df_view.cast(), (&raw const bad).cast(), 8) }.is_ok() {
+                if user_write_pod(df_view.addr(), &bad).is_ok() {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
                         zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view)
@@ -3741,11 +3679,7 @@ nk_user_stub_cb_end:
                         "write to RO data-file view SUCCEEDED after trim (M-06 regression)",
                     );
                 }
-                let mut got = 0u64;
-                // SAFETY: reading the RO page after trim must still return `sentinel`.
-                if unsafe { mm::user::copy((&raw mut got).cast(), df_view.cast(), 8) }.is_err()
-                    || got != sentinel
-                {
+                if user_read_pod::<u64>(df_view.addr()).ok() != Some(sentinel) {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
                         zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), df_view)
@@ -3784,10 +3718,9 @@ nk_user_stub_cb_end:
                 return Err("allocating 64 private pages for M-04 test failed");
             }
             for i in 0..64usize {
-                let p = priv_base.cast::<u8>().wrapping_add(i * mm::PAGE_SIZE);
+                let p = priv_base.addr() + i * mm::PAGE_SIZE;
                 let v = (i as u64) + 1;
-                // SAFETY: `p` is committed RW.
-                if unsafe { mm::user::copy(p, (&raw const v).cast(), 8) }.is_err() {
+                if user_write_pod(p, &v).is_err() {
                     return Err("faulting 64 private pages for M-04 test failed");
                 }
             }
@@ -3856,17 +3789,7 @@ nk_user_stub_cb_end:
                     return Err("SEC_IMAGE PFN trim test did not map at preferred base");
                 }
                 let text_va = img_base + 0x1000;
-                let mut text_before = 0u64;
-                // SAFETY: `mm::user::copy` safely faults in `.text`.
-                if unsafe {
-                    mm::user::copy(
-                        (&raw mut text_before).cast(),
-                        text_va as *const u8,
-                        size_of::<u64>(),
-                    )
-                }
-                .is_err()
-                {
+                let Ok(text_before) = user_read_pod::<u64>(text_va as usize) else {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
                         zw::ZwUnmapViewOfSection(
@@ -3875,7 +3798,7 @@ nk_user_stub_cb_end:
                         )
                     };
                     return Err("initial fault of SEC_IMAGE .text failed");
-                }
+                };
                 let img_pa = p_space
                     .translate(text_va)
                     .ok_or("SEC_IMAGE .text not mapped after fault")?;
@@ -3902,17 +3825,7 @@ nk_user_stub_cb_end:
                     };
                     return Err("trimmed SEC_IMAGE .text frame did not transition to Standby");
                 }
-                let mut text_after = 0u64;
-                // SAFETY: soft-faults from `Standby` back into `Active`.
-                if unsafe {
-                    mm::user::copy(
-                        (&raw mut text_after).cast(),
-                        text_va as *const u8,
-                        size_of::<u64>(),
-                    )
-                }
-                .is_err()
-                    || text_after != text_before
+                if user_read_pod::<u64>(text_va as usize).ok() != Some(text_before)
                     || p_space.translate(text_va) != Some(img_pa)
                     || mm::pfn::state(img_pa) != (Location::Active, 1, 1)
                 {
@@ -3975,10 +3888,7 @@ nk_user_stub_cb_end:
                 }
                 let pf_va = pf_base as u64;
                 let sentinel: u64 = 0xD15E_A5E5_C0DE_BEEF;
-                // SAFETY: `mm::user::copy` faults in page 0 of the RW view.
-                if unsafe { mm::user::copy(pf_va as *mut u8, (&raw const sentinel).cast(), 8) }
-                    .is_err()
-                {
+                if user_write_pod(pf_va as usize, &sentinel).is_err() {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
                         zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base)
@@ -4008,10 +3918,7 @@ nk_user_stub_cb_end:
                     let _ = zw::ZwClose(pf_sec);
                     return Err("trimmed pagefile section frame did not enter ModifiedNoWrite");
                 }
-                let mut got: u64 = 0;
-                // SAFETY: soft-faults from `ModifiedNoWrite` back into `Active`.
-                if unsafe { mm::user::copy((&raw mut got).cast(), pf_va as *const u8, 8) }.is_err()
-                    || got != sentinel
+                if user_read_pod::<u64>(pf_va as usize).ok() != Some(sentinel)
                     || p_space.translate(pf_va) != Some(pf_pa)
                     || mm::pfn::state(pf_pa) != (Location::Active, 1, 1)
                 {
@@ -5406,11 +5313,16 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                 for (w, slot) in page_buf.iter_mut().enumerate() {
                     *slot = large_word(p, w, tag);
                 }
-                let dst = rw_base.cast::<u8>().wrapping_add(p * mm::PAGE_SIZE);
-                // SAFETY: `mm::user::copy` triggers user page faults cleanly through
-                // `mm::vm::handle_user_fault` -> `view::fault_mapped_page`.
-                let ok =
-                    unsafe { mm::user::copy(dst, page_buf.as_ptr().cast::<u8>(), mm::PAGE_SIZE) };
+                let dst = rw_base.addr() + p * mm::PAGE_SIZE;
+                let ok = mm::user::UserRange::new(dst, mm::PAGE_SIZE)
+                    .ok_or(())
+                    .and_then(|r| {
+                        // SAFETY: `page_buf` is a live initialized `[u32; 1024]` array.
+                        unsafe {
+                            mm::user::copy_to_user_raw(r, page_buf.as_ptr().cast::<u8>())
+                                .map_err(|_| ())
+                        }
+                    });
                 if ok.is_err() {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
@@ -5426,11 +5338,16 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
             //    and written-back pages!) and verify every word matches its tag.
             for p in 0..VIEW_PAGES {
                 let tag = ((p as u32) ^ 0xA5A5_1234) | 1;
-                let src = rw_base.cast::<u8>().wrapping_add(p * mm::PAGE_SIZE);
-                // SAFETY: `mm::user::copy` fault-protects the read.
-                let ok = unsafe {
-                    mm::user::copy(page_buf.as_mut_ptr().cast::<u8>(), src, mm::PAGE_SIZE)
-                };
+                let src = rw_base.addr() + p * mm::PAGE_SIZE;
+                let ok = mm::user::UserRange::new(src, mm::PAGE_SIZE)
+                    .ok_or(())
+                    .and_then(|r| {
+                        // SAFETY: `page_buf` is a live mutable `[u32; 1024]` array.
+                        unsafe {
+                            mm::user::copy_from_user_raw(page_buf.as_mut_ptr().cast::<u8>(), r)
+                                .map_err(|_| ())
+                        }
+                    });
                 if ok.is_err() {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
@@ -5484,12 +5401,8 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
             }
             for p in 0..VIEW_PAGES {
                 let tag = ((p as u32) ^ 0xA5A5_1234) | 1;
-                let src = ro_base.cast::<u8>().wrapping_add(p * mm::PAGE_SIZE);
-                let mut w0 = 0u64;
-                // SAFETY: `mm::user::copy` fault-protects the read.
-                if unsafe { mm::user::copy((&raw mut w0).cast::<u8>(), src, 8) }.is_err()
-                    || w0 != large_word(p, 0, tag)
-                {
+                let src = ro_base.addr() + p * mm::PAGE_SIZE;
+                if user_read_pod::<u64>(src).ok() != Some(large_word(p, 0, tag)) {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
                         zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), ro_base)

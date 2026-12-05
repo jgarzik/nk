@@ -1224,9 +1224,14 @@ const USER_PROBE_ADDRESS: usize = crate::mm::user::USER_PROBE_ADDRESS as usize;
 ///
 /// # Safety
 /// `context` is the caller's, from `nk_with_caller_context`.
-unsafe fn probe(address: usize, length: usize, alignment: u32, context: *mut Context) -> bool {
+unsafe fn probe(
+    address: usize,
+    length: usize,
+    alignment: u32,
+    context: *mut Context,
+) -> Option<crate::mm::user::UserRange> {
     if length == 0 {
-        return true;
+        return crate::mm::user::UserRange::new(0, 0);
     }
     if alignment > 1 && address & (alignment as usize - 1) != 0 {
         // SAFETY: per the contract.
@@ -1239,7 +1244,7 @@ unsafe fn probe(address: usize, length: usize, alignment: u32, context: *mut Con
             )
         }
     }
-    crate::mm::user::in_range(address, length)
+    crate::mm::user::UserRange::new(address, length)
 }
 
 /// What [`ProbeForRead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-probeforread)
@@ -1259,7 +1264,7 @@ unsafe extern "C" fn nk_probe_for_read(
 ) {
     // SAFETY: per the contract, the caller's context.
     unsafe {
-        if !probe(address, length, alignment, context) {
+        if probe(address, length, alignment, context).is_none() {
             raise(
                 context,
                 STATUS_ACCESS_VIOLATION,
@@ -1286,16 +1291,20 @@ unsafe extern "C" fn nk_probe_for_write(
     context: *mut Context,
 ) {
     // SAFETY: per the contract, the caller's context.
-    unsafe {
-        if !probe(address, length, alignment, context) {
-            raise(
+    let range = unsafe {
+        match probe(address, length, alignment, context) {
+            Some(r) => r,
+            None => raise(
                 context,
                 STATUS_ACCESS_VIOLATION,
                 EXCEPTION_NONCONTINUABLE,
                 &[],
-            );
+            ),
         }
-        if let Err(fault) = crate::mm::user::probe_pages(address, length) {
+    };
+    if let Err(fault) = crate::mm::user::probe_range(range) {
+        // SAFETY: per the contract, the caller's context.
+        unsafe {
             raise(
                 context,
                 STATUS_ACCESS_VIOLATION,

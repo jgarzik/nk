@@ -18,7 +18,7 @@ use crate::mm::user::{self, USER_PROBE_ADDRESS};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::marker::PhantomData;
-use core::mem::{MaybeUninit, offset_of, size_of};
+use core::mem::{offset_of, size_of};
 use nk_mm::probe::{self, ProbeError};
 use nk_ntabi::io::{IO_STATUS_BLOCK, KERNEL_MODE, UNICODE_STRING};
 use nk_ntabi::ob::{OBJ_KERNEL_HANDLE, OBJ_VALID_ATTRIBUTES, OBJECT_ATTRIBUTES};
@@ -205,9 +205,7 @@ pub(in crate::svc) fn probe_read(
     }
     probe::check_range(addr as u64, len as u64, align as u64, USER_PROBE_ADDRESS)
         .map_err(map_probe)?;
-    if !user::in_range(addr, len) {
-        return Err(STATUS_ACCESS_VIOLATION);
-    }
+    user::UserRange::new(addr, len).ok_or(STATUS_ACCESS_VIOLATION)?;
     Ok(())
 }
 
@@ -221,7 +219,8 @@ pub(in crate::svc) fn probe_write(
 ) -> Result<(), NTSTATUS> {
     probe_read(addr, len, align, mode)?;
     if mode.is_user() && len > 0 {
-        user::probe_pages(addr, len).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+        let range = user::UserRange::new(addr, len).ok_or(STATUS_ACCESS_VIOLATION)?;
+        user::probe_range(range).map_err(|_| STATUS_ACCESS_VIOLATION)?;
     }
     Ok(())
 }
@@ -244,18 +243,8 @@ pub(in crate::svc) unsafe fn read<T: FromBytes>(
         return Ok(unsafe { ptr.read_unaligned() });
     }
     probe_read(ptr.addr(), size_of::<T>(), 1, mode)?;
-    let mut slot = MaybeUninit::<T>::uninit();
-    // SAFETY: `slot` is kernel stack memory; `ptr` is probed in user range;
-    // `user::copy` initializes all `size_of::<T>()` bytes before `assume_init`.
-    unsafe {
-        user::copy(
-            slot.as_mut_ptr().cast::<u8>(),
-            ptr.cast::<u8>(),
-            size_of::<T>(),
-        )
-        .map_err(|_| STATUS_ACCESS_VIOLATION)
-        .map(|()| slot.assume_init())
-    }
+    let user_ptr = user::UserPtr::<T>::new(ptr.addr()).ok_or(STATUS_ACCESS_VIOLATION)?;
+    user::read_pod_user(user_ptr).map_err(|_| STATUS_ACCESS_VIOLATION)
 }
 
 /// Write a `IntoBytes` value to `ptr` using fault-protected copy for `UserMode`.
@@ -278,15 +267,8 @@ pub(in crate::svc) unsafe fn write<T: IntoBytes>(
         return Ok(());
     }
     probe_read(ptr.addr(), size_of::<T>(), 1, mode)?;
-    // SAFETY: `&raw const value` is kernel stack memory; `ptr` is in user range.
-    unsafe {
-        user::copy(
-            ptr.cast::<u8>(),
-            core::ptr::from_ref(&value).cast::<u8>(),
-            size_of::<T>(),
-        )
-    }
-    .map_err(|_| STATUS_ACCESS_VIOLATION)
+    let user_ptr = user::UserPtr::<T>::new(ptr.addr()).ok_or(STATUS_ACCESS_VIOLATION)?;
+    user::write_pod_user(user_ptr, &value).map_err(|_| STATUS_ACCESS_VIOLATION)
 }
 
 /// Write an [`IO_STATUS_BLOCK`] to `ptr` with its 4-byte inter-field padding
@@ -349,19 +331,15 @@ pub(in crate::svc) unsafe fn copy_from_caller_raw(
     if src.is_null() {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    if mode.is_user() {
-        probe_read(src.addr(), len, 1, mode)?;
+    if !mode.is_user() {
+        // SAFETY: `dst` and `src` are valid kernel pointers per caller contract.
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
+        return Ok(());
     }
-    // SAFETY: `dst` is writable kernel memory per caller contract; `src` is
-    // non-null (and probed in user range when `UserMode`).
-    unsafe {
-        if !mode.is_user() {
-            core::ptr::copy_nonoverlapping(src, dst, len);
-            Ok(())
-        } else {
-            user::copy(dst, src, len).map_err(|_| STATUS_ACCESS_VIOLATION)
-        }
-    }
+    probe_read(src.addr(), len, 1, mode)?;
+    let range = user::UserRange::new(src.addr(), len).ok_or(STATUS_ACCESS_VIOLATION)?;
+    // SAFETY: `dst` is writable kernel memory per caller contract; `range` is validated.
+    unsafe { user::copy_from_user_raw(dst, range) }.map_err(|_| STATUS_ACCESS_VIOLATION)
 }
 
 /// Copy `dst.len()` bytes from caller memory `src` into kernel slice `dst`.
@@ -399,19 +377,15 @@ pub(in crate::svc) unsafe fn copy_to_caller_raw(
     if dst.is_null() {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    if mode.is_user() {
-        probe_read(dst.addr(), len, 1, mode)?;
+    if !mode.is_user() {
+        // SAFETY: `dst` and `src` are valid kernel pointers per caller contract.
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
+        return Ok(());
     }
-    // SAFETY: `src` is readable kernel memory per caller contract; `dst` is
-    // non-null (and probed in user range when `UserMode`).
-    unsafe {
-        if !mode.is_user() {
-            core::ptr::copy_nonoverlapping(src, dst, len);
-            Ok(())
-        } else {
-            user::copy(dst, src, len).map_err(|_| STATUS_ACCESS_VIOLATION)
-        }
-    }
+    probe_read(dst.addr(), len, 1, mode)?;
+    let range = user::UserRange::new(dst.addr(), len).ok_or(STATUS_ACCESS_VIOLATION)?;
+    // SAFETY: `src` is readable kernel memory per caller contract; `range` is validated.
+    unsafe { user::copy_to_user_raw(range, src) }.map_err(|_| STATUS_ACCESS_VIOLATION)
 }
 
 /// Copy `src` from kernel memory into caller memory `dst`.
@@ -491,23 +465,16 @@ pub(in crate::svc) unsafe fn capture_unicode_string(
         return Ok(Vec::new());
     }
     let byte_len = units * 2;
-    if !user::in_range(header.Buffer.addr(), byte_len) {
-        return Err(STATUS_ACCESS_VIOLATION);
-    }
+    let range =
+        user::UserRange::new(header.Buffer.addr(), byte_len).ok_or(STATUS_ACCESS_VIOLATION)?;
     let mut out = Vec::new();
     if out.try_reserve_exact(units).is_err() {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     out.resize(units, 0);
-    // SAFETY: `out` holds `byte_len` writable bytes; `header.Buffer` is probed.
-    unsafe {
-        user::copy(
-            out.as_mut_ptr().cast::<u8>(),
-            header.Buffer.cast::<u8>(),
-            byte_len,
-        )
-    }
-    .map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    // SAFETY: `out` holds `byte_len` writable bytes; `range` is validated.
+    unsafe { user::copy_from_user_raw(out.as_mut_ptr().cast::<u8>(), range) }
+        .map_err(|_| STATUS_ACCESS_VIOLATION)?;
     Ok(out)
 }
 

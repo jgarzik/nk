@@ -1321,6 +1321,16 @@ pub unsafe fn cancel_thread_irps(thread: *mut ke::thread::Thread) {
     let _ = batch.cancel_all();
 }
 
+/// Fault-protected write of a padded 16-byte `IO_STATUS_BLOCK` to a user VA.
+fn write_user_iosb(addr: usize, result: IO_STATUS_BLOCK) {
+    if let Some(dst) = crate::mm::user::UserRange::new(addr, size_of::<IO_STATUS_BLOCK>()) {
+        let mut iosb_bytes = [0u8; 16];
+        iosb_bytes[0..4].copy_from_slice(&result.Status.to_le_bytes());
+        iosb_bytes[8..16].copy_from_slice(&result.Information.to_le_bytes());
+        let _ = crate::mm::user::copy_to_user(dst, &iosb_bytes);
+    }
+}
+
 /// Stage 2 final completion (`IopCompleteRequest` body): copies buffered
 /// output back to `UserBuffer`, frees system buffer and MDLs, writes
 /// `UserIosb`, signals `UserEvent` (and `FileObject->Event` for async I/O),
@@ -1449,7 +1459,9 @@ unsafe fn complete_request(irp: *mut IRP) {
                     }
                 } else if can_copy_user
                     && count > 0
-                    && crate::mm::user::copy(requestor, buffer, count).is_err()
+                    && crate::mm::user::UserRange::new(requestor.addr(), count)
+                        .and_then(|dst| crate::mm::user::copy_to_user_raw(dst, buffer).ok())
+                        .is_none()
                 {
                     // User mode's buffer was probed when the request was
                     // made and may be gone by now: the request ends
@@ -1475,11 +1487,7 @@ unsafe fn complete_request(irp: *mut IRP) {
         if !(*irp).UserIosb.is_null() && !sync_error_async {
             if user_iosb {
                 if can_copy_user {
-                    let _ = crate::mm::user::copy(
-                        (*irp).UserIosb.cast::<u8>(),
-                        (&raw const result).cast::<u8>(),
-                        size_of::<IO_STATUS_BLOCK>(),
-                    );
+                    write_user_iosb((*irp).UserIosb.addr(), result);
                 }
             } else {
                 (*irp).UserIosb.write(result);

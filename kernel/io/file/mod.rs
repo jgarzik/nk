@@ -508,18 +508,16 @@ pub(super) const REFUSED: IoError = IoError::Refused(STATUS_ACCESS_VIOLATION);
 /// Probe a user-mode requestor's buffer for reading: it lies in the
 /// user range. Nothing is touched (`ProbeForRead`).
 pub(super) fn probe_read(buffer: Buffer) -> Result<(), IoError> {
-    if user::in_range(buffer.addr(), buffer.len) {
-        Ok(())
-    } else {
-        Err(REFUSED)
-    }
+    user::UserRange::new(buffer.addr(), buffer.len)
+        .map(|_| ())
+        .ok_or(REFUSED)
 }
 
 /// Probe a user-mode requestor's buffer for writing: it lies in the
 /// user range and every page of it can be written (`ProbeForWrite`).
 pub(super) fn probe_write(buffer: Buffer) -> Result<(), IoError> {
-    probe_read(buffer)?;
-    user::probe_pages(buffer.addr(), buffer.len).map_err(|_| REFUSED)
+    let range = user::UserRange::new(buffer.addr(), buffer.len).ok_or(REFUSED)?;
+    user::probe_range(range).map_err(|_| REFUSED)
 }
 
 /// Copy a requestor's bytes into a system buffer: plainly from kernel
@@ -532,14 +530,14 @@ pub(super) unsafe fn copy_in(
     buffer: Buffer,
     mode: PreviousMode,
 ) -> Result<(), IoError> {
-    // SAFETY: per the contract; a user buffer has been probed.
-    unsafe {
-        if mode.is_kernel() {
-            core::ptr::copy_nonoverlapping(buffer.ptr(), system, buffer.len);
-            Ok(())
-        } else {
-            user::copy(system, buffer.ptr(), buffer.len).map_err(|_| REFUSED)
-        }
+    if mode.is_kernel() {
+        // SAFETY: `system` and kernel `buffer` are valid for `buffer.len` bytes.
+        unsafe { core::ptr::copy_nonoverlapping(buffer.ptr(), system, buffer.len) };
+        Ok(())
+    } else {
+        let range = user::UserRange::new(buffer.addr(), buffer.len).ok_or(REFUSED)?;
+        // SAFETY: `system` has room for `buffer.len` bytes and `range` is validated.
+        unsafe { user::copy_from_user_raw(system, range) }.map_err(|_| REFUSED)
     }
 }
 

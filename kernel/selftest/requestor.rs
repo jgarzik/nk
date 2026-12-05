@@ -480,7 +480,9 @@ fn firmware_buffer() -> Result<u32, &'static str> {
         return Err("the driver was sent a request whose buffer is firmware's memory");
     }
     // The last byte of a range is firmware's, or the first.
-    if user::in_range(region.phys as usize - 1, 2) || user::in_range(region.end() as usize - 1, 2) {
+    if user::UserRange::new(region.phys as usize - 1, 2).is_some()
+        || user::UserRange::new(region.end() as usize - 1, 2).is_some()
+    {
         return Err("a range that runs into or out of firmware's memory passed as user memory");
     }
     if user::frame_of(region.phys).is_some() {
