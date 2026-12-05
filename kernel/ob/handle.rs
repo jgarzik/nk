@@ -516,23 +516,242 @@ pub unsafe fn open_with_reason(
 
 /// Undo a pre-incremented handle count (and optional `OpenProcedure`) when
 /// handle insertion fails.
-///
-/// # Safety
-/// `body` is a live referenced OB object whose `HandleCount` was incremented
-/// by the caller; `owner` is a live `EPROCESS`.
-unsafe fn undo_handle_claim(
-    body: *mut u8,
-    owner: *mut crate::ps::process::Process,
+fn undo_handle_claim(
+    obj: &ObRef,
+    target: Option<&ObRef<crate::ps::process::Process>>,
     ty: &object::ObjectType,
     open_called: bool,
 ) {
-    // SAFETY: `body` is referenced by the caller and `owner` is live.
+    let body = obj.cast::<u8>();
+    let owner = target.map_or_else(crate::ps::process::system, ObRef::as_ptr);
+    // SAFETY: `obj` keeps `body` alive and `target` (or `system()`) keeps
+    // `owner` alive.
     unsafe {
         let was = object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize;
         if open_called && let Some(close_proc) = ty.close_procedure() {
             close_proc(owner.cast(), body.cast(), 0, was);
         } else if was == 1 {
             super::check_deferred_name_delete(body);
+        }
+    }
+}
+
+/// Increment `HandleCount` and invoke the object type's `OpenProcedure` (if
+/// any), undoing the count if `OpenProcedure` refuses the open.
+fn claim_handle_open(
+    obj: &ObRef,
+    target: Option<&ObRef<crate::ps::process::Process>>,
+    ty: &object::ObjectType,
+    kernel: bool,
+    open_reason: u32,
+    granted: &mut u32,
+) -> Result<bool, NTSTATUS> {
+    let body = obj.cast::<u8>();
+    let owner = target.map_or_else(crate::ps::process::system, ObRef::as_ptr);
+    // SAFETY: `obj` keeps `body` alive and `target` (or `system()`) keeps
+    // `owner` alive.
+    let open_result = unsafe {
+        let post_count = object::handle_count(body)
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1) as u32;
+        ty.open_procedure().map(|open_proc| {
+            let mode = if kernel {
+                nk_ntabi::io::KERNEL_MODE
+            } else {
+                nk_ntabi::io::USER_MODE
+            };
+            open_proc(
+                open_reason,
+                mode,
+                owner.cast(),
+                body.cast(),
+                core::ptr::from_mut(granted),
+                post_count,
+            )
+        })
+    };
+    match open_result {
+        Some(status) if !nt_success(status) => {
+            undo_handle_claim(obj, target, ty, false);
+            Err(status)
+        }
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+/// A reserved handle slot whose target object has passed `HandleCount` and
+/// `OpenProcedure` admission, but is **not yet published** in the handle table.
+///
+/// Ring 3 cannot reference, close, duplicate, or mark `OBJ_PROTECT_CLOSE` on
+/// `self.handle()` until [`PendingHandle::publish`] commits the slot. If a
+/// copy-out to user memory fails and `PendingHandle` is dropped unpublished,
+/// [`Drop`] frees the reserved slot and undoes the handle claim without ever
+/// touching a live handle.
+#[must_use = "publish a PendingHandle or drop it explicitly to cancel"]
+pub struct PendingHandle {
+    /// Target process keeping its `HandleTable` alive (`None` => global kernel `&TABLE`).
+    target: Option<ObRef<crate::ps::process::Process>>,
+    index: usize,
+    kernel: bool,
+    /// Owned pointer reference to the object (`None` once published or dropped).
+    obj: Option<ObRef>,
+    granted: u32,
+    attributes: Attributes,
+    open_called: bool,
+}
+
+impl PendingHandle {
+    /// Resolve the handle table for `target`/`kernel`.
+    fn resolve_table(
+        target: &Option<ObRef<crate::ps::process::Process>>,
+        kernel: bool,
+    ) -> Option<&HandleTable> {
+        if kernel {
+            return Some(&TABLE);
+        }
+        match target.as_ref() {
+            None => Some(&TABLE),
+            Some(proc_ref) => {
+                // SAFETY: `proc_ref` keeps `proc_ref.as_ptr()` and its `ObjectTable` alive.
+                unsafe { process_table(proc_ref.as_ptr()) }
+            }
+        }
+    }
+
+    /// Reserve a handle slot for `obj` in `target`'s table (or `&TABLE` when
+    /// `kernel` is true or `target` is `None`), incrementing `HandleCount` and
+    /// running `OpenProcedure`.
+    fn reserve_in(
+        target: Option<ObRef<crate::ps::process::Process>>,
+        obj: ObRef,
+        access: u32,
+        attributes: Attributes,
+        kernel: bool,
+        open_reason: u32,
+    ) -> Result<Self, NTSTATUS> {
+        let target = if kernel { None } else { target };
+        let handle_table = Self::resolve_table(&target, kernel).ok_or(STATUS_INVALID_HANDLE)?;
+        let ty = obj.object_type();
+        let mut granted = ty.resolve_access(access);
+        if handle_table.0.read().closed {
+            return Err(STATUS_PROCESS_IS_TERMINATING);
+        }
+        let open_called =
+            claim_handle_open(&obj, target.as_ref(), ty, kernel, open_reason, &mut granted)?;
+        let index = {
+            let mut table = handle_table.0.lock();
+            if table.closed {
+                drop(table);
+                undo_handle_claim(&obj, target.as_ref(), ty, open_called);
+                return Err(STATUS_PROCESS_IS_TERMINATING);
+            }
+            match table.handles.reserve() {
+                Ok(idx) => idx,
+                Err(err) => {
+                    drop(table);
+                    undo_handle_claim(&obj, target.as_ref(), ty, open_called);
+                    return Err(status(err));
+                }
+            }
+        };
+        Ok(Self {
+            target,
+            index,
+            kernel,
+            obj: Some(obj),
+            granted,
+            attributes,
+            open_called,
+        })
+    }
+
+    /// Reserve a handle slot for a typed [`ObRef<T>`] in the current process
+    /// (or the kernel table when `kernel` is true).
+    pub fn reserve_typed<T: object::TypedBody>(
+        obj: &ObRef<T>,
+        access: u32,
+        attributes: Attributes,
+        kernel: bool,
+    ) -> Result<Self, NTSTATUS> {
+        let proc = current_process();
+        let target = if kernel || proc.is_null() || proc == crate::ps::process::system() {
+            None
+        } else {
+            // SAFETY: `proc` is a live non-null `EPROCESS`.
+            Some(unsafe { ObRef::<crate::ps::process::Process>::new_typed(proc) })
+        };
+        Self::reserve_in(
+            target,
+            obj.clone().into_untyped(),
+            access,
+            attributes,
+            kernel,
+            0,
+        )
+    }
+
+    /// The numeric handle value that will become live once [`Self::publish`] runs.
+    #[inline]
+    pub fn handle(&self) -> nk_ntabi::ob::Handle {
+        nk_ntabi::ob::Handle::from_u64(if self.kernel {
+            kernel_handle(self.index)
+        } else {
+            process_handle(self.index)
+        })
+    }
+
+    /// Atomically publish the reserved slot so it becomes visible in the handle
+    /// table. Returns `Err(STATUS_PROCESS_IS_TERMINATING)` if the owning process
+    /// closed its handle table concurrently (in which case `Drop` cleans up).
+    pub fn publish(mut self) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+        let h = self.handle();
+        let Some(obj) = self.obj.as_ref() else {
+            return Err(STATUS_INVALID_HANDLE);
+        };
+        let Some(handle_table) = Self::resolve_table(&self.target, self.kernel) else {
+            return Err(STATUS_INVALID_HANDLE);
+        };
+        let mut table = handle_table.0.lock();
+        if table.closed {
+            return Err(STATUS_PROCESS_IS_TERMINATING);
+        }
+        table
+            .handles
+            .commit(
+                self.index,
+                Entry(obj.cast::<u8>()),
+                self.granted,
+                self.attributes,
+            )
+            .map_err(status)?;
+        if let Some(owned) = self.obj.take() {
+            let _ = owned.into_raw();
+        }
+        Ok(h)
+    }
+
+    /// Copy the reserved handle value out to `out` FIRST, and only publish the
+    /// handle into the table after copy-out succeeds. If `out.write` fails,
+    /// `self` drops and cancels the reservation without ever publishing a handle.
+    pub fn publish_to(
+        self,
+        out: crate::svc::capture::UserOut<'_, nk_ntabi::ob::Handle>,
+    ) -> Result<(), NTSTATUS> {
+        let handle = self.handle();
+        out.write(handle).and_then(|()| self.publish().map(|_| ()))
+    }
+}
+
+impl Drop for PendingHandle {
+    fn drop(&mut self) {
+        let Some(obj) = self.obj.take() else {
+            return;
+        };
+        if let Some(handle_table) = Self::resolve_table(&self.target, self.kernel) {
+            let _ = handle_table.0.lock().handles.cancel(self.index);
+            let ty = obj.object_type();
+            undo_handle_claim(&obj, self.target.as_ref(), ty, self.open_called);
         }
     }
 }
@@ -551,85 +770,20 @@ pub unsafe fn open_in_reason(
     kernel: bool,
     open_reason: u32,
 ) -> Result<u64, NTSTATUS> {
-    // SAFETY: `body` and `process` are live per caller contract.
-    let (ty, handle_table) = unsafe {
-        let ty = object::type_of(body);
-        let ht = if kernel {
-            &TABLE
+    // SAFETY: `process` is null or a live `EPROCESS` and `body` is a live
+    // object the caller holds a reference to.
+    let (target, owned_obj) = unsafe {
+        let t = if kernel || process.is_null() || process == crate::ps::process::system() {
+            None
         } else {
-            process_table(process).ok_or(STATUS_INVALID_HANDLE)?
+            Some(ObRef::<crate::ps::process::Process>::new_typed(process))
         };
-        (ty, ht)
+        let obj = ObRef::new(body);
+        (t, obj)
     };
-    let mut granted = ty.resolve_access(access);
-    let owner = if kernel || process.is_null() {
-        crate::ps::process::system()
-    } else {
-        process
-    };
-    if handle_table.0.read().closed {
-        return Err(STATUS_PROCESS_IS_TERMINATING);
-    }
-    // Atomically increment `HandleCount` before calling `OpenProcedure` so
-    // concurrent opens never report duplicate counts and a temporary object
-    // cannot lose its name while the handle is being opened.
-    // SAFETY: `body` is referenced by the caller; `OpenProcedure` receives the
-    // exact post-increment handle count.
-    let open_called = unsafe {
-        let post_count = object::handle_count(body)
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1) as u32;
-        if let Some(open_proc) = ty.open_procedure() {
-            let mode = if kernel {
-                nk_ntabi::io::KERNEL_MODE
-            } else {
-                nk_ntabi::io::USER_MODE
-            };
-            let status = open_proc(
-                open_reason,
-                mode,
-                owner.cast(),
-                body.cast(),
-                &raw mut granted,
-                post_count,
-            );
-            if !nt_success(status) {
-                undo_handle_claim(body, owner, ty, false);
-                return Err(status);
-            }
-            true
-        } else {
-            false
-        }
-    };
-    let index = {
-        let mut table = handle_table.0.lock();
-        if table.closed {
-            drop(table);
-            // SAFETY: `body` is referenced by the caller; undo claim and open.
-            unsafe { undo_handle_claim(body, owner, ty, open_called) };
-            return Err(STATUS_PROCESS_IS_TERMINATING);
-        }
-        match table.handles.insert(Entry(body), granted, attributes) {
-            Ok(idx) => {
-                // SAFETY: `body` is live; handle keeps one pointer reference
-                // (handle count was already claimed above).
-                unsafe { object::reference(body) };
-                idx
-            }
-            Err(err) => {
-                drop(table);
-                // SAFETY: `body` is referenced by the caller; undo claim and open.
-                unsafe { undo_handle_claim(body, owner, ty, open_called) };
-                return Err(status(err));
-            }
-        }
-    };
-    Ok(if kernel {
-        kernel_handle(index)
-    } else {
-        process_handle(index)
-    })
+    PendingHandle::reserve_in(target, owned_obj, access, attributes, kernel, open_reason)?
+        .publish()
+        .map(nk_ntabi::ob::Handle::as_u64)
 }
 
 /// Open a handle to `body` in `process`'s table at exact slot `index` (for
@@ -645,61 +799,45 @@ unsafe fn open_in_at(
     access: u32,
     attributes: Attributes,
 ) -> Result<u64, NTSTATUS> {
-    // SAFETY: `process` and `body` are live per caller contract.
-    let (handle_table, ty) = unsafe {
+    // SAFETY: `process` is a live non-System `EPROCESS` and `body` is a live
+    // object the caller holds a reference to.
+    let (target, owned_obj) = unsafe {
         (
-            process_table(process).ok_or(STATUS_INVALID_HANDLE)?,
-            object::type_of(body),
+            ObRef::<crate::ps::process::Process>::new_typed(process),
+            ObRef::new(body),
         )
     };
+    // SAFETY: `target` keeps `process` and its `ObjectTable` alive.
+    let handle_table = unsafe { process_table(target.as_ptr()) }.ok_or(STATUS_INVALID_HANDLE)?;
+    let ty = owned_obj.object_type();
     let mut granted = ty.resolve_access(access);
     if handle_table.0.read().closed {
         return Err(STATUS_PROCESS_IS_TERMINATING);
     }
-    // Atomically increment `HandleCount` before calling `OpenProcedure`.
-    // SAFETY: `body` is referenced by the caller; `OpenProcedure` receives the
-    // exact post-increment handle count.
-    let open_called = unsafe {
-        let post_count = object::handle_count(body)
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1) as u32;
-        if let Some(open_proc) = ty.open_procedure() {
-            let st = open_proc(
-                3, /* ObInheritHandle */
-                nk_ntabi::io::USER_MODE,
-                process.cast(),
-                body.cast(),
-                &raw mut granted,
-                post_count,
-            );
-            if !nt_success(st) {
-                undo_handle_claim(body, process, ty, false);
-                return Err(st);
-            }
-            true
-        } else {
-            false
-        }
-    };
+    let open_called = claim_handle_open(
+        &owned_obj,
+        Some(&target),
+        ty,
+        false,
+        3, /* ObInheritHandle */
+        &mut granted,
+    )?;
     let mut table = handle_table.0.lock();
     if table.closed {
         drop(table);
-        // SAFETY: `body` is referenced by the caller; undo claim and open.
-        unsafe { undo_handle_claim(body, process, ty, open_called) };
+        undo_handle_claim(&owned_obj, Some(&target), ty, open_called);
         return Err(STATUS_PROCESS_IS_TERMINATING);
     }
-    if let Err(err) = table
-        .handles
-        .insert_at(index, Entry(body), granted, attributes)
+    if let Err(err) =
+        table
+            .handles
+            .insert_at(index, Entry(owned_obj.cast::<u8>()), granted, attributes)
     {
         drop(table);
-        // SAFETY: `body` is referenced by the caller; undo claim and open.
-        unsafe { undo_handle_claim(body, process, ty, open_called) };
+        undo_handle_claim(&owned_obj, Some(&target), ty, open_called);
         return Err(status(err));
     }
-    // SAFETY: `body` is live; handle keeps one pointer reference (handle count
-    // was already claimed above).
-    unsafe { object::reference(body) };
+    let _ = owned_obj.into_raw();
     Ok(process_handle(index))
 }
 
@@ -1867,6 +2005,78 @@ mod embedded_tests {
             || refused != STATUS_ACCESS_DENIED
         {
             return Err("a handle asked for a generic right was not granted what it means");
+        }
+        // `PendingHandle`: a reserved handle slot must be invisible until
+        // `publish()`, and a faulting `UserOut` in `publish_to` must cancel the
+        // reservation without ever publishing a live handle.
+        {
+            let user_rq = Requestor::user();
+            let (ev_ref, _) = crate::ob::create_event_with_sd_ref(
+                None,
+                &[],
+                false,
+                false,
+                false,
+                0,
+                0,
+                None,
+                &user_rq,
+            )
+            .map_err(|_| "PendingHandle test event creation failed")?;
+            let pending =
+                PendingHandle::reserve_typed(&ev_ref, 0x001F_0003, Attributes::default(), false)
+                    .map_err(|_| "PendingHandle::reserve_typed failed")?;
+            let reserved_h = pending.handle().as_u64();
+            if !matches!(
+                reference_for(reserved_h, None, 0, &user_rq),
+                Err(STATUS_INVALID_HANDLE)
+            ) || close_for(reserved_h, &user_rq) != STATUS_INVALID_HANDLE
+                || set_attributes(
+                    reserved_h,
+                    Attributes {
+                        inherit: false,
+                        protect_from_close: true,
+                    },
+                    &user_rq,
+                ) != STATUS_INVALID_HANDLE
+            {
+                drop(pending);
+                return Err("reserved PendingHandle was visible before publish");
+            }
+            // SAFETY: intentionally unmapped user VA to force copy-out failure.
+            let bad_out = unsafe {
+                crate::svc::capture::UserOut::<nk_ntabi::ob::Handle>::new(
+                    core::ptr::with_exposed_provenance_mut(0x1000),
+                    &user_rq,
+                )
+            };
+            if pending.publish_to(bad_out) != Err(STATUS_ACCESS_VIOLATION) {
+                return Err("PendingHandle::publish_to did not fail on unmapped UserOut");
+            }
+            if count() != before
+                || !matches!(
+                    reference_for(reserved_h, None, 0, &user_rq),
+                    Err(STATUS_INVALID_HANDLE)
+                )
+            {
+                return Err("PendingHandle::publish_to published handle before copy-out succeeded");
+            }
+            let pending_ok =
+                PendingHandle::reserve_typed(&ev_ref, 0x001F_0003, Attributes::default(), true)
+                    .map_err(|_| "PendingHandle::reserve_typed(kernel) failed")?;
+            let expected_h = pending_ok.handle();
+            let mut written_h = nk_ntabi::ob::Handle::NULL;
+            let krq_ok = crate::selftest::with_kernel_rq(|krq| {
+                let good_out = crate::svc::capture::UserOut::from_local(&mut written_h, krq);
+                pending_ok.publish_to(good_out).is_ok()
+                    && written_h == expected_h
+                    && reference_for(written_h.as_u64(), None, 0, krq).is_ok()
+                    && close_for(written_h.as_u64(), krq) == STATUS_SUCCESS
+            });
+            if !krq_ok {
+                return Err("published PendingHandle could not be referenced and closed");
+            }
+            looked += 3;
         }
         if count() != before || blocks() != pool_before {
             return Err("handles or memory were left behind");

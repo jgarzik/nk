@@ -3234,11 +3234,16 @@ impl ObRef {
         self.body.cast()
     }
 
-    /// Whether the object is of the type `ty`.
-    pub fn is(&self, ty: &ObjectType) -> bool {
+    /// The object's [`ObjectType`].
+    pub fn object_type(&self) -> &'static ObjectType {
         // SAFETY: the reference this owns keeps the object, and its
         // header, alive.
-        core::ptr::eq(unsafe { type_of(self.body) }, ty)
+        unsafe { type_of(self.body) }
+    }
+
+    /// Whether the object is of the type `ty`.
+    pub fn is(&self, ty: &ObjectType) -> bool {
+        core::ptr::eq(self.object_type(), ty)
     }
 
     /// Recover the body type by checking the object header's [`ObjectType`]

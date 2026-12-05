@@ -62,6 +62,10 @@ const NONE: usize = usize::MAX;
 #[derive(Debug)]
 enum Entry<T> {
     Occupied(Slot<T>),
+    /// Reserved slot owned by an in-flight `PendingHandle`: removed from the
+    /// free list so no concurrent open can claim this index, but invisible to
+    /// lookup, close, attribute updates, iteration, and teardown until commit.
+    Reserved,
     /// Free slot linked into the table's intrusive FIFO free list (`next == NONE` at tail).
     Free {
         next: usize,
@@ -108,7 +112,7 @@ impl<T> Handles<T> {
         while cur != NONE {
             let next = match self.slots[cur] {
                 Entry::Free { next } => next,
-                Entry::Occupied(_) => break,
+                Entry::Occupied(_) | Entry::Reserved => break,
             };
             if cur == target {
                 if prev == NONE {
@@ -126,19 +130,18 @@ impl<T> Handles<T> {
         }
     }
 
-    /// Open a handle to `object` in the oldest free slot (FIFO delayed reuse)
-    /// or a fresh slot and return its index.
-    pub fn insert(
-        &mut self,
-        object: T,
-        granted: u32,
-        attributes: Attributes,
-    ) -> Result<usize, HandleError> {
+    /// Reserve the oldest free slot (FIFO delayed reuse) or a fresh slot
+    /// without publishing an object in it yet.
+    ///
+    /// A reserved slot is invisible to `get`, `reference`, `close`,
+    /// `set_attributes`, `count`, and `iter` until [`Self::commit`] publishes
+    /// it, or [`Self::cancel`] returns it to the free list.
+    pub fn reserve(&mut self) -> Result<usize, HandleError> {
         let index = if self.free_head != NONE {
             let idx = self.free_head;
             let next = match self.slots[idx] {
                 Entry::Free { next } => next,
-                Entry::Occupied(_) => NONE,
+                Entry::Occupied(_) | Entry::Reserved => NONE,
             };
             self.free_head = next;
             if next == NONE {
@@ -150,22 +153,66 @@ impl<T> Handles<T> {
                 .try_reserve(1)
                 .map_err(|_| HandleError::NoMemory)?;
             let idx = self.slots.len();
-            self.slots.push(Entry::Free { next: NONE });
-            idx
+            self.slots.push(Entry::Reserved);
+            return Ok(idx);
         };
-        self.slots[index] = Entry::Occupied(Slot {
+        self.slots[index] = Entry::Reserved;
+        Ok(index)
+    }
+
+    /// Publish `(object, granted, attributes)` into a previously [`Self::reserve`]d
+    /// slot `index`. Returns `HandleError::Invalid` if `index` is not reserved.
+    pub fn commit(
+        &mut self,
+        index: usize,
+        object: T,
+        granted: u32,
+        attributes: Attributes,
+    ) -> Result<(), HandleError> {
+        let Some(slot) = self.slots.get_mut(index) else {
+            return Err(HandleError::Invalid);
+        };
+        if !matches!(slot, Entry::Reserved) {
+            return Err(HandleError::Invalid);
+        }
+        *slot = Entry::Occupied(Slot {
             object,
             granted,
             attributes,
         });
         self.open_count += 1;
+        Ok(())
+    }
+
+    /// Release a previously [`Self::reserve`]d slot back to the free list
+    /// without touching any live handle. Returns `true` if `index` was
+    /// reserved and freed, or `false` if the table was already drained/cleared.
+    pub fn cancel(&mut self, index: usize) -> bool {
+        if matches!(self.slots.get(index), Some(Entry::Reserved)) {
+            self.push_free(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Open a handle to `object` in the oldest free slot (FIFO delayed reuse)
+    /// or a fresh slot and return its index.
+    pub fn insert(
+        &mut self,
+        object: T,
+        granted: u32,
+        attributes: Attributes,
+    ) -> Result<usize, HandleError> {
+        let index = self.reserve()?;
+        self.commit(index, object, granted, attributes)?;
         Ok(index)
     }
 
     /// Open a handle to `object` at the exact slot `index` (growing the table
     /// with empty slots as needed). Used by handle inheritance so inherited
     /// handles keep the exact numeric handle values they had in the parent.
-    /// Returns `HandleError::Invalid` if `index` is already occupied.
+    /// Returns `HandleError::Invalid` if `index` is already occupied or reserved.
     pub fn insert_at(
         &mut self,
         index: usize,
@@ -174,7 +221,7 @@ impl<T> Handles<T> {
         attributes: Attributes,
     ) -> Result<(), HandleError> {
         if index < self.slots.len() {
-            if matches!(self.slots[index], Entry::Occupied(_)) {
+            if !matches!(self.slots[index], Entry::Free { .. }) {
                 return Err(HandleError::Invalid);
             }
             self.unlink_free(index);
@@ -232,7 +279,7 @@ impl<T> Handles<T> {
     /// kernel's to decide.
     pub fn close(&mut self, index: usize) -> Result<T, HandleError> {
         match self.slots.get(index) {
-            None | Some(Entry::Free { .. }) => return Err(HandleError::Invalid),
+            None | Some(Entry::Free { .. } | Entry::Reserved) => return Err(HandleError::Invalid),
             Some(Entry::Occupied(open)) if open.attributes.protect_from_close => {
                 return Err(HandleError::Protected);
             }
@@ -514,5 +561,66 @@ mod tests {
         assert!(handles.get(h).unwrap().attributes.inherit);
         assert_eq!(handles.close(h), Ok('x'));
         assert_eq!(handles.set_attributes(h, PLAIN), Err(HandleError::Invalid));
+    }
+
+    #[test]
+    fn reserved_slot_is_invisible_until_committed() {
+        let mut handles = Handles::new();
+        let r = handles.reserve().unwrap();
+        assert_eq!(r, 0);
+        // Reserved slot cannot be named, referenced, closed, or mutated.
+        assert_eq!(handles.count(), 0);
+        assert_eq!(handles.get(r), None);
+        assert_eq!(
+            handles.reference(r, 0, Mode::Kernel),
+            Err(HandleError::Invalid)
+        );
+        assert_eq!(handles.close(r), Err(HandleError::Invalid));
+        assert_eq!(
+            handles.set_attributes(r, PROTECTED),
+            Err(HandleError::Invalid)
+        );
+        assert_eq!(handles.iter().count(), 0);
+        assert_eq!(
+            handles.insert_at(r, 'x', READ, PLAIN),
+            Err(HandleError::Invalid)
+        );
+        // Another concurrent open gets the next slot, not the reserved one.
+        let other = handles.insert('b', READ, PLAIN).unwrap();
+        assert_eq!(other, 1);
+        assert_eq!(handles.count(), 1);
+        // Committing publishes the reserved slot atomically.
+        assert_eq!(handles.commit(r, 'a', WRITE, PROTECTED), Ok(()));
+        assert_eq!(handles.count(), 2);
+        assert_eq!(handles.reference(r, WRITE, Mode::User), Ok(&'a'));
+        assert_eq!(handles.close(r), Err(HandleError::Protected));
+        // Double commit fails.
+        assert_eq!(
+            handles.commit(r, 'z', READ, PLAIN),
+            Err(HandleError::Invalid)
+        );
+    }
+
+    #[test]
+    fn cancel_returns_reserved_slot_and_drain_ignores_reserved() {
+        let mut handles = Handles::new();
+        let r0 = handles.reserve().unwrap();
+        let r1 = handles.reserve().unwrap();
+        assert_eq!((r0, r1), (0, 1));
+        assert!(handles.cancel(r0));
+        // Canceling twice is a safe no-op.
+        assert!(!handles.cancel(r0));
+        // Freed reserved slot is recycled on next reserve/insert.
+        let reused = handles.insert('a', READ, PLAIN).unwrap();
+        assert_eq!(reused, r0);
+        // `drain_all` drains only occupied entries and leaves `cancel(r1)` a no-op.
+        let drained = handles.drain_all();
+        assert_eq!(drained, alloc::vec!['a']);
+        assert_eq!(handles.count(), 0);
+        assert!(!handles.cancel(r1));
+        assert_eq!(
+            handles.commit(r1, 'b', READ, PLAIN),
+            Err(HandleError::Invalid)
+        );
     }
 }

@@ -56,12 +56,9 @@ pub(crate) fn create_event(
         return Err(STATUS_INVALID_PARAMETER);
     }
     let oa = object_attributes.capture_oa()?;
-    let opened = create_event_core(rq, oa, desired_access, event_type, initial_state)?;
-    let (opened, existed) = opened;
-    if let Err(status) = event_handle.write(opened) {
-        let _ = handle::close_for(opened.as_u64(), rq);
-        return Err(status);
-    }
+    let (pending, _held, existed) =
+        create_event_core(rq, oa, desired_access, event_type, initial_state)?;
+    pending.publish_to(event_handle)?;
     Ok(if existed {
         STATUS_OBJECT_NAME_EXISTS
     } else {
@@ -75,7 +72,7 @@ fn create_event_core(
     desired_access: u32,
     event_type: u32,
     initial_state: u8,
-) -> Result<(Handle, bool), NTSTATUS> {
+) -> Result<(handle::PendingHandle, ObRef<nk_ntabi::ke::KEVENT>, bool), NTSTATUS> {
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
             if oa.attributes() & OBJ_OPENLINK != 0 {
@@ -141,8 +138,8 @@ fn create_event_core(
         Err(status) => return Err(status),
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
-    // Keep `held` (and any lookup `name_pin`) alive across `handle::open_typed`.
-    let opened = handle::open_typed(
+    // Keep `held` (and any lookup `name_pin`) alive across reservation.
+    let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
         Attributes {
@@ -151,13 +148,12 @@ fn create_event_core(
         },
         kernel_handle,
     );
-    if opened.is_err() && !existed && !name.is_empty() {
+    if pending.is_err() && !existed && !name.is_empty() {
         // No handle was ever open: undo the namespace entry.
         // SAFETY: `held` keeps the newly created event alive.
         unsafe { super::make_temporary(held.as_ptr().cast()) };
     }
-    drop(held);
-    Ok((opened?, existed))
+    Ok((pending?, held, existed))
 }
 
 /// [`ZwOpenEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwopenevent):
@@ -1060,18 +1056,13 @@ fn create_io_event(
     let Ok(oa) = oa_in.capture_oa() else {
         return core::ptr::null_mut();
     };
-    let Ok((h, _)) = create_event_core(rq, oa, 0x001F_0003, event_type, 1) else {
-        return core::ptr::null_mut();
-    };
-    let Ok((obj_ref, _)) = handle::reference_typed::<nk_ntabi::ke::KEVENT>(h, 0, rq) else {
-        let _ = handle::close_for(h.as_u64(), rq);
+    let Ok((pending, obj_ref, _)) = create_event_core(rq, oa, 0x001F_0003, event_type, 1) else {
         return core::ptr::null_mut();
     };
     let ptr = obj_ref.as_ptr();
     // The returned pointer is kept alive by `*event_handle` until `ZwClose`.
     drop(obj_ref);
-    if h_out.write(h).is_err() {
-        let _ = handle::close_for(h.as_u64(), rq);
+    if pending.publish_to(h_out).is_err() {
         return core::ptr::null_mut();
     }
     ptr

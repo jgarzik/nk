@@ -1,0 +1,8 @@
+# A PendingHandle is published into the handle table before copying its
+# handle value out to the caller: a faulting output pointer leaks a live
+# handle (or exposes it to concurrent close/reuse before rollback).
+scenario: x86_64
+fails: ob.handle-access
+file: kernel/ob/handle.rs
+replace:         out.write(handle).and_then(|()| self.publish().map(|_| ()))
+with:         let h = self.publish()?; out.write(h)
