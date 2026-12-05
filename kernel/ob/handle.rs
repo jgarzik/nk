@@ -488,9 +488,12 @@ fn undo_handle_claim(
     // `owner` alive.
     unsafe {
         let was = object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize;
-        if open_called && let Some(close_proc) = ty.close_procedure() {
+        if (open_called || was == 1)
+            && let Some(close_proc) = ty.close_procedure()
+        {
             close_proc(owner.cast(), body.cast(), 0, was);
-        } else if was == 1 {
+        }
+        if was == 1 {
             super::check_deferred_name_delete(body);
         }
     }
@@ -812,23 +815,21 @@ impl PendingHandle {
             }
             table
                 .handles
-                .commit(
-                    first.index,
-                    Entry(obj1.cast::<u8>()),
-                    first.granted,
-                    first.attributes,
+                .commit_pair(
+                    (
+                        first.index,
+                        Entry(obj1.cast::<u8>()),
+                        first.granted,
+                        first.attributes,
+                    ),
+                    (
+                        second.index,
+                        Entry(obj2.cast::<u8>()),
+                        second.granted,
+                        second.attributes,
+                    ),
                 )
                 .map_err(status)?;
-            if let Err(err) = table.handles.commit(
-                second.index,
-                Entry(obj2.cast::<u8>()),
-                second.granted,
-                second.attributes,
-            ) {
-                // Unreachable for valid reserved slots; roll back `first` cleanly.
-                let _ = table.handles.close(first.index);
-                return Err(status(err));
-            }
             if let Some(owned) = first.obj.take() {
                 let _ = owned.into_raw();
             }
@@ -837,16 +838,19 @@ impl PendingHandle {
             }
             return Ok((h1, h2));
         }
-        // Different tables: publish the process table (which can close) before
-        // the global kernel `&TABLE` (which never closes).
+        // Different tables: at least one must be the global kernel `&TABLE`
+        // (which never closes), and the fallible process table is published
+        // first so the pair is atomic.
         if core::ptr::eq(ht1, &raw const TABLE) {
             let h2 = second.publish()?;
             let h1 = first.publish()?;
             Ok((h1, h2))
-        } else {
+        } else if core::ptr::eq(ht2, &raw const TABLE) {
             let h1 = first.publish()?;
             let h2 = second.publish()?;
             Ok((h1, h2))
+        } else {
+            Err(STATUS_INVALID_PARAMETER)
         }
     }
 }
@@ -981,7 +985,7 @@ mod sealed {
 /// [`define_right!`](crate::define_right) beside each `TypedBody` impl)
 /// implement `Right<T>`, so external modules cannot forge custom `Right`
 /// implementations.
-pub trait Right<T: object::TypedBody>: sealed::Sealed {
+pub trait Right<T: object::TypedBody>: Capability<T> {
     /// Required access-right bitmask (`ACCESS_MASK`).
     const MASK: u32;
 }
@@ -1020,15 +1024,36 @@ macro_rules! define_right {
     };
 }
 
+/// Sealed marker for any capability proof carried by [`Granted`]: either an
+/// exact [`Right<T>`] ([`NoAccess`] or [`AccessRight<T, BITS>`], meaning every
+/// bit of `R::MASK` was granted) or [`AnyOf<R>`] (at least one bit of `R::MASK`
+/// was granted).
+pub trait Capability<T: object::TypedBody>: sealed::Sealed {}
+
+impl<T: object::TypedBody> Capability<T> for NoAccess {}
+
+impl<T: object::TypedBody, const BITS: u32> Capability<T> for AccessRight<T, BITS> {}
+
+/// Capability proof that at least one bit of `R::MASK` was granted (produced
+/// by [`Granted::check_any`] and [`lookup_any`]).
+///
+/// Deliberately does **not** implement [`Right<T>`], so an "any-of" check can
+/// never satisfy an API requiring a full-mask `Granted<T, R>`.
+pub struct AnyOf<R>(core::marker::PhantomData<R>);
+
+impl<R> sealed::Sealed for AnyOf<R> {}
+
+impl<T: object::TypedBody, R: Right<T>> Capability<T> for AnyOf<R> {}
+
 /// A referenced kernel object `ObRef<T>` paired with compile-time proof that
-/// the caller's handle satisfied access right `R`.
-pub struct Granted<T: object::TypedBody, R: Right<T>> {
+/// the caller's handle satisfied capability `C`.
+pub struct Granted<T: object::TypedBody, C: Capability<T>> {
     obj: ObRef<T>,
     info: Information,
-    _right: core::marker::PhantomData<R>,
+    _cap: core::marker::PhantomData<C>,
 }
 
-impl<T: object::TypedBody, R: Right<T>> Granted<T, R> {
+impl<T: object::TypedBody, C: Capability<T>> Granted<T, C> {
     /// Consume `self` and return the underlying [`ObRef<T>`].
     #[inline]
     pub fn into_inner(self) -> ObRef<T> {
@@ -1057,30 +1082,30 @@ impl<T: object::TypedBody, R: Right<T>> Granted<T, R> {
         Ok(Granted {
             obj: self.obj,
             info: self.info,
-            _right: core::marker::PhantomData,
+            _cap: core::marker::PhantomData,
         })
     }
 
-    /// Upgrade `self` to right `R2` requiring ANY bit of `R2::MASK` to be set
+    /// Upgrade `self` to [`AnyOf<R2>`] requiring ANY bit of `R2::MASK` to be set
     /// (for NT operations accepting e.g. `PROCESS_QUERY_INFORMATION |
     /// PROCESS_QUERY_LIMITED_INFORMATION`).
     #[inline]
     pub fn check_any<R2: Right<T>>(
         self,
         rq: &crate::svc::capture::Requestor<'_>,
-    ) -> Result<Granted<T, R2>, NTSTATUS> {
+    ) -> Result<Granted<T, AnyOf<R2>>, NTSTATUS> {
         if rq.is_user() && R2::MASK != 0 && (self.info.granted & R2::MASK) == 0 {
             return Err(STATUS_ACCESS_DENIED);
         }
         Ok(Granted {
             obj: self.obj,
             info: self.info,
-            _right: core::marker::PhantomData,
+            _cap: core::marker::PhantomData,
         })
     }
 }
 
-impl<T: object::TypedBody, R: Right<T>> core::ops::Deref for Granted<T, R> {
+impl<T: object::TypedBody, C: Capability<T>> core::ops::Deref for Granted<T, C> {
     type Target = ObRef<T>;
 
     #[inline]
@@ -1102,16 +1127,16 @@ pub fn lookup<T: object::TypedBody, R: Right<T>>(
     Ok(Granted {
         obj: typed,
         info,
-        _right: core::marker::PhantomData,
+        _cap: core::marker::PhantomData,
     })
 }
 
 /// Look up `handle` verifying object type `T` and that ANY bit of `R::MASK` is
-/// granted in `PreviousMode::User`.
+/// granted in `PreviousMode::User`, returning [`Granted<T, AnyOf<R>>`].
 pub fn lookup_any<T: object::TypedBody, R: Right<T>>(
     handle: nk_ntabi::ob::Handle,
     rq: &crate::svc::capture::Requestor<'_>,
-) -> Result<Granted<T, R>, NTSTATUS> {
+) -> Result<Granted<T, AnyOf<R>>, NTSTATUS> {
     let base = lookup::<T, NoAccess>(handle, rq)?;
     base.check_any::<R>(rq)
 }
@@ -1165,10 +1190,15 @@ pub unsafe fn reference_in(
     const CURRENT_THREAD_EFFECTIVE_TOKEN: u64 = (-6isize) as u64;
     const TOKEN_PSEUDO_GRANTED: u32 = 0x0018;
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    let eff_process = if process.is_null() {
+        crate::ps::process::system()
+    } else {
+        process
+    };
     if matches!(
         handle,
         CURRENT_PROCESS_TOKEN | CURRENT_THREAD_TOKEN | CURRENT_THREAD_EFFECTIVE_TOKEN
-    ) && (process.is_null() || process == current_process())
+    ) && eff_process == current_process()
     {
         if ty.is_some_and(|ty| !core::ptr::eq(ty, &raw const object::TOKEN_TYPE)) {
             return Err(STATUS_OBJECT_TYPE_MISMATCH);

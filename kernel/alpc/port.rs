@@ -597,7 +597,10 @@ fn connect_port_common<'s>(
                     return Err(st);
                 }
             };
-        pending.publish_to(port_handle)?;
+        if let Err(st) = pending.publish_to(port_handle) {
+            rollback_port(connected.client_id, Some(connected.msg_id));
+            return Err(st);
+        }
         if let Some(mut out_buf) = conn_out_buf {
             let _ = out_buf.write_message_id(connected.msg_id.0);
         }

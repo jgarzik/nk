@@ -1184,16 +1184,23 @@ unsafe fn cleanup(file: *mut FILE_OBJECT) {
 pub unsafe extern "C" fn handle_closed(
     _process: *mut c_void,
     object: *mut c_void,
-    _process_handle_count: usize,
+    process_handle_count: usize,
     system_handle_count: usize,
 ) {
     if system_handle_count != 1 {
         return;
     }
-    // SAFETY: per the contract: a handle was open, so the create
-    // succeeded and the file has its device.
+    let file = object.cast::<FILE_OBJECT>();
+    // When `process_handle_count == 0`, an unpublished `PendingHandle` is
+    // rolling back its reservation. Only issue `IRP_MJ_CLEANUP` here if a real
+    // handle had already been published (`FO_HANDLE_CREATED` set); otherwise
+    // `file::deleted` will issue the single `IRP_MJ_CLEANUP` on teardown.
+    // SAFETY: per the contract: `object` is a live `FILE_OBJECT` whose create
+    // succeeded (so it has its device).
     unsafe {
-        cleanup(object.cast());
+        if process_handle_count != 0 || (*file).Flags & FO_HANDLE_CREATED != 0 {
+            cleanup(object.cast());
+        }
     }
 }
 

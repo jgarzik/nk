@@ -914,10 +914,10 @@ unsafe impl object::TypedBody for WorkerFactory {
 
 crate::define_right!(WorkerFactory =>
     struct WfReleaseWorker = 0x0001;
-    struct WfWait = 0x0002;
-    struct WfSetInfo = 0x0004;
+    struct WfSetInfo = 0x0002;
+    struct WfWait = 0x0004;
     struct WfQueryInfo = 0x0008;
-    struct WfReadyWorker = 0x0010;
+    struct WfShutdown = 0x0010;
 );
 
 // SAFETY: `WorkerFactory` stores all interior-mutable FFI fields in `Opaque<T>`
@@ -1420,7 +1420,7 @@ pub(crate) fn set_information_worker_factory(
     const WF_THREAD_MAXIMUM: u32 = 5;
     const WF_PAUSED: u32 = 6;
     const WF_ADJUST_THREAD_GOAL: u32 = 8;
-    let held = handle::lookup::<WorkerFactory, WfWait>(wf_handle, rq)?;
+    let held = handle::lookup::<WorkerFactory, WfSetInfo>(wf_handle, rq)?;
     match class {
         WF_TIMEOUT | WF_IDLE_TIMEOUT => {
             if length < 8 {
@@ -1524,7 +1524,7 @@ pub(crate) fn worker_factory_worker_ready(
     rq: &Requestor<'_>,
     wf_handle: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let held = handle::lookup::<WorkerFactory, WfSetInfo>(wf_handle, rq)?;
+    let held = handle::lookup::<WorkerFactory, WfWait>(wf_handle, rq)?;
     let me = crate::ke::thread::current().addr();
     let mut st = held.state.lock();
     if let Some(member) = st.member_mut(me)
@@ -1594,7 +1594,7 @@ pub(crate) fn wait_for_work_via_worker_factory(
             );
         }
     }
-    let held = handle::lookup::<WorkerFactory, WfSetInfo>(wf_handle, rq)?;
+    let held = handle::lookup::<WorkerFactory, WfWait>(wf_handle, rq)?;
     let wf: &WorkerFactory = &held;
     let me = crate::ke::thread::current().addr();
     let capped = (count as usize).min(64);
@@ -1723,7 +1723,7 @@ pub(crate) fn shutdown_worker_factory(
     wf_handle: Handle,
     pending_worker_count: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let held = handle::lookup::<WorkerFactory, WfReadyWorker>(wf_handle, rq)?;
+    let held = handle::lookup::<WorkerFactory, WfShutdown>(wf_handle, rq)?;
     held.state.lock().shutdown = true;
     held.signal_wake();
     pending_worker_count.write_opt(0u32)?;

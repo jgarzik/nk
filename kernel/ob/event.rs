@@ -56,9 +56,16 @@ pub(crate) fn create_event(
         return Err(STATUS_INVALID_PARAMETER);
     }
     let oa = object_attributes.capture_oa()?;
-    let (pending, _held, existed) =
+    let (pending, held, existed, named) =
         create_event_core(rq, oa, desired_access, event_type, initial_state)?;
-    pending.publish_to(event_handle)?;
+    if let Err(st) = pending.publish_to(event_handle) {
+        if !existed && named {
+            // No handle was ever published: undo the namespace entry
+            // (including `OBJ_PERMANENT`) so no orphan name leaks.
+            super::make_temporary_ref(&held);
+        }
+        return Err(st);
+    }
     Ok(if existed {
         STATUS_OBJECT_NAME_EXISTS
     } else {
@@ -72,7 +79,15 @@ fn create_event_core(
     desired_access: u32,
     event_type: u32,
     initial_state: u8,
-) -> Result<(handle::PendingHandle, ObRef<nk_ntabi::ke::KEVENT>, bool), NTSTATUS> {
+) -> Result<
+    (
+        handle::PendingHandle,
+        ObRef<nk_ntabi::ke::KEVENT>,
+        bool,
+        bool,
+    ),
+    NTSTATUS,
+> {
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
             if oa.attributes() & OBJ_OPENLINK != 0 {
@@ -150,10 +165,9 @@ fn create_event_core(
     );
     if pending.is_err() && !existed && !name.is_empty() {
         // No handle was ever open: undo the namespace entry.
-        // SAFETY: `held` keeps the newly created event alive.
-        unsafe { super::make_temporary(held.as_ptr().cast()) };
+        super::make_temporary_ref(&held);
     }
-    Ok((pending?, held, existed))
+    Ok((pending?, held, existed, !name.is_empty()))
 }
 
 /// [`ZwOpenEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwopenevent):
@@ -569,8 +583,7 @@ pub(crate) fn create_mutant(
                 let _ = unsafe { crate::ke::mutex::try_release_mutant(final_ob.as_ptr()) };
             }
             if !name.is_empty() {
-                // SAFETY: `final_ob` keeps the newly created mutant alive.
-                unsafe { super::make_temporary(final_ob.as_ptr().cast()) };
+                super::make_temporary_ref(&final_ob);
             }
         }
         return Err(st);
@@ -783,8 +796,7 @@ pub(crate) fn create_semaphore(
     };
     if let Err(st) = publish_res {
         if !existed && !name.is_empty() {
-            // SAFETY: `final_ob` keeps the newly created semaphore alive.
-            unsafe { super::make_temporary(final_ob.as_ptr().cast()) };
+            super::make_temporary_ref(&final_ob);
         }
         return Err(st);
     }
@@ -1018,15 +1030,20 @@ fn create_io_event(
     let Ok(oa) = oa_in.capture_oa() else {
         return core::ptr::null_mut();
     };
-    let Ok((pending, obj_ref, _)) = create_event_core(rq, oa, 0x001F_0003, event_type, 1) else {
+    let Ok((pending, obj_ref, existed, named)) =
+        create_event_core(rq, oa, 0x001F_0003, event_type, 1)
+    else {
         return core::ptr::null_mut();
     };
     let ptr = obj_ref.as_ptr();
-    // The returned pointer is kept alive by `*event_handle` until `ZwClose`.
-    drop(obj_ref);
     if pending.publish_to(h_out).is_err() {
+        if !existed && named {
+            super::make_temporary_ref(&obj_ref);
+        }
         return core::ptr::null_mut();
     }
+    // The returned pointer is kept alive by `*event_handle` until `ZwClose`.
+    drop(obj_ref);
     ptr
 }
 

@@ -184,6 +184,35 @@ impl<T> Handles<T> {
         Ok(())
     }
 
+    /// Atomically publish two previously [`Self::reserve`]d slots in the same
+    /// table so either both become live or neither is modified.
+    pub fn commit_pair(
+        &mut self,
+        first: (usize, T, u32, Attributes),
+        second: (usize, T, u32, Attributes),
+    ) -> Result<(), HandleError> {
+        let (i1, o1, g1, a1) = first;
+        let (i2, o2, g2, a2) = second;
+        if i1 == i2
+            || !matches!(self.slots.get(i1), Some(Entry::Reserved))
+            || !matches!(self.slots.get(i2), Some(Entry::Reserved))
+        {
+            return Err(HandleError::Invalid);
+        }
+        self.slots[i1] = Entry::Occupied(Slot {
+            object: o1,
+            granted: g1,
+            attributes: a1,
+        });
+        self.slots[i2] = Entry::Occupied(Slot {
+            object: o2,
+            granted: g2,
+            attributes: a2,
+        });
+        self.open_count += 2;
+        Ok(())
+    }
+
     /// Release a previously [`Self::reserve`]d slot back to the free list
     /// without touching any live handle. Returns `true` if `index` was
     /// reserved and freed, or `false` if the table was already drained/cleared.
@@ -622,5 +651,35 @@ mod tests {
             handles.commit(r1, 'b', READ, PLAIN),
             Err(HandleError::Invalid)
         );
+    }
+
+    #[test]
+    fn commit_pair_is_atomic_even_with_protect_from_close() {
+        let mut handles = Handles::new();
+        let r0 = handles.reserve().unwrap();
+        let r1 = handles.reserve().unwrap();
+        // Same-slot pair is rejected without mutating `r0`.
+        assert_eq!(
+            handles.commit_pair((r0, 'a', READ, PROTECTED), (r0, 'b', WRITE, PLAIN)),
+            Err(HandleError::Invalid)
+        );
+        assert_eq!(handles.count(), 0);
+        assert_eq!(handles.get(r0), None);
+        // Invalid second slot leaves `r0` (even with `PROTECTED`) uncommitted.
+        assert_eq!(
+            handles.commit_pair((r0, 'a', READ, PROTECTED), (99, 'b', WRITE, PLAIN)),
+            Err(HandleError::Invalid)
+        );
+        assert_eq!(handles.count(), 0);
+        assert_eq!(handles.get(r0), None);
+        // Valid pair commits both slots together.
+        assert_eq!(
+            handles.commit_pair((r0, 'a', READ, PROTECTED), (r1, 'b', WRITE, INHERIT)),
+            Ok(())
+        );
+        assert_eq!(handles.count(), 2);
+        assert_eq!(handles.reference(r0, READ, Mode::User), Ok(&'a'));
+        assert_eq!(handles.reference(r1, WRITE, Mode::User), Ok(&'b'));
+        assert_eq!(handles.close(r0), Err(HandleError::Protected));
     }
 }

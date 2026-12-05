@@ -240,7 +240,7 @@ pub(super) fn write_recv_attrs(
         pending_handles.push(ht);
     }
     pending_handles.extend_from_slice(&msg.extra_handles);
-    let mut mapped_view: Option<view::PendingProcessView> = None;
+    let mut mapped_view: Option<AlpcPendingView> = None;
     let mut pending_delivered: Vec<(handle::PendingHandle, u32, u32)> = Vec::new();
     let res = (|| -> Result<(), NTSTATUS> {
         if attr.is_null() {
@@ -273,7 +273,7 @@ pub(super) fn write_recv_attrs(
                 Flags: 0,
                 _pad: 0,
                 SectionHandle: v.section_id as *mut c_void,
-                ViewBase: pending_view_ptr(&pending_view),
+                ViewBase: pending_view.view_ptr(),
                 ViewSize: pending_view.size(),
             };
             mapped_view = Some(pending_view);
@@ -359,6 +359,38 @@ pub(super) fn pending_view_ptr(v: &view::PendingProcessView) -> *mut c_void {
     core::ptr::with_exposed_provenance_mut(v.base_usize())
 }
 
+/// A pending ALPC port-section view whose `AlpcSection.remote_view_base`
+/// metadata is written only when [`Self::commit`] publishes the view after
+/// user copy-out succeeds.
+pub(super) struct AlpcPendingView {
+    view: view::PendingProcessView,
+    owner_port: PortId,
+    section_id: u64,
+}
+
+impl AlpcPendingView {
+    #[inline]
+    pub(super) fn view_ptr(&self) -> *mut c_void {
+        pending_view_ptr(&self.view)
+    }
+
+    #[inline]
+    pub(super) fn size(&self) -> usize {
+        self.view.size()
+    }
+
+    pub(super) fn commit(self) -> (u64, u64) {
+        let (base, size) = self.view.commit();
+        let mut st = STATE.lock();
+        if let Some(meta) = st.engine.port_meta_mut(self.owner_port)
+            && let Some(sec) = meta.sections.iter_mut().find(|s| s.id == self.section_id)
+        {
+            sec.remote_view_base = base;
+        }
+        (base, size)
+    }
+}
+
 /// Map an ALPC port section (`section_id`) authorized for `caller_port` into
 /// the current process directly via `mm::view::map_view_in_current_pending`.
 /// When `allow_peer` is `false` (`NtAlpcCreateSectionView`), the section must
@@ -369,7 +401,7 @@ pub(super) fn map_alpc_section_into_current(
     section_id: u64,
     req_size: usize,
     allow_peer: bool,
-) -> Result<view::PendingProcessView, NTSTATUS> {
+) -> Result<AlpcPendingView, NTSTATUS> {
     let (owner_port, sec_ref, sec_offset, sec_size, writable) = {
         let st = STATE.read();
         let found = st.engine.ports_meta().find_map(|(owner_pid, meta)| {
@@ -417,15 +449,11 @@ pub(super) fn map_alpc_section_into_current(
         .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
     let pending_view =
         view::map_view_in_current_pending(&sec_typed, sec_offset, map_size as u64, protect)?;
-    {
-        let mut st = STATE.lock();
-        if let Some(meta) = st.engine.port_meta_mut(owner_port)
-            && let Some(sec) = meta.sections.iter_mut().find(|s| s.id == section_id)
-        {
-            sec.remote_view_base = pending_view.base();
-        }
-    }
-    Ok(pending_view)
+    Ok(AlpcPendingView {
+        view: pending_view,
+        owner_port,
+        section_id,
+    })
 }
 
 /// Remove a section from `port_id`'s `PortMeta` and drop its `SendRef` outside
@@ -554,7 +582,7 @@ pub(crate) fn alpc_create_section_view(
     let (mut attr, attr_out) = view_attributes.read_for_write()?;
     let pending_view =
         map_alpc_section_into_current(port_id, attr.SectionHandle as u64, attr.ViewSize, false)?;
-    attr.ViewBase = pending_view_ptr(&pending_view);
+    attr.ViewBase = pending_view.view_ptr();
     attr.ViewSize = pending_view.size();
     attr_out.write(attr)?;
     let _ = pending_view.commit();

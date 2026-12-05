@@ -1535,12 +1535,6 @@ pub struct PendingProcessView {
 }
 
 impl PendingProcessView {
-    /// Base virtual address as `u64`.
-    #[inline]
-    pub fn base(&self) -> u64 {
-        self.base
-    }
-
     /// Base virtual address as `usize`.
     #[inline]
     pub fn base_usize(&self) -> usize {

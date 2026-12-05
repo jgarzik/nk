@@ -1731,6 +1731,12 @@ pub unsafe fn make_temporary(body: *mut u8) {
     unsafe { check_deferred_name_delete(body) };
 }
 
+/// Safe wrapper over [`make_temporary`] for callers holding a typed [`ObRef`].
+pub(super) fn make_temporary_ref<T: object::TypedBody>(obj: &ObRef<T>) {
+    // SAFETY: `obj` keeps the object alive and referenced.
+    unsafe { make_temporary(obj.as_ptr().cast()) };
+}
+
 /// Mark a named object permanent under `NAMESPACE.lock()`.
 ///
 /// # Safety

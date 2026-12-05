@@ -167,18 +167,16 @@ pub(crate) fn create_directory_object(
         },
         attributes & OBJ_KERNEL_HANDLE != 0,
     );
-    if pending.is_err() && !existed {
-        // No handle was ever open: a temporary directory's name
-        // goes, as when its last handle closes.
-        // SAFETY: `held` keeps the newly created directory alive.
-        unsafe {
-            super::directory_handle_closed(core::ptr::null_mut(), held.as_ptr().cast(), 1, 1)
-        };
-    }
-    drop(held);
     match pending {
         Ok(pending) => {
-            pending.publish_to(directory_handle)?;
+            if let Err(status) = pending.publish_to(directory_handle) {
+                if !existed && !name.is_empty() {
+                    // No handle was ever published: undo the namespace entry
+                    // (including `OBJ_PERMANENT`).
+                    super::make_temporary_ref(&held);
+                }
+                return Err(status);
+            }
             Ok(if existed {
                 STATUS_OBJECT_NAME_EXISTS
             } else {
@@ -186,6 +184,10 @@ pub(crate) fn create_directory_object(
             })
         }
         Err(status) => {
+            if !existed && !name.is_empty() {
+                super::make_temporary_ref(&held);
+            }
+            drop(held);
             let _ = directory_handle.write(Handle::NULL);
             Err(status)
         }
@@ -619,8 +621,21 @@ pub(crate) fn create_symbolic_link_object(
         },
         kernel_handle,
     );
-    drop(held);
-    pending?.publish_to(link_handle)?;
+    let pending = match pending {
+        Ok(p) => p,
+        Err(st) => {
+            if !existed {
+                super::make_temporary_ref(&held);
+            }
+            return Err(st);
+        }
+    };
+    if let Err(st) = pending.publish_to(link_handle) {
+        if !existed {
+            super::make_temporary_ref(&held);
+        }
+        return Err(st);
+    }
     Ok(if existed {
         STATUS_OBJECT_NAME_EXISTS
     } else {
@@ -648,6 +663,17 @@ pub(super) unsafe fn duplicate_object_in(
     const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
     const DUPLICATE_SAME_ACCESS: u32 = 0x2;
     const DUPLICATE_SAME_ATTRIBUTES: u32 = 0x4;
+    // Windows rejects token pseudo-handles (`-4`, `-5`, `-6`) in
+    // `NtDuplicateObject` with `STATUS_INVALID_HANDLE`.
+    const CURRENT_PROCESS_TOKEN: u64 = (-4isize) as u64;
+    const CURRENT_THREAD_TOKEN: u64 = (-5isize) as u64;
+    const CURRENT_THREAD_EFFECTIVE_TOKEN: u64 = (-6isize) as u64;
+    if matches!(
+        source_handle.as_u64(),
+        CURRENT_PROCESS_TOKEN | CURRENT_THREAD_TOKEN | CURRENT_THREAD_EFFECTIVE_TOKEN
+    ) {
+        return Err(STATUS_INVALID_HANDLE);
+    }
 
     // SAFETY: `src_proc` is a live `EPROCESS`.
     let (obj, info) =

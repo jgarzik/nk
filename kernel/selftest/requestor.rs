@@ -400,7 +400,42 @@ fn access() -> Result<u32, &'static str> {
     if SERVED.swap(0, Ordering::AcqRel) != 0 {
         return Err("driver received IRP for a KernelFile operation that lacked access");
     }
+    // Concurrent last-handle close while a second `PendingHandle` is reserved
+    // and then dropped unpublished: `undo_handle_claim` drops `HandleCount`
+    // from 1 -> 0 and must run `FILE_TYPE`'s `CloseProcedure` (`IRP_MJ_CLEANUP`)
+    // once (without double-cleanup in `file::deleted`).
+    CLEANUPS.store(0, Ordering::Release);
+    CLOSES.store(0, Ordering::Release);
+    let close_race = (|| -> Result<(), &'static str> {
+        let h_live = open_for(FILE_READ_DATA, false)?;
+        let granted_live = crate::ob::handle::lookup::<FILE_OBJECT, crate::ob::handle::NoAccess>(
+            nk_ntabi::ob::Handle::from_u64(h_live),
+            &user_rq,
+        )
+        .map_err(|_| {
+            file::close(h_live);
+            "handle::lookup for PendingHandle close-race test failed"
+        })?;
+        let pending_dup = crate::ob::handle::PendingHandle::reserve_typed(
+            &granted_live,
+            FILE_READ_DATA,
+            nk_ob::handles::Attributes::default(),
+            false,
+        )
+        .map_err(|_| {
+            file::close(h_live);
+            "PendingHandle::reserve_typed for close-race test failed"
+        })?;
+        drop(granted_live);
+        file::close(h_live);
+        drop(pending_dup);
+        if CLEANUPS.load(Ordering::Acquire) != 1 || CLOSES.load(Ordering::Acquire) != 1 {
+            return Err("PendingHandle drop at HandleCount 1->0 lost or duplicated IRP_MJ_CLEANUP");
+        }
+        Ok(())
+    })();
     file::close(ro_h);
+    close_race?;
     Ok(made + 9)
 }
 
