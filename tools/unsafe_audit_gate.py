@@ -22,6 +22,12 @@ Enforces mechanical invariants in `make gate-fast`:
      safe `extern "C"` functions) taking raw-pointer parameters used inside
      `unsafe` blocks (direct deref or forwarding), or casting `usize`/`u64`
      parameters to pointers, must appear in the shrinking `s1_allowlist`.
+  8. Atomics discipline (`doc/LOCKING.md` Atomics Rule): every production
+     `Atomic*` field or static declaration carries an `// ATOMIC(...):` tag,
+     `protocol(<Heading>)` headings exist in `doc/LOCKING.md`, `abi` is
+     restricted to ABI paths/exports, zero write-only private static atomics,
+     every `Ordering::SeqCst` names its partner or full-barrier ABI contract,
+     and `atomics` / `atomics_debt` / `seq_cst` are ratcheted.
 """
 
 from __future__ import annotations
@@ -47,6 +53,8 @@ PROD_METRICS = (
     "provenance",
     "ignored_user_params",
     "atomics",
+    "atomics_debt",
+    "seq_cst",
 )
 
 SELFTEST_METRICS = (
@@ -133,9 +141,29 @@ IGNORED_USER_PARAM_RE = re.compile(
     r"\b_[a-zA-Z0-9_]+\s*:\s*(?:User[A-Za-z0-9_]*|Unsupported)\b"
 )
 ATOMIC_DECL_RE = re.compile(
-    r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:static\s+)?[a-zA-Z_][a-zA-Z0-9_]*\s*:\s*"
-    r"(?:\[\s*)?(?:(?:core::sync::atomic|atomic)::)?Atomic(?:Bool|U8|I8|U16|I16|U32|I32|U64|I64|Usize|Isize|Ptr)\b"
+    r"(?m)^[ \t]*(?:(?P<vis>pub(?:\([^)]*\))?)\s+)?(?:(?P<static>static)\s+)?"
+    r"(?P<name>[a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*"
+    r"(?:\[\s*)?(?:(?:core::sync::atomic|atomic)::)?Atomic"
+    r"(?:Bool|U8|I8|U16|I16|U32|I32|U64|I64|Usize|Isize|Ptr)\b(?!\s*::)"
 )
+ATOMIC_TAG_RE = re.compile(
+    r"//\s*ATOMIC\("
+    r"(?P<cls>abi|lock|stat|protocol\((?P<proto>[^()]+)\)|debt\((?P<debt>[^()]+)\))"
+    r"\)\s*:\s*(?P<reason>\S.*)$"
+)
+ATOMIC_ABI_ALLOWED_FILES = frozenset(
+    {
+        "kernel/hal/dispatch.rs",
+        "kernel/kd/variables.rs",
+        "kernel/po/mod.rs",
+    }
+)
+SEQCST_RE = re.compile(r"\bOrdering::SeqCst\b")
+SEQCST_PARTNER_RE = re.compile(
+    r"//.*\b(?:pairs with|full-barrier ABI|Dekker|barrier contract)\b",
+    re.IGNORECASE,
+)
+MD_HEADING_RE = re.compile(r"(?m)^#{1,6}\s+(.+?)\s*$")
 PER_CONTRACT_RE = re.compile(r"per the contract", re.IGNORECASE)
 PROVENANCE_RE = re.compile(r"\b(?:expose|with_exposed|without)_provenance(?:_mut)?\b")
 REVIEW_ID_TAG_RE = re.compile(
@@ -578,7 +606,15 @@ def measure_metrics(
         c["dot_body"] += len(re.findall(r"\.body\(\)", code))
         c["provenance"] += len(PROVENANCE_RE.findall(code))
         c["ignored_user_params"] += len(IGNORED_USER_PARAM_RE.findall(code))
-        c["atomics"] += len(ATOMIC_DECL_RE.findall(code))
+        raw_lines = prod_raw.splitlines()
+        atomic_matches = list(ATOMIC_DECL_RE.finditer(code))
+        c["atomics"] += len(atomic_matches)
+        for am in atomic_matches:
+            ln0 = code[: am.start()].count("\n")
+            tag = _find_atomic_tag(raw_lines, ln0)
+            if tag is not None and tag.group("debt") is not None:
+                c["atomics_debt"] += 1
+        c["seq_cst"] += len(SEQCST_RE.findall(code))
 
         fn_defs = list(iter_fn_defs(code))
         for idx_fn, (m, args, brace, body_end) in enumerate(fn_defs):
@@ -1098,6 +1134,157 @@ def check_s1_shape(repo: pathlib.Path, ratchet: dict) -> list[str]:
     return errors
 
 
+def _leading_header_lines(raw_lines: list[str], def_lineno: int) -> list[str]:
+    """Collect contiguous comment (`//`, `///`) and `#[...]` attribute lines directly above `def_lineno`."""
+    header: list[str] = []
+    k = def_lineno - 1
+    attr_depth = 0
+    while k >= 0:
+        s = raw_lines[k].strip()
+        if attr_depth > 0:
+            header.append(s)
+            attr_depth += s.count("]") - s.count("[")
+            if attr_depth <= 0:
+                attr_depth = 0
+            k -= 1
+            continue
+        if s.startswith("//"):
+            header.append(s)
+            k -= 1
+            continue
+        if s.startswith("#["):
+            header.append(s)
+            k -= 1
+            continue
+        if s.endswith("]"):
+            header.append(s)
+            attr_depth = s.count("]") - s.count("[")
+            k -= 1
+            continue
+        break
+    return header
+
+
+def _find_atomic_tag(raw_lines: list[str], def_lineno: int) -> re.Match[str] | None:
+    """Return the `// ATOMIC(...):` tag match in the contiguous header directly above `def_lineno`."""
+    for line in _leading_header_lines(raw_lines, def_lineno):
+        m = ATOMIC_TAG_RE.search(line)
+        if m is not None:
+            return m
+    return None
+
+
+def _locking_headings(repo: pathlib.Path) -> set[str] | None:
+    """Return the set of Markdown headings in `doc/LOCKING.md`, or `None` if missing."""
+    locking_md = repo / "doc" / "LOCKING.md"
+    if not locking_md.exists():
+        return None
+    return {m.group(1).strip() for m in MD_HEADING_RE.finditer(locking_md.read_text(encoding="utf-8"))}
+
+
+def _is_write_only_static(code: str, name: str, decl_pos: int) -> bool:
+    """Return True if every non-declaration use of `name` in `code` is a write-only statement."""
+    write_stmt_re = re.compile(
+        rf"^(?:let\s+_\s*=\s*)?{re.escape(name)}\s*(?:\[[^\]]*\]\s*)?\.\s*"
+        r"(?:store|fetch_add|fetch_sub|fetch_or|fetch_and|fetch_xor|fetch_max|fetch_min)\s*\(.*\)\s*;\s*$",
+        re.DOTALL,
+    )
+    name_re = re.compile(rf"\b{re.escape(name)}\b")
+    for u in name_re.finditer(code):
+        if u.start() == decl_pos:
+            continue
+        start = u.start()
+        while start > 0 and code[start - 1] not in ";{}":
+            start -= 1
+        end = u.end()
+        while end < len(code) and code[end] not in ";}":
+            end += 1
+        if end < len(code) and code[end] == ";":
+            end += 1
+        stmt = code[start:end].strip()
+        if not write_stmt_re.match(stmt):
+            return False
+    return True
+
+
+def check_atomics(repo: pathlib.Path) -> list[str]:
+    """Enforce `doc/LOCKING.md` Atomics Rule: tags, protocol headings, ABI scope, zero write-only statics, and SeqCst partner comments."""
+    errors: list[str] = []
+    kernel_dir = repo / "kernel"
+    if not kernel_dir.exists():
+        return errors
+
+    headings = _locking_headings(repo)
+
+    for path in sorted(kernel_dir.rglob("*.rs")):
+        rel_str = path.relative_to(repo).as_posix()
+        if is_selftest_file(rel_str):
+            continue
+        raw = path.read_text(encoding="utf-8")
+        full_code = strip_comments_and_strings(raw)
+        spans = find_cfg_test_spans(raw, full_code)
+        code = mask_spans(full_code, spans)
+        prod_raw = mask_spans(raw, spans)
+        raw_lines = prod_raw.splitlines()
+
+        for m in ATOMIC_DECL_RE.finditer(code):
+            ln0 = code[: m.start()].count("\n")
+            lineno = ln0 + 1
+            name = m.group("name")
+            is_static = bool(m.group("static"))
+            is_pub = bool(m.group("vis"))
+            header = _leading_header_lines(raw_lines, ln0)
+            tag = _find_atomic_tag(raw_lines, ln0)
+            if tag is None:
+                errors.append(
+                    f"atomic-tag: `{rel_str}:{lineno}` declaration `{name}` lacks an "
+                    "`// ATOMIC(abi|lock|protocol(<Heading>)|stat|debt(<target>)): <reason>` tag"
+                )
+            else:
+                cls = tag.group("cls")
+                if cls == "abi":
+                    is_no_mangle = any("no_mangle" in h for h in header)
+                    if not (
+                        rel_str.startswith("kernel/arch/")
+                        or rel_str in ATOMIC_ABI_ALLOWED_FILES
+                        or (is_static and (is_pub or is_no_mangle))
+                    ):
+                        errors.append(
+                            f"atomic-abi: `{rel_str}:{lineno}` `{name}` uses `ATOMIC(abi)` "
+                            "outside allowed ABI paths/exports"
+                        )
+                elif tag.group("proto") is not None:
+                    proto_heading = tag.group("proto").strip()
+                    if headings is None:
+                        errors.append(
+                            f"atomic-protocol: `{rel_str}:{lineno}` `{name}` references "
+                            f"`protocol({proto_heading})` but `doc/LOCKING.md` is missing"
+                        )
+                    elif proto_heading not in headings:
+                        errors.append(
+                            f"atomic-protocol: `{rel_str}:{lineno}` `{name}` references unknown "
+                            f"`doc/LOCKING.md` heading `{proto_heading}`"
+                        )
+            if is_static and not is_pub:
+                if _is_write_only_static(code, name, m.start("name")):
+                    errors.append(
+                        f"atomic-write-only: `{rel_str}:{lineno}` private static `{name}` "
+                        "is never read in production code (delete or gate behind selftest)"
+                    )
+
+        for sm in SEQCST_RE.finditer(code):
+            ln0 = code[: sm.start()].count("\n")
+            lo = max(0, ln0 - 6)
+            window = raw_lines[lo : ln0 + 1]
+            if not any(SEQCST_PARTNER_RE.search(line) for line in window):
+                errors.append(
+                    f"atomic-seqcst: `{rel_str}:{ln0 + 1}` `Ordering::SeqCst` lacks a nearby "
+                    "comment naming its partner (`pairs with ...` or `full-barrier ABI`)"
+                )
+
+    return errors
+
+
 def format_tcb_manifest(tcb_files: set[str]) -> str:
     """Render `tools/unsafe_tcb.txt` from current measurements."""
     lines = [
@@ -1195,6 +1382,7 @@ def run_all_checks(
     errors.extend(check_review_id_tags(repo))
     errors.extend(check_transmute_extern_fn(repo, ratchet))
     errors.extend(check_s1_shape(repo, ratchet))
+    errors.extend(check_atomics(repo))
     return errors, notes
 
 

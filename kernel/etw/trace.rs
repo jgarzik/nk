@@ -242,7 +242,9 @@ static TRACE_STATE: PushLock<TraceState> = PushLock::ranked(
     crate::ex::pushlock::PassiveRank::EtwState,
     TraceState::new(),
 );
+// ATOMIC(stat): monotonic ETW consumer ID generator
 static NEXT_CONSUMER_ID: AtomicU64 = AtomicU64::new(1);
+// ATOMIC(stat): monotonic ETW provider registration ID generator
 static NEXT_REG_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Delete procedure for `ETW_REG_TYPE`: removes the provider registration.

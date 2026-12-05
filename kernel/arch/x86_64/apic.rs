@@ -60,10 +60,13 @@ const APIC_BASE_X2APIC: u64 = 1 << 10;
 const MSR_X2APIC_SELF_IPI: u32 = 0x83F;
 
 /// Whether this machine's processors run in x2APIC mode.
+// ATOMIC(debt(BootOnce)): x2APIC mode flag set once during APIC init
 static X2APIC: AtomicBool = AtomicBool::new(false);
 /// The APIC timer's counts per second, at the divisor NK uses.
+// ATOMIC(debt(BootOnce)): calibrated APIC timer frequency set once at boot
 static TIMER_HZ: AtomicU64 = AtomicU64::new(0);
 /// Address of the memory-mapped registers, in the direct map.
+// ATOMIC(debt(BootOnce)): xAPIC MMIO direct-map base set once at boot
 static MMIO: AtomicU64 = AtomicU64::new(0);
 
 fn rdmsr(msr: u32) -> u64 {

@@ -2834,6 +2834,7 @@ pub fn is_registered(index: u32) -> bool {
 /// Per-service one-shot bitmap so repeated Ring 3 calls to an unimplemented
 /// NT service cannot flood the serial console.
 const UNIMPL_LOG_WORDS: usize = SERVICE_COUNT.div_ceil(64);
+// ATOMIC(stat): once-per-service-number bitmask deduplicating unimplemented syscall logs
 static UNIMPL_LOGGED: [core::sync::atomic::AtomicU64; UNIMPL_LOG_WORDS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; UNIMPL_LOG_WORDS];
 

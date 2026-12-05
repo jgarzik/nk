@@ -56,8 +56,10 @@ pub enum Resident {
     NoIo = 2,
 }
 
+// ATOMIC(protocol(Lock-Free Publication and Claims)): monotonic cache-slot allocator cursor
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// The physical address of each table of entries made for the region.
+// ATOMIC(protocol(Lock-Free Publication and Claims)): cache page-table physical addresses published via CAS
 static TABLES: [AtomicU64; MAX_SLOTS / SLOTS_PER_TABLE] =
     [const { AtomicU64::new(0) }; MAX_SLOTS / SLOTS_PER_TABLE];
 /// The subsection each slot maps, or null.

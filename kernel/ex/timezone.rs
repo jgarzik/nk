@@ -18,6 +18,7 @@ const TIME_ZONE: &str = "Machine\\System\\CurrentControlSet\\Control\\TimeZoneIn
 const TICKS_PER_MINUTE: i64 = 600_000_000;
 
 /// Active time-zone bias in 100 ns units (`LocalTime = SystemTime - BIAS`).
+// ATOMIC(stat): system time-zone bias updated by NtSetSystemInformation
 static BIAS_100NS: AtomicI64 = AtomicI64::new(0);
 
 fn read_bias_minutes(name: &str) -> Option<i32> {

@@ -65,6 +65,44 @@ pub mod testhooks {
 
     #[inline(always)]
     pub fn record_fbcon_attached(_base_addr: usize, _total_pixels: usize) {}
+
+    #[inline(always)]
+    pub fn note_table_frame() {}
+
+    #[inline(always)]
+    pub fn note_absent_lookup() {}
+
+    #[inline(always)]
+    pub fn note_mup_calls(_addr: usize) {}
+
+    pub struct UncountedTransition;
+
+    impl UncountedTransition {
+        #[inline(always)]
+        pub fn begin(_uncounted: bool) -> Self {
+            Self
+        }
+    }
+
+    #[inline(always)]
+    pub fn note_thread_created(_counted: bool) {}
+
+    #[inline(always)]
+    pub fn note_thread_stack_freed(_counted: bool, _decrement_counted_thread: bool) {}
+
+    #[inline(always)]
+    pub fn note_counted_thread_buried() {}
+
+    #[inline(always)]
+    pub fn note_uncounted_thread_deleted() {}
+
+    #[inline(always)]
+    pub fn on_resumed_breakpoint() -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub fn record_handler_fp_state(_state: u64) {}
 }
 #[cfg(not(feature = "selftest"))]
 mod test {
@@ -84,6 +122,7 @@ pub(crate) use nk_pod::impl_pod_struct;
 
 /// True when the kernel is running in OS boot mode (`--no-default-features` or
 /// `boot=os` on the kernel command line), rather than the boot self-test runner.
+// ATOMIC(debt(BootOnce)): OS-boot mode flag set once at kernel entry
 static OS_BOOT: AtomicBool = AtomicBool::new(false);
 
 pub fn os_boot_active() -> bool {

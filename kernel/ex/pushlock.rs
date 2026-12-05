@@ -260,6 +260,7 @@ fn is_passive_held(id: usize) -> bool {
 /// when the outermost guard drops.
 pub struct RankedMutex {
     mutant: UnsafeCell<MaybeUninit<KMUTANT>>,
+    // ATOMIC(lock): one-shot initialization gate for static PushLock wrapper
     initialized: core::sync::atomic::AtomicBool,
     rank: PassiveRank,
 }
@@ -372,6 +373,7 @@ impl Drop for RankedMutexGuard<'_> {
 /// `Thread::held_passive_ranks` at a mandatory [`PassiveRank`].
 pub struct RankedGuardedMutex {
     mutex: UnsafeCell<MaybeUninit<FAST_MUTEX>>,
+    // ATOMIC(lock): one-shot initialization gate for static PushLock wrapper
     initialized: core::sync::atomic::AtomicBool,
     rank: PassiveRank,
 }
@@ -1409,7 +1411,7 @@ pub unsafe extern "C" fn ExUnblockOnAddressPushLockEx(lock: *mut EX_PUSH_LOCK, f
         return;
     }
     // Fast path matching Windows `ntoskrnl!ExUnblockOnAddressPushLockEx`:
-    // full fence + check `*lock == 0`.
+    // SeqCst: pairs with `ExBlockOnAddressPushLock`'s Dekker fence before `*address` read.
     core::sync::atomic::fence(Ordering::SeqCst);
     // SAFETY: `lock` is live per contract.
     if unsafe { word(lock) }.load(Ordering::Acquire) == 0 {

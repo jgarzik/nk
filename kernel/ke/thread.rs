@@ -49,9 +49,7 @@ use super::{Rank, SpinLock, irql, pcr};
 use crate::arch;
 use crate::mm::{self, stack::Stack};
 use crate::ob;
-use core::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
-};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use nk_ke::sched::{self, Leaving};
 use nk_ke::{ListEntry, QUANTUM_TICKS, ReadyQueues, WaitRegister};
 use nk_ntabi::interrupt::GROUP_AFFINITY;
@@ -111,6 +109,7 @@ pub struct Thread {
     tid_alert_event: KEVENT,
     /// Active `KQUEUE` currently counting this thread toward `CurrentCount`,
     /// or null when not associated with a queue (`ke::queue`).
+    // ATOMIC(debt(QUEUE_ATTACH_LOCK)): active KQUEUE pointer written under QUEUE_ATTACH_LOCK
     queue: AtomicPtr<nk_ntabi::ke::KQUEUE>,
     /// Link in `(*queue).ThreadListHead`, guarded by `queue`'s `ObjectLock` so
     /// `KeRundownQueue` can detach every active thread cleanly.
@@ -119,6 +118,7 @@ pub struct Thread {
     thread_name: crate::ex::pushlock::PushLock<alloc::vec::Vec<u16>>,
     /// Interrupt-time timestamp when this thread was last enqueued on a ready
     /// queue, used for anti-starvation aging boosts.
+    // ATOMIC(debt(Rank::Ready)): enqueue timestamp used for starvation aging
     ready_since: AtomicU64,
     /// Per-thread stack of ranked passive `PushLock`s currently held by this
     /// thread (unconditionally checked in all builds).
@@ -143,15 +143,20 @@ pub struct Thread {
     irp_lock: SpinLock<()>,
     /// The processor whose ready queue the thread is on, plus one; zero
     /// while it is on none. Written under that queue's lock.
+    // ATOMIC(protocol(Lock-Free Context Switch)): ready-queue CPU+1 Dekker pair with thread priority
     queued_on: AtomicU32,
     /// Initial-suspend count (`CREATE_SUSPENDED` / `NtResumeThread`).
+    // ATOMIC(debt(ObjectLock)): initial thread suspend count
     suspend_count: AtomicU32,
     /// Recorded thread exit status (`STATUS_PENDING` until termination).
+    // ATOMIC(debt(ObjectLock)): recorded thread exit status
     exit_status: AtomicU32,
     /// Per-thread display/system execution state (`NtSetThreadExecutionState`),
     /// initialized to `ES_CONTINUOUS` (`0x8000_0000`).
+    // ATOMIC(stat): NtSetThreadExecutionState per-thread hint flags
     execution_state: AtomicU32,
     /// Still on its stack, though already marked as not running.
+    // ATOMIC(protocol(Lock-Free Context Switch)): stack-in-use flag cleared by next thread after switch
     swap_busy: AtomicBool,
     /// A processor's idle thread: never queued.
     idle: bool,
@@ -162,6 +167,7 @@ pub struct Thread {
     /// Accessed exclusively on the thread's owner CPU with interrupts masked.
     quantum: nk_ke::OwnerCell<u8, CurrentThread>,
     /// The priority it is queued at. That queue's lock.
+    // ATOMIC(debt(Rank::Ready)): queued priority guarded by ready queue lock
     queued_at: AtomicU8,
     segments_in_use: u8,
     stranded_count: u8,
@@ -170,17 +176,22 @@ pub struct Thread {
     force_iret: bool,
     /// Set by `NtTerminateProcess` / `NtTerminateThread` so this thread exits
     /// cleanly at its next syscall/interrupt boundary without leaking kernel state.
+    // ATOMIC(protocol(Lock-Free Context Switch)): cross-CPU termination latch checked on trap/wait boundaries
     terminating: AtomicBool,
     /// Set by `NtSetInformationThread(ThreadHideFromDebugger)`.
+    // ATOMIC(stat): ThreadHideFromDebugger boolean flag
     hide_from_debugger: AtomicBool,
     /// Set once `publish_cid` has inserted this thread into `PspCidTable`.
+    // ATOMIC(debt(ObjectLock)): one-shot CID table publication flag
     cid_published: AtomicBool,
     /// Owning `ex::tp::WorkerFactory` reference (raw `ObRef::into_typed_raw`)
     /// when this thread was spawned by a worker factory, or sentinel `1` once
     /// `ps::user::notify_thread_exit` has run.
+    // ATOMIC(debt(ObjectLock)): owning WorkerFactory pointer/sentinel
     worker_factory: AtomicPtr<core::ffi::c_void>,
     /// Start lifecycle state for unstarted threads (`0` = unstarted, `1` = started,
     /// `2` = discarded) so `begin` and `discard` are mutually exclusive.
+    // ATOMIC(debt(ObjectLock)): unstarted thread start/abort claim word
     start_claimed: AtomicU8,
     /// Per-thread LIFO stack of `APC_LEVEL` `ke::irql::Raised` guards (such as
     /// `FastMutexGuard`), which remain thread-affine across CPU migration.
@@ -271,13 +282,17 @@ impl ReadyState {
 /// One processor's dispatcher state.
 pub struct Dispatcher {
     ready: SpinLock<ReadyState>,
+    // ATOMIC(protocol(Lock-Free Context Switch)): per-CPU idle thread pointer published at CPU init
     idle: AtomicPtr<Thread>,
     /// The thread this processor just switched away from, until the
     /// thread it switched to has cleaned up after it.
+    // ATOMIC(protocol(Lock-Free Context Switch)): departing thread retired by successor in after_switch
     previous: AtomicPtr<Thread>,
     /// Switches made here.
+    // ATOMIC(stat): per-CPU context-switch diagnostic counter
     switches: AtomicU64,
     /// Something happened that may call for a different thread here.
+    // ATOMIC(protocol(Lock-Free Context Switch)): cross-CPU preemption request latch paired with reschedule
     switch_wanted: AtomicBool,
     /// Clock ticks since the last ready-queue anti-starvation scan.
     age_ticks: nk_ke::OwnerCell<u32, super::percpu::ThisCpu>,
@@ -299,48 +314,10 @@ impl Dispatcher {
     }
 }
 
-/// Threads that exist, idle threads and the executive's worker threads
-/// not counted.
-static THREADS: AtomicU32 = AtomicU32::new(0);
-/// Live uncounted worker thread objects (for leak-check accounting).
-static UNCOUNTED_OBJECTS: AtomicUsize = AtomicUsize::new(0);
-/// Live uncounted worker thread stacks (for leak-check accounting).
-static UNCOUNTED_STACKS: AtomicUsize = AtomicUsize::new(0);
-/// Transitions of uncounted worker threads currently in progress (allocating
-/// or freeing stack/TCB) and monotonic transition epoch so `selftest::resources`
-/// never takes a torn snapshot while a dynamic worker spawns or retires.
-static UNCOUNTED_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-static UNCOUNTED_GEN: AtomicU64 = AtomicU64::new(0);
-
 #[cfg(feature = "selftest")]
 /// `(epoch, in_flight)` for uncounted worker thread lifecycle transitions.
 pub fn uncounted_state() -> (u64, usize) {
-    let in_flight = UNCOUNTED_IN_FLIGHT.load(Ordering::SeqCst);
-    let epoch = UNCOUNTED_GEN.load(Ordering::SeqCst);
-    (epoch, in_flight)
-}
-
-/// Guards an uncounted worker thread's allocation or teardown so leak checks
-/// retry instead of observing intermediate pool/frame states.
-struct UncountedTransition(bool);
-
-impl UncountedTransition {
-    fn begin(uncounted: bool) -> Self {
-        if uncounted {
-            UNCOUNTED_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
-            UNCOUNTED_GEN.fetch_add(1, Ordering::SeqCst);
-        }
-        Self(uncounted)
-    }
-}
-
-impl Drop for UncountedTransition {
-    fn drop(&mut self) {
-        if self.0 {
-            UNCOUNTED_GEN.fetch_add(1, Ordering::SeqCst);
-            UNCOUNTED_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
+    crate::testhooks::uncounted_state()
 }
 
 #[cfg(feature = "selftest")]
@@ -349,7 +326,7 @@ impl Drop for UncountedTransition {
 /// ([`create_uncounted`]): a test waits for this to fall back to what it
 /// was, once the threads it made have ended.
 pub fn count() -> u32 {
-    THREADS.load(Ordering::Acquire)
+    crate::testhooks::thread_count()
 }
 
 #[cfg(feature = "selftest")]
@@ -357,10 +334,9 @@ pub fn count() -> u32 {
 /// uncounted worker threads (`create_uncounted`), so leak checks around
 /// test groups do not mistake dynamic worker scaling for a leak.
 pub fn uncounted_storage() -> (usize, usize, u64) {
-    let blocks = UNCOUNTED_OBJECTS.load(Ordering::Acquire);
+    let (blocks, stacks) = crate::testhooks::uncounted_counts();
     let block_bytes =
         (nk_ntabi::ob::OBJECT_BODY + size_of::<Thread>()).next_multiple_of(align_of::<u16>());
-    let stacks = UNCOUNTED_STACKS.load(Ordering::Acquire);
     (
         blocks,
         blocks * block_bytes,
@@ -396,6 +372,7 @@ unsafe fn priority_of<'a>(thread: *mut Thread) -> &'a AtomicU8 {
 /// `thread` is a live thread.
 unsafe fn priority(thread: *mut Thread) -> u8 {
     // SAFETY: per the contract.
+    // SeqCst: pairs with `apply_priority`'s store(priority)/load(queued_on) Dekker.
     unsafe { priority_of(thread) }.load(Ordering::SeqCst)
 }
 
@@ -431,6 +408,7 @@ unsafe fn enqueue(
 ) -> u8 {
     // SAFETY: per the contract.
     unsafe {
+        // SeqCst: pairs with `apply_priority`'s store(priority)/load(queued_on) Dekker.
         (*thread)
             .queued_on
             .store(processor as u32 + 1, Ordering::SeqCst);
@@ -453,6 +431,7 @@ unsafe fn dequeue(ready: &mut ReadyQueues, floor: u8) -> Option<*mut Thread> {
     unsafe {
         let (link, _) = ready.take(floor)?;
         let thread = thread_of(link);
+        // SeqCst: pairs with `apply_priority`'s load(queued_on) Dekker check.
         (*thread).queued_on.store(0, Ordering::SeqCst);
         Some(thread)
     }
@@ -965,6 +944,7 @@ pub fn init_cpu(stack: Stack) -> Result<(), &'static str> {
 }
 
 /// The next ideal processor to hand out: threads are spread in turn.
+// ATOMIC(stat): round-robin ideal-processor counter
 static NEXT_IDEAL: AtomicU32 = AtomicU32::new(0);
 
 /// Every processor: the affinity of a thread that may run anywhere.
@@ -1259,9 +1239,7 @@ pub unsafe fn request_terminate(target: *mut Thread, status: nk_ntabi::status::N
         // returns true immediately (e.g. `win32kfull!xxxRealSleepThread`).
         core::sync::atomic::AtomicU32::from_ptr(field::<u32>(target, layout::CROSS_THREAD_FLAGS))
             .fetch_or(1, Ordering::AcqRel);
-        // Full fence pairing with `wait_objects_as` (`register.begin()` ->
-        // `fence(SeqCst)` -> `is_terminating`) so a concurrent waiter cannot
-        // miss termination and sleep indefinitely.
+        // SeqCst: pairs with `wait_objects_as` (`register.begin()` -> `fence(SeqCst)` -> `is_terminating`) Dekker.
         core::sync::atomic::fence(Ordering::SeqCst);
         let state_atom = AtomicU8::from_ptr(field(target, layout::STATE));
         let st = state_atom.load(Ordering::Acquire);
@@ -1731,11 +1709,7 @@ pub unsafe fn discard(thread: *mut Thread) {
         let counted = (*thread).counted;
         mm::stack::free((*thread).stack);
         ob::object::dereference(thread.cast());
-        if counted {
-            THREADS.fetch_sub(1, Ordering::AcqRel);
-        } else {
-            UNCOUNTED_STACKS.fetch_sub(1, Ordering::AcqRel);
-        }
+        crate::testhooks::note_thread_stack_freed(counted, true);
     }
 }
 
@@ -1755,7 +1729,7 @@ fn new_thread(
     // The ideal processor: the next in turn among those allowed.
     let turn = NEXT_IDEAL.fetch_add(1, Ordering::Relaxed);
     let ideal = sched::ideal_processor(allowed, turn).unwrap_or(0);
-    let _transition = UncountedTransition::begin(!counted);
+    let _transition = crate::testhooks::UncountedTransition::begin(!counted);
     let stack = mm::stack::alloc().ok_or("no memory for a thread's stack")?;
     let Some(thread) = allocate(stack, thread_priority, layout::state::INITIALIZED) else {
         // SAFETY: kernel stack is no longer in use by any thread or CPU.
@@ -1774,12 +1748,7 @@ fn new_thread(
         field::<u64>(thread, layout::KERNEL_STACK).write(arch::new_context(stack.top, start));
         (&raw mut (*thread).counted).write(counted);
     }
-    if counted {
-        THREADS.fetch_add(1, Ordering::AcqRel);
-    } else {
-        UNCOUNTED_OBJECTS.fetch_add(1, Ordering::AcqRel);
-        UNCOUNTED_STACKS.fetch_add(1, Ordering::AcqRel);
-    }
+    crate::testhooks::note_thread_created(counted);
     Ok(thread)
 }
 
@@ -1885,6 +1854,7 @@ fn steal() -> Option<*mut Thread> {
             };
             ready.queues.remove(link, level);
             let thread = thread_of(link);
+            // SeqCst: pairs with `apply_priority`'s load(queued_on) Dekker check.
             (*thread).queued_on.store(0, Ordering::SeqCst);
             next_processor(thread).store(me as u32, Ordering::Release);
             return Some(thread);
@@ -2133,6 +2103,7 @@ fn dispatch(leaving: Leaving) {
                     AtomicU8::from_ptr(field(me, layout::PRIORITY_DECREMENT))
                         .store(next_dec, Ordering::Release);
                     if next != cur {
+                        // SeqCst: pairs with `enqueue`'s store(queued_on)/load(priority) Dekker.
                         priority_of(me).store(next, Ordering::SeqCst);
                     }
                 }
@@ -2374,11 +2345,9 @@ fn after_switch() {
             );
             super::mutex::check_none_held(previous);
             let counted = (*previous).counted;
-            let _transition = UncountedTransition::begin(!counted);
+            let _transition = crate::testhooks::UncountedTransition::begin(!counted);
             mm::stack::free((*previous).stack);
-            if !counted {
-                UNCOUNTED_STACKS.fetch_sub(1, Ordering::AcqRel);
-            }
+            crate::testhooks::note_thread_stack_freed(counted, false);
             let (segments, stranded) = ((*previous).segments, (*previous).stranded);
             let in_use = usize::from((*previous).segments_in_use);
             let left = usize::from((*previous).stranded_count);
@@ -2398,7 +2367,7 @@ fn after_switch() {
                 let woken = super::object::satisfy(header);
                 let buried = ob::object::dereference_unless_last(previous.cast());
                 if buried && counted {
-                    THREADS.fetch_sub(1, Ordering::AcqRel);
+                    crate::testhooks::note_counted_thread_buried();
                 }
                 (woken, buried)
             };
@@ -2409,7 +2378,7 @@ fn after_switch() {
                 // back, for whoever waits for the count to fall.
                 ob::object::dereference(previous.cast());
                 if counted {
-                    THREADS.fetch_sub(1, Ordering::AcqRel);
+                    crate::testhooks::note_counted_thread_buried();
                 }
             }
         } else {
@@ -2442,7 +2411,7 @@ pub unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
         }
         core::ptr::drop_in_place(&raw mut (*thread).thread_name);
         if !(*thread).counted && !(*thread).idle {
-            UNCOUNTED_OBJECTS.fetch_sub(1, Ordering::AcqRel);
+            crate::testhooks::note_uncounted_thread_deleted();
         }
     }
 }
@@ -2829,13 +2798,14 @@ unsafe fn apply_priority(thread: *mut Thread, old: u8, new: u8) {
     }
     // SAFETY: per the contract throughout.
     unsafe {
+        // SeqCst: pairs with `enqueue`'s store(queued_on)/load(priority) Dekker.
         priority_of(thread).store(new, Ordering::SeqCst);
         let on = (*thread).queued_on.load(Ordering::SeqCst);
         if on != 0 {
             let there = on as usize - 1;
             if let Some(dispatcher) = arch::percpu_of(there).map(|p| p.dispatcher()) {
                 let mut ready = dispatcher.ready.lock();
-                // Unless that processor took it off meanwhile.
+                // SeqCst: pairs with `dequeue`/`steal` clearing `queued_on` under `ready`.
                 if (*thread).queued_on.load(Ordering::SeqCst) == on {
                     let level = (*thread).queued_at.load(Ordering::Relaxed);
                     if level != new {

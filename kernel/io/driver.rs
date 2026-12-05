@@ -674,6 +674,7 @@ pub fn builtin_in(
 }
 
 /// Monotonic counter for anonymous `IoCreateDriver` names (`\Driver\00000001`).
+// ATOMIC(stat): monotonic counter for anonymous IoCreateDriver names
 static ANON_DRIVER_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
 /// [`IoCreateDriver`](https://learn.microsoft.com/en-us/windows-hardware/drivers/):

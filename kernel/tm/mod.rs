@@ -76,11 +76,14 @@ pub(super) fn open_log_file(
 pub struct TransactionManager {
     pub guid: GUID,
     pub volatile: bool,
+    // ATOMIC(stat): KTM transaction manager virtual clock counter
     pub virtual_clock: AtomicI64,
+    // ATOMIC(debt(TmLog)): WAL append offset serialized by log_lock
     pub log_offset: AtomicU64,
     /// Number of in-flight / unforgotten persisted enlistments (both newly
     /// created and drained into `TmRecoverResourceManager`) pinning the WAL
     /// against premature compaction in [`maybe_compact_log`].
+    // ATOMIC(lock): pin count preventing premature WAL truncation while enlistments recover
     pub persisted_pins: AtomicUsize,
     pub log_file_name: Vec<u16>,
     /// Private kernel-table handle to the WAL file, authorized at TM creation.
@@ -193,11 +196,15 @@ pub struct Enlistment {
     pub(super) tx_guid: GUID,
     rm: object::ObRef<ResourceManager>,
     tx: Option<object::ObRef<Transaction>>,
+    // ATOMIC(stat): monotonic KTM enlistment ID
     id: AtomicU64,
     pub(super) notification_mask: u32,
     pub(super) create_options: u32,
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): enlistment key pointer published/cleared atomically
     pub(super) enlistment_key: AtomicUsize,
+    // ATOMIC(lock): KTM enlistment key reference count
     pub(super) key_refs: AtomicU32,
+    // ATOMIC(debt(TmLog)): WAL persistence flag guarded by log_lock
     pub(super) persisted: AtomicBool,
     /// Stored outcome & virtual clock for WAL-recovered enlistments (`tx.is_none()`),
     /// so `TmRequestOutcomeEnlistment` / `NtRecoverEnlistment` never dereference

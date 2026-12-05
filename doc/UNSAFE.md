@@ -119,5 +119,8 @@ points to the design document that holds the mechanism.
       `tools/unsafe_audit_gate.py` (`make unsafe-check`).
 
 Atomics follow a thirteenth rule in [`doc/LOCKING.md`](LOCKING.md#atomics-rule):
-every `Atomic*` field or static is justified by an explicit category (`abi`,
-`lock`, `protocol`, or `stat`), with ordering stated against its lock or peer.
+every production `Atomic*` field or static declaration carries an
+`// ATOMIC(abi | lock | protocol(<Heading>) | stat | debt(<target>)):` tag,
+`SeqCst` sites state their Dekker partner or full-barrier ABI contract, and
+`tools/unsafe_audit_gate.py` enforces tags, zero write-only statics, and the
+`atomics` / `atomics_debt` / `seq_cst` ratchets.

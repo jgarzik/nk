@@ -106,6 +106,7 @@ pub struct ImageControlArea {
 pub struct Section {
     ca: *mut ControlArea,
     ica: *mut ImageControlArea,
+    // ATOMIC(debt(Rank::Pfn)): section byte size duplicated beside ControlArea/Section
     size: AtomicU64,
     ext: Option<alloc::boxed::Box<super::view::UserSection>>,
 }

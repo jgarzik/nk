@@ -24,6 +24,7 @@ const LOCK_QUEUE_IO_CANCEL_LOCK: usize = 7;
 /// Pre-allocated system queued spin locks indexed by `KSPIN_LOCK_QUEUE_NUMBER`.
 /// Driver-kind locks (acquired here, released there, like `io::irp::CANCEL_LOCK`),
 /// not ranked `ke::SpinLock`s.
+// ATOMIC(lock): Windows KeAcquireInStackQueuedSpinLock global lock slots
 static QUEUED_LOCKS: [AtomicBool; LOCK_QUEUE_MAX] =
     [const { AtomicBool::new(false) }; LOCK_QUEUE_MAX];
 

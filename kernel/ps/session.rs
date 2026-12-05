@@ -38,10 +38,12 @@ pub struct Session {
     /// Total live references: `1` owned by [`SESSIONS`] while member processes
     /// exist (permanently for Session 0), plus `1` per active [`SessionRef`].
     /// `Session` and its `pdpt` are freed only when this count reaches `0`.
+    // ATOMIC(lock): Session object lifetime reference count
     reference_count: AtomicU32,
     pub flags: u32,
     /// Exact `_MM_SESSION_SPACE.SessionId` offset (8).
     pub session_id: u32,
+    // ATOMIC(debt(ps::SESSIONS)): member process count mutated under SESSIONS lock
     process_refs: AtomicU32,
     /// Physical address of this session's PDPT frame (installed at x86-64
     /// PML4 slot 498 for every process in this session).
@@ -53,6 +55,7 @@ pub struct Session {
     pub shadow_tables: PushLock<[Option<Arc<ShadowTable>>; 2]>,
     /// Per-session registered Win32k callout routine (`PsEstablishWin32Callouts`),
     /// or `0` if none is established for this session.
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): per-session Win32k callout routine published atomically
     win32_callout: AtomicUsize,
     /// Per-session region-backed kernel heaps (`(heap_base, KernelHeap meta ptr)`).
     pub region_heaps: PushLock<Vec<(usize, usize)>>,
@@ -165,6 +168,7 @@ static SESSIONS: PushLock<Vec<(u32, usize)>> =
 /// Session ID of the active local interactive console session (Session 0
 /// initially; updated to Session 1 when interactive session boots or via
 /// `RtlSetActiveConsoleId`).
+// ATOMIC(stat): active console session ID
 static ACTIVE_CONSOLE_ID: AtomicU32 = AtomicU32::new(0);
 
 /// Return the active local console session ID.
@@ -370,6 +374,7 @@ pub(super) fn clear_all_win32_callouts_for_test() {
 /// Monotonic session-ID counter for `PROCESS_CREATE_FLAGS_CREATE_SESSION` and
 /// `SystemSessionCreate` (`0` for the first Session 0 leader, `1` for the first
 /// interactive user session, etc.).
+// ATOMIC(stat): monotonic session ID generator
 static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(0);
 
 /// Allocate the next session ID (`0`, `1`, `2`, ...) and advance

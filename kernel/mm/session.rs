@@ -665,6 +665,7 @@ unsafe impl Send for SystemView {}
 
 static SYSTEM_VIEWS: PushLock<Vec<SystemView>> =
     PushLock::ranked(crate::ex::pushlock::PassiveRank::SessionViews, Vec::new());
+// ATOMIC(stat): active system-view diagnostic counter
 static SYSTEM_VIEW_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Fast lock-free check whether any global system-space views are mapped.

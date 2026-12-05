@@ -44,10 +44,12 @@ impl Platform {
     }
 }
 
+// ATOMIC(debt(BootOnce)): Platform description pointer set once at boot
 static PLATFORM: AtomicPtr<Platform> = AtomicPtr::new(core::ptr::null_mut());
 
 /// The loader's hand-off block, which says where the firmware's tables
 /// are and which memory is firmware's.
+// ATOMIC(debt(BootOnce)): BootInfo handoff pointer set once at boot
 static BOOT: AtomicPtr<BootInfo> = AtomicPtr::new(core::ptr::null_mut());
 
 /// The loader's hand-off block, once [`init`] has it.

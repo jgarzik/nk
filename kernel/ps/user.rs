@@ -47,10 +47,12 @@ pub struct UserProcessState {
     pub image_info: SECTION_IMAGE_INFORMATION,
     pub image_path: Vec<u16>,
     pub cmd_line: Vec<u16>,
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): live user-thread count driving final process-exit teardown
     pub active_threads: AtomicU32,
     /// Latched once when final process-exit teardown (`finalize_process_exit`)
     /// runs in the last exiting thread's context (or the terminator when a
     /// process has zero threads).
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): one-shot latch guaranteeing single finalize_process_exit
     pub exit_finalized: AtomicBool,
     /// Authoritative thread-creation rundown gate: `create_thread` holds a
     /// [`crate::ex::rundown::RundownGuard`] while setting up and publishing a
@@ -62,18 +64,25 @@ pub struct UserProcessState {
     thread_rundown_done: ObRef<nk_ntabi::ke::KEVENT>,
     pub cookie: u32,
     /// `ProcessDefaultHardErrorMode` (class 12).
+    // ATOMIC(stat): ProcessDefaultHardErrorMode independent scalar
     pub default_hard_error_mode: AtomicU32,
     /// `ProcessPriorityClass` (class 18): low byte = Foreground, high byte = PriorityClass.
+    // ATOMIC(debt(Process)): ProcessPriorityClass duplicated beside Process.priority_class
     pub priority_class: AtomicU16,
     /// `ProcessBreakOnTermination` (class 29).
+    // ATOMIC(stat): ProcessBreakOnTermination independent scalar
     pub break_on_termination: AtomicU32,
     /// `ProcessExecuteFlags` (class 34; defaults to DEP enabled + permanent `0x0A`).
+    // ATOMIC(stat): ProcessExecuteFlags independent scalar
     pub execute_flags: AtomicU32,
     /// `ProcessConsoleHostProcess` (class 49 / `0x31`).
+    // ATOMIC(stat): ProcessConsoleHostProcess independent scalar
     pub console_host_process: AtomicU64,
     /// `ProcessRaiseUMExceptionOnInvalidHandleClose` (class 71).
+    // ATOMIC(stat): ProcessRaiseUMExceptionOnInvalidHandleClose independent scalar
     pub raise_on_invalid_handle_close: AtomicU32,
     /// `ProcessMitigationPolicy` (class 52): stored flags payload per policy enum.
+    // ATOMIC(stat): ProcessMitigationPolicy per-policy independent scalars
     pub mitigation_policies: [AtomicU64; MAX_MITIGATION_POLICIES],
 }
 
@@ -1213,6 +1222,7 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
     let Some(state) = (unsafe { super::process::user_state(proc_ptr) }) else {
         return;
     };
+    // SeqCst: pairs with `create_thread`'s `fetch_add` and `drain_thread_creation` rundown.
     let prev = state.active_threads.fetch_sub(1, Ordering::SeqCst);
     // SAFETY: `proc_ptr` is live.
     unsafe {

@@ -150,6 +150,7 @@ unsafe fn alertable_wait_begins(me: *mut thread::Thread, mode: i8) -> bool {
         AtomicU8::from_ptr(thread::object_field::<u8>(me, WAIT_MODE))
             .store(mode as u8, Ordering::Release);
         misc_flags(me).fetch_or(MISC_FLAG_ALERTABLE, Ordering::Release);
+        // SeqCst: pairs with `KeInsertQueueApc`'s fence before `interrupt_for_user_apc`.
         core::sync::atomic::fence(Ordering::SeqCst);
         false
     }
@@ -410,9 +411,7 @@ pub unsafe fn wait_objects_as(
             if old == irql::PASSIVE_LEVEL && super::apc::interrupts_wait() {
                 let _ = register.claim_self(STATUS_KERNEL_APC);
             } else if user_interruptible {
-                // Ensure `SeqCst` ordering between `register.begin()` and
-                // `is_terminating(me)` even if `old != PASSIVE_LEVEL` skipped
-                // `apc::interrupts_wait()`'s fence.
+                // SeqCst: pairs with `request_terminate`'s fence between `terminating` store and wait claim.
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             }
             if user_interruptible && thread::is_terminating(me) {

@@ -75,8 +75,11 @@ fn with_flush_lock<R>(f: impl FnOnce() -> R) -> R {
 static MOUNTS: PushLock<Vec<MountedHive>> =
     PushLock::ranked(crate::ex::pushlock::PassiveRank::CmMounts, Vec::new());
 /// Monotonic counter incremented under `HIVE.lock()` on every hive mutation.
+// ATOMIC(debt(cm::HIVE)): monotonic write sequence incremented under cm::HIVE
 static HIVE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+// ATOMIC(stat): monotonic mount ID generator
 static NEXT_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
+// ATOMIC(debt(BootOnce)): one-shot flag set when registry hives finish initializing
 static REGISTRY_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// Record that a mutation occurred under `HIVE.lock()` before releasing `HIVE`
@@ -661,6 +664,7 @@ fn flush_mount_by_key(key: KeyId) -> Result<(), NTSTATUS> {
 }
 
 /// True once `\Registry\Machine\DRIVERS` has been loaded from `\SystemRoot`.
+// ATOMIC(debt(BootOnce)): one-shot flag set when DRIVERS hive finishes loading
 static DRIVERS_HIVE_LOADED: AtomicBool = AtomicBool::new(false);
 
 /// Load `\SystemRoot\System32\Config\DRIVERS` onto `\Registry\Machine\DRIVERS`

@@ -16,16 +16,19 @@ static CONSOLE: SpinLock<console::ConsoleHub> =
     SpinLock::new(Rank::Console, console::ConsoleHub::new());
 
 /// GOP framebuffer console policy parsed from `fbcon=on|off` (default: auto).
+// ATOMIC(stat): boot command-line framebuffer console policy knob
 static FBCON_MODE: AtomicU8 = AtomicU8::new(fbcon::Mode::Auto as u8);
 
 /// When `bugcheck=halt` is passed on the kernel command line (for bare-metal
 /// debugging), fatal stops halt with the screen/serial preserved
 /// instead of powering off immediately.
+// ATOMIC(stat): boot command-line bugcheck halt policy knob
 static BUGCHECK_HALT: AtomicBool = AtomicBool::new(false);
 
 /// When `strict-svc=on` is passed on the kernel command line, an unimplemented
 /// user-mode SSDT call bugchecks for bring-up instead of returning
 /// `STATUS_NOT_IMPLEMENTED`.
+// ATOMIC(stat): boot command-line strict unimplemented-syscall policy knob
 static STRICT_SVC: AtomicBool = AtomicBool::new(false);
 
 /// Whether unimplemented user-mode SSDT calls should bugcheck for bring-up.
@@ -63,6 +66,7 @@ pub fn console_init(info: &BootInfo) {
 
 /// Enable user-mode `DbgPrintEx` (`NtQueryDebugFilterState` + `INT 2Dh`)
 /// without enabling noisy kernel driver debug prints (`dbgprint=user`).
+// ATOMIC(stat): boot command-line user-mode DbgPrintEx toggle
 static DBGPRINT_USER: AtomicBool = AtomicBool::new(false);
 
 /// Whether user-mode `DbgPrintEx` is unconditionally enabled.
@@ -72,6 +76,7 @@ pub fn dbgprint_user() -> bool {
 
 /// The command line asked (`trace=miss`) for a line in the log when an open
 /// or query misses (missing file, key, port, or unhandled info class).
+// ATOMIC(stat): boot command-line miss-tracing diagnostic toggle
 static TRACE_MISS: AtomicBool = AtomicBool::new(false);
 
 /// Whether missing files/keys/ports/info-classes are logged.
@@ -82,6 +87,7 @@ pub fn trace_miss() -> bool {
 
 /// The command line asked (`trace=svc`) for a line in the log for every
 /// Ring 3 NT system call dispatched through the SSDT.
+// ATOMIC(stat): boot command-line syscall-tracing diagnostic toggle
 static TRACE_SVC: AtomicBool = AtomicBool::new(false);
 
 /// Whether Ring 3 system calls are logged.
@@ -93,6 +99,7 @@ pub fn trace_svc() -> bool {
 /// The command line asked (`trace=mount`) for a line in the log for
 /// every file system registered or unregistered, every mount request
 /// and its answer, and every stream file object made.
+// ATOMIC(stat): boot command-line mount-tracing diagnostic toggle
 static TRACE_MOUNT: AtomicBool = AtomicBool::new(false);
 
 /// Whether the mount path is logged.
@@ -104,6 +111,7 @@ pub fn trace_mount() -> bool {
 /// every key a driver opens and every value it reads, with the status:
 /// what a driver looks for in the registry is otherwise invisible, and
 /// much of bringing one up is giving it the keys Windows has.
+// ATOMIC(stat): boot command-line registry-tracing diagnostic toggle
 static TRACE_REGISTRY: AtomicBool = AtomicBool::new(false);
 
 /// Whether registry lookups are logged.
@@ -115,6 +123,7 @@ pub fn trace_registry() -> bool {
 /// section made and deleted, view mapped and unmapped, page read in or
 /// written out, and purge: what the memory manager does for a file.
 /// `trace=` takes a list separated by commas.
+// ATOMIC(stat): boot command-line memory-manager tracing diagnostic toggle
 static TRACE_MM: AtomicBool = AtomicBool::new(false);
 
 /// Whether the memory manager's work on files is logged.
@@ -125,6 +134,7 @@ pub fn trace_mm() -> bool {
 /// The command line asked (`trace=cc`) for a line in the log for every
 /// cache map made and deleted, view mapped, pin, flush and write-behind:
 /// what the cache manager does for a file system.
+// ATOMIC(stat): boot command-line cache-manager tracing diagnostic toggle
 static TRACE_CC: AtomicBool = AtomicBool::new(false);
 
 /// Whether the cache manager's work is logged.
@@ -135,8 +145,10 @@ pub fn trace_cc() -> bool {
 /// A kernel debugger is attached and tells the kernel to go on at every
 /// breakpoint: what Windows is like booted with debugging enabled and a
 /// debugger answering. Set by `debug=on` on the command line.
+// ATOMIC(stat): kernel debugger attached diagnostic flag
 static DEBUGGER: AtomicBool = AtomicBool::new(false);
 /// The kernel's own tests are about to execute a breakpoint on purpose.
+// ATOMIC(stat): expected-breakpoint diagnostic toggle for selftests
 static EXPECTED_BREAKPOINT: AtomicBool = AtomicBool::new(false);
 
 /// Whether a debugger that says go is taken to be attached.
@@ -276,12 +288,14 @@ macro_rules! kprintln {
 
 /// The processor that is stopping the system, as its number plus one;
 /// zero while nothing is.
+// ATOMIC(protocol(IPI and Cross-CPU Barriers)): CAS election of the single CPU performing kd::stop
 static STOPPER: AtomicU32 = AtomicU32::new(0);
 
 /// Bitmask of processors that have entered their stop handler and are about
 /// to halt. Using a per-CPU bitmask instead of a counter prevents an x86-64
 /// NMI waking a secondary CPU that already halted in `stop()` from counting
 /// that CPU twice and releasing the stopper prematurely.
+// ATOMIC(protocol(IPI and Cross-CPU Barriers)): per-CPU halt acknowledgement bitmask for kd::stop
 static STOPPED_MASK: AtomicU64 = AtomicU64::new(0);
 
 /// Called by a non-stopping processor just before halting during system stop.
@@ -294,7 +308,7 @@ pub fn note_stopped() {
 
 /// Whether this processor is the one stopping the system.
 fn stopping_here() -> bool {
-    let stopper = STOPPER.load(Ordering::SeqCst);
+    let stopper = STOPPER.load(Ordering::Acquire);
     stopper != 0 && stopper == crate::ke::pcr::current_processor() + 1
 }
 
@@ -319,7 +333,7 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
     // SAFETY: fatal bugcheck stop; raising to `HIGH_LEVEL` never returns.
     unsafe { arch::set_irql(crate::ke::irql::HIGH_LEVEL) };
     let here = crate::ke::pcr::current_processor() + 1;
-    match STOPPER.compare_exchange(0, here, Ordering::SeqCst, Ordering::SeqCst) {
+    match STOPPER.compare_exchange(0, here, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => {}
         // A second error on the processor that is stopping the system,
         // in a bugcheck callback for one: the first is reported already,
@@ -451,7 +465,7 @@ unsafe fn dump_fatal_stack() {
 
 /// Whether the system is being stopped.
 pub fn stopping() -> bool {
-    STOPPER.load(Ordering::SeqCst) != 0
+    STOPPER.load(Ordering::Acquire) != 0
 }
 
 /// Report that a driver broke a rule Windows itself does not enforce.

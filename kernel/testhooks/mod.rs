@@ -249,3 +249,161 @@ pub fn capture_user_observer(code: u32, pc: u64, info0: u64, info1: u64) -> bool
         false
     }
 }
+
+/// Frames allocated permanently for kernel page tables (`mm::map::Tables`),
+/// subtracted from leak checks in `selftest::resources`.
+static TABLE_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Record one permanent kernel page-table frame allocation.
+pub fn note_table_frame() {
+    TABLE_FRAMES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Permanent kernel page-table frames allocated since boot.
+pub fn table_frames() -> u64 {
+    TABLE_FRAMES.load(Ordering::Relaxed)
+}
+
+/// Names requested via `MmGetSystemRoutineAddress` and not found.
+static ABSENT_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Record one absent `MmGetSystemRoutineAddress` lookup.
+pub fn note_absent_lookup() {
+    ABSENT_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Number of absent `MmGetSystemRoutineAddress` lookups since boot.
+pub fn absent_lookups() -> usize {
+    ABSENT_LOOKUPS.load(Ordering::Relaxed)
+}
+
+/// Registered MUP callback table address (`FsRtlRegisterMupCalls`).
+static MUP_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Record the MUP callback table address passed to `FsRtlRegisterMupCalls`.
+pub fn note_mup_calls(addr: usize) {
+    MUP_CALLS.store(addr, Ordering::Release);
+}
+
+/// Whether `mup.sys` has registered its UNC callback table.
+pub fn mup_calls_registered() -> bool {
+    MUP_CALLS.load(Ordering::Acquire) != 0
+}
+
+/// Live counted threads (excluding idle and uncounted executive workers).
+static THREADS: AtomicU32 = AtomicU32::new(0);
+/// Live uncounted worker thread objects (for leak-check accounting).
+static UNCOUNTED_OBJECTS: AtomicUsize = AtomicUsize::new(0);
+/// Live uncounted worker thread stacks (for leak-check accounting).
+static UNCOUNTED_STACKS: AtomicUsize = AtomicUsize::new(0);
+/// In-flight uncounted worker thread lifecycle transitions and epoch.
+static UNCOUNTED_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static UNCOUNTED_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Guards an uncounted worker thread's allocation or teardown so leak checks
+/// retry instead of observing intermediate pool/frame states.
+pub struct UncountedTransition(bool);
+
+impl UncountedTransition {
+    pub fn begin(uncounted: bool) -> Self {
+        if uncounted {
+            UNCOUNTED_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+            UNCOUNTED_GEN.fetch_add(1, Ordering::SeqCst);
+        }
+        Self(uncounted)
+    }
+}
+
+impl Drop for UncountedTransition {
+    fn drop(&mut self) {
+        if self.0 {
+            UNCOUNTED_GEN.fetch_add(1, Ordering::SeqCst);
+            UNCOUNTED_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Record a newly created thread (counted or uncounted worker).
+pub fn note_thread_created(counted: bool) {
+    if counted {
+        THREADS.fetch_add(1, Ordering::AcqRel);
+    } else {
+        UNCOUNTED_OBJECTS.fetch_add(1, Ordering::AcqRel);
+        UNCOUNTED_STACKS.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Record a thread's stack being freed (`abort_unstarted` or `after_switch`).
+pub fn note_thread_stack_freed(counted: bool, decrement_counted_thread: bool) {
+    if counted {
+        if decrement_counted_thread {
+            THREADS.fetch_sub(1, Ordering::AcqRel);
+        }
+    } else {
+        UNCOUNTED_STACKS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Record a counted thread being buried.
+pub fn note_counted_thread_buried() {
+    THREADS.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// Record an uncounted worker thread object being deleted.
+pub fn note_uncounted_thread_deleted() {
+    UNCOUNTED_OBJECTS.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// Current live counted thread count.
+pub fn thread_count() -> u32 {
+    THREADS.load(Ordering::Acquire)
+}
+
+/// `(epoch, in_flight)` for uncounted worker thread lifecycle transitions.
+pub fn uncounted_state() -> (u64, usize) {
+    let in_flight = UNCOUNTED_IN_FLIGHT.load(Ordering::SeqCst);
+    let epoch = UNCOUNTED_GEN.load(Ordering::SeqCst);
+    (epoch, in_flight)
+}
+
+/// `(objects, stacks)` currently held by live uncounted worker threads.
+pub fn uncounted_counts() -> (usize, usize) {
+    (
+        UNCOUNTED_OBJECTS.load(Ordering::Acquire),
+        UNCOUNTED_STACKS.load(Ordering::Acquire),
+    )
+}
+
+/// Breakpoint exceptions taken and resumed (observed by `arch::trap::breakpoints`).
+static BREAKPOINTS: AtomicU32 = AtomicU32::new(0);
+/// Set while `fp_trap_test` wants the breakpoint handler to clobber volatile FP registers.
+static FP_CLOBBER: AtomicBool = AtomicBool::new(false);
+/// MXCSR / FPCR observed inside the breakpoint handler during `fp_trap_test`.
+static HANDLER_FP_STATE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Record a resumed kernel breakpoint exception and return whether `fp_trap_test`
+/// wants the handler to clobber volatile FP registers.
+pub fn on_resumed_breakpoint() -> bool {
+    BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
+    FP_CLOBBER.load(Ordering::Relaxed)
+}
+
+/// Count of resumed kernel breakpoint exceptions.
+pub fn breakpoints() -> u32 {
+    BREAKPOINTS.load(Ordering::Relaxed)
+}
+
+/// Enable or disable volatile FP clobbering during `fp_trap_test`.
+pub fn set_fp_clobber(active: bool) {
+    FP_CLOBBER.store(active, Ordering::Relaxed);
+}
+
+/// Record the MXCSR/FPCR value observed by the breakpoint handler.
+pub fn record_handler_fp_state(state: u64) {
+    HANDLER_FP_STATE.store(state, Ordering::Relaxed);
+}
+
+/// Read the MXCSR/FPCR value observed by the breakpoint handler.
+pub fn handler_fp_state() -> u64 {
+    HANDLER_FP_STATE.load(Ordering::Relaxed)
+}

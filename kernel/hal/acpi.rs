@@ -69,6 +69,7 @@ pub unsafe extern "C" fn HalAcpiGetTable(
 
 /// What `HalAcpiGetAllTables` returns: a count, padded to a pointer,
 /// and then that many pointers to tables. Made once, and kept.
+// ATOMIC(debt(BootOnce)): cached HalAcpiGetAllTables blob published once
 static ALL_TABLES: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Pool tag of the list of tables.

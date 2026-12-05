@@ -182,8 +182,11 @@ pub unsafe fn cpu_init() {
 }
 
 /// Indices into firmware's `MAIR_EL1`, which the loader looked up.
+// ATOMIC(debt(BootOnce)): MAIR normal-memory index set once at boot
 static MAIR_NORMAL: AtomicU8 = AtomicU8::new(0);
+// ATOMIC(debt(BootOnce)): MAIR write-combining index set once at boot
 static MAIR_WC: AtomicU8 = AtomicU8::new(0);
+// ATOMIC(debt(BootOnce)): MAIR device-memory index set once at boot
 static MAIR_DEVICE: AtomicU8 = AtomicU8::new(0);
 
 pub fn mm_init(info: &BootInfo) {
@@ -206,6 +209,7 @@ const TCR_T0_MASK: u64 = 0xFFFF;
 const TCR_T0: u64 = 16 | 1 << 8 | 1 << 10 | 3 << 12;
 
 /// Physical address of the root of the low half's tables, once built.
+// ATOMIC(debt(BootOnce)): low-half identity page-table root set once at boot
 static LOW_ROOT: AtomicU64 = AtomicU64::new(0);
 
 /// Build NK's own low half and leave firmware's: a table holding only

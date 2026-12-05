@@ -36,6 +36,7 @@ const fn zero_port_message() -> PORT_MESSAGE {
 }
 
 /// Kernel handle to the permanent `\PowerPort` ALPC connection port.
+// ATOMIC(debt(BootOnce)): permanent PowerPort ALPC handle set once at init
 static POWER_PORT_HANDLE: AtomicUsize = AtomicUsize::new(0);
 
 /// Create permanent `\PowerPort` and spawn its kernel ALPC listener thread.

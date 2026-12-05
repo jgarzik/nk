@@ -100,6 +100,7 @@ const DN_DISABLEABLE: u32 = 0x0000_2000;
 const DN_NT_ENUMERATOR: u32 = 0x0080_0000;
 const DN_NT_DRIVER: u32 = 0x0100_0000;
 
+// ATOMIC(stat): monotonic DevAPI notification registration cookie generator
 static NEXT_COOKIE: AtomicU64 = AtomicU64::new(1);
 /// Maximum concurrent `IOCTL_CM_REGISTER_NOTIFICATION` entries.
 const MAX_NOTIFICATIONS: usize = 256;

@@ -76,9 +76,13 @@ static PAGEFILES: PushLock<PagefileState> = PushLock::ranked(
     },
 );
 
+// ATOMIC(stat): fast-path pagefile presence hint
 static HAS_PAGEFILE: AtomicBool = AtomicBool::new(false);
+// ATOMIC(stat): total configured pagefile page count for commit limit
 static TOTAL_PAGEFILE_PAGES: AtomicU64 = AtomicU64::new(0);
+// ATOMIC(stat): cumulative swapped-out page counter
 static PAGES_SWAPPED_OUT: AtomicU64 = AtomicU64::new(0);
+// ATOMIC(stat): cumulative swapped-in page counter
 static PAGES_SWAPPED_IN: AtomicU64 = AtomicU64::new(0);
 
 /// Fast lock-free check whether at least one paging file is active.

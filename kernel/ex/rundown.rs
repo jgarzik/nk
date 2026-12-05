@@ -38,6 +38,7 @@ const NOT_FROM_POOL: usize = 0x0BAD_CA11;
 #[repr(C)]
 struct Block {
     /// The holders still to release.
+    // ATOMIC(lock): EX_RUNDOWN_REF active holder count and rundown wait bit
     count: AtomicUsize,
     /// What the thread sleeps on.
     event: KEVENT,

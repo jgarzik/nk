@@ -469,6 +469,7 @@ pub extern "C" fn WheaUnconfigureErrorSource(kind: u32) -> NTSTATUS {
 
 /// The id of the last error record made. Windows starts from the
 /// system time at boot; so does NK, at the first record.
+// ATOMIC(stat): monotonic WHEA error record ID counter
 static RECORD_ID: AtomicU64 = AtomicU64::new(0);
 
 /// The id of the next error record.

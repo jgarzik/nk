@@ -25,7 +25,9 @@ use nk_ntabi::hal::{
 /// A version number, padded to a pointer, and then `N` routines.
 #[repr(C)]
 pub struct Table<const N: usize> {
+    // ATOMIC(abi): HalDispatchTable.Version exported directly to WDK drivers
     version: AtomicU64,
+    // ATOMIC(abi): HalDispatchTable function-pointer slots patched by WDK drivers
     slots: [AtomicPtr<()>; N],
 }
 

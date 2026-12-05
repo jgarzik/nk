@@ -15,14 +15,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use nk_mm::pt::{self, MapError, Prot, TableMem};
 use nk_mm::space::{self, Space};
 
-/// Frames taken for page tables. They are kept for good, so a leak check
-/// must not count them as lost.
-static TABLE_FRAMES: AtomicU64 = AtomicU64::new(0);
-
 #[cfg(feature = "selftest")]
 /// Frames this module holds as page tables.
 pub fn table_frames() -> u64 {
-    TABLE_FRAMES.load(Ordering::Relaxed)
+    crate::testhooks::table_frames()
 }
 
 /// The region for dynamic kernel mappings.
@@ -48,7 +44,7 @@ impl TableMem for Tables {
         // Ensure zeroing stores to `frame` are visible to hardware page-table
         // walkers before the caller publishes a parent descriptor.
         arch::page_table_publish_barrier();
-        TABLE_FRAMES.fetch_add(1, Ordering::Relaxed);
+        crate::testhooks::note_table_frame();
         Some(frame)
     }
 

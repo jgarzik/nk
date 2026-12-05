@@ -41,9 +41,13 @@ static EVENTS: Events = Events {
     wake: UnsafeCell::new(MaybeUninit::uninit()),
     progress: UnsafeCell::new(MaybeUninit::uninit()),
 };
+// ATOMIC(debt(BootOnce)): one-shot modified-page writer startup latch
 static STARTED: AtomicBool = AtomicBool::new(false);
+// ATOMIC(debt(BootOnce)): one-shot modified-page writer ready latch
 static READY: AtomicBool = AtomicBool::new(false);
+// ATOMIC(stat): cumulative modified-page writer cluster counter
 static CLUSTERS_WRITTEN: AtomicU64 = AtomicU64::new(0);
+// ATOMIC(stat): cumulative modified-page writer page counter
 static PAGES_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static IN_FLIGHT_CLUSTERS: PeekU64<PfnLock> = PeekU64::new(0);
 

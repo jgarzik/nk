@@ -45,6 +45,7 @@ pub struct Win32ThreadCalloutParams {
 /// Global (non-session / System process) Win32k callout routine used only by
 /// callers outside any session; session-scoped callouts live directly on
 /// `ps::session::Session::win32_callout`.
+// ATOMIC(protocol(Lock-Free Publication and Claims)): fallback Win32k callout table published atomically
 static GLOBAL_WIN32_CALLOUT: AtomicUsize = AtomicUsize::new(0);
 
 /// Look up the Win32k callout dispatcher for the current session (falling back

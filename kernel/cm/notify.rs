@@ -38,6 +38,7 @@ use nk_ntabi::status::{
 /// holding a dangling stack `KEVENT` pointer.
 struct SyncNotify {
     ev: UnsafeCell<KEVENT>,
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): one-shot completion status handoff from notifier to waiter
     status: AtomicI32,
 }
 

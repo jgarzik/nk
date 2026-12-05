@@ -390,6 +390,7 @@ pub(crate) fn power_information(
             if is_user {
                 return Err(STATUS_ACCESS_DENIED);
             }
+            // ATOMIC(abi): constant zero PBOOLEAN address returned to Win32k SessionPowerInit
             static POWER_STATE_FALSE: core::sync::atomic::AtomicU8 =
                 core::sync::atomic::AtomicU8::new(0);
             if output.is_null() || output_length < 0x10 {

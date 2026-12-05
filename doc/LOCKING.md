@@ -74,28 +74,39 @@ flowchart TB
 ### Per-CPU State
 Per-CPU data lives behind `GS` (x86-64) or `x18`/`TPIDR_EL1` (arm64). Below `DISPATCH_LEVEL`, a thread can migrate between any two instructions, so per-CPU fields are either accessed at `>= DISPATCH_LEVEL` or read in a single atomic register-relative instruction (e.g., `gs:[0x188]` for current thread). On arm64, interrupt exit always reloads `x18` from `TPIDR_EL1` rather than the trap frame in case the thread migrated while preempted.
 
-### Lock-Free Context Switch (`swap_busy` & Idle-Only Stealing)
+### Lock-Free Context Switch
 No spin lock is held across a context switch (`kernel/ke/thread.rs` and `lib/ke/sched.rs`):
 - **`swap_busy`:** Before a departing thread is queued on a ready queue while still executing on its stack, its `swap_busy` flag is set; the *next* thread running on that CPU clears it once the old stack is retired (or buries an exiting thread — a thread never frees its own stack).
 - **Only idle threads wait or steal:** If a non-idle thread picks a successor whose `swap_busy` is still set, it switches to the CPU's idle thread to wait, and *only* idle threads steal from another CPU's ready queues. Because no CPU ever waits for an idle thread, circular stack-wait deadlocks are impossible and two ready queues are never locked simultaneously.
 - **Priority changes:** Serialized under the target thread's `ObjectLock` (which may take a ready queue lock inside it) using a publish-then-read / write-then-look protocol so a queued thread never lingers at a stale priority.
 
-### Waiting and Waking (`nk_ke::WaitRegister`)
-The race between a thread going to sleep and concurrent wakers (object signal, timeout expiry, alert, APC) is resolved by one CAS word per thread (`WaitRegister`, exhaustively model-checked in `lib/ke`):
+### Waiting and Waking
+The race between a thread going to sleep and concurrent wakers (object signal, timeout expiry, alert, APC) is resolved by one CAS word per thread (`nk_ke::WaitRegister`, exhaustively model-checked in `lib/ke`):
 1. The waiter calls `register.begin()` *before* linking wait blocks under `ObjectLock`.
-2. At most one waker claims the thread per wait (`register.claim(status)`). If the thread already committed to sleep, the winner readies it *after* dropping `ObjectLock` (so stack-allocated events can be freed the instant `wait` returns); if not yet committed, the thread's commit fails and it never sleeps.
+2. At most one waker claims the thread per wait (`register.claim(status)`), returning a `#[must_use]` `WaitClaim` witness token. If the thread already committed to sleep, the winner readies it *after* dropping `ObjectLock` (so stack-allocated events can be freed the instant `wait` returns); if not yet committed, the thread's commit fails and it never sleeps.
 3. Wait-for-all locks all target `ObjectLock`s in ascending pointer order, takes all or none, and unlocks in reverse.
 4. `KQUEUE` adds `QUEUE_ATTACH_LOCK` (Band 1) acquired *before* the queue's `ObjectLock` across `KeRemoveQueue`, `thread_exit`, and `KeRundownQueue` so `KeRundownQueue` cannot return (and the caller cannot free the `KQUEUE`) while another CPU is still detaching in `release_active_slot_locked`.
 
 ### Cross-CPU Kernel APC Fences
 `KeInsertQueueApc` holds the target's APC lock, links the APC, sets `KernelApcPending`, and executes a `SeqCst` fence before inspecting the target's wait register, run state, CPU, and disable counts. Every mirror site on the target (`interrupts_wait`, `switched_in`, leaving a critical/guarded region) executes a `SeqCst` fence between publishing its state and checking `KernelApcPending`, guaranteeing no APC is ever stranded.
 
-### Lock-Free Interrupt Chain Gate (`kernel/ke/kinterrupt.rs`)
-ISR vector-chain walking cannot take the `DISPATCH_LEVEL` `InterruptConnect` spin lock (only `Band 4` `HIGH_LEVEL` locks are legal from an ISR). Each interrupt vector chain uses a single atomic gate word holding `(active_walkers, writer_bit)`. Walkers increment while `writer_bit == 0`; `IoConnectInterrupt`/`IoDisconnectInterrupt` (serialized by the connect lock at `DISPATCH_LEVEL`) raise to `HIGH_LEVEL` (preventing self-deadlock on the same vector), set `writer_bit`, spin until `active_walkers == 0`, mutate the chain, and clear the word.
+### Lock-Free Interrupt Chain Gate
+ISR vector-chain walking (`kernel/ke/kinterrupt.rs`) cannot take the `DISPATCH_LEVEL` `InterruptConnect` spin lock (only `Band 4` `HIGH_LEVEL` locks are legal from an ISR). Each interrupt vector chain uses a single atomic gate word holding `(active_walkers, writer_bit)`. Walkers increment while `writer_bit == 0`; `IoConnectInterrupt`/`IoDisconnectInterrupt` (serialized by the connect lock at `DISPATCH_LEVEL`) raise to `HIGH_LEVEL` (preventing self-deadlock on the same vector), set `writer_bit`, spin until `active_walkers == 0`, mutate the chain, and clear the word.
 
-### Other Lock-Free Primitives
-- **Tokens (`se`):** Most fields are immutable after publication; `luid < 64` privilege masks (`enabled_privs`, `removed_privs`), `session_id`, `integrity_rid` (CAS-lowered monotonically), `flags`, and `is_sandbox_inert` use atomics, while `TokenBody::defaults` (`owner`/`primary_group`/`default_dacl`) is guarded by `Rank::Descriptors (232)`.
-- **ETW providers (`etw`), entropy timing (`ke::entropy` with `INIT` state gate + `AtomicU32` counter), `KeGenericCallDpc` (`GENERIC_CALL_ACTIVE` barrier), `KdDebuggerLock` (raw unranked debugger spinlock), `SLIST_HEADER` (16-byte CAS), and rundown protection (`ex::rundown`):** Coordinated atomically without ranked spin locks so drivers can invoke them at any IRQL.
+### IPI and Cross-CPU Barriers
+Cross-CPU broadcasts, bugcheck freezes, and synchronous DPC/IPI barriers coordinate without holding ranked locks across CPUs:
+- **IPI broadcast (`kernel/ke/ipi.rs`):** Initiator holds `Rank::Ipi`, writes `ROUTINE`/`ARGUMENT` before setting target bits in `PENDING` (`Release`), raises the IPI, and waits on `PENDING` / stack-allocated `waiting` counters (`AcqRel`).
+- **Generic DPC / flush barriers (`kernel/ke/dpc.rs`):** Serialized by `GENERIC_CALL_LOCK` (`PassiveRank::GenericCallDpc`) and `GENERIC_CALL_ACTIVE`, with generation-counted `arrived`/`done`/`exited`/`aborted` barriers and `FlushBarrier::left` countdowns.
+- **CPU stop & panic console handoff (`kernel/kd/mod.rs`, `kernel/kd/fbcon.rs`, `kernel/ke/smp.rs`):** `STOPPER` elects one halting CPU via CAS, peer CPUs set their bit in `STOPPED_MASK` (`Release`) inside the NMI/STOP handler, and `fbcon`'s `panic_state` transitions from normal console locking to a lock-free bugcheck cursor once peer CPUs are halted. `ke::smp::ONLINE` publishes online CPUs monotonically.
+
+### Deferred Object Reclamation
+`kernel/ob/object.rs` defers object deletion and namespace-empty checks from lock-held or elevated-IRQL contexts using two lock-free Treiber stacks (`DEFERRED`, `DEFERRED_NAME_HEAD`) paired with a single-consumer work-item latch (`DEFERRED_QUEUED`). Producers push with `SeqCst` CAS and check/claim `DEFERRED_QUEUED`; the `PASSIVE_LEVEL` worker pops, clears `DEFERRED_QUEUED` (`SeqCst`), and re-checks both stack heads (`SeqCst`) so no pushed item can be stranded.
+
+### Lock-Free Publication and Claims
+Single-word CAS claims, monotonic state transitions, and publish-once/acquire-read handoffs where lifetime is guaranteed by object references, rundown protection, or static storage:
+- **Timers, DPCs, and entropy (`kernel/ex/timer.rs`, `kernel/ke/timer.rs`, `kernel/ke/entropy.rs`):** `ExTimer` `state`/`retiring` use `SeqCst` fences pairing with `TIMER_PENDING` clear; `ke::timer` publishes per-bucket `earliest` deadlines for ISR fast-path checks; `ke::entropy` uses a tri-state `gate` (`GATE_IDLE`/`GATE_QUEUED`/`GATE_RUNNING`) and `claimed`/`routine` registration slots callable at any IRQL.
+- **Runtime registration & cache tables (`kernel/ex/extension.rs`, `kernel/mm/cache.rs`, `kernel/ob/object.rs`, `kernel/ke/interrupt.rs`):** `ExRegisterExtension` pairs `table` with `rundown`; `mm::cache` publishes page-table physical addresses in `TABLES` via CAS (`Release`/`Acquire`); `ob::object` publishes dynamic driver object types in `MADE` and static type metadata; `ke::interrupt` publishes ISR vector handlers in `HANDLERS`.
+- **Object & thread/process lifecycle claims (`kernel/ps/`, `kernel/se/token.rs`, `kernel/io/`, `kernel/ex/tp.rs`, `kernel/tm/mod.rs`, `kernel/mm/fault.rs`, `kernel/cm/notify.rs`):** `ps::user` `active_threads`/`exit_finalized` (paired with `Rundown`), `ps::process` `win32_callout_state` / `session_id_plus_one`, `ps::session` `win32_callout`, `ps::win32::GLOBAL_WIN32_CALLOUT`, `se::token` CAS-updated privilege/integrity masks, `io::irp` `live_refs`/`tracked_*`, `io::file` `device_hint`/`txn_parameters`, `ex::tp` `WaitCompletionPacket` `wake_link`/`wait_gen`, `mm::fault` `ReadInFlight` `refs`/`status`, `tm` `enlistment_key`/`key_refs`/`persisted_pins`, `cm::notify` completion `status`, and `rtl::persist::NO_MAP`.
 
 ### Architecture Memory Barriers
 - **x86-64:** Page-table writes and UC MMIO xAPIC ICR writes are ordered by hardware, whereas x2APIC `WRMSR` (`0x830` ICR / `0x83F` SELF_IPI) is non-serializing (Intel SDM Vol. 3A §10.12.3), so `apic::wrmsr_ordered` emits `mfence; lfence` before writing x2APIC IPI MSRs.
@@ -105,19 +116,27 @@ ISR vector-chain walking cannot take the `DISPATCH_LEVEL` `InterruptConnect` spi
 
 ## Atomics Rule
 
-An `Atomic*` field or static is a deliberate concurrency decision, not a default substitute for locking. Every `Atomic*` belongs to one of four categories:
+An `Atomic*` field or static is a deliberate concurrency decision, not a default substitute for locking. Every production `Atomic*` field or static declaration in `kernel/` must carry an explicit tag comment directly above it:
 
-- **`abi`:** a driver binary performs an interlocked or unsynchronised access on that word (naming the WDK macro or export).
+```rust
+// ATOMIC(<class>): <justification>
+```
+
+Allowed classes:
+- **`abi`:** a driver binary, Win32k caller, or assembly stub performs an interlocked or unsynchronised access on that word (naming the WDK macro, export, or asm symbol). Permitted only in `kernel/arch/`, `kernel/hal/dispatch.rs`, `kernel/kd/variables.rs`, `kernel/po/mod.rs` (Win32k `PBOOLEAN`), or `#[unsafe(no_mangle)]` / `pub static` WDK exports.
 - **`lock`:** the word implements a lock, reference count, or rundown primitive.
-- **`protocol`:** a written lock-free publication or handoff protocol with explicit lifetime protection.
-- **`stat`:** a counter or diagnostic value whose staleness is harmless.
+- **`protocol(<Heading>)`:** a written lock-free publication, handoff, or SMP protocol with explicit lifetime protection; `<Heading>` must match a Markdown heading in this document (`doc/LOCKING.md`).
+- **`stat`:** a counter, monotonic ID generator, or diagnostic/configuration knob whose staleness is harmless.
+- **`debt(<target>)`:** transitional tag for an unmigrated atomic that should move to `BootOnce`, `OwnerCell`, `LockedCell`, or a named lock; tracked as a strictly decreasing ratchet (`atomics_debt`) in `tools/unsafe_ratchet.toml`.
 
-Anything else is not an atomic: boot-initialized values are set-once state, CPU/thread-affine state is owner-checked, and lock-guarded state lives inside its lock (or uses a lock-guarded cell).
+Anything else is not an atomic: boot-initialized values use `nk_ke::BootOnce<T>`, CPU/thread-affine state uses `nk_ke::OwnerCell<T, W>` with an `OwnerWitness`, and lock-guarded state lives inside its lock (`SpinLock<T>`) or uses `nk_ke::LockedCell<T, L>` / `nk_ke::PeekCell<A, L>`. Private static atomics in production code must have at least one reader (zero write-only statics).
 
 **Memory-ordering rule:**
 - Use `Relaxed` for accesses guarded by a lock (naming the lock) or harmless `stat` counters.
 - Use `Release`/`Acquire` for publication or handoff (naming the pairing reader/writer).
-- Use `SeqCst` only for a store-load ordering pair (naming the partner fence/operation).
+- Use `SeqCst` only for a store-load (Dekker) ordering pair or an explicit WDK/ISA full-barrier ABI contract, with a nearby comment stating the partner (`// SeqCst: pairs with ...` or `// SeqCst: WDK full-barrier ABI ...`).
+
+**Enforcer:** `tools/unsafe_audit_gate.py` (`make unsafe-check` / `make gate-fast`) enforces `// ATOMIC(...)` tags, `protocol(<Heading>)` heading existence in `doc/LOCKING.md`, `abi` path restrictions, zero write-only private static atomics, `SeqCst` partner comments, and exact-equality ratchets (`atomics`, `atomics_debt`, `seq_cst`) in `tools/unsafe_ratchet.toml`.
 
 ---
 

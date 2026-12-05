@@ -49,7 +49,9 @@ const MAX_WORKERS: usize = 8;
 const TAG_WORK: u32 = u32::from_le_bytes(*b"CcWk");
 
 /// The dirty-page threshold and target (`nk_cc::pages::thresholds`).
+// ATOMIC(debt(BootOnce)): dirty-page writeback threshold computed once at cc::init
 static THRESHOLD: AtomicU64 = AtomicU64::new(0);
+// ATOMIC(debt(BootOnce)): dirty-page writeback target computed once at cc::init
 static TARGET: AtomicU64 = AtomicU64::new(0);
 
 pub fn threshold() -> u64 {

@@ -26,6 +26,7 @@ pub struct PerCpu {
     /// processor.
     irql_stack: UnsafeCell<IrqlStack<16>>,
     /// Clock interrupts this processor has taken.
+    // ATOMIC(stat): per-CPU clock tick counter read for timing diagnostics
     ticks: AtomicU64,
     /// Deferred procedure calls waiting to run here.
     dpcs: Queue,

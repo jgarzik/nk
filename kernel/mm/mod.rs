@@ -32,13 +32,17 @@ use nk_bootinfo::{BootInfo, EFI_CONVENTIONAL, FirmwareUse, MemRegion, regions};
 use nk_mm::frames::{Layout, LayoutError, Within};
 
 pub const PAGE_SIZE: usize = 4096;
+// ATOMIC(debt(BootOnce)): direct-map base offset set once at mm::init
 static HHDM: AtomicU64 = AtomicU64::new(0);
 /// Where RAM ends, once `init` has run.
+// ATOMIC(debt(BootOnce)): physical RAM upper bound set once at mm::init
 static RAM_TOP: AtomicU64 = AtomicU64::new(0);
 /// Usable conventional RAM frames tracked by the commit-limit calculation.
+// ATOMIC(debt(BootOnce)): total conventional RAM frames set once at mm::init
 static TOTAL_USABLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// System-wide virtual commit charge in 4 KiB pages (private user allocations
 /// and committed pagefile sections).
+// ATOMIC(protocol(Lock-Free Publication and Claims)): system-wide commit charge updated atomically via CAS against limit
 static GLOBAL_COMMITTED_PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// Usable physical RAM frames recorded at boot.
@@ -138,6 +142,7 @@ pub fn is_direct_ram(addr: usize, len: usize) -> bool {
 
 /// Where the loader left firmware's memory map: physical address, bytes,
 /// and bytes per descriptor.
+// ATOMIC(debt(BootOnce)): firmware memory map descriptor set once at mm::init
 static MEMORY_MAP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The regions of firmware's memory map, once `init` has run.

@@ -70,6 +70,7 @@ struct ChannelWaiter {
 /// frames/map registers to the allocator, so a queued channel waiter whose
 /// `registers()` call failed concurrently with a release on any adapter retries
 /// instead of parking on an idle channel.
+// ATOMIC(protocol(Lock-Free Publication and Claims)): monotonic release epoch preventing lost map-register retries
 static REGISTER_RELEASE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Synchronized per-adapter channel occupancy and waiter queue (eliminates the

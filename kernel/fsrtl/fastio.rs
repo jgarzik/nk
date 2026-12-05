@@ -546,35 +546,22 @@ pub unsafe extern "C" fn FsRtlPrepareMdlWriteEx(
     }
 }
 
-static CC_FAST_MDL_READ_WAIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static CC_FAST_READ_NO_WAIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static CC_FAST_READ_NOT_POSSIBLE: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-static CC_FAST_READ_RESOURCE_MISS: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-static CC_FAST_READ_WAIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// `FsRtlIncrementCcFastMdlReadWait`: fast MDL read wait counter (no-op; no
+/// reader is exposed).
+pub extern "C" fn FsRtlIncrementCcFastMdlReadWait() {}
 
-/// `FsRtlIncrementCcFastMdlReadWait`: increment fast MDL read wait counter.
-pub extern "C" fn FsRtlIncrementCcFastMdlReadWait() {
-    CC_FAST_MDL_READ_WAIT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-}
+/// `FsRtlIncrementCcFastReadNoWait`: fast read no-wait counter (no-op; no
+/// reader is exposed).
+pub extern "C" fn FsRtlIncrementCcFastReadNoWait() {}
 
-/// `FsRtlIncrementCcFastReadNoWait`: increment fast read no-wait counter.
-pub extern "C" fn FsRtlIncrementCcFastReadNoWait() {
-    CC_FAST_READ_NO_WAIT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-}
+/// `FsRtlIncrementCcFastReadNotPossible`: fast read not-possible counter
+/// (no-op; no reader is exposed).
+pub extern "C" fn FsRtlIncrementCcFastReadNotPossible() {}
 
-/// `FsRtlIncrementCcFastReadNotPossible`: increment fast read not-possible counter.
-pub extern "C" fn FsRtlIncrementCcFastReadNotPossible() {
-    CC_FAST_READ_NOT_POSSIBLE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-}
+/// `FsRtlIncrementCcFastReadResourceMiss`: fast read resource-miss counter
+/// (no-op; no reader is exposed).
+pub extern "C" fn FsRtlIncrementCcFastReadResourceMiss() {}
 
-/// `FsRtlIncrementCcFastReadResourceMiss`: increment fast read resource-miss counter.
-pub extern "C" fn FsRtlIncrementCcFastReadResourceMiss() {
-    CC_FAST_READ_RESOURCE_MISS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-}
-
-/// `FsRtlIncrementCcFastReadWait`: increment fast read wait counter.
-pub extern "C" fn FsRtlIncrementCcFastReadWait() {
-    CC_FAST_READ_WAIT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-}
+/// `FsRtlIncrementCcFastReadWait`: fast read wait counter (no-op; no reader
+/// is exposed).
+pub extern "C" fn FsRtlIncrementCcFastReadWait() {}

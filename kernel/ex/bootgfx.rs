@@ -18,6 +18,7 @@ static BOOT_FB: BootOnce<Framebuffer> = BootOnce::new();
 
 /// Whether the display driver (`dxgkrnl` / `BasicDisplay`) has claimed
 /// ownership of the boot framebuffer.
+// ATOMIC(stat): monotonic latch set when display driver claims GOP framebuffer
 static DISPLAY_OWNED_BY_DRIVER: AtomicBool = AtomicBool::new(false);
 
 /// Record the UEFI GOP framebuffer descriptor handed over by `nkload`.

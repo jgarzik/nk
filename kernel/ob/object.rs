@@ -294,12 +294,14 @@ pub struct TypeProcedures {
 const STATIC_TYPE_COUNT: usize = TYPES.len();
 
 /// Per-static-type `own_front` prefix sizes indexed by `Index - FIRST_TYPE_INDEX`.
+// ATOMIC(debt(BootOnce)): static object-type prefix sizes initialized once in ob::init
 static OWN_FRONT: [AtomicUsize; STATIC_TYPE_COUNT] =
     [const { AtomicUsize::new(0) }; STATIC_TYPE_COUNT];
 
 /// Per-static-type NK-private marker indexed by `Index - FIRST_TYPE_INDEX`.
 /// Built-in [`SafeBody`] types are marked NK-private so `ObCreateObject` refuses
 /// foreign drivers allocating arbitrary-size zeroed bodies for them.
+// ATOMIC(debt(BootOnce)): static NK-private object-type flags initialized once in ob::init
 static NK_PRIVATE: [core::sync::atomic::AtomicBool; STATIC_TYPE_COUNT] =
     [const { core::sync::atomic::AtomicBool::new(false) }; STATIC_TYPE_COUNT];
 
@@ -956,6 +958,7 @@ const DRIVER_TYPES: usize = 256 - TYPES.len() - FIRST_TYPE_INDEX as usize;
 /// The types drivers have made, in order: index `FIRST_TYPE_INDEX +
 /// TYPES.len() + n`. Never taken back, as on Windows; read without a
 /// lock, from any context.
+// ATOMIC(protocol(Lock-Free Publication and Claims)): dynamic driver object-type slots published permanently via CAS
 static MADE: [AtomicPtr<ObjectType>; DRIVER_TYPES] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; DRIVER_TYPES];
 
@@ -1051,9 +1054,11 @@ pub unsafe extern "C" fn ObCreateObjectType(
 
 /// What hides type indices in object headers. Chosen once, before the
 /// first object is made.
+// ATOMIC(debt(BootOnce)): 8-bit object-header type cookie initialized once in ob::init
 static COOKIE: AtomicU8 = AtomicU8::new(0);
 /// Full 64-bit per-boot CSPRNG cookie used to authenticate live `OBJECT_HEADER`
 /// blocks lock-free in [`verified_block_of_type`] without acquiring `POOL.lock()`.
+// ATOMIC(debt(BootOnce)): 64-bit object-header integrity cookie initialized once in ob::init
 static HEADER_COOKIE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Compute the non-zero 32-bit authentication tag stored in
@@ -2704,6 +2709,7 @@ pub unsafe extern "C" fn ObInsertObject(
 /// linked through their headers as Windows links them: `NextToFree`
 /// shares its place with the handle count, which no longer counts
 /// anything.
+// ATOMIC(protocol(Deferred Object Reclamation)): lock-free Treiber stack of objects deferred to PASSIVE_LEVEL deletion
 static DEFERRED: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
 
 /// The work item that deletes deferred objects: queued whenever `DEFERRED`
@@ -2736,6 +2742,7 @@ fn next_to_free(body: *mut u8) -> *mut *mut u8 {
 /// Whether `DEFERRED_WORK` is currently queued (prevents double-queueing while
 /// allowing a worker to re-queue immediately after popping one item so a
 /// blocking delete never stalls subsequent deferred objects).
+// ATOMIC(protocol(Deferred Object Reclamation)): single-consumer work-item latch Dekker-paired with DEFERRED stacks
 static DEFERRED_QUEUED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Static DPC used by [`defer`] when the final reference drops while holding a
@@ -2760,6 +2767,7 @@ static DEFERRED_DPC: DeferredDpc = DeferredDpc(UnsafeCell::new(core::mem::MaybeU
 /// one entry per object is linked at a time (unbounded capacity, zero drops,
 /// zero allocation). `DEFERRED_QUEUED` serializes the pop section in
 /// [`delete_deferred`] (single consumer), eliminating pop-side ABA.
+// ATOMIC(protocol(Deferred Object Reclamation)): lock-free Treiber stack of deferred namespace delete checks
 static DEFERRED_NAME_HEAD: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Pointer to a named object's intrusive `NameCheckLink::next` slot.
@@ -2773,6 +2781,7 @@ unsafe fn next_name_check(info: *mut OBJECT_HEADER_NAME_INFO) -> *mut *mut u8 {
 }
 
 fn has_deferred_work() -> bool {
+    // SeqCst: pairs with `defer`/`defer_name_check` push + `DEFERRED_QUEUED` Dekker.
     !DEFERRED.load(Ordering::SeqCst).is_null()
         || !DEFERRED_NAME_HEAD.load(Ordering::SeqCst).is_null()
 }
@@ -2784,6 +2793,7 @@ fn has_deferred_work() -> bool {
 /// No Band 4 (`HIGH_LEVEL`, rank >= `DpcQueue`) lock is held.
 unsafe fn schedule_deferred_work() {
     if crate::ke::spinlock::held_depth() > 0 || irql::current() > irql::DISPATCH_LEVEL {
+        // SeqCst: pairs with `delete_deferred`'s store(DEFERRED_QUEUED=false)/has_deferred_work Dekker.
         if !DEFERRED_QUEUED.load(Ordering::SeqCst) {
             // SAFETY: `DEFERRED_DPC` was initialized in `init`; queueing an
             // already-queued DPC is a safe no-op.
@@ -2795,6 +2805,7 @@ unsafe fn schedule_deferred_work() {
                 );
             }
         }
+    // SeqCst: pairs with `delete_deferred`'s store(DEFERRED_QUEUED=false)/has_deferred_work Dekker.
     } else if !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
         // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`, so the static work
         // item is not currently on any queue.
@@ -2826,6 +2837,7 @@ pub(super) unsafe fn defer_name_check(body: *mut u8) {
         let mut head = DEFERRED_NAME_HEAD.load(Ordering::Acquire);
         loop {
             link.write(head);
+            // SeqCst: pairs with `delete_deferred`'s clear(DEFERRED_QUEUED)/load(DEFERRED_NAME_HEAD) Dekker.
             match DEFERRED_NAME_HEAD.compare_exchange_weak(
                 head,
                 body,
@@ -2851,6 +2863,7 @@ unsafe extern "C" fn deferred_dpc_cb(
     _: *mut c_void,
     _: *mut c_void,
 ) {
+    // SeqCst: pairs with `delete_deferred`'s store(DEFERRED_QUEUED=false)/has_deferred_work Dekker.
     if has_deferred_work() && !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
         // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`.
         unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
@@ -2875,6 +2888,7 @@ unsafe fn defer(body: *mut u8) {
         // SAFETY: per the contract: the header is this function's alone
         // until the object is on the list.
         unsafe { next_to_free(body).write(head) };
+        // SeqCst: pairs with `delete_deferred`'s clear(DEFERRED_QUEUED)/load(DEFERRED) Dekker.
         match DEFERRED.compare_exchange_weak(head, body, Ordering::SeqCst, Ordering::Acquire) {
             Ok(_) => break,
             Err(now) => head = now,
@@ -2893,12 +2907,14 @@ unsafe fn defer(body: *mut u8) {
 unsafe extern "C" fn delete_deferred(_: *mut c_void) {
     // Pop a single item from the lock-free delete stack.
     let body = loop {
+        // SeqCst: pairs with `defer`'s push CAS and `DEFERRED_QUEUED` Dekker.
         let head = DEFERRED.load(Ordering::SeqCst);
         if head.is_null() {
             break core::ptr::null_mut();
         }
         // SAFETY: `head` is a deferred unreferenced object; we read its link
         // while still owning the pop attempt (re-verified by CAS).
+        // SeqCst: pairs with `defer`'s push CAS and `DEFERRED_QUEUED` Dekker.
         let next = unsafe { next_to_free(head).read() };
         if DEFERRED
             .compare_exchange_weak(head, next, Ordering::SeqCst, Ordering::Acquire)
@@ -2909,12 +2925,14 @@ unsafe extern "C" fn delete_deferred(_: *mut c_void) {
     };
     // Pop a single item from the intrusive deferred name-check stack.
     let name_body = loop {
+        // SeqCst: pairs with `defer_name_check`'s push CAS and `DEFERRED_QUEUED` Dekker.
         let head = DEFERRED_NAME_HEAD.load(Ordering::SeqCst);
         if head.is_null() {
             break core::ptr::null_mut();
         }
         // SAFETY: `head` carries a counted reference from `defer_name_check`
         // and `DEFERRED_QUEUED` serializes consumers while popping.
+        // SeqCst: pairs with `defer_name_check`'s push CAS and `DEFERRED_QUEUED` Dekker.
         let next = unsafe { next_name_check(name_info(head)).read() };
         if DEFERRED_NAME_HEAD
             .compare_exchange_weak(head, next, Ordering::SeqCst, Ordering::Acquire)
@@ -2925,6 +2943,7 @@ unsafe extern "C" fn delete_deferred(_: *mut c_void) {
     };
     // `ex::work` already unlinked `DEFERRED_WORK` before invoking us; mark it
     // available and re-queue immediately if more deferred items remain.
+    // SeqCst: pairs with `defer`/`defer_name_check`'s push CAS + `DEFERRED_QUEUED` Dekker.
     DEFERRED_QUEUED.store(false, Ordering::SeqCst);
     if has_deferred_work() && !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
         // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`.
@@ -2939,6 +2958,7 @@ unsafe extern "C" fn delete_deferred(_: *mut c_void) {
         unsafe {
             let info = name_info(name_body);
             if !info.is_null() {
+                // SeqCst: pairs with `defer_name_check`'s `fetch_or(NAME_CHECK_QUEUED)` and `check_deferred_name_delete_inline`.
                 core::sync::atomic::AtomicU32::from_ptr(&raw mut (*info).Reserved)
                     .fetch_and(!NAME_CHECK_QUEUED, Ordering::SeqCst);
             }

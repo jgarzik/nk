@@ -68,7 +68,9 @@ pub struct Bcb {
     uses_resource: Cell<bool>,
     /// VACB index (`NO_VACB` when unmapped), paired with `base_address` via
     /// Acquire/Release ordering so `take_dirty_run` can read them race-free.
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): VACB index published Release with base_address for take_dirty_run
     vacb: AtomicUsize,
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): mapped VA published Release with vacb for take_dirty_run
     base_address: AtomicUsize,
     pub scm: *const Scm,
     resource: UnsafeCell<ERESOURCE>,
@@ -116,7 +118,9 @@ fn uses_resource(scm: &Scm) -> bool {
 #[repr(C)]
 struct Obcb {
     node_type: u16,
+    // ATOMIC(debt(Scm.bcb_lock)): tracks BCB resource ownership across pin/unpin
     holds_resource: AtomicBool,
+    // ATOMIC(lock): pin reference count gating BCB unpin and resource release
     ref_count: AtomicU32,
     scm: *const Scm,
     /// Non-null when created by `CcRemapBcb`: holds one reference on `parent`

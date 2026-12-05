@@ -132,7 +132,9 @@ struct InPage {
     io_event: KEVENT,
     iosb: IO_STATUS_BLOCK,
     /// The reader's reference and each waiter's.
+    // ATOMIC(lock): ReadInFlight shared reader and waiter reference count
     refs: AtomicU32,
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): ReadInFlight completion status published before waking waiters
     status: AtomicI32,
     mdl: MDL,
     pages: [u64; CLUSTER],

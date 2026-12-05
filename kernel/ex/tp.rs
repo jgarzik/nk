@@ -71,7 +71,9 @@ struct WcpPayload {
 #[repr(C)]
 pub struct WaitCompletionPacket {
     wait_block: object::Opaque<KWAIT_BLOCK>,
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): intrusive wait-completion wake list handoff
     wake_link: AtomicPtr<WaitCompletionPacket>,
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): wait association generation distinguishing stale completions
     wait_gen: AtomicU64,
     /// Passive-level serializer for `NtAssociateWaitCompletionPacket` and
     /// `NtCancelWaitCompletionPacket` so concurrent associate/cancel calls

@@ -491,6 +491,7 @@ pub unsafe extern "C" fn KeInsertQueueApc(
                     (signal, false)
                 } else {
                     pending(target).store(1, Ordering::Release);
+                    // SeqCst: pairs with target's Dekker fences in `interrupts_wait`, `switched_in`, and region-leave.
                     fence(Ordering::SeqCst);
                     let d = disables(target);
                     let place = Place::Waiting(byte(target, WAIT_IRQL));
@@ -511,8 +512,7 @@ pub unsafe extern "C" fn KeInsertQueueApc(
         };
         let boost = increment.clamp(0, i32::from(i8::MAX)) as i8;
         if is_user_apc {
-            // Full `SeqCst` fence after linking into the user APC queue pairs
-            // with the `SeqCst` fence in `wait::alertable_wait_begins`.
+            // SeqCst: pairs with the `SeqCst` fence in `wait::alertable_wait_begins`.
             fence(Ordering::SeqCst);
             let user_woken = super::wait::interrupt_for_user_apc(target);
             if boost > 0 {
@@ -669,8 +669,7 @@ pub fn kernel_disable_raised(by: i16) {
             .fetch_add(by, Ordering::Release)
             .wrapping_add(by);
         if by != 0 && now == 0 {
-            // The disable count cleared before the queue is read: see
-            // `KeInsertQueueApc`.
+            // SeqCst: pairs with `KeInsertQueueApc`'s fence between pending store and disable-count load.
             fence(Ordering::SeqCst);
             if !empty(kernel_queue(me)) && special_disable(me).load(Ordering::Relaxed) == 0 {
                 check_delivery(me);
@@ -693,8 +692,7 @@ pub extern "C" fn KeLeaveGuardedRegion() {
     // SAFETY: the running thread.
     unsafe {
         if special_disable(me).fetch_add(1, Ordering::Release) == -1 {
-            // The disable count cleared before the queue is read: see
-            // `KeInsertQueueApc`.
+            // SeqCst: pairs with `KeInsertQueueApc`'s fence between pending store and special-disable load.
             fence(Ordering::SeqCst);
             if !empty(kernel_queue(me)) {
                 check_delivery(me);
@@ -720,7 +718,7 @@ pub extern "C" fn KeAreAllApcsDisabled() -> u8 {
 /// pending that it must deliver first (`STATUS_KERNEL_APC`).
 pub fn interrupts_wait() -> bool {
     let me = thread::current();
-    // The wait begun before the flag is read: see `KeInsertQueueApc`.
+    // SeqCst: pairs with `KeInsertQueueApc`'s fence between pending store and wait-register claim.
     fence(Ordering::SeqCst);
     // SAFETY: the running thread.
     unsafe {
@@ -732,9 +730,7 @@ pub fn interrupts_wait() -> bool {
 /// were queued for it meanwhile, interrupt this processor at
 /// `APC_LEVEL`; they run once the thread's IRQL is below that.
 pub fn switched_in() {
-    // `STATE = RUNNING` and `next_processor` were written before the
-    // switch, and `KeInsertQueueApc` sets `pending` before reading them:
-    // one of the two sees the other.
+    // SeqCst: pairs with `KeInsertQueueApc`'s fence between pending store and state/CPU inspection.
     fence(Ordering::SeqCst);
     // SAFETY: the running thread.
     if unsafe { pending(thread::current()) }.load(Ordering::Acquire) != 0 {

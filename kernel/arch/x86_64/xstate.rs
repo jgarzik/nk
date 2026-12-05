@@ -58,6 +58,7 @@ fn caps() -> &'static XStateCaps {
 /// assembly entry stubs and user-copy leaves before executing `stac`/`clac`
 /// so CPUs without SMAP never `#UD`.
 #[unsafe(no_mangle)]
+// ATOMIC(abi): read by x86_64 usercopy assembly stubs to gate stac/clac
 pub static NK_SMAP_ENABLED: AtomicU8 = AtomicU8::new(0);
 
 fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {

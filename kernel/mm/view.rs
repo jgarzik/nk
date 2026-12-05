@@ -59,8 +59,10 @@ pub(super) struct PagefileBacking {
     /// Standalone backing `ControlArea` (`flags = NO_MODIFIED_WRITING`,
     /// `file == null`, `sop == null`).
     ca: *mut ControlArea,
+    // ATOMIC(debt(Rank::Pfn)): section maximum size duplicated beside ControlArea
     max_size: AtomicU64,
     /// Global commit pages charged by this section (`0` for `SEC_RESERVE`).
+    // ATOMIC(debt(Rank::Pfn)): section commit charge updated under section extension
     committed_charge: AtomicU64,
     protect: u32,
     alloc_attrs: u32,

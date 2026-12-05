@@ -412,6 +412,66 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(len(errors), 7)
             self.assertTrue(all("kernel/ps/bad.rs" in e for e in errors))
 
+    def test_atomics_tags_protocol_abi_write_only_and_seqcst(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "doc/LOCKING.md": (
+                        "# Locking\n\n"
+                        "### Valid Protocol\n"
+                        "Documented protocol.\n"
+                    ),
+                    "kernel/foo/bad.rs": (
+                        "struct S {\n"
+                        "    untagged: AtomicU32,\n"
+                        "    // ATOMIC(abi): invalid path\n"
+                        "    bad_abi: AtomicU32,\n"
+                        "    // ATOMIC(protocol(No Such Heading)): bad ref\n"
+                        "    bad_proto: AtomicU32,\n"
+                        "    // ATOMIC(protocol(Valid Protocol)): good ref\n"
+                        "    ok_proto: AtomicU32,\n"
+                        "    // ATOMIC(debt(MyLock)): transitional\n"
+                        "    debt_word: AtomicU32,\n"
+                        "}\n"
+                        "// ATOMIC(stat): write-only counter\n"
+                        "static WO: AtomicU64 = AtomicU64::new(0);\n"
+                        "// ATOMIC(stat): tail-return id generator\n"
+                        "static ID_GEN: AtomicU64 = AtomicU64::new(1);\n"
+                        "// ATOMIC(abi): exported pub static\n"
+                        "pub static EXP_ABI: AtomicU8 = AtomicU8::new(0);\n"
+                        "fn f() -> u64 {\n"
+                        "    WO.fetch_add(1, Ordering::Relaxed);\n"
+                        "    let _ = WO.fetch_sub(1, Ordering::Relaxed);\n"
+                        "    WO.store(0, Ordering::Relaxed);\n"
+                        "    let _ = ID_GEN.load(Ordering::SeqCst);\n"
+                        "    // SeqCst: pairs with writer fence\n"
+                        "    let _ = ID_GEN.load(Ordering::SeqCst);\n"
+                        "    ID_GEN.fetch_add(1, Ordering::Relaxed)\n"
+                        "}\n"
+                        "#[cfg(feature = \"selftest\")]\n"
+                        "static ST_UNTAGGED: AtomicU32 = AtomicU32::new(0);\n"
+                    ),
+                    "kernel/arch/x86_64/ok.rs": (
+                        "// ATOMIC(abi): read by asm stub\n"
+                        "static OK_ARCH_ABI: AtomicU8 = AtomicU8::new(0);\n"
+                        "fn r() -> u8 { OK_ARCH_ABI.load(Ordering::Relaxed) }\n"
+                    ),
+                },
+            )
+            errors = gate.check_atomics(repo)
+            self.assertEqual(len(errors), 5, errors)
+            self.assertTrue(any("atomic-tag:" in e and "untagged" in e for e in errors))
+            self.assertTrue(any("atomic-abi:" in e and "bad_abi" in e for e in errors))
+            self.assertTrue(any("atomic-protocol:" in e and "bad_proto" in e for e in errors))
+            self.assertTrue(any("atomic-write-only:" in e and "WO" in e for e in errors))
+            self.assertTrue(any("atomic-seqcst:" in e and "kernel/foo/bad.rs:22" in e for e in errors))
+
+            prod, _ = gate.measure_metrics(repo)
+            self.assertEqual(prod["foo"]["atomics"], 8)
+            self.assertEqual(prod["foo"]["atomics_debt"], 1)
+            self.assertEqual(prod["foo"]["seq_cst"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

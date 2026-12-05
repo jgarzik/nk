@@ -94,8 +94,11 @@ pub struct FbSink {
     /// Tri-state bugcheck guard (`PANIC_*`) + cursor used exclusively on the
     /// forced `kd::stop` path (single stopping CPU, zero aliasing with
     /// `con`/`cells`).
+    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): tri-state transition to lock-free bugcheck console after kd::stop
     panic_state: AtomicU8,
+    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): bugcheck console column owned exclusively by stopping CPU
     panic_col: AtomicUsize,
+    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): bugcheck console row owned exclusively by stopping CPU
     panic_row: AtomicUsize,
 }
 

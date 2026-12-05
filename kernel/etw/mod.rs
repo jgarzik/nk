@@ -317,6 +317,7 @@ pub extern "C" fn EtwProviderEnabled(_handle: REGHANDLE, _level: u8, _keyword: u
 }
 
 /// The count of the last activity id made.
+// ATOMIC(stat): monotonic ETW activity ID counter
 static ACTIVITY_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// [`EtwActivityIdControl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-etwactivityidcontrol):

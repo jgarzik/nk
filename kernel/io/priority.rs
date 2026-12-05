@@ -24,6 +24,7 @@ const ROUTINES: usize = 8;
 
 /// A registered routine slot: its driver, or null when free.
 struct Routine {
+    // ATOMIC(debt(io::DATABASE)): registered priority-hint slot driver pointer
     driver: AtomicPtr<DRIVER_OBJECT>,
 }
 

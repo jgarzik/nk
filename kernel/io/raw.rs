@@ -25,8 +25,10 @@ use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 
 /// RAW's driver object.
+// ATOMIC(debt(BootOnce)): RAW filesystem driver object set once at init
 static DRIVER: AtomicPtr<DRIVER_OBJECT> = AtomicPtr::new(core::ptr::null_mut());
 /// RAW's control devices: disk, CD-ROM, tape.
+// ATOMIC(debt(BootOnce)): RAW control device objects set once at init
 static CONTROL: [AtomicPtr<DEVICE_OBJECT>; 3] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; 3];
 

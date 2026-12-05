@@ -31,6 +31,7 @@ use nk_fsrtl::tunnel::Limits;
 /// Whether a short name's extension of more than three characters ends
 /// in `~` (`RtlGenerate8dot3Name`): Windows' `FsRtlSafeExtensions`, true
 /// unless the registry's `Win95TruncatedExtensions` says otherwise.
+// ATOMIC(stat): FsRtlSafeExtensions configuration flag
 static SAFE_EXTENSIONS: AtomicBool = AtomicBool::new(true);
 
 /// The key Windows reads the file systems' compatibility values from.
@@ -61,9 +62,11 @@ fn value(name: &str) -> Option<u32> {
 
 /// How many entries a tunnel cache keeps (Windows' `TunnelMaxEntries`,
 /// 256 unless the registry says otherwise).
+// ATOMIC(stat): TunnelMaxEntries configuration knob
 static TUNNEL_ENTRIES: AtomicU32 = AtomicU32::new(256);
 /// How many seconds an entry is kept (15 unless the registry says
 /// otherwise).
+// ATOMIC(stat): TunnelMaxAge configuration knob
 static TUNNEL_AGE: AtomicU32 = AtomicU32::new(15);
 
 /// The tunnel caches' limits.
@@ -707,13 +710,10 @@ pub extern "C" fn FsRtlSendModernAppTermination(
     nk_ntabi::status::STATUS_SUCCESS
 }
 
-/// Registered MUP callback table (`FsRtlRegisterMupCalls`, `mup.sys`).
-static MUP_CALLS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
 #[cfg(feature = "selftest")]
 /// Returns whether `mup.sys` has registered its UNC callback table.
 pub fn mup_calls_registered() -> bool {
-    MUP_CALLS.load(core::sync::atomic::Ordering::Acquire) != 0
+    crate::testhooks::mup_calls_registered()
 }
 
 /// `FsRtlRegisterMupCalls`: register the Multiple UNC Provider dispatch table
@@ -724,7 +724,7 @@ pub extern "C" fn FsRtlRegisterMupCalls(
     if mup_calls.is_null() {
         return nk_ntabi::status::STATUS_INVALID_PARAMETER;
     }
-    MUP_CALLS.store(mup_calls.addr(), core::sync::atomic::Ordering::Release);
+    crate::testhooks::note_mup_calls(mup_calls.addr());
     nk_ntabi::status::STATUS_SUCCESS
 }
 

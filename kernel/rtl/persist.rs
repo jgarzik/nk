@@ -16,6 +16,7 @@ const TARGET: &str = "TargetNtPath";
 
 /// Set once a map has been found absent: Windows looks no more after
 /// that, for either type.
+// ATOMIC(protocol(Lock-Free Publication and Claims)): one-shot negative cache for absent persisted-state map
 static NO_MAP: AtomicBool = AtomicBool::new(false);
 
 /// The NUL-terminated string at `s`, without its NUL.
@@ -153,6 +154,7 @@ pub extern "C" fn RtlFlushNonVolatileMemory(
     if nv_buffer.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    // SeqCst: full-barrier ABI required by `RtlFlushNonVolatileMemory`.
     core::sync::atomic::fence(Ordering::SeqCst);
     STATUS_SUCCESS
 }

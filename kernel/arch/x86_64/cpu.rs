@@ -88,12 +88,15 @@ struct CpuArea {
 #[repr(C)]
 struct Private {
     /// Top of the current thread's kernel stack, read by `nk_syscall_entry`.
+    // ATOMIC(abi): per-CPU syscall kernel stack top read by nk_syscall_entry asm via GS
     kernel_rsp0: AtomicU64,
     /// Scratch slot where `nk_syscall_entry` stashes the user RSP before
     /// switching to `kernel_rsp0`.
+    // ATOMIC(abi): per-CPU user RSP scratch slot written by nk_syscall_entry asm via GS
     user_rsp_scratch: AtomicU64,
     /// Lowest address of the kernel stack this processor is running on,
     /// or 0 while it is still on the loader's.
+    // ATOMIC(abi): per-CPU kernel stack base read by trap/overflow asm via GS
     stack_base: AtomicU64,
     /// State the generic kernel keeps per processor.
     generic: PerCpu,
@@ -136,6 +139,7 @@ static BOOT_CPU: Shared = Shared(UnsafeCell::new(CpuArea {
 }));
 
 /// Each processor's area, by processor number; null until it has one.
+// ATOMIC(protocol(Per-CPU State)): per-CPU CpuArea pointer table published on bring-up
 static AREAS: [AtomicPtr<CpuArea>; MAX_CPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS];
 

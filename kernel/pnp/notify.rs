@@ -39,6 +39,7 @@ use nk_ntabi::status::*;
 /// Monotonic identifier for registrations and unregister claims so queued
 /// worker deliveries never match a replacement registration that reused an
 /// address (ABA).
+// ATOMIC(stat): monotonic PnP notification registration ID generator
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// One registration. Its address is the opaque handle handed to the driver;

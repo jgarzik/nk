@@ -59,7 +59,9 @@ struct TrimEvent(UnsafeCell<MaybeUninit<KEVENT>>);
 unsafe impl Sync for TrimEvent {}
 
 static TRIM_EVENT: TrimEvent = TrimEvent(UnsafeCell::new(MaybeUninit::uninit()));
+// ATOMIC(debt(BootOnce)): one-shot working-set trimmer startup latch
 static STARTED: AtomicBool = AtomicBool::new(false);
+// ATOMIC(stat): cumulative trimmed page counter
 static TRIMMED_PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// Start the working-set trimmer system thread. Called once during boot.

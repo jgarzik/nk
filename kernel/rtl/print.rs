@@ -178,8 +178,10 @@ unsafe extern "C" fn nk_dbg_print(args: *const u64) -> u32 {
 
 /// The filter masks of the components (`nk_rtl::dbgfilter`), and the
 /// one that applies to all of them.
+// ATOMIC(stat): per-component DbgPrintEx filter masks
 static COMPONENT_MASKS: [AtomicU32; dbgfilter::COMPONENTS] =
     [const { AtomicU32::new(0) }; dbgfilter::COMPONENTS];
+// ATOMIC(stat): legacy DbgPrint Win2000 filter mask
 static WIN2000_MASK: AtomicU32 = AtomicU32::new(dbgfilter::WIN2000_AT_BOOT);
 
 /// Whether a message of `component` at `level` is let through.
