@@ -1284,7 +1284,7 @@ def check_atomics(repo: pathlib.Path) -> list[str]:
                 cls = tag.group("cls")
                 if cls == "abi":
                     is_no_mangle = any(
-                        h.startswith("#[") and re.search(r"\bno_mangle\b", h)
+                        re.match(r"^#\[\s*(?:unsafe\s*\(\s*)?no_mangle\s*\)?\s*\]", h)
                         for h in header
                     )
                     if not (

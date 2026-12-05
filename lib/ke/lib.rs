@@ -1144,44 +1144,48 @@ impl<T> BootOnce<T> {
     }
 
     /// Return `&T`, initializing once with `init` on first call (spinning if
-    /// another caller is concurrently initializing).
+    /// another caller is concurrently initializing). If an initializing closure
+    /// unwinds, state resets to uninitialized and any concurrent or subsequent
+    /// caller retries initialization with its own `init`.
     pub fn get_or_init(&self, init: impl FnOnce() -> T) -> &T {
-        if let Some(v) = self.try_get() {
-            return v;
-        }
-        if self
-            .state
-            .compare_exchange(
-                Self::UNINIT,
-                Self::INITING,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            struct ResetOnDrop<'a>(Option<&'a AtomicU8>);
-            impl Drop for ResetOnDrop<'_> {
-                fn drop(&mut self) {
-                    if let Some(state) = self.0 {
-                        state.store(BootOnce::<()>::UNINIT, Ordering::Release);
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                Self::READY => {
+                    // SAFETY: `READY` was stored with `Release` after writing `value`.
+                    return unsafe { (*self.value.get()).assume_init_ref() };
+                }
+                Self::UNINIT => {
+                    if self
+                        .state
+                        .compare_exchange(
+                            Self::UNINIT,
+                            Self::INITING,
+                            Ordering::Acquire,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
+                    {
+                        struct ResetOnDrop<'a>(Option<&'a AtomicU8>);
+                        impl Drop for ResetOnDrop<'_> {
+                            fn drop(&mut self) {
+                                if let Some(state) = self.0 {
+                                    state.store(BootOnce::<()>::UNINIT, Ordering::Release);
+                                }
+                            }
+                        }
+                        let mut reset = ResetOnDrop(Some(&self.state));
+                        let val = init();
+                        reset.0 = None;
+                        // SAFETY: this thread exclusively won `UNINIT -> INITING`; no reader
+                        // accesses `value` until `state` becomes `READY`.
+                        unsafe { (*self.value.get()).write(val) };
+                        self.state.store(Self::READY, Ordering::Release);
+                        // SAFETY: `value` was just initialized and is immutable for `&self`.
+                        return unsafe { (*self.value.get()).assume_init_ref() };
                     }
                 }
+                _ => core::hint::spin_loop(),
             }
-            let mut reset = ResetOnDrop(Some(&self.state));
-            let val = init();
-            reset.0 = None;
-            // SAFETY: this thread exclusively won `UNINIT -> INITING`; no reader
-            // accesses `value` until `state` becomes `READY`.
-            unsafe { (*self.value.get()).write(val) };
-            self.state.store(Self::READY, Ordering::Release);
-            // SAFETY: `value` was just initialized and is immutable for `&self`.
-            return unsafe { (*self.value.get()).assume_init_ref() };
-        }
-        loop {
-            if let Some(v) = self.try_get() {
-                return v;
-            }
-            core::hint::spin_loop();
         }
     }
 
@@ -1238,9 +1242,20 @@ pub unsafe trait OwnerWitness<W> {}
 /// cell.set(&w, 1);
 /// ```
 ///
+/// ```compile_fail
+/// use nk_ke::OwnerCell;
+///
+/// struct ThisCpu;
+/// // `OwnerCell` is `!Sync` so safe code cannot share a standalone cell across CPUs:
+/// static SHARED: OwnerCell<u32, ThisCpu> = OwnerCell::new(0);
+/// ```
+///
 /// # Invariants
 /// - Every read and write requires a live `OwnerWitness<W>`, ensuring
 ///   single-owner non-reentrant access.
+/// - `!Sync` (inherited from `UnsafeCell<T>`): enclosing per-CPU/per-thread
+///   structures that implement `Sync` are responsible for proving current-CPU /
+///   current-thread identity before handing out `&OwnerCell<T, W>`.
 /// - Shared-witness methods (`get`, `set`, `replace`, `update`) never expose
 ///   references to the interior value across user closures or `Drop`, matching
 ///   `core::cell::Cell`'s aliasing discipline.
@@ -1249,11 +1264,6 @@ pub struct OwnerCell<T, W> {
     value: UnsafeCell<T>,
     _witness: PhantomData<fn() -> W>,
 }
-
-// SAFETY: `OwnerCell<T, W>` is only accessible through an `OwnerWitness<W>`,
-// which guarantees single-owner, non-reentrant access; `T: Send` allows the
-// owning thread to migrate between CPUs between accesses.
-unsafe impl<T: Send, W> Sync for OwnerCell<T, W> {}
 
 impl<T, W> OwnerCell<T, W> {
     /// Create a new owner-scoped cell.
@@ -1961,6 +1971,54 @@ mod tests {
         assert!(!bo.is_initialized());
         assert_eq!(bo.try_init(42), Ok(&42));
         assert_eq!(bo.get(), &42);
+    }
+
+    #[test]
+    fn boot_once_get_or_init_unblocks_concurrent_waiter_after_panic() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let bo = Arc::new(BootOnce::<u32>::new());
+        let entered = Arc::new(AtomicBool::new(false));
+        let proceed = Arc::new(AtomicBool::new(false));
+
+        let bo1 = Arc::clone(&bo);
+        let entered1 = Arc::clone(&entered);
+        let proceed1 = Arc::clone(&proceed);
+        let t1 = std::thread::spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = bo1.get_or_init(|| {
+                    entered1.store(true, Ordering::Release);
+                    while !proceed1.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    panic!("concurrent init failed");
+                });
+            }));
+        });
+
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let bo2 = Arc::clone(&bo);
+        let t2 = std::thread::spawn(move || {
+            let v = *bo2.get_or_init(|| 99);
+            let _ = tx.send(v);
+        });
+
+        // Give `t2` time to enter `get_or_init` and observe `INITING`.
+        std::thread::sleep(Duration::from_millis(20));
+        proceed.store(true, Ordering::Release);
+        t1.join().unwrap();
+
+        let got = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("concurrent waiter deadlocked after initializer panicked");
+        assert_eq!(got, 99);
+        assert_eq!(bo.get(), &99);
+        t2.join().unwrap();
     }
 
     fn entries(n: usize) -> Vec<ListEntry> {

@@ -485,6 +485,12 @@ class UnsafeAuditGateTests(unittest.TestCase):
                         "// no_mangle in comment must not pass abi scope\n"
                         "// ATOMIC(abi): fake no_mangle comment\n"
                         "static COMMENT_NM: AtomicU8 = AtomicU8::new(0);\n"
+                        "#[allow(dead_code)] // no_mangle\n"
+                        "// ATOMIC(abi): trailing comment on attr must not pass abi scope\n"
+                        "static ATTR_TRAIL_NM: AtomicU8 = AtomicU8::new(0);\n"
+                        "#[doc = \"no_mangle\"]\n"
+                        "// ATOMIC(abi): doc string must not pass abi scope\n"
+                        "static ATTR_DOC_NM: AtomicU8 = AtomicU8::new(0);\n"
                         "// ATOMIC(stat): swap-only write-only static\n"
                         "static SWAP_WO: AtomicU32 = AtomicU32::new(0);\n"
                         "// ATOMIC(stat): match-arm store write-only static\n"
@@ -496,7 +502,7 @@ class UnsafeAuditGateTests(unittest.TestCase):
                         "        0 => MATCH_WO.store(1, Ordering::Relaxed),\n"
                         "        _ => MATCH_WO.store({ 2 }, Ordering::Relaxed),\n"
                         "    }\n"
-                        "    CRATE_PRIV.load(SeqCst) ^ COMMENT_NM.load(Ordering::Relaxed)\n"
+                        "    CRATE_PRIV.load(SeqCst) ^ COMMENT_NM.load(Ordering::Relaxed) ^ ATTR_TRAIL_NM.load(Ordering::Relaxed) ^ ATTR_DOC_NM.load(Ordering::Relaxed)\n"
                         "}\n"
                     ),
                 },
@@ -507,6 +513,12 @@ class UnsafeAuditGateTests(unittest.TestCase):
             )
             self.assertTrue(
                 any("atomic-abi:" in e and "COMMENT_NM" in e for e in errors), errors
+            )
+            self.assertTrue(
+                any("atomic-abi:" in e and "ATTR_TRAIL_NM" in e for e in errors), errors
+            )
+            self.assertTrue(
+                any("atomic-abi:" in e and "ATTR_DOC_NM" in e for e in errors), errors
             )
             self.assertTrue(
                 any("atomic-write-only:" in e and "SWAP_WO" in e for e in errors),
@@ -524,7 +536,7 @@ class UnsafeAuditGateTests(unittest.TestCase):
             )
             prod, _ = gate.measure_metrics(repo)
             self.assertEqual(prod["foo"]["seq_cst"], 1)
-            self.assertEqual(prod["foo"]["atomics"], 5)
+            self.assertEqual(prod["foo"]["atomics"], 7)
 
 
 if __name__ == "__main__":
