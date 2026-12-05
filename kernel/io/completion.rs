@@ -401,7 +401,7 @@ pub(crate) fn create_io_completion(
         (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
     )?;
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
-    let h = handle::open_typed(
+    let pending = handle::PendingHandle::reserve_typed(
         &target_ref,
         granted,
         Attributes {
@@ -410,10 +410,7 @@ pub(crate) fn create_io_completion(
         },
         kernel_handle,
     )?;
-    if let Err(st) = io_completion_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    pending.publish_to(io_completion_handle)?;
     Ok(if existed {
         STATUS_OBJECT_NAME_EXISTS
     } else {
@@ -440,7 +437,7 @@ pub(crate) fn open_io_completion(
     let (found, granted) =
         ob::open_by_name_typed::<IoCompletion>(root, &name, oa_attrs, desired_access, rq)?;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let h = handle::open_typed(
+    let pending = handle::PendingHandle::reserve_typed(
         &found,
         granted,
         Attributes {
@@ -449,10 +446,7 @@ pub(crate) fn open_io_completion(
         },
         kernel_handle,
     )?;
-    if let Err(st) = io_completion_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    pending.publish_to(io_completion_handle)?;
     Ok(STATUS_SUCCESS)
 }
 

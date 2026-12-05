@@ -310,7 +310,8 @@ fn file_ext_test() -> Result<(), &'static str> {
             ..Default::default()
         };
         let krq = crate::svc::capture::Requestor::kernel();
-        let bad = file::open_as(&req, &name_u16, &bad_extra, &krq);
+        let bad = file::open_pending_as(&req, &name_u16, &bad_extra, &krq)
+            .and_then(|(p, r)| p.publish().map(|(h, _)| (h, r)));
 
         // 2. Valid lower-device hint bypasses upper filter AND preserves
         //    per-file context + txn block through IRP_MJ_CLOSE.
@@ -319,7 +320,8 @@ fn file_ext_test() -> Result<(), &'static str> {
             txn_parameters: FAKE_TXN,
             ..Default::default()
         };
-        let good = file::open_as(&req, &name_u16, &good_extra, &krq);
+        let good = file::open_pending_as(&req, &name_u16, &good_extra, &krq)
+            .and_then(|(p, r)| p.publish().map(|(h, _)| (h, r)));
         if let Ok((h, _)) = good {
             let _ = file::close(h);
         }

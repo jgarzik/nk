@@ -213,7 +213,7 @@ pub(crate) fn create_wait_completion_packet(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
-    let h = handle::open_typed(
+    let pending = handle::PendingHandle::reserve_typed(
         &held,
         desired_access,
         Attributes {
@@ -222,10 +222,7 @@ pub(crate) fn create_wait_completion_packet(
         },
         kernel_handle,
     )?;
-    if let Err(st) = wcp_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    pending.publish_to(wcp_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -486,7 +483,7 @@ pub(crate) fn create_timer2(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let h = handle::open_typed(
+    let pending = handle::PendingHandle::reserve_typed(
         &held,
         desired_access,
         Attributes {
@@ -495,10 +492,7 @@ pub(crate) fn create_timer2(
         },
         kernel_handle,
     )?;
-    if let Err(st) = timer_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    pending.publish_to(timer_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -642,7 +636,7 @@ pub(crate) fn create_timer(
         (attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
     )?;
     let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
-    let opened = handle::open_typed(
+    let pending = handle::PendingHandle::reserve_typed(
         &final_obj,
         granted,
         Attributes {
@@ -651,13 +645,15 @@ pub(crate) fn create_timer(
         },
         kernel_handle,
     );
-    if opened.is_err() && !existed && !name.is_empty() {
-        // SAFETY: `final_obj` keeps the newly inserted timer alive.
-        unsafe { crate::ob::make_temporary(final_obj.as_ptr().cast()) };
-    }
-    let h = opened?;
-    if let Err(st) = timer_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
+    let publish_res = match pending {
+        Ok(pending) => pending.publish_to(timer_handle),
+        Err(st) => Err(st),
+    };
+    if let Err(st) = publish_res {
+        if !existed && !name.is_empty() {
+            // SAFETY: `final_obj` keeps the newly inserted timer alive.
+            unsafe { crate::ob::make_temporary(final_obj.as_ptr().cast()) };
+        }
         return Err(st);
     }
     Ok(if existed {
@@ -685,7 +681,7 @@ pub(crate) fn open_timer(
     let (held, granted) =
         crate::ob::open_by_name_typed::<UserTimer2>(root, &wide, oa_attrs, desired_access, rq)?;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let h = handle::open_typed(
+    let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
         Attributes {
@@ -694,10 +690,7 @@ pub(crate) fn open_timer(
         },
         kernel_handle,
     )?;
-    if let Err(st) = timer_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    pending.publish_to(timer_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -1260,7 +1253,7 @@ pub(crate) fn create_worker_factory(
     }
     let attrs = oa.map_or(0, |a| a.attributes());
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
-    let h = handle::open_typed(
+    let pending = handle::PendingHandle::reserve_typed(
         &held,
         desired_access,
         Attributes {
@@ -1269,10 +1262,7 @@ pub(crate) fn create_worker_factory(
         },
         kernel_handle,
     )?;
-    if let Err(st) = wf_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    pending.publish_to(wf_handle)?;
     // Bind to IOCP and spawn an initial worker only after handle write-back succeeds
     // so a faulting `wf_handle` never leaves a bound factory or orphan threads.
     // SAFETY: `held` is a live `WorkerFactory` whose delete proc calls `unbind_worker_factory`.

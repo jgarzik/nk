@@ -468,24 +468,7 @@ pub fn open_object_by_ref<T: object::TypedBody>(
     desired_access: u32,
     rq: &Requestor<'_>,
 ) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
-    let mut handle = nk_ntabi::ob::Handle::NULL;
-    // SAFETY: `obj` owns a live OB reference of `T::TYPE`; `&raw mut handle` is a kernel local.
-    let status = unsafe {
-        ObOpenObjectByPointer(
-            obj.as_ptr().cast(),
-            handle_attributes,
-            core::ptr::null_mut(),
-            desired_access,
-            T::TYPE,
-            rq.mode().as_i8(),
-            &raw mut handle,
-        )
-    };
-    if status == STATUS_SUCCESS {
-        Ok(handle)
-    } else {
-        Err(status)
-    }
+    PendingHandle::reserve_by_ref(obj, handle_attributes, desired_access, rq)?.publish()
 }
 
 /// As [`open_with`], supplying an explicit `OB_OPEN_REASON` (`0 = ObCreateHandle`,
@@ -666,13 +649,14 @@ impl PendingHandle {
         })
     }
 
-    /// Reserve a handle slot for a typed [`ObRef<T>`] in the current process
-    /// (or the kernel table when `kernel` is true).
-    pub fn reserve_typed<T: object::TypedBody>(
-        obj: &ObRef<T>,
+    /// Reserve a handle slot for `obj` in the current process (or the kernel
+    /// table when `kernel` is true).
+    fn reserve_current(
+        obj: ObRef,
         access: u32,
         attributes: Attributes,
         kernel: bool,
+        open_reason: u32,
     ) -> Result<Self, NTSTATUS> {
         let proc = current_process();
         let target = if kernel || proc.is_null() || proc == crate::ps::process::system() {
@@ -681,14 +665,77 @@ impl PendingHandle {
             // SAFETY: `proc` is a live non-null `EPROCESS`.
             Some(unsafe { ObRef::<crate::ps::process::Process>::new_typed(proc) })
         };
+        Self::reserve_in(target, obj, access, attributes, kernel, open_reason)
+    }
+
+    /// Reserve a handle slot for a typed [`ObRef<T>`] in the current process
+    /// (or the kernel table when `kernel` is true).
+    pub fn reserve_typed<T: object::TypedBody>(
+        obj: &ObRef<T>,
+        access: u32,
+        attributes: Attributes,
+        kernel: bool,
+    ) -> Result<Self, NTSTATUS> {
+        Self::reserve_current(obj.clone().into_untyped(), access, attributes, kernel, 0)
+    }
+
+    /// Reserve a handle slot for an untyped [`ObRef`] in the current process
+    /// (or the kernel table when `kernel` is true).
+    pub fn reserve_untyped(
+        obj: &ObRef,
+        access: u32,
+        attributes: Attributes,
+        kernel: bool,
+    ) -> Result<Self, NTSTATUS> {
+        Self::reserve_current(obj.clone(), access, attributes, kernel, 0)
+    }
+
+    /// Reserve a handle slot for `obj` in `target`'s process table (or the
+    /// kernel table when `kernel` is true or `target` is `None`), supplying
+    /// `open_reason` (`OB_OPEN_REASON`) to `OpenProcedure`.
+    pub fn reserve_in_process(
+        target: Option<&ObRef<crate::ps::process::Process>>,
+        obj: &ObRef,
+        access: u32,
+        attributes: Attributes,
+        kernel: bool,
+        open_reason: u32,
+    ) -> Result<Self, NTSTATUS> {
         Self::reserve_in(
-            target,
-            obj.clone().into_untyped(),
+            target.cloned(),
+            obj.clone(),
             access,
             attributes,
             kernel,
-            0,
+            open_reason,
         )
+    }
+
+    /// Reserve a handle for `obj` after running `SeAccessCheck` (matching
+    /// `ObOpenObjectByPointer`, `open_reason = ObOpenHandle`).
+    pub fn reserve_by_ref<T: object::TypedBody>(
+        obj: &ObRef<T>,
+        handle_attributes: u32,
+        desired_access: u32,
+        rq: &Requestor<'_>,
+    ) -> Result<Self, NTSTATUS> {
+        let attributes = Attributes {
+            inherit: handle_attributes & OBJ_INHERIT != 0,
+            protect_from_close: handle_attributes & OBJ_PROTECT_CLOSE != 0,
+        };
+        let force_access_check = handle_attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK != 0;
+        // SAFETY: `obj` owns a live `T::TYPE` object reference.
+        let granted = unsafe {
+            super::check_access_with_prev(
+                obj.as_ptr().cast(),
+                desired_access,
+                0,
+                rq.mode().as_i8(),
+                force_access_check,
+            )
+        }?;
+        let kernel = is_kernel_handle_open(rq, handle_attributes);
+        Self::reserve_current(obj.clone().into_untyped(), granted, attributes, kernel, 1)
     }
 
     /// The numeric handle value that will become live once [`Self::publish`] runs.
@@ -702,9 +749,12 @@ impl PendingHandle {
     }
 
     /// Atomically publish the reserved slot so it becomes visible in the handle
-    /// table. Returns `Err(STATUS_PROCESS_IS_TERMINATING)` if the owning process
-    /// closed its handle table concurrently (in which case `Drop` cleans up).
-    pub fn publish(mut self) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+    /// table, invoking `before_commit` under the handle-table lock right before
+    /// the slot transitions to live (and only if the table has not closed).
+    pub fn publish_after<F: FnOnce()>(
+        mut self,
+        before_commit: F,
+    ) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
         let h = self.handle();
         let Some(obj) = self.obj.as_ref() else {
             return Err(STATUS_INVALID_HANDLE);
@@ -716,6 +766,7 @@ impl PendingHandle {
         if table.closed {
             return Err(STATUS_PROCESS_IS_TERMINATING);
         }
+        before_commit();
         table
             .handles
             .commit(
@@ -731,6 +782,13 @@ impl PendingHandle {
         Ok(h)
     }
 
+    /// Atomically publish the reserved slot so it becomes visible in the handle
+    /// table. Returns `Err(STATUS_PROCESS_IS_TERMINATING)` if the owning process
+    /// closed its handle table concurrently (in which case `Drop` cleans up).
+    pub fn publish(self) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+        self.publish_after(|| {})
+    }
+
     /// Copy the reserved handle value out to `out` FIRST, and only publish the
     /// handle into the table after copy-out succeeds. If `out.write` fails,
     /// `self` drops and cancels the reservation without ever publishing a handle.
@@ -740,6 +798,16 @@ impl PendingHandle {
     ) -> Result<(), NTSTATUS> {
         let handle = self.handle();
         out.write(handle).and_then(|()| self.publish().map(|_| ()))
+    }
+
+    /// As [`Self::publish_to`], allowing a null optional `out` pointer.
+    pub fn publish_to_opt(
+        self,
+        out: crate::svc::capture::UserOut<'_, nk_ntabi::ob::Handle>,
+    ) -> Result<(), NTSTATUS> {
+        let handle = self.handle();
+        out.write_opt(handle)
+            .and_then(|()| self.publish().map(|_| ()))
     }
 }
 
@@ -1258,51 +1326,6 @@ pub unsafe fn close_in(
         object::dereference(body);
     }
     STATUS_SUCCESS
-}
-
-/// Unconditionally roll back a handle just created in `process` (bypassing
-/// `OBJ_PROTECT_CLOSE` and `OkayToCloseProcedure`) when the syscall fails
-/// before returning the handle value to the caller.
-///
-/// # Safety
-/// `process` is null or a live `EPROCESS`; `handle` was just created in
-/// `process` (or the kernel table) and not yet published to the caller.
-pub unsafe fn force_close_in(process: *mut crate::ps::process::Process, handle: u64) {
-    let Some(index) = handle_index(handle, true) else {
-        return;
-    };
-    // SAFETY: per the contract.
-    let Some(handle_table) = (unsafe { table_for(process, handle) }) else {
-        return;
-    };
-    let owner = if handle & nk_ntabi::ob::KERNEL_HANDLE == nk_ntabi::ob::KERNEL_HANDLE
-        || process.is_null()
-    {
-        crate::ps::process::system()
-    } else {
-        process
-    };
-    let closed = {
-        let mut table = handle_table.0.lock();
-        if let Some(open) = table.handles.get(index)
-            && open.attributes.protect_from_close
-        {
-            let mut attrs = open.attributes;
-            attrs.protect_from_close = false;
-            let _ = table.handles.set_attributes(index, attrs);
-        }
-        table.handles.close(index)
-    };
-    if let Ok(Entry(body)) = closed {
-        // SAFETY: the entry held a reference, which this gives up outside lock.
-        unsafe {
-            let handles = object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize;
-            if let Some(closed) = object::type_of(body).close_procedure() {
-                closed(owner.cast(), body.cast(), handles, handles);
-            }
-            object::dereference(body);
-        }
-    }
 }
 
 /// [`ObIsKernelHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obiskernelhandle):

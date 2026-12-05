@@ -157,8 +157,8 @@ pub(crate) fn create_directory_object(
             return Err(status);
         }
     };
-    // Keep `held` (and any lookup `name_pin`) alive across `handle::open_typed`.
-    let opened = handle::open_typed(
+    // Keep `held` (and any lookup `name_pin`) alive across reservation.
+    let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
         Attributes {
@@ -167,7 +167,7 @@ pub(crate) fn create_directory_object(
         },
         attributes & OBJ_KERNEL_HANDLE != 0,
     );
-    if opened.is_err() && !existed {
+    if pending.is_err() && !existed {
         // No handle was ever open: a temporary directory's name
         // goes, as when its last handle closes.
         // SAFETY: `held` keeps the newly created directory alive.
@@ -176,12 +176,9 @@ pub(crate) fn create_directory_object(
         };
     }
     drop(held);
-    match opened {
-        Ok(opened) => {
-            if let Err(status) = directory_handle.write(opened) {
-                let _ = handle::close_for(opened.as_u64(), rq);
-                return Err(status);
-            }
+    match pending {
+        Ok(pending) => {
+            pending.publish_to(directory_handle)?;
             Ok(if existed {
                 STATUS_OBJECT_NAME_EXISTS
             } else {
@@ -340,7 +337,7 @@ pub(crate) fn open_directory_object(
         }
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let h = handle::open_typed(
+    let pending = handle::PendingHandle::reserve_typed(
         &found,
         granted,
         Attributes {
@@ -349,10 +346,7 @@ pub(crate) fn open_directory_object(
         },
         kernel_handle,
     )?;
-    if let Err(st) = directory_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    pending.publish_to(directory_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -393,7 +387,7 @@ pub(crate) fn open_symbolic_link_object(
         }
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let h = handle::open_typed(
+    let pending = handle::PendingHandle::reserve_typed(
         &found,
         granted,
         Attributes {
@@ -402,10 +396,7 @@ pub(crate) fn open_symbolic_link_object(
         },
         kernel_handle,
     )?;
-    if let Err(st) = link_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    pending.publish_to(link_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -621,8 +612,8 @@ pub(crate) fn create_symbolic_link_object(
         let _ = unsafe { super::security::set(held.as_ptr().cast(), sd_bytes) };
     }
     let kernel_handle = handle::is_kernel_handle_open(rq, oa.attributes());
-    // Keep `held` (and any lookup `name_pin`) alive across `handle::open_typed`.
-    let h = handle::open_typed(
+    // Keep `held` (and any lookup `name_pin`) alive across reservation.
+    let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
         Attributes {
@@ -632,11 +623,7 @@ pub(crate) fn create_symbolic_link_object(
         kernel_handle,
     );
     drop(held);
-    let h = h?;
-    if let Err(st) = link_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    pending?.publish_to(link_handle)?;
     Ok(if existed {
         STATUS_OBJECT_NAME_EXISTS
     } else {
@@ -737,23 +724,21 @@ pub(super) unsafe fn duplicate_object_in(
     let kernel_handle = !rq.is_user()
         && ((handle_attributes & OBJ_KERNEL_HANDLE) != 0
             || dst_proc == crate::ps::process::system());
-    // SAFETY: `dst_proc` and `obj` are live references.
-    let new_h = unsafe {
-        handle::open_in_reason(
-            dst_proc,
-            obj.body(),
-            access,
-            attrs,
-            kernel_handle,
-            2, /* ObDuplicateHandle */
-        )
-    }?;
-    if let Err(st) = target_handle.write_opt(Handle::from_u64(new_h)) {
-        // SAFETY: roll back the newly created handle (even if
-        // `DUPLICATE_SAME_ATTRIBUTES` copied `OBJ_PROTECT_CLOSE`).
-        unsafe { handle::force_close_in(dst_proc, new_h) };
-        return Err(st);
-    }
+    let dst_target = if kernel_handle || dst_proc == crate::ps::process::system() {
+        None
+    } else {
+        // SAFETY: `dst_proc` is a live non-null `EPROCESS` per caller contract.
+        Some(unsafe { ObRef::<crate::ps::process::Process>::new_typed(dst_proc) })
+    };
+    let pending = handle::PendingHandle::reserve_in_process(
+        dst_target.as_ref(),
+        &obj,
+        access,
+        attrs,
+        kernel_handle,
+        2, /* ObDuplicateHandle */
+    )?;
+    pending.publish_to_opt(target_handle)?;
     if close_source {
         // SAFETY: `src_proc` is a live `EPROCESS`.
         let _ = unsafe { handle::close_in(src_proc, source_handle.as_u64(), rq) };
@@ -992,12 +977,9 @@ pub(crate) fn allocate_reserve_object(
         protect_from_close: false,
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs_bits);
-    // SAFETY: `held` owns a live `RESERVE_OBJECT_TYPE` body.
-    let h = unsafe { handle::open_with(held.body(), 0x001F_0003, handle_attrs, kernel_handle) }?;
-    if let Err(st) = memory_reserve_handle.write(Handle::from_u64(h)) {
-        let _ = handle::close_for(h, rq);
-        return Err(st);
-    }
+    let pending =
+        handle::PendingHandle::reserve_untyped(&held, 0x001F_0003, handle_attrs, kernel_handle)?;
+    pending.publish_to(memory_reserve_handle)?;
     Ok(STATUS_SUCCESS)
 }
 

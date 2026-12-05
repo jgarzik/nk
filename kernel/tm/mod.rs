@@ -411,7 +411,7 @@ pub(super) fn create_enlistment_handle(
     notification_mask: u32,
     enlistment_key_addr: usize,
     rq: &crate::svc::capture::Requestor<'_>,
-) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NTSTATUS> {
     let oa_attrs = oa.map_or(0, |a| a.attributes());
     let created_sd = crate::se::assign_created_sd_from_oa(
         oa,
@@ -1813,7 +1813,7 @@ fn create_enlistment_inner(
     create_options: u32,
     notification_mask: u32,
     enlistment_key_addr: usize,
-) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NTSTATUS> {
     // Persistent TMs must complete `NtRecoverTransactionManager` before accepting
     // enlistments so WAL appends never overwrite unrecovered log records.
     // SAFETY: `tx.tm` holds a live `TransactionManager` reference when `Some`.
@@ -1910,7 +1910,7 @@ fn create_enlistment_inner(
         }
         return Err(tx_err_status(e));
     }
-    let open_res = (|| -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+    let open_res = (|| -> Result<handle::PendingHandle, NTSTATUS> {
         use alloc::collections::btree_map::Entry;
         {
             let mut reg = TM_REGISTRY.lock();
@@ -1927,7 +1927,7 @@ fn create_enlistment_inner(
             protect_from_close: false,
         };
         let access = object::EN_TYPE.resolve_access(desired_access);
-        handle::open_typed(&en_ref, access, h_attrs, kernel_handle)
+        handle::PendingHandle::reserve_typed(&en_ref, access, h_attrs, kernel_handle)
             .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)
     })();
     match open_res {
@@ -2014,7 +2014,9 @@ pub unsafe extern "C" fn TmCreateEnlistment(
         create_options,
         notification_mask,
         enlistment_key.expose_provenance(),
-    ) {
+    )
+    .and_then(handle::PendingHandle::publish)
+    {
         Ok(h) => {
             // SAFETY: per caller contract.
             unsafe {

@@ -79,7 +79,7 @@ pub(super) fn open_created(
 ) -> Result<NTSTATUS, NTSTATUS> {
     let granted = object::TOKEN_TYPE.resolve_access(access);
     let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
-    let h = handle::open_typed(
+    let pending = handle::PendingHandle::reserve_typed(
         token,
         granted,
         nk_ob::handles::Attributes {
@@ -88,10 +88,7 @@ pub(super) fn open_created(
         },
         kernel_handle,
     )?;
-    if let Err(err) = opened.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(err);
-    }
+    pending.publish_to(opened)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -105,11 +102,8 @@ pub(super) fn open(
     attributes: u32,
     opened: UserOut<'_, Handle>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let h = handle::open_object_by_ref(token, attributes, access, rq)?;
-    if let Err(err) = opened.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(err);
-    }
+    let pending = handle::PendingHandle::reserve_by_ref(token, attributes, access, rq)?;
+    pending.publish_to(opened)?;
     Ok(STATUS_SUCCESS)
 }
 

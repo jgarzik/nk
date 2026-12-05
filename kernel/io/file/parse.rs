@@ -1014,17 +1014,74 @@ pub fn open_object_as(
     Err(STATUS_REPARSE_POINT_NOT_RESOLVED)
 }
 
-/// Open a file with the name as the counted string it was given in
-/// (`request.name` is not looked at) and with `extra`, enforcing `rq`'s mode.
-/// Returns the handle and what the create completed with: a success status and
-/// the driver's `IoStatus.Information`.
-pub fn open_as(
+/// A reserved handle to an open [`FILE_OBJECT`] whose `FO_HANDLE_CREATED` flag
+/// is set only when [`Self::publish`] commits the slot into the handle table.
+///
+/// Dropping an unpublished `PendingFileHandle` (e.g. when copy-out of the
+/// handle or `IO_STATUS_BLOCK` faults) cancels the reservation and lets
+/// `FILE_OBJECT` drop with `FO_HANDLE_CREATED` unset so `file::deleted` issues
+/// `IRP_MJ_CLEANUP` and `IRP_MJ_CLOSE` cleanly once.
+#[must_use = "publish a PendingFileHandle or drop it explicitly to cancel"]
+pub struct PendingFileHandle {
+    pending: handle::PendingHandle,
+    file_ob: ObRef<FILE_OBJECT>,
+}
+
+impl PendingFileHandle {
+    /// Reserve a handle slot for `file_ob` without setting `FO_HANDLE_CREATED`
+    /// or making the handle visible in the table.
+    fn reserve(
+        file_ob: ObRef<FILE_OBJECT>,
+        granted: u32,
+        attributes: nk_ob::handles::Attributes,
+        kernel: bool,
+    ) -> Result<Self, NTSTATUS> {
+        let pending = handle::PendingHandle::reserve_typed(&file_ob, granted, attributes, kernel)?;
+        Ok(Self { pending, file_ob })
+    }
+
+    /// Numeric handle value that will become live when [`Self::publish`] runs.
+    #[inline]
+    pub fn handle(&self) -> nk_ntabi::ob::Handle {
+        self.pending.handle()
+    }
+
+    /// Mark `FO_HANDLE_CREATED` and atomically publish the reserved handle.
+    pub fn publish(self) -> Result<(u64, u32), NTSTATUS> {
+        let file = self.file_ob.as_ptr();
+        let mut prev_flags = 0u32;
+        let mut marked = false;
+        let res = self.pending.publish_after(|| {
+            // SAFETY: `self.file_ob` keeps `file` live; mark `FO_HANDLE_CREATED`
+            // right before the handle enters the table so teardown stays
+            // balanced and never issues a duplicate `IRP_MJ_CLEANUP`.
+            let prev = unsafe { set_file_flags(file, FO_HANDLE_CREATED) };
+            prev_flags = prev;
+            marked = true;
+        });
+        match res {
+            Ok(h) => Ok((h.as_u64(), prev_flags)),
+            Err(st) => {
+                if marked && prev_flags & FO_HANDLE_CREATED == 0 {
+                    // SAFETY: `self.file_ob` is live; restore flag after failed commit.
+                    unsafe { clear_file_flags(file, FO_HANDLE_CREATED) };
+                }
+                Err(st)
+            }
+        }
+    }
+}
+
+/// Reserve a handle to a file opened with `name` and `extra` without
+/// publishing it yet so callers can copy out both the handle and
+/// `IO_STATUS_BLOCK` before committing.
+pub fn open_pending_as(
     request: &OpenRequest<'_>,
     name: &[u16],
     extra: &Extra,
     rq: &Requestor<'_>,
-) -> Result<(u64, IoResult), NTSTATUS> {
-    open_as_inner(request, name, extra, rq, false).map(|(handle, _, _, r)| (handle, r))
+) -> Result<(PendingFileHandle, IoResult), NTSTATUS> {
+    open_pending_inner(request, name, extra, rq, false).map(|(p, _, r)| (p, r))
 }
 
 /// Atomically mark `FO_HANDLE_CREATED` and install a handle to `file_ob`,
@@ -1035,28 +1092,16 @@ fn install_file_handle(
     attributes: nk_ob::handles::Attributes,
     kernel: bool,
 ) -> Result<(u64, u32), NTSTATUS> {
-    let file = file_ob.as_ptr();
-    // SAFETY: `file_ob` keeps `file` live across handle installation; mark
-    // `FO_HANDLE_CREATED` before the handle enters the table so teardown stays
-    // balanced and never issues a duplicate `IRP_MJ_CLEANUP`.
-    let (handle, prev_flags) = unsafe {
-        let prev = set_file_flags(file, FO_HANDLE_CREATED);
-        let h = handle::open_with(file.cast(), granted, attributes, kernel);
-        if h.is_err() && prev & FO_HANDLE_CREATED == 0 {
-            clear_file_flags(file, FO_HANDLE_CREATED);
-        }
-        (h, prev)
-    };
-    handle.map(|h| (h, prev_flags))
+    PendingFileHandle::reserve(file_ob.clone(), granted, attributes, kernel)?.publish()
 }
 
-fn open_as_inner(
+fn open_pending_inner(
     request: &OpenRequest<'_>,
     name: &[u16],
     extra: &Extra,
     rq: &Requestor<'_>,
     force_kernel: bool,
-) -> Result<(u64, u32, u32, IoResult), NTSTATUS> {
+) -> Result<(PendingFileHandle, u32, IoResult), NTSTATUS> {
     let (ob, granted, r) = open_object_as(request, name, extra, rq)?;
     let file_ob = ob
         .downcast::<FILE_OBJECT>()
@@ -1067,8 +1112,19 @@ fn open_as_inner(
         inherit: extra.inherit,
         protect_from_close: false,
     };
-    let (handle, prev_flags) = install_file_handle(&file_ob, granted, attributes, kernel)?;
-    drop(file_ob);
+    let pending = PendingFileHandle::reserve(file_ob, granted, attributes, kernel)?;
+    Ok((pending, granted, r))
+}
+
+fn open_as_inner(
+    request: &OpenRequest<'_>,
+    name: &[u16],
+    extra: &Extra,
+    rq: &Requestor<'_>,
+    force_kernel: bool,
+) -> Result<(u64, u32, u32, IoResult), NTSTATUS> {
+    let (pending, granted, r) = open_pending_inner(request, name, extra, rq, force_kernel)?;
+    let (handle, prev_flags) = pending.publish()?;
     Ok((handle, granted, prev_flags, r))
 }
 

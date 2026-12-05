@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: io.open.closed-at-once
 file: kernel/io/file/parse.rs
-replace:         let prev = set_file_flags(file, FO_HANDLE_CREATED);
-with:         let prev = 0;
+replace:             let prev = unsafe { set_file_flags(file, FO_HANDLE_CREATED) };
+with:             let prev = 0;

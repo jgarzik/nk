@@ -1765,8 +1765,10 @@ mod selftest_ops {
         rq: &Requestor<'_>,
     ) -> Result<(u64, usize), NTSTATUS> {
         let name: alloc::vec::Vec<u16> = request.name.encode_utf16().collect();
-        super::super::open_as(request, &name, &super::super::Extra::default(), rq)
-            .map(|(handle, result)| (handle, result.information))
+        let (pending, result) =
+            super::super::open_pending_as(request, &name, &super::super::Extra::default(), rq)?;
+        let (handle, _) = pending.publish()?;
+        Ok((handle, result.information))
     }
 
     /// Close a file handle opened by selftests.

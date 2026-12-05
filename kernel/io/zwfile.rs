@@ -1,5 +1,5 @@
 //! `ZwCreateFile` and `ZwOpenFile`: a driver opens a name. The open
-//! itself is the requestor's ([`file::open_as`]); here the driver's
+//! itself is the requestor's ([`file::open_pending_as`]); here the driver's
 //! arguments are read and its results written.
 //!
 //! Windows checks the parameters of a create only for a user-mode
@@ -94,19 +94,16 @@ fn create_file_inner(
         device_object_hint,
         txn_parameters,
     };
-    match file::open_as(&request, &name, &extra, rq) {
-        Ok((handle, result)) => {
+    match file::open_pending_as(&request, &name, &extra, rq) {
+        Ok((pending, result)) => {
             let iosb = IO_STATUS_BLOCK {
                 Status: result.status,
                 Information: result.information,
             };
-            let write = file_handle
-                .write(Handle::from_u64(handle))
-                .and_then(|()| io_status_block.write_iosb(iosb));
-            if let Err(status) = write {
-                let _ = crate::ob::handle::close_for(handle, rq);
-                return Err(status);
-            }
+            file_handle
+                .write(pending.handle())
+                .and_then(|()| io_status_block.write_iosb(iosb))?;
+            pending.publish()?;
             Ok(result.status)
         }
         Err(status) => {
@@ -1884,18 +1881,15 @@ pub fn create_named_pipe_file(
         device_object_hint: 0,
         txn_parameters: 0,
     };
-    let (handle, result) = file::open_as(&req, &name, &extra, rq)?;
+    let (pending, result) = file::open_pending_as(&req, &name, &extra, rq)?;
     let iosb = IO_STATUS_BLOCK {
         Status: result.status,
         Information: result.information,
     };
-    let write = file_handle
-        .write(Handle::from_u64(handle))
-        .and_then(|()| io_status_block.write_iosb(iosb));
-    if let Err(st) = write {
-        let _ = crate::ob::handle::close_for(handle, rq);
-        return Err(st);
-    }
+    file_handle
+        .write(pending.handle())
+        .and_then(|()| io_status_block.write_iosb(iosb))?;
+    pending.publish()?;
     Ok(result.status)
 }
 

@@ -962,9 +962,13 @@ pub fn open_for_caller(
         0x40, // OBJ_CASE_INSENSITIVE
     );
     if create {
-        create_key_core(rq, oa, desired_access, &[], 0).map(|(h, _)| h.as_u64())
+        create_key_core(rq, oa, desired_access, &[], 0)
+            .and_then(|(p, _)| p.publish())
+            .map(Handle::as_u64)
     } else {
-        open_key_core(rq, oa, desired_access, 0).map(Handle::as_u64)
+        open_key_core(rq, oa, desired_access, 0)
+            .and_then(handle::PendingHandle::publish)
+            .map(Handle::as_u64)
     }
 }
 
@@ -1290,9 +1294,9 @@ pub(crate) fn open_or_create_key_for(
     const ATTRS: u32 = nk_ntabi::ob::OBJ_CASE_INSENSITIVE | nk_ntabi::ob::OBJ_KERNEL_HANDLE;
     let oa = CapturedObjectAttributes::for_kernel_name(path.to_vec(), ATTRS);
     if create {
-        create_key_core(rq, oa, desired_access, &[], 0).map(|(h, _)| h)
+        create_key_core(rq, oa, desired_access, &[], 0).and_then(|(p, _)| p.publish())
     } else {
-        open_key_core(rq, oa, desired_access, 0)
+        open_key_core(rq, oa, desired_access, 0).and_then(handle::PendingHandle::publish)
     }
 }
 
@@ -1305,11 +1309,8 @@ pub(super) fn open_key_captured(
     oa: CapturedObjectAttributes,
     open_options: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let handle = open_key_core(rq, oa, desired_access, open_options)?;
-    if let Err(status) = key_handle.write(handle) {
-        let _ = handle::close_for(handle.as_u64(), rq);
-        return Err(status);
-    }
+    let pending = open_key_core(rq, oa, desired_access, open_options)?;
+    pending.publish_to(key_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -1318,7 +1319,7 @@ fn open_key_core(
     oa: CapturedObjectAttributes,
     desired_access: u32,
     open_options: u32,
-) -> Result<Handle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NTSTATUS> {
     let desired_access = desired_access & !KEY_WOW64_RES;
     let root = oa.root();
     let oa_attrs = oa.attributes();
@@ -1352,9 +1353,7 @@ fn open_key_core(
         protect_from_close: false,
     };
     let res = found.and_then(|(body, granted)| {
-        // SAFETY: `body` is a live referenced `KEY_TYPE` object.
-        unsafe { handle::open_with(body.body(), granted, attrs, kernel_handle) }
-            .map(Handle::from_u64)
+        handle::PendingHandle::reserve_untyped(&body, granted, attrs, kernel_handle)
     });
     let status = match res {
         Ok(_) => STATUS_SUCCESS,
@@ -1657,14 +1656,11 @@ pub(crate) fn create_key(
 ) -> Result<NTSTATUS, NTSTATUS> {
     let class = class_of(class)?;
     let oa = attributes.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
-    let (handle, disp) = create_key_core(rq, oa, desired_access, &class, create_options)?;
-    let write = key_handle
-        .write(handle)
-        .and_then(|()| disposition.write_opt(disp));
-    if let Err(status) = write {
-        let _ = handle::close_for(handle.as_u64(), rq);
-        return Err(status);
-    }
+    let (pending, disp) = create_key_core(rq, oa, desired_access, &class, create_options)?;
+    key_handle
+        .write(pending.handle())
+        .and_then(|()| disposition.write_opt(disp))?;
+    pending.publish()?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -1674,7 +1670,7 @@ fn create_key_core(
     desired_access: u32,
     class: &[u8],
     create_options: u32,
-) -> Result<(Handle, u32), NTSTATUS> {
+) -> Result<(handle::PendingHandle, u32), NTSTATUS> {
     let desired_access = desired_access & !KEY_WOW64_RES;
     let root = oa.root();
     let oa_attrs = oa.attributes();
@@ -1719,9 +1715,8 @@ fn create_key_core(
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
     }
-    // SAFETY: `body` is a live referenced `KEY_TYPE` object.
-    let handle = unsafe { handle::open_with(body.body(), granted, attrs, kernel_handle) }?;
-    Ok((Handle::from_u64(handle), if new { CREATED } else { OPENED }))
+    let pending = handle::PendingHandle::reserve_untyped(&body, granted, attrs, kernel_handle)?;
+    Ok((pending, if new { CREATED } else { OPENED }))
 }
 
 /// [`ZwSetValueKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetvaluekey).

@@ -203,27 +203,18 @@ pub(crate) fn open_event(
             return Err(status);
         }
     };
-    let body = held.body();
     let kernel_handle = handle::is_kernel_handle_open(rq, given);
-    // SAFETY: the look-up's reference, given up once the handle, if
-    // there is one, holds the event.
-    let opened = unsafe {
-        handle::open_with(
-            body,
-            granted,
-            Attributes {
-                inherit: given & OBJ_INHERIT != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    };
+    let pending = handle::PendingHandle::reserve_untyped(
+        &held,
+        granted,
+        Attributes {
+            inherit: given & OBJ_INHERIT != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    );
     drop(held);
-    let opened = opened?;
-    if let Err(status) = event_handle.write(Handle::from_u64(opened)) {
-        let _ = handle::close_for(opened, rq);
-        return Err(status);
-    }
+    pending?.publish_to(event_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -455,22 +446,16 @@ pub(crate) fn create_mutant(
             } {
                 Ok((held, granted)) => {
                     let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
-                    // SAFETY: `held` keeps the mutant alive while opening the handle.
-                    let h = unsafe {
-                        handle::open_with(
-                            held.body(),
-                            granted,
-                            Attributes {
-                                inherit: attributes & OBJ_INHERIT != 0,
-                                protect_from_close: false,
-                            },
-                            kernel_handle,
-                        )
-                    }?;
-                    if let Err(st) = mutant_handle.write(Handle::from_u64(h)) {
-                        let _ = handle::close_for(h, rq);
-                        return Err(st);
-                    }
+                    let pending = handle::PendingHandle::reserve_untyped(
+                        &held,
+                        granted,
+                        Attributes {
+                            inherit: attributes & OBJ_INHERIT != 0,
+                            protect_from_close: false,
+                        },
+                        kernel_handle,
+                    )?;
+                    pending.publish_to(mutant_handle)?;
                     return Ok(STATUS_OBJECT_NAME_EXISTS);
                 }
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
@@ -566,8 +551,8 @@ pub(crate) fn create_mutant(
     };
     drop(start);
     let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
-    // Keep `final_ob` (and any lookup `name_pin`) alive across `handle::open_typed`.
-    let h = handle::open_typed(
+    // Keep `final_ob` (and any lookup `name_pin`) alive across reservation.
+    let pending = handle::PendingHandle::reserve_typed(
         &final_ob,
         granted,
         Attributes {
@@ -576,22 +561,24 @@ pub(crate) fn create_mutant(
         },
         kernel_handle,
     );
-    if h.is_err() && !existed {
-        if initial_owner != 0 {
-            // SAFETY: release initial ownership on the unused mutant.
-            let _ = unsafe { crate::ke::mutex::try_release_mutant(final_ob.as_ptr()) };
+    let publish_res = match pending {
+        Ok(pending) => pending.publish_to(mutant_handle),
+        Err(st) => Err(st),
+    };
+    if let Err(st) = publish_res {
+        if !existed {
+            if initial_owner != 0 {
+                // SAFETY: release initial ownership on the unused mutant.
+                let _ = unsafe { crate::ke::mutex::try_release_mutant(final_ob.as_ptr()) };
+            }
+            if !name.is_empty() {
+                // SAFETY: `final_ob` keeps the newly created mutant alive.
+                unsafe { super::make_temporary(final_ob.as_ptr().cast()) };
+            }
         }
-        if !name.is_empty() {
-            // SAFETY: `final_ob` keeps the newly created mutant alive.
-            unsafe { super::make_temporary(final_ob.as_ptr().cast()) };
-        }
-    }
-    drop(final_ob);
-    let h = h?;
-    if let Err(st) = mutant_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
+    drop(final_ob);
     Ok(if existed {
         STATUS_OBJECT_NAME_EXISTS
     } else {
@@ -637,22 +624,16 @@ pub(crate) fn open_mutant(
         }
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    // SAFETY: `held` keeps the mutant alive while opening the handle.
-    let h = unsafe {
-        handle::open_with(
-            held.body(),
-            granted,
-            Attributes {
-                inherit: oa_attrs & OBJ_INHERIT != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    }?;
-    if let Err(st) = mutant_handle.write(Handle::from_u64(h)) {
-        let _ = handle::close_for(h, rq);
-        return Err(st);
-    }
+    let pending = handle::PendingHandle::reserve_untyped(
+        &held,
+        granted,
+        Attributes {
+            inherit: oa_attrs & OBJ_INHERIT != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    )?;
+    pending.publish_to(mutant_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -717,22 +698,16 @@ pub(crate) fn create_semaphore(
             } {
                 Ok((held, granted)) => {
                     let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
-                    // SAFETY: `held` keeps the semaphore alive while opening the handle.
-                    let h = unsafe {
-                        handle::open_with(
-                            held.body(),
-                            granted,
-                            Attributes {
-                                inherit: attributes & OBJ_INHERIT != 0,
-                                protect_from_close: false,
-                            },
-                            kernel_handle,
-                        )
-                    }?;
-                    if let Err(st) = semaphore_handle.write(Handle::from_u64(h)) {
-                        let _ = handle::close_for(h, rq);
-                        return Err(st);
-                    }
+                    let pending = handle::PendingHandle::reserve_untyped(
+                        &held,
+                        granted,
+                        Attributes {
+                            inherit: attributes & OBJ_INHERIT != 0,
+                            protect_from_close: false,
+                        },
+                        kernel_handle,
+                    )?;
+                    pending.publish_to(semaphore_handle)?;
                     return Ok(STATUS_OBJECT_NAME_EXISTS);
                 }
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
@@ -795,8 +770,8 @@ pub(crate) fn create_semaphore(
         attributes & OBJ_FORCE_ACCESS_CHECK != 0,
     )?;
     let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
-    // Keep `final_ob` (and any lookup `name_pin`) alive across `handle::open_typed`.
-    let h = handle::open_typed(
+    // Keep `final_ob` (and any lookup `name_pin`) alive across reservation.
+    let pending = handle::PendingHandle::reserve_typed(
         &final_ob,
         granted,
         Attributes {
@@ -805,16 +780,18 @@ pub(crate) fn create_semaphore(
         },
         kernel_handle,
     );
-    if h.is_err() && !existed && !name.is_empty() {
-        // SAFETY: `final_ob` keeps the newly created semaphore alive.
-        unsafe { super::make_temporary(final_ob.as_ptr().cast()) };
-    }
-    drop(final_ob);
-    let h = h?;
-    if let Err(st) = semaphore_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
+    let publish_res = match pending {
+        Ok(pending) => pending.publish_to(semaphore_handle),
+        Err(st) => Err(st),
+    };
+    if let Err(st) = publish_res {
+        if !existed && !name.is_empty() {
+            // SAFETY: `final_ob` keeps the newly created semaphore alive.
+            unsafe { super::make_temporary(final_ob.as_ptr().cast()) };
+        }
         return Err(st);
     }
+    drop(final_ob);
     Ok(if existed {
         STATUS_OBJECT_NAME_EXISTS
     } else {
@@ -860,22 +837,16 @@ pub(crate) fn open_semaphore(
         }
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    // SAFETY: `held` keeps the semaphore alive while opening the handle.
-    let h = unsafe {
-        handle::open_with(
-            held.body(),
-            granted,
-            Attributes {
-                inherit: oa_attrs & OBJ_INHERIT != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    }?;
-    if let Err(st) = semaphore_handle.write(Handle::from_u64(h)) {
-        let _ = handle::close_for(h, rq);
-        return Err(st);
-    }
+    let pending = handle::PendingHandle::reserve_untyped(
+        &held,
+        granted,
+        Attributes {
+            inherit: oa_attrs & OBJ_INHERIT != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    )?;
+    pending.publish_to(semaphore_handle)?;
     Ok(STATUS_SUCCESS)
 }
 

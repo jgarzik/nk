@@ -75,17 +75,14 @@ fn finish_ktm_create<T: object::TypedBody>(
     }
     // Publish into `TM_REGISTRY` only AFTER `ob::security::set_typed` succeeds.
     publish(&ob)?;
-    let h = open_ktm_handle(rq, &ob, desired_access, oa_attrs)?;
+    let pending = reserve_ktm_handle(rq, &ob, desired_access, oa_attrs)?;
     drop(ob);
-    if let Err(st) = out_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    pending.publish_to(out_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
-/// Enforce `ob::check_access_typed` on an existing KTM object `ob`, open a
-/// handle with the granted access mask, and write it to `out_handle`.
+/// Enforce `ob::check_access_typed` on an existing KTM object `ob`, reserve a
+/// handle with the granted access mask, and publish it after copy-out.
 fn finish_ktm_open<T: object::TypedBody>(
     rq: &Requestor<'_>,
     ob: object::ObRef<T>,
@@ -95,29 +92,26 @@ fn finish_ktm_open<T: object::TypedBody>(
 ) -> Result<NTSTATUS, NTSTATUS> {
     let force_check = (oa_attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0;
     let granted = crate::ob::check_access_typed(&ob, desired_access, rq, force_check)?;
-    let h = open_ktm_handle(rq, &ob, granted, oa_attrs)?;
+    let pending = reserve_ktm_handle(rq, &ob, granted, oa_attrs)?;
     drop(ob);
-    if let Err(st) = out_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(st);
-    }
+    pending.publish_to(out_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
-/// Open a handle for `ob` respecting `rq` and `OBJECT_ATTRIBUTES.Attributes`.
-fn open_ktm_handle<T: object::TypedBody>(
+/// Reserve a handle for `ob` respecting `rq` and `OBJECT_ATTRIBUTES.Attributes`.
+fn reserve_ktm_handle<T: object::TypedBody>(
     rq: &Requestor<'_>,
     ob: &object::ObRef<T>,
     desired_access: u32,
     oa_attrs: u32,
-) -> Result<Handle, NTSTATUS> {
+) -> Result<handle::PendingHandle, NTSTATUS> {
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let h_attrs = nk_ob::handles::Attributes {
         inherit: (oa_attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
         protect_from_close: false,
     };
     let access = T::TYPE.resolve_access(desired_access);
-    handle::open_typed(ob, access, h_attrs, kernel_handle)
+    handle::PendingHandle::reserve_typed(ob, access, h_attrs, kernel_handle)
         .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)
 }
 
@@ -905,7 +899,7 @@ pub fn create_enlistment(
     let rm_body = ref_handle::<ResourceManager>(rq, rm_handle, RESOURCEMANAGER_ENLIST)?;
     let tx_body = ref_handle::<Transaction>(rq, tx_handle, TRANSACTION_ENLIST)?;
     let oa = object_attributes.capture_oa()?;
-    let h = create_enlistment_handle(
+    let pending = create_enlistment_handle(
         &rm_body,
         &tx_body,
         desired_access,
@@ -917,10 +911,7 @@ pub fn create_enlistment(
     )?;
     drop(tx_body);
     drop(rm_body);
-    if let Err(wst) = en_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq);
-        return Err(wst);
-    }
+    pending.publish_to(en_handle)?;
     Ok(STATUS_SUCCESS)
 }
 
