@@ -42,6 +42,20 @@ class UnwindAuditTests(unittest.TestCase):
             ua.write_allowlist(path, ["z::last", "a::first"])
             self.assertEqual(ua.load_allowlist(path), {"a::first", "z::last"})
 
+    def test_wrapper_regex_excludes_outer_wrapper_but_not_run_closure(self):
+        self.assertIsNotNone(ua.WRAPPER_RE.search("ke::seh::drop_on_unwind::Foo"))
+        self.assertIsNotNone(ua.WRAPPER_RE.search("ke::seh::with_undo::Bar"))
+        self.assertIsNotNone(ua.WRAPPER_RE.search("ke::seh::system_service::Baz"))
+        self.assertIsNone(
+            ua.WRAPPER_RE.search("ke::seh::drop_on_unwind::run::fsrtl::oplock::check")
+        )
+        self.assertIsNone(
+            ua.WRAPPER_RE.search("ke::seh::with_undo::run::io::driver")
+        )
+        self.assertIsNone(
+            ua.WRAPPER_RE.search("ke::seh::system_service::run::svc")
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

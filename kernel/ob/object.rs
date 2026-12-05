@@ -1369,31 +1369,35 @@ pub unsafe extern "C" fn ObAssignSecurity(
     if parts.write_relative(&mut rel).is_err() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    drop(copies);
     // SAFETY: `object_type` is a valid static `ObjectType` from `type_of(body)`.
     let ty = unsafe { &*object_type };
     let proc = ty.security_procedure();
     if proc.is_some() {
-        let mut info = 0u32;
-        let mut len = rel.len() as u32;
-        let mut obj_sd = core::ptr::null_mut();
-        // SAFETY: `body` is a live OB object of `ty`; `rel` is a valid self-relative SD.
-        return unsafe {
-            proc.call(
-                (
-                    body.cast(),
-                    super::security::ASSIGN_SECURITY_DESCRIPTOR,
-                    &raw mut info,
-                    rel.as_mut_ptr().cast(),
-                    &raw mut len,
-                    &raw mut obj_sd,
-                    0,
-                    ty.generic_mapping(),
-                    nk_ntabi::io::KERNEL_MODE,
-                ),
-                ty.procedure_guard(proc, &Guard::Nothing),
-            )
-            .unwrap_or(STATUS_SUCCESS)
-        };
+        return crate::ke::seh::drop_on_unwind(rel, |rel| {
+            let mut info = 0u32;
+            let mut len = rel.len() as u32;
+            let mut obj_sd = core::ptr::null_mut();
+            // SAFETY: `body` is a live OB object of `ty`; `rel` is a valid
+            // self-relative SD freed on both normal return and SEH unwind.
+            unsafe {
+                proc.call(
+                    (
+                        body.cast(),
+                        super::security::ASSIGN_SECURITY_DESCRIPTOR,
+                        &raw mut info,
+                        rel.as_mut_ptr().cast(),
+                        &raw mut len,
+                        &raw mut obj_sd,
+                        0,
+                        ty.generic_mapping(),
+                        nk_ntabi::io::KERNEL_MODE,
+                    ),
+                    ty.procedure_guard(proc, &Guard::Nothing),
+                )
+                .unwrap_or(STATUS_SUCCESS)
+            }
+        });
     }
     // SAFETY: `body` is a live OB object.
     if !unsafe { super::security::set(body, &rel) } {

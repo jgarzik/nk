@@ -586,7 +586,8 @@ impl<F: DriverAbi> DriverCall for DriverFn<F> {
     type Args = F::Args;
     type Out = F::Out;
 
-    #[inline]
+    #[cfg_attr(not(feature = "unwind_audit"), inline)]
+    #[cfg_attr(feature = "unwind_audit", inline(always))]
     unsafe fn call(self, args: Self::Args, guard: &Guard) -> Option<Self::Out> {
         let addr = self.addr()?;
         let packed = F::pack(args);

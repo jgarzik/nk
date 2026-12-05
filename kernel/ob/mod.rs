@@ -963,22 +963,12 @@ pub unsafe fn open_by_name_with_state(
     let found_ty = unsafe { object::type_of(found.body()) };
     let parse = found_ty.parse_procedure();
     if parse.is_some() {
-        let mut complete_buf = path.to_vec();
-        let mut remaining_buf = rest;
+        let complete_buf = path.to_vec();
+        let remaining_buf = rest;
         let complete_len =
             u16::try_from(complete_buf.len() * 2).map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
         let remaining_len =
             u16::try_from(remaining_buf.len() * 2).map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
-        let mut complete_us = UNICODE_STRING {
-            Length: complete_len,
-            MaximumLength: complete_len,
-            Buffer: complete_buf.as_mut_ptr(),
-        };
-        let mut remaining_us = UNICODE_STRING {
-            Length: remaining_len,
-            MaximumLength: remaining_len,
-            Buffer: remaining_buf.as_mut_ptr(),
-        };
         let expected_ptr = expected_type.map_or(core::ptr::null_mut(), |t| {
             core::ptr::from_ref(t).cast_mut().cast()
         });
@@ -1009,42 +999,65 @@ pub unsafe fn open_by_name_with_state(
         } else {
             access_state
         };
-        let mut out_obj = core::ptr::null_mut();
-        // SAFETY: `found` is live, counted strings point to live local buffers,
-        // `state_ptr` is a valid `ACCESS_STATE`, and `parse_context` is valid per contract.
-        let st = unsafe {
-            use crate::ke::seh::{DriverCall, Guard};
-            parse
-                .call(
-                    (
-                        found.body().cast(),
-                        expected_ptr,
-                        state_ptr,
-                        mode,
-                        attributes,
-                        &raw mut complete_us,
-                        &raw mut remaining_us,
-                        parse_context,
-                        core::ptr::null_mut(),
-                        &raw mut out_obj,
-                    ),
-                    found_ty.procedure_guard(parse, &Guard::Nothing),
-                )
-                .unwrap_or(STATUS_OBJECT_NAME_NOT_FOUND)
-        };
-        // SAFETY: `state_ptr` is a live `ACCESS_STATE`; read fields via raw
-        // pointers to avoid creating a shared reference over driver memory.
-        let (parsed_remaining, parsed_prev) = unsafe {
-            let as_ptr = state_ptr.cast::<nk_ntabi::se::ACCESS_STATE>();
-            (
-                (&raw const (*as_ptr).RemainingDesiredAccess).read_unaligned(),
-                (&raw const (*as_ptr).PreviouslyGrantedAccess).read_unaligned(),
-            )
-        };
-        if created_local {
-            // SAFETY: initialized by `SeCreateAccessState` above.
-            unsafe { crate::se::token::SeDeleteAccessState(&raw mut local_state) };
+        struct LocalAccessState(Option<*mut nk_ntabi::se::ACCESS_STATE>);
+        impl Drop for LocalAccessState {
+            fn drop(&mut self) {
+                if let Some(ptr) = self.0.take() {
+                    // SAFETY: initialized by `SeCreateAccessState` above.
+                    unsafe { crate::se::token::SeDeleteAccessState(ptr) };
+                }
+            }
         }
+        let local_guard = LocalAccessState(created_local.then_some(&raw mut local_state));
+        let (st, out_obj, parsed_remaining, parsed_prev) = crate::ke::seh::drop_on_unwind(
+            (found, complete_buf, remaining_buf, local_guard),
+            |(found, complete_buf, remaining_buf, _)| {
+                let mut complete_us = UNICODE_STRING {
+                    Length: complete_len,
+                    MaximumLength: complete_len,
+                    Buffer: complete_buf.as_mut_ptr(),
+                };
+                let mut remaining_us = UNICODE_STRING {
+                    Length: remaining_len,
+                    MaximumLength: remaining_len,
+                    Buffer: remaining_buf.as_mut_ptr(),
+                };
+                let mut out_obj = core::ptr::null_mut();
+                // SAFETY: `found` is live, counted strings point to live buffers
+                // owned by `drop_on_unwind`, `state_ptr` is a valid `ACCESS_STATE`,
+                // and `parse_context` is valid per contract.
+                let st = unsafe {
+                    use crate::ke::seh::{DriverCall, Guard};
+                    parse
+                        .call(
+                            (
+                                found.body().cast(),
+                                expected_ptr,
+                                state_ptr,
+                                mode,
+                                attributes,
+                                &raw mut complete_us,
+                                &raw mut remaining_us,
+                                parse_context,
+                                core::ptr::null_mut(),
+                                &raw mut out_obj,
+                            ),
+                            found_ty.procedure_guard(parse, &Guard::Nothing),
+                        )
+                        .unwrap_or(STATUS_OBJECT_NAME_NOT_FOUND)
+                };
+                // SAFETY: `state_ptr` is a live `ACCESS_STATE`; read fields via raw
+                // pointers to avoid creating a shared reference over driver memory.
+                let (parsed_remaining, parsed_prev) = unsafe {
+                    let as_ptr = state_ptr.cast::<nk_ntabi::se::ACCESS_STATE>();
+                    (
+                        (&raw const (*as_ptr).RemainingDesiredAccess).read_unaligned(),
+                        (&raw const (*as_ptr).PreviouslyGrantedAccess).read_unaligned(),
+                    )
+                };
+                (st, out_obj, parsed_remaining, parsed_prev)
+            },
+        );
         // `STATUS_REPARSE` (`0x104`) is numerically non-negative (`nt_success`),
         // so check it before `nt_success(st)` and propagate it to the caller's
         // reparse loop.

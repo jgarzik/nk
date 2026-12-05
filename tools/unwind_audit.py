@@ -34,7 +34,9 @@ MACHINE_AMD64 = 0x8664
 MACHINE_ARM64 = 0xAA64
 FH3_MAGIC = 0x19930522
 
-WRAPPER_RE = re.compile(r"(?:^|::)(?:drop_on_unwind|with_undo|system_service)(?:$|::)")
+WRAPPER_RE = re.compile(
+    r"^ke::seh::(?:drop_on_unwind|with_undo|system_service)(?!::run(?:$|::))(?:$|::)"
+)
 SINK_RE = re.compile(r"bugcheck|panic|5abort|9unhandled|12unsearchable|fatal")
 DISASM_LINE_RE = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$")
 
@@ -335,7 +337,10 @@ def analyze_image(image_path: pathlib.Path, map_path: pathlib.Path) -> dict:
         if op in ("callq", "call", "jmp", "bl", "b") and arg.startswith("0x"):
             tgt = int(arg.split()[0], 16) - pe.base
             o, t = owner(addr), owner(tgt)
-            if o and t and t["begin"] == tgt and tgt != o["begin"]:
+            if o and (
+                (t and t["begin"] == tgt and tgt != o["begin"])
+                or (t is None and tgt in names)
+            ):
                 edges[o["begin"]].add(tgt)
                 if op not in ("jmp", "b"):
                     pending = (o["begin"], tgt)
@@ -348,7 +353,11 @@ def analyze_image(image_path: pathlib.Path, map_path: pathlib.Path) -> dict:
         r
         for r, n in names.items()
         if not n.startswith("?")
-        and (n == "nk_guarded_call" or re.search(r"2ke3seh4call(?!_)", n))
+        and (
+            n == "nk_guarded_call"
+            or re.search(r"2ke3seh4call(?!_)", n)
+            or "10DriverCall4call" in n
+        )
     }
 
     rev: dict[int, set[int]] = collections.defaultdict(set)

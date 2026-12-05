@@ -1571,9 +1571,12 @@ pub fn query_security_object(
     let ty = unsafe { ob_object::type_of(body) };
     let proc = ty.security_procedure();
     let filtered: Vec<u8> = if proc.is_some() {
-        // SAFETY: `held` keeps `body` alive.
-        unsafe { ob_sec::query_via_procedure(body, proc, security_information) }?
-            .unwrap_or_default()
+        crate::ke::seh::drop_on_unwind(held, |_held| {
+            // SAFETY: `_held` keeps `body` alive through `SecurityProcedure`
+            // and drops its OB reference on both normal return and SEH unwind.
+            unsafe { ob_sec::query_via_procedure(body, proc, security_information) }
+        })?
+        .unwrap_or_default()
     } else {
         // SAFETY: `held` keeps `body` alive.
         let sd_ptr = unsafe { ob_sec::reference(body) };

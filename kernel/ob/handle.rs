@@ -130,24 +130,71 @@ pub unsafe fn destroy_table(process: *mut crate::ps::process::Process, table: *m
         let _ = pool::free(table.cast());
         entries
     };
-    for Entry(body) in entries {
-        // SAFETY: each entry held a reference and a handle count.
-        let (handles, ty) = unsafe {
-            (
-                object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize,
-                object::type_of(body),
-            )
-        };
-        let closed = ty.close_procedure();
-        // SAFETY: `body` stays referenced until `dereference` below.
-        unsafe {
-            let _ = closed.call(
-                (process.cast(), body.cast(), 1, handles),
-                ty.procedure_guard(closed, &Guard::Nothing),
-            );
-            object::dereference(body);
+    // SAFETY: `process` is a live `EPROCESS` and each drained entry owns a handle count and OB ref.
+    unsafe { close_drained_entries(process, entries) };
+}
+
+/// Close a drained batch of handle-table entries under `seh::drop_on_unwind`
+/// so an SEH unwind inside a driver-created `ObjectType::CloseProcedure`
+/// releases both the active entry's OB reference and every remaining entry's
+/// handle count, OB reference, and `Vec` storage.
+///
+/// # Safety
+/// `process` is a live `EPROCESS` and every entry in `entries` owns one
+/// handle-table reference and one handle count.
+unsafe fn close_drained_entries(
+    process: *mut crate::ps::process::Process,
+    mut entries: alloc::vec::Vec<Entry>,
+) {
+    struct DrainedEntries {
+        remaining: alloc::vec::Vec<Entry>,
+        current: Option<ObRef>,
+    }
+    impl Drop for DrainedEntries {
+        fn drop(&mut self) {
+            drop(self.current.take());
+            for Entry(body) in self.remaining.drain(..) {
+                // SAFETY: each remaining drained entry held a handle count and an OB reference.
+                unsafe {
+                    object::handle_count(body).fetch_sub(1, Ordering::AcqRel);
+                    object::dereference(body);
+                }
+            }
         }
     }
+    if entries.is_empty() {
+        return;
+    }
+    entries.reverse();
+    crate::ke::seh::drop_on_unwind(
+        DrainedEntries {
+            remaining: entries,
+            current: None,
+        },
+        |state| {
+            while let Some(Entry(body)) = state.remaining.pop() {
+                // SAFETY: each entry held a reference and a handle count.
+                let (handles, ty, held) = unsafe {
+                    (
+                        object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize,
+                        object::type_of(body),
+                        ObRef::adopt(body),
+                    )
+                };
+                state.current = Some(held);
+                let closed = ty.close_procedure();
+                // SAFETY: `state.current` keeps `body` referenced through `CloseProcedure`
+                // and releases it on both normal return and SEH unwind.
+                let _ = unsafe {
+                    closed.call(
+                        (process.cast(), body.cast(), 1, handles),
+                        ty.procedure_guard(closed, &Guard::Nothing),
+                    )
+                };
+                state.current = None;
+            }
+        },
+    );
 }
 
 /// Close every open handle in `process`'s handle table immediately (e.g. on
@@ -169,24 +216,8 @@ pub unsafe fn close_all_handles(process: *mut crate::ps::process::Process) {
         inner.closed = true;
         inner.handles.drain_all()
     };
-    for Entry(body) in entries {
-        // SAFETY: each entry held a reference and a handle count.
-        let (handles, ty) = unsafe {
-            (
-                object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize,
-                object::type_of(body),
-            )
-        };
-        let closed = ty.close_procedure();
-        // SAFETY: `body` stays referenced until `dereference` below.
-        unsafe {
-            let _ = closed.call(
-                (process.cast(), body.cast(), 1, handles),
-                ty.procedure_guard(closed, &Guard::Nothing),
-            );
-            object::dereference(body);
-        }
-    }
+    // SAFETY: `process` is a live `EPROCESS` and each drained entry owns a handle count and OB ref.
+    unsafe { close_drained_entries(process, entries) };
 }
 
 /// Duplicate every `OBJ_INHERIT` handle from `parent`'s handle table into
@@ -1379,24 +1410,24 @@ pub unsafe fn close_in(
             Mode::Kernel => nk_ntabi::io::KERNEL_MODE,
             Mode::User => nk_ntabi::io::USER_MODE,
         };
-        // SAFETY: `held` keeps the object alive across `OkayToCloseProcedure`.
-        let allowed = unsafe {
-            okay_to_close
-                .call(
-                    (
-                        owner.cast(),
-                        held.body().cast(),
-                        handle as *mut c_void,
-                        prev,
-                    ),
-                    ty.procedure_guard(okay_to_close, &Guard::Nothing),
-                )
-                .unwrap_or(1)
-        };
+        let (allowed, body_ptr) = crate::ke::seh::drop_on_unwind(held, |held| {
+            let body_ptr = held.body();
+            // SAFETY: `held` keeps the object alive across `OkayToCloseProcedure`
+            // and drops its OB reference on both normal return and SEH unwind.
+            let allowed = unsafe {
+                okay_to_close
+                    .call(
+                        (owner.cast(), body_ptr.cast(), handle as *mut c_void, prev),
+                        ty.procedure_guard(okay_to_close, &Guard::Nothing),
+                    )
+                    .unwrap_or(1)
+            };
+            (allowed, body_ptr)
+        });
         if allowed == 0 {
             return STATUS_HANDLE_NOT_CLOSABLE;
         }
-        Some(held.body())
+        Some(body_ptr)
     } else {
         None
     };
@@ -1425,20 +1456,27 @@ pub unsafe fn close_in(
     // SAFETY: the entry held a reference, which this gives up, outside
     // the table's lock: the type's procedure may call a driver, and
     // freeing takes the pool's lock.
-    let (handles, ty) = unsafe {
+    let (handles, ty, held_body) = unsafe {
         (
             object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize,
             object::type_of(body),
+            ObRef::adopt(body),
         )
     };
     let closed = ty.close_procedure();
-    // SAFETY: `body` stays referenced until `dereference` below.
-    unsafe {
-        let _ = closed.call(
-            (owner.cast(), body.cast(), handles, handles),
-            ty.procedure_guard(closed, &Guard::Nothing),
-        );
-        object::dereference(body);
+    if closed.is_some() {
+        crate::ke::seh::drop_on_unwind(held_body, |held_body| {
+            // SAFETY: `held_body` keeps `body` referenced through `CloseProcedure`
+            // and drops its OB reference on both normal return and SEH unwind.
+            let _ = unsafe {
+                closed.call(
+                    (owner.cast(), held_body.body().cast(), handles, handles),
+                    ty.procedure_guard(closed, &Guard::Nothing),
+                )
+            };
+        });
+    } else {
+        drop(held_body);
     }
     STATUS_SUCCESS
 }
