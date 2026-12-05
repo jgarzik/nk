@@ -55,8 +55,28 @@ pub(crate) fn create_event(
     if event_type > 1 {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let mode = rq.raw_mode();
     let oa = object_attributes.capture_oa()?;
+    let opened = create_event_core(rq, oa, desired_access, event_type, initial_state)?;
+    let (opened, existed) = opened;
+    if let Err(status) = event_handle.write(opened) {
+        let _ = handle::close_for(opened.as_u64(), rq.handle_mode());
+        return Err(status);
+    }
+    Ok(if existed {
+        STATUS_OBJECT_NAME_EXISTS
+    } else {
+        STATUS_SUCCESS
+    })
+}
+
+fn create_event_core(
+    rq: &Requestor<'_>,
+    oa: Option<crate::svc::capture::CapturedObjectAttributes>,
+    desired_access: u32,
+    event_type: u32,
+    initial_state: u8,
+) -> Result<(Handle, bool), NTSTATUS> {
+    let mode = rq.raw_mode();
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
             if oa.attributes() & OBJ_OPENLINK != 0 {
@@ -142,16 +162,7 @@ pub(crate) fn create_event(
         unsafe { super::make_temporary(held.as_ptr().cast()) };
     }
     drop(held);
-    let opened = opened?;
-    if let Err(status) = event_handle.write(opened) {
-        let _ = handle::close_for(opened.as_u64(), rq.handle_mode());
-        return Err(status);
-    }
-    Ok(if existed {
-        STATUS_OBJECT_NAME_EXISTS
-    } else {
-        STATUS_SUCCESS
-    })
+    Ok((opened?, existed))
 }
 
 /// [`ZwOpenEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwopenevent):
@@ -271,6 +282,17 @@ pub(crate) fn wait_for_single_object(
     timeout: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let timeout_val = timeout.read_opt()?;
+    wait_for_single_object_inner(rq, handle, alertable, timeout_val)
+}
+
+/// Interior implementation of `wait_for_single_object` / `ObWaitForSingleObject`
+/// taking an already-captured timeout value.
+pub(super) fn wait_for_single_object_inner(
+    rq: &Requestor<'_>,
+    handle: Handle,
+    alertable: u8,
+    timeout_val: Option<i64>,
+) -> Result<NTSTATUS, NTSTATUS> {
     let (held, _) = handle::reference_for(handle.as_u64(), None, SYNCHRONIZE, rq.handle_mode())?;
     let body = held.body();
     // SAFETY: the object is referenced until the wait is over; its
@@ -1060,7 +1082,35 @@ pub(crate) fn query_event(
     Ok(STATUS_SUCCESS)
 }
 
-pub use crate::svc::zw::{ZwCreateEvent, ZwOpenEvent, ZwWaitForSingleObject};
+/// Shared safe implementation of [`IoCreateNotificationEvent`] (`event_type == 0`)
+/// and [`IoCreateSynchronizationEvent`] (`event_type == 1`).
+fn create_io_event(
+    rq: &Requestor<'_>,
+    oa_in: UserIn<'_, OBJECT_ATTRIBUTES>,
+    h_out: UserOut<'_, Handle>,
+    event_type: u32,
+) -> *mut nk_ntabi::ke::KEVENT {
+    let Ok(oa) = oa_in.capture_oa() else {
+        return core::ptr::null_mut();
+    };
+    let Ok((h, _)) = create_event_core(rq, oa, 0x001F_0003, event_type, 1) else {
+        return core::ptr::null_mut();
+    };
+    let Ok((obj_ref, _)) =
+        handle::reference_typed::<nk_ntabi::ke::KEVENT>(h, 0, nk_ob::handles::Mode::Kernel)
+    else {
+        let _ = handle::close_for(h.as_u64(), nk_ob::handles::Mode::Kernel);
+        return core::ptr::null_mut();
+    };
+    let ptr = obj_ref.as_ptr();
+    // The returned pointer is kept alive by `*event_handle` until `ZwClose`.
+    drop(obj_ref);
+    if h_out.write(h).is_err() {
+        let _ = handle::close_for(h.as_u64(), nk_ob::handles::Mode::Kernel);
+        return core::ptr::null_mut();
+    }
+    ptr
+}
 
 /// [`IoCreateNotificationEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocreatenotificationevent):
 /// open or create a named notification `KEVENT` in the object namespace, writing
@@ -1085,32 +1135,16 @@ pub unsafe extern "C" fn IoCreateNotificationEvent(
         SecurityDescriptor: core::ptr::null_mut(),
         SecurityQualityOfService: core::ptr::null_mut(),
     };
-    let mut h = Handle::NULL;
-    // SAFETY: valid kernel pointers.
-    let st = unsafe {
-        ZwCreateEvent(
-            &raw mut h,
-            0x001F_0003, // EVENT_ALL_ACCESS
-            &raw const oa,
-            0, // NotificationEvent
-            1, // Initially signalled (per WDM IoCreateNotificationEvent spec)
+    // SAFETY: kernel-mode export with valid local `oa` and caller pointers per contract.
+    let rq = unsafe { Requestor::kernel() };
+    // SAFETY: `oa` lives for `create_io_event`; `event_name` and `event_handle` satisfy contract.
+    let (oa_in, h_out) = unsafe {
+        (
+            UserIn::new(&raw const oa, &rq),
+            UserOut::new(event_handle, &rq),
         )
     };
-    if !nt_success(st) {
-        return core::ptr::null_mut();
-    }
-    let Ok((obj_ref, _)) =
-        handle::reference_typed::<nk_ntabi::ke::KEVENT>(h, 0, nk_ob::handles::Mode::Kernel)
-    else {
-        let _ = handle::close_for(h.as_u64(), nk_ob::handles::Mode::Kernel);
-        return core::ptr::null_mut();
-    };
-    let ptr = obj_ref.as_ptr();
-    // The returned pointer is kept alive by `*event_handle` until `ZwClose`.
-    drop(obj_ref);
-    // SAFETY: per the contract.
-    unsafe { event_handle.write(h) };
-    ptr
+    create_io_event(&rq, oa_in, h_out, 0)
 }
 
 /// [`IoCreateSynchronizationEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocreatesynchronizationevent):
@@ -1135,31 +1169,16 @@ pub unsafe extern "C" fn IoCreateSynchronizationEvent(
         SecurityDescriptor: core::ptr::null_mut(),
         SecurityQualityOfService: core::ptr::null_mut(),
     };
-    let mut h = Handle::NULL;
-    // SAFETY: valid kernel pointers.
-    let st = unsafe {
-        ZwCreateEvent(
-            &raw mut h,
-            0x001F_0003,
-            &raw const oa,
-            1, // SynchronizationEvent
-            1, // Initially signaled per WDM spec
+    // SAFETY: kernel-mode export with valid local `oa` and caller pointers per contract.
+    let rq = unsafe { Requestor::kernel() };
+    // SAFETY: `oa` lives for `create_io_event`; `event_name` and `event_handle` satisfy contract.
+    let (oa_in, h_out) = unsafe {
+        (
+            UserIn::new(&raw const oa, &rq),
+            UserOut::new(event_handle, &rq),
         )
     };
-    if !nt_success(st) {
-        return core::ptr::null_mut();
-    }
-    let Ok((obj_ref, _)) =
-        handle::reference_typed::<nk_ntabi::ke::KEVENT>(h, 0, nk_ob::handles::Mode::Kernel)
-    else {
-        let _ = handle::close_for(h.as_u64(), nk_ob::handles::Mode::Kernel);
-        return core::ptr::null_mut();
-    };
-    let ptr = obj_ref.as_ptr();
-    drop(obj_ref);
-    // SAFETY: per the contract.
-    unsafe { event_handle.write(h) };
-    ptr
+    create_io_event(&rq, oa_in, h_out, 1)
 }
 
 // ---- tests --------------------------------------------------------------
@@ -1167,6 +1186,7 @@ pub unsafe extern "C" fn IoCreateSynchronizationEvent(
 #[cfg(feature = "selftest")]
 mod embedded_tests {
     use super::*;
+    use crate::svc::zw::{ZwCreateEvent, ZwOpenEvent, ZwWaitForSingleObject};
 
     /// Events made and waited on through handles, as a driver does it, and
     /// the other things a handle can be waited on for. Returns the waits
@@ -1299,7 +1319,7 @@ mod embedded_tests {
         if reopened_status != STATUS_SUCCESS {
             return Err("a permanent named event lost its name with its handle");
         }
-        let made_temp = super::super::directory::ZwMakeTemporaryObject(reopened);
+        let made_temp = crate::svc::zw::ZwMakeTemporaryObject(reopened);
         close(reopened);
         let gone_after = open(&with_name(OBJ_KERNEL_HANDLE)).0;
         if made_temp != STATUS_SUCCESS || gone_after != STATUS_OBJECT_NAME_NOT_FOUND {
@@ -1369,7 +1389,7 @@ mod embedded_tests {
             return Err("no memory for an event");
         }
         let alerts = [
-            crate::ps::ZwAlertThread(Handle::CURRENT_THREAD),
+            crate::svc::zw::ZwAlertThread(Handle::CURRENT_THREAD),
             wait_on(event, 0, Some(0)),
             wait_on(event, 1, Some(0)),
             wait_on(event, 1, Some(0)),

@@ -1603,8 +1603,16 @@ pub unsafe extern "C" fn ObWaitForSingleObject(
     alertable: u8,
     timeout: *const i64,
 ) -> NTSTATUS {
-    // SAFETY: `NtWaitForSingleObject` validates `handle` and `timeout`.
-    unsafe { crate::svc::zw::ZwWaitForSingleObject(handle, alertable, timeout) }
+    // SAFETY: kernel-mode export; `timeout` is null or points to a readable `LARGE_INTEGER`.
+    let (rq, timeout_val) = unsafe {
+        (
+            crate::svc::capture::Requestor::kernel(),
+            (!timeout.is_null()).then(|| timeout.read_unaligned()),
+        )
+    };
+    match super::event::wait_for_single_object_inner(&rq, handle, alertable, timeout_val) {
+        Ok(st) | Err(st) => st,
+    }
 }
 
 /// `ObWaitForMultipleObjects`: wait on an array of object handles.

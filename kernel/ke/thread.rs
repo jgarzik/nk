@@ -537,34 +537,25 @@ pub(crate) unsafe fn set_previous_mode(mode: i8) -> i8 {
     }
 }
 
-/// SEH unwind callback that restores `KTHREAD.PreviousMode` if an exception
-/// unwinds past a [`with_kernel_previous_mode`] frame.
+/// Switch `KTHREAD.PreviousMode` to `KernelMode`, execute `work` behind an SEH
+/// [`drop_on_unwind`](super::seh::drop_on_unwind) frame, and restore the
+/// previous mode on both normal return and SEH unwind.
 ///
 /// # Safety
-/// `ctx` encodes the saved `KPROCESSOR_MODE` (`i8`) in its low byte.
-unsafe fn restore_previous_mode_unwind(ctx: *mut core::ffi::c_void) {
-    let saved = (ctx.addr() as u8) as i8;
-    // SAFETY: restoring the thread's prior `PreviousMode` on SEH unwind.
-    unsafe { set_previous_mode(saved) };
-}
-
-/// Switch `KTHREAD.PreviousMode` to `KernelMode`, execute `work` behind an SEH
-/// [`Guard::Undo`](super::seh::Guard::Undo) frame, and restore the previous mode
-/// on both normal return and SEH unwind.
-pub fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R {
-    // SAFETY: paired with restore below and via SEH undo frame.
+/// Caller must only execute trusted kernel-mode operations inside `work`;
+/// running untrusted user-supplied pointers or handles under `KernelMode`
+/// bypasses probe and handle-access checks.
+pub unsafe fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R {
+    struct RestoreMode(i8);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            // SAFETY: restoring the thread's prior `PreviousMode` on exit or unwind.
+            unsafe { set_previous_mode(self.0) };
+        }
+    }
+    // SAFETY: paired with `RestoreMode` drop on both normal return and SEH unwind.
     let saved = unsafe { set_previous_mode(nk_ntabi::io::KERNEL_MODE) };
-    // SAFETY: `restore_previous_mode_unwind` restores `saved` if SEH unwinds.
-    let result = unsafe {
-        super::seh::with_undo(
-            restore_previous_mode_unwind,
-            core::ptr::without_provenance_mut(usize::from(saved as u8)),
-            work,
-        )
-    };
-    // SAFETY: restoring the thread's prior `PreviousMode`.
-    unsafe { set_previous_mode(saved) };
-    result
+    super::seh::drop_on_unwind(RestoreMode(saved), |_| work())
 }
 
 /// [`ExGetPreviousMode`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exgetpreviousmode):

@@ -217,7 +217,7 @@ unsafe extern "C" fn cleanup_or_close(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> N
 /// that lead nowhere, and what is written back and when. Returns the
 /// opens asked for.
 fn zw_file(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
-    use crate::io::zwfile::{ZwCreateFile, ZwOpenFile};
+    use crate::svc::zw::{ZwCreateFile, ZwOpenFile};
     use nk_ntabi::ob::OBJECT_ATTRIBUTES;
     const UNTOUCHED: usize = 0x5A5A;
     // OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, as acpi.sys asks.

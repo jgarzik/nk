@@ -3567,7 +3567,7 @@ pub unsafe extern "C" fn MmCreateSection(
     if section_object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    if !file_object.is_null() && file_handle.is_null() {
+    let obj = if !file_object.is_null() && file_handle.is_null() {
         let max_size_opt = if maximum_size.is_null() {
             None
         } else {
@@ -3581,7 +3581,7 @@ pub unsafe extern "C" fn MmCreateSection(
         let is_image = (allocation_attributes & SEC_IMAGE) != 0
             || (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
         // SAFETY: `file_object` is a live kernel `FILE_OBJECT` per contract.
-        let sec_ref = match unsafe {
+        match unsafe {
             create_file_section_from_object(
                 file_object,
                 max_size_opt,
@@ -3593,47 +3593,53 @@ pub unsafe extern "C" fn MmCreateSection(
         } {
             Ok(r) => r,
             Err(st) => return st,
-        };
-        let raw = sec_ref.into_typed_raw();
-        // SAFETY: per the contract.
-        unsafe { section_object.write(raw) };
-        return STATUS_SUCCESS;
-    }
-    let mut handle_out = nk_ntabi::ob::Handle::NULL;
-    let st = crate::ke::thread::with_kernel_previous_mode(|| {
-        // SAFETY: kernel-mode call with valid pointers per contract.
-        unsafe {
-            crate::svc::nt::NtCreateSection(
-                &raw mut handle_out,
-                desired_access,
-                object_attributes,
-                maximum_size,
-                section_page_protection,
-                allocation_attributes,
-                file_handle,
+        }
+    } else {
+        let mut handle_out = nk_ntabi::ob::Handle::NULL;
+        // SAFETY: kernel-mode export with valid pointers per caller contract.
+        let rq = unsafe { Requestor::kernel() };
+        // SAFETY: kernel-mode pointers live for the duration of `create_section`.
+        let (h_out, oa_in, max_in) = unsafe {
+            (
+                UserOut::new(&raw mut handle_out, &rq),
+                UserIn::new(object_attributes, &rq),
+                UserIn::new(maximum_size, &rq),
             )
+        };
+        let st = match create_section(
+            &rq,
+            h_out,
+            desired_access,
+            oa_in,
+            max_in,
+            section_page_protection,
+            allocation_attributes,
+            file_handle,
+        ) {
+            Ok(s) | Err(s) => s,
+        };
+        if !nt_success(st) {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "mm-miss: MmCreateSection(prot={section_page_protection:#x} attr={allocation_attributes:#x}) -> {st:#x}"
+                );
+            }
+            return st;
         }
-    });
-    if !nt_success(st) {
-        if crate::kd::trace_miss() {
-            kprintln!(
-                "mm-miss: MmCreateSection(prot={section_page_protection:#x} attr={allocation_attributes:#x}) -> {st:#x}"
-            );
-        }
-        return st;
-    }
-    let obj = match handle::reference_typed::<section::Section>(
-        handle_out,
-        0,
-        nk_ob::handles::Mode::Kernel,
-    ) {
-        Ok((r, _)) => r,
-        Err(e) => {
-            let _ = handle::close_for(handle_out.as_u64(), nk_ob::handles::Mode::Kernel);
-            return e;
-        }
+        let obj = match handle::reference_typed::<section::Section>(
+            handle_out,
+            0,
+            nk_ob::handles::Mode::Kernel,
+        ) {
+            Ok((r, _)) => r,
+            Err(e) => {
+                let _ = handle::close_for(handle_out.as_u64(), nk_ob::handles::Mode::Kernel);
+                return e;
+            }
+        };
+        let _ = handle::close_for(handle_out.as_u64(), nk_ob::handles::Mode::Kernel);
+        obj
     };
-    let _ = handle::close_for(handle_out.as_u64(), nk_ob::handles::Mode::Kernel);
     // Transfer the single ObRef ownership to the caller (released via ObDereferenceObject).
     let raw = obj.into_typed_raw();
     // SAFETY: per the contract.

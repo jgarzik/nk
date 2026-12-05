@@ -49,6 +49,117 @@ pub(super) fn create_port_with_params(
     flags: u32,
     max_len: usize,
 ) -> Result<NTSTATUS, NTSTATUS> {
+    let (h, existed) = create_port_core(rq, oa, flags, max_len)?;
+    if let Err(st) = port_handle.write(h) {
+        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        return Err(st);
+    }
+    Ok(if existed {
+        STATUS_OBJECT_NAME_EXISTS
+    } else {
+        STATUS_SUCCESS
+    })
+}
+
+/// Kernel-internal named port creation (used by `\PowerPort` and `\SeRmCommandPort`).
+pub(crate) fn create_kernel_port(
+    rq: &Requestor<'_>,
+    name: &[u16],
+    oa_attrs: u32,
+    flags: u32,
+    max_len: usize,
+) -> Result<Handle, NTSTATUS> {
+    let oa = CapturedObjectAttributes::for_kernel_name(name.to_vec(), oa_attrs);
+    let (h, _) = create_port_core(rq, Some(oa), flags, max_len)?;
+    Ok(h)
+}
+
+/// Kernel-internal synchronous connection to a named ALPC/LPC port.
+pub(crate) fn connect_kernel_port(
+    rq: &Requestor<'_>,
+    name: &[u16],
+    qos_imp: u32,
+) -> Result<Handle, NTSTATUS> {
+    let connected = connect_core(
+        rq,
+        ConnectRequest {
+            root: core::ptr::null_mut(),
+            name,
+            oa_attrs: 0,
+            port_flags: 0,
+            max_len: super::MAX_INLINE_MSG,
+            qos_imp,
+            is_async: false,
+            alertable: false,
+            timeout: None,
+            payload: Vec::new(),
+            msg_ctx: 0,
+            conn_cb_id: 0,
+            view_tx: None,
+            client_section: None,
+            server_check: ServerIdentityCheck::None,
+        },
+    )?;
+    if let Some(outcome) = connected.outcome
+        && let KernelReplyOutcome::Disconnected | KernelReplyOutcome::Canceled = outcome
+    {
+        return Err(STATUS_PORT_CONNECTION_REFUSED);
+    }
+    open_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, 0)
+}
+
+/// Kernel-internal server connection acceptance for `\PowerPort` (explicit
+/// `connection_port`) and `\SeRmCommandPort` (legacy `connection_port == None`).
+pub(crate) fn accept_kernel_connect(
+    rq: &Requestor<'_>,
+    connection_port: Option<Handle>,
+    hdr: &PORT_MESSAGE,
+    reply_payload: Vec<u8>,
+    accept: bool,
+) -> Result<Option<Handle>, NTSTATUS> {
+    let conn_id = match connection_port {
+        Some(h) => ref_port(rq, h)?.1,
+        None => {
+            let (caller_pid, _) = current_ids();
+            super::lookup_delivered_connect_port(hdr.MessageId, caller_pid)
+                .ok_or(STATUS_REPLY_MESSAGE_MISMATCH)?
+        }
+    };
+    let accept_res = {
+        let mut st = STATE.lock();
+        match st.engine.accept_connect(
+            conn_id,
+            MessageId(hdr.MessageId),
+            accept,
+            0,
+            reply_payload,
+            None,
+            0,
+            0,
+        ) {
+            Ok((sid, wake)) => Ok((sid, ReadyWake::prepare(&st, wake))),
+            Err(e) => Err(e),
+        }
+    };
+    let (srv_id_opt, ready_wake) = match accept_res {
+        Ok(r) => {
+            remove_delivered_sender(hdr.MessageId);
+            r
+        }
+        Err(e) => {
+            remove_delivered_sender_if_owned(conn_id, hdr.MessageId);
+            return Err(alpc_err(e));
+        }
+    };
+    finish_accept_server_port_handle(rq, srv_id_opt, 0, ready_wake)
+}
+
+fn create_port_core(
+    rq: &Requestor<'_>,
+    oa: Option<CapturedObjectAttributes>,
+    flags: u32,
+    max_len: usize,
+) -> Result<(Handle, bool), NTSTATUS> {
     let mode = rq.raw_mode();
     let (root, name, attrs, explicit_sd, sd_mode) = match oa {
         Some(mut o) => {
@@ -132,15 +243,7 @@ pub(super) fn create_port_with_params(
         (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
     )?;
     let h = open_port_handle(rq, &target_ref, granted, attrs)?;
-    if let Err(st) = port_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-        return Err(st);
-    }
-    Ok(if existed {
-        STATUS_OBJECT_NAME_EXISTS
-    } else {
-        STATUS_SUCCESS
-    })
+    Ok((h, existed))
 }
 
 /// `NtAlpcCreatePort`: create a listening ALPC connection port (named or unnamed).
@@ -676,6 +779,22 @@ pub(super) fn finish_accept_server_port(
     oa_attrs: u32,
     ready_wake: ReadyWake,
 ) -> Result<NTSTATUS, NTSTATUS> {
+    if let Some(h) = finish_accept_server_port_handle(rq, srv_id_opt, oa_attrs, ready_wake)?
+        && let Err(st) = port_handle.write(h)
+    {
+        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        return Err(st);
+    }
+    Ok(STATUS_SUCCESS)
+}
+
+fn finish_accept_server_port_handle(
+    rq: &Requestor<'_>,
+    srv_id_opt: Option<PortId>,
+    oa_attrs: u32,
+    ready_wake: ReadyWake,
+) -> Result<Option<Handle>, NTSTATUS> {
+    let mut out = None;
     if let Some(srv_id) = srv_id_opt {
         let srv_obj = match alloc_port_object(srv_id, None) {
             Ok(o) => o,
@@ -693,14 +812,10 @@ pub(super) fn finish_accept_server_port(
                 return Err(st);
             }
         };
-        if let Err(st) = port_handle.write(h) {
-            let _ = handle::close_for(h.as_u64(), rq.handle_mode());
-            ready_wake.fire();
-            return Err(st);
-        }
+        out = Some(h);
     }
     ready_wake.fire();
-    Ok(STATUS_SUCCESS)
+    Ok(out)
 }
 
 /// `NtAlpcAcceptConnectPort` (9 args, 5 stack).

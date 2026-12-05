@@ -165,7 +165,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, svc::shadow::KeAddSystemServiceTable),
     export!(Implemented, svc::shadow::KeRemoveSystemServiceTable),
     export!(Implemented, arch::KeUserModeCallback),
-    export!(Implemented, crate::svc::zw::ZwYieldExecution),
+    export!(Implemented, crate::svc::zw_export::ZwYieldExecution),
     export!(
         Implemented,
         ke::mutex::ExEnterCriticalRegionAndAcquireFastMutexUnsafe
@@ -189,5 +189,5 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ke::KeSweepLocalCaches),
     export!(Implemented, ke::thread::KeQueryEffectivePriorityThread),
     export!(Implemented, ke::smp::KeQueryNodeMaximumProcessorCount),
-    export!(Implemented, crate::svc::zw::ZwSetSystemTime),
+    export!(Implemented, crate::svc::zw_export::ZwSetSystemTime),
 ];

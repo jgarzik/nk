@@ -90,6 +90,7 @@ CFG_TARGET_ARCH_RE = re.compile(
     r"#\[cfg(?:_attr)?\([^]]*\btarget_arch\b|\bcfg!\s*\([^)]*\btarget_arch\b",
     re.DOTALL,
 )
+INTERIOR_SVC_THUNK_RE = re.compile(r"\bsvc::(?:zw|nt|zw_export|nt_export)::")
 TRANSMUTE_RE = re.compile(r"\btransmute(?:_copy)?\b")
 NON_FN_TRANSMUTE_RE = re.compile(
     r"\btransmute\s*::\s*<\s*(?:GUID\s*,\s*\[\s*u8\s*;\s*16\s*\]"
@@ -878,6 +879,31 @@ def check_review_id_tags(repo: pathlib.Path) -> list[str]:
     return errors
 
 
+def check_no_interior_svc_thunks(repo: pathlib.Path) -> list[str]:
+    """Forbid production kernel code outside `kernel/svc/` and `kernel/export/`
+    from referencing `svc::zw::`, `svc::nt::`, `svc::zw_export::`, or `svc::nt_export::`."""
+    errors: list[str] = []
+    kernel_dir = repo / "kernel"
+    if not kernel_dir.exists():
+        return errors
+    for path in sorted(kernel_dir.rglob("*.rs")):
+        rel = path.relative_to(repo)
+        rel_str = rel.as_posix()
+        if is_selftest_file(rel_str):
+            continue
+        if len(rel.parts) >= 2 and rel.parts[1] in ("svc", "export"):
+            continue
+        raw = path.read_text(encoding="utf-8")
+        code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+        for m in INTERIOR_SVC_THUNK_RE.finditer(code):
+            lineno = code[: m.start()].count("\n") + 1
+            errors.append(
+                f"interior-svc-thunk: `{rel_str}:{lineno}` references `{m.group(0)}` "
+                "in production code (call the interior `&Requestor` entry point instead)"
+            )
+    return errors
+
+
 def check_cfg_target_arch(repo: pathlib.Path) -> list[str]:
     """Forbid `cfg(target_arch)` / `cfg_attr` / `cfg!` in `kernel/` outside `arch/` and `selftest/`."""
     errors: list[str] = []
@@ -1127,6 +1153,7 @@ def run_all_checks(
             )
     errors.extend(check_zero_unsafe_deny(repo))
     errors.extend(check_cfg_target_arch(repo))
+    errors.extend(check_no_interior_svc_thunks(repo))
     errors.extend(check_review_id_tags(repo))
     errors.extend(check_transmute_extern_fn(repo, ratchet))
     errors.extend(check_s1_shape(repo, ratchet))

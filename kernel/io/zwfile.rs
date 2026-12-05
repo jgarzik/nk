@@ -839,33 +839,44 @@ pub unsafe extern "C" fn IoQueryInformationByName(
         Status: 0,
         Information: 0,
     };
-    // SAFETY: per the contract.
-    let open_st = unsafe {
-        ZwOpenFile(
-            &raw mut handle,
-            FILE_READ_ATTRIBUTES,
-            object_attributes,
-            &raw mut iosb,
-            FILE_SHARE_VALID_FLAGS,
-            0,
+    // SAFETY: kernel-mode export with valid caller pointers per contract.
+    let rq = unsafe { Requestor::kernel() };
+    // SAFETY: local `handle`/`iosb` and caller pointers live through the calls below.
+    let (h_out, oa_in, iosb_out, caller_iosb_out, info_out) = unsafe {
+        (
+            UserOut::new(&raw mut handle, &rq),
+            UserIn::new(object_attributes, &rq),
+            UserOut::new(&raw mut iosb, &rq),
+            UserOut::new(io_status_block, &rq),
+            UserOutBuf::new_result(file_information, Ok(length as usize), &rq),
         )
     };
+    let open_st = match open_file(
+        &rq,
+        h_out,
+        FILE_READ_ATTRIBUTES,
+        oa_in,
+        iosb_out,
+        FILE_SHARE_VALID_FLAGS,
+        0,
+    ) {
+        Ok(s) | Err(s) => s,
+    };
     if !nt_success(open_st) {
-        if !io_status_block.is_null() {
-            // SAFETY: per the contract.
-            unsafe { io_status_block.write_unaligned(iosb) };
+        if !caller_iosb_out.is_null() {
+            let _ = caller_iosb_out.write_iosb(iosb);
         }
         return open_st;
     }
-    // SAFETY: `handle` is an open kernel handle; per contract for caller pointers.
-    let query_st = unsafe {
-        crate::svc::zw::ZwQueryInformationFile(
-            handle,
-            io_status_block,
-            file_information,
-            length,
-            file_information_class,
-        )
+    let query_st = match query_information_file(
+        &rq,
+        handle,
+        caller_iosb_out,
+        info_out,
+        length,
+        file_information_class,
+    ) {
+        Ok(s) | Err(s) => s,
     };
     let _ = crate::ob::handle::close(handle.as_u64());
     query_st
@@ -2285,5 +2296,3 @@ pub fn write_file_gather(
         byte_offset,
     )
 }
-
-pub use crate::svc::zw::{ZwCreateFile, ZwOpenFile};

@@ -472,5 +472,3 @@ pub fn unload_driver(
         Err(_) => Err(STATUS_INVALID_DEVICE_REQUEST),
     }
 }
-
-pub use crate::svc::zw::{ZwLoadDriver, ZwUnloadDriver};

@@ -1826,7 +1826,7 @@ mod embedded_tests {
         let mut key = nk_ntabi::ob::Handle::NULL;
         // SAFETY: locals that outlive the call.
         let opened =
-            unsafe { crate::cm::ZwOpenKey(&raw mut key, 0x8000_0000, &raw const attributes) };
+            unsafe { crate::svc::zw::ZwOpenKey(&raw mut key, 0x8000_0000, &raw const attributes) };
         // Asked of the entry by the name user mode can use.
         let own = key.as_u64() & !nk_ntabi::ob::KERNEL_HANDLE;
         let information = by_handle(own, 0x0002_0019, USER_MODE);

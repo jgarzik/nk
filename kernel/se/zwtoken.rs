@@ -1223,5 +1223,3 @@ pub fn compare_signing_levels(
         0xC000_0428_u32 as i32 // STATUS_INVALID_IMAGE_HASH
     })
 }
-
-pub use crate::svc::zw::{ZwDuplicateToken, ZwOpenProcessTokenEx, ZwQueryInformationToken};

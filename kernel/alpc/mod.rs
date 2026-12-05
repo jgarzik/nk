@@ -21,7 +21,6 @@ mod lpc;
 mod msg;
 mod port;
 
-pub use crate::svc::nt::NtCompleteConnectPort;
 pub use attr::{AlpcGetMessageAttribute, AlpcInitializeMessageAttribute};
 pub(crate) use attr::{
     alpc_create_port_section, alpc_create_resource_reserve, alpc_create_section_view,
@@ -37,13 +36,14 @@ pub(crate) use lpc::{
 pub(crate) use msg::{
     alpc_cancel_message, alpc_impersonate_client_container_of_port,
     alpc_impersonate_client_of_port, alpc_open_sender_process, alpc_open_sender_thread,
-    alpc_query_information_message, alpc_send_wait_receive_port,
+    alpc_query_information_message, alpc_send_wait_receive_port, send_wait_receive_kernel,
 };
 pub use port::notify_thread_terminated;
 pub(crate) use port::{
-    alpc_accept_connect_port, alpc_connect_port, alpc_connect_port_ex, alpc_create_port,
-    alpc_disconnect_port, alpc_query_information, alpc_set_information,
-    register_thread_terminate_port, set_default_hard_error_port,
+    accept_kernel_connect, alpc_accept_connect_port, alpc_connect_port, alpc_connect_port_ex,
+    alpc_create_port, alpc_disconnect_port, alpc_query_information, alpc_set_information,
+    connect_kernel_port, create_kernel_port, register_thread_terminate_port,
+    set_default_hard_error_port,
 };
 
 use crate::ex::pushlock::PushLock;

@@ -11,7 +11,10 @@ use crate::se::audit::*;
 use crate::se::descriptor::*;
 use crate::se::impersonate::*;
 use crate::se::token::*;
-use crate::se::zwtoken::*;
+use crate::svc::zw::{
+    ZwDuplicateToken, ZwImpersonateAnonymousToken, ZwOpenProcessTokenEx, ZwOpenThreadTokenEx,
+    ZwQueryInformationToken,
+};
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -1606,7 +1609,7 @@ fn token_handles() -> Result<(), &'static str> {
             if level == 1 {
                 identifying = copy;
             } else {
-                crate::ps::ZwClose(nk_ntabi::ob::Handle::from_raw(copy));
+                crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(copy));
             }
         }
         let (unsaid, again, neither) = (
@@ -1623,7 +1626,7 @@ fn token_handles() -> Result<(), &'static str> {
         );
         let lower_brief = brief(lower.1);
         for handle in [unsaid.1, again.1, lower.1, identifying] {
-            crate::ps::ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
+            crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
         }
         if (unsaid.0, again.0) != (0, 0) || briefs != ((2, 0), (1, INVALID_INFO_CLASS)) {
             return Err("a copy with no level said, or a primary copy, is not as on Windows");
@@ -1639,7 +1642,7 @@ fn token_handles() -> Result<(), &'static str> {
         }
         Ok(())
     })();
-    if crate::ps::ZwClose(nk_ntabi::ob::Handle::from_raw(primary)) != 0 {
+    if crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(primary)) != 0 {
         return Err("the token's handle was not closed");
     }
     verdict
@@ -1676,7 +1679,7 @@ fn wearing() -> (*mut c_void, u8, u8, u32) {
 fn wear(token: *mut c_void, length: u32) -> i32 {
     // SAFETY: a local that outlives the call.
     unsafe {
-        crate::ps::ZwSetInformationThread(
+        crate::svc::zw::ZwSetInformationThread(
             nk_ntabi::ob::Handle::from_raw(CURRENT_THREAD),
             THREAD_IMPERSONATION_TOKEN,
             (&raw const token).cast(),
@@ -1776,14 +1779,14 @@ fn impersonating() -> Result<(), &'static str> {
         // Opened, the thread's token is that token itself.
         let (status, opened) = open_thread_token();
         let same = token_of(opened) == token && brief(opened) == (2, 2);
-        crate::ps::ZwClose(nk_ntabi::ob::Handle::from_raw(opened));
+        crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(opened));
         if status != 0 || !same {
             return Err("the thread's token, opened, is not the token it wears");
         }
         // Another token in its place; then nobody, twice.
         let (made, other) = duplicate(primary, 2, Some(1));
         let replaced = made == 0 && wear(other, 8) == 0 && wearing() == (token_of(other), 0, 0, 1);
-        crate::ps::ZwClose(nk_ntabi::ob::Handle::from_raw(other));
+        crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(other));
         if !replaced {
             return Err("a second token did not take the first one's place");
         }
@@ -1799,8 +1802,8 @@ fn impersonating() -> Result<(), &'static str> {
         }
         Ok(())
     })();
-    crate::ps::ZwClose(nk_ntabi::ob::Handle::from_raw(worn));
-    crate::ps::ZwClose(nk_ntabi::ob::Handle::from_raw(primary));
+    crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(worn));
+    crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(primary));
     verdict
 }
 
@@ -1940,7 +1943,7 @@ fn client_security_on_thread() -> Result<(), &'static str> {
         let (opened_status, opened) = open_thread_token();
         let copied =
             opened_status == 0 && token_of(opened) != client.ClientToken && brief(opened) == (2, 2);
-        crate::ps::ZwClose(nk_ntabi::ob::Handle::from_raw(opened));
+        crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(opened));
         let as_system = check_now(&ALLOW_R, 1);
         // A client of a thread that impersonates is what it wears.
         let (nested_status, nested) = client_of(2, true);
@@ -2054,7 +2057,7 @@ fn anonymous_on_thread() -> Result<(), &'static str> {
         && (user.0, user.1) == (0, 28)
         && user.2[2] == 0x0500_0000_0000_0101
         && user.2[3] as u32 == 7;
-    crate::ps::ZwClose(nk_ntabi::ob::Handle::from_raw(opened));
+    crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(opened));
     let put_off = wear(core::ptr::null_mut(), 8);
     if worn != (nobody.cast(), 1, 0, 2) {
         return Err("the thread does not wear the anonymous token at the impersonation level");
@@ -2246,13 +2249,14 @@ unsafe extern "C" fn acl_dev_ok(
 }
 
 fn acl_enforcement_on_thread() -> Result<(), &'static str> {
-    use crate::cm::{ZwCreateKey, ZwDeleteKey, ZwOpenKey};
-    use crate::io::{device, irp, zwfile};
+    use crate::io::{device, irp};
     use crate::ke::thread;
-    use crate::ob::event::{ZwCreateEvent, ZwOpenEvent};
-    use crate::ps::ZwClose;
-    use crate::se::{ObSetSecurityObjectByPointer, ZwSetSecurityObject};
+    use crate::se::ObSetSecurityObjectByPointer;
     use crate::svc::nt::{NtCreateSection, NtOpenSection};
+    use crate::svc::zw::ZwClose;
+    use crate::svc::zw::ZwSetSecurityObject;
+    use crate::svc::zw::{ZwCreateEvent, ZwOpenEvent};
+    use crate::svc::zw::{ZwCreateKey, ZwDeleteKey, ZwOpenKey};
     use nk_ntabi::io::{
         DO_DEVICE_INITIALIZING, DRIVER_OBJECT, IO_STATUS_BLOCK, IRP_MJ_CLEANUP, IRP_MJ_CLOSE,
         IRP_MJ_CREATE, IRP_MJ_MAXIMUM_FUNCTION, UNICODE_STRING,
@@ -2746,7 +2750,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             return Err("se.acl: recreated key inherited stale DACL from deleted slot");
         }
 
-        if crate::ex::misc::NtShutdownSystem(99) != STATUS_INVALID_PARAMETER {
+        if crate::svc::nt::NtShutdownSystem(99) != STATUS_INVALID_PARAMETER {
             return Err("se.acl: NtShutdownSystem accepted invalid action");
         }
 
@@ -2831,7 +2835,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                     };
                     impersonate_user();
                     let mut fh_r = nk_ntabi::ob::Handle::NULL;
-                    let st_dr = zwfile::ZwCreateFile(
+                    let st_dr = crate::svc::zw::ZwCreateFile(
                         &raw mut fh_r,
                         FILE_READ_DATA,
                         &raw const dev_oa,
@@ -2848,7 +2852,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                         ZwClose(fh_r);
                     }
                     let mut fh_w = nk_ntabi::ob::Handle::NULL;
-                    let st_dw = zwfile::ZwCreateFile(
+                    let st_dw = crate::svc::zw::ZwCreateFile(
                         &raw mut fh_w,
                         FILE_WRITE_DATA,
                         &raw const dev_oa,
@@ -2867,7 +2871,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                     revert_system();
 
                     let mut fh_sys = nk_ntabi::ob::Handle::NULL;
-                    let st_dsys = zwfile::ZwCreateFile(
+                    let st_dsys = crate::svc::zw::ZwCreateFile(
                         &raw mut fh_sys,
                         FILE_WRITE_DATA,
                         &raw const dev_oa,

@@ -3,7 +3,7 @@
 //! `create_port_with_params`, `finish_accept_server_port`).
 
 use super::msg::{
-    SendMsg, capture_port_message, send_wait_receive_core, wait_for_inbox_message,
+    RecvTarget, SendMsg, capture_port_message, send_wait_receive_core, wait_for_inbox_message,
     write_port_message,
 };
 use super::port::{
@@ -261,8 +261,7 @@ pub(crate) fn request_wait_reply_port<'s>(
         ALPC_MSGFLG_SYNC_REQUEST | ALPC_MSGFLG_LPC_MODE,
         SendMsg::In(request_message),
         UserInOut::null(rq),
-        reply_message,
-        UserInOut::null(rq),
+        RecvTarget::User(reply_message, UserInOut::null(rq)),
         UserInOut::null(rq),
         UserIn::null(rq),
         UserOut::null(rq),
@@ -310,8 +309,7 @@ pub(crate) fn reply_wait_receive_port_ex<'s>(
         flags,
         SendMsg::In(reply_message),
         UserInOut::null(rq),
-        receive_message,
-        UserInOut::null(rq),
+        RecvTarget::User(receive_message, UserInOut::null(rq)),
         UserInOut::null(rq),
         timeout,
         port_context,
@@ -480,8 +478,7 @@ pub unsafe extern "C" fn LpcRequestPort(
         ALPC_MSGFLG_LPC_MODE,
         SendMsg::In(req),
         UserInOut::null(&rq),
-        UserMsgOut::null(&rq),
-        UserInOut::null(&rq),
+        RecvTarget::User(UserMsgOut::null(&rq), UserInOut::null(&rq)),
         UserInOut::null(&rq),
         UserIn::null(&rq),
         UserOut::null(&rq),
@@ -533,8 +530,7 @@ pub unsafe extern "C" fn LpcSendWaitReceivePort(
         flags | ALPC_MSGFLG_LPC_MODE,
         SendMsg::In(send),
         UserInOut::null(&rq),
-        recv,
-        blen,
+        RecvTarget::User(recv, blen),
         UserInOut::null(&rq),
         to,
         UserOut::null(&rq),
@@ -578,8 +574,7 @@ pub(crate) fn reply_port<'s>(
         ALPC_MSGFLG_LPC_MODE,
         SendMsg::In(reply_message),
         UserInOut::null(rq),
-        UserMsgOut::null(rq),
-        UserInOut::null(rq),
+        RecvTarget::User(UserMsgOut::null(rq), UserInOut::null(rq)),
         UserInOut::null(rq),
         UserIn::null(rq),
         UserOut::null(rq),

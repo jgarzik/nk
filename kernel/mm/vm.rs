@@ -91,6 +91,13 @@ pub(super) fn resolve_target_process(
 }
 
 impl TargetProcess {
+    pub(crate) fn current() -> Self {
+        Self {
+            proc: process::PsGetCurrentProcess(),
+            _owned: None,
+        }
+    }
+
     pub(crate) fn resolve(
         rq: &Requestor<'_>,
         process_handle: nk_ntabi::ob::Handle,
@@ -837,6 +844,27 @@ fn allocate_vm(
     Ok((start, size))
 }
 
+/// Kernel-internal private VM allocation in the currently attached process.
+pub(crate) fn allocate_in_current_process(
+    req_base: u64,
+    req_size: u64,
+    allocation_type: u32,
+    protect: u32,
+) -> Result<(u64, u64), NTSTATUS> {
+    let target = TargetProcess::current();
+    let max_va = zero_bits_ceiling(0)?;
+    allocate_vm(
+        &target,
+        req_base,
+        req_size,
+        allocation_type,
+        protect,
+        MIN_USER_VA,
+        max_va,
+        ALLOC_GRANULARITY,
+    )
+}
+
 /// [`NtAllocateVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntallocatevirtualmemory).
 pub(crate) fn allocate_virtual_memory(
     rq: &Requestor<'_>,
@@ -1082,6 +1110,20 @@ fn decommit_private_range(
 }
 
 /// [`NtFreeVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntfreevirtualmemory).
+/// Kernel-internal private VM free/decommit in the currently attached process.
+pub(crate) fn free_in_current_process(
+    req_base: u64,
+    req_size: u64,
+    free_type: u32,
+) -> Result<(u64, u64), NTSTATUS> {
+    if free_type != MEM_DECOMMIT && free_type != MEM_RELEASE {
+        return Err(STATUS_INVALID_PARAMETER_4);
+    }
+    let target = TargetProcess::current();
+    free_vm(&target, req_base, req_size, free_type)
+}
+
+/// [`NtFreeVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntfreevirtualmemory).
 pub(crate) fn free_virtual_memory(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
@@ -1097,6 +1139,18 @@ pub(crate) fn free_virtual_memory(
         return Err(STATUS_INVALID_PARAMETER_4);
     }
     let target = TargetProcess::resolve(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let (out_base, out_size) = free_vm(&target, req_base, req_size, free_type)?;
+    base_out.write(core::ptr::with_exposed_provenance_mut(out_base as usize))?;
+    size_out.write(out_size as usize)?;
+    Ok(STATUS_SUCCESS)
+}
+
+fn free_vm(
+    target: &TargetProcess,
+    req_base: u64,
+    req_size: u64,
+    free_type: u32,
+) -> Result<(u64, u64), NTSTATUS> {
     let space = target.space()?;
 
     let start = page_down(req_base);
@@ -1232,10 +1286,7 @@ pub(crate) fn free_virtual_memory(
         (start, end - start)
     };
     drop(inner);
-
-    base_out.write(core::ptr::with_exposed_provenance_mut(out_base as usize))?;
-    size_out.write(out_size as usize)?;
-    Ok(STATUS_SUCCESS)
+    Ok((out_base, out_size))
 }
 
 /// [`NtProtectVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotectex).

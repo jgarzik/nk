@@ -22,8 +22,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_ntabi::alpc::PORT_MESSAGE;
 use nk_ntabi::ex::EX_RUNDOWN_REF;
-use nk_ntabi::io::UNICODE_STRING;
-use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJ_PERMANENT, OBJECT_ATTRIBUTES};
+use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJ_PERMANENT};
 use nk_ntabi::se::LUID;
 use nk_ntabi::status::*;
 
@@ -356,34 +355,18 @@ pub fn init() -> Result<(), &'static str> {
     }
 
     // 3. Create permanent `\SeRmCommandPort` LPC server port.
-    let mut port_name_buf: Vec<u16> = "\\SeRmCommandPort".encode_utf16().collect();
-    let port_us = UNICODE_STRING {
-        Length: (port_name_buf.len() * 2) as u16,
-        MaximumLength: (port_name_buf.len() * 2) as u16,
-        Buffer: port_name_buf.as_mut_ptr(),
-    };
-    let oa = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: core::ptr::null_mut(),
-        ObjectName: &raw const port_us,
-        Attributes: OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE,
-        SecurityDescriptor: core::ptr::null_mut(),
-        SecurityQualityOfService: core::ptr::null_mut(),
-    };
-    let mut port_h = nk_ntabi::ob::Handle::NULL;
-    // SAFETY: kernel-mode call with valid stack-owned `OBJECT_ATTRIBUTES`.
-    let st = unsafe {
-        crate::svc::zw::ZwCreatePort(
-            &raw mut port_h,
-            &raw const oa,
-            256,
-            RM_MAX_MESSAGE_LENGTH as u32,
-            0,
-        )
-    };
-    if st != STATUS_SUCCESS {
+    let port_name_buf: Vec<u16> = "\\SeRmCommandPort".encode_utf16().collect();
+    // SAFETY: kernel-mode initialization of `\SeRmCommandPort`.
+    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let Ok(port_h) = alpc::create_kernel_port(
+        &rq,
+        &port_name_buf,
+        OBJ_CASE_INSENSITIVE | OBJ_PERMANENT | OBJ_KERNEL_HANDLE,
+        0,
+        RM_MAX_MESSAGE_LENGTH,
+    ) else {
         return Err("cannot create \\SeRmCommandPort");
-    }
+    };
     RM_PORT_HANDLE.store(port_h.as_usize(), Ordering::Release);
 
     // 4. Spawn the kernel RM command server thread.
@@ -409,42 +392,23 @@ pub fn init() -> Result<(), &'static str> {
 
 /// Attempt to connect to `lsass.exe`'s `\SeLsaCommandPort` if it has been
 /// created and we have not yet connected.
-fn try_connect_lsa_port() {
+fn try_connect_lsa_port(rq: &crate::svc::capture::Requestor<'_>) {
     if LSA_CLIENT_PORT.load(Ordering::Acquire) != 0 {
         return;
     }
-    let mut lsa_name_buf: Vec<u16> = "\\SeLsaCommandPort".encode_utf16().collect();
-    let lsa_us = UNICODE_STRING {
-        Length: (lsa_name_buf.len() * 2) as u16,
-        MaximumLength: (lsa_name_buf.len() * 2) as u16,
-        Buffer: lsa_name_buf.as_mut_ptr(),
-    };
-    let mut qos = nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE {
-        Length: size_of::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>() as u32,
-        ImpersonationLevel: nk_alpc::SECURITY_IMPERSONATION,
-        ContextTrackingMode: 1, // SECURITY_DYNAMIC_TRACKING
-        EffectiveOnly: 1,
-    };
-    let mut client_h = nk_ntabi::ob::Handle::NULL;
-    let mut max_len: u32 = 0;
-    // SAFETY: kernel-mode call with valid stack-owned parameters.
-    let st = unsafe {
-        crate::svc::zw::ZwConnectPort(
-            &raw mut client_h,
-            &raw const lsa_us,
-            &raw mut qos,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            &raw mut max_len,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        )
-    };
-    if crate::kd::trace_miss() {
-        kprintln!("se-rm: connect \\SeLsaCommandPort -> {st:#x} h={client_h:?}");
-    }
-    if st == STATUS_SUCCESS {
-        LSA_CLIENT_PORT.store(client_h.as_usize(), Ordering::Release);
+    let lsa_name_buf: Vec<u16> = "\\SeLsaCommandPort".encode_utf16().collect();
+    match alpc::connect_kernel_port(rq, &lsa_name_buf, nk_alpc::SECURITY_IMPERSONATION) {
+        Ok(client_h) => {
+            if crate::kd::trace_miss() {
+                kprintln!("se-rm: connect \\SeLsaCommandPort -> 0x0 h={client_h:?}");
+            }
+            LSA_CLIENT_PORT.store(client_h.as_usize(), Ordering::Release);
+        }
+        Err(st) => {
+            if crate::kd::trace_miss() {
+                kprintln!("se-rm: connect \\SeLsaCommandPort -> {st:#x}");
+            }
+        }
     }
 }
 
@@ -455,48 +419,41 @@ fn try_connect_lsa_port() {
 /// Must be spawned by `se::rm::init` after `RM_PORT_HANDLE` is initialized.
 unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
     let port_h = nk_ntabi::ob::Handle::from_usize(RM_PORT_HANDLE.load(Ordering::Acquire));
-    let mut recv = RmMessage::zeroed();
-    let mut reply = RmMessage::zeroed();
-    let mut have_reply = false;
+    // SAFETY: dedicated kernel-mode system thread servicing `\SeRmCommandPort`.
+    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let mut pending_reply: Option<(PORT_MESSAGE, Vec<u8>)> = None;
     let mut active_clients: Vec<(usize, usize)> = Vec::new();
     let mut consecutive_errs: u32 = 0;
 
     loop {
-        let mut port_ctx: *mut c_void = core::ptr::null_mut();
-        let reply_ptr = if have_reply {
-            &raw const reply.header
+        let send = pending_reply.take();
+        let flags = if send.is_some() {
+            nk_ntabi::alpc::ALPC_MSGFLG_LPC_MODE | nk_ntabi::alpc::ALPC_MSGFLG_REPLY_MESSAGE
         } else {
-            core::ptr::null()
+            nk_ntabi::alpc::ALPC_MSGFLG_LPC_MODE
         };
-        have_reply = false;
-
-        // SAFETY: kernel-mode call with valid stack buffers.
-        let st = unsafe {
-            crate::svc::zw::ZwReplyWaitReceivePort(
-                port_h,
-                &raw mut port_ctx,
-                reply_ptr,
-                &raw mut recv.header,
-            )
-        };
-        if st != STATUS_SUCCESS {
-            if crate::kd::trace_miss() {
-                kprintln!("se-rm: NtReplyWaitReceivePort -> {st:#x}");
-            }
-            consecutive_errs = consecutive_errs.saturating_add(1);
-            if consecutive_errs >= 16 {
-                // SAFETY: passive-level delay to avoid spinning on repeated ALPC errors.
-                let _ = unsafe { crate::ke::wait::wait(None, Some(-100_000)) };
-            } else {
-                crate::ke::thread::yield_now();
-            }
-            continue;
-        }
+        let (recv_hdr, recv_payload) =
+            match alpc::send_wait_receive_kernel(&rq, port_h, flags, send, RM_MAX_MESSAGE_LENGTH) {
+                Ok(msg) => msg,
+                Err(st) => {
+                    if crate::kd::trace_miss() {
+                        kprintln!("se-rm: reply_wait_receive_port -> {st:#x}");
+                    }
+                    consecutive_errs = consecutive_errs.saturating_add(1);
+                    if consecutive_errs >= 16 {
+                        // SAFETY: passive-level delay to avoid spinning on repeated ALPC errors.
+                        let _ = unsafe { crate::ke::wait::wait(None, Some(-100_000)) };
+                    } else {
+                        crate::ke::thread::yield_now();
+                    }
+                    continue;
+                }
+            };
         consecutive_errs = 0;
 
-        let msg_type = recv.header.Type & 0xFF;
-        let data_len = (recv.header.DataLength as usize).min(RM_BUF_PAYLOAD);
-        let client_pid = recv.header.ClientId.UniqueProcess.addr();
+        let msg_type = recv_hdr.Type & 0xFF;
+        let data_len = recv_payload.len().min(RM_BUF_PAYLOAD);
+        let client_pid = recv_hdr.ClientId.UniqueProcess.addr();
 
         match msg_type {
             nk_ntabi::alpc::LPC_CONNECTION_REQUEST => {
@@ -504,46 +461,43 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                     kprintln!(
                         "se-rm: connect pid={} tid={} len={} data={:02x?}",
                         client_pid,
-                        recv.header.ClientId.UniqueThread.addr(),
+                        recv_hdr.ClientId.UniqueThread.addr(),
                         data_len,
-                        &recv.payload[..data_len.min(32)]
+                        &recv_payload[..data_len.min(32)]
                     );
                 }
-                let accept = u8::from(active_clients.len() < MAX_RM_CLIENTS);
-                let mut comm_h = nk_ntabi::ob::Handle::NULL;
-                // SAFETY: kernel-mode accept/reject on valid `LPC_CONNECTION_REQUEST`.
-                let acc = unsafe {
-                    crate::svc::zw::ZwAcceptConnectPort(
-                        &raw mut comm_h,
-                        core::ptr::null_mut(),
-                        &raw const recv.header,
-                        accept,
-                        core::ptr::null_mut(),
-                        core::ptr::null_mut(),
-                    )
-                };
-                if accept != 0 && acc == STATUS_SUCCESS {
-                    let comp = alpc::NtCompleteConnectPort(comm_h);
-                    if crate::kd::trace_miss() {
-                        kprintln!("se-rm: accepted h={comm_h:?} complete={comp:#x}");
+                let accept = active_clients.len() < MAX_RM_CLIENTS;
+                match alpc::accept_kernel_connect(&rq, None, &recv_hdr, recv_payload, accept) {
+                    Ok(Some(comm_h)) if accept => {
+                        let comp = match alpc::complete_connect_port(&rq, comm_h) {
+                            Ok(s) | Err(s) => s,
+                        };
+                        if crate::kd::trace_miss() {
+                            kprintln!("se-rm: accepted h={comm_h:?} complete={comp:#x}");
+                        }
+                        if comp == STATUS_SUCCESS {
+                            active_clients.push((client_pid, comm_h.as_usize()));
+                            try_connect_lsa_port(&rq);
+                        } else {
+                            let _ =
+                                handle::close_for(comm_h.as_u64(), nk_ob::handles::Mode::Kernel);
+                        }
                     }
-                    if comp == STATUS_SUCCESS {
-                        active_clients.push((client_pid, comm_h.as_usize()));
-                        try_connect_lsa_port();
-                    } else {
-                        let _ = handle::close_for(comm_h.as_u64(), nk_ob::handles::Mode::Kernel);
+                    Ok(_) => {}
+                    Err(acc) => {
+                        if crate::kd::trace_miss() {
+                            kprintln!("se-rm: accept_kernel_connect failed: {acc:#x}");
+                        }
                     }
-                } else if crate::kd::trace_miss() {
-                    kprintln!("se-rm: NtAcceptConnectPort failed: {acc:#x}");
                 }
             }
             nk_ntabi::alpc::LPC_REQUEST => {
                 let cmd = if data_len >= 4 {
                     u32::from_le_bytes([
-                        recv.payload[0],
-                        recv.payload[1],
-                        recv.payload[2],
-                        recv.payload[3],
+                        recv_payload[0],
+                        recv_payload[1],
+                        recv_payload[2],
+                        recv_payload[3],
                     ])
                 } else {
                     0
@@ -551,12 +505,12 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                 if crate::kd::trace_miss() {
                     kprintln!(
                         "se-rm: request msg_id={} cmd={cmd} len={} data={:02x?}",
-                        recv.header.MessageId,
+                        recv_hdr.MessageId,
                         data_len,
-                        &recv.payload[..data_len.min(32)]
+                        &recv_payload[..data_len.min(32)]
                     );
                 }
-                try_connect_lsa_port();
+                try_connect_lsa_port(&rq);
 
                 // Dispatch RM commands observed from `lsass.exe`:
                 // - cmd 2 (`RmCreateLogonSession`): LUID at payload[4..12].
@@ -566,16 +520,16 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                     2 if data_len >= 12 => {
                         let luid = LUID {
                             LowPart: u32::from_le_bytes([
-                                recv.payload[4],
-                                recv.payload[5],
-                                recv.payload[6],
-                                recv.payload[7],
+                                recv_payload[4],
+                                recv_payload[5],
+                                recv_payload[6],
+                                recv_payload[7],
                             ]),
                             HighPart: i32::from_le_bytes([
-                                recv.payload[8],
-                                recv.payload[9],
-                                recv.payload[10],
-                                recv.payload[11],
+                                recv_payload[8],
+                                recv_payload[9],
+                                recv_payload[10],
+                                recv_payload[11],
                             ]),
                         };
                         create_logon_session(luid)
@@ -583,16 +537,16 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                     3 if data_len >= 12 => {
                         let luid = LUID {
                             LowPart: u32::from_le_bytes([
-                                recv.payload[4],
-                                recv.payload[5],
-                                recv.payload[6],
-                                recv.payload[7],
+                                recv_payload[4],
+                                recv_payload[5],
+                                recv_payload[6],
+                                recv_payload[7],
                             ]),
                             HighPart: i32::from_le_bytes([
-                                recv.payload[8],
-                                recv.payload[9],
-                                recv.payload[10],
-                                recv.payload[11],
+                                recv_payload[8],
+                                recv_payload[9],
+                                recv_payload[10],
+                                recv_payload[11],
                             ]),
                         };
                         delete_logon_session(luid)
@@ -602,13 +556,14 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
 
                 // Build reply: `PORT_MESSAGE` header + 8-byte `RM_REPLY_MESSAGE`
                 // (`ReturnedStatus: NTSTATUS` + padding).
-                reply = RmMessage::zeroed();
-                reply.header.ClientId = recv.header.ClientId;
-                reply.header.MessageId = recv.header.MessageId;
-                reply.header.DataLength = 8;
-                reply.header.TotalLength = (size_of::<PORT_MESSAGE>() + 8) as u16;
-                reply.payload[0..4].copy_from_slice(&ret_status.to_le_bytes());
-                have_reply = true;
+                let mut hdr = RmMessage::zeroed().header;
+                hdr.ClientId = recv_hdr.ClientId;
+                hdr.MessageId = recv_hdr.MessageId;
+                hdr.DataLength = 8;
+                hdr.TotalLength = (size_of::<PORT_MESSAGE>() + 8) as u16;
+                let mut payload = alloc::vec![0u8; 8];
+                payload[0..4].copy_from_slice(&ret_status.to_le_bytes());
+                pending_reply = Some((hdr, payload));
             }
             nk_ntabi::alpc::LPC_PORT_CLOSED | 8 => {
                 if crate::kd::trace_miss() {

@@ -152,26 +152,15 @@ fn leaf_ascii_name(path: &str) -> [u8; proc_layout::IMAGE_FILE_NAME_LEN] {
     out
 }
 
-/// Allocate user virtual memory inside the currently attached process via
-/// `ZwAllocateVirtualMemory`.
+/// Allocate user virtual memory inside the currently attached process.
 fn alloc_in_attached(size: usize, protect: u32) -> Result<u64, NTSTATUS> {
-    let mut base: *mut c_void = core::ptr::null_mut();
-    let mut region = size;
-    // SAFETY: kernel-mode `ZwAllocateVirtualMemory` targeting current attached process.
-    let st = unsafe {
-        crate::svc::zw::ZwAllocateVirtualMemory(
-            nk_ntabi::ob::Handle::CURRENT_PROCESS,
-            &raw mut base,
-            0,
-            &raw mut region,
-            MEM_RESERVE | MEM_COMMIT,
-            protect,
-        )
-    };
-    if st != STATUS_SUCCESS {
-        return Err(st);
-    }
-    Ok(base.addr() as u64)
+    let (base, _) = crate::mm::vm::allocate_in_current_process(
+        0,
+        size as u64,
+        MEM_RESERVE | MEM_COMMIT,
+        protect,
+    )?;
+    Ok(base)
 }
 
 /// Write a `UNICODE_STRING` buffer into user memory at `cursor`, advancing `cursor`.
@@ -797,56 +786,32 @@ pub unsafe fn create_thread(
             let mut teb_alloc_va: Option<u64> = None;
             let r = (|| -> Result<(u64, u64, u64), NTSTATUS> {
                 // 1. Reserve full stack region.
-                let mut stack_base_ptr: *mut c_void = core::ptr::null_mut();
-                let mut res_sz = reserve as usize;
-                let st = crate::svc::zw::ZwAllocateVirtualMemory(
-                    nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                    &raw mut stack_base_ptr,
+                let (stack_reserve_lo, res_sz) = crate::mm::vm::allocate_in_current_process(
                     0,
-                    &raw mut res_sz,
+                    reserve,
                     MEM_RESERVE,
                     PAGE_READWRITE,
-                );
-                if st != STATUS_SUCCESS {
-                    return Err(st);
-                }
-                let stack_reserve_lo = stack_base_ptr.addr() as u64;
+                )?;
                 stack_alloc_va = Some(stack_reserve_lo);
-                let stack_top = stack_reserve_lo + res_sz as u64;
+                let stack_top = stack_reserve_lo + res_sz;
                 let commit_lo = stack_top - commit;
                 let guard_va = commit_lo - PAGE_SIZE as u64;
 
                 // 2. Commit top `commit` bytes RW.
-                let mut commit_ptr =
-                    core::ptr::with_exposed_provenance_mut::<c_void>(commit_lo as usize);
-                let mut commit_sz = commit as usize;
-                let st = crate::svc::zw::ZwAllocateVirtualMemory(
-                    nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                    &raw mut commit_ptr,
-                    0,
-                    &raw mut commit_sz,
+                let _ = crate::mm::vm::allocate_in_current_process(
+                    commit_lo,
+                    commit,
                     MEM_COMMIT,
                     PAGE_READWRITE,
-                );
-                if st != STATUS_SUCCESS {
-                    return Err(st);
-                }
+                )?;
 
                 // 3. Commit 1 guard page directly below `commit_lo`.
-                let mut guard_ptr =
-                    core::ptr::with_exposed_provenance_mut::<c_void>(guard_va as usize);
-                let mut guard_sz = PAGE_SIZE;
-                let st = crate::svc::zw::ZwAllocateVirtualMemory(
-                    nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                    &raw mut guard_ptr,
-                    0,
-                    &raw mut guard_sz,
+                let _ = crate::mm::vm::allocate_in_current_process(
+                    guard_va,
+                    PAGE_SIZE as u64,
                     MEM_COMMIT,
                     PAGE_READWRITE | PAGE_GUARD,
-                );
-                if st != STATUS_SUCCESS {
-                    return Err(st);
-                }
+                )?;
 
                 // 4. Allocate 2-page TEB (6200 bytes -> 8 KiB).
                 let teb_va = alloc_in_attached(2 * PAGE_SIZE, PAGE_READWRITE)?;
@@ -934,24 +899,12 @@ pub unsafe fn create_thread(
             })();
             if r.is_err() {
                 if let Some(va) = teb_alloc_va {
-                    let mut base = core::ptr::with_exposed_provenance_mut::<c_void>(va as usize);
-                    let mut sz = 0usize;
-                    let _ = crate::svc::zw::ZwFreeVirtualMemory(
-                        nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                        &raw mut base,
-                        &raw mut sz,
-                        nk_mm::protect::MEM_RELEASE,
-                    );
+                    let _ =
+                        crate::mm::vm::free_in_current_process(va, 0, nk_mm::protect::MEM_RELEASE);
                 }
                 if let Some(va) = stack_alloc_va {
-                    let mut base = core::ptr::with_exposed_provenance_mut::<c_void>(va as usize);
-                    let mut sz = 0usize;
-                    let _ = crate::svc::zw::ZwFreeVirtualMemory(
-                        nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                        &raw mut base,
-                        &raw mut sz,
-                        nk_mm::protect::MEM_RELEASE,
-                    );
+                    let _ =
+                        crate::mm::vm::free_in_current_process(va, 0, nk_mm::protect::MEM_RELEASE);
                 }
             }
             r

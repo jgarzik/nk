@@ -1,12 +1,13 @@
 //! Tests of the registry, through the routines drivers call.
 
 use super::{except, resources};
-use crate::cm::{
-    RtlQueryRegistryValues, RtlQueryRegistryValuesEx, ZwCreateKey, ZwDeleteKey, ZwDeleteValueKey,
-    ZwEnumerateKey, ZwEnumerateValueKey, ZwOpenKey, ZwQueryKey, ZwQueryValueKey, ZwSetValueKey,
-};
+use crate::cm::{RtlQueryRegistryValues, RtlQueryRegistryValuesEx};
 use crate::ke::thread;
-use crate::ps::ZwClose;
+use crate::svc::zw::ZwClose;
+use crate::svc::zw::{
+    ZwCreateKey, ZwDeleteKey, ZwDeleteValueKey, ZwEnumerateKey, ZwEnumerateValueKey, ZwOpenKey,
+    ZwQueryKey, ZwQueryValueKey, ZwSetValueKey,
+};
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::c_void;

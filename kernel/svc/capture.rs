@@ -263,8 +263,8 @@ pub unsafe fn read<T: FromBytes>(ptr: *const T, mode: i8) -> Result<T, NTSTATUS>
             ptr.cast::<u8>(),
             size_of::<T>(),
         )
-        .map_err(|_| STATUS_ACCESS_VIOLATION)?;
-        Ok(slot.assume_init())
+        .map_err(|_| STATUS_ACCESS_VIOLATION)
+        .map(|()| slot.assume_init())
     }
 }
 
@@ -532,6 +532,21 @@ pub struct CapturedObjectAttributes {
     security_descriptor: Option<Result<crate::se::Copies, NTSTATUS>>,
     qos: Option<SECURITY_QUALITY_OF_SERVICE>,
     mode: PreviousMode,
+}
+
+impl CapturedObjectAttributes {
+    /// Construct a kernel-owned named `OBJECT_ATTRIBUTES` snapshot with no
+    /// root handle or explicit security descriptor (for kernel-internal calls).
+    pub(crate) fn for_kernel_name(name: Vec<u16>, attributes: u32) -> Self {
+        Self {
+            root: core::ptr::null_mut(),
+            name: Some(name),
+            attributes,
+            security_descriptor: None,
+            qos: None,
+            mode: PreviousMode::Kernel,
+        }
+    }
 }
 
 /// Capture an optional `OBJECT_ATTRIBUTES` into kernel memory.

@@ -765,5 +765,3 @@ pub fn impersonate_thread(
     }
     Ok(STATUS_SUCCESS)
 }
-
-pub use crate::svc::zw::{ZwImpersonateAnonymousToken, ZwOpenThreadTokenEx};

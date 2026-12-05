@@ -1283,8 +1283,15 @@ pub unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
 
     // Build a SECURITY_DESCRIPTOR granting FILE_ALL_ACCESS (0x001F_01FF) to
     // NT AUTHORITY\SYSTEM with OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE (0x03).
-    // SAFETY: local SD and ACL buffers live for the duration of `ZwCreateFile`.
-    let mut sd = unsafe { core::mem::zeroed::<SECURITY_DESCRIPTOR>() };
+    let mut sd = SECURITY_DESCRIPTOR {
+        Revision: 0,
+        Sbz1: 0,
+        Control: 0,
+        Owner: core::ptr::null_mut(),
+        Group: core::ptr::null_mut(),
+        Sacl: core::ptr::null_mut(),
+        Dacl: core::ptr::null_mut(),
+    };
     let mut dacl = [0u8; 64];
     // SAFETY: local buffers and immutable `SeExports` SYSTEM SID.
     let sd_status = unsafe {
@@ -1320,7 +1327,7 @@ pub unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
         return sd_status;
     }
 
-    let mut oa = OBJECT_ATTRIBUTES {
+    let oa = OBJECT_ATTRIBUTES {
         Length: core::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: core::ptr::null_mut(),
         ObjectName: &raw mut name,
@@ -1333,21 +1340,31 @@ pub unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
         Information: 0,
     };
     let mut handle = nk_ntabi::ob::Handle::NULL;
+    // SAFETY: kernel-mode call creating System Volume Information directory.
+    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
     // SAFETY: all pointers refer to local stack structures valid for the call.
-    let status = unsafe {
-        crate::io::zwfile::ZwCreateFile(
-            &raw mut handle,
-            0x0010_0001, // SYNCHRONIZE | FILE_LIST_DIRECTORY
-            &raw mut oa,
-            &raw mut iosb,
-            core::ptr::null_mut(),
-            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
-            0x0000_0007, // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-            FILE_OPEN_IF,
-            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-            core::ptr::null_mut(),
-            0,
+    let (h_out, oa_in, iosb_out) = unsafe {
+        (
+            crate::svc::capture::UserOut::new(&raw mut handle, &rq),
+            crate::svc::capture::UserIn::new(&raw const oa, &rq),
+            crate::svc::capture::UserOut::new(&raw mut iosb, &rq),
         )
+    };
+    let status = match crate::io::zwfile::create_file(
+        &rq,
+        h_out,
+        0x0010_0001, // SYNCHRONIZE | FILE_LIST_DIRECTORY
+        oa_in,
+        iosb_out,
+        crate::svc::capture::UserIn::null(&rq),
+        FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
+        0x0000_0007, // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        FILE_OPEN_IF,
+        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        crate::svc::capture::UserInBuf::null(&rq),
+        0,
+    ) {
+        Ok(s) | Err(s) => s,
     };
     if status == STATUS_SUCCESS && !handle.is_null() {
         crate::ob::handle::close(handle.as_u64());

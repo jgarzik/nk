@@ -2,7 +2,7 @@
 //! `msrpc.sys` and other kernel ALPC clients).
 
 use super::super::{Export, NT, State};
-use crate::svc::zw;
+use crate::svc::zw_export as zw;
 
 pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, zw::ZwAlpcCancelMessage),

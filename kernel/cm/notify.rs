@@ -351,5 +351,3 @@ pub(crate) fn notify_change_key(
 pub fn watches() -> usize {
     WATCHES.lock().count()
 }
-
-pub use crate::svc::zw::ZwNotifyChangeKey;

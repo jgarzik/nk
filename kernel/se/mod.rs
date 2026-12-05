@@ -2351,8 +2351,6 @@ pub unsafe extern "C" fn SeQuerySecurityAttributesTokenAccessInformation(
     STATUS_NOT_FOUND
 }
 
-pub use crate::svc::zw::ZwSetSecurityObject;
-
 /// `SeAssignSecurityEx`: extended security assignment; delegates to `SeAssignSecurity`.
 ///
 /// # Safety

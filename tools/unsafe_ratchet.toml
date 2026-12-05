@@ -126,15 +126,15 @@ transmute_allowlist = [
 
 [production]
 interior_unsafe_fn = 1111
-unsafe_stmts = 14057
+unsafe_stmts = 14036
 safe_fn_raw_ptr = 334
 unsafe_impl_send_sync = 94
 missing_invariants = 21
 per_the_contract_safe = 33
 per_the_contract_interior = 846
-mode_lowering = 510
-dot_body = 94
-provenance = 343
+mode_lowering = 509
+dot_body = 93
+provenance = 338
 ignored_user_params = 56
 atomics = 476
 
@@ -195,7 +195,7 @@ missing_invariants = 0
 per_the_contract_safe = 0
 per_the_contract_interior = 22
 mode_lowering = 28
-dot_body = 9
+dot_body = 8
 provenance = 6
 ignored_user_params = 1
 atomics = 10
@@ -272,7 +272,7 @@ atomics = 21
 
 [subsystems.io]
 interior_unsafe_fn = 200
-unsafe_stmts = 2968
+unsafe_stmts = 2967
 safe_fn_raw_ptr = 38
 unsafe_impl_send_sync = 9
 missing_invariants = 1
@@ -300,7 +300,7 @@ atomics = 23
 
 [subsystems.ke]
 interior_unsafe_fn = 177
-unsafe_stmts = 1676
+unsafe_stmts = 1674
 safe_fn_raw_ptr = 24
 unsafe_impl_send_sync = 5
 missing_invariants = 0
@@ -308,7 +308,7 @@ per_the_contract_safe = 1
 per_the_contract_interior = 145
 mode_lowering = 15
 dot_body = 2
-provenance = 11
+provenance = 10
 ignored_user_params = 0
 atomics = 97
 
@@ -348,7 +348,7 @@ unsafe_impl_send_sync = 14
 missing_invariants = 1
 per_the_contract_safe = 0
 per_the_contract_interior = 64
-mode_lowering = 100
+mode_lowering = 99
 dot_body = 47
 provenance = 0
 ignored_user_params = 0
@@ -370,7 +370,7 @@ atomics = 10
 
 [subsystems.po]
 interior_unsafe_fn = 14
-unsafe_stmts = 243
+unsafe_stmts = 242
 safe_fn_raw_ptr = 19
 unsafe_impl_send_sync = 2
 missing_invariants = 0
@@ -384,7 +384,7 @@ atomics = 4
 
 [subsystems.ps]
 interior_unsafe_fn = 64
-unsafe_stmts = 852
+unsafe_stmts = 837
 safe_fn_raw_ptr = 42
 unsafe_impl_send_sync = 5
 missing_invariants = 1
@@ -392,7 +392,7 @@ per_the_contract_safe = 0
 per_the_contract_interior = 49
 mode_lowering = 47
 dot_body = 2
-provenance = 81
+provenance = 77
 ignored_user_params = 0
 atomics = 44
 
@@ -426,7 +426,7 @@ atomics = 4
 
 [subsystems.se]
 interior_unsafe_fn = 45
-unsafe_stmts = 840
+unsafe_stmts = 838
 safe_fn_raw_ptr = 13
 unsafe_impl_send_sync = 4
 missing_invariants = 0

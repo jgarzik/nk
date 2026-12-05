@@ -446,7 +446,7 @@ fn no_notification_states() -> Result<(), &'static str> {
     // SAFETY: names, and room for what is never written, in locals.
     unsafe {
         for name in [well_known, temporary] {
-            if wnf::ZwQueryWnfStateData(
+            if crate::svc::zw::ZwQueryWnfStateData(
                 &raw const name,
                 core::ptr::null(),
                 core::ptr::null(),
@@ -479,8 +479,8 @@ fn no_notification_states() -> Result<(), &'static str> {
 /// by its own driver object, which is referenced meanwhile.
 fn firmware_provider() -> Result<(), &'static str> {
     use crate::ex::firmware::test_provider;
-    use crate::ex::sysinfo::ZwSetSystemInformation;
     use crate::ob::object;
+    use crate::svc::zw::ZwSetSystemInformation;
     use nk_ntabi::sysinfo::{
         SYSTEM_FIRMWARE_TABLE_HANDLER, SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS,
     };

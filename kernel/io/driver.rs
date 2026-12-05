@@ -1070,31 +1070,13 @@ pub unsafe extern "C" fn IoOpenDriverRegistryKey(
         path.pop();
     }
     path.extend(suffix.encode_utf16());
-    let name = UNICODE_STRING {
-        Length: (path.len() * 2) as u16,
-        MaximumLength: (path.len() * 2) as u16,
-        Buffer: path.as_mut_ptr(),
-    };
-    const ATTRIBUTES: u32 = 0x40 | 0x200; // OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE
-    let attributes = nk_ntabi::ob::OBJECT_ATTRIBUTES {
-        Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: core::ptr::null_mut(),
-        ObjectName: &raw const name,
-        Attributes: ATTRIBUTES,
-        SecurityDescriptor: core::ptr::null_mut(),
-        SecurityQualityOfService: core::ptr::null_mut(),
-    };
-    // SAFETY: `attributes` and `name` live through the call; `driver_reg_key` is writable.
-    unsafe {
-        crate::cm::ZwCreateKey(
-            driver_reg_key,
-            desired_access,
-            &raw const attributes,
-            0,
-            core::ptr::null(),
-            0,
-            core::ptr::null_mut(),
-        )
+    match crate::cm::open_or_create_key_kernel(true, &path, desired_access) {
+        Ok(h) => {
+            // SAFETY: `driver_reg_key` is writable per contract.
+            unsafe { driver_reg_key.write(h) };
+            STATUS_SUCCESS
+        }
+        Err(st) => st,
     }
 }
 

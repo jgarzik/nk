@@ -967,43 +967,18 @@ pub fn open_for_caller(
     desired_access: u32,
     create: bool,
 ) -> Result<u64, NTSTATUS> {
-    let desired_access = desired_access & !KEY_WOW64_RES;
     let mode = crate::svc::capture::mode();
-    let path: Vec<u16> = full_path.encode_utf16().collect();
-    let caller_token = if create {
-        crate::se::token::snapshot_current_effective()
+    // SAFETY: reflects the current thread's `PreviousMode` for this caller.
+    let rq = unsafe { Requestor::from_mode(crate::svc::capture::PreviousMode::from_raw(mode)) };
+    let oa = CapturedObjectAttributes::for_kernel_name(
+        full_path.encode_utf16().collect(),
+        0x40, // OBJ_CASE_INSENSITIVE
+    );
+    if create {
+        create_key_core(&rq, oa, desired_access, &[], 0).map(|(h, _)| h.as_u64())
     } else {
-        None
-    };
-    let mut ctx = KeyParseContext {
-        create,
-        options: 0,
-        class: &[],
-        explicit_sd: Ok(None),
-        caller_token: caller_token.as_ref(),
-        assigned_sd: None,
-        is_new: false,
-        asked: None,
-    };
-    // SAFETY: `ctx` is a valid `KeyParseContext` for the duration of the call.
-    let (body, granted) = unsafe {
-        crate::ob::open_by_name(
-            core::ptr::null_mut(),
-            &path,
-            0x40, // OBJ_CASE_INSENSITIVE
-            Some(&object::KEY_TYPE),
-            desired_access,
-            mode,
-            (&raw mut ctx).cast(),
-        )
-    }?;
-    let kernel_handle = handle::is_kernel_handle_open(mode, 0);
-    let attrs = nk_ob::handles::Attributes {
-        inherit: false,
-        protect_from_close: false,
-    };
-    // SAFETY: `body` is a live referenced `KEY_TYPE` object.
-    unsafe { handle::open_with(body.body(), granted, attrs, kernel_handle) }
+        open_key_core(&rq, oa, desired_access, 0).map(Handle::as_u64)
+    }
 }
 
 /// The driver services the current control set starts at boot, in the
@@ -1317,6 +1292,24 @@ fn open_key_inner(
     open_key_captured(rq, key_handle, desired_access, oa, open_options)
 }
 
+/// Kernel-internal open or create of a registry key by UTF-16 path, returning a
+/// kernel handle (`OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE`).
+pub(crate) fn open_or_create_key_kernel(
+    create: bool,
+    path: &[u16],
+    desired_access: u32,
+) -> Result<Handle, NTSTATUS> {
+    const ATTRS: u32 = nk_ntabi::ob::OBJ_CASE_INSENSITIVE | nk_ntabi::ob::OBJ_KERNEL_HANDLE;
+    // SAFETY: kernel-internal registry key lookup/creation.
+    let rq = unsafe { Requestor::kernel() };
+    let oa = CapturedObjectAttributes::for_kernel_name(path.to_vec(), ATTRS);
+    if create {
+        create_key_core(&rq, oa, desired_access, &[], 0).map(|(h, _)| h)
+    } else {
+        open_key_core(&rq, oa, desired_access, 0)
+    }
+}
+
 /// Open a key using an already-captured [`CapturedObjectAttributes`] snapshot
 /// (also used by [`hive::load_key_ex`] to avoid double-fetching `target_key`).
 pub(super) fn open_key_captured(
@@ -1326,12 +1319,26 @@ pub(super) fn open_key_captured(
     oa: CapturedObjectAttributes,
     open_options: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
+    let handle = open_key_core(rq, oa, desired_access, open_options)?;
+    if let Err(status) = key_handle.write(handle) {
+        let _ = handle::close_for(handle.as_u64(), rq.handle_mode());
+        return Err(status);
+    }
+    Ok(STATUS_SUCCESS)
+}
+
+fn open_key_core(
+    rq: &Requestor<'_>,
+    oa: CapturedObjectAttributes,
+    desired_access: u32,
+    open_options: u32,
+) -> Result<Handle, NTSTATUS> {
     let desired_access = desired_access & !KEY_WOW64_RES;
     let mode = rq.raw_mode();
-    let mut asked = Vec::new();
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let path = oa.into_name().unwrap_or_default();
+    let mut asked = Vec::new();
     let mut ctx = KeyParseContext {
         create: false,
         options: open_options,
@@ -1359,21 +1366,14 @@ pub(super) fn open_key_captured(
         inherit: oa_attrs & 0x2 != 0,
         protect_from_close: false,
     };
-    let res = match found.and_then(|(body, granted)| {
+    let res = found.and_then(|(body, granted)| {
         // SAFETY: `body` is a live referenced `KEY_TYPE` object.
         unsafe { handle::open_with(body.body(), granted, attrs, kernel_handle) }
-    }) {
-        Ok(handle) => match key_handle.write(Handle::from_u64(handle)) {
-            Ok(()) => Ok(STATUS_SUCCESS),
-            Err(status) => {
-                let _ = handle::close_for(handle, rq.handle_mode());
-                Err(status)
-            }
-        },
-        Err(status) => Err(status),
-    };
+            .map(Handle::from_u64)
+    });
     let status = match res {
-        Ok(st) | Err(st) => st,
+        Ok(_) => STATUS_SUCCESS,
+        Err(st) => st,
     };
     if crate::kd::trace_registry() {
         kprintln!(
@@ -1670,10 +1670,30 @@ pub(crate) fn create_key(
     create_options: u32,
     disposition: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
+    let class = class_of(class)?;
+    let oa = attributes.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
+    let (handle, disp) = create_key_core(rq, oa, desired_access, &class, create_options)?;
+    let write = key_handle
+        .write(handle)
+        .and_then(|()| disposition.write_opt(disp));
+    if let Err(status) = write {
+        let _ = handle::close_for(handle.as_u64(), rq.handle_mode());
+        return Err(status);
+    }
+    Ok(STATUS_SUCCESS)
+}
+
+fn create_key_core(
+    rq: &Requestor<'_>,
+    mut oa: CapturedObjectAttributes,
+    desired_access: u32,
+    class: &[u8],
+    create_options: u32,
+) -> Result<(Handle, u32), NTSTATUS> {
     let desired_access = desired_access & !KEY_WOW64_RES;
     let mode = rq.raw_mode();
-    let class = class_of(class)?;
-    let mut oa = attributes.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
+    let root = oa.root();
+    let oa_attrs = oa.attributes();
     let path = oa.take_name().unwrap_or_default();
     let caller_token = crate::se::token::snapshot_current_effective();
     // Explicit SecurityDescriptor was captured eagerly in `capture_oa()`; errors
@@ -1682,7 +1702,7 @@ pub(crate) fn create_key(
     let mut ctx = KeyParseContext {
         create: true,
         options: create_options,
-        class: &class,
+        class,
         explicit_sd: oa.security_descriptor(),
         caller_token: caller_token.as_ref(),
         assigned_sd: None,
@@ -1692,9 +1712,9 @@ pub(crate) fn create_key(
     // SAFETY: `ctx` is a valid `KeyParseContext` for the duration of the call.
     let (body, granted) = unsafe {
         crate::ob::open_by_name(
-            oa.root(),
+            root,
             &path,
-            oa.attributes(),
+            oa_attrs,
             Some(&object::KEY_TYPE),
             desired_access,
             mode,
@@ -1703,9 +1723,9 @@ pub(crate) fn create_key(
     }?;
     let new = ctx.is_new;
     let sd_for_handle = ctx.assigned_sd;
-    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes());
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
     let attrs = nk_ob::handles::Attributes {
-        inherit: oa.attributes() & 0x2 != 0,
+        inherit: oa_attrs & 0x2 != 0,
         protect_from_close: false,
     };
     if new && let Some(ref sd) = sd_for_handle {
@@ -1717,14 +1737,7 @@ pub(crate) fn create_key(
     }
     // SAFETY: `body` is a live referenced `KEY_TYPE` object.
     let handle = unsafe { handle::open_with(body.body(), granted, attrs, kernel_handle) }?;
-    let write = key_handle
-        .write(Handle::from_u64(handle))
-        .and_then(|()| disposition.write_opt(if new { CREATED } else { OPENED }));
-    if let Err(status) = write {
-        let _ = handle::close_for(handle, rq.handle_mode());
-        return Err(status);
-    }
-    Ok(STATUS_SUCCESS)
+    Ok((Handle::from_u64(handle), if new { CREATED } else { OPENED }))
 }
 
 /// [`ZwSetValueKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetvaluekey).
@@ -2149,11 +2162,6 @@ pub(crate) fn query_multiple_value_key<'s>(
     buffer_length.write(needed as u32)?;
     Ok(STATUS_SUCCESS)
 }
-
-pub use crate::svc::zw::{
-    ZwCreateKey, ZwDeleteKey, ZwDeleteValueKey, ZwEnumerateKey, ZwEnumerateValueKey, ZwOpenKey,
-    ZwQueryKey, ZwQueryValueKey, ZwSetValueKey,
-};
 
 // ---- tests --------------------------------------------------------------
 

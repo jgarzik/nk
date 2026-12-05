@@ -2367,7 +2367,7 @@ mod embedded_tests {
                 let mut h_p2 = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: local pointers in kernel mode.
                 let st = unsafe {
-                    super::super::ZwOpenProcess(
+                    crate::svc::zw::ZwOpenProcess(
                         &raw mut h_p2,
                         PROCESS_QUERY_INFORMATION,
                         &raw const oa,
@@ -2385,7 +2385,7 @@ mod embedded_tests {
                 let mut h_th = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: local pointers in kernel mode.
                 let st = unsafe {
-                    super::super::ZwOpenThread(
+                    crate::svc::zw::ZwOpenThread(
                         &raw mut h_th,
                         THREAD_QUERY_INFORMATION,
                         &raw const oa,
@@ -2402,7 +2402,7 @@ mod embedded_tests {
                 };
                 // SAFETY: local pointers in kernel mode.
                 if unsafe {
-                    super::super::ZwOpenProcess(
+                    crate::svc::zw::ZwOpenProcess(
                         &raw mut h_p2,
                         PROCESS_QUERY_INFORMATION,
                         &raw const oa,

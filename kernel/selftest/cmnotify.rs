@@ -67,7 +67,7 @@ fn key(path: &str, root: *mut c_void) -> Result<*mut c_void, &'static str> {
     let mut made = nk_ntabi::ob::Handle::NULL;
     // SAFETY: locals that outlive the call.
     let status = unsafe {
-        cm::ZwCreateKey(
+        crate::svc::zw::ZwCreateKey(
             &raw mut made,
             0xF003F,
             &raw const attributes,
@@ -94,7 +94,7 @@ fn set(key: *mut c_void, data: u32) -> bool {
     };
     // SAFETY: locals that outlive the call.
     let status = unsafe {
-        cm::ZwSetValueKey(
+        crate::svc::zw::ZwSetValueKey(
             nk_ntabi::ob::Handle::from_raw(key),
             &raw const name,
             0,
@@ -142,7 +142,7 @@ impl Watcher {
                 Status: 0x7777,
                 Information: 0x7777,
             });
-            notify::ZwNotifyChangeKey(
+            crate::svc::zw::ZwNotifyChangeKey(
                 nk_ntabi::ob::Handle::from_raw(key),
                 nk_ntabi::ob::Handle::NULL,
                 self.item.cast(),
@@ -232,7 +232,7 @@ fn watching(key: *mut c_void, sub: *mut c_void) -> Result<(), &'static str> {
     }
     // Deleting it is a change of name too.
     if watcher.watch(key, NAME, false) != STATUS_PENDING
-        || cm::ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(made)) != STATUS_SUCCESS
+        || crate::svc::zw::ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(made)) != STATUS_SUCCESS
         || !watcher.told()
     {
         return Err("a watcher of names was not told of a deleted subkey");
@@ -296,7 +296,7 @@ fn watching(key: *mut c_void, sub: *mut c_void) -> Result<(), &'static str> {
     };
     // SAFETY: `key` is a valid key handle and `sync_iosb` is a live local.
     let sync_st = unsafe {
-        notify::ZwNotifyChangeKey(
+        crate::svc::zw::ZwNotifyChangeKey(
             nk_ntabi::ob::Handle::from_raw(key),
             nk_ntabi::ob::Handle::NULL,
             core::ptr::null_mut(),
@@ -326,13 +326,13 @@ fn notify_test() -> Result<(), &'static str> {
     let result = match sub {
         Ok(sub) => {
             let result = watching(watched, sub);
-            cm::ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(sub));
+            crate::svc::zw::ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(sub));
             handle::close(sub as u64);
             result
         }
         Err(why) => Err(why),
     };
-    cm::ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(watched));
+    crate::svc::zw::ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(watched));
     handle::close(watched as u64);
     result
 }
@@ -495,7 +495,7 @@ fn volatile_keys() -> Result<(), &'static str> {
         let (mut made, mut disposition) = (nk_ntabi::ob::Handle::NULL, 0u32);
         // SAFETY: locals that outlive the call.
         let status = unsafe {
-            cm::ZwCreateKey(
+            crate::svc::zw::ZwCreateKey(
                 &raw mut made,
                 0xF003F,
                 &raw const attributes,

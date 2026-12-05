@@ -101,7 +101,7 @@ fn zw_load(path: &str) -> NTSTATUS {
         Buffer: text.as_mut_ptr(),
     };
     // SAFETY: a counted string over a local.
-    unsafe { service::ZwLoadDriver(&raw const name) }
+    unsafe { crate::svc::zw::ZwLoadDriver(&raw const name) }
 }
 
 /// A service key that is not there, as `acpi.sys` asks for `acpiex`:
@@ -218,7 +218,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
                 Buffer: text.as_mut_ptr(),
             };
             // SAFETY: counted string over local buffer.
-            let st = unsafe { service::ZwUnloadDriver(&raw const name) };
+            let st = unsafe { crate::svc::zw::ZwUnloadDriver(&raw const name) };
             FIRST_STATUS.store(st, Ordering::Release);
             FIRST_DONE.store(true, Ordering::Release);
         }
@@ -254,7 +254,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
                 Buffer: text.as_mut_ptr(),
             };
             // SAFETY: counted string over local buffer.
-            unsafe { service::ZwUnloadDriver(&raw const name) }
+            unsafe { crate::svc::zw::ZwUnloadDriver(&raw const name) }
         };
         // Concurrent importer binding must be refused while unloading is claimed.
         let bind_refused = ldr::TestImporter::of("nkc-irql.sys").is_err();

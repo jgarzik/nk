@@ -1021,13 +1021,12 @@ pub(crate) fn allocate_reserve_object(
     Ok(STATUS_SUCCESS)
 }
 
-pub use crate::svc::zw::{ZwCreateDirectoryObject, ZwMakeTemporaryObject};
-
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
 mod embedded_tests {
     use super::*;
+    use crate::svc::zw::{ZwCreateDirectoryObject, ZwMakeTemporaryObject};
 
     use nk_ntabi::io::UNICODE_STRING;
 

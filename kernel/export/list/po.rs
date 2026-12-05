@@ -4,7 +4,7 @@ use super::super::{Export, NT, State};
 use crate::po;
 
 pub(in crate::export) static EXPORTS: &[Export] = &[
-    export!(Partial, po::action::ZwInitiatePowerAction),
+    export!(Partial, crate::svc::zw_export::ZwInitiatePowerAction),
     export!(Implemented, po::absent::PoEnergyEstimationEnabled),
     export!(Implemented, po::absent::PoSetHiberRange),
     export!(Implemented, po::absent::PoShutdownBugCheck),
@@ -40,7 +40,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Partial, po::setting::PoRegisterPowerSettingCallback),
     export!(Implemented, po::setting::PoUnregisterCoalescingCallback),
     export!(Implemented, po::setting::PoUnregisterPowerSettingCallback),
-    export!(Partial, po::ZwPowerInformation),
+    export!(Partial, crate::svc::zw_export::ZwPowerInformation),
     export!(Implemented, po::absent::PoDisableSleepStates),
     export!(Implemented, po::absent::PoReenableSleepStates),
     export!(Implemented, po::absent::PoNotifyVSyncChange),

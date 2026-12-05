@@ -362,6 +362,28 @@ class UnsafeAuditGateTests(unittest.TestCase):
             for name in ("bad_pub", "bad_priv", "bad_fwd", "bad_usize", "bad_extern", "stale"):
                 self.assertTrue(any(name in e for e in errors), f"missing {name}: {errors}")
 
+    def test_no_interior_svc_thunks_blocks_prod_allows_export_and_selftest(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/ps/bad.rs": (
+                        "fn prod() { let _ = crate::svc::zw::ZwClose; }\n"
+                        "#[cfg(feature = \"selftest\")]\n"
+                        "pub use crate::svc::zw::ZwClose;\n"
+                    ),
+                    "kernel/export/list/ps.rs": (
+                        "const E: *const () = crate::svc::zw_export::ZwClose;\n"
+                    ),
+                    "kernel/selftest/t.rs": (
+                        "fn t() { let _ = crate::svc::zw::ZwClose; }\n"
+                    ),
+                },
+            )
+            errors = gate.check_no_interior_svc_thunks(repo)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("kernel/ps/bad.rs:1", errors[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -203,7 +203,7 @@ mod x64 {
                 }
             });
             if bad_sd != STATUS_ACCESS_VIOLATION {
-                let _ = as_user_mode(|| crate::ps::NtClose(ev_h));
+                let _ = as_user_mode(|| crate::svc::nt::NtClose(ev_h));
                 return Err(
                     "NtSetSecurityObject(bad user ptr) did not return STATUS_ACCESS_VIOLATION",
                 );
@@ -222,7 +222,7 @@ mod x64 {
                 // SAFETY: `sd_buf` is a valid user-mode SD.
                 unsafe { crate::svc::nt::NtSetSecurityObject(ev_h, 0x0000_0004, sd_buf.cast()) }
             });
-            let _ = as_user_mode(|| crate::ps::NtClose(ev_h));
+            let _ = as_user_mode(|| crate::svc::nt::NtClose(ev_h));
             if denied_sd != STATUS_ACCESS_DENIED {
                 return Err(
                     "NtSetSecurityObject without WRITE_DAC did not return STATUS_ACCESS_DENIED",
@@ -247,7 +247,7 @@ mod x64 {
             // SAFETY: readable user slot.
             let dir_h = unsafe { dir_h_slot.read() };
             let st_tmp = as_user_mode(|| crate::svc::nt::NtMakeTemporaryObject(dir_h));
-            let _ = as_user_mode(|| crate::ps::NtClose(dir_h));
+            let _ = as_user_mode(|| crate::svc::nt::NtClose(dir_h));
             if st_tmp != STATUS_ACCESS_DENIED {
                 return Err(
                     "NtMakeTemporaryObject without DELETE did not return STATUS_ACCESS_DENIED",
@@ -298,7 +298,7 @@ mod x64 {
                         crate::svc::nt::NtSetValueKey(key_h, us_ptr, 0, 4, val_data.cast(), 4)
                     }
                 });
-                let _ = as_user_mode(|| crate::ps::NtClose(key_h));
+                let _ = as_user_mode(|| crate::svc::nt::NtClose(key_h));
                 if st_set != STATUS_ACCESS_DENIED {
                     return Err(
                         "NtSetValueKey on KEY_READ handle did not return STATUS_ACCESS_DENIED",
@@ -341,7 +341,7 @@ mod x64 {
             // SAFETY: reading handle written above.
             let th_h = unsafe { th_h_slot.read() };
             let st_term = as_user_mode(|| crate::svc::nt::NtTerminateThread(th_h, 0));
-            let _ = as_user_mode(|| crate::ps::NtClose(th_h));
+            let _ = as_user_mode(|| crate::svc::nt::NtClose(th_h));
             if st_term != STATUS_ACCESS_DENIED {
                 return Err(
                     "NtTerminateThread on query-only handle did not return STATUS_ACCESS_DENIED",
@@ -556,7 +556,8 @@ mod x64 {
                 }
             });
             if st_wr != STATUS_ACCESS_DENIED {
-                let _ = as_user_mode(|| crate::ps::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+                let _ =
+                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
                 return Err("NtWriteFile on read-only handle did not return STATUS_ACCESS_DENIED");
             }
 
@@ -580,7 +581,8 @@ mod x64 {
                 }
             });
             if st_bad_h != STATUS_INVALID_HANDLE {
-                let _ = as_user_mode(|| crate::ps::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+                let _ =
+                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
                 return Err(
                     "NtReadFile(bad handle, u32::MAX) did not return STATUS_INVALID_HANDLE",
                 );
@@ -604,7 +606,8 @@ mod x64 {
                 }
             });
             if st_unmapped != STATUS_ACCESS_VIOLATION {
-                let _ = as_user_mode(|| crate::ps::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+                let _ =
+                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
                 return Err(
                     "NtReadFile(32 MiB on 124 KiB buf) did not fail probe with STATUS_ACCESS_VIOLATION",
                 );
@@ -630,7 +633,8 @@ mod x64 {
                 )
             };
             if st_cap != STATUS_INSUFFICIENT_RESOURCES {
-                let _ = as_user_mode(|| crate::ps::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+                let _ =
+                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
                 return Err(
                     "ZwReadFile(> max_system_buffer) did not return STATUS_INSUFFICIENT_RESOURCES",
                 );
@@ -653,7 +657,8 @@ mod x64 {
                 }
             });
             if st_ev != STATUS_SUCCESS {
-                let _ = as_user_mode(|| crate::ps::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+                let _ =
+                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
                 return Err("NtCreateEvent for I/O event failed");
             }
             // SAFETY: reading handle stored above.
@@ -674,7 +679,7 @@ mod x64 {
                     )
                 }
             });
-            let _ = as_user_mode(|| crate::ps::NtClose(nk_ntabi::ob::Handle::from_raw(ev_h)));
+            let _ = as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ev_h)));
             // SAFETY: `io_buf` is our mapped user page.
             let first_byte = unsafe { io_buf.read() };
             if st_96k != STATUS_SUCCESS
@@ -682,7 +687,8 @@ mod x64 {
                 || MSG_LAST_LEN.load(Ordering::Acquire) != 96 * 1024
                 || first_byte != 0x5A
             {
-                let _ = as_user_mode(|| crate::ps::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+                let _ =
+                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
                 return Err("96 KiB buffered read was split or did not deliver single IRP");
             }
 
@@ -707,7 +713,8 @@ mod x64 {
                 }
             });
             if st_neg != STATUS_INVALID_PARAMETER {
-                let _ = as_user_mode(|| crate::ps::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+                let _ =
+                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
                 return Err("NtReadFile(offset=-3) did not return STATUS_INVALID_PARAMETER");
             }
 
@@ -728,7 +735,8 @@ mod x64 {
                 }
             });
             if st_bad_mode != STATUS_INVALID_PARAMETER {
-                let _ = as_user_mode(|| crate::ps::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+                let _ =
+                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
                 return Err(
                     "FileModeInformation with invalid bits did not return STATUS_INVALID_PARAMETER",
                 );
@@ -765,7 +773,7 @@ mod x64 {
             });
             // SAFETY: valid user slot.
             let read_mode = unsafe { mode_ptr.read() };
-            let _ = as_user_mode(|| crate::ps::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+            let _ = as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
             if st_set_mode != STATUS_SUCCESS || st_qry_mode != STATUS_SUCCESS || read_mode != 0x20 {
                 return Err(
                     "FileModeInformation did not persist or read back FILE_SYNCHRONOUS_IO_NONALERT",
@@ -801,7 +809,7 @@ mod x64 {
                 }
             });
             let _ = rt::unwatch();
-            let _ = as_user_mode(|| crate::ps::NtClose(ev2_h));
+            let _ = as_user_mode(|| crate::svc::nt::NtClose(ev2_h));
             if st_oom != STATUS_INSUFFICIENT_RESOURCES && st_oom != STATUS_SUCCESS {
                 return Err("NtQuerySecurityObject under OOM returned unexpected status");
             }
@@ -844,7 +852,7 @@ mod x64 {
                     )
                 }
             });
-            let _ = as_user_mode(|| crate::ps::NtClose(nk_ntabi::ob::Handle::from_raw(wr_h)));
+            let _ = as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(wr_h)));
             if st_app != STATUS_SUCCESS || MSG_LAST_OFFSET.load(Ordering::Acquire) != usize::MAX {
                 return Err("NtWriteFile append (-1) did not preserve FILE_WRITE_TO_END_OF_FILE");
             }
@@ -1347,7 +1355,7 @@ mod x64 {
                     };
                     // Close the sole handle to the active transaction without committing/rolling back.
                     if !tx_h.is_null() {
-                        let _ = crate::ps::NtClose(tx_h);
+                        let _ = crate::svc::nt::NtClose(tx_h);
                     }
                     let got_rb = if s4 == STATUS_SUCCESS {
                         let st_n = crate::svc::nt::NtGetNotificationResourceManager(
@@ -1370,13 +1378,13 @@ mod x64 {
                         false
                     };
                     if !en_h.is_null() {
-                        let _ = crate::ps::NtClose(en_h);
+                        let _ = crate::svc::nt::NtClose(en_h);
                     }
                     if !rm_h.is_null() {
-                        let _ = crate::ps::NtClose(rm_h);
+                        let _ = crate::svc::nt::NtClose(rm_h);
                     }
                     if !tm_h.is_null() {
-                        let _ = crate::ps::NtClose(tm_h);
+                        let _ = crate::svc::nt::NtClose(tm_h);
                     }
                     got_rb
                 };
@@ -1560,7 +1568,8 @@ mod x64 {
                 }
             });
             if st_rw != STATUS_ACCESS_DENIED {
-                let _ = as_user_mode(|| crate::ps::NtClose(nk_ntabi::ob::Handle::from_raw(fh)));
+                let _ =
+                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(fh)));
                 return Err("NtCreateSection(PAGE_READWRITE) on read-only file was not denied");
             }
 
@@ -1579,13 +1588,13 @@ mod x64 {
                     )
                 }
             });
-            let _ = as_user_mode(|| crate::ps::NtClose(nk_ntabi::ob::Handle::from_raw(fh)));
+            let _ = as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(fh)));
             if st_ro != STATUS_SUCCESS {
                 return Err("NtCreateSection(PAGE_READONLY) on read-only file failed");
             }
             // SAFETY: reading handle stored above.
             let ro_sec = unsafe { sh_slot.read() };
-            let _ = as_user_mode(|| crate::ps::NtClose(ro_sec));
+            let _ = as_user_mode(|| crate::svc::nt::NtClose(ro_sec));
 
             // Finding 7: absurd MaximumSize -> STATUS_SECTION_TOO_BIG (no OOM abort!).
             // SAFETY: valid user slot.
@@ -1636,7 +1645,7 @@ mod x64 {
                 // SAFETY: valid user pointers.
                 unsafe { crate::svc::nt::NtExtendSection(sec_4g, max_sz_ptr) }
             });
-            let _ = as_user_mode(|| crate::ps::NtClose(sec_4g));
+            let _ = as_user_mode(|| crate::svc::nt::NtClose(sec_4g));
             if st_ext != STATUS_SUCCESS {
                 return Err("NtExtendSection to 8 GiB failed");
             }
@@ -1721,7 +1730,7 @@ mod x64 {
                 }
             });
             if st_map != STATUS_INVALID_VIEW_SIZE {
-                let _ = as_user_mode(|| crate::ps::NtClose(sh));
+                let _ = as_user_mode(|| crate::svc::nt::NtClose(sh));
                 return Err(
                     "NtMapViewOfSection(usize::MAX) did not return STATUS_INVALID_VIEW_SIZE",
                 );
@@ -1751,7 +1760,7 @@ mod x64 {
                 }
             });
             if st_map_ok != STATUS_SUCCESS {
-                let _ = as_user_mode(|| crate::ps::NtClose(sh));
+                let _ = as_user_mode(|| crate::svc::nt::NtClose(sh));
                 return Err("NtMapViewOfSection(normal) failed");
             }
             // SAFETY: reading mapped base.
@@ -1780,7 +1789,7 @@ mod x64 {
                     )
                 }
             });
-            let _ = as_user_mode(|| crate::ps::NtClose(sh));
+            let _ = as_user_mode(|| crate::svc::nt::NtClose(sh));
             if st_flush != STATUS_SUCCESS {
                 return Err("NtFlushVirtualMemory(usize::MAX) failed");
             }
@@ -4347,7 +4356,7 @@ nk_harden_ss_end:
                 crate::se::impersonate::set(cur_thr, None);
             }
             drop(anon_tok);
-            let _ = as_user_mode(|| crate::ps::NtClose(ev_h));
+            let _ = as_user_mode(|| crate::svc::nt::NtClose(ev_h));
             if st_esc != STATUS_ACCESS_DENIED {
                 return Err("NtDuplicateObject allowed UserMode access escalation");
             }
@@ -4374,7 +4383,7 @@ nk_harden_ss_end:
                 // SAFETY: null timeout.
                 unsafe { crate::svc::nt::NtWaitForSingleObject(dir_h, 0, core::ptr::null()) }
             });
-            let _ = as_user_mode(|| crate::ps::NtClose(dir_h));
+            let _ = as_user_mode(|| crate::svc::nt::NtClose(dir_h));
             if st_wait != STATUS_INVALID_HANDLE {
                 return Err(
                     "NtWaitForSingleObject on directory did not return STATUS_INVALID_HANDLE",
@@ -4590,7 +4599,7 @@ nk_harden_ss_end:
                     )
                 }
             });
-            let _ = as_user_mode(|| crate::ps::NtClose(tok_h));
+            let _ = as_user_mode(|| crate::svc::nt::NtClose(tok_h));
             if st_dt != STATUS_SUCCESS {
                 return Err("NtDuplicateToken failed");
             }
@@ -4652,7 +4661,7 @@ nk_harden_ss_end:
                 || st_pc_after_small != STATUS_SUCCESS
                 || held_after_small != 1
             {
-                let _ = as_user_mode(|| crate::ps::NtClose(dup_tok_h));
+                let _ = as_user_mode(|| crate::svc::nt::NtClose(dup_tok_h));
                 return Err("NtAdjustPrivilegesToken mutated token on STATUS_BUFFER_TOO_SMALL");
             }
 
@@ -4675,7 +4684,7 @@ nk_harden_ss_end:
             });
             // SAFETY: mapped user memory.
             let held_after = unsafe { res_ptr.read() };
-            let _ = as_user_mode(|| crate::ps::NtClose(dup_tok_h));
+            let _ = as_user_mode(|| crate::svc::nt::NtClose(dup_tok_h));
             if st_pc1 != STATUS_SUCCESS
                 || held_before != 1
                 || st_adj != STATUS_SUCCESS
@@ -4718,7 +4727,7 @@ nk_harden_ss_end:
                 )
             });
             let silo = crate::ps::silo::PsGetCurrentSilo();
-            let _ = as_user_mode(|| crate::ps::NtClose(job_h));
+            let _ = as_user_mode(|| crate::svc::nt::NtClose(job_h));
             let _ = proc;
             if st_assign != STATUS_SUCCESS || !silo.is_null() {
                 return Err("PsGetCurrentSilo failed or returned non-null in a regular job");
@@ -4768,11 +4777,11 @@ nk_harden_ss_end:
                         )
                     }
                 });
-                let _ = as_user_mode(|| crate::ps::NtClose(h));
+                let _ = as_user_mode(|| crate::svc::nt::NtClose(h));
                 if st_d == STATUS_SUCCESS {
                     // SAFETY: mapped user memory.
                     let dh = unsafe { dup_out.read() };
-                    let _ = as_user_mode(|| crate::ps::NtClose(dh));
+                    let _ = as_user_mode(|| crate::svc::nt::NtClose(dh));
                 }
                 if expect_ok && st_d != STATUS_SUCCESS {
                     return Err("NtDuplicateObject denied UserMode upgrade allowed by object SD");
@@ -4838,10 +4847,10 @@ nk_harden_ss_end:
                         (st_c, h1, st_o, h2)
                     };
                     if h2 != nk_ntabi::ob::Handle::NULL {
-                        let _ = as_user_mode(|| crate::ps::NtClose(h2));
+                        let _ = as_user_mode(|| crate::svc::nt::NtClose(h2));
                     }
                     if h1 != nk_ntabi::ob::Handle::NULL {
-                        let _ = as_user_mode(|| crate::ps::NtClose(h1));
+                        let _ = as_user_mode(|| crate::svc::nt::NtClose(h1));
                     }
                     if st_create != STATUS_SUCCESS {
                         return Err("OBJ_OPENIF test initial named create failed");
@@ -5091,10 +5100,10 @@ nk_harden_ss_end:
                         || st_tx_dup != STATUS_OBJECT_NAME_COLLISION
                     {
                         if !link_h.is_null() {
-                            let _ = crate::ps::NtClose(link_h);
+                            let _ = crate::svc::nt::NtClose(link_h);
                         }
                         if !dir_h.is_null() {
-                            let _ = crate::ps::NtClose(dir_h);
+                            let _ = crate::svc::nt::NtClose(dir_h);
                         }
                         return Err(
                             "KTM registry allowed duplicate RM/TX GUID instead of STATUS_OBJECT_NAME_COLLISION",
@@ -5137,13 +5146,13 @@ nk_harden_ss_end:
                     });
                     let th = tm_h_u.read();
                     if !th.is_null() {
-                        let _ = as_user_mode(|| crate::ps::NtClose(th));
+                        let _ = as_user_mode(|| crate::svc::nt::NtClose(th));
                     }
                     if !link_h.is_null() {
-                        let _ = crate::ps::NtClose(link_h);
+                        let _ = crate::svc::nt::NtClose(link_h);
                     }
                     if !dir_h.is_null() {
-                        let _ = crate::ps::NtClose(dir_h);
+                        let _ = crate::svc::nt::NtClose(dir_h);
                     }
                     (
                         if s_dir == STATUS_SUCCESS {
@@ -5304,7 +5313,7 @@ nk_harden_ss_end:
                     }
                 });
                 let _ = as_user_mode(|| {
-                    crate::ps::NtClose(nk_ntabi::ob::Handle::from_raw(other_h as *mut c_void))
+                    crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(other_h as *mut c_void))
                 });
                 if st_self_cookie != STATUS_SUCCESS || st_other_cookie != STATUS_INVALID_PARAMETER {
                     return Err("ProcessCookie was not restricted to current process");
@@ -5365,7 +5374,7 @@ nk_harden_ss_end:
                         }
                     });
                     let _ = crate::testhooks::unwatch();
-                    let _ = as_user_mode(|| crate::ps::NtClose(qobj_ev));
+                    let _ = as_user_mode(|| crate::svc::nt::NtClose(qobj_ev));
                     if st_qobj_oom != STATUS_INSUFFICIENT_RESOURCES {
                         return Err(
                             "NtQueryObject(Name) under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
@@ -5554,7 +5563,7 @@ nk_harden_ss_end:
                                 }
                             }
                             let _ = as_user_mode(|| crate::svc::nt::NtDeleteKey(kh));
-                            let _ = as_user_mode(|| crate::ps::NtClose(kh));
+                            let _ = as_user_mode(|| crate::svc::nt::NtClose(kh));
                             match err {
                                 Some(e) => Err(e),
                                 None => Ok(()),
@@ -5837,14 +5846,14 @@ nk_harden_ss_end:
                         dummy_h, dummy_h2, dummy_h3, spoof_cli1, spoof_cli2, spoof_srv,
                     ] {
                         if !h.is_null() {
-                            let _ = crate::ps::NtClose(h);
+                            let _ = crate::svc::nt::NtClose(h);
                         }
                     }
                     if st_bad_alpc != nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
                         || st_bad_ex != nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
                         || st_bad_lpc != nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
                     {
-                        let _ = crate::ps::NtClose(srv_port);
+                        let _ = crate::svc::nt::NtClose(srv_port);
                         return Err(
                             "ALPC/LPC connect ignored mismatched RequiredServerSid/ServerSecurityRequirements",
                         );
@@ -5852,7 +5861,7 @@ nk_harden_ss_end:
                     if st_spoof_sid != nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
                         || st_spoof_sd != nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
                     {
-                        let _ = crate::ps::NtClose(srv_port);
+                        let _ = crate::svc::nt::NtClose(srv_port);
                         return Err(
                             "ALPC server port adopted SecurityIdentification impersonation token as server identity",
                         );
@@ -5888,12 +5897,12 @@ nk_harden_ss_end:
                     nk_ntabi::ob::Handle::from_usize(ACCEPT_DONE.load(Ordering::Acquire));
                 if st_conn != STATUS_SUCCESS || comm_port.is_null() {
                     if !cli_port.is_null() {
-                        let _ = crate::ps::NtClose(cli_port);
+                        let _ = crate::svc::nt::NtClose(cli_port);
                     }
                     if !comm_port.is_null() {
-                        let _ = crate::ps::NtClose(comm_port);
+                        let _ = crate::svc::nt::NtClose(comm_port);
                     }
-                    let _ = crate::ps::NtClose(srv_port);
+                    let _ = crate::svc::nt::NtClose(srv_port);
                     return Err("ALPC abandon test: connect failed");
                 }
                 // Client sends a sync request with a 1ms timeout and abandons it.
@@ -5986,9 +5995,9 @@ nk_harden_ss_end:
                         core::ptr::null(),
                     )
                 };
-                let _ = crate::ps::NtClose(cli_port);
-                let _ = crate::ps::NtClose(comm_port);
-                let _ = crate::ps::NtClose(srv_port);
+                let _ = crate::svc::nt::NtClose(cli_port);
+                let _ = crate::svc::nt::NtClose(comm_port);
+                let _ = crate::svc::nt::NtClose(srv_port);
                 if st_big != nk_ntabi::status::STATUS_PORT_MESSAGE_TOO_LONG {
                     return Err(
                         "ALPC accepted TotalLength > MaxMessageLength (double-counted header)",
@@ -6138,12 +6147,12 @@ nk_harden_ss_end:
                     let cap_comm =
                         nk_ntabi::ob::Handle::from_usize(CAP_COMM.load(Ordering::Acquire));
                     if !cap_cli.is_null() {
-                        let _ = crate::ps::NtClose(cap_cli);
+                        let _ = crate::svc::nt::NtClose(cap_cli);
                     }
                     if !cap_comm.is_null() {
-                        let _ = crate::ps::NtClose(cap_comm);
+                        let _ = crate::svc::nt::NtClose(cap_comm);
                     }
-                    let _ = crate::ps::NtClose(cap_srv);
+                    let _ = crate::svc::nt::NtClose(cap_srv);
                     if st_cap != nk_ntabi::status::STATUS_BUFFER_TOO_SMALL
                         || small_conn.sentinel != [0xCC; 32]
                     {
@@ -6328,15 +6337,15 @@ nk_harden_ss_end:
                                 }
                                 let got = (*sc).hi.ObjectType;
                                 if (*sc).hi.Handle != 0 {
-                                    let _ = crate::ps::NtClose(nk_ntabi::ob::Handle::from_u64(
-                                        u64::from((*sc).hi.Handle),
-                                    ));
+                                    let _ = crate::svc::nt::NtClose(
+                                        nk_ntabi::ob::Handle::from_u64(u64::from((*sc).hi.Handle)),
+                                    );
                                 }
                                 Ok(got)
                             })();
                             for h in [(*sc).ev_h, (*sc).cli_h, (*sc).comm_h, (*sc).srv_h] {
                                 if !h.is_null() {
-                                    let _ = crate::ps::NtClose(h);
+                                    let _ = crate::svc::nt::NtClose(h);
                                 }
                             }
                         });
@@ -6408,7 +6417,7 @@ nk_harden_ss_end:
             )
         };
         if st != STATUS_SUCCESS {
-            let _ = crate::ps::NtClose(sec_h);
+            let _ = crate::svc::nt::NtClose(sec_h);
             return Err("MmMapViewInSystemSpace(SEC_RESERVE) failed");
         }
         // Commit page 0 via `section_share_frame` then release our temporary share,
@@ -6454,7 +6463,7 @@ nk_harden_ss_end:
         };
         let unmap_st = mm::session::MmUnmapViewInSystemSpace(view_base);
         drop(sec_obj);
-        let _ = crate::ps::NtClose(sec_h);
+        let _ = crate::svc::nt::NtClose(sec_h);
         if !matches!(f1, Some(Ok(()))) || !matches!(f2, Some(Ok(()))) {
             return Err("repeat fault_system_view on already-mapped page failed");
         }
@@ -6534,7 +6543,7 @@ nk_harden_ss_end:
             );
         }
         drop(big_obj);
-        let _ = crate::ps::NtClose(big_h);
+        let _ = crate::svc::nt::NtClose(big_h);
         let frames_after = mm::pfn::free_plus_standby();
         if frames_after + 8 < frames_before {
             return Err("rollback of >64-page system view leaked physical frames");

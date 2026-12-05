@@ -480,31 +480,13 @@ pub unsafe extern "C" fn IoOpenDeviceInterfaceRegistryKey(
     };
     let (_, instance_key) = keys(&class, &canonical_link);
     let full = format!("\\Registry\\{instance_key}\\Device Parameters");
-    let mut wide: Vec<u16> = full.encode_utf16().collect();
-    let name = UNICODE_STRING {
-        Length: (wide.len() * 2) as u16,
-        MaximumLength: (wide.len() * 2) as u16,
-        Buffer: wide.as_mut_ptr(),
-    };
-    const ATTRIBUTES: u32 = 0x40 | 0x200; // OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE
-    let oa = nk_ntabi::ob::OBJECT_ATTRIBUTES {
-        Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: core::ptr::null_mut(),
-        ObjectName: &raw const name,
-        Attributes: ATTRIBUTES,
-        SecurityDescriptor: core::ptr::null_mut(),
-        SecurityQualityOfService: core::ptr::null_mut(),
-    };
-    // SAFETY: local `oa` and `name` outlive `ZwCreateKey`.
-    unsafe {
-        cm::ZwCreateKey(
-            device_interface_key,
-            desired_access,
-            &raw const oa,
-            0,
-            core::ptr::null(),
-            0,
-            core::ptr::null_mut(),
-        )
+    let wide: Vec<u16> = full.encode_utf16().collect();
+    match cm::open_or_create_key_kernel(true, &wide, desired_access) {
+        Ok(h) => {
+            // SAFETY: `device_interface_key` is the caller's writable output pointer.
+            unsafe { device_interface_key.write(h) };
+            STATUS_SUCCESS
+        }
+        Err(st) => st,
     }
 }

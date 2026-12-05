@@ -768,8 +768,6 @@ pub fn set_information_thread(
     }
 }
 
-pub use crate::svc::nt::NtClose;
-
 #[cfg(feature = "selftest")]
 /// What `ZwSetInformationThread` does to a thread's priorities and
 /// what it refuses, the thread being another one that waits. Returns
@@ -799,7 +797,9 @@ pub fn thread_information_test() -> Result<u32, &'static str> {
     let set = |to: nk_ntabi::ob::Handle, class: u32, value: i32, length: u32| {
         // SAFETY: the value is a local of four bytes; no call reads
         // more.
-        unsafe { ZwSetInformationThread(to, class, (&raw const value).cast(), length) }
+        unsafe {
+            crate::svc::zw::ZwSetInformationThread(to, class, (&raw const value).cast(), length)
+        }
     };
     // SAFETY: the referenced thread.
     let priority = |new: i32| unsafe { thread::KeSetPriorityThread(other.cast(), new) };
@@ -1020,7 +1020,3 @@ pub unsafe extern "C" fn PsGetEffectiveContainerId(
     unsafe { container_id.write_unaligned([0u8; 16]) };
     nk_ntabi::status::STATUS_SUCCESS
 }
-
-pub use crate::svc::zw::{
-    ZwAlertThread, ZwClose, ZwOpenProcess, ZwOpenThread, ZwSetInformationThread,
-};

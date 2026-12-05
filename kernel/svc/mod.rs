@@ -452,11 +452,11 @@ macro_rules! wrap_req_param {
 /// Invoke a `safe`, `typed`, or `usermode_only` `Nt*` handler with sequentially indexed raw args.
 macro_rules! call_from_args {
     (@step safe, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
-        super::nt::$nt($($acc),*)
+        super::nt_raw::$nt($($acc),*)
     };
     (@step typed, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
         // SAFETY: caller guarantees `args` matches the NT service contract.
-        unsafe { super::nt::$nt($($acc),*) }
+        unsafe { super::nt_raw::$nt($($acc),*) }
     };
     (@step usermode_only, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
         // SAFETY: reached only via the Ring 3 / EL0 SSDT dispatch path with no
@@ -519,7 +519,7 @@ macro_rules! define_nt_fn {
 }
 
 /// Generate a `Zw*` thunk for a `safe` or `typed` `Nt*` implementation.
-/// Uses `with_kernel_previous_mode` (`ke::seh::with_undo`) so an SEH unwind
+/// Uses `with_kernel_previous_mode` (`ke::seh::drop_on_unwind`) so an SEH unwind
 /// across a `Zw*` call always restores `KTHREAD.PreviousMode`.
 macro_rules! define_zw_fn {
     (usermode_only, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {};
@@ -527,7 +527,8 @@ macro_rules! define_zw_fn {
         #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` boundary thunk behind an SEH undo guard, and restores `PreviousMode`.")]
         #[allow(clippy::too_many_arguments)]
         pub extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
-            with_kernel_previous_mode(|| super::nt::$nt($($arg),*))
+            // SAFETY: `Zw*` thunks are exported to drivers via PE EAT (or selftest harnesses).
+            unsafe { with_kernel_previous_mode(|| super::nt_raw::$nt($($arg),*)) }
         }
     };
     (typed, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {
@@ -535,8 +536,16 @@ macro_rules! define_zw_fn {
         #[allow(clippy::too_many_arguments)]
         pub unsafe extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
             // SAFETY: caller satisfies the NT service contract; `PreviousMode` is `KernelMode`.
-            with_kernel_previous_mode(|| unsafe { super::nt::$nt($($arg),*) })
+            unsafe { with_kernel_previous_mode(|| super::nt_raw::$nt($($arg),*)) }
         }
+    };
+}
+
+/// Emit a non-callable `*const ()` export-table constant for a generated thunk.
+macro_rules! define_export_const {
+    (usermode_only, $name:ident, $target:path) => {};
+    ($safety:ident, $name:ident, $target:path) => {
+        pub const $name: *const () = $target as *const ();
     };
 }
 
@@ -547,25 +556,55 @@ macro_rules! register_services {
             $safety:ident $state:ident, $nt:ident => $impl_path:path, $zw:ident($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?);
         )*
     ) => {
-        /// Generated C ABI `Nt*` boundary thunks for `typed` services whose
-        /// implementations are written in 100% safe Rust using `Caller*`.
+        /// Generated C ABI `Nt*` boundary thunks (private to `svc`; exported via
+        /// non-callable [`nt_export`] pointers in production).
         #[allow(dead_code)]
-        pub mod nt {
+        mod nt_raw {
             use super::*;
             $(
                 define_nt_fn!($safety, $nt, $impl_path, ($($arg : $ty $(=> $safe_ty $([$len])?)?),*));
             )*
         }
 
-        /// Generated `Zw*` thunks: each sets `KTHREAD.PreviousMode` to
-        /// `KernelMode`, delegates to the `Nt*` implementation, and restores
-        /// the caller's `PreviousMode`.
+        /// Generated `Zw*` thunks (private to `svc`; exported via non-callable
+        /// [`zw_export`] pointers in production so interior Rust code cannot
+        /// call `Zw*` to forge `PreviousMode::Kernel`).
         #[allow(dead_code)]
-        pub mod zw {
+        mod zw_raw {
             use super::*;
             $(
                 define_zw_fn!($safety, $nt, $zw, $impl_path, ($($arg : $ty $(=> $safe_ty $([$len])?)?),*));
             )*
+        }
+
+        /// Non-callable `*const ()` export-table addresses for generated `Nt*` thunks.
+        #[allow(dead_code, non_upper_case_globals)]
+        pub mod nt_export {
+            $(
+                define_export_const!($safety, $nt, super::nt_raw::$nt);
+            )*
+        }
+
+        /// Non-callable `*const ()` export-table addresses for generated `Zw*` thunks.
+        #[allow(dead_code, non_upper_case_globals)]
+        pub mod zw_export {
+            $(
+                define_export_const!($safety, $zw, super::zw_raw::$zw);
+            )*
+        }
+
+        /// Callable `Nt*` boundary thunks for selftest harnesses only.
+        #[cfg(feature = "selftest")]
+        #[allow(dead_code)]
+        pub mod nt {
+            pub use super::nt_raw::*;
+        }
+
+        /// Callable `Zw*` driver-role thunks for selftest harnesses only.
+        #[cfg(feature = "selftest")]
+        #[allow(dead_code)]
+        pub mod zw {
+            pub use super::zw_raw::*;
         }
 
         mod trampolines {
@@ -2788,7 +2827,7 @@ pub fn meta(index: u32) -> Option<&'static ServiceMeta> {
 }
 
 /// Whether NT service `index` has a registered handler in `HANDLERS`.
-#[cfg(feature = "selftest")]
+#[allow(dead_code)]
 pub fn is_registered(index: u32) -> bool {
     HANDLERS.get(index as usize).is_some_and(Option::is_some)
 }
@@ -2937,7 +2976,7 @@ pub fn self_test() -> Result<(), &'static str> {
         }
         // Impersonate anonymous token: not in SYSTEM/Admins/World, so denied.
         let current = nk_ntabi::ob::Handle::CURRENT_THREAD;
-        if crate::se::impersonate::ZwImpersonateAnonymousToken(current) != 0 {
+        if zw::ZwImpersonateAnonymousToken(current) != 0 {
             return Err("ZwImpersonateAnonymousToken failed");
         }
         // SAFETY: `dev` holds a reference to `\Device\RawDisk`.
@@ -2945,7 +2984,7 @@ pub fn self_test() -> Result<(), &'static str> {
         let null_tok = nk_ntabi::ob::Handle::NULL;
         // SAFETY: clearing impersonation token on current thread.
         let _ = unsafe {
-            crate::ps::ZwSetInformationThread(
+            zw::ZwSetInformationThread(
                 current,
                 5, // ThreadImpersonationToken
                 (&raw const null_tok).cast(),

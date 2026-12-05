@@ -511,7 +511,7 @@ pub fn test() -> Result<(), &'static str> {
     let mut platform = 0xFFu8;
     // SAFETY: a local of the size given.
     let status = unsafe {
-        ZwPowerInformation(
+        crate::svc::zw::ZwPowerInformation(
             PLATFORM_INFORMATION,
             core::ptr::null_mut(),
             0,
@@ -524,7 +524,7 @@ pub fn test() -> Result<(), &'static str> {
     }
     // SAFETY: no buffer, and a length that says so.
     let status = unsafe {
-        ZwPowerInformation(
+        crate::svc::zw::ZwPowerInformation(
             PLATFORM_INFORMATION,
             core::ptr::null_mut(),
             0,
@@ -538,7 +538,7 @@ pub fn test() -> Result<(), &'static str> {
     let mut caps = [0u8; 76];
     // SAFETY: local buffer of exact `SYSTEM_POWER_CAPABILITIES` size.
     let status = unsafe {
-        ZwPowerInformation(
+        crate::svc::zw::ZwPowerInformation(
             SYSTEM_POWER_CAPABILITIES,
             core::ptr::null_mut(),
             0,
@@ -556,7 +556,7 @@ pub fn test() -> Result<(), &'static str> {
     let mut routines = 0usize;
     // SAFETY: locals of the sizes given.
     let status = unsafe {
-        ZwPowerInformation(
+        crate::svc::zw::ZwPowerInformation(
             INTERNAL,
             request.as_mut_ptr().cast(),
             8,
@@ -568,8 +568,15 @@ pub fn test() -> Result<(), &'static str> {
         return Err("the sleep study helper's routines were not refused");
     }
     // SAFETY: an internal request with no input.
-    let status =
-        unsafe { ZwPowerInformation(INTERNAL, core::ptr::null_mut(), 0, core::ptr::null_mut(), 0) };
+    let status = unsafe {
+        crate::svc::zw::ZwPowerInformation(
+            INTERNAL,
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
     if status != STATUS_INVALID_PARAMETER {
         return Err("an internal request that names no request was not refused");
     }
@@ -581,7 +588,7 @@ pub fn test() -> Result<(), &'static str> {
     let mut log = |length: u32, output: *mut core::ffi::c_void, output_length: u32| {
         // SAFETY: a local of at least the length given.
         unsafe {
-            ZwPowerInformation(
+            crate::svc::zw::ZwPowerInformation(
                 SYSTEM_POWER_LOGGING_ENTRY,
                 entry.as_mut_ptr().cast(),
                 length,
@@ -609,7 +616,9 @@ pub fn test() -> Result<(), &'static str> {
 
     let mut simple = |level: i32, length: u32| {
         // SAFETY: a local of at least the length given, and no output.
-        unsafe { ZwPowerInformation(level, entry.as_mut_ptr().cast(), length, null, 0) }
+        unsafe {
+            crate::svc::zw::ZwPowerInformation(level, entry.as_mut_ptr().cast(), length, null, 0)
+        }
     };
     if simple(FIRMWARE_TABLE_INFORMATION_REGISTERED, 0) != STATUS_SUCCESS
         || simple(FIRMWARE_TABLE_INFORMATION_REGISTERED, 8) != STATUS_INVALID_PARAMETER
@@ -645,7 +654,7 @@ pub unsafe fn test_drips(
     let mut input = [u64::from(request), device as u64, u64::from(flags)];
     // SAFETY: a local of three pointers; the device per the contract.
     unsafe {
-        ZwPowerInformation(
+        crate::svc::zw::ZwPowerInformation(
             INTERNAL,
             input.as_mut_ptr().cast(),
             length,
@@ -654,8 +663,6 @@ pub unsafe fn test_drips(
         )
     }
 }
-
-pub use crate::svc::zw::ZwPowerInformation;
 
 /// `NtSetThreadExecutionState`: record per-thread display/system stay-awake state
 /// (`ARCH-C4`).

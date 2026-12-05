@@ -1309,7 +1309,7 @@ mod embedded_tests {
     /// see one. Returns the waits made.
     pub fn alert_test() -> Result<u32, &'static str> {
         use crate::ob::{handle, object};
-        use crate::ps::ZwAlertThread;
+        use crate::svc::zw::ZwAlertThread;
         use nk_ntabi::status::{STATUS_INVALID_HANDLE, STATUS_OBJECT_TYPE_MISMATCH};
         const UNSEEN: u32 = 0xAAAA_AAAA;
         fn alerted_waiting(_: usize) {

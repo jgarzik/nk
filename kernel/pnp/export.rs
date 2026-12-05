@@ -8,8 +8,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_ntabi::io::{DEVICE_OBJECT, UNICODE_STRING};
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::pnp::{
     BUS_RELATIONS, CONFIGURATION_INFORMATION, DEVICE_CAPABILITY_REMOVABLE, DEVPROPKEY,
     SINGLE_BUS_RELATIONS,
@@ -259,38 +258,14 @@ pub unsafe extern "C" fn IoOpenDeviceRegistryKey(
         )),
         _ => return STATUS_INVALID_PARAMETER,
     };
-    let mut name: Vec<u16> = path.encode_utf16().collect();
-    let name = UNICODE_STRING {
-        Length: (name.len() * 2) as u16,
-        MaximumLength: (name.len() * 2) as u16,
-        Buffer: name.as_mut_ptr(),
-    };
-    /// `OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE`.
-    const ATTRIBUTES: u32 = 0x40 | 0x200;
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: core::ptr::null_mut(),
-        ObjectName: &raw const name,
-        Attributes: ATTRIBUTES,
-        SecurityDescriptor: core::ptr::null_mut(),
-        SecurityQualityOfService: core::ptr::null_mut(),
-    };
-    // SAFETY: the attributes and the name they point to live to the end
-    // of the call; `handle` is the caller's.
-    unsafe {
-        if key_type == REGKEY_DEVICE {
-            crate::cm::ZwCreateKey(
-                handle,
-                desired_access,
-                &raw const attributes,
-                0,
-                core::ptr::null(),
-                0,
-                core::ptr::null_mut(),
-            )
-        } else {
-            crate::cm::ZwOpenKey(handle, desired_access, &raw const attributes)
+    let name: Vec<u16> = path.encode_utf16().collect();
+    match crate::cm::open_or_create_key_kernel(key_type == REGKEY_DEVICE, &name, desired_access) {
+        Ok(h) => {
+            // SAFETY: `handle` is the caller's writable output pointer.
+            unsafe { handle.write(h) };
+            STATUS_SUCCESS
         }
+        Err(st) => st,
     }
 }
 

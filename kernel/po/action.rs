@@ -73,7 +73,9 @@ pub fn test() -> Result<(), &'static str> {
         (6, 4, 0x4100_0044),
         (2, 5, 0),
     ] {
-        if ZwInitiatePowerAction(action, state, flags, 0) != STATUS_INVALID_PARAMETER {
+        if crate::svc::zw::ZwInitiatePowerAction(action, state, flags, 0)
+            != STATUS_INVALID_PARAMETER
+        {
             return Err("a power action Windows refuses outright was not refused");
         }
     }
@@ -101,5 +103,3 @@ pub fn test() -> Result<(), &'static str> {
     }
     Ok(())
 }
-
-pub use crate::svc::zw::ZwInitiatePowerAction;

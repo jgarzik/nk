@@ -1499,5 +1499,3 @@ pub(crate) fn set_system_information(
         "ZwSetSystemInformation: NK does not implement information class {class}"
     ));
 }
-
-pub use crate::svc::zw::ZwSetSystemInformation;

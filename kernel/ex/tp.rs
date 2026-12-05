@@ -1591,20 +1591,20 @@ pub(crate) fn wait_for_work_via_worker_factory(
             && !dw.alpc_send_message_port.is_null()
         {
             // SAFETY: `dw.alpc_send_message` comes from the single captured
-            // `WorkerFactoryDeferredWork` snapshot `dw` with `Flags & 1 != 0`;
-            // `NtAlpcSendWaitReceivePort` preserves the current `PreviousMode`.
-            let _ = unsafe {
-                crate::svc::nt::NtAlpcSendWaitReceivePort(
-                    Handle::from_raw(dw.alpc_send_message_port),
-                    dw.alpc_send_message_flags,
-                    dw.alpc_send_message.cast_mut(),
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                    core::ptr::null(),
-                )
-            };
+            // `WorkerFactoryDeferredWork` snapshot `dw` with `Flags & 1 != 0`.
+            let send_msg =
+                unsafe { crate::svc::capture::UserInOut::new(dw.alpc_send_message.cast_mut(), rq) };
+            let _ = crate::alpc::alpc_send_wait_receive_port(
+                rq,
+                Handle::from_raw(dw.alpc_send_message_port),
+                dw.alpc_send_message_flags,
+                send_msg,
+                crate::svc::capture::UserInOut::null(rq),
+                crate::svc::capture::UserMsgOut::null(rq),
+                crate::svc::capture::UserInOut::null(rq),
+                crate::svc::capture::UserInOut::null(rq),
+                crate::svc::capture::UserIn::null(rq),
+            );
         }
     }
     let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0004, rq.handle_mode())?;

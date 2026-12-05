@@ -611,7 +611,7 @@ fn thread_without_handle() -> Result<(), &'static str> {
     while STARTED.load(Ordering::Acquire) != 1 || thread::count() != threads {
         thread::yield_now();
     }
-    if crate::ps::ZwClose(nk_ntabi::ob::Handle::from_raw(handle)) != 0 {
+    if crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(handle)) != 0 {
         return Err("the new thread's handle did not close");
     }
     if handle.is_null() || HANDLE_SEEN.load(Ordering::Acquire) != handle {
@@ -3410,7 +3410,8 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     // 4. verify `with_kernel_previous_mode` switches to KernelMode and restores UserMode.
     let (seen_inside, restored) = {
         let _um = PreviousModeGuard::enter(USER_MODE);
-        let inside = with_kernel_previous_mode(previous_mode);
+        // SAFETY: selftest verifying `with_kernel_previous_mode` switches and restores mode.
+        let inside = unsafe { with_kernel_previous_mode(previous_mode) };
         let after = previous_mode();
         (inside, after)
     };

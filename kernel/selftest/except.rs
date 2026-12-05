@@ -442,8 +442,7 @@ fn restored() -> Result<(), &'static str> {
 /// the frame found it. A call that returns runs no undo.
 fn cross_test(kind: usize) -> Result<(), &'static str> {
     arm([ACCEPT, DECLINE]);
-    // SAFETY: `through_kernel` takes any argument.
-    if unsafe { nk_seh_try(through_kernel, kind | QUIET, 2) } != 0 || !happened(&[]) {
+    if try_body(through_kernel, kind | QUIET, 2) != 0 || !happened(&[]) {
         return Err("a call that returned did not simply return");
     }
     restored()?;

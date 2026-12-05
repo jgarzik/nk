@@ -187,9 +187,8 @@ fn mount() -> Result<(), &'static str> {
     let (ah, _) = file::open(&async_req).map_err(|_| "async open on RAW disk failed")?;
     let mut ev = nk_ntabi::ob::Handle::NULL;
     // SAFETY: local handle pointer.
-    let ev_st = unsafe {
-        crate::ob::event::ZwCreateEvent(&raw mut ev, 0x001F_0003, core::ptr::null(), 0, 0)
-    };
+    let ev_st =
+        unsafe { crate::svc::zw::ZwCreateEvent(&raw mut ev, 0x001F_0003, core::ptr::null(), 0, 0) };
     if ev_st != STATUS_SUCCESS {
         file::close(ah);
         return Err("could not create event for async read test");
@@ -213,7 +212,7 @@ fn mount() -> Result<(), &'static str> {
     };
     let waited = if st == Ok(STATUS_PENDING) {
         // SAFETY: `ev` is a valid event handle.
-        unsafe { crate::ob::event::ZwWaitForSingleObject(ev, 0, core::ptr::null()) }
+        unsafe { crate::svc::zw::ZwWaitForSingleObject(ev, 0, core::ptr::null()) }
     } else {
         STATUS_SUCCESS
     };

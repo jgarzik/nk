@@ -67,6 +67,7 @@ pub(super) fn capture_port_message_for_write<'s>(
 pub(super) enum SendMsg<'s> {
     In(UserIn<'s, PORT_MESSAGE>),
     InOut(UserInOut<'s, PORT_MESSAGE>),
+    Owned(Option<(PORT_MESSAGE, Vec<u8>)>),
 }
 
 impl<'s> SendMsg<'s> {
@@ -75,6 +76,7 @@ impl<'s> SendMsg<'s> {
         match self {
             Self::In(m) => m.is_null(),
             Self::InOut(m) => m.is_null(),
+            Self::Owned(m) => m.is_none(),
         }
     }
 
@@ -89,8 +91,67 @@ impl<'s> SendMsg<'s> {
                 let (hdr, payload, out) = capture_port_message_for_write(m)?;
                 Ok((hdr, payload, Some(out)))
             }
+            Self::Owned(Some((hdr, payload))) => {
+                validate_port_message_header(&hdr)?;
+                Ok((hdr, payload, None))
+            }
+            Self::Owned(None) => Err(STATUS_INVALID_PARAMETER),
         }
     }
+}
+
+/// Receive target for [`send_wait_receive_core`]: either caller memory or a
+/// kernel-internal `(PORT_MESSAGE, Vec<u8>)` buffer.
+pub(super) enum RecvTarget<'s> {
+    User(UserMsgOut<'s>, UserInOut<'s, usize>),
+    Kernel {
+        out: &'s mut (PORT_MESSAGE, Vec<u8>),
+        max_total: usize,
+    },
+}
+
+impl RecvTarget<'_> {
+    #[inline]
+    fn is_null(&self) -> bool {
+        match self {
+            Self::User(dst, _) => dst.is_null(),
+            Self::Kernel { .. } => false,
+        }
+    }
+
+    fn write(self, port_max_total: usize, msg: &KernelMessage) -> Result<(), NTSTATUS> {
+        match self {
+            Self::User(dst, buf_len) => write_port_message(dst, buf_len, port_max_total, msg),
+            Self::Kernel { out, max_total } => {
+                let needed = size_of::<PORT_MESSAGE>()
+                    .checked_add(msg.payload.len())
+                    .ok_or(STATUS_PORT_MESSAGE_TOO_LONG)?;
+                let capacity = max_total.min(port_max_total);
+                if capacity < needed {
+                    return Err(STATUS_BUFFER_TOO_SMALL);
+                }
+                let hdr = build_port_message_header(msg, needed)?;
+                *out = (hdr, msg.payload.clone());
+                Ok(())
+            }
+        }
+    }
+}
+
+fn build_port_message_header(msg: &KernelMessage, needed: usize) -> Result<PORT_MESSAGE, NTSTATUS> {
+    Ok(PORT_MESSAGE {
+        DataLength: u16::try_from(msg.payload.len()).map_err(|_| STATUS_PORT_MESSAGE_TOO_LONG)?,
+        TotalLength: u16::try_from(needed).map_err(|_| STATUS_PORT_MESSAGE_TOO_LONG)?,
+        Type: msg.msg_type,
+        DataInfoOffset: msg.data_info_offset,
+        ClientId: CLIENT_ID {
+            UniqueProcess: core::ptr::with_exposed_provenance_mut(msg.client_pid),
+            UniqueThread: core::ptr::with_exposed_provenance_mut(msg.client_tid),
+        },
+        MessageId: msg.id.0,
+        _pad: 0,
+        ClientViewSizeOrCallbackId: msg.callback_id,
+    })
 }
 
 /// Write a `PORT_MESSAGE` + payload into caller memory, bounded by optional
@@ -112,19 +173,7 @@ pub(super) fn write_port_message(
         }
         return Err(STATUS_BUFFER_TOO_SMALL);
     }
-    let hdr = PORT_MESSAGE {
-        DataLength: u16::try_from(msg.payload.len()).map_err(|_| STATUS_PORT_MESSAGE_TOO_LONG)?,
-        TotalLength: u16::try_from(needed).map_err(|_| STATUS_PORT_MESSAGE_TOO_LONG)?,
-        Type: msg.msg_type,
-        DataInfoOffset: msg.data_info_offset,
-        ClientId: CLIENT_ID {
-            UniqueProcess: core::ptr::with_exposed_provenance_mut(msg.client_pid),
-            UniqueThread: core::ptr::with_exposed_provenance_mut(msg.client_tid),
-        },
-        MessageId: msg.id.0,
-        _pad: 0,
-        ClientViewSizeOrCallbackId: msg.callback_id,
-    };
+    let hdr = build_port_message_header(msg, needed)?;
     dst.write_message(capacity, hdr, &msg.payload)?;
     if avail_opt.is_some() {
         buf_len_out.write(needed)?;
@@ -197,6 +246,50 @@ pub(super) fn wait_for_inbox_message(
 /// (`port_obj`, `port_id`). Used by `NtAlpcSendWaitReceivePort`, legacy
 /// `NtReplyWaitReceivePortEx`, `LpcRequestPort`, and `LpcSendWaitReceivePort`
 /// (without temporary kernel handle round-trips).
+/// Kernel-internal send/reply + receive on a kernel-owned ALPC/LPC server port
+/// (used by `\PowerPort` and `\SeRmCommandPort`).
+pub(crate) fn send_wait_receive_kernel(
+    rq: &Requestor<'_>,
+    port_handle: Handle,
+    flags: u32,
+    send: Option<(PORT_MESSAGE, Vec<u8>)>,
+    max_recv_total: usize,
+) -> Result<(PORT_MESSAGE, Vec<u8>), NTSTATUS> {
+    let (port_obj, port_id) = ref_port(rq, port_handle)?;
+    let mut recv_out = (
+        PORT_MESSAGE {
+            DataLength: 0,
+            TotalLength: 0,
+            Type: 0,
+            DataInfoOffset: 0,
+            ClientId: CLIENT_ID {
+                UniqueProcess: core::ptr::null_mut(),
+                UniqueThread: core::ptr::null_mut(),
+            },
+            MessageId: 0,
+            _pad: 0,
+            ClientViewSizeOrCallbackId: 0,
+        },
+        Vec::new(),
+    );
+    let _ = send_wait_receive_core(
+        rq,
+        &port_obj,
+        port_id,
+        flags,
+        SendMsg::Owned(send),
+        UserInOut::null(rq),
+        RecvTarget::Kernel {
+            out: &mut recv_out,
+            max_total: max_recv_total,
+        },
+        UserInOut::null(rq),
+        UserIn::null(rq),
+        UserOut::null(rq),
+    )?;
+    Ok(recv_out)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn send_wait_receive_core<'s>(
     rq: &'s Requestor<'s>,
@@ -205,8 +298,7 @@ pub(super) fn send_wait_receive_core<'s>(
     flags: u32,
     send_message: SendMsg<'s>,
     send_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
-    receive_message: UserMsgOut<'s>,
-    buffer_length: UserInOut<'s, usize>,
+    receive_message: RecvTarget<'s>,
     receive_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
     timeout: UserIn<'s, i64>,
     port_context_out: UserOut<'s, *mut c_void>,
@@ -465,8 +557,7 @@ pub(super) fn send_wait_receive_core<'s>(
     };
 
     let port_max_total = port_max_message_total(port_id);
-    if let Err(st) = write_port_message(receive_message, buffer_length, port_max_total, &delivered)
-    {
+    if let Err(st) = receive_message.write(port_max_total, &delivered) {
         if st == STATUS_BUFFER_TOO_SMALL && from_inbox {
             // Preserve the inbox message intact so the caller can retry with
             // the required `*buffer_length`.
@@ -532,8 +623,7 @@ pub(crate) fn alpc_send_wait_receive_port<'s>(
         flags,
         SendMsg::InOut(send_message),
         send_message_attributes,
-        receive_message,
-        buffer_length,
+        RecvTarget::User(receive_message, buffer_length),
         receive_message_attributes,
         timeout,
         UserOut::null(rq),

@@ -1055,5 +1055,3 @@ pub(crate) fn set_wnf_process_notification_event(
     }
     Ok(STATUS_SUCCESS)
 }
-
-pub use crate::svc::zw::{ZwQueryWnfStateData, ZwQueryWnfStateNameInformation};
