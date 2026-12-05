@@ -463,18 +463,12 @@ pub unsafe fn map_into_process(
     };
     let init_block_va = ntdll_base + u64::from(exports.ldr_system_dll_init_block);
     // SAFETY: `process` is a live `EPROCESS`; `init_block_va` lies inside `ntdll.dll`'s `.mrdata`
-    // (mapped WRITECOPY), and `init_block` is a fully initialized kernel struct.
+    // (mapped WRITECOPY), and `init_block` is a padding-free `IntoBytes` struct.
     let patch_res = unsafe {
         super::process::with_attached_process_ptr(process, || {
-            mm::user::UserRange::from_allocation(
-                init_block_va,
-                size_of::<PS_SYSTEM_DLL_INIT_BLOCK>(),
-            )
-            .ok_or(())
-            .and_then(|dst| {
-                mm::user::copy_to_user_raw(dst, (&raw const init_block).cast::<u8>())
-                    .map_err(|_| ())
-            })
+            mm::user::UserPtr::<PS_SYSTEM_DLL_INIT_BLOCK>::from_u64(init_block_va)
+                .ok_or(())
+                .and_then(|dst| mm::user::write_pod_user(dst, &init_block).map_err(|_| ()))
         })
     };
     if patch_res.is_err() {

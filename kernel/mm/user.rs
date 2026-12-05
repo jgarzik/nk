@@ -390,6 +390,96 @@ pub fn write_pod_user<T: crate::svc::pod::IntoBytes>(
     copy_to_user(dst.range, value.as_bytes())
 }
 
+/// Validated, 16-byte-aligned reservation carved downward from a user-mode
+/// stack pointer, used to push APC, exception, and callback frames safely.
+#[derive(Debug, Clone, Copy)]
+pub struct UserStackWriter {
+    range: UserRange,
+}
+
+impl UserStackWriter {
+    /// Reserve `bytes` (rounded up to a 16-byte boundary) below `current_sp`,
+    /// align the resulting stack pointer down to 16 bytes, and validate that
+    /// `[new_sp, new_sp + aligned_bytes)` lies inside the user address range.
+    pub fn reserve(current_sp: u64, bytes: usize) -> Option<Self> {
+        let aligned = bytes.checked_add(15)? & !15;
+        if aligned == 0 {
+            return None;
+        }
+        let new_sp = current_sp.checked_sub(aligned as u64)? & !15;
+        let range = UserRange::from_allocation(new_sp, aligned)?;
+        Some(Self { range })
+    }
+
+    /// The 16-byte-aligned base address (`new_sp`) of this reserved frame.
+    #[inline]
+    pub const fn new_sp(&self) -> u64 {
+        self.range.addr as u64
+    }
+
+    /// Touch every page of `[new_sp, new_sp + len)` in strict top-down order so
+    /// any `PAGE_GUARD` user-stack expansion fires descending from the active
+    /// stack tip (without touching `current_sp` itself).
+    pub fn probe_top_down(&self) -> Result<(), Fault> {
+        let base = self.range.addr as u64;
+        let top_page = (base + self.range.len as u64 - 1) & !(PAGE_SIZE as u64 - 1);
+        let bot_page = base & !(PAGE_SIZE as u64 - 1);
+        let mut page = top_page;
+        loop {
+            let mut probe_byte = [0u8; 1];
+            let probe_addr = page.max(base);
+            let probe_range =
+                self.range
+                    .subrange((probe_addr - base) as usize, 1)
+                    .ok_or(Fault {
+                        address: probe_addr,
+                        access: crate::ke::seh::ACCESS_READ,
+                    })?;
+            copy_from_user(&mut probe_byte, probe_range)?;
+            if page == bot_page {
+                break;
+            }
+            page -= PAGE_SIZE as u64;
+        }
+        Ok(())
+    }
+
+    /// Write a padding-free [`IntoBytes`](crate::svc::pod::IntoBytes) value at
+    /// `offset` within the reserved user stack frame.
+    pub fn write_pod<T: crate::svc::pod::IntoBytes>(
+        &self,
+        offset: usize,
+        value: &T,
+    ) -> Result<(), Fault> {
+        let dst = self
+            .range
+            .subrange(offset, core::mem::size_of::<T>())
+            .ok_or(Fault {
+                address: self.new_sp().wrapping_add(offset as u64),
+                access: crate::ke::seh::ACCESS_WRITE,
+            })?;
+        copy_to_user(dst, value.as_bytes())
+    }
+
+    /// Copy `len` raw bytes from kernel pointer `src` to `offset` within the
+    /// reserved user stack frame.
+    ///
+    /// # Safety
+    /// `src` must be readable kernel memory for `len` bytes with no
+    /// uninitialized padding bytes exposed to user mode.
+    pub unsafe fn write_raw(&self, offset: usize, src: *const u8, len: usize) -> Result<(), Fault> {
+        if len == 0 {
+            return Ok(());
+        }
+        let dst = self.range.subrange(offset, len).ok_or(Fault {
+            address: self.new_sp().wrapping_add(offset as u64),
+            access: crate::ke::seh::ACCESS_WRITE,
+        })?;
+        // SAFETY: per caller contract; `dst` is a validated user sub-range.
+        unsafe { copy_to_user_raw(dst, src) }
+    }
+}
+
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
@@ -571,7 +661,21 @@ mod embedded_tests {
         let landed_ptr =
             UserPtr::<u64>::new(mapped + PAGE_SIZE - 8).ok_or("tail user pointer invalid")?;
         let landed = read_pod_user(landed_ptr).map_err(|_| "reading tail of mapped page failed")?;
+        let stack_writer = UserStackWriter::reserve(HIGH + 0x208, 24)
+            .ok_or("UserStackWriter::reserve failed on mapped user stack")?;
+        let stack_val: u64 = 0xCAFE_BABE_1234_5678;
+        let stack_ok = stack_writer.new_sp().is_multiple_of(16)
+            && stack_writer.probe_top_down().is_ok()
+            && stack_writer.write_pod(8, &stack_val).is_ok()
+            && UserPtr::<u64>::from_u64(stack_writer.new_sp() + 8)
+                .and_then(|p| read_pod_user(p).ok())
+                == Some(stack_val)
+            && UserStackWriter::reserve(16, 64).is_none()
+            && UserStackWriter::reserve(USER_PROBE_ADDRESS + 0x100, 32).is_none();
         unmap_pages(HIGH, 1);
+        if !stack_ok {
+            return Err("UserStackWriter alignment/write/rejection check failed");
+        }
         if UserRange::new(USER_PROBE_ADDRESS as usize, 1).is_some()
             || UserRange::new(0xFFFF_8000_0000_0000usize, 8).is_some()
         {

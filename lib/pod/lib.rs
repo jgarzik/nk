@@ -397,7 +397,7 @@ impl_from_bytes_struct!(nk_ntabi::user::RTL_USER_PROCESS_PARAMETERS {
     DefaultThreadpoolThreadMaximum: u32,
 });
 
-impl_from_bytes_struct!(nk_ntabi::seh::x64::XSAVE_FORMAT {
+impl_pod_struct!(nk_ntabi::seh::x64::XSAVE_FORMAT {
     ControlWord: u16,
     StatusWord: u16,
     TagWord: u8,
@@ -416,7 +416,7 @@ impl_from_bytes_struct!(nk_ntabi::seh::x64::XSAVE_FORMAT {
     Reserved4: [u8; 96],
 });
 
-impl_from_bytes_struct!(nk_ntabi::seh::x64::CONTEXT {
+impl_pod_struct!(nk_ntabi::seh::x64::CONTEXT {
     PHome: [u64; 6],
     ContextFlags: u32,
     MxCsr: u32,
@@ -465,7 +465,7 @@ impl_pod_struct!(nk_ntabi::seh::arm64::NEON128 {
     High: i64,
 });
 
-impl_from_bytes_struct!(nk_ntabi::seh::arm64::CONTEXT {
+impl_pod_struct!(nk_ntabi::seh::arm64::CONTEXT {
     ContextFlags: u32,
     Cpsr: u32,
     X: [u64; 29],
@@ -480,6 +480,22 @@ impl_from_bytes_struct!(nk_ntabi::seh::arm64::CONTEXT {
     Bvr: [u64; 8],
     Wcr: [u32; 2],
     Wvr: [u64; 2],
+});
+
+impl_pod_struct!(nk_ntabi::user::PS_SYSTEM_DLL_INIT_BLOCK {
+    Size: u32,
+    _pad0: u32,
+    SystemDllWowRelocation: u64,
+    SystemDllNativeRelocation: u64,
+    Wow64SharedInformation: [u64; 16],
+    RngData: u32,
+    Flags: u32,
+    MitigationOptionsMap: [u64; 3],
+    CfgBitMap: u64,
+    CfgBitMapSize: u64,
+    Wow64CfgBitMap: u64,
+    Wow64CfgBitMapSize: u64,
+    MitigationAuditOptionsMap: [u64; 3],
 });
 
 // Padding-free `Pod` structs (both `FromBytes` and `IntoBytes`):

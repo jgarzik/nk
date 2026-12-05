@@ -303,19 +303,26 @@ unsafe fn create_peb_in_attached(
     };
     let params_len = (cursor - params_va) as u32;
 
-    // SAFETY: `RTL_USER_PROCESS_PARAMETERS` is all-zero valid.
+    // SAFETY: `RTL_USER_PROCESS_PARAMETERS` is all-zero valid; assign
+    // `UNICODE_STRING` fields member-by-member so its 4-byte C alignment gap
+    // stays zeroed.
     let mut params: RTL_USER_PROCESS_PARAMETERS = unsafe { core::mem::zeroed() };
+    let copy_us = |dst: &mut UNICODE_STRING, src: UNICODE_STRING| {
+        dst.Length = src.Length;
+        dst.MaximumLength = src.MaximumLength;
+        dst.Buffer = src.Buffer;
+    };
     params.MaximumLength = params_alloc as u32;
     params.Length = params_len;
     params.Flags = RTL_USER_PROC_PARAMS_NORMALIZED;
-    params.CurrentDirectory.DosPath = cur_us;
-    params.DllPath = dll_us;
-    params.ImagePathName = img_us;
-    params.CommandLine = cmd_us;
-    params.WindowTitle = title_us;
-    params.DesktopInfo = desk_us;
-    params.ShellInfo = shell_us;
-    params.RuntimeData = rt_us;
+    copy_us(&mut params.CurrentDirectory.DosPath, cur_us);
+    copy_us(&mut params.DllPath, dll_us);
+    copy_us(&mut params.ImagePathName, img_us);
+    copy_us(&mut params.CommandLine, cmd_us);
+    copy_us(&mut params.WindowTitle, title_us);
+    copy_us(&mut params.DesktopInfo, desk_us);
+    copy_us(&mut params.ShellInfo, shell_us);
+    copy_us(&mut params.RuntimeData, rt_us);
     params.Environment = core::ptr::with_exposed_provenance_mut(env_va as usize);
     params.EnvironmentSize = env_bytes;
     if let Some(cp) = caller_params {
@@ -836,11 +843,10 @@ pub unsafe fn create_thread(
                 teb.ActivationContextStackPointer =
                     core::ptr::with_exposed_provenance_mut(act_va as usize);
                 let static_buf_va = teb_va + core::mem::offset_of!(TEB, StaticUnicodeBuffer) as u64;
-                teb.StaticUnicodeString = UNICODE_STRING {
-                    Length: 0,
-                    MaximumLength: 522,
-                    Buffer: core::ptr::with_exposed_provenance_mut(static_buf_va as usize),
-                };
+                teb.StaticUnicodeString.Length = 0;
+                teb.StaticUnicodeString.MaximumLength = 522;
+                teb.StaticUnicodeString.Buffer =
+                    core::ptr::with_exposed_provenance_mut(static_buf_va as usize);
                 teb.DeallocationStack =
                     core::ptr::with_exposed_provenance_mut(stack_reserve_lo as usize);
                 if initial_thread {
@@ -874,10 +880,10 @@ pub unsafe fn create_thread(
                 ctx.FltSave.ControlWord = 0x027F;
                 ctx.FltSave.MxCsr = 0x1F80;
                 ctx.FltSave.MxCsr_Mask = 0xFFFF;
-                mm::user::copy_to_user_raw(
-                    mm::user::UserRange::from_allocation(ctx_va, size_of::<CONTEXT>())
+                mm::user::write_pod_user(
+                    mm::user::UserPtr::<CONTEXT>::from_u64(ctx_va)
                         .ok_or(STATUS_ACCESS_VIOLATION)?,
-                    (&raw const ctx).cast::<u8>(),
+                    &ctx,
                 )
                 .map_err(|_| STATUS_ACCESS_VIOLATION)?;
 
