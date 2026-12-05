@@ -959,15 +959,10 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
             ByteCount: 0,
             ByteOffset: 0,
         };
+        let mdl_ptr = &raw mut mdl;
+        let null_ctx = core::ptr::null_mut();
         // SAFETY: `mdl` is a live stack MDL; `raising_mdl_cb` raises `CODE`.
-        let _ = unsafe {
-            crate::io::mdl::MmMapMdl(
-                &raw mut mdl,
-                0x04,
-                Some(raising_mdl_cb),
-                core::ptr::null_mut(),
-            )
-        };
+        let _ = unsafe { crate::io::mdl::MmMapMdl(mdl_ptr, 0x04, Some(raising_mdl_cb), null_ctx) };
     }
     raises(run_mm_map_mdl, 0, CODE)
         .map_err(|_| "MmMapMdl callback exception did not unwind through SEH")?;
@@ -998,11 +993,11 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
         }
         let body = crate::ob::object::create(drv_ty, 16)
             .ok_or("object::create failed for driver-created type")?;
+        // SAFETY: balances `object::create` above via `ObRef` RAII.
+        let _body_ref = unsafe { crate::ob::object::ObRef::adopt(body) };
         let proc = drv_ty.parse_procedure();
         let guard = drv_ty.procedure_guard(proc, &Guard::Nothing);
         if matches!(guard, Guard::Builtin) {
-            // SAFETY: balances `object::create` above.
-            unsafe { crate::ob::object::dereference(body) };
             return Err("driver-created ObjectType selected Guard::Builtin");
         }
         extern "C" fn run_ob_parse(ty_addr: usize) {
@@ -1010,29 +1005,24 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
             let ty = unsafe { &*(ty_addr as *const crate::ob::object::ObjectType) };
             let proc = ty.parse_procedure();
             let mut out = core::ptr::null_mut();
+            let args = (
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                0,
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut out,
+            );
+            let g = ty.procedure_guard(proc, &Guard::Nothing);
             // SAFETY: `raising_parse` raises `CODE` immediately without touching pointers.
-            let _ = unsafe {
-                proc.call(
-                    (
-                        core::ptr::null_mut(),
-                        core::ptr::null_mut(),
-                        core::ptr::null_mut(),
-                        0,
-                        0,
-                        core::ptr::null_mut(),
-                        core::ptr::null_mut(),
-                        core::ptr::null_mut(),
-                        core::ptr::null_mut(),
-                        &raw mut out,
-                    ),
-                    ty.procedure_guard(proc, &Guard::Nothing),
-                )
-            };
+            let _ = unsafe { proc.call(args, g) };
         }
-        let res = raises(run_ob_parse, core::ptr::from_ref(drv_ty).addr(), CODE);
-        // SAFETY: balances `object::create` above.
-        unsafe { crate::ob::object::dereference(body) };
-        res.map_err(|_| "driver-created ObjectType ParseProcedure did not unwind through SEH")
+        raises(run_ob_parse, core::ptr::from_ref(drv_ty).addr(), CODE)
+            .map_err(|_| "driver-created ObjectType ParseProcedure did not unwind through SEH")
     })?;
 
     // `IoCreateDriver` must use `Guard::Nothing` + unwind cleanup (not
@@ -1054,7 +1044,66 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
         };
     }
     raises(run_io_create_driver, 0, CODE)
-        .map_err(|_| "IoCreateDriver init exception did not unwind cleanly to caller __try")
+        .map_err(|_| "IoCreateDriver init exception did not unwind cleanly to caller __try")?;
+
+    // `PoDeleteThermalRequest` must free `Box<ThermalRequest>` and release its
+    // `DEVICE_OBJECT` reference even when `InterfaceDereference` raises SEH.
+    static THERMAL_REQ: core::sync::atomic::AtomicPtr<c_void> =
+        core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+    /// # Safety
+    /// Test `InterfaceDereference` callback raising `CODE` inside `__try`.
+    unsafe extern "C" fn raising_thermal_deref(_ctx: *mut c_void) {
+        clobber_and_raise(CODE as usize);
+    }
+    /// # Safety
+    /// Test `IRP_MJ_PNP` handler returning a `THERMAL_COOLING_INTERFACE`.
+    unsafe extern "C" fn thermal_pnp_dispatch(
+        _dev: *mut nk_ntabi::io::DEVICE_OBJECT,
+        irp: *mut nk_ntabi::io::IRP,
+    ) -> nk_ntabi::status::NTSTATUS {
+        let cb = (raising_thermal_deref as *const ()).cast_mut().cast();
+        // SAFETY: `irp` is a live kernel IRP created by `PoCreateThermalRequest`.
+        let sp = unsafe { &*(*irp).CurrentStackLocation };
+        let iface = sp.Parameters[2] as *mut nk_ntabi::po::THERMAL_COOLING_INTERFACE;
+        let status =
+            if sp.MinorFunction == nk_ntabi::pnp::IRP_MN_QUERY_INTERFACE && !iface.is_null() {
+                // SAFETY: `PoCreateThermalRequest` passes a writable `THERMAL_COOLING_INTERFACE`.
+                unsafe { (*iface).InterfaceDereference = cb };
+                STATUS_SUCCESS
+            } else {
+                nk_ntabi::status::STATUS_NOT_SUPPORTED
+            };
+        // SAFETY: completing our test IRP synchronously.
+        unsafe {
+            (*irp).IoStatus.Status = status;
+            crate::io::irp::IofCompleteRequest(irp, 0);
+        }
+        status
+    }
+    extern "C" fn run_delete_thermal(_: usize) {
+        let treq = THERMAL_REQ.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: `treq` came from `PoCreateThermalRequest` above.
+        unsafe { crate::po::thermal::PoDeleteThermalRequest(treq) };
+    }
+    let tdrv = super::stack::make_driver(thermal_pnp_dispatch)?;
+    // SAFETY: balances `make_driver` via `ObRef` RAII.
+    let _tdrv_ref = unsafe { crate::ob::object::ObRef::adopt(tdrv.cast()) };
+    let tdev = super::stack::make_device(tdrv, super::stack::PDO, None)?;
+    let mut treq = core::ptr::null_mut();
+    let (null_dev, null_ctx, req_out) =
+        (core::ptr::null_mut(), core::ptr::null_mut(), &raw mut treq);
+    // SAFETY: `tdev` is live; `treq` is writable.
+    let tr_st =
+        unsafe { crate::po::thermal::PoCreateThermalRequest(req_out, tdev, null_dev, null_ctx, 0) };
+    let unwind_res = if nk_ntabi::status::nt_success(tr_st) && !treq.is_null() {
+        THERMAL_REQ.store(treq, Ordering::Release);
+        raises(run_delete_thermal, 0, CODE)
+    } else {
+        Err("PoCreateThermalRequest failed")
+    };
+    // SAFETY: tear down the temporary test device (`_tdrv_ref` releases `tdrv`).
+    unsafe { crate::io::device::IoDeleteDevice(tdev) };
+    unwind_res.map_err(|_| "PoDeleteThermalRequest did not unwind cleanly to caller __try")
 }
 
 fn run(r: &mut Report, _: &BootInfo) {

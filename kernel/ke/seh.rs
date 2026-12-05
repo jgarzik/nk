@@ -234,6 +234,7 @@ unsafe extern "C" fn dispatch_many(pkt: &ManyArgs) -> usize {
 /// # Safety
 /// `routine` is the address of a function of the Windows calling
 /// convention that may be called with these arguments now.
+#[cfg_attr(feature = "unwind_audit", inline(never))]
 pub unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) -> usize {
     let slice = args.as_args();
     if matches!(guard, Guard::Builtin) {
@@ -601,6 +602,7 @@ impl<F: DriverAbi> DriverCall for DriverFn<F> {
 ///
 /// On normal return, `guards` is dropped cleanly after `work` finishes. Any NK
 /// RAII guards inside `guards` are marked SEH-covered for the duration of `work`.
+#[cfg_attr(feature = "unwind_audit", inline(never))]
 pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
     struct Slot<G, F, R> {
         guards: core::mem::ManuallyDrop<G>,
@@ -746,6 +748,7 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
 ///
 /// # Safety
 /// `undo` must be safe to call once with `context` during SEH unwind.
+#[cfg_attr(feature = "unwind_audit", inline(never))]
 pub unsafe fn with_undo<R, F: FnOnce() -> R>(
     undo: unsafe fn(*mut c_void),
     context: *mut c_void,
@@ -766,6 +769,7 @@ pub unsafe fn with_undo<R, F: FnOnce() -> R>(
 /// Run `service` as a system service made on behalf of user mode: an
 /// exception nothing inside it handles stops the system with
 /// `SYSTEM_SERVICE_EXCEPTION`, as on Windows.
+#[cfg_attr(feature = "unwind_audit", inline(never))]
 pub fn system_service<R, F: FnOnce() -> R>(service: F) -> R {
     extern "C" fn run<R, F: FnOnce() -> R>(slot: &mut (Option<F>, Option<R>)) {
         slot.1 = slot.0.take().map(|service| service());
@@ -1739,4 +1743,18 @@ unsafe extern "C" fn nk_probe_for_write(
             );
         }
     }
+}
+
+/// Analysis-only personality stub for `make unwind-audit` builds
+/// (`-C panic=unwind` on `nkkernel` to emit LLVM `__CxxFrameHandler3` FuncInfo
+/// tables). Never enabled in booted or shipped kernel images.
+#[cfg(feature = "unwind_audit")]
+#[unsafe(no_mangle)]
+pub extern "C" fn __CxxFrameHandler3(
+    _record: usize,
+    _frame: u64,
+    _context: usize,
+    _dispatcher: usize,
+) -> u32 {
+    EXCEPTION_CONTINUE_SEARCH
 }

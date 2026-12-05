@@ -7,7 +7,7 @@ CARGO ?= cargo
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 DIST := target/dist
 
-.PHONY: help dist build build-arm build-os build-os-arm check check-arm boot-fast boot-gate boot-arm boot-full run run-arm test test-arm clippy clippy-arm fmt fmt-check unsafe-check fixtures fixtures-arm ledger ledger-check ledger-check-x86 ledger-check-arm unwind-check unwind-check-arm corpus oracle soak mutants coverage gate-fast gate gate-arm gate-full clean
+.PHONY: help dist build build-arm build-os build-os-arm check check-arm boot-fast boot-gate boot-arm boot-full run run-arm test test-arm clippy clippy-arm fmt fmt-check unsafe-check fixtures fixtures-arm ledger ledger-check ledger-check-x86 ledger-check-arm unwind-check unwind-check-arm unwind-audit corpus oracle soak mutants coverage gate-fast gate gate-arm gate-full clean
 
 help:
 	@echo "NK make targets:"
@@ -25,6 +25,7 @@ help:
 	@echo "  ledger     regenerate the compatibility ledger (ledger/)"
 	@echo "  ledger-check  the committed ledger is what the last boots printed"
 	@echo "  unwind-check  x86-64 kernel code without unwind entries is on the allow-list (unwind-check-arm: arm64)"
+	@echo "  unwind-audit  analysis-only panic=unwind build verifying direct seh::call destructor hygiene"
 	@echo "  corpus     download Microsoft's inbox binaries and check their committed import lists (network)"
 	@echo "  oracle     replay the oracle scripts on real Windows (KVM; not in the gate)"
 	@echo "  soak       the whole test list, many times, on an overloaded host"
@@ -164,6 +165,13 @@ unwind-check: build build-os
 unwind-check-arm: build-arm build-os-arm
 	@tools/unwind_coverage.py aarch64
 	@tools/unwind_coverage.py --os aarch64
+
+# Analysis-only build compiling `nkkernel` with `-C panic=unwind` into an
+# isolated target directory (never booted or shipped) to audit direct
+# `ke::seh::call` callers for live Rust destructors via LLVM FuncInfo tables.
+unwind-audit:
+	RUSTC_WRAPPER=$(CURDIR)/tools/unwind_rustc_wrapper.sh $(CARGO) build --release --target $(X86) -p nkkrnl --no-default-features --features unwind_audit --target-dir target/unwind-audit
+	@tools/unwind_audit.py target/unwind-audit/$(X86)/release/nkkrnl.efi target/unwind-audit/$(X86)/release/nkkrnl.map
 
 # Downloads the binaries of fixtures/corpus.toml and checks that the
 # committed import lists, which the ledger counts, are what they import.

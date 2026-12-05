@@ -5,7 +5,6 @@
 //! map in place. See `doc/DESIGN.md`.
 
 #![no_std]
-#![no_main]
 
 extern crate alloc;
 
@@ -69,7 +68,7 @@ pub fn os_boot_active() -> bool {
 /// Called once, by nkload, with a pointer to a valid `BootInfo` in the
 /// direct map.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
+pub unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
     // SAFETY: nkload passes a valid, initialised BootInfo that nothing
     // else writes; it lives in loader-reserved memory for the whole run.
     let info: &'static BootInfo = unsafe { &*info };

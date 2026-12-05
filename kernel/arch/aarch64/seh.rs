@@ -330,6 +330,7 @@ nk_restore_context:
     collided_handler = sym crate::ke::seh::collided_handler,
 );
 
+#[cfg(not(feature = "unwind_audit"))]
 unsafe extern "C" {
     fn nk_guarded_call(
         routine: usize,
@@ -340,6 +341,22 @@ unsafe extern "C" {
         guard: *const c_void,
         allow_user: u64,
     ) -> usize;
+}
+
+#[cfg(feature = "unwind_audit")]
+unsafe extern "C-unwind" {
+    fn nk_guarded_call(
+        routine: usize,
+        a0: usize,
+        a1: usize,
+        a2: usize,
+        a3: usize,
+        guard: *const c_void,
+        allow_user: u64,
+    ) -> usize;
+}
+
+unsafe extern "C" {
     fn nk_call_handler_search(
         record: *mut EXCEPTION_RECORD,
         frame: u64,

@@ -1,0 +1,37 @@
+# Exact-equality allowlist for `tools/unwind_audit.py` (`make unwind-audit`).
+# Every non-wrapper direct caller of `ke::seh::call` / `nk_guarded_call`
+# that holds a real Rust destructor across the call must be listed here.
+# New entries fail the audit; fixed entries must be removed so this list
+# only shrinks.
+
+direct_callers = [
+    "cm::table::query_table",
+    "ex::callback::ExNotifyCallback",
+    "io::device::complete_delete",
+    "io::driver::load",
+    "io::driver::load_or_reinit_extended_service",
+    "io::zwfile::nt_control_file",
+    "ke::dpc::KeGenericCallDpc",
+    "ldr::commit_pending",
+    "ldr::rollback_transaction::X_5alloc::vec::into_iter::IntoIter::PendingInit",
+    "ob::handle::PendingHandle",
+    "ob::handle::PendingHandle::reserve_in",
+    "ob::handle::close_in",
+    "ob::handle::destroy_table",
+    "ob::handle::open_in_at",
+    "ob::open_by_name_with_state",
+    "ob::security::query_via_procedure",
+    "pnp::engine::add_drivers",
+    "pnp::notify::deliver",
+    "ps::notify::dispatch_process",
+    "ps::notify::dispatch_thread",
+    "ps::notify::notify_image_load",
+    "ps::silo::PsStartSiloMonitor",
+    "ps::silo::PsUnregisterSiloMonitor",
+    "ps::user::finalize_process_exit",
+    "ps::win32::invoke_callout",
+    "rtl::heap::RtlAllocateHeap",
+    "rtl::range::RtlFindRange",
+    "rtl::range::RtlIsRangeAvailable",
+    "svc::nt_raw::NtUnloadDriver",
+]
