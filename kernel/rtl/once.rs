@@ -13,6 +13,7 @@ use crate::ke::seh::{self, Guard};
 use crate::ke::wait;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use nk_ntabi::rtl::RTL_RUN_ONCE;
 use nk_ntabi::status::*;
 use nk_rtl::once::{self, Begin, BeginStep, CompleteResult};
 
@@ -20,9 +21,9 @@ use nk_rtl::once::{self, Begin, BeginStep, CompleteResult};
 ///
 /// # Safety
 /// `run_once` points to a live, aligned `RTL_RUN_ONCE`.
-unsafe fn word<'a>(run_once: *mut usize) -> &'a AtomicUsize {
-    // SAFETY: per the contract; other threads read and write it.
-    unsafe { AtomicUsize::from_ptr(run_once) }
+unsafe fn word<'a>(run_once: *mut RTL_RUN_ONCE) -> &'a AtomicUsize {
+    // SAFETY: per the contract; `RTL_RUN_ONCE` is `AtomicUsize`.
+    unsafe { &*run_once }
 }
 
 /// What is owed if the initialisation routine does not return: the
@@ -41,9 +42,9 @@ unsafe fn abandoned(run_once: *mut c_void) {
 ///
 /// # Safety
 /// `run_once` is writable.
-pub unsafe extern "C" fn RtlRunOnceInitialize(run_once: *mut usize) {
+pub unsafe extern "C" fn RtlRunOnceInitialize(run_once: *mut RTL_RUN_ONCE) {
     // SAFETY: per the contract.
-    unsafe { run_once.write_unaligned(once::NEW) };
+    unsafe { run_once.write_unaligned(RTL_RUN_ONCE::new(once::NEW)) };
 }
 
 /// [`RtlRunOnceExecuteOnce`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlrunonceexecuteonce):
@@ -58,7 +59,7 @@ pub unsafe extern "C" fn RtlRunOnceInitialize(run_once: *mut usize) {
 /// `run_once` points to an initialised `RTL_RUN_ONCE`; `init_fn` is an
 /// `RTL_RUN_ONCE_INIT_FN`; `context` is null or writable.
 pub unsafe extern "C" fn RtlRunOnceExecuteOnce(
-    run_once: *mut usize,
+    run_once: *mut RTL_RUN_ONCE,
     init_fn: *const c_void,
     parameter: *mut c_void,
     context: *mut *mut c_void,
@@ -131,7 +132,7 @@ const RTL_RUN_ONCE_INIT_FAILED: u32 = 0x0000_0004;
 /// # Safety
 /// `run_once` points to an initialized `RTL_RUN_ONCE`; `context` is null or writable.
 pub unsafe extern "C" fn RtlRunOnceBeginInitialize(
-    run_once: *mut usize,
+    run_once: *mut RTL_RUN_ONCE,
     flags: u32,
     context: *mut *mut c_void,
 ) -> NTSTATUS {
@@ -170,7 +171,7 @@ pub unsafe extern "C" fn RtlRunOnceBeginInitialize(
 /// # Safety
 /// `run_once` points to an `RTL_RUN_ONCE` currently in the pending state.
 pub unsafe extern "C" fn RtlRunOnceComplete(
-    run_once: *mut usize,
+    run_once: *mut RTL_RUN_ONCE,
     flags: u32,
     context: *mut c_void,
 ) -> NTSTATUS {
@@ -200,7 +201,7 @@ static RUNS: AtomicUsize = AtomicUsize::new(0);
 /// # Safety
 /// `context` is writable, as `RtlRunOnceExecuteOnce` passes it.
 unsafe extern "C" fn initialise(
-    _: *mut usize,
+    _: *mut RTL_RUN_ONCE,
     parameter: *mut c_void,
     context: *mut *mut c_void,
 ) -> u32 {
@@ -220,7 +221,7 @@ unsafe extern "C" fn initialise(
 /// gets the context it left. Returns the times it ran.
 pub fn self_test() -> Result<u32, &'static str> {
     RUNS.store(0, Ordering::Release);
-    let mut storage: usize = 0;
+    let mut storage = RTL_RUN_ONCE::new(0);
     let once = &raw mut storage;
     let mut context = core::ptr::null_mut::<c_void>();
     let routine = initialise as *const c_void;
@@ -230,16 +231,20 @@ pub fn self_test() -> Result<u32, &'static str> {
         let run = |parameter: *mut c_void, context: *mut *mut c_void| {
             RtlRunOnceExecuteOnce(once, routine, parameter, context)
         };
-        if run(number(0), &raw mut context) != STATUS_UNSUCCESSFUL || once.read() != 0 {
+        if run(number(0), &raw mut context) != STATUS_UNSUCCESSFUL
+            || (*once).load(Ordering::Relaxed) != 0
+        {
             return Err("a failed initialisation did not leave the word new");
         }
         // A context with a low bit set cannot be kept.
-        if run(number(0x1001), &raw mut context) != STATUS_INVALID_PARAMETER_2 || once.read() != 0 {
+        if run(number(0x1001), &raw mut context) != STATUS_INVALID_PARAMETER_2
+            || (*once).load(Ordering::Relaxed) != 0
+        {
             return Err("a context with a low bit set was recorded");
         }
         if run(number(0x1000), &raw mut context) != STATUS_SUCCESS
             || context != number(0x1000)
-            || once.read() != 0x1002
+            || (*once).load(Ordering::Relaxed) != 0x1002
         {
             return Err("a successful initialisation did not leave its context in the word");
         }

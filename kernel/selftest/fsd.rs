@@ -492,7 +492,7 @@ impl Stream {
             let head = &raw mut (*self.header).FilterContexts;
             (*head).Flink == head
                 && (*head).Blink == head
-                && (*self.header).PushLock == 0
+                && (*self.header).PushLock.load(Ordering::Acquire) == 0
                 && (*(*self.header).FastMutex).Count == 1
         }
     }

@@ -17,7 +17,6 @@ use crate::ob::{self, handle, object};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use nk_ke::BootOnce;
 use nk_ntabi::alpc::PORT_MESSAGE;
@@ -83,33 +82,33 @@ pub struct LogonSession {
 struct RmCallbackSlot {
     callback: usize,
     context: usize,
-    rundown: UnsafeCell<EX_RUNDOWN_REF>,
+    rundown: EX_RUNDOWN_REF,
 }
 
-// SAFETY: `callback`/`context` are immutable after construction and `rundown`
-// is coordinated atomically via `ex::rundown`.
-unsafe impl Sync for RmCallbackSlot {}
-
 impl RmCallbackSlot {
+    fn rundown_ptr(&self) -> *mut EX_RUNDOWN_REF {
+        core::ptr::from_ref(&self.rundown).cast_mut()
+    }
+
     fn new(callback: usize, context: usize) -> Arc<Self> {
         let slot = Arc::new(Self {
             callback,
             context,
-            rundown: UnsafeCell::new(0),
+            rundown: EX_RUNDOWN_REF::new(0),
         });
         // SAFETY: `slot.rundown` is at its final heap address inside `Arc`.
-        unsafe { rundown::ExInitializeRundownProtection(slot.rundown.get()) };
+        unsafe { rundown::ExInitializeRundownProtection(slot.rundown_ptr()) };
         slot
     }
 
     fn acquire(&self) -> Option<rundown::RundownGuard> {
         // SAFETY: `self.rundown` was initialized by `new`.
-        unsafe { rundown::RundownGuard::acquire(self.rundown.get()) }
+        unsafe { rundown::RundownGuard::acquire(self.rundown_ptr()) }
     }
 
     fn wait_for_release(&self) {
         // SAFETY: `self.rundown` was initialized by `new` and called at `PASSIVE_LEVEL`.
-        unsafe { rundown::ExWaitForRundownProtectionRelease(self.rundown.get()) };
+        unsafe { rundown::ExWaitForRundownProtectionRelease(self.rundown_ptr()) };
     }
 }
 

@@ -37,12 +37,12 @@ use nk_ntabi::ex::{SLIST_ENTRY, SLIST_HEADER};
 /// # Safety
 /// `header` points to a live `SLIST_HEADER`.
 unsafe fn load(header: *mut SLIST_HEADER) -> Header {
-    // SAFETY: per the contract; atomic views, since other processors
-    // swap the header meanwhile.
+    // SAFETY: per the contract; `SLIST_HEADER` fields are atomic since
+    // other processors swap the header concurrently.
     unsafe {
         Header {
-            alignment: AtomicU64::from_ptr(&raw mut (*header).Alignment).load(Ordering::Acquire),
-            region: AtomicU64::from_ptr(&raw mut (*header).Region).load(Ordering::Acquire),
+            alignment: (*header).Alignment.load(Ordering::Acquire),
+            region: (*header).Region.load(Ordering::Acquire),
         }
     }
 }
@@ -70,8 +70,8 @@ pub unsafe extern "C" fn InitializeSListHead(header: *mut SLIST_HEADER) {
     // SAFETY: per the contract.
     unsafe {
         header.write(SLIST_HEADER {
-            Alignment: 0,
-            Region: 0,
+            Alignment: AtomicU64::new(0),
+            Region: AtomicU64::new(0),
         });
     }
 }
@@ -123,7 +123,10 @@ pub unsafe extern "C" fn ExpInterlockedPushEntrySList(
                 ));
             };
             let next = next as *mut SLIST_ENTRY;
-            (&raw mut (*entry).Next).write(next);
+            // Atomic store pairs with the speculative relaxed load in
+            // `ExpInterlockedPopEntrySList`; the 16-byte CAS in `swap`
+            // publishes the link before another CPU can observe it.
+            (*entry).Next.store(next, Ordering::Relaxed);
             if swap(header, old, new) {
                 return next;
             }
@@ -154,8 +157,7 @@ pub unsafe extern "C" fn ExpInterlockedPopEntrySList(
             // top of the file. Entries are 16-byte aligned, so an atomic
             // relaxed load avoids a Rust data race if another CPU pops and
             // reuses `first` concurrently; the CAS below decides.
-            let next = core::sync::atomic::AtomicPtr::from_ptr(&raw mut (*first).Next)
-                .load(core::sync::atomic::Ordering::Relaxed);
+            let next = (*first).Next.load(Ordering::Relaxed);
             if swap(header, old, slist::pop(old, next as u64)) {
                 return first;
             }
@@ -193,7 +195,7 @@ mod embedded_tests {
 
     use super::super::stress;
     use crate::test::Slot;
-    use core::sync::atomic::AtomicU32;
+    use core::sync::atomic::{AtomicPtr, AtomicU32};
 
     /// An entry as a driver declares one: the link first, its own data
     /// after.
@@ -240,7 +242,7 @@ mod embedded_tests {
             for index in 0..ITEMS {
                 item(index).write(Item {
                     entry: SLIST_ENTRY {
-                        Next: core::ptr::null_mut(),
+                        Next: AtomicPtr::new(core::ptr::null_mut()),
                     },
                     number: index as u32 + 1,
                     visits: 0,
@@ -265,8 +267,8 @@ mod embedded_tests {
         unsafe {
             let set = |to: Header| {
                 list.write(SLIST_HEADER {
-                    Alignment: to.alignment,
-                    Region: to.region,
+                    Alignment: AtomicU64::new(to.alignment),
+                    Region: AtomicU64::new(to.region),
                 });
             };
             for wrong in [
@@ -324,12 +326,12 @@ mod embedded_tests {
             let second = if chain.is_null() {
                 chain
             } else {
-                (&raw const (*chain).Next).read()
+                (*chain).Next.load(Ordering::Relaxed)
             };
             let end = if second.is_null() {
                 second
             } else {
-                (&raw const (*second).Next).read()
+                (*second).Next.load(Ordering::Relaxed)
             };
             if (number(chain), number(second), number(end)) != (2, 1, 0) {
                 return Err("a flush did not hand back the chain, newest first");
@@ -371,12 +373,12 @@ mod embedded_tests {
                 } else {
                     let one = ExpInterlockedPopEntrySList(list);
                     if !one.is_null() {
-                        (&raw mut (*one).Next).write(core::ptr::null_mut());
+                        (*one).Next.store(core::ptr::null_mut(), Ordering::Relaxed);
                     }
                     one
                 };
                 while !taken.is_null() {
-                    let next = (&raw const (*taken).Next).read();
+                    let next = (*taken).Next.load(Ordering::Relaxed);
                     let visits = &raw mut (*taken.cast::<Item>()).visits;
                     visits.write(visits.read() + 1);
                     pops += 1;
@@ -419,7 +421,7 @@ mod embedded_tests {
                 }
                 seen |= 1 << (number(at) - 1);
                 visits += (&raw const (*at.cast::<Item>()).visits).read();
-                at = (&raw const (*at).Next).read();
+                at = (*at).Next.load(Ordering::Relaxed);
             }
             if !at.is_null() || seen != (1 << ITEMS) - 1 {
                 return Err("an entry was lost, or is on the list twice");
