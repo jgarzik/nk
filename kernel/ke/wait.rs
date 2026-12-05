@@ -170,12 +170,16 @@ unsafe fn alertable_wait_over(me: *mut thread::Thread) {
 }
 
 /// Interrupt `target` for a newly queued user-mode APC if and only if it is
-/// currently in an alertable `UserMode` wait.
+/// currently in an alertable `UserMode` wait AND still has at least one queued
+/// user-mode APC.
 ///
-/// Acquires `target`'s `ObjectLock` (`Rank::DispatcherObject` = 11) so the
-/// `MISC_FLAG_ALERTABLE` / `WAIT_MODE` check and `WaitRegister::claim` are
-/// serialized with `alertable_wait_begins` and `alertable_wait_over`. Returns
-/// whether `target` was claimed asleep and requires `thread::make_ready`.
+/// Acquires `target`'s `ObjectLock` (`Rank::DispatcherObject` = 11) and then
+/// `target`'s `apc_lock` (`Rank::Apc` = 217) in ascending lock-rank order so
+/// the `MISC_FLAG_ALERTABLE`/`WAIT_MODE` check, active user-APC queue check,
+/// `UserApcPendingAll` store, and `WaitRegister::claim` are serialized with
+/// `alertable_wait_begins`, `alertable_wait_over`, `KeRemoveQueueApc`, and
+/// `pop_user_apc`. Returns whether `target` was claimed asleep and requires
+/// `thread::make_ready`.
 ///
 /// # Safety
 /// `target` is a live `Thread`; caller holds no lock of rank `>= 11` (in
@@ -188,9 +192,7 @@ pub(super) unsafe fn interrupt_for_user_apc(target: *mut thread::Thread) -> bool
         let wait_mode = AtomicU8::from_ptr(thread::object_field::<u8>(target, WAIT_MODE))
             .load(Ordering::Acquire) as i8;
         if (flags & MISC_FLAG_ALERTABLE) != 0 && wait_mode == nk_ntabi::io::USER_MODE {
-            super::apc::set_user_pending_on(target);
-            thread::wait_register(target).claim(nk_ntabi::status::STATUS_USER_APC as u32)
-                == Some(Claimed::Asleep)
+            super::apc::claim_user_apc_wait(target) == Some(Claimed::Asleep)
         } else {
             false
         }
@@ -1441,9 +1443,48 @@ mod embedded_tests {
             let status = ZwAlertThread(nk_ntabi::ob::Handle::from_u64(opened));
             handle::close(opened);
 
+            /// Dummy normal routine so `KeInitializeApc` initializes a real `UserMode` APC.
+            ///
+            /// # Safety
+            /// Never invoked in this test; removed via `KeRemoveQueueApc`.
+            unsafe extern "C" fn dummy_user_apc(
+                _: *mut core::ffi::c_void,
+                _: *mut core::ffi::c_void,
+                _: *mut core::ffi::c_void,
+            ) {
+            }
             let me = thread::current();
             let reg = thread::wait_register(me);
+            let mut apc: nk_ntabi::ke::KAPC = core::mem::zeroed();
+            crate::ke::apc::KeInitializeApc(
+                &raw mut apc,
+                me,
+                0, // OriginalApcEnvironment
+                None,
+                None,
+                Some(dummy_user_apc),
+                nk_ntabi::io::USER_MODE,
+                core::ptr::null_mut(),
+            );
             let old = irql::raise_to(irql::DISPATCH_LEVEL);
+            // With an empty user APC queue, `interrupt_for_user_apc` must NOT
+            // claim an alertable UserMode wait or mark user APCs pending.
+            reg.begin();
+            let _ = alertable_wait_begins(me, nk_ntabi::io::USER_MODE);
+            let _ = interrupt_for_user_apc(me);
+            let empty_unclaimed = reg.status().is_none() && !crate::ke::apc::user_pending();
+            alertable_wait_over(me);
+            reg.finish();
+
+            // Queue a user APC while non-alertable, then verify `interrupt_for_user_apc`
+            // ignores KernelMode alertable and non-alertable waits, claims a UserMode
+            // alertable wait while the APC is queued, and stops claiming once removed.
+            let inserted = crate::ke::apc::KeInsertQueueApc(
+                &raw mut apc,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                0,
+            ) != 0;
             reg.begin();
             let _ = alertable_wait_begins(me, KERNEL_MODE);
             let _ = interrupt_for_user_apc(me);
@@ -1458,11 +1499,32 @@ mod embedded_tests {
             let user_alert_claimed = reg.status() == Some(nk_ntabi::status::STATUS_USER_APC as u32);
             alertable_wait_over(me);
             reg.finish();
+
+            // Remove the queued user APC and clear pending; a subsequent
+            // `interrupt_for_user_apc` (e.g. a late handoff after removal) must
+            // NOT interrupt a new alertable UserMode wait.
+            let removed = crate::ke::apc::KeRemoveQueueApc(&raw mut apc) != 0;
             drop(old);
+            let _ = crate::ke::apc::pop_user_apc();
+            let old2 = irql::raise_to(irql::DISPATCH_LEVEL);
+            reg.begin();
+            let _ = alertable_wait_begins(me, nk_ntabi::io::USER_MODE);
+            let _ = interrupt_for_user_apc(me);
+            let removed_unclaimed = reg.status().is_none() && !crate::ke::apc::user_pending();
+            alertable_wait_over(me);
+            reg.finish();
+            drop(old2);
+            // Clear pending if anything lingered before returning.
             let _ = crate::ke::apc::pop_user_apc();
             (
                 status,
-                kern_alert_unclaimed && non_alert_unclaimed && user_alert_claimed,
+                inserted
+                    && removed
+                    && empty_unclaimed
+                    && kern_alert_unclaimed
+                    && non_alert_unclaimed
+                    && user_alert_claimed
+                    && removed_unclaimed,
             )
         };
         let no_handle = ZwAlertThread(nk_ntabi::ob::Handle::NULL);

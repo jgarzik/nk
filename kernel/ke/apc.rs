@@ -116,13 +116,25 @@ pub fn user_queue_empty() -> bool {
     unsafe { empty(user_queue(me)) }
 }
 
-/// Mark user-mode APC delivery pending on `target`.
+/// Under `target`'s `apc_lock` (`Rank::Apc`), verify that `target`'s active
+/// user-mode APC queue is non-empty; if so, mark `UserApcPendingAll` and claim
+/// `target`'s wait register with `STATUS_USER_APC` before releasing `apc_lock`.
 ///
 /// # Safety
-/// `target` is a live `Thread`.
-pub(super) unsafe fn set_user_pending_on(target: *mut thread::Thread) {
-    // SAFETY: per caller contract.
-    unsafe { user_pending_slot(target) }.fetch_or(1, Ordering::Release);
+/// `target` is a live `Thread`; caller holds `target`'s `ObjectLock`
+/// (`Rank::DispatcherObject` < `Rank::Apc`) and has verified `target` is in an
+/// alertable `UserMode` wait.
+pub(super) unsafe fn claim_user_apc_wait(target: *mut thread::Thread) -> Option<nk_ke::Claimed> {
+    // SAFETY: per caller contract; `apc_lock` serializes `user_queue(target)`
+    // with `KeInsertQueueApc`, `KeRemoveQueueApc`, and `pop_user_apc`.
+    unsafe {
+        let _apc_lock = thread::apc_lock(target).lock();
+        if empty(user_queue(target)) {
+            return None;
+        }
+        user_pending_slot(target).fetch_or(1, Ordering::Release);
+        thread::wait_register(target).claim(nk_ntabi::status::STATUS_USER_APC as u32)
+    }
 }
 
 /// Mark user-mode APC delivery pending on the running thread (`KE-1`).
@@ -130,7 +142,7 @@ pub fn set_user_pending() {
     let me = thread::current();
     if !me.is_null() {
         // SAFETY: `me` is the live running thread.
-        unsafe { set_user_pending_on(me) };
+        unsafe { user_pending_slot(me) }.fetch_or(1, Ordering::Release);
     }
 }
 
