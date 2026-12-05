@@ -2068,8 +2068,10 @@ pub struct PrivilegeSetHeader {
     pub control: u32,
 }
 
-// SAFETY: two `u32` fields, zero padding, all bit patterns valid.
-unsafe impl FromBytes for PrivilegeSetHeader {}
+crate::impl_pod_struct!(PrivilegeSetHeader {
+    privilege_count: u32,
+    control: u32,
+});
 
 /// `PRIVILEGE_SET`: `(PrivilegeCount, Control)`, `[LUID_AND_ATTRIBUTES; PrivilegeCount]`.
 pub struct PrivilegeSetSpec;
@@ -2254,11 +2256,9 @@ impl<'s> UserCounted<'s, TokenGroupsSpec> {
             .as_chunks::<{ size_of::<nk_ntabi::se::SID_AND_ATTRIBUTES>() }>()
             .0
         {
-            // SAFETY: `SID_AND_ATTRIBUTES: FromBytes`; `chunk` has exact size.
-            let val = unsafe {
-                core::ptr::read_unaligned(chunk.as_ptr().cast::<nk_ntabi::se::SID_AND_ATTRIBUTES>())
-            };
-            out.push(Captured { val, rq });
+            if let Some(val) = nk_ntabi::se::SID_AND_ATTRIBUTES::read_from(chunk) {
+                out.push(Captured { val, rq });
+            }
         }
         Ok(Some(out))
     }
@@ -2285,13 +2285,9 @@ impl<'s> UserCounted<'s, TokenPrivilegesSpec> {
             .as_chunks::<{ size_of::<nk_ntabi::se::LUID_AND_ATTRIBUTES>() }>()
             .0
         {
-            // SAFETY: `LUID_AND_ATTRIBUTES: FromBytes`; `chunk` has exact size.
-            let val = unsafe {
-                core::ptr::read_unaligned(
-                    chunk.as_ptr().cast::<nk_ntabi::se::LUID_AND_ATTRIBUTES>(),
-                )
-            };
-            out.push(val);
+            if let Some(val) = nk_ntabi::se::LUID_AND_ATTRIBUTES::read_from(chunk) {
+                out.push(val);
+            }
         }
         Ok(Some(out))
     }
@@ -2327,13 +2323,9 @@ impl<'s> UserCountedInOut<'s, PrivilegeSetSpec> {
             .as_chunks::<{ size_of::<nk_ntabi::se::LUID_AND_ATTRIBUTES>() }>()
             .0
         {
-            // SAFETY: `LUID_AND_ATTRIBUTES: FromBytes`; `chunk` has exact size.
-            let val = unsafe {
-                core::ptr::read_unaligned(
-                    chunk.as_ptr().cast::<nk_ntabi::se::LUID_AND_ATTRIBUTES>(),
-                )
-            };
-            entries.push(val);
+            if let Some(val) = nk_ntabi::se::LUID_AND_ATTRIBUTES::read_from(chunk) {
+                entries.push(val);
+            }
         }
         Ok(Some((hdr, entries, out_buf)))
     }
@@ -2361,9 +2353,9 @@ impl<'s> UserCounted<'s, PsAttrListSpec> {
         };
         for i in 0..count {
             let off = i * size_of::<A>();
-            // SAFETY: `A: FromBytes`; `off + size_of::<A>() <= tail.len()`.
-            let val = unsafe { core::ptr::read_unaligned(tail.as_ptr().add(off).cast::<A>()) };
-            out.push(Captured { val, rq });
+            if let Some(val) = A::read_from_prefix(&tail[off..]) {
+                out.push(Captured { val, rq });
+            }
         }
         Ok(Some(out))
     }

@@ -53,6 +53,7 @@ mod whea;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use nk_bootinfo::BootInfo;
+pub(crate) use nk_pod::impl_pod_struct;
 
 /// True when the kernel is running in OS boot mode (`--no-default-features` or
 /// `boot=os` on the kernel command line), rather than the boot self-test runner.

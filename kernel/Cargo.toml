@@ -34,6 +34,7 @@ nk-mm = { path = "../lib/mm" }
 nk-nls = { path = "../lib/nls" }
 nk-ntabi = { path = "../lib/ntabi" }
 nk-pnp = { path = "../lib/pnp" }
+nk-pod = { path = "../lib/pod" }
 nk-ob = { path = "../lib/ob" }
 nk-oracle = { path = "../lib/oracle", optional = true }
 nk-pe = { path = "../lib/pe" }

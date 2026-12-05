@@ -266,10 +266,10 @@ kernel/se/sid.rs
 kernel/se/token.rs
 kernel/svc/capture.rs
 kernel/svc/mod.rs
-kernel/svc/pod.rs
 kernel/svc/shadow.rs
 kernel/tm/mod.rs
 kernel/whea/mod.rs
 lib/ke/lib.rs
 lib/mm/heap.rs
 lib/ob/descriptors.rs
+lib/pod/lib.rs

@@ -39,8 +39,7 @@ fn read_pod_at<T: FromBytes>(bytes: &[u8], off: usize) -> Result<T, NTSTATUS> {
         .checked_add(core::mem::size_of::<T>())
         .ok_or(STATUS_ACCESS_VIOLATION)?;
     let slice = bytes.get(off..end).ok_or(STATUS_ACCESS_VIOLATION)?;
-    // SAFETY: `T: FromBytes` and `slice.len() == size_of::<T>()`.
-    Ok(unsafe { core::ptr::read_unaligned(slice.as_ptr().cast::<T>()) })
+    T::read_from(slice).ok_or(STATUS_ACCESS_VIOLATION)
 }
 
 /// Capture optional send-side `ALPC_MESSAGE_ATTRIBUTES` (view, handle, context,
@@ -158,9 +157,8 @@ pub(super) fn capture_send_attrs<'s>(
                 let arr_bytes =
                     unsafe { rq.nested_in_buf(h.Handle.cast(), count * STRIDE) }.capture_all()?;
                 for chunk in arr_bytes.as_chunks::<STRIDE>().0 {
-                    // SAFETY: `ALPC_HANDLE_ATTR32: FromBytes`; `chunk` has exact size `STRIDE`.
-                    let entry = unsafe {
-                        core::ptr::read_unaligned(chunk.as_ptr().cast::<ALPC_HANDLE_ATTR32>())
+                    let Some(entry) = ALPC_HANDLE_ATTR32::read_from(chunk) else {
+                        continue;
                     };
                     if entry.Handle == 0 {
                         continue;
