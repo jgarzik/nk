@@ -37,7 +37,7 @@ use object::ObRef;
 /// An object as the namespace holds it: `(body, owns_ref)`.
 ///
 /// `owns_ref` is `true` for namespace entries that hold a counted reference on
-/// `body` (`insert_named_as`, `create_event_with_sd_as`, `create_link_as`,
+/// `body` (`insert_named_ref`, `create_event_with_sd_as`, `create_link_as`,
 /// `insert_link`), and `false` for borrowed entries (`ob::insert`, `ob::insert_alias`).
 #[derive(Clone, Copy)]
 struct Entry(*mut u8, bool);
@@ -1182,11 +1182,10 @@ pub fn create_directory_with_sd(
     )
 }
 
-/// Like [`create_directory_with_sd`], enforcing `OBJ_PERMANENT` privilege and
-/// parent `DIRECTORY_CREATE_SUBDIRECTORY` / `DIRECTORY_TRAVERSE` checks for
-/// `UserMode` callers (`SEC-3`).
 /// Create a directory object and return a typed [`ObRef`] (name-pinned when
-/// `open_if` matched an existing entry).
+/// `open_if` matched an existing entry), enforcing `OBJ_PERMANENT` privilege
+/// and parent `DIRECTORY_CREATE_SUBDIRECTORY` / `DIRECTORY_TRAVERSE` checks for
+/// `UserMode` callers.
 pub(super) fn create_directory_with_sd_ref(
     start: Option<*mut u8>,
     path: &[u16],
@@ -1269,6 +1268,9 @@ pub(super) fn create_directory_with_sd_ref(
     }
 }
 
+/// Like [`create_directory_with_sd`], enforcing `OBJ_PERMANENT` privilege and
+/// parent `DIRECTORY_CREATE_SUBDIRECTORY` / `DIRECTORY_TRAVERSE` checks for
+/// `UserMode` callers.
 pub fn create_directory_with_sd_as(
     start: Option<*mut u8>,
     path: &[u16],
@@ -1340,7 +1342,7 @@ impl<T: object::TypedBody> Inserted<T> {
     }
 }
 
-/// Safe typed wrapper around [`insert_named_as`].
+/// Safe typed wrapper around [`insert_named_ref`].
 ///
 /// Inserts `obj` into the object namespace (checking `T::TYPE` on `OBJ_OPENIF`
 /// collisions) and returns [`Inserted::Created`] or [`Inserted::Existing`].
@@ -1492,10 +1494,9 @@ pub fn create_event_with_sd(
     )
 }
 
-/// Like [`create_event_with_sd`], enforcing `SeCreatePermanentPrivilege` and
-/// parent directory DACL checks when `mode == UserMode` (`SEC-3`).
 /// Create an event object and return a typed [`ObRef`] (name-pinned when
-/// `open_if` matched an existing entry).
+/// `open_if` matched an existing entry), enforcing `SeCreatePermanentPrivilege`
+/// and parent directory DACL checks when `mode == UserMode`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn create_event_with_sd_ref(
     start: Option<*mut u8>,
@@ -1579,6 +1580,8 @@ pub(super) fn create_event_with_sd_ref(
     }
 }
 
+/// Like [`create_event_with_sd`], enforcing `SeCreatePermanentPrivilege` and
+/// parent directory DACL checks when `mode == UserMode`.
 #[allow(clippy::too_many_arguments)]
 pub fn create_event_with_sd_as(
     start: Option<*mut u8>,
