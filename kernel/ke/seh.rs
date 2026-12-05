@@ -130,16 +130,71 @@ pub unsafe fn call(routine: usize, args: [usize; 4], guard: &Guard) -> usize {
     }
 }
 
-/// Opaque wrapper around an optional driver-supplied function pointer (`F`)
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Sealed trait implemented exclusively for C-ABI function pointers
+/// (`extern "C" fn(...) -> R` and `unsafe extern "C" fn(...) -> R`), so
+/// [`DriverFn`] cannot be instantiated with non-function types.
+pub trait DriverSig: sealed::Sealed + Copy {
+    /// Convert this non-null function pointer into its raw code address.
+    fn into_addr(self) -> usize;
+}
+
+macro_rules! impl_driver_sig {
+    ($($A:ident),*) => {
+        impl<R, $($A),*> sealed::Sealed for extern "C" fn($($A),*) -> R {}
+        impl<R, $($A),*> DriverSig for extern "C" fn($($A),*) -> R {
+            #[inline(always)]
+            fn into_addr(self) -> usize {
+                (self as *const ()).addr()
+            }
+        }
+        impl<R, $($A),*> sealed::Sealed for unsafe extern "C" fn($($A),*) -> R {}
+        impl<R, $($A),*> DriverSig for unsafe extern "C" fn($($A),*) -> R {
+            #[inline(always)]
+            fn into_addr(self) -> usize {
+                (self as *const ()).addr()
+            }
+        }
+        impl<R, $($A),*> sealed::Sealed for extern "system" fn($($A),*) -> R {}
+        impl<R, $($A),*> DriverSig for extern "system" fn($($A),*) -> R {
+            #[inline(always)]
+            fn into_addr(self) -> usize {
+                (self as *const ()).addr()
+            }
+        }
+        impl<R, $($A),*> sealed::Sealed for unsafe extern "system" fn($($A),*) -> R {}
+        impl<R, $($A),*> DriverSig for unsafe extern "system" fn($($A),*) -> R {
+            #[inline(always)]
+            fn into_addr(self) -> usize {
+                (self as *const ()).addr()
+            }
+        }
+    };
+}
+
+impl_driver_sig!();
+impl_driver_sig!(A0);
+impl_driver_sig!(A0, A1);
+impl_driver_sig!(A0, A1, A2);
+impl_driver_sig!(A0, A1, A2, A3);
+impl_driver_sig!(A0, A1, A2, A3, A4);
+impl_driver_sig!(A0, A1, A2, A3, A4, A5);
+impl_driver_sig!(A0, A1, A2, A3, A4, A5, A6);
+impl_driver_sig!(A0, A1, A2, A3, A4, A5, A6, A7);
+
+/// Opaque wrapper around an optional driver-supplied C-ABI function pointer (`F`)
 /// that cannot be called directly — only routed through [`call`].
 ///
 /// ABI-identical (`#[repr(transparent)]`) to `Option<F>` (a nullable C function
 /// pointer in WDK structs).
 #[repr(transparent)]
 #[derive(Clone, Copy)]
-pub struct DriverFn<F: Copy>(Option<F>);
+pub struct DriverFn<F: DriverSig>(Option<F>);
 
-impl<F: Copy> DriverFn<F> {
+impl<F: DriverSig> DriverFn<F> {
     /// Wrap an optional driver function pointer.
     #[inline(always)]
     pub const fn new(f: Option<F>) -> Self {
@@ -149,11 +204,7 @@ impl<F: Copy> DriverFn<F> {
     /// Extract the raw function address, or `None` if null.
     #[inline(always)]
     pub fn addr(self) -> Option<usize> {
-        const { assert!(core::mem::size_of::<Option<F>>() == core::mem::size_of::<usize>()) };
-        // SAFETY: `Option<F>` for any `fn` pointer uses null-pointer optimization and
-        // has identical size and representation to `usize`.
-        let raw: usize = unsafe { core::mem::transmute_copy(&self.0) };
-        (raw != 0).then_some(raw)
+        self.0.map(DriverSig::into_addr)
     }
 
     /// Invoke this driver function through [`call`] with up to four arguments.
