@@ -2400,7 +2400,13 @@ pub unsafe extern "C" fn ObCreateObject(
     }
     // SAFETY: per the contract.
     let oa = match unsafe {
-        crate::svc::capture::capture_object_attributes(object_attributes, probe_mode)
+        crate::svc::capture::UserIn::new(
+            object_attributes,
+            &crate::svc::capture::Requestor::from_mode(
+                crate::svc::capture::PreviousMode::from_raw(probe_mode),
+            ),
+        )
+        .capture_oa()
     } {
         Ok(oa) => oa,
         Err(st) => return st,

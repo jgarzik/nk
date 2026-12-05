@@ -111,8 +111,8 @@ static NOTIFICATIONS: PushLock<Vec<(usize, u64)>> =
 /// (`SET_OBJECT_PROPERTY`, `DELETE_DEVICE_KEY`, `QUERY_REMOVE`, `DEVICE_ACTION`,
 /// or software-key creation): kernel mode, `SYSTEM`, `Administrators`, or
 /// enabled `SeLoadDriverPrivilege`.
-fn caller_can_mutate(mode: i8) -> bool {
-    if !capture::is_user(mode) {
+fn caller_can_mutate(rq: &capture::Requestor<'_>) -> bool {
+    if !rq.is_user() {
         return true;
     }
     let Some(tok) = crate::se::token::snapshot_current_effective() else {
@@ -134,22 +134,17 @@ fn valid_driver_subkey(drv: &str) -> bool {
     ids::guid_from_text(guid).is_some() && idx.len() == 4 && idx.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Caller-provided output buffer and requestor mode (`IRP.RequestorMode`),
+/// Caller-provided output buffer and requestor context (`IRP.RequestorMode`),
 /// threaded through every `DeviceApi` helper so both user-mode and kernel-mode
 /// IOCTL callers are copied with the right `PreviousMode`.
-#[derive(Clone, Copy)]
-struct Caller {
-    out: *mut u8,
+struct Caller<'s> {
+    out: capture::UserOutBuf<'s>,
     out_len: u32,
-    mode: i8,
+    rq: &'s capture::Requestor<'s>,
 }
 
-impl Caller {
-    fn copy_in_bytes(self, src: *const u8, len: usize, max: usize) -> Result<Vec<u8>, NTSTATUS> {
-        copy_in_bytes(src, len, max, self.mode)
-    }
-
-    fn copy_wide(self, ptr: u64, byte_len: u32) -> Result<Option<String>, NTSTATUS> {
+impl<'s> Caller<'s> {
+    fn copy_wide(&self, ptr: u64, byte_len: u32) -> Result<Option<String>, NTSTATUS> {
         if ptr == 0 || byte_len == 0 {
             return Ok(None);
         }
@@ -157,10 +152,10 @@ impl Caller {
         if !(2..=4096).contains(&len) || (len & 1) != 0 {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let mut raw = crate::rt::try_zeroed_bytes(len)?;
         let src = core::ptr::with_exposed_provenance::<u8>(ptr as usize);
-        // SAFETY: fault-protected read of UTF-16LE caller string.
-        unsafe { capture::copy_from_caller(&mut raw, src, self.mode)? };
+        // SAFETY: fault-protected read of UTF-16LE caller string from the
+        // single-fetched IOCTL input block under `self.rq`.
+        let raw = unsafe { self.rq.nested_in_buf(src, len) }.capture_all()?;
         let mut units: Vec<u16> = raw
             .as_chunks::<2>()
             .0
@@ -176,21 +171,20 @@ impl Caller {
         Ok(Some(String::from_utf16_lossy(&units)))
     }
 
-    fn write_basic(self, status: NTSTATUS) -> (NTSTATUS, usize) {
+    fn write_basic(mut self, status: NTSTATUS) -> (NTSTATUS, usize) {
         if self.out.is_null() || self.out_len < 8 {
             return (STATUS_BUFFER_TOO_SMALL, 0);
         }
         let mut hdr = [0u8; 8];
         hdr[0..4].copy_from_slice(&8u32.to_le_bytes());
         hdr[4..8].copy_from_slice(&(status as u32).to_le_bytes());
-        // SAFETY: fault-protected write to caller output buffer.
-        if unsafe { capture::copy_to_caller(self.out, &hdr, self.mode) }.is_err() {
+        if self.out.copy_from_slice(&hdr).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
         }
         (STATUS_SUCCESS, 8)
     }
 
-    fn write_depth(self, status: NTSTATUS, depth: u32) -> (NTSTATUS, usize) {
+    fn write_depth(mut self, status: NTSTATUS, depth: u32) -> (NTSTATUS, usize) {
         if self.out.is_null() || self.out_len < 12 {
             return (STATUS_BUFFER_TOO_SMALL, 0);
         }
@@ -198,14 +192,13 @@ impl Caller {
         hdr[0..4].copy_from_slice(&12u32.to_le_bytes());
         hdr[4..8].copy_from_slice(&(status as u32).to_le_bytes());
         hdr[8..12].copy_from_slice(&depth.to_le_bytes());
-        // SAFETY: fault-protected write to caller output buffer.
-        if unsafe { capture::copy_to_caller(self.out, &hdr, self.mode) }.is_err() {
+        if self.out.copy_from_slice(&hdr).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
         }
         (STATUS_SUCCESS, 12)
     }
 
-    fn write_handle(self, status: NTSTATUS, handle: u64) -> (NTSTATUS, usize) {
+    fn write_handle(mut self, status: NTSTATUS, handle: u64) -> (NTSTATUS, usize) {
         if self.out.is_null() || self.out_len < 16 {
             return (STATUS_BUFFER_TOO_SMALL, 0);
         }
@@ -213,15 +206,14 @@ impl Caller {
         hdr[0..4].copy_from_slice(&16u32.to_le_bytes());
         hdr[4..8].copy_from_slice(&(status as u32).to_le_bytes());
         hdr[8..16].copy_from_slice(&handle.to_le_bytes());
-        // SAFETY: fault-protected write to caller output buffer.
-        if unsafe { capture::copy_to_caller(self.out, &hdr, self.mode) }.is_err() {
+        if self.out.copy_from_slice(&hdr).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
         }
         (STATUS_SUCCESS, 16)
     }
 
     fn write_status(
-        self,
+        mut self,
         status: NTSTATUS,
         dev_status: u32,
         problem: u32,
@@ -236,14 +228,13 @@ impl Caller {
         hdr[8..12].copy_from_slice(&dev_status.to_le_bytes());
         hdr[12..16].copy_from_slice(&problem.to_le_bytes());
         hdr[16..20].copy_from_slice(&(problem_status as u32).to_le_bytes());
-        // SAFETY: fault-protected write to caller output buffer.
-        if unsafe { capture::copy_to_caller(self.out, &hdr, self.mode) }.is_err() {
+        if self.out.copy_from_slice(&hdr).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
         }
         (STATUS_SUCCESS, 20)
     }
 
-    fn write_buffer(self, status: NTSTATUS, kind: u32, data: &[u8]) -> (NTSTATUS, usize) {
+    fn write_buffer(mut self, status: NTSTATUS, kind: u32, data: &[u8]) -> (NTSTATUS, usize) {
         if self.out.is_null() || self.out_len < 20 {
             return (STATUS_BUFFER_TOO_SMALL, 0);
         }
@@ -253,8 +244,7 @@ impl Caller {
             hdr[4..8].copy_from_slice(&(status as u32).to_le_bytes());
             hdr[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
             hdr[12..16].copy_from_slice(&kind.to_le_bytes());
-            // SAFETY: fault-protected write to caller output buffer.
-            if unsafe { capture::copy_to_caller(self.out, &hdr, self.mode) }.is_err() {
+            if self.out.copy_from_slice(&hdr).is_err() {
                 return (STATUS_INVALID_PARAMETER, 0);
             }
             return (STATUS_SUCCESS, 20);
@@ -266,8 +256,7 @@ impl Caller {
             hdr[4..8].copy_from_slice(&(STATUS_BUFFER_TOO_SMALL as u32).to_le_bytes());
             hdr[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
             hdr[12..16].copy_from_slice(&kind.to_le_bytes());
-            // SAFETY: fault-protected write to caller output buffer.
-            if unsafe { capture::copy_to_caller(self.out, &hdr, self.mode) }.is_err() {
+            if self.out.copy_from_slice(&hdr).is_err() {
                 return (STATUS_INVALID_PARAMETER, 0);
             }
             return (STATUS_SUCCESS, 20);
@@ -277,21 +266,16 @@ impl Caller {
         hdr[4..8].copy_from_slice(&(STATUS_SUCCESS as u32).to_le_bytes());
         hdr[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
         hdr[12..16].copy_from_slice(&kind.to_le_bytes());
-        // SAFETY: fault-protected writes within caller's `[self.out, self.out + self.out_len)`.
-        unsafe {
-            if capture::copy_to_caller(self.out, &hdr, self.mode).is_err() {
-                return (STATUS_INVALID_PARAMETER, 0);
-            }
-            if !data.is_empty()
-                && capture::copy_to_caller(self.out.add(16), data, self.mode).is_err()
-            {
-                return (STATUS_INVALID_PARAMETER, 0);
-            }
+        if self.out.copy_from_slice(&hdr).is_err() {
+            return (STATUS_INVALID_PARAMETER, 0);
+        }
+        if !data.is_empty() && self.out.write_slice_at(16, data).is_err() {
+            return (STATUS_INVALID_PARAMETER, 0);
         }
         (STATUS_SUCCESS, 20 + data.len())
     }
 
-    fn write_query_remove(self, status: NTSTATUS, veto_type: u32) -> (NTSTATUS, usize) {
+    fn write_query_remove(mut self, status: NTSTATUS, veto_type: u32) -> (NTSTATUS, usize) {
         if self.out.is_null() || self.out_len < 20 {
             return (STATUS_BUFFER_TOO_SMALL, 0);
         }
@@ -299,8 +283,7 @@ impl Caller {
         hdr[0..4].copy_from_slice(&20u32.to_le_bytes());
         hdr[4..8].copy_from_slice(&(status as u32).to_le_bytes());
         hdr[8..12].copy_from_slice(&veto_type.to_le_bytes());
-        // SAFETY: fault-protected write to caller output buffer.
-        if unsafe { capture::copy_to_caller(self.out, &hdr, self.mode) }.is_err() {
+        if self.out.copy_from_slice(&hdr).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
         }
         (STATUS_SUCCESS, 20)
@@ -311,16 +294,17 @@ fn open_and_write_handle(
     full_path: &str,
     desired_access: u32,
     create: bool,
-    caller: Caller,
+    caller: Caller<'_>,
 ) -> (NTSTATUS, usize) {
     if caller.out.is_null() || caller.out_len < 16 {
         return (STATUS_BUFFER_TOO_SMALL, 0);
     }
+    let rq = caller.rq;
     match crate::cm::open_for_caller(full_path, desired_access, create) {
         Ok(h) => {
             let res = caller.write_handle(STATUS_SUCCESS, h);
             if !nt_success(res.0) {
-                let _ = crate::ob::handle::close_for(h, capture::handle_mode(caller.mode));
+                let _ = crate::ob::handle::close_for(h, rq.handle_mode());
             }
             res
         }
@@ -338,16 +322,6 @@ fn u64_at(buf: &[u8], off: usize) -> u64 {
     buf.get(off..off + 8)
         .and_then(|s| s.try_into().ok())
         .map_or(0, u64::from_le_bytes)
-}
-
-fn copy_in_bytes(src: *const u8, len: usize, max: usize, mode: i8) -> Result<Vec<u8>, NTSTATUS> {
-    if src.is_null() || len == 0 || len > max {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let mut out = crate::rt::try_zeroed_bytes(len)?;
-    // SAFETY: fault-protected copy from caller address space.
-    unsafe { capture::copy_from_caller(&mut out, src, mode)? };
-    Ok(out)
 }
 
 fn encode_multi_sz(items: &[String]) -> Vec<u8> {
@@ -429,7 +403,7 @@ fn node_status_and_problem(found: &Node) -> (u32, u32) {
     }
 }
 
-fn handle_get_device_id_list(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_get_device_id_list(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 24 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
@@ -479,7 +453,7 @@ fn handle_get_device_id_list(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize)
     caller.write_buffer(STATUS_SUCCESS, 0, &data)
 }
 
-fn handle_get_device_interface_list(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_get_device_interface_list(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 40 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
@@ -508,7 +482,7 @@ fn handle_get_device_interface_list(in_buf: &[u8], caller: Caller) -> (NTSTATUS,
     caller.write_buffer(STATUS_SUCCESS, 0, &data)
 }
 
-fn handle_enumerate_subkeys(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_enumerate_subkeys(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 20 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
@@ -529,7 +503,7 @@ fn handle_enumerate_subkeys(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) 
     }
 }
 
-fn handle_get_object_list(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_get_object_list(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 40 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
@@ -561,7 +535,7 @@ fn handle_get_object_list(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
     caller.write_buffer(STATUS_SUCCESS, 0, &data)
 }
 
-fn handle_validate_device(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_validate_device(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 36 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
@@ -580,7 +554,7 @@ fn handle_validate_device(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
     caller.write_basic(st)
 }
 
-fn handle_get_device_status(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_get_device_status(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 36 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
@@ -596,7 +570,7 @@ fn handle_get_device_status(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) 
     caller.write_status(STATUS_SUCCESS, dev_status, problem, 0)
 }
 
-fn handle_get_device_depth(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_get_device_depth(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 36 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
@@ -611,11 +585,11 @@ fn handle_get_device_depth(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
     caller.write_depth(STATUS_SUCCESS, found.level)
 }
 
-fn handle_query_remove(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_query_remove(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 36 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
-    if !caller_can_mutate(caller.mode) {
+    if !caller_can_mutate(caller.rq) {
         return caller.write_query_remove(nk_ntabi::status::STATUS_ACCESS_DENIED, 0);
     }
     let id = match caller.copy_wide(u64_at(in_buf, 16), u32_at(in_buf, 24)) {
@@ -633,11 +607,11 @@ fn handle_query_remove(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
     caller.write_query_remove(st, veto)
 }
 
-fn handle_device_action(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_device_action(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 36 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
-    if !caller_can_mutate(caller.mode) {
+    if !caller_can_mutate(caller.rq) {
         return caller.write_basic(nk_ntabi::status::STATUS_ACCESS_DENIED);
     }
     let id = match caller.copy_wide(u64_at(in_buf, 16), u32_at(in_buf, 24)) {
@@ -652,7 +626,7 @@ fn handle_device_action(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
     caller.write_basic(STATUS_SUCCESS)
 }
 
-fn handle_get_related(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_get_related(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 36 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
@@ -730,7 +704,7 @@ fn device_reg_property(found: &Node, prop: u32) -> Option<(u32, Vec<u8>)> {
     }
 }
 
-fn handle_get_registry_property(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_get_registry_property(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 56 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
@@ -749,7 +723,7 @@ fn handle_get_registry_property(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usi
     }
 }
 
-fn handle_get_object_property_keys(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_get_object_property_keys(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 36 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
@@ -973,7 +947,7 @@ fn driver_device_id_property(id: &str, key: &DEVPROPKEY) -> Option<(u32, Vec<u8>
     None
 }
 
-fn handle_get_object_property(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_get_object_property(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 48 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
@@ -1031,11 +1005,11 @@ fn device_category_enum_value(pid: u32) -> Option<(&'static str, u32)> {
     }
 }
 
-fn handle_set_object_property(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_set_object_property(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 68 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
-    if !caller_can_mutate(caller.mode) {
+    if !caller_can_mutate(caller.rq) {
         return caller.write_basic(nk_ntabi::status::STATUS_ACCESS_DENIED);
     }
     let obj_type = u32_at(in_buf, 8);
@@ -1055,12 +1029,19 @@ fn handle_set_object_property(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize
 
     let data = if prop_type == 0 || data_len == 0 {
         Vec::new()
+    } else if data_ptr == 0 || (data_len as usize) > 64 * 1024 {
+        return (STATUS_INVALID_PARAMETER, 0);
     } else {
-        match caller.copy_in_bytes(
-            core::ptr::with_exposed_provenance(data_ptr as usize),
-            data_len as usize,
-            64 * 1024,
-        ) {
+        // SAFETY: nested property value buffer extracted from the single-fetched
+        // IOCTL input block; probed/fault-copied for `UserMode`.
+        match unsafe {
+            caller.rq.nested_in_buf(
+                core::ptr::with_exposed_provenance(data_ptr as usize),
+                data_len as usize,
+            )
+        }
+        .capture_all()
+        {
             Ok(b) => b,
             Err(st) => return (st, 0),
         }
@@ -1176,7 +1157,7 @@ fn allocate_driver_subkey(enum_path: &str) -> Result<String, NTSTATUS> {
     Err(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)
 }
 
-fn handle_open_device_key(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_open_device_key(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 44 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
@@ -1202,7 +1183,7 @@ fn handle_open_device_key(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
                 return caller.write_handle(nk_ntabi::status::STATUS_OBJECT_NAME_NOT_FOUND, 0);
             }
             None if create => {
-                if !caller_can_mutate(caller.mode) {
+                if !caller_can_mutate(caller.rq) {
                     return caller.write_handle(nk_ntabi::status::STATUS_ACCESS_DENIED, 0);
                 }
                 match allocate_driver_subkey(&enum_path) {
@@ -1221,11 +1202,11 @@ fn handle_open_device_key(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
     open_and_write_handle(&full_path, desired_access, create, caller)
 }
 
-fn handle_delete_device_key(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_delete_device_key(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 36 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
-    if !caller_can_mutate(caller.mode) {
+    if !caller_can_mutate(caller.rq) {
         return caller.write_basic(nk_ntabi::status::STATUS_ACCESS_DENIED);
     }
     let flags = u32_at(in_buf, 4);
@@ -1261,7 +1242,7 @@ fn handle_delete_device_key(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) 
     caller.write_basic(st)
 }
 
-fn handle_open_class_key(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_open_class_key(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 44 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
@@ -1278,7 +1259,7 @@ fn handle_open_class_key(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
     open_and_write_handle(&full_path, desired_access, create, caller)
 }
 
-fn handle_open_object_key(in_buf: &[u8], caller: Caller) -> (NTSTATUS, usize) {
+fn handle_open_object_key(in_buf: &[u8], caller: Caller<'_>) -> (NTSTATUS, usize) {
     if in_buf.len() < 44 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
@@ -1415,12 +1396,26 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
         | IOCTL_CM_OPEN_CLASS_KEY
         | IOCTL_CM_OPEN_OBJECT_KEY
         | IOCTL_CM_GET_OBJECT_LIST => {
+            // SAFETY: `mode` comes from `IRP.RequestorMode`.
+            let rq =
+                unsafe { capture::Requestor::from_mode(capture::PreviousMode::from_raw(mode)) };
+            // SAFETY: `user_out` / `out_len` satisfy the IOCTL `METHOD_NEITHER`
+            // output buffer contract for `rq`.
+            let out_buf =
+                unsafe { capture::UserOutBuf::new_result(user_out, Ok(out_len as usize), &rq) };
             let caller = Caller {
-                out: user_out,
+                out: out_buf,
                 out_len,
-                mode,
+                rq: &rq,
             };
-            match caller.copy_in_bytes(type3_in, in_len as usize, 256) {
+            let in_res = if type3_in.is_null() || in_len == 0 || (in_len as usize) > 256 {
+                Err(STATUS_INVALID_PARAMETER)
+            } else {
+                // SAFETY: `type3_in` / `in_len` satisfy the IOCTL contract for `rq`.
+                unsafe { capture::UserInBuf::new_result(type3_in, Ok(in_len as usize), &rq) }
+                    .capture_all()
+            };
+            match in_res {
                 Err(st) => (st, 0),
                 Ok(in_buf) => match code {
                     IOCTL_CM_GET_DEVICE_ID_LIST => handle_get_device_id_list(&in_buf, caller),

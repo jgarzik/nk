@@ -13,7 +13,7 @@ use crate::ke::thread;
 use crate::ob::{handle, object};
 use crate::ps::process;
 use crate::svc::capture::{
-    self, Requestor, UserIn, UserInBuf, UserInOut, UserInOutBuf, UserOut, UserOutBuf, UserVa,
+    Requestor, UserIn, UserInBuf, UserInOut, UserInOutBuf, UserOut, UserOutBuf, UserVa,
 };
 use core::ffi::c_void;
 use nk_mm::protect::{
@@ -2225,8 +2225,7 @@ pub(crate) fn write_virtual_memory(
     {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    let (src_ptr, src_avail) = buffer.into_raw_parts()?;
-    if rq.is_user() && !crate::mm::user::in_range(src_ptr.addr(), number_of_bytes_to_write) {
+    if rq.is_user() && !crate::mm::user::in_range(buffer.addr(), number_of_bytes_to_write) {
         return Err(STATUS_ACCESS_VIOLATION);
     }
 
@@ -2244,22 +2243,9 @@ pub(crate) fn write_virtual_memory(
             status = STATUS_PARTIAL_COPY;
             break;
         };
-        let copy_res =
-            if src_ptr.is_null() || copied.checked_add(chunk).is_none_or(|e| e > src_avail) {
-                Err(STATUS_ACCESS_VIOLATION)
-            } else {
-                // SAFETY: `_pin` pins `pa` in the PFN database for the duration of this copy;
-                // raw pointer copy avoids forming `&mut [u8]` over a foreign user-mapped frame;
-                // `[copied, copied + chunk)` is within `[0, src_avail)` and `src_ptr` is non-null.
-                unsafe {
-                    capture::copy_from_caller_raw(
-                        phys_to_virt(pa),
-                        src_ptr.wrapping_add(copied),
-                        chunk,
-                        rq.mode(),
-                    )
-                }
-            };
+        // SAFETY: `_pin` pins `pa` in the PFN database for the duration of this copy;
+        // raw pointer copy avoids forming `&mut [u8]` over a foreign user-mapped frame.
+        let copy_res = unsafe { buffer.copy_to_raw_at(copied, phys_to_virt(pa), chunk) };
         drop(_pin);
         if copy_res.is_err() {
             status = STATUS_ACCESS_VIOLATION;

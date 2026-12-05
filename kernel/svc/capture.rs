@@ -214,7 +214,12 @@ fn map_probe(err: ProbeError) -> NTSTATUS {
 }
 
 /// Probe `[addr, addr + len)` for reading by `mode`.
-pub fn probe_read(addr: usize, len: usize, align: usize, mode: i8) -> Result<(), NTSTATUS> {
+pub(in crate::svc) fn probe_read(
+    addr: usize,
+    len: usize,
+    align: usize,
+    mode: i8,
+) -> Result<(), NTSTATUS> {
     if !is_user(mode) {
         if len > 0 && addr == 0 {
             return Err(STATUS_ACCESS_VIOLATION);
@@ -231,7 +236,12 @@ pub fn probe_read(addr: usize, len: usize, align: usize, mode: i8) -> Result<(),
 
 /// Probe `[addr, addr + len)` for writing by `mode`, touching each page on
 /// `UserMode` as Windows' `ProbeForWrite` does.
-pub fn probe_write(addr: usize, len: usize, align: usize, mode: i8) -> Result<(), NTSTATUS> {
+pub(in crate::svc) fn probe_write(
+    addr: usize,
+    len: usize,
+    align: usize,
+    mode: i8,
+) -> Result<(), NTSTATUS> {
     probe_read(addr, len, align, mode)?;
     if is_user(mode) && len > 0 {
         user::probe_pages(addr, len).map_err(|_| STATUS_ACCESS_VIOLATION)?;
@@ -245,7 +255,7 @@ pub fn probe_write(addr: usize, len: usize, align: usize, mode: i8) -> Result<()
 ///
 /// # Safety
 /// For `KernelMode`, `ptr` must be null or valid for reading `size_of::<T>()` bytes.
-pub unsafe fn read<T: FromBytes>(ptr: *const T, mode: i8) -> Result<T, NTSTATUS> {
+pub(in crate::svc) unsafe fn read<T: FromBytes>(ptr: *const T, mode: i8) -> Result<T, NTSTATUS> {
     if ptr.is_null() {
         return Err(STATUS_ACCESS_VIOLATION);
     }
@@ -274,7 +284,11 @@ pub unsafe fn read<T: FromBytes>(ptr: *const T, mode: i8) -> Result<T, NTSTATUS>
 ///
 /// # Safety
 /// For `KernelMode`, `ptr` must be null or valid for writing `size_of::<T>()` bytes.
-pub unsafe fn write<T: IntoBytes>(ptr: *mut T, value: T, mode: i8) -> Result<(), NTSTATUS> {
+pub(in crate::svc) unsafe fn write<T: IntoBytes>(
+    ptr: *mut T,
+    value: T,
+    mode: i8,
+) -> Result<(), NTSTATUS> {
     if ptr.is_null() {
         return Err(STATUS_ACCESS_VIOLATION);
     }
@@ -300,7 +314,7 @@ pub unsafe fn write<T: IntoBytes>(ptr: *mut T, value: T, mode: i8) -> Result<(),
 ///
 /// # Safety
 /// For `KernelMode`, `ptr` must be valid for writing `size_of::<IO_STATUS_BLOCK>()` bytes.
-pub unsafe fn write_iosb(
+pub(in crate::svc) unsafe fn write_iosb(
     ptr: *mut IO_STATUS_BLOCK,
     iosb: IO_STATUS_BLOCK,
     mode: i8,
@@ -317,16 +331,11 @@ pub unsafe fn write_iosb(
     unsafe { copy_to_caller(ptr.cast::<u8>(), &buf, mode) }
 }
 
-/// Write a [`UNICODE_STRING`] to `ptr` with its 4-byte inter-field padding
-/// deterministically zeroed so kernel stack contents are never read or leaked.
-///
-/// # Safety
-/// For `KernelMode`, `ptr` must be valid for writing `size_of::<UNICODE_STRING>()` bytes.
-pub unsafe fn write_unicode_string(
-    ptr: *mut UNICODE_STRING,
-    us: UNICODE_STRING,
-    mode: i8,
-) -> Result<(), NTSTATUS> {
+/// Encode a [`UNICODE_STRING`] into 16 little-endian bytes with its 4-byte
+/// inter-field padding deterministically zeroed so kernel stack contents are
+/// never read or leaked.
+#[inline]
+pub fn encode_unicode_string(us: UNICODE_STRING) -> [u8; 16] {
     const _: () = {
         assert!(size_of::<UNICODE_STRING>() == 16);
         assert!(offset_of!(UNICODE_STRING, Length) == 0);
@@ -337,8 +346,7 @@ pub unsafe fn write_unicode_string(
     buf[0..2].copy_from_slice(&us.Length.to_le_bytes());
     buf[2..4].copy_from_slice(&us.MaximumLength.to_le_bytes());
     buf[8..16].copy_from_slice(&us.Buffer.addr().to_le_bytes());
-    // SAFETY: `copy_to_caller` probes and fault-copies for `UserMode`.
-    unsafe { copy_to_caller(ptr.cast::<u8>(), &buf, mode) }
+    buf
 }
 
 /// Copy `len` bytes from caller memory `src` into kernel raw destination `dst`
@@ -349,7 +357,7 @@ pub unsafe fn write_unicode_string(
 /// # Safety
 /// `dst` must be valid for writing `len` bytes (non-overlapping with `src`).
 /// For `KernelMode`, `src` must be null or readable for `len` bytes.
-pub unsafe fn copy_from_caller_raw(
+pub(in crate::svc) unsafe fn copy_from_caller_raw(
     dst: *mut u8,
     src: *const u8,
     len: usize,
@@ -383,7 +391,11 @@ pub unsafe fn copy_from_caller_raw(
 ///
 /// # Safety
 /// For `KernelMode`, `src` must be null or readable for `dst.len()` bytes.
-pub unsafe fn copy_from_caller(dst: &mut [u8], src: *const u8, mode: i8) -> Result<(), NTSTATUS> {
+pub(in crate::svc) unsafe fn copy_from_caller(
+    dst: &mut [u8],
+    src: *const u8,
+    mode: i8,
+) -> Result<(), NTSTATUS> {
     // SAFETY: `dst` is a live mutable kernel slice; `src` satisfies caller contract.
     unsafe {
         copy_from_caller_raw(
@@ -403,7 +415,7 @@ pub unsafe fn copy_from_caller(dst: &mut [u8], src: *const u8, mode: i8) -> Resu
 /// # Safety
 /// `src` must be valid for reading `len` bytes (non-overlapping with `dst`).
 /// For `KernelMode`, `dst` must be null or writable for `len` bytes.
-pub unsafe fn copy_to_caller_raw(
+pub(in crate::svc) unsafe fn copy_to_caller_raw(
     dst: *mut u8,
     src: *const u8,
     len: usize,
@@ -437,7 +449,11 @@ pub unsafe fn copy_to_caller_raw(
 ///
 /// # Safety
 /// For `KernelMode`, `dst` must be null or writable for `src.len()` bytes.
-pub unsafe fn copy_to_caller(dst: *mut u8, src: &[u8], mode: i8) -> Result<(), NTSTATUS> {
+pub(in crate::svc) unsafe fn copy_to_caller(
+    dst: *mut u8,
+    src: &[u8],
+    mode: i8,
+) -> Result<(), NTSTATUS> {
     // SAFETY: `src` is a live kernel slice; `dst` satisfies caller contract.
     unsafe { copy_to_caller_raw(dst, src.as_ptr(), src.len(), PreviousMode::from_raw(mode)) }
 }
@@ -446,7 +462,11 @@ pub unsafe fn copy_to_caller(dst: *mut u8, src: &[u8], mode: i8) -> Result<(), N
 ///
 /// # Safety
 /// For `KernelMode`, `ptr` must be readable for `len` bytes (when `len > 0`).
-pub unsafe fn capture_bytes(ptr: *const u8, len: usize, mode: i8) -> Result<Vec<u8>, NTSTATUS> {
+pub(in crate::svc) unsafe fn capture_bytes(
+    ptr: *const u8,
+    len: usize,
+    mode: i8,
+) -> Result<Vec<u8>, NTSTATUS> {
     if len == 0 {
         return Ok(Vec::new());
     }
@@ -476,7 +496,7 @@ pub unsafe fn capture_bytes(ptr: *const u8, len: usize, mode: i8) -> Result<Vec<
 ///
 /// # Safety
 /// For `KernelMode`, `ptr` is null or points to a valid `UNICODE_STRING`.
-pub unsafe fn capture_unicode_string(
+pub(in crate::svc) unsafe fn capture_unicode_string(
     ptr: *const UNICODE_STRING,
     mode: i8,
 ) -> Result<Vec<u16>, NTSTATUS> {
@@ -558,20 +578,21 @@ impl CapturedObjectAttributes {
 ///
 /// # Safety
 /// For `KernelMode`, `ptr` is null or points to a valid `OBJECT_ATTRIBUTES`.
-pub unsafe fn capture_object_attributes(
+pub(in crate::svc) unsafe fn capture_object_attributes(
     ptr: *const OBJECT_ATTRIBUTES,
-    mode: i8,
+    rq: &Requestor<'_>,
 ) -> Result<Option<CapturedObjectAttributes>, NTSTATUS> {
     if ptr.is_null() {
         return Ok(None);
     }
+    let mode = rq.raw_mode();
     // SAFETY: kernel-mode contract or fault-protected user read.
     let raw = unsafe { read(ptr, mode) }?;
     if raw.Length as usize != size_of::<OBJECT_ATTRIBUTES>() {
         return Err(STATUS_INVALID_PARAMETER);
     }
     let mut attributes = raw.Attributes;
-    if is_user(mode) {
+    if rq.is_user() {
         attributes &= !OBJ_KERNEL_HANDLE;
     }
     if attributes & !OBJ_VALID_ATTRIBUTES != 0 {
@@ -590,7 +611,7 @@ pub unsafe fn capture_object_attributes(
         // Errors are stored rather than returned eagerly so operations that
         // ignore creation SDs (e.g. `NtCreateKey` opening an existing key)
         // match Windows error precedence without retaining any raw pointer.
-        Some(unsafe { crate::se::capture_sd(raw.SecurityDescriptor, mode) })
+        Some(unsafe { crate::se::capture_sd(raw.SecurityDescriptor, rq) })
     };
     let qos = if raw.SecurityQualityOfService.is_null() {
         None
@@ -610,7 +631,7 @@ pub unsafe fn capture_object_attributes(
         attributes,
         security_descriptor,
         qos,
-        mode: PreviousMode::from_raw(mode),
+        mode: rq.mode(),
     }))
 }
 
@@ -1068,21 +1089,87 @@ unsafe impl<T> Send for DeferredUserOut<T> {}
 // SAFETY: as above; completion consumes `self` by value.
 unsafe impl<T> Sync for DeferredUserOut<T> {}
 
+/// Scoped user-half accessor for kernel routines that read or write user-mode
+/// virtual addresses inside the current or an attached user process (such as
+/// TEB TLS slots or deferred user-mode completion blocks).
+///
+/// Every handle yielded by `UserHalf` is unconditionally bound to
+/// `PreviousMode::User`, so addresses are always probed against
+/// `USER_PROBE_ADDRESS` and fault-copied through `mm::user::copy`.
+pub struct UserHalf {
+    rq: Requestor<'static>,
+}
+
+impl UserHalf {
+    /// Construct a `UserHalf` accessor bound to `PreviousMode::User`.
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self {
+            rq: Requestor {
+                mode: PreviousMode::User,
+                _scope: PhantomData,
+                _not_send_sync: PhantomData,
+            },
+        }
+    }
+
+    #[inline(always)]
+    fn va_mut<T>(va: usize) -> *mut T {
+        core::ptr::with_exposed_provenance_mut(va)
+    }
+
+    /// Scoped single-fetch read handle for user virtual address `va`.
+    #[inline(always)]
+    pub fn user_in<T>(&self, va: usize) -> UserIn<'_, T> {
+        UserIn {
+            ptr: Self::va_mut::<T>(va).cast_const(),
+            rq: &self.rq,
+        }
+    }
+
+    /// Scoped write handle for user virtual address `va`.
+    #[inline(always)]
+    pub fn user_out<T>(&self, va: usize) -> UserOut<'_, T> {
+        UserOut {
+            ptr: Self::va_mut::<T>(va),
+            rq: &self.rq,
+        }
+    }
+
+    /// Scoped read buffer for user virtual address range `[va, va + len)`.
+    #[inline(always)]
+    pub fn user_in_buf(&self, va: usize, len: usize) -> UserInBuf<'_> {
+        UserInBuf {
+            ptr: Self::va_mut::<u8>(va).cast_const(),
+            len: Ok(len),
+            rq: &self.rq,
+        }
+    }
+
+    /// Scoped write buffer for user virtual address range `[va, va + len)`.
+    #[inline(always)]
+    pub fn user_out_buf(&self, va: usize, len: usize) -> UserOutBuf<'_> {
+        UserOutBuf {
+            ptr: Self::va_mut::<u8>(va),
+            len: Ok(len),
+            rq: &self.rq,
+        }
+    }
+}
+
 impl DeferredUserOut<IO_STATUS_BLOCK> {
     /// Attach to the owning process (if not already current) and fault-copy
     /// `iosb` with zeroed inter-field padding to the deferred user address.
     pub fn complete_iosb(self, iosb: IO_STATUS_BLOCK) -> Result<(), NTSTATUS> {
-        let ptr = core::ptr::with_exposed_provenance_mut::<IO_STATUS_BLOCK>(self.va);
+        let user = UserHalf::new();
         let proc_ptr = self.process.as_ptr();
         if crate::ps::process::PsGetCurrentProcess() == proc_ptr {
-            // SAFETY: `ptr` is a user VA; `write_iosb` probes and fault-copies for `USER_MODE`.
-            unsafe { write_iosb(ptr, iosb, nk_ntabi::io::USER_MODE) }
+            user.user_out(self.va).write_iosb(iosb)
         } else {
             // SAFETY: `self.process` holds a live `ObRef<Process>`.
             unsafe {
                 crate::ps::process::with_attached_process_ptr(proc_ptr, || {
-                    // SAFETY: attached to owning process; `write_iosb` probes/fault-copies.
-                    write_iosb(ptr, iosb, nk_ntabi::io::USER_MODE)
+                    user.user_out(self.va).write_iosb(iosb)
                 })
             }
         }
@@ -1180,7 +1267,7 @@ impl<'s> UserIn<'s, OBJECT_ATTRIBUTES> {
     #[inline]
     pub fn capture_oa(self) -> Result<Option<CapturedObjectAttributes>, NTSTATUS> {
         // SAFETY: `UserIn` invariant for kernel; probes/fault-copies for user.
-        unsafe { capture_object_attributes(self.ptr, self.rq.raw_mode()) }
+        unsafe { capture_object_attributes(self.ptr, self.rq) }
     }
 }
 
@@ -1323,8 +1410,9 @@ impl<'s> UserOut<'s, UNICODE_STRING> {
     /// Fault-protected write of `UNICODE_STRING`, zeroing its 4-byte inter-field padding.
     #[inline]
     pub fn write_unicode_string(self, value: UNICODE_STRING) -> Result<(), NTSTATUS> {
+        let buf = encode_unicode_string(value);
         // SAFETY: `UserOut` invariant for kernel; rejects null and probes/fault-copies for user.
-        unsafe { write_unicode_string(self.ptr, value, self.rq.raw_mode()) }
+        unsafe { copy_to_caller(self.ptr.cast::<u8>(), &buf, self.rq.raw_mode()) }
     }
 }
 
@@ -1617,21 +1705,21 @@ impl<'s> UserSelfDelimited<'s> {
     #[inline]
     pub fn capture_sid(self) -> Result<Vec<u8>, NTSTATUS> {
         // SAFETY: `UserSelfDelimited` invariant for kernel; `se::capture_sid` probes/validates for user.
-        unsafe { crate::se::capture_sid(self.ptr, self.rq.raw_mode()) }
+        unsafe { crate::se::capture_sid(self.ptr, self.rq) }
     }
 
     /// Consuming capture of an `ACL` via `se::capture_acl`.
     #[inline]
     pub fn capture_acl(self) -> Result<Vec<u8>, NTSTATUS> {
         // SAFETY: `UserSelfDelimited` invariant for kernel; `se::capture_acl` probes/validates for user.
-        unsafe { crate::se::capture_acl(self.ptr, self.rq.raw_mode()) }
+        unsafe { crate::se::capture_acl(self.ptr, self.rq) }
     }
 
     /// Consuming capture of a security descriptor via `se::capture_sd`.
     #[inline]
     pub fn capture_sd(self) -> Result<crate::se::Copies, NTSTATUS> {
         // SAFETY: `UserSelfDelimited` invariant for kernel; `se::capture_sd` probes/validates for user.
-        unsafe { crate::se::capture_sd(self.ptr.cast(), self.rq.raw_mode()) }
+        unsafe { crate::se::capture_sd(self.ptr.cast(), self.rq) }
     }
 }
 
@@ -1754,6 +1842,36 @@ impl<'s> UserInBuf<'s> {
         unsafe { capture_unicode_string(self.ptr.cast(), self.rq.raw_mode()) }
     }
 
+    /// Fault-protected copy of `len` bytes from `byte_offset` into raw kernel
+    /// destination `dst` without forming a Rust slice over `dst` (e.g. a pinned
+    /// foreign user frame).
+    ///
+    /// # Safety
+    /// `dst` must be valid for writing `len` bytes for the duration of the copy.
+    #[inline]
+    pub unsafe fn copy_to_raw_at(
+        &self,
+        byte_offset: usize,
+        dst: *mut u8,
+        len: usize,
+    ) -> Result<(), NTSTATUS> {
+        let avail = self.len?;
+        if len == 0 {
+            return Ok(());
+        }
+        let Some(end) = byte_offset.checked_add(len) else {
+            return Err(STATUS_ACCESS_VIOLATION);
+        };
+        if self.ptr.is_null() || end > avail {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        // SAFETY: `[byte_offset, end)` is within `[0, avail)` and `ptr` is non-null;
+        // `dst` is valid for `len` bytes per caller contract.
+        unsafe {
+            copy_from_caller_raw(dst, self.ptr.wrapping_add(byte_offset), len, self.rq.mode())
+        }
+    }
+
     /// Extract raw pointer and checked length for `io::file::Buffer::from_user_in`.
     #[inline(always)]
     pub(crate) fn into_raw_parts(self) -> Result<(*const u8, usize), NTSTATUS> {
@@ -1794,6 +1912,19 @@ impl<'s> UserOutBuf<'s> {
     #[inline(always)]
     pub fn len_checked(&self) -> Result<usize, NTSTATUS> {
         self.len
+    }
+
+    /// Probe `[self, self + len)` for reading with alignment `align`.
+    #[inline]
+    pub fn probe_read(&self, len: usize, align: usize) -> Result<(), NTSTATUS> {
+        let avail = self.len?;
+        if len == 0 {
+            return Ok(());
+        }
+        if self.ptr.is_null() || len > avail {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        probe_read(self.ptr.addr(), len, align, self.rq.raw_mode())
     }
 
     /// Fault-protected write of `T` at offset 0 (bounds-checked against `self.len`).
@@ -1888,8 +2019,9 @@ impl<'s> UserOutBuf<'s> {
         if self.ptr.is_null() || avail < size_of::<UNICODE_STRING>() {
             return Err(STATUS_ACCESS_VIOLATION);
         }
+        let buf = encode_unicode_string(value);
         // SAFETY: `avail >= size_of::<UNICODE_STRING>()` verified above.
-        unsafe { write_unicode_string(self.ptr.cast(), value, self.rq.raw_mode()) }
+        unsafe { copy_to_caller(self.ptr, &buf, self.rq.raw_mode()) }
     }
 
     /// Extract raw pointer and checked length for `io::file::Buffer::from_user_out`.
@@ -2432,14 +2564,19 @@ pub fn self_test() -> Result<(), &'static str> {
         if unsafe { read(unmapped, USER_MODE) } != Err(STATUS_ACCESS_VIOLATION) {
             return Err("capture::read on unmapped page did not return STATUS_ACCESS_VIOLATION");
         }
-        // 4. Write + read round trip on mapped user page.
+        // 4. Write + read round trip on mapped user page (via `UserHalf` too).
         let word = base.cast::<u64>();
-        // SAFETY: mapped user page.
-        unsafe { write(word, 0xDEAD_BEEF_CAFE_BABEu64, USER_MODE) }
-            .map_err(|_| "capture::write failed on mapped user page")?;
-        // SAFETY: mapped user page.
-        let got = unsafe { read(word, USER_MODE) }
-            .map_err(|_| "capture::read failed on mapped user page")?;
+        let uh = UserHalf::new();
+        if uh.user_in::<u32>((&raw const klocal).addr()).read() != Err(STATUS_ACCESS_VIOLATION) {
+            return Err("UserHalf::user_in accepted a kernel address");
+        }
+        uh.user_out::<u64>(word.addr())
+            .write(0xDEAD_BEEF_CAFE_BABEu64)
+            .map_err(|_| "UserHalf::user_out failed on mapped user page")?;
+        let got = uh
+            .user_in::<u64>(word.addr())
+            .read()
+            .map_err(|_| "UserHalf::user_in failed on mapped user page")?;
         if got != 0xDEAD_BEEF_CAFE_BABE {
             return Err("capture write/read round trip mismatch");
         }
@@ -2457,15 +2594,12 @@ pub fn self_test() -> Result<(), &'static str> {
             // Poison the user slot first so we verify `write_unicode_string` zeroes padding.
             copy_to_caller(us_ptr.cast::<u8>(), &[0xAAu8; 16], USER_MODE)
                 .map_err(|_| "poison UNICODE_STRING failed")?;
-            write_unicode_string(
-                us_ptr,
-                UNICODE_STRING {
-                    Length: 4,
-                    MaximumLength: 4,
-                    Buffer: str_buf,
-                },
-                USER_MODE,
-            )
+            let rq = Requestor::from_mode(PreviousMode::User);
+            UserOut::new(us_ptr, &rq).write_unicode_string(UNICODE_STRING {
+                Length: 4,
+                MaximumLength: 4,
+                Buffer: str_buf,
+            })
         }
         .map_err(|_| "write_unicode_string failed")?;
         let mut us_raw = [0u8; 16];
@@ -2514,9 +2648,12 @@ pub fn self_test() -> Result<(), &'static str> {
         unsafe { copy_to_caller(oa_ptr.cast::<u8>(), &oa_bytes, USER_MODE) }
             .map_err(|_| "write OBJECT_ATTRIBUTES failed")?;
         // SAFETY: mapped user page.
-        let oa = unsafe { capture_object_attributes(oa_ptr, USER_MODE) }
-            .map_err(|_| "capture_object_attributes failed")?
-            .ok_or("capture_object_attributes returned None")?;
+        let oa = unsafe {
+            let rq = Requestor::from_mode(PreviousMode::User);
+            capture_object_attributes(oa_ptr, &rq)
+        }
+        .map_err(|_| "capture_object_attributes failed")?
+        .ok_or("capture_object_attributes returned None")?;
         if oa.attributes() != 0x40 || oa.name() != Some(&chars[..]) {
             return Err("capture_object_attributes did not strip OBJ_KERNEL_HANDLE or copy name");
         }

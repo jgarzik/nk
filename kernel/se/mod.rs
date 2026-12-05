@@ -1613,21 +1613,25 @@ pub fn query_security_object(
 /// # Safety
 /// `descriptor` points to a security descriptor whose parts are where
 /// it says.
-/// Capture a binary Windows SID from caller memory safely according to `mode`,
+/// Capture a binary Windows SID from caller memory safely according to `rq`,
 /// using fallible allocation and post-capture re-validation to eliminate TOCTOU
 /// double-fetch races.
 ///
 /// # Safety
 /// For `KernelMode`, `sid_ptr` must be a valid readable SID. For `UserMode`,
 /// pointers are probed and copied fault-safely.
-pub(crate) unsafe fn capture_sid(sid_ptr: *const u8, mode: i8) -> Result<Vec<u8>, NTSTATUS> {
+pub(crate) unsafe fn capture_sid(
+    sid_ptr: *const u8,
+    rq: &crate::svc::capture::Requestor<'_>,
+) -> Result<Vec<u8>, NTSTATUS> {
     use crate::svc::capture;
     if sid_ptr.is_null() {
         return Err(STATUS_INVALID_SID);
     }
     let mut hdr = [0u8; 2];
-    // SAFETY: `copy_from_caller` probes and fault-protects `sid_ptr`.
-    unsafe { capture::copy_from_caller(&mut hdr, sid_ptr, mode)? };
+    // SAFETY: `UserInBuf` probes and fault-protects `sid_ptr` for `UserMode`.
+    unsafe { capture::UserInBuf::new_result(sid_ptr, Ok(hdr.len()), rq) }
+        .copy_to_slice(&mut hdr)?;
     if hdr[0] != 1 || hdr[1] > 15 {
         return Err(STATUS_INVALID_SID);
     }
@@ -1636,8 +1640,8 @@ pub(crate) unsafe fn capture_sid(sid_ptr: *const u8, mode: i8) -> Result<Vec<u8>
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     buf.resize(len, 0);
-    // SAFETY: `copy_from_caller` probes and copies `len` bytes fault-safely.
-    unsafe { capture::copy_from_caller(&mut buf, sid_ptr, mode)? };
+    // SAFETY: `UserInBuf` probes and copies `len` bytes fault-safely.
+    unsafe { capture::UserInBuf::new_result(sid_ptr, Ok(len), rq) }.copy_to_slice(&mut buf)?;
     // Post-capture re-validation defeats user-mode TOCTOU mutation between
     // the header peek and full-body copy.
     if nk_se::valid_sid(&buf) != Some(len) {
@@ -1646,21 +1650,25 @@ pub(crate) unsafe fn capture_sid(sid_ptr: *const u8, mode: i8) -> Result<Vec<u8>
     Ok(buf)
 }
 
-/// Capture an `ACL` from caller memory safely according to `mode`, using
+/// Capture an `ACL` from caller memory safely according to `rq`, using
 /// fallible allocation and post-capture re-validation to eliminate TOCTOU
 /// double-fetch races.
 ///
 /// # Safety
 /// For `KernelMode`, `acl_ptr` must be a valid readable ACL. For `UserMode`,
 /// pointers are probed and copied fault-safely.
-pub(crate) unsafe fn capture_acl(acl_ptr: *const u8, mode: i8) -> Result<Vec<u8>, NTSTATUS> {
+pub(crate) unsafe fn capture_acl(
+    acl_ptr: *const u8,
+    rq: &crate::svc::capture::Requestor<'_>,
+) -> Result<Vec<u8>, NTSTATUS> {
     use crate::svc::capture;
     if acl_ptr.is_null() {
         return Err(STATUS_INVALID_ACL);
     }
     let mut hdr = [0u8; 8];
-    // SAFETY: `copy_from_caller` probes and fault-protects `acl_ptr`.
-    unsafe { capture::copy_from_caller(&mut hdr, acl_ptr, mode)? };
+    // SAFETY: `UserInBuf` probes and fault-protects `acl_ptr` for `UserMode`.
+    unsafe { capture::UserInBuf::new_result(acl_ptr, Ok(hdr.len()), rq) }
+        .copy_to_slice(&mut hdr)?;
     let rev = hdr[0];
     let sz = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
     if !(2..=4).contains(&rev) || sz < 8 || (sz & 3) != 0 || sz > 65536 {
@@ -1670,8 +1678,8 @@ pub(crate) unsafe fn capture_acl(acl_ptr: *const u8, mode: i8) -> Result<Vec<u8>
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     buf.resize(sz, 0);
-    // SAFETY: `copy_from_caller` probes and copies `sz` bytes fault-safely.
-    unsafe { capture::copy_from_caller(&mut buf, acl_ptr, mode)? };
+    // SAFETY: `UserInBuf` probes and copies `sz` bytes fault-safely.
+    unsafe { capture::UserInBuf::new_result(acl_ptr, Ok(sz), rq) }.copy_to_slice(&mut buf)?;
     // Post-capture re-validation defeats user-mode TOCTOU mutation of AclSize/AceCount.
     let captured_sz = usize::from(u16::from_le_bytes([buf[2], buf[3]]));
     if captured_sz != sz || nk_se::acl_used(&buf).is_none() {
@@ -1680,18 +1688,21 @@ pub(crate) unsafe fn capture_acl(acl_ptr: *const u8, mode: i8) -> Result<Vec<u8>
     Ok(buf)
 }
 
-/// Capture a caller-supplied security descriptor safely according to `mode`,
+/// Capture a caller-supplied security descriptor safely according to `rq`,
 /// validating its revision, SIDs, and ACLs.
 ///
 /// # Safety
 /// For `KernelMode`, `descriptor` must point to a valid security descriptor.
 /// For `UserMode`, every pointer is probed and copied fault-safely.
-pub(crate) unsafe fn capture_sd(descriptor: *const c_void, mode: i8) -> Result<Copies, NTSTATUS> {
+pub(crate) unsafe fn capture_sd(
+    descriptor: *const c_void,
+    rq: &crate::svc::capture::Requestor<'_>,
+) -> Result<Copies, NTSTATUS> {
     use crate::svc::capture;
     if descriptor.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    if !capture::is_user(mode) {
+    if !rq.is_user() {
         // SAFETY: kernel-mode contract.
         unsafe {
             if !known_revision(descriptor.cast()) {
@@ -1711,8 +1722,9 @@ pub(crate) unsafe fn capture_sd(descriptor: *const c_void, mode: i8) -> Result<C
         const SD_REL_HDR: usize = 20;
         const SD_ABS_HDR: usize = 40;
         let mut rel_hdr = [0u8; SD_REL_HDR];
-        // SAFETY: `copy_from_caller` probes and fault-protects `descriptor`.
-        unsafe { capture::copy_from_caller(&mut rel_hdr, descriptor.cast::<u8>(), mode)? };
+        // SAFETY: `UserInBuf` probes and fault-protects `descriptor`.
+        unsafe { capture::UserInBuf::new_result(descriptor.cast::<u8>(), Ok(SD_REL_HDR), rq) }
+            .copy_to_slice(&mut rel_hdr)?;
         if rel_hdr[0] != 1 {
             return Err(STATUS_UNKNOWN_REVISION);
         }
@@ -1735,14 +1747,15 @@ pub(crate) unsafe fn capture_sd(descriptor: *const c_void, mode: i8) -> Result<C
             // 20 bytes (`rel_hdr`) and copy only the remaining 20 bytes.
             let mut abs_hdr = [0u8; SD_ABS_HDR];
             abs_hdr[..SD_REL_HDR].copy_from_slice(&rel_hdr);
-            // SAFETY: `copy_from_caller` probes and fault-protects `descriptor + 20`.
+            // SAFETY: `UserInBuf` probes and fault-protects `descriptor + 20`.
             unsafe {
-                capture::copy_from_caller(
-                    &mut abs_hdr[SD_REL_HDR..],
+                capture::UserInBuf::new_result(
                     descriptor.cast::<u8>().wrapping_add(SD_REL_HDR),
-                    mode,
-                )?
-            };
+                    Ok(SD_ABS_HDR - SD_REL_HDR),
+                    rq,
+                )
+            }
+            .copy_to_slice(&mut abs_hdr[SD_REL_HDR..])?;
             let mut ptrs = [core::ptr::null(); 4];
             for (i, slot) in ptrs.iter_mut().enumerate() {
                 let raw = usize::from_le_bytes(abs_hdr[8 + i * 8..16 + i * 8].try_into().unwrap());
@@ -1763,10 +1776,10 @@ pub(crate) unsafe fn capture_sd(descriptor: *const c_void, mode: i8) -> Result<C
             }
             let buf = if i < 2 {
                 // SAFETY: `capture_sid` probes, fallibly copies, and post-validates.
-                unsafe { capture_sid(ptr, mode)? }
+                unsafe { capture_sid(ptr, rq)? }
             } else {
                 // SAFETY: `capture_acl` probes, fallibly copies, and post-validates.
-                unsafe { capture_acl(ptr, mode)? }
+                unsafe { capture_acl(ptr, rq)? }
             };
             parts[i] = Some(buf);
         }
@@ -1844,7 +1857,7 @@ pub(crate) unsafe fn prepare_security_update(
     generic_mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
 ) -> Result<Copies, NTSTATUS> {
     // SAFETY: per the contract.
-    let mut new = unsafe { capture_sd(descriptor, nk_ntabi::io::KERNEL_MODE)? };
+    let mut new = unsafe { capture_sd(descriptor, &crate::svc::capture::Requestor::kernel())? };
     if !generic_mapping.is_null() {
         // SAFETY: per the contract.
         let mapping = unsafe { access::mapping_of(generic_mapping) };
@@ -1968,7 +1981,7 @@ pub(crate) unsafe fn capture_self_relative_bytes(
     descriptor: *const c_void,
 ) -> Result<Vec<u8>, NTSTATUS> {
     // SAFETY: per the contract.
-    let copies = unsafe { capture_sd(descriptor, nk_ntabi::io::KERNEL_MODE)? };
+    let copies = unsafe { capture_sd(descriptor, &crate::svc::capture::Requestor::kernel())? };
     let parts = copies.parts();
     let needed = parts.relative_length();
     let Ok(mut buf) = crate::rt::try_vec_with_capacity::<u8>(needed) else {
@@ -2060,7 +2073,14 @@ pub unsafe fn assign_created_sd_with_parent(
         None
     } else {
         // SAFETY: per the contract; fault-protected for `UserMode`.
-        Some(unsafe { capture_sd(explicit, mode) }?)
+        Some(unsafe {
+            capture_sd(
+                explicit,
+                &crate::svc::capture::Requestor::from_mode(
+                    crate::svc::capture::PreviousMode::from_raw(mode),
+                ),
+            )
+        }?)
     };
     // SAFETY: per the contract, `mapping` points to a valid `GENERIC_MAPPING`.
     let mapping_ref = unsafe { &*mapping };

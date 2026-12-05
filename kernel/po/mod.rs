@@ -254,12 +254,7 @@ pub(crate) fn power_information(
             input.probe_read(input_length as usize, 1)?;
         }
         if output_length > 0 {
-            crate::svc::capture::probe_read(
-                output.addr(),
-                output_length as usize,
-                1,
-                rq.raw_mode(),
-            )?;
+            output.probe_read(output_length as usize, 1)?;
         }
     }
     // Helper to zero `output[..output_length]` safely under `rq` without

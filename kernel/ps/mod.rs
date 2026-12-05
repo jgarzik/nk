@@ -661,41 +661,22 @@ pub fn set_information_thread(
                         if state == nk_ntabi::thread::state::TERMINATED || teb.is_null() {
                             continue;
                         }
+                        let user = capture::UserHalf::new();
                         let teb_va = teb.addr();
                         if slot < TLS_MINIMUM_AVAILABLE {
                             if let Some(cell_va) = teb_va
                                 .checked_add(tls_off)
                                 .and_then(|base| base.checked_add((slot as usize) * 8))
                             {
-                                // SAFETY: attached to target process; `capture::write` probes user VA.
-                                let _ = unsafe {
-                                    capture::write(
-                                        core::ptr::with_exposed_provenance_mut::<u64>(cell_va),
-                                        0u64,
-                                        nk_ntabi::io::USER_MODE,
-                                    )
-                                };
+                                let _ = user.user_out::<u64>(cell_va).write(0u64);
                             }
-                        } else if let Some(exp_ptr_va) = teb_va.checked_add(exp_off) {
-                            // SAFETY: attached to target process; `capture::read` probes user VA.
-                            if let Ok(exp_base) = unsafe {
-                                capture::read::<usize>(
-                                    core::ptr::with_exposed_provenance(exp_ptr_va),
-                                    nk_ntabi::io::USER_MODE,
-                                )
-                            } && exp_base != 0
-                                && let Some(cell_va) = exp_base
-                                    .checked_add(((slot - TLS_MINIMUM_AVAILABLE) as usize) * 8)
-                            {
-                                // SAFETY: attached to target process; `capture::write` probes user VA.
-                                let _ = unsafe {
-                                    capture::write(
-                                        core::ptr::with_exposed_provenance_mut::<u64>(cell_va),
-                                        0u64,
-                                        nk_ntabi::io::USER_MODE,
-                                    )
-                                };
-                            }
+                        } else if let Some(exp_ptr_va) = teb_va.checked_add(exp_off)
+                            && let Ok(exp_base) = user.user_in::<usize>(exp_ptr_va).read()
+                            && exp_base != 0
+                            && let Some(cell_va) =
+                                exp_base.checked_add(((slot - TLS_MINIMUM_AVAILABLE) as usize) * 8)
+                        {
+                            let _ = user.user_out::<u64>(cell_va).write(0u64);
                         }
                     }
                 };

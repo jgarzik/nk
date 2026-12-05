@@ -249,17 +249,19 @@ unsafe fn process_list(buffer: *mut u8, buffer_orig_addr: usize, length: u32) ->
                     .write_unaligned(0);
                 let byte_len = (e.name.len() * 2).min(usize::from(u16::MAX)) as u16;
                 let max_len = ((e.name.len() + 1) * 2).min(usize::from(u16::MAX)) as u16;
-                let _ = crate::svc::capture::write_unicode_string(
-                    &raw mut (*p_out).ImageName,
-                    UNICODE_STRING {
-                        Length: byte_len,
-                        MaximumLength: max_len,
-                        Buffer: core::ptr::with_exposed_provenance_mut::<u16>(
-                            buffer_orig_addr.wrapping_add(name_off),
-                        ),
-                    },
-                    nk_ntabi::io::KERNEL_MODE,
-                );
+                (&raw mut (*p_out).ImageName)
+                    .cast::<u8>()
+                    .copy_from_nonoverlapping(
+                        crate::svc::capture::encode_unicode_string(UNICODE_STRING {
+                            Length: byte_len,
+                            MaximumLength: max_len,
+                            Buffer: core::ptr::with_exposed_provenance_mut::<u16>(
+                                buffer_orig_addr.wrapping_add(name_off),
+                            ),
+                        })
+                        .as_ptr(),
+                        size_of::<UNICODE_STRING>(),
+                    );
             }
             offset += entry_size;
         }
@@ -759,15 +761,18 @@ pub(crate) fn query_system_information(
                             let caller_name_ptr = core::ptr::with_exposed_provenance_mut::<u16>(
                                 buffer_orig_addr.wrapping_add(offset + hdr_size),
                             );
-                            let _ = crate::svc::capture::write_unicode_string(
-                                &raw mut (*entry).PageFileName,
-                                UNICODE_STRING {
-                                    Length: name_bytes.min(usize::from(u16::MAX)) as u16,
-                                    MaximumLength: name_max_bytes.min(usize::from(u16::MAX)) as u16,
-                                    Buffer: caller_name_ptr,
-                                },
-                                nk_ntabi::io::KERNEL_MODE,
-                            );
+                            (&raw mut (*entry).PageFileName)
+                                .cast::<u8>()
+                                .copy_from_nonoverlapping(
+                                    crate::svc::capture::encode_unicode_string(UNICODE_STRING {
+                                        Length: name_bytes.min(usize::from(u16::MAX)) as u16,
+                                        MaximumLength: name_max_bytes.min(usize::from(u16::MAX))
+                                            as u16,
+                                        Buffer: caller_name_ptr,
+                                    })
+                                    .as_ptr(),
+                                    size_of::<UNICODE_STRING>(),
+                                );
                             offset += entry_size;
                         }
                     }
@@ -874,14 +879,16 @@ pub(crate) fn query_system_information(
                             let bytes = unsafe {
                                 core::slice::from_raw_parts(units.as_ptr().cast::<u8>(), byte_len)
                             };
-                            // SAFETY: fault-protected copy to caller's `ImageName.Buffer`.
+                            // SAFETY: fault-protected copy to caller's `ImageName.Buffer`
+                            // (validated against `max_len >= byte_len` above).
                             unsafe {
-                                crate::svc::capture::copy_to_caller(
+                                crate::svc::capture::UserOutBuf::new_result(
                                     dst_buf.cast(),
-                                    bytes,
-                                    rq.raw_mode(),
+                                    Ok(byte_len),
+                                    rq,
                                 )
                             }
+                            .copy_from_slice(bytes)
                         } else {
                             Ok(())
                         };

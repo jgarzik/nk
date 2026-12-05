@@ -125,8 +125,17 @@ pub unsafe fn set_information_as(
             return Err(IoError::Refused(STATUS_INFO_LENGTH_MISMATCH));
         }
         // SAFETY: fault-protected capture of `FILE_RENAME_INFORMATION`.
-        let cap = unsafe { crate::svc::capture::capture_bytes(input.ptr(), input.len, mode) }
-            .map_err(IoError::Refused)?;
+        let cap = unsafe {
+            crate::svc::capture::UserInBuf::new_result(
+                input.ptr(),
+                Ok(input.len),
+                &crate::svc::capture::Requestor::from_mode(
+                    crate::svc::capture::PreviousMode::from_raw(mode),
+                ),
+            )
+            .capture_all()
+        }
+        .map_err(IoError::Refused)?;
         let replace = if matches!(class, 10 | 11) {
             cap[0] != 0
         } else {
@@ -262,9 +271,16 @@ pub fn query_volume_information_as(
             info
         };
         let payload = [dev_type, chars];
-        // SAFETY: `capture::write` probes and writes `output` per `mode`.
-        let wres =
-            unsafe { crate::svc::capture::write(output.ptr().cast::<[u32; 2]>(), payload, mode) };
+        // SAFETY: `UserOut::write` probes and writes `output` per `mode`.
+        let wres = unsafe {
+            crate::svc::capture::UserOut::new(
+                output.ptr().cast::<[u32; 2]>(),
+                &crate::svc::capture::Requestor::from_mode(
+                    crate::svc::capture::PreviousMode::from_raw(mode),
+                ),
+            )
+            .write(payload)
+        };
         if let Err(st) = wres {
             return Err(IoError::Refused(st));
         }

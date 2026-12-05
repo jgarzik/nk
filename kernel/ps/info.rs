@@ -912,6 +912,7 @@ unsafe fn set_process_tls_information(
             tid: u64,
             off: usize,
         }
+        let user = capture::UserHalf::new();
         let tls_off = core::mem::offset_of!(TEB, ThreadLocalStoragePointer);
         let mut planned: Vec<PlannedUpdate> = Vec::new();
         let mut status = STATUS_SUCCESS;
@@ -921,13 +922,7 @@ unsafe fn set_process_tls_information(
                 status = STATUS_ACCESS_VIOLATION;
                 break;
             };
-            // SAFETY: target process is attached; `capture::read` probes user VA.
-            let old_vec = match unsafe {
-                capture::read::<u64>(
-                    core::ptr::with_exposed_provenance(teb_tls_va),
-                    nk_ntabi::io::USER_MODE,
-                )
-            } {
+            let old_vec = match user.user_in::<u64>(teb_tls_va).read() {
                 Ok(v) => v,
                 Err(st) => {
                     status = st;
@@ -947,25 +942,17 @@ unsafe fn set_process_tls_information(
 
             let (target_va, old_out) = if operation == OP_REPLACE_VECTOR {
                 if !is_sentinel && !copy_tmp.is_empty() {
-                    // SAFETY: attached to target process; `capture` probes user VAs.
-                    if let Err(st) = unsafe {
-                        capture::copy_from_caller(
-                            &mut copy_tmp,
-                            core::ptr::with_exposed_provenance(old_vec as usize),
-                            nk_ntabi::io::USER_MODE,
-                        )
-                    } {
+                    if let Err(st) = user
+                        .user_in_buf(old_vec as usize, copy_tmp.len())
+                        .copy_to_slice(&mut copy_tmp)
+                    {
                         status = st;
                         break;
                     }
-                    // SAFETY: attached to target process; `capture` probes user VAs.
-                    if let Err(st) = unsafe {
-                        capture::copy_to_caller(
-                            core::ptr::with_exposed_provenance_mut(new_ptr as usize),
-                            &copy_tmp,
-                            nk_ntabi::io::USER_MODE,
-                        )
-                    } {
+                    if let Err(st) = user
+                        .user_out_buf(new_ptr as usize, copy_tmp.len())
+                        .copy_from_slice(&copy_tmp)
+                    {
                         status = st;
                         break;
                     }
@@ -981,13 +968,7 @@ unsafe fn set_process_tls_information(
                     status = STATUS_ACCESS_VIOLATION;
                     break;
                 };
-                // SAFETY: attached to target process; `capture::read` probes user VA.
-                let old_slot = match unsafe {
-                    capture::read::<u64>(
-                        core::ptr::with_exposed_provenance(slot_va),
-                        nk_ntabi::io::USER_MODE,
-                    )
-                } {
+                let old_slot = match user.user_in::<u64>(slot_va).read() {
                     Ok(v) => v,
                     Err(st) => {
                         status = st;
@@ -1012,14 +993,7 @@ unsafe fn set_process_tls_information(
 
         if status == STATUS_SUCCESS {
             for u in &planned {
-                // SAFETY: attached to target process; `capture::write` probes user VA.
-                if let Err(st) = unsafe {
-                    capture::write::<u64>(
-                        core::ptr::with_exposed_provenance_mut(u.target_va),
-                        u.new_ptr,
-                        nk_ntabi::io::USER_MODE,
-                    )
-                } {
+                if let Err(st) = user.user_out::<u64>(u.target_va).write(u.new_ptr) {
                     status = st;
                     break;
                 }

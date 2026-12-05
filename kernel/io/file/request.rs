@@ -496,10 +496,14 @@ unsafe fn send_async_referenced_ex(
                 object::dereference(file.cast());
             }
             if status == STATUS_PENDING {
-                return match crate::svc::capture::read(async_comp.iosb, mode) {
-                    Ok(completed) => Ok(completed.Status),
-                    Err(st) => Err(st),
-                };
+                return crate::svc::capture::UserIn::new(
+                    async_comp.iosb,
+                    &crate::svc::capture::Requestor::from_mode(
+                        crate::svc::capture::PreviousMode::from_raw(mode),
+                    ),
+                )
+                .read()
+                .map(|completed| completed.Status);
             }
         }
         Ok(status)

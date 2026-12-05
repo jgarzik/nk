@@ -1106,23 +1106,36 @@ pub unsafe extern "C" fn MmProbeAndLockSelectedPages(
     }
     // SAFETY: `mdl` checked non-null.
     let count = unsafe { pages(mdl) };
+    let seg_bytes = match count.checked_mul(core::mem::size_of::<u64>()) {
+        Some(n) => {
+            // SAFETY: `segment_array` has at least `count` entries; `UserInBuf`
+            // probes and fault-copies when `access_mode != KERNEL_MODE`.
+            match unsafe {
+                crate::svc::capture::UserInBuf::new_result(
+                    segment_array.cast::<u8>(),
+                    Ok(n),
+                    &crate::svc::capture::Requestor::from_mode(
+                        crate::svc::capture::PreviousMode::from_raw(access_mode),
+                    ),
+                )
+                .capture_all()
+            } {
+                Ok(b) => b,
+                Err(st) => raise_status(st),
+            }
+        }
+        None => raise_status(STATUS_INSUFFICIENT_RESOURCES),
+    };
     let mut segs = alloc::vec::Vec::new();
     if segs.try_reserve_exact(count).is_err() {
+        drop(seg_bytes);
         drop(segs);
         raise_status(STATUS_INSUFFICIENT_RESOURCES);
     }
-    for i in 0..count {
-        // SAFETY: `segment_array` has at least `count` entries; `capture::read`
-        // probes user pointers when `access_mode != KERNEL_MODE`.
-        let va = match unsafe { crate::svc::capture::read(segment_array.add(i), access_mode) } {
-            Ok(v) => v as usize,
-            Err(st) => {
-                drop(segs);
-                raise_status(st);
-            }
-        };
-        segs.push(va);
+    for chunk in seg_bytes.as_chunks::<8>().0 {
+        segs.push(u64::from_le_bytes(*chunk) as usize);
     }
+    drop(seg_bytes);
     // SAFETY: per caller contract; delegates to `probe_and_lock_scatter`.
     let res = unsafe { probe_and_lock_scatter(mdl, &segs, access_mode, operation) };
     // Drop `segs` before raising SEH so the `Vec` buffer never leaks on unwind.

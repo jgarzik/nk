@@ -1881,7 +1881,13 @@ pub unsafe extern "C" fn ObOpenObjectByName(
     }
     // SAFETY: per the contract.
     let oa = match unsafe {
-        crate::svc::capture::capture_object_attributes(object_attributes, access_mode)
+        crate::svc::capture::UserIn::new(
+            object_attributes,
+            &crate::svc::capture::Requestor::from_mode(
+                crate::svc::capture::PreviousMode::from_raw(access_mode),
+            ),
+        )
+        .capture_oa()
     } {
         Ok(Some(oa)) => oa,
         Ok(None) => return STATUS_INVALID_PARAMETER,

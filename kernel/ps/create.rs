@@ -150,7 +150,7 @@ fn read_param_string(
     if normalized {
         // SAFETY: `us.Buffer` and `us.Length` came from the single-fetched
         // `RTL_USER_PROCESS_PARAMETERS` snapshot; probed/fault-copied for `UserMode`.
-        let raw = unsafe { capture::capture_bytes(us.Buffer.cast(), byte_len, rq.raw_mode()) }?;
+        let raw = unsafe { rq.nested_in_buf(us.Buffer.cast(), byte_len) }.capture_all()?;
         for c in raw.as_chunks::<2>().0 {
             out.push(u16::from_le_bytes(*c));
         }
@@ -201,12 +201,9 @@ fn capture_process_params_bytes(
                 // SAFETY: `pp.Environment` and `pp.EnvironmentSize` come from the
                 // single-fetched `RTL_USER_PROCESS_PARAMETERS` snapshot.
                 let raw = unsafe {
-                    capture::capture_bytes(
-                        core::ptr::with_exposed_provenance(env_raw),
-                        bytes_len,
-                        rq.raw_mode(),
-                    )
-                }?;
+                    rq.nested_in_buf(core::ptr::with_exposed_provenance(env_raw), bytes_len)
+                }
+                .capture_all()?;
                 environment.reserve(bytes_len / 2 + 2);
                 for c in raw.as_chunks::<2>().0 {
                     environment.push(u16::from_le_bytes(*c));
@@ -232,8 +229,9 @@ fn capture_process_params_bytes(
                 // SAFETY: `UserMode` reads are probed/fault-protected per `u16`;
                 // `KernelMode` contract requires double-NUL termination.
                 let ch = unsafe {
-                    capture::read::<u16>(core::ptr::with_exposed_provenance(addr), rq.raw_mode())
-                }?;
+                    rq.nested_in_buf(core::ptr::with_exposed_provenance(addr), size_of::<u16>())
+                }
+                .read::<u16>()?;
                 environment.push(ch);
                 if ch == 0 {
                     if prev_nul || i == 0 {

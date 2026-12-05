@@ -509,8 +509,16 @@ pub unsafe fn ioctl(
                     serialize_event(ev, &mut out);
                 }
             }
-            // SAFETY: fault-protected copy to caller `UserBuffer`.
-            if unsafe { capture::copy_to_caller(user_out, &out, mode) }.is_err() {
+            // SAFETY: fault-protected copy to caller `UserBuffer` under `IRP.RequestorMode`.
+            let copy_res = unsafe {
+                capture::UserOutBuf::new_result(
+                    user_out,
+                    Ok(max_out),
+                    &capture::Requestor::from_mode(capture::PreviousMode::from_raw(mode)),
+                )
+                .copy_from_slice(&out)
+            };
+            if copy_res.is_err() {
                 // Restore dequeued events on copy-out fault so none are lost.
                 if !batch.is_empty() {
                     let mut sessions = SESSIONS.lock();
