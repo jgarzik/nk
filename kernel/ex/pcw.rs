@@ -35,21 +35,28 @@ const ADD_INSTANCE: usize = 4;
 pub fn host_notification(_event: u32) {}
 
 /// `ExpPcwDisabledStatus`.
+///
+/// Reads the registry outside [`DISABLED_STATUS`] and publishes via
+/// `try_init` (benign race on first concurrent call) so callers never
+/// busy-wait across a blocking registry read.
 fn disabled_status() -> NTSTATUS {
-    *DISABLED_STATUS.get_or_init(|| {
-        let start =
-            match crate::cm::read("Machine\\System\\CurrentControlSet\\Services\\pcw", "Start") {
-                Ok((_, data)) => data
-                    .first_chunk::<4>()
-                    .map_or(0, |b| u32::from_le_bytes(*b)),
-                Err(_) => 0,
-            };
-        if start != 0 {
-            STATUS_SUCCESS
-        } else {
-            STATUS_NOT_IMPLEMENTED
-        }
-    })
+    if let Some(&status) = DISABLED_STATUS.try_get() {
+        return status;
+    }
+    let start = match crate::cm::read("Machine\\System\\CurrentControlSet\\Services\\pcw", "Start")
+    {
+        Ok((_, data)) => data
+            .first_chunk::<4>()
+            .map_or(0, |b| u32::from_le_bytes(*b)),
+        Err(_) => 0,
+    };
+    let status = if start != 0 {
+        STATUS_SUCCESS
+    } else {
+        STATUS_NOT_IMPLEMENTED
+    };
+    let _ = DISABLED_STATUS.try_init(status);
+    status
 }
 
 /// Call routine `index` of `pcw.sys`'s table with `args`, under the

@@ -217,9 +217,9 @@ use crate::arch;
 use crate::ke::thread::{
     ANYWHERE, KeRevertToUserGroupAffinityThread, KeSetPriorityThread,
     KeSetSystemGroupAffinityThread, NORMAL_PRIORITY, Thread, active_stack_bounds, begin, count,
-    create, create_referenced, create_unstarted, current, misc_flags_val, object_field,
-    priority_val, queued_on_processor, raise_ready_selftest, reconsider_selftest, settle,
-    settle_within, switches_here, yield_now,
+    create, create_referenced, create_unstarted, current, current_quantum, misc_flags_val,
+    object_field, priority_val, queued_on_processor, raise_ready_selftest, reconsider_selftest,
+    settle, settle_within, switches_here, yield_now,
 };
 use crate::ke::{irql, pcr};
 use crate::mm;
@@ -290,47 +290,48 @@ pub fn buried_test() -> Result<u32, &'static str> {
         let there = (me + step) % processors;
         let (threads, blocks, frames) = (count(), mm::pool::usage().blocks, mm::free_frame_count());
         let thread = create_referenced(body, 0, NORMAL_PRIORITY, 1 << there)?;
-        // SAFETY: a thread this test holds a reference to, which it
-        // gives up here.
-        let (counted, freed) = unsafe {
-            let counted = match round % 3 {
-                // Asleep until it ends.
-                0 => {
-                    crate::ke::wait::wait(Some(thread.cast()), None);
-                    count()
-                }
-                // Asking again and again, to catch it just ended.
-                1 => {
-                    while crate::ke::wait::wait(Some(thread.cast()), Some(0)) != 0 {
-                        if there == me {
-                            yield_now();
-                        }
-                        core::hint::spin_loop();
-                    }
-                    count()
-                }
-                // Looking under its lock, where its end first shows:
-                // the closest anyone can come to the moment itself.
-                _ => loop {
-                    let seen = {
-                        let _lock = crate::ke::object::ObjectLock::take(thread.cast());
-                        let ended =
-                            crate::ke::object::signal(thread.cast()).load(Ordering::Acquire);
-                        (ended > 0).then(count)
-                    };
-                    if let Some(counted) = seen {
-                        break counted;
-                    }
+        let counted = match round % 3 {
+            // Asleep until it ends.
+            0 => {
+                // SAFETY: a thread this test holds a reference to.
+                unsafe { crate::ke::wait::wait(Some(thread.cast()), None) };
+                count()
+            }
+            // Asking again and again, to catch it just ended.
+            1 => {
+                // SAFETY: a thread this test holds a reference to.
+                while unsafe { crate::ke::wait::wait(Some(thread.cast()), Some(0)) } != 0 {
                     if there == me {
                         yield_now();
                     }
                     core::hint::spin_loop();
-                },
-            };
-            let stack_back = mm::free_frame_count() >= frames;
-            ob::object::dereference(thread.cast());
-            (counted, stack_back && mm::pool::usage().blocks == blocks)
+                }
+                count()
+            }
+            // Looking under its lock, where its end first shows:
+            // the closest anyone can come to the moment itself.
+            _ => loop {
+                let seen = {
+                    // SAFETY: a thread this test holds a reference to.
+                    let ended = unsafe {
+                        let _lock = crate::ke::object::ObjectLock::take(thread.cast());
+                        crate::ke::object::signal(thread.cast()).load(Ordering::Acquire)
+                    };
+                    (ended > 0).then(count)
+                };
+                if let Some(counted) = seen {
+                    break counted;
+                }
+                if there == me {
+                    yield_now();
+                }
+                core::hint::spin_loop();
+            },
         };
+        let stack_back = mm::free_frame_count() >= frames;
+        // SAFETY: this test gives up its reference to `thread`.
+        unsafe { ob::object::dereference(thread.cast()) };
+        let freed = stack_back && mm::pool::usage().blocks == blocks;
         if counted != threads {
             return Err("a thread whose end was seen was still counted");
         }
@@ -410,15 +411,14 @@ pub fn set_priority_test() -> Result<(), &'static str> {
     create(body, 1, 12, 1 << me)?;
     create(body, 2, NORMAL_PRIORITY + 1, 1 << me)?;
     let waiting = TRACE.load(Ordering::Acquire);
-    // SAFETY: as above.
-    let (from_16, after_first, from_10, after_second) = unsafe {
-        // Below the first but not the second: the first runs, now.
-        let from_16 = KeSetPriorityThread(this, 10);
-        let after_first = TRACE.load(Ordering::Acquire);
-        // Back where it started, below the second too.
-        let from_10 = KeSetPriorityThread(this, i32::from(NORMAL_PRIORITY));
-        (from_16, after_first, from_10, TRACE.load(Ordering::Acquire))
-    };
+    // Below the first but not the second: the first runs, now.
+    // SAFETY: `this` is the calling thread.
+    let from_16 = unsafe { KeSetPriorityThread(this, 10) };
+    let after_first = TRACE.load(Ordering::Acquire);
+    // Back where it started, below the second too.
+    // SAFETY: `this` is the calling thread.
+    let from_10 = unsafe { KeSetPriorityThread(this, i32::from(NORMAL_PRIORITY)) };
+    let after_second = TRACE.load(Ordering::Acquire);
     settle(before);
     if (was, from_16, from_10) != (i32::from(NORMAL_PRIORITY), 16, 10) {
         return Err("setting a priority did not return the one before");
@@ -516,6 +516,47 @@ pub fn set_other_priority_test() -> Result<u32, &'static str> {
     let parked_ran = TRACE.load(Ordering::Acquire);
     changes += 4;
 
+    // Ready with a partially spent quantum: changing its priority from another
+    // thread must refill its quantum when it resumes.
+    static QUANTUM_AFTER: AtomicU32 = AtomicU32::new(0);
+    fn spend_then_signal(_: usize) {
+        for _ in 0..8 {
+            let t0 = loop {
+                let ticks = arch::percpu().ticks();
+                if current_quantum() == 1 {
+                    break ticks;
+                }
+                core::hint::spin_loop();
+            };
+            // SAFETY: `OTHER` is an initialised static synchronisation event.
+            unsafe { wait::KeSetEvent(OTHER.ptr(), 0, 0) };
+            let after = current_quantum();
+            if arch::percpu().ticks() == t0 {
+                QUANTUM_AFTER.store(u32::from(after), Ordering::Release);
+                return;
+            }
+            // A clock tick landed inside the preemption window; drop below the
+            // driver so it loops and retries cleanly.
+            // SAFETY: the calling thread is live.
+            unsafe { KeSetPriorityThread(current(), i32::from(NORMAL_PRIORITY + 1)) };
+        }
+    }
+    QUANTUM_AFTER.store(0, Ordering::Release);
+    // SAFETY: static storage nothing waits on (SynchronizationEvent = 1).
+    unsafe { wait::KeInitializeEvent(OTHER.ptr(), 1, 0) };
+    let saved_prio = set(current(), NORMAL_PRIORITY + 2);
+    let refilled = create_referenced(spend_then_signal, 0, NORMAL_PRIORITY + 1, 1 << me)?;
+    for _ in 0..8 {
+        // SAFETY: `OTHER` is an initialised static event.
+        unsafe { wait::wait(Some(OTHER.ptr().cast()), None) };
+        set(refilled, NORMAL_PRIORITY + 3);
+        changes += 1;
+        if QUANTUM_AFTER.load(Ordering::Acquire) != 0 {
+            break;
+        }
+    }
+    set(current(), saved_prio as u8);
+
     // Running on another processor with a lesser thread ready behind
     // it: lowered below that one, it gives way there.
     let processors = crate::ke::smp::online_count();
@@ -576,7 +617,7 @@ pub fn set_other_priority_test() -> Result<u32, &'static str> {
     // SAFETY: threads this test holds references to, which it gives up
     // here; each wait is for that thread's end.
     unsafe {
-        for thread in movers.into_iter().chain([waiting, ready, parked]) {
+        for thread in movers.into_iter().chain([waiting, ready, parked, refilled]) {
             wait::wait(Some(thread.cast()), None);
             ob::object::dereference(thread.cast());
         }
@@ -592,6 +633,9 @@ pub fn set_other_priority_test() -> Result<u32, &'static str> {
     // Asked for 0, a thread with a base priority gets 1.
     if steps != [n - 2, n - 1, low, 1] || parked_ran != 0x12 {
         return Err("a ready thread moved below the running one ran, or lost its priority");
+    }
+    if QUANTUM_AFTER.load(Ordering::Acquire) != u32::from(nk_ke::QUANTUM_TICKS) {
+        return Err("changing another thread's priority did not refill its quantum");
     }
     if !gave_way {
         return Err("a thread lowered while running elsewhere did not give way there");

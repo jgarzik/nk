@@ -597,8 +597,9 @@ pub(crate) fn open_session(
     Ok(STATUS_SUCCESS)
 }
 
-/// `NtNotifyChangeSession`: update a session object's state and sequence
-/// number in response to `LSM` (`lsm.dll`) session lifecycle notifications.
+/// `NtNotifyChangeSession`: validate `LSM` (`lsm.dll`) session lifecycle
+/// notifications and update `active_console_id` on `IO_SESSION_EVENT_CONNECTED`
+/// (session state/sequence numbers are not queried by NK; see `doc/design/absent.md`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn notify_change_session(
     rq: &crate::svc::capture::Requestor<'_>,

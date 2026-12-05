@@ -98,7 +98,7 @@ pub fn set_shared_console_foreground_pid(pid: u64) {
 }
 
 /// Wall-clock time at the epoch, 100 ns units since 1601 (mutable via `NtSetSystemTime`).
-// ATOMIC(stat): wall-clock boot epoch updated by NtSetSystemTime
+// ATOMIC(debt(TimeLock)): wall-clock boot epoch mutated by NtSetSystemTime
 static BOOT_TIME: AtomicU64 = AtomicU64::new(0);
 
 /// The counter's ticks per second.

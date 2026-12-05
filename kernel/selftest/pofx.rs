@@ -577,7 +577,14 @@ fn active_idle() -> Result<u32, &'static str> {
                 // inspects `fx.serving == 0`.
                 let delay: i64 = -10_000; // 1 ms relative
                 for _ in 0..500 {
-                    if fx::test_state(handle).serving == 0 {
+                    if matches!(
+                        fx::test_state(handle),
+                        fx::TestState {
+                            queued: false,
+                            serving: 0,
+                            ..
+                        }
+                    ) {
                         break;
                     }
                     let _ = crate::ke::wait::KeDelayExecutionThread(0, 0, &raw const delay);

@@ -64,25 +64,25 @@ pub struct UserProcessState {
     thread_rundown_done: ObRef<nk_ntabi::ke::KEVENT>,
     pub cookie: u32,
     /// `ProcessDefaultHardErrorMode` (class 12).
-    // ATOMIC(stat): ProcessDefaultHardErrorMode independent scalar
+    // ATOMIC(debt(ProcessLock)): ProcessDefaultHardErrorMode mutable process state
     pub default_hard_error_mode: AtomicU32,
     /// `ProcessPriorityClass` (class 18): low byte = Foreground, high byte = PriorityClass.
     // ATOMIC(debt(Process)): ProcessPriorityClass duplicated beside Process.priority_class
     pub priority_class: AtomicU16,
     /// `ProcessBreakOnTermination` (class 29).
-    // ATOMIC(stat): ProcessBreakOnTermination independent scalar
+    // ATOMIC(debt(ProcessLock)): ProcessBreakOnTermination mutable process state
     pub break_on_termination: AtomicU32,
     /// `ProcessExecuteFlags` (class 34; defaults to DEP enabled + permanent `0x0A`).
-    // ATOMIC(stat): ProcessExecuteFlags independent scalar
+    // ATOMIC(debt(ProcessLock)): ProcessExecuteFlags mutable process security state
     pub execute_flags: AtomicU32,
     /// `ProcessConsoleHostProcess` (class 49 / `0x31`).
-    // ATOMIC(stat): ProcessConsoleHostProcess independent scalar
+    // ATOMIC(debt(ProcessLock)): ProcessConsoleHostProcess mutable process state
     pub console_host_process: AtomicU64,
     /// `ProcessRaiseUMExceptionOnInvalidHandleClose` (class 71).
-    // ATOMIC(stat): ProcessRaiseUMExceptionOnInvalidHandleClose independent scalar
+    // ATOMIC(debt(ProcessLock)): ProcessRaiseUMExceptionOnInvalidHandleClose mutable process state
     pub raise_on_invalid_handle_close: AtomicU32,
     /// `ProcessMitigationPolicy` (class 52): stored flags payload per policy enum.
-    // ATOMIC(stat): ProcessMitigationPolicy per-policy independent scalars
+    // ATOMIC(debt(ProcessLock)): ProcessMitigationPolicy mutable process security state
     pub mitigation_policies: [AtomicU64; MAX_MITIGATION_POLICIES],
 }
 
@@ -1235,11 +1235,12 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
     if prev == 1 {
         // Last thread of the process exited: ensure termination flags/status
         // are published (for natural last-thread exit without
-        // `NtTerminateProcess`), drain any in-flight `create_thread` calls,
-        // terminate any thread that slipped in before `THREAD_GATE_TERMINATED`
-        // was visible, and run final process-exit teardown in this thread's
-        // context (`PsGetCurrentProcess() == proc_ptr`) only once zero active
-        // threads remain.
+        // `NtTerminateProcess`), drain any in-flight `create_thread` calls via
+        // `drain_thread_creation()` (`thread_rundown`), terminate any thread
+        // that slipped in before `thread_rundown` closed, and run final
+        // process-exit teardown in this thread's context
+        // (`PsGetCurrentProcess() == proc_ptr`) only once zero active threads
+        // remain.
         // SAFETY: `proc_ptr` is kept alive by `me`'s process reference.
         unsafe {
             let st_ptr = proc_ptr

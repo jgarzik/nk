@@ -126,7 +126,7 @@ Allowed classes:
 - **`abi`:** a driver binary, Win32k caller, or assembly stub performs an interlocked or unsynchronised access on that word (naming the WDK macro, export, or asm symbol). Permitted only in `kernel/arch/`, `kernel/hal/dispatch.rs`, `kernel/kd/variables.rs`, `kernel/po/mod.rs` (Win32k `PBOOLEAN`), or `#[unsafe(no_mangle)]` / `pub static` WDK exports.
 - **`lock`:** the word implements a lock, reference count, or rundown primitive.
 - **`protocol(<Heading>)`:** a written lock-free publication, handoff, or SMP protocol with explicit lifetime protection; `<Heading>` must match a Markdown heading in this document (`doc/LOCKING.md`).
-- **`stat`:** a counter, monotonic ID generator, or diagnostic/configuration knob whose staleness is harmless.
+- **`stat`:** a counter, monotonic ID generator, or read-mostly boot/diagnostic knob whose staleness is harmless (never mutable object or protocol state).
 - **`debt(<target>)`:** transitional tag for an unmigrated atomic that should move to `BootOnce`, `OwnerCell`, `LockedCell`, or a named lock; tracked as a strictly decreasing ratchet (`atomics_debt`) in `tools/unsafe_ratchet.toml`.
 
 Anything else is not an atomic: boot-initialized values use `nk_ke::BootOnce<T>`, CPU/thread-affine state uses `nk_ke::OwnerCell<T, W>` with an `OwnerWitness`, and lock-guarded state lives inside its lock (`SpinLock<T>`) or uses `nk_ke::LockedCell<T, L>` / `nk_ke::PeekCell<A, L>`. Private static atomics in production code must have at least one reader (zero write-only statics).

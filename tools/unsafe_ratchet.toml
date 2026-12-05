@@ -117,17 +117,17 @@ safe_fn_raw_ptr = 321
 unsafe_impl_send_sync = 92
 missing_invariants = 20
 per_the_contract_safe = 33
-per_the_contract_interior = 834
+per_the_contract_interior = 833
 mode_lowering = 82
 dot_body = 77
 provenance = 292
 ignored_user_params = 56
-atomics = 246
-atomics_debt = 77
+atomics = 247
+atomics_debt = 97
 seq_cst = 90
 
 [selftest]
-unsafe_stmts = 6315
+unsafe_stmts = 6309
 per_the_contract = 69
 provenance = 99
 dot_body = 17
@@ -193,7 +193,7 @@ dot_body = 5
 provenance = 6
 ignored_user_params = 1
 atomics = 8
-atomics_debt = 5
+atomics_debt = 6
 seq_cst = 0
 
 [subsystems.etw]
@@ -225,7 +225,7 @@ dot_body = 5
 provenance = 23
 ignored_user_params = 18
 atomics = 15
-atomics_debt = 1
+atomics_debt = 2
 seq_cst = 6
 
 [subsystems.export]
@@ -273,7 +273,7 @@ dot_body = 0
 provenance = 2
 ignored_user_params = 0
 atomics = 11
-atomics_debt = 6
+atomics_debt = 7
 seq_cst = 0
 
 [subsystems.io]
@@ -315,13 +315,13 @@ safe_fn_raw_ptr = 21
 unsafe_impl_send_sync = 5
 missing_invariants = 0
 per_the_contract_safe = 1
-per_the_contract_interior = 142
+per_the_contract_interior = 141
 mode_lowering = 10
 dot_body = 2
 provenance = 10
 ignored_user_params = 0
-atomics = 50
-atomics_debt = 11
+atomics = 51
+atomics_debt = 14
 seq_cst = 20
 
 [subsystems.ldr]
@@ -417,7 +417,7 @@ dot_body = 2
 provenance = 62
 ignored_user_params = 0
 atomics = 22
-atomics_debt = 3
+atomics_debt = 9
 seq_cst = 3
 
 [subsystems.root]
@@ -449,7 +449,7 @@ dot_body = 0
 provenance = 30
 ignored_user_params = 0
 atomics = 4
-atomics_debt = 0
+atomics_debt = 1
 seq_cst = 6
 
 [subsystems.se]
@@ -465,7 +465,7 @@ dot_body = 1
 provenance = 3
 ignored_user_params = 7
 atomics = 11
-atomics_debt = 1
+atomics_debt = 8
 seq_cst = 0
 
 [subsystems.svc]

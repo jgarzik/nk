@@ -69,7 +69,7 @@ pub struct Raised {
 pub fn raise_to(level: u8) -> Raised {
     if level >= DISPATCH_LEVEL {
         let res = {
-            let _irq = arch::InterruptsOff::new();
+            let irq = arch::InterruptsOff::new();
             let old = current();
             if let Err(v) = nk_ke::check_raise(old, level) {
                 Err(v)
@@ -85,7 +85,7 @@ pub fn raise_to(level: u8) -> Raised {
                     Ok(token) => {
                         // SAFETY: `check_raise` verified `level >= old`.
                         unsafe { arch::set_irql(level) };
-                        super::percpu::PerCpu::spin_guard_enter();
+                        super::percpu::PerCpu::spin_guard_enter_masked(&irq);
                         Ok((token, held_depth))
                     }
                     Err(v) => Err(v),
@@ -124,7 +124,7 @@ pub fn raise_to(level: u8) -> Raised {
         // Early boot before threading starts: single-CPU fallback with interrupts masked.
         None => {
             let res = {
-                let _irq = arch::InterruptsOff::new();
+                let irq = arch::InterruptsOff::new();
                 // SAFETY: interrupts are masked on this processor.
                 let held_depth = unsafe { arch::percpu().held() }.depth() as u8;
                 // SAFETY: interrupts are masked on this processor.
@@ -132,7 +132,7 @@ pub fn raise_to(level: u8) -> Raised {
                     Ok(token) => {
                         // SAFETY: `check_raise` verified `level >= old`.
                         unsafe { arch::set_irql(level) };
-                        super::percpu::PerCpu::spin_guard_enter();
+                        super::percpu::PerCpu::spin_guard_enter_masked(&irq);
                         Ok((token, held_depth))
                     }
                     Err(v) => Err(v),
@@ -164,7 +164,7 @@ impl Drop for Raised {
     fn drop(&mut self) {
         if self.per_cpu {
             let err = {
-                let _irq = arch::InterruptsOff::new();
+                let irq = arch::InterruptsOff::new();
                 // SAFETY: interrupts are masked on this processor across the
                 // LIFO check, `IrqlStack::pop`, `spin_guard_leave`, and IRQL
                 // restore so no interrupt or migration can split the teardown.
@@ -178,7 +178,7 @@ impl Drop for Raised {
                             if let Err(v) = nk_ke::check_lower(current(), old) {
                                 Some(v)
                             } else {
-                                super::percpu::PerCpu::spin_guard_leave();
+                                super::percpu::PerCpu::spin_guard_leave_masked(&irq);
                                 // SAFETY: `check_lower` verified `old <= current()`.
                                 unsafe { arch::set_irql(old) };
                                 None

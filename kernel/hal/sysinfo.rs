@@ -66,7 +66,7 @@ const _: () = assert!(size_of::<BadIoAddress>() == 0x18);
 
 /// The configuration address AML last wrote to port 0xCF8, and above
 /// bit 32 whether it has written one.
-// ATOMIC(stat): last CF8 PCI config address written by AML
+// ATOMIC(debt(Rank::PciConfig)): CF8 PCI config address half of two-step AML address/data protocol
 static AML_PCI_ADDRESS: AtomicU64 = AtomicU64::new(0);
 
 /// The handler of the PCI configuration ports in the list: AML's

@@ -1147,6 +1147,11 @@ impl<T> BootOnce<T> {
     /// another caller is concurrently initializing). If an initializing closure
     /// unwinds, state resets to uninitialized and any concurrent or subsequent
     /// caller retries initialization with its own `init`.
+    ///
+    /// `init` must be fast and **must not block or sleep** (e.g., no I/O or
+    /// passive-lock waits), because concurrent callers busy-wait with
+    /// `core::hint::spin_loop()`. For blocking initializers, compute outside
+    /// and publish with [`try_init`](Self::try_init).
     pub fn get_or_init(&self, init: impl FnOnce() -> T) -> &T {
         loop {
             match self.state.load(Ordering::Acquire) {

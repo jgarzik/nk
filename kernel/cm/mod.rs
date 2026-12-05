@@ -580,7 +580,7 @@ fn status(error: Error) -> NTSTATUS {
 #[repr(C)]
 pub struct KeyBody {
     pub index: usize,
-    // ATOMIC(stat): per-key handle tag bitmask updated independently
+    // ATOMIC(debt(cm::HIVE)): mutable per-key handle tag bitmask state
     pub handle_tags: core::sync::atomic::AtomicU32,
 }
 

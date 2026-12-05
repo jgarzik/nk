@@ -391,23 +391,11 @@ pub(super) fn leave_object_lock_sorted(id: usize, prev_id: usize, old_irql: u8) 
     irql::lower(old_irql);
 }
 
-/// Take `lock`, known by `id`, of `rank`: what [`SpinLock::lock`] does,
-/// apart from its type.
+/// Take `lock`, known by `id`, of `rank`: what [`SpinLock::acquire_split`] does.
 fn acquire(lock: &TicketLock, id: usize, rank: Rank) -> u8 {
     let old_irql = enter(id, rank);
     lock.lock();
     old_irql
-}
-
-/// Take `lock` if immediately free, returning the previous IRQL on success.
-fn try_acquire(lock: &TicketLock, id: usize, rank: Rank) -> Option<u8> {
-    let old_irql = enter(id, rank);
-    if lock.try_lock() {
-        Some(old_irql)
-    } else {
-        leave(id, old_irql);
-        None
-    }
 }
 
 /// Free `lock` and undo [`acquire`].
@@ -429,10 +417,58 @@ pub struct Ranked {
     _not_send: core::marker::PhantomData<*mut ()>,
 }
 
+/// Raise to the level of `rank`, record `id` in the held-lock stack, record
+/// RAII guard entry, and snapshot the per-CPU `IrqlStack` depth — all under
+/// a single `InterruptsOff` scope.
+fn enter_guard(id: usize, rank: Rank) -> (u8, u8) {
+    let old_irql = irql::raise(rank.level());
+    let res = {
+        let irq = arch::InterruptsOff::new();
+        let cpu = arch::percpu();
+        // SAFETY: interrupts are masked on this processor across `held` and `irql_stack`.
+        let r = unsafe {
+            cpu.held()
+                .acquire(id, rank as u8)
+                .map(|()| cpu.irql_stack().depth() as u8)
+        };
+        if r.is_ok() {
+            super::percpu::PerCpu::spin_guard_enter_masked(&irq);
+        }
+        r
+    };
+    match res {
+        Ok(irql_depth) => (old_irql, irql_depth),
+        Err(v) => irql::violation(v),
+    }
+}
+
+/// Verify optional `expected_irql_depth`, record RAII guard exit, release `id`
+/// from the held-lock stack — all under a single `InterruptsOff` scope — then
+/// lower IRQL back to `old_irql`.
+fn leave_guard(id: usize, old_irql: u8, expected_irql_depth: Option<u8>) {
+    let err = {
+        let irq = arch::InterruptsOff::new();
+        let cpu = arch::percpu();
+        // SAFETY: interrupts are masked on this processor across `irql_stack` and `held`.
+        let depth_mismatch = expected_irql_depth
+            .is_some_and(|expected| unsafe { cpu.irql_stack() }.depth() as u8 != expected);
+        if depth_mismatch {
+            Some(nk_ke::Violation::NotInnermost)
+        } else {
+            super::percpu::PerCpu::spin_guard_leave_masked(&irq);
+            // SAFETY: interrupts are masked on this processor.
+            unsafe { cpu.held() }.release(id).err()
+        }
+    };
+    if let Some(v) = err {
+        irql::violation(v);
+    }
+    irql::lower(old_irql);
+}
+
 impl Ranked {
     pub fn enter(id: usize, rank: Rank) -> Self {
-        let old_irql = enter(id, rank);
-        super::percpu::PerCpu::spin_guard_enter();
+        let (old_irql, _) = enter_guard(id, rank);
         Self {
             id,
             old_irql,
@@ -443,8 +479,7 @@ impl Ranked {
 
 impl Drop for Ranked {
     fn drop(&mut self) {
-        super::percpu::PerCpu::spin_guard_leave();
-        leave(self.id, self.old_irql);
+        leave_guard(self.id, self.old_irql, None);
     }
 }
 
@@ -491,9 +526,8 @@ impl<T> SpinLock<T> {
     }
 
     pub fn lock(&self) -> Guard<'_, T> {
-        let old_irql = acquire(&self.lock, self.id(), self.rank);
-        let irql_depth = irql::cpu_stack_depth();
-        super::percpu::PerCpu::spin_guard_enter();
+        let (old_irql, irql_depth) = enter_guard(self.id(), self.rank);
+        self.lock.lock();
         Guard {
             lock: self,
             old_irql,
@@ -504,16 +538,18 @@ impl<T> SpinLock<T> {
 
     /// Take the lock only if immediately uncontended; never spins.
     pub fn try_lock(&self) -> Option<Guard<'_, T>> {
-        try_acquire(&self.lock, self.id(), self.rank).map(|old_irql| {
-            let irql_depth = irql::cpu_stack_depth();
-            super::percpu::PerCpu::spin_guard_enter();
-            Guard {
+        let (old_irql, irql_depth) = enter_guard(self.id(), self.rank);
+        if self.lock.try_lock() {
+            Some(Guard {
                 lock: self,
                 old_irql,
                 irql_depth,
                 _not_send: core::marker::PhantomData,
-            }
-        })
+            })
+        } else {
+            leave_guard(self.id(), old_irql, None);
+            None
+        }
     }
 
     /// Take the lock even if it is held, checking nothing. For the path
@@ -566,11 +602,8 @@ impl<T> DerefMut for Guard<'_, T> {
 
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
-        if irql::cpu_stack_depth() != self.irql_depth {
-            irql::violation(nk_ke::Violation::NotInnermost);
-        }
-        super::percpu::PerCpu::spin_guard_leave();
-        release(&self.lock.lock, self.lock.id(), self.old_irql);
+        self.lock.lock.unlock();
+        leave_guard(self.lock.id(), self.old_irql, Some(self.irql_depth));
     }
 }
 

@@ -81,30 +81,30 @@ pub struct TokenBody {
     magic: u64,
     /// Mutable session ID updated by `NtSetInformationToken(TokenSessionId)`
     /// and `ps::session::set_process_session`.
-    // ATOMIC(stat): independent token session ID scalar
+    // ATOMIC(debt(TokenBody::defaults)): mutable token session ID state
     session_id: AtomicU32,
     /// Mutable `TOKEN_MANDATORY_POLICY` flags (default `1` = `NO_WRITE_UP`).
-    // ATOMIC(stat): independent TOKEN_MANDATORY_POLICY scalar
+    // ATOMIC(debt(TokenBody::defaults)): mutable TOKEN_MANDATORY_POLICY security state
     mandatory_policy: AtomicU32,
     /// Mutable `TokenUIAccess` flag (default `1` for system tokens).
-    // ATOMIC(stat): independent TokenUIAccess flag
+    // ATOMIC(debt(TokenBody::defaults)): mutable TokenUIAccess security state
     ui_access: AtomicU32,
     /// Mutable `TokenVirtualizationAllowed` flag.
-    // ATOMIC(stat): independent TokenVirtualizationAllowed flag
+    // ATOMIC(debt(TokenBody::defaults)): mutable TokenVirtualizationAllowed security state
     virtualization_allowed: AtomicU32,
     /// Mutable `TokenVirtualizationEnabled` flag.
-    // ATOMIC(stat): independent TokenVirtualizationEnabled flag
+    // ATOMIC(debt(TokenBody::defaults)): mutable TokenVirtualizationEnabled security state
     virtualization_enabled: AtomicU32,
     /// Mutable integrity-level RID (`S-1-16-<rid>`), or `u32::MAX` if no
     /// mandatory label is present (`TokenIntegrityLevel`).
     // ATOMIC(protocol(Lock-Free Publication and Claims)): monotonically lowered integrity RID updated via CAS
     integrity_rid: AtomicU32,
     /// Mutable `TOKEN_ORIGIN.OriginatingLogonSession` LUID.
-    // ATOMIC(stat): independent TOKEN_ORIGIN LUID scalar
+    // ATOMIC(debt(TokenBody::defaults)): mutable TOKEN_ORIGIN state
     origin: AtomicU64,
     /// `TokenId` of the token this token was derived from (via duplicate,
     /// filter, or LowBox creation), or `0` for root tokens.
-    // ATOMIC(stat): independent parent TokenId scalar
+    // ATOMIC(debt(TokenBody::defaults)): mutable parent TokenId state
     parent_token_id: AtomicU64,
     /// Bitmask of currently enabled privileges (bit `1u64 << luid` for
     /// `luid < 64`), updated atomically by `NtAdjustPrivilegesToken`.

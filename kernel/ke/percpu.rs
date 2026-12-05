@@ -119,28 +119,28 @@ impl PerCpu {
         unsafe { &mut *self.irql_stack.get() }
     }
 
-    /// Record entry into an NK Rust RAII spinlock guard on the current processor.
+    /// Record entry into an NK Rust RAII spinlock guard on the current processor
+    /// using an already-held `InterruptsOff` witness.
     #[inline]
-    pub fn spin_guard_enter() {
-        let irq = arch::InterruptsOff::new();
-        arch::percpu().nk_spin_guards.update(&irq, |n| n + 1);
+    pub fn spin_guard_enter_masked(irq: &arch::InterruptsOff) {
+        arch::percpu().nk_spin_guards.update(irq, |n| n + 1);
     }
 
-    /// Record drop of an NK Rust RAII spinlock guard on the current processor.
+    /// Record drop of an NK Rust RAII spinlock guard on the current processor
+    /// using an already-held `InterruptsOff` witness.
     ///
     /// Must run while IRQL is still `>= DISPATCH_LEVEL` (pinned to this CPU).
     /// Clamps `nk_spin_covered` to the new depth so `nk_spin_covered <=
     /// nk_spin_guards` holds on this CPU even when an SEH unwind drops the
     /// guard and lowers IRQL below `DISPATCH_LEVEL`.
     #[inline]
-    pub fn spin_guard_leave() {
-        let irq = arch::InterruptsOff::new();
+    pub fn spin_guard_leave_masked(irq: &arch::InterruptsOff) {
         let cpu = arch::percpu();
-        let prev = cpu.nk_spin_guards.get(&irq);
+        let prev = cpu.nk_spin_guards.get(irq);
         debug_assert!(prev > 0, "PerCpu::nk_spin_guards underflow");
         let new_depth = prev.saturating_sub(1);
-        cpu.nk_spin_guards.set(&irq, new_depth);
-        cpu.nk_spin_covered.update(&irq, |c| c.min(new_depth));
+        cpu.nk_spin_guards.set(irq, new_depth);
+        cpu.nk_spin_covered.update(irq, |c| c.min(new_depth));
     }
 
     /// Current count of live NK Rust RAII spinlock guards on the current processor.
