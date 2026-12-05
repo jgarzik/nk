@@ -73,12 +73,18 @@ pub unsafe trait IntoBytes: Copy + 'static {
 pub trait Pod: FromBytes + IntoBytes {}
 impl<T: FromBytes + IntoBytes> Pod for T {}
 
-/// Exact type-equality witness used by [`impl_from_bytes_struct!`] and
-/// [`impl_pod_struct!`] so deref and pointer coercions cannot slip an invalid
-/// field type past the compile-time field check.
+mod sealed {
+    pub trait Sealed {}
+    impl<T> Sealed for (T, T) {}
+}
+
+/// Sealed exact type-equality witness on a 2-tuple `(A, B)`, used by
+/// [`impl_from_bytes_struct!`] and [`impl_pod_struct!`] so neither deref/pointer
+/// coercions nor downstream orphan-rule trait impls can slip an invalid field
+/// type past the compile-time field check.
 #[doc(hidden)]
-pub trait SameType<T> {}
-impl<T> SameType<T> for T {}
+pub trait SamePair: sealed::Sealed {}
+impl<T> SamePair for (T, T) {}
 
 macro_rules! impl_pod_prim {
     ($($T:ty),* $(,)?) => {
@@ -154,13 +160,18 @@ macro_rules! impl_from_bytes_struct {
         const _: () = {
             fn _assert_from_bytes<P: $crate::FromBytes>() {}
             $( let _ = _assert_from_bytes::<$F>; )*
-            fn _assert_same<A: $crate::SameType<B>, B>(_: A) {}
+            fn _assert_same<A, B>(_: *mut A)
+            where
+                (A, B): $crate::SamePair,
+            {}
             fn _check_fields(v: $T) {
                 // Exhaustive destructuring guarantees no unlisted field can be
-                // added to `$T` without also being checked; by-value `SameType`
-                // prevents deref/pointer coercions from slipping past the check.
-                let $T { $($f),* } = v;
-                $( _assert_same::<_, $F>($f); )*
+                // added to `$T` without also being checked; `&raw mut $f`
+                // produces an invariant `*mut A` blocking all deref, DerefMut,
+                // unsizing, and pointer-mutability coercions, and sealed
+                // `SamePair` blocks downstream witness forging.
+                let $T { $(mut $f),* } = v;
+                $( _assert_same::<_, $F>(&raw mut $f); )*
             }
             let _ = _check_fields;
         };
@@ -232,20 +243,35 @@ macro_rules! impl_from_bytes_struct {
 /// struct CoercedDeref { w: DerefWrap }
 /// nk_pod::impl_pod_struct!(CoercedDeref { w: u64 });
 /// ```
+///
+/// Rejects downstream forging of the type-equality witness via orphan rules:
+/// ```compile_fail
+/// #[repr(C)]
+/// #[derive(Clone, Copy)]
+/// struct LocalBool(bool);
+/// impl nk_pod::SamePair for (LocalBool, u8) {}
+/// #[repr(C)]
+/// #[derive(Clone, Copy)]
+/// struct Forged { b: LocalBool }
+/// nk_pod::impl_pod_struct!(Forged { b: u8 });
+/// ```
 #[macro_export]
 macro_rules! impl_pod_struct {
     ($T:path { $($f:ident : $F:ty),* $(,)? }) => {
         const _: () = {
             fn _assert_pod<P: $crate::Pod>() {}
             $( let _ = _assert_pod::<$F>; )*
-            fn _assert_same<A: $crate::SameType<B>, B>(_: A) {}
+            fn _assert_same<A, B>(_: *mut A)
+            where
+                (A, B): $crate::SamePair,
+            {}
             fn _check_fields(v: $T) {
-                let $T { $($f),* } = v;
-                $( _assert_same::<_, $F>($f); )*
+                let $T { $(mut $f),* } = v;
+                $( _assert_same::<_, $F>(&raw mut $f); )*
             }
             let _ = _check_fields;
             assert!(
-                core::mem::size_of::<$T>() == 0usize $(+ core::mem::size_of::<$F>())*,
+                ::core::mem::size_of::<$T>() == 0usize $(+ ::core::mem::size_of::<$F>())*,
                 concat!(stringify!($T), " has implicit padding bytes and cannot implement IntoBytes/Pod")
             );
         };
