@@ -1565,12 +1565,40 @@ fn table_direct(key: *mut c_void, export: Export) -> Result<(), &'static str> {
             direct(0, val, buffer.as_mut_ptr(), REG_BINARY),
         ],
     );
-    if (found, buffer, top, missing)
+    // `SUBKEY` and `REQUIRED` entries never use default data, so Windows
+    // drivers frequently leave `DefaultType`/`DefaultData`/`DefaultLength`
+    // uninitialized on the stack; `RtlQueryRegistryValues` must ignore them.
+    let mut garbage_buf = [E; 6];
+    garbage_buf[0] = 24;
+    let garbage_subkey = on_key(
+        export,
+        &[
+            RTL_QUERY_REGISTRY_TABLE {
+                Flags: SUBKEY,
+                Name: beta.as_ptr().cast_mut(),
+                DefaultType: REG_SZ,
+                DefaultData: core::ptr::without_provenance_mut(0xDEAD_BEEF),
+                DefaultLength: 0xFFFF_FFFF,
+                ..END
+            },
+            RTL_QUERY_REGISTRY_TABLE {
+                Flags: DIRECT | REQUIRED | TYPECHECK,
+                Name: val.as_ptr().cast_mut(),
+                EntryContext: garbage_buf.as_mut_ptr().cast(),
+                DefaultType: (REG_BINARY << 24) | REG_SZ,
+                DefaultData: core::ptr::without_provenance_mut(0xDEAD_BEEF),
+                DefaultLength: 0xFFFF_FFFF,
+                ..END
+            },
+        ],
+    );
+    if (found, buffer, top, missing, garbage_subkey)
         != (
             0,
             [5, REG_BINARY, 0x0403_0201, 0xEEEE_EE05, E, E],
             0x5566_7788,
             NOT_FOUND,
+            0,
         )
     {
         return Err("a subkey entry did not move the entries after it, there and back");

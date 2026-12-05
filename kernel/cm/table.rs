@@ -170,6 +170,11 @@ unsafe fn rows(table: *const RTL_QUERY_REGISTRY_TABLE) -> Option<Vec<Row>> {
         if routine == 0 && name.is_null() {
             break;
         }
+        // Only read `DefaultData` / `DefaultLength` on rows that can actually
+        // fall back to a default value (`Name != NULL`, neither `SUBKEY` nor
+        // `REQUIRED` set, and `DefaultType & 0xFF != REG_NONE`). Windows
+        // drivers routinely leave default fields uninitialized on `SUBKEY`,
+        // `REQUIRED`, and unnamed enumeration/`NOVALUE` rows.
         // SAFETY: per the contract.
         let (name, default_data) = unsafe {
             let name = if name.is_null() {
@@ -177,10 +182,15 @@ unsafe fn rows(table: *const RTL_QUERY_REGISTRY_TABLE) -> Option<Vec<Row>> {
             } else {
                 Some(units(name, wide_len(name))?)
             };
-            (
-                name,
-                default_data(default_type & 0xFF, data.cast(), length)?,
-            )
+            let uses_default = name.is_some()
+                && (flags & (nk_cm::query::SUBKEY | nk_cm::query::REQUIRED)) == 0
+                && (default_type & 0xFF) != REG_NONE;
+            let default_data = if uses_default {
+                default_data(default_type & 0xFF, data.cast(), length)?
+            } else {
+                Vec::new()
+            };
+            (name, default_data)
         };
         rows.try_reserve(1).ok()?;
         rows.push(Row {
