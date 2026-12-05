@@ -2821,13 +2821,12 @@ pub fn print_all() {
 }
 
 /// Metadata for NT service `index` (`0..SERVICE_COUNT`), if in range.
-#[allow(dead_code)]
 pub fn meta(index: u32) -> Option<&'static ServiceMeta> {
     SERVICE_META.get(index as usize)
 }
 
 /// Whether NT service `index` has a registered handler in `HANDLERS`.
-#[allow(dead_code)]
+#[cfg(feature = "selftest")]
 pub fn is_registered(index: u32) -> bool {
     HANDLERS.get(index as usize).is_some_and(Option::is_some)
 }

@@ -435,7 +435,7 @@ pub(super) fn create_enlistment_handle(
         oa,
         false,
         &object::EN_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     )?;
     create_enlistment_inner(
         rm,

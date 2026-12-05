@@ -299,13 +299,13 @@ fn nt_transfer_file(
         Some(v) => Some(v),
     };
     let (file_ref, granted) =
-        file::reference_file_for_io(file_handle.as_u64(), mode, file::transfer_needs(major))?;
+        file::reference_file_for_io(file_handle.as_u64(), rq, file::transfer_needs(major))?;
     let fo = file_ref.as_ptr();
     // SAFETY: `file_ref` keeps `fo` alive.
     let is_sync = unsafe { (*fo).Flags & FO_SYNCHRONOUS_IO != 0 };
     if !is_sync {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
-        // SAFETY: `io_status_block` and `buf` satisfy `mode`; consumes `file_ref`.
+        // SAFETY: `io_status_block` and `buf` satisfy `rq`; consumes `file_ref`.
         return unsafe {
             file::transfer_referenced_async(
                 file_ref,
@@ -313,7 +313,7 @@ fn nt_transfer_file(
                 major,
                 buf,
                 off,
-                mode,
+                rq,
                 file::AsyncCompletion {
                     event_handle: ev_opt,
                     apc_routine: apc_routine.addr(),
@@ -327,7 +327,7 @@ fn nt_transfer_file(
     let sync_lock = unsafe { SyncFileLock::acquire_for(fo, mode) }?;
     let ev_ref = prepare_io_event(rq, event)?;
     crate::ke::seh::drop_on_unwind((ev_ref, sync_lock), |(ev_ref, _)| {
-        // SAFETY: `buf` satisfies `mode`; consumes `file_ref`.
+        // SAFETY: `buf` satisfies `rq`; consumes `file_ref`.
         let r = unsafe {
             file::transfer_referenced_sync(
                 file_ref,
@@ -335,7 +335,7 @@ fn nt_transfer_file(
                 major,
                 buf,
                 off,
-                mode,
+                rq,
                 io_status_block.addr(),
             )
         }
@@ -470,19 +470,20 @@ pub fn write_file(
 
 /// [`NtQueryVolumeInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryvolumeinformationfile).
 pub fn query_volume_information_file(
-    rq: &Requestor<'_>,
+    _rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     fs_information: UserOutBuf<'_>,
     _length: u32,
     fs_information_class: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.mode();
     io_status_block.probe_write(1)?;
-    let out = file::Buffer::from_user_out(fs_information)?;
-    let r =
-        file::query_volume_information_as(file_handle.as_u64(), fs_information_class, out, mode)
-            .map_err(io_error_to_status)?;
+    let r = file::query_volume_information_as(
+        file_handle.as_u64(),
+        fs_information_class,
+        fs_information,
+    )
+    .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
         Status: r.status,
         Information: r.information,
@@ -494,18 +495,16 @@ pub fn query_volume_information_file(
 /// [`NtSetVolumeInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetvolumeinformationfile):
 /// send `IRP_MJ_SET_VOLUME_INFORMATION` to set volume metadata.
 pub fn set_volume_information_file(
-    rq: &Requestor<'_>,
+    _rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     fs_information: UserInBuf<'_>,
     _length: u32,
     fs_information_class: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.mode();
     io_status_block.probe_write(1)?;
-    let input = file::Buffer::from_user_in(fs_information)?;
     let r =
-        file::set_volume_information_as(file_handle.as_u64(), fs_information_class, input, mode)
+        file::set_volume_information_as(file_handle.as_u64(), fs_information_class, fs_information)
             .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
         Status: r.status,
@@ -927,10 +926,10 @@ fn nt_control_file(
     // Resolve `file_handle` ONCE before trying Fast I/O or the IRP path to
     // eliminate double-lookup TOCTOU.
     let (file_ref, granted) =
-        file::reference_file_for_io(h, mode, file::control_needs(control_code))?;
+        file::reference_file_for_io(h, rq, file::control_needs(control_code))?;
     if !is_fsctl {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
-        // SAFETY: `file_ref` holds a live `FILE_OBJECT`; buffers satisfy `mode`.
+        // SAFETY: `file_ref` holds a live `FILE_OBJECT`; buffers satisfy `rq`.
         if let Some(r) = unsafe {
             file::try_fast_device_control(
                 &file_ref,
@@ -941,7 +940,7 @@ fn nt_control_file(
                 event.as_raw().expose_provenance(),
                 apc_routine.addr(),
                 apc_context.addr(),
-                mode,
+                rq,
             )
         }? {
             let iosb = IO_STATUS_BLOCK {
@@ -998,7 +997,7 @@ fn nt_control_file(
     };
     if !is_sync {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
-        // SAFETY: `io_status_block` and buffers satisfy `mode`; consumes `file_ref`.
+        // SAFETY: `io_status_block` and buffers satisfy `rq`; consumes `file_ref`.
         return match unsafe {
             file::control_referenced_async(
                 file_ref,
@@ -1007,7 +1006,7 @@ fn nt_control_file(
                 control_code,
                 input,
                 output,
-                mode,
+                rq,
                 file::AsyncCompletion {
                     event_handle: ev_opt,
                     apc_routine: apc_routine.addr(),
@@ -1027,7 +1026,7 @@ fn nt_control_file(
     let sync_lock = unsafe { SyncFileLock::acquire_for(fo, mode) }?;
     let ev_ref = prepare_io_event(rq, event)?;
     crate::ke::seh::drop_on_unwind((ev_ref, sync_lock), |(ev_ref, _)| {
-        // SAFETY: buffers satisfy `mode`; consumes `file_ref`.
+        // SAFETY: buffers satisfy `rq`; consumes `file_ref`.
         let res = unsafe {
             file::control_referenced_sync(
                 file_ref,
@@ -1036,7 +1035,7 @@ fn nt_control_file(
                 control_code,
                 input,
                 output,
-                mode,
+                rq,
                 io_status_block.addr(),
             )
         };
@@ -1134,7 +1133,6 @@ pub fn query_information_file(
     const FILE_MODE_INFORMATION: u32 = 16;
     const FILE_ALIGNMENT_INFORMATION: u32 = 17;
 
-    let mode = rq.mode();
     let len = length as usize;
 
     // Classes answered directly by the I/O manager from `FILE_OBJECT` / handle
@@ -1216,10 +1214,10 @@ pub fn query_information_file(
 
     io_status_block.probe_write(1)?;
     let out = file::Buffer::from_user_out(file_information)?;
-    // SAFETY: `out` satisfies `mode`; `query_information_as` validates handle first,
+    // SAFETY: `out` satisfies `rq`; `query_information_as` validates handle first,
     // probes user buffer, and enforces bounded system-buffer allocation.
     let r = unsafe {
-        file::query_information_as(file_handle.as_u64(), file_information_class, out, mode)
+        file::query_information_as(file_handle.as_u64(), file_information_class, out, rq)
     }
     .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
@@ -1248,7 +1246,6 @@ pub fn set_information_file(
     const FO_SEQUENTIAL_ONLY: u32 = 0x0000_0020;
     const SYNCHRONIZE: u32 = 0x0010_0000;
 
-    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let len = length as usize;
     if matches!(
@@ -1357,10 +1354,10 @@ pub fn set_information_file(
         return Ok(STATUS_SUCCESS);
     }
     let input = file::Buffer::from_user_in(file_information)?;
-    // SAFETY: `input` satisfies `mode`; `set_information_as` validates handle + access first,
+    // SAFETY: `input` satisfies `rq`; `set_information_as` validates handle + access first,
     // probes user buffer, and enforces bounded system-buffer allocation.
     let r = unsafe {
-        file::set_information_as(file_handle.as_u64(), file_information_class, input, mode)
+        file::set_information_as(file_handle.as_u64(), file_information_class, input, rq)
     }
     .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
@@ -1461,13 +1458,12 @@ fn nt_query_directory_common(
     flags: u8,
     file_name: UserIn<'_, UNICODE_STRING>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let ev_ref = prepare_io_event(rq, event)?;
     let pattern = file_name.capture_unicode_string_opt()?;
     let out = file::Buffer::from_user_out(file_information)?;
-    // SAFETY: `out` satisfies `mode`; `query_directory_as` validates handle + access first,
-    // probes user buffer, and runs with `RequestorMode = mode`.
+    // SAFETY: `out` satisfies `rq`; `query_directory_as` validates handle + access first,
+    // probes user buffer, and runs with `RequestorMode = rq.mode()`.
     let r = unsafe {
         file::query_directory_as(
             file_handle.as_u64(),
@@ -1476,7 +1472,7 @@ fn nt_query_directory_common(
             flags,
             0,
             out,
-            mode,
+            rq,
         )
     }
     .map_err(io_error_to_status)?;
@@ -1566,18 +1562,16 @@ fn nt_notify_directory_common(
     watch_tree: u8,
     info_class: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let out = file::Buffer::from_user_out(buffer)?;
     let h = file_handle.as_u64();
-    let is_async =
-        file::reference_file_for_io(h, mode, file::Needs::All(0)).is_ok_and(|(fo, _)| {
-            // SAFETY: `fo` keeps `FILE_OBJECT` alive.
-            unsafe { ((*fo.as_ptr()).Flags & FO_SYNCHRONOUS_IO) == 0 }
-        });
+    let is_async = file::reference_file_for_io(h, rq, file::Needs::All(0)).is_ok_and(|(fo, _)| {
+        // SAFETY: `fo` keeps `FILE_OBJECT` alive.
+        unsafe { ((*fo.as_ptr()).Flags & FO_SYNCHRONOUS_IO) == 0 }
+    });
     if is_async {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
-        // SAFETY: `io_status_block` and `out` satisfy `mode`; async path probes user pointers.
+        // SAFETY: `io_status_block` and `out` satisfy `rq`; async path probes user pointers.
         return unsafe {
             file::notify_directory_async(
                 h,
@@ -1589,14 +1583,14 @@ fn nt_notify_directory_common(
                 completion_filter,
                 watch_tree != 0,
                 info_class,
-                mode,
+                rq,
             )
         };
     }
     let ev_ref = prepare_io_event(rq, event)?;
-    // SAFETY: `out` satisfies `mode`.
+    // SAFETY: `out` satisfies `rq`.
     let r = unsafe {
-        file::notify_directory_as(h, completion_filter, watch_tree != 0, info_class, out, mode)
+        file::notify_directory_as(h, completion_filter, watch_tree != 0, info_class, out, rq)
     }
     .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
@@ -1617,9 +1611,8 @@ pub fn flush_buffers_file(
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.mode();
     io_status_block.probe_write(1)?;
-    let r = file::flush_as(file_handle.as_u64(), mode).map_err(io_error_to_status)?;
+    let r = file::flush_as(file_handle.as_u64(), rq).map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
         Status: r.status,
         Information: r.information,
@@ -1932,7 +1925,6 @@ pub fn lock_file(
     fail_immediately: u8,
     exclusive_lock: u8,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let off = byte_offset.read()?;
     let len = length.read()?;
@@ -1944,16 +1936,8 @@ pub fn lock_file(
     if exclusive_lock != 0 {
         flags |= SL_EXCLUSIVE_LOCK;
     }
-    let r = file::lock_control_as(
-        file_handle.as_u64(),
-        IRP_MN_LOCK,
-        flags,
-        off,
-        len,
-        key,
-        mode,
-    )
-    .map_err(io_error_to_status)?;
+    let r = file::lock_control_as(file_handle.as_u64(), IRP_MN_LOCK, flags, off, len, key, rq)
+        .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
         Status: r.status,
         Information: r.information,
@@ -1976,7 +1960,6 @@ pub fn unlock_file(
     length: UserIn<'_, i64>,
     key: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let off = byte_offset.read()?;
     let len = length.read()?;
@@ -1987,7 +1970,7 @@ pub fn unlock_file(
         off,
         len,
         key,
-        mode,
+        rq,
     )
     .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
@@ -2002,7 +1985,7 @@ pub fn unlock_file(
 /// query extended attributes on `file_handle` (`IRP_MJ_QUERY_EA`).
 #[allow(clippy::too_many_arguments)]
 pub fn query_ea_file(
-    rq: &Requestor<'_>,
+    _rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     buffer: UserOutBuf<'_>,
@@ -2013,7 +1996,6 @@ pub fn query_ea_file(
     ea_index: UserIn<'_, u32>,
     restart_scan: u8,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let captured_list = if !ea_list.is_null() && ea_list_length != 0 {
         if ea_list_length > 64 * 1024 {
@@ -2024,15 +2006,13 @@ pub fn query_ea_file(
         None
     };
     let index = ea_index.read_opt()?;
-    let out = file::Buffer::from_user_out(buffer)?;
     let r = file::query_ea_as(
         file_handle.as_u64(),
-        out,
+        buffer,
         return_single_entry != 0,
         captured_list.as_deref(),
         index,
         restart_scan != 0,
-        mode,
     )
     .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
@@ -2052,7 +2032,6 @@ pub fn set_ea_file(
     buffer: UserInBuf<'_>,
     length: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     if buffer.is_null() || length == 0 {
         return Err(STATUS_INVALID_PARAMETER);
@@ -2070,7 +2049,7 @@ pub fn set_ea_file(
         return Err(status);
     }
     let r =
-        file::set_ea_captured(file_handle.as_u64(), &captured, mode).map_err(io_error_to_status)?;
+        file::set_ea_captured(file_handle.as_u64(), &captured, rq).map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
         Status: r.status,
         Information: r.information,
@@ -2083,7 +2062,7 @@ pub fn set_ea_file(
 /// query quota entries on `file_handle` (`IRP_MJ_QUERY_QUOTA`).
 #[allow(clippy::too_many_arguments)]
 pub fn query_quota_information_file(
-    rq: &Requestor<'_>,
+    _rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     buffer: UserOutBuf<'_>,
@@ -2094,7 +2073,6 @@ pub fn query_quota_information_file(
     start_sid: UserSelfDelimited<'_>,
     restart_scan: u8,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let captured_sids = if !sid_list.is_null() && sid_list_length != 0 {
         if sid_list_length > 64 * 1024 {
@@ -2109,15 +2087,13 @@ pub fn query_quota_information_file(
     } else {
         None
     };
-    let out = file::Buffer::from_user_out(buffer)?;
     let r = file::query_quota_as(
         file_handle.as_u64(),
-        out,
+        buffer,
         return_single_entry != 0,
         captured_sids.as_deref(),
         captured_start.as_deref(),
         restart_scan != 0,
-        mode,
     )
     .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
@@ -2137,7 +2113,6 @@ pub fn set_quota_information_file(
     buffer: UserInBuf<'_>,
     length: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     if buffer.is_null() || length == 0 {
         return Err(STATUS_INVALID_PARAMETER);
@@ -2155,7 +2130,7 @@ pub fn set_quota_information_file(
         let _ = io_status_block.write_iosb(iosb);
         return Err(status);
     }
-    let r = file::set_quota_captured(file_handle.as_u64(), &captured, mode)
+    let r = file::set_quota_captured(file_handle.as_u64(), &captured, rq)
         .map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
         Status: r.status,
@@ -2183,7 +2158,6 @@ fn scatter_gather_io(
     byte_offset: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     const PAGE: usize = crate::mm::PAGE_SIZE;
-    let mode = rq.mode();
     io_status_block.probe_write(1)?;
     if segment_array.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
@@ -2236,7 +2210,7 @@ fn scatter_gather_io(
             &segs,
             total_len,
             base_off,
-            mode,
+            rq,
         )
     }
 }

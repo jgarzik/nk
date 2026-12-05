@@ -286,7 +286,9 @@ pub unsafe fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {
 /// The open file `handle` names, with a reference for a request to
 /// hold.
 pub(super) fn file_of(handle: u64) -> Result<*mut FILE_OBJECT, IoError> {
-    file_for(handle, PreviousMode::Kernel, Needs::All(0)).map(|(file, _)| file)
+    // SAFETY: kernel-internal helper resolving a kernel file handle.
+    let rq = unsafe { Requestor::kernel() };
+    file_for(handle, &rq, Needs::All(0)).map(|(file, _)| file)
 }
 
 /// What a request made for user mode needs its handle to have been
@@ -378,25 +380,19 @@ pub fn control_needs(code: u32) -> Needs {
 /// granted access mask, checking `needs` for `UserMode` callers.
 pub fn reference_file_for_io(
     handle: u64,
-    mode: PreviousMode,
+    rq: &Requestor<'_>,
     needs: Needs,
 ) -> Result<(ObRef<FILE_OBJECT>, u32), NTSTATUS> {
-    let all = match (mode, needs) {
+    let all = match (rq.mode(), needs) {
         (PreviousMode::Kernel, _) => 0,
         (_, Needs::All(mask)) => mask,
         (_, Needs::Any(_) | Needs::Write) => 0,
     };
-    // SAFETY: `mode` is the caller's validated `PreviousMode`; `body` is
-    // referenced before reading `Flags`.
-    let (information, flags, body) = unsafe {
-        handle::reference_typed::<FILE_OBJECT>(
-            nk_ntabi::ob::Handle::from_u64(handle),
-            all,
-            &Requestor::from_mode(mode),
-        )
-        .map(|(body, info)| (info, (*body.as_ptr()).Flags, body))
-    }?;
-    if mode.is_user() {
+    let (body, information) =
+        handle::reference_typed::<FILE_OBJECT>(nk_ntabi::ob::Handle::from_u64(handle), all, rq)?;
+    // SAFETY: `body` holds a live OB reference to `FILE_OBJECT`.
+    let flags = unsafe { (*body.as_ptr()).Flags };
+    if rq.is_user() {
         match needs {
             Needs::Write if !may_write(information.granted, flags) => {
                 return Err(STATUS_ACCESS_DENIED);
@@ -411,14 +407,14 @@ pub fn reference_file_for_io(
 }
 
 /// The open file `handle` names, with a reference and its granted access
-/// mask, for a request made on behalf of `mode` that needs `needs` of the
+/// mask, for a request made on behalf of `rq` that needs `needs` of the
 /// handle. User mode's handle without it is refused: `STATUS_ACCESS_DENIED`.
 pub(super) fn file_for(
     handle: u64,
-    mode: PreviousMode,
+    rq: &Requestor<'_>,
     needs: Needs,
 ) -> Result<(*mut FILE_OBJECT, u32), IoError> {
-    let (body, granted) = reference_file_for_io(handle, mode, needs).map_err(IoError::Handle)?;
+    let (body, granted) = reference_file_for_io(handle, rq, needs).map_err(IoError::Handle)?;
     Ok((body.into_typed_raw(), granted))
 }
 
@@ -428,8 +424,8 @@ pub(super) fn file_for(
 /// `mm::user::copy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Buffer {
-    ptr: *mut u8,
-    len: usize,
+    pub(super) ptr: *mut u8,
+    pub(super) len: usize,
 }
 
 impl Buffer {
@@ -440,7 +436,7 @@ impl Buffer {
     };
 
     /// Construct from a read-only kernel slice. An empty slice is no buffer.
-    pub(crate) fn of(bytes: &[u8]) -> Self {
+    pub(in crate::io) fn of(bytes: &[u8]) -> Self {
         if bytes.is_empty() {
             Self::NONE
         } else {
@@ -452,7 +448,7 @@ impl Buffer {
     }
 
     /// Construct from a writable kernel slice, preserving mutable provenance.
-    pub(crate) fn of_mut(bytes: &mut [u8]) -> Self {
+    pub(in crate::io) fn of_mut(bytes: &mut [u8]) -> Self {
         if bytes.is_empty() {
             Self::NONE
         } else {
@@ -465,28 +461,23 @@ impl Buffer {
 
     /// Construct from a length-bounded [`UserInBuf`](crate::svc::capture::UserInBuf),
     /// deriving both pointer and length from the wrapper.
-    pub(crate) fn from_user_in(buf: crate::svc::capture::UserInBuf<'_>) -> Result<Self, NTSTATUS> {
+    pub(in crate::io) fn from_user_in(
+        buf: crate::svc::capture::UserInBuf<'_>,
+    ) -> Result<Self, NTSTATUS> {
         let (ptr, len) = buf.into_raw_parts()?;
-        // SAFETY: `UserInBuf` upholds the kernel/user contract for `[ptr, ptr + len)`.
-        Ok(unsafe { Self::from_raw(ptr.cast_mut(), len) })
+        Ok(Self {
+            ptr: ptr.cast_mut(),
+            len,
+        })
     }
 
     /// Construct from a length-bounded [`UserOutBuf`](crate::svc::capture::UserOutBuf),
     /// deriving both pointer and length from the wrapper.
-    pub(crate) fn from_user_out(
+    pub(in crate::io) fn from_user_out(
         buf: crate::svc::capture::UserOutBuf<'_>,
     ) -> Result<Self, NTSTATUS> {
         let (ptr, len) = buf.into_raw_parts()?;
-        // SAFETY: `UserOutBuf` upholds the kernel/user contract for `[ptr, ptr + len)`.
-        Ok(unsafe { Self::from_raw(ptr, len) })
-    }
-
-    /// Construct from a raw pointer and byte length (internal kernel/driver paths).
-    ///
-    /// # Safety
-    /// For `KernelMode`, `ptr` must be null or valid for `len` bytes.
-    pub(crate) unsafe fn from_raw(ptr: *mut u8, len: usize) -> Self {
-        Self { ptr, len }
+        Ok(Self { ptr, len })
     }
 
     /// Numeric address of the buffer (`0` when absent).
@@ -732,19 +723,21 @@ pub unsafe extern "C" fn IoCreateStreamFileObjectLite(
 /// Read an entire file from the NT namespace (e.g. `\SystemRoot\System32\ntdll.dll`),
 /// bounded to 64 MiB, using `KernelMode` access checks.
 pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, NTSTATUS> {
-    read_file_bytes_as(path, PreviousMode::Kernel)
+    // SAFETY: kernel-internal read of a system file path.
+    let rq = unsafe { Requestor::kernel() };
+    read_file_bytes_as(path, &rq)
 }
 
-/// Read an entire file from the NT namespace using `requestor_mode` for object
+/// Read an entire file from the NT namespace using `rq` for object
 /// namespace and file-system/device DACL enforcement, keeping the
 /// internal handle strictly kernel-only so user mode cannot close or hijack it.
-pub fn read_file_bytes_as(path: &str, requestor_mode: PreviousMode) -> Result<Vec<u8>, NTSTATUS> {
+pub fn read_file_bytes_as(path: &str, rq: &Requestor<'_>) -> Result<Vec<u8>, NTSTATUS> {
     const GENERIC_READ_SYNC: u32 = 0x8010_0000;
     const SHARE_READ_WRITE: u32 = 0x3;
     let req = OpenRequest {
         desired_access: GENERIC_READ_SYNC,
         share_access: SHARE_READ_WRITE,
-        requestor_mode,
+        requestor_mode: rq.mode(),
         ..OpenRequest::new(path)
     };
     let wide: Vec<u16> = path.encode_utf16().collect();

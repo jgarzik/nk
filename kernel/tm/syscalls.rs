@@ -68,7 +68,7 @@ fn finish_ktm_create<T: object::TypedBody>(
 ) -> Result<NTSTATUS, NTSTATUS> {
     let oa_attrs = oa.map_or(0, |a| a.attributes());
     if let Some(sd_bytes) =
-        crate::se::assign_created_sd_from_oa(oa, false, &T::TYPE.generic_mapping_copy(), rq.mode())?
+        crate::se::assign_created_sd_from_oa(oa, false, &T::TYPE.generic_mapping_copy(), rq)?
         && !crate::ob::security::set_typed(&ob, &sd_bytes)
     {
         return Err(STATUS_INSUFFICIENT_RESOURCES);

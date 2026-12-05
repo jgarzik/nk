@@ -2617,7 +2617,7 @@ pub(crate) fn create_section(
         oa.as_ref(),
         false,
         &object::SECTION_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     );
     let assigned_sd = match assigned_sd {
         Ok(sd) => sd,

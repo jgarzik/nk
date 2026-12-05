@@ -2006,14 +2006,19 @@ pub fn assign_created_sd_from_oa(
     oa: Option<&crate::svc::capture::CapturedObjectAttributes>,
     is_directory: bool,
     mapping: &nk_ntabi::ob::GENERIC_MAPPING,
-    mode: crate::svc::capture::PreviousMode,
+    rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<Option<Vec<u8>>, NTSTATUS> {
     let explicit = match oa {
         Some(o) => o.security_descriptor()?,
         None => None,
     };
-    let eff_mode = oa.map_or(mode, |o| o.mode());
-    assign_created_sd_from_copies(None, explicit, is_directory, mapping, eff_mode)
+    let user_rq = crate::svc::capture::Requestor::user();
+    let eff_rq = if oa.is_some_and(|o| o.mode().is_user()) {
+        &user_rq
+    } else {
+        rq
+    };
+    assign_created_sd_from_copies(None, explicit, is_directory, mapping, eff_rq)
 }
 
 /// Safe `SeAssignSecurity` over an already-captured explicit security descriptor
@@ -2023,19 +2028,11 @@ pub fn assign_created_sd_from_copies(
     explicit: Option<&Copies>,
     is_directory: bool,
     mapping: &nk_ntabi::ob::GENERIC_MAPPING,
-    mode: crate::svc::capture::PreviousMode,
+    rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<Option<Vec<u8>>, NTSTATUS> {
     let parent_ptr = parent_body.map(crate::ob::object::ObRef::body);
     // SAFETY: `parent_ptr` (if `Some`) is kept live by `parent_body`.
-    unsafe {
-        assign_created_sd_inner(
-            parent_ptr,
-            explicit,
-            is_directory,
-            mapping,
-            mode.is_kernel(),
-        )
-    }
+    unsafe { assign_created_sd_inner(parent_ptr, explicit, is_directory, mapping, rq.is_kernel()) }
 }
 
 /// Capture an optional `OBJECT_ATTRIBUTES.SecurityDescriptor` for a newly

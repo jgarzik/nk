@@ -167,7 +167,7 @@ pub fn duplicate_token(
         oa.as_ref(),
         false,
         &object::TOKEN_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     )?;
     let source = lookup_token::<TokenDuplicate>(existing_handle, rq)?;
     let granted = source.granted_access();
@@ -978,7 +978,7 @@ pub fn create_low_box_token(
         oa.as_ref(),
         false,
         &object::TOKEN_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     )?;
     let mut copy = tok_ref.snapshot();
     let parent_id = copy.token_id;

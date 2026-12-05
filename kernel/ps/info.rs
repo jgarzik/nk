@@ -1173,7 +1173,7 @@ pub fn create_thread_ex<'s>(
             Some(a),
             false,
             &object::THREAD_TYPE.generic_mapping_copy(),
-            rq.mode(),
+            rq,
         )?
     } else {
         None

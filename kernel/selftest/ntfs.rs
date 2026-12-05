@@ -383,8 +383,9 @@ fn write_proof() -> Result<(), &'static str> {
     ea_in.push(5); // EaNameLength ("NKTAG")
     ea_in.extend_from_slice(&2u16.to_le_bytes()); // EaValueLength ("ok")
     ea_in.extend_from_slice(b"NKTAG\0ok");
-    let ea_set = file::set_ea_captured(wh, &ea_in, crate::svc::capture::PreviousMode::Kernel)
-        .map_err(|_| "set_ea on NTFS failed")?;
+    // SAFETY: kernel-mode selftest exercising EA set/query on an NTFS handle.
+    let krq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let ea_set = file::set_ea_captured(wh, &ea_in, &krq).map_err(|_| "set_ea on NTFS failed")?;
     if ea_set.status != STATUS_SUCCESS {
         kprintln!("ntfs: set_ea status {:#x}", ea_set.status);
         file::close(wh);
@@ -393,12 +394,11 @@ fn write_proof() -> Result<(), &'static str> {
     let mut ea_out = vec![0u8; 128];
     let ea_get = file::query_ea_as(
         wh,
-        file::Buffer::of_mut(&mut ea_out),
+        crate::svc::capture::UserOutBuf::from_mut_slice(&mut ea_out, &krq),
         true,
         None,
         None,
         true,
-        crate::svc::capture::PreviousMode::Kernel,
     )
     .map_err(|_| "query_ea on NTFS failed")?;
     if ea_get.status != STATUS_SUCCESS

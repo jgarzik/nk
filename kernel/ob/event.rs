@@ -93,7 +93,7 @@ fn create_event_core(
         oa.as_ref(),
         false,
         &object::EVENT_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     );
     let (held, existed, granted) = match assigned_sd {
         Ok(sd_bytes) => {
@@ -107,7 +107,7 @@ fn create_event_core(
                 event_type,
                 initial_state,
                 sd_bytes.as_deref(),
-                rq.mode(),
+                rq,
             );
             drop(start);
             let (held, existed) = made?;
@@ -441,7 +441,7 @@ pub(crate) fn create_mutant(
         oa.as_ref(),
         false,
         &object::MUTANT_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     ) {
         Ok(sd) => sd,
         Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
@@ -703,7 +703,7 @@ pub(crate) fn create_semaphore(
         oa.as_ref(),
         false,
         &object::SEMAPHORE_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     ) {
         Ok(sd) => sd,
         Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {

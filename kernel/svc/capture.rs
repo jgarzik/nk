@@ -1753,6 +1753,12 @@ impl<'s> UserInBuf<'s> {
         self.ptr.addr()
     }
 
+    /// The [`Requestor`] bound to this input buffer.
+    #[inline(always)]
+    pub fn requestor(&self) -> &'s Requestor<'s> {
+        self.rq
+    }
+
     /// Probe `[self, self + len)` for reading with alignment `align`.
     #[inline]
     pub fn probe_read(&self, len: usize, align: usize) -> Result<(), NTSTATUS> {
@@ -1888,6 +1894,20 @@ impl<'s> UserOutBuf<'s> {
         Self { ptr, len, rq }
     }
 
+    /// Safely wrap a uniquely borrowed writable kernel slice bound to `rq`.
+    #[inline(always)]
+    pub(crate) fn from_mut_slice(dst: &'s mut [u8], rq: &'s Requestor<'s>) -> Self {
+        Self {
+            ptr: if dst.is_empty() {
+                core::ptr::null_mut()
+            } else {
+                dst.as_mut_ptr()
+            },
+            len: Ok(dst.len()),
+            rq,
+        }
+    }
+
     #[inline(always)]
     pub fn is_null(&self) -> bool {
         self.ptr.is_null()
@@ -1896,6 +1916,12 @@ impl<'s> UserOutBuf<'s> {
     #[inline(always)]
     pub fn addr(&self) -> usize {
         self.ptr.addr()
+    }
+
+    /// The [`Requestor`] bound to this output buffer.
+    #[inline(always)]
+    pub fn requestor(&self) -> &'s Requestor<'s> {
+        self.rq
     }
 
     #[inline(always)]

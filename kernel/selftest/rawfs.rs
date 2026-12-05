@@ -200,16 +200,15 @@ fn mount() -> Result<(), &'static str> {
         Status: STATUS_PENDING,
         Information: 0,
     };
-    let buf = file::Buffer::of_mut(&mut async_buf);
     // SAFETY: `async_buf` and `async_iosb` stay alive until the event signals below.
     let st = unsafe {
         file::read_async(
             ah,
             Some(ev.as_u64()),
             &raw mut async_iosb,
-            buf,
+            file::Buffer::from_raw(async_buf.as_mut_ptr(), async_buf.len()),
             Some(0),
-            crate::svc::capture::PreviousMode::Kernel,
+            &crate::svc::capture::Requestor::kernel(),
         )
     };
     let waited = if st == Ok(STATUS_PENDING) {

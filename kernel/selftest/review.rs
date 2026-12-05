@@ -2267,15 +2267,12 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
         })
         .map_err(|_| "file::open failed")?;
 
-        let (fref, _) = file::reference_file_for_io(
-            fh,
-            crate::svc::capture::PreviousMode::User,
-            file::control_needs(METHOD_BUFFERED_IOCTL),
-        )
-        .map_err(|_| "reference_file_for_io failed")?;
+        let user_rq = crate::svc::capture::Requestor::user();
+        let (fref, _) =
+            file::reference_file_for_io(fh, &user_rq, file::control_needs(METHOD_BUFFERED_IOCTL))
+                .map_err(|_| "reference_file_for_io failed")?;
         let before_fast = pool::usage().blocks;
         let mut kbuf = [0u8; 16];
-        let k_out = Buffer::of_mut(&mut kbuf);
         FAST_IOCTL_CALLED.store(false, Ordering::Release);
         // SAFETY: probing user-mode rejection of a kernel buffer address.
         let user_res = unsafe {
@@ -2283,12 +2280,12 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
                 &fref,
                 METHOD_BUFFERED_IOCTL,
                 Buffer::NONE,
-                k_out,
+                Buffer::from_raw(kbuf.as_mut_ptr(), kbuf.len()),
                 None,
                 0,
                 0,
                 0,
-                crate::svc::capture::PreviousMode::User,
+                &user_rq,
             )
         };
         let called_on_user_err = FAST_IOCTL_CALLED.load(Ordering::Acquire);
@@ -2300,12 +2297,12 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
                 &fref,
                 METHOD_BUFFERED_IOCTL,
                 Buffer::NONE,
-                k_out,
+                Buffer::from_raw(kbuf.as_mut_ptr(), kbuf.len()),
                 None,
                 0,
                 0,
                 0,
-                crate::svc::capture::PreviousMode::Kernel,
+                &crate::svc::capture::Requestor::kernel(),
             )
         };
         drop(fref);
@@ -3518,16 +3515,14 @@ fn ob_audit() -> Result<(), &'static str> {
         let perm_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_ob_audit_perm"
             .encode_utf16()
             .collect();
-        match crate::ob::create_event_with_sd_as(
-            None, &perm_path, true, false, false, 0, 0, None, USER_MODE,
+        let user_rq = crate::svc::capture::Requestor::user();
+        match crate::ob::create_event_with_sd_ref(
+            None, &perm_path, true, false, false, 0, 0, None, &user_rq,
         ) {
             Err(STATUS_PRIVILEGE_NOT_HELD) => {}
             Ok((b, _)) => {
                 // SAFETY: `b` is a live referenced event created above.
-                unsafe {
-                    crate::ob::remove(b);
-                    object::dereference(b);
-                }
+                unsafe { crate::ob::remove(b.as_ptr().cast()) };
                 return Err("UserMode OBJ_PERMANENT succeeded without privilege");
             }
             Err(_) => return Err("UserMode OBJ_PERMANENT returned unexpected status"),
@@ -3535,16 +3530,13 @@ fn ob_audit() -> Result<(), &'static str> {
 
         // 2b. UserMode creation directly under `\` must fail STATUS_ACCESS_DENIED.
         let root_path: alloc::vec::Vec<u16> = "\\nk_ob_audit_root_denied".encode_utf16().collect();
-        match crate::ob::create_event_with_sd_as(
-            None, &root_path, false, false, false, 0, 0, None, USER_MODE,
+        match crate::ob::create_event_with_sd_ref(
+            None, &root_path, false, false, false, 0, 0, None, &user_rq,
         ) {
             Err(STATUS_ACCESS_DENIED) => {}
             Ok((b, _)) => {
                 // SAFETY: `b` is a live referenced event created above.
-                unsafe {
-                    crate::ob::remove(b);
-                    object::dereference(b);
-                }
+                unsafe { crate::ob::remove(b.as_ptr().cast()) };
                 return Err("UserMode object creation under \\ succeeded");
             }
             Err(_) => return Err("UserMode creation under \\ returned unexpected status"),
@@ -3554,15 +3546,12 @@ fn ob_audit() -> Result<(), &'static str> {
         let bno_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_ob_audit_ok"
             .encode_utf16()
             .collect();
-        match crate::ob::create_event_with_sd_as(
-            None, &bno_path, false, false, false, 0, 0, None, USER_MODE,
+        match crate::ob::create_event_with_sd_ref(
+            None, &bno_path, false, false, false, 0, 0, None, &user_rq,
         ) {
             Ok((b, false)) => {
                 // SAFETY: `b` is a live referenced event created above.
-                unsafe {
-                    crate::ob::remove(b);
-                    object::dereference(b);
-                }
+                unsafe { crate::ob::remove(b.as_ptr().cast()) };
             }
             _ => return Err("UserMode creation under \\BaseNamedObjects failed"),
         }
@@ -3886,63 +3875,53 @@ fn io_audit() -> Result<(), &'static str> {
             }) | Err(file::IoError::Handle(STATUS_ACCESS_DENIED))
         )
     };
+    let user_rq = crate::svc::capture::Requestor::user();
+    let uh = crate::svc::capture::UserHalf::new();
     let ok_sec5 = check_denied(file::set_volume_information_as(
         h_sync_only,
         2, // FileFsLabelInformation
-        dummy_buf,
-        crate::svc::capture::PreviousMode::User,
+        uh.user_in_buf(0x1000, 16),
     )) && check_denied(file::query_ea_as(
         h_sync_only,
-        dummy_buf,
+        uh.user_out_buf(0x1000, 16),
         false,
         None,
         None,
         false,
-        crate::svc::capture::PreviousMode::User,
-    )) && check_denied(file::set_ea_captured(
-        h_sync_only,
-        &dummy,
-        crate::svc::capture::PreviousMode::User,
-    )) && check_denied(file::query_quota_as(
-        h_sync_only,
-        dummy_buf,
-        false,
-        None,
-        None,
-        false,
-        crate::svc::capture::PreviousMode::User,
-    )) && check_denied(file::set_quota_captured(
-        h_sync_only,
-        &dummy,
-        crate::svc::capture::PreviousMode::User,
-    )) && check_denied(
-        // SAFETY: user-mode access check runs before probing buffer.
-        unsafe {
-            file::query_information_as(
-                h_sync_only,
-                4, // FileBasicInformation (requires FILE_READ_ATTRIBUTES)
-                dummy_buf,
-                crate::svc::capture::PreviousMode::User,
-            )
-        },
-    ) && check_denied(file::lock_control_as(
-        h_sync_only,
-        0x01,
-        0,
-        0,
-        16,
-        0,
-        crate::svc::capture::PreviousMode::User,
-    ));
+    )) && check_denied(file::set_ea_captured(h_sync_only, &dummy, &user_rq))
+        && check_denied(file::query_quota_as(
+            h_sync_only,
+            uh.user_out_buf(0x1000, 16),
+            false,
+            None,
+            None,
+            false,
+        ))
+        && check_denied(file::set_quota_captured(h_sync_only, &dummy, &user_rq))
+        && check_denied(
+            // SAFETY: user-mode access check runs before probing buffer.
+            unsafe {
+                file::query_information_as(
+                    h_sync_only,
+                    4, // FileBasicInformation (requires FILE_READ_ATTRIBUTES)
+                    dummy_buf,
+                    &user_rq,
+                )
+            },
+        )
+        && check_denied(file::lock_control_as(
+            h_sync_only,
+            0x01,
+            0,
+            0,
+            16,
+            0,
+            &user_rq,
+        ));
 
     // set_volume_information_as with FILE_WRITE_DATA + unmapped user address 0x1000
     // must fault-protect via `system_buffer_as` and return STATUS_ACCESS_VIOLATION (not crash!).
-    let res_probe = file::set_volume_information_as(
-        h_write,
-        2,
-        dummy_buf,
-        crate::svc::capture::PreviousMode::User,
-    );
+    let res_probe = file::set_volume_information_as(h_write, 2, uh.user_in_buf(0x1000, 16));
     let ok_probe = matches!(
         res_probe,
         Ok(file::IoResult {

@@ -88,7 +88,7 @@ pub(crate) fn create_directory_object(
         oa.as_ref(),
         true,
         &object::DIRECTORY_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     );
     let (held, existed, granted) = match assigned_sd {
         Ok(sd_bytes) => {
@@ -105,7 +105,7 @@ pub(crate) fn create_directory_object(
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
                 sd_bytes.as_deref(),
-                rq.mode(),
+                rq,
             );
             drop(start);
             let (held, existed) = match made {
@@ -574,7 +574,7 @@ pub(crate) fn create_symbolic_link_object(
         Some(&oa),
         false,
         &object::SYMBOLIC_LINK_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     )?;
     let start = super::resolve_namespace_root(oa.root(), false, rq)?;
     let (held, existed, granted) = match super::create_link_as(
@@ -582,7 +582,7 @@ pub(crate) fn create_symbolic_link_object(
         &name,
         &target,
         oa.attributes() & OBJ_PERMANENT != 0,
-        rq.mode(),
+        rq,
     ) {
         Ok(b) => (
             // SAFETY: `create_link_as` returned one caller reference to a

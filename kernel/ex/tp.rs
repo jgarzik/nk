@@ -475,7 +475,7 @@ pub(crate) fn create_timer2(
         oa.as_ref(),
         false,
         &object::TIMER_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     )?;
     let Some(held) = UserTimer2::create(None, attributes) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
@@ -606,7 +606,7 @@ pub(crate) fn create_timer(
         oa.as_ref(),
         false,
         &object::TIMER_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     )?;
     let start = crate::ob::resolve_namespace_root(root, name.is_empty(), rq)?;
     let t2_attrs = if timer_type == 0 {

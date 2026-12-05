@@ -160,7 +160,7 @@ fn create_port_core(
     flags: u32,
     max_len: usize,
 ) -> Result<(Handle, bool), NTSTATUS> {
-    let (root, name, attrs, explicit_sd, sd_mode) = match oa {
+    let (root, name, attrs, explicit_sd) = match oa {
         Some(mut o) => {
             let sd = o.security_descriptor()?.map(|_| ());
             let _ = sd;
@@ -169,10 +169,9 @@ fn create_port_core(
                 o.take_name().unwrap_or_default(),
                 o.attributes(),
                 Some(o),
-                rq.mode(),
             )
         }
-        None => (core::ptr::null_mut(), Vec::new(), 0, None, rq.mode()),
+        None => (core::ptr::null_mut(), Vec::new(), 0, None),
     };
     let start = ob::resolve_namespace_root(root, name.is_empty(), rq)?;
     // SAFETY: `start` (when `Some`) holds a live directory reference.
@@ -186,7 +185,7 @@ fn create_port_core(
         explicit_copies,
         false,
         &object::ALPC_PORT_TYPE.generic_mapping_copy(),
-        explicit_sd.as_ref().map_or(sd_mode, |o| o.mode()),
+        rq,
     )?;
 
     let port_id = {

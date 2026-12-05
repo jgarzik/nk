@@ -547,7 +547,7 @@ pub(crate) fn create_job_object(
         oa.as_ref(),
         false,
         &object::JOB_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     )?;
     let start = ob::resolve_namespace_root(root, name.is_empty(), rq)?;
     // SAFETY: current process is live.

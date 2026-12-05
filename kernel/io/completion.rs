@@ -376,7 +376,7 @@ pub(crate) fn create_io_completion(
         oa.as_ref(),
         false,
         &object::IO_COMPLETION_TYPE.generic_mapping_copy(),
-        rq.mode(),
+        rq,
     )?;
     let held = IoCompletion::create(&name, number_of_concurrent_threads)
         .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;

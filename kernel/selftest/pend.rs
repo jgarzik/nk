@@ -419,7 +419,7 @@ fn cancel_async_on_exit(_opened: u64) -> Result<u32, &'static str> {
                 &raw mut (*ctx).iosb,
                 file::Buffer::NONE,
                 file::Buffer::NONE,
-                crate::svc::capture::PreviousMode::Kernel,
+                &crate::svc::capture::Requestor::kernel(),
             ) {
                 Ok(s) | Err(s) => s,
             };
@@ -621,9 +621,10 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
         ..OpenRequest::new("\\Device\\NkPend")
     };
     let (h, _) = file::open(&req).map_err(|_| "could not open alertable sync file")?;
+    // SAFETY: kernel-mode selftest inspecting the file object created above.
     let (fo_ref, _) = file::reference_file_for_io(
         h,
-        crate::svc::capture::PreviousMode::Kernel,
+        &unsafe { crate::svc::capture::Requestor::kernel() },
         file::Needs::All(0),
     )
     .map_err(|_| "file ref")?;

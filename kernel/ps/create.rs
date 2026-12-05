@@ -464,7 +464,7 @@ pub fn create_user_process<'s>(
             Some(o),
             false,
             &crate::ob::object::PROCESS_TYPE.generic_mapping_copy(),
-            rq.mode(),
+            rq,
         )?,
         _ => None,
     };
@@ -473,7 +473,7 @@ pub fn create_user_process<'s>(
             Some(o),
             false,
             &crate::ob::object::THREAD_TYPE.generic_mapping_copy(),
-            rq.mode(),
+            rq,
         )?,
         _ => None,
     };
@@ -738,7 +738,7 @@ pub fn create_user_process<'s>(
             parent_ptr,
             bulk_inherit,
             initial_session_id,
-            rq.mode(),
+            rq,
             explicit_token,
             proc_assigned_sd.as_deref(),
         )
