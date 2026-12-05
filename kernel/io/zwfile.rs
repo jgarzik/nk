@@ -107,7 +107,7 @@ fn create_file_inner(
                 .write(Handle::from_u64(handle))
                 .and_then(|()| io_status_block.write_iosb(iosb));
             if let Err(status) = write {
-                let _ = crate::ob::handle::close_for(handle, rq.handle_mode());
+                let _ = crate::ob::handle::close_for(handle, rq);
                 return Err(status);
             }
             Ok(result.status)
@@ -222,7 +222,7 @@ fn prepare_io_event(
         event.as_u64() & !1,
         Some(&raw const crate::ob::object::EVENT_TYPE),
         EVENT_MODIFY_STATE,
-        rq.handle_mode(),
+        rq,
     )?;
     // SAFETY: `ev` holds a live reference to an `EVENT_TYPE` object (`KEVENT`).
     unsafe { crate::ke::wait::KeResetEvent(ev.body().cast()) };
@@ -878,7 +878,7 @@ pub unsafe extern "C" fn IoQueryInformationByName(
     ) {
         Ok(s) | Err(s) => s,
     };
-    let _ = crate::ob::handle::close(handle.as_u64());
+    let _ = crate::ob::handle::close_for(handle.as_u64(), &rq);
     query_st
 }
 
@@ -1134,11 +1134,8 @@ pub fn query_information_file(
             | FILE_MODE_INFORMATION
             | FILE_ALIGNMENT_INFORMATION
     ) {
-        let (held, info) = crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
-            file_handle,
-            0,
-            rq.handle_mode(),
-        )?;
+        let (held, info) =
+            crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(file_handle, 0, rq)?;
         let fo = held.as_ptr();
         let mut small = [0u8; 8];
         let needed: usize = match file_information_class {
@@ -1249,11 +1246,8 @@ pub fn set_information_file(
             | FILE_COMPLETION_INFORMATION_CLASS
             | FILE_IO_COMPLETION_NOTIFICATION_CLASS
     ) {
-        let (held, info) = crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
-            file_handle,
-            0,
-            rq.handle_mode(),
-        )?;
+        let (held, info) =
+            crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(file_handle, 0, rq)?;
         let fo = held.as_ptr();
         if file_information_class == FILE_COMPLETION_INFORMATION_CLASS {
             if len < size_of::<FILE_COMPLETION_INFORMATION>() {
@@ -1261,7 +1255,7 @@ pub fn set_information_file(
             }
             let comp = file_information.read::<FILE_COMPLETION_INFORMATION>()?;
             // SAFETY: `held` keeps `FILE_OBJECT` alive.
-            let st = unsafe { file::set_completion_context(fo, comp.Port as u64, comp.Key, mode) };
+            let st = unsafe { file::set_completion_context(rq, fo, comp.Port as u64, comp.Key) };
             if st != STATUS_SUCCESS {
                 return Err(st);
             }
@@ -1746,11 +1740,8 @@ pub fn cancel_io_file(
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (held, _) = crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
-        file_handle,
-        0,
-        rq.handle_mode(),
-    )?;
+    let (held, _) =
+        crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(file_handle, 0, rq)?;
     let cur_thread = crate::ke::pcr::current_thread().addr();
     // SAFETY: `held` keeps `FILE_OBJECT` alive.
     let _ = unsafe { super::irp::cancel_async_irps(held.as_ptr(), Some(cur_thread), None) };
@@ -1771,11 +1762,8 @@ pub fn cancel_io_file_ex(
     io_request_to_cancel: UserVa,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (held, _) = crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
-        file_handle,
-        0,
-        rq.handle_mode(),
-    )?;
+    let (held, _) =
+        crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(file_handle, 0, rq)?;
     let filter = (!io_request_to_cancel.is_null()).then_some(io_request_to_cancel.addr());
     // SAFETY: `held` keeps `FILE_OBJECT` alive.
     let cancelled = unsafe { super::irp::cancel_async_irps(held.as_ptr(), None, filter) };
@@ -1806,7 +1794,7 @@ pub fn cancel_synchronous_io_file(
         thread_handle.as_u64(),
         Some(&raw const crate::ob::object::THREAD_TYPE),
         THREAD_TERMINATE,
-        rq.handle_mode(),
+        rq,
     )?;
     let iosb_filter = (!io_request_to_cancel.is_null()).then_some(io_request_to_cancel.addr());
     // SAFETY: `thread_ref` keeps the target `Thread` alive across cancellation.
@@ -1910,7 +1898,7 @@ pub fn create_named_pipe_file(
         .write(Handle::from_u64(handle))
         .and_then(|()| io_status_block.write_iosb(iosb));
     if let Err(st) = write {
-        let _ = crate::ob::handle::close_for(handle, rq.handle_mode());
+        let _ = crate::ob::handle::close_for(handle, rq);
         return Err(st);
     }
     Ok(result.status)

@@ -12,11 +12,11 @@ use crate::ke::seh::Guard;
 use crate::mm::pool;
 use crate::ob::object::ObRef;
 use crate::ob::{handle, object};
+use crate::svc::capture::{PreviousMode, Requestor};
 use alloc::boxed::Box;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
-use nk_ob::handles::Mode;
 
 /// What the requestor keeps while its request is on its way: where the
 /// results go, and what is signalled when they are there.
@@ -387,22 +387,14 @@ unsafe fn send_async_referenced_ex(
     sync_wait: bool,
     build: impl FnOnce(*mut FILE_OBJECT, *mut IRP, u32) -> Result<(), IoError>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let handle_mode = if mode == KERNEL_MODE {
-        Mode::Kernel
-    } else {
-        Mode::User
-    };
     let event_raw = async_comp.event_handle.unwrap_or(0) as usize;
     let event_ref = match async_comp.event_handle {
         Some(eh) => {
             // Strip bit 0 when referencing the event handle (Windows allows low
             // bit to suppress IOCP posting while still naming the same event).
-            match handle::reference_for(
-                eh & !1,
-                Some(&raw const object::EVENT_TYPE),
-                0x2,
-                handle_mode,
-            ) {
+            // SAFETY: `mode` is the caller's validated `PreviousMode`.
+            let rq = unsafe { Requestor::from_mode(PreviousMode::from_raw(mode)) };
+            match handle::reference_for(eh & !1, Some(&raw const object::EVENT_TYPE), 0x2, &rq) {
                 Ok((ev, _)) => Some(ev),
                 Err(st) => {
                     // SAFETY: consumed reference on `file`.
@@ -480,8 +472,7 @@ unsafe fn send_async_referenced_ex(
                 } else {
                     (&raw mut (*file).Event).cast()
                 };
-                let wst = ke::wait::wait_as(Some(ev_ptr), None, mode, false);
-                if wst != 0 {
+                if ke::wait::wait_as(Some(ev_ptr), None, mode, false) != 0 {
                     let _ = irp::cancel_async_irps(
                         file,
                         Some(cur_thread.addr()),
@@ -490,11 +481,11 @@ unsafe fn send_async_referenced_ex(
                     ke::wait::wait(Some(ev_ptr), None);
                 }
             }
-            if !held_event.is_null() {
-                object::dereference(held_event);
+            object::dereference(if !held_event.is_null() {
+                held_event
             } else {
-                object::dereference(file.cast());
-            }
+                file.cast()
+            });
             if status == STATUS_PENDING {
                 return crate::svc::capture::UserIn::new(
                     async_comp.iosb,
@@ -738,22 +729,17 @@ const TAG_COMPLETION_CTX: u32 = u32::from_le_bytes(*b"IoCc");
 /// # Safety
 /// `file` is a live `FILE_OBJECT`.
 pub unsafe fn set_completion_context(
+    rq: &Requestor<'_>,
     file: *mut FILE_OBJECT,
     port_handle: u64,
     key: *mut c_void,
-    mode: i8,
 ) -> NTSTATUS {
     const IO_COMPLETION_MODIFY_STATE: u32 = 0x0002;
-    let handle_mode = if mode == KERNEL_MODE {
-        Mode::Kernel
-    } else {
-        Mode::User
-    };
     let (port_ref, _) = match handle::reference_for(
         port_handle,
         Some(&raw const object::IO_COMPLETION_TYPE),
         IO_COMPLETION_MODIFY_STATE,
-        handle_mode,
+        rq,
     ) {
         Ok(found) => found,
         Err(st) => return st,
@@ -1636,21 +1622,22 @@ pub unsafe fn try_fast_device_control(
             return Err(st);
         }
     }
-    // SAFETY: `FastIoDeviceControl` slot has type `FAST_IO_DEVICE_CONTROL_ROUTINE`.
-    let fast_fn: FAST_IO_DEVICE_CONTROL_ROUTINE = unsafe { core::mem::transmute(raw) };
+    // SAFETY: `FastIoDeviceControl` slot has type `FAST_IO_DEVICE_CONTROL_ROUTINE`;
+    // `mode` is the caller's validated `PreviousMode`.
+    let (fast_fn, rq) = unsafe {
+        (
+            core::mem::transmute::<*mut c_void, FAST_IO_DEVICE_CONTROL_ROUTINE>(raw),
+            Requestor::from_mode(PreviousMode::from_raw(mode)),
+        )
+    };
     let event_ref = match event {
         Some(eh) => {
-            let hmode = if mode == KERNEL_MODE {
-                Mode::Kernel
-            } else {
-                Mode::User
-            };
             // Strip bit 0 (suppress-IOCP flag) before resolving the event handle.
             match handle::reference_for(
                 eh & !1,
                 Some(&raw const object::EVENT_TYPE),
                 0x2, // EVENT_MODIFY_STATE
-                hmode,
+                &rq,
             ) {
                 Ok((ev, _)) => {
                     // SAFETY: `ev` is a live `KEVENT`.

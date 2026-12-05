@@ -914,7 +914,10 @@ pub fn open_as(
 /// object's type sends the driver its cleanup and close requests when
 /// the last handle and the last reference go.
 pub fn close(handle: u64) -> NTSTATUS {
-    handle::close(handle)
+    // SAFETY: `file::close` closes handles opened via the kernel-internal
+    // `io::file::open` helper.
+    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    handle::close_for(handle, &rq)
 }
 
 /// Allocate an IRP for `IRP_MJ_CLEANUP` or `IRP_MJ_CLOSE`, which must not be

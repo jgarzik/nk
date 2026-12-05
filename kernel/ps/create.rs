@@ -456,7 +456,6 @@ pub fn create_user_process<'s>(
     attribute_list: capture::UserCounted<'s, capture::PsAttrListSpec>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let mode = rq.raw_mode();
-    let hmode = rq.handle_mode();
 
     let proc_oa = process_object_attributes.capture_oa()?;
     let thr_oa = thread_object_attributes.capture_oa()?;
@@ -653,7 +652,7 @@ pub fn create_user_process<'s>(
             handle::reference_typed::<process::Process>(
                 nk_ntabi::ob::Handle::from_u64(ph),
                 PROCESS_CREATE_PROCESS,
-                hmode,
+                rq,
             )?
             .0,
         )
@@ -668,7 +667,7 @@ pub fn create_user_process<'s>(
         let (r, _) = handle::reference_typed::<crate::se::token::TokenBody>(
             nk_ntabi::ob::Handle::from_u64(th),
             TOKEN_ASSIGN_PRIMARY,
-            hmode,
+            rq,
         )?;
         if r.token().token_type != nk_se::token::TokenType::Primary {
             return Err(STATUS_BAD_TOKEN_TYPE);
@@ -709,7 +708,7 @@ pub fn create_user_process<'s>(
         let (r, _) = handle::reference_typed::<job::Job>(
             nk_ntabi::ob::Handle::from_u64(jh),
             JOB_OBJECT_ASSIGN_PROCESS,
-            hmode,
+            rq,
         )?;
         job_refs.push(r);
     }
@@ -950,7 +949,7 @@ pub fn create_user_process<'s>(
         } {
             Ok(h) => h,
             Err(st) => {
-                let _ = handle::close_for(ph, hmode);
+                let _ = handle::close_for(ph, rq);
                 return Err(st);
             }
         };
@@ -958,8 +957,8 @@ pub fn create_user_process<'s>(
         let wr_p = process_handle.write(nk_ntabi::ob::Handle::from_u64(ph));
         let wr_t = thread_handle.write(nk_ntabi::ob::Handle::from_u64(th));
         if let Err(st) = wr_p.and(wr_t) {
-            let _ = handle::close_for(ph, hmode);
-            let _ = handle::close_for(th, hmode);
+            let _ = handle::close_for(ph, rq);
+            let _ = handle::close_for(th, rq);
             return Err(st);
         }
 

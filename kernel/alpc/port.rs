@@ -51,7 +51,7 @@ pub(super) fn create_port_with_params(
 ) -> Result<NTSTATUS, NTSTATUS> {
     let (h, existed) = create_port_core(rq, oa, flags, max_len)?;
     if let Err(st) = port_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(if existed {
@@ -175,7 +175,7 @@ fn create_port_core(
         }
         None => (core::ptr::null_mut(), Vec::new(), 0, None, rq.mode()),
     };
-    let start = ob::resolve_namespace_root(root, name.is_empty(), mode)?;
+    let start = ob::resolve_namespace_root(root, name.is_empty(), rq)?;
     // SAFETY: `start` (when `Some`) holds a live directory reference.
     let parent_dir = unsafe { ob::resolve_parent_dir(start.as_ref().map(ObRef::body), &name) };
     let explicit_copies = match explicit_sd.as_ref() {
@@ -601,7 +601,7 @@ fn connect_port_common<'s>(
             }
         };
         if let Err(st) = port_handle.write(h) {
-            let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+            let _ = handle::close_for(h.as_u64(), rq);
             return Err(st);
         }
         if let Some(mut out_buf) = conn_out_buf {
@@ -642,7 +642,7 @@ fn connect_port_common<'s>(
             write_recv_attrs(rq, connected.client_id, in_message_attributes, &reply_msg)?;
             let h = open_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, oa_attrs)?;
             if let Err(st) = port_handle.write(h) {
-                let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+                let _ = handle::close_for(h.as_u64(), rq);
                 return Err(st);
             }
             Ok(STATUS_SUCCESS)
@@ -782,7 +782,7 @@ pub(super) fn finish_accept_server_port(
     if let Some(h) = finish_accept_server_port_handle(rq, srv_id_opt, oa_attrs, ready_wake)?
         && let Err(st) = port_handle.write(h)
     {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)
@@ -931,7 +931,7 @@ pub(crate) fn alpc_set_information(
                 let (iocp_ref, _) = handle::reference_typed::<completion::IoCompletion>(
                     nk_ntabi::ob::Handle::from_raw(info.CompletionPort),
                     completion::IO_COMPLETION_MODIFY_STATE,
-                    rq.handle_mode(),
+                    rq,
                 )?;
                 let sr = iocp_ref.into_untyped();
                 let addr = sr.body().expose_provenance();

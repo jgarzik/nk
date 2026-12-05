@@ -597,7 +597,16 @@ pub(super) unsafe fn relative(
     // A key that is called optional is opened like any other.
     let relative_to = relative_to & !RTL_REGISTRY_OPTIONAL;
     if by_handle(relative_to) {
-        return Ok((super::key_of_kernel(path.cast_mut().cast())?, Vec::new()));
+        // SAFETY: `Rtl*RegistryValue*` is a kernel-mode DDI.
+        let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+        return Ok((
+            super::key_of(
+                &rq,
+                nk_ntabi::ob::Handle::from_raw(path.cast_mut().cast()),
+                0,
+            )?,
+            Vec::new(),
+        ));
     }
     let prefix = match relative_to {
         RTL_REGISTRY_ABSOLUTE => "",

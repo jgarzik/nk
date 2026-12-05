@@ -551,14 +551,19 @@ pub unsafe extern "C" fn IoWMIHandleToInstanceName(
     if instance_name.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let Some(guid) = (unsafe { block_guid(data_block_object) }) else {
+    // SAFETY: per the contract; `IoWMIHandleToInstanceName` is a kernel DDI.
+    let (Some(guid), rq) = (unsafe {
+        (
+            block_guid(data_block_object),
+            crate::svc::capture::Requestor::kernel(),
+        )
+    }) else {
         return STATUS_INVALID_PARAMETER;
     };
     let (file_ref, _) = match ob::handle::reference_typed::<FILE_OBJECT>(
         nk_ntabi::ob::Handle::from_u64(device_handle as u64),
         0,
-        nk_ob::handles::Mode::Kernel,
+        &rq,
     ) {
         Ok(found) => found,
         Err(st) => return st,

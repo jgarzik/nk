@@ -2238,7 +2238,7 @@ mod embedded_tests {
         // clean process teardown with zero pool leak.
         {
             use crate::mm::pool;
-            use nk_ob::handles::{Attributes, Mode};
+            use nk_ob::handles::Attributes;
 
             let blocks = || pool::usage().blocks - handle::storage().0;
             let before = blocks();
@@ -2279,6 +2279,7 @@ mod embedded_tests {
                 )
             }
             .map_err(|_| "F4: could not open private handle in P1")?;
+            let user_rq = crate::svc::capture::Requestor::user();
             // P1's handle must resolve in P1 and must NOT resolve in a fresh empty P3.
             // SAFETY: `p1` is live.
             let (found_p1, _) = unsafe {
@@ -2287,7 +2288,7 @@ mod embedded_tests {
                     h_inh,
                     Some(&raw const object::EVENT_TYPE),
                     0x1,
-                    Mode::User,
+                    &user_rq,
                 )
             }
             .map_err(|_| "F4: handle in P1 did not resolve in P1")?;
@@ -2306,7 +2307,7 @@ mod embedded_tests {
                     h_inh,
                     Some(&raw const object::EVENT_TYPE),
                     0x1,
-                    Mode::User,
+                    &user_rq,
                 )
             }
             .map_err(|_| "F4: P2 did not inherit OBJ_INHERIT handle")?;
@@ -2315,7 +2316,7 @@ mod embedded_tests {
             }
             drop(found_p2);
             // SAFETY: `p2` is live.
-            if unsafe { handle::reference_in(p2.as_ptr(), h_priv, None, 0, Mode::User) }.is_ok() {
+            if unsafe { handle::reference_in(p2.as_ptr(), h_priv, None, 0, &user_rq) }.is_ok() {
                 return Err("F4: P2 inherited a non-inheritable handle");
             }
             // `NtCurrentProcess()` in P2 returns P2, not System.
@@ -2326,7 +2327,7 @@ mod embedded_tests {
                     current,
                     Some(&raw const object::PROCESS_TYPE),
                     0,
-                    Mode::User,
+                    &user_rq,
                 )
             }
             .map_err(|_| "F4: NtCurrentProcess failed in P2")?;

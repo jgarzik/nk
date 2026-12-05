@@ -720,13 +720,12 @@ pub fn lookup_with_access(
 pub fn resolve_namespace_root(
     root: *mut core::ffi::c_void,
     name_empty: bool,
-    mode: i8,
+    rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<Option<ObRef>, NTSTATUS> {
     if root.is_null() || name_empty {
         return Ok(None);
     }
-    let handle_mode = crate::svc::capture::handle_mode(mode);
-    let (start, _) = handle::reference_for(root as u64, None, 0, handle_mode)?;
+    let (start, _) = handle::reference_for(root as u64, None, 0, rq)?;
     let body = start.body();
     // SAFETY: the reference just taken.
     let ty = unsafe { object::type_of(body) };
@@ -890,7 +889,6 @@ pub unsafe fn open_by_name_with_state(
 ) -> Result<(ObRef, u32, NTSTATUS, bool), NTSTATUS> {
     let open_link = attributes & OBJ_OPENLINK != 0;
     let force_access_check = attributes & OBJ_FORCE_ACCESS_CHECK != 0;
-    let handle_mode = crate::svc::capture::handle_mode(mode);
 
     let (found, rest) = if root.is_null() {
         match lookup_with_access(None, path, open_link, mode, force_access_check) {
@@ -907,9 +905,18 @@ pub unsafe fn open_by_name_with_state(
             }
         }
     } else {
-        let (root_ref, _) = handle::reference_for(root as u64, None, 0, handle_mode)?;
-        // SAFETY: `root_ref` holds a reference.
-        let root_ty = unsafe { object::type_of(root_ref.body()) };
+        // SAFETY: `mode` is the caller's validated `PreviousMode`; `r` holds a reference.
+        let (root_ty, root_ref) = unsafe {
+            handle::reference_for(
+                root as u64,
+                None,
+                0,
+                &crate::svc::capture::Requestor::from_mode(
+                    crate::svc::capture::PreviousMode::from_raw(mode),
+                ),
+            )
+            .map(|(r, _)| (object::type_of(r.body()), r))
+        }?;
         if core::ptr::eq(root_ty, &raw const object::DIRECTORY_TYPE) {
             lookup_with_access(
                 Some(root_ref.body()),

@@ -997,8 +997,7 @@ pub(super) fn ref_port(
     rq: &Requestor<'_>,
     port_handle: Handle,
 ) -> Result<(ObRef<AlpcPort>, PortId), NTSTATUS> {
-    let (held, _) =
-        handle::reference_typed::<AlpcPort>(port_handle, PORT_CONNECT, rq.handle_mode())?;
+    let (held, _) = handle::reference_typed::<AlpcPort>(port_handle, PORT_CONNECT, rq)?;
     let id = held.id;
     Ok((held, id))
 }

@@ -56,21 +56,24 @@ pub fn init() -> Result<(), &'static str> {
 
     let mut th_handle: *mut c_void = core::ptr::null_mut();
     // SAFETY: kernel-mode thread creation with valid start routine.
-    let st = unsafe {
-        crate::ps::PsCreateSystemThread(
-            &raw mut th_handle,
-            0x001F_FFFF,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            Some(umpo_server),
-            core::ptr::null_mut(),
+    let (st, rq) = unsafe {
+        (
+            crate::ps::PsCreateSystemThread(
+                &raw mut th_handle,
+                0x001F_FFFF,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                Some(umpo_server),
+                core::ptr::null_mut(),
+            ),
+            Requestor::kernel(),
         )
     };
     if st != STATUS_SUCCESS {
         return Err("cannot spawn \\PowerPort server thread");
     }
-    let _ = handle::close_for(th_handle.addr() as u64, nk_ob::handles::Mode::Kernel);
+    let _ = handle::close_for(th_handle.addr() as u64, &rq);
     Ok(())
 }
 
@@ -151,7 +154,7 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
             LPC_PORT_CLOSED | 8 => {
                 if let Some(pos) = clients.iter().position(|&(pid, _)| pid == client_pid) {
                     let (_, h) = clients.swap_remove(pos);
-                    let _ = crate::ob::handle::close(h as u64);
+                    let _ = handle::close_for(h as u64, &rq);
                 }
             }
             _ => {}

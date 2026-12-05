@@ -302,7 +302,6 @@ pub fn start_boot_services(info: &nk_bootinfo::BootInfo) -> Result<(), &'static 
 /// matching Windows `IopStartRamdiskBootstrap`.
 fn start_boot_ramdisk(info: &nk_bootinfo::BootInfo) {
     use crate::io::file::{self, OpenRequest};
-    use crate::ob::handle;
 
     const FSCTL_CREATE_RAM_DISK: u32 = 0x0024_0000;
     const RAMDISK_TYPE_BOOT_DISK: u32 = 3;
@@ -339,7 +338,7 @@ fn start_boot_ramdisk(info: &nk_bootinfo::BootInfo) {
 
     let mut out = [0u8; 64];
     let res = file::device_control(ram_h, FSCTL_CREATE_RAM_DISK, &input, &mut out);
-    handle::close(ram_h);
+    file::close(ram_h);
     match res {
         Ok(r) if r.status == STATUS_SUCCESS => {
             kprintln!(

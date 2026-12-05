@@ -522,8 +522,7 @@ pub fn impersonate_anonymous_token(
             return Err(STATUS_ACCESS_DENIED);
         }
     }
-    let (thread, _) =
-        handle::reference_typed::<Thread>(thread_handle, THREAD_IMPERSONATE, rq.handle_mode())?;
+    let (thread, _) = handle::reference_typed::<Thread>(thread_handle, THREAD_IMPERSONATE, rq)?;
     // SAFETY: the thread is referenced until the last line; the
     // anonymous token lives for ever.
     unsafe {
@@ -550,6 +549,7 @@ pub fn impersonate_anonymous_token(
 /// # Safety
 /// `thread` is a thread the caller holds a reference to.
 pub unsafe fn set_thread_impersonation_token(
+    rq: &crate::svc::capture::Requestor<'_>,
     thread: *mut Thread,
     token_handle: nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
@@ -561,10 +561,8 @@ pub unsafe fn set_thread_impersonation_token(
             return STATUS_SUCCESS;
         }
         const TOKEN_IMPERSONATE: u32 = 0x0004;
-        let prev_mode = crate::svc::capture::mode();
-        let mode = crate::svc::capture::handle_mode(prev_mode);
         let found =
-            handle::reference_typed::<token::TokenBody>(token_handle, TOKEN_IMPERSONATE, mode);
+            handle::reference_typed::<token::TokenBody>(token_handle, TOKEN_IMPERSONATE, rq);
         let (held, _) = match found {
             Ok(found) => found,
             Err(status) => return status,
@@ -573,7 +571,7 @@ pub unsafe fn set_thread_impersonation_token(
         if its.token_type == TokenType::Impersonation {
             let body = held.as_ptr();
             let eff_level =
-                cap_impersonation_level(thread, body, its.impersonation_level, prev_mode);
+                cap_impersonation_level(thread, body, its.impersonation_level, rq.raw_mode());
             let new = Impersonation {
                 token: body,
                 level: eff_level,
@@ -608,7 +606,6 @@ pub fn open_thread_token_ex(
 ) -> Result<NTSTATUS, NTSTATUS> {
     const THREAD_QUERY_INFORMATION: u32 = 0x0040;
     const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
-    let hmode = rq.handle_mode();
     let me = thread::current();
     let saved_imp = if open_as_self != 0 {
         // SAFETY: `me` is the running thread.
@@ -630,7 +627,7 @@ pub fn open_thread_token_ex(
             }
         }
     };
-    let found = handle::reference_typed::<Thread>(thread_handle, 0, hmode);
+    let found = handle::reference_typed::<Thread>(thread_handle, 0, rq);
     let (thread, info) = match found {
         Ok(found) => found,
         Err(status) => {
@@ -719,7 +716,6 @@ pub fn impersonate_thread(
 ) -> Result<NTSTATUS, NTSTATUS> {
     const THREAD_IMPERSONATE: u32 = 0x0100;
     const THREAD_DIRECT_IMPERSONATION: u32 = 0x0200;
-    let hmode = rq.handle_mode();
     if security_qos.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
     }
@@ -728,12 +724,9 @@ pub fn impersonate_thread(
         return Err(STATUS_BAD_IMPERSONATION_LEVEL);
     }
     let (server, _) =
-        handle::reference_typed::<Thread>(server_thread_handle, THREAD_IMPERSONATE, hmode)?;
-    let (client, _) = handle::reference_typed::<Thread>(
-        client_thread_handle,
-        THREAD_DIRECT_IMPERSONATION,
-        hmode,
-    )?;
+        handle::reference_typed::<Thread>(server_thread_handle, THREAD_IMPERSONATE, rq)?;
+    let (client, _) =
+        handle::reference_typed::<Thread>(client_thread_handle, THREAD_DIRECT_IMPERSONATION, rq)?;
     // SAFETY: `server` and `client` keep both `ETHREAD` objects alive.
     unsafe {
         let (tok_ptr, level) = if let Some(worn) = reference(client.as_ptr()) {

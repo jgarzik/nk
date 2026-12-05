@@ -1367,7 +1367,7 @@ pub unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
         Ok(s) | Err(s) => s,
     };
     if status == STATUS_SUCCESS && !handle.is_null() {
-        crate::ob::handle::close(handle.as_u64());
+        crate::ob::handle::close_for(handle.as_u64(), &rq);
     }
     status
 }

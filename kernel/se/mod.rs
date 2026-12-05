@@ -934,8 +934,13 @@ pub unsafe extern "C" fn RtlCheckTokenMembership(
     if sid.is_null() || is_member.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract, `sid` points to a valid SID.
-    let sid_len = unsafe { RtlLengthSid(sid) } as usize;
+    // SAFETY: per the contract, `sid` points to a valid SID and this is a kernel DDI.
+    let (sid_len, rq) = unsafe {
+        (
+            RtlLengthSid(sid) as usize,
+            crate::svc::capture::Requestor::kernel(),
+        )
+    };
     if !(8..=68).contains(&sid_len) {
         return STATUS_INVALID_SID;
     }
@@ -945,7 +950,7 @@ pub unsafe extern "C" fn RtlCheckTokenMembership(
         let (tok_ref, _) = match crate::ob::handle::reference_typed::<token::TokenBody>(
             nk_ntabi::ob::Handle::from_raw(token_handle),
             0,
-            nk_ob::handles::Mode::Kernel,
+            &rq,
         ) {
             Ok(r) => r,
             Err(st) => return st,
@@ -1552,7 +1557,7 @@ pub fn query_security_object(
     if (security_information & SACL_SECURITY_INFORMATION) != 0 {
         req_access |= ACCESS_SYSTEM_SECURITY;
     }
-    let (held, _) = ob_handle::reference_for(handle.as_u64(), None, req_access, rq.handle_mode())?;
+    let (held, _) = ob_handle::reference_for(handle.as_u64(), None, req_access, rq)?;
     let encode_filtered = |c: &Copies| -> Option<Vec<u8>> {
         let p = Parts::default().replaced(&c.parts(), security_information);
         let needed = p.relative_length();
@@ -1835,7 +1840,7 @@ pub fn set_security_object(
             return Err(STATUS_INVALID_OWNER);
         }
     }
-    let (body, _) = handle::reference_for(handle.as_u64(), None, req_access, rq.handle_mode())?;
+    let (body, _) = handle::reference_for(handle.as_u64(), None, req_access, rq)?;
     let kblock = Copies::block(&captured.parts()).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     // SAFETY: `body` is referenced and `kblock` is a validated self-relative kernel SD.
     let st = unsafe { ObSetSecurityObjectByPointer(body.cast(), information, kblock.cast()) };

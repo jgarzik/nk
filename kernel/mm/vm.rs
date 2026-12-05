@@ -107,11 +107,8 @@ impl TargetProcess {
             let proc = process::PsGetCurrentProcess();
             return Ok(Self { proc, _owned: None });
         }
-        let (ob, _) = handle::reference_typed::<process::Process>(
-            process_handle,
-            desired_access,
-            rq.handle_mode(),
-        )?;
+        let (ob, _) =
+            handle::reference_typed::<process::Process>(process_handle, desired_access, rq)?;
         let proc = ob.as_ptr();
         Ok(Self {
             proc,
@@ -2146,7 +2143,7 @@ pub(crate) fn open_partition(
         ),
     )?;
     if let Err(st) = partition_handle.write(h) {
-        let _ = crate::ob::handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = crate::ob::handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)
@@ -3406,7 +3403,6 @@ pub(crate) fn manage_partition(
         let raw = h.as_usize();
         raw == usize::MAX || raw == usize::MAX - 1
     };
-    let hmode = rq.handle_mode();
     if partition_information_class > MAX_PARTITION_INFO_CLASS {
         return Err(STATUS_INVALID_INFO_CLASS);
     }
@@ -3421,7 +3417,7 @@ pub(crate) fn manage_partition(
         crate::ob::handle::reference_typed::<crate::ob::object::PartitionBody>(
             target_handle,
             access,
-            hmode,
+            rq,
         )?;
     }
     if !source_handle.is_null() && !is_partition_pseudo(source_handle) {
@@ -3433,7 +3429,7 @@ pub(crate) fn manage_partition(
         crate::ob::handle::reference_typed::<crate::ob::object::PartitionBody>(
             source_handle,
             access,
-            hmode,
+            rq,
         )?;
     }
     if partition_information_length > 0 && partition_information.is_null() {

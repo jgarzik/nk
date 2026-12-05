@@ -755,14 +755,13 @@ fn handle_realtime_connect(
     {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let hmode = rq.handle_mode();
 
     let ref_event = |h: u64| -> Result<Option<ObRef<KEVENT>>, NTSTATUS> {
         if h == 0 {
             return Ok(None);
         }
         let (obj, _) =
-            handle::reference_typed::<KEVENT>(nk_ntabi::ob::Handle::from_u64(h), 0x2, hmode)?;
+            handle::reference_typed::<KEVENT>(nk_ntabi::ob::Handle::from_u64(h), 0x2, rq)?;
         Ok(Some(obj))
     };
     let disconnect_event = ref_event(disc_h)?;
@@ -834,7 +833,7 @@ fn handle_realtime_connect(
     // until after insertion so a concurrent `NtClose(connect_handle)` cannot
     // run `delete_etw_consumer` before `consumer_id` is in `g.consumers`.
     if let Err(st) = out_buf.copy_from_slice(&ctx) {
-        let _ = handle::close_for(connect_handle, hmode);
+        let _ = handle::close_for(connect_handle, rq);
         drop((obj_ref, disconnect_event, data_available_event));
         return Err(st);
     }
@@ -889,7 +888,7 @@ fn handle_realtime_connect(
         }
     };
     if let Err((st, p, d, a)) = insert_res {
-        let _ = handle::close_for(connect_handle, hmode);
+        let _ = handle::close_for(connect_handle, rq);
         drop((obj_ref, p, d, a));
         return Err(st);
     }
@@ -909,11 +908,8 @@ fn handle_realtime_disconnect(
         return Err(STATUS_INVALID_PARAMETER);
     }
     let ch = in_buf.read::<u64>()?;
-    let (obj, _) = handle::reference_typed::<EtwConsumerObject>(
-        nk_ntabi::ob::Handle::from_u64(ch),
-        0,
-        rq.handle_mode(),
-    )?;
+    let (obj, _) =
+        handle::reference_typed::<EtwConsumerObject>(nk_ntabi::ob::Handle::from_u64(ch), 0, rq)?;
     let consumer_id = obj.consumer_id;
     let owner_pid = obj.owner_pid;
     let delivery = Arc::clone(&obj.delivery);
@@ -981,11 +977,8 @@ fn handle_register_proc_event(
     } else {
         u64::from(in_buf.read::<u32>()?)
     };
-    let (ev_obj, _) = handle::reference_typed::<KEVENT>(
-        nk_ntabi::ob::Handle::from_u64(ev_h),
-        0x2,
-        rq.handle_mode(),
-    )?;
+    let (ev_obj, _) =
+        handle::reference_typed::<KEVENT>(nk_ntabi::ob::Handle::from_u64(ev_h), 0x2, rq)?;
     let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
     let reg_res = {
         let mut g = TRACE_STATE.lock();
@@ -1060,7 +1053,7 @@ fn handle_register_um_guid(
         let g = TRACE_STATE.read();
         if g.regs.len() >= MAX_REGS {
             drop(g);
-            let _ = handle::close_for(h, rq.handle_mode());
+            let _ = handle::close_for(h, rq);
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         g.enables
@@ -1097,7 +1090,7 @@ fn handle_register_um_guid(
     // process notification thread, so a fault never leaves queued packets or a
     // half-initialized registration.
     if let Err(st) = out_buf.copy_from_slice(&out) {
-        let _ = handle::close_for(h, rq.handle_mode());
+        let _ = handle::close_for(h, rq);
         return Err(st);
     }
 
@@ -1105,7 +1098,7 @@ fn handle_register_um_guid(
         let mut g = TRACE_STATE.lock();
         if g.regs.len() >= MAX_REGS || g.regs.try_reserve(1).is_err() {
             drop(g);
-            let _ = handle::close_for(h, rq.handle_mode());
+            let _ = handle::close_for(h, rq);
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         g.regs.push(UserRegEntry {
@@ -1691,7 +1684,7 @@ pub(crate) fn trace_event<'s>(
         && let Ok((obj, _)) = handle::reference_typed::<EtwRegObject>(
             nk_ntabi::ob::Handle::from_u64(trace_handle.as_u64()),
             0,
-            rq.handle_mode(),
+            rq,
         )
     {
         let reg_id = obj.reg_id;
@@ -1842,7 +1835,7 @@ pub(crate) fn per_consumer_delivery_test() -> Result<(), &'static str> {
     let Ok((proc_ref, _)) = handle::reference_typed::<crate::ps::process::Process>(
         nk_ntabi::ob::Handle::CURRENT_PROCESS,
         0,
-        nk_ob::handles::Mode::Kernel,
+        &Requestor::user(),
     ) else {
         return Err("failed to reference current process");
     };

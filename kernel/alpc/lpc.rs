@@ -101,7 +101,7 @@ fn connect_port_inner(
         let (sec_ref, _) = handle::reference_typed::<crate::mm::section::Section>(
             nk_ntabi::ob::Handle::from_raw(pv.SectionHandle),
             SECTION_MAP_READ | SECTION_MAP_WRITE,
-            rq.handle_mode(),
+            rq,
         )?;
         let cur_proc = ps::process::PsGetCurrentProcess();
         // SAFETY: current process is live.
@@ -208,7 +208,7 @@ fn connect_port_inner(
                 }
             };
             if let Err(st) = port_handle.write(h) {
-                let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+                let _ = handle::close_for(h.as_u64(), rq);
                 unmap_client_view(mapped_view);
                 return Err(st);
             }

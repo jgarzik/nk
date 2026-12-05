@@ -224,7 +224,7 @@ pub(crate) fn create_wait_completion_packet(
         kernel_handle,
     )?;
     if let Err(st) = wcp_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)
@@ -244,14 +244,13 @@ pub(crate) fn associate_wait_completion_packet(
     io_status_information: usize,
     already_signaled: UserOut<'_, u8>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let hmode = rq.handle_mode();
-    let (wcp_ref, _) = handle::reference_typed::<WaitCompletionPacket>(wcp_handle, 1, hmode)?;
+    let (wcp_ref, _) = handle::reference_typed::<WaitCompletionPacket>(wcp_handle, 1, rq)?;
     let (iocp_ref, _) = handle::reference_typed::<completion::IoCompletion>(
         iocp_handle,
         IO_COMPLETION_MODIFY_STATE,
-        hmode,
+        rq,
     )?;
-    let (target_ref, _) = handle::reference_for(target_handle.as_u64(), None, 0x0010_0000, hmode)?;
+    let (target_ref, _) = handle::reference_for(target_handle.as_u64(), None, 0x0010_0000, rq)?;
     // SAFETY: `target_ref` is a live object.
     let target_ty = unsafe { object::type_of(target_ref.body()) };
     if !is_dispatcher_object(target_ty) {
@@ -345,8 +344,7 @@ pub(crate) fn cancel_wait_completion_packet(
     wcp_handle: Handle,
     _remove_signaled_packet: u8,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (wcp_ref, _) =
-        handle::reference_typed::<WaitCompletionPacket>(wcp_handle, 1, rq.handle_mode())?;
+    let (wcp_ref, _) = handle::reference_typed::<WaitCompletionPacket>(wcp_handle, 1, rq)?;
     // Hold `op_lock` across peek + unlink + state clear so no concurrent
     // associate can write `wait_block`, and drop all `ObRef`s AFTER `op_lock`.
     let (res, target_ref, dropped_iocp, dropped_target) = {
@@ -500,7 +498,7 @@ pub(crate) fn create_timer2(
         kernel_handle,
     )?;
     if let Err(st) = timer_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)
@@ -522,8 +520,7 @@ pub(crate) fn set_timer2(
     if nk_ex::timer::period_ms(per).is_err() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let (held, _) =
-        handle::reference_typed::<UserTimer2>(timer_handle, TIMER_MODIFY_STATE, rq.handle_mode())?;
+    let (held, _) = handle::reference_typed::<UserTimer2>(timer_handle, TIMER_MODIFY_STATE, rq)?;
     // SAFETY: `held` keeps the `KTIMER2` alive; `per` was validated above.
     unsafe {
         timer2::KeSetTimer2(held.timer.as_ptr(), due, per, core::ptr::null_mut());
@@ -538,8 +535,7 @@ pub(crate) fn cancel_timer2(
     _parameters: UserVa,
 ) -> Result<NTSTATUS, NTSTATUS> {
     const TIMER_MODIFY_STATE: u32 = 0x2;
-    let (held, _) =
-        handle::reference_typed::<UserTimer2>(timer_handle, TIMER_MODIFY_STATE, rq.handle_mode())?;
+    let (held, _) = handle::reference_typed::<UserTimer2>(timer_handle, TIMER_MODIFY_STATE, rq)?;
     // SAFETY: `held` keeps the `KTIMER2` alive.
     unsafe {
         timer2::KeCancelTimer2(held.timer.as_ptr(), core::ptr::null_mut());
@@ -615,7 +611,7 @@ pub(crate) fn create_timer(
         &object::TIMER_TYPE.generic_mapping_copy(),
         rq.mode(),
     )?;
-    let start = crate::ob::resolve_namespace_root(root, name.is_empty(), mode)?;
+    let start = crate::ob::resolve_namespace_root(root, name.is_empty(), rq)?;
     let t2_attrs = if timer_type == 0 {
         nk_ex::timer::NOTIFICATION
     } else {
@@ -664,7 +660,7 @@ pub(crate) fn create_timer(
     }
     let h = opened?;
     if let Err(st) = timer_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(if existed {
@@ -703,7 +699,7 @@ pub(crate) fn open_timer(
         kernel_handle,
     )?;
     if let Err(st) = timer_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)
@@ -729,8 +725,7 @@ pub(crate) fn set_timer(
         return Err(STATUS_NOT_IMPLEMENTED);
     }
     let due = due_time.read()?;
-    let (held, _) =
-        handle::reference_typed::<UserTimer2>(timer_handle, TIMER_MODIFY_STATE, rq.handle_mode())?;
+    let (held, _) = handle::reference_typed::<UserTimer2>(timer_handle, TIMER_MODIFY_STATE, rq)?;
     // SAFETY: `held` keeps the `UserTimer2` alive (`KTIMER` at offset 0, no DPC).
     // Call `KeSetTimerEx` directly with the millisecond `period` so the full
     // `0..=i32::MAX` ms legacy range is preserved without 100ns overflow.
@@ -790,8 +785,7 @@ pub(crate) fn set_timer_ex<'s>(
     }
     let period = info.period as i32;
     const TIMER_MODIFY_STATE: u32 = 0x2;
-    let (held, _) =
-        handle::reference_typed::<UserTimer2>(timer_handle, TIMER_MODIFY_STATE, rq.handle_mode())?;
+    let (held, _) = handle::reference_typed::<UserTimer2>(timer_handle, TIMER_MODIFY_STATE, rq)?;
     // SAFETY: `held` keeps the `UserTimer2` alive (`KTIMER` at offset 0, no DPC).
     // Call `KeSetTimerEx` directly with the millisecond `period` so the full
     // `0..=i32::MAX` ms legacy range is preserved without 100ns overflow.
@@ -816,8 +810,7 @@ pub(crate) fn cancel_timer(
     current_state: UserOut<'_, u8>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     const TIMER_MODIFY_STATE: u32 = 0x2;
-    let (held, _) =
-        handle::reference_typed::<UserTimer2>(timer_handle, TIMER_MODIFY_STATE, rq.handle_mode())?;
+    let (held, _) = handle::reference_typed::<UserTimer2>(timer_handle, TIMER_MODIFY_STATE, rq)?;
     // SAFETY: `held` keeps the `KTIMER2` alive.
     let was_set = unsafe { timer2::KeCancelTimer2(held.timer.as_ptr(), core::ptr::null_mut()) };
     current_state.write_opt(u8::from(was_set != 0))?;
@@ -1215,17 +1208,16 @@ pub(crate) fn create_worker_factory(
     stack_commit: usize,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let mode = rq.raw_mode();
-    let hmode = rq.handle_mode();
     let oa = object_attributes.capture_oa()?;
     let (iocp, _) = handle::reference_typed::<completion::IoCompletion>(
         iocp_handle,
         IO_COMPLETION_MODIFY_STATE,
-        hmode,
+        rq,
     )?;
     let (process, _) = handle::reference_typed::<crate::ps::process::Process>(
         process_handle,
         nk_ntabi::user::PROCESS_CREATE_THREAD,
-        hmode,
+        rq,
     )?;
     // SAFETY: `KEVENT` and `WORK_QUEUE_ITEM` are plain C structs initialized below.
     let (wake_zero, work_zero) = unsafe { (core::mem::zeroed(), core::mem::zeroed()) };
@@ -1283,7 +1275,7 @@ pub(crate) fn create_worker_factory(
         kernel_handle,
     )?;
     if let Err(st) = wf_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), hmode);
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     // Bind to IOCP and spawn an initial worker only after handle write-back succeeds
@@ -1369,7 +1361,7 @@ pub(crate) fn query_information_worker_factory(
     return_length: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     const WORKER_FACTORY_BASIC_INFORMATION: u32 = 7;
-    let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0008, rq.handle_mode())?;
+    let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0008, rq)?;
     if class != WORKER_FACTORY_BASIC_INFORMATION {
         return Err(STATUS_INVALID_INFO_CLASS);
     }
@@ -1432,7 +1424,7 @@ pub(crate) fn set_information_worker_factory(
     const WF_THREAD_MAXIMUM: u32 = 5;
     const WF_PAUSED: u32 = 6;
     const WF_ADJUST_THREAD_GOAL: u32 = 8;
-    let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0002, rq.handle_mode())?;
+    let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0002, rq)?;
     match class {
         WF_TIMEOUT | WF_IDLE_TIMEOUT => {
             if length < 8 {
@@ -1505,7 +1497,7 @@ pub(crate) fn release_worker_factory_worker(
     rq: &Requestor<'_>,
     wf_handle: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0001, rq.handle_mode())?;
+    let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0001, rq)?;
     let spawn_reserved = {
         let mut st = held.state.lock();
         if st.shutdown {
@@ -1536,7 +1528,7 @@ pub(crate) fn worker_factory_worker_ready(
     rq: &Requestor<'_>,
     wf_handle: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0004, rq.handle_mode())?;
+    let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0004, rq)?;
     let me = crate::ke::thread::current().addr();
     let mut st = held.state.lock();
     if let Some(member) = st.member_mut(me)
@@ -1607,7 +1599,7 @@ pub(crate) fn wait_for_work_via_worker_factory(
             );
         }
     }
-    let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0004, rq.handle_mode())?;
+    let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0004, rq)?;
     let wf: &WorkerFactory = &held;
     let me = crate::ke::thread::current().addr();
     let capped = (count as usize).min(64);
@@ -1736,7 +1728,7 @@ pub(crate) fn shutdown_worker_factory(
     wf_handle: Handle,
     pending_worker_count: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0010, rq.handle_mode())?;
+    let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0010, rq)?;
     held.state.lock().shutdown = true;
     held.signal_wake();
     pending_worker_count.write_opt(0u32)?;

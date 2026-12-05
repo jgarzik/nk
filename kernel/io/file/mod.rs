@@ -40,11 +40,11 @@ use crate::ke;
 use crate::mm::user;
 use crate::ob::object::ObRef;
 use crate::ob::{handle, object};
+use crate::svc::capture::{PreviousMode, Requestor};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
-use nk_ob::handles::Mode;
 
 /// What a request came back with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -381,16 +381,22 @@ pub fn reference_file_for_io(
     mode: i8,
     needs: Needs,
 ) -> Result<(ObRef<FILE_OBJECT>, u32), NTSTATUS> {
-    let (hmode, all) = match (mode, needs) {
-        (KERNEL_MODE, _) => (Mode::Kernel, 0),
-        (_, Needs::All(mask)) => (Mode::User, mask),
-        (_, Needs::Any(_) | Needs::Write) => (Mode::User, 0),
+    let all = match (mode, needs) {
+        (KERNEL_MODE, _) => 0,
+        (_, Needs::All(mask)) => mask,
+        (_, Needs::Any(_) | Needs::Write) => 0,
     };
-    let (body, information) =
-        handle::reference_typed::<FILE_OBJECT>(nk_ntabi::ob::Handle::from_u64(handle), all, hmode)?;
-    // SAFETY: an open file, referenced just above.
-    let flags = unsafe { (*body.as_ptr()).Flags };
-    if hmode == Mode::User {
+    // SAFETY: `mode` is the caller's validated `PreviousMode`; `body` is
+    // referenced before reading `Flags`.
+    let (information, flags, body) = unsafe {
+        handle::reference_typed::<FILE_OBJECT>(
+            nk_ntabi::ob::Handle::from_u64(handle),
+            all,
+            &Requestor::from_mode(PreviousMode::from_raw(mode)),
+        )
+        .map(|(body, info)| (info, (*body.as_ptr()).Flags, body))
+    }?;
+    if mode != KERNEL_MODE {
         match needs {
             Needs::Write if !may_write(information.granted, flags) => {
                 return Err(STATUS_ACCESS_DENIED);

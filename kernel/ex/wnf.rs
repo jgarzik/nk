@@ -1022,7 +1022,6 @@ pub(crate) fn set_wnf_process_notification_event(
     rq: &Requestor<'_>,
     notification_event: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let hmode = rq.handle_mode();
     let pid = caller_pid();
     if notification_event.is_null() {
         let old = {
@@ -1036,7 +1035,7 @@ pub(crate) fn set_wnf_process_notification_event(
         return Ok(STATUS_SUCCESS);
     }
     let (ev_ref, _) =
-        crate::ob::handle::reference_typed::<nk_ntabi::ke::KEVENT>(notification_event, 0x2, hmode)?;
+        crate::ob::handle::reference_typed::<nk_ntabi::ke::KEVENT>(notification_event, 0x2, rq)?;
     let (old, wake) = {
         let mut g = WNF_TABLE.lock();
         let has_pending = g.subs.iter().any(|s| s.pid == pid && s.pending_mask != 0);

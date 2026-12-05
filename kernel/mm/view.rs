@@ -2642,7 +2642,7 @@ pub(crate) fn create_section(
                         kernel_handle,
                     )?;
                     if let Err(st) = section_handle.write(h) {
-                        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+                        let _ = handle::close_for(h.as_u64(), rq);
                         return Err(st);
                     }
                     return Ok(STATUS_OBJECT_NAME_EXISTS);
@@ -2658,7 +2658,7 @@ pub(crate) fn create_section(
 
     // Resolve optional namespace root directory before allocating the section.
     let ns_root = if !name.is_empty() {
-        ob::resolve_namespace_root(root, false, mode)?
+        ob::resolve_namespace_root(root, false, rq)?
     } else {
         None
     };
@@ -2709,7 +2709,7 @@ pub(crate) fn create_section(
             req_file_access |= FILE_WRITE_DATA;
         }
         let (file_ob, _) =
-            handle::reference_typed::<FILE_OBJECT>(file_handle, req_file_access, rq.handle_mode())?;
+            handle::reference_typed::<FILE_OBJECT>(file_handle, req_file_access, rq)?;
         let file_obj = file_ob.as_ptr();
         // SAFETY: `file_ob` keeps `file_obj` alive across section creation.
         unsafe {
@@ -2761,7 +2761,7 @@ pub(crate) fn create_section(
         kernel_handle,
     )?;
     if let Err(st) = section_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(if existed {
@@ -2801,7 +2801,7 @@ pub(crate) fn open_section(
         kernel_handle,
     )?;
     if let Err(st) = section_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)
@@ -2816,11 +2816,8 @@ pub(crate) fn query_section(
     section_information_length: usize,
     return_length: UserOut<'_, usize>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (sec_ob, _) = handle::reference_typed::<section::Section>(
-        section_handle,
-        SECTION_QUERY,
-        rq.handle_mode(),
-    )?;
+    let (sec_ob, _) =
+        handle::reference_typed::<section::Section>(section_handle, SECTION_QUERY, rq)?;
     let Some(user_sec) = sec_ob.user_section() else {
         return Err(STATUS_INVALID_HANDLE);
     };
@@ -2970,8 +2967,7 @@ pub(crate) fn map_view_of_section(
         PAGE_EXECUTE_READWRITE => SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_MAP_EXECUTE,
         _ => SECTION_MAP_READ,
     };
-    let (sec_ob, _) =
-        handle::reference_typed::<section::Section>(section_handle, req_access, rq.handle_mode())?;
+    let (sec_ob, _) = handle::reference_typed::<section::Section>(section_handle, req_access, rq)?;
     let target = resolve_target_process(rq, process_handle, PROCESS_VM_OPERATION)?;
     let space = target.space()?;
     let target_pid = target.pid();
@@ -3279,11 +3275,8 @@ pub(crate) fn extend_section(
         return Err(STATUS_INVALID_PARAMETER_2);
     }
     let req = req_raw as u64;
-    let (sec_ob, _) = handle::reference_typed::<section::Section>(
-        section_handle,
-        SECTION_EXTEND_SIZE,
-        rq.handle_mode(),
-    )?;
+    let (sec_ob, _) =
+        handle::reference_typed::<section::Section>(section_handle, SECTION_EXTEND_SIZE, rq)?;
     let Some(user_sec) = sec_ob.user_section() else {
         return Err(STATUS_INVALID_HANDLE);
     };
@@ -3626,18 +3619,14 @@ pub unsafe extern "C" fn MmCreateSection(
             }
             return st;
         }
-        let obj = match handle::reference_typed::<section::Section>(
-            handle_out,
-            0,
-            nk_ob::handles::Mode::Kernel,
-        ) {
+        let obj = match handle::reference_typed::<section::Section>(handle_out, 0, &rq) {
             Ok((r, _)) => r,
             Err(e) => {
-                let _ = handle::close_for(handle_out.as_u64(), nk_ob::handles::Mode::Kernel);
+                let _ = handle::close_for(handle_out.as_u64(), &rq);
                 return e;
             }
         };
-        let _ = handle::close_for(handle_out.as_u64(), nk_ob::handles::Mode::Kernel);
+        let _ = handle::close_for(handle_out.as_u64(), &rq);
         obj
     };
     // Transfer the single ObRef ownership to the caller (released via ObDereferenceObject).

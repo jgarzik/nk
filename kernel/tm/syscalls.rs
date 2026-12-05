@@ -78,7 +78,7 @@ fn finish_ktm_create<T: object::TypedBody>(
     let h = open_ktm_handle(rq, &ob, desired_access, oa_attrs)?;
     drop(ob);
     if let Err(st) = out_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)
@@ -98,7 +98,7 @@ fn finish_ktm_open<T: object::TypedBody>(
     let h = open_ktm_handle(rq, &ob, granted, oa_attrs)?;
     drop(ob);
     if let Err(st) = out_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)
@@ -128,7 +128,7 @@ fn ref_handle<T: object::TypedBody>(
     h: Handle,
     desired_access: u32,
 ) -> Result<object::ObRef<T>, NTSTATUS> {
-    handle::reference_typed::<T>(h, desired_access, rq.handle_mode()).map(|(r, _)| r)
+    handle::reference_typed::<T>(h, desired_access, rq).map(|(r, _)| r)
 }
 
 /// Write a query-information payload back to the caller, updating `return_len`.
@@ -928,7 +928,7 @@ pub fn create_enlistment(
     drop(tx_body);
     drop(rm_body);
     if let Err(wst) = en_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(wst);
     }
     Ok(STATUS_SUCCESS)

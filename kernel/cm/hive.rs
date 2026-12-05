@@ -421,7 +421,7 @@ fn resolve_captured_oa_path(
     if root.is_null() {
         return Ok(rel_str);
     }
-    let (body, _) = handle::reference_for(root as u64, None, 0, rq.handle_mode())?;
+    let (body, _) = handle::reference_for(root as u64, None, 0, rq)?;
     // SAFETY: `body` is a live referenced object.
     let prefix = unsafe { crate::ob::query_name(body.body()) }
         .map(|u| String::from_utf16_lossy(&u))
@@ -863,11 +863,8 @@ pub(crate) fn save_key_ex(
 ) -> Result<NTSTATUS, NTSTATUS> {
     require_privilege(SE_BACKUP_PRIVILEGE, rq.raw_mode())?;
     let held = key_of(rq, key_handle, KEY_READ)?;
-    let (file_obj, _) = handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(
-        file_handle,
-        FILE_WRITE_DATA,
-        rq.handle_mode(),
-    )?;
+    let (file_obj, _) =
+        handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(file_handle, FILE_WRITE_DATA, rq)?;
     let bytes = {
         let hive = HIVE.read();
         save::save(&hive, held.key(), 1).map_err(save_err)?
@@ -1051,7 +1048,7 @@ pub(crate) fn unload_key_ex(
             event.as_u64(),
             Some(&raw const object::EVENT_TYPE),
             EVENT_MODIFY_STATE,
-            rq.handle_mode(),
+            rq,
         )
     {
         // SAFETY: `ev` is a live `EVENT_TYPE` object (`KEVENT`).

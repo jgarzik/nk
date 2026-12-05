@@ -20,6 +20,7 @@
 use super::object::{self, ObRef, ObjectType};
 use crate::ex::pushlock::PushLock;
 use crate::mm::pool;
+use crate::svc::capture::Requestor;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use nk_ntabi::ob::{handle_index, kernel_handle, process_handle};
@@ -328,20 +329,64 @@ unsafe fn table_for<'a>(
     }
 }
 
-#[cfg(feature = "selftest")]
-/// The pool memory the kernel handle table itself occupies, as `(blocks, bytes)`. It
-/// grows with the most handles ever open at once and is kept, so a leak
-/// check must not count it as lost.
-pub fn storage() -> (usize, usize) {
-    let bytes = TABLE.storage();
-    (usize::from(bytes != 0), bytes)
+#[inline]
+const fn to_mode(rq: &Requestor<'_>) -> Mode {
+    if rq.is_kernel() {
+        Mode::Kernel
+    } else {
+        Mode::User
+    }
 }
 
 #[cfg(feature = "selftest")]
-/// Handles that are open in the kernel/System handle table.
-pub fn count() -> usize {
-    TABLE.count()
+mod selftest_api {
+    use super::*;
+
+    /// The pool memory the kernel handle table itself occupies, as `(blocks, bytes)`. It
+    /// grows with the most handles ever open at once and is kept, so a leak
+    /// check must not count it as lost.
+    pub fn storage() -> (usize, usize) {
+        let bytes = TABLE.storage();
+        (usize::from(bytes != 0), bytes)
+    }
+
+    /// Handles that are open in the kernel/System handle table.
+    pub fn count() -> usize {
+        TABLE.count()
+    }
+
+    /// Open a kernel handle to an object, granted `access` (generic rights
+    /// are turned into what they mean for the object's type). The handle
+    /// takes its own reference.
+    ///
+    /// # Safety
+    /// `body` is an object from `object::create` that the caller holds a
+    /// reference to.
+    pub unsafe fn open(body: *mut u8, access: u32) -> Result<u64, NTSTATUS> {
+        // SAFETY: per the contract.
+        unsafe { open_with(body, access, Attributes::default(), true) }
+    }
+
+    /// The object a handle names, with a new reference for the caller, if
+    /// it is of type `ty` (or of any type, given none). For kernel mode:
+    /// the handle's access is not looked at.
+    pub fn reference(handle: u64, ty: Option<*const ObjectType>) -> Result<ObRef, NTSTATUS> {
+        // SAFETY: selftest-only kernel handle lookup.
+        let rq = unsafe { Requestor::kernel() };
+        reference_for(handle, ty, 0, &rq).map(|(body, _)| body)
+    }
+
+    /// Close a handle on the kernel's own behalf: what `ZwClose` returns.
+    /// See [`close_for`].
+    pub fn close(handle: u64) -> NTSTATUS {
+        // SAFETY: selftest-only kernel handle close.
+        let rq = unsafe { Requestor::kernel() };
+        close_for(handle, &rq)
+    }
 }
+
+#[cfg(feature = "selftest")]
+pub use selftest_api::*;
 
 /// Number of open handles in `process`'s handle table.
 ///
@@ -382,25 +427,13 @@ pub fn is_kernel_handle_open(mode: i8, attributes: u32) -> bool {
     proc.is_null() || proc == crate::ps::process::system()
 }
 
-#[cfg(feature = "selftest")]
-/// Open a kernel handle to an object, granted `access` (generic rights
-/// are turned into what they mean for the object's type). The handle
-/// takes its own reference.
-///
-/// # Safety
-/// `body` is an object from `object::create` that the caller holds a
-/// reference to.
-pub unsafe fn open(body: *mut u8, access: u32) -> Result<u64, NTSTATUS> {
-    // SAFETY: per the contract.
-    unsafe { open_with(body, access, Attributes::default(), true) }
-}
-
-/// As [`open`], with the handle's attributes; `kernel` says whether to open
+/// As `open`, with the handle's attributes; `kernel` says whether to open
 /// in the kernel handle table (returning a kernel handle) or in the current
 /// process's handle table (returning a process handle).
 ///
 /// # Safety
-/// As [`open`].
+/// `body` is an object from `object::create` that the caller holds a
+/// reference to.
 pub unsafe fn open_with(
     body: *mut u8,
     access: u32,
@@ -674,34 +707,27 @@ pub struct Information {
     pub attributes: Attributes,
 }
 
-/// The object a handle names, with a new reference for the caller, if
-/// it is of type `ty` (or of any type, given none). For kernel mode:
-/// the handle's access is not looked at.
-pub fn reference(handle: u64, ty: Option<*const ObjectType>) -> Result<ObRef, NTSTATUS> {
-    reference_for(handle, ty, 0, Mode::Kernel).map(|(body, _)| body)
-}
-
-/// As [`reference`], on behalf of `mode`: user mode gets the object
-/// only if the handle was granted every right in `desired`, and a
-/// kernel handle is no handle for it (`STATUS_INVALID_HANDLE`). Also
-/// says what the handle is.
+/// The object `handle` names, on behalf of `rq`: user mode gets the object
+/// only if the handle was granted every right in `desired`, and a kernel
+/// handle is rejected with `STATUS_INVALID_HANDLE`. Also returns the handle's
+/// granted access and attributes.
 pub fn reference_for(
     handle: u64,
     ty: Option<*const ObjectType>,
     desired: u32,
-    mode: Mode,
+    rq: &Requestor<'_>,
 ) -> Result<(ObRef, Information), NTSTATUS> {
     // SAFETY: current process is live for the duration of the call.
-    unsafe { reference_in(current_process(), handle, ty, desired, mode) }
+    unsafe { reference_in(current_process(), handle, ty, desired, rq) }
 }
 
 /// As [`reference_for`], returning a typed [`ObRef<T>`] after checking `T::TYPE`.
 pub fn reference_typed<T: object::TypedBody>(
     handle: nk_ntabi::ob::Handle,
     desired: u32,
-    mode: Mode,
+    rq: &Requestor<'_>,
 ) -> Result<(ObRef<T>, Information), NTSTATUS> {
-    let (obj, info) = reference_for(handle.as_u64(), Some(T::TYPE), desired, mode)?;
+    let (obj, info) = reference_for(handle.as_u64(), Some(T::TYPE), desired, rq)?;
     match obj.downcast::<T>() {
         Ok(typed) => Ok((typed, info)),
         Err(_) => Err(STATUS_OBJECT_TYPE_MISMATCH),
@@ -845,7 +871,7 @@ pub fn lookup<T: object::TypedBody, R: Right<T>>(
     handle: nk_ntabi::ob::Handle,
     rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<Granted<T, R>, NTSTATUS> {
-    let (obj, info) = reference_typed::<T>(handle, R::MASK, rq.handle_mode())?;
+    let (obj, info) = reference_typed::<T>(handle, R::MASK, rq)?;
     Ok(Granted {
         obj,
         info,
@@ -872,11 +898,11 @@ pub unsafe fn reference_typed_in<T: object::TypedBody>(
     process: *mut crate::ps::process::Process,
     handle: nk_ntabi::ob::Handle,
     desired: u32,
-    mode: Mode,
+    rq: &Requestor<'_>,
 ) -> Result<(ObRef<T>, Information), NTSTATUS> {
     // SAFETY: per the contract.
     let (obj, info) =
-        unsafe { reference_in(process, handle.as_u64(), Some(T::TYPE), desired, mode) }?;
+        unsafe { reference_in(process, handle.as_u64(), Some(T::TYPE), desired, rq) }?;
     match obj.downcast::<T>() {
         Ok(typed) => Ok((typed, info)),
         Err(_) => Err(STATUS_OBJECT_TYPE_MISMATCH),
@@ -893,8 +919,9 @@ pub unsafe fn reference_in(
     handle: u64,
     ty: Option<*const ObjectType>,
     desired: u32,
-    mode: Mode,
+    rq: &Requestor<'_>,
 ) -> Result<(ObRef, Information), NTSTATUS> {
+    let mode = to_mode(rq);
     let current = match handle {
         CURRENT_THREAD => Some((
             crate::ke::thread::current().cast::<u8>(),
@@ -954,8 +981,8 @@ pub unsafe fn reference_in(
 
 /// Update the `Inherit` / `ProtectFromClose` handle attributes of `handle`
 /// (`NtSetInformationObject` with `ObjectHandleFlagInformation`).
-pub fn set_attributes(handle: u64, attrs: Attributes, mode: Mode) -> NTSTATUS {
-    let Some(index) = handle_index(handle, mode == Mode::Kernel) else {
+pub fn set_attributes(handle: u64, attrs: Attributes, rq: &Requestor<'_>) -> NTSTATUS {
+    let Some(index) = handle_index(handle, rq.is_kernel()) else {
         return STATUS_INVALID_HANDLE;
     };
     let process = current_process();
@@ -970,25 +997,18 @@ pub fn set_attributes(handle: u64, attrs: Attributes, mode: Mode) -> NTSTATUS {
     }
 }
 
-/// Close a handle on the kernel's own behalf: what `ZwClose` returns.
-/// See [`close_for`].
-pub fn close(handle: u64) -> NTSTATUS {
-    close_for(handle, Mode::Kernel)
-}
-
 /// [`ObCloseHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obclosehandle):
 /// close `handle` honoring `previous_mode` (`KernelMode` or `UserMode`).
 #[allow(non_snake_case)]
 pub extern "C" fn ObCloseHandle(handle: nk_ntabi::ob::Handle, previous_mode: i8) -> NTSTATUS {
-    let mode = if previous_mode == nk_ntabi::io::KERNEL_MODE {
-        Mode::Kernel
-    } else {
-        Mode::User
-    };
-    close_for(handle.as_u64(), mode)
+    // SAFETY: `ObCloseHandle` is a kernel DDI whose `previous_mode` specifies
+    // the caller's access mode.
+    let rq =
+        unsafe { Requestor::from_mode(crate::svc::capture::PreviousMode::from_raw(previous_mode)) };
+    close_for(handle.as_u64(), &rq)
 }
 
-/// Close a handle on behalf of `mode`: it stops naming its object, the
+/// Close a handle on behalf of `rq`: it stops naming its object, the
 /// object's type is told (with the number of handles there were, this
 /// one included), and the handle's reference is given up. What
 /// `NtClose` returns.
@@ -998,21 +1018,22 @@ pub extern "C" fn ObCloseHandle(handle: nk_ntabi::ob::Handle, previous_mode: i8)
 /// kernel handle has a bug, and the system stops as Windows does:
 /// [`INVALID_KERNEL_HANDLE`](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0x93--invalid-kernel-handle),
 /// whose parameters are the handle, then zeros.
-pub fn close_for(handle: u64, mode: Mode) -> NTSTATUS {
+pub fn close_for(handle: u64, rq: &Requestor<'_>) -> NTSTATUS {
     // SAFETY: current process is live for the duration of the call.
-    unsafe { close_in(current_process(), handle, mode) }
+    unsafe { close_in(current_process(), handle, rq) }
 }
 
 /// Close `handle` in `process`'s table (or the kernel table for a kernel
-/// handle) on behalf of `mode`.
+/// handle) on behalf of `rq`.
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
 pub unsafe fn close_in(
     process: *mut crate::ps::process::Process,
     handle: u64,
-    mode: Mode,
+    rq: &Requestor<'_>,
 ) -> NTSTATUS {
+    let mode = to_mode(rq);
     let Some(index) = handle_index(handle, mode == Mode::Kernel) else {
         return STATUS_INVALID_HANDLE;
     };
@@ -1172,33 +1193,33 @@ pub unsafe extern "C" fn ObReferenceObjectByHandle(
     handle_information: *mut [u32; 2],
 ) -> NTSTATUS {
     let wanted = (!object_type.is_null()).then_some(object_type);
-    let mode = match access_mode {
-        nk_ntabi::io::KERNEL_MODE => Mode::Kernel,
-        _ => Mode::User,
-    };
-    // SAFETY: per the contract.
-    unsafe {
-        match reference_for(handle.as_u64(), wanted, desired_access, mode) {
-            Ok((body, information)) => {
+    // SAFETY: `access_mode` is the caller-supplied `KPROCESSOR_MODE`.
+    match reference_for(handle.as_u64(), wanted, desired_access, &unsafe {
+        Requestor::from_mode(crate::svc::capture::PreviousMode::from_raw(access_mode))
+    }) {
+        Ok((body, information)) => {
+            let mut attributes = 0;
+            if information.attributes.inherit {
+                attributes |= OBJ_INHERIT;
+            }
+            if information.attributes.protect_from_close {
+                attributes |= OBJ_PROTECT_CLOSE;
+            }
+            // SAFETY: per the contract, `object` (and optional `handle_information`) are writable.
+            unsafe {
                 // The driver's reference now.
                 object.write_unaligned(body.into_raw().cast());
                 if !handle_information.is_null() {
                     // `HandleAttributes`, then `GrantedAccess`.
-                    let mut attributes = 0;
-                    if information.attributes.inherit {
-                        attributes |= OBJ_INHERIT;
-                    }
-                    if information.attributes.protect_from_close {
-                        attributes |= OBJ_PROTECT_CLOSE;
-                    }
                     handle_information.write_unaligned([attributes, information.granted]);
                 }
-                STATUS_SUCCESS
             }
-            Err(status) => {
-                object.write_unaligned(core::ptr::null_mut());
-                status
-            }
+            STATUS_SUCCESS
+        }
+        Err(status) => {
+            // SAFETY: per the contract, `object` is writable.
+            unsafe { object.write_unaligned(core::ptr::null_mut()) };
+            status
         }
     }
 }
@@ -1378,13 +1399,15 @@ pub unsafe extern "C" fn ObQueryObjectAuditingByHandle(
     if generate_on_close.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    match reference(handle.as_u64(), None) {
-        Ok(_obj) => {
-            // SAFETY: per the contract.
-            unsafe { generate_on_close.write_unaligned(0) };
-            STATUS_SUCCESS
+    // SAFETY: kernel DDI; `generate_on_close` is writable per the contract.
+    unsafe {
+        match reference_for(handle.as_u64(), None, 0, &Requestor::kernel()) {
+            Ok(_obj) => {
+                generate_on_close.write_unaligned(0);
+                STATUS_SUCCESS
+            }
+            Err(st) => st,
         }
-        Err(st) => st,
     }
 }
 
@@ -1873,7 +1896,7 @@ mod embedded_tests {
             return "a protected handle could not be opened";
         }
         // User mode knows the entry by the System process's own name for it.
-        if close_for(handle & !nk_ntabi::ob::KERNEL_HANDLE, Mode::User)
+        if close_for(handle & !nk_ntabi::ob::KERNEL_HANDLE, &Requestor::user())
             != STATUS_HANDLE_NOT_CLOSABLE
         {
             return "user mode was not told that a protected handle cannot be closed";

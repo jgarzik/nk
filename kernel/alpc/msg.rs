@@ -846,7 +846,7 @@ pub(crate) fn alpc_open_sender_process(
         )
     }?;
     if let Err(st) = process_handle.write(Handle::from_u64(h)) {
-        let _ = handle::close_for(h, rq.handle_mode());
+        let _ = handle::close_for(h, rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)
@@ -894,7 +894,7 @@ pub(crate) fn alpc_open_sender_thread(
         )
     }?;
     if let Err(st) = thread_handle.write(Handle::from_u64(h)) {
-        let _ = handle::close_for(h, rq.handle_mode());
+        let _ = handle::close_for(h, rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)

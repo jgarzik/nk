@@ -648,18 +648,7 @@ const DELETE: u32 = 0x0001_0000;
 /// The key a key handle names, checked against `desired_access` for the
 /// caller's `PreviousMode`, held open until the call that asked has done with it.
 fn key_of(rq: &Requestor<'_>, handle: Handle, desired_access: u32) -> Result<Held, NTSTATUS> {
-    let (body, _) = handle::reference_typed::<KeyBody>(handle, desired_access, rq.handle_mode())?;
-    let key = KeyId::from_index(body.index);
-    Ok(Held { body, key })
-}
-
-/// Kernel-mode key handle lookup for `RtlQueryRegistryValues` (called by drivers).
-fn key_of_kernel(handle: *mut c_void) -> Result<Held, NTSTATUS> {
-    let (body, _) = handle::reference_typed::<KeyBody>(
-        nk_ntabi::ob::Handle::from_raw(handle),
-        0,
-        nk_ob::handles::Mode::Kernel,
-    )?;
+    let (body, _) = handle::reference_typed::<KeyBody>(handle, desired_access, rq)?;
     let key = KeyId::from_index(body.index);
     Ok(Held { body, key })
 }
@@ -963,21 +952,19 @@ pub fn read(path: &str, name: &str) -> Result<(u32, Vec<u8>), NTSTATUS> {
 /// `full_path` (e.g. `\Registry\Machine\...`) and return a handle in the
 /// caller's handle table using the current thread's `PreviousMode`.
 pub fn open_for_caller(
+    rq: &Requestor<'_>,
     full_path: &str,
     desired_access: u32,
     create: bool,
 ) -> Result<u64, NTSTATUS> {
-    let mode = crate::svc::capture::mode();
-    // SAFETY: reflects the current thread's `PreviousMode` for this caller.
-    let rq = unsafe { Requestor::from_mode(crate::svc::capture::PreviousMode::from_raw(mode)) };
     let oa = CapturedObjectAttributes::for_kernel_name(
         full_path.encode_utf16().collect(),
         0x40, // OBJ_CASE_INSENSITIVE
     );
     if create {
-        create_key_core(&rq, oa, desired_access, &[], 0).map(|(h, _)| h.as_u64())
+        create_key_core(rq, oa, desired_access, &[], 0).map(|(h, _)| h.as_u64())
     } else {
-        open_key_core(&rq, oa, desired_access, 0).map(Handle::as_u64)
+        open_key_core(rq, oa, desired_access, 0).map(Handle::as_u64)
     }
 }
 
@@ -1221,7 +1208,7 @@ pub(crate) fn open_key_transacted(
     attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     transaction_handle: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    handle::reference_typed::<crate::tm::Transaction>(transaction_handle, 0, rq.handle_mode())?;
+    handle::reference_typed::<crate::tm::Transaction>(transaction_handle, 0, rq)?;
     open_key(rq, key_handle, desired_access, attributes)
 }
 
@@ -1235,7 +1222,7 @@ pub(crate) fn open_key_transacted_ex(
     open_options: u32,
     transaction_handle: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    handle::reference_typed::<crate::tm::Transaction>(transaction_handle, 0, rq.handle_mode())?;
+    handle::reference_typed::<crate::tm::Transaction>(transaction_handle, 0, rq)?;
     open_key_ex(rq, key_handle, desired_access, attributes, open_options)
 }
 
@@ -1253,7 +1240,7 @@ pub(crate) fn create_key_transacted(
     transaction_handle: Handle,
     disposition: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    handle::reference_typed::<crate::tm::Transaction>(transaction_handle, 0, rq.handle_mode())?;
+    handle::reference_typed::<crate::tm::Transaction>(transaction_handle, 0, rq)?;
     create_key(
         rq,
         key_handle,
@@ -1321,7 +1308,7 @@ pub(super) fn open_key_captured(
 ) -> Result<NTSTATUS, NTSTATUS> {
     let handle = open_key_core(rq, oa, desired_access, open_options)?;
     if let Err(status) = key_handle.write(handle) {
-        let _ = handle::close_for(handle.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(handle.as_u64(), rq);
         return Err(status);
     }
     Ok(STATUS_SUCCESS)
@@ -1677,7 +1664,7 @@ pub(crate) fn create_key(
         .write(handle)
         .and_then(|()| disposition.write_opt(disp));
     if let Err(status) = write {
-        let _ = handle::close_for(handle.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(handle.as_u64(), rq);
         return Err(status);
     }
     Ok(STATUS_SUCCESS)

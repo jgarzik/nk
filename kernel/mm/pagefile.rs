@@ -7,6 +7,7 @@ use super::PAGE_SIZE;
 use crate::ex::pushlock::PushLock;
 use crate::io::{file, paging};
 use crate::ob::{handle, object};
+use crate::svc::capture::Requestor;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nk_mm::pagefile::{MAX_PAGEFILES, PagefileError, PagefilePool, PagefileStats};
@@ -16,7 +17,6 @@ use nk_ntabi::io::{
 };
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
-use nk_ob::handles::Mode;
 
 /// `SL_OPEN_PAGING_FILE`: stack-location flag telling file systems (`fastfat`,
 /// `ntfs`) that this `IRP_MJ_CREATE` opens an OS paging file.
@@ -209,16 +209,18 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
         Err(st) => return st,
     };
 
+    // SAFETY: `h` is a kernel handle opened above with `KERNEL_MODE`.
+    let rq = unsafe { Requestor::kernel() };
     // Set explicit EndOfFile so paging writes across [0, min_aligned) succeed.
     let eof_bytes = (min_aligned as i64).to_le_bytes();
     match file::set_information(h, FILE_END_OF_FILE_INFORMATION, &eof_bytes) {
         Ok(res) if !nt_error(res.status) => {}
         Ok(res) => {
-            let _ = handle::close_for(h, Mode::Kernel);
+            let _ = handle::close_for(h, &rq);
             return res.status;
         }
         Err(err) => {
-            let _ = handle::close_for(h, Mode::Kernel);
+            let _ = handle::close_for(h, &rq);
             return match err {
                 file::IoError::Refused(st) | file::IoError::Handle(st) => st,
                 file::IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
@@ -227,33 +229,28 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
         }
     }
 
-    let (file_ob, _) = match handle::reference_typed::<FILE_OBJECT>(
-        nk_ntabi::ob::Handle::from_u64(h),
-        0,
-        Mode::Kernel,
-    ) {
-        Ok(v) => v,
-        Err(st) => {
-            let _ = handle::close_for(h, Mode::Kernel);
-            return st;
-        }
-    };
-    let file_ptr = file_ob.into_typed_raw();
-
+    let (file_ob, _) =
+        match handle::reference_typed::<FILE_OBJECT>(nk_ntabi::ob::Handle::from_u64(h), 0, &rq) {
+            Ok(v) => v,
+            Err(st) => {
+                let _ = handle::close_for(h, &rq);
+                return st;
+            }
+        };
     let mut state = PAGEFILES.lock();
     let pf_index = match state.pool.add_pagefile(min_pages, max_pages, priority) {
         Ok(idx) => idx,
         Err(e) => {
             drop(state);
-            // SAFETY: release our reference and close kernel handle on error.
-            unsafe { object::dereference(file_ptr.cast()) };
-            let _ = handle::close_for(h, Mode::Kernel);
+            drop(file_ob);
+            let _ = handle::close_for(h, &rq);
             return match e {
                 PagefileError::TooManyFiles => STATUS_TOO_MANY_PAGING_FILES,
                 _ => STATUS_INVALID_PARAMETER,
             };
         }
     };
+    let file_ptr = file_ob.into_typed_raw();
     state.files[pf_index as usize] = Some(ActivePagefile {
         handle: h,
         file: file_ptr,
@@ -445,8 +442,12 @@ pub fn close_idle_pagefiles() {
         HAS_PAGEFILE.store(state.pool.has_pagefile(), Ordering::Release);
     }
     for pf in to_close {
-        // SAFETY: `pf.file` and `pf.handle` are exclusively owned after removal.
-        unsafe { object::dereference(pf.file.cast()) };
-        let _ = handle::close_for(pf.handle, Mode::Kernel);
+        // SAFETY: `pf.file` and `pf.handle` are kernel-owned after removal.
+        unsafe {
+            let _ = (
+                object::dereference(pf.file.cast()),
+                handle::close_for(pf.handle, &Requestor::kernel()),
+            );
+        }
     }
 }

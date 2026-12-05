@@ -386,7 +386,7 @@ pub fn init() -> Result<(), &'static str> {
     if st != STATUS_SUCCESS {
         return Err("cannot spawn \\SeRmCommandPort server thread");
     }
-    let _ = handle::close_for(th_handle.addr() as u64, nk_ob::handles::Mode::Kernel);
+    let _ = handle::close_for(th_handle.addr() as u64, &rq);
     Ok(())
 }
 
@@ -479,8 +479,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                             active_clients.push((client_pid, comm_h.as_usize()));
                             try_connect_lsa_port(&rq);
                         } else {
-                            let _ =
-                                handle::close_for(comm_h.as_u64(), nk_ob::handles::Mode::Kernel);
+                            let _ = handle::close_for(comm_h.as_u64(), &rq);
                         }
                     }
                     Ok(_) => {}
@@ -571,7 +570,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                 }
                 if let Some(pos) = active_clients.iter().position(|&(p, _)| p == client_pid) {
                     let (_, h) = active_clients.swap_remove(pos);
-                    let _ = handle::close_for(h as u64, nk_ob::handles::Mode::Kernel);
+                    let _ = handle::close_for(h as u64, &rq);
                 }
             }
             _ => {

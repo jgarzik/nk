@@ -388,7 +388,7 @@ pub(crate) fn create_io_completion(
     }
 
     let inserted = if !name.is_empty() {
-        let start = ob::resolve_namespace_root(root, false, mode)?;
+        let start = ob::resolve_namespace_root(root, false, rq)?;
         let permanent = (attrs & OBJ_PERMANENT) != 0;
         let open_if = (attrs & OBJ_OPENIF) != 0;
         ob::insert_named_typed(start.as_ref(), &name, held, permanent, open_if, mode)?
@@ -412,7 +412,7 @@ pub(crate) fn create_io_completion(
         kernel_handle,
     )?;
     if let Err(st) = io_completion_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(if existed {
@@ -452,7 +452,7 @@ pub(crate) fn open_io_completion(
         kernel_handle,
     )?;
     if let Err(st) = io_completion_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)
@@ -470,7 +470,7 @@ pub(crate) fn set_io_completion(
     let (held, _) = handle::reference_typed::<IoCompletion>(
         io_completion_handle,
         IO_COMPLETION_MODIFY_STATE,
-        rq.handle_mode(),
+        rq,
     )?;
     Ok(held.post(
         key_context.addr(),
@@ -520,7 +520,7 @@ pub(crate) fn query_io_completion(
     let (held, _) = handle::reference_typed::<IoCompletion>(
         io_completion_handle,
         IO_COMPLETION_QUERY_STATE,
-        rq.handle_mode(),
+        rq,
     )?;
     let d = held.depth();
     information.write(d)?;
@@ -540,7 +540,7 @@ pub(crate) fn remove_io_completion(
     let (held, _) = handle::reference_typed::<IoCompletion>(
         io_completion_handle,
         IO_COMPLETION_MODIFY_STATE,
-        rq.handle_mode(),
+        rq,
     )?;
     let mut entry = [FileIoCompletionInformation::ZERO];
     held.remove_ex(&mut entry, timeout_val, false, rq.raw_mode())?;
@@ -571,7 +571,7 @@ pub(crate) fn remove_io_completion_ex(
     let (held, _) = handle::reference_typed::<IoCompletion>(
         io_completion_handle,
         IO_COMPLETION_MODIFY_STATE,
-        rq.handle_mode(),
+        rq,
     )?;
     let mut entries = [FileIoCompletionInformation::ZERO; 64];
     let n = held.remove_ex(

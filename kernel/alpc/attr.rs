@@ -122,7 +122,7 @@ pub(super) fn capture_send_attrs<'s>(
     let mut extra_handles_tx = Vec::new();
     let capture_one_handle =
         |raw_handle: u64, hflags: u32, desired: u32| -> Result<HandleTransfer, NTSTATUS> {
-            let (obj, info) = handle::reference_for(raw_handle, None, 0, rq.handle_mode())?;
+            let (obj, info) = handle::reference_for(raw_handle, None, 0, rq)?;
             // SAFETY: `obj` is a live referenced object.
             let ty = unsafe { object::type_of(obj.body()) };
             let same_access = (hflags & ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS) != 0;
@@ -333,7 +333,7 @@ pub(super) fn write_recv_attrs(
     release_handle_transfers(pending_handles);
     if res.is_err() {
         for dh in opened_handles {
-            let _ = handle::close_for(dh.handle, rq.handle_mode());
+            let _ = handle::close_for(dh.handle, rq);
         }
         if let Some(vbase) = mapped_view {
             let _ = crate::mm::view::unmap_view_of_section(
@@ -474,7 +474,7 @@ pub(crate) fn alpc_create_port_section(
         let (r, info) = handle::reference_typed::<crate::mm::section::Section>(
             section_handle,
             SECTION_MAP_READ,
-            rq.handle_mode(),
+            rq,
         )?;
         (r, (info.granted & SECTION_MAP_WRITE) != 0)
     } else {

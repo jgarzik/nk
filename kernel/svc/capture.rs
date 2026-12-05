@@ -24,7 +24,6 @@ use nk_ntabi::io::{IO_STATUS_BLOCK, KERNEL_MODE, UNICODE_STRING};
 use nk_ntabi::ob::{OBJ_KERNEL_HANDLE, OBJ_VALID_ATTRIBUTES, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
 use nk_ntabi::status::*;
-use nk_ob::handles::Mode;
 
 /// Typed `KPROCESSOR_MODE` replacing raw `i8` mode flags inside the syscall
 /// boundary.
@@ -62,15 +61,6 @@ impl PreviousMode {
     #[inline]
     pub const fn is_kernel(self) -> bool {
         matches!(self, Self::Kernel)
-    }
-
-    /// Convert to [`nk_ob::handles::Mode`] for handle-table lookups.
-    #[inline]
-    pub const fn handle_mode(self) -> Mode {
-        match self {
-            Self::Kernel => Mode::Kernel,
-            Self::User => Mode::User,
-        }
     }
 }
 
@@ -113,6 +103,21 @@ impl<'s> Requestor<'s> {
     pub unsafe fn from_mode(mode: PreviousMode) -> Self {
         Self {
             mode,
+            _scope: PhantomData,
+            _not_send_sync: PhantomData,
+        }
+    }
+
+    /// Mint a `PreviousMode::User` requestor.
+    ///
+    /// Safe because `PreviousMode::User` is strictly the least-privileged mode:
+    /// every handle check enforces granted access and rejects kernel handles,
+    /// and every pointer access is probed against `USER_PROBE_ADDRESS` and
+    /// fault-copied through `mm::user::copy`.
+    #[inline]
+    pub const fn user() -> Requestor<'static> {
+        Requestor {
+            mode: PreviousMode::User,
             _scope: PhantomData,
             _not_send_sync: PhantomData,
         }
@@ -172,12 +177,6 @@ impl<'s> Requestor<'s> {
     pub const fn raw_mode(&self) -> i8 {
         self.mode.as_i8()
     }
-
-    /// Handle-table mode matching this requestor.
-    #[inline]
-    pub const fn handle_mode(&self) -> Mode {
-        self.mode.handle_mode()
-    }
 }
 
 /// Maximum captured byte buffer size for single-shot capture helpers (64 MiB).
@@ -193,16 +192,6 @@ pub fn mode() -> i8 {
 #[inline]
 pub fn is_user(mode: i8) -> bool {
     mode != KERNEL_MODE
-}
-
-/// Convert `KPROCESSOR_MODE` into `nk_ob::handles::Mode`.
-#[inline]
-pub fn handle_mode(mode: i8) -> Mode {
-    if is_user(mode) {
-        Mode::User
-    } else {
-        Mode::Kernel
-    }
 }
 
 fn map_probe(err: ProbeError) -> NTSTATUS {
@@ -1105,11 +1094,7 @@ impl UserHalf {
     #[inline(always)]
     pub const fn new() -> Self {
         Self {
-            rq: Requestor {
-                mode: PreviousMode::User,
-                _scope: PhantomData,
-                _not_send_sync: PhantomData,
-            },
+            rq: Requestor::user(),
         }
     }
 

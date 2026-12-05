@@ -144,11 +144,8 @@ pub fn terminate_thread(
         unsafe { thread::request_terminate(me, exit_status) };
         return Ok(STATUS_SUCCESS);
     }
-    let (target, _) = handle::reference_typed::<thread::Thread>(
-        thread_handle,
-        THREAD_TERMINATE,
-        rq.handle_mode(),
-    )?;
+    let (target, _) =
+        handle::reference_typed::<thread::Thread>(thread_handle, THREAD_TERMINATE, rq)?;
     let th = target.as_ptr();
     if th == thread::current() {
         drop(target);
@@ -182,23 +179,29 @@ pub unsafe extern "C" fn PsCreateSystemThread(
     let Some(routine) = start_routine else {
         return STATUS_INVALID_PARAMETER;
     };
+    // SAFETY: `PsCreateSystemThread` is a kernel DDI; `object_attributes` is
+    // null or a valid kernel-mode `OBJECT_ATTRIBUTES` pointer.
+    let (rq, oa_attrs) = unsafe {
+        (
+            capture::Requestor::kernel(),
+            if !object_attributes.is_null() {
+                (*object_attributes.cast::<nk_ntabi::ob::OBJECT_ATTRIBUTES>()).Attributes
+            } else {
+                0
+            },
+        )
+    };
     let target_proc = if !process_handle.is_null() {
         match handle::reference_typed::<process::Process>(
             nk_ntabi::ob::Handle::from_raw(process_handle),
             0,
-            nk_ob::handles::Mode::Kernel,
+            &rq,
         ) {
             Ok((p, _)) => Some(p),
             Err(st) => return st,
         }
     } else {
         None
-    };
-    let oa_attrs = if !object_attributes.is_null() {
-        // SAFETY: kernel-mode `OBJECT_ATTRIBUTES` pointer.
-        unsafe { (*object_attributes.cast::<nk_ntabi::ob::OBJECT_ATTRIBUTES>()).Attributes }
-    } else {
-        0
     };
     let kernel_handle = if target_proc.is_none() {
         true
@@ -426,7 +429,7 @@ pub fn open_process(
         )
     }?;
     if let Err(st) = process_handle.write(nk_ntabi::ob::Handle::from_u64(h)) {
-        let _ = handle::close_for(h, rq.handle_mode());
+        let _ = handle::close_for(h, rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)
@@ -481,7 +484,7 @@ pub fn open_thread(
         )
     }?;
     if let Err(st) = thread_handle.write(nk_ntabi::ob::Handle::from_u64(h)) {
-        let _ = handle::close_for(h, rq.handle_mode());
+        let _ = handle::close_for(h, rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)
@@ -492,7 +495,7 @@ pub fn close(
     rq: &capture::Requestor<'_>,
     handle: nk_ntabi::ob::Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    Ok(handle::close_for(handle.as_u64(), rq.handle_mode()))
+    Ok(handle::close_for(handle.as_u64(), rq))
 }
 
 /// `THREAD_ALERT`: the right to alert a thread.
@@ -504,8 +507,7 @@ pub fn alert_thread(
     rq: &capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (thread, _) =
-        handle::reference_typed::<thread::Thread>(thread_handle, THREAD_ALERT, rq.handle_mode())?;
+    let (thread, _) = handle::reference_typed::<thread::Thread>(thread_handle, THREAD_ALERT, rq)?;
     // SAFETY: a thread, referenced by the look-up until the alert is made.
     unsafe { crate::ke::wait::alert(thread.as_ptr(), rq.raw_mode()) };
     Ok(STATUS_SUCCESS)
@@ -526,8 +528,7 @@ fn with_thread(
     access: u32,
     set: impl FnOnce(*mut thread::Thread) -> NTSTATUS,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (body, _) =
-        handle::reference_typed::<thread::Thread>(thread_handle, access, rq.handle_mode())?;
+    let (body, _) = handle::reference_typed::<thread::Thread>(thread_handle, access, rq)?;
     Ok(set(body.as_ptr()))
 }
 
@@ -599,7 +600,7 @@ pub fn set_information_thread(
             let token = information.read::<nk_ntabi::ob::Handle>()?;
             with_thread(rq, thread_handle, THREAD_SET_THREAD_TOKEN, |thread| {
                 // SAFETY: a thread, referenced by the look-up.
-                unsafe { crate::se::impersonate::set_thread_impersonation_token(thread, token) }
+                unsafe { crate::se::impersonate::set_thread_impersonation_token(rq, thread, token) }
             })
         }
         nk_ntabi::user::THREAD_HIDE_FROM_DEBUGGER_CLASS => {

@@ -258,7 +258,7 @@ pub(crate) fn notify_change_key(
     } else {
         // The watch's reference from here: dropped automatically when
         // `Telling` completes or fails to register.
-        let (ev, _) = handle::reference_typed::<KEVENT>(event, 0x2, rq.handle_mode())?;
+        let (ev, _) = handle::reference_typed::<KEVENT>(event, 0x2, rq)?;
         Some(ev)
     };
     if asynchronous == 0 {

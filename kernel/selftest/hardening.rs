@@ -3285,9 +3285,10 @@ nk_harden_ss_end:
                         )
                     }
                 });
-                let _ = handle::close_for(ro_h, nk_ob::handles::Mode::User);
+                let _ = handle::close_for(ro_h, &crate::svc::capture::Requestor::user());
                 if st_deny != STATUS_ACCESS_DENIED {
-                    let _ = handle::close_for(uport.as_u64(), nk_ob::handles::Mode::User);
+                    let _ =
+                        handle::close_for(uport.as_u64(), &crate::svc::capture::Requestor::user());
                     return Err(
                         "NtAlpcCreatePortSection accepted section without SECTION_MAP_READ",
                     );
@@ -3299,7 +3300,7 @@ nk_harden_ss_end:
                     uport.as_u64(),
                     Some(&raw const object::ALPC_PORT_TYPE),
                     0,
-                    nk_ob::handles::Mode::User,
+                    &crate::svc::capture::Requestor::user(),
                 )
                 .map_err(|_| "ref uport failed")?;
                 // SAFETY: `uport_ob` is live.
@@ -3321,9 +3322,10 @@ nk_harden_ss_end:
                         0,
                     )
                 });
-                let _ = handle::close_for(no_access_port, nk_ob::handles::Mode::User);
+                let _ = handle::close_for(no_access_port, &crate::svc::capture::Requestor::user());
                 if st_no_port != STATUS_ACCESS_DENIED {
-                    let _ = handle::close_for(uport.as_u64(), nk_ob::handles::Mode::User);
+                    let _ =
+                        handle::close_for(uport.as_u64(), &crate::svc::capture::Requestor::user());
                     return Err("NtAlpcDisconnectPort accepted port handle without PORT_CONNECT");
                 }
 
@@ -3340,17 +3342,14 @@ nk_harden_ss_end:
                     )
                 };
                 if st_iocp != STATUS_SUCCESS {
-                    let _ = handle::close_for(uport.as_u64(), nk_ob::handles::Mode::User);
+                    let _ =
+                        handle::close_for(uport.as_u64(), &crate::svc::capture::Requestor::user());
                     return Err("NtCreateIoCompletion failed in ALPC hardening test");
                 }
-                let iocp_ob = handle::reference_for(
-                    iocp_k.as_u64(),
-                    Some(&raw const object::IO_COMPLETION_TYPE),
-                    0,
-                    nk_ob::handles::Mode::Kernel,
-                );
-                let _ = handle::close_for(iocp_k.as_u64(), nk_ob::handles::Mode::Kernel);
-                let (iocp_ob, _) = iocp_ob.map_err(|_| "ref iocp failed")?;
+                let iocp_ob =
+                    handle::reference(iocp_k.as_u64(), Some(&raw const object::IO_COMPLETION_TYPE));
+                let _ = handle::close(iocp_k.as_u64());
+                let iocp_ob = iocp_ob.map_err(|_| "ref iocp failed")?;
                 // Open user handle with only `IO_COMPLETION_QUERY_STATE` (0x1), no `MODIFY_STATE` (0x2).
                 // SAFETY: `iocp_ob` is live.
                 let ro_iocp = unsafe {
@@ -3386,8 +3385,8 @@ nk_harden_ss_end:
                         )
                     }
                 });
-                let _ = handle::close_for(ro_iocp, nk_ob::handles::Mode::User);
-                let _ = handle::close_for(uport.as_u64(), nk_ob::handles::Mode::User);
+                let _ = handle::close_for(ro_iocp, &crate::svc::capture::Requestor::user());
+                let _ = handle::close_for(uport.as_u64(), &crate::svc::capture::Requestor::user());
                 if st_iocp_deny != STATUS_ACCESS_DENIED {
                     return Err(
                         "NtAlpcSetInformation accepted IOCP without IO_COMPLETION_MODIFY_STATE",
@@ -3734,7 +3733,7 @@ nk_harden_ss_end:
                 });
                 let st_commit = as_user_mode(|| crate::svc::nt::NtCommitTransaction(tx_h, 0));
                 let st_rb = as_user_mode(|| crate::svc::nt::NtRollbackTransaction(tx_h, 0));
-                let _ = handle::close_for(tx_h.as_u64(), nk_ob::handles::Mode::User);
+                let _ = handle::close_for(tx_h.as_u64(), &crate::svc::capture::Requestor::user());
                 if st_q != STATUS_SUCCESS {
                     return Err(
                         "UserMode NtQueryInformationTransaction on QUERY_ONLY handle failed",
@@ -3788,9 +3787,9 @@ nk_harden_ss_end:
                 )
             });
             if st_save_nopriv != STATUS_PRIVILEGE_NOT_HELD {
-                let _ = handle::close_for(key_h as u64, nk_ob::handles::Mode::User);
+                let _ = handle::close_for(key_h as u64, &crate::svc::capture::Requestor::user());
                 if file_h != 0 {
-                    let _ = handle::close_for(file_h, nk_ob::handles::Mode::User);
+                    let _ = handle::close_for(file_h, &crate::svc::capture::Requestor::user());
                 }
                 return Err("NtSaveKey did not require SeBackupPrivilege");
             }
@@ -3849,9 +3848,9 @@ nk_harden_ss_end:
                 )
             };
             if st_adj != STATUS_SUCCESS {
-                let _ = handle::close_for(key_h as u64, nk_ob::handles::Mode::User);
+                let _ = handle::close_for(key_h as u64, &crate::svc::capture::Requestor::user());
                 if file_h != 0 {
-                    let _ = handle::close_for(file_h, nk_ob::handles::Mode::User);
+                    let _ = handle::close_for(file_h, &crate::svc::capture::Requestor::user());
                 }
                 return Err("NtAdjustPrivilegesToken enable failed");
             }
@@ -3892,7 +3891,8 @@ nk_harden_ss_end:
                 }
                 // SAFETY: `verify_out` was written by `NtOpenKey`.
                 let verify_h = unsafe { *verify_out };
-                let _ = handle::close_for(verify_h.as_u64(), nk_ob::handles::Mode::User);
+                let _ =
+                    handle::close_for(verify_h.as_u64(), &crate::svc::capture::Requestor::user());
                 Ok(())
             })();
 
@@ -3908,9 +3908,9 @@ nk_harden_ss_end:
                     core::ptr::null_mut(),
                 )
             };
-            let _ = handle::close_for(key_h as u64, nk_ob::handles::Mode::User);
+            let _ = handle::close_for(key_h as u64, &crate::svc::capture::Requestor::user());
             if file_h != 0 {
-                let _ = handle::close_for(file_h, nk_ob::handles::Mode::User);
+                let _ = handle::close_for(file_h, &crate::svc::capture::Requestor::user());
             }
             inner_res
         })?
@@ -3956,7 +3956,8 @@ nk_harden_ss_end:
                 }
             });
             if st_q != STATUS_SUCCESS {
-                let _ = handle::close_for(job_q_h.as_u64(), nk_ob::handles::Mode::User);
+                let _ =
+                    handle::close_for(job_q_h.as_u64(), &crate::svc::capture::Requestor::user());
                 return Err("NtQueryInformationJobObject failed on QUERY handle");
             }
             let st_assign_deny = as_user_mode(|| {
@@ -3974,7 +3975,8 @@ nk_harden_ss_end:
                 || st_set_deny != STATUS_ACCESS_DENIED
                 || st_term_deny != STATUS_ACCESS_DENIED
             {
-                let _ = handle::close_for(job_q_h.as_u64(), nk_ob::handles::Mode::User);
+                let _ =
+                    handle::close_for(job_q_h.as_u64(), &crate::svc::capture::Requestor::user());
                 return Err("query-only job handle allowed mutating operation");
             }
 
@@ -3989,7 +3991,8 @@ nk_harden_ss_end:
                 }
             });
             if st_sj != STATUS_SUCCESS {
-                let _ = handle::close_for(job_q_h.as_u64(), nk_ob::handles::Mode::User);
+                let _ =
+                    handle::close_for(job_q_h.as_u64(), &crate::svc::capture::Requestor::user());
                 return Err("NtCreateJobObject(SYNCHRONIZE) failed");
             }
             // SAFETY: `sync_job_out` was written by `NtCreateJobObject`.
@@ -4005,8 +4008,14 @@ nk_harden_ss_end:
             } {
                 Ok(h) => nk_ntabi::ob::Handle::from_u64(h),
                 Err(_) => {
-                    let _ = handle::close_for(sync_job_h.as_u64(), nk_ob::handles::Mode::User);
-                    let _ = handle::close_for(job_q_h.as_u64(), nk_ob::handles::Mode::User);
+                    let _ = handle::close_for(
+                        sync_job_h.as_u64(),
+                        &crate::svc::capture::Requestor::user(),
+                    );
+                    let _ = handle::close_for(
+                        job_q_h.as_u64(),
+                        &crate::svc::capture::Requestor::user(),
+                    );
                     return Err("open SYNCHRONIZE process handle failed");
                 }
             };
@@ -4016,12 +4025,16 @@ nk_harden_ss_end:
             let st_in_job_bad_job = as_user_mode(|| {
                 crate::svc::nt::NtIsProcessInJob(nk_ntabi::ob::Handle::CURRENT_PROCESS, sync_job_h)
             });
-            let _ = handle::close_for(sync_proc_h.as_u64(), nk_ob::handles::Mode::User);
-            let _ = handle::close_for(sync_job_h.as_u64(), nk_ob::handles::Mode::User);
+            let _ = handle::close_for(
+                sync_proc_h.as_u64(),
+                &crate::svc::capture::Requestor::user(),
+            );
+            let _ = handle::close_for(sync_job_h.as_u64(), &crate::svc::capture::Requestor::user());
             if st_in_job_bad_proc != STATUS_ACCESS_DENIED
                 || st_in_job_bad_job != STATUS_ACCESS_DENIED
             {
-                let _ = handle::close_for(job_q_h.as_u64(), nk_ob::handles::Mode::User);
+                let _ =
+                    handle::close_for(job_q_h.as_u64(), &crate::svc::capture::Requestor::user());
                 return Err("NtIsProcessInJob allowed SYNCHRONIZE-only process or job handle");
             }
 
@@ -4041,7 +4054,8 @@ nk_harden_ss_end:
                 }
             });
             if st_ja != STATUS_SUCCESS || st_jb != STATUS_SUCCESS {
-                let _ = handle::close_for(job_q_h.as_u64(), nk_ob::handles::Mode::User);
+                let _ =
+                    handle::close_for(job_q_h.as_u64(), &crate::svc::capture::Requestor::user());
                 return Err("NtCreateJobObject(ALL) failed");
             }
             // SAFETY: written above.
@@ -4260,13 +4274,13 @@ nk_harden_ss_end:
             let st_cup_job = run_cup_with(19, job_arr_ptr.addr(), size_of::<usize>());
 
             // Clean up all user handles before checking assertions so zero resources leak.
-            let _ = handle::close_for(tok_ro_h, nk_ob::handles::Mode::User);
-            let _ = handle::close_for(tok_rw_h, nk_ob::handles::Mode::User);
-            let _ = handle::close_for(ch_q_h, nk_ob::handles::Mode::User);
-            let _ = handle::close_for(ch_all_h, nk_ob::handles::Mode::User);
-            let _ = handle::close_for(job_q_h.as_u64(), nk_ob::handles::Mode::User);
-            let _ = handle::close_for(job_a_h.as_u64(), nk_ob::handles::Mode::User);
-            let _ = handle::close_for(job_b_h.as_u64(), nk_ob::handles::Mode::User);
+            let _ = handle::close_for(tok_ro_h, &crate::svc::capture::Requestor::user());
+            let _ = handle::close_for(tok_rw_h, &crate::svc::capture::Requestor::user());
+            let _ = handle::close_for(ch_q_h, &crate::svc::capture::Requestor::user());
+            let _ = handle::close_for(ch_all_h, &crate::svc::capture::Requestor::user());
+            let _ = handle::close_for(job_q_h.as_u64(), &crate::svc::capture::Requestor::user());
+            let _ = handle::close_for(job_a_h.as_u64(), &crate::svc::capture::Requestor::user());
+            let _ = handle::close_for(job_b_h.as_u64(), &crate::svc::capture::Requestor::user());
             drop(child_ref);
 
             if st_ch_deny != STATUS_ACCESS_DENIED {

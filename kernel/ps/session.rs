@@ -562,7 +562,7 @@ pub(crate) fn open_session(
                 return Err(STATUS_OBJECT_NAME_NOT_FOUND);
             }
             let sid = parse_session_id_from_name(&wide).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
-            let start = crate::ob::resolve_namespace_root(root, false, mode)?;
+            let start = crate::ob::resolve_namespace_root(root, false, rq)?;
             let leaf = crate::ob::leaf(&wide);
             let obj = crate::ob::object::create_named_typed(
                 leaf,
@@ -603,7 +603,7 @@ pub(crate) fn open_session(
         kernel_handle,
     )?;
     if let Err(st) = session_handle.write(h) {
-        let _ = crate::ob::handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = crate::ob::handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)
@@ -651,11 +651,8 @@ pub(crate) fn notify_change_session(
     } else {
         0
     };
-    let (held, _) = crate::ob::handle::reference_typed::<SessionObject>(
-        session_handle,
-        req_access,
-        rq.handle_mode(),
-    )?;
+    let (held, _) =
+        crate::ob::handle::reference_typed::<SessionObject>(session_handle, req_access, rq)?;
     held.state.store(new_state, Ordering::Release);
     held.sequence
         .store(change_sequence_number, Ordering::Release);

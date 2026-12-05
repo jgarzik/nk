@@ -1020,11 +1020,8 @@ pub(crate) fn queue_apc_thread_ex(
     if apc_routine.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let (target, _) = handle::reference_typed::<thread::Thread>(
-        thread_handle,
-        THREAD_SET_CONTEXT,
-        rq.handle_mode(),
-    )?;
+    let (target, _) =
+        handle::reference_typed::<thread::Thread>(thread_handle, THREAD_SET_CONTEXT, rq)?;
     // SAFETY: `target` holds a live `ETHREAD` reference; `apc_routine` checked non-null.
     Ok(unsafe {
         queue_user_apc_to_thread(

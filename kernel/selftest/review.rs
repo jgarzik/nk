@@ -2308,7 +2308,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
         drop(fref);
         let called_on_kern = FAST_IOCTL_CALLED.load(Ordering::Acquire);
         let fast_leaked = pool::usage().blocks != before_fast;
-        let _ = handle::close_for(fh, nk_ob::handles::Mode::User);
+        let _ = handle::close_for(fh, &crate::svc::capture::Requestor::user());
 
         if user_res != Err(STATUS_ACCESS_VIOLATION as i32) || called_on_user_err {
             return Err(
@@ -2919,11 +2919,9 @@ fn etw_trace_control() -> Result<(), &'static str> {
         let mut disc_signaled_before = 0i32;
         let mut disc_signaled_after = 0i32;
         if st_conn == STATUS_SUCCESS && connect_h != 0 {
-            if let Ok((ev_obj, _)) = handle::reference_for(
+            if let Ok(ev_obj) = handle::reference(
                 disc_h.as_u64(),
                 Some(&raw const crate::ob::object::EVENT_TYPE),
-                0,
-                nk_ob::handles::Mode::Kernel,
             ) {
                 // SAFETY: `ev_obj` is a live `EVENT_TYPE` body (`KEVENT`).
                 disc_signaled_before =
@@ -3365,14 +3363,11 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     }
 
     // Read-only non-kernel handle must fail TOKEN_INTEGRITY_LEVEL under UserMode.
-    let low_ref = handle::reference_for(
+    let low_ref = handle::reference(
         h_low.as_u64(),
         Some(&raw const crate::ob::object::TOKEN_TYPE),
-        0,
-        nk_ob::handles::Mode::Kernel,
     )
-    .map_err(|_| "failed to reference LowBox token")?
-    .0;
+    .map_err(|_| "failed to reference LowBox token")?;
     // SAFETY: `low_ref` is a live token; open non-kernel handle with TOKEN_QUERY only.
     if let Ok(h_ro) = unsafe {
         handle::open_with(
@@ -3397,7 +3392,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
                 )
             }
         };
-        let _ = handle::close_for(h_ro, nk_ob::handles::Mode::User);
+        let _ = handle::close_for(h_ro, &crate::svc::capture::Requestor::user());
         if st_denied != STATUS_ACCESS_DENIED {
             let _ = handle::close(h_low.as_u64());
             let _ = handle::close(h_tok.as_u64());
@@ -3620,7 +3615,7 @@ fn ob_audit() -> Result<(), &'static str> {
         };
         if st_ins != STATUS_ACCESS_DENIED {
             if !h_out.is_null() {
-                let _ = handle::close_for(h_out.as_u64(), nk_ob::handles::Mode::User);
+                let _ = handle::close_for(h_out.as_u64(), &crate::svc::capture::Requestor::user());
             }
             return Err("ObInsertObject(OBJ_OPENIF) bypassed target SD access check");
         }
@@ -3704,9 +3699,9 @@ fn ob_audit() -> Result<(), &'static str> {
             )
         }
     };
-    let _ = handle::close_for(h_ro, nk_ob::handles::Mode::User);
+    let _ = handle::close_for(h_ro, &crate::svc::capture::Requestor::user());
     if !h_dup.is_null() {
-        let _ = handle::close_for(h_dup.as_u64(), nk_ob::handles::Mode::User);
+        let _ = handle::close_for(h_dup.as_u64(), &crate::svc::capture::Requestor::user());
     }
     if st_dup != STATUS_ACCESS_DENIED {
         return Err("NtDuplicateObject allowed UserMode access expansion on null-SD object");
@@ -3950,8 +3945,8 @@ fn io_audit() -> Result<(), &'static str> {
         ))
     );
 
-    let _ = handle::close_for(h_sync_only, nk_ob::handles::Mode::User);
-    let _ = handle::close_for(h_write, nk_ob::handles::Mode::User);
+    let _ = handle::close_for(h_sync_only, &crate::svc::capture::Requestor::user());
+    let _ = handle::close_for(h_write, &crate::svc::capture::Requestor::user());
 
     // 4. Synchronous kernel-mode IRP completed at `DISPATCH_LEVEL` inside a guarded
     //    region must complete inline (setting `UserEvent` and `UserIosb` before

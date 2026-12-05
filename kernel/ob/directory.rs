@@ -93,7 +93,7 @@ pub(crate) fn create_directory_object(
     );
     let (held, existed, granted) = match assigned_sd {
         Ok(sd_bytes) => {
-            let start = match super::resolve_namespace_root(root, name.is_empty(), mode) {
+            let start = match super::resolve_namespace_root(root, name.is_empty(), rq) {
                 Ok(start) => start,
                 Err(status) => {
                     let _ = directory_handle.write(Handle::NULL);
@@ -183,7 +183,7 @@ pub(crate) fn create_directory_object(
     match opened {
         Ok(opened) => {
             if let Err(status) = directory_handle.write(opened) {
-                let _ = handle::close_for(opened.as_u64(), rq.handle_mode());
+                let _ = handle::close_for(opened.as_u64(), rq);
                 return Err(status);
             }
             Ok(if existed {
@@ -223,7 +223,7 @@ pub(crate) fn make_temporary_object(
     handle: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
     const DELETE: u32 = 0x0001_0000;
-    let (held, _) = handle::reference_for(handle.as_u64(), None, DELETE, rq.handle_mode())?;
+    let (held, _) = handle::reference_for(handle.as_u64(), None, DELETE, rq)?;
     let body = held.body();
     // SAFETY: the reference just taken, given up at the end.
     unsafe {
@@ -269,7 +269,7 @@ pub(crate) fn make_permanent_object(
             return Err(nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD);
         }
     }
-    let (held, _) = handle::reference_for(handle.as_u64(), None, 0, rq.handle_mode())?;
+    let (held, _) = handle::reference_for(handle.as_u64(), None, 0, rq)?;
     // SAFETY: `held` keeps `body` alive.
     unsafe { super::make_permanent(held.body()) };
     Ok(STATUS_SUCCESS)
@@ -287,7 +287,6 @@ pub(crate) fn set_information_object(
     const OBJECT_HANDLE_FLAG_INFORMATION: u32 = 4;
     const OBJECT_SESSION_INFORMATION: u32 = 5;
     const OBJECT_SESSION_OBJECT_INFORMATION: u32 = 6;
-    let hmode = rq.handle_mode();
     match object_information_class {
         OBJECT_HANDLE_FLAG_INFORMATION => {
             if object_information_length < 2 || object_information.is_null() {
@@ -301,12 +300,12 @@ pub(crate) fn set_information_object(
                     inherit: flags[0] != 0,
                     protect_from_close: flags[1] != 0,
                 },
-                hmode,
+                rq,
             );
             if nt_success(st) { Ok(st) } else { Err(st) }
         }
         OBJECT_SESSION_INFORMATION | OBJECT_SESSION_OBJECT_INFORMATION => {
-            handle::reference_for(handle.as_u64(), None, 0, hmode)?;
+            handle::reference_for(handle.as_u64(), None, 0, rq)?;
             Ok(STATUS_SUCCESS)
         }
         _ => Err(STATUS_INVALID_INFO_CLASS),
@@ -360,7 +359,7 @@ pub(crate) fn open_directory_object(
         kernel_handle,
     )?;
     if let Err(st) = directory_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)
@@ -414,7 +413,7 @@ pub(crate) fn open_symbolic_link_object(
         kernel_handle,
     )?;
     if let Err(st) = link_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)
@@ -431,7 +430,7 @@ pub(crate) fn query_symbolic_link_object(
     let (held, _) = handle::reference_typed::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>(
         link_handle,
         SYMBOLIC_LINK_QUERY,
-        rq.handle_mode(),
+        rq,
     )?;
     let (mut out_us, mut buf_out, link_target_out) = link_target.open_target_buf()?;
     // SAFETY: `held` is a live `OBJECT_SYMBOLIC_LINK`.
@@ -479,11 +478,8 @@ pub(crate) fn query_directory_object(
     return_length: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     const DIRECTORY_QUERY: u32 = 0x0001;
-    let (held, _) = handle::reference_typed::<object::DirectoryBody>(
-        directory_handle,
-        DIRECTORY_QUERY,
-        rq.handle_mode(),
-    )?;
+    let (held, _) =
+        handle::reference_typed::<object::DirectoryBody>(directory_handle, DIRECTORY_QUERY, rq)?;
     let (start_idx, context_out) = if restart_scan != 0 {
         (0usize, context.into_out())
     } else {
@@ -591,7 +587,7 @@ pub(crate) fn create_symbolic_link_object(
         &object::SYMBOLIC_LINK_TYPE.generic_mapping_copy(),
         rq.mode(),
     )?;
-    let start = super::resolve_namespace_root(oa.root(), false, mode)?;
+    let start = super::resolve_namespace_root(oa.root(), false, rq)?;
     let (held, existed, granted) = match super::create_link_as(
         start.as_ref().map(ObRef::body),
         &name,
@@ -649,7 +645,7 @@ pub(crate) fn create_symbolic_link_object(
     drop(held);
     let h = h?;
     if let Err(st) = link_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(if existed {
@@ -680,17 +676,16 @@ pub(super) unsafe fn duplicate_object_in(
     const DUPLICATE_SAME_ACCESS: u32 = 0x2;
     const DUPLICATE_SAME_ATTRIBUTES: u32 = 0x4;
     let mode = rq.raw_mode();
-    let hmode = rq.handle_mode();
 
     // SAFETY: `src_proc` is a live `EPROCESS`.
     let (obj, info) =
-        unsafe { handle::reference_in(src_proc, source_handle.as_u64(), None, 0, hmode) }?;
+        unsafe { handle::reference_in(src_proc, source_handle.as_u64(), None, 0, rq) }?;
 
     let close_source = (options & DUPLICATE_CLOSE_SOURCE) != 0;
     if dst_proc.is_null() {
         if close_source {
             // SAFETY: `src_proc` is a live `EPROCESS`.
-            let _ = unsafe { handle::close_in(src_proc, source_handle.as_u64(), hmode) };
+            let _ = unsafe { handle::close_in(src_proc, source_handle.as_u64(), rq) };
         }
         return Ok(STATUS_SUCCESS);
     }
@@ -773,7 +768,7 @@ pub(super) unsafe fn duplicate_object_in(
     }
     if close_source {
         // SAFETY: `src_proc` is a live `EPROCESS`.
-        let _ = unsafe { handle::close_in(src_proc, source_handle.as_u64(), hmode) };
+        let _ = unsafe { handle::close_in(src_proc, source_handle.as_u64(), rq) };
     }
     Ok(STATUS_SUCCESS)
 }
@@ -791,12 +786,11 @@ pub(crate) fn duplicate_object(
     options: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
     const PROCESS_DUP_HANDLE: u32 = 0x0040;
-    let hmode = rq.handle_mode();
 
     let (src_proc, _) = handle::reference_typed::<crate::ps::process::Process>(
         source_process_handle,
         PROCESS_DUP_HANDLE,
-        hmode,
+        rq,
     )?;
     let dst_proc = if target_process_handle.is_null() {
         None
@@ -805,7 +799,7 @@ pub(crate) fn duplicate_object(
             handle::reference_typed::<crate::ps::process::Process>(
                 target_process_handle,
                 PROCESS_DUP_HANDLE,
-                hmode,
+                rq,
             )?
             .0,
         )
@@ -840,7 +834,7 @@ pub(crate) fn query_object(
     const OBJECT_NAME_INFORMATION: u32 = 1;
     const OBJECT_TYPE_INFORMATION: u32 = 2;
     const OBJECT_HANDLE_FLAG_INFORMATION: u32 = 4;
-    let (held, info) = handle::reference_for(object_handle.as_u64(), None, 0, rq.handle_mode())?;
+    let (held, info) = handle::reference_for(object_handle.as_u64(), None, 0, rq)?;
     match class {
         OBJECT_BASIC_INFORMATION => {
             // `PUBLIC_OBJECT_BASIC_INFORMATION`: 56 bytes.
@@ -1006,7 +1000,6 @@ pub(crate) fn allocate_reserve_object(
     unsafe { body.cast::<u32>().write_unaligned(reserve_type) };
     // SAFETY: `body` carries the creator's reference.
     let held = unsafe { object::ObRef::adopt(body) };
-    let hmode = rq.handle_mode();
     let handle_attrs = Attributes {
         inherit: (attrs_bits & OBJ_INHERIT) != 0,
         protect_from_close: false,
@@ -1015,7 +1008,7 @@ pub(crate) fn allocate_reserve_object(
     // SAFETY: `held` owns a live `RESERVE_OBJECT_TYPE` body.
     let h = unsafe { handle::open_with(held.body(), 0x001F_0003, handle_attrs, kernel_handle) }?;
     if let Err(st) = memory_reserve_handle.write(Handle::from_u64(h)) {
-        let _ = handle::close_for(h, hmode);
+        let _ = handle::close_for(h, rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)

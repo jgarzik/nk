@@ -89,7 +89,7 @@ pub(super) fn open_created(
         kernel_handle,
     )?;
     if let Err(err) = opened.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(err);
     }
     Ok(STATUS_SUCCESS)
@@ -107,7 +107,7 @@ pub(super) fn open(
 ) -> Result<NTSTATUS, NTSTATUS> {
     let h = handle::open_object_by_ref(token, attributes, access, rq.raw_mode())?;
     if let Err(err) = opened.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(err);
     }
     Ok(STATUS_SUCCESS)
@@ -124,11 +124,8 @@ pub fn open_process_token_ex(
 ) -> Result<NTSTATUS, NTSTATUS> {
     const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    let (process, info) = handle::reference_typed::<crate::ps::process::Process>(
-        process_handle,
-        0,
-        rq.handle_mode(),
-    )?;
+    let (process, info) =
+        handle::reference_typed::<crate::ps::process::Process>(process_handle, 0, rq)?;
     if rq.is_user()
         && (info.granted & (PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION)) == 0
     {
@@ -1193,7 +1190,7 @@ pub fn get_cached_signing_level(
     _thumbprint_size: UserOut<'_, u32>,
     _thumbprint_algorithm: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let _ = handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(file, 0, rq.handle_mode())?;
+    let _ = handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(file, 0, rq)?;
     Ok(STATUS_NOT_SUPPORTED)
 }
 

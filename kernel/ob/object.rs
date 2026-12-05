@@ -1456,13 +1456,15 @@ pub unsafe extern "C" fn ObSetHandleAttributes(
     if handle.is_null() || handle_flags.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: caller's 2-byte `OBJECT_HANDLE_FLAG_INFORMATION`.
-    let (inherit, protect_from_close) =
-        unsafe { (handle_flags.read() != 0, handle_flags.add(1).read() != 0) };
-    let mode = if previous_mode == nk_ntabi::io::KERNEL_MODE {
-        nk_ob::handles::Mode::Kernel
-    } else {
-        nk_ob::handles::Mode::User
+    // SAFETY: caller's 2-byte `OBJECT_HANDLE_FLAG_INFORMATION` and `previous_mode`.
+    let (inherit, protect_from_close, rq) = unsafe {
+        (
+            handle_flags.read() != 0,
+            handle_flags.add(1).read() != 0,
+            crate::svc::capture::Requestor::from_mode(crate::svc::capture::PreviousMode::from_raw(
+                previous_mode,
+            )),
+        )
     };
     super::handle::set_attributes(
         handle.as_u64(),
@@ -1470,7 +1472,7 @@ pub unsafe extern "C" fn ObSetHandleAttributes(
             inherit,
             protect_from_close,
         },
-        mode,
+        &rq,
     )
 }
 
@@ -1637,7 +1639,6 @@ pub unsafe extern "C" fn ObWaitForMultipleObjects(
     if n == 0 || n > MAX_WAIT || wait_type > 1 || handles.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let hmode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
     let Ok(mut held) = crate::rt::try_vec_with_capacity::<ObRef>(n) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
@@ -1646,9 +1647,17 @@ pub unsafe extern "C" fn ObWaitForMultipleObjects(
     };
     for i in 0..n {
         // SAFETY: `ObWaitForMultipleObjects` is a kernel DDI; `handles` points
-        // to `count` kernel-accessible handle values per the contract.
-        let h = unsafe { handles.add(i).read_unaligned() };
-        let (obj, _) = match super::handle::reference_for(h.as_u64(), None, SYNCHRONIZE, hmode) {
+        // to `count` kernel-accessible handle values per the contract, and
+        // `PreviousMode` reflects the calling thread's access mode.
+        let (h, rq) = unsafe {
+            (
+                handles.add(i).read_unaligned(),
+                crate::svc::capture::Requestor::from_mode(
+                    crate::svc::capture::PreviousMode::from_raw(crate::svc::capture::mode()),
+                ),
+            )
+        };
+        let (obj, _) = match super::handle::reference_for(h.as_u64(), None, SYNCHRONIZE, &rq) {
             Ok(found) => found,
             Err(st) => return st,
         };
@@ -1756,9 +1765,8 @@ pub(crate) fn compare_objects(
     first_handle: nk_ntabi::ob::Handle,
     second_handle: nk_ntabi::ob::Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let hmode = rq.handle_mode();
-    let (a, _) = super::handle::reference_for(first_handle.as_u64(), None, 0, hmode)?;
-    let (b, _) = super::handle::reference_for(second_handle.as_u64(), None, 0, hmode)?;
+    let (a, _) = super::handle::reference_for(first_handle.as_u64(), None, 0, rq)?;
+    let (b, _) = super::handle::reference_for(second_handle.as_u64(), None, 0, rq)?;
     if a.body() == b.body() {
         Ok(STATUS_SUCCESS)
     } else {
@@ -2505,7 +2513,17 @@ pub unsafe extern "C" fn ObInsertObject(
     let start = if path.is_empty() {
         None
     } else {
-        match super::resolve_namespace_root(root, false, probe_mode) {
+        // SAFETY: `probe_mode` was recorded from `ObCreateObject`'s validated `probe_mode`.
+        let res = unsafe {
+            super::resolve_namespace_root(
+                root,
+                false,
+                &crate::svc::capture::Requestor::from_mode(
+                    crate::svc::capture::PreviousMode::from_raw(probe_mode),
+                ),
+            )
+        };
+        match res {
             Ok(s) => s,
             Err(st) => {
                 if crate::kd::trace_miss() {

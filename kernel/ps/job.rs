@@ -550,7 +550,7 @@ pub(crate) fn create_job_object(
         &object::JOB_TYPE.generic_mapping_copy(),
         rq.mode(),
     )?;
-    let start = ob::resolve_namespace_root(root, name.is_empty(), mode)?;
+    let start = ob::resolve_namespace_root(root, name.is_empty(), rq)?;
     // SAFETY: current process is live.
     let creator_sid =
         unsafe { super::process::PsGetProcessSessionId(super::process::PsGetCurrentProcess()) };
@@ -595,7 +595,7 @@ pub(crate) fn create_job_object(
         kernel_handle,
     )?;
     if let Err(st) = job_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(if existed {
@@ -635,7 +635,7 @@ pub(crate) fn open_job_object(
         kernel_handle,
     )?;
     if let Err(st) = job_handle.write(h) {
-        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
+        let _ = handle::close_for(h.as_u64(), rq);
         return Err(st);
     }
     Ok(STATUS_SUCCESS)
@@ -811,7 +811,7 @@ pub(crate) fn set_information_job_object(
                 let (port_ref, _) = handle::reference_typed::<completion::IoCompletion>(
                     nk_ntabi::ob::Handle::from_raw(assoc.completion_port),
                     IO_COMPLETION_MODIFY_STATE,
-                    rq.handle_mode(),
+                    rq,
                 )?;
                 Some(IocpBinding {
                     port: port_ref,
