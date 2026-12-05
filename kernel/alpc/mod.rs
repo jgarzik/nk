@@ -66,7 +66,6 @@ use nk_ob::handles::Attributes;
 
 pub(super) const PAGE_READWRITE: u32 = 0x04;
 pub(super) const SECTION_MAP_WRITE: u32 = 0x0002;
-pub(super) const SECTION_MAP_READ: u32 = 0x0004;
 pub(super) const MAX_ALPC_SECTION_SIZE: usize = 64 * 1024 * 1024;
 pub(super) const MAX_INLINE_MSG: usize = 65536;
 /// Maximum port sections allowed per port.
@@ -199,6 +198,10 @@ impl AlpcPort {
 unsafe impl object::TypedBody for AlpcPort {
     const TYPE: &'static object::ObjectType = &object::ALPC_PORT_TYPE;
 }
+
+crate::define_right!(AlpcPort =>
+    struct AlpcPortConnect = PORT_CONNECT;
+);
 
 // SAFETY: `AlpcPort` is NK-private; `ready` is wrapped in `Opaque<KEVENT>`
 // (mutated exclusively via dispatcher raw pointers), and `id`/`owner_pid` are
@@ -1007,7 +1010,7 @@ pub(super) fn ref_port(
     rq: &Requestor<'_>,
     port_handle: Handle,
 ) -> Result<(ObRef<AlpcPort>, PortId), NTSTATUS> {
-    let (held, _) = handle::reference_typed::<AlpcPort>(port_handle, PORT_CONNECT, rq)?;
+    let held = handle::lookup::<AlpcPort, AlpcPortConnect>(port_handle, rq)?.into_inner();
     let id = held.id;
     Ok((held, id))
 }

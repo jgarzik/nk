@@ -35,9 +35,8 @@ use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
 use nk_ntabi::mm::{
     SEC_BASED, SEC_COMMIT, SEC_FILE, SEC_IMAGE, SEC_IMAGE_NO_EXECUTE, SEC_LARGE_PAGES,
     SEC_NO_CHANGE, SEC_NOCACHE, SEC_PROTECTED_IMAGE, SEC_RESERVE, SEC_WRITECOMBINE,
-    SECTION_BASIC_INFORMATION, SECTION_BASIC_INFORMATION_CLASS, SECTION_EXTEND_SIZE,
-    SECTION_IMAGE_INFORMATION, SECTION_IMAGE_INFORMATION_CLASS, SECTION_MAP_EXECUTE,
-    SECTION_MAP_READ, SECTION_MAP_WRITE, SECTION_QUERY, VIEW_SHARE, VIEW_UNMAP,
+    SECTION_BASIC_INFORMATION, SECTION_BASIC_INFORMATION_CLASS, SECTION_IMAGE_INFORMATION,
+    SECTION_IMAGE_INFORMATION_CLASS, VIEW_SHARE, VIEW_UNMAP,
 };
 use nk_ntabi::ob::{
     OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES,
@@ -47,7 +46,6 @@ use nk_ob::handles::Attributes;
 use nk_pe::{DIR_BASERELOC, MACHINE_NATIVE, Pe, SCN_MEM_EXECUTE, SCN_MEM_READ, SCN_MEM_WRITE};
 
 const PAGE_MASK: u64 = PAGE_SIZE as u64 - 1;
-const PROCESS_VM_OPERATION: u32 = 0x0008;
 const SUBSECTION_BYTES: u64 = (SUBSECTION_PAGES * PAGE_SIZE) as u64;
 
 /// Backing storage for an anonymous pagefile-backed section (`M-10`).
@@ -2850,44 +2848,47 @@ pub(crate) fn create_section(
         let committed = (allocation_attributes & SEC_RESERVE) == 0;
         create_pagefile_section_named(sz, section_page_protection, committed, leaf_name)?
     } else {
-        const FILE_READ_DATA: u32 = 0x0001;
-        const FILE_WRITE_DATA: u32 = 0x0002;
-        const FILE_EXECUTE: u32 = 0x0020;
         let is_image_no_execute =
             (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
         // Per Windows `NtCreateSection` contract: `SEC_IMAGE` requires only
         // `FILE_EXECUTE` on `FileHandle` (e.g. `smss.exe` opens KnownDLLs with
         // `FILE_EXECUTE | SYNCHRONIZE` without `FILE_READ_DATA`);
         // `SEC_IMAGE_NO_EXECUTE` requires `FILE_READ_DATA`.
-        let mut req_file_access = if is_image {
+        let file_base = handle::lookup::<FILE_OBJECT, handle::NoAccess>(file_handle, rq)?;
+        let file_checked = if is_image {
             if is_image_no_execute {
-                FILE_READ_DATA
+                file_base
+                    .check::<crate::io::file::FileReadData>(rq)?
+                    .into_inner()
             } else {
-                FILE_EXECUTE
+                file_base
+                    .check::<crate::io::file::FileExecute>(rq)?
+                    .into_inner()
             }
         } else {
-            FILE_READ_DATA
-        };
-        if !is_image
-            && matches!(
+            let need_exec = matches!(
                 section_page_protection & 0xFF,
                 PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
-            )
-        {
-            req_file_access |= FILE_EXECUTE;
-        }
-        if !is_image
-            && matches!(
+            );
+            let need_write = matches!(
                 section_page_protection & 0xFF,
                 PAGE_READWRITE | PAGE_EXECUTE_READWRITE
-            )
-        {
-            req_file_access |= FILE_WRITE_DATA;
-        }
-        let (file_ob, _) =
-            handle::reference_typed::<FILE_OBJECT>(file_handle, req_file_access, rq)?;
-        let file_obj = file_ob.as_ptr();
-        // SAFETY: `file_ob` keeps `file_obj` alive across section creation.
+            );
+            let f = file_base.check::<crate::io::file::FileReadData>(rq)?;
+            let f = if need_exec {
+                f.check::<crate::io::file::FileExecute>(rq)?
+                    .check::<handle::NoAccess>(rq)?
+            } else {
+                f.check::<handle::NoAccess>(rq)?
+            };
+            if need_write {
+                f.check::<crate::io::file::FileWriteData>(rq)?.into_inner()
+            } else {
+                f.into_inner()
+            }
+        };
+        let file_obj = file_checked.as_ptr();
+        // SAFETY: `file_checked` keeps `file_obj` alive across section creation.
         unsafe {
             create_file_section_from_object(
                 file_obj,
@@ -2985,8 +2986,7 @@ pub(crate) fn query_section(
     section_information_length: usize,
     return_length: UserOut<'_, usize>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (sec_ob, _) =
-        handle::reference_typed::<section::Section>(section_handle, SECTION_QUERY, rq)?;
+    let sec_ob = handle::lookup::<section::Section, section::SectionQuery>(section_handle, rq)?;
     let Some(user_sec) = sec_ob.user_section() else {
         return Err(STATUS_INVALID_HANDLE);
     };
@@ -3119,16 +3119,20 @@ pub(crate) fn map_view_of_section(
     if inherit_disposition != VIEW_SHARE && inherit_disposition != VIEW_UNMAP {
         return Err(STATUS_INVALID_PARAMETER_8);
     }
-    let req_access = match win32_protect & 0xFF {
-        PAGE_READWRITE => SECTION_MAP_READ | SECTION_MAP_WRITE,
-        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_WRITECOPY => {
-            SECTION_MAP_READ | SECTION_MAP_EXECUTE
-        }
-        PAGE_EXECUTE_READWRITE => SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_MAP_EXECUTE,
-        _ => SECTION_MAP_READ,
+    let sec_base = handle::lookup::<section::Section, section::SectionMapRead>(section_handle, rq)?;
+    let sec_ob = match win32_protect & 0xFF {
+        PAGE_READWRITE => sec_base.check::<section::SectionMapWrite>(rq)?.into_inner(),
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_WRITECOPY => sec_base
+            .check::<section::SectionMapExecute>(rq)?
+            .into_inner(),
+        PAGE_EXECUTE_READWRITE => sec_base
+            .check::<section::SectionMapWrite>(rq)?
+            .check::<section::SectionMapExecute>(rq)?
+            .into_inner(),
+        _ => sec_base.into_inner(),
     };
-    let (sec_ob, _) = handle::reference_typed::<section::Section>(section_handle, req_access, rq)?;
-    let target = resolve_target_process(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let target =
+        resolve_target_process::<crate::ps::process::ProcessVmOperation>(rq, process_handle)?;
     let space = target.space()?;
     let target_pid = target.pid();
     map_view_objects(
@@ -3218,7 +3222,8 @@ pub(crate) fn unmap_view_of_section_ex(
     base_address: UserVa,
     _flags: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let target = resolve_target_process(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let target =
+        resolve_target_process::<crate::ps::process::ProcessVmOperation>(rq, process_handle)?;
     let space = target.space()?;
     let st = unmap_view_in_space(space, base_address.addr() as u64);
     if nt_error(st) { Err(st) } else { Ok(st) }
@@ -3323,7 +3328,8 @@ pub(crate) fn flush_virtual_memory(
     let req_base = req_base_ptr.addr() as u64;
     let (req_size, size_out) = region_size.read_for_write()?;
     let req_size = req_size as u64;
-    let target = resolve_target_process(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let target =
+        resolve_target_process::<crate::ps::process::ProcessVmOperation>(rq, process_handle)?;
     let space = target.space()?;
     let start = req_base & !PAGE_MASK;
     let (flush_start, flush_len, ca_and_off) = {
@@ -3453,8 +3459,8 @@ pub(crate) fn extend_section(
         return Err(STATUS_INVALID_PARAMETER_2);
     }
     let req = req_raw as u64;
-    let (sec_ob, _) =
-        handle::reference_typed::<section::Section>(section_handle, SECTION_EXTEND_SIZE, rq)?;
+    let sec_ob =
+        handle::lookup::<section::Section, section::SectionExtendSize>(section_handle, rq)?;
     let Some(user_sec) = sec_ob.user_section() else {
         return Err(STATUS_INVALID_HANDLE);
     };
@@ -3797,8 +3803,8 @@ pub unsafe extern "C" fn MmCreateSection(
             }
             return st;
         }
-        let obj = match handle::reference_typed::<section::Section>(handle_out, 0, &rq) {
-            Ok((r, _)) => r,
+        let obj = match handle::lookup::<section::Section, handle::NoAccess>(handle_out, &rq) {
+            Ok(r) => r.into_inner(),
             Err(e) => {
                 let _ = handle::close_for(handle_out.as_u64(), &rq);
                 return e;

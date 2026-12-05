@@ -1137,13 +1137,15 @@ pub fn query_information_file(
             | FILE_MODE_INFORMATION
             | FILE_ALIGNMENT_INFORMATION
     ) {
-        let (held, info) =
-            crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(file_handle, 0, rq)?;
+        let held = crate::ob::handle::lookup::<
+            nk_ntabi::io::FILE_OBJECT,
+            crate::ob::handle::NoAccess,
+        >(file_handle, rq)?;
         let fo = held.as_ptr();
         let mut small = [0u8; 8];
         let needed: usize = match file_information_class {
             FILE_ACCESS_INFORMATION => {
-                small[..4].copy_from_slice(&info.granted.to_le_bytes());
+                small[..4].copy_from_slice(&held.granted_access().to_le_bytes());
                 4
             }
             FILE_POSITION_INFORMATION => {
@@ -1248,8 +1250,10 @@ pub fn set_information_file(
             | FILE_COMPLETION_INFORMATION_CLASS
             | FILE_IO_COMPLETION_NOTIFICATION_CLASS
     ) {
-        let (held, info) =
-            crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(file_handle, 0, rq)?;
+        let held = crate::ob::handle::lookup::<
+            nk_ntabi::io::FILE_OBJECT,
+            crate::ob::handle::NoAccess,
+        >(file_handle, rq)?;
         let fo = held.as_ptr();
         if file_information_class == FILE_COMPLETION_INFORMATION_CLASS {
             if len < size_of::<FILE_COMPLETION_INFORMATION>() {
@@ -1310,7 +1314,7 @@ pub fn set_information_file(
             if (fmode & !0x3E) != 0 || (fmode & 0x30) == 0x30 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            if (fmode & 0x30) != 0 && rq.is_user() && (info.granted & SYNCHRONIZE) == 0 {
+            if (fmode & 0x30) != 0 && rq.is_user() && (held.granted_access() & SYNCHRONIZE) == 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let mode_mask = FO_WRITE_THROUGH
@@ -1734,8 +1738,10 @@ pub fn cancel_io_file(
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (held, _) =
-        crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(file_handle, 0, rq)?;
+    let held = crate::ob::handle::lookup::<nk_ntabi::io::FILE_OBJECT, crate::ob::handle::NoAccess>(
+        file_handle,
+        rq,
+    )?;
     let cur_thread = crate::ke::pcr::current_thread().addr();
     // SAFETY: `held` keeps `FILE_OBJECT` alive.
     let _ = unsafe { super::irp::cancel_async_irps(held.as_ptr(), Some(cur_thread), None) };
@@ -1756,8 +1762,10 @@ pub fn cancel_io_file_ex(
     io_request_to_cancel: UserVa,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (held, _) =
-        crate::ob::handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(file_handle, 0, rq)?;
+    let held = crate::ob::handle::lookup::<nk_ntabi::io::FILE_OBJECT, crate::ob::handle::NoAccess>(
+        file_handle,
+        rq,
+    )?;
     let filter = (!io_request_to_cancel.is_null()).then_some(io_request_to_cancel.addr());
     // SAFETY: `held` keeps `FILE_OBJECT` alive.
     let cancelled = unsafe { super::irp::cancel_async_irps(held.as_ptr(), None, filter) };

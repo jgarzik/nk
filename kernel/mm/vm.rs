@@ -47,12 +47,6 @@ pub(super) const MAX_VADS_PER_PROCESS: usize = 65_536;
 /// Default per-process `VirtualLock` (`MAP_PROCESS`) working-set quota in pages (`M-03`).
 const MAX_PROCESS_LOCKED_PAGES: usize = 256;
 
-/// Process access rights required by VM services.
-const PROCESS_VM_OPERATION: u32 = 0x0008;
-const PROCESS_VM_READ: u32 = 0x0010;
-const PROCESS_VM_WRITE: u32 = 0x0020;
-const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
-
 /// Offsets into user-mode `TEB` (`_NT_TIB` + `DeallocationStack`), verified in `ntdll.x64.pdb`.
 const TEB_STACK_BASE: u64 = 0x0008;
 const TEB_STACK_LIMIT: u64 = 0x0010;
@@ -82,12 +76,11 @@ pub(crate) struct TargetProcess {
     _owned: Option<object::ObRef<process::Process>>,
 }
 
-pub(super) fn resolve_target_process(
+pub(super) fn resolve_target_process<R: handle::Right<process::Process>>(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-    desired_access: u32,
 ) -> Result<TargetProcess, NTSTATUS> {
-    TargetProcess::resolve(rq, process_handle, desired_access)
+    TargetProcess::resolve::<R>(rq, process_handle)
 }
 
 impl TargetProcess {
@@ -98,17 +91,15 @@ impl TargetProcess {
         }
     }
 
-    pub(crate) fn resolve(
+    pub(crate) fn resolve<R: handle::Right<process::Process>>(
         rq: &Requestor<'_>,
         process_handle: nk_ntabi::ob::Handle,
-        desired_access: u32,
     ) -> Result<Self, NTSTATUS> {
         if process_handle == nk_ntabi::ob::Handle::CURRENT_PROCESS {
             let proc = process::PsGetCurrentProcess();
             return Ok(Self { proc, _owned: None });
         }
-        let (ob, _) =
-            handle::reference_typed::<process::Process>(process_handle, desired_access, rq)?;
+        let ob = handle::lookup::<process::Process, R>(process_handle, rq)?.into_inner();
         let proc = ob.as_ptr();
         Ok(Self {
             proc,
@@ -878,7 +869,7 @@ pub(crate) fn allocate_virtual_memory(
     let (req_size, size_out) = region_size.read_for_write()?;
     let req_size = req_size as u64;
     let max_va = zero_bits_ceiling(zero_bits)?;
-    let target = TargetProcess::resolve(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
     let (out_base, out_size) = match allocate_vm(
         &target,
         req_base,
@@ -966,7 +957,7 @@ pub(crate) fn allocate_virtual_memory_ex<'s>(
         }
     }
 
-    let target = TargetProcess::resolve(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
     let (out_base, out_size) = match allocate_vm(
         &target,
         req_base,
@@ -1136,7 +1127,7 @@ pub(crate) fn free_virtual_memory(
     if free_type != MEM_DECOMMIT && free_type != MEM_RELEASE {
         return Err(STATUS_INVALID_PARAMETER_4);
     }
-    let target = TargetProcess::resolve(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
     let (out_base, out_size) = free_vm(&target, req_base, req_size, free_type)?;
     base_out.write(core::ptr::with_exposed_provenance_mut(out_base as usize))?;
     size_out.write(out_size as usize)?;
@@ -1315,7 +1306,7 @@ pub(crate) fn protect_virtual_memory(
     let Some(end) = page_up(raw_end) else {
         return Err(STATUS_INVALID_PARAMETER_3);
     };
-    let target = TargetProcess::resolve(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
     let space = target.space()?;
 
     let mut inner = space.lock();
@@ -1403,7 +1394,7 @@ pub(crate) fn query_virtual_memory(
     if va >= USER_PROBE_VA {
         return Err(STATUS_INVALID_PARAMETER_2);
     }
-    let target = TargetProcess::resolve(rq, process_handle, PROCESS_QUERY_INFORMATION)?;
+    let target = TargetProcess::resolve::<process::ProcessQueryInformation>(rq, process_handle)?;
     let space = target.space()?;
 
     match memory_information_class {
@@ -1676,7 +1667,7 @@ pub(crate) fn set_information_virtual_memory(
     _vm_information: UserInBuf<'_>,
     _vm_information_length: usize,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let _target = TargetProcess::resolve(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let _target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
     if number_of_entries > 0 && !virtual_addresses.is_null() {
         let _ = virtual_addresses.read()?;
     }
@@ -1709,7 +1700,7 @@ fn lock_or_unlock_range(
     if (map_type & MAP_SYSTEM) != 0 && !crate::se::access::has_privilege_id(4, rq) {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
-    let target = TargetProcess::resolve(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
     let (raw_base_ptr, base_out) = base_address.read_for_write()?;
     let raw_base = raw_base_ptr.addr() as u64;
     let (raw_size, size_out) = region_size.read_for_write()?;
@@ -1973,7 +1964,7 @@ pub(crate) fn get_write_watch(
     {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let target = TargetProcess::resolve(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
     // Single-fetch initial entry capacity already captured by the thunk.
     let capacity = user_address_array.len_checked()? / size_of::<*mut c_void>();
     let req_base = base_address.addr() as u64;
@@ -2058,7 +2049,7 @@ pub(crate) fn reset_write_watch(
     if region_size == 0 {
         return Err(STATUS_INVALID_PARAMETER_3);
     }
-    let target = TargetProcess::resolve(rq, process_handle, PROCESS_VM_OPERATION)?;
+    let target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
     let req_base = base_address.addr() as u64;
     let start = page_down(req_base);
     let Some(end) = req_base.checked_add(region_size as u64).and_then(page_up) else {
@@ -2152,7 +2143,7 @@ pub(crate) fn read_virtual_memory(
     number_of_bytes_to_read: usize,
     number_of_bytes_read: UserOut<'_, usize>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let target = TargetProcess::resolve(rq, process_handle, PROCESS_VM_READ)?;
+    let target = TargetProcess::resolve::<process::ProcessVmRead>(rq, process_handle)?;
     let src_va = base_address.addr() as u64;
     if src_va
         .checked_add(number_of_bytes_to_read as u64)
@@ -2208,7 +2199,7 @@ pub(crate) fn write_virtual_memory(
     number_of_bytes_to_write: usize,
     number_of_bytes_written: UserOut<'_, usize>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let target = TargetProcess::resolve(rq, process_handle, PROCESS_VM_WRITE)?;
+    let target = TargetProcess::resolve::<process::ProcessVmWrite>(rq, process_handle)?;
     let dst_va = base_address.addr() as u64;
     if dst_va
         .checked_add(number_of_bytes_to_write as u64)
@@ -3338,8 +3329,7 @@ pub(crate) fn flush_instruction_cache(
     length: usize,
 ) -> Result<NTSTATUS, NTSTATUS> {
     use nk_mm::pt::Arch;
-    const PROCESS_VM_WRITE: u32 = 0x0020;
-    let target = TargetProcess::resolve(rq, process_handle, PROCESS_VM_WRITE)?;
+    let target = TargetProcess::resolve::<process::ProcessVmWrite>(rq, process_handle)?;
     if base_address.is_null() || length == 0 {
         crate::arch::flush_icache_all();
         return Ok(STATUS_SUCCESS);
@@ -3386,8 +3376,6 @@ pub(crate) fn manage_partition(
     partition_information_length: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
     const MAX_PARTITION_INFO_CLASS: u32 = 13;
-    const MEMORY_PARTITION_QUERY_ACCESS: u32 = 0x0001;
-    const MEMORY_PARTITION_MODIFY_ACCESS: u32 = 0x0002;
     // Windows memory-partition pseudo-handles: `-1` (current partition) and
     // `-2` (system partition).
     let is_partition_pseudo = |h: nk_ntabi::ob::Handle| {
@@ -3398,30 +3386,24 @@ pub(crate) fn manage_partition(
         return Err(STATUS_INVALID_INFO_CLASS);
     }
     let is_query = matches!(partition_information_class, 0 | 5 | 7);
-    let required_access = if is_query {
-        MEMORY_PARTITION_QUERY_ACCESS
-    } else {
-        MEMORY_PARTITION_MODIFY_ACCESS
-    };
     if !target_handle.is_null() && !is_partition_pseudo(target_handle) {
-        let access = if rq.is_user() { required_access } else { 0 };
-        crate::ob::handle::reference_typed::<crate::ob::object::PartitionBody>(
-            target_handle,
-            access,
-            rq,
-        )?;
+        if is_query {
+            crate::ob::handle::lookup::<
+                crate::ob::object::PartitionBody,
+                crate::ob::object::PartitionQueryAccess,
+            >(target_handle, rq)?;
+        } else {
+            crate::ob::handle::lookup::<
+                crate::ob::object::PartitionBody,
+                crate::ob::object::PartitionModifyAccess,
+            >(target_handle, rq)?;
+        }
     }
     if !source_handle.is_null() && !is_partition_pseudo(source_handle) {
-        let access = if rq.is_user() {
-            MEMORY_PARTITION_QUERY_ACCESS
-        } else {
-            0
-        };
-        crate::ob::handle::reference_typed::<crate::ob::object::PartitionBody>(
-            source_handle,
-            access,
-            rq,
-        )?;
+        crate::ob::handle::lookup::<
+            crate::ob::object::PartitionBody,
+            crate::ob::object::PartitionQueryAccess,
+        >(source_handle, rq)?;
     }
     if partition_information_length > 0 && partition_information.is_null() {
         return Err(STATUS_INVALID_PARAMETER);

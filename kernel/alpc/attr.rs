@@ -3,9 +3,9 @@
 
 use super::{
     AlpcSection, DeliveredHandle, KernelMessage, MAX_ALPC_RESERVES, MAX_ALPC_SECTION_SIZE,
-    MAX_PORT_SEC_CTXS, MAX_PORT_SECTIONS, PAGE_READWRITE, SECTION_MAP_READ, SECTION_MAP_WRITE,
-    STATE, SecCtx, alpc_object_type_code, attach_delivered_handles, capture_current_sender,
-    ref_port, release_handle_transfer, release_handle_transfers,
+    MAX_PORT_SEC_CTXS, MAX_PORT_SECTIONS, PAGE_READWRITE, SECTION_MAP_WRITE, STATE, SecCtx,
+    alpc_object_type_code, attach_delivered_handles, capture_current_sender, ref_port,
+    release_handle_transfer, release_handle_transfers,
 };
 use crate::mm::view;
 use crate::ob::object::ObRef;
@@ -464,12 +464,12 @@ pub(crate) fn alpc_create_port_section(
         return Err(STATUS_INVALID_PARAMETER);
     };
     let (sec_ref, writable) = if !section_handle.is_null() {
-        let (r, info) = handle::reference_typed::<crate::mm::section::Section>(
+        let r = handle::lookup::<crate::mm::section::Section, crate::mm::section::SectionMapRead>(
             section_handle,
-            SECTION_MAP_READ,
             rq,
         )?;
-        (r, (info.granted & SECTION_MAP_WRITE) != 0)
+        let writable = (r.granted_access() & SECTION_MAP_WRITE) != 0;
+        (r.into_inner(), writable)
     } else {
         (
             view::create_pagefile_section(size as u64, PAGE_READWRITE, true)?,

@@ -560,9 +560,8 @@ pub unsafe extern "C" fn IoWMIHandleToInstanceName(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let (file_ref, _) = match ob::handle::reference_typed::<FILE_OBJECT>(
+    let file_ref = match ob::handle::lookup::<FILE_OBJECT, ob::handle::NoAccess>(
         nk_ntabi::ob::Handle::from_u64(device_handle as u64),
-        0,
         &rq,
     ) {
         Ok(found) => found,

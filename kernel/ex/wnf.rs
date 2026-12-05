@@ -1034,8 +1034,11 @@ pub(crate) fn set_wnf_process_notification_event(
         drop(old);
         return Ok(STATUS_SUCCESS);
     }
-    let (ev_ref, _) =
-        crate::ob::handle::reference_typed::<nk_ntabi::ke::KEVENT>(notification_event, 0x2, rq)?;
+    let ev_ref = crate::ob::handle::lookup::<
+        nk_ntabi::ke::KEVENT,
+        crate::ob::object::EventModifyState,
+    >(notification_event, rq)?
+    .into_inner();
     let (old, wake) = {
         let mut g = WNF_TABLE.lock();
         let has_pending = g.subs.iter().any(|s| s.pid == pid && s.pending_mask != 0);

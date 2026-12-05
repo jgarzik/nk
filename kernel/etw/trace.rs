@@ -747,8 +747,11 @@ fn handle_realtime_connect(
         if h == 0 {
             return Ok(None);
         }
-        let (obj, _) =
-            handle::reference_typed::<KEVENT>(nk_ntabi::ob::Handle::from_u64(h), 0x2, rq)?;
+        let obj = handle::lookup::<KEVENT, object::EventModifyState>(
+            nk_ntabi::ob::Handle::from_u64(h),
+            rq,
+        )?
+        .into_inner();
         Ok(Some(obj))
     };
     let disconnect_event = ref_event(disc_h)?;
@@ -903,8 +906,10 @@ fn handle_realtime_disconnect(
         return Err(STATUS_INVALID_PARAMETER);
     }
     let ch = in_buf.read::<u64>()?;
-    let (obj, _) =
-        handle::reference_typed::<EtwConsumerObject>(nk_ntabi::ob::Handle::from_u64(ch), 0, rq)?;
+    let obj = handle::lookup::<EtwConsumerObject, handle::NoAccess>(
+        nk_ntabi::ob::Handle::from_u64(ch),
+        rq,
+    )?;
     let consumer_id = obj.consumer_id;
     let owner_pid = obj.owner_pid;
     let delivery = Arc::clone(&obj.delivery);
@@ -972,8 +977,11 @@ fn handle_register_proc_event(
     } else {
         u64::from(in_buf.read::<u32>()?)
     };
-    let (ev_obj, _) =
-        handle::reference_typed::<KEVENT>(nk_ntabi::ob::Handle::from_u64(ev_h), 0x2, rq)?;
+    let ev_obj = handle::lookup::<KEVENT, object::EventModifyState>(
+        nk_ntabi::ob::Handle::from_u64(ev_h),
+        rq,
+    )?
+    .into_inner();
     let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
     let reg_res = {
         let mut g = TRACE_STATE.lock();
@@ -1676,9 +1684,8 @@ pub(crate) fn trace_event<'s>(
     // Resolve provider GUID from `ETW_REG_TYPE` handle (fallback to header at +0x18).
     let mut guid_from_reg = None;
     if !trace_handle.is_null()
-        && let Ok((obj, _)) = handle::reference_typed::<EtwRegObject>(
+        && let Ok(obj) = handle::lookup::<EtwRegObject, handle::NoAccess>(
             nk_ntabi::ob::Handle::from_u64(trace_handle.as_u64()),
-            0,
             rq,
         )
     {
@@ -1827,11 +1834,11 @@ pub(crate) fn per_consumer_delivery_test() -> Result<(), &'static str> {
         let _state = TRACE_STATE.read();
         *g1 = true;
     }
-    let Ok((proc_ref, _)) = handle::reference_typed::<crate::ps::process::Process>(
+    let Ok(proc_ref) = handle::lookup::<crate::ps::process::Process, handle::NoAccess>(
         nk_ntabi::ob::Handle::CURRENT_PROCESS,
-        0,
         &Requestor::user(),
-    ) else {
+    )
+    .map(handle::Granted::into_inner) else {
         return Err("failed to reference current process");
     };
     // With `*d1 == true` (disconnected), `deliver_to_consumer` must bail

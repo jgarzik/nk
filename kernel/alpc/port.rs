@@ -917,11 +917,13 @@ pub(crate) fn alpc_set_information(
                 (None, None)
             } else {
                 // Associating an IOCP posts completions into it.
-                let (iocp_ref, _) = handle::reference_typed::<completion::IoCompletion>(
-                    nk_ntabi::ob::Handle::from_raw(info.CompletionPort),
-                    completion::IO_COMPLETION_MODIFY_STATE,
-                    rq,
-                )?;
+                let iocp_ref = handle::lookup::<
+                    completion::IoCompletion,
+                    completion::IoCompletionModifyState,
+                >(
+                    nk_ntabi::ob::Handle::from_raw(info.CompletionPort), rq
+                )?
+                .into_inner();
                 let sr = iocp_ref.into_untyped();
                 let addr = sr.body().expose_provenance();
                 (Some((addr, info.CompletionKey.addr())), Some(sr))

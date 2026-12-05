@@ -110,6 +110,9 @@ unsafe impl object::TypedBody for Process {
 crate::define_right!(Process =>
     pub struct ProcessTerminate = 0x0001;
     pub struct ProcessCreateThread = 0x0002;
+    pub struct ProcessVmOperation = 0x0008;
+    pub struct ProcessVmRead = 0x0010;
+    pub struct ProcessVmWrite = 0x0020;
     pub struct ProcessDupHandle = 0x0040;
     pub struct ProcessCreateProcess = 0x0080;
     pub struct ProcessSetInformation = 0x0200;

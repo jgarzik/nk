@@ -121,6 +121,15 @@ unsafe impl object::TypedBody for Section {
     const TYPE: &'static object::ObjectType = &SECTION_TYPE;
 }
 
+crate::define_right!(Section =>
+    pub struct SectionQuery = 0x0001;
+    pub struct SectionMapWrite = 0x0002;
+    pub struct SectionMapRead = 0x0004;
+    pub struct SectionMapExecute = 0x0008;
+    pub struct SectionExtendSize = 0x0010;
+    pub struct SectionMapReadWrite = 0x0004 | 0x0002;
+);
+
 // SAFETY: `Section` is `Sync` and all fields are immutable after publication
 // except atomic `size`, so `&Section` is sound across all live references.
 unsafe impl object::SafeBody for Section {}

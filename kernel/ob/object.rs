@@ -648,6 +648,11 @@ unsafe impl TypedBody for PartitionBody {
 // SAFETY: `PartitionBody` is NK-private and its bytes are immutable after allocation.
 unsafe impl SafeBody for PartitionBody {}
 
+crate::define_right!(PartitionBody =>
+    pub struct PartitionQueryAccess = 0x0001;
+    pub struct PartitionModifyAccess = 0x0002;
+);
+
 // SAFETY: `DEVICE_TYPE` bodies are `nk_ntabi::io::DEVICE_OBJECT` (F-kind: driver-visible, never `SafeBody`).
 unsafe impl TypedBody for nk_ntabi::io::DEVICE_OBJECT {
     const TYPE: &'static ObjectType = &DEVICE_TYPE;

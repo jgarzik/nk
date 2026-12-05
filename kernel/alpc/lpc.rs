@@ -11,10 +11,9 @@ use super::port::{
 };
 use super::{
     AlpcPort, KernelReplyOutcome, MAX_INLINE_MSG, PAGE_READWRITE, PORT_ALL_ACCESS, ReadyWake,
-    SECTION_MAP_READ, SECTION_MAP_WRITE, STATE, alpc_err, current_ids,
-    lookup_delivered_connect_port, port_max_message_total, record_delivered_sender, ref_port,
-    release_handle_transfer, release_handle_transfers, remove_delivered_sender,
-    reserve_port_handle,
+    STATE, alpc_err, current_ids, lookup_delivered_connect_port, port_max_message_total,
+    record_delivered_sender, ref_port, release_handle_transfer, release_handle_transfers,
+    remove_delivered_sender, reserve_port_handle,
 };
 use crate::mm::view;
 use crate::ob::object::ObRef;
@@ -97,11 +96,11 @@ fn connect_port_inner(
         && !pv.SectionHandle.is_null()
         && pv.ViewSize > 0
     {
-        let (sec_ref, _) = handle::reference_typed::<crate::mm::section::Section>(
-            nk_ntabi::ob::Handle::from_raw(pv.SectionHandle),
-            SECTION_MAP_READ | SECTION_MAP_WRITE,
-            rq,
-        )?;
+        let sec_ref = handle::lookup::<
+            crate::mm::section::Section,
+            crate::mm::section::SectionMapReadWrite,
+        >(nk_ntabi::ob::Handle::from_raw(pv.SectionHandle), rq)?
+        .into_inner();
         let sec_offset = u64::from(pv.SectionOffset);
         let pending_view = view::map_view_in_current_pending(
             &sec_ref,

@@ -25,7 +25,6 @@ const JOB_OBJECT_QUERY: u32 = 0x0004;
 const JOB_OBJECT_TERMINATE: u32 = 0x0008;
 const JOB_OBJECT_ALL_ACCESS: u32 = 0x001F_001F;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-const IO_COMPLETION_MODIFY_STATE: u32 = 0x0002;
 
 // `JOBOBJECTINFOCLASS` values (`winnt.h`).
 const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: u32 = 1;
@@ -801,11 +800,13 @@ pub(crate) fn set_information_job_object(
             let binding = if assoc.completion_port.is_null() {
                 None
             } else {
-                let (port_ref, _) = handle::reference_typed::<completion::IoCompletion>(
-                    nk_ntabi::ob::Handle::from_raw(assoc.completion_port),
-                    IO_COMPLETION_MODIFY_STATE,
-                    rq,
-                )?;
+                let port_ref = handle::lookup::<
+                    completion::IoCompletion,
+                    completion::IoCompletionModifyState,
+                >(
+                    nk_ntabi::ob::Handle::from_raw(assoc.completion_port), rq
+                )?
+                .into_inner();
                 Some(IocpBinding {
                     port: port_ref,
                     key: assoc.completion_key.addr(),

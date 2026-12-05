@@ -284,8 +284,12 @@ pub unsafe fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {
 }
 
 crate::define_right!(FILE_OBJECT =>
+    /// `FILE_READ_DATA` access right for [`crate::ob::handle::lookup`].
+    pub struct FileReadData = FILE_READ_DATA;
     /// `FILE_WRITE_DATA` access right for [`crate::ob::handle::lookup`].
     pub struct FileWriteData = FILE_WRITE_DATA;
+    /// `FILE_EXECUTE` access right for [`crate::ob::handle::lookup`].
+    pub struct FileExecute = 0x0020;
 );
 
 /// What a request made for user mode needs its handle to have been
@@ -380,27 +384,28 @@ pub fn reference_file_for_io(
     rq: &Requestor<'_>,
     needs: Needs,
 ) -> Result<(ObRef<FILE_OBJECT>, u32), NTSTATUS> {
-    let all = match (rq.mode(), needs) {
-        (PreviousMode::Kernel, _) => 0,
-        (_, Needs::All(mask)) => mask,
-        (_, Needs::Any(_) | Needs::Write) => 0,
-    };
-    let (body, information) =
-        handle::reference_typed::<FILE_OBJECT>(nk_ntabi::ob::Handle::from_u64(handle), all, rq)?;
-    // SAFETY: `body` holds a live OB reference to `FILE_OBJECT`.
-    let flags = unsafe { (*body.as_ptr()).Flags };
+    let granted = handle::lookup::<FILE_OBJECT, handle::NoAccess>(
+        nk_ntabi::ob::Handle::from_u64(handle),
+        rq,
+    )?;
+    let mask = granted.granted_access();
+    // SAFETY: `granted` holds a live OB reference to `FILE_OBJECT`.
+    let flags = unsafe { (*granted.as_ptr()).Flags };
     if rq.is_user() {
         match needs {
-            Needs::Write if !may_write(information.granted, flags) => {
+            Needs::All(req) if (mask & req) != req => {
                 return Err(STATUS_ACCESS_DENIED);
             }
-            Needs::Any(mask) if mask != 0 && (information.granted & mask) == 0 => {
+            Needs::Write if !may_write(mask, flags) => {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+            Needs::Any(req) if req != 0 && (mask & req) == 0 => {
                 return Err(STATUS_ACCESS_DENIED);
             }
             _ => {}
         }
     }
-    Ok((body, information.granted))
+    Ok((granted.into_inner(), mask))
 }
 
 /// The open file `handle` names, with a reference and its granted access

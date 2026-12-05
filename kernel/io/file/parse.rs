@@ -863,8 +863,11 @@ impl KernelFile {
     pub fn reference_file_object(&self) -> Result<ObRef<FILE_OBJECT>, NTSTATUS> {
         // SAFETY: `self.handle` is a private kernel handle owned by `KernelFile`.
         let rq = unsafe { Requestor::kernel() };
-        handle::reference_typed::<FILE_OBJECT>(nk_ntabi::ob::Handle::from_u64(self.handle), 0, &rq)
-            .map(|(ob, _)| ob)
+        handle::lookup::<FILE_OBJECT, handle::NoAccess>(
+            nk_ntabi::ob::Handle::from_u64(self.handle),
+            &rq,
+        )
+        .map(handle::Granted::into_inner)
     }
 
     /// Wrap an already-validated [`handle::Granted<FILE_OBJECT, R>`] in a

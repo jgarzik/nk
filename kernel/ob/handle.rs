@@ -971,19 +971,6 @@ pub fn reference_for(
     unsafe { reference_in(current_process(), handle, ty, desired, rq) }
 }
 
-/// As [`reference_for`], returning a typed [`ObRef<T>`] after checking `T::TYPE`.
-pub fn reference_typed<T: object::TypedBody>(
-    handle: nk_ntabi::ob::Handle,
-    desired: u32,
-    rq: &Requestor<'_>,
-) -> Result<(ObRef<T>, Information), NTSTATUS> {
-    let (obj, info) = reference_for(handle.as_u64(), Some(T::TYPE), desired, rq)?;
-    match obj.downcast::<T>() {
-        Ok(typed) => Ok((typed, info)),
-        Err(_) => Err(STATUS_OBJECT_TYPE_MISMATCH),
-    }
-}
-
 mod sealed {
     pub trait Sealed {}
 }
@@ -1108,9 +1095,12 @@ pub fn lookup<T: object::TypedBody, R: Right<T>>(
     handle: nk_ntabi::ob::Handle,
     rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<Granted<T, R>, NTSTATUS> {
-    let (obj, info) = reference_typed::<T>(handle, R::MASK, rq)?;
+    let (obj, info) = reference_for(handle.as_u64(), Some(T::TYPE), R::MASK, rq)?;
+    let typed = obj
+        .downcast::<T>()
+        .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
     Ok(Granted {
-        obj,
+        obj: typed,
         info,
         _right: core::marker::PhantomData,
     })

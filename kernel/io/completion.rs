@@ -143,6 +143,11 @@ unsafe impl object::TypedBody for IoCompletion {
 // `SpinLock`, and `concurrency` is immutable after initialization.
 unsafe impl object::SafeBody for IoCompletion {}
 
+crate::define_right!(IoCompletion =>
+    pub struct IoCompletionQueryState = IO_COMPLETION_QUERY_STATE;
+    pub struct IoCompletionModifyState = IO_COMPLETION_MODIFY_STATE;
+);
+
 /// `IO_COMPLETION_TYPE`'s delete procedure.
 ///
 /// # Safety
@@ -459,11 +464,7 @@ pub(crate) fn set_io_completion(
     io_status: NTSTATUS,
     io_status_information: usize,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let (held, _) = handle::reference_typed::<IoCompletion>(
-        io_completion_handle,
-        IO_COMPLETION_MODIFY_STATE,
-        rq,
-    )?;
+    let held = handle::lookup::<IoCompletion, IoCompletionModifyState>(io_completion_handle, rq)?;
     Ok(held.post(
         key_context.addr(),
         apc_context.addr(),
@@ -509,11 +510,7 @@ pub(crate) fn query_io_completion(
     if length < 4 {
         return Err(STATUS_INFO_LENGTH_MISMATCH);
     }
-    let (held, _) = handle::reference_typed::<IoCompletion>(
-        io_completion_handle,
-        IO_COMPLETION_QUERY_STATE,
-        rq,
-    )?;
+    let held = handle::lookup::<IoCompletion, IoCompletionQueryState>(io_completion_handle, rq)?;
     let d = held.depth();
     information.write(d)?;
     Ok(STATUS_SUCCESS)
@@ -529,11 +526,7 @@ pub(crate) fn remove_io_completion(
     timeout: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let timeout_val = timeout.read_opt()?;
-    let (held, _) = handle::reference_typed::<IoCompletion>(
-        io_completion_handle,
-        IO_COMPLETION_MODIFY_STATE,
-        rq,
-    )?;
+    let held = handle::lookup::<IoCompletion, IoCompletionModifyState>(io_completion_handle, rq)?;
     let mut entry = [FileIoCompletionInformation::ZERO];
     held.remove_ex(&mut entry, timeout_val, false, rq.mode())?;
     key_context.write(entry[0].key_context)?;
@@ -560,11 +553,7 @@ pub(crate) fn remove_io_completion_ex(
     }
     let capped = (count as usize).min(64);
     let timeout_val = timeout.read_opt()?;
-    let (held, _) = handle::reference_typed::<IoCompletion>(
-        io_completion_handle,
-        IO_COMPLETION_MODIFY_STATE,
-        rq,
-    )?;
+    let held = handle::lookup::<IoCompletion, IoCompletionModifyState>(io_completion_handle, rq)?;
     let mut entries = [FileIoCompletionInformation::ZERO; 64];
     let n = held.remove_ex(
         &mut entries[..capped],
