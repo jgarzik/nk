@@ -244,7 +244,7 @@ fn file_ext_test() -> Result<(), &'static str> {
     };
 
     // SAFETY: local driver objects and device pointers live for the entire test.
-    let res = unsafe {
+    unsafe {
         (*lower_drv).MajorFunction[IRP_MJ_CREATE as usize] = Some(lower_dispatch);
         (*lower_drv).MajorFunction[IRP_MJ_CLEANUP as usize] = Some(lower_dispatch);
         (*lower_drv).MajorFunction[IRP_MJ_CLOSE as usize] = Some(lower_dispatch);
@@ -302,14 +302,16 @@ fn file_ext_test() -> Result<(), &'static str> {
             return Err("IoCreateDevice(stray) failed");
         }
         (*stray_dev).Flags &= !DO_DEVICE_INITIALIZING;
-
+    };
+    let res = {
         let req = file::OpenRequest::new("\\Device\\NkFileExtTest");
         // 1. Invalid off-stack DeviceObjectHint must be rejected.
         let bad_extra = file::Extra {
             device_object_hint: stray_dev.addr(),
             ..Default::default()
         };
-        let krq = crate::svc::capture::Requestor::kernel();
+        // SAFETY: kernel-mode test request.
+        let krq = unsafe { crate::svc::capture::Requestor::kernel() };
         let bad = file::open_pending_as(&req, &name_u16, &bad_extra, &krq)
             .and_then(|(p, r)| p.publish().map(|(h, _)| (h, r)));
 
@@ -326,10 +328,13 @@ fn file_ext_test() -> Result<(), &'static str> {
             let _ = file::close(h);
         }
 
-        device::IoDetachDevice(lower_dev);
-        device::IoDeleteDevice(upper_dev);
-        device::IoDeleteDevice(stray_dev);
-        device::IoDeleteDevice(lower_dev);
+        // SAFETY: devices created above have no open files remaining.
+        unsafe {
+            device::IoDetachDevice(lower_dev);
+            device::IoDeleteDevice(upper_dev);
+            device::IoDeleteDevice(stray_dev);
+            device::IoDeleteDevice(lower_dev);
+        }
 
         if bad != Err(STATUS_INVALID_DEVICE_OBJECT_PARAMETER) {
             Err("off-stack DeviceObjectHint was not rejected")

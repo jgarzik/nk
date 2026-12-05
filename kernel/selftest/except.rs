@@ -700,7 +700,121 @@ fn probe_test() -> Result<usize, &'static str> {
         nk_ntabi::status::STATUS_NOT_SUPPORTED as u32,
     )
     .map_err(|_| "MmMapLockedPagesSpecifyCache(UserMode) on nonpaged-pool MDL did not raise")?;
-    Ok(cases + 1)
+    smap_context_switch_test()?;
+    Ok(cases + 2)
+}
+
+/// Whether supervisor user-page access is currently permitted (`RFLAGS.AC == 1`
+/// on x86-64 when SMAP is active, or `PSTATE.PAN == 0` on arm64 when PAN is active).
+fn user_access_enabled() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !crate::arch::xstate::has_smap() {
+            return false;
+        }
+        let rflags: u64;
+        // SAFETY: reading `RFLAGS` has no side effects.
+        unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) rflags, options(nomem)) };
+        (rflags & (1 << 18)) != 0
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if !crate::arch::cpu::has_pan() {
+            return false;
+        }
+        let pan: u64;
+        // SAFETY: reading `PAN` (`s3_0_c4_c2_3`) when FEAT_PAN is present has no side effects.
+        unsafe { core::arch::asm!("mrs {}, s3_0_c4_c2_3", out(reg) pan, options(nomem, nostack)) };
+        (pan & (1 << 22)) == 0
+    }
+}
+
+/// Verify SMAP/PAN across `seh::call` and thread context switch: a driver-role
+/// callback blocks with user access enabled (`AC=1` / `PAN=0`), a peer thread
+/// observes user access disabled (`AC=0` / `PAN=1`), the callback resumes with
+/// user access still enabled, and NK observes it disabled after return.
+fn smap_context_switch_test() -> Result<(), &'static str> {
+    use crate::ke::thread;
+    use core::sync::atomic::AtomicBool;
+
+    const VA: u64 = crate::mm::user::USER_PROBE_ADDRESS - 4 * crate::mm::PAGE_SIZE as u64;
+    const MAGIC: u64 = 0x1122_3344_5566_7788;
+    static ENTERED: AtomicBool = AtomicBool::new(false);
+    static RESUME: AtomicBool = AtomicBool::new(false);
+    static PEER_SAW_UACCESS: AtomicBool = AtomicBool::new(true);
+
+    fn peer(_: usize) {
+        while !ENTERED.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        PEER_SAW_UACCESS.store(user_access_enabled(), Ordering::Release);
+        RESUME.store(true, Ordering::Release);
+    }
+
+    extern "C" fn driver_cb(va: usize) -> usize {
+        let p = core::ptr::with_exposed_provenance::<u64>(va);
+        // SAFETY: running inside `seh::call` at `PASSIVE_LEVEL` with `AC=1` / `PAN=0`;
+        // `VA` is a mapped `Prot::USER_RW` page holding `MAGIC`.
+        let before = unsafe { p.read_volatile() };
+        ENTERED.store(true, Ordering::Release);
+        while !RESUME.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        // SAFETY: SMAP/PAN state survived context switch; `VA` is still mapped.
+        let after = unsafe { p.read_volatile() };
+        usize::from(before == MAGIC && after == MAGIC)
+    }
+
+    if user_access_enabled() {
+        return Err("NK kernel code ran with SMAP/PAN user access enabled");
+    }
+    let Some(frame) = crate::mm::alloc_frames(1) else {
+        return Err("smap_context_switch_test: alloc_frames failed");
+    };
+    if crate::mm::map::map(VA, frame, 1, nk_mm::pt::Prot::USER_RW).is_err() {
+        // SAFETY: unmapped frame.
+        unsafe { crate::mm::free_frames(frame, 1) };
+        return Err("smap_context_switch_test: map USER_RW failed");
+    }
+    let res = (|| -> Result<(), &'static str> {
+        let ptr =
+            crate::mm::user::UserPtr::<u64>::from_u64(VA).ok_or("smap test UserPtr invalid")?;
+        crate::mm::user::write_pod_user(ptr, &MAGIC)
+            .map_err(|_| "smap test write_pod_user failed")?;
+        ENTERED.store(false, Ordering::Release);
+        RESUME.store(false, Ordering::Release);
+        PEER_SAW_UACCESS.store(true, Ordering::Release);
+        let threads = thread::count();
+        // Pin peer to the same CPU so `thread::yield_now()` guarantees a
+        // same-CPU `nk_context_switch` between the driver callback and peer.
+        let cur_cpu_mask = 1u64 << crate::ke::pcr::current_processor();
+        thread::create(peer, 0, thread::NORMAL_PRIORITY, cur_cpu_mask)?;
+        // SAFETY: `driver_cb` is a valid `extern "C"` test callback; no guards held.
+        let ok = unsafe {
+            crate::ke::seh::call(
+                driver_cb as *const () as usize,
+                [VA as usize, 0, 0, 0],
+                &crate::ke::seh::Guard::Nothing,
+            )
+        };
+        thread::settle(threads);
+        if ok != 1 {
+            return Err("driver callback could not read USER_RW page across context switch");
+        }
+        if PEER_SAW_UACCESS.load(Ordering::Acquire) {
+            return Err("peer thread observed SMAP/PAN user access enabled");
+        }
+        if user_access_enabled() {
+            return Err("SMAP/PAN user access stayed enabled after seh::call returned");
+        }
+        Ok(())
+    })();
+    // SAFETY: test page is no longer accessed.
+    unsafe {
+        crate::mm::map::unmap(VA, 1);
+        crate::mm::free_frames(frame, 1);
+    }
+    res
 }
 
 /// Calling `MmMapLockedPagesSpecifyCache(..., UserMode, ...)` on an MDL built

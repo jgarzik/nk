@@ -824,7 +824,9 @@ pub unsafe fn unwind(
         current = caller;
         interrupted = frame.caller_interrupted;
     }
-    cpu::set_resume(&mut current, target_pc, value);
+    let resume_driver_uaccess = super::irql::current() < super::irql::DISPATCH_LEVEL
+        && ldr::module_containing(target_pc).is_some_and(|m| m.name() != b"ntoskrnl.exe");
+    cpu::set_resume(&mut current, target_pc, value, resume_driver_uaccess);
     // SAFETY: `current` is the target frame as the walk found it, and
     // per the contract it can be continued at `target_pc`.
     unsafe { cpu::restore_context(&current) }

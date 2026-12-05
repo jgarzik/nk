@@ -170,6 +170,16 @@ nk_guarded_call:
     .seh_endprologue
     mov rax, [rsp + 0x68]
     mov [rsp + 0x20], rax
+    pushfq
+    pop rax
+    mov [rsp + 0x28], rax
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 1f
+    mov rax, cr8
+    cmp rax, 2
+    jae 1f
+    stac
+1:
     mov rax, rcx
     mov rcx, rdx
     mov rdx, r8
@@ -177,6 +187,12 @@ nk_guarded_call:
     mov r9, [rsp + 0x60]
     call rax
     nop
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 2f
+    test dword ptr [rsp + 0x28], 0x40000
+    jnz 2f
+    clac
+2:
     add rsp, 0x38
     ret
     .seh_endproc
@@ -194,9 +210,25 @@ nk_guarded_call:
     .seh_stackalloc 0x38
     .seh_endprologue
     mov [rsp + 0x20], r9
+    pushfq
+    pop rax
+    mov [rsp + 0x28], rax
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 1f
+    mov rax, cr8
+    cmp rax, 2
+    jae 1f
+    stac
+1:
     mov rax, [rsp + 0x60]
     call rax
     nop
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 2f
+    test dword ptr [rsp + 0x28], 0x40000
+    jnz 2f
+    clac
+2:
     add rsp, 0x38
     ret
     .seh_endproc
@@ -225,11 +257,22 @@ nk_fault_copy:
     mov rdi, rcx
     mov rsi, rdx
     mov rcx, r8
+    pushfq
+    pop r10
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 1f
+    stac
+1:
 nk_fault_copy_access:
     rep movsb
 nk_fault_copy_access_end:
     xor eax, eax
-2:  pop rdi
+2:  cmp byte ptr [rip + NK_SMAP_ENABLED], 0
+    jz 3f
+    test r10d, 0x40000
+    jnz 3f
+    clac
+3:  pop rdi
     pop rsi
     ret
 nk_fault_copy_fixup:
@@ -286,6 +329,15 @@ nk_restore_context:
     mov r15, [rcx + 0xF0]
     mov rax, [rcx + 0x78]
     mov rdx, [rcx + 0xF8]
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 1f
+    test dword ptr [rcx + 0x44], 0x40000
+    jz 2f
+    stac
+    jmp 1f
+2:
+    clac
+1:
     mov rsp, [rcx + 0x98]
     jmp rdx
     .seh_endproc
@@ -489,6 +541,10 @@ pub unsafe fn guarded_call(routine: usize, args: [usize; 4], guard: *const c_voi
 ///
 /// # Safety
 /// `frame` is the establisher frame a walk gave for `nk_guarded_call`.
+/// The guard of the `nk_guarded_call` frame at `frame`.
+///
+/// # Safety
+/// `frame` is the establisher frame a walk gave for `nk_guarded_call`.
 pub unsafe fn guard_of(frame: u64) -> *const c_void {
     // SAFETY: per the contract, the slot the routine stored it in.
     unsafe { ((frame + FRAME_SLOT) as *const *const c_void).read() }
@@ -650,9 +706,15 @@ pub fn sp(c: &Context) -> u64 {
 }
 
 /// Make `context` resume at `pc` with `value` as a call's return value.
-pub fn set_resume(c: &mut Context, pc: u64, value: u64) {
+pub fn set_resume(c: &mut Context, pc: u64, value: u64, allow_uaccess: bool) {
+    const FLAG_AC: u32 = 1 << 18;
     c.Rip = pc;
     c.Rax = value;
+    if allow_uaccess {
+        c.EFlags |= FLAG_AC;
+    } else {
+        c.EFlags &= !FLAG_AC;
+    }
 }
 
 /// What a dispatcher context points to besides the context record.

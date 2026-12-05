@@ -350,6 +350,10 @@ nk_call_user_mode:
     movups [rsp + 0x80], xmm14
     movups [rsp + 0x90], xmm15
     stmxcsr dword ptr [rsp + 0xA0]
+    pushfq
+    pop rax
+    and eax, 0x40000
+    mov [rsp + 0xA4], eax
 
     mov [rcx], rsp                      // frame.saved_rsp = rsp
     mov r12, rdx                        // user RIP (KiUserCallbackDispatcher)
@@ -411,6 +415,15 @@ nk_callback_return:
     mov rsp, rcx
     mov eax, edx
     ldmxcsr dword ptr [rsp + 0xA0]
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 1f
+    test dword ptr [rsp + 0xA4], 0x40000
+    jz 2f
+    stac
+    jmp 1f
+2:
+    clac
+1:
     movups xmm6,  [rsp + 0x00]
     movups xmm7,  [rsp + 0x10]
     movups xmm8,  [rsp + 0x20]

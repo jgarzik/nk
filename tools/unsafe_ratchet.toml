@@ -116,14 +116,13 @@ transmute_allowlist = [
     "kernel/ob/object.rs::query_name_procedure",
     "kernel/ob/object.rs::security_procedure",
     "kernel/po/request.rs::pass_on",
-    "kernel/ps/win32.rs::invoke_callout",
     "kernel/svc/shadow.rs::call_win32_service",
     "kernel/tm/mod.rs::rm_notify_trampoline",
 ]
 
 [production]
 interior_unsafe_fn = 1107
-unsafe_stmts = 13925
+unsafe_stmts = 13929
 safe_fn_raw_ptr = 327
 unsafe_impl_send_sync = 94
 missing_invariants = 20
@@ -133,12 +132,12 @@ mode_lowering = 87
 dot_body = 77
 provenance = 295
 ignored_user_params = 56
-atomics = 476
+atomics = 475
 
 [selftest]
-unsafe_stmts = 6321
+unsafe_stmts = 6322
 per_the_contract = 70
-provenance = 97
+provenance = 99
 dot_body = 17
 
 [subsystems.alpc]
@@ -157,7 +156,7 @@ atomics = 0
 
 [subsystems.arch]
 interior_unsafe_fn = 78
-unsafe_stmts = 475
+unsafe_stmts = 479
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 4
 missing_invariants = 0
@@ -167,7 +166,7 @@ mode_lowering = 4
 dot_body = 0
 provenance = 10
 ignored_user_params = 0
-atomics = 56
+atomics = 55
 
 [subsystems.cc]
 interior_unsafe_fn = 44
@@ -381,7 +380,7 @@ atomics = 4
 
 [subsystems.ps]
 interior_unsafe_fn = 64
-unsafe_stmts = 824
+unsafe_stmts = 823
 safe_fn_raw_ptr = 42
 unsafe_impl_send_sync = 5
 missing_invariants = 1
@@ -437,7 +436,7 @@ atomics = 24
 
 [subsystems.svc]
 interior_unsafe_fn = 54
-unsafe_stmts = 99
+unsafe_stmts = 100
 safe_fn_raw_ptr = 0
 unsafe_impl_send_sync = 2
 missing_invariants = 10

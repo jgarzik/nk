@@ -125,23 +125,41 @@ mod x64 {
         crate::testhooks::with_user_previous_mode(f)
     }
 
-    /// Run `f` attached to a fresh minimal user process (`KeStackAttachProcess`).
-    fn with_attached_proc<R>(
+    /// Run `f` attached to a fresh minimal user process (`KeStackAttachProcess`)
+    /// inside a driver-role `seh::call` boundary so this Ring-3 stand-in test
+    /// harness can populate `USER_RW` test buffers under hardware SMAP/PAN.
+    fn with_attached_proc<R, F: FnOnce(*mut process::Process) -> R>(
         name: &[u8],
-        f: impl FnOnce(*mut process::Process) -> R,
+        f: F,
     ) -> Result<R, &'static str> {
+        extern "C" fn run_harness<R, F: FnOnce(*mut process::Process) -> R>(
+            proc: *mut process::Process,
+            slot: *mut (Option<F>, Option<R>),
+        ) -> usize {
+            // SAFETY: `slot` lives on `with_attached_proc`'s stack frame.
+            let (func, out) = unsafe { &mut *slot };
+            if let Some(f) = func.take() {
+                *out = Some(f(proc));
+            }
+            0
+        }
         // SAFETY: `process::system()` is live forever.
         let proc_ref = unsafe { process::create_minimal(name, process::system(), false) }
             .map_err(|_| "failed to create test process")?;
         let proc = proc_ref.as_ptr();
-        let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
-        // SAFETY: `proc` is kept alive by `proc_ref`.
-        unsafe { process::KeStackAttachProcess(proc, apc.as_mut_ptr()) };
-        let out = f(proc);
-        // SAFETY: matches `KeStackAttachProcess` above.
-        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+        let mut slot = (Some(f), None);
+        // SAFETY: `proc` is kept alive by `proc_ref`; `slot` lives on this frame.
+        unsafe {
+            process::with_attached_process_ptr(proc, || {
+                crate::ke::seh::call(
+                    run_harness::<R, F> as *const () as usize,
+                    [proc as usize, (&raw mut slot) as usize, 0, 0],
+                    &crate::ke::seh::Guard::Nothing,
+                );
+            });
+        }
         drop(proc_ref);
-        Ok(out)
+        slot.1.ok_or("attached hardening closure did not run")
     }
 
     /// Allocate `bytes` of RW user memory in the currently attached user process.

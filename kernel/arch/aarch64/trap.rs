@@ -934,6 +934,22 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
         Some(abort @ (EC_DATA_ABORT | EC_INSTRUCTION_ABORT))
             if frame.esr & ABORT_STATUS < ABORT_BY_TABLES =>
         {
+            // An EL1 permission fault (`DFSC` 0b001100..=0b001111) on a user-half
+            // VA with `PSTATE.PAN == 1` outside the user-copy leaf is a PAN
+            // violation: fail immediately with an attributable bugcheck.
+            const SPSR_PAN: u64 = 1 << 22;
+            if abort == EC_DATA_ABORT
+                && (frame.esr & 0x3C) == 0x0C
+                && frame.far < crate::mm::user::USER_PROBE_ADDRESS
+                && (frame.spsr & SPSR_PAN) != 0
+                && super::cpu::has_pan()
+                && seh::fixup(frame.elr).is_none()
+            {
+                crate::kd::bugcheck(format_args!(
+                    "PAN violation: kernel access to user address {:#018x} at pc={:#018x} (esr={:#x})",
+                    frame.far, frame.elr, frame.esr
+                ));
+            }
             let access = match abort {
                 EC_INSTRUCTION_ABORT => ACCESS_EXECUTE,
                 _ if frame.esr & ABORT_WRITE != 0 => ACCESS_WRITE,

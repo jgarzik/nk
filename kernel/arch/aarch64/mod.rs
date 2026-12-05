@@ -3,7 +3,7 @@
 mod atomic;
 mod chkstk;
 mod clock;
-mod cpu;
+pub mod cpu;
 mod device;
 mod gic;
 mod pci;

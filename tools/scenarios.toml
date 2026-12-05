@@ -760,6 +760,21 @@ cmdline = "test=neg.create-not-completed"
 expect = "bugcheck"
 match = "BUGCHECK: a driver's dispatch routine at ntoskrnl.exe\\+0x[0-9a-f]+ returned 0x0 for a create request it had not completed"
 
+[x86_64-neg-smap-violation]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/arch/x86_64/", "kernel/mm/user.rs", "kernel/selftest/neg.rs"]
+cmdline = "test=neg.smap-violation"
+expect = "bugcheck"
+match = "BUGCHECK: SMAP violation: kernel access to user address 0x00007ffffffec000"
+
+[aarch64-neg-smap-violation]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.smap-violation"
+expect = "bugcheck"
+match = "BUGCHECK: PAN violation: kernel access to user address 0x00007ffffffec000"
+
 [x86_64-neg-breakpoint]
 arch = "x86_64"
 tier = "gate"

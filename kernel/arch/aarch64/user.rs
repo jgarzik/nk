@@ -147,6 +147,15 @@ nk_call_user_mode:
     mrs x9, fpcr
     mrs x10, fpsr
     stp x9, x10, [sp, #160]
+    mov x10, #0
+    adrp x11, NK_PAN_ENABLED
+    ldrb w11, [x11, :lo12:NK_PAN_ENABLED]
+    cbz w11, 1f
+    mrs x9, s3_0_c4_c2_3
+    tbnz x9, #22, 1f
+    mov x10, #1
+1:
+    str x10, [sp, #176]
     mov x9, sp
     str x9, [x0]
     msr daifset, #2
@@ -234,6 +243,16 @@ nk_callback_return:
     ldp x9, x10, [sp, #160]
     msr fpcr, x9
     msr fpsr, x10
+    adrp x11, NK_PAN_ENABLED
+    ldrb w11, [x11, :lo12:NK_PAN_ENABLED]
+    cbz w11, 3f
+    ldr x10, [sp, #176]
+    cbnz x10, 2f
+    .inst 0xd500419f
+    b 3f
+2:
+    .inst 0xd500409f
+3:
     ldp d8, d9, [sp, #96]
     ldp d10, d11, [sp, #112]
     ldp d12, d13, [sp, #128]

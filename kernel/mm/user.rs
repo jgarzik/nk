@@ -1,18 +1,19 @@
-//! The user range of the System process: pages at addresses below
-//! `MmUserProbeAddress`, in the low half of the address space.
+//! User-mode virtual address validation and fault-protected access primitives
+//! for pages below `MmUserProbeAddress` in the low half of the address space.
 //!
-//! There is one address space, so the range is every thread's. Pages
-//! are fresh zeroed frames, readable and writable by the kernel, not
-//! executable, and not marked user-accessible: nothing runs in user
-//! mode, and a kernel-only page is one the kernel can touch whether or
-//! not the processor forbids it user pages (x86-64 SMAP, arm64 PAN;
-//! NK enables neither).
+//! Hardware SMAP (`CR4.SMAP` on x86-64) and PAN (`PSTATE.PAN` on arm64) are
+//! enabled on every processor that supports them: kernel code runs with
+//! supervisor user-page access disabled (`AC = 0` / `PAN = 1`), and only the
+//! validated user-access leaves here (`copy_from_user`, `copy_to_user`,
+//! `read_pod_user`, `write_pod_user`, `probe_range`, `UserStackWriter`) and
+//! driver callbacks inside `ke::seh::call` below `DISPATCH_LEVEL` temporarily
+//! permit user-page access.
 //!
-//! The low half also holds firmware's runtime regions at their physical
-//! addresses, mapped and writable. They are not part of the user range:
-//! a range that touches one is refused, to be mapped and by every probe
-//! of a requestor's buffer. So is the lowest 64 KiB to be mapped, as on
-//! Windows: a null pointer with a small offset faults.
+//! The low half of the System process also holds firmware's runtime regions at
+//! their physical addresses, mapped and writable. They are not part of the user
+//! range: a range that touches one is refused by every `UserRange` constructor
+//! and probe. So is the lowest 64 KiB for mapping, as on Windows: a null
+//! pointer with a small offset faults.
 
 use super::{PAGE_SIZE, map};
 #[cfg(feature = "selftest")]

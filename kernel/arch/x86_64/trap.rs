@@ -242,6 +242,10 @@ nk_trap_common:
     and rsp, -16
     sub rsp, 32
     cld
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 8f
+    clac
+8:
     call {handler}
     mov rsp, rbp
     cli
@@ -767,6 +771,25 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
     } else {
         (u64::MAX, ACCESS_READ, None)
     };
+    // A kernel-mode page fault on a present user-half page with `AC == 0`
+    // outside the user-copy leaf is a SMAP violation: fail immediately with an
+    // attributable bugcheck naming PC and faulting VA.
+    const FLAG_AC: u64 = 1 << 18;
+    const PF_PRESENT: u64 = 1 << 0;
+    if vector == PAGE_FAULT
+        && !from_user
+        && (frame.error & PF_PRESENT) != 0
+        && (frame.error & PF_FETCH) == 0
+        && cr2 < crate::mm::user::USER_PROBE_ADDRESS
+        && (frame.rflags & FLAG_AC) == 0
+        && super::xstate::has_smap()
+        && seh::fixup(frame.rip).is_none()
+    {
+        crate::kd::bugcheck(format_args!(
+            "SMAP violation: kernel access to user address {cr2:#018x} at rip={:#018x} (error={:#x})",
+            frame.rip, frame.error
+        ));
+    }
     // A page of a file the memory manager can bring in.
     let mut in_page = None;
     if vector == PAGE_FAULT && !overflow {

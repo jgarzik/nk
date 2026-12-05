@@ -2575,44 +2575,51 @@ mod embedded_tests {
 
         let mut st1 = core::mem::MaybeUninit::<KAPC_STATE>::zeroed();
         let mut st2 = core::mem::MaybeUninit::<KAPC_STATE>::zeroed();
+        let test_ptr = crate::mm::user::UserPtr::<u64>::from_u64(TEST_VA)
+            .ok_or("F7: TEST_VA not in user range")?;
         // Attach to p1, write pattern A, nested attach to p2, write pattern B,
         // check isolation on both sides and across firmware_enter/leave.
-        // SAFETY: `p1`, `p2` are live; `TEST_VA` is mapped RW in each.
-        let (seen_p1_after, seen_p2, fw_ok) = unsafe {
-            KeStackAttachProcess(p1.as_ptr(), st1.as_mut_ptr());
-            if PsGetCurrentProcess() != p1.as_ptr() || arch::current_address_space() != s1.root() {
-                KeUnstackDetachProcess(st1.as_mut_ptr());
-                return Err("F7: top-level attach did not switch process/address space");
-            }
-            (TEST_VA as *mut u64).write_volatile(0x1111_2222_3333_4444);
+        // SAFETY: `p1` is live.
+        unsafe { KeStackAttachProcess(p1.as_ptr(), st1.as_mut_ptr()) };
+        if PsGetCurrentProcess() != p1.as_ptr() || arch::current_address_space() != s1.root() {
+            // SAFETY: balances `KeStackAttachProcess` above.
+            unsafe { KeUnstackDetachProcess(st1.as_mut_ptr()) };
+            return Err("F7: top-level attach did not switch process/address space");
+        }
+        let _ = crate::mm::user::write_pod_user(test_ptr, &0x1111_2222_3333_4444u64);
 
-            // Nested attach to p2.
-            KeStackAttachProcess(p2.as_ptr(), st2.as_mut_ptr());
-            let nested_ok =
-                PsGetCurrentProcess() == p2.as_ptr() && arch::current_address_space() == s2.root();
-            let initial_p2 = (TEST_VA as *const u64).read_volatile();
-            (TEST_VA as *mut u64).write_volatile(0x5555_6666_7777_8888);
-            let read_p2 = (TEST_VA as *const u64).read_volatile();
+        // Nested attach to p2.
+        // SAFETY: `p2` is live.
+        unsafe { KeStackAttachProcess(p2.as_ptr(), st2.as_mut_ptr()) };
+        let nested_ok =
+            PsGetCurrentProcess() == p2.as_ptr() && arch::current_address_space() == s2.root();
+        let initial_p2 = crate::mm::user::read_pod_user(test_ptr).unwrap_or(u64::MAX);
+        let _ = crate::mm::user::write_pod_user(test_ptr, &0x5555_6666_7777_8888u64);
+        let read_p2 = crate::mm::user::read_pod_user(test_ptr).unwrap_or(0);
 
-            // Firmware enter/leave while attached to p2 must switch to System and back.
+        // Firmware enter/leave while attached to p2 must switch to System and back.
+        // SAFETY: switching to System space temporarily for firmware test.
+        let fw_ok = unsafe {
             let saved = arch::firmware_enter();
             let in_fw = arch::current_address_space() == sys_root;
             arch::firmware_leave(saved);
-            let after_fw = arch::current_address_space() == s2.root();
-
-            KeUnstackDetachProcess(st2.as_mut_ptr());
-            let back_p1 =
-                PsGetCurrentProcess() == p1.as_ptr() && arch::current_address_space() == s1.root();
-            let read_p1 = (TEST_VA as *const u64).read_volatile();
-
-            KeUnstackDetachProcess(st1.as_mut_ptr());
-            let back_sys =
-                PsGetCurrentProcess() == process && arch::current_address_space() == sys_root;
-            if !nested_ok || !back_p1 || !back_sys || initial_p2 != 0 {
-                return Err("F7: nested attach/detach or address-space isolation failed");
-            }
-            (read_p1, read_p2, in_fw && after_fw)
+            in_fw && arch::current_address_space() == s2.root()
         };
+
+        // SAFETY: balances nested `KeStackAttachProcess(p2)` above.
+        unsafe { KeUnstackDetachProcess(st2.as_mut_ptr()) };
+        let back_p1 =
+            PsGetCurrentProcess() == p1.as_ptr() && arch::current_address_space() == s1.root();
+        let read_p1 = crate::mm::user::read_pod_user(test_ptr).unwrap_or(0);
+
+        // SAFETY: balances outer `KeStackAttachProcess(p1)` above.
+        unsafe { KeUnstackDetachProcess(st1.as_mut_ptr()) };
+        let back_sys =
+            PsGetCurrentProcess() == process && arch::current_address_space() == sys_root;
+        if !nested_ok || !back_p1 || !back_sys || initial_p2 != 0 {
+            return Err("F7: nested attach/detach or address-space isolation failed");
+        }
+        let (seen_p1_after, seen_p2) = (read_p1, read_p2);
         if seen_p1_after != 0x1111_2222_3333_4444 || seen_p2 != 0x5555_6666_7777_8888 {
             return Err("F7: writes in p1 and p2 did not stay isolated");
         }
@@ -2702,51 +2709,61 @@ mod embedded_tests {
         let process = system();
         // SAFETY: the System process and its token live for ever; every
         // reference this takes it gives up.
-        unsafe {
+        let (field, token, is_token) = unsafe {
             let field = process
                 .cast::<u8>()
                 .add(layout::TOKEN)
                 .cast::<usize>()
                 .read();
             let token = PsReferencePrimaryToken(process).cast::<u8>();
-            if token.is_null()
-                || token.addr() != field & !layout::FAST_REF_COUNT_MASK
-                || !core::ptr::eq(object::type_of(token), &raw const object::TOKEN_TYPE)
-            {
-                return Err("the primary token is not the token object the process holds");
-            }
-            let held = references(token);
-            let again = PsReferencePrimaryToken(process).cast::<u8>();
-            if again != token || references(token) != held + 1 {
-                return Err("a second reference to the primary token was not counted");
-            }
-            PsDereferencePrimaryToken(again.cast());
-            if references(token) != held {
-                return Err("a reference to the primary token was not given back");
-            }
-            TOKEN_WRONG.store(0, Ordering::Relaxed);
-            let threads_before = thread::count();
-            let processors = crate::ke::smp::online_count();
-            let threads = processors.max(2);
-            for n in 0..threads {
-                thread::create(
-                    body,
-                    token.addr(),
-                    thread::NORMAL_PRIORITY,
-                    1 << (n % processors),
-                )?;
-            }
-            thread::settle(threads_before);
-            let left = references(token);
-            PsDereferencePrimaryToken(token.cast());
-            if TOKEN_WRONG.load(Ordering::Relaxed) != 0 {
-                return Err("a thread was handed another token");
-            }
-            if left != held {
-                return Err("references taken on several processors were lost or left behind");
-            }
-            Ok(threads as u32 * ROUNDS + 2)
+            let is_token = !token.is_null()
+                && core::ptr::eq(object::type_of(token), &raw const object::TOKEN_TYPE);
+            (field, token, is_token)
+        };
+        if token.is_null() || token.addr() != field & !layout::FAST_REF_COUNT_MASK || !is_token {
+            return Err("the primary token is not the token object the process holds");
         }
+        // SAFETY: `token` is referenced above.
+        let (held, again, held_again) = unsafe {
+            let h = references(token);
+            let a = PsReferencePrimaryToken(process).cast::<u8>();
+            let h2 = references(token);
+            PsDereferencePrimaryToken(a.cast());
+            (h, a, h2)
+        };
+        if again != token || held_again != held + 1 {
+            return Err("a second reference to the primary token was not counted");
+        }
+        // SAFETY: `token` is still referenced.
+        if unsafe { references(token) } != held {
+            return Err("a reference to the primary token was not given back");
+        }
+        TOKEN_WRONG.store(0, Ordering::Relaxed);
+        let threads_before = thread::count();
+        let processors = crate::ke::smp::online_count();
+        let threads = processors.max(2);
+        for n in 0..threads {
+            thread::create(
+                body,
+                token.addr(),
+                thread::NORMAL_PRIORITY,
+                1 << (n % processors),
+            )?;
+        }
+        thread::settle(threads_before);
+        // SAFETY: `token` is still referenced; drop the reference taken above.
+        let left = unsafe {
+            let l = references(token);
+            PsDereferencePrimaryToken(token.cast());
+            l
+        };
+        if TOKEN_WRONG.load(Ordering::Relaxed) != 0 {
+            return Err("a thread was handed another token");
+        }
+        if left != held {
+            return Err("references taken on several processors were lost or left behind");
+        }
+        Ok(threads as u32 * ROUNDS + 2)
     }
 }
 #[cfg(feature = "selftest")]

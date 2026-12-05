@@ -2025,7 +2025,7 @@ static TEST_ATOM_TABLE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut()
 /// Test Win32 callout returning `TEST_ATOM_TABLE` for callout 2.
 ///
 /// # Safety
-/// Matches [`crate::ps::win32::Win32CalloutFn`].
+/// Matches the Win32k callout signature registered with `PsEstablishWin32Callouts`.
 unsafe extern "C" fn test_atom_callout(
     _ctx: *mut c_void,
     callout_type: u32,

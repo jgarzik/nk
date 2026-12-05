@@ -88,21 +88,25 @@ unsafe extern "C" fn complete_held(_: *mut KDPC, _: *mut c_void, _: *mut c_void,
     }
     // SAFETY: the driver's own pended create request: what it points to
     // is the I/O manager's and stays until the request is completed.
-    unsafe {
+    let (desired, orig_desired, last) = unsafe {
         let location = (*irp).CurrentStackLocation;
         let context = (*location).Parameters[0] as *const IO_SECURITY_CONTEXT;
-        ASKED_AT_COMPLETION[0].store((*context).DesiredAccess, Ordering::Release);
-        ASKED_AT_COMPLETION[1].store(
-            (*(*context).AccessState).OriginalDesiredAccess,
-            Ordering::Release,
-        );
         let name = (*(*location).FileObject).FileName;
-        let last = name.Buffer.add(usize::from(name.Length) / 2 - 1).read();
-        let (status, information) = if last == LATER {
-            (STATUS_SUCCESS, OPENED_LATER)
-        } else {
-            (STATUS_ACCESS_DENIED, 0)
-        };
+        (
+            (*context).DesiredAccess,
+            (*(*context).AccessState).OriginalDesiredAccess,
+            name.Buffer.add(usize::from(name.Length) / 2 - 1).read(),
+        )
+    };
+    ASKED_AT_COMPLETION[0].store(desired, Ordering::Release);
+    ASKED_AT_COMPLETION[1].store(orig_desired, Ordering::Release);
+    let (status, information) = if last == LATER {
+        (STATUS_SUCCESS, OPENED_LATER)
+    } else {
+        (STATUS_ACCESS_DENIED, 0)
+    };
+    // SAFETY: `irp` is live and owned by this DPC until `IofCompleteRequest`.
+    unsafe {
         (*irp).IoStatus.Status = status;
         (*irp).IoStatus.Information = information;
         irp::IofCompleteRequest(irp, 0);
@@ -115,34 +119,39 @@ unsafe extern "C" fn complete_held(_: *mut KDPC, _: *mut c_void, _: *mut c_void,
 /// # Safety
 /// Called as a dispatch routine for a create, cleanup or close request.
 unsafe extern "C" fn open_or_close(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
-    // SAFETY: a live IRP being dispatched, and its file object; the
-    // statics are the driver's.
-    unsafe {
-        let location = (*irp).CurrentStackLocation;
-        let file = (*location).FileObject;
-        match (*location).MajorFunction {
-            IRP_MJ_CREATE => drop(CREATES.fetch_add(1, Ordering::AcqRel)),
-            IRP_MJ_CLEANUP => drop(CLEANUPS.fetch_add(1, Ordering::AcqRel)),
-            IRP_MJ_CLOSE => drop(CLOSES.fetch_add(1, Ordering::AcqRel)),
-            _ => {}
-        }
-        let name = (*file).FileName;
-        if (*location).MajorFunction == IRP_MJ_CREATE && name.Length != 0 {
+    // SAFETY: a live IRP being dispatched, and its file object.
+    let (location, major, file, name) = unsafe {
+        let loc = (*irp).CurrentStackLocation;
+        let f = (*loc).FileObject;
+        (loc, (*loc).MajorFunction, f, (*f).FileName)
+    };
+    match major {
+        IRP_MJ_CREATE => drop(CREATES.fetch_add(1, Ordering::AcqRel)),
+        IRP_MJ_CLEANUP => drop(CLEANUPS.fetch_add(1, Ordering::AcqRel)),
+        IRP_MJ_CLOSE => drop(CLOSES.fetch_add(1, Ordering::AcqRel)),
+        _ => {}
+    }
+    if major == IRP_MJ_CREATE && name.Length != 0 {
+        // SAFETY: `file` and `name.Buffer` are live per `IRP_MJ_CREATE` contract.
+        let last = unsafe {
             (*file).Flags |= FO_NAMED_PIPE;
-            let last = name.Buffer.add(usize::from(name.Length) / 2 - 1).read();
-            if last == NEVER {
-                return STATUS_SUCCESS;
-            }
-            if last == LATER || last == LATER_REFUSED {
-                // `IoMarkIrpPending`.
+            name.Buffer.add(usize::from(name.Length) / 2 - 1).read()
+        };
+        if last == NEVER {
+            return STATUS_SUCCESS;
+        }
+        if last == LATER || last == LATER_REFUSED {
+            // SAFETY: `location` is live; pend the IRP and arm the static timer.
+            unsafe {
                 (*location).Control |= SL_PENDING_RETURNED;
                 HELD.store(irp, Ordering::Release);
                 timer::KeSetTimer(TIMER.ptr(), -20 * 10_000, DPC.ptr());
-                return STATUS_PENDING;
             }
+            return STATUS_PENDING;
         }
-        succeed(irp)
     }
+    // SAFETY: `irp` is live.
+    unsafe { succeed(irp) }
 }
 
 /// Buffered control requests during which the requestor's output
@@ -220,9 +229,8 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
         Buffer: name.as_mut_ptr(),
     };
     let mut device_object = core::ptr::null_mut();
-    // SAFETY: the test's own driver object, set up as `driver::load`
-    // sets one up.
-    let result = unsafe {
+    // SAFETY: the test's own driver object, set up as `driver::load` sets one up.
+    let created = unsafe {
         (*driver).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
         for major in [IRP_MJ_CREATE, IRP_MJ_CLEANUP, IRP_MJ_CLOSE] {
             (*driver).MajorFunction[usize::from(major)] = Some(open_or_close);
@@ -237,7 +245,7 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
         }
         dpc::KeInitializeDpc(DPC.ptr(), Some(complete_held), core::ptr::null_mut());
         timer::KeInitializeTimer(TIMER.ptr());
-        if device::IoCreateDevice(
+        device::IoCreateDevice(
             driver,
             0,
             &raw const name,
@@ -245,23 +253,28 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
             0,
             0,
             &raw mut device_object,
-        ) != 0
-        {
-            let _ = pool::free(driver.cast());
-            return Err("could not create the test device");
-        }
-        (*device_object).Flags &= !DO_DEVICE_INITIALIZING;
-        let result = test();
-        let open = (*device_object).ReferenceCount;
+        )
+    };
+    if created != 0 {
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        let _ = unsafe { pool::free(driver.cast()) };
+        return Err("could not create the test device");
+    }
+    // SAFETY: `device_object` was just created above.
+    unsafe { (*device_object).Flags &= !DO_DEVICE_INITIALIZING };
+    let result = test();
+    // SAFETY: `device_object` is live until `IoDeleteDevice` below.
+    let open = unsafe {
+        let count = (*device_object).ReferenceCount;
         device::IoDeleteDevice(device_object);
-        result.and_then(|n| match open {
-            0 => Ok(n),
-            _ => Err("a file closed for good still holds its device"),
-        })
+        count
     };
     // SAFETY: pool block is uniquely owned and no longer referenced.
     let _ = unsafe { pool::free(driver.cast()) };
-    result
+    result.and_then(|n| match open {
+        0 => Ok(n),
+        _ => Err("a file closed for good still holds its device"),
+    })
 }
 
 /// Open the device, or the pipe below it, for exactly `access`.

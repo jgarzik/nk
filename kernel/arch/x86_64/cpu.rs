@@ -44,11 +44,13 @@ const MSR_SFMASK: u32 = 0xC000_0084;
 const MSR_GS_BASE: u32 = 0xC000_0101;
 const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
 const CR4_SMEP: u64 = 1 << 20;
+const CR4_SMAP: u64 = 1 << 21;
 /// `IA32_STAR`: `SYSRET` CS/SS base (`0x23` -> CS=`0x33`, SS=`0x2B`) in bits 63:48,
 /// `SYSCALL` CS/SS base (`0x10` -> CS=`0x10`, SS=`0x18`) in bits 47:32.
 const STAR_VALUE: u64 = ((USER_CODE32 as u64) << 48) | ((KERNEL_CODE as u64) << 32);
-/// `IA32_SFMASK`: clear `NT` (`0x4000`), `DF` (`0x0400`), `IF` (`0x0200`), `TF` (`0x0100`).
-const SFMASK_VALUE: u64 = 0x4700;
+/// `IA32_SFMASK`: clear `AC` (`0x40000`), `NT` (`0x4000`), `DF` (`0x0400`),
+/// `IF` (`0x0200`), `TF` (`0x0100`).
+const SFMASK_VALUE: u64 = 0x0004_4700;
 
 /// Operand of `lgdt`/`lidt`.
 #[repr(C, packed)]
@@ -244,6 +246,17 @@ pub fn init(number: u32) {
                 "mov cr4, {t}",
                 t = out(reg) _,
                 smep = const CR4_SMEP,
+                options(nomem, nostack),
+            );
+        }
+        if super::xstate::has_smap() {
+            core::arch::asm!(
+                "mov {t}, cr4",
+                "or {t}, {smap}",
+                "mov cr4, {t}",
+                "clac",
+                t = out(reg) _,
+                smap = const CR4_SMAP,
                 options(nomem, nostack),
             );
         }

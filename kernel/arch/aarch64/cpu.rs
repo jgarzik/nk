@@ -10,7 +10,7 @@ use crate::ke::percpu::PerCpu;
 use crate::mm;
 use core::cell::UnsafeCell;
 use core::mem::offset_of;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 use nk_bootinfo::{KERNEL_STACK_SIZE, stack_top_in};
 use nk_ntabi::pcr::NATIVE as PCR;
 
@@ -49,6 +49,50 @@ static BOOT_CPU: Shared = Shared(UnsafeCell::new(CpuArea {
     generic: PerCpu::new(),
     overflow_stack: [0; OVERFLOW_ROOM],
 }));
+
+/// Non-zero once `ID_AA64MMFR1_EL1.PAN` reports FEAT_PAN (hardware PAN
+/// armed on every CPU). Read from assembly leaves and context switches before
+/// executing PAN system register instructions so CPUs without PAN never trap.
+#[unsafe(no_mangle)]
+pub static NK_PAN_ENABLED: AtomicU8 = AtomicU8::new(0);
+
+/// Whether hardware Privileged Access Never (`PSTATE.PAN`) is active.
+pub fn has_pan() -> bool {
+    NK_PAN_ENABLED.load(Ordering::Acquire) != 0
+}
+
+/// Enable `FEAT_PAN` on this CPU when supported: clear `SCTLR_EL1.SPAN` (bit 23)
+/// so exceptions into EL1 automatically set `PSTATE.PAN = 1`, and set `PAN = 1`
+/// immediately.
+fn init_pan(is_bsp: bool) {
+    let mmfr1: u64;
+    // SAFETY: reading `ID_AA64MMFR1_EL1` has no side effects.
+    unsafe {
+        core::arch::asm!("mrs {}, id_aa64mmfr1_el1", out(reg) mmfr1, options(nomem, nostack))
+    };
+    let supported = ((mmfr1 >> 20) & 0xF) != 0;
+    if is_bsp {
+        NK_PAN_ENABLED.store(u8::from(supported), Ordering::Release);
+    }
+    if supported {
+        const SCTLR_SPAN: u64 = 1 << 23;
+        // SAFETY: CPU reports `FEAT_PAN`; clearing `SCTLR_EL1.SPAN` and setting
+        // `PSTATE.PAN = 1` (`0xD500_419F`) enforces PAN on all EL1 accesses.
+        unsafe {
+            core::arch::asm!(
+                "mrs {t}, sctlr_el1",
+                "bic {t}, {t}, {span}",
+                "msr sctlr_el1, {t}",
+                "isb",
+                ".inst 0xd500419f",
+                "isb",
+                t = out(reg) _,
+                span = const SCTLR_SPAN,
+                options(nomem, nostack),
+            );
+        }
+    }
+}
 
 /// Each processor's area, by processor number; null until it has one.
 static AREAS: [AtomicPtr<CpuArea>; MAX_CPUS] =
@@ -114,6 +158,7 @@ pub fn init(number: u32) {
         super::gic::enable_system_registers();
         super::gic::set_mask(0);
         core::arch::asm!("msr tpidr_el1, {0}", "mov x18, {0}", in(reg) pcr as u64, options(nomem, nostack));
+        init_pan(number == 0);
     }
 }
 

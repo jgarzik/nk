@@ -372,9 +372,47 @@ fn unmap_io_space(r: &mut Report, _: &BootInfo) {
     );
 }
 
+/// Direct kernel dereference of a user-accessible (`Prot::USER_RW`) page
+/// outside the user-access leaf must trigger a SMAP (x86-64) or PAN (arm64)
+/// violation bugcheck.
+pub static SMAP_VIOLATION: Group = Group {
+    names: &["neg.smap-violation"],
+    run: smap_violation,
+    manual: true,
+};
+
+fn smap_violation(r: &mut Report, _: &BootInfo) {
+    const VA: u64 = crate::mm::user::USER_PROBE_ADDRESS - 4 * crate::mm::PAGE_SIZE as u64;
+    let Some(frame) = crate::mm::alloc_frames(1) else {
+        return r.fail("neg.smap-violation", format_args!("cannot allocate frame"));
+    };
+    if crate::mm::map::map(VA, frame, 1, nk_mm::pt::Prot::USER_RW).is_err() {
+        // SAFETY: unmapped frame.
+        unsafe { crate::mm::free_frames(frame, 1) };
+        return r.fail(
+            "neg.smap-violation",
+            format_args!("cannot map Prot::USER_RW page"),
+        );
+    }
+    kprintln!("NK-NEG-ARMED neg.smap-violation");
+    // SAFETY: negative test intentionally dereferencing a USER_RW page from
+    // kernel mode outside `mm::user` to verify SMAP/PAN enforcement.
+    let val = unsafe { core::ptr::with_exposed_provenance::<u64>(VA as usize).read_volatile() };
+    // SAFETY: unmap and free if SMAP/PAN failed to trap.
+    unsafe {
+        crate::mm::map::unmap(VA, 1);
+        crate::mm::free_frames(frame, 1);
+    }
+    r.fail(
+        "neg.smap-violation",
+        format_args!("direct kernel read of USER_RW page succeeded (val={val:#x})"),
+    );
+}
+
 pub static GROUPS: &[&Group] = &[
     &PANIC,
     &UNMAP_IO_SPACE,
+    &SMAP_VIOLATION,
     &HARDWARE_ERROR,
     &FAULT,
     &NULL,
