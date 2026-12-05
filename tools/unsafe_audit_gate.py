@@ -2,7 +2,9 @@
 """Unsafe-code audit ratchet and structural gate for NK (`doc/UNSAFE.md`).
 
 Enforces mechanical invariants in `make gate-fast`:
-  1. Per-subsystem ratchet ceilings (`tools/unsafe_ratchet.toml`).
+  1. Exact-equality per-subsystem ratchet ceilings (`tools/unsafe_ratchet.toml`),
+     separating production (`[production]` + `[subsystems.*]`) from selftest
+     (`[selftest]`), with optional base-branch monotonicity checking (`--base`).
   2. Trusted-base file manifest (`tools/unsafe_tcb.txt`): every production file
      in `kernel/` (excluding `kernel/selftest/`) and `lib/` containing `unsafe`
      or inline assembly must be listed; stale entries fail.
@@ -26,15 +28,30 @@ import argparse
 import collections
 import pathlib
 import re
+import subprocess
 import sys
 import tomllib
 
-METRICS = (
-    "unsafe_blocks",
+PROD_METRICS = (
+    "interior_unsafe_fn",
+    "unsafe_stmts",
+    "safe_fn_raw_ptr",
+    "unsafe_impl_send_sync",
+    "missing_invariants",
+    "per_the_contract_safe",
+    "per_the_contract_interior",
+    "mode_lowering",
+    "dot_body",
+    "provenance",
+    "ignored_user_params",
+    "atomics",
+)
+
+SELFTEST_METRICS = (
+    "unsafe_stmts",
     "per_the_contract",
     "provenance",
     "dot_body",
-    "mode_i8",
 )
 
 DENY_OR_FORBID_RE = re.compile(
@@ -63,7 +80,34 @@ NON_FN_TRANSMUTE_RE = re.compile(
     r"\btransmute\s*::\s*<\s*(?:GUID\s*,\s*\[\s*u8\s*;\s*16\s*\]"
     r"|Option<[^>]+>\s*,\s*\*(?:const|mut)\s+c_void)\s*>"
 )
-
+UNSAFE_SEND_SYNC_RE = re.compile(
+    r"\bunsafe\s+impl\b[^{]*\b(?:Send|Sync)\s+for\b", re.DOTALL
+)
+IMPL_FOR_TYPE_RE = re.compile(
+    r"(?m)^[ \t]*impl(?:<[^>{]*>)?\s+(?P<ty>[A-Z][A-Za-z0-9_]*)\b"
+)
+UNSAFE_CTOR_RE = re.compile(
+    r"\bunsafe\s+(?:const\s+)?fn\s+(?:new|from_raw[a-zA-Z0-9_]*)\b"
+)
+TYPE_DEF_RE = re.compile(
+    r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum)\s+(?P<name>[A-Z][A-Za-z0-9_]*)\b"
+)
+PUB_FIELD_RE = re.compile(r"(?m)^\s*pub(?:\([^)]*\))?\s+[a-zA-Z_][a-zA-Z0-9_]*\s*:")
+PUB_TUPLE_FIELD_RE = re.compile(r"\bpub(?:\([^)]*\))?\s+(?!struct\b|enum\b|fn\b)")
+MODE_LOWERING_RE = re.compile(
+    r"(?:\.(?:raw_mode|handle_mode)\s*\(\s*\)"
+    r"|\bMode::Kernel\b"
+    r"|\b[a-zA-Z_]*mode[a-zA-Z0-9_]*\s*:\s*i8\b)"
+)
+IGNORED_USER_PARAM_RE = re.compile(
+    r"\b_[a-zA-Z0-9_]+\s*:\s*(?:User[A-Za-z0-9_]*|Unsupported)\b"
+)
+ATOMIC_DECL_RE = re.compile(
+    r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:static\s+)?[a-zA-Z_][a-zA-Z0-9_]*\s*:\s*"
+    r"(?:(?:core::sync::atomic|atomic)::)?Atomic(?:Bool|U8|I8|U16|I16|U32|I32|U64|I64|Usize|Isize|Ptr)\b"
+)
+PER_CONTRACT_RE = re.compile(r"per the contract", re.IGNORECASE)
+PROVENANCE_RE = re.compile(r"\b(?:expose|with_exposed|without)_provenance(?:_mut)?\b")
 
 _COMMENT_OR_STRING_RE = re.compile(
     r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\[^'\n]{1,6}|[^'\\\n])'",
@@ -132,7 +176,6 @@ def _strip_nested_block_comments(src: str) -> str:
 def strip_comments(src: str) -> str:
     """Remove Rust line and block comments while preserving strings and newlines."""
     if "/*" in src and src.count("/*") > 1:
-        # Handle potential nested block comments accurately.
         src = _strip_nested_block_comments(src)
 
     def _rep(m: re.Match[str]) -> str:
@@ -172,15 +215,13 @@ def match_delim(s: str, pos: int, open_c: str, close_c: str) -> int:
     return -1
 
 
-def mask_cfg_test_items(raw: str, code: str) -> str:
-    """Replace `#[cfg(feature = "selftest")]` / `#[cfg(test)]` items with spaces."""
-    # Use comment-stripped text (keeping strings so cfg attr values stay intact).
+def find_cfg_test_spans(raw: str, code: str) -> list[tuple[int, int]]:
+    """Return `(start, end)` spans of `#[cfg(feature = "selftest")]` / `#[cfg(test)]` items."""
     no_comments = strip_comments(raw)
     cfg_re = re.compile(r'#\[cfg\(\s*(?:feature\s*=\s*"selftest"|test)\s*\)\]')
-    chars = list(code)
+    spans: list[tuple[int, int]] = []
     for m in cfg_re.finditer(no_comments):
         i = m.end()
-        # Skip subsequent attributes and whitespace before the annotated item.
         while i < len(no_comments):
             while i < len(no_comments) and no_comments[i].isspace():
                 i += 1
@@ -191,7 +232,6 @@ def mask_cfg_test_items(raw: str, code: str) -> str:
                 i = end_attr + 1
             else:
                 break
-        # Find the item's terminating `;` or balanced `{ ... }`.
         brace = -1
         semi = -1
         j = i
@@ -212,10 +252,25 @@ def mask_cfg_test_items(raw: str, code: str) -> str:
             end = semi
         else:
             continue
-        for k in range(m.start(), end + 1):
+        spans.append((m.start(), end + 1))
+    return spans
+
+
+def mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    """Replace `spans` in `text` with spaces while preserving line numbers."""
+    if not spans:
+        return text
+    chars = list(text)
+    for start, end in spans:
+        for k in range(start, min(end, len(chars))):
             if chars[k] != "\n":
                 chars[k] = " "
     return "".join(chars)
+
+
+def mask_cfg_test_items(raw: str, code: str) -> str:
+    """Replace `#[cfg(feature = "selftest")]` / `#[cfg(test)]` items with spaces."""
+    return mask_spans(code, find_cfg_test_spans(raw, code))
 
 
 def split_params(args: str) -> list[tuple[str, str]]:
@@ -266,6 +321,107 @@ def extract_unsafe_blocks(body: str) -> list[str]:
     return blocks
 
 
+def count_unsafe_stmts(code: str) -> int:
+    """Count statements inside top-level `unsafe { ... }` blocks (block-merge invariant)."""
+    total = 0
+    for blk in extract_unsafe_blocks(code):
+        inner = blk[1:-1].strip()
+        if not inner:
+            continue
+        semis = inner.count(";")
+        # A block ending with a tail expression (not ending in `;` or `}`) adds one statement.
+        tail = 0 if inner.endswith((";", "}")) else 1
+        total += max(1, semis + tail)
+    return total
+
+
+def iter_fn_defs(code: str):
+    """Yield `(match, args_str, body_start, body_end)` for every fn definition in `code`."""
+    for m in FN_HEAD_RE.finditer(code):
+        idx = m.end()
+        while idx < len(code) and code[idx].isspace():
+            idx += 1
+        if idx < len(code) and code[idx] == "<":
+            idx = match_delim(code, idx, "<", ">")
+            if idx == -1:
+                continue
+            idx += 1
+        while idx < len(code) and code[idx].isspace():
+            idx += 1
+        if idx >= len(code) or code[idx] != "(":
+            continue
+        arg_end = match_delim(code, idx, "(", ")")
+        if arg_end == -1:
+            continue
+        args = code[idx + 1 : arg_end]
+        brace = -1
+        for j in range(arg_end + 1, len(code)):
+            ch = code[j]
+            if ch == ";":
+                break
+            if ch == "{":
+                brace = j
+                break
+        if brace == -1:
+            continue
+        body_end = match_delim(code, brace, "{", "}")
+        if body_end == -1:
+            continue
+        yield m, args, brace, body_end
+
+
+def count_missing_invariants(raw: str, code: str) -> int:
+    """Count types with `unsafe fn new`/`from_raw*` lacking `# Invariants` or with `pub` fields."""
+    unsafe_ctor_types: set[str] = set()
+    for m in IMPL_FOR_TYPE_RE.finditer(code):
+        brace = code.find("{", m.end())
+        if brace == -1:
+            continue
+        end = match_delim(code, brace, "{", "}")
+        if end == -1:
+            continue
+        if UNSAFE_CTOR_RE.search(code[brace : end + 1]):
+            unsafe_ctor_types.add(m.group("ty"))
+    if not unsafe_ctor_types:
+        return 0
+
+    raw_lines = raw.splitlines()
+    missing = 0
+    for m in TYPE_DEF_RE.finditer(code):
+        name = m.group("name")
+        if name not in unsafe_ctor_types:
+            continue
+        # Inspect doc comments immediately above the type definition.
+        lineno = code[: m.start()].count("\n")
+        doc_lines: list[str] = []
+        k = lineno - 1
+        while k >= 0:
+            s = raw_lines[k].strip()
+            if s.startswith("///") or s.startswith("#[") or s == "":
+                if s.startswith("///"):
+                    doc_lines.append(s)
+                k -= 1
+            else:
+                break
+        has_invariants = any("# Invariants" in d for d in doc_lines)
+        # Check for `pub` fields inside the type definition.
+        has_pub_field = False
+        idx = m.end()
+        while idx < len(code) and code[idx] not in "{(;":
+            idx += 1
+        if idx < len(code) and code[idx] == "{":
+            end = match_delim(code, idx, "{", "}")
+            if end != -1 and PUB_FIELD_RE.search(code[idx : end + 1]):
+                has_pub_field = True
+        elif idx < len(code) and code[idx] == "(":
+            end = match_delim(code, idx, "(", ")")
+            if end != -1 and PUB_TUPLE_FIELD_RE.search(code[idx + 1 : end]):
+                has_pub_field = True
+        if not has_invariants or has_pub_field:
+            missing += 1
+    return missing
+
+
 def subsystem_of(rel_path: pathlib.Path) -> str:
     """Return subsystem bucket under `kernel/` (e.g. `mm`, `ke`, or `root`)."""
     parts = rel_path.parts
@@ -274,48 +430,92 @@ def subsystem_of(rel_path: pathlib.Path) -> str:
     return "root"
 
 
-def measure_metrics(repo: pathlib.Path) -> dict[str, dict[str, int]]:
-    """Measure ratchet metrics per subsystem under `kernel/`."""
-    counts: dict[str, collections.Counter[str]] = collections.defaultdict(
+def measure_metrics(
+    repo: pathlib.Path,
+) -> tuple[dict[str, dict[str, int]], dict[str, int]]:
+    """Measure production metrics per subsystem and selftest metrics separately."""
+    prod_counts: dict[str, collections.Counter[str]] = collections.defaultdict(
         collections.Counter
     )
+    selftest_counts: collections.Counter[str] = collections.Counter()
     kernel_dir = repo / "kernel"
     if not kernel_dir.exists():
-        return {}
+        return {}, {k: 0 for k in SELFTEST_METRICS}
+
     for path in sorted(kernel_dir.rglob("*.rs")):
         rel = path.relative_to(repo)
         sub = subsystem_of(rel)
-        txt = path.read_text(encoding="utf-8")
-        counts[sub]["unsafe_blocks"] += len(re.findall(r"\bunsafe\s*\{", txt))
-        counts[sub]["per_the_contract"] += len(
-            re.findall(r"per the contract", txt, re.IGNORECASE)
-        )
-        counts[sub]["provenance"] += len(
-            re.findall(r"(?:expose|with_exposed)_provenance", txt)
-        )
-        counts[sub]["dot_body"] += len(re.findall(r"\.body\(\)", txt))
-        counts[sub]["mode_i8"] += len(re.findall(r"\bmode\s*:\s*i8\b", txt))
-    return {sub: {m: counts[sub][m] for m in METRICS} for sub in sorted(counts)}
+        raw = path.read_text(encoding="utf-8")
+        full_code = strip_comments_and_strings(raw)
+
+        if sub == "selftest":
+            selftest_counts["unsafe_stmts"] += count_unsafe_stmts(full_code)
+            selftest_counts["per_the_contract"] += len(PER_CONTRACT_RE.findall(raw))
+            selftest_counts["provenance"] += len(PROVENANCE_RE.findall(full_code))
+            selftest_counts["dot_body"] += len(re.findall(r"\.body\(\)", full_code))
+            continue
+
+        spans = find_cfg_test_spans(raw, full_code)
+        code = mask_spans(full_code, spans)
+        prod_raw = mask_spans(raw, spans)
+
+        c = prod_counts[sub]
+        c["unsafe_stmts"] += count_unsafe_stmts(code)
+        c["unsafe_impl_send_sync"] += len(UNSAFE_SEND_SYNC_RE.findall(code))
+        c["missing_invariants"] += count_missing_invariants(prod_raw, code)
+        c["mode_lowering"] += len(MODE_LOWERING_RE.findall(code))
+        c["dot_body"] += len(re.findall(r"\.body\(\)", code))
+        c["provenance"] += len(PROVENANCE_RE.findall(code))
+        c["ignored_user_params"] += len(IGNORED_USER_PARAM_RE.findall(code))
+        c["atomics"] += len(ATOMIC_DECL_RE.findall(code))
+
+        # Per-function metrics (interior_unsafe_fn, safe_fn_raw_ptr, per_the_contract_*).
+        for m, args, brace, body_end in iter_fn_defs(code):
+            is_unsafe = bool(m.group("unsafe"))
+            is_extern = bool(m.group("extern"))
+            if is_unsafe and not is_extern:
+                c["interior_unsafe_fn"] += 1
+            if not is_unsafe:
+                for _pname, ty in split_params(args):
+                    if RAW_PTR_TYPE_RE.search(ty):
+                        c["safe_fn_raw_ptr"] += 1
+                        break
+            raw_body = prod_raw[brace : body_end + 1]
+            ptc = len(PER_CONTRACT_RE.findall(raw_body))
+            if ptc:
+                if not is_unsafe:
+                    c["per_the_contract_safe"] += ptc
+                if not is_extern:
+                    c["per_the_contract_interior"] += ptc
+
+    prod_out = {
+        sub: {m: prod_counts[sub][m] for m in PROD_METRICS}
+        for sub in sorted(prod_counts)
+    }
+    st_out = {m: selftest_counts[m] for m in SELFTEST_METRICS}
+    return prod_out, st_out
 
 
 def check_ratchet(
-    measured: dict[str, dict[str, int]], ratchet: dict
+    prod_measured: dict[str, dict[str, int]],
+    selftest_measured: dict[str, int],
+    ratchet: dict,
 ) -> tuple[list[str], list[str]]:
-    """Compare measured counts against `tools/unsafe_ratchet.toml` ceilings."""
+    """Require exact equality (`measured == ceiling`) against `tools/unsafe_ratchet.toml`."""
     errors: list[str] = []
     notes: list[str] = []
     subsystems = ratchet.get("subsystems", {})
 
-    for sub, m in sorted(measured.items()):
+    for sub, m in sorted(prod_measured.items()):
         if sub not in subsystems:
-            if any(m[k] > 0 for k in METRICS):
+            if any(m[k] > 0 for k in PROD_METRICS):
                 errors.append(
                     f"ratchet: new kernel subsystem `{sub}` has non-zero unsafe metrics "
                     f"{m}; register it in tools/unsafe_ratchet.toml"
                 )
             continue
         ceil = subsystems[sub]
-        for k in METRICS:
+        for k in PROD_METRICS:
             cur = m[k]
             limit = int(ceil.get(k, 0))
             if cur > limit:
@@ -323,20 +523,96 @@ def check_ratchet(
                     f"ratchet: kernel/{sub} `{k}` increased from ceiling {limit} to {cur}"
                 )
             elif cur < limit:
-                notes.append(
-                    f"ratchet: kernel/{sub} `{k}` improved ({cur} < ceiling {limit})"
+                errors.append(
+                    f"ratchet: kernel/{sub} `{k}` improved ({cur} < ceiling {limit}); "
+                    "tighten tools/unsafe_ratchet.toml (`python3 tools/unsafe_audit_gate.py --write-ratchet`)"
                 )
 
-    total_ceil = ratchet.get("total", {})
-    if total_ceil:
-        for k in METRICS:
-            cur = sum(m[k] for m in measured.values())
-            limit = int(total_ceil.get(k, 0))
+    for sub in sorted(set(subsystems) - set(prod_measured)):
+        errors.append(
+            f"ratchet: stale subsystem `{sub}` in tools/unsafe_ratchet.toml"
+        )
+
+    prod_ceil = ratchet.get("production", {})
+    if prod_ceil:
+        for k in PROD_METRICS:
+            cur = sum(m[k] for m in prod_measured.values())
+            limit = int(prod_ceil.get(k, 0))
             if cur > limit:
                 errors.append(
-                    f"ratchet: total `{k}` increased from ceiling {limit} to {cur}"
+                    f"ratchet: production `{k}` increased from ceiling {limit} to {cur}"
                 )
+            elif cur < limit:
+                errors.append(
+                    f"ratchet: production `{k}` improved ({cur} < ceiling {limit}); "
+                    "tighten tools/unsafe_ratchet.toml (`python3 tools/unsafe_audit_gate.py --write-ratchet`)"
+                )
+
+    st_ceil = ratchet.get("selftest", {})
+    if st_ceil:
+        for k in SELFTEST_METRICS:
+            cur = selftest_measured.get(k, 0)
+            limit = int(st_ceil.get(k, 0))
+            if cur > limit:
+                errors.append(
+                    f"ratchet: selftest `{k}` increased from ceiling {limit} to {cur}"
+                )
+            elif cur < limit:
+                errors.append(
+                    f"ratchet: selftest `{k}` improved ({cur} < ceiling {limit}); "
+                    "tighten tools/unsafe_ratchet.toml (`python3 tools/unsafe_audit_gate.py --write-ratchet`)"
+                )
+
     return errors, notes
+
+
+def check_ratchet_vs_base(
+    head_ratchet: dict,
+    base_ratchet: dict,
+    head_tcb: set[str] | None = None,
+    base_tcb: set[str] | None = None,
+) -> list[str]:
+    """Ensure no ceiling or allowlist grew relative to `base`."""
+    errors: list[str] = []
+    # Production & selftest totals (only compare keys present in both schemas).
+    for section in ("production", "selftest"):
+        hc = head_ratchet.get(section, {})
+        bc = base_ratchet.get(section, {})
+        for k in sorted(set(hc) & set(bc)):
+            if int(hc[k]) > int(bc[k]):
+                errors.append(
+                    f"ratchet-base: `{section}.{k}` ceiling raised from {bc[k]} to {hc[k]}"
+                )
+    h_subs = head_ratchet.get("subsystems", {})
+    b_subs = base_ratchet.get("subsystems", {})
+    for sub in sorted(set(h_subs) & set(b_subs)):
+        for k in sorted(set(h_subs[sub]) & set(b_subs[sub])):
+            if int(h_subs[sub][k]) > int(b_subs[sub][k]):
+                errors.append(
+                    f"ratchet-base: `subsystems.{sub}.{k}` ceiling raised from "
+                    f"{b_subs[sub][k]} to {h_subs[sub][k]}"
+                )
+    for list_key in ("s1_allowlist", "transmute_allowlist"):
+        if list_key in head_ratchet and list_key in base_ratchet:
+            added = set(head_ratchet[list_key]) - set(base_ratchet[list_key])
+            for item in sorted(added):
+                errors.append(
+                    f"ratchet-base: `{list_key}` added `{item}` over base"
+                )
+    if head_tcb is not None and base_tcb is not None:
+        for item in sorted(head_tcb - base_tcb):
+            errors.append(f"ratchet-base: `unsafe_tcb.txt` added `{item}` over base")
+    return errors
+
+
+def _git_show(repo: pathlib.Path, ref: str, rel: str) -> str | None:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "show", f"{ref}:{rel}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout if proc.returncode == 0 else None
 
 
 def parent_covers_deny(repo: pathlib.Path, rel: pathlib.Path) -> bool:
@@ -402,15 +678,19 @@ def find_tcb_files(repo: pathlib.Path) -> set[str]:
     return found
 
 
-def load_tcb_manifest(tcb_path: pathlib.Path) -> set[str]:
-    """Load file paths from `tools/unsafe_tcb.txt` (ignoring blank lines and `#` comments)."""
+def load_tcb_manifest_text(text: str) -> set[str]:
     entries: set[str] = set()
-    for raw in tcb_path.read_text(encoding="utf-8").splitlines():
+    for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         entries.add(line)
     return entries
+
+
+def load_tcb_manifest(tcb_path: pathlib.Path) -> set[str]:
+    """Load file paths from `tools/unsafe_tcb.txt` (ignoring blank lines and `#` comments)."""
+    return load_tcb_manifest_text(tcb_path.read_text(encoding="utf-8"))
 
 
 def check_tcb_manifest(repo: pathlib.Path, tcb_path: pathlib.Path) -> list[str]:
@@ -448,8 +728,6 @@ def check_zero_unsafe_deny(repo: pathlib.Path) -> list[str]:
                 continue
             if parent_covers_deny(repo, rel):
                 continue
-            # Parent `mod.rs` / `lib.rs` / `list.rs` declaring child modules that contain
-            # `unsafe` cannot carry `#![deny(unsafe_code)]` without propagating it.
             if EXT_SUBMOD_RE.search(code):
                 continue
             errors.append(
@@ -495,8 +773,6 @@ def find_transmute_fn_sites(repo: pathlib.Path) -> set[str]:
         raw = path.read_text(encoding="utf-8")
         code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
         for m in TRANSMUTE_RE.finditer(code):
-            # Walk back/forward to the enclosing statement boundaries (`;`, `{`, `}`)
-            # while ignoring `;` inside `[T; N]` array types.
             start = m.start()
             bdepth = 0
             while start > 0:
@@ -522,8 +798,6 @@ def find_transmute_fn_sites(repo: pathlib.Path) -> set[str]:
             stmt = code[start:end]
             if NON_FN_TRANSMUTE_RE.search(stmt):
                 continue
-            # Identify the enclosing function name so the allowlist stays stable
-            # across line-number edits.
             fn_name = "<module>"
             for fm in FN_HEAD_RE.finditer(code, 0, m.start()):
                 fn_name = fm.group("name")
@@ -561,39 +835,10 @@ def find_s1_candidates(repo: pathlib.Path) -> set[str]:
             continue
         raw = path.read_text(encoding="utf-8")
         code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
-        for m in FN_HEAD_RE.finditer(code):
+        for m, args, brace, body_end in iter_fn_defs(code):
             if m.group("unsafe"):
                 continue
             fn_name = m.group("name")
-            idx = m.end()
-            while idx < len(code) and code[idx].isspace():
-                idx += 1
-            if idx < len(code) and code[idx] == "<":
-                idx = match_delim(code, idx, "<", ">")
-                if idx == -1:
-                    continue
-                idx += 1
-            while idx < len(code) and code[idx].isspace():
-                idx += 1
-            if idx >= len(code) or code[idx] != "(":
-                continue
-            arg_end = match_delim(code, idx, "(", ")")
-            if arg_end == -1:
-                continue
-            args = code[idx + 1 : arg_end]
-            brace = -1
-            for j in range(arg_end + 1, len(code)):
-                ch = code[j]
-                if ch == ";":
-                    break
-                if ch == "{":
-                    brace = j
-                    break
-            if brace == -1:
-                continue
-            body_end = match_delim(code, brace, "{", "}")
-            if body_end == -1:
-                continue
             body = code[brace : body_end + 1]
             ublocks = extract_unsafe_blocks(body)
             if not ublocks:
@@ -603,7 +848,6 @@ def find_s1_candidates(repo: pathlib.Path) -> set[str]:
                 if name.startswith("_"):
                     continue
                 if RAW_PTR_TYPE_RE.search(ty):
-                    # Strip pure key-only operations (`p.addr()`, `p.is_null()`, `p as usize`).
                     cleaned = re.sub(
                         rf"\b{re.escape(name)}\s*\.\s*(?:addr|is_null)\s*\(\s*\)",
                         "",
@@ -656,14 +900,15 @@ def format_tcb_manifest(tcb_files: set[str]) -> str:
 
 
 def format_ratchet_toml(
-    measured: dict[str, dict[str, int]],
+    prod_measured: dict[str, dict[str, int]],
+    selftest_measured: dict[str, int],
     s1_items: set[str],
     transmute_items: set[str],
 ) -> str:
     """Render `tools/unsafe_ratchet.toml` from current measurements."""
     lines = [
-        "# Ratchet ceilings for `tools/unsafe_audit_gate.py` (doc/UNSAFE.md).",
-        "# Counts may only stay flat or decrease; regenerate only to tighten ceilings.",
+        "# Exact-equality ratchet ceilings for `tools/unsafe_audit_gate.py` (doc/UNSAFE.md).",
+        "# Production and selftest are tracked separately; regenerate only to tighten ceilings.",
         "",
         "s1_allowlist = [",
     ]
@@ -676,13 +921,17 @@ def format_ratchet_toml(
         lines.append(f'    "{item}",')
     lines.append("]")
     lines.append("")
-    lines.append("[total]")
-    for k in METRICS:
-        lines.append(f"{k} = {sum(m[k] for m in measured.values())}")
+    lines.append("[production]")
+    for k in PROD_METRICS:
+        lines.append(f"{k} = {sum(m[k] for m in prod_measured.values())}")
     lines.append("")
-    for sub, m in sorted(measured.items()):
+    lines.append("[selftest]")
+    for k in SELFTEST_METRICS:
+        lines.append(f"{k} = {selftest_measured.get(k, 0)}")
+    lines.append("")
+    for sub, m in sorted(prod_measured.items()):
         lines.append(f"[subsystems.{sub}]")
-        for k in METRICS:
+        for k in PROD_METRICS:
             lines.append(f"{k} = {m[k]}")
         lines.append("")
     return "\n".join(lines)
@@ -692,21 +941,37 @@ def run_all_checks(
     repo: pathlib.Path,
     ratchet_path: pathlib.Path,
     tcb_path: pathlib.Path | None = None,
+    base_ref: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Run all unsafe-audit checks against `repo`."""
     ratchet = tomllib.loads(ratchet_path.read_text(encoding="utf-8"))
-    measured = measure_metrics(repo)
+    prod_measured, selftest_measured = measure_metrics(repo)
     errors: list[str] = []
     notes: list[str] = []
 
-    r_err, r_notes = check_ratchet(measured, ratchet)
+    r_err, r_notes = check_ratchet(prod_measured, selftest_measured, ratchet)
     errors.extend(r_err)
     notes.extend(r_notes)
     tcb_file = tcb_path or (repo / "tools" / "unsafe_tcb.txt")
+    head_tcb: set[str] | None = None
     if tcb_file.exists():
+        head_tcb = load_tcb_manifest(tcb_file)
         errors.extend(check_tcb_manifest(repo, tcb_file))
     else:
         errors.append(f"tcb-manifest: missing `{tcb_file.as_posix()}`")
+    if base_ref:
+        base_toml_txt = _git_show(repo, base_ref, "tools/unsafe_ratchet.toml")
+        base_tcb_txt = _git_show(repo, base_ref, "tools/unsafe_tcb.txt")
+        if base_toml_txt is not None:
+            base_ratchet = tomllib.loads(base_toml_txt)
+            base_tcb = (
+                load_tcb_manifest_text(base_tcb_txt)
+                if base_tcb_txt is not None
+                else None
+            )
+            errors.extend(
+                check_ratchet_vs_base(ratchet, base_ratchet, head_tcb, base_tcb)
+            )
     errors.extend(check_zero_unsafe_deny(repo))
     errors.extend(check_cfg_target_arch(repo))
     errors.extend(check_transmute_extern_fn(repo, ratchet))
@@ -735,32 +1000,58 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to unsafe_tcb.txt",
     )
     parser.add_argument(
+        "--base",
+        default=None,
+        help="Optional git ref; fail if any ceiling or allowlist grew over base",
+    )
+    parser.add_argument(
         "--print-ratchet",
         action="store_true",
         help="Print current metrics as TOML to stdout and exit",
+    )
+    parser.add_argument(
+        "--write-ratchet",
+        action="store_true",
+        help="Overwrite tools/unsafe_ratchet.toml with current exact metrics",
     )
     parser.add_argument(
         "--print-tcb",
         action="store_true",
         help="Print current TCB file manifest to stdout and exit",
     )
+    parser.add_argument(
+        "--write-tcb",
+        action="store_true",
+        help="Overwrite tools/unsafe_tcb.txt with current TCB manifest",
+    )
     args = parser.parse_args(argv)
     repo = args.repo.resolve()
     ratchet_path = args.ratchet or (repo / "tools" / "unsafe_ratchet.toml")
     tcb_path = args.tcb or (repo / "tools" / "unsafe_tcb.txt")
 
-    if args.print_tcb:
-        sys.stdout.write(format_tcb_manifest(find_tcb_files(repo)))
-        return 0
+    if args.print_tcb or args.write_tcb:
+        rendered = format_tcb_manifest(find_tcb_files(repo))
+        if args.write_tcb:
+            tcb_path.write_text(rendered, encoding="utf-8")
+        else:
+            sys.stdout.write(rendered)
+        if not (args.print_ratchet or args.write_ratchet):
+            return 0
 
-    if args.print_ratchet:
-        measured = measure_metrics(repo)
+    if args.print_ratchet or args.write_ratchet:
+        prod_measured, selftest_measured = measure_metrics(repo)
         s1_items = find_s1_candidates(repo)
         transmute_items = find_transmute_fn_sites(repo)
-        sys.stdout.write(format_ratchet_toml(measured, s1_items, transmute_items))
+        rendered = format_ratchet_toml(
+            prod_measured, selftest_measured, s1_items, transmute_items
+        )
+        if args.write_ratchet:
+            ratchet_path.write_text(rendered, encoding="utf-8")
+        else:
+            sys.stdout.write(rendered)
         return 0
 
-    errors, notes = run_all_checks(repo, ratchet_path, tcb_path)
+    errors, notes = run_all_checks(repo, ratchet_path, tcb_path, base_ref=args.base)
     for note in notes:
         print(note)
     if errors:

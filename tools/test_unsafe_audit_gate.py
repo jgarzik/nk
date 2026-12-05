@@ -32,73 +32,93 @@ class UnsafeAuditGateTests(unittest.TestCase):
         errors, _ = gate.run_all_checks(repo, repo / "tools" / "unsafe_ratchet.toml")
         self.assertEqual(errors, [])
 
-    def test_ratchet_blocks_increase_and_notes_decrease(self) -> None:
+    def test_ratchet_enforces_exact_equality_and_separates_selftest(self) -> None:
         with scratch_dir() as tmp:
             repo = make_repo(
                 pathlib.Path(tmp),
                 {
-                    "kernel/foo/bar.rs": "pub unsafe fn f() { unsafe { let _ = 1; } }\n",
+                    "kernel/foo/bar.rs": (
+                        "pub struct Bad { pub x: usize }\n"
+                        "impl Bad { pub unsafe fn new(x: usize) -> Self { Self { x } } }\n"
+                        "pub unsafe fn inner() {\n"
+                        "    // SAFETY: per the contract.\n"
+                        "    unsafe { let _ = 1; let _ = 2; }\n"
+                        "}\n"
+                        "pub fn safe_ptc(_u: UserIn) {\n"
+                        "    // SAFETY: per the contract.\n"
+                        "    unsafe { let _ = 3; }\n"
+                        "}\n"
+                        "static CNT: AtomicU32 = AtomicU32::new(0);\n"
+                        "unsafe impl Send for Bad {}\n"
+                    ),
+                    "kernel/selftest/t.rs": "pub fn t() { unsafe { let _ = 1; } }\n",
                 },
             )
-            measured = gate.measure_metrics(repo)
-            ratchet_ok = {
-                "subsystems": {
-                    "foo": {
-                        "unsafe_blocks": 1,
-                        "per_the_contract": 0,
-                        "provenance": 0,
-                        "dot_body": 0,
-                        "mode_i8": 0,
-                    }
-                },
-                "total": {
-                    "unsafe_blocks": 1,
-                    "per_the_contract": 0,
-                    "provenance": 0,
-                    "dot_body": 0,
-                    "mode_i8": 0,
-                },
-            }
-            errors, notes = gate.check_ratchet(measured, ratchet_ok)
-            self.assertEqual(errors, [])
-            self.assertEqual(notes, [])
+            prod, st = gate.measure_metrics(repo)
+            self.assertEqual(prod["foo"]["interior_unsafe_fn"], 1)
+            self.assertEqual(prod["foo"]["unsafe_stmts"], 3)
+            self.assertEqual(prod["foo"]["unsafe_impl_send_sync"], 1)
+            self.assertEqual(prod["foo"]["missing_invariants"], 1)
+            self.assertEqual(prod["foo"]["per_the_contract_safe"], 1)
+            self.assertEqual(prod["foo"]["per_the_contract_interior"], 2)
+            self.assertEqual(prod["foo"]["ignored_user_params"], 1)
+            self.assertEqual(prod["foo"]["atomics"], 1)
+            self.assertEqual(st["unsafe_stmts"], 1)
 
-            ratchet_lower = {
-                "subsystems": {
-                    "foo": {
-                        "unsafe_blocks": 0,
-                        "per_the_contract": 0,
-                        "provenance": 0,
-                        "dot_body": 0,
-                        "mode_i8": 0,
-                    }
-                },
-                "total": {
-                    "unsafe_blocks": 0,
-                    "per_the_contract": 0,
-                    "provenance": 0,
-                    "dot_body": 0,
-                    "mode_i8": 0,
-                },
+            exact = {
+                "subsystems": {"foo": dict(prod["foo"])},
+                "production": dict(prod["foo"]),
+                "selftest": dict(st),
             }
-            errors, _ = gate.check_ratchet(measured, ratchet_lower)
+            errors, _ = gate.check_ratchet(prod, st, exact)
+            self.assertEqual(errors, [])
+
+            # Increase fails.
+            lower = {
+                "subsystems": {"foo": {**prod["foo"], "unsafe_stmts": 2}},
+                "production": {**prod["foo"], "unsafe_stmts": 2},
+                "selftest": dict(st),
+            }
+            errors, _ = gate.check_ratchet(prod, st, lower)
             self.assertEqual(len(errors), 2)
-            self.assertIn("unsafe_blocks", errors[0])
+            self.assertTrue(all("increased" in e for e in errors))
 
-            ratchet_higher = {
-                "subsystems": {
-                    "foo": {
-                        "unsafe_blocks": 2,
-                        "per_the_contract": 0,
-                        "provenance": 0,
-                        "dot_body": 0,
-                        "mode_i8": 0,
-                    }
-                },
+            # Slack (measured < ceiling) also fails so ceilings stay tight.
+            higher = {
+                "subsystems": {"foo": {**prod["foo"], "unsafe_stmts": 4}},
+                "production": {**prod["foo"], "unsafe_stmts": 4},
+                "selftest": dict(st),
             }
-            errors, notes = gate.check_ratchet(measured, ratchet_higher)
-            self.assertEqual(errors, [])
-            self.assertEqual(len(notes), 1)
+            errors, _ = gate.check_ratchet(prod, st, higher)
+            self.assertEqual(len(errors), 2)
+            self.assertTrue(all("improved" in e for e in errors))
+
+    def test_ratchet_vs_base_blocks_ceiling_raise_and_allowlist_growth(self) -> None:
+        base = {
+            "production": {"unsafe_stmts": 10},
+            "selftest": {"unsafe_stmts": 5},
+            "subsystems": {"foo": {"unsafe_stmts": 10}},
+            "s1_allowlist": ["kernel/foo/a.rs::f"],
+            "transmute_allowlist": [],
+        }
+        head = {
+            "production": {"unsafe_stmts": 11},
+            "selftest": {"unsafe_stmts": 5},
+            "subsystems": {"foo": {"unsafe_stmts": 11}},
+            "s1_allowlist": ["kernel/foo/a.rs::f", "kernel/foo/b.rs::g"],
+            "transmute_allowlist": [],
+        }
+        errors = gate.check_ratchet_vs_base(
+            head,
+            base,
+            head_tcb={"kernel/foo/a.rs", "kernel/foo/new.rs"},
+            base_tcb={"kernel/foo/a.rs"},
+        )
+        self.assertEqual(len(errors), 4)
+        self.assertTrue(any("production.unsafe_stmts" in e for e in errors))
+        self.assertTrue(any("subsystems.foo.unsafe_stmts" in e for e in errors))
+        self.assertTrue(any("kernel/foo/b.rs::g" in e for e in errors))
+        self.assertTrue(any("kernel/foo/new.rs" in e for e in errors))
 
     def test_zero_unsafe_requires_deny(self) -> None:
         with scratch_dir() as tmp:
