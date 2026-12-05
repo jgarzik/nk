@@ -35,9 +35,10 @@ flowchart TD
 - **Zero-frame gap on raised exceptions:** `ExRaiseStatus`, `ProbeForRead`, `ProbeForWrite`, and `MmProbeAndLockPages` enter through an assembly stub that captures the *caller's* `CONTEXT` as it will look on return, so the exception starts directly in the driver's frame with no NK frame in between (and cannot be continued). Processor faults capture a full continuable `CONTEXT`.
 - **Fast-path kernel copies (`mm::user::copy`):** NK's own reads/writes of untrusted user buffers use a single assembly fixup routine; faults jump directly to its error exit without touching SEH or unwinding.
 - **No Rust destructors across driver unwinds (`ke::seh::call`):** Unwinding discards intermediate NK Rust frames without running `Drop`. Three strict invariants make this memory- and lock-safe:
-  1. Every call from NK into a driver goes through `ke::seh::call` — an assembly frame carrying NK's own language handler and a caller-supplied `Guard`.
-  2. No NK frame between `ke::seh::call` and a driver beneath it holds any RAII lock guard, IRQL change, critical region, or object reference that is not recorded in a `Guard`.
+  1. Every call from NK into a driver wraps the callback in `DriverFn` and enters through `ke::seh::call` — an assembly frame carrying NK's own language handler and a caller-supplied `Guard`.
+  2. Every `#[must_use]` kernel guard increments the per-thread `live_guards` counter (or per-CPU `spin_guard_depth`) on acquisition and decrements it on drop; `seh::call` with `Guard::Nothing` asserts `live_guards == unwind_covered` and `spin_guard_depth == spin_guard_covered`. Any `Drop` value (`ObRef`, `Vec`, lock guard, stack `KEVENT`, `OpenPacketGuard`) that must stay live across a driver call is wrapped in `ke::seh::drop_on_unwind` so an SEH unwind runs its real `Drop`.
   3. Unwind coverage (`make unwind-check` / `unwind-check-arm`) guarantees every non-leaf kernel symbol has a valid `.pdata` entry so walks never guess.
+- **Deferred non-local transfers:** `NtCallbackReturn` records `pending_cb_return` and returns through Rust to the assembly boundary (`nk_syscall_entry` / `nk_trap_common` disposition 2); `NtTerminateProcess` / `NtTerminateThread` defer via `request_terminate` and exit at `syscall_dispatch` / `finish_user_trap_exit`. `thread::exit` bugchecks `0x139` (`KERNEL_SECURITY_CHECK_FAILURE`) if any live guards, spin guards, passive ranks, APC IRQL guards, or callback frames remain held.
 
 ### `ke::seh::call` Guard Taxonomy
 

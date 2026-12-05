@@ -102,6 +102,24 @@ ISR vector-chain walking cannot take the `DISPATCH_LEVEL` `InterruptConnect` spi
 
 ---
 
+## Atomics Rule
+
+An `Atomic*` field or static is a deliberate concurrency decision, not a default substitute for locking. Every `Atomic*` belongs to one of four categories:
+
+- **`abi`:** a driver binary performs an interlocked or unsynchronised access on that word (naming the WDK macro or export).
+- **`lock`:** the word implements a lock, reference count, or rundown primitive.
+- **`protocol`:** a written lock-free publication or handoff protocol with explicit lifetime protection.
+- **`stat`:** a counter or diagnostic value whose staleness is harmless.
+
+Anything else is not an atomic: boot-initialized values are set-once state, CPU/thread-affine state is owner-checked, and lock-guarded state lives inside its lock (or uses a lock-guarded cell).
+
+**Memory-ordering rule:**
+- Use `Relaxed` for accesses guarded by a lock (naming the lock) or harmless `stat` counters.
+- Use `Release`/`Acquire` for publication or handoff (naming the pairing reader/writer).
+- Use `SeqCst` only for a store-load ordering pair (naming the partner fence/operation).
+
+---
+
 ## Driver-Owned Locks
 
 Drivers use Windows' unranked lock primitives directly in driver memory (`KSPIN_LOCK`, queued spin locks, `EX_SPIN_LOCK`, `KINTERRUPT.ActualLock`, `IoAcquireCancelSpinLock`, `KDEVICE_QUEUE.Lock`, `EX_PUSH_LOCK`, `ERESOURCE`, fast/guarded mutexes).
