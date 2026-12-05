@@ -52,43 +52,44 @@ pub(super) fn lock_firmware() -> crate::ex::pushlock::WriteGuard<'static, ()> {
 /// restores `SYSTEM_CR3` / `LOW_ROOT` instead of a user address space)
 /// and pinned to the boot processor (CPU 0) with FPU/SIMD state preserved.
 fn call<R>(service: impl FnOnce() -> R) -> R {
+    struct BspAffinityGuard(Option<GROUP_AFFINITY>);
+
+    impl Drop for BspAffinityGuard {
+        fn drop(&mut self) {
+            if let Some(mut prev) = self.0.take() {
+                // SAFETY: balances `KeSetSystemGroupAffinityThread` below.
+                unsafe {
+                    crate::ke::thread::KeRevertToUserGroupAffinityThread(&raw mut prev);
+                }
+            }
+        }
+    }
+
     crate::ke::irql::expect_passive("UEFI runtime variable service");
-    let _one_at_a_time = FIRMWARE.lock();
-    let mut bsp = GROUP_AFFINITY {
-        Mask: 1,
-        Group: 0,
-        Reserved: [0; 3],
-    };
-    let mut prev = GROUP_AFFINITY {
-        Mask: 0,
-        Group: 0,
-        Reserved: [0; 3],
-    };
-    let pinned = !crate::ke::pcr::current_thread().is_null();
-    if pinned {
+    let one_at_a_time = FIRMWARE.lock();
+    let pinned = if !crate::ke::pcr::current_thread().is_null() {
+        let mut bsp = GROUP_AFFINITY {
+            Mask: 1,
+            Group: 0,
+            Reserved: [0; 3],
+        };
+        let mut prev = GROUP_AFFINITY {
+            Mask: 0,
+            Group: 0,
+            Reserved: [0; 3],
+        };
         // SAFETY: local `GROUP_AFFINITY` structs at `PASSIVE_LEVEL`.
         unsafe {
             crate::ke::thread::KeSetSystemGroupAffinityThread(&raw mut bsp, &raw mut prev);
         }
-    }
-    let sys = crate::ps::process::system();
-    let need_attach =
-        pinned && !sys.is_null() && crate::ps::process::PsGetCurrentProcess() != sys.cast();
-    let result = if need_attach {
-        // SAFETY: `sys` (`PsInitialSystemProcess`) is live forever; attaching
-        // ensures `KTHREAD.ApcState.Process` has `SYSTEM_CR3`/`LOW_ROOT` across
-        // any timer/IRQ preemption while executing UEFI runtime firmware.
-        unsafe { crate::ps::process::with_attached_process_ptr(sys, || firmware_call(service)) }
+        BspAffinityGuard(Some(prev))
     } else {
-        firmware_call(service)
+        BspAffinityGuard(None)
     };
-    if pinned {
-        // SAFETY: balances `KeSetSystemGroupAffinityThread` above.
-        unsafe {
-            crate::ke::thread::KeRevertToUserGroupAffinityThread(&raw mut prev);
-        }
-    }
-    result
+    // Wrap `FIRMWARE` and BSP affinity in `drop_on_unwind` so `firmware_call`'s
+    // `with_attached_process_ptr` (`seh::with_undo`) sees zero uncovered thread
+    // guards and both release cleanly if an SEH exception unwinds.
+    crate::ke::seh::drop_on_unwind((pinned, one_at_a_time), |_| firmware_call(service))
 }
 
 /// The name at `name`, as the HAL passes it to firmware: copied, and

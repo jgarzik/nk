@@ -171,14 +171,20 @@ fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
 /// `ResetSystem` returns, and finally halting.
 pub fn power_off_or_halt() -> ! {
     if let Some(reset) = runtime_services().reset_system {
-        let _fw_guard = (crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
-            && !crate::ke::pcr::current_thread().is_null())
-        .then(variables::lock_firmware);
-        firmware_call(|| {
-            // SAFETY: `reset` is the firmware's `ResetSystem` service, and
-            // `EfiResetShutdown` takes no pointer arguments.
-            unsafe { reset(RESET_SHUTDOWN, 0, 0, core::ptr::null()) }
-        });
+        let do_reset = || {
+            firmware_call(|| {
+                // SAFETY: `reset` is the firmware's `ResetSystem` service, and
+                // `EfiResetShutdown` takes no pointer arguments.
+                unsafe { reset(RESET_SHUTDOWN, 0, 0, core::ptr::null()) }
+            });
+        };
+        if crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
+            && !crate::ke::pcr::current_thread().is_null()
+        {
+            crate::ke::seh::drop_on_unwind(variables::lock_firmware(), |_| do_reset());
+        } else {
+            do_reset();
+        }
     }
     acpi_pm1_power_off();
     crate::kd::halt()
@@ -233,14 +239,20 @@ pub fn reboot_or_halt() -> ! {
 
 fn reset_or_halt(kind: u32) -> ! {
     if let Some(reset) = runtime_services().reset_system {
-        let _fw_guard = (crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
-            && !crate::ke::pcr::current_thread().is_null())
-        .then(variables::lock_firmware);
-        firmware_call(|| {
-            // SAFETY: `reset` is the firmware's `ResetSystem` service, and
-            // cold reset / shutdown take no pointer arguments.
-            unsafe { reset(kind, 0, 0, core::ptr::null()) }
-        });
+        let do_reset = || {
+            firmware_call(|| {
+                // SAFETY: `reset` is the firmware's `ResetSystem` service, and
+                // cold reset / shutdown take no pointer arguments.
+                unsafe { reset(kind, 0, 0, core::ptr::null()) }
+            });
+        };
+        if crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
+            && !crate::ke::pcr::current_thread().is_null()
+        {
+            crate::ke::seh::drop_on_unwind(variables::lock_firmware(), |_| do_reset());
+        } else {
+            do_reset();
+        }
     }
     crate::kd::halt()
 }

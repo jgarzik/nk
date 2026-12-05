@@ -1145,10 +1145,14 @@ pub(crate) unsafe fn persist_record(
         return Err(STATUS_UNSUCCESSFUL);
     }
     // Serialize WAL appends against concurrent appends and recovery.
+    // Wrap `log_lock` in `drop_on_unwind` so an SEH unwind inside the
+    // underlying filesystem driver stack releases the lock cleanly.
     // SAFETY: `tm` is live and IRQL is `PASSIVE_LEVEL`.
-    let _log_guard = unsafe { (*tm).log_lock.lock() };
-    // SAFETY: `log_lock` is held and `file` is owned by `tm` for its lifetime.
-    unsafe { persist_record_locked(tm, file, record) }
+    let log_guard = unsafe { (*tm).log_lock.lock() };
+    ke::seh::drop_on_unwind(log_guard, |_| {
+        // SAFETY: `log_lock` is held and `file` is owned by `tm` for its lifetime.
+        unsafe { persist_record_locked(tm, file, record) }
+    })
 }
 
 /// Persist and update an enlistment's recovery information while holding
@@ -1183,23 +1187,25 @@ pub(crate) unsafe fn set_recovery_info(en: *mut Enlistment, bytes: Vec<u8>) -> N
                 return STATUS_UNSUCCESSFUL;
             }
             // SAFETY: `tm` is live and IRQL is `PASSIVE_LEVEL`.
-            let _log_guard = unsafe { (*tm).log_lock.lock() };
-            // SAFETY: `en` is live.
-            if unsafe { (*en).persisted.load(Ordering::Acquire) } {
-                let rec = Record::RecoveryInfo {
-                    // SAFETY: `en` is live.
-                    en_guid: guid_key(unsafe { &(*en).guid }),
-                    recovery_info: bytes.clone(),
-                };
-                // SAFETY: `log_lock` is held.
-                if let Err(st) = unsafe { persist_record_locked(tm, h, &rec) } {
-                    return st;
+            let log_guard = unsafe { (*tm).log_lock.lock() };
+            return ke::seh::drop_on_unwind((log_guard, bytes), |(_, bytes)| {
+                // SAFETY: `en` is live.
+                if unsafe { (*en).persisted.load(Ordering::Acquire) } {
+                    let rec = Record::RecoveryInfo {
+                        // SAFETY: `en` is live.
+                        en_guid: guid_key(unsafe { &(*en).guid }),
+                        recovery_info: bytes.clone(),
+                    };
+                    // SAFETY: `log_lock` is held.
+                    if let Err(st) = unsafe { persist_record_locked(tm, h, &rec) } {
+                        return st;
+                    }
                 }
-            }
-            // SAFETY: `en` is live; updating `recovery_info` under `log_lock`
-            // keeps memory and WAL record order identical.
-            unsafe { *(*en).recovery_info.lock() = bytes };
-            return STATUS_SUCCESS;
+                // SAFETY: `en` is live; updating `recovery_info` under `log_lock`
+                // keeps memory and WAL record order identical.
+                unsafe { *(*en).recovery_info.lock() = core::mem::take(bytes) };
+                STATUS_SUCCESS
+            });
         }
     }
     // SAFETY: `en` is live.
@@ -1233,61 +1239,64 @@ pub(crate) unsafe fn recover_log(tm: *mut TransactionManager) -> NTSTATUS {
     }
     // Serialize recovery against concurrent recovery/rollforward/appends.
     // SAFETY: `tm` is live and IRQL is `PASSIVE_LEVEL`.
-    let _log_guard = unsafe { (*tm).log_lock.lock() };
-    // SAFETY: `tm` is live.
-    if unsafe { (*tm).state.lock().recovered } {
-        return STATUS_SUCCESS;
-    }
-    let mut data = Vec::new();
-    let mut chunk = alloc::vec![0u8; 4096];
-    let mut off = 0i64;
-    loop {
-        match file.read_at(off, &mut chunk) {
-            Ok(res) if res.status == STATUS_SUCCESS && res.information > 0 => {
-                let n = res.information.min(chunk.len());
-                if data.len().saturating_add(n) > MAX_LOG_BYTES {
-                    return STATUS_LOG_FULL;
-                }
-                data.extend_from_slice(&chunk[..n]);
-                off += n as i64;
-                if n < chunk.len() {
-                    break;
+    let log_guard = unsafe { (*tm).log_lock.lock() };
+    ke::seh::drop_on_unwind(
+        (log_guard, Vec::new(), alloc::vec![0u8; 4096]),
+        |(_, data, chunk)| {
+            // SAFETY: `tm` is live.
+            if unsafe { (*tm).state.lock().recovered } {
+                return STATUS_SUCCESS;
+            }
+            let mut off = 0i64;
+            loop {
+                match file.read_at(off, chunk) {
+                    Ok(res) if res.status == STATUS_SUCCESS && res.information > 0 => {
+                        let n = res.information.min(chunk.len());
+                        if data.len().saturating_add(n) > MAX_LOG_BYTES {
+                            return STATUS_LOG_FULL;
+                        }
+                        data.extend_from_slice(&chunk[..n]);
+                        off += n as i64;
+                        if n < chunk.len() {
+                            break;
+                        }
+                    }
+                    Ok(res) if res.status == STATUS_END_OF_FILE || res.information == 0 => break,
+                    Ok(res) => return res.status,
+                    Err(_) => return STATUS_UNSUCCESSFUL,
                 }
             }
-            Ok(res) if res.status == STATUS_END_OF_FILE || res.information == 0 => break,
-            Ok(res) => return res.status,
-            Err(_) => return STATUS_UNSUCCESSFUL,
-        }
-    }
-    let replayed = log::replay(&data);
-    // Compact a fully drained WAL (zero pending enlistments) back to 0 bytes so
-    // long-running persistent TMs do not hit `STATUS_LOG_FULL` across restarts.
-    let mut final_offset = replayed.valid_bytes as u64;
-    if replayed.pending.is_empty() && replayed.valid_bytes > 0 {
-        let eof_bytes = 0i64.to_le_bytes();
-        let outcome = log::compact_empty_log(
-            final_offset,
-            || {
-                matches!(
-                    file.set_information(20 /* FileEndOfFileInformation */, &eof_bytes),
-                    Ok(r) if nt_success(r.status)
-                )
-            },
-            || matches!(file.flush(), Ok(r) if nt_success(r.status)),
-        );
-        final_offset = outcome.next_offset;
-    }
-    // SAFETY: `tm` is live.
-    unsafe {
-        (*tm).log_offset.store(final_offset, Ordering::Release);
-        let _ = (*tm)
-            .virtual_clock
-            .fetch_max(replayed.max_virtual_clock, Ordering::AcqRel);
-        let mut st = (*tm).state.lock();
-        st.recovered = true;
-        st.recovered_enlistments = replayed.pending;
-    }
-    STATUS_SUCCESS
+            let replayed = log::replay(data);
+            // Compact a fully drained WAL (zero pending enlistments) back to 0 bytes so
+            // long-running persistent TMs do not hit `STATUS_LOG_FULL` across restarts.
+            let mut final_offset = replayed.valid_bytes as u64;
+            if replayed.pending.is_empty() && replayed.valid_bytes > 0 {
+                let eof_bytes = 0i64.to_le_bytes();
+                let outcome = log::compact_empty_log(
+                    final_offset,
+                    || {
+                        matches!(
+                            file.set_information(20 /* FileEndOfFileInformation */, &eof_bytes),
+                            Ok(r) if nt_success(r.status)
+                        )
+                    },
+                    || matches!(file.flush(), Ok(r) if nt_success(r.status)),
+                );
+                final_offset = outcome.next_offset;
+            }
+            // SAFETY: `tm` is live.
+            unsafe {
+                (*tm).log_offset.store(final_offset, Ordering::Release);
+                let _ = (*tm)
+                    .virtual_clock
+                    .fetch_max(replayed.max_virtual_clock, Ordering::AcqRel);
+                let mut st = (*tm).state.lock();
+                st.recovered = true;
+                st.recovered_enlistments = replayed.pending;
+            }
+            STATUS_SUCCESS
+        },
+    )
 }
 
 /// Compact `tm`'s WAL file if its length has grown past half of `MAX_LOG_BYTES`
@@ -1310,40 +1319,42 @@ unsafe fn maybe_compact_log(tm: *mut TransactionManager) {
         return;
     };
     // SAFETY: `tm` is live and IRQL is `PASSIVE_LEVEL`.
-    let _log_guard = unsafe { (*tm).log_lock.lock() };
-    // Re-check under `log_lock` that there are no pending recovered enlistments
-    // or in-flight/live persisted enlistments pinning this TM's WAL.
-    // SAFETY: `tm` is live.
-    let has_pending_recovered = unsafe { !(*tm).state.lock().recovered_enlistments.is_empty() };
-    if has_pending_recovered {
-        return;
-    }
-    // SAFETY: `tm` is live; `persisted_pins` is incremented before `persist_record(Enlist)`
-    // and before draining `recovered_enlistments`, and decremented only after
-    // `persist_record(Forget)` succeeds.
-    if unsafe { (*tm).persisted_pins.load(Ordering::Acquire) } != 0 {
-        return;
-    }
-    let eof_bytes = 0i64.to_le_bytes();
-    let outcome = log::compact_empty_log(
-        cur_offset,
-        || {
-            matches!(
-                h.set_information(20 /* FileEndOfFileInformation */, &eof_bytes),
-                Ok(r) if nt_success(r.status)
-            )
-        },
-        || matches!(h.flush(), Ok(r) if nt_success(r.status)),
-    );
-    if outcome.truncated {
-        // SAFETY: `log_lock` serializes `log_offset`; truncation already
-        // shortened the open file to `outcome.next_offset` (0).
-        unsafe {
-            (*tm)
-                .log_offset
-                .store(outcome.next_offset, Ordering::Release)
-        };
-    }
+    let log_guard = unsafe { (*tm).log_lock.lock() };
+    ke::seh::drop_on_unwind(log_guard, |_| {
+        // Re-check under `log_lock` that there are no pending recovered enlistments
+        // or in-flight/live persisted enlistments pinning this TM's WAL.
+        // SAFETY: `tm` is live.
+        let has_pending_recovered = unsafe { !(*tm).state.lock().recovered_enlistments.is_empty() };
+        if has_pending_recovered {
+            return;
+        }
+        // SAFETY: `tm` is live; `persisted_pins` is incremented before `persist_record(Enlist)`
+        // and before draining `recovered_enlistments`, and decremented only after
+        // `persist_record(Forget)` succeeds.
+        if unsafe { (*tm).persisted_pins.load(Ordering::Acquire) } != 0 {
+            return;
+        }
+        let eof_bytes = 0i64.to_le_bytes();
+        let outcome = log::compact_empty_log(
+            cur_offset,
+            || {
+                matches!(
+                    h.set_information(20 /* FileEndOfFileInformation */, &eof_bytes),
+                    Ok(r) if nt_success(r.status)
+                )
+            },
+            || matches!(h.flush(), Ok(r) if nt_success(r.status)),
+        );
+        if outcome.truncated {
+            // SAFETY: `log_lock` serializes `log_offset`; truncation already
+            // shortened the open file to `outcome.next_offset` (0).
+            unsafe {
+                (*tm)
+                    .log_offset
+                    .store(outcome.next_offset, Ordering::Release)
+            };
+        }
+    });
 }
 
 /// Persist a single `Record::Forget` for `en` if it was previously logged to a
@@ -1379,10 +1390,10 @@ unsafe fn forget_enlistment(en: *mut Enlistment) -> NTSTATUS {
         // Serialize the `persisted` check + WAL Forget write + clear under
         // `log_lock` so a failed Forget never transiently clears `persisted`
         // for a concurrent caller (`NtSetInformationEnlistment` or retry).
-        let persisted_cleared = {
-            let _log_guard = (*tm).log_lock.lock();
+        let log_guard = (*tm).log_lock.lock();
+        let persisted_cleared = match ke::seh::drop_on_unwind(log_guard, |_| {
             if !(*en).persisted.load(Ordering::Acquire) {
-                false
+                Ok(false)
             } else {
                 match persist_record_locked(
                     tm,
@@ -1393,11 +1404,14 @@ unsafe fn forget_enlistment(en: *mut Enlistment) -> NTSTATUS {
                 ) {
                     Ok(()) => {
                         (*en).persisted.store(false, Ordering::Release);
-                        true
+                        Ok(true)
                     }
-                    Err(st) => return st,
+                    Err(st) => Err(st),
                 }
             }
+        }) {
+            Ok(cleared) => cleared,
+            Err(st) => return st,
         };
         if !persisted_cleared {
             return STATUS_SUCCESS;
