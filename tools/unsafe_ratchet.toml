@@ -1,27 +1,134 @@
-# Ratchet ceilings for `tools/unsafe_audit_gate.py` (doc/UNSAFE.md §7).
+# Ratchet ceilings for `tools/unsafe_audit_gate.py` (doc/UNSAFE.md).
 # Counts may only stay flat or decrease; regenerate only to tighten ceilings.
 
 s1_allowlist = [
-    "kernel/ex/work.rs::io_test",
+    "kernel/arch/x86_64/mod.rs::flush_range_local",
+    "kernel/arch/x86_64/user.rs::gp_exception_code",
+    "kernel/arch/x86_64/user.rs::syscall_dispatch",
+    "kernel/cc/flush.rs::finish_inflight",
+    "kernel/cc/lazy.rs::log_lost_delayed_write",
+    "kernel/cc/lazy.rs::push",
+    "kernel/cc/lazy.rs::signal_barriers",
+    "kernel/cc/lazy.rs::signal_drain_waiters",
+    "kernel/cc/map.rs::create",
+    "kernel/cc/mod.rs::CcSetLoggedDataThreshold",
+    "kernel/cc/mod.rs::with_bcbs",
+    "kernel/cc/throttle.rs::insert",
+    "kernel/ex/pushlock.rs::take",
+    "kernel/ex/wnf.rs::ExUnsubscribeWnfStateChange",
+    "kernel/fsrtl/lock.rs::FsRtlAllocateFileLock",
+    "kernel/hal/bus.rs::make",
+    "kernel/io/completion.rs::IoAllocateMiniCompletionPacket",
     "kernel/io/driver.rs::unload",
+    "kernel/io/irpext.rs::IoClearActivityIdThread",
+    "kernel/io/irpext.rs::IoSetActivityIdThread",
+    "kernel/io/mount.rs::dismount",
+    "kernel/io/raw.rs::vcb",
+    "kernel/io/wmi.rs::deregister",
+    "kernel/io/wmi.rs::register",
+    "kernel/ke/apc.rs::queue",
+    "kernel/ke/dpc.rs::drain",
+    "kernel/ke/dpc.rs::plant",
+    "kernel/ke/expand.rs::on_segment",
+    "kernel/ke/ipi.rs::broadcast",
+    "kernel/ke/seh.rs::unsearchable",
+    "kernel/ke/unwind.rs::read_slot",
+    "kernel/main.rs::system_thread",
+    "kernel/mm/cache.rs::map_entries",
+    "kernel/mm/contig.rs::MmFreeContiguousMemory",
+    "kernel/mm/contig.rs::MmFreeContiguousMemorySpecifyCache",
+    "kernel/mm/fault.rs::hard_fault",
+    "kernel/mm/fault.rs::resolve_inner",
+    "kernel/mm/fault.rs::wait_for",
+    "kernel/mm/flush.rs::flush_subsection",
+    "kernel/mm/flush.rs::gather",
     "kernel/mm/flush.rs::wake_flush_waiters",
+    "kernel/mm/flush.rs::write",
     "kernel/mm/section.rs::adjust_image_view_counts",
     "kernel/mm/section.rs::attach_data_section",
     "kernel/mm/section.rs::control_area",
     "kernel/mm/section.rs::disable_modified_write",
     "kernel/mm/section.rs::ensure_dir_capacity",
     "kernel/mm/section.rs::existing_section",
+    "kernel/mm/section.rs::free",
+    "kernel/mm/section.rs::grow",
     "kernel/mm/section.rs::grow_backing_size",
     "kernel/mm/section.rs::image_control_area",
     "kernel/mm/section.rs::purge_backing_control_area",
+    "kernel/mm/section.rs::push",
+    "kernel/mm/section.rs::set_subsection",
+    "kernel/mm/view.rs::adjust_data_view_counts",
+    "kernel/mm/view.rs::hold_subsection",
+    "kernel/mm/view.rs::map_view_of_section",
+    "kernel/mm/view.rs::release_subsection_hold",
+    "kernel/mm/writer.rs::write_one_cluster",
+    "kernel/ob/handle.rs::reference_for",
+    "kernel/ob/mod.rs::open_by_name_typed",
+    "kernel/pnp/devapi.rs::copy_in_bytes",
+    "kernel/pnp/devapi.rs::copy_wide",
+    "kernel/pnp/devquery.rs::complete_wait_ready",
+    "kernel/pnp/engine.rs::add_drivers",
+    "kernel/pnp/engine.rs::enumerate",
+    "kernel/pnp/engine.rs::finish_remove_subtree",
+    "kernel/pnp/engine.rs::give_up",
+    "kernel/pnp/engine.rs::identify",
+    "kernel/pnp/engine.rs::requery",
+    "kernel/pnp/engine.rs::start",
+    "kernel/pnp/engine.rs::surprise_remove_subtree",
+    "kernel/pnp/export.rs::property",
+    "kernel/pnp/interface.rs::switch_link",
+    "kernel/po/fx.rs::with",
+    "kernel/po/request.rs::with_wait_wake",
+    "kernel/ps/cid.rs::try_reference_thread_by_body",
+    "kernel/ps/mod.rs::system_thread",
+    "kernel/ps/notify.rs::notify_image_load",
+    "kernel/ps/silo.rs::PsAttachSiloToCurrentThread",
+    "kernel/ps/silo.rs::PsDetachSiloFromCurrentThread",
+    "kernel/ps/silo.rs::get_property",
+    "kernel/ps/user.rs::user_thread_trampoline",
+    "kernel/rtl/atom.rs::read_wstr",
+    "kernel/rtl/generic_table.rs::elem_ptr",
+    "kernel/rtl/generic_table.rs::header_from_list",
+    "kernel/rtl/print.rs::counted",
+    "kernel/rtl/print.rs::narrow",
+    "kernel/rtl/print.rs::wide",
+    "kernel/rtl/range.rs::free",
+    "kernel/rtl/range.rs::insert",
+    "kernel/rtl/range.rs::next",
+    "kernel/rtl/range.rs::previous",
+    "kernel/rtl/range.rs::range",
+    "kernel/rtl/range.rs::remove",
+    "kernel/rtl/range.rs::set_flags",
+]
+
+transmute_allowlist = [
+    "kernel/cm/table.rs::pass_on",
+    "kernel/ex/pcw.rs::add_instance",
+    "kernel/fsrtl/oplock.rs::check_or_break_impl",
+    "kernel/io/driver.rs::load",
+    "kernel/io/driver.rs::load_or_reinit_extended_service",
+    "kernel/io/file/request.rs::try_fast_device_control",
+    "kernel/ke/apc.rs::queue_kernel_apc_to_thread",
+    "kernel/ke/apc.rs::queue_user_apc_to_thread",
+    "kernel/ke/interrupt.rs::dispatch",
+    "kernel/ke/ipi.rs::interrupt",
+    "kernel/ob/object.rs::okay_to_close_procedure",
+    "kernel/ob/object.rs::open_procedure",
+    "kernel/ob/object.rs::parse_procedure",
+    "kernel/ob/object.rs::query_name_procedure",
+    "kernel/ob/object.rs::security_procedure",
+    "kernel/po/request.rs::pass_on",
+    "kernel/ps/win32.rs::invoke_callout",
+    "kernel/svc/shadow.rs::call_win32_service",
+    "kernel/tm/mod.rs::rm_notify_trampoline",
 ]
 
 [total]
-unsafe_blocks = 8590
-per_the_contract = 2258
-provenance = 376
+unsafe_blocks = 8545
+per_the_contract = 2230
+provenance = 374
 dot_body = 129
-mode_i8 = 107
+mode_i8 = 106
 
 [subsystems.alpc]
 unsafe_blocks = 56
@@ -31,7 +138,7 @@ dot_body = 11
 mode_i8 = 2
 
 [subsystems.arch]
-unsafe_blocks = 314
+unsafe_blocks = 311
 per_the_contract = 39
 provenance = 35
 dot_body = 0
@@ -88,7 +195,7 @@ mode_i8 = 0
 
 [subsystems.io]
 unsafe_blocks = 812
-per_the_contract = 393
+per_the_contract = 390
 provenance = 37
 dot_body = 14
 mode_i8 = 43
@@ -102,7 +209,7 @@ mode_i8 = 0
 
 [subsystems.ke]
 unsafe_blocks = 694
-per_the_contract = 277
+per_the_contract = 276
 provenance = 4
 dot_body = 2
 mode_i8 = 7
@@ -115,37 +222,37 @@ dot_body = 1
 mode_i8 = 0
 
 [subsystems.mm]
-unsafe_blocks = 504
+unsafe_blocks = 503
 per_the_contract = 71
 provenance = 16
 dot_body = 1
 mode_i8 = 0
 
 [subsystems.ob]
-unsafe_blocks = 503
-per_the_contract = 141
+unsafe_blocks = 486
+per_the_contract = 124
 provenance = 0
 dot_body = 51
-mode_i8 = 17
+mode_i8 = 16
 
 [subsystems.pnp]
 unsafe_blocks = 192
-per_the_contract = 54
+per_the_contract = 53
 provenance = 18
 dot_body = 0
 mode_i8 = 3
 
 [subsystems.po]
-unsafe_blocks = 100
-per_the_contract = 34
+unsafe_blocks = 98
+per_the_contract = 30
 provenance = 3
 dot_body = 0
 mode_i8 = 0
 
 [subsystems.ps]
-unsafe_blocks = 530
-per_the_contract = 131
-provenance = 84
+unsafe_blocks = 511
+per_the_contract = 129
+provenance = 82
 dot_body = 11
 mode_i8 = 1
 
@@ -192,7 +299,7 @@ dot_body = 0
 mode_i8 = 1
 
 [subsystems.tm]
-unsafe_blocks = 138
+unsafe_blocks = 135
 per_the_contract = 1
 provenance = 18
 dot_body = 0

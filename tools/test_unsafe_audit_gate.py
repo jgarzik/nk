@@ -135,19 +135,54 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(len(errors), 1)
             self.assertIn("kernel/ke/bad.rs:1", errors[0])
 
+    def test_tcb_manifest_detects_missing_and_stale_entries(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/foo/listed.rs": "pub unsafe fn a() { unsafe {} }\n",
+                    "kernel/foo/unlisted.rs": "pub fn b() { unsafe {} }\n",
+                    "kernel/foo/safe.rs": "#![deny(unsafe_code)]\npub fn c() {}\n",
+                    "kernel/selftest/st.rs": "pub fn d() { unsafe {} }\n",
+                    "lib/ntabi/lib.rs": "#![forbid(unsafe_code)]\npub mod x;\n",
+                    "lib/ntabi/x.rs": 'pub type Cb = unsafe extern "C" fn();\n',
+                    "tools/unsafe_tcb.txt": "kernel/foo/listed.rs\nkernel/foo/stale.rs\n",
+                },
+            )
+            errors = gate.check_tcb_manifest(repo, repo / "tools" / "unsafe_tcb.txt")
+            self.assertEqual(len(errors), 2)
+            self.assertTrue(any("kernel/foo/unlisted.rs" in e for e in errors))
+            self.assertTrue(any("kernel/foo/stale.rs" in e for e in errors))
+
     def test_transmute_extern_fn_forbidden_outside_seh_and_selftest(self) -> None:
         with scratch_dir() as tmp:
             repo = make_repo(
                 pathlib.Path(tmp),
                 {
-                    "kernel/ke/seh.rs": 'let f: extern "C" fn() = core::mem::transmute(p);\n',
+                    "kernel/ke/seh.rs": 'fn ok() { let f: extern "C" fn() = core::mem::transmute(p); }\n',
                     "kernel/hal/ok.rs": '#[cfg(feature = "selftest")]\nfn t() {\n    let f: extern "C" fn() = core::mem::transmute(p);\n}\n',
-                    "kernel/io/bad.rs": 'fn bad() { let f: extern "C" fn() = core::mem::transmute(p); }\n',
+                    "kernel/io/bad.rs": (
+                        "fn multiline() {\n"
+                        '    let f: extern "C" fn(\n'
+                        "        usize,\n"
+                        "    ) -> usize = core::mem::transmute(p);\n"
+                        "}\n"
+                        "fn alias() {\n"
+                        "    let f: MyCb = core::mem::transmute(p);\n"
+                        "}\n"
+                        "fn data_ok(g: GUID) -> [u8; 16] {\n"
+                        "    unsafe { core::mem::transmute::<GUID, [u8; 16]>(g) }\n"
+                        "}\n"
+                    ),
                 },
             )
-            errors = gate.check_transmute_extern_fn(repo)
-            self.assertEqual(len(errors), 1)
-            self.assertIn("kernel/io/bad.rs:1", errors[0])
+            errors = gate.check_transmute_extern_fn(
+                repo, {"transmute_allowlist": ["kernel/io/bad.rs::stale"]}
+            )
+            self.assertEqual(len(errors), 3)
+            self.assertTrue(any("kernel/io/bad.rs::multiline" in e for e in errors))
+            self.assertTrue(any("kernel/io/bad.rs::alias" in e for e in errors))
+            self.assertTrue(any("stale" in e for e in errors))
 
     def test_s1_shape_detects_new_and_stale_entries(self) -> None:
         with scratch_dir() as tmp:
@@ -155,9 +190,13 @@ class UnsafeAuditGateTests(unittest.TestCase):
                 pathlib.Path(tmp),
                 {
                     "kernel/io/sample.rs": (
-                        "pub fn bad(p: *mut u32) -> u32 { unsafe { *p } }\n"
+                        "pub fn bad_pub(p: *mut u32) -> u32 { unsafe { *p } }\n"
+                        "fn bad_priv(p: *const u16) -> u16 { unsafe { p.read() } }\n"
+                        "fn bad_fwd(p: *mut u32) { unsafe { helper(p) } }\n"
+                        "fn bad_usize(addr: usize) -> u32 { unsafe { *(addr as *const u32) } }\n"
+                        'pub extern "C" fn bad_extern(p: *mut u32, _cb: Option<extern "C" fn()>) { unsafe { *p = 1; } }\n'
                         "pub unsafe fn good_unsafe(p: *mut u32) -> u32 { unsafe { *p } }\n"
-                        "pub fn good_key(p: *mut u32) -> usize { p.addr() }\n"
+                        "pub fn good_key(p: *mut u32) -> usize { unsafe { let _ = p.addr(); } p.addr() }\n"
                         'unsafe extern "C" { pub fn ext_decl(p: *mut u32); }\n'
                     ),
                 },
@@ -165,9 +204,9 @@ class UnsafeAuditGateTests(unittest.TestCase):
             errors = gate.check_s1_shape(
                 repo, {"s1_allowlist": ["kernel/io/sample.rs::stale"]}
             )
-            self.assertEqual(len(errors), 2)
-            self.assertTrue(any("kernel/io/sample.rs::bad" in e for e in errors))
-            self.assertTrue(any("stale" in e for e in errors))
+            self.assertEqual(len(errors), 6)
+            for name in ("bad_pub", "bad_priv", "bad_fwd", "bad_usize", "bad_extern", "stale"):
+                self.assertTrue(any(name in e for e in errors), f"missing {name}: {errors}")
 
 
 if __name__ == "__main__":
