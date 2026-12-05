@@ -25,6 +25,7 @@ import bisect
 import collections
 import pathlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -42,6 +43,9 @@ WRAPPER_RE = re.compile(
     r"^ke::seh::(?:drop_on_unwind|with_undo|system_service)(?!::(?:run|undo)(?:$|::|<))(?:$|::|<)"
 )
 LEGACY_HASH_RE = re.compile(r"::h[0-9a-f]{16}$")
+DISAMBIGUATOR_RE = re.compile(r"(?<=[A-Za-z0-9_])\[[0-9a-f]{1,16}\]")
+CONST_TYPE_RE = re.compile(r"(?<=\d): (?:[ui](?:8|16|32|64|128|size)|bool|char)\b")
+LLVM_SUFFIX_RE = re.compile(r" \(\.[A-Za-z0-9_.]+\)$")
 SINK_RE = re.compile(r"bugcheck|panic|5abort|9unhandled|12unsearchable|fatal")
 DISASM_LINE_RE = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$")
 
@@ -205,13 +209,23 @@ def state_for(fi: dict, pc_rva: int) -> int:
     return st
 
 
-def demangle_batch(symbols: list[str]) -> dict[str, str]:
-    """Demangle Rust v0/legacy symbols in one batch via `llvm-cxxfilt`."""
+def find_demangler() -> str:
+    """Locate an installed Rust-capable C++/Rust demangler (`llvm-cxxfilt` or `c++filt`)."""
+    for tool in ("llvm-cxxfilt", "c++filt"):
+        path = shutil.which(tool)
+        if path:
+            return path
+    raise FileNotFoundError("neither `llvm-cxxfilt` nor `c++filt` found on PATH")
+
+
+def demangle_batch(symbols: list[str], demangler: str | None = None) -> dict[str, str]:
+    """Demangle Rust v0/legacy symbols in one batch via `llvm-cxxfilt` or `c++filt`."""
     mangled = sorted({s for s in symbols if s.startswith(("_R", "_ZN"))})
     if not mangled:
         return {}
+    tool = demangler or find_demangler()
     proc = subprocess.run(
-        ["llvm-cxxfilt"],
+        [tool],
         input="\n".join(mangled) + "\n",
         capture_output=True,
         text=True,
@@ -220,16 +234,20 @@ def demangle_batch(symbols: list[str]) -> dict[str, str]:
     out_lines = proc.stdout.splitlines()
     if len(out_lines) != len(mangled):
         raise RuntimeError(
-            f"llvm-cxxfilt line count mismatch: expected {len(mangled)}, got {len(out_lines)}"
+            f"{tool} line count mismatch: expected {len(mangled)}, got {len(out_lines)}"
         )
     return dict(zip(mangled, out_lines))
 
 
 def normalize_demangled(demangled: str) -> str:
-    """Normalize a demangled Rust symbol to a crate-hash-free path."""
-    # `llvm-cxxfilt` strips Rust v0 crate disambiguators; also strip any legacy
-    # `::h<16hex>` suffix and the local `nkkernel::` crate prefix.
-    return LEGACY_HASH_RE.sub("", demangled).replace("nkkernel::", "")
+    """Normalize a demangled Rust symbol to a crate-hash-free, tool-agnostic path."""
+    # Strip trailing LLVM clone/numeric suffixes (` (.llvm.1234)` / ` (.0)`),
+    # GNU `c++filt` `[<hex>]` v0 crate disambiguators and const-generic type
+    # annotations (`16: usize`), legacy `::h<16hex>` hashes, and `nkkernel::`.
+    cleaned = LLVM_SUFFIX_RE.sub("", demangled)
+    cleaned = DISAMBIGUATOR_RE.sub("", cleaned)
+    cleaned = CONST_TYPE_RE.sub("", cleaned)
+    return LEGACY_HASH_RE.sub("", cleaned).replace("nkkernel::", "")
 
 
 def normalize_symbol(mangled: str, demangled_map: dict[str, str] | None = None) -> str:

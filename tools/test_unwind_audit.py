@@ -2,6 +2,7 @@
 """Host unit tests for `tools/unwind_audit.py`."""
 
 import pathlib
+import shutil
 import sys
 import tempfile
 import unittest
@@ -51,6 +52,23 @@ class UnwindAuditTests(unittest.TestCase):
         # Inherent impl methods preserve their full receiver type path.
         m = "_RNvMsr_NtNtCs4li8ZmIzc22_8nkkernel2ob6handleNtB5_13PendingHandle10reserve_in"
         self.assertEqual(ua.normalize_symbol(m), "<ob::handle::PendingHandle>::reserve_in")
+        # GNU `c++filt` disambiguators/const types and `llvm-cxxfilt` clone
+        # suffixes normalize identically.
+        self.assertEqual(
+            ua.normalize_demangled(
+                "<nkkernel[3297329a3bd8a7d8]::foo::Bar<[u8; 16: usize]>>::baz (.llvm.42)"
+            ),
+            "<foo::Bar<[u8; 16]>>::baz",
+        )
+        # If both `llvm-cxxfilt` and `c++filt` are installed, verify parity.
+        if shutil.which("llvm-cxxfilt") and shutil.which("c++filt"):
+            for sym in (s1, s2, g1, g2, m):
+                d_llvm = ua.demangle_batch([sym], demangler="llvm-cxxfilt")
+                d_gnu = ua.demangle_batch([sym], demangler="c++filt")
+                self.assertEqual(
+                    ua.normalize_symbol(sym, d_llvm),
+                    ua.normalize_symbol(sym, d_gnu),
+                )
 
     def test_judge_allowlist_reports_unexpected_and_stale(self):
         found = {"a::foo", "b::bar"}
