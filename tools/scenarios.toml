@@ -491,6 +491,45 @@ cmdline = "test=neg.irql-lower"
 expect = "bugcheck"
 match = "BUGCHECK: 0x0000000A IRQL_NOT_LESS_OR_EQUAL"
 
+[x86_64-neg-irql-lifo]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/ke/irql.rs",
+    "lib/ke/",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.irql-lifo"
+expect = "bugcheck"
+match = "BUGCHECK: lock order violation: NotInnermost"
+
+[x86_64-neg-seh-live-guard]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/ke/seh.rs",
+    "kernel/ke/irql.rs",
+    "kernel/selftest/neg.rs",
+    "kernel/selftest/except.rs",
+]
+cmdline = "test=neg.seh-live-guard"
+expect = "bugcheck"
+match = "uncovered thread RAII guard"
+
+[aarch64-neg-irql-lifo]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.irql-lifo"
+expect = "bugcheck"
+match = "BUGCHECK: lock order violation: NotInnermost"
+
+[aarch64-neg-seh-live-guard]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.seh-live-guard"
+expect = "bugcheck"
+match = "uncovered thread RAII guard"
+
 [aarch64-neg-lock-order]
 arch = "aarch64"
 tier = "gate"

@@ -320,6 +320,7 @@ const REGION: usize = 1;
 const IRQL: usize = 2;
 const REFERENCE: usize = 3;
 const OUTER: usize = 4;
+const NOTHING_NOOP: usize = 5;
 /// Added to one of the above: the routine called does not raise.
 const QUIET: usize = 0x100;
 
@@ -397,6 +398,9 @@ extern "C" fn through_kernel(kind: usize) {
             call(&guard, callee, CODE as usize);
             REFERENCES.fetch_sub(1, Ordering::Relaxed);
         }
+        NOTHING_NOOP => {
+            call(&Guard::Nothing, nothing, 0);
+        }
         _ => {
             let guard = Guard::Undo {
                 undo: undo_outer,
@@ -405,6 +409,11 @@ extern "C" fn through_kernel(kind: usize) {
             call(&guard, through_kernel, REFERENCE | kind & QUIET);
         }
     }
+}
+
+/// Invoke a no-op C-ABI routine through `seh::call(..., &Guard::Nothing)`.
+pub(super) fn call_noop_nothing() {
+    through_kernel(NOTHING_NOOP | QUIET);
 }
 
 /// What must hold again once a crossing is over, however it ended.

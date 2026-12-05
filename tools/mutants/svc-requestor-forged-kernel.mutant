@@ -1,0 +1,8 @@
+# Requestor::from_current_thread always mints PreviousMode::Kernel instead of
+# reading the current thread's PreviousMode, bypassing user-mode access and
+# pointer checks on every system service.
+scenario: x86_64-user-hardening
+fails: scenario
+file: kernel/svc/capture.rs
+replace:             mode: PreviousMode::from_raw(thread::previous_mode()),
+with:             mode: PreviousMode::Kernel,

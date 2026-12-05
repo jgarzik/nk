@@ -1,0 +1,7 @@
+# IrqlStack::pop drops its LIFO token check, allowing out-of-order Raised IRQL
+# guard drops to lower IRQL beneath an outer guard without stopping.
+scenario: x86_64-neg-irql-lifo
+fails: scenario
+file: lib/ke/lib.rs
+replace:         if self.tokens[top] == token {
+with:         if true {
