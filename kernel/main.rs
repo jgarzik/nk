@@ -39,6 +39,72 @@ mod test;
 #[cfg(feature = "selftest")]
 pub mod testhooks;
 #[cfg(not(feature = "selftest"))]
+pub mod testhooks {
+    //! Zero-cost no-op stubs when built without `selftest`.
+
+    #[inline(always)]
+    pub fn note_mount() {}
+
+    #[inline(always)]
+    pub fn take_paging_fail() -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub fn record_acpi_driver_table(_addr: usize) {}
+
+    #[inline(always)]
+    pub fn test_callback_dispatcher() -> u64 {
+        0
+    }
+
+    #[inline(always)]
+    pub fn capture_user_observer(_code: u32, _pc: u64, _info0: u64, _info1: u64) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub fn record_fbcon_attached(_base_addr: usize, _total_pixels: usize) {}
+
+    #[inline(always)]
+    pub fn note_table_frame() {}
+
+    #[inline(always)]
+    pub fn note_absent_lookup() {}
+
+    #[inline(always)]
+    pub fn note_mup_calls(_addr: usize) {}
+
+    pub struct UncountedTransition;
+
+    impl UncountedTransition {
+        #[inline(always)]
+        pub fn begin(_uncounted: bool) -> Self {
+            Self
+        }
+    }
+
+    #[inline(always)]
+    pub fn note_thread_created(_counted: bool) {}
+
+    #[inline(always)]
+    pub fn note_thread_stack_freed(_counted: bool, _decrement_counted_thread: bool) {}
+
+    #[inline(always)]
+    pub fn note_counted_thread_buried() {}
+
+    #[inline(always)]
+    pub fn note_uncounted_thread_deleted() {}
+
+    #[inline(always)]
+    pub fn on_resumed_breakpoint() -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub fn record_handler_fp_state(_state: u64) {}
+}
+#[cfg(not(feature = "selftest"))]
 mod test {
     //! Minimal boot-abort helper when built without `selftest`.
     use core::fmt;
@@ -56,6 +122,7 @@ pub(crate) use nk_pod::impl_pod_struct;
 
 /// True when the kernel is running in OS boot mode (`--no-default-features` or
 /// `boot=os` on the kernel command line), rather than the boot self-test runner.
+// ATOMIC(debt(BootOnce)): OS-boot mode flag set once at kernel entry
 static OS_BOOT: AtomicBool = AtomicBool::new(false);
 
 pub fn os_boot_active() -> bool {
@@ -191,6 +258,9 @@ fn system_thread(info: usize) {
     }
     if let Err(why) = ob::init() {
         test::abort("ob", format_args!("{why}"));
+    }
+    if let Err(why) = tm::init() {
+        test::abort("tm", format_args!("{why}"));
     }
     etw::trace::init();
     mm::view::init_physical_memory_section();

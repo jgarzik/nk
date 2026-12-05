@@ -73,6 +73,7 @@ pub unsafe extern "C" fn IoAcquireRemoveLockEx(
         }
         // Too late: count it back out, and wake the remover if that was
         // the last.
+        // SeqCst: pairs with `IoReleaseRemoveLockAndWaitEx`'s store(Removed)/fetch_sub(IoCount) Dekker.
         if count(lock).fetch_sub(1, Ordering::SeqCst) == 1 {
             wait::KeSetEvent(&raw mut (*lock).RemoveEvent, 0, 0);
         }
@@ -113,6 +114,7 @@ pub unsafe extern "C" fn IoReleaseRemoveLockAndWaitEx(
 ) {
     // SAFETY: per the contract.
     unsafe {
+        // SeqCst: pairs with `IoAcquireRemoveLockEx`'s fetch_add(IoCount)/load(Removed) Dekker.
         removed(lock).store(1, Ordering::SeqCst);
         count(lock).fetch_sub(1, Ordering::SeqCst);
         if count(lock).fetch_sub(1, Ordering::SeqCst) > 1 {

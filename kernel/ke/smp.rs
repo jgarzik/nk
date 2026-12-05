@@ -32,6 +32,7 @@ use nk_ntabi::sysinfo::{
 };
 
 /// Bit `n` is set once processor `n` is running. The boot processor is.
+// ATOMIC(protocol(IPI and Cross-CPU Barriers)): monotonic online-CPU bitmask published on AP startup
 static ONLINE: AtomicU64 = AtomicU64::new(1);
 
 /// [`KeNumberProcessors`](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/kenumberprocessors):
@@ -53,6 +54,7 @@ const START_TIMEOUT: u64 = 5 * 10_000_000;
 
 /// The lowest address of the stack each processor started on, which
 /// becomes its idle thread's.
+// ATOMIC(debt(BootOnce)): per-CPU initial idle stack base published at CPU bring-up
 static STACKS: [AtomicU64; platform::MAX_CPUS] = [const { AtomicU64::new(0) }; platform::MAX_CPUS];
 
 /// Record the stack processor `number` starts on.
@@ -615,6 +617,7 @@ pub unsafe extern "C" fn KeFlushIoBuffers(
 /// anything after is done.
 #[allow(non_snake_case)]
 pub extern "C" fn KeFlushWriteBuffer() {
+    // SeqCst: full-barrier ABI required by `KeFlushWriteBuffer`.
     core::sync::atomic::fence(Ordering::SeqCst);
 }
 

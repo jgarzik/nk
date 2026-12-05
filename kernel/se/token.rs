@@ -81,27 +81,34 @@ pub struct TokenBody {
     magic: u64,
     /// Mutable session ID updated by `NtSetInformationToken(TokenSessionId)`
     /// and `ps::session::set_process_session`.
+    // ATOMIC(stat): independent token session ID scalar
     session_id: AtomicU32,
-    /// Mutable `TokenSessionReference` flag (`NtSetInformationToken`).
-    session_reference: AtomicU32,
     /// Mutable `TOKEN_MANDATORY_POLICY` flags (default `1` = `NO_WRITE_UP`).
+    // ATOMIC(stat): independent TOKEN_MANDATORY_POLICY scalar
     mandatory_policy: AtomicU32,
     /// Mutable `TokenUIAccess` flag (default `1` for system tokens).
+    // ATOMIC(stat): independent TokenUIAccess flag
     ui_access: AtomicU32,
     /// Mutable `TokenVirtualizationAllowed` flag.
+    // ATOMIC(stat): independent TokenVirtualizationAllowed flag
     virtualization_allowed: AtomicU32,
     /// Mutable `TokenVirtualizationEnabled` flag.
+    // ATOMIC(stat): independent TokenVirtualizationEnabled flag
     virtualization_enabled: AtomicU32,
     /// Mutable integrity-level RID (`S-1-16-<rid>`), or `u32::MAX` if no
     /// mandatory label is present (`TokenIntegrityLevel`).
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): monotonically lowered integrity RID updated via CAS
     integrity_rid: AtomicU32,
     /// Mutable `TOKEN_ORIGIN.OriginatingLogonSession` LUID.
+    // ATOMIC(stat): independent TOKEN_ORIGIN LUID scalar
     origin: AtomicU64,
     /// `TokenId` of the token this token was derived from (via duplicate,
     /// filter, or LowBox creation), or `0` for root tokens.
+    // ATOMIC(stat): independent parent TokenId scalar
     parent_token_id: AtomicU64,
     /// Bitmask of currently enabled privileges (bit `1u64 << luid` for
     /// `luid < 64`), updated atomically by `NtAdjustPrivilegesToken`.
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): privilege bitmask updated atomically via CAS
     enabled_privileges: AtomicU64,
     /// Mutable default owner/primary-group/DACL overrides and live per-group
     /// attribute masks (`NtSetInformationToken`, `NtAdjustGroupsToken`).
@@ -208,6 +215,7 @@ impl DriverToken {
 
 /// The next locally unique identifier. Windows keeps the values below
 /// 1000 for well-known ones (`SYSTEM_LUID` is 999).
+// ATOMIC(stat): monotonic LUID generator
 static NEXT_LUID: AtomicU64 = AtomicU64::new(1000);
 
 /// A number no other call returns until the machine stops: what names
@@ -246,7 +254,6 @@ pub fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
     let held = object::create_typed(TokenBody {
         magic: MAGIC_REAL,
         session_id: AtomicU32::new(initial_session),
-        session_reference: AtomicU32::new(1),
         mandatory_policy: AtomicU32::new(initial_mandatory),
         ui_access: AtomicU32::new(initial_ui_access),
         virtualization_allowed: AtomicU32::new(initial_virt_allowed),
@@ -532,11 +539,6 @@ impl TokenBody {
         let next = dacl.map(alloc::sync::Arc::new);
         let old = self.defaults.lock().default_dacl.replace(next);
         drop(old);
-    }
-
-    /// Update the token's `TokenSessionReference` flag.
-    pub fn set_session_reference(&self, value: u32) {
-        self.session_reference.store(value, Ordering::Release);
     }
 
     /// This token's unique `TokenId` LUID.
@@ -1165,6 +1167,7 @@ pub unsafe extern "C" fn SeTokenFromAccessInformation(
 
 /// The anonymous logon's token (`Token::anonymous`): made once at
 /// boot, as on Windows, and kept for ever.
+// ATOMIC(debt(BootOnce)): permanent anonymous logon token pointer set once at boot
 static ANONYMOUS: core::sync::atomic::AtomicPtr<TokenBody> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 

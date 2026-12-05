@@ -98,6 +98,7 @@ const SYSTEM: [&str; 3] = [
 
 /// Pointers to the permanent system callback objects created by [`init`],
 /// scanned by the driver unload sweep.
+// ATOMIC(debt(BootOnce)): permanent system callback object pointers set once in init
 static SYSTEM_OBJECTS: [core::sync::atomic::AtomicPtr<Callback>; SYSTEM.len()] =
     [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; SYSTEM.len()];
 

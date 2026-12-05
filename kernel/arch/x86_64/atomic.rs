@@ -14,6 +14,7 @@ pub unsafe fn swap_pair(target: *mut u128, old: u128, new: u128) -> bool {
     #[target_feature(enable = "cmpxchg16b")]
     unsafe fn locked(target: *mut u128, old: u128, new: u128) -> bool {
         // SAFETY: per the contract.
+        // SeqCst: full-barrier ABI required by x86-64 `cmpxchg16b` / WDK interlocked contract.
         let was = unsafe {
             core::arch::x86_64::cmpxchg16b(target, old, new, Ordering::SeqCst, Ordering::SeqCst)
         };

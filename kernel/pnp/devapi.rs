@@ -11,7 +11,7 @@ use crate::svc::capture;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::io::{
     DEVICE_OBJECT, DRIVER_DISPATCH, IRP, IRP_MJ_CLEANUP, IRP_MJ_CLOSE, IRP_MJ_CREATE,
     IRP_MJ_DEVICE_CONTROL, UNICODE_STRING,
@@ -100,7 +100,7 @@ const DN_DISABLEABLE: u32 = 0x0000_2000;
 const DN_NT_ENUMERATOR: u32 = 0x0080_0000;
 const DN_NT_DRIVER: u32 = 0x0100_0000;
 
-static DEVICE: AtomicPtr<DEVICE_OBJECT> = AtomicPtr::new(core::ptr::null_mut());
+// ATOMIC(stat): monotonic DevAPI notification registration cookie generator
 static NEXT_COOKIE: AtomicU64 = AtomicU64::new(1);
 /// Maximum concurrent `IOCTL_CM_REGISTER_NOTIFICATION` entries.
 const MAX_NOTIFICATIONS: usize = 256;
@@ -1500,6 +1500,5 @@ pub fn init() -> Result<(), &'static str> {
     unsafe {
         (*dev).Flags &= !0x0000_0080;
     }
-    DEVICE.store(dev, Ordering::Release);
     Ok(())
 }

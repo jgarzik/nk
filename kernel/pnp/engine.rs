@@ -52,6 +52,7 @@ const DO_BUS_ENUMERATED_DEVICE: u32 = 0x1000;
 /// ever materialize two live `&mut Claims` references, without raising IRQL or
 /// colliding with `Rank::TableLeaf` pool/tree locks inside claim closures.
 struct ClaimsCell {
+    // ATOMIC(lock): re-entrancy guard on PnP device-tree walk under ENGINE
     in_use: AtomicBool,
     inner: UnsafeCell<Claims>,
 }
@@ -112,10 +113,12 @@ static ENGINE: Engine = Engine {
 
 /// Set once every boot-start driver has had its turn: from then on a
 /// device's driver is loaded when the device needs it.
+// ATOMIC(debt(BootOnce)): one-shot flag set when boot-start drivers finish loading
 static BOOT_DRIVERS_LOADED: AtomicBool = AtomicBool::new(false);
 
 /// Number of device nodes in `State::SurpriseRemoved` waiting for open handles
 /// to close before `IRP_MN_REMOVE_DEVICE` can be delivered.
+// ATOMIC(stat): count of surprise-removed devnodes awaiting handle close
 static SURPRISE_PENDING: AtomicUsize = AtomicUsize::new(0);
 
 /// Called by `io::device::dereference` when a device's `ReferenceCount` drops

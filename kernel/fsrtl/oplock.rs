@@ -184,7 +184,7 @@ static OPLOCK_LOCK: SpinLock<OplockGlobal> = SpinLock::new(Rank::TableLeaf, Oplo
 /// # Safety
 /// `irp` is a live IRP.
 unsafe fn claim_irp_for_completion(irp: *mut IRP) -> bool {
-    // SAFETY: matches `IoCancelIrp`'s `AtomicPtr::swap(null, SeqCst)`.
+    // SAFETY: SeqCst pairs with `IoCancelIrp`'s `AtomicPtr::swap(null, SeqCst)` Dekker.
     let prev = unsafe {
         AtomicPtr::from_ptr(&raw mut (*irp).CancelRoutine)
             .swap(core::ptr::null_mut(), Ordering::SeqCst)
@@ -204,11 +204,13 @@ unsafe fn mark_pending_and_arm_cancel(irp: *mut IRP) -> bool {
         if !loc.is_null() {
             (*loc).Control |= SL_PENDING_RETURNED;
         }
+        // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
         AtomicPtr::from_ptr(&raw mut (*irp).CancelRoutine).store(
             cancel_oplock_irp as *const () as *mut c_void,
             Ordering::SeqCst,
         );
         if crate::io::irp::cancel_flag(irp).load(Ordering::SeqCst) != 0 {
+            // SeqCst: pairs with `IoCancelIrp`'s `swap(null, SeqCst)` to reclaim cancellation.
             let prev = AtomicPtr::from_ptr(&raw mut (*irp).CancelRoutine)
                 .swap(core::ptr::null_mut(), Ordering::SeqCst);
             if !prev.is_null() {

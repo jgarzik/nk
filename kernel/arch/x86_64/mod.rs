@@ -244,6 +244,7 @@ pub fn mm_init(_info: &BootInfo) {}
 /// Physical address of the System process's PML4: holds firmware's runtime
 /// regions in the low half and pre-allocated kernel PDPTs in every high-half
 /// slot (`256..512`).
+// ATOMIC(debt(BootOnce)): kernel root PML4 physical address set once at boot
 static SYSTEM_CR3: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Record the System PML4, rebuild its low half (`0..256`) from the final

@@ -27,7 +27,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::offset_of;
 use core::ops::Deref;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use nk_ntabi::status::*;
 
 /// Minimal `_MM_SESSION_SPACE`-compatible header stored at `EPROCESS.Session`,
@@ -38,10 +38,12 @@ pub struct Session {
     /// Total live references: `1` owned by [`SESSIONS`] while member processes
     /// exist (permanently for Session 0), plus `1` per active [`SessionRef`].
     /// `Session` and its `pdpt` are freed only when this count reaches `0`.
+    // ATOMIC(lock): Session object lifetime reference count
     reference_count: AtomicU32,
     pub flags: u32,
     /// Exact `_MM_SESSION_SPACE.SessionId` offset (8).
     pub session_id: u32,
+    // ATOMIC(debt(ps::SESSIONS)): member process count mutated under SESSIONS lock
     process_refs: AtomicU32,
     /// Physical address of this session's PDPT frame (installed at x86-64
     /// PML4 slot 498 for every process in this session).
@@ -53,6 +55,7 @@ pub struct Session {
     pub shadow_tables: PushLock<[Option<Arc<ShadowTable>>; 2]>,
     /// Per-session registered Win32k callout routine (`PsEstablishWin32Callouts`),
     /// or `0` if none is established for this session.
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): per-session Win32k callout routine published atomically
     win32_callout: AtomicUsize,
     /// Per-session region-backed kernel heaps (`(heap_base, KernelHeap meta ptr)`).
     pub region_heaps: PushLock<Vec<(usize, usize)>>,
@@ -165,9 +168,8 @@ static SESSIONS: PushLock<Vec<(u32, usize)>> =
 /// Session ID of the active local interactive console session (Session 0
 /// initially; updated to Session 1 when interactive session boots or via
 /// `RtlSetActiveConsoleId`).
+// ATOMIC(stat): active console session ID
 static ACTIVE_CONSOLE_ID: AtomicU32 = AtomicU32::new(0);
-/// Foreground process ID of the active console session.
-static CONSOLE_FOREGROUND_PID: AtomicU64 = AtomicU64::new(0);
 
 /// Return the active local console session ID.
 pub fn active_console_id() -> u32 {
@@ -180,9 +182,8 @@ pub fn set_active_console_id(session_id: u32) {
     crate::ke::time::set_shared_active_console_id(session_id);
 }
 
-/// Set the active console session's foreground PID and mirror it to `KUSER_SHARED_DATA`.
+/// Set the active console session's foreground PID in `KUSER_SHARED_DATA`.
 pub fn set_console_foreground_pid(pid: u64) {
-    CONSOLE_FOREGROUND_PID.store(pid, Ordering::Release);
     crate::ke::time::set_shared_console_foreground_pid(pid);
 }
 
@@ -373,6 +374,7 @@ pub(super) fn clear_all_win32_callouts_for_test() {
 /// Monotonic session-ID counter for `PROCESS_CREATE_FLAGS_CREATE_SESSION` and
 /// `SystemSessionCreate` (`0` for the first Session 0 leader, `1` for the first
 /// interactive user session, etc.).
+// ATOMIC(stat): monotonic session ID generator
 static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(0);
 
 /// Allocate the next session ID (`0`, `1`, `2`, ...) and advance
@@ -489,8 +491,6 @@ pub unsafe fn leave_process_session(proc_body: *mut super::process::Process) {
 #[repr(C)]
 struct SessionObject {
     session_id: u32,
-    state: AtomicU32,
-    sequence: AtomicU32,
 }
 
 // SAFETY: `SESSION_TYPE` bodies are `SessionObject` initialized before publication.
@@ -564,15 +564,9 @@ pub(crate) fn open_session(
             let sid = parse_session_id_from_name(&wide).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
             let start = crate::ob::resolve_namespace_root(root, false, rq)?;
             let leaf = crate::ob::leaf(&wide);
-            let obj = crate::ob::object::create_named_typed(
-                leaf,
-                SessionObject {
-                    session_id: sid,
-                    state: AtomicU32::new(1),
-                    sequence: AtomicU32::new(0),
-                },
-            )
-            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+            let obj =
+                crate::ob::object::create_named_typed(leaf, SessionObject { session_id: sid })
+                    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
             // SAFETY: caller passed `SeCreatePermanentPrivilege` above; kernel
             // creates the `\KernelObjects\Session*` entry on demand.
             let kern_rq = unsafe { crate::svc::capture::Requestor::kernel() };
@@ -632,9 +626,7 @@ pub(crate) fn notify_change_session(
         }
     }
     let held = crate::ob::handle::lookup::<SessionObject, SessionModifyAccess>(session_handle, rq)?;
-    held.state.store(new_state, Ordering::Release);
-    held.sequence
-        .store(change_sequence_number, Ordering::Release);
+    let _ = (new_state, change_sequence_number);
     if event == IO_SESSION_EVENT_CONNECTED && held.session_id != 0 {
         set_active_console_id(held.session_id);
     }

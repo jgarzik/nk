@@ -69,11 +69,13 @@ pub(crate) fn flush_process_write_buffers(
         ipi::call(
             u64::MAX,
             |_| {
+                // SeqCst: full-barrier ABI required by `NtFlushProcessWriteBuffers`.
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             },
             0,
         );
     } else {
+        // SeqCst: full-barrier ABI required by `NtFlushProcessWriteBuffers`.
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     }
     Ok(nk_ntabi::status::STATUS_SUCCESS)

@@ -36,6 +36,7 @@ pub extern "C" fn IoCreateArcName(_device: *mut nk_ntabi::io::DEVICE_OBJECT) -> 
 
 /// Whether the boot-start and system-start drivers have all been
 /// started: Windows' second phase of initialisation has begun.
+// ATOMIC(debt(BootOnce)): one-shot flag set once boot/system drivers finish starting
 static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Bytes of `BOOTDISK_INFORMATION_LITE` before its entries: the number

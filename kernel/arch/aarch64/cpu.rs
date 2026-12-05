@@ -54,6 +54,7 @@ static BOOT_CPU: Shared = Shared(UnsafeCell::new(CpuArea {
 /// armed on every CPU). Read from assembly leaves and context switches before
 /// executing PAN system register instructions so CPUs without PAN never trap.
 #[unsafe(no_mangle)]
+// ATOMIC(abi): read by aarch64 assembly trap/usercopy stubs
 pub static NK_PAN_ENABLED: AtomicU8 = AtomicU8::new(0);
 
 /// Whether hardware Privileged Access Never (`PSTATE.PAN`) is active.
@@ -95,6 +96,7 @@ fn init_pan(is_bsp: bool) {
 }
 
 /// Each processor's area, by processor number; null until it has one.
+// ATOMIC(protocol(Per-CPU State)): per-CPU CpuArea pointer table published on bring-up
 static AREAS: [AtomicPtr<CpuArea>; MAX_CPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS];
 

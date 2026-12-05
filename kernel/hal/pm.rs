@@ -10,46 +10,41 @@ use super::dispatch::{HalAcpiDispatchTable, acpi_slot};
 use super::platform;
 use crate::arch;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use nk_acpi::{PM_REGISTERS, RegisterSpace};
+use nk_ke::BootOnce;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
     STATUS_SUCCESS,
 };
 
 /// How a block is reached.
-const ABSENT: u32 = 0;
-const PORT: u32 = 1;
-const MEMORY: u32 = 2;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Port,
+    Memory,
+}
 
 /// One register block: how it is reached, where (a port, or the address
 /// its memory is mapped at), the size of an access, and total mapped length.
 struct Block {
-    kind: AtomicU32,
-    base: AtomicUsize,
-    access: AtomicU32,
-    length: AtomicU32,
+    kind: Kind,
+    base: usize,
+    access: u32,
+    length: u32,
 }
 
-static BLOCKS: [Block; PM_REGISTERS] = [const {
-    Block {
-        kind: AtomicU32::new(ABSENT),
-        base: AtomicUsize::new(0),
-        access: AtomicU32::new(0),
-        length: AtomicU32::new(0),
-    }
-}; PM_REGISTERS];
+static BLOCKS: [BootOnce<Block>; PM_REGISTERS] = [const { BootOnce::new() }; PM_REGISTERS];
 
 /// Set the blocks up from the firmware's FADT and put the routines in
 /// their slots. Once, after the machine's description is known and
 /// before any driver runs.
 pub fn init() {
     if let Some(fadt) = platform::acpi_table(b"FACP", None, None) {
-        for (block, register) in BLOCKS.iter().zip(nk_acpi::pm_registers(fadt)) {
+        for (slot, register) in BLOCKS.iter().zip(nk_acpi::pm_registers(fadt)) {
             let Some(register) = register else { continue };
             let mapped_len = register.length.max(8);
             let (kind, base) = match register.space {
-                RegisterSpace::Port(port) => (PORT, usize::from(port)),
+                RegisterSpace::Port(port) => (Kind::Port, usize::from(port)),
                 RegisterSpace::Memory(at) => {
                     let protection = nk_mm::protect::Protection {
                         access: true,
@@ -59,15 +54,17 @@ pub fn init() {
                     };
                     // Mapped for good: the block is the machine's.
                     match crate::mm::io::map_physical(at, mapped_len as usize, protection) {
-                        Some(mapped) => (MEMORY, mapped.addr()),
+                        Some(mapped) => (Kind::Memory, mapped.addr()),
                         None => continue,
                     }
                 }
             };
-            block.base.store(base, Ordering::Relaxed);
-            block.access.store(register.access, Ordering::Relaxed);
-            block.length.store(mapped_len, Ordering::Relaxed);
-            block.kind.store(kind, Ordering::Release);
+            let _ = slot.try_init(Block {
+                kind,
+                base,
+                access: register.access,
+                length: mapped_len,
+            });
         }
     }
     let table = &HalAcpiDispatchTable;
@@ -91,8 +88,7 @@ pub fn init() {
 
 /// The block numbered `register`, if the machine has it.
 fn block(register: i32) -> Option<&'static Block> {
-    let block = BLOCKS.get(usize::try_from(register).ok()?)?;
-    (block.kind.load(Ordering::Acquire) != ABSENT).then_some(block)
+    BLOCKS.get(usize::try_from(register).ok()?)?.try_get()
 }
 
 /// `HalAcpiPmRegisterAvailable`: success if the machine has the block,
@@ -111,12 +107,12 @@ pub extern "C" fn HalAcpiPmRegisterAvailable(register: i32) -> NTSTATUS {
 /// The block is the machine's ACPI hardware, and the caller the ACPI
 /// driver, whose registers these are.
 unsafe fn access(block: &Block, offset: u32, write: Option<u32>) -> u32 {
-    let size = block.access.load(Ordering::Relaxed);
-    let base = block.base.load(Ordering::Relaxed) + offset as usize;
+    let size = block.access;
+    let base = block.base + offset as usize;
     // SAFETY: per the contract; a mapped block is device memory mapped
     // in `init`, read and written with volatile accesses of its size.
     unsafe {
-        if block.kind.load(Ordering::Relaxed) == PORT {
+        if block.kind == Kind::Port {
             match write {
                 Some(value) => {
                     arch::port_write(base as u16, size, value);
@@ -158,11 +154,11 @@ pub unsafe extern "C" fn HalAcpiPmRegisterRead(
     let Some(block) = block(register) else {
         return STATUS_NOT_SUPPORTED;
     };
-    let size = block.access.load(Ordering::Relaxed);
+    let size = block.access;
     if size > length {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    let block_len = block.length.load(Ordering::Relaxed);
+    let block_len = block.length;
     if offset.checked_add(size).is_none_or(|end| end > block_len) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -193,11 +189,11 @@ pub unsafe extern "C" fn HalAcpiPmRegisterWrite(
     let Some(block) = block(register) else {
         return STATUS_NOT_SUPPORTED;
     };
-    let size = block.access.load(Ordering::Relaxed);
+    let size = block.access;
     if size > length {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    let block_len = block.length.load(Ordering::Relaxed);
+    let block_len = block.length;
     if offset.checked_add(size).is_none_or(|end| end > block_len) {
         return STATUS_INVALID_PARAMETER;
     }

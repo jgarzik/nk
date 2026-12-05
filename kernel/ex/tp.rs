@@ -71,7 +71,9 @@ struct WcpPayload {
 #[repr(C)]
 pub struct WaitCompletionPacket {
     wait_block: object::Opaque<KWAIT_BLOCK>,
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): intrusive wait-completion wake list handoff
     wake_link: AtomicPtr<WaitCompletionPacket>,
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): wait association generation distinguishing stale completions
     wait_gen: AtomicU64,
     /// Passive-level serializer for `NtAssociateWaitCompletionPacket` and
     /// `NtCancelWaitCompletionPacket` so concurrent associate/cancel calls
@@ -288,7 +290,7 @@ pub(crate) fn associate_wait_completion_packet(
         let signaled_now = unsafe {
             let _lock = ObjectLock::take(target_hdr);
             if ke_obj::signal(target_hdr).load(Ordering::Relaxed) > 0 {
-                ke_obj::take(target_hdr, core::ptr::null_mut());
+                ke_obj::take(target_hdr, ke_obj::TakeReason::Wcp);
                 true
             } else {
                 let block = wcp_ref.wait_block.as_ptr();

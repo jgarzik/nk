@@ -28,6 +28,7 @@ use nk_ntabi::ke::{
 /// progress, where a driver's bugcheck callback reads them through the
 /// address its import is bound to. Zero until the system stops with a
 /// Windows code and parameters.
+// ATOMIC(protocol(IPI and Cross-CPU Barriers)): KiBugCheckData words published by stopping CPU for driver callbacks
 pub struct BugCheckData([AtomicUsize; 5]);
 
 impl BugCheckData {

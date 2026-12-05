@@ -395,7 +395,7 @@ unsafe fn atomic<'a>(header: *const RTL_BITMAP, index: usize) -> &'a AtomicU32 {
 /// `header` is an initialised bitmap that has the run.
 pub unsafe extern "C" fn RtlInterlockedSetBitRun(header: *mut RTL_BITMAP, start: u32, count: u32) {
     for (index, mask) in bitmap::words(start, count) {
-        // SAFETY: per the contract.
+        // SAFETY: per the contract; SeqCst full-barrier ABI required by `RtlInterlockedSetBitRun`.
         unsafe { atomic(header, index) }.fetch_or(mask, Ordering::SeqCst);
     }
 }
@@ -411,7 +411,7 @@ pub unsafe extern "C" fn RtlInterlockedClearBitRun(
     count: u32,
 ) {
     for (index, mask) in bitmap::words(start, count) {
-        // SAFETY: per the contract.
+        // SAFETY: per the contract; SeqCst full-barrier ABI required by `RtlInterlockedClearBitRun`.
         unsafe { atomic(header, index) }.fetch_and(!mask, Ordering::SeqCst);
     }
 }
@@ -431,14 +431,14 @@ pub unsafe extern "C" fn RtlInterlockedSetClearRun(
     count: u32,
 ) -> u32 {
     for (taken, (index, mask)) in bitmap::words(start, count).enumerate() {
-        // SAFETY: per the contract.
+        // SAFETY: per the contract; SeqCst full-barrier ABI required by `RtlInterlockedSetClearRun`.
         let word = unsafe { atomic(header, index) };
         let took = word.try_update(Ordering::SeqCst, Ordering::SeqCst, |bits| {
             (bits & mask == 0).then_some(bits | mask)
         });
         if took.is_err() {
             for (index, mask) in bitmap::words(start, count).take(taken) {
-                // SAFETY: per the contract.
+                // SAFETY: per the contract; SeqCst full-barrier ABI rollback.
                 unsafe { atomic(header, index) }.fetch_and(!mask, Ordering::SeqCst);
             }
             return 0;

@@ -66,6 +66,7 @@ impl OverflowQueue {
 
 static NORMAL_QUEUE: OverflowQueue = OverflowQueue::new();
 static PAGING_QUEUE: OverflowQueue = OverflowQueue::new();
+// ATOMIC(debt(BootOnce)): one-shot flag for overflow worker pool startup
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 fn worker_loop(queue_idx: usize) {

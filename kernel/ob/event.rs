@@ -304,6 +304,26 @@ pub(super) fn wait_for_single_object_inner(
 
 const EVENT_MODIFY_STATE: u32 = 0x2;
 
+/// Signal a live [`KEVENT`] held by an [`ObRef`], returning its previous state.
+pub(crate) fn signal_event_ref(ev: &ObRef<nk_ntabi::ke::KEVENT>) -> i32 {
+    // SAFETY: `ev` holds a reference keeping the initialized `KEVENT` alive.
+    unsafe { wait::KeSetEvent(ev.as_ptr(), 0, 0) }
+}
+
+/// Reset a live [`KEVENT`] held by an [`ObRef`], returning its previous state.
+pub(crate) fn reset_event_ref(ev: &ObRef<nk_ntabi::ke::KEVENT>) -> i32 {
+    // SAFETY: `ev` holds a reference keeping the initialized `KEVENT` alive.
+    unsafe { wait::KeResetEvent(ev.as_ptr()) }
+}
+
+/// Block indefinitely at `<= APC_LEVEL` until the live [`KEVENT`] held by
+/// `ev` becomes signaled.
+pub(crate) fn wait_event_ref(ev: &ObRef<nk_ntabi::ke::KEVENT>) {
+    // SAFETY: `ev` holds a reference keeping the initialized `KEVENT` alive
+    // for the duration of the kernel-mode wait.
+    unsafe { wait::wait(Some(ev.as_ptr().cast()), None) };
+}
+
 /// [`NtSetEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwsetevent).
 pub(crate) fn set_event(
     rq: &Requestor<'_>,
@@ -311,8 +331,7 @@ pub(crate) fn set_event(
     previous_state: UserOut<'_, i32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event_handle, rq)?;
-    // SAFETY: `held` keeps the `KEVENT` alive.
-    let prev = unsafe { wait::KeSetEvent(held.as_ptr(), 0, 0) };
+    let prev = signal_event_ref(&held);
     previous_state.write_opt(prev)?;
     Ok(STATUS_SUCCESS)
 }
@@ -324,8 +343,7 @@ pub(crate) fn reset_event(
     previous_state: UserOut<'_, i32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event_handle, rq)?;
-    // SAFETY: `held` keeps the `KEVENT` alive.
-    let prev = unsafe { wait::KeResetEvent(held.as_ptr()) };
+    let prev = reset_event_ref(&held);
     previous_state.write_opt(prev)?;
     Ok(STATUS_SUCCESS)
 }
@@ -884,12 +902,8 @@ pub(crate) fn pulse_event(
     previous_state: UserOut<'_, i32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event_handle, rq)?;
-    // SAFETY: `held` is a live `KEVENT`.
-    let prev = unsafe {
-        let p = crate::ke::wait::KeSetEvent(held.as_ptr(), 0, 0);
-        crate::ke::wait::KeResetEvent(held.as_ptr());
-        p
-    };
+    let prev = signal_event_ref(&held);
+    reset_event_ref(&held);
     previous_state.write_opt(prev)?;
     Ok(STATUS_SUCCESS)
 }

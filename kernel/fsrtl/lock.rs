@@ -91,6 +91,7 @@ impl RangeLock {
 
 /// Monotonic lock-record ID generator so global waiting-IRP queues never alias
 /// freed or recycled `LockRecord` heap addresses.
+// ATOMIC(stat): monotonic file-lock record ID generator
 static NEXT_LOCK_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A blocked lock-control IRP waiting for conflicting byte-range locks to be released.
@@ -239,7 +240,7 @@ unsafe fn ensure_record(lock: *mut FILE_LOCK) -> *mut LockRecord {
 /// # Safety
 /// Caller holds `FILE_LOCK_SPIN` and `irp_ptr` is live.
 unsafe fn claim_waiting_irp(g: &mut FileLockGlobal, irp_ptr: *mut IRP) -> bool {
-    // SAFETY: matches `IoCancelIrp` SeqCst protocol.
+    // SAFETY: SeqCst pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
     let prev = unsafe {
         AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine)
             .swap(core::ptr::null_mut(), Ordering::SeqCst)
@@ -272,17 +273,19 @@ unsafe fn arm_waiting_irp(
             context,
         },
     );
-    // SAFETY: matches `IoCancelIrp` SeqCst protocol.
+    // SAFETY: caller holds `FILE_LOCK_SPIN`; `irp_ptr` is live.
     unsafe {
         let loc = (*irp_ptr).CurrentStackLocation;
         if !loc.is_null() {
             (*loc).Control |= SL_PENDING_RETURNED;
         }
+        // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
         AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine).store(
             cancel_lock_irp as *const () as *mut c_void,
             Ordering::SeqCst,
         );
         if crate::io::irp::cancel_flag(irp_ptr).load(Ordering::SeqCst) != 0 {
+            // SeqCst: pairs with `IoCancelIrp`'s `swap(null, SeqCst)` to reclaim cancellation.
             let prev = AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine)
                 .swap(core::ptr::null_mut(), Ordering::SeqCst);
             if !prev.is_null() {

@@ -23,7 +23,9 @@
 //! needs.
 
 use super::vacb::{self, View};
-use super::{DIRTY, MASTER, Scm, TAG_BCB, alloc_in_pool, cache_manager_bugcheck, cached, flag};
+use super::{
+    CcDirtyLock, DIRTY, MASTER, Scm, TAG_BCB, alloc_in_pool, cache_manager_bugcheck, cached, flag,
+};
 use super::{free_in_pool, or_raise};
 use crate::arch::seh::{Context, fourth_argument, stack_argument};
 use crate::ex::resource;
@@ -32,8 +34,9 @@ use crate::mm::{PAGE_SIZE, flush, map};
 use alloc::vec::Vec;
 use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use nk_cc::bcblist::{self, BCB_NODE, Entry, Handle, OBCB_NODE};
+use nk_ke::{LockedCell, PeekBool};
 use nk_mm::pt::Prot;
 use nk_ntabi::cc::*;
 use nk_ntabi::ex::ERESOURCE;
@@ -50,12 +53,12 @@ const NO_VACB: usize = usize::MAX;
 pub struct Bcb {
     node_type: u16,
     /// Under [`DIRTY`].
-    dirty: AtomicBool,
+    pub(super) dirty: PeekBool<CcDirtyLock>,
     pub byte_length: u32,
     pub file_offset: u64,
     pub beyond_last_byte: u64,
-    pub oldest_lsn: AtomicI64,
-    pub newest_lsn: AtomicI64,
+    pub oldest_lsn: LockedCell<i64, CcDirtyLock>,
+    pub newest_lsn: LockedCell<i64, CcDirtyLock>,
     // Under the map's BCB mutex.
     pin_count: Cell<u32>,
     /// Whether active single-BCB pins on this BCB hold its resource, latched
@@ -65,7 +68,9 @@ pub struct Bcb {
     uses_resource: Cell<bool>,
     /// VACB index (`NO_VACB` when unmapped), paired with `base_address` via
     /// Acquire/Release ordering so `take_dirty_run` can read them race-free.
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): VACB index published Release with base_address for take_dirty_run
     vacb: AtomicUsize,
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): mapped VA published Release with vacb for take_dirty_run
     base_address: AtomicUsize,
     pub scm: *const Scm,
     resource: UnsafeCell<ERESOURCE>,
@@ -77,7 +82,7 @@ impl Bcb {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Acquire)
+        self.dirty.peek_acquire()
     }
 
     fn entry(&self) -> Entry {
@@ -113,7 +118,9 @@ fn uses_resource(scm: &Scm) -> bool {
 #[repr(C)]
 struct Obcb {
     node_type: u16,
+    // ATOMIC(debt(Scm.bcb_lock)): tracks BCB resource ownership across pin/unpin
     holds_resource: AtomicBool,
+    // ATOMIC(lock): pin reference count gating BCB unpin and resource release
     ref_count: AtomicU32,
     scm: *const Scm,
     /// Non-null when created by `CcRemapBcb`: holds one reference on `parent`
@@ -499,7 +506,7 @@ fn pin_file_data(
     routine: &str,
 ) -> Result<Option<(*mut Bcb, usize, bool)>, NTSTATUS> {
     let wait = flags & PIN_WAIT != 0;
-    let section_size = scm.section_size.load(Ordering::Acquire);
+    let section_size = scm.section_size.peek_acquire();
     let end = match offset.checked_add(u64::from(length)) {
         Some(e) if e <= section_size => e,
         _ => cache_manager_bugcheck(format_args!(
@@ -529,12 +536,12 @@ fn pin_file_data(
     let fresh = alloc_in_pool(
         Bcb {
             node_type: BCB_NODE,
-            dirty: AtomicBool::new(false),
+            dirty: PeekBool::new(false),
             byte_length: (bcb_end - bcb_offset) as u32,
             file_offset: bcb_offset,
             beyond_last_byte: bcb_end,
-            oldest_lsn: AtomicI64::new(0),
-            newest_lsn: AtomicI64::new(0),
+            oldest_lsn: LockedCell::new(0),
+            newest_lsn: LockedCell::new(0),
             pin_count: Cell::new(0),
             uses_resource: Cell::new(false),
             vacb: AtomicUsize::new(NO_VACB),
@@ -973,14 +980,14 @@ fn set_dirty(b: &Bcb, lsn: Option<i64>) {
         let _m = MASTER.lock();
         let mut d = DIRTY.lock();
         if let Some(lsn) = lsn {
-            if b.oldest_lsn.load(Ordering::Relaxed) == 0 {
-                b.oldest_lsn.store(lsn, Ordering::Release);
+            if b.oldest_lsn.read(&d) == 0 {
+                b.oldest_lsn.set(&mut d, lsn);
             }
-            b.newest_lsn.store(lsn, Ordering::Release);
+            b.newest_lsn.set(&mut d, lsn);
         }
-        if !b.dirty.swap(true, Ordering::AcqRel) {
+        if !b.dirty.replace_release(&mut d, true) {
             let pages = b.pages();
-            scm.dirty_pages.fetch_add(pages, Ordering::AcqRel);
+            scm.dirty_pages.update_release(&mut d, |p| p + pages);
             d.pages += pages;
             true
         } else {
@@ -1000,17 +1007,17 @@ fn restore_dirty_lsns(b: &Bcb, oldest_lsn: i64, newest_lsn: i64) {
     let became_dirty = {
         let _m = MASTER.lock();
         let mut d = DIRTY.lock();
-        let cur_oldest = b.oldest_lsn.load(Ordering::Relaxed);
+        let cur_oldest = b.oldest_lsn.read(&d);
         if oldest_lsn != 0 && (cur_oldest == 0 || oldest_lsn < cur_oldest) {
-            b.oldest_lsn.store(oldest_lsn, Ordering::Release);
+            b.oldest_lsn.set(&mut d, oldest_lsn);
         }
-        let cur_newest = b.newest_lsn.load(Ordering::Relaxed);
+        let cur_newest = b.newest_lsn.read(&d);
         if newest_lsn != 0 && newest_lsn > cur_newest {
-            b.newest_lsn.store(newest_lsn, Ordering::Release);
+            b.newest_lsn.set(&mut d, newest_lsn);
         }
-        if !b.dirty.swap(true, Ordering::AcqRel) {
+        if !b.dirty.replace_release(&mut d, true) {
             let pages = b.pages();
-            scm.dirty_pages.fetch_add(pages, Ordering::AcqRel);
+            scm.dirty_pages.update_release(&mut d, |p| p + pages);
             d.pages += pages;
             true
         } else {
@@ -1029,14 +1036,14 @@ pub fn set_clean(b: &Bcb) -> (bool, i64, i64) {
     // SAFETY: a BCB names its live map.
     let scm = unsafe { &*b.scm };
     let mut d = DIRTY.lock();
-    let was_dirty = b.dirty.swap(false, Ordering::AcqRel);
+    let was_dirty = b.dirty.replace_release(&mut d, false);
     if was_dirty {
         let pages = b.pages();
-        scm.dirty_pages.fetch_sub(pages, Ordering::AcqRel);
+        scm.dirty_pages.update_release(&mut d, |p| p - pages);
         d.pages -= pages;
     }
-    let oldest = b.oldest_lsn.swap(0, Ordering::AcqRel);
-    let newest = b.newest_lsn.swap(0, Ordering::AcqRel);
+    let oldest = b.oldest_lsn.replace(&mut d, 0);
+    let newest = b.newest_lsn.replace(&mut d, 0);
     (was_dirty, oldest, newest)
 }
 
@@ -1325,13 +1332,13 @@ pub unsafe extern "C" fn CcGetFileObjectFromBcb(bcb: *mut c_void) -> *mut FILE_O
             // SAFETY: `bcb` is a live BCB handle.
             let b = unsafe { bcb_of(bcb.addr(), "CcGetFileObjectFromBcb") };
             // SAFETY: a BCB names its live map.
-            unsafe { (*b.scm).file_object.get() }
+            unsafe { (*b.scm).file_object.peek_acquire() }
         }
         Handle::Obcb => {
             // SAFETY: `bcb` is a live OBCB handle.
             let ob = unsafe { obcb_of(bcb.addr()) };
             // SAFETY: `ob` names its live map.
-            unsafe { (*ob.scm).file_object.get() }
+            unsafe { (*ob.scm).file_object.peek_acquire() }
         }
         other => cache_manager_bugcheck(format_args!(
             "CcGetFileObjectFromBcb was given {bcb:p} ({other:?})"

@@ -12,16 +12,17 @@
 
 use super::vacb::{self, Busy};
 use super::{
-    MASTER, Pcm, Scm, TAG_PCM, TAG_SCM, alloc_in_pool, cache_manager_bugcheck, flag, free_in_pool,
-    or_raise, trace, wait_lifecycle, wake_lifecycle_waiters,
+    MASTER, MasterGuard, Pcm, Scm, TAG_PCM, TAG_SCM, alloc_in_pool, cache_manager_bugcheck, flag,
+    free_in_pool, or_raise, trace, wait_lifecycle, wake_lifecycle_waiters,
 };
 use crate::arch::seh::{Context, fourth_argument, stack_argument};
 use crate::mm::{flush, section};
 use crate::ob::object;
-use core::cell::{Cell, UnsafeCell};
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use nk_cc::mbcb::Mbcb;
 use nk_cc::uninit::{self, Outcome};
+use nk_ke::{LockedCell, PeekI64, PeekPtr, PeekU32, PeekU64};
 use nk_ntabi::cc::*;
 use nk_ntabi::io::{FILE_OBJECT, SECTION_OBJECT_POINTERS};
 use nk_ntabi::status::*;
@@ -31,11 +32,11 @@ const READ_AHEAD_MASK: u32 = 0xFFFF;
 
 fn new_pcm(file: *mut FILE_OBJECT, scm: *mut Scm) -> Pcm {
     Pcm {
-        file_object: Cell::new(file),
-        scm: Cell::new(scm),
-        next: Cell::new(core::ptr::null_mut()),
-        history: Cell::new(nk_cc::readahead::History::default()),
-        read_ahead_mask: core::sync::atomic::AtomicU32::new(READ_AHEAD_MASK),
+        file_object: LockedCell::new(file),
+        scm: LockedCell::new(scm),
+        next: LockedCell::new(core::ptr::null_mut()),
+        history: LockedCell::new(nk_cc::readahead::History::default()),
+        read_ahead_mask: LockedCell::new(READ_AHEAD_MASK),
     }
 }
 
@@ -47,39 +48,38 @@ fn new_scm(
 ) -> *mut Scm {
     let scm = alloc_in_pool(
         Scm {
-            open_count: Cell::new(0),
-            refs: Cell::new(1),
-            flags: core::sync::atomic::AtomicU32::new(flag::BEING_CREATED),
-            file_size: core::sync::atomic::AtomicI64::new(0),
-            valid_data_length: core::sync::atomic::AtomicI64::new(0),
-            valid_data_goal: core::sync::atomic::AtomicI64::new(0),
-            section_size: core::sync::atomic::AtomicU64::new(0),
-            next: Cell::new(core::ptr::null_mut()),
-            prev: Cell::new(core::ptr::null_mut()),
-            privates: Cell::new(core::ptr::null_mut()),
-            uninit_events: Cell::new(core::ptr::null_mut()),
-            inflight: Cell::new(core::ptr::null_mut()),
-            flush_waiters: Cell::new(core::ptr::null_mut()),
-            drain: Cell::new(nk_cc::drain::MapDrainState::new()),
-            log_handle: Cell::new(core::ptr::null_mut()),
-            flush_to_lsn: Cell::new(None),
-            query_log_flags: Cell::new(0),
-            parallel_flush: core::sync::atomic::AtomicBool::new(false),
+            open_count: LockedCell::new(0),
+            refs: LockedCell::new(1),
+            flags: PeekU32::new(flag::BEING_CREATED),
+            file_size: PeekI64::new(0),
+            valid_data_length: LockedCell::new(0),
+            valid_data_goal: LockedCell::new(0),
+            section_size: PeekU64::new(0),
+            next: LockedCell::new(core::ptr::null_mut()),
+            prev: LockedCell::new(core::ptr::null_mut()),
+            privates: LockedCell::new(core::ptr::null_mut()),
+            uninit_events: LockedCell::new(core::ptr::null_mut()),
+            inflight: LockedCell::new(core::ptr::null_mut()),
+            flush_waiters: LockedCell::new(core::ptr::null_mut()),
+            drain: LockedCell::new(nk_cc::drain::MapDrainState::new()),
+            log_handle: LockedCell::new(core::ptr::null_mut()),
+            flush_to_lsn: LockedCell::new(None),
+            query_log_flags: LockedCell::new(0),
             sop,
-            file_object: Cell::new(core::ptr::null_mut()),
+            file_object: PeekPtr::new(core::ptr::null_mut()),
             callbacks,
             lazy_write_context: context,
-            pages_to_write: core::sync::atomic::AtomicU64::new(0),
+            pages_to_write: PeekU64::new(0),
             section: UnsafeCell::new(None),
             index: UnsafeCell::new(None),
-            dirty_pages: core::sync::atomic::AtomicU64::new(0),
+            dirty_pages: PeekU64::new(0),
             bcb_lock: crate::ex::pushlock::RankedGuardedMutex::new_zeroed(
                 crate::ex::pushlock::PassiveRank::CcBcb,
             ),
             bcbs: UnsafeCell::new(alloc::vec::Vec::new()),
             mbcb: UnsafeCell::new(Mbcb::new()),
             pcm: new_pcm(core::ptr::null_mut(), core::ptr::null_mut()),
-            pcm_used: Cell::new(false),
+            pcm_used: LockedCell::new(false),
         },
         TAG_SCM,
     );
@@ -94,13 +94,14 @@ fn new_scm(
 }
 
 /// Link `scm` at the head of the list of maps.
-fn link(m: &mut super::Master, scm: &Scm) {
+fn link(m: &mut MasterGuard, scm: &Scm) {
     let ptr = core::ptr::from_ref(scm).cast_mut();
-    scm.prev.set(core::ptr::null_mut());
-    scm.next.set(m.head);
+    let head_ptr = m.head;
+    scm.prev.set(m, core::ptr::null_mut());
+    scm.next.set(m, head_ptr);
     // SAFETY: maps on the list are live under the lock.
-    if let Some(head) = unsafe { m.head.as_ref() } {
-        head.prev.set(ptr);
+    if let Some(head) = unsafe { head_ptr.as_ref() } {
+        head.prev.set(m, ptr);
     } else {
         m.tail = ptr;
     }
@@ -108,49 +109,49 @@ fn link(m: &mut super::Master, scm: &Scm) {
 }
 
 /// Every published (no longer `BEING_CREATED`) shared cache map, under `MASTER`.
-pub fn each(m: &super::Master, mut f: impl FnMut(&Scm)) {
+pub fn each(m: &MasterGuard, mut f: impl FnMut(&MasterGuard, &Scm)) {
     let mut at = m.head;
     // SAFETY: maps on the list are live under the lock.
     while let Some(scm) = unsafe { at.as_ref() } {
-        if scm.flags() & flag::BEING_CREATED == 0 {
-            f(scm);
+        if scm.flags.get(m) & flag::BEING_CREATED == 0 {
+            f(m, scm);
         }
-        at = scm.next.get();
+        at = scm.next.read(m);
     }
 }
 
 /// Move `scm` to the tail of `m`'s list so subsequent scans visit other
 /// maps before retrying `scm`.
-pub fn move_to_tail(m: &mut super::Master, scm: &Scm) {
+pub fn move_to_tail(m: &mut MasterGuard, scm: &Scm) {
     let ptr = core::ptr::from_ref(scm).cast_mut();
     if m.tail == ptr {
         return;
     }
-    let (prev, next) = (scm.prev.get(), scm.next.get());
+    let (prev, next) = (scm.prev.read(m), scm.next.read(m));
     // SAFETY: maps on the list are live under the lock.
     unsafe {
         match prev.as_ref() {
-            Some(p) => p.next.set(next),
+            Some(p) => p.next.set(m, next),
             None => m.head = next,
         }
         if let Some(n) = next.as_ref() {
-            n.prev.set(prev);
+            n.prev.set(m, prev);
         }
         let old_tail = m.tail;
         if let Some(t) = old_tail.as_ref() {
-            t.next.set(ptr);
+            t.next.set(m, ptr);
         } else {
             m.head = ptr;
         }
-        scm.prev.set(old_tail);
-        scm.next.set(core::ptr::null_mut());
+        scm.prev.set(m, old_tail);
+        scm.next.set(m, core::ptr::null_mut());
         m.tail = ptr;
     }
 }
 
 /// Traverse every map currently on `m`'s list at most once, rotating any
 /// map for which `f` returns `true` to the tail for round-robin fairness.
-pub fn scan_fair(m: &mut super::Master, mut f: impl FnMut(&Scm) -> bool) {
+pub fn scan_fair(m: &mut MasterGuard, mut f: impl FnMut(&mut MasterGuard, &Scm) -> bool) {
     let orig_tail = m.tail;
     if orig_tail.is_null() {
         return;
@@ -159,9 +160,9 @@ pub fn scan_fair(m: &mut super::Master, mut f: impl FnMut(&Scm) -> bool) {
     // SAFETY: maps on the list are live under the lock; reading `next`
     // before moving `scm` to the tail preserves the snapshot order.
     while let Some(scm) = unsafe { at.as_ref() } {
-        let next = scm.next.get();
+        let next = scm.next.read(m);
         let is_last = core::ptr::eq(scm, orig_tail);
-        if f(scm) {
+        if f(m, scm) {
             move_to_tail(m, scm);
         }
         if is_last {
@@ -172,21 +173,21 @@ pub fn scan_fair(m: &mut super::Master, mut f: impl FnMut(&Scm) -> bool) {
 }
 
 /// Take `scm` off the list.
-fn unlink(m: &mut super::Master, scm: &Scm) {
-    let (prev, next) = (scm.prev.get(), scm.next.get());
+fn unlink(m: &mut MasterGuard, scm: &Scm) {
+    let (prev, next) = (scm.prev.read(m), scm.next.read(m));
     // SAFETY: as in `link`.
     unsafe {
         match prev.as_ref() {
-            Some(p) => p.next.set(next),
+            Some(p) => p.next.set(m, next),
             None => m.head = next,
         }
         match next.as_ref() {
-            Some(n) => n.prev.set(prev),
+            Some(n) => n.prev.set(m, prev),
             None => m.tail = prev,
         }
     }
-    scm.next.set(core::ptr::null_mut());
-    scm.prev.set(core::ptr::null_mut());
+    scm.next.set(m, core::ptr::null_mut());
+    scm.prev.set(m, core::ptr::null_mut());
 }
 
 /// [`CcInitializeCacheMapEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccinitializecachemapex):
@@ -283,18 +284,19 @@ unsafe fn initialize(
                 // SAFETY: the fresh map, not yet seen by anyone else.
                 let s = unsafe { &*fresh };
                 if pin_access {
-                    s.set_flags(s.flags() | flag::PIN_ACCESS);
+                    let f = s.flags.get(&m) | flag::PIN_ACCESS;
+                    s.set_flags(&mut m, f);
                 }
                 link(&mut m, s);
                 // SAFETY: as above.
                 unsafe { (*sop).SharedCacheMap = fresh.cast() };
                 break (fresh, true);
             }
-            Some(s) if s.flags() & (flag::BEING_CREATED | flag::BEING_DELETED) != 0 => {
+            Some(s) if s.flags.get(&m) & (flag::BEING_CREATED | flag::BEING_DELETED) != 0 => {
                 wait_lifecycle(m, sop);
             }
             Some(s) => {
-                s.refs.set(s.refs.get() + 1);
+                s.refs.update(&mut m, |r| r + 1);
                 break (existing, false);
             }
         }
@@ -331,31 +333,31 @@ unsafe fn initialize(
     let scm = unsafe { &*scm_ptr };
     // The file object's private map.
     let used_spare = {
-        let _m = MASTER.lock();
+        let mut m = MASTER.lock();
         // SAFETY: the file object's field is the cache manager's.
         let has = unsafe { !(*file).PrivateCacheMap.is_null() };
         let mut used_spare = false;
         if !has {
-            let pcm = if scm.pcm_used.get() {
+            let pcm = if scm.pcm_used.read(&m) {
                 used_spare = true;
                 spare
             } else {
-                scm.pcm_used.set(true);
+                scm.pcm_used.set(&mut m, true);
                 core::ptr::from_ref(&scm.pcm).cast_mut()
             };
             // SAFETY: a private map not yet on any list, ours.
-            unsafe {
-                let p = &*pcm;
-                p.file_object.set(file);
-                p.scm.set(core::ptr::from_ref(scm).cast_mut());
-                p.next.set(scm.privates.get());
-                scm.privates.set(pcm);
-                (*file).PrivateCacheMap = pcm.cast();
-            }
-            scm.open_count.set(scm.open_count.get() + 1);
+            let p = unsafe { &*pcm };
+            p.file_object.set(&mut m, file);
+            p.scm.set(&mut m, core::ptr::from_ref(scm).cast_mut());
+            let prev_head = scm.privates.read(&m);
+            p.next.set(&mut m, prev_head);
+            scm.privates.set(&mut m, pcm);
+            // SAFETY: `file` is a live `FILE_OBJECT`; `PrivateCacheMap` is ours under `MASTER`.
+            unsafe { (*file).PrivateCacheMap = pcm.cast() };
+            scm.open_count.update(&mut m, |c| c + 1);
         }
-        let open_count = scm.open_count.get();
-        scm.refs.set(scm.refs.get() - 1);
+        let open_count = scm.open_count.read(&m);
+        scm.refs.update(&mut m, |r| r - 1);
         (used_spare, open_count)
     };
     let (used_spare, open_count) = used_spare;
@@ -403,16 +405,13 @@ fn create(scm: &Scm, file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> Result<()
     }
     let waiters = {
         let mut m = MASTER.lock();
-        scm.file_object.set(file);
-        scm.section_size
-            .store(size, core::sync::atomic::Ordering::Release);
-        scm.file_size
-            .store(sizes.FileSize, core::sync::atomic::Ordering::Release);
-        scm.valid_data_length
-            .store(sizes.ValidDataLength, core::sync::atomic::Ordering::Release);
-        scm.valid_data_goal
-            .store(sizes.ValidDataLength, core::sync::atomic::Ordering::Release);
-        scm.set_flags((scm.flags() | flags) & !flag::BEING_CREATED);
+        scm.file_object.set_release(&mut m, file);
+        scm.section_size.set_release(&mut m, size);
+        scm.file_size.set_release(&mut m, sizes.FileSize);
+        scm.valid_data_length.set(&mut m, sizes.ValidDataLength);
+        scm.valid_data_goal.set(&mut m, sizes.ValidDataLength);
+        let next_flags = (scm.flags.get(&m) | flags) & !flag::BEING_CREATED;
+        scm.set_flags(&mut m, next_flags);
         // SAFETY: queued waiters are live under `MASTER`.
         unsafe { m.take_waiters_for(scm.sop) }
     };
@@ -439,7 +438,7 @@ unsafe fn abandon(scm_ptr: *mut Scm) {
             // SAFETY: queued waiters are live under `MASTER`.
             unsafe { m.take_waiters_for(scm.sop) }
         };
-        let file = scm.file_object.get();
+        let file = scm.file_object.peek_acquire();
         vacb::drop_index(scm);
         (waiters, file)
     };
@@ -455,14 +454,14 @@ unsafe fn abandon(scm_ptr: *mut Scm) {
 
 /// Give back a reference a call took on a map.
 fn release(scm: &Scm) {
-    let _m = MASTER.lock();
-    scm.refs.set(scm.refs.get() - 1);
+    let mut m = MASTER.lock();
+    scm.refs.update(&mut m, |r| r - 1);
 }
 
 /// Grow `scm`'s section for an allocation size, as `CcSetFileSizes`
 /// does: to the size rounded up to 1 MiB, when it is larger.
 pub fn extend_for(scm: &Scm, allocation: u64) -> Result<(), NTSTATUS> {
-    if allocation <= scm.section_size.load(core::sync::atomic::Ordering::Acquire) {
+    if allocation <= scm.section_size.peek_acquire() {
         return Ok(());
     }
     let size = nk_cc::extended_section_size(allocation);
@@ -471,10 +470,9 @@ pub fn extend_for(scm: &Scm, allocation: u64) -> Result<(), NTSTATUS> {
             as NTSTATUS
     })?;
     vacb::grow_index(scm, grown)?;
-    let _m = MASTER.lock();
-    let cur = scm.section_size.load(core::sync::atomic::Ordering::Acquire);
+    let mut m = MASTER.lock();
     scm.section_size
-        .store(cur.max(grown), core::sync::atomic::Ordering::Release);
+        .update_release(&mut m, |cur| cur.max(grown));
     Ok(())
 }
 
@@ -507,7 +505,7 @@ pub unsafe extern "C" fn CcUninitializeCacheMap(
         // SAFETY: as in `initialize`.
         match unsafe { scm.as_ref() } {
             None => break None,
-            Some(s) if s.flags() & (flag::BEING_CREATED | flag::BEING_DELETED) != 0 => {
+            Some(s) if s.flags.get(&m) & (flag::BEING_CREATED | flag::BEING_DELETED) != 0 => {
                 wait_lifecycle(m, sop);
                 continue;
             }
@@ -516,43 +514,43 @@ pub unsafe extern "C" fn CcUninitializeCacheMap(
                 let pcm = unsafe { (*file).PrivateCacheMap }.cast::<Pcm>();
                 // SAFETY: a private map the field names is live.
                 if let Some(p) = unsafe { pcm.as_ref() } {
-                    if !core::ptr::eq(p.scm.get(), scm) || p.file_object.get() != file {
+                    if !core::ptr::eq(p.scm.read(&m), scm) || p.file_object.read(&m) != file {
                         drop(m);
                         cache_manager_bugcheck(format_args!(
                             "the private cache map of {file:p} is not its file's (0x994)"
                         ));
                     }
-                    unlink_pcm(scm, pcm);
+                    unlink_pcm(&mut m, scm, pcm);
                     // SAFETY: as above.
                     unsafe { (*file).PrivateCacheMap = core::ptr::null_mut() };
-                    scm.open_count.set(scm.open_count.get() - 1);
+                    scm.open_count.update(&mut m, |c| c - 1);
                     if core::ptr::eq(pcm, &raw const scm.pcm) {
-                        scm.pcm_used.set(false);
+                        scm.pcm_used.set(&mut m, false);
                     } else {
                         freed_pcm = pcm;
                     }
                 }
                 if let Some(t) = truncate
-                    && scm.file_size.load(core::sync::atomic::Ordering::Acquire) > t
+                    && scm.file_size.get(&m) > t
                 {
-                    scm.file_size
-                        .store(t, core::sync::atomic::Ordering::Release);
-                    scm.set_flags(scm.flags() | flag::TRUNCATE_REQUIRED);
+                    scm.file_size.set_release(&mut m, t);
+                    let f = scm.flags.get(&m) | flag::TRUNCATE_REQUIRED;
+                    scm.set_flags(&mut m, f);
                 }
                 let dirty_pages = {
-                    let _d = super::DIRTY.lock();
-                    scm.dirty_pages.load(core::sync::atomic::Ordering::Acquire)
+                    let d = super::DIRTY.lock();
+                    scm.dirty_pages.get(&d)
                 };
-                let f = scm.flags();
+                let f = scm.flags.get(&m);
                 let state = uninit::State {
-                    open_count: scm.open_count.get(),
+                    open_count: scm.open_count.read(&m),
                     dirty_pages,
                     write_queued: f & flag::WRITE_QUEUED != 0,
                     pin_access: f & flag::PIN_ACCESS != 0,
                     truncate: truncate.is_some(),
                 };
                 let outcome = match uninit::decide(&state) {
-                    Outcome::DeleteNow if scm.refs.get() == 0 => {
+                    Outcome::DeleteNow if scm.refs.read(&m) == 0 => {
                         begin_delete(&mut m, scm);
                         Outcome::DeleteNow
                     }
@@ -560,9 +558,10 @@ pub unsafe extern "C" fn CcUninitializeCacheMap(
                     other => other,
                 };
                 if outcome != Outcome::DeleteNow && !event.is_null() {
+                    let prev_events = scm.uninit_events.read(&m);
                     // SAFETY: the caller's event, valid until signalled.
-                    unsafe { (*event).Next = scm.uninit_events.get() };
-                    scm.uninit_events.set(event);
+                    unsafe { (*event).Next = prev_events };
+                    scm.uninit_events.set(&mut m, event);
                 }
                 break Some((core::ptr::from_ref(scm).cast_mut(), outcome));
             }
@@ -616,12 +615,13 @@ unsafe fn signal(event: *mut CACHE_UNINITIALIZE_EVENT) {
 }
 
 /// Take `pcm` off `scm`'s list, under the lock.
-fn unlink_pcm(scm: &Scm, pcm: *mut Pcm) {
+fn unlink_pcm(m: &mut MasterGuard, scm: &Scm, pcm: *mut Pcm) {
     let mut at = &scm.privates;
     // SAFETY: private maps on the list are live under the lock.
-    while let Some(p) = unsafe { at.get().as_ref() } {
+    while let Some(p) = unsafe { at.read(m).as_ref() } {
         if core::ptr::eq(p, pcm) {
-            at.set(p.next.get());
+            let next = p.next.read(m);
+            at.set(m, next);
             return;
         }
         at = &p.next;
@@ -629,8 +629,9 @@ fn unlink_pcm(scm: &Scm, pcm: *mut Pcm) {
 }
 
 /// Start deleting `scm`, under the lock: nobody else finds it to use.
-pub fn begin_delete(m: &mut super::Master, scm: &Scm) {
-    scm.set_flags(scm.flags() | flag::BEING_DELETED);
+pub fn begin_delete(m: &mut MasterGuard, scm: &Scm) {
+    let f = scm.flags.get(m) | flag::BEING_DELETED;
+    scm.set_flags(m, f);
     unlink(m, scm);
 }
 
@@ -651,10 +652,7 @@ pub unsafe fn delete(scm_ptr: *mut Scm) {
         if scm.flags() & flag::TRUNCATE_REQUIRED != 0 {
             flush::purge_section(
                 scm.sop,
-                Some((
-                    scm.file_size.load(core::sync::atomic::Ordering::Acquire) as u64,
-                    0,
-                )),
+                Some((scm.file_size.peek_acquire() as u64, 0)),
                 false,
             );
         }
@@ -668,7 +666,7 @@ pub unsafe fn delete(scm_ptr: *mut Scm) {
             // SAFETY: the file system's block; the field is ours.
             unsafe { (*scm.sop).SharedCacheMap = core::ptr::null_mut() };
             (
-                scm.uninit_events.replace(core::ptr::null_mut()),
+                scm.uninit_events.replace(&mut m, core::ptr::null_mut()),
                 // SAFETY: queued waiters are live under `MASTER`.
                 unsafe { m.take_waiters_for(scm.sop) },
             )
@@ -683,7 +681,7 @@ pub unsafe fn delete(scm_ptr: *mut Scm) {
                 event = next;
             }
         }
-        let file = scm.file_object.get();
+        let file = scm.file_object.peek_acquire();
         trace(format_args!("delete map {scm_ptr:p} of {file:p}"));
         (waiters, file)
     };

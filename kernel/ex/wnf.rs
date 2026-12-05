@@ -136,6 +136,7 @@ impl WnfTable {
 
 static WNF_TABLE: PushLock<WnfTable> =
     PushLock::ranked(crate::ex::pushlock::PassiveRank::WnfTable, WnfTable::new());
+// ATOMIC(stat): monotonic WNF change stamp and subscription ID generator
 static NEXT_WNF_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn signal_events(events: Vec<ObRef<KEVENT>>) {

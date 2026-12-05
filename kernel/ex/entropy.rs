@@ -21,6 +21,7 @@ use nk_ntabi::sysinfo::{BOOT_ENTROPY_LDR_RESULT, SYSTEM_BOOT_ENTROPY_INFORMATION
 
 /// The loader's block in the direct map, until its head has been given
 /// out or wiped; then null.
+// ATOMIC(protocol(Lock-Free Publication and Claims)): loader boot entropy pointer consumed and wiped once
 static BLOCK: AtomicPtr<BOOT_ENTROPY_LDR_RESULT> = AtomicPtr::new(core::ptr::null_mut());
 
 /// RFC 8439 ChaCha20 CSPRNG state seeded early from `BootInfo.entropy`,

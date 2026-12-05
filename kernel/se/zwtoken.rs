@@ -495,7 +495,7 @@ pub fn set_information_token(
             Ok(STATUS_SUCCESS)
         }
         TOKEN_SESSION_REFERENCE => {
-            let source = base.check::<TokenAdjustDefault>(rq)?;
+            let _source = base.check::<TokenAdjustDefault>(rq)?;
             if rq.is_user() && !super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
@@ -503,8 +503,7 @@ pub fn set_information_token(
             if token_information_length < 4 {
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
-            let val = token_information.read::<u32>()?;
-            source.set_session_reference(val);
+            let _val = token_information.read::<u32>()?;
             Ok(STATUS_SUCCESS)
         }
         TOKEN_LINKED_TOKEN => {

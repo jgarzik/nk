@@ -21,9 +21,11 @@ pub type Handler = fn(vector: u32);
 /// 1020 interrupt ids.
 const VECTORS: usize = 1024;
 
+// ATOMIC(protocol(Lock-Free Publication and Claims)): per-vector ISR handler table read lock-free in interrupt entry
 static HANDLERS: [AtomicPtr<()>; VECTORS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; VECTORS];
 /// Interrupts that arrived on a vector nothing had registered.
+// ATOMIC(stat): stray interrupt diagnostic counter
 static STRAY: AtomicU32 = AtomicU32::new(0);
 
 /// Have `handler` run for interrupts on `vector`, at IRQL `level`.

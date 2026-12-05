@@ -54,7 +54,9 @@ struct Extension {
 }
 
 /// The physical device the HAL reported, and its child.
+// ATOMIC(debt(BootOnce)): HAL-reported PDO published once at boot
 static REPORTED: AtomicPtr<DEVICE_OBJECT> = AtomicPtr::new(core::ptr::null_mut());
+// ATOMIC(debt(BootOnce)): HAL bus child device published once at boot
 static CHILD: AtomicPtr<DEVICE_OBJECT> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Whether `pdo` is the device the HAL reported: its child's interrupt

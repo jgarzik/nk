@@ -66,15 +66,20 @@ const SGI_ICENABLER0: usize = GICR_FRAME + 0x180;
 const SGI_IPRIORITYR: usize = GICR_FRAME + 0x400;
 
 /// Each processor's redistributor, in the direct map.
+// ATOMIC(debt(BootOnce)): GIC redistributor base addresses set once at boot
 static REDISTRIBUTORS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// The private interrupts NK has enabled; each processor enables them.
+// ATOMIC(debt(BootOnce)): private interrupt enable mask published at boot
 static ENABLED: AtomicU32 = AtomicU32::new(0);
 /// IRQL of each interrupt that has been enabled, by interrupt id.
+// ATOMIC(debt(BootOnce)): per-INTID IRQL table populated during interrupt registration
 static LEVELS: [AtomicU8; INTERRUPTS] = [const { AtomicU8::new(0) }; INTERRUPTS];
 /// Interrupt ids from here up are not interrupts.
 const INTERRUPTS: usize = 1020;
 /// The distributor, in the direct map, and how many interrupts it has.
+// ATOMIC(debt(BootOnce)): GIC distributor MMIO base set once at boot
 static DISTRIBUTOR: AtomicU64 = AtomicU64::new(0);
+// ATOMIC(debt(BootOnce)): GIC interrupt line count set once at boot
 static LINES: AtomicU32 = AtomicU32::new(0);
 
 /// The distributor's registers.

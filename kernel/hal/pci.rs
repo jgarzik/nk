@@ -29,6 +29,7 @@ use nk_hal::pci::{self, Piece};
 
 /// Where each stretch of memory-mapped configuration space is mapped, by
 /// its place in the platform description; 0 for one that is not.
+// ATOMIC(protocol(Lock-Free Publication and Claims)): lazily mapped PCI ECAM virtual base addresses published via CAS
 static MAPPED: [AtomicU64; MAX_ECAM] = [const { AtomicU64::new(0) }; MAX_ECAM];
 
 /// Serialises every configuration access.

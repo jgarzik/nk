@@ -11,7 +11,7 @@
 use crate::rtl;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use nk_ke::BootOnce;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -134,13 +134,12 @@ fn all() -> impl Iterator<Item = &'static Export> {
 
 /// Sorted index of all kernel exports built once at boot by [`init`] for
 /// O(log N) binary-search resolution.
-static SORTED_PTR: AtomicPtr<&'static Export> = AtomicPtr::new(core::ptr::null_mut());
-static SORTED_LEN: AtomicUsize = AtomicUsize::new(0);
+static SORTED: BootOnce<Box<[&'static Export]>> = BootOnce::new();
 
 /// Build the sorted export index once at boot and verify there are no
 /// duplicate export names across `kernel/export/list/*.rs`.
 pub fn init() -> Result<(), &'static str> {
-    if !SORTED_PTR.load(Ordering::Acquire).is_null() {
+    if SORTED.is_initialized() {
         return Ok(());
     }
     let count = all().count();
@@ -156,10 +155,7 @@ pub fn init() -> Result<(), &'static str> {
             return Err("duplicate kernel export name");
         }
     }
-    let len = entries.len();
-    let leaked = Box::leak(entries.into_boxed_slice());
-    SORTED_LEN.store(len, Ordering::Relaxed);
-    SORTED_PTR.store(leaked.as_mut_ptr(), Ordering::Release);
+    let _ = SORTED.try_init(entries.into_boxed_slice());
     Ok(())
 }
 
@@ -172,12 +168,7 @@ pub fn resolve(module: &[u8], name: &[u8]) -> Option<u64> {
     if !is_kernel(module) {
         return None;
     }
-    let ptr = SORTED_PTR.load(Ordering::Acquire);
-    if !ptr.is_null() {
-        let len = SORTED_LEN.load(Ordering::Relaxed);
-        // SAFETY: `init()` leaked an immutable boxed slice of `len` entries
-        // before publishing `ptr` with `Release`.
-        let sorted = unsafe { core::slice::from_raw_parts(ptr, len) };
+    if let Some(sorted) = SORTED.try_get() {
         return sorted
             .binary_search_by_key(&name, |e| e.name.as_bytes())
             .ok()
@@ -265,19 +256,16 @@ pub unsafe extern "C" fn MmGetSystemRoutineAddress(
                 .map(|c| c.ok().filter(|c| c.is_ascii_graphic()).unwrap_or('?'))
                 .collect();
             kprintln!("NK-LOOKUP {name} absent");
-            ABSENT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            crate::testhooks::note_absent_lookup();
             core::ptr::null_mut()
         }
     }
 }
 
-/// Names asked for by `MmGetSystemRoutineAddress` and not found.
-static ABSENT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
 #[cfg(feature = "selftest")]
 /// How many look-ups by name have found nothing, so far.
 pub fn absent_lookups() -> usize {
-    ABSENT.load(core::sync::atomic::Ordering::Relaxed)
+    crate::testhooks::absent_lookups()
 }
 
 /// Print the table for the ledger: `NK-EXPORT <module> <name> <state>`,

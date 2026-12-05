@@ -27,8 +27,10 @@ pub struct Host {
     version: u16,
     functions: u16,
     /// The table registered, or null.
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): registered extension table pointer paired with rundown
     table: AtomicPtr<c_void>,
     /// Whoever is using the table holds this.
+    // ATOMIC(lock): rundown reference count protecting extension table lifetime
     rundown: AtomicUsize,
     /// Told of a registration before (0) and after (1) it is made, and
     /// of an unregistration before (2) and after (3).

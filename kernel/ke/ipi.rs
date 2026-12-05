@@ -21,9 +21,12 @@ pub type Routine = fn(argument: usize);
 
 /// Serialises calls.
 static CALL: SpinLock<()> = SpinLock::new(Rank::Ipi, ());
+// ATOMIC(protocol(IPI and Cross-CPU Barriers)): IPI target routine published before setting PENDING bits
 static ROUTINE: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+// ATOMIC(protocol(IPI and Cross-CPU Barriers)): IPI target argument published before setting PENDING bits
 static ARGUMENT: AtomicUsize = AtomicUsize::new(0);
 /// Bit `n`: processor `n` has yet to run the routine.
+// ATOMIC(protocol(IPI and Cross-CPU Barriers)): per-CPU pending IPI bitmask synchronized Release/Acquire
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
 /// How long a processor gets to answer, in 100 ns units.
@@ -108,8 +111,10 @@ struct Broadcast {
     /// The processors that have yet to arrive, the caller among them;
     /// the caller, the last one left, sets it to zero, which lets all
     /// of them go.
+    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): synchronous IPI barrier countdown across target CPUs
     waiting: AtomicU32,
     /// What the function returned on the caller's processor.
+    // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KeIpiGenericCall return value from caller CPU
     result: AtomicUsize,
 }
 

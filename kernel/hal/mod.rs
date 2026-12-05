@@ -23,6 +23,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
 
 /// Physical address of the UEFI runtime services table, or 0.
+// ATOMIC(debt(BootOnce)): UEFI runtime services physical address set once at boot
 static EFI_RUNTIME: AtomicU64 = AtomicU64::new(0);
 
 const RESET_COLD: u32 = 0;
