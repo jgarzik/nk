@@ -126,16 +126,16 @@ pub unsafe fn related_device(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJECT {
     }
 }
 
-/// Atomically set `bits` in `(*file).Flags`.
+/// Atomically set `bits` in `(*file).Flags`, returning the previous flags value.
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT`.
 #[inline]
-pub unsafe fn set_file_flags(file: *mut FILE_OBJECT, bits: u32) {
+pub unsafe fn set_file_flags(file: *mut FILE_OBJECT, bits: u32) -> u32 {
     // SAFETY: per the contract; `Flags` is a 4-byte aligned `u32` field.
     unsafe {
         core::sync::atomic::AtomicU32::from_ptr(&raw mut (*file).Flags)
-            .fetch_or(bits, core::sync::atomic::Ordering::AcqRel);
+            .fetch_or(bits, core::sync::atomic::Ordering::AcqRel)
     }
 }
 
@@ -282,6 +282,11 @@ pub unsafe fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {
         core::ptr::with_exposed_provenance_mut(addr)
     }
 }
+
+crate::define_right!(FILE_OBJECT =>
+    /// `FILE_WRITE_DATA` access right for [`crate::ob::handle::lookup`].
+    pub struct FileWriteData = FILE_WRITE_DATA;
+);
 
 /// What a request made for user mode needs its handle to have been
 /// granted, as the system service that makes the request on Windows

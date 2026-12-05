@@ -327,7 +327,81 @@ fn access() -> Result<u32, &'static str> {
     if SERVED.swap(0, Ordering::AcqRel) != allowed + 3 * handles.len() as u32 {
         return Err("the driver was sent a request the I/O manager refused");
     }
-    Ok(made)
+    // `KernelFile` opened under `UserMode` with only `FILE_READ_ATTRIBUTES`
+    // must enforce its granted access mask on every I/O method rather than
+    // escalating to unrestricted `KernelMode` I/O.
+    let user_rq = crate::svc::capture::Requestor::user();
+    let ro_req = OpenRequest {
+        desired_access: 0x0080 | SYNCHRONIZE, // FILE_READ_ATTRIBUTES | SYNCHRONIZE
+        ..OpenRequest::new(DEVICE)
+    };
+    let (kf, _) = file::KernelFile::open(&ro_req, &user_rq)
+        .map_err(|_| "KernelFile::open(UserMode) failed")?;
+    let mut rbuf = [0u8; 4];
+    let denied = |r: Result<file::IoResult, file::IoError>| {
+        matches!(r, Err(file::IoError::Handle(STATUS_ACCESS_DENIED)))
+    };
+    if !denied(kf.read_at(0, &mut rbuf))
+        || !denied(kf.write_at(0, &[1]))
+        || !denied(kf.flush())
+        || !denied(kf.set_information(20, &[0; 8]))
+        || !denied(kf.device_control(control(2), &[], &mut []))
+    {
+        return Err("KernelFile opened under UserMode bypassed granted access checks");
+    }
+    drop(kf);
+    // `KernelFile::from_granted` on a read-only user handle must also refuse
+    // write/flush/IOCTL escalation AND keep `IRP_MJ_CLEANUP` balanced.
+    let ro_h = open_for(READ | SYNCHRONIZE, false)?;
+    let ro_granted = crate::ob::handle::lookup::<FILE_OBJECT, crate::ob::handle::NoAccess>(
+        nk_ntabi::ob::Handle::from_u64(ro_h),
+        &user_rq,
+    )
+    .map_err(|_| "handle::lookup on read-only user handle failed")?;
+    let kf_from = file::KernelFile::from_granted(&ro_granted, &user_rq)
+        .map_err(|_| "KernelFile::from_granted(UserMode) failed")?;
+    if !denied(kf_from.write_at(0, &[1]))
+        || !denied(kf_from.flush())
+        || !denied(kf_from.set_information(20, &[0; 8]))
+        || !denied(kf_from.device_control(control(2), &[], &mut []))
+    {
+        drop(kf_from);
+        drop(ro_granted);
+        file::close(ro_h);
+        return Err("KernelFile::from_granted bypassed read-only granted access");
+    }
+    drop(kf_from);
+    drop(ro_granted);
+    file::close(ro_h);
+    // Wrapping a handle-less `ObRef<FILE_OBJECT>` via `from_granted` must set
+    // `FO_HANDLE_CREATED` so teardown sends `IRP_MJ_CLEANUP` once, not twice.
+    CLEANUPS.store(0, Ordering::Release);
+    CLOSES.store(0, Ordering::Release);
+    let dev_w: alloc::vec::Vec<u16> = DEVICE.encode_utf16().collect();
+    let (ob_untyped, granted_mask, _) =
+        file::open_object_as(&ro_req, &dev_w, &file::Extra::default(), &user_rq)
+            .map_err(|_| "open_object_as failed")?;
+    let ob_typed = ob_untyped
+        .downcast::<FILE_OBJECT>()
+        .map_err(|_| "open_object_as did not return FILE_OBJECT")?;
+    let pseudo_granted =
+        crate::ob::handle::Granted::<FILE_OBJECT, crate::ob::handle::NoAccess>::from_pseudo(
+            ob_typed,
+            granted_mask,
+            &user_rq,
+        )
+        .map_err(|_| "Granted::from_pseudo failed")?;
+    let kf_once = file::KernelFile::from_granted(&pseudo_granted, &user_rq)
+        .map_err(|_| "KernelFile::from_granted(handle-less) failed")?;
+    drop(kf_once);
+    drop(pseudo_granted);
+    if CLEANUPS.load(Ordering::Acquire) != 1 || CLOSES.load(Ordering::Acquire) != 1 {
+        return Err("KernelFile::from_granted on handle-less ObRef sent duplicate IRP_MJ_CLEANUP");
+    }
+    if SERVED.swap(0, Ordering::AcqRel) != 0 {
+        return Err("driver received IRP for a KernelFile operation that lacked access");
+    }
+    Ok(made + 9)
 }
 
 /// The low half of the address space holds firmware's runtime memory

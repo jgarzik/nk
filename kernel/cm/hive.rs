@@ -31,7 +31,6 @@ const FILE_OPEN_IF: u32 = 3;
 const FILE_OVERWRITE_IF: u32 = 5;
 const FILE_END_OF_FILE_INFORMATION: u32 = 20;
 const FILE_STANDARD_INFORMATION: u32 = 5;
-const FILE_WRITE_DATA: u32 = 0x0002;
 const KEY_READ: u32 = 0x0002_0019;
 const GENERIC_READ_SYNC: u32 = 0x8010_0000;
 const GENERIC_RW_SYNC: u32 = 0xC010_0000;
@@ -828,16 +827,19 @@ pub(crate) fn save_key_ex(
 ) -> Result<NTSTATUS, NTSTATUS> {
     require_privilege(SE_BACKUP_PRIVILEGE, rq)?;
     let held = key_of(rq, key_handle, KEY_READ)?;
-    let (file_obj, _) =
-        handle::reference_typed::<nk_ntabi::io::FILE_OBJECT>(file_handle, FILE_WRITE_DATA, rq)?;
+    let file_granted = handle::lookup::<nk_ntabi::io::FILE_OBJECT, crate::io::file::FileWriteData>(
+        file_handle,
+        rq,
+    )?;
     let bytes = {
         let hive = HIVE.read();
         save::save(&hive, held.key(), 1).map_err(save_err)?
     };
 
-    // Wrap the validated `FILE_OBJECT` in a temporary private kernel handle so
-    // `write_chunks` / `flush_checked` can write our kernel `bytes` buffer.
-    let kf = KernelFile::from_file_object(&file_obj, GENERIC_RW_SYNC)?;
+    // Wrap the validated `Granted<FILE_OBJECT, FileWriteData>` in a temporary
+    // private kernel handle so `write_chunks` / `flush_checked` can write our
+    // kernel `bytes` buffer while honoring `rq`'s granted access rights.
+    let kf = KernelFile::from_granted(&file_granted, rq)?;
     write_chunks(&kf, 0, &bytes).and_then(|()| flush_checked(&kf))?;
     Ok(STATUS_SUCCESS)
 }

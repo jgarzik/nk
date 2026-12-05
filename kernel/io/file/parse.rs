@@ -757,12 +757,21 @@ unsafe fn create_not_completed(device: *mut DEVICE_OBJECT, major: u8, status: NT
 /// An open file handle owned exclusively by the kernel in NK's private kernel
 /// handle table.
 ///
-/// A `KernelFile` can only be created through [`KernelFile::open`] or
-/// [`KernelFile::open_wide`], which always enforce the caller's [`Requestor`]
-/// mode on the namespace/device/FS open and never accept a raw `u64` handle.
-/// Because Ring 3 can neither name nor close the handle, kernel-mode I/O
-/// operations on `&KernelFile` cannot be forged from a user handle.
-pub struct KernelFile(u64);
+/// A `KernelFile` can only be created through [`KernelFile::open`],
+/// [`KernelFile::open_wide`], or [`KernelFile::from_granted`], which always
+/// enforce the caller's [`Requestor`] mode on the open/lookup and never accept
+/// a raw `u64` handle or caller-chosen access mask. When created on behalf of
+/// `UserMode`, every I/O method also checks the required access right against
+/// the handle's granted access mask before dispatching an IRP.
+pub struct KernelFile {
+    handle: u64,
+    /// When `Some(granted)`, every I/O method enforces `granted` against the
+    /// operation's required access mask (`None` only for `KernelMode` callers).
+    enforced_granted: Option<u32>,
+    /// `FILE_OBJECT.Flags` snapshot from handle installation (carries immutable
+    /// `FO_NAMED_PIPE` for `may_write` checks).
+    file_flags: u32,
+}
 
 impl KernelFile {
     /// Open `request` under `rq` (enforcing `rq`'s mode for access checks) and
@@ -781,32 +790,62 @@ impl KernelFile {
         extra: &Extra,
         rq: &Requestor<'_>,
     ) -> Result<(Self, IoResult), NTSTATUS> {
-        open_as_inner(request, name, extra, rq, true).map(|(h, r)| (Self(h), r))
+        open_as_inner(request, name, extra, rq, true).map(|(handle, granted, file_flags, r)| {
+            (
+                Self {
+                    handle,
+                    enforced_granted: rq.is_user().then_some(granted),
+                    file_flags,
+                },
+                r,
+            )
+        })
+    }
+
+    fn check_needs(&self, needs: super::Needs) -> Result<(), IoError> {
+        let Some(granted) = self.enforced_granted else {
+            return Ok(());
+        };
+        let ok = match needs {
+            super::Needs::All(mask) => (granted & mask) == mask,
+            super::Needs::Any(mask) => mask == 0 || (granted & mask) != 0,
+            super::Needs::Write => may_write(granted, self.file_flags),
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(IoError::Handle(STATUS_ACCESS_DENIED))
+        }
     }
 
     /// Read up to `buffer.len()` bytes at byte `offset` of this kernel-owned file.
     pub fn read_at(&self, offset: i64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
-        super::read_at_kernel(self.0, offset, buffer)
+        self.check_needs(super::Needs::All(FILE_READ_DATA))?;
+        super::read_at_kernel(self.handle, offset, buffer)
     }
 
     /// Write `buffer` at byte `offset` of this kernel-owned file.
     pub fn write_at(&self, offset: i64, buffer: &[u8]) -> Result<IoResult, IoError> {
-        super::write_at_kernel(self.0, offset, buffer)
+        self.check_needs(super::Needs::Write)?;
+        super::write_at_kernel(self.handle, offset, buffer)
     }
 
     /// Flush buffered writes on this kernel-owned file.
     pub fn flush(&self) -> Result<IoResult, IoError> {
-        super::flush_kernel(self.0)
+        self.check_needs(super::Needs::Write)?;
+        super::flush_kernel(self.handle)
     }
 
     /// Set file information `class` from `input` on this kernel-owned file.
     pub fn set_information(&self, class: u32, input: &[u8]) -> Result<IoResult, IoError> {
-        super::set_information_kernel(self.0, class, input)
+        self.check_needs(super::Needs::All(super::set_file_info_access(class)))?;
+        super::set_information_kernel(self.handle, class, input)
     }
 
     /// Query file information `class` into `output` on this kernel-owned file.
     pub fn query_information(&self, class: u32, output: &mut [u8]) -> Result<IoResult, IoError> {
-        super::query_information_kernel(self.0, class, output)
+        self.check_needs(super::Needs::All(super::query_file_info_access(class)))?;
+        super::query_information_kernel(self.handle, class, output)
     }
 
     /// Send a synchronous `IRP_MJ_DEVICE_CONTROL` request to this kernel-owned file.
@@ -816,32 +855,40 @@ impl KernelFile {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<IoResult, IoError> {
-        super::device_control_kernel(self.0, code, input, output)
+        self.check_needs(super::control_needs(code))?;
+        super::device_control_kernel(self.handle, code, input, output)
     }
 
     /// Take an owned [`ObRef<FILE_OBJECT>`] to this kernel-owned file.
     pub fn reference_file_object(&self) -> Result<ObRef<FILE_OBJECT>, NTSTATUS> {
-        // SAFETY: `self.0` is a private kernel handle owned by `KernelFile`.
+        // SAFETY: `self.handle` is a private kernel handle owned by `KernelFile`.
         let rq = unsafe { Requestor::kernel() };
-        handle::reference_typed::<FILE_OBJECT>(nk_ntabi::ob::Handle::from_u64(self.0), 0, &rq)
+        handle::reference_typed::<FILE_OBJECT>(nk_ntabi::ob::Handle::from_u64(self.handle), 0, &rq)
             .map(|(ob, _)| ob)
     }
 
-    /// Wrap an already-validated [`ObRef<FILE_OBJECT>`] in a private kernel
-    /// handle (for kernel-mode I/O on a file object whose access was already
-    /// verified against the caller's [`Requestor`]).
-    pub fn from_file_object(file_obj: &ObRef<FILE_OBJECT>, granted: u32) -> Result<Self, NTSTATUS> {
-        let attributes = nk_ob::handles::Attributes::default();
-        // SAFETY: `file_obj` keeps the `FILE_OBJECT` live across handle creation.
-        let handle =
-            unsafe { handle::open_with(file_obj.as_ptr().cast(), granted, attributes, true) }?;
-        Ok(Self(handle))
+    /// Wrap an already-validated [`handle::Granted<FILE_OBJECT, R>`] in a
+    /// private kernel handle, preserving its handle-table-minted granted mask
+    /// for `UserMode` access enforcement and setting `FO_HANDLE_CREATED` so
+    /// teardown cannot issue a duplicate `IRP_MJ_CLEANUP`.
+    pub fn from_granted<R: handle::Right<FILE_OBJECT>>(
+        granted: &handle::Granted<FILE_OBJECT, R>,
+        rq: &Requestor<'_>,
+    ) -> Result<Self, NTSTATUS> {
+        let access = granted.granted_access();
+        let (handle, prev_flags) =
+            install_file_handle(granted, access, nk_ob::handles::Attributes::default(), true)?;
+        Ok(Self {
+            handle,
+            enforced_granted: rq.is_user().then_some(access),
+            file_flags: prev_flags,
+        })
     }
 }
 
 impl Drop for KernelFile {
     fn drop(&mut self) {
-        let _ = close_kernel_handle(self.0);
+        let _ = close_kernel_handle(self.handle);
     }
 }
 
@@ -977,7 +1024,30 @@ pub fn open_as(
     extra: &Extra,
     rq: &Requestor<'_>,
 ) -> Result<(u64, IoResult), NTSTATUS> {
-    open_as_inner(request, name, extra, rq, false)
+    open_as_inner(request, name, extra, rq, false).map(|(handle, _, _, r)| (handle, r))
+}
+
+/// Atomically mark `FO_HANDLE_CREATED` and install a handle to `file_ob`,
+/// restoring `FO_HANDLE_CREATED` on failure only if it was previously unset.
+fn install_file_handle(
+    file_ob: &ObRef<FILE_OBJECT>,
+    granted: u32,
+    attributes: nk_ob::handles::Attributes,
+    kernel: bool,
+) -> Result<(u64, u32), NTSTATUS> {
+    let file = file_ob.as_ptr();
+    // SAFETY: `file_ob` keeps `file` live across handle installation; mark
+    // `FO_HANDLE_CREATED` before the handle enters the table so teardown stays
+    // balanced and never issues a duplicate `IRP_MJ_CLEANUP`.
+    let (handle, prev_flags) = unsafe {
+        let prev = set_file_flags(file, FO_HANDLE_CREATED);
+        let h = handle::open_with(file.cast(), granted, attributes, kernel);
+        if h.is_err() && prev & FO_HANDLE_CREATED == 0 {
+            clear_file_flags(file, FO_HANDLE_CREATED);
+        }
+        (h, prev)
+    };
+    handle.map(|h| (h, prev_flags))
 }
 
 fn open_as_inner(
@@ -986,28 +1056,20 @@ fn open_as_inner(
     extra: &Extra,
     rq: &Requestor<'_>,
     force_kernel: bool,
-) -> Result<(u64, IoResult), NTSTATUS> {
+) -> Result<(u64, u32, u32, IoResult), NTSTATUS> {
     let (ob, granted, r) = open_object_as(request, name, extra, rq)?;
-    let body = ob.body();
-    let file = body.cast::<FILE_OBJECT>();
+    let file_ob = ob
+        .downcast::<FILE_OBJECT>()
+        .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
     let kernel =
         force_kernel || extra.force_kernel_handle || (rq.is_kernel() && !extra.process_handle);
     let attributes = nk_ob::handles::Attributes {
         inherit: extra.inherit,
         protect_from_close: false,
     };
-    // SAFETY: `file` is the open file; mark `FO_HANDLE_CREATED` before the
-    // handle enters the table so another thread closing it runs cleanup.
-    let handle = unsafe {
-        set_file_flags(file, FO_HANDLE_CREATED);
-        let h = handle::open_with(body, granted, attributes, kernel);
-        if h.is_err() {
-            clear_file_flags(file, FO_HANDLE_CREATED);
-        }
-        h
-    };
-    drop(ob);
-    handle.map(|handle| (handle, r))
+    let (handle, prev_flags) = install_file_handle(&file_ob, granted, attributes, kernel)?;
+    drop(file_ob);
+    Ok((handle, granted, prev_flags, r))
 }
 
 /// Close a handle owned in NK's private kernel handle table.
