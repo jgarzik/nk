@@ -10,7 +10,7 @@
 
 #![allow(non_snake_case, non_upper_case_globals)]
 
-use super::seh::{self, Guard, Unhandled};
+use super::seh::{DriverCall, DriverFn, Guard, Unhandled};
 use super::{Rank, SpinLock};
 use crate::kd;
 use core::cell::UnsafeCell;
@@ -141,7 +141,7 @@ pub unsafe extern "C" fn KeRegisterBugCheckReasonCallback(
             }
             linked = (*linked).Flink;
         }
-        (&raw mut (*record).CallbackRoutine).write(routine);
+        (&raw mut (*record).CallbackRoutine).write(DriverFn::new(routine));
         (&raw mut (*record).Reason).write(reason);
         (&raw mut (*record).Component).write(component);
         (&raw mut (*record).Checksum).write(rules::checksum(
@@ -223,7 +223,7 @@ pub unsafe extern "C" fn KeRegisterBugCheckCallback(
             }
             linked = (*linked).Flink;
         }
-        (&raw mut (*record).CallbackRoutine).write(routine);
+        (&raw mut (*record).CallbackRoutine).write(DriverFn::new(routine));
         (&raw mut (*record).Buffer).write(buffer);
         (&raw mut (*record).Length).write(length);
         (&raw mut (*record).Component).write(component);
@@ -289,7 +289,7 @@ unsafe fn call_reason(reason: u32, data: *mut c_void, length: u32, finished: imp
             let routine = (&raw const (*record).CallbackRoutine).read();
             let fields = rules::Record {
                 blink: (*entry).Blink.addr(),
-                routine: routine.map_or(0, |routine| routine as *const () as usize),
+                routine: routine.addr().unwrap_or(0),
                 component: (&raw const (*record).Component).read().addr(),
                 checksum: (&raw const (*record).Checksum).read(),
                 reason: (&raw const (*record).Reason).read(),
@@ -302,9 +302,8 @@ unsafe fn call_reason(reason: u32, data: *mut c_void, length: u32, finished: imp
                 Walk::Call => {
                     // The driver's routine. Nothing can handle what it
                     // raises: the system is stopping.
-                    seh::call(
-                        fields.routine,
-                        [reason as usize, record.addr(), data.addr(), length as usize],
+                    let _ = routine.call(
+                        (reason, record, data, length),
                         &Guard::Base(Unhandled::KernelMode),
                     );
                     (&raw mut (*record).State).write(finished());
@@ -337,20 +336,15 @@ unsafe fn call_plain() {
             let checksum = (&raw const (*record).Checksum).read();
             let state = (&raw const (*record).State).read();
             let expected = routine
-                .map_or(0, |r| r as *const () as usize)
+                .addr()
+                .unwrap_or(0)
                 .wrapping_add(buffer.addr())
                 .wrapping_add(length as usize)
                 .wrapping_add(component.addr());
             if blink != previous || state != BUFFER_INSERTED || checksum != expected {
                 return;
             }
-            if let Some(routine) = routine {
-                seh::call(
-                    routine as *const () as usize,
-                    [buffer.addr(), length as usize, 0, 0],
-                    &Guard::Base(Unhandled::KernelMode),
-                );
-            }
+            let _ = routine.call((buffer, length), &Guard::Base(Unhandled::KernelMode));
             (&raw mut (*record).State).write(BUFFER_FINISHED);
             previous = entry;
             entry = next;

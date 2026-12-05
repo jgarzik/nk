@@ -123,7 +123,7 @@ fn register() -> Result<(), &'static str> {
         )
     };
     let address = never as *const () as usize;
-    if routine.map(|routine| routine as *const () as usize) != Some(address)
+    if routine.addr() != Some(address)
         || reason != SECONDARY_DUMP_DATA
         || name != component()
         || state(record) != BUFFER_INSERTED
@@ -1764,7 +1764,8 @@ fn with_wmi_device(
     // SAFETY: a zeroed driver object is enough to hang a nameless
     // device on; both are freed below.
     let status = unsafe {
-        (*driver).MajorFunction[usize::from(IRP_MJ_SYSTEM_CONTROL)] = Some(system_control);
+        (*driver).MajorFunction[usize::from(IRP_MJ_SYSTEM_CONTROL)] =
+            crate::ke::seh::DriverFn::some(system_control);
         crate::io::device::IoCreateDevice(driver, 0, core::ptr::null(), 0x22, 0, 0, &raw mut device)
     };
     let result = if status == STATUS_SUCCESS {

@@ -365,7 +365,7 @@ pub const ALL_SECURITY_INFORMATION: u32 = 0x0000_001F;
 /// `body` must be a live referenced object compatible with `proc`.
 pub unsafe fn query_via_procedure(
     body: *mut u8,
-    proc: object::OB_SECURITY_METHOD,
+    proc: crate::ke::seh::DriverFn<object::OB_SECURITY_METHOD>,
     information: u32,
 ) -> Result<Option<alloc::vec::Vec<u8>>, NTSTATUS> {
     let mut info = information;
@@ -373,19 +373,25 @@ pub unsafe fn query_via_procedure(
     let mut obj_sd = core::ptr::null_mut();
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
+    let guard = ty.procedure_guard(proc, &crate::ke::seh::Guard::Nothing);
+    use crate::ke::seh::DriverCall;
     // SAFETY: sizing query with null output buffer and zero length.
     let st = unsafe {
-        proc(
-            body.cast(),
-            QUERY_SECURITY_DESCRIPTOR,
-            &raw mut info,
-            core::ptr::null_mut(),
-            &raw mut needed,
-            &raw mut obj_sd,
-            0,
-            ty.generic_mapping(),
-            nk_ntabi::io::KERNEL_MODE,
+        proc.call(
+            (
+                body.cast(),
+                QUERY_SECURITY_DESCRIPTOR,
+                &raw mut info,
+                core::ptr::null_mut(),
+                &raw mut needed,
+                &raw mut obj_sd,
+                0,
+                ty.generic_mapping(),
+                nk_ntabi::io::KERNEL_MODE,
+            ),
+            guard,
         )
+        .unwrap_or(STATUS_INVALID_PARAMETER)
     };
     if st == STATUS_SUCCESS && needed == 0 {
         return Ok(None);
@@ -405,17 +411,21 @@ pub unsafe fn query_via_procedure(
     let mut cap = needed;
     // SAFETY: `buf` has `cap` writable bytes.
     let st2 = unsafe {
-        proc(
-            body.cast(),
-            QUERY_SECURITY_DESCRIPTOR,
-            &raw mut info,
-            buf.as_mut_ptr().cast(),
-            &raw mut cap,
-            &raw mut obj_sd,
-            0,
-            ty.generic_mapping(),
-            nk_ntabi::io::KERNEL_MODE,
+        proc.call(
+            (
+                body.cast(),
+                QUERY_SECURITY_DESCRIPTOR,
+                &raw mut info,
+                buf.as_mut_ptr().cast(),
+                &raw mut cap,
+                &raw mut obj_sd,
+                0,
+                ty.generic_mapping(),
+                nk_ntabi::io::KERNEL_MODE,
+            ),
+            guard,
         )
+        .unwrap_or(STATUS_INVALID_PARAMETER)
     };
     if st2 != STATUS_SUCCESS {
         return Err(st2);
@@ -437,7 +447,8 @@ pub unsafe fn query_via_procedure(
 pub unsafe fn with_object_sd<R>(body: *mut u8, f: impl FnOnce(*const u8) -> R) -> R {
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
-    if let Some(proc) = ty.security_procedure() {
+    let proc = ty.security_procedure();
+    if proc.is_some() {
         // SAFETY: `body` is a live referenced object of type `ty`.
         let copy = unsafe { query_via_procedure(body, proc, ALL_SECURITY_INFORMATION) };
         let sd = match copy {
@@ -471,7 +482,8 @@ pub unsafe extern "C" fn ObGetObjectSecurity(
     // SAFETY: per the contract.
     unsafe {
         let body = object.cast::<u8>();
-        if let Some(proc) = object::type_of(body).security_procedure() {
+        let proc = object::type_of(body).security_procedure();
+        if proc.is_some() {
             match query_via_procedure(body, proc, ALL_SECURITY_INFORMATION) {
                 Ok(Some(copy)) => {
                     let block = pool::alloc(copy.len(), TAG);

@@ -130,7 +130,7 @@ static WORKER: WorkItem = WorkItem(UnsafeCell::new(WORK_QUEUE_ITEM {
         Flink: core::ptr::null_mut(),
         Blink: core::ptr::null_mut(),
     },
-    WorkerRoutine: Some(serve),
+    WorkerRoutine: crate::ke::seh::DriverFn::some(serve),
     Parameter: core::ptr::null_mut(),
 }));
 

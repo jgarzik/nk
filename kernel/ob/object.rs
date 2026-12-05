@@ -23,6 +23,7 @@
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
 use crate::ke::irql;
+use crate::ke::seh::{DriverCall, DriverFn, DriverSig, Guard, Unhandled};
 use crate::mm::pool;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -33,6 +34,9 @@ use nk_ntabi::ke::LIST_ENTRY;
 use nk_ntabi::ob::{
     GENERIC_MAPPING, OB_CLOSE_METHOD, OB_DELETE_METHOD, OB_INFOMASK_NAME, OBJECT_BODY,
     OBJECT_HEADER, OBJECT_HEADER_NAME_INFO, OBJECT_TYPE, OBJECT_TYPE_INITIALIZER,
+};
+pub use nk_ntabi::ob::{
+    OB_OKAYTOCLOSE_METHOD, OB_OPEN_METHOD, OB_PARSE_METHOD, OB_QUERYNAME_METHOD, OB_SECURITY_METHOD,
 };
 use nk_ntabi::status::*;
 use nk_ob::header::{FIRST_TYPE_INDEX, type_index};
@@ -101,14 +105,14 @@ impl ObjectType {
                 PoolType: 0,
                 DefaultPagedPoolCharge: 0,
                 DefaultNonPagedPoolCharge: 0,
-                DumpProcedure: core::ptr::null_mut(),
-                OpenProcedure: core::ptr::null_mut(),
-                CloseProcedure: None,
-                DeleteProcedure: delete,
-                ParseProcedure: core::ptr::null_mut(),
-                SecurityProcedure: core::ptr::null_mut(),
-                QueryNameProcedure: core::ptr::null_mut(),
-                OkayToCloseProcedure: core::ptr::null_mut(),
+                DumpProcedure: DriverFn::NULL,
+                OpenProcedure: DriverFn::NULL,
+                CloseProcedure: DriverFn::NULL,
+                DeleteProcedure: DriverFn::new(delete),
+                ParseProcedure: DriverFn::NULL,
+                SecurityProcedure: DriverFn::NULL,
+                QueryNameProcedure: DriverFn::NULL,
+                OkayToCloseProcedure: DriverFn::NULL,
                 WaitObjectFlagMask: 0,
                 WaitObjectFlagOffset: 0,
                 WaitObjectPointerOffset: 0,
@@ -133,9 +137,39 @@ impl ObjectType {
         unsafe { (&raw const (*self.raw_ptr()).Index).read() }
     }
 
+    /// Whether this type was created dynamically by a driver (`ObCreateObjectType`)
+    /// rather than being one of NK's static built-in `TYPES`.
+    #[inline]
+    pub fn is_driver_type(&self) -> bool {
+        self.index() >= FIRST_TYPE_INDEX + TYPES.len() as u8
+    }
+
+    /// Select the SEH [`Guard`] for invoking `proc` on this `ObjectType`:
+    /// - Driver-created types or procedures whose address lies outside
+    ///   `ntoskrnl.exe` use `external_guard` (establishing an SEH frame and
+    ///   disarming SMAP/PAN).
+    /// - Built-in NK types whose procedure lies inside `ntoskrnl.exe` use
+    ///   [`Guard::Builtin`] (keeping SMAP/PAN armed).
+    #[inline]
+    pub fn procedure_guard<'a, F: DriverSig>(
+        &self,
+        proc: DriverFn<F>,
+        external_guard: &'a Guard,
+    ) -> &'a Guard {
+        if self.is_driver_type()
+            || proc
+                .addr()
+                .is_some_and(|addr| crate::ldr::is_external_address(addr as u64))
+        {
+            external_guard
+        } else {
+            &Guard::Builtin
+        }
+    }
+
     /// Delete procedure (`OBJECT_TYPE.TypeInfo.DeleteProcedure`).
     #[inline]
-    fn delete_procedure(&self) -> Option<OB_DELETE_METHOD> {
+    fn delete_procedure(&self) -> DriverFn<OB_DELETE_METHOD> {
         // SAFETY: `self` points to a live `OBJECT_TYPE`.
         unsafe { (&raw const (*self.raw_ptr()).TypeInfo.DeleteProcedure).read() }
     }
@@ -143,7 +177,7 @@ impl ObjectType {
     /// The same type, whose `close` is called whenever a handle to one
     /// of its objects is closed.
     const fn closing(mut self, close: OB_CLOSE_METHOD) -> Self {
-        self.0.get_mut().TypeInfo.CloseProcedure = Some(close);
+        self.0.get_mut().TypeInfo.CloseProcedure = DriverFn::some(close);
         self
     }
 
@@ -171,71 +205,39 @@ impl ObjectType {
     }
 
     /// What the type does when a handle to one of its objects opens.
-    pub fn open_procedure(&self) -> Option<OB_OPEN_METHOD> {
+    pub fn open_procedure(&self) -> DriverFn<OB_OPEN_METHOD> {
         // SAFETY: `self` points to a live `OBJECT_TYPE`; field read via raw ptr.
-        let p = unsafe { (&raw const (*self.raw_ptr()).TypeInfo.OpenProcedure).read() };
-        if p.is_null() {
-            None
-        } else {
-            // SAFETY: populated only from `OB_OPEN_METHOD` or Windows `OBJECT_TYPE_INITIALIZER`.
-            Some(unsafe { core::mem::transmute::<*mut c_void, OB_OPEN_METHOD>(p) })
-        }
+        unsafe { (&raw const (*self.raw_ptr()).TypeInfo.OpenProcedure).read() }
     }
 
     /// What the type does when a handle to one of its objects closes.
-    pub fn close_procedure(&self) -> Option<OB_CLOSE_METHOD> {
+    pub fn close_procedure(&self) -> DriverFn<OB_CLOSE_METHOD> {
         // SAFETY: `self` points to a live `OBJECT_TYPE`; field read via raw ptr.
         unsafe { (&raw const (*self.raw_ptr()).TypeInfo.CloseProcedure).read() }
     }
 
     /// What the type does to parse a name below an object of this type.
-    pub fn parse_procedure(&self) -> Option<OB_PARSE_METHOD> {
+    pub fn parse_procedure(&self) -> DriverFn<OB_PARSE_METHOD> {
         // SAFETY: `self` points to a live `OBJECT_TYPE`; field read via raw ptr.
-        let p = unsafe { (&raw const (*self.raw_ptr()).TypeInfo.ParseProcedure).read() };
-        if p.is_null() {
-            None
-        } else {
-            // SAFETY: populated only from `OB_PARSE_METHOD` or Windows `OBJECT_TYPE_INITIALIZER`.
-            Some(unsafe { core::mem::transmute::<*mut c_void, OB_PARSE_METHOD>(p) })
-        }
+        unsafe { (&raw const (*self.raw_ptr()).TypeInfo.ParseProcedure).read() }
     }
 
     /// What the type does for security descriptor operations.
-    #[allow(dead_code)]
-    pub fn security_procedure(&self) -> Option<OB_SECURITY_METHOD> {
+    pub fn security_procedure(&self) -> DriverFn<OB_SECURITY_METHOD> {
         // SAFETY: `self` points to a live `OBJECT_TYPE`; field read via raw ptr.
-        let p = unsafe { (&raw const (*self.raw_ptr()).TypeInfo.SecurityProcedure).read() };
-        if p.is_null() {
-            None
-        } else {
-            // SAFETY: populated only from `OB_SECURITY_METHOD` or Windows `OBJECT_TYPE_INITIALIZER`.
-            Some(unsafe { core::mem::transmute::<*mut c_void, OB_SECURITY_METHOD>(p) })
-        }
+        unsafe { (&raw const (*self.raw_ptr()).TypeInfo.SecurityProcedure).read() }
     }
 
     /// What the type does when queried for an object's name.
-    #[allow(dead_code)]
-    pub fn query_name_procedure(&self) -> Option<OB_QUERYNAME_METHOD> {
+    pub fn query_name_procedure(&self) -> DriverFn<OB_QUERYNAME_METHOD> {
         // SAFETY: `self` points to a live `OBJECT_TYPE`; field read via raw ptr.
-        let p = unsafe { (&raw const (*self.raw_ptr()).TypeInfo.QueryNameProcedure).read() };
-        if p.is_null() {
-            None
-        } else {
-            // SAFETY: populated only from `OB_QUERYNAME_METHOD` or Windows `OBJECT_TYPE_INITIALIZER`.
-            Some(unsafe { core::mem::transmute::<*mut c_void, OB_QUERYNAME_METHOD>(p) })
-        }
+        unsafe { (&raw const (*self.raw_ptr()).TypeInfo.QueryNameProcedure).read() }
     }
 
     /// What the type does to decide whether a handle may be closed.
-    pub fn okay_to_close_procedure(&self) -> Option<OB_OKAYTOCLOSE_METHOD> {
+    pub fn okay_to_close_procedure(&self) -> DriverFn<OB_OKAYTOCLOSE_METHOD> {
         // SAFETY: `self` points to a live `OBJECT_TYPE`; field read via raw ptr.
-        let p = unsafe { (&raw const (*self.raw_ptr()).TypeInfo.OkayToCloseProcedure).read() };
-        if p.is_null() {
-            None
-        } else {
-            // SAFETY: populated only from `OB_OKAYTOCLOSE_METHOD` or Windows `OBJECT_TYPE_INITIALIZER`.
-            Some(unsafe { core::mem::transmute::<*mut c_void, OB_OKAYTOCLOSE_METHOD>(p) })
-        }
+        unsafe { (&raw const (*self.raw_ptr()).TypeInfo.OkayToCloseProcedure).read() }
     }
 
     /// `access` with its generic rights replaced by the rights they
@@ -364,22 +366,22 @@ impl ObjectType {
         unsafe {
             let ti = &raw mut (*self.0.get()).TypeInfo;
             if let Some(open) = procs.open {
-                (&raw mut (*ti).OpenProcedure).write(open as *mut c_void);
+                (&raw mut (*ti).OpenProcedure).write(DriverFn::some(open));
             }
             if let Some(close) = procs.close {
-                (&raw mut (*ti).CloseProcedure).write(Some(close));
+                (&raw mut (*ti).CloseProcedure).write(DriverFn::some(close));
             }
             if let Some(delete) = procs.delete {
-                (&raw mut (*ti).DeleteProcedure).write(Some(delete));
+                (&raw mut (*ti).DeleteProcedure).write(DriverFn::some(delete));
             }
             if let Some(parse) = procs.parse {
-                (&raw mut (*ti).ParseProcedure).write(parse as *mut c_void);
+                (&raw mut (*ti).ParseProcedure).write(DriverFn::some(parse));
             }
             if let Some(security) = procs.security {
-                (&raw mut (*ti).SecurityProcedure).write(security as *mut c_void);
+                (&raw mut (*ti).SecurityProcedure).write(DriverFn::some(security));
             }
             if let Some(okay) = procs.okay_to_close {
-                (&raw mut (*ti).OkayToCloseProcedure).write(okay as *mut c_void);
+                (&raw mut (*ti).OkayToCloseProcedure).write(DriverFn::some(okay));
             }
         }
     }
@@ -477,61 +479,6 @@ pub static EVENT_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX, &EVENT_NAM
         GenericExecute: 0x0012_0000,
         GenericAll: 0x001F_0003,
     });
-/// `OB_OPEN_METHOD` (`ntifs.h`).
-pub type OB_OPEN_METHOD = unsafe extern "C" fn(
-    open_reason: u32,
-    access_mode: i8,
-    process: *mut c_void,
-    object: *mut c_void,
-    granted_access: *mut u32,
-    handle_count: u32,
-) -> NTSTATUS;
-
-/// `OB_PARSE_METHOD` (`ntifs.h`).
-pub type OB_PARSE_METHOD = unsafe extern "C" fn(
-    parse_object: *mut c_void,
-    object_type: *mut c_void,
-    access_state: *mut c_void,
-    access_mode: i8,
-    attributes: u32,
-    complete_name: *mut UNICODE_STRING,
-    remaining_name: *mut UNICODE_STRING,
-    context: *mut c_void,
-    security_qos: *mut c_void,
-    object: *mut *mut c_void,
-) -> NTSTATUS;
-
-/// `OB_SECURITY_METHOD` (`ntifs.h`).
-pub type OB_SECURITY_METHOD = unsafe extern "C" fn(
-    object: *mut c_void,
-    operation: u32,
-    security_information: *mut u32,
-    security_descriptor: *mut c_void,
-    captured_length: *mut u32,
-    objects_security_descriptor: *mut *mut c_void,
-    pool_type: u32,
-    generic_mapping: *const GENERIC_MAPPING,
-    access_mode: i8,
-) -> NTSTATUS;
-
-/// `OB_QUERYNAME_METHOD` (`ntifs.h`).
-pub type OB_QUERYNAME_METHOD = unsafe extern "C" fn(
-    object: *mut c_void,
-    has_object_name: u8,
-    object_name_info: *mut c_void,
-    length: u32,
-    return_length: *mut u32,
-    access_mode: i8,
-) -> NTSTATUS;
-
-/// `OB_OKAYTOCLOSE_METHOD` (`ntifs.h`).
-pub type OB_OKAYTOCLOSE_METHOD = unsafe extern "C" fn(
-    process: *mut c_void,
-    object: *mut c_void,
-    handle: *mut c_void,
-    previous_mode: i8,
-) -> u8;
-
 /// Threads (`ETHREAD`). Generic rights from `PspThreadMapping`.
 pub static THREAD_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 1, &THREAD_NAME, None)
     .rights(GENERIC_MAPPING {
@@ -1041,9 +988,8 @@ fn type_at(index: u8) -> Option<&'static ObjectType> {
 /// with a backslash is `STATUS_OBJECT_NAME_INVALID`; a name a type has
 /// already is `STATUS_OBJECT_NAME_COLLISION`.
 ///
-/// NK makes no object of a driver's type itself, and creating one
-/// (`ObCreateObject`) stops the system by name; so of the type's
-/// procedures none is called yet.
+/// Procedures registered on a driver-created type are dispatched through
+/// `ke::seh` via [`ObjectType::invoke_procedure`].
 ///
 /// # Safety
 /// `name` and `initializer` are null or readable as their structures;
@@ -1425,23 +1371,28 @@ pub unsafe extern "C" fn ObAssignSecurity(
     }
     // SAFETY: `object_type` is a valid static `ObjectType` from `type_of(body)`.
     let ty = unsafe { &*object_type };
-    if let Some(proc) = ty.security_procedure() {
+    let proc = ty.security_procedure();
+    if proc.is_some() {
         let mut info = 0u32;
         let mut len = rel.len() as u32;
         let mut obj_sd = core::ptr::null_mut();
         // SAFETY: `body` is a live OB object of `ty`; `rel` is a valid self-relative SD.
         return unsafe {
-            proc(
-                body.cast(),
-                super::security::ASSIGN_SECURITY_DESCRIPTOR,
-                &raw mut info,
-                rel.as_mut_ptr().cast(),
-                &raw mut len,
-                &raw mut obj_sd,
-                0,
-                ty.generic_mapping(),
-                nk_ntabi::io::KERNEL_MODE,
+            proc.call(
+                (
+                    body.cast(),
+                    super::security::ASSIGN_SECURITY_DESCRIPTOR,
+                    &raw mut info,
+                    rel.as_mut_ptr().cast(),
+                    &raw mut len,
+                    &raw mut obj_sd,
+                    0,
+                    ty.generic_mapping(),
+                    nk_ntabi::io::KERNEL_MODE,
+                ),
+                ty.procedure_guard(proc, &Guard::Nothing),
             )
+            .unwrap_or(STATUS_SUCCESS)
         };
     }
     // SAFETY: `body` is a live OB object.
@@ -2360,9 +2311,11 @@ unsafe fn delete(body: *mut u8) {
                 create_info.cast::<PendingCreate>(),
             ));
         }
-        if let Some(delete) = type_of(body).delete_procedure() {
-            delete(body.cast());
-        }
+        let del = type_of(body).delete_procedure();
+        let _ = del.call(
+            (body.cast(),),
+            type_of(body).procedure_guard(del, &Guard::Base(Unhandled::KernelMode)),
+        );
         if AtomicU8::from_ptr(&raw mut (*header(body)).Flags).load(Ordering::Acquire)
             & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT
             != 0
@@ -2764,7 +2717,7 @@ static DEFERRED_WORK: DeferredWork = DeferredWork(UnsafeCell::new(WORK_QUEUE_ITE
         Flink: core::ptr::null_mut(),
         Blink: core::ptr::null_mut(),
     },
-    WorkerRoutine: Some(delete_deferred),
+    WorkerRoutine: DriverFn::some(delete_deferred),
     Parameter: core::ptr::null_mut(),
 }));
 
@@ -3758,7 +3711,7 @@ mod embedded_tests {
         unsafe {
             let raw = TEST_TYPE.0.get();
             (*raw).Index = index;
-            (*raw).TypeInfo.ParseProcedure = parse as *const () as *mut c_void;
+            (*raw).TypeInfo.ParseProcedure = DriverFn::some(parse);
         }
         MADE[slot].store(
             core::ptr::from_ref(&TEST_TYPE).cast_mut(),
@@ -3770,7 +3723,7 @@ mod embedded_tests {
         MADE[slot].store(core::ptr::null_mut(), Ordering::Release);
         // SAFETY: no objects of `TEST_TYPE` remain; reset `ParseProcedure`.
         unsafe {
-            (*TEST_TYPE.0.get()).TypeInfo.ParseProcedure = core::ptr::null_mut();
+            (*TEST_TYPE.0.get()).TypeInfo.ParseProcedure = DriverFn::NULL;
         }
         out
     }

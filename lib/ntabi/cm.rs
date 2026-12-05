@@ -4,6 +4,7 @@
 //! The information structures of `ZwQueryKey` and its relatives are not
 //! here: they are variable-length byte layouts, which `nk_cm` writes.
 
+use crate::DriverFn;
 use crate::io::UNICODE_STRING;
 use crate::status::NTSTATUS;
 use core::ffi::c_void;
@@ -26,7 +27,7 @@ pub type RTL_QUERY_REGISTRY_ROUTINE = unsafe extern "C" fn(
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct RTL_QUERY_REGISTRY_TABLE {
-    pub QueryRoutine: Option<RTL_QUERY_REGISTRY_ROUTINE>,
+    pub QueryRoutine: DriverFn<RTL_QUERY_REGISTRY_ROUTINE>,
     pub Flags: u32,
     pub Name: *mut u16,
     pub EntryContext: *mut c_void,

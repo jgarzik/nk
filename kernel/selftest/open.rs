@@ -507,19 +507,21 @@ fn with_driver(
     // SAFETY: the test's own driver object, set up as `driver::load`
     // sets one up.
     let result = unsafe {
-        (*driver).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
+        (*driver).MajorFunction = [crate::ke::seh::DriverFn::some(irp::invalid_device_request);
+            IRP_MJ_MAXIMUM_FUNCTION + 1];
         for major in [
             IRP_MJ_CREATE,
             IRP_MJ_CREATE_NAMED_PIPE,
             IRP_MJ_CREATE_MAILSLOT,
         ] {
-            (*driver).MajorFunction[usize::from(major)] = Some(create);
+            (*driver).MajorFunction[usize::from(major)] = crate::ke::seh::DriverFn::some(create);
         }
         for major in [IRP_MJ_CLEANUP, IRP_MJ_CLOSE] {
-            (*driver).MajorFunction[usize::from(major)] = Some(cleanup_or_close);
+            (*driver).MajorFunction[usize::from(major)] =
+                crate::ke::seh::DriverFn::some(cleanup_or_close);
         }
         for major in [IRP_MJ_DEVICE_CONTROL, IRP_MJ_FILE_SYSTEM_CONTROL] {
-            (*driver).MajorFunction[usize::from(major)] = Some(control);
+            (*driver).MajorFunction[usize::from(major)] = crate::ke::seh::DriverFn::some(control);
         }
         if device::IoCreateDevice(
             driver,

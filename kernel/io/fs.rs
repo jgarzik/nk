@@ -192,7 +192,7 @@ pub unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
         callback: routine as *const () as usize,
         active: AtomicU32::new(0),
     });
-    let existing: Vec<*mut DEVICE_OBJECT> = {
+    let mut existing: Vec<*mut DEVICE_OBJECT> = {
         let mut database = DATABASE.lock();
         if database.notifications.try_reserve(1).is_err() {
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -212,15 +212,31 @@ pub unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
                 devs.push(dev);
             }
         }
+        devs.reverse();
         devs
     };
-    for dev in existing {
-        // SAFETY: per the contract; `dev` is referenced.
-        unsafe {
-            routine(dev, 1);
-            device::dereference(dev);
+    struct DevRefs(Vec<*mut DEVICE_OBJECT>);
+    impl Drop for DevRefs {
+        fn drop(&mut self) {
+            for dev in self.0.drain(..) {
+                // SAFETY: each remaining pointer holds a device reference from above.
+                unsafe { device::dereference(dev) };
+            }
         }
     }
+    let routine = crate::ke::seh::DriverFn::some(routine);
+    crate::ke::seh::drop_on_unwind(DevRefs(core::mem::take(&mut existing)), |refs| {
+        use crate::ke::seh::{DriverCall, Guard};
+        while let Some(&dev) = refs.0.last() {
+            // SAFETY: per caller contract; `dev` remains in `refs.0` across
+            // `routine.call` so `DevRefs::drop` releases it if `routine` unwinds.
+            unsafe {
+                let _ = routine.call((dev, 1), &Guard::Nothing);
+                refs.0.pop();
+                device::dereference(dev);
+            }
+        }
+    });
     STATUS_SUCCESS
 }
 

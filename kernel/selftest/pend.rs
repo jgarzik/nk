@@ -199,7 +199,8 @@ unsafe extern "C" fn control(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
             timer::KeSetTimer(TIMER.ptr(), -delay * 10_000, DPC.ptr());
         } else if how == code(BY_WORKER) {
             (&raw mut (*WORK.ptr()).List.Flink).write(core::ptr::null_mut());
-            (&raw mut (*WORK.ptr()).WorkerRoutine).write(Some(work_routine));
+            (&raw mut (*WORK.ptr()).WorkerRoutine)
+                .write(crate::ke::seh::DriverFn::some(work_routine));
             work::ExQueueWorkItem(WORK.ptr(), 1);
         } else if how != code(HOLD) {
             HELD.store(core::ptr::null_mut(), Ordering::Release);
@@ -230,11 +231,16 @@ fn with_driver(test: impl FnOnce(u64) -> Result<u32, &'static str>) -> Result<u3
     // SAFETY: the test's own driver object, set up as `driver::load`
     // sets one up; static storage for the driver's DPC and timer.
     let result = unsafe {
-        (*driver).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
-        (*driver).MajorFunction[usize::from(IRP_MJ_CREATE)] = Some(create_close);
-        (*driver).MajorFunction[usize::from(IRP_MJ_CLOSE)] = Some(create_close);
-        (*driver).MajorFunction[usize::from(IRP_MJ_CLEANUP)] = Some(create_close);
-        (*driver).MajorFunction[usize::from(IRP_MJ_DEVICE_CONTROL)] = Some(control);
+        (*driver).MajorFunction = [crate::ke::seh::DriverFn::some(irp::invalid_device_request);
+            IRP_MJ_MAXIMUM_FUNCTION + 1];
+        (*driver).MajorFunction[usize::from(IRP_MJ_CREATE)] =
+            crate::ke::seh::DriverFn::some(create_close);
+        (*driver).MajorFunction[usize::from(IRP_MJ_CLOSE)] =
+            crate::ke::seh::DriverFn::some(create_close);
+        (*driver).MajorFunction[usize::from(IRP_MJ_CLEANUP)] =
+            crate::ke::seh::DriverFn::some(create_close);
+        (*driver).MajorFunction[usize::from(IRP_MJ_DEVICE_CONTROL)] =
+            crate::ke::seh::DriverFn::some(control);
         dpc::KeInitializeDpc(DPC.ptr(), Some(dpc_routine), core::ptr::null_mut());
         timer::KeInitializeTimer(TIMER.ptr());
         if device::IoCreateDevice(

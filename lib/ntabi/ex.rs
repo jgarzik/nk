@@ -1,6 +1,7 @@
 //! Executive structures drivers see: work items, push locks, sequenced
 //! lists, lookaside lists and resources.
 
+use crate::DriverFn;
 use crate::ke::{KSPIN_LOCK, LIST_ENTRY};
 use core::ffi::c_void;
 
@@ -70,7 +71,7 @@ pub type EXT_DELETE_CALLBACK = unsafe extern "C" fn(*mut c_void);
 pub struct EXT_DELETE_PARAMETERS {
     pub Version: u32,
     pub Reserved: u32,
-    pub DeleteCallback: Option<EXT_DELETE_CALLBACK>,
+    pub DeleteCallback: DriverFn<EXT_DELETE_CALLBACK>,
     pub DeleteContext: *mut c_void,
 }
 
@@ -98,8 +99,8 @@ pub struct GENERAL_LOOKASIDE {
     pub Type: u32,
     pub Tag: u32,
     pub Size: u32,
-    pub Allocate: Option<ALLOCATE_FUNCTION>,
-    pub Free: Option<FREE_FUNCTION>,
+    pub Allocate: DriverFn<ALLOCATE_FUNCTION>,
+    pub Free: DriverFn<FREE_FUNCTION>,
     pub ListEntry: LIST_ENTRY,
     pub LastTotalAllocates: u32,
     pub LastAllocateMisses: u32,
@@ -134,8 +135,8 @@ pub struct GENERAL_LOOKASIDE_POOL {
     pub Type: u32,
     pub Tag: u32,
     pub Size: u32,
-    pub Allocate: Option<ALLOCATE_FUNCTION>,
-    pub Free: Option<FREE_FUNCTION>,
+    pub Allocate: DriverFn<ALLOCATE_FUNCTION>,
+    pub Free: DriverFn<FREE_FUNCTION>,
     pub ListEntry: LIST_ENTRY,
     pub LastTotalAllocates: u32,
     pub LastAllocateMisses: u32,
@@ -187,7 +188,7 @@ pub type WORKER_THREAD_ROUTINE = unsafe extern "C" fn(*mut c_void);
 #[repr(C)]
 pub struct WORK_QUEUE_ITEM {
     pub List: LIST_ENTRY,
-    pub WorkerRoutine: Option<WORKER_THREAD_ROUTINE>,
+    pub WorkerRoutine: DriverFn<WORKER_THREAD_ROUTINE>,
     pub Parameter: *mut c_void,
 }
 

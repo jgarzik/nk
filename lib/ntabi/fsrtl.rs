@@ -5,6 +5,7 @@
 //! ([`FsRtlSetupAdvancedHeader`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlsetupadvancedheader)
 //! is a macro), so every field is the driver's to write.
 
+use crate::DriverFn;
 use crate::ex::{ERESOURCE, EX_PUSH_LOCK};
 use crate::ke::{FAST_MUTEX, LIST_ENTRY};
 use core::ffi::c_void;
@@ -62,7 +63,7 @@ pub struct FSRTL_PER_STREAM_CONTEXT {
     pub InstanceId: *mut c_void,
     /// Called with the context when the stream is torn down; it frees
     /// the block.
-    pub FreeCallback: Option<unsafe extern "C" fn(*mut FSRTL_PER_STREAM_CONTEXT)>,
+    pub FreeCallback: DriverFn<unsafe extern "C" fn(*mut FSRTL_PER_STREAM_CONTEXT)>,
 }
 
 /// `Flags`: the header is an `FSRTL_ADVANCED_FCB_HEADER`.
@@ -274,7 +275,7 @@ pub struct FSRTL_PER_FILE_CONTEXT {
     pub Links: LIST_ENTRY,
     pub OwnerId: *mut c_void,
     pub InstanceId: *mut c_void,
-    pub FreeCallback: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub FreeCallback: DriverFn<unsafe extern "C" fn(*mut c_void)>,
 }
 
 /// [`FSRTL_PER_FILEOBJECT_CONTEXT`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_fsrtl_per_fileobject_context).

@@ -3,7 +3,7 @@
 //! driver.
 
 use super::{device, irp};
-use crate::ke::seh::{self, Guard, Unhandled};
+use crate::ke::seh::{self, DriverCall, DriverFn, Guard, Unhandled};
 use crate::ke::{Rank, SpinLock, irql};
 use crate::ldr::{self, Image, LoadError};
 use crate::mm::pool;
@@ -356,8 +356,9 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
         (*object).DriverExtension = extension;
         (*object).DriverStart = core::ptr::with_exposed_provenance_mut(image_base as usize);
         (*object).DriverSize = image_size as u32;
-        (*object).DriverInit = Some(entry);
-        (*object).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
+        (*object).DriverInit = DriverFn::some(entry);
+        (*object).MajorFunction =
+            [DriverFn::some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
     }
 
     // SAFETY: SEH-guarded `DriverEntry(object, &reg)` call.
@@ -513,9 +514,10 @@ pub(super) fn load(
         (*object).DriverExtension = extension;
         (*object).DriverName = driver_us;
         let entry: DRIVER_INITIALIZE = core::mem::transmute(entry_addr);
-        (*object).DriverInit = Some(entry);
+        (*object).DriverInit = DriverFn::some(entry);
         // Every request type starts out rejected, as on Windows.
-        (*object).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
+        (*object).MajorFunction =
+            [DriverFn::some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
     }
     {
         let mut drivers = DRIVERS.lock();
@@ -651,7 +653,8 @@ pub fn builtin_in(
         (*object).Size = size_of::<DRIVER_OBJECT>() as i16;
         (*object).DriverExtension = extension;
         (*object).DriverName = driver_us;
-        (*object).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
+        (*object).MajorFunction =
+            [DriverFn::some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
     }
     setup(object);
     let mut drivers = DRIVERS.lock();
@@ -734,9 +737,10 @@ pub unsafe extern "C" fn IoCreateDriver(
         (*object).Type = IO_TYPE_DRIVER;
         (*object).Size = size_of::<DRIVER_OBJECT>() as i16;
         (*object).DriverExtension = extension;
-        (*object).DriverInit = Some(init_fn);
+        (*object).DriverInit = DriverFn::some(init_fn);
         (*object).DriverName = driver_us;
-        (*object).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
+        (*object).MajorFunction =
+            [DriverFn::some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
     }
     {
         let mut drivers = DRIVERS.lock();
@@ -888,9 +892,10 @@ pub(super) fn unload(object: *mut DRIVER_OBJECT) -> Result<(), &'static str> {
             return Err("driver is already unloading");
         }
         // SAFETY: `object` is a live driver object owned by this module.
-        let Some(routine) = (unsafe { (*object).DriverUnload }) else {
+        let routine = unsafe { (*object).DriverUnload };
+        if routine.is_none() {
             return Err("driver has no unload routine");
-        };
+        }
         record.unloading = true;
         (routine, record.image_base, record.image_shared)
     };
@@ -905,11 +910,7 @@ pub(super) fn unload(object: *mut DRIVER_OBJECT) -> Result<(), &'static str> {
     // `DriverUnload`. Drain any pending reinit registrations so they neither
     // run after unload nor pin `object`.
     let leftover = unsafe {
-        seh::call(
-            routine as *const () as usize,
-            [object.addr(), 0, 0, 0],
-            &Guard::Base(Unhandled::SystemThread),
-        );
+        let _ = routine.call((object,), &Guard::Base(Unhandled::SystemThread));
         drain_reinitialize(object);
         !(*object).DeviceObject.is_null()
     };
@@ -992,7 +993,8 @@ pub(crate) fn with_initializing_driver<R>(
         (*object).Size = size_of::<DRIVER_OBJECT>() as i16;
         (*object).DriverExtension = extension;
         (*object).DriverName = driver_us;
-        (*object).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
+        (*object).MajorFunction =
+            [DriverFn::some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
     }
     {
         let mut drivers = DRIVERS.lock();

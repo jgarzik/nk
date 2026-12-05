@@ -4,6 +4,7 @@
 
 #![allow(non_snake_case)]
 
+use crate::ke::seh::{self, DriverCall, DriverFn, Guard};
 use crate::ke::spinlock::{Rank, SpinLock};
 use crate::ke::wait;
 use crate::ob::{self, handle, object};
@@ -107,8 +108,8 @@ unsafe fn finish_mini_packet(mini_packet: usize) {
         let cb = (*mp).MiniPacketCallback;
         let ctx = (*mp).Context;
         let alloc = (*mp).Allocated;
-        if let Some(callback) = cb {
-            callback(mp, ctx);
+        if cb.is_some() {
+            let _ = cb.call((mp, ctx), &Guard::Nothing);
         } else if alloc != 0 {
             let _ = crate::mm::pool::free(mp.cast());
         }
@@ -157,9 +158,11 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
     // SAFETY: per the contract; exclusive access during deletion.
     unsafe {
         let drained: alloc::vec::Vec<Packet> = (*iocp).queue.lock().packets.drain(..).collect();
-        for pkt in drained {
-            finish_mini_packet(pkt.mini_packet);
-        }
+        seh::drop_on_unwind(drained.into_iter(), |iter| {
+            for pkt in iter {
+                finish_mini_packet(pkt.mini_packet);
+            }
+        });
         core::ptr::drop_in_place(iocp);
     }
 }
@@ -314,10 +317,12 @@ impl IoCompletion {
                 unsafe { wait::KeSetEvent(self.ready.as_ptr(), 0, 0) };
             }
         }
-        for mp in minis {
-            // SAFETY: `mp` came from `post_with_mini` and is finished outside the queue lock.
-            unsafe { finish_mini_packet(mp) };
-        }
+        seh::drop_on_unwind(minis.into_iter(), |iter| {
+            for mp in iter {
+                // SAFETY: `mp` came from `post_with_mini` and is finished outside the queue lock.
+                unsafe { finish_mini_packet(mp) };
+            }
+        });
         n
     }
 
@@ -664,7 +669,7 @@ pub extern "C" fn IoAllocateMiniCompletionPacket(
     // SAFETY: `mp` is fresh zeroed pool storage of exact `IO_MINI_COMPLETION_PACKET_USER` size.
     unsafe {
         (*mp).PacketType = IO_MINI_COMPLETION_PACKET_TYPE;
-        (*mp).MiniPacketCallback = callback;
+        (*mp).MiniPacketCallback = DriverFn::new(callback);
         (*mp).Context = context;
         (*mp).Allocated = 1;
     }
@@ -687,7 +692,7 @@ pub unsafe extern "C" fn IoInitializeMiniCompletionPacket(
     // SAFETY: per the contract.
     unsafe {
         (*mini_packet).PacketType = IO_MINI_COMPLETION_PACKET_TYPE;
-        (*mini_packet).MiniPacketCallback = callback;
+        (*mini_packet).MiniPacketCallback = DriverFn::new(callback);
         (*mini_packet).Context = context;
         (*mini_packet).Allocated = 0;
     }
@@ -706,7 +711,7 @@ pub unsafe extern "C" fn IoFreeMiniCompletionPacket(
     }
     // SAFETY: per the contract.
     unsafe {
-        (*mini_packet).MiniPacketCallback = None;
+        (*mini_packet).MiniPacketCallback = DriverFn::NULL;
         if (*mini_packet).Allocated != 0 {
             let _ = crate::mm::pool::free(mini_packet.cast());
         }

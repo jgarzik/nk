@@ -1,5 +1,6 @@
 //! Kernel-core types drivers see: IRQL and spin locks.
 
+use crate::DriverFn;
 use core::ffi::c_void;
 
 /// `KIRQL`: an interrupt request level, one byte.
@@ -61,7 +62,7 @@ pub struct KDPC {
     pub Number: u16,
     pub DpcListEntry: SINGLE_LIST_ENTRY,
     pub ProcessorHistory: usize,
-    pub DeferredRoutine: Option<KDEFERRED_ROUTINE>,
+    pub DeferredRoutine: DriverFn<KDEFERRED_ROUTINE>,
     pub DeferredContext: *mut c_void,
     pub SystemArgument1: *mut c_void,
     pub SystemArgument2: *mut c_void,
@@ -131,7 +132,7 @@ pub const SPECIAL_APC_IN_PROGRESS: u8 = 2;
 /// change the normal routine and its arguments, or clear the routine.
 pub type PKKERNEL_ROUTINE = unsafe extern "C" fn(
     *mut KAPC,
-    *mut Option<PKNORMAL_ROUTINE>,
+    *mut DriverFn<PKNORMAL_ROUTINE>,
     *mut *mut c_void,
     *mut *mut c_void,
     *mut *mut c_void,
@@ -171,10 +172,10 @@ pub struct KAPC {
     pub SpareLong0: u32,
     pub Thread: *mut c_void,
     pub ApcListEntry: LIST_ENTRY,
-    pub KernelRoutine: Option<PKKERNEL_ROUTINE>,
-    pub RundownRoutine: Option<PKRUNDOWN_ROUTINE>,
-    /// None: a special kernel APC.
-    pub NormalRoutine: Option<PKNORMAL_ROUTINE>,
+    pub KernelRoutine: DriverFn<PKKERNEL_ROUTINE>,
+    pub RundownRoutine: DriverFn<PKRUNDOWN_ROUTINE>,
+    /// Null: a special kernel APC.
+    pub NormalRoutine: DriverFn<PKNORMAL_ROUTINE>,
     pub NormalContext: *mut c_void,
     pub SystemArgument1: *mut c_void,
     pub SystemArgument2: *mut c_void,
@@ -608,7 +609,7 @@ pub type KBUGCHECK_CALLBACK_ROUTINE = unsafe extern "C" fn(*mut c_void, u32);
 #[repr(C)]
 pub struct KBUGCHECK_CALLBACK_RECORD {
     pub Entry: LIST_ENTRY,
-    pub CallbackRoutine: Option<KBUGCHECK_CALLBACK_ROUTINE>,
+    pub CallbackRoutine: DriverFn<KBUGCHECK_CALLBACK_ROUTINE>,
     pub Buffer: *mut c_void,
     pub Length: u32,
     pub Component: *mut u8,
@@ -626,7 +627,7 @@ pub type KBUGCHECK_REASON_CALLBACK_ROUTINE =
 #[repr(C)]
 pub struct KBUGCHECK_REASON_CALLBACK_RECORD {
     pub Entry: LIST_ENTRY,
-    pub CallbackRoutine: Option<KBUGCHECK_REASON_CALLBACK_ROUTINE>,
+    pub CallbackRoutine: DriverFn<KBUGCHECK_REASON_CALLBACK_ROUTINE>,
     pub Component: *mut u8,
     pub Checksum: usize,
     pub Reason: u32,

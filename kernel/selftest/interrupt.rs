@@ -209,7 +209,7 @@ fn connect_fully(
         IO_CONNECT_INTERRUPT_FULLY_SPECIFIED_PARAMETERS {
             PhysicalDeviceObject: device_object(&DEVICE_A),
             InterruptObject: &raw mut interrupt,
-            ServiceRoutine: Some(serve),
+            ServiceRoutine: crate::ke::seh::DriverFn::some(serve),
             ServiceContext: served.context(),
             SpinLock: lock,
             SynchronizeIrql: synchronize_irql,
@@ -313,7 +313,7 @@ fn line(source: &InterruptTestSource) -> Result<(u32, u8, usize), &'static str> 
             IO_CONNECT_INTERRUPT_LINE_BASED_PARAMETERS {
                 PhysicalDeviceObject: pdo,
                 InterruptObject: &raw mut interrupt,
-                ServiceRoutine: Some(serve),
+                ServiceRoutine: crate::ke::seh::DriverFn::some(serve),
                 ServiceContext: served.context(),
                 SpinLock: core::ptr::null_mut(),
                 SynchronizeIrql: 0,
@@ -616,12 +616,12 @@ fn message(source: Option<&InterruptTestSource>) -> Result<Messages, &'static st
             IO_CONNECT_INTERRUPT_MESSAGE_BASED_PARAMETERS {
                 PhysicalDeviceObject: pdo,
                 ConnectionContext: core::ptr::from_mut(context),
-                MessageServiceRoutine: Some(serve_message),
+                MessageServiceRoutine: crate::ke::seh::DriverFn::some(serve_message),
                 ServiceContext: served.context(),
                 SpinLock: core::ptr::null_mut(),
                 SynchronizeIrql: 0,
                 FloatingSave: 0,
-                FallBackServiceRoutine: Some(serve),
+                FallBackServiceRoutine: crate::ke::seh::DriverFn::some(serve),
             },
         );
         // SAFETY: the parameters are whole and their pointers live.
@@ -766,7 +766,7 @@ fn refused() -> Result<(), &'static str> {
         IO_CONNECT_INTERRUPT_LINE_BASED_PARAMETERS {
             PhysicalDeviceObject: device_object(&DEVICE_B),
             InterruptObject: &raw mut interrupt,
-            ServiceRoutine: Some(serve),
+            ServiceRoutine: crate::ke::seh::DriverFn::some(serve),
             ServiceContext: served.context(),
             SpinLock: core::ptr::null_mut(),
             SynchronizeIrql: 0,

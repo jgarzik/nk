@@ -1183,7 +1183,7 @@ pub fn on_iocp_packet(wf_ref: ObRef<WorkerFactory>) {
             unsafe {
                 (*item).List.Flink = core::ptr::null_mut();
                 (*item).List.Blink = core::ptr::null_mut();
-                (*item).WorkerRoutine = Some(wf_deferred_create);
+                (*item).WorkerRoutine = crate::ke::seh::DriverFn::some(wf_deferred_create);
                 (*item).Parameter = raw.cast();
                 crate::ex::work::ExQueueWorkItem(item, 0 /* CriticalWorkQueue */);
             }

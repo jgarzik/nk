@@ -556,7 +556,7 @@ fn recovery_proof() -> Result<(), &'static str> {
     };
     // SAFETY: `ctx.done` is valid stack storage until waited on below.
     unsafe { crate::ke::wait::KeInitializeEvent(&raw mut ctx.done, 0, 0) };
-    ctx.item.WorkerRoutine = Some(close_later);
+    ctx.item.WorkerRoutine = crate::ke::seh::DriverFn::some(close_later);
     ctx.item.Parameter = (&raw mut ctx).cast();
     // SAFETY: `ctx` remains pinned on stack until `ctx.done` is signaled.
     unsafe {

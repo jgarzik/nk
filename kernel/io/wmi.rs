@@ -42,7 +42,7 @@ static WORKER: WorkItem = WorkItem(UnsafeCell::new(WORK_QUEUE_ITEM {
         Flink: core::ptr::null_mut(),
         Blink: core::ptr::null_mut(),
     },
-    WorkerRoutine: Some(send_registrations),
+    WorkerRoutine: crate::ke::seh::DriverFn::some(send_registrations),
     Parameter: core::ptr::null_mut(),
 }));
 
@@ -229,7 +229,7 @@ unsafe fn send(
             size as u64,
             buffer.addr() as u64,
         ];
-        (*location).CompletionRoutine = Some(completed);
+        (*location).CompletionRoutine = crate::ke::seh::DriverFn::some(completed);
         (*location).Context = done.cast();
         (*location).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
         // Nothing is owed if the routine does not return: beneath it is
@@ -489,7 +489,7 @@ unsafe fn send_query(
             size as u64,
             buffer.addr() as u64,
         ];
-        (*location).CompletionRoutine = Some(completed);
+        (*location).CompletionRoutine = crate::ke::seh::DriverFn::some(completed);
         (*location).Context = done.cast();
         (*location).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
         let returned = irp::call_driver(top, request, &Guard::Nothing);

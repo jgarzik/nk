@@ -26,7 +26,8 @@
 
 #![allow(non_snake_case)]
 
-use super::{Rank, SpinLock, interrupt, irql, kspin, seh};
+use super::seh::{self, DriverCall, DriverFn};
+use super::{Rank, SpinLock, interrupt, irql, kspin};
 use crate::arch;
 use crate::hal;
 use crate::mm::pool;
@@ -164,26 +165,16 @@ unsafe fn serve(interrupt: *mut KINTERRUPT) -> bool {
         count(&raw mut (*interrupt).DispatchCount);
         // No driver's frame lies beneath a service routine.
         let guard = seh::Guard::Base(seh::Unhandled::KernelMode);
-        let claimed = match (&raw const (*interrupt).MessageServiceRoutine).read() {
-            Some(routine) => {
-                let message = (&raw const (*interrupt).MessageIndex).read();
-                seh::call(
-                    routine as *const () as usize,
-                    [interrupt as usize, context as usize, message as usize, 0],
-                    &guard,
-                )
-            }
-            None => {
-                let routine = (&raw const (*interrupt).ServiceRoutine).read();
-                let routine = routine.map_or(0, |r| r as *const () as usize);
-                seh::call(
-                    routine,
-                    [interrupt as usize, context as usize, 0, 0],
-                    &guard,
-                )
-            }
-        } as u8
-            != 0;
+        let msg_routine = (&raw const (*interrupt).MessageServiceRoutine).read();
+        let claimed = if msg_routine.is_some() {
+            let message = (&raw const (*interrupt).MessageIndex).read();
+            msg_routine.call((interrupt, context, message), &guard)
+        } else {
+            (&raw const (*interrupt).ServiceRoutine)
+                .read()
+                .call((interrupt, context), &guard)
+        }
+        .is_some_and(|v| v != 0);
         kspin::word(lock).store(0, Ordering::Release);
         if synchronize > old {
             // SAFETY: restoring ISR entry IRQL after releasing interrupt spinlock.
@@ -298,9 +289,9 @@ pub fn served(vector: u32) -> (u32, u32) {
 /// What a connection's service routine is.
 #[derive(Clone, Copy)]
 pub enum Routine {
-    Line(KSERVICE_ROUTINE),
+    Line(DriverFn<KSERVICE_ROUTINE>),
     /// A message's routine and the message's number.
-    Message(KMESSAGE_SERVICE_ROUTINE, u32),
+    Message(DriverFn<KMESSAGE_SERVICE_ROUTINE>, u32),
 }
 
 /// What to connect.
@@ -350,8 +341,8 @@ pub unsafe fn connect(connection: &Connection) -> Result<*mut KINTERRUPT, NTSTAT
     unsafe {
         let own_lock = &raw mut (*interrupt).SpinLock;
         let (routine, message_routine, message) = match connection.routine {
-            Routine::Line(routine) => (Some(routine), None, 0),
-            Routine::Message(routine, message) => (None, Some(routine), message),
+            Routine::Line(routine) => (routine, DriverFn::NULL, 0),
+            Routine::Message(routine, message) => (DriverFn::NULL, routine, message),
         };
         interrupt.write(KINTERRUPT {
             Type: INTERRUPT_OBJECT,

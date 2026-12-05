@@ -3,4 +3,4 @@
 scenario: aarch64
 fails: ex.lookaside.routines
 file: kernel/ex/lookaside.rs
-remove:             seh::call(free_addr, [entry.addr(), 0, 0, 0], &Guard::Nothing);
+remove:             let _ = free.call((entry.cast(),), &Guard::Nothing);

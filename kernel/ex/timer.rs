@@ -38,7 +38,7 @@
 #![allow(non_snake_case)]
 
 use super::work;
-use crate::ke::seh::{self, Guard, Unhandled};
+use crate::ke::seh::{DriverCall, DriverFn, Guard, Unhandled};
 use crate::ke::{dpc, irql, timer};
 use crate::mm::pool;
 use core::ffi::c_void;
@@ -73,7 +73,7 @@ pub struct ExTimer {
     dpc: KDPC,
     /// Queued to a worker thread to retire the timer.
     retirement: WORK_QUEUE_ITEM,
-    callback: Option<ExtCallback>,
+    callback: DriverFn<ExtCallback>,
     context: *mut c_void,
     kind: Kind,
     /// [`LIVE`], [`DELETED`] or [`LAST_EXPIRY`].
@@ -81,7 +81,7 @@ pub struct ExTimer {
     /// Set by whoever retires the timer: one does.
     retiring: AtomicBool,
     /// What `ExDeleteTimer` was asked to call when the timer is gone.
-    delete_callback: Option<EXT_DELETE_CALLBACK>,
+    delete_callback: DriverFn<EXT_DELETE_CALLBACK>,
     delete_context: *mut c_void,
 }
 
@@ -119,18 +119,11 @@ unsafe extern "C" fn expired(_: *mut KDPC, timer: *mut c_void, _: *mut c_void, _
         // callback after a re-arm, `timer::pending` is true and retirement must
         // wait for that scheduled expiry to run.
         let was_last = state(timer).load(Ordering::Acquire) == LAST_EXPIRY;
-        if let Some(callback) = (&raw const (*timer).callback).read() {
-            seh::call(
-                callback as *const () as usize,
-                [
-                    timer.addr(),
-                    (&raw const (*timer).context).read().addr(),
-                    0,
-                    0,
-                ],
-                &Guard::Base(Unhandled::KernelMode),
-            );
-        }
+        let callback = (&raw const (*timer).callback).read();
+        let _ = callback.call(
+            (timer, (&raw const (*timer).context).read()),
+            &Guard::Base(Unhandled::KernelMode),
+        );
         // Full fence between clearing `TIMER_PENDING` (in timer expiry) and
         // checking `LAST_EXPIRY`, pairing with `ExDeleteTimer(cancel=0)`.
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -171,13 +164,7 @@ unsafe fn retire(timer: *mut ExTimer) {
         debug_assert!(freed.is_ok());
         // The timer is gone already: if the callback does not return,
         // nothing is owed.
-        if let Some(callback) = callback {
-            seh::call(
-                callback as *const () as usize,
-                [context.addr(), 0, 0, 0],
-                &Guard::Nothing,
-            );
-        }
+        let _ = callback.call((context,), &Guard::Nothing);
     }
 }
 
@@ -200,7 +187,7 @@ unsafe fn retire_later(timer: *mut ExTimer) {
         }
         let item = &raw mut (*timer).retirement;
         (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
-        (&raw mut (*item).WorkerRoutine).write(Some(run));
+        (&raw mut (*item).WorkerRoutine).write(DriverFn::some(run));
         (&raw mut (*item).Parameter).write(timer.cast());
         work::ExQueueWorkItem(item, DELAYED_WORK_QUEUE);
     }
@@ -243,7 +230,7 @@ pub unsafe extern "C" fn ExAllocateTimer(
             (&raw mut (*timer).timer.Header.Type).write(TIMER_SYNCHRONIZATION_OBJECT);
         }
         dpc::KeInitializeDpc(&raw mut (*timer).dpc, Some(expired), timer.cast());
-        (&raw mut (*timer).callback).write(callback);
+        (&raw mut (*timer).callback).write(DriverFn::new(callback));
         (&raw mut (*timer).context).write(context);
         (&raw mut (*timer).kind).write(kind);
     }
@@ -620,7 +607,7 @@ mod embedded_tests {
         let mut parameters = EXT_DELETE_PARAMETERS {
             Version: 0,
             Reserved: 0,
-            DeleteCallback: Some(gone),
+            DeleteCallback: DriverFn::some(gone),
             DeleteContext: CONTEXT as *mut c_void,
         };
         // SAFETY: a timer allocated above, deleted once.

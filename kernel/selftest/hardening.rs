@@ -491,12 +491,13 @@ mod x64 {
         unsafe {
             (*drv).DriverExtension = drv.add(1).cast();
             (*(*drv).DriverExtension).DriverObject = drv;
-            (*drv).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
-            (*drv).MajorFunction[IRP_MJ_CREATE as usize] = Some(msg_create_close);
-            (*drv).MajorFunction[IRP_MJ_CLEANUP as usize] = Some(msg_create_close);
-            (*drv).MajorFunction[IRP_MJ_CLOSE as usize] = Some(msg_create_close);
-            (*drv).MajorFunction[IRP_MJ_READ as usize] = Some(msg_rw);
-            (*drv).MajorFunction[IRP_MJ_WRITE as usize] = Some(msg_rw);
+            (*drv).MajorFunction = [crate::ke::seh::DriverFn::some(irp::invalid_device_request);
+                IRP_MJ_MAXIMUM_FUNCTION + 1];
+            for m in [IRP_MJ_CREATE, IRP_MJ_CLEANUP, IRP_MJ_CLOSE] {
+                (*drv).MajorFunction[m as usize] = crate::ke::seh::DriverFn::some(msg_create_close);
+            }
+            (*drv).MajorFunction[IRP_MJ_READ as usize] = crate::ke::seh::DriverFn::some(msg_rw);
+            (*drv).MajorFunction[IRP_MJ_WRITE as usize] = crate::ke::seh::DriverFn::some(msg_rw);
             if device::IoCreateDevice(drv, 0, &raw const dev_name_us, 0x22, 0, 0, &raw mut dev)
                 != STATUS_SUCCESS
             {
@@ -1240,9 +1241,12 @@ mod x64 {
                 }
                 // SAFETY: freshly allocated driver object.
                 unsafe {
-                    (*rdrv).MajorFunction[usize::from(IRP_MJ_CREATE)] = Some(reparse_dispatch);
-                    (*rdrv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] = Some(reparse_dispatch);
-                    (*rdrv).MajorFunction[usize::from(IRP_MJ_CLOSE)] = Some(reparse_dispatch);
+                    (*rdrv).MajorFunction[usize::from(IRP_MJ_CREATE)] =
+                        crate::ke::seh::DriverFn::some(reparse_dispatch);
+                    (*rdrv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] =
+                        crate::ke::seh::DriverFn::some(reparse_dispatch);
+                    (*rdrv).MajorFunction[usize::from(IRP_MJ_CLOSE)] =
+                        crate::ke::seh::DriverFn::some(reparse_dispatch);
                 }
                 let mut rname: Vec<u16> = "\\Device\\NkReparseSrc".encode_utf16().collect();
                 let rus = UNICODE_STRING {

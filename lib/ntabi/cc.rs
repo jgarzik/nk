@@ -2,6 +2,7 @@
 //! manager's own maps, views and buffer control blocks are opaque to
 //! them and are NK's.
 
+use crate::DriverFn;
 use crate::ke::KEVENT;
 use core::ffi::c_void;
 
@@ -25,10 +26,10 @@ pub type RELEASE_FROM_CC = unsafe extern "C" fn(context: *mut c_void);
 /// cache manager keeps a pointer to.
 #[repr(C)]
 pub struct CACHE_MANAGER_CALLBACKS {
-    pub AcquireForLazyWrite: Option<ACQUIRE_FOR_CC>,
-    pub ReleaseFromLazyWrite: Option<RELEASE_FROM_CC>,
-    pub AcquireForReadAhead: Option<ACQUIRE_FOR_CC>,
-    pub ReleaseFromReadAhead: Option<RELEASE_FROM_CC>,
+    pub AcquireForLazyWrite: DriverFn<ACQUIRE_FOR_CC>,
+    pub ReleaseFromLazyWrite: DriverFn<RELEASE_FROM_CC>,
+    pub AcquireForReadAhead: DriverFn<ACQUIRE_FOR_CC>,
+    pub ReleaseFromReadAhead: DriverFn<RELEASE_FROM_CC>,
 }
 
 /// `CACHE_UNINITIALIZE_EVENT`: what `CcUninitializeCacheMap` signals once

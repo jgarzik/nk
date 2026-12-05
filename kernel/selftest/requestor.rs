@@ -245,10 +245,10 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
         MaximumLength: (name.len() * 2) as u16,
         Buffer: name.as_mut_ptr(),
     };
-    let mut majors: [Option<DRIVER_DISPATCH>; IRP_MJ_MAXIMUM_FUNCTION + 1] =
-        [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
+    let mut majors: [crate::ke::seh::DriverFn<DRIVER_DISPATCH>; IRP_MJ_MAXIMUM_FUNCTION + 1] =
+        [crate::ke::seh::DriverFn::some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
     for major in [IRP_MJ_CREATE, IRP_MJ_CLEANUP, IRP_MJ_CLOSE] {
-        majors[usize::from(major)] = Some(open_or_close);
+        majors[usize::from(major)] = crate::ke::seh::DriverFn::some(open_or_close);
     }
     for major in [
         IRP_MJ_READ,
@@ -256,7 +256,7 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
         IRP_MJ_DEVICE_CONTROL,
         IRP_MJ_FILE_SYSTEM_CONTROL,
     ] {
-        majors[usize::from(major)] = Some(serve);
+        majors[usize::from(major)] = crate::ke::seh::DriverFn::some(serve);
     }
     let mut device_object = core::ptr::null_mut();
     // SAFETY: the test's own driver object, set up as `driver::load` sets one up.

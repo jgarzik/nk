@@ -11,7 +11,7 @@
 #![allow(non_snake_case)]
 
 use crate::ex::pushlock::PushLock;
-use crate::ke::seh::{DriverFn, Guard};
+use crate::ke::seh::{DriverCall, DriverFn, Guard};
 use crate::mm::pool;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -187,16 +187,11 @@ pub unsafe extern "C" fn RtlCreateHeap(
             // at caller IRQL; no NK RAII guards are held.
             let st = unsafe {
                 commit_routine
-                    .invoke(
-                        [
-                            heap_base.addr(),
-                            (&raw mut commit_addr).addr(),
-                            (&raw mut commit_sz).addr(),
-                            0,
-                        ],
+                    .call(
+                        (heap_base, &raw mut commit_addr, &raw mut commit_sz),
                         &Guard::Nothing,
                     )
-                    .unwrap_or(0) as NTSTATUS
+                    .unwrap_or(nk_ntabi::status::STATUS_SUCCESS)
             };
             if !nt_success(st) {
                 return core::ptr::null_mut();
@@ -371,16 +366,11 @@ pub unsafe extern "C" fn RtlAllocateHeap(
                     // covered by `seh_guard`.
                     let st = unsafe {
                         commit_fn
-                            .invoke(
-                                [
-                                    base_ptr.addr(),
-                                    (&raw mut commit_addr).addr(),
-                                    (&raw mut commit_sz).addr(),
-                                    0,
-                                ],
+                            .call(
+                                (base_ptr, &raw mut commit_addr, &raw mut commit_sz),
                                 &seh_guard,
                             )
-                            .unwrap_or(0) as NTSTATUS
+                            .unwrap_or(nk_ntabi::status::STATUS_SUCCESS)
                     };
                     if !nt_success(st) {
                         return core::ptr::null_mut();

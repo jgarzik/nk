@@ -282,7 +282,7 @@ fn edge_test() -> Result<(), &'static str> {
     if !happened(&[FILTER | 1]) {
         return Err("a scope was asked about a call outside its range");
     }
-    Ok(())
+    driver_fn_and_edge_test()
 }
 
 /// A `__finally` between the raise and the handler runs after every
@@ -860,6 +860,167 @@ extern "C" fn mdl_nonpaged_user_map(_: usize) {
             0,
         )
     };
+}
+
+/// Verify typed `DriverFn::call` for 5..=10 arguments (`dispatch_many` ABI on
+/// both x86-64 and aarch64), `MmMapMdl` SEH-guarded unwind cleanup, and
+/// driver-created `ObjectType` procedure dispatch through `seh::call`.
+fn driver_fn_and_edge_test() -> Result<(), &'static str> {
+    use crate::ke::seh::{DriverCall, DriverFn, Guard};
+    use core::ffi::c_void;
+    use nk_ntabi::io::UNICODE_STRING;
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    type TenArgFn =
+        unsafe extern "C" fn(usize, i8, u32, *mut c_void, u8, i32, usize, u16, i8, usize) -> usize;
+
+    /// # Safety
+    /// Test callback; does not dereference any pointer.
+    unsafe extern "C" fn ten_args(
+        a0: usize,
+        a1: i8,
+        a2: u32,
+        a3: *mut c_void,
+        a4: u8,
+        a5: i32,
+        a6: usize,
+        a7: u16,
+        a8: i8,
+        a9: usize,
+    ) -> usize {
+        a0.wrapping_add((a1 as isize) as usize)
+            .wrapping_add(a2 as usize)
+            .wrapping_add(a3.addr())
+            .wrapping_add(usize::from(a4))
+            .wrapping_add((a5 as isize) as usize)
+            .wrapping_add(a6)
+            .wrapping_add(usize::from(a7))
+            .wrapping_add((a8 as isize) as usize)
+            .wrapping_add(a9)
+    }
+
+    let cb: DriverFn<TenArgFn> = DriverFn::some(ten_args);
+    let mut marker = 0u64;
+    let p = (&raw mut marker).cast::<c_void>();
+    // SAFETY: `ten_args` is a pure test function taking 10 register-sized args.
+    let got = unsafe {
+        cb.call(
+            (1, -2i8, 30, p, 4, -5i32, 600, 7000, -8i8, 90_000),
+            &Guard::Nothing,
+        )
+    };
+    let expected = 1usize
+        .wrapping_add((-2isize) as usize)
+        .wrapping_add(30)
+        .wrapping_add(p.addr())
+        .wrapping_add(4)
+        .wrapping_add((-5isize) as usize)
+        .wrapping_add(600)
+        .wrapping_add(7000)
+        .wrapping_add((-8isize) as usize)
+        .wrapping_add(90_000);
+    if got != Some(expected) {
+        return Err("DriverFn::call 10-arg dispatch_many returned wrong value");
+    }
+
+    // `MmMapMdl` callback raising an exception must unwind cleanly and unmap
+    // its temporary VA mapping via `drop_on_unwind`.
+    /// # Safety
+    /// Test callback invoked inside an SEH `__try` frame.
+    unsafe extern "C" fn raising_mdl_cb(_ctx: *mut c_void, _va: *mut c_void) {
+        clobber_and_raise(CODE as usize);
+    }
+    extern "C" fn run_mm_map_mdl(_: usize) {
+        let mut buf = [0u8; 64];
+        // Use a stack MDL built over nonpaged memory so unwind leaves zero
+        // pool allocations behind.
+        let mut mdl = nk_ntabi::io::MDL {
+            Next: core::ptr::null_mut(),
+            Size: core::mem::size_of::<nk_ntabi::io::MDL>() as i16,
+            MdlFlags: nk_ntabi::io::MDL_SOURCE_IS_NONPAGED_POOL,
+            AllocationProcessorNumber: 0,
+            Reserved: 0,
+            Process: core::ptr::null_mut(),
+            MappedSystemVa: buf.as_mut_ptr().cast(),
+            StartVa: buf.as_mut_ptr().cast(),
+            ByteCount: 0,
+            ByteOffset: 0,
+        };
+        // SAFETY: `mdl` is a live stack MDL; `raising_mdl_cb` raises `CODE`.
+        let _ = unsafe {
+            crate::io::mdl::MmMapMdl(
+                &raw mut mdl,
+                0x04,
+                Some(raising_mdl_cb),
+                core::ptr::null_mut(),
+            )
+        };
+    }
+    raises(run_mm_map_mdl, 0, CODE)
+        .map_err(|_| "MmMapMdl callback exception did not unwind through SEH")?;
+
+    // Driver-created `ObjectType` procedures must route through `seh::call`
+    // (tested via a 10-arg `ParseProcedure` on a driver-indexed test type so
+    // zero permanent pool blocks are leaked).
+    /// # Safety
+    /// Test callback invoked inside an SEH `__try` frame.
+    unsafe extern "C" fn raising_parse(
+        _parse_object: *mut c_void,
+        _object_type: *mut c_void,
+        _access_state: *mut c_void,
+        _access_mode: i8,
+        _attributes: u32,
+        _complete_name: *mut UNICODE_STRING,
+        _remaining_name: *mut UNICODE_STRING,
+        _context: *mut c_void,
+        _security_qos: *mut c_void,
+        _object: *mut *mut c_void,
+    ) -> nk_ntabi::status::NTSTATUS {
+        clobber_and_raise(CODE as usize);
+        STATUS_SUCCESS
+    }
+    crate::ob::object::with_test_parse_type(raising_parse, |drv_ty| {
+        if !drv_ty.is_driver_type() {
+            return Err("with_test_parse_type did not assign a driver type index");
+        }
+        let body = crate::ob::object::create(drv_ty, 16)
+            .ok_or("object::create failed for driver-created type")?;
+        let proc = drv_ty.parse_procedure();
+        let guard = drv_ty.procedure_guard(proc, &Guard::Nothing);
+        if matches!(guard, Guard::Builtin) {
+            // SAFETY: balances `object::create` above.
+            unsafe { crate::ob::object::dereference(body) };
+            return Err("driver-created ObjectType selected Guard::Builtin");
+        }
+        extern "C" fn run_ob_parse(ty_addr: usize) {
+            // SAFETY: `ty_addr` is the live static `TEST_TYPE` from `with_test_parse_type`.
+            let ty = unsafe { &*(ty_addr as *const crate::ob::object::ObjectType) };
+            let proc = ty.parse_procedure();
+            let mut out = core::ptr::null_mut();
+            // SAFETY: `raising_parse` raises `CODE` immediately without touching pointers.
+            let _ = unsafe {
+                proc.call(
+                    (
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        0,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut out,
+                    ),
+                    ty.procedure_guard(proc, &Guard::Nothing),
+                )
+            };
+        }
+        let res = raises(run_ob_parse, core::ptr::from_ref(drv_ty).addr(), CODE);
+        // SAFETY: balances `object::create` above.
+        unsafe { crate::ob::object::dereference(body) };
+        res.map_err(|_| "driver-created ObjectType ParseProcedure did not unwind through SEH")
+    })
 }
 
 fn run(r: &mut Report, _: &BootInfo) {

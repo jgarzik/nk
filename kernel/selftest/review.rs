@@ -488,7 +488,7 @@ fn queue_types() -> Result<(), &'static str> {
         // one before has run.
         unsafe {
             let item = ITEM.ptr();
-            (&raw mut (*item).WorkerRoutine).write(Some(count_run));
+            (&raw mut (*item).WorkerRoutine).write(crate::ke::seh::DriverFn::some(count_run));
             (&raw mut (*item).Parameter).write(core::ptr::null_mut());
             (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
             crate::ex::work::ExQueueWorkItem(item, queue_type);
@@ -1443,10 +1443,14 @@ fn cancel_file_open() -> Result<(), &'static str> {
     let mut upper = core::ptr::null_mut();
     // SAFETY: stack-owned `FILE_OBJECT` and kernel-created devices cleaned up below.
     unsafe {
-        (*lower_drv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] = Some(lower_dispatch);
-        (*lower_drv).MajorFunction[usize::from(IRP_MJ_CLOSE)] = Some(lower_dispatch);
-        (*upper_drv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] = Some(upper_dispatch);
-        (*upper_drv).MajorFunction[usize::from(IRP_MJ_CLOSE)] = Some(upper_dispatch);
+        (*lower_drv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] =
+            crate::ke::seh::DriverFn::some(lower_dispatch);
+        (*lower_drv).MajorFunction[usize::from(IRP_MJ_CLOSE)] =
+            crate::ke::seh::DriverFn::some(lower_dispatch);
+        (*upper_drv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] =
+            crate::ke::seh::DriverFn::some(upper_dispatch);
+        (*upper_drv).MajorFunction[usize::from(IRP_MJ_CLOSE)] =
+            crate::ke::seh::DriverFn::some(upper_dispatch);
 
         if IoCreateDevice(
             lower_drv,
@@ -2303,11 +2307,14 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
     let verdict = (|| -> Result<(), &'static str> {
         // SAFETY: `driver` and `fast` live for the duration of this test.
         unsafe {
-            (*driver).MajorFunction[IRP_MJ_CREATE as usize] = Some(review_create_close);
-            (*driver).MajorFunction[IRP_MJ_CLEANUP as usize] = Some(review_create_close);
-            (*driver).MajorFunction[IRP_MJ_CLOSE as usize] = Some(review_create_close);
+            (*driver).MajorFunction[IRP_MJ_CREATE as usize] =
+                crate::ke::seh::DriverFn::some(review_create_close);
+            (*driver).MajorFunction[IRP_MJ_CLEANUP as usize] =
+                crate::ke::seh::DriverFn::some(review_create_close);
+            (*driver).MajorFunction[IRP_MJ_CLOSE as usize] =
+                crate::ke::seh::DriverFn::some(review_create_close);
             (*driver).MajorFunction[nk_ntabi::io::IRP_MJ_QUERY_INFORMATION as usize] =
-                Some(review_query_info_mode);
+                crate::ke::seh::DriverFn::some(review_query_info_mode);
             (*driver).FastIoDispatch = (&raw mut fast).cast();
             if IoCreateDevice(driver, 0, &raw const name, 0x22, 0, 0, &raw mut device)
                 != STATUS_SUCCESS
@@ -2586,7 +2593,8 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
     let verdict = (|| -> Result<(), &'static str> {
         // SAFETY: `driver` lives until cleanup below.
         unsafe {
-            (*driver).MajorFunction[IRP_MJ_SYSTEM_CONTROL as usize] = Some(review_wmi_sysctrl);
+            (*driver).MajorFunction[IRP_MJ_SYSTEM_CONTROL as usize] =
+                crate::ke::seh::DriverFn::some(review_wmi_sysctrl);
             if IoCreateDevice(driver, 0, core::ptr::null(), 0x22, 0, 0, &raw mut device)
                 != STATUS_SUCCESS
             {
@@ -3908,7 +3916,9 @@ fn io_audit() -> Result<(), &'static str> {
     let mut drv = core::mem::MaybeUninit::<DRIVER_OBJECT>::zeroed();
     // SAFETY: local `DRIVER_OBJECT` initialized before `IoCreateDevice`.
     unsafe {
-        (*drv.as_mut_ptr()).MajorFunction.fill(Some(audit_dispatch));
+        (*drv.as_mut_ptr())
+            .MajorFunction
+            .fill(crate::ke::seh::DriverFn::some(audit_dispatch));
     }
     let mut dev: *mut DEVICE_OBJECT = core::ptr::null_mut();
     // SAFETY: `drv` stays live until after `IoDeleteDevice(dev)` below.
@@ -4054,7 +4064,7 @@ fn io_audit() -> Result<(), &'static str> {
     // SAFETY: `drv` and `dev` are still live here.
     unsafe {
         (*drv.as_mut_ptr()).MajorFunction[nk_ntabi::io::IRP_MJ_DEVICE_CONTROL as usize] =
-            Some(dispatch_level_complete);
+            crate::ke::seh::DriverFn::some(dispatch_level_complete);
     }
     let mut sync_ev = core::mem::MaybeUninit::<KEVENT>::zeroed();
     let mut sync_iosb = nk_ntabi::io::IO_STATUS_BLOCK {

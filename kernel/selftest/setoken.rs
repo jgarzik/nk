@@ -2785,10 +2785,14 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         let mut dev_obj = core::ptr::null_mut();
         // SAFETY: fresh driver object and valid local UNICODE_STRING.
         let dev_res = unsafe {
-            (*drv).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
-            (*drv).MajorFunction[usize::from(IRP_MJ_CREATE)] = Some(acl_dev_ok);
-            (*drv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] = Some(acl_dev_ok);
-            (*drv).MajorFunction[usize::from(IRP_MJ_CLOSE)] = Some(acl_dev_ok);
+            (*drv).MajorFunction = [crate::ke::seh::DriverFn::some(irp::invalid_device_request);
+                IRP_MJ_MAXIMUM_FUNCTION + 1];
+            (*drv).MajorFunction[usize::from(IRP_MJ_CREATE)] =
+                crate::ke::seh::DriverFn::some(acl_dev_ok);
+            (*drv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] =
+                crate::ke::seh::DriverFn::some(acl_dev_ok);
+            (*drv).MajorFunction[usize::from(IRP_MJ_CLOSE)] =
+                crate::ke::seh::DriverFn::some(acl_dev_ok);
             let st_dev = device::IoCreateDevice(
                 drv,
                 0,

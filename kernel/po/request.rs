@@ -126,7 +126,7 @@ pub unsafe extern "C" fn PoRequestPowerIrp(
             Kind::WaitWake => wait_wake_parameters(state),
             Kind::InTurn => power_parameters(0, POWER_STATE_TYPE_DEVICE, state, POWER_ACTION_NONE),
         };
-        (*location).CompletionRoutine = Some(completed);
+        (*location).CompletionRoutine = seh::DriverFn::some(completed);
         (*location).Context = record.cast();
         (*location).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
         // Before the request is sent: it may complete, and be freed, at
@@ -185,37 +185,6 @@ pub unsafe extern "C" fn PoRequestPowerIrp(
     }
 }
 
-/// The arguments of a driver's completion function, for [`pass_on`].
-struct Completion {
-    function: usize,
-    device: *mut DEVICE_OBJECT,
-    minor: u8,
-    state: u32,
-    context: usize,
-    status: *mut IO_STATUS_BLOCK,
-}
-
-/// Call a driver's completion function with its five arguments: one
-/// more than `seh::call` passes.
-///
-/// # Safety
-/// `call` is a `Completion` whose function is a
-/// `REQUEST_POWER_COMPLETE` that may be called now.
-unsafe extern "C" fn pass_on(call: *const Completion) {
-    // SAFETY: per the contract.
-    unsafe {
-        let call = &*call;
-        let function = core::mem::transmute::<usize, REQUEST_POWER_COMPLETE>(call.function);
-        function(
-            call.device,
-            call.minor,
-            call.state,
-            core::ptr::without_provenance_mut(call.context),
-            call.status,
-        );
-    }
-}
-
 /// The power manager's completion routine: a request it made has come
 /// back to the top of its stack. The driver's completion function is
 /// called, in whatever thread and at whatever IRQL the request was
@@ -237,20 +206,18 @@ unsafe extern "C" fn completed(
         let record = context.cast::<Request>();
         let (base, top) = ((*record).base, (*record).top);
         if (*record).completion != 0 {
-            let call = Completion {
-                function: (*record).completion,
-                device: (*record).device,
-                minor: (*record).minor,
-                state: (*record).state,
-                context: (*record).context,
-                status: &raw mut (*request).IoStatus,
-            };
             // Nothing is held. If the function is unwound the request
             // stays as it is, and the device's later requests wait
             // behind it.
             seh::call(
-                pass_on as *const () as usize,
-                [(&raw const call).addr(), 0, 0, 0],
+                (*record).completion,
+                &[
+                    (*record).device.addr(),
+                    usize::from((*record).minor),
+                    (*record).state as usize,
+                    (*record).context,
+                    (&raw mut (*request).IoStatus).addr(),
+                ],
                 &Guard::Nothing,
             );
         }

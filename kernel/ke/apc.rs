@@ -31,6 +31,7 @@
 
 #![allow(non_snake_case)]
 
+use super::seh::{DriverCall, DriverFn, Guard, Unhandled};
 use super::{irql, thread};
 use crate::arch;
 use core::ffi::c_void;
@@ -153,50 +154,60 @@ pub fn set_user_pending() {
 /// Pop one pending user-mode APC from the running thread, invoke its
 /// `KernelRoutine` at `APC_LEVEL`, and return `(NormalRoutine, NormalContext,
 /// SystemArgument1, SystemArgument2)` if a user routine should be dispatched.
-#[allow(dead_code)]
 pub fn pop_user_apc() -> Option<(u64, u64, u64, u64)> {
     let me = thread::current();
-    // SAFETY: `me` is the running thread at `PASSIVE_LEVEL`.
-    unsafe {
-        loop {
+    loop {
+        // SAFETY: `me` is the running thread at `PASSIVE_LEVEL`; lock serializes
+        // the user APC queue while popping one entry.
+        let popped = unsafe {
             let head = user_queue(me);
-            let lock = thread::apc_lock(me).lock();
+            let _lock = thread::apc_lock(me).lock();
             if empty(head) {
                 user_pending_slot(me).store(0, Ordering::Release);
-                return None;
+                None
+            } else {
+                let entry = (*head).Flink;
+                let apc = apc_of(entry);
+                let fields = (
+                    apc,
+                    (*apc).KernelRoutine,
+                    (*apc).NormalRoutine,
+                    (*apc).NormalContext,
+                    (*apc).SystemArgument1,
+                    (*apc).SystemArgument2,
+                );
+                unlink(entry);
+                (*apc).Inserted = 0;
+                if empty(head) {
+                    user_pending_slot(me).store(0, Ordering::Release);
+                }
+                Some(fields)
             }
-            let entry = (*head).Flink;
-            let apc = apc_of(entry);
-            let kernel = (*apc).KernelRoutine;
-            let mut normal = (*apc).NormalRoutine;
-            let mut context = (*apc).NormalContext;
-            let mut arg1 = (*apc).SystemArgument1;
-            let mut arg2 = (*apc).SystemArgument2;
-            unlink(entry);
-            (*apc).Inserted = 0;
-            if empty(head) {
-                user_pending_slot(me).store(0, Ordering::Release);
-            }
-            drop(lock);
-            let old_irql = irql::raise(APC_LEVEL);
-            if let Some(kernel) = kernel {
-                kernel(
+        };
+        let (apc, kernel, mut normal, mut context, mut arg1, mut arg2) = popped?;
+        let old_irql = irql::raise(APC_LEVEL);
+        // SAFETY: `apc` was unlinked exclusively; invoke `KernelRoutine` at
+        // `APC_LEVEL` through SEH.
+        let _ = unsafe {
+            kernel.call(
+                (
                     apc,
                     &raw mut normal,
                     &raw mut context,
                     &raw mut arg1,
                     &raw mut arg2,
-                );
-            }
-            irql::lower(old_irql);
-            if let Some(normal) = normal {
-                return Some((
-                    normal as *const () as usize as u64,
-                    context.addr() as u64,
-                    arg1.addr() as u64,
-                    arg2.addr() as u64,
-                ));
-            }
+                ),
+                &Guard::Base(Unhandled::KernelMode),
+            )
+        };
+        irql::lower(old_irql);
+        if let Some(normal_addr) = normal.addr() {
+            return Some((
+                normal_addr as u64,
+                context.addr() as u64,
+                arg1.addr() as u64,
+                arg2.addr() as u64,
+            ));
         }
     }
 }
@@ -370,9 +381,9 @@ pub unsafe extern "C" fn KeInitializeApc(
         (&raw mut (*apc).Size).write(size_of::<KAPC>() as u8);
         (&raw mut (*apc).ApcStateIndex).write(index);
         (&raw mut (*apc).Thread).write(target.cast());
-        (&raw mut (*apc).KernelRoutine).write(kernel);
-        (&raw mut (*apc).RundownRoutine).write(rundown);
-        (&raw mut (*apc).NormalRoutine).write(normal);
+        (&raw mut (*apc).KernelRoutine).write(DriverFn::new(kernel));
+        (&raw mut (*apc).RundownRoutine).write(DriverFn::new(rundown));
+        (&raw mut (*apc).NormalRoutine).write(DriverFn::new(normal));
         let special = normal.is_none();
         (&raw mut (*apc).ApcMode).write(if special { KERNEL_MODE } else { mode });
         (&raw mut (*apc).NormalContext).write(if special {
@@ -637,41 +648,17 @@ pub fn deliver() {
                 undo: apc_deliver_unwind,
                 context: (&raw mut undo_kernel).cast(),
             };
-            if let Some(kernel) = kernel {
-                struct KernelArgs {
-                    func: nk_ntabi::ke::PKKERNEL_ROUTINE,
-                    apc: *mut KAPC,
-                    normal: *mut Option<nk_ntabi::ke::PKNORMAL_ROUTINE>,
-                    context: *mut *mut c_void,
-                    arg1: *mut *mut c_void,
-                    arg2: *mut *mut c_void,
-                }
-                /// # Safety
-                /// `p` points to a live `KernelArgs` on `deliver`'s frame.
-                unsafe extern "C" fn invoke_kernel(p: *mut KernelArgs) {
-                    // SAFETY: `p` lives on `deliver`'s frame.
-                    unsafe {
-                        let a = &*p;
-                        (a.func)(a.apc, a.normal, a.context, a.arg1, a.arg2);
-                    }
-                }
-                let mut ka = KernelArgs {
-                    func: kernel,
+            let _ = kernel.call(
+                (
                     apc,
-                    normal: &raw mut normal,
-                    context: &raw mut context,
-                    arg1: &raw mut argument1,
-                    arg2: &raw mut argument2,
-                };
-                super::seh::call(
-                    invoke_kernel as *const () as usize,
-                    [(&raw mut ka).addr(), 0, 0, 0],
-                    &guard_kernel,
-                );
-            }
-            if step == Step::Normal
-                && let Some(normal) = normal
-            {
+                    &raw mut normal,
+                    &raw mut context,
+                    &raw mut argument1,
+                    &raw mut argument2,
+                ),
+                &guard_kernel,
+            );
+            if step == Step::Normal && normal.is_some() {
                 let mut undo_normal = ApcDeliverUndo {
                     thread: me,
                     flag,
@@ -682,11 +669,7 @@ pub fn deliver() {
                     context: (&raw mut undo_normal).cast(),
                 };
                 irql::lower(irql::PASSIVE_LEVEL);
-                super::seh::call(
-                    normal as *const () as usize,
-                    [context.addr(), argument1.addr(), argument2.addr(), 0],
-                    &guard_normal,
-                );
+                let _ = normal.call((context, argument1, argument2), &guard_normal);
                 irql::raise(APC_LEVEL);
             }
             in_progress(me).fetch_and(!flag, Ordering::Relaxed);
@@ -828,9 +811,11 @@ pub fn rundown() {
                     (*apc).Inserted = 0;
                     apc
                 };
-                match (*apc).RundownRoutine {
-                    Some(rundown) => rundown(apc),
-                    None => crate::mm::pool::ExFreePool(apc.cast()),
+                let rundown = (*apc).RundownRoutine;
+                if rundown.is_some() {
+                    let _ = rundown.call((apc,), &Guard::Base(Unhandled::SystemThread));
+                } else {
+                    crate::mm::pool::ExFreePool(apc.cast());
                 }
             }
         }
@@ -850,7 +835,7 @@ pub fn rundown() {
 /// `apc` was allocated by `NtQueueApcThread` from the kernel pool.
 unsafe extern "C" fn free_queued_user_apc(
     apc: *mut KAPC,
-    _normal: *mut Option<PKNORMAL_ROUTINE>,
+    _normal: *mut DriverFn<PKNORMAL_ROUTINE>,
     _context: *mut *mut c_void,
     _arg1: *mut *mut c_void,
     _arg2: *mut *mut c_void,
@@ -1068,7 +1053,7 @@ mod embedded_tests {
     /// Called by delivery, with a test APC and its arguments.
     unsafe extern "C" fn kernel_note(
         apc: *mut KAPC,
-        _: *mut Option<PKNORMAL_ROUTINE>,
+        _: *mut DriverFn<PKNORMAL_ROUTINE>,
         _: *mut *mut c_void,
         argument1: *mut *mut c_void,
         _: *mut *mut c_void,

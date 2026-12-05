@@ -245,12 +245,10 @@ fn file_ext_test() -> Result<(), &'static str> {
 
     // SAFETY: local driver objects and device pointers live for the entire test.
     unsafe {
-        (*lower_drv).MajorFunction[IRP_MJ_CREATE as usize] = Some(lower_dispatch);
-        (*lower_drv).MajorFunction[IRP_MJ_CLEANUP as usize] = Some(lower_dispatch);
-        (*lower_drv).MajorFunction[IRP_MJ_CLOSE as usize] = Some(lower_dispatch);
-        (*upper_drv).MajorFunction[IRP_MJ_CREATE as usize] = Some(upper_dispatch);
-        (*upper_drv).MajorFunction[IRP_MJ_CLEANUP as usize] = Some(upper_dispatch);
-        (*upper_drv).MajorFunction[IRP_MJ_CLOSE as usize] = Some(upper_dispatch);
+        for m in [IRP_MJ_CREATE, IRP_MJ_CLEANUP, IRP_MJ_CLOSE] {
+            (*lower_drv).MajorFunction[m as usize] = crate::ke::seh::DriverFn::some(lower_dispatch);
+            (*upper_drv).MajorFunction[m as usize] = crate::ke::seh::DriverFn::some(upper_dispatch);
+        }
 
         if device::IoCreateDevice(
             lower_drv,

@@ -577,10 +577,14 @@ impl Bench {
             let made = driver::builtin(name, |object| {
                 // SAFETY: the driver object being set up.
                 unsafe {
-                    (*object).MajorFunction[usize::from(IRP_MJ_PNP)] = Some(dispatch);
-                    (*object).MajorFunction[usize::from(IRP_MJ_CREATE)] = Some(dispatch_file);
-                    (*object).MajorFunction[usize::from(IRP_MJ_CLEANUP)] = Some(dispatch_file);
-                    (*object).MajorFunction[usize::from(IRP_MJ_CLOSE)] = Some(dispatch_file);
+                    (*object).MajorFunction[usize::from(IRP_MJ_PNP)] =
+                        crate::ke::seh::DriverFn::some(dispatch);
+                    (*object).MajorFunction[usize::from(IRP_MJ_CREATE)] =
+                        crate::ke::seh::DriverFn::some(dispatch_file);
+                    (*object).MajorFunction[usize::from(IRP_MJ_CLEANUP)] =
+                        crate::ke::seh::DriverFn::some(dispatch_file);
+                    (*object).MajorFunction[usize::from(IRP_MJ_CLOSE)] =
+                        crate::ke::seh::DriverFn::some(dispatch_file);
                     let extension = (*object).DriverExtension;
                     (*extension).Count = number;
                     if number != 0 {

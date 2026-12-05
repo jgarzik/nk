@@ -82,10 +82,138 @@ pub enum Guard {
     /// Windows does for where the call is made. Nothing is ever unwound
     /// through such a call.
     Base(Unhandled),
+    /// Built-in NK procedure inside `ntoskrnl.exe` (such as a static
+    /// `ObjectType` procedure): skips the driver SEH frame and keeps hardware
+    /// SMAP/PAN armed. Bugchecks immediately if the target lies outside
+    /// `ntoskrnl.exe`.
+    Builtin,
 }
 
-/// Call `routine`, a driver's, with up to four arguments. Every call NK
-/// makes into a driver goes through here: the frame between is one the
+/// Argument list accepted by [`call`]: either `[usize; 4]` (0..=4 register
+/// arguments) or a slice `&[usize]` / `&[usize; N]` (0..=10 register arguments).
+pub trait CallArgs: sealed::Sealed {
+    fn as_args(&self) -> &[usize];
+}
+
+impl sealed::Sealed for [usize; 4] {}
+impl CallArgs for [usize; 4] {
+    #[inline(always)]
+    fn as_args(&self) -> &[usize] {
+        self
+    }
+}
+
+impl sealed::Sealed for &[usize] {}
+impl CallArgs for &[usize] {
+    #[inline(always)]
+    fn as_args(&self) -> &[usize] {
+        self
+    }
+}
+
+impl<const N: usize> sealed::Sealed for &[usize; N] {}
+impl<const N: usize> CallArgs for &[usize; N] {
+    #[inline(always)]
+    fn as_args(&self) -> &[usize] {
+        self.as_slice()
+    }
+}
+
+/// Stack packet forwarded through `cpu::guarded_call` to [`dispatch_many`].
+#[repr(C)]
+struct ManyArgs {
+    routine: usize,
+    len: usize,
+    args: [usize; 10],
+}
+
+/// Trampoline invoking `pkt.routine` with `pkt.len` (0..=10) register-sized
+/// arguments using the platform C calling convention.
+///
+/// # Safety
+/// `pkt.routine` is a valid C/system-ABI function pointer accepting `pkt.len`
+/// register-sized arguments and returning a register-sized value (or `()`).
+#[inline(never)]
+unsafe extern "C" fn dispatch_many(pkt: &ManyArgs) -> usize {
+    let routine = pkt.routine;
+    let a = &pkt.args;
+    // SAFETY: per caller contract; every scalar/pointer parameter up to 8 bytes
+    // occupies one 64-bit register or 8-byte stack slot on Windows x64 and ARM64.
+    unsafe {
+        match pkt.len {
+            0 => core::mem::transmute::<usize, unsafe extern "C" fn() -> usize>(routine)(),
+            1 => core::mem::transmute::<usize, unsafe extern "C" fn(usize) -> usize>(routine)(a[0]),
+            2 => core::mem::transmute::<usize, unsafe extern "C" fn(usize, usize) -> usize>(
+                routine,
+            )(a[0], a[1]),
+            3 => core::mem::transmute::<usize, unsafe extern "C" fn(usize, usize, usize) -> usize>(
+                routine,
+            )(a[0], a[1], a[2]),
+            4 => core::mem::transmute::<
+                usize,
+                unsafe extern "C" fn(usize, usize, usize, usize) -> usize,
+            >(routine)(a[0], a[1], a[2], a[3]),
+            5 => core::mem::transmute::<
+                usize,
+                unsafe extern "C" fn(usize, usize, usize, usize, usize) -> usize,
+            >(routine)(a[0], a[1], a[2], a[3], a[4]),
+            6 => core::mem::transmute::<
+                usize,
+                unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> usize,
+            >(routine)(a[0], a[1], a[2], a[3], a[4], a[5]),
+            7 => core::mem::transmute::<
+                usize,
+                unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize) -> usize,
+            >(routine)(a[0], a[1], a[2], a[3], a[4], a[5], a[6]),
+            8 => core::mem::transmute::<
+                usize,
+                unsafe extern "C" fn(
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                ) -> usize,
+            >(routine)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]),
+            9 => core::mem::transmute::<
+                usize,
+                unsafe extern "C" fn(
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                ) -> usize,
+            >(routine)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]),
+            10 => core::mem::transmute::<
+                usize,
+                unsafe extern "C" fn(
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                ) -> usize,
+            >(routine)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]),
+            n => kd::bugcheck(format_args!("seh::dispatch_many unsupported arity {n}")),
+        }
+    }
+}
+
+/// Call `routine`, a driver's, with up to ten register-sized arguments. Every
+/// call NK makes into a driver goes through here: the frame between is one the
 /// dispatcher knows, and `guard` says what it is to do there.
 ///
 /// For [`Guard::Nothing`], verifies at runtime that no uncovered
@@ -96,11 +224,54 @@ pub enum Guard {
 /// # Safety
 /// `routine` is the address of a function of the Windows calling
 /// convention that may be called with these arguments now.
-pub unsafe fn call(routine: usize, args: [usize; 4], guard: &Guard) -> usize {
+pub unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) -> usize {
+    let slice = args.as_args();
+    if matches!(guard, Guard::Builtin) {
+        if ldr::is_external_address(routine as u64) {
+            kd::bugcheck(format_args!(
+                "seh::call(Guard::Builtin) target {routine:#x} lies outside ntoskrnl.exe"
+            ));
+        }
+        assert!(slice.len() <= 10, "seh::call supports at most 10 arguments");
+        let mut padded = [0usize; 10];
+        padded[..slice.len()].copy_from_slice(slice);
+        let pkt = ManyArgs {
+            routine,
+            len: slice.len(),
+            args: padded,
+        };
+        // SAFETY: verified inside `ntoskrnl.exe` and per caller contract.
+        return unsafe { dispatch_many(&pkt) };
+    }
+    if slice.len() <= 4 {
+        let mut buf = [0usize; 4];
+        buf[..slice.len()].copy_from_slice(slice);
+        return with_guard_accounting(routine, guard, || {
+            // SAFETY: per caller contract; the guard outlives the call and
+            // external driver calls disarm SMAP/PAN below `DISPATCH_LEVEL`.
+            unsafe { cpu::guarded_call(routine, buf, core::ptr::from_ref(guard).cast(), true) }
+        });
+    }
+    assert!(slice.len() <= 10, "seh::call supports at most 10 arguments");
+    let mut padded = [0usize; 10];
+    padded[..slice.len()].copy_from_slice(slice);
+    let pkt = ManyArgs {
+        routine,
+        len: slice.len(),
+        args: padded,
+    };
     with_guard_accounting(routine, guard, || {
-        // SAFETY: per the contract; the guard outlives the call and external
-        // driver calls disarm SMAP/PAN below `DISPATCH_LEVEL`.
-        unsafe { cpu::guarded_call(routine, args, core::ptr::from_ref(guard).cast(), true) }
+        // SAFETY: `pkt` and `guard` outlive the call; `dispatch_many` holds no
+        // Rust destructors and `allow_user = true` disarms SMAP/PAN across the
+        // driver callback.
+        unsafe {
+            cpu::guarded_call(
+                (dispatch_many as *const ()).addr(),
+                [core::ptr::from_ref(&pkt).addr(), 0, 0, 0],
+                core::ptr::from_ref(guard).cast(),
+                true,
+            )
+        }
     })
 }
 
@@ -157,6 +328,7 @@ fn with_guard_accounting(routine: usize, guard: &Guard, invoke: impl FnOnce() ->
             }
             r
         }
+        Guard::Builtin => invoke(),
     }
 }
 
@@ -180,94 +352,202 @@ fn call_nk_thunk<T>(thunk: extern "C" fn(&mut T), slot: &mut T, guard: &Guard) {
     });
 }
 
+pub use nk_ntabi::{DriverFn, DriverSig};
+
 mod sealed {
     pub trait Sealed {}
 }
 
-/// Sealed trait implemented exclusively for C/system-ABI function pointers
-/// (`extern "C" fn(...) -> R`, `unsafe extern "C" fn(...) -> R`,
-/// `extern "system" fn(...) -> R`, and `unsafe extern "system" fn(...) -> R`),
-/// so [`DriverFn`] cannot be instantiated with non-function types.
-pub trait DriverSig: sealed::Sealed + Copy {
-    /// Convert this non-null function pointer into its raw code address.
-    fn into_addr(self) -> usize;
+/// Register-sized argument value marshaled across the C ABI to a driver callback.
+pub trait Reg: sealed::Sealed + Copy {
+    fn to_reg(self) -> usize;
 }
 
-macro_rules! impl_driver_sig {
-    ($($A:ident),*) => {
-        impl<R, $($A),*> sealed::Sealed for extern "C" fn($($A),*) -> R {}
-        impl<R, $($A),*> DriverSig for extern "C" fn($($A),*) -> R {
+/// Register-sized return value unmarshaled from a driver callback.
+pub trait Ret: sealed::Sealed + Copy {
+    fn from_reg(raw: usize) -> Self;
+}
+
+impl sealed::Sealed for () {}
+impl Ret for () {
+    #[inline(always)]
+    fn from_reg(_raw: usize) {}
+}
+
+macro_rules! impl_reg_ret_unsigned {
+    ($($T:ty),*) => {
+        $(
+            impl sealed::Sealed for $T {}
+            impl Reg for $T {
+                #[inline(always)]
+                fn to_reg(self) -> usize {
+                    self as usize
+                }
+            }
+            impl Ret for $T {
+                #[inline(always)]
+                fn from_reg(raw: usize) -> Self {
+                    raw as $T
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! impl_reg_ret_signed {
+    ($($T:ty),*) => {
+        $(
+            impl sealed::Sealed for $T {}
+            impl Reg for $T {
+                #[inline(always)]
+                fn to_reg(self) -> usize {
+                    (self as isize) as usize
+                }
+            }
+            impl Ret for $T {
+                #[inline(always)]
+                fn from_reg(raw: usize) -> Self {
+                    raw as $T
+                }
+            }
+        )*
+    };
+}
+
+impl_reg_ret_unsigned!(u8, u16, u32, u64, usize);
+impl_reg_ret_signed!(i8, i16, i32, i64, isize);
+
+impl<T> sealed::Sealed for *mut T {}
+impl<T> Reg for *mut T {
+    #[inline(always)]
+    fn to_reg(self) -> usize {
+        self.addr()
+    }
+}
+impl<T> Ret for *mut T {
+    #[inline(always)]
+    fn from_reg(raw: usize) -> Self {
+        raw as *mut T
+    }
+}
+
+impl<T> sealed::Sealed for *const T {}
+impl<T> Reg for *const T {
+    #[inline(always)]
+    fn to_reg(self) -> usize {
+        self.addr()
+    }
+}
+impl<T> Ret for *const T {
+    #[inline(always)]
+    fn from_reg(raw: usize) -> Self {
+        raw as *const T
+    }
+}
+
+/// Sealed ABI descriptor mapping a C/system-ABI function pointer type to its
+/// statically typed argument tuple and return type.
+pub trait DriverAbi: DriverSig {
+    type Args;
+    type Out: Ret;
+    const ARITY: usize;
+    fn pack(args: Self::Args) -> [usize; 10];
+}
+
+macro_rules! impl_driver_abi {
+    ($arity:expr; $($A:ident : $idx:tt),*) => {
+        impl<R: Ret, $($A: Reg),*> DriverAbi for extern "C" fn($($A),*) -> R {
+            type Args = ($($A,)*);
+            type Out = R;
+            const ARITY: usize = $arity;
             #[inline(always)]
-            fn into_addr(self) -> usize {
-                (self as *const ()).addr()
+            fn pack(args: Self::Args) -> [usize; 10] {
+                #[allow(unused_mut)]
+                let mut out = [0usize; 10];
+                $(out[$idx] = args.$idx.to_reg();)*
+                let _ = args;
+                out
             }
         }
-        impl<R, $($A),*> sealed::Sealed for unsafe extern "C" fn($($A),*) -> R {}
-        impl<R, $($A),*> DriverSig for unsafe extern "C" fn($($A),*) -> R {
+        impl<R: Ret, $($A: Reg),*> DriverAbi for unsafe extern "C" fn($($A),*) -> R {
+            type Args = ($($A,)*);
+            type Out = R;
+            const ARITY: usize = $arity;
             #[inline(always)]
-            fn into_addr(self) -> usize {
-                (self as *const ()).addr()
+            fn pack(args: Self::Args) -> [usize; 10] {
+                #[allow(unused_mut)]
+                let mut out = [0usize; 10];
+                $(out[$idx] = args.$idx.to_reg();)*
+                let _ = args;
+                out
             }
         }
-        impl<R, $($A),*> sealed::Sealed for extern "system" fn($($A),*) -> R {}
-        impl<R, $($A),*> DriverSig for extern "system" fn($($A),*) -> R {
+        impl<R: Ret, $($A: Reg),*> DriverAbi for extern "system" fn($($A),*) -> R {
+            type Args = ($($A,)*);
+            type Out = R;
+            const ARITY: usize = $arity;
             #[inline(always)]
-            fn into_addr(self) -> usize {
-                (self as *const ()).addr()
+            fn pack(args: Self::Args) -> [usize; 10] {
+                #[allow(unused_mut)]
+                let mut out = [0usize; 10];
+                $(out[$idx] = args.$idx.to_reg();)*
+                let _ = args;
+                out
             }
         }
-        impl<R, $($A),*> sealed::Sealed for unsafe extern "system" fn($($A),*) -> R {}
-        impl<R, $($A),*> DriverSig for unsafe extern "system" fn($($A),*) -> R {
+        impl<R: Ret, $($A: Reg),*> DriverAbi for unsafe extern "system" fn($($A),*) -> R {
+            type Args = ($($A,)*);
+            type Out = R;
+            const ARITY: usize = $arity;
             #[inline(always)]
-            fn into_addr(self) -> usize {
-                (self as *const ()).addr()
+            fn pack(args: Self::Args) -> [usize; 10] {
+                #[allow(unused_mut)]
+                let mut out = [0usize; 10];
+                $(out[$idx] = args.$idx.to_reg();)*
+                let _ = args;
+                out
             }
         }
     };
 }
 
-impl_driver_sig!();
-impl_driver_sig!(A0);
-impl_driver_sig!(A0, A1);
-impl_driver_sig!(A0, A1, A2);
-impl_driver_sig!(A0, A1, A2, A3);
-impl_driver_sig!(A0, A1, A2, A3, A4);
-impl_driver_sig!(A0, A1, A2, A3, A4, A5);
-impl_driver_sig!(A0, A1, A2, A3, A4, A5, A6);
-impl_driver_sig!(A0, A1, A2, A3, A4, A5, A6, A7);
+impl_driver_abi!(0;);
+impl_driver_abi!(1; A0: 0);
+impl_driver_abi!(2; A0: 0, A1: 1);
+impl_driver_abi!(3; A0: 0, A1: 1, A2: 2);
+impl_driver_abi!(4; A0: 0, A1: 1, A2: 2, A3: 3);
+impl_driver_abi!(5; A0: 0, A1: 1, A2: 2, A3: 3, A4: 4);
+impl_driver_abi!(6; A0: 0, A1: 1, A2: 2, A3: 3, A4: 4, A5: 5);
+impl_driver_abi!(7; A0: 0, A1: 1, A2: 2, A3: 3, A4: 4, A5: 5, A6: 6);
+impl_driver_abi!(8; A0: 0, A1: 1, A2: 2, A3: 3, A4: 4, A5: 5, A6: 6, A7: 7);
+impl_driver_abi!(9; A0: 0, A1: 1, A2: 2, A3: 3, A4: 4, A5: 5, A6: 6, A7: 7, A8: 8);
+impl_driver_abi!(10; A0: 0, A1: 1, A2: 2, A3: 3, A4: 4, A5: 5, A6: 6, A7: 7, A8: 8, A9: 9);
 
-/// Opaque wrapper around an optional driver-supplied C-ABI function pointer (`F`)
-/// that cannot be called directly — only routed through [`call`].
-///
-/// ABI-identical (`#[repr(transparent)]`) to `Option<F>` (a nullable C function
-/// pointer in WDK structs).
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub struct DriverFn<F: DriverSig>(Option<F>);
+/// Typed calling surface for [`DriverFn<F>`], routing every external callback
+/// through [`call`].
+pub trait DriverCall: Copy {
+    type Args;
+    type Out: Ret;
 
-impl<F: DriverSig> DriverFn<F> {
-    /// Wrap an optional driver function pointer.
-    #[inline(always)]
-    pub const fn new(f: Option<F>) -> Self {
-        Self(f)
-    }
-
-    /// Extract the raw function address, or `None` if null.
-    #[inline(always)]
-    pub fn addr(self) -> Option<usize> {
-        self.0.map(DriverSig::into_addr)
-    }
-
-    /// Invoke this driver function through [`call`] with up to four arguments.
-    /// Returns `None` if the function pointer is null.
+    /// Invoke this driver function through [`call`] with statically checked
+    /// argument and return types. Returns `None` if null.
     ///
     /// # Safety
     /// The underlying driver function is valid to call with `args` under `guard`.
+    unsafe fn call(self, args: Self::Args, guard: &Guard) -> Option<Self::Out>;
+}
+
+impl<F: DriverAbi> DriverCall for DriverFn<F> {
+    type Args = F::Args;
+    type Out = F::Out;
+
     #[inline]
-    pub unsafe fn invoke(self, args: [usize; 4], guard: &Guard) -> Option<usize> {
+    unsafe fn call(self, args: Self::Args, guard: &Guard) -> Option<Self::Out> {
         let addr = self.addr()?;
+        let packed = F::pack(args);
         // SAFETY: per caller contract.
-        Some(unsafe { call(addr, args, guard) })
+        let raw = unsafe { call(addr, &packed[..F::ARITY], guard) };
+        Some(F::Out::from_reg(raw))
     }
 }
 

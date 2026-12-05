@@ -322,7 +322,7 @@ fn enqueue_event(event: NotifyEvent) {
         }));
         // SAFETY: `item` stays allocated until `drain_queue` frees it.
         unsafe {
-            (*item).WorkerRoutine = Some(drain_queue);
+            (*item).WorkerRoutine = crate::ke::seh::DriverFn::some(drain_queue);
             (*item).Parameter = item.cast();
             crate::ex::work::ExQueueWorkItem(item, nk_ntabi::ex::DELAYED_WORK_QUEUE);
         }
@@ -635,7 +635,7 @@ unsafe fn report(
             block.add(size_of::<Report>()),
             size,
         );
-        (*record).item.WorkerRoutine = Some(deliver);
+        (*record).item.WorkerRoutine = crate::ke::seh::DriverFn::some(deliver);
         (*record).item.Parameter = block.cast();
     }
     Ok(block)

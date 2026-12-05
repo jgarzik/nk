@@ -25,7 +25,7 @@
 
 #![allow(non_snake_case)]
 
-use super::seh::{self, Guard, Unhandled};
+use super::seh::{self, DriverCall, DriverFn, Guard, Unhandled};
 use super::{Rank, SpinLock, interrupt, irql, time};
 use crate::arch;
 use crate::hal::platform::MAX_CPUS;
@@ -162,10 +162,10 @@ extern "C" fn drain(queue: usize) {
                 queue_word(dpc).store(core::ptr::null_mut(), Ordering::Release);
             }
         }
-        let Some(routine) = routine else {
+        if routine.is_none() {
             crate::kd::verify(format_args!("a DPC with no routine was queued"));
             continue;
-        };
+        }
         queue
             .running_since
             .store(time::interrupt_time().max(1), Ordering::Relaxed);
@@ -174,15 +174,9 @@ extern "C" fn drain(queue: usize) {
         // it lets out is unhandled: the search for a handler ends
         // here, and does not go on into whatever this processor was
         // doing when the queue was run.
-        unsafe {
-            seh::call(
-                routine as *const () as usize,
-                [
-                    dpc.addr(),
-                    context.addr(),
-                    argument1.addr(),
-                    argument2.addr(),
-                ],
+        let _ = unsafe {
+            routine.call(
+                (dpc, context, argument1, argument2),
                 &Guard::Base(Unhandled::KernelMode),
             )
         };
@@ -248,7 +242,7 @@ pub unsafe extern "C" fn KeInitializeDpc(
                 Next: core::ptr::null_mut(),
             },
             ProcessorHistory: 0,
-            DeferredRoutine: deferred_routine,
+            DeferredRoutine: DriverFn::new(deferred_routine),
             DeferredContext: deferred_context,
             SystemArgument1: core::ptr::null_mut(),
             SystemArgument2: core::ptr::null_mut(),

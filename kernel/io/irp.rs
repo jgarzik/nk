@@ -3,7 +3,7 @@
 #![allow(non_snake_case)]
 
 use super::{TAG_IO_BUFFER, TAG_IRP};
-use crate::ke::seh::{self, Guard};
+use crate::ke::seh::{self, DriverCall, DriverFn, Guard};
 use crate::mm::pool;
 use crate::{kd, ke};
 use alloc::vec::Vec;
@@ -868,15 +868,11 @@ pub unsafe fn call_driver(device: *mut DEVICE_OBJECT, irp: *mut IRP, guard: &Gua
         // Read the slot via raw pointer arithmetic without forming a shared
         // slice over driver-writable `DRIVER_OBJECT.MajorFunction`.
         let dispatch = (&raw const (*driver).MajorFunction)
-            .cast::<Option<DRIVER_DISPATCH>>()
+            .cast::<DriverFn<DRIVER_DISPATCH>>()
             .add(major)
             .read();
-        match dispatch {
-            Some(dispatch) => seh::call(
-                dispatch as *const () as usize,
-                [device.addr(), irp.addr(), 0, 0],
-                guard,
-            ) as u32 as NTSTATUS,
+        match dispatch.call((device, irp), guard) {
+            Some(status) => status,
             None => kd::bugcheck(format_args!(
                 "IoCallDriver: no dispatch routine for major function {major:#x}"
             )),
@@ -1022,13 +1018,13 @@ unsafe extern "C" fn completion_ex_trampoline(
 unsafe fn release_completion_ex_at(loc: *mut IO_STACK_LOCATION) {
     // SAFETY: per the contract.
     unsafe {
-        if (*loc).CompletionRoutine.is_some_and(|r| {
-            core::ptr::fn_addr_eq(r, completion_ex_trampoline as IO_COMPLETION_ROUTINE)
-        }) && !(*loc).Context.is_null()
+        if (*loc).CompletionRoutine
+            == DriverFn::some(completion_ex_trampoline as IO_COMPLETION_ROUTINE)
+            && !(*loc).Context.is_null()
         {
             let raw = (*loc).Context.cast::<CompletionEx>();
             let saved = raw.read();
-            (*loc).CompletionRoutine = None;
+            (*loc).CompletionRoutine = DriverFn::NULL;
             (*loc).Context = core::ptr::null_mut();
             let _ = pool::free(raw.cast());
             crate::ob::object::dereference(saved.device.cast());
@@ -1108,7 +1104,7 @@ pub unsafe extern "C" fn IoSetCompletionRoutineEx(
         });
         let next = next_location(irp);
         release_completion_ex_at(next);
-        (*next).CompletionRoutine = Some(completion_ex_trampoline);
+        (*next).CompletionRoutine = DriverFn::some(completion_ex_trampoline);
         (*next).Context = block.cast();
         // Always invoke the trampoline so the wrapper, device reference, and
         // driver unload pin are released even when the caller's condition does
@@ -1172,9 +1168,9 @@ pub unsafe extern "C" fn IofCompleteRequest(irp: *mut IRP, priority_boost: i8) {
             (*location).Parameters[1] = 0;
             (*location).Parameters[2] = 0;
             (*location).FileObject = core::ptr::null_mut();
-            (*location).CompletionRoutine = None;
+            (*location).CompletionRoutine = DriverFn::NULL;
             (*location).Context = core::ptr::null_mut();
-            if let (true, Some(routine)) = (wanted, routine) {
+            if wanted && routine.is_some() {
                 // The routine is told the device of the location above.
                 let device = if (*irp).CurrentLocation == top {
                     core::ptr::null_mut()
@@ -1183,12 +1179,9 @@ pub unsafe extern "C" fn IofCompleteRequest(irp: *mut IRP, priority_boost: i8) {
                 };
                 // Nothing is held across the routine: an unwind
                 // through it leaves the IRP as the routine left it.
-                let status = seh::call(
-                    routine as *const () as usize,
-                    [device.addr(), irp.addr(), context.addr(), 0],
-                    &Guard::Nothing,
-                );
-                if status as u32 as NTSTATUS == STATUS_MORE_PROCESSING_REQUIRED {
+                if routine.call((device, irp, context), &Guard::Nothing)
+                    == Some(STATUS_MORE_PROCESSING_REQUIRED)
+                {
                     return; // the routine took the IRP back
                 }
             } else if (*irp).PendingReturned != 0 && (*irp).CurrentLocation <= (*irp).StackCount {
@@ -1209,7 +1202,7 @@ pub unsafe extern "C" fn IofCompleteRequest(irp: *mut IRP, priority_boost: i8) {
 /// Called by `ke::apc` with `system_argument1` holding the completing `*mut IRP`.
 unsafe extern "C" fn iop_complete_request(
     _apc: *mut nk_ntabi::ke::KAPC,
-    _normal_routine: *mut Option<nk_ntabi::ke::PKNORMAL_ROUTINE>,
+    _normal_routine: *mut DriverFn<nk_ntabi::ke::PKNORMAL_ROUTINE>,
     _normal_context: *mut *mut core::ffi::c_void,
     system_argument1: *mut *mut core::ffi::c_void,
     _system_argument2: *mut *mut core::ffi::c_void,
@@ -1336,7 +1329,7 @@ unsafe fn finish(irp: *mut IRP, priority_boost: i8) {
             let item = core::ptr::addr_of_mut!((*priv_block).deferred.work_item)
                 .cast::<nk_ntabi::ex::WORK_QUEUE_ITEM>();
             item.write(core::mem::zeroed());
-            (*item).WorkerRoutine = Some(deferred_complete_worker);
+            (*item).WorkerRoutine = DriverFn::some(deferred_complete_worker);
             (*item).Parameter = irp.cast();
             crate::ex::work::ExQueueWorkItem(item, 1 /* DelayedWorkQueue */);
             return;

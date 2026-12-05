@@ -961,7 +961,8 @@ pub unsafe fn open_by_name_with_state(
 
     // SAFETY: `found` holds a reference.
     let found_ty = unsafe { object::type_of(found.body()) };
-    if let Some(parse) = found_ty.parse_procedure() {
+    let parse = found_ty.parse_procedure();
+    if parse.is_some() {
         let mut complete_buf = path.to_vec();
         let mut remaining_buf = rest;
         let complete_len =
@@ -1012,18 +1013,24 @@ pub unsafe fn open_by_name_with_state(
         // SAFETY: `found` is live, counted strings point to live local buffers,
         // `state_ptr` is a valid `ACCESS_STATE`, and `parse_context` is valid per contract.
         let st = unsafe {
-            parse(
-                found.body().cast(),
-                expected_ptr,
-                state_ptr,
-                mode,
-                attributes,
-                &raw mut complete_us,
-                &raw mut remaining_us,
-                parse_context,
-                core::ptr::null_mut(),
-                &raw mut out_obj,
-            )
+            use crate::ke::seh::{DriverCall, Guard};
+            parse
+                .call(
+                    (
+                        found.body().cast(),
+                        expected_ptr,
+                        state_ptr,
+                        mode,
+                        attributes,
+                        &raw mut complete_us,
+                        &raw mut remaining_us,
+                        parse_context,
+                        core::ptr::null_mut(),
+                        &raw mut out_obj,
+                    ),
+                    found_ty.procedure_guard(parse, &Guard::Nothing),
+                )
+                .unwrap_or(STATUS_OBJECT_NAME_NOT_FOUND)
         };
         // SAFETY: `state_ptr` is a live `ACCESS_STATE`; read fields via raw
         // pointers to avoid creating a shared reference over driver memory.
@@ -2026,20 +2033,28 @@ pub unsafe extern "C" fn ObQueryNameString(
     }
     let body = object.cast::<u8>();
     // SAFETY: per the contract.
-    if let Some(query_proc) = unsafe { object::type_of(body).query_name_procedure() } {
+    let ty = unsafe { object::type_of(body) };
+    let query_proc = ty.query_name_procedure();
+    if query_proc.is_some() {
         // SAFETY: per the contract; `has_object_name` indicates whether the
         // object carries a namespace name.
         let has_name = u8::from(unsafe { object::has_name(body) });
+        use crate::ke::seh::{DriverCall, Guard};
         // SAFETY: type's `QueryNameProcedure`.
         return unsafe {
-            query_proc(
-                object,
-                has_name,
-                object_name_info,
-                length,
-                return_length,
-                nk_ntabi::io::KERNEL_MODE,
-            )
+            query_proc
+                .call(
+                    (
+                        object,
+                        has_name,
+                        object_name_info,
+                        length,
+                        return_length,
+                        nk_ntabi::io::KERNEL_MODE,
+                    ),
+                    ty.procedure_guard(query_proc, &Guard::Nothing),
+                )
+                .unwrap_or(STATUS_NOT_SUPPORTED)
         };
     }
     // SAFETY: per the contract.

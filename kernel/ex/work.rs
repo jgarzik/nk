@@ -17,7 +17,7 @@
 #![allow(non_snake_case)]
 
 use crate::io::device;
-use crate::ke::seh::{self, Guard, Unhandled};
+use crate::ke::seh::{self, DriverCall, DriverFn, Guard, Unhandled};
 use crate::ke::{Rank, SpinLock, irql, mutex, thread, wait};
 use crate::mm::pool;
 use core::cell::UnsafeCell;
@@ -223,22 +223,16 @@ fn worker(index: usize) {
             // SAFETY: the static event, initialised before any worker started.
             unsafe { wait::KeSetEvent(spawn_event(), 0, 0) };
         }
-        let Some(routine) = routine else {
+        if routine.is_none() {
             crate::kd::bugcheck(format_args!(
                 "0x000000E4 WORKER_INVALID: a work item with no routine"
             ));
-        };
+        }
         // SAFETY: the routine the driver registered, at PASSIVE_LEVEL in
         // a system thread, with the parameter it gave. Nothing lies
         // beneath a worker: an exception the routine lets out is
         // unhandled in a system thread.
-        unsafe {
-            seh::call(
-                routine as *const () as usize,
-                [parameter.addr(), 0, 0, 0],
-                &Guard::Base(Unhandled::SystemThread),
-            )
-        };
+        let _ = unsafe { routine.call((parameter,), &Guard::Base(Unhandled::SystemThread)) };
         let level = irql::current();
         if level != irql::PASSIVE_LEVEL || mutex::KeAreApcsDisabled() != 0 {
             crate::kd::bugcheck(format_args!(
@@ -366,7 +360,7 @@ pub unsafe extern "C" fn IoInitializeWorkItem(io_object: *mut c_void, item: *mut
         (&raw mut (*item).Type).write(ITEM_ROUTINE_EX);
         (&raw mut (*item).IoObject).write(io_object);
         (&raw mut (*item).WorkItem.List.Flink).write(core::ptr::null_mut());
-        (&raw mut (*item).WorkItem.WorkerRoutine).write(Some(run_io_item));
+        (&raw mut (*item).WorkItem.WorkerRoutine).write(DriverFn::some(run_io_item));
         (&raw mut (*item).WorkItem.Parameter).write(item.cast());
     }
 }
@@ -479,7 +473,7 @@ unsafe fn queue_io_item(
     unsafe {
         (&raw mut (*item).Routine).write(routine);
         (&raw mut (*item).Context).write(context);
-        (&raw mut (*item).WorkItem.WorkerRoutine).write(Some(run_io_item));
+        (&raw mut (*item).WorkItem.WorkerRoutine).write(DriverFn::some(run_io_item));
         (&raw mut (*item).WorkItem.Parameter).write(item.cast());
         // A device stays until the routine has returned.
         let object = (&raw const (*item).IoObject).read();
@@ -593,7 +587,7 @@ mod embedded_tests {
         // SAFETY: static storage for an item that is on no queue.
         unsafe {
             let item = WORK[index].ptr();
-            (&raw mut (*item).WorkerRoutine).write(Some(count));
+            (&raw mut (*item).WorkerRoutine).write(DriverFn::some(count));
             (&raw mut (*item).Parameter).write(index as *mut c_void);
             (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
         }
@@ -882,7 +876,7 @@ mod embedded_tests {
             // SAFETY: static work item off any queue.
             unsafe {
                 let item = slot.ptr();
-                (&raw mut (*item).WorkerRoutine).write(Some(blocker));
+                (&raw mut (*item).WorkerRoutine).write(DriverFn::some(blocker));
                 (&raw mut (*item).Parameter).write(core::ptr::null_mut());
                 (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
                 ExQueueWorkItem(item, 1);
@@ -902,7 +896,7 @@ mod embedded_tests {
         // SAFETY: static work item off any queue.
         unsafe {
             let item = DYN_ITEMS[blockers].ptr();
-            (&raw mut (*item).WorkerRoutine).write(Some(extra));
+            (&raw mut (*item).WorkerRoutine).write(DriverFn::some(extra));
             (&raw mut (*item).Parameter).write(core::ptr::null_mut());
             (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
             ExQueueWorkItem(item, 1);
@@ -944,7 +938,7 @@ mod embedded_tests {
         // SAFETY: static storage for an item that is on no queue.
         unsafe {
             let item = WORK[0].ptr();
-            (&raw mut (*item).WorkerRoutine).write(Some(raise));
+            (&raw mut (*item).WorkerRoutine).write(DriverFn::some(raise));
             (&raw mut (*item).Parameter).write(core::ptr::null_mut());
             (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
             ExQueueWorkItem(item, 1);

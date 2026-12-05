@@ -560,8 +560,8 @@ impl Volume {
         unsafe {
             (*driver).DriverExtension = driver.add(1).cast();
             (*(*driver).DriverExtension).DriverObject = driver;
-            (*driver).MajorFunction =
-                [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
+            (*driver).MajorFunction = [crate::ke::seh::DriverFn::some(irp::invalid_device_request);
+                IRP_MJ_MAXIMUM_FUNCTION + 1];
             for major in [
                 IRP_MJ_CREATE,
                 IRP_MJ_CLEANUP,
@@ -570,7 +570,8 @@ impl Volume {
                 IRP_MJ_WRITE,
                 IRP_MJ_QUERY_INFORMATION,
             ] {
-                (*driver).MajorFunction[usize::from(major)] = Some(dispatch);
+                (*driver).MajorFunction[usize::from(major)] =
+                    crate::ke::seh::DriverFn::some(dispatch);
             }
             if device::IoCreateDevice(
                 driver,
@@ -949,7 +950,9 @@ impl LargeVolume {
         unsafe {
             (*driver).DriverExtension = driver.add(1).cast();
             (*(*driver).DriverExtension).DriverObject = driver;
-            (*driver).MajorFunction.fill(Some(large_dispatch));
+            (*driver)
+                .MajorFunction
+                .fill(crate::ke::seh::DriverFn::some(large_dispatch));
         }
         let mut tags = alloc::vec::Vec::with_capacity(LARGE_PAGES);
         for _ in 0..LARGE_PAGES {

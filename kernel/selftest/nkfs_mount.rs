@@ -280,7 +280,8 @@ fn driver(dispatch: DRIVER_DISPATCH) -> Option<*mut DRIVER_OBJECT> {
         (*driver).Type = IO_TYPE_DRIVER;
         (*driver).Size = size_of::<DRIVER_OBJECT>() as i16;
         (*driver).DriverExtension = driver.add(1).cast();
-        (*driver).MajorFunction = [Some(dispatch); IRP_MJ_MAXIMUM_FUNCTION + 1];
+        (*driver).MajorFunction =
+            [crate::ke::seh::DriverFn::some(dispatch); IRP_MJ_MAXIMUM_FUNCTION + 1];
     }
     Some(driver)
 }

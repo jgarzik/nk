@@ -19,6 +19,7 @@
 
 use super::object::{self, ObRef, ObjectType};
 use crate::ex::pushlock::PushLock;
+use crate::ke::seh::{DriverCall, Guard};
 use crate::mm::pool;
 use crate::svc::capture::Requestor;
 use core::ffi::c_void;
@@ -131,11 +132,19 @@ pub unsafe fn destroy_table(process: *mut crate::ps::process::Process, table: *m
     };
     for Entry(body) in entries {
         // SAFETY: each entry held a reference and a handle count.
+        let (handles, ty) = unsafe {
+            (
+                object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize,
+                object::type_of(body),
+            )
+        };
+        let closed = ty.close_procedure();
+        // SAFETY: `body` stays referenced until `dereference` below.
         unsafe {
-            let handles = object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize;
-            if let Some(closed) = object::type_of(body).close_procedure() {
-                closed(process.cast(), body.cast(), 1, handles);
-            }
+            let _ = closed.call(
+                (process.cast(), body.cast(), 1, handles),
+                ty.procedure_guard(closed, &Guard::Nothing),
+            );
             object::dereference(body);
         }
     }
@@ -162,11 +171,19 @@ pub unsafe fn close_all_handles(process: *mut crate::ps::process::Process) {
     };
     for Entry(body) in entries {
         // SAFETY: each entry held a reference and a handle count.
+        let (handles, ty) = unsafe {
+            (
+                object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize,
+                object::type_of(body),
+            )
+        };
+        let closed = ty.close_procedure();
+        // SAFETY: `body` stays referenced until `dereference` below.
         unsafe {
-            let handles = object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize;
-            if let Some(closed) = object::type_of(body).close_procedure() {
-                closed(process.cast(), body.cast(), 1, handles);
-            }
+            let _ = closed.call(
+                (process.cast(), body.cast(), 1, handles),
+                ty.procedure_guard(closed, &Guard::Nothing),
+            );
             object::dereference(body);
         }
     }
@@ -493,16 +510,20 @@ fn undo_handle_claim(
     let owner = target.map_or_else(crate::ps::process::system, ObRef::as_ptr);
     // SAFETY: `obj` keeps `body` alive and `target` (or `system()`) keeps
     // `owner` alive.
-    unsafe {
-        let was = object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize;
-        if (open_called || (close_on_last && was == 1))
-            && let Some(close_proc) = ty.close_procedure()
-        {
-            close_proc(owner.cast(), body.cast(), 0, was);
-        }
-        if was == 1 {
-            super::check_deferred_name_delete(body);
-        }
+    let was = unsafe { object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize };
+    if open_called || (close_on_last && was == 1) {
+        let close_proc = ty.close_procedure();
+        // SAFETY: `obj` and `owner` stay live across `CloseProcedure`.
+        let _ = unsafe {
+            close_proc.call(
+                (owner.cast(), body.cast(), 0, was),
+                ty.procedure_guard(close_proc, &Guard::Nothing),
+            )
+        };
+    }
+    if was == 1 {
+        // SAFETY: `obj` keeps `body` alive.
+        unsafe { super::check_deferred_name_delete(body) };
     }
 }
 
@@ -520,27 +541,29 @@ fn claim_handle_open(
     let owner = target.map_or_else(crate::ps::process::system, ObRef::as_ptr);
     // SAFETY: `obj` keeps `body` alive and `target` (or `system()`) keeps
     // `owner` alive.
-    let (post_count, open_result) = unsafe {
-        let post_count = object::handle_count(body)
+    let post_count = unsafe {
+        object::handle_count(body)
             .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1) as u32;
-        (
-            post_count,
-            ty.open_procedure().map(|open_proc| {
-                let mode = if kernel {
-                    nk_ntabi::io::KERNEL_MODE
-                } else {
-                    nk_ntabi::io::USER_MODE
-                };
-                open_proc(
-                    open_reason,
-                    mode,
-                    owner.cast(),
-                    body.cast(),
-                    core::ptr::from_mut(granted),
-                    post_count,
-                )
-            }),
+            .saturating_add(1) as u32
+    };
+    let open_proc = ty.open_procedure();
+    let mode = if kernel {
+        nk_ntabi::io::KERNEL_MODE
+    } else {
+        nk_ntabi::io::USER_MODE
+    };
+    // SAFETY: `obj` and `owner` stay live across `OpenProcedure`.
+    let open_result = unsafe {
+        open_proc.call(
+            (
+                open_reason,
+                mode,
+                owner.cast(),
+                body.cast(),
+                core::ptr::from_mut(granted),
+                post_count,
+            ),
+            ty.procedure_guard(open_proc, &Guard::Nothing),
         )
     };
     match open_result {
@@ -1343,27 +1366,32 @@ pub unsafe fn close_in(
             let body = open.object.0;
             // SAFETY: the table holds a reference while locked.
             unsafe {
-                object::type_of(body)
-                    .okay_to_close_procedure()
-                    .map(|proc| (ObRef::new(body), proc))
+                let ty = object::type_of(body);
+                let proc = ty.okay_to_close_procedure();
+                proc.is_some().then(|| (ObRef::new(body), ty, proc))
             }
         } else {
             None
         }
     };
-    let expected_body = if let Some((held, okay_to_close)) = veto_check {
+    let expected_body = if let Some((held, ty, okay_to_close)) = veto_check {
         let prev = match mode {
             Mode::Kernel => nk_ntabi::io::KERNEL_MODE,
             Mode::User => nk_ntabi::io::USER_MODE,
         };
         // SAFETY: `held` keeps the object alive across `OkayToCloseProcedure`.
         let allowed = unsafe {
-            okay_to_close(
-                owner.cast(),
-                held.body().cast(),
-                handle as *mut c_void,
-                prev,
-            )
+            okay_to_close
+                .call(
+                    (
+                        owner.cast(),
+                        held.body().cast(),
+                        handle as *mut c_void,
+                        prev,
+                    ),
+                    ty.procedure_guard(okay_to_close, &Guard::Nothing),
+                )
+                .unwrap_or(1)
         };
         if allowed == 0 {
             return STATUS_HANDLE_NOT_CLOSABLE;
@@ -1397,11 +1425,19 @@ pub unsafe fn close_in(
     // SAFETY: the entry held a reference, which this gives up, outside
     // the table's lock: the type's procedure may call a driver, and
     // freeing takes the pool's lock.
+    let (handles, ty) = unsafe {
+        (
+            object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize,
+            object::type_of(body),
+        )
+    };
+    let closed = ty.close_procedure();
+    // SAFETY: `body` stays referenced until `dereference` below.
     unsafe {
-        let handles = object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize;
-        if let Some(closed) = object::type_of(body).close_procedure() {
-            closed(owner.cast(), body.cast(), handles, handles);
-        }
+        let _ = closed.call(
+            (owner.cast(), body.cast(), handles, handles),
+            ty.procedure_guard(closed, &Guard::Nothing),
+        );
         object::dereference(body);
     }
     STATUS_SUCCESS

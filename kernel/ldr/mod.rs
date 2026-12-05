@@ -135,10 +135,15 @@ pub fn init(info: &'static BootInfo) -> Result<(), &'static str> {
 /// The command-line word `without=<file>[,<file>...]` takes files out
 /// of that directory for the boot: a scenario that shares its image
 /// with others boots as if they had not been provided.
-pub fn boot_file(name: &str) -> Option<&'static [u8]> {
+/// Return the immutable hand-off [`BootInfo`] recorded by [`init`], if any.
+fn boot_info() -> Option<&'static BootInfo> {
     // SAFETY: null, or the hand-off block `init` was given, which lives
     // for ever and is never written.
-    let info = unsafe { BOOT.load(Ordering::Acquire).as_ref() }?;
+    unsafe { BOOT.load(Ordering::Acquire).as_ref() }
+}
+
+pub fn boot_file(name: &str) -> Option<&'static [u8]> {
+    let info = boot_info()?;
     if info.option("without").is_some_and(|without| {
         without
             .split(',')
@@ -1758,6 +1763,18 @@ pub fn module_export(module_name: &str, name: &[u8]) -> Option<u64> {
         let module = MODULES.lock().named(module_name.as_bytes())?;
         walk(&module, Symbol::Name(name), 0)
     })
+}
+
+/// Whether `address` lies outside `ntoskrnl.exe`'s own image range once the
+/// loader has been initialized (returns `false` during early boot before
+/// [`init`], when no external drivers are loaded). Lock-free and safe at any
+/// IRQL.
+pub fn is_external_address(address: u64) -> bool {
+    let Some(info) = boot_info() else {
+        return false;
+    };
+    let base = nk_bootinfo::KERNEL_BASE;
+    address < base || address >= base.saturating_add(info.kernel_size)
 }
 
 /// The image `address` is in: the kernel's own or a loaded driver's.

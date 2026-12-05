@@ -650,8 +650,8 @@ unsafe fn query_interface(request: *mut IRP, parameters: [u64; 4]) -> NTSTATUS {
                 Size: size_of::<BUS_INTERFACE_STANDARD>() as u16,
                 Version: 1,
                 Context: CHILD.load(Ordering::Acquire).cast(),
-                InterfaceReference: Some(interface_reference),
-                InterfaceDereference: Some(interface_dereference),
+                InterfaceReference: crate::ke::seh::DriverFn::some(interface_reference),
+                InterfaceDereference: crate::ke::seh::DriverFn::some(interface_dereference),
             },
             TranslateBusAddress: translate_bus_address as PVOID,
             GetDmaAdapter: get_dma_adapter as PVOID,
@@ -998,8 +998,10 @@ impl Bus {
         let made = driver::builtin(BUS, |object| {
             // SAFETY: the driver object being set up.
             unsafe {
-                (*object).MajorFunction[usize::from(IRP_MJ_PNP)] = Some(dispatch_pnp);
-                (*object).MajorFunction[usize::from(IRP_MJ_POWER)] = Some(dispatch_power);
+                (*object).MajorFunction[usize::from(IRP_MJ_PNP)] =
+                    crate::ke::seh::DriverFn::some(dispatch_pnp);
+                (*object).MajorFunction[usize::from(IRP_MJ_POWER)] =
+                    crate::ke::seh::DriverFn::some(dispatch_power);
             }
         })
         .map_err(|_| "the bus's driver object could not be made")?;

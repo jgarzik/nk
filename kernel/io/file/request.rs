@@ -1522,43 +1522,6 @@ unsafe fn device_control_start_kernel(
 /// # Safety
 /// For `KERNEL_MODE`, `input` and `output` must be readable/writable as
 /// expected by the driver.
-#[allow(clippy::too_many_arguments)]
-/// Stack-local invocation context for [`fast_ioctl_trampoline`] so
-/// `FastIoDeviceControl` runs under `ke::seh::call`.
-struct FastIoctlCall {
-    fast_fn: FAST_IO_DEVICE_CONTROL_ROUTINE,
-    file: *mut FILE_OBJECT,
-    input: *mut c_void,
-    input_len: u32,
-    output: *mut c_void,
-    output_len: u32,
-    code: u32,
-    iosb: *mut IO_STATUS_BLOCK,
-    device: *mut DEVICE_OBJECT,
-}
-
-/// SEH-guarded trampoline invoking a driver's 9-argument `FastIoDeviceControl`.
-///
-/// # Safety
-/// `ctx` points to a live [`FastIoctlCall`].
-unsafe extern "C" fn fast_ioctl_trampoline(ctx: *mut FastIoctlCall) -> usize {
-    // SAFETY: per the contract.
-    unsafe {
-        let c = &*ctx;
-        usize::from((c.fast_fn)(
-            c.file,
-            1,
-            c.input,
-            c.input_len,
-            c.output,
-            c.output_len,
-            c.code,
-            c.iosb,
-            c.device,
-        ))
-    }
-}
-
 /// Try `DRIVER_OBJECT.FastIoDispatch->FastIoDeviceControl` on an already-
 /// referenced `FILE_OBJECT` (eliminating double handle lookup TOCTOU,
 /// and wrapping the driver callback in SEH).
@@ -1626,9 +1589,6 @@ pub unsafe fn try_fast_device_control(
             return Err(st);
         }
     }
-    // SAFETY: `FastIoDeviceControl` slot has type `FAST_IO_DEVICE_CONTROL_ROUTINE`.
-    let fast_fn =
-        unsafe { core::mem::transmute::<*mut c_void, FAST_IO_DEVICE_CONTROL_ROUTINE>(raw) };
     let event_ref = match event {
         Some(eh) => {
             // Strip bit 0 (suppress-IOCP flag) before resolving the event handle.
@@ -1652,17 +1612,6 @@ pub unsafe fn try_fast_device_control(
         Status: STATUS_SUCCESS,
         Information: 0,
     };
-    let mut call_ctx = FastIoctlCall {
-        fast_fn,
-        file,
-        input: input.ptr().cast(),
-        input_len: input.len as u32,
-        output: output.ptr().cast(),
-        output_len: output.len as u32,
-        code,
-        iosb: &raw mut iosb,
-        device,
-    };
     /// Unwind handler releasing a raw `OB` reference if `FastIoDeviceControl`
     /// is unwound by an enclosing SEH handler.
     ///
@@ -1683,12 +1632,22 @@ pub unsafe fn try_fast_device_control(
             context: ev_raw.cast(),
         }
     };
-    // SAFETY: `call_ctx` lives on this stack frame; `ke::seh::call` establishes
-    // the SEH guard frame around the driver's `FastIoDeviceControl` callback.
+    // SAFETY: `ke::seh::call_many` establishes the SEH guard frame around the
+    // driver's 9-argument `FastIoDeviceControl` callback.
     let handled = unsafe {
         ke::seh::call(
-            fast_ioctl_trampoline as *const () as usize,
-            [(&raw mut call_ctx).addr(), 0, 0, 0],
+            raw.addr(),
+            &[
+                file.addr(),
+                1,
+                input.ptr().addr(),
+                input.len as u32 as usize,
+                output.ptr().addr(),
+                output.len as u32 as usize,
+                code as usize,
+                (&raw mut iosb).addr(),
+                device.addr(),
+            ],
             &guard,
         )
     } as u8;

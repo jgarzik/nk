@@ -1566,23 +1566,27 @@ pub fn query_security_object(
         let _ = p.write_relative(&mut out);
         Some(out)
     };
+    let body = held.body();
     // SAFETY: `held` keeps `body` alive.
-    let filtered: Vec<u8> = unsafe {
-        let body = held.body();
-        let ty = ob_object::type_of(body);
-        if let Some(proc) = ty.security_procedure() {
-            ob_sec::query_via_procedure(body, proc, security_information)?.unwrap_or_default()
+    let ty = unsafe { ob_object::type_of(body) };
+    let proc = ty.security_procedure();
+    let filtered: Vec<u8> = if proc.is_some() {
+        // SAFETY: `held` keeps `body` alive.
+        unsafe { ob_sec::query_via_procedure(body, proc, security_information) }?
+            .unwrap_or_default()
+    } else {
+        // SAFETY: `held` keeps `body` alive.
+        let sd_ptr = unsafe { ob_sec::reference(body) };
+        if !sd_ptr.is_null() {
+            // SAFETY: `sd_ptr` is a live referenced security descriptor.
+            let bytes = unsafe { Copies::of(sd_ptr.cast()) }
+                .and_then(|c| encode_filtered(&c))
+                .unwrap_or_default();
+            // SAFETY: balances `ob_sec::reference` above.
+            unsafe { ob_sec::release(sd_ptr) };
+            bytes
         } else {
-            let sd_ptr = ob_sec::reference(body);
-            if !sd_ptr.is_null() {
-                let bytes = Copies::of(sd_ptr.cast())
-                    .and_then(|c| encode_filtered(&c))
-                    .unwrap_or_default();
-                ob_sec::release(sd_ptr);
-                bytes
-            } else {
-                Vec::new()
-            }
+            Vec::new()
         }
     };
     let filtered: Vec<u8> = if !filtered.is_empty() {
@@ -2213,30 +2217,40 @@ pub unsafe extern "C" fn ObSetSecurityObjectByPointer(
     if object.is_null() || descriptor.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let body = object.cast::<u8>();
-        let ty = ob_object::type_of(body);
-        if let Some(proc) = ty.security_procedure() {
-            let mut info = information;
-            let mut len = 0u32;
-            let mut obj_sd = core::ptr::null_mut();
-            return proc(
-                object,
-                ob_sec::SET_SECURITY_DESCRIPTOR,
-                &raw mut info,
-                descriptor.cast_mut(),
-                &raw mut len,
-                &raw mut obj_sd,
-                0,
-                ty.generic_mapping(),
-                nk_ntabi::io::KERNEL_MODE,
-            );
-        }
-        match set_default_object_security(body, information, descriptor, ty.generic_mapping()) {
-            Ok(_) => STATUS_SUCCESS,
-            Err(status) => status,
-        }
+    use crate::ke::seh::{DriverCall, Guard};
+    let body = object.cast::<u8>();
+    // SAFETY: per caller contract.
+    let ty = unsafe { ob_object::type_of(body) };
+    let proc = ty.security_procedure();
+    if proc.is_some() {
+        let mut info = information;
+        let mut len = 0u32;
+        let mut obj_sd = core::ptr::null_mut();
+        // SAFETY: per caller contract; `body` is a live object of `ty`.
+        return unsafe {
+            proc.call(
+                (
+                    object,
+                    ob_sec::SET_SECURITY_DESCRIPTOR,
+                    &raw mut info,
+                    descriptor.cast_mut(),
+                    &raw mut len,
+                    &raw mut obj_sd,
+                    0,
+                    ty.generic_mapping(),
+                    nk_ntabi::io::KERNEL_MODE,
+                ),
+                ty.procedure_guard(proc, &Guard::Nothing),
+            )
+            .unwrap_or(STATUS_INVALID_PARAMETER)
+        };
+    }
+    // SAFETY: per caller contract.
+    match unsafe {
+        set_default_object_security(body, information, descriptor, ty.generic_mapping())
+    } {
+        Ok(_) => STATUS_SUCCESS,
+        Err(status) => status,
     }
 }
 

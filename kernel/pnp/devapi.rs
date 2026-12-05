@@ -1463,7 +1463,7 @@ pub fn init() -> Result<(), &'static str> {
         unsafe {
             let table = &raw mut (*obj).MajorFunction;
             let set = |major: u8, f: DRIVER_DISPATCH| {
-                (*table)[usize::from(major)] = Some(f);
+                (*table)[usize::from(major)] = crate::ke::seh::DriverFn::some(f);
             };
             set(IRP_MJ_CREATE, complete_ok);
             set(IRP_MJ_CLEANUP, complete_ok);

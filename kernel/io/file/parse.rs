@@ -739,7 +739,8 @@ unsafe fn set_name(file: *mut FILE_OBJECT, name: &[u16]) -> bool {
 unsafe fn create_not_completed(device: *mut DEVICE_OBJECT, major: u8, status: NTSTATUS) -> ! {
     // SAFETY: per the contract; a device's driver object outlives it.
     let routine = unsafe { (*(*device).DriverObject).MajorFunction[usize::from(major)] }
-        .map_or(0, |routine| routine as *const () as usize as u64);
+        .addr()
+        .unwrap_or(0) as u64;
     match crate::ldr::module_containing(routine) {
         Some(module) => crate::kd::bugcheck(format_args!(
             "a driver's dispatch routine at {}+{:#x} returned {status:#x} for a create request \
@@ -1363,7 +1364,7 @@ unsafe fn send_direct_close_irp(
         let next = irp::next_location(req);
         (*next).MajorFunction = major;
         (*next).FileObject = file_object;
-        (*next).CompletionRoutine = Some(cancel_open_complete);
+        (*next).CompletionRoutine = crate::ke::seh::DriverFn::some(cancel_open_complete);
         (*next).Context = (&raw mut done).cast();
         (*next).Control = 0xE0; // SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL
         let st = irp::IofCallDriver(device_object, req);

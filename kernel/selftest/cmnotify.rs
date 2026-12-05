@@ -135,7 +135,7 @@ impl Watcher {
             wait::KeInitializeEvent(self.event, 0, 0);
             self.item.write(WORK_QUEUE_ITEM {
                 List: core::mem::zeroed(),
-                WorkerRoutine: Some(told),
+                WorkerRoutine: crate::ke::seh::DriverFn::some(told),
                 Parameter: self.event.cast(),
             });
             self.status.write(IO_STATUS_BLOCK {

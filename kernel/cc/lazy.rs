@@ -24,7 +24,7 @@
 
 use super::flush::flush_scm;
 use super::{DIRTY, MASTER, Scm, flag, map, trace};
-use crate::ke::seh::{self, Guard, Unhandled};
+use crate::ke::seh::{DriverCall, DriverFn, Guard, Unhandled};
 use crate::ke::wait;
 use crate::mm::pool;
 use core::cell::{Cell, UnsafeCell};
@@ -218,7 +218,7 @@ const EMPTY_WORK_ITEM: WORK_QUEUE_ITEM = WORK_QUEUE_ITEM {
         Flink: core::ptr::null_mut(),
         Blink: core::ptr::null_mut(),
     },
-    WorkerRoutine: None,
+    WorkerRoutine: DriverFn::NULL,
     Parameter: core::ptr::null_mut(),
 };
 
@@ -248,7 +248,7 @@ pub fn init() -> Result<(), &'static str> {
         for (slot, cell) in STATICS.items.iter().enumerate() {
             let item = cell.get();
             (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
-            (&raw mut (*item).WorkerRoutine).write(Some(worker_item));
+            (&raw mut (*item).WorkerRoutine).write(DriverFn::some(worker_item));
             (&raw mut (*item).Parameter).write(slot as *mut c_void);
         }
     }
@@ -658,34 +658,27 @@ fn unqueue(scm: &Scm) {
 }
 
 /// Call an acquire callback of the file system's.
-fn acquire(routine: Option<nk_ntabi::cc::ACQUIRE_FOR_CC>, context: *mut c_void) -> bool {
-    match routine {
-        // SAFETY: the file system's routine, called on a worker as
-        // Windows calls it, waiting.
-        Some(r) => unsafe {
-            seh::call(
-                r as *const () as usize,
-                [context.addr(), 1, 0, 0],
-                &Guard::Base(Unhandled::SystemThread),
-            ) as u8
-                != 0
-        },
-        None => true,
+fn acquire(scm: &Scm, routine: DriverFn<nk_ntabi::cc::ACQUIRE_FOR_CC>) -> bool {
+    // SAFETY: the file system's routine, called on a worker as
+    // Windows calls it, waiting.
+    unsafe {
+        routine.call(
+            (scm.lazy_write_context, 1),
+            &Guard::Base(Unhandled::SystemThread),
+        )
     }
+    .is_none_or(|ok| ok != 0)
 }
 
 /// Call a release callback of the file system's.
-fn release(routine: Option<nk_ntabi::cc::RELEASE_FROM_CC>, context: *mut c_void) {
-    if let Some(r) = routine {
-        // SAFETY: as in `acquire`.
-        unsafe {
-            seh::call(
-                r as *const () as usize,
-                [context.addr(), 0, 0, 0],
-                &Guard::Base(Unhandled::SystemThread),
-            )
-        };
-    }
+fn release(scm: &Scm, routine: DriverFn<nk_ntabi::cc::RELEASE_FROM_CC>) {
+    // SAFETY: as in `acquire`.
+    let _ = unsafe {
+        routine.call(
+            (scm.lazy_write_context,),
+            &Guard::Base(Unhandled::SystemThread),
+        )
+    };
 }
 
 /// Update `scm`'s shutdown-drain state and global summary for one
@@ -860,8 +853,10 @@ unsafe fn write_behind(scm_ptr: *const Scm) {
             scm.dirty_pages.load(Ordering::Acquire)
         };
         if dirty_before != 0 {
-            let context = scm.lazy_write_context;
-            if !acquire(callbacks.and_then(|c| c.AcquireForLazyWrite), context) {
+            if !acquire(
+                scm,
+                callbacks.map_or(DriverFn::NULL, |c| c.AcquireForLazyWrite),
+            ) {
                 if drain_gen != 0 {
                     record_drain_attempt(
                         scm,
@@ -879,7 +874,10 @@ unsafe fn write_behind(scm_ptr: *const Scm) {
             } else {
                 let share = scm.pages_to_write.load(Ordering::Acquire);
                 let result = flush_scm(scm, None, Some(share.max(1)));
-                release(callbacks.and_then(|c| c.ReleaseFromLazyWrite), context);
+                release(
+                    scm,
+                    callbacks.map_or(DriverFn::NULL, |c| c.ReleaseFromLazyWrite),
+                );
                 trace(format_args!(
                     "write-behind {scm_ptr:p}: {:#x}, {:#x} bytes",
                     result.Status, result.Information
@@ -991,8 +989,10 @@ unsafe fn lazy_close(scm_ptr: *const Scm) {
 fn read_ahead(scm: &Scm, offset: u64, length: u32) {
     // SAFETY: as in `write_behind`.
     let callbacks = unsafe { scm.callbacks.as_ref() };
-    let context = scm.lazy_write_context;
-    if !acquire(callbacks.and_then(|c| c.AcquireForReadAhead), context) {
+    if !acquire(
+        scm,
+        callbacks.map_or(DriverFn::NULL, |c| c.AcquireForReadAhead),
+    ) {
         return;
     }
     let end = (offset + u64::from(length)).min(scm.file_size.load(Ordering::Acquire) as u64);
@@ -1007,7 +1007,10 @@ fn read_ahead(scm: &Scm, offset: u64, length: u32) {
             end - offset
         ));
     }
-    release(callbacks.and_then(|c| c.ReleaseFromReadAhead), context);
+    release(
+        scm,
+        callbacks.map_or(DriverFn::NULL, |c| c.ReleaseFromReadAhead),
+    );
 }
 
 /// Queue a read-ahead after a read of `length` bytes at `offset` through
