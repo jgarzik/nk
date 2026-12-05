@@ -451,47 +451,51 @@ unsafe fn enroll_thread_irp(irp: *mut IRP, sync_iosb: Option<(usize, bool)>) {
 /// `irp` is an NK-allocated unsent IRP; `priv_block` is its `Private` block.
 unsafe fn capture_user_targets(irp: *mut IRP, priv_block: *mut Private, capture_iosb: bool) {
     // SAFETY: per caller contract; exclusive ownership before driver dispatch.
-    let (irp_flags, user_buf_addr, user_iosb_ptr, priv_flags, room, has_proc) = unsafe {
-        (
-            (*irp).Flags,
-            (*irp).UserBuffer.addr(),
-            (*irp).UserIosb,
-            (*priv_block).flags,
-            (*priv_block).room,
-            (*priv_block).target_process.is_some(),
-        )
-    };
-    if !has_proc {
+    let (user_buf_addr, user_iosb_ptr) = unsafe { ((*irp).UserBuffer.addr(), (*irp).UserIosb) };
+    // SAFETY: `priv_block` is NK-private and uniquely owned before dispatch.
+    let pb = unsafe { &mut *priv_block };
+    if pb.target_process.is_none() {
         // Capture the current (possibly attached) process whose address space
         // owns the probed `UserBuffer` / `UserIosb`.
         let proc_ptr = crate::ps::process::PsGetCurrentProcess();
         if !proc_ptr.is_null() {
             // SAFETY: `proc_ptr` is the live current `EPROCESS`.
-            let proc_ref = unsafe { crate::ob::object::ObRef::new_typed(proc_ptr) };
-            // SAFETY: exclusive ownership of `priv_block`.
-            unsafe { (*priv_block).target_process = Some(proc_ref) };
+            pb.target_process = Some(unsafe { crate::ob::object::ObRef::new_typed(proc_ptr) });
         }
     }
-    if priv_flags & ROOM_KNOWN != 0
-        && irp_flags & (IRP_BUFFERED_IO | IRP_INPUT_OPERATION)
-            == (IRP_BUFFERED_IO | IRP_INPUT_OPERATION)
-    {
-        let range = crate::mm::user::UserRange::new(user_buf_addr, room);
-        // SAFETY: exclusive ownership of `priv_block`.
-        unsafe {
-            (*priv_block).user_buffer = range;
-            (*priv_block).flags |= USER_BUF_CAPTURED;
-        }
+    // Capture the caller's output user buffer whenever NK recorded its room
+    // (covers both buffered requests and NEITHER-I/O requests that a file
+    // system or filter legitimately converts to buffered completion).
+    pb.user_buffer = if pb.flags & ROOM_KNOWN != 0 {
+        crate::mm::user::UserRange::new(user_buf_addr, pb.room)
+    } else {
+        None
+    };
+    pb.flags |= USER_BUF_CAPTURED;
+    if capture_iosb {
+        pb.user_iosb = if !user_iosb_ptr.is_null() {
+            crate::mm::user::UserRange::new(user_iosb_ptr.addr(), size_of::<IO_STATUS_BLOCK>())
+        } else {
+            None
+        };
+        pb.user_iosb_raw = user_iosb_ptr;
+        pb.flags |= USER_IOSB_CAPTURED;
     }
-    if capture_iosb && !user_iosb_ptr.is_null() {
-        let range =
-            crate::mm::user::UserRange::new(user_iosb_ptr.addr(), size_of::<IO_STATUS_BLOCK>());
-        // SAFETY: exclusive ownership of `priv_block`.
-        unsafe {
-            (*priv_block).user_iosb = range;
-            (*priv_block).user_iosb_raw = user_iosb_ptr;
-            (*priv_block).flags |= USER_IOSB_CAPTURED;
-        }
+}
+
+impl Private {
+    /// Clear all NK-captured private requestor mode and user completion targets
+    /// (dropping any held `target_process` reference).
+    fn clear_targets(&mut self) {
+        self.flags &= !(REQUESTOR_MODE_SET
+            | REQUESTOR_IS_USER
+            | USER_BUF_CAPTURED
+            | USER_IOSB_CAPTURED
+            | USER_IOSB_IS_USER);
+        self.user_buffer = None;
+        self.user_iosb = None;
+        self.user_iosb_raw = core::ptr::null_mut();
+        drop(self.target_process.take());
     }
 }
 
@@ -2003,7 +2007,7 @@ pub unsafe extern "C" fn IoReuseIrp(irp: *mut IRP, status: NTSTATUS) {
         IoInitializeIrp(irp, (*irp).Size, (*irp).StackCount);
         (*irp).AllocationFlags = kept;
         if let Some(p) = private(irp) {
-            (*p).flags &= !(REQUESTOR_MODE_SET | REQUESTOR_IS_USER);
+            (*p).clear_targets();
         }
         super::irpext::after_reuse(irp, extension);
         (*irp).IoStatus.Status = status;
@@ -2028,6 +2032,9 @@ pub unsafe extern "C" fn IoCleanupIrp(irp: *mut IRP) {
         }
         untrack_irp(irp);
         release_all_completion_ex(irp);
+        if let Some(p) = private(irp) {
+            (*p).clear_targets();
+        }
         super::irpext::freed(irp);
         (*irp).Type = 0;
     }

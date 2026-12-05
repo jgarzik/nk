@@ -30,7 +30,6 @@ s1_allowlist = [
     "kernel/ke/dpc.rs::plant",
     "kernel/ke/expand.rs::on_segment",
     "kernel/ke/ipi.rs::broadcast",
-    "kernel/ke/seh.rs::run",
     "kernel/ke/seh.rs::unsearchable",
     "kernel/ke/unwind.rs::read_slot",
     "kernel/main.rs::system_thread",
@@ -122,12 +121,12 @@ transmute_allowlist = [
 
 [production]
 interior_unsafe_fn = 1107
-unsafe_stmts = 13929
-safe_fn_raw_ptr = 327
+unsafe_stmts = 13922
+safe_fn_raw_ptr = 324
 unsafe_impl_send_sync = 94
 missing_invariants = 20
 per_the_contract_safe = 33
-per_the_contract_interior = 839
+per_the_contract_interior = 838
 mode_lowering = 87
 dot_body = 77
 provenance = 295
@@ -135,8 +134,8 @@ ignored_user_params = 56
 atomics = 475
 
 [selftest]
-unsafe_stmts = 6322
-per_the_contract = 70
+unsafe_stmts = 6321
+per_the_contract = 69
 provenance = 99
 dot_body = 17
 
@@ -268,7 +267,7 @@ atomics = 21
 
 [subsystems.io]
 interior_unsafe_fn = 200
-unsafe_stmts = 2951
+unsafe_stmts = 2950
 safe_fn_raw_ptr = 38
 unsafe_impl_send_sync = 9
 missing_invariants = 0
@@ -296,12 +295,12 @@ atomics = 23
 
 [subsystems.ke]
 interior_unsafe_fn = 177
-unsafe_stmts = 1674
-safe_fn_raw_ptr = 24
+unsafe_stmts = 1668
+safe_fn_raw_ptr = 21
 unsafe_impl_send_sync = 5
 missing_invariants = 0
 per_the_contract_safe = 1
-per_the_contract_interior = 145
+per_the_contract_interior = 144
 mode_lowering = 10
 dot_body = 2
 provenance = 10

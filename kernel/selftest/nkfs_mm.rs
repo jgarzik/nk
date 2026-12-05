@@ -216,6 +216,25 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
     // it starts zeroed.
     let overwrite = (|| {
         let src = [0xC3u8; 0x20];
+        // Guard-page and non-canonical addresses below kernel space must be
+        // rejected with `STATUS_ACCESS_VIOLATION`, not passed to kernel copy.
+        for bad in [
+            crate::mm::user::USER_PROBE_ADDRESS as usize,
+            0x0000_8000_0000_0000usize,
+        ] {
+            // SAFETY: negative test with non-user/non-kernel source address.
+            if unsafe {
+                cache::copy_to_cached_page(
+                    v + 0x30000,
+                    core::ptr::null::<u8>().wrapping_add(bad),
+                    0,
+                    8,
+                )
+            } != Err(nk_ntabi::status::STATUS_ACCESS_VIOLATION)
+            {
+                return Err("copy_to_cached_page accepted guard or non-canonical address");
+            }
+        }
         // SAFETY: a kernel buffer of that length.
         unsafe { cache::copy_to_cached_page(v + 0x30000, src.as_ptr(), 0x10, 0x20) }
             .map_err(|_| "copying to a cached page failed")?;

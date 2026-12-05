@@ -461,15 +461,18 @@ pub unsafe fn copy_to_cached_page(
     resolve(page as u64, Mode::NoRead)?;
     let dst = (page + offset_in_page as usize) as *mut u8;
     let count = len as usize;
-    if (src.addr() as u64) < super::user::USER_PROBE_ADDRESS {
+    if (src.addr() as u64) < super::user::SYSTEM_RANGE_START {
         let range =
             super::user::UserRange::new(src.addr(), count).ok_or(STATUS_ACCESS_VIOLATION)?;
         // SAFETY: the page was just made valid in a view the caller holds;
         // `range` is a validated user range.
         unsafe { super::user::copy_from_user_raw(dst, range) }.map_err(|_| STATUS_ACCESS_VIOLATION)
     } else {
+        src.addr()
+            .checked_add(count)
+            .ok_or(STATUS_ACCESS_VIOLATION)?;
         // SAFETY: the page was just made valid in a view the caller holds;
-        // `src` is readable kernel memory per caller contract.
+        // `src` is a non-wrapping readable kernel range per caller contract.
         unsafe { core::ptr::copy_nonoverlapping(src, dst, count) };
         Ok(())
     }

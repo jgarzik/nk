@@ -97,6 +97,15 @@ pub enum Guard {
 /// `routine` is the address of a function of the Windows calling
 /// convention that may be called with these arguments now.
 pub unsafe fn call(routine: usize, args: [usize; 4], guard: &Guard) -> usize {
+    with_guard_accounting(routine, guard, || {
+        // SAFETY: per the contract; the guard outlives the call and external
+        // driver calls disarm SMAP/PAN below `DISPATCH_LEVEL`.
+        unsafe { cpu::guarded_call(routine, args, core::ptr::from_ref(guard).cast(), true) }
+    })
+}
+
+/// Check or update SEH unwind-coverage accounting around `invoke`.
+fn with_guard_accounting(routine: usize, guard: &Guard, invoke: impl FnOnce() -> usize) -> usize {
     let live = super::thread::live_guards();
     // Below `DISPATCH_LEVEL` a thread can migrate CPUs and owns zero spin-lock
     // or `>= DISPATCH_LEVEL` IRQL guards, so never read or mutate per-CPU
@@ -125,8 +134,7 @@ pub unsafe fn call(routine: usize, args: [usize; 4], guard: &Guard) -> usize {
                     ));
                 }
             }
-            // SAFETY: per the contract; the guard outlives the call.
-            unsafe { cpu::guarded_call(routine, args, core::ptr::from_ref(guard).cast()) }
+            invoke()
         }
         Guard::Base(_) | Guard::Undo { .. } => {
             let prev_thread = super::thread::swap_unwind_covered(live);
@@ -137,8 +145,7 @@ pub unsafe fn call(routine: usize, args: [usize; 4], guard: &Guard) -> usize {
                     cpu.swap_spin_guard_covered(spin_live),
                 )
             });
-            // SAFETY: per the contract; the guard outlives the call.
-            let r = unsafe { cpu::guarded_call(routine, args, core::ptr::from_ref(guard).cast()) };
+            let r = invoke();
             super::thread::swap_unwind_covered(prev_thread);
             if let Some((enter_cpu, prev)) = prev_spin
                 && super::irql::current() >= super::irql::DISPATCH_LEVEL
@@ -151,6 +158,26 @@ pub unsafe fn call(routine: usize, args: [usize; 4], guard: &Guard) -> usize {
             r
         }
     }
+}
+
+/// Run an NK-internal `extern "C"` thunk behind `guard` without disarming
+/// hardware SMAP/PAN.
+fn call_nk_thunk<T>(thunk: extern "C" fn(&mut T), slot: &mut T, guard: &Guard) {
+    let routine = (thunk as *const ()).addr();
+    let slot_addr = core::ptr::from_mut(slot).addr();
+    with_guard_accounting(routine, guard, || {
+        // SAFETY: `thunk` is a safe `extern "C" fn(&mut T)` and `slot` stays
+        // live on this stack frame for the duration of the call; `guard`
+        // outlives the call and `allow_user = false` preserves SMAP/PAN.
+        unsafe {
+            cpu::guarded_call(
+                routine,
+                [slot_addr, 0, 0, 0],
+                core::ptr::from_ref(guard).cast(),
+                false,
+            )
+        }
+    });
 }
 
 mod sealed {
@@ -279,9 +306,7 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         unsafe { core::mem::ManuallyDrop::drop(&mut slot.guards) };
         super::thread::swap_unwind_covered(slot.prev_thread_covered);
     }
-    extern "C" fn run<G, F: FnOnce(&mut G) -> R, R>(ctx: *mut Slot<G, F, R>) {
-        // SAFETY: `ctx` lives on `drop_on_unwind`'s stack frame for the duration of `call`.
-        let slot = unsafe { &mut *ctx };
+    extern "C" fn run<G, F: FnOnce(&mut G) -> R, R>(slot: &mut Slot<G, F, R>) {
         if let Some(work) = slot.work.take() {
             slot.result = Some(work(&mut slot.guards));
         }
@@ -300,14 +325,7 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         undo: undo::<G, F, R>,
         context: (&raw mut slot).cast(),
     };
-    // SAFETY: `run` takes one pointer to `slot`; `guard` outlives `call`.
-    unsafe {
-        call(
-            run::<G, F, R> as *const () as usize,
-            [(&raw mut slot).addr(), 0, 0, 0],
-            &guard,
-        )
-    };
+    call_nk_thunk(run::<G, F, R>, &mut slot, &guard);
     // SAFETY: `call` returned normally so `undo` did not run.
     unsafe { core::mem::ManuallyDrop::drop(&mut slot.guards) };
     match slot.result {
@@ -328,21 +346,12 @@ pub unsafe fn with_undo<R, F: FnOnce() -> R>(
     context: *mut c_void,
     work: F,
 ) -> R {
-    extern "C" fn run<R, F: FnOnce() -> R>(slot: *mut (Option<F>, Option<R>)) {
-        // SAFETY: `slot` lives on `with_undo`'s stack frame for the duration of `call`.
-        let slot = unsafe { &mut *slot };
+    extern "C" fn run<R, F: FnOnce() -> R>(slot: &mut (Option<F>, Option<R>)) {
         slot.1 = slot.0.take().map(|work| work());
     }
     let mut slot = (Some(work), None);
     let guard = Guard::Undo { undo, context };
-    // SAFETY: `run` takes one pointer to `slot`; `guard` outlives `call`.
-    unsafe {
-        call(
-            run::<R, F> as *const () as usize,
-            [(&raw mut slot).addr(), 0, 0, 0],
-            &guard,
-        )
-    };
+    call_nk_thunk(run::<R, F>, &mut slot, &guard);
     match slot.1 {
         Some(result) => result,
         None => kd::bugcheck(format_args!("seh::with_undo closure did not run")),
@@ -353,25 +362,25 @@ pub unsafe fn with_undo<R, F: FnOnce() -> R>(
 /// exception nothing inside it handles stops the system with
 /// `SYSTEM_SERVICE_EXCEPTION`, as on Windows.
 pub fn system_service<R, F: FnOnce() -> R>(service: F) -> R {
-    extern "C" fn run<R, F: FnOnce() -> R>(slot: *mut (Option<F>, Option<R>)) {
-        // SAFETY: the slot below, which nothing else touches meanwhile.
-        let slot = unsafe { &mut *slot };
+    extern "C" fn run<R, F: FnOnce() -> R>(slot: &mut (Option<F>, Option<R>)) {
         slot.1 = slot.0.take().map(|service| service());
     }
     let mut slot = (Some(service), None);
     let guard = Guard::Base(Unhandled::SystemService);
-    // SAFETY: `run` takes one pointer, to the slot it is given.
-    unsafe {
-        call(
-            run::<R, F> as *const () as usize,
-            [(&raw mut slot).addr(), 0, 0, 0],
-            &guard,
-        )
-    };
+    call_nk_thunk(run::<R, F>, &mut slot, &guard);
     match slot.1 {
         Some(result) => result,
         None => kd::bugcheck(format_args!("a system service did not run")),
     }
+}
+
+/// Whether `handler` is one of NK's own internal SEH handlers (which run only
+/// NK Rust code and must never disarm hardware SMAP/PAN).
+fn is_internal_handler(handler: cpu::Handler) -> bool {
+    let addr = (handler as *const ()).addr();
+    addr == (guard_handler as *const ()).addr()
+        || addr == (nested_handler as *const ()).addr()
+        || addr == (collided_handler as *const ()).addr()
 }
 
 /// The language handler of the frame [`call`] makes.
@@ -677,6 +686,7 @@ pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, int
                 interrupted,
                 &mut nonvolatile,
             );
+            let allow_user = !is_internal_handler(handler.routine);
             // SAFETY: per the contract, and the handler is the frame's
             // own; nothing of this function's needs a destructor if the
             // handler unwinds past it.
@@ -688,6 +698,7 @@ pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, int
                     context,
                     &raw mut dispatcher,
                     handler.routine,
+                    allow_user,
                 );
                 flags |= (*record).ExceptionFlags & EXCEPTION_NONCONTINUABLE;
                 disposition
@@ -786,6 +797,7 @@ pub unsafe fn unwind(
                 interrupted,
                 &mut nonvolatile,
             );
+            let allow_user = !is_internal_handler(handler.routine);
             // SAFETY: per the contract, and the handler is the frame's
             // own.
             let disposition = unsafe {
@@ -797,6 +809,7 @@ pub unsafe fn unwind(
                     &raw mut original,
                     &raw mut dispatcher,
                     handler.routine,
+                    allow_user,
                 )
             };
             match after_unwind_handler(disposition) {

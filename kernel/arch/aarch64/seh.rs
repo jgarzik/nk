@@ -514,14 +514,15 @@ pub unsafe fn stack_argument(context: &Context, n: usize) -> u64 {
 /// `routine` is the address of an `extern "C"` function that may be
 /// called with these arguments; `guard` is null or stays valid until
 /// the call returns or is unwound.
-pub unsafe fn guarded_call(routine: usize, args: [usize; 4], guard: *const c_void) -> usize {
-    let allow_user = u64::from(crate::ke::irql::current() < nk_ntabi::pcr::DISPATCH_LEVEL);
+pub unsafe fn guarded_call(
+    routine: usize,
+    args: [usize; 4],
+    guard: *const c_void,
+    allow_user: bool,
+) -> usize {
+    let allow = u64::from(allow_user && crate::ke::irql::current() < nk_ntabi::pcr::DISPATCH_LEVEL);
     // SAFETY: per the contract.
-    unsafe {
-        nk_guarded_call(
-            routine, args[0], args[1], args[2], args[3], guard, allow_user,
-        )
-    }
+    unsafe { nk_guarded_call(routine, args[0], args[1], args[2], args[3], guard, allow) }
 }
 
 /// The guard of the `nk_guarded_call` frame at `frame`.
@@ -556,10 +557,11 @@ pub unsafe fn call_handler_search(
     context: *mut Context,
     dispatcher: *mut DispatcherContext,
     handler: Handler,
+    allow_user: bool,
 ) -> u32 {
-    let allow_user = u64::from(crate::ke::irql::current() < nk_ntabi::pcr::DISPATCH_LEVEL);
+    let allow = u64::from(allow_user && crate::ke::irql::current() < nk_ntabi::pcr::DISPATCH_LEVEL);
     // SAFETY: per the contract.
-    unsafe { nk_call_handler_search(record, frame, context, dispatcher, handler, allow_user) }
+    unsafe { nk_call_handler_search(record, frame, context, dispatcher, handler, allow) }
 }
 
 /// Call a language handler while unwinding.
@@ -572,10 +574,11 @@ pub unsafe fn call_handler_unwind(
     context: *mut Context,
     dispatcher: *mut DispatcherContext,
     handler: Handler,
+    allow_user: bool,
 ) -> u32 {
-    let allow_user = u64::from(crate::ke::irql::current() < nk_ntabi::pcr::DISPATCH_LEVEL);
+    let allow = u64::from(allow_user && crate::ke::irql::current() < nk_ntabi::pcr::DISPATCH_LEVEL);
     // SAFETY: per the contract.
-    unsafe { nk_call_handler_unwind(record, frame, context, dispatcher, handler, allow_user) }
+    unsafe { nk_call_handler_unwind(record, frame, context, dispatcher, handler, allow) }
 }
 
 /// Continue at `context`: its program counter and stack pointer, the

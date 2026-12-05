@@ -807,6 +807,21 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         if user_access_enabled() {
             return Err("SMAP/PAN user access stayed enabled after seh::call returned");
         }
+        if crate::ke::seh::system_service(user_access_enabled) {
+            return Err("seh::system_service ran with SMAP/PAN user access enabled");
+        }
+        if crate::ke::seh::drop_on_unwind((), |()| user_access_enabled()) {
+            return Err("seh::drop_on_unwind ran with SMAP/PAN user access enabled");
+        }
+        /// # Safety
+        /// No-op test unwind callback.
+        unsafe fn noop_undo(_: *mut core::ffi::c_void) {}
+        // SAFETY: `noop_undo` is a valid no-op unwind callback.
+        if unsafe {
+            crate::ke::seh::with_undo(noop_undo, core::ptr::null_mut(), user_access_enabled)
+        } {
+            return Err("seh::with_undo ran with SMAP/PAN user access enabled");
+        }
         Ok(())
     })();
     // SAFETY: test page is no longer accessed.

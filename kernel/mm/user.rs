@@ -56,9 +56,12 @@ pub static MmHighestUserAddress: Variable = Variable(USER_PROBE_ADDRESS - 0x1_00
 #[allow(non_upper_case_globals)]
 pub static MmBadPointer: Variable = Variable(0x1000);
 
+/// Lowest canonical kernel-space virtual address on x86-64 and aarch64.
+pub const SYSTEM_RANGE_START: u64 = 0xFFFF_8000_0000_0000;
+
 /// `MmSystemRangeStart`: lowest virtual address of kernel/system space.
 #[allow(non_upper_case_globals)]
-pub static MmSystemRangeStart: Variable = Variable(0xFFFF_8000_0000_0000);
+pub static MmSystemRangeStart: Variable = Variable(SYSTEM_RANGE_START);
 
 #[cfg(feature = "selftest")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

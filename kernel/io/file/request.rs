@@ -558,6 +558,9 @@ unsafe fn setup_transfer_buffers(
             }
         } else {
             (*irp).UserBuffer = buffer.ptr().cast();
+            if major == IRP_MJ_READ && len != 0 {
+                irp::set_requestor_room(irp, len);
+            }
         }
         Ok(())
     }
@@ -1046,6 +1049,9 @@ unsafe fn setup_control_buffers(
             }
             _ => {
                 (*irp).UserBuffer = output.ptr().cast();
+                if output.len != 0 {
+                    irp::set_requestor_room(irp, output.len);
+                }
             }
         }
         Ok(())
@@ -1413,6 +1419,9 @@ pub(super) unsafe fn setup_device_buffer(
             }
         } else {
             (*irp).UserBuffer = buf.ptr().cast();
+            if is_output && buf.len != 0 {
+                irp::set_requestor_room(irp, buf.len);
+            }
         }
     }
     Ok(())
