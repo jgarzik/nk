@@ -186,6 +186,13 @@ const SYNC_TRACKED: usize = 16;
 /// `Private.flags`: asynchronous completion ownership configured via
 /// [`set_async_completion`].
 const ASYNC_COMPLETION: usize = 32;
+/// `Private.flags`: NK recorded the authoritative requestor mode at send time
+/// in [`REQUESTOR_IS_USER`], so completion ignores driver mutations to
+/// `IRP.RequestorMode`.
+const REQUESTOR_MODE_SET: usize = 64;
+/// `Private.flags`: when [`REQUESTOR_MODE_SET`] is set, the request originated
+/// from `UserMode` and must use fault-protected user-mode copy-out and user APCs.
+const REQUESTOR_IS_USER: usize = 128;
 
 /// Intrusive doubly-linked list insert at tail of sentinel `head`.
 ///
@@ -357,7 +364,7 @@ pub unsafe fn requestor_keeps(irp: *mut IRP) {
 ///
 /// # Safety
 /// `irp` is a live IRP whose `Thread` field is null or a valid `Thread`.
-unsafe fn enroll_thread_irp(irp: *mut IRP, sync_iosb: Option<usize>) {
+unsafe fn enroll_thread_irp(irp: *mut IRP, sync_iosb: Option<(usize, bool)>) {
     // SAFETY: per the contract.
     unsafe {
         let Some(priv_block) = private(irp) else {
@@ -369,8 +376,9 @@ unsafe fn enroll_thread_irp(irp: *mut IRP, sync_iosb: Option<usize>) {
         {
             return;
         }
-        if let Some(iosb) = sync_iosb {
-            (*priv_block).flags |= SYNC_TRACKED;
+        if let Some((iosb, user_mode)) = sync_iosb {
+            (*priv_block).flags |=
+                SYNC_TRACKED | REQUESTOR_MODE_SET | if user_mode { REQUESTOR_IS_USER } else { 0 };
             (*priv_block).caller_iosb = iosb;
         }
         if (*priv_block)
@@ -394,13 +402,13 @@ unsafe fn enroll_thread_irp(irp: *mut IRP, sync_iosb: Option<usize>) {
 
 /// Enroll a synchronous NK-allocated `irp` onto the current thread's intrusive
 /// `irp_list` so `NtCancelSynchronousIoFile` and thread exit can cancel
-/// it safely.
+/// it safely, and record NK's minted requestor mode in `Private.flags`.
 ///
 /// # Safety
 /// `irp` came from [`alloc`], has its `Thread` bound, and has not been sent.
-pub unsafe fn enroll_sync_irp(irp: *mut IRP, caller_iosb: usize) {
+pub unsafe fn enroll_sync_irp(irp: *mut IRP, caller_iosb: usize, user_mode: bool) {
     // SAFETY: per the contract.
-    unsafe { enroll_thread_irp(irp, Some(caller_iosb)) };
+    unsafe { enroll_thread_irp(irp, Some((caller_iosb, user_mode))) };
 }
 
 /// Link an NK-allocated async `irp` onto `(*file).IrpList` (`Private.file_link`)
@@ -537,10 +545,13 @@ pub unsafe fn set_async_completion(
         if signal_file_event {
             (*private).flags |= SIGNAL_FILE_EVENT;
         }
-        if user_iosb {
-            (*private).flags |= USER_IOSB_IS_USER;
-        }
-        (*private).flags |= ASYNC_COMPLETION;
+        (*private).flags |= ASYNC_COMPLETION
+            | REQUESTOR_MODE_SET
+            | if user_iosb {
+                USER_IOSB_IS_USER | REQUESTOR_IS_USER
+            } else {
+                0
+            };
         enroll_thread_irp(irp, None);
         if !held_file.is_null() {
             enroll_file_irp(irp, held_file, (*irp).UserIosb.addr());
@@ -1166,7 +1177,13 @@ unsafe fn finish(irp: *mut IRP, priority_boost: i8) {
         // from popping stack-resident `KEVENT` / `IO_STATUS_BLOCK` before a
         // deferred `IopCompleteRequest` APC runs.
         let kernel_sync_inline = (*irp).PendingReturned == 0
-            && (*irp).RequestorMode == KERNEL_MODE
+            && !priv_opt.map_or((*irp).RequestorMode != KERNEL_MODE, |p| {
+                if (*p).flags & REQUESTOR_MODE_SET != 0 {
+                    (*p).flags & REQUESTOR_IS_USER != 0
+                } else {
+                    (*irp).RequestorMode != KERNEL_MODE
+                }
+            })
             && priv_opt.is_none_or(|p| {
                 ((*p).flags & (USER_IOSB_IS_USER | ASYNC_COMPLETION)) == 0 && (*p).apc_routine == 0
             });
@@ -1303,6 +1320,7 @@ unsafe fn complete_request(irp: *mut IRP) {
             room,
             keeps,
             user_iosb,
+            req_is_user,
             signal_file_event,
             async_completion,
             held_file,
@@ -1316,6 +1334,11 @@ unsafe fn complete_request(irp: *mut IRP) {
                 ((*private).flags & ROOM_KNOWN != 0).then_some((*private).room),
                 (*private).flags & REQUESTOR_KEEPS != 0,
                 (*private).flags & USER_IOSB_IS_USER != 0,
+                if (*private).flags & REQUESTOR_MODE_SET != 0 {
+                    (*private).flags & REQUESTOR_IS_USER != 0
+                } else {
+                    (*irp).RequestorMode != KERNEL_MODE
+                },
                 (*private).flags & SIGNAL_FILE_EVENT != 0,
                 (*private).flags & ASYNC_COMPLETION != 0,
                 (*private).held_file,
@@ -1329,6 +1352,7 @@ unsafe fn complete_request(irp: *mut IRP) {
                 None,
                 false,
                 false,
+                (*irp).RequestorMode != KERNEL_MODE,
                 false,
                 false,
                 core::ptr::null_mut(),
@@ -1355,7 +1379,7 @@ unsafe fn complete_request(irp: *mut IRP) {
             && (flags & IRP_INPUT_OPERATION != 0)
             && !nt_error(status)
             && !(*irp).SystemBuffer.is_null()
-            && (*irp).RequestorMode != KERNEL_MODE;
+            && req_is_user;
         let pending_returned = (*irp).PendingReturned != 0;
         let sync_error_async_pre = async_completion && nt_error(result.Status) && !pending_returned;
         let needs_user_iosb = !(*irp).UserIosb.is_null() && !sync_error_async_pre && user_iosb;
@@ -1404,7 +1428,7 @@ unsafe fn complete_request(irp: *mut IRP) {
                     ));
                 }
                 let requestor = (*irp).UserBuffer.cast::<u8>();
-                if (*irp).RequestorMode == KERNEL_MODE {
+                if !req_is_user {
                     if count > 0 {
                         core::ptr::copy_nonoverlapping(buffer, requestor, count);
                     }
@@ -1451,7 +1475,6 @@ unsafe fn complete_request(irp: *mut IRP) {
         }
         let event = (*irp).UserEvent;
         let orig_file = (*irp).OriginalFileObject;
-        let req_mode = (*irp).RequestorMode;
         let user_iosb_ptr = (*irp).UserIosb;
         let (fo_flags, comp_ctx) = if !orig_file.is_null() {
             let ctx = AtomicPtr::from_ptr(&raw mut (*orig_file).CompletionContext)
@@ -1501,7 +1524,7 @@ unsafe fn complete_request(irp: *mut IRP) {
             && !irp_thread.is_null()
             && !ke::thread::is_terminating(irp_thread.cast())
         {
-            if req_mode == KERNEL_MODE {
+            if !req_is_user {
                 let _ = ke::apc::queue_kernel_apc_to_thread(
                     irp_thread.cast(),
                     core::ptr::with_exposed_provenance_mut(apc_routine),
@@ -1629,6 +1652,9 @@ pub unsafe extern "C" fn IoMakeAssociatedIrp(master: *mut IRP, stack_size: i8) -
         (*irp).Thread = (*master).Thread;
         (*irp).ApcEnvironment = (*master).ApcEnvironment;
         (*irp).RequestorMode = (*master).RequestorMode;
+        if let (Some(mp), Some(ap)) = (private(master), private(irp)) {
+            (*ap).flags |= (*mp).flags & (REQUESTOR_MODE_SET | REQUESTOR_IS_USER);
+        }
     }
     irp
 }
@@ -1799,6 +1825,9 @@ pub unsafe extern "C" fn IoReuseIrp(irp: *mut IRP, status: NTSTATUS) {
         let extension = super::irpext::before_reuse(irp);
         IoInitializeIrp(irp, (*irp).Size, (*irp).StackCount);
         (*irp).AllocationFlags = kept;
+        if let Some(p) = private(irp) {
+            (*p).flags &= !(REQUESTOR_MODE_SET | REQUESTOR_IS_USER);
+        }
         super::irpext::after_reuse(irp, extension);
         (*irp).IoStatus.Status = status;
     }

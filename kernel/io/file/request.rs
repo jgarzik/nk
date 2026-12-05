@@ -33,6 +33,9 @@ pub struct Pending {
     /// The file object, if the request holds a reference to it: one
     /// made through a handle does, until it has been waited for.
     held: *mut FILE_OBJECT,
+    /// NK's minted requestor mode at send time (immune to driver mutation of
+    /// `IRP.RequestorMode`).
+    user_mode: bool,
 }
 
 impl Pending {
@@ -94,7 +97,7 @@ impl Pending {
                 let _ = core::mem::ManuallyDrop::new(self);
                 return Err(IoError::NotCompleted { dispatch_status });
             }
-            if (*self.irp).RequestorMode != KERNEL_MODE {
+            if self.user_mode {
                 // Allow process/thread termination (and alerts when opened with
                 // `FILE_SYNCHRONOUS_IO_ALERT`) to wake a user-mode thread
                 // blocked in synchronous I/O, cancel the pended IRP cleanly,
@@ -187,7 +190,7 @@ unsafe fn start_with_iosb(
         (*irp).ApcEnvironment = cur_thread.add(nk_ntabi::thread::APC_STATE_INDEX).read() as i8;
         (*irp).OriginalFileObject = file;
         (*irp::next_location(irp)).FileObject = file;
-        irp::enroll_sync_irp(irp, caller_iosb);
+        irp::enroll_sync_irp(irp, caller_iosb, mode != KERNEL_MODE);
         // Windows calls the driver for a synchronous request with kernel
         // APCs off, in a critical region; a driver can ask, and
         // nkc-mutex does (oracle/nkc-mutex.txt). The request goes to
@@ -202,6 +205,7 @@ unsafe fn start_with_iosb(
             waiting,
             dispatch_status,
             held: core::ptr::null_mut(),
+            user_mode: mode != KERNEL_MODE,
         }
     }
 }

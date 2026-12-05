@@ -689,7 +689,39 @@ mod embedded_tests {
                         "IoValidateDeviceIoControlAccess mischecked read+write granted flags",
                     );
                 }
-                Ok(22)
+                // Buffered UserMode completion must still use fault-protected
+                // copy even if a filter driver overwrites IRP.RequestorMode to
+                // KernelMode before completion.
+                let t_irp = irp::alloc(1);
+                if t_irp.is_null() {
+                    return Err("irp::alloc(1) failed for RequestorMode tamper test");
+                }
+                let mut sys_buf = [0x5Au8; 8];
+                let mut iosb = nk_ntabi::io::IO_STATUS_BLOCK {
+                    Status: STATUS_PENDING,
+                    Information: 0,
+                };
+                irp::requestor_keeps(t_irp);
+                irp::set_requestor_room(t_irp, sys_buf.len());
+                (*t_irp).RequestorMode = USER_MODE;
+                irp::bind_current_thread(t_irp);
+                irp::enroll_sync_irp(t_irp, 0, true);
+                (*t_irp).Flags = nk_ntabi::io::IRP_BUFFERED_IO | nk_ntabi::io::IRP_INPUT_OPERATION;
+                (*t_irp).SystemBuffer = sys_buf.as_mut_ptr().cast();
+                (*t_irp).UserBuffer = core::ptr::with_exposed_provenance_mut(0x1_0000);
+                (*t_irp).UserIosb = &raw mut iosb;
+                (*t_irp).IoStatus.Status = STATUS_SUCCESS;
+                (*t_irp).IoStatus.Information = sys_buf.len();
+                // Simulate a filter driver downgrading RequestorMode to KernelMode.
+                (*t_irp).RequestorMode = KERNEL_MODE;
+                irp::IofCompleteRequest(t_irp, 0);
+                irp::free(t_irp);
+                if iosb.Status != STATUS_ACCESS_VIOLATION {
+                    return Err(
+                        "buffered completion did not fault-protect after RequestorMode tamper",
+                    );
+                }
+                Ok(23)
             })()
         };
         // SAFETY: the test's IRP, which no driver holds.
