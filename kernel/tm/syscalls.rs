@@ -56,7 +56,7 @@ const ENLISTMENT_SUPERIOR_RIGHTS: u32 = 0x0010;
 
 /// Attach the explicit or creator-default security descriptor to a newly created
 /// KTM object `ob`, open its creation handle, and write the handle to
-/// `out_handle` (closing in the caller's handle table on copy fault) (`SEC-5`).
+/// `out_handle` (closing in the caller's handle table on copy fault).
 #[allow(clippy::too_many_arguments)]
 fn finish_ktm_create<T: object::TypedBody>(
     rq: &Requestor<'_>,
@@ -73,7 +73,7 @@ fn finish_ktm_create<T: object::TypedBody>(
     {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    // Publish into `TM_REGISTRY` only AFTER `ob::security::set_typed` succeeds (`TM-3`).
+    // Publish into `TM_REGISTRY` only AFTER `ob::security::set_typed` succeeds.
     publish(&ob)?;
     let h = open_ktm_handle(rq, &ob, desired_access, oa_attrs)?;
     drop(ob);
@@ -85,7 +85,7 @@ fn finish_ktm_create<T: object::TypedBody>(
 }
 
 /// Enforce `ob::check_access_typed` on an existing KTM object `ob`, open a
-/// handle with the granted access mask, and write it to `out_handle` (`SEC-5`).
+/// handle with the granted access mask, and write it to `out_handle`.
 fn finish_ktm_open<T: object::TypedBody>(
     rq: &Requestor<'_>,
     ob: object::ObRef<T>,
@@ -472,7 +472,7 @@ pub fn get_notification_resource_manager(
         return Err(STATUS_BUFFER_TOO_SMALL);
     }
     // Keep `rm` alive across serialization and copy-out so an OOM or user
-    // copy fault re-queues `n` at the front instead of silently dropping it (TM-1).
+    // copy fault re-queues `n` at the front instead of silently dropping it.
     let Ok(mut out) = crate::rt::try_vec_with_capacity::<u8>(total) else {
         requeue(n);
         return Err(STATUS_INSUFFICIENT_RESOURCES);

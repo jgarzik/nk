@@ -49,7 +49,7 @@ pub(super) fn lock_firmware() -> crate::ex::pushlock::WriteGuard<'static, ()> {
 
 /// Call a variable service: one call at a time at `PASSIVE_LEVEL`, attached to
 /// `PsInitialSystemProcess` (so preemption inside UEFI runtime code always
-/// restores `SYSTEM_CR3` / `LOW_ROOT` instead of a user address space, HAL-1)
+/// restores `SYSTEM_CR3` / `LOW_ROOT` instead of a user address space)
 /// and pinned to the boot processor (CPU 0) with FPU/SIMD state preserved.
 fn call<R>(service: impl FnOnce() -> R) -> R {
     crate::ke::irql::expect_passive("UEFI runtime variable service");
@@ -269,7 +269,7 @@ pub(crate) fn query_system_environment_value_ex(
     let mut name = [0u16; NAME_UNITS];
     name[..name_units.len()].copy_from_slice(&name_units);
     let guid = vendor_guid.read()?;
-    // Single-fetch initial length already captured by the thunk (`SVC-5`).
+    // Single-fetch initial length already captured by the thunk.
     let req_len = value.len_checked()?;
     if req_len > 65536 {
         return Err(STATUS_INVALID_PARAMETER);

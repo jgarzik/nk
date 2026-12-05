@@ -265,7 +265,7 @@ pub(super) struct PortMeta {
 
 /// Authenticated sender identity snapshotted at **send** time on the sending
 /// thread (preventing PID/TID reuse hazards and preserving effective
-/// impersonation level, `SEC-1` / `SEC-8`).
+/// impersonation level).
 pub(super) struct CapturedSender {
     pub(super) token: Option<ObRef>,
     pub(super) process: Option<ObRef>,
@@ -331,7 +331,7 @@ struct DeliveredSender {
     receiving_port: PortId,
     /// Owning process PID that received this message (used to bind legacy
     /// `NtAcceptConnectPort` to the server process that received the
-    /// `LPC_CONNECTION_REQUEST`, `ALPC-1`).
+    /// `LPC_CONNECTION_REQUEST`).
     receiving_pid: usize,
     #[allow(dead_code)]
     pid: usize,
@@ -408,7 +408,7 @@ static DELIVERED_SENDERS: PushLock<DeliveredSenderTable> = PushLock::ranked(
 );
 
 /// Record an authenticated delivered message in [`DELIVERED_SENDERS`], using
-/// the sender identity captured at send time (`SEC-8`).
+/// the sender identity captured at send time.
 pub(super) fn record_delivered_sender(
     receiving_port: PortId,
     msg_id: u32,
@@ -624,7 +624,7 @@ fn purge_port_delivered_senders(port_id: PortId) {
 }
 
 /// Look up the receiving `Connection` port for a legacy `NtAcceptConnectPort`
-/// call, requiring that `msg_id` was delivered to `caller_pid` (`ALPC-1`).
+/// call, requiring that `msg_id` was delivered to `caller_pid`.
 pub(super) fn lookup_delivered_connect_port(msg_id: u32, caller_pid: usize) -> Option<PortId> {
     if msg_id == 0 {
         return None;
@@ -924,7 +924,7 @@ pub(super) fn alloc_port_object(
     // SAFETY: `held.ready` is freshly allocated and unshared; `held` is a live `AlpcPort`.
     unsafe {
         wait::KeInitializeEvent(held.ready.as_ptr(), 0 /* NotificationEvent */, 0);
-        // Assign default SD from the creator's effective token (`ARCH-4` / `SEC-2`).
+        // Assign default SD from the creator's effective token.
         let _ = crate::se::assign_default_sd(held.as_ptr().cast(), false);
     }
     Ok(held)
@@ -992,7 +992,7 @@ pub(super) fn current_ids() -> (usize, usize) {
     )
 }
 
-/// Reference an `ALPC_PORT_TYPE` handle requiring `PORT_CONNECT` (`SEC-5`).
+/// Reference an `ALPC_PORT_TYPE` handle requiring `PORT_CONNECT`.
 pub(super) fn ref_port(
     rq: &Requestor<'_>,
     port_handle: Handle,

@@ -1133,7 +1133,7 @@ pub unsafe extern "C" fn MmProbeAndLockSelectedPages(
 /// create a private temporary system-space mapping of `mdl` with `protect`,
 /// invoke optional `PMM_MDL_ROUTINE(DriverContext, MappedVa)`, and unmap the
 /// temporary mapping before returning without mutating `mdl`'s shared flags
-/// or `MappedSystemVa` (IO-6: race-free under concurrent callers).
+/// or `MappedSystemVa` (race-free under concurrent callers).
 ///
 /// # Safety
 /// `mdl` is a live locked/built MDL; `callback` is null or a valid `PMM_MDL_ROUTINE`.
@@ -1237,7 +1237,7 @@ pub unsafe extern "C" fn MmAdvanceMdl(mdl: *mut MDL, number_of_bytes: u32) -> NT
         if new_count == 0 {
             // Advancing past the entire MDL must unmap any dynamic system
             // mapping and unlock ALL previously locked pages — including tail
-            // pages when `skip_pages < old_pages` (IO-2).
+            // pages when `skip_pages < old_pages`.
             if mapped_dynamic {
                 unmap(mdl);
                 (*mdl).MdlFlags &= !(MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL_HAS_BEEN_MAPPED);

@@ -72,7 +72,7 @@ impl<'a> OpenRequest<'a> {
 }
 
 /// Active in-flight `(thread_addr, open_packet_addr)` pairs created by NK's
-/// `open_object_as` / `parse_file` (`IO-11`). Checked instead of trusting magic
+/// `open_object_as` / `parse_file`. Checked instead of trusting magic
 /// bytes in a foreign driver's `ParseContext`.
 static ACTIVE_OPEN_PACKETS: ke::SpinLock<Vec<(usize, usize)>> =
     ke::SpinLock::new(ke::Rank::TableLeaf, Vec::new());
@@ -132,7 +132,7 @@ fn is_active_open_packet(context: *mut c_void) -> bool {
 const OPEN_PACKET_MAGIC: u64 = u64::from_le_bytes(*b"NKOPNPKT");
 
 /// Maximum number of `STATUS_REPARSE` redirections followed during one open
-/// (`IO-1`, matching Windows' `MAX_REPARSE` bound).
+/// (matching Windows' `MAX_REPARSE` bound).
 const MAX_REPARSE: usize = 32;
 
 /// Internal parse context passed through `ob::open_by_name_with_state` into
@@ -148,7 +148,7 @@ struct OpenPacket<'a> {
     reparse_name: Option<Vec<u16>>,
 }
 
-/// `DEVICE_TYPE`'s `OB_PARSE_METHOD` (`IopParseDevice`, ARCH-4, IO-1):
+/// `DEVICE_TYPE`'s `OB_PARSE_METHOD` (`IopParseDevice`):
 ///
 /// - When `object_type == &DEVICE_TYPE`, `remaining_name` is empty, and
 ///   `context` is not an [`OpenPacket`], returns a referenced pointer to the
@@ -190,11 +190,11 @@ pub unsafe extern "C" fn parse_device(
         }
     };
     // Verify `context` against the current thread's active `OpenPacket` table
-    // rather than trusting magic bytes in foreign memory (`IO-11`).
+    // rather than trusting magic bytes in foreign memory.
     let is_pkt = is_active_open_packet(context);
 
     // Direct `DEVICE_OBJECT` lookup via `ObReferenceObjectByName` /
-    // `ObOpenObjectByName` with `IoDeviceObjectType` (ARCH-4).
+    // `ObOpenObjectByName` with `IoDeviceObjectType`.
     if !is_pkt
         && core::ptr::eq(
             object_type.cast::<object::ObjectType>(),
@@ -326,7 +326,7 @@ pub unsafe extern "C" fn parse_device(
     } else {
         core::ptr::null_mut()
     };
-    // IO-1: Validate `DeviceObjectHint` (when provided) belongs to the target
+    // Validate `DeviceObjectHint` (when provided) belongs to the target
     // device stack and take a counted OB reference on it before creating the file.
     let hint_dev = if extra.device_object_hint != 0 {
         let hint_ptr =
@@ -489,7 +489,7 @@ pub unsafe extern "C" fn parse_device(
     };
     let status = match result {
         Ok((r, _)) if r.status == STATUS_REPARSE => {
-            // IO-1: The driver redirected the open to `(*file).FileName`.
+            // The driver redirected the open to `(*file).FileName`.
             // Capture the new target path and tear down `file` WITHOUT
             // sending `IRP_MJ_CLEANUP`/`IRP_MJ_CLOSE` (the driver never opened it).
             if !pkt_ptr.is_null() {
@@ -527,7 +527,7 @@ pub unsafe extern "C" fn parse_device(
             dispatch_status,
             completed,
         }) if nt_success(completed) => {
-            // IO-4: The file system completed the create with a success status
+            // The file system completed the create with a success status
             // (opening its FCB/CCB) despite returning a mismatched dispatch
             // status. Leave `DeviceObject` / `Vpb` intact so `file::deleted`
             // sends `IRP_MJ_CLEANUP` + `IRP_MJ_CLOSE` and tears down FS state
@@ -591,7 +591,7 @@ pub unsafe extern "C" fn parse_file(
     // SAFETY: per the contract; an open file holds a reference on its device.
     unsafe {
         let dev = (*parse_object.cast::<FILE_OBJECT>()).DeviceObject;
-        // IO-1: Guard null `DeviceObject` (e.g., failed/torn-down file object).
+        // Guard null `DeviceObject` (e.g., failed/torn-down file object).
         if dev.is_null() {
             return STATUS_INVALID_HANDLE;
         }
@@ -792,7 +792,7 @@ pub struct Extra {
 /// Open a `FILE_OBJECT` without inserting a handle into any handle table,
 /// routing through `ob::open_by_name_with_state` -> [`parse_device`] /
 /// [`parse_file`] with a bounded [`MAX_REPARSE`] loop for `STATUS_REPARSE`
-/// redirections (ARCH-4, IO-1).
+/// redirections.
 ///
 /// Returns the referenced `ObRef`, granted access mask, and `IoResult`.
 pub fn open_object_as(
@@ -993,7 +993,7 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
     let file = object.cast::<FILE_OBJECT>();
     // SAFETY: per the contract; the name's block is the I/O manager's
     // own, or one a file system put in its place from the pool.
-    // OB-3: Keep `NkFileExt` (device hint, txn parameters, per-file contexts,
+    // Keep `NkFileExt` (device hint, txn parameters, per-file contexts,
     // oplock key) intact until AFTER `IRP_MJ_CLEANUP` / `IRP_MJ_CLOSE` complete.
     unsafe {
         let device = (*file).DeviceObject;
@@ -1014,7 +1014,7 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
             device::dereference(device);
         }
         // Tear down `NkFileExt` now that the driver's final `IRP_MJ_CLOSE`
-        // callback has returned (ARCH-1, OB-2, OB-3).
+        // callback has returned.
         let ext_ptr = object::own_record(object.cast()).cast::<NkFileExt>();
         if (*ext_ptr).magic == NK_FILE_EXT_MAGIC {
             // Free any SFIO stream identifier pool blocks owned by this file

@@ -210,7 +210,7 @@ pub unsafe extern "C" fn LdrResFindResource(
 }
 
 /// `LdrResFindResourceDirectory`: locate the root (or type/name sub-) resource
-/// directory of a loaded image (`ABI-3`, `LDR-1`).
+/// directory of a loaded image.
 ///
 /// # Safety
 /// Output pointers are null or writable per NT ABI.

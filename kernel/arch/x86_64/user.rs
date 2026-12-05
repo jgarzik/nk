@@ -139,7 +139,7 @@ nk_syscall_entry:
     cli
     add rsp, 32
 
-    // Disposition 2: `NtCallbackReturn` or terminating callback unwind (`ARCH-17`, `ARCH-7`).
+    // Disposition 2: `NtCallbackReturn` or terminating callback unwind.
     // All Rust frames above `nk_syscall_entry` have returned cleanly; hand
     // `(saved_rsp, status)` directly to `nk_callback_return`.
     cmp al, 2
@@ -285,7 +285,7 @@ nk_enter_user_mode:
     xor r14d, r14d
     xor r15d, r15d
     // Sanitize SIMD/MXCSR state before entering Ring 3 so kernel XMM contents
-    // never leak to user mode (SEC-8).
+    // never leak to user mode.
     mov dword ptr [rsp - 4], 0x1F80
     ldmxcsr dword ptr [rsp - 4]
     xorps xmm0, xmm0
@@ -376,7 +376,7 @@ nk_call_user_mode:
     xor r13d, r13d
     xor r14d, r14d
     xor r15d, r15d
-    // Sanitize SIMD/MXCSR state before entering Ring 3 callback (SEC-8);
+    // Sanitize SIMD/MXCSR state before entering Ring 3 callback;
     // callee-saved XMM6..XMM15 and MXCSR were saved in our frame above.
     mov dword ptr [rsp - 4], 0x1F80
     ldmxcsr dword ptr [rsp - 4]
@@ -1123,7 +1123,7 @@ unsafe fn pop_callback_frame_cli(me: *mut thread::Thread) -> Option<u64> {
     }
 }
 
-/// Complete a terminating user-mode hardware trap or interrupt cleanly (`ARCH-7`).
+/// Complete a terminating user-mode hardware trap or interrupt cleanly.
 ///
 /// If a `KeUserModeCallback` frame is active on the current thread, pops that
 /// frame with interrupts disabled, places `(saved_rsp, STATUS_THREAD_IS_TERMINATING)`
@@ -1163,7 +1163,7 @@ pub fn terminate_user_trap(frame: &mut Frame, status: NTSTATUS) -> u8 {
 /// Records outputs in the active `CallbackFrame` and marks the callback return
 /// pending on `Thread`; the actual stack switch via `nk_callback_return` runs
 /// in `nk_syscall_entry` only after `svc::dispatch`, `seh::system_service`, and
-/// `syscall_dispatch` have returned cleanly (`ARCH-17`).
+/// `syscall_dispatch` have returned cleanly.
 ///
 /// # Safety
 /// Must only be invoked via NT system service slot 5 from Ring 3.
@@ -1341,7 +1341,7 @@ extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) 
         u64::from(STATUS_INVALID_SYSTEM_SERVICE as u32)
     };
 
-    // `NtCallbackReturn` path (`ARCH-17`): all inner Rust frames (`svc::dispatch`,
+    // `NtCallbackReturn` path: all inner Rust frames (`svc::dispatch`,
     // `seh::system_service`) have returned cleanly. Unlink the `CallbackFrame`
     // with interrupts disabled and return disposition `2` to `nk_syscall_entry`.
     if let Some(cb_status) = thread::take_pending_callback_return() {
@@ -1373,7 +1373,7 @@ extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) 
 
     // If this syscall requested self-termination or another thread marked us
     // terminating while it ran, unwind any active `KeUserModeCallback` first
-    // (`ARCH-7`) so suspended outer kernel frames run all their destructors,
+    //so suspended outer kernel frames run all their destructors,
     // then exit cleanly once `callback_frame()` is null.
     // SAFETY: `me` is the running thread at `PASSIVE_LEVEL` with no locks held.
     if unsafe { thread::is_terminating(me) } {
@@ -1506,7 +1506,7 @@ fn exit_observer(code: u32, rip: u64, info0: u64, info1: u64) -> ! {
 /// Dispatch a Ring 3 hardware exception to `ntdll!KiUserExceptionDispatcher`
 /// (or report to the `user.stub` observer when armed).
 /// Returns `0` for normal `iretq` return, or `2` to unwind an active
-/// `KeUserModeCallback` via `nk_callback_return` (`ARCH-7`).
+/// `KeUserModeCallback` via `nk_callback_return`.
 pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -> u8 {
     if OBSERVER_ARMED.load(Ordering::Acquire) {
         exit_observer(
@@ -1613,7 +1613,7 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
 }
 
 /// Deliver a pending user-mode APC when returning from a hardware interrupt to
-/// Ring 3, matching ARM64 (`arch/aarch64/trap.rs`) and Windows (ARCH-5).
+/// Ring 3, matching ARM64 (`arch/aarch64/trap.rs`) and Windows.
 pub fn deliver_user_apc_from_trap(frame: &mut Frame) -> bool {
     let Some(sysdll) = current_sysdll() else {
         return false;

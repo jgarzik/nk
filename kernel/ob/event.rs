@@ -509,7 +509,7 @@ pub(crate) fn create_mutant(
         }
     }
     if attributes & OBJ_EXCLUSIVE != 0 {
-        // SAFETY: `body` is a freshly created mutant not yet visible in the namespace (OB-5).
+        // SAFETY: `body` is a freshly created mutant not yet visible in the namespace.
         unsafe { object::set_exclusive(body, crate::ps::process::current_process_seq()) };
     }
     // SAFETY: `body` is a fresh `MUTANT_TYPE` object with one caller reference.
@@ -776,7 +776,7 @@ pub(crate) fn create_semaphore(
         }
     }
     if attributes & OBJ_EXCLUSIVE != 0 {
-        // SAFETY: `body` is a freshly created semaphore not yet visible in the namespace (OB-5).
+        // SAFETY: `body` is a freshly created semaphore not yet visible in the namespace.
         unsafe { object::set_exclusive(body, crate::ps::process::current_process_seq()) };
     }
     // SAFETY: `body` is a fresh `SEMAPHORE_TYPE` object with one caller reference.

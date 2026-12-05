@@ -252,7 +252,7 @@ pub unsafe fn copy(to: *mut u8, from: *const u8, len: usize) -> Result<(), Fault
 }
 
 /// Fault-protected write of a padding-free [`IntoBytes`](crate::svc::pod::IntoBytes)
-/// value to user memory (`ARCH-9`, `SVC-1`).
+/// value to user memory.
 ///
 /// # Safety
 /// `dst` must lie in the caller's user address range.

@@ -843,7 +843,7 @@ unsafe fn set_process_tls_information(
     if len > MAX_TLS_INFO_BYTES {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    // Single-fetch the validated caller buffer once (`SVC-5`, `SVC-6`).
+    // Single-fetch the validated caller buffer once.
     let (mut buf, mut out_buf) = information.capture_for_write(len)?;
     let reserved = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
     let operation = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);

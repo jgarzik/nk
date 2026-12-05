@@ -50,7 +50,7 @@ const PAGE_MASK: u64 = PAGE_SIZE as u64 - 1;
 const PROCESS_VM_OPERATION: u32 = 0x0008;
 const SUBSECTION_BYTES: u64 = (SUBSECTION_PAGES * PAGE_SIZE) as u64;
 
-/// Backing storage for an anonymous pagefile-backed section (`ARCH-6` / `M-10`).
+/// Backing storage for an anonymous pagefile-backed section (`M-10`).
 ///
 /// Backed by a standalone [`ControlArea`] with sparse 256 KiB prototype-PTE
 /// subsections so pagefile section frames live in `PfnDb` as `flag::PROTOTYPE`
@@ -319,7 +319,7 @@ fn release_subsection_hold(ss: *mut section::Subsection) {
 
 /// Backing metadata for a file-backed data section (the actual `ControlArea`
 /// lives in `Section.ca`, shared with `Cc`).
-/// Section and view protection validation (`MEM-5`): Windows rejects
+/// Section and view protection validation: Windows rejects
 /// `PAGE_GUARD` on both `NtCreateSection` and `NtMapViewOfSection` with
 /// `STATUS_INVALID_PAGE_PROTECTION` (guard pages are set later via
 /// `NtProtectVirtualMemory`).
@@ -477,7 +477,7 @@ impl ImageSource {
     }
 }
 
-/// Backing storage for a `SEC_IMAGE` PE32+ section (`ARCH-6` / `M-10`).
+/// Backing storage for a `SEC_IMAGE` PE32+ section (`M-10`).
 ///
 /// Preferred-base shared prototype frames live in `PfnDb` under `ca`'s
 /// 256 KiB subsections so image code/rodata frames participate uniformly in
@@ -1326,8 +1326,8 @@ unsafe fn create_file_section_from_object(
 }
 
 /// Adjust `ControlArea` view counts and subsection view counts when a user
-/// data-file view is mapped (`mapping = true`, fallible with rollback on OOM,
-/// `MEM-3`) or unmapped (`mapping = false`).
+/// data-file view is mapped (`mapping = true`, fallible with rollback on OOM)
+/// or unmapped (`mapping = false`).
 fn adjust_data_view_counts(
     ca: *mut ControlArea,
     offset: u64,
@@ -1358,7 +1358,7 @@ fn adjust_data_view_counts(
             };
             section::drop_spare(spare);
             if !attached {
-                // Roll back subsections already incremented in `first_ss..idx` (`MEM-3`).
+                // Roll back subsections already incremented in `first_ss..idx`.
                 {
                     let g = pfn::lock();
                     // SAFETY: `ca` is kept alive by the section object.
@@ -1733,7 +1733,7 @@ pub(super) fn section_backing_ca_ref(sec: &section::Section) -> *mut ControlArea
 /// Clear all PTEs belonging to a `VadKind::Mapped` VAD, shoot down TLBs across
 /// CPUs (when `flush_tlb` is true), and THEN release shared prototype PFN share
 /// counts and free private CoW / relocated frames uniformly across `DataFile`,
-/// `Pagefile`, and `Image` sections (`ARCH-6` / `M-10`).
+/// `Pagefile`, and `Image` sections (`M-10`).
 ///
 /// The caller must follow with [`unmap_vad_finish`] after dropping
 /// `space.lock()`.

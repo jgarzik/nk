@@ -439,7 +439,7 @@ nk_user_stub_cb_main:
     cmp r15, rax
     jne 9f
     mov dword ptr [r12 + 0x28], 1
-    // 3. ARCH-7 regression: shadow syscall 0x1002 enters KeUserModeCallback(api=3),
+    // 3. regression: shadow syscall 0x1002 enters KeUserModeCallback(api=3),
     //    where Ring 3 invokes NtTerminateThread(0, 0). The callback must unwind
     //    cleanly to the outer kernel frame (running its Rust Drop) before exit.
     mov eax, 0x1002
@@ -518,7 +518,7 @@ nk_user_stub_cb_dispatch:
     syscall
     ud2
 
-3:  // ARCH-7 callback (ApiNumber == 3): terminate current thread inside callback.
+3:  // callback (ApiNumber == 3): terminate current thread inside callback.
     xor r10d, r10d
     xor edx, edx
     mov eax, 83                         // nr::NtTerminateThread
@@ -820,7 +820,7 @@ nk_user_stub_cb_main:
     b.ne 9f
     mov w0, #1
     str w0, [x19, #0x28]
-    // 3. ARCH-7 regression: shadow syscall 0x1002 enters KeUserModeCallback(api=3),
+    // 3. regression: shadow syscall 0x1002 enters KeUserModeCallback(api=3),
     //    where EL0 invokes NtTerminateThread(0, 0).
     svc #0x1002
 9:
@@ -888,7 +888,7 @@ nk_user_stub_cb_dispatch:
     svc #5                              // nr::NtCallbackReturn
     brk #0
 
-3:  // ARCH-7 callback (ApiNumber == 3): terminate current thread inside callback.
+3:  // callback (ApiNumber == 3): terminate current thread inside callback.
     mov x0, xzr
     mov x1, xzr
     svc #83                             // nr::NtTerminateThread
@@ -2941,7 +2941,7 @@ nk_user_stub_cb_end:
         CB_TERM_STATUS.store(0, Ordering::SeqCst);
 
         /// Shadow service 0x1002: enters `KeUserModeCallback(api=3)` whose user
-        /// code calls `NtTerminateThread(0, 0)`. Verifies `ARCH-7`: the callback
+        /// code calls `NtTerminateThread(0, 0)`. Verifies the callback
         /// unwinds with `STATUS_THREAD_IS_TERMINATING` so our Rust RAII drop
         /// guard executes before the thread exits.
         ///
@@ -3715,7 +3715,7 @@ nk_user_stub_cb_end:
                 "exit-time teardown did not immediately free private frames while handle held",
             );
         }
-        // 9. ARCH-6 / M-10: preferred-base `SEC_IMAGE` and `Pagefile` sections
+        // 9. M-10: preferred-base `SEC_IMAGE` and `Pagefile` sections
         //    live on PFN prototype subsections, trim cleanly to `Standby` /
         //    `ModifiedNoWrite`, and soft-fault back to the same physical frame.
         {
@@ -4947,7 +4947,7 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     // Assemble a minimal Ring 3 stub that invokes SSDT slot #0x47 (`NtAddAtom`,
     // unimplemented), stores the returned `NTSTATUS` at `[sp]` (`STACK_VA + 0xF00`),
     // and exits cleanly via `NtTerminateThread(0, 0)` (slot #0x53), proving
-    // Windows-matching `STATUS_NOT_IMPLEMENTED` without bugchecking (`SEC-3`).
+    // Windows-matching `STATUS_NOT_IMPLEMENTED` without bugchecking.
     const CODE_VA: u64 = 0x0040_0000;
     const STACK_VA: u64 = 0x0041_0000;
     const STACK_OFF: usize = 0xF00;

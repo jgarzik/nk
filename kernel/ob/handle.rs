@@ -708,7 +708,7 @@ pub fn reference_typed<T: object::TypedBody>(
     }
 }
 
-/// Access-right capability marker for an object type `T` (`OB-15`, `SVC-7`).
+/// Access-right capability marker for an object type `T`.
 ///
 /// Subsystems define zero-sized right marker types implementing `Right<T>`
 /// (using [`define_right!`](crate::define_right)) so handle lookups return a
@@ -719,7 +719,7 @@ pub trait Right<T: object::TypedBody> {
     const MASK: u32;
 }
 
-/// Marker representing a handle lookup that checked zero access rights (`OB-15`, `SVC-7`).
+/// Marker representing a handle lookup that checked zero access rights.
 ///
 /// Callers needing info-class-dependent rights look up `Granted<T, NoAccess>`
 /// and upgrade it via [`Granted::check`] or [`Granted::check_any`] once the
@@ -745,7 +745,7 @@ macro_rules! define_right {
 }
 
 /// A referenced kernel object `ObRef<T>` paired with compile-time proof that
-/// the caller's handle satisfied access right `R` (`OB-15`, `SVC-7`).
+/// the caller's handle satisfied access right `R`.
 pub struct Granted<T: object::TypedBody, R: Right<T>> {
     obj: ObRef<T>,
     info: Information,
@@ -840,7 +840,7 @@ impl<T: object::TypedBody, R: Right<T>> core::ops::Deref for Granted<T, R> {
 }
 
 /// Look up `handle` in the current process (or kernel table when `rq.is_kernel()`)
-/// verifying object type `T` and ALL access bits in `R::MASK` (`OB-15`, `SVC-7`).
+/// verifying object type `T` and ALL access bits in `R::MASK`.
 pub fn lookup<T: object::TypedBody, R: Right<T>>(
     handle: nk_ntabi::ob::Handle,
     rq: &crate::svc::capture::Requestor<'_>,
@@ -854,7 +854,7 @@ pub fn lookup<T: object::TypedBody, R: Right<T>>(
 }
 
 /// Look up `handle` verifying object type `T` and that ANY bit of `R::MASK` is
-/// granted in `PreviousMode::User` (`OB-15`, `SVC-7`).
+/// granted in `PreviousMode::User`.
 pub fn lookup_any<T: object::TypedBody, R: Right<T>>(
     handle: nk_ntabi::ob::Handle,
     rq: &crate::svc::capture::Requestor<'_>,
@@ -1065,7 +1065,7 @@ pub unsafe fn close_in(
     let closed = {
         let mut table = handle_table.0.lock();
         // Re-verify the slot still refers to the same object we checked in
-        // `OkayToCloseProcedure` (OB-7: closes the race with concurrent reuse).
+        // `OkayToCloseProcedure` (closes the race with concurrent reuse).
         if let Some(want) = expected_body
             && table.handles.get(index).is_none_or(|h| h.object.0 != want)
         {
@@ -1234,7 +1234,7 @@ pub unsafe extern "C" fn ObReferenceObjectByHandleWithTag(
 /// [`ObOpenObjectByPointer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obopenobjectbypointer):
 /// a handle to an object the caller has a pointer to, granted the
 /// desired access and given the attributes asked for. Enforces `SeAccessCheck`
-/// for `UserMode` callers or when `OBJ_FORCE_ACCESS_CHECK` is set (`ARCH-4`).
+/// for `UserMode` callers or when `OBJ_FORCE_ACCESS_CHECK` is set.
 ///
 /// # Safety
 /// `object` is an object-manager object the caller holds a reference

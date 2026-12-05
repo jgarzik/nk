@@ -1,5 +1,5 @@
 //! Plain-old-data (`FromBytes` / `IntoBytes` / `Pod`) marker traits for the
-//! user/kernel memory boundary (`SVC-1`, `ARCH-9`).
+//! user/kernel memory boundary.
 //!
 //! - [`FromBytes`]: every bit pattern of `size_of::<Self>()` bytes is a valid
 //!   `Self` value (no `bool`, `char`, `NonNull`, references, or Rust `enum`s).
@@ -7,7 +7,7 @@
 //! - [`IntoBytes`]: every byte of `size_of::<Self>()` is covered by an explicit
 //!   initialized field (zero implicit padding bytes). Required for writing
 //!   values to user memory so kernel stack bytes can never leak through struct
-//!   padding (`ARCH-9`).
+//!   padding.
 //! - [`Pod`]: blanket trait for types that are both [`FromBytes`] and
 //!   [`IntoBytes`].
 

@@ -124,7 +124,7 @@ pub unsafe extern "C" fn CcAsyncCopyRead(
     // SAFETY: `iosb` is writable per contract.
     unsafe { iosb.write_unaligned(out) };
     if let Some(cb) = completion_routine {
-        // SAFETY: driver-supplied completion callback routed through SEH (`FSCC-4`).
+        // SAFETY: driver-supplied completion callback routed through SEH.
         unsafe {
             seh::call(
                 cb as *const () as usize,

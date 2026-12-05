@@ -446,7 +446,7 @@ unsafe fn finish_unlock_and_wake(
                 for r in unlocked_iter {
                     let mut info = r.to_info();
                     // SAFETY: invoking driver's unlock notification outside `FILE_LOCK_SPIN`
-                    // through SEH (`FSCC-4`).
+                    // through SEH.
                     unsafe {
                         seh::call(
                             unlock_cb.addr(),

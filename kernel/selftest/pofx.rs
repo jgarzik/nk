@@ -390,7 +390,7 @@ fn register() -> Result<u32, &'static str> {
 
             // Left behind by its driver: it goes when the device is
             // removed, and the device is no longer prepared. A second
-            // abandon must be an atomic no-op (`PO-1`).
+            // abandon must be an atomic no-op.
             fx::abandon_device(pair.pdo);
             fx::abandon_device(pair.pdo);
             if fx::test_devices() != devices {

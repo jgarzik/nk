@@ -18,7 +18,7 @@ type IrqState = bool;
 type IrqState = u64;
 
 /// RAII guard masking local processor interrupts (`cli` / `daifset #2`) until
-/// dropped (`ARCH-15`). `!Send` so interrupts are always restored on the same
+/// dropped. `!Send` so interrupts are always restored on the same
 /// processor in LIFO order.
 #[must_use = "dropping InterruptsOff immediately restores the prior interrupt state"]
 pub struct InterruptsOff {

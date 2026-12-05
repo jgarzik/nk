@@ -63,7 +63,7 @@ if grep -qh '^DEGRADED:' "$out"/boot-*.out 2>/dev/null \
     ok=GATE-DEGRADED
 fi
 # What the batch gate next compares the tree with: this commit, if the
-# tree is this commit and the gate was not degraded (`TEST-1`). The full
+# tree is this commit and the gate was not degraded. The full
 # gate proves all the batch gate does.
 if [ "$ok" != GATE-DEGRADED ] \
     && { [ "$1" = batch ] || [ "$1" = full ]; } \

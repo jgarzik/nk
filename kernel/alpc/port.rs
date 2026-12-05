@@ -170,7 +170,7 @@ pub(super) enum ServerIdentityCheck {
 }
 
 /// Parameters for [`connect_core`], shared between `NtAlpcConnectPort(Ex)` and
-/// legacy `NtConnectPort` (`ARCH-5`).
+/// legacy `NtConnectPort`.
 pub(super) struct ConnectRequest<'a> {
     pub(super) root: *mut c_void,
     pub(super) name: &'a [u16],
@@ -236,7 +236,7 @@ pub(super) fn connect_core(
     if name.is_empty() {
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
-    // Connecting requires `PORT_CONNECT` (`SEC-2`).
+    // Connecting requires `PORT_CONNECT`.
     let (conn_obj, _) =
         match ob::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, mode) {
             Ok(found) => found,
@@ -270,7 +270,7 @@ pub(super) fn connect_core(
     let waiter = (!is_async).then(WaiterEvent::new);
     let mut waiter_slot = waiter.clone();
     let sender_snap = capture_current_sender();
-    // Clamp requested QoS impersonation level to caller's effective level (`SEC-1`).
+    // Clamp requested QoS impersonation level to caller's effective level.
     let eff_imp = qos_imp.min(3).min(sender_snap.effective_level);
     let mut sender_slot = Some(sender_snap);
     let mut pending_client_sec = client_section;
@@ -815,7 +815,7 @@ pub(crate) fn alpc_set_information(
             let (new_iocp_pair, mut new_iocp_ref) = if info.CompletionPort.is_null() {
                 (None, None)
             } else {
-                // Associating an IOCP posts completions into it (`SEC-5`).
+                // Associating an IOCP posts completions into it.
                 let (iocp_ref, _) = handle::reference_typed::<completion::IoCompletion>(
                     nk_ntabi::ob::Handle::from_raw(info.CompletionPort),
                     completion::IO_COMPLETION_MODIFY_STATE,

@@ -629,7 +629,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
             return Err("ZwFreeVirtualMemory after swap proof failed");
         }
 
-        // Round 3 (ARCH-6 / M-10): Pagefile-backed section prototype PTEs trim to
+        // Round 3 (M-10): Pagefile-backed section prototype PTEs trim to
         // `ModifiedNoWrite`, swap out to the active FAT32 paging file via
         // `swap_out_pagefile_sections`, reclaim physical frames, and demand-fault
         // back bit-for-bit on read.

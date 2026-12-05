@@ -14,7 +14,7 @@ pub struct PerCpu {
     /// The spin locks this processor holds.
     held: UnsafeCell<Held>,
     /// LIFO stack of `DISPATCH_LEVEL`+ `ke::irql::Raised` guards held on this
-    /// processor (`KE-9`, `ARCH-15`).
+    /// processor.
     irql_stack: UnsafeCell<IrqlStack<16>>,
     /// Clock interrupts this processor has taken.
     ticks: AtomicU64,
@@ -27,10 +27,10 @@ pub struct PerCpu {
     /// The times of this processor's device interrupts, for entropy.
     entropy: Timing,
     /// Number of live NK Rust RAII spinlock guards (`SpinLock::Guard` / `Ranked`)
-    /// currently held on this processor (`ARCH-16`).
+    /// currently held on this processor.
     nk_spin_guards: AtomicU32,
     /// Baseline of `nk_spin_guards` covered by the innermost enclosing SEH
-    /// `Guard::Base` / `Guard::Undo` frame (`ARCH-16`).
+    /// `Guard::Base` / `Guard::Undo` frame.
     nk_spin_covered: AtomicU32,
 }
 

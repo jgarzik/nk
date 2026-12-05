@@ -840,7 +840,7 @@ fn advance_shutdown_drain(drain_gen: u32) {
 ///
 /// # Safety
 /// `scm_ptr` is a live `Scm` holding the write-behind queued reference; no
-/// `&Scm` reference may remain live across [`lazy_close`] (`FSCC-1`).
+/// `&Scm` reference may remain live across [`lazy_close`].
 unsafe fn write_behind(scm_ptr: *const Scm) {
     let keep_going = {
         // SAFETY: `scm_ptr` is pinned by the write-behind reference until `lazy_close`.
@@ -926,7 +926,7 @@ unsafe fn write_behind(scm_ptr: *const Scm) {
 ///
 /// # Safety
 /// `scm_ptr` is a live `Scm` holding the write-behind queued reference; no
-/// `&Scm` reference may remain live across `map::delete` (`FSCC-1`).
+/// `&Scm` reference may remain live across `map::delete`.
 unsafe fn lazy_close(scm_ptr: *const Scm) {
     // With the write-behind's own reference the only one.
     let closing = |scm: &Scm| {
@@ -977,7 +977,7 @@ unsafe fn lazy_close(scm_ptr: *const Scm) {
     };
     if delete {
         trace(format_args!("lazy close {scm_ptr:p}"));
-        // SAFETY: `begin_delete` detached `scm_ptr` and no `&Scm` reference is alive (`FSCC-1`).
+        // SAFETY: `begin_delete` detached `scm_ptr` and no `&Scm` reference is alive.
         unsafe { map::delete(scm_ptr.cast_mut()) };
     }
     // SAFETY: matches `acquire_file_exclusive` above.

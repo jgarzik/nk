@@ -13,7 +13,7 @@ use nk_rtl::bitmap;
 mod adapter {
     use nk_rtl::bitmap::{Bits, Bits64};
 
-    /// A driver's 32-bit bitmap buffer with a hard byte bound (`EXRTL-1`).
+    /// A driver's 32-bit bitmap buffer with a hard byte bound.
     pub(super) struct Driver {
         ptr: *mut u32,
         len_bytes: usize,
@@ -67,7 +67,7 @@ mod adapter {
         }
     }
 
-    /// Thin `nk_rtl::bitmap::Bits64` adapter over a driver-owned `RTL_BITMAP_EX` buffer (`EXRTL-1`).
+    /// Thin `nk_rtl::bitmap::Bits64` adapter over a driver-owned `RTL_BITMAP_EX` buffer.
     pub(super) struct RawBits64 {
         ptr: *mut u64,
         len_words: usize,

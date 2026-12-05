@@ -25,7 +25,7 @@ static BUGCHECK_HALT: AtomicBool = AtomicBool::new(false);
 
 /// When `strict-svc=on` is passed on the kernel command line, an unimplemented
 /// user-mode SSDT call bugchecks for bring-up instead of returning
-/// `STATUS_NOT_IMPLEMENTED` (`SEC-3`).
+/// `STATUS_NOT_IMPLEMENTED`.
 static STRICT_SVC: AtomicBool = AtomicBool::new(false);
 
 /// Whether unimplemented user-mode SSDT calls should bugcheck for bring-up.

@@ -15,7 +15,7 @@ use nk_rtl::counted::{self, DuplicateError, Header};
 use nk_rtl::{convert, upcase};
 
 /// A driver's byte string, where it lies, scoped to the lifetime `'a` of the
-/// call that vouches for the underlying buffer (`EXRTL-2`).
+/// call that vouches for the underlying buffer.
 pub(crate) struct Narrow<'a> {
     buffer: *const u8,
     length: usize,

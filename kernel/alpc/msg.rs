@@ -304,7 +304,7 @@ pub(super) fn send_wait_receive_core<'s>(
             let mut waiter_slot = waiter.clone();
             let mut sender_snap = capture_current_sender();
             let caller_eff_level = sender_snap.effective_level;
-            // Enforce impersonation ceiling (`SEC-1`):
+            // Enforce impersonation ceiling:
             // - A `SecCtx` already clamped its level at creation time against
             //   its creator's effective level;
             // - An inline QoS override is clamped against `caller_eff_level`;
@@ -457,7 +457,7 @@ pub(super) fn send_wait_receive_core<'s>(
     if let Err(st) = write_port_message(receive_message, buffer_length, &delivered) {
         if st == STATUS_BUFFER_TOO_SMALL && from_inbox {
             // Preserve the inbox message intact so the caller can retry with
-            // the required `*buffer_length` (`ALPC-3`).
+            // the required `*buffer_length`.
             let requeued = STATE.lock().engine.requeue_front(port_id, delivered);
             match requeued {
                 None => {
@@ -587,7 +587,7 @@ pub(crate) fn alpc_query_information_message(
             Ok(STATUS_SUCCESS)
         }
         ALPC_MESSAGE_SID_INFORMATION => {
-            // Return the authenticated sender's actual user SID (`ALPC-2`).
+            // Return the authenticated sender's actual user SID.
             let Some(tok_ref) = sender.sender_token else {
                 return Err(STATUS_NO_TOKEN);
             };
@@ -629,7 +629,7 @@ pub(crate) fn alpc_query_information_message(
 
 /// `NtAlpcImpersonateClientOfPort`: impersonate the sender of `message`,
 /// respecting both the sender's clamped impersonation level and the server's
-/// `SeImpersonatePrivilege` / `SeTokenCanImpersonate` cap (`SEC-1`).
+/// `SeImpersonatePrivilege` / `SeTokenCanImpersonate` cap.
 pub(crate) fn alpc_impersonate_client_of_port(
     rq: &Requestor<'_>,
     port_handle: Handle,
@@ -648,7 +648,7 @@ pub(crate) fn alpc_impersonate_client_of_port(
     };
     if sender.impersonation_level == 0 {
         // `SecurityAnonymous`: impersonate the anonymous token while honoring
-        // caller `PreviousMode` (refusing restricted user-mode processes, `SEC-9`).
+        // caller `PreviousMode` (refusing restricted user-mode processes).
         return crate::se::impersonate::impersonate_anonymous_token(
             rq,
             nk_ntabi::ob::Handle::CURRENT_THREAD,
@@ -663,7 +663,7 @@ pub(crate) fn alpc_impersonate_client_of_port(
     let cur_thread = crate::ke::thread::current();
     // SAFETY: `cur_thread` and `tok_ref` are live; enforces `SeImpersonatePrivilege`
     // / `SeTokenCanImpersonate` downgrade to `SecurityIdentification` for
-    // unprivileged servers (`SEC-1`).
+    // unprivileged servers.
     let level = unsafe {
         crate::se::impersonate::cap_impersonation_level(
             cur_thread,
@@ -673,7 +673,7 @@ pub(crate) fn alpc_impersonate_client_of_port(
         )
     };
     // SAFETY: current thread and send-time snapshotted `tok_ref` are live;
-    // `PsImpersonateClient` takes its own reference (`SEC-8`). Pass
+    // `PsImpersonateClient` takes its own reference. Pass
     // `copy_on_open = 1` so `NtOpenThreadToken` duplicates a captured primary
     // token into a `TokenType::Impersonation` token (required by `NtAccessCheck`).
     let st = unsafe {
@@ -727,7 +727,7 @@ pub(crate) fn alpc_open_sender_process(
     let Some(held) = sender.sender_process else {
         return Err(STATUS_INVALID_CID);
     };
-    // SAFETY: `held` keeps the send-time snapshotted `EPROCESS` alive (`SEC-8`).
+    // SAFETY: `held` keeps the send-time snapshotted `EPROCESS` alive.
     let granted =
         unsafe { ps::check_process_or_thread_access(held.body(), desired_access, rq.raw_mode()) }?;
     let kernel_handle = !rq.is_user();
@@ -775,7 +775,7 @@ pub(crate) fn alpc_open_sender_thread(
         return Err(STATUS_INVALID_CID);
     };
     // SAFETY: `held` keeps the send-time snapshotted `ETHREAD` alive; includes
-    // `SeDebugPrivilege` bypass matching `NtAlpcOpenSenderProcess` (`SEC-8`).
+    // `SeDebugPrivilege` bypass matching `NtAlpcOpenSenderProcess`.
     let granted =
         unsafe { ps::check_process_or_thread_access(held.body(), desired_access, rq.raw_mode()) }?;
     let kernel_handle = !rq.is_user();

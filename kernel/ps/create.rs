@@ -167,7 +167,7 @@ fn read_param_string(
 }
 
 /// Parse a single-fetched `RTL_USER_PROCESS_PARAMETERS` byte block into its
-/// header copy and captured strings/environment (`SVC-5`).
+/// header copy and captured strings/environment.
 fn capture_process_params_bytes(
     raw_block: &[u8],
     rq: &capture::Requestor<'_>,
@@ -199,7 +199,7 @@ fn capture_process_params_bytes(
             let bytes_len = pp.EnvironmentSize & !1;
             if env_abs {
                 // SAFETY: `pp.Environment` and `pp.EnvironmentSize` come from the
-                // single-fetched `RTL_USER_PROCESS_PARAMETERS` snapshot (`SVC-4`).
+                // single-fetched `RTL_USER_PROCESS_PARAMETERS` snapshot.
                 let raw = unsafe {
                     capture::capture_bytes(
                         core::ptr::with_exposed_provenance(env_raw),
@@ -292,7 +292,7 @@ fn capture_process_params_bytes(
     ))
 }
 
-/// Capture caller's `RTL_USER_PROCESS_PARAMETERS` in a single fetch (`SVC-5`).
+/// Capture caller's `RTL_USER_PROCESS_PARAMETERS` in a single fetch.
 fn capture_process_params(
     params: capture::UserCounted<'_, capture::ProcessParamsSpec>,
     rq: &capture::Requestor<'_>,

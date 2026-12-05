@@ -90,7 +90,7 @@ struct Own {
     channel: SpinLock<ChannelState>,
     /// Non-cached common buffer aliases (`(mapped_va, pool_va, pages)`) owned
     /// by this adapter on architectures where `CacheEnabled == FALSE` requires
-    /// a non-cached alias (HAL-2).
+    /// a non-cached alias.
     uncached_common: SpinLock<alloc::vec::Vec<(usize, usize, usize)>>,
 }
 
@@ -232,7 +232,7 @@ unsafe extern "C" fn PutDmaAdapter(adapter: *mut DMA_ADAPTER) {
     // SAFETY: the adapter is the driver's to give back.
     unsafe {
         // Release any kept map registers and drop any queued waiters without
-        // invoking driver callbacks on an adapter that is being freed (`HAL-2`).
+        // invoking driver callbacks on an adapter that is being freed.
         let kept = {
             let mut st = own(adapter).channel.lock();
             st.queue.reset();
@@ -770,7 +770,7 @@ unsafe fn build_offset(
         let whole = walk_offset(mdl, offset, length, |pa, len| {
             if dma::reachable(pa, len, limits.highest()) {
                 // Clean before device reads, or clean+invalidate before device
-                // writes so dirty lines cannot evict over incoming DMA (`HAL-1`).
+                // writes so dirty lines cannot evict over incoming DMA.
                 dma_cache_sync(pa, len, write_to_device);
                 runs.add(pa, len, false).map(&mut emit);
                 return true;
@@ -1037,7 +1037,7 @@ unsafe extern "C" fn PutScatterGatherList(
         let record = record_of(list);
         if write_to_device == 0 {
             // Invalidate caches for every run (both direct and bounced) before
-            // copying bounce pages back to caller memory (`HAL-1`).
+            // copying bounce pages back to caller memory.
             let count = (*list).NumberOfElements as usize;
             let elements = (&raw const (*list).Elements).cast::<SCATTER_GATHER_ELEMENT>();
             for i in 0..count {
@@ -1158,7 +1158,7 @@ unsafe extern "C" fn BuildMdlFromScatterGatherList(
 /// One map register slot: its pre-allocated bounce frame physical address and
 /// the page-aligned original physical address currently bounced in it (for
 /// transfer-relative `MapTransfer`/`FlushAdapterBuffers` on offset or chained
-/// MDLs, HAL-2).
+/// MDLs).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RegSlot {
@@ -1262,7 +1262,7 @@ unsafe fn register(base: *mut c_void, page: usize) -> u64 {
 }
 
 /// Assign (or reuse) a bounce frame in `base` for original page `pa_page`
-/// (`MapTransfer` on offset or chained MDLs, HAL-2).
+/// (`MapTransfer` on offset or chained MDLs).
 ///
 /// # Safety
 /// `base` came from [`registers`].
@@ -1298,7 +1298,7 @@ unsafe fn register_for_pa(base: *mut c_void, pa_page: u64) -> u64 {
 }
 
 /// Look up and release the bounce frame assigned to `pa_page` in `base`
-/// (`FlushAdapterBuffers`, HAL-2).
+/// (`FlushAdapterBuffers`).
 ///
 /// # Safety
 /// `base` came from [`registers`].
@@ -1418,7 +1418,7 @@ unsafe fn run_channel_waiter(
 
 /// `AllocateAdapterChannel`: claim the adapter channel under `Own::channel`,
 /// queuing concurrent callers when busy, allocate map registers, and invoke
-/// `routine` at `DISPATCH_LEVEL` (HAL-2).
+/// `routine` at `DISPATCH_LEVEL`.
 ///
 /// # Safety
 /// Called by a driver through its adapter's table, with this

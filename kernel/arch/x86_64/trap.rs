@@ -246,7 +246,7 @@ nk_trap_common:
     mov rsp, rbp
     cli
     // Disposition 2: unwind an active `KeUserModeCallback` frame after
-    // `trap_handler` has returned cleanly (`ARCH-7`). GS is already kernel PCR.
+    // `trap_handler` has returned cleanly. GS is already kernel PCR.
     cmp al, 2
     jne 7f
     mov rcx, [rbp + {rcx_off}]
@@ -938,7 +938,7 @@ static IDT: Idt = Idt(UnsafeCell::new(
 
 /// Build and load the IDT. `code_selector` is the kernel code segment;
 /// `df_ist`, `nmi_ist`, and `mc_ist` are separate interrupt-stack indices for
-/// double fault (vector 8), NMI (vector 2), and machine check (vector 18) (`ARCH-10`).
+/// double fault (vector 8), NMI (vector 2), and machine check (vector 18).
 pub fn init(code_selector: u16, df_ist: u8, nmi_ist: u8, mc_ist: u8) {
     // SAFETY: single-threaded early boot; nothing else references the IDT.
     let idt = unsafe { &mut *IDT.0.get() };

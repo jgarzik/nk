@@ -223,7 +223,7 @@ pub extern "C" fn HalAcpiGetFacsMapping() -> *mut c_void {
         return core::ptr::null_mut();
     };
     // SAFETY: FACS is a mutable firmware table; validate the 4-byte signature
-    // with volatile reads rather than creating `&[u8]` over mutable memory (`ARCH-1`).
+    // with volatile reads rather than creating `&[u8]` over mutable memory.
     let Some(ptr) = (unsafe { platform::firmware_memory_ptr(at, 64) }) else {
         return core::ptr::null_mut();
     };

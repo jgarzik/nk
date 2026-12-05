@@ -856,7 +856,7 @@ unsafe fn pop_callback_frame_masked(me: *mut thread::Thread) -> Option<u64> {
     }
 }
 
-/// Complete a terminating EL0 hardware trap or interrupt cleanly (`ARCH-7`).
+/// Complete a terminating EL0 hardware trap or interrupt cleanly.
 ///
 /// If a `KeUserModeCallback` frame is active on the current thread, pops that
 /// frame with IRQs masked, stores `(saved_sp, STATUS_THREAD_IS_TERMINATING)` in
@@ -896,7 +896,7 @@ pub fn terminate_user_trap(frame: &mut Frame, status: NTSTATUS) -> u8 {
 /// Records outputs in the active `CallbackFrame` and marks the callback return
 /// pending on `Thread`; the actual stack switch via `nk_callback_return` runs
 /// in `nk_trap_common` only after `svc::dispatch`, `seh::system_service`,
-/// `syscall_dispatch`, and `trap_handler` have returned cleanly (`ARCH-17`).
+/// `syscall_dispatch`, and `trap_handler` have returned cleanly.
 ///
 /// # Safety
 /// Must only be invoked via NT system service slot 5 from EL0.
@@ -1071,7 +1071,7 @@ pub unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
         u64::from(STATUS_INVALID_SYSTEM_SERVICE as u32)
     };
 
-    // `NtCallbackReturn` path (`ARCH-17`): all inner Rust frames (`svc::dispatch`,
+    // `NtCallbackReturn` path: all inner Rust frames (`svc::dispatch`,
     // `seh::system_service`) have returned cleanly. Unlink the `CallbackFrame`
     // with IRQs masked and return disposition `2` to `nk_trap_common`.
     if let Some(cb_status) = thread::take_pending_callback_return() {
@@ -1101,7 +1101,7 @@ pub unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
 
     // If this syscall requested self-termination or another thread marked us
     // terminating while it ran, unwind any active `KeUserModeCallback` first
-    // (`ARCH-7`) so suspended outer kernel frames run all their destructors,
+    //so suspended outer kernel frames run all their destructors,
     // then exit cleanly once `callback_frame()` is null.
     // SAFETY: `me` is the live current `Thread` at `PASSIVE_LEVEL`.
     if unsafe { thread::is_terminating(me) } {

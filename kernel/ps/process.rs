@@ -86,7 +86,7 @@ pub struct Process {
     /// `W32PROCESS` before `CALLOUT_PROCESS(initialize = 1)` runs in-process.
     win32_callout_state: core::sync::atomic::AtomicU8,
     /// Monotonic, never-reused process creation sequence number (used by
-    /// `OBJ_EXCLUSIVE` ownership checks so PID reuse cannot spoof ownership, OB-5).
+    /// `OBJ_EXCLUSIVE` ownership checks so PID reuse cannot spoof ownership).
     seq: u64,
     /// Atomic `session_id + 1` (`0` = no session, `1` = Session 0, `2` = Session 1, ...),
     /// kept in sync with `EPROCESS.Session` so `PsGetProcessSessionId{,Ex}` are
@@ -94,10 +94,10 @@ pub struct Process {
     session_id_plus_one: core::sync::atomic::AtomicU32,
     /// Process exit rundown protection (`PsAcquireProcessExitSynchronization` /
     /// `PsReleaseProcessExitSynchronization`), drained during `mark_process_terminated`
-    /// before closing handles or tearing down user mappings (`PS-2`).
+    /// before closing handles or tearing down user mappings.
     exit_rundown: nk_ntabi::ex::EX_RUNDOWN_REF,
     /// Process priority class (`PROCESS_PRIORITY_CLASS_*`; default `2` = Normal),
-    /// kept in sync with `UserProcessState.priority_class` (`PS-2`).
+    /// kept in sync with `UserProcessState.priority_class`.
     priority_class: core::sync::atomic::AtomicU8,
 }
 
@@ -291,7 +291,7 @@ pub fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
         .0
         .store(process.cast(), Ordering::Release);
     // SAFETY: `PsInitialSystemProcess` is live with the System token; assign
-    // default security descriptors to both (`ARCH-4`).
+    // default security descriptors to both.
     unsafe {
         let _ = crate::se::assign_default_sd(process, false);
         let _ = crate::se::assign_default_sd(token.cast(), false);
@@ -650,7 +650,7 @@ unsafe fn move_apc_state(src: *mut KAPC_STATE, dst: *mut KAPC_STATE) {
         // Leave `src.Process` non-null until the caller overwrites it (when
         // `src` is `active`) or clears it explicitly (when `src` is detached),
         // so an ISR/KD reading `PsGetCurrentProcess()` never observes null
-        // during an attach transition (`PSSE-6`).
+        // during an attach transition.
         (&raw mut (*src).InProgressFlags).write(0);
         (&raw mut (*src).KernelApcPending).write(0);
         (&raw mut (*src).UserApcPendingAll).write(0);
@@ -1580,7 +1580,7 @@ pub unsafe extern "C" fn PsGetProcessInheritedFromUniqueProcessId(
 }
 
 /// `PsAcquireProcessExitSynchronization`: acquire process rundown protection so
-/// `process` cannot complete exit teardown while held (`PS-2`).
+/// `process` cannot complete exit teardown while held.
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
@@ -1603,7 +1603,7 @@ pub unsafe extern "C" fn PsAcquireProcessExitSynchronization(process: *mut Proce
 }
 
 /// `PsReleaseProcessExitSynchronization`: release rundown protection acquired
-/// by [`PsAcquireProcessExitSynchronization`] (`PS-2`).
+/// by [`PsAcquireProcessExitSynchronization`].
 ///
 /// # Safety
 /// `process` matches a prior successful [`PsAcquireProcessExitSynchronization`].
@@ -1619,7 +1619,7 @@ pub unsafe extern "C" fn PsReleaseProcessExitSynchronization(process: *mut Proce
 
 /// Block new [`PsAcquireProcessExitSynchronization`] callers and wait for all
 /// active holders to release before tearing down `process`'s handles and
-/// user address space (`PS-2`).
+/// user address space.
 ///
 /// # Safety
 /// `process` is a live `EPROCESS` undergoing exit teardown at `PASSIVE_LEVEL`.
@@ -1672,7 +1672,7 @@ pub extern "C" fn PsGetProcessDebugPort(_process: *mut Process) -> *mut c_void {
 }
 
 /// `PsGetProcessPriorityClass`: return `process`'s stored priority class
-/// (`2` = Normal when null, `PS-2`).
+/// (`2` = Normal when null).
 ///
 /// # Safety
 /// `process` must be null or point to a live `EPROCESS`.
@@ -1685,7 +1685,7 @@ pub unsafe extern "C" fn PsGetProcessPriorityClass(process: *mut Process) -> u8 
 }
 
 /// `PsSetProcessPriorityClass`: store `priority_class` on `process` and mirror
-/// it into `UserProcessState.priority_class` (`PS-2`).
+/// it into `UserProcessState.priority_class`.
 ///
 /// # Safety
 /// `process` must be null or point to a live `EPROCESS`.

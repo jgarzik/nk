@@ -217,7 +217,7 @@ fn prepare_io_event(
     if event.is_null() {
         return Ok(None);
     }
-    // Strip bit 0 (suppress-IOCP flag) when resolving the event handle (IO-2).
+    // Strip bit 0 (suppress-IOCP flag) when resolving the event handle.
     let (ev, _) = crate::ob::handle::reference_for(
         event.as_u64() & !1,
         Some(&raw const crate::ob::object::EVENT_TYPE),
@@ -231,7 +231,7 @@ fn prepare_io_event(
 
 /// RAII guard holding `FO_SYNCHRONOUS_IO` per-file serialization lock across a
 /// synchronous `NtReadFile` / `NtWriteFile` call, reusing the already-resolved
-/// `FILE_OBJECT` without re-looking up the handle (IO-6).
+/// `FILE_OBJECT` without re-looking up the handle.
 struct SyncFileLock {
     file: *mut nk_ntabi::io::FILE_OBJECT,
 }
@@ -274,7 +274,7 @@ impl Drop for SyncFileLock {
     }
 }
 
-/// Shared implementation of [`read_file`] and [`write_file`] (ARCH-5, IO-6):
+/// Shared implementation of [`read_file`] and [`write_file`]:
 /// resolves `file_handle` exactly once, validates `byte_offset`, and dispatches
 /// through either the async or synchronous unified transfer pipeline.
 #[allow(clippy::too_many_arguments)]
@@ -424,7 +424,7 @@ pub fn query_attributes_file(
         ..Extra::default()
     };
     // Open directly as an `ObRef` without inserting a transient handle into the
-    // caller's user handle table (IO-2).
+    // caller's user handle table.
     let (ob, _, _) = file::open_object_as(&req, &name, &extra)?;
     let mut basic = [0u8; 40];
     // SAFETY: `ob` holds a live reference to the opened `FILE_OBJECT`.
@@ -664,7 +664,7 @@ unsafe fn io_create_file_impl(
             if internal_parameters.is_null() {
                 return STATUS_INVALID_PARAMETER;
             }
-            // SAFETY: caller supplies a readable `NAMED_PIPE_CREATE_PARAMETERS` (raw read, IO-9).
+            // SAFETY: caller supplies a readable `NAMED_PIPE_CREATE_PARAMETERS` (raw read).
             let params = unsafe {
                 internal_parameters
                     .cast::<NAMED_PIPE_CREATE_PARAMETERS>()
@@ -676,7 +676,7 @@ unsafe fn io_create_file_impl(
             if internal_parameters.is_null() {
                 return STATUS_INVALID_PARAMETER;
             }
-            // SAFETY: caller supplies a readable `MAILSLOT_CREATE_PARAMETERS` (raw read, IO-9).
+            // SAFETY: caller supplies a readable `MAILSLOT_CREATE_PARAMETERS` (raw read).
             let params = unsafe {
                 internal_parameters
                     .cast::<MAILSLOT_CREATE_PARAMETERS>()
@@ -902,7 +902,7 @@ fn nt_control_file(
         IRP_MJ_DEVICE_CONTROL
     };
     // Resolve `file_handle` ONCE before trying Fast I/O or the IRP path to
-    // eliminate double-lookup TOCTOU (IO-2).
+    // eliminate double-lookup TOCTOU.
     let (file_ref, granted) =
         file::reference_file_for_io(h, mode, file::control_needs(control_code))?;
     if !is_fsctl {
@@ -1327,7 +1327,7 @@ pub fn set_information_file(
                 new_bits |= nk_ntabi::io::FO_SYNCHRONOUS_IO;
             }
             // SAFETY: `held` keeps `FILE_OBJECT` alive; atomic update avoids
-            // racing concurrent flag writers (IO-2).
+            // racing concurrent flag writers.
             unsafe {
                 file::update_file_flags(fo, mode_mask, new_bits);
             }
@@ -1664,7 +1664,7 @@ pub fn query_full_attributes_file(
         ..Extra::default()
     };
     // Open directly as an `ObRef` without inserting a transient handle into the
-    // caller's user handle table (IO-2).
+    // caller's user handle table.
     let (ob, _, _) = file::open_object_as(&req, &name, &extra)?;
     let mut net_info = [0u8; 56];
     // SAFETY: `ob` holds a live reference to the opened `FILE_OBJECT`.
@@ -1721,7 +1721,7 @@ pub fn delete_file(
     };
     // Open directly as an `ObRef` with `FILE_DELETE_ON_CLOSE` and drop it:
     // because `FO_HANDLE_CREATED` is never set, `file::deleted` sends
-    // `IRP_MJ_CLEANUP` + `IRP_MJ_CLOSE` without exposing a user handle (IO-2).
+    // `IRP_MJ_CLEANUP` + `IRP_MJ_CLOSE` without exposing a user handle.
     let (ob, _, _) = file::open_object_as(&req, &name, &extra)?;
     drop(ob);
     Ok(STATUS_SUCCESS)
@@ -1783,7 +1783,7 @@ pub fn cancel_io_file_ex(
 
 /// `NtCancelSynchronousIoFile`: cancel synchronous I/O requests pending on
 /// `thread_handle` (optionally filtered by `io_request_to_cancel`), returning
-/// `STATUS_SUCCESS` if any request was cancelled or `STATUS_NOT_FOUND` (IO-3).
+/// `STATUS_SUCCESS` if any request was cancelled or `STATUS_NOT_FOUND`.
 pub fn cancel_synchronous_io_file(
     rq: &Requestor<'_>,
     thread_handle: Handle,

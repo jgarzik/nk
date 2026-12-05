@@ -97,7 +97,7 @@ struct Registration {
 }
 
 /// RAII guard holding run-down protection on a registered extension [`Host`]'s
-/// routine table. Dropping the guard releases the protection (`EXRTL-4`).
+/// routine table. Dropping the guard releases the protection.
 #[must_use = "dropping ExtensionTable immediately releases rundown protection"]
 pub struct ExtensionTable<'h> {
     host: &'h Host,

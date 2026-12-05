@@ -393,7 +393,7 @@ fn counted<N: Display>(r: &mut Report, name: &str, what: &str, result: Result<N,
     }
 }
 
-/// IO-2: An async IRP issued by a thread that exits without cancelling must be
+/// An async IRP issued by a thread that exits without cancelling must be
 /// cancelled automatically by `cancel_thread_irps` via the thread's intrusive
 /// `irp_list`.
 fn cancel_async_on_exit(_opened: u64) -> Result<u32, &'static str> {
@@ -480,7 +480,7 @@ fn cancel_async_on_exit(_opened: u64) -> Result<u32, &'static str> {
     Ok(1)
 }
 
-/// IO-3: `NtCancelSynchronousIoFile` cancels a synchronous IRP pending on a
+/// `NtCancelSynchronousIoFile` cancels a synchronous IRP pending on a
 /// target thread and wakes the blocked thread with `STATUS_CANCELLED`.
 fn cancel_sync_io(opened: u64) -> Result<u32, &'static str> {
     struct SyncCtx {
@@ -574,7 +574,7 @@ fn cancel_sync_io(opened: u64) -> Result<u32, &'static str> {
     Ok(1)
 }
 
-/// IO-8: Contended `acquire_file_lock` / `release_file_lock` must never
+/// Contended `acquire_file_lock` / `release_file_lock` must never
 /// underflow `FILE_OBJECT.Waiters`, and an alerted `FO_ALERTABLE_IO` waiter
 /// must return `STATUS_ALERTED` promptly without corrupting `Waiters`.
 fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {

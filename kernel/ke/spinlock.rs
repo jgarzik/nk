@@ -231,7 +231,7 @@ impl Rank {
     }
 }
 
-// Compile-time rank-band invariant (KE-8): every `Rank` variant appears in
+// Compile-time rank-band invariant: every `Rank` variant appears in
 // `ALL` in strictly ascending order, and every HIGH_LEVEL rank sits at or
 // above `HIGH_BAND_MIN` and strictly above every DISPATCH_LEVEL rank.
 const _: () = {
@@ -463,9 +463,9 @@ pub struct Guard<'a, T> {
     /// The IRQL to return to.
     old_irql: u8,
     /// Per-CPU `ke::irql::Raised` stack depth at acquisition, checked on drop
-    /// to enforce strict LIFO nesting between `SpinLock` and `irql::Raised` (`KE-9`).
+    /// to enforce strict LIFO nesting between `SpinLock` and `irql::Raised`.
     irql_depth: u8,
-    /// `!Send` (`KE-5`): a spinlock guard raises IRQL on the acquiring CPU and
+    /// `!Send`: a spinlock guard raises IRQL on the acquiring CPU and
     /// must be dropped on the same CPU.
     _not_send: core::marker::PhantomData<*mut ()>,
 }
@@ -517,7 +517,7 @@ impl<T> SpinLock<T> {
     }
 
     /// Take the lock even if it is held, checking nothing. For the path
-    /// that stops the system only: the holder will never run again (`ARCH-2`, `KE-4`).
+    /// that stops the system only: the holder will never run again.
     ///
     /// # Safety
     /// Every other online processor must be stopped (or this processor must be

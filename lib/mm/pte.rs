@@ -161,7 +161,7 @@ pub enum Proto {
     /// the address of the subsection.
     Subsection(u64),
     /// Swapped out to disk paging file `pf_index` (`0..16`) at 1-based
-    /// `page_offset` (`>= 1`) for a pagefile-backed section (`ARCH-6` / `M-10`).
+    /// `page_offset` (`>= 1`) for a pagefile-backed section (`M-10`).
     Pagefile { pf_index: u8, page_offset: u32 },
     /// Not a page of any section.
     Zero,

@@ -64,7 +64,7 @@ pub struct Bcb {
     /// unpin.
     uses_resource: Cell<bool>,
     /// VACB index (`NO_VACB` when unmapped), paired with `base_address` via
-    /// Acquire/Release ordering so `take_dirty_run` can read them race-free (`CC-3`).
+    /// Acquire/Release ordering so `take_dirty_run` can read them race-free.
     vacb: AtomicUsize,
     base_address: AtomicUsize,
     pub scm: *const Scm,
@@ -281,7 +281,7 @@ fn pin_range_any(
 /// Read an `Obcb` pointer after `kind(addr) == Handle::Obcb`.
 ///
 /// # Safety
-/// `address` points to a live `Obcb` that remains valid for `'a` (`FSCC-2`).
+/// `address` points to a live `Obcb` that remains valid for `'a`.
 unsafe fn obcb_of<'a>(address: usize) -> &'a Obcb {
     // SAFETY: per caller contract; `kind` verified `OBCB_NODE` at `address`.
     unsafe { &*(address as *const Obcb) }
@@ -291,7 +291,7 @@ unsafe fn obcb_of<'a>(address: usize) -> &'a Obcb {
 ///
 /// # Safety
 /// `address` points to a live `Obcb` owned by the caller's pin/repin; no
-/// `&Obcb` reference to `address` may remain live across this call (`FSCC-2`).
+/// `&Obcb` reference to `address` may remain live across this call.
 unsafe fn unpin_obcb(address: usize, release_resources: bool) {
     let obcb_ptr = address as *mut Obcb;
     // SAFETY: per caller contract. Release child resources on every
@@ -308,7 +308,7 @@ unsafe fn unpin_obcb(address: usize, release_resources: bool) {
                 }
             } else if !(*obcb_ptr).parent.is_null() {
                 // Remapped `Obcb` promoted via `CcPinMappedData` acquired each
-                // child BCB's resource on the root `Obcb` (`CC-4`).
+                // child BCB's resource on the root `Obcb`.
                 let root = obcb_root(&*obcb_ptr);
                 for (b, _) in &root.bcbs {
                     resource::ExReleaseResourceLite((**b).resource());
@@ -336,7 +336,7 @@ unsafe fn unpin_obcb(address: usize, release_resources: bool) {
             map::free_va((*obcb_ptr).va_base as u64, (*obcb_ptr).va_pages);
         }
         let bcbs = core::mem::take(&mut (*obcb_ptr).bcbs);
-        // Poison node_type before free so stale handle reuse fails closed (`FSCC-7`).
+        // Poison node_type before free so stale handle reuse fails closed.
         (*obcb_ptr).node_type = 0;
         free_in_pool(obcb_ptr);
         for (b, _) in bcbs {
@@ -659,7 +659,7 @@ fn pin_file_data(
 ///
 /// # Safety
 /// `bcb` points to a live `Bcb` owned by the caller's pin; no `&Bcb`
-/// reference to `bcb` may remain live across this call (`FSCC-1`).
+/// reference to `bcb` may remain live across this call.
 unsafe fn unpin(bcb: *mut Bcb, release_resource: bool) {
     let (view, free) = {
         // SAFETY: `bcb` is live until `free_in_pool` after this scope ends.
@@ -698,7 +698,7 @@ unsafe fn unpin(bcb: *mut Bcb, release_resource: bool) {
     }
     if free {
         // SAFETY: off the list, pinned by nobody, and all `&Bcb` borrows ended above.
-        // Poison node_type before free so stale handle reuse fails closed (`FSCC-7`).
+        // Poison node_type before free so stale handle reuse fails closed.
         unsafe {
             (*bcb).node_type = 0;
             resource::ExDeleteResourceLite((*bcb).resource());
@@ -711,7 +711,7 @@ unsafe fn unpin(bcb: *mut Bcb, release_resource: bool) {
 ///
 /// # Safety
 /// If `handle` is non-zero with bit 0 clear, `handle` must be readable as a
-/// `u16` node type (`FSCC-2`).
+/// `u16` node type.
 unsafe fn kind(handle: usize) -> Handle {
     bcblist::handle_kind(handle, |address| {
         // SAFETY: per caller contract, a handle with bit 0 clear points at a node type.
@@ -722,7 +722,7 @@ unsafe fn kind(handle: usize) -> Handle {
 /// The BCB a handle is, or stop: `routine` was given something else.
 ///
 /// # Safety
-/// `handle` is a live BCB handle that remains valid for `'a` (`FSCC-2`).
+/// `handle` is a live BCB handle that remains valid for `'a`.
 unsafe fn bcb_of<'a>(handle: usize, routine: &str) -> &'a Bcb {
     // SAFETY: per caller contract.
     match unsafe { kind(handle) } {
@@ -802,7 +802,7 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
         if matches!(old_kind, Handle::Obcb) {
             // Promote a cross-view `CcMapData` (or `CcRemapBcb`) `Obcb`
             // in-place so the caller's existing contiguous `Buffer` VA stays
-            // mapped while acquiring every child BCB's `ERESOURCE` (CC-2, CC-4).
+            // mapped while acquiring every child BCB's `ERESOURCE`.
             // Use shared `&Obcb` + atomic fields to avoid `&mut` aliasing UB.
             let ob = obcb_of(old_handle);
             if ob.holds_resource.load(Ordering::Acquire) {
@@ -1458,7 +1458,7 @@ pub fn discard_from(scm: &Scm, from: u64) {
 }
 
 /// Forget the dirt of every BCB of `scm` overlapping `[from, to)`: they are
-/// marked clean, and those nobody currently pins are freed (`CC-4`).
+/// marked clean, and those nobody currently pins are freed.
 pub fn discard_range(scm: &Scm, from: u64, to: u64) {
     if from >= to {
         return;

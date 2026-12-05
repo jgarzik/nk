@@ -429,7 +429,7 @@ pub fn dispatch_thread(pid: u64, tid: u64, create: bool) {
 }
 
 /// Check whether any registered process, thread, or image-load notify routine
-/// points into `[base, end)`. Returns the count of surviving pointers (ARCH-2).
+/// points into `[base, end)`. Returns the count of surviving pointers.
 pub fn check_range_unused(base: u64, end: u64) -> usize {
     let in_range = |addr: usize| {
         let a = addr as u64;

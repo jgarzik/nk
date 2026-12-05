@@ -435,7 +435,7 @@ pub unsafe extern "C" fn SeImpersonateClientEx(
     STATUS_SUCCESS
 }
 
-/// Enforce Windows `SeTokenCanImpersonate` policy (`SEC-1`):
+/// Enforce Windows `SeTokenCanImpersonate` policy:
 ///
 /// - `Anonymous` and `Identification` levels are always permitted.
 /// - `KernelMode` callers are permitted at the requested level.
@@ -508,7 +508,7 @@ pub(crate) unsafe fn cap_impersonation_level(
 /// the thread a handle names impersonate the anonymous logon
 /// (`token::anonymous`), at `SecurityImpersonation`, so that opening
 /// its token copies it: so the pinned kernel. Refuses a user-mode
-/// process whose own primary token is restricted (`STATUS_ACCESS_DENIED`, SEC-1).
+/// process whose own primary token is restricted (`STATUS_ACCESS_DENIED`).
 pub fn impersonate_anonymous_token(
     rq: &crate::svc::capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,

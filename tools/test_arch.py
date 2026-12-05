@@ -162,7 +162,7 @@ class ArchitectureFitnessTests(unittest.TestCase):
         )
 
     def test_no_duplicate_kernel_exports(self) -> None:
-        """Every kernel export name in `kernel/export/list/*.rs` must be unique (LDR-3)."""
+        """Every kernel export name in `kernel/export/list/*.rs` must be unique."""
         seen: dict[str, str] = {}
         dups: list[str] = []
         for path in sorted((ROOT / "kernel/export/list").glob("*.rs")):
@@ -279,7 +279,7 @@ class ArchitectureFitnessTests(unittest.TestCase):
             self.assertTrue(reason.strip(), str(key))
 
     def test_no_zw_calls_inside_nt_syscalls(self) -> None:
-        """`Nt*` syscall handlers must not call `Zw*` wrappers (prevents PreviousMode escalation, SEC-2)."""
+        """`Nt*` syscall handlers must not call `Zw*` wrappers (prevents PreviousMode escalation)."""
         fn_re = re.compile(r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(Nt[A-Za-z0-9_]+)\s*\(')
         offenders: list[str] = []
         for path in sorted((ROOT / "kernel").rglob("*.rs")):
@@ -337,7 +337,7 @@ class ArchitectureFitnessTests(unittest.TestCase):
         )
 
     def test_ldr_view_confined_to_seh_and_unwind(self) -> None:
-        """Raw `ldr::view(` must stay confined to SEH/unwind paths; callers use `ldr::with_module_view` (LDR-2)."""
+        """Raw `ldr::view(` must stay confined to SEH/unwind paths; callers use `ldr::with_module_view`."""
         allowed = {
             "kernel/ke/seh.rs",
             "kernel/ke/unwind.rs",

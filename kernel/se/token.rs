@@ -60,7 +60,7 @@ static TOKEN_REGISTRY: crate::ke::SpinLock<alloc::collections::BTreeMap<u64, usi
 /// Mutable default-SD overrides (`TokenOwner`, `TokenPrimaryGroup`,
 /// `TokenDefaultDacl`) stored behind `Arc<Vec<u8>>` so `snapshot()` clones only
 /// reference counts under `Rank::Descriptors` (zero pool allocation under lock)
-/// and mutators drop replaced `Arc`s outside the lock (SEC-6).
+/// and mutators drop replaced `Arc`s outside the lock.
 struct TokenDefaults {
     owner: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
     primary_group: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
@@ -283,7 +283,7 @@ pub(super) const FILTER_VALID_FLAGS: u32 = FILTER_DISABLE_MAX_PRIVILEGE
 ///
 /// Shared capture+filter helper for [`SeFilterToken`] (`KernelMode`) and
 /// `NtFilterToken` (`PreviousMode`), eliminating policy drift and TOCTOU
-/// double-fetches via `se::capture_sid` (ARCH-2, SEC-3).
+/// double-fetches via `se::capture_sid`.
 ///
 /// # Safety
 /// Optional list pointers satisfy `mode`.
@@ -382,7 +382,7 @@ pub unsafe extern "C" fn SeFilterToken(
     if existing_token.is_null() || new_token.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; classify before forming `&TokenBody` (`PSSE-4`).
+    // SAFETY: per the contract; classify before forming `&TokenBody`.
     let Some(TokenKind::Real(existing)) = (unsafe { DriverToken::classify(existing_token) }) else {
         return STATUS_INVALID_PARAMETER;
     };
@@ -1215,7 +1215,7 @@ unsafe fn tokens(context: *const SECURITY_SUBJECT_CONTEXT) -> (*mut DriverToken,
 
 /// The live token object body a captured subject acts with: the client's if
 /// it has one, else the primary. Classifies via [`DriverToken::classify`] so
-/// pseudo-tokens or invalid pointers never materialize `&TokenBody` (`PSSE-4`).
+/// pseudo-tokens or invalid pointers never materialize `&TokenBody`.
 ///
 /// # Safety
 /// `context` is a captured subject context, not released: its tokens are

@@ -133,7 +133,7 @@ fn all() -> impl Iterator<Item = &'static Export> {
 }
 
 /// Sorted index of all kernel exports built once at boot by [`init`] for
-/// O(log N) binary-search resolution (LDR-3).
+/// O(log N) binary-search resolution.
 static SORTED_PTR: AtomicPtr<&'static Export> = AtomicPtr::new(core::ptr::null_mut());
 static SORTED_LEN: AtomicUsize = AtomicUsize::new(0);
 

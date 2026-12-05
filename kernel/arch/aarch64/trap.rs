@@ -324,7 +324,7 @@ nk_stack_overflow:
     msr tpidrro_el0, x0
     mrs x0, tpidr_el1
     // Restore kernel `x18` (PCR) in case the overflow happened on EL0->EL1
-    // entry where `x18` still holds user TEB (ARCH-4).
+    // entry where `x18` still holds user TEB.
     mov x18, x0
     ldr x0, [x0, #{overflow_top}]
     mov x1, sp
@@ -444,7 +444,7 @@ nk_trap_common:
     bl {handler}
     msr daifset, #2
     // Disposition 2: `NtCallbackReturn` or terminating callback unwind
-    // (`ARCH-17`, `ARCH-7`). All Rust frames have returned cleanly; hand
+    //. All Rust frames have returned cleanly; hand
     // `(saved_sp, status)` from `frame.x[0..2]` directly to `nk_callback_return`.
     cmp w0, #2
     b.ne 3f

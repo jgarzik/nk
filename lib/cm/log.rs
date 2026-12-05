@@ -355,7 +355,7 @@ pub fn replay(
 /// Like [`replay`], additionally returning the active recovery log slot
 /// (`Some(0)` for `.LOG1`, `Some(1)` for `.LOG2`) that supplied the highest
 /// replayed sequence so the caller can target the inactive log slot on the
-/// next flush (`CM-1`).
+/// next flush.
 pub fn replay_with_slot(
     primary: &mut Vec<u8>,
     log1: Option<&[u8]>,

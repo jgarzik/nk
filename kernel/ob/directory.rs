@@ -710,14 +710,14 @@ pub(super) unsafe fn duplicate_object_in(
         // evaluate `requested` against it via `SeAccessCheck`. File handles
         // Evaluate `SeAccessCheck` through the unified `ob::check_access`
         // choke point so open and duplicate paths share identical SD
-        // semantics (`ARCH-4`); `FILE_TYPE` handles still cannot expand
+        // semantics; `FILE_TYPE` handles still cannot expand
         // access via `NtDuplicateObject`.
         let check_object_sd = |requested: u32| -> Result<u32, NTSTATUS> {
             if core::ptr::eq(ty, &raw const object::FILE_TYPE) {
                 return Err(STATUS_ACCESS_DENIED);
             }
             // Fail closed on access expansion if the object carries no security
-            // descriptor (SEC-7): `se::access::check_access` grants `GenericAll`
+            // descriptor: `se::access::check_access` grants `GenericAll`
             // for a null SD, which must not allow expanding a restricted handle.
             // SAFETY: `obj` is a live referenced object.
             let _sd_ref =

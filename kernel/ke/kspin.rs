@@ -119,7 +119,7 @@ pub unsafe extern "C" fn KeReleaseSpinLock(lock: *mut KSPIN_LOCK, new_irql: KIRQ
 }
 
 /// RAII guard for a Windows [`KSPIN_LOCK`] backed by a LIFO-checked
-/// [`irql::Raised`] guard (`KE-9`).
+/// [`irql::Raised`] guard.
 #[must_use = "dropping the guard immediately releases the spin lock"]
 pub struct KSpinLockGuard {
     lock: *mut KSPIN_LOCK,

@@ -780,7 +780,7 @@ pub unsafe extern "C" fn _wcsupr(s: *mut u16) -> *mut u16 {
 }
 
 // IEEE-754 `nk_sqrt` / `nk_sqrtf` assembly symbols are defined in `kernel/arch/`
-// (`ARCH-14`).
+//.
 unsafe extern "C" {
     pub fn nk_sqrt();
     pub fn nk_sqrtf();

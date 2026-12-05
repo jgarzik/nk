@@ -1466,7 +1466,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
                     });
                 }
                 // Wake/fail any client threads waiting on pending synchronous or
-                // asynchronous requests sent through this server comm port (`ALPC-3`).
+                // asynchronous requests sent through this server comm port.
                 let mut async_peer_wake = false;
                 let mut i = 0;
                 while i < self.pending.len() {
@@ -1560,8 +1560,8 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
 
     /// Push a previously dequeued message back onto the front of `port_id`'s
     /// inbox (e.g. when `write_port_message` returned `STATUS_BUFFER_TOO_SMALL`
-    /// so the caller can retry with a larger buffer without losing the message,
-    /// `ALPC-3`). Returns `None` on success, or `Some(msg)` if `port_id` no
+    /// so the caller can retry with a larger buffer without losing the message).
+    /// Returns `None` on success, or `Some(msg)` if `port_id` no
     /// longer exists.
     pub fn requeue_front(&mut self, port_id: PortId, msg: Message<S>) -> Option<Message<S>> {
         let Some(p) = self.port_mut(port_id) else {
@@ -2943,7 +2943,7 @@ mod tests {
             .unwrap();
         assert!(req_waiter.is_none());
 
-        // Requeue test (`ALPC-3`): dequeue and push back to front preserves order.
+        // Requeue test: dequeue and push back to front preserves order.
         let m = eng.try_receive(conn).unwrap().unwrap();
         assert_eq!(m.id, mid);
         assert!(eng.requeue_front(conn, m).is_none());
@@ -2951,7 +2951,7 @@ mod tests {
         assert_eq!(m2.id, mid);
         assert_eq!(m2.payload, b"hello");
 
-        // Disconnecting `ServerComm` wakes the pending client waiter with Disconnected (`ALPC-3`).
+        // Disconnecting `ServerComm` wakes the pending client waiter with Disconnected.
         let wakes = eng.disconnect(srv);
         assert!(wakes.iter().any(|w| w.waiter == Some(202)));
         assert!(matches!(

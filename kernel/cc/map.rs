@@ -425,7 +425,7 @@ fn create(scm: &Scm, file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> Result<()
 ///
 /// # Safety
 /// `scm_ptr` is a `BEING_CREATED` `Scm` owned exclusively by this call; no
-/// `&Scm` reference may be live across this call (`FSCC-1`).
+/// `&Scm` reference may be live across this call.
 unsafe fn abandon(scm_ptr: *mut Scm) {
     let (waiters, file) = {
         // SAFETY: `scm_ptr` is live until `free_in_pool` below.
@@ -585,7 +585,7 @@ pub unsafe extern "C" fn CcUninitializeCacheMap(
         }
         Some((scm_ptr, Outcome::DeleteNow)) => {
             // SAFETY: `begin_delete` detached `scm_ptr` under `MASTER` and no
-            // `&Scm` reference survives into `delete` (`FSCC-1`).
+            // `&Scm` reference survives into `delete`.
             unsafe { delete(scm_ptr) };
             if !event.is_null() {
                 // SAFETY: as above.
@@ -642,7 +642,7 @@ pub fn begin_delete(m: &mut super::Master, scm: &Scm) {
 ///
 /// # Safety
 /// `scm_ptr` was detached via [`begin_delete`] and is exclusively owned by
-/// this deletion; no `&Scm` reference may remain live across this call (`FSCC-1`).
+/// this deletion; no `&Scm` reference may remain live across this call.
 pub unsafe fn delete(scm_ptr: *mut Scm) {
     let (waiters, file) = {
         // SAFETY: `scm_ptr` is live until `free_in_pool` after this scope ends.

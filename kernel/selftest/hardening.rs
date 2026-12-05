@@ -849,7 +849,7 @@ mod x64 {
                 return Err("NtWriteFile append (-1) did not preserve FILE_WRITE_TO_END_OF_FILE");
             }
 
-            // Commit 6 regressions (ARCH-4, IO-1, IO-3, SEC-3):
+            // Commit 6 regressions:
             // (a) `ObReferenceObjectByName` with `IoDeviceObjectType` returns `DEVICE_OBJECT`.
             {
                 let mut dev_name_w: Vec<u16> = "\\Device\\Null".encode_utf16().collect();
@@ -1163,7 +1163,7 @@ mod x64 {
                 }
             }
             // (e) `STATUS_REPARSE` redirection in `parse_device` / `open_object_as` without
-            // sending `IRP_MJ_CLEANUP` / `IRP_MJ_CLOSE` to the reparsing device (IO-1).
+            // sending `IRP_MJ_CLEANUP` / `IRP_MJ_CLOSE` to the reparsing device.
             {
                 static REPARSE_CLEANUP_OR_CLOSE: AtomicUsize = AtomicUsize::new(0);
                 /// # Safety
@@ -1258,7 +1258,7 @@ mod x64 {
                 }
             }
 
-            // Commit 7a regressions (SEC-4, SEC-1, SEC-2, TM-1):
+            // Commit 7a regressions:
             // (a) Token pseudo-handle `-4` grants ONLY `TOKEN_QUERY | TOKEN_QUERY_SOURCE`
             // in `UserMode` (`NtFilterToken` requires `TOKEN_DUPLICATE` -> `STATUS_ACCESS_DENIED`).
             {
@@ -1283,7 +1283,7 @@ mod x64 {
                 }
             }
             // (b) Closing the last handle to an active KTM transaction automatically
-            // initiates rollback and notifies enlisted Resource Managers (TM-1).
+            // initiates rollback and notifies enlisted Resource Managers.
             {
                 let mut tm_h = nk_ntabi::ob::Handle::NULL;
                 let mut rm_h = nk_ntabi::ob::Handle::NULL;
@@ -1385,7 +1385,7 @@ mod x64 {
                 }
             }
 
-            // Commit 7b regressions (PS-2, ABI-1, ARCH-2):
+            // Commit 7b regressions:
             // (a) `PsChargeProcessPagedPoolQuota` / `PsReturnProcessPagedPoolQuota`
             // accept non-System processes without bugchecking and reject null.
             {
@@ -3282,7 +3282,7 @@ nk_harden_ss_end:
                     );
                 }
 
-                // 7. `ref_port` requires `PORT_CONNECT` (`SEC-5`): a handle to the
+                // 7. `ref_port` requires `PORT_CONNECT`: a handle to the
                 //    same ALPC port with `granted = 0` must be denied in UserMode.
                 let (uport_ob, _) = handle::reference_for(
                     uport.as_u64(),
@@ -3317,7 +3317,7 @@ nk_harden_ss_end:
                 }
 
                 // 8. `NtAlpcSetInformation(ALPC_ASSOCIATE_COMPLETION_PORT_INFORMATION)`
-                //    requires `IO_COMPLETION_MODIFY_STATE` (`SEC-5`).
+                //    requires `IO_COMPLETION_MODIFY_STATE`.
                 let mut iocp_k = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: kernel-mode IOCP creation.
                 let st_iocp = unsafe {
@@ -3385,7 +3385,7 @@ nk_harden_ss_end:
                 Ok(())
             })??;
 
-            // 9. ALPC impersonation-level escalation guard (`SEC-1`):
+            // 9. ALPC impersonation-level escalation guard:
             //    a thread impersonating at `SecurityIdentification` (1) connecting
             //    with QoS requesting `SecurityImpersonation` (2) must NOT escalate
             //    to level 2 when the server calls `NtAlpcImpersonateClientOfPort`.
@@ -3961,7 +3961,7 @@ nk_harden_ss_end:
                 return Err("query-only job handle allowed mutating operation");
             }
 
-            // 1b. SVC-7: `NtIsProcessInJob` requires `JOB_OBJECT_QUERY` on a
+            // 1b. `NtIsProcessInJob` requires `JOB_OBJECT_QUERY` on a
             //     non-null job handle and `PROCESS_QUERY[_LIMITED]_INFORMATION`
             //     on a non-pseudo process handle.
             let sync_job_out = ubuf.wrapping_add(8).cast::<nk_ntabi::ob::Handle>();
@@ -4291,7 +4291,7 @@ nk_harden_ss_end:
 
             // 1. `NtDuplicateObject` must deny access escalation in UserMode when
             //    the caller's effective token is denied by the object's default SD
-            //    (`ARCH-4`: default SD grants SYSTEM full access, not Everyone).
+            //   (default SD grants SYSTEM full access, not Everyone).
             let ev_slot = ubuf.cast::<nk_ntabi::ob::Handle>();
             let st = as_user_mode(|| {
                 // SAFETY: `ev_slot` is writable mapped user memory.
@@ -4611,7 +4611,7 @@ nk_harden_ss_end:
             // SAFETY: mapped user memory.
             let held_before = unsafe { res_ptr.read() };
 
-            // PSSE-7: `NtAdjustPrivilegesToken` with a non-null `PreviousState`
+            // `NtAdjustPrivilegesToken` with a non-null `PreviousState`
             // buffer that is too small must return `STATUS_BUFFER_TOO_SMALL`,
             // report `ReturnLength > 0`, and NOT modify the token's privileges.
             let prev_buf_ptr = ubuf.wrapping_add(0x460);
@@ -4920,7 +4920,7 @@ nk_harden_ss_end:
                 }
             }
 
-            // 13. `SEC-4` / `SEC-6` / `SEC-10`: unprivileged RT priority & break-on-termination
+            // 13. unprivileged RT priority & break-on-termination
             //     denied, sticky mitigation & DEP flags enforced, cross-process `ProcessCookie`
             //     denied, and `SystemBootEntropyInformation` denied from `UserMode`.
             {
@@ -4932,7 +4932,7 @@ nk_harden_ss_end:
                 }
                 let cur_thr = crate::ke::thread::current();
                 let unpriv_tok = crate::se::token::create(nk_se::token::Token::anonymous())
-                    .ok_or("failed to create anonymous token for SEC-4 test")?;
+                    .ok_or("failed to create anonymous token test")?;
                 // Prepare a SYSTEM-only directory + symlink to `\Device\Null` so we
                 // can verify an unprivileged UserMode `NtCreateTransactionManager`
                 // cannot open a privileged log path as KernelMode.
@@ -5218,13 +5218,13 @@ nk_harden_ss_end:
                     );
                 }
                 if st_rt_thr != STATUS_PRIVILEGE_NOT_HELD {
-                    return Err("SEC-4: unprivileged realtime ThreadPriority was not denied");
+                    return Err("unprivileged realtime ThreadPriority was not denied");
                 }
                 if st_rt_proc != STATUS_PRIVILEGE_NOT_HELD {
-                    return Err("SEC-4: unprivileged realtime ProcessPriorityClass was not denied");
+                    return Err("unprivileged realtime ProcessPriorityClass was not denied");
                 }
                 if st_brk != STATUS_PRIVILEGE_NOT_HELD {
-                    return Err("SEC-4: unprivileged ProcessBreakOnTermination was not denied");
+                    return Err("unprivileged ProcessBreakOnTermination was not denied");
                 }
 
                 // Sticky mitigation policy: setting bit 1 succeeds, clearing it fails.
@@ -5256,10 +5256,10 @@ nk_harden_ss_end:
                     }
                 });
                 if st_mit_set != STATUS_SUCCESS || st_mit_clr != STATUS_ACCESS_DENIED {
-                    return Err("SEC-4: ProcessMitigationPolicy was not monotonic/sticky");
+                    return Err("ProcessMitigationPolicy was not monotonic/sticky");
                 }
 
-                // `SEC-6`: `ProcessCookie` on current process succeeds, on another process fails.
+                // `ProcessCookie` on current process succeeds, on another process fails.
                 let cookie_ptr = ubuf.wrapping_add(0x730).cast::<u32>();
                 let st_self_cookie = as_user_mode(|| {
                     // SAFETY: `cookie_ptr` is mapped writable user memory.
@@ -5299,10 +5299,10 @@ nk_harden_ss_end:
                     crate::ps::NtClose(nk_ntabi::ob::Handle::from_raw(other_h as *mut c_void))
                 });
                 if st_self_cookie != STATUS_SUCCESS || st_other_cookie != STATUS_INVALID_PARAMETER {
-                    return Err("SEC-6: ProcessCookie was not restricted to current process");
+                    return Err("ProcessCookie was not restricted to current process");
                 }
 
-                // `SEC-10`: `SystemBootEntropyInformation` denied from `UserMode`.
+                // `SystemBootEntropyInformation` denied from `UserMode`.
                 let ent_ptr = ubuf.wrapping_add(0x800);
                 let st_ent = as_user_mode(|| {
                     // SAFETY: `ent_ptr` is mapped writable user memory.
@@ -5316,12 +5316,10 @@ nk_harden_ss_end:
                     }
                 });
                 if st_ent != STATUS_ACCESS_DENIED {
-                    return Err(
-                        "SEC-10: SystemBootEntropyInformation was not denied from UserMode",
-                    );
+                    return Err("SystemBootEntropyInformation was not denied from UserMode");
                 }
 
-                // `ARCH-3`: deterministic OOM injection (`testhooks::watch(1)`)
+                // deterministic OOM injection (`testhooks::watch(1)`)
                 // across fallible syscall groups must return an NTSTATUS error
                 // without panicking or leaking.
                 {
@@ -5340,7 +5338,7 @@ nk_harden_ss_end:
                         }
                     });
                     if st_qe != STATUS_SUCCESS {
-                        return Err("ARCH-3 OOM test: NtCreateEvent failed");
+                        return Err("OOM test: NtCreateEvent failed");
                     }
                     // SAFETY: mapped user pointer.
                     let qobj_ev = unsafe { qobj_ev_slot.read() };
@@ -5362,7 +5360,7 @@ nk_harden_ss_end:
                     let _ = as_user_mode(|| crate::ps::NtClose(qobj_ev));
                     if st_qobj_oom != STATUS_INSUFFICIENT_RESOURCES {
                         return Err(
-                            "ARCH-3: NtQueryObject(Name) under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
+                            "NtQueryObject(Name) under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
                         );
                     }
 
@@ -5383,7 +5381,7 @@ nk_harden_ss_end:
                     let _ = crate::testhooks::unwatch();
                     if st_pimg_oom != STATUS_INSUFFICIENT_RESOURCES {
                         return Err(
-                            "ARCH-3: NtQueryInformationProcess(ImageFileName) under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
+                            "NtQueryInformationProcess(ImageFileName) under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
                         );
                     }
 
@@ -5404,7 +5402,7 @@ nk_harden_ss_end:
                     let _ = crate::testhooks::unwatch();
                     if st_atom_oom != STATUS_INSUFFICIENT_RESOURCES {
                         return Err(
-                            "ARCH-3: NtAddAtomEx under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
+                            "NtAddAtomEx under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
                         );
                     }
 
@@ -5428,7 +5426,7 @@ nk_harden_ss_end:
                     let _ = crate::testhooks::unwatch();
                     if st_wait_oom != STATUS_INSUFFICIENT_RESOURCES {
                         return Err(
-                            "ARCH-3: NtWaitForMultipleObjects under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
+                            "NtWaitForMultipleObjects under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
                         );
                     }
 
@@ -6220,7 +6218,7 @@ nk_harden_ss_end:
         let va0 = view_base.addr() as u64;
         let f1 = mm::session::fault_system_view(va0, false);
         let f2 = mm::session::fault_system_view(va0, false);
-        // Regression (MM-3): `MmProbeAndLockPages` + `MmUnlockPages` on a
+        // Regression: `MmProbeAndLockPages` + `MmUnlockPages` on a
         // committed `PROTOTYPE` system-space view page must balance
         // `ControlArea.locked_pages` and PFN refcount without underflowing.
         let mdl_ok = {
@@ -6263,7 +6261,7 @@ nk_harden_ss_end:
             return Err("MmUnmapViewInSystemSpace failed");
         }
 
-        // Regression (OB-1): `close_all_handles` marks a process's `HandleTable`
+        // Regression: `close_all_handles` marks a process's `HandleTable`
         // permanently closed so post-termination handle inserts fail with
         // `STATUS_PROCESS_IS_TERMINATING` (preventing self-ref leaks).
         {
@@ -6271,7 +6269,7 @@ nk_harden_ss_end:
             let dead = unsafe {
                 crate::ps::process::create_minimal(b"ob1.exe", crate::ps::process::system(), false)
             }
-            .map_err(|_| "create_minimal for OB-1 failed")?;
+            .map_err(|_| "create_minimal failed")?;
             // SAFETY: `dead` is a live minimal process.
             unsafe { handle::close_all_handles(dead.as_ptr()) };
             // SAFETY: `dead` is live; inserting into its closed table must fail.

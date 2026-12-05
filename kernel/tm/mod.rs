@@ -198,7 +198,7 @@ pub struct Enlistment {
     pub(super) persisted: AtomicBool,
     /// Stored outcome & virtual clock for WAL-recovered enlistments (`tx.is_none()`),
     /// so `TmRequestOutcomeEnlistment` / `NtRecoverEnlistment` never dereference
-    /// a null transaction pointer (`TM-1`).
+    /// a null transaction pointer.
     pub(super) recovered_outcome: Outcome,
     pub(super) recovered_vclock: i64,
     pub(super) recovery_info: SpinLock<Vec<u8>>,
@@ -947,7 +947,7 @@ pub unsafe extern "C" fn tx_deleted(body: *mut c_void) {
 /// Called by the object manager when a handle to a `Transaction` closes.
 /// When the last handle closes (`system_handle_count == 1`) while the
 /// transaction is still `Phase::Active` (uncommitted), initiates automatic
-/// rollback so enlisted Resource Managers never deadlock waiting forever (TM-1).
+/// rollback so enlisted Resource Managers never deadlock waiting forever.
 pub unsafe extern "C" fn tx_closed(
     _process: *mut c_void,
     body: *mut c_void,
@@ -990,7 +990,7 @@ pub unsafe extern "C" fn en_deleted(body: *mut c_void) {
     }
     // If this enlistment was still counted in `tm.persisted_pins` (e.g. closed
     // without a successful `Record::Forget`), release the pin now so the WAL
-    // cannot be pinned against compaction forever (`TM-2`).
+    // cannot be pinned against compaction forever.
     // SAFETY: `en`, `en.tx`, and `en.rm` are live until `drop_in_place(en)` below.
     let pending_dispatch = unsafe {
         if (*en).persisted.swap(false, Ordering::AcqRel) {
@@ -1559,7 +1559,7 @@ unsafe fn dispatch_actions_inner(
             if wave_mask & (TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_PREPARE) != 0 {
                 // SAFETY: `tx` is live; transition prepared RMs subscribed to
                 // rollback into `RollingBack` so their subsequent
-                // `TmRollbackComplete` calls succeed (`TM-2`), and signal
+                // `TmRollbackComplete` calls succeed, and signal
                 // `done_event` if no rollback acks are needed.
                 let finished = unsafe {
                     let mut st_tx = (*tx).state.lock();
@@ -1623,7 +1623,7 @@ unsafe fn dispatch_actions_inner(
     ke::seh::drop_on_unwind(targets, |targets| {
         while let Some((en_ptr, mask)) = targets.front().map(|(en, mask)| (en.as_ptr(), *mask)) {
             // Skip delivering stale PrePrepare/Prepare notifications if a
-            // concurrent rollback already transitioned `tx` to RollingBack/Aborted (`TM-4`).
+            // concurrent rollback already transitioned `tx` to RollingBack/Aborted.
             let stale_prepare = already_aborted
                 && (mask
                     & (nk_tm::state::TRANSACTION_NOTIFY_PREPREPARE | TRANSACTION_NOTIFY_PREPARE))
@@ -1685,7 +1685,7 @@ unsafe extern "C" fn rm_notify_trampoline(args: *mut RmNotifyArgs) -> usize {
 }
 
 /// Invoke a registered RM notification callback through [`ke::seh::call`] so
-/// driver SEH exceptions unwind cleanly without skipping NK cleanup (`TM-3`).
+/// driver SEH exceptions unwind cleanly without skipping NK cleanup.
 ///
 /// # Safety
 /// `callback` is a registered `TmRmNotification` address and all pointer
@@ -2504,7 +2504,7 @@ pub unsafe extern "C" fn TmRequestOutcomeEnlistment(
     unsafe {
         let Some(tx) = (*en).tx.as_ref() else {
             // WAL-recovered enlistment with no live `Transaction`: deliver the
-            // persisted outcome directly (`TM-1`).
+            // persisted outcome directly.
             let mask = match (*en).recovered_outcome {
                 Outcome::Committed => TRANSACTION_NOTIFY_COMMIT,
                 Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,

@@ -2082,7 +2082,7 @@ pub(crate) fn query_multiple_value_key<'s>(
     if buffer_length.is_null() || (entry_count != 0 && value_entries.is_null()) {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    // Single-fetch initial length already captured by the thunk (`SVC-5`).
+    // Single-fetch initial length already captured by the thunk.
     let buf_cap = value_buffer.len_checked()?;
     let count = (entry_count as usize).min(256);
     let Ok(mut entries) = crate::rt::try_vec_with_capacity(count) else {

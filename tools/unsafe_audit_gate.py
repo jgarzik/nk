@@ -108,6 +108,11 @@ ATOMIC_DECL_RE = re.compile(
 )
 PER_CONTRACT_RE = re.compile(r"per the contract", re.IGNORECASE)
 PROVENANCE_RE = re.compile(r"\b(?:expose|with_exposed|without)_provenance(?:_mut)?\b")
+REVIEW_ID_TAG_RE = re.compile(
+    r"\b(?:ARCH|SEC|IO|SVC|KE|OB|MM|PS|PSSE|TM|CM|ETW|ALPC|FSCC|FSRTL|EXRTL|"
+    r"PNP|PO|UB|ATOM|SEH|WHEA|PROTO|TOOL|ABI|PROC|SELFTEST|SYS|LIB|EXP|CC|"
+    r"HAL|LDR|MEM|SYNC|TEST)-[0-9]+\b"
+)
 
 _COMMENT_OR_STRING_RE = re.compile(
     r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\[^'\n]{1,6}|[^'\\\n])'",
@@ -737,6 +742,31 @@ def check_zero_unsafe_deny(repo: pathlib.Path) -> list[str]:
     return errors
 
 
+def check_review_id_tags(repo: pathlib.Path) -> list[str]:
+    """Forbid transient review/audit ID tags in `kernel/`, `lib/`, and `tools/`."""
+    errors: list[str] = []
+    for root_name in ("kernel", "lib", "tools"):
+        root = repo / root_name
+        if not root.exists():
+            continue
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.suffix not in (".rs", ".py", ".toml", ".sh"):
+                continue
+            if path.name in ("unsafe_ratchet.toml", "unsafe_tcb.txt"):
+                continue
+            rel = path.relative_to(repo).as_posix()
+            for lineno, line in enumerate(
+                path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1
+            ):
+                m = REVIEW_ID_TAG_RE.search(line)
+                if m:
+                    errors.append(
+                        f"review-id-tag: `{rel}:{lineno}` contains review/audit tag `{m.group(0)}` "
+                        "(state the invariant in prose instead)"
+                    )
+    return errors
+
+
 def check_cfg_target_arch(repo: pathlib.Path) -> list[str]:
     """Forbid `#[cfg(...target_arch...)]` in `kernel/` outside `arch/` and `selftest/`."""
     errors: list[str] = []
@@ -974,6 +1004,7 @@ def run_all_checks(
             )
     errors.extend(check_zero_unsafe_deny(repo))
     errors.extend(check_cfg_target_arch(repo))
+    errors.extend(check_review_id_tags(repo))
     errors.extend(check_transmute_extern_fn(repo, ratchet))
     errors.extend(check_s1_shape(repo, ratchet))
     return errors, notes

@@ -43,7 +43,7 @@ const FX_NO_DIRECTED_TRANSITION: usize = 0x910;
 /// The longest idle timeout the pinned kernel records.
 const LONGEST_IDLE_TIMEOUT: u64 = 0x3FFF_FFFF_FFFF_FFFF;
 
-/// Heap-pinned notification `KEVENT` for a component's at-rest waiter (`PO-1`).
+/// Heap-pinned notification `KEVENT` for a component's at-rest waiter.
 /// Kept outside `&mut Part` via `Arc<RestEvent>` so dispatcher wait-list writes
 /// never alias a live `&mut Fx` / `&mut Part` under [`POWER`].
 struct RestEvent(crate::ob::object::Opaque<KEVENT>);
@@ -621,7 +621,7 @@ unsafe fn finish_unregister(handle: *mut c_void, wait: bool, quiet: *mut KEVENT)
 /// The Plug and Play manager is removing the device whose stack has
 /// `pdo` at the bottom: it is no longer prepared, and a registration
 /// its drivers left behind is taken away atomically under `POWER`, as
-/// Windows' `IopRemoveDevice` does (`PoFxAbandonDevice`, `PO-1`).
+/// Windows' `IopRemoveDevice` does (`PoFxAbandonDevice`).
 ///
 /// # Safety
 /// `pdo` is a live device object, the bottom of its stack. Called at
@@ -761,7 +761,7 @@ pub unsafe extern "C" fn PoFxRegisterDevice(
             let mut power = POWER.lock();
             let block = dope(&mut power, base);
             // Re-check `fx_prepared` under `POWER` in case `abandon_device`
-            // ran while `Fx` was being allocated (`PO-1`).
+            // ran while `Fx` was being allocated.
             if block.is_null() || !(*block).fx_prepared {
                 STATUS_DEVICE_NOT_READY
             } else {

@@ -65,7 +65,7 @@ const _: () = {
 };
 
 /// Converts a raw 64-bit system-call argument slot into a scalar or [`Handle`]
-/// parameter (`SVC-9`: raw pointers are intentionally NOT `FromSyscallArg` so
+/// parameter (raw pointers are intentionally NOT `FromSyscallArg` so
 /// neither `safe` nor unwrapped `typed` services can receive a raw pointer).
 trait FromSyscallArg: Copy {
     fn from_arg(raw: usize) -> Self;
@@ -99,7 +99,7 @@ impl<T> FromRawSlot for *mut T {
 }
 
 /// Compile-time assertion that an unwrapped parameter in a `typed` service is a
-/// scalar or [`Handle`], never a raw pointer (`SVC-9`).
+/// scalar or [`Handle`], never a raw pointer.
 #[inline(always)]
 fn assert_scalar<T: FromSyscallArg>(val: T) -> T {
     val
@@ -224,7 +224,7 @@ impl BufLen for DynLen {
 }
 
 /// Converts a raw C ABI pointer parameter into its scoped, non-`Copy` `User*<'s>`
-/// handle bound to `rq: &'s Requestor<'s>` (`SVC-6`, `SVC-15`).
+/// handle bound to `rq: &'s Requestor<'s>`.
 trait FromReqParam<'s, Raw>: Sized {
     /// # Safety
     /// For `KernelMode`, `raw` satisfies the service's pointer contract.
@@ -499,7 +499,7 @@ macro_rules! define_nt_fn {
 
 /// Generate a `Zw*` thunk for a `safe` or `typed` `Nt*` implementation.
 /// Uses `with_kernel_previous_mode` (`ke::seh::with_undo`) so an SEH unwind
-/// across a `Zw*` call always restores `KTHREAD.PreviousMode` (SEC-2).
+/// across a `Zw*` call always restores `KTHREAD.PreviousMode`.
 macro_rules! define_zw_fn {
     (usermode_only, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {};
     (safe, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty),* $(,)?)) => {

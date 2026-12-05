@@ -410,7 +410,7 @@ pub(crate) fn query_system_information(
         }
     }
     // Always stage into a kernel `Vec<u8>` so no internal helper ever holds or
-    // dereferences a raw caller pointer (`SVC-11`), preserving caller bytes in
+    // dereferences a raw caller pointer, preserving caller bytes in
     // padding and in/out request headers (e.g. `SystemBasicInformation`,
     // `SystemFirmwareTableInformation`, `SystemProcessIdInformation`). Cap
     // user-mode staging length so Ring 3 cannot request a multi-gigabyte pool block.
@@ -1420,7 +1420,7 @@ pub(crate) fn set_system_information(
     // requests that `ConDrv` be demand-started via SCM (`io::service::start`),
     // falling back to the standard driver path only when a minimal test hive
     // omits a `Services\ConDrv` key. Require `SeTcbPrivilege` or
-    // `SeLoadDriverPrivilege` in `UserMode` (`SEC-10`).
+    // `SeLoadDriverPrivilege` in `UserMode`.
     if class == 132 {
         if rq.is_user()
             && require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, rq).is_err()

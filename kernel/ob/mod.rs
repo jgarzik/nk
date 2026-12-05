@@ -416,7 +416,7 @@ fn new_link(name: &[u16], target: &[u16]) -> Option<*mut u8> {
 /// Make the symbolic link `path` (absolute, or relative to `start`), leading to
 /// `target`. Enforces `OBJ_PERMANENT` privilege and parent directory
 /// `DIRECTORY_CREATE_OBJECT` / `DIRECTORY_TRAVERSE` checks for `UserMode`
-/// callers (`SEC-3`). Returns the referenced `SYMBOLIC_LINK_TYPE` body on success.
+/// callers. Returns the referenced `SYMBOLIC_LINK_TYPE` body on success.
 pub fn create_link_as(
     start: Option<*mut u8>,
     path: &[u16],
@@ -429,7 +429,7 @@ pub fn create_link_as(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     // SAFETY: `raw` starts with 1 reference; RAII `ObRef` prevents leaking on
-    // any early error path (OB-2).
+    // any early error path.
     let link = unsafe { ObRef::adopt(raw) };
     let mut ns = NAMESPACE.lock();
     let start_dir = match start {
@@ -655,7 +655,7 @@ pub fn lookup_with(
 /// As [`lookup_with`], enforcing `DIRECTORY_TRAVERSE` (`0x0002`) on every
 /// intermediate object directory traversed along `path` when `mode` is
 /// `UserMode` or `force_access_check` is set, unless the caller holds
-/// `SeChangeNotifyPrivilege` (`SEC-5`). Checked before surfacing
+/// `SeChangeNotifyPrivilege`. Checked before surfacing
 /// `STATUS_OBJECT_NAME_NOT_FOUND` so a traverse-denied directory hides whether
 /// its children exist.
 pub fn lookup_with_access(
@@ -1013,7 +1013,7 @@ pub unsafe fn open_by_name_with_state(
         }
         // `STATUS_REPARSE` (`0x104`) is numerically non-negative (`nt_success`),
         // so check it before `nt_success(st)` and propagate it to the caller's
-        // reparse loop (IO-1).
+        // reparse loop.
         if st == STATUS_REPARSE {
             return Err(STATUS_REPARSE);
         }
@@ -1088,7 +1088,7 @@ pub unsafe fn open_by_name_with_state(
 /// Enforce `OBJ_PERMANENT` (`SeCreatePermanentPrivilege`), intermediate
 /// `DIRECTORY_TRAVERSE`, and parent `DIRECTORY_CREATE_OBJECT` /
 /// `DIRECTORY_CREATE_SUBDIRECTORY` checks for `UserMode` namespace insertions
-/// (`SEC-3`).
+///.
 fn check_namespace_create(
     start: Option<*mut u8>,
     path: &[u16],
@@ -1469,7 +1469,7 @@ pub fn create_event(
 
 /// Like [`create_event`], attaching an optional self-relative security
 /// descriptor `sd` and `OBJ_EXCLUSIVE` owner before inserting the new event
-/// into the namespace (OB-5).
+/// into the namespace.
 #[allow(clippy::too_many_arguments)]
 pub fn create_event_with_sd(
     start: Option<*mut u8>,
@@ -2510,7 +2510,7 @@ mod embedded_tests {
             return Err("a named or an unnamed object was not freed whole");
         }
 
-        // OB-5 regression test: `make_temporary` on an object named via
+        // Regression test: `make_temporary` on an object named via
         // `ob::insert` (where the namespace does NOT own a reference) must not
         // drop the caller's own reference.
         {
@@ -2610,7 +2610,7 @@ mod embedded_tests {
             }
         }
 
-        // OB-1 regression test: `open_by_name_typed::<T>` must reject a
+        // Regression test: `open_by_name_typed::<T>` must reject a
         // ParseProcedure that ignores `ObjectType` and returns a different type.
         {
             /// Test `ParseProcedure` that ignores `ObjectType` and returns an Event.

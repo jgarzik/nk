@@ -106,7 +106,7 @@ unsafe fn take(
 }
 
 /// Run `f` with the top-level IRP set to the fast-I/O value, restoring it even
-/// on SEH unwind (`FSCC-4`).
+/// on SEH unwind.
 fn as_fast_io<R>(f: impl FnOnce() -> R) -> R {
     struct TopLevelIrpGuard;
     impl Drop for TopLevelIrpGuard {

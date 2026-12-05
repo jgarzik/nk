@@ -315,7 +315,7 @@ impl<T> Tree<T> {
     /// Walk `path` once, as far as its end, an object or a link to
     /// follow. `reparsed`: the path came from a symbolic link.
     /// Every directory whose entries are searched is pushed to `visited`
-    /// (when `Some`) so callers can enforce `DIRECTORY_TRAVERSE` (`SEC-5`).
+    /// (when `Some`) so callers can enforce `DIRECTORY_TRAVERSE`.
     fn walk_once(
         &self,
         start: Option<DirId>,
@@ -459,7 +459,7 @@ impl<T> Tree<T> {
 
     /// Like [`lookup`], recording every intermediate directory searched along
     /// the way in `visited` (even if the final component is not found) so the
-    /// kernel can enforce `DIRECTORY_TRAVERSE` (`SEC-5`).
+    /// kernel can enforce `DIRECTORY_TRAVERSE`.
     pub fn lookup_with_visited(
         &self,
         start: Option<DirId>,

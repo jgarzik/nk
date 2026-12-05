@@ -36,7 +36,7 @@ mod adapter {
     use super::{BALANCED_HEAD, HEADER};
 
     /// A driver's AVL table: nodes are addresses of `RTL_BALANCED_LINKS`.
-    /// Constructible only via `unsafe fn new` (`EXRTL-1`).
+    /// Constructible only via `unsafe fn new`.
     pub(super) struct Table(*mut RTL_AVL_TABLE);
 
     impl Table {
@@ -124,7 +124,7 @@ mod adapter {
     }
 
     /// Adapter over an intrusive `RTL_AVL_TREE` (`RTL_BALANCED_NODE`).
-    /// Constructible only via `unsafe fn new` (`EXRTL-1`).
+    /// Constructible only via `unsafe fn new`.
     pub(super) struct BalancedTree(*mut RTL_AVL_TREE);
 
     impl BalancedTree {

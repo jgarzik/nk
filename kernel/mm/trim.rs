@@ -87,7 +87,7 @@ pub fn trimmed_pages() -> u64 {
 }
 
 /// Trim up to `target_pages` resident mapped section PTEs (`DataFile`,
-/// `Pagefile`, and preferred-base `Image`) across `space` (`ARCH-6` / `M-10`).
+/// `Pagefile`, and preferred-base `Image`) across `space` (`M-10`).
 /// When `force_hot` is `false`, pages with the hardware `Accessed` bit set have
 /// their `Accessed` bit cleared instead of being evicted on the first pass.
 fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (usize, bool) {
@@ -422,7 +422,7 @@ pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool
 /// Swap out up to `target_pages` unmapped `PagefileBacking` prototype frames
 /// sitting on `Location::ModifiedNoWrite` to an active disk paging file
 /// (`Proto::Transition(pfn)` -> `Proto::Pagefile { pf_index, page_offset }`),
-/// freeing their physical frames back to the allocator (`ARCH-6` / `M-10`).
+/// freeing their physical frames back to the allocator (`M-10`).
 pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
     if target_pages == 0 || !pagefile::has_pagefile() {
         return 0;

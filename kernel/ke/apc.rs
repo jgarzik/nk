@@ -96,7 +96,7 @@ unsafe fn user_pending_slot<'a>(thread: *mut thread::Thread) -> &'a AtomicU8 {
 }
 
 /// Whether the running thread has a user-mode APC marked pending for delivery
-/// on return to Ring 3 (`KE-1`).
+/// on return to Ring 3.
 pub fn user_pending() -> bool {
     let me = thread::current();
     if me.is_null() {
@@ -106,7 +106,7 @@ pub fn user_pending() -> bool {
     unsafe { user_pending_slot(me) }.load(Ordering::Acquire) != 0
 }
 
-/// Whether the running thread's user-mode APC queue is empty (`KE-1`).
+/// Whether the running thread's user-mode APC queue is empty.
 pub fn user_queue_empty() -> bool {
     let me = thread::current();
     if me.is_null() {
@@ -141,7 +141,7 @@ pub(super) unsafe fn claim_user_apc_wait(target: *mut thread::Thread) -> Option<
     }
 }
 
-/// Mark user-mode APC delivery pending on the running thread (`KE-1`).
+/// Mark user-mode APC delivery pending on the running thread.
 pub fn set_user_pending() {
     let me = thread::current();
     if !me.is_null() {
@@ -696,7 +696,7 @@ pub fn deliver() {
 
 /// `KiCheckForKernelApcDelivery`: the thread has left the region that
 /// held its kernel APCs back. At `PASSIVE_LEVEL` they run now; above,
-/// when the IRQL falls (`KE-14`).
+/// when the IRQL falls.
 ///
 /// # Safety
 /// `me` must be the live running thread.

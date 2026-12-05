@@ -183,7 +183,7 @@ fn cpu_on(conduit: Psci, target: u64, entry: u64, context: u64) -> i64 {
 /// in by itself.
 /// # Safety
 /// `prepare` must have been called, `cpu_prepare(number)` must have succeeded,
-/// and `stack_top` must be the top of an exclusively owned mapped stack (`ARCH-4`).
+/// and `stack_top` must be the top of an exclusively owned mapped stack.
 pub unsafe fn start(number: usize, stack_top: u64) -> Result<(), &'static str> {
     let conduit = platform::get()
         .firmware

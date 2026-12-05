@@ -88,7 +88,7 @@ pub enum Guard {
 /// makes into a driver goes through here: the frame between is one the
 /// dispatcher knows, and `guard` says what it is to do there.
 ///
-/// For [`Guard::Nothing`], verifies at runtime (`ARCH-16`) that no uncovered
+/// For [`Guard::Nothing`], verifies at runtimethat no uncovered
 /// NK Rust RAII guard (`Thread::live_guards` or `PerCpu::nk_spin_guards`) is
 /// live above the innermost `Guard::Base` / `Guard::Undo` / [`drop_on_unwind`]
 /// frame.
@@ -131,8 +131,7 @@ pub unsafe fn call(routine: usize, args: [usize; 4], guard: &Guard) -> usize {
 }
 
 /// Opaque wrapper around an optional driver-supplied function pointer (`F`)
-/// that cannot be called directly — only routed through [`call`] (`EXRTL-8`,
-/// `FSCC-4`, `TM-3`).
+/// that cannot be called directly — only routed through [`call`].
 ///
 /// ABI-identical (`#[repr(transparent)]`) to `Option<F>` (a nullable C function
 /// pointer in WDK structs).
@@ -172,7 +171,7 @@ impl<F: Copy> DriverFn<F> {
 
 /// Run `work(&mut guards)` behind an SEH [`Guard::Undo`] frame so `guards` is
 /// dropped in place if an SEH unwind discards this Rust stack frame (where Rust
-/// `Drop` destructors do not run) (`KE-11`, `KE-6`, `FSCC-4`).
+/// `Drop` destructors do not run).
 ///
 /// On normal return, `guards` is dropped cleanly after `work` finishes. Any NK
 /// RAII guards inside `guards` are marked SEH-covered for the duration of `work`.

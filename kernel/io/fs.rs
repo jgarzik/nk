@@ -29,7 +29,7 @@ use nk_ntabi::thread::{DEVICE_TO_VERIFY, MISC_FLAG_SYSTEM_THREAD, MISC_FLAGS, TO
 
 /// Registered file-system registration-change callback entry with active-call
 /// rundown so `IoUnregisterFsRegistrationChange` waits for in-flight
-/// `notify_fs_change` invocations before dropping the driver reference (`IO-5`).
+/// `notify_fs_change` invocations before dropping the driver reference.
 struct FsNotification {
     driver: usize,
     callback: usize,
@@ -128,7 +128,7 @@ struct FsNotifyCursor {
 
 /// Notify all registered FS-change callbacks outside [`DATABASE`], pinning
 /// each entry's active rundown count under [`DATABASE`] so concurrent
-/// unregistration waits until every in-flight callback returns (`IO-5`).
+/// unregistration waits until every in-flight callback returns.
 ///
 /// # Safety
 /// `device` is a live control device object.
@@ -199,7 +199,7 @@ pub unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
         }
         // Hold a reference on `driver` while the registration is active so
         // concurrent `IoEnumerateRegisteredFiltersList` and `notify_fs_change`
-        // always observe a live `DRIVER_OBJECT` under `DATABASE` (`IO-5`).
+        // always observe a live `DRIVER_OBJECT` under `DATABASE`.
         // SAFETY: `driver` is a live `DRIVER_OBJECT` per caller contract.
         unsafe { object::reference(driver.cast()) };
         database.notifications.push(entry);
@@ -227,7 +227,7 @@ pub unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
 /// [`IoUnregisterFsRegistrationChange`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iounregisterfsregistrationchange):
 /// remove a previously registered file-system registration-change callback,
 /// waiting for any in-flight `notify_fs_change` callback to finish before
-/// releasing the registration's driver reference (`IO-5`).
+/// releasing the registration's driver reference.
 ///
 /// # Safety
 /// `driver` is a live `DRIVER_OBJECT`; `routine` was passed to
@@ -285,7 +285,7 @@ pub unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
         return STATUS_INVALID_PARAMETER;
     }
     // Acquire OB references while `DATABASE` is held so concurrent
-    // unregistration cannot drop a driver between snapshot and reference (`IO-5`).
+    // unregistration cannot drop a driver between snapshot and reference.
     let drivers: Vec<ObRef> = {
         let database = DATABASE.lock();
         let mut out = Vec::new();
@@ -383,7 +383,7 @@ pub fn next_base(sent: &[*mut DEVICE_OBJECT]) -> Option<*mut DEVICE_OBJECT> {
 
 /// RAII guard for a storage device's `DeviceLock` synchronization event, paired
 /// with `ke::seh::drop_on_unwind` so a raising filesystem releases the lock
-/// before leaving the critical region (`KE-6`).
+/// before leaving the critical region.
 struct DeviceLockGuard {
     device: *mut DEVICE_OBJECT,
 }
@@ -397,7 +397,7 @@ impl Drop for DeviceLockGuard {
 
 /// RAII guard for an OB reference on a `DEVICE_OBJECT` (from
 /// `IoGetAttachedDeviceReference`), paired with `ke::seh::drop_on_unwind` so a
-/// raising filesystem never leaks the reference (`KE-6`).
+/// raising filesystem never leaks the reference.
 struct ObDeviceRef(*mut DEVICE_OBJECT);
 
 impl Drop for ObDeviceRef {
@@ -409,7 +409,7 @@ impl Drop for ObDeviceRef {
 
 /// RAII guard for a device `ReferenceCount` pin (from
 /// `device::reference_unless_deleted`), paired with `ke::seh::drop_on_unwind`
-/// so a raising filesystem never leaks `cdo` (`KE-6`).
+/// so a raising filesystem never leaks `cdo`.
 struct DeviceRefGuard(*mut DEVICE_OBJECT);
 
 impl Drop for DeviceRefGuard {
@@ -436,7 +436,7 @@ pub unsafe fn mount_volume(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATU
     // event in the device, which outlives the wait.
     unsafe { ke::wait::wait(Some((&raw mut (*real).DeviceLock).cast()), None) };
     // Tuple elements drop left-to-right: release `DeviceLock` before leaving
-    // the critical region on both normal return and SEH unwind (`KE-6`).
+    // the critical region on both normal return and SEH unwind.
     ke::seh::drop_on_unwind((DeviceLockGuard { device: real }, crit), |_| {
         // SAFETY: `real` is live and its `DeviceLock` is held.
         unsafe { mount_locked(real, allow_raw) }

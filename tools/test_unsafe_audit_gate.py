@@ -155,6 +155,20 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(len(errors), 1)
             self.assertIn("kernel/ke/bad.rs:1", errors[0])
 
+    def test_review_id_tags_forbidden(self) -> None:
+        with scratch_dir() as tmp:
+            bad_tag = "SEC" + "-99"
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/ke/ok.rs": "// Enforce invariant on UTF-16 buffers.\n",
+                    "kernel/ke/bad.rs": f"// Fix ({bad_tag}).\n",
+                },
+            )
+            errors = gate.check_review_id_tags(repo)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("kernel/ke/bad.rs:1", errors[0])
+
     def test_tcb_manifest_detects_missing_and_stale_entries(self) -> None:
         with scratch_dir() as tmp:
             repo = make_repo(

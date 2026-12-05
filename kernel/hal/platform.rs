@@ -58,7 +58,7 @@ pub fn boot_info() -> Option<&'static BootInfo> {
 }
 
 /// Raw pointer to `length` bytes of memory the firmware described at physical
-/// address `at` in the kernel's direct map (`ARCH-1`).
+/// address `at` in the kernel's direct map.
 ///
 /// # Safety
 /// The UEFI memory map includes mutable regions (conventional RAM and FACS).

@@ -62,7 +62,7 @@ impl SyncNotify {
 
 /// How a watcher is told: each part may be absent (0 / None).
 struct Telling {
-    /// Deferred user-mode `IO_STATUS_BLOCK` bound to the owning process (`SVC-13`).
+    /// Deferred user-mode `IO_STATUS_BLOCK` bound to the owning process.
     status_block: Option<DeferredUserOut<IO_STATUS_BLOCK>>,
     /// The caller's event, an object referenced for the watch.
     event: Option<object::ObRef<KEVENT>>,

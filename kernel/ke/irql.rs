@@ -48,15 +48,15 @@ pub(super) fn cpu_stack_depth() -> u8 {
     cpu_stack(|s| s.depth() as u8)
 }
 
-/// RAII guard holding the processor at a raised IRQL (`KE-9`, `ARCH-15`).
+/// RAII guard holding the processor at a raised IRQL.
 ///
 /// Enforces strict LIFO drop order against both sibling [`Raised`] guards and
 /// ranked [`SpinLock`](super::SpinLock) guards:
 /// - `DISPATCH_LEVEL`+ guards push onto the per-CPU `IrqlStack` and count as
-///   per-CPU spin guards (`ARCH-16`).
+///   per-CPU spin guards.
 /// - `< DISPATCH_LEVEL` (`APC_LEVEL`) guards push onto the running thread's
 ///   `apc_irql_stack` (so CPU migration at `APC_LEVEL` remains valid) and
-///   count as thread-affine live guards (`ARCH-16`).
+///   count as thread-affine live guards.
 #[must_use = "dropping Raised immediately restores the prior IRQL"]
 pub struct Raised {
     token: u16,

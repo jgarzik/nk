@@ -10,7 +10,7 @@
 //! `WheapAddErrorSource`, `WheaRemoveErrorSource`).
 //!
 //! `lib/whea` contains pure record/source logic with `#![forbid(unsafe_code)]`
-//! for all production code (`LIB-1`).
+//! for all production code.
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(not(test), forbid(unsafe_code))]

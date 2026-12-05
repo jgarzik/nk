@@ -36,14 +36,14 @@ crate::define_right!(token::TokenBody =>
 
 /// Capability-typed token lookup supporting Windows 10 token pseudo-handles
 /// (`-4` = current process token, `-5` = current thread token, `-6` = effective
-/// token) (`OB-15`, `SVC-7`).
+/// token).
 pub(super) fn lookup_token<R: Right<token::TokenBody>>(
     handle: Handle,
     rq: &Requestor<'_>,
 ) -> Result<Granted<token::TokenBody, R>, NTSTATUS> {
     // Windows 10 token pseudo-handles (`-4`/`-5`/`-6`) grant ONLY
     // `TOKEN_QUERY | TOKEN_QUERY_SOURCE` (`0x0018`), never adjust/duplicate
-    // rights (SEC-4).
+    // rights.
     const PSEUDO_GRANTED: u32 = 0x0018;
     let raw = handle.as_usize() as isize;
     if matches!(raw, -6..=-4) {

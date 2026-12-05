@@ -432,7 +432,7 @@ pub(crate) fn power_information(
                 return Err(STATUS_INVALID_PARAMETER);
             }
             // Single-fetch up to `INTERNAL_DRIPS_INPUT` bytes so `request`,
-            // `device`, and `flags` all come from one snapshot (`SVC-15`).
+            // `device`, and `flags` all come from one snapshot.
             let cap = (input_length as usize).min(INTERNAL_DRIPS_INPUT as usize);
             let raw = input.capture_bytes(cap)?;
             let request = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);

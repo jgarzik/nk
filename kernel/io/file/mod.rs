@@ -76,7 +76,7 @@ pub enum IoError {
 }
 
 impl IoError {
-    /// Canonical conversion of an I/O manager error to an `NTSTATUS` (ARCH-5).
+    /// Canonical conversion of an I/O manager error to an `NTSTATUS`.
     /// Never turns a `StatusMismatch` or `NotCompleted` into a success status.
     pub fn status(self) -> NTSTATUS {
         match self {
@@ -105,7 +105,7 @@ impl IoError {
 /// # Safety
 /// `file` must be an open file object.
 pub unsafe fn related_device(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJECT {
-    // IO-1: Honor `DeviceObjectHint` recorded in `NkFileExt` so creates and
+    // Honor `DeviceObjectHint` recorded in `NkFileExt` so creates and
     // subsequent requests route directly to the hinted device (bypassing
     // filters attached above it).
     // SAFETY: per the contract, `file` is an open `FILE_OBJECT` for this call.
@@ -126,7 +126,7 @@ pub unsafe fn related_device(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJECT {
     }
 }
 
-/// Atomically set `bits` in `(*file).Flags` (IO-2).
+/// Atomically set `bits` in `(*file).Flags`.
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT`.
@@ -139,7 +139,7 @@ pub unsafe fn set_file_flags(file: *mut FILE_OBJECT, bits: u32) {
     }
 }
 
-/// Atomically clear `bits` in `(*file).Flags` (IO-2).
+/// Atomically clear `bits` in `(*file).Flags`.
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT`.
@@ -152,7 +152,7 @@ pub unsafe fn clear_file_flags(file: *mut FILE_OBJECT, bits: u32) {
     }
 }
 
-/// Atomically replace bits masked by `mask` in `(*file).Flags` with `value` (IO-2).
+/// Atomically replace bits masked by `mask` in `(*file).Flags` with `value`.
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT`.
@@ -189,7 +189,7 @@ pub struct NkFileExt {
     /// `fsrtl::oplock::OPLOCK_LOCK` and torn down in [`deleted`].
     oplock_key: core::cell::UnsafeCell<Option<[u8; 16]>>,
     /// Guards `FILE_OBJECT.IrpList` (intrusive list of in-flight async IRPs on
-    /// this file object) at `Rank::FileIrps` (ARCH-5, IO-2).
+    /// this file object) at `Rank::FileIrps`.
     pub irp_lock: ke::SpinLock<()>,
 }
 
@@ -214,7 +214,7 @@ impl NkFileExt {
         }
     }
 
-    /// Raw pointer to the per-file oplock key slot (`IO-1`).
+    /// Raw pointer to the per-file oplock key slot.
     ///
     /// # Safety
     /// Caller must hold `fsrtl::oplock::OPLOCK_LOCK` (or have exclusive access
@@ -240,7 +240,7 @@ pub(super) fn alloc_file_object() -> Option<*mut u8> {
 }
 
 /// Return the [`NkFileExt`] prefix of a referenced `FILE_OBJECT`, tied to the
-/// lifetime of the caller's [`ObRef`](object::ObRef) (`IO-1`).
+/// lifetime of the caller's [`ObRef`](object::ObRef).
 #[allow(dead_code)]
 pub fn ext(file: &object::ObRef<FILE_OBJECT>) -> Option<&NkFileExt> {
     // SAFETY: `file` holds a live reference keeping the `FILE_OBJECT` and its
@@ -250,7 +250,7 @@ pub fn ext(file: &object::ObRef<FILE_OBJECT>) -> Option<&NkFileExt> {
 
 /// Return the [`NkFileExt`] prefix of an NK-allocated `FILE_OBJECT`, or `None`
 /// if `file` is null or not an OB-managed `FILE_OBJECT` (e.g. a driver's
-/// stack-allocated dummy struct) (`IO-1`).
+/// stack-allocated dummy struct).
 ///
 /// # Safety
 /// The caller must hold a reference keeping `file` alive (and not in final
@@ -292,7 +292,7 @@ pub(super) fn file_of(handle: u64) -> Result<*mut FILE_OBJECT, IoError> {
 /// What a request made for user mode needs its handle to have been
 /// granted, as the system service that makes the request on Windows
 /// asks. Kernel mode's handle is asked for nothing.
-/// Access rights required on a file handle for a request (`ARCH-5`, `IO-6`, `SEC-5`).
+/// Access rights required on a file handle for a request.
 #[derive(Clone, Copy)]
 pub enum Needs {
     /// Every right of the mask: `FILE_READ_DATA` to read, and for a
@@ -305,7 +305,7 @@ pub enum Needs {
     Write,
 }
 
-/// Windows `IopQueryOperationAccess` table for `NtQueryInformationFile` (`SEC-5`).
+/// Windows `IopQueryOperationAccess` table for `NtQueryInformationFile`.
 pub(super) const fn query_file_info_access(class: u32) -> u32 {
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     match class {
@@ -331,7 +331,7 @@ pub(super) const fn query_file_info_access(class: u32) -> u32 {
     }
 }
 
-/// Windows `IopSetOperationAccess` table for `NtSetInformationFile` (`SEC-5`).
+/// Windows `IopSetOperationAccess` table for `NtSetInformationFile`.
 pub(super) const fn set_file_info_access(class: u32) -> u32 {
     const DELETE: u32 = 0x0001_0000;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
@@ -343,7 +343,7 @@ pub(super) const fn set_file_info_access(class: u32) -> u32 {
     }
 }
 
-/// Windows `IopQueryFsOperationAccess` table for `NtQueryVolumeInformationFile` (`SEC-5`).
+/// Windows `IopQueryFsOperationAccess` table for `NtQueryVolumeInformationFile`.
 pub(super) const fn query_volume_info_access(class: u32) -> u32 {
     match class {
         6 => FILE_READ_DATA, // FileFsControlInformation
@@ -351,7 +351,7 @@ pub(super) const fn query_volume_info_access(class: u32) -> u32 {
     }
 }
 
-/// Windows `IopSetFsOperationAccess` table for `NtSetVolumeInformationFile` (`SEC-5`).
+/// Windows `IopSetFsOperationAccess` table for `NtSetVolumeInformationFile`.
 pub(super) const fn set_volume_info_access(class: u32) -> u32 {
     const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
     match class {
@@ -375,7 +375,7 @@ pub fn control_needs(code: u32) -> Needs {
 }
 
 /// Resolve `handle` once into a referenced `FILE_OBJECT` (`ObRef`) and its
-/// granted access mask, checking `needs` for `UserMode` callers (IO-6).
+/// granted access mask, checking `needs` for `UserMode` callers.
 pub fn reference_file_for_io(
     handle: u64,
     mode: i8,
@@ -445,7 +445,7 @@ impl Buffer {
         }
     }
 
-    /// Construct from a writable kernel slice, preserving mutable provenance (`IO-4`).
+    /// Construct from a writable kernel slice, preserving mutable provenance.
     pub(crate) fn of_mut(bytes: &mut [u8]) -> Self {
         if bytes.is_empty() {
             Self::NONE
@@ -458,7 +458,7 @@ impl Buffer {
     }
 
     /// Construct from a length-bounded [`UserInBuf`](crate::svc::capture::UserInBuf),
-    /// deriving both pointer and length from the wrapper (`IO-2`).
+    /// deriving both pointer and length from the wrapper.
     pub(crate) fn from_user_in(buf: crate::svc::capture::UserInBuf<'_>) -> Result<Self, NTSTATUS> {
         let (ptr, len) = buf.into_raw_parts()?;
         // SAFETY: `UserInBuf` upholds the kernel/user contract for `[ptr, ptr + len)`.
@@ -466,7 +466,7 @@ impl Buffer {
     }
 
     /// Construct from a length-bounded [`UserOutBuf`](crate::svc::capture::UserOutBuf),
-    /// deriving both pointer and length from the wrapper (`IO-2`).
+    /// deriving both pointer and length from the wrapper.
     pub(crate) fn from_user_out(
         buf: crate::svc::capture::UserOutBuf<'_>,
     ) -> Result<Self, NTSTATUS> {
@@ -546,7 +546,7 @@ pub(super) unsafe fn copy_in(system: *mut u8, buffer: Buffer, mode: i8) -> Resul
 /// Uses a Dekker-ordered `SeqCst` double-check around `Waiters`, where each
 /// waiter exclusively owns its `+1`/`-1` balance (never decremented by
 /// [`release_file_lock`]) so `Waiters` can never underflow under contention or
-/// alerts, and returns `STATUS_ALERTED` / `STATUS_USER_APC` promptly (IO-8).
+/// alerts, and returns `STATUS_ALERTED` / `STATUS_USER_APC` promptly.
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT` the caller holds a reference to.
@@ -726,7 +726,7 @@ pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, NTSTATUS> {
 }
 
 /// Read an entire file from the NT namespace using `requestor_mode` for object
-/// namespace and file-system/device DACL enforcement (`SEC-7`), keeping the
+/// namespace and file-system/device DACL enforcement, keeping the
 /// internal handle strictly kernel-only so user mode cannot close or hijack it.
 pub fn read_file_bytes_as(path: &str, requestor_mode: i8) -> Result<Vec<u8>, NTSTATUS> {
     const GENERIC_READ_SYNC: u32 = 0x8010_0000;

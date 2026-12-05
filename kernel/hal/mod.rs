@@ -148,7 +148,7 @@ pub fn init(info: &BootInfo) {
 /// space around the call. When called from a non-System thread below
 /// `DISPATCH_LEVEL`, attaches to the System process via `KeStackAttachProcess`
 /// so preemption during the firmware call cannot restore the caller's user
-/// `CR3`/`TTBR0_EL1` and unmap firmware's identity-mapped low half (ARCH-2).
+/// `CR3`/`TTBR0_EL1` and unmap firmware's identity-mapped low half.
 fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
     let cur_thread = crate::ke::pcr::current_thread();
     let system = crate::ps::process::system();

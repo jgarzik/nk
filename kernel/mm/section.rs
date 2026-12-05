@@ -257,7 +257,7 @@ fn grow(g: &Guard, ca: &ControlArea, size: u64, dir: *mut *mut Subsection, len: 
 /// `ImageBacking` (`flag::IMAGE`) or `PagefileBacking` (`0`). When `sparse_dir`
 /// is true, starts with a 1-slot subsection directory that grows lazily via
 /// [`ensure_dir_capacity`] so multi-GiB `SEC_RESERVE` sections allocate O(1)
-/// metadata upfront (`ARCH-6` / `M-10`).
+/// metadata upfront (`M-10`).
 pub(super) fn create_backing_control_area(
     size: u64,
     flags: u32,

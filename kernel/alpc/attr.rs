@@ -154,7 +154,7 @@ pub(super) fn capture_send_attrs<'s>(
             if count > 0 && !h.Handle.is_null() {
                 const STRIDE: usize = core::mem::size_of::<ALPC_HANDLE_ATTR32>();
                 // SAFETY: `h.Handle` and `h.ObjectType` (count) come from the
-                // single-fetched `ALPC_HANDLE_ATTR` snapshot `h` (`SVC-4`).
+                // single-fetched `ALPC_HANDLE_ATTR` snapshot `h`.
                 let arr_bytes =
                     unsafe { rq.nested_in_buf(h.Handle.cast(), count * STRIDE) }.capture_all()?;
                 for chunk in arr_bytes.as_chunks::<STRIDE>().0 {
@@ -354,7 +354,7 @@ pub(super) fn write_recv_attrs(
 /// the current process directly via `mm::view::map_view_in_space`. When
 /// `allow_peer` is `false` (`NtAlpcCreateSectionView`), the section must belong
 /// to `caller_port` or its server group; when `true` (receiving a sender-transferred
-/// `ViewTransfer`), connected peers are also authorized (`ALPC-2`).
+/// `ViewTransfer`), connected peers are also authorized.
 pub(super) fn map_alpc_section_into_current(
     caller_port: PortId,
     section_id: u64,
@@ -644,7 +644,7 @@ pub(crate) fn alpc_delete_resource_reserve(
 
 /// `NtAlpcCreateSecurityContext`: capture the caller's token as an ALPC
 /// security context handle, clamping `QoS.ImpersonationLevel` to the caller's
-/// effective impersonation level (`SEC-1`).
+/// effective impersonation level.
 pub(crate) fn alpc_create_security_context<'s>(
     rq: &'s Requestor<'s>,
     port_handle: Handle,
@@ -668,7 +668,7 @@ pub(crate) fn alpc_create_security_context<'s>(
     let mut attr = attr_cap.into_inner();
     // Capture caller's effective token and impersonation level ceiling so a
     // thread impersonating at `Anonymous` or `Identification` can never create
-    // a security context claiming a higher impersonation level (`SEC-1`).
+    // a security context claiming a higher impersonation level.
     let captured = capture_current_sender();
     let imp_level = req_imp.min(captured.effective_level);
     let tok_ref = captured.token;

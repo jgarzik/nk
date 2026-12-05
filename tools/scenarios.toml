@@ -1512,7 +1512,7 @@ disk = "ahci"
 disk_image = "fat32-autochk-dirty-gpt"
 disk_expect = "autochk-dirty"
 
-# Ring 3 unregistered SSDT contract (SEC-3): unimplemented in-range SSDT slots
+# Ring 3 unregistered SSDT contract: unimplemented in-range SSDT slots
 # return STATUS_NOT_IMPLEMENTED without bugchecking the kernel, and out-of-range
 # indices return STATUS_INVALID_SYSTEM_SERVICE.
 
@@ -1657,7 +1657,7 @@ disk_expect = "smss-hive"
 
 # Self-test-free OS release kernel (`--no-default-features`) exercising driver
 # load, FAT32 mount, unmodified ntdll.dll, VM/sections/sync/threads/VEH/OB/
-# process-spawn directly via nkt.exe (ARCH-7 / TEST-1).
+# process-spawn directly via nkt.exe.
 
 [x86_64-os-nkt]
 arch = "x86_64"

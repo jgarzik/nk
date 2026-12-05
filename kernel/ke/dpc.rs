@@ -307,7 +307,7 @@ static GENERIC_CALL_LOCK: crate::ex::pushlock::PushLock<()> =
 
 /// Serializes any `DISPATCH_LEVEL` `KeGenericCallDpc` caller against other
 /// `KeGenericCallDpc` broadcasts without running callbacks at `IPI_LEVEL`
-/// under `Rank::Ipi` (SYNC-4). While waiting for this flag at `DISPATCH_LEVEL`,
+/// under `Rank::Ipi`. While waiting for this flag at `DISPATCH_LEVEL`,
 /// the CPU drains its own DPC queue so another CPU's broadcast completes.
 static GENERIC_CALL_ACTIVE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);

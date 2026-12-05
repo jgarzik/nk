@@ -728,7 +728,7 @@ fn map_into_rejects_out_of_bounds_without_panicking() {
     assert_eq!(pe.map_into(&mut img), Ok(()));
     // Construct a `Pe` whose `file` slice is shorter than `size_of_headers` or
     // section `raw_off + n`, proving `map_into` returns `Err(OutOfBounds)`
-    // instead of panicking on slice indexing (LDR-3).
+    // instead of panicking on slice indexing.
     let truncated_hdr = Pe {
         file: &file[..16],
         ..pe

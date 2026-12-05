@@ -409,7 +409,7 @@ impl TransactionMachine {
     }
 
     /// Abort the transaction when durable WAL persistence fails before a
-    /// `Prepare` or `Commit` decision wave is delivered to any RM (`TM-2`).
+    /// `Prepare` or `Commit` decision wave is delivered to any RM.
     ///
     /// When `notifying_rollback` is `true` (e.g., WAL `Commit` failed after RMs
     /// already prepared and are now receiving `TRANSACTION_NOTIFY_ROLLBACK`),
@@ -999,7 +999,7 @@ mod tests {
         assert_eq!(tx.phase(), Phase::RollingBack);
         assert_eq!(tx.outcome(), Outcome::Aborted);
         assert!(!tx.is_finished());
-        // Prepared RM receiving TRANSACTION_NOTIFY_ROLLBACK can now complete rollback cleanly (`TM-2`).
+        // Prepared RM receiving TRANSACTION_NOTIFY_ROLLBACK can now complete rollback cleanly.
         assert!(tx.rollback_complete(e1).is_ok());
         assert_eq!(tx.phase(), Phase::RolledBack);
         assert!(tx.is_finished());

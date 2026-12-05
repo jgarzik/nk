@@ -245,7 +245,7 @@ pub(crate) fn raise_hard_error<'s>(
             .and_then(|s| {
                 let n = usize::from(s.length).min(256);
                 // SAFETY: `s.length` (`n`) and `s.buffer` come from the single
-                // captured `AnsiStr` snapshot `s` (`SVC-4`).
+                // captured `AnsiStr` snapshot `s`.
                 unsafe { s.nested_user_in_buf(s.buffer, n, rq) }
                     .capture_all()
                     .ok()

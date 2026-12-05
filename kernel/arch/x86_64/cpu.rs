@@ -29,9 +29,9 @@ pub const USER_TEB: u16 = 0x53;
 /// Interrupt-stack-table slot for `#DF` (vector 8).
 pub const FAULT_IST: u8 = 1;
 /// Separate interrupt-stack-table slot for NMI (vector 2) so a stop NMI
-/// during `#DF` reporting cannot overwrite `#DF` stack frames (`ARCH-10`).
+/// during `#DF` reporting cannot overwrite `#DF` stack frames.
 pub const NMI_IST: u8 = 2;
-/// Separate interrupt-stack-table slot for `#MC` (vector 18) (`ARCH-10`).
+/// Separate interrupt-stack-table slot for `#MC` (vector 18).
 pub const MC_IST: u8 = 3;
 const FAULT_STACK_SIZE: usize = 0x4000;
 const MSR_SYSENTER_CS: u32 = 0x0000_0174;
@@ -419,7 +419,7 @@ fn private() -> &'static Private {
 
 /// Record the kernel stack this processor now runs on: `base` for the
 /// overflow check, and `top` in `TSS.RSP0` and `Private.kernel_rsp0` so
-/// Ring 3 interrupts, exceptions, and `syscall` land on this thread's stack (`ARCH-4`).
+/// Ring 3 interrupts, exceptions, and `syscall` land on this thread's stack.
 ///
 /// # Safety
 /// `[base, top)` must be a mapped, 16-byte-aligned kernel stack exclusively
@@ -443,7 +443,7 @@ pub unsafe fn set_kernel_stack(base: u64, top: u64) {
 pub fn set_user_gs_base(base: u64) {
     // Disable interrupts so the thread cannot migrate between writing
     // `IA32_KERNEL_GS_BASE` and updating this processor's `KPCR.Used_Self`
-    // (ARCH-3).
+    //.
     let saved = super::interrupts_off();
     // SAFETY: writing `IA32_KERNEL_GS_BASE` only affects the swapped-out GS
     // base visible after `swapgs`; with interrupts off, `pcr()` stays on this
@@ -504,7 +504,7 @@ pub fn irql() -> u8 {
 /// processor's own state) must not be moved across the change by the
 /// compiler.
 /// Set the current processor's hardware IRQL (`CR8`) without checking direction
-/// or guard ordering (`ARCH-15`).
+/// or guard ordering.
 ///
 /// # Safety
 /// Direct calls bypass `ke::irql`'s direction and LIFO guard checks; callers

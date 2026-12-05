@@ -602,7 +602,7 @@ pub unsafe extern "C" fn IoSetIoCompletion(
     if io_completion.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; `borrow_verified` validates `IO_COMPLETION_TYPE` (`IO-10`).
+    // SAFETY: per the contract; `borrow_verified` validates `IO_COMPLETION_TYPE`.
     let Some(iocp) = (unsafe { object::ObRef::<IoCompletion>::borrow_verified(io_completion) })
     else {
         crate::kd::bugcheck(format_args!(
@@ -635,7 +635,7 @@ pub unsafe extern "C" fn IoSetIoCompletionEx(
     if io_completion.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; `borrow_verified` validates `IO_COMPLETION_TYPE` (`IO-10`).
+    // SAFETY: per the contract; `borrow_verified` validates `IO_COMPLETION_TYPE`.
     let Some(iocp) = (unsafe { object::ObRef::<IoCompletion>::borrow_verified(io_completion) })
     else {
         crate::kd::bugcheck(format_args!(

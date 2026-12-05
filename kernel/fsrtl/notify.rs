@@ -788,7 +788,7 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
     }
 
     /// Releases `REAL_NOTIFY_SYNC` and drops owned buffers if a driver
-    /// traverse/filter callback raises (`FSCC-4`).
+    /// traverse/filter callback raises.
     struct NotifyReportGuard {
         sync: *mut c_void,
         completions: Vec<NotifyCompletion>,

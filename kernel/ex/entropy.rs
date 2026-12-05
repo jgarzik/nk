@@ -24,7 +24,7 @@ use nk_ntabi::sysinfo::{BOOT_ENTROPY_LDR_RESULT, SYSTEM_BOOT_ENTROPY_INFORMATION
 static BLOCK: AtomicPtr<BOOT_ENTROPY_LDR_RESULT> = AtomicPtr::new(core::ptr::null_mut());
 
 /// RFC 8439 ChaCha20 CSPRNG state seeded early from `BootInfo.entropy`,
-/// boot time, and hardware cycle counters (`SEC-6`).
+/// boot time, and hardware cycle counters.
 struct Csprng {
     key: [u32; 8],
     nonce: [u32; 3],

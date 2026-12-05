@@ -353,7 +353,7 @@ pub(crate) fn listen_port<'s>(
 
 /// `NtAcceptConnectPort` (6 args, 2 stack): legacy LPC connection accept,
 /// bound to the `Connection` port that delivered `connection_request.MessageId`
-/// to the calling process (`ALPC-1`).
+/// to the calling process.
 pub(crate) fn accept_connect_port(
     rq: &Requestor<'_>,
     port_handle: UserOut<'_, Handle>,

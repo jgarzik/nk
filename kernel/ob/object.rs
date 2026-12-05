@@ -164,7 +164,7 @@ impl ObjectType {
 
     /// Copy of the type's [`GENERIC_MAPPING`] read via raw pointer, avoiding
     /// `&'static GENERIC_MAPPING` references into driver-writable `OBJECT_TYPE`
-    /// storage (`OB-14`).
+    /// storage.
     pub fn generic_mapping_copy(&self) -> GENERIC_MAPPING {
         // SAFETY: `self` points to a live `OBJECT_TYPE`; `GENERIC_MAPPING` is POD.
         unsafe { (&raw const (*self.raw_ptr()).TypeInfo.GenericMapping).read_unaligned() }
@@ -297,7 +297,7 @@ static OWN_FRONT: [AtomicUsize; STATIC_TYPE_COUNT] =
 
 /// Per-static-type NK-private marker indexed by `Index - FIRST_TYPE_INDEX`.
 /// Built-in [`SafeBody`] types are marked NK-private so `ObCreateObject` refuses
-/// foreign drivers allocating arbitrary-size zeroed bodies for them (`OB-8`).
+/// foreign drivers allocating arbitrary-size zeroed bodies for them.
 static NK_PRIVATE: [core::sync::atomic::AtomicBool; STATIC_TYPE_COUNT] =
     [const { core::sync::atomic::AtomicBool::new(false) }; STATIC_TYPE_COUNT];
 
@@ -315,7 +315,7 @@ impl ObjectType {
     }
 
     /// Whether this `ObjectType` owns an NK-private [`SafeBody`] layout that
-    /// `ObCreateObject` must refuse (`OB-8`).
+    /// `ObCreateObject` must refuse.
     pub fn is_nk_private(&self) -> bool {
         let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
         if let Some(slot) = NK_PRIVATE.get(idx)
@@ -353,7 +353,7 @@ impl ObjectType {
     ///
     /// # Safety
     /// Must be called once during single-threaded early boot before any
-    /// concurrent object creation or lookup on this type (`OB-3`).
+    /// concurrent object creation or lookup on this type.
     pub unsafe fn register_procedures(&self, procs: TypeProcedures) {
         let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
         if let Some(slot) = OWN_FRONT.get(idx) {
@@ -2159,7 +2159,7 @@ pub unsafe fn permanent(body: *mut u8) -> bool {
 }
 
 /// Map from exclusive object body pointer to owning process creation sequence
-/// number (`OBJ_EXCLUSIVE`, OB-5: immune to PID reuse).
+/// number (`OBJ_EXCLUSIVE`, immune to PID reuse).
 /// Stored as `Option<BTreeMap<..>>` so the root node is released when empty.
 static EXCLUSIVE_OWNERS: crate::ke::SpinLock<Option<alloc::collections::BTreeMap<usize, u64>>> =
     crate::ke::SpinLock::new(crate::ke::spinlock::Rank::TableLeaf, None);
@@ -2275,7 +2275,7 @@ pub unsafe extern "C" fn ObGetObjectType(object: *mut c_void) -> *const OBJECT_T
 /// holds a reference, or which it found under a lock that keeps it
 /// alive.
 pub unsafe fn reference(body: *mut u8) -> i64 {
-    // SAFETY: per the contract. Check 0->1 resurrection and i64 overflow (OB-10).
+    // SAFETY: per the contract. Check 0->1 resurrection and i64 overflow.
     let prev = unsafe { pointer_count(body) }.fetch_add(1, Ordering::AcqRel);
     if prev <= 0 || prev >= i64::MAX - 1 {
         crate::kd::bugcheck(format_args!(
@@ -2386,7 +2386,7 @@ pub unsafe extern "C" fn ObCreateObject(
     let ty = unsafe { &*object_type };
     // Refuse driver `ObCreateObject` for NK-private `SafeBody` types so a
     // misbehaving driver cannot mint arbitrary-size zeroed bodies that safe
-    // kernel code later borrows via `ObRef<T>: Deref` (`OB-8`).
+    // kernel code later borrows via `ObRef<T>: Deref`.
     if ty.is_nk_private() {
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
@@ -2553,7 +2553,7 @@ pub unsafe extern "C" fn ObInsertObject(
                 }
             }
         } else {
-            // SAFETY: `body` is live; assign default SD from creator token (`ARCH-4`).
+            // SAFETY: `body` is live; assign default SD from creator token.
             unsafe { crate::se::assign_default_sd(body, is_dir) }
         };
         drop(parent);
@@ -2606,7 +2606,7 @@ pub unsafe extern "C" fn ObInsertObject(
     };
 
     // Enforce SD / OBJ_EXCLUSIVE access check when `OBJ_OPENIF` opened an
-    // existing object, and resolve generic rights for newly created handles (OB-1).
+    // existing object, and resolve generic rights for newly created handles.
     let granted = if existed {
         let force_check = (attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0;
         // SAFETY: `target` is live and name-pinned by `existing_ref`.
@@ -2722,7 +2722,7 @@ fn next_to_free(body: *mut u8) -> *mut *mut u8 {
 
 /// Whether `DEFERRED_WORK` is currently queued (prevents double-queueing while
 /// allowing a worker to re-queue immediately after popping one item so a
-/// blocking delete never stalls subsequent deferred objects, OB-8).
+/// blocking delete never stalls subsequent deferred objects).
 static DEFERRED_QUEUED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Static DPC used by [`defer`] when the final reference drops while holding a
@@ -2954,7 +2954,7 @@ pub unsafe fn dereference(body: *mut u8) -> i64 {
     let left = unsafe { pointer_count(body) }.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
         // SAFETY: nothing refers to the object any more. Defer deletion when:
-        // - holding any ranked NK spin lock (KE-6: delete() takes Pool,
+        // - holding any ranked NK spin lock (delete takes Pool,
         //   ObjectHeader, Descriptors, and type-specific locks),
         // - running above DISPATCH_LEVEL (delete() takes DISPATCH_LEVEL locks),
         // - or a passive-delete type drops above PASSIVE_LEVEL or while
@@ -3328,7 +3328,7 @@ impl<T> Clone for ObRef<T> {
 
 impl<T: SafeBody> ObRef<T> {
     /// Lock-free verification that `ptr` is a live OB-allocated object of type
-    /// `T::TYPE`, returning `&'a T` (`IO-10`). Returns `None` if null, unaligned,
+    /// `T::TYPE`, returning `&'a T`. Returns `None` if null, unaligned,
     /// freed, or of a different object type.
     ///
     /// # Safety
@@ -3387,11 +3387,11 @@ unsafe fn free_uninitialized(body: *mut u8) {
 }
 
 /// Typed static descriptor binding an [`ObjectType`] directly to its
-/// [`SafeBody`] type `T` (`OB-11`).
+/// [`SafeBody`] type `T`.
 ///
 /// Registering through `Kind<T>::register` automatically installs
 /// [`drop_body::<T>`] when no custom delete procedure is provided and marks the
-/// type NK-private so `ObCreateObject` refuses foreign allocations (`OB-8`).
+/// type NK-private so `ObCreateObject` refuses foreign allocations.
 pub struct Kind<T: SafeBody> {
     ty: &'static ObjectType,
     _body: core::marker::PhantomData<fn() -> T>,
@@ -3425,7 +3425,7 @@ impl<T: SafeBody> Kind<T> {
 }
 
 /// Allocate an unnamed `T::TYPE` object and initialize its body in place via
-/// `init` BEFORE publishing an [`ObRef<T>`] (`OB-7`).
+/// `init` BEFORE publishing an [`ObRef<T>`].
 ///
 /// If `init` returns `Err(e)`, the raw OB block is freed without invoking
 /// `DeleteProcedure` on the uninitialized/partially-initialized storage.
@@ -3459,7 +3459,7 @@ pub unsafe fn create_typed_with<T: SafeBody, E>(
     }
 }
 
-/// Like [`create_typed_with`], for a named `T::TYPE` object (`OB-7`).
+/// Like [`create_typed_with`], for a named `T::TYPE` object.
 ///
 /// # Safety
 /// When `init(slot)` returns `Ok(())`, `slot` must point to a valid, fully
@@ -3785,7 +3785,7 @@ mod embedded_tests {
                 unsafe { dereference(body) };
             }
         }
-        // OB-8: `ObCreateObject` must refuse NK-private `SafeBody` types.
+        // `ObCreateObject` must refuse NK-private `SafeBody` types.
         let mut rejected: *mut c_void = core::ptr::null_mut();
         // SAFETY: valid static `TOKEN_TYPE` and stack output pointer.
         let create_priv = unsafe {

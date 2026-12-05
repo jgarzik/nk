@@ -178,7 +178,7 @@ pub unsafe extern "C" fn KeIpiGenericCall(
         ));
     }
     // On one processor from here to the end of the call. Snapshot the online
-    // mask once so `waiting` and `call`'s target mask agree (KE-7).
+    // mask once so `waiting` and `call`'s target mask agree.
     irql::at(irql::DISPATCH_LEVEL, || {
         let mask = smp::online();
         let packet = Broadcast {

@@ -196,7 +196,7 @@ pub struct Token {
     pub is_appcontainer: bool,
     /// AppContainer package SID (`S-1-15-2-*`) for LowBox tokens, kept separate
     /// from regular enabled `groups` so `NtCreateLowBoxToken` can never inject
-    /// arbitrary privileged group SIDs (SEC-1).
+    /// arbitrary privileged group SIDs.
     pub package_sid: Option<Vec<u8>>,
     pub privileges: Vec<Privilege>,
     /// The owner of objects this token creates: the user's SID or a

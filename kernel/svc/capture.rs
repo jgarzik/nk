@@ -27,7 +27,7 @@ use nk_ntabi::status::*;
 use nk_ob::handles::Mode;
 
 /// Typed `KPROCESSOR_MODE` replacing raw `i8` mode flags inside the syscall
-/// boundary (`SVC-6`).
+/// boundary.
 #[repr(i8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PreviousMode {
@@ -75,7 +75,7 @@ impl PreviousMode {
 }
 
 /// Scoped, non-`Send`, non-`Sync` token representing the calling context of a
-/// single system service invocation (`SVC-6`).
+/// single system service invocation.
 ///
 /// Only the syscall boundary (`from_current_thread`) or explicitly `unsafe`
 /// kernel-internal callers (`Requestor::kernel`) may construct a `Requestor`,
@@ -153,7 +153,7 @@ impl<'s> Requestor<'s> {
 
     /// Wrap a pointer + length pair extracted from a single-fetched caller
     /// snapshot (such as an ETW `WMI_LOGGER_INFO` or `EVENT_DATA_DESCRIPTOR`)
-    /// as a length-bounded [`UserInBuf<'s>`] bound to `self` (`SVC-4`).
+    /// as a length-bounded [`UserInBuf<'s>`] bound to `self`.
     ///
     /// # Safety
     /// Both `ptr` and `len` must come from the same captured snapshot so that
@@ -520,7 +520,7 @@ pub unsafe fn capture_unicode_string(
     Ok(out)
 }
 
-/// Kernel-owned copy of a caller's `OBJECT_ATTRIBUTES` (`SVC-3`).
+/// Kernel-owned copy of a caller's `OBJECT_ATTRIBUTES`.
 ///
 /// All fields are private and `SecurityDescriptor` is captured eagerly into
 /// kernel-owned [`crate::se::Copies`] at `capture_object_attributes` time so
@@ -571,7 +571,7 @@ pub unsafe fn capture_object_attributes(
     let security_descriptor = if raw.SecurityDescriptor.is_null() {
         None
     } else {
-        // SAFETY: kernel contract or fault-protected user SD capture (`SVC-3`).
+        // SAFETY: kernel contract or fault-protected user SD capture.
         // Errors are stored rather than returned eagerly so operations that
         // ignore creation SDs (e.g. `NtCreateKey` opening an existing key)
         // match Windows error precedence without retaining any raw pointer.
@@ -691,7 +691,7 @@ pub unsafe fn read_len_usize(ptr: *const usize, mode: i8) -> Result<usize, NTSTA
     unsafe { read(ptr, mode) }
 }
 
-/// Opaque caller virtual address, key, or context token (`SVC-9`, `SVC-10`).
+/// Opaque caller virtual address, key, or context token.
 ///
 /// Wraps pointer-sized system-call arguments that the kernel treats strictly as
 /// opaque numbers (base addresses, APC routines/contexts, completion keys,
@@ -729,7 +729,7 @@ impl UserVa {
     }
 }
 
-/// Optional pointer parameter whose feature is not yet implemented (`SVC-10`).
+/// Optional pointer parameter whose feature is not yet implemented.
 ///
 /// Replaces `Caller*Buf[0]` silent-ignore placeholders so the syscall boundary
 /// records whether a non-null pointer was supplied and services can reject
@@ -764,7 +764,7 @@ impl Unsupported {
     }
 }
 
-/// Kernel-only pointer parameter (`CM-1`): automatically nullified when
+/// Kernel-only pointer parameter: automatically nullified when
 /// constructed under `UserMode` at the syscall thunk so safe service code can
 /// never accidentally dereference or queue a user-supplied pointer as a kernel
 /// structure (e.g. `NtNotifyChangeKey`'s `WORK_QUEUE_ITEM`).
@@ -808,7 +808,7 @@ impl<T> KernelOnlyPtr<T> {
     }
 }
 
-/// Variable-extent caller header layout (`SVC-14`).
+/// Variable-extent caller header layout.
 ///
 /// Implemented for self-describing NT header structs (`PORT_MESSAGE`,
 /// `ALPC_MESSAGE_ATTRIBUTES`) whose syscall ABI contract guarantees caller
@@ -841,7 +841,7 @@ unsafe impl CallerLayout for nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES {
 }
 
 /// Typed read-only nested pointer field `*const U` (or `*mut U`) inside struct
-/// `S`, statically type-checked by [`nested_in!`](crate::nested_in) (`SVC-2`).
+/// `S`, statically type-checked by [`nested_in!`](crate::nested_in).
 pub struct Field<S, U> {
     extract: fn(&S) -> *const U,
 }
@@ -866,7 +866,7 @@ impl<S, U> Field<S, U> {
 }
 
 /// Typed write-only nested pointer field `*mut U` inside struct `S`, statically
-/// type-checked by [`nested_out!`](crate::nested_out) (`SVC-2`).
+/// type-checked by [`nested_out!`](crate::nested_out).
 pub struct OutField<S, U> {
     extract: fn(&S) -> *mut U,
 }
@@ -892,7 +892,7 @@ impl<S, U> OutField<S, U> {
 
 /// Typed self-delimited security pointer (`PSID` / `PACL` / `PSECURITY_DESCRIPTOR`)
 /// inside struct `S`, statically type-checked by
-/// [`nested_self_delimited!`](crate::nested_self_delimited) (`SVC-2`).
+/// [`nested_self_delimited!`](crate::nested_self_delimited).
 pub struct SelfDelimitedField<S> {
     extract: fn(&S) -> *const u8,
 }
@@ -917,7 +917,7 @@ impl<S> SelfDelimitedField<S> {
 }
 
 /// Declare a compile-time type-checked [`Field<S, U>`] for a `*const U` or
-/// `*mut U` struct field (`SVC-2`).
+/// `*mut U` struct field.
 #[macro_export]
 macro_rules! nested_in {
     ($S:ty, $f:ident : *const $U:ty) => {{
@@ -933,7 +933,7 @@ macro_rules! nested_in {
 }
 
 /// Declare a compile-time type-checked [`OutField<S, U>`] for a `*mut U` struct
-/// field (`SVC-2`).
+/// field.
 #[macro_export]
 macro_rules! nested_out {
     ($S:ty, $f:ident : *mut $U:ty) => {{
@@ -944,7 +944,7 @@ macro_rules! nested_out {
 }
 
 /// Declare a compile-time type-checked [`SelfDelimitedField<S>`] for a
-/// `*mut c_void` / `*const u8` security pointer field (`SVC-2`).
+/// `*mut c_void` / `*const u8` security pointer field.
 #[macro_export]
 macro_rules! nested_self_delimited {
     ($S:ty, $f:ident) => {{
@@ -955,7 +955,7 @@ macro_rules! nested_self_delimited {
 
 /// Pre-declared typed field tokens for standard `nk_ntabi` structures so
 /// `#![deny(unsafe_code)]` service modules can project nested caller pointers
-/// from a [`Captured<T>`] snapshot with zero `unsafe` (`SVC-2`, `SVC-4`).
+/// from a [`Captured<T>`] snapshot with zero `unsafe`.
 pub mod fields {
     use super::{Field, SelfDelimitedField};
 
@@ -987,7 +987,7 @@ pub mod fields {
 
 /// A value `T` captured ONCE from caller memory, retaining the caller's
 /// [`PreviousMode`] so nested pointers embedded inside `T` are projected
-/// directly from this snapshot without a second fetch (`SVC-2`, `SVC-4`, `SVC-5`).
+/// directly from this snapshot without a second fetch.
 pub struct Captured<T> {
     val: T,
 }
@@ -1079,7 +1079,7 @@ impl<T> core::ops::Deref for Captured<T> {
     }
 }
 
-/// A deferred user-mode output pointer bound to its owning process (`SVC-13`).
+/// A deferred user-mode output pointer bound to its owning process.
 ///
 /// Created via [`UserOut::defer`] for asynchronous user-mode completion paths
 /// (such as `NtNotifyChangeKey`); holds an [`ObRef<Process>`] so the target
@@ -1118,10 +1118,10 @@ impl DeferredUserOut<IO_STATUS_BLOCK> {
     }
 }
 
-// ---- Scoped, non-Copy consuming User*<'s> handles (SVC-5, SVC-6, SVC-15) ----
+// ---- Scoped, non-Copy consuming User*<'s> handles----
 
 /// Scoped, non-`Copy`, single-fetch read-only caller pointer tied to a syscall
-/// [`Requestor`] lifetime (`SVC-6`, `SVC-15`).
+/// [`Requestor`] lifetime.
 ///
 /// Every read method consumes `self`, preventing double-fetch TOCTOU bugs at
 /// compile time, and the `'s` borrow of [`Requestor`] prevents the handle from
@@ -1238,7 +1238,7 @@ impl<'s> UserIn<'s, nk_ntabi::alpc::PORT_MESSAGE> {
 }
 
 /// Scoped, non-`Copy` write-only caller pointer tied to a syscall [`Requestor`]
-/// lifetime (`SVC-6`, `SVC-15`).
+/// lifetime.
 pub struct UserOut<'s, T> {
     ptr: *mut T,
     rq: &'s Requestor<'s>,
@@ -1390,7 +1390,7 @@ impl<'s> UserOut<'s, nk_ntabi::alpc::PORT_MESSAGE> {
 }
 
 /// Scoped, non-`Copy` read-write caller pointer tied to a syscall [`Requestor`]
-/// lifetime (`SVC-6`, `SVC-15`).
+/// lifetime.
 ///
 /// Reading consumes `self` and yields `(value, UserOut<'s, T>)` so the caller
 /// slot can be written back without ever being re-read (preventing TOCTOU).
@@ -1594,7 +1594,7 @@ impl<'s> UserSelfDelimited<'s> {
     }
 }
 
-/// Scoped, non-`Copy`, length-bounded read-only caller byte buffer (`SVC-6`, `SVC-15`).
+/// Scoped, non-`Copy`, length-bounded read-only caller byte buffer.
 ///
 /// Every read/capture method consumes `self`, preventing double-fetch TOCTOU.
 pub struct UserInBuf<'s> {
@@ -1720,7 +1720,7 @@ impl<'s> UserInBuf<'s> {
     }
 }
 
-/// Scoped, non-`Copy`, length-bounded write-only caller byte buffer (`SVC-6`, `SVC-15`).
+/// Scoped, non-`Copy`, length-bounded write-only caller byte buffer.
 pub struct UserOutBuf<'s> {
     ptr: *mut u8,
     len: Result<usize, NTSTATUS>,
@@ -1858,7 +1858,7 @@ impl<'s> UserOutBuf<'s> {
     }
 }
 
-/// Scoped, non-`Copy`, length-bounded read-write caller byte buffer (`SVC-6`, `SVC-15`).
+/// Scoped, non-`Copy`, length-bounded read-write caller byte buffer.
 ///
 /// Every read/capture method consumes `self` and returns a write-only
 /// [`UserOutBuf<'s>`], preventing double-fetch TOCTOU on in/out buffers.
@@ -1998,7 +1998,7 @@ impl<'s> UserInOutBuf<'s> {
 }
 
 /// Specification for a header-counted caller buffer whose length is derived
-/// from a single read of `Self::Header` at the syscall boundary (`SVC-5`).
+/// from a single read of `Self::Header` at the syscall boundary.
 pub trait CountedSpec {
     type Header: FromBytes + Copy;
     /// Byte offset from the structure start to the variable trailing payload.
@@ -2086,7 +2086,7 @@ impl CountedSpec for ProcessParamsSpec {
     }
 }
 
-/// Single-fetch header-counted caller input buffer (`SVC-5`).
+/// Single-fetch header-counted caller input buffer.
 ///
 /// The syscall thunk reads `S::Header` ONCE and stores the result inside
 /// `UserCounted`. The service consumes `self` to copy only the trailing payload
@@ -2149,7 +2149,7 @@ impl<'s, S: CountedSpec> UserCounted<'s, S> {
 }
 
 /// Single-fetch header-counted caller in/out buffer (e.g. `NtPrivilegeCheck`'s
-/// `PRIVILEGE_SET`, `SVC-5`).
+/// `PRIVILEGE_SET`).
 pub struct UserCountedInOut<'s, S: CountedSpec> {
     ptr: *mut u8,
     header: Result<Option<(S::Header, usize)>, NTSTATUS>,

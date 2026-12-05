@@ -335,7 +335,7 @@ impl Scm {
         };
         if let Some(f) = cb {
             // SAFETY: file system registered `FlushToLsn` via `CcSetLogHandleForFileEx`;
-            // invoked outside all Cc spinlocks at `PASSIVE_LEVEL` through SEH (`FSCC-4`).
+            // invoked outside all Cc spinlocks at `PASSIVE_LEVEL` through SEH.
             unsafe {
                 seh::call(
                     f as *const () as usize,
@@ -424,7 +424,7 @@ pub unsafe extern "C" fn CcGetDirtyPages(
         matching.reserve(needed - matching.len());
     }
 
-    /// Releases remaining `Scm` references if `PDIRTY_PAGE_ROUTINE` raises (`FSCC-4`).
+    /// Releases remaining `Scm` references if `PDIRTY_PAGE_ROUTINE` raises.
     struct DirtyRefsGuard {
         list: alloc::vec::Vec<*const Scm>,
         next: usize,

@@ -94,7 +94,7 @@ unsafe impl GlobalAlloc for PoolAllocator {
 static ALLOCATOR: PoolAllocator = PoolAllocator;
 
 /// Fallibly allocate an empty `Vec<T>` with capacity for `cap` elements,
-/// returning `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion (`ARCH-3`).
+/// returning `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion.
 pub fn try_vec_with_capacity<T>(
     cap: usize,
 ) -> Result<alloc::vec::Vec<T>, nk_ntabi::status::NTSTATUS> {
@@ -105,7 +105,7 @@ pub fn try_vec_with_capacity<T>(
 }
 
 /// Fallibly allocate a zeroed `Vec<u8>` of `len` bytes, returning
-/// `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion (`ARCH-3`).
+/// `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion.
 pub fn try_zeroed_bytes(len: usize) -> Result<alloc::vec::Vec<u8>, nk_ntabi::status::NTSTATUS> {
     let mut v = try_vec_with_capacity::<u8>(len)?;
     v.resize(len, 0);
@@ -113,7 +113,7 @@ pub fn try_zeroed_bytes(len: usize) -> Result<alloc::vec::Vec<u8>, nk_ntabi::sta
 }
 
 /// Fallibly push `value` onto `vec`, returning `STATUS_INSUFFICIENT_RESOURCES`
-/// instead of aborting on pool exhaustion (`ARCH-3`).
+/// instead of aborting on pool exhaustion.
 pub fn try_push<T>(
     vec: &mut alloc::vec::Vec<T>,
     value: T,
@@ -152,7 +152,7 @@ pub fn try_box<T>(value: T) -> Result<alloc::boxed::Box<T>, nk_ntabi::status::NT
 }
 
 /// Fallibly append `src` onto `vec`, returning `STATUS_INSUFFICIENT_RESOURCES`
-/// instead of aborting on pool exhaustion (`ARCH-3`).
+/// instead of aborting on pool exhaustion.
 #[allow(dead_code)]
 pub fn try_extend_from_slice<T: Copy>(
     vec: &mut alloc::vec::Vec<T>,

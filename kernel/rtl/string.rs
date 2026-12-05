@@ -25,7 +25,7 @@ pub(crate) fn buffer(bytes: usize) -> *mut u8 {
 }
 
 /// A driver's wide string, where it lies, scoped to the lifetime `'a` of the
-/// call that vouches for the underlying buffer (`EXRTL-2`).
+/// call that vouches for the underlying buffer.
 pub(crate) struct Wide<'a> {
     buffer: *const u16,
     /// In units.

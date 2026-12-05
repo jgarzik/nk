@@ -450,7 +450,7 @@ pub unsafe extern "C" fn IoRegisterPlugPlayNotification(
     let own = core::ptr::from_ref::<Registration>(&registration) as usize;
     // Reference `driver` BEFORE publishing `registration` into `REGISTRATIONS`
     // so a concurrent callback/unregistration can never dereference `driver`
-    // before the registration's reference is taken (`PNP-1`).
+    // before the registration's reference is taken.
     // SAFETY: per the contract, `driver` is a live `DRIVER_OBJECT`.
     unsafe { object::reference(driver.cast()) };
     {

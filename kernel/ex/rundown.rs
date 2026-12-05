@@ -619,7 +619,7 @@ pub fn self_test() -> Result<u32, &'static str> {
             return Err("the last release did not wake the thread running the object down");
         }
         stress::ended(before);
-        // Regression (SYNC-1): after waiting out holders, the rundown word must
+        // Regression: after waiting out holders, the rundown word must
         // be reset to plain `rundown::ACTIVE` (`1`), never leaving a dangling
         // stack waiter pointer behind.
         if SHARED.load(Ordering::Acquire) != 1 {

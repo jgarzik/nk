@@ -540,9 +540,9 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
                     } else if ef.data()[0x40010] != 0x22 {
                         Err("CcUnpinRepinnedBcb did not flush second child after first child error")
                     } else {
-                        // Cross-view `CcMapData` -> `CcPinMappedData` (in-place Obcb promotion,
-                        // CC-2) + `CcSetDirtyPinnedData` + `CcUnpinData` + `CcFlushCache`
-                        // (dirty write through alias marked modified before unmap, CC-1).
+                        // Cross-view `CcMapData` -> `CcPinMappedData` (in-place Obcb promotion)
+                        // + `CcSetDirtyPinnedData` + `CcUnpinData` + `CcFlushCache`
+                        // (dirty write through alias marked modified before unmap).
                         let (mok, mut mbcb, mbuf) = map(ef.file, 0x3F_000, 0x2000, MAP_WAIT);
                         if mok != 1 || mbcb == 0 || mbuf == 0 {
                             Err("cross-view CcMapData (Obcb) failed")
@@ -1020,7 +1020,7 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         } else if nkfs::data()[0x90000..0x91000].iter().any(|&b| b != 0) {
             Err("the zeroed page did not reach the file")
         } else {
-            // Uncached sub-sector `CcZeroData` (CC-3): zeroing `[0x80, 0x180)`
+            // Uncached sub-sector `CcZeroData`: zeroing `[0x80, 0x180)`
             // (single partial sector) and `[0x380, 0x480)` (partial head + tail)
             // must read-modify-write sectors without clobbering adjacent bytes.
             match volume.open_extra_file(0x2000) {
@@ -1083,7 +1083,7 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
     };
     verdicts.push(("cc.purge", purge));
 
-    // Shrinking the file refuses when a tail page cannot be purged (IO-5),
+    // Shrinking the file refuses when a tail page cannot be purged,
     // preserving dirty accounting and file size; once unlocked, shrinking takes
     // back what lies beyond, and growing extends the section to a whole mebibyte.
     let sizes = {

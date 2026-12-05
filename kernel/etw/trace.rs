@@ -385,7 +385,7 @@ fn read_logger_string<'s>(
         in_bytes[rel..rel + byte_len].to_vec()
     } else {
         // SAFETY: `byte_len` and `buf_ptr` come from the single captured
-        // `in_bytes` snapshot at `us_off`; `UserMode` reads are probed (`SVC-4`).
+        // `in_bytes` snapshot at `us_off`; `UserMode` reads are probed.
         match unsafe { rq.nested_in_buf(core::ptr::with_exposed_provenance(buf_ptr), byte_len) }
             .capture_bytes(byte_len)
         {
@@ -471,7 +471,7 @@ fn fill_logger_info(session: &TraceSession, out_bytes: &mut [u8], out_base_addr:
 }
 
 /// Verify whether the calling thread is authorized to administer ETW trace
-/// sessions (`SEC-2`): `KernelMode`, `SeSystemProfilePrivilege`, `SeTcbPrivilege`,
+/// sessions: `KernelMode`, `SeSystemProfilePrivilege`, `SeTcbPrivilege`,
 /// `SYSTEM`, or `Administrators` membership.
 fn caller_can_control_etw(rq: &Requestor<'_>) -> bool {
     if !rq.is_user() {
@@ -1293,7 +1293,7 @@ fn handle_send_notification(
                 return Err(STATUS_WMI_INSTANCE_NOT_FOUND);
             };
             // Modifying session provider enables / injecting ETW notifications
-            // requires ETW control privileges or session ownership (SEC-4).
+            // requires ETW control privileges or session ownership.
             if !is_admin && sess.owner_pid != pid_caller {
                 return Err(STATUS_ACCESS_DENIED);
             }
@@ -1579,7 +1579,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
 }
 
 /// Reclaim any ETW consumers, provider registrations, and notification state
-/// owned by an exiting process without allocating on the teardown path (`ARCH-3`).
+/// owned by an exiting process without allocating on the teardown path.
 pub fn on_process_exit(pid: u64) {
     {
         let mut g = TRACE_STATE.lock();
@@ -1717,7 +1717,7 @@ pub(crate) fn trace_event<'s>(
             && ud_count <= 128
             && ud_ptr != 0
             // SAFETY: `ud_count` (+0x54) and `ud_ptr` (+0x58) come from the
-            // single captured `raw` ETW descriptor snapshot (`SVC-4`).
+            // single captured `raw` ETW descriptor snapshot.
             && let Ok(descs) = unsafe {
                 rq.nested_in_buf(core::ptr::with_exposed_provenance(ud_ptr), ud_count * 16)
             }
@@ -1733,7 +1733,7 @@ pub(crate) fn trace_event<'s>(
                     && d_sz > 0
                     && payload.len().saturating_add(d_sz) <= 32768
                     // SAFETY: `d_ptr` and `d_sz` come from the single captured
-                    // `descs` snapshot (`SVC-4`); `UserMode` reads are probed.
+                    // `descs` snapshot; `UserMode` reads are probed.
                     && let Ok(chunk) = unsafe {
                         rq.nested_in_buf(core::ptr::with_exposed_provenance(d_ptr), d_sz)
                     }

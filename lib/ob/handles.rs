@@ -71,7 +71,7 @@ enum Entry<T> {
 /// A handle table's slots, each with its granted access and attributes.
 ///
 /// Closed slots are recycled through an intrusive FIFO free list stored inside
-/// `slots` itself (OB-6): recently closed handles are delayed-reused in FIFO
+/// `slots` itself: recently closed handles are delayed-reused in FIFO
 /// order, `insert`, `close`, and `count` run in O(1), and `close` never allocates.
 #[derive(Debug)]
 pub struct Handles<T> {
@@ -337,7 +337,7 @@ mod tests {
         assert_eq!(handles.insert('b', WRITE, INHERIT), Ok(1));
         assert_eq!(handles.insert('c', READ | WRITE, PLAIN), Ok(2));
         assert_eq!(handles.count(), 3);
-        // Closed slots are recycled in FIFO order (delayed reuse, OB-6):
+        // Closed slots are recycled in FIFO order (delayed reuse):
         // closing 1 then 0 recycles 1 first, then 0, then allocates fresh slot 3.
         assert_eq!(handles.close(1), Ok('b'));
         assert_eq!(handles.close(0), Ok('a'));

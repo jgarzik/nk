@@ -915,7 +915,7 @@ pub(crate) fn allocate_virtual_memory_ex<'s>(
             if kind == MEM_EXTENDED_PARAMETER_ADDRESS_REQUIREMENTS {
                 // SAFETY: `param.Type & 0xFF == MEM_EXTENDED_PARAMETER_ADDRESS_REQUIREMENTS`
                 // selects `param.Value` as `*const MEM_ADDRESS_REQUIREMENTS` from the
-                // single captured `param` snapshot (`SVC-2`, `SVC-4`).
+                // single captured `param` snapshot.
                 let req = unsafe {
                     UserIn::<MEM_ADDRESS_REQUIREMENTS>::new(
                         core::ptr::with_exposed_provenance(param.Value as usize),
@@ -1929,7 +1929,7 @@ pub(crate) fn get_write_watch(
         return Err(STATUS_INVALID_PARAMETER);
     }
     let target = TargetProcess::resolve(rq, process_handle, PROCESS_VM_OPERATION)?;
-    // Single-fetch initial entry capacity already captured by the thunk (`SVC-5`).
+    // Single-fetch initial entry capacity already captured by the thunk.
     let capacity = user_address_array.len_checked()? / size_of::<*mut c_void>();
     let req_base = base_address.addr() as u64;
     let start = page_down(req_base);
@@ -3348,7 +3348,7 @@ pub(crate) fn flush_instruction_cache(
     Ok(STATUS_SUCCESS)
 }
 
-/// `NtManagePartition`: memory partition query/management service (`ARCH-C4`, `SEC-10`).
+/// `NtManagePartition`: memory partition query/management service (`ARCH-C4`).
 ///
 /// Validates non-null partition handles against `PARTITION_TYPE` and enforces
 /// the Windows `MEMORY_PARTITION_INFORMATION_CLASS` range (`0..=13`).

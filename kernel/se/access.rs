@@ -648,7 +648,7 @@ fn nt_access_check_core<'s>(
         if psl.is_null() {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        // Single-fetch length already captured by the thunk (`SVC-5`).
+        // Single-fetch length already captured by the thunk.
         let l = ps.len_checked()? as u32;
         if l < size_of::<PRIVILEGE_SET>() as u32 {
             let _ = psl.write(size_of::<PRIVILEGE_SET>() as u32);

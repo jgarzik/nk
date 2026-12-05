@@ -460,7 +460,7 @@ pub unsafe fn create_process_with_params(
 
 /// Create a user-mode process with optional caller-captured
 /// `RTL_USER_PROCESS_PARAMETERS`, initial `session_id`, explicit
-/// `requestor_mode` for executable file access checks (`SEC-7`), and optional
+/// `requestor_mode` for executable file access checks, and optional
 /// `explicit_token` (installed BEFORE `publish_cid` so `EPROCESS.Token` is
 /// immutable once visible), returning `(process_ref, params_va)`.
 ///
@@ -1211,7 +1211,7 @@ pub unsafe fn mark_process_terminated(
 
 /// Mark the calling user thread's owning process terminated with `exit_status`
 /// and request clean termination of the calling thread at the syscall or trap
-/// boundary (unwinding any active `KeUserModeCallback` frames first, `ARCH-7`).
+/// boundary (unwinding any active `KeUserModeCallback` frames first).
 pub fn request_terminate_current_process(exit_status: NTSTATUS) {
     let me = thread::current();
     // SAFETY: `me` is the running thread.
