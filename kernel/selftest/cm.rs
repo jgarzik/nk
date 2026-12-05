@@ -1604,6 +1604,32 @@ fn table_direct(key: *mut c_void, export: Export) -> Result<(), &'static str> {
         return Err("a subkey entry did not move the entries after it, there and back");
     }
 
+    // An existing 0-byte value queried with `REQUIRED` must not spuriously fail
+    // with `STATUS_OBJECT_NAME_NOT_FOUND` when the caller's uninitialized
+    // `DefaultType` low byte happens to match the value's type.
+    let empty_name: alloc::vec::Vec<u16> = "EmptyBin\0".encode_utf16().collect();
+    let mut empty_buf = [E; 4];
+    empty_buf[0] = 16;
+    if set(key, "EmptyBin", REG_BINARY, &[]) != 0 {
+        return Err("could not store empty binary value");
+    }
+    let empty_required = on_key(
+        export,
+        &[RTL_QUERY_REGISTRY_TABLE {
+            Flags: DIRECT | REQUIRED | TYPECHECK,
+            Name: empty_name.as_ptr().cast_mut(),
+            EntryContext: empty_buf.as_mut_ptr().cast(),
+            DefaultType: (REG_BINARY << 24) | REG_BINARY,
+            DefaultData: core::ptr::without_provenance_mut(0xDEAD_BEEF),
+            DefaultLength: 0xFFFF_FFFF,
+            ..END
+        }],
+    );
+    let _ = delete_named(key, "EmptyBin");
+    if empty_required != 0 {
+        return Err("REQUIRED query failed on existing 0-byte value due to DefaultType low byte");
+    }
+
     // Stored, then deleted.
     if set(key, "Temp", REG_DWORD, &7u32.to_le_bytes()) != 0
         || one(direct(DELETE, temp, target, REG_DWORD)) != (0, 7)
