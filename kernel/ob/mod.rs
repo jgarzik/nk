@@ -1009,9 +1009,12 @@ pub unsafe fn open_by_name_with_state(
             }
         }
         let local_guard = LocalAccessState(created_local.then_some(&raw mut local_state));
+        // Order pure-kernel cleanups before `found` so `Vec` buffers and
+        // `LocalAccessState` drop before `ObRef::drop(found)` (which may
+        // dispatch `IRP_MJ_CLOSE` into a filesystem driver).
         let (st, out_obj, parsed_remaining, parsed_prev) = crate::ke::seh::drop_on_unwind(
-            (found, complete_buf, remaining_buf, local_guard),
-            |(found, complete_buf, remaining_buf, _)| {
+            (complete_buf, remaining_buf, local_guard, found),
+            |(complete_buf, remaining_buf, _, found)| {
                 let mut complete_us = UNICODE_STRING {
                     Length: complete_len,
                     MaximumLength: complete_len,

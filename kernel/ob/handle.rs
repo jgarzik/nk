@@ -191,7 +191,10 @@ unsafe fn close_drained_entries(
                         ty.procedure_guard(closed, &Guard::Nothing),
                     )
                 };
-                state.current = None;
+                // Take BEFORE dropping so an SEH unwind inside `ObRef::drop`
+                // (e.g. `FILE_TYPE`'s `IRP_MJ_CLOSE`) cannot leave `state.current`
+                // populated for `DrainedEntries::drop` to double-dereference.
+                drop(state.current.take());
             }
         },
     );

@@ -35,7 +35,7 @@ MACHINE_ARM64 = 0xAA64
 FH3_MAGIC = 0x19930522
 
 WRAPPER_RE = re.compile(
-    r"^ke::seh::(?:drop_on_unwind|with_undo|system_service)(?!::run(?:$|::))(?:$|::)"
+    r"^ke::seh::(?:drop_on_unwind|with_undo|system_service)(?!::(?:run|undo)(?:$|::))(?:$|::)"
 )
 SINK_RE = re.compile(r"bugcheck|panic|5abort|9unhandled|12unsearchable|fatal")
 DISASM_LINE_RE = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$")

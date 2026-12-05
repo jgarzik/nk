@@ -50,6 +50,9 @@ class UnwindAuditTests(unittest.TestCase):
             ua.WRAPPER_RE.search("ke::seh::drop_on_unwind::run::fsrtl::oplock::check")
         )
         self.assertIsNone(
+            ua.WRAPPER_RE.search("ke::seh::drop_on_unwind::undo::ob::handle::DrainedEntries")
+        )
+        self.assertIsNone(
             ua.WRAPPER_RE.search("ke::seh::with_undo::run::io::driver")
         )
         self.assertIsNone(
