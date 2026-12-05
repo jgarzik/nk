@@ -1455,6 +1455,13 @@ pub(crate) fn guard_leave() {
         // SAFETY: `me` is the live running `Thread` on this CPU.
         let prev = unsafe { (*me).live_guards.fetch_sub(1, Ordering::Relaxed) };
         debug_assert!(prev > 0, "Thread::live_guards underflow");
+        let new_depth = prev.saturating_sub(1);
+        // Clamp `unwind_covered` down to `new_depth` (mirroring
+        // `PerCpu::spin_guard_leave`), so dropping a covered guard early
+        // neither leaves `live < covered` nor lets a subsequent uncovered
+        // guard inherit the old baseline.
+        // SAFETY: `me` is the live running `Thread` on this CPU.
+        unsafe { (*me).unwind_covered.fetch_min(new_depth, Ordering::Relaxed) };
     }
 }
 

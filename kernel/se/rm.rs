@@ -268,11 +268,15 @@ pub extern "C" fn SeUnregisterLogonSessionTerminatedRoutineEx(
 ) -> NTSTATUS {
     let removed = {
         let mut table = LOGON_SESSIONS.lock();
-        table
+        let out = table
             .callbacks
             .iter()
             .position(|s| s.callback == callback.addr() && s.context == context.addr())
-            .map(|pos| table.callbacks.remove(pos))
+            .map(|pos| table.callbacks.remove(pos));
+        if table.callbacks.is_empty() {
+            table.callbacks.shrink_to_fit();
+        }
+        out
     };
     let Some(slot) = removed else {
         return STATUS_NOT_FOUND;

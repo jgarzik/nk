@@ -1103,7 +1103,44 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
     };
     // SAFETY: tear down the temporary test device (`_tdrv_ref` releases `tdrv`).
     unsafe { crate::io::device::IoDeleteDevice(tdev) };
-    unwind_res.map_err(|_| "PoDeleteThermalRequest did not unwind cleanly to caller __try")
+    unwind_res.map_err(|_| "PoDeleteThermalRequest did not unwind cleanly to caller __try")?;
+
+    // Dropping one of multiple covered thread RAII guards inside `drop_on_unwind`
+    // (as `se::rm::delete_logon_session` does between callbacks) must clamp
+    // `Thread::unwind_covered` rather than leaving `live < covered`.
+    static RM_HITS: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn rm_noop(
+        _ctx: *mut c_void,
+        _luid: *mut nk_ntabi::se::LUID,
+    ) -> nk_ntabi::status::NTSTATUS {
+        RM_HITS.fetch_add(1, Ordering::Relaxed);
+        STATUS_SUCCESS
+    }
+    RM_HITS.store(0, Ordering::Relaxed);
+    let cb_ptr = (rm_noop as *const ()).cast_mut().cast();
+    let (mut tag1, mut tag2) = (1u8, 2u8);
+    let ctx1 = (&raw mut tag1).cast();
+    let ctx2 = (&raw mut tag2).cast();
+    let luid = nk_ntabi::se::LUID {
+        LowPart: 0x4E4B_524D,
+        HighPart: 0,
+    };
+    let _ = crate::se::rm::create_logon_session(luid);
+    // SAFETY: `rm_noop` is a valid callback; unregistered immediately below.
+    let reg_ok = unsafe {
+        crate::se::rm::SeRegisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx1) == STATUS_SUCCESS
+            && crate::se::rm::SeRegisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx2)
+                == STATUS_SUCCESS
+            && crate::se::rm::SeMarkLogonSessionForTerminationNotification(&raw const luid)
+                == STATUS_SUCCESS
+    };
+    let del_st = crate::se::rm::delete_logon_session(luid);
+    let _ = crate::se::rm::SeUnregisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx1);
+    let _ = crate::se::rm::SeUnregisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx2);
+    if !reg_ok || del_st != STATUS_SUCCESS || RM_HITS.load(Ordering::Relaxed) != 2 {
+        return Err("delete_logon_session with 2 callbacks did not invoke both cleanly");
+    }
+    Ok(())
 }
 
 fn run(r: &mut Report, _: &BootInfo) {

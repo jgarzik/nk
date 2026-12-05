@@ -330,7 +330,7 @@ struct CallDpcSync {
 /// processors. Lives on the initiator's stack until every CPU has signaled
 /// done AND returned from the driver routine.
 struct GenericCallState {
-    routine: KDEFERRED_ROUTINE,
+    routine: DriverFn<KDEFERRED_ROUTINE>,
     context: *mut c_void,
     done: core::sync::atomic::AtomicUsize,
     exited: core::sync::atomic::AtomicUsize,
@@ -379,13 +379,16 @@ unsafe extern "C" fn generic_call_trampoline(
 ) {
     // SAFETY: per the contract.
     let state = unsafe { &*context.cast::<GenericCallState>() };
-    // SAFETY: calling the driver's DPC routine at DISPATCH_LEVEL.
+    // SAFETY: calling the driver's DPC routine at DISPATCH_LEVEL through SEH.
     unsafe {
-        (state.routine)(
-            dpc,
-            state.context,
-            (&raw const state.done).cast_mut().cast(),
-            (&raw const state.sync).cast_mut().cast(),
+        let _ = state.routine.call(
+            (
+                dpc,
+                state.context,
+                (&raw const state.done).cast_mut().cast(),
+                (&raw const state.sync).cast_mut().cast(),
+            ),
+            &Guard::Nothing,
         );
     }
     state.exited.fetch_sub(1, Ordering::AcqRel);
@@ -413,7 +416,7 @@ pub unsafe extern "C" fn KeGenericCallDpc(
     }
     let active = super::smp::online_count();
     let state = GenericCallState {
-        routine,
+        routine: DriverFn::some(routine),
         context,
         done: core::sync::atomic::AtomicUsize::new(active),
         exited: core::sync::atomic::AtomicUsize::new(active),

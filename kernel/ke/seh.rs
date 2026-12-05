@@ -349,7 +349,7 @@ fn with_guard_accounting(routine: usize, guard: &Guard, invoke: impl FnOnce() ->
             }
             let _ = super::thread::swap_unwind_covered(live);
             let r = invoke();
-            super::thread::swap_unwind_covered(prev_thread);
+            super::thread::swap_unwind_covered(prev_thread.min(super::thread::live_guards()));
             r
         }
         Guard::Base(_) => {
@@ -362,7 +362,7 @@ fn with_guard_accounting(routine: usize, guard: &Guard, invoke: impl FnOnce() ->
                 )
             });
             let r = invoke();
-            super::thread::swap_unwind_covered(prev_thread);
+            super::thread::swap_unwind_covered(prev_thread.min(super::thread::live_guards()));
             if let Some((enter_cpu, prev)) = prev_spin
                 && super::irql::current() >= super::irql::DISPATCH_LEVEL
             {
@@ -619,8 +619,10 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         // SAFETY: `ctx` points to `slot` on `drop_on_unwind`'s stack frame and
         // SEH is unwinding past it so normal-return drop will never run.
         let slot = unsafe { &mut *ctx.cast::<Slot<G, F, R>>() };
-        // Restore per-CPU `nk_spin_covered` BEFORE dropping `guards` so it runs
-        // while still pinned at `>= DISPATCH_LEVEL` on the entering CPU.
+        // Restore both `nk_spin_covered` (while still pinned at `>= DISPATCH_LEVEL`
+        // on the entering CPU) and `Thread::unwind_covered` BEFORE dropping
+        // `guards`, so a `Drop` impl invoking a driver cannot run with an
+        // elevated coverage baseline covering un-dropped sibling guards.
         if let Some((enter_cpu, prev)) = slot.prev_spin_covered
             && super::irql::current() >= super::irql::DISPATCH_LEVEL
         {
@@ -629,6 +631,9 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
                 cpu.swap_spin_guard_covered(prev.min(cpu.spin_guard_depth()));
             }
         }
+        super::thread::swap_unwind_covered(
+            slot.prev_thread_covered.min(super::thread::live_guards()),
+        );
         // SAFETY: `guards` is initialized and dropped at most once.
         unsafe { core::mem::ManuallyDrop::drop(&mut slot.guards) };
         let after_thread = super::thread::live_guards();
@@ -651,7 +656,6 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
                 }
             }
         }
-        super::thread::swap_unwind_covered(slot.prev_thread_covered);
     }
     extern "C" fn run<G, F: FnOnce(&mut G) -> R, R>(slot: &mut Slot<G, F, R>) {
         if let Some(work) = slot.work.take() {
@@ -703,10 +707,22 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
     } else {
         0
     };
+    // Restore both coverage baselines BEFORE dropping `slot.guards` (the
+    // `Guard::Undo` frame has already popped on normal return) so a `Drop`
+    // impl that calls into a driver cannot observe stale coverage for
+    // un-dropped sibling guards.
+    super::thread::swap_unwind_covered(slot.prev_thread_covered.min(before_thread));
+    if let Some((enter_cpu, prev_spin)) = slot.prev_spin_covered
+        && super::irql::current() >= super::irql::DISPATCH_LEVEL
+    {
+        let cpu = crate::arch::percpu();
+        if core::ptr::from_ref(cpu).addr() == enter_cpu {
+            cpu.swap_spin_guard_covered(prev_spin.min(before_spin));
+        }
+    }
     // SAFETY: `call` returned normally so `undo` did not run.
     unsafe { core::mem::ManuallyDrop::drop(&mut slot.guards) };
     let after_thread = super::thread::live_guards();
-    super::thread::swap_unwind_covered(slot.prev_thread_covered);
     let uncovered_thread = slot.entry_live.saturating_sub(slot.prev_thread_covered);
     let dropped_thread = before_thread.saturating_sub(after_thread);
     if uncovered_thread > 0
@@ -724,7 +740,6 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         let cpu = crate::arch::percpu();
         if core::ptr::from_ref(cpu).addr() == enter_cpu {
             let after_spin = cpu.spin_guard_depth();
-            cpu.swap_spin_guard_covered(prev_spin.min(after_spin));
             let uncovered_spin = slot.entry_spin_live.saturating_sub(prev_spin);
             let dropped_spin = before_spin.saturating_sub(after_spin);
             if uncovered_spin > 0 && dropped_spin < uncovered_spin && after_spin > prev_spin {
@@ -819,10 +834,10 @@ pub unsafe extern "C" fn guard_handler(
             thread_guards,
         }) if unwinding => {
             let prev = super::thread::unwind_covered();
+            let expected = prev.saturating_sub(*thread_guards);
+            super::thread::swap_unwind_covered(expected.min(super::thread::live_guards()));
             // SAFETY: what the caller asked to have done in this case.
             unsafe { undo(*context) };
-            let expected = prev.saturating_sub(*thread_guards);
-            super::thread::swap_unwind_covered(expected);
             assert_no_uncovered_guards("seh::guard_handler(Guard::UndoGuards)", frame);
         }
         Some(Guard::Base(how)) if !unwinding => {
