@@ -5953,10 +5953,10 @@ nk_harden_ss_end:
                 // Verify UserMode ALPC handle transfer always reports the real
                 // kernel object type even when the sender writes a forged
                 // `ALPC_HANDLE_ATTR.ObjectType`.
-                with_attached_proc(b"h-alpc12.exe", |_proc| -> Result<(), &'static str> {
+                with_attached_proc(b"h-alpch.exe", |_proc| -> Result<(), &'static str> {
                     let ubuf = alloc_user_buf(4096)?;
                     #[repr(C)]
-                    struct Alpc12Scratch {
+                    struct AlpcHandleTypeScratch {
                         srv_h: nk_ntabi::ob::Handle,
                         cli_h: nk_ntabi::ob::Handle,
                         comm_h: nk_ntabi::ob::Handle,
@@ -5976,7 +5976,7 @@ nk_harden_ss_end:
                         to: i64,
                         name: [u16; 32],
                     }
-                    let sc = ubuf.cast::<Alpc12Scratch>();
+                    let sc = ubuf.cast::<AlpcHandleTypeScratch>();
                     let pname: Vec<u16> = "\\NkAlpcObjTypeTest".encode_utf16().collect();
                     // SAFETY: `ubuf` is mapped writable user memory in the attached process.
                     let step_res: Result<u32, &'static str> = unsafe {

@@ -31,7 +31,10 @@ pub const PAGE_SIZE: usize = 4096;
 pub const FILE_TYPE_LOG_NEW: u32 = 6;
 /// Size of the fixed `HvLE` entry header.
 pub const HVLE_HEADER: usize = 40;
-/// Maximum permitted hive image size (base block + bins) during log replay.
+/// Intentional NK kernel-pool hardening ceiling on hive image size (base block
+/// and bins) during `HvLE` log replay (64 MiB). Hive images or replay growth
+/// beyond this limit are rejected with [`LogError::Corrupt`] rather than
+/// attempting unbounded kernel-pool allocations from untrusted on-disk metadata.
 pub const MAX_HIVE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Why log construction or replay failed.

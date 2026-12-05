@@ -1086,8 +1086,8 @@ pub unsafe extern "C" fn KeUserModeCallback(
 
 /// Unlink the innermost active [`CallbackFrame`] on `me` with interrupts
 /// disabled (`cli`) and restore the suspended outer kernel frame's thread
-/// state (`CALLBACK_NESTING_LEVEL`, `callback_frame`, `callback_rsp0`,
-/// `TRAP_FRAME`, `active_ef`, `previous_mode`).
+/// state (`CALLBACK_NESTING_LEVEL`, `callback_frame`, `TRAP_FRAME`,
+/// `active_ef`, `previous_mode`).
 ///
 /// Leaves interrupts disabled so the caller can return disposition `2` to
 /// `nk_syscall_entry` / `nk_trap_common`, which jumps to `nk_callback_return`

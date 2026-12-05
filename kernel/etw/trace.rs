@@ -84,9 +84,15 @@ unsafe impl object::TypedBody for EtwRegObject {
 unsafe impl object::SafeBody for EtwRegObject {}
 
 /// Body of an `ETW_CONSUMER_TYPE` kernel object backing `RealTimeConnectHandle`.
-#[repr(C)]
 struct EtwConsumerObject {
     consumer_id: u64,
+    owner_pid: u64,
+    /// Shared per-consumer delivery gate (`false` = connected, `true` =
+    /// disconnected). Stored on both the OB object and `RealtimeConsumer` so
+    /// `handle_realtime_disconnect` and `delete_etw_consumer` always wait out
+    /// any in-flight `deliver_to_consumer` even if another path already
+    /// removed the consumer from `TRACE_STATE.consumers`.
+    delivery: Arc<PushLock<bool>>,
 }
 
 // SAFETY: `ETW_CONSUMER_TYPE` bodies are `EtwConsumerObject` initialized before publication.
@@ -94,7 +100,9 @@ unsafe impl object::TypedBody for EtwConsumerObject {
     const TYPE: &'static object::ObjectType = &object::ETW_CONSUMER_TYPE;
 }
 
-// SAFETY: `EtwConsumerObject` contains a single immutable `u64` written once at creation.
+// SAFETY: `EtwConsumerObject` holds an immutable `u64` and a `Sync`
+// `Arc<PushLock<bool>>` initialized once before publication and dropped in
+// `delete_etw_consumer` only after the last reference is gone.
 unsafe impl object::SafeBody for EtwConsumerObject {}
 
 #[allow(dead_code)]
@@ -257,8 +265,14 @@ unsafe extern "C" fn delete_etw_reg(obj: *mut c_void) {
 /// # Safety
 /// `obj` is a live `ETW_CONSUMER_TYPE` object body being deleted by the object manager.
 unsafe extern "C" fn delete_etw_consumer(obj: *mut c_void) {
-    // SAFETY: `obj` is a live `ETW_CONSUMER_TYPE` body being torn down.
-    let consumer_id = unsafe { (*obj.cast::<EtwConsumerObject>()).consumer_id };
+    // SAFETY: `obj` is a live `ETW_CONSUMER_TYPE` body whose last reference
+    // just dropped; move its fields out so `delivery` (`Arc<PushLock<bool>>`)
+    // is dropped cleanly after draining completes.
+    let EtwConsumerObject {
+        consumer_id,
+        owner_pid: _,
+        delivery,
+    } = unsafe { obj.cast::<EtwConsumerObject>().read() };
     let (removed, wake) = {
         let mut g = TRACE_STATE.lock();
         if let Some(pos) = g
@@ -279,7 +293,11 @@ unsafe extern "C" fn delete_etw_consumer(obj: *mut c_void) {
     if let Some(c) = removed {
         c.drain_and_disconnect();
         drop(c);
+    } else {
+        let mut disconnected = delivery.lock();
+        *disconnected = true;
     }
+    drop(delivery);
     if let Some(ev) = wake {
         signal_events(alloc::vec![ev]);
     }
@@ -774,7 +792,15 @@ fn handle_realtime_connect(
     }
 
     let consumer_id = NEXT_CONSUMER_ID.fetch_add(1, Ordering::Relaxed);
-    let Some(obj_ref) = object::create_typed(EtwConsumerObject { consumer_id }) else {
+    let delivery = Arc::new(PushLock::ranked(
+        crate::ex::pushlock::PassiveRank::EtwDelivery,
+        false,
+    ));
+    let Some(obj_ref) = object::create_typed(EtwConsumerObject {
+        consumer_id,
+        owner_pid: pid,
+        delivery: Arc::clone(&delivery),
+    }) else {
         drop((disconnect_event, data_available_event));
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
@@ -816,10 +842,6 @@ fn handle_realtime_connect(
     let proc_ptr = crate::ps::process::PsGetCurrentProcess();
     // SAFETY: current process is live; take a counted `ObRef<Process>`.
     let proc_ref = unsafe { ObRef::new_typed(proc_ptr) };
-    let delivery = Arc::new(PushLock::ranked(
-        crate::ex::pushlock::PassiveRank::EtwDelivery,
-        false,
-    ));
     let insert_res = {
         let mut g = TRACE_STATE.lock();
         if let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) {
@@ -893,10 +915,13 @@ fn handle_realtime_disconnect(
         rq.handle_mode(),
     )?;
     let consumer_id = obj.consumer_id;
+    let owner_pid = obj.owner_pid;
+    let delivery = Arc::clone(&obj.delivery);
     drop(obj);
 
     let caller_pid = crate::ps::process::PsGetCurrentProcessId() as u64;
     let is_user = rq.is_user();
+    let authorized = !is_user || owner_pid == caller_pid;
     let (dropped, to_signal): (Vec<RealtimeConsumer>, Vec<ObRef<KEVENT>>) = {
         let mut g = TRACE_STATE.lock();
         let mut removed = Vec::new();
@@ -922,10 +947,17 @@ fn handle_realtime_disconnect(
     };
     // Drain any in-flight delivery to the disconnected consumer(s) outside
     // `TRACE_STATE` before returning to user space or signaling disconnect.
+    // Also synchronize on `delivery` directly (when authorized) in case
+    // `ETW_STOP_LOGGER` or `delete_etw_consumer` already removed the consumer
+    // from `g.consumers` while a delivery is still finishing.
     for c in &dropped {
         c.drain_and_disconnect();
     }
     drop(dropped);
+    if authorized {
+        let mut disconnected = delivery.lock();
+        *disconnected = true;
+    }
     if !to_signal.is_empty() {
         signal_events(to_signal);
     }

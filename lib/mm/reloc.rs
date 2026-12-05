@@ -14,8 +14,10 @@ const REL_ABSOLUTE: u16 = 0;
 const REL_HIGHLOW: u16 = 3;
 const REL_DIR64: u16 = 10;
 
-/// Hard ceiling on `.reloc` directory bytes snapshotted into kernel pool
-/// for a single `SEC_IMAGE` section (16 MiB).
+/// Intentional NK kernel-pool hardening ceiling on `.reloc` directory bytes
+/// snapshotted into kernel pool for a single `SEC_IMAGE` section (16 MiB).
+/// Larger relocation directories are rejected so a crafted PE image cannot
+/// exhaust kernel pool on section creation.
 pub const MAX_RELOC_BYTES: u32 = 16 * 1024 * 1024;
 
 /// Validate a PE `DIR_BASERELOC` `(rva, size)` against `image_size` and the
