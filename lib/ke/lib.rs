@@ -204,7 +204,7 @@ impl Held {
     }
 }
 
-/// LIFO stack of raised-IRQL guard tokens (`KE-9`, `ARCH-15`).
+/// LIFO stack of raised-IRQL guard tokens.
 ///
 /// Each `ke::irql::Raised` guard pushes a unique non-zero token paired with
 /// the IRQL it raised from, and pops that token on drop. Dropping two guards

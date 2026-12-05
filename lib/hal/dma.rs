@@ -168,6 +168,193 @@ impl Runs {
     }
 }
 
+use alloc::collections::VecDeque;
+
+/// Monotonic lease token for an active DMA adapter channel owner, paired with
+/// the channel's `release_epoch` observed when the lease was granted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelLease {
+    pub id: u64,
+    pub release_epoch: u64,
+}
+
+/// Disposition returned by [`ChannelQueue::on_alloc_failed`] when a queued
+/// waiter could not allocate map registers outside the channel lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocFailDisposition<W> {
+    /// Resources were released while the allocation was in flight; keep the
+    /// channel lease and retry allocation immediately with the refreshed lease.
+    Retry(ChannelLease, W),
+    /// No release raced with the failed allocation; the waiter has been parked
+    /// at the head of the queue on an idle channel (or the lease was already
+    /// superseded) and a subsequent release will wake it.
+    Parked,
+}
+
+/// Pure DMA adapter channel ownership and waiter-queue state machine.
+///
+/// Coordinates `AllocateAdapterChannel`, `FreeAdapterChannel`,
+/// `FreeMapRegisters`, and `run_channel_waiter` across the lock-drop window
+/// where map registers are allocated outside the channel spinlock.
+pub struct ChannelQueue<W> {
+    busy: bool,
+    lease_id: u64,
+    next_lease_id: u64,
+    release_epoch: u64,
+    waiters: VecDeque<W>,
+}
+
+impl<W> Default for ChannelQueue<W> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<W> ChannelQueue<W> {
+    /// Empty, idle channel queue.
+    pub const fn new() -> Self {
+        Self {
+            busy: false,
+            lease_id: 0,
+            next_lease_id: 1,
+            release_epoch: 0,
+            waiters: VecDeque::new(),
+        }
+    }
+
+    /// True if a caller currently owns the channel lease.
+    pub const fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    /// Active lease id (`0` when idle).
+    pub const fn lease_id(&self) -> u64 {
+        self.lease_id
+    }
+
+    /// Waiters currently parked behind the active owner (or waiting for
+    /// map-register availability).
+    pub fn waiters_mut(&mut self) -> &mut VecDeque<W> {
+        &mut self.waiters
+    }
+
+    /// Fallibly enqueue `waiter` at the back of the queue.
+    ///
+    /// While `self.busy` is true, reserves an extra spare slot so that if the
+    /// active lease holder's out-of-lock map-register allocation fails and
+    /// [`Self::on_alloc_failed`] re-queues it at the front under the channel
+    /// spinlock, `push_front` never allocates.
+    pub fn try_push_waiter(
+        &mut self,
+        waiter: W,
+    ) -> Result<(), alloc::collections::TryReserveError> {
+        let need = if self.busy { 2 } else { 1 };
+        self.waiters.try_reserve(need)?;
+        self.waiters.push_back(waiter);
+        Ok(())
+    }
+
+    /// True if no waiters are queued.
+    pub fn is_empty(&self) -> bool {
+        self.waiters.is_empty()
+    }
+
+    /// Claim a fresh channel ownership lease.
+    pub fn claim_lease(&mut self) -> ChannelLease {
+        self.busy = true;
+        let id = self.next_lease_id;
+        self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
+        self.lease_id = id;
+        ChannelLease {
+            id,
+            release_epoch: self.release_epoch,
+        }
+    }
+
+    /// Release `lease_id` if still active and hand the channel to the next
+    /// queued waiter, or mark the channel idle.
+    pub fn release_lease(&mut self, lease_id: u64) -> Option<(W, ChannelLease)> {
+        if !self.busy || self.lease_id != lease_id {
+            return None;
+        }
+        if let Some(w) = self.waiters.pop_front() {
+            let next = self.claim_lease();
+            Some((w, next))
+        } else {
+            self.busy = false;
+            self.lease_id = 0;
+            None
+        }
+    }
+
+    /// Clear all queued waiters and mark the channel idle (used on adapter teardown).
+    pub fn reset(&mut self) {
+        self.busy = false;
+        self.lease_id = 0;
+        self.waiters.clear();
+    }
+
+    /// Settle a failed map-register allocation for `lease` on `waiter`.
+    ///
+    /// If resources were released while `registers()` ran outside the channel
+    /// lock (either on this channel via `on_resources_released` or globally via
+    /// `external_released`), returns [`AllocFailDisposition::Retry`] so the
+    /// caller retries immediately instead of stranding `waiter` on an idle
+    /// channel.
+    pub fn on_alloc_failed(
+        &mut self,
+        lease: ChannelLease,
+        waiter: W,
+        external_released: bool,
+    ) -> AllocFailDisposition<W> {
+        if self.lease_id != lease.id {
+            return AllocFailDisposition::Parked;
+        }
+        if self.release_epoch != lease.release_epoch || external_released {
+            return AllocFailDisposition::Retry(
+                ChannelLease {
+                    id: lease.id,
+                    release_epoch: self.release_epoch,
+                },
+                waiter,
+            );
+        }
+        self.waiters.push_front(waiter);
+        self.busy = false;
+        self.lease_id = 0;
+        AllocFailDisposition::Parked
+    }
+
+    /// Record that map registers were released; if the channel is idle, pop
+    /// the head waiter and grant it a fresh lease to retry immediately.
+    pub fn on_resources_released(&mut self) -> Option<(W, ChannelLease)> {
+        self.release_epoch = self.release_epoch.wrapping_add(1);
+        if !self.busy {
+            self.waiters.pop_front().map(|w| {
+                let lease = self.claim_lease();
+                (w, lease)
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Handle `FreeAdapterChannel` / `FreeAdapterObject(DEALLOCATE_OBJECT)`:
+    /// advance `release_epoch` and grant the channel to the next queued waiter
+    /// if any, or mark it idle.
+    pub fn free_channel(&mut self) -> Option<(W, ChannelLease)> {
+        self.release_epoch = self.release_epoch.wrapping_add(1);
+        if let Some(w) = self.waiters.pop_front() {
+            let lease = self.claim_lease();
+            Some((w, lease))
+        } else {
+            self.busy = false;
+            self.lease_id = 0;
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,6 +551,91 @@ mod tests {
         assert_eq!(
             join(&[(u64::MAX - 1, 2, false), (0, 1, false)]),
             [(u64::MAX - 1, 2), (0, 1)]
+        );
+    }
+
+    #[test]
+    fn queued_waiter_retries_when_registers_released_during_failed_alloc() {
+        let mut q: ChannelQueue<u32> = ChannelQueue::new();
+        // Request 1 claims the channel; Request 2 queues behind it.
+        let lease1 = q.claim_lease();
+        q.waiters_mut().push_back(2);
+
+        // Request 1 finishes -> Request 2 pops and takes lease2 (channel busy).
+        let (req2, lease2) = q.release_lease(lease1.id).expect("req2 popped");
+        assert_eq!(req2, 2);
+        assert!(q.is_busy());
+
+        // While Request 2's map-register allocation fails outside the lock, a
+        // concurrent FreeMapRegisters replenishes registers while busy == true.
+        assert!(q.on_resources_released().is_none());
+
+        // When Request 2 reacquires the lock and reports allocation failure, it
+        // must retry instead of parking stranded on an idle channel.
+        match q.on_alloc_failed(lease2, req2, false) {
+            AllocFailDisposition::Retry(refreshed, returned_req) => {
+                assert_eq!(returned_req, 2);
+                assert_eq!(refreshed.id, lease2.id);
+                assert_ne!(refreshed.release_epoch, lease2.release_epoch);
+                assert!(q.is_busy());
+                // A second failure with a global/external bounce-frame release
+                // also retries immediately.
+                match q.on_alloc_failed(refreshed, returned_req, true) {
+                    AllocFailDisposition::Retry(refreshed2, r2) => {
+                        assert_eq!(r2, 2);
+                        // Without any concurrent release, the waiter parks on an
+                        // idle channel and the next FreeMapRegisters wakes it.
+                        assert_eq!(
+                            q.on_alloc_failed(refreshed2, r2, false),
+                            AllocFailDisposition::Parked
+                        );
+                        assert!(!q.is_busy());
+                        let (woken, lease3) =
+                            q.on_resources_released().expect("parked waiter woken");
+                        assert_eq!(woken, 2);
+                        assert!(q.is_busy());
+                        assert!(q.release_lease(lease3.id).is_none());
+                        assert!(!q.is_busy());
+                    }
+                    AllocFailDisposition::Parked => {
+                        panic!("waiter parked despite external bounce-frame release");
+                    }
+                }
+            }
+            AllocFailDisposition::Parked => {
+                panic!("waiter was parked on an idle channel after concurrent FreeMapRegisters");
+            }
+        }
+    }
+
+    #[test]
+    fn on_alloc_failed_never_reallocates_when_waiters_fill_queue() {
+        let mut q: ChannelQueue<u32> = ChannelQueue::new();
+        let lease1 = q.claim_lease();
+        q.try_push_waiter(2).unwrap();
+        let (req2, lease2) = q.release_lease(lease1.id).expect("req2 popped");
+        assert!(q.is_busy());
+        // Push enough new waiters while `req2` is running outside the lock to
+        // hit the VecDeque's current capacity boundary.
+        let initial_cap = q.waiters_mut().capacity().max(4);
+        for id in 3..(3 + initial_cap as u32) {
+            q.try_push_waiter(id).unwrap();
+            assert!(
+                q.waiters_mut().capacity() > q.waiters_mut().len(),
+                "queue left no spare slot for active lease holder's on_alloc_failed (len={}, cap={})",
+                q.waiters_mut().len(),
+                q.waiters_mut().capacity(),
+            );
+        }
+        let cap_before = q.waiters_mut().capacity();
+        assert_eq!(
+            q.on_alloc_failed(lease2, req2, false),
+            AllocFailDisposition::Parked
+        );
+        assert_eq!(
+            q.waiters_mut().capacity(),
+            cap_before,
+            "on_alloc_failed allocated under channel lock"
         );
     }
 }

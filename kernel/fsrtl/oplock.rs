@@ -162,7 +162,7 @@ unsafe fn deref_procs(procs: Vec<*mut u8>) {
 struct OplockGlobal {
     /// Live `OplockObject` pointers so IRP cancel routines and `OPLOCK`
     /// lookups can validate that a pointer came from `get_or_create_object`
-    /// without dereferencing a freed or foreign `OplockObject` (`FSCC-7`).
+    /// without dereferencing a freed or foreign `OplockObject`.
     objects: BTreeSet<usize>,
 }
 
@@ -228,7 +228,7 @@ unsafe fn mark_pending_and_arm_cancel(irp: *mut IRP) -> bool {
 /// # Safety
 /// Every IRP in `completions` has already had its cancel routine cleared and is
 /// exclusively owned by the caller.
-/// Dereferences pruned holder `EPROCESS` pointers on normal return or SEH unwind (`FSCC-4`).
+/// Dereferences pruned holder `EPROCESS` pointers on normal return or SEH unwind.
 struct ProcDerefGuard(Vec<*mut u8>);
 
 impl Drop for ProcDerefGuard {
@@ -243,7 +243,7 @@ impl Drop for ProcDerefGuard {
 
 /// Unlinks a stack `Waiter::Sync` entry from `obj.waiters` (or waits if another
 /// thread already drained it) so an SEH unwind never leaves a dangling stack
-/// `KEVENT` pointer on `obj.waiters` (`FSCC-4`).
+/// `KEVENT` pointer on `obj.waiters`.
 struct SyncWaiterGuard {
     oplock: *mut *mut c_void,
     event: *mut KEVENT,
@@ -495,7 +495,7 @@ unsafe extern "C" fn cancel_oplock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
                 (*irp_ptr).IoStatus.Information = 0;
                 if let Some((context, completion)) = cancelled_async {
                     // Invoke the filesystem's `OplockWaitCompleteRoutine` so it cleans
-                    // up its `IRP_CONTEXT` allocated in `PostIrpRoutine` (`FSRTL-1`).
+                    // up its `IRP_CONTEXT` allocated in `PostIrpRoutine`.
                     seh::call(
                         completion as *const () as usize,
                         [context.addr(), irp_ptr.addr(), 0, 0],
@@ -627,7 +627,7 @@ unsafe fn get_or_create_object<'a>(
 }
 
 /// Read an existing `OplockObject` if `*oplock` is non-null, validating it is
-/// currently registered in `g.objects` (`FSCC-7`).
+/// currently registered in `g.objects`.
 ///
 /// # Safety
 /// Caller holds `OPLOCK_LOCK` and `oplock` points to a valid `OPLOCK` field.
@@ -1226,7 +1226,7 @@ unsafe fn check_or_break_impl(
                 WaitAction::WaitAsync => {
                     // Invoke caller's `PostIrpRoutine` before pending (WDK contract).
                     if !post_irp_routine.is_null() {
-                        // SAFETY: invoking caller's `POPLOCK_FS_PREPOST_IRP` through SEH (`FSCC-4`).
+                        // SAFETY: invoking caller's `POPLOCK_FS_PREPOST_IRP` through SEH.
                         unsafe {
                             seh::call(
                                 post_irp_routine.addr(),
@@ -1255,7 +1255,7 @@ unsafe fn check_or_break_impl(
                                 false
                             } else {
                                 // Already cancelled after `post_fn` ran; invoke `comp_fn`
-                                // with `STATUS_CANCELLED` so the caller frees its context (`FSRTL-1`).
+                                // with `STATUS_CANCELLED` so the caller frees its context.
                                 drop(g);
                                 // SAFETY: `irp_ptr` was cancelled before being armed; mark pending
                                 // and invoke `comp_fn` per WDK `STATUS_PENDING` contract.
@@ -1280,7 +1280,7 @@ unsafe fn check_or_break_impl(
                     };
                     if immediate_complete {
                         // SAFETY: mark pending so caller's `STATUS_PENDING` contract holds,
-                        // then invoke `comp_fn` through SEH (`FSCC-4`).
+                        // then invoke `comp_fn` through SEH.
                         unsafe {
                             let loc = (*irp_ptr).CurrentStackLocation;
                             if !loc.is_null() {
@@ -1308,7 +1308,7 @@ unsafe fn check_or_break_impl(
                         };
                         if st == STATUS_TIMEOUT && !notify_routine.is_null() {
                             // SAFETY: invoking caller's interim-timeout notification callback
-                            // through SEH (`FSCC-4`); `sync_guard` unlinks `sync_event` on unwind.
+                            // through SEH; `sync_guard` unlinks `sync_event` on unwind.
                             let _ = unsafe {
                                 seh::call(
                                     notify_routine.addr(),

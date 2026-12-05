@@ -1,124 +1,117 @@
 # Unsafe code rules
 
-These rules govern every `unsafe` block, `unsafe fn`, `unsafe trait`, and safe
-abstraction in NK.
+Twelve invariants governing every `unsafe` block, `unsafe fn`, `unsafe trait`,
+`unsafe impl`, and safe abstraction in NK. Each rule names its enforcer and
+points to the design document that holds the mechanism.
 
-1. **Safe means sound.** A safe function or method must not be able to cause
-   undefined behaviour for any arguments a safe caller can construct.
-   - A safe function takes a raw pointer or integer address only as a key
-     (compared, stored, looked up) or after verifying it against a table the
-     kernel owns. Any function that dereferences, frees, or turns an
-     unverified raw pointer into a reference (`&'a T` / `&'a mut T`) is
-     `unsafe fn`.
-   - Types with an `unsafe` constructor document `# Invariants`, keep their
-     fields private, and preserve those invariants across every safe method
-     (including `Clone`/`Copy` and factory methods).
-   - Never free an allocation behind a live `&T` parameter (`dereferenceable`
-     aliasing UB); take a raw pointer or an owning value (`self`) and end all
-     borrows before freeing.
+1. **Safe is sound.** No safe function, method, or trait implementation can
+   cause undefined behaviour for any arguments a safe caller can construct. A raw
+   pointer, integer address, or `usize` in a safe signature is an opaque key
+   (compared, stored, or verified against an NK-owned table), never
+   dereferenced, freed, or turned into a reference. Never free an allocation
+   behind a live `&T` (`dereferenceable` aliasing UB); take a raw pointer or
+   consume `self` and end all borrows before freeing.
+   - *Enforcer:* `tools/unsafe_audit_gate.py` S1 detector (all visibilities,
+     forwarding, `usize`-to-pointer casts, safe `extern "C"` with pointer
+     parameters).
 
-2. **Discharge at the edge.** Obligations are discharged once at the boundary
-   and carried inward by types:
-   - **System-call boundary (`kernel/svc`):** `register_services!` is the
-     single entry where raw C ABI arguments become scoped, non-`Copy`
-     `UserIn<'s, T>`, `UserOut<'s, T>`, `UserInOut<'s, T>`, `User*Buf<'s>`,
-     `UserCounted<'s, T>`, `UserSelfDelimited<'s>`, `UserVa`, or `Unsupported`
-     handles bound to a single-minted `Requestor<'s>` (`PreviousMode`). Values
-     crossing the boundary implement `nk_ntabi::Pod` (`FromBytes`/`IntoBytes`:
-     all bit patterns valid, no uninitialised padding). Nested pointers are
-     projected from captured snapshots via typed `Field` / `Counted` tokens,
-     never re-read from caller memory. Deferred writes use `DeferredUserOut<T>`.
-     NK-internal code calls interior functions, never `svc::nt::*` / `svc::zw::*`.
-   - **Object manager (`kernel/ob`):** Concrete types are never erased to
-     `*mut u8` / `*mut c_void` once known. `ObRef<T>` is `Send + Sync` when
-     `T: TypedBody`; `SafeBody: Send + Sync` gates `Deref<Target = T>`.
-     NK-private object types are registered via `Kind<T>` (tying `T` to its
-     destructor and refusing driver `ObCreateObject`) and constructed via
-     `create_typed_with` so uninitialised bodies are never published. Handle
-     lookups carry rights in `Granted<T, R>`.
-   - **No `usize` shadow handles:** Hold `ObRef<T>` instead of round-tripping
-     owning object pointers through `usize`.
+2. **Types carry invariants.** Every type with an `unsafe` constructor or
+   ownership invariant documents an `# Invariants` section next to the type,
+   keeps its fields private, preserves its invariants across every safe method
+   and derive, encodes the lifetime or ownership the invariant depends on, and
+   exposes no safe conversion that lowers the type back to the raw value it
+   replaced.
+   - *Enforcer:* `tools/unsafe_audit_gate.py` invariant-header and private-field
+     checks; `doc/design/objects.md`.
 
-3. **Foreign memory is foreign.** User memory, driver-visible structs
-   (`DEVICE_OBJECT`, `IRP`, `FILE_OBJECT`, `KEVENT`, `ERESOURCE`, ...), driver
-   buffers, firmware tables, and other processes' pages may be mutated outside
-   Rust's aliasing model. Never form `&`, `&mut`, or slices over them.
-   - Access is by copy (`Pod`), field-by-field through raw pointers (`&raw const`
-     / `&raw mut`), or through `ob::object::Opaque<T>` (`UnsafeCell` +
-     `PhantomPinned`, `Send + Sync` only for `T: ForeignAbi`) when a driver-
-     visible struct is embedded inside a `SafeBody` NK struct.
-   - *Current status of `Process`/`Thread`:* `Process` and `Thread` still embed
-     raw `[u8; EPROCESS_SIZE]` / `[u8; ETHREAD_SIZE]` prefixes and do **not**
-     implement `SafeBody` yet (deferred to Phase 2). Do not form `&Process` or
-     `&Thread` from driver pointers.
-   - **Rule 3a — Single-operation `Atomic*::from_ptr`:** Reading or updating a
-     single shared machine word inside a driver-visible struct via
-     `Atomic*::from_ptr(&raw mut (*p).field).load/store/swap/compare_exchange(...)`
-     is permitted when (a) the pointer is properly aligned and live for that
-     single operation, (b) the resulting `&Atomic*` never escapes the expression,
-     and (c) every NK access to that word uses matching atomic operations
-     (never mixing plain and atomic accesses on the same shared word).
+3. **Three boundaries, three dispositions.**
+   - **Ring 3 (`CHECKED`):** validated once at `register_services!` or trap
+     entry; carried inward as `Requestor<'s>`, scoped `User*<'s>` handles,
+     owned captures, and `Granted<T, R>`. Mode is a `Requestor`, never an
+     integer.
+   - **Drivers (`ASSUMED`):** discharged at the `extern "C"` export by naming
+     the WDK contract clause; carried inward as typed raw handles or `ObRef<T>`,
+     never `&T` over driver-writable memory.
+   - **Interior (`CONSTRUCTED`):** invariants hold by type construction;
+     ordinary safe Rust. Interior code calls interior functions, never
+     `svc::nt::*` / `svc::zw::*`.
+   - *Enforcer:* type visibility (`Requestor` constructors private to `svc`,
+     non-lowering APIs) and `tools/unsafe_audit_gate.py` mode-lowering ratchet;
+     `doc/design/syscalls.md`.
 
-4. **SEH unwinds skip `Drop`.** On `*-unknown-uefi` with `panic = "abort"`,
-   Rust cannot use `extern "C-unwind"` without emitting `__CxxFrameHandler3`
-   personality symbols; instead NK's SEH dispatcher unwinds straight through
-   kernel frames without running Rust destructors (`doc/design/exceptions.md`).
-   - Every driver function pointer is wrapped in `ke::seh::DriverFn` and
-     invoked through `ke::seh::call`. Direct calls to driver function pointers
-     are forbidden outside `kernel/ke/seh.rs`.
-   - Every `#[must_use]` kernel guard increments the per-thread live-guard
-     counter (or per-CPU spin-guard depth) on acquisition and decrements it on
-     drop; `seh::call` with `Guard::Nothing` asserts `live_guards ==
-     unwind_covered` and `spin_guard_depth == spin_guard_covered` (so every
-     live guard above the driver call is covered by an enclosing `Guard::Base`,
-     `Guard::Undo`, or `drop_on_unwind` frame).
-   - Whenever a `Drop` value (lock guard, `ObRef`, `Vec`, stack `KEVENT`,
-     `OpenPacketGuard`) must stay live across a driver call, wrap it in
-     `ke::seh::drop_on_unwind` so an SEH unwind runs its real `Drop`.
-   - Frame-discarding non-local transfers never abandon live Rust service
-     frames: `NtCallbackReturn` records `pending_cb_return` and returns through
-     Rust to the assembly boundary (`nk_syscall_entry` / `nk_trap_common`
-     disposition 2); `NtTerminateProcess` / `NtTerminateThread` defer via
-     `request_terminate` and exit at `syscall_dispatch` /
-     `finish_user_trap_exit` (while `PsTerminateSystemThread` calls
-     `thread::exit` directly at `PASSIVE_LEVEL` per the WDK contract).
-     `thread::exit` bugchecks `0x139` (`KERNEL_SECURITY_CHECK_FAILURE`) if any
-     live guards, spin guards, passive ranks, APC IRQL guards, or callback
-     frames remain held.
+4. **Crossing values are plain data.** Values read from Ring 3 implement
+   `FromBytes`; values written to Ring 3 implement `IntoBytes` (all bit patterns
+   valid, zero uninitialised padding, no kernel addresses leaked).
+   - *Enforcer:* compile-time layout and exact-type assertions in the POD
+     defining macros; `doc/design/syscalls.md`.
 
-5. **Paired operations are guards.** Prefer scoped guards over manual
-   acquire/release pairs.
-   - Every guard is `#[must_use]`, `!Send` when CPU- or thread-affine
-     (`PhantomData<*mut ()>`), and borrows the protected resource where Rust
-     owns it.
-   - `ke::irql::Raised` enforces strict LIFO drop order on two fixed 16-entry
-     stacks: per-CPU `IrqlStack<16>` for `>= DISPATCH_LEVEL` raises (which also
-     checks `nk_ke::Held` depth so spin locks and IRQL raises stay properly
-     nested) and per-thread `Thread::apc_irql_stack` (`IrqlStack<16>`) for
-     `APC_LEVEL` raises (such as `FastMutexGuard` / `RankedGuardedMutex`, which
-     may migrate CPUs). `SpinLock::Guard` enforces strict ascending rank via
-     per-CPU `nk_ke::Held` (`MAX_HELD = 16`) and restores IRQL on drop;
-     `InterruptsOff` saves/restores CPU interrupt flags without touching
-     `IrqlStack`.
-   - `arch::set_irql` is `unsafe` and confined to low-level `kernel/ke/`
-     primitives (`irql.rs`, `spinlock.rs`, `kspin.rs`, `mutex.rs`, `thread.rs`,
-     `wait.rs`, `apc.rs`); all other kernel code raises IRQL through
-     `ke::irql::raise_to` / `irql::at`.
+5. **Foreign memory has no references.** Memory a driver, Ring 3, another
+   process, or firmware can mutate concurrently is never accessed through `&T`,
+   `&mut T`, or Rust slices (`&[T]` / `&mut [T]`). Access uses owned copies via
+   `Pod` / fallible capture, fault-protected copy leaves (`mm::user::copy`),
+   field-by-field raw-pointer access (`&raw const` / `&raw mut` / `Opaque<T>`),
+   or typed raw / `NonNull` intrusive pointers. Single shared words follow the
+   shared-word access policy (atomic vs lock-guarded, never mixed).
+   - *Enforcer:* `lib/ntabi` field types and `tools/unsafe_audit_gate.py`;
+     `doc/LOCKING.md`.
 
-6. **Say why.** Every `unsafe` block carries a `// SAFETY:` comment and every
-   `unsafe fn` carries a `# Safety` section (enforced by clippy). State the
-   concrete invariant or check that discharges the obligation. "Per the
-   contract" is appropriate only at an `unsafe fn` edge forwarding its own
-   documented caller precondition.
+6. **Driver code is entered through `ke::seh::call` only.** Direct calls to
+   driver function pointers and raw `transmute`s into `extern "C" fn` are
+   forbidden outside `kernel/ke/seh.rs`.
+   - *Enforcer:* non-callable `DriverFn` callback handles and statement-scoped
+     transmute check in `tools/unsafe_audit_gate.py`; `doc/design/exceptions.md`.
 
-7. **No `static mut`, volatile MMIO, safe `lib/` crates, and ratchets.**
-   - Never use `static mut`; use atomics, a lock, or per-CPU state.
-   - Device and firmware MMIO is accessed exclusively with volatile raw
-     operations, never through Rust references.
-   - Pure `lib/` crates use `#![forbid(unsafe_code)]`; where a `lib/` crate
-     genuinely needs `unsafe` (`lib/ke` intrusive lists, `lib/mm` arena heap),
-     confine it to the single required module and `#![deny(unsafe_code)]` the
-     rest of the crate.
-   - Every zero-unsafe `.rs` file in `kernel/` and `lib/` carries
-     `#![deny(unsafe_code)]` (or `#![forbid(unsafe_code)]`), enforced by
-     `tools/unsafe_audit_gate.py` in `make gate-fast`.
+7. **Cleanup survives a discarded frame.** A Windows driver may raise a
+   structured exception that unwinds across NK frames without running Rust
+   destructors in those frames. Every frame an exception can cross owns no
+   uncovered `Drop` resource across a driver call; live guards and owners must
+   be covered by `ke::seh::drop_on_unwind` or `Guard::Undo` / `Guard::Base`.
+   Non-local transfers (`NtCallbackReturn`, thread termination) defer until
+   Rust service frames return.
+   - *Enforcer:* runtime guard-counter and `thread::exit` bugcheck assertions in
+     `kernel/ke/seh.rs` and `kernel/ke/thread.rs`; `doc/design/exceptions.md`.
+
+8. **Paired operations are scoped.** Prefer locks that own their data,
+   `#[must_use]` `Drop` guards (`!Send` when CPU- or thread-affine), closure
+   scopes, zero-sized witnesses, explicit-commit owners, or typestates over
+   manual acquire/release pairs.
+   - *Enforcer:* compiler/clippy `must_use` diagnostics and lock/IRQL rank
+     checks; `doc/LOCKING.md`.
+
+9. **User-reachable code does not panic and does not allocate infallibly.** A
+   kernel panic is a bugcheck; Ring 3 must not hold a DoS lever via unchecked
+   arithmetic, slicing, `unwrap`/`expect`, or unbounded/infallible allocation.
+   - *Enforcer:* deterministic host corruption sweeps in `make test`, hostile
+     Ring 3 syscall storm in `make gate-full`, and boundary mutants in
+     `tools/mutants/`; `doc/TESTING.md`.
+
+10. **`unsafe impl` and `unsafe trait` carry a per-field argument.** Every
+    `unsafe impl Send`/`Sync` justifies every field of the type; `unsafe trait`s
+    owned wholly by NK are sealed or explicitly scoped.
+    - *Enforcer:* `clippy::missing_safety_doc` / `undocumented_unsafe_blocks`
+      and `tools/unsafe_audit_gate.py` inventory ratchet.
+
+11. **Say why.** Every `unsafe` block carries a `// SAFETY:` comment naming the
+    concrete invariant or check that makes it sound, and every `unsafe fn`
+    carries a `# Safety` section. `"per the contract"` is legal only at an
+    `extern` boundary edge forwarding a documented WDK/ABI precondition — never
+    inside a safe function, and ratcheted down on interior `unsafe fn`s.
+    - *Enforcer:* clippy (`undocumented_unsafe_blocks`, `missing_safety_doc`
+      with `check-private-items`) and `tools/unsafe_audit_gate.py`.
+
+12. **`unsafe` lives in listed files.** Never use `static mut`. Hardware and
+    MMIO access lives in `kernel/arch/` and `kernel/hal/` using volatile raw
+    operations; `#[cfg(target_arch)]` is confined to `kernel/arch/` and
+    `kernel/selftest/`. Pure `lib/` crates use `#![forbid(unsafe_code)]`; where
+    a `lib/` crate requires `unsafe` (such as intrusive queues or the arena
+    heap), confine it to the minimum required modules with `#[deny(unsafe_code)]`
+    on the rest of the crate. Every zero-unsafe leaf file carries
+    `#![deny(unsafe_code)]` or `#![forbid(unsafe_code)]`; every production file
+    containing `unsafe` is listed in the shrinking manifest
+    `tools/unsafe_tcb.txt`.
+    - *Enforcer:* rustc `static_mut_refs` / `unsafe_code` lints and
+      `tools/unsafe_audit_gate.py` (`make unsafe-check`).
+
+Atomics follow a thirteenth rule in [`doc/LOCKING.md`](LOCKING.md#atomics-rule):
+every `Atomic*` field or static is justified by an explicit category (`abi`,
+`lock`, `protocol`, or `stat`), with ordering stated against its lock or peer.

@@ -220,7 +220,7 @@ fn keep_dirty(status: NTSTATUS) -> bool {
     nt_error(status) && !nk_mm::section::is_write_error_fatal(true, false, status)
 }
 
-/// Releases one `Scm` reference on normal return or SEH unwind (`FSCC-4`).
+/// Releases one `Scm` reference on normal return or SEH unwind.
 struct ScmRefGuard<'a>(&'a Scm);
 
 impl Drop for ScmRefGuard<'_> {
@@ -230,7 +230,7 @@ impl Drop for ScmRefGuard<'_> {
 }
 
 /// Unlinks a stack [`InFlight`] node and finishes/redirties a pinned [`super::pin::DirtyRun`]
-/// on SEH unwind if `FlushToLsn` or `flush_section` raises (`FSCC-4`).
+/// on SEH unwind if `FlushToLsn` or `flush_section` raises.
 struct PinnedRunGuard<'a> {
     scm: &'a Scm,
     inflight: *mut InFlight,
@@ -251,7 +251,7 @@ impl Drop for PinnedRunGuard<'_> {
 }
 
 /// Unlinks a stack [`InFlight`] node and redirties a bitmap [`Run`] on SEH unwind
-/// if `flush_section` raises (`FSCC-4`).
+/// if `flush_section` raises.
 struct BitmapRunGuard<'a> {
     scm: &'a Scm,
     inflight: *mut InFlight,
@@ -285,7 +285,7 @@ pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> I
         let (start, end) = match range {
             None => (0, u64::MAX),
             Some((offset, 0)) => (offset, u64::MAX),
-            Some((offset, length)) => (offset, offset + u64::from(length)),
+            Some((offset, length)) => (offset, offset.saturating_add(u64::from(length))),
         };
         let page = PAGE_SIZE as u64;
         let mut left = budget.unwrap_or(u64::MAX);

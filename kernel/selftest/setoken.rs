@@ -2706,7 +2706,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         revert_system();
         let _ = ZwDeleteKey(key_reused_h);
         ZwClose(key_reused_h);
-        // With ARCH-4 default SDs, a key recreated as SYSTEM with a null SD
+        // With default SDs, a key recreated as SYSTEM with a null SD
         // receives SYSTEM's default DACL (denying non-admin `KEY_SET_VALUE`),
         // whereas recreating it while impersonating `user_tok` (no default
         // DACL) succeeds without inheriting the deleted slot's stale DACL.
@@ -2903,7 +2903,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         let _ = unsafe { pool::free(drv.cast()) };
         dev_res?;
 
-        // 5. ARCH-4 / SEC-1: Default SD on System process & System token blocks
+        // 5. Default SD on System process & System token blocks
         //    non-admin `ObOpenObjectByPointer` and `NtOpenProcessTokenEx`.
         {
             const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFF;
@@ -2955,7 +2955,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             }
         }
 
-        // 6. SEC-2: ALPC port with Everyone-deny DACL refuses connect with
+        // 6. ALPC port with Everyone-deny DACL refuses connect with
         //    `STATUS_ACCESS_DENIED` (`PORT_CONNECT` enforced).
         {
             static ALPC_DENY_DACL: [Ace; 2] = [
@@ -3029,7 +3029,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             }
         }
 
-        // 7. SEC-5: Traverse-denied directory hides both existing and nonexistent
+        // 7. Traverse-denied directory hides both existing and nonexistent
         //    children from callers without `SeChangeNotifyPrivilege`.
         {
             static ALLOW_ALL_DACL: [Ace; 1] = [(ALLOW, 0, GENERIC_ALL, &WORLD)];

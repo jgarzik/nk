@@ -96,7 +96,7 @@ impl Pending {
             }
             if (*self.irp).RequestorMode != KERNEL_MODE {
                 // Allow process/thread termination (and alerts when opened with
-                // `FILE_SYNCHRONOUS_IO_ALERT`, IO-8) to wake a user-mode thread
+                // `FILE_SYNCHRONOUS_IO_ALERT`) to wake a user-mode thread
                 // blocked in synchronous I/O, cancel the pended IRP cleanly,
                 // and then wait uninterruptibly until the driver actually
                 // finishes completing it so `self.waiting.done` stays valid.
@@ -154,7 +154,7 @@ pub(super) unsafe fn start(file: *mut FILE_OBJECT, irp: *mut IRP, mode: i8) -> P
 }
 
 /// As [`start`], recording `caller_iosb` on the IRP's intrusive thread entry so
-/// `NtCancelSynchronousIoFile` (IO-3) can match an explicit `IoRequestToCancel`.
+/// `NtCancelSynchronousIoFile` can match an explicit `IoRequestToCancel`.
 ///
 /// # Safety
 /// As [`start`].
@@ -299,7 +299,7 @@ pub(super) unsafe fn send_referenced(
 }
 
 /// Core synchronous IRP builder/dispatcher consuming one caller-held reference
-/// on `file` and recording `caller_iosb` for `NtCancelSynchronousIoFile` (ARCH-5, IO-3).
+/// on `file` and recording `caller_iosb` for `NtCancelSynchronousIoFile`.
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT` with one caller-owned reference consumed here.
@@ -335,7 +335,7 @@ unsafe fn send_referenced_with_iosb(
 }
 
 /// Asynchronous completion target shared across async read/write and control
-/// requests (ARCH-5).
+/// requests.
 pub struct AsyncCompletion {
     pub event_handle: Option<u64>,
     pub apc_routine: usize,
@@ -344,7 +344,7 @@ pub struct AsyncCompletion {
 }
 
 /// Core asynchronous IRP builder/dispatcher consuming one caller-held reference
-/// on `file` (ARCH-5).
+/// on `file`.
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT` with one caller-owned reference consumed here;
@@ -517,7 +517,7 @@ pub(super) fn refused(result: Result<IoResult, IoError>) -> Result<IoResult, IoE
 }
 
 /// Shared buffered / direct / neither transfer buffer setup for both
-/// synchronous and asynchronous read/write IRPs (ARCH-5).
+/// synchronous and asynchronous read/write IRPs.
 ///
 /// # Safety
 /// `irp` is a fresh unsent IRP from [`request`]; `buffer` satisfies `mode`.
@@ -611,8 +611,8 @@ unsafe fn transfer(
 }
 
 /// Synchronous read/write on a pre-referenced `FILE_OBJECT` (single handle
-/// lookup per syscall, IO-6), recording `caller_iosb` for
-/// `NtCancelSynchronousIoFile` (IO-3). Consumes `file_ref`.
+/// lookup per syscall), recording `caller_iosb` for
+/// `NtCancelSynchronousIoFile`. Consumes `file_ref`.
 ///
 /// # Safety
 /// For `KERNEL_MODE`, `buffer` must stay valid until return.
@@ -643,7 +643,7 @@ pub unsafe fn transfer_referenced_sync(
 }
 
 /// Asynchronous read/write on a pre-referenced `FILE_OBJECT` (single handle
-/// lookup per syscall, IO-6). Consumes `file_ref`.
+/// lookup per syscall). Consumes `file_ref`.
 ///
 /// # Safety
 /// `buffer` and `async_comp.iosb` must stay valid until completion.
@@ -979,7 +979,7 @@ fn prepare_control_params(
 }
 
 /// Shared buffered / direct / neither control-request buffer setup for both
-/// synchronous and asynchronous IOCTL / FSCTL IRPs (ARCH-5).
+/// synchronous and asynchronous IOCTL / FSCTL IRPs.
 ///
 /// # Safety
 /// `irp` is a fresh unsent IRP from [`request`]; `input`/`output` satisfy `mode`.
@@ -1060,8 +1060,8 @@ unsafe fn setup_control_buffers(
 }
 
 /// Synchronous IOCTL/FSCTL on a pre-referenced `FILE_OBJECT` (single handle
-/// lookup per syscall, IO-6), recording `caller_iosb` for
-/// `NtCancelSynchronousIoFile` (IO-3). Consumes `file_ref`.
+/// lookup per syscall), recording `caller_iosb` for
+/// `NtCancelSynchronousIoFile`. Consumes `file_ref`.
 ///
 /// # Safety
 /// For `KERNEL_MODE`, `input` and `output` must stay valid until return.
@@ -1090,7 +1090,7 @@ pub unsafe fn control_referenced_sync(
 }
 
 /// Asynchronous IOCTL/FSCTL on a pre-referenced `FILE_OBJECT` (single handle
-/// lookup per syscall, IO-6). Consumes `file_ref`.
+/// lookup per syscall). Consumes `file_ref`.
 ///
 /// # Safety
 /// `input`, `output`, and `async_comp.iosb` must stay valid until completion.
@@ -1526,7 +1526,7 @@ pub fn fs_control(
 /// expected by the driver.
 #[allow(clippy::too_many_arguments)]
 /// Stack-local invocation context for [`fast_ioctl_trampoline`] so
-/// `FastIoDeviceControl` runs under `ke::seh::call` (SEC-7).
+/// `FastIoDeviceControl` runs under `ke::seh::call`.
 struct FastIoctlCall {
     fast_fn: FAST_IO_DEVICE_CONTROL_ROUTINE,
     file: *mut FILE_OBJECT,
@@ -1562,8 +1562,8 @@ unsafe extern "C" fn fast_ioctl_trampoline(ctx: *mut FastIoctlCall) -> usize {
 }
 
 /// Try `DRIVER_OBJECT.FastIoDispatch->FastIoDeviceControl` on an already-
-/// referenced `FILE_OBJECT` (eliminating double handle lookup TOCTOU, IO-2,
-/// and wrapping the driver callback in SEH, SEC-7).
+/// referenced `FILE_OBJECT` (eliminating double handle lookup TOCTOU,
+/// and wrapping the driver callback in SEH).
 ///
 /// Returns `Ok(Some(IoResult))` if the driver handled the request via Fast I/O,
 /// `Ok(None)` to fall back to the IRP path, or `Err(status)` on access/buffer
@@ -1690,7 +1690,7 @@ pub unsafe fn try_fast_device_control(
         }
     };
     // SAFETY: `call_ctx` lives on this stack frame; `ke::seh::call` establishes
-    // the SEH guard frame around the driver's `FastIoDeviceControl` callback (SEC-7).
+    // the SEH guard frame around the driver's `FastIoDeviceControl` callback.
     let handled = unsafe {
         ke::seh::call(
             fast_ioctl_trampoline as *const () as usize,
@@ -1718,7 +1718,7 @@ pub unsafe fn try_fast_device_control(
             // SAFETY: `comp_ctx` is a live `IO_COMPLETION_CONTEXT`.
             let (port, key) = unsafe { ((*comp_ctx).Port, (*comp_ctx).Key) };
             // SAFETY: `port` is referenced by `CompletionContext`; `borrow_verified`
-            // validates `IO_COMPLETION_TYPE` (`IO-10`).
+            // validates `IO_COMPLETION_TYPE`.
             if let Some(iocp) = unsafe {
                 crate::ob::object::ObRef::<completion::IoCompletion>::borrow_verified(port.cast())
             } {

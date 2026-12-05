@@ -9,7 +9,7 @@ use crate::po::fx;
 use crate::test::{Group, Report, Slot};
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::ex::GUID;
 use nk_ntabi::ke::KEVENT;
@@ -57,6 +57,11 @@ static WRONG: AtomicU32 = AtomicU32::new(0);
 static HANDLE: AtomicUsize = AtomicUsize::new(0);
 /// Set when a callback has been made.
 static TOLD: Slot<KEVENT> = Slot::new();
+/// When non-zero, `active_condition` raises an SEH exception to exercise
+/// `ServingPin` release across driver unwinds.
+static RAISE_ACTIVE: AtomicU32 = AtomicU32::new(0);
+/// Handle used by `activate_component_0` inside `except::raises`.
+static UNWIND_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
 const fn event(kind: u32, component: u32, level: u8) -> u32 {
     kind << 16 | component << 8 | level as u32
@@ -108,8 +113,17 @@ fn await_logged(count: usize) {
 /// Called as one.
 unsafe extern "C" fn active_condition(context: *mut c_void, component: u32) {
     log(ACTIVE, context, component);
+    if RAISE_ACTIVE.swap(0, Ordering::AcqRel) != 0 {
+        super::except::raise(super::except::CODE as usize);
+    }
     // SAFETY: the test's event.
     unsafe { wait::KeSetEvent(TOLD.ptr(), 0, 0) };
+}
+
+extern "C" fn activate_component_0(_: usize) {
+    let handle = UNWIND_HANDLE.load(Ordering::Acquire);
+    // SAFETY: `UNWIND_HANDLE` holds the live test registration during `raises`.
+    unsafe { fx::PoFxActivateComponent(handle, 0, 0) };
 }
 
 /// The driver's `ComponentIdleConditionCallback`.
@@ -376,7 +390,7 @@ fn register() -> Result<u32, &'static str> {
 
             // Left behind by its driver: it goes when the device is
             // removed, and the device is no longer prepared. A second
-            // abandon must be an atomic no-op (`PO-1`).
+            // abandon must be an atomic no-op.
             fx::abandon_device(pair.pdo);
             fx::abandon_device(pair.pdo);
             if fx::test_devices() != devices {
@@ -557,6 +571,34 @@ fn active_idle() -> Result<u32, &'static str> {
                 }
                 if device.parts() != [(1, true), (1, true)] {
                     return Err("concurrent async/sync transitions did not settle both components");
+                }
+                // Wait for the async worker from the previous subtest to drop
+                // its own `ServingPin` before the synchronous SEH-unwind check
+                // inspects `fx.serving == 0`.
+                let delay: i64 = -10_000; // 1 ms relative
+                for _ in 0..500 {
+                    if fx::test_state(handle).serving == 0 {
+                        break;
+                    }
+                    let _ = crate::ke::wait::KeDelayExecutionThread(0, 0, &raw const delay);
+                }
+            }
+            // Raising out of `ComponentActiveConditionCallback` must still drop
+            // `ServingPin` on SEH unwind so `fx.serving` returns to 0 and
+            // `PoFxUnregisterDevice` does not deadlock waiting for a dead frame.
+            {
+                fx::PoFxIdleComponent(handle, 0, FLAG_BLOCKING);
+                UNWIND_HANDLE.store(handle, Ordering::Release);
+                RAISE_ACTIVE.store(1, Ordering::Release);
+                let raised = super::except::raises(activate_component_0, 0, super::except::CODE);
+                RAISE_ACTIVE.store(0, Ordering::Release);
+                UNWIND_HANDLE.store(core::ptr::null_mut(), Ordering::Release);
+                raised?;
+                if fx::test_state(handle).serving != 0 {
+                    // Suppress `Drop` on failure so `PoFxUnregisterDevice` does
+                    // not deadlock instead of reporting FAIL.
+                    let _ = core::mem::ManuallyDrop::new(device);
+                    return Err("ServingPin leaked across SEH unwind in PoFxActivateComponent");
                 }
             }
             if WRONG.load(Ordering::Acquire) != 0 {
@@ -822,86 +864,86 @@ fn verify_eject_sequence() -> Result<(), &'static str> {
     }
 
     let drv = super::stack::make_driver(eject_dispatch)?;
-    let pdo = match super::stack::make_device(drv, super::stack::PDO, None) {
-        Ok(d) => d,
-        Err(e) => {
-            // SAFETY: `drv` came from `make_driver`.
-            unsafe { crate::ob::object::dereference(drv.cast()) };
-            return Err(e);
-        }
-    };
+    // SAFETY: `drv` and `pdo` are created by the test helpers and cleaned up
+    // before return once all callbacks have completed.
+    unsafe {
+        let pdo = match super::stack::make_device(drv, super::stack::PDO, None) {
+            Ok(d) => d,
+            Err(e) => {
+                crate::ob::object::dereference(drv.cast());
+                return Err(e);
+            }
+        };
 
-    let wait_cb = || -> bool {
-        let deadline = crate::ke::time::interrupt_time() + 20_000_000; // 2 s
-        while CB_DONE.load(Ordering::Acquire) == 0 && crate::ke::time::interrupt_time() < deadline {
-            crate::ke::thread::yield_now();
-            crate::ke::time::stall(2_000);
-        }
-        CB_DONE.load(Ordering::Acquire) != 0
-    };
+        let wait_cb = || -> bool {
+            let deadline = crate::ke::time::interrupt_time() + 20_000_000; // 2 s
+            while CB_DONE.load(Ordering::Acquire) == 0
+                && crate::ke::time::interrupt_time() < deadline
+            {
+                crate::ke::thread::yield_now();
+                crate::ke::time::stall(2_000);
+            }
+            CB_DONE.load(Ordering::Acquire) != 0
+        };
 
-    let run_case = |veto: bool, ctx_val: usize| -> Result<(), &'static str> {
-        VETO.store(u32::from(veto), Ordering::Release);
-        MINOR_N.store(0, Ordering::Release);
-        for m in &MINORS {
-            m.store(0xFF, Ordering::Release);
-        }
-        CB_DONE.store(0, Ordering::Release);
-        CB_STATUS.store(0xFFFF_FFFF, Ordering::Release);
-        CB_CTX.store(0, Ordering::Release);
+        let run_case = |veto: bool, ctx_val: usize| -> Result<(), &'static str> {
+            VETO.store(u32::from(veto), Ordering::Release);
+            MINOR_N.store(0, Ordering::Release);
+            for m in &MINORS {
+                m.store(0xFF, Ordering::Release);
+            }
+            CB_DONE.store(0, Ordering::Release);
+            CB_STATUS.store(0xFFFF_FFFF, Ordering::Release);
+            CB_CTX.store(0, Ordering::Release);
 
-        // SAFETY: `pdo` is live and `eject_cb` matches `IO_DEVICE_EJECT_CALLBACK`.
-        let st = unsafe {
-            crate::pnp::export::IoRequestDeviceEjectEx(
+            let st = crate::pnp::export::IoRequestDeviceEjectEx(
                 pdo,
                 eject_cb as *const () as *mut c_void,
                 core::ptr::without_provenance_mut(ctx_val),
                 core::ptr::null_mut(),
-            )
+            );
+            if st != STATUS_SUCCESS {
+                return Err("IoRequestDeviceEjectEx failed to queue work");
+            }
+            if !wait_cb() {
+                return Err("IoRequestDeviceEjectEx callback did not run");
+            }
+            if CB_CTX.load(Ordering::Acquire) != ctx_val {
+                return Err("IoRequestDeviceEjectEx callback received wrong context");
+            }
+            if veto {
+                if CB_STATUS.load(Ordering::Acquire) != STATUS_UNSUCCESSFUL as u32 {
+                    return Err(
+                        "IoRequestDeviceEjectEx veto did not pass veto NTSTATUS to callback",
+                    );
+                }
+                if MINOR_N.load(Ordering::Acquire) != 2
+                    || MINORS[0].load(Ordering::Acquire) != u32::from(IRP_MN_QUERY_REMOVE_DEVICE)
+                    || MINORS[1].load(Ordering::Acquire) != u32::from(IRP_MN_CANCEL_REMOVE_DEVICE)
+                {
+                    return Err(
+                        "IoRequestDeviceEjectEx veto did not send query-remove then cancel-remove",
+                    );
+                }
+            } else {
+                if CB_STATUS.load(Ordering::Acquire) != STATUS_SUCCESS as u32 {
+                    return Err(
+                        "IoRequestDeviceEjectEx success did not pass STATUS_SUCCESS to callback",
+                    );
+                }
+                if MINOR_N.load(Ordering::Acquire) != 2
+                    || MINORS[0].load(Ordering::Acquire) != u32::from(IRP_MN_QUERY_REMOVE_DEVICE)
+                    || MINORS[1].load(Ordering::Acquire) != u32::from(IRP_MN_EJECT)
+                {
+                    return Err("IoRequestDeviceEjectEx did not send query-remove before eject");
+                }
+            }
+            Ok(())
         };
-        if st != STATUS_SUCCESS {
-            return Err("IoRequestDeviceEjectEx failed to queue work");
-        }
-        if !wait_cb() {
-            return Err("IoRequestDeviceEjectEx callback did not run");
-        }
-        if CB_CTX.load(Ordering::Acquire) != ctx_val {
-            return Err("IoRequestDeviceEjectEx callback received wrong context");
-        }
-        if veto {
-            if CB_STATUS.load(Ordering::Acquire) != STATUS_UNSUCCESSFUL as u32 {
-                return Err("IoRequestDeviceEjectEx veto did not pass veto NTSTATUS to callback");
-            }
-            if MINOR_N.load(Ordering::Acquire) != 2
-                || MINORS[0].load(Ordering::Acquire) != u32::from(IRP_MN_QUERY_REMOVE_DEVICE)
-                || MINORS[1].load(Ordering::Acquire) != u32::from(IRP_MN_CANCEL_REMOVE_DEVICE)
-            {
-                return Err(
-                    "IoRequestDeviceEjectEx veto did not send query-remove then cancel-remove",
-                );
-            }
-        } else {
-            if CB_STATUS.load(Ordering::Acquire) != STATUS_SUCCESS as u32 {
-                return Err(
-                    "IoRequestDeviceEjectEx success did not pass STATUS_SUCCESS to callback",
-                );
-            }
-            if MINOR_N.load(Ordering::Acquire) != 2
-                || MINORS[0].load(Ordering::Acquire) != u32::from(IRP_MN_QUERY_REMOVE_DEVICE)
-                || MINORS[1].load(Ordering::Acquire) != u32::from(IRP_MN_EJECT)
-            {
-                return Err("IoRequestDeviceEjectEx did not send query-remove before eject");
-            }
-        }
-        Ok(())
-    };
 
-    let res = run_case(true, 0x1111_2222).and_then(|()| run_case(false, 0x3333_4444));
-    // SAFETY: `pdo` and `drv` were created above; both callbacks completed so
-    // `eject_worker` has already dropped its references.
-    unsafe {
+        let res = run_case(true, 0x1111_2222).and_then(|()| run_case(false, 0x3333_4444));
         crate::io::device::IoDeleteDevice(pdo);
         crate::ob::object::dereference(drv.cast());
+        res
     }
-    res
 }

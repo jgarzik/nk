@@ -1071,6 +1071,52 @@ fn map_registers(width: Option<u32>) -> Result<u32, &'static str> {
         if free_after < free_before {
             return Err("DMA v3 MapTransferEx leaked bounce frames");
         }
+        // Exhausting low-memory bounce frames on a 24-bit adapter must return
+        // STATUS_INSUFFICIENT_RESOURCES rather than STATUS_SUCCESS without
+        // invoking the execution routine, and must leave the channel usable.
+        let mut narrow_desc: DEVICE_DESCRIPTION = MaybeUninit::zeroed().assume_init();
+        narrow_desc.Version = DEVICE_DESCRIPTION_VERSION3;
+        narrow_desc.Master = 1;
+        narrow_desc.ScatterGather = 1;
+        narrow_desc.InterfaceType = 5;
+        narrow_desc.MaximumLength = 16 * 1024 * 1024;
+        narrow_desc.DmaAddressWidth = 24;
+        if let Some(narrow) = Adapter::described(&narrow_desc) {
+            let narrow_alloc: AllocateChannel = narrow.op(|o| o.AllocateAdapterChannel);
+            let mut exhausted = Executed::new(DEALLOCATE_OBJECT);
+            let st_ex = at_dispatch(|| {
+                narrow_alloc(
+                    narrow.adapter,
+                    core::ptr::null_mut(),
+                    narrow.registers,
+                    Some(channel_ready),
+                    core::ptr::from_mut(&mut exhausted).cast(),
+                )
+            });
+            if st_ex != STATUS_INSUFFICIENT_RESOURCES || exhausted.calls != 0 {
+                return Err(
+                    "AllocateAdapterChannel returned success when map-register allocation failed",
+                );
+            }
+            // Request 0 map registers so recovery proves the channel is not
+            // wedged even on platforms with no RAM below 16 MiB (e.g. arm64
+            // QEMU virt where physical memory starts at 1 GiB).
+            let mut recover = Executed::new(DEALLOCATE_OBJECT);
+            let st_ok = at_dispatch(|| {
+                narrow_alloc(
+                    narrow.adapter,
+                    core::ptr::null_mut(),
+                    0,
+                    Some(channel_ready),
+                    core::ptr::from_mut(&mut recover).cast(),
+                )
+            });
+            if st_ok != STATUS_SUCCESS || recover.calls != 1 {
+                return Err(
+                    "adapter channel remained wedged after map-register allocation failure",
+                );
+            }
+        }
         Ok(runs)
     }
 }

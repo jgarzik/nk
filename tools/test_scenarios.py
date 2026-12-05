@@ -177,7 +177,7 @@ class Scenarios(unittest.TestCase):
 
     def test_every_kernel_source_covered_by_fast_gate_paths(self):
         """Every non-arm64/non-selftest `kernel/**/*.rs` file must be matched by at
-        least one x86-64 gate-tier scenario's `paths` (TEST-6)."""
+        least one x86-64 gate-tier scenario's `paths`."""
         all_paths = []
         for sc in SCENARIOS.values():
             if sc.get("arch") == "x86_64" and sc.get("tier") == "gate":

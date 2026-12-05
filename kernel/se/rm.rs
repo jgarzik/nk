@@ -27,8 +27,12 @@ use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJ_PERMANENT, OBJEC
 use nk_ntabi::se::LUID;
 use nk_ntabi::status::*;
 
+/// Maximum total `PORT_MESSAGE` + payload bytes for `\SeRmCommandPort`
+/// (`PORT_MAXIMUM_MESSAGE_LENGTH` on 64-bit Windows).
+const RM_MAX_MESSAGE_LENGTH: usize = 512;
+
 /// Size of the inline payload buffer following [`PORT_MESSAGE`] on RM ports.
-const RM_BUF_PAYLOAD: usize = 512;
+const RM_BUF_PAYLOAD: usize = RM_MAX_MESSAGE_LENGTH - size_of::<PORT_MESSAGE>();
 
 /// Stack-allocated LPC message buffer (`PORT_MESSAGE` header + payload).
 #[repr(C)]
@@ -36,6 +40,11 @@ struct RmMessage {
     header: PORT_MESSAGE,
     payload: [u8; RM_BUF_PAYLOAD],
 }
+
+const _: () = assert!(
+    size_of::<RmMessage>() == RM_MAX_MESSAGE_LENGTH,
+    "RmMessage must match RM_MAX_MESSAGE_LENGTH passed to ZwCreatePort"
+);
 
 impl RmMessage {
     const fn zeroed() -> Self {
@@ -363,7 +372,15 @@ pub fn init() -> Result<(), &'static str> {
     };
     let mut port_h = nk_ntabi::ob::Handle::NULL;
     // SAFETY: kernel-mode call with valid stack-owned `OBJECT_ATTRIBUTES`.
-    let st = unsafe { crate::svc::zw::ZwCreatePort(&raw mut port_h, &raw const oa, 256, 512, 0) };
+    let st = unsafe {
+        crate::svc::zw::ZwCreatePort(
+            &raw mut port_h,
+            &raw const oa,
+            256,
+            RM_MAX_MESSAGE_LENGTH as u32,
+            0,
+        )
+    };
     if st != STATUS_SUCCESS {
         return Err("cannot create \\SeRmCommandPort");
     }

@@ -134,12 +134,12 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("ob.file-ext", file_ext_test);
 }
 
-/// Regression test for ARCH-1, OB-3, and IO-1:
+/// Regression test, and
 /// 1. Per-file-object context (`FsRtlInsertPerFileObjectContext`) and
 ///    `IoGetTransactionParameterBlock` remain intact during `IRP_MJ_CLOSE`
-///    and can be removed by the driver in its close handler (OB-3).
+///    and can be removed by the driver in its close handler.
 /// 2. `DeviceObjectHint` routes `IRP_MJ_CREATE` directly to the hinted lower
-///    device, bypassing an attached upper filter (IO-1), and rejects a device
+///    device, bypassing an attached upper filter, and rejects a device
 ///    not on the target stack with `STATUS_INVALID_DEVICE_OBJECT_PARAMETER`.
 fn file_ext_test() -> Result<(), &'static str> {
     use crate::fsrtl::context::{FsRtlInsertPerFileObjectContext, FsRtlRemovePerFileObjectContext};
@@ -337,9 +337,9 @@ fn file_ext_test() -> Result<(), &'static str> {
         } else if LOWER_CREATES.load(Ordering::Acquire) != 1 {
             Err("DeviceObjectHint did not reach lower device")
         } else if !CLOSE_SAW_CTX.load(Ordering::Acquire) {
-            Err("per-file context was missing during IRP_MJ_CLOSE (OB-3)")
+            Err("per-file context was missing during IRP_MJ_CLOSE")
         } else if !CLOSE_SAW_TXN.load(Ordering::Acquire) {
-            Err("txn parameter block was missing during IRP_MJ_CLOSE (OB-3)")
+            Err("txn parameter block was missing during IRP_MJ_CLOSE")
         } else {
             Ok(())
         }

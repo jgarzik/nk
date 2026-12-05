@@ -225,7 +225,7 @@ class LockHierarchyFitnessTests(unittest.TestCase):
         )
 
     def test_passive_rank_checks_are_unconditional(self) -> None:
-        """Passive lock rank checks must run unconditionally in OS builds too (§9.6 / KE-1)."""
+        """Passive lock rank checks must run unconditionally in OS builds too (§9.6)."""
         pushlock = (ROOT / "kernel/ex/pushlock.rs").read_text(encoding="utf-8")
         self.assertNotRegex(
             pushlock,

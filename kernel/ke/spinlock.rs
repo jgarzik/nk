@@ -64,6 +64,9 @@ pub enum Rank {
     /// allocate from `Pool` (Band 2) or take inner Band 1/2/3/4 locks, but
     /// may never nest with another `TableLeaf` lock or with `DispatcherObject`.
     TableLeaf = 40,
+    /// Per-`WorkerFactory` state machine (`ex::tp::WorkerFactory`); sits
+    /// inner to `TableLeaf` (`WORKER_THREADS`) and outer to `IoCompletion`.
+    WorkerFactory = 49,
     /// Volume parameter block mount/refcount lock (`io::mount::VPB_LOCK`).
     Vpb = 50,
     /// Device reference counts, delete-pending marks and attachment chains
@@ -188,46 +191,47 @@ impl Rank {
             Rank::PnpNotifyQueue => 11,
             Rank::WaitCompletion => 12,
             Rank::TableLeaf => 13,
-            Rank::Vpb => 14,
-            Rank::IoDatabase => 15,
-            Rank::IoCompletion => 16,
-            Rank::Mappings => 17,
-            Rank::MappingsReserved => 18,
-            Rank::IoRanges => 19,
-            Rank::Pool => 20,
-            Rank::CcMaster => 21,
-            Rank::CcVacbs => 22,
-            Rank::CcDirty => 23,
-            Rank::AddressSpace => 24,
-            Rank::Pfn => 25,
-            Rank::Ipi => 26,
-            Rank::WorkQueue => 27,
-            Rank::Entropy => 28,
-            Rank::InterruptConnect => 29,
-            Rank::PushLock => 30,
-            Rank::PushLockAddr => 31,
-            Rank::Apc => 32,
-            Rank::Uuid => 33,
-            Rank::InterruptRouting => 34,
-            Rank::Callbacks => 35,
-            Rank::Ready => 36,
-            Rank::TimerTable => 37,
-            Rank::Descriptors => 38,
-            Rank::Silo => 39,
-            Rank::Impersonation => 40,
-            Rank::ObjectHeader => 41,
-            Rank::MutantList => 42,
-            Rank::PciConfig => 43,
-            Rank::WheaSources => 44,
-            Rank::DpcQueue => 45,
-            Rank::BugCheckCallbacks => 46,
-            Rank::Modules => 47,
-            Rank::Console => 48,
+            Rank::WorkerFactory => 14,
+            Rank::Vpb => 15,
+            Rank::IoDatabase => 16,
+            Rank::IoCompletion => 17,
+            Rank::Mappings => 18,
+            Rank::MappingsReserved => 19,
+            Rank::IoRanges => 20,
+            Rank::Pool => 21,
+            Rank::CcMaster => 22,
+            Rank::CcVacbs => 23,
+            Rank::CcDirty => 24,
+            Rank::AddressSpace => 25,
+            Rank::Pfn => 26,
+            Rank::Ipi => 27,
+            Rank::WorkQueue => 28,
+            Rank::Entropy => 29,
+            Rank::InterruptConnect => 30,
+            Rank::PushLock => 31,
+            Rank::PushLockAddr => 32,
+            Rank::Apc => 33,
+            Rank::Uuid => 34,
+            Rank::InterruptRouting => 35,
+            Rank::Callbacks => 36,
+            Rank::Ready => 37,
+            Rank::TimerTable => 38,
+            Rank::Descriptors => 39,
+            Rank::Silo => 40,
+            Rank::Impersonation => 41,
+            Rank::ObjectHeader => 42,
+            Rank::MutantList => 43,
+            Rank::PciConfig => 44,
+            Rank::WheaSources => 45,
+            Rank::DpcQueue => 46,
+            Rank::BugCheckCallbacks => 47,
+            Rank::Modules => 48,
+            Rank::Console => 49,
         }
     }
 }
 
-// Compile-time rank-band invariant (KE-8): every `Rank` variant appears in
+// Compile-time rank-band invariant: every `Rank` variant appears in
 // `ALL` in strictly ascending order, and every HIGH_LEVEL rank sits at or
 // above `HIGH_BAND_MIN` and strictly above every DISPATCH_LEVEL rank.
 const _: () = {
@@ -246,6 +250,7 @@ const _: () = {
         Rank::PnpNotifyQueue,
         Rank::WaitCompletion,
         Rank::TableLeaf,
+        Rank::WorkerFactory,
         Rank::Vpb,
         Rank::IoDatabase,
         Rank::IoCompletion,
@@ -282,7 +287,7 @@ const _: () = {
         Rank::Modules,
         Rank::Console,
     ];
-    assert!(ALL.len() == 49, "ALL must cover every Rank variant");
+    assert!(ALL.len() == 50, "ALL must cover every Rank variant");
     let mut i = 0;
     let mut max_dispatch: u8 = 0;
     let mut min_high: u8 = u8::MAX;
@@ -458,9 +463,9 @@ pub struct Guard<'a, T> {
     /// The IRQL to return to.
     old_irql: u8,
     /// Per-CPU `ke::irql::Raised` stack depth at acquisition, checked on drop
-    /// to enforce strict LIFO nesting between `SpinLock` and `irql::Raised` (`KE-9`).
+    /// to enforce strict LIFO nesting between `SpinLock` and `irql::Raised`.
     irql_depth: u8,
-    /// `!Send` (`KE-5`): a spinlock guard raises IRQL on the acquiring CPU and
+    /// `!Send`: a spinlock guard raises IRQL on the acquiring CPU and
     /// must be dropped on the same CPU.
     _not_send: core::marker::PhantomData<*mut ()>,
 }
@@ -512,7 +517,7 @@ impl<T> SpinLock<T> {
     }
 
     /// Take the lock even if it is held, checking nothing. For the path
-    /// that stops the system only: the holder will never run again (`ARCH-2`, `KE-4`).
+    /// that stops the system only: the holder will never run again.
     ///
     /// # Safety
     /// Every other online processor must be stopped (or this processor must be

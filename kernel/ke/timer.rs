@@ -44,7 +44,7 @@ use nk_ntabi::ke::{
 /// `lock(timer)` signaling critical section. Unlike `TIMER_EXPIRED` (bit 7),
 /// `KeSetTimerEx` never clears this counter, so `KeCancelTimer` and
 /// `KeSetTimerEx` always wait out in-flight expiries before mutating or freeing
-/// the `KTIMER` (SYNC-1).
+/// the `KTIMER`.
 const TIMER_IN_FLIGHT_MASK: u8 = 0x1F;
 
 /// Atomically increment the in-flight expiry counter and set `TIMER_EXPIRED`.
@@ -141,7 +141,7 @@ fn link_of(timer: *mut KTIMER) -> *mut ListEntry {
         .cast()
 }
 
-/// The due time of a listed timer, given its link (`KE-14`).
+/// The due time of a listed timer, given its link.
 ///
 /// # Safety
 /// `link` must point to the `TimerListEntry` field of a live `KTIMER`.
@@ -299,27 +299,28 @@ unsafe extern "C" fn expire(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mu
                     }
                 }
             }
-            // Signal it and wake its waiters, under its own lock, unless
-            // it was set again in the meantime: then this expiry is
-            // history. Then its DPC, after which the timer is not
-            // touched again: the DPC may free it.
+            // Signal it, wake its waiters, and queue its DPC under its own
+            // lock (`DispatcherObject` -> `DpcQueue` is strictly rank-ordered),
+            // unless it was set again in the meantime. Queueing the DPC before
+            // dropping `lock(expired)` guarantees that a concurrent
+            // `KeCancelTimer` followed by `KeFlushQueuedDpcs` cannot return
+            // before `timer_dpc` has been enqueued and drained.
             // SAFETY: a timer that has gone off stays valid until its
             // DPC has run (Windows asks the same of drivers); the DPC
             // pointer was read while the timer was listed.
             unsafe {
-                let (woken, still_expired) = {
+                let woken = {
                     let _lock = lock(expired);
                     if finish_in_flight_expiry(misc_flags(expired)) {
                         signal(expired).store(1, Ordering::Release);
-                        (object::satisfy(&raw mut (*expired).Header), true)
+                        let woken = object::satisfy(&raw mut (*expired).Header);
+                        fire(timer_dpc);
+                        woken
                     } else {
-                        (object::Woken::none(), false)
+                        object::Woken::none()
                     }
                 };
                 woken.ready();
-                if still_expired {
-                    fire(timer_dpc);
-                }
             }
         }
     }
@@ -435,7 +436,7 @@ pub unsafe extern "C" fn KeSetTimerEx(
             // Suppress signaling for any in-flight expiry that already popped
             // this timer before we took its lock, then wait out its lock(timer)
             // critical section outside the lock so it cannot touch the timer
-            // after a subsequent `KeCancelTimer` + free (SYNC-1).
+            // after a subsequent `KeCancelTimer` + free.
             misc_flags(timer).fetch_and(!TIMER_EXPIRED, Ordering::AcqRel);
             if misc_flags(timer).load(Ordering::Acquire) & TIMER_IN_FLIGHT_MASK == 0 {
                 break guard;
@@ -473,7 +474,7 @@ pub unsafe extern "C" fn KeSetTimerEx(
 }
 
 /// Check whether any active timer on any online processor has a DPC routine
-/// pointing into `[base, end)` (ARCH-2 driver-unload sweep).
+/// pointing into `[base, end)` (driver-unload sweep).
 pub fn check_range_unused(base: u64, end: u64) -> usize {
     let mut hits = 0usize;
     let online = super::smp::online();
@@ -535,7 +536,7 @@ pub unsafe extern "C" fn KeSetTimer(timer: *mut KTIMER, due_time: i64, timer_dpc
 /// [`KeCancelTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kecanceltimer).
 /// Returns whether the timer was pending. Waits out any in-flight expiry on
 /// another processor that already popped the timer from its bucket so a
-/// DPC-less timer's memory can be freed immediately upon return (KE-3). Its
+/// DPC-less timer's memory can be freed immediately upon return. Its
 /// DPC, if queued, may still be queued or running.
 ///
 /// # Safety
@@ -898,7 +899,7 @@ mod embedded_tests {
         Ok(target)
     }
 
-    /// SMP cancel-vs-expiry race test (KE-3): repeatedly arm a DPC-less timer
+    /// SMP cancel-vs-expiry race test: repeatedly arm a DPC-less timer
     /// on another processor with a short deadline, cancel it via
     /// `KeCancelTimer`, and immediately poison its storage; verify no late
     /// expiry write corrupts the poisoned bytes.

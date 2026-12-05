@@ -43,7 +43,7 @@ const FX_NO_DIRECTED_TRANSITION: usize = 0x910;
 /// The longest idle timeout the pinned kernel records.
 const LONGEST_IDLE_TIMEOUT: u64 = 0x3FFF_FFFF_FFFF_FFFF;
 
-/// Heap-pinned notification `KEVENT` for a component's at-rest waiter (`PO-1`).
+/// Heap-pinned notification `KEVENT` for a component's at-rest waiter.
 /// Kept outside `&mut Part` via `Arc<RestEvent>` so dispatcher wait-list writes
 /// never alias a live `&mut Fx` / `&mut Part` under [`POWER`].
 struct RestEvent(crate::ob::object::Opaque<KEVENT>);
@@ -112,8 +112,8 @@ struct Fx {
     /// How many workers are making this device's callbacks.
     serving: u32,
     /// The event a thread waits on, in `PoFxUnregisterDevice`, for
-    /// those workers to finish; 0 if none waits.
-    leaving: usize,
+    /// those workers to finish; null if none waits.
+    leaving: *mut KEVENT,
 }
 
 /// The one work item that makes the callbacks owed to drivers that
@@ -197,10 +197,10 @@ fn signal_rest(event: Option<alloc::sync::Arc<RestEvent>>) {
 /// started ([`start_worker`], once the lock is released). The list was
 /// given room for every registered device when each was registered.
 fn enqueue(power: &mut Power, fx: &mut Fx, handle: *mut c_void) -> bool {
-    // Never re-enqueue a device that is unregistering (`fx.leaving != 0`):
+    // Never re-enqueue a device that is unregistering (`!fx.leaving.is_null()`):
     // `unlink_locked` already detached it from `power.fx` and is waiting for
     // active `ServingPin`s to drain before freeing `Fx`.
-    if fx.queued || fx.leaving != 0 {
+    if fx.queued || !fx.leaving.is_null() {
         return false;
     }
     fx.queued = true;
@@ -375,22 +375,12 @@ unsafe extern "C" fn serve(_: *mut c_void) {
         let Some((handle, parts)) = next else {
             return;
         };
-        for index in 0..parts {
-            // SAFETY: the count taken above keeps the device.
-            unsafe { drive(handle, index, None) };
-        }
-        // SAFETY: as above.
-        let leaving = unsafe {
-            locked(handle, |_, fx| {
-                fx.serving -= 1;
-                if fx.serving == 0 { fx.leaving } else { 0 }
-            })
-        };
-        if leaving != 0 {
-            // SAFETY: the event in the frame of the thread that waits
-            // to unregister the device, which stays until it is set.
-            unsafe { ke::wait::KeSetEvent(leaving as *mut KEVENT, 0, 0) };
-        }
+        seh::drop_on_unwind(ServingPin(handle), |_| {
+            for index in 0..parts {
+                // SAFETY: `handle` is pinned by `ServingPin` across the loop.
+                unsafe { drive(handle, index, None) };
+            }
+        });
     }
 }
 
@@ -577,7 +567,7 @@ pub unsafe fn prepare_device(pdo: *mut DEVICE_OBJECT) {
 unsafe fn unlink_locked(
     power: &mut super::Power,
     handle: usize,
-    quiet: &mut KEVENT,
+    quiet: *mut KEVENT,
 ) -> (bool, Vec<usize>, Vec<usize>) {
     power.fx.retain(|&live| live != handle);
     power.fx_work.retain(|&queued| queued != handle);
@@ -603,7 +593,7 @@ unsafe fn unlink_locked(
     }
     let wait = fx.serving != 0;
     if wait {
-        fx.leaving = (&raw mut *quiet).addr();
+        fx.leaving = quiet;
     }
     (wait, old_fx, old_work)
 }
@@ -613,12 +603,12 @@ unsafe fn unlink_locked(
 /// # Safety
 /// `handle` has been unlinked from `POWER` and `quiet` was registered as its
 /// `leaving` event if `wait` is true.
-unsafe fn finish_unregister(handle: *mut c_void, wait: bool, quiet: &mut KEVENT) {
+unsafe fn finish_unregister(handle: *mut c_void, wait: bool, quiet: *mut KEVENT) {
     // SAFETY: the device is off every list: nothing reaches it now but
     // the workers counted in `serving`, which this waits for.
     unsafe {
         if wait {
-            ke::wait::wait(Some((&raw mut *quiet).cast()), None);
+            ke::wait::wait(Some(quiet.cast()), None);
         }
         let fx = handle.cast::<Fx>();
         let base = (*fx).base;
@@ -631,7 +621,7 @@ unsafe fn finish_unregister(handle: *mut c_void, wait: bool, quiet: &mut KEVENT)
 /// The Plug and Play manager is removing the device whose stack has
 /// `pdo` at the bottom: it is no longer prepared, and a registration
 /// its drivers left behind is taken away atomically under `POWER`, as
-/// Windows' `IopRemoveDevice` does (`PoFxAbandonDevice`, `PO-1`).
+/// Windows' `IopRemoveDevice` does (`PoFxAbandonDevice`).
 ///
 /// # Safety
 /// `pdo` is a live device object, the bottom of its stack. Called at
@@ -652,7 +642,7 @@ pub unsafe fn abandon_device(pdo: *mut DEVICE_OBJECT) {
                 (*block).fx_prepared = false;
                 let left = core::mem::replace(&mut (*block).fx, 0);
                 if left != 0 && power.fx.contains(&left) {
-                    let (wait, old_fx, old_work) = unlink_locked(&mut power, left, &mut quiet);
+                    let (wait, old_fx, old_work) = unlink_locked(&mut power, left, &raw mut quiet);
                     (Some((left, wait)), old_fx, old_work)
                 } else {
                     (None, Vec::new(), Vec::new())
@@ -667,7 +657,7 @@ pub unsafe fn abandon_device(pdo: *mut DEVICE_OBJECT) {
             finish_unregister(
                 core::ptr::with_exposed_provenance_mut(left),
                 wait,
-                &mut quiet,
+                &raw mut quiet,
             )
         };
     }
@@ -765,13 +755,13 @@ pub unsafe extern "C" fn PoFxRegisterDevice(
             reported_on: false,
             queued: false,
             serving: 0,
-            leaving: 0,
+            leaving: core::ptr::null_mut(),
         });
         let reg_status = {
             let mut power = POWER.lock();
             let block = dope(&mut power, base);
             // Re-check `fx_prepared` under `POWER` in case `abandon_device`
-            // ran while `Fx` was being allocated (`PO-1`).
+            // ran while `Fx` was being allocated.
             if block.is_null() || !(*block).fx_prepared {
                 STATUS_DEVICE_NOT_READY
             } else {
@@ -817,11 +807,11 @@ unsafe fn unregister(handle: *mut c_void) {
     unsafe { ke::wait::KeInitializeEvent(&raw mut quiet, 0, 0) };
     let (wait, old_fx, old_work) = with("PoFxUnregisterDevice", handle, |power, _fx| {
         // SAFETY: `with` holds `POWER` and verified `handle` is live in `power.fx`.
-        unsafe { unlink_locked(power, handle.addr(), &mut quiet) }
+        unsafe { unlink_locked(power, handle.addr(), &raw mut quiet) }
     });
     drop((old_fx, old_work));
     // SAFETY: `handle` was unlinked under `POWER` above.
-    unsafe { finish_unregister(handle, wait, &mut quiet) };
+    unsafe { finish_unregister(handle, wait, &raw mut quiet) };
 }
 
 /// `PoFxEnableDStateReporting` (exported, undocumented): enable D-state
@@ -937,12 +927,16 @@ impl Drop for ServingPin {
         let leaving = unsafe {
             locked(self.0, |_, fx| {
                 fx.serving -= 1;
-                if fx.serving == 0 { fx.leaving } else { 0 }
+                if fx.serving == 0 {
+                    fx.leaving
+                } else {
+                    core::ptr::null_mut()
+                }
             })
         };
-        if leaving != 0 {
+        if !leaving.is_null() {
             // SAFETY: stack `KEVENT` of thread waiting in `finish_unregister`.
-            unsafe { ke::wait::KeSetEvent(leaving as *mut KEVENT, 0, 0) };
+            unsafe { ke::wait::KeSetEvent(leaving, 0, 0) };
         }
     }
 }
@@ -970,9 +964,10 @@ pub unsafe extern "C" fn PoFxActivateComponent(handle: *mut c_void, index: u32, 
         part(fx, handle, index).state.activate();
         prepare_transition(power, fx, handle, index, other_thread)
     });
-    let _pin = ServingPin(handle);
-    // SAFETY: pinned by `_pin`.
-    unsafe { settle(handle, index, blocking, transition) };
+    seh::drop_on_unwind(ServingPin(handle), |_| {
+        // SAFETY: pinned by `ServingPin` (including across SEH unwind).
+        unsafe { settle(handle, index, blocking, transition) };
+    });
 }
 
 /// [`PoFxIdleComponent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxidlecomponent):
@@ -999,9 +994,10 @@ pub unsafe extern "C" fn PoFxIdleComponent(handle: *mut c_void, index: u32, flag
         }
         prepare_transition(power, fx, handle, index, other_thread)
     });
-    let _pin = ServingPin(handle);
-    // SAFETY: pinned by `_pin`.
-    unsafe { settle(handle, index, blocking, transition) };
+    seh::drop_on_unwind(ServingPin(handle), |_| {
+        // SAFETY: pinned by `ServingPin` (including across SEH unwind).
+        unsafe { settle(handle, index, blocking, transition) };
+    });
 }
 
 /// [`PoFxCompleteIdleCondition`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxcompleteidlecondition):
@@ -1361,6 +1357,7 @@ pub struct TestState {
     pub directed_timeout: u32,
     pub watchdog: Option<(usize, bool, usize)>,
     pub reported_on: bool,
+    pub serving: u32,
     pub other_callbacks: [usize; 4],
 }
 
@@ -1389,6 +1386,7 @@ pub fn test_state(handle: *mut c_void) -> TestState {
             directed_timeout: fx.directed_timeout,
             watchdog: fx.watchdog,
             reported_on: fx.reported_on,
+            serving: fx.serving,
             other_callbacks: [
                 fx.callbacks.ComponentIdleStateCallback.addr(),
                 fx.callbacks.DevicePowerRequiredCallback.addr(),

@@ -33,6 +33,7 @@ name = "nk-cm"
 version = "0.10.0"
 dependencies = [
  "nk-rtl",
+ "nk-se",
 ]
 
 [[package]]
@@ -133,6 +134,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nk-pod"
+version = "0.10.0"
+dependencies = [
+ "nk-ntabi",
+]
+
+[[package]]
 name = "nk-ps"
 version = "0.10.0"
 
@@ -212,6 +220,7 @@ dependencies = [
  "nk-pe",
  "nk-pnp",
  "nk-po",
+ "nk-pod",
  "nk-ps",
  "nk-rtl",
  "nk-se",

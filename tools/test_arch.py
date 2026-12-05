@@ -11,20 +11,6 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# Explicit allowlist of non-arch/non-selftest kernel files permitted to contain
-# `target_arch` bridges: `(ceiling, owner, target_phase, reason)` so new arch
-# leaks cannot creep into portable kernel modules and exceptions carry expiry
-# metadata (§9.7 & §9.10).
-TARGET_ARCH_ALLOWLIST: dict[str, tuple[int, str, str, str]] = {
-    "kernel/ke/time.rs": (1, "ke", "permanent", "KUSD arch-specific feature mask bridge"),
-    "kernel/ldr/mod.rs": (1, "ldr", "permanent", "native PE machine type constant"),
-    "kernel/mm/stack.rs": (1, "mm", "Phase 14", "guard-stack arch layout constant"),
-    "kernel/ps/win32.rs": (1, "ps", "Phase 14", "Win32k x86-64-only gate"),
-    "kernel/rtl/crt.rs": (2, "rtl", "permanent", "varargs / ABI bridge"),
-    "kernel/rtl/mod.rs": (4, "rtl", "permanent", "native CPU feature query bridge"),
-    "kernel/svc/shadow.rs": (1, "svc", "Phase 14", "shadow SSDT x86-64-only gate"),
-}
-
 # Shrinking allowlist of address-keyed global `SpinLock` tables (`§9.1` & `§9.10`).
 # Every entry carries `(owner, target_phase, reason)`. May only shrink.
 ADDR_TABLE_ALLOWLIST: dict[tuple[str, str], tuple[str, str, str]] = {
@@ -136,7 +122,7 @@ class ArchitectureFitnessTests(unittest.TestCase):
             + "\n".join(offenders),
         )
 
-    def test_target_arch_confined_to_arch_and_allowlist(self) -> None:
+    def test_target_arch_confined_to_arch_and_selftest(self) -> None:
         """Portable kernel modules must route arch differences through `kernel/arch/`."""
         counts: dict[str, int] = {}
         for path in sorted((ROOT / "kernel").rglob("*.rs")):
@@ -151,16 +137,11 @@ class ArchitectureFitnessTests(unittest.TestCase):
             if n > 0:
                 counts[rel] = n
 
-        unexpected = {
-            rel: n
-            for rel, n in counts.items()
-            if rel not in TARGET_ARCH_ALLOWLIST or n > TARGET_ARCH_ALLOWLIST[rel][0]
-        }
         self.assertEqual(
-            unexpected,
+            counts,
             {},
-            "Unexpected or grown `target_arch` usage outside kernel/arch/:\n"
-            f"  offenders: {unexpected}\n  allowlist: {TARGET_ARCH_ALLOWLIST}",
+            "Unexpected `target_arch` usage outside kernel/arch/ and kernel/selftest/:\n"
+            f"  offenders: {counts}",
         )
 
     def test_no_static_mut_in_kernel_or_lib(self) -> None:
@@ -181,7 +162,7 @@ class ArchitectureFitnessTests(unittest.TestCase):
         )
 
     def test_no_duplicate_kernel_exports(self) -> None:
-        """Every kernel export name in `kernel/export/list/*.rs` must be unique (LDR-3)."""
+        """Every kernel export name in `kernel/export/list/*.rs` must be unique."""
         seen: dict[str, str] = {}
         dups: list[str] = []
         for path in sorted((ROOT / "kernel/export/list").glob("*.rs")):
@@ -292,18 +273,13 @@ class ArchitectureFitnessTests(unittest.TestCase):
 
     def test_allowlist_exceptions_have_owner_and_target_phase(self) -> None:
         """Every architectural allowlist entry must carry owner, phase, and reason (§9.10)."""
-        for rel, (ceiling, owner, phase, reason) in TARGET_ARCH_ALLOWLIST.items():
-            self.assertGreater(ceiling, 0, rel)
-            self.assertTrue(owner.strip(), rel)
-            self.assertIn(phase, VALID_TARGET_PHASES, f"{rel}: invalid phase {phase!r}")
-            self.assertTrue(reason.strip(), rel)
         for key, (owner, phase, reason) in ADDR_TABLE_ALLOWLIST.items():
             self.assertTrue(owner.strip(), str(key))
             self.assertIn(phase, VALID_TARGET_PHASES, f"{key}: invalid phase {phase!r}")
             self.assertTrue(reason.strip(), str(key))
 
     def test_no_zw_calls_inside_nt_syscalls(self) -> None:
-        """`Nt*` syscall handlers must not call `Zw*` wrappers (prevents PreviousMode escalation, SEC-2)."""
+        """`Nt*` syscall handlers must not call `Zw*` wrappers (prevents PreviousMode escalation)."""
         fn_re = re.compile(r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(Nt[A-Za-z0-9_]+)\s*\(')
         offenders: list[str] = []
         for path in sorted((ROOT / "kernel").rglob("*.rs")):
@@ -361,7 +337,7 @@ class ArchitectureFitnessTests(unittest.TestCase):
         )
 
     def test_ldr_view_confined_to_seh_and_unwind(self) -> None:
-        """Raw `ldr::view(` must stay confined to SEH/unwind paths; callers use `ldr::with_module_view` (LDR-2)."""
+        """Raw `ldr::view(` must stay confined to SEH/unwind paths; callers use `ldr::with_module_view`."""
         allowed = {
             "kernel/ke/seh.rs",
             "kernel/ke/unwind.rs",

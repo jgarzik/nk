@@ -1,0 +1,8 @@
+# capture::write_iosb leaves the 4-byte inter-field padding of IO_STATUS_BLOCK
+# non-zero instead of deterministically zeroing it before copy-out.
+scenario: x86_64
+fails: mm.answers
+file: kernel/svc/capture.rs
+occurrence: 1
+replace:     let mut buf = [0u8; 16];
+with:     let mut buf = [0xAAu8; 16];

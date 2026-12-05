@@ -491,6 +491,45 @@ cmdline = "test=neg.irql-lower"
 expect = "bugcheck"
 match = "BUGCHECK: 0x0000000A IRQL_NOT_LESS_OR_EQUAL"
 
+[x86_64-neg-irql-lifo]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/ke/irql.rs",
+    "lib/ke/",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.irql-lifo"
+expect = "bugcheck"
+match = "BUGCHECK: lock order violation: NotInnermost"
+
+[x86_64-neg-seh-live-guard]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/ke/seh.rs",
+    "kernel/ke/irql.rs",
+    "kernel/selftest/neg.rs",
+    "kernel/selftest/except.rs",
+]
+cmdline = "test=neg.seh-live-guard"
+expect = "bugcheck"
+match = "uncovered thread RAII guard"
+
+[aarch64-neg-irql-lifo]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.irql-lifo"
+expect = "bugcheck"
+match = "BUGCHECK: lock order violation: NotInnermost"
+
+[aarch64-neg-seh-live-guard]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.seh-live-guard"
+expect = "bugcheck"
+match = "uncovered thread RAII guard"
+
 [aarch64-neg-lock-order]
 arch = "aarch64"
 tier = "gate"
@@ -1485,6 +1524,36 @@ disk = "ahci"
 disk_image = "fat32-sys-gpt"
 disk_expect = "sys-clean"
 
+# Table-driven hostile Ring 3 system-call storm: invokes all 471 NT services
+# (plus shadow and out-of-range numbers) with adversarial pointers, lengths,
+# handles, and a concurrent Ring 3 mutator thread flipping shared input buffers.
+[x86_64-syscall-storm]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/arch/x86_64/",
+    "kernel/svc/",
+    "kernel/mm/",
+    "kernel/ob/",
+    "kernel/ps/",
+    "kernel/se/",
+    "kernel/cm/",
+    "kernel/io/",
+    "kernel/ex/",
+    "kernel/alpc/",
+    "kernel/etw/",
+    "kernel/po/",
+    "kernel/tm/",
+    "kernel/pnp/",
+    "kernel/selftest/user.rs",
+    "user/nkt/",
+]
+cmdline = "test=user.syscall-storm"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-sys-gpt"
+disk_expect = "sys-clean"
+
 # Phase 6 user-mode proof: unmodified Microsoft autochk.exe (10.0.19041.1266)
 # runs against a clean FAT32 GPT system partition and reports clean.
 
@@ -1512,7 +1581,7 @@ disk = "ahci"
 disk_image = "fat32-autochk-dirty-gpt"
 disk_expect = "autochk-dirty"
 
-# Ring 3 unregistered SSDT contract (SEC-3): unimplemented in-range SSDT slots
+# Ring 3 unregistered SSDT contract: unimplemented in-range SSDT slots
 # return STATUS_NOT_IMPLEMENTED without bugchecking the kernel, and out-of-range
 # indices return STATUS_INVALID_SYSTEM_SERVICE.
 
@@ -1657,7 +1726,7 @@ disk_expect = "smss-hive"
 
 # Self-test-free OS release kernel (`--no-default-features`) exercising driver
 # load, FAT32 mount, unmodified ntdll.dll, VM/sections/sync/threads/VEH/OB/
-# process-spawn directly via nkt.exe (ARCH-7 / TEST-1).
+# process-spawn directly via nkt.exe.
 
 [x86_64-os-nkt]
 arch = "x86_64"

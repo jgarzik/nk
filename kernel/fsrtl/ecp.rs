@@ -61,7 +61,7 @@ const _: () = assert!(offset_of!(EcpHeader, size) == 0x34);
 const _: () = assert!(offset_of!(EcpHeader, list_allocated_from) == 0x38);
 
 /// Convert a driver-visible ECP context pointer back to its [`EcpHeader`],
-/// verifying `ECP_HEADER_SIGNATURE` (`FSCC-7`).
+/// verifying `ECP_HEADER_SIGNATURE`.
 ///
 /// # Safety
 /// `ctx` is a non-null ECP context pointer allocated or initialized by FsRtl.
@@ -81,7 +81,7 @@ unsafe fn header_of(ctx: *const c_void) -> *mut EcpHeader {
     hdr
 }
 
-/// Validate `ECP_LIST_SIGNATURE` on a non-null `ECP_LIST` (`FSCC-7`).
+/// Validate `ECP_LIST_SIGNATURE` on a non-null `ECP_LIST`.
 ///
 /// # Safety
 /// `ecp_list` is a non-null readable `ECP_LIST`.
@@ -300,7 +300,7 @@ pub unsafe extern "C" fn FsRtlFreeExtraCreateParameter(ecp_context: *mut c_void)
     }
     impl Drop for EcpFreeGuard {
         fn drop(&mut self) {
-            // SAFETY: `self.hdr` is owned exclusively here; poison signature before free (`FSCC-7`).
+            // SAFETY: `self.hdr` is owned exclusively here; poison signature before free.
             unsafe {
                 (&raw mut (*self.hdr).signature).write(0);
                 if !self.caller_owned {
@@ -321,7 +321,7 @@ pub unsafe extern "C" fn FsRtlFreeExtraCreateParameter(ecp_context: *mut c_void)
     };
     seh::drop_on_unwind(EcpFreeGuard { hdr, caller_owned }, |_| {
         if let Some(cb) = cleanup {
-            // SAFETY: driver-supplied ECP cleanup callback routed through SEH (`FSCC-4`).
+            // SAFETY: driver-supplied ECP cleanup callback routed through SEH.
             unsafe {
                 seh::call(
                     cb as *const () as usize,

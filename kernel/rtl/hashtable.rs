@@ -66,7 +66,7 @@ unsafe fn free_chunk(chunk: *mut LIST_ENTRY) {
 }
 
 /// Run `f` with a shared borrow of `table->Directory` scoped to this call so
-/// shared and mutable directory borrows can never interleave (`EXRTL-7`).
+/// shared and mutable directory borrows can never interleave.
 ///
 /// # Safety
 /// `table` is a live hash table created by `RtlCreateHashTable*`, with no

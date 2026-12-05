@@ -864,7 +864,7 @@ pub unsafe extern "C" fn parse_key(
                 backup_restore_rights(ctx.options, remaining, access_mode, ctx.caller_token);
             if priv_rights != 0 {
                 // SAFETY: `access_state` is a valid `ACCESS_STATE`; update via raw pointers
-                // rather than creating `&mut ACCESS_STATE` over a caller-owned struct (`RUST-1`).
+                // rather than creating `&mut ACCESS_STATE` over a caller-owned struct.
                 unsafe {
                     let prev = (&raw const (*as_ptr).PreviouslyGrantedAccess).read();
                     (&raw mut (*as_ptr).PreviouslyGrantedAccess).write(prev | priv_rights);
@@ -1487,7 +1487,26 @@ fn create_below_id(
                 }
                 cur = parent;
             }
-            let parent_parts = parent_sd_slice.and_then(nk_se::parse_relative);
+            let parent_parts = match parent_sd_slice {
+                None => None,
+                Some(raw) => match nk_se::parse_relative(raw) {
+                    Some(parts) => Some(parts),
+                    None => {
+                        // A non-empty ancestor SD that fails parsing must fail
+                        // closed for UserMode callers (unless SeRestorePrivilege
+                        // backup/restore bypass applies).
+                        if crate::svc::capture::is_user(mode)
+                            && (backup_restore_rights(options, KEY_CREATE_SUB_KEY, mode, Some(tok))
+                                & KEY_CREATE_SUB_KEY)
+                                == 0
+                        {
+                            let _ = hive.delete(key);
+                            return Err(STATUS_ACCESS_DENIED);
+                        }
+                        None
+                    }
+                },
+            };
             // SAFETY: `KEY_TYPE.generic_mapping()` is a static `GENERIC_MAPPING`.
             let mapping = unsafe {
                 let gm = object::KEY_TYPE.generic_mapping().read();
@@ -2063,7 +2082,7 @@ pub(crate) fn query_multiple_value_key<'s>(
     if buffer_length.is_null() || (entry_count != 0 && value_entries.is_null()) {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    // Single-fetch initial length already captured by the thunk (`SVC-5`).
+    // Single-fetch initial length already captured by the thunk.
     let buf_cap = value_buffer.len_checked()?;
     let count = (entry_count as usize).min(256);
     let Ok(mut entries) = crate::rt::try_vec_with_capacity(count) else {
@@ -2087,26 +2106,40 @@ pub(crate) fn query_multiple_value_key<'s>(
     }
 
     let key = held.key();
-    let mut packed = Vec::new();
-    {
+    let (needed, packed) = {
         let hive = HIVE.read();
-        for (i, n) in names.iter().enumerate() {
-            let (_, kind, data) = hive.value(key, n).map_err(status)?;
-            while !packed.len().is_multiple_of(4) {
-                packed.push(0);
-            }
-            entries[i].DataOffset = packed.len() as u32;
-            entries[i].DataLength = data.len() as u32;
-            entries[i].Type = kind;
-            packed.extend_from_slice(data);
+        let mut needed: usize = 0;
+        for n in &names {
+            let (_, _, data) = hive.value(key, n).map_err(status)?;
+            let aligned = needed
+                .checked_next_multiple_of(4)
+                .ok_or(STATUS_BUFFER_OVERFLOW)?;
+            needed = aligned
+                .checked_add(data.len())
+                .ok_or(STATUS_BUFFER_OVERFLOW)?;
         }
-    }
+        if needed > buf_cap {
+            (needed, None)
+        } else {
+            let mut packed = crate::rt::try_vec_with_capacity::<u8>(needed)?;
+            for (i, n) in names.iter().enumerate() {
+                let (_, kind, data) = hive.value(key, n).map_err(status)?;
+                while !packed.len().is_multiple_of(4) {
+                    packed.push(0);
+                }
+                entries[i].DataOffset = packed.len() as u32;
+                entries[i].DataLength = data.len() as u32;
+                entries[i].Type = kind;
+                packed.extend_from_slice(data);
+            }
+            (needed, Some(packed))
+        }
+    };
 
-    let needed = packed.len();
-    required_buffer_length.write_opt(needed as u32)?;
-    if needed > buf_cap {
+    required_buffer_length.write_opt(u32::try_from(needed).unwrap_or(u32::MAX))?;
+    let Some(packed) = packed else {
         return Ok(STATUS_BUFFER_OVERFLOW);
-    }
+    };
     if needed != 0 && !value_buffer.is_null() {
         value_buffer.copy_from_slice(&packed)?;
     }
@@ -2180,9 +2213,45 @@ mod embedded_tests {
         let root = build(&mut hive, None, &laid, false, None)?;
         let path = wide("Machine\\System\\CurrentControlSet\\NkOverlay");
         match hive.open(root, &path) {
-            Ok(_) => Ok(()),
-            Err(_) => Err("an overlay's control set is not the current one"),
+            Ok(_) => {}
+            Err(_) => return Err("an overlay's control set is not the current one"),
         }
+        // Unparsable ancestor SD must fail closed (STATUS_ACCESS_DENIED) for
+        // UserMode subkey creation rather than skipping the access check.
+        let parent_id = {
+            let mut live = HIVE.lock();
+            let root_id = live.root().map_err(|_| "live hive has no root")?;
+            let (p, _) = live
+                .create(root_id, &wide("NkCorruptParentSdTest"))
+                .map_err(|_| "failed to create corrupt-SD test parent key")?;
+            live.set_security(p, &[1, 0, 4, 0x80, 9, 9])
+                .map_err(|_| "failed to set corrupt SD on test parent key")?;
+            p
+        };
+        let anon_tok = nk_se::token::Token::anonymous();
+        let create_res = create_below_id(
+            parent_id,
+            &wide("Child"),
+            0,
+            &[],
+            Ok(None),
+            Some(&anon_tok),
+            nk_ntabi::io::USER_MODE,
+        );
+        {
+            let mut live = HIVE.lock();
+            if let Ok((child_id, _, _)) = create_res {
+                live.closed(child_id);
+                let _ = live.delete(child_id);
+            }
+            let _ = live.delete(parent_id);
+        }
+        if create_res.err() != Some(STATUS_ACCESS_DENIED) {
+            return Err(
+                "UserMode subkey creation under unparsable ancestor SD did not fail closed",
+            );
+        }
+        Ok(())
     }
 }
 #[cfg(feature = "selftest")]

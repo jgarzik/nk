@@ -23,6 +23,12 @@ pub static NKT: Group = Group {
     manual: true,
 };
 
+pub static SYSCALL_STORM: Group = Group {
+    names: &["user.syscall-storm"],
+    run: run_syscall_storm,
+    manual: true,
+};
+
 pub static AUTOCHK_CLEAN: Group = Group {
     names: &["user.autochk.clean"],
     run: run_autochk_clean,
@@ -86,6 +92,7 @@ pub static WIN32_CONSOLE: Group = Group {
 pub static GROUPS: &[&Group] = &[
     &GROUP,
     &NKT,
+    &SYSCALL_STORM,
     &AUTOCHK_CLEAN,
     &AUTOCHK_DIRTY,
     &SVC_TRAP,
@@ -111,6 +118,11 @@ fn run(r: &mut Report, _info: &BootInfo) {
 #[cfg(not(target_arch = "x86_64"))]
 fn run_nkt(r: &mut Report, _info: &BootInfo) {
     r.skip("user.nkt", format_args!("x86-64 only"));
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn run_syscall_storm(r: &mut Report, _info: &BootInfo) {
+    r.skip("user.syscall-storm", format_args!("x86-64 only"));
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -315,6 +327,67 @@ nk_user_stub_cli:
 nk_user_stub_cli_end:
 
     .balign 16
+    .globl nk_user_stub_compat_cs
+nk_user_stub_compat_cs:
+    push 0x23
+    lea rax, [rip + 1f]
+    push rax
+    retfq
+1:
+    ud2
+    .globl nk_user_stub_compat_cs_end
+nk_user_stub_compat_cs_end:
+
+    .balign 16
+    .globl nk_user_stub_gs_waiter
+nk_user_stub_gs_waiter:
+    mov r12, rcx
+    sub rsp, 0x40
+    mov qword ptr [rsp + 0x28], 0        // InitialState = FALSE
+    lea r10, [r12 + 0x48]
+    mov edx, 0x1F0003
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, 72                          // nr::NtCreateEvent
+    syscall
+    add rsp, 0x40
+    mov r10, qword ptr [r12 + 0x48]
+    xor edx, edx
+    xor r8d, r8d
+    mov eax, 4                           // nr::NtWaitForSingleObject
+    syscall
+    mov rax, gs:[0x30]
+    mov qword ptr [r12 + 0x50], rax
+    mov r10, qword ptr [r12 + 0x48]
+    mov eax, 15                          // nr::NtClose
+    syscall
+    xor r10d, r10d
+    xor edx, edx
+    mov eax, 83                          // nr::NtTerminateThread
+    syscall
+    ud2
+    .globl nk_user_stub_gs_waiter_end
+nk_user_stub_gs_waiter_end:
+
+    .balign 16
+    .globl nk_user_stub_gs_clobber
+nk_user_stub_gs_clobber:
+    mov r12, rcx
+    mov eax, 0x2B
+    mov gs, ax
+    mov r10, qword ptr [r12 + 0x48]
+    xor edx, edx
+    mov eax, 14                          // nr::NtSetEvent
+    syscall
+    xor r10d, r10d
+    xor edx, edx
+    mov eax, 83                          // nr::NtTerminateThread
+    syscall
+    ud2
+    .globl nk_user_stub_gs_clobber_end
+nk_user_stub_gs_clobber_end:
+
+    .balign 16
     .globl nk_user_stub_read_ptr
 nk_user_stub_read_ptr:
     mov rax, qword ptr [rcx]
@@ -378,7 +451,7 @@ nk_user_stub_cb_main:
     cmp r15, rax
     jne 9f
     mov dword ptr [r12 + 0x28], 1
-    // 3. ARCH-7 regression: shadow syscall 0x1002 enters KeUserModeCallback(api=3),
+    // 3. regression: shadow syscall 0x1002 enters KeUserModeCallback(api=3),
     //    where Ring 3 invokes NtTerminateThread(0, 0). The callback must unwind
     //    cleanly to the outer kernel frame (running its Rust Drop) before exit.
     mov eax, 0x1002
@@ -457,7 +530,7 @@ nk_user_stub_cb_dispatch:
     syscall
     ud2
 
-3:  // ARCH-7 callback (ApiNumber == 3): terminate current thread inside callback.
+3:  // callback (ApiNumber == 3): terminate current thread inside callback.
     xor r10d, r10d
     xor edx, edx
     mov eax, 83                         // nr::NtTerminateThread
@@ -633,6 +706,47 @@ nk_user_stub_cli:
 nk_user_stub_cli_end:
 
     .balign 16
+    .globl nk_user_stub_gs_waiter
+nk_user_stub_gs_waiter:
+    mov x19, x0
+    add x0, x19, #0x48
+    movz x1, #0x0003
+    movk x1, #0x001f, lsl #16
+    mov x2, xzr
+    mov x3, xzr
+    mov x4, xzr
+    svc #72                              // nr::NtCreateEvent
+    ldr x0, [x19, #0x48]
+    mov x1, xzr
+    mov x2, xzr
+    svc #4                               // nr::NtWaitForSingleObject
+    mrs x0, tpidr_el0
+    str x0, [x19, #0x50]
+    ldr x0, [x19, #0x48]
+    svc #15                              // nr::NtClose
+    mov x0, xzr
+    mov x1, xzr
+    svc #83                              // nr::NtTerminateThread
+    brk #0
+    .globl nk_user_stub_gs_waiter_end
+nk_user_stub_gs_waiter_end:
+
+    .balign 16
+    .globl nk_user_stub_gs_clobber
+nk_user_stub_gs_clobber:
+    mov x19, x0
+    msr tpidr_el0, xzr
+    ldr x0, [x19, #0x48]
+    mov x1, xzr
+    svc #14                              // nr::NtSetEvent
+    mov x0, xzr
+    mov x1, xzr
+    svc #83                              // nr::NtTerminateThread
+    brk #0
+    .globl nk_user_stub_gs_clobber_end
+nk_user_stub_gs_clobber_end:
+
+    .balign 16
     .globl nk_user_stub_read_ptr
 nk_user_stub_read_ptr:
     ldr x1, [x0]
@@ -718,7 +832,7 @@ nk_user_stub_cb_main:
     b.ne 9f
     mov w0, #1
     str w0, [x19, #0x28]
-    // 3. ARCH-7 regression: shadow syscall 0x1002 enters KeUserModeCallback(api=3),
+    // 3. regression: shadow syscall 0x1002 enters KeUserModeCallback(api=3),
     //    where EL0 invokes NtTerminateThread(0, 0).
     svc #0x1002
 9:
@@ -786,7 +900,7 @@ nk_user_stub_cb_dispatch:
     svc #5                              // nr::NtCallbackReturn
     brk #0
 
-3:  // ARCH-7 callback (ApiNumber == 3): terminate current thread inside callback.
+3:  // callback (ApiNumber == 3): terminate current thread inside callback.
     mov x0, xzr
     mov x1, xzr
     svc #83                             // nr::NtTerminateThread
@@ -814,6 +928,14 @@ nk_user_stub_cb_end:
         static nk_user_stub_read_kernel_end: u8;
         static nk_user_stub_cli: u8;
         static nk_user_stub_cli_end: u8;
+        #[cfg(target_arch = "x86_64")]
+        static nk_user_stub_compat_cs: u8;
+        #[cfg(target_arch = "x86_64")]
+        static nk_user_stub_compat_cs_end: u8;
+        static nk_user_stub_gs_waiter: u8;
+        static nk_user_stub_gs_waiter_end: u8;
+        static nk_user_stub_gs_clobber: u8;
+        static nk_user_stub_gs_clobber_end: u8;
         static nk_user_stub_read_ptr: u8;
         static nk_user_stub_read_ptr_end: u8;
         static nk_user_stub_spin: u8;
@@ -823,12 +945,31 @@ nk_user_stub_cb_end:
         static nk_user_stub_cb_end: u8;
     }
 
+    fn enter_user_trampoline(arg: usize) {
+        let off = (arg as u64) & 0xFFFF;
+        let rsp = if off == 0 { STACK_RSP } else { DATA_VA + 0xD00 };
+        // SAFETY: thread belongs to `proc`, which has `CODE_VA` mapped `USER_RX`
+        // and `DATA_VA` mapped `USER_RW`.
+        unsafe { arch::user::enter_user_mode(CODE_VA + off, rsp, DATA_VA, 0) }
+    }
+
     fn run_user_snippet(
         proc: *mut process::Process,
         code_pa: u64,
         start: *const u8,
         end: *const u8,
         teb: u64,
+    ) -> Result<(), &'static str> {
+        run_user_snippet_on(proc, code_pa, start, end, teb, thread::ANYWHERE)
+    }
+
+    fn run_user_snippet_on(
+        proc: *mut process::Process,
+        code_pa: u64,
+        start: *const u8,
+        end: *const u8,
+        teb: u64,
+        affinity: u64,
     ) -> Result<(), &'static str> {
         // SAFETY: `start..end` is a valid `.rdata` stub smaller than one page;
         // `code_pa` is our owned physical code frame mapped at `CODE_VA`.
@@ -841,19 +982,8 @@ nk_user_stub_cb_end:
             arch::sync_icache(dst, mm::PAGE_SIZE);
         }
 
-        fn enter_trampoline(arg: usize) {
-            let _ = arg;
-            // SAFETY: thread belongs to `proc`, which has `CODE_VA` mapped `USER_RX`
-            // and `DATA_VA` mapped `USER_RW`.
-            unsafe { arch::user::enter_user_mode(CODE_VA, STACK_RSP, DATA_VA, 0) }
-        }
-
-        let t = thread::create_unstarted(
-            enter_trampoline,
-            0,
-            thread::NORMAL_PRIORITY,
-            thread::ANYWHERE,
-        )?;
+        let t =
+            thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, affinity)?;
         // SAFETY: `t` is unstarted and `proc` is a live process.
         unsafe {
             thread::assign_process(t, proc);
@@ -865,6 +995,14 @@ nk_user_stub_cb_end:
         Ok(())
     }
 
+    struct OwnedTestFrame(u64);
+    impl Drop for OwnedTestFrame {
+        fn drop(&mut self) {
+            // SAFETY: unmapped frame exclusively owned by this test.
+            unsafe { mm::free_frames(self.0, 1) };
+        }
+    }
+
     pub fn run() -> Result<(), &'static str> {
         // SAFETY: `process::system()` is live for the lifetime of the kernel.
         let proc_ref = unsafe { process::create_minimal(b"stub.exe", process::system(), false) }
@@ -874,23 +1012,17 @@ nk_user_stub_cb_end:
         let Some(space) = (unsafe { process::address_space(proc) }) else {
             return Err("stub user process has no AddressSpace");
         };
-        let Some(code_pa) = mm::alloc_frames(1) else {
-            return Err("out of memory for user stub code page");
-        };
-        let Some(data_pa) = mm::alloc_frames(1) else {
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(code_pa, 1) };
-            return Err("out of memory for user stub data/stack page");
-        };
+        let code_frame =
+            OwnedTestFrame(mm::alloc_frames(1).ok_or("out of memory for user stub code page")?);
+        let data_frame = OwnedTestFrame(
+            mm::alloc_frames(1).ok_or("out of memory for user stub data/stack page")?,
+        );
+        let (code_pa, data_pa) = (code_frame.0, data_frame.0);
         if space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_err()
             || space.map_page(DATA_VA, data_pa, Prot::USER_RW).is_err()
         {
             let _ = space.unmap_page(CODE_VA);
             let _ = space.unmap_page(DATA_VA);
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(code_pa, 1) };
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(data_pa, 1) };
             return Err("failed to map user stub pages");
         }
 
@@ -1028,6 +1160,92 @@ nk_user_stub_cb_end:
                 return Err("Ring 3 `cli` did not raise STATUS_PRIVILEGED_INSTRUCTION");
             }
 
+            // Isolation check 4: Ring 3 far return into 32-bit compatibility CS (0x23)
+            // must fault before reaching the target instruction (`ud2`).
+            #[cfg(target_arch = "x86_64")]
+            {
+                arch::user::set_exception_observer(true);
+                run_user_snippet(
+                    proc,
+                    code_pa,
+                    &raw const nk_user_stub_compat_cs,
+                    &raw const nk_user_stub_compat_cs_end,
+                    0,
+                )?;
+                arch::user::set_exception_observer(false);
+                let (code, _, _, _) = arch::user::observed_exception();
+                if code != STATUS_ACCESS_VIOLATION as u32 {
+                    return Err(
+                        "Ring 3 far return into CS=0x23 did not raise STATUS_ACCESS_VIOLATION",
+                    );
+                }
+            }
+
+            // Isolation check 5: a Ring 3 thread zeroing its own user GS/TPIDR base
+            // must not leak base 0 to another thread with the same TEB VA switched
+            // in on the same CPU.
+            {
+                const CLOBBER_OFF: usize = 0x200;
+                // SAFETY: `code_pa` and `data_pa` are our owned pages; both stubs fit
+                // cleanly in `[0, 0x200)` and `[0x200, PAGE_SIZE)`.
+                unsafe {
+                    let w_start = &raw const nk_user_stub_gs_waiter;
+                    let w_len =
+                        (&raw const nk_user_stub_gs_waiter_end).offset_from(w_start) as usize;
+                    let c_start = &raw const nk_user_stub_gs_clobber;
+                    let c_len =
+                        (&raw const nk_user_stub_gs_clobber_end).offset_from(c_start) as usize;
+                    assert!(w_len <= CLOBBER_OFF && CLOBBER_OFF + c_len <= mm::PAGE_SIZE);
+                    let dst = mm::phys_to_virt(code_pa);
+                    core::ptr::write_bytes(dst, 0xCC, mm::PAGE_SIZE);
+                    core::ptr::copy_nonoverlapping(w_start, dst, w_len);
+                    core::ptr::copy_nonoverlapping(c_start, dst.add(CLOBBER_OFF), c_len);
+                    arch::sync_icache(dst, mm::PAGE_SIZE);
+                    let data = mm::phys_to_virt(data_pa);
+                    data.add(0x48).cast::<u64>().write(0);
+                    data.add(0x50).cast::<u64>().write(0);
+                }
+                let waiter = thread::create_unstarted(
+                    enter_user_trampoline,
+                    0,
+                    thread::NORMAL_PRIORITY + 1,
+                    1,
+                )?;
+                let clobber = thread::create_unstarted(
+                    enter_user_trampoline,
+                    CLOBBER_OFF,
+                    thread::NORMAL_PRIORITY,
+                    1,
+                )?;
+                arch::user::set_exception_observer(true);
+                // SAFETY: `waiter` and `clobber` are unstarted and `proc` is live.
+                let seen_teb = unsafe {
+                    thread::assign_process(waiter, proc);
+                    thread::set_teb(waiter, TEB_VA);
+                    thread::assign_process(clobber, proc);
+                    thread::set_teb(clobber, TEB_VA);
+                    thread::begin(waiter);
+                    let ev_slot = mm::phys_to_virt(data_pa)
+                        .add(0x48)
+                        .cast::<core::sync::atomic::AtomicU64>();
+                    while (*ev_slot).load(core::sync::atomic::Ordering::Acquire) == 0 {
+                        thread::yield_now();
+                    }
+                    thread::begin(clobber);
+                    wait::KeWaitForSingleObject(clobber.cast(), 0, 0, 0, core::ptr::null());
+                    wait::KeWaitForSingleObject(waiter.cast(), 0, 0, 0, core::ptr::null());
+                    object::dereference(clobber.cast());
+                    object::dereference(waiter.cast());
+                    mm::phys_to_virt(data_pa).add(0x50).cast::<u64>().read()
+                };
+                arch::user::set_exception_observer(false);
+                if seen_teb != TEB_VA {
+                    return Err(
+                        "user GS/TPIDR base was not reloaded across same-TEB context switch",
+                    );
+                }
+            }
+
             // Arch check: `SystemProcessorInformation` must report native
             // `ProcessorArchitecture` (9 on x86-64, 12 on arm64).
             let mut proc_info = [0u8; 12];
@@ -1107,6 +1325,35 @@ nk_user_stub_cb_end:
                 {
                     return Err("Ring 3 guard-page read did not raise STATUS_GUARD_PAGE_VIOLATION");
                 }
+                // Ring 3 reading a kernel-stack guard page (e.g. CPU 0's DPC
+                // stack guard) must report `STATUS_ACCESS_VIOLATION` identically
+                // to any other kernel address, never `STATUS_UNSUCCESSFUL`.
+                let dpc_guard_va = arch::percpu_of(0)
+                    .ok_or("CPU 0 percpu missing")?
+                    .dpcs()
+                    .stack()
+                    .base
+                    - mm::PAGE_SIZE as u64;
+                // SAFETY: `data_pa` is our owned page mapped at `DATA_VA`.
+                unsafe {
+                    mm::phys_to_virt(data_pa).cast::<u64>().write(dpc_guard_va);
+                }
+                arch::user::set_exception_observer(true);
+                run_user_snippet_on(
+                    proc,
+                    code_pa,
+                    &raw const nk_user_stub_read_ptr,
+                    &raw const nk_user_stub_read_ptr_end,
+                    0,
+                    1u64 << 0,
+                )?;
+                arch::user::set_exception_observer(false);
+                let (kcode, _, _, kinfo1) = arch::user::observed_exception();
+                if kcode != crate::ke::seh::STATUS_ACCESS_VIOLATION || kinfo1 != dpc_guard_va {
+                    return Err(
+                        "Ring 3 read of kernel-stack guard did not raise STATUS_ACCESS_VIOLATION",
+                    );
+                }
             }
 
             // EL0 termination check: start a spinning user thread, request
@@ -1122,12 +1369,8 @@ nk_user_stub_cb_end:
                     arch::sync_icache(dst, mm::PAGE_SIZE);
                     mm::phys_to_virt(data_pa).cast::<u32>().write_volatile(0);
                 }
-                fn spin_trampoline(_: usize) {
-                    // SAFETY: `CODE_VA` and `DATA_VA` are mapped in `proc`.
-                    unsafe { arch::user::enter_user_mode(CODE_VA, STACK_RSP, DATA_VA, 0) }
-                }
                 let t = thread::create_unstarted(
-                    spin_trampoline,
+                    enter_user_trampoline,
                     0,
                     thread::NORMAL_PRIORITY,
                     thread::ANYWHERE,
@@ -1157,14 +1400,12 @@ nk_user_stub_cb_end:
             Ok(())
         })();
 
-        // Unmap and free user data/code frames before dropping `proc_ref` so
-        // `AddressSpace::destroy` frees all page tables with zero frame leaks.
+        // Unmap user data/code frames before dropping `OwnedTestFrame` and
+        // `proc_ref` so `AddressSpace::destroy` frees all page tables cleanly.
         let _ = space.unmap_page(CODE_VA);
         let _ = space.unmap_page(DATA_VA);
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(code_pa, 1) };
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(data_pa, 1) };
+        drop(code_frame);
+        drop(data_frame);
         drop(proc_ref);
 
         res
@@ -2131,6 +2372,17 @@ nk_user_stub_cb_end:
                     "\\Device\\Test\\synth.exe".encode_utf16().collect();
                 let img_sec = mm::view::create_image_section_from_bytes(&img_name, &pe_bytes)
                     .map_err(|_| "create_image_section_from_bytes failed")?;
+                // Crafted PE whose `.reloc` directory exceeds file size / cap must be
+                // rejected with `STATUS_INVALID_IMAGE_FORMAT` before allocating pool.
+                let mut reloc_bomb = synthetic_pe_image(pref);
+                reloc_bomb[0x98 + 56..0x98 + 60].copy_from_slice(&0x0200_4000u32.to_le_bytes());
+                reloc_bomb[0x98 + 116 + 5 * 8..0x98 + 120 + 5 * 8]
+                    .copy_from_slice(&0x0200_0000u32.to_le_bytes());
+                if mm::view::create_image_section_from_bytes(&img_name, &reloc_bomb).err()
+                    != Some(nk_ntabi::status::STATUS_INVALID_IMAGE_FORMAT)
+                {
+                    return Err("oversized virtual .reloc directory was not rejected");
+                }
                 let img_info = mm::view::image_info(img_sec.as_ptr())
                     .ok_or("missing SECTION_IMAGE_INFORMATION")?;
                 if img_info.TransferAddress != pref + 0x1000
@@ -2409,10 +2661,12 @@ nk_user_stub_cb_end:
                 if heap != base2 {
                     return Err("Session 2 RtlCreateHeap failed");
                 }
-                // SAFETY: `heap` is live.
-                let a = unsafe { crate::rtl::heap::RtlAllocateHeap(heap, 0, 64) };
-                // SAFETY: `heap` is live.
-                let b = unsafe { crate::rtl::heap::RtlAllocateHeap(heap, 0, 64) };
+                let alloc = |sz: usize| {
+                    // SAFETY: `heap` is live for the duration of this scope.
+                    unsafe { crate::rtl::heap::RtlAllocateHeap(heap, 0, sz) }
+                };
+                let a = alloc(64);
+                let b = alloc(64);
                 if a.is_null() || b.is_null() {
                     return Err("Session 2 RtlAllocateHeap failed");
                 }
@@ -2424,10 +2678,13 @@ nk_user_stub_cb_end:
                     return Err("Session 2 RtlFreeHeap failed");
                 }
                 // Coalesced [a..b+64] must satisfy a single 128-byte alloc at `a`.
-                // SAFETY: `heap` is live.
-                let c = unsafe { crate::rtl::heap::RtlAllocateHeap(heap, 0, 128) };
+                let c = alloc(128);
                 if c != a {
                     return Err("RegionHeap failed to coalesce adjacent freed spans");
+                }
+                // Sizes near `usize::MAX` must fail with NULL instead of overflowing `align_up`.
+                if !alloc(usize::MAX - 7).is_null() || !alloc(usize::MAX).is_null() {
+                    return Err("RtlAllocateHeap near usize::MAX did not return null");
                 }
                 Ok(())
             })();
@@ -2583,6 +2840,17 @@ nk_user_stub_cb_end:
             }
         }
 
+        static DEPTH1_STACK_BASE: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static DEPTH2_STACK_BASE: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static DEPTH2_SEGMENTS: AtomicU32 = AtomicU32::new(0);
+        static DEPTH1_AFTER_SEGMENTS: AtomicU32 = AtomicU32::new(u32::MAX);
+        DEPTH1_STACK_BASE.store(0, Ordering::SeqCst);
+        DEPTH2_STACK_BASE.store(0, Ordering::SeqCst);
+        DEPTH2_SEGMENTS.store(0, Ordering::SeqCst);
+        DEPTH1_AFTER_SEGMENTS.store(u32::MAX, Ordering::SeqCst);
+
         /// Shadow service 0x1000 (0 stack args): triggers depth-1 KeUserModeCallback.
         ///
         /// # Safety
@@ -2591,6 +2859,7 @@ nk_user_stub_cb_end:
             if a0 != 0xAA || a1 != 0xBB || a2 != 0xCC || a3 != 0xDD {
                 return STATUS_UNSUCCESSFUL as u32 as usize;
             }
+            DEPTH1_STACK_BASE.store(thread::active_stack_bounds().0, Ordering::SeqCst);
             let input: u64 = 0x1122_3344_5566_7788;
             let mut out_buf: *mut c_void = core::ptr::null_mut();
             let mut out_len: u32 = 0;
@@ -2604,6 +2873,7 @@ nk_user_stub_cb_end:
                     &raw mut out_len,
                 )
             };
+            DEPTH1_AFTER_SEGMENTS.store(thread::segments_in_use() as u32, Ordering::SeqCst);
             if st != STATUS_SUCCESS || out_len != 8 || out_buf.is_null() {
                 return STATUS_UNSUCCESSFUL as u32 as usize;
             }
@@ -2643,6 +2913,8 @@ nk_user_stub_cb_end:
                 thread::object_field::<u8>(me, nk_ntabi::thread::CALLBACK_NESTING_LEVEL).read()
             };
             DEPTH2_NESTING.store(u32::from(nest), Ordering::SeqCst);
+            DEPTH2_STACK_BASE.store(thread::active_stack_bounds().0, Ordering::SeqCst);
+            DEPTH2_SEGMENTS.store(thread::segments_in_use() as u32, Ordering::SeqCst);
             let sum = (a0 + a1 + a2 + a3 + a4 + a5) as u64;
             let mut out_buf: *mut c_void = core::ptr::null_mut();
             let mut out_len: u32 = 0;
@@ -2681,7 +2953,7 @@ nk_user_stub_cb_end:
         CB_TERM_STATUS.store(0, Ordering::SeqCst);
 
         /// Shadow service 0x1002: enters `KeUserModeCallback(api=3)` whose user
-        /// code calls `NtTerminateThread(0, 0)`. Verifies `ARCH-7`: the callback
+        /// code calls `NtTerminateThread(0, 0)`. Verifies the callback
         /// unwinds with `STATUS_THREAD_IS_TERMINATING` so our Rust RAII drop
         /// guard executes before the thread exits.
         ///
@@ -2842,6 +3114,17 @@ nk_user_stub_cb_end:
             }
             if DEPTH2_NESTING.load(Ordering::SeqCst) != 1 {
                 return Err("CallbackNestingLevel was not 1 on entry to depth-2 shadow syscall");
+            }
+            if DEPTH2_SEGMENTS.load(Ordering::SeqCst) != 1
+                || DEPTH1_STACK_BASE.load(Ordering::SeqCst)
+                    == DEPTH2_STACK_BASE.load(Ordering::SeqCst)
+            {
+                return Err(
+                    "nested KeUserModeCallback did not run on a fresh kernel stack segment",
+                );
+            }
+            if DEPTH1_AFTER_SEGMENTS.load(Ordering::SeqCst) != 0 {
+                return Err("KeUserModeCallback did not release its kernel stack segment on return");
             }
             if PROC_INIT.load(Ordering::SeqCst) != 1 || THREAD_INIT.load(Ordering::SeqCst) != 1 {
                 return Err("PsConvertToGuiThread did not invoke process+thread init callouts once");
@@ -3444,7 +3727,7 @@ nk_user_stub_cb_end:
                 "exit-time teardown did not immediately free private frames while handle held",
             );
         }
-        // 9. ARCH-6 / M-10: preferred-base `SEC_IMAGE` and `Pagefile` sections
+        // 9. M-10: preferred-base `SEC_IMAGE` and `Pagefile` sections
         //    live on PFN prototype subsections, trim cleanly to `Standby` /
         //    `ModifiedNoWrite`, and soft-fault back to the same physical frame.
         {
@@ -3761,11 +4044,49 @@ fn run(r: &mut Report, _info: &BootInfo) {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn run_nkt(r: &mut Report, info: &BootInfo) {
+fn run_nkt_process(
+    r: &mut Report,
+    info: &BootInfo,
+    test_name: &str,
+    cmdline: &str,
+) -> Option<nk_ntabi::status::NTSTATUS> {
     use crate::ke::wait;
     use nk_ntabi::process as proc_layout;
     use nk_ntabi::status::NTSTATUS;
 
+    let (proc_ref, _th_ref) =
+        match crate::ps::user::start_first(info, "\\SystemRoot\\System32\\nkt.exe", cmdline) {
+            Ok(pair) => pair,
+            Err(st) => {
+                r.fail(test_name, format_args!("start_first failed: {st:#010x}"));
+                return None;
+            }
+        };
+    // Wait up to 30 seconds for `nkt.exe` to complete.
+    // SAFETY: `proc_ref` holds a live `EPROCESS` dispatcher object.
+    let wait_st = unsafe { wait::wait(Some(proc_ref.as_ptr().cast()), Some(-300_000_000)) };
+    if wait_st != 0 {
+        r.fail(
+            test_name,
+            format_args!("timed out waiting for nkt.exe (wait={wait_st:#x})"),
+        );
+        return None;
+    }
+    // SAFETY: `proc_ref` is live and terminated.
+    let exit_status = unsafe {
+        proc_ref
+            .as_ptr()
+            .cast::<u8>()
+            .add(proc_layout::EXIT_STATUS)
+            .cast::<NTSTATUS>()
+            .read()
+    };
+    kprintln!("");
+    Some(exit_status)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run_nkt(r: &mut Report, info: &BootInfo) {
     const EXPECTED: &[u8] = include_str!("../../oracle/user/nkt.txt").as_bytes();
     const OUT_PATH: &str = "\\Device\\BootDevice\\nkt.txt";
 
@@ -3783,39 +4104,14 @@ fn run_nkt(r: &mut Report, info: &BootInfo) {
     let kd_link: alloc::vec::Vec<u16> = "\\KnownDlls\\KnownDllPath".encode_utf16().collect();
     let kd_target: alloc::vec::Vec<u16> = "C:\\Windows\\System32".encode_utf16().collect();
     let _ = crate::ob::insert_link(&kd_link, &kd_target);
-    let (proc_ref, _th_ref) = match crate::ps::user::start_first(
+    let Some(exit_status) = run_nkt_process(
+        r,
         info,
-        "\\SystemRoot\\System32\\nkt.exe",
+        "user.nkt",
         "\\SystemRoot\\System32\\nkt.exe \\Device\\BootDevice\\nkt.txt",
-    ) {
-        Ok(pair) => pair,
-        Err(st) => {
-            r.fail("user.nkt", format_args!("start_first failed: {st:#010x}"));
-            return;
-        }
-    };
-    // Wait up to 30 seconds for `nkt.exe` to complete.
-    // SAFETY: `proc_ref` holds a live `EPROCESS` dispatcher object.
-    let wait_st = unsafe { wait::wait(Some(proc_ref.as_ptr().cast()), Some(-300_000_000)) };
-    if wait_st != 0 {
-        r.fail(
-            "user.nkt",
-            format_args!("timed out waiting for nkt.exe (wait={wait_st:#x})"),
-        );
+    ) else {
         return;
-    }
-    // SAFETY: `proc_ref` is live and terminated.
-    let exit_status = unsafe {
-        proc_ref
-            .as_ptr()
-            .cast::<u8>()
-            .add(proc_layout::EXIT_STATUS)
-            .cast::<NTSTATUS>()
-            .read()
     };
-    // Ensure any partial line from `autochk.exe`'s `NtDisplayString` is
-    // terminated before emitting the structured `NK-TEST` verdict line.
-    kprintln!("");
     if exit_status != 0 {
         r.fail(
             "user.nkt",
@@ -3850,6 +4146,49 @@ fn run_nkt(r: &mut Report, info: &BootInfo) {
             "ntdll.dll + nkt.exe exited 0 and matched oracle/user/nkt.txt ({} bytes)",
             got.len()
         ),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run_syscall_storm(r: &mut Report, info: &BootInfo) {
+    const WITNESS_PATH: &str = "\\Device\\BootDevice\\storm.txt";
+    crate::test::keeps_what_it_started();
+    let Some(exit_status) = run_nkt_process(
+        r,
+        info,
+        "user.syscall-storm",
+        "\\SystemRoot\\System32\\nkt.exe --syscall-storm",
+    ) else {
+        return;
+    };
+    if exit_status != 0 {
+        r.fail(
+            "user.syscall-storm",
+            format_args!("nkt.exe --syscall-storm exited with status {exit_status:#010x}"),
+        );
+        return;
+    }
+    let witness = match crate::ps::sysdll::read_file_bytes(WITNESS_PATH) {
+        Ok(bytes) => bytes,
+        Err(st) => {
+            r.fail(
+                "user.syscall-storm",
+                format_args!("reading storm witness {WITNESS_PATH} failed: {st:#010x}"),
+            );
+            return;
+        }
+    };
+    let text = core::str::from_utf8(&witness).unwrap_or("").trim();
+    if !text.starts_with("NKT storm OK:") || text.contains("FAIL") {
+        r.fail(
+            "user.syscall-storm",
+            format_args!("unexpected storm witness: {text:?}"),
+        );
+        return;
+    }
+    r.ok_with(
+        "user.syscall-storm",
+        format_args!("{text} (all 471 NT services + unregistered shadow/invalid boundary probes)"),
     );
 }
 
@@ -4676,7 +5015,7 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     // Assemble a minimal Ring 3 stub that invokes SSDT slot #0x47 (`NtAddAtom`,
     // unimplemented), stores the returned `NTSTATUS` at `[sp]` (`STACK_VA + 0xF00`),
     // and exits cleanly via `NtTerminateThread(0, 0)` (slot #0x53), proving
-    // Windows-matching `STATUS_NOT_IMPLEMENTED` without bugchecking (`SEC-3`).
+    // Windows-matching `STATUS_NOT_IMPLEMENTED` without bugchecking.
     const CODE_VA: u64 = 0x0040_0000;
     const STACK_VA: u64 = 0x0041_0000;
     const STACK_OFF: usize = 0xF00;

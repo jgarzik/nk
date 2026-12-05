@@ -47,7 +47,7 @@ const DO_BUS_ENUMERATED_DEVICE: u32 = 0x1000;
 
 /// The engine's mutex, the event its thread waits for, and what only
 /// the mutex's holder touches: which resources every device holds.
-/// Exclusively-borrowed wrapper for `ENGINE.claims` (`PNP-2`): enforces via an
+/// Exclusively-borrowed wrapper for `ENGINE.claims`: enforces via an
 /// atomic busy flag that neither concurrent threads nor recursive re-entry can
 /// ever materialize two live `&mut Claims` references, without raising IRQL or
 /// colliding with `Rank::TableLeaf` pool/tree locks inside claim closures.
@@ -101,7 +101,7 @@ struct Engine {
 }
 
 // SAFETY: the mutex and event are reached through kernel dispatcher routines;
-// `claims` is synchronized by `ClaimsCell` (`PNP-2`).
+// `claims` is synchronized by `ClaimsCell`.
 unsafe impl Sync for Engine {}
 
 static ENGINE: Engine = Engine {
@@ -233,7 +233,7 @@ fn serialised<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Run `f` on the table of claims under `ENGINE.claims` exclusion guard so
-/// concurrent or recursive callers can never alias `&mut Claims` (`PNP-2`).
+/// concurrent or recursive callers can never alias `&mut Claims`.
 fn with_claims<R>(f: impl FnOnce(&mut Claims) -> R) -> R {
     ENGINE.claims.with(f)
 }
@@ -390,7 +390,7 @@ fn collect_started_subtree(pdo: usize, out: &mut Vec<usize>) {
 }
 
 /// Recursively query-remove a device subtree (`PiCMQueryRemove` /
-/// `CM_Query_And_Remove_SubTree`) in two phases bottom-up (`PNP-1`):
+/// `CM_Query_And_Remove_SubTree`) in two phases bottom-up:
 /// Phase 1 checks open references and sends `IRP_MN_QUERY_REMOVE_DEVICE` to
 /// every started node, cancelling all previously queried nodes in reverse
 /// order with `IRP_MN_CANCEL_REMOVE_DEVICE` if any node vetoes.
@@ -1783,7 +1783,7 @@ fn finish_remove_subtree(pdo: usize) -> bool {
     }
     let device = pdo as *mut DEVICE_OBJECT;
     // Defer removal whenever open file handles/references still exist on the
-    // device stack — for both surprise AND orderly removal (`PNP-1`).
+    // device stack — for both surprise AND orderly removal.
     // SAFETY: the tree holds a pointer reference to `device`.
     if unsafe { device::stack_has_references(device) } {
         if !matches!(found.state, State::SurpriseRemoved | State::RemovePending) {

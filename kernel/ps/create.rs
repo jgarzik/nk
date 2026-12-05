@@ -167,7 +167,7 @@ fn read_param_string(
 }
 
 /// Parse a single-fetched `RTL_USER_PROCESS_PARAMETERS` byte block into its
-/// header copy and captured strings/environment (`SVC-5`).
+/// header copy and captured strings/environment.
 fn capture_process_params_bytes(
     raw_block: &[u8],
     rq: &capture::Requestor<'_>,
@@ -199,7 +199,7 @@ fn capture_process_params_bytes(
             let bytes_len = pp.EnvironmentSize & !1;
             if env_abs {
                 // SAFETY: `pp.Environment` and `pp.EnvironmentSize` come from the
-                // single-fetched `RTL_USER_PROCESS_PARAMETERS` snapshot (`SVC-4`).
+                // single-fetched `RTL_USER_PROCESS_PARAMETERS` snapshot.
                 let raw = unsafe {
                     capture::capture_bytes(
                         core::ptr::with_exposed_provenance(env_raw),
@@ -292,7 +292,7 @@ fn capture_process_params_bytes(
     ))
 }
 
-/// Capture caller's `RTL_USER_PROCESS_PARAMETERS` in a single fetch (`SVC-5`).
+/// Capture caller's `RTL_USER_PROCESS_PARAMETERS` in a single fetch.
 fn capture_process_params(
     params: capture::UserCounted<'_, capture::ProcessParamsSpec>,
     rq: &capture::Requestor<'_>,
@@ -324,12 +324,11 @@ pub unsafe extern "C" fn PsCaptureUserProcessParameters(
     if in_params.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mode = if (in_params.addr() as u64) < crate::mm::user::USER_PROBE_ADDRESS {
-        capture::PreviousMode::User
-    } else {
-        capture::PreviousMode::Kernel
-    };
-    // SAFETY: `mode` matches the address half of `in_params` per the contract.
+    // Use the calling thread's real `PreviousMode` rather than inferring mode
+    // from the pointer's address half so a UserMode request cannot read kernel
+    // memory by passing a kernel address.
+    let mode = capture::PreviousMode::from_raw(capture::mode());
+    // SAFETY: `in_params` is validated against the thread's real `PreviousMode`.
     let rq = unsafe { capture::Requestor::from_mode(mode) };
     // SAFETY: `in_params` is validated against `rq`.
     let counted = unsafe {
@@ -521,7 +520,6 @@ pub fn create_user_process<'s>(
                             attr.nested_user_in_buf(
                                 core::ptr::with_exposed_provenance(attr.value),
                                 attr.size,
-                                rq,
                             )
                         }
                         .capture_bytes(attr.size)?;
@@ -556,7 +554,6 @@ pub fn create_user_process<'s>(
                             attr.nested_user_in_buf(
                                 core::ptr::with_exposed_provenance(attr.value),
                                 byte_len,
-                                rq,
                             )
                         }
                         .capture_bytes(byte_len)?;
@@ -578,7 +575,6 @@ pub fn create_user_process<'s>(
                             attr.nested_user_in_buf(
                                 core::ptr::with_exposed_provenance(attr.value),
                                 byte_len,
-                                rq,
                             )
                         }
                         .capture_bytes(byte_len)?;
@@ -595,10 +591,9 @@ pub fn create_user_process<'s>(
                     let dst = unsafe {
                         attr.nested_user_out_union::<CLIENT_ID>(
                             core::ptr::with_exposed_provenance_mut(attr.value),
-                            rq,
                         )
                     };
-                    let ret = attr.nested_user_out(ret_field, rq);
+                    let ret = attr.nested_user_out(ret_field);
                     out_client_id = Some((dst, attr.size, ret));
                 }
                 PS_ATTR_TEB_ADDRESS => {
@@ -606,10 +601,9 @@ pub fn create_user_process<'s>(
                     let dst = unsafe {
                         attr.nested_user_out_union::<*mut c_void>(
                             core::ptr::with_exposed_provenance_mut(attr.value),
-                            rq,
                         )
                     };
-                    let ret = attr.nested_user_out(ret_field, rq);
+                    let ret = attr.nested_user_out(ret_field);
                     out_teb_addr = Some((dst, attr.size, ret));
                 }
                 PS_ATTR_IMAGE_INFO => {
@@ -617,10 +611,9 @@ pub fn create_user_process<'s>(
                     let dst = unsafe {
                         attr.nested_user_out_union::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>(
                             core::ptr::with_exposed_provenance_mut(attr.value),
-                            rq,
                         )
                     };
-                    let ret = attr.nested_user_out(ret_field, rq);
+                    let ret = attr.nested_user_out(ret_field);
                     out_image_info = Some((dst, attr.size, ret));
                 }
                 _ => {}
@@ -753,7 +746,8 @@ pub fn create_user_process<'s>(
         None
     };
 
-    // SAFETY: `parent_ptr` is live; enforce caller `mode` when opening the image (`SEC-7`).
+    // SAFETY: `parent_ptr` is live; enforce caller `mode` when opening the image
+    // and apply `proc_assigned_sd` before `publish_cid` and create-notify dispatch.
     let (proc_ref, params_va) = unsafe {
         user::create_process_with_params_as(
             &image_path,
@@ -763,14 +757,9 @@ pub fn create_user_process<'s>(
             initial_session_id,
             mode,
             explicit_token,
+            proc_assigned_sd.as_deref(),
         )
     }?;
-    if let Some(sd) = proc_assigned_sd {
-        // SAFETY: `proc_ref` is a live `PROCESS_TYPE` object.
-        if !unsafe { crate::ob::security::set(proc_ref.as_ptr().cast(), &sd) } {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
-        }
-    }
 
     let caller_suspended = (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;
 
@@ -848,7 +837,8 @@ pub fn create_user_process<'s>(
                 ),
                 None => return Err(STATUS_UNSUCCESSFUL),
             };
-        // SAFETY: `proc_ref` is live.
+        // SAFETY: `proc_ref` is live; `thr_assigned_sd` is installed before
+        // `publish_cid` and thread-create notify dispatch.
         let th_ref = unsafe {
             user::create_thread(
                 proc_ref.as_ptr(),
@@ -858,14 +848,9 @@ pub fn create_user_process<'s>(
                 stack_commit,
                 true,
                 true,
+                thr_assigned_sd.as_deref(),
             )
         }?;
-        if let Some(sd) = thr_assigned_sd {
-            // SAFETY: `th_ref` is a live `THREAD_TYPE` object.
-            if !unsafe { crate::ob::security::set(th_ref.as_ptr().cast(), &sd) } {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
-            }
-        }
 
         // SAFETY: `proc_ref` and `th_ref` are live.
         let (child_pid, child_tid, teb_va) = unsafe {

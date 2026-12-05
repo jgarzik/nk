@@ -18,7 +18,7 @@
 
 #![allow(non_snake_case)]
 
-use super::{EFI_RUNTIME, firmware_call};
+use super::{EFI_RUNTIME, EfiGuid as Guid, GetNextVariableName, firmware_call, runtime_services};
 use crate::ex::pushlock::PushLock;
 use crate::svc::capture;
 use alloc::vec::Vec;
@@ -32,47 +32,6 @@ use nk_ntabi::status::*;
 /// `PASSIVE_LEVEL` (never a `DISPATCH_LEVEL` spinlock, since UEFI runtime
 /// flash/NVRAM calls can take milliseconds and expect BSP passive execution).
 static FIRMWARE: PushLock<()> = PushLock::ranked(crate::ex::pushlock::PassiveRank::Firmware, ());
-
-/// Offsets in `EFI_RUNTIME_SERVICES`: its header's revision and size,
-/// and the four services.
-const REVISION: u64 = 8;
-const HEADER_SIZE: u64 = 12;
-const GET_VARIABLE: u64 = 0x48;
-const GET_NEXT_VARIABLE_NAME: u64 = 0x50;
-const SET_VARIABLE: u64 = 0x58;
-const QUERY_VARIABLE_INFO: u64 = 0x80;
-/// The first revision of the table that has `QueryVariableInfo`: 2.0.
-const REVISION_2_0: u32 = 0x0002_0000;
-
-type Guid = [u8; 16];
-type GetVariable =
-    unsafe extern "efiapi" fn(*const u16, *const Guid, *mut u32, *mut usize, *mut c_void) -> u64;
-type GetNextVariableName = unsafe extern "efiapi" fn(*mut usize, *mut u16, *mut Guid) -> u64;
-type SetVariable =
-    unsafe extern "efiapi" fn(*const u16, *const Guid, u32, usize, *const c_void) -> u64;
-type QueryVariableInfo = unsafe extern "efiapi" fn(u32, *mut u64, *mut u64, *mut u64) -> u64;
-
-/// The address of the service at `offset` of the firmware's runtime
-/// services table, if there is a table and it has the service.
-fn service(offset: u64) -> Option<usize> {
-    let table = EFI_RUNTIME.load(Ordering::Relaxed);
-    if table == 0 {
-        return None;
-    }
-    // SAFETY: firmware's runtime services table, reachable via the HHDM direct
-    // map regardless of the calling thread's active user CR3; its header says
-    // how far it goes.
-    unsafe {
-        let base = crate::mm::phys_to_virt(table);
-        let size = u64::from(base.add(HEADER_SIZE as usize).cast::<u32>().read());
-        let revision = base.add(REVISION as usize).cast::<u32>().read();
-        if offset + 8 > size || (offset == QUERY_VARIABLE_INFO && revision < REVISION_2_0) {
-            return None;
-        }
-        let address = base.add(offset as usize).cast::<usize>().read();
-        (address != 0).then_some(address)
-    }
-}
 
 /// Whether the machine has UEFI runtime services at all: without,
 /// every routine here is `STATUS_NOT_IMPLEMENTED`, as on a machine
@@ -90,7 +49,7 @@ pub(super) fn lock_firmware() -> crate::ex::pushlock::WriteGuard<'static, ()> {
 
 /// Call a variable service: one call at a time at `PASSIVE_LEVEL`, attached to
 /// `PsInitialSystemProcess` (so preemption inside UEFI runtime code always
-/// restores `SYSTEM_CR3` / `LOW_ROOT` instead of a user address space, HAL-1)
+/// restores `SYSTEM_CR3` / `LOW_ROOT` instead of a user address space)
 /// and pinned to the boot processor (CPU 0) with FPU/SIMD state preserved.
 fn call<R>(service: impl FnOnce() -> R) -> R {
     crate::ke::irql::expect_passive("UEFI runtime variable service");
@@ -162,7 +121,7 @@ unsafe fn get(
     value: *mut c_void,
     mut size: usize,
 ) -> (u64, usize, Option<u32>) {
-    let Some(address) = service(GET_VARIABLE) else {
+    let Some(get_var) = runtime_services().get_variable else {
         return (u64::MAX, size, None);
     };
     const UNWRITTEN: u32 = 0xDEAD_BEEF;
@@ -171,8 +130,7 @@ unsafe fn get(
     // pointers are to locals and, per the contract, the caller's
     // buffer.
     let status = call(|| unsafe {
-        let get: GetVariable = core::mem::transmute(address);
-        get(
+        get_var(
             name.as_ptr(),
             guid,
             &raw mut attributes,
@@ -198,14 +156,13 @@ unsafe fn set(
     size: usize,
     value: *const c_void,
 ) -> NTSTATUS {
-    let Some(address) = service(SET_VARIABLE) else {
+    let Some(set_var) = runtime_services().set_variable else {
         return STATUS_NOT_IMPLEMENTED;
     };
     // SAFETY: the firmware's own routine, of that signature; per the
     // contract for the value.
     rules::nt_status(call(|| unsafe {
-        let set: SetVariable = core::mem::transmute(address);
-        set(name.as_ptr(), guid, attributes, size, value)
+        set_var(name.as_ptr(), guid, attributes, size, value)
     }))
 }
 
@@ -312,7 +269,7 @@ pub(crate) fn query_system_environment_value_ex(
     let mut name = [0u16; NAME_UNITS];
     name[..name_units.len()].copy_from_slice(&name_units);
     let guid = vendor_guid.read()?;
-    // Single-fetch initial length already captured by the thunk (`SVC-5`).
+    // Single-fetch initial length already captured by the thunk.
     let req_len = value.len_checked()?;
     if req_len > 65536 {
         return Err(STATUS_INVALID_PARAMETER);
@@ -387,7 +344,7 @@ pub unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
     if attributes & rules::VARIABLE_NON_VOLATILE == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(address) = service(QUERY_VARIABLE_INFO) else {
+    let Some(query_info) = runtime_services().query_variable_info else {
         return STATUS_NOT_IMPLEMENTED;
     };
     let attributes =
@@ -398,8 +355,7 @@ pub unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
     // SAFETY: the firmware's own routine, of that signature; pointers are
     // kernel-stack locals so UEFI runs against non-paged kernel memory under `SYSTEM_CR3`.
     let st = rules::nt_status(call(|| unsafe {
-        let query: QueryVariableInfo = core::mem::transmute(address);
-        query(
+        query_info(
             attributes,
             &raw mut k_max_storage,
             &raw mut k_rem_storage,
@@ -419,7 +375,7 @@ pub unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
 
 /// The firmware, for an enumeration.
 struct Firmware {
-    next: usize,
+    next: GetNextVariableName,
 }
 
 impl Variables for Firmware {
@@ -427,10 +383,7 @@ impl Variables for Firmware {
         let mut size = NAME_UNITS * 2;
         // SAFETY: the firmware's own routine, of that signature; the
         // name's buffer is as large as `size` says.
-        let status = call(|| unsafe {
-            let next: GetNextVariableName = core::mem::transmute(self.next);
-            next(&raw mut size, name.as_mut_ptr(), guid)
-        });
+        let status = call(|| unsafe { (self.next)(&raw mut size, name.as_mut_ptr(), guid) });
         (status, size)
     }
 
@@ -470,7 +423,8 @@ pub unsafe extern "C" fn HalEnumerateEnvironmentVariablesEx(
     buffer: *mut u8,
     buffer_length: *mut u32,
 ) -> NTSTATUS {
-    let (Some(next), Some(_)) = (service(GET_NEXT_VARIABLE_NAME), service(GET_VARIABLE)) else {
+    let rt = runtime_services();
+    let (Some(next), Some(_)) = (rt.get_next_variable_name, rt.get_variable) else {
         return STATUS_NOT_IMPLEMENTED;
     };
     if !matches!(information_class, rules::CLASS_NAMES | rules::CLASS_VALUES)

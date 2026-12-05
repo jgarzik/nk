@@ -33,9 +33,11 @@
 
 use crate::ke::{Rank, SpinLock, irql, seh};
 use crate::mm::{self, PAGE_SIZE, contig, pool};
-use alloc::collections::VecDeque;
 use core::ffi::c_void;
-use nk_hal::dma::{self, Description, Limits, Runs};
+use core::sync::atomic::{AtomicU64, Ordering};
+use nk_hal::dma::{
+    self, AllocFailDisposition, ChannelLease, ChannelQueue, Description, Limits, Runs,
+};
 use nk_mm::frames::Within;
 use nk_ntabi::dma::*;
 use nk_ntabi::io::{DEVICE_OBJECT, MDL, MDL_PARTIAL};
@@ -64,25 +66,17 @@ struct ChannelWaiter {
     context: usize,
 }
 
+/// Monotonic counter incremented whenever [`free_registers`] returns bounce
+/// frames/map registers to the allocator, so a queued channel waiter whose
+/// `registers()` call failed concurrently with a release on any adapter retries
+/// instead of parking on an idle channel.
+static REGISTER_RELEASE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 /// Synchronized per-adapter channel occupancy and waiter queue (eliminates the
 /// `CHANNEL_BUSY` sentinel ABA race and queues concurrent callers per WDM).
 struct ChannelState {
-    busy: bool,
-    lease_id: u64,
-    next_lease_id: u64,
+    queue: ChannelQueue<ChannelWaiter>,
     kept: *mut Registers,
-    waiters: VecDeque<ChannelWaiter>,
-}
-
-impl ChannelState {
-    /// Claim a fresh channel ownership lease and return its monotonic token.
-    fn claim_lease(&mut self) -> u64 {
-        self.busy = true;
-        let id = self.next_lease_id;
-        self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
-        self.lease_id = id;
-        id
-    }
 }
 
 // SAFETY: `kept` is owned by the adapter under `Own::channel`.
@@ -96,7 +90,7 @@ struct Own {
     channel: SpinLock<ChannelState>,
     /// Non-cached common buffer aliases (`(mapped_va, pool_va, pages)`) owned
     /// by this adapter on architectures where `CacheEnabled == FALSE` requires
-    /// a non-cached alias (HAL-2).
+    /// a non-cached alias.
     uncached_common: SpinLock<alloc::vec::Vec<(usize, usize, usize)>>,
 }
 
@@ -171,11 +165,8 @@ pub fn get_adapter(description: &Description) -> Option<(*mut DMA_ADAPTER, u32)>
                 channel: SpinLock::new(
                     Rank::TableLeaf,
                     ChannelState {
-                        busy: false,
-                        lease_id: 0,
-                        next_lease_id: 1,
+                        queue: ChannelQueue::new(),
                         kept: core::ptr::null_mut(),
-                        waiters: VecDeque::new(),
                     },
                 ),
                 uncached_common: SpinLock::new(Rank::TableLeaf, alloc::vec::Vec::new()),
@@ -241,12 +232,10 @@ unsafe extern "C" fn PutDmaAdapter(adapter: *mut DMA_ADAPTER) {
     // SAFETY: the adapter is the driver's to give back.
     unsafe {
         // Release any kept map registers and drop any queued waiters without
-        // invoking driver callbacks on an adapter that is being freed (`HAL-2`).
+        // invoking driver callbacks on an adapter that is being freed.
         let kept = {
             let mut st = own(adapter).channel.lock();
-            st.busy = false;
-            st.lease_id = 0;
-            st.waiters.clear();
+            st.queue.reset();
             core::mem::replace(&mut st.kept, core::ptr::null_mut())
         };
         if !kept.is_null() {
@@ -781,7 +770,7 @@ unsafe fn build_offset(
         let whole = walk_offset(mdl, offset, length, |pa, len| {
             if dma::reachable(pa, len, limits.highest()) {
                 // Clean before device reads, or clean+invalidate before device
-                // writes so dirty lines cannot evict over incoming DMA (`HAL-1`).
+                // writes so dirty lines cannot evict over incoming DMA.
                 dma_cache_sync(pa, len, write_to_device);
                 runs.add(pa, len, false).map(&mut emit);
                 return true;
@@ -1048,7 +1037,7 @@ unsafe extern "C" fn PutScatterGatherList(
         let record = record_of(list);
         if write_to_device == 0 {
             // Invalidate caches for every run (both direct and bounced) before
-            // copying bounce pages back to caller memory (`HAL-1`).
+            // copying bounce pages back to caller memory.
             let count = (*list).NumberOfElements as usize;
             let elements = (&raw const (*list).Elements).cast::<SCATTER_GATHER_ELEMENT>();
             for i in 0..count {
@@ -1169,7 +1158,7 @@ unsafe extern "C" fn BuildMdlFromScatterGatherList(
 /// One map register slot: its pre-allocated bounce frame physical address and
 /// the page-aligned original physical address currently bounced in it (for
 /// transfer-relative `MapTransfer`/`FlushAdapterBuffers` on offset or chained
-/// MDLs, HAL-2).
+/// MDLs).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RegSlot {
@@ -1249,6 +1238,7 @@ unsafe fn free_registers(block: *mut Registers) {
         if pool::free(block.cast()).is_err() {
             crate::kd::bugcheck(format_args!("{block:p} is not a map register base"));
         }
+        REGISTER_RELEASE_EPOCH.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -1272,7 +1262,7 @@ unsafe fn register(base: *mut c_void, page: usize) -> u64 {
 }
 
 /// Assign (or reuse) a bounce frame in `base` for original page `pa_page`
-/// (`MapTransfer` on offset or chained MDLs, HAL-2).
+/// (`MapTransfer` on offset or chained MDLs).
 ///
 /// # Safety
 /// `base` came from [`registers`].
@@ -1308,7 +1298,7 @@ unsafe fn register_for_pa(base: *mut c_void, pa_page: u64) -> u64 {
 }
 
 /// Look up and release the bounce frame assigned to `pa_page` in `base`
-/// (`FlushAdapterBuffers`, HAL-2).
+/// (`FlushAdapterBuffers`).
 ///
 /// # Safety
 /// `base` came from [`registers`].
@@ -1333,70 +1323,89 @@ unsafe fn take_register_for_pa(base: *mut c_void, pa_page: u64) -> Option<u64> {
     }
 }
 
+/// Release channel ownership for `lease`, popping the next queued waiter if any.
+fn release_channel_lease(own: &Own, lease: ChannelLease) -> Option<(ChannelWaiter, ChannelLease)> {
+    let mut st = own.channel.lock();
+    let next = st.queue.release_lease(lease.id);
+    if next.is_none() && !st.queue.is_busy() {
+        st.kept = core::ptr::null_mut();
+    }
+    next
+}
+
 /// Run an adapter channel execution callback and then settle channel ownership
 /// (including draining any waiters queued while the channel was busy).
 ///
 /// # Safety
 /// `adapter` is live and `own(adapter).channel` has `busy == true` owned by
-/// `lease`.
+/// `lease`. If `preallocated` is `Some(base)`, `base` is a live `Registers`
+/// block allocated for `current`.
 unsafe fn run_channel_waiter(
     adapter: *mut DMA_ADAPTER,
     mut current: ChannelWaiter,
-    mut lease: u64,
+    mut lease: ChannelLease,
+    mut preallocated: Option<*mut Registers>,
 ) {
     // SAFETY: per the contract.
     unsafe {
         let own = own(adapter);
         loop {
-            let base = registers(adapter, current.map_registers);
-            let release_channel = if base.is_null() {
-                true
-            } else {
-                let action = execute(
-                    current.routine as *const () as usize,
-                    [current.device, current.irp, base as usize, current.context],
-                ) as u32;
-                match action {
-                    KEEP_OBJECT => {
-                        let mut st = own.channel.lock();
-                        if st.busy && st.lease_id == lease && st.kept.is_null() {
-                            st.kept = base;
-                            false
-                        } else {
-                            // Callback already released the channel via
-                            // `FreeAdapterChannel` (and another waiter may now
-                            // hold a newer lease).
-                            drop(st);
-                            free_registers(base);
-                            false
+            let global_epoch = REGISTER_RELEASE_EPOCH.load(Ordering::Acquire);
+            let base = match preallocated.take() {
+                Some(b) => b,
+                None => registers(adapter, current.map_registers),
+            };
+            if base.is_null() {
+                // Queued waiter hit transient map-register exhaustion: if any
+                // release raced with `registers()`, retry immediately; else
+                // park at the head of an idle channel so the next
+                // `FreeAdapterChannel` / `FreeMapRegisters` wakes it.
+                let mut st = own.channel.lock();
+                let external_released =
+                    REGISTER_RELEASE_EPOCH.load(Ordering::Acquire) != global_epoch;
+                match st.queue.on_alloc_failed(lease, current, external_released) {
+                    AllocFailDisposition::Retry(refreshed, waiter) => {
+                        lease = refreshed;
+                        current = waiter;
+                        continue;
+                    }
+                    AllocFailDisposition::Parked => {
+                        if !st.queue.is_busy() {
+                            st.kept = core::ptr::null_mut();
                         }
+                        return;
                     }
-                    DEALLOCATE_OBJECT_KEEP_REGISTERS => true,
-                    _ => {
+                }
+            }
+            let action = execute(
+                current.routine as *const () as usize,
+                [current.device, current.irp, base as usize, current.context],
+            ) as u32;
+            let release_channel = match action {
+                KEEP_OBJECT => {
+                    let mut st = own.channel.lock();
+                    if st.queue.is_busy() && st.queue.lease_id() == lease.id && st.kept.is_null() {
+                        st.kept = base;
+                        false
+                    } else {
+                        // Callback already released the channel via
+                        // `FreeAdapterChannel` (and another waiter may now
+                        // hold a newer lease).
+                        drop(st);
                         free_registers(base);
-                        true
+                        false
                     }
+                }
+                DEALLOCATE_OBJECT_KEEP_REGISTERS => true,
+                _ => {
+                    free_registers(base);
+                    true
                 }
             };
             if !release_channel {
                 return;
             }
-            let next = {
-                let mut st = own.channel.lock();
-                if st.lease_id != lease {
-                    // Callback already handed off or freed this lease.
-                    None
-                } else if let Some(w) = st.waiters.pop_front() {
-                    let next_lease = st.claim_lease();
-                    Some((w, next_lease))
-                } else {
-                    st.busy = false;
-                    st.lease_id = 0;
-                    st.kept = core::ptr::null_mut();
-                    None
-                }
-            };
-            match next {
+            match release_channel_lease(own, lease) {
                 Some((w, next_lease)) => {
                     current = w;
                     lease = next_lease;
@@ -1409,7 +1418,7 @@ unsafe fn run_channel_waiter(
 
 /// `AllocateAdapterChannel`: claim the adapter channel under `Own::channel`,
 /// queuing concurrent callers when busy, allocate map registers, and invoke
-/// `routine` at `DISPATCH_LEVEL` (HAL-2).
+/// `routine` at `DISPATCH_LEVEL`.
 ///
 /// # Safety
 /// Called by a driver through its adapter's table, with this
@@ -1439,17 +1448,32 @@ unsafe extern "C" fn AllocateAdapterChannel(
         };
         let lease = {
             let mut st = own.channel.lock();
-            if !st.busy {
-                st.claim_lease()
+            if !st.queue.is_busy() && st.queue.is_empty() {
+                st.queue.claim_lease()
             } else {
-                if st.waiters.try_reserve(1).is_err() {
+                if st.queue.try_push_waiter(waiter).is_err() {
                     return STATUS_INSUFFICIENT_RESOURCES;
                 }
-                st.waiters.push_back(waiter);
+                if !st.queue.is_busy() {
+                    // Drain any previously deferred waiter head now.
+                    let head = st.queue.waiters_mut().pop_front();
+                    if let Some(w) = head {
+                        let next_lease = st.queue.claim_lease();
+                        drop(st);
+                        run_channel_waiter(adapter, w, next_lease, None);
+                    }
+                }
                 return STATUS_SUCCESS;
             }
         };
-        run_channel_waiter(adapter, waiter, lease);
+        let base = registers(adapter, number_of_map_registers);
+        if base.is_null() {
+            if let Some((w, next_lease)) = release_channel_lease(own, lease) {
+                run_channel_waiter(adapter, w, next_lease, None);
+            }
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        run_channel_waiter(adapter, waiter, lease, Some(base));
     }
     STATUS_SUCCESS
 }
@@ -1466,21 +1490,21 @@ unsafe extern "C" fn FreeAdapterChannel(adapter: *mut DMA_ADAPTER) {
         let (kept, next) = {
             let mut st = own(adapter).channel.lock();
             let kept = core::mem::replace(&mut st.kept, core::ptr::null_mut());
-            let next = if let Some(w) = st.waiters.pop_front() {
-                let lease = st.claim_lease();
-                Some((w, lease))
-            } else {
-                st.busy = false;
-                st.lease_id = 0;
-                None
-            };
+            let next = st.queue.free_channel();
             (kept, next)
         };
         if !kept.is_null() {
             free_registers(kept);
         }
         if let Some((waiter, lease)) = next {
-            run_channel_waiter(adapter, waiter, lease);
+            run_channel_waiter(adapter, waiter, lease, None);
+        } else if !kept.is_null() {
+            // If a waiter arrived and parked while `free_registers(kept)` was
+            // releasing bounce frames, wake it now.
+            let retry = own(adapter).channel.lock().queue.on_resources_released();
+            if let Some((waiter, lease)) = retry {
+                run_channel_waiter(adapter, waiter, lease, None);
+            }
         }
     }
 }
@@ -1492,12 +1516,20 @@ unsafe extern "C" fn FreeAdapterChannel(adapter: *mut DMA_ADAPTER) {
 /// Called by a driver through its adapter's table, with this
 /// operation's arguments.
 unsafe extern "C" fn FreeMapRegisters(
-    _adapter: *mut DMA_ADAPTER,
+    adapter: *mut DMA_ADAPTER,
     base: *mut c_void,
     _number_of_map_registers: u32,
 ) {
     // SAFETY: as the driver's call.
-    unsafe { free_registers(base.cast()) };
+    unsafe {
+        free_registers(base.cast());
+        if !adapter.is_null() {
+            let next = own(adapter).channel.lock().queue.on_resources_released();
+            if let Some((waiter, lease)) = next {
+                run_channel_waiter(adapter, waiter, lease, None);
+            }
+        }
+    }
 }
 
 /// `MapTransfer`: the bus address for the start of a transfer, and in
@@ -1697,28 +1729,17 @@ unsafe extern "C" fn AllocateAdapterChannelEx(
         if number_of_map_registers > own.limits.map_registers {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        {
+        let lease = {
             let mut st = own.channel.lock();
-            if st.busy {
+            if st.queue.is_busy() || !st.queue.is_empty() {
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
-            let _ = st.claim_lease();
-        }
+            st.queue.claim_lease()
+        };
         let base = registers(adapter, number_of_map_registers);
         if base.is_null() {
-            let next = {
-                let mut st = own.channel.lock();
-                if let Some(w) = st.waiters.pop_front() {
-                    let next_lease = st.claim_lease();
-                    Some((w, next_lease))
-                } else {
-                    st.busy = false;
-                    st.lease_id = 0;
-                    None
-                }
-            };
-            if let Some((w, next_lease)) = next {
-                run_channel_waiter(adapter, w, next_lease);
+            if let Some((w, next_lease)) = release_channel_lease(own, lease) {
+                run_channel_waiter(adapter, w, next_lease, None);
             }
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -1746,15 +1767,16 @@ unsafe extern "C" fn CancelAdapterChannel(
     let dev = device.addr();
     let ctx = dma_transfer_context.addr();
     let pos = if ctx != 0 {
-        st.waiters
+        st.queue
+            .waiters_mut()
             .iter()
             .position(|w| w.device == dev && w.context == ctx)
-            .or_else(|| st.waiters.iter().position(|w| w.device == dev))
+            .or_else(|| st.queue.waiters_mut().iter().position(|w| w.device == dev))
     } else {
-        st.waiters.iter().position(|w| w.device == dev)
+        st.queue.waiters_mut().iter().position(|w| w.device == dev)
     };
     if let Some(pos) = pos {
-        st.waiters.remove(pos);
+        st.queue.waiters_mut().remove(pos);
         1
     } else {
         0
@@ -2025,17 +2047,10 @@ unsafe extern "C" fn FreeAdapterObject(adapter: *mut DMA_ADAPTER, allocation_act
                 let next = {
                     let mut st = own(adapter).channel.lock();
                     st.kept = core::ptr::null_mut();
-                    if let Some(w) = st.waiters.pop_front() {
-                        let lease = st.claim_lease();
-                        Some((w, lease))
-                    } else {
-                        st.busy = false;
-                        st.lease_id = 0;
-                        None
-                    }
+                    st.queue.free_channel()
                 };
                 if let Some((waiter, lease)) = next {
-                    run_channel_waiter(adapter, waiter, lease);
+                    run_channel_waiter(adapter, waiter, lease, None);
                 }
             }
             _ => {}

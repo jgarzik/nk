@@ -103,7 +103,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("thread.starvation", starvation_test);
 }
 
-/// Anti-starvation aging & ERESOURCE priority-inheritance boost test (KE-2):
+/// Anti-starvation aging & ERESOURCE priority-inheritance boost test:
 /// 1. Pin a low-priority (2) thread, a medium-priority (7) spinner, and a
 ///    high-priority (11) ERESOURCE waiter on the same CPU. The low-priority
 ///    owner must be boosted by contention and release the resource promptly.

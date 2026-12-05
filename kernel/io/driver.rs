@@ -19,7 +19,7 @@ use nk_ntabi::status::*;
 const DRIVER_EXT_MAGIC: u64 = 0x4E4B_4452_5645_5854; // "NKDRVEXT"
 
 /// Kernel-owned prefix stored ahead of every NK `DRIVER_OBJECT` via
-/// `DRIVER_TYPE`'s `own_front` (ARCH-2). Owns the driver's mapped PE [`Image`]
+/// `DRIVER_TYPE`'s `own_front`. Owns the driver's mapped PE [`Image`]
 /// so the image stays mapped until the final OB reference on `DRIVER_OBJECT`
 /// drops (e.g. after all pending-delete `DEVICE_OBJECT`s and open `FILE_OBJECT`s
 /// finish `IRP_MJ_CLOSE`).
@@ -287,7 +287,7 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
         );
         let mut reg = counted(&mut reg_path);
         // SAFETY: `entry_addr` is the loaded PE's `DriverEntry`; `obj` and `reg`
-        // live through the SEH-guarded call (LDR-2).
+        // live through the SEH-guarded call.
         let status = unsafe {
             seh::call(
                 entry_addr as usize,
@@ -356,7 +356,7 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
         (*object).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
     }
 
-    // SAFETY: SEH-guarded `DriverEntry(object, &reg)` call (LDR-2).
+    // SAFETY: SEH-guarded `DriverEntry(object, &reg)` call.
     let status = unsafe {
         seh::call(
             entry_addr as usize,
@@ -376,7 +376,7 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
         }
     } else {
         // SAFETY: `object` is live; drain any queued reinit entries before
-        // releasing the creator reference (LDR-1/LDR-2).
+        // releasing the creator reference.
         let leftover = unsafe {
             drain_reinitialize(object);
             !(*object).DeviceObject.is_null()
@@ -554,7 +554,7 @@ pub(super) fn load(
             record
         };
         drop(record);
-        // LDR-1: Cancel any reinitialization routines the failing driver
+        // Cancel any reinitialization routines the failing driver
         // registered so they never run after failure or pin the driver object.
         // SAFETY: `object` is live (this module still holds its creator ref).
         let leftover = unsafe {
@@ -578,7 +578,7 @@ pub(super) fn load(
     }
     // SAFETY: the driver object and its device list are live; devices made
     // during entry become usable now (walked under `device::DATABASE`).
-    // Discard `INIT` pages (LDR-4) right after `DriverEntry` succeeds so no
+    // Discard `INIT` pages right after `DriverEntry` succeeds so no
     // writable+executable `INIT` pages survive.
     unsafe {
         super::device::mark_driver_devices_initialized(object);
@@ -749,7 +749,7 @@ pub unsafe extern "C" fn IoCreateDriver(
         });
     }
     // SAFETY: SEH-guarded invocation of caller-provided
-    // `InitializationFunction(object, null)` (`LDR-2`).
+    // `InitializationFunction(object, null)`.
     let status = unsafe {
         seh::call(
             init_fn as *const () as usize,
@@ -772,7 +772,7 @@ pub unsafe extern "C" fn IoCreateDriver(
         };
         drop(removed);
         // SAFETY: `object` is live; drain any queued reinit entries and check
-        // for lingering device objects before dropping the creator reference (`LDR-2`).
+        // for lingering device objects before dropping the creator reference.
         let leftover = unsafe {
             drain_reinitialize(object);
             !(*object).DeviceObject.is_null()
@@ -933,7 +933,7 @@ pub(super) fn unload(object: *mut DRIVER_OBJECT) -> Result<(), &'static str> {
     // Remove from `\Driver\` and release our reference. Any live or pending-
     // delete `DEVICE_OBJECT` (e.g. one with open `FILE_OBJECT`s) holds an OB
     // reference on `DRIVER_OBJECT` that keeps the PE image mapped until the
-    // last device is destroyed and `driver::deleted` runs (ARCH-2).
+    // last device is destroyed and `driver::deleted` runs.
     // SAFETY: `object` is this module's named driver object, out of `DRIVERS`.
     unsafe { release_driver_object(object) };
     if leftover {
@@ -1243,7 +1243,7 @@ pub unsafe extern "C" fn IoGetDriverObjectExtension(
 /// has gone (guaranteed at `PASSIVE_LEVEL`): free the extensions the driver
 /// allocated for it, its name buffer, its file-system filter callbacks, and
 /// finally sweep callback tables and unload the PE [`Image`] owned by
-/// [`NkDriverExt`] (ARCH-2).
+/// [`NkDriverExt`].
 ///
 /// # Safety
 /// `body` is a driver object nothing refers to any more.
@@ -1472,8 +1472,8 @@ unsafe fn call_reinitialize(entry: Reinitialize, flag: u32) {
 }
 
 /// Remove and drop all pending reinitialization registrations belonging to
-/// `driver` from both `boot` and `later` queues, balancing their OB references
-/// (LDR-1). Performs no heap allocation.
+/// `driver` from both `boot` and `later` queues, balancing their OB references.
+/// Performs no heap allocation.
 ///
 /// # Safety
 /// `driver` is a live `DRIVER_OBJECT` that the caller holds a reference to.
@@ -1519,7 +1519,7 @@ pub(crate) unsafe fn drain_reinitialize(driver: *mut DRIVER_OBJECT) -> usize {
 }
 
 /// Count any queued reinitialization routines whose callback address lies in
-/// `[base, end)` (ARCH-2 unload sweep).
+/// `[base, end)` (unload sweep).
 fn check_reinitialize_range(base: u64, end: u64) -> usize {
     let in_range = |e: &Reinitialize| {
         let a = e.routine as u64;

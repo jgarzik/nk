@@ -140,7 +140,7 @@ pub fn terminate_thread(
         // SAFETY: `me` is the running thread; defer actual exit to the
         // syscall/trap boundary in every mode so Rust service/Zw frames,
         // active `KeUserModeCallback` frames, and any live NK guards unwind
-        // cleanly (`ARCH-7`, `KE-8`).
+        // cleanly.
         unsafe { thread::request_terminate(me, exit_status) };
         return Ok(STATUS_SUCCESS);
     }
@@ -153,7 +153,7 @@ pub fn terminate_thread(
     if th == thread::current() {
         drop(target);
         // SAFETY: `th` is the running thread; defer actual exit to the
-        // syscall/trap boundary (`ARCH-7`, `KE-8`).
+        // syscall/trap boundary.
         unsafe { thread::request_terminate(th, exit_status) };
         return Ok(STATUS_SUCCESS);
     }
@@ -615,7 +615,7 @@ pub fn set_information_thread(
         }
         10 => {
             // `ThreadZeroTlsCell` (class 10): zero a TLS slot index across
-            // every live thread of the target thread's owning process (`ABI-2`).
+            // every live thread of the target thread's owning process.
             const THREAD_SET_INFORMATION: u32 = 0x0020;
             const TLS_MINIMUM_AVAILABLE: u32 = 64;
             const TLS_EXPANSION_SLOTS: u32 = 1024;

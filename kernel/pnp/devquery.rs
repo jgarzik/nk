@@ -423,7 +423,7 @@ pub unsafe fn ioctl(
                 }
             };
             // Always complete any detached `old_wait` IRP even if `try_reserve`
-            // failed, so a pended waiter can never hang forever (PNP-1).
+            // failed, so a pended waiter can never hang forever.
             if old_wait != 0 {
                 let old_req = core::ptr::with_exposed_provenance_mut::<IRP>(old_wait);
                 // SAFETY: detached pended IRP with cancel routine cleared.
@@ -621,7 +621,7 @@ pub fn notify_device_changed(instance: &str) {
             }
             // Reserve slot in `ready` BEFORE clearing `CancelRoutine` and
             // detaching `wait_irp`, so an OOM can never drop a detached IRP
-            // and hang the waiter forever (PNP-1).
+            // and hang the waiter forever.
             if s.wait_irp != 0 && ready.try_reserve(1).is_ok() {
                 let req = core::ptr::with_exposed_provenance_mut::<IRP>(s.wait_irp);
                 // SAFETY: `req` is a live pended IRP in `SESSIONS`.
@@ -645,7 +645,7 @@ pub fn notify_device_changed(instance: &str) {
 }
 
 /// Notify all active `\Device\DeviceApi\Dev\Query` update sessions that device
-/// `instance` was removed (`DEV_QUERY_RESULT_REMOVE`, PNP-1).
+/// `instance` was removed (`DEV_QUERY_RESULT_REMOVE`).
 pub fn notify_device_removed(instance: &str) {
     if instance.is_empty() {
         return;

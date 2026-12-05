@@ -310,6 +310,17 @@ pub(crate) fn power_information(
             Ok(STATUS_SUCCESS)
         }
         SYSTEM_POWER_LOGGING_ENTRY => {
+            if is_user
+                && crate::se::access::SeSinglePrivilegeCheck(
+                    nk_ntabi::se::LUID {
+                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    rq.raw_mode(),
+                ) == 0
+            {
+                return Err(STATUS_ACCESS_DENIED);
+            }
             if input_length == 0 || output_length != 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
@@ -421,7 +432,7 @@ pub(crate) fn power_information(
                 return Err(STATUS_INVALID_PARAMETER);
             }
             // Single-fetch up to `INTERNAL_DRIPS_INPUT` bytes so `request`,
-            // `device`, and `flags` all come from one snapshot (`SVC-15`).
+            // `device`, and `flags` all come from one snapshot.
             let cap = (input_length as usize).min(INTERNAL_DRIPS_INPUT as usize);
             let raw = input.capture_bytes(cap)?;
             let request = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);

@@ -187,10 +187,15 @@ extern "C" fn finally_around_raise(code: usize) {
     unsafe { nk_seh_finally(clobber_and_raise, code) };
 }
 
+/// Run `body(argument)` inside a `__try` frame seeded with `seed`.
+fn try_body(body: Body, argument: usize, seed: usize) -> u64 {
+    // SAFETY: the bodies of this file take any argument.
+    unsafe { nk_seh_try(body, argument, seed) }
+}
+
 /// A `__try` whose filter declines, around a raise.
 extern "C" fn inner_try(code: usize) {
-    // SAFETY: as above.
-    unsafe { nk_seh_try(raise, code, 0x1111) };
+    try_body(raise, code, 0x1111);
 }
 
 /// The seed of the `__try` that [`caught_as`] makes.
@@ -200,8 +205,7 @@ const SEED: usize = 0x4E4B_0000;
 /// block got control with the exception code `code` and every preserved
 /// register.
 fn caught_as(body: Body, argument: usize, code: u32) -> Result<(), &'static str> {
-    // SAFETY: the bodies of this file take any argument.
-    match unsafe { nk_seh_try(body, argument, SEED) } as u32 {
+    match try_body(body, argument, SEED) as u32 {
         0 => Err("the body returned: nothing was raised, or the raise was swallowed"),
         REGISTERS_LOST => Err("the handler got control with a call-preserved register changed"),
         got if got == code => Ok(()),
@@ -225,8 +229,7 @@ pub(super) fn raises(body: Body, argument: usize, code: u32) -> Result<(), &'sta
 /// gets control with the code and the registers of its function.
 fn raise_test() -> Result<(), &'static str> {
     arm([ACCEPT, DECLINE]);
-    // SAFETY: `nothing` takes any argument.
-    if unsafe { nk_seh_try(nothing, 0, 1) } != 0 || !happened(&[]) {
+    if try_body(nothing, 0, 1) != 0 || !happened(&[]) {
         return Err("a body that raises nothing did not simply return");
     }
     caught(clobber_and_raise, CODE as usize)?;
@@ -320,6 +323,7 @@ const REGION: usize = 1;
 const IRQL: usize = 2;
 const REFERENCE: usize = 3;
 const OUTER: usize = 4;
+const NOTHING_NOOP: usize = 5;
 /// Added to one of the above: the routine called does not raise.
 const QUIET: usize = 0x100;
 
@@ -397,6 +401,9 @@ extern "C" fn through_kernel(kind: usize) {
             call(&guard, callee, CODE as usize);
             REFERENCES.fetch_sub(1, Ordering::Relaxed);
         }
+        NOTHING_NOOP => {
+            call(&Guard::Nothing, nothing, 0);
+        }
         _ => {
             let guard = Guard::Undo {
                 undo: undo_outer,
@@ -405,6 +412,11 @@ extern "C" fn through_kernel(kind: usize) {
             call(&guard, through_kernel, REFERENCE | kind & QUIET);
         }
     }
+}
+
+/// Invoke a no-op C-ABI routine through `seh::call(..., &Guard::Nothing)`.
+pub(super) fn call_noop_nothing() {
+    through_kernel(NOTHING_NOOP | QUIET);
 }
 
 /// What must hold again once a crossing is over, however it ended.
@@ -447,6 +459,42 @@ fn cross_test(kind: usize) -> Result<(), &'static str> {
     };
     if !happened(expected) {
         return Err("not the filter, the raiser's __finally, then each kernel frame's undo once");
+    }
+    if kind == OUTER {
+        // Below `DISPATCH_LEVEL`, `seh::call` / `drop_on_unwind` must not read
+        // or mutate per-CPU spin-guard counters (the thread can migrate between
+        // CPUs). Mask interrupts only to keep this simulation on one CPU while
+        // `irql == PASSIVE_LEVEL`.
+        let covered_inside = {
+            let _irq = crate::arch::InterruptsOff::new();
+            let cpu = crate::arch::percpu();
+            cpu.spin_guard_enter();
+            let seen = seh::drop_on_unwind((), |()| crate::arch::percpu().spin_guard_covered());
+            cpu.spin_guard_leave();
+            seen
+        };
+        if covered_inside != 0 {
+            return Err("seh::call touched per-CPU spin_guard_covered below DISPATCH_LEVEL");
+        }
+    }
+    // Verify `seh::call` clamps `nk_spin_covered` to `spin_guard_depth()` on
+    // normal return when an inner callee releases an outer spin guard (`2 -> 1`).
+    {
+        let old = irql::raise(irql::DISPATCH_LEVEL);
+        let cpu = crate::arch::percpu();
+        cpu.spin_guard_enter();
+        cpu.spin_guard_enter();
+        let covered_after = seh::drop_on_unwind((), |()| {
+            seh::drop_on_unwind((), |()| {
+                crate::arch::percpu().spin_guard_leave();
+            });
+            crate::arch::percpu().spin_guard_covered()
+        });
+        cpu.spin_guard_leave();
+        irql::lower(old);
+        if covered_after > 1 {
+            return Err("seh::call restored unclamped nk_spin_covered > spin_guard_depth");
+        }
     }
     Ok(())
 }
@@ -646,7 +694,44 @@ fn probe_test() -> Result<usize, &'static str> {
         }
     }
     crate::mm::user::unmap_pages(MAPPED, 2);
-    verdict
+    let cases = verdict?;
+    raises(
+        mdl_nonpaged_user_map,
+        0,
+        nk_ntabi::status::STATUS_NOT_SUPPORTED as u32,
+    )
+    .map_err(|_| "MmMapLockedPagesSpecifyCache(UserMode) on nonpaged-pool MDL did not raise")?;
+    Ok(cases + 1)
+}
+
+/// Calling `MmMapLockedPagesSpecifyCache(..., UserMode, ...)` on an MDL built
+/// over nonpaged pool must raise `STATUS_NOT_SUPPORTED` instead of returning
+/// the kernel `MappedSystemVa`.
+extern "C" fn mdl_nonpaged_user_map(_: usize) {
+    let mut dummy = 0u64;
+    let mut mdl = nk_ntabi::io::MDL {
+        Next: core::ptr::null_mut(),
+        Size: core::mem::size_of::<nk_ntabi::io::MDL>() as i16,
+        MdlFlags: nk_ntabi::io::MDL_SOURCE_IS_NONPAGED_POOL,
+        AllocationProcessorNumber: 0,
+        Reserved: 0,
+        Process: core::ptr::null_mut(),
+        MappedSystemVa: (&raw mut dummy).cast(),
+        StartVa: (&raw mut dummy).cast(),
+        ByteCount: 8,
+        ByteOffset: 0,
+    };
+    // SAFETY: `mdl` is a live stack MDL; `UserMode` must raise `STATUS_NOT_SUPPORTED`.
+    let _ = unsafe {
+        crate::io::mdl::MmMapLockedPagesSpecifyCache(
+            &raw mut mdl,
+            nk_ntabi::io::USER_MODE,
+            1,
+            core::ptr::null_mut(),
+            0,
+            0,
+        )
+    };
 }
 
 fn run(r: &mut Report, _: &BootInfo) {

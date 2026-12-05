@@ -28,7 +28,7 @@ use nk_mm::protect::{
 };
 use nk_mm::pt::Arch;
 use nk_mm::pte::{Access, Proto, UserSwPte};
-use nk_mm::reloc::apply_page_relocs;
+use nk_mm::reloc::{RelocIndex, apply_page_relocs_indexed, validate_reloc_dir};
 use nk_mm::section::SUBSECTION_PAGES;
 use nk_mm::vad::{ALLOC_GRANULARITY, MIN_USER_VA, USER_PROBE_VA, Vad, VadKind};
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
@@ -50,7 +50,7 @@ const PAGE_MASK: u64 = PAGE_SIZE as u64 - 1;
 const PROCESS_VM_OPERATION: u32 = 0x0008;
 const SUBSECTION_BYTES: u64 = (SUBSECTION_PAGES * PAGE_SIZE) as u64;
 
-/// Backing storage for an anonymous pagefile-backed section (`ARCH-6` / `M-10`).
+/// Backing storage for an anonymous pagefile-backed section (`M-10`).
 ///
 /// Backed by a standalone [`ControlArea`] with sparse 256 KiB prototype-PTE
 /// subsections so pagefile section frames live in `PfnDb` as `flag::PROTOTYPE`
@@ -319,7 +319,7 @@ fn release_subsection_hold(ss: *mut section::Subsection) {
 
 /// Backing metadata for a file-backed data section (the actual `ControlArea`
 /// lives in `Section.ca`, shared with `Cc`).
-/// Section and view protection validation (`MEM-5`): Windows rejects
+/// Section and view protection validation: Windows rejects
 /// `PAGE_GUARD` on both `NtCreateSection` and `NtMapViewOfSection` with
 /// `STATUS_INVALID_PAGE_PROTECTION` (guard pages are set later via
 /// `NtProtectVirtualMemory`).
@@ -477,7 +477,7 @@ impl ImageSource {
     }
 }
 
-/// Backing storage for a `SEC_IMAGE` PE32+ section (`ARCH-6` / `M-10`).
+/// Backing storage for a `SEC_IMAGE` PE32+ section (`M-10`).
 ///
 /// Preferred-base shared prototype frames live in `PfnDb` under `ca`'s
 /// 256 KiB subsections so image code/rodata frames participate uniformly in
@@ -493,6 +493,8 @@ pub(super) struct ImageBacking {
     source: ImageSource,
     /// `.reloc` directory bytes (copied out of laid-out image range or raw section).
     relocs: Vec<u8>,
+    /// Sorted `(page_rva, byte_offset)` index over `relocs` for O(log N) lookup on fault.
+    reloc_index: RelocIndex,
     /// Per-page descriptors (`image_size / PAGE_SIZE` entries).
     pages: Vec<ImagePageDesc>,
     /// Standalone backing `ControlArea` (`flag::IMAGE | flag::NO_MODIFIED_WRITING`)
@@ -801,12 +803,12 @@ fn parse_image_backing_from_source(
         }
     }
 
-    // Copy out `.reloc` directory bytes if present and within `image_size`.
+    // Copy out `.reloc` directory bytes if present, within `image_size`, and
+    // bounded by both `file_size` and `MAX_RELOC_BYTES`.
     let reloc_dir = h.dir(DIR_BASERELOC);
     let mut relocs = Vec::new();
     if reloc_dir.rva != 0 && reloc_dir.size != 0 {
-        let reloc_end = u64::from(reloc_dir.rva).checked_add(u64::from(reloc_dir.size));
-        if reloc_end.is_none_or(|end| end > image_size) {
+        if !validate_reloc_dir(reloc_dir.rva, reloc_dir.size, image_size, file_size) {
             return Err(STATUS_INVALID_IMAGE_FORMAT);
         }
         let mut buf = Vec::new();
@@ -818,6 +820,7 @@ fn parse_image_backing_from_source(
             relocs = buf;
         }
     }
+    let reloc_index = RelocIndex::build(&relocs).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
 
     let ca = section::create_backing_control_area(image_size, nk_mm::section::flag::IMAGE, false)?;
 
@@ -837,6 +840,7 @@ fn parse_image_backing_from_source(
         file_name,
         source,
         relocs,
+        reloc_index,
         pages,
         ca,
     }))
@@ -1322,8 +1326,8 @@ unsafe fn create_file_section_from_object(
 }
 
 /// Adjust `ControlArea` view counts and subsection view counts when a user
-/// data-file view is mapped (`mapping = true`, fallible with rollback on OOM,
-/// `MEM-3`) or unmapped (`mapping = false`).
+/// data-file view is mapped (`mapping = true`, fallible with rollback on OOM)
+/// or unmapped (`mapping = false`).
 fn adjust_data_view_counts(
     ca: *mut ControlArea,
     offset: u64,
@@ -1354,7 +1358,7 @@ fn adjust_data_view_counts(
             };
             section::drop_spare(spare);
             if !attached {
-                // Roll back subsections already incremented in `first_ss..idx` (`MEM-3`).
+                // Roll back subsections already incremented in `first_ss..idx`.
                 {
                     let g = pfn::lock();
                     // SAFETY: `ca` is kept alive by the section object.
@@ -1729,7 +1733,7 @@ pub(super) fn section_backing_ca_ref(sec: &section::Section) -> *mut ControlArea
 /// Clear all PTEs belonging to a `VadKind::Mapped` VAD, shoot down TLBs across
 /// CPUs (when `flush_tlb` is true), and THEN release shared prototype PFN share
 /// counts and free private CoW / relocated frames uniformly across `DataFile`,
-/// `Pagefile`, and `Image` sections (`ARCH-6` / `M-10`).
+/// `Pagefile`, and `Image` sections (`M-10`).
 ///
 /// The caller must follow with [`unmap_vad_finish`] after dropping
 /// `space.lock()`.
@@ -2346,9 +2350,14 @@ pub fn fault_mapped_page(
                     return UserFault::InPageError(st);
                 }
                 let page_rva = (idx * PAGE_SIZE) as u32;
-                if apply_page_relocs(&img.relocs, page_rva, delta, page_buf, |rva, dst| {
-                    img.read_unrelocated(rva, dst)
-                })
+                if apply_page_relocs_indexed(
+                    &img.relocs,
+                    &img.reloc_index,
+                    page_rva,
+                    delta,
+                    page_buf,
+                    |rva, dst| img.read_unrelocated(rva, dst),
+                )
                 .is_err()
                 {
                     // SAFETY: physical frames are unmapped and no longer referenced.
@@ -2725,7 +2734,7 @@ pub(crate) fn create_section(
     }
 
     // Enter into OB namespace if named.
-    let (final_ob, existed) = if !name.is_empty() {
+    let inserted = if !name.is_empty() {
         ob::insert_named_typed(
             ns_root.as_ref(),
             &name,
@@ -2735,20 +2744,12 @@ pub(crate) fn create_section(
             mode,
         )?
     } else {
-        (sec_ref, false)
+        ob::Inserted::Created(sec_ref)
     };
     drop(ns_root);
 
-    let granted_access = if existed {
-        ob::check_access_typed(
-            &final_ob,
-            desired_access,
-            mode,
-            attrs & OBJ_FORCE_ACCESS_CHECK != 0,
-        )?
-    } else {
-        object::SECTION_TYPE.resolve_access(desired_access)
-    };
+    let (final_ob, granted_access, existed) =
+        inserted.authorize_or_resolve(desired_access, rq, attrs & OBJ_FORCE_ACCESS_CHECK != 0)?;
     let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     let h = handle::open_typed(
         &final_ob,

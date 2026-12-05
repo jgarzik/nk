@@ -60,7 +60,7 @@ static TOKEN_REGISTRY: crate::ke::SpinLock<alloc::collections::BTreeMap<u64, usi
 /// Mutable default-SD overrides (`TokenOwner`, `TokenPrimaryGroup`,
 /// `TokenDefaultDacl`) stored behind `Arc<Vec<u8>>` so `snapshot()` clones only
 /// reference counts under `Rank::Descriptors` (zero pool allocation under lock)
-/// and mutators drop replaced `Arc`s outside the lock (SEC-6).
+/// and mutators drop replaced `Arc`s outside the lock.
 struct TokenDefaults {
     owner: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
     primary_group: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
@@ -69,6 +69,10 @@ struct TokenDefaults {
     /// with `ObRef::try_new` so mutual UAC pairs cannot cycle or leak.
     linked_token_id: Option<u64>,
     audit_policy: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
+    /// Per-group live attribute masks (`SE_GROUP_*`), updated atomically by
+    /// `NtAdjustGroupsToken` in a single pass under `Rank::Descriptors`.
+    /// Length always equals `token.groups.len()`.
+    group_attrs: alloc::vec::Vec<u32>,
 }
 
 /// Body of a kernel `TOKEN_TYPE` object.
@@ -99,11 +103,9 @@ pub struct TokenBody {
     /// Bitmask of currently enabled privileges (bit `1u64 << luid` for
     /// `luid < 64`), updated atomically by `NtAdjustPrivilegesToken`.
     enabled_privileges: AtomicU64,
-    /// Mutable default owner/primary-group/DACL overrides (`NtSetInformationToken`).
+    /// Mutable default owner/primary-group/DACL overrides and live per-group
+    /// attribute masks (`NtSetInformationToken`, `NtAdjustGroupsToken`).
     defaults: crate::ke::SpinLock<TokenDefaults>,
-    /// Per-group live attribute masks (`SE_GROUP_*`), updated atomically by
-    /// `NtAdjustGroupsToken`. Length always equals `token.groups.len()`.
-    group_attrs: alloc::vec::Vec<AtomicU32>,
     token: Token,
 }
 
@@ -146,9 +148,9 @@ unsafe impl object::TypedBody for TokenBody {
 }
 
 // SAFETY: `TokenBody` is `Sync` and never mutated without interior synchronization:
-// `magic`, `token`, and the `group_attrs` `Vec` header are immutable after
-// `create_typed`; mutable scalar fields use atomics; `defaults` is guarded by a
-// `SpinLock`; and drivers treat `PACCESS_TOKEN` as opaque (`DriverToken`).
+// `magic` and `token` are immutable after `create_typed`; mutable scalar fields
+// use atomics; `defaults` (including `group_attrs`) is guarded by a `SpinLock`;
+// and drivers treat `PACCESS_TOKEN` as opaque (`DriverToken`).
 unsafe impl object::SafeBody for TokenBody {}
 
 /// Result of classifying a driver-facing `PACCESS_TOKEN` pointer via
@@ -228,11 +230,7 @@ pub fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
             enabled_mask |= 1u64 << p.luid;
         }
     }
-    let group_attrs: alloc::vec::Vec<AtomicU32> = token
-        .groups
-        .iter()
-        .map(|g| AtomicU32::new(g.attributes))
-        .collect();
+    let group_attrs: alloc::vec::Vec<u32> = token.groups.iter().map(|g| g.attributes).collect();
     let held = object::create_typed(TokenBody {
         magic: MAGIC_REAL,
         session_id: AtomicU32::new(initial_session),
@@ -253,9 +251,9 @@ pub fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
                 default_dacl: None,
                 linked_token_id: None,
                 audit_policy: None,
+                group_attrs,
             },
         ),
-        group_attrs,
         token,
     })?;
     let tid = held.token.token_id;
@@ -285,7 +283,7 @@ pub(super) const FILTER_VALID_FLAGS: u32 = FILTER_DISABLE_MAX_PRIVILEGE
 ///
 /// Shared capture+filter helper for [`SeFilterToken`] (`KernelMode`) and
 /// `NtFilterToken` (`PreviousMode`), eliminating policy drift and TOCTOU
-/// double-fetches via `se::capture_sid` (ARCH-2, SEC-3).
+/// double-fetches via `se::capture_sid`.
 ///
 /// # Safety
 /// Optional list pointers satisfy `mode`.
@@ -384,7 +382,7 @@ pub unsafe extern "C" fn SeFilterToken(
     if existing_token.is_null() || new_token.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; classify before forming `&TokenBody` (`PSSE-4`).
+    // SAFETY: per the contract; classify before forming `&TokenBody`.
     let Some(TokenKind::Real(existing)) = (unsafe { DriverToken::classify(existing_token) }) else {
         return STATUS_INVALID_PARAMETER;
     };
@@ -615,9 +613,19 @@ impl TokenBody {
                 }
             }
         }
-        for (g, slot) in tok.groups.iter_mut().zip(self.group_attrs.iter()) {
-            g.attributes = slot.load(Ordering::Acquire);
-        }
+        // Copy live group attributes and clone only `Arc` handles under
+        // `Rank::Descriptors` (zero pool allocations under the spin lock).
+        let (ov_owner, ov_pg, ov_dacl) = {
+            let d = self.defaults.lock();
+            for (g, &attr) in tok.groups.iter_mut().zip(d.group_attrs.iter()) {
+                g.attributes = attr;
+            }
+            (
+                d.owner.clone(),
+                d.primary_group.clone(),
+                d.default_dacl.clone(),
+            )
+        };
         let integrity_rid = self.integrity_rid.load(Ordering::Acquire);
         if integrity_rid != u32::MAX {
             let (bytes, len) = nk_se::sid(16, &[integrity_rid]);
@@ -636,15 +644,6 @@ impl TokenBody {
                 });
             }
         }
-        // Clone only `Arc` handles under `Rank::Descriptors` (zero pool allocations).
-        let (ov_owner, ov_pg, ov_dacl) = {
-            let d = self.defaults.lock();
-            (
-                d.owner.clone(),
-                d.primary_group.clone(),
-                d.default_dacl.clone(),
-            )
-        };
         if let Some(owner) = ov_owner {
             tok.owner = (*owner).clone();
         }
@@ -749,119 +748,102 @@ impl TokenBody {
         const IMMUTABLE: u32 = SE_GROUP_MANDATORY | SE_GROUP_USE_FOR_DENY_ONLY | SE_GROUP_INTEGRITY;
         const STATUS_CANT_DISABLE_MANDATORY: NTSTATUS = 0xC000_005D_u32 as NTSTATUS;
 
-        let mut prev = alloc::vec::Vec::new();
+        // Validate before locking: attempting to disable a mandatory group fails
+        // atomically with `STATUS_CANT_DISABLE_MANDATORY`.
+        if !reset_to_default {
+            for (sid, attrs) in reqs {
+                if (*attrs & SE_GROUP_ENABLED) == 0
+                    && let Some(g) = self
+                        .token
+                        .groups
+                        .iter()
+                        .find(|g| g.sid.as_slice() == sid.as_slice())
+                    && (g.attributes & SE_GROUP_MANDATORY) != 0
+                {
+                    return AdjustGroupsOutcome::Error(STATUS_CANT_DISABLE_MANDATORY);
+                }
+            }
+        }
 
-        if reset_to_default {
-            if let Some(cap) = prev_buf_cap {
-                let mut changed_count = 0usize;
-                let mut sid_bytes_total = 0usize;
-                for (g, slot) in self.token.groups.iter().zip(self.group_attrs.iter()) {
+        // Pre-reserve outside `Rank::Descriptors` so the locked pass performs
+        // zero heap allocations.
+        let max_changes = if reset_to_default {
+            self.token.groups.len()
+        } else {
+            reqs.len()
+        };
+        let mut changed: alloc::vec::Vec<(usize, u32)> = alloc::vec::Vec::new();
+        if changed.try_reserve(max_changes).is_err() {
+            return AdjustGroupsOutcome::Error(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
+        }
+
+        let (all_assigned, needed) = {
+            let mut d = self.defaults.lock();
+            let mut all_assigned = true;
+            let mut sid_bytes_total = 0usize;
+            if reset_to_default {
+                for (idx, g) in self.token.groups.iter().enumerate() {
                     if (g.attributes & IMMUTABLE) != 0 {
                         continue;
                     }
                     let want_enabled = (g.attributes & SE_GROUP_ENABLED_BY_DEFAULT) != 0;
-                    let cur = slot.load(Ordering::Acquire);
-                    if ((cur & SE_GROUP_ENABLED) != 0) != want_enabled {
-                        changed_count += 1;
+                    let old = d.group_attrs[idx];
+                    if ((old & SE_GROUP_ENABLED) != 0) != want_enabled {
+                        d.group_attrs[idx] = if want_enabled {
+                            old | SE_GROUP_ENABLED
+                        } else {
+                            old & !SE_GROUP_ENABLED
+                        };
+                        changed.push((idx, old));
                         sid_bytes_total += (g.sid.len() + 3) & !3;
                     }
                 }
-                let needed = (8 + changed_count * 16 + sid_bytes_total) as u32;
-                if cap < needed {
-                    return AdjustGroupsOutcome::BufferTooSmall(needed);
+            } else {
+                for (sid, attrs) in reqs {
+                    let Some((idx, g)) = self
+                        .token
+                        .groups
+                        .iter()
+                        .enumerate()
+                        .find(|(_, g)| g.sid.as_slice() == sid.as_slice())
+                    else {
+                        all_assigned = false;
+                        continue;
+                    };
+                    if (g.attributes & IMMUTABLE) != 0 {
+                        continue;
+                    }
+                    let want_enabled = (*attrs & SE_GROUP_ENABLED) != 0;
+                    let old = d.group_attrs[idx];
+                    if ((old & SE_GROUP_ENABLED) != 0) != want_enabled {
+                        d.group_attrs[idx] = if want_enabled {
+                            old | SE_GROUP_ENABLED
+                        } else {
+                            old & !SE_GROUP_ENABLED
+                        };
+                        changed.push((idx, old));
+                        sid_bytes_total += (g.sid.len() + 3) & !3;
+                    }
                 }
             }
-            for (g, slot) in self.token.groups.iter().zip(self.group_attrs.iter()) {
-                if (g.attributes & IMMUTABLE) != 0 {
-                    continue;
-                }
-                let want_enabled = (g.attributes & SE_GROUP_ENABLED_BY_DEFAULT) != 0;
-                let old = if want_enabled {
-                    slot.fetch_or(SE_GROUP_ENABLED, Ordering::AcqRel)
-                } else {
-                    slot.fetch_and(!SE_GROUP_ENABLED, Ordering::AcqRel)
-                };
-                if ((old & SE_GROUP_ENABLED) != 0) != want_enabled {
-                    prev.push((g.sid.clone(), old));
-                }
-            }
-            let sid_bytes_total: usize = prev.iter().map(|(s, _)| (s.len() + 3) & !3).sum();
-            let needed = (8 + prev.len() * 16 + sid_bytes_total) as u32;
-            return AdjustGroupsOutcome::Applied((prev, true), needed);
-        }
-
-        // Validate before mutating: attempting to disable a mandatory group fails
-        // atomically with `STATUS_CANT_DISABLE_MANDATORY`.
-        for (sid, attrs) in reqs {
-            if (*attrs & SE_GROUP_ENABLED) == 0
-                && let Some(g) = self
-                    .token
-                    .groups
-                    .iter()
-                    .find(|g| g.sid.as_slice() == sid.as_slice())
-                && (g.attributes & SE_GROUP_MANDATORY) != 0
+            let needed = (8 + changed.len() * 16 + sid_bytes_total) as u32;
+            if let Some(cap) = prev_buf_cap
+                && cap < needed
             {
-                return AdjustGroupsOutcome::Error(STATUS_CANT_DISABLE_MANDATORY);
-            }
-        }
-
-        if let Some(cap) = prev_buf_cap {
-            let mut changed_count = 0usize;
-            let mut sid_bytes_total = 0usize;
-            for (sid, attrs) in reqs {
-                let Some((idx, g)) = self
-                    .token
-                    .groups
-                    .iter()
-                    .enumerate()
-                    .find(|(_, g)| g.sid.as_slice() == sid.as_slice())
-                else {
-                    continue;
-                };
-                if (g.attributes & IMMUTABLE) != 0 {
-                    continue;
+                // Roll back in reverse order while still holding `defaults` so
+                // no concurrent reader ever observes partial changes.
+                for &(idx, old) in changed.iter().rev() {
+                    d.group_attrs[idx] = old;
                 }
-                let want_enabled = (*attrs & SE_GROUP_ENABLED) != 0;
-                let cur = self.group_attrs[idx].load(Ordering::Acquire);
-                if ((cur & SE_GROUP_ENABLED) != 0) != want_enabled {
-                    changed_count += 1;
-                    sid_bytes_total += (g.sid.len() + 3) & !3;
-                }
-            }
-            let needed = (8 + changed_count * 16 + sid_bytes_total) as u32;
-            if cap < needed {
                 return AdjustGroupsOutcome::BufferTooSmall(needed);
             }
-        }
+            (all_assigned, needed)
+        };
 
-        let mut all_assigned = true;
-        for (sid, attrs) in reqs {
-            let Some((idx, g)) = self
-                .token
-                .groups
-                .iter()
-                .enumerate()
-                .find(|(_, g)| g.sid.as_slice() == sid.as_slice())
-            else {
-                all_assigned = false;
-                continue;
-            };
-            if (g.attributes & IMMUTABLE) != 0 {
-                continue;
-            }
-            let want_enabled = (*attrs & SE_GROUP_ENABLED) != 0;
-            let slot = &self.group_attrs[idx];
-            let old = if want_enabled {
-                slot.fetch_or(SE_GROUP_ENABLED, Ordering::AcqRel)
-            } else {
-                slot.fetch_and(!SE_GROUP_ENABLED, Ordering::AcqRel)
-            };
-            if ((old & SE_GROUP_ENABLED) != 0) != want_enabled {
-                prev.push((g.sid.clone(), old));
-            }
+        let mut prev = alloc::vec::Vec::new();
+        for (idx, old) in changed {
+            prev.push((self.token.groups[idx].sid.clone(), old));
         }
-        let sid_bytes_total: usize = prev.iter().map(|(s, _)| (s.len() + 3) & !3).sum();
-        let needed = (8 + prev.len() * 16 + sid_bytes_total) as u32;
         AdjustGroupsOutcome::Applied((prev, all_assigned), needed)
     }
 
@@ -1233,7 +1215,7 @@ unsafe fn tokens(context: *const SECURITY_SUBJECT_CONTEXT) -> (*mut DriverToken,
 
 /// The live token object body a captured subject acts with: the client's if
 /// it has one, else the primary. Classifies via [`DriverToken::classify`] so
-/// pseudo-tokens or invalid pointers never materialize `&TokenBody` (`PSSE-4`).
+/// pseudo-tokens or invalid pointers never materialize `&TokenBody`.
 ///
 /// # Safety
 /// `context` is a captured subject context, not released: its tokens are
@@ -1751,6 +1733,46 @@ mod embedded_tests {
                 return Err("referencing the primary token did not reference the System token");
             }
             object::dereference(referenced.cast());
+            // Verify `adjust_groups` sizes and commits atomically under `defaults`,
+            // rolling back on `BufferTooSmall` and handling duplicate SIDs in one pass.
+            let dup = (&*body)
+                .duplicate(nk_se::token::TokenType::Primary, 0, false)
+                .ok_or("failed to duplicate System token for adjust_groups test")?;
+            const IMMUTABLE_MASK: u32 = 0x1 | SE_GROUP_USE_FOR_DENY_ONLY | 0x20;
+            let target_sid = dup
+                .snapshot()
+                .groups
+                .iter()
+                .find(|g| {
+                    (g.attributes & IMMUTABLE_MASK) == 0 && (g.attributes & SE_GROUP_ENABLED) != 0
+                })
+                .map(|g| g.sid.clone())
+                .ok_or("expected mutable enabled group in System token")?;
+            let exact_one = (8 + 16 + ((target_sid.len() + 3) & !3)) as u32;
+            match dup.adjust_groups(false, &[(target_sid.clone(), 0)], Some(8)) {
+                AdjustGroupsOutcome::BufferTooSmall(n) if n == exact_one => {}
+                _ => return Err("adjust_groups did not report exact BufferTooSmall size"),
+            }
+            if dup
+                .snapshot()
+                .groups
+                .iter()
+                .find(|g| g.sid == target_sid)
+                .is_none_or(|g| (g.attributes & SE_GROUP_ENABLED) == 0)
+            {
+                return Err("adjust_groups mutated group_attrs on BufferTooSmall");
+            }
+            // Duplicate disable of the same SID must size as 1 change (not 2)
+            // and succeed with `exact_one` capacity.
+            match dup.adjust_groups(
+                false,
+                &[(target_sid.clone(), 0), (target_sid.clone(), 0)],
+                Some(exact_one),
+            ) {
+                AdjustGroupsOutcome::Applied((prev, true), n)
+                    if prev.len() == 1 && n == exact_one => {}
+                _ => return Err("adjust_groups failed single-pass sizing on duplicate SID"),
+            }
         }
         Ok(())
     }

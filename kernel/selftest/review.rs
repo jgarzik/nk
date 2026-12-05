@@ -2975,6 +2975,7 @@ fn etw_trace_control() -> Result<(), &'static str> {
     };
 
     etw_proto_res?;
+    crate::etw::trace::per_consumer_delivery_test()?;
 
     if logger_id == 0 {
         return Err("NtTraceControl(StartLogger) returned zero logger ID");
@@ -2994,12 +2995,12 @@ fn etw_trace_control() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Regression tests for Commit 1 (`SYNC-1`, `SYNC-2`, `SYNC-4`, `SYNC-6`):
-/// - `NtAssociateWaitCompletionPacket` must reject `MUTANT_TYPE` (`SYNC-2`);
+/// Regression tests for Commit 1:
+/// - `NtAssociateWaitCompletionPacket` must reject `MUTANT_TYPE`;
 /// - `KeGenericCallDpc` at `DISPATCH_LEVEL` must run callbacks at `DISPATCH_LEVEL`
-///   with no `Rank::Ipi` held (`SYNC-4`);
-/// - `KeRemoveQueue` with `i64::MIN` timeout must not overflow (`SYNC-6`);
-/// - Rapid `KeSetTimerEx` + `KeCancelTimer` re-arming settles cleanly (`SYNC-1`).
+///   with no `Rank::Ipi` held;
+/// - `KeRemoveQueue` with `i64::MIN` timeout must not overflow;
+/// - Rapid `KeSetTimerEx` + `KeCancelTimer` re-arming settles cleanly.
 fn ke_sync_audit() -> Result<(), &'static str> {
     use crate::ke::dpc::{KeGenericCallDpc, KeSignalCallDpcDone};
     use crate::ke::queue::{KeInitializeQueue, KeInsertQueue, KeRemoveQueue};
@@ -3011,7 +3012,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
     use nk_ntabi::ke::{KDPC, KQUEUE, KTIMER, LIST_ENTRY};
     use nk_ntabi::status::{STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS};
 
-    // 1. SYNC-2: signaled Mutant must be rejected by NtAssociateWaitCompletionPacket.
+    // 1. signaled Mutant must be rejected by NtAssociateWaitCompletionPacket.
     let mut h_mutant = nk_ntabi::ob::Handle::NULL;
     let mut h_iocp = nk_ntabi::ob::Handle::NULL;
     let mut h_wcp = nk_ntabi::ob::Handle::NULL;
@@ -3055,7 +3056,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
         return Err("NtAssociateWaitCompletionPacket did not reject MUTANT_TYPE");
     }
 
-    // 2. SYNC-4: KeGenericCallDpc at DISPATCH_LEVEL must execute callbacks at DISPATCH_LEVEL.
+    // 2. KeGenericCallDpc at DISPATCH_LEVEL must execute callbacks at DISPATCH_LEVEL.
     struct GenericDpcCtx {
         bad_irql: AtomicBool,
         ev: KEVENT,
@@ -3097,7 +3098,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
         return Err("KeGenericCallDpc at DISPATCH_LEVEL did not run callback at DISPATCH_LEVEL");
     }
 
-    // 3. SYNC-6: KeRemoveQueue with `i64::MIN` timeout must not overflow.
+    // 3. KeRemoveQueue with `i64::MIN` timeout must not overflow.
     let mut q = core::mem::MaybeUninit::<KQUEUE>::zeroed();
     let mut item = LIST_ENTRY {
         Flink: core::ptr::null_mut(),
@@ -3142,7 +3143,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
         return Err("KeRemoveQueue(i64::MIN) did not return queued item");
     }
 
-    // 4. SYNC-1: repeated short-due `KeSetTimerEx` + `KeCancelTimer` must settle cleanly.
+    // 4. repeated short-due `KeSetTimerEx` + `KeCancelTimer` must settle cleanly.
     let mut t = core::mem::MaybeUninit::<KTIMER>::zeroed();
     // SAFETY: local `KTIMER`.
     unsafe {
@@ -3155,14 +3156,14 @@ fn ke_sync_audit() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Regression tests for Commit 2 (`SEC-1`, `SEC-2`, `SEC-6`, `ABI-1`):
+/// Regression tests for Commit 2:
 /// - `NtCreateLowBoxToken` rejects non-AppContainer SIDs (`S-1-5-18`,
-///   `S-1-5-32-544`) and stores valid `S-1-15-2-*` outside `groups` (`SEC-1`);
-/// - `with_kernel_previous_mode` restores `PreviousMode` across SEH unwind (`SEC-2`);
+///   `S-1-5-32-544`) and stores valid `S-1-15-2-*` outside `groups`;
+/// - `with_kernel_previous_mode` restores `PreviousMode` across SEH unwind;
 /// - `NtSetInformationToken` enforces `TOKEN_ADJUST_DEFAULT` and persists
-///   `TokenIntegrityLevel` / `TokenOwner` / `TokenDefaultDacl` (`SEC-6`);
+///   `TokenIntegrityLevel` / `TokenOwner` / `TokenDefaultDacl`;
 /// - `NtAccessCheck` returns `STATUS_NO_IMPERSONATION_TOKEN` (`0xC000005B`)
-///   for a Primary token (`ABI-1`).
+///   for a Primary token.
 fn se_hardening_audit() -> Result<(), &'static str> {
     use crate::ke::thread::{previous_mode, with_kernel_previous_mode};
     use crate::svc::nt::{
@@ -3195,7 +3196,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         return Err("NtOpenProcessTokenEx failed");
     }
 
-    // 1. ABI-1: NtAccessCheck on Primary token must return STATUS_NO_IMPERSONATION_TOKEN (0xC000005B).
+    // 1. NtAccessCheck on Primary token must return STATUS_NO_IMPERSONATION_TOKEN (0xC000005B).
     let gm = GENERIC_MAPPING {
         GenericRead: 1,
         GenericWrite: 2,
@@ -3248,7 +3249,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         return Err("NtAccessCheck did not return STATUS_NO_IMPERSONATION_TOKEN (0xC000005B)");
     }
 
-    // 2. SEC-1: NtCreateLowBoxToken must reject S-1-5-18 and S-1-5-32-544, and
+    // 2. NtCreateLowBoxToken must reject S-1-5-18 and S-1-5-32-544, and
     // accept a valid S-1-15-2-* package SID without adding it to enabled groups.
     let mut h_bad = nk_ntabi::ob::Handle::NULL;
     for bad_sid in [&LOCAL_SYSTEM[..], &ADMINISTRATORS[..]] {
@@ -3309,7 +3310,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         return Err("LowBox token did not report TokenIsAppContainer == 1");
     }
 
-    // 3. SEC-6: NtSetInformationToken(TokenIntegrityLevel) updates live integrity RID
+    // 3. NtSetInformationToken(TokenIntegrityLevel) updates live integrity RID
     // and enforces TOKEN_ADJUST_DEFAULT for user-mode callers.
     let (low_label, low_label_len) = nk_se::sid(16, &[0x1000]);
     #[repr(C)]
@@ -3406,7 +3407,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         }
     }
 
-    // 4. SEC-2: verify `with_kernel_previous_mode` switches to KernelMode and restores UserMode.
+    // 4. verify `with_kernel_previous_mode` switches to KernelMode and restores UserMode.
     let (seen_inside, restored) = {
         let _um = PreviousModeGuard::enter(USER_MODE);
         let inside = with_kernel_previous_mode(previous_mode);
@@ -3421,7 +3422,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Regression tests for Commit 3 (`ARCH-C2`, `OB-1`, `SEC-3`, `SEC-7` part A):
+/// Regression tests for Commit 3 (`ARCH-C2` part A):
 /// - Lock-free `verified_block_of_type` accepts live OB objects and rejects
 ///   stack-allocated fake objects and wrong types;
 /// - `UserMode` `OBJ_PERMANENT` without `SeCreatePermanentPrivilege` fails
@@ -3469,7 +3470,7 @@ fn ob_audit() -> Result<(), &'static str> {
         return Err("verified_block_of_type failed type check on live FILE_OBJECT");
     }
 
-    // 2. SEC-3: under an unprivileged standard-user impersonation token
+    // 2. under an unprivileged standard-user impersonation token
     // (member of Everyone/WD, NOT SYSTEM/Administrators, no SeCreatePermanentPrivilege),
     // UserMode OBJ_PERMANENT must fail STATUS_PRIVILEGE_NOT_HELD and creation under `\`
     // must fail STATUS_ACCESS_DENIED, while `\BaseNamedObjects` succeeds.
@@ -3527,9 +3528,7 @@ fn ob_audit() -> Result<(), &'static str> {
             Ok((b, _)) => {
                 // SAFETY: `b` is a live referenced event created above.
                 unsafe {
-                    if crate::ob::remove(b) {
-                        object::dereference(b);
-                    }
+                    crate::ob::remove(b);
                     object::dereference(b);
                 }
                 return Err("UserMode OBJ_PERMANENT succeeded without privilege");
@@ -3546,9 +3545,7 @@ fn ob_audit() -> Result<(), &'static str> {
             Ok((b, _)) => {
                 // SAFETY: `b` is a live referenced event created above.
                 unsafe {
-                    if crate::ob::remove(b) {
-                        object::dereference(b);
-                    }
+                    crate::ob::remove(b);
                     object::dereference(b);
                 }
                 return Err("UserMode object creation under \\ succeeded");
@@ -3566,16 +3563,14 @@ fn ob_audit() -> Result<(), &'static str> {
             Ok((b, false)) => {
                 // SAFETY: `b` is a live referenced event created above.
                 unsafe {
-                    if crate::ob::remove(b) {
-                        object::dereference(b);
-                    }
+                    crate::ob::remove(b);
                     object::dereference(b);
                 }
             }
             _ => return Err("UserMode creation under \\BaseNamedObjects failed"),
         }
 
-        // 3. OB-1: ObInsertObject with OBJ_OPENIF must enforce target SD under UserMode.
+        // 3. ObInsertObject with OBJ_OPENIF must enforce target SD under UserMode.
         let mut oa_name = nk_ntabi::io::UNICODE_STRING {
             Length: (openif_path.len() * 2) as u16,
             MaximumLength: (openif_path.len() * 2) as u16,
@@ -3633,9 +3628,7 @@ fn ob_audit() -> Result<(), &'static str> {
 
     // SAFETY: `sys_evt` is a live named event created above.
     unsafe {
-        if crate::ob::remove(sys_evt) {
-            object::dereference(sys_evt);
-        }
+        crate::ob::remove(sys_evt);
         object::dereference(sys_evt);
     }
     drop(low_ref);
@@ -3721,22 +3714,22 @@ fn ob_audit() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Regression tests for Commit 4 (`ARCH-C1`, `IO-1..6`, `SEC-5`):
+/// Regression tests for Commit 4 (`ARCH-C1`):
 /// - `MmAdvanceMdl` with `new_count == 0` unmaps and clears `MDL_PAGES_LOCKED`
-///   and `MDL_MAPPED_TO_SYSTEM_VA` even when `skip_pages < old_pages` (`IO-2`);
-/// - `MmMapMdl` maps via a private temporary VA without mutating `MDL_MAPPED_TO_SYSTEM_VA` (`IO-6`);
-/// - `IoAllocateIrp(127, 0)` rejects `stack_size >= i8::MAX` (`IO-4`);
-/// - `SEC-5` access-mask enforcement on `set_volume_information_as`,
+///   and `MDL_MAPPED_TO_SYSTEM_VA` even when `skip_pages < old_pages`;
+/// - `MmMapMdl` maps via a private temporary VA without mutating `MDL_MAPPED_TO_SYSTEM_VA`;
+/// - `IoAllocateIrp(127, 0)` rejects `stack_size >= i8::MAX`;
+/// - access-mask enforcement on `set_volume_information_as`,
 ///   `query_ea_as`, `set_ea_captured`, `query_quota_as`, `set_quota_captured`,
 ///   `query_information_as(FileBasicInformation)`, and `lock_control_as`;
-/// - `set_volume_information_as` probes/fault-protects user buffers (`IO-1`).
+/// - `set_volume_information_as` probes/fault-protects user buffers.
 fn io_audit() -> Result<(), &'static str> {
     use crate::io::{file, irp, mdl};
     use crate::ob::object;
     use nk_ntabi::io::{FILE_OBJECT, FILE_WRITE_DATA, MDL_MAPPED_TO_SYSTEM_VA, USER_MODE};
     use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_SUCCESS};
 
-    // 1. IO-4: IoAllocateIrp(i8::MAX, 0) must return null rather than overflowing CurrentLocation.
+    // 1. IoAllocateIrp(i8::MAX, 0) must return null rather than overflowing CurrentLocation.
     if !irp::IoAllocateIrp(i8::MAX, 0).is_null() {
         return Err("IoAllocateIrp(127) did not return null");
     }
@@ -3749,7 +3742,7 @@ fn io_audit() -> Result<(), &'static str> {
     // SAFETY: `ext_irp` was just allocated by `IoAllocateIrpEx`.
     unsafe { irp::IoFreeIrp(ext_irp) };
 
-    // 2. IO-2 & IO-6: MmMapMdl private mapping + MmAdvanceMdl full-range tail unlock/unmap.
+    // 2. MmMapMdl private mapping + MmAdvanceMdl full-range tail unlock/unmap.
     let buf = pool::alloc_zeroed(6000, u32::from_le_bytes(*b"IoAu"));
     if buf.is_null() {
         return Err("pool alloc failed in io.audit");
@@ -3816,7 +3809,7 @@ fn io_audit() -> Result<(), &'static str> {
     let _ = unsafe { pool::free(buf) };
     res_mdl?;
 
-    // 3. SEC-5 + IO-1: verify handle access masks and user buffer fault protection.
+    // 3. verify handle access masks and user buffer fault protection.
     /// # Safety
     /// Dispatch routine for the temporary test device in `io.audit`.
     unsafe extern "C" fn audit_dispatch(
@@ -3943,7 +3936,7 @@ fn io_audit() -> Result<(), &'static str> {
             USER_MODE,
         ));
 
-    // IO-1: set_volume_information_as with FILE_WRITE_DATA + unmapped user address 0x1000
+    // set_volume_information_as with FILE_WRITE_DATA + unmapped user address 0x1000
     // must fault-protect via `system_buffer_as` and return STATUS_ACCESS_VIOLATION (not crash!).
     let res_probe = file::set_volume_information_as(h_write, 2, dummy_buf, USER_MODE);
     let ok_probe = matches!(
@@ -4022,7 +4015,7 @@ fn io_audit() -> Result<(), &'static str> {
         );
     }
     if !ok_sec5 {
-        return Err("SEC-5 access mask check failed on SYNCHRONIZE-only handle");
+        return Err("access mask check failed on SYNCHRONIZE-only handle");
     }
     if !ok_probe {
         return Err(
@@ -4032,11 +4025,11 @@ fn io_audit() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Regression tests for Commit 5 (`MEM-1..5`, `SYNC-5`, `CC-1..4`, `FSRTL-1`):
-/// - `NtCreateSection` rejects `PAGE_GUARD` with `STATUS_INVALID_PAGE_PROTECTION` (`MEM-5`);
-/// - `PfnDb::check()` holds cleanly across section/cache state (`MEM-1`, `MEM-2`);
+/// Regression tests for Commit 5:
+/// - `NtCreateSection` rejects `PAGE_GUARD` with `STATUS_INVALID_PAGE_PROTECTION`;
+/// - `PfnDb::check()` holds cleanly across section/cache state;
 /// - Cancelling an async oplock waiter after `PostIrpRoutine` invokes
-///   `OplockWaitCompleteRoutine(context, irp)` with `STATUS_CANCELLED` (`FSRTL-1`).
+///   `OplockWaitCompleteRoutine(context, irp)` with `STATUS_CANCELLED`.
 fn mm_audit() -> Result<(), &'static str> {
     use crate::fsrtl::oplock::{
         FsRtlCheckOplock, FsRtlInitializeOplock, FsRtlOplockFsctrl, FsRtlUninitializeOplock,
@@ -4046,7 +4039,7 @@ fn mm_audit() -> Result<(), &'static str> {
     use nk_ntabi::io::{FILE_OBJECT, IRP_MJ_FILE_SYSTEM_CONTROL};
     use nk_ntabi::status::{STATUS_CANCELLED, STATUS_INVALID_PAGE_PROTECTION, STATUS_PENDING};
 
-    // 1. MEM-5: NtCreateSection must reject PAGE_READWRITE | PAGE_GUARD.
+    // 1. NtCreateSection must reject PAGE_READWRITE | PAGE_GUARD.
     let mut h_sec = nk_ntabi::ob::Handle::NULL;
     let mut max_sz: i64 = 0x1000;
     // SAFETY: valid kernel pointers.
@@ -4068,10 +4061,10 @@ fn mm_audit() -> Result<(), &'static str> {
         return Err("NtCreateSection accepted PAGE_GUARD");
     }
 
-    // 2. MEM-1/MEM-2: PFN database invariants remain intact.
+    // 2. PFN database invariants remain intact.
     crate::mm::pfn::check().map_err(|_| "PfnDb::check() failed in mm.audit")?;
 
-    // 3. FSRTL-1: cancelling a pending async oplock waiter invokes its completion callback.
+    // 3. cancelling a pending async oplock waiter invokes its completion callback.
     let mut oplock: *mut c_void = core::ptr::null_mut();
     // SAFETY: local oplock slot.
     unsafe { FsRtlInitializeOplock(&raw mut oplock) };
@@ -4163,7 +4156,7 @@ fn mm_audit() -> Result<(), &'static str> {
     fsrtl_res
 }
 
-/// Regression test for Commit 6 (`PS-1..2`, `SEC-10`, `SEC-11`, `ABI-2`).
+/// Regression test for Commit 6.
 fn ps_audit() -> Result<(), &'static str> {
     use crate::ke::thread;
     use crate::ob::{handle, object};
@@ -4173,7 +4166,7 @@ fn ps_audit() -> Result<(), &'static str> {
     use nk_ntabi::io::{KERNEL_MODE, USER_MODE};
     use nk_ntabi::status::*;
 
-    // 1. PS-1: `create_unstarted` must NOT publish into `PspCidTable` until `begin`,
+    // 1. `create_unstarted` must NOT publish into `PspCidTable` until `begin`,
     //    and `discard` must reclaim cleanly without publishing.
     fn noop(_arg: usize) {}
     let unstarted = thread::create_unstarted(noop, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)
@@ -4199,21 +4192,21 @@ fn ps_audit() -> Result<(), &'static str> {
             // SAFETY: balance unexpected lookup ref.
             unsafe { object::dereference(looked_up.cast()) };
         }
-        return Err("create_unstarted published CID before begin() (PS-1)");
+        return Err("create_unstarted published CID before begin()");
     }
 
-    // 2. PS-2: Process priority class round-trip & exit synchronization rundown.
+    // 2. Process priority class round-trip & exit synchronization rundown.
     // SAFETY: `process::system()` is the live System `EPROCESS`.
     let test_proc = unsafe { process::create_minimal(b"psaudit", process::system(), false) }
         .map_err(|_| "create_minimal failed in ps.audit")?;
     // SAFETY: `test_proc` is a live `PROCESS_TYPE` object.
     unsafe {
         if process::PsGetProcessPriorityClass(test_proc.as_ptr()) != 2 {
-            return Err("default PsGetProcessPriorityClass != 2 (PS-2)");
+            return Err("default PsGetProcessPriorityClass != 2");
         }
         process::PsSetProcessPriorityClass(test_proc.as_ptr(), 3);
         if process::PsGetProcessPriorityClass(test_proc.as_ptr()) != 3 {
-            return Err("PsSetProcessPriorityClass did not persist value (PS-2)");
+            return Err("PsSetProcessPriorityClass did not persist value");
         }
     }
     // Acquire exit synchronization, spawn a thread to run `wait_exit_rundown`,
@@ -4231,7 +4224,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: `test_proc` is live.
     if unsafe { process::PsAcquireProcessExitSynchronization(test_proc.as_ptr()) } != STATUS_SUCCESS
     {
-        return Err("PsAcquireProcessExitSynchronization failed on live process (PS-2)");
+        return Err("PsAcquireProcessExitSynchronization failed on live process");
     }
     let waiter = thread::create_referenced(
         rundown_waiter,
@@ -4249,7 +4242,7 @@ fn ps_audit() -> Result<(), &'static str> {
             process::PsReleaseProcessExitSynchronization(test_proc.as_ptr());
             object::dereference(waiter.cast());
         }
-        return Err("wait_exit_rundown completed while exit sync was held (PS-2)");
+        return Err("wait_exit_rundown completed while exit sync was held");
     }
     // SAFETY: release our hold so `rundown_waiter` unblocks, then wait for `waiter`.
     unsafe {
@@ -4264,7 +4257,7 @@ fn ps_audit() -> Result<(), &'static str> {
         object::dereference(waiter.cast());
     }
     if !RUNDOWN_DONE.load(Ordering::Acquire) {
-        return Err("wait_exit_rundown did not finish after release (PS-2)");
+        return Err("wait_exit_rundown did not finish after release");
     }
     // Subsequent acquire on a drained process must return STATUS_PROCESS_IS_TERMINATING.
     // SAFETY: `test_proc` is still live via `ObRef`.
@@ -4274,10 +4267,10 @@ fn ps_audit() -> Result<(), &'static str> {
             // SAFETY: balance unexpected acquire.
             unsafe { process::PsReleaseProcessExitSynchronization(test_proc.as_ptr()) };
         }
-        return Err("PsAcquireProcessExitSynchronization succeeded after rundown (PS-2)");
+        return Err("PsAcquireProcessExitSynchronization succeeded after rundown");
     }
 
-    // 3. SEC-10: `NtManagePartition` & `NtPlugPlayControl` input validation.
+    // 3. `NtManagePartition` & `NtPlugPlayControl` input validation.
     // SAFETY: null pointers with 0 length.
     let bad_part_cls = unsafe {
         crate::svc::nt::NtManagePartition(
@@ -4289,7 +4282,7 @@ fn ps_audit() -> Result<(), &'static str> {
         )
     };
     if bad_part_cls != STATUS_INVALID_INFO_CLASS {
-        return Err("NtManagePartition accepted out-of-range class (SEC-10)");
+        return Err("NtManagePartition accepted out-of-range class");
     }
     // SAFETY: bogus handle value.
     let bad_part_h = unsafe {
@@ -4302,12 +4295,12 @@ fn ps_audit() -> Result<(), &'static str> {
         )
     };
     if bad_part_h != STATUS_INVALID_HANDLE {
-        return Err("NtManagePartition accepted invalid target handle (SEC-10)");
+        return Err("NtManagePartition accepted invalid target handle");
     }
     // SAFETY: null buffer with 0 length.
     let bad_pnp = unsafe { crate::svc::nt::NtPlugPlayControl(0xFF, core::ptr::null_mut(), 0) };
     if bad_pnp != STATUS_INVALID_PARAMETER {
-        return Err("NtPlugPlayControl accepted out-of-range class (SEC-10)");
+        return Err("NtPlugPlayControl accepted out-of-range class");
     }
     // SAFETY: null buffer with 0 length; valid class must report STATUS_NOT_IMPLEMENTED.
     let unimpl_pnp = unsafe { crate::svc::nt::NtPlugPlayControl(0, core::ptr::null_mut(), 0) };
@@ -4315,7 +4308,7 @@ fn ps_audit() -> Result<(), &'static str> {
         return Err("NtPlugPlayControl returned fake success for unimplemented class");
     }
 
-    // 4. SEC-10: `SystemBootGraphicsInformation` and `SystemConsoleInformation`
+    // 4. `SystemBootGraphicsInformation` and `SystemConsoleInformation`
     //    require privilege in `UserMode`.
     let unpriv_tok = crate::se::token::create(nk_se::token::Token::anonymous())
         .ok_or("failed to create anonymous token in ps.audit")?;
@@ -4346,13 +4339,13 @@ fn ps_audit() -> Result<(), &'static str> {
                 )
             };
             if st_bg != STATUS_PRIVILEGE_NOT_HELD {
-                return Err("SystemBootGraphicsInformation allowed unprivileged UserMode (SEC-10)");
+                return Err("SystemBootGraphicsInformation allowed unprivileged UserMode");
             }
             // SAFETY: testing UserMode privilege check on class 132.
             let st_con =
                 unsafe { crate::svc::nt::NtSetSystemInformation(132, core::ptr::null_mut(), 0) };
             if st_con != STATUS_PRIVILEGE_NOT_HELD {
-                return Err("SystemConsoleInformation allowed unprivileged UserMode (SEC-10)");
+                return Err("SystemConsoleInformation allowed unprivileged UserMode");
             }
             Ok(())
         })()
@@ -4360,7 +4353,7 @@ fn ps_audit() -> Result<(), &'static str> {
     crate::se::impersonate::PsRevertToSelf();
     sec10_res?;
 
-    // 5. SEC-11: `ProcessTlsInformation` rejects foreign process and OOB `OP_REPLACE_INDEX`.
+    // 5. `ProcessTlsInformation` rejects foreign process and OOB `OP_REPLACE_INDEX`.
     const PROCESS_TLS_INFORMATION_CLASS: u32 = 35;
     let mut tls_hdr = [0u8; 16];
     // operation = OP_REPLACE_INDEX (0), count = 0, index = 5000 (>= MAX_TLS_SLOTS = 4096).
@@ -4375,7 +4368,7 @@ fn ps_audit() -> Result<(), &'static str> {
         )
     };
     if st_oob_tls != STATUS_INVALID_PARAMETER {
-        return Err("ProcessTlsInformation(OP_REPLACE_INDEX) accepted OOB index (SEC-11)");
+        return Err("ProcessTlsInformation(OP_REPLACE_INDEX) accepted OOB index");
     }
     // Open handle to `test_proc` (foreign process) and confirm `ProcessTlsInformation` rejects it.
     // SAFETY: `test_proc` is a live `PROCESS_TYPE` object.
@@ -4400,10 +4393,10 @@ fn ps_audit() -> Result<(), &'static str> {
     };
     handle::close(other_h);
     if st_foreign_tls != STATUS_ACCESS_DENIED {
-        return Err("ProcessTlsInformation allowed targeting a foreign process (SEC-11)");
+        return Err("ProcessTlsInformation allowed targeting a foreign process");
     }
 
-    // 6. ABI-2: `ThreadZeroTlsCell` validates slot bounds (< 1088) and succeeds on valid slot.
+    // 6. `ThreadZeroTlsCell` validates slot bounds (< 1088) and succeeds on valid slot.
     let bad_slot = 1088u32;
     // SAFETY: kernel-mode stack variable.
     let st_bad_slot = unsafe {
@@ -4415,7 +4408,7 @@ fn ps_audit() -> Result<(), &'static str> {
         )
     };
     if st_bad_slot != STATUS_INVALID_PARAMETER {
-        return Err("ThreadZeroTlsCell accepted slot >= 1088 (ABI-2)");
+        return Err("ThreadZeroTlsCell accepted slot >= 1088");
     }
     let ok_slot = 0u32;
     // SAFETY: kernel-mode stack variable.
@@ -4428,7 +4421,7 @@ fn ps_audit() -> Result<(), &'static str> {
         )
     };
     if st_ok_slot != STATUS_SUCCESS {
-        return Err("ThreadZeroTlsCell failed on valid slot 0 (ABI-2)");
+        return Err("ThreadZeroTlsCell failed on valid slot 0");
     }
 
     // 7. `ProcessProtectionInformation` (class 61) returns 1-byte `PS_PROTECTION`.
@@ -4466,7 +4459,7 @@ fn ps_audit() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Regression test for Commit 7 (`ALPC-1..2`, `TM-1`, `TM-3`).
+/// Regression test for Commit 7.
 fn tm_audit() -> Result<(), &'static str> {
     use crate::ob::handle;
     use nk_ntabi::alpc::{
@@ -4475,7 +4468,7 @@ fn tm_audit() -> Result<(), &'static str> {
     use nk_ntabi::ob::{OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
     use nk_ntabi::status::*;
 
-    // 1. ALPC-1: `NtAcceptConnectPort` rejects a forged/unreceived MessageId.
+    // 1. `NtAcceptConnectPort` rejects a forged/unreceived MessageId.
     // SAFETY: `PORT_MESSAGE` is plain C data valid when zeroed.
     let mut forged_req: PORT_MESSAGE = unsafe { core::mem::zeroed() };
     forged_req.TotalLength = size_of::<PORT_MESSAGE>() as u16;
@@ -4493,10 +4486,10 @@ fn tm_audit() -> Result<(), &'static str> {
         )
     };
     if st_forge != STATUS_REPLY_MESSAGE_MISMATCH {
-        return Err("NtAcceptConnectPort accepted an unreceived MessageId (ALPC-1)");
+        return Err("NtAcceptConnectPort accepted an unreceived MessageId");
     }
 
-    // 2. ALPC-2: `ALPC_MESSAGE_SID_INFORMATION` returns actual sender SID
+    // 2. `ALPC_MESSAGE_SID_INFORMATION` returns actual sender SID
     //    (anonymous S-1-5-7) rather than hardcoded LocalSystem.
     let oa = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
@@ -4609,7 +4602,7 @@ fn tm_audit() -> Result<(), &'static str> {
         }
         let anon_sid = nk_se::token::ANONYMOUS_LOGON;
         if ret_len as usize != anon_sid.len() || sid_buf[..anon_sid.len()] != anon_sid {
-            return Err("ALPC_MESSAGE_SID_INFORMATION did not return sender's actual SID (ALPC-2)");
+            return Err("ALPC_MESSAGE_SID_INFORMATION did not return sender's actual SID");
         }
         Ok(())
     })();
@@ -4617,7 +4610,7 @@ fn tm_audit() -> Result<(), &'static str> {
     handle::close(port_h.as_u64());
     alpc_sid_res?;
 
-    // 3. TM-3: `NtCreateEnlistment` attaches explicit SD (and rejects bogus SD pointer).
+    // 3. `NtCreateEnlistment` attaches explicit SD (and rejects bogus SD pointer).
     let mut tm_h = nk_ntabi::ob::Handle::NULL;
     let mut rm_h = nk_ntabi::ob::Handle::NULL;
     let mut tx_h = nk_ntabi::ob::Handle::NULL;
@@ -4710,12 +4703,12 @@ fn tm_audit() -> Result<(), &'static str> {
     handle::close(tm_h.as_u64());
     if st_bad_en == STATUS_SUCCESS {
         handle::close(en_h.as_u64());
-        return Err("NtCreateEnlistment silently discarded invalid SecurityDescriptor (TM-3)");
+        return Err("NtCreateEnlistment silently discarded invalid SecurityDescriptor");
     }
     Ok(())
 }
 
-/// Audit verification for Commit 8 (`ABI-5`, `HAL-2`):
+/// Audit verification for Commit 8:
 /// 1. `mm::io` tracks >256 simultaneous MMIO mappings via its overflow list
 ///    and drops the emptied overflow buffer on unmap with zero pool leak.
 /// 2. `PutDmaAdapter` discards queued channel waiters without invoking their
@@ -4734,7 +4727,7 @@ fn hal_audit() -> Result<(), &'static str> {
 
     const KEEP_OBJECT: u32 = 1;
 
-    // 1. ABI-5: >256 simultaneous `mm::io::map_physical` mappings.
+    // 1. >256 simultaneous `mm::io::map_physical` mappings.
     let base_blocks = pool::usage().blocks;
     let Some(frame_pa) = mm::alloc_frames(1) else {
         return Err("hal.audit: failed to allocate test frame");
@@ -4772,16 +4765,16 @@ fn hal_audit() -> Result<(), &'static str> {
     // SAFETY: physical frames are unmapped and no longer referenced.
     unsafe { mm::free_frames(frame_pa, 1) };
     if !active_after_256 {
-        return Err("hal.audit: >256th IO mapping was silently dropped (ABI-5)");
+        return Err("hal.audit: >256th IO mapping was silently dropped");
     }
     if active_after_all {
-        return Err("hal.audit: IO range remained active after all unmaps (ABI-5)");
+        return Err("hal.audit: IO range remained active after all unmaps");
     }
     if pool::usage().blocks != base_blocks {
-        return Err("hal.audit: IO_RANGES overflow leaked pool blocks (ABI-5)");
+        return Err("hal.audit: IO_RANGES overflow leaked pool blocks");
     }
 
-    // 2. HAL-2: PutDmaAdapter must not run queued waiters on a dying adapter.
+    // 2. PutDmaAdapter must not run queued waiters on a dying adapter.
     let desc = Description {
         version: 3,
         master: true,
@@ -4846,10 +4839,10 @@ fn hal_audit() -> Result<(), &'static str> {
         }
     }
     if w2_ran.load(Ordering::Acquire) {
-        return Err("hal.audit: PutDmaAdapter invoked queued waiter on dying adapter (HAL-2)");
+        return Err("hal.audit: PutDmaAdapter invoked queued waiter on dying adapter");
     }
 
-    // 3. HAL-2: Channel lease_id prevents stale KEEP_OBJECT from clobbering
+    // 3. Channel lease_id prevents stale KEEP_OBJECT from clobbering
     //    a newer waiter's kept registers.
     struct LeaseCtx {
         adapter: *mut DMA_ADAPTER,
@@ -4922,10 +4915,10 @@ fn hal_audit() -> Result<(), &'static str> {
         st == STATUS_SUCCESS && ctx.w2_ran.load(Ordering::Acquire)
     };
     if !w2_lease_ran {
-        return Err("hal.audit: re-entrant FreeAdapterChannel did not advance waiter (HAL-2)");
+        return Err("hal.audit: re-entrant FreeAdapterChannel did not advance waiter");
     }
     if pool::usage().blocks != dma_blocks {
-        return Err("hal.audit: stale KEEP_OBJECT leaked map registers (HAL-2)");
+        return Err("hal.audit: stale KEEP_OBJECT leaked map registers");
     }
 
     Ok(())

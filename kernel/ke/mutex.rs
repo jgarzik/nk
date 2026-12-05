@@ -412,7 +412,7 @@ impl Drop for CriticalRegionGuard {
 }
 
 /// RAII guard for a `FAST_MUTEX` backed by a LIFO-checked [`irql::Raised`]
-/// guard at `APC_LEVEL` (`KE-9`).
+/// guard at `APC_LEVEL`.
 #[must_use = "dropping the guard immediately releases the fast mutex"]
 pub struct FastMutexGuard {
     mutex: *mut FAST_MUTEX,
@@ -841,7 +841,7 @@ mod embedded_tests {
         if read_mutex() != 1 {
             return Err("the mutex was not left free");
         }
-        // Regression (SYNC-5): acquiring an abandoned mutant must return
+        // Regression: acquiring an abandoned mutant must return
         // `STATUS_ABANDONED_WAIT_0` and clear `MutantFlags & 1` so subsequent
         // acquisitions return `STATUS_SUCCESS`.
         // SAFETY: `MUTEX` is initialized and unowned here.

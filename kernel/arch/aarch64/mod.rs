@@ -126,7 +126,7 @@ pub fn halt() -> ! {
 }
 
 /// Continue on a new stack: call `entry(info)` with the stack pointer at
-/// `top`. Whatever was on the old stack is abandoned (`ARCH-4`).
+/// `top`. Whatever was on the old stack is abandoned.
 ///
 /// # Safety
 /// `top` must be the 16-byte-aligned top of a mapped kernel stack exclusively
@@ -158,7 +158,7 @@ pub unsafe fn switch_stack(
 pub fn smp_finish() {}
 
 /// Record the kernel stack this processor now runs on. Nothing to do
-/// here: exception entry recognises an overflow from the stack pointer (`ARCH-4`).
+/// here: exception entry recognises an overflow from the stack pointer.
 ///
 /// # Safety
 /// Mirrors x86-64's `set_kernel_stack` contract (`[base, top)` is a live
@@ -172,7 +172,7 @@ pub fn set_user_gs_base(base: u64) {
 }
 
 /// Take over the boot CPU, processor 0: exception vectors, PCR. Prints
-/// nothing and takes no lock: it runs before either works (`ARCH-4`).
+/// nothing and takes no lock: it runs before either works.
 ///
 /// # Safety
 /// Must be called exactly once during single-threaded early boot on CPU 0.
@@ -212,7 +212,7 @@ static LOW_ROOT: AtomicU64 = AtomicU64::new(0);
 /// the regions firmware's runtime services use, each at its physical
 /// address. Code regions are writable too, because runtime driver
 /// images mix code and data; device registers get device attributes.
-/// Run once, on the boot processor, when memory can be allocated (`ARCH-4`).
+/// Run once, on the boot processor, when memory can be allocated.
 ///
 /// # Safety
 /// Must be called once during single-threaded early boot after memory
@@ -265,7 +265,7 @@ pub fn current_address_space() -> u64 {
 /// Switch this CPU's low half (`TTBR0_EL1`) to the root page table at `root`
 /// using break-before-make (`TCR_EL1.EPD0 = 1` -> `tlbi vmalle1` -> update
 /// `TTBR0_EL1` -> `TCR_EL1.EPD0 = 0`) so speculative walks under ASID 0 cannot
-/// populate conflicting TLB entries across address spaces (`ARCH-4`).
+/// populate conflicting TLB entries across address spaces.
 ///
 /// # Safety
 /// `root` must be the physical address of a live L0 page-table frame in NK's format.
@@ -297,7 +297,7 @@ pub unsafe fn switch_address_space(root: u64) {
 }
 
 /// Nothing to copy on arm64: `TTBR1_EL1` holds the kernel half independently
-/// of each process's `TTBR0_EL1` (`ARCH-4`).
+/// of each process's `TTBR0_EL1`.
 ///
 /// # Safety
 /// Mirrors x86-64's `copy_kernel_half` contract.
@@ -352,7 +352,7 @@ pub fn firmware_enter() -> u64 {
 }
 
 /// After a firmware call that returned: restore the low-half root saved by
-/// [`firmware_enter`] (`ARCH-4`).
+/// [`firmware_enter`].
 ///
 /// # Safety
 /// `saved` must be `0` or a live L0 table address returned by [`firmware_enter`].
@@ -446,16 +446,16 @@ pub const fn session_space_supported() -> bool {
     false
 }
 
-/// Per-session PDPT hook (no-op on arm64 while `TTBR1_EL1` is shared globally, `ARCH-4`).
+/// Per-session PDPT hook (no-op on arm64 while `TTBR1_EL1` is shared globally).
 ///
 /// # Safety
 /// Mirrors x86-64's `set_session_pdpt` contract.
 pub unsafe fn set_session_pdpt(_root: u64, _pdpt: u64) {}
 
-/// `KUSER_SHARED_DATA` `(ImageNumber, NativeProcessorArchitecture, TestRetInstruction)` (`ARCH-14`).
+/// `KUSER_SHARED_DATA` `(ImageNumber, NativeProcessorArchitecture, TestRetInstruction)`.
 pub const KUSD_MACHINE_TUPLE: (u16, u16, u64) = (0xAA64, 12, 0);
 
-/// Order prior stores (`dsb ishst`, `ARCH-14`).
+/// Order prior stores (`dsb ishst`).
 #[inline]
 pub fn store_barrier() {
     // SAFETY: `dsb ishst` orders prior stores without touching memory or flags.
@@ -463,7 +463,7 @@ pub fn store_barrier() {
 }
 
 // IEEE-754 double/single-precision `sqrt` (`d0 -> d0` / `s0 -> s0`) exported by
-// `ntoskrnl.exe` (`ARCH-14`).
+// `ntoskrnl.exe`.
 core::arch::global_asm!(
     r#"
     .text
@@ -685,7 +685,7 @@ pub fn mapping_sync() {
 /// Order prior zeroing/initialization stores to a newly allocated page-table
 /// frame before writing the parent table descriptor that publishes it so
 /// ARM64 hardware translation-table walkers never observe stale pre-zero bytes
-/// from a recycled frame (ARCH-1).
+/// from a recycled frame.
 #[inline]
 pub fn page_table_publish_barrier() {
     // SAFETY: data synchronization barrier only orders memory visibility.

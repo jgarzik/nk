@@ -110,7 +110,7 @@ pub unsafe fn release_system_buffer_charge(irp: *mut IRP) {
 /// Mutually exclusive Stage 2 completion carrier stored inside [`Private`]:
 /// either the `IopCompleteRequest` special kernel APC or (when completing at
 /// `>= DISPATCH_LEVEL` without an active thread APC target) the embedded
-/// `WORK_QUEUE_ITEM` queued to a system worker with zero heap allocation (IO-7).
+/// `WORK_QUEUE_ITEM` queued to a system worker with zero heap allocation.
 #[repr(C)]
 union DeferredSlot {
     apc: ManuallyDrop<nk_ntabi::ke::KAPC>,
@@ -127,7 +127,7 @@ struct Private {
     /// the IRP in O(1) without relying on `IRP.Size`.
     irp_self: *mut IRP,
     /// Intrusive link in `(*tracked_file).IrpList`, guarded by
-    /// `NkFileExt.irp_lock` (ARCH-5, IO-2).
+    /// `NkFileExt.irp_lock`.
     file_link: LIST_ENTRY,
     /// Thread whose intrusive `irp_list` (`IRP.ThreadListEntry`) currently
     /// contains this IRP, or null. Holds one OB reference on the thread until
@@ -181,7 +181,7 @@ const USER_IOSB_IS_USER: usize = 4;
 /// `Private.flags`: also signal `OriginalFileObject->Event` on completion.
 const SIGNAL_FILE_EVENT: usize = 8;
 /// `Private.flags`: synchronous I/O request cancellable by
-/// `NtCancelSynchronousIoFile` (IO-3).
+/// `NtCancelSynchronousIoFile`.
 const SYNC_TRACKED: usize = 16;
 /// `Private.flags`: asynchronous completion ownership configured via
 /// [`set_async_completion`].
@@ -265,7 +265,7 @@ unsafe fn init(irp: *mut IRP, packet_size: u16, locations: i8) {
 
 /// Allocate an IRP with `stack_size` stack locations, as `IoAllocateIrp`
 /// does. Rejects `stack_size <= 0` or `>= i8::MAX` (since `CurrentLocation =
-/// stack_size + 1` must fit in `i8`, `IO-4`).
+/// stack_size + 1` must fit in `i8`).
 pub fn alloc(stack_size: i8) -> *mut IRP {
     if !(1..i8::MAX).contains(&stack_size) {
         return core::ptr::null_mut();
@@ -303,7 +303,7 @@ unsafe fn private(irp: *mut IRP) -> Option<*mut Private> {
         Some((block, TAG_IRP)) if block >= size_of::<IRP>() + size_of::<Private>() => {
             let expected = block - size_of::<Private>();
             if size > expected {
-                // OB-9: driver inflated `IRP.Size` past the allocated IRP body;
+                // driver inflated `IRP.Size` past the allocated IRP body;
                 // report via verifier while still recovering NK's `Private` tail
                 // from the trusted pool block size. (`size < expected` is valid
                 // after a driver calls `IoInitializeIrp` with a smaller packet size.)
@@ -393,7 +393,7 @@ unsafe fn enroll_thread_irp(irp: *mut IRP, sync_iosb: Option<usize>) {
 }
 
 /// Enroll a synchronous NK-allocated `irp` onto the current thread's intrusive
-/// `irp_list` so `NtCancelSynchronousIoFile` (IO-3) and thread exit can cancel
+/// `irp_list` so `NtCancelSynchronousIoFile` and thread exit can cancel
 /// it safely.
 ///
 /// # Safety
@@ -446,7 +446,7 @@ unsafe fn enroll_file_irp(irp: *mut IRP, file: *mut FILE_OBJECT, caller_iosb: us
 /// Unlink `irp` from its owning thread's `irp_list` and file's `IrpList`,
 /// dropping the tracked file reference and returning any tracked thread
 /// reference to the caller so [`complete_request`] can keep `(*irp).Thread`
-/// pinned across copy-out and APC delivery (`IO-3`).
+/// pinned across copy-out and APC delivery.
 ///
 /// # Safety
 /// `irp` must be a live IRP.
@@ -501,8 +501,8 @@ unsafe fn untrack_irp(irp: *mut IRP) {
 /// drop the owned `held_event` and `held_file` references, and release `irp`.
 ///
 /// Also enrolls `irp` on both `(*irp->Thread).irp_list` (so thread exit
-/// cancels pending async IRPs, IO-2) and `(*held_file).IrpList` (for
-/// `NtCancelIoFile` / `NtCancelIoFileEx`, ARCH-5).
+/// cancels pending async IRPs) and `(*held_file).IrpList` (for
+/// `NtCancelIoFile` / `NtCancelIoFileEx`).
 ///
 /// # Safety
 /// `irp` came from [`alloc`] and has not been sent; ownership of one
@@ -678,7 +678,7 @@ pub unsafe fn cancel_async_irps(
 }
 
 /// Cancel in-flight synchronous IRPs belonging to `thread` (optionally filtered
-/// by `caller_iosb`), implementing `NtCancelSynchronousIoFile` (IO-3). Returns
+/// by `caller_iosb`), implementing `NtCancelSynchronousIoFile`. Returns
 /// the number of IRPs cancelled.
 ///
 /// # Safety
@@ -741,7 +741,18 @@ pub unsafe fn call_driver(device: *mut DEVICE_OBJECT, irp: *mut IRP, guard: &Gua
         (*location).DeviceObject = device;
         let driver = (*device).DriverObject;
         let major = usize::from((*location).MajorFunction);
-        match (*driver).MajorFunction.get(major).copied().flatten() {
+        if major > IRP_MJ_MAXIMUM_FUNCTION {
+            kd::bugcheck(format_args!(
+                "IoCallDriver: invalid major function {major:#x}"
+            ));
+        }
+        // Read the slot via raw pointer arithmetic without forming a shared
+        // slice over driver-writable `DRIVER_OBJECT.MajorFunction`.
+        let dispatch = (&raw const (*driver).MajorFunction)
+            .cast::<Option<DRIVER_DISPATCH>>()
+            .add(major)
+            .read();
+        match dispatch {
             Some(dispatch) => seh::call(
                 dispatch as *const () as usize,
                 [device.addr(), irp.addr(), 0, 0],
@@ -1107,7 +1118,7 @@ unsafe extern "C" fn iop_complete_rundown(apc: *mut nk_ntabi::ke::KAPC) {
 /// Worker trampoline used when `finish` is invoked at `>= DISPATCH_LEVEL` and
 /// no special kernel APC can be queued to the owning thread (threadless or
 /// already-exited thread). Uses the `WORK_QUEUE_ITEM` embedded inside
-/// `Private.deferred` with zero heap allocation (IO-7).
+/// `Private.deferred` with zero heap allocation.
 ///
 /// # Safety
 /// `ctx` is the live `*mut IRP` whose `Private.deferred.work_item` was queued
@@ -1125,7 +1136,7 @@ unsafe extern "C" fn deferred_complete_worker(ctx: *mut core::ffi::c_void) {
 /// space at `APC_LEVEL`; if called at `>= DISPATCH_LEVEL` without an owning
 /// thread (or after the thread exited), completion is deferred via the
 /// `WORK_QUEUE_ITEM` embedded in `Private.deferred` (zero `DISPATCH_LEVEL`
-/// allocation, IO-7).
+/// allocation).
 ///
 /// # Safety
 /// `irp` must be a live IRP whose stack has fully unwound.
@@ -1251,7 +1262,7 @@ pub unsafe extern "C" fn IoQueueThreadIrp(irp: *mut IRP) {
 }
 
 /// Cancel all still-pending IRPs on `thread`'s intrusive `irp_list` (including
-/// NK async IRPs, synchronous IRPs, and driver `IoQueueThreadIrp` IRPs, IO-2).
+/// NK async IRPs, synchronous IRPs, and driver `IoQueueThreadIrp` IRPs).
 ///
 /// # Safety
 /// `thread` is the exiting `ETHREAD`, called at `PASSIVE_LEVEL`.
@@ -1329,7 +1340,7 @@ unsafe fn complete_request(irp: *mut IRP) {
             ),
         };
         // Keep any tracked thread reference alive until after user copy-out
-        // and APC delivery so `irp_thread` cannot be freed mid-completion (`IO-3`).
+        // and APC delivery so `irp_thread` cannot be freed mid-completion.
         let tracked_thread_ref = untrack_irp_keep_thread(irp);
         let irp_thread = (*irp).Thread;
         let req_proc = if irp_thread.is_null() {
@@ -1368,7 +1379,7 @@ unsafe fn complete_request(irp: *mut IRP) {
                 let count = (*irp).IoStatus.Information;
                 // The driver reports how much it wrote. A count larger
                 // than the buffer it was given means it overran it.
-                // IO-10: Allow non-pool caller-supplied `SystemBuffer` when
+                // Allow non-pool caller-supplied `SystemBuffer` when
                 // `ROOM_KNOWN` supplies the explicit bound below.
                 match pool::info(buffer) {
                     Some((size, _)) if count <= size => {}

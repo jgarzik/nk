@@ -20,6 +20,9 @@ pub enum Logged {
     NoMemory,
 }
 
+/// Upper bound on distinct sleep-disabled reasons recorded in [`Reasons`].
+pub const MAX_REASONS: usize = 64;
+
 /// The reasons logged, oldest first.
 pub struct Reasons {
     entries: Vec<(u32, u32)>,
@@ -37,7 +40,7 @@ impl Reasons {
         if self.states(reason).is_some() {
             return Logged::Already;
         }
-        if self.entries.try_reserve(1).is_err() {
+        if self.entries.len() >= MAX_REASONS || self.entries.try_reserve(1).is_err() {
             return Logged::NoMemory;
         }
         self.entries.push((reason, states));
@@ -103,5 +106,14 @@ mod tests {
         reasons.forget(4);
         assert_eq!(reasons.states(3), None);
         assert_eq!(reasons.states(4), None);
+    }
+
+    #[test]
+    fn reason_table_is_bounded() {
+        let mut reasons = Reasons::new();
+        for i in 0..64u32 {
+            assert_eq!(reasons.log(i, 1), Logged::Recorded);
+        }
+        assert_eq!(reasons.log(64, 1), Logged::NoMemory);
     }
 }

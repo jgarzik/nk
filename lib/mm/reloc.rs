@@ -8,16 +8,85 @@
 //! reader and patch the slice lying inside the target page.
 
 use crate::PAGE_SIZE;
+use alloc::vec::Vec;
 
 const REL_ABSOLUTE: u16 = 0;
 const REL_HIGHLOW: u16 = 3;
 const REL_DIR64: u16 = 10;
+
+/// Intentional NK kernel-pool hardening ceiling on `.reloc` directory bytes
+/// snapshotted into kernel pool for a single `SEC_IMAGE` section (16 MiB).
+/// Larger relocation directories are rejected so a crafted PE image cannot
+/// exhaust kernel pool on section creation.
+pub const MAX_RELOC_BYTES: u32 = 16 * 1024 * 1024;
+
+/// Validate a PE `DIR_BASERELOC` `(rva, size)` against `image_size` and the
+/// backing `file_size`.
+///
+/// Rejects virtual-only `.reloc` directories larger than the backing file or
+/// exceeding [`MAX_RELOC_BYTES`] so a small crafted PE cannot reserve
+/// hundreds of megabytes of kernel pool.
+pub fn validate_reloc_dir(rva: u32, size: u32, image_size: u64, file_size: u64) -> bool {
+    if size == 0 {
+        return true;
+    }
+    if size > MAX_RELOC_BYTES || u64::from(size) > file_size {
+        return false;
+    }
+    rva.checked_add(size)
+        .is_some_and(|end| u64::from(end) <= image_size)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelocError {
     MalformedBlock,
     UnsupportedType(u16),
     ReadFailed,
+}
+
+/// Sorted `(page_rva, byte_offset)` index over a `.reloc` directory so
+/// relocated demand-page faults locate relevant blocks in O(log N).
+#[derive(Debug, Default)]
+pub struct RelocIndex {
+    blocks: Vec<(u32, u32)>,
+    malformed: bool,
+}
+
+impl RelocIndex {
+    /// Build a sorted block index over `relocs` using fallible allocation.
+    /// Returns `None` only on allocation failure.
+    pub fn build(relocs: &[u8]) -> Option<Self> {
+        let mut blocks = Vec::new();
+        let mut off = 0usize;
+        let mut malformed = false;
+        while off + 8 <= relocs.len() {
+            let Some(block_rva) = u32_le(relocs, off) else {
+                malformed = true;
+                break;
+            };
+            let Some(block_size) = u32_le(relocs, off + 4).map(|s| s as usize) else {
+                malformed = true;
+                break;
+            };
+            if block_size == 0 {
+                break;
+            }
+            if block_size < 8 || off.checked_add(block_size).is_none_or(|e| e > relocs.len()) {
+                malformed = true;
+                break;
+            }
+            let Ok(off_u32) = u32::try_from(off) else {
+                malformed = true;
+                break;
+            };
+            blocks.try_reserve(1).ok()?;
+            blocks.push((block_rva, off_u32));
+            off += block_size;
+        }
+        // Sort by `(page_rva, byte_offset)` without allocating extra scratch.
+        blocks.sort_unstable();
+        Some(Self { blocks, malformed })
+    }
 }
 
 fn u16_le(buf: &[u8], off: usize) -> Option<u16> {
@@ -28,6 +97,80 @@ fn u16_le(buf: &[u8], off: usize) -> Option<u16> {
 fn u32_le(buf: &[u8], off: usize) -> Option<u32> {
     let s = buf.get(off..off.checked_add(4)?)?;
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn apply_block<F>(
+    block: &[u8],
+    block_rva: u32,
+    page_start: u64,
+    delta: u64,
+    page: &mut [u8; PAGE_SIZE as usize],
+    read_orig: &mut F,
+) -> Result<(), RelocError>
+where
+    F: FnMut(u32, &mut [u8]) -> bool,
+{
+    let page_end = page_start + PAGE_SIZE;
+    let mut pos = 8usize;
+    while pos + 2 <= block.len() {
+        let entry = u16_le(block, pos).ok_or(RelocError::MalformedBlock)?;
+        pos += 2;
+        let kind = entry >> 12;
+        let elem_off = u64::from(entry & 0x0FFF);
+        let fix_rva = u64::from(block_rva) + elem_off;
+        let width: u64 = match kind {
+            REL_ABSOLUTE => continue,
+            REL_HIGHLOW => 4,
+            REL_DIR64 => 8,
+            other => return Err(RelocError::UnsupportedType(other)),
+        };
+        let fix_end = fix_rva + width;
+        if fix_end <= page_start || fix_rva >= page_end {
+            continue;
+        }
+        if fix_rva >= page_start && fix_end <= page_end {
+            // Entirely inside this page: fast in-place update.
+            let i = (fix_rva - page_start) as usize;
+            match kind {
+                REL_DIR64 => {
+                    let val = u64::from_le_bytes(page[i..i + 8].try_into().unwrap_or([0; 8]));
+                    page[i..i + 8].copy_from_slice(&val.wrapping_add(delta).to_le_bytes());
+                }
+                REL_HIGHLOW => {
+                    let val = u32::from_le_bytes(page[i..i + 4].try_into().unwrap_or([0; 4]));
+                    page[i..i + 4].copy_from_slice(&val.wrapping_add(delta as u32).to_le_bytes());
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            // Cross-page fixup: read the full original value and write
+            // the subslice overlapping `[page_start, page_end)`.
+            let mut raw = [0u8; 8];
+            let w = width as usize;
+            if !read_orig(fix_rva as u32, &mut raw[..w]) {
+                return Err(RelocError::ReadFailed);
+            }
+            let mut patched = [0u8; 8];
+            match kind {
+                REL_DIR64 => {
+                    let val = u64::from_le_bytes(raw);
+                    patched.copy_from_slice(&val.wrapping_add(delta).to_le_bytes());
+                }
+                REL_HIGHLOW => {
+                    let val = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                    patched[..4].copy_from_slice(&val.wrapping_add(delta as u32).to_le_bytes());
+                }
+                _ => unreachable!(),
+            }
+            let ov_start = fix_rva.max(page_start);
+            let ov_end = fix_end.min(page_end);
+            let src_off = (ov_start - fix_rva) as usize;
+            let dst_off = (ov_start - page_start) as usize;
+            let len = (ov_end - ov_start) as usize;
+            page[dst_off..dst_off + len].copy_from_slice(&patched[src_off..src_off + len]);
+        }
+    }
+    Ok(())
 }
 
 /// Apply all PE base relocations from `.reloc` directory `relocs` that touch
@@ -51,7 +194,6 @@ where
         return Ok(());
     }
     let page_start = u64::from(page_rva);
-    let page_end = page_start + PAGE_SIZE;
     let prev_page_rva = page_rva.checked_sub(PAGE_SIZE as u32);
 
     let mut off = 0usize;
@@ -64,75 +206,60 @@ where
         if block_size < 8 || off + block_size > relocs.len() {
             return Err(RelocError::MalformedBlock);
         }
-
-        // Only blocks for `page_rva` or the immediately preceding page can
-        // touch bytes inside `[page_start, page_end)`.
         if block_rva == page_rva || Some(block_rva) == prev_page_rva {
-            let mut pos = off + 8;
-            while pos + 2 <= off + block_size {
-                let entry = u16_le(relocs, pos).ok_or(RelocError::MalformedBlock)?;
-                pos += 2;
-                let kind = entry >> 12;
-                let elem_off = u64::from(entry & 0x0FFF);
-                let fix_rva = u64::from(block_rva) + elem_off;
-                let width: u64 = match kind {
-                    REL_ABSOLUTE => continue,
-                    REL_HIGHLOW => 4,
-                    REL_DIR64 => 8,
-                    other => return Err(RelocError::UnsupportedType(other)),
-                };
-                let fix_end = fix_rva + width;
-                if fix_end <= page_start || fix_rva >= page_end {
-                    continue;
-                }
-                if fix_rva >= page_start && fix_end <= page_end {
-                    // Entirely inside this page: fast in-place update.
-                    let i = (fix_rva - page_start) as usize;
-                    match kind {
-                        REL_DIR64 => {
-                            let val =
-                                u64::from_le_bytes(page[i..i + 8].try_into().unwrap_or([0; 8]));
-                            page[i..i + 8].copy_from_slice(&val.wrapping_add(delta).to_le_bytes());
-                        }
-                        REL_HIGHLOW => {
-                            let val =
-                                u32::from_le_bytes(page[i..i + 4].try_into().unwrap_or([0; 4]));
-                            page[i..i + 4]
-                                .copy_from_slice(&val.wrapping_add(delta as u32).to_le_bytes());
-                        }
-                        _ => unreachable!(),
-                    }
-                } else {
-                    // Cross-page fixup: read the full original value and write
-                    // the subslice overlapping `[page_start, page_end)`.
-                    let mut raw = [0u8; 8];
-                    let w = width as usize;
-                    if !read_orig(fix_rva as u32, &mut raw[..w]) {
-                        return Err(RelocError::ReadFailed);
-                    }
-                    let mut patched = [0u8; 8];
-                    match kind {
-                        REL_DIR64 => {
-                            let val = u64::from_le_bytes(raw);
-                            patched.copy_from_slice(&val.wrapping_add(delta).to_le_bytes());
-                        }
-                        REL_HIGHLOW => {
-                            let val = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                            patched[..4]
-                                .copy_from_slice(&val.wrapping_add(delta as u32).to_le_bytes());
-                        }
-                        _ => unreachable!(),
-                    }
-                    let ov_start = fix_rva.max(page_start);
-                    let ov_end = fix_end.min(page_end);
-                    let src_off = (ov_start - fix_rva) as usize;
-                    let dst_off = (ov_start - page_start) as usize;
-                    let len = (ov_end - ov_start) as usize;
-                    page[dst_off..dst_off + len].copy_from_slice(&patched[src_off..src_off + len]);
-                }
-            }
+            apply_block(
+                &relocs[off..off + block_size],
+                block_rva,
+                page_start,
+                delta,
+                page,
+                &mut read_orig,
+            )?;
         }
         off += block_size;
+    }
+    Ok(())
+}
+
+/// Apply PE base relocations for `page_rva` using a pre-built [`RelocIndex`],
+/// avoiding a linear scan over unrelated `.reloc` blocks on every page fault.
+pub fn apply_page_relocs_indexed<F>(
+    relocs: &[u8],
+    index: &RelocIndex,
+    page_rva: u32,
+    delta: u64,
+    page: &mut [u8; PAGE_SIZE as usize],
+    mut read_orig: F,
+) -> Result<(), RelocError>
+where
+    F: FnMut(u32, &mut [u8]) -> bool,
+{
+    if delta == 0 || relocs.is_empty() {
+        return Ok(());
+    }
+    if index.malformed {
+        return Err(RelocError::MalformedBlock);
+    }
+    let page_start = u64::from(page_rva);
+    let targets = [page_rva.checked_sub(PAGE_SIZE as u32), Some(page_rva)];
+    for target in targets.into_iter().flatten() {
+        let mut idx = index.blocks.partition_point(|&(rva, _)| rva < target);
+        while let Some(&(block_rva, off_u32)) = index.blocks.get(idx) {
+            if block_rva != target {
+                break;
+            }
+            let off = off_u32 as usize;
+            let block_size = u32_le(relocs, off + 4).ok_or(RelocError::MalformedBlock)? as usize;
+            let block = relocs
+                .get(
+                    off..off
+                        .checked_add(block_size)
+                        .ok_or(RelocError::MalformedBlock)?,
+                )
+                .ok_or(RelocError::MalformedBlock)?;
+            apply_block(block, block_rva, page_start, delta, page, &mut read_orig)?;
+            idx += 1;
+        }
     }
     Ok(())
 }
@@ -346,5 +473,54 @@ mod tests {
             u32::from_le_bytes(joined),
             orig_hl.wrapping_add(0x0001_0002)
         );
+    }
+
+    #[test]
+    fn validate_reloc_dir_caps_size_and_file_backing() {
+        assert!(validate_reloc_dir(0x3000, 0, 0x4000, 0x2000));
+        assert!(validate_reloc_dir(0x3000, 12, 0x4000, 0x2000));
+        // Virtual-only `.reloc` exceeding file size is rejected.
+        assert!(!validate_reloc_dir(0x3000, 0x4000, 0x10_0000, 0x2000));
+        // `.reloc` exceeding 16 MiB cap is rejected even if the file is huge.
+        assert!(!validate_reloc_dir(
+            0x1000,
+            MAX_RELOC_BYTES + 1,
+            u64::from(MAX_RELOC_BYTES) + 0x10_0000,
+            u64::from(MAX_RELOC_BYTES) + 0x10_0000,
+        ));
+        // Overflow in rva + size is rejected.
+        assert!(!validate_reloc_dir(u32::MAX - 4, 16, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn indexed_relocs_match_linear_scan_including_duplicates_and_cross_page() {
+        let mut image = alloc::vec![0u8; 12288];
+        image[0x0FFC..0x1004].copy_from_slice(&0x0000_0001_4000_FFFFu64.to_le_bytes());
+        image[0x1010..0x1018].copy_from_slice(&0x0000_0001_4000_2000u64.to_le_bytes());
+        image[0x1020..0x1028].copy_from_slice(&0x0000_0001_4000_3000u64.to_le_bytes());
+
+        // Unsorted + duplicate block RVAs.
+        let mut relocs = alloc::vec::Vec::new();
+        push_block(&mut relocs, 0x1000, &[(REL_DIR64 << 12) | 0x010]);
+        push_block(&mut relocs, 0x0000, &[(REL_DIR64 << 12) | 0xFFC]);
+        push_block(&mut relocs, 0x1000, &[(REL_DIR64 << 12) | 0x020]);
+
+        let idx = RelocIndex::build(&relocs).unwrap();
+        let delta = 0x2_0000_0000u64;
+        for page_idx in 0..3u32 {
+            let page_rva = page_idx * 4096;
+            let mut lin: [u8; 4096] = image[page_rva as usize..page_rva as usize + 4096]
+                .try_into()
+                .unwrap();
+            let mut fast = lin;
+            let reader = |rva: u32, dst: &mut [u8]| -> bool {
+                let s = rva as usize;
+                dst.copy_from_slice(&image[s..s + dst.len()]);
+                true
+            };
+            apply_page_relocs(&relocs, page_rva, delta, &mut lin, reader).unwrap();
+            apply_page_relocs_indexed(&relocs, &idx, page_rva, delta, &mut fast, reader).unwrap();
+            assert_eq!(lin, fast);
+        }
     }
 }

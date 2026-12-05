@@ -40,7 +40,20 @@ const THREAD_GATE_TERMINATED: u32 = 1 << 31;
 
 /// RAII guard decrementing [`UserProcessState::thread_gate`]'s in-flight
 /// `create_thread` counter on drop.
+#[must_use]
 struct ThreadCreateGate<'a>(&'a AtomicU32);
+
+impl<'a> ThreadCreateGate<'a> {
+    /// Enter the thread-creation gate unless termination has already closed it.
+    fn enter(gate: &'a AtomicU32) -> Option<Self> {
+        gate.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            ((v & THREAD_GATE_TERMINATED) == 0 && (v & !THREAD_GATE_TERMINATED) < u32::MAX / 2)
+                .then_some(v + 1)
+        })
+        .ok()
+        .map(|_| Self(gate))
+    }
+}
 
 impl Drop for ThreadCreateGate<'_> {
     fn drop(&mut self) {
@@ -59,6 +72,10 @@ pub struct UserProcessState {
     pub cmd_line: Vec<u16>,
     pub active_threads: AtomicU32,
     pub terminated: AtomicBool,
+    /// Latched once when final process-exit teardown (`finalize_process_exit`)
+    /// runs in the last exiting thread's context (or the terminator when a
+    /// process has zero threads).
+    pub exit_finalized: AtomicBool,
     /// Synchronizes `create_thread` against `mark_process_terminated`: bit 31
     /// is [`THREAD_GATE_TERMINATED`], bits 0..31 count in-flight `create_thread`
     /// calls so teardown waits until every in-flight thread creation has either
@@ -109,6 +126,7 @@ impl UserProcessState {
             cmd_line: Vec::new(),
             active_threads: AtomicU32::new(0),
             terminated: AtomicBool::new(false),
+            exit_finalized: AtomicBool::new(false),
             thread_gate: AtomicU32::new(0),
             cookie: crate::ex::entropy::random_u32() | 1,
             default_hard_error_mode: AtomicU32::new(0),
@@ -435,18 +453,20 @@ pub unsafe fn create_process_with_params(
             session_id,
             nk_ntabi::io::KERNEL_MODE,
             None,
+            None,
         )
     }
 }
 
 /// Create a user-mode process with optional caller-captured
 /// `RTL_USER_PROCESS_PARAMETERS`, initial `session_id`, explicit
-/// `requestor_mode` for executable file access checks (`SEC-7`), and optional
+/// `requestor_mode` for executable file access checks, and optional
 /// `explicit_token` (installed BEFORE `publish_cid` so `EPROCESS.Token` is
 /// immutable once visible), returning `(process_ref, params_va)`.
 ///
 /// # Safety
 /// `parent` is a live `EPROCESS`.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn create_process_with_params_as(
     image_path: &str,
     caller_params: Option<&super::create::CapturedParams>,
@@ -455,6 +475,7 @@ pub unsafe fn create_process_with_params_as(
     session_id: u32,
     requestor_mode: i8,
     explicit_token: Option<ObRef>,
+    explicit_sd: Option<&[u8]>,
 ) -> Result<(ObRef<super::process::Process>, u64), NTSTATUS> {
     sysdll::ensure_loaded()?;
     let exe_bytes = crate::io::file::read_file_bytes_as(image_path, requestor_mode)?;
@@ -479,6 +500,7 @@ pub unsafe fn create_process_with_params_as(
             &short_name[..short_len],
             parent,
             inherit_handles,
+            explicit_sd,
         )
     }?;
     let proc_body = proc_ref.as_ptr();
@@ -559,7 +581,6 @@ pub unsafe fn create_process_with_params_as(
         }
         None => image_path.encode_utf16().collect(),
     };
-    let cmd_byte_len = cmd_w.len() * 2;
     // SAFETY: `proc_body` is newly created and `INHERITED_FROM_UNIQUE_PROCESS_ID`
     // was written by `process::create_user_process`.
     let parent_pid = unsafe {
@@ -579,6 +600,7 @@ pub unsafe fn create_process_with_params_as(
         cmd_line: cmd_w,
         active_threads: AtomicU32::new(0),
         terminated: AtomicBool::new(false),
+        exit_finalized: AtomicBool::new(false),
         thread_gate: AtomicU32::new(0),
         cookie,
         default_hard_error_mode: AtomicU32::new(0),
@@ -617,23 +639,20 @@ pub unsafe fn create_process_with_params_as(
             super::process::PsGetProcessId(parent).addr() as u64,
         )
     };
-    let mut img_us = UNICODE_STRING {
-        Length: (image_path.len() * 2) as u16,
-        MaximumLength: (image_path.len() * 2) as u16,
-        // SAFETY: `state` lives inside `proc_ref` for the duration of this call.
-        Buffer: unsafe {
-            super::process::user_state(proc_body)
-                .map_or(core::ptr::null_mut(), |s| s.image_path.as_ptr().cast_mut())
-        },
-    };
-    let mut cmd_us = UNICODE_STRING {
-        Length: cmd_byte_len as u16,
-        MaximumLength: cmd_byte_len as u16,
-        // SAFETY: as above.
-        Buffer: unsafe {
-            super::process::user_state(proc_body)
-                .map_or(core::ptr::null_mut(), |s| s.cmd_line.as_ptr().cast_mut())
-        },
+    // SAFETY: `state` lives inside `proc_ref` for the duration of the notify
+    // dispatch below; `unicode_string_clamped` computes byte lengths from the
+    // stored UTF-16 slices rather than UTF-8 byte counts.
+    let (mut img_us, mut cmd_us) = unsafe {
+        match super::process::user_state(proc_body) {
+            Some(s) => (
+                nk_rtl::counted::unicode_string_clamped(&s.image_path),
+                nk_rtl::counted::unicode_string_clamped(&s.cmd_line),
+            ),
+            None => (
+                nk_rtl::counted::unicode_string_clamped(&[]),
+                nk_rtl::counted::unicode_string_clamped(&[]),
+            ),
+        }
     };
     let mut notify_info = PS_CREATE_NOTIFY_INFO {
         Size: size_of::<PS_CREATE_NOTIFY_INFO>(),
@@ -712,21 +731,15 @@ pub unsafe fn create_thread(
     stack_commit: u64,
     initial_thread: bool,
     suspended: bool,
+    explicit_sd: Option<&[u8]>,
 ) -> Result<ObRef<thread::Thread>, NTSTATUS> {
     // SAFETY: per the contract.
     let state = unsafe { super::process::user_state(process) }.ok_or(STATUS_INVALID_PARAMETER)?;
-    if state
-        .thread_gate
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-            ((v & THREAD_GATE_TERMINATED) == 0 && (v & !THREAD_GATE_TERMINATED) < u32::MAX / 2)
-                .then_some(v + 1)
-        })
-        .is_err()
-        || state.terminated.load(Ordering::Acquire)
-    {
+    let _create_gate =
+        ThreadCreateGate::enter(&state.thread_gate).ok_or(STATUS_PROCESS_IS_TERMINATING)?;
+    if state.terminated.load(Ordering::Acquire) {
         return Err(STATUS_PROCESS_IS_TERMINATING);
     }
-    let _create_gate = ThreadCreateGate(&state.thread_gate);
     let sysdll = state.sysdll;
     let peb_va = state.peb_va;
     const MAX_STACK_RESERVE: u64 = 1024 * 1024 * 1024; // 1 GiB
@@ -759,8 +772,18 @@ pub unsafe fn create_thread(
         drop(unsafe { Box::from_raw(start_box) });
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
-    // SAFETY: `th` is unstarted and `process` is live.
+    // SAFETY: `th` is unstarted and unpublished; install any caller-supplied SD
+    // before `publish_cid` and create-notify dispatch so the thread is never
+    // globally visible with a less-restrictive default SD.
     let (pid, tid) = unsafe {
+        if let Some(sd_bytes) = explicit_sd
+            && !crate::ob::security::set(th.cast(), sd_bytes)
+        {
+            thread::discard(th);
+            object::dereference(th.cast());
+            drop(Box::from_raw(start_box));
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
         thread::assign_process(th, process);
         let cid = thread::object_field::<[u64; 2]>(th, thread_layout::CID).read();
         (cid[0], cid[1])
@@ -948,27 +971,40 @@ pub unsafe fn create_thread(
         }
     };
 
-    // SAFETY: `th` is still unstarted; fill in `start_box`, `KTHREAD.Teb`, and start address.
+    // Reserve our active-thread slot before re-checking process termination
+    // (`SeqCst` pairs with `notify_thread_exit`'s `active_threads.fetch_sub(1)`
+    // followed by `thread_gate.fetch_or(THREAD_GATE_TERMINATED)`). If the
+    // process started terminating while `setup` ran, roll back and fail
+    // instead of publishing or starting a thread into a tearing-down process.
+    state.active_threads.fetch_add(1, Ordering::SeqCst);
+    if (state.thread_gate.load(Ordering::SeqCst) & THREAD_GATE_TERMINATED) != 0
+        || state.terminated.load(Ordering::SeqCst)
+    {
+        state.active_threads.fetch_sub(1, Ordering::SeqCst);
+        // SAFETY: `th` was never published or started; discard it and free `start_box`.
+        unsafe {
+            thread::discard(th);
+            object::dereference(th.cast());
+            drop(Box::from_raw(start_box));
+        }
+        return Err(STATUS_PROCESS_IS_TERMINATING);
+    }
+
+    // SAFETY: `th` is still unstarted and `process` is live; fill in
+    // `start_box`, `KTHREAD.Teb`, start address, `EPROCESS.ActiveThreads`, and
+    // publish into `PspCidTable` only after all fields are populated.
     unsafe {
         (*start_box).teb_va = teb_va;
         (*start_box).ctx_va = ctx_va;
         (*start_box).init_rsp = init_rsp;
         thread::set_teb(th, teb_va);
         thread::object_field::<u64>(th, thread_layout::START_ADDRESS).write(start_address);
-        // Publish into `PspCidTable` only after owning PID, TEB, and start
-        // address are populated.
-        thread::publish_cid(th);
-    }
-
-    // Increment active thread count on `EPROCESS`.
-    state.active_threads.fetch_add(1, Ordering::AcqRel);
-    // SAFETY: `process` is live.
-    unsafe {
         let slot = process
             .cast::<u8>()
             .add(proc_layout::ACTIVE_THREADS)
             .cast::<AtomicU32>();
         (*slot).fetch_add(1, Ordering::AcqRel);
+        thread::publish_cid(th);
     }
 
     super::notify::dispatch_thread(pid, tid, true);
@@ -1034,9 +1070,79 @@ pub unsafe fn terminate_other_threads(
     all_exited
 }
 
-/// Mark `proc_ptr` terminated with `exit_status`, terminate all other threads
-/// belonging to it, close its handle table immediately, signal its `EPROCESS`
-/// dispatcher header, and dispatch process-exit notifications once.
+/// Run final process-exit teardown once every thread of `proc_ptr` has exited
+/// (in the last exiting thread's context, or in the terminator's context for
+/// processes with zero threads).
+///
+/// # Safety
+/// `proc_ptr` is a live non-System `EPROCESS` with no remaining active user
+/// threads.
+unsafe fn finalize_process_exit(proc_ptr: *mut super::process::Process) {
+    let proc_raw = proc_ptr.cast::<u8>();
+    // SAFETY: `proc_ptr` is live and has no remaining active user threads.
+    unsafe {
+        if let Some(state) = super::process::user_state(proc_ptr) {
+            if state.exit_finalized.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            // Wait for any in-flight `create_thread` calls that entered before
+            // `THREAD_GATE_TERMINATED` was published.
+            while (state.thread_gate.load(Ordering::Acquire) & !THREAD_GATE_TERMINATED) != 0 {
+                thread::yield_now();
+            }
+        }
+        // Drain any active `PsAcquireProcessExitSynchronization` holders before
+        // closing handles and tearing down user virtual mappings.
+        super::process::wait_exit_rundown(proc_ptr);
+        // Close user handles while `W32PROCESS` and user mappings are still
+        // intact so `DesktopCloseProcedure` / `WindowStationCloseProcedure`
+        // observe a valid Win32 process state.
+        crate::ob::handle::close_all_handles(proc_ptr);
+        // Run Win32 process teardown after every thread has finished
+        // `win32::on_thread_exit` and before `clean_user_mappings` removes the
+        // user address space.
+        super::win32::on_process_exit(proc_ptr);
+        if let Some(space) = super::process::address_space(proc_ptr) {
+            space.clean_user_mappings();
+        }
+        // Release `EPROCESS.SectionObject` at exit time so the executable image
+        // file is unpinned immediately even while a parent still holds a handle
+        // to the terminated process.
+        let sec_slot = proc_raw
+            .add(proc_layout::SECTION_OBJECT)
+            .cast::<core::sync::atomic::AtomicPtr<u8>>();
+        let sec = (*sec_slot).swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !sec.is_null() {
+            object::dereference(sec);
+        }
+        let pid = proc_raw
+            .add(proc_layout::UNIQUE_PROCESS_ID)
+            .cast::<u64>()
+            .read();
+        let parent_pid = proc_raw
+            .add(proc_layout::INHERITED_FROM_UNIQUE_PROCESS_ID)
+            .cast::<u64>()
+            .read();
+        super::notify::dispatch_process(proc_ptr, parent_pid, pid, None);
+        super::job::on_process_exit(proc_ptr);
+        crate::ex::wnf::on_process_exit(pid);
+        crate::etw::trace::on_process_exit(pid);
+        let header = proc_ptr.cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
+        let woken = {
+            let _lock = crate::ke::object::ObjectLock::take(header);
+            crate::ke::object::signal(header).store(1, Ordering::Release);
+            crate::ke::object::satisfy(header)
+        };
+        woken.ready();
+    }
+}
+
+/// Mark `proc_ptr` terminated with `exit_status`, close its thread-creation
+/// gate, and request termination of all sibling threads. Final teardown
+/// (handle-table close, Win32 process exit, mapping teardown, exit notify
+/// callbacks, job/WNF/ETW hooks, and `EPROCESS` signaling) runs in the last
+/// exiting thread's context inside [`notify_thread_exit`], or directly here if
+/// `proc_ptr` has zero threads.
 ///
 /// # Safety
 /// `proc_ptr` is a live non-System `EPROCESS`.
@@ -1081,71 +1187,31 @@ pub unsafe fn mark_process_terminated(
             thread::yield_now();
         }
     }
-    // Terminate sibling threads before closing handles and tearing down user
-    // virtual mappings (`MmCleanProcessAddressSpace`, `M-04`). If any sibling
-    // did not exit within the wait timeout (still executing in the kernel),
-    // defer address-space teardown to `AddressSpace::drop` at final process
-    // deletion so live sibling mappings and page tables are never freed under it.
-    // SAFETY: per the contract.
+    // Terminate sibling threads and wait for them to finish exiting. When
+    // `proc_ptr` has live threads, the last exiting thread runs
+    // `finalize_process_exit` in `proc_ptr`'s own context inside
+    // `notify_thread_exit`. If a sibling failed to exit within the wait
+    // timeout, mark the address space terminating and let that thread run
+    // final teardown when it eventually exits (or `process::deleted` at final
+    // dereference). For zero-thread processes (e.g. suspended/minimal
+    // processes killed before starting any thread), finalize here.
+    // SAFETY: `proc_ptr` is live.
     unsafe {
         let all_exited = terminate_other_threads(proc_ptr, exit_status);
-        // Drain any active `PsAcquireProcessExitSynchronization` holders before
-        // closing handles and tearing down user virtual mappings (`PS-2`).
-        super::process::wait_exit_rundown(proc_ptr);
-        crate::ob::handle::close_all_handles(proc_ptr);
-        // Only tear down `W32PROCESS` here if no threads remain in this process
-        // (e.g. a suspended process killed before its first thread ran). When
-        // any thread is still alive (including the caller of `NtTerminateProcess`
-        // or a sibling unwinding `win32k`), `notify_thread_exit` invokes
-        // `win32::on_process_exit` after the last thread finishes `on_thread_exit`.
         let no_live_threads = all_exited
             && super::process::user_state(proc_ptr)
                 .is_none_or(|s| s.active_threads.load(Ordering::Acquire) == 0);
         if no_live_threads {
-            super::win32::on_process_exit(proc_ptr);
+            finalize_process_exit(proc_ptr);
+        } else if !all_exited && let Some(space) = super::process::address_space(proc_ptr) {
+            space.mark_terminating();
         }
-        if let Some(space) = super::process::address_space(proc_ptr) {
-            if all_exited {
-                space.clean_user_mappings();
-            } else {
-                space.mark_terminating();
-            }
-        }
-        // Release `EPROCESS.SectionObject` at exit time so the executable image
-        // file is unpinned immediately even while a parent still holds a handle
-        // to the terminated process (`M-04`).
-        let sec_slot = proc_raw
-            .add(proc_layout::SECTION_OBJECT)
-            .cast::<core::sync::atomic::AtomicPtr<u8>>();
-        let sec = (*sec_slot).swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !sec.is_null() {
-            object::dereference(sec);
-        }
-        let pid = proc_raw
-            .add(proc_layout::UNIQUE_PROCESS_ID)
-            .cast::<u64>()
-            .read();
-        let parent_pid = proc_raw
-            .add(proc_layout::INHERITED_FROM_UNIQUE_PROCESS_ID)
-            .cast::<u64>()
-            .read();
-        super::notify::dispatch_process(proc_ptr, parent_pid, pid, None);
-        super::job::on_process_exit(proc_ptr);
-        crate::ex::wnf::on_process_exit(pid);
-        crate::etw::trace::on_process_exit(pid);
-        let header = proc_ptr.cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
-        let woken = {
-            let _lock = crate::ke::object::ObjectLock::take(header);
-            crate::ke::object::signal(header).store(1, Ordering::Release);
-            crate::ke::object::satisfy(header)
-        };
-        woken.ready();
     }
 }
 
 /// Mark the calling user thread's owning process terminated with `exit_status`
 /// and request clean termination of the calling thread at the syscall or trap
-/// boundary (unwinding any active `KeUserModeCallback` frames first, `ARCH-7`).
+/// boundary (unwinding any active `KeUserModeCallback` frames first).
 pub fn request_terminate_current_process(exit_status: NTSTATUS) {
     let me = thread::current();
     // SAFETY: `me` is the running thread.
@@ -1197,14 +1263,17 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
         return;
     }
     // SAFETY: `me` is the exiting running thread.
-    unsafe { super::win32::on_thread_exit(me) };
+    unsafe {
+        crate::ex::tp::on_thread_exit(me);
+        super::win32::on_thread_exit(me);
+    }
     crate::alpc::notify_thread_terminated(me.addr());
     super::notify::dispatch_thread(pid, tid, false);
     // SAFETY: `proc_ptr` is kept alive by `me`'s process reference.
     let Some(state) = (unsafe { super::process::user_state(proc_ptr) }) else {
         return;
     };
-    let prev = state.active_threads.fetch_sub(1, Ordering::AcqRel);
+    let prev = state.active_threads.fetch_sub(1, Ordering::SeqCst);
     // SAFETY: `proc_ptr` is live.
     unsafe {
         let slot = proc_ptr
@@ -1214,19 +1283,43 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
         (*slot).fetch_sub(1, Ordering::AcqRel);
     }
     if prev == 1 {
-        // Last thread of the process exited: run Win32 process teardown callout
-        // now that every thread has completed `on_thread_exit`, and finish
-        // deferred user-mapping cleanup if `mark_process_terminated` ran earlier
-        // while a sibling thread was still unwinding the kernel.
-        // SAFETY: `proc_ptr` is live.
+        // Last thread of the process exited: ensure termination flags/status
+        // are published (for natural last-thread exit without
+        // `NtTerminateProcess`), drain any in-flight `create_thread` calls,
+        // terminate any thread that slipped in before `THREAD_GATE_TERMINATED`
+        // was visible, and run final process-exit teardown in this thread's
+        // context (`PsGetCurrentProcess() == proc_ptr`) only once zero active
+        // threads remain.
+        // SAFETY: `proc_ptr` is kept alive by `me`'s process reference.
         unsafe {
-            super::win32::on_process_exit(proc_ptr);
-            if state.terminated.load(Ordering::Acquire)
-                && let Some(space) = super::process::address_space(proc_ptr)
-            {
-                space.clean_user_mappings();
+            let st_ptr = proc_ptr
+                .cast::<u8>()
+                .add(proc_layout::EXIT_STATUS)
+                .cast::<AtomicU32>();
+            let _ = (*st_ptr).compare_exchange(
+                STATUS_PENDING as u32,
+                exit_status as u32,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            state
+                .thread_gate
+                .fetch_or(THREAD_GATE_TERMINATED, Ordering::SeqCst);
+            state.terminated.store(true, Ordering::SeqCst);
+            while (state.thread_gate.load(Ordering::Acquire) & !THREAD_GATE_TERMINATED) != 0 {
+                thread::yield_now();
             }
-            mark_process_terminated(proc_ptr, exit_status);
+            let mut no_live_threads = state.active_threads.load(Ordering::Acquire) == 0;
+            if !no_live_threads {
+                let all_exited = terminate_other_threads(proc_ptr, exit_status);
+                no_live_threads = all_exited && state.active_threads.load(Ordering::Acquire) == 0;
+                if !all_exited && let Some(space) = super::process::address_space(proc_ptr) {
+                    space.mark_terminating();
+                }
+            }
+            if no_live_threads {
+                finalize_process_exit(proc_ptr);
+            }
         }
     }
 }
@@ -1275,6 +1368,7 @@ pub fn start_first(
             stack_commit,
             true,
             false,
+            None,
         )
     }?;
     Ok((proc_ref, th_ref))

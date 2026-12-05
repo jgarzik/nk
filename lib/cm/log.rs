@@ -31,6 +31,11 @@ pub const PAGE_SIZE: usize = 4096;
 pub const FILE_TYPE_LOG_NEW: u32 = 6;
 /// Size of the fixed `HvLE` entry header.
 pub const HVLE_HEADER: usize = 40;
+/// Intentional NK kernel-pool hardening ceiling on hive image size (base block
+/// and bins) during `HvLE` log replay (64 MiB). Hive images or replay growth
+/// beyond this limit are rejected with [`LogError::Corrupt`] rather than
+/// attempting unbounded kernel-pool allocations from untrusted on-disk metadata.
+pub const MAX_HIVE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Why log construction or replay failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +44,8 @@ pub enum LogError {
     BadPrimary,
     /// Primary hive is dirty, and no valid log entries cover its sequence gap.
     MissingLog,
+    /// Log entry specifies an out-of-bounds hive size or dirty-page range.
+    Corrupt,
     /// Allocation failed.
     NoMemory,
 }
@@ -348,11 +355,22 @@ pub fn replay(
 /// Like [`replay`], additionally returning the active recovery log slot
 /// (`Some(0)` for `.LOG1`, `Some(1)` for `.LOG2`) that supplied the highest
 /// replayed sequence so the caller can target the inactive log slot on the
-/// next flush (`CM-1`).
+/// next flush.
 pub fn replay_with_slot(
     primary: &mut Vec<u8>,
     log1: Option<&[u8]>,
     log2: Option<&[u8]>,
+) -> Result<(u32, Option<u8>), LogError> {
+    replay_with_slot_capped(primary, log1, log2, MAX_HIVE_BYTES)
+}
+
+/// Like [`replay_with_slot`], rejecting any `HvLE` entry whose `HiveBinsDataSize`
+/// would expand `primary` beyond `max_hive_bytes`.
+pub fn replay_with_slot_capped(
+    primary: &mut Vec<u8>,
+    log1: Option<&[u8]>,
+    log2: Option<&[u8]>,
+    max_hive_bytes: usize,
 ) -> Result<(u32, Option<u8>), LogError> {
     if primary.len() < BASE_BLOCK || &primary[0..4] != b"regf" {
         return Err(LogError::BadPrimary);
@@ -387,7 +405,12 @@ pub fn replay_with_slot(
     let mut last_slot: Option<u8> = None;
 
     while let Some((slot, entry)) = entries.iter().find(|(_, e)| e.sequence == expected) {
-        let target_len = BASE_BLOCK + entry.bins_size as usize;
+        let Some(target_len) = BASE_BLOCK.checked_add(entry.bins_size as usize) else {
+            return Err(LogError::Corrupt);
+        };
+        if target_len > max_hive_bytes {
+            return Err(LogError::Corrupt);
+        }
         if primary.len() < target_len {
             primary
                 .try_reserve(target_len - primary.len())
@@ -405,10 +428,20 @@ pub fn replay_with_slot(
         {
             let d_off = u32::from_le_bytes([d[0], d[1], d[2], d[3]]) as usize;
             let d_sz = u32::from_le_bytes([d[4], d[5], d[6], d[7]]) as usize;
-            let dst_start = BASE_BLOCK + d_off;
-            primary[dst_start..dst_start + d_sz]
-                .copy_from_slice(&entry.payload[p_off..p_off + d_sz]);
-            p_off += d_sz;
+            let Some(dst_start) = BASE_BLOCK.checked_add(d_off) else {
+                return Err(LogError::Corrupt);
+            };
+            let Some(dst_end) = dst_start.checked_add(d_sz) else {
+                return Err(LogError::Corrupt);
+            };
+            let Some(src_end) = p_off.checked_add(d_sz) else {
+                return Err(LogError::Corrupt);
+            };
+            if dst_end > primary.len() || src_end > entry.payload.len() {
+                return Err(LogError::Corrupt);
+            }
+            primary[dst_start..dst_end].copy_from_slice(&entry.payload[p_off..src_end]);
+            p_off = src_end;
         }
         if entry.root_cell_offset != 0 {
             primary[0x24..0x28].copy_from_slice(&entry.root_cell_offset.to_le_bytes());
@@ -830,6 +863,36 @@ mod tests {
         assert_eq!(
             replay_with_slot(&mut torn, None, Some(&log2)),
             Ok((1, Some(1)))
+        );
+    }
+
+    #[test]
+    fn hvle_bins_size_above_cap_is_refused() {
+        let mut h = Hive::new();
+        let root = h.root().unwrap();
+        let (sys, _) = h.create(root, &w("System")).unwrap();
+        let v1 = save(&h, sys, 1).unwrap();
+
+        // Craft a valid-hash 512-byte HvLE entry claiming 128 MiB HiveBinsDataSize
+        // (well above the 64 MiB cap) with zero dirty pages.
+        let mut log1 = build_log_file(&v1, 2, &[]).unwrap();
+        let oversized: u32 = 128 * 1024 * 1024;
+        let entry = &mut log1[LOG_SECTOR..LOG_SECTOR * 2];
+        entry[0x10..0x14].copy_from_slice(&oversized.to_le_bytes());
+        let h1 = marvin32(&entry[HVLE_HEADER..], MARVIN32_SEED);
+        entry[0x18..0x20].copy_from_slice(&h1.to_le_bytes());
+        let h2 = marvin32(&entry[..0x20], MARVIN32_SEED);
+        entry[0x20..0x28].copy_from_slice(&h2.to_le_bytes());
+
+        let mut torn = v1.clone();
+        torn[0x04..0x08].copy_from_slice(&2u32.to_le_bytes());
+        torn[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
+        let sum = checksum(&torn[..BASE_BLOCK]);
+        torn[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
+
+        assert_eq!(
+            replay_with_slot(&mut torn, Some(&log1), None),
+            Err(LogError::Corrupt)
         );
     }
 }

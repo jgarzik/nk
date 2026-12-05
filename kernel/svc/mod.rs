@@ -29,7 +29,7 @@ use crate::ke::thread::with_kernel_previous_mode;
 use capture::{
     CountedSpec, KernelOnlyPtr, PrivilegeSetSpec, ProcessParamsSpec, PsAttrListSpec, Requestor,
     TokenGroupsSpec, TokenPrivilegesSpec, Unsupported, UserCounted, UserCountedInOut, UserIn,
-    UserInBuf, UserInOut, UserInOutBuf, UserOut, UserOutBuf, UserSelfDelimited, UserVa,
+    UserInBuf, UserInOut, UserInOutBuf, UserMsgOut, UserOut, UserOutBuf, UserSelfDelimited, UserVa,
 };
 use core::ffi::c_void;
 use nk_ntabi::alpc::{
@@ -47,8 +47,25 @@ include!(concat!(env!("OUT_DIR"), "/svc_table.rs"));
 /// (4 register arguments + up to 13 stack arguments).
 pub const MAX_SYSCALL_ARGS: usize = 17;
 
+// Compile-time proof that every `services.tsv` row's `stack_args` fits inside
+// the `[usize; MAX_SYSCALL_ARGS]` argument array copied at syscall entry.
+const _: () = {
+    assert!(
+        4 + MAX_SERVICE_STACK_ARGS <= MAX_SYSCALL_ARGS,
+        "services.tsv MAX_SERVICE_STACK_ARGS exceeds MAX_SYSCALL_ARGS - 4"
+    );
+    let mut i = 0;
+    while i < SERVICE_COUNT {
+        assert!(
+            4 + (SERVICE_META[i].stack_args as usize) <= MAX_SYSCALL_ARGS,
+            "services.tsv stack_args exceeds MAX_SYSCALL_ARGS - 4"
+        );
+        i += 1;
+    }
+};
+
 /// Converts a raw 64-bit system-call argument slot into a scalar or [`Handle`]
-/// parameter (`SVC-9`: raw pointers are intentionally NOT `FromSyscallArg` so
+/// parameter (raw pointers are intentionally NOT `FromSyscallArg` so
 /// neither `safe` nor unwrapped `typed` services can receive a raw pointer).
 trait FromSyscallArg: Copy {
     fn from_arg(raw: usize) -> Self;
@@ -82,7 +99,7 @@ impl<T> FromRawSlot for *mut T {
 }
 
 /// Compile-time assertion that an unwrapped parameter in a `typed` service is a
-/// scalar or [`Handle`], never a raw pointer (`SVC-9`).
+/// scalar or [`Handle`], never a raw pointer.
 #[inline(always)]
 fn assert_scalar<T: FromSyscallArg>(val: T) -> T {
     val
@@ -194,20 +211,31 @@ impl BufLen for usize {
 impl BufLen for DynLen {
     #[inline(always)]
     unsafe fn resolve(self, mode: i8) -> Result<usize, NTSTATUS> {
-        // SAFETY: per the contract.
-        unsafe {
-            match self {
-                Self::U32(p) => capture::read_len_u32(p, mode),
-                Self::UsizeMul(p, stride) => capture::read_len_usize(p, mode)?
-                    .checked_mul(stride)
-                    .ok_or(STATUS_INVALID_PARAMETER),
+        match self {
+            Self::U32(p) => {
+                if p.is_null() {
+                    Ok(0)
+                } else {
+                    // SAFETY: caller length pointer satisfies the `mode` capture contract.
+                    unsafe { capture::read(p, mode) }.map(|v| v as usize)
+                }
+            }
+            Self::UsizeMul(p, stride) => {
+                if p.is_null() {
+                    Ok(0)
+                } else {
+                    // SAFETY: caller length pointer satisfies the `mode` capture contract.
+                    unsafe { capture::read(p, mode) }?
+                        .checked_mul(stride)
+                        .ok_or(STATUS_INVALID_PARAMETER)
+                }
             }
         }
     }
 }
 
 /// Converts a raw C ABI pointer parameter into its scoped, non-`Copy` `User*<'s>`
-/// handle bound to `rq: &'s Requestor<'s>` (`SVC-6`, `SVC-15`).
+/// handle bound to `rq: &'s Requestor<'s>`.
 trait FromReqParam<'s, Raw>: Sized {
     /// # Safety
     /// For `KernelMode`, `raw` satisfies the service's pointer contract.
@@ -227,6 +255,16 @@ impl<'s, T> FromReqParam<'s, *mut T> for UserOut<'s, T> {
     unsafe fn from_req(raw: *mut T, rq: &'s Requestor<'s>) -> Self {
         // SAFETY: per the contract.
         unsafe { UserOut::new(raw, rq) }
+    }
+}
+
+impl<'s> FromReqParam<'s, *mut PORT_MESSAGE> for UserMsgOut<'s> {
+    #[inline(always)]
+    unsafe fn from_req(raw: *mut PORT_MESSAGE, rq: &'s Requestor<'s>) -> Self {
+        // SAFETY: caller's LPC/ALPC receive buffer satisfies the NT service contract
+        // for variable-length `PORT_MESSAGE` output bounded by `BufferLength` or the
+        // port's `MaxMessageLength`.
+        unsafe { UserMsgOut::new(raw, rq) }
     }
 }
 
@@ -482,7 +520,7 @@ macro_rules! define_nt_fn {
 
 /// Generate a `Zw*` thunk for a `safe` or `typed` `Nt*` implementation.
 /// Uses `with_kernel_previous_mode` (`ke::seh::with_undo`) so an SEH unwind
-/// across a `Zw*` call always restores `KTHREAD.PreviousMode` (SEC-2).
+/// across a `Zw*` call always restores `KTHREAD.PreviousMode`.
 macro_rules! define_zw_fn {
     (usermode_only, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {};
     (safe, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty),* $(,)?)) => {
@@ -1690,7 +1728,7 @@ register_services! {
         flags: u32,
         send_message: *mut PORT_MESSAGE => UserInOut<'_, PORT_MESSAGE>,
         send_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES => UserInOut<'_, ALPC_MESSAGE_ATTRIBUTES>,
-        receive_message: *mut PORT_MESSAGE => UserOut<'_, PORT_MESSAGE>,
+        receive_message: *mut PORT_MESSAGE => UserMsgOut<'_>,
         buffer_length: *mut usize => UserInOut<'_, usize>,
         receive_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES => UserInOut<'_, ALPC_MESSAGE_ATTRIBUTES>,
         timeout: *const i64 => UserIn<'_, i64>,
@@ -1813,19 +1851,19 @@ register_services! {
     typed Implemented, NtRequestWaitReplyPort => crate::alpc::request_wait_reply_port, ZwRequestWaitReplyPort(
         port_handle: Handle,
         request_message: *const PORT_MESSAGE => UserIn<'_, PORT_MESSAGE>,
-        reply_message: *mut PORT_MESSAGE => UserOut<'_, PORT_MESSAGE>,
+        reply_message: *mut PORT_MESSAGE => UserMsgOut<'_>,
     );
     typed Implemented, NtReplyWaitReceivePort => crate::alpc::reply_wait_receive_port, ZwReplyWaitReceivePort(
         port_handle: Handle,
         port_context: *mut *mut c_void => UserOut<'_, *mut c_void>,
         reply_message: *const PORT_MESSAGE => UserIn<'_, PORT_MESSAGE>,
-        receive_message: *mut PORT_MESSAGE => UserOut<'_, PORT_MESSAGE>,
+        receive_message: *mut PORT_MESSAGE => UserMsgOut<'_>,
     );
     typed Implemented, NtReplyWaitReceivePortEx => crate::alpc::reply_wait_receive_port_ex, ZwReplyWaitReceivePortEx(
         port_handle: Handle,
         port_context: *mut *mut c_void => UserOut<'_, *mut c_void>,
         reply_message: *const PORT_MESSAGE => UserIn<'_, PORT_MESSAGE>,
-        receive_message: *mut PORT_MESSAGE => UserOut<'_, PORT_MESSAGE>,
+        receive_message: *mut PORT_MESSAGE => UserMsgOut<'_>,
         timeout: *const i64 => UserIn<'_, i64>,
     );
     typed Implemented, NtAcceptConnectPort => crate::alpc::accept_connect_port, ZwAcceptConnectPort(
@@ -1990,7 +2028,7 @@ register_services! {
     );
     typed Implemented, NtListenPort => crate::alpc::listen_port, ZwListenPort(
         port_handle: Handle,
-        connection_request: *mut nk_ntabi::alpc::PORT_MESSAGE => UserOut<'_, nk_ntabi::alpc::PORT_MESSAGE>,
+        connection_request: *mut nk_ntabi::alpc::PORT_MESSAGE => UserMsgOut<'_>,
     );
     safe Partial, NtRegisterThreadTerminatePort => crate::alpc::register_thread_terminate_port, ZwRegisterThreadTerminatePort(
         port_handle: Handle,
@@ -2755,12 +2793,26 @@ pub fn is_registered(index: u32) -> bool {
     HANDLERS.get(index as usize).is_some_and(Option::is_some)
 }
 
+/// Per-service one-shot bitmap so repeated Ring 3 calls to an unimplemented
+/// NT service cannot flood the serial console.
+const UNIMPL_LOG_WORDS: usize = SERVICE_COUNT.div_ceil(64);
+static UNIMPL_LOGGED: [core::sync::atomic::AtomicU64; UNIMPL_LOG_WORDS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; UNIMPL_LOG_WORDS];
+
+/// Record that unimplemented service `index` has been logged; returns `true`
+/// only on the first call for that service index.
+fn claim_unimplemented_log_slot(index: usize) -> bool {
+    let word = index / 64;
+    let bit = 1u64 << (index % 64);
+    (UNIMPL_LOGGED[word].fetch_or(bit, core::sync::atomic::Ordering::Relaxed) & bit) == 0
+}
+
 /// Dispatch NT service `index` with raw 64-bit argument slots.
 ///
 /// - `index >= SERVICE_COUNT` returns `STATUS_INVALID_SYSTEM_SERVICE`.
 /// - For `PreviousMode == UserMode` (unless `strict-svc=on`), an unimplemented
-///   service within range logs the call and returns `STATUS_NOT_IMPLEMENTED`
-///   (mirroring Windows, `SEC-3`).
+///   service within range logs once per service and returns
+///   `STATUS_NOT_IMPLEMENTED`.
 /// - For `PreviousMode == KernelMode` (or `strict-svc=on`), an unimplemented
 ///   service bugchecks naming the service.
 ///
@@ -2773,12 +2825,14 @@ pub unsafe fn dispatch(index: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> NTSTATUS
     };
     let Some(slot) = HANDLERS[index as usize] else {
         if capture::is_user(crate::ke::thread::ExGetPreviousMode()) && !kd::strict_svc() {
-            let pid = crate::ps::process::PsGetCurrentProcessId().addr();
-            kprintln!(
-                "svc: pid={pid} unimplemented user service {} (#{:#x}) -> STATUS_NOT_IMPLEMENTED",
-                entry.name,
-                index
-            );
+            if claim_unimplemented_log_slot(index as usize) {
+                let pid = crate::ps::process::PsGetCurrentProcessId().addr();
+                kprintln!(
+                    "svc: pid={pid} unimplemented user service {} (#{:#x}) -> STATUS_NOT_IMPLEMENTED (further occurrences suppressed)",
+                    entry.name,
+                    index
+                );
+            }
             return nk_ntabi::status::STATUS_NOT_IMPLEMENTED;
         }
         kd::bugcheck(format_args!(
@@ -2844,11 +2898,30 @@ pub fn self_test() -> Result<(), &'static str> {
         return Err("PreviousModeGuard drop did not restore KernelMode");
     }
     let zeros = [0usize; MAX_SYSCALL_ARGS];
-    // SAFETY: out-of-range index returns STATUS_INVALID_SYSTEM_SERVICE without
+    let unimpl_idx = HANDLERS
+        .iter()
+        .position(Option::is_none)
+        .ok_or("expected at least one unimplemented service slot for rate-limit check")?;
+    // SAFETY: out-of-range index returns STATUS_INVALID_SYSTEM_SERVICE and an
+    // unimplemented UserMode index returns STATUS_NOT_IMPLEMENTED without
     // invoking any service handler.
-    let oob = unsafe { dispatch(SERVICE_COUNT as u32, &zeros) };
+    let (oob, unimpl1, unimpl2) = unsafe {
+        let oob = dispatch(SERVICE_COUNT as u32, &zeros);
+        let _u = PreviousModeGuard::enter(USER_MODE);
+        let u1 = dispatch(unimpl_idx as u32, &zeros);
+        let u2 = dispatch(unimpl_idx as u32, &zeros);
+        (oob, u1, u2)
+    };
     if oob != STATUS_INVALID_SYSTEM_SERVICE {
         return Err("out-of-range service index did not return STATUS_INVALID_SYSTEM_SERVICE");
+    }
+    if unimpl1 != nk_ntabi::status::STATUS_NOT_IMPLEMENTED
+        || unimpl2 != nk_ntabi::status::STATUS_NOT_IMPLEMENTED
+    {
+        return Err("unimplemented UserMode service did not return STATUS_NOT_IMPLEMENTED");
+    }
+    if claim_unimplemented_log_slot(unimpl_idx) {
+        return Err("unimplemented UserMode service did not suppress duplicate log lines");
     }
     capture::self_test()?;
     // Unified `ob::open_by_name` + `ob::check_access` on a boot device's default SD

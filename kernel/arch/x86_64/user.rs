@@ -139,7 +139,7 @@ nk_syscall_entry:
     cli
     add rsp, 32
 
-    // Disposition 2: `NtCallbackReturn` or terminating callback unwind (`ARCH-17`, `ARCH-7`).
+    // Disposition 2: `NtCallbackReturn` or terminating callback unwind.
     // All Rust frames above `nk_syscall_entry` have returned cleanly; hand
     // `(saved_rsp, status)` directly to `nk_callback_return`.
     cmp al, 2
@@ -285,7 +285,7 @@ nk_enter_user_mode:
     xor r14d, r14d
     xor r15d, r15d
     // Sanitize SIMD/MXCSR state before entering Ring 3 so kernel XMM contents
-    // never leak to user mode (SEC-8).
+    // never leak to user mode.
     mov dword ptr [rsp - 4], 0x1F80
     ldmxcsr dword ptr [rsp - 4]
     xorps xmm0, xmm0
@@ -312,9 +312,11 @@ nk_enter_user_iret:
 
     .globl nk_call_user_mode
 // rcx = *mut CallbackFrame (field 0 = saved_rsp), rdx = user RIP, r8 = user RSP.
-// Suspends this kernel call stack, lowers TSS.RSP0 / GS_KERNEL_RSP0 below the
-// saved frame, and transitions to Ring 3 via `swapgs; iretq`. Resumed when
-// `NtCallbackReturn` invokes `nk_callback_return(saved_rsp, status)`.
+// Suspends this kernel call stack and transitions to Ring 3 via `swapgs; iretq`.
+// The caller has already pushed a fresh kernel stack segment via
+// `thread::push_segment`, so `TSS.RSP0` / `GS_KERNEL_RSP0` point to the top of
+// the new 32 KiB segment while this suspended stack stays untouched. Resumed
+// when `NtCallbackReturn` invokes `nk_callback_return(saved_rsp, status)`.
 nk_call_user_mode:
     .seh_proc nk_call_user_mode
     push rbp
@@ -352,15 +354,8 @@ nk_call_user_mode:
     mov [rcx], rsp                      // frame.saved_rsp = rsp
     mov r12, rdx                        // user RIP (KiUserCallbackDispatcher)
     mov r13, r8                         // user RSP (UCALLOUT_FRAME)
-    lea r14, [rsp - 0x80]
-    and r14, -16                        // lowered RSP0 below saved frame + iret frame
 
     cli
-    mov rcx, r14
-    sub rsp, 32
-    call {activate_rsp0}
-    add rsp, 32
-
     push {user_ss}                      // SS
     push r13                            // RSP
     push 0x202                          // RFLAGS (IF=1, reserved bit 1=1)
@@ -381,7 +376,7 @@ nk_call_user_mode:
     xor r13d, r13d
     xor r14d, r14d
     xor r15d, r15d
-    // Sanitize SIMD/MXCSR state before entering Ring 3 callback (SEC-8);
+    // Sanitize SIMD/MXCSR state before entering Ring 3 callback;
     // callee-saved XMM6..XMM15 and MXCSR were saved in our frame above.
     mov dword ptr [rsp - 4], 0x1F80
     ldmxcsr dword ptr [rsp - 4]
@@ -438,6 +433,20 @@ nk_callback_return:
     sti
     ret
     .seh_endproc
+
+    .globl nk_cstar_entry
+nk_cstar_entry:
+    .seh_proc nk_cstar_entry
+    swapgs
+    mov rsp, gs:[{kernel_rsp0}]
+    sub rsp, 32
+    .seh_stackalloc 32
+    .seh_endprologue
+    cld
+    sti
+    call {cstar_abort}
+    ud2
+    .seh_endproc
 "#,
     user_rsp = const GS_USER_RSP,
     kernel_rsp0 = const GS_KERNEL_RSP0,
@@ -445,25 +454,34 @@ nk_callback_return:
     user_cs = const USER_CODE64,
     user_ss = const USER_DATA,
     dispatch = sym syscall_dispatch,
-    activate_rsp0 = sym activate_callback_rsp0,
+    cstar_abort = sym compat_syscall_abort,
 );
 
 unsafe extern "C" {
     fn nk_syscall_entry();
+    fn nk_cstar_entry();
     fn nk_enter_user_mode(rip: u64, rsp: u64, arg0: u64, arg1: u64) -> !;
     fn nk_call_user_mode(frame: *mut CallbackFrame, user_rip: u64, user_rsp: u64) -> NTSTATUS;
 }
 
-/// Helper invoked from `nk_call_user_mode` with interrupts disabled to program
-/// the thread's lowered `TSS.RSP0` / `GS_KERNEL_RSP0`.
-extern "C" fn activate_callback_rsp0(rsp0: u64) {
-    // SAFETY: called from `nk_call_user_mode` with `cli` and 16-byte-aligned `rsp0`.
-    unsafe { thread::set_callback_rsp0(rsp0) };
+/// Abort a thread that somehow reached `IA32_CSTAR` (compatibility-mode `syscall`).
+extern "C" fn compat_syscall_abort() -> ! {
+    let status = crate::ke::seh::STATUS_ILLEGAL_INSTRUCTION as NTSTATUS;
+    crate::ps::user::request_terminate_current_process(status);
+    crate::ps::user::notify_thread_exit(status);
+    // SAFETY: `nk_cstar_entry` entered directly from ring 3 with no NK guards
+    // or callbacks on the kernel stack.
+    unsafe { thread::exit() }
 }
 
 /// Entry address programmed into `IA32_LSTAR`.
 pub fn syscall_entry_addr() -> u64 {
     nk_syscall_entry as *const () as usize as u64
+}
+
+/// Entry address programmed into `IA32_CSTAR`.
+pub fn cstar_entry_addr() -> u64 {
+    nk_cstar_entry as *const () as usize as u64
 }
 
 /// Transition the current thread into Ring 3 at `(rip, rsp)` with `arg0` in `rcx`
@@ -841,10 +859,6 @@ pub fn set_test_callback_dispatcher(va: u64) {
 /// Maximum nested `KeUserModeCallback` depth (matches Windows 10's `cmp al, 0x1f; ja`).
 const MAX_CALLBACK_NESTING: u8 = 32;
 
-/// Minimum remaining kernel stack bytes required before entering a nested
-/// user-mode callback (leaves room for a nested syscall trap frame + handler).
-const MIN_CALLBACK_STACK_HEADROOM: u64 = 8192;
-
 /// Chained kernel callback frame living on the thread's kernel stack during an
 /// active `KeUserModeCallback`.
 #[repr(C)]
@@ -853,8 +867,6 @@ struct CallbackFrame {
     saved_rsp: u64,
     /// Previous `CallbackFrame` on this thread's stack, or null.
     prev: *mut CallbackFrame,
-    /// Previous lowered `callback_rsp0` (`0` if outermost callback).
-    prev_rsp0: u64,
     /// Saved `KTHREAD.TrapFrame` of the syscall that invoked `KeUserModeCallback`.
     saved_tf: u64,
     /// Saved `active_ef` of the syscall that invoked `KeUserModeCallback`.
@@ -928,14 +940,6 @@ pub unsafe extern "C" fn KeUserModeCallback(
         return STATUS_INVALID_PARAMETER;
     }
     if nesting >= MAX_CALLBACK_NESTING {
-        return STATUS_STACK_OVERFLOW;
-    }
-    // Check remaining kernel stack headroom before pushing a nested callback frame.
-    let (stack_base, _) = thread::active_stack_bounds();
-    let cur_rsp: u64;
-    // SAFETY: reading RSP has no side effects.
-    unsafe { core::arch::asm!("mov {}, rsp", out(reg) cur_rsp, options(nomem, nostack)) };
-    if cur_rsp < stack_base.saturating_add(MIN_CALLBACK_STACK_HEADROOM) {
         return STATUS_STACK_OVERFLOW;
     }
 
@@ -1031,10 +1035,13 @@ pub unsafe extern "C" fn KeUserModeCallback(
         return STATUS_ACCESS_VIOLATION;
     }
 
+    let Some(cb_stack) = crate::mm::stack::alloc() else {
+        return STATUS_STACK_OVERFLOW;
+    };
+
     let mut kframe = CallbackFrame {
         saved_rsp: 0,
         prev: thread::callback_frame().cast::<CallbackFrame>(),
-        prev_rsp0: thread::callback_rsp0(),
         saved_tf: tf_ptr,
         saved_ef: ef_ptr,
         saved_prev_mode: thread::ExGetPreviousMode(),
@@ -1044,23 +1051,32 @@ pub unsafe extern "C" fn KeUserModeCallback(
         _pad2: 0,
     };
 
-    // Publish new user RSP on trap frame, increment nesting depth, and link `kframe`.
-    // SAFETY: `me` is the running thread; `tf` is live on our stack and `kframe`
-    // stays pinned on our stack until `NtCallbackReturn` restores the link.
+    // Push a fresh 32 KiB kernel stack segment so nested syscalls/traps during
+    // this callback run with a full kernel stack and guard page, then publish
+    // the new user RSP on the outer trap frame and link `kframe`.
+    // SAFETY: `cb_stack` is freshly allocated and exclusively owned by `me`;
+    // `tf` and `kframe` stay pinned on this outer stack until `NtCallbackReturn`.
     unsafe {
+        if let Err(seg) = thread::push_segment(cb_stack) {
+            crate::mm::stack::free(seg);
+            return STATUS_STACK_OVERFLOW;
+        }
         (*tf).Rsp = new_rsp;
         thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL).write(nesting + 1);
         thread::set_callback_frame((&raw mut kframe).cast::<u8>());
     }
 
     // Suspend this kernel frame and jump to Ring 3 `KiUserCallbackDispatcher`.
-    // Resumes right here when Ring 3 invokes `NtCallbackReturn`.
+    // Resumes right here on our outer stack when Ring 3 invokes `NtCallbackReturn`.
     // SAFETY: `kframe` is pinned on our stack; `dispatcher` and `new_rsp` are validated user VAs.
     let status = unsafe { nk_call_user_mode(&raw mut kframe, dispatcher, new_rsp) };
 
-    // Restore original user RSP on the outer syscall trap frame and deliver outputs.
-    // SAFETY: `tf` is live on our stack; `output_buffer` and `output_length` are writable per contract.
+    // Pop and free the callback kernel stack segment (restoring our outer stack
+    // as `TSS.RSP0` / `GS_KERNEL_RSP0`), restore the outer user RSP, and deliver outputs.
+    // SAFETY: `nk_call_user_mode` switched RSP back onto our outer stack; `tf`,
+    // `output_buffer`, and `output_length` are live and writable per contract.
     unsafe {
+        thread::pop_segment(false);
         (*tf).Rsp = old_user_rsp;
         output_buffer.write(kframe.out_buffer);
         output_length.write(kframe.out_length);
@@ -1070,8 +1086,8 @@ pub unsafe extern "C" fn KeUserModeCallback(
 
 /// Unlink the innermost active [`CallbackFrame`] on `me` with interrupts
 /// disabled (`cli`) and restore the suspended outer kernel frame's thread
-/// state (`CALLBACK_NESTING_LEVEL`, `callback_frame`, `callback_rsp0`,
-/// `TRAP_FRAME`, `active_ef`, `previous_mode`).
+/// state (`CALLBACK_NESTING_LEVEL`, `callback_frame`, `TRAP_FRAME`,
+/// `active_ef`, `previous_mode`).
 ///
 /// Leaves interrupts disabled so the caller can return disposition `2` to
 /// `nk_syscall_entry` / `nk_trap_common`, which jumps to `nk_callback_return`
@@ -1091,7 +1107,6 @@ unsafe fn pop_callback_frame_cli(me: *mut thread::Thread) -> Option<u64> {
     unsafe {
         let saved_rsp = (*frame_ptr).saved_rsp;
         let prev = (*frame_ptr).prev;
-        let prev_rsp0 = (*frame_ptr).prev_rsp0;
         let saved_tf = (*frame_ptr).saved_tf;
         let saved_ef = (*frame_ptr).saved_ef;
         let saved_prev_mode = (*frame_ptr).saved_prev_mode;
@@ -1101,7 +1116,6 @@ unsafe fn pop_callback_frame_cli(me: *mut thread::Thread) -> Option<u64> {
         thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL)
             .write(nest.saturating_sub(1));
         thread::set_callback_frame(prev.cast::<u8>());
-        thread::set_callback_rsp0(prev_rsp0);
         thread::object_field::<u64>(me, thread_layout::TRAP_FRAME).write(saved_tf);
         thread::swap_active_ef(saved_ef);
         thread::set_previous_mode(saved_prev_mode);
@@ -1109,7 +1123,7 @@ unsafe fn pop_callback_frame_cli(me: *mut thread::Thread) -> Option<u64> {
     }
 }
 
-/// Complete a terminating user-mode hardware trap or interrupt cleanly (`ARCH-7`).
+/// Complete a terminating user-mode hardware trap or interrupt cleanly.
 ///
 /// If a `KeUserModeCallback` frame is active on the current thread, pops that
 /// frame with interrupts disabled, places `(saved_rsp, STATUS_THREAD_IS_TERMINATING)`
@@ -1149,7 +1163,7 @@ pub fn terminate_user_trap(frame: &mut Frame, status: NTSTATUS) -> u8 {
 /// Records outputs in the active `CallbackFrame` and marks the callback return
 /// pending on `Thread`; the actual stack switch via `nk_callback_return` runs
 /// in `nk_syscall_entry` only after `svc::dispatch`, `seh::system_service`, and
-/// `syscall_dispatch` have returned cleanly (`ARCH-17`).
+/// `syscall_dispatch` have returned cleanly.
 ///
 /// # Safety
 /// Must only be invoked via NT system service slot 5 from Ring 3.
@@ -1171,6 +1185,11 @@ pub unsafe extern "C" fn NtCallbackReturn(
     thread::set_pending_callback_return(status);
     status
 }
+
+const _: () = assert!(
+    4 + crate::svc::MAX_SERVICE_STACK_ARGS <= MAX_SYSCALL_ARGS,
+    "NT service stack_args exceeds MAX_SYSCALL_ARGS - 4"
+);
 
 /// C-ABI system-call dispatcher invoked from `nk_syscall_entry`.
 /// Returns `0` for fast `sysretq`, or `1` to return via full `iretq`.
@@ -1219,12 +1238,15 @@ extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) 
                     let count = usize::from(meta.stack_args);
                     let bytes = count * 8;
                     let user_src = user_rsp.wrapping_add(0x28);
-                    if !crate::mm::user::in_range(user_src as usize, bytes) {
+                    if count > MAX_SYSCALL_ARGS - 4
+                        || !crate::mm::user::in_range(user_src as usize, bytes)
+                    {
                         copy_ok = false;
                     } else {
-                        // SAFETY: `user_src` is verified inside the user range and
-                        // `mm::user::copy` fault-protects the read; `args[4..]` has
-                        // room for at least `count` slots (checked at compile time).
+                        // SAFETY: `user_src` is verified inside the user range,
+                        // `mm::user::copy` fault-protects the read, and `count <=
+                        // MAX_SYSCALL_ARGS - 4` is both const-asserted over
+                        // `SERVICE_META` and bounds-checked above.
                         let copied = unsafe {
                             crate::mm::user::copy(
                                 (&raw mut args[4]).cast::<u8>(),
@@ -1275,11 +1297,14 @@ extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) 
                     let count = usize::from(stack_args);
                     let bytes = count * 8;
                     let user_src = user_rsp.wrapping_add(0x28);
-                    if !crate::mm::user::in_range(user_src as usize, bytes) {
+                    if count > MAX_SYSCALL_ARGS - 4
+                        || !crate::mm::user::in_range(user_src as usize, bytes)
+                    {
                         copy_ok = false;
                     } else {
-                        // SAFETY: `user_src` is verified inside the user range and
-                        // `mm::user::copy` fault-protects the read.
+                        // SAFETY: `user_src` is verified inside the user range,
+                        // `mm::user::copy` fault-protects the read, and `count <=
+                        // MAX_SYSCALL_ARGS - 4` is bounds-checked above.
                         let copied = unsafe {
                             crate::mm::user::copy(
                                 (&raw mut args[4]).cast::<u8>(),
@@ -1316,7 +1341,7 @@ extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) 
         u64::from(STATUS_INVALID_SYSTEM_SERVICE as u32)
     };
 
-    // `NtCallbackReturn` path (`ARCH-17`): all inner Rust frames (`svc::dispatch`,
+    // `NtCallbackReturn` path: all inner Rust frames (`svc::dispatch`,
     // `seh::system_service`) have returned cleanly. Unlink the `CallbackFrame`
     // with interrupts disabled and return disposition `2` to `nk_syscall_entry`.
     if let Some(cb_status) = thread::take_pending_callback_return() {
@@ -1348,7 +1373,7 @@ extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) 
 
     // If this syscall requested self-termination or another thread marked us
     // terminating while it ran, unwind any active `KeUserModeCallback` first
-    // (`ARCH-7`) so suspended outer kernel frames run all their destructors,
+    // so suspended outer kernel frames run all their destructors,
     // then exit cleanly once `callback_frame()` is null.
     // SAFETY: `me` is the running thread at `PASSIVE_LEVEL` with no locks held.
     if unsafe { thread::is_terminating(me) } {
@@ -1466,20 +1491,30 @@ pub fn observed_exception() -> (u32, u64, u64, u64) {
     )
 }
 
+/// Record a Ring 3 exception for the `user.stub` selftest observer and exit the thread.
+fn exit_observer(code: u32, rip: u64, info0: u64, info1: u64) -> ! {
+    OBSERVER_CODE.store(code, Ordering::Relaxed);
+    OBSERVER_RIP.store(rip, Ordering::Relaxed);
+    OBSERVER_INFO0.store(info0, Ordering::Relaxed);
+    OBSERVER_INFO1.store(info1, Ordering::Relaxed);
+    OBSERVER_ARMED.store(false, Ordering::Release);
+    super::enable_interrupts();
+    // SAFETY: selftest observer thread holds no NK guards or callbacks.
+    unsafe { thread::exit() }
+}
+
 /// Dispatch a Ring 3 hardware exception to `ntdll!KiUserExceptionDispatcher`
 /// (or report to the `user.stub` observer when armed).
 /// Returns `0` for normal `iretq` return, or `2` to unwind an active
-/// `KeUserModeCallback` via `nk_callback_return` (`ARCH-7`).
+/// `KeUserModeCallback` via `nk_callback_return`.
 pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -> u8 {
     if OBSERVER_ARMED.load(Ordering::Acquire) {
-        OBSERVER_CODE.store(code, Ordering::Relaxed);
-        OBSERVER_RIP.store(frame.rip, Ordering::Relaxed);
-        OBSERVER_INFO0.store(parameters.first().copied().unwrap_or(0), Ordering::Relaxed);
-        OBSERVER_INFO1.store(parameters.get(1).copied().unwrap_or(0), Ordering::Relaxed);
-        OBSERVER_ARMED.store(false, Ordering::Release);
-        super::enable_interrupts();
-        // SAFETY: selftest observer thread holds no NK guards or callbacks.
-        unsafe { thread::exit() };
+        exit_observer(
+            code,
+            frame.rip,
+            parameters.first().copied().unwrap_or(0),
+            parameters.get(1).copied().unwrap_or(0),
+        );
     }
     let Some(sysdll) = current_sysdll() else {
         return terminate_user_trap(frame, code as NTSTATUS);
@@ -1568,7 +1603,9 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
         return terminate_user_trap(frame, code as NTSTATUS);
     }
     frame.rip = sysdll.ki_user_exception_dispatcher;
+    frame.cs = u64::from(USER_CODE64);
     frame.rsp = new_rsp;
+    frame.ss = u64::from(USER_DATA);
     frame.rflags = (frame.rflags & !0x500) | 0x202;
     frame.mxcsr = 0x1F80;
     super::disable_interrupts();
@@ -1576,7 +1613,7 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
 }
 
 /// Deliver a pending user-mode APC when returning from a hardware interrupt to
-/// Ring 3, matching ARM64 (`arch/aarch64/trap.rs`) and Windows (ARCH-5).
+/// Ring 3, matching ARM64 (`arch/aarch64/trap.rs`) and Windows.
 pub fn deliver_user_apc_from_trap(frame: &mut Frame) -> bool {
     let Some(sysdll) = current_sysdll() else {
         return false;
@@ -1620,7 +1657,9 @@ pub fn deliver_user_apc_from_trap(frame: &mut Frame) -> bool {
         return false;
     }
     frame.rip = sysdll.ki_user_apc_dispatcher;
+    frame.cs = u64::from(USER_CODE64);
     frame.rsp = new_rsp;
+    frame.ss = u64::from(USER_DATA);
     frame.rflags = (frame.rflags & !0x500) | 0x202;
     frame.mxcsr = 0x1F80;
     true
@@ -1632,14 +1671,7 @@ pub fn deliver_user_apc_from_trap(frame: &mut Frame) -> bool {
 /// immediately terminating the faulting process with `STATUS_STACK_BUFFER_OVERRUN`.
 pub fn handle_user_fast_fail(frame: &mut Frame) -> u8 {
     if OBSERVER_ARMED.load(Ordering::Acquire) {
-        OBSERVER_CODE.store(STATUS_STACK_BUFFER_OVERRUN, Ordering::Relaxed);
-        OBSERVER_RIP.store(frame.rip, Ordering::Relaxed);
-        OBSERVER_INFO0.store(frame.rcx, Ordering::Relaxed);
-        OBSERVER_INFO1.store(0, Ordering::Relaxed);
-        OBSERVER_ARMED.store(false, Ordering::Release);
-        super::enable_interrupts();
-        // SAFETY: selftest observer thread holds no NK guards or callbacks.
-        unsafe { thread::exit() };
+        exit_observer(STATUS_STACK_BUFFER_OVERRUN, frame.rip, frame.rcx, 0);
     }
     super::enable_interrupts();
     kprintln!(

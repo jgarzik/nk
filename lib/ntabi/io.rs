@@ -24,6 +24,34 @@ pub struct UNICODE_STRING {
     pub Buffer: *mut u16,
 }
 
+/// Wire-format 64-bit `UNICODE_STRING` with explicit zero padding between
+/// `MaximumLength` and `Buffer`, safe to write wholesale to user memory without
+/// leaking uninitialized struct padding bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UNICODE_STRING64 {
+    pub Length: u16,
+    pub MaximumLength: u16,
+    pub _pad0: u32,
+    pub Buffer: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<UNICODE_STRING64>() == core::mem::size_of::<UNICODE_STRING>());
+    assert!(
+        core::mem::offset_of!(UNICODE_STRING64, Length)
+            == core::mem::offset_of!(UNICODE_STRING, Length)
+    );
+    assert!(
+        core::mem::offset_of!(UNICODE_STRING64, MaximumLength)
+            == core::mem::offset_of!(UNICODE_STRING, MaximumLength)
+    );
+    assert!(
+        core::mem::offset_of!(UNICODE_STRING64, Buffer)
+            == core::mem::offset_of!(UNICODE_STRING, Buffer)
+    );
+};
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct IO_STATUS_BLOCK {

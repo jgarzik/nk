@@ -20,13 +20,12 @@ use nk_bootinfo::{BootInfo, EFI_BOOT_CODE, EFI_BOOT_DATA, EFI_CONVENTIONAL, regi
 use nk_mm::pt::Prot;
 
 /// Preferred physical address for the start-up trampoline; if unavailable in
-/// the UEFI memory map, `find_trampoline_page` selects any free page below 1 MiB
-/// (BOOT-5).
+/// the UEFI memory map, `find_trampoline_page` selects any free page below 1 MiB.
 const PREFERRED_TRAMPOLINE: u64 = 0x8000;
 /// Chosen physical address of the start-up trampoline page (set in `prepare`).
 static TRAMPOLINE_PA: AtomicU64 = AtomicU64::new(0);
 /// BSP TSC snapshot recorded right before each AP start for cross-CPU TSC skew
-/// diagnostics (BOOT-4).
+/// diagnostics.
 static BSP_START_TSC: AtomicU64 = AtomicU64::new(0);
 
 global_asm!(
@@ -144,7 +143,7 @@ unsafe extern "C" {
 }
 
 /// Select a free 4 KiB page below 1 MiB (`0x1000..0x10_0000`) from the UEFI
-/// memory map, preferring `PREFERRED_TRAMPOLINE` (BOOT-5).
+/// memory map, preferring `PREFERRED_TRAMPOLINE`.
 fn find_trampoline_page(info: &BootInfo) -> Option<u64> {
     // SAFETY: the loader left the memory map in reserved memory that the
     // direct map covers.
@@ -270,7 +269,7 @@ pub fn start(number: usize, apic_id: u64, stack_top: u64) {
     }
     BSP_START_TSC.store(super::counter(), Ordering::Release);
     // The sequence Intel specifies: INIT, a pause, then SIPI (skipping the
-    // second SIPI if the AP already checked in, BOOT-5).
+    // second SIPI if the AP already checked in).
     apic::send_init(apic_id as u32);
     time::stall(10_000);
     for attempt in 0..2 {
@@ -288,7 +287,7 @@ extern "C" fn entry(number: u64) -> ! {
     cpu::init(number as u32);
     trap::load();
     apic::init_cpu();
-    // Cross-CPU TSC skew check (BOOT-4): compare AP's TSC against BSP's
+    // Cross-CPU TSC skew check: compare AP's TSC against BSP's
     // snapshot taken right before INIT/SIPI; warn if skewed by > 50 ms.
     let ap_tsc = super::counter();
     let bsp_tsc = BSP_START_TSC.load(Ordering::Acquire);

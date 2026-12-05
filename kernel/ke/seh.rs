@@ -88,7 +88,7 @@ pub enum Guard {
 /// makes into a driver goes through here: the frame between is one the
 /// dispatcher knows, and `guard` says what it is to do there.
 ///
-/// For [`Guard::Nothing`], verifies at runtime (`ARCH-16`) that no uncovered
+/// For [`Guard::Nothing`], verifies at runtime that no uncovered
 /// NK Rust RAII guard (`Thread::live_guards` or `PerCpu::nk_spin_guards`) is
 /// live above the innermost `Guard::Base` / `Guard::Undo` / [`drop_on_unwind`]
 /// frame.
@@ -98,7 +98,15 @@ pub enum Guard {
 /// convention that may be called with these arguments now.
 pub unsafe fn call(routine: usize, args: [usize; 4], guard: &Guard) -> usize {
     let live = super::thread::live_guards();
-    let spin_live = crate::arch::percpu().spin_guard_depth();
+    // Below `DISPATCH_LEVEL` a thread can migrate CPUs and owns zero spin-lock
+    // or `>= DISPATCH_LEVEL` IRQL guards, so never read or mutate per-CPU
+    // spin-guard counters unless already pinned at `>= DISPATCH_LEVEL`.
+    let pinned = super::irql::current() >= super::irql::DISPATCH_LEVEL;
+    let spin_live = if pinned {
+        crate::arch::percpu().spin_guard_depth()
+    } else {
+        0
+    };
     match guard {
         Guard::Nothing => {
             let covered = super::thread::unwind_covered();
@@ -108,39 +116,109 @@ pub unsafe fn call(routine: usize, args: [usize; 4], guard: &Guard) -> usize {
                     live.saturating_sub(covered),
                 ));
             }
-            let spin_covered = crate::arch::percpu().spin_guard_covered();
-            if spin_live != spin_covered {
-                kd::bugcheck(format_args!(
-                    "seh::call(Guard::Nothing) to {routine:#x} with {} uncovered SpinLock guard(s) (live={spin_live}, covered={spin_covered})",
-                    spin_live.saturating_sub(spin_covered),
-                ));
+            if pinned {
+                let spin_covered = crate::arch::percpu().spin_guard_covered();
+                if spin_live != spin_covered {
+                    kd::bugcheck(format_args!(
+                        "seh::call(Guard::Nothing) to {routine:#x} with {} uncovered SpinLock guard(s) (live={spin_live}, covered={spin_covered})",
+                        spin_live.saturating_sub(spin_covered),
+                    ));
+                }
             }
             // SAFETY: per the contract; the guard outlives the call.
             unsafe { cpu::guarded_call(routine, args, core::ptr::from_ref(guard).cast()) }
         }
         Guard::Base(_) | Guard::Undo { .. } => {
             let prev_thread = super::thread::swap_unwind_covered(live);
-            let prev_spin = crate::arch::percpu().swap_spin_guard_covered(spin_live);
+            let prev_spin = pinned.then(|| {
+                let cpu = crate::arch::percpu();
+                (
+                    core::ptr::from_ref(cpu).addr(),
+                    cpu.swap_spin_guard_covered(spin_live),
+                )
+            });
             // SAFETY: per the contract; the guard outlives the call.
             let r = unsafe { cpu::guarded_call(routine, args, core::ptr::from_ref(guard).cast()) };
             super::thread::swap_unwind_covered(prev_thread);
-            crate::arch::percpu().swap_spin_guard_covered(prev_spin);
+            if let Some((enter_cpu, prev)) = prev_spin
+                && super::irql::current() >= super::irql::DISPATCH_LEVEL
+            {
+                let cpu = crate::arch::percpu();
+                if core::ptr::from_ref(cpu).addr() == enter_cpu {
+                    cpu.swap_spin_guard_covered(prev.min(cpu.spin_guard_depth()));
+                }
+            }
             r
         }
     }
 }
 
-/// Opaque wrapper around an optional driver-supplied function pointer (`F`)
-/// that cannot be called directly — only routed through [`call`] (`EXRTL-8`,
-/// `FSCC-4`, `TM-3`).
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Sealed trait implemented exclusively for C/system-ABI function pointers
+/// (`extern "C" fn(...) -> R`, `unsafe extern "C" fn(...) -> R`,
+/// `extern "system" fn(...) -> R`, and `unsafe extern "system" fn(...) -> R`),
+/// so [`DriverFn`] cannot be instantiated with non-function types.
+pub trait DriverSig: sealed::Sealed + Copy {
+    /// Convert this non-null function pointer into its raw code address.
+    fn into_addr(self) -> usize;
+}
+
+macro_rules! impl_driver_sig {
+    ($($A:ident),*) => {
+        impl<R, $($A),*> sealed::Sealed for extern "C" fn($($A),*) -> R {}
+        impl<R, $($A),*> DriverSig for extern "C" fn($($A),*) -> R {
+            #[inline(always)]
+            fn into_addr(self) -> usize {
+                (self as *const ()).addr()
+            }
+        }
+        impl<R, $($A),*> sealed::Sealed for unsafe extern "C" fn($($A),*) -> R {}
+        impl<R, $($A),*> DriverSig for unsafe extern "C" fn($($A),*) -> R {
+            #[inline(always)]
+            fn into_addr(self) -> usize {
+                (self as *const ()).addr()
+            }
+        }
+        impl<R, $($A),*> sealed::Sealed for extern "system" fn($($A),*) -> R {}
+        impl<R, $($A),*> DriverSig for extern "system" fn($($A),*) -> R {
+            #[inline(always)]
+            fn into_addr(self) -> usize {
+                (self as *const ()).addr()
+            }
+        }
+        impl<R, $($A),*> sealed::Sealed for unsafe extern "system" fn($($A),*) -> R {}
+        impl<R, $($A),*> DriverSig for unsafe extern "system" fn($($A),*) -> R {
+            #[inline(always)]
+            fn into_addr(self) -> usize {
+                (self as *const ()).addr()
+            }
+        }
+    };
+}
+
+impl_driver_sig!();
+impl_driver_sig!(A0);
+impl_driver_sig!(A0, A1);
+impl_driver_sig!(A0, A1, A2);
+impl_driver_sig!(A0, A1, A2, A3);
+impl_driver_sig!(A0, A1, A2, A3, A4);
+impl_driver_sig!(A0, A1, A2, A3, A4, A5);
+impl_driver_sig!(A0, A1, A2, A3, A4, A5, A6);
+impl_driver_sig!(A0, A1, A2, A3, A4, A5, A6, A7);
+
+/// Opaque wrapper around an optional driver-supplied C-ABI function pointer (`F`)
+/// that cannot be called directly — only routed through [`call`].
 ///
 /// ABI-identical (`#[repr(transparent)]`) to `Option<F>` (a nullable C function
 /// pointer in WDK structs).
 #[repr(transparent)]
 #[derive(Clone, Copy)]
-pub struct DriverFn<F: Copy>(Option<F>);
+pub struct DriverFn<F: DriverSig>(Option<F>);
 
-impl<F: Copy> DriverFn<F> {
+impl<F: DriverSig> DriverFn<F> {
     /// Wrap an optional driver function pointer.
     #[inline(always)]
     pub const fn new(f: Option<F>) -> Self {
@@ -150,11 +228,7 @@ impl<F: Copy> DriverFn<F> {
     /// Extract the raw function address, or `None` if null.
     #[inline(always)]
     pub fn addr(self) -> Option<usize> {
-        const { assert!(core::mem::size_of::<Option<F>>() == core::mem::size_of::<usize>()) };
-        // SAFETY: `Option<F>` for any `fn` pointer uses null-pointer optimization and
-        // has identical size and representation to `usize`.
-        let raw: usize = unsafe { core::mem::transmute_copy(&self.0) };
-        (raw != 0).then_some(raw)
+        self.0.map(DriverSig::into_addr)
     }
 
     /// Invoke this driver function through [`call`] with up to four arguments.
@@ -172,7 +246,7 @@ impl<F: Copy> DriverFn<F> {
 
 /// Run `work(&mut guards)` behind an SEH [`Guard::Undo`] frame so `guards` is
 /// dropped in place if an SEH unwind discards this Rust stack frame (where Rust
-/// `Drop` destructors do not run) (`KE-11`, `KE-6`, `FSCC-4`).
+/// `Drop` destructors do not run).
 ///
 /// On normal return, `guards` is dropped cleanly after `work` finishes. Any NK
 /// RAII guards inside `guards` are marked SEH-covered for the duration of `work`.
@@ -182,7 +256,7 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         work: Option<F>,
         result: Option<R>,
         prev_thread_covered: u32,
-        prev_spin_covered: u32,
+        prev_spin_covered: Option<(usize, u32)>,
     }
     /// # Safety
     /// `ctx` points to `slot` on `drop_on_unwind`'s stack frame during SEH unwind.
@@ -190,10 +264,20 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         // SAFETY: `ctx` points to `slot` on `drop_on_unwind`'s stack frame and
         // SEH is unwinding past it so normal-return drop will never run.
         let slot = unsafe { &mut *ctx.cast::<Slot<G, F, R>>() };
+        // Restore per-CPU `nk_spin_covered` BEFORE dropping `guards` so it runs
+        // while still pinned at `>= DISPATCH_LEVEL` on the entering CPU, clamped
+        // to the live spin-guard depth.
+        if let Some((enter_cpu, prev)) = slot.prev_spin_covered
+            && super::irql::current() >= super::irql::DISPATCH_LEVEL
+        {
+            let cpu = crate::arch::percpu();
+            if core::ptr::from_ref(cpu).addr() == enter_cpu {
+                cpu.swap_spin_guard_covered(prev.min(cpu.spin_guard_depth()));
+            }
+        }
         // SAFETY: `guards` is initialized and dropped at most once.
         unsafe { core::mem::ManuallyDrop::drop(&mut slot.guards) };
         super::thread::swap_unwind_covered(slot.prev_thread_covered);
-        crate::arch::percpu().swap_spin_guard_covered(slot.prev_spin_covered);
     }
     extern "C" fn run<G, F: FnOnce(&mut G) -> R, R>(ctx: *mut Slot<G, F, R>) {
         // SAFETY: `ctx` lives on `drop_on_unwind`'s stack frame for the duration of `call`.
@@ -207,7 +291,10 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         work: Some(work),
         result: None,
         prev_thread_covered: super::thread::unwind_covered(),
-        prev_spin_covered: crate::arch::percpu().spin_guard_covered(),
+        prev_spin_covered: (super::irql::current() >= super::irql::DISPATCH_LEVEL).then(|| {
+            let cpu = crate::arch::percpu();
+            (core::ptr::from_ref(cpu).addr(), cpu.spin_guard_covered())
+        }),
     };
     let guard = Guard::Undo {
         undo: undo::<G, F, R>,
@@ -312,9 +399,11 @@ pub unsafe extern "C" fn guard_handler(
             if super::thread::unwind_covered() > live {
                 super::thread::swap_unwind_covered(live);
             }
-            let spin_live = crate::arch::percpu().spin_guard_depth();
-            if crate::arch::percpu().spin_guard_covered() > spin_live {
-                crate::arch::percpu().swap_spin_guard_covered(spin_live);
+            if super::irql::current() >= super::irql::DISPATCH_LEVEL {
+                let spin_live = crate::arch::percpu().spin_guard_depth();
+                if crate::arch::percpu().spin_guard_covered() > spin_live {
+                    crate::arch::percpu().swap_spin_guard_covered(spin_live);
+                }
             }
         }
         Some(Guard::Base(how)) if !unwinding => {

@@ -214,6 +214,43 @@ fn irql_lower(r: &mut Report, _: &BootInfo) {
     );
 }
 
+/// Dropping nested `Raised` IRQL guards out of LIFO order must stop the system.
+pub static IRQL_LIFO: Group = Group {
+    names: &["neg.irql-lifo"],
+    run: irql_lifo,
+    manual: true,
+};
+
+fn irql_lifo(r: &mut Report, _: &BootInfo) {
+    let outer = irql::raise_to(irql::DISPATCH_LEVEL);
+    let inner = irql::raise_to(irql::DISPATCH_LEVEL);
+    kprintln!("NK-NEG-ARMED neg.irql-lifo");
+    drop(outer);
+    drop(inner);
+    r.fail(
+        "neg.irql-lifo",
+        format_args!("out-of-order Raised IRQL guards were dropped without bugcheck"),
+    );
+}
+
+/// Calling a driver routine with `Guard::Nothing` while an uncovered thread
+/// RAII guard is live must stop the system.
+pub static SEH_LIVE_GUARD: Group = Group {
+    names: &["neg.seh-live-guard"],
+    run: seh_live_guard,
+    manual: true,
+};
+
+fn seh_live_guard(r: &mut Report, _: &BootInfo) {
+    let _raised = irql::raise_to(nk_ntabi::pcr::APC_LEVEL);
+    kprintln!("NK-NEG-ARMED neg.seh-live-guard");
+    super::except::call_noop_nothing();
+    r.fail(
+        "neg.seh-live-guard",
+        format_args!("seh::call(Guard::Nothing) returned with an uncovered thread RAII guard"),
+    );
+}
+
 /// A breakpoint executed as a driver's `DbgBreakPoint` would execute it:
 /// with no debugger, the system must stop, as Windows does.
 pub static BREAKPOINT: Group = Group {
@@ -347,6 +384,8 @@ pub static GROUPS: &[&Group] = &[
     &LOCK_ORDER,
     &LOCK_TWICE,
     &IRQL_LOWER,
+    &IRQL_LIFO,
+    &SEH_LIVE_GUARD,
     &META_FAIL,
     &BREAKPOINT,
     &PROTECTED_CLOSE,

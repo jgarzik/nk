@@ -329,7 +329,7 @@ unsafe fn acquire(resource: *mut ERESOURCE, may_wait: bool, how: Option<Shared>)
                     let owner_id = state.owner.thread;
                     write(resource, &state);
                     drop(lock);
-                    // Priority-inheritance boost (KE-2): if a real thread owns
+                    // Priority-inheritance boost: if a real thread owns
                     // this resource at a lower dynamic priority than the
                     // waiter, boost it temporarily so it can finish and release.
                     let my_prio = thread::current_priority();

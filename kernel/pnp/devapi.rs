@@ -136,7 +136,7 @@ fn valid_driver_subkey(drv: &str) -> bool {
 
 /// Caller-provided output buffer and requestor mode (`IRP.RequestorMode`),
 /// threaded through every `DeviceApi` helper so both user-mode and kernel-mode
-/// IOCTL callers are copied with the right `PreviousMode` (`ABI-4`).
+/// IOCTL callers are copied with the right `PreviousMode`.
 #[derive(Clone, Copy)]
 struct Caller {
     out: *mut u8,

@@ -45,7 +45,7 @@ pub unsafe fn set_file_sizes(file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> N
         return STATUS_SUCCESS;
     }
     // Pin `SharedCacheMap` safely under `MASTER` (waiting out any concurrent
-    // `BEING_CREATED` / `BEING_DELETED` lifecycle transition, CC-4).
+    // `BEING_CREATED` / `BEING_DELETED` lifecycle transition).
     // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
     let Some(scm) = (unsafe { super::acquire_map(sop) }) else {
         if !flush::purge_section(sop, Some((page_up(new_size), 0)), false) {
@@ -71,14 +71,14 @@ fn resize(scm: &Scm, sizes: &CC_FILE_SIZES) -> NTSTATUS {
     if new_size < old_size && scm.flags() & flag::PIN_ACCESS == 0 {
         let trunc_from = page_up(new_size);
         // Wait for any in-flight flush covering the truncated tail before
-        // unmapping views, purging pages, or discarding dirty accounting (CC-4).
+        // unmapping views, purging pages, or discarding dirty accounting.
         while super::flush::wait_overlapping_inflight(scm, trunc_from, u64::MAX).is_some() {}
         // Use floor division (`trunc_from / VIEW_BYTES`) so the view containing
         // `trunc_from` (including VACB 0 on any sub-256 KiB truncation) is
-        // drained and unmapped before `purge_section` (`CC-1`).
+        // drained and unmapped before `purge_section`.
         let first = (trunc_from / VIEW_BYTES) as usize;
         vacb::unmap_views(scm, first, Busy::Wait);
-        // IO-5: Verify section purge succeeds (e.g. no active user view pinning
+        // Verify section purge succeeds (e.g. no active user view pinning
         // the truncated tail) BEFORE discarding dirty accounting, pinned BCBs,
         // or shrinking `scm.file_size`.
         if !flush::purge_section(scm.sop, Some((trunc_from, 0)), false) {
@@ -225,9 +225,11 @@ pub unsafe fn purge(
                 let gone = match range {
                     Some((o, len)) if len != 0 => scm.with_bcbs(|_, mbcb| {
                         let mut gone = 0;
-                        while let Some(run) =
-                            mbcb.take_run(first, (o + u64::from(len)).div_ceil(page), u64::MAX)
-                        {
+                        while let Some(run) = mbcb.take_run(
+                            first,
+                            o.saturating_add(u64::from(len)).div_ceil(page),
+                            u64::MAX,
+                        ) {
                             gone += run.pages;
                         }
                         gone
@@ -414,8 +416,7 @@ unsafe fn paging_io_sync(
 
 /// Zero `[start, end)` directly on disk via synchronous paging writes when
 /// `file` has no cache map (`CcZeroDataOnDisk`). Partial head/tail sectors are
-/// read-modify-written so adjacent bytes outside `[start, end)` are preserved
-/// (CC-3).
+/// read-modify-written so adjacent bytes outside `[start, end)` are preserved.
 ///
 /// # Safety
 /// `file` is a live file object of a file system.

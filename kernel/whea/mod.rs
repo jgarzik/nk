@@ -742,7 +742,7 @@ pub unsafe extern "C" fn WheaReportFatalHwErrorDeviceDriverEx(
 /// handle a hardware error packet. Fatal packets from a started source bugcheck
 /// with `WHEA_UNCORRECTABLE_ERROR` (`0x124`); corrected, recoverable, and
 /// informational packets are logged and acknowledged with `STATUS_SUCCESS`
-/// instead of crashing the machine (HAL-3).
+/// instead of crashing the machine.
 ///
 /// # Safety
 /// `packet` points to an error packet.

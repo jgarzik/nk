@@ -92,7 +92,7 @@ fn inb(port: u16) -> u8 {
 
 /// The diagnostic UART: a 16550 on I/O ports, probed via its scratch register
 /// and initialized to 115200 8N1 so bare-metal machines without a COM port
-/// return `None` instead of hanging on `TX_EMPTY` (`PORT-2`).
+/// return `None` instead of hanging on `TX_EMPTY`.
 pub struct Uart {
     port: u16,
 }
@@ -155,7 +155,7 @@ pub fn halt() -> ! {
 }
 
 /// Continue on a new stack: call `entry(info)` with the stack pointer at
-/// `top`. Whatever was on the old stack is abandoned (`ARCH-4`).
+/// `top`. Whatever was on the old stack is abandoned.
 ///
 /// # Safety
 /// `top` must be the 16-byte-aligned top of a mapped kernel stack exclusively
@@ -186,7 +186,7 @@ pub unsafe fn switch_stack(
     }
 }
 
-/// Wake processor `number` to run on the stack ending at `stack_top` (`ARCH-4`).
+/// Wake processor `number` to run on the stack ending at `stack_top`.
 ///
 /// # Safety
 /// `smp_prepare` must have been called, `smp_finish` must not have freed the
@@ -230,7 +230,7 @@ pub fn stop_others() {
 
 /// Take over the boot CPU, processor 0: descriptor tables, exception
 /// vectors, PCR. Prints nothing and takes no lock: it runs before either
-/// works (`ARCH-4`).
+/// works.
 ///
 /// # Safety
 /// Must be called exactly once during single-threaded early boot on CPU 0.
@@ -248,10 +248,10 @@ static SYSTEM_CR3: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 
 /// Record the System PML4, rebuild its low half (`0..256`) from the final
 /// post-`ExitBootServices` firmware runtime regions (removing the loader's
-/// `LoaderCode` mapping and mapping runtime MMIO uncached, `PORT-1`), and
+/// `LoaderCode` mapping and mapping runtime MMIO uncached), and
 /// pre-allocate an empty PDPT for every unused high-half slot (`256..512`),
 /// so every user process PML4 that copies the high half shares all future
-/// kernel mappings without PML4 synchronization (`ARCH-4`).
+/// kernel mappings without PML4 synchronization.
 ///
 /// # Safety
 /// Must be called once during single-threaded boot on the System PML4 after
@@ -318,7 +318,7 @@ pub fn current_address_space() -> u64 {
 
 /// Switch this CPU to the address space rooted at physical address `root`.
 /// A switch to the current root is a no-op; kernel global mappings survive
-/// via `CR4.PGE` (`ARCH-4`).
+/// via `CR4.PGE`.
 ///
 /// # Safety
 /// `root` must be the physical address of a live PML4 frame whose high half
@@ -331,7 +331,7 @@ pub unsafe fn switch_address_space(root: u64) {
 }
 
 /// Copy the shared kernel half (`256..512`) from `SYSTEM_CR3` into a fresh,
-/// zeroed process PML4 at physical address `dst_root` (`ARCH-4`).
+/// zeroed process PML4 at physical address `dst_root`.
 ///
 /// # Safety
 /// `dst_root` must be the physical address of an exclusively owned, zeroed,
@@ -362,7 +362,7 @@ pub const SESSION_PML4_SLOT: usize = 498;
 /// the slot on `SystemSessionDetach`) into PML4 slot [`SESSION_PML4_SLOT`] of
 /// the process address space rooted at `root`. Broadcasts an SMP IPI so every
 /// CPU currently running `root` reloads CR3 and drops any cached session
-/// paging-structure or TLB entries (`ARCH-4`).
+/// paging-structure or TLB entries.
 ///
 /// # Safety
 /// `root` must be a live process PML4 physical address, and `pdpt` must be `0`
@@ -445,7 +445,7 @@ pub fn firmware_enter() -> u64 {
 }
 
 /// After a firmware call that returned: restore the address space saved by
-/// [`firmware_enter`] (`ARCH-4`).
+/// [`firmware_enter`].
 ///
 /// # Safety
 /// `saved` must be `0` or a live PML4 physical address returned by [`firmware_enter`].
@@ -475,10 +475,10 @@ pub fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
     result
 }
 
-/// `KUSER_SHARED_DATA` `(ImageNumber, NativeProcessorArchitecture, TestRetInstruction)` (`ARCH-14`).
+/// `KUSER_SHARED_DATA` `(ImageNumber, NativeProcessorArchitecture, TestRetInstruction)`.
 pub const KUSD_MACHINE_TUPLE: (u16, u16, u64) = (0x8664, 9, 0xC3);
 
-/// Order prior stores / write-combining stores (`sfence`, `ARCH-14`).
+/// Order prior stores / write-combining stores (`sfence`).
 #[inline]
 pub fn store_barrier() {
     // SAFETY: `sfence` only orders stores without touching memory or flags.
@@ -486,7 +486,7 @@ pub fn store_barrier() {
 }
 
 // IEEE-754 double/single-precision `sqrt` (`xmm0 -> xmm0`) exported by
-// `ntoskrnl.exe` (`ARCH-14`).
+// `ntoskrnl.exe`.
 core::arch::global_asm!(
     r#"
     .text
@@ -598,7 +598,7 @@ fn flush_local(va: usize) {
 pub fn mapping_sync() {}
 
 /// Order prior zeroing/initialization stores to a newly allocated page-table
-/// frame before writing the parent table descriptor that publishes it (ARCH-1).
+/// frame before writing the parent table descriptor that publishes it.
 /// x86-64 TSO guarantees store-store ordering in hardware.
 #[inline]
 pub fn page_table_publish_barrier() {}

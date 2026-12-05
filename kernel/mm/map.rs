@@ -46,7 +46,7 @@ impl TableMem for Tables {
     fn alloc_table(&mut self) -> Option<u64> {
         let frame = alloc_frames(1)?;
         // Ensure zeroing stores to `frame` are visible to hardware page-table
-        // walkers before the caller publishes a parent descriptor (ARCH-1).
+        // walkers before the caller publishes a parent descriptor.
         arch::page_table_publish_barrier();
         TABLE_FRAMES.fetch_add(1, Ordering::Relaxed);
         Some(frame)

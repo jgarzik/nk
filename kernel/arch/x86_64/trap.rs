@@ -71,6 +71,7 @@ const GENERAL_PROTECTION: u64 = 13;
 const PAGE_FAULT: u64 = 14;
 const X87_FP: u64 = 16;
 const ALIGNMENT_CHECK: u64 = 17;
+const MACHINE_CHECK: u64 = 18;
 const SIMD_FP: u64 = 19;
 /// `int 0x29`: `__fastfail`, how MSVC-built code reports fatal corruption
 /// (a failed stack-cookie check, for one). The reason code is in rcx.
@@ -200,6 +201,9 @@ nk_trap_common:
     lea rcx, [rip + nk_syscall_entry]
     cmp rax, rcx
     je 1f
+    lea rcx, [rip + nk_cstar_entry]
+    cmp rax, rcx
+    je 1f
     lea rcx, [rip + nk_trap_user_iret]
     cmp rax, rcx
     je 1f
@@ -242,7 +246,7 @@ nk_trap_common:
     mov rsp, rbp
     cli
     // Disposition 2: unwind an active `KeUserModeCallback` frame after
-    // `trap_handler` has returned cleanly (`ARCH-7`). GS is already kernel PCR.
+    // `trap_handler` has returned cleanly. GS is already kernel PCR.
     cmp al, 2
     jne 7f
     mov rcx, [rbp + {rcx_off}]
@@ -695,6 +699,23 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
         crate::kd::note_stopped();
         super::halt();
     }
+    // Hardware NMI (vector 2) and Machine Check (#MC, vector 18) enter on
+    // dedicated per-CPU IST stacks and are never recoverable user exceptions:
+    // stop immediately before any `from_user` path can enable interrupts or
+    // block on an IST stack.
+    if matches!(vector, NMI | MACHINE_CHECK) {
+        let label = if vector == NMI {
+            "0x00000080 NMI_HARDWARE_FAILURE"
+        } else {
+            "0x0000009C MACHINE_CHECK_EXCEPTION"
+        };
+        let image = crate::ldr::FatalLocation(frame.rip);
+        crate::kd::bugcheck(format_args!(
+            "{label} (vector {vector}, error {:#x}) at rip={:#018x} in {image}\n\
+             rsp={:#018x} rflags={:#x} cs={:#x}",
+            frame.error, frame.rip, frame.rsp, frame.rflags, frame.cs,
+        ));
+    }
     // The APC interrupt's vector is below 32, in the range of the
     // processor's own exceptions, as on Windows: its IRQL is its upper
     // four bits, 1. No exception uses it.
@@ -730,7 +751,8 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
         super::cpu::kernel_stack(),
         super::cpu::percpu().dpcs().stack().base,
     ];
-    let overflow = matches!(vector, DOUBLE_FAULT | PAGE_FAULT)
+    let overflow = !from_user
+        && matches!(vector, DOUBLE_FAULT | PAGE_FAULT)
         && stacks
             .iter()
             .any(|&base| crate::mm::stack::is_overflow(base, cr2));
@@ -811,7 +833,7 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
             }
         }
     }
-    if from_user {
+    if from_user && vector != DOUBLE_FAULT {
         if vector == FAST_FAIL {
             return super::user::handle_user_fast_fail(frame);
         }
@@ -916,7 +938,7 @@ static IDT: Idt = Idt(UnsafeCell::new(
 
 /// Build and load the IDT. `code_selector` is the kernel code segment;
 /// `df_ist`, `nmi_ist`, and `mc_ist` are separate interrupt-stack indices for
-/// double fault (vector 8), NMI (vector 2), and machine check (vector 18) (`ARCH-10`).
+/// double fault (vector 8), NMI (vector 2), and machine check (vector 18).
 pub fn init(code_selector: u16, df_ist: u8, nmi_ist: u8, mc_ist: u8) {
     // SAFETY: single-threaded early boot; nothing else references the IDT.
     let idt = unsafe { &mut *IDT.0.get() };

@@ -97,7 +97,7 @@ const SYSTEM: [&str; 3] = [
 ];
 
 /// Pointers to the permanent system callback objects created by [`init`],
-/// scanned by the driver unload sweep (ARCH-2).
+/// scanned by the driver unload sweep.
 static SYSTEM_OBJECTS: [core::sync::atomic::AtomicPtr<Callback>; SYSTEM.len()] =
     [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; SYSTEM.len()];
 
@@ -165,7 +165,7 @@ pub fn init() -> Result<(), &'static str> {
 }
 
 /// Check whether any registration on the permanent system callback objects
-/// points into `[base, end)` (ARCH-2 driver-unload sweep).
+/// points into `[base, end)` (driver-unload sweep).
 pub fn check_range_unused(base: u64, end: u64) -> usize {
     let mut hits = 0usize;
     let _lock = LOCK.lock();

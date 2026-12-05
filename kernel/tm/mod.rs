@@ -46,6 +46,52 @@ pub struct QueuedNotification {
     pub argument: Vec<u8>,
 }
 
+/// Owned kernel-table handle to a persistent `TransactionManager`'s WAL file,
+/// opened once under the creator's `Requestor` at `NtCreateTransactionManager`
+/// time and closed automatically when the TM object is deleted.
+pub(super) struct LogFileHandle(u64);
+
+impl LogFileHandle {
+    pub(super) fn raw(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Drop for LogFileHandle {
+    fn drop(&mut self) {
+        crate::io::file::close(self.0);
+    }
+}
+
+/// Open a persistent TM's backing WAL file once using the caller's `Requestor`
+/// (preserving `requestor_mode` and forcing access checks for `UserMode`) and
+/// bind the resulting `FILE_OBJECT` to a private kernel-table handle so Ring 3
+/// cannot close or tamper with it while later WAL I/O never re-opens by name.
+pub(super) fn open_log_file(
+    rq: &crate::svc::capture::Requestor<'_>,
+    log_name: &[u16],
+) -> Result<LogFileHandle, NTSTATUS> {
+    let req = crate::io::file::OpenRequest {
+        desired_access: 0x8000_0000 | 0x4000_0000 | 0x0010_0000, // GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE
+        share_access: 0x7,
+        disposition: 3,              // FILE_OPEN_IF
+        create_options: 0x40 | 0x20, // FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+        requestor_mode: rq.raw_mode(),
+        ..crate::io::file::OpenRequest::new("")
+    };
+    let extra = crate::io::file::Extra {
+        location_flags: if rq.is_user() {
+            nk_ntabi::io::SL_FORCE_ACCESS_CHECK
+        } else {
+            0
+        },
+        force_kernel_handle: true,
+        ..Default::default()
+    };
+    let (h, _) = crate::io::file::open_as(&req, log_name, &extra)?;
+    Ok(LogFileHandle(h))
+}
+
 /// Body of a `TM_TYPE` (`\ObjectTypes\TmTm`) object.
 #[repr(C)]
 pub struct TransactionManager {
@@ -58,6 +104,8 @@ pub struct TransactionManager {
     /// against premature compaction in [`maybe_compact_log`].
     pub persisted_pins: AtomicUsize,
     pub log_file_name: Vec<u16>,
+    /// Private kernel-table handle to the WAL file, authorized at TM creation.
+    pub(super) log_file: Option<LogFileHandle>,
     pub log_lock: crate::ex::pushlock::PushLock<()>,
     pub state: SpinLock<TmInner>,
 }
@@ -150,7 +198,7 @@ pub struct Enlistment {
     pub(super) persisted: AtomicBool,
     /// Stored outcome & virtual clock for WAL-recovered enlistments (`tx.is_none()`),
     /// so `TmRequestOutcomeEnlistment` / `NtRecoverEnlistment` never dereference
-    /// a null transaction pointer (`TM-1`).
+    /// a null transaction pointer.
     pub(super) recovered_outcome: Outcome,
     pub(super) recovered_vclock: i64,
     pub(super) recovery_info: SpinLock<Vec<u8>>,
@@ -278,6 +326,7 @@ pub(super) fn create_tm(
     guid: GUID,
     log_file_name: Vec<u16>,
     volatile: bool,
+    log_file: Option<LogFileHandle>,
 ) -> Option<object::ObRef<TransactionManager>> {
     object::create_typed(TransactionManager {
         guid,
@@ -286,6 +335,7 @@ pub(super) fn create_tm(
         log_offset: AtomicU64::new(0),
         persisted_pins: AtomicUsize::new(0),
         log_file_name,
+        log_file,
         log_lock: crate::ex::pushlock::PushLock::ranked(
             crate::ex::pushlock::PassiveRank::TmLog,
             (),
@@ -396,25 +446,40 @@ pub(super) fn create_enlistment_handle(
     )
 }
 
-pub(super) fn register_tm(tm: &object::ObRef<TransactionManager>) {
-    TM_REGISTRY
-        .lock()
-        .tms
-        .insert(guid_key(&tm.guid), tm.as_ptr().addr());
+pub(super) fn register_tm(tm: &object::ObRef<TransactionManager>) -> Result<(), NTSTATUS> {
+    use alloc::collections::btree_map::Entry;
+    let mut reg = TM_REGISTRY.lock();
+    match reg.tms.entry(guid_key(&tm.guid)) {
+        Entry::Vacant(v) => {
+            v.insert(tm.as_ptr().addr());
+            Ok(())
+        }
+        Entry::Occupied(_) => Err(STATUS_OBJECT_NAME_COLLISION),
+    }
 }
 
-pub(super) fn register_rm(rm: &object::ObRef<ResourceManager>) {
-    TM_REGISTRY
-        .lock()
-        .rms
-        .insert(guid_key(&rm.guid), rm.as_ptr().addr());
+pub(super) fn register_rm(rm: &object::ObRef<ResourceManager>) -> Result<(), NTSTATUS> {
+    use alloc::collections::btree_map::Entry;
+    let mut reg = TM_REGISTRY.lock();
+    match reg.rms.entry(guid_key(&rm.guid)) {
+        Entry::Vacant(v) => {
+            v.insert(rm.as_ptr().addr());
+            Ok(())
+        }
+        Entry::Occupied(_) => Err(STATUS_OBJECT_NAME_COLLISION),
+    }
 }
 
-pub(super) fn register_tx(tx: &object::ObRef<Transaction>) {
-    TM_REGISTRY
-        .lock()
-        .txs
-        .insert(guid_key(&tx.guid), tx.as_ptr().addr());
+pub(super) fn register_tx(tx: &object::ObRef<Transaction>) -> Result<(), NTSTATUS> {
+    use alloc::collections::btree_map::Entry;
+    let mut reg = TM_REGISTRY.lock();
+    match reg.txs.entry(guid_key(&tx.guid)) {
+        Entry::Vacant(v) => {
+            v.insert(tx.as_ptr().addr());
+            Ok(())
+        }
+        Entry::Occupied(_) => Err(STATUS_OBJECT_NAME_COLLISION),
+    }
 }
 
 pub(super) fn find_tm_by_guid(guid: &GUID) -> Option<object::ObRef<TransactionManager>> {
@@ -882,7 +947,7 @@ pub unsafe extern "C" fn tx_deleted(body: *mut c_void) {
 /// Called by the object manager when a handle to a `Transaction` closes.
 /// When the last handle closes (`system_handle_count == 1`) while the
 /// transaction is still `Phase::Active` (uncommitted), initiates automatic
-/// rollback so enlisted Resource Managers never deadlock waiting forever (TM-1).
+/// rollback so enlisted Resource Managers never deadlock waiting forever.
 pub unsafe extern "C" fn tx_closed(
     _process: *mut c_void,
     body: *mut c_void,
@@ -925,7 +990,7 @@ pub unsafe extern "C" fn en_deleted(body: *mut c_void) {
     }
     // If this enlistment was still counted in `tm.persisted_pins` (e.g. closed
     // without a successful `Record::Forget`), release the pin now so the WAL
-    // cannot be pinned against compaction forever (`TM-2`).
+    // cannot be pinned against compaction forever.
     // SAFETY: `en`, `en.tx`, and `en.rm` are live until `drop_in_place(en)` below.
     let pending_dispatch = unsafe {
         if (*en).persisted.swap(false, Ordering::AcqRel) {
@@ -993,11 +1058,11 @@ pub(crate) unsafe fn is_tm_online(tm: *mut TransactionManager) -> bool {
 /// Append `record` to `tm`'s WAL while the caller already holds `(*tm).log_lock`.
 ///
 /// # Safety
-/// `tm` is a live persistent `TransactionManager` with non-empty `log_file_name`,
+/// `tm` is a live persistent `TransactionManager` with an open `log_file`,
 /// IRQL is `PASSIVE_LEVEL`, and the caller holds `(*tm).log_lock`.
 unsafe fn persist_record_locked(
     tm: *mut TransactionManager,
-    path: &str,
+    h: u64,
     record: &Record,
 ) -> Result<(), NTSTATUS> {
     // SAFETY: `tm` is live per caller contract.
@@ -1013,30 +1078,18 @@ unsafe fn persist_record_locked(
     if end > MAX_LOG_BYTES as u64 {
         return Err(STATUS_LOG_FULL);
     }
-    let req = crate::io::file::OpenRequest {
-        desired_access: 0x8000_0000 | 0x4000_0000 | 0x0010_0000, // GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE
-        share_access: 0x7,
-        disposition: 3,              // FILE_OPEN_IF
-        create_options: 0x40 | 0x20, // FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
-        ..crate::io::file::OpenRequest::new(path)
-    };
-    let (h, _) = crate::io::file::open(&req)?;
     let write_res = match crate::io::file::write_at(h, off as i64, &frame) {
         Ok(res) if res.status == STATUS_SUCCESS && res.information == frame.len() => Ok(()),
         Ok(res) if res.status != STATUS_SUCCESS => Err(res.status),
         Ok(_) => Err(STATUS_IO_DEVICE_ERROR),
         Err(_) => Err(STATUS_IO_DEVICE_ERROR),
     };
-    if let Err(st) = write_res {
-        crate::io::file::close(h);
-        return Err(st);
-    }
+    write_res?;
     let flush_res = match crate::io::file::flush(h) {
         Ok(res) if res.status == STATUS_SUCCESS => Ok(()),
         Ok(res) => Err(res.status),
         Err(_) => Err(STATUS_IO_DEVICE_ERROR),
     };
-    crate::io::file::close(h);
     flush_res?;
     // Advance `log_offset` only after both write and flush succeeded durably.
     // SAFETY: `tm` is live and `log_lock` is held.
@@ -1049,8 +1102,7 @@ unsafe fn persist_record_locked(
 ///
 /// No-op (`Ok(())`) for null or volatile TMs. For persistent TMs, fails cleanly
 /// without advancing `log_offset` if the TM is offline, IRQL is above
-/// `PASSIVE_LEVEL`, the log would exceed `MAX_LOG_BYTES`, or open/write/flush
-/// fails.
+/// `PASSIVE_LEVEL`, the log would exceed `MAX_LOG_BYTES`, or write/flush fails.
 ///
 /// # Safety
 /// `tm` is null or a live `TransactionManager`.
@@ -1062,11 +1114,14 @@ pub(crate) unsafe fn persist_record(
         return Ok(());
     }
     // SAFETY: `tm` is live per caller contract.
-    let path = unsafe {
-        if (*tm).volatile || (*tm).log_file_name.is_empty() {
-            return Ok(());
+    let Some(h) = (unsafe {
+        if (*tm).volatile {
+            None
+        } else {
+            (*tm).log_file.as_ref().map(LogFileHandle::raw)
         }
-        alloc::string::String::from_utf16_lossy(&(*tm).log_file_name)
+    }) else {
+        return Ok(());
     };
     if ke::irql::current() > ke::irql::PASSIVE_LEVEL {
         return Err(STATUS_UNSUCCESSFUL);
@@ -1074,8 +1129,8 @@ pub(crate) unsafe fn persist_record(
     // Serialize WAL appends against concurrent appends and recovery.
     // SAFETY: `tm` is live and IRQL is `PASSIVE_LEVEL`.
     let _log_guard = unsafe { (*tm).log_lock.lock() };
-    // SAFETY: `log_lock` is held and `tm` is persistent with non-empty `log_file_name`.
-    unsafe { persist_record_locked(tm, &path, record) }
+    // SAFETY: `log_lock` is held and `h` is owned by `tm` for its lifetime.
+    unsafe { persist_record_locked(tm, h, record) }
 }
 
 /// Persist and update an enlistment's recovery information while holding
@@ -1098,16 +1153,14 @@ pub(crate) unsafe fn set_recovery_info(en: *mut Enlistment, bytes: Vec<u8>) -> N
     };
     if !tm.is_null() {
         // SAFETY: `tm` is live (pinned by `tx`/`rm` reference held by `en`).
-        let path = unsafe {
-            if (*tm).volatile || (*tm).log_file_name.is_empty() {
+        let log_h = unsafe {
+            if (*tm).volatile {
                 None
             } else {
-                Some(alloc::string::String::from_utf16_lossy(
-                    &(*tm).log_file_name,
-                ))
+                (*tm).log_file.as_ref().map(LogFileHandle::raw)
             }
         };
-        if let Some(path) = path {
+        if let Some(h) = log_h {
             if ke::irql::current() > ke::irql::PASSIVE_LEVEL {
                 return STATUS_UNSUCCESSFUL;
             }
@@ -1121,7 +1174,7 @@ pub(crate) unsafe fn set_recovery_info(en: *mut Enlistment, bytes: Vec<u8>) -> N
                     recovery_info: bytes.clone(),
                 };
                 // SAFETY: `log_lock` is held.
-                if let Err(st) = unsafe { persist_record_locked(tm, &path, &rec) } {
+                if let Err(st) = unsafe { persist_record_locked(tm, h, &rec) } {
                     return st;
                 }
             }
@@ -1136,9 +1189,9 @@ pub(crate) unsafe fn set_recovery_info(en: *mut Enlistment, bytes: Vec<u8>) -> N
     STATUS_SUCCESS
 }
 
-/// Read and replay `tm`'s persistent disk-backed log file once (creating it if
-/// absent), restoring `log_offset`, `virtual_clock`, and pending unforgotten
-/// enlistments for subsequent `TmRecoverResourceManager` delivery.
+/// Read and replay `tm`'s persistent disk-backed log file once, restoring
+/// `log_offset`, `virtual_clock`, and pending unforgotten enlistments for
+/// subsequent `TmRecoverResourceManager` delivery.
 ///
 /// Idempotent once `tm` is already online: repeated recovery or rollforward
 /// calls return `STATUS_SUCCESS` without re-reading the log, modifying
@@ -1148,12 +1201,14 @@ pub(crate) unsafe fn set_recovery_info(en: *mut Enlistment, bytes: Vec<u8>) -> N
 /// `tm` is a live `TransactionManager`. Called at `PASSIVE_LEVEL`.
 pub(crate) unsafe fn recover_log(tm: *mut TransactionManager) -> NTSTATUS {
     // SAFETY: `tm` is live per caller contract.
-    let path = unsafe {
-        if (*tm).volatile || (*tm).log_file_name.is_empty() {
+    let Some(h) = (unsafe {
+        if (*tm).volatile || (*tm).log_file.is_none() {
             (*tm).state.lock().recovered = true;
             return STATUS_SUCCESS;
         }
-        alloc::string::String::from_utf16_lossy(&(*tm).log_file_name)
+        (*tm).log_file.as_ref().map(LogFileHandle::raw)
+    }) else {
+        return STATUS_SUCCESS;
     };
     if ke::irql::current() > ke::irql::PASSIVE_LEVEL {
         return STATUS_UNSUCCESSFUL;
@@ -1165,17 +1220,6 @@ pub(crate) unsafe fn recover_log(tm: *mut TransactionManager) -> NTSTATUS {
     if unsafe { (*tm).state.lock().recovered } {
         return STATUS_SUCCESS;
     }
-    let req = crate::io::file::OpenRequest {
-        desired_access: 0x8000_0000 | 0x4000_0000 | 0x0010_0000,
-        share_access: 0x7,
-        disposition: 3, // FILE_OPEN_IF
-        create_options: 0x40 | 0x20,
-        ..crate::io::file::OpenRequest::new(&path)
-    };
-    let (h, _) = match crate::io::file::open(&req) {
-        Ok(pair) => pair,
-        Err(st) => return st,
-    };
     let mut data = Vec::new();
     let mut chunk = alloc::vec![0u8; 4096];
     let mut off = 0i64;
@@ -1184,7 +1228,6 @@ pub(crate) unsafe fn recover_log(tm: *mut TransactionManager) -> NTSTATUS {
             Ok(res) if res.status == STATUS_SUCCESS && res.information > 0 => {
                 let n = res.information.min(chunk.len());
                 if data.len().saturating_add(n) > MAX_LOG_BYTES {
-                    crate::io::file::close(h);
                     return STATUS_LOG_FULL;
                 }
                 data.extend_from_slice(&chunk[..n]);
@@ -1194,33 +1237,31 @@ pub(crate) unsafe fn recover_log(tm: *mut TransactionManager) -> NTSTATUS {
                 }
             }
             Ok(res) if res.status == STATUS_END_OF_FILE || res.information == 0 => break,
-            Ok(res) => {
-                crate::io::file::close(h);
-                return res.status;
-            }
-            Err(_) => {
-                crate::io::file::close(h);
-                return STATUS_UNSUCCESSFUL;
-            }
+            Ok(res) => return res.status,
+            Err(_) => return STATUS_UNSUCCESSFUL,
         }
     }
-    crate::io::file::close(h);
     let replayed = log::replay(&data);
     // Compact a fully drained WAL (zero pending enlistments) back to 0 bytes so
     // long-running persistent TMs do not hit `STATUS_LOG_FULL` across restarts.
     let mut final_offset = replayed.valid_bytes as u64;
-    if replayed.pending.is_empty()
-        && replayed.valid_bytes > 0
-        && let Ok((ch, _)) = crate::io::file::open(&req)
-    {
+    if replayed.pending.is_empty() && replayed.valid_bytes > 0 {
         let eof_bytes = 0i64.to_le_bytes();
-        let _ = crate::io::file::set_information(
-            ch, 20, /* FileEndOfFileInformation */
-            &eof_bytes,
+        let outcome = log::compact_empty_log(
+            final_offset,
+            || {
+                matches!(
+                    crate::io::file::set_information(
+                        h,
+                        20, /* FileEndOfFileInformation */
+                        &eof_bytes,
+                    ),
+                    Ok(r) if nt_success(r.status)
+                )
+            },
+            || matches!(crate::io::file::flush(h), Ok(r) if nt_success(r.status)),
         );
-        let _ = crate::io::file::flush(ch);
-        crate::io::file::close(ch);
-        final_offset = 0;
+        final_offset = outcome.next_offset;
     }
     // SAFETY: `tm` is live.
     unsafe {
@@ -1245,14 +1286,14 @@ unsafe fn maybe_compact_log(tm: *mut TransactionManager) {
         return;
     }
     // SAFETY: per the contract.
-    let path = unsafe {
-        if (*tm).volatile
-            || (*tm).log_file_name.is_empty()
-            || (*tm).log_offset.load(Ordering::Acquire) < (MAX_LOG_BYTES / 2) as u64
-        {
+    let Some((h, cur_offset)) = (unsafe {
+        let cur = (*tm).log_offset.load(Ordering::Acquire);
+        if (*tm).volatile || cur < (MAX_LOG_BYTES / 2) as u64 {
             return;
         }
-        alloc::string::String::from_utf16_lossy(&(*tm).log_file_name)
+        (*tm).log_file.as_ref().map(|f| (f.raw(), cur))
+    }) else {
+        return;
     };
     // SAFETY: `tm` is live and IRQL is `PASSIVE_LEVEL`.
     let _log_guard = unsafe { (*tm).log_lock.lock() };
@@ -1269,21 +1310,25 @@ unsafe fn maybe_compact_log(tm: *mut TransactionManager) {
     if unsafe { (*tm).persisted_pins.load(Ordering::Acquire) } != 0 {
         return;
     }
-    let req = crate::io::file::OpenRequest {
-        desired_access: 0x8000_0000 | 0x4000_0000 | 0x0010_0000,
-        share_access: 0x7,
-        disposition: 3, // FILE_OPEN_IF
-        create_options: 0x40 | 0x20,
-        ..crate::io::file::OpenRequest::new(&path)
-    };
-    if let Ok((h, _)) = crate::io::file::open(&req) {
-        let eof_bytes = 0i64.to_le_bytes();
-        let _ =
-            crate::io::file::set_information(h, 20 /* FileEndOfFileInformation */, &eof_bytes);
-        let _ = crate::io::file::flush(h);
-        crate::io::file::close(h);
-        // SAFETY: `log_lock` serializes `log_offset`.
-        unsafe { (*tm).log_offset.store(0, Ordering::Release) };
+    let eof_bytes = 0i64.to_le_bytes();
+    let outcome = log::compact_empty_log(
+        cur_offset,
+        || {
+            matches!(
+                crate::io::file::set_information(h, 20 /* FileEndOfFileInformation */, &eof_bytes),
+                Ok(r) if nt_success(r.status)
+            )
+        },
+        || matches!(crate::io::file::flush(h), Ok(r) if nt_success(r.status)),
+    );
+    if outcome.truncated {
+        // SAFETY: `log_lock` serializes `log_offset`; truncation already
+        // shortened the open file to `outcome.next_offset` (0).
+        unsafe {
+            (*tm)
+                .log_offset
+                .store(outcome.next_offset, Ordering::Release)
+        };
     }
 }
 
@@ -1306,14 +1351,17 @@ unsafe fn forget_enlistment(en: *mut Enlistment) -> NTSTATUS {
                 .map_or(core::ptr::null_mut(), object::ObRef::as_ptr),
             None => en_ref.rm.tm.as_ptr(),
         };
-        if tm.is_null() || (*tm).volatile || (*tm).log_file_name.is_empty() {
+        let Some(h) = (if tm.is_null() || (*tm).volatile {
+            None
+        } else {
+            (*tm).log_file.as_ref().map(LogFileHandle::raw)
+        }) else {
             (*en).persisted.store(false, Ordering::Release);
             return STATUS_SUCCESS;
-        }
+        };
         if ke::irql::current() > ke::irql::PASSIVE_LEVEL {
             return STATUS_UNSUCCESSFUL;
         }
-        let path = alloc::string::String::from_utf16_lossy(&(*tm).log_file_name);
         // Serialize the `persisted` check + WAL Forget write + clear under
         // `log_lock` so a failed Forget never transiently clears `persisted`
         // for a concurrent caller (`NtSetInformationEnlistment` or retry).
@@ -1324,7 +1372,7 @@ unsafe fn forget_enlistment(en: *mut Enlistment) -> NTSTATUS {
             } else {
                 match persist_record_locked(
                     tm,
-                    &path,
+                    h,
                     &Record::Forget {
                         en_guid: guid_key(&(*en).guid),
                     },
@@ -1511,7 +1559,7 @@ unsafe fn dispatch_actions_inner(
             if wave_mask & (TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_PREPARE) != 0 {
                 // SAFETY: `tx` is live; transition prepared RMs subscribed to
                 // rollback into `RollingBack` so their subsequent
-                // `TmRollbackComplete` calls succeed (`TM-2`), and signal
+                // `TmRollbackComplete` calls succeed, and signal
                 // `done_event` if no rollback acks are needed.
                 let finished = unsafe {
                     let mut st_tx = (*tx).state.lock();
@@ -1575,7 +1623,7 @@ unsafe fn dispatch_actions_inner(
     ke::seh::drop_on_unwind(targets, |targets| {
         while let Some((en_ptr, mask)) = targets.front().map(|(en, mask)| (en.as_ptr(), *mask)) {
             // Skip delivering stale PrePrepare/Prepare notifications if a
-            // concurrent rollback already transitioned `tx` to RollingBack/Aborted (`TM-4`).
+            // concurrent rollback already transitioned `tx` to RollingBack/Aborted.
             let stale_prepare = already_aborted
                 && (mask
                     & (nk_tm::state::TRANSACTION_NOTIFY_PREPREPARE | TRANSACTION_NOTIFY_PREPARE))
@@ -1637,7 +1685,7 @@ unsafe extern "C" fn rm_notify_trampoline(args: *mut RmNotifyArgs) -> usize {
 }
 
 /// Invoke a registered RM notification callback through [`ke::seh::call`] so
-/// driver SEH exceptions unwind cleanly without skipping NK cleanup (`TM-3`).
+/// driver SEH exceptions unwind cleanly without skipping NK cleanup.
 ///
 /// # Safety
 /// `callback` is a registered `TmRmNotification` address and all pointer
@@ -1880,23 +1928,36 @@ fn create_enlistment_inner(
         }
         return Err(tx_err_status(e));
     }
-    TM_REGISTRY.lock().ens.insert(guid_key(&guid), body.addr());
-    let kernel_handle = handle::is_kernel_handle_open(access_mode, attrs);
-    let h_attrs = nk_ob::handles::Attributes {
-        inherit: (attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
-        protect_from_close: false,
-    };
-    let access = object::EN_TYPE.resolve_access(desired_access);
-    match handle::open_typed(&en_ref, access, h_attrs, kernel_handle) {
+    let open_res = (|| -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+        use alloc::collections::btree_map::Entry;
+        {
+            let mut reg = TM_REGISTRY.lock();
+            match reg.ens.entry(guid_key(&guid)) {
+                Entry::Vacant(v) => {
+                    v.insert(body.addr());
+                }
+                Entry::Occupied(_) => return Err(STATUS_OBJECT_NAME_COLLISION),
+            }
+        }
+        let kernel_handle = handle::is_kernel_handle_open(access_mode, attrs);
+        let h_attrs = nk_ob::handles::Attributes {
+            inherit: (attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
+            protect_from_close: false,
+        };
+        let access = object::EN_TYPE.resolve_access(desired_access);
+        handle::open_typed(&en_ref, access, h_attrs, kernel_handle)
+            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)
+    })();
+    match open_res {
         Ok(h) => {
             drop(en_ref);
             Ok(h)
         }
-        Err(_) => {
+        Err(st) => {
             // SAFETY: `en` is live while `en_ref` is held.
             let _ = unsafe { forget_enlistment(en) };
             drop(en_ref);
-            Err(STATUS_INSUFFICIENT_RESOURCES)
+            Err(st)
         }
     }
 }
@@ -2122,35 +2183,62 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
         return STATUS_INVALID_PARAMETER;
     }
     let rm = resource_manager;
+    // SAFETY: `rm` is a live `ResourceManager` per caller contract; take a
+    // counted `ObRef` so `rm_ref.tm` and `rm_ref.state` are accessed safely.
+    let rm_ref = unsafe { object::ObRef::new_typed(rm) };
     // Persistent TMs must recover their log before RMs can recover against them.
-    // SAFETY: `rm` is a live `ResourceManager` holding a reference to `(*rm).tm`.
-    if !unsafe { is_tm_online((*rm).tm.as_ptr()) } {
+    // SAFETY: `rm_ref.tm` is a live `TransactionManager`.
+    if !unsafe { is_tm_online(rm_ref.tm.as_ptr()) } {
         return STATUS_TRANSACTIONMANAGER_NOT_ONLINE;
     }
     // Drain any pending recovered enlistments for this RM from its parent TM's
     // replayed on-disk log before acquiring `rm.state`, pinning `persisted_pins`
     // while still holding `tm.state` so `maybe_compact_log` cannot truncate the
     // WAL between draining and each enlistment's `TmCommitComplete`/`TmRollbackComplete`.
-    // SAFETY: `rm` is a live `ResourceManager` holding a reference to `(*rm).tm`.
-    let recovered: Vec<RecoveredEnlistment> = unsafe {
-        let tm = (*rm).tm.as_ptr();
-        let my_guid = guid_key(&(*rm).guid);
-        let mut tm_st = (*tm).state.lock();
-        let mut mine = Vec::new();
+    let recovered: VecDeque<RecoveredEnlistment> = {
+        let my_guid = guid_key(&rm_ref.guid);
+        let mut tm_st = rm_ref.tm.state.lock();
+        let mut mine = VecDeque::new();
         let mut keep = Vec::new();
         for entry in core::mem::take(&mut tm_st.recovered_enlistments) {
             if entry.rm_guid == my_guid {
-                mine.push(entry);
+                mine.push_back(entry);
             } else {
                 keep.push(entry);
             }
         }
         tm_st.recovered_enlistments = keep;
         if !mine.is_empty() {
-            (*tm).persisted_pins.fetch_add(mine.len(), Ordering::AcqRel);
+            rm_ref
+                .tm
+                .persisted_pins
+                .fetch_add(mine.len(), Ordering::AcqRel);
         }
         mine
     };
+    struct RestorePending {
+        tm: object::ObRef<TransactionManager>,
+        entries: VecDeque<RecoveredEnlistment>,
+    }
+    impl Drop for RestorePending {
+        fn drop(&mut self) {
+            if self.entries.is_empty() {
+                return;
+            }
+            let restored = self.entries.len();
+            let mut tm_st = self.tm.state.lock();
+            tm_st.recovered_enlistments.extend(self.entries.drain(..));
+            // Balance `persisted_pins` while still holding `tm.state` so
+            // `maybe_compact_log` never observes both empty pending records
+            // and zero pins.
+            let _ = self
+                .tm
+                .persisted_pins
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                    Some(c.saturating_sub(restored))
+                });
+        }
+    }
     let guid_from_bytes = |b: &[u8; 16]| GUID {
         Data1: u32::from_le_bytes(b[0..4].try_into().unwrap_or([0; 4])),
         Data2: u16::from_le_bytes(b[4..6].try_into().unwrap_or([0; 2])),
@@ -2161,83 +2249,104 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
     // in `TM_REGISTRY.ens` (for `NtOpenEnlistment` in polling RMs), and record
     // ownership in `rm.recovery_enlistments` until `TmCommitComplete`/
     // `TmRollbackComplete` logs `Record::Forget` or `rm_closed` runs.
-    let materialize = |entry: &RecoveredEnlistment| -> Option<*mut Enlistment> {
+    let materialize = |rm_ref: &object::ObRef<ResourceManager>,
+                       entry: &RecoveredEnlistment|
+     -> Result<*mut Enlistment, NTSTATUS> {
         let g = guid_from_bytes(&entry.en_guid);
         let txg = guid_from_bytes(&entry.tx_guid);
-        // SAFETY: `rm` is live per caller contract.
-        let rm_ref = unsafe { object::ObRef::new_typed(rm) };
         let en_ref = object::create_typed(Enlistment {
             guid: g,
             tx_guid: txg,
-            rm: rm_ref,
+            rm: rm_ref.clone(),
             tx: None,
             id: AtomicU64::new(0),
             notification_mask: entry.notification_mask,
             create_options: 0,
             enlistment_key: AtomicUsize::new(0),
             key_refs: AtomicU32::new(1),
-            persisted: AtomicBool::new(true),
+            persisted: AtomicBool::new(false),
             recovered_outcome: entry.outcome,
             recovered_vclock: entry.virtual_clock,
             recovery_info: SpinLock::new(Rank::TmEnlistment, entry.recovery_info.clone()),
-        })?;
-        let en = en_ref.into_typed_raw();
-        let body = en.cast::<u8>();
-        // SAFETY: `body` is a live `EN_TYPE` object owned by `rm.recovery_enlistments`.
-        unsafe {
-            let _ = crate::se::assign_default_sd(body, false);
-            TM_REGISTRY.lock().ens.insert(entry.en_guid, body.addr());
-            (*rm).state.lock().recovery_enlistments.push(body.addr());
+        })
+        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        // Assign default SD before publishing in `TM_REGISTRY.ens`; fail closed
+        // on pool exhaustion instead of exposing an unlabeled enlistment.
+        // SAFETY: `en_ref` is a fresh live `EN_TYPE` object.
+        if !unsafe { crate::se::assign_default_sd(en_ref.as_ptr().cast(), false) } {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
-        Some(en)
+        let body_addr = en_ref.as_ptr().addr();
+        {
+            use alloc::collections::btree_map::Entry;
+            let mut reg = TM_REGISTRY.lock();
+            match reg.ens.entry(entry.en_guid) {
+                Entry::Vacant(v) => {
+                    v.insert(body_addr);
+                }
+                Entry::Occupied(_) => {
+                    drop(reg);
+                    drop(en_ref);
+                    return Err(STATUS_OBJECT_NAME_COLLISION);
+                }
+            }
+        }
+        // Only transfer the WAL `persisted_pins` ownership onto `en_ref` once
+        // publication has succeeded; earlier failures leave the entry in
+        // `RestorePending` so its drop releases the pin exactly once.
+        en_ref.persisted.store(true, Ordering::Release);
+        en_ref.rm.state.lock().recovery_enlistments.push(body_addr);
+        Ok(en_ref.into_typed_raw())
     };
     let (cb, rm_key) = {
-        // SAFETY: per caller contract.
-        let mut st = unsafe { (*rm).state.lock() };
-        st.recovered = true;
+        let st = rm_ref.state.lock();
         if let Some(cb_addr) = st.callback.addr() {
             (Some(cb_addr), st.rm_key)
         } else {
             (None, 0)
         }
     };
+    let pending = RestorePending {
+        tm: rm_ref.tm.clone(),
+        entries: recovered,
+    };
     if let Some(cb_addr) = cb {
-        let pending: VecDeque<RecoveredEnlistment> = recovered.into();
         ke::seh::drop_on_unwind(
-            (pending, None::<object::ObRef<Enlistment>>),
-            |(pending, active_en)| {
-                loop {
-                    let (mask, mut clk, arg_len, arg_ptr, en_ptr) = {
-                        let Some(entry) = pending.front_mut() else {
-                            break;
-                        };
-                        let mask = match entry.outcome {
-                            Outcome::Committed => TRANSACTION_NOTIFY_COMMIT,
-                            Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,
-                        };
-                        let clk = entry.virtual_clock;
-                        let arg_len = entry.recovery_info.len() as u32;
-                        let arg_ptr = if arg_len == 0 {
-                            core::ptr::null_mut()
-                        } else {
-                            entry.recovery_info.as_mut_ptr().cast()
-                        };
-                        let en_ptr = match materialize(entry) {
-                            Some(en) => {
-                                // Hold a temporary reference across `cb` inside `drop_on_unwind`
-                                // so synchronous `TmCommitComplete`/`TmRollbackComplete` releasing
-                                // the RM's ownership reference cannot free `en` before `cb`
-                                // returns, and an unwinding callback still releases the ref.
-                                // SAFETY: `en` is live.
-                                let en_ref = unsafe { object::ObRef::new_typed(en) };
-                                let ptr = en_ref.as_ptr();
-                                *active_en = Some(en_ref);
-                                ptr
-                            }
-                            None => core::ptr::null_mut(),
-                        };
-                        (mask, clk, arg_len, arg_ptr, en_ptr)
+            (
+                rm_ref,
+                pending,
+                None::<object::ObRef<Enlistment>>,
+                None::<Vec<u8>>,
+            ),
+            |(rm_ref, pending, active_en, active_arg)| {
+                while let Some(entry) = pending.entries.front() {
+                    let en = match materialize(rm_ref, entry) {
+                        Ok(en) => en,
+                        Err(st) => return st,
                     };
+                    // Pop immediately once materialized: `en` now owns its
+                    // WAL pin and `rm.recovery_enlistments` entry.
+                    let Some(entry) = pending.entries.pop_front() else {
+                        break;
+                    };
+                    let mask = match entry.outcome {
+                        Outcome::Committed => TRANSACTION_NOTIFY_COMMIT,
+                        Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,
+                    };
+                    let mut clk = entry.virtual_clock;
+                    *active_arg = Some(entry.recovery_info);
+                    let (arg_len, arg_ptr) = match active_arg.as_mut() {
+                        Some(buf) if !buf.is_empty() => (buf.len() as u32, buf.as_mut_ptr().cast()),
+                        _ => (0, core::ptr::null_mut()),
+                    };
+                    // Hold a temporary reference across `cb` inside `drop_on_unwind`
+                    // so synchronous `TmCommitComplete`/`TmRollbackComplete` releasing
+                    // the RM's ownership reference cannot free `en` before `cb`
+                    // returns, and an unwinding callback still releases the ref.
+                    // SAFETY: `en` is live.
+                    let en_ref = unsafe { object::ObRef::new_typed(en) };
+                    let en_ptr = en_ref.as_ptr();
+                    *active_en = Some(en_ref);
                     // SAFETY: invoke registered RM callback outside all locks via SEH.
                     // Do NOT log `Record::Forget` here: only `TmCommitComplete` /
                     // `TmRollbackComplete` / `TmReadOnlyEnlistment` forgets a recovered
@@ -2256,57 +2365,77 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
                         )
                     };
                     *active_en = None;
-                    let _ = pending.pop_front();
+                    *active_arg = None;
                 }
+                rm_ref.state.lock().recovered = true;
+                let mut clk = 0i64;
+                // SAFETY: invoke registered RM callback outside all locks via SEH.
+                let _ = unsafe {
+                    invoke_rm_callback(
+                        cb_addr,
+                        core::ptr::null_mut(),
+                        core::ptr::with_exposed_provenance_mut(rm_key),
+                        core::ptr::null_mut(),
+                        TRANSACTION_NOTIFY_LAST_RECOVER,
+                        &raw mut clk,
+                        0,
+                        core::ptr::null_mut(),
+                    )
+                };
+                STATUS_SUCCESS
             },
-        );
-        let mut clk = 0i64;
-        // SAFETY: invoke registered RM callback outside all locks via SEH.
-        let _ = unsafe {
-            invoke_rm_callback(
-                cb_addr,
-                core::ptr::null_mut(),
-                core::ptr::with_exposed_provenance_mut(rm_key),
-                core::ptr::null_mut(),
-                TRANSACTION_NOTIFY_LAST_RECOVER,
-                &raw mut clk,
-                0,
-                core::ptr::null_mut(),
-            )
-        };
+        )
     } else {
         // Polling RM: materialize recovery enlistments so the RM can open them
         // via `NtOpenEnlistment` and complete them via `NtCommitComplete` /
         // `NtRollbackComplete`. Never log `Record::Forget` until completion.
-        for entry in &recovered {
-            let _ = materialize(entry);
+        let mut pending = pending;
+        let mut delivered = Vec::new();
+        let mut first_err: Option<NTSTATUS> = None;
+        while let Some(entry) = pending.entries.front() {
+            match materialize(&rm_ref, entry) {
+                Ok(_en) => {
+                    if let Some(entry) = pending.entries.pop_front() {
+                        let mask = match entry.outcome {
+                            Outcome::Committed => TRANSACTION_NOTIFY_COMMIT,
+                            Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,
+                        };
+                        delivered.push(QueuedNotification {
+                            transaction_key: 0,
+                            notification: mask,
+                            virtual_clock: entry.virtual_clock,
+                            argument: entry.recovery_info,
+                        });
+                    }
+                }
+                Err(st) => {
+                    first_err = Some(st);
+                    break;
+                }
+            }
         }
+        // Restore any unmaterialized entries and balance WAL pins before returning.
+        drop(pending);
+        let notify = !delivered.is_empty() || first_err.is_none();
         {
-            // SAFETY: per caller contract.
-            let mut st = unsafe { (*rm).state.lock() };
-            for entry in &recovered {
-                let mask = match entry.outcome {
-                    Outcome::Committed => TRANSACTION_NOTIFY_COMMIT,
-                    Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,
-                };
+            let mut st = rm_ref.state.lock();
+            st.notifications.extend(delivered);
+            if first_err.is_none() {
+                st.recovered = true;
                 st.notifications.push_back(QueuedNotification {
                     transaction_key: 0,
-                    notification: mask,
-                    virtual_clock: entry.virtual_clock,
-                    argument: entry.recovery_info.clone(),
+                    notification: TRANSACTION_NOTIFY_LAST_RECOVER,
+                    virtual_clock: 0,
+                    argument: Vec::new(),
                 });
             }
-            st.notifications.push_back(QueuedNotification {
-                transaction_key: 0,
-                notification: TRANSACTION_NOTIFY_LAST_RECOVER,
-                virtual_clock: 0,
-                argument: Vec::new(),
-            });
         }
-        // SAFETY: signal RM notification event for polling callers.
-        unsafe { ke::wait::KeSetEvent((*rm).notify_event.as_ptr(), 0, 0) };
+        if notify {
+            // SAFETY: signal RM notification event for polling callers.
+            unsafe { ke::wait::KeSetEvent(rm_ref.notify_event.as_ptr(), 0, 0) };
+        }
+        first_err.unwrap_or(STATUS_SUCCESS)
     }
-    STATUS_SUCCESS
 }
 
 /// [`TmReferenceEnlistmentKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmreferenceenlistmentkey).
@@ -2375,7 +2504,7 @@ pub unsafe extern "C" fn TmRequestOutcomeEnlistment(
     unsafe {
         let Some(tx) = (*en).tx.as_ref() else {
             // WAL-recovered enlistment with no live `Transaction`: deliver the
-            // persisted outcome directly (`TM-1`).
+            // persisted outcome directly.
             let mask = match (*en).recovered_outcome {
                 Outcome::Committed => TRANSACTION_NOTIFY_COMMIT,
                 Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,

@@ -9,6 +9,7 @@ use crate::ke::wait;
 use crate::ob::object::ObRef;
 use crate::ob::{self, handle, object};
 use crate::svc::capture::{Requestor, UserIn, UserInBuf, UserOut, UserOutBuf};
+use crate::svc::pod::IntoBytes;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -256,7 +257,7 @@ impl Job {
     }
 
     /// Terminate every still-live member `EPROCESS` in `self` using fixed
-    /// stack-buffered chunks (zero heap allocation on teardown, `RUST-3`), then
+    /// stack-buffered chunks (zero heap allocation on teardown), then
     /// signal the job's notification event.
     fn terminate_members(&self, exit_status: NTSTATUS) {
         const CHUNK: usize = 16;
@@ -560,7 +561,7 @@ pub(crate) fn create_job_object(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
 
-    let (target_ref, existed) = if !name.is_empty() {
+    let inserted = if !name.is_empty() {
         ob::insert_named_typed(
             start.as_ref(),
             &name,
@@ -570,15 +571,20 @@ pub(crate) fn create_job_object(
             mode,
         )?
     } else {
-        (held, false)
+        ob::Inserted::Created(held)
     };
 
     let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
-    let access = if desired_access == 0 {
+    let desired = if desired_access == 0 {
         JOB_OBJECT_ALL_ACCESS
     } else {
         desired_access
     };
+    let (target_ref, access, existed) = inserted.authorize_or_resolve(
+        desired,
+        rq,
+        (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
+    )?;
     let h = handle::open_typed(
         &target_ref,
         access,
@@ -664,18 +670,20 @@ pub(crate) fn query_information_job_object(
         handle::lookup::<Job, JobQuery>(job_handle, rq)?.into_inner()
     };
 
-    let write_struct = |bytes: &[u8],
-                        mut info: UserOutBuf<'_>,
-                        return_length: UserOut<'_, u32>|
-     -> Result<NTSTATUS, NTSTATUS> {
-        let needed = bytes.len() as u32;
+    fn write_pod<T: IntoBytes>(
+        value: T,
+        length: u32,
+        mut info: UserOutBuf<'_>,
+        return_length: UserOut<'_, u32>,
+    ) -> Result<NTSTATUS, NTSTATUS> {
+        let needed = size_of::<T>() as u32;
         let _ = return_length.write_opt(needed);
         if length < needed {
             return Ok(STATUS_INFO_LENGTH_MISMATCH);
         }
-        info.copy_from_slice(bytes)?;
+        info.write(value)?;
         Ok(STATUS_SUCCESS)
-    };
+    }
 
     match info_class {
         JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION => {
@@ -688,14 +696,7 @@ pub(crate) fn query_information_job_object(
                     ..JobBasicAccounting::default()
                 }
             };
-            // SAFETY: POD struct.
-            let raw = unsafe {
-                core::slice::from_raw_parts(
-                    (&raw const acct).cast::<u8>(),
-                    size_of::<JobBasicAccounting>(),
-                )
-            };
-            write_struct(raw, info, return_length)
+            write_pod(acct, length, info, return_length)
         }
         JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION => {
             let acct = {
@@ -710,40 +711,19 @@ pub(crate) fn query_information_job_object(
                     io: IoCounters::default(),
                 }
             };
-            // SAFETY: POD struct.
-            let raw = unsafe {
-                core::slice::from_raw_parts(
-                    (&raw const acct).cast::<u8>(),
-                    size_of::<JobBasicAndIoAccounting>(),
-                )
-            };
-            write_struct(raw, info, return_length)
+            write_pod(acct, length, info, return_length)
         }
         JOB_OBJECT_BASIC_LIMIT_INFORMATION => {
             let lim = job_ref.inner.read().extended_limits.basic;
-            // SAFETY: POD struct.
-            let raw = unsafe {
-                core::slice::from_raw_parts(
-                    (&raw const lim).cast::<u8>(),
-                    size_of::<JobBasicLimits>(),
-                )
-            };
-            write_struct(raw, info, return_length)
+            write_pod(lim, length, info, return_length)
         }
         JOB_OBJECT_EXTENDED_LIMIT_INFORMATION => {
             let lim = job_ref.inner.read().extended_limits;
-            // SAFETY: POD struct.
-            let raw = unsafe {
-                core::slice::from_raw_parts(
-                    (&raw const lim).cast::<u8>(),
-                    size_of::<JobExtendedLimits>(),
-                )
-            };
-            write_struct(raw, info, return_length)
+            write_pod(lim, length, info, return_length)
         }
         JOB_OBJECT_BASIC_UI_RESTRICTIONS => {
             let ui = job_ref.inner.read().ui_restrictions;
-            write_struct(&ui.to_le_bytes(), info, return_length)
+            write_pod(ui, length, info, return_length)
         }
         JOB_OBJECT_BASIC_PROCESS_ID_LIST => {
             let (count, needed, out_res) = {
@@ -778,10 +758,9 @@ pub(crate) fn query_information_job_object(
                 STATUS_SUCCESS
             })
         }
-        JOB_OBJECT_GROUP_INFORMATION => write_struct(&0u16.to_le_bytes(), info, return_length),
+        JOB_OBJECT_GROUP_INFORMATION => write_pod(0u16, length, info, return_length),
         JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION => {
-            let zeros = [0u8; 16];
-            write_struct(&zeros, info, return_length)
+            write_pod([0u8; 16], length, info, return_length)
         }
         _ => Err(STATUS_INVALID_INFO_CLASS),
     }

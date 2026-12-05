@@ -279,7 +279,7 @@ fn minimal_subpage_pe() -> Vec<u8> {
     buf
 }
 
-/// LDR-4: Loader must reject oversized images (>256 MiB) and non-power-of-two
+/// Loader must reject oversized images (>256 MiB) and non-power-of-two
 /// section alignments cleanly with zero leaks, while continuing to load valid
 /// Windows 10 `/ALIGN:128` sub-page-aligned (RX+RW shared page) and W|X images.
 fn reject_hardened_pe() -> Result<(), &'static str> {
@@ -352,7 +352,7 @@ extern "C" fn stale_reinit_routine(_driver: *mut DRIVER_OBJECT, _context: usize,
     STALE_REINIT_CALLED.fetch_add(1, Ordering::AcqRel);
 }
 
-/// ARCH-2 + LDR-1: Unloading a driver while a `FILE_OBJECT` is open on its
+/// Unloading a driver while a `FILE_OBJECT` is open on its
 /// device must keep the PE image mapped (via the pending-delete device's OB
 /// reference on `DRIVER_OBJECT`) until `IRP_MJ_CLOSE` finishes, then unmap it
 /// cleanly; queued reinitialization routines are drained on unload.
@@ -361,7 +361,7 @@ fn unload_with_open_file() -> Result<(), &'static str> {
     service::create("SIoctl", "sioctl.sys").map_err(|_| "no service key")?;
     let drv = service::start("SIoctl").map_err(|_| "load failed")?;
 
-    // Queue a reinitialization routine on the driver (LDR-1): unloading must
+    // Queue a reinitialization routine on the driver: unloading must
     // drain it so `reinitialize_drivers` never invokes it after unload.
     STALE_REINIT_CALLED.store(0, Ordering::Release);
     // SAFETY: `drv` is a live loaded `DRIVER_OBJECT`.

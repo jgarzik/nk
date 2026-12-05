@@ -38,7 +38,7 @@ fn lock_range(
 ) -> Result<*mut MDL, NTSTATUS> {
     let mut chain: *mut MDL = core::ptr::null_mut();
     let mut tail: *mut *mut MDL = &raw mut chain;
-    let (mut at, end) = (offset, offset + length);
+    let (mut at, end) = (offset, offset.saturating_add(length));
     let mut failed = None;
     while at < end {
         let v = match vacb::get_va(scm, at) {
@@ -291,7 +291,7 @@ pub unsafe fn prepare_mdl_write(
 
 /// Mark `[offset, offset + length)` of `scm` modified in the memory
 /// manager, through its views; if VACB allocation fails under pressure,
-/// fall back to marking the section prototype PTEs directly (`CC-4`).
+/// fall back to marking the section prototype PTEs directly.
 fn mark_modified(scm: &Scm, offset: u64, length: u32) {
     let (mut at, end) = (offset, offset + u64::from(length));
     while at < end {

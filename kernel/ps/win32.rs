@@ -116,7 +116,7 @@ pub fn clear_for_test() {
 
 /// Invoke the registered Win32k callout dispatcher if one is established,
 /// pinning the current [`super::session::SessionRef`] across the callout and
-/// releasing it via an SEH undo guard on exception unwind (`PS-3`).
+/// releasing it via an SEH undo guard on exception unwind.
 ///
 /// # Safety
 /// `params` must match the parameter layout expected for `callout_type`.
@@ -193,7 +193,7 @@ pub fn ensure_gui_thread() -> NTSTATUS {
                     _pad: 0,
                 };
                 // SAFETY: `pparams` matches `CALLOUT_PROCESS`; `with_undo` resets
-                // `win32_callout_state` from `1 -> 0` if `win32k` raises SEH (`PS-3`).
+                // `win32_callout_state` from `1 -> 0` if `win32k` raises SEH.
                 let st = unsafe {
                     crate::ke::seh::with_undo(
                         reset_callout_state,
@@ -294,7 +294,7 @@ pub unsafe fn on_process_exit(process: *mut super::process::Process) {
     }
     // SAFETY: `process` is a live `EPROCESS`; `with_attached_process_ptr` switches
     // to its session space when needed and guarantees detach even if `win32k`
-    // raises SEH (`PS-3`).
+    // raises SEH.
     unsafe {
         super::process::with_attached_process_ptr(process, || {
             if !current_callout_ptr().is_null() {

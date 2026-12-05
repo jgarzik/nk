@@ -416,6 +416,44 @@ pub fn replay(bytes: &[u8]) -> ReplayResult {
     }
 }
 
+/// Outcome of truncating and flushing a drained WAL file back to 0 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactOutcome {
+    /// New append cursor matching the live file EOF (`0` whenever truncation
+    /// succeeded, even if the subsequent flush failed).
+    pub next_offset: u64,
+    /// Whether the truncation itself succeeded.
+    pub truncated: bool,
+    /// Whether the post-truncation flush succeeded (durability signal).
+    pub flushed: bool,
+}
+
+/// Compact a drained WAL file by truncating to 0 bytes and then flushing.
+///
+/// Once `truncate()` succeeds, the open file's live EOF is already 0 bytes;
+/// `next_offset` is updated to `0` so subsequent appends never write beyond
+/// EOF and leave a zero-filled gap that stops [`replay`]. Flush success is
+/// reported separately in [`CompactOutcome::flushed`].
+pub fn compact_empty_log(
+    current_offset: u64,
+    truncate: impl FnOnce() -> bool,
+    flush: impl FnOnce() -> bool,
+) -> CompactOutcome {
+    if !truncate() {
+        return CompactOutcome {
+            next_offset: current_offset,
+            truncated: false,
+            flushed: false,
+        };
+    }
+    let flushed = flush();
+    CompactOutcome {
+        next_offset: 0,
+        truncated: true,
+        flushed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,5 +669,73 @@ mod tests {
         assert!(decode_record(&make_raw(KIND_COMMIT, &[0u8; 8])).is_none());
         assert!(decode_record(&make_raw(KIND_ROLLBACK, &[0u8; 8])).is_none());
         assert!(decode_record(&make_raw(KIND_FORGET, &[0u8; 8])).is_none());
+    }
+
+    #[test]
+    fn compact_updates_cursor_when_truncate_succeeds_and_flush_fails() {
+        // Build a drained WAL containing one committed + forgotten enlistment.
+        let mut file = Vec::new();
+        file.extend_from_slice(&encode_record(&Record::Enlist {
+            rm_guid: guid(1),
+            tx_guid: guid(2),
+            en_guid: guid(3),
+            notification_mask: 0xF,
+            recovery_info: b"old".to_vec(),
+        }));
+        file.extend_from_slice(&encode_record(&Record::Commit {
+            tx_guid: guid(2),
+            virtual_clock: 1,
+        }));
+        file.extend_from_slice(&encode_record(&Record::Forget { en_guid: guid(3) }));
+        let old_offset = file.len() as u64;
+        assert!(replay(&file).pending.is_empty());
+
+        // Truncation shortens the open file to 0 bytes, then flush fails.
+        let out = compact_empty_log(
+            old_offset,
+            || {
+                file.clear();
+                true
+            },
+            || false,
+        );
+        assert!(out.truncated);
+        assert!(!out.flushed);
+        assert_eq!(out.next_offset, 0);
+
+        // Simulate a subsequent append at `out.next_offset` (zero-filling any
+        // gap past live EOF, matching filesystem write semantics).
+        let next_rec = encode_record(&Record::Enlist {
+            rm_guid: guid(10),
+            tx_guid: guid(20),
+            en_guid: guid(30),
+            notification_mask: 0xF,
+            recovery_info: b"new".to_vec(),
+        });
+        let off = out.next_offset as usize;
+        if file.len() < off {
+            file.resize(off, 0);
+        }
+        file.truncate(off);
+        file.extend_from_slice(&next_rec);
+
+        let replayed = replay(&file);
+        assert_eq!(replayed.pending.len(), 1);
+        assert_eq!(replayed.pending[0].en_guid, guid(30));
+
+        // If truncation itself fails, cursor must stay unchanged and flush must not run.
+        let mut flush_called = false;
+        let out_fail = compact_empty_log(
+            old_offset,
+            || false,
+            || {
+                flush_called = true;
+                true
+            },
+        );
+        assert!(!out_fail.truncated);
+        assert!(!out_fail.flushed);
+        assert!(!flush_called);
+        assert_eq!(out_fail.next_offset, old_offset);
     }
 }

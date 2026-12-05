@@ -13,7 +13,8 @@
 use super::file::{self, Extra, Kind, OpenRequest};
 use crate::ob::handle::OBJ_KERNEL_HANDLE;
 use crate::svc::capture::{
-    Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserSelfDelimited, UserVa,
+    self, PreviousMode, Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserSelfDelimited,
+    UserVa,
 };
 use core::ffi::c_void;
 use nk_ntabi::io::*;
@@ -89,6 +90,7 @@ fn create_file_inner(
         location_flags,
         inherit: attributes & OBJ_INHERIT != 0,
         process_handle: attributes & OBJ_KERNEL_HANDLE == 0,
+        force_kernel_handle: false,
         ea_buffer: ea_data,
         qos,
         ecp_list,
@@ -105,7 +107,7 @@ fn create_file_inner(
                 .write(Handle::from_u64(handle))
                 .and_then(|()| io_status_block.write_iosb(iosb));
             if let Err(status) = write {
-                let _ = crate::ob::handle::close(handle);
+                let _ = crate::ob::handle::close_for(handle, rq.handle_mode());
                 return Err(status);
             }
             Ok(result.status)
@@ -215,7 +217,7 @@ fn prepare_io_event(
     if event.is_null() {
         return Ok(None);
     }
-    // Strip bit 0 (suppress-IOCP flag) when resolving the event handle (IO-2).
+    // Strip bit 0 (suppress-IOCP flag) when resolving the event handle.
     let (ev, _) = crate::ob::handle::reference_for(
         event.as_u64() & !1,
         Some(&raw const crate::ob::object::EVENT_TYPE),
@@ -229,7 +231,7 @@ fn prepare_io_event(
 
 /// RAII guard holding `FO_SYNCHRONOUS_IO` per-file serialization lock across a
 /// synchronous `NtReadFile` / `NtWriteFile` call, reusing the already-resolved
-/// `FILE_OBJECT` without re-looking up the handle (IO-6).
+/// `FILE_OBJECT` without re-looking up the handle.
 struct SyncFileLock {
     file: *mut nk_ntabi::io::FILE_OBJECT,
 }
@@ -272,7 +274,7 @@ impl Drop for SyncFileLock {
     }
 }
 
-/// Shared implementation of [`read_file`] and [`write_file`] (ARCH-5, IO-6):
+/// Shared implementation of [`read_file`] and [`write_file`]:
 /// resolves `file_handle` exactly once, validates `byte_offset`, and dispatches
 /// through either the async or synchronous unified transfer pipeline.
 #[allow(clippy::too_many_arguments)]
@@ -422,7 +424,7 @@ pub fn query_attributes_file(
         ..Extra::default()
     };
     // Open directly as an `ObRef` without inserting a transient handle into the
-    // caller's user handle table (IO-2).
+    // caller's user handle table.
     let (ob, _, _) = file::open_object_as(&req, &name, &extra)?;
     let mut basic = [0u8; 40];
     // SAFETY: `ob` holds a live reference to the opened `FILE_OBJECT`.
@@ -514,11 +516,22 @@ pub fn set_volume_information_file(
     Ok(r.status)
 }
 
+/// Internal `Options` flag: skip parameter probing and treat pointers as
+/// `KernelMode`. Honored explicitly by `IoCreateFile`, and implicitly set by
+/// `IoCreateFileEx` / `IoCreateFileSpecifyDeviceObjectHint` (matching Windows
+/// 10 `ntoskrnl.exe`, where filter drivers such as `fltmgr.sys` call
+/// `IoCreateFileEx` with kernel-stack pointers in a `UserMode` thread without
+/// passing `0x0100`).
+const IO_NO_PARAMETER_CHECKING: u32 = 0x0100;
+
 /// [`IoCreateFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iocreatefile):
-/// kernel-mode file/device open with optional internal flags.
+/// kernel-mode file/device open with optional internal flags. Without
+/// `IO_NO_PARAMETER_CHECKING`, caller pointers are probed according to the
+/// calling thread's `PreviousMode`.
 ///
 /// # Safety
-/// Pointer parameters must be valid for kernel mode.
+/// Pointer parameters must satisfy `KernelMode` when `IO_NO_PARAMETER_CHECKING`
+/// is set or the thread's `PreviousMode` is `KernelMode`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn IoCreateFile(
     file_handle: *mut Handle,
@@ -536,9 +549,9 @@ pub unsafe extern "C" fn IoCreateFile(
     internal_parameters: *mut c_void,
     options: u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
+    // SAFETY: parameters satisfy the mode determined by `options` and `PreviousMode`.
     unsafe {
-        IoCreateFileEx(
+        io_create_file_impl(
             file_handle,
             desired_access,
             object_attributes,
@@ -560,12 +573,64 @@ pub unsafe extern "C" fn IoCreateFile(
 
 /// [`IoCreateFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iocreatefileex):
 /// extended [`IoCreateFile`] accepting `CreateFileType`, `InternalParameters`,
-/// `Options`, and an optional `IO_DRIVER_CREATE_CONTEXT` (IO-9).
+/// `Options`, and an optional `IO_DRIVER_CREATE_CONTEXT`. As on Windows 10,
+/// `IoCreateFileEx` implicitly applies `IO_NO_PARAMETER_CHECKING` so kernel
+/// callers (such as `fltmgr.sys`) may pass kernel-stack pointers in a user
+/// thread context; access checks remain enforced when `IO_FORCE_ACCESS_CHECK`
+/// or `OBJ_FORCE_ACCESS_CHECK` is specified.
 ///
 /// # Safety
-/// As [`IoCreateFile`].
+/// Pointer parameters must be valid for kernel mode.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn IoCreateFileEx(
+    file_handle: *mut Handle,
+    desired_access: u32,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    io_status_block: *mut IO_STATUS_BLOCK,
+    allocation_size: *const i64,
+    file_attributes: u32,
+    share_access: u32,
+    disposition: u32,
+    create_options: u32,
+    ea_buffer: *const u8,
+    ea_length: u32,
+    create_file_type: u32,
+    internal_parameters: *mut c_void,
+    options: u32,
+    driver_context: *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: `IoCreateFileEx` is a kernel-mode DDI and implicitly treats
+    // pointer parameters as `KernelMode` (`IO_NO_PARAMETER_CHECKING`).
+    unsafe {
+        io_create_file_impl(
+            file_handle,
+            desired_access,
+            object_attributes,
+            io_status_block,
+            allocation_size,
+            file_attributes,
+            share_access,
+            disposition,
+            create_options,
+            ea_buffer,
+            ea_length,
+            create_file_type,
+            internal_parameters,
+            options | IO_NO_PARAMETER_CHECKING,
+            driver_context,
+        )
+    }
+}
+
+/// Shared implementation of `IoCreateFile` and `IoCreateFileEx`.
+///
+/// # Safety
+/// Pointer parameters must satisfy `KernelMode` when `IO_NO_PARAMETER_CHECKING`
+/// is set in `options` or the thread's `PreviousMode` is `KernelMode`;
+/// `driver_context` and `internal_parameters`, when non-null, must point to
+/// readable kernel structures.
+#[allow(clippy::too_many_arguments)]
+unsafe fn io_create_file_impl(
     file_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
@@ -599,7 +664,7 @@ pub unsafe extern "C" fn IoCreateFileEx(
             if internal_parameters.is_null() {
                 return STATUS_INVALID_PARAMETER;
             }
-            // SAFETY: caller supplies a readable `NAMED_PIPE_CREATE_PARAMETERS` (raw read, IO-9).
+            // SAFETY: caller supplies a readable `NAMED_PIPE_CREATE_PARAMETERS` (raw read).
             let params = unsafe {
                 internal_parameters
                     .cast::<NAMED_PIPE_CREATE_PARAMETERS>()
@@ -611,7 +676,7 @@ pub unsafe extern "C" fn IoCreateFileEx(
             if internal_parameters.is_null() {
                 return STATUS_INVALID_PARAMETER;
             }
-            // SAFETY: caller supplies a readable `MAILSLOT_CREATE_PARAMETERS` (raw read, IO-9).
+            // SAFETY: caller supplies a readable `MAILSLOT_CREATE_PARAMETERS` (raw read).
             let params = unsafe {
                 internal_parameters
                     .cast::<MAILSLOT_CREATE_PARAMETERS>()
@@ -639,13 +704,12 @@ pub unsafe extern "C" fn IoCreateFileEx(
     } else {
         let ctx_ptr = driver_context.cast::<IO_DRIVER_CREATE_CONTEXT>();
         // SAFETY: driver-writable memory; read each field individually via raw
-        // pointers without creating `&IO_DRIVER_CREATE_CONTEXT` (doc/UNSAFE.md, IO-9).
-        let ctx_size = unsafe { (&raw const (*ctx_ptr).Size).read_unaligned() };
-        if (ctx_size as usize) < size_of::<IO_DRIVER_CREATE_CONTEXT>() {
-            return STATUS_INVALID_PARAMETER;
-        }
-        // SAFETY: `Size` verified above; read fields via raw pointers.
+        // pointers without creating `&IO_DRIVER_CREATE_CONTEXT`.
         let (ecp, hint, txn) = unsafe {
+            let ctx_size = (&raw const (*ctx_ptr).Size).read_unaligned();
+            if (ctx_size as usize) < size_of::<IO_DRIVER_CREATE_CONTEXT>() {
+                return STATUS_INVALID_PARAMETER;
+            }
             (
                 (&raw const (*ctx_ptr).ExtraCreateParameter).read_unaligned(),
                 (&raw const (*ctx_ptr).DeviceObjectHint).read_unaligned(),
@@ -658,9 +722,16 @@ pub unsafe extern "C" fn IoCreateFileEx(
             txn.expose_provenance(),
         )
     };
-    // SAFETY: per the contract; all pointers satisfy `KERNEL_MODE`.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: per the contract; all pointers satisfy `KERNEL_MODE`.
+    let mode = if options & IO_NO_PARAMETER_CHECKING != 0 {
+        PreviousMode::Kernel
+    } else {
+        PreviousMode::from_raw(capture::mode())
+    };
+    // SAFETY: pointers are validated against `mode` (`KernelMode` when
+    // `IO_NO_PARAMETER_CHECKING` is set, otherwise the thread's real
+    // `PreviousMode`).
+    let rq = unsafe { Requestor::from_mode(mode) };
+    // SAFETY: every wrapper validates/probes its pointer according to `rq`.
     let (fh, oa, iosb, alloc_sz, ea) = unsafe {
         (
             UserOut::new(file_handle, &rq),
@@ -831,7 +902,7 @@ fn nt_control_file(
         IRP_MJ_DEVICE_CONTROL
     };
     // Resolve `file_handle` ONCE before trying Fast I/O or the IRP path to
-    // eliminate double-lookup TOCTOU (IO-2).
+    // eliminate double-lookup TOCTOU.
     let (file_ref, granted) =
         file::reference_file_for_io(h, mode, file::control_needs(control_code))?;
     if !is_fsctl {
@@ -1256,7 +1327,7 @@ pub fn set_information_file(
                 new_bits |= nk_ntabi::io::FO_SYNCHRONOUS_IO;
             }
             // SAFETY: `held` keeps `FILE_OBJECT` alive; atomic update avoids
-            // racing concurrent flag writers (IO-2).
+            // racing concurrent flag writers.
             unsafe {
                 file::update_file_flags(fo, mode_mask, new_bits);
             }
@@ -1593,7 +1664,7 @@ pub fn query_full_attributes_file(
         ..Extra::default()
     };
     // Open directly as an `ObRef` without inserting a transient handle into the
-    // caller's user handle table (IO-2).
+    // caller's user handle table.
     let (ob, _, _) = file::open_object_as(&req, &name, &extra)?;
     let mut net_info = [0u8; 56];
     // SAFETY: `ob` holds a live reference to the opened `FILE_OBJECT`.
@@ -1650,7 +1721,7 @@ pub fn delete_file(
     };
     // Open directly as an `ObRef` with `FILE_DELETE_ON_CLOSE` and drop it:
     // because `FO_HANDLE_CREATED` is never set, `file::deleted` sends
-    // `IRP_MJ_CLEANUP` + `IRP_MJ_CLOSE` without exposing a user handle (IO-2).
+    // `IRP_MJ_CLEANUP` + `IRP_MJ_CLOSE` without exposing a user handle.
     let (ob, _, _) = file::open_object_as(&req, &name, &extra)?;
     drop(ob);
     Ok(STATUS_SUCCESS)
@@ -1712,7 +1783,7 @@ pub fn cancel_io_file_ex(
 
 /// `NtCancelSynchronousIoFile`: cancel synchronous I/O requests pending on
 /// `thread_handle` (optionally filtered by `io_request_to_cancel`), returning
-/// `STATUS_SUCCESS` if any request was cancelled or `STATUS_NOT_FOUND` (IO-3).
+/// `STATUS_SUCCESS` if any request was cancelled or `STATUS_NOT_FOUND`.
 pub fn cancel_synchronous_io_file(
     rq: &Requestor<'_>,
     thread_handle: Handle,
@@ -1812,6 +1883,7 @@ pub fn create_named_pipe_file(
         location_flags,
         inherit: oa_attrs & OBJ_INHERIT != 0,
         process_handle: oa_attrs & OBJ_KERNEL_HANDLE == 0,
+        force_kernel_handle: false,
         ea_buffer: None,
         qos,
         ecp_list: 0,
@@ -1827,7 +1899,7 @@ pub fn create_named_pipe_file(
         .write(Handle::from_u64(handle))
         .and_then(|()| io_status_block.write_iosb(iosb));
     if let Err(st) = write {
-        let _ = crate::ob::handle::close(handle);
+        let _ = crate::ob::handle::close_for(handle, rq.handle_mode());
         return Err(st);
     }
     Ok(result.status)

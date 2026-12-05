@@ -29,15 +29,17 @@ pub const USER_TEB: u16 = 0x53;
 /// Interrupt-stack-table slot for `#DF` (vector 8).
 pub const FAULT_IST: u8 = 1;
 /// Separate interrupt-stack-table slot for NMI (vector 2) so a stop NMI
-/// during `#DF` reporting cannot overwrite `#DF` stack frames (`ARCH-10`).
+/// during `#DF` reporting cannot overwrite `#DF` stack frames.
 pub const NMI_IST: u8 = 2;
-/// Separate interrupt-stack-table slot for `#MC` (vector 18) (`ARCH-10`).
+/// Separate interrupt-stack-table slot for `#MC` (vector 18).
 pub const MC_IST: u8 = 3;
 const FAULT_STACK_SIZE: usize = 0x4000;
+const MSR_SYSENTER_CS: u32 = 0x0000_0174;
 const MSR_PAT: u32 = 0x0000_0277;
 const MSR_EFER: u32 = 0xC000_0080;
 const MSR_STAR: u32 = 0xC000_0081;
 const MSR_LSTAR: u32 = 0xC000_0082;
+const MSR_CSTAR: u32 = 0xC000_0083;
 const MSR_SFMASK: u32 = 0xC000_0084;
 const MSR_GS_BASE: u32 = 0xC000_0101;
 const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
@@ -196,7 +198,9 @@ pub fn init(number: u32) {
         let gdt = &mut (*area).gdt;
         gdt[usize::from(KERNEL_CODE) / 8] = 0x0020_9B00_0000_0000; // 0x10: 64-bit code, ring 0
         gdt[usize::from(KERNEL_DATA) / 8] = 0x0000_9300_0000_0000; // 0x18: data, ring 0
-        gdt[usize::from(USER_CODE32 & !3) / 8] = 0x00CF_FB00_0000_FFFF; // 0x20: 32-bit code, ring 3
+        // 0x20: reserved not-present slot for `IA32_STAR`'s SYSRET base;
+        // compatibility mode is disabled (no WoW64).
+        gdt[usize::from(USER_CODE32 & !3) / 8] = 0;
         gdt[usize::from(USER_DATA & !3) / 8] = 0x00CF_F300_0000_FFFF; // 0x28: data, ring 3
         gdt[usize::from(USER_CODE64 & !3) / 8] = 0x0020_FB00_0000_0000; // 0x30: 64-bit code, ring 3
         gdt[usize::from(TSS_SELECTOR) / 8] = (size_of::<Tss>() as u64 - 1)
@@ -311,6 +315,14 @@ pub fn init(number: u32) {
             in("edx") (lstar >> 32) as u32,
             options(nomem, nostack),
         );
+        let cstar = super::user::cstar_entry_addr();
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") MSR_CSTAR,
+            in("eax") cstar as u32,
+            in("edx") (cstar >> 32) as u32,
+            options(nomem, nostack),
+        );
         core::arch::asm!(
             "wrmsr",
             in("ecx") MSR_SFMASK,
@@ -338,6 +350,16 @@ pub fn init(number: u32) {
             out("ecx") _,
             options(nomem),
         );
+        if pat_edx & (1 << 11) != 0 {
+            // Clear `IA32_SYSENTER_CS` so any ring-3 `sysenter` faults with `#GP`.
+            core::arch::asm!(
+                "wrmsr",
+                in("ecx") MSR_SYSENTER_CS,
+                in("eax") 0u32,
+                in("edx") 0u32,
+                options(nomem, nostack),
+            );
+        }
         if pat_edx & (1 << 16) != 0 {
             let pat = nk_mm::pt::IA32_PAT_VALUE;
             core::arch::asm!(
@@ -397,7 +419,7 @@ fn private() -> &'static Private {
 
 /// Record the kernel stack this processor now runs on: `base` for the
 /// overflow check, and `top` in `TSS.RSP0` and `Private.kernel_rsp0` so
-/// Ring 3 interrupts, exceptions, and `syscall` land on this thread's stack (`ARCH-4`).
+/// Ring 3 interrupts, exceptions, and `syscall` land on this thread's stack.
 ///
 /// # Safety
 /// `[base, top)` must be a mapped, 16-byte-aligned kernel stack exclusively
@@ -420,8 +442,7 @@ pub unsafe fn set_kernel_stack(base: u64, top: u64) {
 /// via inlined `NtCurrentTeb()`.
 pub fn set_user_gs_base(base: u64) {
     // Disable interrupts so the thread cannot migrate between writing
-    // `IA32_KERNEL_GS_BASE` and updating this processor's `KPCR.Used_Self`
-    // (ARCH-3).
+    // `IA32_KERNEL_GS_BASE` and updating this processor's `KPCR.Used_Self`.
     let saved = super::interrupts_off();
     // SAFETY: writing `IA32_KERNEL_GS_BASE` only affects the swapped-out GS
     // base visible after `swapgs`; with interrupts off, `pcr()` stays on this
@@ -482,7 +503,7 @@ pub fn irql() -> u8 {
 /// processor's own state) must not be moved across the change by the
 /// compiler.
 /// Set the current processor's hardware IRQL (`CR8`) without checking direction
-/// or guard ordering (`ARCH-15`).
+/// or guard ordering.
 ///
 /// # Safety
 /// Direct calls bypass `ke::irql`'s direction and LIFO guard checks; callers

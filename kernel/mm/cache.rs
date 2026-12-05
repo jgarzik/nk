@@ -222,8 +222,8 @@ pub fn unmap_cache_view(s: &SectionRef, slot: CacheSlot, front_of_list: bool) {
             crate::kd::bugcheck(format_args!("mm: slot {va:#x} maps another section"));
         }
         // Detach `view_va` and transfer hardware dirty bits + pin every present
-        // frame BEFORE dropping `pfn::lock()` for cross-CPU TLB shootdown
-        // (`MEM-1`): concurrent `flush::gather` sees every dirty bit without
+        // frame BEFORE dropping `pfn::lock()` for cross-CPU TLB shootdown:
+        // concurrent `flush::gather` sees every dirty bit without
         // touching the vacated slot, and concurrent `purge_section` sees
         // `ref_count > 1` so it cannot free/unshare frames mid-shootdown.
         ss_ref.view_va.set(0);
@@ -575,7 +575,7 @@ pub fn set_section_range_modified(
                     }
                     Proto::Transition(frame) => {
                         // Relist Standby -> Modified/ModifiedNoWrite so `PfnDb::check()`
-                        // holds and the mapped page writer sees the dirty frame (`MEM-2`).
+                        // holds and the mapped page writer sees the dirty frame.
                         let db = &mut pfn::frames(&mut g).db;
                         db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
                         db.relist(frame, no_write);

@@ -180,11 +180,11 @@ struct Library {
     unload: Option<u64>,
 }
 
-/// Maximum accepted PE `SizeOfImage` for a kernel driver or library (256 MiB, LDR-4).
+/// Maximum accepted PE `SizeOfImage` for a kernel driver or library (256 MiB).
 pub const MAX_IMAGE_SIZE: usize = 256 << 20;
 
 /// Number of recently unloaded driver VA ranges kept unmapped in quarantine
-/// before their virtual addresses are returned to `mm::map` for reuse (ARCH-2).
+/// before their virtual addresses are returned to `mm::map` for reuse.
 /// Fixed-size inline ring (zero pool allocations).
 const VA_QUARANTINE_SLOTS: usize = 8;
 
@@ -334,7 +334,7 @@ fn lossy(bytes: &[u8]) -> String {
 }
 
 /// A stack-protector cookie for one image, drawn from the kernel CSPRNG
-/// seeded from boot entropy (`SEC-6`).
+/// seeded from boot entropy.
 fn security_cookie() -> u64 {
     nk_pe::security_cookie(crate::ex::entropy::random_u64())
 }
@@ -845,7 +845,7 @@ pub fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
     Ok(image)
 }
 
-/// Validate PE headers, section alignment, and image size cap (LDR-4).
+/// Validate PE headers, section alignment, and image size cap.
 /// Mirrors Windows 10 (without HVCI): valid sub-page-aligned (`/ALIGN:128`)
 /// and writable+executable driver images load normally, while discardable
 /// `INIT` pages are unmapped/reprotected post-`DriverEntry` by [`discard_init`].
@@ -876,7 +876,7 @@ fn validate_headers(pe: &Pe<'_>) -> Result<nk_pe::Headers, LoadError> {
 /// Discard or re-protect every page of `image` that overlaps a discardable
 /// initialization section (`INIT` or discardable W+X) once `DriverEntry`
 /// returns `STATUS_SUCCESS`, mirroring Windows' `MmFreeDriverInitialization`
-/// so no writable+executable `INIT` pages survive initialization (LDR-4).
+/// so no writable+executable `INIT` pages survive initialization.
 pub fn discard_init(image: &Image) {
     if image.shared || image.pages == 0 {
         return;
@@ -1781,7 +1781,7 @@ pub fn with_module_view<R>(address: u64, f: impl FnOnce(&Module, &[u8]) -> R) ->
 
 /// Where `address` is, for the report of a fatal error: prints as
 /// `sioctl.sys+0x1234`, or as `no image`. Takes the table whoever holds
-/// it, so only the path that stops the system may ask (`ARCH-2`, `KE-4`).
+/// it, so only the path that stops the system may ask.
 ///
 /// # Safety
 /// Every other online processor must be stopped (`kd::stopping()`).

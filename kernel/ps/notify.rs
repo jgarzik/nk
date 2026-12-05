@@ -429,7 +429,7 @@ pub fn dispatch_thread(pid: u64, tid: u64, create: bool) {
 }
 
 /// Check whether any registered process, thread, or image-load notify routine
-/// points into `[base, end)`. Returns the count of surviving pointers (ARCH-2).
+/// points into `[base, end)`. Returns the count of surviving pointers.
 pub fn check_range_unused(base: u64, end: u64) -> usize {
     let in_range = |addr: usize| {
         let a = addr as u64;
@@ -461,13 +461,8 @@ pub fn notify_image_load(name_utf16: &[u16], pid: u64, base: u64, size: usize, s
     if !has_image_callbacks() {
         return;
     }
-    // UTF-16 `UNICODE_STRING.Length` must be even; cap at `0xFFFE` (never odd `0xFFFF`).
-    let byte_len = name_utf16.len().saturating_mul(2).min(0xFFFE) as u16;
-    let us = UNICODE_STRING {
-        Length: byte_len,
-        MaximumLength: byte_len,
-        Buffer: name_utf16.as_ptr().cast_mut(),
-    };
+    let us = nk_rtl::counted::unicode_string_clamped(name_utf16);
+    let byte_len = us.Length;
     // `IMAGE_INFO.Properties`: bits 0..8 = `ImageAddressingMode`
     // (`IMAGE_ADDRESSING_MODE_32BIT = 3` on Windows 64-bit), bit 8 (`0x100`) = `SystemModeImage`.
     const IMAGE_ADDRESSING_MODE_32BIT: usize = 3;

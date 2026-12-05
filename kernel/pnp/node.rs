@@ -259,7 +259,7 @@ pub fn remove(pdo: usize) -> Option<Node> {
     if let Some(parent_idx) = tree.iter().position(|known| known.pdo == node.parent) {
         let up = tree[parent_idx].visible as *mut DEVICE_NODE;
         // Recompute sibling linkage from NK's own `children` vector rather than
-        // trusting driver-visible `DEVICE_NODE.Sibling` pointers (`PNP-3`).
+        // trusting driver-visible `DEVICE_NODE.Sibling` pointers.
         let child_pos = tree[parent_idx].children.iter().position(|&c| c == pdo);
         if let Some(pos) = child_pos {
             let prev_pdo = pos.checked_sub(1).map(|i| tree[parent_idx].children[i]);

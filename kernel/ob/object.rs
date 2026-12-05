@@ -164,7 +164,7 @@ impl ObjectType {
 
     /// Copy of the type's [`GENERIC_MAPPING`] read via raw pointer, avoiding
     /// `&'static GENERIC_MAPPING` references into driver-writable `OBJECT_TYPE`
-    /// storage (`OB-14`).
+    /// storage.
     pub fn generic_mapping_copy(&self) -> GENERIC_MAPPING {
         // SAFETY: `self` points to a live `OBJECT_TYPE`; `GENERIC_MAPPING` is POD.
         unsafe { (&raw const (*self.raw_ptr()).TypeInfo.GenericMapping).read_unaligned() }
@@ -297,7 +297,7 @@ static OWN_FRONT: [AtomicUsize; STATIC_TYPE_COUNT] =
 
 /// Per-static-type NK-private marker indexed by `Index - FIRST_TYPE_INDEX`.
 /// Built-in [`SafeBody`] types are marked NK-private so `ObCreateObject` refuses
-/// foreign drivers allocating arbitrary-size zeroed bodies for them (`OB-8`).
+/// foreign drivers allocating arbitrary-size zeroed bodies for them.
 static NK_PRIVATE: [core::sync::atomic::AtomicBool; STATIC_TYPE_COUNT] =
     [const { core::sync::atomic::AtomicBool::new(false) }; STATIC_TYPE_COUNT];
 
@@ -315,7 +315,7 @@ impl ObjectType {
     }
 
     /// Whether this `ObjectType` owns an NK-private [`SafeBody`] layout that
-    /// `ObCreateObject` must refuse (`OB-8`).
+    /// `ObCreateObject` must refuse.
     pub fn is_nk_private(&self) -> bool {
         let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
         if let Some(slot) = NK_PRIVATE.get(idx)
@@ -353,7 +353,7 @@ impl ObjectType {
     ///
     /// # Safety
     /// Must be called once during single-threaded early boot before any
-    /// concurrent object creation or lookup on this type (`OB-3`).
+    /// concurrent object creation or lookup on this type.
     pub unsafe fn register_procedures(&self, procs: TypeProcedures) {
         let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
         if let Some(slot) = OWN_FRONT.get(idx) {
@@ -1804,6 +1804,96 @@ pub unsafe fn name_info(body: *mut u8) -> *mut OBJECT_HEADER_NAME_INFO {
     header.cast::<OBJECT_HEADER_NAME_INFO>().wrapping_sub(1)
 }
 
+/// 16-byte-aligned intrusive link placed immediately before
+/// `OBJECT_HEADER_NAME_INFO` on named OB objects so deferred namespace delete
+/// checks can be queued without a fixed-capacity table, pool allocation, or
+/// spinlock. Keeping `OBJECT_HEADER_NAME_INFO` immediately before
+/// `OBJECT_HEADER` preserves the exact Windows layout.
+#[repr(C, align(16))]
+struct NameCheckLink {
+    next: *mut u8,
+    _pad: usize,
+}
+
+const NAMED_PREFIX_SIZE: usize = size_of::<NameCheckLink>() + size_of::<OBJECT_HEADER_NAME_INFO>();
+
+/// Bit 31 of `OBJECT_HEADER_NAME_INFO.Reserved`: set when a last-handle
+/// close (or `ObMakeTemporaryObject`) tried to detach a temporary object's
+/// name while at least one by-name lookup pin was still in flight.
+const NAME_DELETE_PENDING: u32 = 1 << 31;
+
+/// Bit 30 of `OBJECT_HEADER_NAME_INFO.Reserved`: set while this object is
+/// linked on `DEFERRED_NAME_HEAD`, guaranteeing at most one queued entry per
+/// object so `NameCheckLink::next` has a single exclusive writer.
+const NAME_CHECK_QUEUED: u32 = 1 << 30;
+
+/// Bits 0..30 of `OBJECT_HEADER_NAME_INFO.Reserved`: active lookup pin count.
+const NAME_PIN_MASK: u32 = !(NAME_DELETE_PENDING | NAME_CHECK_QUEUED);
+
+/// Operations on a named object's `OBJECT_HEADER_NAME_INFO.Reserved` pin word.
+pub(super) enum NamePinOp {
+    /// Increment the in-flight lookup pin count (returns `true` if object has name info).
+    Pin,
+    /// Decrement the in-flight lookup pin count (returns `true` if count hit 0 while
+    /// `NAME_DELETE_PENDING` was set).
+    Unpin,
+    /// Under `NAMESPACE.lock()`: mark `NAME_DELETE_PENDING` and return `true` if
+    /// any lookup pin is active; else clear the bit and return `false`.
+    TryDeferDelete,
+    /// Under `NAMESPACE.lock()`: clear `NAME_DELETE_PENDING` (returns `false`).
+    ClearDeletePending,
+}
+
+/// Apply `op` atomically to `OBJECT_HEADER_NAME_INFO.Reserved` on `body`.
+///
+/// # Safety
+/// `body` is a live OB object body; `TryDeferDelete` and `ClearDeletePending`
+/// require `NAMESPACE.lock()`.
+pub(super) unsafe fn name_pin_op(body: *mut u8, op: NamePinOp) -> bool {
+    // SAFETY: `body` is a live OB object; `OBJECT_HEADER_NAME_INFO.Reserved`
+    // is reserved for NK's atomic `(NAME_DELETE_PENDING | NAME_CHECK_QUEUED | pin_count)` word.
+    unsafe {
+        let info = name_info(body);
+        if info.is_null() {
+            return false;
+        }
+        let word = core::sync::atomic::AtomicU32::from_ptr(&raw mut (*info).Reserved);
+        match op {
+            NamePinOp::Pin => {
+                let prev = word.fetch_add(1, Ordering::AcqRel);
+                debug_assert!((prev & NAME_PIN_MASK) < NAME_PIN_MASK);
+                true
+            }
+            NamePinOp::Unpin => {
+                let prev = word.fetch_sub(1, Ordering::AcqRel);
+                let count_before = prev & NAME_PIN_MASK;
+                debug_assert!(count_before > 0);
+                count_before == 1 && (prev & NAME_DELETE_PENDING) != 0
+            }
+            NamePinOp::TryDeferDelete => {
+                let mut cur = word.load(Ordering::Acquire);
+                loop {
+                    let pins = cur & NAME_PIN_MASK;
+                    let next = if pins != 0 {
+                        cur | NAME_DELETE_PENDING
+                    } else {
+                        cur & !NAME_DELETE_PENDING
+                    };
+                    match word.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                    {
+                        Ok(_) => return pins != 0,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+            NamePinOp::ClearDeletePending => {
+                word.fetch_and(!NAME_DELETE_PENDING, Ordering::AcqRel);
+                false
+            }
+        }
+    }
+}
+
 /// Whether an object has a name in the namespace now.
 ///
 /// # Safety
@@ -1833,7 +1923,7 @@ unsafe fn block(body: *mut u8) -> *mut u8 {
         let headers: *mut u8 = if info.is_null() {
             header(body).cast()
         } else {
-            info.cast()
+            info.cast::<u8>().sub(size_of::<NameCheckLink>())
         };
         headers.sub(type_of(body).own_front())
     }
@@ -1897,7 +1987,7 @@ pub(crate) unsafe fn verified_block_of_type(
         return None;
     }
     let extra = if (info_mask & OB_INFOMASK_NAME) != 0 {
-        size_of::<OBJECT_HEADER_NAME_INFO>()
+        NAMED_PREFIX_SIZE
     } else {
         0
     };
@@ -1951,12 +2041,7 @@ pub fn create_named(ty: &'static ObjectType, size: usize, name: &[u16]) -> Optio
 fn allocate(ty: &'static ObjectType, size: usize, name: Option<&[u16]>) -> Option<*mut u8> {
     let own = ty.own_front();
     let named = name.is_some();
-    let front = own
-        + if named {
-            size_of::<OBJECT_HEADER_NAME_INFO>()
-        } else {
-            0
-        };
+    let front = own + if named { NAMED_PREFIX_SIZE } else { 0 };
     let name = name.unwrap_or(&[]);
     // A counted string's length is 16 bits.
     let name_bytes = u16::try_from(name.len() * 2).ok()?;
@@ -1979,7 +2064,9 @@ fn allocate(ty: &'static ObjectType, size: usize, name: Option<&[u16]>) -> Optio
             header as u64,
         ));
         if named {
-            let info = block.add(own).cast::<OBJECT_HEADER_NAME_INFO>();
+            let info = block
+                .add(own + size_of::<NameCheckLink>())
+                .cast::<OBJECT_HEADER_NAME_INFO>();
             let buffer = block.add(characters).cast::<u16>();
             buffer.copy_from_nonoverlapping(name.as_ptr(), name.len());
             (&raw mut (*info).Name).write(UNICODE_STRING {
@@ -2030,16 +2117,20 @@ pub unsafe fn entered(body: *mut u8, directory: *mut u8) {
 /// directory and its name is empty, as Windows leaves it. The
 /// namespace calls this under its lock. Returns the directory the
 /// object was in, whose reference the caller gives up once that lock
-/// is released.
+/// is released, or `None` if the object has no `OBJECT_HEADER_NAME_INFO`
+/// (e.g. an unnamed object removed via an alias) or had no directory.
 ///
 /// # Safety
-/// `body` is a live object from [`create_named`] that is in a
-/// directory.
+/// `body` is a live object from [`create`] or [`create_named`].
 #[must_use]
-pub unsafe fn left(body: *mut u8) -> *mut u8 {
-    // SAFETY: per the contract: the object has name information.
+pub unsafe fn left(body: *mut u8) -> Option<*mut u8> {
+    // SAFETY: per the contract, `body` is a live object; `name_info` returns
+    // null when the object was created without name information.
     unsafe {
         let info = name_info(body);
+        if info.is_null() {
+            return None;
+        }
         let directory = AtomicPtr::from_ptr(&raw mut (*info).Directory)
             .swap(core::ptr::null_mut(), Ordering::AcqRel)
             .cast::<u8>();
@@ -2048,7 +2139,7 @@ pub unsafe fn left(body: *mut u8) -> *mut u8 {
             MaximumLength: 0,
             Buffer: core::ptr::null_mut(),
         });
-        directory
+        (!directory.is_null()).then_some(directory)
     }
 }
 
@@ -2068,7 +2159,7 @@ pub unsafe fn permanent(body: *mut u8) -> bool {
 }
 
 /// Map from exclusive object body pointer to owning process creation sequence
-/// number (`OBJ_EXCLUSIVE`, OB-5: immune to PID reuse).
+/// number (`OBJ_EXCLUSIVE`, immune to PID reuse).
 /// Stored as `Option<BTreeMap<..>>` so the root node is released when empty.
 static EXCLUSIVE_OWNERS: crate::ke::SpinLock<Option<alloc::collections::BTreeMap<usize, u64>>> =
     crate::ke::SpinLock::new(crate::ke::spinlock::Rank::TableLeaf, None);
@@ -2184,7 +2275,7 @@ pub unsafe extern "C" fn ObGetObjectType(object: *mut c_void) -> *const OBJECT_T
 /// holds a reference, or which it found under a lock that keeps it
 /// alive.
 pub unsafe fn reference(body: *mut u8) -> i64 {
-    // SAFETY: per the contract. Check 0->1 resurrection and i64 overflow (OB-10).
+    // SAFETY: per the contract. Check 0->1 resurrection and i64 overflow.
     let prev = unsafe { pointer_count(body) }.fetch_add(1, Ordering::AcqRel);
     if prev <= 0 || prev >= i64::MAX - 1 {
         crate::kd::bugcheck(format_args!(
@@ -2295,7 +2386,7 @@ pub unsafe extern "C" fn ObCreateObject(
     let ty = unsafe { &*object_type };
     // Refuse driver `ObCreateObject` for NK-private `SafeBody` types so a
     // misbehaving driver cannot mint arbitrary-size zeroed bodies that safe
-    // kernel code later borrows via `ObRef<T>: Deref` (`OB-8`).
+    // kernel code later borrows via `ObRef<T>: Deref`.
     if ty.is_nk_private() {
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
@@ -2462,7 +2553,7 @@ pub unsafe extern "C" fn ObInsertObject(
                 }
             }
         } else {
-            // SAFETY: `body` is live; assign default SD from creator token (`ARCH-4`).
+            // SAFETY: `body` is live; assign default SD from creator token.
             unsafe { crate::se::assign_default_sd(body, is_dir) }
         };
         drop(parent);
@@ -2474,25 +2565,27 @@ pub unsafe extern "C" fn ObInsertObject(
         }
     }
 
-    let (target, existed) = if path.is_empty() {
+    let existing_ref: Option<ObRef> = if path.is_empty() {
         drop(start);
-        (body, false)
+        None
     } else {
-        // SAFETY: `body` is a live object of type `ty` created via `create_named`.
+        // SAFETY: `body` is a live object of type `ty` created via `create_named`;
+        // keep any `OBJ_OPENIF` match name-pinned through access checking and
+        // handle insertion.
         let inserted = unsafe {
-            super::insert_named_as(
+            super::insert_named_ref(
                 start.as_ref().map(ObRef::body),
                 &path,
                 body,
                 ty,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
-                probe_mode,
+                crate::svc::capture::PreviousMode::from_raw(probe_mode),
             )
         };
         drop(start);
         match inserted {
-            Ok(pair) => pair,
+            Ok(existing) => existing,
             Err(st) => {
                 if crate::kd::trace_miss() {
                     crate::kd::print(format_args!(
@@ -2507,20 +2600,22 @@ pub unsafe extern "C" fn ObInsertObject(
             }
         }
     };
+    let (target, existed) = match &existing_ref {
+        Some(existing) => (existing.body, true),
+        None => (body, false),
+    };
 
     // Enforce SD / OBJ_EXCLUSIVE access check when `OBJ_OPENIF` opened an
-    // existing object, and resolve generic rights for newly created handles (OB-1).
+    // existing object, and resolve generic rights for newly created handles.
     let granted = if existed {
         let force_check = (attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0;
-        // SAFETY: `target` is live (referenced by `insert_named_as`).
+        // SAFETY: `target` is live and name-pinned by `existing_ref`.
         match unsafe { super::check_access(target, desired_access, probe_mode, force_check) } {
             Ok(g) => g,
             Err(st) => {
-                // SAFETY: drop temporary lookup reference on `existing` and creator ref on `body`.
-                unsafe {
-                    dereference(target);
-                    dereference(body);
-                }
+                drop(existing_ref);
+                // SAFETY: consume creator's reference on `body`.
+                unsafe { dereference(body) };
                 return st;
             }
         }
@@ -2529,7 +2624,7 @@ pub unsafe extern "C" fn ObInsertObject(
     };
 
     for _ in 0..object_pointer_bias {
-        // SAFETY: `target` is live (held by `body` or `insert_named` ref).
+        // SAFETY: `target` is live (held by `body` or `existing_ref`).
         unsafe { reference(target) };
     }
     if !new_object.is_null() {
@@ -2538,7 +2633,7 @@ pub unsafe extern "C" fn ObInsertObject(
     }
     if !handle.is_null() {
         let kernel_handle = super::handle::is_kernel_handle_open(probe_mode, attributes);
-        // SAFETY: `target` is live.
+        // SAFETY: `target` is live (and name-pinned while `existing_ref` is held).
         let opened = unsafe {
             super::handle::open_with(
                 target,
@@ -2565,17 +2660,15 @@ pub unsafe extern "C" fn ObInsertObject(
                     unsafe { new_object.write_unaligned(core::ptr::null_mut()) };
                 }
                 if existed {
-                    // SAFETY: drop temporary lookup reference on `existing`.
-                    unsafe { dereference(target) };
+                    drop(existing_ref);
                 } else if !path.is_empty() {
-                    // Undo namespace publication of the newly inserted object and
-                    // release the namespace's reference if it was still linked (OB-1).
+                    // Undo namespace publication of the newly inserted object;
+                    // `ob::remove` releases the directory and namespace-owned
+                    // references itself.
                     // SAFETY: `body` is still referenced by the creator until below.
                     unsafe {
                         set_permanent(body, false);
-                        if super::remove(body) {
-                            dereference(body);
-                        }
+                        super::remove(body);
                     }
                 }
                 // SAFETY: consume creator's reference on failure.
@@ -2584,10 +2677,7 @@ pub unsafe extern "C" fn ObInsertObject(
             }
         }
     }
-    if existed {
-        // SAFETY: drop temporary lookup reference on `existing`.
-        unsafe { dereference(target) };
-    }
+    drop(existing_ref);
     // SAFETY: always consume creator's reference on `object`.
     unsafe { dereference(body) };
     if existed {
@@ -2632,7 +2722,7 @@ fn next_to_free(body: *mut u8) -> *mut *mut u8 {
 
 /// Whether `DEFERRED_WORK` is currently queued (prevents double-queueing while
 /// allowing a worker to re-queue immediately after popping one item so a
-/// blocking delete never stalls subsequent deferred objects, OB-8).
+/// blocking delete never stalls subsequent deferred objects).
 static DEFERRED_QUEUED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Static DPC used by [`defer`] when the final reference drops while holding a
@@ -2648,6 +2738,95 @@ unsafe impl Sync for DeferredDpc {}
 
 static DEFERRED_DPC: DeferredDpc = DeferredDpc(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
 
+/// Intrusive lock-free MPSC stack head for deferred namespace delete checks
+/// when a lookup-pinned [`ObRef`] drops at `>= DISPATCH_LEVEL`, under a
+/// spinlock, or while holding a passive lock at or above `PassiveRank::Namespace`.
+///
+/// Each named object carries its own `NameCheckLink` immediately before
+/// `OBJECT_HEADER_NAME_INFO` and is gated by `NAME_CHECK_QUEUED` so at most
+/// one entry per object is linked at a time (unbounded capacity, zero drops,
+/// zero allocation). `DEFERRED_QUEUED` serializes the pop section in
+/// [`delete_deferred`] (single consumer), eliminating pop-side ABA.
+static DEFERRED_NAME_HEAD: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Pointer to a named object's intrusive `NameCheckLink::next` slot.
+///
+/// # Safety
+/// `info` is a non-null `OBJECT_HEADER_NAME_INFO` allocated by `allocate()`.
+#[inline]
+unsafe fn next_name_check(info: *mut OBJECT_HEADER_NAME_INFO) -> *mut *mut u8 {
+    // SAFETY: `NameCheckLink` sits immediately before `OBJECT_HEADER_NAME_INFO`.
+    unsafe { &raw mut (*info.cast::<NameCheckLink>().sub(1)).next }
+}
+
+fn has_deferred_work() -> bool {
+    !DEFERRED.load(Ordering::SeqCst).is_null()
+        || !DEFERRED_NAME_HEAD.load(Ordering::SeqCst).is_null()
+}
+
+/// Schedule `DEFERRED_WORK` (directly if at `<= DISPATCH_LEVEL` with no ranked
+/// spinlocks held, or via `DEFERRED_DPC` otherwise).
+///
+/// # Safety
+/// No Band 4 (`HIGH_LEVEL`, rank >= `DpcQueue`) lock is held.
+unsafe fn schedule_deferred_work() {
+    if crate::ke::spinlock::held_depth() > 0 || irql::current() > irql::DISPATCH_LEVEL {
+        if !DEFERRED_QUEUED.load(Ordering::SeqCst) {
+            // SAFETY: `DEFERRED_DPC` was initialized in `init`; queueing an
+            // already-queued DPC is a safe no-op.
+            unsafe {
+                crate::ke::dpc::KeInsertQueueDpc(
+                    DEFERRED_DPC.0.get().cast(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                );
+            }
+        }
+    } else if !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
+        // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`, so the static work
+        // item is not currently on any queue.
+        unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
+    }
+}
+
+/// Defer a namespace delete check for `body` to `DEFERRED_WORK` at
+/// `PASSIVE_LEVEL` with no locks held.
+///
+/// # Safety
+/// `body` is a live referenced OB object; no Band 4 (`HIGH_LEVEL`, rank >=
+/// `DpcQueue`) lock is held.
+pub(super) unsafe fn defer_name_check(body: *mut u8) {
+    // SAFETY: `body` is live and referenced by the caller; `NAME_CHECK_QUEUED`
+    // guarantees exclusive ownership of `NameCheckLink::next` until the worker
+    // pops `body` and clears the bit. No Band 4 spinlock is held per contract.
+    unsafe {
+        let info = name_info(body);
+        if info.is_null() {
+            return;
+        }
+        let word = core::sync::atomic::AtomicU32::from_ptr(&raw mut (*info).Reserved);
+        if (word.fetch_or(NAME_CHECK_QUEUED, Ordering::AcqRel) & NAME_CHECK_QUEUED) != 0 {
+            return;
+        }
+        reference(body);
+        let link = next_name_check(info);
+        let mut head = DEFERRED_NAME_HEAD.load(Ordering::Acquire);
+        loop {
+            link.write(head);
+            match DEFERRED_NAME_HEAD.compare_exchange_weak(
+                head,
+                body,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(now) => head = now,
+            }
+        }
+        schedule_deferred_work();
+    }
+}
+
 /// DPC trampoline for [`defer`]: runs at `DISPATCH_LEVEL` with `held_depth() == 0`
 /// and queues `DEFERRED_WORK` if any deferred objects remain unclaimed.
 ///
@@ -2659,7 +2838,7 @@ unsafe extern "C" fn deferred_dpc_cb(
     _: *mut c_void,
     _: *mut c_void,
 ) {
-    if !DEFERRED.load(Ordering::SeqCst).is_null() && !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
+    if has_deferred_work() && !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
         // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`.
         unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
     }
@@ -2688,33 +2867,18 @@ unsafe fn defer(body: *mut u8) {
             Err(now) => head = now,
         }
     }
-    if crate::ke::spinlock::held_depth() > 0 || irql::current() > irql::DISPATCH_LEVEL {
-        if !DEFERRED_QUEUED.load(Ordering::SeqCst) {
-            // SAFETY: `DEFERRED_DPC` was initialized in `init`; queueing an
-            // already-queued DPC is a safe no-op.
-            unsafe {
-                crate::ke::dpc::KeInsertQueueDpc(
-                    DEFERRED_DPC.0.get().cast(),
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                );
-            }
-        }
-    } else if !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
-        // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`, so the static work
-        // item is not currently on any queue.
-        unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
-    }
+    // SAFETY: per caller contract.
+    unsafe { schedule_deferred_work() };
 }
 
-/// Pop one deferred object from `DEFERRED`, re-queue `DEFERRED_WORK` if more
-/// objects remain so other critical workers can process them concurrently
-/// (OB-8), and delete the popped object.
+/// Pop one deferred object from `DEFERRED` (and one deferred namespace delete
+/// check if queued), re-queue `DEFERRED_WORK` if more items remain so other
+/// critical workers can process them concurrently, and execute the popped work.
 ///
 /// # Safety
 /// Called as a work routine.
 unsafe extern "C" fn delete_deferred(_: *mut c_void) {
-    // Pop a single item from the lock-free stack.
+    // Pop a single item from the lock-free delete stack.
     let body = loop {
         let head = DEFERRED.load(Ordering::SeqCst);
         if head.is_null() {
@@ -2730,12 +2894,44 @@ unsafe extern "C" fn delete_deferred(_: *mut c_void) {
             break head;
         }
     };
+    // Pop a single item from the intrusive deferred name-check stack.
+    let name_body = loop {
+        let head = DEFERRED_NAME_HEAD.load(Ordering::SeqCst);
+        if head.is_null() {
+            break core::ptr::null_mut();
+        }
+        // SAFETY: `head` carries a counted reference from `defer_name_check`
+        // and `DEFERRED_QUEUED` serializes consumers while popping.
+        let next = unsafe { next_name_check(name_info(head)).read() };
+        if DEFERRED_NAME_HEAD
+            .compare_exchange_weak(head, next, Ordering::SeqCst, Ordering::Acquire)
+            .is_ok()
+        {
+            break head;
+        }
+    };
     // `ex::work` already unlinked `DEFERRED_WORK` before invoking us; mark it
-    // available and re-queue immediately if more deferred objects remain.
+    // available and re-queue immediately if more deferred items remain.
     DEFERRED_QUEUED.store(false, Ordering::SeqCst);
-    if !DEFERRED.load(Ordering::SeqCst).is_null() && !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
+    if has_deferred_work() && !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
         // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`.
         unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
+    }
+    if !name_body.is_null() {
+        // Clear `NAME_CHECK_QUEUED` before running the check so a concurrent
+        // unpin can safely re-enqueue `name_body` if needed; we no longer touch
+        // `NameCheckLink::next` after popping above.
+        // SAFETY: `name_body` carries a counted reference from `defer_name_check`,
+        // and we are at `PASSIVE_LEVEL` with no locks held.
+        unsafe {
+            let info = name_info(name_body);
+            if !info.is_null() {
+                core::sync::atomic::AtomicU32::from_ptr(&raw mut (*info).Reserved)
+                    .fetch_and(!NAME_CHECK_QUEUED, Ordering::SeqCst);
+            }
+            super::check_deferred_name_delete_inline(name_body);
+            dereference(name_body);
+        }
     }
     if !body.is_null() {
         // SAFETY: `body` was popped exclusively by this worker and has no refs.
@@ -2758,7 +2954,7 @@ pub unsafe fn dereference(body: *mut u8) -> i64 {
     let left = unsafe { pointer_count(body) }.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
         // SAFETY: nothing refers to the object any more. Defer deletion when:
-        // - holding any ranked NK spin lock (KE-6: delete() takes Pool,
+        // - holding any ranked NK spin lock (delete takes Pool,
         //   ObjectHeader, Descriptors, and type-specific locks),
         // - running above DISPATCH_LEVEL (delete() takes DISPATCH_LEVEL locks),
         // - or a passive-delete type drops above PASSIVE_LEVEL or while
@@ -2863,7 +3059,16 @@ impl<T> Opaque<T> {
 /// dropped, however the holder leaves, unless [`ObRef::into_raw`] or
 /// [`ObRef::into_typed_raw`] hands it on first (to a handle, a driver, a
 /// table that keeps it).
-pub struct ObRef<T = Untyped>(*mut u8, core::marker::PhantomData<*const T>);
+///
+/// When created by a namespace lookup (`new_name_pinned`), also carries a
+/// lookup pin in `OBJECT_HEADER_NAME_INFO.Reserved` that prevents a
+/// concurrent last-handle close from stripping a temporary object's name
+/// before the caller opens its handle.
+pub struct ObRef<T = Untyped> {
+    body: *mut u8,
+    name_pin: bool,
+    _marker: core::marker::PhantomData<*const T>,
+}
 
 // SAFETY: `ObRef<Untyped>` owns an atomic OB reference count; the body is only
 // reachable via `downcast` (which verifies `T::TYPE`) or `unsafe` raw access,
@@ -2918,7 +3123,11 @@ impl ObRef {
     /// `body` is a live object from [`create`] and the caller owns one
     /// of its references, which this now owns.
     pub unsafe fn adopt(body: *mut u8) -> Self {
-        Self(body, core::marker::PhantomData)
+        Self {
+            body,
+            name_pin: false,
+            _marker: core::marker::PhantomData,
+        }
     }
 
     /// Take a new reference to `body`.
@@ -2928,7 +3137,30 @@ impl ObRef {
     pub unsafe fn new(body: *mut u8) -> Self {
         // SAFETY: per the contract.
         unsafe { reference(body) };
-        Self(body, core::marker::PhantomData)
+        Self {
+            body,
+            name_pin: false,
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    /// Take a new reference to `body` and pin its namespace entry against
+    /// concurrent temporary-name deletion until this `ObRef` is consumed or
+    /// dropped. Caller must hold `NAMESPACE` read or write lock.
+    ///
+    /// # Safety
+    /// As [`reference`], with `NAMESPACE` held.
+    pub(super) unsafe fn new_name_pinned(body: *mut u8) -> Self {
+        // SAFETY: `body` is a live named object held under `NAMESPACE`.
+        let name_pin = unsafe {
+            reference(body);
+            name_pin_op(body, NamePinOp::Pin)
+        };
+        Self {
+            body,
+            name_pin,
+            _marker: core::marker::PhantomData,
+        }
     }
 
     /// Take a new reference to `body` only if its pointer count is still
@@ -2945,7 +3177,13 @@ impl ObRef {
                 return None;
             }
             match count.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Some(Self(body, core::marker::PhantomData)),
+                Ok(_) => {
+                    return Some(Self {
+                        body,
+                        name_pin: false,
+                        _marker: core::marker::PhantomData,
+                    });
+                }
                 Err(next) => cur = next,
             }
         }
@@ -2953,26 +3191,31 @@ impl ObRef {
 
     /// The object's body.
     pub fn body(&self) -> *mut u8 {
-        self.0
+        self.body
     }
 
     /// The object's body, as the structure it is.
     pub fn cast<T>(&self) -> *mut T {
-        self.0.cast()
+        self.body.cast()
     }
 
     /// Whether the object is of the type `ty`.
     pub fn is(&self, ty: &ObjectType) -> bool {
         // SAFETY: the reference this owns keeps the object, and its
         // header, alive.
-        core::ptr::eq(unsafe { type_of(self.0) }, ty)
+        core::ptr::eq(unsafe { type_of(self.body) }, ty)
     }
 
     /// Recover the body type by checking the object header's [`ObjectType`]
     /// once. Returns `Err(self)` unchanged if the header does not match.
     pub fn downcast<T: TypedBody>(self) -> Result<ObRef<T>, ObRef> {
         if self.is(T::TYPE) {
-            Ok(ObRef(self.into_raw(), core::marker::PhantomData))
+            let this = core::mem::ManuallyDrop::new(self);
+            Ok(ObRef {
+                body: this.body,
+                name_pin: this.name_pin,
+                _marker: core::marker::PhantomData,
+            })
         } else {
             Err(self)
         }
@@ -2980,7 +3223,7 @@ impl ObRef {
 
     /// Hand the reference on: it is the caller's to give up.
     pub fn into_raw(self) -> *mut u8 {
-        core::mem::ManuallyDrop::new(self).0
+        self.take_raw_body()
     }
 }
 
@@ -2991,7 +3234,11 @@ impl<T: TypedBody> ObRef<T> {
     /// `body` is a live object of `T::TYPE` from [`create`] and the caller
     /// owns one of its references, which this now owns.
     pub unsafe fn adopt_typed(body: *mut T) -> Self {
-        Self(body.cast(), core::marker::PhantomData)
+        Self {
+            body: body.cast(),
+            name_pin: false,
+            _marker: core::marker::PhantomData,
+        }
     }
 
     /// Take a new pointer reference to a typed object.
@@ -2999,9 +3246,13 @@ impl<T: TypedBody> ObRef<T> {
     /// # Safety
     /// `body` is a live object of `T::TYPE` whose pointer count is non-zero.
     pub unsafe fn new_typed(body: *mut T) -> Self {
-        // SAFETY: per the contract.
+        // SAFETY: `body` is a live `T::TYPE` object with non-zero pointer count.
         unsafe { reference(body.cast()) };
-        Self(body.cast(), core::marker::PhantomData)
+        Self {
+            body: body.cast(),
+            name_pin: false,
+            _marker: core::marker::PhantomData,
+        }
     }
 
     /// Try to take a new pointer reference to a typed object without
@@ -3010,39 +3261,62 @@ impl<T: TypedBody> ObRef<T> {
     /// # Safety
     /// `body` points to an object of `T::TYPE` whose memory has not yet been freed.
     pub unsafe fn try_new_typed(body: *mut T) -> Option<Self> {
-        // SAFETY: per the contract.
+        // SAFETY: `body` is a live/unfreed `T::TYPE` allocation.
         let untyped = unsafe { ObRef::try_new(body.cast()) }?;
-        Some(ObRef(untyped.into_raw(), core::marker::PhantomData))
+        Some(ObRef {
+            body: untyped.into_raw(),
+            name_pin: false,
+            _marker: core::marker::PhantomData,
+        })
     }
 
     /// Raw typed pointer to the object's body.
     #[inline(always)]
     pub fn as_ptr(&self) -> *mut T {
-        self.0.cast()
+        self.body.cast()
     }
 
     /// Hand the owned reference on as a typed raw pointer.
     #[inline(always)]
     pub fn into_typed_raw(self) -> *mut T {
-        core::mem::ManuallyDrop::new(self).0.cast()
+        self.take_raw_body().cast()
     }
 
     /// Erase the body type while preserving the owned reference.
     #[inline(always)]
     pub fn into_untyped(self) -> ObRef {
-        ObRef(
-            core::mem::ManuallyDrop::new(self).0,
-            core::marker::PhantomData,
-        )
+        let this = core::mem::ManuallyDrop::new(self);
+        ObRef {
+            body: this.body,
+            name_pin: this.name_pin,
+            _marker: core::marker::PhantomData,
+        }
     }
 }
 
 impl<T> ObRef<T> {
+    fn take_raw_body(self) -> *mut u8 {
+        let this = core::mem::ManuallyDrop::new(self);
+        if this.name_pin {
+            // SAFETY: `this.body` is kept alive by the reference being handed out.
+            unsafe {
+                if name_pin_op(this.body, NamePinOp::Unpin) {
+                    super::check_deferred_name_delete(this.body);
+                }
+            }
+        }
+        this.body
+    }
+
     /// Increment the object's reference count and return another owned handle.
     pub fn clone_ref(&self) -> Self {
         // SAFETY: `self` owns a live reference, so `pointer_count >= 1`.
-        unsafe { reference(self.0) };
-        Self(self.0, core::marker::PhantomData)
+        unsafe { reference(self.body) };
+        Self {
+            body: self.body,
+            name_pin: false,
+            _marker: core::marker::PhantomData,
+        }
     }
 }
 
@@ -3054,17 +3328,19 @@ impl<T> Clone for ObRef<T> {
 
 impl<T: SafeBody> ObRef<T> {
     /// Lock-free verification that `ptr` is a live OB-allocated object of type
-    /// `T::TYPE`, returning `&'a T` (`IO-10`). Returns `None` if null, unaligned,
+    /// `T::TYPE`, returning `&'a T`. Returns `None` if null, unaligned,
     /// freed, or of a different object type.
     ///
     /// # Safety
     /// The caller must hold a reference keeping the object alive for `'a`.
     pub unsafe fn borrow_verified<'a>(ptr: *const T) -> Option<&'a T> {
-        // SAFETY: per the contract; `verified_block_of_type` checks alignment,
-        // direct-map RAM, and the authenticated OB header tag before dereferencing.
-        unsafe { verified_block_of_type(ptr.cast_mut().cast(), T::TYPE)? };
-        // SAFETY: verified live `T::TYPE` body with `T: SafeBody`, alive for `'a`.
-        Some(unsafe { &*ptr })
+        // SAFETY: caller holds a reference keeping `ptr` alive for `'a`;
+        // `verified_block_of_type` checks alignment, direct-map RAM, and the
+        // authenticated OB header tag before dereferencing.
+        unsafe {
+            verified_block_of_type(ptr.cast_mut().cast(), T::TYPE)?;
+            Some(&*ptr)
+        }
     }
 }
 
@@ -3076,14 +3352,21 @@ impl<T: SafeBody> core::ops::Deref for ObRef<T> {
         // SAFETY: `ObRef<T>` is only constructed for live `T::TYPE` objects;
         // `SafeBody` guarantees a live, initialized, `Sync` `T` at the body
         // for the lifetime of this reference.
-        unsafe { &*self.0.cast::<T>() }
+        unsafe { &*self.body.cast::<T>() }
     }
 }
 
 impl<T> Drop for ObRef<T> {
     fn drop(&mut self) {
-        // SAFETY: the reference this owns.
-        unsafe { dereference(self.0) };
+        // SAFETY: the reference this owns; release any lookup pin before
+        // dropping the pointer reference so `check_deferred_name_delete`
+        // operates on a live referenced object.
+        unsafe {
+            if self.name_pin && name_pin_op(self.body, NamePinOp::Unpin) {
+                super::check_deferred_name_delete(self.body);
+            }
+            dereference(self.body);
+        }
     }
 }
 
@@ -3104,11 +3387,11 @@ unsafe fn free_uninitialized(body: *mut u8) {
 }
 
 /// Typed static descriptor binding an [`ObjectType`] directly to its
-/// [`SafeBody`] type `T` (`OB-11`).
+/// [`SafeBody`] type `T`.
 ///
 /// Registering through `Kind<T>::register` automatically installs
 /// [`drop_body::<T>`] when no custom delete procedure is provided and marks the
-/// type NK-private so `ObCreateObject` refuses foreign allocations (`OB-8`).
+/// type NK-private so `ObCreateObject` refuses foreign allocations.
 pub struct Kind<T: SafeBody> {
     ty: &'static ObjectType,
     _body: core::marker::PhantomData<fn() -> T>,
@@ -3142,7 +3425,7 @@ impl<T: SafeBody> Kind<T> {
 }
 
 /// Allocate an unnamed `T::TYPE` object and initialize its body in place via
-/// `init` BEFORE publishing an [`ObRef<T>`] (`OB-7`).
+/// `init` BEFORE publishing an [`ObRef<T>`].
 ///
 /// If `init` returns `Err(e)`, the raw OB block is freed without invoking
 /// `DeleteProcedure` on the uninitialized/partially-initialized storage.
@@ -3176,7 +3459,7 @@ pub unsafe fn create_typed_with<T: SafeBody, E>(
     }
 }
 
-/// Like [`create_typed_with`], for a named `T::TYPE` object (`OB-7`).
+/// Like [`create_typed_with`], for a named `T::TYPE` object.
 ///
 /// # Safety
 /// When `init(slot)` returns `Ok(())`, `slot` must point to a valid, fully
@@ -3502,7 +3785,7 @@ mod embedded_tests {
                 unsafe { dereference(body) };
             }
         }
-        // OB-8: `ObCreateObject` must refuse NK-private `SafeBody` types.
+        // `ObCreateObject` must refuse NK-private `SafeBody` types.
         let mut rejected: *mut c_void = core::ptr::null_mut();
         // SAFETY: valid static `TOKEN_TYPE` and stack output pointer.
         let create_priv = unsafe {

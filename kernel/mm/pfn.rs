@@ -314,7 +314,7 @@ pub unsafe fn unpin_frame(pfn: u64) {
 }
 
 /// Mark a prototype frame `MODIFIED` in the PFN database (no-op for private frames),
-/// relisting any `Standby` frame onto `Modified` so `PfnDb` invariants hold (`MEM-2`).
+/// relisting any `Standby` frame onto `Modified` so `PfnDb` invariants hold.
 pub fn mark_modified_if_prototype(pfn: u64) {
     let kick_writer = {
         let mut guard = lock();

@@ -17,9 +17,10 @@ use crate::ob::{
     object::{self, ObRef},
 };
 use crate::svc::capture::{Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserVa};
+use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nk_ntabi::ke::{
     DISPATCHER_HEADER, KTIMER2, KWAIT_BLOCK, WAIT_BLOCK_ACTIVE, WAIT_BLOCK_INACTIVE,
 };
@@ -629,8 +630,8 @@ pub(crate) fn create_timer(
     {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    let (final_obj, existed) = if name.is_empty() {
-        (obj, false)
+    let inserted = if name.is_empty() {
+        crate::ob::Inserted::Created(obj)
     } else {
         crate::ob::insert_named_typed(
             start.as_ref(),
@@ -642,10 +643,15 @@ pub(crate) fn create_timer(
         )?
     };
     drop(start);
+    let (final_obj, granted, existed) = inserted.authorize_or_resolve(
+        desired_access,
+        rq,
+        (attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
+    )?;
     let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
     let opened = handle::open_typed(
         &final_obj,
-        desired_access,
+        granted,
         Attributes {
             inherit: (attributes & OBJ_INHERIT) != 0,
             protect_from_close: false,
@@ -798,7 +804,7 @@ pub(crate) fn set_timer_ex<'s>(
         )
     };
     let prev_field = crate::nested_out!(TimerSetCoalescableInfo, previous_state: *mut u8);
-    info.nested_user_out(prev_field, rq)
+    info.nested_user_out(prev_field)
         .write_opt(u8::from(prev != 0))?;
     Ok(STATUS_SUCCESS)
 }
@@ -820,6 +826,81 @@ pub(crate) fn cancel_timer(
 
 // ---- WorkerFactory (`WORKER_FACTORY_TYPE`) --------------------------------
 
+/// Lifecycle phase of a thread spawned by a `WorkerFactory`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerPhase {
+    /// Spawned by the factory; has not yet called `NtWorkerFactoryWorkerReady`
+    /// or entered `NtWaitForWorkViaWorkerFactory`.
+    Starting,
+    /// Running user work (ready and not currently blocked in wait).
+    Active,
+    /// Currently blocked inside `NtWaitForWorkViaWorkerFactory`.
+    Waiting,
+}
+
+/// Live worker thread owned by a `WorkerFactory`.
+struct WorkerMember {
+    thread_addr: usize,
+    phase: WorkerPhase,
+}
+
+/// Synchronized state machine of a `WorkerFactory`, protected by
+/// `Rank::WorkerFactory (49)` (outer to `IoCompletion (52)`).
+struct WorkerFactoryState {
+    timeout: i64,
+    min_threads: u32,
+    max_threads: u32,
+    /// In-flight `ps::user::create_thread` calls reserved against `max_threads`
+    /// before the spawned `Thread` pointer is registered in `workers`.
+    spawning: u32,
+    /// Live worker threads owned by this factory, removed only on thread exit
+    /// (`on_thread_exit`) or factory teardown (`wf_deleted`).
+    workers: Vec<WorkerMember>,
+    /// Non-member threads currently blocked inside `NtWaitForWorkViaWorkerFactory`.
+    external_waiters: u32,
+    release_count: u32,
+    pending_workers: u32,
+    binding_count: u32,
+    shutdown: bool,
+    paused: bool,
+    create_queued: bool,
+    last_thread_creation_status: NTSTATUS,
+}
+
+impl WorkerFactoryState {
+    fn total_workers(&self) -> u32 {
+        (self.workers.len() as u32).saturating_add(self.spawning)
+    }
+
+    fn starting_workers(&self) -> u32 {
+        let starting = self
+            .workers
+            .iter()
+            .filter(|w| w.phase == WorkerPhase::Starting)
+            .count() as u32;
+        self.spawning.saturating_add(starting)
+    }
+
+    fn waiting_workers(&self) -> u32 {
+        let member_waiting = self
+            .workers
+            .iter()
+            .filter(|w| w.phase == WorkerPhase::Waiting)
+            .count() as u32;
+        member_waiting.saturating_add(self.external_waiters)
+    }
+
+    fn member_mut(&mut self, thread_addr: usize) -> Option<&mut WorkerMember> {
+        self.workers
+            .iter_mut()
+            .find(|w| w.thread_addr == thread_addr)
+    }
+}
+
+/// Sentinel stored in `Thread::worker_factory` once `on_thread_exit` has run
+/// so a concurrent `spawn_reserved_worker` sees the thread already exited.
+const WF_THREAD_EXITED: *mut c_void = core::ptr::without_provenance_mut(1);
+
 /// Body of a `WORKER_FACTORY_TYPE` object.
 pub struct WorkerFactory {
     iocp: ObRef<completion::IoCompletion>,
@@ -828,21 +909,17 @@ pub struct WorkerFactory {
     start_param: u64,
     stack_reserve: u64,
     stack_commit: u64,
-    timeout: AtomicI64,
-    min_threads: AtomicU32,
-    max_threads: AtomicU32,
-    total_workers: AtomicU32,
-    ready_workers: AtomicU32,
-    waiting_workers: AtomicU32,
-    starting_workers: AtomicU32,
-    release_count: AtomicU32,
-    pending_workers: AtomicU32,
-    binding_count: AtomicU32,
-    shutdown: AtomicBool,
-    paused: AtomicBool,
-    create_queued: AtomicBool,
+    state: SpinLock<WorkerFactoryState>,
     wake: object::Opaque<nk_ntabi::ke::KEVENT>,
     create_work: object::Opaque<nk_ntabi::ex::WORK_QUEUE_ITEM>,
+}
+
+impl WorkerFactory {
+    /// Signal the factory's synchronization wake event outside `self.state`.
+    fn signal_wake(&self) {
+        // SAFETY: `self.wake` is an initialized `KEVENT` inside a live `WorkerFactory`.
+        unsafe { crate::ke::wait::KeSetEvent(self.wake.as_ptr(), 0, 0) };
+    }
 }
 
 // SAFETY: `WORKER_FACTORY_TYPE` bodies are `WorkerFactory` initialized before publication.
@@ -851,7 +928,7 @@ unsafe impl object::TypedBody for WorkerFactory {
 }
 
 // SAFETY: `WorkerFactory` stores all interior-mutable FFI fields in `Opaque<T>`
-// and uses atomics / immutable values for all remaining fields, so
+// and synchronizes all mutable state behind `SpinLock<WorkerFactoryState>`, so
 // `&WorkerFactory` is sound across all live references.
 unsafe impl object::SafeBody for WorkerFactory {}
 
@@ -871,40 +948,112 @@ pub unsafe extern "C" fn wf_deleted(body: *mut c_void) {
 /// Maximum worker threads a single `WorkerFactory` may spawn.
 const MAX_WORKER_FACTORY_THREADS: u32 = 128;
 
-/// Ensure at least `target` worker threads have been spawned for `wf`.
-fn ensure_workers(wf: &WorkerFactory, target: u32) {
-    let limit = wf
-        .max_threads
-        .load(Ordering::Acquire)
-        .clamp(1, MAX_WORKER_FACTORY_THREADS);
-    let desired = target.min(limit);
-    while wf.total_workers.load(Ordering::Acquire) < desired {
-        if wf.shutdown.load(Ordering::Acquire) {
-            break;
+/// Spawn one worker thread for which `st.spawning` was already reserved under
+/// `wf.state`. Always releases the `st.spawning` reservation before returning.
+fn spawn_reserved_worker(wf: &ObRef<WorkerFactory>) -> bool {
+    // SAFETY: `wf.process` is a live user `EPROCESS`.
+    let spawned = unsafe {
+        crate::ps::user::create_thread(
+            wf.process.as_ptr(),
+            wf.start_routine,
+            wf.start_param,
+            wf.stack_reserve,
+            wf.stack_commit,
+            false,
+            true, // start suspended until membership is recorded
+            None,
+        )
+    };
+    match spawned {
+        Ok(th_ref) => {
+            let th_ptr = th_ref.as_ptr();
+            let th_addr = th_ptr.addr();
+            let pushed = {
+                let mut st = wf.state.lock();
+                st.spawning = st.spawning.saturating_sub(1);
+                if st.workers.try_reserve(1).is_ok() {
+                    st.workers.push(WorkerMember {
+                        thread_addr: th_addr,
+                        phase: WorkerPhase::Starting,
+                    });
+                    st.last_thread_creation_status = STATUS_SUCCESS;
+                    true
+                } else {
+                    st.last_thread_creation_status = STATUS_INSUFFICIENT_RESOURCES;
+                    false
+                }
+            };
+            let registered = if pushed {
+                let raw_wf = wf.clone().into_typed_raw().cast::<c_void>();
+                // SAFETY: `th_ref` keeps `th_ptr` alive; pairs with the
+                // `swap(WF_THREAD_EXITED)` in `on_thread_exit`. If CAS fails,
+                // `raw_wf` was never published and is adopted back and dropped.
+                let attached = unsafe {
+                    let ok = (*th_ptr)
+                        .worker_factory()
+                        .compare_exchange(
+                            core::ptr::null_mut(),
+                            raw_wf,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok();
+                    if !ok {
+                        drop(ObRef::<WorkerFactory>::adopt_typed(raw_wf.cast()));
+                    }
+                    ok
+                };
+                if !attached {
+                    let mut st = wf.state.lock();
+                    if let Some(pos) = st.workers.iter().position(|w| w.thread_addr == th_addr) {
+                        st.workers.swap_remove(pos);
+                    }
+                }
+                attached
+            } else {
+                false
+            };
+            // SAFETY: `th_ref` is a live thread created suspended above; if
+            // registration could not complete, mark it terminating before resume.
+            unsafe {
+                if !registered {
+                    crate::ke::thread::request_terminate(th_ptr, STATUS_INSUFFICIENT_RESOURCES);
+                }
+                let _ = crate::ke::thread::resume_thread(th_ptr);
+            }
+            registered
         }
-        let prev = wf.total_workers.fetch_add(1, Ordering::AcqRel);
-        if prev >= desired {
-            wf.total_workers.fetch_sub(1, Ordering::AcqRel);
-            break;
+        Err(err_st) => {
+            let mut st = wf.state.lock();
+            st.spawning = st.spawning.saturating_sub(1);
+            st.last_thread_creation_status = err_st;
+            false
         }
-        wf.starting_workers.fetch_add(1, Ordering::AcqRel);
-        // SAFETY: `wf.process` is a live user `EPROCESS`.
-        let spawned = unsafe {
-            crate::ps::user::create_thread(
-                wf.process.as_ptr(),
-                wf.start_routine,
-                wf.start_param,
-                wf.stack_reserve,
-                wf.stack_commit,
-                false,
-                false,
-            )
+    }
+}
+
+/// Ensure at least `target` worker threads exist (or are spawning) for `wf`.
+fn ensure_workers(wf: &ObRef<WorkerFactory>, target: u32) {
+    loop {
+        let reserved = {
+            let mut st = wf.state.lock();
+            if st.shutdown {
+                false
+            } else {
+                let limit = st.max_threads.clamp(1, MAX_WORKER_FACTORY_THREADS);
+                let desired = target.min(limit);
+                if st.total_workers() < desired {
+                    st.spawning += 1;
+                    true
+                } else {
+                    false
+                }
+            }
         };
-        if spawned.is_err() {
-            let _ = wf
-                .starting_workers
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
-            wf.total_workers.fetch_sub(1, Ordering::AcqRel);
+        if !reserved {
+            break;
+        }
+        if !spawn_reserved_worker(wf) {
             break;
         }
     }
@@ -912,24 +1061,55 @@ fn ensure_workers(wf: &WorkerFactory, target: u32) {
 
 /// Spawn a replacement worker thread when work remains queued (IOCP packets or
 /// pending worker releases) and no worker is waiting or currently starting.
-fn maybe_spawn_worker_for_backlog(wf: &WorkerFactory) {
-    if wf.shutdown.load(Ordering::Acquire) || wf.paused.load(Ordering::Acquire) {
-        return;
+fn maybe_spawn_worker_for_backlog(wf: &ObRef<WorkerFactory>) {
+    let reserved = {
+        let mut st = wf.state.lock();
+        if st.shutdown || st.paused || st.waiting_workers() > 0 || st.starting_workers() > 0 {
+            false
+        } else {
+            let has_work = st.release_count > 0 || wf.iocp.depth() > 0;
+            let limit = st.max_threads.clamp(1, MAX_WORKER_FACTORY_THREADS);
+            if has_work && st.total_workers() < limit {
+                st.spawning += 1;
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if reserved {
+        let _ = spawn_reserved_worker(wf);
     }
-    if wf.waiting_workers.load(Ordering::Acquire) > 0
-        || wf.starting_workers.load(Ordering::Acquire) > 0
+}
+
+/// Called from `ps::user::notify_thread_exit` when any user-mode thread exits.
+/// Marks the thread exited in its `worker_factory` slot and, if it belonged to
+/// a `WorkerFactory`, removes its membership and spawns a replacement if work
+/// is queued and no other worker is waiting or starting.
+///
+/// # Safety
+/// `thread` is the exiting running `Thread`.
+pub unsafe fn on_thread_exit(thread: *mut crate::ke::thread::Thread) {
+    // SAFETY: `thread` is the running thread; pairs with `compare_exchange` in
+    // `spawn_reserved_worker`, and any non-null non-sentinel value was produced
+    // by `ObRef::<WorkerFactory>::into_typed_raw()` and claimed exclusively here.
+    let wf_ref = unsafe {
+        let prev = (*thread)
+            .worker_factory()
+            .swap(WF_THREAD_EXITED, Ordering::AcqRel);
+        if prev.is_null() || prev == WF_THREAD_EXITED {
+            return;
+        }
+        ObRef::<WorkerFactory>::adopt_typed(prev.cast::<WorkerFactory>())
+    };
+    let th_addr = thread.addr();
     {
-        return;
+        let mut st = wf_ref.state.lock();
+        if let Some(pos) = st.workers.iter().position(|w| w.thread_addr == th_addr) {
+            st.workers.swap_remove(pos);
+        }
     }
-    let has_work = wf.iocp.depth() > 0 || wf.release_count.load(Ordering::Acquire) > 0;
-    if !has_work {
-        return;
-    }
-    let cur = wf.total_workers.load(Ordering::Acquire);
-    let max = wf.max_threads.load(Ordering::Acquire).max(1);
-    if cur < max {
-        ensure_workers(wf, cur.saturating_add(1));
-    }
+    maybe_spawn_worker_for_backlog(&wf_ref);
 }
 
 /// `PASSIVE_LEVEL` work item that spawns a worker thread for a `WorkerFactory`
@@ -937,32 +1117,32 @@ fn maybe_spawn_worker_for_backlog(wf: &WorkerFactory) {
 ///
 /// # Safety
 /// `param` is a live `WORKER_FACTORY_TYPE` body pointer transferred via
-/// [`ObRef::into_raw`] in [`on_iocp_packet`].
+/// [`ObRef::into_typed_raw`] in [`on_iocp_packet`].
 unsafe extern "C" fn wf_deferred_create(param: *mut c_void) {
     // SAFETY: per the contract; adopts the reference queued by `on_iocp_packet`.
     let wf_ref = unsafe { ObRef::<WorkerFactory>::adopt_typed(param.cast::<WorkerFactory>()) };
-    let wf: &WorkerFactory = &wf_ref;
-    let spawn_if_needed = || {
-        if wf.shutdown.load(Ordering::Acquire) || wf.paused.load(Ordering::Acquire) {
-            return;
+    let reserved = {
+        let mut st = wf_ref.state.lock();
+        // `ExQueueWorkItem` has already dequeued `wf.create_work` before
+        // invoking this routine; clear `create_queued` under `wf.state` before
+        // checking `iocp.depth()` so no concurrent `DISPATCH_LEVEL` arrival can
+        // be lost between clearing the flag and inspecting the queue.
+        st.create_queued = false;
+        if st.shutdown || st.paused || st.waiting_workers() > 0 || st.starting_workers() > 0 {
+            false
+        } else {
+            let limit = st.max_threads.clamp(1, MAX_WORKER_FACTORY_THREADS);
+            if wf_ref.iocp.depth() > 0 && st.total_workers() < limit {
+                st.spawning += 1;
+                true
+            } else {
+                false
+            }
         }
-        if wf.waiting_workers.load(Ordering::Acquire) > 0
-            || wf.starting_workers.load(Ordering::Acquire) > 0
-        {
-            return;
-        }
-        if wf.iocp.depth() == 0 {
-            return;
-        }
-        let cur = wf.total_workers.load(Ordering::Acquire);
-        ensure_workers(wf, cur.saturating_add(1));
     };
-    spawn_if_needed();
-    // Release `create_queued` AFTER `ensure_workers` finishes (closing the
-    // `create_work` reuse / double-spawn race), then re-check once so no
-    // packet posted concurrently is missed.
-    wf.create_queued.store(false, Ordering::Release);
-    spawn_if_needed();
+    if reserved {
+        let _ = spawn_reserved_worker(&wf_ref);
+    }
 }
 
 /// Called by [`completion::post`] when a packet is posted to an `IoCompletion`
@@ -970,37 +1150,50 @@ unsafe extern "C" fn wf_deferred_create(param: *mut c_void) {
 /// currently waiting or starting, spawns one (directly at `PASSIVE_LEVEL`, or
 /// via `ExQueueWorkItem` when called at `DISPATCH_LEVEL`).
 pub fn on_iocp_packet(wf_ref: ObRef<WorkerFactory>) {
-    let wf: &WorkerFactory = &wf_ref;
-    if wf.shutdown.load(Ordering::Acquire) || wf.paused.load(Ordering::Acquire) {
-        return;
+    enum Action {
+        None,
+        SpawnNow,
+        QueueWork,
     }
-    if wf.waiting_workers.load(Ordering::Acquire) > 0
-        || wf.starting_workers.load(Ordering::Acquire) > 0
-    {
-        return;
-    }
-    let cur = wf.total_workers.load(Ordering::Acquire);
-    let max = wf.max_threads.load(Ordering::Acquire).max(1);
-    if cur >= max {
-        return;
-    }
-    if wf.create_queued.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    if crate::ke::kspin::KeGetCurrentIrql() == 0 {
-        wf.create_queued.store(false, Ordering::Release);
-        ensure_workers(wf, cur.saturating_add(1));
-    } else {
-        let item = wf.create_work.as_ptr();
-        let raw = wf_ref.into_typed_raw();
-        // SAFETY: `create_queued` flipped `false -> true`, granting exclusive
-        // access to `wf.create_work`; `wf_deferred_create` adopts `raw`.
-        unsafe {
-            (*item).List.Flink = core::ptr::null_mut();
-            (*item).List.Blink = core::ptr::null_mut();
-            (*item).WorkerRoutine = Some(wf_deferred_create);
-            (*item).Parameter = raw.cast();
-            crate::ex::work::ExQueueWorkItem(item, 0 /* CriticalWorkQueue */);
+    // Sample caller IRQL before taking `wf_ref.state`, which raises to `DISPATCH_LEVEL`.
+    let at_passive = crate::ke::kspin::KeGetCurrentIrql() == 0;
+    let action = {
+        let mut st = wf_ref.state.lock();
+        let limit = st.max_threads.clamp(1, MAX_WORKER_FACTORY_THREADS);
+        if st.shutdown
+            || st.paused
+            || st.waiting_workers() > 0
+            || st.starting_workers() > 0
+            || st.total_workers() >= limit
+            || st.create_queued
+        {
+            Action::None
+        } else if at_passive {
+            st.spawning += 1;
+            Action::SpawnNow
+        } else {
+            st.create_queued = true;
+            Action::QueueWork
+        }
+    };
+    match action {
+        Action::None => {}
+        Action::SpawnNow => {
+            let _ = spawn_reserved_worker(&wf_ref);
+        }
+        Action::QueueWork => {
+            let item = wf_ref.create_work.as_ptr();
+            let raw = wf_ref.into_typed_raw();
+            // SAFETY: `create_queued` flipped `false -> true` under `wf.state`,
+            // granting exclusive access to `wf.create_work`; `wf_deferred_create`
+            // adopts `raw`.
+            unsafe {
+                (*item).List.Flink = core::ptr::null_mut();
+                (*item).List.Blink = core::ptr::null_mut();
+                (*item).WorkerRoutine = Some(wf_deferred_create);
+                (*item).Parameter = raw.cast();
+                crate::ex::work::ExQueueWorkItem(item, 0 /* CriticalWorkQueue */);
+            }
         }
     }
 }
@@ -1034,6 +1227,8 @@ pub(crate) fn create_worker_factory(
         nk_ntabi::user::PROCESS_CREATE_THREAD,
         hmode,
     )?;
+    // SAFETY: `KEVENT` and `WORK_QUEUE_ITEM` are plain C structs initialized below.
+    let (wake_zero, work_zero) = unsafe { (core::mem::zeroed(), core::mem::zeroed()) };
     let Some(held) = object::create_typed(WorkerFactory {
         iocp,
         process,
@@ -1041,27 +1236,30 @@ pub(crate) fn create_worker_factory(
         start_param: start_param.addr() as u64,
         stack_reserve: stack_reserve as u64,
         stack_commit: stack_commit as u64,
-        timeout: AtomicI64::new(-300_000_000), // 30s default idle timeout
-        min_threads: AtomicU32::new(0),
-        max_threads: AtomicU32::new(if max_thread_count == 0 {
-            64
-        } else {
-            max_thread_count.min(MAX_WORKER_FACTORY_THREADS)
-        }),
-        total_workers: AtomicU32::new(0),
-        ready_workers: AtomicU32::new(0),
-        waiting_workers: AtomicU32::new(0),
-        starting_workers: AtomicU32::new(0),
-        release_count: AtomicU32::new(0),
-        pending_workers: AtomicU32::new(0),
-        binding_count: AtomicU32::new(0),
-        shutdown: AtomicBool::new(false),
-        paused: AtomicBool::new(false),
-        create_queued: AtomicBool::new(false),
-        // SAFETY: `KEVENT` and `WORK_QUEUE_ITEM` are plain C structs initialized below.
-        wake: object::Opaque::new(unsafe { core::mem::zeroed() }),
-        // SAFETY: plain C struct initialized on first queue.
-        create_work: object::Opaque::new(unsafe { core::mem::zeroed() }),
+        state: SpinLock::new(
+            Rank::WorkerFactory,
+            WorkerFactoryState {
+                timeout: -300_000_000, // 30s default idle timeout
+                min_threads: 0,
+                max_threads: if max_thread_count == 0 {
+                    64
+                } else {
+                    max_thread_count.clamp(1, MAX_WORKER_FACTORY_THREADS)
+                },
+                spawning: 0,
+                workers: Vec::new(),
+                external_waiters: 0,
+                release_count: 0,
+                pending_workers: 0,
+                binding_count: 0,
+                shutdown: false,
+                paused: false,
+                create_queued: false,
+                last_thread_creation_status: STATUS_SUCCESS,
+            },
+        ),
+        wake: object::Opaque::new(wake_zero),
+        create_work: object::Opaque::new(work_zero),
     }) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
@@ -1183,34 +1381,37 @@ pub(crate) fn query_information_worker_factory(
     let wf: &WorkerFactory = &held;
     // SAFETY: `wf.process` is a live `EPROCESS`.
     let pid = unsafe { crate::ps::process::PsGetProcessId(wf.process.as_ptr()) };
-    let info = WorkerFactoryBasicInformation {
-        timeout: wf.timeout.load(Ordering::Acquire),
-        retry_timeout: 0,
-        idle_timeout: wf.timeout.load(Ordering::Acquire),
-        paused: u8::from(wf.paused.load(Ordering::Acquire)),
-        timer_set: 0,
-        queued_to_ex_worker: 0,
-        may_create: 1,
-        create_in_progress: 0,
-        inserted_into_queue: 0,
-        shutdown: u8::from(wf.shutdown.load(Ordering::Acquire)),
-        _pad0: 0,
-        binding_count: wf.binding_count.load(Ordering::Acquire),
-        thread_minimum: wf.min_threads.load(Ordering::Acquire),
-        thread_maximum: wf.max_threads.load(Ordering::Acquire),
-        pending_worker_count: wf.pending_workers.load(Ordering::Acquire),
-        waiting_worker_count: wf.waiting_workers.load(Ordering::Acquire),
-        total_worker_count: wf.total_workers.load(Ordering::Acquire),
-        release_count: wf.release_count.load(Ordering::Acquire),
-        _pad_align: 0,
-        infinite_wait_goal: 0,
-        start_routine: core::ptr::with_exposed_provenance_mut(wf.start_routine as usize),
-        start_parameter: core::ptr::with_exposed_provenance_mut(wf.start_param as usize),
-        process_id: pid,
-        stack_reserve: wf.stack_reserve as usize,
-        stack_commit: wf.stack_commit as usize,
-        last_thread_creation_status: STATUS_SUCCESS,
-        _pad1: 0,
+    let info = {
+        let st = wf.state.lock();
+        WorkerFactoryBasicInformation {
+            timeout: st.timeout,
+            retry_timeout: 0,
+            idle_timeout: st.timeout,
+            paused: u8::from(st.paused),
+            timer_set: 0,
+            queued_to_ex_worker: u8::from(st.create_queued),
+            may_create: u8::from(!st.shutdown && !st.paused),
+            create_in_progress: u8::from(st.spawning > 0),
+            inserted_into_queue: 0,
+            shutdown: u8::from(st.shutdown),
+            _pad0: 0,
+            binding_count: st.binding_count,
+            thread_minimum: st.min_threads,
+            thread_maximum: st.max_threads,
+            pending_worker_count: st.pending_workers,
+            waiting_worker_count: st.waiting_workers(),
+            total_worker_count: st.total_workers(),
+            release_count: st.release_count,
+            _pad_align: 0,
+            infinite_wait_goal: 0,
+            start_routine: core::ptr::with_exposed_provenance_mut(wf.start_routine as usize),
+            start_parameter: core::ptr::with_exposed_provenance_mut(wf.start_param as usize),
+            process_id: pid,
+            stack_reserve: wf.stack_reserve as usize,
+            stack_commit: wf.stack_commit as usize,
+            last_thread_creation_status: st.last_thread_creation_status,
+            _pad1: 0,
+        }
     };
     information.write(info)?;
     Ok(STATUS_SUCCESS)
@@ -1232,14 +1433,13 @@ pub(crate) fn set_information_worker_factory(
     const WF_PAUSED: u32 = 6;
     const WF_ADJUST_THREAD_GOAL: u32 = 8;
     let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0002, rq.handle_mode())?;
-    let wf: &WorkerFactory = &held;
     match class {
         WF_TIMEOUT | WF_IDLE_TIMEOUT => {
             if length < 8 {
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let v = information.read::<i64>()?;
-            wf.timeout.store(v, Ordering::Release);
+            held.state.lock().timeout = v;
             Ok(STATUS_SUCCESS)
         }
         WF_THREAD_MINIMUM => {
@@ -1247,9 +1447,8 @@ pub(crate) fn set_information_worker_factory(
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let v = information.read::<u32>()?;
-            wf.min_threads
-                .store(v.min(MAX_WORKER_FACTORY_THREADS), Ordering::Release);
-            ensure_workers(wf, v);
+            held.state.lock().min_threads = v.min(MAX_WORKER_FACTORY_THREADS);
+            ensure_workers(&held, v);
             Ok(STATUS_SUCCESS)
         }
         WF_THREAD_MAXIMUM => {
@@ -1257,8 +1456,7 @@ pub(crate) fn set_information_worker_factory(
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let v = information.read::<u32>()?;
-            wf.max_threads
-                .store(v.clamp(1, MAX_WORKER_FACTORY_THREADS), Ordering::Release);
+            held.state.lock().max_threads = v.clamp(1, MAX_WORKER_FACTORY_THREADS);
             Ok(STATUS_SUCCESS)
         }
         WF_PAUSED => {
@@ -1266,9 +1464,9 @@ pub(crate) fn set_information_worker_factory(
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let v = information.read::<u8>()?;
-            wf.paused.store(v != 0, Ordering::Release);
+            held.state.lock().paused = v != 0;
             if v == 0 {
-                maybe_spawn_worker_for_backlog(wf);
+                maybe_spawn_worker_for_backlog(&held);
             }
             Ok(STATUS_SUCCESS)
         }
@@ -1277,9 +1475,9 @@ pub(crate) fn set_information_worker_factory(
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let v = information.read::<u32>()?;
-            wf.binding_count.store(v, Ordering::Release);
+            held.state.lock().binding_count = v;
             if v > 0 {
-                ensure_workers(wf, 1);
+                ensure_workers(&held, 1);
             }
             Ok(STATUS_SUCCESS)
         }
@@ -1289,7 +1487,7 @@ pub(crate) fn set_information_worker_factory(
             }
             let v = information.read::<u32>()?;
             if v > 0 {
-                ensure_workers(wf, v);
+                ensure_workers(&held, v);
             }
             Ok(STATUS_SUCCESS)
         }
@@ -1308,15 +1506,27 @@ pub(crate) fn release_worker_factory_worker(
     wf_handle: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0001, rq.handle_mode())?;
-    let wf: &WorkerFactory = &held;
-    let pending = wf.release_count.fetch_add(1, Ordering::AcqRel) + 1;
-    // SAFETY: `wf.wake` is an initialized `KEVENT`.
-    unsafe { crate::ke::wait::KeSetEvent(wf.wake.as_ptr(), 0, 0) };
-    if wf.waiting_workers.load(Ordering::Acquire) < pending
-        && wf.starting_workers.load(Ordering::Acquire) == 0
-    {
-        let cur = wf.total_workers.load(Ordering::Acquire);
-        ensure_workers(wf, cur.saturating_add(1));
+    let spawn_reserved = {
+        let mut st = held.state.lock();
+        if st.shutdown {
+            return Ok(STATUS_SUCCESS);
+        }
+        st.release_count = st.release_count.saturating_add(1);
+        let limit = st.max_threads.clamp(1, MAX_WORKER_FACTORY_THREADS);
+        if !st.paused
+            && st.waiting_workers() < st.release_count
+            && st.starting_workers() == 0
+            && st.total_workers() < limit
+        {
+            st.spawning += 1;
+            true
+        } else {
+            false
+        }
+    };
+    held.signal_wake();
+    if spawn_reserved {
+        let _ = spawn_reserved_worker(&held);
     }
     Ok(STATUS_SUCCESS)
 }
@@ -1327,10 +1537,13 @@ pub(crate) fn worker_factory_worker_ready(
     wf_handle: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0004, rq.handle_mode())?;
-    held.ready_workers.fetch_add(1, Ordering::AcqRel);
-    let _ = held
-        .starting_workers
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
+    let me = crate::ke::thread::current().addr();
+    let mut st = held.state.lock();
+    if let Some(member) = st.member_mut(me)
+        && member.phase == WorkerPhase::Starting
+    {
+        member.phase = WorkerPhase::Active;
+    }
     Ok(STATUS_SUCCESS)
 }
 
@@ -1396,9 +1609,21 @@ pub(crate) fn wait_for_work_via_worker_factory(
     }
     let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0004, rq.handle_mode())?;
     let wf: &WorkerFactory = &held;
+    let me = crate::ke::thread::current().addr();
     let capped = (count as usize).min(64);
     let mut entries = [FileIoCompletionInformation::ZERO; 64];
-    let timeout = wf.timeout.load(Ordering::Acquire);
+    let timeout = {
+        let mut st = wf.state.lock();
+        // A newly spawned worker reaching `NtWaitForWorkViaWorkerFactory` is
+        // now running (even if it did not call `NtWorkerFactoryWorkerReady`
+        // first or immediately dequeues a packet without sleeping).
+        if let Some(member) = st.member_mut(me)
+            && member.phase == WorkerPhase::Starting
+        {
+            member.phase = WorkerPhase::Active;
+        }
+        st.timeout
+    };
     let deadline =
         (timeout != 0).then(|| nk_ke::wait::deadline(timeout, crate::ke::time::system_time()));
     let objs = [
@@ -1407,45 +1632,66 @@ pub(crate) fn wait_for_work_via_worker_factory(
     ];
     let mut blocks = core::mem::MaybeUninit::<[nk_ntabi::ke::KWAIT_BLOCK; 2]>::zeroed();
     loop {
-        if wf.shutdown.load(Ordering::Acquire) {
-            // SAFETY: chain-wake any other sleeping workers on shutdown.
-            unsafe { crate::ke::wait::KeSetEvent(wf.wake.as_ptr(), 0, 0) };
-            let _ = wf
-                .total_workers
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
-            // `ntdll!TppWorkerThread` exits cleanly on `STATUS_ABANDONED_WAIT_0`
-            // (0x80) and `STATUS_TIMEOUT` (0x102), whereas any unrecognized error
-            // status causes it to loop and call `NtWaitForWorkViaWorkerFactory` again.
-            return Ok(STATUS_ABANDONED_WAIT_0);
-        }
         let popped = wf.iocp.try_pop(&mut entries[..capped]);
         if popped > 0 {
-            maybe_spawn_worker_for_backlog(wf);
+            maybe_spawn_worker_for_backlog(&held);
             let src = FileIoCompletionInformation::as_bytes_slice(&entries[..popped]);
             mini_packets.copy_from_slice(src)?;
             packets_returned.write(popped as u32)?;
             return Ok(STATUS_SUCCESS);
         }
-        if wf
-            .release_count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1))
-            .is_ok()
-        {
-            if wf.release_count.load(Ordering::Acquire) > 0 {
-                // SAFETY: more releases remain; wake another worker too.
-                unsafe { crate::ke::wait::KeSetEvent(wf.wake.as_ptr(), 0, 0) };
-            }
-            maybe_spawn_worker_for_backlog(wf);
-            // `ntdll!TppWorkerThread` indexes `mini_packets[packets_returned - 1]`
-            // unconditionally on `STATUS_SUCCESS` and treats `KeyContext == NULL`
-            // as a worker-release wake to drain the user-mode pool queue.
-            mini_packets.write(FileIoCompletionInformation::ZERO)?;
-            packets_returned.write(1u32)?;
-            return Ok(STATUS_SUCCESS);
+
+        enum Step {
+            Shutdown,
+            Release { wake_more: bool },
+            RetryPop,
+            Wait { is_member: bool },
         }
-        wf.waiting_workers.fetch_add(1, Ordering::AcqRel);
+        let step = {
+            let mut st = wf.state.lock();
+            if st.shutdown {
+                Step::Shutdown
+            } else if st.release_count > 0 {
+                st.release_count -= 1;
+                Step::Release {
+                    wake_more: st.release_count > 0,
+                }
+            } else if wf.iocp.depth() > 0 {
+                Step::RetryPop
+            } else if let Some(member) = st.member_mut(me) {
+                member.phase = WorkerPhase::Waiting;
+                Step::Wait { is_member: true }
+            } else {
+                st.external_waiters += 1;
+                Step::Wait { is_member: false }
+            }
+        };
+        let is_member = match step {
+            Step::Shutdown => {
+                wf.signal_wake();
+                // `ntdll!TppWorkerThread` exits cleanly on `STATUS_ABANDONED_WAIT_0`
+                // (0x80) and `STATUS_TIMEOUT` (0x102), whereas any unrecognized error
+                // status causes it to loop and call `NtWaitForWorkViaWorkerFactory` again.
+                return Ok(STATUS_ABANDONED_WAIT_0);
+            }
+            Step::Release { wake_more } => {
+                if wake_more {
+                    wf.signal_wake();
+                }
+                maybe_spawn_worker_for_backlog(&held);
+                // `ntdll!TppWorkerThread` indexes `mini_packets[packets_returned - 1]`
+                // unconditionally on `STATUS_SUCCESS` and treats `KeyContext == NULL`
+                // as a worker-release wake to drain the user-mode pool queue.
+                mini_packets.write(FileIoCompletionInformation::ZERO)?;
+                packets_returned.write(1u32)?;
+                return Ok(STATUS_SUCCESS);
+            }
+            Step::RetryPop => continue,
+            Step::Wait { is_member } => is_member,
+        };
+
         // SAFETY: `objs` are live dispatcher headers; `blocks` has 2 slots.
-        let st = unsafe {
+        let st_wait = unsafe {
             crate::ke::wait::wait_objects(
                 &objs,
                 false,
@@ -1454,17 +1700,32 @@ pub(crate) fn wait_for_work_via_worker_factory(
                 Some(mode),
             )
         };
-        wf.waiting_workers.fetch_sub(1, Ordering::AcqRel);
-        if st == STATUS_TIMEOUT as u32
-            || st == STATUS_ALERTED as u32
-            || st == STATUS_USER_APC as u32
-        {
-            if st == STATUS_TIMEOUT as u32 {
-                let _ = wf
-                    .total_workers
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
+
+        // Transition out of `Waiting` and re-check for work atomically under
+        // `wf.state` so a packet or release arriving while `waiting_workers > 0`
+        // can never be stranded when the last worker times out.
+        let return_early = {
+            let mut st = wf.state.lock();
+            if is_member {
+                if let Some(member) = st.member_mut(me) {
+                    member.phase = WorkerPhase::Active;
+                }
+            } else {
+                st.external_waiters = st.external_waiters.saturating_sub(1);
             }
-            return Ok(st as NTSTATUS);
+            if st_wait == STATUS_TIMEOUT as u32 {
+                // Re-check shutdown, release tokens, and IOCP depth under
+                // `wf.state` before deciding to exit on timeout.
+                !(st.shutdown || st.release_count > 0 || wf.iocp.depth() > 0)
+            } else {
+                st_wait == STATUS_ALERTED as u32 || st_wait == STATUS_USER_APC as u32
+            }
+        };
+        if return_early {
+            if st_wait == STATUS_ALERTED as u32 || st_wait == STATUS_USER_APC as u32 {
+                maybe_spawn_worker_for_backlog(&held);
+            }
+            return Ok(st_wait as NTSTATUS);
         }
     }
 }
@@ -1476,9 +1737,8 @@ pub(crate) fn shutdown_worker_factory(
     pending_worker_count: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let (held, _) = handle::reference_typed::<WorkerFactory>(wf_handle, 0x0010, rq.handle_mode())?;
-    held.shutdown.store(true, Ordering::Release);
-    // SAFETY: `held.wake` is an initialized `KEVENT`.
-    unsafe { crate::ke::wait::KeSetEvent(held.wake.as_ptr(), 0, 0) };
+    held.state.lock().shutdown = true;
+    held.signal_wake();
     pending_worker_count.write_opt(0u32)?;
     Ok(STATUS_SUCCESS)
 }

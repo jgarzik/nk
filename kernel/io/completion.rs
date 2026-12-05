@@ -387,19 +387,24 @@ pub(crate) fn create_io_completion(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
 
-    let (target_ref, existed) = if !name.is_empty() {
+    let inserted = if !name.is_empty() {
         let start = ob::resolve_namespace_root(root, false, mode)?;
         let permanent = (attrs & OBJ_PERMANENT) != 0;
         let open_if = (attrs & OBJ_OPENIF) != 0;
         ob::insert_named_typed(start.as_ref(), &name, held, permanent, open_if, mode)?
     } else {
-        (held, false)
+        ob::Inserted::Created(held)
     };
 
+    let (target_ref, granted, existed) = inserted.authorize_or_resolve(
+        desired_access,
+        rq,
+        (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
+    )?;
     let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     let h = handle::open_typed(
         &target_ref,
-        desired_access,
+        granted,
         Attributes {
             inherit: (attrs & OBJ_INHERIT) != 0,
             protect_from_close: false,
@@ -597,7 +602,7 @@ pub unsafe extern "C" fn IoSetIoCompletion(
     if io_completion.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; `borrow_verified` validates `IO_COMPLETION_TYPE` (`IO-10`).
+    // SAFETY: per the contract; `borrow_verified` validates `IO_COMPLETION_TYPE`.
     let Some(iocp) = (unsafe { object::ObRef::<IoCompletion>::borrow_verified(io_completion) })
     else {
         crate::kd::bugcheck(format_args!(
@@ -630,7 +635,7 @@ pub unsafe extern "C" fn IoSetIoCompletionEx(
     if io_completion.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; `borrow_verified` validates `IO_COMPLETION_TYPE` (`IO-10`).
+    // SAFETY: per the contract; `borrow_verified` validates `IO_COMPLETION_TYPE`.
     let Some(iocp) = (unsafe { object::ObRef::<IoCompletion>::borrow_verified(io_completion) })
     else {
         crate::kd::bugcheck(format_args!(

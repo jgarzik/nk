@@ -7,9 +7,9 @@ use super::msg::{capture_port_message, capture_port_message_for_write, write_por
 use super::{
     AlpcPort, AlpcSection, KernelMessage, KernelReplyOutcome, MAX_PORT_SECTIONS, PORT_ALL_ACCESS,
     PORT_CONNECT, ReadyWake, STATE, WaiterEvent, alloc_port_object, alpc_err,
-    capture_current_sender, current_ids, open_port_handle, ref_port, release_handle_transfer,
-    release_handle_transfers, remove_delivered_sender, remove_delivered_sender_if_owned,
-    rollback_port,
+    capture_current_sender, current_ids, open_port_handle, port_max_message_total, ref_port,
+    release_handle_transfer, release_handle_transfers, remove_delivered_sender,
+    remove_delivered_sender_if_owned, rollback_port,
 };
 use crate::io::completion;
 use crate::ob::object::ObRef;
@@ -101,7 +101,7 @@ pub(super) fn create_port_with_params(
     }
     bind_port_body(port_id, &obj);
 
-    let (target_ref, existed) = if !name.is_empty() {
+    let inserted = if !name.is_empty() {
         match ob::insert_named_typed(
             start.as_ref(),
             &name,
@@ -123,15 +123,14 @@ pub(super) fn create_port_with_params(
             }
         }
     } else {
-        (obj, false)
+        ob::Inserted::Created(obj)
     };
 
-    let granted = if existed {
-        let force = (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0;
-        ob::check_access_typed(&target_ref, PORT_ALL_ACCESS, mode, force)?
-    } else {
-        PORT_ALL_ACCESS
-    };
+    let (target_ref, granted, existed) = inserted.authorize_or_resolve(
+        PORT_ALL_ACCESS,
+        rq,
+        (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
+    )?;
     let h = open_port_handle(rq, &target_ref, granted, attrs)?;
     if let Err(st) = port_handle.write(h) {
         let _ = handle::close_for(h.as_u64(), rq.handle_mode());
@@ -159,8 +158,19 @@ pub(crate) fn alpc_create_port(
     create_port_with_params(rq, port_handle, oa, flags, max_len)
 }
 
+/// Server identity verification requested by a connecting ALPC/LPC client.
+pub(super) enum ServerIdentityCheck {
+    None,
+    /// Exact user SID match (`RequiredServerSid` in `NtAlpcConnectPort` /
+    /// `NtSecureConnectPort`).
+    Sid(Vec<u8>),
+    /// Access check of the server's creator token against the client's
+    /// `ServerSecurityRequirements` SD (`NtAlpcConnectPortEx`).
+    SecurityDescriptor(crate::se::Copies),
+}
+
 /// Parameters for [`connect_core`], shared between `NtAlpcConnectPort(Ex)` and
-/// legacy `NtConnectPort` (`ARCH-5`).
+/// legacy `NtConnectPort`.
 pub(super) struct ConnectRequest<'a> {
     pub(super) root: *mut c_void,
     pub(super) name: &'a [u16],
@@ -179,6 +189,8 @@ pub(super) struct ConnectRequest<'a> {
     /// newly created client port (so it is owned and reclaimed with the client
     /// port and never leaked on `conn_id`).
     pub(super) client_section: Option<(ObRef, u64, usize)>,
+    /// Optional server identity check (`RequiredServerSid` or `ServerSecurityRequirements`).
+    pub(super) server_check: ServerIdentityCheck,
 }
 
 /// Result of [`connect_core`] once the client port is created (and waited on
@@ -219,11 +231,12 @@ pub(super) fn connect_core(
         conn_cb_id,
         mut view_tx,
         client_section,
+        server_check,
     } = req;
     if name.is_empty() {
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
-    // Connecting requires `PORT_CONNECT` (`SEC-2`).
+    // Connecting requires `PORT_CONNECT`.
     let (conn_obj, _) =
         match ob::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, mode) {
             Ok(found) => found,
@@ -238,13 +251,26 @@ pub(super) fn connect_core(
                 return Err(st);
             }
         };
+    match &server_check {
+        ServerIdentityCheck::None => {}
+        ServerIdentityCheck::Sid(req_sid) => {
+            if conn_obj.owner_sid() != req_sid.as_slice() {
+                return Err(nk_ntabi::status::STATUS_SERVER_SID_MISMATCH);
+            }
+        }
+        ServerIdentityCheck::SecurityDescriptor(sd) => {
+            if !conn_obj.satisfies_security_requirements(sd) {
+                return Err(nk_ntabi::status::STATUS_SERVER_SID_MISMATCH);
+            }
+        }
+    }
     let conn_id = conn_obj.id;
 
     let (pid, tid) = current_ids();
     let waiter = (!is_async).then(WaiterEvent::new);
     let mut waiter_slot = waiter.clone();
     let sender_snap = capture_current_sender();
-    // Clamp requested QoS impersonation level to caller's effective level (`SEC-1`).
+    // Clamp requested QoS impersonation level to caller's effective level.
     let eff_imp = qos_imp.min(3).min(sender_snap.effective_level);
     let mut sender_slot = Some(sender_snap);
     let mut pending_client_sec = client_section;
@@ -384,6 +410,7 @@ fn connect_port_common<'s>(
     oa_attrs: u32,
     port_attributes: UserIn<'s, ALPC_PORT_ATTRIBUTES>,
     flags: u32,
+    server_check: ServerIdentityCheck,
     connection_message: UserInOut<'s, PORT_MESSAGE>,
     buffer_length: UserInOut<'s, usize>,
     out_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
@@ -405,11 +432,16 @@ fn connect_port_common<'s>(
         None => (0u32, 0usize, nk_alpc::SECURITY_IMPERSONATION),
     };
     let timeout_val = timeout.read_opt()?;
-    let (conn_cb_id, conn_payload, conn_out_buf) = if connection_message.is_null() {
-        (0usize, Vec::new(), None)
+    let (conn_cb_id, conn_payload, conn_out_buf, conn_total_len) = if connection_message.is_null() {
+        (0usize, Vec::new(), None, 0usize)
     } else {
         let (h, p, out_buf) = capture_port_message_for_write(connection_message)?;
-        (h.ClientViewSizeOrCallbackId, p, Some(out_buf))
+        (
+            h.ClientViewSizeOrCallbackId,
+            p,
+            Some(out_buf),
+            usize::from(h.TotalLength),
+        )
     };
 
     // Resolve `conn_id` only if `out_message_attributes` is present so view
@@ -453,6 +485,7 @@ fn connect_port_common<'s>(
             conn_cb_id,
             view_tx,
             client_section: None,
+            server_check,
         },
     )?;
 
@@ -469,10 +502,7 @@ fn connect_port_common<'s>(
             return Err(st);
         }
         if let Some(mut out_buf) = conn_out_buf {
-            let _ = out_buf.write_at(
-                core::mem::offset_of!(PORT_MESSAGE, MessageId),
-                connected.msg_id.0,
-            );
+            let _ = out_buf.write_message_id(connected.msg_id.0);
         }
         if let Some(rw) = connected.async_wake {
             rw.fire();
@@ -502,12 +532,9 @@ fn connect_port_common<'s>(
                 extra_handles: Vec::new(),
                 sender: None,
             };
-            if let Some(out_buf) = conn_out_buf {
-                let (ptr, _) = out_buf.into_raw_parts()?;
-                // SAFETY: `out_buf` originated from `connection_message: UserInOut<'s, PORT_MESSAGE>`;
-                // `write_port_message` validates `buffer_length` before writing header + payload.
-                let conn_out = unsafe { UserOut::<PORT_MESSAGE>::new(ptr.cast(), rq) };
-                write_port_message(conn_out, buffer_length, &reply_msg)?;
+            if let Some(conn_out) = conn_out_buf {
+                let fallback_cap = port_max_message_total(connected.client_id).min(conn_total_len);
+                write_port_message(conn_out, buffer_length, fallback_cap, &reply_msg)?;
             }
             write_recv_attrs(rq, connected.client_id, in_message_attributes, &reply_msg)?;
             let h = open_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, oa_attrs)?;
@@ -518,9 +545,8 @@ fn connect_port_common<'s>(
             Ok(STATUS_SUCCESS)
         }
         Some(KernelReplyOutcome::Refused { payload }) => {
-            if let Some(out_buf) = conn_out_buf
+            if let Some(conn_out) = conn_out_buf
                 && !payload.is_empty()
-                && let Ok((ptr, _)) = out_buf.into_raw_parts()
             {
                 let msg = KernelMessage {
                     id: connected.msg_id,
@@ -541,9 +567,8 @@ fn connect_port_common<'s>(
                     extra_handles: Vec::new(),
                     sender: None,
                 };
-                // SAFETY: `out_buf` originated from `connection_message: UserInOut<'s, PORT_MESSAGE>`.
-                let conn_out = unsafe { UserOut::<PORT_MESSAGE>::new(ptr.cast(), rq) };
-                let _ = write_port_message(conn_out, buffer_length, &msg);
+                let fallback_cap = port_max_message_total(connected.client_id).min(conn_total_len);
+                let _ = write_port_message(conn_out, buffer_length, fallback_cap, &msg);
             }
             Err(STATUS_PORT_CONNECTION_REFUSED)
         }
@@ -561,7 +586,7 @@ pub(crate) fn alpc_connect_port<'s>(
     object_attributes: UserIn<'s, OBJECT_ATTRIBUTES>,
     port_attributes: UserIn<'s, ALPC_PORT_ATTRIBUTES>,
     flags: u32,
-    _required_server_sid: UserSelfDelimited<'s>,
+    required_server_sid: UserSelfDelimited<'s>,
     connection_message: UserInOut<'s, PORT_MESSAGE>,
     buffer_length: UserInOut<'s, usize>,
     out_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
@@ -573,6 +598,11 @@ pub(crate) fn alpc_connect_port<'s>(
         Some(o) => (o.root(), o.attributes()),
         None => (core::ptr::null_mut(), 0),
     };
+    let server_check = if required_server_sid.is_null() {
+        ServerIdentityCheck::None
+    } else {
+        ServerIdentityCheck::Sid(required_server_sid.capture_sid()?)
+    };
     connect_port_common(
         rq,
         port_handle,
@@ -581,6 +611,7 @@ pub(crate) fn alpc_connect_port<'s>(
         oa_attrs,
         port_attributes,
         flags,
+        server_check,
         connection_message,
         buffer_length,
         out_message_attributes,
@@ -598,7 +629,7 @@ pub(crate) fn alpc_connect_port_ex<'s>(
     client_port_oa: UserIn<'s, OBJECT_ATTRIBUTES>,
     port_attributes: UserIn<'s, ALPC_PORT_ATTRIBUTES>,
     flags: u32,
-    _server_security_requirements: UserSelfDelimited<'s>,
+    server_security_requirements: UserSelfDelimited<'s>,
     connection_message: UserInOut<'s, PORT_MESSAGE>,
     buffer_length: UserInOut<'s, usize>,
     out_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
@@ -612,6 +643,11 @@ pub(crate) fn alpc_connect_port_ex<'s>(
         Some(o) => o.attributes(),
         None => conn_oa.attributes(),
     };
+    let server_check = if server_security_requirements.is_null() {
+        ServerIdentityCheck::None
+    } else {
+        ServerIdentityCheck::SecurityDescriptor(server_security_requirements.capture_sd()?)
+    };
     let root = conn_oa.root();
     let name = conn_oa.into_name().unwrap_or_default();
     connect_port_common(
@@ -622,6 +658,7 @@ pub(crate) fn alpc_connect_port_ex<'s>(
         client_attrs,
         port_attributes,
         flags,
+        server_check,
         connection_message,
         buffer_length,
         out_message_attributes,
@@ -775,7 +812,7 @@ pub(crate) fn alpc_set_information(
             let (new_iocp_pair, mut new_iocp_ref) = if info.CompletionPort.is_null() {
                 (None, None)
             } else {
-                // Associating an IOCP posts completions into it (`SEC-5`).
+                // Associating an IOCP posts completions into it.
                 let (iocp_ref, _) = handle::reference_typed::<completion::IoCompletion>(
                     nk_ntabi::ob::Handle::from_raw(info.CompletionPort),
                     completion::IO_COMPLETION_MODIFY_STATE,

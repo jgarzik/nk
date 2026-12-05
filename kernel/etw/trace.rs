@@ -10,6 +10,7 @@ use crate::ob::object::{self, ObRef, TypeProcedures};
 use crate::svc::capture::{Requestor, UserInBuf, UserOut, UserOutBuf, UserVa};
 use alloc::collections::VecDeque;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -83,9 +84,15 @@ unsafe impl object::TypedBody for EtwRegObject {
 unsafe impl object::SafeBody for EtwRegObject {}
 
 /// Body of an `ETW_CONSUMER_TYPE` kernel object backing `RealTimeConnectHandle`.
-#[repr(C)]
 struct EtwConsumerObject {
     consumer_id: u64,
+    owner_pid: u64,
+    /// Shared per-consumer delivery gate (`false` = connected, `true` =
+    /// disconnected). Stored on both the OB object and `RealtimeConsumer` so
+    /// `handle_realtime_disconnect` and `delete_etw_consumer` always wait out
+    /// any in-flight `deliver_to_consumer` even if another path already
+    /// removed the consumer from `TRACE_STATE.consumers`.
+    delivery: Arc<PushLock<bool>>,
 }
 
 // SAFETY: `ETW_CONSUMER_TYPE` bodies are `EtwConsumerObject` initialized before publication.
@@ -93,7 +100,9 @@ unsafe impl object::TypedBody for EtwConsumerObject {
     const TYPE: &'static object::ObjectType = &object::ETW_CONSUMER_TYPE;
 }
 
-// SAFETY: `EtwConsumerObject` contains a single immutable `u64` written once at creation.
+// SAFETY: `EtwConsumerObject` holds an immutable `u64` and a `Sync`
+// `Arc<PushLock<bool>>` initialized once before publication and dropped in
+// `delete_etw_consumer` only after the last reference is gone.
 unsafe impl object::SafeBody for EtwConsumerObject {}
 
 #[allow(dead_code)]
@@ -102,6 +111,10 @@ struct RealtimeConsumer {
     pid: u64,
     logger_id: u16,
     process: ObRef<crate::ps::process::Process>,
+    /// Per-consumer delivery gate (`false` = connected, `true` = disconnected).
+    /// Held only during buffer delivery to *this* consumer so a stalling user
+    /// fault in one consumer never blocks unrelated deliveries or disconnects.
+    delivery: Arc<PushLock<bool>>,
     reserve_ptr: u64,
     reserve_size: u32,
     bitmap_ptr: u64,
@@ -112,6 +125,16 @@ struct RealtimeConsumer {
     disconnect_event: Option<ObRef<KEVENT>>,
     data_available_event: Option<ObRef<KEVENT>>,
     seq: u64,
+}
+
+impl RealtimeConsumer {
+    /// Mark this consumer disconnected and wait for any in-flight
+    /// [`deliver_to_consumer`] targeting it to complete. Must be called
+    /// outside `TRACE_STATE` after removing the consumer from `g.consumers`.
+    fn drain_and_disconnect(&self) {
+        let mut disconnected = self.delivery.lock();
+        *disconnected = true;
+    }
 }
 
 struct TraceSession {
@@ -219,10 +242,6 @@ static TRACE_STATE: PushLock<TraceState> = PushLock::ranked(
     crate::ex::pushlock::PassiveRank::EtwState,
     TraceState::new(),
 );
-/// Serializes cross-process real-time buffer allocation and delivery.
-/// Never acquired while holding `TRACE_STATE`.
-static DELIVERY_LOCK: PushLock<()> =
-    PushLock::ranked(crate::ex::pushlock::PassiveRank::EtwDelivery, ());
 static NEXT_CONSUMER_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_REG_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -246,10 +265,15 @@ unsafe extern "C" fn delete_etw_reg(obj: *mut c_void) {
 /// # Safety
 /// `obj` is a live `ETW_CONSUMER_TYPE` object body being deleted by the object manager.
 unsafe extern "C" fn delete_etw_consumer(obj: *mut c_void) {
-    // SAFETY: `obj` is a live `ETW_CONSUMER_TYPE` body being torn down.
-    let consumer_id = unsafe { (*obj.cast::<EtwConsumerObject>()).consumer_id };
+    // SAFETY: `obj` is a live `ETW_CONSUMER_TYPE` body whose last reference
+    // just dropped; move its fields out so `delivery` (`Arc<PushLock<bool>>`)
+    // is dropped cleanly after draining completes.
+    let EtwConsumerObject {
+        consumer_id,
+        owner_pid: _,
+        delivery,
+    } = unsafe { obj.cast::<EtwConsumerObject>().read() };
     let (removed, wake) = {
-        let _delivery_guard = DELIVERY_LOCK.lock();
         let mut g = TRACE_STATE.lock();
         if let Some(pos) = g
             .consumers
@@ -266,7 +290,14 @@ unsafe extern "C" fn delete_etw_consumer(obj: *mut c_void) {
             (None, None)
         }
     };
-    drop(removed);
+    if let Some(c) = removed {
+        c.drain_and_disconnect();
+        drop(c);
+    } else {
+        let mut disconnected = delivery.lock();
+        *disconnected = true;
+    }
+    drop(delivery);
     if let Some(ev) = wake {
         signal_events(alloc::vec![ev]);
     }
@@ -354,7 +385,7 @@ fn read_logger_string<'s>(
         in_bytes[rel..rel + byte_len].to_vec()
     } else {
         // SAFETY: `byte_len` and `buf_ptr` come from the single captured
-        // `in_bytes` snapshot at `us_off`; `UserMode` reads are probed (`SVC-4`).
+        // `in_bytes` snapshot at `us_off`; `UserMode` reads are probed.
         match unsafe { rq.nested_in_buf(core::ptr::with_exposed_provenance(buf_ptr), byte_len) }
             .capture_bytes(byte_len)
         {
@@ -403,15 +434,18 @@ fn fill_logger_info(session: &TraceSession, out_bytes: &mut [u8], out_base_addr:
         let need = byte_len + 2;
         let existing_ptr = usize::try_from(read_u64_le(dst, us_off + 8)).unwrap_or(0);
         let existing_max = read_u16_le(dst, us_off + 2) as usize;
-        let target_rel = if out_base_addr != 0
-            && existing_ptr >= out_base_addr + WMI_LOGGER_INFO_SIZE
+        let base_after_hdr = (out_base_addr != 0)
+            .then(|| out_base_addr.checked_add(WMI_LOGGER_INFO_SIZE))
+            .flatten();
+        let target_rel = if let Some(min_ptr) = base_after_hdr
+            && existing_ptr >= min_ptr
             && (existing_ptr - out_base_addr).saturating_add(need) <= dst.len()
             && (existing_max == 0 || existing_max >= need)
         {
             Some(existing_ptr - out_base_addr)
         } else if cur.saturating_add(need) <= dst.len() {
             let r = *cur;
-            *cur = (*cur + need + 7) & !7;
+            *cur = r.saturating_add(need).saturating_add(7) & !7;
             Some(r)
         } else {
             None
@@ -423,9 +457,9 @@ fn fill_logger_info(session: &TraceSession, out_bytes: &mut [u8], out_base_addr:
             write_u16_le(dst, rel + byte_len, 0);
             write_u16_le(dst, us_off, u16::try_from(byte_len).unwrap_or(u16::MAX));
             write_u16_le(dst, us_off + 2, u16::try_from(need).unwrap_or(u16::MAX));
-            write_u64_le(dst, us_off + 8, (out_base_addr + rel) as u64);
-            if rel + need > *cur {
-                *cur = rel + need;
+            write_u64_le(dst, us_off + 8, out_base_addr.wrapping_add(rel) as u64);
+            if rel.saturating_add(need) > *cur {
+                *cur = rel.saturating_add(need);
             }
         }
     };
@@ -437,7 +471,7 @@ fn fill_logger_info(session: &TraceSession, out_bytes: &mut [u8], out_base_addr:
 }
 
 /// Verify whether the calling thread is authorized to administer ETW trace
-/// sessions (`SEC-2`): `KernelMode`, `SeSystemProfilePrivilege`, `SeTcbPrivilege`,
+/// sessions: `KernelMode`, `SeSystemProfilePrivilege`, `SeTcbPrivilege`,
 /// `SYSTEM`, or `Administrators` membership.
 fn caller_can_control_etw(rq: &Requestor<'_>) -> bool {
     if !rq.is_user() {
@@ -532,10 +566,6 @@ fn handle_logger_control<'s>(
             (STATUS_WMI_INSTANCE_NOT_FOUND, 0)
         }
     } else {
-        // Hold `DELIVERY_LOCK` before `TRACE_STATE` on `ETW_STOP_LOGGER` so
-        // any in-flight `deliver_to_consumer` completes before consumer buffers
-        // are torn down (`PassiveRank::EtwDelivery < PassiveRank::EtwState`, SEC-2).
-        let _delivery_guard = (operation == ETW_STOP_LOGGER).then(|| DELIVERY_LOCK.lock());
         let mut g = TRACE_STATE.lock();
         match operation {
             ETW_START_LOGGER => {
@@ -650,7 +680,11 @@ fn handle_logger_control<'s>(
         }
     };
 
-    // Drop removed `RealtimeConsumer`s (and their `ObRef`s) outside `TRACE_STATE`.
+    // Wait for any in-flight delivery targeting each stopped consumer outside
+    // `TRACE_STATE` before dropping its references or signaling disconnect.
+    for c in &dropped_consumers {
+        c.drain_and_disconnect();
+    }
     drop(dropped_consumers);
     if !to_signal.is_empty() {
         signal_events(to_signal);
@@ -758,7 +792,15 @@ fn handle_realtime_connect(
     }
 
     let consumer_id = NEXT_CONSUMER_ID.fetch_add(1, Ordering::Relaxed);
-    let Some(obj_ref) = object::create_typed(EtwConsumerObject { consumer_id }) else {
+    let delivery = Arc::new(PushLock::ranked(
+        crate::ex::pushlock::PassiveRank::EtwDelivery,
+        false,
+    ));
+    let Some(obj_ref) = object::create_typed(EtwConsumerObject {
+        consumer_id,
+        owner_pid: pid,
+        delivery: Arc::clone(&delivery),
+    }) else {
         drop((disconnect_event, data_available_event));
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
@@ -823,6 +865,7 @@ fn handle_realtime_connect(
                     pid,
                     logger_id,
                     process: proc_ref,
+                    delivery,
                     reserve_ptr,
                     reserve_size,
                     bitmap_ptr,
@@ -872,15 +915,14 @@ fn handle_realtime_disconnect(
         rq.handle_mode(),
     )?;
     let consumer_id = obj.consumer_id;
+    let owner_pid = obj.owner_pid;
+    let delivery = Arc::clone(&obj.delivery);
     drop(obj);
 
     let caller_pid = crate::ps::process::PsGetCurrentProcessId() as u64;
     let is_user = rq.is_user();
+    let authorized = !is_user || owner_pid == caller_pid;
     let (dropped, to_signal): (Vec<RealtimeConsumer>, Vec<ObRef<KEVENT>>) = {
-        // Hold `DELIVERY_LOCK` before `TRACE_STATE` (`EtwDelivery < EtwState`)
-        // so any in-flight `deliver_to_consumer` completes before returning to
-        // user space, preventing cross-process user-VA corruption after unmap (SEC-2).
-        let _delivery_guard = DELIVERY_LOCK.lock();
         let mut g = TRACE_STATE.lock();
         let mut removed = Vec::new();
         let mut wakes = Vec::new();
@@ -903,7 +945,19 @@ fn handle_realtime_disconnect(
         }
         (removed, wakes)
     };
+    // Drain any in-flight delivery to the disconnected consumer(s) outside
+    // `TRACE_STATE` before returning to user space or signaling disconnect.
+    // Also synchronize on `delivery` directly (when authorized) in case
+    // `ETW_STOP_LOGGER` or `delete_etw_consumer` already removed the consumer
+    // from `g.consumers` while a delivery is still finishing.
+    for c in &dropped {
+        c.drain_and_disconnect();
+    }
     drop(dropped);
+    if authorized {
+        let mut disconnected = delivery.lock();
+        *disconnected = true;
+    }
     if !to_signal.is_empty() {
         signal_events(to_signal);
     }
@@ -1239,7 +1293,7 @@ fn handle_send_notification(
                 return Err(STATUS_WMI_INSTANCE_NOT_FOUND);
             };
             // Modifying session provider enables / injecting ETW notifications
-            // requires ETW control privileges or session ownership (SEC-4).
+            // requires ETW control privileges or session ownership.
             if !is_admin && sess.owner_pid != pid_caller {
                 return Err(STATUS_ACCESS_DENIED);
             }
@@ -1354,12 +1408,12 @@ fn handle_send_notification(
     Ok(STATUS_SUCCESS)
 }
 
-/// Snapshot of a real-time consumer target for lock-free delivery.
+/// Snapshot of a real-time consumer target for per-consumer locked delivery.
 struct DeliveryTarget {
-    consumer_id: u64,
     logger_id: u16,
     buf_size_bytes: u32,
     seq: u64,
+    delivery: Arc<PushLock<bool>>,
     proc_ref: ObRef<crate::ps::process::Process>,
     reserve_ptr: u64,
     reserve_size: u32,
@@ -1373,16 +1427,10 @@ struct DeliveryTarget {
 /// into a consumer's `ReserveBufferSpace` and signal `DataAvailableEvent` when
 /// transitioning `BufferListHead` from empty (`0`) to non-empty.
 fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
-    let delivery_guard = DELIVERY_LOCK.lock();
-    // Re-verify the consumer is still connected while holding `DELIVERY_LOCK`
-    // (`EtwDelivery < EtwState`): if `handle_realtime_disconnect`, `NtClose`, or
-    // `ETW_STOP_LOGGER` already removed it, do not touch its user VAs (SEC-2).
-    if !TRACE_STATE
-        .read()
-        .consumers
-        .iter()
-        .any(|c| c.consumer_id == t.consumer_id)
-    {
+    let delivery_guard = t.delivery.lock();
+    // If disconnect, `NtClose`, `ETW_STOP_LOGGER`, or process exit already
+    // drained this consumer, do not touch its user VAs.
+    if *delivery_guard {
         return;
     }
     let filled = WMI_BUFFER_HEADER_SIZE + event_record.len();
@@ -1531,16 +1579,14 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
 }
 
 /// Reclaim any ETW consumers, provider registrations, and notification state
-/// owned by an exiting process without allocating on the teardown path (`ARCH-3`).
+/// owned by an exiting process without allocating on the teardown path.
 pub fn on_process_exit(pid: u64) {
     {
-        let _delivery_guard = DELIVERY_LOCK.lock();
         let mut g = TRACE_STATE.lock();
         g.regs.retain(|r| r.pid != pid);
     }
     loop {
         let rem_c = {
-            let _delivery_guard = DELIVERY_LOCK.lock();
             let mut g = TRACE_STATE.lock();
             g.consumers
                 .iter()
@@ -1548,13 +1594,15 @@ pub fn on_process_exit(pid: u64) {
                 .map(|idx| g.consumers.swap_remove(idx))
         };
         match rem_c {
-            Some(c) => drop(c),
+            Some(c) => {
+                c.drain_and_disconnect();
+                drop(c);
+            }
             None => break,
         }
     }
     loop {
         let rem_p = {
-            let _delivery_guard = DELIVERY_LOCK.lock();
             let mut g = TRACE_STATE.lock();
             g.procs
                 .iter()
@@ -1669,7 +1717,7 @@ pub(crate) fn trace_event<'s>(
             && ud_count <= 128
             && ud_ptr != 0
             // SAFETY: `ud_count` (+0x54) and `ud_ptr` (+0x58) come from the
-            // single captured `raw` ETW descriptor snapshot (`SVC-4`).
+            // single captured `raw` ETW descriptor snapshot.
             && let Ok(descs) = unsafe {
                 rq.nested_in_buf(core::ptr::with_exposed_provenance(ud_ptr), ud_count * 16)
             }
@@ -1685,7 +1733,7 @@ pub(crate) fn trace_event<'s>(
                     && d_sz > 0
                     && payload.len().saturating_add(d_sz) <= 32768
                     // SAFETY: `d_ptr` and `d_sz` come from the single captured
-                    // `descs` snapshot (`SVC-4`); `UserMode` reads are probed.
+                    // `descs` snapshot; `UserMode` reads are probed.
                     && let Ok(chunk) = unsafe {
                         rq.nested_in_buf(core::ptr::with_exposed_provenance(d_ptr), d_sz)
                     }
@@ -1742,10 +1790,10 @@ pub(crate) fn trace_event<'s>(
                 if c.logger_id == lid {
                     c.seq = c.seq.wrapping_add(1);
                     out.push(DeliveryTarget {
-                        consumer_id: c.consumer_id,
                         logger_id: lid,
                         buf_size_bytes: buf_sz,
                         seq: c.seq,
+                        delivery: Arc::clone(&c.delivery),
                         proc_ref: c.process.clone_ref(),
                         reserve_ptr: c.reserve_ptr,
                         reserve_size: c.reserve_size,
@@ -1767,4 +1815,52 @@ pub(crate) fn trace_event<'s>(
         deliver_to_consumer(t, &event_record, qpc);
     }
     Ok(STATUS_SUCCESS)
+}
+
+#[allow(dead_code)]
+/// Verify per-consumer delivery isolation: holding one consumer's delivery
+/// lock does not block `TRACE_STATE`, and a disconnected consumer skips
+/// cross-process memory delivery cleanly.
+pub(crate) fn per_consumer_delivery_test() -> Result<(), &'static str> {
+    let d1 = Arc::new(PushLock::ranked(
+        crate::ex::pushlock::PassiveRank::EtwDelivery,
+        false,
+    ));
+    let d2 = Arc::new(PushLock::ranked(
+        crate::ex::pushlock::PassiveRank::EtwDelivery,
+        false,
+    ));
+    if Arc::ptr_eq(&d1, &d2) {
+        return Err("per-consumer delivery gates aliased");
+    }
+    {
+        let mut g1 = d1.lock();
+        // `TRACE_STATE` remains independently acquirable while a consumer delivers.
+        let _state = TRACE_STATE.read();
+        *g1 = true;
+    }
+    let Ok((proc_ref, _)) = handle::reference_typed::<crate::ps::process::Process>(
+        nk_ntabi::ob::Handle::CURRENT_PROCESS,
+        0,
+        nk_ob::handles::Mode::Kernel,
+    ) else {
+        return Err("failed to reference current process");
+    };
+    // With `*d1 == true` (disconnected), `deliver_to_consumer` must bail
+    // before touching any user VA.
+    let target = DeliveryTarget {
+        logger_id: 1,
+        buf_size_bytes: 4096,
+        seq: 1,
+        delivery: d1,
+        proc_ref,
+        reserve_ptr: 0x10000,
+        reserve_size: 4096,
+        bitmap_ptr: 0x20000,
+        list_head_ptr: 0,
+        buf_cnt_ptr: 0,
+        data_ev: None,
+    };
+    deliver_to_consumer(&target, &[0u8; 16], 0);
+    Ok(())
 }

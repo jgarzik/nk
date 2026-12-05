@@ -39,16 +39,21 @@ pub fn equal(a: impl Fn(usize) -> u8, b: impl Fn(usize) -> u8) -> bool {
     a(0) == b(0) && a(1) == b(1) && (2..sid_length(usize::from(a(1)))).all(|at| a(at) == b(at))
 }
 
-/// The identifier authority of the valid SID `sid`, most significant
-/// byte first.
+/// The identifier authority of `sid`, most significant byte first
+/// (all zeros if `sid` is shorter than an 8-byte SID header).
 pub fn authority(sid: &[u8]) -> [u8; 6] {
-    [sid[2], sid[3], sid[4], sid[5], sid[6], sid[7]]
+    sid.get(2..8)
+        .and_then(|s| s.try_into().ok())
+        .unwrap_or([0; 6])
 }
 
-/// The sub-authorities of the valid SID `sid`.
+/// The sub-authorities of `sid` (bounded to the bytes actually present).
 pub fn sub_authorities(sid: &[u8]) -> impl Iterator<Item = u32> + '_ {
-    sid[8..sid_length(usize::from(sid[1]))]
-        .as_chunks::<4>()
+    let end = sid
+        .get(1)
+        .map_or(0, |&n| sid_length(usize::from(n)).min(sid.len()));
+    let tail = sid.get(8..end).unwrap_or(&[]);
+    tail.as_chunks::<4>()
         .0
         .iter()
         .map(|sub| u32::from_le_bytes(*sub))
@@ -98,8 +103,11 @@ const APP_PACKAGE_RID_COUNT: usize = 8;
 /// `SECURITY_CHILD_PACKAGE_RID_COUNT`.
 const CHILD_PACKAGE_RID_COUNT: usize = 12;
 
-/// What kind of app-container SID the valid SID `sid` is.
+/// What kind of app-container SID `sid` is (`Invalid` if `sid` is malformed).
 pub fn app_container_sid_type(sid: &[u8]) -> AppContainerSidType {
+    if crate::valid_sid(sid).is_none() {
+        return AppContainerSidType::Invalid;
+    }
     if authority(sid) != APP_PACKAGE_AUTHORITY
         || sub_authorities(sid).next() != Some(APP_PACKAGE_BASE_RID)
     {

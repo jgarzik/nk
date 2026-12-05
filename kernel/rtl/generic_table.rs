@@ -27,7 +27,7 @@ mod adapter {
     use nk_rtl::splay::Links;
 
     /// Adapter over live `RTL_SPLAY_LINKS` nodes; constructible only via
-    /// `unsafe fn new` (`EXRTL-1`).
+    /// `unsafe fn new`.
     pub(super) struct RawSplayLinks(());
 
     impl RawSplayLinks {

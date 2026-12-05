@@ -91,7 +91,7 @@ pub(crate) fn create_directory_object(
         &object::DIRECTORY_TYPE.generic_mapping_copy(),
         rq.mode(),
     );
-    let (body, existed, granted) = match assigned_sd {
+    let (held, existed, granted) = match assigned_sd {
         Ok(sd_bytes) => {
             let start = match super::resolve_namespace_root(root, name.is_empty(), mode) {
                 Ok(start) => start,
@@ -100,16 +100,16 @@ pub(crate) fn create_directory_object(
                     return Err(status);
                 }
             };
-            let made = super::create_directory_with_sd_as(
+            let made = super::create_directory_with_sd_ref(
                 start.as_ref().map(ObRef::body),
                 &name,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
                 sd_bytes.as_deref(),
-                mode,
+                rq.mode(),
             );
             drop(start);
-            let (body, existed) = match made {
+            let (held, existed) = match made {
                 Ok(made) => made,
                 Err(status) => {
                     let _ = directory_handle.write(Handle::NULL);
@@ -117,10 +117,10 @@ pub(crate) fn create_directory_object(
                 }
             };
             let granted = if existed {
-                // SAFETY: `body` is a live referenced directory.
+                // SAFETY: `held` keeps the directory alive (and name-pinned).
                 match unsafe {
                     super::check_access(
-                        body,
+                        held.as_ptr().cast(),
                         desired_access,
                         mode,
                         attributes & OBJ_FORCE_ACCESS_CHECK != 0,
@@ -128,8 +128,6 @@ pub(crate) fn create_directory_object(
                 } {
                     Ok(g) => g,
                     Err(status) => {
-                        // SAFETY: releasing the reference from `create_directory`.
-                        unsafe { object::dereference(body) };
                         let _ = directory_handle.write(Handle::NULL);
                         return Err(status);
                     }
@@ -137,7 +135,7 @@ pub(crate) fn create_directory_object(
             } else {
                 object::DIRECTORY_TYPE.resolve_access(desired_access)
             };
-            (body, existed, granted)
+            (held, existed, granted)
         }
         Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
             match super::open_by_name_typed::<object::DirectoryBody>(
@@ -147,7 +145,7 @@ pub(crate) fn create_directory_object(
                 desired_access,
                 mode,
             ) {
-                Ok((held, granted)) => (held.into_typed_raw().cast(), true, granted),
+                Ok((held, granted)) => (held, true, granted),
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
                     let _ = directory_handle.write(Handle::NULL);
                     return Err(sd_err);
@@ -163,30 +161,29 @@ pub(crate) fn create_directory_object(
             return Err(status);
         }
     };
-    // SAFETY: `body` is the reference the directory came with, given up once
-    // the handle holds it.
-    let opened = unsafe {
-        let opened = handle::open_with(
-            body,
-            granted,
-            Attributes {
-                inherit: attributes & OBJ_INHERIT != 0,
-                protect_from_close: false,
-            },
-            attributes & OBJ_KERNEL_HANDLE != 0,
-        );
-        if opened.is_err() && !existed {
-            // No handle was ever open: a temporary directory's name
-            // goes, as when its last handle closes.
-            super::directory_handle_closed(core::ptr::null_mut(), body.cast(), 1, 1);
-        }
-        object::dereference(body);
-        opened
-    };
+    // Keep `held` (and any lookup `name_pin`) alive across `handle::open_typed`.
+    let opened = handle::open_typed(
+        &held,
+        granted,
+        Attributes {
+            inherit: attributes & OBJ_INHERIT != 0,
+            protect_from_close: false,
+        },
+        attributes & OBJ_KERNEL_HANDLE != 0,
+    );
+    if opened.is_err() && !existed {
+        // No handle was ever open: a temporary directory's name
+        // goes, as when its last handle closes.
+        // SAFETY: `held` keeps the newly created directory alive.
+        unsafe {
+            super::directory_handle_closed(core::ptr::null_mut(), held.as_ptr().cast(), 1, 1)
+        };
+    }
+    drop(held);
     match opened {
         Ok(opened) => {
-            if let Err(status) = directory_handle.write(Handle::from_u64(opened)) {
-                let _ = handle::close_for(opened, rq.handle_mode());
+            if let Err(status) = directory_handle.write(opened) {
+                let _ = handle::close_for(opened.as_u64(), rq.handle_mode());
                 return Err(status);
             }
             Ok(if existed {
@@ -595,7 +592,7 @@ pub(crate) fn create_symbolic_link_object(
         rq.mode(),
     )?;
     let start = super::resolve_namespace_root(oa.root(), false, mode)?;
-    let (body, existed, granted) = match super::create_link_as(
+    let (held, existed, granted) = match super::create_link_as(
         start.as_ref().map(ObRef::body),
         &name,
         &target,
@@ -603,7 +600,9 @@ pub(crate) fn create_symbolic_link_object(
         mode,
     ) {
         Ok(b) => (
-            b,
+            // SAFETY: `create_link_as` returned one caller reference to a
+            // `SYMBOLIC_LINK_TYPE` object.
+            unsafe { ObRef::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>::adopt_typed(b.cast()) },
             false,
             object::SYMBOLIC_LINK_TYPE.resolve_access(desired_access),
         ),
@@ -616,7 +615,7 @@ pub(crate) fn create_symbolic_link_object(
                     desired_access,
                     mode,
                 )?;
-            (existing.into_typed_raw().cast(), true, granted)
+            (existing, true, granted)
         }
         Err(st) => {
             if crate::kd::trace_miss() {
@@ -633,26 +632,24 @@ pub(crate) fn create_symbolic_link_object(
     };
     drop(start);
     if !existed && let Some(ref sd_bytes) = sd {
-        // SAFETY: `body` is a live symbolic link object.
-        let _ = unsafe { super::security::set(body, sd_bytes) };
+        // SAFETY: `held` keeps the symbolic link object alive.
+        let _ = unsafe { super::security::set(held.as_ptr().cast(), sd_bytes) };
     }
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes());
-    // SAFETY: `body` carries the caller reference from `create_link` or `open_by_name`.
-    let h = unsafe {
-        let opened = handle::open_with(
-            body,
-            granted,
-            Attributes {
-                inherit: oa.attributes() & OBJ_INHERIT != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        );
-        object::dereference(body);
-        opened
-    }?;
-    if let Err(st) = link_handle.write(Handle::from_u64(h)) {
-        let _ = handle::close_for(h, rq.handle_mode());
+    // Keep `held` (and any lookup `name_pin`) alive across `handle::open_typed`.
+    let h = handle::open_typed(
+        &held,
+        granted,
+        Attributes {
+            inherit: oa.attributes() & OBJ_INHERIT != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    );
+    drop(held);
+    let h = h?;
+    if let Err(st) = link_handle.write(h) {
+        let _ = handle::close_for(h.as_u64(), rq.handle_mode());
         return Err(st);
     }
     Ok(if existed {
@@ -713,14 +710,14 @@ pub(super) unsafe fn duplicate_object_in(
         // evaluate `requested` against it via `SeAccessCheck`. File handles
         // Evaluate `SeAccessCheck` through the unified `ob::check_access`
         // choke point so open and duplicate paths share identical SD
-        // semantics (`ARCH-4`); `FILE_TYPE` handles still cannot expand
+        // semantics; `FILE_TYPE` handles still cannot expand
         // access via `NtDuplicateObject`.
         let check_object_sd = |requested: u32| -> Result<u32, NTSTATUS> {
             if core::ptr::eq(ty, &raw const object::FILE_TYPE) {
                 return Err(STATUS_ACCESS_DENIED);
             }
             // Fail closed on access expansion if the object carries no security
-            // descriptor (SEC-7): `se::access::check_access` grants `GenericAll`
+            // descriptor: `se::access::check_access` grants `GenericAll`
             // for a null SD, which must not allow expanding a restricted handle.
             // SAFETY: `obj` is a live referenced object.
             let _sd_ref =

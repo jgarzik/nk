@@ -23,7 +23,7 @@ const MAX_IO_RANGES: usize = 256;
 /// (where `va_start == 0` denotes permanent `map_device_for_good` mappings).
 /// Keeps up to `MAX_IO_RANGES` entries inline to avoid pool traffic in the
 /// common case, spilling into `overflow` when more than 256 mappings are live
-/// simultaneously (`ABI-5`).
+/// simultaneously.
 struct IoRangeTable {
     entries: [(u64, u64, u64); MAX_IO_RANGES],
     len: usize,

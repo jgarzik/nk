@@ -57,7 +57,7 @@ mod adapter {
     use nk_rtl::format::Arguments;
 
     /// The arguments of a variadic call, as the entry stub laid them out.
-    /// Constructible only via `unsafe fn new` (`EXRTL-1`).
+    /// Constructible only via `unsafe fn new`.
     pub(super) struct Passed(*const u64);
 
     impl Passed {

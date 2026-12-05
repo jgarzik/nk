@@ -143,7 +143,7 @@ def firmware_hung(text, timed_out):
 
 
 # Skip reasons that legitimately reflect missing external driver/WinVM fixtures
-# during offline degraded runs (`TEST-5`). An empty or unrelated skip reason is
+# during offline degraded runs. An empty or unrelated skip reason is
 # never silently accepted under `degraded=True`.
 _FIXTURE_SKIP_RE = re.compile(
     r"(?:no\s|missing|absent|not\s+(?:present|found|loaded|available)|fixture|module|driver|winvm|unsupported)",

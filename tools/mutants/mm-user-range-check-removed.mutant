@@ -1,0 +1,7 @@
+# mm::user::in_range drops the USER_PROBE_ADDRESS upper-bound check, letting
+# ProbeForRead/ProbeForWrite accept kernel-half addresses as user ranges.
+scenario: x86_64
+fails: seh.probe
+file: kernel/mm/user.rs
+replace:         .is_some_and(|end| end as u64 <= USER_PROBE_ADDRESS);
+with:         .is_some();

@@ -74,7 +74,7 @@ unsafe fn buffered(request: *mut IRP, len: usize, from: *const u8, copy: usize) 
         return false;
     }
     // SAFETY: per the contract; guard `copy > 0` so a null `from` with
-    // `copy == 0` never invokes `copy_nonoverlapping` UB (IO-3).
+    // `copy == 0` never invokes `copy_nonoverlapping` UB.
     unsafe {
         if copy > 0 && !from.is_null() {
             core::ptr::copy_nonoverlapping(from, system, copy);

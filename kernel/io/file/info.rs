@@ -101,7 +101,7 @@ pub unsafe fn set_information_as(
     const SL_OPEN_TARGET_DIRECTORY: u8 = 0x04;
     let needed_access = set_file_info_access(class);
 
-    // Resolve `handle` ONCE up front (`IO-1`): both the cross-volume rename/link
+    // Resolve `handle` ONCE up front: both the cross-volume rename/link
     // validation and the final `IRP_MJ_SET_INFORMATION` dispatch operate on the
     // exact same referenced `FILE_OBJECT`, eliminating double-lookup TOCTOU.
     let (src_file, granted) = file_for(handle, mode, Needs::All(needed_access))?;
@@ -166,7 +166,7 @@ pub unsafe fn set_information_as(
                 ..Extra::default()
             };
             let (ob, _, _) = open_object_as(&req, &fname_u16, &extra).map_err(IoError::Refused)?;
-            // IO-2: Reject cross-device/cross-volume rename or hard-link targets
+            // Reject cross-device/cross-volume rename or hard-link targets
             // before sending `IRP_MJ_SET_INFORMATION` to the source filesystem.
             // SAFETY: `src_ob` and `ob` are live referenced `FILE_OBJECT`s.
             let same_device = unsafe {
@@ -495,7 +495,7 @@ pub fn set_volume_information_as(
     input: Buffer,
     mode: i8,
 ) -> Result<IoResult, IoError> {
-    // SAFETY: user-mode buffer is probed and fault-safely copied via `system_buffer_as` (`IO-1`).
+    // SAFETY: user-mode buffer is probed and fault-safely copied via `system_buffer_as`.
     let pending = unsafe {
         send(
             handle,

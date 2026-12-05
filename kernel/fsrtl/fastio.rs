@@ -35,8 +35,6 @@ const FAST_IO_TOP_LEVEL_IRP: usize = 4;
 /// `IsFastIoPossible` values.
 const FAST_IO_IS_NOT_POSSIBLE: u8 = 0;
 const FAST_IO_IS_QUESTIONABLE: u8 = 2;
-/// A write starts no further than this beyond the valid data length.
-const ZERO_GAP: i64 = 0x2000;
 /// Larger writes never take the fast path (`CcCopyWriteWontFlush`).
 const WONT_FLUSH_LIMIT: u32 = 0x100_0000;
 
@@ -108,7 +106,7 @@ unsafe fn take(
 }
 
 /// Run `f` with the top-level IRP set to the fast-I/O value, restoring it even
-/// on SEH unwind (`FSCC-4`).
+/// on SEH unwind.
 fn as_fast_io<R>(f: impl FnOnce() -> R) -> R {
     struct TopLevelIrpGuard;
     impl Drop for TopLevelIrpGuard {
@@ -328,17 +326,13 @@ unsafe fn write_path(
             }
             let size = (&raw const (*h).FileSize).read();
             let valid = (&raw const (*h).ValidDataLength).read();
+            let alloc_size = (&raw const (*h).AllocationSize).read();
             let start = if append { size } else { requested };
-            let Some(end) = start.checked_add(i64::from(length)) else {
+            let Some(end) =
+                nk_fsrtl::fastio::write_end(start, length, valid, alloc_size, exclusive)
+            else {
                 return false;
             };
-            if start < 0
-                || start >= valid + ZERO_GAP
-                || end > (&raw const (*h).AllocationSize).read()
-                || (!exclusive && end > valid)
-            {
-                return false;
-            }
             let grows = end > size;
             let set = |field: *mut i64, value: i64| {
                 let _pg = (!paging.is_null())

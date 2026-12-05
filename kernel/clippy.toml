@@ -1,7 +1,7 @@
 check-private-items = true
 
 disallowed-methods = [
-    { path = "alloc::vec::Vec::with_capacity", reason = "ARCH-3: use crate::rt::try_vec_with_capacity or Vec::try_reserve_exact in kernel code" },
-    { path = "alloc::collections::VecDeque::with_capacity", reason = "ARCH-3: use VecDeque::try_reserve_exact in kernel code" },
-    { path = "alloc::string::String::with_capacity", reason = "ARCH-3: use String::try_reserve_exact in kernel code" },
+    { path = "alloc::vec::Vec::with_capacity", reason = "use crate::rt::try_vec_with_capacity or Vec::try_reserve_exact in kernel code" },
+    { path = "alloc::collections::VecDeque::with_capacity", reason = "use VecDeque::try_reserve_exact in kernel code" },
+    { path = "alloc::string::String::with_capacity", reason = "use String::try_reserve_exact in kernel code" },
 ]

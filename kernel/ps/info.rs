@@ -7,10 +7,11 @@ use super::{process, user};
 use crate::ke::thread;
 use crate::ob::{handle, object};
 use crate::svc::capture;
+use crate::svc::pod::IntoBytes;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
-use nk_ntabi::io::UNICODE_STRING;
+use nk_ntabi::io::UNICODE_STRING64;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::process as proc_layout;
 use nk_ntabi::status::*;
@@ -23,6 +24,24 @@ const THREAD_CREATE_FLAGS_CREATE_SUSPENDED: u32 = 0x1;
 
 /// `STATUS_PORT_NOT_SET` (returned by `ProcessDebugObjectHandle` when no debugger is attached).
 const STATUS_PORT_NOT_SET: NTSTATUS = 0xC000_0353u32 as NTSTATUS;
+
+/// Write a padding-free [`IntoBytes`] struct to caller buffer `(buf, len)` with
+/// optional `return_length`, returning `STATUS_INFO_LENGTH_MISMATCH` if
+/// `len < size_of::<T>()`.
+fn write_info_struct<T: IntoBytes>(
+    mut buf: capture::UserOutBuf<'_>,
+    len: u32,
+    return_length: capture::UserOut<'_, u32>,
+    value: T,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let needed = size_of::<T>() as u32;
+    return_length.write_opt(needed)?;
+    if (len as usize) < size_of::<T>() {
+        return Ok(STATUS_INFO_LENGTH_MISMATCH);
+    }
+    buf.write(value)?;
+    Ok(STATUS_SUCCESS)
+}
 
 /// Write `bytes` to caller buffer `(buf, len)` with optional `return_length`,
 /// returning `STATUS_INFO_LENGTH_MISMATCH` if `len < bytes.len()`.
@@ -289,29 +308,22 @@ pub fn query_information_process(
                         .read(),
                 }
             };
-            // SAFETY: `pbi` is a plain `#[repr(C)]` struct.
-            let pbi_bytes = unsafe {
-                core::slice::from_raw_parts(
-                    (&raw const pbi).cast::<u8>(),
-                    size_of::<PROCESS_BASIC_INFORMATION>(),
-                )
-            };
             if length == EXT_LEN {
-                let mut ext = [0u8; 64];
-                ext[0..8].copy_from_slice(&u64::from(EXT_LEN).to_le_bytes());
-                ext[8..56].copy_from_slice(pbi_bytes);
-                write_info_out(out_buf, length, return_length, &ext)
+                return_length.write_opt(EXT_LEN)?;
+                let mut out_buf = out_buf;
+                out_buf.write_at(0, u64::from(EXT_LEN))?;
+                out_buf.write_at(8, pbi)?;
+                out_buf.write_at(56, 0u64)?;
+                Ok(STATUS_SUCCESS)
             } else {
-                write_info_out(out_buf, length, return_length, pbi_bytes)
+                write_info_struct(out_buf, length, return_length, pbi)
             }
         }
         PROCESS_TIMES_CLASS => {
             // SAFETY: `proc_body` is live.
             let create = unsafe { proc_raw.add(proc_layout::CREATE_TIME).cast::<i64>().read() };
             let times: [i64; 4] = [create, 0, 0, 0];
-            // SAFETY: `[i64; 4]` is 32 contiguous bytes.
-            let bytes = unsafe { core::slice::from_raw_parts(times.as_ptr().cast::<u8>(), 32) };
-            write_info_out(information.into_out(), length, return_length, bytes)
+            write_info_struct(information.into_out(), length, return_length, times)
         }
         PROCESS_DEBUG_PORT_CLASS | PROCESS_WOW64_INFORMATION_CLASS => {
             let zero = 0u64.to_le_bytes();
@@ -475,21 +487,14 @@ pub fn query_information_process(
             let info = unsafe { process::user_state(proc_body) }
                 .map(|s| s.image_info)
                 .ok_or(STATUS_INVALID_INFO_CLASS)?;
-            // SAFETY: `SECTION_IMAGE_INFORMATION` is a plain `#[repr(C)]` struct.
-            let bytes = unsafe {
-                core::slice::from_raw_parts(
-                    (&raw const info).cast::<u8>(),
-                    size_of::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>(),
-                )
-            };
-            write_info_out(information.into_out(), length, return_length, bytes)
+            write_info_struct(information.into_out(), length, return_length, info)
         }
         PROCESS_IMAGE_FILE_NAME_CLASS | PROCESS_IMAGE_FILE_NAME_WIN32_CLASS => {
             // SAFETY: `proc_body` is live; `image_path` is immutable after creation.
             let path: &[u16] =
                 unsafe { process::user_state(proc_body) }.map_or(&[], |s| s.image_path.as_slice());
             let str_bytes = path.len() * 2;
-            let total = size_of::<UNICODE_STRING>() + str_bytes + 2;
+            let total = size_of::<UNICODE_STRING64>() + str_bytes + 2;
             return_length.write_opt(total as u32)?;
             if (length as usize) < total {
                 return Ok(STATUS_INFO_LENGTH_MISMATCH);
@@ -499,29 +504,23 @@ pub fn query_information_process(
                 return Err(STATUS_ACCESS_VIOLATION);
             }
             let buf_va = info_addr
-                .checked_add(size_of::<UNICODE_STRING>())
+                .checked_add(size_of::<UNICODE_STRING64>())
                 .ok_or(STATUS_ACCESS_VIOLATION)?;
             let us_len = u16::try_from(str_bytes).map_err(|_| STATUS_NAME_TOO_LONG)?;
             let us_max = u16::try_from(str_bytes + 2).map_err(|_| STATUS_NAME_TOO_LONG)?;
-            let us = UNICODE_STRING {
+            let us = UNICODE_STRING64 {
                 Length: us_len,
                 MaximumLength: us_max,
-                Buffer: core::ptr::with_exposed_provenance_mut(buf_va),
+                _pad0: 0,
+                Buffer: buf_va as u64,
             };
-            let mut out = crate::rt::try_vec_with_capacity::<u8>(total)?;
-            // SAFETY: `UNICODE_STRING` is plain data.
-            out.extend_from_slice(unsafe {
-                core::slice::from_raw_parts(
-                    (&raw const us).cast::<u8>(),
-                    size_of::<UNICODE_STRING>(),
-                )
-            });
+            let mut tail = crate::rt::try_vec_with_capacity::<u8>(str_bytes + 2)?;
             for &unit in path {
-                out.extend_from_slice(&unit.to_le_bytes());
+                tail.extend_from_slice(&unit.to_le_bytes());
             }
-            out.extend_from_slice(&0u16.to_le_bytes());
+            tail.extend_from_slice(&0u16.to_le_bytes());
             let mut out_buf = information.into_out();
-            out_buf.copy_from_slice(&out)?;
+            out_buf.write_struct_then_tail(us, &tail)?;
             Ok(STATUS_SUCCESS)
         }
         PROCESS_MITIGATION_POLICY_CLASS => {
@@ -844,7 +843,7 @@ unsafe fn set_process_tls_information(
     if len > MAX_TLS_INFO_BYTES {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    // Single-fetch the validated caller buffer once (`SVC-5`, `SVC-6`).
+    // Single-fetch the validated caller buffer once.
     let (mut buf, mut out_buf) = information.capture_for_write(len)?;
     let reserved = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
     let operation = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
@@ -1090,14 +1089,7 @@ pub fn query_information_thread(
                     ),
                 }
             };
-            // SAFETY: plain `#[repr(C)]` struct.
-            let bytes = unsafe {
-                core::slice::from_raw_parts(
-                    (&raw const tbi).cast::<u8>(),
-                    size_of::<THREAD_BASIC_INFORMATION>(),
-                )
-            };
-            write_info_out(information, length, return_length, bytes)
+            write_info_struct(information, length, return_length, tbi)
         }
         THREAD_TIMES_CLASS => {
             let zeros = [0u8; 32];
@@ -1154,7 +1146,7 @@ pub fn query_information_thread(
             // SAFETY: `th` is live.
             let name = unsafe { thread::name(th) };
             let str_bytes = name.len() * 2;
-            let total = size_of::<UNICODE_STRING>() + str_bytes;
+            let total = size_of::<UNICODE_STRING64>() + str_bytes;
             return_length.write_opt(total as u32)?;
             if (length as usize) < total {
                 return Ok(STATUS_BUFFER_TOO_SMALL);
@@ -1164,28 +1156,20 @@ pub fn query_information_thread(
             }
             let buf_va = information
                 .addr()
-                .checked_add(size_of::<UNICODE_STRING>())
+                .checked_add(size_of::<UNICODE_STRING64>())
                 .ok_or(STATUS_ACCESS_VIOLATION)?;
-            let us = UNICODE_STRING {
-                Length: str_bytes as u16,
-                MaximumLength: str_bytes as u16,
-                Buffer: core::ptr::with_exposed_provenance_mut(buf_va),
+            let us_len = u16::try_from(str_bytes).map_err(|_| STATUS_NAME_TOO_LONG)?;
+            let us = UNICODE_STRING64 {
+                Length: us_len,
+                MaximumLength: us_len,
+                _pad0: 0,
+                Buffer: buf_va as u64,
             };
-            let mut out = Vec::new();
-            if out.try_reserve_exact(total).is_err() {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
-            }
-            // SAFETY: `UNICODE_STRING` is plain data.
-            out.extend_from_slice(unsafe {
-                core::slice::from_raw_parts(
-                    (&raw const us).cast::<u8>(),
-                    size_of::<UNICODE_STRING>(),
-                )
-            });
+            let mut tail = crate::rt::try_vec_with_capacity::<u8>(str_bytes)?;
             for unit in name {
-                out.extend_from_slice(&unit.to_le_bytes());
+                tail.extend_from_slice(&unit.to_le_bytes());
             }
-            information.copy_from_slice(&out)?;
+            information.write_struct_then_tail(us, &tail)?;
             Ok(STATUS_SUCCESS)
         }
         _ => Err(STATUS_INVALID_INFO_CLASS),
@@ -1246,10 +1230,9 @@ pub fn create_thread_ex<'s>(
                     let dst = unsafe {
                         attr.nested_user_out_union::<CLIENT_ID>(
                             core::ptr::with_exposed_provenance_mut(attr.value),
-                            rq,
                         )
                     };
-                    let ret = attr.nested_user_out(ret_field, rq);
+                    let ret = attr.nested_user_out(ret_field);
                     out_client_id = Some((dst, attr.size, ret));
                 }
                 PS_ATTR_TEB_ADDRESS => {
@@ -1257,10 +1240,9 @@ pub fn create_thread_ex<'s>(
                     let dst = unsafe {
                         attr.nested_user_out_union::<*mut c_void>(
                             core::ptr::with_exposed_provenance_mut(attr.value),
-                            rq,
                         )
                     };
-                    let ret = attr.nested_user_out(ret_field, rq);
+                    let ret = attr.nested_user_out(ret_field);
                     out_teb_addr = Some((dst, attr.size, ret));
                 }
                 _ => {}
@@ -1273,7 +1255,21 @@ pub fn create_thread_ex<'s>(
         rq.handle_mode(),
     )?;
     let caller_suspended = (create_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;
-    // SAFETY: `target_proc` holds a live `EPROCESS`.
+    let attrs = oa.as_ref().map_or(0, |a| a.attributes());
+    let assigned_sd = if let Some(ref a) = oa
+        && a.has_security_descriptor()
+    {
+        crate::se::assign_created_sd_from_oa(
+            Some(a),
+            false,
+            &object::THREAD_TYPE.generic_mapping_copy(),
+            rq.mode(),
+        )?
+    } else {
+        None
+    };
+    // SAFETY: `target_proc` holds a live `EPROCESS`; `assigned_sd` is installed
+    // before `publish_cid` and create-notify dispatch.
     let th_ref = unsafe {
         user::create_thread(
             target_proc.as_ptr(),
@@ -1283,6 +1279,7 @@ pub fn create_thread_ex<'s>(
             stack_size as u64,
             false,
             true,
+            assigned_sd.as_deref(),
         )
     }?;
 
@@ -1319,28 +1316,6 @@ pub fn create_thread_ex<'s>(
         let _ = ret_len.write_opt(size_of::<*mut c_void>());
     }
 
-    let attrs = oa.as_ref().map_or(0, |a| a.attributes());
-    if let Some(ref a) = oa
-        && a.has_security_descriptor()
-    {
-        let sd = match crate::se::assign_created_sd_from_oa(
-            Some(a),
-            false,
-            &object::THREAD_TYPE.generic_mapping_copy(),
-            rq.mode(),
-        ) {
-            Ok(sd) => sd,
-            Err(st) => {
-                // SAFETY: `th_ref` is a live suspended thread.
-                unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
-                return Err(st);
-            }
-        };
-        if let Some(ref sd_bytes) = sd {
-            // SAFETY: `th_ref` keeps the thread alive.
-            let _ = unsafe { crate::ob::security::set(th_ref.as_ptr().cast(), sd_bytes) };
-        }
-    }
     let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     // SAFETY: `th_ref` keeps the thread alive while opening the handle.
     let h = match unsafe {

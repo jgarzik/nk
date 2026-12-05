@@ -608,7 +608,7 @@ impl MemRegion {
 
     /// Cacheable ordinary RAM: excludes device MMIO, reserved, unusable,
     /// ACPI NVS, and PAL memory so speculative accesses never touch
-    /// chipset/firmware-reserved ranges (BOOT-3).
+    /// chipset/firmware-reserved ranges.
     pub fn is_ram(&self) -> bool {
         matches!(
             self.kind,
@@ -685,7 +685,7 @@ pub fn ram_top(map: &[u8], desc_size: usize) -> u64 {
 }
 
 /// Classification of a physical address range (e.g., a 2 MiB direct-map block)
-/// against the UEFI memory map (BOOT-3).
+/// against the UEFI memory map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockRam {
     /// Every byte of `[start, start + len)` is covered by cacheable RAM regions.
@@ -879,7 +879,7 @@ mod tests {
         assert!(has_ram(&map, 48, 0x60_0000, BLOCK));
         assert!(!has_ram(&map, 48, 0x40_0000, BLOCK));
 
-        // Reserved, Unusable, and ACPI NVS are not cacheable RAM (BOOT-3);
+        // Reserved, Unusable, and ACPI NVS are not cacheable RAM;
         // blocks containing ACPI NVS or Reserved classify as Mixed so nkload
         // splits them to 4 KiB Normal Non-Cacheable (`Prot::WC`) rather than
         // `Prot::DEVICE` (which would fault unaligned ACPI loads on arm64).

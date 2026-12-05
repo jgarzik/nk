@@ -1,0 +1,7 @@
+# capture::read skips probe_read in UserMode, allowing a user-mode caller to
+# read kernel stack/heap memory through fault-protected copy.
+scenario: x86_64
+fails: mm.answers
+file: kernel/svc/capture.rs
+occurrence: 1
+remove:     probe_read(ptr.addr(), size_of::<T>(), 1, mode)?;

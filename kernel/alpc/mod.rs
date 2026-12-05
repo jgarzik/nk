@@ -150,6 +150,44 @@ pub struct AlpcPort {
     pub(super) ready: object::Opaque<KEVENT>,
     pub(super) id: PortId,
     pub(super) owner_pid: usize,
+    owner_sid_len: u8,
+    owner_sid: [u8; nk_se::SID_MAX_SIZE],
+    /// Creator's effective token captured at port creation for evaluating
+    /// `NtAlpcConnectPortEx`'s `ServerSecurityRequirements` DACL.
+    creator_token: Option<ObRef<crate::se::token::TokenBody>>,
+}
+
+impl AlpcPort {
+    /// Binary user SID of the token that created this port.
+    pub(super) fn owner_sid(&self) -> &[u8] {
+        &self.owner_sid[..usize::from(self.owner_sid_len)]
+    }
+
+    /// Evaluate a client's `ServerSecurityRequirements` security descriptor
+    /// against this server port's creator token (`PORT_CONNECT` access check),
+    /// matching Windows `NtAlpcConnectPortEx`.
+    pub(super) fn satisfies_security_requirements(&self, sd: &crate::se::Copies) -> bool {
+        let snap = self
+            .creator_token
+            .as_ref()
+            .map(|t| t.snapshot())
+            .unwrap_or_else(nk_se::token::Token::system);
+        let outcome = nk_se::access::access_check(&nk_se::access::Request {
+            token: &snap,
+            impersonation_level: None,
+            descriptor: &sd.parts(),
+            desired: PORT_CONNECT,
+            previously_granted: 0,
+            mapping: nk_se::access::GenericMapping {
+                read: 0x0002_0001,
+                write: 0x0001_0001,
+                execute: 0x0002_0000,
+                all: PORT_ALL_ACCESS,
+            },
+            kernel_mode: false,
+        });
+        outcome.status == nk_se::access::Status::Success
+    }
 }
 
 // SAFETY: `ALPC_PORT_TYPE` bodies are `AlpcPort` initialized before publication.
@@ -227,7 +265,7 @@ pub(super) struct PortMeta {
 
 /// Authenticated sender identity snapshotted at **send** time on the sending
 /// thread (preventing PID/TID reuse hazards and preserving effective
-/// impersonation level, `SEC-1` / `SEC-8`).
+/// impersonation level).
 pub(super) struct CapturedSender {
     pub(super) token: Option<ObRef>,
     pub(super) process: Option<ObRef>,
@@ -293,7 +331,7 @@ struct DeliveredSender {
     receiving_port: PortId,
     /// Owning process PID that received this message (used to bind legacy
     /// `NtAcceptConnectPort` to the server process that received the
-    /// `LPC_CONNECTION_REQUEST`, `ALPC-1`).
+    /// `LPC_CONNECTION_REQUEST`).
     receiving_pid: usize,
     #[allow(dead_code)]
     pid: usize,
@@ -370,7 +408,7 @@ static DELIVERED_SENDERS: PushLock<DeliveredSenderTable> = PushLock::ranked(
 );
 
 /// Record an authenticated delivered message in [`DELIVERED_SENDERS`], using
-/// the sender identity captured at send time (`SEC-8`).
+/// the sender identity captured at send time.
 pub(super) fn record_delivered_sender(
     receiving_port: PortId,
     msg_id: u32,
@@ -586,7 +624,7 @@ fn purge_port_delivered_senders(port_id: PortId) {
 }
 
 /// Look up the receiving `Connection` port for a legacy `NtAcceptConnectPort`
-/// call, requiring that `msg_id` was delivered to `caller_pid` (`ALPC-1`).
+/// call, requiring that `msg_id` was delivered to `caller_pid`.
 pub(super) fn lookup_delivered_connect_port(msg_id: u32, caller_pid: usize) -> Option<PortId> {
     if msg_id == 0 {
         return None;
@@ -858,11 +896,25 @@ pub(super) fn alloc_port_object(
     leaf_name: Option<&[u16]>,
 ) -> Result<ObRef<AlpcPort>, NTSTATUS> {
     let pid = ps::process::PsGetCurrentProcessId() as usize;
+    let mut owner_sid = [0u8; nk_se::SID_MAX_SIZE];
+    // Use the server process's primary token rather than any thread
+    // impersonation token so an unprivileged server impersonating a client at
+    // `SecurityIdentification` / `SecurityAnonymous` cannot spoof its identity.
+    let creator_token = ps::process::CurrentProcess::get().and_then(|p| p.primary_token());
+    let sid_src = creator_token
+        .as_ref()
+        .map(|tok| tok.token().user.sid.clone())
+        .unwrap_or_else(|| nk_se::token::Token::system().user.sid);
+    let sid_len = sid_src.len().min(nk_se::SID_MAX_SIZE);
+    owner_sid[..sid_len].copy_from_slice(&sid_src[..sid_len]);
     let init = AlpcPort {
         // SAFETY: `KEVENT` is POD and initialized immediately below.
         ready: object::Opaque::new(unsafe { core::mem::zeroed() }),
         id: port_id,
         owner_pid: pid,
+        owner_sid_len: u8::try_from(sid_len).unwrap_or(0),
+        owner_sid,
+        creator_token,
     };
     let held = match leaf_name {
         Some(n) if !n.is_empty() => object::create_named_typed(n, init),
@@ -872,7 +924,7 @@ pub(super) fn alloc_port_object(
     // SAFETY: `held.ready` is freshly allocated and unshared; `held` is a live `AlpcPort`.
     unsafe {
         wait::KeInitializeEvent(held.ready.as_ptr(), 0 /* NotificationEvent */, 0);
-        // Assign default SD from the creator's effective token (`ARCH-4` / `SEC-2`).
+        // Assign default SD from the creator's effective token.
         let _ = crate::se::assign_default_sd(held.as_ptr().cast(), false);
     }
     Ok(held)
@@ -897,8 +949,9 @@ pub fn register_object_types() {
 /// `body` is a live `AlpcPort` with zero remaining references.
 pub unsafe extern "C" fn deleted(body: *mut c_void) {
     let p = body.cast::<AlpcPort>();
-    // SAFETY: exclusive access during object deletion.
-    let id = unsafe { (*p).id };
+    // SAFETY: exclusive access during object deletion; take `creator_token`
+    // here so it drops cleanly below outside `STATE.lock()`.
+    let (id, creator_token) = unsafe { ((*p).id, (*p).creator_token.take()) };
 
     let (removed, ready_wakes) = {
         let mut st = STATE.lock();
@@ -929,6 +982,7 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
     };
     purge_port_delivered_senders(id);
     finish_removed_port(removed, ready_wakes);
+    drop(creator_token);
 }
 
 pub(super) fn current_ids() -> (usize, usize) {
@@ -938,7 +992,7 @@ pub(super) fn current_ids() -> (usize, usize) {
     )
 }
 
-/// Reference an `ALPC_PORT_TYPE` handle requiring `PORT_CONNECT` (`SEC-5`).
+/// Reference an `ALPC_PORT_TYPE` handle requiring `PORT_CONNECT`.
 pub(super) fn ref_port(
     rq: &Requestor<'_>,
     port_handle: Handle,
@@ -947,6 +1001,19 @@ pub(super) fn ref_port(
         handle::reference_typed::<AlpcPort>(port_handle, PORT_CONNECT, rq.handle_mode())?;
     let id = held.id;
     Ok((held, id))
+}
+
+/// Maximum total `PORT_MESSAGE` + payload bytes for `port_id` (used as the
+/// capacity bound when a legacy LPC receive omits an explicit `BufferLength`).
+///
+/// `Engine::basic_info`'s `max_message_len` stores the NT ABI `MaxMessageLength`
+/// (total bytes including `size_of::<PORT_MESSAGE>()`).
+pub(super) fn port_max_message_total(port_id: PortId) -> usize {
+    STATE
+        .read()
+        .engine
+        .basic_info(port_id)
+        .map_or(0, |(_, _, _, max_total)| max_total)
 }
 
 pub(super) fn open_port_handle(

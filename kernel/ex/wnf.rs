@@ -256,7 +256,7 @@ fn can_modify_state(s: &DynWnfState, pid: u64, privileged: bool, listed_write_ok
 
 /// Reclaim process-scoped and temporary dynamic WNF states, user subscriptions,
 /// and the process notification event when `pid` exits, without allocating on
-/// the teardown path (`ARCH-3`).
+/// the teardown path.
 pub fn on_process_exit(pid: u64) {
     // 1. Remove exiting process's subscriptions and drop its process events
     //    one at a time outside `WNF_TABLE.lock()`.

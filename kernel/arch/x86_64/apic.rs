@@ -152,7 +152,7 @@ pub fn init() -> Result<(), &'static str> {
     let bios_x2apic = rdmsr(MSR_APIC_BASE) & APIC_BASE_X2APIC != 0;
     let needs_x2apic = platform.cpus().iter().any(|c| c.hw_id >= 255);
     // On bare metal without DMAR/interrupt-remapping, stay in xAPIC unless
-    // firmware already enabled x2APIC or an APIC ID >= 255 requires it (`PORT-3`).
+    // firmware already enabled x2APIC or an APIC ID >= 255 requires it.
     let use_x2apic = has_x2apic && (bios_x2apic || hypervisor || needs_x2apic);
     X2APIC.store(use_x2apic, Ordering::Relaxed);
     init_cpu();

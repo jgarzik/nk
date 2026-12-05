@@ -1137,7 +1137,7 @@ fn send_synchronous() -> Result<u32, &'static str> {
         clear_log();
         // SAFETY: a live device of the test's; the parameters name
         // nothing.
-        let came_back = unsafe { send(stack.pdo(), major, minor, parameters) };
+        let came_back = unsafe { send(stack.pdo(), major, minor, parameters, None) };
         if came_back != answer {
             return Err("a synchronous request did not come back with its status and information");
         }
@@ -1154,23 +1154,73 @@ fn send_synchronous() -> Result<u32, &'static str> {
             return Err("a routine of the stack was handed the wrong device");
         }
     }
+    // `pnp::query::acpi_eval_method` must not link stack-allocated KEVENT /
+    // IO_STATUS_BLOCK into a driver-owned IRP across an unwindable call.
+    static STACK_EVENT_SEEN: AtomicU32 = AtomicU32::new(0);
+    /// # Safety
+    /// Called as a driver dispatch routine with a live IRP.
+    unsafe extern "C" fn acpi_check_dispatch(_dev: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
+        let local = 0u8;
+        let sp = (&raw const local).addr();
+        // SAFETY: valid IRP delivered by `call_driver`.
+        unsafe {
+            let ev = (*irp).UserEvent.addr();
+            let iosb = (*irp).UserIosb.addr();
+            if sp.abs_diff(ev) < 1024 * 1024 || sp.abs_diff(iosb) < 1024 * 1024 {
+                STACK_EVENT_SEEN.store(1, Ordering::Release);
+            }
+            let buf = (*irp).SystemBuffer.cast::<u8>();
+            let out_len = (*(*irp).CurrentStackLocation).Parameters[0] as usize;
+            let n = out_len.min(16);
+            if !buf.is_null() && n > 0 {
+                core::ptr::write_bytes(buf, 0x5A, n);
+            }
+            (*irp).IoStatus.Status = STATUS_SUCCESS;
+            (*irp).IoStatus.Information = n;
+            irp::IofCompleteRequest(irp, 0);
+        }
+        STATUS_SUCCESS
+    }
+    STACK_EVENT_SEEN.store(0, Ordering::Release);
+    let acpi_drv = make_driver(acpi_check_dispatch)?;
+    let acpi_dev = make_device(acpi_drv, PDO, None);
     // A driver whose dispatch table is as the I/O manager made it.
     let plain = make_driver(irp::invalid_device_request)?;
-    let result = make_device(plain, PDO, None).map(|alone| {
-        // SAFETY: a live device of the test's.
-        unsafe {
-            let came_back = send(
-                alone,
-                IRP_MJ_PNP,
-                IRP_MN_QUERY_ID,
-                query_id_parameters(BUS_QUERY_DEVICE_ID),
-            );
-            device::IoDeleteDevice(alone);
-            came_back
-        }
-    });
-    // SAFETY: its device is gone.
-    unsafe { free_driver(plain) };
+    let plain_dev = make_device(plain, PDO, None);
+    // SAFETY: live devices and drivers created above for this test.
+    let (result, acpi_out) = unsafe {
+        let acpi_out = match acpi_dev {
+            Ok(dev) => {
+                let out = crate::pnp::query::acpi_eval_method(dev, *b"_PRT");
+                device::IoDeleteDevice(dev);
+                Ok(out)
+            }
+            Err(e) => Err(e),
+        };
+        free_driver(acpi_drv);
+        let result = match plain_dev {
+            Ok(alone) => {
+                let came_back = send(
+                    alone,
+                    IRP_MJ_PNP,
+                    IRP_MN_QUERY_ID,
+                    query_id_parameters(BUS_QUERY_DEVICE_ID),
+                    None,
+                );
+                device::IoDeleteDevice(alone);
+                Ok(came_back)
+            }
+            Err(e) => Err(e),
+        };
+        free_driver(plain);
+        (result, acpi_out)
+    };
+    if acpi_out?.as_deref() != Some(&[0x5Au8; 16][..]) {
+        return Err("acpi_eval_method did not return buffered IOCTL output");
+    }
+    if STACK_EVENT_SEEN.load(Ordering::Acquire) != 0 {
+        return Err("acpi_eval_method linked a stack KEVENT or IO_STATUS_BLOCK into the IRP");
+    }
     if result? != (STATUS_INVALID_DEVICE_REQUEST, 0) {
         return Err("a driver's default dispatch routine did not fail a Plug and Play request");
     }

@@ -42,7 +42,7 @@ const SHARE_RW: u32 = 0x3;
 const REG_SZ: u32 = 1;
 const REG_FORCE_UNLOAD: u32 = 1;
 const IO_CHUNK: usize = 64 * 1024;
-const MAX_HIVE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HIVE_BYTES: usize = log::MAX_HIVE_BYTES;
 
 struct MountedHive {
     mount_id: u64,
@@ -143,7 +143,7 @@ fn read_nt_file_as(path: &str, requestor_mode: i8) -> Result<Vec<u8>, NTSTATUS> 
     };
     // Open directly as an `ObRef` (enforcing `requestor_mode` access checks)
     // and wrap in a private kernel handle so no transient handle ever appears
-    // in the caller's user handle table (ARCH-2, IO-2).
+    // in the caller's user handle table.
     let (ob, granted, _) = file::open_object_as(&req, &wide, &file::Extra::default())?;
     let fo = ob.cast::<nk_ntabi::io::FILE_OBJECT>();
     // SAFETY: `ob` holds a live `FILE_OBJECT`; mark `FO_HANDLE_CREATED` before
@@ -496,7 +496,7 @@ fn read_and_recover_hive(
                 }
                 (n, slot)
             }
-            Err(LogError::BadPrimary) | Err(LogError::MissingLog) => {
+            Err(LogError::BadPrimary) | Err(LogError::MissingLog) | Err(LogError::Corrupt) => {
                 return Err(STATUS_REGISTRY_CORRUPT);
             }
             Err(LogError::NoMemory) => return Err(STATUS_INSUFFICIENT_RESOURCES),
@@ -522,7 +522,7 @@ fn stage_regf_image(primary: &[u8]) -> Result<(nk_cm::Hive, KeyId), NTSTATUS> {
 /// Load a hive from `file_path` onto `reg_path` (relative to `\Registry` or
 /// full `\Registry\...`), stage-validate it before touching live `HIVE`, graft
 /// its contents, and register it in `MOUNTS`. Serialized under `FLUSH_LOCK`
-/// against concurrent `NtFlushKey` (`CM-1`).
+/// against concurrent `NtFlushKey`.
 fn load_hive_internal(
     reg_full: &str,
     file_path: &str,
@@ -543,7 +543,7 @@ fn load_hive_internal(
     // When crash recovery replayed `.LOG1`/`.LOG2` in memory, the on-disk primary
     // file is still dirty: leave `last_flushed = None`, mark `dirty = true`, and
     // select the INACTIVE log slot for the next flush so we never overwrite the
-    // sole valid recovery log before the primary is sealed (`CM-1`).
+    // sole valid recovery log before the primary is sealed.
     let next_log = match active_slot {
         Some(0) => 1,
         _ => 0,
@@ -651,7 +651,7 @@ fn flush_mount_locked(key: KeyId) -> Result<u64, NTSTATUS> {
             // Step 1 committed `.LOG1`/`.LOG2` and Step 2+ may have dirtied the
             // on-disk primary: alternate `next_log`, advance `sequence` so the
             // next retry uses a strictly fresher sequence, and clear
-            // `last_flushed` so the retry writes a full primary image (`CM-1`).
+            // `last_flushed` so the retry writes a full primary image.
             let mut mounts = MOUNTS.lock();
             if let Some(m) = mounts
                 .iter_mut()

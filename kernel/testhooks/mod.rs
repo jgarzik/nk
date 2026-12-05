@@ -1,4 +1,4 @@
-//! Centralized test-only kernel hooks (`ARCH-7`).
+//! Centralized test-only kernel hooks.
 //!
 //! New hooks required exclusively by `kernel/selftest/` live here rather than
 //! sprinkling `#[cfg(feature = "selftest")]` items across production kernel
@@ -8,7 +8,7 @@
 pub use crate::rt::{unwatch, watch};
 
 /// RAII guard that switches `KTHREAD.PreviousMode` for a selftest scope and
-/// restores the prior value on drop (`SVC-6`/`SVC-18`).
+/// restores the prior value on drop.
 #[must_use = "dropping PreviousModeGuard immediately restores PreviousMode"]
 pub struct PreviousModeGuard {
     old: i8,

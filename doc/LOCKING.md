@@ -33,7 +33,7 @@ IRQL is the hardware interrupt controller's priority mask and nothing else — N
 ```mermaid
 flowchart TB
     P["Band 0: Passive Locks (PASSIVE_LEVEL / APC_LEVEL; ALL kernel passive locks ranked via PassiveRank)<br/>Engine/Loader/Silo: PnpEngine(1) -> LdrLoader(2) -> SiloMonitors(3)<br/>Outer I/O & Registry: CmFlush(4) -> TmLog(5) -> PnpInterface(6) -> CmMounts(7) -> CmHive(8) · RawVcb(9) · WcpOp(10)<br/>-> EtwDelivery(11) -> EtwState(12)<br/>Exec/IPC/Session: Namespace(13) -> AlpcState(14) -> AlpcDelivered(15) · WnfTable(16) · Job(17)<br/>-> Sessions(18) -> SessionImages(19) -> SessionImageVa(20) · SysDll(21) · RegionHeaps(22) -> HeapBacking(23)<br/>Memory/Handles: AddressSpaceSwap(24) -> AddressSpace(25) -> SessionViews(26) -> Pagefiles(27) · HandleTable(28)<br/>Leaf Passive: ShadowTables(29) · AtomTable(30) · DevApiNotify(31) · ThreadName(32) · CcBcb(33) · FsRtlContext(34) · GenericCallDpc(35) · Firmware(36)"]
-    B1["Band 1 (Ranks 10–55, DISPATCH_LEVEL)<br/>Dispatcher: QueueAttach(10) -> DispatcherObject(11) [ObjectLock]<br/>Ordered pairs/chains: ThreadIrps(20) -> FileIrps(21) · TmRegistry(22) -> TmFreeze(23) -> TmManager(24) -> TmResourceManager(25) -> TmTransaction(26) -> TmEnlistment(27)<br/>· PnpNotifyRegistrations(28) -> PnpNotifyQueue(29) · WaitCompletion(30)<br/>Non-nesting leaf tier: TableLeaf(40) (orthogonal subsystem tables; two TableLeaf locks NEVER nest)<br/>Inner infra: Vpb(50) -> IoDatabase(51) · IoCompletion(52) · Mappings(53) -> MappingsReserved(54) -> IoRanges(55)"]
+    B1["Band 1 (Ranks 10–55, DISPATCH_LEVEL)<br/>Dispatcher: QueueAttach(10) -> DispatcherObject(11) [ObjectLock]<br/>Ordered pairs/chains: ThreadIrps(20) -> FileIrps(21) · TmRegistry(22) -> TmFreeze(23) -> TmManager(24) -> TmResourceManager(25) -> TmTransaction(26) -> TmEnlistment(27)<br/>· PnpNotifyRegistrations(28) -> PnpNotifyQueue(29) · WaitCompletion(30)<br/>Non-nesting leaf tier: TableLeaf(40) (orthogonal subsystem tables; two TableLeaf locks NEVER nest)<br/>Inner infra: WorkerFactory(49) · Vpb(50) -> IoDatabase(51) · IoCompletion(52) · Mappings(53) -> MappingsReserved(54) -> IoRanges(55)"]
     B2["Band 2 (Ranks 100–120, DISPATCH_LEVEL)<br/>Memory & Cache core:<br/>Pool(100) -> CcMaster(101) -> CcVacbs(102) -> CcDirty(103) -> AddressSpace(110) -> Pfn(120)"]
     B3["Band 3 (Ranks 200–236, DISPATCH_LEVEL)<br/>Scheduler & Low-level Kernel:<br/>Ipi(200) -> WorkQueue(210) -> Entropy(211) -> InterruptConnect(212) -> PushLock(215) -> PushLockAddr(216) -> Apc(217)<br/>-> Uuid(218) -> InterruptRouting(219) -> Callbacks(220) -> Ready(222) -> TimerTable(230)<br/>-> Descriptors(232) -> Silo(233) -> Impersonation(234) -> ObjectHeader(235) -> MutantList(236)"]
     B4["Band 4 (Ranks 238–250, HIGH_LEVEL)<br/>Innermost / Any-IRQL:<br/>PciConfig(238) -> WheaSources(239) -> DpcQueue(240) -> BugCheckCallbacks(242) -> Modules(245) -> Console(250)"]
@@ -46,14 +46,14 @@ flowchart TB
 1. **Passive locks before spin locks (zero unranked kernel passive locks):** Sleeping locks (`PushLock`, `RankedMutex`, `RankedGuardedMutex`) are never acquired while holding any `SpinLock` or above `APC_LEVEL`. Every kernel-internal passive lock carries a mandatory non-zero `PassiveRank` checked unconditionally via per-thread `Thread::held_passive_ranks` (`nk_ke::PassiveHeld`, fixed 16-entry stack matching `MAX_HELD = 16`; exceeding 16 nested passive locks bugchecks `TooDeep`; enforced in release builds and verified statically by `tools/test_locks.py`).
    - `pnp::engine::ENGINE` (`PassiveRank::PnpEngine`, re-entrant `RankedMutex`) may acquire `ldr::LOADER` (`PassiveRank::LdrLoader`, re-entrant `RankedMutex`) when loading a driver for a device, never the reverse. `ps::silo::MONITORS` (`PassiveRank::SiloMonitors`) sits strictly inner to both.
    - `cm::hive::FLUSH_LOCK` (`PassiveRank::CmFlush`) and `tm::TransactionManager::log_lock` (`PassiveRank::TmLog`) span synchronous filesystem I/O and therefore strictly precede `pnp::interface::INTERFACES` (`PassiveRank::PnpInterface`), `cm::hive::MOUNTS` (`PassiveRank::CmMounts`), and `cm::HIVE` (`PassiveRank::CmHive`).
-   - `etw::trace::DELIVERY_LOCK` (`PassiveRank::EtwDelivery`) strictly precedes `TRACE_STATE` (`PassiveRank::EtwState`) and `AddressSpace` (`PassiveRank::AddressSpace`).
+   - Per-consumer `etw::trace::RealtimeConsumer::delivery` (`PassiveRank::EtwDelivery`) is acquired outside `TRACE_STATE` (`PassiveRank::EtwState`) and strictly precedes `AddressSpace` (`PassiveRank::AddressSpace`).
    - `AddressSpace::swap_lock` (`PassiveRank::AddressSpaceSwap`) serializes multi-phase swap-outs around `AddressSpace::lock` (`PassiveRank::AddressSpace`) and `mm::pagefile::PAGEFILES` (`PassiveRank::Pagefiles`); `AddressSpace::lock` may call `pagefile::pin_slot`/`free_slot` (`Pagefiles`, higher passive rank) and `PFN` (`Band 2`), never the reverse.
    - `Session::views` / `SYSTEM_VIEWS` (`PassiveRank::SessionViews`) may take `PFN` (`Band 2`), never `ps::session::SESSIONS` (`PassiveRank::Sessions`).
    - `ke::dpc::GENERIC_CALL_LOCK` (`PassiveRank::GenericCallDpc`) and `hal::variables::FIRMWARE` (`PassiveRank::Firmware`) are innermost leaf passive serializers.
    - Because delete procedures may take inner passive locks (including `DRIVER_TYPE`'s `ldr::unload` -> `LdrLoader`) or call driver/Win32k/RM callbacks, `ObjectType::deletes_at_passive()` is safe-by-default: any type with a `DeleteProcedure` defers final deletion to a `PASSIVE_LEVEL` worker whenever the last reference drops above `PASSIVE_LEVEL` or while holding an inner passive lock (`rank >= PassiveRank::SiloMonitors`), except the small built-in whitelist of strictly `DISPATCH_LEVEL`-safe destructors (`THREAD_TYPE`, `DEVICE_TYPE`, `MUTANT_TYPE`, `TOKEN_TYPE`, `IO_COMPLETION_TYPE`, `WAIT_COMPLETION_PACKET_TYPE`, `CALLBACK_TYPE`). When a final reference drops while holding any ranked spin lock or above `DISPATCH_LEVEL`, `ob::object::defer` dispatches via a static `KDPC` (`Rank::DpcQueue`) rather than calling `ExQueueWorkItem` (`Rank::WorkQueue` + `DispatcherObject`) directly under the caller's lock.
 2. **Dispatcher objects & Band 1 (`10..=55`):**
    - `ObjectLock` is tracked in `nk_ke::Held` at `Rank::DispatcherObject (11)`, strictly inner to `QueueAttach (10)` and strictly outer to all Band 1 subsystem tables and Band 2–4 locks (so `SpinLock -> ObjectLock` inversions bugcheck immediately).
-   - Orthogonal Band 1 subsystem tables share `Rank::TableLeaf (40)` so no two leaf tables can ever nest with each other, while still legally allocating from `Pool (100)` or acquiring inner Band 1 infrastructure locks (`Vpb`/`IoDatabase`/`IoCompletion`/`Mappings*`, `50..=55`).
+   - Orthogonal Band 1 subsystem tables share `Rank::TableLeaf (40)` so no two leaf tables can ever nest with each other, while still legally allocating from `Pool (100)` or acquiring inner Band 1 infrastructure locks (`WorkerFactory`/`Vpb`/`IoDatabase`/`IoCompletion`/`Mappings*`, `49..=55`).
 3. **Memory & Cache core (`Band 2`):**
    - `Band 1` tables (`10..=55`) hold heap-allocated `Vec`/`BTreeMap`s, so they may allocate from `Pool` (100) while held — therefore `Pool` ranks *inner to* (numerically above) all Band 1 subsystem tables.
    - `Pool` (100) and `AddressSpace` (`mm::map::NEXT_VA`, 110) each take `PFN/Frames` (120), never each other; `mm::map`'s `LIVE`/`RESERVED` and `mm::io::IO_RANGES` sit in Band 1 at `53..=55`.
@@ -99,6 +99,24 @@ ISR vector-chain walking cannot take the `DISPATCH_LEVEL` `InterruptConnect` spi
 ### Architecture Memory Barriers
 - **x86-64:** Page-table writes and UC MMIO xAPIC ICR writes are ordered by hardware, whereas x2APIC `WRMSR` (`0x830` ICR / `0x83F` SELF_IPI) is non-serializing (Intel SDM Vol. 3A §10.12.3), so `apic::wrmsr_ordered` emits `mfence; lfence` before writing x2APIC IPI MSRs.
 - **arm64:** Explicit barriers are required everywhere: `dsb ishst` before broadcast TLB invalidation and before enabling GIC interrupt lines, `dsb ish; isb` after TLB invalidation, `dsb ishst; isb` before using a new mapping, `dsb ish` before raising a GIC SGI, `dsb sy; isb` after `icc_iar1_el1`, `dsb sy` before `icc_eoir1_el1`, and `GICD_CTLR.RWP` polling after `GICD_ICENABLER`.
+
+---
+
+## Atomics Rule
+
+An `Atomic*` field or static is a deliberate concurrency decision, not a default substitute for locking. Every `Atomic*` belongs to one of four categories:
+
+- **`abi`:** a driver binary performs an interlocked or unsynchronised access on that word (naming the WDK macro or export).
+- **`lock`:** the word implements a lock, reference count, or rundown primitive.
+- **`protocol`:** a written lock-free publication or handoff protocol with explicit lifetime protection.
+- **`stat`:** a counter or diagnostic value whose staleness is harmless.
+
+Anything else is not an atomic: boot-initialized values are set-once state, CPU/thread-affine state is owner-checked, and lock-guarded state lives inside its lock (or uses a lock-guarded cell).
+
+**Memory-ordering rule:**
+- Use `Relaxed` for accesses guarded by a lock (naming the lock) or harmless `stat` counters.
+- Use `Release`/`Acquire` for publication or handoff (naming the pairing reader/writer).
+- Use `SeqCst` only for a store-load ordering pair (naming the partner fence/operation).
 
 ---
 

@@ -477,6 +477,29 @@ pub unsafe fn open_with_reason(
     }
 }
 
+/// Undo a pre-incremented handle count (and optional `OpenProcedure`) when
+/// handle insertion fails.
+///
+/// # Safety
+/// `body` is a live referenced OB object whose `HandleCount` was incremented
+/// by the caller; `owner` is a live `EPROCESS`.
+unsafe fn undo_handle_claim(
+    body: *mut u8,
+    owner: *mut crate::ps::process::Process,
+    ty: &object::ObjectType,
+    open_called: bool,
+) {
+    // SAFETY: `body` is referenced by the caller and `owner` is live.
+    unsafe {
+        let was = object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize;
+        if open_called && let Some(close_proc) = ty.close_procedure() {
+            close_proc(owner.cast(), body.cast(), 0, was);
+        } else if was == 1 {
+            super::check_deferred_name_delete(body);
+        }
+    }
+}
+
 /// Open a handle to `body` in `process`'s table (or the kernel table when
 /// `kernel` is true), passing `open_reason` (`OB_OPEN_REASON`) to `OpenProcedure`.
 ///
@@ -491,84 +514,76 @@ pub unsafe fn open_in_reason(
     kernel: bool,
     open_reason: u32,
 ) -> Result<u64, NTSTATUS> {
-    // SAFETY: per the contract.
-    let ty = unsafe { object::type_of(body) };
+    // SAFETY: `body` and `process` are live per caller contract.
+    let (ty, handle_table) = unsafe {
+        let ty = object::type_of(body);
+        let ht = if kernel {
+            &TABLE
+        } else {
+            process_table(process).ok_or(STATUS_INVALID_HANDLE)?
+        };
+        (ty, ht)
+    };
     let mut granted = ty.resolve_access(access);
     let owner = if kernel || process.is_null() {
         crate::ps::process::system()
     } else {
         process
     };
-    let handle_table = if kernel {
-        &TABLE
-    } else {
-        // SAFETY: per the contract.
-        unsafe { process_table(process) }.ok_or(STATUS_INVALID_HANDLE)?
-    };
     if handle_table.0.read().closed {
         return Err(STATUS_PROCESS_IS_TERMINATING);
     }
-    let mut open_called = false;
-    if let Some(open_proc) = ty.open_procedure() {
-        let mode = if kernel {
-            nk_ntabi::io::KERNEL_MODE
-        } else {
-            nk_ntabi::io::USER_MODE
-        };
-        // SAFETY: per the contract; `body` is referenced by the caller and the
-        // type's open procedure runs before the handle is inserted. Windows'
-        // `ObpIncrementHandleCountEx` passes the post-increment handle count
-        // (1 for the first handle), which `win32kfull!DesktopOpenProcedure` checks.
-        let count = (unsafe { object::handle_count(body).load(Ordering::Acquire) } as u32)
-            .saturating_add(1);
-        // SAFETY: per `OB_OPEN_METHOD` contract.
-        let status = unsafe {
-            open_proc(
+    // Atomically increment `HandleCount` before calling `OpenProcedure` so
+    // concurrent opens never report duplicate counts and a temporary object
+    // cannot lose its name while the handle is being opened.
+    // SAFETY: `body` is referenced by the caller; `OpenProcedure` receives the
+    // exact post-increment handle count.
+    let open_called = unsafe {
+        let post_count = object::handle_count(body)
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1) as u32;
+        if let Some(open_proc) = ty.open_procedure() {
+            let mode = if kernel {
+                nk_ntabi::io::KERNEL_MODE
+            } else {
+                nk_ntabi::io::USER_MODE
+            };
+            let status = open_proc(
                 open_reason,
                 mode,
                 owner.cast(),
                 body.cast(),
                 &raw mut granted,
-                count,
-            )
-        };
-        if !nt_success(status) {
-            return Err(status);
+                post_count,
+            );
+            if !nt_success(status) {
+                undo_handle_claim(body, owner, ty, false);
+                return Err(status);
+            }
+            true
+        } else {
+            false
         }
-        open_called = true;
-    }
+    };
     let index = {
         let mut table = handle_table.0.lock();
         if table.closed {
             drop(table);
-            if open_called && let Some(close_proc) = ty.close_procedure() {
-                // SAFETY: `body` is referenced by the caller.
-                let hc = unsafe { object::handle_count(body).load(Ordering::Acquire) } as usize;
-                // SAFETY: per `OB_CLOSE_METHOD` contract; undo the open above.
-                unsafe { close_proc(owner.cast(), body.cast(), 0, hc.saturating_add(1)) };
-            }
+            // SAFETY: `body` is referenced by the caller; undo claim and open.
+            unsafe { undo_handle_claim(body, owner, ty, open_called) };
             return Err(STATUS_PROCESS_IS_TERMINATING);
         }
         match table.handles.insert(Entry(body), granted, attributes) {
             Ok(idx) => {
-                // SAFETY: per the contract. The handle gets its reference and its
-                // place in the object's handle count before the table's lock is
-                // released.
-                unsafe {
-                    object::reference(body);
-                    object::handle_count(body).fetch_add(1, Ordering::AcqRel);
-                }
+                // SAFETY: `body` is live; handle keeps one pointer reference
+                // (handle count was already claimed above).
+                unsafe { object::reference(body) };
                 idx
             }
             Err(err) => {
                 drop(table);
-                // Undo `OpenProcedure` if table insertion failed (OB-7).
-                if open_called && let Some(close_proc) = ty.close_procedure() {
-                    // SAFETY: `body` is referenced by the caller.
-                    let hc = unsafe { object::handle_count(body).load(Ordering::Acquire) } as usize;
-                    // SAFETY: per `OB_CLOSE_METHOD` contract; undo the open above.
-                    unsafe { close_proc(owner.cast(), body.cast(), 0, hc.saturating_add(1)) };
-                }
+                // SAFETY: `body` is referenced by the caller; undo claim and open.
+                unsafe { undo_handle_claim(body, owner, ty, open_called) };
                 return Err(status(err));
             }
         }
@@ -593,44 +608,47 @@ unsafe fn open_in_at(
     access: u32,
     attributes: Attributes,
 ) -> Result<u64, NTSTATUS> {
-    // SAFETY: per the contract.
-    let handle_table = unsafe { process_table(process) }.ok_or(STATUS_INVALID_HANDLE)?;
-    // SAFETY: per the contract.
-    let ty = unsafe { object::type_of(body) };
+    // SAFETY: `process` and `body` are live per caller contract.
+    let (handle_table, ty) = unsafe {
+        (
+            process_table(process).ok_or(STATUS_INVALID_HANDLE)?,
+            object::type_of(body),
+        )
+    };
     let mut granted = ty.resolve_access(access);
     if handle_table.0.read().closed {
         return Err(STATUS_PROCESS_IS_TERMINATING);
     }
-    let mut open_called = false;
-    if let Some(open_proc) = ty.open_procedure() {
-        // SAFETY: per the contract; post-increment handle count per Windows.
-        let count = (unsafe { object::handle_count(body).load(Ordering::Acquire) } as u32)
-            .saturating_add(1);
-        // SAFETY: per `OB_OPEN_METHOD` contract.
-        let st = unsafe {
-            open_proc(
+    // Atomically increment `HandleCount` before calling `OpenProcedure`.
+    // SAFETY: `body` is referenced by the caller; `OpenProcedure` receives the
+    // exact post-increment handle count.
+    let open_called = unsafe {
+        let post_count = object::handle_count(body)
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1) as u32;
+        if let Some(open_proc) = ty.open_procedure() {
+            let st = open_proc(
                 3, /* ObInheritHandle */
                 nk_ntabi::io::USER_MODE,
                 process.cast(),
                 body.cast(),
                 &raw mut granted,
-                count,
-            )
-        };
-        if !nt_success(st) {
-            return Err(st);
+                post_count,
+            );
+            if !nt_success(st) {
+                undo_handle_claim(body, process, ty, false);
+                return Err(st);
+            }
+            true
+        } else {
+            false
         }
-        open_called = true;
-    }
+    };
     let mut table = handle_table.0.lock();
     if table.closed {
         drop(table);
-        if open_called && let Some(close_proc) = ty.close_procedure() {
-            // SAFETY: `body` is referenced by the caller.
-            let hc = unsafe { object::handle_count(body).load(Ordering::Acquire) } as usize;
-            // SAFETY: undo `OpenProcedure` on closed table.
-            unsafe { close_proc(process.cast(), body.cast(), 0, hc.saturating_add(1)) };
-        }
+        // SAFETY: `body` is referenced by the caller; undo claim and open.
+        unsafe { undo_handle_claim(body, process, ty, open_called) };
         return Err(STATUS_PROCESS_IS_TERMINATING);
     }
     if let Err(err) = table
@@ -638,19 +656,13 @@ unsafe fn open_in_at(
         .insert_at(index, Entry(body), granted, attributes)
     {
         drop(table);
-        if open_called && let Some(close_proc) = ty.close_procedure() {
-            // SAFETY: `body` is referenced by the caller.
-            let hc = unsafe { object::handle_count(body).load(Ordering::Acquire) } as usize;
-            // SAFETY: undo `OpenProcedure` on insert_at failure (OB-7).
-            unsafe { close_proc(process.cast(), body.cast(), 0, hc.saturating_add(1)) };
-        }
+        // SAFETY: `body` is referenced by the caller; undo claim and open.
+        unsafe { undo_handle_claim(body, process, ty, open_called) };
         return Err(status(err));
     }
-    // SAFETY: per the contract; reference and handle count updated under lock.
-    unsafe {
-        object::reference(body);
-        object::handle_count(body).fetch_add(1, Ordering::AcqRel);
-    }
+    // SAFETY: `body` is live; handle keeps one pointer reference (handle count
+    // was already claimed above).
+    unsafe { object::reference(body) };
     Ok(process_handle(index))
 }
 
@@ -696,7 +708,7 @@ pub fn reference_typed<T: object::TypedBody>(
     }
 }
 
-/// Access-right capability marker for an object type `T` (`OB-15`, `SVC-7`).
+/// Access-right capability marker for an object type `T`.
 ///
 /// Subsystems define zero-sized right marker types implementing `Right<T>`
 /// (using [`define_right!`](crate::define_right)) so handle lookups return a
@@ -707,7 +719,7 @@ pub trait Right<T: object::TypedBody> {
     const MASK: u32;
 }
 
-/// Marker representing a handle lookup that checked zero access rights (`OB-15`, `SVC-7`).
+/// Marker representing a handle lookup that checked zero access rights.
 ///
 /// Callers needing info-class-dependent rights look up `Granted<T, NoAccess>`
 /// and upgrade it via [`Granted::check`] or [`Granted::check_any`] once the
@@ -733,7 +745,7 @@ macro_rules! define_right {
 }
 
 /// A referenced kernel object `ObRef<T>` paired with compile-time proof that
-/// the caller's handle satisfied access right `R` (`OB-15`, `SVC-7`).
+/// the caller's handle satisfied access right `R`.
 pub struct Granted<T: object::TypedBody, R: Right<T>> {
     obj: ObRef<T>,
     info: Information,
@@ -828,7 +840,7 @@ impl<T: object::TypedBody, R: Right<T>> core::ops::Deref for Granted<T, R> {
 }
 
 /// Look up `handle` in the current process (or kernel table when `rq.is_kernel()`)
-/// verifying object type `T` and ALL access bits in `R::MASK` (`OB-15`, `SVC-7`).
+/// verifying object type `T` and ALL access bits in `R::MASK`.
 pub fn lookup<T: object::TypedBody, R: Right<T>>(
     handle: nk_ntabi::ob::Handle,
     rq: &crate::svc::capture::Requestor<'_>,
@@ -842,7 +854,7 @@ pub fn lookup<T: object::TypedBody, R: Right<T>>(
 }
 
 /// Look up `handle` verifying object type `T` and that ANY bit of `R::MASK` is
-/// granted in `PreviousMode::User` (`OB-15`, `SVC-7`).
+/// granted in `PreviousMode::User`.
 pub fn lookup_any<T: object::TypedBody, R: Right<T>>(
     handle: nk_ntabi::ob::Handle,
     rq: &crate::svc::capture::Requestor<'_>,
@@ -1053,7 +1065,7 @@ pub unsafe fn close_in(
     let closed = {
         let mut table = handle_table.0.lock();
         // Re-verify the slot still refers to the same object we checked in
-        // `OkayToCloseProcedure` (OB-7: closes the race with concurrent reuse).
+        // `OkayToCloseProcedure` (closes the race with concurrent reuse).
         if let Some(want) = expected_body
             && table.handles.get(index).is_none_or(|h| h.object.0 != want)
         {
@@ -1061,12 +1073,15 @@ pub unsafe fn close_in(
         }
         table.handles.close(index)
     };
+    let is_kernel_handle = handle & nk_ntabi::ob::KERNEL_HANDLE == nk_ntabi::ob::KERNEL_HANDLE;
     let body = match closed {
         Ok(Entry(body)) => body,
-        Err(HandleError::Protected) if mode == Mode::Kernel => crate::kd::bugcheck(format_args!(
-            "0x00000093 INVALID_KERNEL_HANDLE: kernel mode closed a handle protected \
+        Err(HandleError::Protected) if mode == Mode::Kernel && is_kernel_handle => {
+            crate::kd::bugcheck(format_args!(
+                "0x00000093 INVALID_KERNEL_HANDLE: kernel mode closed a handle protected \
                  from close (parameters {handle:#x}, 0, 0, 0)"
-        )),
+            ))
+        }
         Err(error) => return status(error),
     };
     // SAFETY: the entry held a reference, which this gives up, outside
@@ -1219,7 +1234,7 @@ pub unsafe extern "C" fn ObReferenceObjectByHandleWithTag(
 /// [`ObOpenObjectByPointer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obopenobjectbypointer):
 /// a handle to an object the caller has a pointer to, granted the
 /// desired access and given the attributes asked for. Enforces `SeAccessCheck`
-/// for `UserMode` callers or when `OBJ_FORCE_ACCESS_CHECK` is set (`ARCH-4`).
+/// for `UserMode` callers or when `OBJ_FORCE_ACCESS_CHECK` is set.
 ///
 /// # Safety
 /// `object` is an object-manager object the caller holds a reference

@@ -1615,7 +1615,7 @@ pub fn query_security_object(
 /// it says.
 /// Capture a binary Windows SID from caller memory safely according to `mode`,
 /// using fallible allocation and post-capture re-validation to eliminate TOCTOU
-/// double-fetch races (SEC-3, ARCH-2).
+/// double-fetch races.
 ///
 /// # Safety
 /// For `KernelMode`, `sid_ptr` must be a valid readable SID. For `UserMode`,
@@ -1648,7 +1648,7 @@ pub(crate) unsafe fn capture_sid(sid_ptr: *const u8, mode: i8) -> Result<Vec<u8>
 
 /// Capture an `ACL` from caller memory safely according to `mode`, using
 /// fallible allocation and post-capture re-validation to eliminate TOCTOU
-/// double-fetch races (SEC-3, ARCH-2).
+/// double-fetch races.
 ///
 /// # Safety
 /// For `KernelMode`, `acl_ptr` must be a valid readable ACL. For `UserMode`,
@@ -1732,7 +1732,7 @@ pub(crate) unsafe fn capture_sd(descriptor: *const c_void, mode: i8) -> Result<C
             ptrs
         } else {
             // Single-fetch absolute SD header: reuse the already-captured first
-            // 20 bytes (`rel_hdr`) and copy only the remaining 20 bytes (`SEC-9`).
+            // 20 bytes (`rel_hdr`) and copy only the remaining 20 bytes.
             let mut abs_hdr = [0u8; SD_ABS_HDR];
             abs_hdr[..SD_REL_HDR].copy_from_slice(&rel_hdr);
             // SAFETY: `copy_from_caller` probes and fault-protects `descriptor + 20`.
@@ -1983,7 +1983,7 @@ pub(crate) unsafe fn capture_self_relative_bytes(
 
 /// Safe wrapper around [`assign_created_sd_from_copies`] for a
 /// [`CapturedObjectAttributes`](crate::svc::capture::CapturedObjectAttributes)
-/// whose `SecurityDescriptor` was eagerly captured at `capture_oa` time (`SVC-3`).
+/// whose `SecurityDescriptor` was eagerly captured at `capture_oa` time.
 pub fn assign_created_sd_from_oa(
     oa: Option<&crate::svc::capture::CapturedObjectAttributes>,
     is_directory: bool,
@@ -1999,7 +1999,7 @@ pub fn assign_created_sd_from_oa(
 }
 
 /// Safe `SeAssignSecurity` over an already-captured explicit security descriptor
-/// ([`Copies`]) and optional parent directory [`ObRef`](crate::ob::object::ObRef) (`SVC-3`).
+/// ([`Copies`]) and optional parent directory [`ObRef`](crate::ob::object::ObRef).
 pub fn assign_created_sd_from_copies(
     parent_body: Option<&crate::ob::object::ObRef>,
     explicit: Option<&Copies>,
@@ -2024,7 +2024,7 @@ pub fn assign_created_sd_from_copies(
 /// created object, run `SeAssignSecurity` rules (defaulting owner, group, and
 /// DACL from the creator's effective token when `explicit` is null, and
 /// mapping generic ACE masks against `mapping`), and return the resulting
-/// self-relative descriptor bytes (`ARCH-4`).
+/// self-relative descriptor bytes.
 ///
 /// Returns `Ok(None)` only during early boot before `PsInitialSystemProcess`
 /// exists.
@@ -2115,7 +2115,7 @@ unsafe fn assign_created_sd_inner(
 }
 
 /// Assign the creator token's default self-relative security descriptor to
-/// `body` using its `ObjectType::generic_mapping()` (`ARCH-4`). No-op during
+/// `body` using its `ObjectType::generic_mapping()`. No-op during
 /// early boot before `PsInitialSystemProcess` exists. Returns `false` only on
 /// pool exhaustion.
 ///
@@ -2165,7 +2165,7 @@ pub fn base_named_objects_sd() -> Option<Vec<u8>> {
 }
 
 /// Whether the calling thread's effective token holds `SeChangeNotifyPrivilege`
-/// enabled (Windows bypass-traverse-checking privilege, `SEC-5`).
+/// enabled (Windows bypass-traverse-checking privilege).
 pub fn subject_has_traverse_privilege() -> bool {
     let Some(cur) = crate::ke::thread::CurrentThread::get() else {
         return true;

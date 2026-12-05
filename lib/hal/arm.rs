@@ -29,7 +29,7 @@ pub const fn redistributor_affinity(id: u64) -> u32 {
 /// The value of `ICC_SGI1R_EL1` that sends software-generated interrupt
 /// `vector` (`0..=15`) to processor `id`. Affinity levels 3 to 1 plus the
 /// GICv3 Range Selector (`RS`, bits `47:44`, derived from `Aff0 >> 4`) name
-/// a group of sixteen and the low bits list the target within it (`PORT-6`).
+/// a group of sixteen and the low bits list the target within it.
 /// Returns `None` if `vector >= 16`.
 pub const fn sgi(id: u64, vector: u32) -> Option<u64> {
     if vector >= 16 {

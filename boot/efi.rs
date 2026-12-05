@@ -172,7 +172,7 @@ struct RngProto {
 pub struct RuntimeServices {
     hdr: TableHeader,
     time_and_variables: [usize; 10],
-    pub reset_system: unsafe extern "efiapi" fn(u32, Status, usize, *const c_void) -> !,
+    pub reset_system: Option<unsafe extern "efiapi" fn(u32, Status, usize, *const c_void)>,
 }
 
 #[repr(C)]
@@ -336,7 +336,14 @@ pub fn rng(out: &mut [u8]) -> Rng {
 pub fn shutdown() -> ! {
     // SAFETY: the runtime table is valid for the life of the system, and
     // ResetSystem takes no pointers with EfiResetShutdown.
-    unsafe { ((*runtime()).reset_system)(RESET_SHUTDOWN, SUCCESS, 0, core::ptr::null()) }
+    unsafe {
+        if let Some(reset) = (*runtime()).reset_system {
+            reset(RESET_SHUTDOWN, SUCCESS, 0, core::ptr::null());
+        }
+    }
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 /// Encode `s` as NUL-terminated UCS-2 for firmware calls.

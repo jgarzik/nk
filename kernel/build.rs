@@ -72,6 +72,8 @@ fn generate_service_table(out_dir: &std::path::Path) {
         rows.push((num, name, stack_args, has_stub));
     }
 
+    let max_stack_args = rows.iter().map(|r| usize::from(r.2)).max().unwrap_or(0);
+
     #[expect(
         clippy::disallowed_methods,
         reason = "host build script generating static Rust source"
@@ -83,6 +85,11 @@ fn generate_service_table(out_dir: &std::path::Path) {
     )
     .unwrap();
     writeln!(code, "pub const SERVICE_COUNT: usize = {};", rows.len()).unwrap();
+    writeln!(
+        code,
+        "pub const MAX_SERVICE_STACK_ARGS: usize = {max_stack_args};"
+    )
+    .unwrap();
     writeln!(code, "#[derive(Clone, Copy)]").unwrap();
     writeln!(code, "#[allow(dead_code)]").unwrap();
     writeln!(code, "pub struct ServiceMeta {{").unwrap();

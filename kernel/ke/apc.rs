@@ -44,9 +44,8 @@ use nk_ntabi::ke::{
 use nk_ntabi::pcr::APC_LEVEL;
 use nk_ntabi::status::*;
 use nk_ntabi::thread::{
-    ALERTED, APC_STATE, APC_STATE_INDEX, KERNEL_APC_DISABLE, MISC_FLAG_ALERTABLE,
-    MISC_FLAG_APC_QUEUEABLE, MISC_FLAGS, SAVED_APC_STATE, SPECIAL_APC_DISABLE, STATE, WAIT_IRQL,
-    WAIT_MODE, state,
+    ALERTED, APC_STATE, APC_STATE_INDEX, KERNEL_APC_DISABLE, MISC_FLAG_APC_QUEUEABLE, MISC_FLAGS,
+    SAVED_APC_STATE, SPECIAL_APC_DISABLE, STATE, WAIT_IRQL, state,
 };
 
 /// Take the APC interrupt. Once, at boot; a processor started later
@@ -97,7 +96,7 @@ unsafe fn user_pending_slot<'a>(thread: *mut thread::Thread) -> &'a AtomicU8 {
 }
 
 /// Whether the running thread has a user-mode APC marked pending for delivery
-/// on return to Ring 3 (`KE-1`).
+/// on return to Ring 3.
 pub fn user_pending() -> bool {
     let me = thread::current();
     if me.is_null() {
@@ -107,7 +106,7 @@ pub fn user_pending() -> bool {
     unsafe { user_pending_slot(me) }.load(Ordering::Acquire) != 0
 }
 
-/// Whether the running thread's user-mode APC queue is empty (`KE-1`).
+/// Whether the running thread's user-mode APC queue is empty.
 pub fn user_queue_empty() -> bool {
     let me = thread::current();
     if me.is_null() {
@@ -117,7 +116,32 @@ pub fn user_queue_empty() -> bool {
     unsafe { empty(user_queue(me)) }
 }
 
-/// Mark user-mode APC delivery pending on the running thread (`KE-1`).
+/// Under `target`'s `apc_lock` (`Rank::Apc`), verify that `target`'s active
+/// user-mode APC queue is non-empty; if so, try to claim `target`'s wait
+/// register with `STATUS_USER_APC` and mark `UserApcPendingAll` only if the
+/// claim wins before releasing `apc_lock`.
+///
+/// # Safety
+/// `target` is a live `Thread`; caller holds `target`'s `ObjectLock`
+/// (`Rank::DispatcherObject` < `Rank::Apc`) and has verified `target` is in an
+/// alertable `UserMode` wait.
+pub(super) unsafe fn claim_user_apc_wait(target: *mut thread::Thread) -> Option<nk_ke::Claimed> {
+    // SAFETY: per caller contract; `apc_lock` serializes `user_queue(target)`
+    // with `KeInsertQueueApc`, `KeRemoveQueueApc`, and `pop_user_apc`.
+    unsafe {
+        let _apc_lock = thread::apc_lock(target).lock();
+        if empty(user_queue(target)) {
+            return None;
+        }
+        let claimed = thread::wait_register(target).claim(nk_ntabi::status::STATUS_USER_APC as u32);
+        if claimed.is_some() {
+            user_pending_slot(target).fetch_or(1, Ordering::Release);
+        }
+        claimed
+    }
+}
+
+/// Mark user-mode APC delivery pending on the running thread.
 pub fn set_user_pending() {
     let me = thread::current();
     if !me.is_null() {
@@ -420,6 +444,7 @@ pub unsafe extern "C" fn KeInsertQueueApc(
     // SAFETY: per the contract.
     unsafe {
         let target: *mut thread::Thread = (*apc).Thread.cast();
+        let mut is_user_apc = false;
         let (signal, woken) = {
             let _lock = thread::apc_lock(target).lock();
             if misc_flags(target).load(Ordering::Relaxed) & MISC_FLAG_APC_QUEUEABLE == 0
@@ -437,25 +462,13 @@ pub unsafe extern "C" fn KeInsertQueueApc(
                 return 1;
             }
             if (*apc).ApcMode != KERNEL_MODE {
-                // User-mode APC: wake the target if it is currently in an
-                // alertable `UserMode` wait, marking `UserApcPendingAll`.
-                // Full `SeqCst` fence after linking into the user APC queue
-                // pairs with the `SeqCst` fence in `wait::alertable_wait_begins`.
-                fence(Ordering::SeqCst);
-                let flags = misc_flags(target).load(Ordering::Acquire);
-                let wait_mode = AtomicU8::from_ptr(thread::object_field::<u8>(target, WAIT_MODE))
-                    .load(Ordering::Acquire) as i8;
-                if (flags & MISC_FLAG_ALERTABLE) != 0 && wait_mode == USER_MODE {
-                    user_pending_slot(target).fetch_or(1, Ordering::Release);
-                    if let Some(found) = thread::wait_register(target).claim(STATUS_USER_APC as u32)
-                    {
-                        (Signal::Unwait, found == nk_ke::Claimed::Asleep)
-                    } else {
-                        (Signal::Nothing, false)
-                    }
-                } else {
-                    (Signal::Nothing, false)
-                }
+                // Defer the `ALERTABLE`/`WAIT_MODE` check and `WaitRegister::claim`
+                // until after `apc_lock` (`Rank::Apc` = 217) is released so
+                // `wait::interrupt_for_user_apc` can take `target`'s `ObjectLock`
+                // (`Rank::DispatcherObject` = 11) atomically with
+                // `alertable_wait_begins` / `alertable_wait_over`.
+                is_user_apc = true;
+                (Signal::Nothing, false)
             } else {
                 let special = (*apc).NormalRoutine.is_none();
                 if target == thread::current() {
@@ -486,6 +499,19 @@ pub unsafe extern "C" fn KeInsertQueueApc(
             }
         };
         let boost = increment.clamp(0, i32::from(i8::MAX)) as i8;
+        if is_user_apc {
+            // Full `SeqCst` fence after linking into the user APC queue pairs
+            // with the `SeqCst` fence in `wait::alertable_wait_begins`.
+            fence(Ordering::SeqCst);
+            let user_woken = super::wait::interrupt_for_user_apc(target);
+            if boost > 0 {
+                thread::boost_priority(target, boost);
+            }
+            if user_woken {
+                thread::make_ready(target);
+            }
+            return 1;
+        }
         if boost > 0 {
             thread::boost_priority(target, boost);
         }
@@ -670,7 +696,7 @@ pub fn deliver() {
 
 /// `KiCheckForKernelApcDelivery`: the thread has left the region that
 /// held its kernel APCs back. At `PASSIVE_LEVEL` they run now; above,
-/// when the IRQL falls (`KE-14`).
+/// when the IRQL falls.
 ///
 /// # Safety
 /// `me` must be the live running thread.

@@ -128,7 +128,7 @@ pub fn pcr() -> *mut u8 {
     pcr as *mut u8
 }
 
-/// The generic kernel's state for this processor (`ARCH-5`: projects directly
+/// The generic kernel's state for this processor (projects directly
 /// to `CpuArea.generic` without forming `&CpuArea` over mutable `pcr` or
 /// `overflow_stack` bytes).
 pub fn percpu() -> &'static PerCpu {
@@ -153,7 +153,7 @@ pub fn irql() -> u8 {
 /// Set the IRQL: have the interrupt controller hold back everything at
 /// or below it. The caller has checked the change is legal.
 /// Set the current processor's hardware IRQL (`ICC_PMR_EL1`) without checking
-/// direction or guard ordering (`ARCH-15`).
+/// direction or guard ordering.
 ///
 /// # Safety
 /// Direct calls bypass `ke::irql`'s direction and LIFO guard checks; callers

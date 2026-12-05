@@ -97,10 +97,6 @@ pub struct Thread {
     /// Active `KeUserModeCallback` kernel frame chain head (lives on this
     /// thread's kernel stack while inside a user-mode callback), or null.
     callback_frame: *mut u8,
-    /// Lowered `TSS.RSP0` / `GS_KERNEL_RSP0` while inside a `KeUserModeCallback`
-    /// so interrupts and nested syscalls land below suspended kernel frames
-    /// (`0` when no callback is active -> use `active_stack().top`).
-    callback_rsp0: u64,
     /// Pending `NtCallbackReturn` status to be executed at the assembly boundary
     /// (`nk_syscall_entry` / `nk_trap_common`) once all inner Rust frames have
     /// returned cleanly (`0` = none, `(1 << 32) | (status as u32)` = pending).
@@ -117,16 +113,16 @@ pub struct Thread {
     /// UTF-16 thread description set by `NtSetInformationThread(ThreadNameInformation)`.
     thread_name: crate::ex::pushlock::PushLock<alloc::vec::Vec<u16>>,
     /// Interrupt-time timestamp when this thread was last enqueued on a ready
-    /// queue, used for anti-starvation aging boosts (KE-2).
+    /// queue, used for anti-starvation aging boosts.
     ready_since: AtomicU64,
     /// Per-thread stack of ranked passive `PushLock`s currently held by this
-    /// thread (unconditionally checked in all builds, KE-1).
+    /// thread (unconditionally checked in all builds).
     held_passive_ranks: core::cell::UnsafeCell<nk_ke::PassiveHeld>,
     /// Number of live thread-affine NK Rust RAII guards currently held on this
-    /// thread's stack (`ARCH-16`, `KE-8`).
+    /// thread's stack.
     live_guards: AtomicU32,
     /// Baseline of `live_guards` covered by the innermost enclosing SEH
-    /// `Guard::Base` / `Guard::Undo` / `drop_on_unwind` frame (`ARCH-16`).
+    /// `Guard::Base` / `Guard::Undo` / `drop_on_unwind` frame.
     unwind_covered: AtomicU32,
     /// Intrusive circular sentinel head of in-flight IRPs owned by this thread.
     irp_list: core::cell::UnsafeCell<nk_ntabi::ke::LIST_ENTRY>,
@@ -138,7 +134,7 @@ pub struct Thread {
     /// Guards the thread's APC queues (`ke::apc`).
     apc: SpinLock<()>,
     /// Guards this thread's intrusive `irp_list` (`IRP.ThreadListEntry`) at
-    /// `Rank::ThreadIrps` (ARCH-5, IO-2, IO-3).
+    /// `Rank::ThreadIrps`.
     irp_lock: SpinLock<()>,
     /// The processor whose ready queue the thread is on, plus one; zero
     /// while it is on none. Written under that queue's lock.
@@ -173,11 +169,15 @@ pub struct Thread {
     hide_from_debugger: AtomicBool,
     /// Set once `publish_cid` has inserted this thread into `PspCidTable`.
     cid_published: AtomicBool,
+    /// Owning `ex::tp::WorkerFactory` reference (raw `ObRef::into_typed_raw`)
+    /// when this thread was spawned by a worker factory, or sentinel `1` once
+    /// `ps::user::notify_thread_exit` has run.
+    worker_factory: AtomicPtr<core::ffi::c_void>,
     /// Start lifecycle state for unstarted threads (`0` = unstarted, `1` = started,
-    /// `2` = discarded) so `begin` and `discard` are mutually exclusive (`PS-1`).
+    /// `2` = discarded) so `begin` and `discard` are mutually exclusive.
     start_claimed: AtomicU8,
     /// Per-thread LIFO stack of `APC_LEVEL` `ke::irql::Raised` guards (such as
-    /// `FastMutexGuard`), which remain thread-affine across CPU migration (`KE-9`).
+    /// `FastMutexGuard`), which remain thread-affine across CPU migration.
     apc_irql_stack: core::cell::UnsafeCell<nk_ke::IrqlStack<16>>,
 }
 
@@ -185,6 +185,14 @@ pub struct Thread {
 // at 16-byte alignment with `ETHREAD` bytes at offset 0.
 unsafe impl ob::object::TypedBody for Thread {
     const TYPE: &'static ob::object::ObjectType = &ob::object::THREAD_TYPE;
+}
+
+impl Thread {
+    /// Atomic `WorkerFactory` back-reference slot cleared on user thread exit.
+    #[inline]
+    pub fn worker_factory(&self) -> &AtomicPtr<core::ffi::c_void> {
+        &self.worker_factory
+    }
 }
 
 /// Stack-allocated node linking an in-flight Win32k shadow syscall's pinned
@@ -211,7 +219,7 @@ const MAX_STRANDED: usize = MAX_SEGMENTS + 1;
 
 /// The most stack segments a thread runs on at once, beyond its own
 /// stack.
-pub const MAX_SEGMENTS: usize = 6;
+pub const MAX_SEGMENTS: usize = 8;
 
 /// Clock ticks between anti-starvation aging scans (~312 ms at 15.625 ms/tick).
 const AGE_SCAN_TICKS: u32 = 20;
@@ -234,7 +242,7 @@ pub struct Dispatcher {
     /// The idle thread is what is running here.
     idling: AtomicBool,
     /// Current priority of the thread running on this processor (0 when idle),
-    /// used by preemptive placement (KE-2).
+    /// used by preemptive placement.
     running_priority: AtomicU8,
     /// Clock ticks since the last ready-queue anti-starvation scan.
     age_ticks: AtomicU32,
@@ -513,7 +521,7 @@ pub fn previous_mode() -> i8 {
 /// Only the syscall/trap boundary (or `with_kernel_previous_mode` / selftest
 /// harnesses) may alter `PreviousMode`. Flipping `PreviousMode` to
 /// `KernelMode` while holding user-supplied pointers or handles bypasses
-/// probe and access checks (`SVC-6`).
+/// probe and access checks.
 pub(crate) unsafe fn set_previous_mode(mode: i8) -> i8 {
     let me = current();
     if me.is_null() {
@@ -530,7 +538,7 @@ pub(crate) unsafe fn set_previous_mode(mode: i8) -> i8 {
 }
 
 /// SEH unwind callback that restores `KTHREAD.PreviousMode` if an exception
-/// unwinds past a [`with_kernel_previous_mode`] frame (SEC-2).
+/// unwinds past a [`with_kernel_previous_mode`] frame.
 ///
 /// # Safety
 /// `ctx` encodes the saved `KPROCESSOR_MODE` (`i8`) in its low byte.
@@ -542,7 +550,7 @@ unsafe fn restore_previous_mode_unwind(ctx: *mut core::ffi::c_void) {
 
 /// Switch `KTHREAD.PreviousMode` to `KernelMode`, execute `work` behind an SEH
 /// [`Guard::Undo`](super::seh::Guard::Undo) frame, and restore the previous mode
-/// on both normal return and SEH unwind (SEC-2).
+/// on both normal return and SEH unwind.
 pub fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R {
     // SAFETY: paired with restore below and via SEH undo frame.
     let saved = unsafe { set_previous_mode(nk_ntabi::io::KERNEL_MODE) };
@@ -624,7 +632,7 @@ fn stack_pointer() -> u64 {
 /// # Safety
 /// `fresh` must be a valid kernel stack allocated by `mm::stack::alloc` and
 /// exclusively owned by the calling thread until popped via
-/// [`pop_segment`] / [`pop_segment_returning`] (`KE-2`).
+/// [`pop_segment`] / [`pop_segment_returning`].
 pub unsafe fn push_segment(fresh: Stack) -> Result<(), Stack> {
     let me = current();
     let sp = stack_pointer();
@@ -659,7 +667,7 @@ pub unsafe fn push_segment(fresh: Stack) -> Result<(), Stack> {
 /// # Safety
 /// Must pair with a prior [`push_segment`] on the running thread, and when
 /// `!unwinding` the thread must already have switched back off the popped
-/// segment (`KE-2`).
+/// segment.
 pub unsafe fn pop_segment_returning(unwinding: bool) -> Option<mm::stack::Stack> {
     let me = current();
     let sp = stack_pointer();
@@ -684,7 +692,7 @@ pub unsafe fn pop_segment_returning(unwinding: bool) -> Option<mm::stack::Stack>
     (!unwinding).then_some(segment)
 }
 
-/// Pop and free the top expanded-stack segment (`KE-2`).
+/// Pop and free the top expanded-stack segment.
 ///
 /// # Safety
 /// As [`pop_segment_returning`].
@@ -754,23 +762,6 @@ pub fn segments_in_use() -> usize {
     usize::from(unsafe { (*current()).segments_in_use })
 }
 
-/// Effective Ring-0 entry `RSP0` for `thread` on `stack`: preserves the
-/// lowered `callback_rsp0` whenever it lies within `stack`'s bounds, else
-/// falls back to `stack.top`.
-///
-/// # Safety
-/// `thread` is a live `Thread`.
-#[inline]
-unsafe fn effective_rsp0(thread: *const Thread, stack: Stack) -> u64 {
-    // SAFETY: per the contract.
-    let cb = unsafe { (*thread).callback_rsp0 };
-    if cb >= stack.base && cb <= stack.top {
-        cb
-    } else {
-        stack.top
-    }
-}
-
 /// Say that the running thread `me` now runs on `stack`: in its
 /// `KTHREAD`, as Windows reports a segment, and to this processor's
 /// overflow check.
@@ -779,19 +770,17 @@ unsafe fn effective_rsp0(thread: *const Thread, stack: Stack) -> u64 {
 /// `me` is the running thread, at `DISPATCH_LEVEL`.
 unsafe fn publish_stack(me: *mut Thread, stack: Stack) {
     // SAFETY: per the contract.
-    let eff_top = unsafe { effective_rsp0(me, stack) };
-    // SAFETY: per the contract.
     unsafe {
-        field::<u64>(me, layout::INITIAL_STACK).write(eff_top);
+        field::<u64>(me, layout::INITIAL_STACK).write(stack.top);
         field::<u64>(me, layout::STACK_BASE).write(stack.top);
         field::<u64>(me, layout::STACK_LIMIT).write(stack.base);
     }
     // SAFETY: `stack` is the running thread's live kernel stack.
-    unsafe { arch::set_kernel_stack(stack.base, eff_top) };
+    unsafe { arch::set_kernel_stack(stack.base, stack.top) };
 }
 
 /// # Safety
-/// `thread` must point to a live `Thread` that is now running on this processor (`KE-14`).
+/// `thread` must point to a live `Thread` that is now running on this processor.
 unsafe fn set_current(thread: *mut Thread) {
     // SAFETY: the field is this processor's, an aligned pointer; drivers
     // read it but never write it.
@@ -837,7 +826,6 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         (&raw mut (*thread).active_ef).write(0);
         (&raw mut (*thread).force_iret).write(false);
         (&raw mut (*thread).callback_frame).write(core::ptr::null_mut());
-        (&raw mut (*thread).callback_rsp0).write(0);
         (&raw mut (*thread).pending_cb_return).write(AtomicU64::new(0));
         (&raw mut (*thread).suspend_count).write(AtomicU32::new(0));
         (&raw mut (*thread).queue).write(AtomicPtr::new(core::ptr::null_mut()));
@@ -874,8 +862,6 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
             .write(core::cell::UnsafeCell::new(core::ptr::null_mut()));
         // Every thread NK makes is a system thread.
         field::<u32>(thread, layout::MISC_FLAGS).write(layout::MISC_FLAG_SYSTEM_THREAD);
-        // Assign default security descriptor from creator's effective token (`ARCH-4`).
-        let _ = crate::se::assign_default_sd(thread.cast(), false);
         super::apc::init_thread(thread);
         super::wait::init_thread(thread);
         super::mutex::init_thread(thread);
@@ -895,6 +881,16 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         let tid = crate::ps::process::new_thread_id();
         field::<[u64; 2]>(thread, layout::CID).write([nk_ntabi::process::SYSTEM_PROCESS_ID, tid]);
         set_state(thread, state);
+        // Assign default security descriptor before the thread can be published
+        // or returned; fail closed on pool exhaustion instead of leaving a null SD.
+        // Mark `idle` so `deleted()` skips `UNCOUNTED_OBJECTS` (counters and
+        // stack ownership are only transferred after `allocate()` succeeds; the
+        // caller frees `stack` on `None`).
+        if !crate::se::assign_default_sd(thread.cast(), false) {
+            (&raw mut (*thread).idle).write(true);
+            ob::object::dereference(thread.cast());
+            return None;
+        }
     }
     Some(thread)
 }
@@ -976,7 +972,7 @@ fn create_thread(
 /// Create a thread as [`create_referenced`] does, but do not make it
 /// ready or publish its CID yet: it is published and runs once [`begin`]
 /// has started it, or never, if [`discard`] takes it back. For a creator
-/// that has something to do that may fail before the thread may run (`PS-1`).
+/// that has something to do that may fail before the thread may run.
 pub fn create_unstarted(
     entry: Entry,
     argument: usize,
@@ -1052,7 +1048,7 @@ pub unsafe fn set_teb(thread: *mut Thread, teb: u64) {
     }
 }
 
-/// Set/get the active syscall `KEXCEPTION_FRAME` pointer on the running thread (`KE-2`).
+/// Set/get the active syscall `KEXCEPTION_FRAME` pointer on the running thread.
 ///
 /// # Safety
 /// `ef` must be `0` or the address of a live `KEXCEPTION_FRAME` on the running
@@ -1121,7 +1117,7 @@ pub fn callback_frame() -> *mut u8 {
 
 /// Record a pending `NtCallbackReturn` status on the running thread so the
 /// syscall assembly exit transfers to `nk_callback_return` only after all
-/// inner Rust frames have returned cleanly (`ARCH-17`).
+/// inner Rust frames have returned cleanly.
 pub fn set_pending_callback_return(status: nk_ntabi::status::NTSTATUS) {
     let me = current();
     let encoded = (1u64 << 32) | u64::from(status as u32);
@@ -1150,33 +1146,6 @@ pub unsafe fn set_callback_frame(frame: *mut u8) {
     let me = current();
     // SAFETY: `me` is the running thread.
     unsafe { (*me).callback_frame = frame };
-}
-
-/// Read the running thread's active `KeUserModeCallback` lowered `RSP0` (`0` = none).
-#[allow(dead_code)]
-pub fn callback_rsp0() -> u64 {
-    let me = current();
-    // SAFETY: `me` is the running thread.
-    unsafe { (*me).callback_rsp0 }
-}
-
-/// Update the running thread's lowered `RSP0` (`0` = restore normal `active_stack().top`)
-/// and immediately reprogram the current CPU's `TSS.RSP0` / `GS_KERNEL_RSP0`.
-///
-/// # Safety
-/// Must be called with interrupts disabled (or before returning to Ring 3)
-/// with `rsp0 == 0` or a 16-byte-aligned address inside the current kernel stack.
-#[allow(dead_code)]
-pub unsafe fn set_callback_rsp0(rsp0: u64) {
-    let me = current();
-    // SAFETY: `me` is the running thread.
-    unsafe {
-        (*me).callback_rsp0 = rsp0;
-        let stack = active_stack(me);
-        let eff = effective_rsp0(me, stack);
-        field::<u64>(me, layout::INITIAL_STACK).write(eff);
-        arch::set_kernel_stack(stack.base, eff);
-    }
 }
 
 /// Active kernel stack bounds `(base, top)` for the running thread.
@@ -1414,7 +1383,7 @@ pub fn drain_shadow_pins(mut f: impl FnMut(usize, usize)) {
 }
 
 /// Private helper to operate on the running thread's `held_passive_ranks`
-/// without exposing `&mut PassiveHeld` to arbitrary re-entrant closures (`KE-3`).
+/// without exposing `&mut PassiveHeld` to arbitrary re-entrant closures.
 fn with_passive_ranks_inner<R>(f: impl FnOnce(&mut nk_ke::PassiveHeld) -> R) -> Option<R> {
     let me = current();
     if me.is_null() {
@@ -1427,33 +1396,33 @@ fn with_passive_ranks_inner<R>(f: impl FnOnce(&mut nk_ke::PassiveHeld) -> R) -> 
     Some(f(unsafe { &mut *(*me).held_passive_ranks.get() }))
 }
 
-/// Record acquisition of passive lock `id` at `rank` on the running thread (`KE-3`).
+/// Record acquisition of passive lock `id` at `rank` on the running thread.
 pub fn passive_ranks_enter(id: usize, rank: u8) -> Option<Result<(), nk_ke::PassiveViolation>> {
     with_passive_ranks_inner(|h| h.acquire(id, rank))
 }
 
-/// Record release of passive lock `id` on the running thread (`KE-3`).
+/// Record release of passive lock `id` on the running thread.
 pub fn passive_ranks_leave(id: usize) {
     let _ = with_passive_ranks_inner(|h| h.release(id));
 }
 
-/// Whether the running thread currently holds ranked passive lock `id` (`KE-3`).
+/// Whether the running thread currently holds ranked passive lock `id`.
 pub fn passive_ranks_contains(id: usize) -> bool {
     with_passive_ranks_inner(|h| h.contains(id)).unwrap_or(false)
 }
 
-/// Highest passive lock rank held by the running thread, or `0` if none (`KE-3`).
+/// Highest passive lock rank held by the running thread, or `0` if none.
 pub fn passive_ranks_max_rank() -> u8 {
     with_passive_ranks_inner(|h| h.max_rank()).unwrap_or(0)
 }
 
-/// Number of ranked passive locks currently held by the running thread (`KE-3`).
+/// Number of ranked passive locks currently held by the running thread.
 pub fn passive_ranks_depth() -> usize {
     with_passive_ranks_inner(|h| h.depth()).unwrap_or(0)
 }
 
-/// Inspect or update the running thread's `APC_LEVEL` raised-IRQL stack
-/// (`KE-9`). Returns `None` during early boot before threading starts.
+/// Inspect or update the running thread's `APC_LEVEL` raised-IRQL stack.
+/// Returns `None` during early boot before threading starts.
 pub(super) fn with_apc_irql_stack<R>(f: impl FnOnce(&mut nk_ke::IrqlStack<16>) -> R) -> Option<R> {
     let me = current();
     if me.is_null() {
@@ -1464,7 +1433,7 @@ pub(super) fn with_apc_irql_stack<R>(f: impl FnOnce(&mut nk_ke::IrqlStack<16>) -
     Some(f(unsafe { &mut *(*me).apc_irql_stack.get() }))
 }
 
-/// Record acquisition of a thread-affine NK Rust RAII guard on the current thread (`ARCH-16`).
+/// Record acquisition of a thread-affine NK Rust RAII guard on the current thread.
 #[inline]
 pub(crate) fn guard_enter() {
     let me = current();
@@ -1474,7 +1443,7 @@ pub(crate) fn guard_enter() {
     }
 }
 
-/// Record drop of a thread-affine NK Rust RAII guard on the current thread (`ARCH-16`).
+/// Record drop of a thread-affine NK Rust RAII guard on the current thread.
 #[inline]
 pub(crate) fn guard_leave() {
     let me = current();
@@ -1675,7 +1644,7 @@ pub(crate) fn alert_thread_by_thread_id(
 }
 
 /// Start a thread from [`create_unstarted`]. Publishes the thread into
-/// `PspCidTable` (if not already published) and readies it atomically (`PS-1`).
+/// `PspCidTable` (if not already published) and readies it atomically.
 ///
 /// # Safety
 /// `thread` came from `create_unstarted` and has been neither started
@@ -1705,7 +1674,7 @@ pub unsafe fn discard(thread: *mut Thread) {
     // SAFETY: per the contract: the thread is on no queue and never
     // ran, so nothing waits on it and nothing uses its stack. Claim the
     // discard transition atomically and remove any CID entry before freeing
-    // the stack so no concurrent caller can start or schedule it (`PS-1`).
+    // the stack so no concurrent caller can start or schedule it.
     unsafe {
         if (*thread)
             .start_claimed
@@ -2055,7 +2024,7 @@ pub fn tick() {
 
 /// Scan this processor's ready queues for a starved dynamic-band thread
 /// waiting longer than `STARVE_THRESHOLD_100NS` and boost it to priority 15
-/// (matching Windows' balance-set anti-starvation boost, KE-2).
+/// (matching Windows' balance-set anti-starvation boost).
 ///
 /// Must be called at `DISPATCH_LEVEL` with no spin lock held.
 fn age_starved_ready(dispatcher: &Dispatcher) {
@@ -2294,8 +2263,7 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
         set_state(next, layout::state::RUNNING);
         set_current(next);
         let next_stack = active_stack(next);
-        let next_top = effective_rsp0(next, next_stack);
-        arch::set_kernel_stack(next_stack.base, next_top);
+        arch::set_kernel_stack(next_stack.base, next_stack.top);
         let old_proc =
             field::<*mut crate::ps::process::Process>(me, layout::APC_STATE_PROCESS).read();
         let new_proc =
@@ -2306,7 +2274,10 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
         }
         let old_teb = field::<u64>(me, layout::TEB).read();
         let new_teb = field::<u64>(next, layout::TEB).read();
-        if old_teb != new_teb {
+        // Always reload when switching to (or away from) a user thread: Ring 3
+        // can zero its own GS/TPIDR_EL0 base, so `old_teb == new_teb` does not
+        // guarantee the hardware register still holds `new_teb`.
+        if new_teb != 0 || old_teb != 0 {
             arch::set_user_gs_base(new_teb);
         }
         dispatcher.previous.store(me, Ordering::Release);
@@ -2663,7 +2634,7 @@ pub fn active_queue() -> *mut nk_ntabi::ke::KQUEUE {
     unsafe { (*me).queue.load(Ordering::Acquire) }
 }
 
-/// Record the calling thread's active `KQUEUE` association (`KE-2`).
+/// Record the calling thread's active `KQUEUE` association.
 ///
 /// # Safety
 /// `queue` must be null or point to a live `KQUEUE` whose `ObjectLock` guards
@@ -2704,11 +2675,14 @@ pub unsafe fn clear_queue_from_link(link: *mut nk_ntabi::ke::LIST_ENTRY) {
 /// zero processor spinlock guards, zero ranked passive locks, zero active
 /// `KeUserModeCallback` frames (`callback_frame().is_null()`), and zero
 /// stack-linked objects on any live Rust frame above this call, because
-/// `exit()` switches away permanently without running destructors (`KE-8`, `ARCH-7`).
+/// `exit()` switches away permanently without running destructors.
 pub unsafe fn exit() -> ! {
     irql::expect_passive("thread exit");
     let live = live_guards();
-    let spin = arch::percpu().spin_guard_depth();
+    let spin = {
+        let _irq = arch::InterruptsOff::new();
+        arch::percpu().spin_guard_depth()
+    };
     let passive = passive_ranks_depth();
     let apc_irql = with_apc_irql_stack(|s| s.depth()).unwrap_or(0);
     let cb_active = !callback_frame().is_null();
@@ -2898,7 +2872,7 @@ pub unsafe fn boost_priority(thread: *mut Thread, increment: i8) {
 
 /// Temporarily boost a dynamic-band thread (`base in 1..=15`) up to at least
 /// `target.min(15)` (used by ERESOURCE priority inheritance and ready-queue
-/// anti-starvation aging, KE-2). Decays back to `BasePriority` on quantum
+/// anti-starvation aging). Decays back to `BasePriority` on quantum
 /// expiry.
 ///
 /// # Safety
@@ -3151,7 +3125,7 @@ pub unsafe fn raise_ready_selftest(from: u8, to: u8) -> bool {
 }
 
 /// Run `f` with `thread`'s intrusive IRP list sentinel head (`IRP.ThreadListEntry`)
-/// while holding `thread`'s `Rank::ThreadIrps` spin lock (ARCH-5, IO-2, IO-3).
+/// while holding `thread`'s `Rank::ThreadIrps` spin lock.
 ///
 /// # Safety
 /// `thread` is a live `Thread` object.

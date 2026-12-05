@@ -272,7 +272,12 @@ pub fn sample() -> (Writer, Sample) {
     hive.patch16(gamma, 2, 0x30);
     hive.patch(gamma, 4, 0x1234);
     hive.patch(gamma, 8, 0x01D9_0000);
-    let sk = hive.security(root, &[1, 0, 4, 0x80, 9, 9]);
+    let sk = hive.security(
+        root,
+        &[
+            1, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+    );
     let dword = hive.value("dword", true, 4, &[0x78, 0x56, 0x34, 0x12]);
     let text = hive.value("text", true, 1, &wide("regf\0"));
     let big = hive.value("big", true, 3, &big_data());

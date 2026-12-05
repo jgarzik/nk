@@ -362,7 +362,7 @@ pub unsafe extern "C" fn FsRtlTeardownPerFileContexts(per_file_ptr: *mut *mut c_
     seh::drop_on_unwind(to_free.into_iter(), |iter| {
         for (ctx, cb) in iter {
             if let Some(free_fn) = cb {
-                // SAFETY: driver-supplied `FreeCallback` invoked outside lock through SEH (`FSCC-4`).
+                // SAFETY: driver-supplied `FreeCallback` invoked outside lock through SEH.
                 unsafe {
                     seh::call(
                         free_fn as *const () as usize,
@@ -377,7 +377,7 @@ pub unsafe extern "C" fn FsRtlTeardownPerFileContexts(per_file_ptr: *mut *mut c_
 
 /// [`FsRtlInsertPerFileObjectContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlinsertperfileobjectcontext).
 ///
-/// Stored directly in `FILE_OBJECT`'s `own_front` [`NkFileExt`] (ARCH-1, OB-3)
+/// Stored directly in `FILE_OBJECT`'s `own_front` [`NkFileExt`]
 /// so contexts remain accessible through `IRP_MJ_CLOSE` and die with the file
 /// object block.
 ///
@@ -397,7 +397,7 @@ pub unsafe extern "C" fn FsRtlInsertPerFileObjectContext(
     };
     let mut list = ext.contexts.lock();
     let addr = ctx.addr();
-    // Deduplicate identical context pointers (ARCH-1).
+    // Deduplicate identical context pointers.
     if list.contains(&addr) {
         return STATUS_INVALID_PARAMETER;
     }

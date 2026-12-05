@@ -347,7 +347,7 @@ pub unsafe extern "C" fn IoVerifyVolume(
     /// Holds the critical region, `device->DeviceLock`, and optional `vpb` /
     /// `target` references across `IofCallDriver`, releasing them in exact
     /// reverse acquisition order (`target` -> `vpb` -> `DeviceLock` ->
-    /// `CriticalRegionGuard`) on both normal return and SEH unwind (`KE-6`).
+    /// `CriticalRegionGuard`) on both normal return and SEH unwind.
     struct VerifyGuard {
         target: Option<*mut DEVICE_OBJECT>,
         vpb: Option<*mut VPB>,

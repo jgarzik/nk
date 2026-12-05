@@ -17,7 +17,7 @@ cd "$(dirname "$0")/.."
 case "${1:-}" in
 fast)  steps="fmt-check unsafe-check clippy fixtures test,boot-fast unwind-check" ok=GATE-FAST-OK ;;
 batch) steps="fmt-check unsafe-check clippy clippy-arm fixtures test,boot-gate ledger-check-x86 unwind-check" ok=GATE-OK ;;
-arm)   steps="clippy-arm fixtures-arm test-arm,boot-arm ledger-check-arm unwind-check-arm" ok=GATE-ARM-OK ;;
+arm)   steps="unsafe-check clippy-arm fixtures-arm test-arm,boot-arm ledger-check-arm unwind-check-arm" ok=GATE-ARM-OK ;;
 full)  steps="fmt-check unsafe-check clippy clippy-arm fixtures test,boot-full ledger-check unwind-check unwind-check-arm" ok=GATE-FULL-OK ;;
 *)     echo "usage: $0 fast|batch|arm|full" >&2; exit 2 ;;
 esac
@@ -63,7 +63,7 @@ if grep -qh '^DEGRADED:' "$out"/boot-*.out 2>/dev/null \
     ok=GATE-DEGRADED
 fi
 # What the batch gate next compares the tree with: this commit, if the
-# tree is this commit and the gate was not degraded (`TEST-1`). The full
+# tree is this commit and the gate was not degraded. The full
 # gate proves all the batch gate does.
 if [ "$ok" != GATE-DEGRADED ] \
     && { [ "$1" = batch ] || [ "$1" = full ]; } \

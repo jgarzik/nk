@@ -915,7 +915,7 @@ pub(crate) fn allocate_virtual_memory_ex<'s>(
             if kind == MEM_EXTENDED_PARAMETER_ADDRESS_REQUIREMENTS {
                 // SAFETY: `param.Type & 0xFF == MEM_EXTENDED_PARAMETER_ADDRESS_REQUIREMENTS`
                 // selects `param.Value` as `*const MEM_ADDRESS_REQUIREMENTS` from the
-                // single captured `param` snapshot (`SVC-2`, `SVC-4`).
+                // single captured `param` snapshot.
                 let req = unsafe {
                     UserIn::<MEM_ADDRESS_REQUIREMENTS>::new(
                         core::ptr::with_exposed_provenance(param.Value as usize),
@@ -1929,7 +1929,7 @@ pub(crate) fn get_write_watch(
         return Err(STATUS_INVALID_PARAMETER);
     }
     let target = TargetProcess::resolve(rq, process_handle, PROCESS_VM_OPERATION)?;
-    // Single-fetch initial entry capacity already captured by the thunk (`SVC-5`).
+    // Single-fetch initial entry capacity already captured by the thunk.
     let capacity = user_address_array.len_checked()? / size_of::<*mut c_void>();
     let req_base = base_address.addr() as u64;
     let start = page_down(req_base);
@@ -2136,10 +2136,9 @@ pub(crate) fn read_virtual_memory(
             status = STATUS_PARTIAL_COPY;
             break;
         };
-        // SAFETY: `_pin` pins `pa` in the PFN database for the duration of this block.
-        let src_slice =
-            unsafe { core::slice::from_raw_parts(phys_to_virt(pa).cast_const(), chunk) };
-        let copy_res = buffer.write_slice_at(copied, src_slice);
+        // SAFETY: `_pin` pins `pa` in the PFN database for the duration of this copy;
+        // raw pointer copy avoids forming `&[u8]` over a foreign user-writable frame.
+        let copy_res = unsafe { buffer.write_raw_at(copied, phys_to_virt(pa).cast_const(), chunk) };
         drop(_pin);
         if copy_res.is_err() {
             status = STATUS_ACCESS_VIOLATION;
@@ -2194,19 +2193,22 @@ pub(crate) fn write_virtual_memory(
             status = STATUS_PARTIAL_COPY;
             break;
         };
-        // SAFETY: `_pin` pins `pa` in the PFN database for the duration of this block.
-        let dst_slice = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(pa), chunk) };
-        let copy_res = if src_ptr.is_null()
-            || copied.checked_add(chunk).is_none_or(|e| e > src_avail)
-        {
-            Err(STATUS_ACCESS_VIOLATION)
-        } else {
-            // SAFETY: `[copied, copied + chunk)` is within `[0, src_avail)` and
-            // `src_ptr` is non-null; `copy_from_caller` probes/fault-copies for `UserMode`.
-            unsafe {
-                capture::copy_from_caller(dst_slice, src_ptr.wrapping_add(copied), rq.raw_mode())
-            }
-        };
+        let copy_res =
+            if src_ptr.is_null() || copied.checked_add(chunk).is_none_or(|e| e > src_avail) {
+                Err(STATUS_ACCESS_VIOLATION)
+            } else {
+                // SAFETY: `_pin` pins `pa` in the PFN database for the duration of this copy;
+                // raw pointer copy avoids forming `&mut [u8]` over a foreign user-mapped frame;
+                // `[copied, copied + chunk)` is within `[0, src_avail)` and `src_ptr` is non-null.
+                unsafe {
+                    capture::copy_from_caller_raw(
+                        phys_to_virt(pa),
+                        src_ptr.wrapping_add(copied),
+                        chunk,
+                        rq.mode(),
+                    )
+                }
+            };
         drop(_pin);
         if copy_res.is_err() {
             status = STATUS_ACCESS_VIOLATION;
@@ -3346,7 +3348,7 @@ pub(crate) fn flush_instruction_cache(
     Ok(STATUS_SUCCESS)
 }
 
-/// `NtManagePartition`: memory partition query/management service (`ARCH-C4`, `SEC-10`).
+/// `NtManagePartition`: memory partition query/management service (`ARCH-C4`).
 ///
 /// Validates non-null partition handles against `PARTITION_TYPE` and enforces
 /// the Windows `MEMORY_PARTITION_INFORMATION_CLASS` range (`0..=13`).

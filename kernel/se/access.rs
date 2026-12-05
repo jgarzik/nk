@@ -545,6 +545,20 @@ pub unsafe extern "C" fn SePrivilegeCheck(
     }
 }
 
+/// Check whether `rq` holds privilege `luid` (always `true` for `KernelMode`).
+pub(crate) fn check_privilege(rq: &crate::svc::capture::Requestor<'_>, luid: u64) -> bool {
+    if !rq.is_user() {
+        return true;
+    }
+    let Some((tok, imp_level)) =
+        crate::ke::thread::CurrentThread::get().and_then(|t| t.effective_token())
+    else {
+        return false;
+    };
+    let imp_ok = imp_level.is_none_or(|lvl| lvl >= nk_se::token::SECURITY_IMPERSONATION);
+    imp_ok && tok.privilege_enabled(luid)
+}
+
 /// [`SeSinglePrivilegeCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-sesingleprivilegecheck):
 /// whether the calling thread's subject holds one privilege, enabled.
 pub extern "C" fn SeSinglePrivilegeCheck(privilege: LUID, access_mode: i8) -> u8 {
@@ -648,7 +662,7 @@ fn nt_access_check_core<'s>(
         if psl.is_null() {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        // Single-fetch length already captured by the thunk (`SVC-5`).
+        // Single-fetch length already captured by the thunk.
         let l = ps.len_checked()? as u32;
         if l < size_of::<PRIVILEGE_SET>() as u32 {
             let _ = psl.write(size_of::<PRIVILEGE_SET>() as u32);

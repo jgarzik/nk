@@ -39,7 +39,7 @@ pub fn init() -> Result<(), &'static str> {
     devapi::init()
 }
 
-/// `NtPlugPlayControl`: user-mode Plug and Play control interface (`ARCH-C4`, `SEC-10`).
+/// `NtPlugPlayControl`: user-mode Plug and Play control interface (`ARCH-C4`).
 ///
 /// Validates `pnp_control_class` against the Windows 10 `PLUGPLAY_CONTROL_CLASS`
 /// range (`0..=0x1C`), probes user-mode in/out buffers, and returns

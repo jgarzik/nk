@@ -270,7 +270,7 @@ pub unsafe extern "C" fn KeRemoveQueue(
         Some(_) => None, // absolute system time passed straight through
     };
 
-    // Fast path (KE-5): only take `QUEUE_ATTACH_LOCK` on entry if this thread
+    // Fast path: only take `QUEUE_ATTACH_LOCK` on entry if this thread
     // was previously active on a *different* queue.
     let initial_q = thread::active_queue();
     if !initial_q.is_null() && initial_q != queue {

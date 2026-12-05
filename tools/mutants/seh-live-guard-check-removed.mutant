@@ -1,0 +1,7 @@
+# seh::call(Guard::Nothing) drops its live-guard check, allowing a driver
+# call that can unwind past an uncovered Rust RAII guard without stopping.
+scenario: x86_64-neg-seh-live-guard
+fails: scenario
+file: kernel/ke/seh.rs
+replace:             if live != covered {
+with:             if false && live != covered {

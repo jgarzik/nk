@@ -39,8 +39,7 @@ fn read_pod_at<T: FromBytes>(bytes: &[u8], off: usize) -> Result<T, NTSTATUS> {
         .checked_add(core::mem::size_of::<T>())
         .ok_or(STATUS_ACCESS_VIOLATION)?;
     let slice = bytes.get(off..end).ok_or(STATUS_ACCESS_VIOLATION)?;
-    // SAFETY: `T: FromBytes` and `slice.len() == size_of::<T>()`.
-    Ok(unsafe { core::ptr::read_unaligned(slice.as_ptr().cast::<T>()) })
+    T::read_from(slice).ok_or(STATUS_ACCESS_VIOLATION)
 }
 
 /// Capture optional send-side `ALPC_MESSAGE_ATTRIBUTES` (view, handle, context,
@@ -121,35 +120,30 @@ pub(super) fn capture_send_attrs<'s>(
 
     let mut handle_tx = None;
     let mut extra_handles_tx = Vec::new();
-    let capture_one_handle = |raw_handle: u64,
-                              hflags: u32,
-                              req_type: u32,
-                              desired: u32|
-     -> Result<HandleTransfer, NTSTATUS> {
-        let (obj, info) = handle::reference_for(raw_handle, None, 0, rq.handle_mode())?;
-        // SAFETY: `obj` is a live referenced object.
-        let ty = unsafe { object::type_of(obj.body()) };
-        let same_access = (hflags & ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS) != 0;
-        let effective_access = if same_access || desired == 0 {
-            info.granted
-        } else {
-            let req = ty.resolve_access(desired);
-            if rq.is_user() && (req & !info.granted) != 0 {
-                return Err(STATUS_ACCESS_DENIED);
-            }
-            req & info.granted
+    let capture_one_handle =
+        |raw_handle: u64, hflags: u32, desired: u32| -> Result<HandleTransfer, NTSTATUS> {
+            let (obj, info) = handle::reference_for(raw_handle, None, 0, rq.handle_mode())?;
+            // SAFETY: `obj` is a live referenced object.
+            let ty = unsafe { object::type_of(obj.body()) };
+            let same_access = (hflags & ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS) != 0;
+            let effective_access = if same_access || desired == 0 {
+                info.granted
+            } else {
+                let req = ty.resolve_access(desired);
+                if rq.is_user() && (req & !info.granted) != 0 {
+                    return Err(STATUS_ACCESS_DENIED);
+                }
+                req & info.granted
+            };
+            // Always derive the receiver-visible `ObjectType` from the kernel
+            // object's actual type rather than trusting the sender's attribute.
+            let type_code = alpc_object_type_code(ty);
+            Ok(HandleTransfer {
+                object_body: obj.into_raw().expose_provenance(),
+                object_type: type_code,
+                granted_access: effective_access,
+            })
         };
-        let type_code = if req_type != 0 {
-            req_type
-        } else {
-            alpc_object_type_code(ty)
-        };
-        Ok(HandleTransfer {
-            object_body: obj.into_raw().expose_provenance(),
-            object_type: type_code,
-            granted_access: effective_access,
-        })
-    };
     if (valid & ALPC_MESSAGE_HANDLE_ATTRIBUTE) != 0
         && let Some(off) = alpc_attr_offset(hdr.AllocatedAttributes, ALPC_MESSAGE_HANDLE_ATTRIBUTE)
     {
@@ -159,13 +153,12 @@ pub(super) fn capture_send_attrs<'s>(
             if count > 0 && !h.Handle.is_null() {
                 const STRIDE: usize = core::mem::size_of::<ALPC_HANDLE_ATTR32>();
                 // SAFETY: `h.Handle` and `h.ObjectType` (count) come from the
-                // single-fetched `ALPC_HANDLE_ATTR` snapshot `h` (`SVC-4`).
+                // single-fetched `ALPC_HANDLE_ATTR` snapshot `h`.
                 let arr_bytes =
                     unsafe { rq.nested_in_buf(h.Handle.cast(), count * STRIDE) }.capture_all()?;
                 for chunk in arr_bytes.as_chunks::<STRIDE>().0 {
-                    // SAFETY: `ALPC_HANDLE_ATTR32: FromBytes`; `chunk` has exact size `STRIDE`.
-                    let entry = unsafe {
-                        core::ptr::read_unaligned(chunk.as_ptr().cast::<ALPC_HANDLE_ATTR32>())
+                    let Some(entry) = ALPC_HANDLE_ATTR32::read_from(chunk) else {
+                        continue;
                     };
                     if entry.Handle == 0 {
                         continue;
@@ -173,7 +166,6 @@ pub(super) fn capture_send_attrs<'s>(
                     let ht = match capture_one_handle(
                         u64::from(entry.Handle),
                         entry.Flags | (h.Flags & !ALPC_HANDLEFLG_DUPLICATE_INDIRECT),
-                        entry.ObjectType,
                         entry.DesiredAccess,
                     ) {
                         Ok(ht) => ht,
@@ -204,7 +196,6 @@ pub(super) fn capture_send_attrs<'s>(
             handle_tx = Some(capture_one_handle(
                 h.Handle as u64,
                 h.Flags,
-                h.ObjectType,
                 h.DesiredAccess,
             )?);
         }
@@ -361,7 +352,7 @@ pub(super) fn write_recv_attrs(
 /// the current process directly via `mm::view::map_view_in_space`. When
 /// `allow_peer` is `false` (`NtAlpcCreateSectionView`), the section must belong
 /// to `caller_port` or its server group; when `true` (receiving a sender-transferred
-/// `ViewTransfer`), connected peers are also authorized (`ALPC-2`).
+/// `ViewTransfer`), connected peers are also authorized.
 pub(super) fn map_alpc_section_into_current(
     caller_port: PortId,
     section_id: u64,
@@ -651,7 +642,7 @@ pub(crate) fn alpc_delete_resource_reserve(
 
 /// `NtAlpcCreateSecurityContext`: capture the caller's token as an ALPC
 /// security context handle, clamping `QoS.ImpersonationLevel` to the caller's
-/// effective impersonation level (`SEC-1`).
+/// effective impersonation level.
 pub(crate) fn alpc_create_security_context<'s>(
     rq: &'s Requestor<'s>,
     port_handle: Handle,
@@ -667,7 +658,7 @@ pub(crate) fn alpc_create_security_context<'s>(
         nk_alpc::SECURITY_IMPERSONATION
     } else {
         attr_cap
-            .nested_user_in(capture::fields::ALPC_SECURITY_ATTR_QOS, rq)
+            .nested_user_in(capture::fields::ALPC_SECURITY_ATTR_QOS)
             .read()?
             .ImpersonationLevel
             .min(3)
@@ -675,7 +666,7 @@ pub(crate) fn alpc_create_security_context<'s>(
     let mut attr = attr_cap.into_inner();
     // Capture caller's effective token and impersonation level ceiling so a
     // thread impersonating at `Anonymous` or `Identification` can never create
-    // a security context claiming a higher impersonation level (`SEC-1`).
+    // a security context claiming a higher impersonation level.
     let captured = capture_current_sender();
     let imp_level = req_imp.min(captured.effective_level);
     let tok_ref = captured.token;
