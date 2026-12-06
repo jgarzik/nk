@@ -80,11 +80,11 @@ pub unsafe extern "C" fn RtlCompareMemory(
     b: *const c_void,
     length: usize,
 ) -> usize {
-    let bytes = |block: *const c_void| {
-        // SAFETY: per the contract: `at` is below `length`.
-        (0..length).map(move |at| unsafe { block.cast::<u8>().add(at).read() })
-    };
-    nk_rtl::string::compare_memory(bytes(a), bytes(b))
+    if length == 0 || a.is_null() || b.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract; both blocks are readable for `length` bytes.
+    unsafe { crate::arch::bytes::compare(a.cast::<u8>(), b.cast::<u8>(), length) }
 }
 
 /// [`RtlPrefixUnicodeString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlprefixunicodestring):

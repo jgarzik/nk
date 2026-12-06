@@ -2,6 +2,7 @@
 
 mod apic;
 mod atomic;
+pub mod bytes;
 mod chkstk;
 mod clock;
 mod cpu;

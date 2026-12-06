@@ -111,8 +111,8 @@ transmute_allowlist = [
 ]
 
 [production]
-interior_unsafe_fn = 1103
-unsafe_stmts = 13808
+interior_unsafe_fn = 1115
+unsafe_stmts = 13820
 safe_fn_raw_ptr = 321
 unsafe_impl_send_sync = 88
 missing_invariants = 20
@@ -147,8 +147,8 @@ atomics = 0
 seq_cst = 0
 
 [subsystems.arch]
-interior_unsafe_fn = 78
-unsafe_stmts = 479
+interior_unsafe_fn = 90
+unsafe_stmts = 491
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 4
 missing_invariants = 0

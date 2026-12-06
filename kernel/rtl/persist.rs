@@ -178,9 +178,9 @@ pub unsafe extern "C" fn RtlWriteNonVolatileMemory(
         return STATUS_INVALID_PARAMETER;
     }
     if size > 0 {
-        // SAFETY: per caller contract; `ptr::copy` tolerates overlap.
+        // SAFETY: per caller contract; `arch::bytes::move_` tolerates overlap.
         unsafe {
-            core::ptr::copy(source.cast::<u8>(), nv_destination.cast::<u8>(), size);
+            crate::arch::bytes::move_(nv_destination.cast::<u8>(), source.cast::<u8>(), size);
         }
     }
     if flags & RTL_NV_WRITE_NO_FLUSH == 0 {
