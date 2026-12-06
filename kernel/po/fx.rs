@@ -49,15 +49,31 @@ const LONGEST_IDLE_TIMEOUT: u64 = 0x3FFF_FFFF_FFFF_FFFF;
 struct RestEvent(core::pin::Pin<alloc::boxed::Box<ke::Event>>);
 
 impl RestEvent {
-    fn new_signaled() -> alloc::sync::Arc<Self> {
-        let ev = ke::Event::try_boxed(ke::EventKind::Notification, true)
-            .expect("po::fx: RestEvent allocation");
-        alloc::sync::Arc::new(Self(ev))
+    fn try_new_signaled() -> Result<alloc::sync::Arc<Self>, NTSTATUS> {
+        let ev = ke::Event::try_boxed(ke::EventKind::Notification, true)?;
+        Ok(alloc::sync::Arc::new(Self(ev)))
     }
 
     fn event(&self) -> core::pin::Pin<&ke::Event> {
         self.0.as_ref()
     }
+}
+
+fn allocate_parts(count: usize) -> Result<Vec<Part>, NTSTATUS> {
+    let mut parts = Vec::new();
+    parts
+        .try_reserve_exact(count)
+        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    for _ in 0..count {
+        parts.push(Part {
+            state: Component::new(),
+            rest: RestEvent::try_new_signaled()?,
+            latency: 0,
+            residency: 0,
+            perf_states: None,
+        });
+    }
+    Ok(parts)
 }
 
 /// One component of a registered device.
@@ -719,19 +735,10 @@ pub unsafe extern "C" fn PoFxRegisterDevice(
                  not implement dependencies between components"
             ));
         }
-        let mut parts = Vec::new();
-        if parts.try_reserve_exact(read.components.len()).is_err() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        for _ in &read.components {
-            parts.push(Part {
-                state: Component::new(),
-                rest: RestEvent::new_signaled(),
-                latency: 0,
-                residency: 0,
-                perf_states: None,
-            });
-        }
+        let parts = match allocate_parts(read.components.len()) {
+            Ok(parts) => parts,
+            Err(status) => return status,
+        };
         let fx = pool::alloc(size_of::<Fx>(), TAG_FX).cast::<Fx>();
         if fx.is_null() {
             return STATUS_INSUFFICIENT_RESOURCES;
