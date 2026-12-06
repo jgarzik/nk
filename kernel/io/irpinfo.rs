@@ -7,7 +7,6 @@
 use super::irp;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
-use nk_ntabi::process::UNIQUE_PROCESS_ID;
 use nk_ntabi::status::*;
 use nk_ntabi::thread::{DEVICE_TO_VERIFY, IO_BOOST_COUNT};
 
@@ -65,7 +64,6 @@ pub unsafe extern "C" fn IoRetrievePriorityInfo(
     thread: *mut crate::ke::thread::Thread,
     info: *mut u32,
 ) -> NTSTATUS {
-    use nk_ntabi::process::{BACKGROUND, FLAGS};
     use nk_ntabi::thread::{
         BASE_PRIORITY, CROSS_THREAD_FLAGS, PRIORITY, PROCESS, SCHEDULING_GROUP,
         THREAD_IO_PRIORITY_SHIFT, THREAD_PAGE_PRIORITY_SHIFT,
@@ -79,8 +77,11 @@ pub unsafe extern "C" fn IoRetrievePriorityInfo(
         info.add(3).write_unaligned(NORMAL);
         let thread = thread.cast::<u8>();
         let background = || {
-            let process = thread.add(PROCESS).cast::<*const u8>().read();
-            process.add(FLAGS).cast::<u32>().read() & BACKGROUND != 0
+            let process = thread
+                .add(PROCESS)
+                .cast::<*const crate::ps::process::Process>()
+                .read();
+            (&*process).is_background()
         };
         let flags = || thread.add(CROSS_THREAD_FLAGS).cast::<u32>().read();
         let io = if !irp.is_null() && (&raw const (*irp).Flags).read() & IRP_PRIORITY != 0 {
@@ -140,14 +141,13 @@ pub unsafe extern "C" fn IoRetrievePriorityInfo(
 /// # Safety
 /// As [`irp::IoGetRequestorProcess`].
 pub unsafe extern "C" fn IoGetRequestorProcessId(irp: *mut IRP) -> u32 {
-    // SAFETY: per the contract; the id is written once, when the
-    // process is made.
+    // SAFETY: per the contract; `Process` is a `SafeBody`.
     unsafe {
-        let process = irp::IoGetRequestorProcess(irp).cast::<u8>();
+        let process = irp::IoGetRequestorProcess(irp);
         if process.is_null() {
             return 0;
         }
-        process.add(UNIQUE_PROCESS_ID).cast::<usize>().read() as u32
+        (&*process).pid() as u32
     }
 }
 

@@ -1638,10 +1638,9 @@ unsafe fn complete_request(irp: *mut IRP) {
         && !req_proc.is_null()
         && ke::irql::current() <= nk_ntabi::pcr::APC_LEVEL
     {
-        // SAFETY: `req_proc` is pinned by `target_proc` / `tracked_thread_ref`.
-        unsafe {
-            crate::ps::process::with_attached_process_ptr(req_proc, || do_copy_and_iosb(true));
-        }
+        // SAFETY: `req_proc` is pinned by `target_proc` / `tracked_thread_ref` (`SafeBody`).
+        let proc = unsafe { &*req_proc };
+        crate::ps::process::with_attached_process(proc, || do_copy_and_iosb(true));
     } else {
         do_copy_and_iosb(false);
     }

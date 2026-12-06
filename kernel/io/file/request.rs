@@ -1601,19 +1601,14 @@ pub unsafe fn try_fast_device_control(
     let event_ref = match event {
         Some(eh) => {
             // Strip bit 0 (suppress-IOCP flag) before resolving the event handle.
-            match handle::reference_for(
-                eh & !1,
-                Some(&raw const object::EVENT_TYPE),
-                0x2, // EVENT_MODIFY_STATE
+            let ev = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(
+                nk_ntabi::ob::Handle::from_u64(eh & !1),
                 rq,
-            ) {
-                Ok((ev, _)) => {
-                    // SAFETY: `ev` is a live `KEVENT`.
-                    unsafe { ke::wait::KeResetEvent(ev.body().cast()) };
-                    Some(ev)
-                }
-                Err(st) => return Err(st),
-            }
+            )?
+            .into_inner();
+            // SAFETY: `ev` is a live `KEVENT`.
+            unsafe { ke::wait::KeResetEvent(ev.as_ptr()) };
+            Some(ev)
         }
         None => None,
     };
@@ -1632,7 +1627,7 @@ pub unsafe fn try_fast_device_control(
             unsafe { object::dereference(ptr.cast()) };
         }
     }
-    let ev_raw = event_ref.map_or(core::ptr::null_mut(), ObRef::into_raw);
+    let ev_raw = event_ref.map_or(core::ptr::null_mut(), ObRef::into_typed_raw);
     let guard = if ev_raw.is_null() {
         Guard::Nothing
     } else {
@@ -1661,13 +1656,14 @@ pub unsafe fn try_fast_device_control(
         )
     } as u8;
     // SAFETY: `ke::seh::call` returned normally, so reclaim ownership of `ev_raw`.
-    let event_ref = (!ev_raw.is_null()).then(|| unsafe { ObRef::adopt(ev_raw) });
+    let event_ref =
+        (!ev_raw.is_null()).then(|| unsafe { ObRef::<nk_ntabi::ke::KEVENT>::adopt_typed(ev_raw) });
     if handled == 0 {
         return Ok(None);
     }
     if let Some(ev) = event_ref {
         // SAFETY: `ev` is a live `KEVENT`.
-        unsafe { ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
+        unsafe { ke::wait::KeSetEvent(ev.as_ptr(), 0, 0) };
     }
     if apc_routine == 0 && apc_context != 0 && (user_event_raw & 1) == 0 {
         // SAFETY: `file` is live; check associated IOCP (`CompletionContext`).

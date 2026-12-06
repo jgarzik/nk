@@ -382,8 +382,8 @@ fn resolve_captured_oa_path(
         return Ok(rel_str);
     }
     let (body, _) = handle::reference_for(root as u64, None, 0, rq)?;
-    // SAFETY: `body` is a live referenced object.
-    let prefix = unsafe { crate::ob::query_name(body.body()) }
+    let prefix = body
+        .query_name()
         .map(|u| String::from_utf16_lossy(&u))
         .unwrap_or_default();
     if rel_str.is_empty() {
@@ -995,19 +995,13 @@ pub(crate) fn unload_key_ex(
     target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
     event: Handle,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const EVENT_MODIFY_STATE: u32 = 0x0002;
     let st = unload_key2(rq, target_key, 0)?;
     if nt_success(st)
         && !event.is_null()
-        && let Ok((ev, _)) = handle::reference_for(
-            event.as_u64(),
-            Some(&raw const object::EVENT_TYPE),
-            EVENT_MODIFY_STATE,
-            rq,
-        )
+        && let Ok(ev) = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event, rq)
     {
         // SAFETY: `ev` is a live `EVENT_TYPE` object (`KEVENT`).
-        unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
+        unsafe { crate::ke::wait::KeSetEvent(ev.as_ptr(), 0, 0) };
     }
     Ok(st)
 }

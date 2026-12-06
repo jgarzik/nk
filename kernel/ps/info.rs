@@ -67,9 +67,10 @@ pub fn terminate_process(
     exit_status: NTSTATUS,
 ) -> Result<NTSTATUS, NTSTATUS> {
     if process_handle.is_null() {
-        let me_proc = process::current_ptr();
-        // SAFETY: current process is live for the duration of this syscall.
-        unsafe { user::terminate_other_threads(me_proc, exit_status) };
+        if let Some(cp) = process::CurrentProcess::get() {
+            let me_proc = cp.reference();
+            user::terminate_other_threads(&me_proc, exit_status);
+        }
         return Ok(STATUS_SUCCESS);
     }
     if process_handle == nk_ntabi::ob::Handle::CURRENT_PROCESS {
@@ -80,14 +81,12 @@ pub fn terminate_process(
         return Ok(STATUS_SUCCESS);
     }
     let target = handle::lookup::<process::Process, process::ProcessTerminate>(process_handle, rq)?;
-    let me_proc = process::current_ptr();
-    if target.as_ptr() == me_proc {
+    if process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(&target)) {
         drop(target);
         user::request_terminate_current_process(exit_status);
         return Ok(STATUS_SUCCESS);
     }
-    // SAFETY: `target` holds a live reference to `EPROCESS`.
-    unsafe { user::mark_process_terminated(target.as_ptr(), exit_status) };
+    user::mark_process_terminated(&target, exit_status);
     Ok(STATUS_SUCCESS)
 }
 
@@ -104,28 +103,14 @@ pub fn get_next_process(
         0
     } else {
         let prev = handle::lookup::<process::Process, handle::NoAccess>(process_handle, rq)?;
-        // SAFETY: `prev` holds a live `EPROCESS`.
-        unsafe {
-            prev.as_ptr()
-                .cast::<u8>()
-                .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
-                .cast::<u64>()
-                .read()
-        }
+        prev.pid()
     };
     let (procs, _) = super::cid::snapshot_all();
     let mut candidates: alloc::vec::Vec<(u64, usize)> = procs
         .iter()
         .enumerate()
         .filter_map(|(idx, p)| {
-            // SAFETY: `p` holds a live `EPROCESS`.
-            let pid = unsafe {
-                p.as_ptr()
-                    .cast::<u8>()
-                    .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
-                    .cast::<u64>()
-                    .read()
-            };
+            let pid = p.pid();
             (pid > after_pid).then_some((pid, idx))
         })
         .collect();
@@ -160,15 +145,7 @@ pub fn get_next_thread(
 ) -> Result<NTSTATUS, NTSTATUS> {
     let proc_ref =
         handle::lookup::<process::Process, process::ProcessQueryInformation>(process_handle, rq)?;
-    // SAFETY: `proc_ref` holds a live `EPROCESS`.
-    let target_pid = unsafe {
-        proc_ref
-            .as_ptr()
-            .cast::<u8>()
-            .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
-            .cast::<u64>()
-            .read()
-    };
+    let target_pid = proc_ref.pid();
     let after_tid: u64 = if thread_handle.is_null() {
         0
     } else {
@@ -221,10 +198,7 @@ pub fn query_information_process(
 ) -> Result<NTSTATUS, NTSTATUS> {
     let target =
         handle::lookup_any::<process::Process, process::ProcessQueryAny>(process_handle, rq)?;
-    let proc_body = target.as_ptr();
-    // SAFETY: `target` keeps `proc_body` alive for the entire query.
-    let lock_cfg = || unsafe { (*proc_body).lock_config() };
-    let proc_raw = proc_body.cast::<u8>();
+    let lock_cfg = || target.lock_config();
     match class {
         PROCESS_BASIC_INFORMATION_CLASS => {
             const BASIC_LEN: u32 = size_of::<PROCESS_BASIC_INFORMATION>() as u32;
@@ -234,33 +208,15 @@ pub fn query_information_process(
                 return Ok(STATUS_INFO_LENGTH_MISMATCH);
             }
             let out_buf = information.into_out();
-            // SAFETY: `proc_body` is a live `EPROCESS` referenced by `target`.
-            let pbi = unsafe {
-                PROCESS_BASIC_INFORMATION {
-                    ExitStatus: core::sync::atomic::AtomicU32::from_ptr(
-                        proc_raw.add(proc_layout::EXIT_STATUS).cast::<u32>(),
-                    )
-                    .load(core::sync::atomic::Ordering::Acquire)
-                        as NTSTATUS,
-                    _pad0: 0,
-                    PebBaseAddress: proc_raw.add(proc_layout::PEB).cast::<*mut PEB>().read(),
-                    AffinityMask: crate::ke::smp::online() as usize,
-                    BasePriority: i32::from(
-                        core::sync::atomic::AtomicU8::from_ptr(
-                            proc_raw.add(proc_layout::BASE_PRIORITY),
-                        )
-                        .load(core::sync::atomic::Ordering::Acquire) as i8,
-                    ),
-                    _pad1: 0,
-                    UniqueProcessId: proc_raw
-                        .add(proc_layout::UNIQUE_PROCESS_ID)
-                        .cast::<usize>()
-                        .read(),
-                    InheritedFromUniqueProcessId: proc_raw
-                        .add(proc_layout::INHERITED_FROM_UNIQUE_PROCESS_ID)
-                        .cast::<usize>()
-                        .read(),
-                }
+            let pbi = PROCESS_BASIC_INFORMATION {
+                ExitStatus: target.exit_status(),
+                _pad0: 0,
+                PebBaseAddress: core::ptr::without_provenance_mut(target.peb() as usize),
+                AffinityMask: crate::ke::smp::online() as usize,
+                BasePriority: i32::from(target.base_priority() as i8),
+                _pad1: 0,
+                UniqueProcessId: target.pid() as usize,
+                InheritedFromUniqueProcessId: target.parent_pid() as usize,
             };
             if length == EXT_LEN {
                 return_length.write_opt(EXT_LEN)?;
@@ -274,9 +230,7 @@ pub fn query_information_process(
             }
         }
         PROCESS_TIMES_CLASS => {
-            // SAFETY: `proc_body` is live.
-            let create = unsafe { proc_raw.add(proc_layout::CREATE_TIME).cast::<i64>().read() };
-            let times: [i64; 4] = [create, 0, 0, 0];
+            let times: [i64; 4] = [target.create_time(), 0, 0, 0];
             write_info_struct(information.into_out(), length, return_length, times)
         }
         PROCESS_DEBUG_PORT_CLASS | PROCESS_WOW64_INFORMATION_CLASS => {
@@ -299,8 +253,7 @@ pub fn query_information_process(
             write_info_out(information.into_out(), length, return_length, &val)
         }
         PROCESS_SESSION_INFORMATION_CLASS => {
-            // SAFETY: `proc_body` is live.
-            let sid = unsafe { process::PsGetProcessSessionId(proc_body) };
+            let sid = target.session_id_opt().unwrap_or(0);
             let val = sid.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
@@ -330,8 +283,7 @@ pub fn query_information_process(
             write_info_out(information.into_out(), length, return_length, &val)
         }
         PROCESS_HANDLE_COUNT_CLASS => {
-            // SAFETY: `proc_body` is live.
-            let cnt = unsafe { handle::process_handle_count(proc_body) };
+            let cnt = handle::process_handle_count(&target);
             let val = cnt.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
@@ -346,14 +298,7 @@ pub fn query_information_process(
             write_info_out(information.into_out(), length, return_length, &val)
         }
         92 => {
-            // SAFETY: `proc_body` is live.
-            let seq = unsafe {
-                proc_raw
-                    .add(proc_layout::UNIQUE_PROCESS_ID)
-                    .cast::<u64>()
-                    .read()
-            };
-            let val = seq.to_le_bytes();
+            let val = target.pid().to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
         1 => {
@@ -401,26 +346,23 @@ pub fn query_information_process(
             )
         }
         PROCESS_COOKIE_CLASS => {
-            if rq.is_user() && !core::ptr::eq(proc_body, process::current_ptr()) {
+            if rq.is_user() && !process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(&target))
+            {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            // SAFETY: `proc_body` is live.
-            let cookie =
-                unsafe { process::user_state(proc_body) }.map_or(0x4E4B_0001u32, |s| s.cookie);
+            let cookie = target.user_state().map_or(0x4E4B_0001u32, |s| s.cookie);
             let val = cookie.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
         37 => {
-            // SAFETY: `proc_body` is live.
-            let info = unsafe { process::user_state(proc_body) }
+            let info = target
+                .user_state()
                 .map(|s| s.image_info)
                 .ok_or(STATUS_INVALID_INFO_CLASS)?;
             write_info_struct(information.into_out(), length, return_length, info)
         }
         PROCESS_IMAGE_FILE_NAME_CLASS | PROCESS_IMAGE_FILE_NAME_WIN32_CLASS => {
-            // SAFETY: `proc_body` is live; `image_path` is immutable after creation.
-            let path: &[u16] =
-                unsafe { process::user_state(proc_body) }.map_or(&[], |s| s.image_path.as_slice());
+            let path: &[u16] = target.user_state().map_or(&[], |s| s.image_path.as_slice());
             let str_bytes = path.len() * 2;
             let total = size_of::<UNICODE_STRING64>() + str_bytes + 2;
             return_length.write_opt(total as u32)?;
@@ -491,9 +433,7 @@ pub fn set_information_process(
     if information.is_null() && length != 0 {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    let proc_body = target.as_ptr();
-    // SAFETY: `target` keeps `proc_body` alive for the entire update.
-    let lock_cfg = || unsafe { (*proc_body).lock_config() };
+    let lock_cfg = || target.lock_config();
     match class {
         PROCESS_DEFAULT_HARD_ERROR_MODE_CLASS => {
             if length != 4 {
@@ -546,8 +486,7 @@ pub fn set_information_process(
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let sid = information.read::<u32>()?;
-            // SAFETY: `target` keeps `proc_body` alive.
-            Ok(unsafe { super::session::set_process_session(proc_body, sid) })
+            Ok(super::session::set_process_session(&target, sid))
         }
         PROCESS_EXECUTE_FLAGS_CLASS => {
             const MEM_EXECUTE_OPTION_PERMANENT: u32 = 0x08;
@@ -595,12 +534,7 @@ pub fn set_information_process(
                     nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE,
                     rq,
                 );
-            // SAFETY: `target` keeps `proc_body` alive.
-            let atom = unsafe {
-                core::sync::atomic::AtomicU8::from_ptr(
-                    proc_body.cast::<u8>().add(nk_ntabi::process::BASE_PRIORITY),
-                )
-            };
+            let atom = target.base_priority_atomic();
             if allow_raise {
                 atom.store(clamped, core::sync::atomic::Ordering::Release);
             } else {
@@ -646,10 +580,7 @@ pub fn set_information_process(
             let _ = information.read::<u8>()?;
             Ok(STATUS_SUCCESS)
         }
-        35 => {
-            // SAFETY: `target` keeps `proc_body` alive.
-            unsafe { set_process_tls_information(rq, proc_body, information, length) }
-        }
+        35 => set_process_tls_information(rq, &target, information, length),
         49 => {
             if length != size_of::<u64>() as u32 {
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
@@ -679,12 +610,9 @@ pub fn set_information_process(
 }
 
 /// Implement `NtSetInformationProcess(ProcessTlsInformation = 35)` (single-fetch).
-///
-/// # Safety
-/// `proc_body` is a live `EPROCESS`.
-unsafe fn set_process_tls_information(
+fn set_process_tls_information(
     rq: &capture::Requestor<'_>,
-    proc_body: *mut process::Process,
+    proc: &process::Process,
     information: capture::UserInOutBuf<'_>,
     length: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
@@ -696,7 +624,7 @@ unsafe fn set_process_tls_information(
     const MAX_TLS_INFO_BYTES: usize = 256 * 1024;
     const MAX_TLS_SLOTS: usize = 4096;
 
-    if proc_body != process::current_ptr() {
+    if !process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(proc)) {
         return Err(STATUS_ACCESS_DENIED);
     }
     let len = length as usize;
@@ -731,14 +659,7 @@ unsafe fn set_process_tls_information(
         out_buf.copy_from_slice(&buf)?;
     }
 
-    // SAFETY: `proc_body` is a live `EPROCESS`.
-    let pid = unsafe {
-        proc_body
-            .cast::<u8>()
-            .add(proc_layout::UNIQUE_PROCESS_ID)
-            .cast::<u64>()
-            .read()
-    };
+    let pid = proc.pid();
     let threads = super::cid::snapshot_process_threads(pid);
     let mut live_tebs: Vec<(usize, u64)> = Vec::new();
     for th_ref in &threads {
@@ -867,8 +788,7 @@ unsafe fn set_process_tls_information(
         }
         status
     };
-    // SAFETY: `proc_body` is a live `EPROCESS` kept alive by the caller.
-    let status = unsafe { process::with_attached_process_ptr(proc_body, run_tls) };
+    let status = process::with_attached_process(proc, run_tls);
     if status != STATUS_SUCCESS {
         return Err(status);
     }
@@ -947,18 +867,19 @@ pub fn query_information_thread(
             write_info_out(information, length, return_length, &val)
         }
         12 => {
-            // SAFETY: `th` is a live `ETHREAD` referenced by `target`.
-            let proc = unsafe {
-                thread::object_field::<*mut process::Process>(th, thread_layout::PROCESS).read()
-            };
-            // SAFETY: `proc` is the live owning `EPROCESS` of `th`.
-            let is_last: u32 = match unsafe { process::user_state(proc) } {
-                Some(st) => u32::from(
-                    st.active_threads
-                        .load(core::sync::atomic::Ordering::Acquire)
-                        <= 1,
-                ),
-                None => 0,
+            // SAFETY: `th` is a live `ETHREAD` whose owning `EPROCESS` outlives it (`SafeBody`).
+            let is_last: u32 = unsafe {
+                let proc =
+                    thread::object_field::<*mut process::Process>(th, thread_layout::PROCESS)
+                        .read();
+                match (&*proc).user_state() {
+                    Some(st) => u32::from(
+                        st.active_threads
+                            .load(core::sync::atomic::Ordering::Acquire)
+                            <= 1,
+                    ),
+                    None => 0,
+                }
             };
             let val = is_last.to_le_bytes();
             write_info_out(information, length, return_length, &val)
@@ -1096,20 +1017,16 @@ pub fn create_thread_ex<'s>(
     } else {
         None
     };
-    // SAFETY: `target_proc` holds a live `EPROCESS`; `assigned_sd` is installed
-    // before `publish_cid` and create-notify dispatch.
-    let th_ref = unsafe {
-        user::create_thread(
-            target_proc.as_ptr(),
-            start_routine.addr() as u64,
-            argument.addr() as u64,
-            maximum_stack_size as u64,
-            stack_size as u64,
-            false,
-            true,
-            assigned_sd.as_deref(),
-        )
-    }?;
+    let th_ref = user::create_thread(
+        &target_proc,
+        start_routine.addr() as u64,
+        argument.addr() as u64,
+        maximum_stack_size as u64,
+        stack_size as u64,
+        false,
+        true,
+        assigned_sd.as_deref(),
+    )?;
 
     if let Some((dst, size, ret_len)) = out_client_id
         && !dst.is_null()

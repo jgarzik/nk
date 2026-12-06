@@ -288,79 +288,97 @@ pub struct TypeProcedures {
     /// Optional prefix bytes reserved in front of `OBJECT_HEADER` (e.g.
     /// `ps::silo::CONTEXT_RECORD`). Must be a multiple of pool alignment.
     pub own_front: usize,
+    /// Whether this type's body is NK-owned and drivers must be refused from
+    /// allocating it via `ObCreateObject` (set automatically by
+    /// [`Kind::register`], or explicitly for NK-owned non-`SafeBody` types
+    /// such as `PROCESS_TYPE` and `THREAD_TYPE`).
+    pub nk_private: bool,
+    /// Whether this type's delete procedure is strictly `DISPATCH_LEVEL`-safe.
+    /// Safe by default (`false`): any type with a delete procedure defers final
+    /// deletion to a `PASSIVE_LEVEL` worker when the last reference drops above
+    /// `PASSIVE_LEVEL` unless this flag is set.
+    pub delete_at_dispatch: bool,
+}
+
+/// NK-private per-static-type metadata stored out-of-band from the driver-visible
+/// `OBJECT_TYPE` struct, indexed by `Index - FIRST_TYPE_INDEX`.
+#[derive(Clone, Copy)]
+struct TypeMeta {
+    own_front: usize,
+    nk_private: bool,
+    safe_body: bool,
+    delete_at_dispatch: bool,
 }
 
 /// Number of static built-in `ObjectType` descriptors in [`TYPES`].
 const STATIC_TYPE_COUNT: usize = TYPES.len();
 
-/// Per-static-type `own_front` prefix sizes indexed by `Index - FIRST_TYPE_INDEX`.
-static OWN_FRONT: [nk_ke::BootOnce<usize>; STATIC_TYPE_COUNT] =
+/// Unified NK-private metadata table for every static built-in [`ObjectType`].
+static TYPE_META: [nk_ke::BootOnce<TypeMeta>; STATIC_TYPE_COUNT] =
     [const { nk_ke::BootOnce::new() }; STATIC_TYPE_COUNT];
 
-/// Per-static-type NK-private marker indexed by `Index - FIRST_TYPE_INDEX`.
-/// Built-in [`SafeBody`] types are marked NK-private so `ObCreateObject` refuses
-/// foreign drivers allocating arbitrary-size zeroed bodies for them.
-static NK_PRIVATE: [nk_ke::BootOnce<()>; STATIC_TYPE_COUNT] =
-    [const { nk_ke::BootOnce::new() }; STATIC_TYPE_COUNT];
-
-const _: () = assert!(OWN_FRONT.len() == TYPES.len());
-const _: () = assert!(NK_PRIVATE.len() == TYPES.len());
+const _: () = assert!(TYPE_META.len() == TYPES.len());
 
 impl ObjectType {
-    /// Mark this static `ObjectType` as NK-private (its body is an NK-owned
-    /// [`SafeBody`] struct that drivers may not allocate via `ObCreateObject`).
-    pub(crate) fn mark_nk_private(&self) {
+    /// Validate a driver-supplied `POBJECT_TYPE` address against NK's static
+    /// [`TYPES`] and dynamic [`MADE`] tables by address equality, without
+    /// dereferencing an untrusted pointer.
+    pub fn from_driver_addr(addr: usize) -> Option<&'static ObjectType> {
+        if addr == 0 {
+            return None;
+        }
+        for &ty in &TYPES {
+            if core::ptr::from_ref(ty).addr() == addr {
+                return Some(ty);
+            }
+        }
+        for slot in &MADE {
+            let p = slot.load(Ordering::Acquire);
+            if !p.is_null() && p.addr() == addr {
+                // SAFETY: `MADE` entries are published permanently for the kernel's lifetime.
+                return Some(unsafe { &*p });
+            }
+        }
+        None
+    }
+
+    fn meta(&self) -> Option<TypeMeta> {
         let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
-        if let Some(slot) = NK_PRIVATE.get(idx) {
-            let _ = slot.try_init(());
+        TYPE_META.get(idx).and_then(|slot| slot.try_get().copied())
+    }
+
+    fn init_meta(&self, meta: TypeMeta) {
+        let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
+        if let Some(slot) = TYPE_META.get(idx) {
+            assert!(
+                slot.try_init(meta).is_ok(),
+                "ObjectType metadata registered twice for type index {}",
+                self.index()
+            );
         }
     }
 
-    /// Whether this `ObjectType` owns an NK-private [`SafeBody`] layout that
-    /// `ObCreateObject` must refuse.
+    /// Whether this `ObjectType` owns an NK-private layout that `ObCreateObject`
+    /// must refuse for foreign drivers.
     pub fn is_nk_private(&self) -> bool {
-        let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
-        if let Some(slot) = NK_PRIVATE.get(idx)
-            && slot.is_initialized()
-        {
-            return true;
-        }
-        // Static SafeBody types whose procedures are installed in `const` or
-        // without calling `Kind::register`.
-        core::ptr::eq(self, &raw const DIRECTORY_TYPE)
-            || core::ptr::eq(self, &raw const PARTITION_TYPE)
-            || core::ptr::eq(self, &raw const CALLBACK_TYPE)
-            || core::ptr::eq(self, &raw const WMI_GUID_TYPE)
-            || core::ptr::eq(self, &raw const SESSION_TYPE)
-            || core::ptr::eq(self, &raw const TOKEN_TYPE)
-            || core::ptr::eq(self, &raw const SECTION_TYPE)
-            || core::ptr::eq(self, &raw const JOB_TYPE)
-            || core::ptr::eq(self, &raw const IO_COMPLETION_TYPE)
-            || core::ptr::eq(self, &raw const KEY_TYPE)
-            || core::ptr::eq(self, &raw const ALPC_PORT_TYPE)
-            || core::ptr::eq(self, &raw const TM_TYPE)
-            || core::ptr::eq(self, &raw const RM_TYPE)
-            || core::ptr::eq(self, &raw const TX_TYPE)
-            || core::ptr::eq(self, &raw const EN_TYPE)
-            || core::ptr::eq(self, &raw const WAIT_COMPLETION_PACKET_TYPE)
-            || core::ptr::eq(self, &raw const TIMER_TYPE)
-            || core::ptr::eq(self, &raw const WORKER_FACTORY_TYPE)
-            || core::ptr::eq(self, &raw const ETW_REG_TYPE)
-            || core::ptr::eq(self, &raw const ETW_CONSUMER_TYPE)
+        self.meta().is_some_and(|m| m.nk_private)
     }
 
-    /// Register subsystem-owned procedures on this static `ObjectType` during
-    /// single-threaded early boot, keeping `kernel/ob` decoupled from upper
-    /// subsystems while preserving fixed exported `.data` `POBJECT_TYPE` globals.
+    /// Whether this `ObjectType` was registered as a [`SafeBody`] via
+    /// [`Kind::register`] or [`Kind::register_plain`] and must therefore be
+    /// constructed exclusively through [`create_in_place`] /
+    /// [`create_named_in_place`] (never raw [`create`] / [`create_named`]).
+    pub fn is_safe_body(&self) -> bool {
+        self.meta().is_some_and(|m| m.safe_body)
+    }
+
+    /// Install procedure pointers into `OBJECT_TYPE_INITIALIZER` without
+    /// touching `TYPE_META` (caller has already called `init_meta`).
     ///
     /// # Safety
     /// Must be called once during single-threaded early boot before any
     /// concurrent object creation or lookup on this type.
-    pub unsafe fn register_procedures(&self, procs: TypeProcedures) {
-        let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
-        if let Some(slot) = OWN_FRONT.get(idx) {
-            let _ = slot.try_init(procs.own_front);
-        }
+    unsafe fn install_procedures(&self, procs: TypeProcedures) {
         // SAFETY: per caller contract, single-threaded early boot before any
         // concurrent access to `self.0`.
         unsafe {
@@ -386,38 +404,43 @@ impl ObjectType {
         }
     }
 
+    /// Register subsystem-owned procedures on this static `ObjectType` during
+    /// single-threaded early boot, keeping `kernel/ob` decoupled from upper
+    /// subsystems while preserving fixed exported `.data` `POBJECT_TYPE` globals.
+    ///
+    /// # Safety
+    /// Must be called once during single-threaded early boot before any
+    /// concurrent object creation or lookup on this type.
+    pub unsafe fn register_procedures(&self, procs: TypeProcedures) {
+        self.init_meta(TypeMeta {
+            own_front: procs.own_front,
+            nk_private: procs.nk_private,
+            safe_body: false,
+            delete_at_dispatch: procs.delete_at_dispatch,
+        });
+        // SAFETY: per caller contract.
+        unsafe { self.install_procedures(procs) };
+    }
+
     /// How many bytes of NK's own an object of this type carries at
     /// the very front of its block, before any header: registered via
     /// [`TypeProcedures::own_front`]. A multiple of the pool's alignment,
     /// so the header after it stays aligned.
     fn own_front(&self) -> usize {
-        let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
-        OWN_FRONT
-            .get(idx)
-            .and_then(|slot| slot.try_get().copied())
-            .unwrap_or(0)
+        self.meta().map_or(0, |m| m.own_front)
     }
 
     /// Whether the type's delete procedure must run at `PASSIVE_LEVEL`.
     ///
-    /// Safe by default: any type with a `DeleteProcedure` (including `ALPC_PORT_TYPE`,
-    /// `SECTION_TYPE`, `JOB_TYPE`, `TIMER_TYPE`, KTM types, all Win32k types,
-    /// silo-context types, and driver-created types) defers final deletion to a
-    /// `PASSIVE_LEVEL` worker when the last reference drops above `PASSIVE_LEVEL`,
-    /// except the small whitelist of built-in types whose destructors are strictly
-    /// `DISPATCH_LEVEL`-safe (notably `THREAD_TYPE`, required for synchronous
-    /// burial in `after_switch`).
+    /// Safe by default: any type with a `DeleteProcedure` defers final deletion
+    /// to a `PASSIVE_LEVEL` worker when the last reference drops above
+    /// `PASSIVE_LEVEL`, unless its early-boot registration explicitly set
+    /// [`TypeProcedures::delete_at_dispatch`].
     fn deletes_at_passive(&self) -> bool {
         if self.delete_procedure().is_none() {
             return false;
         }
-        !(core::ptr::eq(self, &raw const THREAD_TYPE)
-            || core::ptr::eq(self, &raw const DEVICE_TYPE)
-            || core::ptr::eq(self, &raw const TOKEN_TYPE)
-            || core::ptr::eq(self, &raw const IO_COMPLETION_TYPE)
-            || core::ptr::eq(self, &raw const WAIT_COMPLETION_PACKET_TYPE)
-            || core::ptr::eq(self, &raw const CALLBACK_TYPE)
-            || core::ptr::eq(self, &raw const MUTANT_TYPE))
+        !self.meta().is_some_and(|m| m.delete_at_dispatch)
     }
 
     /// The type's name.
@@ -560,9 +583,16 @@ pub static FILE_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 9, &FILE_N
 
 /// Body of a `DIRECTORY_TYPE` object (`OBJECT_DIRECTORY_SIZE` bytes).
 #[repr(C)]
-pub struct DirectoryBody(pub [u8; nk_ntabi::ob::OBJECT_DIRECTORY_SIZE]);
+pub struct DirectoryBody([u8; nk_ntabi::ob::OBJECT_DIRECTORY_SIZE]);
 
-// SAFETY: `DIRECTORY_TYPE` bodies are allocated with `OBJECT_DIRECTORY_SIZE` bytes.
+impl DirectoryBody {
+    /// Construct a zeroed directory body.
+    pub const fn zeroed() -> Self {
+        Self([0; nk_ntabi::ob::OBJECT_DIRECTORY_SIZE])
+    }
+}
+
+// SAFETY: `DIRECTORY_TYPE` bodies are allocated via `create_in_place` as `DirectoryBody`.
 unsafe impl TypedBody for DirectoryBody {
     const TYPE: &'static ObjectType = &DIRECTORY_TYPE;
 }
@@ -586,9 +616,16 @@ crate::define_right!(nk_ntabi::ob::OBJECT_SYMBOLIC_LINK =>
 
 /// Body of a `PARTITION_TYPE` memory-partition object (16 bytes).
 #[repr(C)]
-pub struct PartitionBody(pub [u8; 16]);
+pub struct PartitionBody([u8; 16]);
 
-// SAFETY: `PARTITION_TYPE` bodies are allocated with 16 bytes.
+impl PartitionBody {
+    /// Construct a zeroed memory-partition body.
+    pub const fn zeroed() -> Self {
+        Self([0; 16])
+    }
+}
+
+// SAFETY: `PARTITION_TYPE` bodies are allocated via `create_in_place` as `PartitionBody`.
 unsafe impl TypedBody for PartitionBody {
     const TYPE: &'static ObjectType = &PARTITION_TYPE;
 }
@@ -1080,12 +1117,21 @@ fn header_tag(header_addr: u64, type_idx: u8) -> u32 {
     ((mix ^ (mix >> 32)) as u32) | 1
 }
 
-/// Choose the cookie from `seed` and initialize the deferred-deletion DPC.
-/// Called once, before any object exists.
+/// Choose the cookie from `seed`, initialize the deferred-deletion DPC, and
+/// register `ob`-owned static type metadata. Called once, before any object
+/// exists.
 pub fn init(seed: u64) {
     COOKIES.init(Cookies {
         type_cookie: (seed ^ seed >> 8 ^ seed >> 16) as u8,
         header_cookie: seed,
+    });
+    Kind::<DirectoryBody>::new().register_plain();
+    Kind::<PartitionBody>::new().register_plain();
+    MUTANT_TYPE.init_meta(TypeMeta {
+        own_front: 0,
+        nk_private: false,
+        safe_body: false,
+        delete_at_dispatch: true,
     });
     // SAFETY: static `DEFERRED_DPC` initialized once before any object is created.
     unsafe {
@@ -1339,17 +1385,19 @@ pub unsafe extern "C" fn ObAssignSecurity(
     if access_state.is_null() || object.is_null() || object_type.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    let Some(ty) = ObjectType::from_driver_addr(object_type.addr()) else {
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    };
     let body = object.cast::<u8>();
     let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
-    // SAFETY: `object_type` is a `'static` kernel `ObjectType`; `as_ptr` is caller-owned `ACCESS_STATE`.
-    let (ty, explicit_sd, subject_ctx) = unsafe {
+    // SAFETY: `as_ptr` is caller-owned `ACCESS_STATE`.
+    let (explicit_sd, subject_ctx) = unsafe {
         (
-            &*object_type,
             (&raw const (*as_ptr).SecurityDescriptor).read_unaligned(),
             &raw mut (*as_ptr).SubjectSecurityContext,
         )
     };
-    let is_dir = u8::from(core::ptr::eq(object_type, &raw const DIRECTORY_TYPE));
+    let is_dir = u8::from(core::ptr::eq(ty, &raw const DIRECTORY_TYPE));
     let mut new_sd = core::ptr::null_mut();
     // SAFETY: `parent_descriptor` and `explicit_sd` are null or valid security
     // descriptors; `subject_ctx` is a live subject security context.
@@ -1380,8 +1428,6 @@ pub unsafe extern "C" fn ObAssignSecurity(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     drop(copies);
-    // SAFETY: `object_type` is a valid static `ObjectType` from `type_of(body)`.
-    let ty = unsafe { &*object_type };
     let proc = ty.security_procedure();
     if proc.is_some() {
         return crate::ke::seh::drop_on_unwind(rel, |rel| {
@@ -1647,10 +1693,7 @@ pub unsafe extern "C" fn ObWaitForMultipleObjects(
             Ok(found) => found,
             Err(st) => return st,
         };
-        // SAFETY: `obj` is a live referenced object.
-        let ty = unsafe { type_of(obj.body()) };
-        // SAFETY: `obj` is live of type `ty`.
-        let Some(disp) = (unsafe { super::event::waitable_dispatcher(obj.body(), ty) }) else {
+        let Some(disp) = obj.waitable_dispatcher() else {
             return STATUS_INVALID_HANDLE;
         };
         if wait_type == 0 && ptrs.contains(&disp) {
@@ -1753,7 +1796,7 @@ pub(crate) fn compare_objects(
 ) -> Result<NTSTATUS, NTSTATUS> {
     let (a, _) = super::handle::reference_for(first_handle.as_u64(), None, 0, rq)?;
     let (b, _) = super::handle::reference_for(second_handle.as_u64(), None, 0, rq)?;
-    if a.body() == b.body() {
+    if a.ptr_eq(&b) {
         Ok(STATUS_SUCCESS)
     } else {
         Err(0xC000_01AC_u32 as i32) // STATUS_NOT_SAME_OBJECT
@@ -2005,19 +2048,49 @@ pub unsafe fn own_record_if_type(body: *mut u8, expected: &'static ObjectType) -
 
 /// Allocate a zeroed object of `size` bytes and type `ty`, with one
 /// reference: the caller's.
+///
+/// Refuses [`SafeBody`] types registered via [`Kind::register`] /
+/// [`Kind::register_plain`]: those must be constructed through
+/// [`create_in_place`] so their Rust invariants hold before the header
+/// authentication tag is published.
 pub fn create(ty: &'static ObjectType, size: usize) -> Option<*mut u8> {
-    allocate(ty, size, None)
+    if ty.is_safe_body() {
+        debug_assert!(
+            !ty.is_safe_body(),
+            "SafeBody ObjectType must be allocated via create_in_place"
+        );
+        return None;
+    }
+    allocate(ty, size, None, true)
 }
 
 /// As [`create`], for an object that will be given a name in the
 /// namespace (`ob::insert`): `name` is the name it will have in its
 /// directory, the last component of its path. The object carries
 /// Windows' name information; it is in no directory yet.
+///
+/// Refuses [`SafeBody`] types registered via [`Kind::register`] /
+/// [`Kind::register_plain`].
 pub fn create_named(ty: &'static ObjectType, size: usize, name: &[u16]) -> Option<*mut u8> {
-    allocate(ty, size, Some(name))
+    if ty.is_safe_body() {
+        debug_assert!(
+            !ty.is_safe_body(),
+            "SafeBody ObjectType must be allocated via create_named_in_place"
+        );
+        return None;
+    }
+    allocate(ty, size, Some(name), true)
 }
 
-fn allocate(ty: &'static ObjectType, size: usize, name: Option<&[u16]>) -> Option<*mut u8> {
+/// Allocate an object block with `OBJECT_HEADER` (and optional name prefix)
+/// populated. When `publish` is `false`, `OBJECT_HEADER.Reserved` stays zero
+/// until body initialization completes.
+fn allocate(
+    ty: &'static ObjectType,
+    size: usize,
+    name: Option<&[u16]>,
+    publish: bool,
+) -> Option<*mut u8> {
     let own = ty.own_front();
     let named = name.is_some();
     let front = own + if named { NAMED_PREFIX_SIZE } else { 0 };
@@ -2057,12 +2130,11 @@ fn allocate(ty: &'static ObjectType, size: usize, name: Option<&[u16]>) -> Optio
                 .InfoMask
                 .store(OB_INFOMASK_NAME, Ordering::Relaxed);
         }
-        // Publish authentication tag LAST (`Release`) so lock-free
-        // `verified_block_of_type` (`Acquire`) always observes the final
-        // `InfoMask` and `OBJECT_HEADER_NAME_INFO`.
-        (*header)
-            .Reserved
-            .store(header_tag(header as u64, ty.index()), Ordering::Release);
+        if publish {
+            (*header)
+                .Reserved
+                .store(header_tag(header as u64, ty.index()), Ordering::Release);
+        }
         Some(block.add(front + OBJECT_BODY))
     }
 }
@@ -2366,11 +2438,12 @@ pub unsafe extern "C" fn ObCreateObject(
     if object_type.is_null() || object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let ty = unsafe { &*object_type };
-    // Refuse driver `ObCreateObject` for NK-private `SafeBody` types so a
-    // misbehaving driver cannot mint arbitrary-size zeroed bodies that safe
-    // kernel code later borrows via `ObRef<T>: Deref`.
+    let Some(ty) = ObjectType::from_driver_addr(object_type.addr()) else {
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    };
+    // Refuse driver `ObCreateObject` for NK-private types (`SafeBody` types,
+    // `PROCESS_TYPE`, `THREAD_TYPE`) so a misbehaving driver cannot mint
+    // arbitrary-size zeroed bodies that kernel code later borrows.
     if ty.is_nk_private() {
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
@@ -3014,12 +3087,13 @@ pub enum Untyped {}
 /// `Opaque`.
 ///
 /// # Safety
-/// `Self` is a foreign-ABI C struct or raw byte prefix whose storage is accessed
+/// `Self` is a foreign-ABI C struct or raw byte prefix whose all-zero bit
+/// pattern is a valid uninitialized/initial state and whose storage is accessed
 /// solely via raw pointers under driver-ABI / explicit synchronization rules
 /// (never via Rust `&Self` / `&mut Self` references).
 pub unsafe trait ForeignAbi: 'static {}
 
-// SAFETY: driver-visible Windows ABI dispatcher, lock, list, and work-item structs.
+// SAFETY: driver-visible Windows ABI dispatcher, lock, list, rundown, and work-item structs.
 unsafe impl ForeignAbi for nk_ntabi::ke::KEVENT {}
 // SAFETY: as above.
 unsafe impl ForeignAbi for nk_ntabi::ke::KWAIT_BLOCK {}
@@ -3031,6 +3105,8 @@ unsafe impl ForeignAbi for nk_ntabi::ke::LIST_ENTRY {}
 unsafe impl ForeignAbi for nk_ntabi::ex::WORK_QUEUE_ITEM {}
 // SAFETY: as above.
 unsafe impl ForeignAbi for nk_ntabi::ex::ERESOURCE {}
+// SAFETY: as above.
+unsafe impl ForeignAbi for nk_ntabi::ex::EX_RUNDOWN_REF {}
 // SAFETY: plain byte array prefix (e.g. embedded EPROCESS/ETHREAD/KPCR bytes).
 unsafe impl<const N: usize> ForeignAbi for [u8; N] {}
 
@@ -3071,6 +3147,15 @@ impl<T> Opaque<T> {
     #[inline(always)]
     pub const fn as_ptr(&self) -> *mut T {
         self.inner.get()
+    }
+}
+
+impl<T: ForeignAbi> Opaque<T> {
+    /// Construct a zeroed `Opaque<T>` placeholder for in-place initialization
+    /// inside [`InitSlot::write_pinned`].
+    pub fn zeroed() -> Self {
+        // SAFETY: `ForeignAbi` guarantees all-zero bit patterns are valid for `T`.
+        Self::new(unsafe { core::mem::zeroed() })
     }
 }
 
@@ -3208,26 +3293,14 @@ impl ObRef {
         }
     }
 
-    /// The object's body.
-    pub fn body(&self) -> *mut u8 {
+    /// The object's raw body pointer, confined to `kernel/ob`.
+    pub(in crate::ob) fn body(&self) -> *mut u8 {
         self.body
     }
 
     /// The object's body, as the structure it is.
     pub fn cast<T>(&self) -> *mut T {
         self.body.cast()
-    }
-
-    /// The object's [`ObjectType`].
-    pub fn object_type(&self) -> &'static ObjectType {
-        // SAFETY: the reference this owns keeps the object, and its
-        // header, alive.
-        unsafe { type_of(self.body) }
-    }
-
-    /// Whether the object is of the type `ty`.
-    pub fn is(&self, ty: &ObjectType) -> bool {
-        core::ptr::eq(self.object_type(), ty)
     }
 
     /// Recover the body type by checking the object header's [`ObjectType`]
@@ -3248,6 +3321,114 @@ impl ObRef {
     /// Hand the reference on: it is the caller's to give up.
     pub fn into_raw(self) -> *mut u8 {
         self.take_raw_body()
+    }
+}
+
+impl<T> ObRef<T> {
+    /// Opaque body address key (never dereferenced directly; used for identity
+    /// comparisons, tracking tables, and trace keys).
+    #[inline(always)]
+    pub fn addr(&self) -> usize {
+        self.body.addr()
+    }
+
+    /// True if two references point to the same underlying OB object.
+    #[inline(always)]
+    pub fn ptr_eq<U>(&self, other: &ObRef<U>) -> bool {
+        core::ptr::eq(self.body, other.body)
+    }
+
+    /// The object's [`ObjectType`].
+    pub fn object_type(&self) -> &'static ObjectType {
+        // SAFETY: the reference this owns keeps the object, and its
+        // header, alive.
+        unsafe { type_of(self.body) }
+    }
+
+    /// Whether the object is of the type `ty`.
+    pub fn is(&self, ty: &ObjectType) -> bool {
+        core::ptr::eq(self.object_type(), ty)
+    }
+
+    /// Query the object's canonical NT namespace path, if it has one.
+    pub fn query_name(&self) -> Option<alloc::vec::Vec<u16>> {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { super::query_name(self.body) }
+    }
+
+    /// Perform an OB access check against this object's security descriptor.
+    pub fn check_access(
+        &self,
+        desired: u32,
+        mode: crate::svc::capture::PreviousMode,
+        force_access_check: bool,
+    ) -> Result<u32, NTSTATUS> {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { super::check_access(self.body, desired, mode.as_i8(), force_access_check) }
+    }
+
+    /// Replace this object's security descriptor with a self-relative copy of `sd`.
+    pub fn set_security(&self, sd: &[u8]) -> bool {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { super::security::set(self.body, sd) }
+    }
+
+    /// Query this object's security descriptor through `proc` (`SecurityProcedure`).
+    pub fn query_security_via_procedure(
+        &self,
+        proc: DriverFn<nk_ntabi::ob::OB_SECURITY_METHOD>,
+        security_information: u32,
+    ) -> Result<Option<alloc::vec::Vec<u8>>, NTSTATUS> {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { super::security::query_via_procedure(self.body, proc, security_information) }
+    }
+
+    /// Take a counted reference to this object's stored security descriptor.
+    pub fn reference_security(&self) -> *mut u8 {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { super::security::reference(self.body) }
+    }
+
+    /// Return the embedded `DISPATCHER_HEADER` (as `*mut c_void`) if this
+    /// object's type is waitable.
+    pub fn waitable_dispatcher(&self) -> Option<*mut c_void> {
+        let ty = self.object_type();
+        // SAFETY: `self` owns a live OB reference of `ty`.
+        unsafe { super::event::waitable_dispatcher(self.body, ty) }
+    }
+
+    /// Borrow a counted reference to this object's security descriptor, if set.
+    pub fn security_descriptor(&self) -> Option<super::security::SdRef> {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { super::security::SdRef::get(self.body) }
+    }
+
+    /// Current OB handle count of this object.
+    pub fn handle_count(&self) -> i64 {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { handle_count(self.body) }.load(Ordering::Acquire)
+    }
+
+    /// Open a handle to this object with explicit attributes, table choice,
+    /// and open reason (`0 = ObCreateHandle`, `1 = ObOpenHandle`).
+    pub fn open_handle_with_reason(
+        &self,
+        access: u32,
+        attrs: nk_ob::handles::Attributes,
+        kernel_handle: bool,
+        open_reason: u32,
+    ) -> Result<u64, NTSTATUS> {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe {
+            super::handle::open_with_reason(self.body, access, attrs, kernel_handle, open_reason)
+        }
+    }
+}
+
+impl ObRef<DirectoryBody> {
+    /// Snapshot the entries of this namespace directory object.
+    pub fn list_entries(&self) -> Result<alloc::vec::Vec<super::DirectoryEntry>, NTSTATUS> {
+        super::list_directory(self.body)
     }
 }
 
@@ -3394,21 +3575,6 @@ impl<T> Drop for ObRef<T> {
     }
 }
 
-/// Free an OB allocation whose body initialization failed before publication,
-/// without running `DeleteProcedure` on uninitialized bytes.
-///
-/// # Safety
-/// `body` was freshly returned by [`create`] or [`create_named`] with no
-/// external references, no handle, and no security descriptor attached.
-unsafe fn free_uninitialized(body: *mut u8) {
-    // SAFETY: per the contract; clear header auth tag and return block to pool.
-    unsafe {
-        (*header(body)).Reserved.store(0, Ordering::Release);
-        let freed = pool::free(block(body));
-        debug_assert!(freed.is_ok());
-    }
-}
-
 /// Typed static descriptor binding an [`ObjectType`] directly to its
 /// [`SafeBody`] type `T`.
 ///
@@ -3429,128 +3595,367 @@ impl<T: SafeBody> Kind<T> {
         }
     }
 
+    /// Register a [`SafeBody`] type that needs no `OBJECT_TYPE` procedure
+    /// callbacks (and has no `Drop` glue), marking it NK-private and
+    /// `SafeBody`-only in `TYPE_META` without touching `OBJECT_TYPE.TypeInfo`.
+    pub fn register_plain(&self) {
+        const {
+            assert!(
+                !core::mem::needs_drop::<T>(),
+                "register_plain is only for SafeBody types without Drop glue; use Kind::register"
+            );
+        }
+        self.ty.init_meta(TypeMeta {
+            own_front: 0,
+            nk_private: true,
+            safe_body: true,
+            delete_at_dispatch: false,
+        });
+    }
+
     /// Register `T`'s procedures during single-threaded early boot.
     ///
     /// Automatically installs [`drop_body::<T>`] when `procs.delete` is `None`
-    /// and marks the type NK-private.
+    /// and `T` needs drop, marks the type NK-private so `ObCreateObject`
+    /// refuses foreign allocations, and marks it as a registered [`SafeBody`]
+    /// so raw [`create`] / [`create_named`] cannot construct it.
     ///
     /// # Safety
     /// Must be called once during single-threaded early boot before any
     /// concurrent object creation or lookup on this type.
     pub unsafe fn register(&self, mut procs: TypeProcedures) {
-        if procs.delete.is_none() {
+        if procs.delete.is_none() && core::mem::needs_drop::<T>() {
             procs.delete = Some(drop_body::<T>);
         }
-        self.ty.mark_nk_private();
+        self.ty.init_meta(TypeMeta {
+            own_front: procs.own_front,
+            nk_private: true,
+            safe_body: true,
+            delete_at_dispatch: procs.delete_at_dispatch,
+        });
         // SAFETY: per caller contract.
-        unsafe { self.ty.register_procedures(procs) };
+        unsafe { self.ty.install_procedures(procs) };
+    }
+}
+
+/// Exclusive pre-publication handle to a [`SafeBody`] already placed at its
+/// final pinned OB address inside [`InitSlot::write_pinned`].
+///
+/// Because the OB header authentication tag is not published until `write_pinned`
+/// returns `Ok`, no other thread can observe this body yet; address-sensitive
+/// `Opaque<C>` initializers therefore cannot race with or clobber a live object.
+pub struct Pinned<'a, T: SafeBody> {
+    inner: &'a T,
+}
+
+impl<'a, T: SafeBody> Pinned<'a, T> {
+    /// Borrow the placed body at its final pinned OB address.
+    #[inline(always)]
+    pub fn get(&self) -> &T {
+        self.inner
+    }
+
+    fn field_ptr<U>(&self, field: &Opaque<U>) -> *mut U {
+        let base = core::ptr::from_ref(self.inner).addr();
+        let ptr = field.as_ptr();
+        let addr = ptr.addr();
+        assert!(
+            addr >= base && addr.saturating_add(size_of::<U>()) <= base + size_of::<T>(),
+            "Pinned::init_* field must reside inside the unpublished SafeBody slot"
+        );
+        ptr
+    }
+
+    /// Initialize an embedded `Opaque<KEVENT>` at its final pinned OB address.
+    pub fn init_event(
+        &self,
+        field: impl FnOnce(&T) -> &Opaque<nk_ntabi::ke::KEVENT>,
+        kind: u32,
+        state: u8,
+    ) {
+        let ev = self.field_ptr(field(self.inner));
+        // SAFETY: `ev` lies inside the unpublished, pinned OB slot.
+        unsafe { crate::ke::wait::KeInitializeEvent(ev, kind, state) };
+    }
+
+    /// Initialize an embedded `Opaque<LIST_ENTRY>` as an empty self-linked list
+    /// head at its final pinned OB address.
+    pub fn init_list_head(&self, field: impl FnOnce(&T) -> &Opaque<nk_ntabi::ke::LIST_ENTRY>) {
+        let head = self.field_ptr(field(self.inner));
+        // SAFETY: `head` lies inside the unpublished, pinned OB slot.
+        unsafe {
+            head.write(nk_ntabi::ke::LIST_ENTRY {
+                Flink: head,
+                Blink: head,
+            });
+        }
+    }
+
+    /// Initialize an embedded `Opaque<ERESOURCE>` at its final pinned OB address.
+    pub fn init_resource(
+        &self,
+        field: impl FnOnce(&T) -> &Opaque<nk_ntabi::ex::ERESOURCE>,
+    ) -> NTSTATUS {
+        let res = self.field_ptr(field(self.inner));
+        // SAFETY: `res` lies inside the unpublished, pinned OB slot; assert it
+        // has not already been linked into the global resource list.
+        unsafe {
+            assert!(
+                (*res).SystemResourcesList.Flink.is_null(),
+                "Pinned::init_resource called twice on the same ERESOURCE"
+            );
+            crate::ex::resource::ExInitializeResourceLite(res)
+        }
+    }
+
+    /// Initialize an embedded `Opaque<KTIMER2>` at its final pinned OB address.
+    pub fn init_timer2(
+        &self,
+        field: impl FnOnce(&T) -> &Opaque<nk_ntabi::ke::KTIMER2>,
+        attrs: u32,
+    ) {
+        let t = self.field_ptr(field(self.inner));
+        // SAFETY: `t` lies inside the unpublished, pinned OB slot.
+        unsafe {
+            crate::ke::timer2::KeInitializeTimer2(
+                t,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                attrs,
+            );
+        }
+    }
+}
+
+/// Uninitialized pinned OB body slot passed to [`ObInit::init`].
+pub struct InitSlot<'a, T: SafeBody> {
+    slot: &'a mut core::mem::MaybeUninit<T>,
+}
+
+/// Witness proving `T` has been fully initialized in place inside its OB slot
+/// before the header authentication tag is published.
+///
+/// Dropping an unconsumed `Initialized` witness (e.g. if an initializer returns
+/// `Err` after writing `slot`) drops the placed `T` automatically so owned
+/// resources cannot leak before `free_uninitialized`.
+pub struct Initialized<'a, T: SafeBody> {
+    slot: Option<&'a mut core::mem::MaybeUninit<T>>,
+}
+
+impl<T: SafeBody> Initialized<'_, T> {
+    fn disarm(mut self) {
+        self.slot = None;
+    }
+}
+
+impl<T: SafeBody> Drop for Initialized<'_, T> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            // SAFETY: `Initialized` is only constructed right after `slot.write(...)`.
+            unsafe { slot.assume_init_drop() };
+        }
+    }
+}
+
+impl<'a, T: SafeBody> InitSlot<'a, T> {
+    /// Write a pure-Rust `Unpin` body directly into the OB slot.
+    ///
+    /// Bodies carrying [`Opaque<C>`] (`!Unpin`) cannot call this method and
+    /// must use [`Self::write_pinned`] so self-referential C fields are
+    /// initialized at their final pinned address.
+    pub fn write(self, value: T) -> Initialized<'a, T>
+    where
+        T: Unpin,
+    {
+        self.slot.write(value);
+        Initialized {
+            slot: Some(self.slot),
+        }
+    }
+
+    /// Place `value` (with zeroed/unlinked [`Opaque<C>`] placeholders) at its
+    /// final pinned OB address, then invoke `pin_init` before the OB header
+    /// authentication tag is published.
+    ///
+    /// If `pin_init` returns `Err(e)`, the placed `T` is dropped before the
+    /// unpublished OB block is freed.
+    pub fn write_pinned<E>(
+        self,
+        value: T,
+        pin_init: impl FnOnce(Pinned<'_, T>) -> Result<(), E>,
+    ) -> Result<Initialized<'a, T>, E> {
+        let placed: &T = self.slot.write(value);
+        match pin_init(Pinned { inner: placed }) {
+            Ok(()) => Ok(Initialized {
+                slot: Some(self.slot),
+            }),
+            Err(err) => {
+                // SAFETY: `self.slot.write(value)` initialized `self.slot` above.
+                unsafe { self.slot.assume_init_drop() };
+                Err(err)
+            }
+        }
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Safe in-place initializer for a [`SafeBody`] object body `T` (sealed to
+/// [`InitValue`] and [`InitPinned`]).
+pub trait ObInit<T: SafeBody>: Sized + sealed::Sealed {
+    type Error;
+
+    /// Construct `T` directly inside `slot` at its final pinned OB address.
+    fn init<'a>(self, slot: InitSlot<'a, T>) -> Result<Initialized<'a, T>, Self::Error>;
+}
+
+/// Infallible [`ObInit`] adapter for pure-Rust `Unpin` bodies.
+///
+/// Rejects `!Unpin` (`Opaque`-bearing) bodies at compile time.
+pub struct InitValue<T: SafeBody + Unpin>(pub T);
+
+impl<T: SafeBody + Unpin> sealed::Sealed for InitValue<T> {}
+
+impl<T: SafeBody + Unpin> ObInit<T> for InitValue<T> {
+    type Error = core::convert::Infallible;
+
+    fn init<'a>(self, slot: InitSlot<'a, T>) -> Result<Initialized<'a, T>, Self::Error> {
+        Ok(slot.write(self.0))
+    }
+}
+
+/// In-place [`ObInit`] adapter for pinned (`Opaque`-bearing) bodies: places
+/// `value` at its final OB address, then runs `pin_init` before publishing the
+/// header authentication tag.
+pub struct InitPinned<T: SafeBody, F, E> {
+    value: T,
+    pin_init: F,
+    _err: core::marker::PhantomData<fn() -> E>,
+}
+
+impl<T: SafeBody, F, E> sealed::Sealed for InitPinned<T, F, E> {}
+
+impl<T: SafeBody, F, E> InitPinned<T, F, E>
+where
+    F: FnOnce(Pinned<'_, T>) -> Result<(), E>,
+{
+    /// Construct a fallible pinned initializer.
+    pub fn new(value: T, pin_init: F) -> Self {
+        Self {
+            value,
+            pin_init,
+            _err: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<T: SafeBody, F> InitPinned<T, F, core::convert::Infallible>
+where
+    F: FnOnce(Pinned<'_, T>) -> Result<(), core::convert::Infallible>,
+{
+    /// Construct an infallible pinned initializer.
+    pub fn infallible(value: T, pin_init: F) -> Self {
+        Self::new(value, pin_init)
+    }
+}
+
+impl<T: SafeBody, F, E> ObInit<T> for InitPinned<T, F, E>
+where
+    F: FnOnce(Pinned<'_, T>) -> Result<(), E>,
+{
+    type Error = E;
+
+    fn init<'a>(self, slot: InitSlot<'a, T>) -> Result<Initialized<'a, T>, E> {
+        slot.write_pinned(self.value, self.pin_init)
+    }
+}
+
+fn create_in_place_opt<T: SafeBody, I: ObInit<T>>(
+    name: Option<&[u16]>,
+    init: I,
+) -> Result<Option<ObRef<T>>, I::Error> {
+    const {
+        assert!(
+            core::mem::align_of::<T>() <= 16,
+            "OB pool allocations are 16-byte aligned"
+        );
+    }
+    assert!(
+        T::TYPE.is_safe_body(),
+        "SafeBody type must be registered via Kind<T>::register before creation"
+    );
+    let Some(body) = allocate(T::TYPE, size_of::<T>(), name, false) else {
+        return Ok(None);
+    };
+    let slot_ptr = body.cast::<core::mem::MaybeUninit<T>>();
+    // SAFETY: `allocate` returned a fresh, unshared, 16-byte-aligned block of
+    // `size_of::<T>()` bytes at its final pinned address.
+    let slot = unsafe { &mut *slot_ptr };
+    let init_res = init.init(InitSlot { slot });
+    match init_res {
+        Ok(witness) => {
+            // Ownership of the initialized `T` now passes to the published OB object.
+            witness.disarm();
+            // SAFETY: `Initialized` proves `slot_ptr` now holds a valid `T`;
+            // publish the header authentication tag only after body init.
+            unsafe {
+                let hdr = header(body);
+                (*hdr)
+                    .Reserved
+                    .store(header_tag(hdr as u64, T::TYPE.index()), Ordering::Release);
+                Ok(Some(ObRef::adopt_typed(body.cast::<T>())))
+            }
+        }
+        Err(err) => {
+            // SAFETY: `body` was never published (`Reserved` is still 0) and
+            // `InitSlot` / `Initialized` dropped any placed value before
+            // returning `Err`; return the pool block without running
+            // `DeleteProcedure`.
+            unsafe {
+                let freed = pool::free(block(body));
+                debug_assert!(freed.is_ok());
+            }
+            Err(err)
+        }
     }
 }
 
 /// Allocate an unnamed `T::TYPE` object and initialize its body in place via
-/// `init` BEFORE publishing an [`ObRef<T>`].
-///
-/// If `init` returns `Err(e)`, the raw OB block is freed without invoking
-/// `DeleteProcedure` on the uninitialized/partially-initialized storage.
-///
-/// # Safety
-/// When `init(slot)` returns `Ok(())`, `slot` must point to a valid, fully
-/// initialized `T`.
-pub unsafe fn create_typed_with<T: SafeBody, E>(
-    init: impl FnOnce(*mut T) -> Result<(), E>,
-) -> Result<Option<ObRef<T>>, E> {
-    const {
-        assert!(
-            core::mem::align_of::<T>() <= 16,
-            "OB pool allocations are 16-byte aligned"
-        );
-    }
-    let Some(body) = create(T::TYPE, size_of::<T>()) else {
-        return Ok(None);
-    };
-    let slot = body.cast::<T>();
-    match init(slot) {
-        Ok(()) => {
-            // SAFETY: caller contract guarantees `slot` holds a valid `T`.
-            Ok(Some(unsafe { ObRef::adopt_typed(slot) }))
-        }
-        Err(err) => {
-            // SAFETY: `body` was never published; free without calling `DeleteProcedure`.
-            unsafe { free_uninitialized(body) };
-            Err(err)
-        }
-    }
+/// `init` before publishing the header authentication tag and [`ObRef<T>`].
+pub fn try_create_in_place<T: SafeBody, I: ObInit<T>>(
+    init: I,
+) -> Result<Option<ObRef<T>>, I::Error> {
+    create_in_place_opt(None, init)
 }
 
-/// Like [`create_typed_with`], for a named `T::TYPE` object.
-///
-/// # Safety
-/// When `init(slot)` returns `Ok(())`, `slot` must point to a valid, fully
-/// initialized `T`.
-pub unsafe fn create_named_typed_with<T: SafeBody, E>(
+/// Like [`try_create_in_place`], for a named `T::TYPE` object.
+pub fn try_create_named_in_place<T: SafeBody, I: ObInit<T>>(
     name: &[u16],
-    init: impl FnOnce(*mut T) -> Result<(), E>,
-) -> Result<Option<ObRef<T>>, E> {
-    const {
-        assert!(
-            core::mem::align_of::<T>() <= 16,
-            "OB pool allocations are 16-byte aligned"
-        );
-    }
-    let Some(body) = create_named(T::TYPE, size_of::<T>(), name) else {
-        return Ok(None);
-    };
-    let slot = body.cast::<T>();
-    match init(slot) {
-        Ok(()) => {
-            // SAFETY: caller contract guarantees `slot` holds a valid `T`.
-            Ok(Some(unsafe { ObRef::adopt_typed(slot) }))
-        }
-        Err(err) => {
-            // SAFETY: `body` was never published; free without calling `DeleteProcedure`.
-            unsafe { free_uninitialized(body) };
-            Err(err)
-        }
+    init: I,
+) -> Result<Option<ObRef<T>>, I::Error> {
+    create_in_place_opt(Some(name), init)
+}
+
+/// Allocate an unnamed `T::TYPE` object using an infallible [`ObInit`]
+/// initializer (such as [`InitValue`] for `Unpin` bodies or
+/// [`InitPinned::infallible`] for pinned bodies).
+pub fn create_in_place<T: SafeBody, I: ObInit<T, Error = core::convert::Infallible>>(
+    init: I,
+) -> Option<ObRef<T>> {
+    match try_create_in_place(init) {
+        Ok(r) => r,
     }
 }
 
-/// Allocate and initialize an OB object for a [`SafeBody`] type `T`, returning
-/// an owned [`ObRef<T>`].
-///
-/// The caller must ensure `T::TYPE` has a delete procedure (e.g. via
-/// [`Kind<T>::register`] or [`drop_body::<T>`]) if `T` owns heap resources that
-/// need dropping.
-pub fn create_typed<T: SafeBody>(value: T) -> Option<ObRef<T>> {
-    const {
-        assert!(
-            core::mem::align_of::<T>() <= 16,
-            "OB pool allocations are 16-byte aligned"
-        );
-    }
-    let body = create(T::TYPE, size_of::<T>())?;
-    // SAFETY: `create` allocated a fresh, unshared, 16-byte-aligned block of
-    // `size_of::<T>()` bytes with `PointerCount == 1` and type `T::TYPE`.
-    unsafe {
-        body.cast::<T>().write(value);
-        Some(ObRef::adopt_typed(body.cast::<T>()))
-    }
-}
-
-/// Allocate a named `T::TYPE` object, write `value` into its body, and return
-/// a typed [`ObRef<T>`] owning the initial reference.
-pub fn create_named_typed<T: SafeBody>(name: &[u16], value: T) -> Option<ObRef<T>> {
-    const {
-        assert!(
-            core::mem::align_of::<T>() <= 16,
-            "OB pool allocations are 16-byte aligned"
-        );
-    }
-    let body = create_named(T::TYPE, size_of::<T>(), name)?;
-    // SAFETY: `create_named` allocated a fresh, unshared, 16-byte-aligned block of
-    // `size_of::<T>()` bytes with `PointerCount == 1` and type `T::TYPE`.
-    unsafe {
-        body.cast::<T>().write(value);
-        Some(ObRef::adopt_typed(body.cast::<T>()))
+/// Like [`create_in_place`], for a named `T::TYPE` object.
+pub fn create_named_in_place<T: SafeBody, I: ObInit<T, Error = core::convert::Infallible>>(
+    name: &[u16],
+    init: I,
+) -> Option<ObRef<T>> {
+    match try_create_named_in_place(name, init) {
+        Ok(r) => r,
     }
 }
 
@@ -3808,26 +4213,42 @@ mod embedded_tests {
                 unsafe { dereference(body) };
             }
         }
-        // `ObCreateObject` must refuse NK-private `SafeBody` types.
-        let mut rejected: *mut c_void = core::ptr::null_mut();
-        // SAFETY: valid static `TOKEN_TYPE` and stack output pointer.
-        let create_priv = unsafe {
-            ObCreateObject(
-                nk_ntabi::io::KERNEL_MODE,
-                &raw const TOKEN_TYPE,
-                core::ptr::null(),
-                nk_ntabi::io::KERNEL_MODE,
-                core::ptr::null_mut(),
-                8,
-                0,
-                0,
-                &raw mut rejected,
-            )
-        };
-        if create_priv != STATUS_OBJECT_TYPE_MISMATCH || !rejected.is_null() {
+        // `ObCreateObject` must refuse NK-private types (`SafeBody` types plus
+        // `PROCESS_TYPE` and `THREAD_TYPE`) and forged non-table `ObjectType`
+        // pointers.
+        static FORGED_NAME: [u16; 4] = [b'F' as u16, b'a' as u16, b'k' as u16, b'e' as u16];
+        let forged_ty = ObjectType::new(FIRST_TYPE_INDEX, &FORGED_NAME, None);
+        if ObjectType::from_driver_addr((&raw const forged_ty).addr()).is_some() {
             verdict = verdict.and(Err(
-                "ObCreateObject permitted foreign creation of NK-private SafeBody type",
+                "ObjectType::from_driver accepted a non-table ObjectType pointer",
             ));
+        }
+        for bad_ty in [
+            &raw const TOKEN_TYPE,
+            &raw const PROCESS_TYPE,
+            &raw const THREAD_TYPE,
+            &raw const forged_ty,
+        ] {
+            let mut rejected: *mut c_void = core::ptr::null_mut();
+            // SAFETY: valid pointer and stack output slot.
+            let create_priv = unsafe {
+                ObCreateObject(
+                    nk_ntabi::io::KERNEL_MODE,
+                    bad_ty,
+                    core::ptr::null(),
+                    nk_ntabi::io::KERNEL_MODE,
+                    core::ptr::null_mut(),
+                    8,
+                    0,
+                    0,
+                    &raw mut rejected,
+                )
+            };
+            if create_priv != STATUS_OBJECT_TYPE_MISMATCH || !rejected.is_null() {
+                verdict = verdict.and(Err(
+                    "ObCreateObject permitted foreign creation of NK-private or forged type",
+                ));
+            }
         }
         verdict
     }

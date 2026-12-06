@@ -174,7 +174,7 @@ pub fn verify_tombstone_rehash() -> Result<(), &'static str> {
 static CID_TABLE: SpinLock<CidTable> = SpinLock::new(Rank::TableLeaf, CidTable::new());
 
 /// Register a newly allocated `EPROCESS` under `pid`.
-pub fn insert_process(pid: u64, process: *mut super::process::Process) {
+pub fn insert_process(pid: u64, process: &super::process::Process) {
     CID_TABLE.lock().insert(pid, process.addr(), true);
 }
 

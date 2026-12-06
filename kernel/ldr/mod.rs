@@ -512,19 +512,17 @@ fn is_standard_system_image_path(full_path: &str) -> bool {
     let boot_dev: Vec<u16> = "\\Device\\BootDevice".encode_utf16().collect();
     if let Ok((obj, rest)) = crate::ob::lookup(None, &boot_dev)
         && rest.is_empty()
+        && let Some(target_w) = obj.query_name()
     {
-        // SAFETY: `obj` keeps the resolved boot volume device object alive.
-        if let Some(target_w) = unsafe { crate::ob::query_name(obj.body()) } {
-            let prefix = alloc::format!(
-                "{}\\Windows\\System32\\",
-                String::from_utf16_lossy(&target_w)
-            );
-            if full_path
-                .get(..prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
-            {
-                return true;
-            }
+        let prefix = alloc::format!(
+            "{}\\Windows\\System32\\",
+            String::from_utf16_lossy(&target_w)
+        );
+        if full_path
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+        {
+            return true;
         }
     }
     false

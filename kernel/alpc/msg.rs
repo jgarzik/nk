@@ -693,12 +693,10 @@ pub(crate) fn alpc_query_information_message(
             let Some(tok_ref) = sender.sender_token else {
                 return Err(STATUS_NO_TOKEN);
             };
-            // SAFETY: `tok_ref` holds a live reference to the sender's `TOKEN_TYPE`.
-            let sid = unsafe { &*tok_ref.body().cast::<crate::se::token::TokenBody>() }
-                .token()
-                .user
-                .sid
-                .clone();
+            let Ok(tok_ref) = tok_ref.downcast::<crate::se::token::TokenBody>() else {
+                return Err(STATUS_OBJECT_TYPE_MISMATCH);
+            };
+            let sid = tok_ref.token().user.sid.clone();
             let sid_len = u32::try_from(sid.len()).unwrap_or(u32::MAX);
             let _ = return_length.write_opt(sid_len);
             if (length as usize) < sid.len() || message_information.is_null() {
@@ -759,6 +757,9 @@ pub(crate) fn alpc_impersonate_client_of_port(
     let Some(tok_ref) = sender.sender_token else {
         return Err(STATUS_NO_TOKEN);
     };
+    let Ok(tok_ref) = tok_ref.downcast::<crate::se::token::TokenBody>() else {
+        return Err(STATUS_OBJECT_TYPE_MISMATCH);
+    };
     let requested = sender
         .impersonation_level
         .min(nk_alpc::SECURITY_IMPERSONATION);
@@ -769,7 +770,7 @@ pub(crate) fn alpc_impersonate_client_of_port(
     let level = unsafe {
         crate::se::impersonate::cap_impersonation_level(
             cur_thread,
-            tok_ref.body().cast(),
+            tok_ref.as_ptr().cast(),
             requested,
             rq,
         )
@@ -781,7 +782,7 @@ pub(crate) fn alpc_impersonate_client_of_port(
     let st = unsafe {
         crate::se::impersonate::PsImpersonateClient(
             cur_thread.cast(),
-            tok_ref.body().cast(),
+            tok_ref.as_ptr().cast(),
             1,
             0,
             level,
@@ -829,8 +830,7 @@ pub(crate) fn alpc_open_sender_process(
     let Some(held) = sender.sender_process else {
         return Err(STATUS_INVALID_CID);
     };
-    // SAFETY: `held` keeps the send-time snapshotted `EPROCESS` alive.
-    let granted = unsafe { ps::check_process_or_thread_access(held.body(), desired_access, rq) }?;
+    let granted = ps::check_process_or_thread_access(&held, desired_access, rq)?;
     let kernel_handle = !rq.is_user();
     let pending = handle::PendingHandle::reserve_untyped(
         &held,
@@ -869,9 +869,7 @@ pub(crate) fn alpc_open_sender_thread(
     let Some(held) = sender.sender_thread else {
         return Err(STATUS_INVALID_CID);
     };
-    // SAFETY: `held` keeps the send-time snapshotted `ETHREAD` alive; includes
-    // `SeDebugPrivilege` bypass matching `NtAlpcOpenSenderProcess`.
-    let granted = unsafe { ps::check_process_or_thread_access(held.body(), desired_access, rq) }?;
+    let granted = ps::check_process_or_thread_access(&held, desired_access, rq)?;
     let kernel_handle = !rq.is_user();
     let pending = handle::PendingHandle::reserve_untyped(
         &held,

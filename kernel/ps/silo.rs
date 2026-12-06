@@ -33,7 +33,6 @@ use crate::ke::{Rank, SpinLock, thread};
 use crate::mm::pool;
 use crate::ob::object;
 use core::ffi::c_void;
-use nk_ntabi::process as process_layout;
 use nk_ntabi::silo::{SILO_MONITOR_REGISTRATION, THREAD_NOT_ATTACHED};
 use nk_ntabi::status::*;
 use nk_ntabi::thread as thread_layout;
@@ -83,17 +82,17 @@ pub unsafe extern "C" fn PsDetachSiloFromCurrentThread(previous: *mut c_void) {
     unsafe { attached().write(previous) };
 }
 
-/// The calling thread's process's field at `offset`: a job or a silo,
-/// and so null. Anything else there is not NK's doing.
-fn of_process(routine: &str, offset: usize) -> *mut c_void {
-    // SAFETY: the running thread names its process, which lives for
-    // ever, at pointer-aligned offsets.
+/// The calling thread's owning process's `EPROCESS.ServerSilo` (always null on
+/// NK). Anything else there is not NK's doing.
+fn process_server_silo(routine: &str) -> *mut c_void {
+    // SAFETY: the running thread names its live owning `Process` (`SafeBody`).
     let found = unsafe {
-        thread::object_field::<*mut u8>(thread::current(), thread_layout::PROCESS)
-            .read()
-            .add(offset)
-            .cast::<*mut c_void>()
-            .read()
+        let proc_ptr = thread::object_field::<*mut super::process::Process>(
+            thread::current(),
+            thread_layout::PROCESS,
+        )
+        .read();
+        (&*proc_ptr).server_silo()
     };
     if !found.is_null() {
         no_such_silo(routine, found);
@@ -126,7 +125,7 @@ pub extern "C" fn PsGetCurrentServerSilo() -> *mut c_void {
     // SAFETY: as in `PsAttachSiloToCurrentThread`.
     let silo = unsafe { attached().read() };
     if silo.addr() == THREAD_NOT_ATTACHED {
-        return of_process("PsGetCurrentServerSilo", process_layout::SERVER_SILO);
+        return process_server_silo("PsGetCurrentServerSilo");
     }
     if !silo.is_null() {
         no_such_silo("PsGetCurrentServerSilo", silo);
@@ -960,9 +959,12 @@ mod embedded_tests {
         }
         let jref = crate::ob::handle::reference(job_h.as_u64(), Some(&raw const object::JOB_TYPE));
         let _ = crate::ob::handle::close(job_h.as_u64());
-        let job_ob = jref.map_err(|_| "PsGetJobSilo test failed to ref job")?;
+        let job_ob = jref
+            .map_err(|_| "PsGetJobSilo test failed to ref job")?
+            .downcast::<crate::ps::job::Job>()
+            .map_err(|_| "PsGetJobSilo test job ref wrong type")?;
         // SAFETY: `job_ob` keeps the live `JOB_TYPE` object alive.
-        if unsafe { PsGetJobSilo(job_ob.body().cast(), &raw mut silo) } != STATUS_SUCCESS
+        if unsafe { PsGetJobSilo(job_ob.as_ptr().cast(), &raw mut silo) } != STATUS_SUCCESS
             || !silo.is_null()
         {
             return Err("PsGetJobSilo did not return host silo (null) for a live job");

@@ -322,10 +322,7 @@ fn zw_file(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
         }
         let path: Vec<u16> = "\\Device".encode_utf16().collect();
         let (directory, _) = ob::lookup(None, &path).map_err(|_| "no \\Device")?;
-        // SAFETY: the look-up's reference, given up once the handle
-        // holds the directory.
-        let directory =
-            unsafe { handle::open(directory.body(), 0) }.map_err(|_| "no handle to \\Device")?;
+        let directory = handle::open_ref(&directory, 0).map_err(|_| "no handle to \\Device")?;
         // OBJ_FORCE_ACCESS_CHECK | OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE.
         let below = open_file("nkopen\\below", directory as *mut c_void, 0x640);
         let (below_seen, below_name) = (last(), seen_name());
@@ -684,14 +681,9 @@ fn relative(device: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     // A directory as the root.
     let path: Vec<u16> = "\\Device".encode_utf16().collect();
     let (directory, _) = ob::lookup(None, &path).map_err(|_| "no \\Device")?;
-    // SAFETY: the look-up's reference, handed to the handle and then
-    // given up; a thread is an object too.
-    let (directory, thread) = unsafe {
-        (
-            handle::open(directory.body(), 0).unwrap_or(0),
-            handle::open(crate::ke::thread::current().cast(), 0).unwrap_or(0),
-        )
-    };
+    let directory = handle::open_ref(&directory, 0).unwrap_or(0);
+    // SAFETY: current thread is live while opening a handle to it.
+    let thread = unsafe { handle::open(crate::ke::thread::current().cast(), 0).unwrap_or(0) };
     let verdict = (|| {
         let below = open_from("NkOpen\\below", directory)
             .map_err(|_| "an open relative to a directory failed")?;

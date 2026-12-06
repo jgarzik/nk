@@ -2110,20 +2110,21 @@ fn rtl_atom_win32_callout() -> Result<(), &'static str> {
 /// slot in `ob::object::TYPES` so `type_of` resolves them accurately instead of
 /// aliasing `RESERVE_OBJECT_TYPE`.
 fn ob_partition_type() -> Result<(), &'static str> {
-    use crate::ob::object::{self, PARTITION_TYPE, RESERVE_OBJECT_TYPE, WMI_GUID_TYPE};
-    let part = object::create(&PARTITION_TYPE, 16).ok_or("create partition failed")?;
-    let Some(wmi) = object::create(&WMI_GUID_TYPE, 16) else {
-        // SAFETY: `part` is owned by this test.
-        unsafe { object::dereference(part) };
-        return Err("create wmi guid failed");
+    use crate::io::wmi::WmiGuidBlock;
+    use crate::ob::object::{
+        self, PARTITION_TYPE, PartitionBody, RESERVE_OBJECT_TYPE, WMI_GUID_TYPE,
     };
-    // SAFETY: both `part` and `wmi` are live objects created above.
-    let (part_ty, wmi_ty) = unsafe { (object::type_of(part), object::type_of(wmi)) };
-    // SAFETY: release our references.
-    unsafe {
-        object::dereference(wmi);
-        object::dereference(part);
-    }
+    let part = object::create_in_place(object::InitValue(PartitionBody::zeroed()))
+        .ok_or("create partition failed")?;
+    let wmi = object::create_in_place(object::InitValue(WmiGuidBlock::new([0; 16])))
+        .ok_or("create wmi guid failed")?;
+    // SAFETY: both `part` and `wmi` are live objects owned by `ObRef`.
+    let (part_ty, wmi_ty) = unsafe {
+        (
+            object::type_of(part.as_ptr().cast()),
+            object::type_of(wmi.as_ptr().cast()),
+        )
+    };
     if !core::ptr::eq(part_ty, &raw const PARTITION_TYPE)
         || core::ptr::eq(part_ty, &raw const RESERVE_OBJECT_TYPE)
     {
@@ -3038,12 +3039,10 @@ fn etw_trace_control() -> Result<(), &'static str> {
                 Some(&raw const crate::ob::object::EVENT_TYPE),
             ) {
                 // SAFETY: `ev_obj` is a live `EVENT_TYPE` body (`KEVENT`).
-                disc_signaled_before =
-                    unsafe { crate::ke::wait::KeReadStateEvent(ev_obj.body().cast()) };
+                disc_signaled_before = unsafe { crate::ke::wait::KeReadStateEvent(ev_obj.cast()) };
                 let _ = handle::close(connect_h);
                 // SAFETY: `ev_obj` is still held live.
-                disc_signaled_after =
-                    unsafe { crate::ke::wait::KeReadStateEvent(ev_obj.body().cast()) };
+                disc_signaled_after = unsafe { crate::ke::wait::KeReadStateEvent(ev_obj.cast()) };
             } else {
                 let _ = handle::close(connect_h);
             }
@@ -3482,18 +3481,15 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         Some(&raw const crate::ob::object::TOKEN_TYPE),
     )
     .map_err(|_| "failed to reference LowBox token")?;
-    // SAFETY: `low_ref` is a live token; open non-kernel handle with TOKEN_QUERY only.
-    if let Ok(h_ro) = unsafe {
-        handle::open_with(
-            low_ref.body(),
-            0x0008,
-            nk_ob::handles::Attributes {
-                inherit: false,
-                protect_from_close: false,
-            },
-            false,
-        )
-    } {
+    if let Ok(h_ro) = low_ref.open_handle_with_reason(
+        0x0008,
+        nk_ob::handles::Attributes {
+            inherit: false,
+            protect_from_close: false,
+        },
+        false,
+        1,
+    ) {
         let st_denied = with_user_previous_mode(|| {
             // SAFETY: access check runs before probing pointer.
             unsafe {
@@ -4296,8 +4292,7 @@ fn ps_audit() -> Result<(), &'static str> {
     }
 
     // 2. Process priority class round-trip & exit synchronization rundown.
-    // SAFETY: `process::system()` is the live System `EPROCESS`.
-    let test_proc = unsafe { process::create_minimal(b"psaudit", process::system(), false) }
+    let test_proc = process::create_minimal(b"psaudit", process::system_ref(), false)
         .map_err(|_| "create_minimal failed in ps.audit")?;
     // SAFETY: `test_proc` is a live `PROCESS_TYPE` object.
     unsafe {
@@ -4316,9 +4311,7 @@ fn ps_audit() -> Result<(), &'static str> {
     fn rundown_waiter(proc_addr: usize) {
         let p = core::ptr::with_exposed_provenance_mut::<process::Process>(proc_addr);
         // SAFETY: `p` is pinned by an OB reference until `rundown_waiter` completes.
-        unsafe {
-            process::wait_exit_rundown(p);
-        }
+        unsafe { &*p }.wait_exit_rundown();
         RUNDOWN_DONE.store(true, Ordering::Release);
     }
     // SAFETY: `test_proc` is live.

@@ -29,7 +29,7 @@ use crate::ex::pushlock::PushLock;
 use alloc::vec::Vec;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ke::KEVENT;
-use nk_ntabi::ob::{OBJECT_DIRECTORY_SIZE, OBJECT_SYMBOLIC_LINK};
+use nk_ntabi::ob::OBJECT_SYMBOLIC_LINK;
 use nk_ntabi::status::*;
 use nk_ob::tree::{DirId, Error, Found, Options, Removed, Tree};
 use object::ObRef;
@@ -131,6 +131,12 @@ pub fn leaf(path: &[u16]) -> &[u16] {
     &path[start..]
 }
 
+/// Safe wrapper around [`resolve_parent_dir`] accepting an optional [`ObRef`].
+pub fn resolve_parent_dir_ref(start: Option<&ObRef>, path: &[u16]) -> Option<ObRef> {
+    // SAFETY: `start` (when `Some`) owns a live OB reference.
+    unsafe { resolve_parent_dir(start.map(ObRef::body), path) }
+}
+
 /// Look up the parent object directory for a new object named `path` relative
 /// to `start`, for inheriting security descriptor ACEs at creation time.
 ///
@@ -196,7 +202,10 @@ pub fn init() -> Result<(), &'static str> {
     const NO_MEMORY: &str = "no memory for the object namespace";
     let public_sd = crate::se::public_directory_sd().ok_or(NO_MEMORY)?;
     let bno_sd = crate::se::base_named_objects_sd().ok_or(NO_MEMORY)?;
-    let root = object::create(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE).ok_or(NO_MEMORY)?;
+    let root = object::create_in_place(object::InitValue(object::DirectoryBody::zeroed()))
+        .ok_or(NO_MEMORY)?
+        .into_typed_raw()
+        .cast::<u8>();
     // SAFETY: the object just made.
     unsafe {
         object::set_permanent(root, true);
@@ -210,8 +219,13 @@ pub fn init() -> Result<(), &'static str> {
         let path: Vec<u16> = core::iter::once(u16::from(b'\\'))
             .chain(name.iter().copied())
             .collect();
-        let body = object::create_named(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE, &name)
-            .ok_or(NO_MEMORY)?;
+        let body = object::create_named_in_place(
+            &name,
+            object::InitValue(object::DirectoryBody::zeroed()),
+        )
+        .ok_or(NO_MEMORY)?
+        .into_typed_raw()
+        .cast::<u8>();
         let sd = if dir_name == "BaseNamedObjects" {
             &bno_sd
         } else {
@@ -241,8 +255,13 @@ pub fn init() -> Result<(), &'static str> {
     {
         let leaf_name = wide("Filters");
         let path = wide("\\FileSystem\\Filters");
-        let body = object::create_named(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE, &leaf_name)
-            .ok_or(NO_MEMORY)?;
+        let body = object::create_named_in_place(
+            &leaf_name,
+            object::InitValue(object::DirectoryBody::zeroed()),
+        )
+        .ok_or(NO_MEMORY)?
+        .into_typed_raw()
+        .cast::<u8>();
         // SAFETY: `body` is a fresh directory object.
         if !unsafe { security::set(body, &public_sd) } {
             return Err(NO_MEMORY);
@@ -935,7 +954,7 @@ pub unsafe fn open_by_name_with_state(
                 0,
                 &crate::svc::capture::Requestor::from_mode(prev_mode),
             )
-            .map(|(r, _)| (object::type_of(r.body()), r))
+            .map(|(r, _)| (r.object_type(), r))
         }?;
         if core::ptr::eq(root_ty, &raw const object::DIRECTORY_TYPE) {
             lookup_with_access(
@@ -959,8 +978,7 @@ pub unsafe fn open_by_name_with_state(
         }
     };
 
-    // SAFETY: `found` holds a reference.
-    let found_ty = unsafe { object::type_of(found.body()) };
+    let found_ty = found.object_type();
     let parse = found_ty.parse_procedure();
     if parse.is_some() {
         let complete_buf = path.to_vec();
@@ -1075,12 +1093,10 @@ pub unsafe fn open_by_name_with_state(
         }
         // SAFETY: `ParseProcedure` returns a referenced object in `out_obj`.
         let parsed = unsafe { ObRef::adopt(out_obj.cast()) };
-        if let Some(expected) = expected_type {
-            // SAFETY: `parsed` holds a reference.
-            let parsed_ty = unsafe { object::type_of(parsed.body()) };
-            if !core::ptr::eq(parsed_ty, expected) {
-                return Err(STATUS_OBJECT_TYPE_MISMATCH);
-            }
+        if let Some(expected) = expected_type
+            && !parsed.is(expected)
+        {
+            return Err(STATUS_OBJECT_TYPE_MISMATCH);
         }
         let eff_desired = if parsed_remaining != 0 {
             parsed_remaining
@@ -1152,7 +1168,6 @@ fn check_namespace_create(
     if !mode.is_user() {
         return Ok(());
     }
-    let raw_mode = mode.as_i8();
     if permanent
         && !crate::se::access::single_privilege_check(
             nk_ntabi::se::LUID {
@@ -1200,8 +1215,7 @@ fn check_namespace_create(
         (visited_refs, parent_ref, exists)
     };
     for dir_ref in &visited_refs {
-        // SAFETY: `dir_ref` keeps directory alive outside `NAMESPACE`.
-        unsafe { check_access(dir_ref.body(), DIRECTORY_TRAVERSE, raw_mode, false) }?;
+        dir_ref.check_access(DIRECTORY_TRAVERSE, mode, false)?;
     }
     if !(open_if && already_exists) {
         let create_right = if is_directory {
@@ -1209,8 +1223,7 @@ fn check_namespace_create(
         } else {
             DIRECTORY_CREATE_OBJECT
         };
-        // SAFETY: `parent_ref` keeps parent directory alive outside `NAMESPACE`.
-        unsafe { check_access(parent_ref.body(), create_right, raw_mode, false) }?;
+        parent_ref.check_access(create_right, mode, false)?;
     }
     Ok(())
 }
@@ -1239,14 +1252,16 @@ fn create_directory_with_sd_inner(
     mode: crate::svc::capture::PreviousMode,
 ) -> Result<(ObRef<object::DirectoryBody>, bool), NTSTATUS> {
     check_namespace_create(start, path, true, permanent, open_if, mode)?;
-    let body = if path.is_empty() {
-        object::create(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE)
+    let created = if path.is_empty() {
+        object::create_in_place(object::InitValue(object::DirectoryBody::zeroed()))
     } else {
-        object::create_named(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE, leaf(path))
+        object::create_named_in_place(
+            leaf(path),
+            object::InitValue(object::DirectoryBody::zeroed()),
+        )
     }
     .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    // SAFETY: fresh `DIRECTORY_TYPE` object with one caller reference.
-    let created = unsafe { ObRef::<object::DirectoryBody>::adopt_typed(body.cast()) };
+    let body = created.as_ptr().cast::<u8>();
     if let Some(bytes) = sd {
         // SAFETY: `created` is a freshly created directory object not yet visible
         // in the namespace; attach its security descriptor before insertion.
@@ -1834,8 +1849,14 @@ pub unsafe extern "C" fn ObReferenceObjectByName(
     if name.is_empty() {
         return STATUS_OBJECT_NAME_INVALID;
     }
-    // SAFETY: driver-passed `OBJECT_TYPE` pointers are static or leaked.
-    let expected = (!object_type.is_null()).then(|| unsafe { &*object_type });
+    let expected = if object_type.is_null() {
+        None
+    } else {
+        match object::ObjectType::from_driver_addr(object_type.addr()) {
+            Some(ty) => Some(ty),
+            None => return STATUS_OBJECT_TYPE_MISMATCH,
+        }
+    };
     // SAFETY: per the contract.
     let (found, _granted) = match unsafe {
         open_by_name(
@@ -1898,8 +1919,14 @@ pub unsafe extern "C" fn ObOpenObjectByName(
     if name.is_empty() {
         return STATUS_OBJECT_NAME_INVALID;
     }
-    // SAFETY: driver-passed `OBJECT_TYPE` pointers are static or leaked.
-    let expected = (!object_type.is_null()).then(|| unsafe { &*object_type });
+    let expected = if object_type.is_null() {
+        None
+    } else {
+        match object::ObjectType::from_driver_addr(object_type.addr()) {
+            Some(ty) => Some(ty),
+            None => return STATUS_OBJECT_TYPE_MISMATCH,
+        }
+    };
     let eff_desired = if desired_access != 0 || access_state.is_null() {
         desired_access
     } else {
@@ -1937,27 +1964,18 @@ pub unsafe extern "C" fn ObOpenObjectByName(
             // `STATUS_OBJECT_NAME_EXISTS`); opening an existing named namespace
             // object always reports `ObOpenHandle (1)` even if it currently has
             // zero open handles (e.g. a permanent or kernel-referenced object).
-            // SAFETY: `found` holds a reference while inspecting `HandleCount`.
-            let existing = !parsed
-                || unsafe {
-                    object::handle_count(found.body()).load(core::sync::atomic::Ordering::Acquire)
-                        > 0
-                }
-                || parse_st == STATUS_OBJECT_NAME_EXISTS;
+            let existing =
+                !parsed || found.handle_count() > 0 || parse_st == STATUS_OBJECT_NAME_EXISTS;
             let open_reason = u32::from(existing);
-            // SAFETY: `found` holds a reference while opening the handle.
-            match unsafe {
-                handle::open_with_reason(
-                    found.body(),
-                    granted,
-                    nk_ob::handles::Attributes {
-                        inherit: (oa_attrs & 0x2/* OBJ_INHERIT */) != 0,
-                        protect_from_close: false,
-                    },
-                    kernel_handle,
-                    open_reason,
-                )
-            } {
+            match found.open_handle_with_reason(
+                granted,
+                nk_ob::handles::Attributes {
+                    inherit: (oa_attrs & 0x2/* OBJ_INHERIT */) != 0,
+                    protect_from_close: false,
+                },
+                kernel_handle,
+                open_reason,
+            ) {
                 Ok(h) => Ok((h, parse_st)),
                 Err(st) => Err(st),
             }

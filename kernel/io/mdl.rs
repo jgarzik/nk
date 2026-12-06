@@ -1053,10 +1053,16 @@ pub unsafe extern "C" fn MmProbeAndLockProcessPages(
     access_mode: i8,
     operation: u32,
 ) {
-    // SAFETY: `process` is live per the contract; `with_attached_process_ptr`
-    // guarantees detach before we raise.
+    if process.is_null() {
+        crate::kd::bugcheck(format_args!(
+            "0x00000005 INVALID_PROCESS_ATTACH_ATTEMPT: MmProbeAndLockProcessPages with null process"
+        ));
+    }
+    // SAFETY: `process` is a non-null live `Process` (`SafeBody`) and `mdl` is a live
+    // unlocked MDL per the contract; `with_attached_process` guarantees detach
+    // before we raise.
     let result = unsafe {
-        crate::ps::process::with_attached_process_ptr(process, || {
+        crate::ps::process::with_attached_process(&*process, || {
             probe_and_lock(mdl, access_mode, operation)
         })
     };

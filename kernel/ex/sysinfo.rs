@@ -106,28 +106,13 @@ unsafe fn process_list(buffer: *mut u8, buffer_orig_addr: usize, length: u32) ->
         return (STATUS_INSUFFICIENT_RESOURCES, 0);
     }
     for p in &procs {
-        let ptr = p.as_ptr();
-        let raw = ptr.cast::<u8>();
-        // SAFETY: `p` holds a live reference to an `EPROCESS`.
-        let (pid, parent_pid, session_id, is_sys) = unsafe {
-            let pid = raw
-                .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
-                .cast::<u64>()
-                .read();
-            let ppid = raw
-                .add(nk_ntabi::process::INHERITED_FROM_UNIQUE_PROCESS_ID)
-                .cast::<u64>()
-                .read();
-            let sid = crate::ps::process::PsGetProcessSessionId(ptr);
-            let is_sys = ptr == crate::ps::process::system();
-            (pid, ppid, sid, is_sys)
-        };
+        let pid = p.pid();
+        let parent_pid = p.parent_pid();
+        let session_id = p.session_id_opt().unwrap_or(0);
+        let is_sys = p.is_system();
         let name: Vec<u16> = if is_sys {
             "System".encode_utf16().collect()
-        } else if let Some(st) =
-            // SAFETY: `p` keeps `ptr` alive.
-            unsafe { crate::ps::process::user_state(ptr) }
-        {
+        } else if let Some(st) = p.user_state() {
             let slice = st.image_path.as_slice();
             let start = slice
                 .iter()
@@ -135,16 +120,11 @@ unsafe fn process_list(buffer: *mut u8, buffer_orig_addr: usize, length: u32) ->
                 .map_or(0, |i| i + 1);
             slice[start..].to_vec()
         } else {
-            let mut name_raw = [0u8; 16];
-            // SAFETY: `ptr` is a live `EPROCESS`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    raw.add(nk_ntabi::process::IMAGE_FILE_NAME),
-                    name_raw.as_mut_ptr(),
-                    15,
-                );
-            }
-            let end = name_raw.iter().position(|&b| b == 0).unwrap_or(15);
+            let name_raw = p.image_file_name();
+            let end = name_raw
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_raw.len());
             name_raw[..end].iter().map(|&b| u16::from(b)).collect()
         };
         entries.push(ProcSnap {
@@ -833,71 +813,63 @@ pub(crate) fn query_system_information(
                         .read_unaligned();
                     (pid, us.MaximumLength, us.Buffer)
                 };
-                let mut proc_ptr: *mut crate::ps::process::Process = core::ptr::null_mut();
-                // SAFETY: `proc_ptr` is a writable stack slot.
-                let st = unsafe {
-                    crate::ps::cid::PsLookupProcessByProcessId(
-                        core::ptr::with_exposed_provenance_mut(pid),
-                        &raw mut proc_ptr,
-                    )
-                };
-                if st < 0 {
-                    (st, 0)
-                } else {
-                    let units: Vec<u16> = if proc_ptr == crate::ps::process::system() {
-                        Vec::new()
-                    } else if let Some(state) =
-                        // SAFETY: `proc_ptr` is referenced by `PsLookupProcessByProcessId`.
-                        unsafe { crate::ps::process::user_state(proc_ptr) }
-                    {
-                        state.image_path.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    // SAFETY: release reference taken by `PsLookupProcessByProcessId`.
-                    unsafe { crate::ob::object::dereference(proc_ptr.cast()) };
-                    let byte_len = units.len() * 2;
-                    if byte_len > u16::MAX as usize {
-                        (STATUS_NAME_TOO_LONG, 0)
-                    } else if usize::from(max_len) < byte_len {
-                        // Windows reports required length in `ImageName.MaximumLength`
-                        // (offset +10) and zeroes `ImageName.Length` (offset +8).
-                        // SAFETY: `buffer` is 24 bytes writable.
-                        unsafe {
-                            buffer.add(8).cast::<u16>().write_unaligned(0);
-                            buffer
-                                .add(10)
-                                .cast::<u16>()
-                                .write_unaligned(byte_len as u16);
-                        }
-                        (STATUS_INFO_LENGTH_MISMATCH, 24)
-                    } else if byte_len > 0 && dst_buf.is_null() {
-                        (STATUS_INVALID_PARAMETER, 0)
-                    } else {
-                        let copy_res = if byte_len > 0 {
-                            let bytes = nk_pod::as_bytes_slice(&units);
-                            // SAFETY: fault-protected copy to caller's `ImageName.Buffer`
-                            // (validated against `max_len >= byte_len` above).
-                            unsafe {
-                                crate::svc::capture::UserOutBuf::new_result(
-                                    dst_buf.cast(),
-                                    Ok(byte_len),
-                                    rq,
-                                )
-                            }
-                            .copy_from_slice(bytes)
+                match crate::ps::cid::lookup_process(pid as u64) {
+                    Err(st) => (st, 0),
+                    Ok(proc_ref) => {
+                        let units: Vec<u16> = if proc_ref.is_system() {
+                            Vec::new()
+                        } else if let Some(state) = proc_ref.user_state() {
+                            state.image_path.clone()
                         } else {
-                            Ok(())
+                            Vec::new()
                         };
-                        match copy_res {
-                            Ok(()) => {
-                                // SAFETY: `buffer` is 24 bytes writable.
-                                unsafe {
-                                    buffer.add(8).cast::<u16>().write_unaligned(byte_len as u16);
-                                }
-                                (STATUS_SUCCESS, 24)
+                        drop(proc_ref);
+                        let byte_len = units.len() * 2;
+                        if byte_len > u16::MAX as usize {
+                            (STATUS_NAME_TOO_LONG, 0)
+                        } else if usize::from(max_len) < byte_len {
+                            // Windows reports required length in `ImageName.MaximumLength`
+                            // (offset +10) and zeroes `ImageName.Length` (offset +8).
+                            // SAFETY: `buffer` is 24 bytes writable.
+                            unsafe {
+                                buffer.add(8).cast::<u16>().write_unaligned(0);
+                                buffer
+                                    .add(10)
+                                    .cast::<u16>()
+                                    .write_unaligned(byte_len as u16);
                             }
-                            Err(err) => (err, 0),
+                            (STATUS_INFO_LENGTH_MISMATCH, 24)
+                        } else if byte_len > 0 && dst_buf.is_null() {
+                            (STATUS_INVALID_PARAMETER, 0)
+                        } else {
+                            let copy_res = if byte_len > 0 {
+                                let bytes = nk_pod::as_bytes_slice(&units);
+                                // SAFETY: fault-protected copy to caller's `ImageName.Buffer`
+                                // (validated against `max_len >= byte_len` above).
+                                unsafe {
+                                    crate::svc::capture::UserOutBuf::new_result(
+                                        dst_buf.cast(),
+                                        Ok(byte_len),
+                                        rq,
+                                    )
+                                }
+                                .copy_from_slice(bytes)
+                            } else {
+                                Ok(())
+                            };
+                            match copy_res {
+                                Ok(()) => {
+                                    // SAFETY: `buffer` is 24 bytes writable.
+                                    unsafe {
+                                        buffer
+                                            .add(8)
+                                            .cast::<u16>()
+                                            .write_unaligned(byte_len as u16);
+                                    }
+                                    (STATUS_SUCCESS, 24)
+                                }
+                                Err(err) => (err, 0),
+                            }
                         }
                     }
                 }
@@ -1453,9 +1425,10 @@ pub(crate) fn set_system_information(
             return Err(STATUS_INFO_LENGTH_MISMATCH);
         }
         let sid = crate::ps::session::alloc_session_id();
-        let proc_body = crate::ps::process::current_ptr();
-        // SAFETY: `proc_body` is live.
-        let assign_st = unsafe { crate::ps::session::set_process_session(proc_body.cast(), sid) };
+        let proc_ref = crate::ps::process::CurrentProcess::get()
+            .ok_or(STATUS_INVALID_HANDLE)?
+            .reference();
+        let assign_st = crate::ps::session::set_process_session(&proc_ref, sid);
         if !nk_ntabi::status::nt_success(assign_st) {
             return Err(assign_st);
         }
@@ -1466,10 +1439,9 @@ pub(crate) fn set_system_information(
     // after starting its initial processes, releasing its `process_refs` pin.
     if class == 48 {
         require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, rq)?;
-        let proc_body = crate::ps::process::current_ptr();
-        if !proc_body.is_null() {
-            // SAFETY: `proc_body` is live.
-            unsafe { crate::ps::session::detach_process_session(proc_body.cast()) };
+        if let Some(cp) = crate::ps::process::CurrentProcess::get() {
+            let proc_ref = cp.reference();
+            crate::ps::session::detach_process_session(&proc_ref);
         }
         return Ok(STATUS_SUCCESS);
     }

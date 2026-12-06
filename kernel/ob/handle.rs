@@ -203,15 +203,11 @@ unsafe fn close_drained_entries(
 /// Close every open handle in `process`'s handle table immediately (e.g. on
 /// process termination), leaving the empty `HandleTable` in place until
 /// `destroy_table` frees it in `PROCESS_TYPE`'s delete procedure.
-///
-/// # Safety
-/// `process` is a live `EPROCESS`.
-pub unsafe fn close_all_handles(process: *mut crate::ps::process::Process) {
-    if process.is_null() || process == crate::ps::process::system() {
+pub fn close_all_handles(process: &crate::ps::process::Process) {
+    if process.is_system() {
         return;
     }
-    // SAFETY: per the contract.
-    let Some(table) = (unsafe { process_table(process) }) else {
+    let Some(table) = process.object_table() else {
         return;
     };
     let entries = {
@@ -219,27 +215,21 @@ pub unsafe fn close_all_handles(process: *mut crate::ps::process::Process) {
         inner.closed = true;
         inner.handles.drain_all()
     };
-    // SAFETY: `process` is a live `EPROCESS` and each drained entry owns a handle count and OB ref.
-    unsafe { close_drained_entries(process, entries) };
+    // SAFETY: `process` is live and each drained entry owns a handle count and OB ref.
+    unsafe { close_drained_entries(core::ptr::from_ref(process).cast_mut(), entries) };
 }
 
 /// Duplicate every `OBJ_INHERIT` handle from `parent`'s handle table into
 /// `child`'s handle table, preserving each handle's exact slot index (and thus
 /// exact numeric handle value) as Windows `ObInitProcess` does.
-///
-/// # Safety
-/// Both `parent` and `child` are live `EPROCESS` objects with valid
-/// `ObjectTable` pointers.
-pub unsafe fn inherit_handles(
-    parent: *mut crate::ps::process::Process,
-    child: *mut crate::ps::process::Process,
+pub fn inherit_handles(
+    parent: &crate::ps::process::Process,
+    child: &crate::ps::process::Process,
 ) -> Result<(), NTSTATUS> {
-    // SAFETY: per the contract.
-    let Some(src) = (unsafe { process_table(parent) }) else {
+    let Some(src) = parent.object_table() else {
         return Ok(());
     };
-    // SAFETY: per the contract.
-    let Some(dst) = (unsafe { process_table(child) }) else {
+    let Some(dst) = child.object_table() else {
         return Err(STATUS_INVALID_HANDLE);
     };
     if core::ptr::eq(src, dst) {
@@ -265,10 +255,11 @@ pub unsafe fn inherit_handles(
             }
         }
     }
+    let child_ptr = core::ptr::from_ref(child).cast_mut();
     for (index, held, granted, attrs) in inherited {
         let target = held.body();
         // SAFETY: `held` keeps `target` alive while opening into `child` at `index`.
-        let _ = unsafe { open_in_at(child, index, target, granted, attrs) }?;
+        let _ = unsafe { open_in_at(child_ptr, index, target, granted, attrs) }?;
     }
     Ok(())
 }
@@ -277,13 +268,9 @@ pub unsafe fn inherit_handles(
 /// index if it is a valid user-table handle in `parent` and not already open
 /// in `child`. Used by `NtCreateUserProcess` for `ConsoleHandle`, standard I/O
 /// handles, and `PS_ATTRIBUTE_HANDLE_LIST`.
-///
-/// # Safety
-/// Both `parent` and `child` are live `EPROCESS` objects with valid
-/// `ObjectTable` pointers.
-pub unsafe fn duplicate_into_child_same_slot(
-    parent: *mut crate::ps::process::Process,
-    child: *mut crate::ps::process::Process,
+pub fn duplicate_into_child_same_slot(
+    parent: &crate::ps::process::Process,
+    child: &crate::ps::process::Process,
     raw_handle: u64,
     require_inherit: bool,
 ) -> Result<(), NTSTATUS> {
@@ -293,12 +280,10 @@ pub unsafe fn duplicate_into_child_same_slot(
     let Some(index) = handle_index(raw_handle, false) else {
         return Ok(());
     };
-    // SAFETY: per the contract.
-    let Some(src) = (unsafe { process_table(parent) }) else {
+    let Some(src) = parent.object_table() else {
         return Ok(());
     };
-    // SAFETY: per the contract.
-    let Some(dst) = (unsafe { process_table(child) }) else {
+    let Some(dst) = child.object_table() else {
         return Err(STATUS_INVALID_HANDLE);
     };
     if core::ptr::eq(src, dst) {
@@ -323,7 +308,15 @@ pub unsafe fn duplicate_into_child_same_slot(
     }
     let target = held.body();
     // SAFETY: `held` keeps `target` alive while opening into `child` at `index`.
-    let _ = unsafe { open_in_at(child, index, target, granted, attrs) }?;
+    let _ = unsafe {
+        open_in_at(
+            core::ptr::from_ref(child).cast_mut(),
+            index,
+            target,
+            granted,
+            attrs,
+        )
+    }?;
     Ok(())
 }
 
@@ -346,20 +339,8 @@ unsafe fn process_table<'a>(process: *mut crate::ps::process::Process) -> Option
     if process.is_null() || process == crate::ps::process::system() {
         return Some(&TABLE);
     }
-    // SAFETY: per the contract; `ObjectTable` is a pointer-aligned field.
-    let ptr = unsafe {
-        process
-            .cast::<u8>()
-            .add(nk_ntabi::process::OBJECT_TABLE)
-            .cast::<*mut HandleTable>()
-            .read()
-    };
-    if ptr.is_null() {
-        None
-    } else {
-        // SAFETY: `process` is live and owns its handle table until teardown.
-        Some(unsafe { &*ptr })
-    }
+    // SAFETY: per the contract; `Process` is a `SafeBody`.
+    unsafe { &*process }.object_table()
 }
 
 /// Select the handle table for `handle` in `process`: kernel handles always
@@ -418,6 +399,11 @@ mod selftest_api {
         unsafe { open_with(body, access, Attributes::default(), true) }
     }
 
+    /// Safe selftest wrapper around [`open`] taking a live [`ObRef`].
+    pub fn open_ref<T>(obj: &ObRef<T>, access: u32) -> Result<u64, NTSTATUS> {
+        obj.open_handle_with_reason(access, Attributes::default(), true, 1)
+    }
+
     /// The object a handle names, with a new reference for the caller, if
     /// it is of type `ty` (or of any type, given none). For kernel mode:
     /// the handle's access is not looked at.
@@ -440,12 +426,11 @@ mod selftest_api {
 pub use selftest_api::*;
 
 /// Number of open handles in `process`'s handle table.
-///
-/// # Safety
-/// `process` is null or a live `EPROCESS`.
-pub unsafe fn process_handle_count(process: *mut crate::ps::process::Process) -> u32 {
-    // SAFETY: per the contract.
-    unsafe { process_table(process) }.map_or(0, |t| t.count() as u32)
+pub fn process_handle_count(process: &crate::ps::process::Process) -> u32 {
+    if process.is_system() {
+        return TABLE.count() as u32;
+    }
+    process.object_table().map_or(0, |t| t.count() as u32)
 }
 
 fn status(error: HandleError) -> NTSTATUS {

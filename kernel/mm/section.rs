@@ -534,12 +534,12 @@ pub fn create_cache_manager_section(
 ) -> Result<SectionRef, NTSTATUS> {
     let ca = attach_data_section(file, max_size)?;
     let size = max_size.next_multiple_of(PAGE_SIZE as u64);
-    let Some(section) = object::create_typed(Section {
+    let Some(section) = object::create_in_place(object::InitValue(Section {
         ca,
         ica: core::ptr::null_mut(),
         size: PeekU64::new(size),
         ext: None,
-    }) else {
+    })) else {
         {
             let mut g = pfn::lock();
             // SAFETY: `ca.section_refs` was incremented by `attach_data_section`.
@@ -575,12 +575,12 @@ pub fn existing_section(file: *mut FILE_OBJECT) -> Option<Result<SectionRef, NTS
         live.section_refs.update(&mut g, |r| r + 1);
         (ca, live.size.read(&g))
     };
-    let Some(section) = object::create_typed(Section {
+    let Some(section) = object::create_in_place(object::InitValue(Section {
         ca,
         ica: core::ptr::null_mut(),
         size: PeekU64::new(size),
         ext: None,
-    }) else {
+    })) else {
         let mut g = pfn::lock();
         // SAFETY: `ca` is pinned by the `section_refs` increment taken above.
         unsafe {
@@ -605,15 +605,15 @@ pub(super) unsafe fn create_user_section(
     ext: super::view::UserSection,
     leaf_name: Option<&[u16]>,
 ) -> Result<ObRef<Section>, NTSTATUS> {
-    let val = Section {
+    let val = object::InitValue(Section {
         ca,
         ica,
         size: PeekU64::new(size),
         ext: Some(alloc::boxed::Box::new(ext)),
-    };
+    });
     match leaf_name {
-        Some(name) if !name.is_empty() => object::create_named_typed(name, val),
-        _ => object::create_typed(val),
+        Some(name) if !name.is_empty() => object::create_named_in_place(name, val),
+        _ => object::create_in_place(val),
     }
     .ok_or(STATUS_INSUFFICIENT_RESOURCES)
 }

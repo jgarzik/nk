@@ -143,21 +143,20 @@ mod x64 {
             }
             0
         }
-        // SAFETY: `process::system()` is live forever.
-        let proc_ref = unsafe { process::create_minimal(name, process::system(), false) }
+        let proc_ref = process::create_minimal(name, process::system_ref(), false)
             .map_err(|_| "failed to create test process")?;
         let proc = proc_ref.as_ptr();
         let mut slot = (Some(f), None);
-        // SAFETY: `proc` is kept alive by `proc_ref`; `slot` lives on this frame.
-        unsafe {
-            process::with_attached_process_ptr(proc, || {
+        process::with_attached_process(&proc_ref, || {
+            // SAFETY: `proc` is kept alive by `proc_ref`; `slot` lives on this frame.
+            unsafe {
                 crate::ke::seh::call(
                     run_harness::<R, F> as *const () as usize,
                     [proc as usize, (&raw mut slot) as usize, 0, 0],
                     &crate::ke::seh::Guard::Nothing,
                 );
-            });
-        }
+            }
+        });
         drop(proc_ref);
         slot.1.ok_or("attached hardening closure did not run")
     }
@@ -2026,12 +2025,10 @@ nk_harden_ss_end:
     /// 5. Finding 4 + Finding 6 + Cut #3: Ring 3 `NtContinue` bad Rip/Rsp,
     ///    IDT DPL=3 gates (`int3`, `int 0x29`), `#DB`, `#XM`, and `#SS`.
     pub fn check_ring3_ntcontinue_and_traps() -> Result<(), &'static str> {
-        // SAFETY: `process::system()` is live forever.
-        let proc_ref = unsafe { process::create_minimal(b"h-trap.exe", process::system(), false) }
+        let proc_ref = process::create_minimal(b"h-trap.exe", process::system_ref(), false)
             .map_err(|_| "failed to create trap test process")?;
         let proc = proc_ref.as_ptr();
-        // SAFETY: `proc_ref` keeps `proc` alive.
-        let space = unsafe { process::address_space(proc) }.ok_or("no AddressSpace")?;
+        let space = proc_ref.space().ok_or("no AddressSpace")?;
         let code_pa = mm::alloc_frames(1).ok_or("OOM code_pa")?;
         let Some(data_pa) = mm::alloc_frames(1) else {
             // SAFETY: physical frames are unmapped and no longer referenced.
@@ -2438,8 +2435,7 @@ nk_harden_ss_end:
     /// 8. Finding 3 + Cut #1 + Cut #2: concurrent fault-vs-unmap stress test.
     pub fn check_concurrent_fault_vs_unmap() -> Result<(), &'static str> {
         let vol = nkfs::Volume::new()?;
-        // SAFETY: `process::system()` is live forever.
-        let proc_ref = unsafe { process::create_minimal(b"h-race.exe", process::system(), false) }
+        let proc_ref = process::create_minimal(b"h-race.exe", process::system_ref(), false)
             .map_err(|_| "failed to create race process")?;
         let proc = proc_ref.as_ptr();
 
@@ -2714,8 +2710,7 @@ nk_harden_ss_end:
     ///     persisted `NtSetInformationProcess` / `NtSetInformationThread`.
     pub fn check_multithread_terminate_and_handles() -> Result<(), &'static str> {
         // 10a. Cut #7: exact-slot handle inheritance!
-        // SAFETY: `process::system()` is live forever.
-        let parent_ref = unsafe { process::create_minimal(b"h-par.exe", process::system(), false) }
+        let parent_ref = process::create_minimal(b"h-par.exe", process::system_ref(), false)
             .map_err(|_| "failed to create parent process")?;
         let parent = parent_ref.as_ptr();
         let mut h_non0 = 0u64;
@@ -2758,8 +2753,7 @@ nk_harden_ss_end:
         unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
         setup_parent?;
 
-        // SAFETY: `parent` is live; create child with `inherit = true`.
-        let child_ref = unsafe { process::create_minimal(b"h-chd.exe", parent, true) }
+        let child_ref = process::create_minimal(b"h-chd.exe", &parent_ref, true)
             .map_err(|_| "failed to create inheriting child process")?;
         let child = child_ref.as_ptr();
         // SAFETY: attaching to `child` to verify exact slot values!
@@ -2883,23 +2877,20 @@ nk_harden_ss_end:
         )?;
         // SAFETY: `child`, `child2`, and `child2_th` are live objects owned by this test.
         let (before_term_handles, after_term_handles, exit_ctx_ok) = unsafe {
-            let Ok(child2_ref) = process::create_minimal(b"exitctx.exe", process::system(), false)
+            let Ok(child2_ref) =
+                process::create_minimal(b"exitctx.exe", process::system_ref(), false)
             else {
                 object::dereference(child2_th.cast());
                 return Err("exit-ctx child create_minimal failed");
             };
             let child2 = child2_ref.as_ptr();
-            let before_h = handle::process_handle_count(child);
-            ps_user::mark_process_terminated(child, 0x5678);
-            let after_h = handle::process_handle_count(child);
+            let before_h = handle::process_handle_count(&child_ref);
+            ps_user::mark_process_terminated(&child_ref, 0x5678);
+            let after_h = handle::process_handle_count(&child_ref);
 
-            let c2_pid = child2
-                .cast::<u8>()
-                .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
-                .cast::<u64>()
-                .read() as usize;
-            process::set_user_state(child2, ps_user::UserProcessState::minimal_for_test());
-            if let Some(st) = process::user_state(child2) {
+            let c2_pid = child2_ref.pid() as usize;
+            child2_ref.set_user_state(ps_user::UserProcessState::minimal_for_test());
+            if let Some(st) = child2_ref.user_state() {
                 st.active_threads.fetch_add(1, Ordering::AcqRel);
             }
             thread::assign_process(child2_th, child2);
@@ -2915,7 +2906,7 @@ nk_harden_ss_end:
                 thread::yield_now();
             }
             let _ = wait::wait(None, Some(-100_000));
-            ps_user::mark_process_terminated(child2, 0x9999);
+            ps_user::mark_process_terminated(&child2_ref, 0x9999);
             let _ = crate::ps::notify::PsSetCreateProcessNotifyRoutine(
                 exit_ctx_notify as *const () as *mut c_void,
                 1,
@@ -3317,19 +3308,17 @@ nk_harden_ss_end:
                     &crate::svc::capture::Requestor::user(),
                 )
                 .map_err(|_| "ref uport failed")?;
-                // SAFETY: `uport_ob` is live.
-                let no_access_port = unsafe {
-                    handle::open_with(
-                        uport_ob.body(),
+                let no_access_port = uport_ob
+                    .open_handle_with_reason(
                         0,
                         nk_ob::handles::Attributes {
                             inherit: false,
                             protect_from_close: false,
                         },
                         false,
+                        1,
                     )
-                }
-                .map_err(|_| "open zero-access port handle failed")?;
+                    .map_err(|_| "open zero-access port handle failed")?;
                 let st_no_port = as_user_mode(|| {
                     crate::svc::nt::NtAlpcDisconnectPort(
                         nk_ntabi::ob::Handle::from_u64(no_access_port),
@@ -3365,19 +3354,17 @@ nk_harden_ss_end:
                 let _ = handle::close(iocp_k.as_u64());
                 let iocp_ob = iocp_ob.map_err(|_| "ref iocp failed")?;
                 // Open user handle with only `IO_COMPLETION_QUERY_STATE` (0x1), no `MODIFY_STATE` (0x2).
-                // SAFETY: `iocp_ob` is live.
-                let ro_iocp = unsafe {
-                    handle::open_with(
-                        iocp_ob.body(),
+                let ro_iocp = iocp_ob
+                    .open_handle_with_reason(
                         crate::io::completion::IO_COMPLETION_QUERY_STATE,
                         nk_ob::handles::Attributes {
                             inherit: false,
                             protect_from_close: false,
                         },
                         false,
+                        1,
                     )
-                }
-                .map_err(|_| "open query-only iocp handle failed")?;
+                    .map_err(|_| "open query-only iocp handle failed")?;
                 // SAFETY: mapped user memory within `ubuf`.
                 let assoc_ptr =
                     unsafe { ubuf.add(128).cast::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>() };
@@ -4078,8 +4065,8 @@ nk_harden_ss_end:
             let job_b_h = unsafe { *job_b_out };
 
             // Create child process (`create_minimal` clones parent's primary token).
-            // SAFETY: `parent_proc` is live.
-            let child_ref = unsafe { process::create_minimal(b"pjs-chd", parent_proc, false) }
+            // SAFETY: `parent_proc` is live (`SafeBody`).
+            let child_ref = process::create_minimal(b"pjs-chd", unsafe { &*parent_proc }, false)
                 .map_err(|_| "create_minimal child failed")?;
             let child_body = child_ref.as_ptr().cast::<u8>();
 
@@ -4972,9 +4959,7 @@ nk_harden_ss_end:
                 // Attach a minimal `UserProcessState` to `proc` so `mitigation_policies`,
                 // `execute_flags`, and `cookie` are backed by real per-process state.
                 // SAFETY: `proc` is our freshly created minimal process with no user state yet.
-                unsafe {
-                    process::set_user_state(proc, crate::testhooks::minimal_user_process_state());
-                }
+                unsafe { &*proc }.set_user_state(crate::testhooks::minimal_user_process_state());
                 let cur_thr = crate::ke::thread::current();
                 let unpriv_tok = crate::se::token::create(nk_se::token::Token::anonymous())
                     .ok_or("failed to create anonymous token for hardening test")?;
@@ -6468,13 +6453,15 @@ nk_harden_ss_end:
             return Err("ZwCreateSection(SEC_RESERVE) failed");
         }
         let sec_obj = handle::reference(sec_h.as_u64(), Some(&raw const object::SECTION_TYPE))
-            .map_err(|_| "reference SEC_RESERVE section failed")?;
+            .map_err(|_| "reference SEC_RESERVE section failed")?
+            .downcast::<mm::section::Section>()
+            .map_err(|_| "SEC_RESERVE section wrong type")?;
         let mut view_base: *mut c_void = core::ptr::null_mut();
         let mut view_sz: usize = 0;
         // SAFETY: `sec_obj` pins the section object; kernel out-pointers.
         let st = unsafe {
             mm::session::MmMapViewInSystemSpace(
-                sec_obj.body().cast(),
+                sec_obj.as_ptr().cast(),
                 &raw mut view_base,
                 &raw mut view_sz,
             )
@@ -6486,10 +6473,10 @@ nk_harden_ss_end:
         // Commit page 0 via `section_share_frame` then release our temporary share,
         // leaving page 0 committed in the section's backing table.
         // SAFETY: `sec_obj` pins the section object.
-        let committed_pa = unsafe { mm::view::section_share_frame(sec_obj.body().cast(), 0) }
+        let committed_pa = unsafe { mm::view::section_share_frame(sec_obj.as_ptr(), 0) }
             .map_err(|_| "section_share_frame(0) failed")?;
         // SAFETY: `sec_obj` pins the section object.
-        unsafe { mm::view::section_unshare_frame(sec_obj.body().cast(), 0, committed_pa) };
+        unsafe { mm::view::section_unshare_frame(sec_obj.as_ptr(), 0, committed_pa) };
 
         let va0 = view_base.addr() as u64;
         let f1 = mm::session::fault_system_view(va0, false);
@@ -6541,13 +6528,13 @@ nk_harden_ss_end:
         // permanently closed so post-termination handle inserts fail with
         // `STATUS_PROCESS_IS_TERMINATING` (preventing self-ref leaks).
         {
-            // SAFETY: `process::system()` is live forever.
-            let dead = unsafe {
-                crate::ps::process::create_minimal(b"ob1.exe", crate::ps::process::system(), false)
-            }
+            let dead = crate::ps::process::create_minimal(
+                b"ob1.exe",
+                crate::ps::process::system_ref(),
+                false,
+            )
             .map_err(|_| "create_minimal failed")?;
-            // SAFETY: `dead` is a live minimal process.
-            unsafe { handle::close_all_handles(dead.as_ptr()) };
+            handle::close_all_handles(&dead);
             // SAFETY: `dead` is live; inserting into its closed table must fail.
             let post_close = unsafe {
                 handle::open_in_reason(
@@ -6587,11 +6574,13 @@ nk_harden_ss_end:
             return Err("ZwCreateSection(130 pages) failed");
         }
         let big_obj = handle::reference(big_h.as_u64(), Some(&raw const object::SECTION_TYPE))
-            .map_err(|_| "reference 130-page section failed")?;
+            .map_err(|_| "reference 130-page section failed")?
+            .downcast::<mm::section::Section>()
+            .map_err(|_| "130-page section wrong type")?;
         let base = mm::map::alloc_va(ROLLBACK_PAGES).ok_or("alloc_va(130) failed")?;
         for i in 0..ROLLBACK_PAGES {
             // SAFETY: `big_obj` pins the section object.
-            let pa = unsafe { mm::view::section_share_frame(big_obj.body().cast(), i as u64) }
+            let pa = unsafe { mm::view::section_share_frame(big_obj.as_ptr(), i as u64) }
                 .map_err(|_| "section_share_frame(rollback) failed")?;
             mm::map::map(base + (i * mm::PAGE_SIZE) as u64, pa, 1, Prot::RW)
                 .map_err(|_| "map::map(rollback) failed")?;
@@ -6602,7 +6591,7 @@ nk_harden_ss_end:
                 base,
                 ROLLBACK_PAGES,
                 ROLLBACK_PAGES,
-                big_obj.body().cast(),
+                big_obj.as_ptr(),
             );
         }
         drop(big_obj);
@@ -6675,16 +6664,15 @@ nk_harden_ss_end:
         //    drained and leave rundown active without leaking a guard.
         with_attached_proc(b"h-tgate.exe", |proc| -> Result<(), &'static str> {
             // SAFETY: `proc` is our freshly created minimal process with no user state yet.
-            let still_running_down = unsafe {
-                process::set_user_state(proc, crate::testhooks::minimal_user_process_state());
-                let state = process::user_state(proc).ok_or("minimal user state missing")?;
-                let _ = state.drain_thread_creation();
-                let res = crate::ps::user::create_thread(proc, 0, 0, 0, 0, false, true, None);
-                if res.err() != Some(nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING) {
-                    return Err("create_thread did not return STATUS_PROCESS_IS_TERMINATING");
-                }
-                state.thread_rundown.is_running_down_seqcst()
-            };
+            let proc_ref = unsafe { &*proc };
+            proc_ref.set_user_state(crate::testhooks::minimal_user_process_state());
+            let state = proc_ref.user_state().ok_or("minimal user state missing")?;
+            let _ = state.drain_thread_creation();
+            let res = crate::ps::user::create_thread(proc_ref, 0, 0, 0, 0, false, true, None);
+            if res.err() != Some(nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING) {
+                return Err("create_thread did not return STATUS_PROCESS_IS_TERMINATING");
+            }
+            let still_running_down = state.thread_rundown.is_running_down_seqcst();
             if !still_running_down {
                 return Err("thread_rundown did not remain active after refused create_thread");
             }
@@ -6764,7 +6752,7 @@ nk_harden_ss_end:
                 ustate
                     .active_threads
                     .store(1, core::sync::atomic::Ordering::Release);
-                process::set_user_state(proc, ustate);
+                (&*proc).set_user_state(ustate);
 
                 let mut iocp_h = nk_ntabi::ob::Handle::NULL;
                 let st_ic =
@@ -6861,7 +6849,7 @@ nk_harden_ss_end:
                     // `NtWorkerFactoryWorkerReady`. Membership cleanup on thread
                     // exit must drop `total_worker_count` to 0 and clear the
                     // starting state so posting an IOCP packet spawns a replacement.
-                    if !crate::ps::user::terminate_other_threads(proc, 0) {
+                    if !crate::ps::user::terminate_other_threads(&*proc, 0) {
                         return Err("terminate_other_threads did not reap initial worker");
                     }
                     if query_total(wf_h)? != 0 {
@@ -6965,8 +6953,8 @@ nk_harden_ss_end:
                 })();
 
                 let _ = zw::ZwShutdownWorkerFactory(wf_h, core::ptr::null_mut());
-                let _ = crate::ps::user::terminate_other_threads(proc, 0);
-                if let Some(s) = process::user_state(proc) {
+                let _ = crate::ps::user::terminate_other_threads(&*proc, 0);
+                if let Some(s) = (&*proc).user_state() {
                     s.active_threads
                         .store(0, core::sync::atomic::Ordering::Release);
                 }

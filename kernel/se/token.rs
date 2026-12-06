@@ -21,7 +21,6 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::GENERIC_MAPPING;
-use nk_ntabi::process::UNIQUE_PROCESS_ID;
 use nk_ntabi::se::{
     ACCESS_STATE, AUX_ACCESS_DATA, LUID, LUID_AND_ATTRIBUTES, SECURITY_SUBJECT_CONTEXT,
     SID_AND_ATTRIBUTES, TOKEN_ACCESS_INFORMATION, TOKEN_HAS_TRAVERSE_PRIVILEGE,
@@ -37,7 +36,10 @@ use nk_se::token::{
 pub fn register_object_types() {
     // SAFETY: called once during single-threaded early boot before concurrent token creation.
     unsafe {
-        object::Kind::<TokenBody>::new().register(object::TypeProcedures::default());
+        object::Kind::<TokenBody>::new().register(object::TypeProcedures {
+            delete_at_dispatch: true,
+            ..Default::default()
+        });
     }
 }
 
@@ -160,7 +162,7 @@ crate::define_right!(TokenBody =>
 );
 
 // SAFETY: `TokenBody` is `Sync` and never mutated without interior synchronization:
-// `magic` and `token` are immutable after `create_typed`; mutable scalar fields
+// `magic` and `token` are immutable after `create_in_place`; mutable scalar fields
 // use atomics; `defaults` (including `group_attrs`) is guarded by a `SpinLock`;
 // and drivers treat `PACCESS_TOKEN` as opaque (`DriverToken`).
 unsafe impl object::SafeBody for TokenBody {}
@@ -244,7 +246,7 @@ pub fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
         }
     }
     let group_attrs: alloc::vec::Vec<u32> = token.groups.iter().map(|g| g.attributes).collect();
-    let held = object::create_typed(TokenBody {
+    let held = object::create_in_place(object::InitValue(TokenBody {
         magic: MAGIC_REAL,
         integrity_rid: AtomicU32::new(initial_integrity),
         enabled_privileges: AtomicU64::new(enabled_mask),
@@ -267,7 +269,7 @@ pub fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
             },
         ),
         token,
-    })?;
+    }))?;
     let tid = held.token.token_id;
     if tid != 0 {
         TOKEN_REGISTRY.lock().insert(tid, held.as_ptr().addr());
@@ -1228,14 +1230,10 @@ pub unsafe extern "C" fn SeCaptureSubjectContextEx(
     } else {
         process
     };
-    // SAFETY: per the contract; `target_process` is a live process object.
+    // SAFETY: per the contract; `target_process` is a live `Process` (`SafeBody`).
     unsafe {
-        let id = target_process
-            .cast::<u8>()
-            .add(UNIQUE_PROCESS_ID)
-            .cast::<*mut c_void>()
-            .read();
-        (&raw mut (*context).ProcessAuditId).write(id);
+        let proc = &*target_process;
+        (&raw mut (*context).ProcessAuditId).write(proc.pid() as usize as *mut c_void);
         let client = if thread.is_null() {
             core::ptr::null_mut()
         } else {
@@ -1248,8 +1246,10 @@ pub unsafe extern "C" fn SeCaptureSubjectContextEx(
             }
         };
         (&raw mut (*context).ClientToken).write(client.cast());
-        (&raw mut (*context).PrimaryToken)
-            .write(process::PsReferencePrimaryToken(target_process).cast());
+        let primary = proc
+            .primary_token()
+            .map_or(core::ptr::null_mut(), |tok| tok.into_typed_raw().cast());
+        (&raw mut (*context).PrimaryToken).write(primary);
     }
 }
 
@@ -1615,24 +1615,14 @@ pub unsafe extern "C" fn SeLocateProcessImageName(
     if process.is_null() || image_file_name.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let units: alloc::vec::Vec<u16> = if process == process::system() {
+    // SAFETY: `process` is a live `Process` (`SafeBody`) per contract.
+    let proc = unsafe { &*process };
+    let units: alloc::vec::Vec<u16> = if proc.is_system() {
         alloc::vec::Vec::new()
-    } else if let Some(path) =
-        // SAFETY: `process` is a live `EPROCESS` per contract.
-        unsafe { process::user_state(process) }.filter(|s| !s.image_path.is_empty())
-    {
+    } else if let Some(path) = proc.user_state().filter(|s| !s.image_path.is_empty()) {
         path.image_path.clone()
     } else {
-        let mut raw = [0u8; nk_ntabi::process::IMAGE_FILE_NAME_LEN];
-        // SAFETY: `process` is a live `EPROCESS` per contract.
-        if let Some(view) = unsafe {
-            crate::foreign::ForeignSlice::from_raw(
-                process.cast::<u8>().add(nk_ntabi::process::IMAGE_FILE_NAME),
-                nk_ntabi::process::IMAGE_FILE_NAME_LEN,
-            )
-        } {
-            let _ = view.copy_elements_at(0, &mut raw);
-        }
+        let raw = proc.image_file_name();
         let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
         raw[..end].iter().map(|&b| u16::from(b)).collect()
     };

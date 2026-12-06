@@ -389,12 +389,10 @@ pub(crate) fn wait_for_multiple_objects(
     };
     for &h in &raw_handles[..n] {
         let (held, _) = handle::reference_for(h.as_u64(), None, SYNCHRONIZE, rq)?;
-        // SAFETY: `held` is a live object.
-        let ty = unsafe { object::type_of(held.body()) };
-        // SAFETY: `held` is a live object of type `ty`.
-        let Some(p) = (unsafe { waitable_dispatcher(held.body(), ty) }) else {
+        let Some(p) = held.waitable_dispatcher() else {
             return Err(STATUS_INVALID_HANDLE);
         };
+        let p = p.cast::<c_void>();
         if wait_type == 0 && ptrs.contains(&p) {
             return Err(STATUS_INVALID_PARAMETER_2);
         }
@@ -912,25 +910,24 @@ pub(crate) fn signal_and_wait_for_single_object(
 ) -> Result<NTSTATUS, NTSTATUS> {
     const SEMAPHORE_MODIFY_STATE: u32 = 0x0002;
     let (sig, info) = handle::reference_for(signal_handle.as_u64(), None, 0, rq)?;
-    // SAFETY: `sig` is a live referenced object.
-    let ty = unsafe { object::type_of(sig.body()) };
+    let ty = sig.object_type();
     if core::ptr::eq(ty, &raw const object::EVENT_TYPE) {
         if rq.is_user() && (info.granted & EVENT_MODIFY_STATE) == 0 {
             return Err(STATUS_ACCESS_DENIED);
         }
         // SAFETY: `sig` is a `KEVENT`.
-        unsafe { crate::ke::wait::KeSetEvent(sig.body().cast(), 0, 0) };
+        unsafe { crate::ke::wait::KeSetEvent(sig.cast(), 0, 0) };
     } else if core::ptr::eq(ty, &raw const object::SEMAPHORE_TYPE) {
         if rq.is_user() && (info.granted & SEMAPHORE_MODIFY_STATE) == 0 {
             return Err(STATUS_ACCESS_DENIED);
         }
         // SAFETY: `sig` is a `KSEMAPHORE`; `try_release_semaphore` returns
         // `STATUS_SEMAPHORE_LIMIT_EXCEEDED` instead of bugchecking when full.
-        unsafe { crate::ke::wait::try_release_semaphore(sig.body().cast(), 1) }?;
+        unsafe { crate::ke::wait::try_release_semaphore(sig.cast(), 1) }?;
     } else if core::ptr::eq(ty, &raw const object::MUTANT_TYPE) {
         // Windows does not require an extra modify right to release a mutant.
         // SAFETY: `sig` is a `KMUTANT`.
-        unsafe { crate::ke::mutex::try_release_mutant(sig.body().cast()) }?;
+        unsafe { crate::ke::mutex::try_release_mutant(sig.cast()) }?;
     } else {
         return Err(STATUS_OBJECT_TYPE_MISMATCH);
     }

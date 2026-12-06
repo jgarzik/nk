@@ -202,6 +202,7 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     cm::register_object_types();
     mm::section::register_object_types();
     ex::tp::register_object_types();
+    ex::callback::register_object_types();
     alpc::register_object_types();
     tm::register_object_types();
     if let Err(why) = ps::process::init(info.boot_time, info.is_winpe()) {
@@ -346,15 +347,7 @@ fn run_os_boot(info: &BootInfo) -> ! {
     // Wait until the initial process terminates (or `NtShutdownSystem` powers off).
     // SAFETY: `init_proc` is a live `EPROCESS` dispatcher object.
     unsafe { ke::wait::wait(Some(init_proc.as_ptr().cast()), None) };
-    // SAFETY: `init_proc` is live; `EXIT_STATUS` is a plain `NTSTATUS` field.
-    let exit = unsafe {
-        init_proc
-            .as_ptr()
-            .cast::<u8>()
-            .add(nk_ntabi::process::EXIT_STATUS)
-            .cast::<nk_ntabi::status::NTSTATUS>()
-            .read()
-    };
+    let exit = init_proc.exit_status();
     cc::lazy::shutdown_flush();
     io::shutdown::shutdown_system();
     kprintln!("NK-OS-BOOT exit={:#010x}", exit as u32);

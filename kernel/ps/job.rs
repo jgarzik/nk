@@ -220,36 +220,39 @@ unsafe impl object::SafeBody for Job {}
 impl Job {
     /// Allocate and initialize a new `Job` body (named or unnamed).
     fn create(name: &[u16], creator_sid: u32) -> Option<ObRef<Self>> {
-        let init = Self {
-            // SAFETY: `KEVENT` is POD and initialized immediately below.
-            ready: object::Opaque::new(unsafe { core::mem::zeroed() }),
-            // SAFETY: `ERESOURCE` is POD and initialized immediately below.
-            job_lock: object::Opaque::new(unsafe { core::mem::zeroed() }),
-            session_id: creator_sid,
-            inner: PushLock::ranked(
-                crate::ex::pushlock::PassiveRank::Job,
-                JobInner {
-                    members: Vec::new(),
-                    member_pids: Vec::new(),
-                    total_processes: 0,
-                    terminated_processes: 0,
-                    extended_limits: JobExtendedLimits::default(),
-                    ui_restrictions: 0,
-                    iocp: None,
-                },
-            ),
-        };
-        let held = if name.is_empty() {
-            object::create_typed(init)?
+        let init = object::InitPinned::new(
+            Self {
+                ready: object::Opaque::zeroed(),
+                job_lock: object::Opaque::zeroed(),
+                session_id: creator_sid,
+                inner: PushLock::ranked(
+                    crate::ex::pushlock::PassiveRank::Job,
+                    JobInner {
+                        members: Vec::new(),
+                        member_pids: Vec::new(),
+                        total_processes: 0,
+                        terminated_processes: 0,
+                        extended_limits: JobExtendedLimits::default(),
+                        ui_restrictions: 0,
+                        iocp: None,
+                    },
+                ),
+            },
+            |placed| {
+                placed.init_event(|j| &j.ready, 0 /* NotificationEvent */, 0);
+                let st = placed.init_resource(|j| &j.job_lock);
+                if st != STATUS_SUCCESS {
+                    return Err(st);
+                }
+                Ok(())
+            },
+        );
+        let res = if name.is_empty() {
+            object::try_create_in_place(init)
         } else {
-            object::create_named_typed(ob::leaf(name), init)?
+            object::try_create_named_in_place(ob::leaf(name), init)
         };
-        // SAFETY: `held.ready` and `held.job_lock` are freshly allocated and unshared.
-        unsafe {
-            wait::KeInitializeEvent(held.ready.as_ptr(), 0 /* NotificationEvent */, 0);
-            let _ = crate::ex::resource::ExInitializeResourceLite(held.job_lock.as_ptr());
-        }
-        Some(held)
+        res.ok().flatten()
     }
 
     /// Terminate every still-live member `EPROCESS` in `self` using fixed
@@ -303,8 +306,7 @@ impl Job {
             }
             cursor = max_addr;
             for held in refs[..nrefs].iter().flatten() {
-                // SAFETY: `held` keeps `EPROCESS` alive.
-                unsafe { super::user::mark_process_terminated(held.as_ptr(), exit_status) };
+                super::user::mark_process_terminated(held, exit_status);
             }
         }
         // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
@@ -401,10 +403,10 @@ pub unsafe extern "C" fn PsGetProcessCommonJob(
     if process1.is_null() || process2.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: per the contract.
-    let j1 = unsafe { super::process::reference_job(process1) };
-    // SAFETY: per the contract.
-    let j2 = unsafe { super::process::reference_job(process2) };
+    // SAFETY: per the contract; `Process` is a `SafeBody`.
+    let j1 = unsafe { &*process1 }.reference_job();
+    // SAFETY: per the contract; `Process` is a `SafeBody`.
+    let j2 = unsafe { &*process2 }.reference_job();
     match (j1, j2) {
         (Some(a), Some(b)) if a.as_ptr() == b.as_ptr() => a.as_ptr(),
         _ => core::ptr::null_mut(),
@@ -422,83 +424,70 @@ fn clone_iocp(inner: &JobInner) -> Option<(ObRef<completion::IoCompletion>, usiz
     Some((b.port.clone_ref(), b.key))
 }
 
-/// Assign `proc_body` (`EPROCESS`) to `job` (`Job`). Used by both
+/// Assign `proc` (`EPROCESS`) to `job` (`Job`). Used by both
 /// `NtAssignProcessToJobObject` and `NtCreateUserProcess` (`PS_ATTRIBUTE_JOB_LIST`).
-///
-/// # Safety
-/// Both `job` and `proc_body` must be live referenced objects.
-pub unsafe fn assign_process(job: *mut Job, proc_body: *mut super::process::Process) -> NTSTATUS {
-    // SAFETY: per the contract.
-    if unsafe { super::process::is_terminating(proc_body) } {
+pub fn assign_process(job: &ObRef<Job>, proc: &super::process::Process) -> NTSTATUS {
+    if proc.is_terminating() {
         return STATUS_PROCESS_IS_TERMINATING;
     }
-    // SAFETY: per the contract.
-    let pid = unsafe { super::process::PsGetProcessId(proc_body) }.addr();
+    let pid = proc.pid() as usize;
+    let proc_exposed = core::ptr::from_ref(proc).expose_provenance();
 
-    let iocp = {
+    let mut dropped_job: Option<ObRef<Job>> = None;
+    let outcome = {
         // Hold `inner` across CAS + member insertion so a racing `on_process_exit`
-        // that takes `EPROCESS.Job` must wait until `proc_body` is inserted into
+        // that takes `EPROCESS.Job` must wait until `proc` is inserted into
         // `inner.members` and will always find and remove it.
-        // SAFETY: `job` is live.
-        let mut inner = unsafe { (*job).inner.lock() };
+        let mut inner = job.inner.lock();
 
-        // Take one reference on `job` owned by `EPROCESS.Job`.
-        // SAFETY: `job` is live.
-        unsafe { object::reference(job.cast()) };
-        // SAFETY: `proc_body` is live.
-        if !unsafe { super::process::try_set_job_ptr(proc_body, job) } {
-            // Process already belongs to a job; undo the reference.
-            // SAFETY: balances the reference taken immediately above.
-            unsafe { object::dereference(job.cast()) };
-            return STATUS_ACCESS_DENIED;
-        }
-
-        // Re-check termination after publishing `EPROCESS.Job`: if the process
-        // started terminating concurrently, reclaim `EPROCESS.Job` if possible.
-        // SAFETY: `proc_body` is live.
-        if unsafe { super::process::is_terminating(proc_body) } {
-            // SAFETY: `proc_body` is live.
-            let reclaimed = unsafe { super::process::take_job_ptr(proc_body) };
-            if !reclaimed.is_null() {
-                // SAFETY: we reclaimed `EPROCESS.Job`'s reference before `on_process_exit`.
-                unsafe { object::dereference(reclaimed.cast()) };
-                return STATUS_PROCESS_IS_TERMINATING;
+        // Install one reference on `job` owned by `EPROCESS.Job`; `try_assign_job`
+        // re-checks `is_terminating` under `JOB_LINK_LOCK` so a concurrent exit
+        // cannot leave an unassigned terminating process behind.
+        if let Err((st, returned)) = proc.try_assign_job(job.clone_ref()) {
+            dropped_job = Some(returned);
+            Err(st)
+        } else if proc.is_terminating() {
+            // Re-check termination after publishing `EPROCESS.Job`: reclaim ONLY
+            // our own `job` pointer (never stealing another job), and drop any
+            // reclaimed `ObRef<Job>` outside `inner`.
+            if let Some(reclaimed) = proc.take_job_if_eq(job) {
+                dropped_job = Some(reclaimed);
+                Err(STATUS_PROCESS_IS_TERMINATING)
+            } else {
+                // `on_process_exit` already took `EPROCESS.Job` and is waiting
+                // for `inner`; insert so `on_process_exit` removes us symmetrically.
+                inner.members.push(proc_exposed);
+                inner.member_pids.push(pid);
+                inner.total_processes = inner.total_processes.saturating_add(1);
+                Err(STATUS_PROCESS_IS_TERMINATING)
             }
-            // `on_process_exit` already took `EPROCESS.Job` and is waiting for
-            // `inner`; insert so `on_process_exit` removes us symmetrically.
-            inner.members.push(proc_body.expose_provenance());
+        } else {
+            inner.members.push(proc_exposed);
             inner.member_pids.push(pid);
             inner.total_processes = inner.total_processes.saturating_add(1);
-            return STATUS_PROCESS_IS_TERMINATING;
+            Ok(clone_iocp(&inner))
         }
-
-        inner.members.push(proc_body.expose_provenance());
-        inner.member_pids.push(pid);
-        inner.total_processes = inner.total_processes.saturating_add(1);
-        clone_iocp(&inner)
     };
-    post_job_msg(iocp, JOB_OBJECT_MSG_NEW_PROCESS, pid);
-    STATUS_SUCCESS
+    drop(dropped_job);
+    match outcome {
+        Ok(iocp) => {
+            post_job_msg(iocp, JOB_OBJECT_MSG_NEW_PROCESS, pid);
+            STATUS_SUCCESS
+        }
+        Err(st) => st,
+    }
 }
 
-/// Notify a process's job (if any) that `proc_body` is exiting and release
+/// Notify a process's job (if any) that `proc` is exiting and release
 /// `EPROCESS.Job`'s reference.
-///
-/// # Safety
-/// `proc_body` is a live `EPROCESS` during exit or teardown.
-pub unsafe fn on_process_exit(proc_body: *mut super::process::Process) {
-    // SAFETY: per the contract.
-    let job_ptr = unsafe { super::process::take_job_ptr(proc_body) };
-    if job_ptr.is_null() {
+pub fn on_process_exit(proc: &super::process::Process) {
+    let Some(job) = proc.take_job() else {
         return;
-    }
-    // SAFETY: `proc_body` is live.
-    let pid = unsafe { super::process::PsGetProcessId(proc_body) }.addr();
-    let proc_addr = proc_body.addr();
-    let job = job_ptr.cast::<Job>();
+    };
+    let pid = proc.pid() as usize;
+    let proc_addr = proc.addr();
     let (iocp, became_empty) = {
-        // SAFETY: `EPROCESS.Job` held a reference to `job_ptr`.
-        let mut inner = unsafe { (*job).inner.lock() };
+        let mut inner = job.inner.lock();
         if let Some(pos) = inner.members.iter().position(|&a| a == proc_addr) {
             inner.members.swap_remove(pos);
             inner.member_pids.swap_remove(pos);
@@ -515,8 +504,7 @@ pub unsafe fn on_process_exit(proc_body: *mut super::process::Process) {
     if became_empty {
         post_job_msg(iocp, JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO, 0);
     }
-    // SAFETY: release `EPROCESS.Job`'s reference.
-    unsafe { object::dereference(job_ptr.cast()) };
+    drop(job);
 }
 
 // ============================================================================
@@ -546,9 +534,8 @@ pub(crate) fn create_job_object(
         rq,
     )?;
     let start = ob::resolve_namespace_root(root, name.is_empty(), rq)?;
-    // SAFETY: current process is live.
-    let creator_sid =
-        unsafe { super::process::PsGetProcessSessionId(super::process::current_ptr()) };
+    let creator_sid = super::process::CurrentProcess::get()
+        .map_or(0, |cp| cp.with(|p| p.session_id_opt().unwrap_or(0)));
     let held = Job::create(&name, creator_sid).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     if let Some(ref sd_bytes) = sd
         && !ob::security::set_typed(&held, sd_bytes)
@@ -640,8 +627,7 @@ pub(crate) fn assign_process_to_job_object(
         process_handle,
         rq,
     )?;
-    // SAFETY: both `job_ref` and `proc_ref` are live referenced objects.
-    Ok(unsafe { assign_process(job_ref.as_ptr(), proc_ref.as_ptr()) })
+    Ok(assign_process(&job_ref, &proc_ref))
 }
 
 /// `NtQueryInformationJobObject` (5 args, 1 stack).
@@ -654,9 +640,9 @@ pub(crate) fn query_information_job_object(
     return_length: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let job_ref = if job_handle.is_null() {
-        let cur = super::process::current_ptr();
-        // SAFETY: current process is live.
-        unsafe { super::process::reference_job(cur) }.ok_or(STATUS_ACCESS_DENIED)?
+        super::process::CurrentProcess::get()
+            .and_then(|cp| cp.with(super::process::Process::reference_job))
+            .ok_or(STATUS_ACCESS_DENIED)?
     } else {
         handle::lookup::<Job, JobQuery>(job_handle, rq)?.into_inner()
     };
@@ -859,8 +845,7 @@ pub(crate) fn is_process_in_job(
     };
     const STATUS_PROCESS_NOT_IN_JOB_CODE: NTSTATUS = 0x0000_0123;
     const STATUS_PROCESS_IN_JOB_CODE: NTSTATUS = 0x0000_0124;
-    // SAFETY: `proc_ref` is a live `EPROCESS`.
-    let Some(assigned) = (unsafe { super::process::reference_job(proc_ref.as_ptr()) }) else {
+    let Some(assigned) = proc_ref.reference_job() else {
         return Ok(STATUS_PROCESS_NOT_IN_JOB_CODE);
     };
     Ok(match job_ref {

@@ -1025,7 +1025,7 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         field::<usize>(thread, layout::SILO).write(nk_ntabi::silo::THREAD_NOT_ATTACHED);
         field::<*mut crate::ps::process::Process>(thread, layout::PROCESS).write(process);
         field::<u32>(thread, nk_ntabi::thread::CROSS_THREAD_FLAGS)
-            .write(crate::ps::process::thread_priorities(process));
+            .write((&*process).thread_priorities());
         field::<*mut crate::ps::process::Process>(thread, layout::APC_STATE_PROCESS).write(process);
         let tid = crate::ps::process::new_thread_id();
         field::<[u64; 2]>(thread, layout::CID).write([nk_ntabi::process::SYSTEM_PROCESS_ID, tid]);
@@ -1066,6 +1066,8 @@ pub fn register_object_types() {
     unsafe {
         ob::object::THREAD_TYPE.register_procedures(ob::object::TypeProcedures {
             delete: Some(deleted),
+            nk_private: true,
+            delete_at_dispatch: true,
             ..Default::default()
         });
     }
@@ -2195,14 +2197,13 @@ fn age_starved_ready(dispatcher: &Dispatcher) {
                 })
                 .and_then(|(link, _)| {
                     let t = thread_of(link);
-                    ob::object::try_reference(t.cast())
-                        .then_some(ob::object::ObRef::adopt(t.cast()))
+                    ob::object::ObRef::<Thread>::try_new_typed(t)
                 })
         }
     };
     if let Some(tref) = candidate {
         // SAFETY: `tref` holds a live reference to the `Thread`; no lock is held.
-        unsafe { boost_to_floor(tref.body().cast(), 15) };
+        unsafe { boost_to_floor(tref.as_ptr(), 15) };
     }
 }
 
@@ -2448,7 +2449,7 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
         let new_proc =
             field::<*mut crate::ps::process::Process>(next, layout::APC_STATE_PROCESS).read();
         if old_proc != new_proc {
-            let dtb = crate::ps::process::directory_table_base(new_proc);
+            let dtb = (&*new_proc).directory_table_base();
             arch::switch_address_space(dtb);
         }
         let old_teb = field::<u64>(me, layout::TEB).read();
@@ -3121,10 +3122,10 @@ pub unsafe fn set_base_priority(thread: *mut Thread, increment: i32) -> i32 {
     // `DISPATCH_LEVEL`. A thread's process outlives it.
     unsafe {
         let _lock = super::object::ObjectLock::take(thread.cast());
-        let process = field::<*mut u8>(thread, layout::PROCESS).read();
+        let process = field::<*const crate::ps::process::Process>(thread, layout::PROCESS).read();
         let old = priority(thread);
         let change = nk_ps::info::set_base_priority(
-            process.add(nk_ntabi::process::BASE_PRIORITY).read(),
+            (&*process).base_priority(),
             field::<u8>(thread, layout::BASE_PRIORITY).read(),
             old,
             field::<i8>(thread, layout::SATURATION).read(),

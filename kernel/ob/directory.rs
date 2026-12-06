@@ -675,8 +675,7 @@ pub(super) unsafe fn duplicate_object_in(
         return Ok(STATUS_SUCCESS);
     }
 
-    // SAFETY: `obj` is a live referenced object.
-    let ty = unsafe { object::type_of(obj.body()) };
+    let ty = obj.object_type();
     let access = if (options & DUPLICATE_SAME_ACCESS) != 0 {
         info.granted
     } else if !rq.is_user() {
@@ -699,12 +698,9 @@ pub(super) unsafe fn duplicate_object_in(
             // Fail closed on access expansion if the object carries no security
             // descriptor: `se::access::check_access` grants `GenericAll`
             // for a null SD, which must not allow expanding a restricted handle.
-            // SAFETY: `obj` is a live referenced object.
-            let _sd_ref =
-                unsafe { super::security::SdRef::get(obj.body()) }.ok_or(STATUS_ACCESS_DENIED)?;
+            let _sd_ref = obj.security_descriptor().ok_or(STATUS_ACCESS_DENIED)?;
             drop(_sd_ref);
-            // SAFETY: `obj` is a live referenced object.
-            unsafe { super::check_access(obj.body(), requested, rq.mode().as_i8(), false) }
+            obj.check_access(requested, rq.mode(), false)
         };
         if desired_access == nk_se::access::MAXIMUM_ALLOWED {
             match check_object_sd(nk_se::access::MAXIMUM_ALLOWED) {
@@ -829,8 +825,7 @@ pub(crate) fn query_object(
             Ok(STATUS_SUCCESS)
         }
         OBJECT_NAME_INFORMATION => {
-            // SAFETY: `held` is a live object.
-            let name = unsafe { super::query_name(held.body()) };
+            let name = held.query_name();
             let hdr_size = size_of::<UNICODE_STRING>();
             let (needed, out) = match name {
                 None => {
@@ -864,8 +859,7 @@ pub(crate) fn query_object(
                 }
             };
             return_length.write_opt(needed)?;
-            // SAFETY: `held` is a live object.
-            let is_file = unsafe { is(held.body(), &object::FILE_TYPE) };
+            let is_file = held.is(&object::FILE_TYPE);
             if length < needed {
                 if is_file && length >= hdr_size as u32 {
                     // `IopQueryName` returns `STATUS_BUFFER_OVERFLOW` when the
@@ -893,8 +887,7 @@ pub(crate) fn query_object(
         }
         OBJECT_TYPE_INFORMATION => {
             // `PUBLIC_OBJECT_TYPE_INFORMATION`: 104 bytes header (`UNICODE_STRING` + 22 u32s) + UTF-16 name + NUL.
-            // SAFETY: `held` is a live object.
-            let name = unsafe { object::type_of(held.body()).name() };
+            let name = held.object_type().name();
             let name_bytes = name.len() * 2;
             let hdr_size = 104usize;
             let total = hdr_size + name_bytes + 2;

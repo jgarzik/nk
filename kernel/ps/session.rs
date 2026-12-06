@@ -296,12 +296,7 @@ unsafe fn release_session_for_process(sess: *mut Session) {
 /// belongs to no session (e.g. the System process). Wait-free and safe at any
 /// IRQL.
 pub fn current_session_id() -> Option<u32> {
-    let proc_ptr = super::process::current_ptr();
-    if proc_ptr.is_null() {
-        return None;
-    }
-    // SAFETY: `PsGetCurrentProcess` returns a live `EPROCESS`.
-    unsafe { super::process::session_id_opt(proc_ptr.cast()) }
+    super::process::CurrentProcess::get()?.with(super::process::Process::session_id_opt)
 }
 
 #[cfg(feature = "selftest")]
@@ -355,15 +350,13 @@ pub fn session_ref(session_id: u32) -> Option<SessionRef> {
 /// (which acquires `SESSIONS.lock()` exclusively before dropping the session's
 /// last reference) can never free the session beneath this lookup.
 pub fn current_session_ref() -> Option<SessionRef> {
-    let proc_ptr = super::process::current_ptr();
-    if proc_ptr.is_null() {
-        return None;
-    }
+    let cp = super::process::CurrentProcess::get()?;
     let _guard = SESSIONS.read();
-    // SAFETY: `proc_ptr` is a live `EPROCESS`; `SESSIONS.read()` prevents any
-    // concurrent `release_session_for_process` from freeing `raw` before we
-    // bump `reference_count`.
-    let raw = unsafe { super::process::load_session_ptr(proc_ptr.cast()) }.cast::<Session>();
+    // `SESSIONS.read()` prevents any concurrent `release_session_for_process`
+    // from freeing `raw` before we bump `reference_count`.
+    let raw = cp
+        .with(super::process::Process::load_session_ptr)
+        .cast::<Session>();
     if raw.is_null() {
         return None;
     }
@@ -406,52 +399,43 @@ pub fn alloc_session_id() -> u32 {
     sid
 }
 
-/// Assign `proc_body` (`EPROCESS`) to `session_id`: installs the session's
+/// Assign `proc` (`EPROCESS`) to `session_id`: installs the session's
 /// PDPT in PML4 slot 498, updates `EPROCESS.Session`, `Process::session_id`,
 /// `PEB.SessionId` (if a user process with a mapped PEB), and the process's
 /// primary token session ID.
-///
-/// # Safety
-/// `proc_body` must be a live `EPROCESS`.
-pub unsafe fn set_process_session(
-    proc_body: *mut super::process::Process,
-    session_id: u32,
-) -> NTSTATUS {
+pub fn set_process_session(proc: &super::process::Process, session_id: u32) -> NTSTATUS {
     let sess = match acquire_session_for_process(session_id) {
         Ok(s) => s,
         Err(st) => return st,
     };
-    // SAFETY: per the contract; swap `EPROCESS.Session` atomically inside
-    // `space.lock()` so concurrent `set_process_session` / `detach_process_session`
-    // calls can never double-release the same `old_sess`.
-    let old_sess = unsafe {
-        let old = if proc_body != super::process::system()
-            && let Some(space) = super::process::address_space(proc_body)
-        {
-            let _guard = space.lock();
-            let prev = super::process::swap_session_ptr(proc_body, sess.cast());
-            super::process::set_session_id_opt(proc_body, Some(session_id));
-            arch::set_session_pdpt(space.root(), (*sess).pdpt);
-            prev
-        } else {
-            let prev = super::process::swap_session_ptr(proc_body, sess.cast());
-            super::process::set_session_id_opt(proc_body, Some(session_id));
-            prev
-        };
+    // Swap `EPROCESS.Session` atomically inside `space.lock()` so concurrent
+    // `set_process_session` / `detach_process_session` calls can never
+    // double-release the same `old_sess`.
+    let old_sess = if !proc.is_system()
+        && let Some(space) = proc.space()
+    {
+        let _guard = space.lock();
+        let prev = proc.session_slot().swap(sess.cast(), Ordering::AcqRel);
+        proc.set_session_id_opt(Some(session_id));
+        // SAFETY: `sess` was just acquired with a live `process_refs` pin.
+        unsafe { arch::set_session_pdpt(space.root(), (*sess).pdpt) };
+        prev
+    } else {
+        let prev = proc.session_slot().swap(sess.cast(), Ordering::AcqRel);
+        proc.set_session_id_opt(Some(session_id));
+        prev
+    }
+    .cast::<Session>();
 
-        // Update primary token's session ID as well (Windows keeps them aligned).
-        let tok = super::process::PsReferencePrimaryToken(proc_body);
-        if !tok.is_null() {
-            (&*tok).set_session_id(session_id);
-            crate::ob::object::dereference(tok.cast());
-        }
+    // Update primary token's session ID as well (Windows keeps them aligned).
+    if let Some(tok) = proc.primary_token() {
+        tok.set_session_id(session_id);
+    }
 
-        // Update `PEB.SessionId` if this is a user process with a mapped PEB.
-        super::user::update_peb_session_id(proc_body, session_id);
-        old.cast::<Session>()
-    };
+    // Update `PEB.SessionId` if this is a user process with a mapped PEB.
+    super::user::update_peb_session_id(proc, session_id);
     if !old_sess.is_null() {
-        // SAFETY: `old_sess` was atomically taken from `proc_body`.
+        // SAFETY: `old_sess` was atomically taken from `proc`.
         unsafe { release_session_for_process(old_sess) };
     }
     STATUS_SUCCESS
@@ -460,55 +444,62 @@ pub unsafe fn set_process_session(
 /// Detach a live `EPROCESS` from its current session (`SystemSessionDetach`):
 /// clears `EPROCESS.Session`, unmaps PML4[498] (if non-System), resets cached
 /// session ID, and releases the process's `process_refs` pin on the old session.
-///
-/// # Safety
-/// `proc_body` must be a live `EPROCESS`.
-pub unsafe fn detach_process_session(proc_body: *mut super::process::Process) {
-    // SAFETY: per the contract; swap atomically under `space.lock()`.
-    let old_sess = unsafe {
-        if proc_body != super::process::system()
-            && let Some(space) = super::process::address_space(proc_body)
-        {
-            let _guard = space.lock();
-            let prev = super::process::swap_session_ptr(proc_body, core::ptr::null_mut());
-            super::process::set_session_id_opt(proc_body, None);
-            arch::set_session_pdpt(space.root(), 0);
-            prev
-        } else {
-            let prev = super::process::swap_session_ptr(proc_body, core::ptr::null_mut());
-            super::process::set_session_id_opt(proc_body, None);
-            prev
-        }
-    }
-    .cast::<Session>();
-    if !old_sess.is_null() {
-        // SAFETY: `old_sess` was atomically taken from `proc_body`.
-        unsafe { release_session_for_process(old_sess) };
-    }
-}
-
-/// Detach an exiting `EPROCESS` from its session (called from `process::deleted`
-/// after its `AddressSpace` is dropped so no PML4 still references `Session::pdpt`).
-///
-/// # Safety
-/// `proc_body` is an `EPROCESS` being deleted with exclusive ownership.
-pub unsafe fn leave_process_session(proc_body: *mut super::process::Process) {
-    // SAFETY: per the contract.
-    let old_sess = unsafe {
-        let prev = super::process::swap_session_ptr(proc_body, core::ptr::null_mut());
-        super::process::set_session_id_opt(proc_body, None);
+pub fn detach_process_session(proc: &super::process::Process) {
+    // Swap atomically under `space.lock()`.
+    let old_sess = if !proc.is_system()
+        && let Some(space) = proc.space()
+    {
+        let _guard = space.lock();
+        let prev = proc
+            .session_slot()
+            .swap(core::ptr::null_mut(), Ordering::AcqRel);
+        proc.set_session_id_opt(None);
+        // SAFETY: `space.lock()` serializes PML4[498] updates.
+        unsafe { arch::set_session_pdpt(space.root(), 0) };
+        prev
+    } else {
+        let prev = proc
+            .session_slot()
+            .swap(core::ptr::null_mut(), Ordering::AcqRel);
+        proc.set_session_id_opt(None);
         prev
     }
     .cast::<Session>();
     if !old_sess.is_null() {
-        // SAFETY: `old_sess` was owned by `proc_body`.
+        // SAFETY: `old_sess` was atomically taken from `proc`.
         unsafe { release_session_for_process(old_sess) };
     }
 }
 
+/// RAII guard holding a detached `EPROCESS.Session` reference taken before
+/// `core::ptr::drop_in_place` in `process::deleted` so `Session::pdpt` is only
+/// released *after* the process's `AddressSpace` (and PML4[498]) has dropped.
+pub(super) struct SessionToRelease(*mut Session);
+
+impl Drop for SessionToRelease {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was atomically taken from `EPROCESS.Session` on teardown.
+            unsafe { release_session_for_process(self.0) };
+        }
+    }
+}
+
+/// Atomically detach `proc`'s session pointer before `AddressSpace::drop` in
+/// `process::deleted`, returning a guard that releases the session once the
+/// process's page tables are torn down.
+pub(super) fn take_session_on_delete(proc: &super::process::Process) -> SessionToRelease {
+    let old_sess = proc
+        .session_slot()
+        .swap(core::ptr::null_mut(), Ordering::AcqRel)
+        .cast::<Session>();
+    proc.set_session_id_opt(None);
+    SessionToRelease(old_sess)
+}
+
 /// Body of a `SESSION_TYPE` kernel object (`\KernelObjects\Session<N>`).
 #[repr(C)]
-struct SessionObject {
+pub(super) struct SessionObject {
     session_id: u32,
 }
 
@@ -583,9 +574,11 @@ pub(crate) fn open_session(
             let sid = parse_session_id_from_name(&wide).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
             let start = crate::ob::resolve_namespace_root(root, false, rq)?;
             let leaf = crate::ob::leaf(&wide);
-            let obj =
-                crate::ob::object::create_named_typed(leaf, SessionObject { session_id: sid })
-                    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+            let obj = crate::ob::object::create_named_in_place(
+                leaf,
+                crate::ob::object::InitValue(SessionObject { session_id: sid }),
+            )
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
             // SAFETY: caller passed `SeCreatePermanentPrivilege` above; kernel
             // creates the `\KernelObjects\Session*` entry on demand.
             let kern_rq = unsafe { crate::svc::capture::Requestor::kernel() };

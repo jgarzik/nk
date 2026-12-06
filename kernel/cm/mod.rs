@@ -576,18 +576,16 @@ pub fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
         kprintln!("cm: registry overlay of {} keys and values", laid.len());
     }
     let path: Vec<u16> = "\\Registry".encode_utf16().collect();
-    let body = object::create_named(
-        &object::KEY_TYPE,
-        size_of::<KeyBody>(),
+    let body = object::create_named_in_place(
         crate::ob::leaf(&path),
+        object::InitValue(KeyBody::new(root.index())),
     )
-    .ok_or(NO_MEMORY)?;
-    // SAFETY: a fresh named key object of that size, made to be called
-    // `Registry`; it keeps its name and its reference for ever.
-    let named = unsafe {
-        body.cast::<KeyBody>().write(KeyBody::new(root.index()));
-        crate::ob::insert(&path, body)
-    };
+    .ok_or(NO_MEMORY)?
+    .into_typed_raw()
+    .cast::<u8>();
+    // SAFETY: a fresh named key object made to be called `Registry`; it keeps
+    // its name and its reference for ever.
+    let named = unsafe { crate::ob::insert(&path, body) };
     match named {
         STATUS_SUCCESS => {
             if winpe && info.system_partition.sig_type == 2 {
@@ -627,8 +625,8 @@ fn status(error: Error) -> NTSTATUS {
 /// creation plus per-object handle tags (`KeySetHandleTagsInformation`).
 #[repr(C)]
 pub struct KeyBody {
-    pub index: usize,
-    pub handle_tags: crate::ke::SpinLock<u32>,
+    index: usize,
+    handle_tags: crate::ke::SpinLock<u32>,
 }
 
 impl KeyBody {
@@ -637,6 +635,19 @@ impl KeyBody {
             index,
             handle_tags: crate::ke::SpinLock::new(crate::ke::Rank::TableLeaf, 0),
         }
+    }
+
+    /// Registry key index owned by this `KEY_TYPE` object.
+    pub(crate) fn index(&self) -> usize {
+        self.index
+    }
+
+    fn handle_tags(&self) -> u32 {
+        *self.handle_tags.lock()
+    }
+
+    fn set_handle_tags(&self, tags: u32) {
+        *self.handle_tags.lock() = tags;
     }
 }
 
@@ -670,16 +681,16 @@ impl Held {
         self.key
     }
 
-    fn body(&self) -> *mut u8 {
-        self.body.as_ptr().cast()
+    fn owner_id(&self) -> usize {
+        self.body.addr()
     }
 
     fn handle_tags(&self) -> u32 {
-        *self.body.handle_tags.lock()
+        self.body.handle_tags()
     }
 
     fn set_handle_tags(&self, tags: u32) {
-        *self.body.handle_tags.lock() = tags;
+        self.body.set_handle_tags(tags);
     }
 }
 
@@ -885,24 +896,18 @@ pub unsafe extern "C" fn parse_key(
         hive.opened(key);
         (key, existing_sd)
     };
-    let Some(body) = object::create(&object::KEY_TYPE, size_of::<KeyBody>()) else {
+    let Some(created) = object::create_in_place(object::InitValue(KeyBody::new(key.index())))
+    else {
         HIVE.lock().closed(key);
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    // SAFETY: fresh `KEY_TYPE` object; ownership of its initial reference is
-    // handed to the caller via `object`.
-    unsafe {
-        body.cast::<KeyBody>().write(KeyBody::new(key.index()));
-    }
+    let body = created.as_ptr().cast::<u8>();
     if !ctx.is_new {
         if let Some(sd) = existing_sd {
             // SAFETY: `body` is a live `KEY_TYPE` object; attach its persisted
             // security descriptor before `ob::open_by_name` runs `check_access`.
             // Fail closed on allocation failure rather than skipping the DACL.
             if !unsafe { crate::ob::security::set(body, &sd) } {
-                // SAFETY: releasing our only reference to `body` triggers `KEY_TYPE`'s
-                // delete procedure (`closed`), which calls `HIVE.lock().closed(key)`.
-                unsafe { object::dereference(body) };
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
         }
@@ -925,9 +930,10 @@ pub unsafe extern "C" fn parse_key(
             }
         }
     }
-    // SAFETY: per the contract, `object` is writable.
+    // SAFETY: per the contract, `object` is writable; transfer the creation
+    // reference to `*object`.
     unsafe {
-        object.write_unaligned(body.cast());
+        object.write_unaligned(created.into_typed_raw().cast());
     }
     STATUS_SUCCESS
 }
@@ -940,8 +946,8 @@ pub unsafe extern "C" fn parse_key(
 pub unsafe extern "C" fn closed(body: *mut c_void) {
     // The watches made through this object end with it.
     notify::closed(body);
-    // SAFETY: per the contract: the body is the key's number.
-    let key = KeyId::from_index(unsafe { body.cast::<usize>().read() });
+    // SAFETY: per the contract; exclusive access at final OB teardown of a `KeyBody`.
+    let key = KeyId::from_index(unsafe { (*body.cast::<KeyBody>()).index() });
     HIVE.lock().closed(key);
 }
 
@@ -1765,12 +1771,11 @@ fn create_key_core(
         inherit: oa_attrs & 0x2 != 0,
         protect_from_close: false,
     };
-    if new && let Some(ref sd) = sd_for_handle {
-        // SAFETY: `body` is the newly created handle's `KEY_TYPE` wrapper;
-        // `HIVE` already holds `sd` for all concurrent/future opens.
-        if !unsafe { crate::ob::security::set(body.body(), sd) } {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
-        }
+    if new
+        && let Some(ref sd) = sd_for_handle
+        && !body.set_security(sd)
+    {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     let pending = handle::PendingHandle::reserve_untyped(&body, granted, attrs, kernel_handle)?;
     Ok((pending, if new { CREATED } else { OPENED }))

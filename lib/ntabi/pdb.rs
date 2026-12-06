@@ -826,46 +826,150 @@ fn thread_matches_the_kernel() {
 
 #[test]
 fn process_matches_the_kernel() {
+    use crate::field::Field;
     use crate::process::*;
     let Some(types) = kernel_types() else { return };
     let eprocess = types.layout("_EPROCESS").expect("_EPROCESS");
     let kprocess = types.layout("_KPROCESS").expect("_KPROCESS");
-    let field = |name| offset(&eprocess, "_EPROCESS", name);
+    let check = |layout: &Layout, ty: &str, name: &str, tok: (usize, usize)| {
+        let m = layout
+            .member(name)
+            .unwrap_or_else(|| panic!("{ty} has no member {name}"));
+        assert_eq!(tok.0, m.offset as usize, "{ty}.{name} offset");
+        assert_eq!(
+            Some(tok.1 as u64),
+            types.member_size(m).expect("member size"),
+            "{ty}.{name} size"
+        );
+    };
+    fn pair<T>(f: Field<EPROCESS, T>) -> (usize, usize) {
+        (f.offset(), f.size())
+    }
     assert_eq!(EPROCESS_SIZE, eprocess.size as usize);
-    assert_eq!(field("Pcb"), 0);
+    assert_eq!(offset(&eprocess, "_EPROCESS", "Pcb"), 0);
     assert_eq!(offset(&kprocess, "_KPROCESS", "Header"), 0);
-    assert_eq!(
-        DIRECTORY_TABLE_BASE,
-        offset(&kprocess, "_KPROCESS", "DirectoryTableBase")
+    check(
+        &kprocess,
+        "_KPROCESS",
+        "DirectoryTableBase",
+        pair(field::DIRECTORY_TABLE_BASE),
     );
-    assert_eq!(
-        BASE_PRIORITY,
-        offset(&kprocess, "_KPROCESS", "BasePriority")
+    check(
+        &kprocess,
+        "_KPROCESS",
+        "BasePriority",
+        pair(field::BASE_PRIORITY),
     );
-    assert_eq!(UNIQUE_PROCESS_ID, field("UniqueProcessId"));
-    assert_eq!(ACTIVE_PROCESS_LINKS, field("ActiveProcessLinks"));
-    assert_eq!(CREATE_TIME, field("CreateTime"));
-    assert_eq!(IMAGE_FILE_NAME, field("ImageFileName"));
-    assert_eq!(SECTION_OBJECT, field("SectionObject"));
-    assert_eq!(SECTION_BASE_ADDRESS, field("SectionBaseAddress"));
-    assert_eq!(
-        INHERITED_FROM_UNIQUE_PROCESS_ID,
-        field("InheritedFromUniqueProcessId")
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "UniqueProcessId",
+        pair(field::UNIQUE_PROCESS_ID),
     );
-    assert_eq!(PEB, field("Peb"));
-    assert_eq!(OBJECT_TABLE, field("ObjectTable"));
-    assert_eq!(ACTIVE_THREADS, field("ActiveThreads"));
-    assert_eq!(EXIT_TIME, field("ExitTime"));
-    assert_eq!(EXIT_STATUS, field("ExitStatus"));
-    assert_eq!(VAD_ROOT, field("VadRoot"));
-    assert_eq!(SESSION, field("Session"));
-    assert_eq!(JOB, field("Job"));
-    assert_eq!(QUOTA_BLOCK, field("QuotaBlock"));
-    assert_eq!(SERVER_SILO, field("ServerSilo"));
-    assert_eq!(TOKEN, field("Token"));
-    assert_eq!(DISK_COUNTERS, field("DiskCounters"));
-    assert_eq!(FLAGS2, field("Flags2"));
-    assert_eq!(FLAGS, field("Flags"));
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "ActiveProcessLinks",
+        pair(field::ACTIVE_PROCESS_LINKS),
+    );
+    check(&eprocess, "_EPROCESS", "Flags2", pair(field::FLAGS2));
+    check(&eprocess, "_EPROCESS", "Flags", pair(field::FLAGS));
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "CreateTime",
+        pair(field::CREATE_TIME),
+    );
+    check(&eprocess, "_EPROCESS", "Token", pair(field::TOKEN));
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "Win32Process",
+        pair(field::WIN32_PROCESS),
+    );
+    check(&eprocess, "_EPROCESS", "Job", pair(field::JOB));
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "SectionObject",
+        pair(field::SECTION_OBJECT),
+    );
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "SectionBaseAddress",
+        pair(field::SECTION_BASE_ADDRESS),
+    );
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "Win32WindowStation",
+        pair(field::WIN32_WINDOW_STATION),
+    );
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "InheritedFromUniqueProcessId",
+        pair(field::INHERITED_FROM_UNIQUE_PROCESS_ID),
+    );
+    check(&eprocess, "_EPROCESS", "Peb", pair(field::PEB));
+    check(&eprocess, "_EPROCESS", "Session", pair(field::SESSION));
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "QuotaBlock",
+        pair(field::QUOTA_BLOCK),
+    );
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "ObjectTable",
+        pair(field::OBJECT_TABLE),
+    );
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "ImageFileName",
+        pair(field::IMAGE_FILE_NAME),
+    );
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "ActiveThreads",
+        pair(field::ACTIVE_THREADS),
+    );
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "ExitStatus",
+        pair(field::EXIT_STATUS),
+    );
+    check(&eprocess, "_EPROCESS", "VadRoot", pair(field::VAD_ROOT));
+    check(&eprocess, "_EPROCESS", "ExitTime", pair(field::EXIT_TIME));
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "ServerSilo",
+        pair(field::SERVER_SILO),
+    );
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "DiskCounters",
+        pair(field::DISK_COUNTERS),
+    );
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "DxgProcess",
+        pair(field::DXG_PROCESS),
+    );
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "Win32KFilterSet",
+        pair(field::WIN32K_FILTER_SET),
+    );
     let bits = |name| eprocess.member(name).and_then(|m| m.bits);
     assert_eq!(
         bits("DefaultPagePriority"),

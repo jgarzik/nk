@@ -108,33 +108,20 @@ fn wide(text: &str) -> alloc::vec::Vec<u16> {
 /// A new callback object, with one reference: unnamed, or to be given
 /// the name `leaf` in a directory.
 fn create(leaf: Option<&[u16]>, allow_multiple: bool) -> Option<object::ObRef<Callback>> {
-    let init = |slot: *mut Callback| -> Result<(), ()> {
-        // SAFETY: `slot` is fresh unshared OB storage of `size_of::<Callback>()` bytes;
-        // initialize fields and self-link the empty list head before publishing `ObRef`.
-        unsafe {
-            slot.write(Callback {
-                registrations: object::Opaque::new(LIST_ENTRY {
-                    Flink: core::ptr::null_mut(),
-                    Blink: core::ptr::null_mut(),
-                }),
-                allow_multiple,
-            });
-            let head = (&*slot).registrations.as_ptr();
-            head.write(LIST_ENTRY {
-                Flink: head,
-                Blink: head,
-            });
-        }
-        Ok(())
-    };
-    // SAFETY: `init` writes a fully initialized `Callback` on `Ok(())`.
-    let res = unsafe {
-        match leaf {
-            Some(leaf) => object::create_named_typed_with(leaf, init),
-            None => object::create_typed_with(init),
-        }
-    };
-    res.ok().flatten()
+    let init = object::InitPinned::infallible(
+        Callback {
+            registrations: object::Opaque::zeroed(),
+            allow_multiple,
+        },
+        |placed| {
+            placed.init_list_head(|c| &c.registrations);
+            Ok(())
+        },
+    );
+    match leaf {
+        Some(leaf) => object::create_named_in_place(leaf, init),
+        None => object::create_in_place(init),
+    }
 }
 
 /// Make a callback object that has the name `path` for good. The
@@ -152,6 +139,11 @@ fn create_permanent(path: &[u16], allow_multiple: bool) -> Result<*mut Callback,
             Err(status)
         }
     }
+}
+
+/// Register `CALLBACK_TYPE`'s `Kind<Callback>` metadata during early boot.
+pub fn register_object_types() {
+    object::Kind::<Callback>::new().register_plain();
 }
 
 /// Make the callback objects Windows has from the start.

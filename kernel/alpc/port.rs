@@ -173,8 +173,7 @@ fn create_port_core(
         None => (core::ptr::null_mut(), Vec::new(), 0, None),
     };
     let start = ob::resolve_namespace_root(root, name.is_empty(), rq)?;
-    // SAFETY: `start` (when `Some`) holds a live directory reference.
-    let parent_dir = unsafe { ob::resolve_parent_dir(start.as_ref().map(ObRef::body), &name) };
+    let parent_dir = ob::resolve_parent_dir_ref(start.as_ref(), &name);
     let explicit_copies = match explicit_sd.as_ref() {
         Some(o) => o.security_descriptor()?,
         None => None,
@@ -927,8 +926,8 @@ pub(crate) fn alpc_set_information(
                     nk_ntabi::ob::Handle::from_raw(info.CompletionPort), rq
                 )?
                 .into_inner();
+                let addr = iocp_ref.as_ptr().expose_provenance();
                 let sr = iocp_ref.into_untyped();
-                let addr = sr.body().expose_provenance();
                 (Some((addr, info.CompletionKey.addr())), Some(sr))
             };
 
@@ -989,7 +988,7 @@ pub(crate) fn alpc_set_information(
                 }
                 // SAFETY: verified live `CALLBACK_TYPE` object; take a reference.
                 let sr = unsafe { ObRef::new(cb_body) };
-                let addr = sr.body().expose_provenance();
+                let addr = cb_body.expose_provenance();
                 (Some((addr, info.CallbackContext.addr())), Some(sr))
             };
 

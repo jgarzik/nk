@@ -166,28 +166,28 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
 impl IoCompletion {
     /// Allocate and initialize a new `IoCompletion` body (named or unnamed).
     fn create(name: &[u16], concurrency: u32) -> Option<object::ObRef<Self>> {
-        let init = Self {
-            // SAFETY: `KEVENT` is POD and initialized immediately below.
-            ready: object::Opaque::new(unsafe { core::mem::zeroed() }),
-            queue: SpinLock::new(
-                Rank::IoCompletion,
-                QueueState {
-                    packets: VecDeque::new(),
-                    worker_factory: 0,
-                },
-            ),
-            concurrency,
-        };
-        let held = if name.is_empty() {
-            object::create_typed(init)?
+        let init = object::InitPinned::infallible(
+            Self {
+                ready: object::Opaque::zeroed(),
+                queue: SpinLock::new(
+                    Rank::IoCompletion,
+                    QueueState {
+                        packets: VecDeque::new(),
+                        worker_factory: 0,
+                    },
+                ),
+                concurrency,
+            },
+            |placed| {
+                placed.init_event(|c| &c.ready, 0 /* NotificationEvent */, 0);
+                Ok(())
+            },
+        );
+        if name.is_empty() {
+            object::create_in_place(init)
         } else {
-            object::create_named_typed(ob::leaf(name), init)?
-        };
-        // SAFETY: `held.ready` is freshly allocated and unshared.
-        unsafe {
-            wait::KeInitializeEvent(held.ready.as_ptr(), 0 /* NotificationEvent */, 0)
-        };
-        Some(held)
+            object::create_named_in_place(ob::leaf(name), init)
+        }
     }
 
     /// Bind `wf` (`WORKER_FACTORY_TYPE`) to receive packet arrival

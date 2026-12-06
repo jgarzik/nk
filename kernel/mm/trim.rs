@@ -9,7 +9,7 @@ use super::view::{self, UserSection};
 use super::writer;
 use super::{PAGE_SIZE, free_frames, pagefile, pfn, section};
 use crate::arch;
-use crate::ps::{cid, process};
+use crate::ps::cid;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -606,8 +606,7 @@ pub fn trim_pass(target_pages: usize, force_hot: bool) -> usize {
         if total_trimmed >= target_pages {
             return false;
         }
-        // SAFETY: `proc_ref` keeps `EPROCESS` alive.
-        if let Some(space) = unsafe { process::address_space(proc_ref.as_ptr()) } {
+        if let Some(space) = proc_ref.space() {
             let (t, d) = trim_space(space, target_pages - total_trimmed, force_hot);
             total_trimmed += t;
             any_dirty |= d;
@@ -628,8 +627,7 @@ pub fn trim_pass(target_pages: usize, force_hot: bool) -> usize {
                 if total_trimmed >= target_pages {
                     return false;
                 }
-                // SAFETY: `proc_ref` keeps `EPROCESS` alive.
-                if let Some(space) = unsafe { process::address_space(proc_ref.as_ptr()) } {
+                if let Some(space) = proc_ref.space() {
                     total_trimmed += swap_out_space(space, target_pages - total_trimmed, force_hot);
                 }
                 total_trimmed < target_pages

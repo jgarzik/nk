@@ -642,20 +642,17 @@ pub fn create_user_process<'s>(
         ));
     }
 
-    let parent_ref: Option<ObRef<process::Process>> = if let Some(ph) = parent_handle {
-        Some(
-            handle::lookup::<process::Process, process::ProcessCreateProcess>(
-                nk_ntabi::ob::Handle::from_u64(ph),
-                rq,
-            )?
-            .into_inner(),
-        )
+    let parent_ref: ObRef<process::Process> = if let Some(ph) = parent_handle {
+        handle::lookup::<process::Process, process::ProcessCreateProcess>(
+            nk_ntabi::ob::Handle::from_u64(ph),
+            rq,
+        )?
+        .into_inner()
     } else {
-        None
+        process::CurrentProcess::get()
+            .ok_or(STATUS_INVALID_HANDLE)?
+            .reference()
     };
-    let parent_ptr = parent_ref
-        .as_ref()
-        .map_or_else(process::current_ptr, ObRef::as_ptr);
 
     let token_ref: Option<ObRef<crate::se::token::TokenBody>> = if let Some(th) = token_handle {
         let r =
@@ -712,8 +709,7 @@ pub fn create_user_process<'s>(
     } else if let Some(ref tr) = token_ref {
         tr.session_id()
     } else {
-        // SAFETY: `parent_ptr` is a live `EPROCESS`.
-        unsafe { process::PsGetProcessSessionId(parent_ptr) }
+        parent_ref.session_id_opt().unwrap_or(0)
     };
     let inherit_handles = (process_flags & PROCESS_CREATE_FLAGS_INHERIT_HANDLES) != 0;
     let bulk_inherit = inherit_handles && !has_handle_list;
@@ -721,116 +717,88 @@ pub fn create_user_process<'s>(
         let dup = tr
             .duplicate(nk_se::token::TokenType::Primary, 0, false)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-        Some(dup.into_untyped())
+        Some(dup)
     } else {
         None
     };
 
-    // SAFETY: `parent_ptr` is live; enforce caller `mode` when opening the image
-    // and apply `proc_assigned_sd` before `publish_cid` and create-notify dispatch.
-    let (proc_ref, params_va) = unsafe {
-        user::create_process_with_params_as(
-            &image_path,
-            captured_params.as_ref(),
-            parent_ptr,
-            bulk_inherit,
-            initial_session_id,
-            rq,
-            explicit_token,
-            proc_assigned_sd.as_deref(),
-        )
-    }?;
+    // Enforce caller `mode` when opening the image and apply `proc_assigned_sd`
+    // before `publish_cid` and create-notify dispatch.
+    let (proc_ref, params_va) = user::create_process_with_params_as(
+        &image_path,
+        captured_params.as_ref(),
+        &parent_ref,
+        bulk_inherit,
+        initial_session_id,
+        rq,
+        explicit_token,
+        proc_assigned_sd.as_deref(),
+    )?;
 
     let caller_suspended = (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;
 
     let setup_res = (|| -> Result<ObRef<crate::ke::thread::Thread>, NTSTATUS> {
-        let same_parent = core::ptr::eq(parent_ptr, process::current_ptr());
+        let same_parent = process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(&parent_ref));
         if let Some(ref cp) = captured_params {
             if same_parent {
-                // SAFETY: `parent_ptr` and `proc_ref` are live `EPROCESS` objects.
-                unsafe {
-                    handle::duplicate_into_child_same_slot(
-                        parent_ptr,
-                        proc_ref.as_ptr(),
-                        cp.console_handle as u64,
-                        false,
-                    )
-                }?;
+                handle::duplicate_into_child_same_slot(
+                    &parent_ref,
+                    &proc_ref,
+                    cp.console_handle as u64,
+                    false,
+                )?;
             }
             if inherit_handles && !has_handle_list {
                 for h in [cp.std_input, cp.std_output, cp.std_error] {
-                    // SAFETY: `parent_ptr` and `proc_ref` are live `EPROCESS` objects.
-                    unsafe {
-                        handle::duplicate_into_child_same_slot(
-                            parent_ptr,
-                            proc_ref.as_ptr(),
-                            h as u64,
-                            true,
-                        )
-                    }?;
+                    handle::duplicate_into_child_same_slot(&parent_ref, &proc_ref, h as u64, true)?;
                 }
             }
         }
         if inherit_handles {
             for &h in &explicit_handles {
-                // SAFETY: `parent_ptr` and `proc_ref` are live `EPROCESS` objects.
-                unsafe {
-                    handle::duplicate_into_child_same_slot(parent_ptr, proc_ref.as_ptr(), h, true)
-                }?;
+                handle::duplicate_into_child_same_slot(&parent_ref, &proc_ref, h, true)?;
             }
         }
 
         if initial_session_id != 0 {
-            // SAFETY: `proc_ref` is live.
-            let st = unsafe { session::set_process_session(proc_ref.as_ptr(), initial_session_id) };
+            let st = session::set_process_session(&proc_ref, initial_session_id);
             if !nt_success(st) {
                 return Err(st);
             }
         }
 
         if let Some(first_job) = job_refs.first() {
-            // SAFETY: both `first_job` and `proc_ref` are live.
-            let st = unsafe { job::assign_process(first_job.as_ptr(), proc_ref.as_ptr()) };
+            let st = job::assign_process(first_job, &proc_ref);
             if !nt_success(st) {
                 return Err(st);
             }
-        } else {
-            // SAFETY: `parent_ptr` is live.
-            if let Some(jr) = unsafe { process::reference_job(parent_ptr) } {
-                // SAFETY: both `jr` and `proc_ref` are live.
-                let st = unsafe { job::assign_process(jr.as_ptr(), proc_ref.as_ptr()) };
-                if !nt_success(st) {
-                    return Err(st);
-                }
+        } else if let Some(jr) = parent_ref.reference_job() {
+            let st = job::assign_process(&jr, &proc_ref);
+            if !nt_success(st) {
+                return Err(st);
             }
         }
 
-        // SAFETY: `proc_ref` is a live user process.
-        let (entry, peb_va, stack_reserve, stack_commit, image_info) =
-            match unsafe { process::user_state(proc_ref.as_ptr()) } {
-                Some(s) => (
-                    s.entry_va,
-                    s.peb_va,
-                    s.image_info.MaximumStackSize,
-                    s.image_info.CommittedStackSize,
-                    s.image_info,
-                ),
-                None => return Err(STATUS_UNSUCCESSFUL),
-            };
-        // SAFETY: `proc_ref` is live; `thr_assigned_sd` is installed before
-        // `publish_cid` and thread-create notify dispatch.
-        let th_ref = unsafe {
-            user::create_thread(
-                proc_ref.as_ptr(),
-                entry,
-                peb_va,
-                stack_reserve,
-                stack_commit,
-                true,
-                true,
-                thr_assigned_sd.as_deref(),
-            )
-        }?;
+        let (entry, peb_va, stack_reserve, stack_commit, image_info) = match proc_ref.user_state() {
+            Some(s) => (
+                s.entry_va,
+                s.peb_va,
+                s.image_info.MaximumStackSize,
+                s.image_info.CommittedStackSize,
+                s.image_info,
+            ),
+            None => return Err(STATUS_UNSUCCESSFUL),
+        };
+        let th_ref = user::create_thread(
+            &proc_ref,
+            entry,
+            peb_va,
+            stack_reserve,
+            stack_commit,
+            true,
+            true,
+            thr_assigned_sd.as_deref(),
+        )?;
 
         // SAFETY: `proc_ref` and `th_ref` are live.
         let (child_pid, child_tid, teb_va) = unsafe {
@@ -935,8 +903,7 @@ pub fn create_user_process<'s>(
     let th_ref = match setup_res {
         Ok(t) => t,
         Err(st) => {
-            // SAFETY: `proc_ref` is a live non-System `EPROCESS`.
-            unsafe { user::mark_process_terminated(proc_ref.as_ptr(), STATUS_CANCELLED) };
+            user::mark_process_terminated(&proc_ref, STATUS_CANCELLED);
             return Err(st);
         }
     };

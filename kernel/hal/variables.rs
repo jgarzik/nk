@@ -86,7 +86,7 @@ fn call<R>(service: impl FnOnce() -> R) -> R {
         BspAffinityGuard(None)
     };
     // Wrap `FIRMWARE` and BSP affinity in `drop_on_unwind` so `firmware_call`'s
-    // `with_attached_process_ptr` (`seh::with_undo`) sees zero uncovered thread
+    // `with_attached_process` (`seh::with_undo`) sees zero uncovered thread
     // guards and both release cleanly if an SEH exception unwinds.
     crate::ke::seh::drop_on_unwind((pinned, one_at_a_time), |_| firmware_call(service))
 }

@@ -1550,7 +1550,7 @@ pub fn query_security_object(
     length: u32,
     length_needed: crate::svc::capture::UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    use crate::ob::{handle as ob_handle, object as ob_object, security as ob_sec};
+    use crate::ob::{handle as ob_handle, security as ob_sec};
     const READ_CONTROL: u32 = 0x0002_0000;
     const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
     const SACL_SECURITY_INFORMATION: u32 = 0x0000_0008;
@@ -1571,26 +1571,21 @@ pub fn query_security_object(
         let _ = p.write_relative(&mut out);
         Some(out)
     };
-    let body = held.body();
-    // SAFETY: `held` keeps `body` alive.
-    let ty = unsafe { ob_object::type_of(body) };
+    let ty = held.object_type();
     let proc = ty.security_procedure();
     let filtered: Vec<u8> = if proc.is_some() {
-        crate::ke::seh::drop_on_unwind(held, |_held| {
-            // SAFETY: `_held` keeps `body` alive through `SecurityProcedure`
-            // and drops its OB reference on both normal return and SEH unwind.
-            unsafe { ob_sec::query_via_procedure(body, proc, security_information) }
+        crate::ke::seh::drop_on_unwind(held, |held| {
+            held.query_security_via_procedure(proc, security_information)
         })?
         .unwrap_or_default()
     } else {
-        // SAFETY: `held` keeps `body` alive.
-        let sd_ptr = unsafe { ob_sec::reference(body) };
+        let sd_ptr = held.reference_security();
         if !sd_ptr.is_null() {
             // SAFETY: `sd_ptr` is a live referenced security descriptor.
             let bytes = unsafe { Copies::of(sd_ptr.cast()) }
                 .and_then(|c| encode_filtered(&c))
                 .unwrap_or_default();
-            // SAFETY: balances `ob_sec::reference` above.
+            // SAFETY: balances `held.reference_security()` above.
             unsafe { ob_sec::release(sd_ptr) };
             bytes
         } else {
@@ -2041,9 +2036,8 @@ pub fn assign_created_sd_from_copies(
     mapping: &nk_ntabi::ob::GENERIC_MAPPING,
     rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<Option<Vec<u8>>, NTSTATUS> {
-    let parent_ptr = parent_body.map(crate::ob::object::ObRef::body);
-    // SAFETY: `parent_ptr` (if `Some`) is kept live by `parent_body`.
-    unsafe { assign_created_sd_inner(parent_ptr, explicit, is_directory, mapping, rq.is_kernel()) }
+    let parent_sd = parent_body.and_then(crate::ob::object::ObRef::security_descriptor);
+    assign_created_sd_inner(parent_sd, explicit, is_directory, mapping, rq.is_kernel())
 }
 
 /// Capture an optional `OBJECT_ATTRIBUTES.SecurityDescriptor` for a newly
@@ -2098,21 +2092,18 @@ pub unsafe fn assign_created_sd_with_parent(
     // SAFETY: per the contract, `mapping` points to a valid `GENERIC_MAPPING`.
     let mapping_ref = unsafe { &*mapping };
     // SAFETY: per the contract, `parent_body` (if `Some`) is a live object body.
-    unsafe {
-        assign_created_sd_inner(
-            parent_body,
-            captured.as_ref(),
-            is_directory,
-            mapping_ref,
-            mode == nk_ntabi::io::KERNEL_MODE,
-        )
-    }
+    let parent_sd = parent_body.and_then(|p| unsafe { crate::ob::security::SdRef::get(p) });
+    assign_created_sd_inner(
+        parent_sd,
+        captured.as_ref(),
+        is_directory,
+        mapping_ref,
+        mode == nk_ntabi::io::KERNEL_MODE,
+    )
 }
 
-/// # Safety
-/// `parent_body` (if `Some`) is a live object body.
-unsafe fn assign_created_sd_inner(
-    parent_body: Option<*mut u8>,
+fn assign_created_sd_inner(
+    parent_sd: Option<crate::ob::security::SdRef>,
     explicit: Option<&Copies>,
     is_directory: bool,
     mapping: &nk_ntabi::ob::GENERIC_MAPPING,
@@ -2121,9 +2112,7 @@ unsafe fn assign_created_sd_inner(
     let Some(eff_snap) = token::snapshot_current_effective() else {
         return Ok(None);
     };
-    let parent_copies = parent_body.and_then(|p| {
-        // SAFETY: per the contract, `p` is a live object body.
-        let psd = unsafe { crate::ob::security::SdRef::get(p) }?;
+    let parent_copies = parent_sd.and_then(|psd| {
         // SAFETY: `psd` holds a referenced self-relative SD.
         unsafe { Copies::of(psd.as_ptr()) }
     });

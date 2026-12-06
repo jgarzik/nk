@@ -168,7 +168,10 @@ pub unsafe fn purge(
                     let fo = p.file_object.read(&m);
                     // SAFETY: `fo` is on the active private cache map list;
                     // `try_new` safely rejects objects whose refcount hit 0.
-                    if let Some(r) = unsafe { crate::ob::object::ObRef::try_new(fo.cast()) } {
+                    let pinned =
+                        // SAFETY: `fo` is pinned under `MAP_LOCK` and `try_new_typed` rejects count 0.
+                        unsafe { crate::ob::object::ObRef::<FILE_OBJECT>::try_new_typed(fo) };
+                    if let Some(r) = pinned {
                         found = Some(r);
                         break;
                     }
@@ -180,7 +183,7 @@ pub unsafe fn purge(
             // SAFETY: `file_ref` pins the `FILE_OBJECT` across uninitialize.
             unsafe {
                 super::map::CcUninitializeCacheMap(
-                    file_ref.body().cast(),
+                    file_ref.as_ptr(),
                     core::ptr::null(),
                     core::ptr::null_mut(),
                 );

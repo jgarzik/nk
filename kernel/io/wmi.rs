@@ -382,6 +382,13 @@ pub struct WmiGuidBlock {
     guid: [u8; 16],
 }
 
+impl WmiGuidBlock {
+    /// Construct a `WmiGuidBlock` carrying `guid`.
+    pub(crate) const fn new(guid: [u8; 16]) -> Self {
+        Self { guid }
+    }
+}
+
 // SAFETY: `WMI_GUID_TYPE` bodies are `WmiGuidBlock` initialized before publication.
 unsafe impl ob::object::TypedBody for WmiGuidBlock {
     const TYPE: &'static ob::object::ObjectType = &ob::object::WMI_GUID_TYPE;
@@ -425,7 +432,8 @@ pub unsafe extern "C" fn IoWMIOpenBlock(
     if desired_access & WMIGUID_NOTIFICATION == 0 && !WMI.lock().registers(&name) {
         return STATUS_WMI_GUID_NOT_FOUND;
     }
-    let Some(obj) = ob::object::create_typed(WmiGuidBlock { guid: name }) else {
+    let Some(obj) = ob::object::create_in_place(ob::object::InitValue(WmiGuidBlock::new(name)))
+    else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     // SAFETY: per the contract; transfers the initial creation reference to the caller.

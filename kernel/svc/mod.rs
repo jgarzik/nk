@@ -2984,8 +2984,7 @@ pub fn self_test() -> Result<(), &'static str> {
         let path: alloc::vec::Vec<u16> = "\\Device\\RawDisk".encode_utf16().collect();
         let (dev, _) = crate::ob::lookup(None, &path)
             .map_err(|_| "\\Device\\RawDisk was not found in the namespace")?;
-        // SAFETY: `dev` holds a reference to `\Device\RawDisk`.
-        let allowed = unsafe { crate::ob::check_access(dev.body(), 0x8000_0000, USER_MODE, false) };
+        let allowed = dev.check_access(0x8000_0000, capture::PreviousMode::User, false);
         if allowed != Ok(nk_ntabi::io::FILE_GENERIC_MAPPING.GenericRead) {
             return Err("SYSTEM user-mode check on default device SD did not grant GENERIC_READ");
         }
@@ -2994,8 +2993,7 @@ pub fn self_test() -> Result<(), &'static str> {
         if zw::ZwImpersonateAnonymousToken(current) != 0 {
             return Err("ZwImpersonateAnonymousToken failed");
         }
-        // SAFETY: `dev` holds a reference to `\Device\RawDisk`.
-        let denied = unsafe { crate::ob::check_access(dev.body(), 0x8000_0000, USER_MODE, false) };
+        let denied = dev.check_access(0x8000_0000, capture::PreviousMode::User, false);
         let null_tok = nk_ntabi::ob::Handle::NULL;
         // SAFETY: clearing impersonation token on current thread.
         let _ = unsafe {
@@ -3016,19 +3014,16 @@ pub fn self_test() -> Result<(), &'static str> {
         let (reg, _) = crate::ob::lookup(None, &reg_path)
             .map_err(|_| "\\REGISTRY was not found in the namespace")?;
         let expected_all = crate::ob::object::KEY_TYPE.generic_all();
-        // SAFETY: `reg` holds a reference to `\REGISTRY`.
-        let max_user = unsafe {
-            crate::ob::check_access(reg.body(), nk_se::access::MAXIMUM_ALLOWED, USER_MODE, false)
-        };
-        // SAFETY: `reg` holds a reference to `\REGISTRY`.
-        let max_kern = unsafe {
-            crate::ob::check_access(
-                reg.body(),
-                nk_se::access::MAXIMUM_ALLOWED,
-                KERNEL_MODE,
-                false,
-            )
-        };
+        let max_user = reg.check_access(
+            nk_se::access::MAXIMUM_ALLOWED,
+            capture::PreviousMode::User,
+            false,
+        );
+        let max_kern = reg.check_access(
+            nk_se::access::MAXIMUM_ALLOWED,
+            capture::PreviousMode::Kernel,
+            false,
+        );
         if max_user != Ok(expected_all) || max_kern != Ok(expected_all) {
             return Err("MAXIMUM_ALLOWED did not resolve to KEY_TYPE GenericAll");
         }
