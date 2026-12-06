@@ -22,7 +22,6 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::Ordering;
 use nk_ntabi::io::{DEVICE_OBJECT, IRP, SL_PENDING_RETURNED};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_CANCELLED, STATUS_INVALID_HANDLE,
@@ -395,13 +394,8 @@ pub unsafe fn ioctl(
                     let old = sessions.remove(pos);
                     if old.wait_irp != 0 {
                         let old_req = core::ptr::with_exposed_provenance_mut::<IRP>(old.wait_irp);
-                        // SAFETY: `old_req` is a live pended IRP; SeqCst pairs with `IoCancelIrp` Dekker.
-                        let took = unsafe {
-                            (*old_req)
-                                .CancelRoutine
-                                .swap(core::ptr::null_mut(), Ordering::SeqCst)
-                        };
-                        if !took.is_null() {
+                        // SAFETY: `old_req` is a live pended IRP tracked in `SESSIONS`.
+                        if unsafe { irp::clear_cancel_routine(old_req) } {
                             old_wait = old.wait_irp;
                         }
                     }
@@ -570,16 +564,8 @@ pub unsafe fn ioctl(
             // SAFETY: `req` is a live IRP being pended.
             let cancelled_now = unsafe {
                 (*(*req).CurrentStackLocation).Control |= SL_PENDING_RETURNED;
-                // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
-                (*req)
-                    .CancelRoutine
-                    .swap(cancel_wait_irp as *mut c_void, Ordering::SeqCst);
-                // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
-                irp::cancel_flag(req).load(Ordering::SeqCst) != 0
-                    && !(*req)
-                        .CancelRoutine
-                        .swap(core::ptr::null_mut(), Ordering::SeqCst)
-                        .is_null()
+                irp::install_cancel_routine(req, cancel_wait_irp)
+                    == irp::CancelInstall::AlreadyCancelled
             };
             if cancelled_now {
                 drop(sessions);
@@ -637,13 +623,8 @@ pub fn notify_device_changed(instance: &str) {
             // and hang the waiter forever.
             if s.wait_irp != 0 && ready.try_reserve(1).is_ok() {
                 let req = core::ptr::with_exposed_provenance_mut::<IRP>(s.wait_irp);
-                // SAFETY: `req` is a live pended IRP in `SESSIONS`; SeqCst pairs with `IoCancelIrp` Dekker.
-                let took = unsafe {
-                    (*req)
-                        .CancelRoutine
-                        .swap(core::ptr::null_mut(), Ordering::SeqCst)
-                };
-                if !took.is_null() {
+                // SAFETY: `req` is a live pended IRP in `SESSIONS`.
+                if unsafe { irp::clear_cancel_routine(req) } {
                     let irp_addr = s.wait_irp;
                     s.wait_irp = 0;
                     let needed: usize =
@@ -689,13 +670,8 @@ pub fn notify_device_removed(instance: &str) {
             }
             if s.wait_irp != 0 && ready.try_reserve(1).is_ok() {
                 let req = core::ptr::with_exposed_provenance_mut::<IRP>(s.wait_irp);
-                // SAFETY: `req` is a live pended IRP in `SESSIONS`; SeqCst pairs with `IoCancelIrp` Dekker.
-                let took = unsafe {
-                    (*req)
-                        .CancelRoutine
-                        .swap(core::ptr::null_mut(), Ordering::SeqCst)
-                };
-                if !took.is_null() {
+                // SAFETY: `req` is a live pended IRP in `SESSIONS`.
+                if unsafe { irp::clear_cancel_routine(req) } {
                     let irp_addr = s.wait_irp;
                     s.wait_irp = 0;
                     let needed: usize =
@@ -722,13 +698,8 @@ pub fn cleanup_file(file_obj: usize) {
             let old = sessions.remove(pos);
             if old.wait_irp != 0 {
                 let req = core::ptr::with_exposed_provenance_mut::<IRP>(old.wait_irp);
-                // SAFETY: `req` is a live pended IRP; SeqCst pairs with `IoCancelIrp` Dekker.
-                let took = unsafe {
-                    (*req)
-                        .CancelRoutine
-                        .swap(core::ptr::null_mut(), Ordering::SeqCst)
-                };
-                if !took.is_null() {
+                // SAFETY: `req` is a live pended IRP.
+                if unsafe { irp::clear_cancel_routine(req) } {
                     cancel_addr = old.wait_irp;
                 }
             }

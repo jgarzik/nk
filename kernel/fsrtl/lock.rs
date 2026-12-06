@@ -236,13 +236,8 @@ unsafe fn ensure_record(lock: *mut FILE_LOCK) -> *mut LockRecord {
 /// # Safety
 /// Caller holds `FILE_LOCK_SPIN` and `irp_ptr` is live.
 unsafe fn claim_waiting_irp(g: &mut FileLockGlobal, irp_ptr: *mut IRP) -> bool {
-    // SAFETY: SeqCst pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
-    let prev = unsafe {
-        (*irp_ptr)
-            .CancelRoutine
-            .swap(core::ptr::null_mut(), Ordering::SeqCst)
-    };
-    if !prev.is_null() {
+    // SAFETY: `irp_ptr` is a live IRP tracked in `g`.
+    if unsafe { crate::io::irp::clear_cancel_routine(irp_ptr) } {
         g.remove_armed(irp_ptr as usize);
         true
     } else {
@@ -276,24 +271,14 @@ unsafe fn arm_waiting_irp(
         if !loc.is_null() {
             (*loc).Control |= SL_PENDING_RETURNED;
         }
-        // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
-        (*irp_ptr).CancelRoutine.store(
-            cancel_lock_irp as *const () as *mut c_void,
-            Ordering::SeqCst,
-        );
-        if crate::io::irp::cancel_flag(irp_ptr).load(Ordering::SeqCst) != 0 {
-            // SeqCst: pairs with `IoCancelIrp`'s `swap(null, SeqCst)` to reclaim cancellation.
-            let prev = (*irp_ptr)
-                .CancelRoutine
-                .swap(core::ptr::null_mut(), Ordering::SeqCst);
-            if !prev.is_null() {
-                if !loc.is_null() {
-                    (*loc).Control &= !SL_PENDING_RETURNED;
-                }
-                g.remove_armed(irp_ptr as usize);
-                return false;
+        if crate::io::irp::install_cancel_routine(irp_ptr, cancel_lock_irp)
+            == crate::io::irp::CancelInstall::AlreadyCancelled
+        {
+            if !loc.is_null() {
+                (*loc).Control &= !SL_PENDING_RETURNED;
             }
-            return true;
+            g.remove_armed(irp_ptr as usize);
+            return false;
         }
     }
     true

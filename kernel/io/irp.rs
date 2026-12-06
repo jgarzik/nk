@@ -2242,14 +2242,61 @@ impl Drop for CancelLock {
     }
 }
 
-/// A request's cancel flag (`Irp->Cancel`), for reading and writing
-/// in step with its cancel routine.
+/// Outcome of installing a cancel routine on a pended IRP via
+/// [`install_cancel_routine`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[must_use = "caller must handle AlreadyCancelled by completing the IRP as cancelled"]
+pub enum CancelInstall {
+    /// Cancel routine is armed (or `IoCancelIrp` already claimed it and is
+    /// running the cancel routine concurrently).
+    Installed,
+    /// `IRP.Cancel` was already set and we reclaimed our cancel routine before
+    /// `IoCancelIrp` could claim it; the caller owns completing the IRP.
+    AlreadyCancelled,
+}
+
+/// Atomically install `routine` as `irp`'s cancel routine and Dekker-check
+/// `IRP.Cancel`, pairing with [`IoCancelIrp`]'s `store(Cancel)/swap(CancelRoutine)`.
+///
+/// # Safety
+/// `irp` is a live IRP owned by the caller with no cancel routine currently set.
+pub unsafe fn install_cancel_routine(irp: *mut IRP, routine: DRIVER_CANCEL) -> CancelInstall {
+    // SAFETY: `irp` is a live IRP; `CancelRoutine` and `Cancel` are atomic fields.
+    unsafe {
+        // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
+        (*irp)
+            .CancelRoutine
+            .swap(routine as *mut core::ffi::c_void, Ordering::SeqCst);
+        // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
+        if (*irp).Cancel.load(Ordering::SeqCst) != 0
+            && !(*irp)
+                .CancelRoutine
+                .swap(core::ptr::null_mut(), Ordering::SeqCst)
+                .is_null()
+        {
+            CancelInstall::AlreadyCancelled
+        } else {
+            CancelInstall::Installed
+        }
+    }
+}
+
+/// Atomically clear `irp`'s cancel routine to reclaim ownership for normal
+/// completion. Returns `true` if a non-null cancel routine was cleared (so
+/// `IoCancelIrp` will not run it), or `false` if `IoCancelIrp` already claimed it.
 ///
 /// # Safety
 /// `irp` is a live IRP.
-pub unsafe fn cancel_flag<'a>(irp: *mut IRP) -> &'a core::sync::atomic::AtomicU8 {
-    // SAFETY: per the contract; `IRP.Cancel` is `AtomicU8`.
-    unsafe { &(*irp).Cancel }
+#[must_use = "only complete the IRP if clear_cancel_routine returned true"]
+pub unsafe fn clear_cancel_routine(irp: *mut IRP) -> bool {
+    // SAFETY: `irp` is a live IRP; `CancelRoutine` is `AtomicPtr<c_void>`.
+    // Single-word atomic claim racing with `IoCancelIrp`'s `swap(null, SeqCst)`.
+    !unsafe {
+        (*irp)
+            .CancelRoutine
+            .swap(core::ptr::null_mut(), Ordering::AcqRel)
+    }
+    .is_null()
 }
 
 /// [`IoCancelIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocancelirp):

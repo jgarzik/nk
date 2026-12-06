@@ -22,7 +22,6 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
-use core::sync::atomic::Ordering;
 use nk_fsrtl::oplock::{
     AckKind, AckOutcome, BreakCompletion, CheckOp, CheckOutcome, FILE_OPLOCK_BROKEN_TO_LEVEL_2,
     FILE_OPLOCK_BROKEN_TO_NONE, FLAG_OPLOCK_KEY_CHECK_ONLY, LEVEL_R, OUTPUT_FLAG_ACK_REQUIRED,
@@ -184,13 +183,8 @@ static OPLOCK_LOCK: SpinLock<OplockGlobal> = SpinLock::new(Rank::TableLeaf, Oplo
 /// # Safety
 /// `irp` is a live IRP.
 unsafe fn claim_irp_for_completion(irp: *mut IRP) -> bool {
-    // SAFETY: SeqCst pairs with `IoCancelIrp`'s `AtomicPtr::swap(null, SeqCst)` Dekker.
-    let prev = unsafe {
-        (*irp)
-            .CancelRoutine
-            .swap(core::ptr::null_mut(), Ordering::SeqCst)
-    };
-    !prev.is_null()
+    // SAFETY: `irp` is a live IRP.
+    unsafe { crate::io::irp::clear_cancel_routine(irp) }
 }
 
 /// Mark `irp` pending and install [`cancel_oplock_irp`]; returns `false` if the
@@ -199,29 +193,19 @@ unsafe fn claim_irp_for_completion(irp: *mut IRP) -> bool {
 /// # Safety
 /// `irp` is a live IRP owned by the caller.
 unsafe fn mark_pending_and_arm_cancel(irp: *mut IRP) -> bool {
-    // SAFETY: per caller contract; matches `IoCancelIrp` SeqCst protocol.
+    // SAFETY: `irp` is a live IRP owned by the caller.
     unsafe {
         let loc = (*irp).CurrentStackLocation;
         if !loc.is_null() {
             (*loc).Control |= SL_PENDING_RETURNED;
         }
-        // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
-        (*irp).CancelRoutine.store(
-            cancel_oplock_irp as *const () as *mut c_void,
-            Ordering::SeqCst,
-        );
-        if crate::io::irp::cancel_flag(irp).load(Ordering::SeqCst) != 0 {
-            // SeqCst: pairs with `IoCancelIrp`'s `swap(null, SeqCst)` to reclaim cancellation.
-            let prev = (*irp)
-                .CancelRoutine
-                .swap(core::ptr::null_mut(), Ordering::SeqCst);
-            if !prev.is_null() {
-                if !loc.is_null() {
-                    (*loc).Control &= !SL_PENDING_RETURNED;
-                }
-                return false;
+        if crate::io::irp::install_cancel_routine(irp, cancel_oplock_irp)
+            == crate::io::irp::CancelInstall::AlreadyCancelled
+        {
+            if !loc.is_null() {
+                (*loc).Control &= !SL_PENDING_RETURNED;
             }
-            return true;
+            return false;
         }
         true
     }

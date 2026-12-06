@@ -162,12 +162,8 @@ unsafe extern "C" fn bus_dispatch(device: *mut DEVICE_OBJECT, request: *mut IRP)
                 // routine to call.
                 (*location).Control |= SL_PENDING_RETURNED;
                 WAKE.store(request, Ordering::Release);
-                let routine = &(*request).CancelRoutine;
-                routine.store(wake_cancel as *mut c_void, Ordering::SeqCst);
-                if irp::cancel_flag(request).load(Ordering::SeqCst) != 0
-                    && !routine
-                        .swap(core::ptr::null_mut(), Ordering::SeqCst)
-                        .is_null()
+                if irp::install_cancel_routine(request, wake_cancel)
+                    == irp::CancelInstall::AlreadyCancelled
                 {
                     WAKE.store(core::ptr::null_mut(), Ordering::Release);
                     (*request).IoStatus.Status = STATUS_CANCELLED;

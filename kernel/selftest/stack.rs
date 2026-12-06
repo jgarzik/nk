@@ -369,12 +369,7 @@ unsafe extern "C" fn bus_dispatch(device: *mut DEVICE_OBJECT, irp: *mut IRP) -> 
         if function == HOLD {
             // `IoSetCancelRoutine`, then look whether the request was
             // cancelled before there was a routine to call.
-            let routine = &(*irp).CancelRoutine;
-            routine.store(bus_cancel as *mut c_void, Ordering::SeqCst);
-            if irp::cancel_flag(irp).load(Ordering::SeqCst) != 0
-                && !routine
-                    .swap(core::ptr::null_mut(), Ordering::SeqCst)
-                    .is_null()
+            if irp::install_cancel_routine(irp, bus_cancel) == irp::CancelInstall::AlreadyCancelled
             {
                 HELD.store(core::ptr::null_mut(), Ordering::Release);
                 (*irp).IoStatus.Status = STATUS_CANCELLED;
